@@ -196,6 +196,59 @@ impl Doc {
         }
     }
 
+    /// The pixel value at canvas (x, y); 0 (blank paper) for empty tiles.
+    fn pixel_at(&self, x: i32, y: i32) -> u32 {
+        let (tx, ty) = (x / TILE, y / TILE);
+        match &self.tiles[(ty * self.tw + tx) as usize] {
+            Some(t) => t.pix[((y - ty * TILE + GUTTER) * BUF + (x - tx * TILE + GUTTER)) as usize],
+            None => 0,
+        }
+    }
+
+    /// Flood fill (4-connected, exact colour match) from (x, y) with `v`, as one undo step.
+    /// The brush has no anti-aliasing, so an exact match is the right test.
+    /// Returns true if anything changed (a history entry was made).
+    pub fn flood_fill(&mut self, x: i32, y: i32, v: u32) -> bool {
+        if self.in_stroke || x < 0 || y < 0 || x >= self.w || y >= self.h {
+            return false;
+        }
+        let target = self.pixel_at(x, y);
+        if target == v {
+            return false;
+        }
+        self.begin_stroke();
+        let mut stack = vec![(x, y)];
+        while let Some((sx, sy)) = stack.pop() {
+            if self.pixel_at(sx, sy) != target {
+                continue; // already filled through another seed
+            }
+            let mut x0 = sx;
+            while x0 > 0 && self.pixel_at(x0 - 1, sy) == target {
+                x0 -= 1;
+            }
+            let mut x1 = sx + 1;
+            while x1 < self.w && self.pixel_at(x1, sy) == target {
+                x1 += 1;
+            }
+            self.fill_span(sy, x0, x1, v);
+            // One seed per run of matching pixels in the rows above and below.
+            for ny in [sy - 1, sy + 1] {
+                if ny < 0 || ny >= self.h {
+                    continue;
+                }
+                let mut in_run = false;
+                for xx in x0..x1 {
+                    let m = self.pixel_at(xx, ny) == target;
+                    if m && !in_run {
+                        stack.push((xx, ny));
+                    }
+                    in_run = m;
+                }
+            }
+        }
+        self.end_stroke()
+    }
+
     /// Finishes the stroke. Returns true if it changed any pixel (a history entry was made).
     pub fn end_stroke(&mut self) -> bool {
         if !self.in_stroke {
@@ -449,6 +502,32 @@ mod tests {
             assert_eq!(d.flatten_rgb(), states[k], "redo to state {k}");
         }
         assert!(!d.redo());
+    }
+
+    #[test]
+    fn flood_fill_stays_inside_walls_and_undoes() {
+        let mut d = Doc::new(300, 260);
+        // A closed 60x60 box outline, drawn as four thin bars.
+        d.begin_stroke();
+        d.fill_rect(IRect { x0: 100, y0: 100, x1: 160, y1: 102 }, INK);
+        d.fill_rect(IRect { x0: 100, y0: 158, x1: 160, y1: 160 }, INK);
+        d.fill_rect(IRect { x0: 100, y0: 100, x1: 102, y1: 160 }, INK);
+        d.fill_rect(IRect { x0: 158, y0: 100, x1: 160, y1: 160 }, INK);
+        assert!(d.end_stroke());
+        let before = d.flatten_rgb();
+        let other = 0x0202_0202;
+        assert!(d.flood_fill(130, 130, other));
+        assert_eq!(d.pixel_at(130, 130), other);
+        assert_eq!(d.pixel_at(102, 102), other);
+        assert_eq!(d.pixel_at(101, 130), INK); // the wall is untouched
+        assert_eq!(d.pixel_at(50, 50), 0); // outside is untouched
+        assert!(!d.flood_fill(130, 130, other)); // same colour: nothing to do
+        assert!(d.undo());
+        assert_eq!(d.flatten_rgb(), before);
+        // Filling the outside covers the rest of the canvas but not the box.
+        assert!(d.flood_fill(5, 5, other));
+        assert_eq!(d.pixel_at(299, 259), other);
+        assert_eq!(d.pixel_at(130, 130), 0);
     }
 
     #[test]

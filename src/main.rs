@@ -9,6 +9,9 @@
 //! Undo / redo ..... Ctrl+Z / Ctrl+Shift+Z or Ctrl+Y
 //! Save ............ Ctrl+S  (lossless JPEG XL, system file dialog)
 //! Open ............ Ctrl+E  (JPEG XL, system file dialog)
+//! New ............. Ctrl+N  (blank canvas; asks before discarding unsaved changes)
+//! Brush size ...... Ctrl + scroll wheel (active tool: pen, or eraser while the pen is flipped)
+//! Fill ............ F  (flood-fill the area under the cursor with the active brush)
 
 mod canvas;
 mod doc;
@@ -189,6 +192,23 @@ async fn open_inner(app: &Rc<App>) -> Result<(), String> {
     Ok(())
 }
 
+// ---- new -------------------------------------------------------------------
+
+async fn new_file(app: Rc<App>) {
+    if app.busy.get() || app.canvas.is_drawing() {
+        return;
+    }
+    app.busy.set(true); // a second Ctrl+N while the dialog is open must not stack another
+    let go = !app.canvas.is_dirty()
+        || app.confirm("Discard unsaved changes?", "A new drawing replaces the current one.", "Discard and start new").await;
+    if go {
+        app.canvas.new_blank();
+        *app.file_name.borrow_mut() = None;
+        app.update_title();
+    }
+    app.busy.set(false);
+}
+
 // ---- window ----------------------------------------------------------------
 
 fn build_ui(gtk_app: &gtk::Application) {
@@ -218,8 +238,9 @@ fn build_ui(gtk_app: &gtk::Application) {
     // ---- keyboard ----
     let keys = gtk::EventControllerKey::new();
     let m_held = Rc::new(Cell::new(false)); // ignore key auto-repeat for the mirror toggle
+    let f_held = Rc::new(Cell::new(false)); // ...and for fill (one key press = one undo step)
     {
-        let (app, m_held) = (app.clone(), m_held.clone());
+        let (app, m_held, f_held) = (app.clone(), m_held.clone(), f_held.clone());
         keys.connect_key_pressed(move |_, key, _, mods| {
             let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
             let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
@@ -236,6 +257,9 @@ fn build_ui(gtk_app: &gtk::Application) {
                     gdk::Key::e => {
                         glib::spawn_future_local(open(app.clone()));
                     }
+                    gdk::Key::n => {
+                        glib::spawn_future_local(new_file(app.clone()));
+                    }
                     _ => return glib::Propagation::Proceed,
                 }
                 return glib::Propagation::Stop;
@@ -249,16 +273,22 @@ fn build_ui(gtk_app: &gtk::Application) {
                         app.canvas.flip(!shift); // M: left<->right, Shift+M: up<->down
                     }
                 }
+                gdk::Key::f => {
+                    if !f_held.replace(true) {
+                        app.canvas.fill();
+                    }
+                }
                 _ => return glib::Propagation::Proceed,
             }
             glib::Propagation::Stop
         });
     }
     {
-        let (app, m_held) = (app.clone(), m_held.clone());
+        let (app, m_held, f_held) = (app.clone(), m_held.clone(), f_held.clone());
         keys.connect_key_released(move |_, key, _, _| match key.to_lower() {
             gdk::Key::space => app.canvas.set_space(false),
             gdk::Key::m => m_held.set(false),
+            gdk::Key::f => f_held.set(false),
             _ => {}
         });
     }

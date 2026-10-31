@@ -7,6 +7,20 @@ pub enum Tool {
     Eraser,
 }
 
+impl Tool {
+    /// Slot for per-tool settings (brush size scale).
+    pub fn index(self) -> usize {
+        match self {
+            Tool::Pen => 0,
+            Tool::Eraser => 1,
+        }
+    }
+}
+
+/// Range of the Ctrl+scroll brush size multiplier.
+pub const MIN_SCALE: f64 = 0.1;
+pub const MAX_SCALE: f64 = 10.0;
+
 /// Premultiplied RGBA pixel as stored in tiles (byte order R,G,B,A in memory,
 /// whatever the CPU endianness, which is what GDK's R8G8B8A8_PREMULTIPLIED expects).
 pub const fn pixel(r: u8, g: u8, b: u8, a: u8) -> u32 {
@@ -48,6 +62,16 @@ impl Tool {
 }
 
 impl Style {
+    /// Same brush, every size multiplied by `k` (the Ctrl+scroll brush size).
+    pub fn scaled(self, k: f64) -> Style {
+        Style {
+            min_width: self.min_width * k,
+            max_width: self.max_width * k,
+            default_width: self.default_width * k,
+            ..self
+        }
+    }
+
     pub fn width(&self, pressure: f64) -> f64 {
         self.min_width + (self.max_width - self.min_width) * pressure.clamp(0.0, 1.0).powf(self.gamma)
     }

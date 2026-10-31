@@ -18,7 +18,7 @@
 use crate::{
     doc::{self, Doc, DocData},
     stroke::Stroke,
-    tool::{brush_px, Tool},
+    tool::{brush_px, Style, Tool, MAX_SCALE, MIN_SCALE},
     view::View,
 };
 use gtk4 as gtk;
@@ -27,6 +27,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 const ZOOM_SPEED: f64 = 0.2; // per wheel notch, exponential
+const BRUSH_SPEED: f64 = 0.15; // Ctrl+wheel, per notch, exponential
 const DEFAULT_W: i32 = 2048;
 const DEFAULT_H: i32 = 2048;
 const BACKDROP: (f32, f32, f32) = (0.13, 0.13, 0.14);
@@ -45,6 +46,8 @@ pub(crate) struct State {
     view_ready: bool,
     /// Tool used when the pen's eraser end isn't active. A toolbar sets this.
     tool: Tool,
+    /// Brush size multiplier per tool (Ctrl+scroll), indexed by `Tool::index`.
+    scale: [f64; 2],
     mode: Mode,
     button: u32, // button that started the current Draw/Pan
     space: bool,
@@ -69,6 +72,7 @@ impl State {
             view: View::new(),
             view_ready: false,
             tool: Tool::Pen,
+            scale: [1.0; 2],
             mode: Mode::Idle,
             button: 0,
             space: false,
@@ -80,6 +84,16 @@ impl State {
             pressure: 0.0,
             saved_id,
         }
+    }
+
+    /// The tool's style at its current (Ctrl+scroll) brush size.
+    fn style(&self, tool: Tool) -> Style {
+        tool.style().scaled(self.scale[tool.index()])
+    }
+
+    /// The tool the next touch would use: the pen's eraser end if it hovers, else the selected tool.
+    fn hover_tool(&self) -> Tool {
+        if self.hover_eraser { Tool::Eraser } else { self.tool }
     }
 
     fn reset_view(&mut self, w: i32, h: i32) {
@@ -106,9 +120,10 @@ impl State {
         match button {
             1 if !self.space => {
                 let tool = if eraser { Tool::Eraser } else { self.tool };
-                let p = pressure.unwrap_or_else(|| tool.style().default_pressure());
+                let style = self.style(tool);
+                let p = pressure.unwrap_or_else(|| style.default_pressure());
                 self.doc.begin_stroke();
-                let mut s = Stroke::new(tool);
+                let mut s = Stroke::new(style);
                 let (cx, cy) = self.view.to_canvas(x, y);
                 s.add(&mut self.doc, cx, cy, p);
                 self.stroke = Some(s);
@@ -136,7 +151,7 @@ impl State {
             Mode::Draw => {
                 let State { doc, view, stroke, pressure, .. } = self;
                 if let Some(s) = stroke.as_mut() {
-                    let default_p = s.tool().style().default_pressure();
+                    let default_p = s.style().default_pressure();
                     for &(sx, sy, p) in samples {
                         let p = p.unwrap_or(default_p);
                         let (cx, cy) = view.to_canvas(sx, sy);
@@ -163,6 +178,25 @@ impl State {
         was_draw && self.doc.end_stroke()
     }
 
+    /// A press whose release never reached us (pen lifted or button let go outside the
+    /// window) must not leave the gesture running: returning to the window would keep
+    /// drawing/panning with nothing pressed. `pressure` is the current pen pressure (None for
+    /// a mouse); `held` is whether the gesture's button is still down according to the event.
+    /// Returns true if a stroke was committed.
+    fn drop_stale_gesture(&mut self, pressure: Option<f64>, held: bool) -> bool {
+        let stale = match (self.mode, pressure) {
+            (Mode::Idle, _) => false,
+            (Mode::Draw, Some(p)) => p <= 0.0, // pen: no pressure = tip is not touching
+            (Mode::Pan, Some(_)) => false,     // pen barrel-button pan: pressure says nothing
+            (_, None) => !held,                // mouse: the button mask is reliable
+        };
+        if !stale {
+            return false;
+        }
+        let b = self.button;
+        self.release(b)
+    }
+
     // ---- cursor ------------------------------------------------------------
 
     /// Brush cursor: (screen x, screen y, size in canvas pixels). None = hidden.
@@ -170,14 +204,12 @@ impl State {
         if !self.inside || self.space || self.mode == Mode::Pan {
             return None;
         }
-        let (tool, pressure) = if self.mode == Mode::Draw {
-            (self.stroke.as_ref().map_or(self.tool, |s| s.tool()), Some(self.pressure))
-        } else if self.hover_eraser {
-            (Tool::Eraser, None)
+        let (st, pressure) = if self.mode == Mode::Draw {
+            let st = self.stroke.as_ref().map_or_else(|| self.style(self.tool), |s| s.style());
+            (st, Some(self.pressure))
         } else {
-            (self.tool, None)
+            (self.style(self.hover_tool()), None)
         };
-        let st = tool.style();
         // Hovering (no pressure) shows the default size; touching follows pressure.
         let width = pressure.map_or(st.default_width, |p| st.width(p));
         Some((self.pointer.0, self.pointer.1, brush_px(width)))
@@ -334,9 +366,13 @@ mod imp {
             // Scroll wheel / touchpad: zoom around the pointer.
             let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
             let weak = obj.downgrade();
-            scroll.connect_scroll(move |_, _dx, dy| {
+            scroll.connect_scroll(move |c, _dx, dy| {
                 if let Some(w) = weak.upgrade() {
-                    w.zoom(dy);
+                    if c.current_event_state().contains(gdk::ModifierType::CONTROL_MASK) {
+                        w.resize_brush(dy); // Ctrl + wheel: brush size
+                    } else {
+                        w.zoom(dy);
+                    }
                 }
                 glib::Propagation::Stop
             });
@@ -399,6 +435,28 @@ mod imp {
             {
                 let mut st = self.state.borrow_mut();
                 st.hover_eraser = eraser;
+
+                // Pen/button released while outside the window (or lost): end the gesture now,
+                // before this event can draw anything, so hovering back in leaves no mark.
+                if matches!(ty, E::MotionNotify | E::EnterNotify) && st.mode != Mode::Idle {
+                    let mask = if st.button == 2 { gdk::ModifierType::BUTTON2_MASK } else { gdk::ModifierType::BUTTON1_MASK };
+                    let held = ev.modifier_state().contains(mask);
+                    if st.drop_stale_gesture(pressure_now(), held) {
+                        committed = true;
+                    }
+                    if st.mode == Mode::Idle {
+                        cursor_changed = true;
+                    }
+                }
+                // Pen left the tablet's range: it is certainly not drawing any more.
+                if ty == E::ProximityOut && st.mode != Mode::Idle {
+                    let b = st.button;
+                    if st.release(b) {
+                        committed = true;
+                    }
+                    cursor_changed = true;
+                }
+
                 match ty {
                     E::EnterNotify => st.inside = true,
                     E::LeaveNotify | E::ProximityOut => {
@@ -555,6 +613,38 @@ impl InkCanvas {
         self.queue_draw();
     }
 
+    /// Ctrl+wheel: scale the brush of the tool that is active (the eraser end while it hovers).
+    /// Scrolling up = bigger. Not while a stroke is in progress (its size is fixed).
+    fn resize_brush(&self, notches: f64) {
+        {
+            let mut st = self.imp().state.borrow_mut();
+            if st.mode == Mode::Draw {
+                return;
+            }
+            let i = st.hover_tool().index();
+            st.scale[i] = (st.scale[i] * (-notches * BRUSH_SPEED).exp()).clamp(MIN_SCALE, MAX_SCALE);
+        }
+        self.queue_draw(); // the cursor shows the new size
+    }
+
+    /// F: flood-fill the area under the pointer with the active brush's ink
+    /// (the eraser end / eraser tool fills with blank paper). One undo step.
+    pub fn fill(&self) {
+        let committed = {
+            let mut st = self.imp().state.borrow_mut();
+            if st.mode != Mode::Idle || !st.inside || st.space {
+                return;
+            }
+            let (cx, cy) = st.view.to_canvas(st.pointer.0, st.pointer.1);
+            let v = st.hover_tool().style().pixel;
+            st.doc.flood_fill(cx.floor() as i32, cy.floor() as i32, v)
+        };
+        self.queue_draw();
+        if committed {
+            self.notify_changed();
+        }
+    }
+
     pub fn is_dirty(&self) -> bool {
         let st = self.imp().state.borrow();
         st.doc.state_id() != st.saved_id
@@ -582,9 +672,18 @@ impl InkCanvas {
 
     /// Replace the whole document (open). History starts fresh; the view is re-centred.
     pub fn replace(&self, data: DocData) {
+        self.replace_doc(Doc::from_data(data));
+    }
+
+    /// Ctrl+N: a clean, blank canvas of the default size. Brush sizes are kept.
+    pub fn new_blank(&self) {
+        self.replace_doc(Doc::new(DEFAULT_W, DEFAULT_H));
+    }
+
+    fn replace_doc(&self, doc: Doc) {
         {
             let mut st = self.imp().state.borrow_mut();
-            st.doc = Doc::from_data(data);
+            st.doc = doc;
             st.saved_id = st.doc.state_id();
             st.mode = Mode::Idle;
             st.stroke = None;

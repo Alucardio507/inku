@@ -20,11 +20,14 @@ Tests (rasteriser vs exact geometry, tile borders, undo/redo, save/open pixel ro
 - Pen flipped (eraser end): erase (square, pressure = size)
 - Middle mouse button (wheel click) drag, or hold Space + drag: pan
 - Scroll wheel: zoom around the cursor (0.1x to 64x)
+- Ctrl + scroll wheel: brush size (pen, or eraser while the pen is flipped / eraser tool is active); up = bigger
+- F: flood-fill the area under the cursor with the active brush (eraser end fills with blank paper); one undo step
 - Home: reset view (100%, centred)
 - M: mirror the view left<->right.  Shift+M: mirror up<->down. (View only; the drawing is untouched.)
 - Ctrl+Z: undo     Ctrl+Shift+Z / Ctrl+Y: redo     (up to 1000 steps / 256 MiB)
 - Ctrl+S: save as lossless JPEG XL (system file dialog, default name `drawing_YYYY-MM-DD_HH-MM-SS.jxl`)
 - Ctrl+E: open a saved JPEG XL file (asks before discarding unsaved changes)
+- Ctrl+N: new blank canvas (asks before discarding unsaved changes)
 
 The title bar shows the file name and a • when there are unsaved changes.
 
@@ -35,6 +38,11 @@ next to the target, flushed, **read back and compared byte for byte**, and only 
 renamed over the target. Any failure deletes the temporary file, shows an error, and leaves the
 existing file untouched. Encoding runs on a worker thread, so the UI never freezes.
 Opening treats pure white as blank paper, so save -> open is an exact visual round trip.
+
+## Lost pen-up outside the window
+If the pen leaves the window (or the tablet's range) mid-stroke, the stroke ends there. Coming
+back while merely hovering draws nothing: a pen with zero pressure, or a mouse whose button is no
+longer down, ends the gesture instead of continuing it.
 
 ## Cursor
 The system cursor is hidden. The brush cursor is the exact pixel footprint of the next

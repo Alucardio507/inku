@@ -5,26 +5,27 @@
 use crate::{
     doc::Doc,
     raster::IRect,
-    tool::{brush_px, Tool},
+    tool::{brush_px, Style},
 };
 
 pub struct Stroke {
-    tool: Tool,
+    style: Style,
     last: Option<IRect>,
 }
 
 impl Stroke {
-    pub fn new(tool: Tool) -> Self {
-        Self { tool, last: None }
+    /// `style` is fixed for the whole stroke (the tool's style at its current brush size).
+    pub fn new(style: Style) -> Self {
+        Self { style, last: None }
     }
 
-    pub fn tool(&self) -> Tool {
-        self.tool
+    pub fn style(&self) -> Style {
+        self.style
     }
 
     /// Add one sample (canvas-space position, raw pressure 0..1).
     pub fn add(&mut self, doc: &mut Doc, x: f64, y: f64, pressure: f64) {
-        let st = self.tool.style();
+        let st = self.style;
         let r = IRect::square(x, y, brush_px(st.width(pressure)));
         match self.last {
             None => doc.fill_rect(r, st.pixel),
