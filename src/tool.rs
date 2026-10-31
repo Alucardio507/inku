@@ -1,12 +1,16 @@
 //! Tools are plain data. A future toolbar only has to pick a `Tool`;
 //! nothing else in the app needs to change.
 
-use gtk4::cairo;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
     Pen,
     Eraser,
+}
+
+/// Premultiplied RGBA pixel as stored in tiles (byte order R,G,B,A in memory,
+/// whatever the CPU endianness, which is what GDK's R8G8B8A8_PREMULTIPLIED expects).
+pub const fn pixel(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    u32::from_ne_bytes([r, g, b, a])
 }
 
 /// How a tool turns pressure into marks on the canvas.
@@ -17,8 +21,9 @@ pub struct Style {
     /// Size used by the mouse, and shown by the cursor when no pressure is applied.
     pub default_width: f64,
     pub gamma: f64,
-    pub color: (f64, f64, f64),
-    pub operator: cairo::Operator,
+    /// The brush writes this exact pixel value (opaque ink, or 0 = transparent
+    /// for the eraser; the white paper underneath shows through).
+    pub pixel: u32,
 }
 
 impl Tool {
@@ -29,18 +34,14 @@ impl Tool {
                 max_width: 20.0,
                 default_width: 8.0,
                 gamma: 1.4,
-                color: (0.07, 0.07, 0.08),
-                operator: cairo::Operator::Over,
+                pixel: pixel(18, 18, 20, 255),
             },
-            // Clear punches transparent holes in the ink layer; the white
-            // paper underneath shows through.
             Tool::Eraser => Style {
                 min_width: 6.0,
                 max_width: 40.0,
                 default_width: 16.0,
                 gamma: 0.9,
-                color: (0.0, 0.0, 0.0),
-                operator: cairo::Operator::Clear,
+                pixel: 0,
             },
         }
     }
@@ -60,6 +61,6 @@ impl Style {
 }
 
 /// The brush is a whole-pixel square; strokes and cursor both use this.
-pub fn brush_px(width: f64) -> f64 {
-    width.round().max(1.0)
+pub fn brush_px(width: f64) -> i32 {
+    (width.round() as i32).max(1)
 }

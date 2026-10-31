@@ -1,406 +1,293 @@
-//! ink: the most barebones pressure-sensitive canvas.
+//! ink: a barebones pressure-sensitive pixel canvas.
 //!
-//! Pen / tablet: GestureStylus (pressure + eraser end). Mouse: GestureDrag.
-//!
-//! Draw ............ pen tip / left mouse button (square brush)
+//! Draw ............ pen tip / left mouse button (square brush, pressure = size)
 //! Erase ........... flip the pen
 //! Pan ............. middle mouse button drag, or hold Space + drag
 //! Zoom ............ scroll wheel (around the cursor)
 //! Reset view ...... Home
-//! Undo / redo ..... Ctrl+Z / Ctrl+Shift+Z or Ctrl+Y   (200 steps)
+//! Mirror view ..... M (horizontal)   Shift+M (vertical)
+//! Undo / redo ..... Ctrl+Z / Ctrl+Shift+Z or Ctrl+Y
+//! Save ............ Ctrl+S  (lossless JPEG XL, system file dialog)
+//! Open ............ Ctrl+E  (JPEG XL, system file dialog)
 
 mod canvas;
+mod doc;
+mod io;
+mod raster;
 mod stroke;
 mod tool;
 mod view;
 
-use canvas::{Canvas, Cursor};
+use canvas::InkCanvas;
 use gtk4 as gtk;
-use gtk::{gdk, glib, prelude::*};
+use gtk::{gdk, gio, glib, prelude::*};
 use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
 use std::rc::Rc;
-use tool::{brush_px, Tool};
 
-const ZOOM_SPEED: f64 = 0.2; // per wheel notch, exponential
-
-#[derive(Clone, Copy, PartialEq)]
-enum Mode {
-    Idle,
-    Draw,
-    Pan,
+struct App {
+    window: gtk::ApplicationWindow,
+    canvas: InkCanvas,
+    busy: Cell<bool>,
+    force_close: Cell<bool>,
+    last_dir: RefCell<Option<gio::File>>,
+    file_name: RefCell<Option<String>>,
 }
 
-/// All input state in one place; pen and mouse both feed the same few
-/// methods, so they can never disagree.
-struct Input {
-    canvas: RefCell<Canvas>,
-    area: gtk::DrawingArea,
-    mode: Cell<Mode>,
-    space: Cell<bool>,
-    pan_from: Cell<(f64, f64, f64, f64)>, // pointer x,y + view offset x,y at pan start
-
-    // cursor state
-    pointer: Cell<(f64, f64)>,
-    inside: Cell<bool>,
-    hover_eraser: Cell<bool>, // flipped pen is hovering
-    stroke_tool: Cell<Tool>,  // tool of the stroke in progress
-    pressure: Cell<f64>,      // pressure of the stroke in progress
-}
-
-impl Input {
-    /// `pressure: None` means "no pressure info" (mouse): the tool's default size.
-    fn down(&self, x: f64, y: f64, pressure: Option<f64>, eraser: bool) {
-        self.pointer.set((x, y));
-        self.inside.set(true);
-        if self.space.get() {
-            self.start_pan(x, y);
-        } else {
-            let mut c = self.canvas.borrow_mut();
-            let (cx, cy) = c.view.to_canvas(x, y);
-            let tool = if eraser { Tool::Eraser } else { c.tool };
-            let p = pressure.unwrap_or_else(|| tool.style().default_pressure());
-            self.stroke_tool.set(tool);
-            self.pressure.set(p);
-            c.begin(tool, cx, cy, p);
-            self.mode.set(Mode::Draw);
-        }
-        self.refresh_cursor();
+impl App {
+    fn update_title(&self) {
+        let name = self.file_name.borrow().clone().unwrap_or_else(|| "untitled".into());
+        let dirty = if self.canvas.is_dirty() { " •" } else { "" };
+        self.window.set_title(Some(&format!("{name}{dirty} — ink")));
     }
 
-    fn motion(&self, x: f64, y: f64, pressure: Option<f64>) {
-        self.pointer.set((x, y));
-        match self.mode.get() {
-            Mode::Idle => return,
-            Mode::Draw => {
-                let p = pressure
-                    .unwrap_or_else(|| self.stroke_tool.get().style().default_pressure());
-                self.pressure.set(p);
-                let mut c = self.canvas.borrow_mut();
-                let (cx, cy) = c.view.to_canvas(x, y);
-                c.extend(cx, cy, p);
+    fn remember_dir(&self, file: &gio::File) {
+        *self.last_dir.borrow_mut() = file.parent();
+    }
+
+    fn dialog(&self, title: &str, initial_name: Option<&str>) -> gtk::FileDialog {
+        let filter = gtk::FileFilter::new();
+        filter.set_name(Some("JPEG XL image (*.jxl)"));
+        filter.add_suffix("jxl");
+        filter.add_mime_type("image/jxl");
+        let filters = gio::ListStore::new::<gtk::FileFilter>();
+        filters.append(&filter);
+        let d = gtk::FileDialog::builder()
+            .title(title)
+            .modal(true)
+            .filters(&filters)
+            .default_filter(&filter)
+            .build();
+        if let Some(n) = initial_name {
+            d.set_initial_name(Some(n));
+        }
+        if let Some(dir) = self.last_dir.borrow().as_ref() {
+            d.set_initial_folder(Some(dir));
+        }
+        d
+    }
+
+    async fn confirm(&self, message: &str, detail: &str, yes: &str) -> bool {
+        let d = gtk::AlertDialog::builder()
+            .message(message)
+            .detail(detail)
+            .buttons(["Cancel", yes])
+            .cancel_button(0)
+            .default_button(0)
+            .modal(true)
+            .build();
+        matches!(d.choose_future(Some(&self.window)).await, Ok(1))
+    }
+
+    fn alert(&self, message: &str, detail: &str) {
+        gtk::AlertDialog::builder().message(message).detail(detail).modal(true).build().show(Some(&self.window));
+    }
+}
+
+fn default_name() -> String {
+    let stamp = glib::DateTime::now_local()
+        .ok()
+        .and_then(|d| d.format("%Y-%m-%d_%H-%M-%S").ok())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| "untitled".into());
+    format!("drawing_{stamp}.jxl")
+}
+
+/// A cancelled dialog is not an error.
+fn dismissed(e: &glib::Error) -> bool {
+    e.matches(gtk::DialogError::Dismissed) || e.matches(gtk::DialogError::Cancelled)
+}
+
+// ---- save ------------------------------------------------------------------
+
+async fn save(app: Rc<App>) {
+    if app.busy.get() || app.canvas.is_drawing() {
+        return;
+    }
+    app.busy.set(true);
+    let result = save_inner(&app).await;
+    app.busy.set(false);
+    if let Err(msg) = result {
+        app.alert("The drawing was not saved", &msg);
+    }
+}
+
+async fn save_inner(app: &Rc<App>) -> Result<(), String> {
+    let file = match app.dialog("Save drawing", Some(&default_name())).save_future(Some(&app.window)).await {
+        Ok(f) => f,
+        Err(e) if dismissed(&e) => return Ok(()),
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut path = file.path().ok_or("Please choose a folder on a local disk.")?;
+
+    // Always end up with a .jxl file; if we had to add the extension, the file chooser's own
+    // "replace existing file?" question was about a different name, so ask again.
+    if path.extension().map_or(true, |e| !e.eq_ignore_ascii_case("jxl")) {
+        let mut s = path.into_os_string();
+        s.push(".jxl");
+        path = PathBuf::from(s);
+        if path.exists() {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if !app.confirm(&format!("Replace “{name}”?"), "A file with that name already exists.", "Replace").await {
+                return Ok(());
             }
-            Mode::Pan => {
-                let (sx, sy, ox, oy) = self.pan_from.get();
-                self.canvas.borrow_mut().view.set_offset(ox + x - sx, oy + y - sy);
-            }
-        }
-        self.area.queue_draw();
-    }
-
-    fn up(&self) {
-        if self.mode.replace(Mode::Idle) == Mode::Draw {
-            self.canvas.borrow_mut().end();
-        }
-        self.refresh_cursor();
-    }
-
-    /// Middle-button pan. Returns false if something else already owns the pointer.
-    fn pan_down(&self, x: f64, y: f64) -> bool {
-        if self.mode.get() != Mode::Idle {
-            return false;
-        }
-        self.pointer.set((x, y));
-        self.inside.set(true);
-        self.start_pan(x, y);
-        self.refresh_cursor();
-        true
-    }
-
-    fn start_pan(&self, x: f64, y: f64) {
-        let c = self.canvas.borrow();
-        self.pan_from.set((x, y, c.view.ox, c.view.oy));
-        self.mode.set(Mode::Pan);
-    }
-
-    fn hover(&self, x: f64, y: f64) {
-        self.pointer.set((x, y));
-        self.inside.set(true);
-        self.area.queue_draw();
-    }
-
-    fn leave(&self) {
-        self.inside.set(false);
-        self.area.queue_draw();
-    }
-
-    fn zoom(&self, notches: f64) {
-        let (px, py) = self.pointer.get();
-        self.canvas
-            .borrow_mut()
-            .view
-            .zoom_at(px, py, (-notches * ZOOM_SPEED).exp());
-        self.area.queue_draw();
-    }
-
-    fn reset_view(&self) {
-        self.canvas
-            .borrow_mut()
-            .reset_view(self.area.width(), self.area.height());
-        self.area.queue_draw();
-    }
-
-    fn history(&self, redo: bool) {
-        let mut c = self.canvas.borrow_mut();
-        let changed = if redo { c.redo() } else { c.undo() };
-        if changed {
-            self.area.queue_draw();
         }
     }
 
-    /// While panning we show a system hand; otherwise the system cursor is
-    /// hidden and we draw our own brush cursor.
-    fn refresh_cursor(&self) {
-        let name = match (self.mode.get(), self.space.get()) {
-            (Mode::Pan, _) => "grabbing",
-            (_, true) => "grab",
-            _ => "none",
-        };
-        self.area.set_cursor_from_name(Some(name));
-        self.area.queue_draw();
-    }
+    // Snapshot after the dialog closes, so the file matches what is on screen now.
+    let canvas::Export { rgb, w, h, state_id } = app.canvas.export();
+    let target = path.clone();
+    gio::spawn_blocking(move || io::save_jxl(&target, &rgb, w, h))
+        .await
+        .map_err(|_| "The save worker crashed; nothing was written.".to_string())??;
 
-    /// What the brush cursor should look like right now (None = hidden).
-    /// Takes the canvas by reference because it's called from inside draw.
-    fn cursor(&self, c: &Canvas) -> Option<Cursor> {
-        if !self.inside.get() || self.space.get() || self.mode.get() == Mode::Pan {
-            return None;
-        }
-        let (tool, pressure) = if self.mode.get() == Mode::Draw {
-            (self.stroke_tool.get(), Some(self.pressure.get()))
-        } else if self.hover_eraser.get() {
-            (Tool::Eraser, None)
-        } else {
-            (c.tool, None)
-        };
-        let st = tool.style();
-        // Hovering (no pressure) shows the default size; touching follows pressure.
-        let width = pressure.map_or(st.default_width, |p| st.width(p));
-        let (x, y) = self.pointer.get();
-        Some(Cursor { x, y, size: brush_px(width) })
+    app.canvas.mark_saved(state_id);
+    app.remember_dir(&file);
+    *app.file_name.borrow_mut() = path.file_name().map(|n| n.to_string_lossy().into_owned());
+    app.update_title();
+    Ok(())
+}
+
+// ---- open ------------------------------------------------------------------
+
+async fn open(app: Rc<App>) {
+    if app.busy.get() || app.canvas.is_drawing() {
+        return;
+    }
+    app.busy.set(true);
+    let result = open_inner(&app).await;
+    app.busy.set(false);
+    if let Err(msg) = result {
+        app.alert("The drawing could not be opened", &msg);
     }
 }
 
-fn pen_pressure(g: &gtk::GestureStylus) -> f64 {
-    g.axis(gdk::AxisUse::Pressure).unwrap_or(0.5)
+async fn open_inner(app: &Rc<App>) -> Result<(), String> {
+    let file = match app.dialog("Open drawing", None).open_future(Some(&app.window)).await {
+        Ok(f) => f,
+        Err(e) if dismissed(&e) => return Ok(()),
+        Err(e) => return Err(e.to_string()),
+    };
+    let path = file.path().ok_or("Please choose a file on a local disk.")?;
+
+    if app.canvas.is_dirty()
+        && !app.confirm("Discard unsaved changes?", "Opening a file replaces the current drawing.", "Discard and open").await
+    {
+        return Ok(());
+    }
+
+    // Decode off the main thread; the current drawing is untouched unless this succeeds.
+    let p = path.clone();
+    let data = gio::spawn_blocking(move || io::load_jxl(&p))
+        .await
+        .map_err(|_| "The open worker crashed.".to_string())??;
+
+    app.canvas.replace(data);
+    app.remember_dir(&file);
+    *app.file_name.borrow_mut() = path.file_name().map(|n| n.to_string_lossy().into_owned());
+    app.update_title();
+    Ok(())
 }
 
-/// The flipped end of the pen reports itself as an eraser tool.
-fn pen_is_eraser(g: &gtk::GestureStylus) -> bool {
-    g.device_tool().map(|t| t.tool_type()) == Some(gdk::DeviceToolType::Eraser)
-}
+// ---- window ----------------------------------------------------------------
 
-fn is_pen_device(d: &gdk::Device) -> bool {
-    d.source() == gdk::InputSource::Pen
-}
+fn build_ui(gtk_app: &gtk::Application) {
+    let canvas = InkCanvas::new();
+    let window = gtk::ApplicationWindow::builder()
+        .application(gtk_app)
+        .title("untitled — ink")
+        .default_width(1280)
+        .default_height(800)
+        .child(&canvas)
+        .build();
 
-fn build_ui(app: &gtk::Application) {
-    let area = gtk::DrawingArea::new();
-    area.set_hexpand(true);
-    area.set_vexpand(true);
-
-    let input = Rc::new(Input {
-        canvas: RefCell::new(Canvas::new()),
-        area: area.clone(),
-        mode: Cell::new(Mode::Idle),
-        space: Cell::new(false),
-        pan_from: Cell::new((0.0, 0.0, 0.0, 0.0)),
-        pointer: Cell::new((0.0, 0.0)),
-        inside: Cell::new(false),
-        hover_eraser: Cell::new(false),
-        stroke_tool: Cell::new(Tool::Pen),
-        pressure: Cell::new(0.0),
+    let app = Rc::new(App {
+        window: window.clone(),
+        canvas: canvas.clone(),
+        busy: Cell::new(false),
+        force_close: Cell::new(false),
+        last_dir: RefCell::new(None),
+        file_name: RefCell::new(None),
     });
-    input.refresh_cursor();
 
     {
-        let input = input.clone();
-        area.set_draw_func(move |_, cr, w, h| {
-            let mut c = input.canvas.borrow_mut();
-            c.ensure_view(w, h);
-            let cursor = input.cursor(&c);
-            c.render(cr, cursor);
-        });
+        let app = app.clone();
+        canvas.connect_changed(move || app.update_title());
     }
 
-    // ---- Pen / tablet ------------------------------------------------------
-    let stylus = gtk::GestureStylus::new();
-    {
-        let input = input.clone();
-        stylus.connect_proximity(move |g, x, y| {
-            input.hover_eraser.set(pen_is_eraser(g));
-            input.hover(x, y);
-        });
-    }
-    {
-        let input = input.clone();
-        stylus.connect_down(move |g, x, y| {
-            let eraser = pen_is_eraser(g);
-            input.hover_eraser.set(eraser);
-            input.down(x, y, Some(pen_pressure(g)), eraser);
-        });
-    }
-    {
-        let input = input.clone();
-        stylus.connect_motion(move |g, x, y| input.motion(x, y, Some(pen_pressure(g))));
-    }
-    {
-        let input = input.clone();
-        stylus.connect_up(move |_, _, _| input.up());
-    }
-    area.add_controller(stylus);
-
-    // ---- Mouse, left button: draw (pens skipped so strokes never double up) --
-    let drag = gtk::GestureDrag::new();
-    drag.set_button(gdk::BUTTON_PRIMARY);
-    let origin = Rc::new(Cell::new((0.0_f64, 0.0_f64)));
-    let active = Rc::new(Cell::new(false));
-    {
-        let (input, origin, active) = (input.clone(), origin.clone(), active.clone());
-        drag.connect_drag_begin(move |g, x, y| {
-            if g.device().map_or(false, |d| is_pen_device(&d)) {
-                active.set(false);
-                return;
-            }
-            active.set(true);
-            origin.set((x, y));
-            input.hover_eraser.set(false);
-            input.down(x, y, None, false);
-        });
-    }
-    {
-        let (input, origin, active) = (input.clone(), origin.clone(), active.clone());
-        drag.connect_drag_update(move |_, dx, dy| {
-            if active.get() {
-                let (ox, oy) = origin.get();
-                input.motion(ox + dx, oy + dy, None);
-            }
-        });
-    }
-    {
-        let (input, active) = (input.clone(), active.clone());
-        drag.connect_drag_end(move |_, _, _| {
-            if active.replace(false) {
-                input.up();
-            }
-        });
-    }
-    area.add_controller(drag);
-
-    // ---- Mouse, middle button (wheel click): pan ------------------------------
-    // Also catches a pen's barrel button if your driver maps it to middle click.
-    let mid = gtk::GestureDrag::new();
-    mid.set_button(gdk::BUTTON_MIDDLE);
-    let mid_origin = Rc::new(Cell::new((0.0_f64, 0.0_f64)));
-    let mid_active = Rc::new(Cell::new(false));
-    {
-        let (input, origin, active) = (input.clone(), mid_origin.clone(), mid_active.clone());
-        mid.connect_drag_begin(move |_, x, y| {
-            origin.set((x, y));
-            active.set(input.pan_down(x, y));
-        });
-    }
-    {
-        let (input, origin, active) = (input.clone(), mid_origin.clone(), mid_active.clone());
-        mid.connect_drag_update(move |_, dx, dy| {
-            if active.get() {
-                let (ox, oy) = origin.get();
-                input.motion(ox + dx, oy + dy, None);
-            }
-        });
-    }
-    {
-        let (input, active) = (input.clone(), mid_active.clone());
-        mid.connect_drag_end(move |_, _, _| {
-            if active.replace(false) {
-                input.up();
-            }
-        });
-    }
-    area.add_controller(mid);
-
-    // ---- Hover tracking (brush cursor + zoom anchor) + scroll wheel zoom ----
-    let motion = gtk::EventControllerMotion::new();
-    {
-        let input = input.clone();
-        motion.connect_motion(move |ctrl, x, y| {
-            // A mouse moving over the canvas clears a stale "flipped pen" hover.
-            if ctrl.current_event_device().map_or(false, |d| !is_pen_device(&d)) {
-                input.hover_eraser.set(false);
-            }
-            input.hover(x, y);
-        });
-    }
-    {
-        let input = input.clone();
-        motion.connect_leave(move |_| input.leave());
-    }
-    area.add_controller(motion);
-
-    let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
-    {
-        let input = input.clone();
-        scroll.connect_scroll(move |_, _dx, dy| {
-            input.zoom(dy);
-            glib::Propagation::Stop
-        });
-    }
-    area.add_controller(scroll);
-
-    // ---- Keyboard: space-pan, view reset, undo / redo ------------------------
+    // ---- keyboard ----
     let keys = gtk::EventControllerKey::new();
+    let m_held = Rc::new(Cell::new(false)); // ignore key auto-repeat for the mirror toggle
     {
-        let input = input.clone();
+        let (app, m_held) = (app.clone(), m_held.clone());
         keys.connect_key_pressed(move |_, key, _, mods| {
             let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
             let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
+            let k = key.to_lower();
 
-            if !ctrl {
-                if key == gdk::Key::space {
-                    input.space.set(true);
-                    input.refresh_cursor();
-                    return glib::Propagation::Stop;
+            if ctrl {
+                match k {
+                    gdk::Key::z if shift => app.canvas.redo(),
+                    gdk::Key::z => app.canvas.undo(),
+                    gdk::Key::y => app.canvas.redo(),
+                    gdk::Key::s => {
+                        glib::spawn_future_local(save(app.clone()));
+                    }
+                    gdk::Key::e => {
+                        glib::spawn_future_local(open(app.clone()));
+                    }
+                    _ => return glib::Propagation::Proceed,
                 }
-                if key == gdk::Key::Home {
-                    input.reset_view();
-                    return glib::Propagation::Stop;
-                }
-                return glib::Propagation::Proceed;
+                return glib::Propagation::Stop;
             }
 
-            match key.to_lower() {
-                gdk::Key::z if shift => input.history(true),
-                gdk::Key::z => input.history(false),
-                gdk::Key::y => input.history(true),
+            match k {
+                gdk::Key::space => app.canvas.set_space(true),
+                gdk::Key::Home => app.canvas.reset_view(),
+                gdk::Key::m => {
+                    if !m_held.replace(true) {
+                        app.canvas.flip(!shift); // M: left<->right, Shift+M: up<->down
+                    }
+                }
                 _ => return glib::Propagation::Proceed,
             }
             glib::Propagation::Stop
         });
     }
     {
-        let input = input.clone();
-        keys.connect_key_released(move |_, key, _, _| {
-            if key == gdk::Key::space {
-                input.space.set(false);
-                input.refresh_cursor();
+        let (app, m_held) = (app.clone(), m_held.clone());
+        keys.connect_key_released(move |_, key, _, _| match key.to_lower() {
+            gdk::Key::space => app.canvas.set_space(false),
+            gdk::Key::m => m_held.set(false),
+            _ => {}
+        });
+    }
+    window.add_controller(keys);
+
+    // ---- closing with unsaved work ----
+    {
+        let app = app.clone();
+        window.connect_close_request(move |_| {
+            if app.force_close.get() || !app.canvas.is_dirty() {
+                return glib::Propagation::Proceed;
             }
+            let app = app.clone();
+            glib::spawn_future_local(async move {
+                if app.confirm("Quit without saving?", "Your latest changes have not been saved.", "Quit").await {
+                    app.force_close.set(true);
+                    app.window.close();
+                }
+            });
+            glib::Propagation::Stop
         });
     }
 
-    let window = gtk::ApplicationWindow::builder()
-        .application(app)
-        .title("ink")
-        .default_width(1280)
-        .default_height(800)
-        .child(&area)
-        .build();
-    window.add_controller(keys);
     window.present();
+    canvas.grab_focus();
 }
 
 fn main() -> glib::ExitCode {
-    let app = gtk::Application::builder()
-        .application_id("dev.barebones.ink")
-        .build();
+    let app = gtk::Application::builder().application_id("dev.barebones.ink").build();
     app.connect_activate(build_ui);
     app.run()
 }

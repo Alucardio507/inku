@@ -24,6 +24,7 @@
           pango
           gdk-pixbuf
           graphene
+          libjxl
           adwaita-icon-theme
         ];
         shellHook = ''

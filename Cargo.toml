@@ -1,13 +1,17 @@
 [package]
 name = "ink"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 
 [dependencies]
-gtk4 = "0.9"
+# v4_10: Snapshot::append_scaled_texture (GPU nearest/trilinear scaling), FileDialog, AlertDialog.
+gtk4 = { version = "0.9", features = ["v4_10"] }
+# JPEG XL via libjxl (system library, see flake.nix). Add `features = ["vendored"]` to build it from source instead.
+jpegxl-rs = "0.11"
 
 [profile.release]
 opt-level = 3
 lto = "fat"
 codegen-units = 1
-panic = "abort"
+# No `panic = "abort"`: a panic in the save/load worker thread must be reported
+# as an error dialog, not take the whole app (and the unsaved drawing) down.

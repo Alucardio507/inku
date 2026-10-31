@@ -7,7 +7,13 @@ A pixel canvas. Pen pressure controls the size of a hard square brush.
     nix develop
     cargo run --release
 
-First run creates Cargo.lock and downloads crates (needs network).
+First run updates Cargo.lock and downloads crates (needs network). JPEG XL uses the
+system `libjxl` (provided by the flake). To build libjxl from source instead, set
+`jpegxl-rs = { version = "0.11", features = ["vendored"] }` (needs cmake + a C++ compiler).
+
+Tests (rasteriser vs exact geometry, tile borders, undo/redo, save/open pixel round trip):
+
+    cargo test
 
 ## Controls
 - Pen tip / left mouse: draw (square brush, pressure = size)
@@ -15,17 +21,40 @@ First run creates Cargo.lock and downloads crates (needs network).
 - Middle mouse button (wheel click) drag, or hold Space + drag: pan
 - Scroll wheel: zoom around the cursor (0.1x to 64x)
 - Home: reset view (100%, centred)
-- Ctrl+Z: undo     Ctrl+Shift+Z / Ctrl+Y: redo     (200 steps)
+- M: mirror the view left<->right.  Shift+M: mirror up<->down. (View only; the drawing is untouched.)
+- Ctrl+Z: undo     Ctrl+Shift+Z / Ctrl+Y: redo     (up to 1000 steps / 256 MiB)
+- Ctrl+S: save as lossless JPEG XL (system file dialog, default name `drawing_YYYY-MM-DD_HH-MM-SS.jxl`)
+- Ctrl+E: open a saved JPEG XL file (asks before discarding unsaved changes)
+
+The title bar shows the file name and a • when there are unsaved changes.
+
+## Saving, and why it is safe
+The drawing is flattened onto white paper and encoded losslessly, then **decoded again and
+compared pixel by pixel** before anything touches the disk. It is written to a temporary file
+next to the target, flushed, **read back and compared byte for byte**, and only then atomically
+renamed over the target. Any failure deletes the temporary file, shows an error, and leaves the
+existing file untouched. Encoding runs on a worker thread, so the UI never freezes.
+Opening treats pure white as blank paper, so save -> open is an exact visual round trip.
 
 ## Cursor
 The system cursor is hidden. The brush cursor is the exact pixel footprint of the next
 stamp (outlined just outside it), colour-inverted against whatever is behind it, with a
 centre pixel. Hovering shows the tool's default size; touching with a pen follows pressure.
 
+## Input
+Pen and mouse share one path (`EventControllerLegacy`). GTK compresses motion to one event per
+frame; the samples it folds away are read back from `Event::history()` (position *and* pressure)
+and fed to the stroke in order, so fast strokes follow every hardware sample. There is no
+smoothing or pressure filtering anywhere.
+
 ## Architecture
-- tool.rs    Tool enum + Style (size curve, colour, cairo operator). A toolbar just sets `Canvas.tool`.
-- stroke.rs  A stroke is data: canvas-space points + tool. Square, unantialiased, pixel-snapped.
-- canvas.rs  Fixed 2048x2048 pixel document: base layer + vector history (200) + redo + live surface.
-             Rendered with nearest-neighbour filtering when zoomed in. Change CANVAS_W/H to resize.
-- view.rs    Zoom/pan camera, offsets snapped to whole pixels.
-- main.rs    GTK4 input wiring. Pen and mouse share one down/motion/up path.
+- tool.rs    Tool enum + Style (size curve, pixel value written). A toolbar just sets `State.tool`.
+- raster.rs  Exact fill of "a square swept between two squares", one span per row (no stamping).
+- stroke.rs  A stroke in progress: snapped squares joined by raster.rs.
+- doc.rs     Sparse 128px tiles with an 8px gutter (no seams at any zoom), one GPU texture per
+             tile (re-uploaded only when changed), patch-based undo/redo (swap = O(touched area)).
+- view.rs    Zoom/pan/mirror camera, offsets snapped to whole pixels, shared tile edges.
+- canvas.rs  The widget: GSK/GPU rendering (nearest when magnified, mipmapped when zoomed out),
+             inverted-colour cursor, all pointer input.
+- io.rs      JPEG XL encode/decode, verification, atomic write.
+- main.rs    Window, shortcuts, file dialogs, unsaved-changes prompts.
