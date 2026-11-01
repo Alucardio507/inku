@@ -52,6 +52,9 @@ pub(crate) struct State {
     tool: Tool,
     /// Brush size multiplier per tool (Ctrl+scroll), indexed by `Tool::index`.
     scale: [f64; 2],
+    /// Mip-mapped (trilinear) filtering when zoomed out. Off by default: nearest-neighbour
+    /// everywhere keeps pixels crisp and cannot show tile seams. A future setting.
+    trilinear: bool,
     mode: Mode,
     button: u32, // button that started the current Draw/Pan
     space: bool,
@@ -79,6 +82,7 @@ impl State {
             last_size: (0, 0),
             tool: Tool::Pen,
             scale: [1.0; 2],
+            trilinear: false,
             mode: Mode::Idle,
             button: 0,
             space: false,
@@ -280,7 +284,7 @@ impl State {
         let ty0 = ((ay.min(by) / t).floor() as i32).max(0);
         let ty1 = ((ay.max(by) / t).floor() as i32).min(th - 1);
 
-        let filter = if v.zoom >= 1.0 { gsk::ScalingFilter::Nearest } else { gsk::ScalingFilter::Trilinear };
+        let filter = if v.zoom >= 1.0 || !self.trilinear { gsk::ScalingFilter::Nearest } else { gsk::ScalingFilter::Trilinear };
         let mirrored = v.flip_x || v.flip_y;
         let (fx, fy) = (v.sx().signum() as f32, v.sy().signum() as f32);
         let (buf, gut) = (doc::BUF as f64, doc::GUTTER as f64);

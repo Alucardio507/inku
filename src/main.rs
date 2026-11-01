@@ -16,6 +16,7 @@
 mod canvas;
 mod doc;
 mod io;
+mod names;
 mod raster;
 mod stroke;
 mod tool;
@@ -34,12 +35,13 @@ struct App {
     busy: Cell<bool>,
     force_close: Cell<bool>,
     last_dir: RefCell<Option<gio::File>>,
-    file_name: RefCell<Option<String>>,
+    /// Three-word name of the drawing on the canvas; it goes into every file name it is saved as.
+    word_name: RefCell<String>,
 }
 
 impl App {
     fn update_title(&self) {
-        let name = self.file_name.borrow().clone().unwrap_or_else(|| "untitled".into());
+        let name = self.word_name.borrow().clone();
         let dirty = if self.canvas.is_dirty() { " •" } else { "" };
         self.window.set_title(Some(&format!("{name}{dirty} — ink")));
     }
@@ -87,13 +89,14 @@ impl App {
     }
 }
 
-fn default_name() -> String {
+/// `drawing_<word-name>_<date>_<time>.jxl`
+fn default_name(word_name: &str) -> String {
     let stamp = glib::DateTime::now_local()
         .ok()
         .and_then(|d| d.format("%Y-%m-%d_%H-%M-%S").ok())
         .map(|s| s.to_string())
-        .unwrap_or_else(|| "untitled".into());
-    format!("drawing_{stamp}.jxl")
+        .unwrap_or_else(|| "undated".into());
+    names::file_name(word_name, &stamp)
 }
 
 /// A cancelled dialog is not an error.
@@ -116,7 +119,8 @@ async fn save(app: Rc<App>) {
 }
 
 async fn save_inner(app: &Rc<App>) -> Result<(), String> {
-    let file = match app.dialog("Save drawing", Some(&default_name())).save_future(Some(&app.window)).await {
+    let suggested = default_name(&app.word_name.borrow());
+    let file = match app.dialog("Save drawing", Some(&suggested)).save_future(Some(&app.window)).await {
         Ok(f) => f,
         Err(e) if dismissed(&e) => return Ok(()),
         Err(e) => return Err(e.to_string()),
@@ -146,7 +150,6 @@ async fn save_inner(app: &Rc<App>) -> Result<(), String> {
 
     app.canvas.mark_saved(state_id);
     app.remember_dir(&file);
-    *app.file_name.borrow_mut() = path.file_name().map(|n| n.to_string_lossy().into_owned());
     app.update_title();
     Ok(())
 }
@@ -187,7 +190,9 @@ async fn open_inner(app: &Rc<App>) -> Result<(), String> {
 
     app.canvas.replace(data);
     app.remember_dir(&file);
-    *app.file_name.borrow_mut() = path.file_name().map(|n| n.to_string_lossy().into_owned());
+    // The drawing keeps the name it was saved under; a file from elsewhere gets a fresh one.
+    let name = path.file_name().and_then(|n| names::from_file_name(&n.to_string_lossy()));
+    *app.word_name.borrow_mut() = name.unwrap_or_else(names::random_name);
     app.update_title();
     Ok(())
 }
@@ -203,7 +208,7 @@ async fn new_file(app: Rc<App>) {
         || app.confirm("Discard unsaved changes?", "A new drawing replaces the current one.", "Discard and start new").await;
     if go {
         app.canvas.new_blank();
-        *app.file_name.borrow_mut() = None;
+        *app.word_name.borrow_mut() = names::random_name(); // a new canvas is a new drawing
         app.update_title();
     }
     app.busy.set(false);
@@ -215,7 +220,7 @@ fn build_ui(gtk_app: &gtk::Application) {
     let canvas = InkCanvas::new();
     let window = gtk::ApplicationWindow::builder()
         .application(gtk_app)
-        .title("untitled — ink")
+        .title("ink")
         .default_width(1280)
         .default_height(800)
         .child(&canvas)
@@ -227,13 +232,14 @@ fn build_ui(gtk_app: &gtk::Application) {
         busy: Cell::new(false),
         force_close: Cell::new(false),
         last_dir: RefCell::new(None),
-        file_name: RefCell::new(None),
+        word_name: RefCell::new(names::random_name()),
     });
 
     {
         let app = app.clone();
         canvas.connect_changed(move || app.update_title());
     }
+    app.update_title();
 
     // ---- keyboard ----
     let keys = gtk::EventControllerKey::new();

@@ -39,6 +39,13 @@ renamed over the target. Any failure deletes the temporary file, shows an error,
 existing file untouched. Encoding runs on a worker thread, so the UI never freezes.
 Opening treats pure white as blank paper, so save -> open is an exact visual round trip.
 
+## Drawing names
+Every canvas gets a random three-word name (e.g. `quiet-amber-fox`) shown in the title bar. Saving
+suggests `drawing_quiet-amber-fox_2026-11-01_12-00-00.jxl`, so every save of the same canvas shares
+the word name and only the date/time changes. Opening a file reads the name back from its file
+name (a file that wasn't saved by ink gets a fresh name); Ctrl+N starts a new name.
+The vocabulary is `assets/words.txt` (one word per line), compiled into the binary: edit it, rebuild.
+
 ## View and large drawings
 - A drawing always opens fitted to the window (Ctrl+N and Ctrl+E too); Home fits it again. Small
   drawings get the largest whole-number zoom that fits. Resizing the window refits an untouched
