@@ -39,6 +39,18 @@ renamed over the target. Any failure deletes the temporary file, shows an error,
 existing file untouched. Encoding runs on a worker thread, so the UI never freezes.
 Opening treats pure white as blank paper, so save -> open is an exact visual round trip.
 
+## View and large drawings
+- A drawing always opens fitted to the window (Ctrl+N and Ctrl+E too); Home fits it again. Small
+  drawings get the largest whole-number zoom that fits. Resizing the window refits an untouched
+  view, and keeps the centre of a view you moved.
+- Panning grabs a canvas point and keeps it under the pointer, so zooming mid-pan cannot make the
+  view jump. Wheel zoom anchors on the wheel event's own position.
+- Tiles are 256x256 (+16px gutter that mirrors the neighbours). The gutter is a whole number of
+  texels at every mip level down to 1/16 zoom (the minimum), so tile borders never show.
+  Each tile is drawn from its own snapped screen rectangle, so the picture is continuous across
+  borders at any zoom. Fewer, larger tiles keep a 7000x5000 drawing responsive; opening a file
+  builds its tiles on all CPU cores.
+
 ## Lost pen-up outside the window
 If the pen leaves the window (or the tablet's range) mid-stroke, the stroke ends there. Coming
 back while merely hovering draws nothing: a pen with zero pressure, or a mouse whose button is no

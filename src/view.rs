@@ -3,7 +3,8 @@
 //! Offsets are kept on whole screen pixels so the nearest-neighbour pixel grid
 //! never shimmers or blurs while panning.
 
-pub const MIN_ZOOM: f64 = 0.1;
+// 1/16: the lowest zoom at which the tile mip chain is still exactly aligned (see doc.rs).
+pub const MIN_ZOOM: f64 = 1.0 / 16.0;
 pub const MAX_ZOOM: f64 = 64.0;
 
 #[derive(Clone, Copy)]

@@ -7,8 +7,8 @@
 //!     into every tile whose buffer contains it, so gutters are always exact. The
 //!     renderer draws each tile's texture slightly larger than the tile and clips
 //!     it to the tile rect, so bilinear/mipmap filtering near a tile edge reads real
-//!     neighbour pixels instead of clamping: no seams, at any zoom. (GUTTER = 8 is
-//!     a multiple of the mip texel size down to ~1/8 zoom, so mip levels stay aligned.)
+//!     neighbour pixels instead of clamping: no seams, at any zoom. (GUTTER = 16 is
+//!     a multiple of the mip texel size down to 1/16 zoom, so mip levels stay aligned.)
 //!   * Each tile owns one GPU texture, rebuilt only when the tile changed.
 //!
 //! Undo / redo
@@ -24,8 +24,12 @@ use crate::tool::pixel;
 use gtk4::{gdk, glib};
 use std::collections::VecDeque;
 
-pub const TILE: i32 = 128;
-pub const GUTTER: i32 = 8;
+// 256 + 2*16 = 288 = 9 * 2^5: every mip level of a tile texture down to 1/16 is an exact box
+// filter whose texel grid lines up with the tile border (the gutter is a whole number of
+// texels at every one of those levels), so neighbouring tiles agree on every pixel they share.
+// Larger tiles also mean 4x fewer tiles (draw nodes, textures) than 128 did.
+pub const TILE: i32 = 256;
+pub const GUTTER: i32 = 16;
 pub const BUF: i32 = TILE + 2 * GUTTER;
 const BUF_PIX: usize = (BUF * BUF) as usize;
 
@@ -377,49 +381,63 @@ impl Doc {
     }
 }
 
-/// Build tile data from decoded RGBA8 pixels (runs on a worker thread).
-/// Opaque pure white becomes "blank" (it is the paper), which keeps tiles sparse
-/// and makes save -> open an exact visual round trip.
+/// Build tile data from decoded RGBA8 pixels (runs on a worker thread, and spreads the
+/// tiles over all cores). Opaque pure white becomes "blank" (it is the paper), which keeps
+/// tiles sparse and makes save -> open an exact visual round trip.
 pub fn data_from_rgba(w: i32, h: i32, rgba: &[u8]) -> DocData {
     assert_eq!(rgba.len(), w as usize * h as usize * 4);
     let (tw, th) = ((w + TILE - 1) / TILE, (h + TILE - 1) / TILE);
-    let mut tiles = Vec::with_capacity((tw * th) as usize);
-    for ty in 0..th {
-        for tx in 0..tw {
-            let (ox, oy) = (tx * TILE - GUTTER, ty * TILE - GUTTER);
-            let mut buf = vec![0u32; BUF_PIX];
-            let mut any = false;
-            for by in 0..BUF {
-                let gy = oy + by;
-                if gy < 0 || gy >= h {
-                    continue;
+    let n = (tw * th) as usize;
+    let mut tiles: Vec<Option<Vec<u32>>> = (0..n).map(|_| None).collect();
+    let threads = std::thread::available_parallelism().map_or(1, |t| t.get()).clamp(1, 16);
+    let per = ((n + threads - 1) / threads).max(1);
+    std::thread::scope(|s| {
+        for (ci, chunk) in tiles.chunks_mut(per).enumerate() {
+            s.spawn(move || {
+                for (j, slot) in chunk.iter_mut().enumerate() {
+                    let i = (ci * per + j) as i32;
+                    *slot = build_tile(i % tw, i / tw, w, h, rgba);
                 }
-                for bx in 0..BUF {
-                    let gx = ox + bx;
-                    if gx < 0 || gx >= w {
-                        continue;
-                    }
-                    let i = (gy as usize * w as usize + gx as usize) * 4;
-                    let (r, g, b, a) = (rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]);
-                    let v = match a {
-                        0 => 0,
-                        255 if r == 255 && g == 255 && b == 255 => 0,
-                        255 => pixel(r, g, b, 255),
-                        _ => {
-                            let m = |c: u8| ((c as u32 * a as u32 + 127) / 255) as u8;
-                            pixel(m(r), m(g), m(b), a)
-                        }
-                    };
-                    if v != 0 {
-                        any = true;
-                        buf[(by * BUF + bx) as usize] = v;
-                    }
+            });
+        }
+    });
+    DocData { w, h, tiles }
+}
+
+/// One tile buffer (inner area + gutter copied from the neighbours), None if it is all paper.
+fn build_tile(tx: i32, ty: i32, w: i32, h: i32, rgba: &[u8]) -> Option<Vec<u32>> {
+    let (ox, oy) = (tx * TILE - GUTTER, ty * TILE - GUTTER);
+    let (bx0, bx1) = ((-ox).max(0), (w - ox).min(BUF));
+    if bx0 >= bx1 {
+        return None;
+    }
+    let mut buf = vec![0u32; BUF_PIX];
+    let mut any = false;
+    for by in 0..BUF {
+        let gy = oy + by;
+        if gy < 0 || gy >= h {
+            continue;
+        }
+        let row = gy as usize * w as usize;
+        for bx in bx0..bx1 {
+            let i = (row + (ox + bx) as usize) * 4;
+            let (r, g, b, a) = (rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]);
+            let v = match a {
+                0 => 0,
+                255 if r == 255 && g == 255 && b == 255 => 0,
+                255 => pixel(r, g, b, 255),
+                _ => {
+                    let m = |c: u8| ((c as u32 * a as u32 + 127) / 255) as u8;
+                    pixel(m(r), m(g), m(b), a)
                 }
+            };
+            if v != 0 {
+                any = true;
+                buf[(by * BUF + bx) as usize] = v;
             }
-            tiles.push(any.then_some(buf));
         }
     }
-    DocData { w, h, tiles }
+    any.then_some(buf)
 }
 
 #[cfg(test)]
@@ -509,25 +527,27 @@ mod tests {
         let mut d = Doc::new(300, 260);
         // A closed 60x60 box outline, drawn as four thin bars.
         d.begin_stroke();
-        d.fill_rect(IRect { x0: 100, y0: 100, x1: 160, y1: 102 }, INK);
-        d.fill_rect(IRect { x0: 100, y0: 158, x1: 160, y1: 160 }, INK);
-        d.fill_rect(IRect { x0: 100, y0: 100, x1: 102, y1: 160 }, INK);
-        d.fill_rect(IRect { x0: 158, y0: 100, x1: 160, y1: 160 }, INK);
+        // (x 230..290 straddles the tile border at 256)
+        d.fill_rect(IRect { x0: 230, y0: 100, x1: 290, y1: 102 }, INK);
+        d.fill_rect(IRect { x0: 230, y0: 158, x1: 290, y1: 160 }, INK);
+        d.fill_rect(IRect { x0: 230, y0: 100, x1: 232, y1: 160 }, INK);
+        d.fill_rect(IRect { x0: 288, y0: 100, x1: 290, y1: 160 }, INK);
         assert!(d.end_stroke());
         let before = d.flatten_rgb();
         let other = 0x0202_0202;
-        assert!(d.flood_fill(130, 130, other));
-        assert_eq!(d.pixel_at(130, 130), other);
-        assert_eq!(d.pixel_at(102, 102), other);
-        assert_eq!(d.pixel_at(101, 130), INK); // the wall is untouched
+        assert!(d.flood_fill(260, 130, other));
+        assert_eq!(d.pixel_at(260, 130), other);
+        assert_eq!(d.pixel_at(250, 130), other); // both sides of the tile border
+        assert_eq!(d.pixel_at(232, 102), other);
+        assert_eq!(d.pixel_at(231, 130), INK); // the wall is untouched
         assert_eq!(d.pixel_at(50, 50), 0); // outside is untouched
-        assert!(!d.flood_fill(130, 130, other)); // same colour: nothing to do
+        assert!(!d.flood_fill(260, 130, other)); // same colour: nothing to do
         assert!(d.undo());
         assert_eq!(d.flatten_rgb(), before);
         // Filling the outside covers the rest of the canvas but not the box.
         assert!(d.flood_fill(5, 5, other));
         assert_eq!(d.pixel_at(299, 259), other);
-        assert_eq!(d.pixel_at(130, 130), 0);
+        assert_eq!(d.pixel_at(260, 130), 0);
     }
 
     #[test]

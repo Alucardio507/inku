@@ -19,7 +19,7 @@ use crate::{
     doc::{self, Doc, DocData},
     stroke::Stroke,
     tool::{brush_px, Style, Tool, MAX_SCALE, MIN_SCALE},
-    view::View,
+    view::{View, MAX_ZOOM, MIN_ZOOM},
 };
 use gtk4 as gtk;
 use gtk::{gdk, glib, graphene, gsk, prelude::*, subclass::prelude::*};
@@ -28,6 +28,7 @@ use std::rc::Rc;
 
 const ZOOM_SPEED: f64 = 0.2; // per wheel notch, exponential
 const BRUSH_SPEED: f64 = 0.15; // Ctrl+wheel, per notch, exponential
+const FIT_MARGIN: f64 = 12.0; // screen px kept free around the canvas when fitting
 const DEFAULT_W: i32 = 2048;
 const DEFAULT_H: i32 = 2048;
 const BACKDROP: (f32, f32, f32) = (0.13, 0.13, 0.14);
@@ -44,6 +45,9 @@ pub(crate) struct State {
     doc: Doc,
     view: View,
     view_ready: bool,
+    /// The view is still the automatic "fit the window" one (until the user zooms or pans).
+    fit: bool,
+    last_size: (i32, i32),
     /// Tool used when the pen's eraser end isn't active. A toolbar sets this.
     tool: Tool,
     /// Brush size multiplier per tool (Ctrl+scroll), indexed by `Tool::index`.
@@ -51,7 +55,7 @@ pub(crate) struct State {
     mode: Mode,
     button: u32, // button that started the current Draw/Pan
     space: bool,
-    pan_from: (f64, f64, f64, f64), // pointer x,y + view offset x,y at pan start
+    pan_anchor: (f64, f64), // canvas point that was under the pointer when the pan began
     pointer: (f64, f64),
     inside: bool,
     hover_eraser: bool,
@@ -71,12 +75,14 @@ impl State {
             doc,
             view: View::new(),
             view_ready: false,
+            fit: true,
+            last_size: (0, 0),
             tool: Tool::Pen,
             scale: [1.0; 2],
             mode: Mode::Idle,
             button: 0,
             space: false,
-            pan_from: (0.0, 0.0, 0.0, 0.0),
+            pan_anchor: (0.0, 0.0),
             pointer: (0.0, 0.0),
             inside: false,
             hover_eraser: false,
@@ -96,17 +102,42 @@ impl State {
         if self.hover_eraser { Tool::Eraser } else { self.tool }
     }
 
-    fn reset_view(&mut self, w: i32, h: i32) {
-        self.view.zoom = 1.0;
-        self.view
-            .center(w as f64, h as f64, self.doc.width() as f64, self.doc.height() as f64);
+    /// Zoom and centre so the whole canvas is visible: exact fit for big drawings, the largest
+    /// whole-number zoom (>= 1) for small ones. Not applied until the widget has a size.
+    fn fit_view(&mut self, w: i32, h: i32) {
+        if w <= 0 || h <= 0 {
+            self.view_ready = false; // the first snapshot will do it
+            return;
+        }
+        let (cw, ch) = (self.doc.width() as f64, self.doc.height() as f64);
+        let fit = ((w as f64 - 2.0 * FIT_MARGIN) / cw).min((h as f64 - 2.0 * FIT_MARGIN) / ch);
+        let z = if fit >= 1.0 { fit.floor() } else { fit };
+        self.view.zoom = z.clamp(MIN_ZOOM, MAX_ZOOM);
+        self.view.center(w as f64, h as f64, cw, ch);
+        self.fit = true;
+        self.view_ready = true;
+        self.last_size = (w, h);
     }
 
-    fn ensure_view(&mut self, w: i32, h: i32) {
-        if !self.view_ready && w > 0 && h > 0 {
-            self.reset_view(w, h);
-            self.view_ready = true;
+    /// Called with the widget size on every frame: first-time fit, and window resizes.
+    /// An untouched (fitted) view is re-fitted; a view the user moved keeps looking at the
+    /// same centre instead of sliding towards the top-left corner.
+    fn sync_size(&mut self, w: i32, h: i32) {
+        if w <= 0 || h <= 0 {
+            return;
         }
+        if !self.view_ready {
+            self.fit_view(w, h);
+        } else if (w, h) != self.last_size {
+            if self.fit {
+                self.fit_view(w, h);
+            } else {
+                let (lw, lh) = self.last_size;
+                let (ox, oy) = (self.view.ox + (w - lw) as f64 * 0.5, self.view.oy + (h - lh) as f64 * 0.5);
+                self.view.set_offset(ox, oy);
+            }
+        }
+        self.last_size = (w, h);
     }
 
     // ---- input -------------------------------------------------------------
@@ -133,7 +164,7 @@ impl State {
             }
             // Space+left, middle button (also a pen barrel button mapped to middle click): pan.
             1 | 2 => {
-                self.pan_from = (x, y, self.view.ox, self.view.oy);
+                self.pan_anchor = self.view.to_canvas(x, y);
                 self.mode = Mode::Pan;
                 self.button = button;
             }
@@ -161,8 +192,14 @@ impl State {
                 }
             }
             Mode::Pan => {
-                let (px, py, ox, oy) = self.pan_from;
-                self.view.set_offset(ox + x - px, oy + y - py);
+                // Keep the grabbed canvas point under the pointer. (Offsetting by the mouse
+                // delta instead would teleport the view if the wheel zoomed mid-pan.)
+                let (ax, ay) = self.pan_anchor;
+                let (ox, oy) = (x - self.view.sx() * ax, y - self.view.sy() * ay);
+                if (ox.round(), oy.round()) != (self.view.ox, self.view.oy) {
+                    self.view.set_offset(ox, oy);
+                    self.fit = false;
+                }
             }
         }
     }
@@ -233,9 +270,9 @@ impl State {
             &graphene::Rect::new(px0 as f32, py0 as f32, (px1 - px0) as f32, (py1 - py0) as f32),
         );
 
-        // Tiles that intersect the region.
-        let (ax, ay) = v.to_canvas(rx0 as f64, ry0 as f64);
-        let (bx, by) = v.to_canvas(rx1 as f64, ry1 as f64);
+        // Tiles that intersect the region (1px of slack: snapped tile rects can poke out).
+        let (ax, ay) = v.to_canvas(rx0 as f64 - 1.0, ry0 as f64 - 1.0);
+        let (bx, by) = v.to_canvas(rx1 as f64 + 1.0, ry1 as f64 + 1.0);
         let t = doc::TILE as f64;
         let (tw, th) = self.doc.tile_grid();
         let tx0 = ((ax.min(bx) / t).floor() as i32).max(0);
@@ -244,28 +281,43 @@ impl State {
         let ty1 = ((ay.max(by) / t).floor() as i32).min(th - 1);
 
         let filter = if v.zoom >= 1.0 { gsk::ScalingFilter::Nearest } else { gsk::ScalingFilter::Trilinear };
+        let mirrored = v.flip_x || v.flip_y;
         let (fx, fy) = (v.sx().signum() as f32, v.sy().signum() as f32);
-        let size = (doc::BUF as f64 * v.zoom) as f32;
+        let (buf, gut) = (doc::BUF as f64, doc::GUTTER as f64);
 
         for ty in ty0..=ty1 {
             for tx in tx0..=tx1 {
                 let Some(tex) = self.doc.tile_texture(tx, ty) else { continue };
-                // The tile's own rectangle, snapped to whole pixels (shared edges: no gaps).
-                let (sx0, sy0, sx1, sy1) = v.screen_rect(
-                    (tx * doc::TILE) as f64,
-                    (ty * doc::TILE) as f64,
-                    ((tx + 1) * doc::TILE).min(cw) as f64,
-                    ((ty + 1) * doc::TILE).min(ch) as f64,
-                );
-                // The texture (tile + gutter) at its exact, unsnapped place, so the pixel
-                // mapping is identical in every tile; the clip hides the gutter.
-                let (ox, oy) = v.to_screen((tx * doc::TILE - doc::GUTTER) as f64, (ty * doc::TILE - doc::GUTTER) as f64);
+                // The tile's canvas rect, and where it lands on screen (snapped to whole
+                // pixels; neighbours share the exact same snapped edge: no gaps, no overlap).
+                let (c0x, c0y) = ((tx * doc::TILE) as f64, (ty * doc::TILE) as f64);
+                let (c1x, c1y) = (((tx + 1) * doc::TILE).min(cw) as f64, ((ty + 1) * doc::TILE).min(ch) as f64);
+                let (sx0, sy0, sx1, sy1) = v.screen_rect(c0x, c0y, c1x, c1y);
+                if sx1 <= sx0 || sy1 <= sy0 {
+                    continue;
+                }
+                // Place the texture (tile + gutter) from those SAME snapped edges, so the
+                // picture is continuous across every tile border whatever the zoom is.
+                // The gutter lies on the far side of the tile when the view is mirrored.
+                let (kx, ky) = ((sx1 - sx0) / (c1x - c0x), (sy1 - sy0) / (c1y - c0y));
+                let qx = if v.flip_x { sx0 - (buf - gut - (c1x - c0x)) * kx } else { sx0 - gut * kx };
+                let qy = if v.flip_y { sy0 - (buf - gut - (c1y - c0y)) * ky } else { sy0 - gut * ky };
+                let (qw, qh) = (buf * kx, buf * ky);
+
                 snap.push_clip(&graphene::Rect::new(sx0 as f32, sy0 as f32, (sx1 - sx0) as f32, (sy1 - sy0) as f32));
-                snap.save();
-                snap.translate(&graphene::Point::new(ox as f32, oy as f32));
-                snap.scale(fx, fy); // mirrored views flip the texture
-                snap.append_scaled_texture(&tex, filter, &graphene::Rect::new(0.0, 0.0, size, size));
-                snap.restore();
+                if mirrored {
+                    snap.save();
+                    snap.translate(&graphene::Point::new((qx + qw * 0.5) as f32, (qy + qh * 0.5) as f32));
+                    snap.scale(fx, fy);
+                    snap.append_scaled_texture(
+                        &tex,
+                        filter,
+                        &graphene::Rect::new((-qw * 0.5) as f32, (-qh * 0.5) as f32, qw as f32, qh as f32),
+                    );
+                    snap.restore();
+                } else {
+                    snap.append_scaled_texture(&tex, filter, &graphene::Rect::new(qx as f32, qy as f32, qw as f32, qh as f32));
+                }
                 snap.pop();
             }
         }
@@ -371,7 +423,10 @@ mod imp {
                     if c.current_event_state().contains(gdk::ModifierType::CONTROL_MASK) {
                         w.resize_brush(dy); // Ctrl + wheel: brush size
                     } else {
-                        w.zoom(dy);
+                        // Zoom around where the wheel event happened, not where some earlier
+                        // motion event (possibly from another device) last left the pointer.
+                        let at = c.current_event().and_then(|e| e.position()).map(|(sx, sy)| w.imp().to_widget(sx, sy));
+                        w.zoom(dy, at);
                     }
                 }
                 glib::Propagation::Stop
@@ -388,7 +443,7 @@ mod imp {
                 return;
             }
             let mut st = self.state.borrow_mut();
-            st.ensure_view(w, h);
+            st.sync_size(w, h);
             let cursor = st.cursor_spec();
             st.draw_scene(snapshot, (0.0, 0.0, w as f32, h as f32));
             if let Some(c) = cursor {
@@ -587,8 +642,9 @@ impl InkCanvas {
         self.queue_draw();
     }
 
+    /// Home: fit the whole canvas in the window.
     pub fn reset_view(&self) {
-        self.imp().state.borrow_mut().reset_view(self.width(), self.height());
+        self.imp().state.borrow_mut().fit_view(self.width(), self.height());
         self.queue_draw();
     }
 
@@ -604,11 +660,16 @@ impl InkCanvas {
         self.queue_draw();
     }
 
-    fn zoom(&self, notches: f64) {
+    /// Wheel zoom around `at` (the wheel event's own position), else the last known pointer.
+    fn zoom(&self, notches: f64, at: Option<(f64, f64)>) {
         {
             let mut st = self.imp().state.borrow_mut();
+            if let Some(p) = at {
+                st.pointer = p;
+            }
             let (px, py) = st.pointer;
             st.view.zoom_at(px, py, (-notches * ZOOM_SPEED).exp());
+            st.fit = false;
         }
         self.queue_draw();
     }
@@ -687,8 +748,7 @@ impl InkCanvas {
             st.saved_id = st.doc.state_id();
             st.mode = Mode::Idle;
             st.stroke = None;
-            st.reset_view(self.width(), self.height());
-            st.view_ready = true;
+            st.fit_view(self.width(), self.height()); // every new drawing opens fitted
         }
         self.refresh_cursor();
         self.queue_draw();
