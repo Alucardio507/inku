@@ -4,8 +4,10 @@ version = "0.2.0"
 edition = "2021"
 
 [dependencies]
-# v4_10: Snapshot::append_scaled_texture (GPU nearest/trilinear scaling), FileDialog, AlertDialog.
-gtk4 = { version = "0.9", features = ["v4_10"] }
+# v4_16: GdkMemoryTextureBuilder (update-texture / update-region: GTK re-renders only the changed
+# part of a tile texture). Also covers v4_10 (Snapshot::append_scaled_texture, FileDialog, AlertDialog).
+# Needs GTK >= 4.16 installed; the newest bindings are used so we get their fixes and speedups.
+gtk4 = { version = "0.11", features = ["v4_16"] }
 # JPEG XL via libjxl (system library, see flake.nix). Add `features = ["vendored"]` to build it from source instead.
 jpegxl-rs = "0.11"
 

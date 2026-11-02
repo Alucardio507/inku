@@ -12,16 +12,17 @@
 //!   * Each tile owns one GPU texture, rebuilt only when the tile changed.
 //!
 //! Undo / redo
-//!   * While a stroke is drawn, the first write to a tile saves a copy of it. When
-//!     the stroke ends, each copy is cropped to the bounding box that actually
-//!     changed and stored as a `Patch`.
+//!   * While a stroke is drawn, the first write to a tile saves a copy of it (nothing at
+//!     all for a tile the stroke itself creates: it was blank). When the stroke ends, each
+//!     copy is cropped to the bounding box that actually changed and stored as a `Patch`
+//!     (a patch of blank pixels stores no pixels). That diffing runs on all CPU cores.
 //!   * Undo and redo are the same operation: swap the patch with the tile's pixels.
 //!     Cost is proportional to what the stroke touched, never to the canvas size.
 //!   * Memory is bounded by MAX_UNDO_STEPS and MAX_UNDO_BYTES.
 
 use crate::raster::{hull_rows, IRect};
 use crate::tool::pixel;
-use gtk4::{gdk, glib};
+use gtk4::{cairo, gdk, glib};
 use std::collections::VecDeque;
 
 // 256 + 2*16 = 288 = 9 * 2^5: every mip level of a tile texture down to 1/16 is an exact box
@@ -41,6 +42,110 @@ fn fdiv(a: i32, b: i32) -> i32 {
     a.div_euclid(b)
 }
 
+/// Below this many pixels (or tiles) a job is not worth waking other threads for.
+const PARALLEL_MIN_PIXELS: usize = 1 << 20;
+const PARALLEL_MIN_ITEMS: usize = 8;
+
+fn workers() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get()).min(16)
+}
+
+/// Run `f` on every item, spread over the CPU cores (scoped threads: no dependency, no
+/// 'static, panics propagate). Items must be independent.
+fn par_each<T: Send>(items: &mut [T], f: impl Fn(&mut T) + Sync) {
+    let n = workers().min(items.len());
+    if n <= 1 {
+        items.iter_mut().for_each(f);
+        return;
+    }
+    let per = items.len().div_ceil(n);
+    std::thread::scope(|s| {
+        for chunk in items.chunks_mut(per) {
+            let f = &f;
+            s.spawn(move || chunk.iter_mut().for_each(f));
+        }
+    });
+}
+
+/// `items.iter().map(f).collect()`, spread over the CPU cores when there are enough items.
+fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let n = if items.len() < PARALLEL_MIN_ITEMS { 1 } else { workers().min(items.len()) };
+    if n <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let per = items.len().div_ceil(n);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = items
+            .chunks(per)
+            .map(|chunk| {
+                let f = &f;
+                s.spawn(move || chunk.iter().map(f).collect::<Vec<R>>())
+            })
+            .collect();
+        handles.into_iter().flat_map(|h| h.join().expect("worker thread panicked")).collect()
+    })
+}
+
+/// One touched tile at the end of a stroke: what it was, where it was written, what it is now.
+struct Diff<'a> {
+    idx: usize,
+    backup: &'a Backup,
+    r: IRect,
+    pix: &'a [u32],
+}
+
+/// The undo patch for a tile (None if the stroke left it unchanged).
+fn diff_patch(d: &Diff) -> Option<Patch> {
+    let r = d.r;
+    let (w, h) = ((r.x1 - r.x0).max(0) as usize, (r.y1 - r.y0).max(0) as usize);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    match d.backup {
+        // It was blank: the stroke changed it if anything non-blank is in the box now.
+        Backup::Blank => {
+            let changed = (r.y0..r.y1).any(|y| {
+                let a = (y * BUF + r.x0) as usize;
+                d.pix[a..a + w].iter().any(|&p| p != 0)
+            });
+            changed.then(|| Patch { tile: d.idx, r, data: None })
+        }
+        Backup::Copy(before) => {
+            let mut data = Vec::with_capacity(w * h);
+            let mut same = true;
+            for y in r.y0..r.y1 {
+                let a = (y * BUF + r.x0) as usize;
+                same &= before[a..a + w] == d.pix[a..a + w];
+                data.extend_from_slice(&before[a..a + w]);
+            }
+            if same {
+                None
+            } else {
+                // Painting over paper is the common case: its undo data is all blank.
+                let blank = data.iter().all(|&p| p == 0);
+                Some(Patch { tile: d.idx, r, data: if blank { None } else { Some(data) } })
+            }
+        }
+        Backup::None => None,
+    }
+}
+
+/// A cairo region covering `r` (None if `r` is empty, which means "no information").
+fn damage_region(r: IRect) -> Option<cairo::Region> {
+    if r.x1 <= r.x0 || r.y1 <= r.y0 {
+        return None;
+    }
+    Some(cairo::Region::create_rectangle(&cairo::RectangleInt::new(r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0)))
+}
+
+/// Fill the rows of buffer-coordinate rectangle `l` in one tile buffer.
+fn write_rows(pix: &mut [u32], l: IRect, v: u32) {
+    for y in l.y0..l.y1 {
+        let b = (y * BUF) as usize;
+        pix[b + l.x0 as usize..b + l.x1 as usize].fill(v);
+    }
+}
+
 fn as_bytes(p: &[u32]) -> &[u8] {
     // SAFETY: u32 -> u8 never violates alignment or validity; length is scaled by 4.
     unsafe { std::slice::from_raw_parts(p.as_ptr() as *const u8, p.len() * 4) }
@@ -49,10 +154,14 @@ fn as_bytes(p: &[u32]) -> &[u8] {
 struct Tile {
     /// BUF x BUF premultiplied RGBA pixels (inner TILE x TILE area at offset GUTTER).
     pix: Vec<u32>,
-    tex: Option<gdk::MemoryTexture>,
+    tex: Option<gdk::Texture>,
+    /// The pixels changed since `tex` was built.
     dirty: bool,
-    /// Copy taken on first write during the current stroke (for undo).
-    backup: Option<Vec<u32>>,
+    /// Where (buffer coordinates), since `tex` was built. Handed to GTK with the next texture
+    /// so it only re-renders and re-uploads that part. EMPTY + `dirty` = "everything".
+    damage: IRect,
+    /// What the tile looked like before the current stroke touched it (for undo).
+    backup: Backup,
     /// Bounding box written during the current stroke, in buffer coordinates.
     touch: IRect,
 }
@@ -60,17 +169,27 @@ struct Tile {
 impl Tile {
     fn from_pixels(pix: Vec<u32>) -> Self {
         debug_assert_eq!(pix.len(), BUF_PIX);
-        Tile { pix, tex: None, dirty: true, backup: None, touch: IRect::EMPTY }
+        Tile { pix, tex: None, dirty: true, damage: IRect::EMPTY, backup: Backup::None, touch: IRect::EMPTY }
     }
     fn blank() -> Self {
         Self::from_pixels(vec![0; BUF_PIX])
     }
 }
 
+/// The state of a tile before the current stroke.
+enum Backup {
+    /// Not touched by this stroke (yet).
+    None,
+    /// The stroke created the tile: it was entirely blank, so there is nothing to copy.
+    Blank,
+    Copy(Vec<u32>),
+}
+
 struct Patch {
     tile: usize,
     r: IRect, // buffer coordinates
-    data: Vec<u32>,
+    /// The pixels of `r` to swap in; `None` = all blank (costs no memory).
+    data: Option<Vec<u32>>,
 }
 
 struct Entry {
@@ -152,10 +271,75 @@ impl Doc {
         self.in_stroke = true;
     }
 
+    /// Fill a rectangle. Walks tile by tile (not row by row), and a big one is written by all
+    /// CPU cores at once: the first dab of a huge brush can be most of the canvas.
     pub fn fill_rect(&mut self, r: IRect, v: u32) {
-        for y in r.y0..r.y1 {
-            self.fill_span(y, r.x0, r.x1, v);
+        let (xa, xb, ya, yb) = (r.x0.max(0), r.x1.min(self.w), r.y0.max(0), r.y1.min(self.h));
+        if xa >= xb || ya >= yb {
+            return;
         }
+        let tx0 = fdiv(xa - GUTTER, TILE).max(0);
+        let tx1 = fdiv(xb - 1 + GUTTER, TILE).min(self.tw - 1);
+        let ty0 = fdiv(ya - GUTTER, TILE).max(0);
+        let ty1 = fdiv(yb - 1 + GUTTER, TILE).min(self.th - 1);
+
+        // Bookkeeping (creating tiles, undo copies) first, one tile at a time...
+        let mut jobs: Vec<(usize, IRect)> = Vec::new();
+        let mut area = 0usize;
+        for ty in ty0..=ty1 {
+            let oy = ty * TILE - GUTTER;
+            let (ly0, ly1) = (ya.max(oy) - oy, yb.min(oy + BUF) - oy);
+            for tx in tx0..=tx1 {
+                let ox = tx * TILE - GUTTER;
+                let (lx0, lx1) = (xa.max(ox) - ox, xb.min(ox + BUF) - ox);
+                if lx0 >= lx1 || ly0 >= ly1 {
+                    continue;
+                }
+                let local = IRect { x0: lx0, y0: ly0, x1: lx1, y1: ly1 };
+                let idx = (ty * self.tw + tx) as usize;
+                self.tile_for_write(idx, local);
+                area += ((lx1 - lx0) * (ly1 - ly0)) as usize;
+                jobs.push((idx, local));
+            }
+        }
+
+        // ...then the pixels. Each tile buffer is independent, so big fills run in parallel.
+        if jobs.len() >= 4 && area >= PARALLEL_MIN_PIXELS {
+            let mut work: Vec<(&mut [u32], IRect)> = Vec::with_capacity(jobs.len());
+            let mut tiles = self.tiles.iter_mut().enumerate();
+            for (idx, local) in &jobs {
+                let slot = tiles.by_ref().find(|(i, _)| i == idx).map(|(_, s)| s);
+                if let Some(t) = slot.and_then(|s| s.as_deref_mut()) {
+                    work.push((t.pix.as_mut_slice(), *local));
+                }
+            }
+            par_each(&mut work, |(pix, local)| write_rows(pix, *local, v));
+        } else {
+            for (idx, local) in &jobs {
+                if let Some(t) = self.tiles[*idx].as_deref_mut() {
+                    write_rows(&mut t.pix, *local, v);
+                }
+            }
+        }
+    }
+
+    /// The tile at `idx` (created blank if missing), made ready to be written inside `local`
+    /// (buffer coordinates): undo bookkeeping for the current stroke, and marked for a new texture.
+    fn tile_for_write(&mut self, idx: usize, local: IRect) -> &mut Tile {
+        let is_new = self.tiles[idx].is_none();
+        let tile = self.tiles[idx].get_or_insert_with(|| Box::new(Tile::blank()));
+        if self.in_stroke {
+            if matches!(tile.backup, Backup::None) {
+                // A tile this stroke creates was blank: no need to copy 330 KB of zeros.
+                tile.backup = if is_new { Backup::Blank } else { Backup::Copy(tile.pix.clone()) };
+                tile.touch = IRect::EMPTY;
+                self.touched.push(idx);
+            }
+            tile.touch = tile.touch.union(local);
+        }
+        tile.dirty = true;
+        tile.damage = tile.damage.union(local);
+        tile
     }
 
     /// Fill everything swept between squares `a` and `b`. (Strokes use `extend_hull`; this is
@@ -206,18 +390,9 @@ impl Doc {
                     continue;
                 }
                 let idx = (ty * self.tw + tx) as usize;
-                let tile = self.tiles[idx].get_or_insert_with(|| Box::new(Tile::blank()));
-                if self.in_stroke {
-                    if tile.backup.is_none() {
-                        tile.backup = Some(tile.pix.clone());
-                        tile.touch = IRect::EMPTY;
-                        self.touched.push(idx);
-                    }
-                    tile.touch = tile.touch.union(IRect { x0: lx0, y0: ly, x1: lx1, y1: ly + 1 });
-                }
+                let tile = self.tile_for_write(idx, IRect { x0: lx0, y0: ly, x1: lx1, y1: ly + 1 });
                 let base = (ly * BUF) as usize;
                 tile.pix[base + lx0 as usize..base + lx1 as usize].fill(v);
-                tile.dirty = true;
             }
         }
     }
@@ -281,25 +456,30 @@ impl Doc {
             return false;
         }
         self.in_stroke = false;
-        let mut patches = Vec::new();
-        let mut bytes = 0;
+
+        // Take the saved copies out of the tiles...
+        let mut saved: Vec<(usize, Backup, IRect)> = Vec::new();
         for idx in std::mem::take(&mut self.touched) {
             let Some(tile) = self.tiles[idx].as_mut() else { continue };
-            let Some(backup) = tile.backup.take() else { continue };
-            let r = tile.touch;
-            let w = (r.x1 - r.x0) as usize;
-            let mut data = Vec::with_capacity(w * (r.y1 - r.y0) as usize);
-            let mut same = true;
-            for y in r.y0..r.y1 {
-                let a = (y * BUF + r.x0) as usize;
-                same &= backup[a..a + w] == tile.pix[a..a + w];
-                data.extend_from_slice(&backup[a..a + w]);
-            }
-            if !same {
-                bytes += data.len() * 4;
-                patches.push(Patch { tile: idx, r, data });
+            let backup = std::mem::replace(&mut tile.backup, Backup::None);
+            if !matches!(backup, Backup::None) {
+                saved.push((idx, backup, tile.touch));
             }
         }
+        // ...and find out, on all cores, what each stroke really changed.
+        let patches: Vec<Patch> = {
+            let diffs: Vec<Diff> = saved
+                .iter()
+                .map(|(idx, backup, r)| Diff {
+                    idx: *idx,
+                    backup,
+                    r: *r,
+                    pix: self.tiles[*idx].as_ref().expect("touched tile exists").pix.as_slice(),
+                })
+                .collect();
+            par_map(&diffs, diff_patch).into_iter().flatten().collect()
+        };
+        let bytes: usize = patches.iter().map(|p| p.data.as_ref().map_or(0, |d| d.len() * 4)).sum();
         if patches.is_empty() {
             return false;
         }
@@ -345,36 +525,66 @@ impl Doc {
 
     /// Exchange each patch with the tile pixels it covers (before <-> after).
     fn swap(&mut self, e: &mut Entry) {
+        let mut bytes = 0;
         for p in &mut e.patches {
             let tile = self.tiles[p.tile].as_mut().expect("patched tile exists");
             let w = (p.r.x1 - p.r.x0) as usize;
-            for (i, y) in (p.r.y0..p.r.y1).enumerate() {
-                let a = (y * BUF + p.r.x0) as usize;
-                tile.pix[a..a + w].swap_with_slice(&mut p.data[i * w..(i + 1) * w]);
+            let h = (p.r.y1 - p.r.y0) as usize;
+            match p.data.as_mut() {
+                Some(data) => {
+                    for (i, y) in (p.r.y0..p.r.y1).enumerate() {
+                        let a = (y * BUF + p.r.x0) as usize;
+                        tile.pix[a..a + w].swap_with_slice(&mut data[i * w..(i + 1) * w]);
+                    }
+                }
+                None => {
+                    // The patch is blank: keep what is there now, put blank pixels in.
+                    let mut now = Vec::with_capacity(w * h);
+                    for y in p.r.y0..p.r.y1 {
+                        let a = (y * BUF + p.r.x0) as usize;
+                        now.extend_from_slice(&tile.pix[a..a + w]);
+                        tile.pix[a..a + w].fill(0);
+                    }
+                    p.data = Some(now);
+                }
             }
+            if p.data.as_ref().is_some_and(|d| d.iter().all(|&v| v == 0)) {
+                p.data = None; // what we swapped out is blank: store nothing
+            }
+            bytes += p.data.as_ref().map_or(0, |d| d.len() * 4);
             tile.dirty = true;
+            tile.damage = tile.damage.union(p.r);
         }
+        e.bytes = bytes; // undo/redo can change how much a patch needs
     }
 
     // ---- output ------------------------------------------------------------
 
     /// GPU texture for a tile (BUF x BUF, gutter included), rebuilt only if it changed.
     /// `None` for blank tiles.
-    pub fn tile_texture(&mut self, tx: i32, ty: i32) -> Option<gdk::MemoryTexture> {
+    pub fn tile_texture(&mut self, tx: i32, ty: i32) -> Option<gdk::Texture> {
         if tx < 0 || ty < 0 || tx >= self.tw || ty >= self.th {
             return None;
         }
         let tile = self.tiles[(ty * self.tw + tx) as usize].as_mut()?;
         if tile.dirty || tile.tex.is_none() {
             let bytes = glib::Bytes::from(as_bytes(&tile.pix));
-            tile.tex = Some(gdk::MemoryTexture::new(
-                BUF,
-                BUF,
-                gdk::MemoryFormat::R8g8b8a8Premultiplied,
-                &bytes,
-                (BUF * 4) as usize,
-            ));
+            // (gtk4-rs 0.11's builder setters take `self` and return it: chain them.)
+            let mut b = gdk::MemoryTextureBuilder::new()
+                .set_bytes(Some(&bytes))
+                .set_width(BUF)
+                .set_height(BUF)
+                .set_stride((BUF * 4) as usize)
+                .set_format(gdk::MemoryFormat::R8g8b8a8Premultiplied);
+            // GTK 4.16+: say which part of the previous texture this one changes. GTK then only
+            // re-renders (and can re-upload) that part, instead of the whole tile, which at
+            // high zoom is the whole screen.
+            if let (Some(old), Some(region)) = (tile.tex.as_ref(), damage_region(tile.damage)) {
+                b = b.set_update_texture(Some(old)).set_update_region(Some(&region));
+            }
+            tile.tex = Some(b.build());
             tile.dirty = false;
+            tile.damage = IRect::EMPTY;
         }
         tile.tex.clone()
     }
@@ -383,22 +593,31 @@ impl Doc {
     pub fn flatten_rgb(&self) -> Vec<u8> {
         let (w, h) = (self.w as usize, self.h as usize);
         let mut out = vec![255u8; w * h * 3];
-        for ty in 0..self.th {
-            for tx in 0..self.tw {
-                let Some(tile) = self.tiles[(ty * self.tw + tx) as usize].as_ref() else { continue };
-                let (x0, y0) = (tx * TILE, ty * TILE);
-                for ly in 0..TILE.min(self.h - y0) {
-                    for lx in 0..TILE.min(self.w - x0) {
-                        let px = tile.pix[((ly + GUTTER) * BUF + lx + GUTTER) as usize].to_ne_bytes();
+        let (tw, th) = (self.tw, self.th);
+        let (cw, ch) = (self.w, self.h);
+        // Plain pixel slices (tiles themselves hold GPU objects and can't cross threads).
+        let pix: Vec<Option<&[u32]>> = self.tiles.iter().map(|t| t.as_ref().map(|t| t.pix.as_slice())).collect();
+        // One band of output rows per row of tiles, each filled by whichever core is free.
+        let mut bands: Vec<(i32, &mut [u8])> =
+            out.chunks_mut(TILE as usize * w * 3).enumerate().map(|(i, c)| (i as i32, c)).collect();
+        debug_assert_eq!(bands.len() as i32, th);
+        par_each(&mut bands, |(ty, band)| {
+            let y0 = *ty * TILE;
+            for tx in 0..tw {
+                let Some(p) = pix[(*ty * tw + tx) as usize] else { continue };
+                let x0 = tx * TILE;
+                for ly in 0..TILE.min(ch - y0) {
+                    for lx in 0..TILE.min(cw - x0) {
+                        let px = p[((ly + GUTTER) * BUF + lx + GUTTER) as usize].to_ne_bytes();
                         let inv = 255 - px[3]; // premultiplied over white: c + (1 - a)
-                        let o = ((y0 + ly) as usize * w + (x0 + lx) as usize) * 3;
-                        out[o] = px[0].saturating_add(inv);
-                        out[o + 1] = px[1].saturating_add(inv);
-                        out[o + 2] = px[2].saturating_add(inv);
+                        let o = (ly as usize * w + (x0 + lx) as usize) * 3;
+                        band[o] = px[0].saturating_add(inv);
+                        band[o + 1] = px[1].saturating_add(inv);
+                        band[o + 2] = px[2].saturating_add(inv);
                     }
                 }
             }
-        }
+        });
         out
     }
 }
@@ -536,6 +755,44 @@ mod tests {
             ext.end_stroke();
             assert_eq!(full.flatten_rgb(), ext.flatten_rgb());
         }
+    }
+
+    #[test]
+    fn painting_on_blank_paper_stores_no_undo_pixels() {
+        let mut d = Doc::new(600, 600);
+        d.begin_stroke();
+        d.fill_rect(IRect { x0: 10, y0: 10, x1: 500, y1: 500 }, INK);
+        assert!(d.end_stroke());
+        assert_eq!(d.undo_bytes, 0); // everything under the stroke was blank paper
+        let painted = d.flatten_rgb();
+        assert!(d.undo());
+        assert!(d.flatten_rgb().iter().all(|&b| b == 255));
+        assert!(d.redo());
+        assert_eq!(d.flatten_rgb(), painted);
+        assert_eq!(d.undo_bytes, 0);
+    }
+
+    #[test]
+    fn big_parallel_fill_matches_row_by_row_fill() {
+        let r = IRect { x0: -5, y0: 3, x1: 1490, y1: 1450 };
+        let mut a = Doc::new(1500, 1500);
+        a.begin_stroke();
+        a.fill_rect(r, INK); // big enough to be written by several threads
+        assert!(a.end_stroke());
+        let mut b = Doc::new(1500, 1500);
+        b.begin_stroke();
+        for y in r.y0..r.y1 {
+            b.fill_span(y, r.x0, r.x1, INK);
+        }
+        assert!(b.end_stroke());
+        assert_eq!(a.flatten_rgb(), b.flatten_rgb());
+        for (ta, tb) in a.tiles.iter().zip(&b.tiles) {
+            // every pixel of every tile buffer, gutters included
+            assert_eq!(ta.as_ref().map(|t| &t.pix), tb.as_ref().map(|t| &t.pix));
+        }
+        // and undoing it all restores blank paper
+        assert!(a.undo());
+        assert!(a.flatten_rgb().iter().all(|&v| v == 255));
     }
 
     #[test]

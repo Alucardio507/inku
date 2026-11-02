@@ -66,6 +66,19 @@ The vocabulary is `assets/words.txt` (one word per line), compiled into the bina
   borders at any zoom. Fewer, larger tiles keep a 7000x5000 drawing responsive; opening a file
   builds its tiles on all CPU cores.
 
+## Performance notes
+- Cost follows what changed, not the canvas size: sparse tiles; a stroke writes only the pixels
+  its move added; only touched tiles get a new texture.
+- Undo stores nothing for what was blank paper (the common case: drawing on empty canvas), and a
+  stroke that creates a tile never copies it. A huge brush on a huge canvas therefore costs no
+  undo memory for the paper it covers.
+- Big work uses every core (plain `std::thread::scope`, no dependency): big rectangle fills,
+  diffing the touched tiles when a stroke ends, flattening for save, building tiles on open.
+
+## Platform
+GTK >= 4.16 (bindings: gtk4-rs 0.11). Textures are rebuilt with GTK's update-region hint, and the
+build targets the local CPU (`.cargo/config.toml`; remove it for a portable binary).
+
 ## Lost pen-up outside the window
 If the pen leaves the window (or the tablet's range) mid-stroke, the stroke ends there. Coming
 back while merely hovering draws nothing: a pen with zero pressure, or a mouse whose button is no
