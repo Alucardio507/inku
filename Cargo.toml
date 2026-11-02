@@ -9,6 +9,11 @@ gtk4 = { version = "0.9", features = ["v4_10"] }
 # JPEG XL via libjxl (system library, see flake.nix). Add `features = ["vendored"]` to build it from source instead.
 jpegxl-rs = "0.11"
 
+# Pixel loops are painfully slow unoptimised, and a drawing app you can't draw in is no use for
+# testing: optimise `cargo build` / `cargo run` too (it keeps debug info and overflow checks).
+[profile.dev]
+opt-level = 3
+
 [profile.release]
 opt-level = 3
 lto = "fat"

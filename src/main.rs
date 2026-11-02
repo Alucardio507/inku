@@ -10,7 +10,9 @@
 //! Save ............ Ctrl+S  (lossless JPEG XL, system file dialog)
 //! Open ............ Ctrl+E  (JPEG XL, system file dialog)
 //! New ............. Ctrl+N  (blank canvas; asks before discarding unsaved changes)
-//! Brush size ...... Ctrl + scroll wheel (active tool: pen, or eraser while the pen is flipped)
+//! New, sized ...... Ctrl+Shift+N  (pick the canvas width and height)
+//! Pen / eraser .... E  (mouse and pen; the title bar says when the eraser is selected)
+//! Brush size ...... Ctrl + scroll wheel, or [ and ] (hold to keep going); 1px up to the whole canvas
 //! Fill ............ F  (flood-fill the area under the cursor with the active brush)
 
 mod canvas;
@@ -23,6 +25,7 @@ mod tool;
 mod view;
 
 use canvas::InkCanvas;
+use names::DrawingName;
 use gtk4 as gtk;
 use gtk::{gdk, gio, glib, prelude::*};
 use std::cell::{Cell, RefCell};
@@ -35,15 +38,16 @@ struct App {
     busy: Cell<bool>,
     force_close: Cell<bool>,
     last_dir: RefCell<Option<gio::File>>,
-    /// Three-word name of the drawing on the canvas; it goes into every file name it is saved as.
-    word_name: RefCell<String>,
+    /// Name of the drawing on the canvas (three words, unless it came from an odd file name).
+    name: RefCell<DrawingName>,
 }
 
 impl App {
     fn update_title(&self) {
-        let name = self.word_name.borrow().clone();
+        let name = self.name.borrow().title().to_string();
         let dirty = if self.canvas.is_dirty() { " •" } else { "" };
-        self.window.set_title(Some(&format!("{name}{dirty} — ink")));
+        let tool = if self.canvas.is_eraser() { " [eraser]" } else { "" };
+        self.window.set_title(Some(&format!("{name}{dirty}{tool} — ink")));
     }
 
     fn remember_dir(&self, file: &gio::File) {
@@ -89,14 +93,14 @@ impl App {
     }
 }
 
-/// `drawing_<word-name>_<date>_<time>.jxl`
-fn default_name(word_name: &str) -> String {
+/// The suggested file name for the drawing: `drawing_<word-name>_<date>_<time>.jxl`.
+fn default_name(name: &DrawingName) -> String {
     let stamp = glib::DateTime::now_local()
         .ok()
         .and_then(|d| d.format("%Y-%m-%d_%H-%M-%S").ok())
         .map(|s| s.to_string())
         .unwrap_or_else(|| "undated".into());
-    names::file_name(word_name, &stamp)
+    name.file_name(&stamp)
 }
 
 /// A cancelled dialog is not an error.
@@ -119,7 +123,7 @@ async fn save(app: Rc<App>) {
 }
 
 async fn save_inner(app: &Rc<App>) -> Result<(), String> {
-    let suggested = default_name(&app.word_name.borrow());
+    let suggested = default_name(&app.name.borrow());
     let file = match app.dialog("Save drawing", Some(&suggested)).save_future(Some(&app.window)).await {
         Ok(f) => f,
         Err(e) if dismissed(&e) => return Ok(()),
@@ -190,16 +194,16 @@ async fn open_inner(app: &Rc<App>) -> Result<(), String> {
 
     app.canvas.replace(data);
     app.remember_dir(&file);
-    // The drawing keeps the name it was saved under; a file from elsewhere gets a fresh one.
-    let name = path.file_name().and_then(|n| names::from_file_name(&n.to_string_lossy()));
-    *app.word_name.borrow_mut() = name.unwrap_or_else(names::random_name);
+    // The drawing takes the name its file carries (three words, or just the file's own name).
+    let name = path.file_name().map(|n| DrawingName::from_file_name(&n.to_string_lossy()));
+    *app.name.borrow_mut() = name.unwrap_or_else(DrawingName::random);
     app.update_title();
     Ok(())
 }
 
 // ---- new -------------------------------------------------------------------
 
-async fn new_file(app: Rc<App>) {
+async fn new_file(app: Rc<App>, size: Option<(i32, i32)>) {
     if app.busy.get() || app.canvas.is_drawing() {
         return;
     }
@@ -207,11 +211,132 @@ async fn new_file(app: Rc<App>) {
     let go = !app.canvas.is_dirty()
         || app.confirm("Discard unsaved changes?", "A new drawing replaces the current one.", "Discard and start new").await;
     if go {
-        app.canvas.new_blank();
-        *app.word_name.borrow_mut() = names::random_name(); // a new canvas is a new drawing
+        let (w, h) = size.unwrap_or((canvas::DEFAULT_W, canvas::DEFAULT_H));
+        app.canvas.new_blank(w, h);
+        *app.name.borrow_mut() = DrawingName::random(); // a new canvas is a new drawing
         app.update_title();
     }
     app.busy.set(false);
+}
+
+fn gcd(a: i32, b: i32) -> i32 {
+    if b == 0 { a.max(1) } else { gcd(b, a % b) }
+}
+
+/// What a size field shows right now, even if the number was typed and not confirmed yet.
+fn typed(sb: &gtk::SpinButton) -> i32 {
+    sb.text()
+        .trim()
+        .parse::<i32>()
+        .ok()
+        .filter(|v| *v >= 1)
+        .unwrap_or_else(|| sb.value_as_int())
+        .min(io::MAX_DIM as i32)
+}
+
+fn ratio_text(w: i32, h: i32) -> String {
+    let g = gcd(w, h);
+    format!("Ratio  {}:{}  ({:.2})", w / g, h / g, w as f64 / h.max(1) as f64)
+}
+
+/// Ctrl+Shift+N: ask for the canvas size (width, height, the ratio shown for information).
+fn new_sized(app: Rc<App>) {
+    if app.busy.get() || app.canvas.is_drawing() {
+        return;
+    }
+    app.busy.set(true);
+
+    let spin = |v: i32| {
+        let adj = gtk::Adjustment::new(v as f64, 1.0, io::MAX_DIM as f64, 1.0, 64.0, 0.0);
+        let s = gtk::SpinButton::new(Some(&adj), 1.0, 0);
+        s.set_numeric(true);
+        s
+    };
+    let (w, h) = (spin(canvas::DEFAULT_W), spin(canvas::DEFAULT_H));
+    let ratio = gtk::Label::new(Some(&ratio_text(canvas::DEFAULT_W, canvas::DEFAULT_H)));
+    ratio.set_halign(gtk::Align::Start);
+    for sb in [&w, &h] {
+        let (w, h, ratio) = (w.clone(), h.clone(), ratio.clone());
+        // `changed` fires on every keystroke (and on the +/- buttons); `value-changed` would
+        // only fire once the typed number is confirmed.
+        sb.connect_changed(move |_| ratio.set_text(&ratio_text(typed(&w), typed(&h))));
+    }
+
+    let label = |t: &str| gtk::Label::builder().label(t).halign(gtk::Align::Start).build();
+    let grid = gtk::Grid::builder().row_spacing(8).column_spacing(12).build();
+    grid.attach(&label("Width (px)"), 0, 0, 1, 1);
+    grid.attach(&w, 1, 0, 1, 1);
+    grid.attach(&label("Height (px)"), 0, 1, 1, 1);
+    grid.attach(&h, 1, 1, 1, 1);
+    grid.attach(&ratio, 0, 2, 2, 1);
+
+    let cancel = gtk::Button::with_label("Cancel");
+    let ok = gtk::Button::with_label("OK");
+    ok.add_css_class("suggested-action");
+    let buttons = gtk::Box::builder().spacing(8).halign(gtk::Align::End).build();
+    buttons.append(&cancel);
+    buttons.append(&ok);
+
+    let content = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(16).build();
+    content.set_margin_top(16);
+    content.set_margin_bottom(16);
+    content.set_margin_start(16);
+    content.set_margin_end(16);
+    content.append(&grid);
+    content.append(&buttons);
+
+    let win = gtk::Window::builder()
+        .title("New canvas")
+        .transient_for(&app.window)
+        .modal(true)
+        .resizable(false)
+        .child(&content)
+        .build();
+    win.set_default_widget(Some(&ok));
+
+    {
+        let app = app.clone();
+        win.connect_close_request(move |_| {
+            app.busy.set(false);
+            glib::Propagation::Proceed
+        });
+    }
+    {
+        let win = win.clone();
+        cancel.connect_clicked(move |_| win.close());
+    }
+    {
+        let (win, app, w, h) = (win.clone(), app.clone(), w.clone(), h.clone());
+        ok.connect_clicked(move |_| {
+            w.update(); // take a value that was typed but not confirmed yet
+            h.update();
+            let size = (w.value_as_int(), h.value_as_int());
+            win.close();
+            glib::spawn_future_local(new_file(app.clone(), Some(size)));
+        });
+    }
+    {
+        // Esc = Cancel; Enter in a size field = OK (a focused button keeps its own Enter).
+        let (win2, ok) = (win.clone(), ok.clone());
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        keys.connect_key_pressed(move |_, key, _, _| match key {
+            gdk::Key::Escape => {
+                win2.close();
+                glib::Propagation::Stop
+            }
+            gdk::Key::Return | gdk::Key::KP_Enter => {
+                if gtk::prelude::GtkWindowExt::focus(&win2).is_some_and(|f| f.downcast_ref::<gtk::Button>().is_some()) {
+                    return glib::Propagation::Proceed;
+                }
+                ok.emit_clicked();
+                glib::Propagation::Stop
+            }
+            _ => glib::Propagation::Proceed,
+        });
+        win.add_controller(keys);
+    }
+    win.present();
 }
 
 // ---- window ----------------------------------------------------------------
@@ -232,7 +357,7 @@ fn build_ui(gtk_app: &gtk::Application) {
         busy: Cell::new(false),
         force_close: Cell::new(false),
         last_dir: RefCell::new(None),
-        word_name: RefCell::new(names::random_name()),
+        name: RefCell::new(DrawingName::random()),
     });
 
     {
@@ -245,12 +370,27 @@ fn build_ui(gtk_app: &gtk::Application) {
     let keys = gtk::EventControllerKey::new();
     let m_held = Rc::new(Cell::new(false)); // ignore key auto-repeat for the mirror toggle
     let f_held = Rc::new(Cell::new(false)); // ...and for fill (one key press = one undo step)
+    let e_held = Rc::new(Cell::new(false)); // ...and for the pen/eraser switch
     {
-        let (app, m_held, f_held) = (app.clone(), m_held.clone(), f_held.clone());
+        let (app, m_held, f_held, e_held) = (app.clone(), m_held.clone(), f_held.clone(), e_held.clone());
         keys.connect_key_pressed(move |_, key, _, mods| {
             let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
             let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
             let k = key.to_lower();
+
+            // [ and ]: brush smaller / bigger. Handled first (and with any modifier) because
+            // on some layouts they are typed with AltGr, which can read as Ctrl.
+            match k {
+                gdk::Key::bracketleft => {
+                    app.canvas.nudge_brush(false);
+                    return glib::Propagation::Stop;
+                }
+                gdk::Key::bracketright => {
+                    app.canvas.nudge_brush(true);
+                    return glib::Propagation::Stop;
+                }
+                _ => {}
+            }
 
             if ctrl {
                 match k {
@@ -263,8 +403,9 @@ fn build_ui(gtk_app: &gtk::Application) {
                     gdk::Key::e => {
                         glib::spawn_future_local(open(app.clone()));
                     }
+                    gdk::Key::n if shift => new_sized(app.clone()),
                     gdk::Key::n => {
-                        glib::spawn_future_local(new_file(app.clone()));
+                        glib::spawn_future_local(new_file(app.clone(), None));
                     }
                     _ => return glib::Propagation::Proceed,
                 }
@@ -284,17 +425,23 @@ fn build_ui(gtk_app: &gtk::Application) {
                         app.canvas.fill();
                     }
                 }
+                gdk::Key::e => {
+                    if !e_held.replace(true) {
+                        app.canvas.toggle_tool();
+                    }
+                }
                 _ => return glib::Propagation::Proceed,
             }
             glib::Propagation::Stop
         });
     }
     {
-        let (app, m_held, f_held) = (app.clone(), m_held.clone(), f_held.clone());
+        let (app, m_held, f_held, e_held) = (app.clone(), m_held.clone(), f_held.clone(), e_held.clone());
         keys.connect_key_released(move |_, key, _, _| match key.to_lower() {
             gdk::Key::space => app.canvas.set_space(false),
             gdk::Key::m => m_held.set(false),
             gdk::Key::f => f_held.set(false),
+            gdk::Key::e => e_held.set(false),
             _ => {}
         });
     }

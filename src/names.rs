@@ -47,19 +47,57 @@ pub fn random_name() -> String {
     pick(&vocabulary(), |n| glib::random_int_range(0, n as i32) as usize)
 }
 
-/// The name stored in a file name written by `file_name`; None for any other file name.
-pub fn from_file_name(file: &str) -> Option<String> {
-    let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
+/// What a drawing is called.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DrawingName {
+    /// Our own three-word name: saved as `drawing_<name>_<date>_<time>.jxl`.
+    Words(String),
+    /// A file that doesn't follow our naming (old style, renamed, from elsewhere) simply
+    /// keeps the name it has: no guessing, no renaming.
+    Plain(String),
+}
+
+impl DrawingName {
+    pub fn random() -> Self {
+        DrawingName::Words(random_name())
+    }
+
+    /// From the name of a file that was just opened.
+    pub fn from_file_name(file: &str) -> Self {
+        let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
+        match words_in(stem) {
+            Some(w) => DrawingName::Words(w),
+            None if stem.trim().is_empty() => DrawingName::random(),
+            None => DrawingName::Plain(stem.to_string()),
+        }
+    }
+
+    /// Shown in the title bar.
+    pub fn title(&self) -> &str {
+        match self {
+            DrawingName::Words(w) | DrawingName::Plain(w) => w,
+        }
+    }
+
+    /// The suggested file name when saving. `stamp` is the date and time.
+    pub fn file_name(&self, stamp: &str) -> String {
+        match self {
+            DrawingName::Words(w) => format!("drawing_{w}_{stamp}.jxl"),
+            DrawingName::Plain(p) => format!("{p}.jxl"),
+        }
+    }
+}
+
+/// `drawing_<three-word-name>_...` -> the three-word name. Each word needs a letter in it, so a
+/// date (`drawing_2026-11-01_...`) is never mistaken for a name.
+fn words_in(stem: &str) -> Option<String> {
     let name = stem.strip_prefix("drawing_")?.split('_').next()?;
     let parts: Vec<&str> = name.split('-').collect();
     let ok = parts.len() == 3
-        && parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()));
+        && parts.iter().all(|p| {
+            p.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()) && p.chars().any(|c| c.is_ascii_lowercase())
+        });
     ok.then(|| name.to_string())
-}
-
-/// The suggested file name: `drawing_quiet-amber-fox_2026-11-01_12-00-00.jxl`.
-pub fn file_name(name: &str, stamp: &str) -> String {
-    format!("drawing_{name}_{stamp}.jxl")
 }
 
 #[cfg(test)]
@@ -87,11 +125,21 @@ mod tests {
 
     #[test]
     fn name_round_trips_through_the_file_name() {
-        let f = file_name("quiet-amber-fox", "2026-11-01_12-00-00");
+        let n = DrawingName::Words("quiet-amber-fox".into());
+        let f = n.file_name("2026-11-01_12-00-00");
         assert_eq!(f, "drawing_quiet-amber-fox_2026-11-01_12-00-00.jxl");
-        assert_eq!(from_file_name(&f).as_deref(), Some("quiet-amber-fox"));
-        assert_eq!(from_file_name("holiday.jxl"), None);
-        assert_eq!(from_file_name("drawing_2026-11-01_12-00-00.jxl"), None); // old style: no words
-        assert_eq!(from_file_name("drawing_two-words_x.jxl"), None);
+        assert_eq!(DrawingName::from_file_name(&f), n);
+        assert_eq!(n.title(), "quiet-amber-fox");
+    }
+
+    #[test]
+    fn other_files_keep_their_own_name() {
+        // an old-style dated name must not be taken for a word name
+        let old = DrawingName::from_file_name("drawing_2026-11-01_12-00-00.jxl");
+        assert_eq!(old, DrawingName::Plain("drawing_2026-11-01_12-00-00".into()));
+        assert_eq!(old.file_name("ignored"), "drawing_2026-11-01_12-00-00.jxl");
+        assert_eq!(DrawingName::from_file_name("holiday.jxl"), DrawingName::Plain("holiday".into()));
+        assert_eq!(DrawingName::from_file_name("drawing_two-words_x.jxl"), DrawingName::Plain("drawing_two-words_x".into()));
+        assert!(matches!(DrawingName::from_file_name(".jxl"), DrawingName::Words(_)));
     }
 }

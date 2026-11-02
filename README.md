@@ -20,7 +20,7 @@ Tests (rasteriser vs exact geometry, tile borders, undo/redo, save/open pixel ro
 - Pen flipped (eraser end): erase (square, pressure = size)
 - Middle mouse button (wheel click) drag, or hold Space + drag: pan
 - Scroll wheel: zoom around the cursor (0.1x to 64x)
-- Ctrl + scroll wheel: brush size (pen, or eraser while the pen is flipped / eraser tool is active); up = bigger
+- Ctrl + scroll wheel, or `[` / `]` (hold to repeat): brush size of the active tool (pen, or eraser while the pen is flipped / eraser tool is active). Smallest is 1px; largest covers the whole canvas plus a margin (10% + 32px), and no more
 - F: flood-fill the area under the cursor with the active brush (eraser end fills with blank paper); one undo step
 - Home: reset view (100%, centred)
 - M: mirror the view left<->right.  Shift+M: mirror up<->down. (View only; the drawing is untouched.)
@@ -39,11 +39,19 @@ renamed over the target. Any failure deletes the temporary file, shows an error,
 existing file untouched. Encoding runs on a worker thread, so the UI never freezes.
 Opening treats pure white as blank paper, so save -> open is an exact visual round trip.
 
+## Tools and new canvases
+- E: switch pen / eraser (mouse and pen); the title bar shows `[eraser]` while it is selected.
+  Flipping the pen to its eraser end still erases.
+- Ctrl+N: new default-size canvas. Ctrl+Shift+N: asks for width and height (the ratio is shown
+  while you type), then OK / Cancel.
+
 ## Drawing names
 Every canvas gets a random three-word name (e.g. `quiet-amber-fox`) shown in the title bar. Saving
 suggests `drawing_quiet-amber-fox_2026-11-01_12-00-00.jxl`, so every save of the same canvas shares
 the word name and only the date/time changes. Opening a file reads the name back from its file
-name (a file that wasn't saved by ink gets a fresh name); Ctrl+N starts a new name.
+name. A file that doesn't follow the pattern (older `drawing_<date>` files, renamed files, files from
+elsewhere) just keeps its own name, which is also what the save dialog suggests for it. Ctrl+N starts
+a new name.
 The vocabulary is `assets/words.txt` (one word per line), compiled into the binary: edit it, rebuild.
 
 ## View and large drawings

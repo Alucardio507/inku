@@ -1,6 +1,7 @@
 //! A stroke in progress. Each input sample becomes a snapped square; the area
 //! swept between consecutive squares is filled exactly (see raster.rs), so the
-//! line follows every hardware sample with no smoothing, no lag and no gaps.
+//! line follows every hardware sample with no smoothing, no lag and no gaps. Only the newly
+//! swept pixels are written, so cost depends on how far the brush moved, not on its size.
 
 use crate::{
     doc::Doc,
@@ -30,7 +31,7 @@ impl Stroke {
         match self.last {
             None => doc.fill_rect(r, st.pixel),
             Some(prev) if prev == r => return, // would change nothing
-            Some(prev) => doc.fill_hull(prev, r, st.pixel),
+            Some(prev) => doc.extend_hull(prev, r, st.pixel), // `prev` is already on the canvas
         }
         self.last = Some(r);
     }

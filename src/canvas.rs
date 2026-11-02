@@ -18,7 +18,7 @@
 use crate::{
     doc::{self, Doc, DocData},
     stroke::Stroke,
-    tool::{brush_px, Style, Tool, MAX_SCALE, MIN_SCALE},
+    tool::{brush_px, Style, Tool},
     view::{View, MAX_ZOOM, MIN_ZOOM},
 };
 use gtk4 as gtk;
@@ -29,8 +29,8 @@ use std::rc::Rc;
 const ZOOM_SPEED: f64 = 0.2; // per wheel notch, exponential
 const BRUSH_SPEED: f64 = 0.15; // Ctrl+wheel, per notch, exponential
 const FIT_MARGIN: f64 = 12.0; // screen px kept free around the canvas when fitting
-const DEFAULT_W: i32 = 2048;
-const DEFAULT_H: i32 = 2048;
+pub const DEFAULT_W: i32 = 2048;
+pub const DEFAULT_H: i32 = 2048;
 const BACKDROP: (f32, f32, f32) = (0.13, 0.13, 0.14);
 
 #[derive(Clone, Copy, PartialEq)]
@@ -96,9 +96,25 @@ impl State {
         }
     }
 
-    /// The tool's style at its current (Ctrl+scroll) brush size.
+    /// Smallest and largest brush-size multiplier for a tool: from a 1px brush up to one that
+    /// covers the whole canvas with some margin (and no further, that would be pointless).
+    /// "Brush size" is the tool's default width, i.e. what the mouse draws with.
+    fn scale_range(&self, tool: Tool) -> (f64, f64) {
+        let base = tool.style().default_width;
+        let canvas = self.doc.width().max(self.doc.height()) as f64;
+        let limit = (canvas * 1.1 + 32.0).max(base);
+        (1.0 / base, limit / base)
+    }
+
+    fn set_scale(&mut self, tool: Tool, k: f64) {
+        let (lo, hi) = self.scale_range(tool);
+        self.scale[tool.index()] = k.clamp(lo, hi);
+    }
+
+    /// The tool's style at its current brush size.
     fn style(&self, tool: Tool) -> Style {
-        tool.style().scaled(self.scale[tool.index()])
+        let (lo, hi) = self.scale_range(tool); // a smaller canvas may have lowered the cap
+        tool.style().scaled(self.scale[tool.index()].clamp(lo, hi))
     }
 
     /// The tool the next touch would use: the pen's eraser end if it hovers, else the selected tool.
@@ -359,20 +375,47 @@ impl State {
             return;
         }
 
-        let white = gdk::RGBA::new(1.0, 1.0, 1.0, 1.0);
-        let rect = |a: f64, b: f64, w: f64, h: f64| graphene::Rect::new(a as f32, b as f32, w as f32, h as f32);
+        // The cursor is a thin ring plus the centre pixel, drawn in "difference" with what is
+        // behind it so it shows on any colour. Only those few pixels need the blend.
+        let h = y1 - y0;
+        let (bw, bh) = (widget.0 as f64, widget.1 as f64);
+        let shapes: Vec<(f32, f32, f32, f32)> = [
+            (x0 - 1.0, y0 - 1.0, x1 + 1.0, y0),     // ring: top
+            (x0 - 1.0, y1, x1 + 1.0, y1 + 1.0),     //       bottom
+            (x0 - 1.0, y0, x0, y0 + h),             //       left
+            (x1, y0, x1 + 1.0, y0 + h),             //       right
+            (centre.0, centre.1, centre.2, centre.3),
+        ]
+        .into_iter()
+        .map(|(a, b, c, d)| (a.max(0.0), b.max(0.0), c.min(bw), d.min(bh)))
+        .filter(|(a, b, c, d)| c > a && d > b)
+        .map(|(a, b, c, d)| (a as f32, b as f32, c as f32, d as f32))
+        .collect();
 
-        snap.push_clip(&graphene::Rect::new(region.0, region.1, region.2 - region.0, region.3 - region.1));
+        // A small cursor: one blend around everything. A huge one (the ring spans the
+        // screen): blend each thin shape alone instead of re-drawing the whole picture
+        // underneath it, which is what made huge brushes sluggish.
+        let area = (region.2 - region.0) * (region.3 - region.1);
+        if area <= 90_000.0 {
+            self.blend_cursor(snap, region, &shapes);
+        } else {
+            for s in &shapes {
+                self.blend_cursor(snap, *s, std::slice::from_ref(s));
+            }
+        }
+    }
+
+    /// White `shapes` over the picture in difference mode, limited to `clip` (x0, y0, x1, y1).
+    fn blend_cursor(&mut self, snap: &gtk::Snapshot, clip: (f32, f32, f32, f32), shapes: &[(f32, f32, f32, f32)]) {
+        let white = gdk::RGBA::new(1.0, 1.0, 1.0, 1.0);
+        let rect = |r: (f32, f32, f32, f32)| graphene::Rect::new(r.0, r.1, r.2 - r.0, r.3 - r.1);
+        snap.push_clip(&rect(clip));
         snap.push_blend(gsk::BlendMode::Difference);
-        self.draw_scene(snap, region); // bottom: what is behind the cursor
+        self.draw_scene(snap, clip); // bottom: what is behind the cursor
         snap.pop();
-        // top: white shapes, transparent elsewhere
-        let (w, h) = (x1 - x0, y1 - y0);
-        snap.append_color(&white, &rect(x0 - 1.0, y0 - 1.0, w + 2.0, 1.0)); // ring: top
-        snap.append_color(&white, &rect(x0 - 1.0, y1, w + 2.0, 1.0)); //        bottom
-        snap.append_color(&white, &rect(x0 - 1.0, y0, 1.0, h)); //              left
-        snap.append_color(&white, &rect(x1, y0, 1.0, h)); //                    right
-        snap.append_color(&white, &rect(centre.0, centre.1, centre.2 - centre.0, centre.3 - centre.1));
+        for s in shapes {
+            snap.append_color(&white, &rect(*s)); // top: white shapes, transparent elsewhere
+        }
         snap.pop(); // blend
         snap.pop(); // clip
     }
@@ -686,10 +729,32 @@ impl InkCanvas {
             if st.mode == Mode::Draw {
                 return;
             }
-            let i = st.hover_tool().index();
-            st.scale[i] = (st.scale[i] * (-notches * BRUSH_SPEED).exp()).clamp(MIN_SCALE, MAX_SCALE);
+            let tool = st.hover_tool();
+            let k = st.scale[tool.index()] * (-notches * BRUSH_SPEED).exp();
+            st.set_scale(tool, k);
         }
         self.queue_draw(); // the cursor shows the new size
+    }
+
+    /// `[` / `]` (hold to keep going): one step smaller / bigger, at least one pixel.
+    pub fn nudge_brush(&self, bigger: bool) {
+        {
+            let mut st = self.imp().state.borrow_mut();
+            if st.mode == Mode::Draw {
+                return;
+            }
+            let tool = st.hover_tool();
+            let base = tool.style().default_width;
+            let w = st.style(tool).default_width;
+            let mut nw = if bigger { w * 1.1 } else { w / 1.1 };
+            if bigger && nw.round() <= w.round() {
+                nw = w.round() + 1.0; // small brushes move in whole pixels
+            } else if !bigger && nw.round() >= w.round() {
+                nw = w.round() - 1.0;
+            }
+            st.set_scale(tool, nw / base);
+        }
+        self.queue_draw();
     }
 
     /// F: flood-fill the area under the pointer with the active brush's ink
@@ -740,9 +805,31 @@ impl InkCanvas {
         self.replace_doc(Doc::from_data(data));
     }
 
-    /// Ctrl+N: a clean, blank canvas of the default size. Brush sizes are kept.
-    pub fn new_blank(&self) {
-        self.replace_doc(Doc::new(DEFAULT_W, DEFAULT_H));
+    /// Ctrl+N / Ctrl+Shift+N: a clean, blank canvas. Brush sizes are kept.
+    pub fn new_blank(&self, w: i32, h: i32) {
+        self.replace_doc(Doc::new(w, h));
+    }
+
+    /// E: switch between the pen and the eraser (for mouse and pen alike; flipping the pen
+    /// still erases whatever tool is selected). Not in the middle of a stroke.
+    pub fn toggle_tool(&self) {
+        {
+            let mut st = self.imp().state.borrow_mut();
+            if st.mode == Mode::Draw {
+                return;
+            }
+            st.tool = match st.tool {
+                Tool::Pen => Tool::Eraser,
+                Tool::Eraser => Tool::Pen,
+            };
+        }
+        self.refresh_cursor();
+        self.queue_draw();
+        self.notify_changed(); // the title shows which tool is active
+    }
+
+    pub fn is_eraser(&self) -> bool {
+        self.imp().state.borrow().tool == Tool::Eraser
     }
 
     fn replace_doc(&self, doc: Doc) {

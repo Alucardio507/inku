@@ -17,10 +17,6 @@ impl Tool {
     }
 }
 
-/// Range of the Ctrl+scroll brush size multiplier.
-pub const MIN_SCALE: f64 = 0.1;
-pub const MAX_SCALE: f64 = 10.0;
-
 /// Premultiplied RGBA pixel as stored in tiles (byte order R,G,B,A in memory,
 /// whatever the CPU endianness, which is what GDK's R8G8B8A8_PREMULTIPLIED expects).
 pub const fn pixel(r: u8, g: u8, b: u8, a: u8) -> u32 {
@@ -62,7 +58,7 @@ impl Tool {
 }
 
 impl Style {
-    /// Same brush, every size multiplied by `k` (the Ctrl+scroll brush size).
+    /// Same brush, every size multiplied by `k` (the user's brush size: Ctrl+scroll, [ and ]).
     pub fn scaled(self, k: f64) -> Style {
         Style {
             min_width: self.min_width * k,

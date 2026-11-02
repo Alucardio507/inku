@@ -158,9 +158,31 @@ impl Doc {
         }
     }
 
-    /// Fill everything swept between squares `a` and `b`.
+    /// Fill everything swept between squares `a` and `b`. (Strokes use `extend_hull`; this is
+    /// the plain version the tests compare it against.)
+    #[cfg(test)]
     pub fn fill_hull(&mut self, a: IRect, b: IRect, v: u32) {
         hull_rows(a, b, |y, x0, x1| self.fill_span(y, x0, x1, v));
+    }
+
+    /// Like `fill_hull`, for a stroke whose square `a` is already painted with `v`: only the
+    /// pixels the move to `b` adds are written. With a huge brush this is the difference
+    /// between touching a thin strip and rewriting (and re-uploading) the whole canvas for
+    /// every single input sample.
+    pub fn extend_hull(&mut self, a: IRect, b: IRect, v: u32) {
+        hull_rows(a, b, |y, x0, x1| {
+            if y >= a.y0 && y < a.y1 {
+                // The sweep contains `a`: skip its span, keep what lies left and right of it.
+                if x0 < a.x0 {
+                    self.fill_span(y, x0, a.x0, v);
+                }
+                if x1 > a.x1 {
+                    self.fill_span(y, a.x1, x1, v);
+                }
+            } else {
+                self.fill_span(y, x0, x1, v);
+            }
+        });
     }
 
     /// Writes `v` to pixels x in [xa, xb) of row `y`, in every tile buffer containing them.
@@ -491,6 +513,29 @@ mod tests {
         }
         assert!(!flat.is_empty());
         check_gutters(&d, &|x, y| *flat.get(&(x, y)).unwrap_or(&0));
+    }
+
+    #[test]
+    fn extend_hull_paints_the_same_picture_as_fill_hull() {
+        let moves = [
+            (IRect { x0: 100, y0: 100, x1: 140, y1: 140 }, IRect { x0: 130, y0: 150, x1: 190, y1: 210 }), // grows, down-right
+            (IRect { x0: 100, y0: 100, x1: 140, y1: 140 }, IRect { x0: 60, y0: 90, x1: 80, y1: 110 }),    // shrinks, up-left
+            (IRect { x0: 100, y0: 100, x1: 140, y1: 140 }, IRect { x0: 101, y0: 100, x1: 141, y1: 140 }), // one pixel
+            (IRect { x0: -50, y0: -50, x1: 400, y1: 400 }, IRect { x0: -40, y0: -45, x1: 410, y1: 395 }), // bigger than the canvas
+        ];
+        for (a, b) in moves {
+            let mut full = Doc::new(300, 260);
+            full.begin_stroke();
+            full.fill_rect(a, INK);
+            full.fill_hull(a, b, INK);
+            full.end_stroke();
+            let mut ext = Doc::new(300, 260);
+            ext.begin_stroke();
+            ext.fill_rect(a, INK);
+            ext.extend_hull(a, b, INK);
+            ext.end_stroke();
+            assert_eq!(full.flatten_rgb(), ext.flatten_rgb());
+        }
     }
 
     #[test]
