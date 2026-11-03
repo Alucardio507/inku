@@ -24,7 +24,8 @@ Tests (rasteriser vs exact geometry, tile borders, undo/redo, save/open pixel ro
 - F: flood-fill the area under the cursor with the active brush (eraser end fills with blank paper); one undo step
 - Home: reset view (100%, centred)
 - M: mirror the view left<->right.  Shift+M: mirror up<->down. (View only; the drawing is untouched.)
-- Ctrl+Z: undo     Ctrl+Shift+Z / Ctrl+Y: redo     (up to 1000 steps / 256 MiB)
+- Ctrl+Z: undo     Ctrl+Shift+Z / Ctrl+Y: redo     (up to 1000 steps / 256 MiB). Strokes, fills and
+  selection changes (lasso, select all, select none) share one history, in the order you did them
 - Ctrl+S: save as lossless JPEG XL (system file dialog, default name `drawing_YYYY-MM-DD_HH-MM-SS.jxl`)
 - Ctrl+E: open a saved JPEG XL file (asks before discarding unsaved changes)
 - Ctrl+N: new blank canvas (asks before discarding unsaved changes)
@@ -45,6 +46,21 @@ Opening treats pure white as blank paper, so save -> open is an exact visual rou
 - Ctrl+N: new default-size canvas. Ctrl+Shift+N: asks for width and height (the ratio is shown
   while you type), then OK / Cancel.
 
+## Selection
+- G: lasso tool (G again, or E, goes back to drawing). Drag with the mouse or pen; on release,
+  everything inside the lasso is selected, and each lasso adds to the selection.
+- Ctrl+A selects everything, Ctrl+D selects nothing: with any tool.
+- With a selection, drawing, erasing and fill only ever change selected pixels. With none,
+  everything can be painted.
+- Every selection change is an undo step: each lasso, Ctrl+A and Ctrl+D. A lasso that selects nothing
+  new (a click, a loop inside what is already selected) makes no step. Undoing a stroke never touches
+  the selection, and a selection never makes the drawing "unsaved" (it is not part of the file).
+- The selection shows as marching ants, plus a constant soft glint over the whole selected area:
+  two layers of smooth diagonal bands (violet and cyan) drifting from the top-left towards the
+  bottom-right of the screen, in the spirit of Minecraft's enchantment shimmer. The look is a few
+  constants at the top of `canvas.rs` (`GLINT_LAYERS`, `GLINT_BASE`).
+- The mask is sparse (empty / full / bits per tile): the inside of a big lasso costs no memory.
+
 ## Drawing names
 Every canvas gets a random three-word name (e.g. `quiet-amber-fox`) shown in the title bar. Saving
 suggests `drawing_quiet-amber-fox_2026-11-01_12-00-00.jxl`, so every save of the same canvas shares
@@ -58,6 +74,9 @@ The vocabulary is `assets/words.txt` (one word per line), compiled into the bina
 - A drawing always opens fitted to the window (Ctrl+N and Ctrl+E too); Home fits it again. Small
   drawings get the largest whole-number zoom that fits. Resizing the window refits an untouched
   view, and keeps the centre of a view you moved.
+- Zoom limits follow the canvas: zoom-in tops out at 64x for every canvas, and zoom-out lets the
+  longer side shrink to 64 screen pixels, whatever the canvas size (so a 16384px canvas can be
+  unzoomed as far, relatively, as a 512px one).
 - Panning grabs a canvas point and keeps it under the pointer, so zooming mid-pan cannot make the
   view jump. Wheel zoom anchors on the wheel event's own position.
 - Tiles are 256x256 (+16px gutter that mirrors the neighbours). The gutter is a whole number of
@@ -100,7 +119,8 @@ smoothing or pressure filtering anywhere.
 - raster.rs  Exact fill of "a square swept between two squares", one span per row (no stamping).
 - stroke.rs  A stroke in progress: snapped squares joined by raster.rs.
 - doc.rs     Sparse 128px tiles with an 8px gutter (no seams at any zoom), one GPU texture per
-             tile (re-uploaded only when changed), patch-based undo/redo (swap = O(touched area)).
+             tile (re-uploaded only when changed), patch-based undo/redo (swap = O(touched area)),
+             selection changes on the same history (an entry holds the selection to swap in).
 - view.rs    Zoom/pan/mirror camera, offsets snapped to whole pixels, shared tile edges.
 - canvas.rs  The widget: GSK/GPU rendering (nearest when magnified, mipmapped when zoomed out),
              inverted-colour cursor, all pointer input.

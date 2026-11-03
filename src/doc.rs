@@ -18,10 +18,17 @@
 //!     (a patch of blank pixels stores no pixels). That diffing runs on all CPU cores.
 //!   * Undo and redo are the same operation: swap the patch with the tile's pixels.
 //!     Cost is proportional to what the stroke touched, never to the canvas size.
+//!   * Selection changes (lasso, select all, select none) are history entries too, on the same
+//!     timeline as the strokes, so Ctrl+Z walks back through both in the order they happened.
+//!     Such an entry holds a snapshot of the selection the canvas is *not* showing; undo and
+//!     redo swap it in, exactly like a patch. A selection is not part of the saved picture, so
+//!     these entries keep the content id (`state_id`) unchanged: selecting never makes the
+//!     drawing "unsaved".
 //!   * Memory is bounded by MAX_UNDO_STEPS and MAX_UNDO_BYTES.
 
 use crate::raster::{hull_rows, IRect};
 use crate::tool::pixel;
+use crate::select::Selection;
 use gtk4::{cairo, gdk, glib};
 use std::collections::VecDeque;
 
@@ -193,8 +200,11 @@ struct Patch {
 }
 
 struct Entry {
+    /// Content id *after* this entry. A selection-only entry has the id of the entry below it.
     id: u64,
     patches: Vec<Patch>,
+    /// The selection this entry swaps in (`None` = the entry doesn't touch the selection).
+    sel: Option<Box<Selection>>,
     bytes: usize,
 }
 
@@ -219,6 +229,9 @@ pub struct Doc {
     next_id: u64,
     /// State id of "nothing left to undo" (changes when old history is trimmed).
     floor_id: u64,
+    /// Painting only ever changes selected pixels (when there is a selection).
+    sel: Selection,
+    run_buf: Vec<(i32, i32)>,
 }
 
 impl Doc {
@@ -237,6 +250,8 @@ impl Doc {
             undo_bytes: 0,
             next_id: 1,
             floor_id: 0,
+            sel: Selection::new(w, h),
+            run_buf: Vec::new(),
         }
     }
 
@@ -246,6 +261,42 @@ impl Doc {
             *slot = px.map(|p| Box::new(Tile::from_pixels(p)));
         }
         doc
+    }
+
+    pub fn selection(&self) -> &Selection {
+        &self.sel
+    }
+
+    /// Adds a lasso (canvas coordinates) to the selection, as one undo step. False if it
+    /// selected nothing new (then there is no step).
+    pub fn add_lasso(&mut self, pts: &[(f32, f32)]) -> bool {
+        self.edit_selection(|s| {
+            s.add_polygon(pts);
+        })
+    }
+
+    /// Selects the whole canvas, as one undo step.
+    pub fn select_all(&mut self) -> bool {
+        self.edit_selection(|s| s.select_all())
+    }
+
+    /// Drops the selection (painting works everywhere again), as one undo step.
+    pub fn deselect(&mut self) -> bool {
+        self.edit_selection(|s| s.clear())
+    }
+
+    /// Runs `f` on the selection; if it changed, records the old selection in the history.
+    fn edit_selection(&mut self, f: impl FnOnce(&mut Selection)) -> bool {
+        self.end_stroke(); // keep the history in the order things happened
+        let before = Box::new(self.sel.clone());
+        let version = self.sel.version();
+        f(&mut self.sel);
+        if self.sel.version() == version {
+            return false;
+        }
+        let id = self.state_id(); // the pixels did not change
+        self.push_entry(id, Vec::new(), Some(before));
+        true
     }
 
     pub fn width(&self) -> i32 {
@@ -276,6 +327,12 @@ impl Doc {
     pub fn fill_rect(&mut self, r: IRect, v: u32) {
         let (xa, xb, ya, yb) = (r.x0.max(0), r.x1.min(self.w), r.y0.max(0), r.y1.min(self.h));
         if xa >= xb || ya >= yb {
+            return;
+        }
+        if self.sel.is_active() {
+            for y in ya..yb {
+                self.fill_span(y, xa, xb, v); // clipped to the selection
+            }
             return;
         }
         let tx0 = fdiv(xa - GUTTER, TILE).max(0);
@@ -370,7 +427,24 @@ impl Doc {
     }
 
     /// Writes `v` to pixels x in [xa, xb) of row `y`, in every tile buffer containing them.
+    /// Writes `v` to pixels x in [xa, xb) of row `y`, but only the selected ones when there is
+    /// a selection. Every drawing operation goes through here, so nothing can touch what is
+    /// outside the selection.
     fn fill_span(&mut self, y: i32, xa: i32, xb: i32, v: u32) {
+        if !self.sel.is_active() {
+            self.fill_span_raw(y, xa, xb, v);
+            return;
+        }
+        let mut runs = std::mem::take(&mut self.run_buf);
+        runs.clear();
+        self.sel.runs(y, xa, xb, &mut |a, b| runs.push((a, b)));
+        for &(a, b) in &runs {
+            self.fill_span_raw(y, a, b, v);
+        }
+        self.run_buf = runs;
+    }
+
+    fn fill_span_raw(&mut self, y: i32, xa: i32, xb: i32, v: u32) {
         let (xa, xb) = (xa.max(0), xb.min(self.w));
         if y < 0 || y >= self.h || xa >= xb {
             return;
@@ -406,6 +480,12 @@ impl Doc {
         }
     }
 
+    /// Can the flood fill spread to (x, y)? Same colour as where it started, and inside the
+    /// selection if there is one (what is outside is a wall).
+    fn fillable(&self, x: i32, y: i32, target: u32) -> bool {
+        self.pixel_at(x, y) == target && (!self.sel.is_active() || self.sel.contains(x, y))
+    }
+
     /// Flood fill (4-connected, exact colour match) from (x, y) with `v`, as one undo step.
     /// The brush has no anti-aliasing, so an exact match is the right test.
     /// Returns true if anything changed (a history entry was made).
@@ -414,21 +494,21 @@ impl Doc {
             return false;
         }
         let target = self.pixel_at(x, y);
-        if target == v {
+        if target == v || (self.sel.is_active() && !self.sel.contains(x, y)) {
             return false;
         }
         self.begin_stroke();
         let mut stack = vec![(x, y)];
         while let Some((sx, sy)) = stack.pop() {
-            if self.pixel_at(sx, sy) != target {
+            if !self.fillable(sx, sy, target) {
                 continue; // already filled through another seed
             }
             let mut x0 = sx;
-            while x0 > 0 && self.pixel_at(x0 - 1, sy) == target {
+            while x0 > 0 && self.fillable(x0 - 1, sy, target) {
                 x0 -= 1;
             }
             let mut x1 = sx + 1;
-            while x1 < self.w && self.pixel_at(x1, sy) == target {
+            while x1 < self.w && self.fillable(x1, sy, target) {
                 x1 += 1;
             }
             self.fill_span(sy, x0, x1, v);
@@ -439,7 +519,7 @@ impl Doc {
                 }
                 let mut in_run = false;
                 for xx in x0..x1 {
-                    let m = self.pixel_at(xx, ny) == target;
+                    let m = self.fillable(xx, ny, target);
                     if m && !in_run {
                         stack.push((xx, ny));
                     }
@@ -479,14 +559,22 @@ impl Doc {
                 .collect();
             par_map(&diffs, diff_patch).into_iter().flatten().collect()
         };
-        let bytes: usize = patches.iter().map(|p| p.data.as_ref().map_or(0, |d| d.len() * 4)).sum();
         if patches.is_empty() {
             return false;
         }
-        self.redo.clear(); // a new stroke invalidates the redo branch
         let id = self.next_id;
         self.next_id += 1;
-        self.undo.push_back(Entry { id, patches, bytes });
+        self.push_entry(id, patches, None);
+        true
+    }
+
+    /// Appends a history entry (a new action invalidates the redo branch) and trims the oldest
+    /// ones if the history got too long or too big.
+    fn push_entry(&mut self, id: u64, patches: Vec<Patch>, sel: Option<Box<Selection>>) {
+        let bytes: usize = patches.iter().map(|p| p.data.as_ref().map_or(0, |d| d.len() * 4)).sum::<usize>()
+            + sel.as_ref().map_or(0, |s| s.approx_bytes());
+        self.redo.clear();
+        self.undo.push_back(Entry { id, patches, sel, bytes });
         self.undo_bytes += bytes;
         while self.undo.len() > MAX_UNDO_STEPS
             || (self.undo_bytes > MAX_UNDO_BYTES && self.undo.len() > 1)
@@ -496,7 +584,6 @@ impl Doc {
                 self.floor_id = old.id;
             }
         }
-        true
     }
 
     // ---- history -----------------------------------------------------------
@@ -523,7 +610,8 @@ impl Doc {
         true
     }
 
-    /// Exchange each patch with the tile pixels it covers (before <-> after).
+    /// Exchange each patch with the tile pixels it covers, and the entry's selection with the
+    /// current one (before <-> after).
     fn swap(&mut self, e: &mut Entry) {
         let mut bytes = 0;
         for p in &mut e.patches {
@@ -555,7 +643,11 @@ impl Doc {
             tile.dirty = true;
             tile.damage = tile.damage.union(p.r);
         }
-        e.bytes = bytes; // undo/redo can change how much a patch needs
+        if let Some(s) = e.sel.as_mut() {
+            self.sel.swap_content(s);
+            bytes += s.approx_bytes();
+        }
+        e.bytes = bytes; // undo/redo can change how much a patch (or snapshot) needs
     }
 
     // ---- output ------------------------------------------------------------
@@ -758,6 +850,31 @@ mod tests {
     }
 
     #[test]
+    fn painting_never_leaves_the_selection() {
+        let mut d = Doc::new(600, 400);
+        assert!(d.add_lasso(&[(100.0, 100.0), (300.0, 100.0), (300.0, 200.0), (100.0, 200.0)]));
+        // a huge square dab and a flood fill: both only change what is selected
+        d.begin_stroke();
+        d.fill_rect(IRect { x0: -10, y0: -10, x1: 700, y1: 500 }, INK);
+        assert!(d.end_stroke());
+        for (x, y, inside) in [(150, 150, true), (100, 100, true), (299, 199, true), (99, 150, false), (300, 150, false), (150, 99, false), (150, 200, false), (500, 300, false)] {
+            assert_eq!(d.pixel_at(x, y) != 0, inside, "pixel {x},{y}");
+        }
+        assert!(d.undo());
+        let other = 0x0202_0202;
+        assert!(d.flood_fill(150, 150, other)); // blank paper again, but walled in by the selection
+        assert_eq!(d.pixel_at(150, 150), other);
+        assert_eq!(d.pixel_at(99, 150), 0);
+        assert_eq!(d.pixel_at(300, 150), 0);
+        assert!(!d.flood_fill(500, 300, other)); // starting outside the selection does nothing
+        assert!(d.deselect());
+        d.begin_stroke();
+        d.fill_rect(IRect { x0: 0, y0: 0, x1: 50, y1: 50 }, INK);
+        assert!(d.end_stroke());
+        assert_ne!(d.pixel_at(10, 10), 0); // no selection: no restriction
+    }
+
+    #[test]
     fn painting_on_blank_paper_stores_no_undo_pixels() {
         let mut d = Doc::new(600, 600);
         d.begin_stroke();
@@ -793,6 +910,71 @@ mod tests {
         // and undoing it all restores blank paper
         assert!(a.undo());
         assert!(a.flatten_rgb().iter().all(|&v| v == 255));
+    }
+
+    #[test]
+    fn selection_changes_are_undoable_in_order_with_strokes() {
+        let mut d = Doc::new(300, 260);
+        let id0 = d.state_id();
+        let sq = [(10.0, 10.0), (100.0, 10.0), (100.0, 100.0), (10.0, 100.0)];
+        assert!(d.add_lasso(&sq));
+        assert!(d.selection().contains(50, 50) && !d.selection().contains(200, 200));
+        assert_eq!(d.state_id(), id0, "a selection is not drawing content");
+
+        d.begin_stroke();
+        d.fill_rect(IRect { x0: 0, y0: 0, x1: 300, y1: 260 }, INK); // clipped to the lasso
+        assert!(d.end_stroke());
+        let id1 = d.state_id();
+        assert_ne!(id1, id0);
+        assert_ne!(d.pixel_at(50, 50), 0);
+        assert_eq!(d.pixel_at(200, 200), 0);
+
+        assert!(d.select_all());
+        assert!(d.selection().is_all());
+        assert!(d.deselect());
+        assert!(!d.selection().is_active());
+        assert_eq!(d.state_id(), id1);
+
+        assert!(d.undo()); // deselect
+        assert!(d.selection().is_all());
+        assert!(d.undo()); // select all: the lasso is back, exactly
+        assert!(d.selection().is_active() && !d.selection().is_all());
+        assert!(d.selection().contains(50, 50) && !d.selection().contains(200, 200));
+        assert_eq!(d.selection().shapes().len(), 1);
+        assert_eq!(d.state_id(), id1);
+        assert!(d.undo()); // the stroke
+        assert_eq!(d.pixel_at(50, 50), 0);
+        assert_eq!(d.state_id(), id0);
+        assert!(d.selection().contains(50, 50), "undoing a stroke leaves the selection alone");
+        assert!(d.undo()); // the lasso
+        assert!(!d.selection().is_active());
+        assert!(!d.undo());
+
+        for _ in 0..4 {
+            assert!(d.redo());
+        }
+        assert!(!d.selection().is_active()); // the last thing done was "select none"
+        assert_ne!(d.pixel_at(50, 50), 0);
+        assert!(!d.redo());
+
+        // a new selection after an undo drops the redo branch, like a new stroke does
+        assert!(d.undo()); // select none
+        assert!(d.undo()); // select all: the lasso is back
+        assert!(d.add_lasso(&[(90.0, 10.0), (150.0, 10.0), (150.0, 60.0), (90.0, 60.0)]));
+        assert!(!d.redo());
+    }
+
+    #[test]
+    fn selection_actions_that_change_nothing_make_no_history() {
+        let mut d = Doc::new(300, 260);
+        assert!(!d.deselect()); // nothing selected
+        assert!(!d.add_lasso(&[(5.0, 5.0), (6.0, 6.0)]));
+        assert!(!d.undo());
+        assert!(d.select_all());
+        assert!(!d.select_all()); // already
+        assert!(!d.add_lasso(&[(5.0, 5.0), (50.0, 5.0), (50.0, 50.0)])); // select-all already covers it
+        assert!(d.undo());
+        assert!(!d.undo());
     }
 
     #[test]

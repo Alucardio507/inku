@@ -15,6 +15,10 @@ jpegxl-rs = "0.11"
 # testing: optimise `cargo build` / `cargo run` too (it keeps debug info and overflow checks).
 [profile.dev]
 opt-level = 3
+# Incremental caches + an optimised dev profile + a changing dependency/CPU setup can leave the
+# cache stale and produce bogus "undefined reference ... precondition_check / drop_glue" link
+# errors. At opt-level 3 incremental saves little anyway.
+incremental = false
 
 [profile.release]
 opt-level = 3

@@ -3,9 +3,11 @@
 //! Offsets are kept on whole screen pixels so the nearest-neighbour pixel grid
 //! never shimmers or blurs while panning.
 
-// 1/16: the lowest zoom at which the tile mip chain is still exactly aligned (see doc.rs).
-pub const MIN_ZOOM: f64 = 1.0 / 16.0;
+/// Zoom is "screen pixels per canvas pixel". The most you can zoom in is the same for every
+/// canvas; the most you can zoom out is *relative to the canvas*: the longer side may shrink
+/// to this many screen pixels, whether the canvas is 512 or 16384 pixels wide.
 pub const MAX_ZOOM: f64 = 64.0;
+pub const MIN_CANVAS_EXTENT: f64 = 64.0;
 
 #[derive(Clone, Copy)]
 pub struct View {
@@ -14,11 +16,21 @@ pub struct View {
     pub oy: f64,
     pub flip_x: bool,
     pub flip_y: bool,
+    /// Lowest allowed zoom for the current canvas (see `MIN_CANVAS_EXTENT`).
+    pub min_zoom: f64,
 }
 
 impl View {
-    pub fn new() -> Self {
-        Self { zoom: 1.0, ox: 0.0, oy: 0.0, flip_x: false, flip_y: false }
+    pub fn new(canvas_w: f64, canvas_h: f64) -> Self {
+        let mut v = Self { zoom: 1.0, ox: 0.0, oy: 0.0, flip_x: false, flip_y: false, min_zoom: 0.0 };
+        v.set_canvas(canvas_w, canvas_h);
+        v
+    }
+
+    /// Tell the camera how big the canvas is: that sets how far out it may zoom.
+    pub fn set_canvas(&mut self, canvas_w: f64, canvas_h: f64) {
+        self.min_zoom = (MIN_CANVAS_EXTENT / canvas_w.max(canvas_h).max(1.0)).min(MAX_ZOOM);
+        self.zoom = self.zoom.clamp(self.min_zoom, MAX_ZOOM);
     }
 
     /// Signed scale factors.
@@ -54,7 +66,7 @@ impl View {
     /// Zoom while keeping the canvas point under (px, py) fixed on screen.
     pub fn zoom_at(&mut self, px: f64, py: f64, factor: f64) {
         let (cx, cy) = self.to_canvas(px, py);
-        self.zoom = (self.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+        self.zoom = (self.zoom * factor).clamp(self.min_zoom, MAX_ZOOM);
         self.set_offset(px - self.sx() * cx, py - self.sy() * cy);
     }
 

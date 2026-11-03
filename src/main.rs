@@ -6,12 +6,15 @@
 //! Zoom ............ scroll wheel (around the cursor)
 //! Reset view ...... Home
 //! Mirror view ..... M (horizontal)   Shift+M (vertical)
-//! Undo / redo ..... Ctrl+Z / Ctrl+Shift+Z or Ctrl+Y
+//! Undo / redo ..... Ctrl+Z / Ctrl+Shift+Z or Ctrl+Y  (strokes, fills and selection changes)
 //! Save ............ Ctrl+S  (lossless JPEG XL, system file dialog)
 //! Open ............ Ctrl+E  (JPEG XL, system file dialog)
 //! New ............. Ctrl+N  (blank canvas; asks before discarding unsaved changes)
 //! New, sized ...... Ctrl+Shift+N  (pick the canvas width and height)
 //! Pen / eraser .... E  (mouse and pen; the title bar says when the eraser is selected)
+//! Selection ....... G  lasso tool (drag with mouse or pen, let go to select what is inside;
+//!                   each lasso adds to the selection). Ctrl+A select all, Ctrl+D select none,
+//!                   both with any tool. Drawing, erasing and fill only change the selection.
 //! Brush size ...... Ctrl + scroll wheel, or [ and ] (hold to keep going); 1px up to the whole canvas
 //! Fill ............ F  (flood-fill the area under the cursor with the active brush)
 
@@ -20,6 +23,7 @@ mod doc;
 mod io;
 mod names;
 mod raster;
+mod select;
 mod stroke;
 mod tool;
 mod view;
@@ -46,7 +50,7 @@ impl App {
     fn update_title(&self) {
         let name = self.name.borrow().title().to_string();
         let dirty = if self.canvas.is_dirty() { " •" } else { "" };
-        let tool = if self.canvas.is_eraser() { " [eraser]" } else { "" };
+        let tool = self.canvas.tool_label().map_or(String::new(), |t| format!(" [{t}]"));
         self.window.set_title(Some(&format!("{name}{dirty}{tool} — ink")));
     }
 
@@ -371,8 +375,9 @@ fn build_ui(gtk_app: &gtk::Application) {
     let m_held = Rc::new(Cell::new(false)); // ignore key auto-repeat for the mirror toggle
     let f_held = Rc::new(Cell::new(false)); // ...and for fill (one key press = one undo step)
     let e_held = Rc::new(Cell::new(false)); // ...and for the pen/eraser switch
+    let g_held = Rc::new(Cell::new(false)); // ...and for the selection tool
     {
-        let (app, m_held, f_held, e_held) = (app.clone(), m_held.clone(), f_held.clone(), e_held.clone());
+        let (app, m_held, f_held, e_held, g_held) = (app.clone(), m_held.clone(), f_held.clone(), e_held.clone(), g_held.clone());
         keys.connect_key_pressed(move |_, key, _, mods| {
             let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
             let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
@@ -397,6 +402,8 @@ fn build_ui(gtk_app: &gtk::Application) {
                     gdk::Key::z if shift => app.canvas.redo(),
                     gdk::Key::z => app.canvas.undo(),
                     gdk::Key::y => app.canvas.redo(),
+                    gdk::Key::a => app.canvas.select_all(),
+                    gdk::Key::d => app.canvas.deselect(),
                     gdk::Key::s => {
                         glib::spawn_future_local(save(app.clone()));
                     }
@@ -430,18 +437,24 @@ fn build_ui(gtk_app: &gtk::Application) {
                         app.canvas.toggle_tool();
                     }
                 }
+                gdk::Key::g => {
+                    if !g_held.replace(true) {
+                        app.canvas.toggle_lasso();
+                    }
+                }
                 _ => return glib::Propagation::Proceed,
             }
             glib::Propagation::Stop
         });
     }
     {
-        let (app, m_held, f_held, e_held) = (app.clone(), m_held.clone(), f_held.clone(), e_held.clone());
+        let (app, m_held, f_held, e_held, g_held) = (app.clone(), m_held.clone(), f_held.clone(), e_held.clone(), g_held.clone());
         keys.connect_key_released(move |_, key, _, _| match key.to_lower() {
             gdk::Key::space => app.canvas.set_space(false),
             gdk::Key::m => m_held.set(false),
             gdk::Key::f => f_held.set(false),
             gdk::Key::e => e_held.set(false),
+            gdk::Key::g => g_held.set(false),
             _ => {}
         });
     }

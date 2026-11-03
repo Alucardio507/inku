@@ -17,9 +17,10 @@
 
 use crate::{
     doc::{self, Doc, DocData},
+    select::Selection,
     stroke::Stroke,
     tool::{brush_px, Style, Tool},
-    view::{View, MAX_ZOOM, MIN_ZOOM},
+    view::{View, MAX_ZOOM},
 };
 use gtk4 as gtk;
 use gtk::{gdk, glib, graphene, gsk, prelude::*, subclass::prelude::*};
@@ -32,12 +33,43 @@ const FIT_MARGIN: f64 = 12.0; // screen px kept free around the canvas when fitt
 pub const DEFAULT_W: i32 = 2048;
 pub const DEFAULT_H: i32 = 2048;
 const BACKDROP: (f32, f32, f32) = (0.13, 0.13, 0.14);
+/// The selection glint, always on while something is selected: a faint tint plus soft diagonal
+/// bands drifting from the top-left towards the bottom-right of the *screen* (also when the
+/// view is mirrored), in the spirit of Minecraft's enchantment shimmer. Several layers of
+/// slightly different angle, spacing and speed slide over each other, so the pattern keeps
+/// changing instead of repeating like a single moving bar. Sizes are screen pixels.
+struct GlintLayer {
+    tint: (f32, f32, f32),
+    /// Opacity at the brightest point of a band.
+    peak: f32,
+    /// Distance between two bands.
+    period: f32,
+    /// Drift speed, px/s.
+    speed: f32,
+    /// Direction of travel, degrees clockwise from "right" on the screen (45 = down-right).
+    angle: f32,
+}
+const GLINT_LAYERS: [GlintLayer; 2] = [
+    GlintLayer { tint: (0.56, 0.36, 1.00), peak: 0.20, period: 280.0, speed: 34.0, angle: 40.0 },
+    GlintLayer { tint: (0.30, 0.80, 1.00), peak: 0.12, period: 180.0, speed: 52.0, angle: 58.0 },
+];
+/// Colour of the faint tint that shows the whole selected area between the bands, and its opacity.
+const GLINT_BASE: (f32, f32, f32, f32) = (0.55, 0.65, 1.0, 0.05);
+/// The glint fades in over this long when the selection changes.
+const GLINT_FADE_IN: f32 = 0.35;
+/// Stops per band: the band profile is a smooth curve, this many straight pieces approximate
+/// it (enough that no kink is visible).
+const GLINT_STOPS: usize = 32;
+/// Marching-ants speed, screen pixels per second.
+const ANTS_SPEED: f64 = 24.0;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Mode {
     Idle,
     Draw,
     Pan,
+    /// Dragging a lasso (selection tool).
+    Lasso,
 }
 
 /// Everything mutable lives here, behind one RefCell.
@@ -55,6 +87,12 @@ pub(crate) struct State {
     /// Mip-mapped (trilinear) filtering when zoomed out. Off by default: nearest-neighbour
     /// everywhere keeps pixels crisp and cannot show tile seams. A future setting.
     trilinear: bool,
+    /// The selection (lasso) tool is active instead of pen/eraser.
+    selecting: bool,
+    /// The lasso being dragged, canvas coordinates.
+    lasso: Vec<(f64, f64)>,
+    /// Vector paths of the selection, rebuilt when it changes.
+    sel_cache: Option<SelCache>,
     mode: Mode,
     button: u32, // button that started the current Draw/Pan
     space: bool,
@@ -70,19 +108,60 @@ pub(crate) struct State {
 /// One input sample in widget coordinates; pressure None = no pressure info (mouse).
 type Sample = (f64, f64, Option<f64>);
 
+/// The selection as GSK paths (canvas coordinates), so drawing it costs no tracing per frame.
+struct SelCache {
+    version: u64,
+    contour: gsk::Path,
+    fill: gsk::Path,
+    /// Bounding box of the selection (x0, y0, x1, y1).
+    bounds: (f32, f32, f32, f32),
+}
+
+fn build_sel_cache(sel: &Selection, cw: i32, ch: i32) -> SelCache {
+    let contour = gsk::PathBuilder::new();
+    for poly in sel.contour() {
+        if let Some(&(x0, y0)) = poly.first() {
+            contour.move_to(x0, y0);
+            for &(x, y) in &poly[1..] {
+                contour.line_to(x, y);
+            }
+        }
+    }
+    let fill = gsk::PathBuilder::new();
+    let mut b = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    if sel.is_all() {
+        fill.add_rect(&graphene::Rect::new(0.0, 0.0, cw as f32, ch as f32));
+        b = (0.0, 0.0, cw as f32, ch as f32);
+    } else {
+        for poly in sel.shapes() {
+            let Some(&(x0, y0)) = poly.first() else { continue };
+            fill.move_to(x0, y0);
+            for &(x, y) in poly {
+                fill.line_to(x, y);
+                b = (b.0.min(x), b.1.min(y), b.2.max(x), b.3.max(y));
+            }
+            fill.close();
+        }
+    }
+    SelCache { version: sel.version(), contour: contour.to_path(), fill: fill.to_path(), bounds: b }
+}
+
 impl State {
     fn new() -> Self {
         let doc = Doc::new(DEFAULT_W, DEFAULT_H);
         let saved_id = doc.state_id();
         State {
             doc,
-            view: View::new(),
+            view: View::new(DEFAULT_W as f64, DEFAULT_H as f64),
             view_ready: false,
             fit: true,
             last_size: (0, 0),
             tool: Tool::Pen,
             scale: [1.0; 2],
             trilinear: false,
+            selecting: false,
+            lasso: Vec::new(),
+            sel_cache: None,
             mode: Mode::Idle,
             button: 0,
             space: false,
@@ -132,7 +211,7 @@ impl State {
         let (cw, ch) = (self.doc.width() as f64, self.doc.height() as f64);
         let fit = ((w as f64 - 2.0 * FIT_MARGIN) / cw).min((h as f64 - 2.0 * FIT_MARGIN) / ch);
         let z = if fit >= 1.0 { fit.floor() } else { fit };
-        self.view.zoom = z.clamp(MIN_ZOOM, MAX_ZOOM);
+        self.view.zoom = z.clamp(self.view.min_zoom, MAX_ZOOM);
         self.view.center(w as f64, h as f64, cw, ch);
         self.fit = true;
         self.view_ready = true;
@@ -169,6 +248,12 @@ impl State {
             return;
         }
         match button {
+            1 if !self.space && self.selecting => {
+                self.lasso.clear();
+                self.lasso.push(self.view.to_canvas(x, y));
+                self.mode = Mode::Lasso;
+                self.button = button;
+            }
             1 if !self.space => {
                 let tool = if eraser { Tool::Eraser } else { self.tool };
                 let style = self.style(tool);
@@ -211,6 +296,17 @@ impl State {
                     }
                 }
             }
+            Mode::Lasso => {
+                // Keep a point only when it is at least 2 screen pixels from the last one.
+                let min = 2.0 / self.view.zoom;
+                for &(sx, sy, _) in samples {
+                    let p = self.view.to_canvas(sx, sy);
+                    let far = self.lasso.last().map_or(true, |l| (p.0 - l.0).powi(2) + (p.1 - l.1).powi(2) >= min * min);
+                    if far {
+                        self.lasso.push(p);
+                    }
+                }
+            }
             Mode::Pan => {
                 // Keep the grabbed canvas point under the pointer. (Offsetting by the mouse
                 // delta instead would teleport the view if the wheel zoomed mid-pan.)
@@ -229,9 +325,15 @@ impl State {
         if self.mode == Mode::Idle || button != self.button {
             return false;
         }
-        let was_draw = self.mode == Mode::Draw;
+        let (was_draw, was_lasso) = (self.mode == Mode::Draw, self.mode == Mode::Lasso);
         self.mode = Mode::Idle;
         self.stroke = None;
+        if was_lasso {
+            // Let go: everything inside the lasso joins the selection.
+            let pts: Vec<(f32, f32)> = self.lasso.drain(..).map(|(x, y)| (x as f32, y as f32)).collect();
+            self.doc.add_lasso(&pts); // one undo step (none if it selected nothing new)
+            return false;
+        }
         was_draw && self.doc.end_stroke()
     }
 
@@ -243,7 +345,7 @@ impl State {
     fn drop_stale_gesture(&mut self, pressure: Option<f64>, held: bool) -> bool {
         let stale = match (self.mode, pressure) {
             (Mode::Idle, _) => false,
-            (Mode::Draw, Some(p)) => p <= 0.0, // pen: no pressure = tip is not touching
+            (Mode::Draw | Mode::Lasso, Some(p)) => p <= 0.0, // pen: no pressure = tip is not touching
             (Mode::Pan, Some(_)) => false,     // pen barrel-button pan: pressure says nothing
             (_, None) => !held,                // mouse: the button mask is reliable
         };
@@ -340,6 +442,127 @@ impl State {
                 }
                 snap.pop();
             }
+        }
+        self.draw_selection(snap);
+    }
+
+    /// The selection: a constant, soft diagonal glint over it, and marching ants around it.
+    fn draw_selection(&mut self, snap: &gtk::Snapshot) {
+        let sel = self.doc.selection();
+        if !sel.is_active() {
+            return;
+        }
+        let now_us = glib::monotonic_time();
+        let age = (now_us - sel.changed_at()) as f32 / 1_000_000.0;
+        if self.sel_cache.as_ref().map_or(true, |c| c.version != sel.version()) {
+            self.sel_cache = Some(build_sel_cache(sel, self.doc.width(), self.doc.height()));
+        }
+        let Some(cache) = self.sel_cache.as_ref() else { return };
+        let v = self.view;
+        let z = v.zoom as f32;
+
+        snap.save();
+        snap.translate(&graphene::Point::new(v.ox as f32, v.oy as f32));
+        snap.scale(v.sx() as f32, v.sy() as f32); // from here on: canvas coordinates
+
+        // The glint: always there, so it never stops saying what is selected.
+        {
+            let fade = {
+                let a = (age / GLINT_FADE_IN).clamp(0.0, 1.0);
+                a * a * (3.0 - 2.0 * a)
+            };
+            let (bx0, by0, bx1, by1) = cache.bounds;
+            let rect = graphene::Rect::new(bx0, by0, bx1 - bx0, by1 - by0);
+            let t = now_us as f64 / 1_000_000.0;
+            // Canvas axes that point the other way on screen when the view is mirrored.
+            let (fx, fy) = (if v.flip_x { -1.0f32 } else { 1.0 }, if v.flip_y { -1.0f32 } else { 1.0 });
+            // The bands start from the selection's top-left corner *as seen on screen*.
+            let (ox, oy) = (if v.flip_x { bx1 } else { bx0 }, if v.flip_y { by1 } else { by0 });
+            let (br, bg, bb, ba) = GLINT_BASE;
+
+            snap.push_fill(&cache.fill, gsk::FillRule::Winding);
+            snap.append_color(&gdk::RGBA::new(br, bg, bb, ba * fade), &rect);
+            for layer in &GLINT_LAYERS {
+                // Soft band profile, 0 -> peak -> 0: a raised cosine (smooth at both ends and
+                // at the repeat), slightly narrowed so there are calm gaps between the bands.
+                let stops: Vec<gsk::ColorStop> = (0..=GLINT_STOPS)
+                    .map(|i| {
+                        let u = i as f32 / GLINT_STOPS as f32;
+                        let w = (0.5 - 0.5 * (std::f32::consts::TAU * u).cos()).powf(1.5);
+                        let (r, g, b) = layer.tint;
+                        gsk::ColorStop::new(u, gdk::RGBA::new(r, g, b, layer.peak * w * fade))
+                    })
+                    .collect();
+                let a = layer.angle.to_radians();
+                let (dx, dy) = (a.cos() * fx, a.sin() * fy); // unit direction of travel, canvas axes
+                let period = layer.period / z; // screen px -> canvas px
+                let phase = ((t * layer.speed as f64) % layer.period as f64) as f32 / z;
+                let start = graphene::Point::new(ox + dx * phase, oy + dy * phase);
+                let end = graphene::Point::new(start.x() + dx * period, start.y() + dy * period);
+                snap.append_repeating_linear_gradient(&rect, &start, &end, &stops);
+            }
+            snap.pop();
+        }
+
+        // Marching ants: a white line with black dashes sliding along it.
+        let width = 1.5 / z;
+        let white = gsk::Stroke::new(width);
+        snap.append_stroke(&cache.contour, &white, &gdk::RGBA::new(1.0, 1.0, 1.0, 0.95));
+        let dash = 6.0 / z;
+        let black = gsk::Stroke::new(width);
+        black.set_dash(&[dash, dash]);
+        let phase = (now_us as f64 / 1_000_000.0 * ANTS_SPEED) % 12.0;
+        black.set_dash_offset((phase / v.zoom) as f32);
+        snap.append_stroke(&cache.contour, &black, &gdk::RGBA::new(0.0, 0.0, 0.0, 0.95));
+        snap.restore();
+    }
+
+    /// The selection tool's cursor: a dot (changes while pressed), its name, and the lasso
+    /// being dragged.
+    fn draw_lasso_overlay(&self, snap: &gtk::Snapshot, label: &gtk::pango::Layout) {
+        let v = self.view;
+        let z = v.zoom as f32;
+        if self.mode == Mode::Lasso && self.lasso.len() >= 2 {
+            let b = gsk::PathBuilder::new();
+            b.move_to(self.lasso[0].0 as f32, self.lasso[0].1 as f32);
+            for p in &self.lasso[1..] {
+                b.line_to(p.0 as f32, p.1 as f32);
+            }
+            let open = b.to_path();
+            let closing = gsk::PathBuilder::new();
+            let (first, last) = (self.lasso[0], self.lasso[self.lasso.len() - 1]);
+            closing.move_to(last.0 as f32, last.1 as f32);
+            closing.line_to(first.0 as f32, first.1 as f32);
+            let closing = closing.to_path();
+            snap.save();
+            snap.translate(&graphene::Point::new(v.ox as f32, v.oy as f32));
+            snap.scale(v.sx() as f32, v.sy() as f32);
+            snap.append_stroke(&open, &gsk::Stroke::new(3.0 / z), &gdk::RGBA::new(0.0, 0.0, 0.0, 0.8));
+            snap.append_stroke(&open, &gsk::Stroke::new(1.2 / z), &gdk::RGBA::new(1.0, 1.0, 1.0, 1.0));
+            let dashed = gsk::Stroke::new(1.0 / z);
+            dashed.set_dash(&[4.0 / z, 4.0 / z]);
+            snap.append_stroke(&closing, &dashed, &gdk::RGBA::new(1.0, 1.0, 1.0, 0.8));
+            snap.restore();
+        }
+        if !self.inside || self.space || self.mode == Mode::Pan {
+            return;
+        }
+        let (x, y) = (self.pointer.0.round() as f32, self.pointer.1.round() as f32);
+        let square = |half: f32, c: gdk::RGBA| snap.append_color(&c, &graphene::Rect::new(x - half, y - half, 2.0 * half, 2.0 * half));
+        if self.mode == Mode::Lasso {
+            square(4.0, gdk::RGBA::new(0.0, 0.0, 0.0, 1.0)); // pressed: a bigger, coloured dot
+            square(3.0, gdk::RGBA::new(1.0, 1.0, 1.0, 1.0));
+            square(2.0, gdk::RGBA::new(0.2, 0.55, 1.0, 1.0));
+        } else {
+            square(3.0, gdk::RGBA::new(0.0, 0.0, 0.0, 1.0)); // idle: a small white dot
+            square(2.0, gdk::RGBA::new(1.0, 1.0, 1.0, 1.0));
+        }
+        // The tool's name next to it (readable on any colour: dark shadow under white text).
+        for (dx, colour) in [(1.0, gdk::RGBA::new(0.0, 0.0, 0.0, 0.9)), (0.0, gdk::RGBA::new(1.0, 1.0, 1.0, 1.0))] {
+            snap.save();
+            snap.translate(&graphene::Point::new(x + 12.0 + dx, y + 12.0 + dx));
+            snap.append_layout(label, &colour);
+            snap.restore();
         }
     }
 
@@ -462,6 +685,16 @@ mod imp {
             });
             obj.add_controller(legacy);
 
+            // The marching ants and the glint animate: redraw once per frame of the display (the
+            // frame clock keeps it smooth), but only while there is a selection, so nothing is
+            // redrawn while idle.
+            obj.add_tick_callback(|w, _clock| {
+                if w.imp().state.borrow().doc.selection().is_active() {
+                    w.queue_draw();
+                }
+                glib::ControlFlow::Continue
+            });
+
             // Scroll wheel / touchpad: zoom around the pointer.
             let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
             let weak = obj.downgrade();
@@ -493,7 +726,10 @@ mod imp {
             st.sync_size(w, h);
             let cursor = st.cursor_spec();
             st.draw_scene(snapshot, (0.0, 0.0, w as f32, h as f32));
-            if let Some(c) = cursor {
+            if st.selecting {
+                let label = obj.create_pango_layout(Some("Lasso"));
+                st.draw_lasso_overlay(snapshot, &label);
+            } else if let Some(c) = cursor {
                 st.draw_cursor(snapshot, c, (w, h));
             }
         }
@@ -579,7 +815,7 @@ mod imp {
                         if let Some((sx, sy, wx, wy)) = pos {
                             let (dx, dy) = (wx - sx, wy - sy);
                             let mut samples: Vec<Sample> = Vec::new();
-                            if st.mode == Mode::Draw {
+                            if matches!(st.mode, Mode::Draw | Mode::Lasso) {
                                 // GDK's axis array: [1] = x, [2] = y, [5] = pressure (surface coords).
                                 for tc in ev.history() {
                                     let a = tc.axes();
@@ -815,27 +1051,81 @@ impl InkCanvas {
     pub fn toggle_tool(&self) {
         {
             let mut st = self.imp().state.borrow_mut();
-            if st.mode == Mode::Draw {
+            if st.mode != Mode::Idle {
                 return;
             }
-            st.tool = match st.tool {
-                Tool::Pen => Tool::Eraser,
-                Tool::Eraser => Tool::Pen,
-            };
+            if st.selecting {
+                st.selecting = false; // back to drawing with whichever of pen/eraser was selected
+            } else {
+                st.tool = match st.tool {
+                    Tool::Pen => Tool::Eraser,
+                    Tool::Eraser => Tool::Pen,
+                };
+            }
         }
         self.refresh_cursor();
         self.queue_draw();
         self.notify_changed(); // the title shows which tool is active
     }
 
-    pub fn is_eraser(&self) -> bool {
-        self.imp().state.borrow().tool == Tool::Eraser
+    /// G: switch to the selection (lasso) tool, or back to drawing.
+    pub fn toggle_lasso(&self) {
+        {
+            let mut st = self.imp().state.borrow_mut();
+            if st.mode != Mode::Idle {
+                return;
+            }
+            st.selecting = !st.selecting;
+        }
+        self.refresh_cursor();
+        self.queue_draw();
+        self.notify_changed();
+    }
+
+    /// Ctrl+A (any tool): select the whole canvas.
+    pub fn select_all(&self) {
+        {
+            let mut st = self.imp().state.borrow_mut();
+            if st.mode != Mode::Idle {
+                return;
+            }
+            st.doc.select_all(); // an undo step
+        }
+        self.queue_draw();
+    }
+
+    /// Ctrl+D (any tool): drop the selection; painting works everywhere again.
+    pub fn deselect(&self) {
+        {
+            let mut st = self.imp().state.borrow_mut();
+            if st.mode != Mode::Idle {
+                return;
+            }
+            st.doc.deselect(); // an undo step
+        }
+        self.queue_draw();
+    }
+
+    /// Name of the active tool when it isn't the plain pen (for the title bar).
+    pub fn tool_label(&self) -> Option<&'static str> {
+        let st = self.imp().state.borrow();
+        if st.selecting {
+            Some("lasso")
+        } else if st.tool == Tool::Eraser {
+            Some("eraser")
+        } else {
+            None
+        }
     }
 
     fn replace_doc(&self, doc: Doc) {
         {
             let mut st = self.imp().state.borrow_mut();
             st.doc = doc;
+            st.lasso.clear();
+            st.sel_cache = None;
+            let (cw, ch) = (st.doc.width() as f64, st.doc.height() as f64);
+            st.view.set_canvas(cw, ch); // zoom limits follow the canvas size
             st.saved_id = st.doc.state_id();
             st.mode = Mode::Idle;
             st.stroke = None;
