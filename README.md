@@ -24,7 +24,10 @@ Tests (rasteriser vs exact geometry, tile borders, undo/redo, save/open pixel ro
 - F: flood-fill the area under the cursor with the active brush (eraser end fills with blank paper); one undo step.
   The tool's opacity applies: a 50% fill covers the area with half-strength ink
 - F11: fullscreen on / off
-- Mouse or pen to the right edge of the window: the tool dock (see below)
+- Mouse or pen towards the right edge of the window: the tool dock (see below)
+- Right click: the colour wheel, at the cursor
+- I: colour picker. The cursor becomes a crosshair; click the canvas to take the colour under it
+  (as it looks on white paper). Click again on I to cancel
 - Home: reset view (100%, centred)
 - M: mirror the view left<->right.  Shift+M: mirror up<->down. (View only; the drawing is untouched.)
 - Ctrl+Z: undo     Ctrl+Shift+Z / Ctrl+Y: redo     (up to 1000 steps / 256 MiB). Strokes, fills and
@@ -56,11 +59,19 @@ hover the pen) to the right edge of the window, around the middle of its height:
 dock slides in. It goes away by itself shortly after the pointer leaves it, and never comes out while
 you are drawing, panning or dragging a lasso.
 
+It peeks out, faint, as soon as the pointer comes within about 180 px of the edge at the dock's
+height, grows the closer you get, and is fully out within about 45 px (or when you point at the part
+that shows). It never comes out while you draw, pan or drag a lasso.
+
 From top to bottom:
 - **Size**: a vertical slider, 1 px up to the whole canvas (logarithmic, so every size is easy to hit).
   The number above it is the brush size in pixels. Same value as `[` `]` and Ctrl+scroll.
 - **Tool**: shows the tool in use (Brush, Eraser, or Lasso while G is active). Click it to switch
   brush <-> eraser, same as E.
+- **Colour**: the round button with a small wheel; the triangle shows the current colour. It opens the
+  colour wheel (hue ring + saturation/value triangle, hex value, and a "Pick from canvas" button),
+  growing out of the button. A right click on the canvas opens the same wheel at the cursor.
+  Choosing or picking a colour brings the brush back (you want to paint with it).
 - **Opacity**: a vertical slider, 1% to 100%. The number under it is the percentage.
 
 The brush and the eraser each remember their own size and opacity. While the lasso is the active
@@ -152,6 +163,8 @@ smoothing or pressure filtering anywhere.
 ## Architecture
 - tool.rs    Tool enum, per-tool `Settings` (size, opacity), `Style` (size curve, ink written), `Ink`
              (pixel + strength, and the blend).
+- color.rs   Colour wheel: HSV maths + wheel geometry (tested), the pixel-rendered ring and triangle,
+             the picker panel and the popover that opens from the dock or at the cursor.
 - dock.rs    The auto-hiding tool dock. Pure view: it reads `InkCanvas::tool_panel()` and calls
              `set_brush_size` / `set_opacity` / `toggle_tool`; it keeps no settings of its own.
              A new tool option = a field in `Settings` + `ToolPanel`, a row in `build_panel`, a line in `sync`.

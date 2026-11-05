@@ -19,10 +19,14 @@
 //! Brush size ...... Ctrl + scroll wheel, or [ and ] (hold to keep going); 1px up to the whole canvas
 //! Fill ............ F  (flood-fill the area under the cursor with the active brush)
 //! Fullscreen ...... F11  (toggle)
-//! Tool dock ....... move the mouse or pen to the right edge of the window: size, tool and
-//!                   opacity of the brush / eraser. It hides again by itself.
+//! Tool dock ....... move the mouse or pen towards the right edge of the window: size, tool,
+//!                   colour and opacity of the brush / eraser. It peeks out as you approach and
+//!                   hides again by itself.
+//! Colour .......... right click = colour wheel at the cursor (or the round button on the dock)
+//!                   I = colour picker: click the canvas to take the colour under it
 
 mod canvas;
+mod color;
 mod dock;
 mod doc;
 mod io;
@@ -51,7 +55,7 @@ struct App {
     /// Name of the drawing on the canvas (three words, unless it came from an odd file name).
     name: RefCell<DrawingName>,
     /// The tool dock; kept here so it lives as long as the window.
-    _dock: Dock,
+    dock: Dock,
 }
 
 impl App {
@@ -380,7 +384,7 @@ fn build_ui(gtk_app: &gtk::Application) {
         force_close: Cell::new(false),
         last_dir: RefCell::new(None),
         name: RefCell::new(DrawingName::random()),
-        _dock: dock,
+        dock,
     });
 
     {
@@ -396,9 +400,10 @@ fn build_ui(gtk_app: &gtk::Application) {
     let e_held = Rc::new(Cell::new(false)); // ...and for the pen/eraser switch
     let g_held = Rc::new(Cell::new(false)); // ...and for the selection tool
     let f11_held = Rc::new(Cell::new(false)); // ...and for fullscreen (one press = one toggle)
+    let i_held = Rc::new(Cell::new(false)); // ...and for the colour picker
     {
-        let (app, m_held, f_held, e_held, g_held, f11_held) =
-            (app.clone(), m_held.clone(), f_held.clone(), e_held.clone(), g_held.clone(), f11_held.clone());
+        let (app, m_held, f_held, e_held, g_held, f11_held, i_held) =
+            (app.clone(), m_held.clone(), f_held.clone(), e_held.clone(), g_held.clone(), f11_held.clone(), i_held.clone());
         keys.connect_key_pressed(move |_, key, _, mods| {
             let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
             let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
@@ -463,6 +468,11 @@ fn build_ui(gtk_app: &gtk::Application) {
                         app.canvas.toggle_lasso();
                     }
                 }
+                gdk::Key::i => {
+                    if !i_held.replace(true) {
+                        app.canvas.toggle_picking();
+                    }
+                }
                 gdk::Key::b => app.canvas.select_pen(), // idempotent: key repeat is harmless
                 gdk::Key::F11 => {
                     if !f11_held.replace(true) {
@@ -475,8 +485,8 @@ fn build_ui(gtk_app: &gtk::Application) {
         });
     }
     {
-        let (app, m_held, f_held, e_held, g_held, f11_held) =
-            (app.clone(), m_held.clone(), f_held.clone(), e_held.clone(), g_held.clone(), f11_held.clone());
+        let (app, m_held, f_held, e_held, g_held, f11_held, i_held) =
+            (app.clone(), m_held.clone(), f_held.clone(), e_held.clone(), g_held.clone(), f11_held.clone(), i_held.clone());
         keys.connect_key_released(move |_, key, _, _| match key.to_lower() {
             gdk::Key::space => app.canvas.set_space(false),
             gdk::Key::m => m_held.set(false),
@@ -484,12 +494,22 @@ fn build_ui(gtk_app: &gtk::Application) {
             gdk::Key::e => e_held.set(false),
             gdk::Key::g => g_held.set(false),
             gdk::Key::F11 => f11_held.set(false),
+            gdk::Key::i => i_held.set(false),
             _ => {}
         });
     }
     window.add_controller(keys);
 
-    // ---- closing with unsaved work ----
+    // ---- closing ----
+    {
+        // A popover has to be detached from its parent before the window goes (else GTK complains).
+        let app = app.clone();
+        window.connect_close_request(move |_| {
+            app.dock.teardown();
+            glib::Propagation::Proceed
+        });
+    }
+    // ...and with unsaved work
     {
         let app = app.clone();
         window.connect_close_request(move |_| {

@@ -1,28 +1,31 @@
 //! The tool dock: a small panel at one edge of the window that stays out of sight until the
 //! pointer or pen goes near it. Top to bottom: brush size, the tool button (shows the tool in
-//! use; click to switch), opacity. Size and opacity belong to the tool shown, so the brush and
-//! the eraser each keep their own.
+//! use; click to switch), the colour button (opens the wheel), opacity. Size and opacity belong
+//! to the tool shown, so the brush and the eraser each keep their own.
 //!
 //! How it is built (so it can grow)
-//!   * One way data flows. The canvas owns every setting. The sliders and the button only call
-//!     `InkCanvas::set_brush_size` / `set_opacity` / `toggle_tool`; the canvas tells the dock
-//!     when anything changed (also when the change came from the keyboard: `[`, `]`, `E`, Ctrl+scroll),
-//!     and `Inner::sync` repaints the widgets from `InkCanvas::tool_panel()`. The dock never
-//!     keeps a copy of a setting. A new knob = a field in `tool::Settings`, a field in `ToolPanel`,
-//!     one more row in `build_panel`, one more line in `sync`.
+//!   * One way data flows. The canvas owns every setting. The sliders and buttons only call
+//!     `InkCanvas::set_brush_size` / `set_opacity` / `toggle_tool` / `set_color`; the canvas tells
+//!     the dock when anything changed (also when the change came from the keyboard: `[`, `]`, `E`,
+//!     `I`, Ctrl+scroll, the right-click wheel), and `Inner::sync` repaints the widgets from
+//!     `InkCanvas::tool_panel()`. The dock never keeps a copy of a setting. A new knob = a field in
+//!     `tool::Settings`, a field in `ToolPanel`, one more row in `build_panel`, one more line in `sync`.
 //!   * Layout is computed, not guessed. `dock_rect` places the dock from the window size only:
 //!     it is centred along its edge, never taller than the window leaves room for, and never
 //!     closer than `MIN_GAP` to the top or bottom, so it cannot run under the title bar or a
 //!     taskbar, in a window or fullscreen. It lives in an `Overlay` over the canvas, inside the
 //!     content area, so it can't leave the window either.
-//!   * Coming and going. The pointer (mouse or pen hovering) near the window edge, at the height
-//!     of the dock, brings it out after a short dwell, so brushing past by accident does nothing.
-//!     It stays while the pointer is near it or a slider is held, and leaves a moment after the
-//!     pointer goes. It never comes out while drawing, panning or dragging a lasso.
+//!   * Coming and going. The dock has one number, how far out it is (0 = away, 1 = fully out),
+//!     and eases towards a target. Getting near the window edge, at the height of the dock,
+//!     raises the target gradually (`approach`): the dock first peeks out, faint, and is fully out
+//!     once the pointer is close. Over the dock, or holding a slider, it is fully out; a moment
+//!     after the pointer leaves it goes. It never comes out while drawing, panning or lassoing.
+//!     When fully away it is not drawn at all (an empty clip region makes GSK warn).
 //!   * It never takes keyboard focus, so every shortcut keeps working after using it.
 //!   * Which edge is `Edge`; only the layout and the slide direction depend on it.
 
 use crate::canvas::InkCanvas;
+use crate::color::{self, ColorPopover};
 use gtk4 as gtk;
 use gtk::{gdk, glib, prelude::*};
 use std::cell::{Cell, RefCell};
@@ -48,15 +51,22 @@ const MIN_GAP: f64 = 48.0;
 /// Preferred height as a share of the window height, and the most it ever gets.
 const HEIGHT_FRAC: f64 = 0.62;
 const MAX_H: f64 = 460.0;
-/// The invisible strip along the window edge that wakes the dock: this wide, and as tall as
-/// the dock plus `HOT_PAD` above and below.
-const HOT_W: f64 = 14.0;
-const HOT_PAD: f64 = 56.0;
+/// Closer to the window edge than this, the dock is fully out.
+const FULL_W: f64 = 44.0;
+/// Between `FULL_W` and this far from the edge it peeks out, more the closer the pointer is.
+const APPROACH_W: f64 = 180.0;
+/// How far out the peek gets (of the full way) just before it opens completely.
+const PEEK_MAX: f64 = 0.55;
+/// The approach is felt this far above and below the dock's own height.
+const BAND_PAD: f64 = 120.0;
 /// Once out, the pointer may be this far from the dock before it counts as having left.
-const KEEP_PAD: f64 = 32.0;
-const SHOW_DELAY_MS: u64 = 140;
-const HIDE_DELAY_MS: u64 = 650;
-const SLIDE_MS: u32 = 170;
+const KEEP_PAD: f64 = 36.0;
+const HIDE_DELAY_MS: u64 = 600;
+/// Below this "how far out", the dock is not drawn at all (a few pixels would be all there is).
+const MIN_SHOW: f64 = 0.04;
+/// How fast it eases (per second): coming out is brisker than going away.
+const RATE_IN: f64 = 16.0;
+const RATE_OUT: f64 = 10.0;
 
 const CSS: &str = "
 .ink-dock {
@@ -103,6 +113,18 @@ const CSS: &str = "
     font-size: 12px;
     font-weight: 600;
 }
+.ink-dock button.dock-color {
+    background: alpha(white, 0.10);
+    border: none;
+    border-radius: 99px;
+    box-shadow: none;
+    min-width: 46px;
+    min-height: 46px;
+    padding: 0;
+}
+.ink-dock button.dock-color:hover {
+    background: alpha(white, 0.18);
+}
 .ink-dock button.dock-tool:hover {
     background: alpha(white, 0.18);
 }
@@ -124,6 +146,19 @@ fn dock_rect(edge: Edge, w: f64, h: f64, dw: f64, min_h: f64) -> (f64, f64, f64,
         Edge::Left => MARGIN,
     };
     (x.round(), y, dw, dh)
+}
+
+/// How far out the dock should be when the pointer is `dist` pixels from the window edge:
+/// 0 when far, rising smoothly to `PEEK_MAX` as it closes in, and 1 (fully out) when close.
+fn approach(dist: f64) -> f64 {
+    if dist <= FULL_W {
+        1.0
+    } else if dist >= APPROACH_W {
+        0.0
+    } else {
+        let t = 1.0 - (dist - FULL_W) / (APPROACH_W - FULL_W);
+        PEEK_MAX * t * t * (3.0 - 2.0 * t)
+    }
 }
 
 /// Brush size runs from 1px to the whole canvas, so the slider is logarithmic: the same
@@ -149,76 +184,115 @@ pub struct Dock {
 struct Inner {
     canvas: InkCanvas,
     overlay: gtk::Overlay,
-    revealer: gtk::Revealer,
     panel: gtk::Box,
     size: gtk::Scale,
     size_label: gtk::Label,
     tool: gtk::Button,
+    color_btn: gtk::Button,
+    color_redraw: Box<dyn Fn()>,
     opacity: gtk::Scale,
     opacity_label: gtk::Label,
+    colors: ColorPopover,
     /// Shared with the overlay's layout callback.
     edge: Rc<Cell<Edge>>,
+    /// How far out the dock is now (0..=1), and where it is heading.
+    anim: Rc<Cell<f64>>,
+    target: Cell<f64>,
+    ticking: Cell<bool>,
+    /// The panel's natural (width, least height), measured while it is drawn; it is not
+    /// measurable while hidden.
+    dims: Rc<Cell<(f64, f64)>>,
     /// The pointer in overlay coordinates; None when it is not over the window.
     pointer: Cell<Option<(f64, f64)>>,
     /// A button went down on the dock and is not up yet (a slider is being dragged).
     held: Cell<bool>,
+    /// The colour wheel was opened from the dock's button and is still open.
+    wheel_open: Cell<bool>,
+    /// The dock is committed to being fully out (it waits `HIDE_DELAY_MS` before leaving).
+    out: Cell<bool>,
     /// True while `sync` moves the sliders: their change signals must not reach the canvas.
     syncing: Cell<bool>,
-    /// A pending show/hide: (what it will do, its timer).
-    timer: RefCell<Option<(bool, glib::SourceId)>>,
+    /// The pending "leave" timer.
+    timer: RefCell<Option<glib::SourceId>>,
+}
+
+/// The widgets of the panel, top to bottom.
+struct Widgets {
+    panel: gtk::Box,
+    size: gtk::Scale,
+    size_label: gtk::Label,
+    tool: gtk::Button,
+    color_btn: gtk::Button,
+    color_redraw: Box<dyn Fn()>,
+    opacity: gtk::Scale,
+    opacity_label: gtk::Label,
 }
 
 impl Dock {
     /// Wraps `canvas` in an overlay that carries the dock. Put `widget()` in the window.
     pub fn new(canvas: &InkCanvas) -> Dock {
         install_css();
-
-        let size_label = gtk::Label::new(None);
-        let opacity_label = gtk::Label::new(None);
-        let (size, tool, opacity, panel) = build_panel(&size_label, &opacity_label);
-
-        let edge = Rc::new(Cell::new(DEFAULT_EDGE));
-        let revealer = gtk::Revealer::builder()
-            .transition_type(slide_for(DEFAULT_EDGE))
-            .transition_duration(SLIDE_MS)
-            .reveal_child(false)
-            .child(&panel)
-            .build();
+        let w = build_panel(canvas);
+        let panel = w.panel.clone();
 
         let overlay = gtk::Overlay::new();
         overlay.set_child(Some(canvas));
-        overlay.add_overlay(&revealer);
-        overlay.set_clip_overlay(&revealer, true);
+        overlay.add_overlay(&panel);
+        overlay.set_clip_overlay(&panel, true);
 
-        // Placement. The revealer reports its animated width, so while it slides it simply
-        // occupies less room, and when hidden it occupies none (it can't block the canvas).
+        // What the layout callback needs, shared with the dock proper.
+        let edge = Rc::new(Cell::new(DEFAULT_EDGE));
+        let anim = Rc::new(Cell::new(0.0));
+        let (nat_w, _, _, _) = panel.measure(gtk::Orientation::Horizontal, -1);
+        let (min_h, _, _, _) = panel.measure(gtk::Orientation::Vertical, nat_w);
+        let dims = Rc::new(Cell::new((nat_w as f64, min_h as f64)));
+
+        // Placement: the dock's rectangle when fully out, shifted towards the edge by how far
+        // it is still to come (it slides in from beyond the edge, and is clipped by the window).
         {
-            let (edge, revealer, panel) = (edge.clone(), revealer.clone(), panel.clone());
+            let (edge, anim, dims, panel) = (edge.clone(), anim.clone(), dims.clone(), panel.clone());
             overlay.connect_get_child_position(move |ov, child| {
-                if child != revealer.upcast_ref::<gtk::Widget>() {
+                if child != panel.upcast_ref::<gtk::Widget>() {
                     return None;
                 }
-                let (_, now_w, _, _) = revealer.measure(gtk::Orientation::Horizontal, -1);
-                let (_, nat_w, _, _) = panel.measure(gtk::Orientation::Horizontal, -1);
-                let (min_h, _, _, _) = panel.measure(gtk::Orientation::Vertical, nat_w);
-                let (x, y, w, h) = dock_rect(edge.get(), ov.width() as f64, ov.height() as f64, now_w as f64, min_h as f64);
-                Some(gdk::Rectangle::new(x as i32, y as i32, w as i32, h as i32))
+                if panel.is_visible() {
+                    let (_, nat_w, _, _) = panel.measure(gtk::Orientation::Horizontal, -1);
+                    let (min_h, _, _, _) = panel.measure(gtk::Orientation::Vertical, nat_w);
+                    dims.set((nat_w as f64, min_h as f64));
+                }
+                let (nat_w, min_h) = dims.get();
+                let (x, y, w, h) = dock_rect(edge.get(), ov.width() as f64, ov.height() as f64, nat_w, min_h);
+                let away = (1.0 - anim.get()) * (nat_w + MARGIN);
+                let x = match edge.get() {
+                    Edge::Right => x + away,
+                    Edge::Left => x - away,
+                };
+                Some(gdk::Rectangle::new(x.round() as i32, y as i32, w as i32, h as i32))
             });
         }
+        panel.set_visible(false); // away until the pointer comes
 
         let inner = Rc::new(Inner {
             canvas: canvas.clone(),
             overlay: overlay.clone(),
-            revealer,
             panel,
-            size,
-            size_label,
-            tool,
-            opacity,
-            opacity_label,
+            size: w.size,
+            size_label: w.size_label,
+            tool: w.tool,
+            color_btn: w.color_btn,
+            color_redraw: w.color_redraw,
+            opacity: w.opacity,
+            opacity_label: w.opacity_label,
+            colors: ColorPopover::new(canvas),
             edge,
+            anim,
+            target: Cell::new(0.0),
+            ticking: Cell::new(false),
+            dims,
             pointer: Cell::new(None),
             held: Cell::new(false),
+            wheel_open: Cell::new(false),
+            out: Cell::new(false),
             syncing: Cell::new(false),
             timer: RefCell::new(None),
         });
@@ -229,6 +303,14 @@ impl Dock {
             canvas.connect_tool_changed(move || {
                 if let Some(i) = weak.upgrade() {
                     i.sync();
+                }
+            });
+            let weak = Rc::downgrade(&inner);
+            // Right click on the canvas: the colour wheel, right where the pointer is.
+            canvas.connect_color_request(move |x, y| {
+                if let Some(i) = weak.upgrade() {
+                    i.wheel_open.set(false);
+                    i.colors.open(&i.overlay, gtk::PositionType::Bottom, Some((x, y)));
                 }
             });
         }
@@ -245,15 +327,12 @@ impl Dock {
     #[allow(dead_code)]
     pub fn set_edge(&self, edge: Edge) {
         self.inner.edge.set(edge);
-        self.inner.revealer.set_transition_type(slide_for(edge));
         self.root.queue_allocate();
     }
-}
 
-fn slide_for(edge: Edge) -> gtk::RevealerTransitionType {
-    match edge {
-        Edge::Right => gtk::RevealerTransitionType::SlideLeft, // comes in from the right
-        Edge::Left => gtk::RevealerTransitionType::SlideRight,
+    /// Before the window goes: a popover must be detached from what it hangs on.
+    pub fn teardown(&self) {
+        self.inner.colors.teardown();
     }
 }
 
@@ -265,9 +344,9 @@ fn install_css() {
     gtk::style_context_add_provider_for_display(&display, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
 }
 
-/// The widgets, top to bottom: size label, size slider, tool button, opacity slider, opacity label.
-/// Nothing in here can take keyboard focus (the canvas keeps it).
-fn build_panel(size_label: &gtk::Label, opacity_label: &gtk::Label) -> (gtk::Scale, gtk::Button, gtk::Scale, gtk::Box) {
+/// The widgets, top to bottom: size label, size slider, tool button, colour button, opacity
+/// slider, opacity label. Nothing in here can take keyboard focus (the canvas keeps it).
+fn build_panel(canvas: &InkCanvas) -> Widgets {
     // Vertical sliders, `inverted` so that up = more.
     let slider = |max: f64, step: f64, tip: &str| {
         let s = gtk::Scale::with_range(gtk::Orientation::Vertical, 0.0, max, step);
@@ -286,7 +365,9 @@ fn build_panel(size_label: &gtk::Label, opacity_label: &gtk::Label) -> (gtk::Sca
     let opacity = slider(100.0, 1.0, "Opacity");
     opacity.set_range(1.0, 100.0); // never 0: a stroke you can't see is never wanted
 
-    for l in [size_label, opacity_label] {
+    let size_label = gtk::Label::new(None);
+    let opacity_label = gtk::Label::new(None);
+    for l in [&size_label, &opacity_label] {
         l.set_width_chars(5);
     }
 
@@ -296,15 +377,26 @@ fn build_panel(size_label: &gtk::Label, opacity_label: &gtk::Label) -> (gtk::Sca
     tool.set_focus_on_click(false);
     tool.set_tooltip_text(Some("Switch tool   ( E )"));
 
+    // Round colour button: the wheel, with the current colour in its triangle.
+    let (icon, color_redraw) = color::icon(canvas);
+    let color_btn = gtk::Button::new();
+    color_btn.set_child(Some(&icon));
+    color_btn.add_css_class("dock-color");
+    color_btn.set_halign(gtk::Align::Center);
+    color_btn.set_focusable(false);
+    color_btn.set_focus_on_click(false);
+    color_btn.set_tooltip_text(Some("Colour   ( right click anywhere  |  I picks from the canvas )"));
+
     let panel = gtk::Box::new(gtk::Orientation::Vertical, 8);
     panel.add_css_class("ink-dock");
     panel.set_size_request(68, -1);
-    panel.append(size_label);
+    panel.append(&size_label);
     panel.append(&size);
     panel.append(&tool);
+    panel.append(&color_btn);
     panel.append(&opacity);
-    panel.append(opacity_label);
-    (size, tool, opacity, panel)
+    panel.append(&opacity_label);
+    Widgets { panel, size, size_label, tool, color_btn, color_redraw: Box::new(color_redraw), opacity, opacity_label }
 }
 
 impl Inner {
@@ -329,6 +421,26 @@ impl Inner {
         });
         let canvas = self.canvas.clone();
         self.tool.connect_clicked(move |_| canvas.toggle_tool());
+
+        // The colour button opens the wheel, growing out of the button, on the side facing the window.
+        let weak = Rc::downgrade(self);
+        self.color_btn.connect_clicked(move |b| {
+            let Some(me) = weak.upgrade() else { return };
+            let side = match me.edge.get() {
+                Edge::Right => gtk::PositionType::Left,
+                Edge::Left => gtk::PositionType::Right,
+            };
+            me.wheel_open.set(true); // keeps the dock out while the wheel is open
+            me.colors.open(b, side, None);
+            me.evaluate();
+        });
+        let weak = Rc::downgrade(self);
+        self.colors.connect_closed(move || {
+            if let Some(me) = weak.upgrade() {
+                me.wheel_open.set(false);
+                me.evaluate();
+            }
+        });
     }
 
     // ---- canvas -> controls ----
@@ -347,9 +459,11 @@ impl Inner {
         // The sliders edit the pen or eraser; while the lasso is out they don't apply.
         self.size.set_sensitive(!p.lasso);
         self.opacity.set_sensitive(!p.lasso);
+        (self.color_redraw)();
+        self.colors.sync();
     }
 
-    // ---- showing and hiding ----
+    // ---- coming and going ----
 
     fn connect_pointer(self: &Rc<Self>) {
         // Where the pointer is (mouse, or a pen hovering). Capture phase: the dock sees every
@@ -391,10 +505,8 @@ impl Inner {
             let Some(me) = weak.upgrade() else { return glib::Propagation::Proceed };
             match ev.event_type() {
                 E::ButtonPress | E::TouchBegin => {
-                    if let Some((x, y)) = me.pointer.get() {
-                        if me.revealer.reveals_child() && me.near_dock(x, y, 0.0) {
-                            me.held.set(true);
-                        }
+                    if me.pointer.get().is_some_and(|p| me.over_panel(p)) {
+                        me.held.set(true);
                     }
                 }
                 E::ButtonRelease | E::TouchEnd | E::TouchCancel => {
@@ -420,79 +532,135 @@ impl Inner {
     }
 
     /// The dock's rectangle when fully out (x, y, w, h), in overlay coordinates.
-    fn dock_box(&self) -> (f64, f64, f64, f64) {
-        let (_, nat_w, _, _) = self.panel.measure(gtk::Orientation::Horizontal, -1);
-        let (min_h, _, _, _) = self.panel.measure(gtk::Orientation::Vertical, nat_w);
-        dock_rect(
-            self.edge.get(),
-            self.overlay.width() as f64,
-            self.overlay.height() as f64,
-            nat_w as f64,
-            min_h as f64,
-        )
+    fn full_box(&self) -> (f64, f64, f64, f64) {
+        let (nat_w, min_h) = self.dims.get();
+        dock_rect(self.edge.get(), self.overlay.width() as f64, self.overlay.height() as f64, nat_w, min_h)
     }
 
-    /// Is (px, py) over the dock or within `pad` pixels of it?
-    fn near_dock(&self, px: f64, py: f64, pad: f64) -> bool {
-        let (x, y, w, h) = self.dock_box();
+    /// Is `p` over the part of the dock that is on screen right now?
+    fn over_panel(&self, (px, py): (f64, f64)) -> bool {
+        let a = self.anim.get();
+        if a <= MIN_SHOW {
+            return false;
+        }
+        let (x, y, w, h) = self.full_box();
+        let away = (1.0 - a) * (w + MARGIN);
+        let x = match self.edge.get() {
+            Edge::Right => x + away,
+            Edge::Left => x - away,
+        };
+        px >= x && px <= x + w && py >= y && py <= y + h
+    }
+
+    /// Is `p` within `pad` pixels of the fully-out dock?
+    fn near_dock(&self, (px, py): (f64, f64), pad: f64) -> bool {
+        let (x, y, w, h) = self.full_box();
         px >= x - pad && px <= x + w + pad && py >= y - pad && py <= y + h + pad
     }
 
-    /// Is (px, py) in the strip along the window edge that wakes the dock?
-    fn in_hot_zone(&self, px: f64, py: f64) -> bool {
-        let (_, y, _, h) = self.dock_box();
-        let at_edge = match self.edge.get() {
-            Edge::Right => px >= self.overlay.width() as f64 - HOT_W,
-            Edge::Left => px <= HOT_W,
-        };
-        at_edge && py >= y - HOT_PAD && py <= y + h + HOT_PAD
+    /// How far out the dock should be, from where the pointer is.
+    fn want(&self) -> f64 {
+        if self.held.get() || self.wheel_open.get() {
+            return 1.0; // a slider is in hand, or the wheel hangs on the dock: never pull it away
+        }
+        let Some(p) = self.pointer.get() else { return 0.0 };
+        if self.canvas.is_busy() {
+            return 0.0; // drawing, panning or lassoing: keep out of the way
+        }
+        if self.over_panel(p) || (self.out.get() && self.near_dock(p, KEEP_PAD)) {
+            return 1.0;
+        }
+        let (_, y, _, h) = self.full_box();
+        if p.1 < y - BAND_PAD || p.1 > y + h + BAND_PAD {
+            return 0.0;
+        }
+        let w = self.overlay.width() as f64;
+        approach(match self.edge.get() {
+            Edge::Right => w - p.0,
+            Edge::Left => p.0,
+        })
     }
 
-    /// Decide, from where the pointer is, whether the dock should be out.
     fn evaluate(self: &Rc<Self>) {
-        let out = self.revealer.reveals_child();
-        let want = if self.held.get() {
-            true // a slider is in hand: never pull it away
-        } else if let Some((x, y)) = self.pointer.get() {
-            if self.canvas.is_busy() {
-                false // drawing, panning or lassoing: keep out of the way
-            } else if out {
-                self.near_dock(x, y, KEEP_PAD) || self.in_hot_zone(x, y)
-            } else {
-                self.in_hot_zone(x, y)
-            }
+        let want = self.want();
+        if want >= 1.0 {
+            self.cancel_timer();
+            self.out.set(true);
+            self.set_target(1.0);
+        } else if self.out.get() {
+            self.arm_leave(); // leaving a fully open dock: wait a moment, it may be a slip
         } else {
-            false
-        };
-        self.aim(want);
+            self.cancel_timer();
+            self.set_target(want); // a peek follows the pointer without delay
+        }
     }
 
-    /// Head for "out" (`want`) or "away", after a delay; one pending change at a time.
-    fn aim(self: &Rc<Self>, want: bool) {
-        if want == self.revealer.reveals_child() {
-            self.cancel_timer(); // already as wanted: whatever was pending is moot
+    fn arm_leave(self: &Rc<Self>) {
+        if self.timer.borrow().is_some() {
             return;
         }
-        if matches!(&*self.timer.borrow(), Some((pending, _)) if *pending == want) {
-            return; // that very change is already on its way
-        }
-        self.cancel_timer();
         let weak = Rc::downgrade(self);
-        let delay = Duration::from_millis(if want { SHOW_DELAY_MS } else { HIDE_DELAY_MS });
-        let id = glib::timeout_add_local_once(delay, move || {
+        let id = glib::timeout_add_local_once(Duration::from_millis(HIDE_DELAY_MS), move || {
             if let Some(me) = weak.upgrade() {
                 me.timer.borrow_mut().take(); // this timer is over; nothing left to cancel
-                me.revealer.set_reveal_child(want);
+                me.out.set(false);
+                me.evaluate();
             }
         });
-        *self.timer.borrow_mut() = Some((want, id));
+        *self.timer.borrow_mut() = Some(id);
     }
 
     fn cancel_timer(&self) {
         let pending = self.timer.borrow_mut().take();
-        if let Some((_, id)) = pending {
+        if let Some(id) = pending {
             id.remove();
         }
+    }
+
+    fn set_target(self: &Rc<Self>, t: f64) {
+        self.target.set(t);
+        if (self.anim.get() - t).abs() > 1e-3 {
+            self.start_anim();
+        }
+    }
+
+    /// Ease `anim` towards `target`, one step per frame, and stop when it gets there.
+    fn start_anim(self: &Rc<Self>) {
+        if self.ticking.replace(true) {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        let last: Cell<Option<i64>> = Cell::new(None);
+        let _ = self.overlay.add_tick_callback(move |_, clock| {
+            let Some(me) = weak.upgrade() else { return glib::ControlFlow::Break };
+            let now = clock.frame_time();
+            let dt = last.replace(Some(now)).map_or(0.016, |prev| ((now - prev) as f64 / 1e6).clamp(0.0, 0.1));
+            let (a, t) = (me.anim.get(), me.target.get());
+            let rate = if t > a { RATE_IN } else { RATE_OUT };
+            let mut next = a + (t - a) * (1.0 - (-rate * dt).exp());
+            if (t - next).abs() < 0.004 {
+                next = t;
+            }
+            me.anim.set(next);
+            me.apply_anim();
+            if next == t {
+                me.ticking.set(false);
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
+        });
+    }
+
+    /// Put the panel where `anim` says: drawn (and fading in) when enough of it shows, else not at all.
+    fn apply_anim(&self) {
+        let a = self.anim.get();
+        let show = a > MIN_SHOW;
+        if self.panel.is_visible() != show {
+            self.panel.set_visible(show);
+        }
+        self.panel.set_opacity(a.clamp(0.0, 1.0).sqrt());
+        self.overlay.queue_allocate();
     }
 }
 
@@ -506,6 +674,25 @@ fn set_if_moved(scale: &gtk::Scale, v: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approach_grows_smoothly_towards_the_edge() {
+        assert_eq!(approach(APPROACH_W + 1.0), 0.0);
+        assert_eq!(approach(FULL_W), 1.0);
+        assert_eq!(approach(0.0), 1.0);
+        // Never decreases as the pointer gets closer, and peeks without opening just before FULL_W.
+        let mut last = 0.0;
+        let mut d = APPROACH_W;
+        while d > FULL_W {
+            let a = approach(d);
+            assert!(a >= last - 1e-12 && a <= PEEK_MAX + 1e-12, "{d}: {a}");
+            last = a;
+            d -= 0.5;
+        }
+        assert!(approach(FULL_W + 0.01) > 0.5 * PEEK_MAX);
+        // Easy to trigger: it already shows something well before the edge.
+        assert!(approach(120.0) > 0.05);
+    }
 
     #[test]
     fn size_slider_roundtrips_and_hits_both_ends() {

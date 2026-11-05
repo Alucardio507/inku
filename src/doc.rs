@@ -509,7 +509,7 @@ impl Doc {
     }
 
     /// The pixel value at canvas (x, y); 0 (blank paper) for empty tiles.
-    fn pixel_at(&self, x: i32, y: i32) -> u32 {
+    pub fn pixel_at(&self, x: i32, y: i32) -> u32 {
         let (tx, ty) = (x / TILE, y / TILE);
         match &self.tiles[(ty * self.tw + tx) as usize] {
             Some(t) => t.pix[((y - ty * TILE + GUTTER) * BUF + (x - tx * TILE + GUTTER)) as usize],

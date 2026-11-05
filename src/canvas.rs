@@ -63,6 +63,9 @@ const GLINT_STOPS: usize = 32;
 /// Marching-ants speed, screen pixels per second.
 const ANTS_SPEED: f64 = 24.0;
 
+/// The pen's colour at start-up: the near-black the pen always had.
+const DEFAULT_COLOR: (u8, u8, u8) = (18, 18, 20);
+
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Mode {
     Idle,
@@ -84,6 +87,10 @@ pub(crate) struct State {
     tool: Tool,
     /// Size and opacity per tool (dock, Ctrl+scroll, [ and ]), indexed by `Tool::index`.
     settings: [Settings; 2],
+    /// The pen's colour (the eraser has none).
+    color: (u8, u8, u8),
+    /// The colour picker (I) is armed: the next click on the canvas takes its colour.
+    picking: bool,
     /// Mip-mapped (trilinear) filtering when zoomed out. Off by default: nearest-neighbour
     /// everywhere keeps pixels crisp and cannot show tile seams. A future setting.
     trilinear: bool,
@@ -164,6 +171,8 @@ impl State {
             last_size: (0, 0),
             tool: Tool::Pen,
             settings: [Settings::default(); 2],
+            color: DEFAULT_COLOR,
+            picking: false,
             trilinear: false,
             selecting: false,
             lasso: Vec::new(),
@@ -200,7 +209,24 @@ impl State {
     fn style(&self, tool: Tool) -> Style {
         let (lo, hi) = self.scale_range(tool); // a smaller canvas may have lowered the cap
         let s = self.settings[tool.index()];
-        tool.style().scaled(s.scale.clamp(lo, hi)).with_opacity(s.opacity)
+        let style = tool.style().scaled(s.scale.clamp(lo, hi)).with_opacity(s.opacity);
+        if tool == Tool::Pen { style.with_color(self.color) } else { style }
+    }
+
+    /// Colour picker: take the colour under screen point (x, y), as it looks on white paper.
+    /// Picking means "paint with this", so the pen comes back. Off the canvas it does nothing.
+    fn pick_at(&mut self, x: f64, y: f64) {
+        let (cx, cy) = self.view.to_canvas(x, y);
+        let (ix, iy) = (cx.floor() as i32, cy.floor() as i32);
+        if ix < 0 || iy < 0 || ix >= self.doc.width() || iy >= self.doc.height() {
+            return;
+        }
+        let [r, g, b, a] = self.doc.pixel_at(ix, iy).to_ne_bytes(); // premultiplied
+        let over_white = |c: u8| c.saturating_add(255 - a);
+        self.color = (over_white(r), over_white(g), over_white(b));
+        self.picking = false;
+        self.tool = Tool::Pen;
+        self.selecting = false;
     }
 
     /// The tool the next touch would use: the pen's eraser end if it hovers, else the selected tool.
@@ -255,6 +281,7 @@ impl State {
             return;
         }
         match button {
+            1 if self.picking && !self.space => self.pick_at(x, y),
             1 if !self.space && self.selecting => {
                 self.lasso.clear();
                 self.lasso.push(self.view.to_canvas(x, y));
@@ -367,7 +394,7 @@ impl State {
 
     /// Brush cursor: (screen x, screen y, size in canvas pixels). None = hidden.
     fn cursor_spec(&self) -> Option<(f64, f64, i32)> {
-        if !self.inside || self.space || self.mode == Mode::Pan {
+        if !self.inside || self.space || self.picking || self.mode == Mode::Pan {
             return None;
         }
         let (st, pressure) = if self.mode == Mode::Draw {
@@ -676,11 +703,13 @@ mod imp {
         pub(crate) on_change: RefCell<Option<Rc<dyn Fn()>>>,
         /// Called when the active tool or a tool's size/opacity changes (the dock listens).
         pub(crate) on_tool: RefCell<Vec<Rc<dyn Fn()>>>,
+        /// Called with the pointer position (widget coordinates) on a right click.
+        pub(crate) on_color: RefCell<Option<Rc<dyn Fn(f64, f64)>>>,
     }
 
     impl Default for InkCanvas {
         fn default() -> Self {
-            Self { state: RefCell::new(State::new()), on_change: RefCell::new(None), on_tool: RefCell::new(Vec::new()) }
+            Self { state: RefCell::new(State::new()), on_change: RefCell::new(None), on_tool: RefCell::new(Vec::new()), on_color: RefCell::new(None) }
         }
     }
 
@@ -796,9 +825,12 @@ mod imp {
 
             let mut committed = false;
             let mut cursor_changed = false;
+            let tool_changed;
+            let mut color_request = None;
             {
                 let mut st = self.state.borrow_mut();
                 st.hover_eraser = eraser;
+                let before = (st.color, st.picking, st.tool, st.selecting);
 
                 // Pen/button released while outside the window (or lost): end the gesture now,
                 // before this event can draw anything, so hovering back in leaves no mark.
@@ -856,6 +888,10 @@ mod imp {
                         if let (Some((_, _, wx, wy)), Some(b)) = (pos, ev.downcast_ref::<gdk::ButtonEvent>()) {
                             st.press(b.button(), wx, wy, pressure_now(), eraser);
                             cursor_changed = true;
+                            // Right click: ask for the colour wheel at the pointer.
+                            if b.button() == 3 && st.mode == Mode::Idle && !st.space {
+                                color_request = Some((wx, wy));
+                            }
                         }
                     }
                     E::ButtonRelease => {
@@ -866,6 +902,7 @@ mod imp {
                     }
                     _ => {}
                 }
+                tool_changed = before != (st.color, st.picking, st.tool, st.selecting);
             }
             let obj = self.obj();
             if cursor_changed {
@@ -874,6 +911,13 @@ mod imp {
             obj.queue_draw();
             if committed {
                 obj.notify_changed();
+            }
+            if tool_changed {
+                obj.notify_changed(); // the title shows the tool
+                obj.notify_tool_changed();
+            }
+            if let Some((x, y)) = color_request {
+                obj.request_color(x, y);
             }
             glib::Propagation::Proceed
         }
@@ -893,6 +937,10 @@ pub struct ToolPanel {
     pub size_max: f64,
     /// 0..=1
     pub opacity: f64,
+    /// The pen's colour.
+    pub color: (u8, u8, u8),
+    /// The colour picker is armed.
+    pub picking: bool,
 }
 
 glib::wrapper! {
@@ -951,6 +999,59 @@ impl InkCanvas {
             size_min: lo * base,
             size_max: hi * base,
             opacity: st.settings[tool.index()].opacity,
+            color: st.color,
+            picking: st.picking,
+        }
+    }
+
+    /// Be told when the user right-clicks the canvas (the colour wheel opens there).
+    pub fn connect_color_request<F: Fn(f64, f64) + 'static>(&self, f: F) {
+        *self.imp().on_color.borrow_mut() = Some(Rc::new(f));
+    }
+
+    fn request_color(&self, x: f64, y: f64) {
+        let cb = self.imp().on_color.borrow().clone();
+        if let Some(f) = cb {
+            f(x, y);
+        }
+    }
+
+    /// Choose the pen's colour (wheel). Choosing a colour means painting with it: the pen returns.
+    pub fn set_color(&self, rgb: (u8, u8, u8)) {
+        {
+            let mut st = self.imp().state.borrow_mut();
+            if st.mode != Mode::Idle || (st.color == rgb && st.tool == Tool::Pen && !st.selecting) {
+                return;
+            }
+            st.color = rgb;
+            st.tool = Tool::Pen;
+            st.selecting = false;
+        }
+        self.refresh_cursor();
+        self.queue_draw();
+        self.notify_changed();
+        self.notify_tool_changed();
+    }
+
+    /// I (and the wheel's button): arm or disarm the colour picker. While armed, a click on the
+    /// canvas takes the colour under it.
+    pub fn toggle_picking(&self) {
+        {
+            let mut st = self.imp().state.borrow_mut();
+            if st.mode != Mode::Idle {
+                return;
+            }
+            st.picking = !st.picking;
+        }
+        self.refresh_cursor();
+        self.queue_draw();
+        self.notify_tool_changed();
+    }
+
+    /// Arm the colour picker (the wheel's button); no effect if it already is.
+    pub fn start_picking(&self) {
+        if !self.imp().state.borrow().picking {
+            self.toggle_picking();
         }
     }
 
@@ -987,6 +1088,7 @@ impl InkCanvas {
             match (st.mode, st.space) {
                 (Mode::Pan, _) => "grabbing",
                 (_, true) => "grab",
+                _ if st.picking => "crosshair",
                 _ => "none",
             }
         };

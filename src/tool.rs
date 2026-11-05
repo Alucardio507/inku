@@ -153,6 +153,11 @@ impl Style {
         Style { alpha: (opacity.clamp(0.0, 1.0) * 255.0).round() as u8, ..self }
     }
 
+    /// The same brush in another colour (only the pen is ever given one; the eraser stays blank).
+    pub fn with_color(self, (r, g, b): (u8, u8, u8)) -> Style {
+        Style { pixel: pixel(r, g, b, 255), ..self }
+    }
+
     /// What this brush paints.
     pub fn ink(&self) -> Ink {
         Ink { pixel: self.pixel, alpha: self.alpha }
@@ -209,6 +214,14 @@ mod tests {
         // Half-strength eraser over solid ink halves its coverage.
         let eased = Ink { pixel: 0, alpha: 128 }.over(ink).to_ne_bytes();
         assert_eq!(eased[3], 127);
+    }
+
+    #[test]
+    fn colour_changes_the_pen_ink_only() {
+        let st = Tool::Pen.style().with_color((10, 20, 30));
+        assert_eq!(st.pixel, pixel(10, 20, 30, 255));
+        assert_eq!(st.alpha, 255);
+        assert_eq!(Tool::Eraser.style().pixel, 0);
     }
 
     #[test]
