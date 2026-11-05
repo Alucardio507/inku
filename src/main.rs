@@ -12,6 +12,7 @@
 //! New ............. Ctrl+N  (blank canvas; asks before discarding unsaved changes)
 //! New, sized ...... Ctrl+Shift+N  (pick the canvas width and height)
 //! Pen / eraser .... E  (mouse and pen; the title bar says when the eraser is selected)
+//! Brush ........... B  (the pen, from the eraser or the lasso)
 //! Selection ....... G  lasso tool (drag with mouse or pen, let go to select what is inside;
 //!                   each lasso adds to the selection). Ctrl+A select all, Ctrl+D select none,
 //!                   both with any tool. Drawing, erasing and fill only change the selection.
@@ -442,6 +443,7 @@ fn build_ui(gtk_app: &gtk::Application) {
                         app.canvas.toggle_lasso();
                     }
                 }
+                gdk::Key::b => app.canvas.select_pen(), // idempotent: key repeat is harmless
                 _ => return glib::Propagation::Proceed,
             }
             glib::Propagation::Stop

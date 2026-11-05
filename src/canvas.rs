@@ -112,8 +112,13 @@ type Sample = (f64, f64, Option<f64>);
 struct SelCache {
     version: u64,
     contour: gsk::Path,
-    fill: gsk::Path,
-    /// Bounding box of the selection (x0, y0, x1, y1).
+    /// One closed path per lasso. Each is filled with the even-odd rule, exactly the rule that
+    /// picked its pixels, so a lasso that crosses itself leaves the same holes in the glint as
+    /// in the selection. (One shared path with the non-zero rule would fill those loops.)
+    fills: Vec<gsk::Path>,
+    /// Everything is selected (`fills` is empty then).
+    all: bool,
+    /// Bounding box of the selection (x0, y0, x1, y1); inverted (x0 > x1) when empty.
     bounds: (f32, f32, f32, f32),
 }
 
@@ -127,23 +132,24 @@ fn build_sel_cache(sel: &Selection, cw: i32, ch: i32) -> SelCache {
             }
         }
     }
-    let fill = gsk::PathBuilder::new();
+    let mut fills = Vec::new();
     let mut b = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
     if sel.is_all() {
-        fill.add_rect(&graphene::Rect::new(0.0, 0.0, cw as f32, ch as f32));
         b = (0.0, 0.0, cw as f32, ch as f32);
     } else {
         for poly in sel.shapes() {
             let Some(&(x0, y0)) = poly.first() else { continue };
+            let fill = gsk::PathBuilder::new();
             fill.move_to(x0, y0);
             for &(x, y) in poly {
                 fill.line_to(x, y);
                 b = (b.0.min(x), b.1.min(y), b.2.max(x), b.3.max(y));
             }
             fill.close();
+            fills.push(fill.to_path());
         }
     }
-    SelCache { version: sel.version(), contour: contour.to_path(), fill: fill.to_path(), bounds: b }
+    SelCache { version: sel.version(), contour: contour.to_path(), fills, all: sel.is_all(), bounds: b }
 }
 
 impl State {
@@ -465,14 +471,20 @@ impl State {
         snap.translate(&graphene::Point::new(v.ox as f32, v.oy as f32));
         snap.scale(v.sx() as f32, v.sy() as f32); // from here on: canvas coordinates
 
-        // The glint: always there, so it never stops saying what is selected.
-        {
+        // The glint: always there, so it never stops saying what is selected. Only the part of
+        // the selection that is on screen is drawn (and nothing if none is), so no node is
+        // ever empty, huge or off-screen.
+        let (bx0, by0, bx1, by1) = cache.bounds;
+        let (ax, ay) = v.to_canvas(0.0, 0.0);
+        let (cx, cy) = v.to_canvas(self.last_size.0 as f64, self.last_size.1 as f64);
+        let (rx0, ry0) = (bx0.max(ax.min(cx) as f32), by0.max(ay.min(cy) as f32));
+        let (rx1, ry1) = (bx1.min(ax.max(cx) as f32), by1.min(ay.max(cy) as f32));
+        if rx1 - rx0 > 0.0 && ry1 - ry0 > 0.0 && (cache.all || !cache.fills.is_empty()) {
             let fade = {
                 let a = (age / GLINT_FADE_IN).clamp(0.0, 1.0);
                 a * a * (3.0 - 2.0 * a)
             };
-            let (bx0, by0, bx1, by1) = cache.bounds;
-            let rect = graphene::Rect::new(bx0, by0, bx1 - bx0, by1 - by0);
+            let rect = graphene::Rect::new(rx0, ry0, rx1 - rx0, ry1 - ry0);
             let t = now_us as f64 / 1_000_000.0;
             // Canvas axes that point the other way on screen when the view is mirrored.
             let (fx, fy) = (if v.flip_x { -1.0f32 } else { 1.0 }, if v.flip_y { -1.0f32 } else { 1.0 });
@@ -480,7 +492,18 @@ impl State {
             let (ox, oy) = (if v.flip_x { bx1 } else { bx0 }, if v.flip_y { by1 } else { by0 });
             let (br, bg, bb, ba) = GLINT_BASE;
 
-            snap.push_fill(&cache.fill, gsk::FillRule::Winding);
+            // The glint is masked by the selection: first the mask (every lasso filled on its
+            // own, opaque, so overlaps just stay opaque = the union), then what is masked.
+            snap.push_mask(gsk::MaskMode::Alpha);
+            let opaque = gdk::RGBA::new(1.0, 1.0, 1.0, 1.0);
+            if cache.all {
+                snap.append_color(&opaque, &rect);
+            } else {
+                for path in &cache.fills {
+                    snap.append_fill(path, gsk::FillRule::EvenOdd, &opaque);
+                }
+            }
+            snap.pop();
             snap.append_color(&gdk::RGBA::new(br, bg, bb, ba * fade), &rect);
             for layer in &GLINT_LAYERS {
                 // Soft band profile, 0 -> peak -> 0: a raised cosine (smooth at both ends and
@@ -1062,6 +1085,21 @@ impl InkCanvas {
                     Tool::Eraser => Tool::Pen,
                 };
             }
+        }
+        self.refresh_cursor();
+        self.queue_draw();
+        self.notify_changed(); // the title shows which tool is active
+    }
+
+    /// B: the brush: the pen, whatever tool was active (eraser and lasso included).
+    pub fn select_pen(&self) {
+        {
+            let mut st = self.imp().state.borrow_mut();
+            if st.mode != Mode::Idle || (st.tool == Tool::Pen && !st.selecting) {
+                return;
+            }
+            st.tool = Tool::Pen;
+            st.selecting = false;
         }
         self.refresh_cursor();
         self.queue_draw();

@@ -41,6 +41,7 @@ existing file untouched. Encoding runs on a worker thread, so the UI never freez
 Opening treats pure white as blank paper, so save -> open is an exact visual round trip.
 
 ## Tools and new canvases
+- B: the brush (pen), from whichever tool is active.
 - E: switch pen / eraser (mouse and pen); the title bar shows `[eraser]` while it is selected.
   Flipping the pen to its eraser end still erases.
 - Ctrl+N: new default-size canvas. Ctrl+Shift+N: asks for width and height (the ratio is shown
@@ -55,7 +56,9 @@ Opening treats pure white as blank paper, so save -> open is an exact visual rou
 - Every selection change is an undo step: each lasso, Ctrl+A and Ctrl+D. A lasso that selects nothing
   new (a click, a loop inside what is already selected) makes no step. Undoing a stroke never touches
   the selection, and a selection never makes the drawing "unsaved" (it is not part of the file).
-- The selection shows as marching ants, plus a constant soft glint over the whole selected area:
+- The selection shows as marching ants, plus a constant soft glint over exactly the selected pixels
+  (it is masked per lasso with the same even-odd rule that picked them, so loops of a lasso that
+  crosses itself stay clear):
   two layers of smooth diagonal bands (violet and cyan) drifting from the top-left towards the
   bottom-right of the screen, in the spirit of Minecraft's enchantment shimmer. The look is a few
   constants at the top of `canvas.rs` (`GLINT_LAYERS`, `GLINT_BASE`).
