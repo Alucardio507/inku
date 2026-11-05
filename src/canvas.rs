@@ -445,7 +445,8 @@ impl State {
             for tx in tx0..=tx1 {
                 let Some(tex) = self.doc.tile_texture(tx, ty) else { continue };
                 // The tile's canvas rect, and where it lands on screen (snapped to whole
-                // pixels; neighbours share the exact same snapped edge: no gaps, no overlap).
+                // *device* pixels, which on a 125% screen are not whole logical ones; neighbours
+                // share the exact same snapped edge: no gaps, no overlap, no seam).
                 let (c0x, c0y) = ((tx * doc::TILE) as f64, (ty * doc::TILE) as f64);
                 let (c1x, c1y) = (((tx + 1) * doc::TILE).min(cw) as f64, ((ty + 1) * doc::TILE).min(ch) as f64);
                 let (sx0, sy0, sx1, sy1) = v.screen_rect(c0x, c0y, c1x, c1y);
@@ -777,7 +778,11 @@ mod imp {
             if w <= 0 || h <= 0 {
                 return;
             }
+            // Device pixels per logical pixel of the screen this window is on right now (it
+            // changes when the window is dragged to another monitor): tile edges snap to these.
+            let dpi = obj.native().and_then(|n| n.surface()).map_or(1.0, |s| s.scale()).max(1.0);
             let mut st = self.state.borrow_mut();
+            st.view.dpi = dpi;
             st.sync_size(w, h);
             let cursor = st.cursor_spec();
             st.draw_scene(snapshot, (0.0, 0.0, w as f32, h as f32));
