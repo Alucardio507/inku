@@ -113,6 +113,10 @@ const CSS: &str = "
     font-size: 12px;
     font-weight: 600;
 }
+label.ink-hex {
+    font-family: monospace;
+    font-variant-numeric: tabular-nums;
+}
 .ink-dock button.dock-color {
     background: alpha(white, 0.10);
     border: none;
@@ -455,7 +459,13 @@ impl Inner {
 
         self.size_label.set_text(&format!("{}", p.size.round() as i64));
         self.opacity_label.set_text(&format!("{}%", (p.opacity * 100.0).round() as i64));
-        self.tool.set_label(if p.lasso { "Lasso" } else { p.tool.label() });
+        self.tool.set_label(if p.picking {
+            "Picker"
+        } else if p.lasso {
+            "Lasso"
+        } else {
+            p.tool.label()
+        });
         // The sliders edit the pen or eraser; while the lasso is out they don't apply.
         self.size.set_sensitive(!p.lasso);
         self.opacity.set_sensitive(!p.lasso);

@@ -284,18 +284,27 @@ impl Picker {
         let area = gtk::DrawingArea::new();
         area.set_content_width(WHEEL as i32);
         area.set_content_height(WHEEL as i32);
+        area.set_halign(gtk::Align::Center);
+        area.set_hexpand(false);
 
         let pick = gtk::Button::with_label("Pick from canvas  (I)");
         pick.set_hexpand(true);
         pick.set_focusable(false);
         pick.set_tooltip_text(Some("Click anywhere on the canvas to take its colour"));
+        // Monospace and a fixed width: proportional digits made the label (and with it the whole
+        // popover, wheel included) change size on every colour change.
         let hex = gtk::Label::new(None);
-        hex.add_css_class("monospace");
+        hex.add_css_class("ink-hex");
+        hex.set_width_chars(7);
+        hex.set_max_width_chars(7);
+        hex.set_xalign(1.0);
+        hex.set_hexpand(false);
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         row.append(&pick);
         row.append(&hex);
 
         let root = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        root.set_size_request(WHEEL as i32 + 20, -1); // never narrower or wider than the wheel
         root.set_margin_top(10);
         root.set_margin_bottom(10);
         root.set_margin_start(10);

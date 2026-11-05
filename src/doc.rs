@@ -184,6 +184,30 @@ fn write_rows(pix: &mut [u32], backup: &Backup, l: IRect, ink: Ink) {
     }
 }
 
+/// In a tile's BUF x BUF buffer, overwrite everything that lies outside the canvas by repeating the
+/// nearest canvas pixel (clamp to edge). Only the sides of the tile on the canvas border have
+/// anything outside; elsewhere the gutter holds the neighbouring tile's real pixels.
+fn clamp_outside(buf: &mut [u32], tx: i32, ty: i32, tw: i32, th: i32, cw: i32, ch: i32) {
+    let (b, g) = (BUF as usize, GUTTER as usize);
+    // The range of buffer columns / rows that are real canvas.
+    let x_lo = if tx == 0 { g } else { 0 };
+    let x_hi = if tx == tw - 1 { g + (cw - tx * TILE).clamp(1, TILE) as usize } else { b };
+    let y_lo = if ty == 0 { g } else { 0 };
+    let y_hi = if ty == th - 1 { g + (ch - ty * TILE).clamp(1, TILE) as usize } else { b };
+    for y in 0..b {
+        let row = &mut buf[y * b..(y + 1) * b];
+        let (first, last) = (row[x_lo], row[x_hi - 1]);
+        row[..x_lo].fill(first);
+        row[x_hi..].fill(last);
+    }
+    for y in 0..y_lo {
+        buf.copy_within(y_lo * b..(y_lo + 1) * b, y * b);
+    }
+    for y in y_hi..b {
+        buf.copy_within((y_hi - 1) * b..y_hi * b, y * b);
+    }
+}
+
 fn as_bytes(p: &[u32]) -> &[u8] {
     // SAFETY: u32 -> u8 never violates alignment or validity; length is scaled by 4.
     unsafe { std::slice::from_raw_parts(p.as_ptr() as *const u8, p.len() * 4) }
@@ -699,9 +723,20 @@ impl Doc {
         if tx < 0 || ty < 0 || tx >= self.tw || ty >= self.th {
             return None;
         }
+        let (tw, th, cw, ch) = (self.tw, self.th, self.w, self.h);
+        let on_border = tx == 0 || ty == 0 || tx == tw - 1 || ty == th - 1;
         let tile = self.tiles[(ty * self.tw + tx) as usize].as_mut()?;
         if tile.dirty || tile.tex.is_none() {
-            let bytes = glib::Bytes::from(as_bytes(&tile.pix));
+            // What lies outside the canvas is blank in the stored buffer, but a sample taken a
+            // hair off (at some zooms and screen scales) would show it as a white line along the
+            // canvas border. In the copy that goes to the GPU, repeat the edge pixels there.
+            let bytes = if on_border {
+                let mut copy = tile.pix.clone();
+                clamp_outside(&mut copy, tx, ty, tw, th, cw, ch);
+                glib::Bytes::from(as_bytes(&copy))
+            } else {
+                glib::Bytes::from(as_bytes(&tile.pix))
+            };
             // (gtk4-rs 0.11's builder setters take `self` and return it: chain them.)
             let mut b = gdk::MemoryTextureBuilder::new()
                 .set_bytes(Some(&bytes))
@@ -712,7 +747,8 @@ impl Doc {
             // GTK 4.16+: say which part of the previous texture this one changes. GTK then only
             // re-renders (and can re-upload) that part, instead of the whole tile, which at
             // high zoom is the whole screen.
-            if let (Some(old), Some(region)) = (tile.tex.as_ref(), damage_region(tile.damage)) {
+            // (Border tiles are uploaded whole: the repeated edge changes with the edge pixels.)
+            if let (Some(old), Some(region), false) = (tile.tex.as_ref(), damage_region(tile.damage), on_border) {
                 b = b.set_update_texture(Some(old)).set_update_region(Some(&region));
             }
             tile.tex = Some(b.build());
@@ -1187,6 +1223,42 @@ mod tests {
         assert_eq!(d.pixel_at(5, 5), 0);
         // Erasing blank paper, however strongly, changes nothing.
         assert!(!d.flood_fill(5, 5, Ink { pixel: 0, alpha: 128 }));
+    }
+
+    /// Border tiles get the canvas edge repeated outside it; inner gutters are left alone.
+    #[test]
+    fn outside_the_canvas_repeats_the_edge_pixels() {
+        let at = |x: i32, y: i32| (y * BUF + x) as usize;
+        // Canvas 300 x 260 = 2 x 2 tiles; tile (1,1) holds canvas x 256..300 and y 256..260.
+        let (rx, ry) = (GUTTER + 44, GUTTER + 4); // first buffer column / row outside the canvas
+        let mut b = vec![0u32; (BUF * BUF) as usize];
+        for y in 0..ry {
+            for x in 0..rx {
+                b[at(x, y)] = 1 + (y * 1000 + x) as u32;
+            }
+        }
+        clamp_outside(&mut b, 1, 1, 2, 2, 300, 260);
+        assert_eq!(b[at(rx, 5)], b[at(rx - 1, 5)]);
+        assert_eq!(b[at(BUF - 1, 5)], b[at(rx - 1, 5)]);
+        assert_eq!(b[at(7, ry)], b[at(7, ry - 1)]);
+        assert_eq!(b[at(7, BUF - 1)], b[at(7, ry - 1)]);
+        assert_eq!(b[at(BUF - 1, BUF - 1)], b[at(rx - 1, ry - 1)]); // corner
+        assert_eq!(b[at(0, 0)], 1); // this tile's left/top gutter is real neighbour data
+        assert_eq!(b[at(3, 3)], 1 + (3 * 1000 + 3) as u32);
+
+        // Tile (0,0): its left and top gutter lie outside the canvas; the right and bottom do not.
+        let mut t = vec![0u32; (BUF * BUF) as usize];
+        for y in GUTTER..BUF {
+            for x in GUTTER..BUF {
+                t[at(x, y)] = 1 + (y * 1000 + x) as u32;
+            }
+        }
+        let keep = t[at(BUF - 1, BUF - 1)];
+        clamp_outside(&mut t, 0, 0, 2, 2, 300, 260);
+        assert_eq!(t[at(0, 40)], t[at(GUTTER, 40)]);
+        assert_eq!(t[at(40, 0)], t[at(40, GUTTER)]);
+        assert_eq!(t[at(0, 0)], t[at(GUTTER, GUTTER)]);
+        assert_eq!(t[at(BUF - 1, BUF - 1)], keep);
     }
 
     #[test]

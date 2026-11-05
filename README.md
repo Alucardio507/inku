@@ -26,8 +26,9 @@ Tests (rasteriser vs exact geometry, tile borders, undo/redo, save/open pixel ro
 - F11: fullscreen on / off
 - Mouse or pen towards the right edge of the window: the tool dock (see below)
 - Right click: the colour wheel, at the cursor
-- I: colour picker. The cursor becomes a crosshair; click the canvas to take the colour under it
-  (as it looks on white paper). Click again on I to cancel
+- I: colour picker. The cursor becomes a crosshair with "Picker" next to it, a swatch of the colour
+  a click would take (as it looks on white paper) and its hex code. Click the canvas to take it;
+  I again, or choosing any tool, cancels. The dock's tool button reads "Picker" meanwhile
 - Home: reset view (100%, centred)
 - M: mirror the view left<->right.  Shift+M: mirror up<->down. (View only; the drawing is untouched.)
 - Ctrl+Z: undo     Ctrl+Shift+Z / Ctrl+Y: redo     (up to 1000 steps / 256 MiB). Strokes, fills and

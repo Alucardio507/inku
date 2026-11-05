@@ -216,17 +216,63 @@ impl State {
     /// Colour picker: take the colour under screen point (x, y), as it looks on white paper.
     /// Picking means "paint with this", so the pen comes back. Off the canvas it does nothing.
     fn pick_at(&mut self, x: f64, y: f64) {
-        let (cx, cy) = self.view.to_canvas(x, y);
-        let (ix, iy) = (cx.floor() as i32, cy.floor() as i32);
-        if ix < 0 || iy < 0 || ix >= self.doc.width() || iy >= self.doc.height() {
-            return;
-        }
-        let [r, g, b, a] = self.doc.pixel_at(ix, iy).to_ne_bytes(); // premultiplied
-        let over_white = |c: u8| c.saturating_add(255 - a);
-        self.color = (over_white(r), over_white(g), over_white(b));
+        let Some(rgb) = self.color_at(x, y) else { return };
+        self.color = rgb;
         self.picking = false;
         self.tool = Tool::Pen;
         self.selecting = false;
+    }
+
+    /// The colour of the canvas pixel under screen point (x, y), as it looks on white paper;
+    /// None off the canvas. This is exactly what the picker would take.
+    fn color_at(&self, x: f64, y: f64) -> Option<(u8, u8, u8)> {
+        let (cx, cy) = self.view.to_canvas(x, y);
+        let (ix, iy) = (cx.floor() as i32, cy.floor() as i32);
+        if ix < 0 || iy < 0 || ix >= self.doc.width() || iy >= self.doc.height() {
+            return None;
+        }
+        let [r, g, b, a] = self.doc.pixel_at(ix, iy).to_ne_bytes(); // premultiplied
+        let over_white = |c: u8| c.saturating_add(255 - a);
+        Some((over_white(r), over_white(g), over_white(b)))
+    }
+
+    /// While the picker is armed: its name next to the pointer, with a swatch of the colour a
+    /// click would take and its hex code (nothing but the name when off the canvas).
+    fn draw_picker_overlay(&self, snap: &gtk::Snapshot, label: &gtk::pango::Layout, widget: (i32, i32)) {
+        if !self.inside || self.space || self.mode == Mode::Pan {
+            return;
+        }
+        let (x, y) = (self.pointer.0.round() as f32, self.pointer.1.round() as f32);
+        let colour = self.color_at(self.pointer.0, self.pointer.1);
+        label.set_text(&match colour {
+            Some((r, g, b)) => format!("Picker\n#{r:02X}{g:02X}{b:02X}"),
+            None => "Picker".to_string(),
+        });
+        let (tw, th) = label.pixel_size();
+        let (tw, th) = (tw as f32, th as f32);
+        let (swatch, pad, gap) = (22.0_f32, 6.0_f32, 8.0_f32);
+        let sw = if colour.is_some() { swatch + gap } else { 0.0 };
+        let (w, h) = (pad + sw + tw + pad, pad + th.max(swatch) + pad);
+        // Below and to the right of the pointer; flipped to the other side near the window's edge.
+        let px = if x + 16.0 + w > widget.0 as f32 { x - 16.0 - w } else { x + 16.0 };
+        let py = if y + 16.0 + h > widget.1 as f32 { y - 16.0 - h } else { y + 16.0 };
+        snap.append_color(&gdk::RGBA::new(0.0, 0.0, 0.0, 0.78), &graphene::Rect::new(px, py, w, h));
+        let mut tx = px + pad;
+        if let Some((r, g, b)) = colour {
+            let sy = py + (h - swatch) * 0.5;
+            snap.append_color(&gdk::RGBA::new(1.0, 1.0, 1.0, 1.0), &graphene::Rect::new(tx - 1.0, sy - 1.0, swatch + 2.0, swatch + 2.0));
+            let c = gdk::RGBA::new(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0);
+            snap.append_color(&c, &graphene::Rect::new(tx, sy, swatch, swatch));
+            tx += swatch + gap;
+        }
+        snap.save();
+        snap.translate(&graphene::Point::new(tx, py + (h - th) * 0.5));
+        snap.append_layout(label, &gdk::RGBA::new(1.0, 1.0, 1.0, 1.0));
+        snap.restore();
+        // A small crosshair dot at the exact pixel (the system cursor is a crosshair too).
+        let dot = |half: f32, c: gdk::RGBA| snap.append_color(&c, &graphene::Rect::new(x - half, y - half, 2.0 * half, 2.0 * half));
+        dot(2.0, gdk::RGBA::new(0.0, 0.0, 0.0, 1.0));
+        dot(1.0, gdk::RGBA::new(1.0, 1.0, 1.0, 1.0));
     }
 
     /// The tool the next touch would use: the pen's eraser end if it hovers, else the selected tool.
@@ -786,7 +832,10 @@ mod imp {
             st.sync_size(w, h);
             let cursor = st.cursor_spec();
             st.draw_scene(snapshot, (0.0, 0.0, w as f32, h as f32));
-            if st.selecting {
+            if st.picking {
+                let label = obj.create_pango_layout(None);
+                st.draw_picker_overlay(snapshot, &label, (w, h));
+            } else if st.selecting {
                 let label = obj.create_pango_layout(Some("Lasso"));
                 st.draw_lasso_overlay(snapshot, &label);
             } else if let Some(c) = cursor {
@@ -1259,7 +1308,9 @@ impl InkCanvas {
             if st.mode != Mode::Idle {
                 return;
             }
-            if st.selecting {
+            if st.picking {
+                st.picking = false; // choosing a tool ends the picker
+            } else if st.selecting {
                 st.selecting = false; // back to drawing with whichever of pen/eraser was selected
             } else {
                 st.tool = match st.tool {
@@ -1278,11 +1329,12 @@ impl InkCanvas {
     pub fn select_pen(&self) {
         {
             let mut st = self.imp().state.borrow_mut();
-            if st.mode != Mode::Idle || (st.tool == Tool::Pen && !st.selecting) {
+            if st.mode != Mode::Idle || (st.tool == Tool::Pen && !st.selecting && !st.picking) {
                 return;
             }
             st.tool = Tool::Pen;
             st.selecting = false;
+            st.picking = false;
         }
         self.refresh_cursor();
         self.queue_draw();
@@ -1298,6 +1350,7 @@ impl InkCanvas {
                 return;
             }
             st.selecting = !st.selecting;
+            st.picking = false;
         }
         self.refresh_cursor();
         self.queue_draw();
@@ -1332,7 +1385,9 @@ impl InkCanvas {
     /// Name of the active tool when it isn't the plain pen (for the title bar).
     pub fn tool_label(&self) -> Option<&'static str> {
         let st = self.imp().state.borrow();
-        if st.selecting {
+        if st.picking {
+            Some("picker")
+        } else if st.selecting {
             Some("lasso")
         } else if st.tool == Tool::Eraser {
             Some("eraser")
