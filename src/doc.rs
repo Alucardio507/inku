@@ -25,9 +25,16 @@
 //!     these entries keep the content id (`state_id`) unchanged: selecting never makes the
 //!     drawing "unsaved".
 //!   * Memory is bounded by MAX_UNDO_STEPS and MAX_UNDO_BYTES.
+//!
+//! Opacity
+//!   * A translucent brush mixes each pixel from what the tile held *before the stroke* (the
+//!     copy undo already keeps), never from what is there now. Painting a pixel again within
+//!     the same stroke therefore gives the same result: a stroke has one even opacity and does
+//!     not darken where it crosses itself (the way Procreate, Krita and Photoshop behave).
+//!     Full opacity skips all of this and stays the plain fill it always was.
 
 use crate::raster::{hull_rows, IRect};
-use crate::tool::pixel;
+use crate::tool::{pixel, Ink};
 use crate::select::Selection;
 use gtk4::{cairo, gdk, glib};
 use std::collections::VecDeque;
@@ -145,11 +152,35 @@ fn damage_region(r: IRect) -> Option<cairo::Region> {
     Some(cairo::Region::create_rectangle(&cairo::RectangleInt::new(r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0)))
 }
 
-/// Fill the rows of buffer-coordinate rectangle `l` in one tile buffer.
-fn write_rows(pix: &mut [u32], l: IRect, v: u32) {
+/// Paint `ink` on the pixels `range` of one tile buffer. A translucent ink mixes from the tile
+/// as it was before the stroke (`backup`), so painting the same pixel twice leaves it as once.
+fn paint_run(pix: &mut [u32], backup: &Backup, range: std::ops::Range<usize>, ink: Ink) {
+    if ink.is_solid() {
+        pix[range].fill(ink.pixel);
+        return;
+    }
+    match backup {
+        Backup::Copy(before) => {
+            for i in range {
+                pix[i] = ink.over(before[i]);
+            }
+        }
+        // The stroke created this tile: it was blank, so every pixel mixes from blank.
+        Backup::Blank => pix[range].fill(ink.over(0)),
+        // Not inside a stroke (nothing saved): mix with what is there.
+        Backup::None => {
+            for i in range {
+                pix[i] = ink.over(pix[i]);
+            }
+        }
+    }
+}
+
+/// Paint the rows of buffer-coordinate rectangle `l` in one tile buffer.
+fn write_rows(pix: &mut [u32], backup: &Backup, l: IRect, ink: Ink) {
     for y in l.y0..l.y1 {
         let b = (y * BUF) as usize;
-        pix[b + l.x0 as usize..b + l.x1 as usize].fill(v);
+        paint_run(pix, backup, b + l.x0 as usize..b + l.x1 as usize, ink);
     }
 }
 
@@ -324,14 +355,15 @@ impl Doc {
 
     /// Fill a rectangle. Walks tile by tile (not row by row), and a big one is written by all
     /// CPU cores at once: the first dab of a huge brush can be most of the canvas.
-    pub fn fill_rect(&mut self, r: IRect, v: u32) {
+    pub fn fill_rect(&mut self, r: IRect, ink: impl Into<Ink>) {
+        let ink: Ink = ink.into();
         let (xa, xb, ya, yb) = (r.x0.max(0), r.x1.min(self.w), r.y0.max(0), r.y1.min(self.h));
         if xa >= xb || ya >= yb {
             return;
         }
         if self.sel.is_active() {
             for y in ya..yb {
-                self.fill_span(y, xa, xb, v); // clipped to the selection
+                self.fill_span(y, xa, xb, ink); // clipped to the selection
             }
             return;
         }
@@ -362,19 +394,21 @@ impl Doc {
 
         // ...then the pixels. Each tile buffer is independent, so big fills run in parallel.
         if jobs.len() >= 4 && area >= PARALLEL_MIN_PIXELS {
-            let mut work: Vec<(&mut [u32], IRect)> = Vec::with_capacity(jobs.len());
+            let mut work: Vec<(&mut [u32], &Backup, IRect)> = Vec::with_capacity(jobs.len());
             let mut tiles = self.tiles.iter_mut().enumerate();
             for (idx, local) in &jobs {
                 let slot = tiles.by_ref().find(|(i, _)| i == idx).map(|(_, s)| s);
                 if let Some(t) = slot.and_then(|s| s.as_deref_mut()) {
-                    work.push((t.pix.as_mut_slice(), *local));
+                    let Tile { pix, backup, .. } = t;
+                    let backup: &Backup = backup;
+                    work.push((pix.as_mut_slice(), backup, *local));
                 }
             }
-            par_each(&mut work, |(pix, local)| write_rows(pix, *local, v));
+            par_each(&mut work, |(pix, backup, local)| write_rows(pix, *backup, *local, ink));
         } else {
             for (idx, local) in &jobs {
                 if let Some(t) = self.tiles[*idx].as_deref_mut() {
-                    write_rows(&mut t.pix, *local, v);
+                    write_rows(&mut t.pix, &t.backup, *local, ink);
                 }
             }
         }
@@ -402,49 +436,52 @@ impl Doc {
     /// Fill everything swept between squares `a` and `b`. (Strokes use `extend_hull`; this is
     /// the plain version the tests compare it against.)
     #[cfg(test)]
-    pub fn fill_hull(&mut self, a: IRect, b: IRect, v: u32) {
-        hull_rows(a, b, |y, x0, x1| self.fill_span(y, x0, x1, v));
+    pub fn fill_hull(&mut self, a: IRect, b: IRect, ink: impl Into<Ink>) {
+        let ink: Ink = ink.into();
+        hull_rows(a, b, |y, x0, x1| self.fill_span(y, x0, x1, ink));
     }
 
-    /// Like `fill_hull`, for a stroke whose square `a` is already painted with `v`: only the
+    /// Like `fill_hull`, for a stroke whose square `a` is already painted with `ink`: only the
     /// pixels the move to `b` adds are written. With a huge brush this is the difference
     /// between touching a thin strip and rewriting (and re-uploading) the whole canvas for
     /// every single input sample.
-    pub fn extend_hull(&mut self, a: IRect, b: IRect, v: u32) {
+    pub fn extend_hull(&mut self, a: IRect, b: IRect, ink: impl Into<Ink>) {
+        let ink: Ink = ink.into();
         hull_rows(a, b, |y, x0, x1| {
             if y >= a.y0 && y < a.y1 {
                 // The sweep contains `a`: skip its span, keep what lies left and right of it.
                 if x0 < a.x0 {
-                    self.fill_span(y, x0, a.x0, v);
+                    self.fill_span(y, x0, a.x0, ink);
                 }
                 if x1 > a.x1 {
-                    self.fill_span(y, a.x1, x1, v);
+                    self.fill_span(y, a.x1, x1, ink);
                 }
             } else {
-                self.fill_span(y, x0, x1, v);
+                self.fill_span(y, x0, x1, ink);
             }
         });
     }
 
-    /// Writes `v` to pixels x in [xa, xb) of row `y`, in every tile buffer containing them.
-    /// Writes `v` to pixels x in [xa, xb) of row `y`, but only the selected ones when there is
+    /// Paints `ink` on pixels x in [xa, xb) of row `y`, but only the selected ones when there is
     /// a selection. Every drawing operation goes through here, so nothing can touch what is
     /// outside the selection.
-    fn fill_span(&mut self, y: i32, xa: i32, xb: i32, v: u32) {
+    fn fill_span(&mut self, y: i32, xa: i32, xb: i32, ink: impl Into<Ink>) {
+        let ink: Ink = ink.into();
         if !self.sel.is_active() {
-            self.fill_span_raw(y, xa, xb, v);
+            self.fill_span_raw(y, xa, xb, ink);
             return;
         }
         let mut runs = std::mem::take(&mut self.run_buf);
         runs.clear();
         self.sel.runs(y, xa, xb, &mut |a, b| runs.push((a, b)));
         for &(a, b) in &runs {
-            self.fill_span_raw(y, a, b, v);
+            self.fill_span_raw(y, a, b, ink);
         }
         self.run_buf = runs;
     }
 
-    fn fill_span_raw(&mut self, y: i32, xa: i32, xb: i32, v: u32) {
+    /// Paints `ink` on pixels x in [xa, xb) of row `y`, in every tile buffer containing them.
+    fn fill_span_raw(&mut self, y: i32, xa: i32, xb: i32, ink: Ink) {
         let (xa, xb) = (xa.max(0), xb.min(self.w));
         if y < 0 || y >= self.h || xa >= xb {
             return;
@@ -466,7 +503,7 @@ impl Doc {
                 let idx = (ty * self.tw + tx) as usize;
                 let tile = self.tile_for_write(idx, IRect { x0: lx0, y0: ly, x1: lx1, y1: ly + 1 });
                 let base = (ly * BUF) as usize;
-                tile.pix[base + lx0 as usize..base + lx1 as usize].fill(v);
+                paint_run(&mut tile.pix, &tile.backup, base + lx0 as usize..base + lx1 as usize, ink);
             }
         }
     }
@@ -486,14 +523,18 @@ impl Doc {
         self.pixel_at(x, y) == target && (!self.sel.is_active() || self.sel.contains(x, y))
     }
 
-    /// Flood fill (4-connected, exact colour match) from (x, y) with `v`, as one undo step.
+    /// Flood fill (4-connected, exact colour match) from (x, y) with `ink`, as one undo step.
     /// The brush has no anti-aliasing, so an exact match is the right test.
     /// Returns true if anything changed (a history entry was made).
-    pub fn flood_fill(&mut self, x: i32, y: i32, v: u32) -> bool {
+    pub fn flood_fill(&mut self, x: i32, y: i32, ink: impl Into<Ink>) -> bool {
+        let ink: Ink = ink.into();
         if self.in_stroke || x < 0 || y < 0 || x >= self.w || y >= self.h {
             return false;
         }
         let target = self.pixel_at(x, y);
+        // Everything the fill reaches is `target`, so a translucent ink gives all of it the
+        // same new colour: work that out once and fill with it as a plain colour.
+        let v = ink.over(target);
         if target == v || (self.sel.is_active() && !self.sel.contains(x, y)) {
             return false;
         }
@@ -1038,9 +1079,114 @@ mod tests {
     fn noop_stroke_makes_no_history() {
         let mut d = Doc::new(200, 200);
         d.begin_stroke();
-        d.fill_rect(IRect { x0: 5, y0: 5, x1: 20, y1: 20 }, 0); // erase blank paper
+        d.fill_rect(IRect { x0: 5, y0: 5, x1: 20, y1: 20 }, 0u32); // erase blank paper
         assert!(!d.end_stroke());
         assert!(!d.undo());
+    }
+
+    /// Opacity is per stroke: where a translucent stroke crosses itself it must not get darker,
+    /// and every tile buffer (gutters included) must agree on the result.
+    #[test]
+    fn translucent_stroke_does_not_darken_where_it_overlaps_itself() {
+        let ink = Ink { pixel: pixel(20, 20, 20, 255), alpha: 128 };
+        let mut d = Doc::new(300, 260);
+        d.begin_stroke();
+        // Two overlapping squares and the sweep between them: many pixels are painted twice
+        // or more, some across the tile border at x = 256.
+        let a = IRect { x0: 220, y0: 100, x1: 260, y1: 140 };
+        let b = IRect { x0: 240, y0: 110, x1: 280, y1: 150 };
+        d.fill_rect(a, ink);
+        d.extend_hull(a, b, ink);
+        assert!(d.end_stroke());
+        let one_coat = ink.over(0);
+        for (x, y) in [(225, 105), (250, 120), (270, 145), (257, 125)] {
+            assert_eq!(d.pixel_at(x, y), one_coat, "pixel {x},{y}");
+        }
+        assert_eq!(d.pixel_at(10, 10), 0);
+        let mut flat = std::collections::HashMap::new();
+        for ty in 0..d.th {
+            for tx in 0..d.tw {
+                if let Some(t) = &d.tiles[(ty * d.tw + tx) as usize] {
+                    for ly in 0..TILE {
+                        for lx in 0..TILE {
+                            let v = t.pix[((ly + GUTTER) * BUF + lx + GUTTER) as usize];
+                            if v != 0 {
+                                flat.insert((tx * TILE + lx, ty * TILE + ly), v);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        check_gutters(&d, &|x, y| *flat.get(&(x, y)).unwrap_or(&0));
+    }
+
+    /// A second stroke does build up on the first, a translucent eraser fades ink instead of
+    /// removing it, and undo puts every pixel back exactly.
+    #[test]
+    fn translucent_strokes_build_up_between_strokes_and_undo() {
+        let ink = Ink { pixel: pixel(20, 20, 20, 255), alpha: 128 };
+        let r = IRect { x0: 40, y0: 40, x1: 120, y1: 90 };
+        let alpha_at = |d: &Doc, x, y| d.pixel_at(x, y).to_ne_bytes()[3];
+        let mut d = Doc::new(300, 260);
+        let blank = d.flatten_rgb();
+
+        d.begin_stroke();
+        d.fill_rect(r, ink);
+        assert!(d.end_stroke());
+        let first = alpha_at(&d, 60, 60);
+        assert_eq!(first, 128);
+
+        d.begin_stroke();
+        d.fill_rect(r, ink);
+        assert!(d.end_stroke());
+        let second = alpha_at(&d, 60, 60);
+        assert!(second > first && second < 255, "{first} -> {second}");
+        let two_coats = d.flatten_rgb();
+
+        // 50% eraser, painted twice inside one stroke: still one 50% erase.
+        let eraser = Ink { pixel: 0, alpha: 128 };
+        d.begin_stroke();
+        d.fill_rect(r, eraser);
+        d.fill_rect(r, eraser);
+        assert!(d.end_stroke());
+        let faded = alpha_at(&d, 60, 60);
+        assert!(faded > 0 && faded < second, "{second} -> {faded}");
+
+        assert!(d.undo());
+        assert_eq!(d.flatten_rgb(), two_coats);
+        assert!(d.undo());
+        assert_eq!(alpha_at(&d, 60, 60), first);
+        assert!(d.undo());
+        assert_eq!(d.flatten_rgb(), blank);
+    }
+
+    /// A translucent stroke still only changes selected pixels.
+    #[test]
+    fn translucent_painting_stays_inside_the_selection() {
+        let ink = Ink { pixel: pixel(20, 20, 20, 255), alpha: 100 };
+        let mut d = Doc::new(300, 260);
+        d.add_lasso(&[(100.0, 100.0), (200.0, 100.0), (200.0, 200.0), (100.0, 200.0)]);
+        d.begin_stroke();
+        d.fill_rect(IRect { x0: 0, y0: 0, x1: 300, y1: 260 }, ink);
+        assert!(d.end_stroke());
+        assert_eq!(d.pixel_at(150, 150), ink.over(0));
+        assert_eq!(d.pixel_at(50, 50), 0);
+        assert_eq!(d.pixel_at(250, 150), 0);
+    }
+
+    /// A translucent fill gives the whole region one new colour (the ink over the old one).
+    #[test]
+    fn translucent_flood_fill_mixes_the_region_once() {
+        let ink = Ink { pixel: pixel(20, 20, 20, 255), alpha: 128 };
+        let mut d = Doc::new(300, 260);
+        assert!(d.flood_fill(5, 5, ink));
+        assert_eq!(d.pixel_at(5, 5), ink.over(0));
+        assert_eq!(d.pixel_at(299, 259), ink.over(0));
+        assert!(d.undo());
+        assert_eq!(d.pixel_at(5, 5), 0);
+        // Erasing blank paper, however strongly, changes nothing.
+        assert!(!d.flood_fill(5, 5, Ink { pixel: 0, alpha: 128 }));
     }
 
     #[test]

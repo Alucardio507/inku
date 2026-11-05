@@ -18,8 +18,12 @@
 //!                   both with any tool. Drawing, erasing and fill only change the selection.
 //! Brush size ...... Ctrl + scroll wheel, or [ and ] (hold to keep going); 1px up to the whole canvas
 //! Fill ............ F  (flood-fill the area under the cursor with the active brush)
+//! Fullscreen ...... F11  (toggle)
+//! Tool dock ....... move the mouse or pen to the right edge of the window: size, tool and
+//!                   opacity of the brush / eraser. It hides again by itself.
 
 mod canvas;
+mod dock;
 mod doc;
 mod io;
 mod names;
@@ -30,6 +34,7 @@ mod tool;
 mod view;
 
 use canvas::InkCanvas;
+use dock::Dock;
 use names::DrawingName;
 use gtk4 as gtk;
 use gtk::{gdk, gio, glib, prelude::*};
@@ -45,6 +50,8 @@ struct App {
     last_dir: RefCell<Option<gio::File>>,
     /// Name of the drawing on the canvas (three words, unless it came from an odd file name).
     name: RefCell<DrawingName>,
+    /// The tool dock; kept here so it lives as long as the window.
+    _dock: Dock,
 }
 
 impl App {
@@ -346,14 +353,24 @@ fn new_sized(app: Rc<App>) {
 
 // ---- window ----------------------------------------------------------------
 
+/// F11: in and out of fullscreen. (The canvas refits an untouched view by itself.)
+fn toggle_fullscreen(window: &gtk::ApplicationWindow) {
+    if window.is_fullscreen() {
+        window.unfullscreen();
+    } else {
+        window.fullscreen();
+    }
+}
+
 fn build_ui(gtk_app: &gtk::Application) {
     let canvas = InkCanvas::new();
+    let dock = Dock::new(&canvas); // the canvas, with the tool dock over its edge
     let window = gtk::ApplicationWindow::builder()
         .application(gtk_app)
         .title("ink")
         .default_width(1280)
         .default_height(800)
-        .child(&canvas)
+        .child(dock.widget())
         .build();
 
     let app = Rc::new(App {
@@ -363,6 +380,7 @@ fn build_ui(gtk_app: &gtk::Application) {
         force_close: Cell::new(false),
         last_dir: RefCell::new(None),
         name: RefCell::new(DrawingName::random()),
+        _dock: dock,
     });
 
     {
@@ -377,8 +395,10 @@ fn build_ui(gtk_app: &gtk::Application) {
     let f_held = Rc::new(Cell::new(false)); // ...and for fill (one key press = one undo step)
     let e_held = Rc::new(Cell::new(false)); // ...and for the pen/eraser switch
     let g_held = Rc::new(Cell::new(false)); // ...and for the selection tool
+    let f11_held = Rc::new(Cell::new(false)); // ...and for fullscreen (one press = one toggle)
     {
-        let (app, m_held, f_held, e_held, g_held) = (app.clone(), m_held.clone(), f_held.clone(), e_held.clone(), g_held.clone());
+        let (app, m_held, f_held, e_held, g_held, f11_held) =
+            (app.clone(), m_held.clone(), f_held.clone(), e_held.clone(), g_held.clone(), f11_held.clone());
         keys.connect_key_pressed(move |_, key, _, mods| {
             let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
             let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
@@ -444,19 +464,26 @@ fn build_ui(gtk_app: &gtk::Application) {
                     }
                 }
                 gdk::Key::b => app.canvas.select_pen(), // idempotent: key repeat is harmless
+                gdk::Key::F11 => {
+                    if !f11_held.replace(true) {
+                        toggle_fullscreen(&app.window);
+                    }
+                }
                 _ => return glib::Propagation::Proceed,
             }
             glib::Propagation::Stop
         });
     }
     {
-        let (app, m_held, f_held, e_held, g_held) = (app.clone(), m_held.clone(), f_held.clone(), e_held.clone(), g_held.clone());
+        let (app, m_held, f_held, e_held, g_held, f11_held) =
+            (app.clone(), m_held.clone(), f_held.clone(), e_held.clone(), g_held.clone(), f11_held.clone());
         keys.connect_key_released(move |_, key, _, _| match key.to_lower() {
             gdk::Key::space => app.canvas.set_space(false),
             gdk::Key::m => m_held.set(false),
             gdk::Key::f => f_held.set(false),
             gdk::Key::e => e_held.set(false),
             gdk::Key::g => g_held.set(false),
+            gdk::Key::F11 => f11_held.set(false),
             _ => {}
         });
     }

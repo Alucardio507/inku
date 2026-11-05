@@ -21,7 +21,10 @@ Tests (rasteriser vs exact geometry, tile borders, undo/redo, save/open pixel ro
 - Middle mouse button (wheel click) drag, or hold Space + drag: pan
 - Scroll wheel: zoom around the cursor (0.1x to 64x)
 - Ctrl + scroll wheel, or `[` / `]` (hold to repeat): brush size of the active tool (pen, or eraser while the pen is flipped / eraser tool is active). Smallest is 1px; largest covers the whole canvas plus a margin (10% + 32px), and no more
-- F: flood-fill the area under the cursor with the active brush (eraser end fills with blank paper); one undo step
+- F: flood-fill the area under the cursor with the active brush (eraser end fills with blank paper); one undo step.
+  The tool's opacity applies: a 50% fill covers the area with half-strength ink
+- F11: fullscreen on / off
+- Mouse or pen to the right edge of the window: the tool dock (see below)
 - Home: reset view (100%, centred)
 - M: mirror the view left<->right.  Shift+M: mirror up<->down. (View only; the drawing is untouched.)
 - Ctrl+Z: undo     Ctrl+Shift+Z / Ctrl+Y: redo     (up to 1000 steps / 256 MiB). Strokes, fills and
@@ -46,6 +49,35 @@ Opening treats pure white as blank paper, so save -> open is an exact visual rou
   Flipping the pen to its eraser end still erases.
 - Ctrl+N: new default-size canvas. Ctrl+Shift+N: asks for width and height (the ratio is shown
   while you type), then OK / Cancel.
+
+## Tool dock
+A small panel on the right edge of the window, out of sight until you need it. Move the mouse (or
+hover the pen) to the right edge of the window, around the middle of its height: after a moment the
+dock slides in. It goes away by itself shortly after the pointer leaves it, and never comes out while
+you are drawing, panning or dragging a lasso.
+
+From top to bottom:
+- **Size**: a vertical slider, 1 px up to the whole canvas (logarithmic, so every size is easy to hit).
+  The number above it is the brush size in pixels. Same value as `[` `]` and Ctrl+scroll.
+- **Tool**: shows the tool in use (Brush, Eraser, or Lasso while G is active). Click it to switch
+  brush <-> eraser, same as E.
+- **Opacity**: a vertical slider, 1% to 100%. The number under it is the percentage.
+
+The brush and the eraser each remember their own size and opacity. While the lasso is the active
+tool the sliders are greyed out (they would edit a tool you are not using).
+
+Sizing: the dock is centred on its edge, at most 460 px tall, never taller than the window leaves
+room for, and always at least 48 px from the top and bottom of the window, so it cannot touch the
+title bar or a taskbar, windowed or fullscreen. It never takes keyboard focus: all shortcuts keep
+working after you used it.
+
+## Opacity
+Opacity is per stroke, like in Procreate, Krita or Photoshop: one stroke has one even opacity and does
+**not** get darker where it crosses itself; a second stroke over it does build up. (Implementation: a
+translucent brush mixes each pixel from the tile as it was *before the stroke*, the copy undo keeps
+anyway, so painting a pixel twice in one stroke gives the same result as painting it once.) A weak
+eraser fades ink towards blank paper instead of removing it. At 100% nothing changes: the brush is
+the plain fill it always was, with no extra cost. Saving flattens onto white paper as before.
 
 ## Selection
 - G: lasso tool (G again, or E, goes back to drawing). Drag with the mouse or pen; on release,
@@ -118,7 +150,11 @@ and fed to the stroke in order, so fast strokes follow every hardware sample. Th
 smoothing or pressure filtering anywhere.
 
 ## Architecture
-- tool.rs    Tool enum + Style (size curve, pixel value written). A toolbar just sets `State.tool`.
+- tool.rs    Tool enum, per-tool `Settings` (size, opacity), `Style` (size curve, ink written), `Ink`
+             (pixel + strength, and the blend).
+- dock.rs    The auto-hiding tool dock. Pure view: it reads `InkCanvas::tool_panel()` and calls
+             `set_brush_size` / `set_opacity` / `toggle_tool`; it keeps no settings of its own.
+             A new tool option = a field in `Settings` + `ToolPanel`, a row in `build_panel`, a line in `sync`.
 - raster.rs  Exact fill of "a square swept between two squares", one span per row (no stamping).
 - stroke.rs  A stroke in progress: snapped squares joined by raster.rs.
 - doc.rs     Sparse 128px tiles with an 8px gutter (no seams at any zoom), one GPU texture per

@@ -19,7 +19,7 @@ use crate::{
     doc::{self, Doc, DocData},
     select::Selection,
     stroke::Stroke,
-    tool::{brush_px, Style, Tool},
+    tool::{brush_px, Settings, Style, Tool, MIN_OPACITY},
     view::{View, MAX_ZOOM},
 };
 use gtk4 as gtk;
@@ -82,8 +82,8 @@ pub(crate) struct State {
     last_size: (i32, i32),
     /// Tool used when the pen's eraser end isn't active. A toolbar sets this.
     tool: Tool,
-    /// Brush size multiplier per tool (Ctrl+scroll), indexed by `Tool::index`.
-    scale: [f64; 2],
+    /// Size and opacity per tool (dock, Ctrl+scroll, [ and ]), indexed by `Tool::index`.
+    settings: [Settings; 2],
     /// Mip-mapped (trilinear) filtering when zoomed out. Off by default: nearest-neighbour
     /// everywhere keeps pixels crisp and cannot show tile seams. A future setting.
     trilinear: bool,
@@ -163,7 +163,7 @@ impl State {
             fit: true,
             last_size: (0, 0),
             tool: Tool::Pen,
-            scale: [1.0; 2],
+            settings: [Settings::default(); 2],
             trilinear: false,
             selecting: false,
             lasso: Vec::new(),
@@ -193,13 +193,14 @@ impl State {
 
     fn set_scale(&mut self, tool: Tool, k: f64) {
         let (lo, hi) = self.scale_range(tool);
-        self.scale[tool.index()] = k.clamp(lo, hi);
+        self.settings[tool.index()].scale = k.clamp(lo, hi);
     }
 
-    /// The tool's style at its current brush size.
+    /// The tool's style at its current brush size and opacity.
     fn style(&self, tool: Tool) -> Style {
         let (lo, hi) = self.scale_range(tool); // a smaller canvas may have lowered the cap
-        tool.style().scaled(self.scale[tool.index()].clamp(lo, hi))
+        let s = self.settings[tool.index()];
+        tool.style().scaled(s.scale.clamp(lo, hi)).with_opacity(s.opacity)
     }
 
     /// The tool the next touch would use: the pen's eraser end if it hovers, else the selected tool.
@@ -673,11 +674,13 @@ mod imp {
     pub struct InkCanvas {
         pub(crate) state: RefCell<State>,
         pub(crate) on_change: RefCell<Option<Rc<dyn Fn()>>>,
+        /// Called when the active tool or a tool's size/opacity changes (the dock listens).
+        pub(crate) on_tool: RefCell<Vec<Rc<dyn Fn()>>>,
     }
 
     impl Default for InkCanvas {
         fn default() -> Self {
-            Self { state: RefCell::new(State::new()), on_change: RefCell::new(None) }
+            Self { state: RefCell::new(State::new()), on_change: RefCell::new(None), on_tool: RefCell::new(Vec::new()) }
         }
     }
 
@@ -877,6 +880,21 @@ mod imp {
     }
 }
 
+/// What the tool dock shows: the tool its sliders edit, and that tool's settings.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ToolPanel {
+    /// The pen or the eraser (while the lasso is out, the one it will go back to).
+    pub tool: Tool,
+    /// The lasso is the active tool, so the size/opacity of `tool` don't apply right now.
+    pub lasso: bool,
+    /// Brush size in pixels (what the mouse draws with) and the range this canvas allows.
+    pub size: f64,
+    pub size_min: f64,
+    pub size_max: f64,
+    /// 0..=1
+    pub opacity: f64,
+}
+
 glib::wrapper! {
     pub struct InkCanvas(ObjectSubclass<imp::InkCanvas>)
         @extends gtk::Widget,
@@ -906,6 +924,61 @@ impl InkCanvas {
         if let Some(cb) = cb {
             cb();
         }
+    }
+
+    /// Be told whenever the active tool, or the size or opacity of a tool, changes.
+    pub fn connect_tool_changed<F: Fn() + 'static>(&self, f: F) {
+        self.imp().on_tool.borrow_mut().push(Rc::new(f));
+    }
+
+    fn notify_tool_changed(&self) {
+        let listeners = self.imp().on_tool.borrow().clone(); // no borrow held while they run
+        for f in listeners {
+            f();
+        }
+    }
+
+    /// Everything the dock displays, in one snapshot.
+    pub fn tool_panel(&self) -> ToolPanel {
+        let st = self.imp().state.borrow();
+        let tool = st.tool;
+        let base = tool.style().default_width;
+        let (lo, hi) = st.scale_range(tool);
+        ToolPanel {
+            tool,
+            lasso: st.selecting,
+            size: st.style(tool).default_width,
+            size_min: lo * base,
+            size_max: hi * base,
+            opacity: st.settings[tool.index()].opacity,
+        }
+    }
+
+    /// Dock: set the brush size (pixels) of the selected pen/eraser.
+    pub fn set_brush_size(&self, px: f64) {
+        {
+            let mut st = self.imp().state.borrow_mut();
+            let tool = st.tool;
+            let base = tool.style().default_width;
+            st.set_scale(tool, px / base);
+        }
+        self.queue_draw(); // the cursor shows the new size
+        self.notify_tool_changed();
+    }
+
+    /// Dock: set the opacity (0..=1) of the selected pen/eraser. Applies to the next stroke.
+    pub fn set_opacity(&self, opacity: f64) {
+        {
+            let mut st = self.imp().state.borrow_mut();
+            let tool = st.tool;
+            st.settings[tool.index()].opacity = opacity.clamp(MIN_OPACITY, 1.0);
+        }
+        self.notify_tool_changed();
+    }
+
+    /// A press, drag or lasso is under way (the dock keeps out of the way meanwhile).
+    pub fn is_busy(&self) -> bool {
+        self.imp().state.borrow().mode != Mode::Idle
     }
 
     fn refresh_cursor(&self) {
@@ -989,10 +1062,11 @@ impl InkCanvas {
                 return;
             }
             let tool = st.hover_tool();
-            let k = st.scale[tool.index()] * (-notches * BRUSH_SPEED).exp();
+            let k = st.settings[tool.index()].scale * (-notches * BRUSH_SPEED).exp();
             st.set_scale(tool, k);
         }
         self.queue_draw(); // the cursor shows the new size
+        self.notify_tool_changed();
     }
 
     /// `[` / `]` (hold to keep going): one step smaller / bigger, at least one pixel.
@@ -1014,6 +1088,7 @@ impl InkCanvas {
             st.set_scale(tool, nw / base);
         }
         self.queue_draw();
+        self.notify_tool_changed();
     }
 
     /// F: flood-fill the area under the pointer with the active brush's ink
@@ -1025,8 +1100,8 @@ impl InkCanvas {
                 return;
             }
             let (cx, cy) = st.view.to_canvas(st.pointer.0, st.pointer.1);
-            let v = st.hover_tool().style().pixel;
-            st.doc.flood_fill(cx.floor() as i32, cy.floor() as i32, v)
+            let ink = st.style(st.hover_tool()).ink(); // the brush's opacity applies to fills too
+            st.doc.flood_fill(cx.floor() as i32, cy.floor() as i32, ink)
         };
         self.queue_draw();
         if committed {
@@ -1089,6 +1164,7 @@ impl InkCanvas {
         self.refresh_cursor();
         self.queue_draw();
         self.notify_changed(); // the title shows which tool is active
+        self.notify_tool_changed();
     }
 
     /// B: the brush: the pen, whatever tool was active (eraser and lasso included).
@@ -1104,6 +1180,7 @@ impl InkCanvas {
         self.refresh_cursor();
         self.queue_draw();
         self.notify_changed(); // the title shows which tool is active
+        self.notify_tool_changed();
     }
 
     /// G: switch to the selection (lasso) tool, or back to drawing.
@@ -1118,6 +1195,7 @@ impl InkCanvas {
         self.refresh_cursor();
         self.queue_draw();
         self.notify_changed();
+        self.notify_tool_changed();
     }
 
     /// Ctrl+A (any tool): select the whole canvas.
@@ -1172,5 +1250,6 @@ impl InkCanvas {
         self.refresh_cursor();
         self.queue_draw();
         self.notify_changed();
+        self.notify_tool_changed(); // the largest brush follows the canvas size
     }
 }

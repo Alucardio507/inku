@@ -27,11 +27,12 @@ impl Stroke {
     /// Add one sample (canvas-space position, raw pressure 0..1).
     pub fn add(&mut self, doc: &mut Doc, x: f64, y: f64, pressure: f64) {
         let st = self.style;
+        let ink = st.ink();
         let r = IRect::square(x, y, brush_px(st.width(pressure)));
         match self.last {
-            None => doc.fill_rect(r, st.pixel),
+            None => doc.fill_rect(r, ink),
             Some(prev) if prev == r => return, // would change nothing
-            Some(prev) => doc.extend_hull(prev, r, st.pixel), // `prev` is already on the canvas
+            Some(prev) => doc.extend_hull(prev, r, ink), // `prev` is already on the canvas
         }
         self.last = Some(r);
     }
