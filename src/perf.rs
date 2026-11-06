@@ -86,6 +86,32 @@ fn readout(last: Option<i64>, gaps: &[(i64, i64)], now_us: i64) -> Option<(f64, 
     Some((1e6 / last_gap as f64, worst as f64 / 1000.0))
 }
 
+/// Hands freed memory back to the OS. Dropping a huge drawing frees thousands of 330 KB tile
+/// buffers, but glibc keeps freed blocks in its arenas (one per worker thread too, and the
+/// parallel code allocates from several threads), so the process size would stay at its peak.
+/// `malloc_trim` returns every free page of every arena. No-op where it does not exist.
+pub fn trim_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        // SAFETY: glibc's malloc_trim takes no pointers and is safe to call at any time.
+        unsafe {
+            malloc_trim(0);
+        }
+    }
+}
+
+/// Trim now, and again shortly after: GTK releases the old textures (and the render node that
+/// still shows them) only once it has painted a frame without them.
+pub fn trim_memory_soon() {
+    use std::time::Duration;
+    trim_memory();
+    gtk4::glib::timeout_add_local_once(Duration::from_millis(400), trim_memory);
+    gtk4::glib::timeout_add_local_once(Duration::from_millis(2500), trim_memory);
+}
+
 /// Resident memory of this process, in bytes (Linux).
 pub fn rss_bytes() -> Option<u64> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;

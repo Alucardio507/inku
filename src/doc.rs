@@ -60,44 +60,71 @@ fn fdiv(a: i32, b: i32) -> i32 {
 const PARALLEL_MIN_PIXELS: usize = 1 << 20;
 const PARALLEL_MIN_ITEMS: usize = 8;
 
+/// Number of worker threads. Cached: `available_parallelism` reads cgroup/affinity files on
+/// Linux, far too slow to ask on every frame.
 fn workers() -> usize {
-    std::thread::available_parallelism().map_or(1, |n| n.get()).min(16)
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()).min(32))
 }
 
 /// Run `f` on every item, spread over the CPU cores (scoped threads: no dependency, no
 /// 'static, panics propagate). Items must be independent.
+///
+/// Scheduling is dynamic: every thread pulls the next item when it is free, so one slow tile
+/// (a dense one, a border one) cannot leave the other cores idle the way fixed chunks would.
+/// The calling thread works too, so only `n - 1` threads are spawned.
 fn par_each<T: Send>(items: &mut [T], f: impl Fn(&mut T) + Sync) {
     let n = workers().min(items.len());
     if n <= 1 {
         items.iter_mut().for_each(f);
         return;
     }
-    let per = items.len().div_ceil(n);
-    std::thread::scope(|s| {
-        for chunk in items.chunks_mut(per) {
-            let f = &f;
-            s.spawn(move || chunk.iter_mut().for_each(f));
+    let queue = std::sync::Mutex::new(items.iter_mut());
+    let run = || loop {
+        // The lock is held only to take the next item, never while working on it.
+        let next = queue.lock().expect("work queue poisoned").next();
+        match next {
+            Some(item) => f(item),
+            None => break,
         }
+    };
+    std::thread::scope(|s| {
+        for _ in 1..n {
+            s.spawn(&run);
+        }
+        run();
     });
 }
 
-/// `items.iter().map(f).collect()`, spread over the CPU cores when there are enough items.
+/// `items.iter().map(f).collect()`, spread over the CPU cores when there are enough items
+/// (dynamic scheduling, results in input order).
 fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let n = if items.len() < PARALLEL_MIN_ITEMS { 1 } else { workers().min(items.len()) };
     if n <= 1 {
         return items.iter().map(f).collect();
     }
-    let per = items.len().div_ceil(n);
-    std::thread::scope(|s| {
-        let handles: Vec<_> = items
-            .chunks(per)
-            .map(|chunk| {
-                let f = &f;
-                s.spawn(move || chunk.iter().map(f).collect::<Vec<R>>())
-            })
-            .collect();
-        handles.into_iter().flat_map(|h| h.join().expect("worker thread panicked")).collect()
-    })
+    let queue = std::sync::Mutex::new(items.iter().enumerate());
+    let run = || {
+        let mut out: Vec<(usize, R)> = Vec::new();
+        loop {
+            let next = queue.lock().expect("work queue poisoned").next();
+            match next {
+                Some((i, item)) => out.push((i, f(item))),
+                None => break,
+            }
+        }
+        out
+    };
+    let mut all: Vec<(usize, R)> = std::thread::scope(|s| {
+        let handles: Vec<_> = (1..n).map(|_| s.spawn(&run)).collect();
+        let mut all = run();
+        for h in handles {
+            all.extend(h.join().expect("worker thread panicked"));
+        }
+        all
+    });
+    all.sort_unstable_by_key(|(i, _)| *i);
+    all.into_iter().map(|(_, r)| r).collect()
 }
 
 /// One touched tile at the end of a stroke: what it was, where it was written, what it is now.
@@ -213,6 +240,50 @@ fn as_bytes(p: &[u32]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(p.as_ptr() as *const u8, p.len() * 4) }
 }
 
+/// Exchange a patch with the pixels it covers in one tile buffer (undo <-> redo).
+fn swap_patch(pix: &mut [u32], p: &mut Patch) {
+    let w = (p.r.x1 - p.r.x0) as usize;
+    let h = (p.r.y1 - p.r.y0) as usize;
+    match p.data.as_mut() {
+        Some(data) => {
+            for (i, y) in (p.r.y0..p.r.y1).enumerate() {
+                let a = (y * BUF + p.r.x0) as usize;
+                pix[a..a + w].swap_with_slice(&mut data[i * w..(i + 1) * w]);
+            }
+        }
+        None => {
+            // The patch is blank: keep what is there now, put blank pixels in.
+            let mut now = Vec::with_capacity(w * h);
+            for y in p.r.y0..p.r.y1 {
+                let a = (y * BUF + p.r.x0) as usize;
+                now.extend_from_slice(&pix[a..a + w]);
+                pix[a..a + w].fill(0);
+            }
+            p.data = Some(now);
+        }
+    }
+    if p.data.as_ref().is_some_and(|d| d.iter().all(|&v| v == 0)) {
+        p.data = None; // what we swapped out is blank: store nothing
+    }
+}
+
+/// The bytes GTK gets for a tile texture: the buffer itself, or for a tile on the canvas border
+/// a copy whose outside-the-canvas part repeats the edge pixels. Pure function of the pixels, so
+/// it can run on any thread (`glib::Bytes` is thread safe).
+fn tile_bytes(pix: &[u32], tx: i32, ty: i32, tw: i32, th: i32, cw: i32, ch: i32) -> glib::Bytes {
+    let on_border = tx == 0 || ty == 0 || tx == tw - 1 || ty == th - 1;
+    if on_border {
+        // What lies outside the canvas is blank in the stored buffer, but a sample taken a
+        // hair off (at some zooms and screen scales) would show it as a white line along the
+        // canvas border. In the copy that goes to the GPU, repeat the edge pixels there.
+        let mut copy = pix.to_vec();
+        clamp_outside(&mut copy, tx, ty, tw, th, cw, ch);
+        glib::Bytes::from(as_bytes(&copy))
+    } else {
+        glib::Bytes::from(as_bytes(pix))
+    }
+}
+
 struct Tile {
     /// BUF x BUF premultiplied RGBA pixels (inner TILE x TILE area at offset GUTTER).
     pix: Vec<u32>,
@@ -226,17 +297,23 @@ struct Tile {
     backup: Backup,
     /// Bounding box written during the current stroke, in buffer coordinates.
     touch: IRect,
+    /// Texture bytes already prepared (on a worker thread) for the next `tile_texture` call.
+    /// Dropped whenever the pixels change, so it can never be stale.
+    upload: Option<glib::Bytes>,
 }
 
 impl Tile {
     fn from_pixels(pix: Vec<u32>) -> Self {
         debug_assert_eq!(pix.len(), BUF_PIX);
-        Tile { pix, tex: None, dirty: true, damage: IRect::EMPTY, backup: Backup::None, touch: IRect::EMPTY }
+        Tile { pix, tex: None, dirty: true, damage: IRect::EMPTY, backup: Backup::None, touch: IRect::EMPTY, upload: None }
     }
     fn blank() -> Self {
         Self::from_pixels(vec![0; BUF_PIX])
     }
 }
+
+/// One horizontal run of pixels: (row y, x start, x end exclusive), canvas coordinates.
+type Span = (i32, i32, i32);
 
 /// The state of a tile before the current stroke.
 enum Backup {
@@ -287,6 +364,9 @@ pub struct Doc {
     /// Painting only ever changes selected pixels (when there is a selection).
     sel: Selection,
     run_buf: Vec<(i32, i32)>,
+    /// Scratch for `extend_hull` / selection clipping (reused, so a stroke allocates nothing).
+    span_buf: Vec<Span>,
+    clip_buf: Vec<Span>,
 }
 
 impl Doc {
@@ -307,6 +387,8 @@ impl Doc {
             floor_id: 0,
             sel: Selection::new(w, h),
             run_buf: Vec::new(),
+            span_buf: Vec::new(),
+            clip_buf: Vec::new(),
         }
     }
 
@@ -386,9 +468,9 @@ impl Doc {
             return;
         }
         if self.sel.is_active() {
-            for y in ya..yb {
-                self.fill_span(y, xa, xb, ink); // clipped to the selection
-            }
+            // Clipped to the selection, and written tile by tile like everything else.
+            let spans: Vec<Span> = (ya..yb).map(|y| (y, xa, xb)).collect();
+            self.paint_clipped(&spans, ink);
             return;
         }
         let tx0 = fdiv(xa - GUTTER, TILE).max(0);
@@ -410,10 +492,16 @@ impl Doc {
                 }
                 let local = IRect { x0: lx0, y0: ly0, x1: lx1, y1: ly1 };
                 let idx = (ty * self.tw + tx) as usize;
-                self.tile_for_write(idx, local);
                 area += ((lx1 - lx0) * (ly1 - ly0)) as usize;
                 jobs.push((idx, local));
             }
+        }
+        // Undo copies of existing tiles are made on all cores first (a huge dab over a drawn
+        // canvas would otherwise memcpy thousands of 330 KB tiles one after another)...
+        let idxs: Vec<usize> = jobs.iter().map(|j| j.0).collect();
+        self.prime_backups(&idxs);
+        for &(idx, local) in &jobs {
+            self.tile_for_write(idx, local);
         }
 
         // ...then the pixels. Each tile buffer is independent, so big fills run in parallel.
@@ -453,8 +541,129 @@ impl Doc {
             tile.touch = tile.touch.union(local);
         }
         tile.dirty = true;
+        tile.upload = None;
         tile.damage = tile.damage.union(local);
         tile
+    }
+
+    /// Makes the undo copy of every existing, not yet saved tile in `idxs` at once, on all
+    /// cores (it is a plain memcpy per tile, so it scales with the number of cores until
+    /// memory bandwidth is the limit). Does nothing outside a stroke or for a handful of
+    /// tiles: `tile_for_write` copies those itself.
+    fn prime_backups(&mut self, idxs: &[usize]) {
+        if !self.in_stroke {
+            return;
+        }
+        let todo: Vec<usize> = idxs
+            .iter()
+            .copied()
+            .filter(|&i| self.tiles[i].as_ref().is_some_and(|t| matches!(t.backup, Backup::None)))
+            .collect();
+        if todo.len() < PARALLEL_MIN_ITEMS {
+            return;
+        }
+        let copies: Vec<Vec<u32>> = {
+            let srcs: Vec<&[u32]> = todo
+                .iter()
+                .map(|&i| self.tiles[i].as_ref().expect("checked above").pix.as_slice())
+                .collect();
+            par_map(&srcs, |p| p.to_vec())
+        };
+        for (i, copy) in todo.into_iter().zip(copies) {
+            let tile = self.tiles[i].as_mut().expect("checked above");
+            tile.backup = Backup::Copy(copy);
+            tile.touch = IRect::EMPTY;
+            self.touched.push(i);
+        }
+    }
+
+    /// Paints `ink` on `spans` (sorted by row), but only on selected pixels when there is a
+    /// selection.
+    fn paint_clipped(&mut self, spans: &[Span], ink: Ink) {
+        if !self.sel.is_active() {
+            self.paint_spans(spans, ink);
+            return;
+        }
+        let mut runs = std::mem::take(&mut self.clip_buf);
+        runs.clear();
+        for &(y, a, b) in spans {
+            self.sel.runs(y, a, b, &mut |x0, x1| runs.push((y, x0, x1)));
+        }
+        self.paint_spans(&runs, ink);
+        self.clip_buf = runs;
+    }
+
+    /// Paints `ink` on many spans at once. `spans` must be inside the canvas and sorted by row
+    /// (non-decreasing y), which is what `hull_rows` and the selection runs produce.
+    ///
+    /// The per-pixel result is identical to calling `fill_span_raw` per span, but the
+    /// bookkeeping (create the tile, undo copy, touch/damage rectangles) happens once per
+    /// *tile* instead of once per row per tile. For a huge brush that is the difference
+    /// between ~10^5 and ~10^2 bookkeeping calls for every single input sample.
+    fn paint_spans(&mut self, spans: &[Span], ink: Ink) {
+        if spans.is_empty() {
+            return;
+        }
+        let (y_first, y_last) = (spans[0].0, spans[spans.len() - 1].0);
+        let ty0 = fdiv(y_first - GUTTER, TILE).max(0);
+        let ty1 = fdiv(y_last + GUTTER, TILE).min(self.th - 1);
+        for ty in ty0..=ty1 {
+            let oy = ty * TILE - GUTTER;
+            // The spans whose row lies in this tile row's buffer (gutters included).
+            let lo = spans.partition_point(|s| s.0 < oy);
+            let hi = spans.partition_point(|s| s.0 < oy + BUF);
+            if lo >= hi {
+                continue;
+            }
+            let band = &spans[lo..hi];
+            let (mut xmin, mut xmax) = (i32::MAX, i32::MIN);
+            for &(_, a, b) in band {
+                xmin = xmin.min(a);
+                xmax = xmax.max(b);
+            }
+            let tx0 = fdiv(xmin - GUTTER, TILE).max(0);
+            let tx1 = fdiv(xmax - 1 + GUTTER, TILE).min(self.tw - 1);
+            if tx1 < tx0 {
+                continue;
+            }
+            // 1. Which part of each tile of this tile row is written?
+            let mut local = vec![IRect::EMPTY; (tx1 - tx0 + 1) as usize];
+            for &(y, a, b) in band {
+                let ly = y - oy;
+                for tx in fdiv(a - GUTTER, TILE).max(tx0)..=fdiv(b - 1 + GUTTER, TILE).min(tx1) {
+                    let ox = tx * TILE - GUTTER;
+                    let (lx0, lx1) = (a.max(ox) - ox, b.min(ox + BUF) - ox);
+                    if lx0 < lx1 {
+                        let r = &mut local[(tx - tx0) as usize];
+                        *r = r.union(IRect { x0: lx0, y0: ly, x1: lx1, y1: ly + 1 });
+                    }
+                }
+            }
+            // 2. Bookkeeping, once per tile.
+            let hit: Vec<usize> = (0..local.len()).filter(|&k| local[k].x1 > local[k].x0).collect();
+            let tw = self.tw; // (a copy: the closure must not borrow `self` across the &mut calls below)
+            let idx_of = |k: usize| (ty * tw + tx0 + k as i32) as usize;
+            let idxs: Vec<usize> = hit.iter().map(|&k| idx_of(k)).collect();
+            self.prime_backups(&idxs);
+            for &k in &hit {
+                self.tile_for_write(idx_of(k), local[k]);
+            }
+            // 3. The pixels.
+            for &(y, a, b) in band {
+                let base = ((y - oy) * BUF) as usize;
+                for tx in fdiv(a - GUTTER, TILE).max(tx0)..=fdiv(b - 1 + GUTTER, TILE).min(tx1) {
+                    let ox = tx * TILE - GUTTER;
+                    let (lx0, lx1) = (a.max(ox) - ox, b.min(ox + BUF) - ox);
+                    if lx0 >= lx1 {
+                        continue;
+                    }
+                    let idx = (ty * self.tw + tx) as usize;
+                    if let Some(tile) = self.tiles[idx].as_deref_mut() {
+                        paint_run(&mut tile.pix, &tile.backup, base + lx0 as usize..base + lx1 as usize, ink);
+                    }
+                }
+            }
+        }
     }
 
     /// Fill everything swept between squares `a` and `b`. (Strokes use `extend_hull`; this is
@@ -471,19 +680,33 @@ impl Doc {
     /// every single input sample.
     pub fn extend_hull(&mut self, a: IRect, b: IRect, ink: impl Into<Ink>) {
         let ink: Ink = ink.into();
+        let (cw, ch) = (self.w, self.h);
+        let mut spans = std::mem::take(&mut self.span_buf);
+        spans.clear();
         hull_rows(a, b, |y, x0, x1| {
+            if y < 0 || y >= ch {
+                return;
+            }
+            let mut push = |x0: i32, x1: i32| {
+                let (x0, x1) = (x0.max(0), x1.min(cw));
+                if x0 < x1 {
+                    spans.push((y, x0, x1));
+                }
+            };
             if y >= a.y0 && y < a.y1 {
                 // The sweep contains `a`: skip its span, keep what lies left and right of it.
                 if x0 < a.x0 {
-                    self.fill_span(y, x0, a.x0, ink);
+                    push(x0, a.x0);
                 }
                 if x1 > a.x1 {
-                    self.fill_span(y, a.x1, x1, ink);
+                    push(a.x1, x1);
                 }
             } else {
-                self.fill_span(y, x0, x1, ink);
+                push(x0, x1);
             }
         });
+        self.paint_clipped(&spans, ink);
+        self.span_buf = spans;
     }
 
     /// Paints `ink` on pixels x in [xa, xb) of row `y`, but only the selected ones when there is
@@ -612,7 +835,7 @@ impl Doc {
             }
         }
         // ...and find out, on all cores, what each stroke really changed.
-        let patches: Vec<Patch> = {
+        let mut patches: Vec<Patch> = {
             let diffs: Vec<Diff> = saved
                 .iter()
                 .map(|(idx, backup, r)| Diff {
@@ -627,6 +850,8 @@ impl Doc {
         if patches.is_empty() {
             return false;
         }
+        // Sorted by tile: `swap` can then hand every patch its tile in one walk over the grid.
+        patches.sort_unstable_by_key(|p| p.tile);
         let id = self.next_id;
         self.next_id += 1;
         self.push_entry(id, patches, None);
@@ -678,35 +903,35 @@ impl Doc {
     /// Exchange each patch with the tile pixels it covers, and the entry's selection with the
     /// current one (before <-> after).
     fn swap(&mut self, e: &mut Entry) {
+        let marks: Vec<(usize, IRect)> = e.patches.iter().map(|p| (p.tile, p.r)).collect();
+        {
+            // `end_stroke` sorts patches by tile, so one walk over the grid finds every tile.
+            // The patches are independent, so a big undo (a stroke over thousands of tiles)
+            // swaps them on all cores.
+            let mut work: Vec<(&mut Vec<u32>, &mut Patch)> = Vec::with_capacity(e.patches.len());
+            let mut tiles = self.tiles.iter_mut().enumerate();
+            for p in e.patches.iter_mut() {
+                let slot = tiles.by_ref().find(|(i, _)| *i == p.tile).map(|(_, s)| s);
+                let tile = slot.and_then(|s| s.as_deref_mut()).expect("patched tile exists");
+                work.push((&mut tile.pix, p));
+            }
+            if work.len() >= PARALLEL_MIN_ITEMS {
+                par_each(&mut work, |(pix, p)| swap_patch(pix, p));
+            } else {
+                for (pix, p) in work.iter_mut() {
+                    swap_patch(pix, p);
+                }
+            }
+        }
         let mut bytes = 0;
-        for p in &mut e.patches {
-            let tile = self.tiles[p.tile].as_mut().expect("patched tile exists");
-            let w = (p.r.x1 - p.r.x0) as usize;
-            let h = (p.r.y1 - p.r.y0) as usize;
-            match p.data.as_mut() {
-                Some(data) => {
-                    for (i, y) in (p.r.y0..p.r.y1).enumerate() {
-                        let a = (y * BUF + p.r.x0) as usize;
-                        tile.pix[a..a + w].swap_with_slice(&mut data[i * w..(i + 1) * w]);
-                    }
-                }
-                None => {
-                    // The patch is blank: keep what is there now, put blank pixels in.
-                    let mut now = Vec::with_capacity(w * h);
-                    for y in p.r.y0..p.r.y1 {
-                        let a = (y * BUF + p.r.x0) as usize;
-                        now.extend_from_slice(&tile.pix[a..a + w]);
-                        tile.pix[a..a + w].fill(0);
-                    }
-                    p.data = Some(now);
-                }
-            }
-            if p.data.as_ref().is_some_and(|d| d.iter().all(|&v| v == 0)) {
-                p.data = None; // what we swapped out is blank: store nothing
-            }
+        for p in &e.patches {
             bytes += p.data.as_ref().map_or(0, |d| d.len() * 4);
+        }
+        for (idx, r) in marks {
+            let tile = self.tiles[idx].as_mut().expect("patched tile exists");
             tile.dirty = true;
-            tile.damage = tile.damage.union(p.r);
+            tile.upload = None;
+            tile.damage = tile.damage.union(r);
         }
         if let Some(s) = e.sel.as_mut() {
             self.sel.swap_content(s);
@@ -716,6 +941,40 @@ impl Doc {
     }
 
     // ---- output ------------------------------------------------------------
+
+    /// Prepares, on all cores, the texture bytes of every stale tile in the given tile rectangle
+    /// (inclusive). Call it with the visible tiles right before asking for their textures: the
+    /// per-tile memcpy (330 KB each, more on a border tile) then happens in parallel instead of
+    /// one after another on the UI thread, which is what a huge brush dirties thousands of
+    /// tiles per frame for. Only a few stale tiles: nothing to gain, `tile_texture` does it.
+    pub fn prepare_textures(&mut self, tx0: i32, ty0: i32, tx1: i32, ty1: i32) {
+        let (tw, th, cw, ch) = (self.tw, self.th, self.w, self.h);
+        let (tx0, ty0, tx1, ty1) = (tx0.max(0), ty0.max(0), tx1.min(tw - 1), ty1.min(th - 1));
+        let mut idxs: Vec<usize> = Vec::new();
+        for ty in ty0..=ty1 {
+            for tx in tx0..=tx1 {
+                let i = (ty * tw + tx) as usize;
+                if let Some(t) = self.tiles[i].as_ref() {
+                    if (t.dirty || t.tex.is_none()) && t.upload.is_none() {
+                        idxs.push(i);
+                    }
+                }
+            }
+        }
+        if idxs.len() < PARALLEL_MIN_ITEMS {
+            return;
+        }
+        let made: Vec<glib::Bytes> = {
+            let srcs: Vec<(&[u32], i32, i32)> = idxs
+                .iter()
+                .map(|&i| (self.tiles[i].as_ref().expect("checked above").pix.as_slice(), i as i32 % tw, i as i32 / tw))
+                .collect();
+            par_map(&srcs, |&(pix, tx, ty)| tile_bytes(pix, tx, ty, tw, th, cw, ch))
+        };
+        for (i, b) in idxs.into_iter().zip(made) {
+            self.tiles[i].as_mut().expect("checked above").upload = Some(b);
+        }
+    }
 
     /// GPU texture for a tile (BUF x BUF, gutter included), rebuilt only if it changed.
     /// `None` for blank tiles.
@@ -727,15 +986,9 @@ impl Doc {
         let on_border = tx == 0 || ty == 0 || tx == tw - 1 || ty == th - 1;
         let tile = self.tiles[(ty * self.tw + tx) as usize].as_mut()?;
         if tile.dirty || tile.tex.is_none() {
-            // What lies outside the canvas is blank in the stored buffer, but a sample taken a
-            // hair off (at some zooms and screen scales) would show it as a white line along the
-            // canvas border. In the copy that goes to the GPU, repeat the edge pixels there.
-            let bytes = if on_border {
-                let mut copy = tile.pix.clone();
-                clamp_outside(&mut copy, tx, ty, tw, th, cw, ch);
-                glib::Bytes::from(as_bytes(&copy))
-            } else {
-                glib::Bytes::from(as_bytes(&tile.pix))
+            let bytes = match tile.upload.take() {
+                Some(b) => b, // prepared in parallel by `prepare_textures`
+                None => tile_bytes(&tile.pix, tx, ty, tw, th, cw, ch),
             };
             // (gtk4-rs 0.11's builder setters take `self` and return it: chain them.)
             let mut b = gdk::MemoryTextureBuilder::new()
@@ -761,7 +1014,9 @@ impl Doc {
     /// The drawing composited over white paper: tightly packed RGB8, w*h*3 bytes.
     pub fn flatten_rgb(&self) -> Vec<u8> {
         let (w, h) = (self.w as usize, self.h as usize);
-        let mut out = vec![255u8; w * h * 3];
+        // Zeroed lazily by the OS; every band paints itself white on its own core below (a
+        // `vec![255; n]` would memset all of it, up to ~800 MB, on one thread first).
+        let mut out = vec![0u8; w * h * 3];
         let (tw, th) = (self.tw, self.th);
         let (cw, ch) = (self.w, self.h);
         // Plain pixel slices (tiles themselves hold GPU objects and can't cross threads).
@@ -771,13 +1026,18 @@ impl Doc {
             out.chunks_mut(TILE as usize * w * 3).enumerate().map(|(i, c)| (i as i32, c)).collect();
         debug_assert_eq!(bands.len() as i32, th);
         par_each(&mut bands, |(ty, band)| {
+            band.fill(255);
             let y0 = *ty * TILE;
             for tx in 0..tw {
                 let Some(p) = pix[(*ty * tw + tx) as usize] else { continue };
                 let x0 = tx * TILE;
                 for ly in 0..TILE.min(ch - y0) {
                     for lx in 0..TILE.min(cw - x0) {
-                        let px = p[((ly + GUTTER) * BUF + lx + GUTTER) as usize].to_ne_bytes();
+                        let v = p[((ly + GUTTER) * BUF + lx + GUTTER) as usize];
+                        if v == 0 {
+                            continue; // blank paper: already white
+                        }
+                        let px = v.to_ne_bytes();
                         let inv = 255 - px[3]; // premultiplied over white: c + (1 - a)
                         let o = (ly as usize * w + (x0 + lx) as usize) * 3;
                         band[o] = px[0].saturating_add(inv);
@@ -791,31 +1051,30 @@ impl Doc {
     }
 }
 
-/// Build tile data from decoded RGBA8 pixels (runs on a worker thread, and spreads the
-/// tiles over all cores). Opaque pure white becomes "blank" (it is the paper), which keeps
-/// tiles sparse and makes save -> open an exact visual round trip.
+/// Build tile data from decoded RGBA8 pixels. See `data_from_pixels`.
 pub fn data_from_rgba(w: i32, h: i32, rgba: &[u8]) -> DocData {
-    assert_eq!(rgba.len(), w as usize * h as usize * 4);
+    data_from_pixels(w, h, 4, rgba)
+}
+
+/// Build tile data straight from decoded pixels with `ch` interleaved 8-bit channels per pixel
+/// (1 = grey, 2 = grey + alpha, 3 = RGB, 4 = RGBA), so a decoder's output never has to be
+/// expanded to RGBA first (that would be a serial pass over, and a copy of, the whole image).
+/// Runs on a worker thread and spreads the tiles over all cores. Opaque pure white becomes
+/// "blank" (it is the paper), which keeps tiles sparse and makes save -> open an exact visual
+/// round trip.
+pub fn data_from_pixels(w: i32, h: i32, ch: usize, px: &[u8]) -> DocData {
+    assert!((1..=4).contains(&ch), "unsupported channel count");
+    assert_eq!(px.len(), w as usize * h as usize * ch);
     let (tw, th) = ((w + TILE - 1) / TILE, (h + TILE - 1) / TILE);
-    let n = (tw * th) as usize;
-    let mut tiles: Vec<Option<Vec<u32>>> = (0..n).map(|_| None).collect();
-    let threads = std::thread::available_parallelism().map_or(1, |t| t.get()).clamp(1, 16);
-    let per = ((n + threads - 1) / threads).max(1);
-    std::thread::scope(|s| {
-        for (ci, chunk) in tiles.chunks_mut(per).enumerate() {
-            s.spawn(move || {
-                for (j, slot) in chunk.iter_mut().enumerate() {
-                    let i = (ci * per + j) as i32;
-                    *slot = build_tile(i % tw, i / tw, w, h, rgba);
-                }
-            });
-        }
-    });
-    DocData { w, h, tiles }
+    let n = (tw * th) as i32;
+    let mut slots: Vec<(i32, Option<Vec<u32>>)> = (0..n).map(|i| (i, None)).collect();
+    // Dynamic scheduling: all-paper tiles finish instantly, dense ones take a while.
+    par_each(&mut slots, |(i, slot)| *slot = build_tile(*i % tw, *i / tw, w, h, ch, px));
+    DocData { w, h, tiles: slots.into_iter().map(|(_, t)| t).collect() }
 }
 
 /// One tile buffer (inner area + gutter copied from the neighbours), None if it is all paper.
-fn build_tile(tx: i32, ty: i32, w: i32, h: i32, rgba: &[u8]) -> Option<Vec<u32>> {
+fn build_tile(tx: i32, ty: i32, w: i32, h: i32, ch: usize, px: &[u8]) -> Option<Vec<u32>> {
     let (ox, oy) = (tx * TILE - GUTTER, ty * TILE - GUTTER);
     let (bx0, bx1) = ((-ox).max(0), (w - ox).min(BUF));
     if bx0 >= bx1 {
@@ -830,8 +1089,13 @@ fn build_tile(tx: i32, ty: i32, w: i32, h: i32, rgba: &[u8]) -> Option<Vec<u32>>
         }
         let row = gy as usize * w as usize;
         for bx in bx0..bx1 {
-            let i = (row + (ox + bx) as usize) * 4;
-            let (r, g, b, a) = (rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]);
+            let i = (row + (ox + bx) as usize) * ch;
+            let (r, g, b, a) = match ch {
+                1 => (px[i], px[i], px[i], 255),
+                2 => (px[i], px[i], px[i], px[i + 1]),
+                3 => (px[i], px[i + 1], px[i + 2], 255),
+                _ => (px[i], px[i + 1], px[i + 2], px[i + 3]),
+            };
             let v = match a {
                 0 => 0,
                 255 if r == 255 && g == 255 && b == 255 => 0,
@@ -987,6 +1251,59 @@ mod tests {
         // and undoing it all restores blank paper
         assert!(a.undo());
         assert!(a.flatten_rgb().iter().all(|&v| v == 255));
+    }
+
+    #[test]
+    fn parallel_helpers_keep_order_and_visit_everything() {
+        let v: Vec<u32> = (0..1000).collect();
+        assert_eq!(par_map(&v, |x| x * 2), v.iter().map(|x| x * 2).collect::<Vec<_>>());
+        let mut w = v.clone();
+        par_each(&mut w, |x| *x += 1);
+        assert!(w.iter().zip(&v).all(|(a, b)| *a == b + 1));
+    }
+
+    #[test]
+    fn rgb_and_rgba_inputs_build_identical_tiles() {
+        let (w, h) = (300usize, 260usize);
+        let rgb: Vec<u8> = (0..w * h * 3).map(|i| (i * 7 % 251) as u8).collect();
+        let rgba: Vec<u8> = rgb.chunks_exact(3).flat_map(|c| [c[0], c[1], c[2], 255]).collect();
+        let a = data_from_pixels(w as i32, h as i32, 3, &rgb);
+        let b = data_from_rgba(w as i32, h as i32, &rgba);
+        assert_eq!(a.tiles, b.tiles);
+    }
+
+    #[test]
+    fn spans_through_a_selection_match_row_by_row_fill_and_undo_in_parallel() {
+        // Many tiles, selection active, an existing picture underneath (so undo copies exist).
+        let mut a = Doc::new(1500, 1500);
+        a.begin_stroke();
+        a.fill_rect(IRect { x0: 0, y0: 0, x1: 1500, y1: 1500 }, 0x0303_0303u32);
+        assert!(a.end_stroke());
+        let mut b = Doc::new(1500, 1500);
+        b.begin_stroke();
+        b.fill_rect(IRect { x0: 0, y0: 0, x1: 1500, y1: 1500 }, 0x0303_0303u32);
+        assert!(b.end_stroke());
+        let lasso = [(100.0, 100.0), (1400.0, 150.0), (1300.0, 1350.0), (200.0, 1400.0)];
+        assert!(a.add_lasso(&lasso) && b.add_lasso(&lasso));
+        let (r0, r1) = (IRect { x0: 50, y0: 60, x1: 700, y1: 900 }, IRect { x0: 400, y0: 500, x1: 1450, y1: 1450 });
+        a.begin_stroke();
+        a.fill_rect(r0, INK);
+        a.extend_hull(r0, r1, INK);
+        assert!(a.end_stroke());
+        b.begin_stroke();
+        for y in r0.y0..r0.y1 {
+            b.fill_span(y, r0.x0, r0.x1, INK);
+        }
+        b.fill_hull(r0, r1, INK);
+        assert!(b.end_stroke());
+        for (ta, tb) in a.tiles.iter().zip(&b.tiles) {
+            assert_eq!(ta.as_ref().map(|t| &t.pix), tb.as_ref().map(|t| &t.pix));
+        }
+        let painted = a.flatten_rgb();
+        assert!(a.undo() && b.undo());
+        assert_eq!(a.flatten_rgb(), b.flatten_rgb());
+        assert!(a.redo());
+        assert_eq!(a.flatten_rgb(), painted);
     }
 
     #[test]

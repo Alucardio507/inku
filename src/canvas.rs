@@ -482,6 +482,10 @@ impl State {
         let ty0 = ((ay.min(by) / t).floor() as i32).max(0);
         let ty1 = ((ay.max(by) / t).floor() as i32).min(th - 1);
 
+        // Build the texture bytes of every stale visible tile on all cores before the loop asks for
+        // them (a huge brush dirties thousands of tiles per frame).
+        self.doc.prepare_textures(tx0, ty0, tx1, ty1);
+
         let filter = if v.zoom >= 1.0 || !self.trilinear { gsk::ScalingFilter::Nearest } else { gsk::ScalingFilter::Trilinear };
         let mirrored = v.flip_x || v.flip_y;
         let (fx, fy) = (v.sx().signum() as f32, v.sy().signum() as f32);
@@ -1265,6 +1269,7 @@ impl InkCanvas {
     pub fn mark_saved(&self, state_id: u64) {
         self.imp().state.borrow_mut().saved_id = state_id;
         self.notify_changed();
+        crate::perf::trim_memory_soon(); // the flattened copy used for saving is gone now
     }
 
     /// Replace the whole document (open). History starts fresh; the view is re-centred.
@@ -1376,6 +1381,7 @@ impl InkCanvas {
     fn replace_doc(&self, doc: Doc) {
         {
             let mut st = self.imp().state.borrow_mut();
+            // The old drawing (every tile, texture and undo patch) is freed right here.
             st.doc = doc;
             st.lasso.clear();
             st.sel_cache = None;
@@ -1390,5 +1396,6 @@ impl InkCanvas {
         self.queue_draw();
         self.notify_changed();
         self.notify_tool_changed(); // the largest brush follows the canvas size
+        crate::perf::trim_memory_soon(); // give the old drawing's memory back to the OS
     }
 }

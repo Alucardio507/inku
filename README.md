@@ -156,6 +156,25 @@ The vocabulary is `assets/words.txt` (one word per line), compiled into the bina
 - Big work uses every core (plain `std::thread::scope`, no dependency): big rectangle fills,
   diffing the touched tiles when a stroke ends, flattening for save, building tiles on open.
 
+## Performance pass (large canvases, huge brushes)
+Found by reading the hot paths; none of it is measured yet, so check `perf.rs`'s title-bar readout
+(`draw`, `worst`) on a 16384x16384 canvas before and after.
+- **Texture bytes in parallel.** `Doc::prepare_textures` copies every stale visible tile's pixels
+  into a `glib::Bytes` on all cores; the UI thread only builds the textures. A huge brush used to
+  do thousands of 330 KB memcpys serially inside `snapshot`.
+- **Undo copies in parallel.** The first touch of a tile in a stroke copies it for undo;
+  `prime_backups` does those copies on all cores before a big dab writes anything. Undo/redo
+  (`swap`) also swaps patches on all cores.
+- **Bookkeeping once per tile, not per row.** `extend_hull` and fills inside a selection collect
+  their spans and `paint_spans` writes them tile by tile (one create/undo/damage update per tile
+  instead of one per row per tile).
+- **Dynamic scheduling.** `par_each`/`par_map` hand out items one at a time (no idle cores behind
+  one slow tile), the caller works too, and the core count is cached.
+- **Save/open.** libjxl runs on all cores (`ThreadsRunner`, it was single-threaded), big canvases use a
+  lower encoder effort (`io::speed_for`), the decoder output goes straight into tiles (no RGBA
+  expansion), verification is a memcmp, the read-back check streams in 4 MiB pieces, and
+  flattening no longer memsets the whole image on one thread.
+
 ## Platform
 GTK >= 4.16 (bindings: gtk4-rs 0.11). Textures are rebuilt with GTK's update-region hint, and the
 build targets the local CPU (`.cargo/config.toml`; remove it for a portable binary).
