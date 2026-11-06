@@ -152,8 +152,10 @@ longer down, ends the gesture instead of continuing it.
 
 ## Cursor
 The system cursor is hidden. The brush cursor is the exact pixel footprint of the next
-stamp (outlined just outside it), colour-inverted against whatever is behind it, with a
-centre pixel. Hovering shows the tool's default size; touching with a pen follows pressure.
+stamp, outlined by a white line with a black line just outside it, plus the pixel under the
+pointer. On any colour at least one of the two lines stands out; an inverting cursor would vanish on
+50% grey, where the inverse of a colour is itself. The lines are whole device pixels, so they stay crisp
+at any screen scale. Hovering shows the tool's default size; touching with a pen follows pressure.
 
 ## Input
 Pen and mouse share one path (`EventControllerLegacy`). GTK compresses motion to one event per
@@ -176,6 +178,6 @@ smoothing or pressure filtering anywhere.
              selection changes on the same history (an entry holds the selection to swap in).
 - view.rs    Zoom/pan/mirror camera, offsets snapped to whole pixels, shared tile edges.
 - canvas.rs  The widget: GSK/GPU rendering (nearest when magnified, mipmapped when zoomed out),
-             inverted-colour cursor, all pointer input.
+             white-and-black outline cursor, all pointer input.
 - io.rs      JPEG XL encode/decode, verification, atomic write.
 - main.rs    Window, shortcuts, file dialogs, unsaved-changes prompts.

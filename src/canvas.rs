@@ -664,81 +664,51 @@ impl State {
         }
     }
 
-    /// The cursor is the exact footprint of the next stamp, outlined just outside
-    /// it, plus the centre pixel, colour-inverted against whatever is behind it
-    /// (a Difference blend against white, over just the cursor's small region).
-    fn draw_cursor(&mut self, snap: &gtk::Snapshot, cur: (f64, f64, i32), widget: (i32, i32)) {
+    /// The cursor is the exact footprint of the next stamp, outlined just outside it, plus the
+    /// pixel under the pointer. Every line is a white line with a black line just outside it:
+    /// on any colour at least one of the two stands out. (An inverting "difference" cursor
+    /// disappears on mid-grey: the inverse of 50% grey is 50% grey.) Lines are one device
+    /// pixel wide or a little more, on whole device pixels, so they stay crisp at any screen scale.
+    fn draw_cursor(&self, snap: &gtk::Snapshot, cur: (f64, f64, i32)) {
         let v = self.view;
         let (x, y, size) = cur;
         let (cx, cy) = v.to_canvas(x, y);
         let s = size as f64;
         let (rx, ry) = ((cx - s * 0.5).round(), (cy - s * 0.5).round());
-        let (x0, y0, x1, y1) = v.screen_rect(rx, ry, rx + s, ry + s);
-
+        let footprint = v.screen_rect(rx, ry, rx + s, ry + s);
         let (px, py) = (cx.floor(), cy.floor());
-        let (c0x, c0y, c1x, c1y) = v.screen_rect(px, py, px + 1.0, py + 1.0);
-        // Centre pixel, at least 2 screen px so it stays visible when zoomed out.
-        let centre = if c1x - c0x >= 2.0 && c1y - c0y >= 2.0 {
-            (c0x, c0y, c1x, c1y)
-        } else {
-            let (a, b) = (x.round(), y.round());
-            (a - 1.0, b - 1.0, a + 1.0, b + 1.0)
-        };
+        let pixel = v.screen_rect(px, py, px + 1.0, py + 1.0);
 
-        let pad = 3.0;
-        let region = (
-            (x0.min(centre.0) - pad).max(0.0) as f32,
-            (y0.min(centre.1) - pad).max(0.0) as f32,
-            (x1.max(centre.2) + pad).min(widget.0 as f64) as f32,
-            (y1.max(centre.3) + pad).min(widget.1 as f64) as f32,
-        );
-        if region.2 <= region.0 || region.3 <= region.1 {
-            return;
-        }
-
-        // The cursor is a thin ring plus the centre pixel, drawn in "difference" with what is
-        // behind it so it shows on any colour. Only those few pixels need the blend.
-        let h = y1 - y0;
-        let (bw, bh) = (widget.0 as f64, widget.1 as f64);
-        let shapes: Vec<(f32, f32, f32, f32)> = [
-            (x0 - 1.0, y0 - 1.0, x1 + 1.0, y0),     // ring: top
-            (x0 - 1.0, y1, x1 + 1.0, y1 + 1.0),     //       bottom
-            (x0 - 1.0, y0, x0, y0 + h),             //       left
-            (x1, y0, x1 + 1.0, y0 + h),             //       right
-            (centre.0, centre.1, centre.2, centre.3),
-        ]
-        .into_iter()
-        .map(|(a, b, c, d)| (a.max(0.0), b.max(0.0), c.min(bw), d.min(bh)))
-        .filter(|(a, b, c, d)| c > a && d > b)
-        .map(|(a, b, c, d)| (a as f32, b as f32, c as f32, d as f32))
-        .collect();
-
-        // A small cursor: one blend around everything. A huge one (the ring spans the
-        // screen): blend each thin shape alone instead of re-drawing the whole picture
-        // underneath it, which is what made huge brushes sluggish.
-        let area = (region.2 - region.0) * (region.3 - region.1);
-        if area <= 90_000.0 {
-            self.blend_cursor(snap, region, &shapes);
-        } else {
-            for s in &shapes {
-                self.blend_cursor(snap, *s, std::slice::from_ref(s));
-            }
-        }
-    }
-
-    /// White `shapes` over the picture in difference mode, limited to `clip` (x0, y0, x1, y1).
-    fn blend_cursor(&mut self, snap: &gtk::Snapshot, clip: (f32, f32, f32, f32), shapes: &[(f32, f32, f32, f32)]) {
+        let t = (v.dpi.round().max(1.0) / v.dpi) as f32; // one line: whole device pixels, about one logical pixel
         let white = gdk::RGBA::new(1.0, 1.0, 1.0, 1.0);
-        let rect = |r: (f32, f32, f32, f32)| graphene::Rect::new(r.0, r.1, r.2 - r.0, r.3 - r.1);
-        snap.push_clip(&rect(clip));
-        snap.push_blend(gsk::BlendMode::Difference);
-        self.draw_scene(snap, clip); // bottom: what is behind the cursor
-        snap.pop();
-        for s in shapes {
-            snap.append_color(&white, &rect(*s)); // top: white shapes, transparent elsewhere
+        let black = gdk::RGBA::new(0.0, 0.0, 0.0, 0.9);
+        // A frame `t` thick whose inner edge lies `gap` outside rectangle `r`.
+        let frame = |r: (f64, f64, f64, f64), gap: f32, c: &gdk::RGBA| {
+            let (x0, y0) = (r.0 as f32 - gap - t, r.1 as f32 - gap - t);
+            let (w, h) = ((r.2 - r.0) as f32 + 2.0 * (gap + t), (r.3 - r.1) as f32 + 2.0 * (gap + t));
+            for rect in [
+                graphene::Rect::new(x0, y0, w, t),             // top
+                graphene::Rect::new(x0, y0 + h - t, w, t),     // bottom
+                graphene::Rect::new(x0, y0 + t, t, h - 2.0 * t), // left
+                graphene::Rect::new(x0 + w - t, y0 + t, t, h - 2.0 * t), // right
+            ] {
+                snap.append_color(c, &rect);
+            }
+        };
+        let outline = |r: (f64, f64, f64, f64)| {
+            frame(r, t, &black); // outer
+            frame(r, 0.0, &white); // inner, touching the footprint
+        };
+        outline(footprint);
+        if (pixel.2 - pixel.0) as f32 >= 3.0 * t && (pixel.3 - pixel.1) as f32 >= 3.0 * t {
+            outline(pixel); // zoomed in: the pixel the stroke would start on
+        } else {
+            // Zoomed out: that pixel is smaller than its own outline, so show a dot instead.
+            let (a, b) = (x.round() as f32, y.round() as f32);
+            let d = 2.0 * t;
+            snap.append_color(&black, &graphene::Rect::new(a - d, b - d, 2.0 * d, 2.0 * d));
+            snap.append_color(&white, &graphene::Rect::new(a - t, b - t, 2.0 * t, 2.0 * t));
         }
-        snap.pop(); // blend
-        snap.pop(); // clip
     }
 }
 
@@ -839,7 +809,7 @@ mod imp {
                 let label = obj.create_pango_layout(Some("Lasso"));
                 st.draw_lasso_overlay(snapshot, &label);
             } else if let Some(c) = cursor {
-                st.draw_cursor(snapshot, c, (w, h));
+                st.draw_cursor(snapshot, c);
             }
         }
     }
