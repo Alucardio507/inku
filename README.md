@@ -93,6 +93,19 @@ anyway, so painting a pixel twice in one stroke gives the same result as paintin
 eraser fades ink towards blank paper instead of removing it. At 100% nothing changes: the brush is
 the plain fill it always was, with no extra cost. Saving flattens onto white paper as before.
 
+## Performance readout
+The title bar also shows how the app is running, e.g. `240/240 fps · worst 4.3 ms · draw 0.4 ms · 412 MB`.
+Nothing is averaged, so a hitch shows up when it happens:
+- **fps**: the rate of the last painted frame alone, next to the refresh rate of the screen the window
+  is on. A resting window paints nothing, so it says `idle`.
+- **worst**: the longest single frame of the last second (a peak hold, not a mean).
+- **draw**: CPU time the canvas spent building its last frame (scene + changed tiles). A big share
+  of a frame's time (4 ms at 240 Hz) means the canvas is the bottleneck.
+- **MB**: memory in use by the process.
+`INK_PERF=0` hides it (a setting can replace that later). Nothing is timed with a fixed frame rate: the
+dock's animation and the colour wheel follow the real frame clock, so they are as smooth on 60 Hz as on
+240 Hz.
+
 ## Selection
 - G: lasso tool (G again, or E, goes back to drawing). Drag with the mouse or pen; on release,
   everything inside the lasso is selected, and each lasso adds to the selection.
@@ -169,7 +182,8 @@ smoothing or pressure filtering anywhere.
 - tool.rs    Tool enum, per-tool `Settings` (size, opacity), `Style` (size curve, ink written), `Ink`
              (pixel + strength, and the blend).
 - color.rs   Colour wheel: HSV maths + wheel geometry (tested), the pixel-rendered ring and triangle,
-             the picker panel and the popover that opens from the dock or at the cursor.
+             the picker panel and the in-window overlay panel that opens from the dock or at the cursor.
+- perf.rs    Frame statistics and memory for the title bar (frame-clock based, tested).
 - dock.rs    The auto-hiding tool dock. Pure view: it reads `InkCanvas::tool_panel()` and calls
              `set_brush_size` / `set_opacity` / `toggle_tool`; it keeps no settings of its own.
              A new tool option = a field in `Settings` + `ToolPanel`, a row in `build_panel`, a line in `sync`.

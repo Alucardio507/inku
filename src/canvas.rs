@@ -789,6 +789,7 @@ mod imp {
 
     impl WidgetImpl for InkCanvas {
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            let _timer = crate::perf::DrawTimer::start(); // for the title bar's "draw" time
             let obj = self.obj();
             let (w, h) = (obj.width(), obj.height());
             if w <= 0 || h <= 0 {
@@ -1042,18 +1043,24 @@ impl InkCanvas {
 
     /// Choose the pen's colour (wheel). Choosing a colour means painting with it: the pen returns.
     pub fn set_color(&self, rgb: (u8, u8, u8)) {
+        let tool_switched;
         {
             let mut st = self.imp().state.borrow_mut();
             if st.mode != Mode::Idle || (st.color == rgb && st.tool == Tool::Pen && !st.selecting) {
                 return;
             }
+            tool_switched = st.tool != Tool::Pen || st.selecting;
             st.color = rgb;
             st.tool = Tool::Pen;
             st.selecting = false;
         }
-        self.refresh_cursor();
-        self.queue_draw();
-        self.notify_changed();
+        // Dragging the wheel calls this over and over: only a change of tool needs the cursor and
+        // the title (which shows the tool) touched; a new colour alone changes nothing on the canvas.
+        if tool_switched {
+            self.refresh_cursor();
+            self.queue_draw();
+            self.notify_changed();
+        }
         self.notify_tool_changed();
     }
 

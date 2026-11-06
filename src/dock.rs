@@ -69,6 +69,23 @@ const RATE_IN: f64 = 16.0;
 const RATE_OUT: f64 = 10.0;
 
 const CSS: &str = "
+.ink-wheel {
+    background-color: alpha(#1c1c1f, 0.96);
+    border: 1px solid alpha(white, 0.12);
+    border-radius: 16px;
+    color: #ececef;
+}
+.ink-wheel button {
+    background: alpha(white, 0.10);
+    color: inherit;
+    border: none;
+    border-radius: 10px;
+    box-shadow: none;
+    min-height: 32px;
+}
+.ink-wheel button:hover {
+    background: alpha(white, 0.18);
+}
 .ink-dock {
     background-color: alpha(#1c1c1f, 0.88);
     border: 1px solid alpha(white, 0.10);
@@ -196,7 +213,7 @@ struct Inner {
     color_redraw: Box<dyn Fn()>,
     opacity: gtk::Scale,
     opacity_label: gtk::Label,
-    colors: ColorPopover,
+    colors: Rc<ColorPopover>,
     /// Shared with the overlay's layout callback.
     edge: Rc<Cell<Edge>>,
     /// How far out the dock is now (0..=1), and where it is heading.
@@ -287,7 +304,7 @@ impl Dock {
             color_redraw: w.color_redraw,
             opacity: w.opacity,
             opacity_label: w.opacity_label,
-            colors: ColorPopover::new(canvas),
+            colors: ColorPopover::new(canvas, &overlay),
             edge,
             anim,
             target: Cell::new(0.0),
@@ -334,7 +351,7 @@ impl Dock {
         self.root.queue_allocate();
     }
 
-    /// Before the window goes: a popover must be detached from what it hangs on.
+    /// Before the window goes: the wheel panel comes out of the overlay.
     pub fn teardown(&self) {
         self.inner.colors.teardown();
     }

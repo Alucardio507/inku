@@ -31,6 +31,7 @@ mod dock;
 mod doc;
 mod io;
 mod names;
+mod perf;
 mod raster;
 mod select;
 mod stroke;
@@ -76,6 +77,10 @@ struct App {
     spent_secs: Cell<u64>,
     /// When the user last did anything in the window (the clock only runs while they do).
     last_activity: Cell<Instant>,
+    /// The performance readout shown in the title (empty when it is switched off).
+    perf_text: RefCell<String>,
+    /// The title as last set: it is only set again when it really changes.
+    last_title: RefCell<String>,
 }
 
 impl App {
@@ -84,7 +89,13 @@ impl App {
         let dirty = if self.canvas.is_dirty() { " •" } else { "" };
         let tool = self.canvas.tool_label().map_or(String::new(), |t| format!(" [{t}]"));
         let spent = format_spent(self.spent_secs.get());
-        self.window.set_title(Some(&format!("{name}{dirty}{tool} — {spent} — ink")));
+        let perf = self.perf_text.borrow();
+        let perf = if perf.is_empty() { String::new() } else { format!(" — {perf}") };
+        let title = format!("{name}{dirty}{tool} — {spent}{perf} — ink");
+        if *self.last_title.borrow() != title {
+            self.window.set_title(Some(&title));
+            *self.last_title.borrow_mut() = title;
+        }
     }
 
     fn remember_dir(&self, file: &gio::File) {
@@ -389,6 +400,14 @@ fn toggle_fullscreen(window: &gtk::ApplicationWindow) {
     }
 }
 
+/// Refresh rate of the screen the window is on, in Hz, if the system says.
+fn refresh_hz(window: &gtk::ApplicationWindow) -> Option<f64> {
+    let surface = window.surface()?;
+    let monitor = surface.display().monitor_at_surface(&surface)?;
+    let mhz = monitor.refresh_rate();
+    (mhz > 0).then(|| mhz as f64 / 1000.0)
+}
+
 fn build_ui(gtk_app: &gtk::Application) {
     let canvas = InkCanvas::new();
     let dock = Dock::new(&canvas); // the canvas, with the tool dock over its edge
@@ -410,7 +429,19 @@ fn build_ui(gtk_app: &gtk::Application) {
         dock,
         spent_secs: Cell::new(0),
         last_activity: Cell::new(Instant::now()),
+        perf_text: RefCell::new(String::new()),
+        last_title: RefCell::new(String::new()),
     });
+
+    // ---- frame statistics (title bar) ----
+    if perf::enabled() {
+        // Count every frame GTK paints, on the frame clock's own time.
+        window.connect_realize(|w| {
+            if let Some(clock) = w.frame_clock() {
+                clock.connect_after_paint(|c| perf::frame(c.frame_time()));
+            }
+        });
+    }
 
     // ---- time spent on the drawing (shown in the title) ----
     {
@@ -439,10 +470,21 @@ fn build_ui(gtk_app: &gtk::Application) {
             let Some(app) = weak.upgrade() else { return glib::ControlFlow::Break };
             if app.window.is_active() && app.last_activity.get().elapsed() < IDLE_AFTER {
                 app.spent_secs.set(app.spent_secs.get() + 1);
-                app.update_title();
             }
+            app.update_title(); // only sets the title if something in it changed
             glib::ControlFlow::Continue
         });
+
+        // The performance readout is refreshed ten times a second (raw per-frame numbers, see perf.rs).
+        if perf::enabled() {
+            let weak = Rc::downgrade(&app);
+            glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
+                let Some(app) = weak.upgrade() else { return glib::ControlFlow::Break };
+                *app.perf_text.borrow_mut() = perf::summary(glib::monotonic_time(), refresh_hz(&app.window));
+                app.update_title();
+                glib::ControlFlow::Continue
+            });
+        }
     }
 
     {
@@ -560,7 +602,7 @@ fn build_ui(gtk_app: &gtk::Application) {
 
     // ---- closing ----
     {
-        // A popover has to be detached from its parent before the window goes (else GTK complains).
+        // The colour wheel panel is taken out of the overlay before the window goes.
         let app = app.clone();
         window.connect_close_request(move |_| {
             app.dock.teardown();
