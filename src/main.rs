@@ -45,6 +45,22 @@ use gtk::{gdk, gio, glib, prelude::*};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+/// No input for this long and the clock stops: thinking counts, walking away does not.
+const IDLE_AFTER: Duration = Duration::from_secs(60);
+
+/// "37s", "4m 12s", "1h 02m 05s": time spent, always down to the second.
+fn format_spent(secs: u64) -> String {
+    let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
+    if h > 0 {
+        format!("{h}h {m:02}m {s:02}s")
+    } else if m > 0 {
+        format!("{m}m {s:02}s")
+    } else {
+        format!("{s}s")
+    }
+}
 
 struct App {
     window: gtk::ApplicationWindow,
@@ -56,6 +72,10 @@ struct App {
     name: RefCell<DrawingName>,
     /// The tool dock; kept here so it lives as long as the window.
     dock: Dock,
+    /// Seconds spent on the drawing now on the canvas (not saved: starts again with each file).
+    spent_secs: Cell<u64>,
+    /// When the user last did anything in the window (the clock only runs while they do).
+    last_activity: Cell<Instant>,
 }
 
 impl App {
@@ -63,7 +83,8 @@ impl App {
         let name = self.name.borrow().title().to_string();
         let dirty = if self.canvas.is_dirty() { " •" } else { "" };
         let tool = self.canvas.tool_label().map_or(String::new(), |t| format!(" [{t}]"));
-        self.window.set_title(Some(&format!("{name}{dirty}{tool} — ink")));
+        let spent = format_spent(self.spent_secs.get());
+        self.window.set_title(Some(&format!("{name}{dirty}{tool} — {spent} — ink")));
     }
 
     fn remember_dir(&self, file: &gio::File) {
@@ -209,6 +230,7 @@ async fn open_inner(app: &Rc<App>) -> Result<(), String> {
         .map_err(|_| "The open worker crashed.".to_string())??;
 
     app.canvas.replace(data);
+    app.spent_secs.set(0); // a different drawing: the clock starts again
     app.remember_dir(&file);
     // The drawing takes the name its file carries (three words, or just the file's own name).
     let name = path.file_name().map(|n| DrawingName::from_file_name(&n.to_string_lossy()));
@@ -229,6 +251,7 @@ async fn new_file(app: Rc<App>, size: Option<(i32, i32)>) {
     if go {
         let (w, h) = size.unwrap_or((canvas::DEFAULT_W, canvas::DEFAULT_H));
         app.canvas.new_blank(w, h);
+        app.spent_secs.set(0);
         *app.name.borrow_mut() = DrawingName::random(); // a new canvas is a new drawing
         app.update_title();
     }
@@ -385,7 +408,42 @@ fn build_ui(gtk_app: &gtk::Application) {
         last_dir: RefCell::new(None),
         name: RefCell::new(DrawingName::random()),
         dock,
+        spent_secs: Cell::new(0),
+        last_activity: Cell::new(Instant::now()),
     });
+
+    // ---- time spent on the drawing (shown in the title) ----
+    {
+        // Any input in the window counts as activity (observed only: nothing is consumed).
+        let activity = gtk::EventControllerLegacy::new();
+        activity.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = Rc::downgrade(&app);
+        activity.connect_event(move |_, ev| {
+            use gdk::EventType as E;
+            if let (Some(app), true) = (
+                weak.upgrade(),
+                matches!(
+                    ev.event_type(),
+                    E::MotionNotify | E::ButtonPress | E::ButtonRelease | E::KeyPress | E::Scroll | E::TouchBegin | E::TouchUpdate
+                ),
+            ) {
+                app.last_activity.set(Instant::now());
+            }
+            glib::Propagation::Proceed
+        });
+        window.add_controller(activity);
+
+        // One tick a second: the clock runs while the window is in front and was used recently.
+        let weak = Rc::downgrade(&app);
+        glib::timeout_add_seconds_local(1, move || {
+            let Some(app) = weak.upgrade() else { return glib::ControlFlow::Break };
+            if app.window.is_active() && app.last_activity.get().elapsed() < IDLE_AFTER {
+                app.spent_secs.set(app.spent_secs.get() + 1);
+                app.update_title();
+            }
+            glib::ControlFlow::Continue
+        });
+    }
 
     {
         let app = app.clone();
@@ -535,4 +593,22 @@ fn main() -> glib::ExitCode {
     let app = gtk::Application::builder().application_id("dev.barebones.ink").build();
     app.connect_activate(build_ui);
     app.run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_spent;
+
+    #[test]
+    fn time_spent_reads_naturally_down_to_the_second() {
+        assert_eq!(format_spent(0), "0s");
+        assert_eq!(format_spent(7), "7s");
+        assert_eq!(format_spent(59), "59s");
+        assert_eq!(format_spent(60), "1m 00s");
+        assert_eq!(format_spent(4 * 60 + 12), "4m 12s");
+        assert_eq!(format_spent(3599), "59m 59s");
+        assert_eq!(format_spent(3600), "1h 00m 00s");
+        assert_eq!(format_spent(3600 + 2 * 60 + 5), "1h 02m 05s");
+        assert_eq!(format_spent(27 * 3600 + 61), "27h 01m 01s");
+    }
 }

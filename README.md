@@ -37,7 +37,9 @@ Tests (rasteriser vs exact geometry, tile borders, undo/redo, save/open pixel ro
 - Ctrl+E: open a saved JPEG XL file (asks before discarding unsaved changes)
 - Ctrl+N: new blank canvas (asks before discarding unsaved changes)
 
-The title bar shows the file name and a • when there are unsaved changes.
+The title bar shows the file name, a • when there are unsaved changes, and the time spent on the
+drawing (`37s`, `4m 12s`, `1h 02m 05s`). The clock runs while the window is in front and you used it in
+the last minute; it is not saved and starts again from 0 with each file you open or create.
 
 ## Saving, and why it is safe
 The drawing is flattened onto white paper and encoded losslessly, then **decoded again and
