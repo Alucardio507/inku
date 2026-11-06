@@ -173,7 +173,7 @@ impl State {
             settings: [Settings::default(); 2],
             color: DEFAULT_COLOR,
             picking: false,
-            trilinear: false,
+            trilinear: true,
             selecting: false,
             lasso: Vec::new(),
             sel_cache: None,
