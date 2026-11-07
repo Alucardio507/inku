@@ -1051,7 +1051,9 @@ impl Doc {
     }
 }
 
-/// Build tile data from decoded RGBA8 pixels. See `data_from_pixels`.
+/// Build tile data from decoded RGBA8 pixels. See `data_from_pixels`. (Only the tests decode
+/// to RGBA now: the loaders hand their pixels to `data_from_pixels` as they are.)
+#[cfg(test)]
 pub fn data_from_rgba(w: i32, h: i32, rgba: &[u8]) -> DocData {
     data_from_pixels(w, h, 4, rgba)
 }

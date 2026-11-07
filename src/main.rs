@@ -4,7 +4,9 @@
 //! Erase ........... flip the pen
 //! Pan ............. middle mouse button drag, or hold Space + drag
 //! Zoom ............ scroll wheel (around the cursor)
-//! Reset view ...... Home
+//! Roll view ....... Ctrl+Shift + scroll wheel (turns around the middle of the window; sticks to
+//!                   0, 90, 180 and 270 degrees, where the picture is as crisp as unrolled)
+//! Reset view ...... Home  (upright and fitted)
 //! Mirror view ..... M (horizontal)   Shift+M (vertical)
 //! Undo / redo ..... Ctrl+Z / Ctrl+Shift+Z or Ctrl+Y  (strokes, fills and selection changes)
 //! Save ............ Ctrl+S  (lossless JPEG XL, system file dialog)
@@ -19,10 +21,15 @@
 //! Brush size ...... Ctrl + scroll wheel, or [ and ] (hold to keep going); 1px up to the whole canvas
 //! Fill ............ F  (flood-fill the area under the cursor with the active brush)
 //! Fullscreen ...... F11  (toggle)
+//! Window .......... no visible title bar: the strip along the top edge still drags the window
+//!                   (double-click maximises) and shows the title, centred, and the window
+//!                   buttons; the window edges still resize. Hidden in fullscreen.
 //! Tool dock ....... move the mouse or pen towards the right edge of the window: size, tool,
 //!                   colour and opacity of the brush / eraser. It peeks out as you approach and
 //!                   hides again by itself.
-//! Colour .......... right click = colour wheel at the cursor (or the round button on the dock)
+//! Colour .......... right click = colour wheel at the cursor (or the round button on the dock);
+//!                   its HSV / OKLCH button switches the wheel's colour model, and the field under
+//!                   it takes a pasted hex (#RRGGBB) or OKLCH (oklch(0.7 0.15 150)) colour
 //!                   I = colour picker: click the canvas to take the colour under it
 
 mod canvas;
@@ -81,6 +88,9 @@ struct App {
     perf_text: RefCell<String>,
     /// The title as last set: it is only set again when it really changes.
     last_title: RefCell<String>,
+    /// The same information, small and translucent in the corner of the window (there is no
+    /// title bar to show it in).
+    title_label: gtk::Label,
 }
 
 impl App {
@@ -91,9 +101,11 @@ impl App {
         let spent = format_spent(self.spent_secs.get());
         let perf = self.perf_text.borrow();
         let perf = if perf.is_empty() { String::new() } else { format!(" — {perf}") };
-        let title = format!("{name}{dirty}{tool} — {spent}{perf} — ink");
+        let shown = format!("{name}{dirty}{tool} — {spent}{perf}");
+        let title = format!("{shown} — ink");
         if *self.last_title.borrow() != title {
-            self.window.set_title(Some(&title));
+            self.window.set_title(Some(&title)); // (task bar, window switcher)
+            self.title_label.set_text(&shown);
             *self.last_title.borrow_mut() = title;
         }
     }
@@ -408,16 +420,50 @@ fn refresh_hz(window: &gtk::ApplicationWindow) -> Option<f64> {
     (mhz > 0).then(|| mhz as f64 / 1000.0)
 }
 
+/// Height of the (invisible) title bar strip along the top edge, which moves the window.
+const TITLEBAR_HEIGHT: i32 = 34;
+
 fn build_ui(gtk_app: &gtk::Application) {
     let canvas = InkCanvas::new();
     let dock = Dock::new(&canvas); // the canvas, with the tool dock over its edge
+
+    // ---- window chrome without a title bar ----
+    // The canvas fills the whole window. A zero-height widget stands in as the titlebar: GTK
+    // still draws its client-side border and shadow and keeps the resize edges, but there is no
+    // bar. A `WindowHandle` across the whole top edge, as tall as a title bar would be, gives
+    // dragging, double-click to maximise and the window menu exactly where a title bar would
+    // have them. In it: the window's title and data, centred and in full, without a
+    // background, and the minimise / maximise / close buttons (which follow the desktop's
+    // button layout) at the right.
+    let title_label = gtk::Label::new(None);
+    title_label.add_css_class("ink-wintitle");
+    let controls = gtk::WindowControls::new(gtk::PackType::End);
+    let strip = gtk::CenterBox::new();
+    strip.set_center_widget(Some(&title_label));
+    strip.set_end_widget(Some(&controls));
+    let handle = gtk::WindowHandle::new();
+    handle.add_css_class("ink-winbar");
+    handle.set_child(Some(&strip));
+    handle.set_height_request(TITLEBAR_HEIGHT);
+    handle.set_halign(gtk::Align::Fill);
+    handle.set_valign(gtk::Align::Start);
+    let root = gtk::Overlay::new();
+    root.set_child(Some(dock.widget()));
+    root.add_overlay(&handle);
+
     let window = gtk::ApplicationWindow::builder()
         .application(gtk_app)
         .title("ink")
         .default_width(1280)
         .default_height(800)
-        .child(dock.widget())
+        .child(&root)
         .build();
+    window.set_titlebar(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0)));
+    // Fullscreen is all canvas.
+    {
+        let handle = handle.clone();
+        window.connect_fullscreened_notify(move |w| handle.set_visible(!w.is_fullscreen()));
+    }
 
     let app = Rc::new(App {
         window: window.clone(),
@@ -431,6 +477,7 @@ fn build_ui(gtk_app: &gtk::Application) {
         last_activity: Cell::new(Instant::now()),
         perf_text: RefCell::new(String::new()),
         last_title: RefCell::new(String::new()),
+        title_label,
     });
 
     // ---- frame statistics (title bar) ----
@@ -599,6 +646,20 @@ fn build_ui(gtk_app: &gtk::Application) {
         });
     }
     window.add_controller(keys);
+    {
+        // A key released while another window had the focus never reaches us: without this,
+        // Space would stay "held" (and E, G, I... would stay deaf to key repeat) until pressed again.
+        let (app, m_held, f_held, e_held, g_held, f11_held, i_held) =
+            (app.clone(), m_held.clone(), f_held.clone(), e_held.clone(), g_held.clone(), f11_held.clone(), i_held.clone());
+        window.connect_is_active_notify(move |w| {
+            if !w.is_active() {
+                app.canvas.set_space(false);
+                for held in [&m_held, &f_held, &e_held, &g_held, &f11_held, &i_held] {
+                    held.set(false);
+                }
+            }
+        });
+    }
 
     // ---- closing ----
     {

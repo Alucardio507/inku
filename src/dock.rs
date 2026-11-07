@@ -130,9 +130,67 @@ const CSS: &str = "
     font-size: 12px;
     font-weight: 600;
 }
-label.ink-hex {
+.ink-winbar {
+    padding: 0 6px 0 12px;
+    color: #ececef;
+    opacity: 0.8;
+    transition: opacity 150ms ease;
+}
+.ink-winbar:hover {
+    opacity: 1;
+}
+/* No background: a dark halo keeps the text readable on white paper and on the dark backdrop. */
+.ink-winbar label.ink-wintitle {
+    font-size: 12px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    text-shadow: 0 0 3px alpha(black, 0.95), 0 1px 2px alpha(black, 0.9);
+}
+.ink-winbar windowcontrols button {
+    background: transparent;
+    color: inherit;
+    border: none;
+    box-shadow: none;
+    min-width: 24px;
+    min-height: 24px;
+    padding: 0;
+    -gtk-icon-shadow: 0 0 3px alpha(black, 0.95), 0 1px 2px alpha(black, 0.9);
+}
+.ink-winbar windowcontrols button:hover {
+    background: alpha(white, 0.16);
+}
+.ink-wheel entry.ink-hex, .ink-wheel entry.ink-num {
+    background: alpha(white, 0.08);
+    color: inherit;
+    border: none;
+    border-radius: 10px;
+    box-shadow: none;
+    min-height: 32px;
+    padding: 0 10px;
     font-family: monospace;
     font-variant-numeric: tabular-nums;
+}
+.ink-wheel entry.ink-num {
+    min-height: 28px;
+    padding: 0 8px;
+    font-size: 12px;
+}
+.ink-wheel entry.ink-hex:focus-within, .ink-wheel entry.ink-num:focus-within {
+    background: alpha(white, 0.14);
+}
+.ink-wheel entry.ink-hex.error, .ink-wheel entry.ink-num.error {
+    background: alpha(#e5484d, 0.35);
+}
+.ink-wheel label.ink-axis {
+    font-size: 12px;
+    font-weight: 700;
+    opacity: 0.75;
+    min-width: 14px;
+}
+.ink-wheel button.ink-model {
+    min-width: 64px;
+    font-weight: 600;
+    font-size: 12px;
 }
 .ink-dock button.dock-color {
     background: alpha(white, 0.10);

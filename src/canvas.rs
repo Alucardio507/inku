@@ -1,9 +1,11 @@
 //! The canvas widget: GPU rendering + all pointer input.
 //!
 //! Rendering
-//!   Each visible tile's texture is drawn by GSK (GPU) with nearest-neighbour
-//!   filtering when magnified and mipmapped trilinear when zoomed out. Only tiles
-//!   that changed since the last frame are re-uploaded. Nothing is redrawn while
+//!   Each visible tile's texture is drawn by GSK (GPU), smoothly filtered by default (see
+//!   `FilterMode`: GSK has no bicubic, mipmapped trilinear is the best it offers), but only
+//!   below 100% zoom; at 100% and above pixels stay hard, never blurred. The view can be rolled; at the cardinal directions the
+//!   tiles are snapped to whole device pixels, in between they are drawn in canvas space and
+//!   rotated by GSK. Only tiles that changed since the last frame are re-uploaded. Nothing is redrawn while
 //!   idle, and a redraw is requested at most once per frame by GTK's frame clock,
 //!   so the display runs at the monitor's refresh rate.
 //!
@@ -29,6 +31,11 @@ use std::rc::Rc;
 
 const ZOOM_SPEED: f64 = 0.2; // per wheel notch, exponential
 const BRUSH_SPEED: f64 = 0.15; // Ctrl+wheel, per notch, exponential
+const ROLL_STEP: f64 = 3.0; // Ctrl+Shift+wheel, degrees per notch
+/// Tiles of a rolled (not quarter-turned) view overlap by this many screen pixels on their far
+/// edges: GSK anti-aliases the edge of a rotated clip, and two half-covered edges side by side
+/// would let the white paper show through as a hairline.
+const SEAM_OVERLAP_PX: f64 = 0.75;
 const FIT_MARGIN: f64 = 12.0; // screen px kept free around the canvas when fitting
 pub const DEFAULT_W: i32 = 2048;
 pub const DEFAULT_H: i32 = 2048;
@@ -66,6 +73,20 @@ const ANTS_SPEED: f64 = 24.0;
 /// The pen's colour at start-up: the near-black the pen always had.
 const DEFAULT_COLOR: (u8, u8, u8) = (18, 18, 20);
 
+/// How tile textures are scaled. GSK offers nearest, linear and (mipmapped) trilinear only;
+/// there is no bicubic, so `Smooth` is trilinear: bilinear when magnified, mipmapped when
+/// zoomed out.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum FilterMode {
+    /// Hard pixels from 100% zoom up (a canvas pixel is at least a screen pixel: smoothing
+    /// would only blur it); smooth filtering only below that, where several canvas pixels
+    /// share one screen pixel.
+    Smooth,
+    /// Hard pixels at every zoom.
+    #[allow(dead_code)] // a future setting
+    Nearest,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Mode {
     Idle,
@@ -91,9 +112,8 @@ pub(crate) struct State {
     color: (u8, u8, u8),
     /// The colour picker (I) is armed: the next click on the canvas takes its colour.
     picking: bool,
-    /// Mip-mapped (trilinear) filtering when zoomed out. Off by default: nearest-neighbour
-    /// everywhere keeps pixels crisp and cannot show tile seams. A future setting.
-    trilinear: bool,
+    /// How the canvas is scaled on screen. Smooth by default. A future setting.
+    filter: FilterMode,
     /// The selection (lasso) tool is active instead of pen/eraser.
     selecting: bool,
     /// The lasso being dragged, canvas coordinates.
@@ -159,6 +179,15 @@ fn build_sel_cache(sel: &Selection, cw: i32, ch: i32) -> SelCache {
     SelCache { version: sel.version(), contour: contour.to_path(), fills, all: sel.is_all(), bounds: b }
 }
 
+/// Enter canvas coordinates: until the matching `snap.restore()`, (x, y) is canvas pixel (x, y)
+/// (rolled, mirrored and zoomed the way the view says).
+fn enter_canvas_space(snap: &gtk::Snapshot, v: &View) {
+    snap.save();
+    snap.translate(&graphene::Point::new(v.ox as f32, v.oy as f32));
+    snap.rotate(v.angle as f32);
+    snap.scale(v.sx() as f32, v.sy() as f32);
+}
+
 impl State {
     fn new() -> Self {
         let doc = Doc::new(DEFAULT_W, DEFAULT_H);
@@ -173,7 +202,7 @@ impl State {
             settings: [Settings::default(); 2],
             color: DEFAULT_COLOR,
             picking: false,
-            trilinear: true,
+            filter: FilterMode::Smooth,
             selecting: false,
             lasso: Vec::new(),
             sel_cache: None,
@@ -288,7 +317,10 @@ impl State {
             return;
         }
         let (cw, ch) = (self.doc.width() as f64, self.doc.height() as f64);
-        let fit = ((w as f64 - 2.0 * FIT_MARGIN) / cw).min((h as f64 - 2.0 * FIT_MARGIN) / ch);
+        // The canvas as the window sees it: its bounding box once rolled.
+        let (c, sn) = self.view.cos_sin();
+        let (ew, eh) = (cw * c.abs() + ch * sn.abs(), cw * sn.abs() + ch * c.abs());
+        let fit = ((w as f64 - 2.0 * FIT_MARGIN) / ew).min((h as f64 - 2.0 * FIT_MARGIN) / eh);
         let z = if fit >= 1.0 { fit.floor() } else { fit };
         self.view.zoom = z.clamp(self.view.min_zoom, MAX_ZOOM);
         self.view.center(w as f64, h as f64, cw, ch);
@@ -391,7 +423,8 @@ impl State {
                 // Keep the grabbed canvas point under the pointer. (Offsetting by the mouse
                 // delta instead would teleport the view if the wheel zoomed mid-pan.)
                 let (ax, ay) = self.pan_anchor;
-                let (ox, oy) = (x - self.view.sx() * ax, y - self.view.sy() * ay);
+                let (lx, ly) = self.view.lin(ax, ay);
+                let (ox, oy) = (x - lx, y - ly);
                 if (ox.round(), oy.round()) != (self.view.ox, self.view.oy) {
                     self.view.set_offset(ox, oy);
                     self.fit = false;
@@ -456,77 +489,141 @@ impl State {
 
     // ---- drawing -----------------------------------------------------------
 
+    /// The scaling filter for the tiles right now.
+    fn scaling_filter(&self) -> gsk::ScalingFilter {
+        match self.filter {
+            FilterMode::Smooth if self.view.zoom < 1.0 => gsk::ScalingFilter::Trilinear,
+            _ => gsk::ScalingFilter::Nearest,
+        }
+    }
+
     /// Backdrop, paper and tiles for the screen region (x0, y0, x1, y1).
     fn draw_scene(&mut self, snap: &gtk::Snapshot, region: (f32, f32, f32, f32)) {
         let (rx0, ry0, rx1, ry1) = region;
         let v = self.view;
         let (cw, ch) = (self.doc.width(), self.doc.height());
+        let aligned = v.is_axis_aligned();
 
         snap.append_color(
             &gdk::RGBA::new(BACKDROP.0, BACKDROP.1, BACKDROP.2, 1.0),
             &graphene::Rect::new(rx0, ry0, rx1 - rx0, ry1 - ry0),
         );
-        let (px0, py0, px1, py1) = v.screen_rect(0.0, 0.0, cw as f64, ch as f64);
-        snap.append_color(
-            &gdk::RGBA::new(1.0, 1.0, 1.0, 1.0),
-            &graphene::Rect::new(px0 as f32, py0 as f32, (px1 - px0) as f32, (py1 - py0) as f32),
-        );
+        let white = gdk::RGBA::new(1.0, 1.0, 1.0, 1.0);
+        if aligned {
+            let (px0, py0, px1, py1) = v.screen_rect(0.0, 0.0, cw as f64, ch as f64);
+            snap.append_color(&white, &graphene::Rect::new(px0 as f32, py0 as f32, (px1 - px0) as f32, (py1 - py0) as f32));
+        } else {
+            enter_canvas_space(snap, &v);
+            snap.append_color(&white, &graphene::Rect::new(0.0, 0.0, cw as f32, ch as f32));
+            snap.restore();
+        }
 
-        // Tiles that intersect the region (1px of slack: snapped tile rects can poke out).
-        let (ax, ay) = v.to_canvas(rx0 as f64 - 1.0, ry0 as f64 - 1.0);
-        let (bx, by) = v.to_canvas(rx1 as f64 + 1.0, ry1 as f64 + 1.0);
+        // Tiles that intersect the region (1px of slack: snapped tile rects can poke out). Once
+        // the view is rolled, the region is a rotated rectangle on the canvas: take its corners.
+        let (mut ax, mut ay, mut bx, mut by) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+        for (sx, sy) in [
+            (rx0 as f64 - 1.0, ry0 as f64 - 1.0),
+            (rx1 as f64 + 1.0, ry0 as f64 - 1.0),
+            (rx0 as f64 - 1.0, ry1 as f64 + 1.0),
+            (rx1 as f64 + 1.0, ry1 as f64 + 1.0),
+        ] {
+            let (x, y) = v.to_canvas(sx, sy);
+            (ax, ay, bx, by) = (ax.min(x), ay.min(y), bx.max(x), by.max(y));
+        }
         let t = doc::TILE as f64;
         let (tw, th) = self.doc.tile_grid();
-        let tx0 = ((ax.min(bx) / t).floor() as i32).max(0);
-        let tx1 = ((ax.max(bx) / t).floor() as i32).min(tw - 1);
-        let ty0 = ((ay.min(by) / t).floor() as i32).max(0);
-        let ty1 = ((ay.max(by) / t).floor() as i32).min(th - 1);
+        let tx0 = ((ax / t).floor() as i32).max(0);
+        let tx1 = ((bx / t).floor() as i32).min(tw - 1);
+        let ty0 = ((ay / t).floor() as i32).max(0);
+        let ty1 = ((by / t).floor() as i32).min(th - 1);
 
         // Build the texture bytes of every stale visible tile on all cores before the loop asks for
         // them (a huge brush dirties thousands of tiles per frame).
         self.doc.prepare_textures(tx0, ty0, tx1, ty1);
 
-        let filter = if v.zoom >= 1.0 || !self.trilinear { gsk::ScalingFilter::Nearest } else { gsk::ScalingFilter::Trilinear };
-        let mirrored = v.flip_x || v.flip_y;
-        let (fx, fy) = (v.sx().signum() as f32, v.sy().signum() as f32);
+        let filter = self.scaling_filter();
         let (buf, gut) = (doc::BUF as f64, doc::GUTTER as f64);
 
-        for ty in ty0..=ty1 {
-            for tx in tx0..=tx1 {
-                let Some(tex) = self.doc.tile_texture(tx, ty) else { continue };
-                // The tile's canvas rect, and where it lands on screen (snapped to whole
-                // *device* pixels, which on a 125% screen are not whole logical ones; neighbours
-                // share the exact same snapped edge: no gaps, no overlap, no seam).
-                let (c0x, c0y) = ((tx * doc::TILE) as f64, (ty * doc::TILE) as f64);
-                let (c1x, c1y) = (((tx + 1) * doc::TILE).min(cw) as f64, ((ty + 1) * doc::TILE).min(ch) as f64);
-                let (sx0, sy0, sx1, sy1) = v.screen_rect(c0x, c0y, c1x, c1y);
-                if sx1 <= sx0 || sy1 <= sy0 {
-                    continue;
-                }
-                // Place the texture (tile + gutter) from those SAME snapped edges, so the
-                // picture is continuous across every tile border whatever the zoom is.
-                // The gutter lies on the far side of the tile when the view is mirrored.
-                let (kx, ky) = ((sx1 - sx0) / (c1x - c0x), (sy1 - sy0) / (c1y - c0y));
-                let qx = if v.flip_x { sx0 - (buf - gut - (c1x - c0x)) * kx } else { sx0 - gut * kx };
-                let qy = if v.flip_y { sy0 - (buf - gut - (c1y - c0y)) * ky } else { sy0 - gut * ky };
-                let (qw, qh) = (buf * kx, buf * ky);
+        if aligned {
+            // Rolled by a multiple of 90 degrees (or not at all): tile edges are snapped to whole
+            // device pixels, and each texture is turned and mirrored about its own centre.
+            let turned_or_mirrored = v.angle != 0.0 || v.flip_x || v.flip_y;
+            let (fx, fy) = (v.sx().signum() as f32, v.sy().signum() as f32);
+            let swapped = v.cos_sin().0 == 0.0; // a quarter or three quarters: x and y trade places
+            for ty in ty0..=ty1 {
+                for tx in tx0..=tx1 {
+                    let Some(tex) = self.doc.tile_texture(tx, ty) else { continue };
+                    // The tile's canvas rect, and where it lands on screen (snapped to whole
+                    // *device* pixels, which on a 125% screen are not whole logical ones;
+                    // neighbours share the exact same snapped edge: no gaps, no overlap, no seam).
+                    let (c0x, c0y) = ((tx * doc::TILE) as f64, (ty * doc::TILE) as f64);
+                    let (c1x, c1y) = (((tx + 1) * doc::TILE).min(cw) as f64, ((ty + 1) * doc::TILE).min(ch) as f64);
+                    let (sx0, sy0, sx1, sy1) = v.screen_rect(c0x, c0y, c1x, c1y);
+                    if sx1 <= sx0 || sy1 <= sy0 {
+                        continue;
+                    }
+                    // Place the texture (tile + gutter) from those SAME snapped edges, so the
+                    // picture is continuous across every tile border whatever the zoom is: map
+                    // the texture's canvas rect to the screen, then stretch it by exactly the
+                    // amount the snapping stretched the tile. (The gutter lands on whichever
+                    // side of the tile the roll and the mirror put it.)
+                    let ((ua, va), (ub, vb)) = (v.to_screen(c0x, c0y), v.to_screen(c1x, c1y));
+                    let (ux0, ux1, uy0, uy1) = (ua.min(ub), ua.max(ub), va.min(vb), va.max(vb));
+                    if ux1 <= ux0 || uy1 <= uy0 {
+                        continue;
+                    }
+                    let (kx, ky) = ((sx1 - sx0) / (ux1 - ux0), (sy1 - sy0) / (uy1 - uy0));
+                    let (qa, qb) = (v.to_screen(c0x - gut, c0y - gut), v.to_screen(c0x - gut + buf, c0y - gut + buf));
+                    let qx0 = sx0 + (qa.0.min(qb.0) - ux0) * kx;
+                    let qx1 = sx0 + (qa.0.max(qb.0) - ux0) * kx;
+                    let qy0 = sy0 + (qa.1.min(qb.1) - uy0) * ky;
+                    let qy1 = sy0 + (qa.1.max(qb.1) - uy0) * ky;
+                    let (qw, qh) = (qx1 - qx0, qy1 - qy0);
 
-                snap.push_clip(&graphene::Rect::new(sx0 as f32, sy0 as f32, (sx1 - sx0) as f32, (sy1 - sy0) as f32));
-                if mirrored {
-                    snap.save();
-                    snap.translate(&graphene::Point::new((qx + qw * 0.5) as f32, (qy + qh * 0.5) as f32));
-                    snap.scale(fx, fy);
+                    snap.push_clip(&graphene::Rect::new(sx0 as f32, sy0 as f32, (sx1 - sx0) as f32, (sy1 - sy0) as f32));
+                    if turned_or_mirrored {
+                        snap.save();
+                        snap.translate(&graphene::Point::new((qx0 + qw * 0.5) as f32, (qy0 + qh * 0.5) as f32));
+                        snap.rotate(v.angle as f32);
+                        snap.scale(fx, fy);
+                        // The texture's own width and height: on screen they trade places
+                        // when the picture lies on its side.
+                        let (lw, lh) = if swapped { (qh, qw) } else { (qw, qh) };
+                        snap.append_scaled_texture(
+                            &tex,
+                            filter,
+                            &graphene::Rect::new((-lw * 0.5) as f32, (-lh * 0.5) as f32, lw as f32, lh as f32),
+                        );
+                        snap.restore();
+                    } else {
+                        snap.append_scaled_texture(&tex, filter, &graphene::Rect::new(qx0 as f32, qy0 as f32, qw as f32, qh as f32));
+                    }
+                    snap.pop();
+                }
+            }
+        } else {
+            // Rolled by some other angle: nothing lines up with the screen's pixels, so the
+            // tiles are drawn in canvas space and GSK does the turning.
+            let overlap = (SEAM_OVERLAP_PX / v.zoom).min(gut - 1.0);
+            enter_canvas_space(snap, &v);
+            for ty in ty0..=ty1 {
+                for tx in tx0..=tx1 {
+                    let Some(tex) = self.doc.tile_texture(tx, ty) else { continue };
+                    let (c0x, c0y) = ((tx * doc::TILE) as f64, (ty * doc::TILE) as f64);
+                    let (c1x, c1y) = (((tx + 1) * doc::TILE).min(cw) as f64, ((ty + 1) * doc::TILE).min(ch) as f64);
+                    // Only into a neighbour (the gutter holds its real pixels), never past the canvas.
+                    let ex = if c1x < cw as f64 { overlap } else { 0.0 };
+                    let ey = if c1y < ch as f64 { overlap } else { 0.0 };
+                    snap.push_clip(&graphene::Rect::new(c0x as f32, c0y as f32, (c1x - c0x + ex) as f32, (c1y - c0y + ey) as f32));
                     snap.append_scaled_texture(
                         &tex,
                         filter,
-                        &graphene::Rect::new((-qw * 0.5) as f32, (-qh * 0.5) as f32, qw as f32, qh as f32),
+                        &graphene::Rect::new((c0x - gut) as f32, (c0y - gut) as f32, buf as f32, buf as f32),
                     );
-                    snap.restore();
-                } else {
-                    snap.append_scaled_texture(&tex, filter, &graphene::Rect::new(qx as f32, qy as f32, qw as f32, qh as f32));
+                    snap.pop();
                 }
-                snap.pop();
             }
+            snap.restore();
         }
         self.draw_selection(snap);
     }
@@ -546,18 +643,20 @@ impl State {
         let v = self.view;
         let z = v.zoom as f32;
 
-        snap.save();
-        snap.translate(&graphene::Point::new(v.ox as f32, v.oy as f32));
-        snap.scale(v.sx() as f32, v.sy() as f32); // from here on: canvas coordinates
+        enter_canvas_space(snap, &v); // from here on: canvas coordinates
 
         // The glint: always there, so it never stops saying what is selected. Only the part of
         // the selection that is on screen is drawn (and nothing if none is), so no node is
         // ever empty, huge or off-screen.
         let (bx0, by0, bx1, by1) = cache.bounds;
-        let (ax, ay) = v.to_canvas(0.0, 0.0);
-        let (cx, cy) = v.to_canvas(self.last_size.0 as f64, self.last_size.1 as f64);
-        let (rx0, ry0) = (bx0.max(ax.min(cx) as f32), by0.max(ay.min(cy) as f32));
-        let (rx1, ry1) = (bx1.min(ax.max(cx) as f32), by1.min(ay.max(cy) as f32));
+        let (ww, wh) = (self.last_size.0 as f64, self.last_size.1 as f64);
+        let (mut ax, mut ay, mut cx, mut cy) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+        for (sx, sy) in [(0.0, 0.0), (ww, 0.0), (0.0, wh), (ww, wh)] {
+            let (x, y) = v.to_canvas(sx, sy); // the window's corners: a rotated box once rolled
+            (ax, ay, cx, cy) = (ax.min(x), ay.min(y), cx.max(x), cy.max(y));
+        }
+        let (rx0, ry0) = (bx0.max(ax as f32), by0.max(ay as f32));
+        let (rx1, ry1) = (bx1.min(cx as f32), by1.min(cy as f32));
         if rx1 - rx0 > 0.0 && ry1 - ry0 > 0.0 && (cache.all || !cache.fills.is_empty()) {
             let fade = {
                 let a = (age / GLINT_FADE_IN).clamp(0.0, 1.0);
@@ -565,10 +664,18 @@ impl State {
             };
             let rect = graphene::Rect::new(rx0, ry0, rx1 - rx0, ry1 - ry0);
             let t = now_us as f64 / 1_000_000.0;
-            // Canvas axes that point the other way on screen when the view is mirrored.
-            let (fx, fy) = (if v.flip_x { -1.0f32 } else { 1.0 }, if v.flip_y { -1.0f32 } else { 1.0 });
-            // The bands start from the selection's top-left corner *as seen on screen*.
-            let (ox, oy) = (if v.flip_x { bx1 } else { bx0 }, if v.flip_y { by1 } else { by0 });
+            // A direction on screen -> the same direction in canvas axes: undo the roll, then the mirror.
+            let (rc, rs) = v.cos_sin();
+            let (fx, fy) = (v.sx().signum(), v.sy().signum());
+            // The bands start from the selection's corner that is top-left *as seen on screen*.
+            let screen_sum = |p: &(f32, f32)| {
+                let (x, y) = v.to_screen(p.0 as f64, p.1 as f64);
+                x + y
+            };
+            let (ox, oy) = [(bx0, by0), (bx1, by0), (bx0, by1), (bx1, by1)]
+                .into_iter()
+                .min_by(|a, b| screen_sum(a).total_cmp(&screen_sum(b)))
+                .unwrap_or((bx0, by0));
             let (br, bg, bb, ba) = GLINT_BASE;
 
             // The glint is masked by the selection: first the mask (every lasso filled on its
@@ -596,7 +703,9 @@ impl State {
                     })
                     .collect();
                 let a = layer.angle.to_radians();
-                let (dx, dy) = (a.cos() * fx, a.sin() * fy); // unit direction of travel, canvas axes
+                let (sdx, sdy) = (a.cos() as f64, a.sin() as f64); // direction of travel on screen
+                let (ux, uy) = (rc * sdx + rs * sdy, -rs * sdx + rc * sdy);
+                let (dx, dy) = ((ux * fx) as f32, (uy * fy) as f32); // unit direction, canvas axes
                 let period = layer.period / z; // screen px -> canvas px
                 let phase = ((t * layer.speed as f64) % layer.period as f64) as f32 / z;
                 let start = graphene::Point::new(ox + dx * phase, oy + dy * phase);
@@ -636,9 +745,7 @@ impl State {
             closing.move_to(last.0 as f32, last.1 as f32);
             closing.line_to(first.0 as f32, first.1 as f32);
             let closing = closing.to_path();
-            snap.save();
-            snap.translate(&graphene::Point::new(v.ox as f32, v.oy as f32));
-            snap.scale(v.sx() as f32, v.sy() as f32);
+            enter_canvas_space(snap, &v);
             snap.append_stroke(&open, &gsk::Stroke::new(3.0 / z), &gdk::RGBA::new(0.0, 0.0, 0.0, 0.8));
             snap.append_stroke(&open, &gsk::Stroke::new(1.2 / z), &gdk::RGBA::new(1.0, 1.0, 1.0, 1.0));
             let dashed = gsk::Stroke::new(1.0 / z);
@@ -675,6 +782,10 @@ impl State {
     /// pixel wide or a little more, on whole device pixels, so they stay crisp at any screen scale.
     fn draw_cursor(&self, snap: &gtk::Snapshot, cur: (f64, f64, i32)) {
         let v = self.view;
+        if !v.is_axis_aligned() {
+            self.draw_cursor_rolled(snap, cur);
+            return;
+        }
         let (x, y, size) = cur;
         let (cx, cy) = v.to_canvas(x, y);
         let s = size as f64;
@@ -712,6 +823,49 @@ impl State {
             let d = 2.0 * t;
             snap.append_color(&black, &graphene::Rect::new(a - d, b - d, 2.0 * d, 2.0 * d));
             snap.append_color(&white, &graphene::Rect::new(a - t, b - t, 2.0 * t, 2.0 * t));
+        }
+    }
+
+    /// `draw_cursor` for a view rolled by some other angle: the footprint and the pixel are
+    /// turned squares, so they are stroked in canvas space (white line inside, black just
+    /// outside, each about one screen pixel wide). The dot for a pixel too small to outline
+    /// is drawn on the screen as usual.
+    fn draw_cursor_rolled(&self, snap: &gtk::Snapshot, cur: (f64, f64, i32)) {
+        let v = self.view;
+        let (x, y, size) = cur;
+        let (cx, cy) = v.to_canvas(x, y);
+        let s = size as f64;
+        let (rx, ry) = ((cx - s * 0.5).round(), (cy - s * 0.5).round());
+        let (px, py) = (cx.floor(), cy.floor());
+        let t = (1.0 / v.zoom) as f32; // one screen pixel, in canvas units
+        let white = gdk::RGBA::new(1.0, 1.0, 1.0, 1.0);
+        let black = gdk::RGBA::new(0.0, 0.0, 0.0, 0.9);
+        // A square outline `t` wide whose inner edge lies `gap` outside the square (x0, y0, side).
+        let ring = |x0: f64, y0: f64, side: f64, gap: f32, c: &gdk::RGBA| {
+            let grow = gap + t * 0.5; // the stroke is centred on its path
+            let (a, b) = (x0 as f32 - grow, y0 as f32 - grow);
+            let e = side as f32 + 2.0 * grow;
+            let path = gsk::PathBuilder::new();
+            path.move_to(a, b);
+            path.line_to(a + e, b);
+            path.line_to(a + e, b + e);
+            path.line_to(a, b + e);
+            path.close();
+            snap.append_stroke(&path.to_path(), &gsk::Stroke::new(t), c);
+        };
+        enter_canvas_space(snap, &v);
+        ring(rx, ry, s, t, &black);
+        ring(rx, ry, s, 0.0, &white);
+        let outline_pixel = v.zoom >= 3.0;
+        if outline_pixel {
+            ring(px, py, 1.0, t, &black);
+            ring(px, py, 1.0, 0.0, &white);
+        }
+        snap.restore();
+        if !outline_pixel {
+            let (a, b) = (x.round() as f32, y.round() as f32);
+            snap.append_color(&black, &graphene::Rect::new(a - 2.0, b - 2.0, 4.0, 4.0));
+            snap.append_color(&white, &graphene::Rect::new(a - 1.0, b - 1.0, 2.0, 2.0));
         }
     }
 }
@@ -772,11 +926,20 @@ mod imp {
             });
 
             // Scroll wheel / touchpad: zoom around the pointer.
-            let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+            // (Both axes: with Shift held some systems turn the wheel into a horizontal scroll.)
+            let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::BOTH_AXES);
             let weak = obj.downgrade();
-            scroll.connect_scroll(move |c, _dx, dy| {
+            scroll.connect_scroll(move |c, dx, dy| {
+                let state = c.current_event_state();
+                let (ctrl, shift) = (state.contains(gdk::ModifierType::CONTROL_MASK), state.contains(gdk::ModifierType::SHIFT_MASK));
+                let dy = if dy != 0.0 { dy } else if shift { dx } else { 0.0 };
+                if dy == 0.0 {
+                    return glib::Propagation::Proceed; // sideways scrolling does nothing here
+                }
                 if let Some(w) = weak.upgrade() {
-                    if c.current_event_state().contains(gdk::ModifierType::CONTROL_MASK) {
+                    if ctrl && shift {
+                        w.roll(dy); // Ctrl + Shift + wheel: roll the canvas
+                    } else if ctrl {
                         w.resize_brush(dy); // Ctrl + wheel: brush size
                     } else {
                         // Zoom around where the wheel event happened, not where some earlier
@@ -917,8 +1080,10 @@ mod imp {
                         if let (Some((_, _, wx, wy)), Some(b)) = (pos, ev.downcast_ref::<gdk::ButtonEvent>()) {
                             st.press(b.button(), wx, wy, pressure_now(), eraser);
                             cursor_changed = true;
-                            // Right click: ask for the colour wheel at the pointer.
-                            if b.button() == 3 && st.mode == Mode::Idle && !st.space {
+                            // Right click: ask for the colour wheel at the pointer. Only a stroke or a
+                            // lasso in progress says no: a held Space (whose release can get lost,
+                            // e.g. on alt-tab) or a stale pan must never lock the wheel out.
+                            if b.button() == 3 && !matches!(st.mode, Mode::Draw | Mode::Lasso) {
                                 color_request = Some((wx, wy));
                             }
                         }
@@ -1158,9 +1323,25 @@ impl InkCanvas {
         self.queue_draw();
     }
 
-    /// Home: fit the whole canvas in the window.
+    /// Home: roll back to upright and fit the whole canvas in the window.
     pub fn reset_view(&self) {
-        self.imp().state.borrow_mut().fit_view(self.width(), self.height());
+        {
+            let mut st = self.imp().state.borrow_mut();
+            st.view.set_angle(0.0);
+            st.fit_view(self.width(), self.height());
+        }
+        self.queue_draw();
+    }
+
+    /// Ctrl+Shift+wheel: roll the view around the middle of the window (scrolling down turns
+    /// it clockwise). It sticks to the cardinal directions (see `view::snap_angle`).
+    fn roll(&self, notches: f64) {
+        {
+            let mut st = self.imp().state.borrow_mut();
+            let (w, h) = (self.width() as f64, self.height() as f64);
+            st.view.roll_by(notches * ROLL_STEP, w * 0.5, h * 0.5);
+            st.fit = false;
+        }
         self.queue_draw();
     }
 
@@ -1387,6 +1568,7 @@ impl InkCanvas {
             st.sel_cache = None;
             let (cw, ch) = (st.doc.width() as f64, st.doc.height() as f64);
             st.view.set_canvas(cw, ch); // zoom limits follow the canvas size
+            st.view.set_angle(0.0); // a new drawing opens upright
             st.saved_id = st.doc.state_id();
             st.mode = Mode::Idle;
             st.stroke = None;
