@@ -18,6 +18,11 @@
 //! Selection ....... G  lasso tool (drag with mouse or pen, let go to select what is inside;
 //!                   each lasso adds to the selection). Ctrl+A select all, Ctrl+D select none,
 //!                   both with any tool. Drawing, erasing and fill only change the selection.
+//! Transform ....... Ctrl+T  moves / scales the selection, or the whole drawing if nothing is selected.
+//!                   Drag inside to move, drag a handle to scale (uniform; hold Shift for free,
+//!                   non-uniform scaling; dragging past the opposite side mirrors). Nearest
+//!                   neighbour. Each let-go of the pen / mouse is a step: Ctrl+Z / Ctrl+Y walk them.
+//!                   Enter applies (one undo step), Esc cancels. Pan and zoom work meanwhile.
 //! Brush size ...... Ctrl + scroll wheel, or [ and ] (hold to keep going); 1px up to the whole canvas
 //! Fill ............ F  (flood-fill the area under the cursor with the active brush)
 //! Fullscreen ...... F11  (toggle)
@@ -43,6 +48,7 @@ mod raster;
 mod select;
 mod stroke;
 mod tool;
+mod transform;
 mod view;
 
 use canvas::InkCanvas;
@@ -570,8 +576,19 @@ fn build_ui(gtk_app: &gtk::Application) {
                 _ => {}
             }
 
+            if matches!(k, gdk::Key::Shift_L | gdk::Key::Shift_R) {
+                app.canvas.set_shift(true); // free scaling, at once (any modifiers)
+                return glib::Propagation::Proceed;
+            }
+
             if ctrl {
+                // Saving, opening and starting anew would see the drawing with a hole in it.
+                if matches!(k, gdk::Key::s | gdk::Key::e | gdk::Key::n) && app.canvas.is_transforming() {
+                    app.canvas.notice("Finish the transform first: Enter applies it, Esc cancels it");
+                    return glib::Propagation::Stop;
+                }
                 match k {
+                    gdk::Key::t => app.canvas.begin_transform(),
                     gdk::Key::z if shift => app.canvas.redo(),
                     gdk::Key::z => app.canvas.undo(),
                     gdk::Key::y => app.canvas.redo(),
@@ -593,6 +610,16 @@ fn build_ui(gtk_app: &gtk::Application) {
             }
 
             match k {
+                gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::ISO_Enter => {
+                    if !app.canvas.commit_transform() {
+                        return glib::Propagation::Proceed; // not ours: dialogs and fields use Enter
+                    }
+                }
+                gdk::Key::Escape => {
+                    if !app.canvas.cancel_transform() {
+                        return glib::Propagation::Proceed;
+                    }
+                }
                 gdk::Key::space => app.canvas.set_space(true),
                 gdk::Key::Home => app.canvas.reset_view(),
                 gdk::Key::m => {
@@ -636,6 +663,7 @@ fn build_ui(gtk_app: &gtk::Application) {
             (app.clone(), m_held.clone(), f_held.clone(), e_held.clone(), g_held.clone(), f11_held.clone(), i_held.clone());
         keys.connect_key_released(move |_, key, _, _| match key.to_lower() {
             gdk::Key::space => app.canvas.set_space(false),
+            gdk::Key::Shift_L | gdk::Key::Shift_R => app.canvas.set_shift(false),
             gdk::Key::m => m_held.set(false),
             gdk::Key::f => f_held.set(false),
             gdk::Key::e => e_held.set(false),
@@ -654,6 +682,7 @@ fn build_ui(gtk_app: &gtk::Application) {
         window.connect_is_active_notify(move |w| {
             if !w.is_active() {
                 app.canvas.set_space(false);
+                app.canvas.set_shift(false);
                 for held in [&m_held, &f_held, &e_held, &g_held, &f11_held, &i_held] {
                     held.set(false);
                 }

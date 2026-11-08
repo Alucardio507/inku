@@ -12,6 +12,7 @@
 //! nothing to keep up to date compared with tracing the mask).
 
 use crate::doc::TILE;
+use crate::raster::IRect;
 use gtk4::glib;
 
 const WORDS_PER_ROW: usize = TILE as usize / 64;
@@ -65,6 +66,41 @@ impl Selection {
 
     pub fn is_all(&self) -> bool {
         self.all
+    }
+
+    /// The smallest rectangle holding every selected pixel (`None` if nothing is selected).
+    pub fn bounds(&self) -> Option<IRect> {
+        if !self.active {
+            return None;
+        }
+        if self.all {
+            return Some(IRect { x0: 0, y0: 0, x1: self.w, y1: self.h });
+        }
+        let mut b = IRect::EMPTY;
+        for (i, tile) in self.tiles.iter().enumerate() {
+            let (tx, ty) = (i as i32 % self.tw, i as i32 / self.tw);
+            let (bx, by) = (tx * TILE, ty * TILE);
+            match tile {
+                TileMask::Empty => {}
+                TileMask::Full => {
+                    b = b.union(IRect { x0: bx, y0: by, x1: (bx + TILE).min(self.w), y1: (by + TILE).min(self.h) });
+                }
+                TileMask::Bits(words) => {
+                    for ly in 0..TILE as usize {
+                        for wi in 0..WORDS_PER_ROW {
+                            let word = words[ly * WORDS_PER_ROW + wi];
+                            if word == 0 {
+                                continue;
+                            }
+                            let x0 = bx + (wi * 64) as i32 + word.trailing_zeros() as i32;
+                            let x1 = bx + (wi * 64) as i32 + 64 - word.leading_zeros() as i32;
+                            b = b.union(IRect { x0, y0: by + ly as i32, x1, y1: by + ly as i32 + 1 });
+                        }
+                    }
+                }
+            }
+        }
+        (b.x1 > b.x0).then_some(b)
     }
 
     /// Changes whenever the selection does (to know when cached paths are stale).
@@ -496,5 +532,18 @@ mod tests {
         };
         assert!(s.contour().iter().flatten().all(|p| !interior(p)));
         assert!(s.contour().iter().flatten().any(|&(x, y)| (y - 100.0).abs() < 0.5 && x > 120.0 && x < 180.0));
+    }
+
+    #[test]
+    fn bounds_hug_the_selected_pixels() {
+        let mut s = Selection::new(700, 400);
+        assert_eq!(s.bounds(), None);
+        s.add_polygon(&rect(240.0, 10.0, 270.0, 20.0)); // straddles the tile border at 256
+        s.add_polygon(&rect(600.0, 100.0, 610.0, 120.0));
+        assert_eq!(s.bounds(), Some(IRect { x0: 240, y0: 10, x1: 610, y1: 120 }));
+        s.select_all();
+        assert_eq!(s.bounds(), Some(IRect { x0: 0, y0: 0, x1: 700, y1: 400 }));
+        s.clear();
+        assert_eq!(s.bounds(), None);
     }
 }

@@ -18,10 +18,11 @@
 //!   Pen, mouse and middle-button pan share this one path.
 
 use crate::{
-    doc::{self, Doc, DocData},
+    doc::{self, Doc, DocData, LiftError, Source},
     select::Selection,
     stroke::Stroke,
     tool::{brush_px, Settings, Style, Tool, MIN_OPACITY},
+    transform::{Drag, Handle, Hit, Transform},
     view::{View, MAX_ZOOM},
 };
 use gtk4 as gtk;
@@ -69,6 +70,15 @@ const GLINT_FADE_IN: f32 = 0.35;
 const GLINT_STOPS: usize = 32;
 /// Marching-ants speed, screen pixels per second.
 const ANTS_SPEED: f64 = 24.0;
+/// Transform tool: how close (screen pixels) the pointer must be to a handle to take it, how big
+/// a handle is drawn, and the shortest box edge (on screen) that still gets a handle in its middle.
+const HANDLE_GRAB: f64 = 14.0;
+const HANDLE_SIZE: f32 = 9.0;
+const EDGE_HANDLE_MIN: f64 = 28.0;
+/// How long a short message stays on screen, in microseconds.
+const NOTICE_US: i64 = 3_000_000;
+/// The accent colour of the transform tool's overlay.
+const ACCENT: (f32, f32, f32) = (0.2, 0.55, 1.0);
 
 /// The pen's colour at start-up: the near-black the pen always had.
 const DEFAULT_COLOR: (u8, u8, u8) = (18, 18, 20);
@@ -94,6 +104,8 @@ pub(crate) enum Mode {
     Pan,
     /// Dragging a lasso (selection tool).
     Lasso,
+    /// Moving or scaling the floating picture (transform tool).
+    Xform,
 }
 
 /// Everything mutable lives here, behind one RefCell.
@@ -120,6 +132,12 @@ pub(crate) struct State {
     lasso: Vec<(f64, f64)>,
     /// Vector paths of the selection, rebuilt when it changes.
     sel_cache: Option<SelCache>,
+    /// The transform tool (Ctrl+T) is running: the picked-up pixels float over the canvas.
+    transform: Option<Transform>,
+    /// Shift is held (free, non-uniform scaling).
+    shift: bool,
+    /// A short message for the user and when it was shown (`glib::monotonic_time`).
+    notice: Option<(String, i64)>,
     mode: Mode,
     button: u32, // button that started the current Draw/Pan
     space: bool,
@@ -188,6 +206,12 @@ fn enter_canvas_space(snap: &gtk::Snapshot, v: &View) {
     snap.scale(v.sx() as f32, v.sy() as f32);
 }
 
+/// Does handle `h` exist on a box whose edges look `across` (horizontal) and `down` (vertical)
+/// pixels long on screen? The middle handle of a very short edge would sit on its corners.
+fn handle_shown(h: Handle, across: f64, down: f64) -> bool {
+    h.is_corner() || (h.hx == 0 && across >= EDGE_HANDLE_MIN) || (h.hy == 0 && down >= EDGE_HANDLE_MIN)
+}
+
 impl State {
     fn new() -> Self {
         let doc = Doc::new(DEFAULT_W, DEFAULT_H);
@@ -206,6 +230,9 @@ impl State {
             selecting: false,
             lasso: Vec::new(),
             sel_cache: None,
+            transform: None,
+            shift: false,
+            notice: None,
             mode: Mode::Idle,
             button: 0,
             space: false,
@@ -359,6 +386,7 @@ impl State {
             return;
         }
         match button {
+            1 if !self.space && self.transform.is_some() => self.begin_xform_drag(x, y),
             1 if self.picking && !self.space => self.pick_at(x, y),
             1 if !self.space && self.selecting => {
                 self.lasso.clear();
@@ -408,6 +436,7 @@ impl State {
                     }
                 }
             }
+            Mode::Xform => self.xform_drag(x, y),
             Mode::Lasso => {
                 // Keep a point only when it is at least 2 screen pixels from the last one.
                 let min = 2.0 / self.view.zoom;
@@ -438,9 +467,18 @@ impl State {
         if self.mode == Mode::Idle || button != self.button {
             return false;
         }
-        let (was_draw, was_lasso) = (self.mode == Mode::Draw, self.mode == Mode::Lasso);
+        let (was_draw, was_lasso, was_xform) = (self.mode == Mode::Draw, self.mode == Mode::Lasso, self.mode == Mode::Xform);
         self.mode = Mode::Idle;
         self.stroke = None;
+        if was_xform {
+            // The pen / mouse let go: this is a place worth coming back to (an undo step).
+            if let Some(t) = self.transform.as_mut() {
+                t.drag = None;
+                t.checkpoint();
+            }
+            self.update_hover();
+            return false; // the document itself is untouched until Enter
+        }
         if was_lasso {
             // Let go: everything inside the lasso joins the selection.
             let pts: Vec<(f32, f32)> = self.lasso.drain(..).map(|(x, y)| (x as f32, y as f32)).collect();
@@ -458,7 +496,7 @@ impl State {
     fn drop_stale_gesture(&mut self, pressure: Option<f64>, held: bool) -> bool {
         let stale = match (self.mode, pressure) {
             (Mode::Idle, _) => false,
-            (Mode::Draw | Mode::Lasso, Some(p)) => p <= 0.0, // pen: no pressure = tip is not touching
+            (Mode::Draw | Mode::Lasso | Mode::Xform, Some(p)) => p <= 0.0, // pen: no pressure = tip is not touching
             (Mode::Pan, Some(_)) => false,     // pen barrel-button pan: pressure says nothing
             (_, None) => !held,                // mouse: the button mask is reliable
         };
@@ -469,11 +507,305 @@ impl State {
         self.release(b)
     }
 
+    // ---- transform tool -----------------------------------------------------
+
+    /// Shows `text` for a moment, in a small panel near the top of the window.
+    fn say(&mut self, text: &str) {
+        self.notice = Some((text.to_string(), glib::monotonic_time()));
+    }
+
+    fn expire_notice(&mut self) {
+        if self.notice.as_ref().is_some_and(|(_, at)| glib::monotonic_time() - *at > NOTICE_US) {
+            self.notice = None;
+        }
+    }
+
+    /// Ctrl+T: pick up the selection (or, with none, everything drawn) and let it float.
+    fn begin_transform(&mut self) {
+        if self.transform.is_some() || self.mode != Mode::Idle {
+            return;
+        }
+        match self.doc.lift() {
+            Ok(lifted) => {
+                self.picking = false; // (the lasso stays selected underneath: it is back after Enter / Esc)
+                self.notice = None;
+                self.transform = Some(Transform::new(lifted));
+                self.update_hover();
+            }
+            Err(LiftError::Empty) => self.say("Nothing to transform: nothing is drawn or selected"),
+            Err(LiftError::TooLarge) => self.say("Too large to transform (over 100 megapixels)"),
+        }
+    }
+
+    /// How long a horizontal and a vertical edge of the box look on screen.
+    fn edge_lengths(&self, xf: &crate::transform::Xf) -> (f64, f64) {
+        let v = self.view;
+        let len = |a: (f64, f64), b: (f64, f64)| ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt();
+        let top_left = v.to_screen(xf.l as f64, xf.t as f64);
+        (
+            len(top_left, v.to_screen(xf.r as f64, xf.t as f64)),
+            len(top_left, v.to_screen(xf.l as f64, xf.b as f64)),
+        )
+    }
+
+    /// What is under screen point (x, y): the nearest handle within reach, else the picture
+    /// (dragging anywhere that is not a handle moves it, which is easy to hit with a pen).
+    fn hit_test(&self, x: f64, y: f64) -> Hit {
+        let Some(t) = self.transform.as_ref() else { return Hit::Body };
+        let v = self.view;
+        let (across, down) = self.edge_lengths(&t.xf);
+        let mut best: Option<(f64, Handle)> = None;
+        for h in Handle::ALL {
+            if !handle_shown(h, across, down) {
+                continue;
+            }
+            let p = t.xf.handle_point(h);
+            let (sx, sy) = v.to_screen(p.0, p.1);
+            let d = ((sx - x).powi(2) + (sy - y).powi(2)).sqrt();
+            if d <= HANDLE_GRAB && best.map_or(true, |(b, _)| d < b) {
+                best = Some((d, h));
+            }
+        }
+        best.map_or(Hit::Body, |(_, h)| Hit::Handle(h))
+    }
+
+    /// Looks again at what the pointer is over. True if that changed (the cursor follows it).
+    fn update_hover(&mut self) -> bool {
+        if self.transform.is_none() {
+            return false;
+        }
+        let hit = if self.inside { self.hit_test(self.pointer.0, self.pointer.1) } else { Hit::Body };
+        let Some(t) = self.transform.as_mut() else { return false };
+        let changed = t.hover != hit;
+        t.hover = hit;
+        changed
+    }
+
+    /// The system cursor for the transform tool: arrows along the way the handle under the
+    /// pointer moves on screen (so a rolled or mirrored view gets the right ones), a hand over
+    /// the picture.
+    fn transform_cursor(&self) -> &'static str {
+        let Some(t) = self.transform.as_ref() else { return "none" };
+        let hit = t.drag.map_or(t.hover, |d| d.hit);
+        let Hit::Handle(h) = hit else {
+            return if t.drag.is_some() { "grabbing" } else { "move" };
+        };
+        let (v, xf) = (self.view, t.xf);
+        let c = v.to_screen((xf.l + xf.r) as f64 * 0.5, (xf.t + xf.b) as f64 * 0.5);
+        let p = xf.handle_point(h);
+        let p = v.to_screen(p.0, p.1);
+        let deg = (p.1 - c.1).atan2(p.0 - c.0).to_degrees().rem_euclid(180.0);
+        if deg < 22.5 || deg >= 157.5 {
+            "ew-resize"
+        } else if deg < 67.5 {
+            "nwse-resize"
+        } else if deg < 112.5 {
+            "ns-resize"
+        } else {
+            "nesw-resize"
+        }
+    }
+
+    /// Left button / pen tip went down while transforming: grab a handle, or the picture.
+    fn begin_xform_drag(&mut self, x: f64, y: f64) {
+        let hit = self.hit_test(x, y);
+        let start = self.view.to_canvas(x, y);
+        let Some(t) = self.transform.as_mut() else { return };
+        t.drag = Some(Drag { hit, start, xf0: t.xf });
+        self.mode = Mode::Xform;
+        self.button = 1;
+    }
+
+    /// The pointer is at screen (x, y) with a drag going: move or scale from where it began.
+    /// Shift (held right now, not when the drag began) lets a scale ignore the proportions.
+    fn xform_drag(&mut self, x: f64, y: f64) {
+        let (cx, cy) = self.view.to_canvas(x, y);
+        let free = self.shift;
+        let Some(t) = self.transform.as_mut() else { return };
+        let Some(d) = t.drag else { return };
+        let (dx, dy) = (cx - d.start.0, cy - d.start.1);
+        t.xf = match d.hit {
+            Hit::Body => d.xf0.moved(dx.round() as i32, dy.round() as i32),
+            Hit::Handle(h) => d.xf0.scaled(h, dx, dy, free),
+        };
+    }
+
+    /// The picked-up pixels over the canvas, where the transform has put them. The part that
+    /// hangs over the canvas edge is dimmed: applying cuts it off.
+    fn draw_floating(&self, snap: &gtk::Snapshot) {
+        let Some(t) = self.transform.as_ref() else { return };
+        let (xf, v) = (t.xf, self.view);
+        let (sw, sh) = t.src.size();
+        // As for the tiles: hard pixels while a source pixel covers at least a screen pixel,
+        // smooth filtering only once the picture is shrunk below that.
+        let scale = (xf.w() as f64 / sw as f64).min(xf.h() as f64 / sh as f64) * v.zoom;
+        let filter = if self.filter == FilterMode::Smooth && scale < 1.0 {
+            gsk::ScalingFilter::Trilinear
+        } else {
+            gsk::ScalingFilter::Nearest
+        };
+        let paint = |snap: &gtk::Snapshot| {
+            let (w, h) = (xf.w() as f32, xf.h() as f32);
+            snap.save();
+            snap.translate(&graphene::Point::new(xf.l as f32 + w * 0.5, xf.t as f32 + h * 0.5));
+            snap.scale(if xf.flip_x { -1.0 } else { 1.0 }, if xf.flip_y { -1.0 } else { 1.0 });
+            snap.append_scaled_texture(&t.tex, filter, &graphene::Rect::new(-w * 0.5, -h * 0.5, w, h));
+            snap.restore();
+        };
+        // The picture, cut to a canvas-space rectangle (x0, y0, x1, y1), at some opacity.
+        let clipped = |snap: &gtk::Snapshot, r: (f32, f32, f32, f32), opacity: f64| {
+            if r.2 <= r.0 || r.3 <= r.1 {
+                return;
+            }
+            snap.push_clip(&graphene::Rect::new(r.0, r.1, r.2 - r.0, r.3 - r.1));
+            if opacity < 1.0 {
+                snap.push_opacity(opacity);
+            }
+            paint(snap);
+            if opacity < 1.0 {
+                snap.pop();
+            }
+            snap.pop();
+        };
+        let (cw, ch) = (self.doc.width() as f32, self.doc.height() as f32);
+        let (bx0, by0, bx1, by1) = (xf.l as f32, xf.t as f32, xf.r as f32, xf.b as f32);
+        enter_canvas_space(snap, &v);
+        clipped(snap, (bx0.max(0.0), by0.max(0.0), bx1.min(cw), by1.min(ch)), 1.0);
+        for outside in [
+            (bx0, by0, bx1, by1.min(0.0)),            // above the canvas
+            (bx0, by0.max(ch), bx1, by1),             // below
+            (bx0, by0.max(0.0), bx1.min(0.0), by1.min(ch)), // left
+            (bx0.max(cw), by0.max(0.0), bx1, by1.min(ch)),  // right
+        ] {
+            clipped(snap, outside, 0.4);
+        }
+        snap.restore();
+    }
+
+    /// The transform tool's overlay: where the picture came from, the selection's outline, the
+    /// box and its handles, the fixed point of a scale, and the information panel.
+    fn draw_transform(&self, snap: &gtk::Snapshot, hud: &gtk::pango::Layout, widget: (i32, i32)) {
+        let Some(t) = self.transform.as_ref() else { return };
+        let (v, xf) = (self.view, t.xf);
+        let from = t.src.bounds;
+        let rgba = |(r, g, b): (f32, f32, f32), a: f32| gdk::RGBA::new(r, g, b, a);
+        let (black, white, accent) = ((0.0, 0.0, 0.0), (1.0, 1.0, 1.0), ACCENT);
+        // A canvas-space rectangle as a screen-space path (it is turned if the view is rolled).
+        let quad = |l: f64, tp: f64, r: f64, b: f64| -> gsk::Path {
+            let pts = [(l, tp), (r, tp), (r, b), (l, b)].map(|(x, y)| v.to_screen(x, y));
+            let path = gsk::PathBuilder::new();
+            path.move_to(pts[0].0 as f32, pts[0].1 as f32);
+            for p in &pts[1..] {
+                path.line_to(p.0 as f32, p.1 as f32);
+            }
+            path.close();
+            path.to_path()
+        };
+        let ants_phase = ((glib::monotonic_time() as f64 / 1_000_000.0 * ANTS_SPEED) % 12.0) as f32;
+
+        // Where it came from: a faint dashed outline, so a move can be judged against the start.
+        let origin = quad(from.x0 as f64, from.y0 as f64, from.x1 as f64, from.y1 as f64);
+        snap.append_stroke(&origin, &gsk::Stroke::new(1.0), &rgba(white, 0.55));
+        let dashed = gsk::Stroke::new(1.0);
+        dashed.set_dash(&[4.0, 4.0]);
+        snap.append_stroke(&origin, &dashed, &rgba(black, 0.55));
+
+        // The selection's outline, carried along (marching ants).
+        if let (Some(shapes), false) = (t.src.shapes.as_ref(), t.src.what == Source::All) {
+            let path = gsk::PathBuilder::new();
+            for poly in shapes {
+                let mut pts = poly.iter().map(|&p| {
+                    let m = xf.map_point(from, p);
+                    v.to_screen(m.0 as f64, m.1 as f64)
+                });
+                let Some(first) = pts.next() else { continue };
+                path.move_to(first.0 as f32, first.1 as f32);
+                for p in pts {
+                    path.line_to(p.0 as f32, p.1 as f32);
+                }
+                path.close();
+            }
+            let path = path.to_path();
+            snap.append_stroke(&path, &gsk::Stroke::new(1.5), &rgba(white, 0.95));
+            let ants = gsk::Stroke::new(1.5);
+            ants.set_dash(&[6.0, 6.0]);
+            ants.set_dash_offset(ants_phase);
+            snap.append_stroke(&path, &ants, &rgba(black, 0.95));
+        }
+
+        // The box.
+        let outline = quad(xf.l as f64, xf.t as f64, xf.r as f64, xf.b as f64);
+        snap.append_stroke(&outline, &gsk::Stroke::new(3.0), &rgba(black, 0.7));
+        snap.append_stroke(&outline, &gsk::Stroke::new(1.0), &rgba(white, 1.0));
+
+        // The fixed point of a scale in progress.
+        if let Some(Drag { hit: Hit::Handle(h), xf0, .. }) = t.drag {
+            let a = xf0.anchor_point(h);
+            let (sx, sy) = v.to_screen(a.0, a.1);
+            let (sx, sy) = (sx.round() as f32, sy.round() as f32);
+            for (c, grow) in [(rgba(black, 0.9), 1.0_f32), (rgba(white, 1.0), 0.0)] {
+                snap.append_color(&c, &graphene::Rect::new(sx - 6.0 - grow, sy - 0.5 - grow, 12.0 + 2.0 * grow, 1.0 + 2.0 * grow));
+                snap.append_color(&c, &graphene::Rect::new(sx - 0.5 - grow, sy - 6.0 - grow, 1.0 + 2.0 * grow, 12.0 + 2.0 * grow));
+            }
+        }
+
+        // The handles; the one under the pointer (or being dragged) is lit.
+        let (across, down) = self.edge_lengths(&xf);
+        let lit = match t.drag.map_or(t.hover, |d| d.hit) {
+            Hit::Handle(h) => Some(h),
+            Hit::Body => None,
+        };
+        let half = HANDLE_SIZE * 0.5;
+        for h in Handle::ALL {
+            if !handle_shown(h, across, down) {
+                continue;
+            }
+            let p = xf.handle_point(h);
+            let (sx, sy) = v.to_screen(p.0, p.1);
+            let (sx, sy) = (sx.round() as f32, sy.round() as f32);
+            snap.append_color(&rgba(black, 0.9), &graphene::Rect::new(sx - half - 1.0, sy - half - 1.0, HANDLE_SIZE + 2.0, HANDLE_SIZE + 2.0));
+            let fill = if Some(h) == lit { rgba(accent, 1.0) } else { rgba(white, 1.0) };
+            snap.append_color(&fill, &graphene::Rect::new(sx - half, sy - half, HANDLE_SIZE, HANDLE_SIZE));
+        }
+
+        // The information panel, bottom centre.
+        hud.set_width((widget.0 - 48).max(240) * gtk::pango::SCALE);
+        hud.set_wrap(gtk::pango::WrapMode::WordChar);
+        hud.set_markup(&t.hud(self.shift));
+        let (tw, th) = hud.pixel_size();
+        let (tw, th, pad) = (tw as f32, th as f32, 10.0_f32);
+        let (w, h) = (tw + 2.0 * pad, th + 2.0 * pad);
+        let px = ((widget.0 as f32 - w) * 0.5).max(4.0);
+        let py = (widget.1 as f32 - h - 16.0).max(4.0);
+        snap.append_color(&rgba(black, 0.8), &graphene::Rect::new(px, py, w, h));
+        snap.append_color(&rgba(accent, 1.0), &graphene::Rect::new(px, py, w, 3.0));
+        snap.save();
+        snap.translate(&graphene::Point::new(px + pad, py + pad));
+        snap.append_layout(hud, &rgba(white, 1.0));
+        snap.restore();
+    }
+
+    /// A short message (see `say`), top centre, below the window's title strip.
+    fn draw_notice(&self, snap: &gtk::Snapshot, label: &gtk::pango::Layout, widget: (i32, i32)) {
+        let Some((text, _)) = self.notice.as_ref() else { return };
+        label.set_text(text);
+        let (tw, th) = label.pixel_size();
+        let (tw, th, pad) = (tw as f32, th as f32, 10.0_f32);
+        let (w, h) = (tw + 2.0 * pad, th + 2.0 * pad);
+        let (px, py) = (((widget.0 as f32 - w) * 0.5).max(4.0), 48.0_f32);
+        snap.append_color(&gdk::RGBA::new(0.0, 0.0, 0.0, 0.82), &graphene::Rect::new(px, py, w, h));
+        snap.append_color(&gdk::RGBA::new(ACCENT.0, ACCENT.1, ACCENT.2, 1.0), &graphene::Rect::new(px, py, 3.0, h));
+        snap.save();
+        snap.translate(&graphene::Point::new(px + pad, py + pad));
+        snap.append_layout(label, &gdk::RGBA::new(1.0, 1.0, 1.0, 1.0));
+        snap.restore();
+    }
+
     // ---- cursor ------------------------------------------------------------
 
     /// Brush cursor: (screen x, screen y, size in canvas pixels). None = hidden.
     fn cursor_spec(&self) -> Option<(f64, f64, i32)> {
-        if !self.inside || self.space || self.picking || self.mode == Mode::Pan {
+        if !self.inside || self.space || self.picking || self.mode == Mode::Pan || self.transform.is_some() {
             return None;
         }
         let (st, pressure) = if self.mode == Mode::Draw {
@@ -625,14 +957,15 @@ impl State {
             }
             snap.restore();
         }
+        self.draw_floating(snap);
         self.draw_selection(snap);
     }
 
     /// The selection: a constant, soft diagonal glint over it, and marching ants around it.
     fn draw_selection(&mut self, snap: &gtk::Snapshot) {
         let sel = self.doc.selection();
-        if !sel.is_active() {
-            return;
+        if !sel.is_active() || self.transform.is_some() {
+            return; // (while it floats, the transform draws the selection's outline itself)
         }
         let now_us = glib::monotonic_time();
         let age = (now_us - sel.changed_at()) as f32 / 1_000_000.0;
@@ -919,7 +1252,13 @@ mod imp {
             // frame clock keeps it smooth), but only while there is a selection, so nothing is
             // redrawn while idle.
             obj.add_tick_callback(|w, _clock| {
-                if w.imp().state.borrow().doc.selection().is_active() {
+                // (the transform's marching ants and the short messages animate too)
+                let animate = {
+                    let mut st = w.imp().state.borrow_mut();
+                    st.expire_notice();
+                    st.doc.selection().is_active() || st.transform.is_some() || st.notice.is_some()
+                };
+                if animate {
                     w.queue_draw();
                 }
                 glib::ControlFlow::Continue
@@ -970,7 +1309,10 @@ mod imp {
             st.sync_size(w, h);
             let cursor = st.cursor_spec();
             st.draw_scene(snapshot, (0.0, 0.0, w as f32, h as f32));
-            if st.picking {
+            if st.transform.is_some() {
+                let hud = obj.create_pango_layout(None);
+                st.draw_transform(snapshot, &hud, (w, h));
+            } else if st.picking {
                 let label = obj.create_pango_layout(None);
                 st.draw_picker_overlay(snapshot, &label, (w, h));
             } else if st.selecting {
@@ -978,6 +1320,10 @@ mod imp {
                 st.draw_lasso_overlay(snapshot, &label);
             } else if let Some(c) = cursor {
                 st.draw_cursor(snapshot, c);
+            }
+            if st.notice.is_some() {
+                let label = obj.create_pango_layout(None);
+                st.draw_notice(snapshot, &label, (w, h));
             }
         }
     }
@@ -1022,6 +1368,7 @@ mod imp {
             {
                 let mut st = self.state.borrow_mut();
                 st.hover_eraser = eraser;
+                st.shift = ev.modifier_state().contains(gdk::ModifierType::SHIFT_MASK);
                 let before = (st.color, st.picking, st.tool, st.selecting);
 
                 // Pen/button released while outside the window (or lost): end the gesture now,
@@ -1083,7 +1430,7 @@ mod imp {
                             // Right click: ask for the colour wheel at the pointer. Only a stroke or a
                             // lasso in progress says no: a held Space (whose release can get lost,
                             // e.g. on alt-tab) or a stale pan must never lock the wheel out.
-                            if b.button() == 3 && !matches!(st.mode, Mode::Draw | Mode::Lasso) {
+                            if b.button() == 3 && !matches!(st.mode, Mode::Draw | Mode::Lasso | Mode::Xform) && st.transform.is_none() {
                                 color_request = Some((wx, wy));
                             }
                         }
@@ -1095,6 +1442,13 @@ mod imp {
                         }
                     }
                     _ => {}
+                }
+                // Over a handle the cursor shows its arrows; over the picture, a hand.
+                if st.mode == Mode::Idle
+                    && matches!(ty, E::MotionNotify | E::EnterNotify | E::ProximityIn)
+                    && st.update_hover()
+                {
+                    cursor_changed = true;
                 }
                 tool_changed = before != (st.color, st.picking, st.tool, st.selecting);
             }
@@ -1135,6 +1489,8 @@ pub struct ToolPanel {
     pub color: (u8, u8, u8),
     /// The colour picker is armed.
     pub picking: bool,
+    /// The transform tool is running (Ctrl+T).
+    pub transform: bool,
 }
 
 glib::wrapper! {
@@ -1195,6 +1551,7 @@ impl InkCanvas {
             opacity: st.settings[tool.index()].opacity,
             color: st.color,
             picking: st.picking,
+            transform: st.transform.is_some(),
         }
     }
 
@@ -1215,7 +1572,7 @@ impl InkCanvas {
         let tool_switched;
         {
             let mut st = self.imp().state.borrow_mut();
-            if st.mode != Mode::Idle || (st.color == rgb && st.tool == Tool::Pen && !st.selecting) {
+            if st.mode != Mode::Idle || st.transform.is_some() || (st.color == rgb && st.tool == Tool::Pen && !st.selecting) {
                 return;
             }
             tool_switched = st.tool != Tool::Pen || st.selecting;
@@ -1238,7 +1595,7 @@ impl InkCanvas {
     pub fn toggle_picking(&self) {
         {
             let mut st = self.imp().state.borrow_mut();
-            if st.mode != Mode::Idle {
+            if st.mode != Mode::Idle || st.transform.is_some() {
                 return;
             }
             st.picking = !st.picking;
@@ -1289,6 +1646,7 @@ impl InkCanvas {
                 (Mode::Pan, _) => "grabbing",
                 (_, true) => "grab",
                 _ if st.picking => "crosshair",
+                _ if st.transform.is_some() => st.transform_cursor(),
                 _ => "none",
             }
         };
@@ -1296,6 +1654,9 @@ impl InkCanvas {
     }
 
     pub fn undo(&self) {
+        if self.step_transform(false) {
+            return;
+        }
         let changed = self.imp().state.borrow_mut().doc.undo();
         if changed {
             self.queue_draw();
@@ -1304,6 +1665,9 @@ impl InkCanvas {
     }
 
     pub fn redo(&self) {
+        if self.step_transform(true) {
+            return;
+        }
         let changed = self.imp().state.borrow_mut().doc.redo();
         if changed {
             self.queue_draw();
@@ -1414,7 +1778,7 @@ impl InkCanvas {
     pub fn fill(&self) {
         let committed = {
             let mut st = self.imp().state.borrow_mut();
-            if st.mode != Mode::Idle || !st.inside || st.space {
+            if st.mode != Mode::Idle || st.transform.is_some() || !st.inside || st.space {
                 return;
             }
             let (cx, cy) = st.view.to_canvas(st.pointer.0, st.pointer.1);
@@ -1432,8 +1796,11 @@ impl InkCanvas {
         st.doc.state_id() != st.saved_id
     }
 
+    /// A stroke is being drawn, or the transform tool holds part of the drawing in the air:
+    /// not a moment to save, open or replace the drawing.
     pub fn is_drawing(&self) -> bool {
-        self.imp().state.borrow().mode == Mode::Draw
+        let st = self.imp().state.borrow();
+        st.mode == Mode::Draw || st.transform.is_some()
     }
 
     /// Flatten the drawing onto white paper (for saving).
@@ -1468,7 +1835,7 @@ impl InkCanvas {
     pub fn toggle_tool(&self) {
         {
             let mut st = self.imp().state.borrow_mut();
-            if st.mode != Mode::Idle {
+            if st.mode != Mode::Idle || st.transform.is_some() {
                 return;
             }
             if st.picking {
@@ -1492,7 +1859,7 @@ impl InkCanvas {
     pub fn select_pen(&self) {
         {
             let mut st = self.imp().state.borrow_mut();
-            if st.mode != Mode::Idle || (st.tool == Tool::Pen && !st.selecting && !st.picking) {
+            if st.mode != Mode::Idle || st.transform.is_some() || (st.tool == Tool::Pen && !st.selecting && !st.picking) {
                 return;
             }
             st.tool = Tool::Pen;
@@ -1509,7 +1876,7 @@ impl InkCanvas {
     pub fn toggle_lasso(&self) {
         {
             let mut st = self.imp().state.borrow_mut();
-            if st.mode != Mode::Idle {
+            if st.mode != Mode::Idle || st.transform.is_some() {
                 return;
             }
             st.selecting = !st.selecting;
@@ -1525,7 +1892,7 @@ impl InkCanvas {
     pub fn select_all(&self) {
         {
             let mut st = self.imp().state.borrow_mut();
-            if st.mode != Mode::Idle {
+            if st.mode != Mode::Idle || st.transform.is_some() {
                 return;
             }
             st.doc.select_all(); // an undo step
@@ -1537,7 +1904,7 @@ impl InkCanvas {
     pub fn deselect(&self) {
         {
             let mut st = self.imp().state.borrow_mut();
-            if st.mode != Mode::Idle {
+            if st.mode != Mode::Idle || st.transform.is_some() {
                 return;
             }
             st.doc.deselect(); // an undo step
@@ -1545,10 +1912,123 @@ impl InkCanvas {
         self.queue_draw();
     }
 
+    // ---- transform tool (Ctrl+T) ---------------------------------------------
+
+    /// Ctrl+T: pick up the selection, or with none everything drawn, and start transforming it.
+    pub fn begin_transform(&self) {
+        {
+            let mut st = self.imp().state.borrow_mut();
+            if st.mode != Mode::Idle || st.transform.is_some() {
+                return;
+            }
+            st.begin_transform();
+        }
+        self.after_transform(false);
+    }
+
+    /// Enter: apply it (resample into the canvas; one undo step). False if the tool was not
+    /// running, so the key is not ours.
+    pub fn commit_transform(&self) -> bool {
+        let changed = {
+            let mut st = self.imp().state.borrow_mut();
+            if st.transform.is_none() {
+                return false;
+            }
+            if st.mode == Mode::Xform {
+                let b = st.button;
+                st.release(b); // finish the drag first
+            }
+            let Some(t) = st.transform.take() else { return false };
+            if t.is_identity() {
+                st.doc.abort_stroke(); // nothing moved: nothing to apply, no history step
+                false
+            } else {
+                let Transform { src, xf, .. } = t;
+                st.doc.commit_lifted(src, xf)
+            }
+        };
+        self.after_transform(changed);
+        true
+    }
+
+    /// Escape: throw the transform away; the drawing is exactly as it was before Ctrl+T.
+    pub fn cancel_transform(&self) -> bool {
+        {
+            let mut st = self.imp().state.borrow_mut();
+            if st.transform.is_none() {
+                return false;
+            }
+            if st.mode == Mode::Xform {
+                st.mode = Mode::Idle;
+            }
+            st.transform = None;
+            st.doc.abort_stroke();
+        }
+        self.after_transform(false);
+        true
+    }
+
+    pub fn is_transforming(&self) -> bool {
+        self.imp().state.borrow().transform.is_some()
+    }
+
+    /// Shift went down or up (free scaling). The scale in progress follows at once.
+    pub fn set_shift(&self, held: bool) {
+        {
+            let mut st = self.imp().state.borrow_mut();
+            if st.shift == held {
+                return;
+            }
+            st.shift = held;
+            if st.mode == Mode::Xform {
+                let (x, y) = st.pointer;
+                st.xform_drag(x, y);
+            }
+        }
+        if self.is_transforming() {
+            self.queue_draw();
+        }
+    }
+
+    /// Show a short message on the canvas.
+    pub fn notice(&self, text: &str) {
+        self.imp().state.borrow_mut().say(text);
+        self.queue_draw();
+    }
+
+    /// Undo / redo while transforming walk the saved positions. True if the tool is running
+    /// (then the document's own history is not touched).
+    fn step_transform(&self, forward: bool) -> bool {
+        {
+            let mut guard = self.imp().state.borrow_mut();
+            let st: &mut State = &mut guard;
+            let Some(t) = st.transform.as_mut() else { return false };
+            if st.mode == Mode::Xform {
+                return true; // mid-drag: the let-go makes the step
+            }
+            let moved = if forward { t.redo() } else { t.undo() };
+            if !moved && !forward {
+                st.say("Nothing more to undo in this transform (Esc cancels it)");
+            }
+        }
+        self.queue_draw();
+        true
+    }
+
+    /// The title, dock and cursor follow the tool coming and going.
+    fn after_transform(&self, _changed: bool) {
+        self.refresh_cursor();
+        self.queue_draw();
+        self.notify_changed(); // dirty mark and the tool's name in the title
+        self.notify_tool_changed();
+    }
+
     /// Name of the active tool when it isn't the plain pen (for the title bar).
     pub fn tool_label(&self) -> Option<&'static str> {
         let st = self.imp().state.borrow();
-        if st.picking {
+        if st.transform.is_some() {
+            Some("transform")
+        } else if st.picking {
             Some("picker")
         } else if st.selecting {
             Some("lasso")
@@ -1564,6 +2044,8 @@ impl InkCanvas {
             let mut st = self.imp().state.borrow_mut();
             // The old drawing (every tile, texture and undo patch) is freed right here.
             st.doc = doc;
+            st.transform = None; // (its lifted pixels belonged to the old drawing)
+            st.notice = None;
             st.lasso.clear();
             st.sel_cache = None;
             let (cw, ch) = (st.doc.width() as f64, st.doc.height() as f64);

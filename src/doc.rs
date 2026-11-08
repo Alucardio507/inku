@@ -36,6 +36,7 @@
 use crate::raster::{hull_rows, IRect};
 use crate::tool::{pixel, Ink};
 use crate::select::Selection;
+use crate::transform::Xf;
 use gtk4::{cairo, gdk, glib};
 use std::collections::VecDeque;
 
@@ -235,7 +236,7 @@ fn clamp_outside(buf: &mut [u32], tx: i32, ty: i32, tw: i32, th: i32, cw: i32, c
     }
 }
 
-fn as_bytes(p: &[u32]) -> &[u8] {
+pub(crate) fn as_bytes(p: &[u32]) -> &[u8] {
     // SAFETY: u32 -> u8 never violates alignment or validity; length is scaled by 4.
     unsafe { std::slice::from_raw_parts(p.as_ptr() as *const u8, p.len() * 4) }
 }
@@ -338,6 +339,82 @@ struct Entry {
     /// The selection this entry swaps in (`None` = the entry doesn't touch the selection).
     sel: Option<Box<Selection>>,
     bytes: usize,
+}
+
+/// What a transform session was started on (shown in its information panel).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// No selection: everything that is drawn.
+    Layer,
+    /// Select all.
+    All,
+    /// A lasso selection made of this many shapes.
+    Lasso(usize),
+}
+
+/// Why nothing was picked up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiftError {
+    /// Nothing is drawn (and nothing is selected).
+    Empty,
+    TooLarge,
+}
+
+/// More pixels than this are not picked up (the floating bitmap is stored densely, 4 bytes each).
+const MAX_LIFT_PIXELS: i64 = 100_000_000;
+
+/// The pixels a transform picked up. The canvas no longer holds them: they come back through
+/// `Doc::commit_lifted` (or `Doc::abort_stroke`).
+pub struct Lifted {
+    /// Where they were (canvas coordinates).
+    pub bounds: IRect,
+    /// `bounds` wide and tall, premultiplied; blank wherever nothing was picked up.
+    pub pix: Vec<u32>,
+    pub what: Source,
+    /// The selection's outlines (canvas coordinates) to carry along; `None` = no selection.
+    pub shapes: Option<Vec<Vec<(f32, f32)>>>,
+    /// The selection as it was, for the one history step this makes (`None` = there was none).
+    before: Option<Box<Selection>>,
+}
+
+impl Lifted {
+    pub fn size(&self) -> (i32, i32) {
+        (self.bounds.x1 - self.bounds.x0, self.bounds.y1 - self.bounds.y0)
+    }
+}
+
+/// Premultiplied "source over destination" for one pixel.
+#[inline]
+fn over(src: u32, dst: u32) -> u32 {
+    let s = src.to_ne_bytes();
+    match s[3] {
+        255 => src,
+        0 => dst,
+        sa => {
+            let ia = 255 - sa as u32;
+            let d = dst.to_ne_bytes();
+            let c = |s: u8, d: u8| {
+                let t = d as u32 * ia + 128;
+                (s as u32 + ((t + (t >> 8)) >> 8)).min(255) as u8
+            };
+            u32::from_ne_bytes([c(s[0], d[0]), c(s[1], d[1]), c(s[2], d[2]), c(s[3], d[3])])
+        }
+    }
+}
+
+/// The smallest rectangle holding every non-blank pixel of one tile (canvas coordinates).
+fn tile_bounds(pix: &[u32], tx: i32, ty: i32, cw: i32, ch: i32) -> Option<IRect> {
+    let (w, h) = (TILE.min(cw - tx * TILE).max(0), TILE.min(ch - ty * TILE).max(0));
+    let mut b = IRect::EMPTY;
+    for ly in 0..h {
+        let start = ((ly + GUTTER) * BUF + GUTTER) as usize;
+        let row = &pix[start..start + w as usize];
+        let Some(first) = row.iter().position(|&v| v != 0) else { continue };
+        let last = row.iter().rposition(|&v| v != 0).unwrap_or(first);
+        let y = ty * TILE + ly;
+        b = b.union(IRect { x0: tx * TILE + first as i32, y0: y, x1: tx * TILE + last as i32 + 1, y1: y + 1 });
+    }
+    (b.x1 > b.x0).then_some(b)
 }
 
 /// Raw tile pixels, built off the main thread when opening a file.
@@ -820,6 +897,12 @@ impl Doc {
 
     /// Finishes the stroke. Returns true if it changed any pixel (a history entry was made).
     pub fn end_stroke(&mut self) -> bool {
+        self.finish_stroke(None)
+    }
+
+    /// `end_stroke`, and the same history entry also swaps the selection with `sel` (the
+    /// selection as it was before the stroke). Even a stroke that changed no pixel is a step then.
+    fn finish_stroke(&mut self, sel: Option<Box<Selection>>) -> bool {
         if !self.in_stroke {
             return false;
         }
@@ -848,14 +931,183 @@ impl Doc {
             par_map(&diffs, diff_patch).into_iter().flatten().collect()
         };
         if patches.is_empty() {
-            return false;
+            return match sel {
+                Some(sel) => {
+                    let id = self.state_id(); // the pixels did not change
+                    self.push_entry(id, Vec::new(), Some(sel));
+                    true
+                }
+                None => false,
+            };
         }
         // Sorted by tile: `swap` can then hand every patch its tile in one walk over the grid.
         patches.sort_unstable_by_key(|p| p.tile);
         let id = self.next_id;
         self.next_id += 1;
-        self.push_entry(id, patches, None);
+        self.push_entry(id, patches, sel);
         true
+    }
+
+    /// Drops the stroke in progress as if it never happened: every tile it touched gets its
+    /// saved copy back, and there is no history entry (what could be redone still can).
+    pub fn abort_stroke(&mut self) {
+        if !self.in_stroke {
+            return;
+        }
+        self.in_stroke = false;
+        for idx in std::mem::take(&mut self.touched) {
+            let Some(tile) = self.tiles[idx].as_mut() else { continue };
+            match std::mem::replace(&mut tile.backup, Backup::None) {
+                Backup::Copy(before) => tile.pix = before,
+                Backup::Blank => tile.pix.fill(0),
+                Backup::None => continue,
+            }
+            tile.touch = IRect::EMPTY;
+            tile.dirty = true;
+            tile.upload = None;
+            tile.damage = IRect::EMPTY; // empty + dirty = the whole tile is new
+        }
+    }
+
+    // ---- transform ---------------------------------------------------------
+
+    /// The smallest rectangle holding everything that is drawn (`None`: nothing is).
+    fn content_bounds(&self) -> Option<IRect> {
+        let (tw, cw, ch) = (self.tw, self.w, self.h);
+        let items: Vec<(i32, i32, &[u32])> = self
+            .tiles
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| t.as_ref().map(|t| (i as i32 % tw, i as i32 / tw, t.pix.as_slice())))
+            .collect();
+        let all = par_map(&items, |&(tx, ty, pix)| tile_bounds(pix, tx, ty, cw, ch));
+        let b = all.into_iter().flatten().fold(IRect::EMPTY, |a, r| a.union(r));
+        (b.x1 > b.x0).then_some(b)
+    }
+
+    /// Picks up what the transform tool works on: the selected pixels, or with no selection
+    /// everything drawn. They leave the canvas (the hole is what stays) and come back as a
+    /// floating bitmap. The stroke this opens stays open until `commit_lifted` (one history
+    /// step for the whole session) or `abort_stroke` (nothing happened).
+    pub fn lift(&mut self) -> Result<Lifted, LiftError> {
+        self.end_stroke();
+        let selected = self.sel.is_active();
+        let found = if selected { self.sel.bounds() } else { self.content_bounds() };
+        let bounds = found.ok_or(LiftError::Empty)?;
+        let (bw, bh) = ((bounds.x1 - bounds.x0) as i64, (bounds.y1 - bounds.y0) as i64);
+        if bw * bh > MAX_LIFT_PIXELS {
+            return Err(LiftError::TooLarge);
+        }
+        let (bw, bh) = (bw as usize, bh as usize);
+        let mut pix = vec![0u32; bw * bh];
+        let at = |x: i32, y: i32| (y - bounds.y0) as usize * bw + (x - bounds.x0) as usize;
+
+        self.begin_stroke();
+        let mut runs: Vec<(i32, i32)> = Vec::new();
+        for y in bounds.y0..bounds.y1 {
+            runs.clear();
+            if selected {
+                self.sel.runs(y, bounds.x0, bounds.x1, &mut |a, b| runs.push((a, b)));
+            } else {
+                runs.push((bounds.x0, bounds.x1));
+            }
+            for &(a, b) in &runs {
+                // Copy, one tile's worth of the run at a time, and blank those pixels where
+                // there was anything to blank (a tile that is not there needs nothing).
+                let mut x = a;
+                while x < b {
+                    let end = ((x / TILE + 1) * TILE).min(b);
+                    let mut any = false;
+                    for xx in x..end {
+                        let v = self.pixel_at(xx, y);
+                        pix[at(xx, y)] = v;
+                        any |= v != 0;
+                    }
+                    if any {
+                        self.fill_span_raw(y, x, end, Ink::solid(0));
+                    }
+                    x = end;
+                }
+            }
+        }
+
+        let (what, shapes, before) = if selected {
+            let shapes = if self.sel.is_all() || self.sel.shapes().is_empty() {
+                let (x0, y0, x1, y1) = (bounds.x0 as f32, bounds.y0 as f32, bounds.x1 as f32, bounds.y1 as f32);
+                vec![vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1)]]
+            } else {
+                self.sel.shapes().to_vec()
+            };
+            let what = if self.sel.is_all() { Source::All } else { Source::Lasso(shapes.len()) };
+            (what, Some(shapes), Some(Box::new(self.sel.clone())))
+        } else {
+            (Source::Layer, None, None)
+        };
+        Ok(Lifted { bounds, pix, what, shapes, before })
+    }
+
+    /// Writes the pixels of one row, starting at x = `xa`, over what the canvas holds there
+    /// (premultiplied source-over), in every tile buffer that contains them.
+    fn blend_row(&mut self, y: i32, xa: i32, row: &[u32]) {
+        let xb = xa + row.len() as i32;
+        if row.is_empty() || y < 0 || y >= self.h || xa < 0 || xb > self.w {
+            return;
+        }
+        let tx0 = fdiv(xa - GUTTER, TILE).max(0);
+        let tx1 = fdiv(xb - 1 + GUTTER, TILE).min(self.tw - 1);
+        let ty0 = fdiv(y - GUTTER, TILE).max(0);
+        let ty1 = fdiv(y + GUTTER, TILE).min(self.th - 1);
+        for ty in ty0..=ty1 {
+            let ly = y - (ty * TILE - GUTTER);
+            for tx in tx0..=tx1 {
+                let ox = tx * TILE - GUTTER;
+                let (lx0, lx1) = (xa.max(ox) - ox, xb.min(ox + BUF) - ox);
+                if lx0 >= lx1 {
+                    continue;
+                }
+                let src = &row[(ox + lx0 - xa) as usize..(ox + lx1 - xa) as usize];
+                let idx = (ty * self.tw + tx) as usize;
+                let tile = self.tile_for_write(idx, IRect { x0: lx0, y0: ly, x1: lx1, y1: ly + 1 });
+                let base = (ly * BUF) as usize;
+                for (d, &s) in tile.pix[base + lx0 as usize..base + lx1 as usize].iter_mut().zip(src) {
+                    *d = over(s, *d);
+                }
+            }
+        }
+    }
+
+    /// Puts a lifted bitmap back, where `xf` says (nearest-neighbour resampling, over whatever
+    /// is there, cut off at the canvas edge), moves the selection's outline along with it, and
+    /// closes the session's stroke: ONE history step that undoes all of it, the lift included.
+    /// Returns true if a history step was made.
+    pub fn commit_lifted(&mut self, lifted: Lifted, xf: Xf) -> bool {
+        let (sw, sh) = lifted.size();
+        let (xa, xb, ya, yb) = (xf.l.max(0), xf.r.min(self.w), xf.t.max(0), xf.b.min(self.h));
+        if xa < xb && ya < yb {
+            let cols = xf.src_cols(sw, xa, xb);
+            let mut row = vec![0u32; (xb - xa) as usize];
+            for y in ya..yb {
+                let v = xf.src_row(sh, y) as usize;
+                let src = &lifted.pix[v * sw as usize..(v + 1) * sw as usize];
+                let mut any = false;
+                for (o, &u) in row.iter_mut().zip(&cols) {
+                    *o = src[u as usize];
+                    any |= *o != 0;
+                }
+                if any {
+                    self.blend_row(y, xa, &row);
+                }
+            }
+        }
+        // The selection goes where the picture went (edit in place, so its version keeps counting up).
+        if let Some(shapes) = &lifted.shapes {
+            self.sel.clear();
+            for poly in shapes {
+                let moved: Vec<(f32, f32)> = poly.iter().map(|&p| xf.map_point(lifted.bounds, p)).collect();
+                self.sel.add_polygon(&moved);
+            }
+        }
+        self.finish_stroke(lifted.before)
     }
 
     /// Appends a history entry (a new action invalidates the redo branch) and trims the oldest
@@ -1594,5 +1846,150 @@ mod tests {
         for i in 0..(w * h) as usize {
             assert_eq!(&rgb[i * 3..i * 3 + 3], &rgba[i * 4..i * 4 + 3], "pixel {i}");
         }
+    }
+
+    // ---- transform tool ----
+
+    fn paint(d: &mut Doc, r: IRect, ink: u32) {
+        d.begin_stroke();
+        d.fill_rect(r, ink);
+        assert!(d.end_stroke());
+    }
+
+    #[test]
+    fn source_over_matches_the_plain_formula() {
+        let exact = |s: u32, d: u32, a: u32| (s + (d * (255 - a) + 127) / 255).min(255);
+        for a in 1..255u32 {
+            for d in (0..=255u32).step_by(3) {
+                for s in (0..=a).step_by(7) {
+                    let got = over(u32::from_ne_bytes([s as u8, s as u8, s as u8, a as u8]), u32::from_ne_bytes([d as u8; 4]))
+                        .to_ne_bytes();
+                    let want = [exact(s, d, a), exact(s, d, a), exact(s, d, a), exact(a, d, a)];
+                    assert_eq!(got.map(u32::from), want, "s={s} d={d} a={a}");
+                }
+            }
+        }
+        assert_eq!(over(INK, 0), INK); // onto blank paper the picture is unchanged, whatever its alpha
+    }
+
+    #[test]
+    fn a_transform_moves_the_picture_and_its_selection_in_one_undo_step() {
+        let mut d = Doc::new(600, 400);
+        paint(&mut d, IRect { x0: 100, y0: 100, x1: 120, y1: 110 }, INK); // inside the lasso
+        paint(&mut d, IRect { x0: 400, y0: 300, x1: 405, y1: 305 }, INK); // outside it
+        assert!(d.add_lasso(&[(90.0, 90.0), (130.0, 90.0), (130.0, 120.0), (90.0, 120.0)]));
+        let before = d.flatten_rgb();
+        let steps = d.undo.len();
+
+        let l = d.lift().expect("something is selected");
+        assert_eq!(l.bounds, IRect { x0: 90, y0: 90, x1: 130, y1: 120 });
+        assert_eq!(l.what, Source::Lasso(1));
+        assert_eq!(d.pixel_at(105, 105), 0, "lifted off the canvas");
+        assert_eq!(d.pixel_at(402, 302), INK, "what is not selected stays");
+
+        let xf = Xf::of_bounds(l.bounds).moved(200, 50);
+        assert!(d.commit_lifted(l, xf));
+        assert_eq!(d.undo.len(), steps + 1, "the whole session is one history step");
+        assert_eq!(d.pixel_at(105, 105), 0);
+        assert_eq!(d.pixel_at(305, 155), INK);
+        assert_eq!(d.pixel_at(402, 302), INK);
+        assert!(d.selection().contains(300, 150) && !d.selection().contains(100, 100));
+        let after = d.flatten_rgb();
+
+        assert!(d.undo());
+        assert_eq!(d.flatten_rgb(), before);
+        assert!(d.selection().contains(100, 100) && !d.selection().contains(300, 150));
+        assert!(d.redo());
+        assert_eq!(d.flatten_rgb(), after);
+        assert!(d.selection().contains(300, 150));
+    }
+
+    #[test]
+    fn cancelling_a_lift_changes_nothing_and_keeps_redo() {
+        let mut d = Doc::new(600, 400);
+        let a = IRect { x0: 100, y0: 100, x1: 120, y1: 110 };
+        paint(&mut d, a, INK);
+        paint(&mut d, IRect { x0: 300, y0: 200, x1: 310, y1: 210 }, INK);
+        assert!(d.undo()); // the second painting can be redone
+        let (before, id) = (d.flatten_rgb(), d.state_id());
+
+        let l = d.lift().expect("something is drawn");
+        assert_eq!(l.bounds, a, "with no selection: the bounds of what is drawn");
+        assert_eq!(l.what, Source::Layer);
+        assert!(l.shapes.is_none());
+        assert!(d.flatten_rgb().iter().all(|&b| b == 255), "everything is off the canvas");
+        d.abort_stroke();
+
+        assert_eq!(d.flatten_rgb(), before);
+        assert_eq!(d.state_id(), id);
+        assert!(d.redo(), "cancelling must not throw the redo history away");
+        assert_eq!(d.pixel_at(305, 205), INK);
+    }
+
+    #[test]
+    fn an_empty_canvas_has_nothing_to_lift() {
+        let mut d = Doc::new(300, 200);
+        assert!(matches!(d.lift(), Err(LiftError::Empty)));
+        assert!(!d.in_stroke, "a failed lift opens nothing");
+    }
+
+    #[test]
+    fn scaling_up_repeats_pixels_and_mirroring_reverses_them() {
+        let (a, b) = (pixel(10, 20, 30, 255), pixel(40, 50, 60, 255));
+        let make = || {
+            let mut d = Doc::new(300, 200);
+            paint(&mut d, IRect { x0: 10, y0: 10, x1: 11, y1: 11 }, a);
+            paint(&mut d, IRect { x0: 11, y0: 10, x1: 12, y1: 11 }, b);
+            d
+        };
+        let big = Xf { l: 50, t: 20, r: 54, b: 22, flip_x: false, flip_y: false }; // 2 x 1 -> 4 x 2
+
+        let mut d = make();
+        let l = d.lift().unwrap();
+        assert!(d.commit_lifted(l, big));
+        for y in 20..22 {
+            let row: Vec<u32> = (50..54).map(|x| d.pixel_at(x, y)).collect();
+            assert_eq!(row, vec![a, a, b, b], "row {y}");
+        }
+        assert_eq!(d.pixel_at(10, 10), 0, "the old place is empty");
+        assert_eq!(d.pixel_at(54, 20), 0);
+
+        let mut d = make();
+        let l = d.lift().unwrap();
+        assert!(d.commit_lifted(l, Xf { flip_x: true, ..big }));
+        let row: Vec<u32> = (50..54).map(|x| d.pixel_at(x, 20)).collect();
+        assert_eq!(row, vec![b, b, a, a]);
+    }
+
+    #[test]
+    fn select_all_scaled_down_selects_the_smaller_picture() {
+        let mut d = Doc::new(300, 200);
+        paint(&mut d, IRect { x0: 10, y0: 10, x1: 20, y1: 20 }, INK);
+        assert!(d.select_all());
+        let l = d.lift().unwrap();
+        assert_eq!((l.bounds, l.what), (IRect { x0: 0, y0: 0, x1: 300, y1: 200 }, Source::All));
+        assert!(d.commit_lifted(l, Xf { l: 0, t: 0, r: 150, b: 100, flip_x: false, flip_y: false }));
+        // dest pixel x shows source column 2x + 1: the block (10..20) lands on x = 5..=9
+        assert_eq!(d.pixel_at(5, 5), INK);
+        assert_eq!(d.pixel_at(9, 9), INK);
+        assert_eq!(d.pixel_at(4, 5), 0);
+        assert_eq!(d.pixel_at(10, 5), 0);
+        assert_eq!(d.pixel_at(15, 15), 0);
+        assert!(d.selection().contains(149, 99) && !d.selection().contains(150, 50));
+    }
+
+    #[test]
+    fn a_picture_dragged_off_the_canvas_is_cut_off_and_undo_brings_it_back() {
+        let mut d = Doc::new(300, 200);
+        paint(&mut d, IRect { x0: 10, y0: 10, x1: 30, y1: 30 }, INK);
+        let before = d.flatten_rgb();
+        let l = d.lift().unwrap();
+        let xf = Xf::of_bounds(l.bounds).moved(-20, 0); // half of it hangs over the left edge
+        assert!(d.commit_lifted(l, xf));
+        assert_eq!(d.pixel_at(0, 15), INK);
+        assert_eq!(d.pixel_at(9, 15), INK);
+        assert_eq!(d.pixel_at(10, 15), 0);
+        assert!(d.undo());
+        assert_eq!(d.flatten_rgb(), before);
     }
 }
