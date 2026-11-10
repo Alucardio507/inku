@@ -77,6 +77,10 @@ const HANDLE_SIZE: f32 = 9.0;
 const EDGE_HANDLE_MIN: f64 = 28.0;
 /// How long a short message stays on screen, in microseconds.
 const NOTICE_US: i64 = 3_000_000;
+/// The round apply / cancel buttons next to the transform box: size, gap, and padding of their pill.
+const BTN: f32 = 34.0;
+const BTN_GAP: f32 = 8.0;
+const BTN_PAD: f32 = 6.0;
 /// The accent colour of the transform tool's overlay.
 const ACCENT: (f32, f32, f32) = (0.2, 0.55, 1.0);
 
@@ -136,6 +140,8 @@ pub(crate) struct State {
     transform: Option<Transform>,
     /// Shift is held (free, non-uniform scaling).
     shift: bool,
+    /// A press on one of the round buttons (`Hit::Apply` / `Hit::Cancel`), for the widget to carry out.
+    xform_action: Option<Hit>,
     /// A short message for the user and when it was shown (`glib::monotonic_time`).
     notice: Option<(String, i64)>,
     mode: Mode,
@@ -206,6 +212,22 @@ fn enter_canvas_space(snap: &gtk::Snapshot, v: &View) {
     snap.scale(v.sx() as f32, v.sy() as f32);
 }
 
+/// A filled rounded rectangle.
+fn rounded(snap: &gtk::Snapshot, r: graphene::Rect, radius: f32, fill: &gdk::RGBA) {
+    snap.push_rounded_clip(&gsk::RoundedRect::from_rect(r, radius));
+    snap.append_color(fill, &r);
+    snap.pop();
+}
+
+/// The look of every floating panel: dark, rounded, a soft shadow and a hairline edge.
+fn card(snap: &gtk::Snapshot, r: graphene::Rect, radius: f32) {
+    let rr = gsk::RoundedRect::from_rect(r, radius);
+    snap.append_outset_shadow(&rr, &gdk::RGBA::new(0.0, 0.0, 0.0, 0.35), 0.0, 4.0, 0.0, 14.0);
+    rounded(snap, r, radius, &gdk::RGBA::new(0.11, 0.12, 0.14, 0.92));
+    let edge = || gdk::RGBA::new(1.0, 1.0, 1.0, 0.10);
+    snap.append_border(&rr, &[1.0; 4], &[edge(), edge(), edge(), edge()]);
+}
+
 /// Does handle `h` exist on a box whose edges look `across` (horizontal) and `down` (vertical)
 /// pixels long on screen? The middle handle of a very short edge would sit on its corners.
 fn handle_shown(h: Handle, across: f64, down: f64) -> bool {
@@ -232,6 +254,7 @@ impl State {
             sel_cache: None,
             transform: None,
             shift: false,
+            xform_action: None,
             notice: None,
             mode: Mode::Idle,
             button: 0,
@@ -292,43 +315,51 @@ impl State {
         Some((over_white(r), over_white(g), over_white(b)))
     }
 
-    /// While the picker is armed: its name next to the pointer, with a swatch of the colour a
-    /// click would take and its hex code (nothing but the name when off the canvas).
+    /// While the picker is armed: a small card next to the pointer with a swatch of the colour a
+    /// click would take and its hex code (just the name when off the canvas), and a ring round
+    /// the exact pixel.
     fn draw_picker_overlay(&self, snap: &gtk::Snapshot, label: &gtk::pango::Layout, widget: (i32, i32)) {
         if !self.inside || self.space || self.mode == Mode::Pan {
             return;
         }
         let (x, y) = (self.pointer.0.round() as f32, self.pointer.1.round() as f32);
         let colour = self.color_at(self.pointer.0, self.pointer.1);
-        label.set_text(&match colour {
-            Some((r, g, b)) => format!("Picker\n#{r:02X}{g:02X}{b:02X}"),
-            None => "Picker".to_string(),
+        label.set_markup(&match colour {
+            Some((r, g, b)) => format!(
+                "<span size=\"small\" foreground=\"#9aa0a6\">Picker</span>\n<tt><b>#{r:02X}{g:02X}{b:02X}</b></tt>"
+            ),
+            None => "<span foreground=\"#9aa0a6\">Picker</span>".to_string(),
         });
         let (tw, th) = label.pixel_size();
         let (tw, th) = (tw as f32, th as f32);
-        let (swatch, pad, gap) = (22.0_f32, 6.0_f32, 8.0_f32);
+        let (swatch, pad, gap) = (30.0_f32, 8.0_f32, 10.0_f32);
         let sw = if colour.is_some() { swatch + gap } else { 0.0 };
-        let (w, h) = (pad + sw + tw + pad, pad + th.max(swatch) + pad);
+        let (w, h) = (pad + sw + tw + pad + 2.0, 2.0 * pad + th.max(swatch));
         // Below and to the right of the pointer; flipped to the other side near the window's edge.
-        let px = if x + 16.0 + w > widget.0 as f32 { x - 16.0 - w } else { x + 16.0 };
-        let py = if y + 16.0 + h > widget.1 as f32 { y - 16.0 - h } else { y + 16.0 };
-        snap.append_color(&gdk::RGBA::new(0.0, 0.0, 0.0, 0.78), &graphene::Rect::new(px, py, w, h));
+        let px = if x + 18.0 + w > widget.0 as f32 { x - 18.0 - w } else { x + 18.0 };
+        let py = if y + 18.0 + h > widget.1 as f32 { y - 18.0 - h } else { y + 18.0 };
+        card(snap, graphene::Rect::new(px, py, w, h), 12.0);
         let mut tx = px + pad;
         if let Some((r, g, b)) = colour {
             let sy = py + (h - swatch) * 0.5;
-            snap.append_color(&gdk::RGBA::new(1.0, 1.0, 1.0, 1.0), &graphene::Rect::new(tx - 1.0, sy - 1.0, swatch + 2.0, swatch + 2.0));
+            let sq = graphene::Rect::new(tx, sy, swatch, swatch);
             let c = gdk::RGBA::new(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0);
-            snap.append_color(&c, &graphene::Rect::new(tx, sy, swatch, swatch));
+            rounded(snap, sq, 8.0, &c);
+            let edge = || gdk::RGBA::new(1.0, 1.0, 1.0, 0.35);
+            snap.append_border(&gsk::RoundedRect::from_rect(sq, 8.0), &[1.0; 4], &[edge(), edge(), edge(), edge()]);
             tx += swatch + gap;
         }
         snap.save();
         snap.translate(&graphene::Point::new(tx, py + (h - th) * 0.5));
         snap.append_layout(label, &gdk::RGBA::new(1.0, 1.0, 1.0, 1.0));
         snap.restore();
-        // A small crosshair dot at the exact pixel (the system cursor is a crosshair too).
-        let dot = |half: f32, c: gdk::RGBA| snap.append_color(&c, &graphene::Rect::new(x - half, y - half, 2.0 * half, 2.0 * half));
-        dot(2.0, gdk::RGBA::new(0.0, 0.0, 0.0, 1.0));
-        dot(1.0, gdk::RGBA::new(1.0, 1.0, 1.0, 1.0));
+        // A ring (dark outside, light inside) around the pixel the click would take.
+        let ring = |r: f32, c: gdk::RGBA| {
+            let rr = gsk::RoundedRect::from_rect(graphene::Rect::new(x - r, y - r, 2.0 * r, 2.0 * r), r);
+            snap.append_border(&rr, &[1.5; 4], &[c.clone(), c.clone(), c.clone(), c]);
+        };
+        ring(6.0, gdk::RGBA::new(0.0, 0.0, 0.0, 0.75));
+        ring(4.5, gdk::RGBA::new(1.0, 1.0, 1.0, 0.95));
     }
 
     /// The tool the next touch would use: the pen's eraser end if it hovers, else the selected tool.
@@ -553,6 +584,14 @@ impl State {
     fn hit_test(&self, x: f64, y: f64) -> Hit {
         let Some(t) = self.transform.as_ref() else { return Hit::Body };
         let v = self.view;
+        if let Some(pos) = self.xform_buttons() {
+            for (i, (bx, by)) in pos.into_iter().enumerate() {
+                let (bx, by) = (bx as f64, by as f64);
+                if x >= bx && x <= bx + BTN as f64 && y >= by && y <= by + BTN as f64 {
+                    return if i == 0 { Hit::Cancel } else { Hit::Apply };
+                }
+            }
+        }
         let (across, down) = self.edge_lengths(&t.xf);
         let mut best: Option<(f64, Handle)> = None;
         for h in Handle::ALL {
@@ -587,8 +626,10 @@ impl State {
     fn transform_cursor(&self) -> &'static str {
         let Some(t) = self.transform.as_ref() else { return "none" };
         let hit = t.drag.map_or(t.hover, |d| d.hit);
-        let Hit::Handle(h) = hit else {
-            return if t.drag.is_some() { "grabbing" } else { "move" };
+        let h = match hit {
+            Hit::Handle(h) => h,
+            Hit::Apply | Hit::Cancel => return "pointer",
+            Hit::Body => return if t.drag.is_some() { "grabbing" } else { "move" },
         };
         let (v, xf) = (self.view, t.xf);
         let c = v.to_screen((xf.l + xf.r) as f64 * 0.5, (xf.t + xf.b) as f64 * 0.5);
@@ -609,6 +650,10 @@ impl State {
     /// Left button / pen tip went down while transforming: grab a handle, or the picture.
     fn begin_xform_drag(&mut self, x: f64, y: f64) {
         let hit = self.hit_test(x, y);
+        if matches!(hit, Hit::Apply | Hit::Cancel) {
+            self.xform_action = Some(hit); // carried out by the widget, which can reach the document
+            return;
+        }
         let start = self.view.to_canvas(x, y);
         let Some(t) = self.transform.as_mut() else { return };
         t.drag = Some(Drag { hit, start, xf0: t.xf });
@@ -625,8 +670,8 @@ impl State {
         let Some(d) = t.drag else { return };
         let (dx, dy) = (cx - d.start.0, cy - d.start.1);
         t.xf = match d.hit {
-            Hit::Body => d.xf0.moved(dx.round() as i32, dy.round() as i32),
             Hit::Handle(h) => d.xf0.scaled(h, dx, dy, free),
+            _ => d.xf0.moved(dx.round() as i32, dy.round() as i32),
         };
     }
 
@@ -753,7 +798,7 @@ impl State {
         let (across, down) = self.edge_lengths(&xf);
         let lit = match t.drag.map_or(t.hover, |d| d.hit) {
             Hit::Handle(h) => Some(h),
-            Hit::Body => None,
+            _ => None,
         };
         let half = HANDLE_SIZE * 0.5;
         for h in Handle::ALL {
@@ -763,26 +808,83 @@ impl State {
             let p = xf.handle_point(h);
             let (sx, sy) = v.to_screen(p.0, p.1);
             let (sx, sy) = (sx.round() as f32, sy.round() as f32);
-            snap.append_color(&rgba(black, 0.9), &graphene::Rect::new(sx - half - 1.0, sy - half - 1.0, HANDLE_SIZE + 2.0, HANDLE_SIZE + 2.0));
+            let r = half + 1.5;
+            rounded(snap, graphene::Rect::new(sx - r, sy - r, 2.0 * r, 2.0 * r), r, &rgba(black, 0.55));
             let fill = if Some(h) == lit { rgba(accent, 1.0) } else { rgba(white, 1.0) };
-            snap.append_color(&fill, &graphene::Rect::new(sx - half, sy - half, HANDLE_SIZE, HANDLE_SIZE));
+            rounded(snap, graphene::Rect::new(sx - half, sy - half, HANDLE_SIZE, HANDLE_SIZE), half, &fill);
         }
 
-        // The information panel, bottom centre.
-        hud.set_width((widget.0 - 48).max(240) * gtk::pango::SCALE);
+        // The round buttons next to the box.
+        if let Some(pos) = self.xform_buttons() {
+            let (x0, y0) = pos[0];
+            let pill = graphene::Rect::new(x0 - BTN_PAD, y0 - BTN_PAD, 2.0 * BTN + BTN_GAP + 2.0 * BTN_PAD, BTN + 2.0 * BTN_PAD);
+            card(snap, pill, pill.height() * 0.5);
+            let hovered = t.drag.is_none().then_some(t.hover);
+            for (i, (bx, by)) in pos.into_iter().enumerate() {
+                let apply = i == 1;
+                let lit = hovered == Some(if apply { Hit::Apply } else { Hit::Cancel });
+                let fill = match (apply, lit) {
+                    (true, false) => rgba(accent, 1.0),
+                    (true, true) => rgba((0.4, 0.68, 1.0), 1.0),
+                    (false, false) => rgba(white, 0.10),
+                    (false, true) => rgba(white, 0.24),
+                };
+                rounded(snap, graphene::Rect::new(bx, by, BTN, BTN), BTN * 0.5, &fill);
+                // The glyph, drawn as lines so it does not depend on a font.
+                let (cx, cy) = (bx + BTN * 0.5, by + BTN * 0.5);
+                let b = gsk::PathBuilder::new();
+                if apply {
+                    b.move_to(cx - 6.5, cy + 0.5);
+                    b.line_to(cx - 2.0, cy + 5.0);
+                    b.line_to(cx + 6.5, cy - 5.0);
+                } else {
+                    b.move_to(cx - 5.0, cy - 5.0);
+                    b.line_to(cx + 5.0, cy + 5.0);
+                    b.move_to(cx + 5.0, cy - 5.0);
+                    b.line_to(cx - 5.0, cy + 5.0);
+                }
+                let stroke = gsk::Stroke::new(2.4);
+                stroke.set_line_cap(gsk::LineCap::Round);
+                stroke.set_line_join(gsk::LineJoin::Round);
+                snap.append_stroke(&b.to_path(), &stroke, &rgba(white, 1.0));
+            }
+        }
+
+        // The information panel, bottom left.
+        hud.set_width(((widget.0 - 48).max(240) * gtk::pango::SCALE).min(420 * gtk::pango::SCALE));
         hud.set_wrap(gtk::pango::WrapMode::WordChar);
         hud.set_markup(&t.hud(self.shift));
         let (tw, th) = hud.pixel_size();
-        let (tw, th, pad) = (tw as f32, th as f32, 10.0_f32);
-        let (w, h) = (tw + 2.0 * pad, th + 2.0 * pad);
-        let px = ((widget.0 as f32 - w) * 0.5).max(4.0);
-        let py = (widget.1 as f32 - h - 16.0).max(4.0);
-        snap.append_color(&rgba(black, 0.8), &graphene::Rect::new(px, py, w, h));
-        snap.append_color(&rgba(accent, 1.0), &graphene::Rect::new(px, py, w, 3.0));
+        let (tw, th, pad) = (tw as f32, th as f32, 14.0_f32);
+        let r = graphene::Rect::new(16.0, (widget.1 as f32 - th - 2.0 * pad - 16.0).max(4.0), tw + 2.0 * pad, th + 2.0 * pad);
+        card(snap, r, 12.0);
         snap.save();
-        snap.translate(&graphene::Point::new(px + pad, py + pad));
+        snap.translate(&graphene::Point::new(r.x() + pad, r.y() + pad));
         snap.append_layout(hud, &rgba(white, 1.0));
         snap.restore();
+    }
+
+    /// Where the cancel and apply buttons go (top-left of each, screen pixels): centred under
+    /// the box, or above it, or in it, whichever fits the window.
+    fn xform_buttons(&self) -> Option<[(f32, f32); 2]> {
+        let t = self.transform.as_ref()?;
+        let (v, xf) = (self.view, t.xf);
+        let pts = [(xf.l, xf.t), (xf.r, xf.t), (xf.r, xf.b), (xf.l, xf.b)].map(|(x, y)| v.to_screen(x as f64, y as f64));
+        let min = |f: fn(&(f64, f64)) -> f64| pts.iter().map(f).fold(f64::MAX, f64::min) as f32;
+        let max = |f: fn(&(f64, f64)) -> f64| pts.iter().map(f).fold(f64::MIN, f64::max) as f32;
+        let (x0, x1, y0, y1) = (min(|p| p.0), max(|p| p.0), min(|p| p.1), max(|p| p.1));
+        let (w, h) = (self.last_size.0 as f32, self.last_size.1 as f32);
+        let total = 2.0 * BTN + BTN_GAP;
+        let x = ((x0 + x1) * 0.5 - total * 0.5).clamp(BTN_PAD + 4.0, (w - total - BTN_PAD - 4.0).max(BTN_PAD + 4.0));
+        let reach = 24.0 + BTN_PAD; // clear of the handles
+        let y = if y1 + reach + BTN + BTN_PAD <= h {
+            y1 + reach
+        } else if y0 - reach - BTN - BTN_PAD >= 44.0 {
+            y0 - reach - BTN
+        } else {
+            ((y0 + y1) * 0.5 - BTN * 0.5).clamp(44.0, (h - BTN - BTN_PAD - 4.0).max(44.0))
+        };
+        Some([(x, y), (x + BTN + BTN_GAP, y)])
     }
 
     /// A short message (see `say`), top centre, below the window's title strip.
@@ -790,13 +892,11 @@ impl State {
         let Some((text, _)) = self.notice.as_ref() else { return };
         label.set_text(text);
         let (tw, th) = label.pixel_size();
-        let (tw, th, pad) = (tw as f32, th as f32, 10.0_f32);
-        let (w, h) = (tw + 2.0 * pad, th + 2.0 * pad);
-        let (px, py) = (((widget.0 as f32 - w) * 0.5).max(4.0), 48.0_f32);
-        snap.append_color(&gdk::RGBA::new(0.0, 0.0, 0.0, 0.82), &graphene::Rect::new(px, py, w, h));
-        snap.append_color(&gdk::RGBA::new(ACCENT.0, ACCENT.1, ACCENT.2, 1.0), &graphene::Rect::new(px, py, 3.0, h));
+        let (tw, th, pad) = (tw as f32, th as f32, 12.0_f32);
+        let r = graphene::Rect::new(((widget.0 as f32 - tw - 2.0 * pad) * 0.5).max(4.0), 48.0, tw + 2.0 * pad, th + 2.0 * pad);
+        card(snap, r, r.height() * 0.5);
         snap.save();
-        snap.translate(&graphene::Point::new(px + pad, py + pad));
+        snap.translate(&graphene::Point::new(r.x() + pad, r.y() + pad));
         snap.append_layout(label, &gdk::RGBA::new(1.0, 1.0, 1.0, 1.0));
         snap.restore();
     }
@@ -1463,6 +1563,16 @@ mod imp {
             if tool_changed {
                 obj.notify_changed(); // the title shows the tool
                 obj.notify_tool_changed();
+            }
+            let action = self.state.borrow_mut().xform_action.take();
+            match action {
+                Some(Hit::Apply) => {
+                    obj.commit_transform();
+                }
+                Some(Hit::Cancel) => {
+                    obj.cancel_transform();
+                }
+                _ => {}
             }
             if let Some((x, y)) = color_request {
                 obj.request_color(x, y);

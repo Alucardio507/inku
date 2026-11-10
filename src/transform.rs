@@ -149,11 +149,6 @@ impl Xf {
         Xf { l: nl, t: nt, r: nr, b: nb, flip_x, flip_y }
     }
 
-    /// Is canvas point (x, y) inside the box?
-    pub fn contains(&self, x: f64, y: f64) -> bool {
-        x >= self.l as f64 && x < self.r as f64 && y >= self.t as f64 && y < self.b as f64
-    }
-
     /// Where a point of the picked-up area (`src` = its canvas rectangle) lands after the
     /// transform. Used to carry the selection's outline along.
     pub fn map_point(&self, src: IRect, p: (f32, f32)) -> (f32, f32) {
@@ -200,6 +195,9 @@ pub enum Hit {
     Handle(Handle),
     /// Anywhere else: dragging moves the picture.
     Body,
+    /// The round buttons next to the box.
+    Apply,
+    Cancel,
 }
 
 /// A drag in progress.
@@ -271,44 +269,28 @@ impl Transform {
         true
     }
 
-    /// The information panel: what is being transformed, how big, where, which step.
-    /// Pango markup (only `<b>`), so it contains no `&` or `<` of its own.
+    /// The text of the information panel: just what changes while you work. Pango markup
+    /// (no `&` or `<` of its own besides tags).
     pub fn hud(&self, free: bool) -> String {
         let (sw, sh) = self.src.size();
         let xf = self.xf;
         let pct = |a: i32, b: i32| (a as f64 * 100.0 / b.max(1) as f64).round() as i64;
+        let (px, py) = (pct(xf.w(), sw), pct(xf.h(), sh));
+        let scale = if px == py { format!("{px}%") } else { format!("{px}% × {py}%") };
         let what = match self.src.what {
-            Source::Layer => "the whole layer (nothing is selected)".to_string(),
-            Source::All => "everything (select all)".to_string(),
-            Source::Lasso(1) => "the selection (1 lasso shape)".to_string(),
-            Source::Lasso(n) => format!("the selection ({n} lasso shapes)"),
+            Source::Layer => "Layer",
+            Source::All => "Everything",
+            Source::Lasso(_) => "Selection",
         };
-        let mode = if free {
-            "<b>free</b> (Shift held: width and height separately)"
-        } else {
-            "<b>uniform</b> (hold Shift for free, non-uniform scaling)"
-        };
-        let flipped = match (xf.flip_x, xf.flip_y) {
-            (false, false) => "",
-            (true, false) => "  ·  mirrored left-right",
-            (false, true) => "  ·  mirrored up-down",
-            (true, true) => "  ·  mirrored both ways",
-        };
-        let (dx, dy) = (xf.l - self.src.bounds.x0, xf.t - self.src.bounds.y0);
+        let mirrored = if xf.flip_x || xf.flip_y { "   ·   mirrored" } else { "" };
+        let dim = "#9aa0a6";
         format!(
-            "<b>TRANSFORM</b>   scaling: {mode}\n\
-             Editing {what}\n\
-             Size {w} × {h} px  ({px}% × {py}% of {sw} × {sh}){flipped}\n\
-             Position x {x}, y {y}  (moved {dx:+}, {dy:+} px)   ·   step {at} of {last}\n\
-             Drag = move  ·  drag a handle = scale  ·  <b>Enter</b> applies  ·  <b>Esc</b> cancels  ·  Ctrl+Z / Ctrl+Y = step back / forward",
+            "<b>Transform</b>  <span foreground=\"{dim}\">{what}</span>   <span foreground=\"#8ab4f8\"><b>{mode}</b></span>\n\
+             {w} × {h} px   ·   {scale}{mirrored}\n\
+             <span size=\"small\" foreground=\"{dim}\">Shift  free scale     Enter  apply     Esc  cancel</span>",
+            mode = if free { "Free" } else { "Uniform" },
             w = xf.w(),
             h = xf.h(),
-            px = pct(xf.w(), sw),
-            py = pct(xf.h(), sh),
-            x = xf.l,
-            y = xf.t,
-            at = self.at,
-            last = self.steps.len() - 1,
         )
     }
 }
