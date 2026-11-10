@@ -350,6 +350,8 @@ pub enum Source {
     All,
     /// A lasso selection made of this many shapes.
     Lasso(usize),
+    /// Pasted from the clipboard (nothing was lifted).
+    Paste,
 }
 
 /// Why nothing was picked up.
@@ -381,6 +383,27 @@ impl Lifted {
     pub fn size(&self) -> (i32, i32) {
         (self.bounds.x1 - self.bounds.x0, self.bounds.y1 - self.bounds.y0)
     }
+
+    /// The same pixels (and selection outline, relative to their corner) as a clipboard entry.
+    pub fn to_clip(&self) -> Clip {
+        let (w, h) = self.size();
+        let (ox, oy) = (self.bounds.x0 as f32, self.bounds.y0 as f32);
+        let shapes = self
+            .shapes
+            .as_ref()
+            .map(|all| all.iter().map(|poly| poly.iter().map(|&(x, y)| (x - ox, y - oy)).collect()).collect());
+        Clip { w, h, pix: self.pix.clone(), shapes }
+    }
+}
+
+/// What Ctrl+C / Ctrl+X keep: a picture, and the outline of the selection it came from
+/// (relative to its top-left corner; `None` if nothing was selected).
+#[derive(Clone)]
+pub struct Clip {
+    pub w: i32,
+    pub h: i32,
+    pub pix: Vec<u32>,
+    pub shapes: Option<Vec<Vec<(f32, f32)>>>,
 }
 
 /// Premultiplied "source over destination" for one pixel.
@@ -1044,6 +1067,26 @@ impl Doc {
             (Source::Layer, None, None)
         };
         Ok(Lifted { bounds, pix, what, shapes, before })
+    }
+
+    /// Starts a paste: the clipboard's picture floats with its top-left corner at (x, y), like a
+    /// lift that took nothing off the canvas. Applying it (`commit_lifted`) draws it and selects
+    /// it, as one history step; `abort_stroke` drops it.
+    pub fn paste(&mut self, clip: &Clip, x: i32, y: i32) -> Lifted {
+        self.end_stroke();
+        self.begin_stroke();
+        let bounds = IRect { x0: x, y0: y, x1: x + clip.w, y1: y + clip.h };
+        let shapes = match &clip.shapes {
+            Some(all) => all
+                .iter()
+                .map(|poly| poly.iter().map(|&(px, py)| (px + x as f32, py + y as f32)).collect())
+                .collect(),
+            None => {
+                let (x0, y0, x1, y1) = (x as f32, y as f32, (x + clip.w) as f32, (y + clip.h) as f32);
+                vec![vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1)]]
+            }
+        };
+        Lifted { bounds, pix: clip.pix.clone(), what: Source::Paste, shapes: Some(shapes), before: Some(Box::new(self.sel.clone())) }
     }
 
     /// Writes the pixels of one row, starting at x = `xa`, over what the canvas holds there
@@ -1989,6 +2032,30 @@ mod tests {
         assert_eq!(d.pixel_at(0, 15), INK);
         assert_eq!(d.pixel_at(9, 15), INK);
         assert_eq!(d.pixel_at(10, 15), 0);
+        assert!(d.undo());
+        assert_eq!(d.flatten_rgb(), before);
+    }
+
+    #[test]
+    fn copy_then_paste_duplicates_and_undoes_in_one_step() {
+        let mut d = Doc::new(300, 200);
+        paint(&mut d, IRect { x0: 10, y0: 10, x1: 20, y1: 20 }, INK);
+        let l = d.lift().unwrap();
+        let clip = l.to_clip();
+        d.abort_stroke(); // a copy leaves the drawing alone
+        assert_eq!(d.pixel_at(15, 15), INK);
+        assert_eq!((clip.w, clip.h), (10, 10));
+
+        let before = d.flatten_rgb();
+        let steps = d.undo.len();
+        let p = d.paste(&clip, 100, 50);
+        assert_eq!(p.what, Source::Paste);
+        assert_eq!(d.pixel_at(105, 55), 0, "nothing is drawn until it is applied");
+        assert!(d.commit_lifted(p, Xf::of_bounds(IRect { x0: 100, y0: 50, x1: 110, y1: 60 })));
+        assert_eq!(d.undo.len(), steps + 1);
+        assert_eq!(d.pixel_at(15, 15), INK, "the original stays");
+        assert_eq!(d.pixel_at(105, 55), INK);
+        assert!(d.selection().contains(105, 55) && !d.selection().contains(15, 15));
         assert!(d.undo());
         assert_eq!(d.flatten_rgb(), before);
     }

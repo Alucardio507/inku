@@ -234,9 +234,10 @@ impl Transform {
         Transform { src, tex, xf, start: xf, steps: vec![xf], at: 0, drag: None, hover: Hit::Body }
     }
 
-    /// Nothing changed since the start (applying would do nothing).
-    pub fn is_identity(&self) -> bool {
-        self.xf == self.start
+    /// Nothing changed since the start, so applying would do nothing. (Never true for a paste:
+    /// that always has something to apply.)
+    pub fn is_noop(&self) -> bool {
+        self.xf == self.start && self.src.what != Source::Paste
     }
 
     /// The pen / mouse let go: remember where the picture is now (if it is somewhere new).
@@ -281,6 +282,7 @@ impl Transform {
             Source::Layer => "Layer",
             Source::All => "Everything",
             Source::Lasso(_) => "Selection",
+            Source::Paste => "Pasted",
         };
         let mirrored = if xf.flip_x || xf.flip_y { "   ·   mirrored" } else { "" };
         let dim = "#9aa0a6";

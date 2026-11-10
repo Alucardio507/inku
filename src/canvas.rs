@@ -18,7 +18,7 @@
 //!   Pen, mouse and middle-button pan share this one path.
 
 use crate::{
-    doc::{self, Doc, DocData, LiftError, Source},
+    doc::{self, Clip, Doc, DocData, LiftError, Source},
     select::Selection,
     stroke::Stroke,
     tool::{brush_px, Settings, Style, Tool, MIN_OPACITY},
@@ -63,6 +63,13 @@ const GLINT_LAYERS: [GlintLayer; 2] = [
 ];
 /// Colour of the faint tint that shows the whole selected area between the bands, and its opacity.
 const GLINT_BASE: (f32, f32, f32, f32) = (0.55, 0.65, 1.0, 0.05);
+/// While transforming, the selection's glint is warm (amber and coral) instead of violet and cyan,
+/// so what is floating is told apart at a glance from a selection at rest.
+const TRANSFORM_LAYERS: [GlintLayer; 2] = [
+    GlintLayer { tint: (1.00, 0.62, 0.18), peak: 0.22, period: 280.0, speed: 34.0, angle: 40.0 },
+    GlintLayer { tint: (1.00, 0.38, 0.52), peak: 0.13, period: 180.0, speed: 52.0, angle: 58.0 },
+];
+const TRANSFORM_BASE: (f32, f32, f32, f32) = (1.0, 0.72, 0.42, 0.06);
 /// The glint fades in over this long when the selection changes.
 const GLINT_FADE_IN: f32 = 0.35;
 /// Stops per band: the band profile is a smooth curve, this many straight pieces approximate
@@ -138,6 +145,8 @@ pub(crate) struct State {
     sel_cache: Option<SelCache>,
     /// The transform tool (Ctrl+T) is running: the picked-up pixels float over the canvas.
     transform: Option<Transform>,
+    /// What Ctrl+C / Ctrl+X kept (it outlives the drawing: it can be pasted into another one).
+    clip: Option<Clip>,
     /// Shift is held (free, non-uniform scaling).
     shift: bool,
     /// A press on one of the round buttons (`Hit::Apply` / `Hit::Cancel`), for the widget to carry out.
@@ -253,6 +262,7 @@ impl State {
             lasso: Vec::new(),
             sel_cache: None,
             transform: None,
+            clip: None,
             shift: false,
             xform_action: None,
             notice: None,
@@ -675,6 +685,40 @@ impl State {
         };
     }
 
+    /// The selection's overlay while transforming: the same glint, but warm, following the
+    /// picture as it moves and scales. (No selection, no overlay.)
+    fn draw_transform_glint(&self, snap: &gtk::Snapshot) {
+        let Some(t) = self.transform.as_ref() else { return };
+        let Some(shapes) = t.src.shapes.as_ref() else { return };
+        let (xf, from) = (t.xf, t.src.bounds);
+        let all = t.src.what == Source::All;
+        let contour = gsk::PathBuilder::new();
+        let mut fills = Vec::new();
+        let mut b = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        if all {
+            b = (xf.l as f32, xf.t as f32, xf.r as f32, xf.b as f32);
+        } else {
+            for poly in shapes {
+                let mut pts = poly.iter().map(|&p| xf.map_point(from, p));
+                let Some(first) = pts.next() else { continue };
+                let (fill, ring) = (gsk::PathBuilder::new(), &contour);
+                fill.move_to(first.0, first.1);
+                ring.move_to(first.0, first.1);
+                b = (b.0.min(first.0), b.1.min(first.1), b.2.max(first.0), b.3.max(first.1));
+                for (x, y) in pts {
+                    fill.line_to(x, y);
+                    ring.line_to(x, y);
+                    b = (b.0.min(x), b.1.min(y), b.2.max(x), b.3.max(y));
+                }
+                fill.close();
+                ring.close();
+                fills.push(fill.to_path());
+            }
+        }
+        let cache = SelCache { version: 0, contour: contour.to_path(), fills, all, bounds: b };
+        self.draw_glint(snap, &cache, 10.0, (&TRANSFORM_BASE, &TRANSFORM_LAYERS));
+    }
+
     /// The picked-up pixels over the canvas, where the transform has put them. The part that
     /// hangs over the canvas edge is dimmed: applying cuts it off.
     fn draw_floating(&self, snap: &gtk::Snapshot) {
@@ -754,29 +798,6 @@ impl State {
         let dashed = gsk::Stroke::new(1.0);
         dashed.set_dash(&[4.0, 4.0]);
         snap.append_stroke(&origin, &dashed, &rgba(black, 0.55));
-
-        // The selection's outline, carried along (marching ants).
-        if let (Some(shapes), false) = (t.src.shapes.as_ref(), t.src.what == Source::All) {
-            let path = gsk::PathBuilder::new();
-            for poly in shapes {
-                let mut pts = poly.iter().map(|&p| {
-                    let m = xf.map_point(from, p);
-                    v.to_screen(m.0 as f64, m.1 as f64)
-                });
-                let Some(first) = pts.next() else { continue };
-                path.move_to(first.0 as f32, first.1 as f32);
-                for p in pts {
-                    path.line_to(p.0 as f32, p.1 as f32);
-                }
-                path.close();
-            }
-            let path = path.to_path();
-            snap.append_stroke(&path, &gsk::Stroke::new(1.5), &rgba(white, 0.95));
-            let ants = gsk::Stroke::new(1.5);
-            ants.set_dash(&[6.0, 6.0]);
-            ants.set_dash_offset(ants_phase);
-            snap.append_stroke(&path, &ants, &rgba(black, 0.95));
-        }
 
         // The box.
         let outline = quad(xf.l as f64, xf.t as f64, xf.r as f64, xf.b as f64);
@@ -1059,6 +1080,7 @@ impl State {
         }
         self.draw_floating(snap);
         self.draw_selection(snap);
+        self.draw_transform_glint(snap);
     }
 
     /// The selection: a constant, soft diagonal glint over it, and marching ants around it.
@@ -1073,6 +1095,13 @@ impl State {
             self.sel_cache = Some(build_sel_cache(sel, self.doc.width(), self.doc.height()));
         }
         let Some(cache) = self.sel_cache.as_ref() else { return };
+        self.draw_glint(snap, cache, age, (&GLINT_BASE, &GLINT_LAYERS));
+    }
+
+    /// The selection's overlay: a faint tint, bands of light drifting across it, and marching
+    /// ants round it. `look` is the tint's colour and the bands (see `GLINT_*`, `TRANSFORM_*`).
+    fn draw_glint(&self, snap: &gtk::Snapshot, cache: &SelCache, age: f32, look: (&(f32, f32, f32, f32), &[GlintLayer; 2])) {
+        let now_us = glib::monotonic_time();
         let v = self.view;
         let z = v.zoom as f32;
 
@@ -1109,7 +1138,7 @@ impl State {
                 .into_iter()
                 .min_by(|a, b| screen_sum(a).total_cmp(&screen_sum(b)))
                 .unwrap_or((bx0, by0));
-            let (br, bg, bb, ba) = GLINT_BASE;
+            let (br, bg, bb, ba) = *look.0;
 
             // The glint is masked by the selection: first the mask (every lasso filled on its
             // own, opaque, so overlaps just stay opaque = the union), then what is masked.
@@ -1124,7 +1153,7 @@ impl State {
             }
             snap.pop();
             snap.append_color(&gdk::RGBA::new(br, bg, bb, ba * fade), &rect);
-            for layer in &GLINT_LAYERS {
+            for layer in look.1 {
                 // Soft band profile, 0 -> peak -> 0: a raised cosine (smooth at both ends and
                 // at the repeat), slightly narrowed so there are calm gaps between the bands.
                 let stops: Vec<gsk::ColorStop> = (0..=GLINT_STOPS)
@@ -2022,6 +2051,87 @@ impl InkCanvas {
         self.queue_draw();
     }
 
+    // ---- clipboard (Ctrl+C / Ctrl+X / Ctrl+V) ---------------------------------
+
+    /// Ctrl+C (or Ctrl+X with `cut`): keep the selection, or with none everything drawn.
+    /// A cut also takes it off the canvas (one undo step).
+    pub fn copy_selection(&self, cut: bool) {
+        let changed = {
+            let mut st = self.imp().state.borrow_mut();
+            if st.mode != Mode::Idle {
+                return;
+            }
+            if st.transform.is_some() {
+                st.say("Apply or cancel the transform first: Enter or Esc");
+                return;
+            }
+            match st.doc.lift() {
+                Ok(lifted) => {
+                    let (w, h) = lifted.size();
+                    st.clip = Some(lifted.to_clip());
+                    let verb = if cut { "Cut" } else { "Copied" };
+                    st.say(&format!("{verb} {w} × {h} px  ·  Ctrl+V pastes it"));
+                    if cut {
+                        st.doc.end_stroke() // the lift is the cut: one history step
+                    } else {
+                        st.doc.abort_stroke(); // a copy leaves the drawing as it was
+                        false
+                    }
+                }
+                Err(LiftError::Empty) => {
+                    st.say("Nothing to copy: nothing is drawn or selected");
+                    false
+                }
+                Err(LiftError::TooLarge) => {
+                    st.say("Too large to copy (over 100 megapixels)");
+                    false
+                }
+            }
+        };
+        self.queue_draw();
+        if changed {
+            self.notify_changed();
+        }
+    }
+
+    /// Ctrl+V: the clipboard's picture appears in the middle of the view as a transform, to be
+    /// moved and scaled, then applied (Enter) or dropped (Esc).
+    pub fn paste(&self) {
+        if self.is_transforming() {
+            self.commit_transform(); // finish the one in hand first
+        }
+        {
+            let mut st = self.imp().state.borrow_mut();
+            if st.mode != Mode::Idle {
+                return;
+            }
+            let Some(clip) = st.clip.clone() else {
+                st.say("Nothing to paste yet: copy (Ctrl+C) or cut (Ctrl+X) something first");
+                drop(st);
+                self.queue_draw();
+                return;
+            };
+            let (cx, cy) = st.view.to_canvas(st.last_size.0 as f64 * 0.5, st.last_size.1 as f64 * 0.5);
+            let (x, y) = ((cx - clip.w as f64 * 0.5).round() as i32, (cy - clip.h as f64 * 0.5).round() as i32);
+            let lifted = st.doc.paste(&clip, x, y);
+            st.picking = false;
+            st.notice = None;
+            st.transform = Some(Transform::new(lifted));
+            st.update_hover();
+        }
+        self.after_transform(false);
+    }
+
+    /// Esc while the colour picker is armed: disarm it; the tool that was in use is back.
+    /// False if the picker was not armed (the key is not ours).
+    pub fn cancel_picking(&self) -> bool {
+        if !self.imp().state.borrow().picking {
+            return false;
+        }
+        self.toggle_picking();
+        true
+    }
+
     // ---- transform tool (Ctrl+T) ---------------------------------------------
 
     /// Ctrl+T: pick up the selection, or with none everything drawn, and start transforming it.
@@ -2049,7 +2159,7 @@ impl InkCanvas {
                 st.release(b); // finish the drag first
             }
             let Some(t) = st.transform.take() else { return false };
-            if t.is_identity() {
+            if t.is_noop() {
                 st.doc.abort_stroke(); // nothing moved: nothing to apply, no history step
                 false
             } else {

@@ -770,7 +770,7 @@ impl Picker {
         pick.set_hexpand(true);
         pick.set_focusable(false);
         pick.set_tooltip_text(Some("Click anywhere on the canvas to take its colour"));
-        let model_btn = gtk::Button::with_label(Model::Hsv.label());
+        let model_btn = gtk::Button::with_label(Model::Oklch.label());
         model_btn.add_css_class("ink-model");
         model_btn.set_focusable(false);
         model_btn.set_tooltip_text(Some("Switch the wheel between the HSV and OKLCH colour models"));
@@ -793,7 +793,7 @@ impl Picker {
         for t in &tracks {
             controls.append(&t.row);
         }
-        controls.set_visible(false); // the HSV wheel has no sliders
+        controls.set_visible(true); // (OKLCH is the default; the HSV wheel has no sliders)
 
         let root = gtk::Box::new(gtk::Orientation::Vertical, 10);
         root.set_size_request(WHEEL_DEFAULT as i32 + 2 * PAD, -1); // as wide as the wheel, always
@@ -820,7 +820,7 @@ impl Picker {
             canvas: canvas.clone(),
             geo: Cell::new(geo),
             avail: Cell::new((0.0, 0.0)),
-            model: Cell::new(Model::Hsv),
+            model: Cell::new(Model::Oklch),
             grab: Cell::new(Grab::Ring),
             drag_eff: Cell::new((0.0, 0.0)),
             drag_last: Cell::new((0.0, 0.0)),

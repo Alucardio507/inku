@@ -18,6 +18,9 @@
 //! Selection ....... G  lasso tool (drag with mouse or pen, let go to select what is inside;
 //!                   each lasso adds to the selection). Ctrl+A select all, Ctrl+D select none,
 //!                   both with any tool. Drawing, erasing and fill only change the selection.
+//! Copy / paste ..... Ctrl+C copies the selection (or everything drawn), Ctrl+X cuts it, Ctrl+V pastes it
+//!                   as a transform in the middle of the view: copy, paste, move = duplicate.
+//! Colour picker ... I arms it, Esc disarms it (back to the tool you had).
 //! Transform ....... Ctrl+T  moves / scales the selection, or the whole drawing if nothing is selected.
 //!                   Drag inside to move, drag a handle to scale (uniform; hold Shift for free,
 //!                   non-uniform scaling; dragging past the opposite side mirrors). Nearest
@@ -589,6 +592,9 @@ fn build_ui(gtk_app: &gtk::Application) {
                 }
                 match k {
                     gdk::Key::t => app.canvas.begin_transform(),
+                    gdk::Key::c => app.canvas.copy_selection(false),
+                    gdk::Key::x => app.canvas.copy_selection(true),
+                    gdk::Key::v => app.canvas.paste(),
                     gdk::Key::z if shift => app.canvas.redo(),
                     gdk::Key::z => app.canvas.undo(),
                     gdk::Key::y => app.canvas.redo(),
@@ -616,7 +622,7 @@ fn build_ui(gtk_app: &gtk::Application) {
                     }
                 }
                 gdk::Key::Escape => {
-                    if !app.canvas.cancel_transform() {
+                    if !app.canvas.cancel_transform() && !app.canvas.cancel_picking() {
                         return glib::Propagation::Proceed;
                     }
                 }
