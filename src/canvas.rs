@@ -790,7 +790,6 @@ impl State {
             path.close();
             path.to_path()
         };
-        let ants_phase = ((glib::monotonic_time() as f64 / 1_000_000.0 * ANTS_SPEED) % 12.0) as f32;
 
         // Where it came from: a faint dashed outline, so a move can be judged against the start.
         let origin = quad(from.x0 as f64, from.y0 as f64, from.x1 as f64, from.y1 as f64);
@@ -2241,6 +2240,12 @@ impl InkCanvas {
         self.queue_draw();
         self.notify_changed(); // dirty mark and the tool's name in the title
         self.notify_tool_changed();
+    }
+
+    /// The canvas size in pixels (width, height).
+    pub fn canvas_size(&self) -> (i32, i32) {
+        let st = self.imp().state.borrow();
+        (st.doc.width(), st.doc.height())
     }
 
     /// Name of the active tool when it isn't the plain pen (for the title bar).

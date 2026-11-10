@@ -24,6 +24,7 @@
 //!   * It never takes keyboard focus, so every shortcut keeps working after using it.
 //!   * Which edge is `Edge`; only the layout and the slide direction depend on it.
 
+use crate::calc;
 use crate::canvas::InkCanvas;
 use crate::color::{self, ColorPopover};
 use gtk4 as gtk;
@@ -69,6 +70,15 @@ const RATE_IN: f64 = 16.0;
 const RATE_OUT: f64 = 10.0;
 
 const CSS: &str = "
+/* The window: rounded on all four corners (the theme only rounds the top two),
+   square again when maximised, fullscreen or tiled. */
+window.csd {
+    border-radius: 12px;
+    overflow: hidden;
+}
+window.csd.maximized, window.csd.fullscreen, window.csd.tiled {
+    border-radius: 0;
+}
 .ink-wheel {
     background-color: alpha(#1c1c1f, 0.96);
     border: 1px solid alpha(white, 0.12);
@@ -92,6 +102,11 @@ const CSS: &str = "
     border-radius: 20px;
     padding: 12px 8px;
     color: #ececef;
+}
+.ink-dock entry.dock-edit {
+    min-height: 0;
+    padding: 2px 4px;
+    border-radius: 8px;
 }
 .ink-dock label {
     font-size: 11px;
@@ -266,11 +281,19 @@ struct Inner {
     panel: gtk::Box,
     size: gtk::Scale,
     size_label: gtk::Label,
+    size_stack: gtk::Stack,
+    size_entry: gtk::Entry,
     tool: gtk::Button,
     color_btn: gtk::Button,
     color_redraw: Box<dyn Fn()>,
     opacity: gtk::Scale,
     opacity_label: gtk::Label,
+    opacity_stack: gtk::Stack,
+    opacity_entry: gtk::Entry,
+    /// A number is being typed into one of the two fields: the dock stays out.
+    editing: Cell<bool>,
+    /// Counts the times a field was opened, so a timer from an earlier opening can tell it is stale.
+    edit_gen: Cell<u64>,
     colors: Rc<ColorPopover>,
     /// Shared with the overlay's layout callback.
     edge: Rc<Cell<Edge>>,
@@ -300,11 +323,15 @@ struct Widgets {
     panel: gtk::Box,
     size: gtk::Scale,
     size_label: gtk::Label,
+    size_stack: gtk::Stack,
+    size_entry: gtk::Entry,
     tool: gtk::Button,
     color_btn: gtk::Button,
     color_redraw: Box<dyn Fn()>,
     opacity: gtk::Scale,
     opacity_label: gtk::Label,
+    opacity_stack: gtk::Stack,
+    opacity_entry: gtk::Entry,
 }
 
 impl Dock {
@@ -357,11 +384,17 @@ impl Dock {
             panel,
             size: w.size,
             size_label: w.size_label,
+            size_stack: w.size_stack,
+            size_entry: w.size_entry,
             tool: w.tool,
             color_btn: w.color_btn,
             color_redraw: w.color_redraw,
             opacity: w.opacity,
             opacity_label: w.opacity_label,
+            opacity_stack: w.opacity_stack,
+            opacity_entry: w.opacity_entry,
+            editing: Cell::new(false),
+            edit_gen: Cell::new(0),
             colors: ColorPopover::new(canvas, &overlay),
             edge,
             anim,
@@ -450,6 +483,10 @@ fn build_panel(canvas: &InkCanvas) -> Widgets {
         l.set_width_chars(5);
     }
 
+    // The two numbers turn into a field when clicked (see `Inner::wire_edit`).
+    let (size_stack, size_entry) = editable(&size_label, "Click to type a size in pixels. Math works: 24*2, or *2 to double");
+    let (opacity_stack, opacity_entry) = editable(&opacity_label, "Click to type an opacity in %. Math works: 100/4, or /2 to halve");
+
     let tool = gtk::Button::with_label("Brush");
     tool.add_css_class("dock-tool");
     tool.set_focusable(false);
@@ -469,13 +506,43 @@ fn build_panel(canvas: &InkCanvas) -> Widgets {
     let panel = gtk::Box::new(gtk::Orientation::Vertical, 8);
     panel.add_css_class("ink-dock");
     panel.set_size_request(68, -1);
-    panel.append(&size_label);
+    panel.append(&size_stack);
     panel.append(&size);
     panel.append(&tool);
     panel.append(&color_btn);
     panel.append(&opacity);
-    panel.append(&opacity_label);
-    Widgets { panel, size, size_label, tool, color_btn, color_redraw: Box::new(color_redraw), opacity, opacity_label }
+    panel.append(&opacity_stack);
+    Widgets {
+        panel,
+        size,
+        size_label,
+        size_stack,
+        size_entry,
+        tool,
+        color_btn,
+        color_redraw: Box::new(color_redraw),
+        opacity,
+        opacity_label,
+        opacity_stack,
+        opacity_entry,
+    }
+}
+
+/// A number shown as a label that becomes a small text field (the second page of the stack)
+/// when clicked. Returns the stack to put in the panel and the field.
+fn editable(label: &gtk::Label, tip: &str) -> (gtk::Stack, gtk::Entry) {
+    let entry = gtk::Entry::new();
+    entry.add_css_class("dock-edit");
+    entry.set_width_chars(4);
+    entry.set_max_width_chars(6);
+    gtk::prelude::EditableExt::set_alignment(&entry, 0.5);
+    label.set_tooltip_text(Some(tip));
+    label.set_cursor_from_name(Some("text"));
+    let stack = gtk::Stack::new();
+    stack.add_named(label, Some("label"));
+    stack.add_named(&entry, Some("entry"));
+    stack.set_visible_child_name("label");
+    (stack, entry)
 }
 
 impl Inner {
@@ -488,6 +555,7 @@ impl Inner {
             if me.syncing.get() {
                 return;
             }
+            me.close_edits(); // the slider is in hand: a field left open would show a stale number
             let p = me.canvas.tool_panel();
             me.canvas.set_brush_size(t_to_size(s.value(), p.size_min, p.size_max));
         });
@@ -495,9 +563,29 @@ impl Inner {
         self.opacity.connect_value_changed(move |s| {
             let Some(me) = weak.upgrade() else { return };
             if !me.syncing.get() {
-                me.canvas.set_opacity(s.value() / 100.0);
+                me.close_edits();
+                me.canvas.set_opacity((s.value() / 100.0).clamp(0.0, 1.0));
             }
         });
+        // Size: pixels, within what the canvas allows. Opacity: percent, 1 to 100.
+        self.wire_edit(
+            &self.size_stack,
+            &self.size_label,
+            &self.size_entry,
+            |me| me.canvas.tool_panel().size,
+            |me, v| {
+                let p = me.canvas.tool_panel();
+                me.canvas.set_brush_size(v.clamp(p.size_min, p.size_max));
+            },
+        );
+        self.wire_edit(
+            &self.opacity_stack,
+            &self.opacity_label,
+            &self.opacity_entry,
+            |me| (me.canvas.tool_panel().opacity * 100.0).round(),
+            // Anything typed is clamped to 0..100 % (the canvas keeps a stroke at least barely visible).
+            |me, v| me.canvas.set_opacity(v.clamp(0.0, 100.0) / 100.0),
+        );
         let canvas = self.canvas.clone();
         self.tool.connect_clicked(move |_| canvas.toggle_tool());
 
@@ -594,6 +682,8 @@ impl Inner {
                 E::ButtonPress | E::TouchBegin => {
                     if me.pointer.get().is_some_and(|p| me.over_panel(p)) {
                         me.held.set(true);
+                    } else if me.editing.get() {
+                        me.canvas.grab_focus(); // a click elsewhere: the field loses the focus, which applies what was typed
                     }
                 }
                 E::ButtonRelease | E::TouchEnd | E::TouchCancel => {
@@ -647,7 +737,7 @@ impl Inner {
 
     /// How far out the dock should be, from where the pointer is.
     fn want(&self) -> f64 {
-        if self.held.get() || self.wheel_open.get() {
+        if self.held.get() || self.wheel_open.get() || self.editing.get() {
             return 1.0; // a slider is in hand, or the wheel hangs on the dock: never pull it away
         }
         let Some(p) = self.pointer.get() else { return 0.0 };
@@ -737,6 +827,149 @@ impl Inner {
                 glib::ControlFlow::Continue
             }
         });
+    }
+
+    /// Click the number to type a new one. Enter, or clicking anywhere else, applies it when it
+    /// is a number (math works; a leading `*`, `/` or `+` works on the current value; the result
+    /// is clamped to what the control allows). Esc keeps the old value. Not a number: the field
+    /// turns red and waits.
+    ///
+    /// Made so that it cannot get stuck: the field opens when the click is *over* (a press can be
+    /// followed by a focus change from the click itself), asks for the keyboard again once if it
+    /// did not get it and closes by itself if it still has not got it after a moment, and any
+    /// slider press or move closes it.
+    fn wire_edit(
+        self: &Rc<Self>,
+        stack: &gtk::Stack,
+        label: &gtk::Label,
+        entry: &gtk::Entry,
+        current: fn(&Inner) -> f64,
+        apply: fn(&Inner, f64),
+    ) {
+        // The field has really had the keyboard since it opened.
+        let armed = Rc::new(Cell::new(false));
+
+        let click = gtk::GestureClick::new();
+        click.set_button(gdk::BUTTON_PRIMARY);
+        {
+            let (weak, stack, label, entry, armed) =
+                (Rc::downgrade(self), stack.clone(), label.clone(), entry.clone(), armed.clone());
+            click.connect_released(move |_, _, _, _| {
+                let Some(me) = weak.upgrade() else { return };
+                if !me.size.is_sensitive() {
+                    return; // the lasso or the transform is out: no pen size or opacity to edit
+                }
+                if me.editing.get() {
+                    me.canvas.grab_focus(); // the field that is open applies what was typed
+                    me.close_edits();
+                }
+                let generation = me.edit_gen.get() + 1;
+                me.edit_gen.set(generation);
+                me.editing.set(true);
+                armed.set(false);
+                entry.remove_css_class("error");
+                entry.set_text(label.text().trim_end_matches('%'));
+                stack.set_visible_child_name("entry");
+                entry.grab_focus();
+                entry.select_region(0, -1);
+                me.evaluate();
+                // The focus may not have landed yet: ask again once the click is over...
+                {
+                    let (weak, entry, armed) = (weak.clone(), entry.clone(), armed.clone());
+                    glib::idle_add_local_once(move || {
+                        let Some(me) = weak.upgrade() else { return };
+                        if me.edit_gen.get() == generation && me.editing.get() && !armed.get() {
+                            entry.grab_focus();
+                            entry.select_region(0, -1);
+                        }
+                    });
+                }
+                // ...and if it never does, do not leave a dead field in the dock.
+                let weak = weak.clone();
+                let armed = armed.clone();
+                glib::timeout_add_local_once(Duration::from_millis(700), move || {
+                    let Some(me) = weak.upgrade() else { return };
+                    if me.edit_gen.get() == generation && me.editing.get() && !armed.get() {
+                        me.close_edits();
+                    }
+                });
+            });
+        }
+        label.add_controller(click);
+
+        // The typed text as a value: false if it is not a number.
+        fn take(me: &Inner, e: &gtk::Entry, current: fn(&Inner) -> f64, apply: fn(&Inner, f64)) -> bool {
+            let text = e.text();
+            let text = text.trim().trim_end_matches('%').trim();
+            match calc::eval_from(text, current(me)).filter(|v| v.is_finite()) {
+                Some(v) => {
+                    apply(me, v);
+                    me.sync(); // shows the value that was really set (it may have been clamped)
+                    true
+                }
+                None => false,
+            }
+        }
+
+        {
+            let weak = Rc::downgrade(self);
+            entry.connect_activate(move |e| {
+                let Some(me) = weak.upgrade() else { return };
+                if take(&me, e, current, apply) {
+                    me.close_edits();
+                } else {
+                    e.add_css_class("error"); // not a number: stay, and say so
+                }
+            });
+        }
+        entry.connect_changed(|e| e.remove_css_class("error"));
+
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        {
+            let weak = Rc::downgrade(self);
+            keys.connect_key_pressed(move |_, key, _, _| {
+                if key == gdk::Key::Escape {
+                    if let Some(me) = weak.upgrade() {
+                        me.close_edits(); // (the old value stays)
+                    }
+                    glib::Propagation::Stop
+                } else {
+                    glib::Propagation::Proceed
+                }
+            });
+        }
+        entry.add_controller(keys);
+
+        // Clicking elsewhere keeps what was typed, if it is a number.
+        let focus = gtk::EventControllerFocus::new();
+        {
+            let armed = armed.clone();
+            focus.connect_enter(move |_| armed.set(true));
+        }
+        {
+            let (weak, entry) = (Rc::downgrade(self), entry.clone());
+            focus.connect_leave(move |_| {
+                let Some(me) = weak.upgrade() else { return };
+                if me.editing.get() && armed.get() {
+                    take(&me, &entry, current, apply);
+                    me.close_edits();
+                }
+            });
+        }
+        entry.add_controller(focus);
+    }
+
+    /// Close whichever number field is open (without applying it) and give the keyboard back to
+    /// the canvas. Safe to call at any time, any number of times.
+    fn close_edits(self: &Rc<Self>) {
+        if !self.editing.replace(false) {
+            return;
+        }
+        self.size_stack.set_visible_child_name("label");
+        self.opacity_stack.set_visible_child_name("label");
+        self.canvas.grab_focus();
+        self.evaluate();
     }
 
     /// Put the panel where `anim` says: drawn (and fading in) when enough of it shows, else not at all.

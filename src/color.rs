@@ -22,6 +22,7 @@
 //! `InkCanvas::set_color` and repaints itself from `InkCanvas::tool_panel()`. The one thing it
 //! keeps is the hue, because a grey (or black) has no hue to get back from its RGB.
 
+use crate::calc;
 use crate::canvas::InkCanvas;
 use gtk4 as gtk;
 use gtk::{gdk, glib, prelude::*};
@@ -669,17 +670,17 @@ impl Track {
             Axis::L => (
                 "L",
                 "Lightness. Drag, or scroll; hold Shift for fine control.",
-                "Lightness in % (0 black - 100 white). Enter applies.",
+                "Lightness in % (0 black - 100 white). Math works (*0.5). Enter applies.",
             ),
             Axis::C => (
                 "C",
                 "Chroma (colourfulness). The tick marks the most sRGB can show at this lightness and hue.\nDrag, or scroll; hold Shift for fine control.",
-                "Chroma, 0 - 0.33 (a % means a share of 0.4, as in CSS). Enter applies.",
+                "Chroma, 0 - 0.33 (a % means a share of 0.4, as in CSS). Math works. Enter applies.",
             ),
             Axis::H => (
                 "H",
                 "Hue. Drag, or scroll; hold Shift for fine control.",
-                "Hue in degrees, 0 - 360. Enter applies.",
+                "Hue in degrees, 0 - 360. Math works (+30). Enter applies.",
             ),
         };
         let label = gtk::Label::new(Some(name));
@@ -1039,10 +1040,13 @@ impl Picker {
             Some(n) => (n.trim(), true),
             None => (t, false),
         };
-        let Ok(v) = num.parse::<f64>() else { return false };
-        if !v.is_finite() {
-            return false;
-        }
+        // Math works (`50+10`, `*0.5` = half of what is there now), as in the other number fields.
+        let now = match axis {
+            Axis::L => self.ok_l.get() * 100.0,
+            Axis::C => self.eff_c(),
+            Axis::H => self.ok_h.get() * 360.0,
+        };
+        let Some(v) = calc::eval_from(num, now) else { return false };
         match axis {
             Axis::L => self.ok_l.set((v / 100.0).clamp(0.0, 1.0)),
             Axis::C => {

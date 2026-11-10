@@ -40,6 +40,7 @@
 //!                   it takes a pasted hex (#RRGGBB) or OKLCH (oklch(0.7 0.15 150)) colour
 //!                   I = colour picker: click the canvas to take the colour under it
 
+mod calc;
 mod canvas;
 mod color;
 mod dock;
@@ -110,7 +111,8 @@ impl App {
         let spent = format_spent(self.spent_secs.get());
         let perf = self.perf_text.borrow();
         let perf = if perf.is_empty() { String::new() } else { format!(" — {perf}") };
-        let shown = format!("{name}{dirty}{tool} — {spent}{perf}");
+        let (cw, ch) = self.canvas.canvas_size();
+        let shown = format!("{name}{dirty}{tool} — {cw} × {ch} px — {spent}{perf}");
         let title = format!("{shown} — ink");
         if *self.last_title.borrow() != title {
             self.window.set_title(Some(&title)); // (task bar, window switcher)
@@ -296,13 +298,10 @@ fn gcd(a: i32, b: i32) -> i32 {
 
 /// What a size field shows right now, even if the number was typed and not confirmed yet.
 fn typed(sb: &gtk::SpinButton) -> i32 {
-    sb.text()
-        .trim()
-        .parse::<i32>()
-        .ok()
-        .filter(|v| *v >= 1)
-        .unwrap_or_else(|| sb.value_as_int())
-        .min(io::MAX_DIM as i32)
+    calc::eval_from(&sb.text(), sb.value())
+        .map(|v| v.round())
+        .filter(|v| *v >= 1.0)
+        .map_or_else(|| sb.value_as_int(), |v| v.min(io::MAX_DIM as f64) as i32)
 }
 
 fn ratio_text(w: i32, h: i32) -> String {
@@ -320,7 +319,13 @@ fn new_sized(app: Rc<App>) {
     let spin = |v: i32| {
         let adj = gtk::Adjustment::new(v as f64, 1.0, io::MAX_DIM as f64, 1.0, 64.0, 0.0);
         let s = gtk::SpinButton::new(Some(&adj), 1.0, 0);
-        s.set_numeric(true);
+        // Not `numeric`: the field takes math (1024*2, 4096/2, *2 = double what is there).
+        s.set_numeric(false);
+        s.connect_input(|sb| {
+            let v = calc::eval_from(&sb.text(), sb.value()).map(|v| v.round().clamp(1.0, io::MAX_DIM as f64));
+            Some(v.ok_or(()))
+        });
+        s.set_tooltip_text(Some("Math works here: 1024*2, 4096/2, or *2 to double what is there"));
         s
     };
     let (w, h) = (spin(canvas::DEFAULT_W), spin(canvas::DEFAULT_H));
@@ -333,13 +338,47 @@ fn new_sized(app: Rc<App>) {
         sb.connect_changed(move |_| ratio.set_text(&ratio_text(typed(&w), typed(&h))));
     }
 
+    // Keep proportions: editing one size moves the other so the ratio stays what it was when
+    // the box was ticked. (A size counts once it is confirmed: Enter, Tab, or leaving the field.)
+    let lock = gtk::CheckButton::with_label("Keep proportions");
+    let kept = Rc::new(Cell::new(canvas::DEFAULT_W as f64 / canvas::DEFAULT_H as f64));
+    let moving = Rc::new(Cell::new(false)); // one field is moving the other: no echo
+    {
+        let (w, h, kept) = (w.clone(), h.clone(), kept.clone());
+        lock.connect_toggled(move |b| {
+            if b.is_active() {
+                kept.set(typed(&w) as f64 / typed(&h).max(1) as f64);
+            }
+        });
+    }
+    for (from, to, scale) in [(&w, &h, false), (&h, &w, true)] {
+        let (lock, kept, moving, to) = (lock.clone(), kept.clone(), moving.clone(), to.clone());
+        // On every keystroke (and +/- click), not only once the number is confirmed: the other
+        // field follows as you type. A half-typed expression ("1024*") just waits.
+        from.connect_changed(move |sb| {
+            if !lock.is_active() || moving.get() {
+                return;
+            }
+            let Some(v) = calc::eval_from(&sb.text(), sb.value()).filter(|v| v.is_finite() && *v >= 1.0) else { return };
+            moving.set(true);
+            let r = kept.get().max(1e-6);
+            let other = if scale { v.min(io::MAX_DIM as f64) * r } else { v.min(io::MAX_DIM as f64) / r };
+            to.set_value(other.round().clamp(1.0, io::MAX_DIM as f64));
+            moving.set(false);
+        });
+    }
+
     let label = |t: &str| gtk::Label::builder().label(t).halign(gtk::Align::Start).build();
+    let hint = label("Fields take math: 1024*2, 4096/2, or *2 to double");
+    hint.add_css_class("dim-label");
     let grid = gtk::Grid::builder().row_spacing(8).column_spacing(12).build();
     grid.attach(&label("Width (px)"), 0, 0, 1, 1);
     grid.attach(&w, 1, 0, 1, 1);
     grid.attach(&label("Height (px)"), 0, 1, 1, 1);
     grid.attach(&h, 1, 1, 1, 1);
-    grid.attach(&ratio, 0, 2, 2, 1);
+    grid.attach(&lock, 0, 2, 2, 1);
+    grid.attach(&ratio, 0, 3, 2, 1);
+    grid.attach(&hint, 0, 4, 2, 1);
 
     let cancel = gtk::Button::with_label("Cancel");
     let ok = gtk::Button::with_label("OK");
