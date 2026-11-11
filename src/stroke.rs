@@ -3,13 +3,14 @@
 //! line follows every hardware sample with no smoothing, no lag and no gaps. Only the newly
 //! swept pixels are written, so cost depends on how far the brush moved, not on its size.
 //!
-//! That is the original brush. A brush that is round, soft, or whose opacity follows the
-//! pressure (the dock's brush editor) is drawn by a second engine, the dab engine below, which
-//! is used only for those: the plain square never goes through it.
+//! That is the original brush. A hard-edged round or rounded-square brush is swept the same
+//! way (raster::RoundBrush: the hull of the outlines of the two end shapes, one span per pixel
+//! row), so it costs about what the square does. Only a soft brush, or one whose opacity follows
+//! the pressure (the dock's brush editor), is drawn by the dab engine below.
 
 use crate::{
     doc::Doc,
-    raster::IRect,
+    raster::{IRect, RoundBrush},
     tool::{brush_px, dab_coverage, Style},
 };
 
@@ -17,12 +18,15 @@ pub struct Stroke {
     style: Style,
     last: Option<IRect>,
     dabs: Option<Dabs>,
+    round: Option<RoundBrush>,
+    /// Scratch for the spans one sample paints (reused, so a sample allocates nothing).
+    spans: Vec<(i32, i32, i32)>,
 }
 
 impl Stroke {
     /// `style` is fixed for the whole stroke (the tool's style at its current brush size).
     pub fn new(style: Style) -> Self {
-        Self { style, last: None, dabs: None }
+        Self { style, last: None, dabs: None, round: None, spans: Vec::new() }
     }
 
     pub fn style(&self) -> Style {
@@ -32,6 +36,19 @@ impl Stroke {
     /// Add one sample (canvas-space position, raw pressure 0..1).
     pub fn add(&mut self, doc: &mut Doc, x: f64, y: f64, pressure: f64) {
         let st = self.style;
+        if st.is_hard_round() {
+            let r = IRect::square(x, y, brush_px(st.width(pressure)));
+            if self.last == Some(r) {
+                return; // would change nothing
+            }
+            let (w, h) = (doc.width(), doc.height());
+            let brush = self.round.get_or_insert_with(|| RoundBrush::new(st.roundness));
+            self.spans.clear();
+            brush.sweep(self.last, r, w, h, &mut self.spans);
+            doc.paint_alpha(&self.spans, st.pixel, st.alpha);
+            self.last = Some(r);
+            return;
+        }
         if !st.is_plain_square() {
             self.dabs.get_or_insert_with(|| Dabs::new(doc.width(), doc.height())).add(doc, &st, x, y, pressure);
             return;
@@ -71,11 +88,44 @@ struct Dabs {
     last: Option<Dab>,
     /// Spans to write for the stamp being drawn, by strength level (`alpha / 4`).
     levels: Vec<Vec<(i32, i32, i32)>>,
+    /// The brush's coverage (0..=255) for one size, kept for the next stamp: the shape does not
+    /// change within a stroke, so it is worked out once per size instead of once per pixel per
+    /// stamp. (Only for brushes up to MASK_MAX; a bigger one evaluates the shape directly.)
+    mask: Option<(i32, Vec<u8>)>,
+    /// Coverage -> the stepped strength to write, for the strength in `lut_strength`.
+    lut: [u8; 256],
+    lut_strength: f64,
+}
+
+/// Biggest brush (px) whose coverage mask is kept (1 MB).
+const MASK_MAX: i32 = 1024;
+
+/// Coverage (0..=255) of every pixel of a `size` x `size` stamp.
+fn build_mask(size: i32, roundness: f64, hardness: f64) -> Vec<u8> {
+    let half = size as f64 * 0.5;
+    let mut cov = vec![0u8; size as usize * size as usize];
+    for y in 0..size {
+        let v = (y as f64 + 0.5 - half) / half;
+        for x in 0..size {
+            let c = dab_coverage((x as f64 + 0.5 - half) / half, v, roundness, hardness);
+            cov[y as usize * size as usize + x as usize] = (c * 255.0).round() as u8;
+        }
+    }
+    cov
 }
 
 impl Dabs {
     fn new(w: i32, h: i32) -> Self {
-        Dabs { w, h, cover: vec![0; w.max(0) as usize * h.max(0) as usize], last: None, levels: vec![Vec::new(); 65] }
+        Dabs {
+            w,
+            h,
+            cover: vec![0; w.max(0) as usize * h.max(0) as usize],
+            last: None,
+            levels: vec![Vec::new(); 65],
+            mask: None,
+            lut: [0; 256],
+            lut_strength: -1.0,
+        }
     }
 
     fn add(&mut self, doc: &mut Doc, st: &Style, x: f64, y: f64, pressure: f64) {
@@ -113,18 +163,36 @@ impl Dabs {
         if strength < 0.5 {
             return;
         }
+        if strength != self.lut_strength {
+            // In steps of 4: at most 64 strengths to write per stamp.
+            for c in 0..256usize {
+                let a = ((c as f64 / 255.0 * strength).round() as u32 + 3) / 4 * 4;
+                self.lut[c] = a.min(255) as u8;
+            }
+            self.lut_strength = strength;
+        }
+        let mask = if size <= MASK_MAX {
+            if self.mask.as_ref().map_or(true, |(s, _)| *s != size) {
+                self.mask = Some((size, build_mask(size, st.roundness, st.hardness)));
+            }
+            self.mask.take()
+        } else {
+            None
+        };
         for l in &mut self.levels {
             l.clear();
         }
         for y in r.y0.max(0)..r.y1.min(self.h) {
             let v = (y as f64 + 0.5 - cy) / half;
             for x in r.x0.max(0)..r.x1.min(self.w) {
-                let c = dab_coverage((x as f64 + 0.5 - cx) / half, v, st.roundness, st.hardness);
-                if c <= 0.0 {
+                let cov = match &mask {
+                    Some((_, m)) => m[((y - r.y0) * size + (x - r.x0)) as usize],
+                    None => (dab_coverage((x as f64 + 0.5 - cx) / half, v, st.roundness, st.hardness) * 255.0).round() as u8,
+                };
+                if cov == 0 {
                     continue;
                 }
-                // In steps of 4: at most 64 strengths to write per stamp.
-                let a = ((((c * strength).round() as u32) + 3) / 4 * 4).min(255) as u8;
+                let a = self.lut[cov as usize];
                 let i = y as usize * self.w as usize + x as usize;
                 if a == 0 || a <= self.cover[i] {
                     continue;
@@ -137,6 +205,7 @@ impl Dabs {
                 }
             }
         }
+        self.mask = mask;
         for (level, spans) in self.levels.iter().enumerate() {
             if !spans.is_empty() {
                 doc.paint_alpha(spans, st.pixel, (level * 4).min(255) as u8);

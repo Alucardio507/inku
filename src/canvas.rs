@@ -19,6 +19,7 @@
 
 use crate::{
     doc::{self, Clip, Doc, DocData, LiftError, Source},
+    raster::{round_outline, IRect},
     select::Selection,
     stroke::Stroke,
     tool::{brush_px, BrushOpts, Settings, Style, Tool, MIN_OPACITY},
@@ -923,8 +924,8 @@ impl State {
 
     // ---- cursor ------------------------------------------------------------
 
-    /// Brush cursor: (screen x, screen y, size in canvas pixels). None = hidden.
-    fn cursor_spec(&self) -> Option<(f64, f64, i32)> {
+    /// Brush cursor: (screen x, screen y, size in canvas pixels, roundness 0..=1). None = hidden.
+    fn cursor_spec(&self) -> Option<(f64, f64, i32, f64)> {
         if !self.inside || self.space || self.picking || self.mode == Mode::Pan || self.transform.is_some() {
             return None;
         }
@@ -936,7 +937,38 @@ impl State {
         };
         // Hovering (no pressure) shows the default size; touching follows pressure.
         let width = pressure.map_or(st.default_width, |p| st.width(p));
-        Some((self.pointer.0, self.pointer.1, brush_px(width)))
+        Some((self.pointer.0, self.pointer.1, brush_px(width), st.roundness))
+    }
+
+    /// The tool the cursor is showing: the one drawing right now, else the one a touch would use.
+    fn cursor_tool(&self) -> Tool {
+        if self.mode == Mode::Draw {
+            if let Some(s) = self.stroke.as_ref() {
+                // Only the eraser writes the blank pixel.
+                return if s.style().pixel == 0 { Tool::Eraser } else { Tool::Pen };
+            }
+        }
+        self.hover_tool()
+    }
+
+    /// A small card with the tool's name next to the brush cursor (like the colour picker's),
+    /// beside the footprint and flipped to the other side near the window's edge.
+    fn draw_tool_tag(&self, snap: &gtk::Snapshot, label: &gtk::pango::Layout, widget: (i32, i32), cur: (f64, f64, i32, f64), text: &str) {
+        label.set_markup(&format!("<span foreground=\"#e8eaed\">{text}</span>"));
+        let (tw, th) = label.pixel_size();
+        let pad = 8.0_f32;
+        let (w, h) = (tw as f32 + 2.0 * pad, th as f32 + 2.0 * pad);
+        let (x, y) = (self.pointer.0.round() as f32, self.pointer.1.round() as f32);
+        // Clear of the footprint, but never far away when the brush is huge.
+        let reach = (cur.2 as f64 * self.view.zoom * 0.5).min(120.0) as f32 + 12.0;
+        let px = if x + reach + w > widget.0 as f32 { x - reach - w } else { x + reach };
+        let py = if y + reach + h > widget.1 as f32 { y - reach - h } else { y + reach };
+        let (px, py) = (px.max(4.0), py.max(4.0));
+        card(snap, graphene::Rect::new(px, py, w, h), 10.0);
+        snap.save();
+        snap.translate(&graphene::Point::new(px + pad, py + pad));
+        snap.append_layout(label, &gdk::RGBA::new(1.0, 1.0, 1.0, 1.0));
+        snap.restore();
     }
 
     // ---- drawing -----------------------------------------------------------
@@ -1241,13 +1273,17 @@ impl State {
     /// on any colour at least one of the two stands out. (An inverting "difference" cursor
     /// disappears on mid-grey: the inverse of 50% grey is 50% grey.) Lines are one device
     /// pixel wide or a little more, on whole device pixels, so they stay crisp at any screen scale.
-    fn draw_cursor(&self, snap: &gtk::Snapshot, cur: (f64, f64, i32)) {
+    fn draw_cursor(&self, snap: &gtk::Snapshot, cur: (f64, f64, i32, f64)) {
         let v = self.view;
+        if cur.3 > 0.0 {
+            self.draw_cursor_round(snap, cur); // a round brush: its footprint is round too
+            return;
+        }
         if !v.is_axis_aligned() {
             self.draw_cursor_rolled(snap, cur);
             return;
         }
-        let (x, y, size) = cur;
+        let (x, y, size, _) = cur;
         let (cx, cy) = v.to_canvas(x, y);
         let s = size as f64;
         let (rx, ry) = ((cx - s * 0.5).round(), (cy - s * 0.5).round());
@@ -1287,13 +1323,58 @@ impl State {
         }
     }
 
+    /// `draw_cursor` for a round (or rounded-square) brush: the outline of the very shape the
+    /// stroke paints (`raster::round_outline`), stroked in canvas space, white line with a black
+    /// one round it, plus the pixel under the pointer as in the other cursors.
+    fn draw_cursor_round(&self, snap: &gtk::Snapshot, cur: (f64, f64, i32, f64)) {
+        let v = self.view;
+        let (x, y, size, round) = cur;
+        let (cx, cy) = v.to_canvas(x, y);
+        let pts = round_outline(round, IRect::square(cx, cy, size));
+        let t = (1.0 / v.zoom) as f32; // one screen pixel, in canvas units
+        let white = gdk::RGBA::new(1.0, 1.0, 1.0, 1.0);
+        let black = gdk::RGBA::new(0.0, 0.0, 0.0, 0.9);
+        let path = gsk::PathBuilder::new();
+        for (i, p) in pts.iter().enumerate() {
+            if i == 0 {
+                path.move_to(p.0 as f32, p.1 as f32);
+            } else {
+                path.line_to(p.0 as f32, p.1 as f32);
+            }
+        }
+        path.close();
+        let path = path.to_path();
+        let (px, py) = (cx.floor() as f32, cy.floor() as f32);
+        let outline_pixel = v.zoom >= 3.0;
+        enter_canvas_space(snap, &v);
+        snap.append_stroke(&path, &gsk::Stroke::new(3.0 * t), &black);
+        snap.append_stroke(&path, &gsk::Stroke::new(t), &white);
+        if outline_pixel {
+            let square = gsk::PathBuilder::new();
+            square.move_to(px, py);
+            square.line_to(px + 1.0, py);
+            square.line_to(px + 1.0, py + 1.0);
+            square.line_to(px, py + 1.0);
+            square.close();
+            let square = square.to_path();
+            snap.append_stroke(&square, &gsk::Stroke::new(3.0 * t), &black);
+            snap.append_stroke(&square, &gsk::Stroke::new(t), &white);
+        }
+        snap.restore();
+        if !outline_pixel {
+            let (a, b) = (x.round() as f32, y.round() as f32);
+            snap.append_color(&black, &graphene::Rect::new(a - 2.0, b - 2.0, 4.0, 4.0));
+            snap.append_color(&white, &graphene::Rect::new(a - 1.0, b - 1.0, 2.0, 2.0));
+        }
+    }
+
     /// `draw_cursor` for a view rolled by some other angle: the footprint and the pixel are
     /// turned squares, so they are stroked in canvas space (white line inside, black just
     /// outside, each about one screen pixel wide). The dot for a pixel too small to outline
     /// is drawn on the screen as usual.
-    fn draw_cursor_rolled(&self, snap: &gtk::Snapshot, cur: (f64, f64, i32)) {
+    fn draw_cursor_rolled(&self, snap: &gtk::Snapshot, cur: (f64, f64, i32, f64)) {
         let v = self.view;
-        let (x, y, size) = cur;
+        let (x, y, size, _) = cur;
         let (cx, cy) = v.to_canvas(x, y);
         let s = size as f64;
         let (rx, ry) = ((cx - s * 0.5).round(), (cy - s * 0.5).round());
@@ -1448,6 +1529,10 @@ mod imp {
                 st.draw_lasso_overlay(snapshot, &label);
             } else if let Some(c) = cursor {
                 st.draw_cursor(snapshot, c);
+                if st.cursor_tool() == Tool::Eraser {
+                    let label = obj.create_pango_layout(None);
+                    st.draw_tool_tag(snapshot, &label, (w, h), c, Tool::Eraser.label());
+                }
             }
             if st.notice.is_some() {
                 let label = obj.create_pango_layout(None);
@@ -1521,7 +1606,14 @@ mod imp {
                 }
 
                 match ty {
-                    E::EnterNotify => st.inside = true,
+                    E::EnterNotify => {
+                        // Come back at the pointer's real position, not where it was last seen
+                        // (the cursor would flash at the old spot until the first motion).
+                        st.inside = true;
+                        if let Some((_, _, wx, wy)) = pos {
+                            st.pointer = (wx, wy);
+                        }
+                    }
                     E::LeaveNotify | E::ProximityOut => {
                         if st.mode == Mode::Idle {
                             st.inside = false;
@@ -1534,6 +1626,11 @@ mod imp {
                         if let Some((_, _, wx, wy)) = pos {
                             st.pointer = (wx, wy);
                             st.inside = true;
+                        } else {
+                            // The event has no position: hide the cursor until the first motion
+                            // says where the pen really is, instead of showing it at the spot
+                            // the pen was last seen.
+                            st.inside = false;
                         }
                     }
                     E::MotionNotify => {
@@ -1565,6 +1662,9 @@ mod imp {
                     }
                     E::ButtonRelease => {
                         if let Some(b) = ev.downcast_ref::<gdk::ButtonEvent>() {
+                            if let Some((_, _, wx, wy)) = pos {
+                                st.pointer = (wx, wy); // the cursor stays where the pen was lifted
+                            }
                             committed = st.release(b.button());
                             cursor_changed = true;
                         }

@@ -232,6 +232,13 @@ impl Style {
         self.roundness <= 0.0 && self.hardness >= 1.0 && self.opacity_pressure.is_none()
     }
 
+    /// A hard-edged round (or rounded-square) brush at a fixed opacity per stroke? Convex and
+    /// opaque-edged, so it is swept with the polygon engine (`raster::RoundBrush`), as fast as the
+    /// square. Soft edges and pressure-driven opacity need the dab engine instead.
+    pub fn is_hard_round(&self) -> bool {
+        self.roundness > 0.0 && self.hardness >= 1.0 && self.opacity_pressure.is_none()
+    }
+
     /// The fraction of the opacity setting a touch of this pressure applies.
     pub fn opacity_factor(&self, pressure: f64) -> f64 {
         match self.opacity_pressure {
