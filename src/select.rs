@@ -59,6 +59,77 @@ impl Selection {
         }
     }
 
+    /// Build a selection mask from a layer's alpha. Its outline is the pixel-exact boundary,
+    /// represented as short line segments so it works for arbitrary transparent artwork.
+    pub fn from_alpha_mask(w: i32, h: i32, mut alpha: impl FnMut(i32, i32) -> bool) -> Self {
+        let mut selection = Self::new(w, h);
+        let mut touched = Vec::new();
+        for y in 0..h {
+            let mut start = None;
+            for x in 0..=w {
+                let on = x < w && alpha(x, y);
+                match (on, start) {
+                    (true, None) => start = Some(x),
+                    (false, Some(x0)) => {
+                        selection.set_span(y, x0, x, &mut touched);
+                        start = None;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        touched.sort_unstable();
+        touched.dedup();
+        for idx in touched {
+            if matches!(&selection.tiles[idx], TileMask::Bits(words) if words.iter().all(|&v| v == u64::MAX)) {
+                selection.tiles[idx] = TileMask::Full;
+            }
+        }
+        selection.rebuild_mask_contour();
+        selection.changed();
+        selection
+    }
+
+    fn rebuild_mask_contour(&mut self) {
+        let mut edges = Vec::new();
+        for y in 0..self.h {
+            let mut x = 0;
+            while x < self.w {
+                if !self.contains(x, y) { x += 1; continue; }
+                let x0 = x;
+                while x < self.w && self.contains(x, y) { x += 1; }
+                let x1 = x;
+                // Horizontal top/bottom edges are emitted as contiguous runs.
+                let mut run = None;
+                for xx in x0..=x1 {
+                    let boundary = xx < x1 && (y == 0 || !self.contains(xx, y - 1));
+                    match (boundary, run) {
+                        (true, None) => run = Some(xx),
+                        (false, Some(a)) => { edges.push(vec![(a as f32, y as f32), (xx as f32, y as f32)]); run = None; }
+                        _ => {}
+                    }
+                }
+                let mut run = None;
+                for xx in x0..=x1 {
+                    let boundary = xx < x1 && (y == self.h - 1 || !self.contains(xx, y + 1));
+                    match (boundary, run) {
+                        (true, None) => run = Some(xx),
+                        (false, Some(a)) => { edges.push(vec![(a as f32, (y + 1) as f32), (xx as f32, (y + 1) as f32)]); run = None; }
+                        _ => {}
+                    }
+                }
+                if x0 == 0 || !self.contains(x0 - 1, y) {
+                    edges.push(vec![(x0 as f32, y as f32), (x0 as f32, (y + 1) as f32)]);
+                }
+                if x1 == self.w || !self.contains(x1, y) {
+                    edges.push(vec![(x1 as f32, y as f32), (x1 as f32, (y + 1) as f32)]);
+                }
+            }
+        }
+        self.contour = edges;
+        self.shapes.clear();
+    }
+
     /// Is anything selected? If not, nothing restricts painting.
     pub fn is_active(&self) -> bool {
         self.active
@@ -119,6 +190,13 @@ impl Selection {
 
     pub fn contour(&self) -> &[Vec<(f32, f32)>] {
         &self.contour
+    }
+
+    /// Give a replacement selection a version newer than the selection it is replacing. A
+    /// freshly constructed mask may otherwise coincidentally have the same small version number.
+    pub(crate) fn set_version_after(&mut self, previous: u64) {
+        self.version = previous.wrapping_add(1);
+        self.changed_at = glib::monotonic_time();
     }
 
     fn changed(&mut self) {

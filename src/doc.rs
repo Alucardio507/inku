@@ -39,6 +39,7 @@ use crate::select::Selection;
 use crate::transform::Xf;
 use gtk4::{cairo, gdk, glib};
 use std::collections::VecDeque;
+use std::ops::{Deref, DerefMut};
 
 // 256 + 2*16 = 288 = 9 * 2^5: every mip level of a tile texture down to 1/16 is an exact box
 // filter whose texel grid lines up with the tile border (the gutter is a whole number of
@@ -1136,20 +1137,46 @@ impl Doc {
     /// Returns true if a history step was made.
     pub fn commit_lifted(&mut self, lifted: Lifted, xf: Xf) -> bool {
         let (sw, sh) = lifted.size();
-        let (xa, xb, ya, yb) = (xf.l.max(0), xf.r.min(self.w), xf.t.max(0), xf.b.min(self.h));
-        if xa < xb && ya < yb {
-            let cols = xf.src_cols(sw, xa, xb);
-            let mut row = vec![0u32; (xb - xa) as usize];
-            for y in ya..yb {
-                let v = xf.src_row(sh, y) as usize;
-                let src = &lifted.pix[v * sw as usize..(v + 1) * sw as usize];
-                let mut any = false;
-                for (o, &u) in row.iter_mut().zip(&cols) {
-                    *o = src[u as usize];
-                    any |= *o != 0;
+        if xf.rotation_mdeg == 0 {
+            // Keep the original fast path for the overwhelmingly common move / scale operation.
+            let (xa, xb, ya, yb) = (xf.l.max(0), xf.r.min(self.w), xf.t.max(0), xf.b.min(self.h));
+            if xa < xb && ya < yb {
+                let cols = xf.src_cols(sw, xa, xb);
+                let mut row = vec![0u32; (xb - xa) as usize];
+                for y in ya..yb {
+                    let v = xf.src_row(sh, y) as usize;
+                    let src = &lifted.pix[v * sw as usize..(v + 1) * sw as usize];
+                    let mut any = false;
+                    for (o, &u) in row.iter_mut().zip(&cols) {
+                        *o = src[u as usize];
+                        any |= *o != 0;
+                    }
+                    if any {
+                        self.blend_row(y, xa, &row);
+                    }
                 }
-                if any {
-                    self.blend_row(y, xa, &row);
+            }
+        } else {
+            // A rotated box is no longer axis-aligned. Sample each destination pixel centre by
+            // applying the inverse transform and looking up the nearest source pixel.
+            let bounds = xf.bounds();
+            let (xa, xb, ya, yb) = (bounds.x0.max(0), bounds.x1.min(self.w), bounds.y0.max(0), bounds.y1.min(self.h));
+            if xa < xb && ya < yb {
+                let mut row = vec![0u32; (xb - xa) as usize];
+                let (sin, cos) = xf.angle_rad().sin_cos();
+                for y in ya..yb {
+                    row.fill(0);
+                    let mut any = false;
+                    for (offset, x) in (xa..xb).enumerate() {
+                        if let Some((sx, sy)) = xf.source_pixel_with_trig(sw, sh, x, y, sin, cos) {
+                            let pixel = lifted.pix[sy as usize * sw as usize + sx as usize];
+                            row[offset] = pixel;
+                            any |= pixel != 0;
+                        }
+                    }
+                    if any {
+                        self.blend_row(y, xa, &row);
+                    }
                 }
             }
         }
@@ -1244,6 +1271,34 @@ impl Doc {
             bytes += s.approx_bytes();
         }
         e.bytes = bytes; // undo/redo can change how much a patch (or snapshot) needs
+    }
+
+    /// Use the alpha channel of `source` as the current selection. The selection belongs to
+    /// the document being edited, while the source may be any other layer in the stack.
+    pub fn set_selection_from_alpha(&mut self, mut alpha: Selection) -> bool {
+        // `edit_selection` detects a change by the version counter. A newly built alpha mask
+        // starts at version 1, which may equal the current lasso's version, so make replacement
+        // versions explicitly monotonic before handing it to the history helper.
+        alpha.set_version_after(self.sel.version());
+        self.edit_selection(|selection| *selection = alpha)
+    }
+
+    /// Invert the visible RGB channels of this layer, preserving every pixel's alpha.
+    /// This is one ordinary, undoable document edit.
+    pub fn invert_colors(&mut self) -> bool {
+        self.end_stroke();
+        self.begin_stroke();
+        let ids: Vec<usize> = self.tiles.iter().enumerate().filter_map(|(i, t)| t.as_ref().map(|_| i)).collect();
+        for idx in ids {
+            let tile = self.tile_for_write(idx, IRect { x0: 0, y0: 0, x1: BUF, y1: BUF });
+            for value in &mut tile.pix {
+                let [r, g, b, a] = value.to_ne_bytes();
+                if a != 0 {
+                    *value = u32::from_ne_bytes([a.saturating_sub(r), a.saturating_sub(g), a.saturating_sub(b), a]);
+                }
+            }
+        }
+        self.end_stroke()
     }
 
     // ---- output ------------------------------------------------------------
@@ -1355,6 +1410,260 @@ impl Doc {
         });
         out
     }
+}
+
+/// The UI-facing description of one layer. Indices are bottom-to-top: the background is 0,
+/// and the foreground is above it.
+#[derive(Clone, Debug)]
+pub struct LayerInfo {
+    pub index: usize,
+    pub name: String,
+    pub visible: bool,
+    pub selected: bool,
+    pub background: bool,
+    pub locked: bool,
+}
+
+struct Layer {
+    id: u64,
+    name: String,
+    visible: bool,
+    opacity: f64,
+    background: bool,
+    locked: bool,
+    doc: Doc,
+}
+
+/// A layer stack that keeps the old single-document API pointed at the selected paint layer.
+/// This lets the stroke, transform, fill and undo engines continue to work unchanged while the
+/// renderer composites every visible layer.
+pub struct LayerStack {
+    layers: Vec<Layer>, // bottom -> top
+    active: usize,
+    next_id: u64,
+    revision: u64,
+}
+
+impl LayerStack {
+    pub fn new(w: i32, h: i32) -> Self {
+        LayerStack {
+            layers: vec![
+                Layer { id: 1, name: "Background".into(), visible: true, opacity: 1.0, background: true, locked: true, doc: Doc::new(w, h) },
+                Layer { id: 2, name: "Foreground".into(), visible: true, opacity: 1.0, background: false, locked: false, doc: Doc::new(w, h) },
+            ],
+            active: 1,
+            next_id: 3,
+            revision: 1,
+        }
+    }
+
+    pub fn from_doc(doc: Doc) -> Self {
+        let (w, h) = (doc.width(), doc.height());
+        let mut stack = Self::new(w, h);
+        stack.layers[1].doc = doc;
+        stack
+    }
+
+    fn active_doc(&self) -> &Doc {
+        &self.layers[self.active].doc
+    }
+
+    fn active_doc_mut(&mut self) -> &mut Doc {
+        &mut self.layers[self.active].doc
+    }
+
+    pub fn layers(&self) -> Vec<LayerInfo> {
+        self.layers.iter().enumerate().map(|(index, l)| LayerInfo {
+            index,
+            name: l.name.clone(),
+            visible: l.visible,
+            selected: index == self.active,
+            background: l.background,
+            locked: l.locked,
+        }).collect()
+    }
+
+    pub fn active_layer_index(&self) -> usize {
+        self.active
+    }
+
+    pub fn background_visible(&self) -> bool {
+        self.layers.first().is_some_and(|l| l.visible)
+    }
+
+    pub fn visible_layer_indices(&self) -> Vec<usize> {
+        self.layers.iter().enumerate().filter_map(|(i, l)| (!l.background && l.visible).then_some(i)).collect()
+    }
+
+    pub fn layer_opacity(&self, index: usize) -> f64 {
+        self.layers.get(index).map_or(1.0, |l| l.opacity)
+    }
+
+    pub fn prepare_visible_textures(&mut self, tx0: i32, ty0: i32, tx1: i32, ty1: i32) {
+        for layer in &mut self.layers {
+            if layer.visible && !layer.background {
+                layer.doc.prepare_textures(tx0, ty0, tx1, ty1);
+            }
+        }
+    }
+
+    pub fn layer_tile_texture(&mut self, index: usize, tx: i32, ty: i32) -> Option<gdk::Texture> {
+        let layer = self.layers.get_mut(index)?;
+        if !layer.visible || layer.background { return None; }
+        layer.doc.tile_texture(tx, ty)
+    }
+
+    /// The visible layers composited over transparency (premultiplied RGBA).
+    pub fn pixel_at(&self, x: i32, y: i32) -> u32 {
+        let mut out = [0u8; 4];
+        for layer in &self.layers {
+            if layer.background || !layer.visible { continue; }
+            let mut src = layer.doc.pixel_at(x, y).to_ne_bytes();
+            if layer.opacity < 1.0 {
+                for c in &mut src { *c = (*c as f64 * layer.opacity.clamp(0.0, 1.0)).round() as u8; }
+            }
+            let inv = 255u32 - src[3] as u32;
+            for i in 0..4 {
+                out[i] = (src[i] as u32 + (out[i] as u32 * inv + 127) / 255).min(255) as u8;
+            }
+        }
+        u32::from_ne_bytes(out)
+    }
+
+    /// Composite all visible layers to RGB8. The stack's background controls whether transparent
+    /// pixels become white paper or the canvas's dark transparent backdrop.
+    pub fn flatten_rgb(&self) -> Vec<u8> {
+        let (w, h) = (self.active_doc().width(), self.active_doc().height());
+        let base = if self.background_visible() { [255u8; 3] } else { [33u8, 33u8, 35u8] };
+        let mut out = vec![0u8; w as usize * h as usize * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let [r, g, b, a] = self.pixel_at(x, y).to_ne_bytes();
+                let o = (y as usize * w as usize + x as usize) * 3;
+                let inv = 255 - a;
+                out[o] = r.saturating_add(((base[0] as u16 * inv as u16 + 127) / 255) as u8);
+                out[o + 1] = g.saturating_add(((base[1] as u16 * inv as u16 + 127) / 255) as u8);
+                out[o + 2] = b.saturating_add(((base[2] as u16 * inv as u16 + 127) / 255) as u8);
+            }
+        }
+        out
+    }
+
+    pub fn state_id(&self) -> u64 {
+        // Include layer order, visibility and names as well as each layer's content id. Reverting
+        // a pixel edit returns to the same id; structural edits intentionally make a new one.
+        let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ self.revision;
+        for layer in &self.layers {
+            for byte in layer.name.as_bytes() {
+                hash ^= *byte as u64;
+                hash = hash.wrapping_mul(0x100_0000_01b3);
+            }
+            hash ^= layer.id.rotate_left(7) ^ layer.doc.state_id();
+            hash = hash.wrapping_mul(0x100_0000_01b3);
+            hash ^= (layer.visible as u64) | ((layer.background as u64) << 1) | ((layer.locked as u64) << 2);
+        }
+        hash
+    }
+
+    pub fn select_layer(&mut self, index: usize) -> bool {
+        let Some(layer) = self.layers.get(index) else { return false };
+        if layer.locked || layer.background || self.active == index { return false; }
+        self.active = index;
+        // Merely choosing the layer is view state, not a document edit: do not mark the
+        // drawing unsaved until its pixels or the stack structure actually changes.
+        true
+    }
+
+    pub fn add_layer(&mut self) -> usize {
+        let mut n = 1usize;
+        while self.layers.iter().any(|layer| layer.name == format!("Layer {n}")) {
+            n += 1;
+        }
+        let (w, h) = (self.active_doc().width(), self.active_doc().height());
+        let id = self.next_id;
+        self.next_id += 1;
+        self.layers.push(Layer {
+            id,
+            name: format!("Layer {n}"),
+            visible: true,
+            opacity: 1.0,
+            background: false,
+            locked: false,
+            doc: Doc::new(w, h),
+        });
+        self.active = self.layers.len() - 1;
+        self.revision = self.revision.wrapping_add(1);
+        self.active
+    }
+
+    pub fn set_layer_visible(&mut self, index: usize, visible: bool) -> bool {
+        let Some(layer) = self.layers.get_mut(index) else { return false };
+        if layer.visible == visible { return false; }
+        layer.visible = visible;
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
+    pub fn delete_layer(&mut self, index: usize) -> bool {
+        if index == 0 || index >= self.layers.len() { return false; }
+        let active_id = self.layers[self.active].id;
+        let removed_id = self.layers[index].id;
+        self.layers.remove(index);
+        if self.layers.len() == 1 {
+            let (w, h) = (self.layers[0].doc.width(), self.layers[0].doc.height());
+            let id = self.next_id;
+            self.next_id += 1;
+            self.layers.push(Layer { id, name: "Foreground".into(), visible: true, opacity: 1.0, background: false, locked: false, doc: Doc::new(w, h) });
+        }
+        self.active = self.layers.iter().position(|l| l.id == active_id).unwrap_or_else(|| {
+            if removed_id == active_id { index.min(self.layers.len() - 1).max(1) } else { 1 }
+        });
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
+    pub fn move_layer(&mut self, from: usize, to: usize) -> bool {
+        if from == 0 || to == 0 || from >= self.layers.len() || to >= self.layers.len() || from == to {
+            return false;
+        }
+        let active_id = self.layers[self.active].id;
+        let layer = self.layers.remove(from);
+        self.layers.insert(to, layer);
+        self.active = self.layers.iter().position(|l| l.id == active_id).unwrap_or(1);
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
+    pub fn rename_layer(&mut self, index: usize, name: &str) -> bool {
+        let Some(layer) = self.layers.get_mut(index) else { return false };
+        if layer.background { return false; }
+        let name = name.trim();
+        if name.is_empty() || layer.name == name { return false; }
+        layer.name = name.chars().take(48).collect();
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
+    pub fn invert_layer(&mut self, index: usize) -> bool {
+        self.layers.get_mut(index).is_some_and(|l| !l.background && l.doc.invert_colors())
+    }
+
+    pub fn layer_alpha_to_selection(&mut self, index: usize) -> bool {
+        let Some(source) = self.layers.get(index) else { return false };
+        let (w, h) = (source.doc.width(), source.doc.height());
+        let alpha: Vec<bool> = (0..h).flat_map(|y| (0..w).map(move |x| source.doc.pixel_at(x, y).to_ne_bytes()[3] > 0)).collect();
+        let selection = crate::select::Selection::from_alpha_mask(w, h, |x, y| alpha[y as usize * w as usize + x as usize]);
+        self.active_doc_mut().set_selection_from_alpha(selection)
+    }
+}
+
+impl Deref for LayerStack {
+    type Target = Doc;
+    fn deref(&self) -> &Self::Target { self.active_doc() }
+}
+
+impl DerefMut for LayerStack {
+    fn deref_mut(&mut self) -> &mut Self::Target { self.active_doc_mut() }
 }
 
 /// Build tile data from decoded RGBA8 pixels. See `data_from_pixels`. (Only the tests decode
@@ -1996,7 +2305,7 @@ mod tests {
             paint(&mut d, IRect { x0: 11, y0: 10, x1: 12, y1: 11 }, b);
             d
         };
-        let big = Xf { l: 50, t: 20, r: 54, b: 22, flip_x: false, flip_y: false }; // 2 x 1 -> 4 x 2
+        let big = Xf { l: 50, t: 20, r: 54, b: 22, flip_x: false, flip_y: false, rotation_mdeg: 0 }; // 2 x 1 -> 4 x 2
 
         let mut d = make();
         let l = d.lift().unwrap();
@@ -2022,7 +2331,7 @@ mod tests {
         assert!(d.select_all());
         let l = d.lift().unwrap();
         assert_eq!((l.bounds, l.what), (IRect { x0: 0, y0: 0, x1: 300, y1: 200 }, Source::All));
-        assert!(d.commit_lifted(l, Xf { l: 0, t: 0, r: 150, b: 100, flip_x: false, flip_y: false }));
+        assert!(d.commit_lifted(l, Xf { l: 0, t: 0, r: 150, b: 100, flip_x: false, flip_y: false, rotation_mdeg: 0 }));
         // dest pixel x shows source column 2x + 1: the block (10..20) lands on x = 5..=9
         assert_eq!(d.pixel_at(5, 5), INK);
         assert_eq!(d.pixel_at(9, 9), INK);

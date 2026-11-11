@@ -37,10 +37,10 @@ pub type Rgb = (u8, u8, u8);
 /// The wheel's size before the window's size is known, the least and most it grows to, and the
 /// share of the window's height it aims for: the bigger the window, the bigger the wheel (more
 /// room to aim, and no empty window around a small wheel).
-const WHEEL_DEFAULT: f64 = 320.0;
-const WHEEL_MIN: f64 = 260.0;
-const WHEEL_MAX: f64 = 440.0;
-const WHEEL_FRAC: f64 = 0.40;
+const WHEEL_DEFAULT: f64 = 280.0;
+const WHEEL_MIN: f64 = 230.0;
+const WHEEL_MAX: f64 = 380.0;
+const WHEEL_FRAC: f64 = 0.34;
 /// Thickness of the hue ring, as a share of the wheel.
 const RING_FRAC: f64 = 0.115;
 /// Room around the picker inside its panel.
@@ -651,7 +651,7 @@ enum Axis {
 }
 
 /// Height of a slider, and the room kept at its ends for the knob.
-const TRACK_H: i32 = 26;
+const TRACK_H: i32 = 32;
 const TRACK_PAD: f64 = 13.0;
 /// How much slower than the pointer a Shift-drag moves (fine control).
 const FINE: f64 = 0.1;
@@ -711,6 +711,7 @@ pub struct Picker {
     entry: gtk::Entry,
     model_btn: gtk::Button,
     pick: gtk::Button,
+    last_btn: gtk::Button,
     /// The OKLCH sliders (shown only for the OKLCH wheel).
     controls: gtk::Box,
     tracks: [Track; 3],
@@ -745,6 +746,10 @@ pub struct Picker {
     syncing: Cell<bool>,
     /// A colour change is waiting for the next frame (see `commit`).
     pending: Cell<bool>,
+    /// Previous committed colour; the button swaps it with the current colour.
+    last_color: Cell<Rgb>,
+    /// Prevent a colour set by this wheel from being mistaken for an external colour change.
+    committing: Cell<bool>,
 }
 
 /// The wheel's images, kept between frames: the ring for a display scale, size and model, the
@@ -767,16 +772,20 @@ impl Picker {
         area.set_halign(gtk::Align::Center);
         area.set_hexpand(false);
 
-        let pick = gtk::Button::with_label("Pick from canvas  (I)");
+        let pick = gtk::Button::with_label("Pick from canvas");
         pick.set_hexpand(true);
         pick.set_focusable(false);
-        pick.set_tooltip_text(Some("Click anywhere on the canvas to take its colour"));
+        pick.set_tooltip_text(Some("Click to arm a one-shot pick, or hold I for 0.6s and release over a canvas pixel"));
+        let last_btn = gtk::Button::with_label("Last color");
+        last_btn.set_focusable(false);
+        last_btn.set_tooltip_text(Some("Restore the previous colour; clicking again swaps the two colours"));
         let model_btn = gtk::Button::with_label(Model::Oklch.label());
         model_btn.add_css_class("ink-model");
         model_btn.set_focusable(false);
         model_btn.set_tooltip_text(Some("Switch the wheel between the HSV and OKLCH colour models"));
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         row.append(&pick);
+        row.append(&last_btn);
         row.append(&model_btn);
 
         // Monospace and a fixed width: a text that sets the width made the whole panel (wheel
@@ -816,6 +825,7 @@ impl Picker {
             entry,
             model_btn,
             pick,
+            last_btn,
             controls,
             tracks,
             canvas: canvas.clone(),
@@ -835,6 +845,8 @@ impl Picker {
             editing: Cell::new(false),
             syncing: Cell::new(false),
             pending: Cell::new(false),
+            last_color: Cell::new(rgb),
+            committing: Cell::new(false),
         });
         me.connect_drawing();
         me.connect_drag();
@@ -842,6 +854,21 @@ impl Picker {
         me.connect_entry();
         me.connect_tracks();
         me.connect_model_button();
+        {
+            let weak = Rc::downgrade(&me);
+            me.last_btn.connect_clicked(move |_| {
+                if let Some(me) = weak.upgrade() {
+                    let current = me.current_rgb();
+                    let previous = me.last_color.get();
+                    me.last_color.set(current);
+                    me.committing.set(true);
+                    me.canvas.set_color(previous);
+                    me.committing.set(false);
+                    me.sync();
+                    me.area.queue_draw();
+                }
+            });
+        }
         me.sync();
         me
     }
@@ -921,6 +948,9 @@ impl Picker {
     pub fn sync(&self) {
         let rgb = self.canvas.tool_panel().color;
         if self.current_rgb() != rgb {
+            if !self.committing.get() {
+                self.last_color.set(self.current_rgb());
+            }
             match self.model.get() {
                 Model::Hsv => {
                     let (h, s, v) = rgb_to_hsv(rgb);
@@ -943,6 +973,7 @@ impl Picker {
         if !self.editing.get() {
             self.show_text();
         }
+        self.last_btn.set_sensitive(self.last_color.get() != self.current_rgb());
         self.refresh_controls();
         self.area.queue_draw();
     }
@@ -977,15 +1008,20 @@ impl Picker {
     /// show keep their lightness and hue and lose the chroma that does not fit.
     fn apply_text(&self) {
         let text = self.entry.text();
-        match parse_color(text.as_str()) {
-            Some(Parsed::Rgb(rgb)) => self.canvas.set_color(rgb),
+        let previous = self.canvas.tool_panel().color;
+        let next = match parse_color(text.as_str()) {
+            Some(Parsed::Rgb(rgb)) => Some(rgb),
             Some(Parsed::Oklch(l, c, h)) => {
                 self.ok_l.set(l.clamp(0.0, 1.0));
                 self.ok_c.set(c.clamp(0.0, CMAX));
                 self.ok_h.set(h);
-                self.canvas.set_color(self.current_rgb_oklch());
+                Some(self.current_rgb_oklch())
             }
-            None => {}
+            None => None,
+        };
+        if let Some(rgb) = next {
+            if rgb != previous { self.last_color.set(previous); }
+            self.canvas.set_color(rgb);
         }
         self.sync();
     }
@@ -1106,7 +1142,7 @@ impl Picker {
     /// where they are; what sRGB cannot show is dimmed, and a tick marks the chroma limit.
     fn draw_track(&self, axis: Axis, cr: &cairo::Context, w: f64, h: f64) {
         let (l, hue, c) = (self.ok_l.get(), self.ok_h.get(), self.eff_c());
-        let bar_h = 12.0;
+        let bar_h = 17.0;
         let r = bar_h / 2.0;
         let (cy, x0, x1) = (h / 2.0, TRACK_PAD, w - TRACK_PAD);
         let span = (x1 - x0).max(1.0);
@@ -1439,7 +1475,13 @@ impl Picker {
 
     fn flush(&self) {
         self.pending.set(false);
-        self.canvas.set_color(self.current_rgb());
+        let previous = self.canvas.tool_panel().color;
+        let next = self.current_rgb();
+        if next != previous { self.last_color.set(previous); }
+        self.committing.set(true);
+        self.canvas.set_color(next);
+        self.committing.set(false);
+        self.last_btn.set_sensitive(self.last_color.get() != next);
     }
 }
 
@@ -1476,6 +1518,9 @@ impl ColorPopover {
         let picker = Picker::new(canvas);
         let panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
         panel.add_css_class("ink-wheel");
+        // GTK's overflow clip follows the CSS border radius and clips the picker child too;
+        // without it, the child paints square white pixels into the otherwise translucent corners.
+        panel.set_overflow(gtk::Overflow::Hidden);
         panel.set_halign(gtk::Align::Start);
         panel.set_valign(gtk::Align::Start);
         panel.append(picker.widget());

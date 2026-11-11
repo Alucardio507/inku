@@ -18,7 +18,7 @@
 //!   Pen, mouse and middle-button pan share this one path.
 
 use crate::{
-    doc::{self, Clip, Doc, DocData, LiftError, Source},
+    doc::{self, Clip, Doc, DocData, LayerInfo, LayerStack, LiftError},
     raster::{round_outline, IRect},
     select::Selection,
     stroke::Stroke,
@@ -122,7 +122,7 @@ pub(crate) enum Mode {
 
 /// Everything mutable lives here, behind one RefCell.
 pub(crate) struct State {
-    doc: Doc,
+    doc: LayerStack,
     view: View,
     view_ready: bool,
     /// The view is still the automatic "fit the window" one (until the user zooms or pans).
@@ -134,7 +134,7 @@ pub(crate) struct State {
     settings: [Settings; 2],
     /// The pen's colour (the eraser has none).
     color: (u8, u8, u8),
-    /// The colour picker (I) is armed: the next click on the canvas takes its colour.
+    /// The one-shot colour picker is armed, or the I key is held past its delay.
     picking: bool,
     /// How the canvas is scaled on screen. Smooth by default. A future setting.
     filter: FilterMode,
@@ -246,7 +246,7 @@ fn handle_shown(h: Handle, across: f64, down: f64) -> bool {
 
 impl State {
     fn new() -> Self {
-        let doc = Doc::new(DEFAULT_W, DEFAULT_H);
+        let doc = LayerStack::new(DEFAULT_W, DEFAULT_H);
         let saved_id = doc.state_id();
         State {
             doc,
@@ -305,12 +305,13 @@ impl State {
 
     /// Colour picker: take the colour under screen point (x, y), as it looks on white paper.
     /// Picking means "paint with this", so the pen comes back. Off the canvas it does nothing.
-    fn pick_at(&mut self, x: f64, y: f64) {
-        let Some(rgb) = self.color_at(x, y) else { return };
+    fn pick_at(&mut self, x: f64, y: f64) -> bool {
+        let Some(rgb) = self.color_at(x, y) else { return false };
         self.color = rgb;
         self.picking = false;
         self.tool = Tool::Pen;
         self.selecting = false;
+        true
     }
 
     /// The colour of the canvas pixel under screen point (x, y), as it looks on white paper;
@@ -321,9 +322,10 @@ impl State {
         if ix < 0 || iy < 0 || ix >= self.doc.width() || iy >= self.doc.height() {
             return None;
         }
-        let [r, g, b, a] = self.doc.pixel_at(ix, iy).to_ne_bytes(); // premultiplied
-        let over_white = |c: u8| c.saturating_add(255 - a);
-        Some((over_white(r), over_white(g), over_white(b)))
+        let [r, g, b, a] = self.doc.pixel_at(ix, iy).to_ne_bytes(); // premultiplied layer composite
+        let backdrop = if self.doc.background_visible() { 255 } else { (BACKDROP.0 * 255.0) as u8 };
+        let over_backdrop = |c: u8| c.saturating_add(((backdrop as u16 * (255 - a) as u16 + 127) / 255) as u8);
+        Some((over_backdrop(r), over_backdrop(g), over_backdrop(b)))
     }
 
     /// While the picker is armed: a small card next to the pointer with a swatch of the colour a
@@ -429,7 +431,7 @@ impl State {
         }
         match button {
             1 if !self.space && self.transform.is_some() => self.begin_xform_drag(x, y),
-            1 if self.picking && !self.space => self.pick_at(x, y),
+            1 if self.picking && !self.space => { self.pick_at(x, y); },
             1 if !self.space && self.selecting => {
                 self.lasso.clear();
                 self.lasso.push(self.view.to_canvas(x, y));
@@ -583,11 +585,8 @@ impl State {
     fn edge_lengths(&self, xf: &crate::transform::Xf) -> (f64, f64) {
         let v = self.view;
         let len = |a: (f64, f64), b: (f64, f64)| ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt();
-        let top_left = v.to_screen(xf.l as f64, xf.t as f64);
-        (
-            len(top_left, v.to_screen(xf.r as f64, xf.t as f64)),
-            len(top_left, v.to_screen(xf.l as f64, xf.b as f64)),
-        )
+        let corners = xf.corners().map(|p| v.to_screen(p.0, p.1));
+        (len(corners[0], corners[1]), len(corners[0], corners[3]))
     }
 
     /// What is under screen point (x, y): the nearest handle within reach, else the picture
@@ -602,6 +601,12 @@ impl State {
                     return if i == 0 { Hit::Cancel } else { Hit::Apply };
                 }
             }
+        }
+        let rotate = t.xf.rotation_handle_point(26.0 / v.zoom);
+        let rotate_screen = v.to_screen(rotate.0, rotate.1);
+        let rotate_distance = ((rotate_screen.0 - x).powi(2) + (rotate_screen.1 - y).powi(2)).sqrt();
+        if rotate_distance <= HANDLE_GRAB {
+            return Hit::Rotate;
         }
         let (across, down) = self.edge_lengths(&t.xf);
         let mut best: Option<(f64, Handle)> = None;
@@ -640,6 +645,7 @@ impl State {
         let h = match hit {
             Hit::Handle(h) => h,
             Hit::Apply | Hit::Cancel => return "pointer",
+            Hit::Rotate => return if t.drag.is_some() { "grabbing" } else { "crosshair" },
             Hit::Body => return if t.drag.is_some() { "grabbing" } else { "move" },
         };
         let (v, xf) = (self.view, t.xf);
@@ -681,7 +687,23 @@ impl State {
         let Some(d) = t.drag else { return };
         let (dx, dy) = (cx - d.start.0, cy - d.start.1);
         t.xf = match d.hit {
-            Hit::Handle(h) => d.xf0.scaled(h, dx, dy, free),
+            Hit::Handle(h) => {
+                let (lx, ly) = d.xf0.vector_to_local((dx, dy));
+                d.xf0.scaled(h, lx, ly, free)
+            }
+            Hit::Rotate => {
+                let (ox, oy) = d.xf0.center();
+                let a0 = (d.start.1 - oy).atan2(d.start.0 - ox);
+                let a1 = (cy - oy).atan2(cx - ox);
+                let mut delta = a1 - a0;
+                while delta > std::f64::consts::PI { delta -= std::f64::consts::TAU; }
+                while delta < -std::f64::consts::PI { delta += std::f64::consts::TAU; }
+                if free {
+                    let target = ((d.xf0.angle_degrees() + delta.to_degrees()) / 15.0).round() * 15.0;
+                    delta = (target - d.xf0.angle_degrees()).to_radians();
+                }
+                d.xf0.rotated_by(delta)
+            }
             _ => d.xf0.moved(dx.round() as i32, dy.round() as i32),
         };
     }
@@ -692,31 +714,28 @@ impl State {
         let Some(t) = self.transform.as_ref() else { return };
         let Some(shapes) = t.src.shapes.as_ref() else { return };
         let (xf, from) = (t.xf, t.src.bounds);
-        let all = t.src.what == Source::All;
         let contour = gsk::PathBuilder::new();
         let mut fills = Vec::new();
         let mut b = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-        if all {
-            b = (xf.l as f32, xf.t as f32, xf.r as f32, xf.b as f32);
-        } else {
-            for poly in shapes {
-                let mut pts = poly.iter().map(|&p| xf.map_point(from, p));
-                let Some(first) = pts.next() else { continue };
-                let (fill, ring) = (gsk::PathBuilder::new(), &contour);
-                fill.move_to(first.0, first.1);
-                ring.move_to(first.0, first.1);
-                b = (b.0.min(first.0), b.1.min(first.1), b.2.max(first.0), b.3.max(first.1));
-                for (x, y) in pts {
-                    fill.line_to(x, y);
-                    ring.line_to(x, y);
-                    b = (b.0.min(x), b.1.min(y), b.2.max(x), b.3.max(y));
-                }
-                fill.close();
-                ring.close();
-                fills.push(fill.to_path());
+        // Even Select All is represented by a four-corner polygon while transforming. Keeping it
+        // as a polygon here means the warm glint follows rotation instead of filling its AABB.
+        for poly in shapes {
+            let mut pts = poly.iter().map(|&p| xf.map_point(from, p));
+            let Some(first) = pts.next() else { continue };
+            let (fill, ring) = (gsk::PathBuilder::new(), &contour);
+            fill.move_to(first.0, first.1);
+            ring.move_to(first.0, first.1);
+            b = (b.0.min(first.0), b.1.min(first.1), b.2.max(first.0), b.3.max(first.1));
+            for (x, y) in pts {
+                fill.line_to(x, y);
+                ring.line_to(x, y);
+                b = (b.0.min(x), b.1.min(y), b.2.max(x), b.3.max(y));
             }
+            fill.close();
+            ring.close();
+            fills.push(fill.to_path());
         }
-        let cache = SelCache { version: 0, contour: contour.to_path(), fills, all, bounds: b };
+        let cache = SelCache { version: 0, contour: contour.to_path(), fills, all: false, bounds: b };
         self.draw_glint(snap, &cache, 10.0, (&TRANSFORM_BASE, &TRANSFORM_LAYERS));
     }
 
@@ -737,7 +756,9 @@ impl State {
         let paint = |snap: &gtk::Snapshot| {
             let (w, h) = (xf.w() as f32, xf.h() as f32);
             snap.save();
-            snap.translate(&graphene::Point::new(xf.l as f32 + w * 0.5, xf.t as f32 + h * 0.5));
+            let (cx, cy) = xf.center();
+            snap.translate(&graphene::Point::new(cx as f32, cy as f32));
+            snap.rotate(xf.angle_degrees() as f32);
             snap.scale(if xf.flip_x { -1.0 } else { 1.0 }, if xf.flip_y { -1.0 } else { 1.0 });
             snap.append_scaled_texture(&t.tex, filter, &graphene::Rect::new(-w * 0.5, -h * 0.5, w, h));
             snap.restore();
@@ -758,7 +779,8 @@ impl State {
             snap.pop();
         };
         let (cw, ch) = (self.doc.width() as f32, self.doc.height() as f32);
-        let (bx0, by0, bx1, by1) = (xf.l as f32, xf.t as f32, xf.r as f32, xf.b as f32);
+        let bounds = xf.bounds();
+        let (bx0, by0, bx1, by1) = (bounds.x0 as f32, bounds.y0 as f32, bounds.x1 as f32, bounds.y1 as f32);
         enter_canvas_space(snap, &v);
         clipped(snap, (bx0.max(0.0), by0.max(0.0), bx1.min(cw), by1.min(ch)), 1.0);
         for outside in [
@@ -800,7 +822,16 @@ impl State {
         snap.append_stroke(&origin, &dashed, &rgba(black, 0.55));
 
         // The box.
-        let outline = quad(xf.l as f64, xf.t as f64, xf.r as f64, xf.b as f64);
+        let corners = xf.corners();
+        let outline_builder = gsk::PathBuilder::new();
+        let first = v.to_screen(corners[0].0, corners[0].1);
+        outline_builder.move_to(first.0 as f32, first.1 as f32);
+        for p in &corners[1..] {
+            let screen = v.to_screen(p.0, p.1);
+            outline_builder.line_to(screen.0 as f32, screen.1 as f32);
+        }
+        outline_builder.close();
+        let outline = outline_builder.to_path();
         snap.append_stroke(&outline, &gsk::Stroke::new(3.0), &rgba(black, 0.7));
         snap.append_stroke(&outline, &gsk::Stroke::new(1.0), &rgba(white, 1.0));
 
@@ -834,6 +865,34 @@ impl State {
             let fill = if Some(h) == lit { rgba(accent, 1.0) } else { rgba(white, 1.0) };
             rounded(snap, graphene::Rect::new(sx - half, sy - half, HANDLE_SIZE, HANDLE_SIZE), half, &fill);
         }
+
+        // A separate stem-and-arrow handle above the top edge rotates the whole transform.
+        let top = xf.handle_point(Handle { hx: 0, hy: -1 });
+        let rotate = xf.rotation_handle_point(26.0 / v.zoom);
+        let (tx, ty) = v.to_screen(top.0, top.1);
+        // GTK's graphene/GSK drawing APIs use f32 coordinates; convert the
+        // view's f64 screen coordinates once before using them below.
+        let (rx, ry) = v.to_screen(rotate.0, rotate.1);
+        let (rx, ry) = (rx as f32, ry as f32);
+        let stem = gsk::PathBuilder::new();
+        stem.move_to(tx as f32, ty as f32);
+        stem.line_to(rx, ry);
+        snap.append_stroke(&stem.to_path(), &gsk::Stroke::new(1.8), &rgba(white, 0.95));
+        let rotate_lit = t.drag.map_or(t.hover == Hit::Rotate, |d| d.hit == Hit::Rotate);
+        let rr = 7.0_f32;
+        rounded(snap, graphene::Rect::new(rx - rr - 1.5, ry - rr - 1.5, 2.0 * (rr + 1.5), 2.0 * (rr + 1.5)), rr + 1.5, &rgba(black, 0.65));
+        rounded(snap, graphene::Rect::new(rx - rr, ry - rr, 2.0 * rr, 2.0 * rr), rr, &rgba(if rotate_lit { accent } else { white }, 1.0));
+        let glyph = gsk::PathBuilder::new();
+        glyph.move_to(rx - 3.2, ry - 1.5);
+        glyph.line_to(rx - 2.0, ry - 4.0);
+        glyph.line_to(rx + 1.0, ry - 4.3);
+        glyph.move_to(rx + 3.2, ry + 1.5);
+        glyph.line_to(rx + 2.0, ry + 4.0);
+        glyph.line_to(rx - 1.0, ry + 4.3);
+        let glyph_stroke = gsk::Stroke::new(1.6);
+        glyph_stroke.set_line_cap(gsk::LineCap::Round);
+        glyph_stroke.set_line_join(gsk::LineJoin::Round);
+        snap.append_stroke(&glyph.to_path(), &glyph_stroke, &rgba(black, 0.9));
 
         // The round buttons next to the box.
         if let Some(pos) = self.xform_buttons() {
@@ -890,7 +949,7 @@ impl State {
     fn xform_buttons(&self) -> Option<[(f32, f32); 2]> {
         let t = self.transform.as_ref()?;
         let (v, xf) = (self.view, t.xf);
-        let pts = [(xf.l, xf.t), (xf.r, xf.t), (xf.r, xf.b), (xf.l, xf.b)].map(|(x, y)| v.to_screen(x as f64, y as f64));
+        let pts = xf.corners().map(|(x, y)| v.to_screen(x, y));
         let min = |f: fn(&(f64, f64)) -> f64| pts.iter().map(f).fold(f64::MAX, f64::min) as f32;
         let max = |f: fn(&(f64, f64)) -> f64| pts.iter().map(f).fold(f64::MIN, f64::max) as f32;
         let (x0, x1, y0, y1) = (min(|p| p.0), max(|p| p.0), min(|p| p.1), max(|p| p.1));
@@ -992,14 +1051,16 @@ impl State {
             &gdk::RGBA::new(BACKDROP.0, BACKDROP.1, BACKDROP.2, 1.0),
             &graphene::Rect::new(rx0, ry0, rx1 - rx0, ry1 - ry0),
         );
-        let white = gdk::RGBA::new(1.0, 1.0, 1.0, 1.0);
-        if aligned {
-            let (px0, py0, px1, py1) = v.screen_rect(0.0, 0.0, cw as f64, ch as f64);
-            snap.append_color(&white, &graphene::Rect::new(px0 as f32, py0 as f32, (px1 - px0) as f32, (py1 - py0) as f32));
-        } else {
-            enter_canvas_space(snap, &v);
-            snap.append_color(&white, &graphene::Rect::new(0.0, 0.0, cw as f32, ch as f32));
-            snap.restore();
+        if self.doc.background_visible() {
+            let white = gdk::RGBA::new(1.0, 1.0, 1.0, 1.0);
+            if aligned {
+                let (px0, py0, px1, py1) = v.screen_rect(0.0, 0.0, cw as f64, ch as f64);
+                snap.append_color(&white, &graphene::Rect::new(px0 as f32, py0 as f32, (px1 - px0) as f32, (py1 - py0) as f32));
+            } else {
+                enter_canvas_space(snap, &v);
+                snap.append_color(&white, &graphene::Rect::new(0.0, 0.0, cw as f32, ch as f32));
+                snap.restore();
+            }
         }
 
         // Tiles that intersect the region (1px of slack: snapped tile rects can poke out). Once
@@ -1023,7 +1084,8 @@ impl State {
 
         // Build the texture bytes of every stale visible tile on all cores before the loop asks for
         // them (a huge brush dirties thousands of tiles per frame).
-        self.doc.prepare_textures(tx0, ty0, tx1, ty1);
+        let layer_order = self.doc.visible_layer_indices();
+        self.doc.prepare_visible_textures(tx0, ty0, tx1, ty1);
 
         let filter = self.scaling_filter();
         let (buf, gut) = (doc::BUF as f64, doc::GUTTER as f64);
@@ -1034,77 +1096,85 @@ impl State {
             let turned_or_mirrored = v.angle != 0.0 || v.flip_x || v.flip_y;
             let (fx, fy) = (v.sx().signum() as f32, v.sy().signum() as f32);
             let swapped = v.cos_sin().0 == 0.0; // a quarter or three quarters: x and y trade places
-            for ty in ty0..=ty1 {
-                for tx in tx0..=tx1 {
-                    let Some(tex) = self.doc.tile_texture(tx, ty) else { continue };
-                    // The tile's canvas rect, and where it lands on screen (snapped to whole
-                    // *device* pixels, which on a 125% screen are not whole logical ones;
-                    // neighbours share the exact same snapped edge: no gaps, no overlap, no seam).
-                    let (c0x, c0y) = ((tx * doc::TILE) as f64, (ty * doc::TILE) as f64);
-                    let (c1x, c1y) = (((tx + 1) * doc::TILE).min(cw) as f64, ((ty + 1) * doc::TILE).min(ch) as f64);
-                    let (sx0, sy0, sx1, sy1) = v.screen_rect(c0x, c0y, c1x, c1y);
-                    if sx1 <= sx0 || sy1 <= sy0 {
-                        continue;
-                    }
-                    // Place the texture (tile + gutter) from those SAME snapped edges, so the
-                    // picture is continuous across every tile border whatever the zoom is: map
-                    // the texture's canvas rect to the screen, then stretch it by exactly the
-                    // amount the snapping stretched the tile. (The gutter lands on whichever
-                    // side of the tile the roll and the mirror put it.)
-                    let ((ua, va), (ub, vb)) = (v.to_screen(c0x, c0y), v.to_screen(c1x, c1y));
-                    let (ux0, ux1, uy0, uy1) = (ua.min(ub), ua.max(ub), va.min(vb), va.max(vb));
-                    if ux1 <= ux0 || uy1 <= uy0 {
-                        continue;
-                    }
-                    let (kx, ky) = ((sx1 - sx0) / (ux1 - ux0), (sy1 - sy0) / (uy1 - uy0));
-                    let (qa, qb) = (v.to_screen(c0x - gut, c0y - gut), v.to_screen(c0x - gut + buf, c0y - gut + buf));
-                    let qx0 = sx0 + (qa.0.min(qb.0) - ux0) * kx;
-                    let qx1 = sx0 + (qa.0.max(qb.0) - ux0) * kx;
-                    let qy0 = sy0 + (qa.1.min(qb.1) - uy0) * ky;
-                    let qy1 = sy0 + (qa.1.max(qb.1) - uy0) * ky;
-                    let (qw, qh) = (qx1 - qx0, qy1 - qy0);
+            // Composite one complete layer at a time. This matters for rolled views where
+            // neighbouring tile clips overlap slightly to hide seams.
+            for &layer_index in &layer_order {
+                for ty in ty0..=ty1 {
+                    for tx in tx0..=tx1 {
+                        let Some(tex) = self.doc.layer_tile_texture(layer_index, tx, ty) else { continue };
+                        // The tile's canvas rect, and where it lands on screen (snapped to whole
+                        // *device* pixels, which on a 125% screen are not whole logical ones;
+                        // neighbours share the exact same snapped edge: no gaps, no overlap, no seam).
+                        let (c0x, c0y) = ((tx * doc::TILE) as f64, (ty * doc::TILE) as f64);
+                        let (c1x, c1y) = (((tx + 1) * doc::TILE).min(cw) as f64, ((ty + 1) * doc::TILE).min(ch) as f64);
+                        let (sx0, sy0, sx1, sy1) = v.screen_rect(c0x, c0y, c1x, c1y);
+                        if sx1 <= sx0 || sy1 <= sy0 {
+                            continue;
+                        }
+                        // Place the texture (tile + gutter) from those SAME snapped edges, so the
+                        // picture is continuous across every tile border whatever the zoom is: map
+                        // the texture's canvas rect to the screen, then stretch it by exactly the
+                        // amount the snapping stretched the tile. (The gutter lands on whichever
+                        // side of the tile the roll and the mirror put it.)
+                        let ((ua, va), (ub, vb)) = (v.to_screen(c0x, c0y), v.to_screen(c1x, c1y));
+                        let (ux0, ux1, uy0, uy1) = (ua.min(ub), ua.max(ub), va.min(vb), va.max(vb));
+                        if ux1 <= ux0 || uy1 <= uy0 {
+                            continue;
+                        }
+                        let (kx, ky) = ((sx1 - sx0) / (ux1 - ux0), (sy1 - sy0) / (uy1 - uy0));
+                        let (qa, qb) = (v.to_screen(c0x - gut, c0y - gut), v.to_screen(c0x - gut + buf, c0y - gut + buf));
+                        let qx0 = sx0 + (qa.0.min(qb.0) - ux0) * kx;
+                        let qx1 = sx0 + (qa.0.max(qb.0) - ux0) * kx;
+                        let qy0 = sy0 + (qa.1.min(qb.1) - uy0) * ky;
+                        let qy1 = sy0 + (qa.1.max(qb.1) - uy0) * ky;
+                        let (qw, qh) = (qx1 - qx0, qy1 - qy0);
 
-                    snap.push_clip(&graphene::Rect::new(sx0 as f32, sy0 as f32, (sx1 - sx0) as f32, (sy1 - sy0) as f32));
-                    if turned_or_mirrored {
-                        snap.save();
-                        snap.translate(&graphene::Point::new((qx0 + qw * 0.5) as f32, (qy0 + qh * 0.5) as f32));
-                        snap.rotate(v.angle as f32);
-                        snap.scale(fx, fy);
-                        // The texture's own width and height: on screen they trade places
-                        // when the picture lies on its side.
-                        let (lw, lh) = if swapped { (qh, qw) } else { (qw, qh) };
-                        snap.append_scaled_texture(
-                            &tex,
-                            filter,
-                            &graphene::Rect::new((-lw * 0.5) as f32, (-lh * 0.5) as f32, lw as f32, lh as f32),
-                        );
-                        snap.restore();
-                    } else {
-                        snap.append_scaled_texture(&tex, filter, &graphene::Rect::new(qx0 as f32, qy0 as f32, qw as f32, qh as f32));
+                        snap.push_clip(&graphene::Rect::new(sx0 as f32, sy0 as f32, (sx1 - sx0) as f32, (sy1 - sy0) as f32));
+                        if turned_or_mirrored {
+                            snap.save();
+                            snap.translate(&graphene::Point::new((qx0 + qw * 0.5) as f32, (qy0 + qh * 0.5) as f32));
+                            snap.rotate(v.angle as f32);
+                            snap.scale(fx, fy);
+                            // The texture's own width and height: on screen they trade places
+                            // when the picture lies on its side.
+                            let (lw, lh) = if swapped { (qh, qw) } else { (qw, qh) };
+                            snap.append_scaled_texture(
+                                &tex,
+                                filter,
+                                &graphene::Rect::new((-lw * 0.5) as f32, (-lh * 0.5) as f32, lw as f32, lh as f32),
+                            );
+                            snap.restore();
+                        } else {
+                            snap.append_scaled_texture(&tex, filter, &graphene::Rect::new(qx0 as f32, qy0 as f32, qw as f32, qh as f32));
+                        }
+                        snap.pop();
                     }
-                    snap.pop();
                 }
             }
         } else {
             // Rolled by some other angle: nothing lines up with the screen's pixels, so the
-            // tiles are drawn in canvas space and GSK does the turning.
+            // tiles are drawn in canvas space and GSK does the turning. Draw all tiles from one
+            // layer before starting the next so seam overlap never lets a lower layer cover a
+            // higher layer.
             let overlap = (SEAM_OVERLAP_PX / v.zoom).min(gut - 1.0);
             enter_canvas_space(snap, &v);
-            for ty in ty0..=ty1 {
-                for tx in tx0..=tx1 {
-                    let Some(tex) = self.doc.tile_texture(tx, ty) else { continue };
-                    let (c0x, c0y) = ((tx * doc::TILE) as f64, (ty * doc::TILE) as f64);
-                    let (c1x, c1y) = (((tx + 1) * doc::TILE).min(cw) as f64, ((ty + 1) * doc::TILE).min(ch) as f64);
-                    // Only into a neighbour (the gutter holds its real pixels), never past the canvas.
-                    let ex = if c1x < cw as f64 { overlap } else { 0.0 };
-                    let ey = if c1y < ch as f64 { overlap } else { 0.0 };
-                    snap.push_clip(&graphene::Rect::new(c0x as f32, c0y as f32, (c1x - c0x + ex) as f32, (c1y - c0y + ey) as f32));
-                    snap.append_scaled_texture(
-                        &tex,
-                        filter,
-                        &graphene::Rect::new((c0x - gut) as f32, (c0y - gut) as f32, buf as f32, buf as f32),
-                    );
-                    snap.pop();
+            for &layer_index in &layer_order {
+                for ty in ty0..=ty1 {
+                    for tx in tx0..=tx1 {
+                        let Some(tex) = self.doc.layer_tile_texture(layer_index, tx, ty) else { continue };
+                        let (c0x, c0y) = ((tx * doc::TILE) as f64, (ty * doc::TILE) as f64);
+                        let (c1x, c1y) = (((tx + 1) * doc::TILE).min(cw) as f64, ((ty + 1) * doc::TILE).min(ch) as f64);
+                        // Only into a neighbour (the gutter holds its real pixels), never past the canvas.
+                        let ex = if c1x < cw as f64 { overlap } else { 0.0 };
+                        let ey = if c1y < ch as f64 { overlap } else { 0.0 };
+                        snap.push_clip(&graphene::Rect::new(c0x as f32, c0y as f32, (c1x - c0x + ex) as f32, (c1y - c0y + ey) as f32));
+                        snap.append_scaled_texture(
+                            &tex,
+                            filter,
+                            &graphene::Rect::new((c0x - gut) as f32, (c0y - gut) as f32, buf as f32, buf as f32),
+                        );
+                        snap.pop();
+                    }
                 }
             }
             snap.restore();
@@ -1223,7 +1293,7 @@ impl State {
 
     /// The selection tool's cursor: a dot (changes while pressed), its name, and the lasso
     /// being dragged.
-    fn draw_lasso_overlay(&self, snap: &gtk::Snapshot, label: &gtk::pango::Layout) {
+    fn draw_lasso_overlay(&self, snap: &gtk::Snapshot, label: &gtk::pango::Layout, widget: (i32, i32)) {
         let v = self.view;
         let z = v.zoom as f32;
         if self.mode == Mode::Lasso && self.lasso.len() >= 2 {
@@ -1259,13 +1329,8 @@ impl State {
             square(3.0, gdk::RGBA::new(0.0, 0.0, 0.0, 1.0)); // idle: a small white dot
             square(2.0, gdk::RGBA::new(1.0, 1.0, 1.0, 1.0));
         }
-        // The tool's name next to it (readable on any colour: dark shadow under white text).
-        for (dx, colour) in [(1.0, gdk::RGBA::new(0.0, 0.0, 0.0, 0.9)), (0.0, gdk::RGBA::new(1.0, 1.0, 1.0, 1.0))] {
-            snap.save();
-            snap.translate(&graphene::Point::new(x + 12.0 + dx, y + 12.0 + dx));
-            snap.append_layout(label, &colour);
-            snap.restore();
-        }
+        // Use the same floating tool-name card as the eraser so labels stay consistent.
+        self.draw_tool_tag(snap, label, widget, (self.pointer.0, self.pointer.1, 0, 0.0), "Lasso");
     }
 
     /// The cursor is the exact footprint of the next stamp, outlined just outside it, plus the
@@ -1526,7 +1591,7 @@ mod imp {
                 st.draw_picker_overlay(snapshot, &label, (w, h));
             } else if st.selecting {
                 let label = obj.create_pango_layout(Some("Lasso"));
-                st.draw_lasso_overlay(snapshot, &label);
+                st.draw_lasso_overlay(snapshot, &label, (w, h));
             } else if let Some(c) = cursor {
                 st.draw_cursor(snapshot, c);
                 if st.cursor_tool() == Tool::Eraser {
@@ -1836,8 +1901,29 @@ impl InkCanvas {
         self.notify_tool_changed();
     }
 
-    /// I (and the wheel's button): arm or disarm the colour picker. While armed, a click on the
-    /// canvas takes the colour under it.
+    /// Finish a hold-to-pick gesture: take the colour currently under the pointer, then return
+    /// to the previous tool. If the pointer is outside the canvas, simply cancel the picker.
+    pub fn pick_on_release(&self) {
+        let (was_picking, picked) = {
+            let mut st = self.imp().state.borrow_mut();
+            if !st.picking { return; }
+            // Copy pointer state before the mutable `pick_at` call to avoid overlapping borrows.
+            let inside = st.inside;
+            let (px, py) = st.pointer;
+            let picked = if inside { st.pick_at(px, py) } else { false };
+            if !picked { st.picking = false; }
+            (true, picked)
+        };
+        if was_picking {
+            self.refresh_cursor();
+            self.queue_draw();
+            if picked { self.notify_changed(); }
+            self.notify_tool_changed();
+        }
+    }
+
+    /// The wheel's button arms a one-shot colour picker. While armed, clicking the canvas takes
+    /// the colour under it; the keyboard shortcut is the temporary hold-to-pick gesture.
     pub fn toggle_picking(&self) {
         {
             let mut st = self.imp().state.borrow_mut();
@@ -2251,11 +2337,16 @@ impl InkCanvas {
     /// Esc while the colour picker is armed: disarm it; the tool that was in use is back.
     /// False if the picker was not armed (the key is not ours).
     pub fn cancel_picking(&self) -> bool {
-        if !self.imp().state.borrow().picking {
-            return false;
+        let cancelled = {
+            let mut st = self.imp().state.borrow_mut();
+            if !st.picking { false } else { st.picking = false; true }
+        };
+        if cancelled {
+            self.refresh_cursor();
+            self.queue_draw();
+            self.notify_tool_changed();
         }
-        self.toggle_picking();
-        true
+        cancelled
     }
 
     // ---- transform tool (Ctrl+T) ---------------------------------------------
@@ -2369,6 +2460,87 @@ impl InkCanvas {
         self.notify_tool_changed();
     }
 
+    /// Current layer stack, in bottom-to-top order.
+    pub fn layers(&self) -> Vec<LayerInfo> {
+        self.imp().state.borrow().doc.layers()
+    }
+
+    pub fn add_layer(&self) {
+        self.imp().state.borrow_mut().doc.add_layer();
+        self.queue_draw();
+        self.notify_changed();
+        self.notify_tool_changed();
+    }
+
+    pub fn select_layer(&self, index: usize) {
+        let changed = {
+            let mut st = self.imp().state.borrow_mut();
+            if st.mode != Mode::Idle || st.transform.is_some() {
+                false
+            } else if st.doc.select_layer(index) {
+                st.sel_cache = None; // selections are stored per layer
+                st.picking = false;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.refresh_cursor();
+            self.queue_draw();
+            self.notify_tool_changed();
+        }
+    }
+
+    pub fn set_layer_visible(&self, index: usize, visible: bool) {
+        if self.imp().state.borrow_mut().doc.set_layer_visible(index, visible) {
+            self.queue_draw();
+            self.notify_changed();
+            self.notify_tool_changed();
+        }
+    }
+
+    pub fn move_layer(&self, from: usize, to: usize) {
+        if self.imp().state.borrow_mut().doc.move_layer(from, to) {
+            self.queue_draw();
+            self.notify_changed();
+            self.notify_tool_changed();
+        }
+    }
+
+    pub fn delete_layer(&self, index: usize) {
+        if self.imp().state.borrow_mut().doc.delete_layer(index) {
+            self.queue_draw();
+            self.notify_changed();
+            self.notify_tool_changed();
+        }
+    }
+
+    pub fn rename_layer(&self, index: usize, name: &str) {
+        if self.imp().state.borrow_mut().doc.rename_layer(index, name) {
+            self.queue_draw();
+            self.notify_changed();
+            self.notify_tool_changed();
+        }
+    }
+
+    pub fn invert_layer(&self, index: usize) {
+        if self.imp().state.borrow_mut().doc.invert_layer(index) {
+            self.queue_draw();
+            self.notify_changed();
+            self.notify_tool_changed();
+        }
+    }
+
+    pub fn layer_alpha_to_selection(&self, index: usize) {
+        let changed = self.imp().state.borrow_mut().doc.layer_alpha_to_selection(index);
+        if changed {
+            self.imp().state.borrow_mut().sel_cache = None;
+            self.queue_draw();
+            self.notify_tool_changed();
+        }
+    }
+
     /// The canvas size in pixels (width, height).
     pub fn canvas_size(&self) -> (i32, i32) {
         let st = self.imp().state.borrow();
@@ -2395,7 +2567,7 @@ impl InkCanvas {
         {
             let mut st = self.imp().state.borrow_mut();
             // The old drawing (every tile, texture and undo patch) is freed right here.
-            st.doc = doc;
+            st.doc = LayerStack::from_doc(doc);
             st.transform = None; // (its lifted pixels belonged to the old drawing)
             st.notice = None;
             st.lasso.clear();

@@ -133,10 +133,9 @@ popover.ink-brush > contents {
     opacity: 0.55;
 }
 window.csd {
-    border-radius: 12px;
-}
-window.csd.maximized, window.csd.fullscreen, window.csd.tiled {
-    border-radius: 0;
+    /* Let GTK's native CSD/theme own the corner shape. Only replace the default white
+       surface behind the clipped canvas with the canvas backdrop. */
+    background-color: #212123;
 }
 .ink-wheel {
     background-color: alpha(#1c1c1f, 0.96);
@@ -203,6 +202,56 @@ window.csd.maximized, window.csd.fullscreen, window.csd.tiled {
     padding: 0 4px;
     font-size: 12px;
     font-weight: 600;
+}
+.ink-layers-body {
+    padding: 12px;
+    color: #ececef;
+}
+.ink-layers-body label {
+    font-size: 12px;
+    font-weight: 600;
+}
+.ink-layers-body button {
+    background: alpha(white, 0.10);
+    color: inherit;
+    border: none;
+    border-radius: 8px;
+    box-shadow: none;
+    min-height: 28px;
+    padding: 0 8px;
+}
+.ink-layers-body button:hover {
+    background: alpha(white, 0.18);
+}
+.ink-layer-row {
+    padding: 3px;
+    border-radius: 9px;
+    background: alpha(white, 0.035);
+}
+.ink-layer-row.selected {
+    background: alpha(#8ab4f8, 0.20);
+}
+.ink-layer-row button.layer-name {
+    background: transparent;
+    text-align: left;
+    min-height: 30px;
+}
+.ink-layer-row button.layer-name:disabled {
+    opacity: 0.8;
+}
+.ink-layer-row checkbutton {
+    padding: 0 4px;
+}
+.ink-layer-scroll {
+    min-width: 230px;
+    min-height: 220px;
+}
+.ink-layer-menu {
+    padding: 8px;
+}
+.ink-layer-menu entry {
+    min-height: 30px;
+    padding: 0 8px;
 }
 .ink-winbar {
     padding: 0 6px 0 12px;
@@ -345,6 +394,11 @@ struct Inner {
     tool: gtk::Button,
     color_btn: gtk::Button,
     color_redraw: Box<dyn Fn()>,
+    layers_btn: gtk::Button,
+    layers_popover: gtk::Popover,
+    layers_open: Cell<bool>,
+    layer_list: gtk::Box,
+    layer_add: gtk::Button,
     opacity: gtk::Scale,
     opacity_label: gtk::Label,
     opacity_stack: gtk::Stack,
@@ -390,6 +444,10 @@ struct Widgets {
     tool: gtk::Button,
     color_btn: gtk::Button,
     color_redraw: Box<dyn Fn()>,
+    layers_btn: gtk::Button,
+    layers_popover: gtk::Popover,
+    layer_list: gtk::Box,
+    layer_add: gtk::Button,
     opacity: gtk::Scale,
     opacity_label: gtk::Label,
     opacity_stack: gtk::Stack,
@@ -452,6 +510,11 @@ impl Dock {
             tool: w.tool,
             color_btn: w.color_btn,
             color_redraw: w.color_redraw,
+            layers_btn: w.layers_btn,
+            layers_popover: w.layers_popover,
+            layers_open: Cell::new(false),
+            layer_list: w.layer_list,
+            layer_add: w.layer_add,
             opacity: w.opacity,
             opacity_label: w.opacity_label,
             opacity_stack: w.opacity_stack,
@@ -566,7 +629,7 @@ fn build_panel(canvas: &InkCanvas) -> Widgets {
     color_btn.set_halign(gtk::Align::Center);
     color_btn.set_focusable(false);
     color_btn.set_focus_on_click(false);
-    color_btn.set_tooltip_text(Some("Colour   ( right click anywhere  |  I picks from the canvas )"));
+    color_btn.set_tooltip_text(Some("Colour   ( right click anywhere  |  hold I to pick from the canvas )"));
 
     let panel = gtk::Box::new(gtk::Orientation::Vertical, 8);
     panel.add_css_class("ink-dock");
@@ -575,6 +638,40 @@ fn build_panel(canvas: &InkCanvas) -> Widgets {
     panel.append(&size);
     panel.append(&tool);
     panel.append(&color_btn);
+
+    // Layers live directly beneath the colour wheel. The popover is native GTK, so its rows
+    // can use normal controls, right-click gestures and GTK drag-and-drop.
+    let layers_btn = gtk::Button::with_label("Layers");
+    layers_btn.add_css_class("dock-tool");
+    layers_btn.set_focusable(false);
+    layers_btn.set_focus_on_click(false);
+    layers_btn.set_tooltip_text(Some("Show layers   ( drag to reorder · right-click for operations )"));
+    let layer_popover = gtk::Popover::new();
+    layer_popover.set_parent(&layers_btn);
+    layer_popover.set_position(gtk::PositionType::Left);
+    layer_popover.set_has_arrow(false);
+    layer_popover.set_autohide(true);
+    layer_popover.add_css_class("ink-brush");
+    let layer_title = gtk::Label::new(Some("Layers"));
+    layer_title.set_xalign(0.0);
+    layer_title.add_css_class("brush-title");
+    let layer_add = gtk::Button::with_label("+ Layer");
+    layer_add.set_focusable(false);
+    let layer_head = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    layer_head.append(&layer_title);
+    layer_head.append(&layer_add);
+    let layer_list = gtk::Box::new(gtk::Orientation::Vertical, 5);
+    let layer_scroll = gtk::ScrolledWindow::new();
+    layer_scroll.add_css_class("ink-layer-scroll");
+    layer_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    layer_scroll.set_child(Some(&layer_list));
+    let layer_body = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    layer_body.add_css_class("ink-layers-body");
+    layer_body.append(&layer_head);
+    layer_body.append(&layer_scroll);
+    layer_popover.set_child(Some(&layer_body));
+
+    panel.append(&layers_btn);
     panel.append(&opacity);
     panel.append(&opacity_stack);
     Widgets {
@@ -586,6 +683,10 @@ fn build_panel(canvas: &InkCanvas) -> Widgets {
         tool,
         color_btn,
         color_redraw: Box::new(color_redraw),
+        layers_btn,
+        layers_popover: layer_popover,
+        layer_list,
+        layer_add,
         opacity,
         opacity_label,
         opacity_stack,
@@ -695,6 +796,26 @@ impl Inner {
                 me.evaluate();
             }
         });
+
+        let canvas = self.canvas.clone();
+        self.layer_add.connect_clicked(move |_| canvas.add_layer());
+        let weak = Rc::downgrade(self);
+        self.layers_btn.connect_clicked(move |_| {
+            if let Some(me) = weak.upgrade() {
+                me.refresh_layers();
+                me.layers_open.set(true);
+                me.layers_popover.popup();
+                me.evaluate();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.layers_popover.connect_closed(move |_| {
+            if let Some(me) = weak.upgrade() {
+                me.layers_open.set(false);
+                me.canvas.grab_focus();
+                me.evaluate();
+            }
+        });
     }
 
     // ---- canvas -> controls ----
@@ -723,6 +844,154 @@ impl Inner {
         self.opacity.set_sensitive(!p.lasso && !p.transform);
         (self.color_redraw)();
         self.colors.sync();
+        if self.layers_open.get() {
+            self.refresh_layers();
+        }
+    }
+
+    /// Rebuild the compact layer list from the canvas model. The model remains authoritative;
+    /// rows only emit layer operations and never keep their own copies of layer state.
+    fn refresh_layers(&self) {
+        while let Some(child) = self.layer_list.first_child() {
+            self.layer_list.remove(&child);
+        }
+        let mut layers = self.canvas.layers();
+        layers.reverse(); // frontmost layer first, as in common painting applications
+        for info in layers {
+            let index = info.index;
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+            row.add_css_class("ink-layer-row");
+            if info.selected { row.add_css_class("selected"); }
+
+            let visible = gtk::CheckButton::new();
+            visible.set_active(info.visible);
+            visible.set_focusable(false);
+            visible.set_tooltip_text(Some(if info.visible { "Hide layer" } else { "Show layer" }));
+            {
+                let canvas = self.canvas.clone();
+                visible.connect_toggled(move |button| canvas.set_layer_visible(index, button.is_active()));
+            }
+            let name = gtk::Button::with_label(&info.name);
+            name.add_css_class("layer-name");
+            name.set_hexpand(true);
+            name.set_halign(gtk::Align::Fill);
+            name.set_focusable(false);
+            name.set_focus_on_click(false);
+            name.set_sensitive(!info.background);
+            name.set_tooltip_text(Some(if info.background { "Canvas background" } else if info.selected { "Selected layer" } else { "Select layer" }));
+            {
+                let canvas = self.canvas.clone();
+                name.connect_clicked(move |_| canvas.select_layer(index));
+            }
+            row.append(&visible);
+            row.append(&name);
+            if !info.background {
+                let delete = gtk::Button::with_label("×");
+                delete.set_focusable(false);
+                delete.set_tooltip_text(Some("Delete layer"));
+                let canvas = self.canvas.clone();
+                delete.connect_clicked(move |_| canvas.delete_layer(index));
+                row.append(&delete);
+            }
+
+            // Drag a row onto another row to change its stack order. The background stays fixed.
+            if !info.background {
+                let source = gtk::DragSource::new();
+                source.set_actions(gdk::DragAction::MOVE);
+                source.connect_prepare(move |_, _, _| {
+                    let value = (index as u32).to_value();
+                    Some(gdk::ContentProvider::for_value(&value))
+                });
+                row.add_controller(source);
+
+                let target = gtk::DropTarget::new(u32::static_type(), gdk::DragAction::MOVE);
+                let canvas = self.canvas.clone();
+                let drop_row = row.clone();
+                target.connect_drop(move |_, value, _, y| {
+                    if let Ok(from) = value.get::<u32>() {
+                        let from = from as usize;
+                        if from == index { return true; }
+                        // The visible list is top-to-bottom, the model is bottom-to-top.
+                        // Dropping on the upper or lower half means insert above or below.
+                        let target_after_remove = if from < index { index - 1 } else { index };
+                        let above = y < drop_row.height() as f64 * 0.5;
+                        let destination = if above { target_after_remove + 1 } else { target_after_remove };
+                        canvas.move_layer(from, destination);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                row.add_controller(target);
+            }
+
+            // Right-click operations stay attached to the row, including the immutable background.
+            let menu = gtk::Popover::new();
+            menu.set_parent(&row);
+            menu.set_position(gtk::PositionType::Left);
+            menu.set_has_arrow(false);
+            menu.add_css_class("ink-brush");
+            let menu_body = gtk::Box::new(gtk::Orientation::Vertical, 6);
+            menu_body.add_css_class("ink-layer-menu");
+            let alpha = gtk::Button::with_label("Use alpha as selection");
+            alpha.set_sensitive(!info.background);
+            alpha.set_focusable(false);
+            {
+                let canvas = self.canvas.clone();
+                let menu = menu.clone();
+                alpha.connect_clicked(move |_| {
+                    menu.popdown();
+                    canvas.layer_alpha_to_selection(index);
+                });
+            }
+            let invert = gtk::Button::with_label("Invert layer colours");
+            invert.set_sensitive(!info.background);
+            invert.set_focusable(false);
+            {
+                let canvas = self.canvas.clone();
+                let menu = menu.clone();
+                invert.connect_clicked(move |_| {
+                    menu.popdown();
+                    canvas.invert_layer(index);
+                });
+            }
+            let rename_entry = gtk::Entry::new();
+            rename_entry.set_placeholder_text(Some("Layer name"));
+            rename_entry.set_text(&info.name);
+            rename_entry.set_sensitive(!info.background);
+            let rename = gtk::Button::with_label("Rename");
+            rename.set_sensitive(!info.background);
+            rename.set_focusable(false);
+            {
+                let canvas = self.canvas.clone();
+                let menu = menu.clone();
+                let entry = rename_entry.clone();
+                rename.connect_clicked(move |_| {
+                    let text = entry.text().to_string();
+                    menu.popdown();
+                    canvas.rename_layer(index, &text);
+                });
+            }
+            menu_body.append(&alpha);
+            menu_body.append(&invert);
+            menu_body.append(&rename_entry);
+            menu_body.append(&rename);
+            menu.set_child(Some(&menu_body));
+            let right = gtk::GestureClick::new();
+            right.set_button(gdk::BUTTON_SECONDARY);
+            right.set_propagation_phase(gtk::PropagationPhase::Capture);
+            {
+                let menu = menu.clone();
+                right.connect_pressed(move |gesture, _, x, y| {
+                    gesture.set_state(gtk::EventSequenceState::Claimed);
+                    let point = gdk::Rectangle::new(x.round() as i32, y.round() as i32, 1, 1);
+                    menu.set_pointing_to(Some(&point));
+                    menu.popup();
+                });
+            }
+            row.add_controller(right);
+            self.layer_list.append(&row);
+        }
     }
 
     // ---- coming and going ----
@@ -824,7 +1093,7 @@ impl Inner {
 
     /// How far out the dock should be, from where the pointer is.
     fn want(&self) -> f64 {
-        if self.held.get() || self.wheel_open.get() || self.editing.get() || self.brush_open.get() {
+        if self.held.get() || self.wheel_open.get() || self.layers_open.get() || self.editing.get() || self.brush_open.get() {
             return 1.0; // a slider is in hand, or the wheel hangs on the dock: never pull it away
         }
         let Some(p) = self.pointer.get() else { return 0.0 };
