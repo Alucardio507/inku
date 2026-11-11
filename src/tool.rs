@@ -34,11 +34,45 @@ pub struct Settings {
     pub scale: f64,
     /// 0..=1: how much of the ink (or of the erasing) one stroke applies.
     pub opacity: f64,
+    /// Shape and pressure options (the brush editor in the dock); the defaults are the brush as
+    /// it always was.
+    pub brush: BrushOpts,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { scale: 1.0, opacity: 1.0 }
+        Settings { scale: 1.0, opacity: 1.0, brush: BrushOpts::default() }
+    }
+}
+
+/// What the brush editor changes. Every default is the original brush: a hard square whose size
+/// follows the pen's pressure and whose opacity does not.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BrushOpts {
+    /// 0 = square (the original), 1 = round; in between, a rounded square.
+    pub roundness: f64,
+    /// 1 = hard edge (the original); lower = the edge fades out over more of the brush.
+    pub hardness: f64,
+    /// Does pressure change the size? (The original: yes.)
+    pub size_pressure: bool,
+    /// Smallest and largest size, as fractions of the tool's biggest size. `None`: the tool's own.
+    pub size_range: Option<(f64, f64)>,
+    /// Does pressure change the opacity? (The original: no.)
+    pub opacity_pressure: bool,
+    /// The opacity at the lightest and at the hardest touch, as fractions of the opacity setting.
+    pub opacity_range: (f64, f64),
+}
+
+impl Default for BrushOpts {
+    fn default() -> Self {
+        BrushOpts {
+            roundness: 0.0,
+            hardness: 1.0,
+            size_pressure: true,
+            size_range: None,
+            opacity_pressure: false,
+            opacity_range: (0.1, 1.0),
+        }
     }
 }
 
@@ -112,6 +146,14 @@ pub struct Style {
     pub pixel: u32,
     /// How strongly a stroke applies `pixel`: 255 = fully (the user's opacity setting).
     pub alpha: u8,
+    /// 0 = square, 1 = round (see `BrushOpts`).
+    pub roundness: f64,
+    /// 1 = hard edge, lower = soft.
+    pub hardness: f64,
+    /// Does pressure change the size? If not, the size is `default_width`.
+    pub size_pressure: bool,
+    /// Pressure changes the opacity: the fraction of `alpha` at no pressure and at full pressure.
+    pub opacity_pressure: Option<(f64, f64)>,
 }
 
 impl Tool {
@@ -124,6 +166,10 @@ impl Tool {
                 gamma: 1.4,
                 pixel: pixel(18, 18, 20, 255),
                 alpha: 255,
+                roundness: 0.0,
+                hardness: 1.0,
+                size_pressure: true,
+                opacity_pressure: None,
             },
             Tool::Eraser => Style {
                 min_width: 6.0,
@@ -132,6 +178,10 @@ impl Tool {
                 gamma: 0.9,
                 pixel: 0,
                 alpha: 255,
+                roundness: 0.0,
+                hardness: 1.0,
+                size_pressure: true,
+                opacity_pressure: None,
             },
         }
     }
@@ -158,21 +208,83 @@ impl Style {
         Style { pixel: pixel(r, g, b, 255), ..self }
     }
 
+    /// The same brush with the editor's options applied (after `scaled`: the size range is a
+    /// fraction of the biggest size the brush has now).
+    pub fn with_brush(self, o: &BrushOpts) -> Style {
+        let mut s = Style {
+            roundness: o.roundness.clamp(0.0, 1.0),
+            hardness: o.hardness.clamp(0.0, 1.0),
+            size_pressure: o.size_pressure,
+            opacity_pressure: o.opacity_pressure.then_some((o.opacity_range.0.clamp(0.0, 1.0), o.opacity_range.1.clamp(0.0, 1.0))),
+            ..self
+        };
+        if let Some((lo, hi)) = o.size_range {
+            let big = self.max_width;
+            s.min_width = big * lo.clamp(0.0, 1.0);
+            s.max_width = big * hi.clamp(0.0, 1.0).max(lo.clamp(0.0, 1.0));
+        }
+        s
+    }
+
+    /// Is this the original brush (a hard square at a fixed opacity)? Then the fast exact
+    /// square engine draws it; anything else goes through the dab engine in stroke.rs.
+    pub fn is_plain_square(&self) -> bool {
+        self.roundness <= 0.0 && self.hardness >= 1.0 && self.opacity_pressure.is_none()
+    }
+
+    /// The fraction of the opacity setting a touch of this pressure applies.
+    pub fn opacity_factor(&self, pressure: f64) -> f64 {
+        match self.opacity_pressure {
+            Some((lo, hi)) => lo + (hi - lo) * pressure.clamp(0.0, 1.0),
+            None => 1.0,
+        }
+    }
+
     /// What this brush paints.
     pub fn ink(&self) -> Ink {
         Ink { pixel: self.pixel, alpha: self.alpha }
     }
 
     pub fn width(&self, pressure: f64) -> f64 {
+        if !self.size_pressure {
+            return self.default_width;
+        }
         self.min_width + (self.max_width - self.min_width) * pressure.clamp(0.0, 1.0).powf(self.gamma)
     }
 
     /// The pressure that produces `default_width` (so mouse strokes match the idle cursor).
     pub fn default_pressure(&self) -> f64 {
+        if self.max_width - self.min_width < 1e-9 {
+            return 1.0; // the size does not depend on pressure
+        }
         ((self.default_width - self.min_width) / (self.max_width - self.min_width))
             .clamp(0.0, 1.0)
             .powf(1.0 / self.gamma)
     }
+}
+
+/// How much of a dab covers the point (u, v) of its footprint, where -1..=1 spans the footprint
+/// both ways. Roundness 0 is the square, 1 the circle, in between a rounded square. Hardness 1
+/// is a hard edge (all or nothing); lower fades from full at the centre to nothing at the edge.
+pub fn dab_coverage(u: f64, v: f64, roundness: f64, hardness: f64) -> f64 {
+    let (au, av) = (u.abs(), v.abs());
+    // 0 at the centre, 1 on the edge.
+    let d = if roundness <= 0.0 {
+        au.max(av)
+    } else if roundness >= 1.0 {
+        (au * au + av * av).sqrt()
+    } else {
+        let p = 2.0 / roundness;
+        (au.powf(p) + av.powf(p)).powf(1.0 / p)
+    };
+    if d > 1.0 {
+        return 0.0;
+    }
+    if hardness >= 1.0 {
+        return 1.0;
+    }
+    let t = ((1.0 - d) / (1.0 - hardness.clamp(0.0, 0.999))).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t) // smoothstep
 }
 
 /// The brush is a whole-pixel square; strokes and cursor both use this.
@@ -232,5 +344,52 @@ mod tests {
         assert_eq!(st.with_opacity(MIN_OPACITY).alpha, 3);
         assert_eq!(st.with_opacity(7.0).alpha, 255); // out of range is clamped
         assert_eq!(st.with_opacity(0.5).scaled(2.0).alpha, 128); // scaling keeps it
+    }
+
+    #[test]
+    fn default_options_leave_the_brush_as_it_was() {
+        for tool in [Tool::Pen, Tool::Eraser] {
+            let (a, b) = (tool.style(), tool.style().with_brush(&BrushOpts::default()));
+            assert!(b.is_plain_square());
+            assert_eq!(
+                (a.min_width, a.max_width, a.default_width, a.gamma, a.pixel, a.alpha),
+                (b.min_width, b.max_width, b.default_width, b.gamma, b.pixel, b.alpha)
+            );
+            for p in [0.0, 0.3, 0.7, 1.0] {
+                assert_eq!(a.width(p), b.width(p));
+            }
+        }
+    }
+
+    #[test]
+    fn pressure_options() {
+        let fixed = Tool::Pen.style().with_brush(&BrushOpts { size_pressure: false, ..BrushOpts::default() });
+        assert_eq!(fixed.width(0.0), fixed.default_width);
+        assert_eq!(fixed.width(1.0), fixed.default_width);
+        let ranged = Tool::Pen.style().with_brush(&BrushOpts { size_range: Some((0.25, 0.5)), ..BrushOpts::default() });
+        assert_eq!((ranged.width(0.0), ranged.width(1.0)), (5.0, 10.0));
+        let op = Tool::Pen.style().with_brush(&BrushOpts { opacity_pressure: true, opacity_range: (0.2, 0.8), ..BrushOpts::default() });
+        assert!(!op.is_plain_square());
+        assert!((op.opacity_factor(0.0) - 0.2).abs() < 1e-9 && (op.opacity_factor(1.0) - 0.8).abs() < 1e-9);
+        assert_eq!(Tool::Pen.style().opacity_factor(0.3), 1.0);
+    }
+
+    #[test]
+    fn dab_shapes() {
+        // the square holds its corners, the circle does not
+        assert_eq!(dab_coverage(0.9, 0.9, 0.0, 1.0), 1.0);
+        assert_eq!(dab_coverage(0.9, 0.9, 1.0, 1.0), 0.0);
+        assert_eq!(dab_coverage(0.0, 0.0, 1.0, 1.0), 1.0);
+        assert_eq!(dab_coverage(1.1, 0.0, 0.5, 1.0), 0.0);
+        // a rounded square is in between
+        assert_eq!(dab_coverage(0.8, 0.8, 0.5, 1.0), 1.0);
+        assert_eq!(dab_coverage(0.95, 0.95, 0.5, 1.0), 0.0);
+        // soft: full in the middle, fading to nothing at the edge
+        let fade: Vec<f64> = [0.0, 0.25, 0.5, 0.75, 0.99].iter().map(|&u| dab_coverage(u, 0.0, 1.0, 0.0)).collect();
+        assert_eq!(fade[0], 1.0);
+        assert!(fade.windows(2).all(|w| w[0] > w[1]) && fade[4] < 0.01, "{fade:?}");
+        // a harder brush stays full for longer
+        assert_eq!(dab_coverage(0.5, 0.0, 1.0, 0.6), 1.0);
+        assert!(dab_coverage(0.8, 0.0, 1.0, 0.6) < 1.0);
     }
 }

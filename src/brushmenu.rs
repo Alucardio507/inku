@@ -1,0 +1,451 @@
+//! The brush editor: right-click the brush button in the dock.
+//!
+//! A small popover for the tool in hand (the brush or the eraser): how round it is, how hard or
+//! soft its edge, and whether pen pressure changes its size and / or its opacity, with a
+//! min-max slider to say how much (the left number is the lightest touch, the right one the
+//! hardest). Nothing is saved: the options live with the tool until the app closes. Every
+//! default is the brush as it always was, and "Reset" brings them back.
+
+use crate::canvas::InkCanvas;
+use crate::tool::{dab_coverage, BrushOpts, Tool};
+use gtk4 as gtk;
+use gtk::{cairo, gdk, prelude::*};
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+// ---- a slider with two thumbs ------------------------------------------------------------
+
+/// Room at both ends of the track for the thumbs.
+const PAD: f64 = 11.0;
+/// The thumbs never get closer than this (fraction of the whole range).
+const MIN_GAP: f64 = 0.01;
+
+/// `[ 20% ]  ----o=======o----  [ 80% ]`: two values between 0 and 1, the smaller on the left.
+struct Range {
+    row: gtk::Box,
+    area: gtk::DrawingArea,
+    lo_label: gtk::Label,
+    hi_label: gtk::Label,
+    lo: Cell<f64>,
+    hi: Cell<f64>,
+    on_change: RefCell<Option<Box<dyn Fn(f64, f64)>>>,
+}
+
+impl Range {
+    fn new() -> Rc<Range> {
+        let area = gtk::DrawingArea::new();
+        area.set_content_height(26);
+        area.set_content_width(120);
+        area.set_hexpand(true);
+        let label = |align: f32| {
+            let l = gtk::Label::new(None);
+            l.set_width_chars(4);
+            l.set_xalign(align);
+            l.add_css_class("range-value");
+            l
+        };
+        let (lo_label, hi_label) = (label(0.0), label(1.0));
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        row.append(&lo_label); // the left value on the left...
+        row.append(&area);
+        row.append(&hi_label); // ...the right value on the right
+        let me = Rc::new(Range {
+            row,
+            area,
+            lo_label,
+            hi_label,
+            lo: Cell::new(0.0),
+            hi: Cell::new(1.0),
+            on_change: RefCell::new(None),
+        });
+        me.set(0.0, 1.0);
+
+        let weak = Rc::downgrade(&me);
+        me.area.set_draw_func(move |a, cr, w, h| {
+            if let Some(me) = weak.upgrade() {
+                me.draw(cr, w as f64, h as f64, a.is_sensitive());
+            }
+        });
+
+        // Which thumb is being dragged (0: none, 1: left, 2: right), and where the drag began.
+        let (grab, from) = (Rc::new(Cell::new(0u8)), Rc::new(Cell::new(0.0)));
+        let drag = gtk::GestureDrag::new();
+        drag.set_button(gdk::BUTTON_PRIMARY);
+        {
+            let (weak, grab, from) = (Rc::downgrade(&me), grab.clone(), from.clone());
+            drag.connect_drag_begin(move |_, x, _| {
+                let Some(me) = weak.upgrade() else { return };
+                let v = me.value_at(x);
+                let (lo, hi) = (me.lo.get(), me.hi.get());
+                // The nearer thumb; when they sit together, the one on the side that was clicked.
+                let left = if (v - lo).abs() == (v - hi).abs() { v < lo } else { (v - lo).abs() < (v - hi).abs() };
+                grab.set(if left { 1 } else { 2 });
+                from.set(x);
+                me.drag_to(grab.get(), v);
+            });
+        }
+        {
+            let weak = Rc::downgrade(&me);
+            drag.connect_drag_update(move |_, dx, _| {
+                if let Some(me) = weak.upgrade() {
+                    me.drag_to(grab.get(), me.value_at(from.get() + dx));
+                }
+            });
+        }
+        me.area.add_controller(drag);
+        me
+    }
+
+    fn connect(&self, f: impl Fn(f64, f64) + 'static) {
+        *self.on_change.borrow_mut() = Some(Box::new(f));
+    }
+
+    /// Show these values (does not call the change handler).
+    fn set(&self, lo: f64, hi: f64) {
+        let (lo, hi) = (lo.clamp(0.0, 1.0), hi.clamp(0.0, 1.0));
+        self.lo.set(lo);
+        self.hi.set(hi.max(lo));
+        self.lo_label.set_text(&format!("{}%", (lo * 100.0).round() as i64));
+        self.hi_label.set_text(&format!("{}%", (hi.max(lo) * 100.0).round() as i64));
+        self.area.queue_draw();
+    }
+
+    /// The value (0..1) under x pixels from the left of the track area.
+    fn value_at(&self, x: f64) -> f64 {
+        let w = (self.area.width() as f64 - 2.0 * PAD).max(1.0);
+        ((x - PAD) / w).clamp(0.0, 1.0)
+    }
+
+    /// Move thumb `which` to `v` (it stops at the other one) and tell whoever listens.
+    fn drag_to(&self, which: u8, v: f64) {
+        let (mut lo, mut hi) = (self.lo.get(), self.hi.get());
+        match which {
+            1 => lo = v.min(hi - MIN_GAP).max(0.0),
+            2 => hi = v.max(lo + MIN_GAP).min(1.0),
+            _ => return,
+        }
+        self.set(lo, hi);
+        if let Some(f) = self.on_change.borrow().as_ref() {
+            f(self.lo.get(), self.hi.get());
+        }
+    }
+
+    fn draw(&self, cr: &cairo::Context, w: f64, h: f64, enabled: bool) {
+        let dim = if enabled { 1.0 } else { 0.35 };
+        let (y, span) = (h * 0.5, w - 2.0 * PAD);
+        let (x_lo, x_hi) = (PAD + self.lo.get() * span, PAD + self.hi.get() * span);
+        cr.set_line_cap(cairo::LineCap::Round);
+        cr.set_line_width(6.0);
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.16 * dim); // the track
+        cr.move_to(PAD, y);
+        cr.line_to(w - PAD, y);
+        let _ = cr.stroke();
+        cr.set_source_rgba(0.54, 0.71, 0.97, dim); // the chosen part
+        cr.move_to(x_lo, y);
+        cr.line_to(x_hi, y);
+        let _ = cr.stroke();
+        for x in [x_lo, x_hi] {
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.35 * dim); // a little shadow
+            cr.arc(x, y + 1.0, 8.5, 0.0, std::f64::consts::TAU);
+            let _ = cr.fill();
+            cr.set_source_rgba(0.96, 0.96, 0.97, dim);
+            cr.arc(x, y, 8.0, 0.0, std::f64::consts::TAU);
+            let _ = cr.fill();
+        }
+    }
+}
+
+// ---- the popover ---------------------------------------------------------------------------
+
+pub struct BrushMenu {
+    popover: gtk::Popover,
+    canvas: InkCanvas,
+    /// The tool being edited, its options, and the size range its own defaults have.
+    tool: Cell<Tool>,
+    opts: Cell<BrushOpts>,
+    default_range: Cell<(f64, f64)>,
+    /// The widgets are being set from `opts` (their change handlers must not write back).
+    syncing: Cell<bool>,
+    title: gtk::Label,
+    preview: gtk::DrawingArea,
+    roundness: gtk::Scale,
+    roundness_val: gtk::Label,
+    hardness: gtk::Scale,
+    hardness_val: gtk::Label,
+    size_on: gtk::Switch,
+    size_range: Rc<Range>,
+    opacity_on: gtk::Switch,
+    opacity_range: Rc<Range>,
+}
+
+/// A title with its value on the right, over a 0-100 slider whose ends are named.
+fn slider_row(title: &str, low: &str, high: &str) -> (gtk::Box, gtk::Scale, gtk::Label) {
+    let head = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let name = gtk::Label::new(Some(title));
+    name.set_xalign(0.0);
+    name.set_hexpand(true);
+    let value = gtk::Label::new(None);
+    value.add_css_class("dim");
+    head.append(&name);
+    head.append(&value);
+    let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 100.0, 1.0);
+    scale.set_draw_value(false);
+    scale.set_round_digits(0);
+    scale.set_focusable(false);
+    scale.add_mark(0.0, gtk::PositionType::Bottom, Some(low));
+    scale.add_mark(100.0, gtk::PositionType::Bottom, Some(high));
+    let col = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    col.append(&head);
+    col.append(&scale);
+    (col, scale, value)
+}
+
+/// A title with a switch on the right.
+fn switch_row(title: &str) -> (gtk::Box, gtk::Switch) {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let name = gtk::Label::new(Some(title));
+    name.set_xalign(0.0);
+    name.set_hexpand(true);
+    let sw = gtk::Switch::new();
+    sw.set_valign(gtk::Align::Center);
+    sw.set_focusable(false);
+    row.append(&name);
+    row.append(&sw);
+    (row, sw)
+}
+
+/// "light touch" on the left, "hard touch" on the right: what the two ends of a range mean.
+fn touch_captions() -> gtk::Box {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    let (a, b) = (gtk::Label::new(Some("light touch")), gtk::Label::new(Some("hard touch")));
+    for l in [&a, &b] {
+        l.add_css_class("dim");
+    }
+    a.set_xalign(0.0);
+    a.set_hexpand(true);
+    b.set_xalign(1.0);
+    row.append(&a);
+    row.append(&b);
+    row.set_margin_start(44); // lined up with the track, not with the numbers
+    row.set_margin_end(44);
+    row
+}
+
+impl BrushMenu {
+    /// The menu, attached to `parent` (the dock's brush button).
+    pub fn new(canvas: &InkCanvas, parent: &gtk::Button) -> Rc<BrushMenu> {
+        let title = gtk::Label::new(None);
+        title.set_xalign(0.0);
+        title.set_hexpand(true);
+        title.add_css_class("brush-title");
+        let reset = gtk::Button::with_label("Reset");
+        reset.set_focusable(false);
+        let head = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        head.append(&title);
+        head.append(&reset);
+
+        let preview = gtk::DrawingArea::new();
+        preview.set_content_width(96);
+        preview.set_content_height(80);
+        preview.set_halign(gtk::Align::Center);
+
+        let (round_row, roundness, roundness_val) = slider_row("Roundness", "Square", "Round");
+        let (hard_row, hardness, hardness_val) = slider_row("Hardness", "Soft", "Hard");
+        let (size_head, size_on) = switch_row("Pressure changes size");
+        let size_range = Range::new();
+        let (opacity_head, opacity_on) = switch_row("Pressure changes opacity");
+        let opacity_range = Range::new();
+
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        body.add_css_class("ink-brush-body");
+        for w in [
+            head.upcast_ref::<gtk::Widget>(),
+            preview.upcast_ref(),
+            round_row.upcast_ref(),
+            hard_row.upcast_ref(),
+            size_head.upcast_ref(),
+            size_range.row.upcast_ref(),
+            touch_captions().upcast_ref(),
+            opacity_head.upcast_ref(),
+            opacity_range.row.upcast_ref(),
+            touch_captions().upcast_ref(),
+        ] {
+            body.append(w);
+        }
+        body.set_size_request(300, -1);
+
+        let popover = gtk::Popover::new();
+        popover.set_parent(parent);
+        popover.set_position(gtk::PositionType::Left); // the dock is on the right edge
+        popover.set_has_arrow(false);
+        popover.add_css_class("ink-brush");
+        popover.set_child(Some(&body));
+
+        let me = Rc::new(BrushMenu {
+            popover,
+            canvas: canvas.clone(),
+            tool: Cell::new(Tool::Pen),
+            opts: Cell::new(BrushOpts::default()),
+            default_range: Cell::new((0.05, 1.0)),
+            syncing: Cell::new(false),
+            title,
+            preview,
+            roundness,
+            roundness_val,
+            hardness,
+            hardness_val,
+            size_on,
+            size_range,
+            opacity_on,
+            opacity_range,
+        });
+        me.wire(&reset);
+        me
+    }
+
+    fn wire(self: &Rc<Self>, reset: &gtk::Button) {
+        let weak = Rc::downgrade(self);
+        self.preview.set_draw_func({
+            let weak = weak.clone();
+            move |_, cr, w, h| {
+                if let Some(me) = weak.upgrade() {
+                    me.draw_preview(cr, w, h);
+                }
+            }
+        });
+        // Each control changes one option; `edit` stores it, gives it to the canvas and
+        // redraws everything that shows it.
+        self.roundness.connect_value_changed({
+            let weak = weak.clone();
+            move |s| {
+                if let Some(me) = weak.upgrade() {
+                    me.edit(|o| o.roundness = s.value() / 100.0);
+                }
+            }
+        });
+        self.hardness.connect_value_changed({
+            let weak = weak.clone();
+            move |s| {
+                if let Some(me) = weak.upgrade() {
+                    me.edit(|o| o.hardness = s.value() / 100.0);
+                }
+            }
+        });
+        self.size_on.connect_active_notify({
+            let weak = weak.clone();
+            move |s| {
+                if let Some(me) = weak.upgrade() {
+                    me.edit(|o| o.size_pressure = s.is_active());
+                }
+            }
+        });
+        self.opacity_on.connect_active_notify({
+            let weak = weak.clone();
+            move |s| {
+                if let Some(me) = weak.upgrade() {
+                    me.edit(|o| o.opacity_pressure = s.is_active());
+                }
+            }
+        });
+        self.size_range.connect({
+            let weak = weak.clone();
+            move |lo, hi| {
+                if let Some(me) = weak.upgrade() {
+                    me.edit(|o| o.size_range = Some((lo, hi)));
+                }
+            }
+        });
+        self.opacity_range.connect({
+            let weak = weak.clone();
+            move |lo, hi| {
+                if let Some(me) = weak.upgrade() {
+                    me.edit(|o| o.opacity_range = (lo, hi));
+                }
+            }
+        });
+        reset.connect_clicked(move |_| {
+            if let Some(me) = weak.upgrade() {
+                me.edit(|o| *o = BrushOpts::default());
+            }
+        });
+    }
+
+    /// Open the editor on the tool in hand.
+    pub fn popup(&self) {
+        let st = self.canvas.brush_editor_state();
+        self.tool.set(st.tool);
+        self.opts.set(st.opts);
+        self.default_range.set(st.default_size_range);
+        self.show_options();
+        self.popover.popup();
+    }
+
+    /// `f` is called when the menu closes.
+    pub fn connect_closed(&self, f: impl Fn() + 'static) {
+        self.popover.connect_closed(move |_| f());
+    }
+
+    fn edit(&self, change: impl FnOnce(&mut BrushOpts)) {
+        if self.syncing.get() {
+            return;
+        }
+        let mut o = self.opts.get();
+        change(&mut o);
+        self.opts.set(o);
+        self.canvas.set_brush_options(self.tool.get(), o);
+        self.show_options();
+    }
+
+    /// Set every control from the options.
+    fn show_options(&self) {
+        self.syncing.set(true);
+        let o = self.opts.get();
+        self.title.set_text(self.tool.get().label());
+        self.roundness.set_value((o.roundness * 100.0).round());
+        self.roundness_val.set_text(&format!("{}%", (o.roundness * 100.0).round() as i64));
+        self.hardness.set_value((o.hardness * 100.0).round());
+        self.hardness_val.set_text(&format!("{}%", (o.hardness * 100.0).round() as i64));
+        self.size_on.set_active(o.size_pressure);
+        let (lo, hi) = o.size_range.unwrap_or(self.default_range.get());
+        self.size_range.set(lo, hi);
+        self.size_range.row.set_sensitive(o.size_pressure);
+        self.opacity_on.set_active(o.opacity_pressure);
+        self.opacity_range.set(o.opacity_range.0, o.opacity_range.1);
+        self.opacity_range.row.set_sensitive(o.opacity_pressure);
+        self.preview.queue_draw();
+        self.syncing.set(false);
+    }
+
+    /// The brush's footprint as it will print, one canvas pixel per pixel, with the outline of
+    /// the square it sits in.
+    fn draw_preview(&self, cr: &cairo::Context, w: i32, h: i32) {
+        let o = self.opts.get();
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.06);
+        cr.rectangle(0.0, 0.0, w as f64, h as f64);
+        let _ = cr.fill();
+        let size = (w.min(h) - 12).clamp(8, 64);
+        let Ok(mut surface) = cairo::ImageSurface::create(cairo::Format::ARgb32, size, size) else { return };
+        let stride = surface.stride() as usize;
+        if let Ok(mut data) = surface.data() {
+            let half = size as f64 * 0.5;
+            for y in 0..size {
+                for x in 0..size {
+                    let c = dab_coverage((x as f64 + 0.5 - half) / half, (y as f64 + 0.5 - half) / half, o.roundness, o.hardness);
+                    let a = (c * 255.0).round() as u32;
+                    let ch = |v: u32| v * a / 255; // premultiplied
+                    let px = a << 24 | ch(236) << 16 | ch(236) << 8 | ch(239);
+                    let at = y as usize * stride + x as usize * 4;
+                    data[at..at + 4].copy_from_slice(&px.to_ne_bytes());
+                }
+            }
+        }
+        surface.mark_dirty();
+        let (ox, oy) = (((w - size) / 2) as f64, ((h - size) / 2) as f64);
+        let _ = cr.set_source_surface(&surface, ox, oy);
+        let _ = cr.paint();
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.18);
+        cr.set_line_width(1.0);
+        cr.rectangle(ox - 0.5, oy - 0.5, size as f64 + 1.0, size as f64 + 1.0);
+        let _ = cr.stroke();
+    }
+}

@@ -21,7 +21,7 @@ use crate::{
     doc::{self, Clip, Doc, DocData, LiftError, Source},
     select::Selection,
     stroke::Stroke,
-    tool::{brush_px, Settings, Style, Tool, MIN_OPACITY},
+    tool::{brush_px, BrushOpts, Settings, Style, Tool, MIN_OPACITY},
     transform::{Drag, Handle, Hit, Transform},
     view::{View, MAX_ZOOM},
 };
@@ -298,7 +298,7 @@ impl State {
     fn style(&self, tool: Tool) -> Style {
         let (lo, hi) = self.scale_range(tool); // a smaller canvas may have lowered the cap
         let s = self.settings[tool.index()];
-        let style = tool.style().scaled(s.scale.clamp(lo, hi)).with_opacity(s.opacity);
+        let style = tool.style().scaled(s.scale.clamp(lo, hi)).with_opacity(s.opacity).with_brush(&s.brush);
         if tool == Tool::Pen { style.with_color(self.color) } else { style }
     }
 
@@ -1610,6 +1610,14 @@ mod imp {
     }
 }
 
+/// What the brush editor shows (see `InkCanvas::brush_editor_state`).
+pub struct BrushEditorState {
+    pub tool: Tool,
+    pub opts: BrushOpts,
+    /// The smallest and largest size the tool has by itself, as fractions of its biggest size.
+    pub default_size_range: (f64, f64),
+}
+
 /// What the tool dock shows: the tool its sliders edit, and that tool's settings.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ToolPanel {
@@ -2050,6 +2058,27 @@ impl InkCanvas {
         self.queue_draw();
     }
 
+    // ---- brush editor ---------------------------------------------------------
+
+    /// What the brush editor shows: the tool in hand (pen or eraser), its options, and the size
+    /// range its own defaults have (as fractions of its biggest size).
+    pub fn brush_editor_state(&self) -> BrushEditorState {
+        let st = self.imp().state.borrow();
+        let tool = st.tool;
+        let style = tool.style();
+        BrushEditorState {
+            tool,
+            opts: st.settings[tool.index()].brush,
+            default_size_range: (style.min_width / style.max_width, 1.0),
+        }
+    }
+
+    /// Set the options of the tool the editor is showing. The strokes that follow use them.
+    pub fn set_brush_options(&self, tool: Tool, opts: BrushOpts) {
+        self.imp().state.borrow_mut().settings[tool.index()].brush = opts;
+        self.queue_draw();
+    }
+
     // ---- clipboard (Ctrl+C / Ctrl+X / Ctrl+V) ---------------------------------
 
     /// Ctrl+C (or Ctrl+X with `cut`): keep the selection, or with none everything drawn.
@@ -2093,7 +2122,7 @@ impl InkCanvas {
         }
     }
 
-    /// Ctrl+V: the clipboard's picture appears in the middle of the view as a transform, to be
+    /// Ctrl+V: the clipboard's picture appears where it was copied from, as a transform, to be
     /// moved and scaled, then applied (Enter) or dropped (Esc).
     pub fn paste(&self) {
         if self.is_transforming() {
@@ -2110,9 +2139,7 @@ impl InkCanvas {
                 self.queue_draw();
                 return;
             };
-            let (cx, cy) = st.view.to_canvas(st.last_size.0 as f64 * 0.5, st.last_size.1 as f64 * 0.5);
-            let (x, y) = ((cx - clip.w as f64 * 0.5).round() as i32, (cy - clip.h as f64 * 0.5).round() as i32);
-            let lifted = st.doc.paste(&clip, x, y);
+            let lifted = st.doc.paste(&clip, clip.x, clip.y); // right where it was copied from
             st.picking = false;
             st.notice = None;
             st.transform = Some(Transform::new(lifted));

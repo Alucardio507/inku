@@ -392,7 +392,7 @@ impl Lifted {
             .shapes
             .as_ref()
             .map(|all| all.iter().map(|poly| poly.iter().map(|&(x, y)| (x - ox, y - oy)).collect()).collect());
-        Clip { w, h, pix: self.pix.clone(), shapes }
+        Clip { x: self.bounds.x0, y: self.bounds.y0, w, h, pix: self.pix.clone(), shapes }
     }
 }
 
@@ -400,6 +400,9 @@ impl Lifted {
 /// (relative to its top-left corner; `None` if nothing was selected).
 #[derive(Clone)]
 pub struct Clip {
+    /// Where the picture was on the canvas (a paste goes back to the same place).
+    pub x: i32,
+    pub y: i32,
     pub w: i32,
     pub h: i32,
     pub pix: Vec<u32>,
@@ -778,6 +781,14 @@ impl Doc {
     /// pixels the move to `b` adds are written. With a huge brush this is the difference
     /// between touching a thin strip and rewriting (and re-uploading) the whole canvas for
     /// every single input sample.
+    /// Paints `pixel` at strength `alpha` on `spans` ((row, x0, x1), sorted by row, inside the
+    /// canvas), on selected pixels only if there is a selection. Like every stroke write, a
+    /// translucent one mixes from the pixels as they were before the stroke, so painting a pixel
+    /// again leaves it as painting it once at the new strength.
+    pub fn paint_alpha(&mut self, spans: &[(i32, i32, i32)], pixel: u32, alpha: u8) {
+        self.paint_clipped(spans, Ink { pixel, alpha });
+    }
+
     pub fn extend_hull(&mut self, a: IRect, b: IRect, ink: impl Into<Ink>) {
         let ink: Ink = ink.into();
         let (cw, ch) = (self.w, self.h);
@@ -2045,6 +2056,7 @@ mod tests {
         d.abort_stroke(); // a copy leaves the drawing alone
         assert_eq!(d.pixel_at(15, 15), INK);
         assert_eq!((clip.w, clip.h), (10, 10));
+        assert_eq!((clip.x, clip.y), (10, 10), "it remembers where it was");
 
         let before = d.flatten_rgb();
         let steps = d.undo.len();

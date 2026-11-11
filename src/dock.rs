@@ -24,6 +24,7 @@
 //!   * It never takes keyboard focus, so every shortcut keeps working after using it.
 //!   * Which edge is `Edge`; only the layout and the slide direction depend on it.
 
+use crate::brushmenu::BrushMenu;
 use crate::calc;
 use crate::canvas::InkCanvas;
 use crate::color::{self, ColorPopover};
@@ -71,10 +72,68 @@ const RATE_OUT: f64 = 10.0;
 
 const CSS: &str = "
 /* The window: rounded on all four corners (the theme only rounds the top two),
-   square again when maximised, fullscreen or tiled. */
+   square again when maximised, fullscreen or tiled. (Its content is clipped to the
+   corners by `set_overflow` in main.rs: CSS has no overflow property.) */
+popover.ink-brush > contents {
+    background-color: alpha(#1c1c1f, 0.97);
+    border: 1px solid alpha(white, 0.12);
+    border-radius: 18px;
+    padding: 0;
+    color: #ececef;
+}
+.ink-brush-body {
+    padding: 14px 16px 16px 16px;
+    color: #ececef;
+}
+.ink-brush-body label {
+    font-size: 12px;
+    font-weight: 600;
+}
+.ink-brush-body label.brush-title {
+    font-size: 14px;
+    font-weight: 700;
+}
+.ink-brush-body label.dim, .ink-brush-body label.range-value {
+    font-size: 11px;
+    font-weight: 500;
+    opacity: 0.65;
+    font-variant-numeric: tabular-nums;
+}
+.ink-brush-body button {
+    background: alpha(white, 0.10);
+    color: inherit;
+    border: none;
+    border-radius: 10px;
+    box-shadow: none;
+    min-height: 26px;
+    padding: 0 12px;
+}
+.ink-brush-body button:hover {
+    background: alpha(white, 0.18);
+}
+.ink-brush-body scale trough {
+    background: alpha(white, 0.16);
+    border-radius: 99px;
+    min-height: 6px;
+}
+.ink-brush-body scale highlight {
+    background: #8ab4f8;
+    border-radius: 99px;
+}
+.ink-brush-body scale slider {
+    background: #f4f4f6;
+    border: none;
+    border-radius: 99px;
+    min-width: 16px;
+    min-height: 16px;
+    box-shadow: 0 1px 3px alpha(black, 0.4);
+}
+.ink-brush-body scale marks label {
+    font-size: 10px;
+    opacity: 0.55;
+}
 window.csd {
     border-radius: 12px;
-    overflow: hidden;
 }
 window.csd.maximized, window.csd.fullscreen, window.csd.tiled {
     border-radius: 0;
@@ -292,6 +351,9 @@ struct Inner {
     opacity_entry: gtk::Entry,
     /// A number is being typed into one of the two fields: the dock stays out.
     editing: Cell<bool>,
+    /// The brush editor (right-click the brush button), and whether it is open: the dock stays out.
+    brush_menu: Rc<BrushMenu>,
+    brush_open: Cell<bool>,
     /// Counts the times a field was opened, so a timer from an earlier opening can tell it is stale.
     edit_gen: Cell<u64>,
     colors: Rc<ColorPopover>,
@@ -378,6 +440,7 @@ impl Dock {
         }
         panel.set_visible(false); // away until the pointer comes
 
+        let brush_menu = BrushMenu::new(canvas, &w.tool);
         let inner = Rc::new(Inner {
             canvas: canvas.clone(),
             overlay: overlay.clone(),
@@ -395,6 +458,8 @@ impl Dock {
             opacity_entry: w.opacity_entry,
             editing: Cell::new(false),
             edit_gen: Cell::new(0),
+            brush_menu,
+            brush_open: Cell::new(false),
             colors: ColorPopover::new(canvas, &overlay),
             edge,
             anim,
@@ -588,6 +653,28 @@ impl Inner {
         );
         let canvas = self.canvas.clone();
         self.tool.connect_clicked(move |_| canvas.toggle_tool());
+        // Right-click the brush button: the brush editor.
+        {
+            let weak = Rc::downgrade(self);
+            let right = gtk::GestureClick::new();
+            right.set_button(gdk::BUTTON_SECONDARY);
+            right.connect_pressed(move |g, _, _, _| {
+                let Some(me) = weak.upgrade() else { return };
+                g.set_state(gtk::EventSequenceState::Claimed);
+                me.close_edits();
+                me.brush_open.set(true);
+                me.brush_menu.popup();
+            });
+            self.tool.add_controller(right);
+            let weak = Rc::downgrade(self);
+            self.brush_menu.connect_closed(move || {
+                if let Some(me) = weak.upgrade() {
+                    me.brush_open.set(false);
+                    me.canvas.grab_focus(); // the shortcuts work again
+                    me.evaluate();
+                }
+            });
+        }
 
         // The colour button opens the wheel, growing out of the button, on the side facing the window.
         let weak = Rc::downgrade(self);
@@ -737,7 +824,7 @@ impl Inner {
 
     /// How far out the dock should be, from where the pointer is.
     fn want(&self) -> f64 {
-        if self.held.get() || self.wheel_open.get() || self.editing.get() {
+        if self.held.get() || self.wheel_open.get() || self.editing.get() || self.brush_open.get() {
             return 1.0; // a slider is in hand, or the wheel hangs on the dock: never pull it away
         }
         let Some(p) = self.pointer.get() else { return 0.0 };

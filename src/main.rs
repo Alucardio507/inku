@@ -40,6 +40,7 @@
 //!                   it takes a pasted hex (#RRGGBB) or OKLCH (oklch(0.7 0.15 150)) colour
 //!                   I = colour picker: click the canvas to take the colour under it
 
+mod brushmenu;
 mod calc;
 mod canvas;
 mod color;
@@ -507,6 +508,7 @@ fn build_ui(gtk_app: &gtk::Application) {
         .child(&root)
         .build();
     window.set_titlebar(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0)));
+    window.set_overflow(gtk::Overflow::Hidden); // the content follows the window's rounded corners
     // Fullscreen is all canvas.
     {
         let handle = handle.clone();
