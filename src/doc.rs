@@ -1373,6 +1373,9 @@ impl Doc {
     }
 
     /// The drawing composited over white paper: tightly packed RGB8, w*h*3 bytes.
+    /// The layer-stack implementation is used by the application; this single-document helper
+    /// remains available to the document's unit tests.
+    #[cfg(test)]
     pub fn flatten_rgb(&self) -> Vec<u8> {
         let (w, h) = (self.w as usize, self.h as usize);
         // Zeroed lazily by the OS; every band paints itself white on its own core below (a
@@ -1483,20 +1486,12 @@ impl LayerStack {
         }).collect()
     }
 
-    pub fn active_layer_index(&self) -> usize {
-        self.active
-    }
-
     pub fn background_visible(&self) -> bool {
         self.layers.first().is_some_and(|l| l.visible)
     }
 
     pub fn visible_layer_indices(&self) -> Vec<usize> {
         self.layers.iter().enumerate().filter_map(|(i, l)| (!l.background && l.visible).then_some(i)).collect()
-    }
-
-    pub fn layer_opacity(&self, index: usize) -> f64 {
-        self.layers.get(index).map_or(1.0, |l| l.opacity)
     }
 
     pub fn prepare_visible_textures(&mut self, tx0: i32, ty0: i32, tx1: i32, ty1: i32) {

@@ -126,6 +126,8 @@ popover.ink-brush > contents {
     border-radius: 99px;
     min-width: 16px;
     min-height: 16px;
+    /* Avoid the negative default thumb margins used by some GTK themes (GTK 4.18). */
+    margin: 0;
     box-shadow: 0 1px 3px alpha(black, 0.4);
 }
 .ink-brush-body scale marks label {
@@ -188,6 +190,8 @@ window.csd {
     border-radius: 99px;
     min-width: 26px;
     min-height: 26px;
+    /* GTK themes may otherwise supply a -2px slider margin and emit GtkGizmo warnings. */
+    margin: 0;
 }
 .ink-dock scale:disabled {
     opacity: 0.35;
@@ -233,7 +237,6 @@ window.csd {
 }
 .ink-layer-row button.layer-name {
     background: transparent;
-    text-align: left;
     min-height: 30px;
 }
 .ink-layer-row button.layer-name:disabled {
@@ -871,7 +874,11 @@ impl Inner {
                 let canvas = self.canvas.clone();
                 visible.connect_toggled(move |button| canvas.set_layer_visible(index, button.is_active()));
             }
-            let name = gtk::Button::with_label(&info.name);
+            let name = gtk::Button::new();
+            let name_label = gtk::Label::new(Some(&info.name));
+            name_label.set_xalign(0.0);
+            name_label.set_hexpand(true);
+            name.set_child(Some(&name_label));
             name.add_css_class("layer-name");
             name.set_hexpand(true);
             name.set_halign(gtk::Align::Fill);

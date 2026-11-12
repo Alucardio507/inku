@@ -173,6 +173,8 @@ impl Xf {
 
     /// Source pixel for the destination pixel at (`x`, `y`), or `None` outside the rotated box.
     /// Sampling is at pixel centres and uses the same nearest-neighbour convention as scaling.
+    /// This convenience wrapper is exercised by the transform geometry tests.
+    #[cfg(test)]
     pub fn source_pixel(&self, sw: i32, sh: i32, x: i32, y: i32) -> Option<(i32, i32)> {
         let (s, c) = self.angle_rad().sin_cos();
         self.source_pixel_with_trig(sw, sh, x, y, s, c)
