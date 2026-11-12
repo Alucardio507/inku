@@ -5,6 +5,8 @@
 pub enum Tool {
     Pen,
     Eraser,
+    /// Smudge/blend colours already present on the active layer.
+    Blend,
 }
 
 impl Tool {
@@ -13,6 +15,7 @@ impl Tool {
         match self {
             Tool::Pen => 0,
             Tool::Eraser => 1,
+            Tool::Blend => 2,
         }
     }
 
@@ -21,12 +24,13 @@ impl Tool {
         match self {
             Tool::Pen => "Brush",
             Tool::Eraser => "Eraser",
+            Tool::Blend => "Blend",
         }
     }
 }
 
 /// What the user can change about a tool (dock sliders, `[` `]`, Ctrl+scroll). Every tool has
-/// its own copy, so the brush and the eraser remember their own size and opacity. A new
+/// its own copy, so the brush, eraser and blend tool remember their own size and opacity. A new
 /// per-tool knob (hardness, flow, ...) is a new field here and one more row in the dock.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
@@ -141,8 +145,8 @@ pub struct Style {
     /// Size used by the mouse, and shown by the cursor when no pressure is applied.
     pub default_width: f64,
     pub gamma: f64,
-    /// The brush writes this exact pixel value (opaque ink, or 0 = transparent
-    /// for the eraser; the white paper underneath shows through).
+    /// Pen/eraser pixel value (opaque ink, or 0 = transparent for the eraser). Blend samples pixels
+    /// from the active layer instead of using this field.
     pub pixel: u32,
     /// How strongly a stroke applies `pixel`: 255 = fully (the user's opacity setting).
     pub alpha: u8,
@@ -154,6 +158,8 @@ pub struct Style {
     pub size_pressure: bool,
     /// Pressure changes the opacity: the fraction of `alpha` at no pressure and at full pressure.
     pub opacity_pressure: Option<(f64, f64)>,
+    /// Blend/smudge the existing pixels instead of laying down a fixed ink colour.
+    pub blend: bool,
 }
 
 impl Tool {
@@ -170,6 +176,7 @@ impl Tool {
                 hardness: 1.0,
                 size_pressure: true,
                 opacity_pressure: None,
+                blend: false,
             },
             Tool::Eraser => Style {
                 min_width: 6.0,
@@ -182,6 +189,20 @@ impl Tool {
                 hardness: 1.0,
                 size_pressure: true,
                 opacity_pressure: None,
+                blend: false,
+            },
+            Tool::Blend => Style {
+                min_width: 4.0,
+                max_width: 64.0,
+                default_width: 24.0,
+                gamma: 1.0,
+                pixel: 0,
+                alpha: 255,
+                roundness: 1.0,
+                hardness: 1.0,
+                size_pressure: true,
+                opacity_pressure: None,
+                blend: true,
             },
         }
     }
@@ -229,14 +250,14 @@ impl Style {
     /// Is this the original brush (a hard square at a fixed opacity)? Then the fast exact
     /// square engine draws it; anything else goes through the dab engine in stroke.rs.
     pub fn is_plain_square(&self) -> bool {
-        self.roundness <= 0.0 && self.hardness >= 1.0 && self.opacity_pressure.is_none()
+        !self.blend && self.roundness <= 0.0 && self.hardness >= 1.0 && self.opacity_pressure.is_none()
     }
 
     /// A hard-edged round (or rounded-square) brush at a fixed opacity per stroke? Convex and
     /// opaque-edged, so it is swept with the polygon engine (`raster::RoundBrush`), as fast as the
     /// square. Soft edges and pressure-driven opacity need the dab engine instead.
     pub fn is_hard_round(&self) -> bool {
-        self.roundness > 0.0 && self.hardness >= 1.0 && self.opacity_pressure.is_none()
+        !self.blend && self.roundness > 0.0 && self.hardness >= 1.0 && self.opacity_pressure.is_none()
     }
 
     /// The fraction of the opacity setting a touch of this pressure applies.
@@ -366,6 +387,19 @@ mod tests {
                 assert_eq!(a.width(p), b.width(p));
             }
         }
+    }
+
+    #[test]
+    fn blend_mode_survives_style_configuration() {
+        let style = Tool::Blend.style();
+        let configured = style
+            .scaled(1.5)
+            .with_opacity(0.6)
+            .with_brush(&BrushOpts { roundness: 1.0, hardness: 0.7, ..BrushOpts::default() });
+        assert!(style.blend && configured.blend);
+        assert_eq!(configured.alpha, 153);
+        assert_eq!(configured.roundness, 1.0);
+        assert!(!configured.is_plain_square() && !configured.is_hard_round());
     }
 
     #[test]

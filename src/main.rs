@@ -13,8 +13,12 @@
 //! Open ............ Ctrl+E  (JPEG XL, system file dialog)
 //! New ............. Ctrl+N  (blank canvas; asks before discarding unsaved changes)
 //! New, sized ...... Ctrl+Shift+N  (pick the canvas width and height)
-//! Pen / eraser .... E  (mouse and pen; the title bar says when the eraser is selected)
-//! Brush ........... B  (the pen, from the eraser or the lasso)
+//! Pen / eraser .... E  (mouse and pen; from Blend, E switches to eraser)
+//! Brush ........... C  (the pen, from the eraser, blend or lasso)
+//! Blend ........... B  (smudge: the brush carries the pixels under it along; opacity = strength)
+//! Layers .......... dock button. Every layer is equal (no special background) and there may be
+//!                   none: the canvas is then transparent, and painting makes a layer. Drag a
+//!                   row to glide it through the stack; click the box to hide a layer.
 //! Selection ....... G  lasso tool (drag with mouse or pen, let go to select what is inside;
 //!                   each lasso adds to the selection). Ctrl+A select all, Ctrl+D select none,
 //!                   both with any tool. Drawing, erasing and fill only change the selection.
@@ -34,7 +38,7 @@
 //!                   (double-click maximises) and shows the title, centred, and the window
 //!                   buttons; the window edges still resize. Hidden in fullscreen.
 //! Tool dock ....... move the mouse or pen towards the right edge of the window: size, tool,
-//!                   colour, layers and opacity of the brush / eraser. It peeks out as you approach and
+//!                   colour, layers and opacity of the brush / eraser / blend tool. It peeks out as you approach and
 //!                   hides again by itself.
 //! Colour .......... right click = colour wheel at the cursor (or the round button on the dock);
 //!                   its HSV / OKLCH button switches the wheel's colour model, and the field under
@@ -690,7 +694,8 @@ fn build_ui(gtk_app: &gtk::Application) {
                         app.canvas.toggle_lasso();
                     }
                 }
-                gdk::Key::b => app.canvas.select_pen(), // idempotent: key repeat is harmless
+                gdk::Key::b => app.canvas.select_blend(), // idempotent: key repeat is harmless
+                gdk::Key::c => app.canvas.select_pen(), // pen brush; key repeat is harmless
                 gdk::Key::F11 => {
                     if !f11_held.replace(true) {
                         toggle_fullscreen(&app.window);

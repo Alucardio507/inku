@@ -93,7 +93,8 @@ fn readout(last: Option<i64>, gaps: &[(i64, i64)], now_us: i64) -> Option<(f64, 
 pub fn trim_memory() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
-        extern "C" {
+        // Edition 2024: foreign blocks are `unsafe extern`.
+        unsafe extern "C" {
             fn malloc_trim(pad: usize) -> i32;
         }
         // SAFETY: glibc's malloc_trim takes no pointers and is safe to call at any time.

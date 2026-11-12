@@ -598,7 +598,7 @@ fn marker(cr: &cairo::Context, (x, y): P, r: f64, fill: Rgb) {
 }
 
 /// The small round icon for the dock's colour button: the ring, and the current colour in the triangle.
-pub fn icon(canvas: &InkCanvas) -> (gtk::DrawingArea, impl Fn()) {
+pub fn icon(canvas: &InkCanvas) -> (gtk::DrawingArea, impl Fn() + use<>) {
     const SIZE: i32 = 34;
     let area = gtk::DrawingArea::new();
     area.set_content_width(SIZE);

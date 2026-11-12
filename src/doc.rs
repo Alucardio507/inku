@@ -496,6 +496,20 @@ impl Doc {
         }
     }
 
+    /// A page of opaque white with no history: it is where a drawing starts, not an edit, so
+    /// undo must never be able to take it away.
+    pub fn white(w: i32, h: i32) -> Self {
+        let mut doc = Doc::new(w, h);
+        doc.begin_stroke();
+        doc.fill_rect(IRect { x0: 0, y0: 0, x1: w, y1: h }, crate::tool::pixel(255, 255, 255, 255));
+        doc.end_stroke();
+        doc.undo.clear();
+        doc.redo.clear();
+        doc.undo_bytes = 0;
+        doc.floor_id = 0;
+        doc
+    }
+
     pub fn from_data(d: DocData) -> Self {
         let mut doc = Doc::new(d.w, d.h);
         for (slot, px) in doc.tiles.iter_mut().zip(d.tiles) {
@@ -1104,6 +1118,33 @@ impl Doc {
     /// Writes the pixels of one row, starting at x = `xa`, over what the canvas holds there
     /// (premultiplied source-over), in every tile buffer that contains them.
     fn blend_row(&mut self, y: i32, xa: i32, row: &[u32]) {
+        self.put_row(y, xa, row, true);
+    }
+
+    /// Replaces the pixels of one row, starting at x = `xa`, with `row` (premultiplied, no
+    /// blending), but only the selected ones when there is a selection. This is how the blend
+    /// tool writes its smear: every pixel gets its own value, and it can be undone like any
+    /// other stroke.
+    pub fn write_row(&mut self, y: i32, xa: i32, row: &[u32]) {
+        if !self.sel.is_active() {
+            self.put_row(y, xa, row, false);
+            return;
+        }
+        let xb = xa + row.len() as i32;
+        let mut runs = std::mem::take(&mut self.run_buf);
+        runs.clear();
+        self.sel.runs(y, xa, xb, &mut |a, b| runs.push((a, b)));
+        for &(a, b) in &runs {
+            if a >= xa && b <= xb && a < b {
+                self.put_row(y, a, &row[(a - xa) as usize..(b - xa) as usize], false);
+            }
+        }
+        self.run_buf = runs;
+    }
+
+    /// `blend_row` / `write_row` without the selection: source-over when `over_existing`,
+    /// otherwise a plain copy, in every tile buffer that contains the pixels.
+    fn put_row(&mut self, y: i32, xa: i32, row: &[u32], over_existing: bool) {
         let xb = xa + row.len() as i32;
         if row.is_empty() || y < 0 || y >= self.h || xa < 0 || xb > self.w {
             return;
@@ -1124,8 +1165,13 @@ impl Doc {
                 let idx = (ty * self.tw + tx) as usize;
                 let tile = self.tile_for_write(idx, IRect { x0: lx0, y0: ly, x1: lx1, y1: ly + 1 });
                 let base = (ly * BUF) as usize;
-                for (d, &s) in tile.pix[base + lx0 as usize..base + lx1 as usize].iter_mut().zip(src) {
-                    *d = over(s, *d);
+                let dst = &mut tile.pix[base + lx0 as usize..base + lx1 as usize];
+                if over_existing {
+                    for (d, &s) in dst.iter_mut().zip(src) {
+                        *d = over(s, *d);
+                    }
+                } else {
+                    dst.copy_from_slice(src);
                 }
             }
         }
@@ -1415,15 +1461,17 @@ impl Doc {
     }
 }
 
-/// The UI-facing description of one layer. Indices are bottom-to-top: the background is 0,
-/// and the foreground is above it.
+/// The UI-facing description of one layer. Indices are bottom-to-top: 0 is the bottom layer.
+/// Every layer is an ordinary layer: even the white paper of a new drawing can be hidden, moved or deleted.
 #[derive(Clone, Debug)]
 pub struct LayerInfo {
     pub index: usize,
+    /// Stays the same for the layer's whole life (it survives reordering), so the UI can keep
+    /// one row per layer instead of rebuilding the list.
+    pub id: u64,
     pub name: String,
     pub visible: bool,
     pub selected: bool,
-    pub background: bool,
     pub locked: bool,
 }
 
@@ -1432,71 +1480,99 @@ struct Layer {
     name: String,
     visible: bool,
     opacity: f64,
-    background: bool,
     locked: bool,
     doc: Doc,
 }
 
 /// A layer stack that keeps the old single-document API pointed at the selected paint layer.
 /// This lets the stroke, transform, fill and undo engines continue to work unchanged while the
-/// renderer composites every visible layer.
+/// renderer composites every visible layer. The stack may hold no layers at all: it is then
+/// just transparent.
 pub struct LayerStack {
     layers: Vec<Layer>, // bottom -> top
     active: usize,
     next_id: u64,
     revision: u64,
+    /// Stands in for the selected layer while there are none. It gives the canvas its size and
+    /// is never drawn or saved; `ensure_layer` makes a real layer before anything is edited.
+    empty: Doc,
 }
 
 impl LayerStack {
     pub fn new(w: i32, h: i32) -> Self {
         LayerStack {
-            layers: vec![
-                Layer { id: 1, name: "Background".into(), visible: true, opacity: 1.0, background: true, locked: true, doc: Doc::new(w, h) },
-                Layer { id: 2, name: "Foreground".into(), visible: true, opacity: 1.0, background: false, locked: false, doc: Doc::new(w, h) },
-            ],
+            layers: vec![Layer { id: 1, name: "Layer 1".into(), visible: true, opacity: 1.0, locked: false, doc: Doc::new(w, h) }],
+            active: 0,
+            next_id: 2,
+            revision: 1,
+            empty: Doc::new(w, h),
+        }
+    }
+
+    /// What a new drawing starts as: "Layer 1", filled white, with an empty "Layer 2" above it
+    /// selected, so the first strokes go on the drawing layer and not on the paper.
+    pub fn with_paper(w: i32, h: i32) -> Self {
+        let layer = |id: u64, doc: Doc| Layer { id, name: format!("Layer {id}"), visible: true, opacity: 1.0, locked: false, doc };
+        LayerStack {
+            layers: vec![layer(1, Doc::white(w, h)), layer(2, Doc::new(w, h))],
             active: 1,
             next_id: 3,
             revision: 1,
+            empty: Doc::new(w, h),
         }
     }
 
     pub fn from_doc(doc: Doc) -> Self {
         let (w, h) = (doc.width(), doc.height());
         let mut stack = Self::new(w, h);
-        stack.layers[1].doc = doc;
+        stack.layers[0].doc = doc;
         stack
     }
 
     fn active_doc(&self) -> &Doc {
-        &self.layers[self.active].doc
+        self.layers.get(self.active).map_or(&self.empty, |l| &l.doc)
     }
 
     fn active_doc_mut(&mut self) -> &mut Doc {
-        &mut self.layers[self.active].doc
+        match self.layers.get_mut(self.active) {
+            Some(layer) => &mut layer.doc,
+            None => &mut self.empty,
+        }
     }
 
     pub fn layers(&self) -> Vec<LayerInfo> {
         self.layers.iter().enumerate().map(|(index, l)| LayerInfo {
             index,
+            id: l.id,
             name: l.name.clone(),
             visible: l.visible,
             selected: index == self.active,
-            background: l.background,
             locked: l.locked,
         }).collect()
     }
 
-    pub fn background_visible(&self) -> bool {
-        self.layers.first().is_some_and(|l| l.visible)
+    pub fn layer_count(&self) -> usize {
+        self.layers.len()
+    }
+
+    /// Call before an edit: if there is no layer, make one, so that whatever is drawn always has
+    /// somewhere to go. True if a layer was made.
+    pub fn ensure_layer(&mut self) -> bool {
+        if self.layers.is_empty() {
+            self.add_layer();
+            true
+        } else {
+            false
+        }
     }
 
     pub fn visible_layer_indices(&self) -> Vec<usize> {
-        self.layers.iter().enumerate().filter_map(|(i, l)| (!l.background && l.visible).then_some(i)).collect()
+        self.layers.iter().enumerate().filter_map(|(i, l)| l.visible.then_some(i)).collect()
     }
 
     pub fn prepare_visible_textures(&mut self, tx0: i32, ty0: i32, tx1: i32, ty1: i32) {
         for layer in &mut self.layers {
-            if layer.visible && !layer.background {
+            if layer.visible {
                 layer.doc.prepare_textures(tx0, ty0, tx1, ty1);
             }
         }
@@ -1504,15 +1580,16 @@ impl LayerStack {
 
     pub fn layer_tile_texture(&mut self, index: usize, tx: i32, ty: i32) -> Option<gdk::Texture> {
         let layer = self.layers.get_mut(index)?;
-        if !layer.visible || layer.background { return None; }
+        if !layer.visible { return None; }
         layer.doc.tile_texture(tx, ty)
     }
 
-    /// The visible layers composited over transparency (premultiplied RGBA).
+    /// The visible layers composited over transparency (premultiplied RGBA). With no visible
+    /// layer that is fully transparent.
     pub fn pixel_at(&self, x: i32, y: i32) -> u32 {
         let mut out = [0u8; 4];
         for layer in &self.layers {
-            if layer.background || !layer.visible { continue; }
+            if !layer.visible { continue; }
             let mut src = layer.doc.pixel_at(x, y).to_ne_bytes();
             if layer.opacity < 1.0 {
                 for c in &mut src { *c = (*c as f64 * layer.opacity.clamp(0.0, 1.0)).round() as u8; }
@@ -1525,11 +1602,11 @@ impl LayerStack {
         u32::from_ne_bytes(out)
     }
 
-    /// Composite all visible layers to RGB8. The stack's background controls whether transparent
-    /// pixels become white paper or the canvas's dark transparent backdrop.
+    /// Composite all visible layers to RGB8 over white (the export has no alpha channel, so
+    /// transparent pixels become white).
     pub fn flatten_rgb(&self) -> Vec<u8> {
         let (w, h) = (self.active_doc().width(), self.active_doc().height());
-        let base = if self.background_visible() { [255u8; 3] } else { [33u8, 33u8, 35u8] };
+        let base = [255u8; 3];
         let mut out = vec![0u8; w as usize * h as usize * 3];
         for y in 0..h {
             for x in 0..w {
@@ -1555,20 +1632,21 @@ impl LayerStack {
             }
             hash ^= layer.id.rotate_left(7) ^ layer.doc.state_id();
             hash = hash.wrapping_mul(0x100_0000_01b3);
-            hash ^= (layer.visible as u64) | ((layer.background as u64) << 1) | ((layer.locked as u64) << 2);
+            hash ^= (layer.visible as u64) | ((layer.locked as u64) << 2);
         }
         hash
     }
 
     pub fn select_layer(&mut self, index: usize) -> bool {
         let Some(layer) = self.layers.get(index) else { return false };
-        if layer.locked || layer.background || self.active == index { return false; }
+        if layer.locked || self.active == index { return false; }
         self.active = index;
         // Merely choosing the layer is view state, not a document edit: do not mark the
         // drawing unsaved until its pixels or the stack structure actually changes.
         true
     }
 
+    /// A new empty layer just above the selected one (on top if there is none), selected.
     pub fn add_layer(&mut self) -> usize {
         let mut n = 1usize;
         while self.layers.iter().any(|layer| layer.name == format!("Layer {n}")) {
@@ -1577,18 +1655,18 @@ impl LayerStack {
         let (w, h) = (self.active_doc().width(), self.active_doc().height());
         let id = self.next_id;
         self.next_id += 1;
-        self.layers.push(Layer {
+        let at = if self.layers.is_empty() { 0 } else { (self.active + 1).min(self.layers.len()) };
+        self.layers.insert(at, Layer {
             id,
             name: format!("Layer {n}"),
             visible: true,
             opacity: 1.0,
-            background: false,
             locked: false,
             doc: Doc::new(w, h),
         });
-        self.active = self.layers.len() - 1;
+        self.active = at;
         self.revision = self.revision.wrapping_add(1);
-        self.active
+        at
     }
 
     pub fn set_layer_visible(&mut self, index: usize, visible: bool) -> bool {
@@ -1599,39 +1677,35 @@ impl LayerStack {
         true
     }
 
+    /// Removes any layer, including the last one: a stack with no layers is simply transparent.
     pub fn delete_layer(&mut self, index: usize) -> bool {
-        if index == 0 || index >= self.layers.len() { return false; }
-        let active_id = self.layers[self.active].id;
-        let removed_id = self.layers[index].id;
+        if index >= self.layers.len() { return false; }
         self.layers.remove(index);
-        if self.layers.len() == 1 {
-            let (w, h) = (self.layers[0].doc.width(), self.layers[0].doc.height());
-            let id = self.next_id;
-            self.next_id += 1;
-            self.layers.push(Layer { id, name: "Foreground".into(), visible: true, opacity: 1.0, background: false, locked: false, doc: Doc::new(w, h) });
+        if self.layers.is_empty() {
+            self.active = 0;
+        } else if index < self.active {
+            self.active -= 1; // the selected layer is the same one, one place lower
+        } else if index == self.active {
+            self.active = index.saturating_sub(1).min(self.layers.len() - 1); // the one below
         }
-        self.active = self.layers.iter().position(|l| l.id == active_id).unwrap_or_else(|| {
-            if removed_id == active_id { index.min(self.layers.len() - 1).max(1) } else { 1 }
-        });
         self.revision = self.revision.wrapping_add(1);
         true
     }
 
     pub fn move_layer(&mut self, from: usize, to: usize) -> bool {
-        if from == 0 || to == 0 || from >= self.layers.len() || to >= self.layers.len() || from == to {
+        if from >= self.layers.len() || to >= self.layers.len() || from == to {
             return false;
         }
         let active_id = self.layers[self.active].id;
         let layer = self.layers.remove(from);
         self.layers.insert(to, layer);
-        self.active = self.layers.iter().position(|l| l.id == active_id).unwrap_or(1);
+        self.active = self.layers.iter().position(|l| l.id == active_id).unwrap_or(0);
         self.revision = self.revision.wrapping_add(1);
         true
     }
 
     pub fn rename_layer(&mut self, index: usize, name: &str) -> bool {
         let Some(layer) = self.layers.get_mut(index) else { return false };
-        if layer.background { return false; }
         let name = name.trim();
         if name.is_empty() || layer.name == name { return false; }
         layer.name = name.chars().take(48).collect();
@@ -1640,7 +1714,7 @@ impl LayerStack {
     }
 
     pub fn invert_layer(&mut self, index: usize) -> bool {
-        self.layers.get_mut(index).is_some_and(|l| !l.background && l.doc.invert_colors())
+        self.layers.get_mut(index).is_some_and(|l| l.doc.invert_colors())
     }
 
     pub fn layer_alpha_to_selection(&mut self, index: usize) -> bool {
@@ -1671,9 +1745,8 @@ pub fn data_from_rgba(w: i32, h: i32, rgba: &[u8]) -> DocData {
 /// Build tile data straight from decoded pixels with `ch` interleaved 8-bit channels per pixel
 /// (1 = grey, 2 = grey + alpha, 3 = RGB, 4 = RGBA), so a decoder's output never has to be
 /// expanded to RGBA first (that would be a serial pass over, and a copy of, the whole image).
-/// Runs on a worker thread and spreads the tiles over all cores. Opaque pure white becomes
-/// "blank" (it is the paper), which keeps tiles sparse and makes save -> open an exact visual
-/// round trip.
+/// Runs on a worker thread and spreads the tiles over all cores. Only fully transparent pixels
+/// are "blank" (and cost nothing): white is a colour like any other.
 pub fn data_from_pixels(w: i32, h: i32, ch: usize, px: &[u8]) -> DocData {
     assert!((1..=4).contains(&ch), "unsupported channel count");
     assert_eq!(px.len(), w as usize * h as usize * ch);
@@ -1710,7 +1783,6 @@ fn build_tile(tx: i32, ty: i32, w: i32, h: i32, ch: usize, px: &[u8]) -> Option<
             };
             let v = match a {
                 0 => 0,
-                255 if r == 255 && g == 255 && b == 255 => 0,
                 255 => pixel(r, g, b, 255),
                 _ => {
                     let m = |c: u8| ((c as u32 * a as u32 + 127) / 255) as u8;
@@ -1731,6 +1803,101 @@ mod tests {
     use super::*;
 
     const INK: u32 = 0x0101_0101;
+
+    #[test]
+    fn a_new_drawing_has_white_paper_and_a_drawing_layer() {
+        let mut stack = LayerStack::with_paper(48, 48);
+        assert_eq!(stack.layer_count(), 2);
+        let layers = stack.layers();
+        assert_eq!((layers[0].name.as_str(), layers[1].name.as_str()), ("Layer 1", "Layer 2"));
+        assert!(layers[1].selected, "drawing goes on the top layer");
+        assert_eq!(stack.pixel_at(10, 10), crate::tool::pixel(255, 255, 255, 255));
+        stack.begin_stroke();
+        stack.fill_rect(IRect { x0: 8, y0: 8, x1: 20, y1: 20 }, INK);
+        assert!(stack.end_stroke());
+        assert!(stack.undo());
+        assert!(!stack.undo(), "the paper is not an undo step");
+        assert_eq!(stack.pixel_at(10, 10), crate::tool::pixel(255, 255, 255, 255));
+    }
+
+    #[test]
+    fn the_bottom_layer_is_an_ordinary_layer() {
+        let mut stack = LayerStack::new(48, 48);
+        assert_eq!(stack.layer_count(), 1);
+        let bottom = stack.layers()[0].clone();
+        assert!(bottom.selected);
+        let top = stack.add_layer();
+        assert_eq!(top, 1);
+        assert!(stack.select_layer(0), "the bottom layer must be selectable");
+        let mark = crate::tool::pixel(210, 40, 30, 255);
+        stack.begin_stroke();
+        stack.fill_rect(IRect { x0: 8, y0: 8, x1: 20, y1: 20 }, mark);
+        assert!(stack.end_stroke());
+        assert_eq!(stack.pixel_at(12, 12), mark);
+        // It can be renamed, hidden, moved and deleted like any other.
+        assert!(stack.rename_layer(0, "Paper"));
+        assert!(stack.set_layer_visible(0, false));
+        assert_eq!(stack.pixel_at(12, 12), 0);
+        assert!(stack.set_layer_visible(0, true));
+        assert!(stack.move_layer(0, 1));
+        assert_eq!(stack.layers()[1].id, bottom.id, "the layer keeps its id when it moves");
+        assert!(stack.layers()[1].selected, "the selection follows the layer");
+        assert!(stack.delete_layer(1));
+        assert_eq!(stack.layer_count(), 1);
+    }
+
+    #[test]
+    fn a_stack_without_layers_is_transparent_and_gets_one_on_demand() {
+        let mut stack = LayerStack::new(48, 48);
+        assert!(stack.delete_layer(0), "even the last layer can go");
+        assert_eq!(stack.layer_count(), 0);
+        assert!(stack.layers().is_empty());
+        assert_eq!((stack.width(), stack.height()), (48, 48), "the canvas keeps its size");
+        assert_eq!(stack.pixel_at(10, 10), 0, "nothing is drawn: fully transparent");
+        assert!(stack.visible_layer_indices().is_empty());
+        assert!(!stack.delete_layer(0));
+        assert!(!stack.move_layer(0, 1));
+        assert!(stack.ensure_layer());
+        assert!(!stack.ensure_layer(), "only when there is none");
+        assert_eq!(stack.layer_count(), 1);
+        assert!(stack.layers()[0].selected);
+    }
+
+    #[test]
+    fn deleting_layers_keeps_the_selection_sensible() {
+        let mut stack = LayerStack::new(16, 16);
+        stack.add_layer();
+        stack.add_layer(); // Layer 1, Layer 2, Layer 3; the top one is selected
+        let id_of = |s: &LayerStack, i: usize| s.layers()[i].id;
+        let (low, mid) = (id_of(&stack, 0), id_of(&stack, 1));
+        assert!(stack.delete_layer(0)); // below the selection: the same layer stays selected
+        assert_eq!(stack.layers().iter().position(|l| l.selected), Some(1));
+        assert!(stack.select_layer(0));
+        assert_eq!(id_of(&stack, 0), mid);
+        assert!(stack.delete_layer(0)); // the selected one: the layer that is left is selected
+        assert_eq!(stack.layer_count(), 1);
+        assert!(stack.layers()[0].selected);
+        assert_ne!(id_of(&stack, 0), low);
+    }
+
+    #[test]
+    fn a_new_layer_goes_above_the_selected_one() {
+        let mut stack = LayerStack::new(16, 16);
+        stack.add_layer();
+        stack.add_layer();
+        assert!(stack.select_layer(0));
+        let at = stack.add_layer();
+        assert_eq!(at, 1);
+        assert_eq!(stack.layer_count(), 4);
+        assert!(stack.layers()[1].selected);
+    }
+
+    #[test]
+    fn white_pixels_are_kept_when_a_picture_is_loaded() {
+        let rgba = vec![255u8; 4 * 40 * 40];
+        let d = Doc::from_data(data_from_rgba(40, 40, &rgba));
+        assert_eq!(d.pixel_at(5, 5), pixel(255, 255, 255, 255));
+    }
 
     /// Every tile buffer (inner area AND gutter) must equal the flat picture.
     fn check_gutters(d: &Doc, flat: &dyn Fn(i32, i32) -> u32) {

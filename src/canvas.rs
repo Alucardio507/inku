@@ -42,6 +42,8 @@ const FIT_MARGIN: f64 = 12.0; // screen px kept free around the canvas when fitt
 pub const DEFAULT_W: i32 = 2048;
 pub const DEFAULT_H: i32 = 2048;
 const BACKDROP: (f32, f32, f32) = (0.13, 0.13, 0.14);
+/// What transparent canvas looks like (just above the backdrop, so the canvas stays visible).
+const TRANSPARENT: (f32, f32, f32) = (0.20, 0.20, 0.215);
 /// The selection glint, always on while something is selected: a faint tint plus soft diagonal
 /// bands drifting from the top-left towards the bottom-right of the *screen* (also when the
 /// view is mirrored), in the spirit of Minecraft's enchantment shimmer. Several layers of
@@ -131,7 +133,7 @@ pub(crate) struct State {
     /// Tool used when the pen's eraser end isn't active. A toolbar sets this.
     tool: Tool,
     /// Size and opacity per tool (dock, Ctrl+scroll, [ and ]), indexed by `Tool::index`.
-    settings: [Settings; 2],
+    settings: [Settings; 3],
     /// The pen's colour (the eraser has none).
     color: (u8, u8, u8),
     /// The one-shot colour picker is armed, or the right mouse button is held past its delay.
@@ -144,7 +146,7 @@ pub(crate) struct State {
     right_generation: u64,
     /// How the canvas is scaled on screen. Smooth by default. A future setting.
     filter: FilterMode,
-    /// The selection (lasso) tool is active instead of pen/eraser.
+    /// The selection (lasso) tool is active instead of a drawing tool.
     selecting: bool,
     /// The lasso being dragged, canvas coordinates.
     lasso: Vec<(f64, f64)>,
@@ -252,8 +254,12 @@ fn handle_shown(h: Handle, across: f64, down: f64) -> bool {
 
 impl State {
     fn new() -> Self {
-        let doc = LayerStack::new(DEFAULT_W, DEFAULT_H);
+        let doc = LayerStack::with_paper(DEFAULT_W, DEFAULT_H);
         let saved_id = doc.state_id();
+        let mut settings = [Settings::default(); 3];
+        // The blend brush starts round, while the pen and eraser keep their original square tips.
+        settings[Tool::Blend.index()].brush.roundness = 1.0;
+        settings[Tool::Blend.index()].brush.hardness = 0.4; // a soft finger, not a stamp
         State {
             doc,
             view: View::new(DEFAULT_W as f64, DEFAULT_H as f64),
@@ -261,7 +267,7 @@ impl State {
             fit: true,
             last_size: (0, 0),
             tool: Tool::Pen,
-            settings: [Settings::default(); 2],
+            settings,
             color: DEFAULT_COLOR,
             picking: false,
             right_down: false,
@@ -324,7 +330,7 @@ impl State {
         true
     }
 
-    /// The colour of the canvas pixel under screen point (x, y), as it looks on white paper;
+    /// The colour of the canvas pixel under screen point (x, y), as it looks over white;
     /// None off the canvas. This is exactly what the picker would take.
     fn color_at(&self, x: f64, y: f64) -> Option<(u8, u8, u8)> {
         let (cx, cy) = self.view.to_canvas(x, y);
@@ -333,8 +339,8 @@ impl State {
             return None;
         }
         let [r, g, b, a] = self.doc.pixel_at(ix, iy).to_ne_bytes(); // premultiplied layer composite
-        let backdrop = if self.doc.background_visible() { 255 } else { (BACKDROP.0 * 255.0) as u8 };
-        let over_backdrop = |c: u8| c.saturating_add(((backdrop as u16 * (255 - a) as u16 + 127) / 255) as u8);
+        // Transparent areas pick as white: that is what they become when the drawing is saved.
+        let over_backdrop = |c: u8| c.saturating_add(((255u16 * (255 - a) as u16 + 127) / 255) as u8);
         Some((over_backdrop(r), over_backdrop(g), over_backdrop(b)))
     }
 
@@ -457,6 +463,7 @@ impl State {
                 let tool = if eraser { Tool::Eraser } else { self.tool };
                 let style = self.style(tool);
                 let p = pressure.unwrap_or_else(|| style.default_pressure());
+                self.doc.ensure_layer(); // painting with no layer makes one (the dock notices)
                 self.doc.begin_stroke();
                 let mut s = Stroke::new(style);
                 let (cx, cy) = self.view.to_canvas(x, y);
@@ -1019,7 +1026,13 @@ impl State {
         if self.mode == Mode::Draw {
             if let Some(s) = self.stroke.as_ref() {
                 // Only the eraser writes the blank pixel.
-                return if s.style().pixel == 0 { Tool::Eraser } else { Tool::Pen };
+                return if s.style().blend {
+                    Tool::Blend
+                } else if s.style().pixel == 0 {
+                    Tool::Eraser
+                } else {
+                    Tool::Pen
+                };
             }
         }
         self.hover_tool()
@@ -1066,14 +1079,16 @@ impl State {
             &gdk::RGBA::new(BACKDROP.0, BACKDROP.1, BACKDROP.2, 1.0),
             &graphene::Rect::new(rx0, ry0, rx1 - rx0, ry1 - ry0),
         );
-        if self.doc.background_visible() {
-            let white = gdk::RGBA::new(1.0, 1.0, 1.0, 1.0);
+        // No layer is special and none is required: an empty canvas is simply transparent, drawn
+        // as a slightly lighter tone than the backdrop so its extent stays visible.
+        {
+            let clear = gdk::RGBA::new(TRANSPARENT.0, TRANSPARENT.1, TRANSPARENT.2, 1.0);
             if aligned {
                 let (px0, py0, px1, py1) = v.screen_rect(0.0, 0.0, cw as f64, ch as f64);
-                snap.append_color(&white, &graphene::Rect::new(px0 as f32, py0 as f32, (px1 - px0) as f32, (py1 - py0) as f32));
+                snap.append_color(&clear, &graphene::Rect::new(px0 as f32, py0 as f32, (px1 - px0) as f32, (py1 - py0) as f32));
             } else {
                 enter_canvas_space(snap, &v);
-                snap.append_color(&white, &graphene::Rect::new(0.0, 0.0, cw as f32, ch as f32));
+                snap.append_color(&clear, &graphene::Rect::new(0.0, 0.0, cw as f32, ch as f32));
                 snap.restore();
             }
         }
@@ -1609,9 +1624,10 @@ mod imp {
                 st.draw_lasso_overlay(snapshot, &label, (w, h));
             } else if let Some(c) = cursor {
                 st.draw_cursor(snapshot, c);
-                if st.cursor_tool() == Tool::Eraser {
+                let cursor_tool = st.cursor_tool();
+                if cursor_tool != Tool::Pen {
                     let label = obj.create_pango_layout(None);
-                    st.draw_tool_tag(snapshot, &label, (w, h), c, Tool::Eraser.label());
+                    st.draw_tool_tag(snapshot, &label, (w, h), c, cursor_tool.label());
                 }
             }
             if st.notice.is_some() {
@@ -1664,7 +1680,7 @@ mod imp {
                 let mut st = self.state.borrow_mut();
                 st.hover_eraser = eraser;
                 st.shift = ev.modifier_state().contains(gdk::ModifierType::SHIFT_MASK);
-                let before = (st.color, st.picking, st.tool, st.selecting);
+                let before = (st.color, st.picking, st.tool, st.selecting, st.doc.layer_count());
 
                 // Pen/button released while outside the window (or lost): end the gesture now,
                 // before this event can draw anything, so hovering back in leaves no mark.
@@ -1782,7 +1798,7 @@ mod imp {
                 {
                     cursor_changed = true;
                 }
-                tool_changed = before != (st.color, st.picking, st.tool, st.selecting);
+                tool_changed = before != (st.color, st.picking, st.tool, st.selecting, st.doc.layer_count());
             }
             let obj = self.obj();
             if let Some(generation) = right_hold_generation {
@@ -1836,7 +1852,7 @@ pub struct BrushEditorState {
 /// What the tool dock shows: the tool its sliders edit, and that tool's settings.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ToolPanel {
-    /// The pen or the eraser (while the lasso is out, the one it will go back to).
+    /// The selected drawing tool (while the lasso is out, the one it will go back to).
     pub tool: Tool,
     /// The lasso is the active tool, so the size/opacity of `tool` don't apply right now.
     pub lasso: bool,
@@ -2015,7 +2031,7 @@ impl InkCanvas {
         }
     }
 
-    /// Dock: set the brush size (pixels) of the active pen/eraser.
+    /// Dock: set the brush size (pixels) of the active tool.
     pub fn set_brush_size(&self, px: f64) {
         {
             let mut st = self.imp().state.borrow_mut();
@@ -2033,7 +2049,7 @@ impl InkCanvas {
         self.notify_tool_changed();
     }
 
-    /// Dock: set the opacity (0..=1) of the active pen/eraser. Applies to the next stroke.
+    /// Dock: set the opacity (0..=1) of the active tool. Applies to the next stroke.
     pub fn set_opacity(&self, opacity: f64) {
         let mut st = self.imp().state.borrow_mut();
         let tool = st.panel_tool();
@@ -2198,11 +2214,17 @@ impl InkCanvas {
             }
             let (cx, cy) = st.view.to_canvas(st.pointer.0, st.pointer.1);
             let ink = st.style(st.hover_tool()).ink(); // the brush's opacity applies to fills too
-            st.doc.flood_fill(cx.floor() as i32, cy.floor() as i32, ink)
+            let made_layer = st.doc.ensure_layer();
+            let done = st.doc.flood_fill(cx.floor() as i32, cy.floor() as i32, ink);
+            (done, made_layer)
         };
+        let (committed, made_layer) = committed;
         self.queue_draw();
-        if committed {
+        if committed || made_layer {
             self.notify_changed();
+        }
+        if made_layer {
+            self.notify_tool_changed(); // the layer list gains the new layer
         }
     }
 
@@ -2237,16 +2259,15 @@ impl InkCanvas {
 
     /// Replace the whole document (open). History starts fresh; the view is re-centred.
     pub fn replace(&self, data: DocData) {
-        self.replace_doc(Doc::from_data(data));
+        self.replace_doc(LayerStack::from_doc(Doc::from_data(data)));
     }
 
     /// Ctrl+N / Ctrl+Shift+N: a clean, blank canvas. Brush sizes are kept.
     pub fn new_blank(&self, w: i32, h: i32) {
-        self.replace_doc(Doc::new(w, h));
+        self.replace_doc(LayerStack::with_paper(w, h));
     }
 
-    /// E: switch between the pen and the eraser (for mouse and pen alike; flipping the pen
-    /// still erases whatever tool is selected). Not in the middle of a stroke.
+    /// E: switch between the pen and eraser. From Blend, E selects the eraser. Not mid-stroke.
     pub fn toggle_tool(&self) {
         {
             let mut st = self.imp().state.borrow_mut();
@@ -2256,11 +2277,11 @@ impl InkCanvas {
             if st.picking {
                 st.picking = false; // choosing a tool ends the picker
             } else if st.selecting {
-                st.selecting = false; // back to drawing with whichever of pen/eraser was selected
+                st.selecting = false; // back to whichever drawing tool was selected
             } else {
                 st.tool = match st.tool {
-                    Tool::Pen => Tool::Eraser,
                     Tool::Eraser => Tool::Pen,
+                    Tool::Pen | Tool::Blend => Tool::Eraser,
                 };
             }
         }
@@ -2270,7 +2291,7 @@ impl InkCanvas {
         self.notify_tool_changed();
     }
 
-    /// B: the brush: the pen, whatever tool was active (eraser and lasso included).
+    /// C: return to the pen brush, whatever tool was active (eraser, blend and lasso included).
     pub fn select_pen(&self) {
         {
             let mut st = self.imp().state.borrow_mut();
@@ -2284,6 +2305,25 @@ impl InkCanvas {
         self.refresh_cursor();
         self.queue_draw();
         self.notify_changed(); // the title shows which tool is active
+        self.notify_tool_changed();
+    }
+
+    /// B: activate the smudge/blend brush, which carries colour along the active layer.
+    pub fn select_blend(&self) {
+        {
+            let mut st = self.imp().state.borrow_mut();
+            if st.mode != Mode::Idle || st.transform.is_some()
+                || (st.tool == Tool::Blend && !st.selecting && !st.picking)
+            {
+                return;
+            }
+            st.tool = Tool::Blend;
+            st.selecting = false;
+            st.picking = false;
+        }
+        self.refresh_cursor();
+        self.queue_draw();
+        self.notify_changed();
         self.notify_tool_changed();
     }
 
@@ -2329,7 +2369,7 @@ impl InkCanvas {
 
     // ---- brush editor ---------------------------------------------------------
 
-    /// What the brush editor shows: the tool in hand (pen or eraser), its options, and the size
+    /// What the brush editor shows: the tool in hand (brush, eraser or blend), its options, and the size
     /// range its own defaults have (as fractions of its biggest size).
     pub fn brush_editor_state(&self) -> BrushEditorState {
         let st = self.imp().state.borrow();
@@ -2408,6 +2448,8 @@ impl InkCanvas {
                 self.queue_draw();
                 return;
             };
+            st.doc.ensure_layer();
+            st.sel_cache = None;
             let lifted = st.doc.paste(&clip, clip.x, clip.y); // right where it was copied from
             st.picking = false;
             st.notice = None;
@@ -2554,7 +2596,15 @@ impl InkCanvas {
     }
 
     pub fn add_layer(&self) {
-        self.imp().state.borrow_mut().doc.add_layer();
+        {
+            let mut st = self.imp().state.borrow_mut();
+            if st.mode != Mode::Idle || st.transform.is_some() {
+                return; // the layer being drawn on must not change under a stroke or a transform
+            }
+            st.doc.add_layer();
+            st.sel_cache = None; // selections are stored per layer
+            st.picking = false;
+        }
         self.queue_draw();
         self.notify_changed();
         self.notify_tool_changed();
@@ -2597,7 +2647,18 @@ impl InkCanvas {
     }
 
     pub fn delete_layer(&self, index: usize) {
-        if self.imp().state.borrow_mut().doc.delete_layer(index) {
+        let deleted = {
+            let mut st = self.imp().state.borrow_mut();
+            if st.mode != Mode::Idle || st.transform.is_some() {
+                false
+            } else if st.doc.delete_layer(index) {
+                st.sel_cache = None; // the selected layer may have changed
+                true
+            } else {
+                false
+            }
+        };
+        if deleted {
             self.queue_draw();
             self.notify_changed();
             self.notify_tool_changed();
@@ -2646,16 +2707,18 @@ impl InkCanvas {
             Some("lasso")
         } else if st.tool == Tool::Eraser {
             Some("eraser")
+        } else if st.tool == Tool::Blend {
+            Some("blend")
         } else {
             None
         }
     }
 
-    fn replace_doc(&self, doc: Doc) {
+    fn replace_doc(&self, doc: LayerStack) {
         {
             let mut st = self.imp().state.borrow_mut();
             // The old drawing (every tile, texture and undo patch) is freed right here.
-            st.doc = LayerStack::from_doc(doc);
+            st.doc = doc;
             st.transform = None; // (its lifted pixels belonged to the old drawing)
             st.notice = None;
             st.lasso.clear();

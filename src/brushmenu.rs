@@ -201,6 +201,22 @@ fn slider_row(title: &str, low: &str, high: &str) -> (gtk::Box, gtk::Scale, gtk:
     (col, scale, value)
 }
 
+/// Move a slider only if it is really somewhere else. Writing the value back while it is being
+/// dragged made the thumb fight the pointer.
+fn set_scale(scale: &gtk::Scale, v: f64) {
+    if (scale.value() - v).abs() > 1e-6 {
+        scale.set_value(v);
+    }
+}
+
+/// Flip a switch only if it is not already in that position (setting it to what it shows
+/// would still interrupt a click that is in progress).
+fn set_switch(sw: &gtk::Switch, on: bool) {
+    if sw.is_active() != on {
+        sw.set_active(on);
+    }
+}
+
 /// A title with a switch on the right.
 fn switch_row(title: &str) -> (gtk::Box, gtk::Switch) {
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -402,15 +418,15 @@ impl BrushMenu {
         self.syncing.set(true);
         let o = self.opts.get();
         self.title.set_text(self.tool.get().label());
-        self.roundness.set_value((o.roundness * 100.0).round());
+        set_scale(&self.roundness, (o.roundness * 100.0).round());
         self.roundness_val.set_text(&format!("{}%", (o.roundness * 100.0).round() as i64));
-        self.hardness.set_value((o.hardness * 100.0).round());
+        set_scale(&self.hardness, (o.hardness * 100.0).round());
         self.hardness_val.set_text(&format!("{}%", (o.hardness * 100.0).round() as i64));
-        self.size_on.set_active(o.size_pressure);
+        set_switch(&self.size_on, o.size_pressure);
         let (lo, hi) = o.size_range.unwrap_or(self.default_range.get());
         self.size_range.set(lo, hi);
         self.size_range.row.set_sensitive(o.size_pressure);
-        self.opacity_on.set_active(o.opacity_pressure);
+        set_switch(&self.opacity_on, o.opacity_pressure);
         self.opacity_range.set(o.opacity_range.0, o.opacity_range.1);
         self.opacity_range.row.set_sensitive(o.opacity_pressure);
         self.preview.queue_draw();

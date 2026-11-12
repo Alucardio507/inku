@@ -1,7 +1,10 @@
 [package]
 name = "ink"
-version = "0.2.0"
-edition = "2021"
+version = "0.3.0"
+edition = "2024"
+# Edition 2024 needs Rust 1.85 or newer; the flake uses whatever rustc nixos-unstable ships.
+rust-version = "1.85"
+description = "ink - barebones pressure-sensitive drawing canvas"
 
 [dependencies]
 # v4_16: GdkMemoryTextureBuilder (update-texture / update-region: GTK re-renders only the changed

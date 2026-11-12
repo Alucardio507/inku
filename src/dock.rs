@@ -1,7 +1,7 @@
 //! The tool dock: a small panel at one edge of the window that stays out of sight until the
 //! pointer or pen goes near it. Top to bottom: brush size, the tool button (shows the tool in
 //! use; click to switch), the colour button (opens the wheel), opacity. Size and opacity belong
-//! to the tool shown, so the brush and the eraser each keep their own.
+//! to the tool shown, so the brush, eraser and blend tool each keep their own.
 //!
 //! How it is built (so it can grow)
 //!   * One way data flows. The canvas owns every setting. The sliders and buttons only call
@@ -27,6 +27,7 @@ use crate::brushmenu::BrushMenu;
 use crate::calc;
 use crate::canvas::InkCanvas;
 use crate::color::{self, ColorPopover};
+use crate::doc::LayerInfo;
 use gtk4 as gtk;
 use gtk::{gdk, glib, prelude::*};
 use std::cell::{Cell, RefCell};
@@ -265,12 +266,33 @@ window.csd {
 .ink-layer-row button.layer-name:disabled {
     opacity: 0.8;
 }
+.ink-layer-row.dragging {
+    background: alpha(#8ab4f8, 0.32);
+    box-shadow: 0 4px 14px alpha(black, 0.55);
+}
+/* A big, forgiving hit area: the box is easy to land on and toggles on the first click. */
 .ink-layer-row checkbutton {
-    padding: 0 4px;
+    padding: 0 6px;
+    min-width: 30px;
+    min-height: 30px;
+}
+.ink-layer-row checkbutton check {
+    min-width: 18px;
+    min-height: 18px;
 }
 .ink-layer-scroll {
-    min-width: 230px;
+    min-width: 258px;
     min-height: 220px;
+}
+.ink-layer-scroll > viewport {
+    padding-right: 4px;
+}
+.ink-layer-row button.layer-delete {
+    min-width: 30px;
+    min-height: 30px;
+    padding: 0;
+    margin-left: 2px;
+    font-size: 16px;
 }
 .ink-layer-menu {
     padding: 8px;
@@ -431,7 +453,14 @@ struct Inner {
     layers_btn: gtk::Button,
     layers_popover: gtk::Popover,
     layers_open: Cell<bool>,
-    layer_list: gtk::Box,
+    layer_list: gtk::Fixed,
+    layer_hint: gtk::Label,
+    /// One row per layer, kept for the layer's whole life and updated in place.
+    layer_rows: Rc<RefCell<Vec<LayerRow>>>,
+    /// The row being dragged, if any.
+    layer_drag: Rc<RefCell<Option<LayerDrag>>>,
+    /// A glide animation is running.
+    layer_ticking: Rc<Cell<bool>>,
     layer_add: gtk::Button,
     opacity: gtk::Scale,
     opacity_label: gtk::Label,
@@ -480,7 +509,8 @@ struct Widgets {
     color_redraw: Box<dyn Fn()>,
     layers_btn: gtk::Button,
     layers_popover: gtk::Popover,
-    layer_list: gtk::Box,
+    layer_list: gtk::Fixed,
+    layer_hint: gtk::Label,
     layer_add: gtk::Button,
     opacity: gtk::Scale,
     opacity_label: gtk::Label,
@@ -549,6 +579,10 @@ impl Dock {
             layers_popover: w.layers_popover,
             layers_open: Cell::new(false),
             layer_list: w.layer_list,
+            layer_hint: w.layer_hint,
+            layer_rows: Rc::new(RefCell::new(Vec::new())),
+            layer_drag: Rc::new(RefCell::new(None)),
+            layer_ticking: Rc::new(Cell::new(false)),
             layer_add: w.layer_add,
             opacity: w.opacity,
             opacity_label: w.opacity_label,
@@ -572,6 +606,7 @@ impl Dock {
             timer: RefCell::new(None),
         });
         inner.connect_controls();
+        inner.connect_layer_drag();
         inner.connect_pointer();
         {
             let weak = Rc::downgrade(&inner);
@@ -624,10 +659,12 @@ fn install_css() {
 /// The widgets, top to bottom: size label and slider, tool and colour buttons, layers, then
 /// opacity label and slider. Nothing in here can take keyboard focus (the canvas keeps it).
 fn build_panel(canvas: &InkCanvas) -> Widgets {
-    // GTK's vertical scale increases from bottom to top: up = more.
+    // GTK ranges normally increase from top to bottom when vertical; invert explicitly so
+    // both dock sliders increase from bottom to top (up = more).
     let slider = |max: f64, step: f64, tip: &str| {
         let s = gtk::Scale::with_range(gtk::Orientation::Vertical, 0.0, max, step);
         s.set_draw_value(false);
+        s.set_inverted(true);
         s.set_vexpand(false);
         s.set_halign(gtk::Align::Center);
         s.set_valign(gtk::Align::Center);
@@ -660,7 +697,7 @@ fn build_panel(canvas: &InkCanvas) -> Widgets {
     tool.add_css_class("dock-tool");
     tool.set_focusable(false);
     tool.set_focus_on_click(false);
-    tool.set_tooltip_text(Some("Switch tool   ( E )"));
+    tool.set_tooltip_text(Some("Switch brush / eraser (E) · brush (C) · blend (B) · right-click for brush settings"));
 
     // Round colour button: the wheel, with the current colour in its triangle.
     let (icon, color_redraw) = color::icon(canvas);
@@ -702,10 +739,23 @@ fn build_panel(canvas: &InkCanvas) -> Widgets {
     let layer_head = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     layer_head.append(&layer_title);
     layer_head.append(&layer_add);
-    let layer_list = gtk::Box::new(gtk::Orientation::Vertical, 5);
+    // The rows are placed by hand (not by a Box) so they can follow the pointer and glide.
+    let layer_list = gtk::Fixed::new();
+    let layer_hint = gtk::Label::new(Some("No layers. Painting makes one."));
+    layer_hint.set_xalign(0.0);
+    layer_hint.set_wrap(true);
+    layer_hint.set_opacity(0.65);
+    layer_hint.set_size_request(ROW_W - 12, -1);
+    layer_hint.set_visible(false);
+    layer_list.put(&layer_hint, 6.0, 6.0);
     let layer_scroll = gtk::ScrolledWindow::new();
     layer_scroll.add_css_class("ink-layer-scroll");
     layer_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    // Reserve real layout width for the scrollbar: overlay scrollbars can otherwise sit on top
+    // of the delete buttons at the right edge of each layer row.
+    layer_scroll.set_overlay_scrolling(false);
+    layer_list.set_margin_end(8);
+    layer_list.set_size_request(ROW_W, 0);
     layer_scroll.set_child(Some(&layer_list));
     let layer_body = gtk::Box::new(gtk::Orientation::Vertical, 10);
     layer_body.add_css_class("ink-layers-body");
@@ -729,6 +779,7 @@ fn build_panel(canvas: &InkCanvas) -> Widgets {
         layers_btn,
         layers_popover: layer_popover,
         layer_list,
+        layer_hint,
         layer_add,
         opacity,
         opacity_label,
@@ -882,7 +933,7 @@ impl Inner {
         } else {
             p.tool.label()
         });
-        // The sliders edit the pen or eraser; while the lasso is out they don't apply.
+        // The sliders edit the selected drawing tool; while the lasso is out they don't apply.
         self.size.set_sensitive(!p.lasso && !p.transform);
         self.opacity.set_sensitive(!p.lasso && !p.transform);
         (self.color_redraw)();
@@ -892,153 +943,312 @@ impl Inner {
         }
     }
 
-    /// Rebuild the compact layer list from the canvas model. The model remains authoritative;
-    /// rows only emit layer operations and never keep their own copies of layer state.
+    /// Bring the layer list up to date with the canvas model. The model stays authoritative and
+    /// the rows never keep their own copy of layer state. Rows are *kept*, one per layer, and
+    /// updated in place: tearing the list down and rebuilding it on every change (which is what
+    /// this used to do) destroyed the very checkbox being clicked, so clicks were lost.
     fn refresh_layers(&self) {
-        while let Some(child) = self.layer_list.first_child() {
-            self.layer_list.remove(&child);
+        let mut infos = self.canvas.layers();
+        infos.reverse(); // frontmost layer first, as in common painting applications
+        let mut rows = self.layer_rows.borrow_mut();
+
+        // Layers that are gone lose their row.
+        rows.retain(|r| {
+            let alive = infos.iter().any(|i| i.id == r.id);
+            if !alive {
+                r.menu.popdown();
+                r.menu.unparent();
+                self.layer_list.remove(&r.row);
+            }
+            alive
+        });
+        {
+            let mut drag = self.layer_drag.borrow_mut();
+            if drag.as_ref().is_some_and(|d| rows.iter().all(|r| r.id != d.id)) {
+                *drag = None;
+            }
         }
-        let mut layers = self.canvas.layers();
-        layers.reverse(); // frontmost layer first, as in common painting applications
-        for info in layers {
-            let index = info.index;
-            let row = gtk::Box::new(gtk::Orientation::Horizontal, 5);
-            row.add_css_class("ink-layer-row");
-            if info.selected { row.add_css_class("selected"); }
-
-            let visible = gtk::CheckButton::new();
-            visible.set_active(info.visible);
-            visible.set_focusable(false);
-            visible.set_tooltip_text(Some(if info.visible { "Hide layer" } else { "Show layer" }));
-            {
-                let canvas = self.canvas.clone();
-                visible.connect_toggled(move |button| canvas.set_layer_visible(index, button.is_active()));
+        // New layers get one, already in place.
+        for (pos, info) in infos.iter().enumerate() {
+            if rows.iter().all(|r| r.id != info.id) {
+                let row = self.build_layer_row(info);
+                let y = pos as f64 * ROW_PITCH;
+                row.y.set(y);
+                row.target.set(y);
+                self.layer_list.put(&row.row, 0.0, y);
+                rows.push(row);
             }
-            let name = gtk::Button::new();
-            let name_label = gtk::Label::new(Some(&info.name));
-            name_label.set_xalign(0.0);
-            name_label.set_hexpand(true);
-            name.set_child(Some(&name_label));
-            name.add_css_class("layer-name");
-            name.set_hexpand(true);
-            name.set_halign(gtk::Align::Fill);
-            name.set_focusable(false);
-            name.set_focus_on_click(false);
-            name.set_sensitive(!info.background);
-            name.set_tooltip_text(Some(if info.background { "Canvas background" } else if info.selected { "Selected layer" } else { "Select layer" }));
-            {
-                let canvas = self.canvas.clone();
-                name.connect_clicked(move |_| canvas.select_layer(index));
-            }
-            row.append(&visible);
-            row.append(&name);
-            if !info.background {
-                let delete = gtk::Button::with_label("×");
-                delete.set_focusable(false);
-                delete.set_tooltip_text(Some("Delete layer"));
-                let canvas = self.canvas.clone();
-                delete.connect_clicked(move |_| canvas.delete_layer(index));
-                row.append(&delete);
-            }
-
-            // Drag a row onto another row to change its stack order. The background stays fixed.
-            if !info.background {
-                let source = gtk::DragSource::new();
-                source.set_actions(gdk::DragAction::MOVE);
-                source.connect_prepare(move |_, _, _| {
-                    let value = (index as u32).to_value();
-                    Some(gdk::ContentProvider::for_value(&value))
-                });
-                row.add_controller(source);
-
-                let target = gtk::DropTarget::new(u32::static_type(), gdk::DragAction::MOVE);
-                let canvas = self.canvas.clone();
-                let drop_row = row.clone();
-                target.connect_drop(move |_, value, _, y| {
-                    if let Ok(from) = value.get::<u32>() {
-                        let from = from as usize;
-                        if from == index { return true; }
-                        // The visible list is top-to-bottom, the model is bottom-to-top.
-                        // Dropping on the upper or lower half means insert above or below.
-                        let target_after_remove = if from < index { index - 1 } else { index };
-                        let above = y < drop_row.height() as f64 * 0.5;
-                        let destination = if above { target_after_remove + 1 } else { target_after_remove };
-                        canvas.move_layer(from, destination);
-                        true
-                    } else {
-                        false
-                    }
-                });
-                row.add_controller(target);
-            }
-
-            // Right-click operations stay attached to the row, including the immutable background.
-            let menu = gtk::Popover::new();
-            menu.set_parent(&row);
-            menu.set_position(gtk::PositionType::Left);
-            menu.set_has_arrow(false);
-            menu.add_css_class("ink-brush");
-            let menu_body = gtk::Box::new(gtk::Orientation::Vertical, 6);
-            menu_body.add_css_class("ink-layer-menu");
-            let alpha = gtk::Button::with_label("Use alpha as selection");
-            alpha.set_sensitive(!info.background);
-            alpha.set_focusable(false);
-            {
-                let canvas = self.canvas.clone();
-                let menu = menu.clone();
-                alpha.connect_clicked(move |_| {
-                    menu.popdown();
-                    canvas.layer_alpha_to_selection(index);
-                });
-            }
-            let invert = gtk::Button::with_label("Invert layer colours");
-            invert.set_sensitive(!info.background);
-            invert.set_focusable(false);
-            {
-                let canvas = self.canvas.clone();
-                let menu = menu.clone();
-                invert.connect_clicked(move |_| {
-                    menu.popdown();
-                    canvas.invert_layer(index);
-                });
-            }
-            let rename_entry = gtk::Entry::new();
-            rename_entry.set_placeholder_text(Some("Layer name"));
-            rename_entry.set_text(&info.name);
-            rename_entry.set_sensitive(!info.background);
-            let rename = gtk::Button::with_label("Rename");
-            rename.set_sensitive(!info.background);
-            rename.set_focusable(false);
-            {
-                let canvas = self.canvas.clone();
-                let menu = menu.clone();
-                let entry = rename_entry.clone();
-                rename.connect_clicked(move |_| {
-                    let text = entry.text().to_string();
-                    menu.popdown();
-                    canvas.rename_layer(index, &text);
-                });
-            }
-            menu_body.append(&alpha);
-            menu_body.append(&invert);
-            menu_body.append(&rename_entry);
-            menu_body.append(&rename);
-            menu.set_child(Some(&menu_body));
-            let right = gtk::GestureClick::new();
-            right.set_button(gdk::BUTTON_SECONDARY);
-            right.set_propagation_phase(gtk::PropagationPhase::Capture);
-            {
-                let menu = menu.clone();
-                right.connect_pressed(move |gesture, _, x, y| {
-                    gesture.set_state(gtk::EventSequenceState::Claimed);
-                    let point = gdk::Rectangle::new(x.round() as i32, y.round() as i32, 1, 1);
-                    menu.set_pointing_to(Some(&point));
-                    menu.popup();
-                });
-            }
-            row.add_controller(right);
-            self.layer_list.append(&row);
         }
+        // Everything else is updated where it stands.
+        for (pos, info) in infos.iter().enumerate() {
+            let Some(r) = rows.iter().find(|r| r.id == info.id) else { continue };
+            r.index.set(info.index);
+            r.target.set(pos as f64 * ROW_PITCH);
+            if r.check.is_active() != info.visible {
+                r.check.set_active(info.visible);
+            }
+            r.check.set_tooltip_text(Some(if info.visible { "Hide layer" } else { "Show layer" }));
+            if *r.name.borrow() != info.name {
+                r.label.set_text(&info.name);
+                r.rename_entry.set_text(&info.name);
+                *r.name.borrow_mut() = info.name.clone();
+            }
+            if info.selected {
+                r.row.add_css_class("selected");
+            } else {
+                r.row.remove_css_class("selected");
+            }
+            r.name_button.set_tooltip_text(Some(if info.selected { "Selected layer" } else { "Select layer" }));
+        }
+        let height = (infos.len() as f64 * ROW_PITCH - ROW_GAP).max(0.0);
+        self.layer_list.set_size_request(ROW_W, height as i32);
+        self.layer_hint.set_visible(infos.is_empty());
+        drop(rows);
+        glide_layers(&self.layer_list, &self.layer_rows, &self.layer_drag, &self.layer_ticking);
+    }
+
+    /// The row of one layer: a visibility box, its name (click to select) and a delete button,
+    /// with the right-click menu attached. The callbacks look the layer's index up when they
+    /// run, so the row stays valid when layers are reordered.
+    fn build_layer_row(&self, info: &LayerInfo) -> LayerRow {
+        let index = Rc::new(Cell::new(info.index));
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+        row.add_css_class("ink-layer-row");
+        row.set_size_request(ROW_W, ROW_H as i32);
+
+        let check = gtk::CheckButton::new();
+        check.set_active(info.visible);
+        check.set_focusable(false);
+        check.set_valign(gtk::Align::Center);
+        {
+            let canvas = self.canvas.clone();
+            let index = index.clone();
+            check.connect_toggled(move |button| canvas.set_layer_visible(index.get(), button.is_active()));
+        }
+
+        let name_button = gtk::Button::new();
+        let label = gtk::Label::new(Some(&info.name));
+        label.set_xalign(0.0);
+        label.set_hexpand(true);
+        label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        name_button.set_child(Some(&label));
+        name_button.add_css_class("layer-name");
+        name_button.set_hexpand(true);
+        name_button.set_halign(gtk::Align::Fill);
+        name_button.set_focusable(false);
+        name_button.set_focus_on_click(false);
+        {
+            let canvas = self.canvas.clone();
+            let index = index.clone();
+            name_button.connect_clicked(move |_| canvas.select_layer(index.get()));
+        }
+
+        let delete = gtk::Button::with_label("×");
+        delete.set_focusable(false);
+        delete.set_focus_on_click(false);
+        delete.add_css_class("layer-delete");
+        delete.set_size_request(30, 30);
+        delete.set_tooltip_text(Some("Delete layer"));
+        {
+            let canvas = self.canvas.clone();
+            let index = index.clone();
+            delete.connect_clicked(move |_| canvas.delete_layer(index.get()));
+        }
+        row.append(&check);
+        row.append(&name_button);
+        row.append(&delete);
+
+        // Right-click operations stay attached to the row.
+        let menu = gtk::Popover::new();
+        menu.set_parent(&row);
+        menu.set_position(gtk::PositionType::Left);
+        menu.set_has_arrow(false);
+        menu.add_css_class("ink-brush");
+        let menu_body = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        menu_body.add_css_class("ink-layer-menu");
+        let alpha = gtk::Button::with_label("Use alpha as selection");
+        alpha.set_focusable(false);
+        {
+            let (canvas, menu, index) = (self.canvas.clone(), menu.clone(), index.clone());
+            alpha.connect_clicked(move |_| {
+                menu.popdown();
+                canvas.layer_alpha_to_selection(index.get());
+            });
+        }
+        let invert = gtk::Button::with_label("Invert layer colours");
+        invert.set_focusable(false);
+        {
+            let (canvas, menu, index) = (self.canvas.clone(), menu.clone(), index.clone());
+            invert.connect_clicked(move |_| {
+                menu.popdown();
+                canvas.invert_layer(index.get());
+            });
+        }
+        let rename_entry = gtk::Entry::new();
+        rename_entry.set_placeholder_text(Some("Layer name"));
+        rename_entry.set_text(&info.name);
+        let rename = gtk::Button::with_label("Rename");
+        rename.set_focusable(false);
+        {
+            let (canvas, menu, index, entry) = (self.canvas.clone(), menu.clone(), index.clone(), rename_entry.clone());
+            rename.connect_clicked(move |_| {
+                let text = entry.text().to_string();
+                menu.popdown();
+                canvas.rename_layer(index.get(), &text);
+            });
+        }
+        menu_body.append(&alpha);
+        menu_body.append(&invert);
+        menu_body.append(&rename_entry);
+        menu_body.append(&rename);
+        menu.set_child(Some(&menu_body));
+        let right = gtk::GestureClick::new();
+        right.set_button(gdk::BUTTON_SECONDARY);
+        right.set_propagation_phase(gtk::PropagationPhase::Capture);
+        {
+            let menu = menu.clone();
+            right.connect_pressed(move |gesture, _, x, y| {
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                let point = gdk::Rectangle::new(x.round() as i32, y.round() as i32, 1, 1);
+                menu.set_pointing_to(Some(&point));
+                menu.popup();
+            });
+        }
+        row.add_controller(right);
+
+        LayerRow {
+            id: info.id,
+            row,
+            check,
+            delete,
+            label,
+            name_button,
+            rename_entry,
+            menu,
+            index,
+            y: Cell::new(0.0),
+            target: Cell::new(0.0),
+            name: RefCell::new(info.name.clone()),
+        }
+    }
+
+    /// Dragging layers: a row follows the pointer exactly and the others glide out of its way,
+    /// reordering the stack live as it passes them (not a file-style drag and drop that only
+    /// acts on release). One gesture on the whole list, in the capture phase, so the row under
+    /// the pointer keeps its own controls: only once the pointer has moved a few pixels does
+    /// the drag claim the touch and cancel the click.
+    fn connect_layer_drag(self: &Rc<Self>) {
+        let drag = gtk::GestureDrag::new();
+        drag.set_button(gdk::BUTTON_PRIMARY);
+        drag.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = Rc::downgrade(self);
+        drag.connect_drag_begin(move |_, x, y| {
+            if let Some(me) = weak.upgrade() {
+                me.layer_drag_begin(x, y);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        drag.connect_drag_update(move |gesture, _, dy| {
+            if let Some(me) = weak.upgrade() {
+                me.layer_drag_update(gesture, dy);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        drag.connect_drag_end(move |_, _, _| {
+            if let Some(me) = weak.upgrade() {
+                me.layer_drag_end();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        drag.connect_cancel(move |_, _| {
+            if let Some(me) = weak.upgrade() {
+                me.layer_drag_end();
+            }
+        });
+        self.layer_list.add_controller(drag);
+    }
+
+    /// The pointer went down on the list: remember which row, and select it right away (on
+    /// press, not on release, so choosing a layer feels instant).
+    fn layer_drag_begin(&self, x: f64, y: f64) {
+        let hit = {
+            let rows = self.layer_rows.borrow();
+            rows.iter()
+                .find(|r| y >= r.y.get() && y < r.y.get() + ROW_H)
+                .map(|r| (r.id, r.y.get(), r.index.get(), r.check.clone(), r.delete.clone()))
+        };
+        let Some((id, row_y, index, check, delete)) = hit else {
+            *self.layer_drag.borrow_mut() = None;
+            return;
+        };
+        // The checkbox and the delete button do their own thing and never start a drag.
+        let on_control = self.layer_list.pick(x, y, gtk::PickFlags::DEFAULT).is_some_and(|w| {
+            let (c, d) = (check.upcast_ref::<gtk::Widget>(), delete.upcast_ref::<gtk::Widget>());
+            w == *c || w.is_ancestor(c) || w == *d || w.is_ancestor(d)
+        });
+        if on_control {
+            *self.layer_drag.borrow_mut() = None;
+            return;
+        }
+        *self.layer_drag.borrow_mut() = Some(LayerDrag { id, grab: y - row_y, start: y, moving: false });
+        self.canvas.select_layer(index);
+    }
+
+    fn layer_drag_update(&self, gesture: &gtk::GestureDrag, dy: f64) {
+        let (id, grab, start, moving) = match self.layer_drag.borrow().as_ref() {
+            Some(d) => (d.id, d.grab, d.start, d.moving),
+            None => return,
+        };
+        if !moving {
+            if dy.abs() < DRAG_SLOP {
+                return; // still a click
+            }
+            gesture.set_state(gtk::EventSequenceState::Claimed); // the buttons under it get no click
+            if let Some(d) = self.layer_drag.borrow_mut().as_mut() {
+                d.moving = true;
+            }
+            {
+                // Lift the row above the others: it is drawn last.
+                let rows = self.layer_rows.borrow();
+                if let Some(r) = rows.iter().find(|r| r.id == id) {
+                    r.row.add_css_class("dragging");
+                    self.layer_list.remove(&r.row);
+                    self.layer_list.put(&r.row, 0.0, r.y.get());
+                }
+            }
+            glide_layers(&self.layer_list, &self.layer_rows, &self.layer_drag, &self.layer_ticking);
+        }
+        let (index, count) = {
+            let rows = self.layer_rows.borrow();
+            let Some(r) = rows.iter().find(|r| r.id == id) else { return };
+            let top = (rows.len().saturating_sub(1)) as f64 * ROW_PITCH;
+            let y = (start + dy - grab).clamp(0.0, top);
+            r.y.set(y);
+            self.layer_list.move_(&r.row, 0.0, y);
+            (r.index.get(), rows.len())
+        };
+        // Which place is the row over now? (The list is front-to-back, the model back-to-front.)
+        let y = {
+            let rows = self.layer_rows.borrow();
+            rows.iter().find(|r| r.id == id).map_or(0.0, |r| r.y.get())
+        };
+        let slot = (((y + ROW_H * 0.5) / ROW_PITCH).floor().max(0.0) as usize).min(count - 1);
+        let wanted = count - 1 - slot;
+        if wanted != index {
+            self.canvas.move_layer(index, wanted); // the model changes; `refresh_layers` re-targets the rest
+        }
+    }
+
+    fn layer_drag_end(&self) {
+        let Some(d) = self.layer_drag.borrow_mut().take() else { return };
+        if !d.moving {
+            return;
+        }
+        if let Some(r) = self.layer_rows.borrow().iter().find(|r| r.id == d.id) {
+            r.row.remove_css_class("dragging");
+        }
+        // Let go: the row glides from where the pointer left it into its place.
+        glide_layers(&self.layer_list, &self.layer_rows, &self.layer_drag, &self.layer_ticking);
     }
 
     // ---- coming and going ----
@@ -1385,6 +1595,90 @@ impl Inner {
         self.panel.set_opacity(a.clamp(0.0, 1.0).sqrt());
         self.overlay.queue_allocate();
     }
+}
+
+/// Layer rows are placed by hand: this is their size and spacing.
+const ROW_H: f64 = 36.0;
+const ROW_GAP: f64 = 5.0;
+const ROW_PITCH: f64 = ROW_H + ROW_GAP;
+const ROW_W: i32 = 232;
+/// How far (px) the pointer must move before a press on a row becomes a drag.
+const DRAG_SLOP: f64 = 5.0;
+
+/// One layer's row in the list.
+struct LayerRow {
+    id: u64,
+    row: gtk::Box,
+    check: gtk::CheckButton,
+    delete: gtk::Button,
+    label: gtk::Label,
+    name_button: gtk::Button,
+    rename_entry: gtk::Entry,
+    menu: gtk::Popover,
+    /// The layer's index in the canvas' bottom-to-top order, kept current by `refresh_layers`.
+    index: Rc<Cell<usize>>,
+    /// Where the row is drawn (top edge, px) and where it is gliding to.
+    y: Cell<f64>,
+    target: Cell<f64>,
+    /// The name the row shows.
+    name: RefCell<String>,
+}
+
+/// A row held by the pointer.
+struct LayerDrag {
+    id: u64,
+    /// Pointer y minus the row's top edge when it was picked up.
+    grab: f64,
+    /// Pointer y when the button went down.
+    start: f64,
+    /// Has the pointer moved far enough for this to be a drag rather than a click?
+    moving: bool,
+}
+
+/// Ease every row (except the one in the pointer's hand) towards its place. Runs on the frame
+/// clock and stops by itself when everything has arrived.
+fn glide_layers(
+    list: &gtk::Fixed,
+    rows: &Rc<RefCell<Vec<LayerRow>>>,
+    drag: &Rc<RefCell<Option<LayerDrag>>>,
+    ticking: &Rc<Cell<bool>>,
+) {
+    if ticking.replace(true) {
+        return;
+    }
+    let (rows, drag, ticking) = (rows.clone(), drag.clone(), ticking.clone());
+    let last = Cell::new(0i64);
+    list.add_tick_callback(move |list, clock| {
+        let now = clock.frame_time();
+        let dt = if last.get() == 0 { 1.0 / 60.0 } else { ((now - last.get()) as f64 / 1e6).clamp(0.0, 0.1) };
+        last.set(now);
+        let held = drag.borrow().as_ref().filter(|d| d.moving).map(|d| d.id);
+        let k = 1.0 - (-dt * 26.0).exp(); // frame-rate independent easing
+        let mut settled = true;
+        for r in rows.borrow().iter() {
+            if Some(r.id) == held {
+                continue;
+            }
+            let (y, target) = (r.y.get(), r.target.get());
+            if (target - y).abs() < 0.5 {
+                if y != target {
+                    r.y.set(target);
+                    list.move_(&r.row, 0.0, target);
+                }
+                continue;
+            }
+            let next = y + (target - y) * k;
+            r.y.set(next);
+            list.move_(&r.row, 0.0, next);
+            settled = false;
+        }
+        if settled && held.is_none() {
+            ticking.set(false);
+            glib::ControlFlow::Break
+        } else {
+            glib::ControlFlow::Continue
+        }
+    });
 }
 
 /// Move a slider only if it is really somewhere else (a slider being dragged is left alone).
