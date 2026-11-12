@@ -775,7 +775,7 @@ impl Picker {
         let pick = gtk::Button::with_label("Pick from canvas");
         pick.set_hexpand(true);
         pick.set_focusable(false);
-        pick.set_tooltip_text(Some("Click to arm a one-shot pick, or hold I for 0.6s and release over a canvas pixel"));
+        pick.set_tooltip_text(Some("Click to arm a one-shot pick, or hold right-click for 0.6s and release over the canvas to sample"));
         let last_btn = gtk::Button::with_label("Last color");
         last_btn.set_focusable(false);
         last_btn.set_tooltip_text(Some("Restore the previous colour; clicking again swaps the two colours"));

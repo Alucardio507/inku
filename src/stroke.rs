@@ -24,13 +24,20 @@ pub struct Stroke {
 }
 
 impl Stroke {
-    /// `style` is fixed for the whole stroke (the tool's style at its current brush size).
+    /// `style` is the tool's style when the stroke begins; the dock/scroll wheel may update it
+    /// while the pointer is down.
     pub fn new(style: Style) -> Self {
         Self { style, last: None, dabs: None, round: None, spans: Vec::new() }
     }
 
     pub fn style(&self) -> Style {
         self.style
+    }
+
+    /// Update the active stroke's style. Brush-size changes are applied on the next sample;
+    /// the existing last dab/square is retained so the transition is swept continuously.
+    pub fn set_style(&mut self, style: Style) {
+        self.style = style;
     }
 
     /// Add one sample (canvas-space position, raw pressure 0..1).
@@ -234,6 +241,20 @@ mod tests {
         assert_eq!(d.pixel_at(90, 100), ink, "the middle of an edge is in");
         assert_eq!(d.pixel_at(90, 90), 0, "the corner is not");
         assert_eq!(d.pixel_at(109, 109), 0);
+    }
+
+    #[test]
+    fn changing_brush_size_during_a_stroke_updates_the_next_segment() {
+        let (mut d, mut s) = stroke_of(BrushOpts::default());
+        s.add(&mut d, 40.0, 40.0, 1.0);
+        let widened = s.style().scaled(2.0);
+        s.set_style(widened);
+        s.add(&mut d, 80.0, 40.0, 1.0);
+
+        let ink = s.style().pixel;
+        // The second sample uses a 40px brush rather than the original 20px brush.
+        assert_eq!(d.pixel_at(80, 25), ink);
+        assert_eq!(d.pixel_at(80, 15), 0);
     }
 
     #[test]

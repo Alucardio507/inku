@@ -20,13 +20,14 @@
 //!                   both with any tool. Drawing, erasing and fill only change the selection.
 //! Copy / paste ..... Ctrl+C copies the selection (or everything drawn), Ctrl+X cuts it, Ctrl+V pastes it
 //!                   as a transform in the middle of the view: copy, paste, move = duplicate.
-//! Colour picker ... hold I for 0.6s, then release over the canvas to sample; Esc cancels.
+//! Colour picker ... hold right-click for 0.6s, then release over the canvas to sample;
+//!                   a short right-click opens the colour wheel; Esc cancels.
 //! Transform ....... Ctrl+T  moves / scales the selection, or the whole drawing if nothing is selected.
 //!                   Drag inside to move, drag a handle to scale (uniform; hold Shift for free,
 //!                   non-uniform scaling; dragging past the opposite side mirrors). Nearest
 //!                   neighbour. Each let-go of the pen / mouse is a step: Ctrl+Z / Ctrl+Y walk them.
 //!                   Enter applies (one undo step), Esc cancels. Pan and zoom work meanwhile.
-//! Brush size ...... Ctrl + scroll wheel, or [ and ] (hold to keep going); 1px up to the whole canvas
+//! Brush size ...... Ctrl + scroll wheel (also during a stroke), or [ and ]; 1px up to the whole canvas
 //! Fill ............ F  (flood-fill the area under the cursor with the active brush)
 //! Fullscreen ...... F11  (toggle)
 //! Window .......... no visible title bar: the strip along the top edge still drags the window
@@ -38,7 +39,8 @@
 //! Colour .......... right click = colour wheel at the cursor (or the round button on the dock);
 //!                   its HSV / OKLCH button switches the wheel's colour model, and the field under
 //!                   it takes a pasted hex (#RRGGBB) or OKLCH (oklch(0.7 0.15 150)) colour
-//!                   Hold I for 0.6s, then release over a canvas pixel to sample; Esc cancels.
+//!                   Hold right-click for 0.6s, then release over a canvas pixel to sample;
+//!                   a short right-click opens the wheel. Moving off the canvas cancels the hold.
 
 mod brushmenu;
 mod calc;
@@ -597,11 +599,9 @@ fn build_ui(gtk_app: &gtk::Application) {
     let e_held = Rc::new(Cell::new(false)); // ...and for the pen/eraser switch
     let g_held = Rc::new(Cell::new(false)); // ...and for the selection tool
     let f11_held = Rc::new(Cell::new(false)); // ...and for fullscreen (one press = one toggle)
-    let i_held = Rc::new(Cell::new(false)); // ...and for the hold-to-pick shortcut
-    let i_armed = Rc::new(Cell::new(false)); // becomes true only after the deliberate hold delay
     {
-        let (app, m_held, f_held, e_held, g_held, f11_held, i_held, i_armed) =
-            (app.clone(), m_held.clone(), f_held.clone(), e_held.clone(), g_held.clone(), f11_held.clone(), i_held.clone(), i_armed.clone());
+        let (app, m_held, f_held, e_held, g_held, f11_held) =
+            (app.clone(), m_held.clone(), f_held.clone(), e_held.clone(), g_held.clone(), f11_held.clone());
         keys.connect_key_pressed(move |_, key, _, mods| {
             let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
             let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
@@ -690,19 +690,6 @@ fn build_ui(gtk_app: &gtk::Application) {
                         app.canvas.toggle_lasso();
                     }
                 }
-                gdk::Key::i => {
-                    if !i_held.replace(true) {
-                        // A brief hold is intentional: a tap must never switch tools or risk
-                        // sampling a different colour by accident. Releasing I ends the mode.
-                        let (canvas, held, armed) = (app.canvas.clone(), i_held.clone(), i_armed.clone());
-                        glib::timeout_add_local_once(std::time::Duration::from_millis(600), move || {
-                            if held.get() && !canvas.tool_panel().picking {
-                                armed.set(true);
-                                canvas.start_picking();
-                            }
-                        });
-                    }
-                }
                 gdk::Key::b => app.canvas.select_pen(), // idempotent: key repeat is harmless
                 gdk::Key::F11 => {
                     if !f11_held.replace(true) {
@@ -715,8 +702,8 @@ fn build_ui(gtk_app: &gtk::Application) {
         });
     }
     {
-        let (app, m_held, f_held, e_held, g_held, f11_held, i_held, i_armed) =
-            (app.clone(), m_held.clone(), f_held.clone(), e_held.clone(), g_held.clone(), f11_held.clone(), i_held.clone(), i_armed.clone());
+        let (app, m_held, f_held, e_held, g_held, f11_held) =
+            (app.clone(), m_held.clone(), f_held.clone(), e_held.clone(), g_held.clone(), f11_held.clone());
         keys.connect_key_released(move |_, key, _, _| match key.to_lower() {
             gdk::Key::space => app.canvas.set_space(false),
             gdk::Key::Shift_L | gdk::Key::Shift_R => app.canvas.set_shift(false),
@@ -725,31 +712,23 @@ fn build_ui(gtk_app: &gtk::Application) {
             gdk::Key::e => e_held.set(false),
             gdk::Key::g => g_held.set(false),
             gdk::Key::F11 => f11_held.set(false),
-            gdk::Key::i => {
-                i_held.set(false);
-                if i_armed.replace(false) {
-                    app.canvas.pick_on_release();
-                }
-            },
             _ => {}
         });
     }
     window.add_controller(keys);
     {
         // A key released while another window had the focus never reaches us: without this,
-        // Space would stay "held" (and E, G, I... would stay deaf to key repeat) until pressed again.
-        let (app, m_held, f_held, e_held, g_held, f11_held, i_held, i_armed) =
-            (app.clone(), m_held.clone(), f_held.clone(), e_held.clone(), g_held.clone(), f11_held.clone(), i_held.clone(), i_armed.clone());
+        // Space would stay "held" (and E, G... would stay deaf to key repeat) until pressed again.
+        let (app, m_held, f_held, e_held, g_held, f11_held) =
+            (app.clone(), m_held.clone(), f_held.clone(), e_held.clone(), g_held.clone(), f11_held.clone());
         window.connect_is_active_notify(move |w| {
             if !w.is_active() {
                 app.canvas.set_space(false);
                 app.canvas.set_shift(false);
-                for held in [&m_held, &f_held, &e_held, &g_held, &f11_held, &i_held] {
+                for held in [&m_held, &f_held, &e_held, &g_held, &f11_held] {
                     held.set(false);
                 }
-                if i_armed.replace(false) {
-                    app.canvas.cancel_picking();
-                }
+                app.canvas.cancel_picking();
             }
         });
     }

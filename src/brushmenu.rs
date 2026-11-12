@@ -191,6 +191,7 @@ fn slider_row(title: &str, low: &str, high: &str) -> (gtk::Box, gtk::Scale, gtk:
     let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 100.0, 1.0);
     scale.set_draw_value(false);
     scale.set_round_digits(0);
+    scale.add_css_class("ink-brush-slider");
     scale.set_focusable(false);
     scale.add_mark(0.0, gtk::PositionType::Bottom, Some(low));
     scale.add_mark(100.0, gtk::PositionType::Bottom, Some(high));

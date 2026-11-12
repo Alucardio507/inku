@@ -134,8 +134,14 @@ pub(crate) struct State {
     settings: [Settings; 2],
     /// The pen's colour (the eraser has none).
     color: (u8, u8, u8),
-    /// The one-shot colour picker is armed, or the I key is held past its delay.
+    /// The one-shot colour picker is armed, or the right mouse button is held past its delay.
     picking: bool,
+    /// A right-button press which may become either a short-click colour wheel or a held picker.
+    right_down: bool,
+    /// True only when the temporary picker was armed by a right-button hold (not the wheel button).
+    right_picking: bool,
+    /// Invalidates delayed right-hold callbacks after release/cancel/new press.
+    right_generation: u64,
     /// How the canvas is scaled on screen. Smooth by default. A future setting.
     filter: FilterMode,
     /// The selection (lasso) tool is active instead of pen/eraser.
@@ -258,6 +264,9 @@ impl State {
             settings: [Settings::default(); 2],
             color: DEFAULT_COLOR,
             picking: false,
+            right_down: false,
+            right_picking: false,
+            right_generation: 0,
             filter: FilterMode::Smooth,
             selecting: false,
             lasso: Vec::new(),
@@ -309,6 +318,7 @@ impl State {
         let Some(rgb) = self.color_at(x, y) else { return false };
         self.color = rgb;
         self.picking = false;
+        self.right_picking = false;
         self.tool = Tool::Pen;
         self.selecting = false;
         true
@@ -378,6 +388,11 @@ impl State {
     /// The tool the next touch would use: the pen's eraser end if it hovers, else the selected tool.
     fn hover_tool(&self) -> Tool {
         if self.hover_eraser { Tool::Eraser } else { self.tool }
+    }
+
+    /// Tool whose settings the dock currently edits: the one drawing now, otherwise the selected one.
+    fn panel_tool(&self) -> Tool {
+        if self.mode == Mode::Draw { self.cursor_tool() } else { self.tool }
     }
 
     /// Zoom and centre so the whole canvas is visible: exact fit for big drawings, the largest
@@ -1643,6 +1658,8 @@ mod imp {
             let mut cursor_changed = false;
             let tool_changed;
             let mut color_request = None;
+            let mut right_hold_generation = None;
+            let mut finish_right_pick = false;
             {
                 let mut st = self.state.borrow_mut();
                 st.hover_eraser = eraser;
@@ -1683,6 +1700,18 @@ mod imp {
                         if st.mode == Mode::Idle {
                             st.inside = false;
                         }
+                        // A right-hold is a canvas gesture. Leaving the canvas cancels it so a
+                        // delayed timer cannot arm the picker after the button is released over
+                        // the dock or another widget. A picker armed from the wheel is unaffected.
+                        if st.right_down {
+                            st.right_down = false;
+                            st.right_generation = st.right_generation.wrapping_add(1);
+                            if st.right_picking {
+                                st.right_picking = false;
+                                st.picking = false;
+                                cursor_changed = true;
+                            }
+                        }
                         if ty == E::ProximityOut {
                             st.hover_eraser = false;
                         }
@@ -1717,11 +1746,12 @@ mod imp {
                         if let (Some((_, _, wx, wy)), Some(b)) = (pos, ev.downcast_ref::<gdk::ButtonEvent>()) {
                             st.press(b.button(), wx, wy, pressure_now(), eraser);
                             cursor_changed = true;
-                            // Right click: ask for the colour wheel at the pointer. Only a stroke or a
-                            // lasso in progress says no: a held Space (whose release can get lost,
-                            // e.g. on alt-tab) or a stale pan must never lock the wheel out.
-                            if b.button() == 3 && !matches!(st.mode, Mode::Draw | Mode::Lasso | Mode::Xform) && st.transform.is_none() {
-                                color_request = Some((wx, wy));
+                            // A short right-click opens the colour wheel on release. Holding it
+                            // for the safety delay arms the temporary eyedropper instead.
+                            if b.button() == 3 && st.mode == Mode::Idle && st.transform.is_none() {
+                                st.right_down = true;
+                                st.right_generation = st.right_generation.wrapping_add(1);
+                                right_hold_generation = Some(st.right_generation);
                             }
                         }
                     }
@@ -1729,6 +1759,15 @@ mod imp {
                         if let Some(b) = ev.downcast_ref::<gdk::ButtonEvent>() {
                             if let Some((_, _, wx, wy)) = pos {
                                 st.pointer = (wx, wy); // the cursor stays where the pen was lifted
+                            }
+                            if b.button() == 3 && st.right_down {
+                                st.right_down = false;
+                                st.right_generation = st.right_generation.wrapping_add(1);
+                                if st.picking {
+                                    finish_right_pick = true;
+                                } else if st.inside && st.mode == Mode::Idle && st.transform.is_none() {
+                                    color_request = Some(st.pointer);
+                                }
                             }
                             committed = st.release(b.button());
                             cursor_changed = true;
@@ -1746,6 +1785,17 @@ mod imp {
                 tool_changed = before != (st.color, st.picking, st.tool, st.selecting);
             }
             let obj = self.obj();
+            if let Some(generation) = right_hold_generation {
+                let weak = obj.downgrade();
+                glib::timeout_add_local_once(std::time::Duration::from_millis(600), move || {
+                    if let Some(canvas) = weak.upgrade() {
+                        canvas.arm_right_picker(generation);
+                    }
+                });
+            }
+            if finish_right_pick {
+                obj.pick_on_release();
+            }
             if cursor_changed {
                 obj.refresh_cursor();
             }
@@ -1850,7 +1900,7 @@ impl InkCanvas {
     /// Everything the dock displays, in one snapshot.
     pub fn tool_panel(&self) -> ToolPanel {
         let st = self.imp().state.borrow();
-        let tool = st.tool;
+        let tool = st.panel_tool();
         let base = tool.style().default_width;
         let (lo, hi) = st.scale_range(tool);
         ToolPanel {
@@ -1901,6 +1951,25 @@ impl InkCanvas {
         self.notify_tool_changed();
     }
 
+    /// Activate the temporary picker only if this is still the same right-button hold.
+    fn arm_right_picker(&self, generation: u64) {
+        let activated = {
+            let mut st = self.imp().state.borrow_mut();
+            if st.right_down && st.right_generation == generation && st.mode == Mode::Idle && st.transform.is_none() && !st.picking {
+                st.picking = true;
+                st.right_picking = true;
+                true
+            } else {
+                false
+            }
+        };
+        if activated {
+            self.refresh_cursor();
+            self.queue_draw();
+            self.notify_tool_changed();
+        }
+    }
+
     /// Finish a hold-to-pick gesture: take the colour currently under the pointer, then return
     /// to the previous tool. If the pointer is outside the canvas, simply cancel the picker.
     pub fn pick_on_release(&self) {
@@ -1912,6 +1981,7 @@ impl InkCanvas {
             let (px, py) = st.pointer;
             let picked = if inside { st.pick_at(px, py) } else { false };
             if !picked { st.picking = false; }
+            st.right_picking = false;
             (true, picked)
         };
         if was_picking {
@@ -1923,7 +1993,7 @@ impl InkCanvas {
     }
 
     /// The wheel's button arms a one-shot colour picker. While armed, clicking the canvas takes
-    /// the colour under it; the keyboard shortcut is the temporary hold-to-pick gesture.
+    /// the colour under it; on the canvas, holding right-click also temporarily arms the picker.
     pub fn toggle_picking(&self) {
         {
             let mut st = self.imp().state.borrow_mut();
@@ -1931,6 +2001,7 @@ impl InkCanvas {
                 return;
             }
             st.picking = !st.picking;
+            st.right_picking = false;
         }
         self.refresh_cursor();
         self.queue_draw();
@@ -1944,25 +2015,30 @@ impl InkCanvas {
         }
     }
 
-    /// Dock: set the brush size (pixels) of the selected pen/eraser.
+    /// Dock: set the brush size (pixels) of the active pen/eraser.
     pub fn set_brush_size(&self, px: f64) {
         {
             let mut st = self.imp().state.borrow_mut();
-            let tool = st.tool;
+            let tool = st.panel_tool();
             let base = tool.style().default_width;
             st.set_scale(tool, px / base);
+            if st.mode == Mode::Draw {
+                let style = st.style(tool);
+                if let Some(stroke) = st.stroke.as_mut() {
+                    stroke.set_style(style);
+                }
+            }
         }
-        self.queue_draw(); // the cursor shows the new size
+        self.queue_draw(); // the cursor and active stroke show the new size
         self.notify_tool_changed();
     }
 
-    /// Dock: set the opacity (0..=1) of the selected pen/eraser. Applies to the next stroke.
+    /// Dock: set the opacity (0..=1) of the active pen/eraser. Applies to the next stroke.
     pub fn set_opacity(&self, opacity: f64) {
-        {
-            let mut st = self.imp().state.borrow_mut();
-            let tool = st.tool;
-            st.settings[tool.index()].opacity = opacity.clamp(MIN_OPACITY, 1.0);
-        }
+        let mut st = self.imp().state.borrow_mut();
+        let tool = st.panel_tool();
+        st.settings[tool.index()].opacity = opacity.clamp(MIN_OPACITY, 1.0);
+        drop(st);
         self.notify_tool_changed();
     }
 
@@ -2067,19 +2143,26 @@ impl InkCanvas {
         self.queue_draw();
     }
 
-    /// Ctrl+wheel: scale the brush of the tool that is active (the eraser end while it hovers).
-    /// Scrolling up = bigger. Not while a stroke is in progress (its size is fixed).
+    /// Ctrl+wheel: scale the active brush, including while drawing. The in-progress stroke
+    /// receives the updated style; Stroke sweeps from its previous dab to the new size so there
+    /// is no gap or discontinuity at the point where the wheel was used.
     fn resize_brush(&self, notches: f64) {
         {
             let mut st = self.imp().state.borrow_mut();
-            if st.mode == Mode::Draw {
+            if st.transform.is_some() || !matches!(st.mode, Mode::Idle | Mode::Draw) {
                 return;
             }
-            let tool = st.hover_tool();
+            let tool = if st.mode == Mode::Draw { st.cursor_tool() } else { st.hover_tool() };
             let k = st.settings[tool.index()].scale * (-notches * BRUSH_SPEED).exp();
             st.set_scale(tool, k);
+            if st.mode == Mode::Draw {
+                let style = st.style(tool);
+                if let Some(stroke) = st.stroke.as_mut() {
+                    stroke.set_style(style);
+                }
+            }
         }
-        self.queue_draw(); // the cursor shows the new size
+        self.queue_draw(); // the cursor and active stroke show the new size
         self.notify_tool_changed();
     }
 
@@ -2250,7 +2333,7 @@ impl InkCanvas {
     /// range its own defaults have (as fractions of its biggest size).
     pub fn brush_editor_state(&self) -> BrushEditorState {
         let st = self.imp().state.borrow();
-        let tool = st.tool;
+        let tool = st.panel_tool();
         let style = tool.style();
         BrushEditorState {
             tool,
@@ -2334,12 +2417,17 @@ impl InkCanvas {
         self.after_transform(false);
     }
 
-    /// Esc while the colour picker is armed: disarm it; the tool that was in use is back.
-    /// False if the picker was not armed (the key is not ours).
+    /// Esc (or window deactivation) cancels an armed picker and any right-button hold still
+    /// waiting for its safety delay. The tool that was in use is left unchanged.
     pub fn cancel_picking(&self) -> bool {
         let cancelled = {
             let mut st = self.imp().state.borrow_mut();
-            if !st.picking { false } else { st.picking = false; true }
+            let changed = st.picking || st.right_down;
+            st.picking = false;
+            st.right_down = false;
+            st.right_picking = false;
+            st.right_generation = st.right_generation.wrapping_add(1);
+            changed
         };
         if cancelled {
             self.refresh_cursor();

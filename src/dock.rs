@@ -7,14 +7,13 @@
 //!   * One way data flows. The canvas owns every setting. The sliders and buttons only call
 //!     `InkCanvas::set_brush_size` / `set_opacity` / `toggle_tool` / `set_color`; the canvas tells
 //!     the dock when anything changed (also when the change came from the keyboard: `[`, `]`, `E`,
-//!     `I`, Ctrl+scroll, the right-click wheel), and `Inner::sync` repaints the widgets from
+//!     Ctrl+scroll, the right-click wheel / hold picker), and `Inner::sync` repaints the widgets from
 //!     `InkCanvas::tool_panel()`. The dock never keeps a copy of a setting. A new knob = a field in
 //!     `tool::Settings`, a field in `ToolPanel`, one more row in `build_panel`, one more line in `sync`.
-//!   * Layout is computed, not guessed. `dock_rect` places the dock from the window size only:
-//!     it is centred along its edge, never taller than the window leaves room for, and never
-//!     closer than `MIN_GAP` to the top or bottom, so it cannot run under the title bar or a
-//!     taskbar, in a window or fullscreen. It lives in an `Overlay` over the canvas, inside the
-//!     content area, so it can't leave the window either.
+//!   * Layout is computed, not guessed. `dock_rect` uses the dock's natural content height when
+//!     placing it. It preserves `MIN_GAP` above and below whenever the controls fit; on a shorter
+//!     window it borrows that empty edge space before clipping anything, and never leaves the
+//!     content area. It lives in an `Overlay` over the canvas.
 //!   * Coming and going. The dock has one number, how far out it is (0 = away, 1 = fully out),
 //!     and eases towards a target. Getting near the window edge, at the height of the dock,
 //!     raises the target gradually (`approach`): the dock first peeks out, faint, and is fully out
@@ -51,8 +50,8 @@ const MARGIN: f64 = 12.0;
 /// The dock stays at least this far from the top and bottom of the window.
 const MIN_GAP: f64 = 48.0;
 /// Preferred height as a share of the window height, and the most it ever gets.
-const HEIGHT_FRAC: f64 = 0.62;
-const MAX_H: f64 = 460.0;
+const HEIGHT_FRAC: f64 = 0.72;
+const MAX_H: f64 = 620.0;
 /// Closer to the window edge than this, the dock is fully out.
 const FULL_W: f64 = 44.0;
 /// Between `FULL_W` and this far from the edge it peeks out, more the closer the pointer is.
@@ -124,15 +123,32 @@ popover.ink-brush > contents {
     background: #f4f4f6;
     border: none;
     border-radius: 99px;
-    min-width: 16px;
-    min-height: 16px;
-    /* Avoid the negative default thumb margins used by some GTK themes (GTK 4.18). */
+    min-width: 18px;
+    min-height: 18px;
     margin: 0;
     box-shadow: 0 1px 3px alpha(black, 0.4);
 }
 .ink-brush-body scale marks label {
     font-size: 10px;
     opacity: 0.55;
+}
+/* GTK themes may apply negative margins to the Scale thumb. Match both GTK's possible
+   slider-node placements (directly under scale or under trough), with stronger selectors,
+   so the internal GtkGizmo never ends up with a negative requested size. */
+scale slider,
+scale trough slider,
+.ink-brush-body scale.ink-brush-slider slider,
+.ink-brush-body scale.ink-brush-slider trough slider,
+.ink-dock scale.ink-dock-slider slider,
+.ink-dock scale.ink-dock-slider trough slider {
+    min-width: 20px;
+    min-height: 20px;
+    margin: 0;
+    margin-top: 0;
+    margin-bottom: 0;
+    margin-left: 0;
+    margin-right: 0;
+    padding: 0;
 }
 window.csd {
     /* Let GTK's native CSD/theme own the corner shape. Only replace the default white
@@ -157,10 +173,10 @@ window.csd {
     background: alpha(white, 0.18);
 }
 .ink-dock {
-    background-color: alpha(#1c1c1f, 0.88);
-    border: 1px solid alpha(white, 0.10);
-    border-radius: 20px;
-    padding: 12px 8px;
+    background-color: alpha(#1c1c1f, 0.92);
+    border: 1px solid alpha(white, 0.12);
+    border-radius: 22px;
+    padding: 14px 10px;
     color: #ececef;
 }
 .ink-dock entry.dock-edit {
@@ -174,24 +190,31 @@ window.csd {
     font-variant-numeric: tabular-nums;
     opacity: 0.8;
 }
-.ink-dock scale trough {
-    background: alpha(white, 0.16);
-    border-radius: 99px;
-    min-width: 6px;
-    min-height: 6px;
+.ink-dock scale.ink-dock-slider {
+    min-width: 40px;
+    min-height: 160px;
+    padding: 0;
 }
-.ink-dock scale highlight {
-    background: alpha(white, 0.78);
+.ink-dock scale.ink-dock-slider trough {
+    background: alpha(white, 0.14);
+    border: 1px solid alpha(white, 0.06);
+    border-radius: 99px;
+    min-width: 12px;
+    min-height: 8px;
+    margin: 6px 0;
+}
+.ink-dock scale.ink-dock-slider highlight {
+    background: #8ab4f8;
     border-radius: 99px;
 }
-.ink-dock scale slider {
+.ink-dock scale.ink-dock-slider slider {
     background: #f4f4f6;
-    border: none;
+    border: 1px solid alpha(black, 0.20);
     border-radius: 99px;
-    min-width: 26px;
-    min-height: 26px;
-    /* GTK themes may otherwise supply a -2px slider margin and emit GtkGizmo warnings. */
+    min-width: 20px;
+    min-height: 20px;
     margin: 0;
+    box-shadow: 0 1px 3px alpha(black, 0.35);
 }
 .ink-dock scale:disabled {
     opacity: 0.35;
@@ -334,17 +357,25 @@ window.csd {
     background: alpha(white, 0.18);
 }
 .ink-dock button.dock-tool:active {
-    background: alpha(white, 0.26);
+    background: alpha(#8ab4f8, 0.28);
+}
+.ink-dock separator {
+    background: alpha(white, 0.10);
+    min-height: 1px;
+    margin: 2px 4px;
 }
 ";
 
 // ---- layout and slider maths (pure, tested) ----------------------------------------------
 
 /// Where the dock sits in a window area of `w` x `h`: (x, y, width, height). `dw` is its
-/// width (less than the full width while it slides), `min_h` the least height its content needs.
-fn dock_rect(edge: Edge, w: f64, h: f64, dw: f64, min_h: f64) -> (f64, f64, f64, f64) {
-    let room = (h - 2.0 * MIN_GAP).max(0.0);
-    let dh = (h * HEIGHT_FRAC).min(MAX_H).min(room).max(min_h);
+/// width (less than the full width while it slides), `natural_h` its preferred content height.
+fn dock_rect(edge: Edge, w: f64, h: f64, dw: f64, natural_h: f64) -> (f64, f64, f64, f64) {
+    let safe_room = (h - 2.0 * MIN_GAP).max(0.0);
+    let preferred = (h * HEIGHT_FRAC).max(natural_h).min(MAX_H);
+    // Preserve the breathing room when the panel fits; if it does not, use the otherwise
+    // empty edge margin before clipping controls. Never allocate beyond the window itself.
+    let dh = if preferred <= safe_room { preferred } else { preferred.min(h.max(0.0)) };
     let y = ((h - dh) * 0.5).max(0.0).round();
     let x = match edge {
         Edge::Right => w - MARGIN - dw,
@@ -420,7 +451,7 @@ struct Inner {
     anim: Rc<Cell<f64>>,
     target: Cell<f64>,
     ticking: Cell<bool>,
-    /// The panel's natural (width, least height), measured while it is drawn; it is not
+    /// The panel's natural (width, height), measured while it is drawn; it is not
     /// measurable while hidden.
     dims: Rc<Cell<(f64, f64)>>,
     /// The pointer in overlay coordinates; None when it is not over the window.
@@ -472,9 +503,9 @@ impl Dock {
         // What the layout callback needs, shared with the dock proper.
         let edge = Rc::new(Cell::new(DEFAULT_EDGE));
         let anim = Rc::new(Cell::new(0.0));
-        let (nat_w, _, _, _) = panel.measure(gtk::Orientation::Horizontal, -1);
-        let (min_h, _, _, _) = panel.measure(gtk::Orientation::Vertical, nat_w);
-        let dims = Rc::new(Cell::new((nat_w as f64, min_h as f64)));
+        let (_, nat_w, _, _) = panel.measure(gtk::Orientation::Horizontal, -1);
+        let (_, nat_h, _, _) = panel.measure(gtk::Orientation::Vertical, nat_w);
+        let dims = Rc::new(Cell::new((nat_w as f64, nat_h as f64)));
 
         // Placement: the dock's rectangle when fully out, shifted towards the edge by how far
         // it is still to come (it slides in from beyond the edge, and is clipped by the window).
@@ -486,11 +517,11 @@ impl Dock {
                 }
                 if panel.is_visible() {
                     let (_, nat_w, _, _) = panel.measure(gtk::Orientation::Horizontal, -1);
-                    let (min_h, _, _, _) = panel.measure(gtk::Orientation::Vertical, nat_w);
-                    dims.set((nat_w as f64, min_h as f64));
+                    let (_, nat_h, _, _) = panel.measure(gtk::Orientation::Vertical, nat_w);
+                    dims.set((nat_w as f64, nat_h as f64));
                 }
-                let (nat_w, min_h) = dims.get();
-                let (x, y, w, h) = dock_rect(edge.get(), ov.width() as f64, ov.height() as f64, nat_w, min_h);
+                let (nat_w, natural_h) = dims.get();
+                let (x, y, w, h) = dock_rect(edge.get(), ov.width() as f64, ov.height() as f64, nat_w, natural_h);
                 let away = (1.0 - anim.get()) * (nat_w + MARGIN);
                 let x = match edge.get() {
                     Edge::Right => x + away,
@@ -499,6 +530,7 @@ impl Dock {
                 Some(gdk::Rectangle::new(x.round() as i32, y as i32, w as i32, h as i32))
             });
         }
+        panel.set_overflow(gtk::Overflow::Hidden);
         panel.set_visible(false); // away until the pointer comes
 
         let brush_menu = BrushMenu::new(canvas, &w.tool);
@@ -584,26 +616,30 @@ fn install_css() {
     let Some(display) = gdk::Display::default() else { return };
     let css = gtk::CssProvider::new();
     css.load_from_string(CSS);
-    gtk::style_context_add_provider_for_display(&display, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+    // Be explicit above both theme and application-level providers: GTK themes frequently
+    // install negative margins on the internal Scale slider gizmo.
+    gtk::style_context_add_provider_for_display(&display, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
 }
 
-/// The widgets, top to bottom: size label, size slider, tool button, colour button, opacity
-/// slider, opacity label. Nothing in here can take keyboard focus (the canvas keeps it).
+/// The widgets, top to bottom: size label and slider, tool and colour buttons, layers, then
+/// opacity label and slider. Nothing in here can take keyboard focus (the canvas keeps it).
 fn build_panel(canvas: &InkCanvas) -> Widgets {
-    // Vertical sliders, `inverted` so that up = more.
+    // GTK's vertical scale increases from bottom to top: up = more.
     let slider = |max: f64, step: f64, tip: &str| {
         let s = gtk::Scale::with_range(gtk::Orientation::Vertical, 0.0, max, step);
-        s.set_inverted(true);
         s.set_draw_value(false);
-        s.set_vexpand(true);
-        s.set_size_request(-1, 56);
+        s.set_vexpand(false);
+        s.set_halign(gtk::Align::Center);
+        s.set_valign(gtk::Align::Center);
+        s.set_size_request(40, 160);
+        s.add_css_class("ink-dock-slider");
         s.set_focusable(false);
         s.set_focus_on_click(false);
         s.set_tooltip_text(Some(tip));
         s
     };
     // Size: position along the slider 0..1, shown on a logarithmic scale (see `size_to_t`).
-    let size = slider(1.0, 0.001, "Brush size   ( [  ]  or  Ctrl + scroll )");
+    let size = slider(1.0, 0.001, "Brush size   ( [  ]  or  Ctrl + scroll, also while drawing )");
     // Opacity: whole percent.
     let opacity = slider(100.0, 1.0, "Opacity");
     opacity.set_range(1.0, 100.0); // never 0: a stroke you can't see is never wanted
@@ -617,6 +653,8 @@ fn build_panel(canvas: &InkCanvas) -> Widgets {
     // The two numbers turn into a field when clicked (see `Inner::wire_edit`).
     let (size_stack, size_entry) = editable(&size_label, "Click to type a size in pixels. Math works: 24*2, or *2 to double");
     let (opacity_stack, opacity_entry) = editable(&opacity_label, "Click to type an opacity in %. Math works: 100/4, or /2 to halve");
+    size_stack.set_halign(gtk::Align::Center);
+    opacity_stack.set_halign(gtk::Align::Center);
 
     let tool = gtk::Button::with_label("Brush");
     tool.add_css_class("dock-tool");
@@ -632,15 +670,16 @@ fn build_panel(canvas: &InkCanvas) -> Widgets {
     color_btn.set_halign(gtk::Align::Center);
     color_btn.set_focusable(false);
     color_btn.set_focus_on_click(false);
-    color_btn.set_tooltip_text(Some("Colour   ( right click anywhere  |  hold I to pick from the canvas )"));
+    color_btn.set_tooltip_text(Some("Colour wheel   ( short right-click opens · hold 0.6s, then release to sample )"));
 
-    let panel = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    let panel = gtk::Box::new(gtk::Orientation::Vertical, 9);
     panel.add_css_class("ink-dock");
-    panel.set_size_request(68, -1);
+    panel.set_size_request(84, -1);
     panel.append(&size_stack);
     panel.append(&size);
     panel.append(&tool);
     panel.append(&color_btn);
+    panel.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
 
     // Layers live directly beneath the colour wheel. The popover is native GTK, so its rows
     // can use normal controls, right-click gestures and GTK drag-and-drop.
@@ -675,8 +714,9 @@ fn build_panel(canvas: &InkCanvas) -> Widgets {
     layer_popover.set_child(Some(&layer_body));
 
     panel.append(&layers_btn);
-    panel.append(&opacity);
+    panel.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     panel.append(&opacity_stack);
+    panel.append(&opacity);
     Widgets {
         panel,
         size,
@@ -1073,8 +1113,8 @@ impl Inner {
 
     /// The dock's rectangle when fully out (x, y, w, h), in overlay coordinates.
     fn full_box(&self) -> (f64, f64, f64, f64) {
-        let (nat_w, min_h) = self.dims.get();
-        dock_rect(self.edge.get(), self.overlay.width() as f64, self.overlay.height() as f64, nat_w, min_h)
+        let (nat_w, natural_h) = self.dims.get();
+        dock_rect(self.edge.get(), self.overlay.width() as f64, self.overlay.height() as f64, nat_w, natural_h)
     }
 
     /// Is `p` over the part of the dock that is on screen right now?
@@ -1402,6 +1442,7 @@ mod tests {
                     let (x, y, dw, dh) = dock_rect(edge, w, h, 68.0, 220.0);
                     assert!(x >= 0.0 && x + dw <= w, "{edge:?} {w}x{h}: x");
                     assert!(dh <= MAX_H.max(220.0));
+                    assert!(y + dh <= h + 0.5, "{edge:?} {w}x{h}: dock height escapes window");
                     if h >= 2.0 * MIN_GAP + 220.0 {
                         assert!(y >= MIN_GAP && y + dh <= h - MIN_GAP, "{edge:?} {w}x{h}: gap y={y} dh={dh}");
                         assert!((y - (h - y - dh)).abs() <= 1.0, "{edge:?} {w}x{h}: centred");
@@ -1417,5 +1458,12 @@ mod tests {
         // While it slides in (narrower), the far side stays put.
         let (x2, _, dw2, _) = dock_rect(Edge::Right, 1000.0, 800.0, 20.0, 220.0);
         assert_eq!(x2 + dw2, 1000.0 - MARGIN);
+        // If natural content is taller than the preferred safe area, borrow the edge gap
+        // rather than clipping the sliders/buttons while the whole dock still fits.
+        let (_, y_tall, _, h_tall) = dock_rect(Edge::Right, 1000.0, 600.0, 84.0, 560.0);
+        assert_eq!(h_tall, 560.0);
+        assert_eq!(y_tall, 20.0);
+        let (_, _, _, capped) = dock_rect(Edge::Right, 1000.0, 900.0, 84.0, MAX_H + 40.0);
+        assert_eq!(capped, MAX_H);
     }
 }
