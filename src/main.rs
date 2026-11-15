@@ -9,8 +9,9 @@
 //! Reset view ...... Home  (upright and fitted)
 //! Mirror view ..... M (horizontal)   Shift+M (vertical)
 //! Undo / redo ..... Ctrl+Z / Ctrl+Shift+Z or Ctrl+Y  (strokes, fills and selection changes)
-//! Save ............ Ctrl+S  (lossless JPEG XL, system file dialog)
-//! Open ............ Ctrl+E  (JPEG XL, system file dialog)
+//! Save ............ Ctrl+S  (lossless JPEG XL with all layers, system file dialog)
+//! Open ............ Ctrl+E  (JPEG XL; a file saved here gets its layers back, any other
+//!                   JPEG XL image opens as one layer)
 //! New ............. Ctrl+N  (blank canvas; asks before discarding unsaved changes)
 //! New, sized ...... Ctrl+Shift+N  (pick the canvas width and height)
 //! Pen / eraser .... E  (mouse and pen; from Blend, E switches to eraser)
@@ -119,7 +120,11 @@ impl App {
         let perf = self.perf_text.borrow();
         let perf = if perf.is_empty() { String::new() } else { format!(" — {perf}") };
         let (cw, ch) = self.canvas.canvas_size();
-        let shown = format!("{name}{dirty}{tool} — {cw} × {ch} px — {spent}{perf}");
+        // 100% = the whole canvas just fits the window.
+        let zoom = self.canvas.zoom_percent().map_or(String::new(), |p| {
+            if p >= 10.0 { format!(" — {p:.0}%") } else { format!(" — {p:.1}%") }
+        });
+        let shown = format!("{name}{dirty}{tool} — {cw} × {ch} px{zoom} — {spent}{perf}");
         let title = format!("{shown} — ink");
         if *self.last_title.borrow() != title {
             self.window.set_title(Some(&title)); // (task bar, window switcher)
@@ -224,9 +229,9 @@ async fn save_inner(app: &Rc<App>) -> Result<(), String> {
     }
 
     // Snapshot after the dialog closes, so the file matches what is on screen now.
-    let canvas::Export { rgb, w, h, state_id } = app.canvas.export();
+    let canvas::Export { image, state_id } = app.canvas.export();
     let target = path.clone();
-    gio::spawn_blocking(move || io::save_jxl(&target, &rgb, w, h))
+    gio::spawn_blocking(move || io::save_jxl(&target, &image))
         .await
         .map_err(|_| "The save worker crashed; nothing was written.".to_string())??;
 
@@ -266,11 +271,14 @@ async fn open_inner(app: &Rc<App>) -> Result<(), String> {
 
     // Decode off the main thread; the current drawing is untouched unless this succeeds.
     let p = path.clone();
-    let data = gio::spawn_blocking(move || io::load_jxl(&p))
+    let loaded = gio::spawn_blocking(move || io::load_jxl(&p))
         .await
         .map_err(|_| "The open worker crashed.".to_string())??;
 
-    app.canvas.replace(data);
+    app.canvas.replace(loaded.data);
+    if let Some(warning) = &loaded.warning {
+        app.canvas.notice(warning); // (the picture opened, but the layers could not be read)
+    }
     app.spent_secs.set(0); // a different drawing: the clock starts again
     app.remember_dir(&file);
     // The drawing takes the name its file carries (three words, or just the file's own name).

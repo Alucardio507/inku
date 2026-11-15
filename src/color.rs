@@ -1567,8 +1567,10 @@ impl ColorPopover {
                 }
                 match ev.event_type() {
                     E::ButtonPress | E::TouchBegin => {
+                        // A right click closes the wheel wherever it lands, on the wheel too.
+                        let secondary = ev.downcast_ref::<gdk::ButtonEvent>().is_some_and(|b| b.button() == gdk::BUTTON_SECONDARY);
                         let inside = ev.position().is_some_and(|(sx, sy)| me.contains_surface_point(sx, sy));
-                        if inside {
+                        if inside && !secondary {
                             glib::Propagation::Proceed
                         } else {
                             me.close();

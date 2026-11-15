@@ -256,12 +256,24 @@ window.csd {
     border-radius: 9px;
     background: alpha(white, 0.035);
 }
+/* The selected layer: a clearly stronger fill, an accent bar down its left edge and a thin
+   outline, and its name in bold white; the other names are dimmed a little so the
+   difference reads at a glance. */
 .ink-layer-row.selected {
-    background: alpha(#8ab4f8, 0.20);
+    background: alpha(#8ab4f8, 0.40);
+    box-shadow: inset 4px 0 0 #8ab4f8, inset 0 0 0 1px alpha(#8ab4f8, 0.85);
 }
 .ink-layer-row button.layer-name {
     background: transparent;
     min-height: 30px;
+}
+.ink-layer-row button.layer-name label {
+    opacity: 0.70;
+}
+.ink-layer-row.selected button.layer-name label {
+    opacity: 1;
+    color: white;
+    font-weight: 800;
 }
 .ink-layer-row button.layer-name:disabled {
     opacity: 0.8;
@@ -737,7 +749,7 @@ fn build_panel(canvas: &InkCanvas) -> Widgets {
     layers_btn.add_css_class("dock-tool");
     layers_btn.set_focusable(false);
     layers_btn.set_focus_on_click(false);
-    layers_btn.set_tooltip_text(Some("Show layers   ( drag to reorder · right-click for operations )"));
+    layers_btn.set_tooltip_text(Some("Layers   ( left or right click to open · in the list: drag to reorder, right-click a layer for operations )"));
     let layer_popover = gtk::Popover::new();
     layer_popover.set_parent(&layers_btn);
     layer_popover.set_position(gtk::PositionType::Left);
@@ -909,12 +921,21 @@ impl Inner {
         let weak = Rc::downgrade(self);
         self.layers_btn.connect_clicked(move |_| {
             if let Some(me) = weak.upgrade() {
-                me.refresh_layers();
-                me.layers_open.set(true);
-                me.layers_popover.popup();
-                me.evaluate();
+                me.open_layers();
             }
         });
+        // Right-click opens the layer menu as well, like the click does.
+        let right = gtk::GestureClick::new();
+        right.set_button(gdk::BUTTON_SECONDARY);
+        right.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = Rc::downgrade(self);
+        right.connect_pressed(move |gesture, _, _, _| {
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            if let Some(me) = weak.upgrade() {
+                me.open_layers();
+            }
+        });
+        self.layers_btn.add_controller(right);
         let weak = Rc::downgrade(self);
         self.layers_popover.connect_closed(move |_| {
             if let Some(me) = weak.upgrade() {
@@ -923,6 +944,14 @@ impl Inner {
                 me.evaluate();
             }
         });
+    }
+
+    /// Show the layer menu (from the layers button, by a click of either kind).
+    fn open_layers(self: &Rc<Self>) {
+        self.refresh_layers();
+        self.layers_open.set(true);
+        self.layers_popover.popup();
+        self.evaluate();
     }
 
     // ---- canvas -> controls ----
@@ -996,6 +1025,10 @@ impl Inner {
         for (pos, info) in infos.iter().enumerate() {
             let Some(r) = rows.iter().find(|r| r.id == info.id) else { continue };
             r.index.set(info.index);
+            let number = (info.index + 1).to_string();
+            if r.number.text().as_str() != number {
+                r.number.set_text(&number);
+            }
             r.target.set(pos as f64 * ROW_PITCH);
             if r.check.is_active() != info.visible {
                 r.check.set_active(info.visible);
@@ -1039,6 +1072,13 @@ impl Inner {
             check.connect_toggled(move |button| canvas.set_layer_visible(index.get(), button.is_active()));
         }
 
+        let number = gtk::Label::new(Some(&(info.index + 1).to_string()));
+        number.set_width_chars(2);
+        number.set_xalign(1.0);
+        number.set_opacity(0.55);
+        number.set_valign(gtk::Align::Center);
+        number.set_tooltip_text(Some("Place in the stack (1 = bottom)"));
+
         let name_button = gtk::Button::new();
         let label = gtk::Label::new(Some(&info.name));
         label.set_xalign(0.0);
@@ -1068,6 +1108,7 @@ impl Inner {
             delete.connect_clicked(move |_| canvas.delete_layer(index.get()));
         }
         row.append(&check);
+        row.append(&number);
         row.append(&name_button);
         row.append(&delete);
 
@@ -1079,6 +1120,15 @@ impl Inner {
         menu.add_css_class("ink-brush");
         let menu_body = gtk::Box::new(gtk::Orientation::Vertical, 6);
         menu_body.add_css_class("ink-layer-menu");
+        let duplicate = gtk::Button::with_label("Duplicate layer");
+        duplicate.set_focusable(false);
+        {
+            let (canvas, menu, index) = (self.canvas.clone(), menu.clone(), index.clone());
+            duplicate.connect_clicked(move |_| {
+                menu.popdown();
+                canvas.duplicate_layer(index.get());
+            });
+        }
         let alpha = gtk::Button::with_label("Use alpha as selection");
         alpha.set_focusable(false);
         {
@@ -1110,6 +1160,7 @@ impl Inner {
                 canvas.rename_layer(index.get(), &text);
             });
         }
+        menu_body.append(&duplicate);
         menu_body.append(&alpha);
         menu_body.append(&invert);
         menu_body.append(&rename_entry);
@@ -1135,6 +1186,7 @@ impl Inner {
             check,
             delete,
             label,
+            number,
             name_button,
             rename_entry,
             menu,
@@ -1625,6 +1677,8 @@ struct LayerRow {
     check: gtk::CheckButton,
     delete: gtk::Button,
     label: gtk::Label,
+    /// The layer's place in the stack: 1 at the bottom, counting up to the top.
+    number: gtk::Label,
     name_button: gtk::Button,
     rename_entry: gtk::Entry,
     menu: gtk::Popover,

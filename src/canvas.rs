@@ -18,12 +18,12 @@
 //!   Pen, mouse and middle-button pan share this one path.
 
 use crate::{
-    doc::{self, Clip, Doc, DocData, LayerInfo, LayerStack, LiftError},
+    doc::{self, Clip, LayerInfo, LayerStack, LiftError},
     raster::{round_outline, IRect},
     select::Selection,
     stroke::Stroke,
     tool::{brush_px, BrushOpts, Settings, Style, Tool, MIN_OPACITY},
-    transform::{Drag, Handle, Hit, Transform},
+    transform::{Drag, Handle, Hit, Transform, Xf},
     view::{View, MAX_ZOOM},
 };
 use gtk4 as gtk;
@@ -51,22 +51,21 @@ const RIGHT_HOLD_MS: u64 = 300;
 const PICKER_FADE_IN: f32 = 0.14;
 /// The checkerboard shown on transparent canvas: the size of a square (screen pixels), how
 /// strongly the light and the dark squares show at the brightest moment (opacity of white / of
-/// black), and how long one fade in + fade out takes. It fades like the selection's glint
-/// breathes, and rests fully invisible for a while so the canvas can be judged as it renders.
+/// black), and how long one full breath (in and out) takes. It never stops: it swells and
+/// ebbs in one slow, even motion, and at the dimmest moment it is gone, so the canvas can be
+/// seen as it will render.
 const CHECKER_CELL: f32 = 14.0;
-const CHECKER_LIGHT: f32 = 0.07;
-const CHECKER_DARK: f32 = 0.18;
-const CHECKER_PERIOD_S: f64 = 7.0;
+const CHECKER_LIGHT: f32 = 0.045;
+const CHECKER_DARK: f32 = 0.12;
+const CHECKER_PERIOD_S: f64 = 12.0;
 /// While only the checkerboard is animating, redraw at about this rate (it is a slow fade).
-const CHECKER_FRAME_US: i64 = 33_000;
+const CHECKER_FRAME_US: i64 = 40_000;
 
-/// 0 (checkerboard invisible) .. 1 (fully shown) at time `now_us`: a cosine breath with a calm
-/// plateau at each end, so it lingers shown, lingers hidden, and eases between the two.
+/// 0 (checkerboard invisible) .. 1 (fully shown) at time `now_us`: a plain cosine, so it is
+/// always moving, eases at both turning points and has no flat stretch anywhere.
 fn checker_fade(now_us: i64) -> f32 {
     let t = now_us as f64 / 1_000_000.0 / CHECKER_PERIOD_S;
-    let breath = 0.5 - 0.5 * (std::f64::consts::TAU * t).cos(); // 0..1
-    let u = ((breath - 0.12) / 0.76).clamp(0.0, 1.0);
-    (u * u * (3.0 - 2.0 * u)) as f32
+    (0.5 - 0.5 * (std::f64::consts::TAU * t).cos()) as f32
 }
 
 /// Paint the checkerboard over `rect` (anchored at its top-left corner) with squares `cell` wide.
@@ -197,6 +196,8 @@ pub(crate) struct State {
     lasso: Vec<(f64, f64)>,
     /// Vector paths of the selection, rebuilt when it changes.
     sel_cache: Option<SelCache>,
+    /// The glint of the floating picture's outline, rebuilt only when the transform moves.
+    xform_glint: RefCell<Option<((Xf, usize, usize), SelCache)>>,
     /// The transform tool (Ctrl+T) is running: the picked-up pixels float over the canvas.
     transform: Option<Transform>,
     /// What Ctrl+C / Ctrl+X kept (it outlives the drawing: it can be pasted into another one).
@@ -234,6 +235,67 @@ struct SelCache {
     all: bool,
     /// Bounding box of the selection (x0, y0, x1, y1); inverted (x0 > x1) when empty.
     bounds: (f32, f32, f32, f32),
+    /// Render nodes built once and appended again every frame. GSK keeps what it rasterised for a
+    /// node it sees again, while a fresh node (new fills, new strokes) is rasterised from scratch
+    /// on the CPU each frame: with a selection that was most of the frame time.
+    nodes: RefCell<SelNodes>,
+}
+
+#[derive(Default)]
+struct SelNodes {
+    /// Every lasso filled, opaque: the glint's mask.
+    mask: Option<gsk::RenderNode>,
+    /// The zoom the ants nodes were built for (the line widths and dashes are in screen pixels).
+    zoom: f32,
+    /// The marching ants (white line + black dashes), one node per step of the animation.
+    ants: Vec<Option<gsk::RenderNode>>,
+}
+
+/// The marching ants repeat every `ANTS_PERIOD` screen pixels; the animation is cut into this
+/// many steps (half a pixel each: still smooth, and each step is rasterised only once).
+const ANTS_PERIOD: f64 = 12.0;
+const ANTS_STEPS: usize = 24;
+
+impl SelCache {
+    fn new(version: u64, contour: gsk::Path, fills: Vec<gsk::Path>, all: bool, bounds: (f32, f32, f32, f32)) -> Self {
+        SelCache { version, contour, fills, all, bounds, nodes: RefCell::new(SelNodes::default()) }
+    }
+
+    /// The glint's mask (all lassos, even-odd each), built on first use.
+    fn mask_node(&self) -> Option<gsk::RenderNode> {
+        let mut n = self.nodes.borrow_mut();
+        if n.mask.is_none() {
+            let s = gtk::Snapshot::new();
+            let opaque = gdk::RGBA::new(1.0, 1.0, 1.0, 1.0);
+            for path in &self.fills {
+                s.append_fill(path, gsk::FillRule::EvenOdd, &opaque);
+            }
+            n.mask = s.to_node();
+        }
+        n.mask.clone()
+    }
+
+    /// The marching ants at animation step `step` for zoom `z`, built on first use.
+    fn ants_node(&self, z: f32, step: usize) -> Option<gsk::RenderNode> {
+        let mut n = self.nodes.borrow_mut();
+        if n.zoom != z || n.ants.len() != ANTS_STEPS {
+            n.zoom = z;
+            n.ants = vec![None; ANTS_STEPS];
+        }
+        let step = step % ANTS_STEPS;
+        if n.ants[step].is_none() {
+            let s = gtk::Snapshot::new();
+            let width = 1.5 / z;
+            s.append_stroke(&self.contour, &gsk::Stroke::new(width), &gdk::RGBA::new(1.0, 1.0, 1.0, 0.95));
+            let black = gsk::Stroke::new(width);
+            let dash = 6.0 / z;
+            black.set_dash(&[dash, dash]);
+            black.set_dash_offset((step as f64 * ANTS_PERIOD / ANTS_STEPS as f64) as f32 / z);
+            s.append_stroke(&self.contour, &black, &gdk::RGBA::new(0.0, 0.0, 0.0, 0.95));
+            n.ants[step] = s.to_node();
+        }
+        n.ants[step].clone()
+    }
 }
 
 fn build_sel_cache(sel: &Selection, cw: i32, ch: i32) -> SelCache {
@@ -263,7 +325,7 @@ fn build_sel_cache(sel: &Selection, cw: i32, ch: i32) -> SelCache {
             fills.push(fill.to_path());
         }
     }
-    SelCache { version: sel.version(), contour: contour.to_path(), fills, all: sel.is_all(), bounds: b }
+    SelCache::new(sel.version(), contour.to_path(), fills, sel.is_all(), b)
 }
 
 /// Enter canvas coordinates: until the matching `snap.restore()`, (x, y) is canvas pixel (x, y)
@@ -323,6 +385,7 @@ impl State {
             selecting: false,
             lasso: Vec::new(),
             sel_cache: None,
+            xform_glint: RefCell::new(None),
             transform: None,
             clip: None,
             shift: false,
@@ -449,16 +512,22 @@ impl State {
 
     /// Zoom and centre so the whole canvas is visible: exact fit for big drawings, the largest
     /// whole-number zoom (>= 1) for small ones. Not applied until the widget has a size.
+    /// The zoom at which the whole canvas just fits a `w` x `h` window (with its margin), as the
+    /// window sees it now: a rolled canvas counts by its bounding box. This is "100%" in the title.
+    fn exact_fit(&self, w: i32, h: i32) -> f64 {
+        let (cw, ch) = (self.doc.width() as f64, self.doc.height() as f64);
+        let (c, sn) = self.view.cos_sin();
+        let (ew, eh) = (cw * c.abs() + ch * sn.abs(), cw * sn.abs() + ch * c.abs());
+        ((w as f64 - 2.0 * FIT_MARGIN) / ew).min((h as f64 - 2.0 * FIT_MARGIN) / eh)
+    }
+
     fn fit_view(&mut self, w: i32, h: i32) {
         if w <= 0 || h <= 0 {
             self.view_ready = false; // the first snapshot will do it
             return;
         }
         let (cw, ch) = (self.doc.width() as f64, self.doc.height() as f64);
-        // The canvas as the window sees it: its bounding box once rolled.
-        let (c, sn) = self.view.cos_sin();
-        let (ew, eh) = (cw * c.abs() + ch * sn.abs(), cw * sn.abs() + ch * c.abs());
-        let fit = ((w as f64 - 2.0 * FIT_MARGIN) / ew).min((h as f64 - 2.0 * FIT_MARGIN) / eh);
+        let fit = self.exact_fit(w, h);
         let z = if fit >= 1.0 { fit.floor() } else { fit };
         self.view.zoom = z.clamp(self.view.min_zoom, MAX_ZOOM);
         self.view.center(w as f64, h as f64, cw, ch);
@@ -779,32 +848,40 @@ impl State {
     /// The selection's overlay while transforming: the same glint, but warm, following the
     /// picture as it moves and scales. (No selection, no overlay.)
     fn draw_transform_glint(&self, snap: &gtk::Snapshot) {
-        let Some(t) = self.transform.as_ref() else { return };
+        let Some(t) = self.transform.as_ref() else {
+            *self.xform_glint.borrow_mut() = None;
+            return;
+        };
         let Some(shapes) = t.src.shapes.as_ref() else { return };
         let (xf, from) = (t.xf, t.src.bounds);
-        let contour = gsk::PathBuilder::new();
-        let mut fills = Vec::new();
-        let mut b = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-        // Even Select All is represented by a four-corner polygon while transforming. Keeping it
-        // as a polygon here means the warm glint follows rotation instead of filling its AABB.
-        for poly in shapes {
-            let mut pts = poly.iter().map(|&p| xf.map_point(from, p));
-            let Some(first) = pts.next() else { continue };
-            let (fill, ring) = (gsk::PathBuilder::new(), &contour);
-            fill.move_to(first.0, first.1);
-            ring.move_to(first.0, first.1);
-            b = (b.0.min(first.0), b.1.min(first.1), b.2.max(first.0), b.3.max(first.1));
-            for (x, y) in pts {
-                fill.line_to(x, y);
-                ring.line_to(x, y);
-                b = (b.0.min(x), b.1.min(y), b.2.max(x), b.3.max(y));
+        let key = (xf, shapes.as_ptr() as usize, shapes.len());
+        let mut slot = self.xform_glint.borrow_mut();
+        if slot.as_ref().map_or(true, |(k, _)| *k != key) {
+            let contour = gsk::PathBuilder::new();
+            let mut fills = Vec::new();
+            let mut b = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            // Even Select All is represented by a four-corner polygon while transforming. Keeping it
+            // as a polygon here means the warm glint follows rotation instead of filling its AABB.
+            for poly in shapes {
+                let mut pts = poly.iter().map(|&p| xf.map_point(from, p));
+                let Some(first) = pts.next() else { continue };
+                let (fill, ring) = (gsk::PathBuilder::new(), &contour);
+                fill.move_to(first.0, first.1);
+                ring.move_to(first.0, first.1);
+                b = (b.0.min(first.0), b.1.min(first.1), b.2.max(first.0), b.3.max(first.1));
+                for (x, y) in pts {
+                    fill.line_to(x, y);
+                    ring.line_to(x, y);
+                    b = (b.0.min(x), b.1.min(y), b.2.max(x), b.3.max(y));
+                }
+                fill.close();
+                ring.close();
+                fills.push(fill.to_path());
             }
-            fill.close();
-            ring.close();
-            fills.push(fill.to_path());
+            *slot = Some((key, SelCache::new(0, contour.to_path(), fills, false, b)));
         }
-        let cache = SelCache { version: 0, contour: contour.to_path(), fills, all: false, bounds: b };
-        self.draw_glint(snap, &cache, 10.0, (&TRANSFORM_BASE, &TRANSFORM_LAYERS));
+        let Some((_, cache)) = slot.as_ref() else { return };
+        self.draw_glint(snap, cache, 10.0, (&TRANSFORM_BASE, &TRANSFORM_LAYERS));
     }
 
     /// The picked-up pixels over the canvas, where the transform has put them. The part that
@@ -812,15 +889,9 @@ impl State {
     fn draw_floating(&self, snap: &gtk::Snapshot) {
         let Some(t) = self.transform.as_ref() else { return };
         let (xf, v) = (t.xf, self.view);
-        let (sw, sh) = t.src.size();
-        // As for the tiles: hard pixels while a source pixel covers at least a screen pixel,
-        // smooth filtering only once the picture is shrunk below that.
-        let scale = (xf.w() as f64 / sw as f64).min(xf.h() as f64 / sh as f64) * v.zoom;
-        let filter = if self.filter == FilterMode::Smooth && scale < 1.0 {
-            gsk::ScalingFilter::Trilinear
-        } else {
-            gsk::ScalingFilter::Nearest
-        };
+        // The very rule the tiles use (nearest up close, trilinear when zoomed out), so the
+        // floating picture looks the way it will once applied.
+        let filter = self.scaling_filter();
         let paint = |snap: &gtk::Snapshot| {
             let (w, h) = (xf.w() as f32, xf.h() as f32);
             snap.save();
@@ -1326,13 +1397,10 @@ impl State {
             // The glint is masked by the selection: first the mask (every lasso filled on its
             // own, opaque, so overlaps just stay opaque = the union), then what is masked.
             snap.push_mask(gsk::MaskMode::Alpha);
-            let opaque = gdk::RGBA::new(1.0, 1.0, 1.0, 1.0);
             if cache.all {
-                snap.append_color(&opaque, &rect);
-            } else {
-                for path in &cache.fills {
-                    snap.append_fill(path, gsk::FillRule::EvenOdd, &opaque);
-                }
+                snap.append_color(&gdk::RGBA::new(1.0, 1.0, 1.0, 1.0), &rect);
+            } else if let Some(mask) = cache.mask_node() {
+                snap.append_node(&mask); // the same node every frame: GSK reuses what it drew
             }
             snap.pop();
             snap.append_color(&gdk::RGBA::new(br, bg, bb, ba * fade), &rect);
@@ -1360,16 +1428,13 @@ impl State {
             snap.pop();
         }
 
-        // Marching ants: a white line with black dashes sliding along it.
-        let width = 1.5 / z;
-        let white = gsk::Stroke::new(width);
-        snap.append_stroke(&cache.contour, &white, &gdk::RGBA::new(1.0, 1.0, 1.0, 0.95));
-        let dash = 6.0 / z;
-        let black = gsk::Stroke::new(width);
-        black.set_dash(&[dash, dash]);
-        let phase = (now_us as f64 / 1_000_000.0 * ANTS_SPEED) % 12.0;
-        black.set_dash_offset((phase / v.zoom) as f32);
-        snap.append_stroke(&cache.contour, &black, &gdk::RGBA::new(0.0, 0.0, 0.0, 0.95));
+        // Marching ants: a white line with black dashes sliding along it. Cut into steps, each
+        // built once (see `SelCache::ants_node`), instead of new strokes every frame.
+        let phase = (now_us as f64 / 1_000_000.0 * ANTS_SPEED) % ANTS_PERIOD;
+        let step = (phase / ANTS_PERIOD * ANTS_STEPS as f64) as usize;
+        if let Some(ants) = cache.ants_node(z, step) {
+            snap.append_node(&ants);
+        }
         snap.restore();
     }
 
@@ -1969,11 +2034,9 @@ glib::wrapper! {
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
 }
 
-/// A flattened copy of the drawing, ready to hand to a worker thread.
+/// A copy of the drawing (the picture and every layer), ready to hand to a worker thread.
 pub struct Export {
-    pub rgb: Vec<u8>,
-    pub w: u32,
-    pub h: u32,
+    pub image: doc::Snapshot,
     pub state_id: u64,
 }
 
@@ -2212,6 +2275,7 @@ impl InkCanvas {
             st.fit_view(self.width(), self.height());
         }
         self.queue_draw();
+        self.notify_changed(); // (the zoom is in the title)
     }
 
     /// Ctrl+Shift+wheel: roll the view around the middle of the window (scrolling down turns
@@ -2250,6 +2314,7 @@ impl InkCanvas {
             st.fit = false;
         }
         self.queue_draw();
+        self.notify_changed(); // (the zoom is in the title)
     }
 
     /// Ctrl+wheel: scale the active brush, including while drawing. The in-progress stroke
@@ -2336,12 +2401,7 @@ impl InkCanvas {
     /// Flatten the drawing onto white paper (for saving).
     pub fn export(&self) -> Export {
         let st = self.imp().state.borrow();
-        Export {
-            rgb: st.doc.flatten_rgb(),
-            w: st.doc.width() as u32,
-            h: st.doc.height() as u32,
-            state_id: st.doc.state_id(),
-        }
+        Export { image: st.doc.snapshot(), state_id: st.doc.state_id() }
     }
 
     pub fn mark_saved(&self, state_id: u64) {
@@ -2351,8 +2411,8 @@ impl InkCanvas {
     }
 
     /// Replace the whole document (open). History starts fresh; the view is re-centred.
-    pub fn replace(&self, data: DocData) {
-        self.replace_doc(LayerStack::from_doc(Doc::from_data(data)));
+    pub fn replace(&self, data: doc::StackData) {
+        self.replace_doc(LayerStack::from_data(data));
     }
 
     /// Ctrl+N / Ctrl+Shift+N: a clean, blank canvas. Brush sizes are kept.
@@ -2724,6 +2784,24 @@ impl InkCanvas {
         self.notify_tool_changed();
     }
 
+    /// A copy of a layer, right above it, selected.
+    pub fn duplicate_layer(&self, index: usize) {
+        {
+            let mut st = self.imp().state.borrow_mut();
+            if st.mode != Mode::Idle || st.transform.is_some() {
+                return; // the layer being drawn on must not change under a stroke or a transform
+            }
+            if !st.doc.duplicate_layer(index) {
+                return;
+            }
+            st.sel_cache = None; // selections are stored per layer
+            st.picking = false;
+        }
+        self.queue_draw();
+        self.notify_changed();
+        self.notify_tool_changed();
+    }
+
     pub fn select_layer(&self, index: usize) {
         let changed = {
             let mut st = self.imp().state.borrow_mut();
@@ -2810,6 +2888,14 @@ impl InkCanvas {
         (st.doc.width(), st.doc.height())
     }
 
+    /// The zoom as a percentage of the canvas just fitting the window (100 = it fits), for the
+    /// title bar. None while the window has no size yet.
+    pub fn zoom_percent(&self) -> Option<f64> {
+        let st = self.imp().state.borrow();
+        let fit = st.exact_fit(self.width(), self.height());
+        (self.width() > 0 && self.height() > 0 && fit.is_finite() && fit > 0.0).then(|| st.view.zoom / fit * 100.0)
+    }
+
     /// Name of the active tool when it isn't the plain pen (for the title bar).
     pub fn tool_label(&self) -> Option<&'static str> {
         let st = self.imp().state.borrow();
@@ -2858,7 +2944,7 @@ mod checker_tests {
     use super::{checker_fade, CHECKER_PERIOD_S};
 
     #[test]
-    fn checkerboard_breathes_between_hidden_and_shown_without_jumps() {
+    fn checkerboard_breathes_smoothly_between_hidden_and_shown() {
         let period_us = (CHECKER_PERIOD_S * 1_000_000.0) as i64;
         let step = 10_000; // 10 ms
         let (mut lo, mut hi, mut prev) = (1.0_f32, 0.0_f32, checker_fade(0));
@@ -2866,22 +2952,26 @@ mod checker_tests {
         while t <= 2 * period_us {
             let f = checker_fade(t);
             assert!((0.0..=1.0).contains(&f), "fade {f} out of range at {t}");
-            assert!((f - prev).abs() < 0.02, "fade jumps from {prev} to {f} at {t}");
+            assert!((f - prev).abs() < 0.005, "fade jumps from {prev} to {f} at {t}");
             lo = lo.min(f);
             hi = hi.max(f);
             prev = f;
             t += step;
         }
-        assert_eq!(lo, 0.0, "it must rest fully hidden so the canvas shows as it renders");
-        assert_eq!(hi, 1.0, "and fully shown so the squares are easy to see");
+        assert!(lo < 0.001, "at its dimmest it is gone, so the canvas shows as it renders (got {lo})");
+        assert!(hi > 0.999, "and at its brightest the squares are easy to see (got {hi})");
     }
 
     #[test]
-    fn checkerboard_lingers_at_both_ends() {
+    fn checkerboard_never_rests_at_either_end() {
         let period_us = (CHECKER_PERIOD_S * 1_000_000.0) as i64;
         let n = 1000;
-        let hidden = (0..n).filter(|i| checker_fade(i * period_us / n) == 0.0).count();
-        let shown = (0..n).filter(|i| checker_fade(i * period_us / n) == 1.0).count();
-        assert!(hidden > 150 && shown > 150, "hidden {hidden}, shown {shown} of {n}");
+        let near_end = (0..n)
+            .map(|i| checker_fade(i * period_us / n))
+            .filter(|f| *f < 0.02 || *f > 0.98)
+            .count();
+        // A cosine spends about 18% of its time within 2% of its two ends; a flat stretch at
+        // each end (the old shape) was about 45%.
+        assert!(near_end < 250, "{near_end} of {n} samples sit at an end");
     }
 }

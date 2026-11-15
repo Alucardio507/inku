@@ -451,6 +451,67 @@ pub struct DocData {
     tiles: Vec<Option<Vec<u32>>>,
 }
 
+impl DocData {
+    /// A fully transparent layer (no tile costs anything until it is painted on).
+    pub fn blank(w: i32, h: i32) -> DocData {
+        let (tw, th) = ((w + TILE - 1) / TILE, (h + TILE - 1) / TILE);
+        DocData { w, h, tiles: (0..tw * th).map(|_| None).collect() }
+    }
+}
+
+/// One layer as it goes into a file: its properties, and its pixels as straight-alpha RGBA8
+/// (`None` when the layer is empty).
+pub struct LayerExport {
+    pub name: String,
+    pub visible: bool,
+    pub locked: bool,
+    pub opacity: f32,
+    pub rgba: Option<Vec<u8>>,
+}
+
+/// Everything a save needs, copied out of the live document so a worker thread can have it:
+/// the picture as it looks (straight-alpha RGBA8, transparency kept) and every layer.
+pub struct Snapshot {
+    pub w: u32,
+    pub h: u32,
+    pub composite: Vec<u8>,
+    /// Bottom to top.
+    pub layers: Vec<LayerExport>,
+    pub active: usize,
+}
+
+/// One layer as it comes out of a file, ready to become a layer.
+pub struct LayerData {
+    pub name: String,
+    pub visible: bool,
+    pub locked: bool,
+    pub opacity: f32,
+    pub pixels: DocData,
+}
+
+/// A whole opened drawing: its layers (bottom to top) and which one was selected.
+pub struct StackData {
+    pub w: i32,
+    pub h: i32,
+    pub layers: Vec<LayerData>,
+    pub active: usize,
+}
+
+/// Premultiplied RGBA -> straight-alpha RGBA. Turning it back (as `build_tile` does) gives
+/// exactly the premultiplied pixel again, so a save and an open never change a colour.
+/// Fully transparent pixels are all zero.
+fn unpremultiply(r: u8, g: u8, b: u8, a: u8) -> [u8; 4] {
+    match a {
+        255 => [r, g, b, 255],
+        0 => [0, 0, 0, 0],
+        _ => {
+            let a32 = a as u32;
+            let f = |c: u8| (((c as u32) * 255 + a32 / 2) / a32).min(255) as u8;
+            [f(r), f(g), f(b), a]
+        }
+    }
+}
+
 pub struct Doc {
     w: i32,
     h: i32,
@@ -1329,8 +1390,11 @@ impl Doc {
         self.edit_selection(|selection| *selection = alpha)
     }
 
-    /// Invert the visible RGB channels of this layer, preserving every pixel's alpha.
-    /// This is one ordinary, undoable document edit.
+    /// "Invert" the layer's colours: turn every colour's hue by 180 degrees, keeping its
+    /// lightness and saturation (a red becomes cyan, a dark blue a dark yellow, greys stay as
+    /// they are), and every pixel's alpha. In HSL that turn is `c -> max + min - c` on each
+    /// channel, which is just as true for the premultiplied values the tiles hold (all three
+    /// scale with alpha), so no division is needed. One ordinary, undoable document edit.
     pub fn invert_colors(&mut self) -> bool {
         self.end_stroke();
         self.begin_stroke();
@@ -1340,11 +1404,21 @@ impl Doc {
             for value in &mut tile.pix {
                 let [r, g, b, a] = value.to_ne_bytes();
                 if a != 0 {
-                    *value = u32::from_ne_bytes([a.saturating_sub(r), a.saturating_sub(g), a.saturating_sub(b), a]);
+                    let sum = r.max(g).max(b) as u16 + r.min(g).min(b) as u16; // never below any channel, never above 2a
+                    *value = u32::from_ne_bytes([(sum - r as u16) as u8, (sum - g as u16) as u8, (sum - b as u16) as u8, a]);
                 }
             }
         }
         self.end_stroke()
+    }
+
+    /// A new document with a copy of this one's pixels: no undo history, no selection.
+    pub fn duplicate_pixels(&self) -> Doc {
+        let mut doc = Doc::new(self.w, self.h);
+        for (slot, tile) in doc.tiles.iter_mut().zip(&self.tiles) {
+            *slot = tile.as_ref().map(|t| Box::new(Tile::from_pixels(t.pix.clone())));
+        }
+        doc
     }
 
     // ---- output ------------------------------------------------------------
@@ -1416,6 +1490,42 @@ impl Doc {
             tile.damage = IRect::EMPTY;
         }
         tile.tex.clone()
+    }
+
+    /// Nothing painted: every pixel transparent.
+    pub fn is_blank(&self) -> bool {
+        self.tiles.iter().all(|t| t.as_ref().map_or(true, |t| t.pix.iter().all(|&v| v == 0)))
+    }
+
+    /// The layer's pixels as tightly packed straight-alpha RGBA8, w*h*4 bytes (what a file
+    /// holds; the tiles themselves are premultiplied).
+    pub fn to_rgba(&self) -> Vec<u8> {
+        let (w, h) = (self.w as usize, self.h as usize);
+        let mut out = vec![0u8; w * h * 4];
+        let (tw, cw, ch) = (self.tw, self.w, self.h);
+        let pix: Vec<Option<&[u32]>> = self.tiles.iter().map(|t| t.as_ref().map(|t| t.pix.as_slice())).collect();
+        // One band of output rows per row of tiles, each filled by whichever core is free.
+        let mut bands: Vec<(i32, &mut [u8])> =
+            out.chunks_mut(TILE as usize * w * 4).enumerate().map(|(i, c)| (i as i32, c)).collect();
+        par_each(&mut bands, |(ty, band)| {
+            let y0 = *ty * TILE;
+            for tx in 0..tw {
+                let Some(p) = pix[(*ty * tw + tx) as usize] else { continue };
+                let x0 = tx * TILE;
+                for ly in 0..TILE.min(ch - y0) {
+                    for lx in 0..TILE.min(cw - x0) {
+                        let v = p[((ly + GUTTER) * BUF + lx + GUTTER) as usize];
+                        if v == 0 {
+                            continue; // transparent: already zero
+                        }
+                        let [r, g, b, a] = v.to_ne_bytes();
+                        let o = (ly as usize * w + (x0 + lx) as usize) * 4;
+                        band[o..o + 4].copy_from_slice(&unpremultiply(r, g, b, a));
+                    }
+                }
+            }
+        });
+        out
     }
 
     /// The drawing composited over white paper: tightly packed RGB8, w*h*3 bytes.
@@ -1522,6 +1632,70 @@ impl LayerStack {
         }
     }
 
+    /// A drawing as opened from a file: its layers as they were saved.
+    pub fn from_data(data: StackData) -> Self {
+        let (w, h) = (data.w, data.h);
+        let layers: Vec<Layer> = data
+            .layers
+            .into_iter()
+            .enumerate()
+            .map(|(i, l)| {
+                let name: String = l.name.trim().chars().take(48).collect();
+                Layer {
+                    id: i as u64 + 1,
+                    name: if name.is_empty() { format!("Layer {}", i + 1) } else { name },
+                    visible: l.visible,
+                    opacity: if l.opacity.is_finite() { l.opacity.clamp(0.0, 1.0) as f64 } else { 1.0 },
+                    locked: l.locked,
+                    doc: Doc::from_data(l.pixels),
+                }
+            })
+            .collect();
+        let next_id = layers.len() as u64 + 1;
+        let active = data.active.min(layers.len().saturating_sub(1));
+        LayerStack { layers, active, next_id, revision: 1, empty: Doc::new(w, h) }
+    }
+
+    /// Copy out everything a save needs (see `Snapshot`).
+    pub fn snapshot(&self) -> Snapshot {
+        let (w, h) = (self.active_doc().width(), self.active_doc().height());
+        Snapshot {
+            w: w as u32,
+            h: h as u32,
+            composite: self.composite_rgba(),
+            layers: self
+                .layers
+                .iter()
+                .map(|l| LayerExport {
+                    name: l.name.clone(),
+                    visible: l.visible,
+                    locked: l.locked,
+                    opacity: l.opacity as f32,
+                    rgba: (!l.doc.is_blank()).then(|| l.doc.to_rgba()),
+                })
+                .collect(),
+            active: self.active,
+        }
+    }
+
+    /// The visible layers composited, as straight-alpha RGBA8: transparency stays transparent.
+    pub fn composite_rgba(&self) -> Vec<u8> {
+        let (w, h) = (self.active_doc().width(), self.active_doc().height());
+        let mut out = vec![0u8; w as usize * h as usize * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let [r, g, b, a] = self.pixel_at(x, y).to_ne_bytes();
+                if a == 0 {
+                    continue;
+                }
+                let o = (y as usize * w as usize + x as usize) * 4;
+                out[o..o + 4].copy_from_slice(&unpremultiply(r, g, b, a));
+            }
+        }
+        out
+    }
+
+    #[allow(dead_code)]
     pub fn from_doc(doc: Doc) -> Self {
         let (w, h) = (doc.width(), doc.height());
         let mut stack = Self::new(w, h);
@@ -1604,6 +1778,7 @@ impl LayerStack {
 
     /// Composite all visible layers to RGB8 over white (the export has no alpha channel, so
     /// transparent pixels become white).
+    #[allow(dead_code)]
     pub fn flatten_rgb(&self) -> Vec<u8> {
         let (w, h) = (self.active_doc().width(), self.active_doc().height());
         let base = [255u8; 3];
@@ -1667,6 +1842,24 @@ impl LayerStack {
         self.active = at;
         self.revision = self.revision.wrapping_add(1);
         at
+    }
+
+    /// A copy of a layer, right above it and selected: same pixels, visibility and opacity.
+    pub fn duplicate_layer(&mut self, index: usize) -> bool {
+        let Some(src) = self.layers.get(index) else { return false };
+        let base: String = src.name.chars().take(40).collect();
+        let mut name = format!("{base} copy");
+        let mut n = 2;
+        while self.layers.iter().any(|l| l.name == name) {
+            name = format!("{base} copy {n}");
+            n += 1;
+        }
+        let copy = Layer { id: self.next_id, name, visible: src.visible, opacity: src.opacity, locked: false, doc: src.doc.duplicate_pixels() };
+        self.next_id += 1;
+        self.layers.insert(index + 1, copy);
+        self.active = index + 1;
+        self.revision = self.revision.wrapping_add(1);
+        true
     }
 
     pub fn set_layer_visible(&mut self, index: usize, visible: bool) -> bool {
@@ -2541,5 +2734,83 @@ mod tests {
         assert!(d.selection().contains(105, 55) && !d.selection().contains(15, 15));
         assert!(d.undo());
         assert_eq!(d.flatten_rgb(), before);
+    }
+}
+
+#[cfg(test)]
+mod layer_file_tests {
+    use super::*;
+
+    /// Straight-alpha pixels of every kind: transparent, opaque and in between.
+    fn noise(w: usize, h: usize, mut seed: u32) -> Vec<u8> {
+        let mut rgba = Vec::with_capacity(w * h * 4);
+        for _ in 0..w * h {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let v = seed.to_be_bytes();
+            let a = match v[3] % 4 {
+                0 => 0,
+                1 => 255,
+                _ => v[3],
+            };
+            rgba.extend([v[0], v[1], v[2], a]);
+        }
+        rgba
+    }
+
+    #[test]
+    fn layers_come_back_from_a_file_exactly() {
+        let (w, h) = (300usize, 270usize); // more than one tile each way
+        let mut stack = LayerStack::new(w as i32, h as i32);
+        stack.layers[0].doc = Doc::from_data(data_from_rgba(w as i32, h as i32, &noise(w, h, 7)));
+        stack.layers[0].name = "Ink".into();
+        stack.add_layer(); // an empty one
+        stack.add_layer();
+        let top = stack.layers.len() - 1;
+        stack.layers[top].doc = Doc::from_data(data_from_rgba(w as i32, h as i32, &noise(w, h, 99)));
+        stack.layers[top].visible = false;
+        stack.layers[top].opacity = 0.5;
+        stack.layers[top].locked = true;
+        stack.active = 1;
+
+        let snap = stack.snapshot();
+        assert_eq!((snap.w, snap.h, snap.layers.len(), snap.active), (w as u32, h as u32, 3, 1));
+        assert!(snap.layers[1].rgba.is_none(), "an empty layer is saved as empty");
+        assert_eq!(snap.composite.len(), w * h * 4);
+
+        let data = StackData {
+            w: w as i32,
+            h: h as i32,
+            layers: snap
+                .layers
+                .into_iter()
+                .map(|l| LayerData {
+                    name: l.name,
+                    visible: l.visible,
+                    locked: l.locked,
+                    opacity: l.opacity,
+                    pixels: match l.rgba {
+                        Some(px) => data_from_rgba(w as i32, h as i32, &px),
+                        None => DocData::blank(w as i32, h as i32),
+                    },
+                })
+                .collect(),
+            active: snap.active,
+        };
+        let back = LayerStack::from_data(data);
+
+        let (a, b) = (stack.layers(), back.layers());
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.iter().zip(&b) {
+            assert_eq!((&x.name, x.visible, x.locked, x.selected), (&y.name, y.visible, y.locked, y.selected));
+        }
+        assert_eq!(back.layers[top].opacity, 0.5);
+        for i in 0..stack.layers.len() {
+            for y in 0..h as i32 {
+                for x in 0..w as i32 {
+                    assert_eq!(stack.layers[i].doc.pixel_at(x, y), back.layers[i].doc.pixel_at(x, y), "layer {i} at {x},{y}");
+                }
+            }
+        }
+        assert_eq!(stack.composite_rgba(), back.composite_rgba());
     }
 }
