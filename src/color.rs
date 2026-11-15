@@ -775,7 +775,7 @@ impl Picker {
         let pick = gtk::Button::with_label("Pick from canvas");
         pick.set_hexpand(true);
         pick.set_focusable(false);
-        pick.set_tooltip_text(Some("Click to arm a one-shot pick, or hold right-click for 0.6s and release over the canvas to sample"));
+        pick.set_tooltip_text(Some("Click to arm a one-shot pick, or hold right-click briefly and release over the canvas to sample"));
         let last_btn = gtk::Button::with_label("Last color");
         last_btn.set_focusable(false);
         last_btn.set_tooltip_text(Some("Restore the previous colour; clicking again swaps the two colours"));
@@ -1507,11 +1507,15 @@ pub struct ColorPopover {
     picker: Rc<Picker>,
     anchor: RefCell<Option<Anchor>>,
     on_closed: RefCell<Vec<Box<dyn Fn()>>>,
+    /// Counts the openings: a fade-in that belongs to an earlier opening stops when it sees a newer number.
+    fade_gen: Rc<Cell<u32>>,
 }
 
 /// Gap between the panel and what it hangs on, and least distance from the window's edge.
 const GAP: i32 = 12;
 const EDGE: i32 = 8;
+/// The panel fades in over this long (microseconds) when it opens.
+const FADE_IN_US: i64 = 110_000;
 
 impl ColorPopover {
     pub fn new(canvas: &InkCanvas, overlay: &gtk::Overlay) -> Rc<ColorPopover> {
@@ -1533,6 +1537,7 @@ impl ColorPopover {
             picker,
             anchor: RefCell::new(None),
             on_closed: RefCell::new(Vec::new()),
+            fade_gen: Rc::new(Cell::new(0)),
         });
 
         // Placement. (The dock's own handler answers for the dock and returns None for this
@@ -1657,8 +1662,48 @@ impl ColorPopover {
         self.picker.reset_transient();
         self.picker.set_available(self.overlay.width() as f64, self.overlay.height() as f64);
         self.picker.sync();
+        let was_open = self.panel.is_visible();
         self.panel.set_visible(true);
+        self.overlay.queue_resize(); // (resize, not just allocate: the panel's size may have changed)
         self.overlay.queue_allocate();
+        if was_open {
+            self.panel.set_opacity(1.0); // moved while open: no new fade
+        } else {
+            self.fade_in();
+        }
+    }
+
+    /// Fade the panel in, so the wheel eases into view instead of popping up. Whatever happens
+    /// (no frames because the window is in the background, a quick close and reopen), the panel
+    /// ends fully opaque: a timer makes sure of it, and `close` resets it.
+    fn fade_in(&self) {
+        let generation = self.fade_gen.get().wrapping_add(1);
+        self.fade_gen.set(generation);
+        self.panel.set_opacity(0.0);
+        let (panel, gen_cell) = (self.panel.clone(), self.fade_gen.clone());
+        let start: Cell<Option<i64>> = Cell::new(None);
+        let _ = self.panel.add_tick_callback(move |_, clock| {
+            if gen_cell.get() != generation {
+                return glib::ControlFlow::Break; // a newer opening (or a close) took over
+            }
+            let now = clock.frame_time();
+            let t0 = match start.get() {
+                Some(t0) => t0,
+                None => {
+                    start.set(Some(now));
+                    now
+                }
+            };
+            let t = ((now - t0) as f64 / FADE_IN_US as f64).clamp(0.0, 1.0);
+            panel.set_opacity(1.0 - (1.0 - t).powi(3)); // ease out
+            if t >= 1.0 { glib::ControlFlow::Break } else { glib::ControlFlow::Continue }
+        });
+        let (panel, gen_cell) = (self.panel.clone(), self.fade_gen.clone());
+        glib::timeout_add_local_once(std::time::Duration::from_millis(400), move || {
+            if gen_cell.get() == generation {
+                panel.set_opacity(1.0);
+            }
+        });
     }
 
     pub fn is_open(&self) -> bool {
@@ -1671,6 +1716,8 @@ impl ColorPopover {
             return;
         }
         self.panel.set_visible(false);
+        self.fade_gen.set(self.fade_gen.get().wrapping_add(1)); // ends a fade-in still running
+        self.panel.set_opacity(1.0);
         *self.anchor.borrow_mut() = None;
         self.picker.reset_transient();
         self.picker.canvas.grab_focus();

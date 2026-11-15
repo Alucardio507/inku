@@ -44,6 +44,48 @@ pub const DEFAULT_H: i32 = 2048;
 const BACKDROP: (f32, f32, f32) = (0.13, 0.13, 0.14);
 /// What transparent canvas looks like (just above the backdrop, so the canvas stays visible).
 const TRANSPARENT: (f32, f32, f32) = (0.20, 0.20, 0.215);
+/// How long (ms) the right button must be held before the temporary eyedropper arms. A plain
+/// right-click (which opens the colour wheel on release) is well under this.
+const RIGHT_HOLD_MS: u64 = 300;
+/// The eyedropper's label and ring fade in over this long (seconds) once it arms.
+const PICKER_FADE_IN: f32 = 0.14;
+/// The checkerboard shown on transparent canvas: the size of a square (screen pixels), how
+/// strongly the light and the dark squares show at the brightest moment (opacity of white / of
+/// black), and how long one fade in + fade out takes. It fades like the selection's glint
+/// breathes, and rests fully invisible for a while so the canvas can be judged as it renders.
+const CHECKER_CELL: f32 = 14.0;
+const CHECKER_LIGHT: f32 = 0.07;
+const CHECKER_DARK: f32 = 0.18;
+const CHECKER_PERIOD_S: f64 = 7.0;
+/// While only the checkerboard is animating, redraw at about this rate (it is a slow fade).
+const CHECKER_FRAME_US: i64 = 33_000;
+
+/// 0 (checkerboard invisible) .. 1 (fully shown) at time `now_us`: a cosine breath with a calm
+/// plateau at each end, so it lingers shown, lingers hidden, and eases between the two.
+fn checker_fade(now_us: i64) -> f32 {
+    let t = now_us as f64 / 1_000_000.0 / CHECKER_PERIOD_S;
+    let breath = 0.5 - 0.5 * (std::f64::consts::TAU * t).cos(); // 0..1
+    let u = ((breath - 0.12) / 0.76).clamp(0.0, 1.0);
+    (u * u * (3.0 - 2.0 * u)) as f32
+}
+
+/// Paint the checkerboard over `rect` (anchored at its top-left corner) with squares `cell` wide.
+fn draw_checker(snap: &gtk::Snapshot, rect: &graphene::Rect, cell: f32, fade: f32) {
+    if fade < 0.004 || cell <= 0.0 {
+        return;
+    }
+    let (x, y) = (rect.x(), rect.y());
+    let light = gdk::RGBA::new(1.0, 1.0, 1.0, CHECKER_LIGHT * fade);
+    let dark = gdk::RGBA::new(0.0, 0.0, 0.0, CHECKER_DARK * fade);
+    // One 2x2 tile, repeated by the GPU over the whole rectangle.
+    let tile = graphene::Rect::new(x, y, 2.0 * cell, 2.0 * cell);
+    snap.push_repeat(rect, Some(&tile));
+    snap.append_color(&light, &graphene::Rect::new(x, y, cell, cell));
+    snap.append_color(&light, &graphene::Rect::new(x + cell, y + cell, cell, cell));
+    snap.append_color(&dark, &graphene::Rect::new(x + cell, y, cell, cell));
+    snap.append_color(&dark, &graphene::Rect::new(x, y + cell, cell, cell));
+    snap.pop();
+}
 /// The selection glint, always on while something is selected: a faint tint plus soft diagonal
 /// bands drifting from the top-left towards the bottom-right of the *screen* (also when the
 /// view is mirrored), in the spirit of Minecraft's enchantment shimmer. Several layers of
@@ -142,6 +184,9 @@ pub(crate) struct State {
     right_down: bool,
     /// True only when the temporary picker was armed by a right-button hold (not the wheel button).
     right_picking: bool,
+    /// When the eyedropper's overlay first drew (`glib::monotonic_time`), 0 while it is not up:
+    /// the overlay fades in from here.
+    picking_since: i64,
     /// Invalidates delayed right-hold callbacks after release/cancel/new press.
     right_generation: u64,
     /// How the canvas is scaled on screen. Smooth by default. A future setting.
@@ -273,6 +318,7 @@ impl State {
             right_down: false,
             right_picking: false,
             right_generation: 0,
+            picking_since: 0,
             filter: FilterMode::Smooth,
             selecting: false,
             lasso: Vec::new(),
@@ -1083,12 +1129,18 @@ impl State {
         // as a slightly lighter tone than the backdrop so its extent stays visible.
         {
             let clear = gdk::RGBA::new(TRANSPARENT.0, TRANSPARENT.1, TRANSPARENT.2, 1.0);
+            let fade = checker_fade(glib::monotonic_time());
             if aligned {
                 let (px0, py0, px1, py1) = v.screen_rect(0.0, 0.0, cw as f64, ch as f64);
-                snap.append_color(&clear, &graphene::Rect::new(px0 as f32, py0 as f32, (px1 - px0) as f32, (py1 - py0) as f32));
+                let rect = graphene::Rect::new(px0 as f32, py0 as f32, (px1 - px0) as f32, (py1 - py0) as f32);
+                snap.append_color(&clear, &rect);
+                draw_checker(snap, &rect, CHECKER_CELL, fade);
             } else {
                 enter_canvas_space(snap, &v);
-                snap.append_color(&clear, &graphene::Rect::new(0.0, 0.0, cw as f32, ch as f32));
+                let rect = graphene::Rect::new(0.0, 0.0, cw as f32, ch as f32);
+                snap.append_color(&clear, &rect);
+                // (In canvas space a square is `cell / zoom` canvas pixels, so it keeps its size on screen.)
+                draw_checker(snap, &rect, CHECKER_CELL / (v.zoom as f32).max(1e-6), fade);
                 snap.restore();
             }
         }
@@ -1555,15 +1607,32 @@ mod imp {
             // The marching ants and the glint animate: redraw once per frame of the display (the
             // frame clock keeps it smooth), but only while there is a selection, so nothing is
             // redrawn while idle.
-            obj.add_tick_callback(|w, _clock| {
+            // The checkerboard on transparent canvas breathes too, but slowly: while it is all
+            // that animates, a redraw about 30 times a second is plenty, and none at all while
+            // the window is in the background.
+            let last_checker = std::cell::Cell::new(0_i64);
+            obj.add_tick_callback(move |w, clock| {
                 // (the transform's marching ants and the short messages animate too)
+                let now = glib::monotonic_time();
                 let animate = {
                     let mut st = w.imp().state.borrow_mut();
                     st.expire_notice();
-                    st.doc.selection().is_active() || st.transform.is_some() || st.notice.is_some()
+                    // (the eyedropper's overlay fades in over its first moments)
+                    let fading = st.picking && (st.picking_since == 0 || (now - st.picking_since) as f32 / 1_000_000.0 < PICKER_FADE_IN + 0.05);
+                    st.doc.selection().is_active() || st.transform.is_some() || st.notice.is_some() || fading
                 };
                 if animate {
                     w.queue_draw();
+                } else {
+                    let active = w
+                        .root()
+                        .and_then(|r| r.dynamic_cast::<gtk::Window>().ok())
+                        .map_or(true, |win| win.is_active());
+                    let frame = clock.frame_time();
+                    if active && frame - last_checker.get() >= CHECKER_FRAME_US {
+                        last_checker.set(frame);
+                        w.queue_draw();
+                    }
                 }
                 glib::ControlFlow::Continue
             });
@@ -1612,13 +1681,24 @@ mod imp {
             st.view.dpi = dpi;
             st.sync_size(w, h);
             let cursor = st.cursor_spec();
+            if !st.picking {
+                st.picking_since = 0;
+            }
             st.draw_scene(snapshot, (0.0, 0.0, w as f32, h as f32));
             if st.transform.is_some() {
                 let hud = obj.create_pango_layout(None);
                 st.draw_transform(snapshot, &hud, (w, h));
             } else if st.picking {
+                // Fades in (ease in-out) instead of popping up.
+                let now = glib::monotonic_time();
+                if st.picking_since == 0 {
+                    st.picking_since = now;
+                }
+                let t = ((now - st.picking_since) as f32 / 1_000_000.0 / PICKER_FADE_IN).clamp(0.0, 1.0);
                 let label = obj.create_pango_layout(None);
+                snapshot.push_opacity((t * t * (3.0 - 2.0 * t)) as f64);
                 st.draw_picker_overlay(snapshot, &label, (w, h));
+                snapshot.pop();
             } else if st.selecting {
                 let label = obj.create_pango_layout(Some("Lasso"));
                 st.draw_lasso_overlay(snapshot, &label, (w, h));
@@ -1684,7 +1764,7 @@ mod imp {
 
                 // Pen/button released while outside the window (or lost): end the gesture now,
                 // before this event can draw anything, so hovering back in leaves no mark.
-                if matches!(ty, E::MotionNotify | E::EnterNotify) && st.mode != Mode::Idle {
+                if matches!(ty, E::MotionNotify | E::EnterNotify | E::ButtonPress) && st.mode != Mode::Idle {
                     let mask = if st.button == 2 { gdk::ModifierType::BUTTON2_MASK } else { gdk::ModifierType::BUTTON1_MASK };
                     let held = ev.modifier_state().contains(mask);
                     if st.drop_stale_gesture(pressure_now(), held) {
@@ -1745,6 +1825,9 @@ mod imp {
                     }
                     E::MotionNotify => {
                         if let Some((sx, sy, wx, wy)) = pos {
+                            // Motion over the canvas means the pointer is in it, even if the
+                            // Enter that should have said so never came (focus changes can eat it).
+                            st.inside = true;
                             let (dx, dy) = (wx - sx, wy - sy);
                             let mut samples: Vec<Sample> = Vec::new();
                             if matches!(st.mode, Mode::Draw | Mode::Lasso) {
@@ -1760,6 +1843,15 @@ mod imp {
                     }
                     E::ButtonPress => {
                         if let (Some((_, _, wx, wy)), Some(b)) = (pos, ev.downcast_ref::<gdk::ButtonEvent>()) {
+                            // The button that runs the gesture going down again means its release was
+                            // lost (the window lost the focus, say): end the old gesture first, or
+                            // `press` would ignore this click and the canvas would stay stuck.
+                            if st.mode != Mode::Idle && b.button() == st.button {
+                                let held_button = st.button;
+                                if st.release(held_button) {
+                                    committed = true;
+                                }
+                            }
                             st.press(b.button(), wx, wy, pressure_now(), eraser);
                             cursor_changed = true;
                             // A short right-click opens the colour wheel on release. Holding it
@@ -1775,6 +1867,7 @@ mod imp {
                         if let Some(b) = ev.downcast_ref::<gdk::ButtonEvent>() {
                             if let Some((_, _, wx, wy)) = pos {
                                 st.pointer = (wx, wy); // the cursor stays where the pen was lifted
+                                st.inside = true; // (a release over the canvas: it is in)
                             }
                             if b.button() == 3 && st.right_down {
                                 st.right_down = false;
@@ -1803,7 +1896,7 @@ mod imp {
             let obj = self.obj();
             if let Some(generation) = right_hold_generation {
                 let weak = obj.downgrade();
-                glib::timeout_add_local_once(std::time::Duration::from_millis(600), move || {
+                glib::timeout_add_local_once(std::time::Duration::from_millis(RIGHT_HOLD_MS), move || {
                     if let Some(canvas) = weak.upgrade() {
                         canvas.arm_right_picker(generation);
                     }
@@ -2459,6 +2552,27 @@ impl InkCanvas {
         self.after_transform(false);
     }
 
+    /// The window lost (or got back) the focus: whatever the pointer or pen was in the middle of
+    /// will never be finished, because the button release goes to another window. End any stroke,
+    /// pan, lasso or transform drag, and forget a right-button hold, so the canvas is idle and the
+    /// colour wheel can be opened again the moment the window is back.
+    pub fn reset_input(&self) {
+        let committed = {
+            let mut st = self.imp().state.borrow_mut();
+            st.right_down = false;
+            st.right_picking = false;
+            st.right_generation = st.right_generation.wrapping_add(1);
+            let button = st.button;
+            st.release(button) // (does nothing when idle)
+        };
+        self.refresh_cursor();
+        self.queue_draw();
+        if committed {
+            self.notify_changed();
+        }
+        self.notify_tool_changed();
+    }
+
     /// Esc (or window deactivation) cancels an armed picker and any right-button hold still
     /// waiting for its safety delay. The tool that was in use is left unchanged.
     pub fn cancel_picking(&self) -> bool {
@@ -2736,5 +2850,38 @@ impl InkCanvas {
         self.notify_changed();
         self.notify_tool_changed(); // the largest brush follows the canvas size
         crate::perf::trim_memory_soon(); // give the old drawing's memory back to the OS
+    }
+}
+
+#[cfg(test)]
+mod checker_tests {
+    use super::{checker_fade, CHECKER_PERIOD_S};
+
+    #[test]
+    fn checkerboard_breathes_between_hidden_and_shown_without_jumps() {
+        let period_us = (CHECKER_PERIOD_S * 1_000_000.0) as i64;
+        let step = 10_000; // 10 ms
+        let (mut lo, mut hi, mut prev) = (1.0_f32, 0.0_f32, checker_fade(0));
+        let mut t = 0;
+        while t <= 2 * period_us {
+            let f = checker_fade(t);
+            assert!((0.0..=1.0).contains(&f), "fade {f} out of range at {t}");
+            assert!((f - prev).abs() < 0.02, "fade jumps from {prev} to {f} at {t}");
+            lo = lo.min(f);
+            hi = hi.max(f);
+            prev = f;
+            t += step;
+        }
+        assert_eq!(lo, 0.0, "it must rest fully hidden so the canvas shows as it renders");
+        assert_eq!(hi, 1.0, "and fully shown so the squares are easy to see");
+    }
+
+    #[test]
+    fn checkerboard_lingers_at_both_ends() {
+        let period_us = (CHECKER_PERIOD_S * 1_000_000.0) as i64;
+        let n = 1000;
+        let hidden = (0..n).filter(|i| checker_fade(i * period_us / n) == 0.0).count();
+        let shown = (0..n).filter(|i| checker_fade(i * period_us / n) == 1.0).count();
+        assert!(hidden > 150 && shown > 150, "hidden {hidden}, shown {shown} of {n}");
     }
 }

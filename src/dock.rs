@@ -644,6 +644,19 @@ impl Dock {
     pub fn teardown(&self) {
         self.inner.colors.teardown();
     }
+
+    /// The window lost or regained the keyboard focus (alt-tab, another window on top...). Releases
+    /// and clicks that happen meanwhile go to other windows, so anything the dock was waiting for
+    /// (a slider in hand, the wheel hanging open) would wait for ever. Put it all back to rest:
+    /// close the wheel (like a popover would on losing focus), and let the dock follow the pointer again.
+    pub fn reset_transient(&self) {
+        let me = &self.inner;
+        me.held.set(false);
+        me.colors.close(); // (tells `wheel_open` through `connect_closed` when it was open)
+        me.wheel_open.set(false);
+        me.layers_open.set(me.layers_popover.is_visible()); // (a popover closed by the focus change may not have said so)
+        me.evaluate();
+    }
 }
 
 #[allow(deprecated)] // the display-wide CSS hook is the usual way for an app-wide stylesheet

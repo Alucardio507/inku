@@ -24,7 +24,7 @@
 //!                   both with any tool. Drawing, erasing and fill only change the selection.
 //! Copy / paste ..... Ctrl+C copies the selection (or everything drawn), Ctrl+X cuts it, Ctrl+V pastes it
 //!                   as a transform in the middle of the view: copy, paste, move = duplicate.
-//! Colour picker ... hold right-click for 0.6s, then release over the canvas to sample;
+//! Colour picker ... hold right-click for 0.3s, then release over the canvas to sample;
 //!                   a short right-click opens the colour wheel; Esc cancels.
 //! Transform ....... Ctrl+T  moves / scales the selection, or the whole drawing if nothing is selected.
 //!                   Drag inside to move, drag a handle to scale (uniform; hold Shift for free,
@@ -43,7 +43,7 @@
 //! Colour .......... right click = colour wheel at the cursor (or the round button on the dock);
 //!                   its HSV / OKLCH button switches the wheel's colour model, and the field under
 //!                   it takes a pasted hex (#RRGGBB) or OKLCH (oklch(0.7 0.15 150)) colour
-//!                   Hold right-click for 0.6s, then release over a canvas pixel to sample;
+//!                   Hold right-click for 0.3s, then release over a canvas pixel to sample;
 //!                   a short right-click opens the wheel. Moving off the canvas cancels the hold.
 
 mod brushmenu;
@@ -726,15 +726,20 @@ fn build_ui(gtk_app: &gtk::Application) {
         // Space would stay "held" (and E, G... would stay deaf to key repeat) until pressed again.
         let (app, m_held, f_held, e_held, g_held, f11_held) =
             (app.clone(), m_held.clone(), f_held.clone(), e_held.clone(), g_held.clone(), f11_held.clone());
-        window.connect_is_active_notify(move |w| {
-            if !w.is_active() {
-                app.canvas.set_space(false);
-                app.canvas.set_shift(false);
-                for held in [&m_held, &f_held, &e_held, &g_held, &f11_held] {
-                    held.set(false);
-                }
-                app.canvas.cancel_picking();
+        window.connect_is_active_notify(move |_| {
+            // Both ways: leaving, the releases that follow go to another window; coming back,
+            // the pointer may have moved, clicked or let go while we were not looking. Either
+            // way nothing may be left half done, or the canvas (and with it the colour wheel,
+            // which is opened by a right-click or from the dock, both of which wait for the
+            // canvas to be idle) would stay stuck.
+            app.canvas.set_space(false);
+            app.canvas.set_shift(false);
+            for held in [&m_held, &f_held, &e_held, &g_held, &f11_held] {
+                held.set(false);
             }
+            app.canvas.cancel_picking();
+            app.canvas.reset_input();
+            app.dock.reset_transient();
         });
     }
 
