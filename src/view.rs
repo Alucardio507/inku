@@ -161,11 +161,14 @@ impl View {
         self.pin(canvas_w * 0.5, canvas_h * 0.5, view_w * 0.5, view_h * 0.5);
     }
 
-    /// Mirror around the middle of the window, so what you were looking at stays put.
+    /// Mirror the screen across the vertical (`horizontal`) or horizontal line through the screen
+    /// point (px, py): what is under that point stays under it, everything else swaps sides of
+    /// it. (With the pointer there, the picture folds over the cursor instead of the window's
+    /// middle, which is what keeps you oriented.)
     /// A mirror of the *screen* across a vertical or horizontal line turns a roll of `a`
     /// into `-a`, which is what makes it a flip of one canvas axis plus a negated roll here.
-    pub fn toggle_flip(&mut self, horizontal: bool, view_w: f64, view_h: f64) {
-        let (cx, cy) = self.to_canvas(view_w * 0.5, view_h * 0.5);
+    pub fn toggle_flip(&mut self, horizontal: bool, px: f64, py: f64) {
+        let (cx, cy) = self.to_canvas(px, py);
         if horizontal {
             self.flip_x = !self.flip_x;
         } else {
@@ -173,7 +176,7 @@ impl View {
         }
         self.angle = (-self.angle).rem_euclid(360.0);
         self.roll_raw = (-self.roll_raw).rem_euclid(360.0);
-        self.pin(cx, cy, view_w * 0.5, view_h * 0.5);
+        self.pin(cx, cy, px, py);
     }
 }
 
@@ -266,7 +269,7 @@ mod tests {
         v.set_angle(30.0);
         v.set_offset(300.0, 100.0);
         let p = v.to_screen(123.0, 456.0);
-        v.toggle_flip(true, 800.0, 600.0);
+        v.toggle_flip(true, 400.0, 300.0);
         // The point is where the mirrored screen says it should be: (800 - x, y), give or
         // take the whole-pixel rounding of the offset.
         let q = v.to_screen(123.0, 456.0);

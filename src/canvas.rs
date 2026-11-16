@@ -31,6 +31,8 @@ use gtk::{gdk, glib, graphene, gsk, prelude::*, subclass::prelude::*};
 use std::cell::RefCell;
 use std::rc::Rc;
 
+/// A mouse is ignored (while idle) for this long after the pen last moved or hovered.
+const PEN_PRIORITY_US: i64 = 800_000;
 const ZOOM_SPEED: f64 = 0.2; // per wheel notch, exponential
 const BRUSH_SPEED: f64 = 0.15; // Ctrl+wheel, per notch, exponential
 const ROLL_STEP: f64 = 3.0; // Ctrl+Shift+wheel, degrees per notch
@@ -215,6 +217,9 @@ pub(crate) struct State {
     pointer: (f64, f64),
     inside: bool,
     hover_eraser: bool,
+    /// When a pen last said anything (`glib::monotonic_time`), 0 if never: a mouse that moves
+    /// just after is not allowed to drag the cursor away from the pen.
+    pen_seen: i64,
     stroke: Option<Stroke>,
     pressure: f64,
     saved_id: u64,
@@ -398,6 +403,7 @@ impl State {
             pointer: (0.0, 0.0),
             inside: false,
             hover_eraser: false,
+            pen_seen: 0,
             stroke: None,
             pressure: 0.0,
             saved_id,
@@ -1823,6 +1829,19 @@ mod imp {
             let mut finish_right_pick = false;
             {
                 let mut st = self.state.borrow_mut();
+                let now = glib::monotonic_time();
+                if pen {
+                    st.pen_seen = now;
+                } else if matches!(ty, E::MotionNotify | E::EnterNotify | E::LeaveNotify)
+                    && st.mode == Mode::Idle
+                    && st.pen_seen != 0
+                    && now - st.pen_seen < PEN_PRIORITY_US
+                {
+                    // A mouse (or touchpad) sharing the window with the pen, say the hand that holds
+                    // Ctrl and turns the wheel: its position, enter and leave must not move the
+                    // brush cursor away from the pen, nor switch the eraser end off.
+                    return glib::Propagation::Proceed;
+                }
                 st.hover_eraser = eraser;
                 st.shift = ev.modifier_state().contains(gdk::ModifierType::SHIFT_MASK);
                 let before = (st.color, st.picking, st.tool, st.selecting, st.doc.layer_count());
@@ -2290,14 +2309,16 @@ impl InkCanvas {
         self.queue_draw();
     }
 
-    /// Mirror the view: horizontally (M) or vertically (Shift+M). Ignored mid-gesture.
+    /// Mirror the view: horizontally (M) or vertically (Shift+M), around the cursor. Ignored mid-gesture.
     pub fn flip(&self, horizontal: bool) {
         {
             let mut st = self.imp().state.borrow_mut();
             if st.mode != Mode::Idle {
                 return;
             }
-            st.view.toggle_flip(horizontal, self.width() as f64, self.height() as f64);
+            // Fold the picture over the cursor (the window's middle when it is not over the canvas).
+            let (px, py) = if st.inside { st.pointer } else { (self.width() as f64 * 0.5, self.height() as f64 * 0.5) };
+            st.view.toggle_flip(horizontal, px, py);
         }
         self.queue_draw();
     }
@@ -2818,6 +2839,7 @@ impl InkCanvas {
         if changed {
             self.refresh_cursor();
             self.queue_draw();
+            self.notify_changed(); // (the layer's name is in the title)
             self.notify_tool_changed();
         }
     }
@@ -2894,6 +2916,11 @@ impl InkCanvas {
         let st = self.imp().state.borrow();
         let fit = st.exact_fit(self.width(), self.height());
         (self.width() > 0 && self.height() > 0 && fit.is_finite() && fit > 0.0).then(|| st.view.zoom / fit * 100.0)
+    }
+
+    /// Name of the selected layer, if there is one (for the title bar).
+    pub fn active_layer_name(&self) -> Option<String> {
+        self.layers().into_iter().find(|l| l.selected).map(|l| l.name).filter(|n| !n.trim().is_empty())
     }
 
     /// Name of the active tool when it isn't the plain pen (for the title bar).

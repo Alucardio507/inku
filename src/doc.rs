@@ -1390,23 +1390,37 @@ impl Doc {
         self.edit_selection(|selection| *selection = alpha)
     }
 
-    /// "Invert" the layer's colours: turn every colour's hue by 180 degrees, keeping its
-    /// lightness and saturation (a red becomes cyan, a dark blue a dark yellow, greys stay as
-    /// they are), and every pixel's alpha. In HSL that turn is `c -> max + min - c` on each
-    /// channel, which is just as true for the premultiplied values the tiles hold (all three
-    /// scale with alpha), so no division is needed. One ordinary, undoable document edit.
+    /// Invert the layer's colours the way the eye sees them: in OKLCH the hue turns by 180 degrees
+    /// and the lightness is flipped (light becomes dark, black becomes white), the chroma stays,
+    /// and every pixel keeps its alpha. A colour that falls outside sRGB is clipped. One
+    /// ordinary, undoable document edit. (Flat areas are converted once: the result for a colour
+    /// is remembered.)
     pub fn invert_colors(&mut self) -> bool {
+        use crate::color::{oklch_to_rgb, rgb_to_oklch};
+        use std::collections::HashMap;
         self.end_stroke();
         self.begin_stroke();
+        let mut memo: HashMap<u32, (u8, u8, u8)> = HashMap::new();
         let ids: Vec<usize> = self.tiles.iter().enumerate().filter_map(|(i, t)| t.as_ref().map(|_| i)).collect();
         for idx in ids {
             let tile = self.tile_for_write(idx, IRect { x0: 0, y0: 0, x1: BUF, y1: BUF });
             for value in &mut tile.pix {
                 let [r, g, b, a] = value.to_ne_bytes();
-                if a != 0 {
-                    let sum = r.max(g).max(b) as u16 + r.min(g).min(b) as u16; // never below any channel, never above 2a
-                    *value = u32::from_ne_bytes([(sum - r as u16) as u8, (sum - g as u16) as u8, (sum - b as u16) as u8, a]);
+                if a == 0 {
+                    continue;
                 }
+                // The tiles are premultiplied: back to straight colour, convert, and back.
+                let straight = |c: u8| if a == 255 { c } else { ((c as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8 };
+                let premul = |c: u8| if a == 255 { c } else { ((c as u32 * a as u32 + 127) / 255) as u8 };
+                let (sr, sg, sb) = (straight(r), straight(g), straight(b));
+                if memo.len() > 1_000_000 {
+                    memo.clear();
+                }
+                let (nr, ng, nb) = *memo.entry((sr as u32) << 16 | (sg as u32) << 8 | sb as u32).or_insert_with(|| {
+                    let (l, c, h) = rgb_to_oklch((sr, sg, sb));
+                    oklch_to_rgb(1.0 - l, c, (h + 0.5).rem_euclid(1.0))
+                });
+                *value = u32::from_ne_bytes([premul(nr), premul(ng), premul(nb), a]);
             }
         }
         self.end_stroke()
