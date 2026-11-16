@@ -36,6 +36,11 @@ const PEN_PRIORITY_US: i64 = 800_000;
 const ZOOM_SPEED: f64 = 0.2; // per wheel notch, exponential
 const BRUSH_SPEED: f64 = 0.15; // Ctrl+wheel, per notch, exponential
 const ROLL_STEP: f64 = 3.0; // Ctrl+Shift+wheel, degrees per notch
+/// Ctrl+Alt+drag brush resize: how far (screen px) the pointer travels from the brush's centre
+/// to go from the smallest to the biggest brush. A share of the window, within these bounds.
+const RESIZE_SPAN_MIN: f64 = 140.0;
+const RESIZE_SPAN_MAX: f64 = 360.0;
+const RESIZE_FADE_IN: f32 = 0.14; // seconds, the guide fades in
 /// Tiles of a rolled (not quarter-turned) view overlap by this many screen pixels on their far
 /// edges: GSK anti-aliases the edge of a rotated clip, and two half-covered edges side by side
 /// would let the white paper show through as a hairline.
@@ -163,6 +168,48 @@ pub(crate) enum Mode {
     Lasso,
     /// Moving or scaling the floating picture (transform tool).
     Xform,
+    /// Ctrl+Alt + press and drag: the pointer is locked in place and its movement sets the
+    /// brush size (see `Resize`).
+    Resize,
+}
+
+/// A brush resize by dragging (Ctrl+Alt + press). The brush stays put at `anchor`; the pointer's
+/// movement drives a virtual knob `v` (screen px from the anchor) and the knob's distance from
+/// the anchor sets the size on a logarithmic scale, from the smallest brush at the centre to
+/// the biggest at `span`: away from the centre grows, towards it shrinks. The knob starts where
+/// the current size says it should be, so nothing jumps when the gesture begins.
+#[derive(Clone, Copy)]
+struct Resize {
+    tool: Tool,
+    anchor: (f64, f64),
+    /// Where the real pointer was at the last event (the knob moves by the difference).
+    last: (f64, f64),
+    v: (f64, f64),
+    /// Unit vector of the knob, kept when it passes through the centre (length 0).
+    dir: (f64, f64),
+    span: f64,
+    /// Brush size in pixels at the centre and at `span`, and the tool's base width.
+    min_px: f64,
+    max_px: f64,
+    base: f64,
+    /// `glib::monotonic_time` at the start: the guide fades in from here.
+    started: i64,
+}
+
+impl Resize {
+    /// Brush size (px) for a knob distance.
+    fn px_at(&self, len: f64) -> f64 {
+        self.min_px * (self.max_px / self.min_px).powf((len / self.span).clamp(0.0, 1.0))
+    }
+
+    /// Knob distance for a brush size (px).
+    fn len_of(&self, px: f64) -> f64 {
+        self.span * ((px / self.min_px).ln() / (self.max_px / self.min_px).ln()).clamp(0.0, 1.0)
+    }
+
+    fn len(&self) -> f64 {
+        self.v.0.hypot(self.v.1)
+    }
 }
 
 /// Everything mutable lives here, behind one RefCell.
@@ -212,6 +259,8 @@ pub(crate) struct State {
     /// A short message for the user and when it was shown (`glib::monotonic_time`).
     notice: Option<(String, i64)>,
     mode: Mode,
+    /// The Ctrl+Alt+drag brush resize in progress (`Some` exactly while `mode` is `Resize`).
+    resize: Option<Resize>,
     button: u32, // button that started the current Draw/Pan
     space: bool,
     pan_anchor: (f64, f64), // canvas point that was under the pointer when the pan began
@@ -358,6 +407,23 @@ fn enter_canvas_space(snap: &gtk::Snapshot, v: &View) {
     snap.scale(v.sx() as f32, v.sy() as f32);
 }
 
+/// A circle as a closed polyline path, in whatever space the snapshot is in.
+fn circle_path(cx: f32, cy: f32, r: f32) -> gsk::Path {
+    let n = ((r * 0.6) as usize).clamp(32, 200);
+    let b = gsk::PathBuilder::new();
+    for i in 0..n {
+        let a = i as f32 * std::f32::consts::TAU / n as f32;
+        let (x, y) = (cx + r * a.cos(), cy + r * a.sin());
+        if i == 0 {
+            b.move_to(x, y);
+        } else {
+            b.line_to(x, y);
+        }
+    }
+    b.close();
+    b.to_path()
+}
+
 /// A filled rounded rectangle.
 fn rounded(snap: &gtk::Snapshot, r: graphene::Rect, radius: f32, fill: &gdk::RGBA) {
     snap.push_rounded_clip(&gsk::RoundedRect::from_rect(r, radius));
@@ -414,6 +480,7 @@ impl State {
             xform_action: None,
             notice: None,
             mode: Mode::Idle,
+            resize: None,
             button: 0,
             space: false,
             pan_anchor: (0.0, 0.0),
@@ -525,6 +592,9 @@ impl State {
 
     /// The tool the next touch would use: the pen's eraser end if it hovers, else the selected tool.
     fn hover_tool(&self) -> Tool {
+        if let Some(r) = self.resize.as_ref() {
+            return r.tool; // a resize keeps the tool it began with, whatever the pen does meanwhile
+        }
         if self.hover_eraser { Tool::Eraser } else { self.tool }
     }
 
@@ -582,6 +652,86 @@ impl State {
 
     // ---- input -------------------------------------------------------------
 
+    /// Can a Ctrl+Alt press start a brush resize right now? Only where a brush is what a plain
+    /// press would use (not while selecting, transforming, picking a colour or panning).
+    fn can_start_resize(&self) -> bool {
+        self.mode == Mode::Idle && self.transform.is_none() && !self.picking && !self.selecting && !self.space
+    }
+
+    /// Start a brush resize at screen point (x, y): lock the brush there and put the knob where
+    /// the current size is. The knob points the way with the most room for the pointer to go
+    /// both ways (bigger further along it, smaller back towards the centre).
+    fn begin_resize(&mut self, x: f64, y: f64, eraser: bool) {
+        let tool = if eraser { Tool::Eraser } else { self.tool };
+        let base = tool.style().default_width;
+        let (lo, hi) = self.scale_range(tool);
+        let (w, h) = (self.last_size.0 as f64, self.last_size.1 as f64);
+        let span = (0.42 * w.min(h)).clamp(RESIZE_SPAN_MIN, RESIZE_SPAN_MAX);
+        let mut r = Resize {
+            tool,
+            anchor: (x, y),
+            last: (x, y),
+            v: (0.0, 0.0),
+            dir: (1.0, 0.0),
+            span,
+            min_px: lo * base,
+            max_px: hi * base,
+            base,
+            started: glib::monotonic_time(),
+        };
+        let len = r.len_of(self.settings[tool.index()].scale * base);
+        // How far a ray from (x, y) along (dx, dy) runs before it leaves the window.
+        let room = |dx: f64, dy: f64| {
+            let axis = |p: f64, d: f64, size: f64| {
+                if d > 1e-9 {
+                    (size - p).max(0.0) / d
+                } else if d < -1e-9 {
+                    p.max(0.0) / -d
+                } else {
+                    f64::INFINITY
+                }
+            };
+            axis(x, dx, w).min(axis(y, dy, h))
+        };
+        let (grow, shrink) = ((span - len).max(1.0), len.max(1.0));
+        let mut best = (f64::NEG_INFINITY, (1.0, 0.0));
+        for i in 0..16 {
+            let a = i as f64 * std::f64::consts::TAU / 16.0;
+            let d = (a.cos(), a.sin());
+            let score = (room(d.0, d.1) / grow).min(room(-d.0, -d.1) / shrink);
+            if score > best.0 + 1e-6 {
+                best = (score, d); // (on a tie the earlier direction stays: right, then clockwise)
+            }
+        }
+        r.dir = best.1;
+        r.v = (r.dir.0 * len, r.dir.1 * len);
+        self.pointer = (x, y);
+        self.inside = true;
+        self.resize = Some(r);
+        self.mode = Mode::Resize;
+        self.button = 1;
+    }
+
+    /// The pointer moved during a resize: the knob moves with it (it stops at the biggest size
+    /// but follows the pointer back at once), and the brush takes the size the knob stands for.
+    fn resize_drag(&mut self, x: f64, y: f64) {
+        let Some(mut r) = self.resize else { return };
+        let mut v = (r.v.0 + x - r.last.0, r.v.1 + y - r.last.1);
+        r.last = (x, y);
+        let len = v.0.hypot(v.1);
+        if len > r.span {
+            v = (v.0 * r.span / len, v.1 * r.span / len);
+        }
+        r.v = v;
+        let len = r.len();
+        if len > 1e-3 {
+            r.dir = (v.0 / len, v.1 / len);
+        }
+        let (tool, px, base) = (r.tool, r.px_at(len), r.base);
+        self.resize = Some(r);
+        self.set_scale(tool, px / base);
+    }
+
     fn press(&mut self, button: u32, x: f64, y: f64, pressure: Option<f64>, eraser: bool) {
         self.pointer = (x, y);
         self.inside = true;
@@ -624,10 +774,15 @@ impl State {
     /// `samples` are oldest -> newest; the last one is the event's own position.
     fn motion(&mut self, samples: &[Sample]) {
         let Some(&(x, y, _)) = samples.last() else { return };
+        if self.mode == Mode::Resize {
+            // The brush stays where the gesture began; only the knob follows the pointer.
+            self.resize_drag(x, y);
+            return;
+        }
         self.pointer = (x, y);
         self.inside = true;
         match self.mode {
-            Mode::Idle => {}
+            Mode::Idle | Mode::Resize => {}
             Mode::Draw => {
                 let State { doc, view, stroke, pressure, .. } = self;
                 if let Some(s) = stroke.as_mut() {
@@ -672,8 +827,13 @@ impl State {
             return false;
         }
         let (was_draw, was_lasso, was_xform) = (self.mode == Mode::Draw, self.mode == Mode::Lasso, self.mode == Mode::Xform);
+        let was_resize = self.mode == Mode::Resize;
         self.mode = Mode::Idle;
         self.stroke = None;
+        if was_resize {
+            self.resize = None; // the size stays; the brush goes back to following the pointer
+            return false;
+        }
         if was_xform {
             // The pen / mouse let go: this is a place worth coming back to (an undo step).
             if let Some(t) = self.transform.as_mut() {
@@ -700,7 +860,7 @@ impl State {
     fn drop_stale_gesture(&mut self, pressure: Option<f64>, held: bool) -> bool {
         let stale = match (self.mode, pressure) {
             (Mode::Idle, _) => false,
-            (Mode::Draw | Mode::Lasso | Mode::Xform, Some(p)) => p <= 0.0, // pen: no pressure = tip is not touching
+            (Mode::Draw | Mode::Lasso | Mode::Xform | Mode::Resize, Some(p)) => p <= 0.0, // pen: no pressure = tip is not touching
             (Mode::Pan, Some(_)) => false,     // pen barrel-button pan: pressure says nothing
             (_, None) => !held,                // mouse: the button mask is reliable
         };
@@ -1158,7 +1318,8 @@ impl State {
         };
         // Hovering (no pressure) shows the default size; touching follows pressure.
         let width = pressure.map_or(st.default_width, |p| st.width(p));
-        Some((self.pointer.0, self.pointer.1, brush_px(width), st.roundness))
+        let (x, y) = self.resize.map_or(self.pointer, |r| r.anchor); // locked while resizing
+        Some((x, y, brush_px(width), st.roundness))
     }
 
     /// The tool the cursor is showing: the one drawing right now, else the one a touch would use.
@@ -1539,6 +1700,155 @@ impl State {
 
     /// The selection tool's cursor: a dot (changes while pressed), its name, and the lasso
     /// being dragged.
+    /// The guide of a Ctrl+Alt+drag resize, over the brush outline (which is drawn at the true
+    /// size at the locked spot): a track from the brush's centre with ticks at 1, 2, 5, 10, 20...
+    /// px (it is logarithmic, so small sizes get as much room as big ones), a dashed circle at the
+    /// knob's distance, an arrow from the centre to the knob, chevrons showing which way is
+    /// bigger and which smaller, and a card with the size. The knob glows amber at either end.
+    fn draw_resize_guide(&self, snap: &gtk::Snapshot, label: &gtk::pango::Layout, widget: (i32, i32)) {
+        let Some(r) = self.resize else { return };
+        let now = glib::monotonic_time();
+        let t = ((now - r.started) as f32 / 1_000_000.0 / RESIZE_FADE_IN).clamp(0.0, 1.0);
+        let (ax, ay) = (r.anchor.0 as f32, r.anchor.1 as f32);
+        let (ux, uy) = (r.dir.0 as f32, r.dir.1 as f32); // along the track, outwards
+        let (nx, ny) = (-uy, ux); // across it
+        let (len, span) = (r.len() as f32, r.span as f32);
+        let at = |d: f32, off: f32| (ax + ux * d + nx * off, ay + uy * d + ny * off);
+        let rgba = |c: (f32, f32, f32), a: f32| gdk::RGBA::new(c.0, c.1, c.2, a);
+        let (white, black, accent, amber) = ((1.0, 1.0, 1.0), (0.0, 0.0, 0.0), ACCENT, (1.0, 0.72, 0.42));
+        let line = |pts: &[(f32, f32)], width: f32, c: gdk::RGBA| {
+            let b = gsk::PathBuilder::new();
+            for (i, p) in pts.iter().enumerate() {
+                if i == 0 {
+                    b.move_to(p.0, p.1);
+                } else {
+                    b.line_to(p.0, p.1);
+                }
+            }
+            let stroke = gsk::Stroke::new(width);
+            stroke.set_line_cap(gsk::LineCap::Round);
+            stroke.set_line_join(gsk::LineJoin::Round);
+            snap.append_stroke(&b.to_path(), &stroke, &c);
+        };
+        // The labels go on the side of the track facing the middle of the window, the size card
+        // on the other, so neither runs off the edge nor onto the other.
+        let side = if (widget.0 as f32 * 0.5 - ax) * nx + (widget.1 as f32 * 0.5 - ay) * ny >= 0.0 { 1.0 } else { -1.0 };
+
+        snap.push_opacity((t * t * (3.0 - 2.0 * t)) as f64); // ease in-out
+
+        // The track, and its ticks.
+        let (a, b) = (at(0.0, 0.0), at(span, 0.0));
+        line(&[a, b], 7.0, rgba(black, 0.30));
+        line(&[a, b], 3.0, rgba(white, 0.22));
+        let mut decade = 1.0_f64;
+        'ticks: loop {
+            for m in [1.0, 2.0, 5.0] {
+                let px = m * decade;
+                if px > r.max_px {
+                    break 'ticks;
+                }
+                let d = r.len_of(px) as f32;
+                let major = m == 1.0;
+                let half = if major { 7.0 } else { 4.0 };
+                let tick = [at(d, -half), at(d, half)];
+                line(&tick, 3.0, rgba(black, 0.35));
+                line(&tick, 1.2, rgba(white, if major { 0.85 } else { 0.5 }));
+                if major {
+                    let name = if px >= 1000.0 { format!("{}k", (px / 1000.0) as i64) } else { format!("{}", px as i64) };
+                    label.set_markup(&format!("<span size=\"x-small\" foreground=\"#c4c9d0\">{name}</span>"));
+                    let (tw, th) = label.pixel_size();
+                    let (cx, cy) = at(d, side * 17.0);
+                    snap.save();
+                    snap.translate(&graphene::Point::new(cx - tw as f32 * 0.5, cy - th as f32 * 0.5));
+                    snap.append_layout(label, &rgba(white, 0.9));
+                    snap.restore();
+                }
+            }
+            decade *= 10.0;
+        }
+
+        // The circle the knob is on, and the arrow from the centre to it.
+        if len > 8.0 {
+            let ring = circle_path(ax, ay, len);
+            snap.append_stroke(&ring, &gsk::Stroke::new(3.0), &rgba(black, 0.18));
+            let dashed = gsk::Stroke::new(1.2);
+            dashed.set_dash(&[5.0, 5.0]);
+            snap.append_stroke(&ring, &dashed, &rgba(white, 0.45));
+        }
+        if len > 22.0 {
+            let shaft = [at(4.0, 0.0), at(len - 10.0, 0.0)];
+            line(&shaft, 6.0, rgba(black, 0.45));
+            line(&shaft, 3.0, rgba(accent, 1.0));
+        }
+
+        // Which way is bigger, which smaller: two chevrons that nudge that way and back.
+        let nudge = ((now as f64 / 1_000_000.0) * std::f64::consts::TAU / 1.2).sin() as f32 * 2.5;
+        let chevron = |c: (f32, f32), dir: (f32, f32)| {
+            let s = 5.5_f32;
+            let (px, py) = (-dir.1, dir.0);
+            let tip = (c.0 + dir.0 * s * 0.7, c.1 + dir.1 * s * 0.7);
+            let w1 = (c.0 - dir.0 * s * 0.5 + px * s, c.1 - dir.1 * s * 0.5 + py * s);
+            let w2 = (c.0 - dir.0 * s * 0.5 - px * s, c.1 - dir.1 * s * 0.5 - py * s);
+            line(&[w1, tip, w2], 5.0, rgba(black, 0.35));
+            line(&[w1, tip, w2], 2.4, rgba(white, 0.95));
+        };
+        if len < span - 14.0 {
+            chevron(at(len + 26.0 + nudge, 0.0), (ux, uy));
+        }
+        if len > 40.0 {
+            chevron(at(len - 26.0 - nudge, 0.0), (-ux, -uy));
+        }
+
+        // The knob.
+        let (kx, ky) = at(len, 0.0);
+        let at_limit = len >= span - 0.5 || len <= 0.5;
+        let glow = 30.0_f32;
+        let tint = if at_limit { amber } else { accent };
+        let stops = [
+            gsk::ColorStop::new(0.0, rgba(tint, 0.55)),
+            gsk::ColorStop::new(0.5, rgba(tint, 0.18)),
+            gsk::ColorStop::new(1.0, rgba(tint, 0.0)),
+        ];
+        snap.append_radial_gradient(
+            &graphene::Rect::new(kx - glow, ky - glow, 2.0 * glow, 2.0 * glow),
+            &graphene::Point::new(kx, ky),
+            glow,
+            glow,
+            0.0,
+            1.0,
+            &stops,
+        );
+        for (rad, c) in [(11.0_f32, rgba(black, 0.55)), (9.5, rgba(white, 1.0)), (5.5, rgba(tint, 1.0))] {
+            rounded(snap, graphene::Rect::new(kx - rad, ky - rad, 2.0 * rad, 2.0 * rad), rad, &c);
+        }
+
+        // The size, in a card beside the knob.
+        let px = brush_px(self.style(r.tool).default_width);
+        let mut markup = String::new();
+        if r.tool != Tool::Pen {
+            markup += &format!("<span size=\"small\" foreground=\"#9aa0a6\">{}</span>\n", r.tool.label());
+        }
+        markup += &format!("<span size=\"large\" foreground=\"#ffffff\"><b>{px}</b></span><span foreground=\"#9aa0a6\"> px</span>");
+        if at_limit {
+            let word = if len <= 0.5 { "smallest" } else { "largest" };
+            markup += &format!("\n<span size=\"small\" foreground=\"#ffb86b\">{word}</span>");
+        }
+        label.set_markup(&markup);
+        let (tw, th) = label.pixel_size();
+        let (pad, w, h) = (9.0_f32, tw as f32 + 18.0, th as f32 + 18.0);
+        let off = 26.0 + 0.5 * (nx.abs() * w + ny.abs() * h);
+        let (cx, cy) = at(len, -side * off);
+        let rx = (cx - w * 0.5).min(widget.0 as f32 - w - 6.0).max(6.0);
+        let ry = (cy - h * 0.5).min(widget.1 as f32 - h - 6.0).max(6.0);
+        card(snap, graphene::Rect::new(rx, ry, w, h), 12.0);
+        snap.save();
+        snap.translate(&graphene::Point::new(rx + pad, ry + pad));
+        snap.append_layout(label, &rgba(white, 1.0));
+        snap.restore();
+
+        snap.pop();
+    }
+
     fn draw_lasso_overlay(&self, snap: &gtk::Snapshot, label: &gtk::pango::Layout, widget: (i32, i32)) {
         let v = self.view;
         let z = v.zoom as f32;
@@ -1783,7 +2093,7 @@ mod imp {
                     st.expire_notice();
                     // (the eyedropper's overlay fades in over its first moments)
                     let fading = st.picking && (st.picking_since == 0 || (now - st.picking_since) as f32 / 1_000_000.0 < PICKER_FADE_IN + 0.05);
-                    st.doc.selection().is_active() || st.transform.is_some() || st.notice.is_some() || fading || st.hint.live
+                    st.doc.selection().is_active() || st.transform.is_some() || st.notice.is_some() || fading || st.hint.live || st.mode == Mode::Resize
                 };
                 if animate {
                     w.queue_draw();
@@ -1869,10 +2179,15 @@ mod imp {
                 st.draw_lasso_overlay(snapshot, &label, (w, h));
             } else if let Some(c) = cursor {
                 st.draw_cursor(snapshot, c);
-                let cursor_tool = st.cursor_tool();
-                if cursor_tool != Tool::Pen {
+                if st.mode == Mode::Resize {
                     let label = obj.create_pango_layout(None);
-                    st.draw_tool_tag(snapshot, &label, (w, h), c, cursor_tool.label());
+                    st.draw_resize_guide(snapshot, &label, (w, h)); // (it names the tool itself)
+                } else {
+                    let cursor_tool = st.cursor_tool();
+                    if cursor_tool != Tool::Pen {
+                        let label = obj.create_pango_layout(None);
+                        st.draw_tool_tag(snapshot, &label, (w, h), c, cursor_tool.label());
+                    }
                 }
             }
             if st.notice.is_some() {
@@ -1921,6 +2236,7 @@ mod imp {
             let mut color_request = None;
             let mut right_hold_generation = None;
             let mut finish_right_pick = false;
+            let resized;
             {
                 let mut st = self.state.borrow_mut();
                 let now = glib::monotonic_time();
@@ -1938,8 +2254,17 @@ mod imp {
                 }
                 st.hover_eraser = eraser;
                 st.shift = ev.modifier_state().contains(gdk::ModifierType::SHIFT_MASK);
+                let resize_keys = ev.modifier_state().contains(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK);
+                let was_resizing = st.mode == Mode::Resize;
                 let before = (st.color, st.picking, st.tool, st.selecting, st.doc.layer_count());
 
+                // Ctrl or Alt let go while the button is still down (or the release never reached
+                // us): the resize is over. Further movement then does nothing until the next press.
+                if st.mode == Mode::Resize && !resize_keys && matches!(ty, E::MotionNotify | E::EnterNotify | E::ButtonPress) {
+                    let b = st.button;
+                    st.release(b);
+                    cursor_changed = true;
+                }
                 // Pen/button released while outside the window (or lost): end the gesture now,
                 // before this event can draw anything, so hovering back in leaves no mark.
                 if matches!(ty, E::MotionNotify | E::EnterNotify | E::ButtonPress) && st.mode != Mode::Idle {
@@ -2030,7 +2355,11 @@ mod imp {
                                     committed = true;
                                 }
                             }
-                            st.press(b.button(), wx, wy, pressure_now(), eraser);
+                            if b.button() == 1 && resize_keys && st.can_start_resize() {
+                                st.begin_resize(wx, wy, eraser); // Ctrl+Alt+press: lock the brush, drag to resize
+                            } else {
+                                st.press(b.button(), wx, wy, pressure_now(), eraser);
+                            }
                             cursor_changed = true;
                             // A short right-click opens the colour wheel on release. Holding it
                             // for the safety delay arms the temporary eyedropper instead.
@@ -2070,6 +2399,7 @@ mod imp {
                     cursor_changed = true;
                 }
                 tool_changed = before != (st.color, st.picking, st.tool, st.selecting, st.doc.layer_count());
+                resized = was_resizing || st.mode == Mode::Resize; // the size may have changed
             }
             let obj = self.obj();
             if let Some(generation) = right_hold_generation {
@@ -2093,6 +2423,8 @@ mod imp {
             if tool_changed {
                 obj.notify_changed(); // the title shows the tool
                 obj.notify_tool_changed();
+            } else if resized {
+                obj.notify_tool_changed(); // the dock's size slider follows
             }
             let action = self.state.borrow_mut().xform_action.take();
             match action {
@@ -2378,6 +2710,25 @@ impl InkCanvas {
         }
         self.refresh_cursor();
         self.queue_draw();
+    }
+
+    /// Ctrl or Alt went up: a brush resize in progress ends (the button may still be down).
+    pub fn end_resize(&self) {
+        let ended = {
+            let mut st = self.imp().state.borrow_mut();
+            if st.mode != Mode::Resize {
+                false
+            } else {
+                let b = st.button;
+                st.release(b);
+                true
+            }
+        };
+        if ended {
+            self.refresh_cursor();
+            self.queue_draw();
+            self.notify_tool_changed();
+        }
     }
 
     /// Home: roll back to upright and fit the whole canvas in the window.

@@ -33,6 +33,11 @@
 //!                   neighbour. Each let-go of the pen / mouse is a step: Ctrl+Z / Ctrl+Y walk them.
 //!                   Enter applies (one undo step), Esc cancels. Pan and zoom work meanwhile.
 //! Brush size ...... Ctrl + scroll wheel (also during a stroke), or [ and ]; 1px up to the whole canvas
+//!                   Or hold Ctrl+Alt and press (pen down / left button): the brush locks in place
+//!                   and a guide appears. Move away from the brush to grow it, towards it to shrink
+//!                   it; the guide's scale is logarithmic, so one sweep covers 1px to the biggest
+//!                   brush and small sizes stay easy to hit. Let go of the pen / button, or of
+//!                   Ctrl or Alt, to finish.
 //! Fill ............ F  (flood-fill the area under the cursor with the active brush)
 //! Fullscreen ...... F11  (toggle)
 //! Window .......... no visible title bar: the strip along the top edge still drags the window
@@ -727,6 +732,8 @@ fn build_ui(gtk_app: &gtk::Application) {
         keys.connect_key_released(move |_, key, _, _| match key.to_lower() {
             gdk::Key::space => app.canvas.set_space(false),
             gdk::Key::Shift_L | gdk::Key::Shift_R => app.canvas.set_shift(false),
+            // Ctrl or Alt up ends a Ctrl+Alt+drag brush resize.
+            gdk::Key::Control_L | gdk::Key::Control_R | gdk::Key::Alt_L | gdk::Key::Alt_R => app.canvas.end_resize(),
             gdk::Key::m => m_held.set(false),
             gdk::Key::f => f_held.set(false),
             gdk::Key::e => e_held.set(false),
