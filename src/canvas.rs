@@ -1211,7 +1211,7 @@ impl State {
     /// Backdrop, paper and tiles for the screen region (x0, y0, x1, y1).
     /// With the canvas out of the window, a soft glow rises from the window's edge where the
     /// canvas lies (the point where the line from the window's middle to the canvas's middle
-    /// leaves the window, so it follows any angle, corners included), with a tiny chevron
+    /// leaves the window, so it follows any angle, corners included)
     /// pointing the way. It fades in as the canvas leaves, grows a little with the distance, and
     /// fades out again (still pointing where it was) when the canvas comes back into view.
     fn draw_offscreen_hint(&mut self, snap: &gtk::Snapshot, (w, h): (i32, i32)) {
