@@ -198,6 +198,7 @@ pub(crate) struct State {
     lasso: Vec<(f64, f64)>,
     /// Vector paths of the selection, rebuilt when it changes.
     sel_cache: Option<SelCache>,
+    hint: Hint,
     /// The glint of the floating picture's outline, rebuilt only when the transform moves.
     xform_glint: RefCell<Option<((Xf, usize, usize), SelCache)>>,
     /// The transform tool (Ctrl+T) is running: the picked-up pixels float over the canvas.
@@ -244,6 +245,21 @@ struct SelCache {
     /// node it sees again, while a fresh node (new fills, new strokes) is rasterised from scratch
     /// on the CPU each frame: with a selection that was most of the frame time.
     nodes: RefCell<SelNodes>,
+}
+
+/// The off-screen direction hint's state (see `draw_offscreen_hint`).
+#[derive(Clone, Copy, Default)]
+struct Hint {
+    /// How much of it shows now, 0..1 (eased towards what the distance asks for).
+    level: f32,
+    /// When it was last drawn (`glib::monotonic_time`); 0 while it is not showing.
+    last: i64,
+    /// Unit vector on screen from the window's middle to the canvas's, as last seen.
+    dir: (f32, f32),
+    /// 0 = just out of view .. 1 = very far.
+    far: f32,
+    /// Showing or fading: the frame clock should keep redrawing.
+    live: bool,
 }
 
 #[derive(Default)]
@@ -390,6 +406,7 @@ impl State {
             selecting: false,
             lasso: Vec::new(),
             sel_cache: None,
+            hint: Hint::default(),
             xform_glint: RefCell::new(None),
             transform: None,
             clip: None,
@@ -1192,6 +1209,82 @@ impl State {
     }
 
     /// Backdrop, paper and tiles for the screen region (x0, y0, x1, y1).
+    /// With the canvas out of the window, a soft glow rises from the window's edge where the
+    /// canvas lies (the point where the line from the window's middle to the canvas's middle
+    /// leaves the window, so it follows any angle, corners included), with a tiny chevron
+    /// pointing the way. It fades in as the canvas leaves, grows a little with the distance, and
+    /// fades out again (still pointing where it was) when the canvas comes back into view.
+    fn draw_offscreen_hint(&mut self, snap: &gtk::Snapshot, (w, h): (i32, i32)) {
+        let (wf, hf) = (w as f64, h as f64);
+        let (cw, ch) = (self.doc.width() as f64, self.doc.height() as f64);
+        let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+        for (cx, cy) in [(0.0, 0.0), (cw, 0.0), (0.0, ch), (cw, ch)] {
+            let (x, y) = self.view.to_screen(cx, cy);
+            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+        }
+        // How far the canvas is from the window (0 while any of it is in).
+        let gap = (x0 - wf).max(-x1).max(0.0).hypot((y0 - hf).max(-y1).max(0.0));
+        let now = glib::monotonic_time();
+        let dt = if self.hint.last == 0 { 0.0 } else { ((now - self.hint.last) as f32 / 1_000_000.0).min(0.1) };
+        self.hint.last = now;
+        // Wanted strength: none while it is in view, rising smoothly over the first 160 px of gap.
+        let target = {
+            let t = (gap / 160.0).clamp(0.0, 1.0) as f32;
+            t * t * (3.0 - 2.0 * t)
+        };
+        if target > 0.0 {
+            let (mx, my) = self.view.to_screen(cw * 0.5, ch * 0.5);
+            let (dx, dy) = (mx - wf * 0.5, my - hf * 0.5);
+            let len = dx.hypot(dy);
+            if len > 1.0 {
+                self.hint.dir = ((dx / len) as f32, (dy / len) as f32);
+            }
+            self.hint.far = (1.0 - (-gap / 2000.0).exp()) as f32;
+        }
+        // Ease towards it: gently up, a little quicker down.
+        let tau = if target > self.hint.level { 0.30 } else { 0.20 };
+        self.hint.level += (target - self.hint.level) * (1.0 - (-dt / tau).exp());
+        self.hint.live = target > 0.0 || self.hint.level > 0.004;
+        if !self.hint.live {
+            self.hint.level = 0.0;
+            self.hint.last = 0;
+            return;
+        }
+        let (dx, dy) = self.hint.dir;
+        if dx == 0.0 && dy == 0.0 {
+            return;
+        }
+        let (level, far) = (self.hint.level, self.hint.far);
+        // Where the line from the window's middle towards the canvas leaves the window.
+        let (cx, cy) = (w as f32 * 0.5, h as f32 * 0.5);
+        let tx = if dx.abs() > 1e-4 { cx / dx.abs() } else { f32::MAX };
+        let ty = if dy.abs() > 1e-4 { cy / dy.abs() } else { f32::MAX };
+        let t = tx.min(ty);
+        let (px, py) = (cx + dx * t, cy + dy * t);
+        // A very slow breath, like the glint's: it never quite holds still, never draws the eye.
+        let breath = 0.92 + 0.08 * ((now as f64 / 1_000_000.0) * std::f64::consts::TAU / 3.5).sin() as f32;
+        let radius = 250.0 - 100.0 * far;
+        let peak = 0.24 * level * (0.65 + 0.35 * far) * breath;
+        let (r, g, b) = (0.80, 0.87, 1.0);
+        let stops = [
+            gsk::ColorStop::new(0.0, gdk::RGBA::new(r, g, b, peak)),
+            gsk::ColorStop::new(0.2, gdk::RGBA::new(r, g, b, peak * 0.72)),
+            gsk::ColorStop::new(0.4, gdk::RGBA::new(r, g, b, peak * 0.40)),
+            gsk::ColorStop::new(0.6, gdk::RGBA::new(r, g, b, peak * 0.17)),
+            gsk::ColorStop::new(0.8, gdk::RGBA::new(r, g, b, peak * 0.045)),
+            gsk::ColorStop::new(1.0, gdk::RGBA::new(r, g, b, 0.0)),
+        ];
+        snap.append_radial_gradient(
+            &graphene::Rect::new(px - radius, py - radius, 2.0 * radius, 2.0 * radius),
+            &graphene::Point::new(px, py),
+            radius,
+            radius,
+            0.0,
+            1.0,
+            &stops,
+        );
+    }
+
     fn draw_scene(&mut self, snap: &gtk::Snapshot, region: (f32, f32, f32, f32)) {
         let (rx0, ry0, rx1, ry1) = region;
         let v = self.view;
@@ -1690,7 +1783,7 @@ mod imp {
                     st.expire_notice();
                     // (the eyedropper's overlay fades in over its first moments)
                     let fading = st.picking && (st.picking_since == 0 || (now - st.picking_since) as f32 / 1_000_000.0 < PICKER_FADE_IN + 0.05);
-                    st.doc.selection().is_active() || st.transform.is_some() || st.notice.is_some() || fading
+                    st.doc.selection().is_active() || st.transform.is_some() || st.notice.is_some() || fading || st.hint.live
                 };
                 if animate {
                     w.queue_draw();
@@ -1756,6 +1849,7 @@ mod imp {
                 st.picking_since = 0;
             }
             st.draw_scene(snapshot, (0.0, 0.0, w as f32, h as f32));
+            st.draw_offscreen_hint(snapshot, (w, h));
             if st.transform.is_some() {
                 let hud = obj.create_pango_layout(None);
                 st.draw_transform(snapshot, &hud, (w, h));
@@ -2309,18 +2403,26 @@ impl InkCanvas {
         self.queue_draw();
     }
 
-    /// Mirror the view: horizontally (M) or vertically (Shift+M), around the cursor. Ignored mid-gesture.
+    /// Mirror the view: horizontally (M) or vertically (Shift+M), around the cursor when it is over
+    /// the canvas, else around the canvas's own middle. Ignored mid-gesture.
     pub fn flip(&self, horizontal: bool) {
         {
             let mut st = self.imp().state.borrow_mut();
             if st.mode != Mode::Idle {
                 return;
             }
-            // Fold the picture over the cursor (the window's middle when it is not over the canvas).
-            let (px, py) = if st.inside { st.pointer } else { (self.width() as f64 * 0.5, self.height() as f64 * 0.5) };
+            // Over the canvas: fold the picture over the cursor. Anywhere else (blank space, off
+            // the window): fold it over its own middle, so it stays exactly where it is.
+            let (cw, ch) = (st.doc.width() as f64, st.doc.height() as f64);
+            let over_canvas = st.inside && {
+                let (x, y) = st.view.to_canvas(st.pointer.0, st.pointer.1);
+                (0.0..cw).contains(&x) && (0.0..ch).contains(&y)
+            };
+            let (px, py) = if over_canvas { st.pointer } else { st.view.to_screen(cw * 0.5, ch * 0.5) };
             st.view.toggle_flip(horizontal, px, py);
         }
         self.queue_draw();
+        self.notify_changed(); // (the mirror state is in the title)
     }
 
     /// Wheel zoom around `at` (the wheel event's own position), else the last known pointer.
@@ -2916,6 +3018,12 @@ impl InkCanvas {
         let st = self.imp().state.borrow();
         let fit = st.exact_fit(self.width(), self.height());
         (self.width() > 0 && self.height() > 0 && fit.is_finite() && fit > 0.0).then(|| st.view.zoom / fit * 100.0)
+    }
+
+    /// Is the view mirrored left-right / top-bottom (for the title bar)?
+    pub fn mirrored(&self) -> (bool, bool) {
+        let st = self.imp().state.borrow();
+        (st.view.flip_x, st.view.flip_y)
     }
 
     /// Name of the selected layer, if there is one (for the title bar).

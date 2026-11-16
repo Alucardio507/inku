@@ -124,8 +124,14 @@ impl App {
         let zoom = self.canvas.zoom_percent().map_or(String::new(), |p| {
             if p >= 10.0 { format!(" — {p:.0}%") } else { format!(" — {p:.1}%") }
         });
+        let mirror = match self.canvas.mirrored() {
+            (false, false) => "",
+            (true, false) => " — mirrored ↔",
+            (false, true) => " — mirrored ↕",
+            (true, true) => " — mirrored ↔↕",
+        };
         let layer = self.canvas.active_layer_name().map_or(String::new(), |n| format!(" — layer {n}"));
-        let shown = format!("{name}{dirty}{tool}{layer} — {cw} × {ch} px{zoom} — {spent}{perf}");
+        let shown = format!("{name}{dirty}{tool}{layer}{mirror} — {cw} × {ch} px{zoom} — {spent}{perf}");
         let title = format!("{shown} — ink");
         if *self.last_title.borrow() != title {
             self.window.set_title(Some(&title)); // (task bar, window switcher)
