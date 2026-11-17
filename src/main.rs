@@ -9,6 +9,7 @@
 //! Reset view ...... Home  (upright and fitted)
 //! Mirror view ..... M (horizontal)   Shift+M (vertical)
 //! Undo / redo ..... Ctrl+Z / Ctrl+Shift+Z or Ctrl+Y  (strokes, fills and selection changes)
+//!                   (a ripple leaves the changed pixels: gold-pink for undo, cyan-violet for redo; a message at either end)
 //! Save ............ Ctrl+S  (lossless JPEG XL with all layers, system file dialog)
 //! Open ............ Ctrl+E  (JPEG XL; a file saved here gets its layers back, any other
 //!                   JPEG XL image opens as one layer)

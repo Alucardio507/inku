@@ -358,6 +358,11 @@ impl Transform {
         self.at += 1;
     }
 
+    /// Is there a saved position left to go back to?
+    pub fn can_undo(&self) -> bool {
+        self.at > 0
+    }
+
     /// One saved position back. False at the start.
     pub fn undo(&mut self) -> bool {
         if self.at == 0 {

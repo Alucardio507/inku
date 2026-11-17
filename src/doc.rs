@@ -333,6 +333,13 @@ struct Patch {
     data: Option<Vec<u32>>,
 }
 
+/// The pixels one tile changed in an undo / redo: the canvas rectangle that holds them and a
+/// one-byte-per-pixel mask over it (1 = this pixel differs from before).
+pub struct Change {
+    pub r: IRect,
+    pub mask: Vec<u8>,
+}
+
 struct Entry {
     /// Content id *after* this entry. A selection-only entry has the id of the entry below it.
     id: u64,
@@ -528,6 +535,10 @@ pub struct Doc {
     floor_id: u64,
     /// Painting only ever changes selected pixels (when there is a selection).
     sel: Selection,
+    /// What the last undo / redo changed, tile by tile (see `changes`).
+    changed: Vec<Change>,
+    /// The oldest history was dropped to stay within MAX_UNDO_STEPS / MAX_UNDO_BYTES.
+    trimmed: bool,
     run_buf: Vec<(i32, i32)>,
     /// Scratch for `extend_hull` / selection clipping (reused, so a stroke allocates nothing).
     span_buf: Vec<Span>,
@@ -551,6 +562,8 @@ impl Doc {
             next_id: 1,
             floor_id: 0,
             sel: Selection::new(w, h),
+            changed: Vec::new(),
+            trimmed: false,
             run_buf: Vec::new(),
             span_buf: Vec::new(),
             clip_buf: Vec::new(),
@@ -568,6 +581,7 @@ impl Doc {
         doc.redo.clear();
         doc.undo_bytes = 0;
         doc.floor_id = 0;
+        doc.trimmed = false;
         doc
     }
 
@@ -1312,6 +1326,7 @@ impl Doc {
             if let Some(old) = self.undo.pop_front() {
                 self.undo_bytes -= old.bytes;
                 self.floor_id = old.id;
+                self.trimmed = true;
             }
         }
     }
@@ -1340,10 +1355,74 @@ impl Doc {
         true
     }
 
+    /// Remember which pixels the step being undone / redone really changes (canvas coordinates),
+    /// by comparing each patch with the tile it is about to be swapped into, so the canvas can
+    /// glow on exactly those pixels and not on the whole bounding box of a stroke. A patch's
+    /// gutter part duplicates the neighbour's pixels, so only the tile's own area is compared.
+    /// The comparison has a budget: a step over a huge area reports its remaining tiles as fully
+    /// changed instead of reading every pixel.
+    fn record_changed(&mut self, patches: &[Patch]) {
+        let mut budget: i64 = 16_000_000; // pixels compared
+        self.changed.clear();
+        for p in patches {
+            let Some(tile) = self.tiles[p.tile].as_deref() else { continue };
+            let (tx, ty) = (p.tile as i32 % self.tw, p.tile as i32 / self.tw);
+            let (ox, oy) = (tx * TILE - GUTTER, ty * TILE - GUTTER); // buffer -> canvas
+            // The patch, cut to the tile's own area and to the canvas (buffer coordinates).
+            let (x0, x1) = (p.r.x0.max(GUTTER), p.r.x1.min(GUTTER + TILE).min(self.w - ox));
+            let (y0, y1) = (p.r.y0.max(GUTTER), p.r.y1.min(GUTTER + TILE).min(self.h - oy));
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+            let (w, h) = ((x1 - x0) as usize, (y1 - y0) as usize);
+            let mut mask = vec![0u8; w * h];
+            let mut any = false;
+            if budget <= 0 {
+                mask.fill(1);
+                any = true;
+            } else {
+                budget -= (w * h) as i64;
+                let pw = (p.r.x1 - p.r.x0) as usize;
+                for (j, y) in (y0..y1).enumerate() {
+                    let row = &tile.pix[(y * BUF + x0) as usize..(y * BUF + x1) as usize];
+                    let out = &mut mask[j * w..(j + 1) * w];
+                    let base = (y - p.r.y0) as usize * pw + (x0 - p.r.x0) as usize;
+                    for (i, (&now, m)) in row.iter().zip(out.iter_mut()).enumerate() {
+                        let other = p.data.as_ref().map_or(0, |d| d[base + i]);
+                        if now != other {
+                            *m = 1;
+                            any = true;
+                        }
+                    }
+                }
+            }
+            if any {
+                let r = IRect { x0: x0 + ox, y0: y0 + oy, x1: x1 + ox, y1: y1 + oy };
+                self.changed.push(Change { r, mask });
+            }
+        }
+    }
+
+    /// What the last `undo` / `redo` changed (empty after a selection-only step).
+    pub fn changes(&self) -> &[Change] {
+        &self.changed
+    }
+
+    /// Is there a step left to undo?
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    /// True once the oldest history steps were dropped to keep the history within its limits.
+    pub fn history_trimmed(&self) -> bool {
+        self.trimmed
+    }
+
     /// Exchange each patch with the tile pixels it covers, and the entry's selection with the
     /// current one (before <-> after).
     fn swap(&mut self, e: &mut Entry) {
         let marks: Vec<(usize, IRect)> = e.patches.iter().map(|p| (p.tile, p.r)).collect();
+        self.record_changed(&e.patches); // (needs the pixels as they are before the swap)
         {
             // `end_stroke` sorts patches by tile, so one walk over the grid finds every tile.
             // The patches are independent, so a big undo (a stroke over thousands of tiles)
