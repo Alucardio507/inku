@@ -175,6 +175,7 @@ pub struct BrushMenu {
     size_on: gtk::Switch,
     size_range: Rc<Range>,
     opacity_on: gtk::Switch,
+    direct_on: gtk::Switch,
     opacity_range: Rc<Range>,
 }
 
@@ -272,6 +273,10 @@ impl BrushMenu {
         let size_range = Range::new();
         let (opacity_head, opacity_on) = switch_row("Pressure changes opacity");
         let opacity_range = Range::new();
+        let (direct_head, direct_on) = switch_row("Opacity sets pixels directly");
+        direct_head.set_tooltip_text(Some(
+            "Off: paint mixes with what is under it, so strokes pile up.\nOn: the colour replaces what is under it at exactly the opacity (the eraser leaves at most that much opacity), so drawing again over it changes nothing.",
+        ));
 
         let body = gtk::Box::new(gtk::Orientation::Vertical, 10);
         body.add_css_class("ink-brush-body");
@@ -286,6 +291,7 @@ impl BrushMenu {
             opacity_head.upcast_ref(),
             opacity_range.row.upcast_ref(),
             touch_captions().upcast_ref(),
+            direct_head.upcast_ref(),
         ] {
             body.append(w);
         }
@@ -314,6 +320,7 @@ impl BrushMenu {
             size_on,
             size_range,
             opacity_on,
+            direct_on,
             opacity_range,
         });
         me.wire(&reset);
@@ -361,6 +368,14 @@ impl BrushMenu {
             move |s| {
                 if let Some(me) = weak.upgrade() {
                     me.edit(|o| o.opacity_pressure = s.is_active());
+                }
+            }
+        });
+        self.direct_on.connect_active_notify({
+            let weak = weak.clone();
+            move |s| {
+                if let Some(me) = weak.upgrade() {
+                    me.edit(|o| o.direct = s.is_active());
                 }
             }
         });
@@ -427,6 +442,7 @@ impl BrushMenu {
         self.size_range.set(lo, hi);
         self.size_range.row.set_sensitive(o.size_pressure);
         set_switch(&self.opacity_on, o.opacity_pressure);
+        set_switch(&self.direct_on, o.direct);
         self.opacity_range.set(o.opacity_range.0, o.opacity_range.1);
         self.opacity_range.row.set_sensitive(o.opacity_pressure);
         self.preview.queue_draw();

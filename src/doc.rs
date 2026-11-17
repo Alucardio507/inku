@@ -875,8 +875,8 @@ impl Doc {
     /// canvas), on selected pixels only if there is a selection. Like every stroke write, a
     /// translucent one mixes from the pixels as they were before the stroke, so painting a pixel
     /// again leaves it as painting it once at the new strength.
-    pub fn paint_alpha(&mut self, spans: &[(i32, i32, i32)], pixel: u32, alpha: u8) {
-        self.paint_clipped(spans, Ink { pixel, alpha });
+    pub fn paint_alpha(&mut self, spans: &[(i32, i32, i32)], ink: Ink) {
+        self.paint_clipped(spans, ink);
     }
 
     pub fn extend_hull(&mut self, a: IRect, b: IRect, ink: impl Into<Ink>) {
@@ -2506,7 +2506,7 @@ mod tests {
     /// and every tile buffer (gutters included) must agree on the result.
     #[test]
     fn translucent_stroke_does_not_darken_where_it_overlaps_itself() {
-        let ink = Ink { pixel: pixel(20, 20, 20, 255), alpha: 128 };
+        let ink = Ink { pixel: pixel(20, 20, 20, 255), alpha: 128, set: false };
         let mut d = Doc::new(300, 260);
         d.begin_stroke();
         // Two overlapping squares and the sweep between them: many pixels are painted twice
@@ -2543,7 +2543,7 @@ mod tests {
     /// removing it, and undo puts every pixel back exactly.
     #[test]
     fn translucent_strokes_build_up_between_strokes_and_undo() {
-        let ink = Ink { pixel: pixel(20, 20, 20, 255), alpha: 128 };
+        let ink = Ink { pixel: pixel(20, 20, 20, 255), alpha: 128, set: false };
         let r = IRect { x0: 40, y0: 40, x1: 120, y1: 90 };
         let alpha_at = |d: &Doc, x, y| d.pixel_at(x, y).to_ne_bytes()[3];
         let mut d = Doc::new(300, 260);
@@ -2563,7 +2563,7 @@ mod tests {
         let two_coats = d.flatten_rgb();
 
         // 50% eraser, painted twice inside one stroke: still one 50% erase.
-        let eraser = Ink { pixel: 0, alpha: 128 };
+        let eraser = Ink { pixel: 0, alpha: 128, set: false };
         d.begin_stroke();
         d.fill_rect(r, eraser);
         d.fill_rect(r, eraser);
@@ -2582,7 +2582,7 @@ mod tests {
     /// A translucent stroke still only changes selected pixels.
     #[test]
     fn translucent_painting_stays_inside_the_selection() {
-        let ink = Ink { pixel: pixel(20, 20, 20, 255), alpha: 100 };
+        let ink = Ink { pixel: pixel(20, 20, 20, 255), alpha: 100, set: false };
         let mut d = Doc::new(300, 260);
         d.add_lasso(&[(100.0, 100.0), (200.0, 100.0), (200.0, 200.0), (100.0, 200.0)]);
         d.begin_stroke();
@@ -2596,7 +2596,7 @@ mod tests {
     /// A translucent fill gives the whole region one new colour (the ink over the old one).
     #[test]
     fn translucent_flood_fill_mixes_the_region_once() {
-        let ink = Ink { pixel: pixel(20, 20, 20, 255), alpha: 128 };
+        let ink = Ink { pixel: pixel(20, 20, 20, 255), alpha: 128, set: false };
         let mut d = Doc::new(300, 260);
         assert!(d.flood_fill(5, 5, ink));
         assert_eq!(d.pixel_at(5, 5), ink.over(0));
@@ -2604,7 +2604,7 @@ mod tests {
         assert!(d.undo());
         assert_eq!(d.pixel_at(5, 5), 0);
         // Erasing blank paper, however strongly, changes nothing.
-        assert!(!d.flood_fill(5, 5, Ink { pixel: 0, alpha: 128 }));
+        assert!(!d.flood_fill(5, 5, Ink { pixel: 0, alpha: 128, set: false }));
     }
 
     /// Border tiles get the canvas edge repeated outside it; inner gutters are left alone.

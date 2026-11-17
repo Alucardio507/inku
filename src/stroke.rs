@@ -12,7 +12,7 @@
 use crate::{
     doc::Doc,
     raster::{IRect, RoundBrush},
-    tool::{brush_px, dab_coverage, Style},
+    tool::{brush_px, dab_coverage, Ink, Style},
 };
 
 pub struct Stroke {
@@ -69,7 +69,7 @@ impl Stroke {
             let brush = self.round.get_or_insert_with(|| RoundBrush::new(st.roundness));
             self.spans.clear();
             brush.sweep(self.last, r, w, h, &mut self.spans);
-            doc.paint_alpha(&self.spans, st.pixel, st.alpha);
+            doc.paint_alpha(&self.spans, st.ink());
             self.last = Some(r);
             return;
         }
@@ -404,7 +404,7 @@ impl Dabs {
         self.mask = mask;
         for (level, spans) in self.levels.iter().enumerate() {
             if !spans.is_empty() {
-                doc.paint_alpha(spans, st.pixel, (level * 4).min(255) as u8);
+                doc.paint_alpha(spans, Ink { alpha: (level * 4).min(255) as u8, ..st.ink() });
             }
         }
     }

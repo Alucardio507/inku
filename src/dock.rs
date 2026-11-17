@@ -393,11 +393,6 @@ window.csd {
 .ink-dock button.dock-tool:active {
     background: alpha(#8ab4f8, 0.28);
 }
-.ink-dock separator {
-    background: alpha(white, 0.10);
-    min-height: 1px;
-    margin: 2px 4px;
-}
 ";
 
 // ---- layout and slider maths (pure, tested) ----------------------------------------------
@@ -741,7 +736,6 @@ fn build_panel(canvas: &InkCanvas) -> Widgets {
     panel.append(&size);
     panel.append(&tool);
     panel.append(&color_btn);
-    panel.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
 
     // Layers live directly beneath the colour wheel. The popover is native GTK, so its rows
     // can use normal controls, right-click gestures and GTK drag-and-drop.
@@ -789,7 +783,6 @@ fn build_panel(canvas: &InkCanvas) -> Widgets {
     layer_popover.set_child(Some(&layer_body));
 
     panel.append(&layers_btn);
-    panel.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     panel.append(&opacity_stack);
     panel.append(&opacity);
     Widgets {

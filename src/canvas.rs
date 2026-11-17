@@ -138,6 +138,9 @@ const NOTICE_US: i64 = 2_200_000;
 /// The last part of that time is a slow fade-out (and it fades in over a moment).
 const NOTICE_FADE_US: i64 = 800_000;
 const NOTICE_IN_US: i64 = 110_000;
+/// Saying the same message again makes it hop this high (screen pixels) for this long.
+const NOTICE_HOP_PX: f32 = 7.0;
+const NOTICE_HOP_US: i64 = 160_000;
 /// Undo / redo ripple: how long it lasts, how many are kept at once (holding Ctrl+Z only adds
 /// more, each on its own clock), and its colours (below).
 const PULSE_US: i64 = 560_000;
@@ -302,9 +305,10 @@ pub(crate) struct State {
     shift: bool,
     /// A press on one of the round buttons (`Hit::Apply` / `Hit::Cancel`), for the widget to carry out.
     xform_action: Option<Hit>,
-    /// A short message for the user: its text, when it first appeared (drives the fade-in) and
-    /// when it was last said (drives how long it stays; `glib::monotonic_time`).
-    notice: Option<(String, i64, i64)>,
+    /// A short message for the user: its text, when it first appeared (drives the fade-in),
+    /// when it was last said (drives how long it stays) and when it was last said *again* while
+    /// up (it hops, to show it heard; `glib::monotonic_time`).
+    notice: Option<(String, i64, i64, i64)>,
     /// Undo / redo flashes still fading (see `Pulse`).
     pulses: Vec<Pulse>,
     mode: Mode,
@@ -1160,15 +1164,16 @@ impl State {
         let now = glib::monotonic_time();
         // The same message again while it is still up (holding Ctrl+Z at the end of the history):
         // it stays, and keeps its opacity, instead of starting its fade-in over every time.
-        if let Some((t, since, last)) = self.notice.as_mut() {
+        if let Some((t, since, last, hop)) = self.notice.as_mut() {
             if t.as_str() == text && now - *last <= NOTICE_US {
                 let shown = notice_alpha(now - *since, now - *last);
                 *since = now - (NOTICE_IN_US as f32 * unsmooth(shown)) as i64; // carry on from where it is
                 *last = now;
+                *hop = now;
                 return;
             }
         }
-        self.notice = Some((text.to_string(), now, now));
+        self.notice = Some((text.to_string(), now, now, i64::MIN / 2));
     }
 
     /// Ripple over what the last undo / redo changed.
@@ -1244,7 +1249,7 @@ impl State {
     }
 
     fn expire_notice(&mut self) {
-        if self.notice.as_ref().is_some_and(|(_, _, last)| glib::monotonic_time() - *last > NOTICE_US) {
+        if self.notice.as_ref().is_some_and(|(_, _, last, _)| glib::monotonic_time() - *last > NOTICE_US) {
             self.notice = None;
         }
     }
@@ -1661,7 +1666,7 @@ impl State {
 
     /// A short message (see `say`), bottom centre. It rises in quickly and fades out slowly.
     fn draw_notice(&self, snap: &gtk::Snapshot, label: &gtk::pango::Layout, widget: (i32, i32)) {
-        let Some((text, since, last)) = self.notice.as_ref() else { return };
+        let Some((text, since, last, hop)) = self.notice.as_ref() else { return };
         let now = glib::monotonic_time();
         let appear = smoothstep((now - *since) as f32 / NOTICE_IN_US as f32);
         let alpha = notice_alpha(now - *since, now - *last);
@@ -1671,7 +1676,10 @@ impl State {
         label.set_markup(&notice_markup(text));
         let (tw, th) = label.pixel_size();
         let (tw, th, pad) = (tw as f32, th as f32, 12.0_f32);
-        let rise = (1.0 - appear) * 8.0; // slides up a few pixels as it appears
+        // Slides up a few pixels as it appears; each repeat of the message hops it up and back
+        // (opacity is left alone: the hop alone shows that the input was taken).
+        let u = ((now - *hop) as f32 / NOTICE_HOP_US as f32).clamp(0.0, 1.0);
+        let rise = (1.0 - appear) * 8.0 - 4.0 * NOTICE_HOP_PX * u * (1.0 - u);
         let r = graphene::Rect::new(
             ((widget.0 as f32 - tw - 2.0 * pad) * 0.5).max(4.0),
             widget.1 as f32 - (th + 2.0 * pad) - 28.0 + rise,

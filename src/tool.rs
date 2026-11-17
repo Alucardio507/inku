@@ -65,6 +65,11 @@ pub struct BrushOpts {
     pub opacity_pressure: bool,
     /// The opacity at the lightest and at the hardest touch, as fractions of the opacity setting.
     pub opacity_range: (f64, f64),
+    /// Does the opacity set the pixels' opacity directly? Off (the original): paint mixes with
+    /// what is under it, so strokes pile up. On: the brush's colour replaces what is under it at
+    /// exactly the opacity (drawing again over it changes nothing), and the eraser leaves at
+    /// most that much opacity behind (erasing again takes no more).
+    pub direct: bool,
 }
 
 impl Default for BrushOpts {
@@ -76,6 +81,7 @@ impl Default for BrushOpts {
             size_range: None,
             opacity_pressure: false,
             opacity_range: (0.1, 1.0),
+            direct: false,
         }
     }
 }
@@ -95,11 +101,13 @@ pub const fn pixel(r: u8, g: u8, b: u8, a: u8) -> u32 {
 pub struct Ink {
     pub pixel: u32,
     pub alpha: u8,
+    /// Set the opacity directly (see `BrushOpts::direct`) instead of mixing with what is there.
+    pub set: bool,
 }
 
 impl Ink {
     pub const fn solid(pixel: u32) -> Self {
-        Ink { pixel, alpha: 255 }
+        Ink { pixel, alpha: 255, set: false }
     }
 
     pub fn is_solid(self) -> bool {
@@ -110,7 +118,29 @@ impl Ink {
     /// pixel 0, so "weak eraser" fades what is under it towards paper by the same formula.
     #[inline]
     pub fn over(self, under: u32) -> u32 {
-        if self.alpha == 255 { self.pixel } else { mix(under, self.pixel, self.alpha as u32) }
+        if self.alpha == 255 {
+            self.pixel
+        } else if self.set {
+            self.set_over(under)
+        } else {
+            mix(under, self.pixel, self.alpha as u32)
+        }
+    }
+
+    /// Direct opacity: a colour replaces what is under it, at exactly this strength (painting
+    /// over paint does not pile up); the eraser leaves at most `255 - alpha` of the opacity
+    /// (erasing again with the same strength takes no more away).
+    fn set_over(self, under: u32) -> u32 {
+        if self.pixel != 0 {
+            return mix(0, self.pixel, self.alpha as u32);
+        }
+        let cap = 255 - self.alpha as u32;
+        let [r, g, b, a] = under.to_ne_bytes();
+        if a as u32 <= cap {
+            return under;
+        }
+        let scale = |c: u8| ((c as u32 * cap + a as u32 / 2) / a as u32) as u8;
+        u32::from_ne_bytes([scale(r), scale(g), scale(b), cap as u8])
     }
 }
 
@@ -160,6 +190,8 @@ pub struct Style {
     pub opacity_pressure: Option<(f64, f64)>,
     /// Blend/smudge the existing pixels instead of laying down a fixed ink colour.
     pub blend: bool,
+    /// Opacity sets the pixels' opacity directly instead of building up (see `BrushOpts`).
+    pub direct: bool,
 }
 
 impl Tool {
@@ -177,6 +209,7 @@ impl Tool {
                 size_pressure: true,
                 opacity_pressure: None,
                 blend: false,
+                direct: false,
             },
             Tool::Eraser => Style {
                 min_width: 6.0,
@@ -190,6 +223,7 @@ impl Tool {
                 size_pressure: true,
                 opacity_pressure: None,
                 blend: false,
+                direct: false,
             },
             Tool::Blend => Style {
                 min_width: 4.0,
@@ -203,6 +237,7 @@ impl Tool {
                 size_pressure: true,
                 opacity_pressure: None,
                 blend: true,
+                direct: false,
             },
         }
     }
@@ -237,6 +272,7 @@ impl Style {
             hardness: o.hardness.clamp(0.0, 1.0),
             size_pressure: o.size_pressure,
             opacity_pressure: o.opacity_pressure.then_some((o.opacity_range.0.clamp(0.0, 1.0), o.opacity_range.1.clamp(0.0, 1.0))),
+            direct: o.direct,
             ..self
         };
         if let Some((lo, hi)) = o.size_range {
@@ -270,7 +306,7 @@ impl Style {
 
     /// What this brush paints.
     pub fn ink(&self) -> Ink {
-        Ink { pixel: self.pixel, alpha: self.alpha }
+        Ink { pixel: self.pixel, alpha: self.alpha, set: self.direct }
     }
 
     pub fn width(&self, pressure: f64) -> f64 {
@@ -324,6 +360,25 @@ pub fn brush_px(width: f64) -> i32 {
 mod tests {
     use super::*;
 
+    /// Direct opacity: paint replaces what is under it at exactly its strength (so a second
+    /// coat changes nothing), and the eraser never leaves less opacity than `255 - alpha`.
+    #[test]
+    fn direct_opacity_sets_instead_of_piling_up() {
+        let ink = pixel(20, 40, 60, 255);
+        let pen = Ink { pixel: ink, alpha: 128, set: true };
+        let once = pen.over(0);
+        assert_eq!(pen.over(once), once);
+        assert_eq!(pen.over(ink), once, "over solid paint it sets, it does not mix");
+        assert_eq!(once.to_ne_bytes()[3], 128);
+        let eraser = Ink { pixel: 0, alpha: 128, set: true };
+        let erased = eraser.over(ink);
+        assert_eq!(erased.to_ne_bytes()[3], 127);
+        assert_eq!(eraser.over(erased), erased);
+        assert_eq!(eraser.over(once), once, "already fainter than the cap: untouched");
+        let [r, g, b, a] = erased.to_ne_bytes();
+        assert!(r <= a && g <= a && b <= a, "still a valid premultiplied pixel");
+    }
+
     /// The packed blend equals the plain per-byte formula, for every byte value, every opacity,
     /// and with different values in all four bytes (so a byte leaking into its neighbour fails).
     #[test]
@@ -347,12 +402,12 @@ mod tests {
         let ink = pixel(18, 18, 20, 255);
         let under = pixel(200, 100, 50, 255);
         assert_eq!(Ink::solid(ink).over(under), ink);
-        assert_eq!(Ink { pixel: ink, alpha: 0 }.over(under), under);
+        assert_eq!(Ink { pixel: ink, alpha: 0, set: false }.over(under), under);
         // Half-strength ink over blank paper is half-covered paper (premultiplied).
-        let half = Ink { pixel: ink, alpha: 128 }.over(0).to_ne_bytes();
+        let half = Ink { pixel: ink, alpha: 128, set: false }.over(0).to_ne_bytes();
         assert_eq!(half[3], 128);
         // Half-strength eraser over solid ink halves its coverage.
-        let eased = Ink { pixel: 0, alpha: 128 }.over(ink).to_ne_bytes();
+        let eased = Ink { pixel: 0, alpha: 128, set: false }.over(ink).to_ne_bytes();
         assert_eq!(eased[3], 127);
     }
 
