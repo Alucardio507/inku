@@ -155,6 +155,29 @@ type Rgb = (f32, f32, f32);
 const UNDO_GRAD: (Rgb, Rgb) = ((1.0, 0.82, 0.28), (1.0, 0.36, 0.50));
 const REDO_GRAD: (Rgb, Rgb) = ((0.28, 0.86, 1.0), (0.60, 0.42, 1.0));
 
+/// Ease in-out, 0..1 to 0..1.
+fn smoothstep(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// The inverse of `smoothstep`.
+fn unsmooth(y: f32) -> f32 {
+    let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
+    for _ in 0..24 {
+        let mid = 0.5 * (lo + hi);
+        if smoothstep(mid) < y { lo = mid } else { hi = mid }
+    }
+    0.5 * (lo + hi)
+}
+
+/// How opaque a notice is: `since` = microseconds since it appeared, `idle` = since it was last said.
+fn notice_alpha(since: i64, idle: i64) -> f32 {
+    let appear = smoothstep(since as f32 / NOTICE_IN_US as f32);
+    let vanish = 1.0 - smoothstep((idle - (NOTICE_US - NOTICE_FADE_US)) as f32 / NOTICE_FADE_US as f32);
+    appear * vanish
+}
+
 fn mix_rgb(a: Rgb, b: Rgb, m: f32) -> Rgb {
     (a.0 + (b.0 - a.0) * m, a.1 + (b.1 - a.1) * m, a.2 + (b.2 - a.2) * m)
 }
@@ -279,8 +302,9 @@ pub(crate) struct State {
     shift: bool,
     /// A press on one of the round buttons (`Hit::Apply` / `Hit::Cancel`), for the widget to carry out.
     xform_action: Option<Hit>,
-    /// A short message for the user and when it was shown (`glib::monotonic_time`).
-    notice: Option<(String, i64)>,
+    /// A short message for the user: its text, when it first appeared (drives the fade-in) and
+    /// when it was last said (drives how long it stays; `glib::monotonic_time`).
+    notice: Option<(String, i64, i64)>,
     /// Undo / redo flashes still fading (see `Pulse`).
     pulses: Vec<Pulse>,
     mode: Mode,
@@ -857,7 +881,8 @@ impl State {
 
     /// Tool whose settings the dock currently edits: the one drawing now, otherwise the selected one.
     fn panel_tool(&self) -> Tool {
-        if self.mode == Mode::Draw { self.cursor_tool() } else { self.tool }
+        // (Hovering with the pen's eraser end counts: the sliders then edit the eraser.)
+        if self.mode == Mode::Draw { self.cursor_tool() } else { self.hover_tool() }
     }
 
     /// Zoom and centre so the whole canvas is visible: exact fit for big drawings, the largest
@@ -1132,7 +1157,18 @@ impl State {
 
     /// Shows `text` for a moment, in a small panel near the top of the window.
     fn say(&mut self, text: &str) {
-        self.notice = Some((text.to_string(), glib::monotonic_time()));
+        let now = glib::monotonic_time();
+        // The same message again while it is still up (holding Ctrl+Z at the end of the history):
+        // it stays, and keeps its opacity, instead of starting its fade-in over every time.
+        if let Some((t, since, last)) = self.notice.as_mut() {
+            if t.as_str() == text && now - *last <= NOTICE_US {
+                let shown = notice_alpha(now - *since, now - *last);
+                *since = now - (NOTICE_IN_US as f32 * unsmooth(shown)) as i64; // carry on from where it is
+                *last = now;
+                return;
+            }
+        }
+        self.notice = Some((text.to_string(), now, now));
     }
 
     /// Ripple over what the last undo / redo changed.
@@ -1208,7 +1244,7 @@ impl State {
     }
 
     fn expire_notice(&mut self) {
-        if self.notice.as_ref().is_some_and(|(_, at)| glib::monotonic_time() - *at > NOTICE_US) {
+        if self.notice.as_ref().is_some_and(|(_, _, last)| glib::monotonic_time() - *last > NOTICE_US) {
             self.notice = None;
         }
     }
@@ -1401,9 +1437,10 @@ impl State {
     fn draw_floating(&self, snap: &gtk::Snapshot) {
         let Some(t) = self.transform.as_ref() else { return };
         let (xf, v) = (t.xf, self.view);
-        // The very rule the tiles use (nearest up close, trilinear when zoomed out), so the
-        // floating picture looks the way it will once applied.
-        let filter = self.scaling_filter();
+        // The tiles' rule (hard pixels up close, trilinear when shrunk), judged by the size the
+        // picture's own pixels really have on screen: the view's zoom times how much the box
+        // stretches the picture. (Zoom alone got it backwards for a picture scaled up or down.)
+        let filter = self.floating_filter(&t.tex, &xf);
         let paint = |snap: &gtk::Snapshot| {
             let (w, h) = (xf.w() as f32, xf.h() as f32);
             snap.save();
@@ -1587,12 +1624,16 @@ impl State {
         hud.set_markup(&t.hud(self.shift));
         let (tw, th) = hud.pixel_size();
         let (tw, th, pad) = (tw as f32, th as f32, 14.0_f32);
-        let r = graphene::Rect::new(16.0, (widget.1 as f32 - th - 2.0 * pad - 16.0).max(4.0), tw + 2.0 * pad, th + 2.0 * pad);
+        // It comes in the way the short messages do: a quick ease-in fade while rising a few pixels.
+        let appear = smoothstep((glib::monotonic_time() - t.born) as f32 / NOTICE_IN_US as f32);
+        let r = graphene::Rect::new(16.0, (widget.1 as f32 - th - 2.0 * pad - 16.0).max(4.0) + (1.0 - appear) * 8.0, tw + 2.0 * pad, th + 2.0 * pad);
+        snap.push_opacity(appear as f64);
         card(snap, r, 12.0);
         snap.save();
         snap.translate(&graphene::Point::new(r.x() + pad, r.y() + pad));
         snap.append_layout(hud, &rgba(white, 1.0));
         snap.restore();
+        snap.pop();
     }
 
     /// Where the cancel and apply buttons go (top-left of each, screen pixels): centred under
@@ -1620,15 +1661,10 @@ impl State {
 
     /// A short message (see `say`), bottom centre. It rises in quickly and fades out slowly.
     fn draw_notice(&self, snap: &gtk::Snapshot, label: &gtk::pango::Layout, widget: (i32, i32)) {
-        let Some((text, at)) = self.notice.as_ref() else { return };
-        let age = glib::monotonic_time() - *at;
-        let smooth = |t: f32| {
-            let t = t.clamp(0.0, 1.0);
-            t * t * (3.0 - 2.0 * t)
-        };
-        let appear = smooth(age as f32 / NOTICE_IN_US as f32);
-        let vanish = 1.0 - smooth((age - (NOTICE_US - NOTICE_FADE_US)) as f32 / NOTICE_FADE_US as f32);
-        let alpha = appear * vanish;
+        let Some((text, since, last)) = self.notice.as_ref() else { return };
+        let now = glib::monotonic_time();
+        let appear = smoothstep((now - *since) as f32 / NOTICE_IN_US as f32);
+        let alpha = notice_alpha(now - *since, now - *last);
         if alpha <= 0.003 {
             return;
         }
@@ -1713,6 +1749,17 @@ impl State {
     fn scaling_filter(&self) -> gsk::ScalingFilter {
         match self.filter {
             FilterMode::Smooth if self.view.zoom < 1.0 => gsk::ScalingFilter::Trilinear,
+            _ => gsk::ScalingFilter::Nearest,
+        }
+    }
+
+    /// The scaling filter for the floating picture of the transform tool: trilinear once one of
+    /// its pixels is shown smaller than a screen pixel (along either axis), hard pixels otherwise.
+    fn floating_filter(&self, tex: &gdk::Texture, xf: &Xf) -> gsk::ScalingFilter {
+        let stretch = |shown: i32, own: i32| shown.abs().max(1) as f64 / own.max(1) as f64;
+        let (sx, sy) = (stretch(xf.w(), tex.width()), stretch(xf.h(), tex.height()));
+        match self.filter {
+            FilterMode::Smooth if self.view.zoom * sx.min(sy) < 1.0 => gsk::ScalingFilter::Trilinear,
             _ => gsk::ScalingFilter::Nearest,
         }
     }
@@ -2606,7 +2653,7 @@ mod imp {
                 st.shift = ev.modifier_state().contains(gdk::ModifierType::SHIFT_MASK);
                 let resize_keys = ev.modifier_state().contains(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK);
                 let was_resizing = st.mode == Mode::Resize;
-                let before = (st.color, st.picking, st.tool, st.selecting, st.doc.layer_count());
+                let before = (st.color, st.picking, st.tool, st.selecting, st.doc.layer_count(), st.hover_eraser);
 
                 // Ctrl or Alt let go while the button is still down (or the release never reached
                 // us): the resize is over. Further movement then does nothing until the next press.
@@ -2748,7 +2795,7 @@ mod imp {
                 {
                     cursor_changed = true;
                 }
-                tool_changed = before != (st.color, st.picking, st.tool, st.selecting, st.doc.layer_count());
+                tool_changed = before != (st.color, st.picking, st.tool, st.selecting, st.doc.layer_count(), st.hover_eraser);
                 resized = was_resizing || st.mode == Mode::Resize; // the size may have changed
             }
             let obj = self.obj();
@@ -2980,6 +3027,21 @@ impl InkCanvas {
         if !self.imp().state.borrow().picking {
             self.toggle_picking();
         }
+    }
+
+    /// The pen's eraser end (or its tip) is hovering somewhere the canvas does not see, over the
+    /// dock, say: the dock's sliders follow it all the same.
+    pub fn set_pen_eraser(&self, eraser: bool) {
+        {
+            let mut st = self.imp().state.borrow_mut();
+            if st.mode != Mode::Idle || st.hover_eraser == eraser {
+                return;
+            }
+            st.hover_eraser = eraser;
+        }
+        self.queue_draw();
+        self.notify_changed(); // the title shows the tool
+        self.notify_tool_changed();
     }
 
     /// Dock: set the brush size (pixels) of the active tool.

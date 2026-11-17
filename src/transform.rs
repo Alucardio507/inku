@@ -322,6 +322,8 @@ pub struct Transform {
     pub src: Lifted,
     /// The picked-up pixels as one texture (made once; moving and scaling only change how it is drawn).
     pub tex: gdk::Texture,
+    /// `glib::monotonic_time` when the session began (the info panel fades in from here).
+    pub born: i64,
     pub xf: Xf,
     start: Xf,
     /// Saved positions; `steps[at]` is the one on show (when not mid-drag). Index 0 = the start.
@@ -338,7 +340,7 @@ impl Transform {
         let tex = gdk::MemoryTexture::new(w, h, gdk::MemoryFormat::R8g8b8a8Premultiplied, &bytes, (w * 4) as usize)
             .upcast::<gdk::Texture>();
         let xf = Xf::of_bounds(src.bounds);
-        Transform { src, tex, xf, start: xf, steps: vec![xf], at: 0, drag: None, hover: Hit::Body }
+        Transform { src, tex, born: glib::monotonic_time(), xf, start: xf, steps: vec![xf], at: 0, drag: None, hover: Hit::Body }
     }
 
     /// Nothing changed since the start, so applying would do nothing. (Never true for a paste:

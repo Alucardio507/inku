@@ -1356,6 +1356,13 @@ impl Inner {
         legacy.connect_event(move |_, ev| {
             use gdk::EventType as E;
             let Some(me) = weak.upgrade() else { return glib::Propagation::Proceed };
+            // Which end of the pen is near: over the dock the canvas never hears of it, but the
+            // sliders must edit the eraser while the eraser end is the one in use.
+            if matches!(ev.event_type(), E::MotionNotify | E::EnterNotify | E::ProximityIn | E::ButtonPress) {
+                if let Some(tool) = ev.device_tool() {
+                    me.canvas.set_pen_eraser(tool.tool_type() == gdk::DeviceToolType::Eraser);
+                }
+            }
             match ev.event_type() {
                 E::ButtonPress | E::TouchBegin => {
                     if me.pointer.get().is_some_and(|p| me.over_panel(p)) {
@@ -1371,6 +1378,7 @@ impl Inner {
                 }
                 // A pen lifted out of the tablet's range sends no more motion: it is gone.
                 E::ProximityOut => {
+                    me.canvas.set_pen_eraser(false);
                     me.pointer.set(None);
                     me.evaluate();
                 }
