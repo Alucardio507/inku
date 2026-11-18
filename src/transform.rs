@@ -404,7 +404,7 @@ impl Transform {
         format!(
             "<b>Transform</b>  <span foreground=\"{dim}\">{what}</span>   <span foreground=\"#8ab4f8\"><b>{mode}</b></span>\n\
              {w} × {h} px   ·   {scale}{rotation}{mirrored}\n\
-             <span size=\"small\" foreground=\"{dim}\">Drag top arrow  rotate     Shift  free scale / 15° snap     Enter  apply     Esc  cancel</span>",
+             <span size=\"small\" foreground=\"{dim}\">Drag top arrow  rotate   Shift  free scale</span>",
             mode = if free { "Free" } else { "Uniform" },
             w = xf.w(),
             h = xf.h(),
