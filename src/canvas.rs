@@ -294,6 +294,9 @@ pub(crate) struct State {
     lasso: Vec<(f64, f64)>,
     /// Vector paths of the selection, rebuilt when it changes.
     sel_cache: Option<SelCache>,
+    /// The rolled view at hard-pixel zoom, resampled once (see `draw_rolled_hard`): what it was
+    /// made from (`composite_stamp`, then the view and region) and the picture.
+    rot_cache: Option<((u64, [f64; 11]), gdk::Texture)>,
     hint: Hint,
     /// The glint of the floating picture's outline, rebuilt only when the transform moves.
     xform_glint: RefCell<Option<((Xf, usize, usize), SelCache)>>,
@@ -758,6 +761,7 @@ impl State {
             sel_cache: None,
             hint: Hint::default(),
             xform_glint: RefCell::new(None),
+            rot_cache: None,
             transform: None,
             clip: None,
             shift: false,
@@ -802,11 +806,13 @@ impl State {
         if tool == Tool::Pen { style.with_color(self.color) } else { style }
     }
 
-    /// Colour picker: take the colour under screen point (x, y), as it looks on white paper.
-    /// Picking means "paint with this", so the pen comes back. Off the canvas it does nothing.
+    /// Colour picker: take the colour *and the opacity* under screen point (x, y). Picking means
+    /// "paint with this", so the pen comes back, with the picked colour and opacity. Off the
+    /// canvas it does nothing.
     fn pick_at(&mut self, x: f64, y: f64) -> bool {
-        let Some(rgb) = self.color_at(x, y) else { return false };
+        let Some((rgb, alpha)) = self.rgba_at(x, y) else { return false };
         self.color = rgb;
+        self.settings[Tool::Pen.index()].opacity = (alpha as f64 / 255.0).clamp(MIN_OPACITY, 1.0);
         self.picking = false;
         self.right_picking = false;
         self.tool = Tool::Pen;
@@ -814,18 +820,25 @@ impl State {
         true
     }
 
-    /// The colour of the canvas pixel under screen point (x, y), as it looks over white;
-    /// None off the canvas. This is exactly what the picker would take.
-    fn color_at(&self, x: f64, y: f64) -> Option<(u8, u8, u8)> {
+    /// The canvas pixel under screen point (x, y) as a straight (not premultiplied) colour and
+    /// its opacity 0..=255; None off the canvas. This is exactly what the picker would take. A
+    /// fully transparent pixel has no colour of its own: it picks as opaque white, which is
+    /// what it becomes when the drawing is saved.
+    fn rgba_at(&self, x: f64, y: f64) -> Option<((u8, u8, u8), u8)> {
         let (cx, cy) = self.view.to_canvas(x, y);
         let (ix, iy) = (cx.floor() as i32, cy.floor() as i32);
         if ix < 0 || iy < 0 || ix >= self.doc.width() || iy >= self.doc.height() {
             return None;
         }
         let [r, g, b, a] = self.doc.pixel_at(ix, iy).to_ne_bytes(); // premultiplied layer composite
-        // Transparent areas pick as white: that is what they become when the drawing is saved.
-        let over_backdrop = |c: u8| c.saturating_add(((255u16 * (255 - a) as u16 + 127) / 255) as u8);
-        Some((over_backdrop(r), over_backdrop(g), over_backdrop(b)))
+        match a {
+            0 => Some(((255, 255, 255), 255)),
+            255 => Some(((r, g, b), 255)),
+            _ => {
+                let straight = |c: u8| ((c as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8;
+                Some(((straight(r), straight(g), straight(b)), a))
+            }
+        }
     }
 
     /// While the picker is armed: a small card next to the pointer with a swatch of the colour a
@@ -836,11 +849,16 @@ impl State {
             return;
         }
         let (x, y) = (self.pointer.0.round() as f32, self.pointer.1.round() as f32);
-        let colour = self.color_at(self.pointer.0, self.pointer.1);
+        let colour = self.rgba_at(self.pointer.0, self.pointer.1);
         label.set_markup(&match colour {
-            Some((r, g, b)) => format!(
-                "<span size=\"small\" foreground=\"#9aa0a6\">Picker</span>\n<tt><b>#{r:02X}{g:02X}{b:02X}</b></tt>"
-            ),
+            Some(((r, g, b), a)) => {
+                let opacity = if a < 255 {
+                    format!(" <span size=\"small\" foreground=\"#9aa0a6\">{}%</span>", (a as f32 * 100.0 / 255.0).round() as u32)
+                } else {
+                    String::new()
+                };
+                format!("<span size=\"small\" foreground=\"#9aa0a6\">Picker</span>\n<tt><b>#{r:02X}{g:02X}{b:02X}</b></tt>{opacity}")
+            }
             None => "<span foreground=\"#9aa0a6\">Picker</span>".to_string(),
         });
         let (tw, th) = label.pixel_size();
@@ -853,11 +871,28 @@ impl State {
         let py = if y + 18.0 + h > widget.1 as f32 { y - 18.0 - h } else { y + 18.0 };
         card(snap, graphene::Rect::new(px, py, w, h), 12.0);
         let mut tx = px + pad;
-        if let Some((r, g, b)) = colour {
+        if let Some(((r, g, b), a)) = colour {
             let sy = py + (h - swatch) * 0.5;
             let sq = graphene::Rect::new(tx, sy, swatch, swatch);
-            let c = gdk::RGBA::new(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0);
-            rounded(snap, sq, 8.0, &c);
+            let c = gdk::RGBA::new(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, a as f32 / 255.0);
+            if a < 255 {
+                // Translucent: show it over a little checkerboard, so the opacity can be seen.
+                snap.push_rounded_clip(&gsk::RoundedRect::from_rect(sq, 8.0));
+                snap.append_color(&gdk::RGBA::new(0.80, 0.80, 0.80, 1.0), &sq);
+                let cell = swatch / 4.0;
+                for i in 0..4 {
+                    for j in 0..4 {
+                        if (i + j) % 2 == 1 {
+                            let r = graphene::Rect::new(tx + i as f32 * cell, sy + j as f32 * cell, cell, cell);
+                            snap.append_color(&gdk::RGBA::new(0.55, 0.55, 0.55, 1.0), &r);
+                        }
+                    }
+                }
+                snap.append_color(&c, &sq);
+                snap.pop();
+            } else {
+                rounded(snap, sq, 8.0, &c);
+            }
             let edge = || gdk::RGBA::new(1.0, 1.0, 1.0, 0.35);
             snap.append_border(&gsk::RoundedRect::from_rect(sq, 8.0), &[1.0; 4], &[edge(), edge(), edge(), edge()]);
             tx += swatch + gap;
@@ -1849,6 +1884,51 @@ impl State {
         );
     }
 
+    /// The picture for a view rolled by some angle where a canvas pixel is a screen pixel or
+    /// more (hard pixels). Drawing the tiles through a rotated transform with rotated clips is
+    /// something GSK can only do by drawing them off-screen first and then turning *that*
+    /// image with a smooth filter, which is the blur this replaces. So the screen's pixels are
+    /// looked up here instead, nearest neighbour (on all cores, once per change of the view or
+    /// the drawing, not per frame), and drawn as one image 1:1 with the screen: nothing is
+    /// turned or scaled afterwards, so nothing can be smoothed.
+    fn draw_rolled_hard(&mut self, snap: &gtk::Snapshot, region: (f32, f32, f32, f32)) {
+        let (rx0, ry0, rx1, ry1) = region;
+        let v = self.view;
+        let dpi = v.dpi.max(1.0);
+        // The image starts on a whole device pixel and has a whole number of them.
+        let (x0, y0) = ((rx0 as f64 * dpi).floor() / dpi, (ry0 as f64 * dpi).floor() / dpi);
+        let bw = ((rx1 as f64 - x0) * dpi).ceil().max(1.0) as usize;
+        let bh = ((ry1 as f64 - y0) * dpi).ceil().max(1.0) as usize;
+        let key = (
+            self.doc.composite_stamp(),
+            [v.zoom, v.ox, v.oy, v.angle, v.dpi, v.flip_x as u8 as f64, v.flip_y as u8 as f64, x0, y0, bw as f64, bh as f64],
+        );
+        if self.rot_cache.as_ref().map_or(true, |c| c.0 != key) {
+            // The canvas point under the middle of device pixel (i, j), and how it moves per pixel.
+            let mid = |i: f64, j: f64| v.to_canvas(x0 + (i + 0.5) / dpi, y0 + (j + 0.5) / dpi);
+            let (c0x, c0y) = mid(0.0, 0.0);
+            let (ax, ay) = mid(1.0, 0.0);
+            let (bx, by) = mid(0.0, 1.0);
+            let (ux, uy, vx, vy) = (ax - c0x, ay - c0y, bx - c0x, by - c0y);
+            let bytes = self.doc.sample_nearest(bw, bh, |i, j| {
+                (c0x + i as f64 * ux + j as f64 * vx, c0y + i as f64 * uy + j as f64 * vy)
+            });
+            let tex = gdk::MemoryTexture::new(
+                bw as i32,
+                bh as i32,
+                gdk::MemoryFormat::R8g8b8a8Premultiplied,
+                &glib::Bytes::from_owned(bytes),
+                bw * 4,
+            )
+            .upcast::<gdk::Texture>();
+            self.rot_cache = Some((key, tex));
+        }
+        if let Some((_, tex)) = &self.rot_cache {
+            let rect = graphene::Rect::new(x0 as f32, y0 as f32, (bw as f64 / dpi) as f32, (bh as f64 / dpi) as f32);
+            snap.append_scaled_texture(tex, gsk::ScalingFilter::Nearest, &rect);
+        }
+    }
+
     fn draw_scene(&mut self, snap: &gtk::Snapshot, region: (f32, f32, f32, f32)) {
         let (rx0, ry0, rx1, ry1) = region;
         let v = self.view;
@@ -1967,6 +2047,9 @@ impl State {
                     }
                 }
             }
+        } else if matches!(filter, gsk::ScalingFilter::Nearest) {
+            // Rolled by some other angle, pixels kept hard: see `draw_rolled_hard`.
+            self.draw_rolled_hard(snap, region);
         } else {
             // Rolled by some other angle: nothing lines up with the screen's pixels, so the
             // tiles are drawn in canvas space and GSK does the turning. Draw all tiles from one
@@ -2952,14 +3035,33 @@ impl InkCanvas {
 
     /// Choose the pen's colour (wheel). Choosing a colour means painting with it: the pen returns.
     pub fn set_color(&self, rgb: (u8, u8, u8)) {
+        self.set_pen(Some(rgb), None);
+    }
+
+    /// The pen's opacity (0..=1), whichever tool is selected now: it belongs to the colour.
+    pub fn pen_opacity(&self) -> f64 {
+        self.imp().state.borrow().settings[Tool::Pen.index()].opacity
+    }
+
+    /// Choose the pen's colour and / or opacity (the wheel). Like choosing a colour, choosing an
+    /// opacity there means painting with it: the pen returns.
+    pub fn set_pen(&self, rgb: Option<(u8, u8, u8)>, opacity: Option<f64>) {
         let tool_switched;
         {
             let mut st = self.imp().state.borrow_mut();
-            if st.mode != Mode::Idle || st.transform.is_some() || (st.color == rgb && st.tool == Tool::Pen && !st.selecting) {
+            if st.mode != Mode::Idle || st.transform.is_some() {
                 return;
             }
-            tool_switched = st.tool != Tool::Pen || st.selecting;
+            let pen = Tool::Pen.index();
+            let rgb = rgb.unwrap_or(st.color);
+            let opacity = opacity.map_or(st.settings[pen].opacity, |o| o.clamp(MIN_OPACITY, 1.0));
+            let on_pen = st.tool == Tool::Pen && !st.selecting;
+            if on_pen && st.color == rgb && st.settings[pen].opacity == opacity {
+                return;
+            }
+            tool_switched = !on_pen;
             st.color = rgb;
+            st.settings[pen].opacity = opacity;
             st.tool = Tool::Pen;
             st.selecting = false;
         }
@@ -3289,7 +3391,13 @@ impl InkCanvas {
                 return;
             }
             let (cx, cy) = st.view.to_canvas(st.pointer.0, st.pointer.1);
-            let ink = st.style(st.hover_tool()).ink(); // the brush's opacity applies to fills too
+            // The brush's opacity applies to fills too. A colour is *set* at that opacity (the area
+            // gets exactly the picked colour and opacity, whatever was there); the eraser still
+            // fades what it covers.
+            let mut ink = st.style(st.hover_tool()).ink();
+            if ink.pixel != 0 {
+                ink.set = true;
+            }
             let made_layer = st.doc.ensure_layer();
             let done = st.doc.flood_fill(cx.floor() as i32, cy.floor() as i32, ink);
             (done, made_layer)

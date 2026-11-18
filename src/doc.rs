@@ -39,12 +39,23 @@ use crate::select::Selection;
 use crate::transform::Xf;
 use gtk4::{cairo, gdk, glib};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::ops::{Deref, DerefMut};
 
 // 256 + 2*16 = 288 = 9 * 2^5: every mip level of a tile texture down to 1/16 is an exact box
 // filter whose texel grid lines up with the tile border (the gutter is a whole number of
 // texels at every one of those levels), so neighbouring tiles agree on every pixel they share.
 // Larger tiles also mean 4x fewer tiles (draw nodes, textures) than 128 did.
+/// Counts every change to any tile's pixels (writes, undo and redo, aborted strokes, new tiles).
+/// What is drawn from a copy of the pixels (see `LayerStack::sample_nearest`) can tell from it
+/// whether its copy is stale, without comparing a single pixel.
+static PIXEL_GEN: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn bump_pixel_gen() {
+    PIXEL_GEN.fetch_add(1, AtomicOrdering::Relaxed);
+}
+
 pub const TILE: i32 = 256;
 pub const GUTTER: i32 = 16;
 pub const BUF: i32 = TILE + 2 * GUTTER;
@@ -307,6 +318,7 @@ struct Tile {
 impl Tile {
     fn from_pixels(pix: Vec<u32>) -> Self {
         debug_assert_eq!(pix.len(), BUF_PIX);
+        bump_pixel_gen();
         Tile { pix, tex: None, dirty: true, damage: IRect::EMPTY, backup: Backup::None, touch: IRect::EMPTY, upload: None }
     }
     fn blank() -> Self {
@@ -733,6 +745,7 @@ impl Doc {
             }
             tile.touch = tile.touch.union(local);
         }
+        bump_pixel_gen();
         tile.dirty = true;
         tile.upload = None;
         tile.damage = tile.damage.union(local);
@@ -965,6 +978,49 @@ impl Doc {
         }
     }
 
+    /// For every canvas row, the runs `(x0, x1)` of pixels that are not fully transparent
+    /// (maximal, sorted, `x1` exclusive). Reads the tile buffers directly, a row at a time and
+    /// all rows on all cores; blank tiles are skipped without looking at a pixel.
+    pub fn alpha_runs(&self) -> Vec<Vec<(i32, i32)>> {
+        let (w, h, tw) = (self.w, self.h, self.tw);
+        let tiles: Vec<Option<&[u32]>> = self.tiles.iter().map(|t| t.as_ref().map(|t| t.pix.as_slice())).collect();
+        let rows: Vec<i32> = (0..h).collect();
+        par_map(&rows, |&y| {
+            let (ty, ly) = (y / TILE, y % TILE);
+            let mut runs: Vec<(i32, i32)> = Vec::new();
+            let mut start: Option<i32> = None;
+            for tx in 0..tw {
+                let base = tx * TILE;
+                match tiles[(ty * tw + tx) as usize] {
+                    None => {
+                        if let Some(s) = start.take() {
+                            runs.push((s, base));
+                        }
+                    }
+                    Some(pix) => {
+                        let n = (TILE.min(w - base)) as usize;
+                        let from = ((ly + GUTTER) * BUF + GUTTER) as usize;
+                        for (i, p) in pix[from..from + n].iter().enumerate() {
+                            let on = p.to_ne_bytes()[3] != 0;
+                            match (on, start) {
+                                (true, None) => start = Some(base + i as i32),
+                                (false, Some(s)) => {
+                                    runs.push((s, base + i as i32));
+                                    start = None;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(s) = start {
+                runs.push((s, w));
+            }
+            runs
+        })
+    }
+
     /// Can the flood fill spread to (x, y)? Same colour as where it started, and inside the
     /// selection if there is one (what is outside is a wall).
     fn fillable(&self, x: i32, y: i32, target: u32) -> bool {
@@ -1087,6 +1143,7 @@ impl Doc {
                 Backup::None => continue,
             }
             tile.touch = IRect::EMPTY;
+            bump_pixel_gen();
             tile.dirty = true;
             tile.upload = None;
             tile.damage = IRect::EMPTY; // empty + dirty = the whole tile is new
@@ -1448,6 +1505,7 @@ impl Doc {
         }
         for (idx, r) in marks {
             let tile = self.tiles[idx].as_mut().expect("patched tile exists");
+            bump_pixel_gen();
             tile.dirty = true;
             tile.upload = None;
             tile.damage = tile.damage.union(r);
@@ -1833,6 +1891,63 @@ impl LayerStack {
         }
     }
 
+    /// Changes whenever what the visible layers add up to may have: any pixel of any layer, a
+    /// layer shown, hidden, added, removed or moved.
+    pub fn composite_stamp(&self) -> u64 {
+        let mut h = PIXEL_GEN.load(AtomicOrdering::Relaxed) ^ self.revision.rotate_left(32);
+        for l in &self.layers {
+            h = h.wrapping_mul(0x0000_0100_0000_01B3) ^ (l.id << 1 | l.visible as u64);
+        }
+        h
+    }
+
+    /// The visible layers composited as premultiplied RGBA8 for a `w` x `h` grid of sample
+    /// points (row by row): sample (i, j) is the canvas pixel that contains `at(i, j)` (what
+    /// is outside the canvas is transparent). Nearest neighbour, exactly: a canvas pixel is
+    /// never blended with its neighbours. Rows are done on all cores, from the tile buffers.
+    pub fn sample_nearest(&self, w: usize, h: usize, at: impl Fn(usize, usize) -> (f64, f64) + Sync) -> Vec<u8> {
+        let (cw, ch) = (self.width(), self.height());
+        let tw = self.tile_grid().0;
+        let layers: Vec<Vec<Option<&[u32]>>> = self
+            .layers
+            .iter()
+            .filter(|l| l.visible)
+            .map(|l| l.doc.tiles.iter().map(|t| t.as_ref().map(|t| t.pix.as_slice())).collect())
+            .collect();
+        let rows: Vec<usize> = (0..h).collect();
+        let bands = par_map(&rows, |&j| {
+            let mut row = vec![0u8; w * 4];
+            for i in 0..w {
+                let (fx, fy) = at(i, j);
+                if !(fx >= 0.0 && fy >= 0.0) {
+                    continue; // left of or above the canvas (or not a number)
+                }
+                let (x, y) = (fx as i32, fy as i32); // (not negative: truncating is flooring)
+                if x >= cw || y >= ch {
+                    continue;
+                }
+                let (tx, ty) = (x / TILE, y / TILE);
+                let ti = (ty * tw + tx) as usize;
+                let px = ((y - ty * TILE + GUTTER) * BUF + (x - tx * TILE + GUTTER)) as usize;
+                let mut out = [0u8; 4];
+                for layer in &layers {
+                    let Some(pix) = layer[ti] else { continue };
+                    let src = pix[px].to_ne_bytes();
+                    if src[3] == 0 {
+                        continue;
+                    }
+                    let inv = 255u32 - src[3] as u32;
+                    for k in 0..4 {
+                        out[k] = (src[k] as u32 + (out[k] as u32 * inv + 127) / 255).min(255) as u8;
+                    }
+                }
+                row[i * 4..i * 4 + 4].copy_from_slice(&out);
+            }
+            row
+        });
+        bands.concat()
+    }
+
     pub fn visible_layer_indices(&self) -> Vec<usize> {
         self.layers.iter().enumerate().filter_map(|(i, l)| l.visible.then_some(i)).collect()
     }
@@ -2006,8 +2121,9 @@ impl LayerStack {
     pub fn layer_alpha_to_selection(&mut self, index: usize) -> bool {
         let Some(source) = self.layers.get(index) else { return false };
         let (w, h) = (source.doc.width(), source.doc.height());
-        let alpha: Vec<bool> = (0..h).flat_map(|y| (0..w).map(move |x| source.doc.pixel_at(x, y).to_ne_bytes()[3] > 0)).collect();
-        let selection = crate::select::Selection::from_alpha_mask(w, h, |x, y| alpha[y as usize * w as usize + x as usize]);
+        // Runs of opaque-ish pixels straight from the tiles: no per-pixel lookups, no w*h flags.
+        let rows = source.doc.alpha_runs();
+        let selection = crate::select::Selection::from_runs(w, h, &rows);
         self.active_doc_mut().set_selection_from_alpha(selection)
     }
 }
@@ -2463,6 +2579,32 @@ mod tests {
             assert_eq!(d.flatten_rgb(), states[k], "redo to state {k}");
         }
         assert!(!d.redo());
+    }
+
+    #[test]
+    fn alpha_runs_join_across_tile_borders_and_skip_blank_rows() {
+        let mut d = Doc::new(600, 300);
+        d.begin_stroke();
+        d.fill_rect(IRect { x0: 250, y0: 10, x1: 270, y1: 12 }, INK); // straddles the tile border at 256
+        assert!(d.end_stroke());
+        let runs = d.alpha_runs();
+        assert_eq!(runs.len(), 300);
+        assert_eq!(runs[10], vec![(250, 270)]);
+        assert_eq!(runs[11], vec![(250, 270)]);
+        assert!(runs[9].is_empty() && runs[12].is_empty() && runs[200].is_empty());
+    }
+
+    #[test]
+    fn writes_and_undo_change_the_pixel_generation() {
+        let mut d = Doc::new(300, 300);
+        let g0 = PIXEL_GEN.load(AtomicOrdering::Relaxed);
+        d.begin_stroke();
+        d.fill_rect(IRect { x0: 10, y0: 10, x1: 20, y1: 20 }, INK);
+        assert!(d.end_stroke());
+        let g1 = PIXEL_GEN.load(AtomicOrdering::Relaxed);
+        assert!(g1 > g0);
+        assert!(d.undo());
+        assert!(PIXEL_GEN.load(AtomicOrdering::Relaxed) > g1);
     }
 
     #[test]

@@ -5,6 +5,9 @@
 //! and H. The sliders are painted with the colours they pass through; Shift-drag (or Shift-scroll)
 //! on the square, the ring or a slider is the fine control. A field under it all shows the colour
 //! as hex (HSV wheel) or `oklch(L C H)` (OKLCH wheel) and takes either, pasted or typed.
+//! Under the wheel (whichever model it shows) sits the pen's opacity: a slider painted as a
+//! ramp from clear to the colour, over a checkerboard, and a number in percent. Opacity belongs
+//! to the colour, so it is the pen's (what "Pick from canvas" now takes along with the colour).
 //! The wheel's size follows the window's.
 //!
 //! Pieces
@@ -24,6 +27,7 @@
 
 use crate::calc;
 use crate::canvas::InkCanvas;
+use crate::tool::MIN_OPACITY;
 use gtk4 as gtk;
 use gtk::{gdk, glib, prelude::*};
 use gdk::cairo;
@@ -46,8 +50,8 @@ const RING_FRAC: f64 = 0.115;
 /// Room around the picker inside its panel.
 const PAD: i32 = 10;
 /// What the panel needs below the wheel (fields, buttons, margins), without and with the OKLCH sliders.
-const BELOW_HSV: f64 = 125.0;
-const BELOW_OKLCH: f64 = 240.0;
+const BELOW_HSV: f64 = 167.0; // (includes the opacity slider's row)
+const BELOW_OKLCH: f64 = 282.0;
 /// The most chroma the sliders and fields take (the sRGB gamut tops out near 0.32).
 const CMAX: f64 = 0.33;
 /// The OKLCH hue ring is drawn at this lightness and (as far as the gamut allows) chroma.
@@ -648,6 +652,8 @@ enum Axis {
     L,
     C,
     H,
+    /// Opacity (alpha) of the pen. Not an OKLCH axis, but it has a slider of the same kind.
+    A,
 }
 
 /// Height of a slider, and the room kept at its ends for the knob.
@@ -682,6 +688,11 @@ impl Track {
                 "Hue. Drag, or scroll; hold Shift for fine control.",
                 "Hue in degrees, 0 - 360. Math works (+30). Enter applies.",
             ),
+            Axis::A => (
+                "A",
+                "Opacity of the pen (and of fills). Drag, or scroll; hold Shift for fine control.",
+                "Opacity in % (1 - 100). Math works (-10). Enter applies.",
+            ),
         };
         let label = gtk::Label::new(Some(name));
         label.add_css_class("ink-axis");
@@ -714,7 +725,10 @@ pub struct Picker {
     last_btn: gtk::Button,
     /// The OKLCH sliders (shown only for the OKLCH wheel).
     controls: gtk::Box,
-    tracks: [Track; 3],
+    /// L, C, H (OKLCH only) and, last, the opacity slider (always shown).
+    tracks: [Track; 4],
+    /// The pen's opacity 0..=1, as the wheel has it (the canvas owns the real one, as with the colour).
+    alpha: Cell<f64>,
     canvas: InkCanvas,
     geo: Cell<Geo>,
     /// The room the panel may use (the window), as told when it opens.
@@ -798,9 +812,9 @@ impl Picker {
         entry.set_placeholder_text(Some("#RRGGBB or oklch(0.7 0.15 150)"));
         entry.set_tooltip_text(Some("Type or paste a colour: #RRGGBB, or oklch(L C H) with H in degrees. Enter applies."));
 
-        let tracks = [Track::new(Axis::L), Track::new(Axis::C), Track::new(Axis::H)];
+        let tracks = [Track::new(Axis::L), Track::new(Axis::C), Track::new(Axis::H), Track::new(Axis::A)];
         let controls = gtk::Box::new(gtk::Orientation::Vertical, 4);
-        for t in &tracks {
+        for t in &tracks[..3] {
             controls.append(&t.row);
         }
         controls.set_visible(true); // (OKLCH is the default; the HSV wheel has no sliders)
@@ -813,6 +827,7 @@ impl Picker {
         root.set_margin_end(PAD);
         root.append(&area);
         root.append(&controls);
+        root.append(&tracks[3].row); // opacity: part of the wheel, for either model
         root.append(&row);
         root.append(&entry);
 
@@ -828,6 +843,7 @@ impl Picker {
             last_btn,
             controls,
             tracks,
+            alpha: Cell::new(canvas.pen_opacity()),
             canvas: canvas.clone(),
             geo: Cell::new(geo),
             avail: Cell::new((0.0, 0.0)),
@@ -970,6 +986,10 @@ impl Picker {
                 }
             }
         }
+        if !self.pending.get() {
+            // (A change of the wheel's own that has not reached the canvas yet must not be undone.)
+            self.alpha.set(self.canvas.pen_opacity());
+        }
         if !self.editing.get() {
             self.show_text();
         }
@@ -1038,6 +1058,7 @@ impl Picker {
             Axis::L => self.ok_l.get(),
             Axis::C => self.eff_c() / CMAX,
             Axis::H => self.ok_h.get(),
+            Axis::A => self.alpha.get(),
         }
     }
 
@@ -1046,15 +1067,17 @@ impl Picker {
             Axis::L => format!("{:.1}", self.ok_l.get() * 100.0),
             Axis::C => format!("{:.3}", self.eff_c()),
             Axis::H => format!("{:.1}", self.ok_h.get() * 360.0),
+            Axis::A => format!("{:.0}", self.alpha.get() * 100.0),
         }
     }
 
     /// Repaint the sliders and their numbers (a number being typed is left alone).
     fn refresh_controls(&self) {
-        if self.model.get() != Model::Oklch {
-            return;
-        }
+        let oklch = self.model.get() == Model::Oklch;
         for t in &self.tracks {
+            if t.axis != Axis::A && !oklch {
+                continue; // the L, C and H sliders are hidden with the HSV wheel
+            }
             t.area.queue_draw();
             if t.entry.state_flags().contains(gtk::StateFlags::FOCUS_WITHIN) {
                 continue;
@@ -1081,6 +1104,7 @@ impl Picker {
             Axis::L => self.ok_l.get() * 100.0,
             Axis::C => self.eff_c(),
             Axis::H => self.ok_h.get() * 360.0,
+            Axis::A => self.alpha.get() * 100.0,
         };
         let Some(v) = calc::eval_from(num, now) else { return false };
         match axis {
@@ -1090,6 +1114,7 @@ impl Picker {
                 self.ok_c.set(c.clamp(0.0, CMAX));
             }
             Axis::H => self.ok_h.set(v.rem_euclid(360.0) / 360.0),
+            Axis::A => self.alpha.set((v / 100.0).clamp(MIN_OPACITY, 1.0)),
         }
         true
     }
@@ -1101,6 +1126,7 @@ impl Picker {
             Axis::L => self.ok_l.set(t),
             Axis::C => self.ok_c.set(t * CMAX),
             Axis::H => self.ok_h.set(t.min(0.9999)),
+            Axis::A => self.alpha.set(t.clamp(MIN_OPACITY, 1.0)),
         }
         self.commit();
     }
@@ -1134,6 +1160,7 @@ impl Picker {
             Axis::L => self.ok_l.set((self.ok_l.get() + steps * 0.01 * k).clamp(0.0, 1.0)),
             Axis::C => self.ok_c.set((self.eff_c() + steps * 0.005 * k).clamp(0.0, CMAX)),
             Axis::H => self.ok_h.set((self.ok_h.get() + steps / 360.0 * k).rem_euclid(1.0)),
+            Axis::A => self.alpha.set((self.alpha.get() + steps * 0.01 * k).clamp(MIN_OPACITY, 1.0)),
         }
         self.commit();
     }
@@ -1160,6 +1187,27 @@ impl Picker {
         let start = x0 - r;
         let n = (((x1 + r) - start) / 2.0).ceil().max(1.0) as i32;
         let step = ((x1 + r) - start) / n as f64;
+        if axis == Axis::A {
+            // A checkerboard, and over it a ramp from clear to the colour as it is now.
+            let cell = bar_h / 3.0;
+            let cols = (((x1 + r) - start) / cell).ceil() as i32;
+            for i in 0..cols {
+                for j in 0..3 {
+                    let g = if (i + j) % 2 == 0 { 0.80 } else { 0.55 };
+                    cr.set_source_rgb(g, g, g);
+                    cr.rectangle(start + i as f64 * cell, cy - r + j as f64 * cell, cell, cell);
+                    let _ = cr.fill();
+                }
+            }
+            let (pr, pg, pb) = self.current_rgb();
+            let (pr, pg, pb) = (pr as f64 / 255.0, pg as f64 / 255.0, pb as f64 / 255.0);
+            let ramp = cairo::LinearGradient::new(x0, 0.0, x1, 0.0);
+            ramp.add_color_stop_rgba(0.0, pr, pg, pb, 0.0);
+            ramp.add_color_stop_rgba(1.0, pr, pg, pb, 1.0);
+            let _ = cr.set_source(&ramp);
+            cr.rectangle(start, cy - r, (x1 + r) - start, bar_h);
+            let _ = cr.fill();
+        } else {
         for i in 0..n {
             let xc = start + (i as f64 + 0.5) * step;
             let t = ((xc - x0) / span).clamp(0.0, 1.0);
@@ -1170,10 +1218,12 @@ impl Picker {
                     (linear_to_rgb8(lin), in_gamut(lin))
                 }
                 Axis::H => (oklch_to_rgb(l, c.min(max_chroma(l, t)), t), true),
+                Axis::A => (self.current_rgb(), true), // (drawn above)
             };
             cr.set_source_rgba(rgb.0 as f64 / 255.0, rgb.1 as f64 / 255.0, rgb.2 as f64 / 255.0, if shown { 1.0 } else { 0.22 });
             cr.rectangle(start + i as f64 * step, cy - r, step + 0.6, bar_h);
             let _ = cr.fill();
+        }
         }
         let _ = cr.restore();
         bar(cr);
@@ -1194,7 +1244,7 @@ impl Picker {
 
         // The knob.
         let x = x0 + self.axis_t(axis).clamp(0.0, 1.0) * span;
-        marker(cr, (x, cy), 6.5, self.current_rgb_oklch());
+        marker(cr, (x, cy), 6.5, if axis == Axis::A { self.current_rgb() } else { self.current_rgb_oklch() });
     }
 
     // ---- connecting the widgets ----
@@ -1479,7 +1529,7 @@ impl Picker {
         let next = self.current_rgb();
         if next != previous { self.last_color.set(previous); }
         self.committing.set(true);
-        self.canvas.set_color(next);
+        self.canvas.set_pen(Some(next), Some(self.alpha.get()));
         self.committing.set(false);
         self.last_btn.set_sensitive(self.last_color.get() != next);
     }

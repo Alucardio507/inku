@@ -59,22 +59,18 @@ impl Selection {
         }
     }
 
-    /// Build a selection mask from a layer's alpha. Its outline is the pixel-exact boundary,
-    /// represented as short line segments so it works for arbitrary transparent artwork.
-    pub fn from_alpha_mask(w: i32, h: i32, mut alpha: impl FnMut(i32, i32) -> bool) -> Self {
+    /// Build a selection from rows of runs: `rows[y]` lists the selected `(x0, x1)` spans of
+    /// row `y` (sorted, not touching, `x1` exclusive). This is how a layer's alpha becomes a
+    /// selection. The mask is filled a span at a time, and the outline is traced from the same
+    /// runs (see `trace_contour`): nothing here looks at a single pixel.
+    pub fn from_runs(w: i32, h: i32, rows: &[Vec<(i32, i32)>]) -> Self {
         let mut selection = Self::new(w, h);
         let mut touched = Vec::new();
-        for y in 0..h {
-            let mut start = None;
-            for x in 0..=w {
-                let on = x < w && alpha(x, y);
-                match (on, start) {
-                    (true, None) => start = Some(x),
-                    (false, Some(x0)) => {
-                        selection.set_span(y, x0, x, &mut touched);
-                        start = None;
-                    }
-                    _ => {}
+        for (y, runs) in rows.iter().enumerate().take(h.max(0) as usize) {
+            for &(x0, x1) in runs {
+                let (x0, x1) = (x0.max(0), x1.min(w));
+                if x0 < x1 {
+                    selection.set_span(y as i32, x0, x1, &mut touched);
                 }
             }
         }
@@ -85,49 +81,10 @@ impl Selection {
                 selection.tiles[idx] = TileMask::Full;
             }
         }
-        selection.rebuild_mask_contour();
+        selection.contour = trace_contour(w, h, rows);
+        selection.shapes.clear();
         selection.changed();
         selection
-    }
-
-    fn rebuild_mask_contour(&mut self) {
-        let mut edges = Vec::new();
-        for y in 0..self.h {
-            let mut x = 0;
-            while x < self.w {
-                if !self.contains(x, y) { x += 1; continue; }
-                let x0 = x;
-                while x < self.w && self.contains(x, y) { x += 1; }
-                let x1 = x;
-                // Horizontal top/bottom edges are emitted as contiguous runs.
-                let mut run = None;
-                for xx in x0..=x1 {
-                    let boundary = xx < x1 && (y == 0 || !self.contains(xx, y - 1));
-                    match (boundary, run) {
-                        (true, None) => run = Some(xx),
-                        (false, Some(a)) => { edges.push(vec![(a as f32, y as f32), (xx as f32, y as f32)]); run = None; }
-                        _ => {}
-                    }
-                }
-                let mut run = None;
-                for xx in x0..=x1 {
-                    let boundary = xx < x1 && (y == self.h - 1 || !self.contains(xx, y + 1));
-                    match (boundary, run) {
-                        (true, None) => run = Some(xx),
-                        (false, Some(a)) => { edges.push(vec![(a as f32, (y + 1) as f32), (xx as f32, (y + 1) as f32)]); run = None; }
-                        _ => {}
-                    }
-                }
-                if x0 == 0 || !self.contains(x0 - 1, y) {
-                    edges.push(vec![(x0 as f32, y as f32), (x0 as f32, (y + 1) as f32)]);
-                }
-                if x1 == self.w || !self.contains(x1, y) {
-                    edges.push(vec![(x1 as f32, y as f32), (x1 as f32, (y + 1) as f32)]);
-                }
-            }
-        }
-        self.contour = edges;
-        self.shapes.clear();
     }
 
     /// Is anything selected? If not, nothing restricts painting.
@@ -450,6 +407,144 @@ impl Selection {
     }
 }
 
+/// The outline is drawn as one vector path, so its size is what costs time (building it, and
+/// stroking it dashed). Past this many runs, or points, the outline is traced from a mask
+/// shrunk to half the size (and again, as often as it takes): a very busy alpha still gets an
+/// outline that follows it, only a little coarser, instead of a path of millions of pieces.
+/// The selection itself (what painting is limited to) always stays pixel exact.
+const CONTOUR_MAX_RUNS: usize = 8_000;
+const CONTOUR_MAX_POINTS: usize = 40_000;
+
+type Runs = Vec<Vec<(i32, i32)>>;
+
+/// The mask with every 2x2 block of pixels that has any selected pixel as one pixel.
+fn halve(rows: &[Vec<(i32, i32)>]) -> Runs {
+    rows.chunks(2)
+        .map(|pair| {
+            let mut v: Vec<(i32, i32)> = pair.iter().flatten().map(|&(a, b)| (a / 2, (b + 1) / 2)).collect();
+            v.sort_unstable();
+            let mut out: Vec<(i32, i32)> = Vec::with_capacity(v.len());
+            for (a, b) in v {
+                match out.last_mut() {
+                    Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                    _ => out.push((a, b)),
+                }
+            }
+            out
+        })
+        .collect()
+}
+
+/// Calls `f(x0, x1)` for the parts of the spans `a` that are not covered by the spans `b`.
+fn subtract(a: &[(i32, i32)], b: &[(i32, i32)], f: &mut impl FnMut(i32, i32)) {
+    let mut j = 0;
+    for &(a0, a1) in a {
+        let mut x = a0;
+        while j < b.len() && b[j].1 <= x {
+            j += 1;
+        }
+        let mut k = j;
+        while k < b.len() && b[k].0 < a1 {
+            if b[k].0 > x {
+                f(x, b[k].0);
+            }
+            x = x.max(b[k].1);
+            k += 1;
+        }
+        if x < a1 {
+            f(x, a1);
+        }
+    }
+}
+
+/// The boundary of the selected spans as closed polylines (canvas coordinates), the pixel-exact
+/// outline, with every straight stretch one segment. `rows` may be a mask shrunk `scale` times
+/// (see `halve`); the points are scaled back up and kept inside the canvas `w` x `h`.
+fn trace_loops(rows: &[Vec<(i32, i32)>], scale: i32, w: i32, h: i32) -> Vec<Vec<(f32, f32)>> {
+    // Directed edges, the inside on the same side of each: tops run right, rights run down,
+    // bottoms run left, lefts run up.
+    let mut edges: Vec<((i32, i32), (i32, i32))> = Vec::new();
+    for (y, runs) in rows.iter().enumerate() {
+        let y = y as i32;
+        for &(a, b) in runs {
+            edges.push(((a, y + 1), (a, y)));
+            edges.push(((b, y), (b, y + 1)));
+        }
+    }
+    let none: Vec<(i32, i32)> = Vec::new();
+    for y in 0..=rows.len() {
+        let above = if y == 0 { &none } else { &rows[y - 1] };
+        let below = rows.get(y).unwrap_or(&none);
+        let yy = y as i32;
+        subtract(below, above, &mut |x0, x1| edges.push(((x0, yy), (x1, yy)))); // top edges
+        subtract(above, below, &mut |x0, x1| edges.push(((x1, yy), (x0, yy)))); // bottom edges
+    }
+
+    // Edges by their starting point (at most two start at any point: a saddle).
+    let key = |p: (i32, i32)| ((p.1 as u64) << 32) | p.0 as u32 as u64;
+    let mut by_start: Vec<(u64, u32)> = edges.iter().enumerate().map(|(i, e)| (key(e.0), i as u32)).collect();
+    by_start.sort_unstable();
+    let mut used = vec![false; edges.len()];
+    let to_pt = |p: (i32, i32)| ((p.0 * scale).min(w) as f32, (p.1 * scale).min(h) as f32);
+
+    let mut loops: Vec<Vec<(f32, f32)>> = Vec::new();
+    for first in 0..edges.len() {
+        if used[first] {
+            continue;
+        }
+        let origin = edges[first].0;
+        let mut pts: Vec<(i32, i32)> = vec![origin];
+        let mut dir = (0, 0);
+        let mut cur = first;
+        loop {
+            used[cur] = true;
+            let (from, to) = edges[cur];
+            let d = ((to.0 - from.0).signum(), (to.1 - from.1).signum());
+            if d == dir {
+                *pts.last_mut().expect("the loop has a first point") = to; // same way on: extend
+            } else {
+                pts.push(to);
+                dir = d;
+            }
+            if to == origin {
+                break;
+            }
+            let at = by_start.partition_point(|&(k, _)| k < key(to));
+            let next = by_start[at..].iter().take_while(|&&(k, _)| k == key(to)).map(|&(_, i)| i as usize).find(|&i| !used[i]);
+            match next {
+                Some(i) => cur = i,
+                None => break,
+            }
+        }
+        if pts.len() >= 3 {
+            loops.push(pts.into_iter().map(to_pt).collect());
+        }
+    }
+    loops
+}
+
+/// The outline of the selected spans for drawing, as fine as the budget allows.
+fn trace_contour(w: i32, h: i32, rows: &[Vec<(i32, i32)>]) -> Vec<Vec<(f32, f32)>> {
+    let mut owned: Runs = Vec::new();
+    let mut shrunk = false;
+    let mut scale = 1;
+    loop {
+        let level: &[Vec<(i32, i32)>] = if shrunk { &owned } else { rows };
+        let runs: usize = level.iter().map(Vec::len).sum();
+        if runs <= CONTOUR_MAX_RUNS || level.len() <= 8 {
+            let loops = trace_loops(level, scale, w, h);
+            let points: usize = loops.iter().map(Vec::len).sum();
+            if points <= CONTOUR_MAX_POINTS || level.len() <= 8 {
+                return loops;
+            }
+        }
+        let next = halve(level);
+        owned = next;
+        shrunk = true;
+        scale *= 2;
+    }
+}
+
 /// Set bits x0..x1 of row `row` in a tile mask. True if any of them was not set before.
 fn set_bits(words: &mut [u64], row: usize, x0: usize, x1: usize) -> bool {
     if x0 >= x1 {
@@ -623,5 +718,39 @@ mod tests {
         assert_eq!(s.bounds(), Some(IRect { x0: 0, y0: 0, x1: 700, y1: 400 }));
         s.clear();
         assert_eq!(s.bounds(), None);
+    }
+
+    #[test]
+    fn runs_make_a_selection_and_one_chained_outline() {
+        // a 4 x 2 block at (2, 1)
+        let rows = vec![vec![], vec![(2, 6)], vec![(2, 6)], vec![]];
+        let s = Selection::from_runs(10, 4, &rows);
+        assert!(s.is_active());
+        assert!(s.contains(2, 1) && s.contains(5, 2) && !s.contains(6, 1) && !s.contains(2, 0) && !s.contains(2, 3));
+        assert_eq!(s.contour().len(), 1);
+        let n = s.contour()[0].len();
+        assert!((5..=6).contains(&n), "four corners, closed (got {n} points)");
+        for &(x, y) in &s.contour()[0] {
+            assert!((x == 2.0 || x == 6.0) && (1.0..=3.0).contains(&y) || (y == 1.0 || y == 3.0) && (2.0..=6.0).contains(&x));
+        }
+    }
+
+    #[test]
+    fn a_hole_gets_its_own_outline() {
+        // a 5 x 5 block with the middle pixel missing
+        let mut rows = vec![vec![(0, 5)]; 5];
+        rows[2] = vec![(0, 2), (3, 5)];
+        let s = Selection::from_runs(5, 5, &rows);
+        assert!(!s.contains(2, 2) && s.contains(1, 2));
+        assert_eq!(s.contour().len(), 2);
+    }
+
+    #[test]
+    fn a_very_busy_mask_gets_a_coarser_outline_not_a_huge_one() {
+        // every other pixel of every row: 2 million single-pixel runs
+        let rows: Vec<Vec<(i32, i32)>> = (0..2000).map(|_| (0..1000).map(|i| (i * 2, i * 2 + 1)).collect()).collect();
+        let c = trace_contour(2000, 2000, &rows);
+        let points: usize = c.iter().map(Vec::len).sum();
+        assert!(points <= CONTOUR_MAX_POINTS, "{points} points");
     }
 }
