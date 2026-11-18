@@ -47,7 +47,7 @@ use std::ops::{Deref, DerefMut};
 // texels at every one of those levels), so neighbouring tiles agree on every pixel they share.
 // Larger tiles also mean 4x fewer tiles (draw nodes, textures) than 128 did.
 /// Counts every change to any tile's pixels (writes, undo and redo, aborted strokes, new tiles).
-/// What is drawn from a copy of the pixels (see `LayerStack::sample_nearest`) can tell from it
+/// What is drawn from a copy of the pixels (see `LayerStack::sample_area`) can tell from it
 /// whether its copy is stale, without comparing a single pixel.
 static PIXEL_GEN: AtomicU64 = AtomicU64::new(0);
 
@@ -1901,47 +1901,67 @@ impl LayerStack {
         h
     }
 
-    /// The visible layers composited as premultiplied RGBA8 for a `w` x `h` grid of sample
-    /// points (row by row): sample (i, j) is the canvas pixel that contains `at(i, j)` (what
-    /// is outside the canvas is transparent). Nearest neighbour, exactly: a canvas pixel is
-    /// never blended with its neighbours. Rows are done on all cores, from the tile buffers.
-    pub fn sample_nearest(&self, w: usize, h: usize, at: impl Fn(usize, usize) -> (f64, f64) + Sync) -> Vec<u8> {
+    /// The visible layers composited as premultiplied RGBA8 for a `w` x `h` grid of pixels (row
+    /// by row). Each pixel is the mean of `n` x `n` points spread evenly over it, and `at(x, y)`
+    /// says which canvas point lies under the point (x, y) of the grid (a pixel's middle is
+    /// (i, j)); each point is the canvas pixel that contains it, exactly (nearest neighbour, never
+    /// blended with its neighbours). With `n` = 1 that is plain hard pixels; a bigger `n` smooths
+    /// a view that shows several canvas pixels per screen pixel. What is outside the canvas is
+    /// transparent. Rows are done on all cores, from the tile buffers.
+    pub fn sample_area(&self, w: usize, h: usize, n: usize, at: impl Fn(f64, f64) -> (f64, f64) + Sync) -> Vec<u8> {
         let (cw, ch) = (self.width(), self.height());
         let tw = self.tile_grid().0;
+        let n = n.clamp(1, 8);
         let layers: Vec<Vec<Option<&[u32]>>> = self
             .layers
             .iter()
             .filter(|l| l.visible)
             .map(|l| l.doc.tiles.iter().map(|t| t.as_ref().map(|t| t.pix.as_slice())).collect())
             .collect();
+        // The sub-samples of one pixel, as offsets from its middle (in pixels): n x n, evenly spread.
+        let offsets: Vec<f64> = (0..n).map(|k| (k as f64 + 0.5) / n as f64 - 0.5).collect();
         let rows: Vec<usize> = (0..h).collect();
         let bands = par_map(&rows, |&j| {
             let mut row = vec![0u8; w * 4];
             for i in 0..w {
-                let (fx, fy) = at(i, j);
-                if !(fx >= 0.0 && fy >= 0.0) {
-                    continue; // left of or above the canvas (or not a number)
-                }
-                let (x, y) = (fx as i32, fy as i32); // (not negative: truncating is flooring)
-                if x >= cw || y >= ch {
-                    continue;
-                }
-                let (tx, ty) = (x / TILE, y / TILE);
-                let ti = (ty * tw + tx) as usize;
-                let px = ((y - ty * TILE + GUTTER) * BUF + (x - tx * TILE + GUTTER)) as usize;
-                let mut out = [0u8; 4];
-                for layer in &layers {
-                    let Some(pix) = layer[ti] else { continue };
-                    let src = pix[px].to_ne_bytes();
-                    if src[3] == 0 {
-                        continue;
+                // Premultiplied channels add up exactly (the mean of premultiplied colours is the
+                // colour of the area), so a half-covered edge or a translucent pixel needs no
+                // special case and nothing is blended twice.
+                let mut sum = [0u32; 4];
+                for &oy in &offsets {
+                    for &ox in &offsets {
+                        let (fx, fy) = at(i as f64 + ox, j as f64 + oy);
+                        if !(fx >= 0.0 && fy >= 0.0) {
+                            continue; // left of or above the canvas (or not a number)
+                        }
+                        let (x, y) = (fx as i32, fy as i32); // (not negative: truncating is flooring)
+                        if x >= cw || y >= ch {
+                            continue;
+                        }
+                        let (tx, ty) = (x / TILE, y / TILE);
+                        let ti = (ty * tw + tx) as usize;
+                        let px = ((y - ty * TILE + GUTTER) * BUF + (x - tx * TILE + GUTTER)) as usize;
+                        let mut out = [0u32; 4];
+                        for layer in &layers {
+                            let Some(pix) = layer[ti] else { continue };
+                            let src = pix[px].to_ne_bytes();
+                            if src[3] == 0 {
+                                continue;
+                            }
+                            let inv = 255u32 - src[3] as u32;
+                            for k in 0..4 {
+                                out[k] = (src[k] as u32 + (out[k] * inv + 127) / 255).min(255);
+                            }
+                        }
+                        for k in 0..4 {
+                            sum[k] += out[k];
+                        }
                     }
-                    let inv = 255u32 - src[3] as u32;
-                    for k in 0..4 {
-                        out[k] = (src[k] as u32 + (out[k] as u32 * inv + 127) / 255).min(255) as u8;
-                    }
                 }
-                row[i * 4..i * 4 + 4].copy_from_slice(&out);
+                let count = (n * n) as u32;
+                for k in 0..4 {
+                    row[i * 4 + k] = ((sum[k] + count / 2) / count) as u8;
+                }
             }
             row
         });

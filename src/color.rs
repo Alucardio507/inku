@@ -1071,6 +1071,17 @@ impl Picker {
         }
     }
 
+    /// Write an axis's real value in its field, even while the field has the keyboard.
+    fn show_axis(&self, axis: Axis) {
+        let Some(t) = self.tracks.iter().find(|t| t.axis == axis) else { return };
+        let text = self.axis_text(axis);
+        self.syncing.set(true);
+        t.entry.set_text(&text);
+        t.entry.set_position(-1);
+        self.syncing.set(false);
+        t.entry.remove_css_class("error");
+    }
+
     /// Repaint the sliders and their numbers (a number being typed is left alone).
     fn refresh_controls(&self) {
         let oklch = self.model.get() == Model::Oklch;
@@ -1308,6 +1319,10 @@ impl Picker {
             let weak = Rc::downgrade(self);
             t.entry.connect_activate(move |_| {
                 if let Some(me) = weak.upgrade() {
+                    // Enter: what was typed (`50+10`, `*0.5`) is replaced by the number it came
+                    // to, so it shows the maths ran and what the wheel really took (it may have
+                    // been clamped). (`refresh_controls` leaves a field that has the keyboard alone.)
+                    me.show_axis(axis);
                     me.refresh_controls();
                     me.canvas.grab_focus();
                 }

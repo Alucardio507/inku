@@ -464,8 +464,30 @@ fn new_sized(app: Rc<App>) {
                 glib::Propagation::Stop
             }
             gdk::Key::Return | gdk::Key::KP_Enter => {
-                if gtk::prelude::GtkWindowExt::focus(&win2).is_some_and(|f| f.downcast_ref::<gtk::Button>().is_some()) {
+                let focus = gtk::prelude::GtkWindowExt::focus(&win2);
+                if focus.as_ref().is_some_and(|f| f.downcast_ref::<gtk::Button>().is_some()) {
                     return glib::Propagation::Proceed;
+                }
+                // Enter in a size field that holds maths (`1024*2`): run it and show the number it
+                // came to, and stay, so the result can be seen. Enter again (a plain number) = OK.
+                let mut field = None;
+                let mut at = focus;
+                while let Some(w) = at {
+                    match w.downcast::<gtk::SpinButton>() {
+                        Ok(sb) => {
+                            field = Some(sb);
+                            break;
+                        }
+                        Err(w) => at = w.parent(),
+                    }
+                }
+                if let Some(sb) = field {
+                    let typed = sb.text().to_string();
+                    sb.update();
+                    if sb.text().as_str() != typed {
+                        sb.select_region(0, -1);
+                        return glib::Propagation::Stop;
+                    }
                 }
                 ok.emit_clicked();
                 glib::Propagation::Stop

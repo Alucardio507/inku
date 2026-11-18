@@ -41,10 +41,8 @@ const ROLL_STEP: f64 = 3.0; // Ctrl+Shift+wheel, degrees per notch
 const RESIZE_SPAN_MIN: f64 = 140.0;
 const RESIZE_SPAN_MAX: f64 = 360.0;
 const RESIZE_FADE_IN: f32 = 0.14; // seconds, the guide fades in
-/// Tiles of a rolled (not quarter-turned) view overlap by this many screen pixels on their far
-/// edges: GSK anti-aliases the edge of a rotated clip, and two half-covered edges side by side
-/// would let the white paper show through as a hairline.
-const SEAM_OVERLAP_PX: f64 = 0.75;
+/// Most points averaged per side for one screen pixel of a rolled, zoomed-out view (so 16 at most).
+const ROLL_MAX_SAMPLES: usize = 4;
 const FIT_MARGIN: f64 = 12.0; // screen px kept free around the canvas when fitting
 pub const DEFAULT_W: i32 = 2048;
 pub const DEFAULT_H: i32 = 2048;
@@ -294,9 +292,9 @@ pub(crate) struct State {
     lasso: Vec<(f64, f64)>,
     /// Vector paths of the selection, rebuilt when it changes.
     sel_cache: Option<SelCache>,
-    /// The rolled view at hard-pixel zoom, resampled once (see `draw_rolled_hard`): what it was
+    /// The rolled view, resampled once (see `draw_rolled`): what it was
     /// made from (`composite_stamp`, then the view and region) and the picture.
-    rot_cache: Option<((u64, [f64; 11]), gdk::Texture)>,
+    rot_cache: Option<((u64, [f64; 12]), gdk::Texture)>,
     hint: Hint,
     /// The glint of the floating picture's outline, rebuilt only when the transform moves.
     xform_glint: RefCell<Option<((Xf, usize, usize), SelCache)>>,
@@ -1884,14 +1882,18 @@ impl State {
         );
     }
 
-    /// The picture for a view rolled by some angle where a canvas pixel is a screen pixel or
-    /// more (hard pixels). Drawing the tiles through a rotated transform with rotated clips is
-    /// something GSK can only do by drawing them off-screen first and then turning *that*
-    /// image with a smooth filter, which is the blur this replaces. So the screen's pixels are
-    /// looked up here instead, nearest neighbour (on all cores, once per change of the view or
-    /// the drawing, not per frame), and drawn as one image 1:1 with the screen: nothing is
-    /// turned or scaled afterwards, so nothing can be smoothed.
-    fn draw_rolled_hard(&mut self, snap: &gtk::Snapshot, region: (f32, f32, f32, f32)) {
+    /// The picture for a view rolled by some angle (not a quarter turn). Drawing the tiles
+    /// through a rotated transform with rotated clips is something GSK can only do by drawing
+    /// every tile off-screen first and then turning *that* image: slow with many tiles, blurred
+    /// by the filter, and the anti-aliased edges of neighbouring clips leave seams (which show
+    /// most where pixels are translucent, since overlapping the tiles to hide them blends the
+    /// overlap twice). So the screen's pixels are looked up here instead (on all cores, once per
+    /// change of the view or the drawing, not per frame) and drawn as one image 1:1 with the
+    /// screen: no tiles, no clips, nothing turned or scaled afterwards, so no seam is possible.
+    /// Where a canvas pixel is a screen pixel or more, the lookup is nearest neighbour (hard
+    /// pixels); zoomed out it averages a few points per screen pixel instead of skipping most
+    /// canvas pixels.
+    fn draw_rolled(&mut self, snap: &gtk::Snapshot, region: (f32, f32, f32, f32)) {
         let (rx0, ry0, rx1, ry1) = region;
         let v = self.view;
         let dpi = v.dpi.max(1.0);
@@ -1899,9 +1901,16 @@ impl State {
         let (x0, y0) = ((rx0 as f64 * dpi).floor() / dpi, (ry0 as f64 * dpi).floor() / dpi);
         let bw = ((rx1 as f64 - x0) * dpi).ceil().max(1.0) as usize;
         let bh = ((ry1 as f64 - y0) * dpi).ceil().max(1.0) as usize;
+        // How many canvas pixels one device pixel spans (per side): that many points are averaged
+        // per side when smoothing is on and the canvas is shown smaller than it is.
+        let span = 1.0 / (v.zoom * dpi).max(1e-9);
+        let n = match self.filter {
+            FilterMode::Smooth if span > 1.0 => (span.ceil() as usize).min(ROLL_MAX_SAMPLES),
+            _ => 1,
+        };
         let key = (
             self.doc.composite_stamp(),
-            [v.zoom, v.ox, v.oy, v.angle, v.dpi, v.flip_x as u8 as f64, v.flip_y as u8 as f64, x0, y0, bw as f64, bh as f64],
+            [v.zoom, v.ox, v.oy, v.angle, v.dpi, v.flip_x as u8 as f64, v.flip_y as u8 as f64, x0, y0, bw as f64, bh as f64, n as f64],
         );
         if self.rot_cache.as_ref().map_or(true, |c| c.0 != key) {
             // The canvas point under the middle of device pixel (i, j), and how it moves per pixel.
@@ -1910,9 +1919,7 @@ impl State {
             let (ax, ay) = mid(1.0, 0.0);
             let (bx, by) = mid(0.0, 1.0);
             let (ux, uy, vx, vy) = (ax - c0x, ay - c0y, bx - c0x, by - c0y);
-            let bytes = self.doc.sample_nearest(bw, bh, |i, j| {
-                (c0x + i as f64 * ux + j as f64 * vx, c0y + i as f64 * uy + j as f64 * vy)
-            });
+            let bytes = self.doc.sample_area(bw, bh, n, |i, j| (c0x + i * ux + j * vx, c0y + i * uy + j * vy));
             let tex = gdk::MemoryTexture::new(
                 bw as i32,
                 bh as i32,
@@ -1981,7 +1988,10 @@ impl State {
         // Build the texture bytes of every stale visible tile on all cores before the loop asks for
         // them (a huge brush dirties thousands of tiles per frame).
         let layer_order = self.doc.visible_layer_indices();
-        self.doc.prepare_visible_textures(tx0, ty0, tx1, ty1);
+        if aligned {
+            // (A rolled view is drawn from the pixels directly: see `draw_rolled`.)
+            self.doc.prepare_visible_textures(tx0, ty0, tx1, ty1);
+        }
 
         let filter = self.scaling_filter();
         let (buf, gut) = (doc::BUF as f64, doc::GUTTER as f64);
@@ -2047,36 +2057,9 @@ impl State {
                     }
                 }
             }
-        } else if matches!(filter, gsk::ScalingFilter::Nearest) {
-            // Rolled by some other angle, pixels kept hard: see `draw_rolled_hard`.
-            self.draw_rolled_hard(snap, region);
         } else {
-            // Rolled by some other angle: nothing lines up with the screen's pixels, so the
-            // tiles are drawn in canvas space and GSK does the turning. Draw all tiles from one
-            // layer before starting the next so seam overlap never lets a lower layer cover a
-            // higher layer.
-            let overlap = (SEAM_OVERLAP_PX / v.zoom).min(gut - 1.0);
-            enter_canvas_space(snap, &v);
-            for &layer_index in &layer_order {
-                for ty in ty0..=ty1 {
-                    for tx in tx0..=tx1 {
-                        let Some(tex) = self.doc.layer_tile_texture(layer_index, tx, ty) else { continue };
-                        let (c0x, c0y) = ((tx * doc::TILE) as f64, (ty * doc::TILE) as f64);
-                        let (c1x, c1y) = (((tx + 1) * doc::TILE).min(cw) as f64, ((ty + 1) * doc::TILE).min(ch) as f64);
-                        // Only into a neighbour (the gutter holds its real pixels), never past the canvas.
-                        let ex = if c1x < cw as f64 { overlap } else { 0.0 };
-                        let ey = if c1y < ch as f64 { overlap } else { 0.0 };
-                        snap.push_clip(&graphene::Rect::new(c0x as f32, c0y as f32, (c1x - c0x + ex) as f32, (c1y - c0y + ey) as f32));
-                        snap.append_scaled_texture(
-                            &tex,
-                            filter,
-                            &graphene::Rect::new((c0x - gut) as f32, (c0y - gut) as f32, buf as f32, buf as f32),
-                        );
-                        snap.pop();
-                    }
-                }
-            }
-            snap.restore();
+            // Rolled by some other angle: nothing lines up with the screen's pixels. See `draw_rolled`.
+            self.draw_rolled(snap, region);
         }
         self.draw_floating(snap);
         self.draw_selection(snap);
