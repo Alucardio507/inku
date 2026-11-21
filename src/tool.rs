@@ -49,6 +49,19 @@ impl Default for Settings {
     }
 }
 
+/// Which way the brush's footprint points. Only matters for a footprint that is not a perfect
+/// circle (a square or rounded-square brush). The three are mutually exclusive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum BrushDirection {
+    /// Always upright, the way the brush always was.
+    #[default]
+    Fixed,
+    /// Every stamp is turned a random way.
+    Random,
+    /// The footprint turns to face the way the stroke is moving.
+    Follow,
+}
+
 /// What the brush editor changes. Every default is the original brush: a hard square whose size
 /// follows the pen's pressure and whose opacity does not.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -70,6 +83,8 @@ pub struct BrushOpts {
     /// exactly the opacity (drawing again over it changes nothing), and the eraser leaves at
     /// most that much opacity behind (erasing again takes no more).
     pub direct: bool,
+    /// Which way the footprint points (the original: always upright).
+    pub direction: BrushDirection,
 }
 
 impl Default for BrushOpts {
@@ -82,6 +97,7 @@ impl Default for BrushOpts {
             opacity_pressure: false,
             opacity_range: (0.1, 1.0),
             direct: false,
+            direction: BrushDirection::Fixed,
         }
     }
 }
@@ -192,6 +208,8 @@ pub struct Style {
     pub blend: bool,
     /// Opacity sets the pixels' opacity directly instead of building up (see `BrushOpts`).
     pub direct: bool,
+    /// Which way the footprint points (see `BrushDirection`).
+    pub direction: BrushDirection,
 }
 
 impl Tool {
@@ -210,6 +228,7 @@ impl Tool {
                 opacity_pressure: None,
                 blend: false,
                 direct: false,
+                direction: BrushDirection::Fixed,
             },
             Tool::Eraser => Style {
                 min_width: 6.0,
@@ -224,6 +243,7 @@ impl Tool {
                 opacity_pressure: None,
                 blend: false,
                 direct: false,
+                direction: BrushDirection::Fixed,
             },
             Tool::Blend => Style {
                 min_width: 4.0,
@@ -238,6 +258,7 @@ impl Tool {
                 opacity_pressure: None,
                 blend: true,
                 direct: false,
+                direction: BrushDirection::Fixed,
             },
         }
     }
@@ -273,6 +294,7 @@ impl Style {
             size_pressure: o.size_pressure,
             opacity_pressure: o.opacity_pressure.then_some((o.opacity_range.0.clamp(0.0, 1.0), o.opacity_range.1.clamp(0.0, 1.0))),
             direct: o.direct,
+            direction: o.direction,
             ..self
         };
         if let Some((lo, hi)) = o.size_range {
@@ -286,14 +308,21 @@ impl Style {
     /// Is this the original brush (a hard square at a fixed opacity)? Then the fast exact
     /// square engine draws it; anything else goes through the dab engine in stroke.rs.
     pub fn is_plain_square(&self) -> bool {
-        !self.blend && self.roundness <= 0.0 && self.hardness >= 1.0 && self.opacity_pressure.is_none()
+        !self.blend && self.roundness <= 0.0 && self.hardness >= 1.0 && self.opacity_pressure.is_none() && !self.turns()
+    }
+
+    /// Does the footprint get turned (random or along the stroke)? A perfect circle looks the
+    /// same whichever way it points, so it never needs to. The blend tool carries a bitmap
+    /// instead of stamping a footprint and ignores the direction.
+    pub fn turns(&self) -> bool {
+        !self.blend && self.direction != BrushDirection::Fixed && self.roundness < 1.0
     }
 
     /// A hard-edged round (or rounded-square) brush at a fixed opacity per stroke? Convex and
     /// opaque-edged, so it is swept with the polygon engine (`raster::RoundBrush`), as fast as the
     /// square. Soft edges and pressure-driven opacity need the dab engine instead.
     pub fn is_hard_round(&self) -> bool {
-        !self.blend && self.roundness > 0.0 && self.hardness >= 1.0 && self.opacity_pressure.is_none()
+        !self.blend && self.roundness > 0.0 && self.hardness >= 1.0 && self.opacity_pressure.is_none() && !self.turns()
     }
 
     /// The fraction of the opacity setting a touch of this pressure applies.
@@ -468,6 +497,25 @@ mod tests {
         assert!(!op.is_plain_square());
         assert!((op.opacity_factor(0.0) - 0.2).abs() < 1e-9 && (op.opacity_factor(1.0) - 0.8).abs() < 1e-9);
         assert_eq!(Tool::Pen.style().opacity_factor(0.3), 1.0);
+    }
+
+    #[test]
+    fn direction_only_matters_for_footprints_that_are_not_circles() {
+        let turned = |roundness: f64, direction: BrushDirection| {
+            Tool::Pen.style().with_brush(&BrushOpts { roundness, direction, ..BrushOpts::default() })
+        };
+        // upright (the default): the fast engines still draw it
+        assert!(turned(0.0, BrushDirection::Fixed).is_plain_square());
+        assert!(turned(1.0, BrushDirection::Fixed).is_hard_round());
+        // a square or rounded square that turns needs the dab engine
+        for d in [BrushDirection::Random, BrushDirection::Follow] {
+            assert!(turned(0.0, d).turns() && !turned(0.0, d).is_plain_square());
+            assert!(turned(0.5, d).turns() && !turned(0.5, d).is_hard_round());
+            // a circle looks the same either way: no reason to leave the fast engine
+            assert!(!turned(1.0, d).turns() && turned(1.0, d).is_hard_round());
+        }
+        // the blend tool ignores it
+        assert!(!Tool::Blend.style().with_brush(&BrushOpts { roundness: 0.0, direction: BrushDirection::Random, ..BrushOpts::default() }).turns());
     }
 
     #[test]

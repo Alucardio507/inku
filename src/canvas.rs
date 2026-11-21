@@ -295,6 +295,8 @@ pub(crate) struct State {
     /// The rolled view, resampled once (see `draw_rolled`): what it was
     /// made from (`composite_stamp`, then the view and region) and the picture.
     rot_cache: Option<((u64, [f64; 12]), gdk::Texture)>,
+    /// While a transform floats in a rolled view: the layers above the transformed one.
+    rot_cache_above: Option<((u64, [f64; 12]), gdk::Texture)>,
     hint: Hint,
     /// The glint of the floating picture's outline, rebuilt only when the transform moves.
     xform_glint: RefCell<Option<((Xf, usize, usize), SelCache)>>,
@@ -760,6 +762,7 @@ impl State {
             hint: Hint::default(),
             xform_glint: RefCell::new(None),
             rot_cache: None,
+            rot_cache_above: None,
             transform: None,
             clip: None,
             shift: false,
@@ -1675,7 +1678,9 @@ impl State {
     }
 
     /// Where the cancel and apply buttons go (top-left of each, screen pixels): centred under
-    /// the box, or above it, or in it, whichever fits the window.
+    /// the box, or above it, or beside it, or in it: the first spot that fits the window and keeps
+    /// clear of the rotate handle and its stem (they used to overlap, so the press went to the
+    /// button instead of the rotation).
     fn xform_buttons(&self) -> Option<[(f32, f32); 2]> {
         let t = self.transform.as_ref()?;
         let (v, xf) = (self.view, t.xf);
@@ -1685,15 +1690,54 @@ impl State {
         let (x0, x1, y0, y1) = (min(|p| p.0), max(|p| p.0), min(|p| p.1), max(|p| p.1));
         let (w, h) = (self.last_size.0 as f32, self.last_size.1 as f32);
         let total = 2.0 * BTN + BTN_GAP;
-        let x = ((x0 + x1) * 0.5 - total * 0.5).clamp(BTN_PAD + 4.0, (w - total - BTN_PAD - 4.0).max(BTN_PAD + 4.0));
-        let reach = 24.0 + BTN_PAD; // clear of the handles
-        let y = if y1 + reach + BTN + BTN_PAD <= h {
-            y1 + reach
-        } else if y0 - reach - BTN - BTN_PAD >= 44.0 {
-            y0 - reach - BTN
-        } else {
-            ((y0 + y1) * 0.5 - BTN * 0.5).clamp(44.0, (h - BTN - BTN_PAD - 4.0).max(44.0))
+        let (pill_w, pill_h) = (total + 2.0 * BTN_PAD, BTN + 2.0 * BTN_PAD);
+        let (lo_x, hi_x) = (BTN_PAD + 4.0, (w - total - BTN_PAD - 4.0).max(BTN_PAD + 4.0));
+        let mid_x = ((x0 + x1) * 0.5 - total * 0.5).clamp(lo_x, hi_x);
+        let reach = 24.0 + BTN_PAD; // clear of the box's own handles
+        // The rotate handle sits ROTATE_GAP above the top edge (in the box's own axes), so a row
+        // above the box has to clear it too.
+        let rotate_gap = 26.0 + HANDLE_GRAB as f32 + BTN_PAD;
+        let below = y1 + reach;
+        let above = y0 - rotate_gap - BTN;
+        let inside = ((y0 + y1) * 0.5 - BTN * 0.5).clamp(44.0, (h - BTN - BTN_PAD - 4.0).max(44.0));
+
+        // The rotate handle's grab circle and its stem, in screen pixels.
+        let top = xf.handle_point(Handle { hx: 0, hy: -1 });
+        let rot = xf.rotation_handle_point(26.0 / v.zoom);
+        let (top, rot) = (v.to_screen(top.0, top.1), v.to_screen(rot.0, rot.1));
+        // How far a point is from a rectangle (0 inside it).
+        let dist_to = |rx: f32, ry: f32, px: f64, py: f64| -> f64 {
+            let dx = (rx as f64 - px).max(0.0).max(px - (rx + pill_w) as f64);
+            let dy = (ry as f64 - py).max(0.0).max(py - (ry + pill_h) as f64);
+            (dx * dx + dy * dy).sqrt()
         };
+        let clear = |x: f32, y: f32| -> bool {
+            let (rx, ry) = (x - BTN_PAD, y - BTN_PAD);
+            if dist_to(rx, ry, rot.0, rot.1) < HANDLE_GRAB + 4.0 {
+                return false;
+            }
+            (0..=6).all(|i| {
+                let f = i as f64 / 6.0;
+                dist_to(rx, ry, top.0 + (rot.0 - top.0) * f, top.1 + (rot.1 - top.1) * f) > 6.0
+            })
+        };
+        let fits_y = |y: f32| y >= 44.0 && y + BTN + BTN_PAD <= h;
+        let shift = total + 2.0 * BTN_PAD + 8.0;
+        let mut spots: Vec<(f32, f32)> = vec![(mid_x, below), (mid_x, above)];
+        for dx in [-shift, shift] {
+            spots.push(((mid_x + dx).clamp(lo_x, hi_x), below));
+            spots.push(((mid_x + dx).clamp(lo_x, hi_x), above));
+        }
+        spots.push((mid_x, inside));
+        for dx in [-shift, shift] {
+            spots.push(((mid_x + dx).clamp(lo_x, hi_x), inside));
+        }
+        let (x, y) = spots
+            .iter()
+            .copied()
+            .find(|&(x, y)| fits_y(y) && clear(x, y))
+            // Nothing fits (a tiny window): fall back to the old order, wherever it lands.
+            .unwrap_or(if fits_y(below) { (mid_x, below) } else if fits_y(above) { (mid_x, above) } else { (mid_x, inside) });
         Some([(x, y), (x + BTN + BTN_GAP, y)])
     }
 
@@ -1908,31 +1952,50 @@ impl State {
             FilterMode::Smooth if span > 1.0 => (span.ceil() as usize).min(ROLL_MAX_SAMPLES),
             _ => 1,
         };
+        // While a transform floats, the stack is drawn in two parts so the floating picture can sit
+        // between them: the layers up to the one it came from, then the layers above that.
+        let split = self.transform.is_some();
+        let stamp = self.doc.composite_stamp().wrapping_mul(31).wrapping_add(split as u64);
         let key = (
-            self.doc.composite_stamp(),
+            stamp,
             [v.zoom, v.ox, v.oy, v.angle, v.dpi, v.flip_x as u8 as f64, v.flip_y as u8 as f64, x0, y0, bw as f64, bh as f64, n as f64],
         );
-        if self.rot_cache.as_ref().map_or(true, |c| c.0 != key) {
+        let upper_wanted = split && self.doc.has_visible_above_active();
+        let stale = self.rot_cache.as_ref().map_or(true, |c| c.0 != key)
+            || (upper_wanted && self.rot_cache_above.as_ref().map_or(true, |c| c.0 != key));
+        if stale {
             // The canvas point under the middle of device pixel (i, j), and how it moves per pixel.
             let mid = |i: f64, j: f64| v.to_canvas(x0 + (i + 0.5) / dpi, y0 + (j + 0.5) / dpi);
             let (c0x, c0y) = mid(0.0, 0.0);
             let (ax, ay) = mid(1.0, 0.0);
             let (bx, by) = mid(0.0, 1.0);
             let (ux, uy, vx, vy) = (ax - c0x, ay - c0y, bx - c0x, by - c0y);
-            let bytes = self.doc.sample_area(bw, bh, n, |i, j| (c0x + i * ux + j * vx, c0y + i * uy + j * vy));
-            let tex = gdk::MemoryTexture::new(
-                bw as i32,
-                bh as i32,
-                gdk::MemoryFormat::R8g8b8a8Premultiplied,
-                &glib::Bytes::from_owned(bytes),
-                bw * 4,
-            )
-            .upcast::<gdk::Texture>();
-            self.rot_cache = Some((key, tex));
+            let make = |stack: &doc::LayerStack, part: doc::LayerPart| {
+                let bytes = stack.sample_area_part(bw, bh, n, part, |i, j| (c0x + i * ux + j * vx, c0y + i * uy + j * vy));
+                gdk::MemoryTexture::new(
+                    bw as i32,
+                    bh as i32,
+                    gdk::MemoryFormat::R8g8b8a8Premultiplied,
+                    &glib::Bytes::from_owned(bytes),
+                    bw * 4,
+                )
+                .upcast::<gdk::Texture>()
+            };
+            let lower = make(&self.doc, if split { doc::LayerPart::UpToActive } else { doc::LayerPart::All });
+            self.rot_cache = Some((key, lower));
+            self.rot_cache_above = if upper_wanted { Some((key, make(&self.doc, doc::LayerPart::AboveActive))) } else { None };
         }
+        let rect = graphene::Rect::new(x0 as f32, y0 as f32, (bw as f64 / dpi) as f32, (bh as f64 / dpi) as f32);
         if let Some((_, tex)) = &self.rot_cache {
-            let rect = graphene::Rect::new(x0 as f32, y0 as f32, (bw as f64 / dpi) as f32, (bh as f64 / dpi) as f32);
             snap.append_scaled_texture(tex, gsk::ScalingFilter::Nearest, &rect);
+        }
+        if split {
+            self.draw_floating(snap);
+            if upper_wanted {
+                if let Some((_, tex)) = &self.rot_cache_above {
+                    snap.append_scaled_texture(tex, gsk::ScalingFilter::Nearest, &rect);
+                }
+            }
         }
     }
 
@@ -1988,6 +2051,7 @@ impl State {
         // Build the texture bytes of every stale visible tile on all cores before the loop asks for
         // them (a huge brush dirties thousands of tiles per frame).
         let layer_order = self.doc.visible_layer_indices();
+        let active_layer = self.doc.active_index();
         if aligned {
             // (A rolled view is drawn from the pixels directly: see `draw_rolled`.)
             self.doc.prepare_visible_textures(tx0, ty0, tx1, ty1);
@@ -2004,6 +2068,13 @@ impl State {
             let swapped = v.cos_sin().0 == 0.0; // a quarter or three quarters: x and y trade places
             // Composite one complete layer at a time. This matters for rolled views where
             // neighbouring tile clips overlap slightly to hide seams.
+            // The floating transform belongs to the selected layer: it is drawn right after the last
+            // visible layer at or below it (before everything if there is none), so layers above
+            // it still cover it. (A hidden selected layer is skipped by `layer_order`, hence `<=`.)
+            let float_after = self.transform.is_some().then(|| layer_order.iter().copied().filter(|&i| i <= active_layer).last()).flatten();
+            if self.transform.is_some() && float_after.is_none() {
+                self.draw_floating(snap);
+            }
             for &layer_index in &layer_order {
                 for ty in ty0..=ty1 {
                     for tx in tx0..=tx1 {
@@ -2056,12 +2127,15 @@ impl State {
                         snap.pop();
                     }
                 }
+                if float_after == Some(layer_index) {
+                    self.draw_floating(snap);
+                }
             }
         } else {
             // Rolled by some other angle: nothing lines up with the screen's pixels. See `draw_rolled`.
             self.draw_rolled(snap, region);
         }
-        self.draw_floating(snap);
+        // (The floating transform was drawn above, between the layers it belongs between.)
         self.draw_selection(snap);
         self.draw_transform_glint(snap);
     }
@@ -3865,6 +3939,32 @@ impl InkCanvas {
         };
         if deleted {
             self.queue_draw();
+            self.notify_changed();
+            self.notify_tool_changed();
+        }
+    }
+
+    /// Merge a layer into the one below it (see `LayerStack::merge_down`).
+    pub fn merge_layer_down(&self, index: usize) {
+        let merged = {
+            let mut st = self.imp().state.borrow_mut();
+            if st.mode != Mode::Idle || st.transform.is_some() {
+                return; // the layer being drawn on must not change under a stroke or a transform
+            }
+            match st.doc.merge_down(index) {
+                Ok(()) => {
+                    st.sel_cache = None; // selections are stored per layer
+                    st.picking = false;
+                    true
+                }
+                Err(why) => {
+                    st.say(why);
+                    false
+                }
+            }
+        };
+        self.queue_draw();
+        if merged {
             self.notify_changed();
             self.notify_tool_changed();
         }

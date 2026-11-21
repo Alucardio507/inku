@@ -111,6 +111,22 @@ popover.ink-brush > contents {
 .ink-brush-body button:hover {
     background: alpha(white, 0.18);
 }
+/* The three-way direction switch: joined buttons, the chosen one lit. */
+.ink-brush-body .ink-segmented button {
+    border-radius: 0;
+    padding: 0 8px;
+    font-size: 11px;
+}
+.ink-brush-body .ink-segmented button:first-child {
+    border-radius: 10px 0 0 10px;
+}
+.ink-brush-body .ink-segmented button:last-child {
+    border-radius: 0 10px 10px 0;
+}
+.ink-brush-body .ink-segmented button:checked {
+    background: #8ab4f8;
+    color: #14161a;
+}
 .ink-brush-body scale trough {
     background: alpha(white, 0.16);
     border-radius: 99px;
@@ -1029,7 +1045,11 @@ impl Inner {
             r.check.set_tooltip_text(Some(if info.visible { "Hide layer" } else { "Show layer" }));
             if *r.name.borrow() != info.name {
                 r.label.set_text(&info.name);
-                r.rename_entry.set_text(&info.name);
+                // (While it is being typed the field already holds the name: leave it alone, or
+                // the cursor would jump.)
+                if r.rename_entry.text().trim() != info.name {
+                    r.rename_entry.set_text(&info.name);
+                }
                 *r.name.borrow_mut() = info.name.clone();
             }
             if info.selected {
@@ -1140,24 +1160,37 @@ impl Inner {
                 canvas.invert_layer(index.get());
             });
         }
-        let rename_entry = gtk::Entry::new();
-        rename_entry.set_placeholder_text(Some("Layer name"));
-        rename_entry.set_text(&info.name);
-        let rename = gtk::Button::with_label("Rename");
-        rename.set_focusable(false);
+        let merge = gtk::Button::with_label("Merge down");
+        merge.set_focusable(false);
+        merge.set_tooltip_text(Some("Combine this layer with the one below it"));
         {
-            let (canvas, menu, index, entry) = (self.canvas.clone(), menu.clone(), index.clone(), rename_entry.clone());
-            rename.connect_clicked(move |_| {
-                let text = entry.text().to_string();
+            let (canvas, menu, index) = (self.canvas.clone(), menu.clone(), index.clone());
+            merge.connect_clicked(move |_| {
                 menu.popdown();
-                canvas.rename_layer(index.get(), &text);
+                canvas.merge_layer_down(index.get());
             });
         }
+        // The name is changed as it is typed: no button to press.
+        let rename_entry = gtk::Entry::new();
+        rename_entry.set_placeholder_text(Some("Layer name"));
+        rename_entry.set_max_length(48); // (the longest name a layer can have)
+        rename_entry.set_text(&info.name);
+        {
+            let (canvas, index) = (self.canvas.clone(), index.clone());
+            rename_entry.connect_changed(move |entry| {
+                // (An empty name is ignored, so the layer keeps its last one until something is typed.)
+                canvas.rename_layer(index.get(), entry.text().as_str());
+            });
+        }
+        {
+            let menu = menu.clone();
+            rename_entry.connect_activate(move |_| menu.popdown());
+        }
         menu_body.append(&duplicate);
+        menu_body.append(&merge);
         menu_body.append(&alpha);
         menu_body.append(&invert);
         menu_body.append(&rename_entry);
-        menu_body.append(&rename);
         menu.set_child(Some(&menu_body));
         let right = gtk::GestureClick::new();
         right.set_button(gdk::BUTTON_SECONDARY);

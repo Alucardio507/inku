@@ -3,11 +3,12 @@
 //! A small popover for the tool in hand (the brush or the eraser): how round it is, how hard or
 //! soft its edge, and whether pen pressure changes its size and / or its opacity, with a
 //! min-max slider to say how much (the left number is the lightest touch, the right one the
-//! hardest). Nothing is saved: the options live with the tool until the app closes. Every
+//! hardest), and which way a square footprint points (upright, random, or along the stroke: a
+//! three-way switch, so it is plain that only one can be on). Nothing is saved: the options live with the tool until the app closes. Every
 //! default is the brush as it always was, and "Reset" brings them back.
 
 use crate::canvas::InkCanvas;
-use crate::tool::{dab_coverage, BrushOpts, Tool};
+use crate::tool::{dab_coverage, BrushDirection, BrushOpts, Tool};
 use gtk4 as gtk;
 use gtk::{cairo, gdk, prelude::*};
 use std::cell::{Cell, RefCell};
@@ -172,11 +173,47 @@ pub struct BrushMenu {
     roundness_val: gtk::Label,
     hardness: gtk::Scale,
     hardness_val: gtk::Label,
+    /// The three-way direction switch (one button per `DIRECTIONS`) and the row that holds it.
+    direction: Vec<gtk::ToggleButton>,
+    direction_row: gtk::Box,
     size_on: gtk::Switch,
     size_range: Rc<Range>,
     opacity_on: gtk::Switch,
     direct_on: gtk::Switch,
     opacity_range: Rc<Range>,
+}
+
+/// The ways the footprint can point, in the order of the switch's buttons: what each is called
+/// and what it does.
+const DIRECTIONS: [(BrushDirection, &str, &str); 3] = [
+    (BrushDirection::Fixed, "Upright", "The footprint always points the same way (the original brush)."),
+    (BrushDirection::Random, "Random", "Every stamp is turned a random way."),
+    (BrushDirection::Follow, "Follow stroke", "The footprint turns to face the way the stroke is moving."),
+];
+
+/// A title over a row of joined buttons of which exactly one is on (radio buttons that look like
+/// one switch with several positions).
+fn direction_switch() -> (gtk::Box, Vec<gtk::ToggleButton>) {
+    let name = gtk::Label::new(Some("Direction"));
+    name.set_xalign(0.0);
+    let segments = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    segments.add_css_class("ink-segmented");
+    segments.set_homogeneous(true);
+    let mut buttons: Vec<gtk::ToggleButton> = Vec::new();
+    for (_, label, tip) in DIRECTIONS {
+        let b = gtk::ToggleButton::with_label(label);
+        b.set_focusable(false);
+        b.set_tooltip_text(Some(tip));
+        if let Some(first) = buttons.first() {
+            b.set_group(Some(first));
+        }
+        segments.append(&b);
+        buttons.push(b);
+    }
+    let col = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    col.append(&name);
+    col.append(&segments);
+    (col, buttons)
 }
 
 /// A title with its value on the right, over a 0-100 slider whose ends are named.
@@ -269,6 +306,8 @@ impl BrushMenu {
 
         let (round_row, roundness, roundness_val) = slider_row("Roundness", "Square", "Round");
         let (hard_row, hardness, hardness_val) = slider_row("Hardness", "Soft", "Hard");
+        let (direction_row, direction) = direction_switch();
+        direction_row.set_tooltip_text(Some("Which way a square footprint points. A perfectly round brush looks the same either way."));
         let (size_head, size_on) = switch_row("Pressure changes size");
         let size_range = Range::new();
         let (opacity_head, opacity_on) = switch_row("Pressure changes opacity");
@@ -285,6 +324,7 @@ impl BrushMenu {
             preview.upcast_ref(),
             round_row.upcast_ref(),
             hard_row.upcast_ref(),
+            direction_row.upcast_ref(),
             size_head.upcast_ref(),
             size_range.row.upcast_ref(),
             touch_captions().upcast_ref(),
@@ -317,6 +357,8 @@ impl BrushMenu {
             roundness_val,
             hardness,
             hardness_val,
+            direction,
+            direction_row,
             size_on,
             size_range,
             opacity_on,
@@ -355,6 +397,18 @@ impl BrushMenu {
                 }
             }
         });
+        for (button, (direction, _, _)) in self.direction.iter().zip(DIRECTIONS) {
+            let weak = weak.clone();
+            button.connect_toggled(move |b| {
+                // (Choosing one also switches the one that was on off: only the new one counts.)
+                if !b.is_active() {
+                    return;
+                }
+                if let Some(me) = weak.upgrade() {
+                    me.edit(|o| o.direction = direction);
+                }
+            });
+        }
         self.size_on.connect_active_notify({
             let weak = weak.clone();
             move |s| {
@@ -437,6 +491,13 @@ impl BrushMenu {
         self.roundness_val.set_text(&format!("{}%", (o.roundness * 100.0).round() as i64));
         set_scale(&self.hardness, (o.hardness * 100.0).round());
         self.hardness_val.set_text(&format!("{}%", (o.hardness * 100.0).round() as i64));
+        for (button, (direction, _, _)) in self.direction.iter().zip(DIRECTIONS) {
+            if o.direction == direction && !button.is_active() {
+                button.set_active(true);
+            }
+        }
+        // A round footprint has no direction: say so by dimming the switch.
+        self.direction_row.set_sensitive(o.roundness < 1.0);
         set_switch(&self.size_on, o.size_pressure);
         let (lo, hi) = o.size_range.unwrap_or(self.default_range.get());
         self.size_range.set(lo, hi);

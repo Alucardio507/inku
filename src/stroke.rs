@@ -12,7 +12,7 @@
 use crate::{
     doc::Doc,
     raster::{IRect, RoundBrush},
-    tool::{brush_px, dab_coverage, Ink, Style},
+    tool::{brush_px, dab_coverage, BrushDirection, Ink, Style},
 };
 
 pub struct Stroke {
@@ -129,6 +129,16 @@ impl Stroke {
         smudge.pos = (x, y);
         self.smudge = Some(smudge);
     }
+}
+
+/// Something different every stroke, for the random direction (not cryptographic, not seeded by
+/// anything the user can see).
+fn random_seed() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+    let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
+    let c = COUNTER.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+    (n ^ c).max(1)
 }
 
 /// Biggest blend brush (px): its carried bitmap holds four f32 per pixel (16 MB at this size).
@@ -268,6 +278,8 @@ struct Dab {
     y: f64,
     size: f64,
     strength: f64,
+    /// How far the footprint is turned (radians, clockwise on the canvas). 0 = upright.
+    angle: f64,
 }
 
 /// The dab engine. The brush is stamped along the path between samples, close enough together
@@ -291,6 +303,12 @@ struct Dabs {
     /// Coverage -> the stepped strength to write, for the strength in `lut_strength`.
     lut: [u8; 256],
     lut_strength: f64,
+    /// Follow-the-stroke direction: the angle the footprint has now, and whether the stroke has
+    /// moved far enough yet to have one.
+    heading: f64,
+    has_heading: bool,
+    /// State of the random direction's generator.
+    rng: u64,
 }
 
 /// Biggest brush (px) whose coverage mask is kept (1 MB).
@@ -321,12 +339,48 @@ impl Dabs {
             mask: None,
             lut: [0; 256],
             lut_strength: -1.0,
+            heading: 0.0,
+            has_heading: false,
+            rng: random_seed(),
         }
     }
 
+    /// A random angle in 0..TAU (xorshift64*: plenty for a brush, and nothing to depend on).
+    fn random_angle(&mut self) -> f64 {
+        let mut x = self.rng;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.rng = x;
+        let r = x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11; // 53 random bits
+        r as f64 / (1u64 << 53) as f64 * std::f64::consts::TAU
+    }
+
+    /// Turn the heading towards the way the pen just moved (smoothed, so pixel jitter does not
+    /// make the footprint tremble). Moves under a pixel are ignored: they have no direction.
+    fn follow(&mut self, dx: f64, dy: f64) {
+        if dx.hypot(dy) < 1.0 {
+            return;
+        }
+        let target = dy.atan2(dx);
+        if !self.has_heading {
+            self.heading = target;
+            self.has_heading = true;
+            return;
+        }
+        let mut delta = target - self.heading;
+        while delta > std::f64::consts::PI { delta -= std::f64::consts::TAU; }
+        while delta < -std::f64::consts::PI { delta += std::f64::consts::TAU; }
+        self.heading += delta * 0.5;
+    }
+
     fn add(&mut self, doc: &mut Doc, st: &Style, x: f64, y: f64, pressure: f64) {
-        let cur = Dab { x, y, size: st.width(pressure).max(1.0), strength: st.opacity_factor(pressure) };
+        let turns = st.turns();
+        let cur = Dab { x, y, size: st.width(pressure).max(1.0), strength: st.opacity_factor(pressure), angle: 0.0 };
         let Some(prev) = self.last else {
+            // (The very first stamp has no direction to follow yet: it is upright, or random.)
+            let angle = if turns && st.direction == BrushDirection::Random { self.random_angle() } else { 0.0 };
+            let cur = Dab { angle, ..cur };
             self.stamp(doc, st, cur);
             self.last = Some(cur);
             return;
@@ -338,13 +392,21 @@ impl Dabs {
         // Stamps closer than a few percent of the brush leave no scallops on its edge.
         let step = (prev.size.min(cur.size) * 0.08).max(0.5);
         let n = (dist / step).ceil().max(1.0) as i32;
+        if turns && st.direction == BrushDirection::Follow {
+            self.follow(cur.x - prev.x, cur.y - prev.y);
+        }
         for k in 1..=n {
             let t = k as f64 / n as f64;
             let lerp = |a: f64, b: f64| a + (b - a) * t;
+            let angle = match (turns, st.direction) {
+                (true, BrushDirection::Random) => self.random_angle(),
+                (true, BrushDirection::Follow) => self.heading,
+                _ => 0.0,
+            };
             self.stamp(
                 doc,
                 st,
-                Dab { x: lerp(prev.x, cur.x), y: lerp(prev.y, cur.y), size: lerp(prev.size, cur.size), strength: lerp(prev.strength, cur.strength) },
+                Dab { x: lerp(prev.x, cur.x), y: lerp(prev.y, cur.y), size: lerp(prev.size, cur.size), strength: lerp(prev.strength, cur.strength), angle },
             );
         }
         self.last = Some(cur);
@@ -367,7 +429,10 @@ impl Dabs {
             }
             self.lut_strength = strength;
         }
-        let mask = if size <= MASK_MAX {
+        // A turned footprint is worked out pixel by pixel (the cached mask is for upright ones).
+        let turned = d.angle != 0.0;
+        let (sin, cos) = d.angle.sin_cos();
+        let mask = if !turned && size <= MASK_MAX {
             if self.mask.as_ref().map_or(true, |(s, _)| *s != size) {
                 self.mask = Some((size, build_mask(size, st.roundness, st.hardness)));
             }
@@ -375,15 +440,26 @@ impl Dabs {
         } else {
             None
         };
+        // The box the footprint can reach: a turned square sticks out up to `half * (|cos| + |sin|)`.
+        let (bx0, by0, bx1, by1) = if turned {
+            let e = half * (cos.abs() + sin.abs());
+            ((cx - e).floor() as i32, (cy - e).floor() as i32, (cx + e).ceil() as i32, (cy + e).ceil() as i32)
+        } else {
+            (r.x0, r.y0, r.x1, r.y1)
+        };
         for l in &mut self.levels {
             l.clear();
         }
-        for y in r.y0.max(0)..r.y1.min(self.h) {
-            let v = (y as f64 + 0.5 - cy) / half;
-            for x in r.x0.max(0)..r.x1.min(self.w) {
+        for y in by0.max(0)..by1.min(self.h) {
+            for x in bx0.max(0)..bx1.min(self.w) {
                 let cov = match &mask {
                     Some((_, m)) => m[((y - r.y0) * size + (x - r.x0)) as usize],
-                    None => (dab_coverage((x as f64 + 0.5 - cx) / half, v, st.roundness, st.hardness) * 255.0).round() as u8,
+                    None => {
+                        let (dx, dy) = (x as f64 + 0.5 - cx, y as f64 + 0.5 - cy);
+                        // Into the footprint's own axes (undo the turn).
+                        let (u, v) = if turned { ((dx * cos + dy * sin) / half, (-dx * sin + dy * cos) / half) } else { (dx / half, dy / half) };
+                        (dab_coverage(u, v, st.roundness, st.hardness) * 255.0).round() as u8
+                    }
                 };
                 if cov == 0 {
                     continue;
@@ -401,7 +477,9 @@ impl Dabs {
                 }
             }
         }
-        self.mask = mask;
+        if !turned {
+            self.mask = mask;
+        }
         for (level, spans) in self.levels.iter().enumerate() {
             if !spans.is_empty() {
                 doc.paint_alpha(spans, Ink { alpha: (level * 4).min(255) as u8, ..st.ink() });
@@ -413,7 +491,7 @@ impl Dabs {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tool::{BrushOpts, Tool};
+    use crate::tool::{BrushDirection, BrushOpts, Tool};
 
     fn stroke_of(opts: BrushOpts) -> (Doc, Stroke) {
         let mut d = Doc::new(200, 200);
@@ -547,6 +625,50 @@ mod tests {
         }
         let a = d.pixel_at(80, 100).to_ne_bytes()[3];
         assert!((a as i32 - 128).abs() <= 2, "{a}");
+    }
+
+    #[test]
+    fn a_square_that_follows_the_stroke_turns_with_it() {
+        let opts = BrushOpts { size_pressure: false, direction: BrushDirection::Follow, ..BrushOpts::default() };
+        // Moving along a 45 degree diagonal, the 8 px square turns with it, so its sides run
+        // along the line and the band it paints is 8 px wide instead of the upright square's
+        // 8 * sqrt(2).
+        let (mut d, mut s) = stroke_of(opts);
+        s.add(&mut d, 40.0, 40.0, 1.0);
+        for i in 1..=40 {
+            s.add(&mut d, 40.0 + i as f64, 40.0 + i as f64, 1.0);
+        }
+        let ink = s.style().pixel;
+        assert_eq!(d.pixel_at(60, 60), ink, "the line itself is painted");
+        // Upright, the same stroke paints a wider band along the diagonal.
+        let (mut u, mut us) = stroke_of(BrushOpts { size_pressure: false, ..BrushOpts::default() });
+        us.add(&mut u, 40.0, 40.0, 1.0);
+        for i in 1..=40 {
+            us.add(&mut u, 40.0 + i as f64, 40.0 + i as f64, 1.0);
+        }
+        let count = |doc: &Doc| (0..200).flat_map(|y| (0..200).map(move |x| (x, y))).filter(|&(x, y)| doc.pixel_at(x, y) != 0).count();
+        assert!(count(&d) < count(&u), "{} vs {}", count(&d), count(&u));
+    }
+
+    #[test]
+    fn a_random_direction_still_paints_a_gapless_line() {
+        let (mut d, mut s) = stroke_of(BrushOpts { size_pressure: false, direction: BrushDirection::Random, ..BrushOpts::default() });
+        s.add(&mut d, 20.0, 100.0, 1.0);
+        s.add(&mut d, 180.0, 100.0, 1.0);
+        assert!((20..=180).all(|x| d.pixel_at(x, 100) != 0));
+    }
+
+    #[test]
+    fn a_round_brush_ignores_the_direction() {
+        let paint = |direction| {
+            let (mut d, mut s) = stroke_of(BrushOpts { roundness: 1.0, direction, ..BrushOpts::default() });
+            s.add(&mut d, 30.0, 30.0, 1.0);
+            s.add(&mut d, 90.0, 70.0, 1.0);
+            (0..200).flat_map(|y| (0..200).map(move |x| (x, y))).map(|(x, y)| d.pixel_at(x, y)).collect::<Vec<_>>()
+        };
+        let upright = paint(BrushDirection::Fixed);
+        assert_eq!(upright, paint(BrushDirection::Random));
+        assert_eq!(upright, paint(BrushDirection::Follow));
     }
 
     #[test]

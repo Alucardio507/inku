@@ -1736,6 +1736,24 @@ pub struct LayerInfo {
     pub locked: bool,
 }
 
+/// Which layers of the stack to composite (see `LayerStack::sample_area_part`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LayerPart {
+    All,
+    UpToActive,
+    AboveActive,
+}
+
+impl LayerPart {
+    fn includes(self, index: usize, active: usize) -> bool {
+        match self {
+            LayerPart::All => true,
+            LayerPart::UpToActive => index <= active,
+            LayerPart::AboveActive => index > active,
+        }
+    }
+}
+
 struct Layer {
     id: u64,
     name: String,
@@ -1908,15 +1926,24 @@ impl LayerStack {
     /// blended with its neighbours). With `n` = 1 that is plain hard pixels; a bigger `n` smooths
     /// a view that shows several canvas pixels per screen pixel. What is outside the canvas is
     /// transparent. Rows are done on all cores, from the tile buffers.
+    #[allow(dead_code)]
     pub fn sample_area(&self, w: usize, h: usize, n: usize, at: impl Fn(f64, f64) -> (f64, f64) + Sync) -> Vec<u8> {
+        self.sample_area_part(w, h, n, LayerPart::All, at)
+    }
+
+    /// `sample_area` for only part of the stack: every visible layer, those up to and including the
+    /// selected one, or those above it (a floating transform is drawn between the last two).
+    pub fn sample_area_part(&self, w: usize, h: usize, n: usize, part: LayerPart, at: impl Fn(f64, f64) -> (f64, f64) + Sync) -> Vec<u8> {
         let (cw, ch) = (self.width(), self.height());
         let tw = self.tile_grid().0;
         let n = n.clamp(1, 8);
+        let active = self.active;
         let layers: Vec<Vec<Option<&[u32]>>> = self
             .layers
             .iter()
-            .filter(|l| l.visible)
-            .map(|l| l.doc.tiles.iter().map(|t| t.as_ref().map(|t| t.pix.as_slice())).collect())
+            .enumerate()
+            .filter(|(i, l)| l.visible && part.includes(*i, active))
+            .map(|(_, l)| l.doc.tiles.iter().map(|t| t.as_ref().map(|t| t.pix.as_slice())).collect())
             .collect();
         // The sub-samples of one pixel, as offsets from its middle (in pixels): n x n, evenly spread.
         let offsets: Vec<f64> = (0..n).map(|k| (k as f64 + 0.5) / n as f64 - 0.5).collect();
@@ -1966,6 +1993,16 @@ impl LayerStack {
             row
         });
         bands.concat()
+    }
+
+    /// Index of the selected layer (the one a transform lifts its pixels from).
+    pub fn active_index(&self) -> usize {
+        self.active
+    }
+
+    /// True if some visible layer lies above the selected one.
+    pub fn has_visible_above_active(&self) -> bool {
+        self.layers.iter().enumerate().any(|(i, l)| l.visible && i > self.active)
     }
 
     pub fn visible_layer_indices(&self) -> Vec<usize> {
@@ -2123,6 +2160,66 @@ impl LayerStack {
         self.active = self.layers.iter().position(|l| l.id == active_id).unwrap_or(0);
         self.revision = self.revision.wrapping_add(1);
         true
+    }
+
+    /// Merge the layer at `index` into the one just below it: the upper layer's pixels are
+    /// composited over the lower layer's (each at its own opacity, which is baked in), the lower
+    /// layer keeps its name and place, becomes the selected layer, and the upper layer is gone.
+    /// `Err` says why nothing happened.
+    ///
+    /// Like deleting a layer this is not an undo step. The lower layer starts a fresh history
+    /// (otherwise undoing one of its older strokes would run on pixels it no longer matches);
+    /// its selection is kept.
+    pub fn merge_down(&mut self, index: usize) -> Result<(), &'static str> {
+        if index == 0 || index >= self.layers.len() {
+            return Err("There is no layer below to merge into");
+        }
+        let (below, above) = (&self.layers[index - 1], &self.layers[index]);
+        if below.locked {
+            return Err("The layer below is locked");
+        }
+        if !below.visible || !above.visible {
+            return Err("Show both layers to merge them");
+        }
+        // The same scaling `LayerStack::pixel_at` applies to a translucent layer.
+        let faded = |p: u32, k: f64| -> u32 {
+            if k >= 1.0 {
+                return p;
+            }
+            let mut b = p.to_ne_bytes();
+            for c in &mut b {
+                *c = (*c as f64 * k.clamp(0.0, 1.0)).round() as u8;
+            }
+            u32::from_ne_bytes(b)
+        };
+        let mut merged = below.doc.duplicate_pixels();
+        merged.sel = below.doc.sel.clone();
+        if below.opacity < 1.0 {
+            for tile in merged.tiles.iter_mut().flatten() {
+                for p in &mut tile.pix {
+                    *p = faded(*p, below.opacity);
+                }
+            }
+        }
+        // Every pixel of a tile buffer (gutter included) is blended on its own, so the gutters
+        // keep copying the neighbouring tile's pixels.
+        for (slot, up) in merged.tiles.iter_mut().zip(&above.doc.tiles) {
+            let Some(up) = up else { continue };
+            let tile = slot.get_or_insert_with(|| Box::new(Tile::blank()));
+            for (dst, &src) in tile.pix.iter_mut().zip(&up.pix) {
+                *dst = over(faded(src, above.opacity), *dst);
+            }
+            tile.dirty = true;
+            tile.damage = IRect::EMPTY;
+            tile.upload = None;
+        }
+        bump_pixel_gen();
+        self.layers[index - 1].doc = merged;
+        self.layers[index - 1].opacity = 1.0;
+        self.layers.remove(index);
+        self.active = index - 1;
+        self.revision = self.revision.wrapping_add(1);
+        Ok(())
     }
 
     pub fn rename_layer(&mut self, index: usize, name: &str) -> bool {
@@ -2995,6 +3092,35 @@ mod tests {
 #[cfg(test)]
 mod layer_file_tests {
     use super::*;
+
+    #[test]
+    fn merging_down_composites_the_upper_layer_and_removes_it() {
+        let (red, blue) = (crate::tool::pixel(255, 0, 0, 255), crate::tool::pixel(0, 0, 255, 255));
+        let mut stack = LayerStack::new(100, 80);
+        stack.layers[0].doc.fill_rect(IRect { x0: 0, y0: 0, x1: 20, y1: 20 }, red);
+        stack.add_layer(); // above the first one, selected
+        stack.layers[1].doc.fill_rect(IRect { x0: 10, y0: 10, x1: 30, y1: 30 }, blue);
+        assert_eq!(stack.merge_down(0), Err("There is no layer below to merge into"));
+        assert_eq!(stack.merge_down(1), Ok(()));
+        assert_eq!(stack.layers().len(), 1);
+        assert_eq!(stack.active, 0);
+        assert_eq!(stack.pixel_at(5, 5), red);
+        assert_eq!(stack.pixel_at(15, 15), blue, "the upper layer is over the lower one");
+        assert_eq!(stack.pixel_at(25, 25), blue);
+        assert_eq!(stack.pixel_at(50, 50), 0);
+    }
+
+    #[test]
+    fn merging_down_refuses_hidden_or_locked_layers() {
+        let mut stack = LayerStack::new(50, 50);
+        stack.add_layer();
+        stack.layers[1].visible = false;
+        assert!(stack.merge_down(1).is_err());
+        stack.layers[1].visible = true;
+        stack.layers[0].locked = true;
+        assert!(stack.merge_down(1).is_err());
+        assert_eq!(stack.layers().len(), 2, "nothing was merged");
+    }
 
     /// Straight-alpha pixels of every kind: transparent, opaque and in between.
     fn noise(w: usize, h: usize, mut seed: u32) -> Vec<u8> {
