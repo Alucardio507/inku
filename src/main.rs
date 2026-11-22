@@ -59,6 +59,8 @@ mod canvas;
 mod color;
 mod dock;
 mod doc;
+mod effects;
+mod effects_ui;
 mod io;
 mod names;
 mod perf;
@@ -673,6 +675,9 @@ fn build_ui(gtk_app: &gtk::Application) {
                 return glib::Propagation::Proceed;
             }
 
+            if ctrl && app.canvas.is_effect_active() {
+                return glib::Propagation::Stop; // an effect is being set up: Enter applies it, Esc cancels it
+            }
             if ctrl {
                 // Saving, opening and starting anew would see the drawing with a hole in it.
                 if matches!(k, gdk::Key::s | gdk::Key::e | gdk::Key::n) && app.canvas.is_transforming() {

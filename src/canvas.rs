@@ -302,6 +302,8 @@ pub(crate) struct State {
     xform_glint: RefCell<Option<((Xf, usize, usize), SelCache)>>,
     /// The transform tool (Ctrl+T) is running: the picked-up pixels float over the canvas.
     transform: Option<Transform>,
+    /// An effect's pop-up is open (its preview is an open edit of one layer): nothing may draw.
+    effect_active: bool,
     /// What Ctrl+C / Ctrl+X kept (it outlives the drawing: it can be pasted into another one).
     clip: Option<Clip>,
     /// Shift is held (free, non-uniform scaling).
@@ -764,6 +766,7 @@ impl State {
             rot_cache: None,
             rot_cache_above: None,
             transform: None,
+            effect_active: false,
             clip: None,
             shift: false,
             xform_action: None,
@@ -977,7 +980,7 @@ impl State {
     /// Can a Ctrl+Alt press start a brush resize right now? Only where a brush is what a plain
     /// press would use (not while selecting, transforming, picking a colour or panning).
     fn can_start_resize(&self) -> bool {
-        self.mode == Mode::Idle && self.transform.is_none() && !self.picking && !self.selecting && !self.space
+        self.mode == Mode::Idle && self.transform.is_none() && !self.picking && !self.selecting && !self.space && !self.effect_active
     }
 
     /// Start a brush resize at screen point (x, y): lock the brush there and put the knob where
@@ -1061,6 +1064,12 @@ impl State {
             return;
         }
         match button {
+            // An effect is being set up: the picture can be moved about, never drawn on.
+            1 | 2 if self.effect_active => {
+                self.pan_anchor = self.view.to_canvas(x, y);
+                self.mode = Mode::Pan;
+                self.button = button;
+            }
             1 if !self.space && self.transform.is_some() => self.begin_xform_drag(x, y),
             1 if self.picking && !self.space => { self.pick_at(x, y); },
             1 if !self.space && self.selecting => {
@@ -3984,6 +3993,92 @@ impl InkCanvas {
             self.notify_changed();
             self.notify_tool_changed();
         }
+    }
+
+    /// An effect starts on the layer with this id: returns a copy of its pixels (width, height,
+    /// premultiplied) to work on elsewhere, and locks the canvas against drawing until
+    /// `effect_finish`. `None`, with a short notice, while a stroke or transform is going on, or
+    /// if the layer is gone or locked, or another effect is already running.
+    pub fn effect_begin(&self, layer_id: u64) -> Option<(usize, usize, Vec<u32>)> {
+        let mut st = self.imp().state.borrow_mut();
+        if st.effect_active {
+            return None;
+        }
+        if st.mode != Mode::Idle || st.transform.is_some() {
+            st.say("Finish what you are doing first");
+            return None;
+        }
+        let Some(index) = st.doc.index_of(layer_id) else {
+            st.say("That layer is gone");
+            return None;
+        };
+        let snapshot = match st.doc.layer_pixels(index) {
+            Ok(snapshot) => snapshot,
+            Err(why) => {
+                st.say(why);
+                return None;
+            }
+        };
+        if st.doc.select_layer(index) {
+            st.sel_cache = None; // selections are stored per layer
+            st.picking = false;
+        }
+        st.effect_active = true;
+        drop(st);
+        self.notify_changed();
+        self.notify_tool_changed();
+        Some(snapshot)
+    }
+
+    /// Shows an effect's result on the layer (a preview: nothing is kept until `effect_finish`).
+    pub fn effect_show(&self, layer_id: u64, pixels: &[u32]) {
+        {
+            let mut st = self.imp().state.borrow_mut();
+            let Some(index) = st.doc.index_of(layer_id) else { return };
+            if !st.effect_active || !st.doc.preview_layer_pixels(index, pixels) {
+                return;
+            }
+        }
+        self.queue_draw();
+    }
+
+    /// Shows the layer as it was before the effect.
+    pub fn effect_restore(&self, layer_id: u64) {
+        {
+            let mut st = self.imp().state.borrow_mut();
+            let Some(index) = st.doc.index_of(layer_id) else { return };
+            st.doc.finish_layer_preview(index, false);
+        }
+        self.queue_draw();
+    }
+
+    /// The effect is over. With `keep` what is shown becomes one undo step (true if the picture
+    /// changed); otherwise the layer goes back to how it was. The canvas can be drawn on again.
+    pub fn effect_finish(&self, layer_id: u64, keep: bool) -> bool {
+        let changed = {
+            let mut st = self.imp().state.borrow_mut();
+            let changed = match st.doc.index_of(layer_id) {
+                Some(index) => st.doc.finish_layer_preview(index, keep),
+                None => false,
+            };
+            st.effect_active = false;
+            if keep && !changed {
+                st.say("The effect changed nothing");
+            }
+            changed
+        };
+        self.refresh_cursor();
+        self.queue_draw();
+        if changed {
+            self.notify_changed();
+        }
+        self.notify_tool_changed();
+        changed
+    }
+
+    /// An effect is being set up: the drawing is locked until it is applied or cancelled.
+    pub fn is_effect_active(&self) -> bool {
+        self.imp().state.borrow().effect_active
     }
 
     pub fn layer_alpha_to_selection(&self, index: usize) {

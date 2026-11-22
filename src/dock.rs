@@ -1186,12 +1186,72 @@ impl Inner {
             let menu = menu.clone();
             rename_entry.connect_activate(move |_| menu.popdown());
         }
+        // "Effects": a second page of the same popover (slides in, with a way back), a scrollable
+        // list of every effect. Each opens its own standard pop-up (see effects_ui).
+        let pages = gtk::Stack::new();
+        pages.set_transition_type(gtk::StackTransitionType::SlideLeftRight);
+        pages.set_transition_duration(120);
+        pages.set_hhomogeneous(false);
+        pages.set_vhomogeneous(false);
+        pages.set_interpolate_size(true);
+        let effects_open = gtk::Button::new();
+        effects_open.set_focusable(false);
+        {
+            let label = gtk::Label::new(Some("Effects"));
+            label.set_xalign(0.0);
+            label.set_hexpand(true);
+            let arrow = gtk::Label::new(Some("›"));
+            let inner = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+            inner.append(&label);
+            inner.append(&arrow);
+            effects_open.set_child(Some(&inner));
+            let pages = pages.clone();
+            effects_open.connect_clicked(move |_| pages.set_visible_child_name("effects"));
+        }
+        let effects_back = gtk::Button::with_label("‹  Effects");
+        effects_back.set_focusable(false);
+        {
+            let pages = pages.clone();
+            effects_back.connect_clicked(move |_| pages.set_visible_child_name("main"));
+        }
+        let effects_list = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        for kind in crate::effects::EffectKind::ALL {
+            let button = gtk::Button::with_label(kind.name());
+            button.set_focusable(false);
+            button.set_tooltip_text(Some(kind.summary()));
+            let (canvas, menu, row, layer_id) = (self.canvas.clone(), menu.clone(), row.clone(), info.id);
+            button.connect_clicked(move |_| {
+                menu.popdown();
+                crate::effects_ui::open(&row, &canvas, layer_id, kind);
+            });
+            effects_list.append(&button);
+        }
+        let effects_scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .propagate_natural_height(true)
+            .max_content_height(240)
+            .min_content_width(190)
+            .child(&effects_list)
+            .build();
+        let effects_page = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        effects_page.add_css_class("ink-layer-menu");
+        effects_page.append(&effects_back);
+        effects_page.append(&effects_scroll);
+
         menu_body.append(&duplicate);
         menu_body.append(&merge);
         menu_body.append(&alpha);
         menu_body.append(&invert);
+        menu_body.append(&effects_open);
         menu_body.append(&rename_entry);
-        menu.set_child(Some(&menu_body));
+        pages.add_named(&menu_body, Some("main"));
+        pages.add_named(&effects_page, Some("effects"));
+        {
+            // Every time the menu opens it starts on its first page.
+            let pages = pages.clone();
+            menu.connect_closed(move |_| pages.set_visible_child_name("main"));
+        }
+        menu.set_child(Some(&pages));
         let right = gtk::GestureClick::new();
         right.set_button(gdk::BUTTON_SECONDARY);
         right.set_propagation_phase(gtk::PropagationPhase::Capture);

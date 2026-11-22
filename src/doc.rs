@@ -1563,6 +1563,62 @@ impl Doc {
         self.end_stroke()
     }
 
+    /// Every pixel of the layer, premultiplied, `w * h` of them in row order (what an effect
+    /// works on). Built on all cores, a band of rows per tile row; blank tiles cost nothing.
+    pub fn read_pixels(&self) -> (usize, usize, Vec<u32>) {
+        let (w, h) = (self.w as usize, self.h as usize);
+        let mut out = vec![0u32; w * h];
+        let (tw, cw, ch) = (self.tw, self.w, self.h);
+        let tiles: Vec<Option<&[u32]>> = self.tiles.iter().map(|t| t.as_ref().map(|t| t.pix.as_slice())).collect();
+        let mut bands: Vec<(i32, &mut [u32])> =
+            out.chunks_mut(TILE as usize * w).enumerate().map(|(i, c)| (i as i32, c)).collect();
+        par_each(&mut bands, |(ty, band)| {
+            let rows = TILE.min(ch - *ty * TILE) as usize;
+            for tx in 0..tw {
+                let Some(p) = tiles[(*ty * tw + tx) as usize] else { continue };
+                let x0 = (tx * TILE) as usize;
+                let cols = TILE.min(cw - tx * TILE) as usize;
+                for ly in 0..rows {
+                    let from = ((ly as i32 + GUTTER) * BUF + GUTTER) as usize;
+                    band[ly * w + x0..ly * w + x0 + cols].copy_from_slice(&p[from..from + cols]);
+                }
+            }
+        });
+        (w, h, out)
+    }
+
+    /// Replaces the layer's pixels with `px` (premultiplied, `w * h`, row order) as an OPEN
+    /// stroke: it can be thrown away with `abort_stroke` (nothing happened, no history) or kept
+    /// with `end_stroke` (one undo step). This is what an effect's preview is. Only what really
+    /// differs is written, and only inside the selection when there is one. False if `px` is the
+    /// wrong size.
+    pub fn write_pixels_open(&mut self, px: &[u32]) -> bool {
+        let (w, h) = (self.w as usize, self.h as usize);
+        if px.len() != w * h {
+            return false;
+        }
+        self.begin_stroke();
+        for y in 0..h {
+            let ty = y as i32 / TILE;
+            for tx in 0..self.tw {
+                let x0 = (tx * TILE) as usize;
+                let x1 = (x0 + TILE as usize).min(w);
+                let new = &px[y * w + x0..y * w + x1];
+                let same = match &self.tiles[(ty * self.tw + tx) as usize] {
+                    Some(t) => {
+                        let base = ((y as i32 - ty * TILE + GUTTER) * BUF + GUTTER) as usize;
+                        t.pix[base..base + new.len()] == *new
+                    }
+                    None => new.iter().all(|&v| v == 0),
+                };
+                if !same {
+                    self.write_row(y as i32, x0 as i32, new);
+                }
+            }
+        }
+        true
+    }
+
     /// A new document with a copy of this one's pixels: no undo history, no selection.
     pub fn duplicate_pixels(&self) -> Doc {
         let mut doc = Doc::new(self.w, self.h);
@@ -2233,6 +2289,44 @@ impl LayerStack {
 
     pub fn invert_layer(&mut self, index: usize) -> bool {
         self.layers.get_mut(index).is_some_and(|l| l.doc.invert_colors())
+    }
+
+    /// Where the layer with this id is in the stack now (ids survive reordering).
+    pub fn index_of(&self, id: u64) -> Option<usize> {
+        self.layers.iter().position(|l| l.id == id)
+    }
+
+    /// A copy of a layer's pixels for an effect: (width, height, premultiplied pixels).
+    pub fn layer_pixels(&self, index: usize) -> Result<(usize, usize, Vec<u32>), &'static str> {
+        let layer = self.layers.get(index).ok_or("That layer is gone")?;
+        if layer.locked {
+            return Err("That layer is locked");
+        }
+        Ok(layer.doc.read_pixels())
+    }
+
+    /// Shows an effect's result on a layer as an open edit (see `Doc::write_pixels_open`),
+    /// replacing the previous preview if there was one.
+    pub fn preview_layer_pixels(&mut self, index: usize, px: &[u32]) -> bool {
+        match self.layers.get_mut(index) {
+            Some(layer) if !layer.locked => {
+                layer.doc.abort_stroke();
+                layer.doc.write_pixels_open(px)
+            }
+            _ => false,
+        }
+    }
+
+    /// Ends the open edit of `preview_layer_pixels`: `keep` makes it one undo step (true if the
+    /// picture changed), otherwise the layer is exactly as it was.
+    pub fn finish_layer_preview(&mut self, index: usize, keep: bool) -> bool {
+        let Some(layer) = self.layers.get_mut(index) else { return false };
+        if keep {
+            layer.doc.end_stroke()
+        } else {
+            layer.doc.abort_stroke();
+            false
+        }
     }
 
     pub fn layer_alpha_to_selection(&mut self, index: usize) -> bool {
