@@ -26,16 +26,18 @@ use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// The width of every setting's cell, so the bar never changes size as values change.
-const CELL_W: i32 = 136;
+/// The width of every setting's cell when there is room (it never changes as values change)...
+const CELL_W: i32 = 144;
+/// ...and the least it shrinks to before settings go onto another row.
+const MIN_CELL: i32 = 112;
 /// The gaps between cells.
-const COL_GAP: u32 = 14;
-const ROW_GAP: u32 = 10;
+const COL_GAP: u32 = 12;
+const ROW_GAP: u32 = 6;
 /// The bar stays this far from each side of the window (half of what the dock takes, as the
 /// dock only slides out over the bar's ends when asked, and the bar sits low).
 const SIDE: i32 = DOCK_RESERVE / 2;
 /// What the settings' box adds around its cells (padding and border, both sides).
-const BODY_PAD: i32 = 32;
+const BODY_PAD: i32 = 28;
 /// How long the bar takes to slide in and out, and the settings to fold away.
 const SLIDE_MS: u32 = 220;
 
@@ -50,7 +52,7 @@ const CSS: &str = "
 .ink-fx-notch {
     border-bottom: none;
     border-radius: 14px 14px 0 0;
-    padding: 5px 6px 5px 14px;
+    padding: 4px 6px 4px 6px;
 }
 .ink-fx-notch.collapsed {
     border-bottom: 1px solid alpha(white, 0.09);
@@ -59,66 +61,124 @@ const CSS: &str = "
 }
 .ink-fx-body {
     border-radius: 16px;
-    padding: 12px 14px 14px 14px;
+    padding: 8px 12px 10px 12px;
     box-shadow: 0 4px 18px alpha(black, 0.40);
 }
 .ink-fx label {
-    font-size: 11.5px;
-    color: alpha(#ececef, 0.72);
+    font-size: 13px;
+    color: alpha(#ececef, 0.85);
 }
 .ink-fx label.ink-fx-name {
-    min-height: 20px;
-}
-.ink-fx label.ink-fx-title {
-    font-size: 13px;
-    font-weight: 700;
-    color: #f4f4f7;
+    font-weight: 500;
 }
 .ink-fx button {
-    min-height: 22px;
+    min-height: 24px;
     padding: 0 10px;
     border: none;
     border-radius: 8px;
     box-shadow: none;
-    background: alpha(white, 0.08);
-    color: #ececef;
-    font-size: 11.5px;
+    background: alpha(white, 0.10);
+    color: #f1f1f4;
+    font-size: 13px;
     transition: background 120ms ease;
 }
 .ink-fx button:hover {
-    background: alpha(white, 0.15);
+    background: alpha(white, 0.18);
 }
-.ink-fx togglebutton:checked {
-    background: alpha(#8ab4f8, 0.34);
+/* The effect's name: a button that opens the list of effects. */
+.ink-fx menubutton.ink-fx-titlebtn > button {
+    padding: 0 10px;
+    min-height: 28px;
+    background: alpha(white, 0.08);
+}
+.ink-fx menubutton.ink-fx-titlebtn > button:hover {
+    background: alpha(white, 0.16);
+}
+.ink-fx menubutton.ink-fx-titlebtn label {
+    font-size: 14.5px;
+    font-weight: 700;
+    color: #f7f7fa;
+}
+.ink-fx button.ink-fx-item {
+    min-height: 30px;
+    padding: 0 12px;
+    border-radius: 8px;
+    background: transparent;
+}
+.ink-fx button.ink-fx-item:hover {
+    background: alpha(white, 0.10);
+}
+.ink-fx button.ink-fx-item.current {
+    background: alpha(#8ab4f8, 0.28);
+}
+.ink-fx button.ink-fx-item.current label {
+    font-weight: 700;
     color: white;
 }
+/* Preview: lit blue when on, an empty outline when off, so the state reads at a glance. */
+.ink-fx togglebutton.ink-fx-preview {
+    background: transparent;
+    border: 1px solid alpha(white, 0.38);
+    color: alpha(#ececef, 0.75);
+    padding: 0 11px;
+}
+.ink-fx togglebutton.ink-fx-preview:hover {
+    background: alpha(white, 0.10);
+}
+.ink-fx togglebutton.ink-fx-preview:checked {
+    background: #8ab4f8;
+    border-color: #8ab4f8;
+    color: #14161a;
+    font-weight: 700;
+}
+.ink-fx togglebutton.ink-fx-preview:checked:hover {
+    background: #a5c6fa;
+}
 .ink-fx button.ink-fx-round {
-    min-width: 26px;
-    min-height: 26px;
+    min-width: 32px;
+    min-height: 32px;
     padding: 0;
     border-radius: 99px;
-    font-size: 14px;
+    font-size: 17px;
 }
 .ink-fx button.ink-fx-ok {
     background: #8ab4f8;
     color: #14161a;
+    font-weight: 700;
 }
 .ink-fx button.ink-fx-ok:hover {
     background: #a5c6fa;
 }
 .ink-fx button.ink-fx-fold {
-    min-width: 26px;
-    min-height: 26px;
+    min-width: 28px;
+    min-height: 28px;
     padding: 0;
     border-radius: 99px;
     background: transparent;
+    font-size: 14px;
 }
 .ink-fx button.ink-fx-fold:hover {
-    background: alpha(white, 0.12);
+    background: alpha(white, 0.14);
 }
-.ink-fx dropdown button {
-    min-height: 24px;
+.ink-fx dropdown button,
+.ink-fx colorbutton button {
+    min-height: 26px;
     padding: 0 8px;
+    background: alpha(white, 0.13);
+    border: 1px solid alpha(white, 0.20);
+}
+.ink-fx dropdown button:hover,
+.ink-fx colorbutton button:hover {
+    background: alpha(white, 0.20);
+}
+.ink-fx colorbutton button {
+    padding: 2px 4px;
+}
+.ink-fx colorbutton colorswatch {
+    border-radius: 6px;
+    border: 1px solid alpha(white, 0.55);
+    min-width: 34px;
+    min-height: 16px;
 }
 .ink-fx popover > contents {
     background-color: #1c1c1f;
@@ -141,18 +201,18 @@ const CSS: &str = "
     background: alpha(#8ab4f8, 0.30);
 }
 .ink-fx popover label {
-    font-size: 12px;
+    font-size: 13px;
     color: #ececef;
 }
 .ink-fx scale {
     min-width: 60px;
 }
 .ink-fx scale trough {
-    background: alpha(white, 0.14);
-    border: 1px solid alpha(white, 0.06);
+    background: alpha(white, 0.16);
+    border: 1px solid alpha(white, 0.08);
     border-radius: 99px;
-    min-height: 8px;
-    margin: 6px 0;
+    min-height: 6px;
+    margin: 5px 0;
 }
 .ink-fx scale highlight {
     background: #8ab4f8;
@@ -163,27 +223,49 @@ const CSS: &str = "
     background: #f4f4f6;
     border: 1px solid alpha(black, 0.20);
     border-radius: 99px;
-    min-width: 20px;
-    min-height: 20px;
+    min-width: 18px;
+    min-height: 18px;
     margin: 0;
     padding: 0;
     box-shadow: 0 1px 3px alpha(black, 0.35);
 }
 .ink-fx spinbutton {
     background: transparent;
-    color: #f4f4f7;
+    color: #f7f7fa;
     border: none;
     box-shadow: none;
     min-height: 20px;
     padding: 0;
 }
 .ink-fx spinbutton text {
-    color: #f4f4f7;
+    color: #f7f7fa;
+    font-size: 13px;
+    font-weight: 600;
     min-height: 0;
     padding: 0 2px;
 }
+/* Switches: a clear outline and a pale knob, blue when on (grey on grey was hard to see). */
 .ink-fx switch {
-    min-height: 22px;
+    min-width: 44px;
+    min-height: 24px;
+    background: alpha(white, 0.22);
+    border: 1px solid alpha(white, 0.45);
+    border-radius: 99px;
+    box-shadow: none;
+    outline: none;
+}
+.ink-fx switch:checked {
+    background: #8ab4f8;
+    border-color: #8ab4f8;
+}
+.ink-fx switch slider {
+    background: #f4f4f6;
+    border: none;
+    border-radius: 99px;
+    min-width: 20px;
+    min-height: 20px;
+    margin: 1px;
+    box-shadow: 0 1px 2px alpha(black, 0.45);
 }
 ";
 
@@ -280,6 +362,20 @@ fn cell(name: &gtk::Label, control: &impl IsA<gtk::Widget>) -> gtk::Box {
     let row = gtk::Box::new(gtk::Orientation::Vertical, 2);
     row.set_size_request(CELL_W, -1);
     row.set_valign(gtk::Align::Start);
+    name.set_height_request(24);
+    row.append(name);
+    row.append(control);
+    row
+}
+
+/// A one-line cell: the name on the left, a small control on the right (so every cell's first
+/// line, the name and its number or switch, sits at the same height).
+fn one_line(name: &gtk::Label, control: &impl IsA<gtk::Widget>) -> gtk::Box {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    row.set_size_request(CELL_W, 24);
+    row.set_valign(gtk::Align::Start);
+    control.set_halign(gtk::Align::End);
+    control.set_valign(gtk::Align::Center);
     row.append(name);
     row.append(control);
     row
@@ -333,6 +429,7 @@ fn build_field(def: &'static ParamDef, start: Value, min_side: f64) -> Field {
             spin.set_halign(gtk::Align::End);
             // The name and the number share a line, the slider has the cell's whole width under it.
             let head = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+            head.set_size_request(-1, 24);
             head.append(&name_label(def.label));
             head.append(&spin);
             let row = gtk::Box::new(gtk::Orientation::Vertical, 2);
@@ -353,20 +450,17 @@ fn build_field(def: &'static ParamDef, start: Value, min_side: f64) -> Field {
         }
         Kind::Toggle { .. } => {
             let sw = gtk::Switch::new();
-            sw.set_halign(gtk::Align::Start);
-            sw.set_valign(gtk::Align::Center);
             if let Value::Flag(f) = start {
                 sw.set_active(f);
             }
-            let row = cell(&name_label(def.label), &sw);
+            let row = one_line(&name_label(def.label), &sw);
             Field { def, row, input: Input::Toggle(sw) }
         }
         Kind::Colour { .. } => {
             let dialog = gtk::ColorDialog::new();
             dialog.set_with_alpha(false);
             let button = gtk::ColorDialogButton::new(Some(dialog));
-            button.set_halign(gtk::Align::Start);
-            let row = cell(&name_label(def.label), &button);
+            let row = one_line(&name_label(def.label), &button);
             let field = Field { def, row, input: Input::Colour(button) };
             field.input.set(start);
             field
@@ -374,10 +468,49 @@ fn build_field(def: &'static ParamDef, start: Value, min_side: f64) -> Field {
     }
 }
 
-/// How many cells fit across a window this wide.
-fn per_line_for(window_w: i32) -> usize {
-    let avail = window_w - 2 * SIDE - BODY_PAD + COL_GAP as i32;
-    (avail / (CELL_W + COL_GAP as i32)).max(1) as usize
+/// The most settings that can show at once, over every way of picking the choices.
+fn most_visible(defs: &[ParamDef]) -> usize {
+    let always = defs.iter().filter(|d| d.when.is_none()).count();
+    let mut keys: Vec<&str> = defs.iter().filter_map(|d| d.when.map(|w| w.0)).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    let mut extra = 0;
+    for key in keys {
+        let options = match defs.iter().find(|d| d.key == key).map(|d| d.kind) {
+            Some(Kind::Choice { options, .. }) => options.len(),
+            _ => 0,
+        };
+        extra += (0..options)
+            .map(|v| defs.iter().filter(|d| matches!(d.when, Some((k, a)) if k == key && a.contains(&v))).count())
+            .max()
+            .unwrap_or(0);
+    }
+    always + extra
+}
+
+/// The width of a cell and how many sit across, for a window this wide and an effect whose
+/// settings are at most `most` at a time. Cells keep their width while there is room; in a narrower
+/// window they shrink a little first and only then do settings go onto another row (so the bar
+/// stays as flat as it can). It depends on the window alone, never on the values.
+fn geometry(window_w: i32, most: usize) -> (i32, usize) {
+    let gap = COL_GAP as i32;
+    let avail = window_w - 2 * SIDE - BODY_PAD + gap;
+    let most = most.max(1);
+    for rows in 1..=most {
+        let across = most.div_ceil(rows);
+        let w = avail / across as i32 - gap;
+        if w >= MIN_CELL {
+            return (w.min(CELL_W), across);
+        }
+    }
+    (MIN_CELL, 1)
+}
+
+/// Gives every cell this width.
+fn set_cell_width(fields: &[Field], w: i32) {
+    for f in fields {
+        f.row.set_size_request(w, -1);
+    }
 }
 
 /// Whether a setting shows: one that belongs to one choice only shows while it is picked.
@@ -453,6 +586,9 @@ struct Session {
     /// Where the settings sit, and how many fit across before a second row starts.
     grid: gtk::Grid,
     max_per_line: Cell<usize>,
+    cell_w: Cell<i32>,
+    /// The most settings that can show at once (the window's width sets rows and cell width by it).
+    most: usize,
     /// The dock's panels, locked while the bar is up (the canvas itself can still be moved).
     locked: Vec<gtk::Widget>,
     keys: RefCell<Option<gtk::EventControllerKey>>,
@@ -464,14 +600,18 @@ impl Session {
     }
 
     /// The bar goes away and the rest of the window wakes up.
-    fn teardown(&self) {
+    fn teardown(&self, slide: bool) {
         // The bar slides away (and is taken out once it has), while everything else wakes at once.
-        self.shell.set_sensitive(false);
-        self.shell.set_reveal_child(false);
-        let (overlay, shell) = (self.overlay.clone(), self.shell.clone());
-        glib::timeout_add_local_once(Duration::from_millis(SLIDE_MS as u64 + 60), move || {
-            overlay.remove_overlay(&shell);
-        });
+        if slide {
+            self.shell.set_sensitive(false);
+            self.shell.set_reveal_child(false);
+            let (overlay, shell) = (self.overlay.clone(), self.shell.clone());
+            glib::timeout_add_local_once(Duration::from_millis(SLIDE_MS as u64 + 60), move || {
+                overlay.remove_overlay(&shell);
+            });
+        } else {
+            self.overlay.remove_overlay(&self.shell); // (swapping effects: no slide)
+        }
         for w in &self.locked {
             w.set_sensitive(true);
         }
@@ -539,14 +679,14 @@ fn end(s: &Rc<Session>, keep: bool) {
     }
     if !keep {
         s.canvas.effect_finish(s.layer_id, false);
-        s.teardown();
+        s.teardown(true);
         return;
     }
     remember(s.kind, s.params());
     if s.shown.get() == s.revision.get() {
         // The picture on the canvas already is this one.
         s.canvas.effect_finish(s.layer_id, true);
-        s.teardown();
+        s.teardown(true);
         return;
     }
     // Settings changed since the last preview (or there was none): work it out now.
@@ -568,13 +708,29 @@ fn end(s: &Rc<Session>, keep: bool) {
             }
         };
         s.canvas.effect_finish(s.layer_id, keep);
-        s.teardown();
+        s.teardown(true);
     });
+}
+
+/// Swaps the effect being set up for another one on the same layer: the first is cancelled (the
+/// layer is as it was) and the second starts at once, with its bar already in place.
+fn swap(s: &Rc<Session>, kind: EffectKind) {
+    if kind == s.kind || s.finishing.replace(true) {
+        return;
+    }
+    s.canvas.effect_finish(s.layer_id, false);
+    s.teardown(false);
+    open_inner(&s.window, &s.canvas, s.layer_id, kind, false);
 }
 
 /// Starts the effect `kind` on the layer with this id: the bar comes up over the canvas.
 /// `anchor` is any widget in the window it belongs to.
 pub fn open(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64, kind: EffectKind) {
+    open_inner(anchor, canvas, layer_id, kind, true);
+}
+
+/// (`slide`: whether the bar slides up from the bottom, or is simply there.)
+fn open_inner(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64, kind: EffectKind, slide: bool) {
     let Some(window) = anchor.root().and_then(|r| r.dynamic_cast::<gtk::Window>().ok()) else { return };
     let Some(overlay) = window.child().and_then(|c| c.downcast::<gtk::Overlay>().ok()) else { return };
     let Some((w, h, pixels)) = canvas.effect_begin(layer_id) else { return };
@@ -594,28 +750,54 @@ pub fn open(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64, k
     // settings that show (a hidden one takes no room), and only starts a second row when there
     // is no more room across.
     let window_w = if window.width() > 0 { window.width() } else { 1400 };
-    let max_per_line = per_line_for(window_w);
+    let most = most_visible(defs).max(1);
+    let (cell_w, max_per_line) = geometry(window_w, most);
     let grid = gtk::Grid::new();
     grid.set_column_spacing(COL_GAP);
     grid.set_row_spacing(ROW_GAP);
     grid.set_column_homogeneous(true);
-    grid.set_row_homogeneous(true);
     grid.set_halign(gtk::Align::Center);
-    grid.set_valign(gtk::Align::Center);
+    grid.set_valign(gtk::Align::Start);
     for f in fields.iter() {
-        f.row.set_size_request(CELL_W, -1);
         grid.attach(&f.row, 0, 0, 1, 1);
     }
+    set_cell_width(&fields, cell_w);
     layout(&fields, &grid, max_per_line);
 
     // The notch: the name, then the little controls. Nothing in here ever changes size.
-    let title = gtk::Label::new(Some(kind.name()));
-    title.add_css_class("ink-fx-title");
+    // The name is a button: it opens the list of effects, to swap this one for another.
+    let title = gtk::MenuButton::new();
+    title.add_css_class("ink-fx-titlebtn");
+    title.set_focusable(false);
+    title.set_direction(gtk::ArrowType::Up);
+    title.set_tooltip_text(Some("Switch to another effect"));
+    title.set_child(Some(&gtk::Label::new(Some(&format!("{}  ▾", kind.name())))));
+    let menu = gtk::Popover::new();
+    menu.set_has_arrow(false);
+    let menu_list = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    let mut items: Vec<(EffectKind, gtk::Button)> = Vec::new();
+    for k in EffectKind::ALL {
+        let label = gtk::Label::new(Some(k.name()));
+        label.set_xalign(0.0);
+        label.set_hexpand(true);
+        let item = gtk::Button::new();
+        item.set_child(Some(&label));
+        item.add_css_class("ink-fx-item");
+        item.set_tooltip_text(Some(k.summary()));
+        if k == kind {
+            item.add_css_class("current");
+        }
+        menu_list.append(&item);
+        items.push((k, item));
+    }
+    menu.set_child(Some(&menu_list));
+    title.set_popover(Some(&menu));
     let spinner = gtk::Spinner::new(); // (always there, so showing it moves nothing)
     spinner.set_size_request(14, 14);
     spinner.set_valign(gtk::Align::Center);
 
-    let preview = gtk::ToggleButton::with_label("Preview");
+    let preview = gtk::ToggleButton::with_label("●  Preview");
+    preview.add_css_class("ink-fx-preview");
     preview.set_active(true);
     preview.set_focusable(false);
     preview.set_tooltip_text(Some("Show the effect live (off: the original)"));
@@ -651,13 +833,13 @@ pub fn open(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64, k
     ] {
         notch.append(w);
     }
-    title.set_margin_end(4);
+    spinner.set_margin_end(2);
 
     // The settings under it (never narrower than the notch, so it reads as a tab on top).
     let body = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     body.add_css_class("ink-fx-body");
     body.set_halign(gtk::Align::Fill);
-    body.set_size_request(notch.measure(gtk::Orientation::Horizontal, -1).1 + 56, -1);
+    body.set_size_request(notch.measure(gtk::Orientation::Horizontal, -1).1 + 40, -1);
     body.append(&grid);
     grid.set_hexpand(true);
     let body_rev = gtk::Revealer::new();
@@ -718,6 +900,9 @@ pub fn open(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64, k
             child = w.next_sibling();
         }
     }
+    if !slide {
+        shell.set_reveal_child(true); // (already there: set before it is shown, nothing to animate)
+    }
     overlay.add_overlay(&shell);
 
     let s = Rc::new(Session {
@@ -740,6 +925,8 @@ pub fn open(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64, k
         bar: bar.clone(),
         grid: grid.clone(),
         max_per_line: Cell::new(max_per_line),
+        cell_w: Cell::new(cell_w),
+        most,
         locked,
         keys: RefCell::new(None),
     });
@@ -773,6 +960,7 @@ pub fn open(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64, k
     {
         let weak: Weak<Session> = Rc::downgrade(&s);
         preview.connect_toggled(move |sw| {
+            sw.set_label(if sw.is_active() { "●  Preview" } else { "○  Preview" });
             let Some(s) = weak.upgrade() else { return };
             if sw.is_active() {
                 run_preview(&s);
@@ -808,6 +996,12 @@ pub fn open(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64, k
         let weak: Weak<Session> = Rc::downgrade(&s);
         keys.connect_key_pressed(move |_, key, _, _| {
             let Some(s) = weak.upgrade() else { return glib::Propagation::Proceed };
+            // (While the effect list is open, its keys are its own.)
+            let in_menu = gtk::prelude::GtkWindowExt::focus(&s.window)
+                .map_or(false, |f| f.ancestor(gtk::Popover::static_type()).is_some());
+            if in_menu {
+                return glib::Propagation::Proceed;
+            }
             match key {
                 gdk::Key::Escape => {
                     end(&s, false);
@@ -839,7 +1033,11 @@ pub fn open(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64, k
             }
             let w = s.overlay.width();
             if w > 0 && w != last.replace(w) {
-                let n = per_line_for(w);
+                let (cell_w, n) = geometry(w, s.most);
+                if cell_w != s.cell_w.get() {
+                    s.cell_w.set(cell_w);
+                    set_cell_width(&s.fields, cell_w);
+                }
                 if n != s.max_per_line.get() {
                     s.max_per_line.set(n);
                     layout(&s.fields, &s.grid, n);
@@ -848,10 +1046,25 @@ pub fn open(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64, k
             glib::ControlFlow::Continue
         });
     }
+    for (k, item) in items {
+        // Picking another effect in the name's list: close the list, then swap (one step later, as
+        // the list is part of what is being replaced).
+        let weak: Weak<Session> = Rc::downgrade(&s);
+        item.connect_clicked(move |b| {
+            if let Some(p) = b.ancestor(gtk::Popover::static_type()).and_then(|w| w.downcast::<gtk::Popover>().ok()) {
+                p.popdown();
+            }
+            if let Some(s) = weak.upgrade() {
+                glib::idle_add_local_once(move || swap(&s, k));
+            }
+        });
+    }
     {
         // (Revealed once it is on screen, or there would be nothing to see slide.)
         let shell = shell.clone();
-        glib::idle_add_local_once(move || shell.set_reveal_child(true));
+        if slide {
+            glib::idle_add_local_once(move || shell.set_reveal_child(true));
+        }
     }
 
     ACTIVE.with(|a| *a.borrow_mut() = Some(s.clone()));
