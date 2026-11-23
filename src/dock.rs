@@ -1761,6 +1761,9 @@ const ROW_H: f64 = 36.0;
 const ROW_GAP: f64 = 5.0;
 const ROW_PITCH: f64 = ROW_H + ROW_GAP;
 const ROW_W: i32 = 232;
+/// How much room the dock takes up beside the canvas (its width, its padding and its gap to the
+/// window's edge): other bars over the canvas stop this far from the window's sides.
+pub const DOCK_RESERVE: i32 = ROW_W + 56;
 /// How far (px) the pointer must move before a press on a row becomes a drag.
 const DRAG_SLOP: f64 = 5.0;
 

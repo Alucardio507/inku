@@ -656,6 +656,12 @@ fn build_ui(gtk_app: &gtk::Application) {
             let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
             let k = key.to_lower();
 
+            // An effect is being set up (its bar is up): nothing here may draw or edit. Keys go on
+            // to the bar's own fields, whose Enter and Esc apply and cancel it; only the view keys stay.
+            if app.canvas.is_effect_active() && !matches!(k, gdk::Key::Home | gdk::Key::space | gdk::Key::F11) {
+                return glib::Propagation::Proceed;
+            }
+
             // [ and ]: brush smaller / bigger. Handled first (and with any modifier) because
             // on some layouts they are typed with AltGr, which can read as Ctrl.
             match k {
@@ -675,9 +681,6 @@ fn build_ui(gtk_app: &gtk::Application) {
                 return glib::Propagation::Proceed;
             }
 
-            if ctrl && app.canvas.is_effect_active() {
-                return glib::Propagation::Stop; // an effect is being set up: Enter applies it, Esc cancels it
-            }
             if ctrl {
                 // Saving, opening and starting anew would see the drawing with a hole in it.
                 if matches!(k, gdk::Key::s | gdk::Key::e | gdk::Key::n) && app.canvas.is_transforming() {

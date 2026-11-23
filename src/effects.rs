@@ -318,10 +318,10 @@ const DITHER: &[ParamDef] = &[
         kind: Kind::Slider { min: -100.0, max: 100.0, step: 1.0, default: 0.0, unit: "", canvas_max: None },
         when: None,
     },
-    ParamDef { key: "gamma", label: "Gamma-correct (linear light)", kind: Kind::Toggle { default: false }, when: None },
+    ParamDef { key: "gamma", label: "Linear light", kind: Kind::Toggle { default: false }, when: None },
     ParamDef {
         key: "dither_alpha",
-        label: "Dither transparency too",
+        label: "Dither alpha",
         kind: Kind::Toggle { default: false },
         when: None,
     },
@@ -372,19 +372,19 @@ const SORT: &[ParamDef] = &[
     },
     ParamDef {
         key: "invert",
-        label: "Sort outside that range instead",
+        label: "Invert range",
         kind: Kind::Toggle { default: false },
         when: only("mode", &[1]),
     },
     ParamDef {
         key: "edge",
-        label: "Edge sensitivity",
+        label: "Edge detail",
         kind: Kind::Slider { min: 1.0, max: 100.0, step: 1.0, default: 20.0, unit: "%", canvas_max: None },
         when: only("mode", &[2]),
     },
     ParamDef {
         key: "length",
-        label: "Longest run (0 = no limit)",
+        label: "Max run (0 = any)",
         kind: Kind::Slider { min: 0.0, max: 2000.0, step: 1.0, default: 0.0, unit: " px", canvas_max: Some(0.5) },
         when: None,
     },
@@ -394,7 +394,7 @@ const SORT: &[ParamDef] = &[
         kind: Kind::Slider { min: 0.0, max: 999.0, step: 1.0, default: 1.0, unit: "", canvas_max: None },
         when: only("mode", &[3]),
     },
-    ParamDef { key: "skip_clear", label: "Leave transparent pixels alone", kind: Kind::Toggle { default: true }, when: None },
+    ParamDef { key: "skip_clear", label: "Skip transparent", kind: Kind::Toggle { default: true }, when: None },
 ];
 
 const GRAVITY: &[ParamDef] = &[
@@ -415,7 +415,7 @@ const GRAVITY: &[ParamDef] = &[
     },
     ParamDef {
         key: "colour",
-        label: "Empty colour (also what fills the gaps)",
+        label: "Empty colour",
         kind: Kind::Colour { default: [255, 255, 255] },
         when: only("empty", &[1, 2, 3]),
     },
@@ -433,13 +433,13 @@ const GRAVITY: &[ParamDef] = &[
     },
     ParamDef {
         key: "amount",
-        label: "How far they fall",
+        label: "Fall amount",
         kind: Kind::Slider { min: 0.0, max: 100.0, step: 1.0, default: 100.0, unit: "%", canvas_max: None },
         when: None,
     },
     ParamDef {
         key: "variation",
-        label: "Variation between lines",
+        label: "Variation",
         kind: Kind::Slider { min: 0.0, max: 100.0, step: 1.0, default: 0.0, unit: "%", canvas_max: None },
         when: None,
     },
@@ -460,7 +460,7 @@ const EROSION: &[ParamDef] = &[
     },
     ParamDef {
         key: "object",
-        label: "Shapes are made of",
+        label: "Shapes are",
         kind: Kind::Choice { options: &["Light areas", "Dark areas", "Opaque pixels"], default: 1 },
         when: None,
     },
