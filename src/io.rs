@@ -21,12 +21,20 @@ use crate::doc::{data_from_pixels, DocData, LayerData, Snapshot, StackData};
 use jpegxl_rs::{encode::EncoderSpeed, ThreadsRunner};
 use std::{
     fs,
+    fs::OpenOptions,
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 pub const MAX_DIM: u32 = 16384;
 const MAX_FILE_BYTES: u64 = 1 << 30;
+static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// Checked byte count for a tightly packed image buffer.
+fn expected_len(w: u32, h: u32, channels: usize) -> Option<usize> {
+    usize::try_from(w).ok()?.checked_mul(usize::try_from(h).ok()?)?.checked_mul(channels)
+}
 
 /// Encoder effort by image size. libjxl's default (effort 7) is excellent for a photo but takes
 /// minutes on a 268-megapixel canvas, and a lossless drawing is mostly flat colour that
@@ -41,7 +49,10 @@ fn speed_for(pixels: u64) -> EncoderSpeed {
 
 /// Encode losslessly: `rgb` is tightly packed RGB8, w*h*3 bytes.
 fn encode_jxl(rgb: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
-    if rgb.len() != w as usize * h as usize * 3 {
+    if w == 0 || h == 0 || w > MAX_DIM || h > MAX_DIM {
+        return Err(format!("image size {w}x{h} is not supported (maximum {MAX_DIM}x{MAX_DIM})"));
+    }
+    if expected_len(w, h, 3) != Some(rgb.len()) {
         return Err("internal error: pixel buffer has the wrong size".into());
     }
     // libjxl's own thread pool: one worker per core (without a runner it encodes on one thread).
@@ -209,26 +220,30 @@ fn find_box<'a>(bytes: &'a [u8], kind: &[u8; 4]) -> Option<&'a [u8]> {
         return None;
     }
     let mut pos = SIGNATURE.len();
-    while pos + 8 <= bytes.len() {
+    while bytes.len().saturating_sub(pos) >= 8 {
         let size = u32::from_be_bytes(bytes[pos..pos + 4].try_into().ok()?) as u64;
         let ty = &bytes[pos + 4..pos + 8];
         let (header, total) = match size {
             0 => (8u64, (bytes.len() - pos) as u64), // runs to the end of the file
             1 => {
-                if pos + 16 > bytes.len() {
+                if bytes.len().saturating_sub(pos) < 16 {
                     return None;
                 }
                 (16u64, u64::from_be_bytes(bytes[pos + 8..pos + 16].try_into().ok()?))
             }
             n => (8u64, n),
         };
-        if total < header || pos as u64 + total > bytes.len() as u64 {
+        // A corrupt 64-bit box length must never wrap the end offset and reach a slice panic.
+        let end = (pos as u64).checked_add(total)?;
+        if total < header || end > bytes.len() as u64 {
             return None;
         }
+        let start = pos.checked_add(usize::try_from(header).ok()?)?;
+        let end = usize::try_from(end).ok()?;
         if ty == kind {
-            return Some(&bytes[pos + header as usize..pos + total as usize]);
+            return Some(&bytes[start..end]);
         }
-        pos += total as usize;
+        pos = end;
     }
     None
 }
@@ -342,33 +357,94 @@ fn parse_layers(payload: &[u8]) -> Result<Parsed<'_>, String> {
     if count > MAX_LAYERS {
         return Err(format!("too many layers ({count})"));
     }
+    if (count == 0 && active != 0) || (count > 0 && active >= count) {
+        return Err("the selected layer index is outside the layer list".into());
+    }
     let mut layers = Vec::with_capacity(count);
     for _ in 0..count {
         let flags = r.u8()?;
+        if flags & !0b11 != 0 {
+            return Err("a layer contains unknown flag bits".into());
+        }
         let opacity = f32::from_le_bytes(r.u32()?.to_le_bytes());
+        if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
+            return Err("a layer has an invalid opacity".into());
+        }
         let name_len = r.u16()? as usize;
         let name = String::from_utf8_lossy(r.take(name_len)?).into_owned();
         let colours = r.blob()?;
         let alpha = r.blob()?;
+        if colours.is_empty() && !alpha.is_empty() {
+            return Err("an empty layer cannot contain an alpha image".into());
+        }
         layers.push(Record { name, visible: flags & 1 != 0, locked: flags & 2 != 0, opacity, colours, alpha });
+    }
+    if !r.b.is_empty() {
+        return Err("the layer data contains unexpected trailing bytes".into());
     }
     Ok((w, h, active, layers))
 }
 
-fn temp_path(target: &Path) -> PathBuf {
-    let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    target.with_file_name(format!(".{name}.ink-tmp"))
+/// Create a unique temporary file beside the target without ever truncating an existing path.
+/// Keeping it in the same directory allows the final rename to remain atomic.
+fn create_temp_file(target: &Path) -> Result<(PathBuf, fs::File), String> {
+    if target.file_name().is_none() {
+        return Err("the target path has no file name".into());
+    }
+
+    for _ in 0..128 {
+        let sequence = TEMP_FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let tmp = target.with_file_name(format!(".ink-tmp-{}-{sequence}", std::process::id()));
+        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => return Ok((tmp, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("cannot create a temporary file in that folder: {error}")),
+        }
+    }
+    Err("could not reserve a unique temporary file in that folder".into())
+}
+
+fn validate_snapshot(snap: &Snapshot) -> Result<(), String> {
+    let (w, h) = (snap.w, snap.h);
+    if w == 0 || h == 0 || w > MAX_DIM || h > MAX_DIM {
+        return Err(format!("image size {w}x{h} is not supported (maximum {MAX_DIM}x{MAX_DIM})"));
+    }
+    let rgba_len = expected_len(w, h, 4).ok_or_else(|| "the image dimensions overflow the supported buffer size".to_string())?;
+    if snap.composite.len() != rgba_len {
+        return Err("the composite pixel buffer has the wrong size".into());
+    }
+    if snap.layers.len() > MAX_LAYERS {
+        return Err(format!("too many layers ({})", snap.layers.len()));
+    }
+    if (snap.layers.is_empty() && snap.active != 0) || (!snap.layers.is_empty() && snap.active >= snap.layers.len()) {
+        return Err("the selected layer index is outside the layer list".into());
+    }
+    for (index, layer) in snap.layers.iter().enumerate() {
+        if !layer.opacity.is_finite() || !(0.0..=1.0).contains(&layer.opacity) {
+            return Err(format!("layer {} has an invalid opacity", index + 1));
+        }
+        if layer.rgba.as_ref().is_some_and(|pixels| pixels.len() != rgba_len) {
+            return Err(format!("layer {} has a pixel buffer with the wrong size", index + 1));
+        }
+    }
+    Ok(())
 }
 
 fn write_verified(target: &Path, bytes: &[u8]) -> Result<(), String> {
-    let tmp = temp_path(target);
+    let (tmp, mut file) = create_temp_file(target)?;
+    let write_result = file
+        .write_all(bytes)
+        .map_err(|e| format!("write failed: {e}"))
+        .and_then(|_| file.sync_all().map_err(|e| format!("could not flush the file to disk: {e}")));
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
+    }
+
+    // Read it back in 4 MiB pieces and compare as we go (reading it whole would need a second
+    // copy of a file that can be hundreds of MB).
     let result = (|| -> Result<(), String> {
-        let mut f = fs::File::create(&tmp).map_err(|e| format!("cannot create a file in that folder: {e}"))?;
-        f.write_all(bytes).map_err(|e| format!("write failed: {e}"))?;
-        f.sync_all().map_err(|e| format!("could not flush the file to disk: {e}"))?;
-        drop(f);
-        // Read it back in 4 MiB pieces and compare as we go (reading it whole would need a second
-        // copy of a file that can be hundreds of MB).
         let mismatch = || "the file on disk does not match what was written (disk or filesystem problem)".to_string();
         let mut back = fs::File::open(&tmp).map_err(|e| format!("could not read the file back: {e}"))?;
         let mut chunk = vec![0u8; 4 << 20];
@@ -404,6 +480,7 @@ fn write_verified(target: &Path, bytes: &[u8]) -> Result<(), String> {
 /// Encode the drawing and its layers as lossless JPEG XL, verify the result, and write it to
 /// `path` atomically.
 pub fn save_jxl(path: &Path, snap: &Snapshot) -> Result<(), String> {
+    validate_snapshot(snap)?;
     let (w, h) = (snap.w, snap.h);
     let flat = over_white(&snap.composite);
     let picture = encode_jxl(&flat, w, h)?;
@@ -470,11 +547,20 @@ pub struct Loaded {
 /// Read and decode a JPEG XL file into layers (runs on a worker thread). A file saved by ink
 /// brings its layers back; any other JPEG XL image becomes a single layer.
 pub fn load_jxl(path: &Path) -> Result<Loaded, String> {
-    let len = fs::metadata(path).map_err(|e| format!("cannot open the file: {e}"))?.len();
+    let file = fs::File::open(path).map_err(|e| format!("cannot open the file: {e}"))?;
+    let len = file.metadata().map_err(|e| format!("cannot inspect the file: {e}"))?.len();
     if len > MAX_FILE_BYTES {
         return Err("the file is too large".into());
     }
-    let bytes = fs::read(path).map_err(|e| format!("cannot read the file: {e}"))?;
+    let capacity = usize::try_from(len).map_err(|_| "the file is too large for this platform".to_string())?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(capacity).map_err(|_| "not enough memory to read this file".to_string())?;
+    file.take(MAX_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("cannot read the file: {e}"))?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err("the file is too large".into());
+    }
 
     let mut warning = None;
     if let Some(payload) = find_box(&bytes, LAYERS_BOX) {
@@ -586,6 +672,81 @@ mod tests {
         assert_eq!(find_box(b"\xFF\x0Anot a container", LAYERS_BOX), None);
         file.truncate(file.len() - 2); // a cut-off file must not be read past its end
         assert_eq!(find_box(&file, LAYERS_BOX), None);
+    }
+
+    #[test]
+    fn malformed_box_lengths_never_wrap_or_slice_past_the_file() {
+        let mut file = SIGNATURE.to_vec();
+        file.extend_from_slice(&1u32.to_be_bytes());
+        file.extend_from_slice(b"free");
+        file.extend_from_slice(&u64::MAX.to_be_bytes());
+        assert_eq!(find_box(&file, b"free"), None);
+
+        let mut cut_off_extended = SIGNATURE.to_vec();
+        cut_off_extended.extend_from_slice(&1u32.to_be_bytes());
+        cut_off_extended.extend_from_slice(b"free");
+        cut_off_extended.extend_from_slice(&[0, 0, 0]);
+        assert_eq!(find_box(&cut_off_extended, b"free"), None);
+    }
+
+    #[test]
+    fn snapshot_validation_rejects_inconsistent_buffers_before_encoding() {
+        let snap = Snapshot { w: 2, h: 2, composite: vec![0; 15], layers: Vec::new(), active: 0 };
+        assert!(validate_snapshot(&snap).unwrap_err().contains("composite pixel buffer"));
+        assert!(save_jxl(&std::env::temp_dir().join("ink-invalid-snapshot.jxl"), &snap).is_err());
+
+        let invalid_layer = Snapshot {
+            w: 1,
+            h: 1,
+            composite: vec![0; 4],
+            layers: vec![LayerExport { name: "Bad".into(), visible: true, locked: false, opacity: f32::NAN, rgba: None }],
+            active: 0,
+        };
+        assert!(validate_snapshot(&invalid_layer).unwrap_err().contains("invalid opacity"));
+    }
+
+    #[test]
+    fn temporary_save_files_are_unique_and_do_not_touch_the_target() {
+        let dir = std::env::temp_dir().join(format!("ink-temp-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("drawing.jxl");
+        fs::write(&target, b"previous drawing").unwrap();
+
+        let (first_path, first) = create_temp_file(&target).unwrap();
+        let (second_path, second) = create_temp_file(&target).unwrap();
+        drop(first);
+        drop(second);
+
+        assert_ne!(first_path, second_path);
+        assert_eq!(fs::read(&target).unwrap(), b"previous drawing");
+        assert!(first_path.exists() && second_path.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn empty_layers_cannot_contain_only_an_alpha_image() {
+        let snap = Snapshot {
+            w: 1,
+            h: 1,
+            composite: vec![0; 4],
+            layers: vec![LayerExport { name: "Empty".into(), visible: true, locked: false, opacity: 1.0, rgba: None }],
+            active: 0,
+        };
+        let payload = write_layers(&snap, &[Blobs { colours: Vec::new(), alpha: vec![1, 2, 3] }]);
+        assert!(parse_layers(&payload).err().expect("orphan alpha image").contains("empty layer"));
+    }
+
+    #[test]
+    fn the_layer_list_rejects_an_out_of_range_active_layer() {
+        let snap = Snapshot {
+            w: 1,
+            h: 1,
+            composite: vec![0; 4],
+            layers: vec![LayerExport { name: "Only layer".into(), visible: true, locked: false, opacity: 1.0, rgba: None }],
+            active: 1,
+        };
+        let payload = write_layers(&snap, &[Blobs { colours: Vec::new(), alpha: Vec::new() }]);
+        assert!(parse_layers(&payload).err().expect("invalid active index").contains("selected layer index"));
     }
 
     #[test]

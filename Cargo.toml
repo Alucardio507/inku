@@ -1,9 +1,9 @@
 [package]
 name = "ink"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 # Edition 2024 needs Rust 1.85 or newer; the flake uses whatever rustc nixos-unstable ships.
-rust-version = "1.85"
+rust-version = "1.92"
 description = "ink - barebones pressure-sensitive drawing canvas"
 
 [dependencies]
