@@ -20,7 +20,7 @@ use crate::canvas::InkCanvas;
 use crate::effects::{EffectKind, Kind, ParamDef, Params, Value};
 use crate::dock::DOCK_RESERVE;
 use gtk4 as gtk;
-use gtk::{cairo, gdk, gio, glib, prelude::*};
+use gtk::{gdk, gio, glib, prelude::*};
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
@@ -335,8 +335,8 @@ enum Input {
     Choice(gtk::DropDown),
     Toggle(gtk::Switch),
     Colour(gtk::ColorDialogButton),
-    /// The number of a direction wheel, in degrees (the wheel next to it draws and sets it).
-    Angle(gtk::SpinButton),
+    /// A direction in degrees (0..=360, 360 = 0): a slider that sticks to the four cardinal directions.
+    Angle(gtk::Scale),
 }
 
 impl Input {
@@ -345,7 +345,7 @@ impl Input {
             Input::Slider(s) => Value::Num(s.value()),
             Input::Choice(d) => Value::Index(d.selected() as usize),
             Input::Toggle(t) => Value::Flag(t.is_active()),
-            Input::Angle(s) => Value::Num(s.value()),
+            Input::Angle(s) => Value::Num(s.value().rem_euclid(360.0)),
             Input::Colour(b) => {
                 let c = b.rgba();
                 let byte = |v: f32| (v * 255.0).round().clamp(0.0, 255.0) as u8;
@@ -491,13 +491,33 @@ fn build_field(def: &'static ParamDef, start: Value, min_side: f64) -> Field {
             Field { def, row, input: Input::Toggle(sw) }
         }
         Kind::Angle { .. } => {
-            let spin = gtk::SpinButton::with_range(0.0, 359.0, 1.0);
-            spin.set_wrap(true);
-            spin.set_digits(0);
-            spin.set_width_chars(4);
+            // A slider like the number ones, 0..360, with a notch at each cardinal direction that
+            // it sticks to when it is let near one (0° is right, 90° is up).
+            let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 360.0, 1.0);
+            scale.set_draw_value(false);
+            scale.set_round_digits(0);
+            scale.set_hexpand(true);
+            scale.add_css_class("ink-brush-slider");
+            scale.set_tooltip_text(Some("Sticks to right, up, left and down (0° is right, 90° is up)"));
+            for mark in [0.0, 90.0, 180.0, 270.0, 360.0] {
+                scale.add_mark(mark, gtk::PositionType::Bottom, None);
+            }
+            if let Value::Num(v) = start {
+                scale.set_value(v.rem_euclid(360.0).round());
+            }
+            scale.connect_value_changed(|s| {
+                let v = s.value();
+                let near = (v / 90.0).round() * 90.0;
+                if v != near && (v - near).abs() <= ANGLE_SNAP {
+                    s.set_value(near);
+                }
+            });
+            // The number shares the slider's adjustment: type a value, or drag.
+            let spin = gtk::SpinButton::new(Some(&scale.adjustment()), 1.0, 0);
+            spin.set_width_chars(5);
             spin.set_valign(gtk::Align::Center);
             spin.connect_output(|s| {
-                s.set_text(&format!("{}°", s.value().round() as i32));
+                s.set_text(&format!("{}°", (s.value().round() as i32).rem_euclid(360)));
                 glib::Propagation::Stop
             });
             spin.connect_input(|s| {
@@ -509,9 +529,6 @@ fn build_field(def: &'static ParamDef, start: Value, min_side: f64) -> Field {
                     root.set_focus(None::<&gtk::Widget>);
                 }
             });
-            if let Value::Num(v) = start {
-                spin.set_value(v.rem_euclid(360.0).round());
-            }
             spin.update();
             let mut child = spin.first_child();
             while let Some(w) = child {
@@ -520,51 +537,17 @@ fn build_field(def: &'static ParamDef, start: Value, min_side: f64) -> Field {
                     w.set_visible(false);
                 }
             }
-            // The wheel: drag anywhere on it, the pointer turns to where you are (and snaps near
-            // the 45° marks); the number next to it is the same value, typed.
-            let dial = gtk::DrawingArea::new();
-            dial.set_content_width(DIAL as i32);
-            dial.set_content_height(DIAL as i32);
-            dial.set_valign(gtk::Align::Center);
-            dial.set_cursor_from_name(Some("pointer"));
-            dial.set_tooltip_text(Some("Drag to turn (0° is right, 90° is up)"));
-            let spin_w = spin.downgrade();
-            dial.set_draw_func(move |_, cr, w, h| {
-                let Some(spin) = spin_w.upgrade() else { return };
-                draw_dial(cr, w as f64, h as f64, spin.value());
-            });
-            let drag = gtk::GestureDrag::new();
-            let start_at = Rc::new(Cell::new((0.0f64, 0.0f64)));
-            {
-                let (spin_w, start_at) = (spin.downgrade(), start_at.clone());
-                drag.connect_drag_begin(move |_, x, y| {
-                    start_at.set((x, y));
-                    dial_drag(&spin_w, x, y);
-                });
-            }
-            {
-                let spin_w = spin.downgrade();
-                drag.connect_drag_update(move |_, ox, oy| {
-                    let (sx, sy) = start_at.get();
-                    dial_drag(&spin_w, sx + ox, sy + oy);
-                });
-            }
-            dial.add_controller(drag);
-            let dial_w = dial.downgrade();
-            spin.connect_value_changed(move |_| {
-                if let Some(d) = dial_w.upgrade() {
-                    d.queue_draw();
-                }
-            });
-            let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-            row.set_size_request(CELL_W, 32);
+            spin.set_halign(gtk::Align::End);
+            let head = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+            head.set_size_request(-1, 24);
+            head.append(&name_label(def.label));
+            head.append(&spin);
+            let row = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            row.set_size_request(CELL_W, -1);
             row.set_valign(gtk::Align::Start);
-            let name = name_label(def.label);
-            name.set_valign(gtk::Align::Center);
-            row.append(&name);
-            row.append(&spin);
-            row.append(&dial);
-            Field { def, row, input: Input::Angle(spin) }
+            row.append(&head);
+            row.append(&scale);
+            Field { def, row, input: Input::Angle(scale) }
         }
         Kind::Colour { .. } => {
             let dialog = gtk::ColorDialog::new();
@@ -578,51 +561,12 @@ fn build_field(def: &'static ParamDef, start: Value, min_side: f64) -> Field {
     }
 }
 
-/// The size of a direction wheel.
-const DIAL: f64 = 30.0;
-
-/// The wheel: a disc with ticks at the four directions and a pointer at `degrees`.
-fn draw_dial(cr: &cairo::Context, w: f64, h: f64, degrees: f64) {
-    let (cx, cy) = (w / 2.0, h / 2.0);
-    let r = w.min(h) / 2.0 - 2.0;
-    cr.arc(cx, cy, r, 0.0, std::f64::consts::TAU);
-    cr.set_source_rgba(1.0, 1.0, 1.0, 0.12);
-    let _ = cr.fill_preserve();
-    cr.set_source_rgba(1.0, 1.0, 1.0, 0.55);
-    cr.set_line_width(1.3);
-    let _ = cr.stroke();
-    cr.set_line_width(1.0);
-    for i in 0..4 {
-        let a = i as f64 * std::f64::consts::FRAC_PI_2;
-        cr.move_to(cx + (r - 3.0) * a.cos(), cy - (r - 3.0) * a.sin());
-        cr.line_to(cx + r * a.cos(), cy - r * a.sin());
-    }
-    let _ = cr.stroke();
-    let a = degrees.to_radians();
-    let (px, py) = (cx + (r - 4.0) * a.cos(), cy - (r - 4.0) * a.sin());
-    cr.set_source_rgb(0.54, 0.71, 0.97);
-    cr.set_line_width(2.4);
-    cr.set_line_cap(cairo::LineCap::Round);
-    cr.move_to(cx, cy);
-    cr.line_to(px, py);
-    let _ = cr.stroke();
-    cr.arc(px, py, 3.0, 0.0, std::f64::consts::TAU);
-    let _ = cr.fill();
-}
-
-/// Points the wheel's number at the pointer: the angle from the wheel's centre to (x, y), snapped
-/// to the 45° marks when close to one.
-fn dial_drag(spin: &glib::WeakRef<gtk::SpinButton>, x: f64, y: f64) {
-    let Some(spin) = spin.upgrade() else { return };
-    let a = (-(y - DIAL / 2.0)).atan2(x - DIAL / 2.0).to_degrees().rem_euclid(360.0);
-    let mark = (a / 45.0).round() * 45.0;
-    let v = if (a - mark).abs() < 4.0 { mark } else { a.round() };
-    spin.set_value(v.rem_euclid(360.0));
-}
+/// How close (degrees) an angle slider must be to a cardinal direction to stick to it.
+const ANGLE_SNAP: f64 = 5.0;
 
 /// The list of effects as compact chips under their headings, `per_line` to a row. `on_pick` is
-/// called with the chip clicked and its effect; `current` (if any) is lit. Used by the dock's
-/// effects page and by the bar's name button.
+/// called with the chip clicked and its effect; `current` (if any) is lit. Used by the bar's name
+/// button (to swap the effect for another).
 pub fn picker(
     current: Option<EffectKind>,
     per_line: u32,
@@ -1148,9 +1092,9 @@ fn open_inner(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64,
                 let c = on_change(&s);
                 button.connect_rgba_notify(move |_| c());
             }
-            Input::Angle(spin) => {
+            Input::Angle(scale) => {
                 let c = on_change(&s);
-                spin.connect_value_changed(move |_| c());
+                scale.connect_value_changed(move |_| c());
             }
         }
     }

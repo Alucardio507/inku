@@ -1186,56 +1186,18 @@ impl Inner {
             let menu = menu.clone();
             rename_entry.connect_activate(move |_| menu.popdown());
         }
-        // "Effects": a second page of the same popover (slides in, with a way back), a scrollable
-        // list of every effect. Each opens its own standard pop-up (see effects_ui).
-        let pages = gtk::Stack::new();
-        pages.set_transition_type(gtk::StackTransitionType::SlideLeftRight);
-        pages.set_transition_duration(120);
-        pages.set_hhomogeneous(false);
-        pages.set_vhomogeneous(false);
-        pages.set_interpolate_size(true);
-        let effects_open = gtk::Button::new();
+        // "Effects": straight to the effect bar (see effects_ui), on Blur; the bar's name button
+        // swaps it for any other effect. No second menu page to go through.
+        let effects_open = gtk::Button::with_label("Effects");
         effects_open.set_focusable(false);
+        effects_open.set_tooltip_text(Some("Blur, dithering, pixel sorting and more"));
         {
-            let label = gtk::Label::new(Some("Effects"));
-            label.set_xalign(0.0);
-            label.set_hexpand(true);
-            let arrow = gtk::Label::new(Some("›"));
-            let inner = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-            inner.append(&label);
-            inner.append(&arrow);
-            effects_open.set_child(Some(&inner));
-            let pages = pages.clone();
-            effects_open.connect_clicked(move |_| pages.set_visible_child_name("effects"));
-        }
-        let effects_back = gtk::Button::with_label("‹  Effects");
-        effects_back.set_focusable(false);
-        {
-            let pages = pages.clone();
-            effects_back.connect_clicked(move |_| pages.set_visible_child_name("main"));
-        }
-        let effects_list = {
             let (canvas, menu, row, layer_id) = (self.canvas.clone(), menu.clone(), row.clone(), info.id);
-            crate::effects_ui::picker(
-                None,
-                2,
-                std::rc::Rc::new(move |_b: &gtk::Button, kind| {
-                    menu.popdown();
-                    crate::effects_ui::open(&row, &canvas, layer_id, kind);
-                }),
-            )
-        };
-        let effects_scroll = gtk::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk::PolicyType::Never)
-            .propagate_natural_height(true)
-            .max_content_height(320)
-            .min_content_width(210)
-            .child(&effects_list)
-            .build();
-        let effects_page = gtk::Box::new(gtk::Orientation::Vertical, 6);
-        effects_page.add_css_class("ink-layer-menu");
-        effects_page.append(&effects_back);
-        effects_page.append(&effects_scroll);
+            effects_open.connect_clicked(move |_| {
+                menu.popdown();
+                crate::effects_ui::open(&row, &canvas, layer_id, crate::effects::EffectKind::Blur);
+            });
+        }
 
         menu_body.append(&duplicate);
         menu_body.append(&merge);
@@ -1243,14 +1205,7 @@ impl Inner {
         menu_body.append(&invert);
         menu_body.append(&effects_open);
         menu_body.append(&rename_entry);
-        pages.add_named(&menu_body, Some("main"));
-        pages.add_named(&effects_page, Some("effects"));
-        {
-            // Every time the menu opens it starts on its first page.
-            let pages = pages.clone();
-            menu.connect_closed(move |_| pages.set_visible_child_name("main"));
-        }
-        menu.set_child(Some(&pages));
+        menu.set_child(Some(&menu_body));
         let right = gtk::GestureClick::new();
         right.set_button(gdk::BUTTON_SECONDARY);
         right.set_propagation_phase(gtk::PropagationPhase::Capture);
