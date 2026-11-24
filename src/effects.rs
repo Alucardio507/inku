@@ -15,6 +15,8 @@
 
 use std::sync::Mutex;
 
+mod more;
+
 // ---- settings ------------------------------------------------------------------------------
 
 /// What a setting holds.
@@ -36,6 +38,9 @@ pub enum Kind {
     Choice { options: &'static [&'static str], default: usize },
     Toggle { default: bool },
     Colour { default: [u8; 3] },
+    /// A direction, in degrees: 0 is rightwards and it turns counter-clockwise (90 is up).
+    /// Shown as a wheel; the value is a number in 0..360.
+    Angle { default: f64 },
 }
 
 /// Show a setting only while the choice `key` is one of these entries.
@@ -61,6 +66,7 @@ impl ParamDef {
             Kind::Choice { default, .. } => Value::Index(default),
             Kind::Toggle { default } => Value::Flag(default),
             Kind::Colour { default } => Value::Colour(default),
+            Kind::Angle { default } => Value::Num(default),
         }
     }
 }
@@ -119,44 +125,164 @@ impl Params {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EffectKind {
     Blur,
+    Sharpen,
+    Pixelate,
+    Noise,
+    HueSat,
+    Brightness,
+    Invert,
+    Threshold,
+    Posterise,
+    GradientMap,
+    Palette,
     Dither,
+    LineArt,
+    NormalMap,
+    Emboss,
+    Glow,
+    Vignette,
+    Erosion,
     PixelSort,
     Gravity,
-    Erosion,
+    RgbShift,
+    Glitch,
+    Distort,
 }
 
+/// The menu's headings, in order.
+pub const GROUPS: [&str; 4] = ["Blur & detail", "Colour", "Stylise", "Distort & glitch"];
+
 impl EffectKind {
-    /// In the order the menu shows them.
-    pub const ALL: [EffectKind; 5] =
-        [EffectKind::Blur, EffectKind::Dither, EffectKind::PixelSort, EffectKind::Gravity, EffectKind::Erosion];
+    /// In the order the menu shows them (grouped as `GROUPS`).
+    pub const ALL: [EffectKind; 23] = [
+        EffectKind::Blur,
+        EffectKind::Sharpen,
+        EffectKind::Pixelate,
+        EffectKind::Noise,
+        EffectKind::HueSat,
+        EffectKind::Brightness,
+        EffectKind::Invert,
+        EffectKind::Threshold,
+        EffectKind::Posterise,
+        EffectKind::GradientMap,
+        EffectKind::Palette,
+        EffectKind::Dither,
+        EffectKind::LineArt,
+        EffectKind::NormalMap,
+        EffectKind::Emboss,
+        EffectKind::Glow,
+        EffectKind::Vignette,
+        EffectKind::Erosion,
+        EffectKind::PixelSort,
+        EffectKind::Gravity,
+        EffectKind::RgbShift,
+        EffectKind::Glitch,
+        EffectKind::Distort,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             EffectKind::Blur => "Blur",
+            EffectKind::Sharpen => "Sharpen",
+            EffectKind::Pixelate => "Pixelate",
+            EffectKind::Noise => "Noise",
+            EffectKind::HueSat => "Hue / saturation",
+            EffectKind::Brightness => "Brightness",
+            EffectKind::Invert => "Invert",
+            EffectKind::Threshold => "Threshold",
+            EffectKind::Posterise => "Posterise",
+            EffectKind::GradientMap => "Gradient map",
+            EffectKind::Palette => "Palettise",
             EffectKind::Dither => "Dithering",
-            EffectKind::PixelSort => "Pixel sorting",
-            EffectKind::Gravity => "Pixel gravity",
+            EffectKind::LineArt => "Line art",
+            EffectKind::NormalMap => "Normal map",
+            EffectKind::Emboss => "Emboss",
+            EffectKind::Glow => "Glow",
+            EffectKind::Vignette => "Vignette",
             EffectKind::Erosion => "Erosion",
+            EffectKind::PixelSort => "Pixel sort",
+            EffectKind::Gravity => "Gravity",
+            EffectKind::RgbShift => "RGB shift",
+            EffectKind::Glitch => "Glitch",
+            EffectKind::Distort => "Distort",
+        }
+    }
+
+    /// Which heading of the menu it sits under (an entry of `GROUPS`).
+    pub fn group(self) -> &'static str {
+        match self {
+            EffectKind::Blur | EffectKind::Sharpen | EffectKind::Pixelate | EffectKind::Noise => GROUPS[0],
+            EffectKind::HueSat
+            | EffectKind::Brightness
+            | EffectKind::Invert
+            | EffectKind::Threshold
+            | EffectKind::Posterise
+            | EffectKind::GradientMap
+            | EffectKind::Palette => GROUPS[1],
+            EffectKind::Dither
+            | EffectKind::LineArt
+            | EffectKind::NormalMap
+            | EffectKind::Emboss
+            | EffectKind::Glow
+            | EffectKind::Vignette
+            | EffectKind::Erosion => GROUPS[2],
+            _ => GROUPS[3],
         }
     }
 
     pub fn summary(self) -> &'static str {
         match self {
-            EffectKind::Blur => "Soften the layer: how far it reaches, and the kind of blur.",
+            EffectKind::Blur => "Soften the layer: gaussian, box, motion, bokeh, zoom or spin.",
+            EffectKind::Sharpen => "Bring out fine detail (unsharp mask).",
+            EffectKind::Pixelate => "Turn the layer into big square pixels.",
+            EffectKind::Noise => "Add film grain, in grey or colour.",
+            EffectKind::HueSat => "Shift the hues, and change saturation and lightness.",
+            EffectKind::Brightness => "Brightness, contrast and gamma.",
+            EffectKind::Invert => "Flip the colours, all of them or some channels.",
+            EffectKind::Threshold => "Everything light or dark: two colours only.",
+            EffectKind::Posterise => "Fewer shades per channel, in flat bands.",
+            EffectKind::GradientMap => "Recolour by brightness with a three-colour gradient.",
+            EffectKind::Palette => "Redraw the layer with a palette: an adaptive one, or a retro machine's.",
             EffectKind::Dither => "Reduce the layer to a few colours, with a dither pattern to hide the steps.",
-            EffectKind::PixelSort => "Sort runs of pixels along rows or columns, by brightness, hue and more.",
-            EffectKind::Gravity => "Let the layer's pixels fall in one direction and pile up.",
+            EffectKind::LineArt => "Extract the lines of the picture as ink on paper.",
+            EffectKind::NormalMap => "Make a normal map from the picture's brightness or a channel.",
+            EffectKind::Emboss => "Make the picture look carved, lit from any direction.",
+            EffectKind::Glow => "Let the bright parts bloom.",
+            EffectKind::Vignette => "Darken (or tint) the edges.",
             EffectKind::Erosion => "Eat away at the edges of shapes, or grow them, with an optional rough edge.",
+            EffectKind::PixelSort => "Sort runs of pixels along any direction, by brightness, hue and more.",
+            EffectKind::Gravity => "Let the layer's pixels fall in any direction and pile up.",
+            EffectKind::RgbShift => "Split the colour channels apart, in a direction or like a lens.",
+            EffectKind::Glitch => "Displaced slices with split colours.",
+            EffectKind::Distort => "Wave, ripple, twirl, bulge or pinch.",
         }
     }
 
     pub fn params(self) -> &'static [ParamDef] {
         match self {
             EffectKind::Blur => BLUR,
+            EffectKind::Sharpen => more::SHARPEN,
+            EffectKind::Pixelate => more::PIXELATE,
+            EffectKind::Noise => more::NOISE,
+            EffectKind::HueSat => more::HUESAT,
+            EffectKind::Brightness => more::BRIGHT,
+            EffectKind::Invert => more::INVERT,
+            EffectKind::Threshold => more::THRESHOLD,
+            EffectKind::Posterise => more::POSTER,
+            EffectKind::GradientMap => more::GRADIENT,
+            EffectKind::Palette => more::PALETTE,
             EffectKind::Dither => DITHER,
+            EffectKind::LineArt => more::LINEART,
+            EffectKind::NormalMap => more::NORMAL,
+            EffectKind::Emboss => more::EMBOSS,
+            EffectKind::Glow => more::GLOW,
+            EffectKind::Vignette => more::VIGNETTE,
+            EffectKind::Erosion => EROSION,
             EffectKind::PixelSort => SORT,
             EffectKind::Gravity => GRAVITY,
-            EffectKind::Erosion => EROSION,
+            EffectKind::RgbShift => more::RGBSHIFT,
+            EffectKind::Glitch => more::GLITCH,
+            EffectKind::Distort => more::DISTORT,
         }
     }
 
@@ -167,10 +293,28 @@ impl EffectKind {
         }
         match self {
             EffectKind::Blur => run_blur(p, w, h, px),
+            EffectKind::Sharpen => more::run_sharpen(p, w, h, px),
+            EffectKind::Pixelate => more::run_pixelate(p, w, h, px),
+            EffectKind::Noise => more::run_noise(p, w, h, px),
+            EffectKind::HueSat => more::run_huesat(p, w, h, px),
+            EffectKind::Brightness => more::run_bright(p, w, h, px),
+            EffectKind::Invert => more::run_invert(p, w, h, px),
+            EffectKind::Threshold => more::run_threshold(p, w, h, px),
+            EffectKind::Posterise => more::run_poster(p, w, h, px),
+            EffectKind::GradientMap => more::run_gradient(p, w, h, px),
+            EffectKind::Palette => more::run_palette(p, w, h, px),
             EffectKind::Dither => run_dither(p, w, h, px),
+            EffectKind::LineArt => more::run_lineart(p, w, h, px),
+            EffectKind::NormalMap => more::run_normal(p, w, h, px),
+            EffectKind::Emboss => more::run_emboss(p, w, h, px),
+            EffectKind::Glow => more::run_glow(p, w, h, px),
+            EffectKind::Vignette => more::run_vignette(p, w, h, px),
+            EffectKind::Erosion => run_erosion(p, w, h, px),
             EffectKind::PixelSort => run_sort(p, w, h, px),
             EffectKind::Gravity => run_gravity(p, w, h, px),
-            EffectKind::Erosion => run_erosion(p, w, h, px),
+            EffectKind::RgbShift => more::run_rgbshift(p, w, h, px),
+            EffectKind::Glitch => more::run_glitch(p, w, h, px),
+            EffectKind::Distort => more::run_distort(p, w, h, px),
         }
     }
 }
@@ -179,7 +323,10 @@ const BLUR: &[ParamDef] = &[
     ParamDef {
         key: "technique",
         label: "Technique",
-        kind: Kind::Choice { options: &["Gaussian", "Box", "Triangle", "Motion"], default: 0 },
+        kind: Kind::Choice {
+            options: &["Gaussian", "Box", "Triangle", "Motion", "Bokeh", "Zoom", "Spin"],
+            default: 0,
+        },
         when: None,
     },
     ParamDef {
@@ -197,8 +344,32 @@ const BLUR: &[ParamDef] = &[
     ParamDef {
         key: "angle",
         label: "Angle",
-        kind: Kind::Slider { min: 0.0, max: 180.0, step: 1.0, default: 0.0, unit: "°", canvas_max: None },
+        kind: Kind::Angle { default: 0.0 },
         when: only("technique", &[3]),
+    },
+    ParamDef {
+        key: "shape",
+        label: "Aperture",
+        kind: Kind::Choice { options: &["Disc", "Hexagon", "Pentagon"], default: 0 },
+        when: only("technique", &[4]),
+    },
+    ParamDef {
+        key: "boost",
+        label: "Highlights",
+        kind: Kind::Slider { min: 0.0, max: 100.0, step: 1.0, default: 40.0, unit: "%", canvas_max: None },
+        when: only("technique", &[4]),
+    },
+    ParamDef {
+        key: "cx",
+        label: "Centre X",
+        kind: Kind::Slider { min: 0.0, max: 100.0, step: 1.0, default: 50.0, unit: "%", canvas_max: None },
+        when: only("technique", &[5, 6]),
+    },
+    ParamDef {
+        key: "cy",
+        label: "Centre Y",
+        kind: Kind::Slider { min: 0.0, max: 100.0, step: 1.0, default: 50.0, unit: "%", canvas_max: None },
+        when: only("technique", &[5, 6]),
     },
 ];
 
@@ -252,7 +423,7 @@ const DITHER: &[ParamDef] = &[
     ParamDef {
         key: "angle",
         label: "Dot angle",
-        kind: Kind::Slider { min: 0.0, max: 90.0, step: 1.0, default: 45.0, unit: "°", canvas_max: None },
+        kind: Kind::Angle { default: 45.0 },
         when: only("method", &[9]),
     },
     ParamDef {
@@ -331,7 +502,7 @@ const SORT: &[ParamDef] = &[
     ParamDef {
         key: "direction",
         label: "Sort along",
-        kind: Kind::Choice { options: &["Rows", "Columns"], default: 0 },
+        kind: Kind::Angle { default: 0.0 },
         when: None,
     },
     ParamDef {
@@ -400,8 +571,8 @@ const SORT: &[ParamDef] = &[
 const GRAVITY: &[ParamDef] = &[
     ParamDef {
         key: "direction",
-        label: "Fall",
-        kind: Kind::Choice { options: &["Down", "Up", "Left", "Right"], default: 0 },
+        label: "Fall toward",
+        kind: Kind::Angle { default: 270.0 },
         when: None,
     },
     ParamDef {
@@ -745,6 +916,11 @@ fn motion_blur(src: &[u32], w: usize, h: usize, len: f64, angle_deg: f64) -> Vec
 fn run_blur(p: &Params, w: usize, h: usize, px: Vec<u32>) -> Vec<u32> {
     let radius = p.num("radius").max(0.0);
     let technique = p.index("technique");
+    match technique {
+        4 => return more::bokeh(&px, w, h, radius, p.index("shape"), p.num("boost")),
+        5 | 6 => return more::radial_blur(&px, w, h, radius, technique == 6, p.num("cx"), p.num("cy")),
+        _ => {}
+    }
     if technique == 3 {
         let angle = p.num("angle").rem_euclid(180.0);
         // Straight along a row or a column, the running sum is far faster than sampling.
@@ -1366,11 +1542,7 @@ fn run_sort(p: &Params, w: usize, h: usize, px: Vec<u32>) -> Vec<u32> {
         seed: p.num("seed") as u32,
         skip_clear: p.flag("skip_clear"),
     };
-    if p.index("direction") == 0 {
-        map_rows(&px, w, h, |y, i, o| sort_line(y, i, o, &cfg))
-    } else {
-        map_columns(&px, w, h, |x, i, o| sort_line(x, i, o, &cfg))
-    }
+    more::run_along(&px, w, h, p.num("direction"), |line, i, o| sort_line(line, i, o, &cfg))
 }
 
 // ---- pixel gravity -------------------------------------------------------------------------------
@@ -1438,12 +1610,8 @@ fn run_gravity(p: &Params, w: usize, h: usize, px: Vec<u32>) -> Vec<u32> {
         variation: p.num("variation") / 100.0,
         seed: p.num("seed") as u32,
     };
-    match p.index("direction") {
-        0 => map_columns(&px, w, h, |x, i, o| fall_line(x, i, o, false, &fall)),
-        1 => map_columns(&px, w, h, |x, i, o| fall_line(x, i, o, true, &fall)),
-        2 => map_rows(&px, w, h, |y, i, o| fall_line(y, i, o, true, &fall)),
-        _ => map_rows(&px, w, h, |y, i, o| fall_line(y, i, o, false, &fall)),
-    }
+    // The pixels fall toward the end of every line, the lines running the way the wheel points.
+    more::run_along(&px, w, h, p.num("direction"), |line, i, o| fall_line(line, i, o, false, &fall))
 }
 
 // ---- erosion -------------------------------------------------------------------------------------
@@ -1680,10 +1848,10 @@ mod tests {
         let mut px = vec![0u32; h];
         px[0] = opaque(1, 1, 1);
         px[2] = opaque(2, 2, 2);
-        let p = params(EffectKind::Gravity, &[("direction", Value::Index(0))]);
+        let p = params(EffectKind::Gravity, &[("direction", Value::Num(270.0))]);
         let out = EffectKind::Gravity.run(&p, w, h, px);
         assert_eq!(out, vec![0, 0, 0, 0, opaque(1, 1, 1), opaque(2, 2, 2)]);
-        let p = params(EffectKind::Gravity, &[("direction", Value::Index(1))]);
+        let p = params(EffectKind::Gravity, &[("direction", Value::Num(90.0))]);
         let mut px = vec![0u32; h];
         px[5] = opaque(9, 9, 9);
         assert_eq!(EffectKind::Gravity.run(&p, w, h, px)[0], opaque(9, 9, 9));
@@ -1719,5 +1887,36 @@ mod tests {
         grown.set("operation", Value::Index(1));
         let out = EffectKind::Erosion.run(&grown, w, h, px);
         assert_eq!(out.iter().filter(|&&v| v != 0).count(), 49);
+    }
+
+    #[test]
+    fn every_effect_runs_with_its_defaults() {
+        let (w, h) = (23, 17);
+        let px: Vec<u32> = (0..w * h)
+            .map(|i| if i % 7 == 0 { 0 } else { opaque((i * 5 % 256) as u8, (i * 11 % 256) as u8, (i * 3 % 256) as u8) })
+            .collect();
+        for kind in EffectKind::ALL {
+            let out = kind.run(&params(kind, &[]), w, h, px.clone());
+            assert_eq!(out.len(), w * h, "{}", kind.name());
+        }
+    }
+
+    #[test]
+    fn any_angle_moves_every_pixel_exactly_once() {
+        let (w, h) = (13, 9);
+        let px: Vec<u32> = (0..w * h).map(|i| opaque((i % 250) as u8 + 1, (i / 250) as u8, 0)).collect();
+        for angle in [0.0, 17.0, 45.0, 90.0, 123.0, 180.0, 270.0, 333.0] {
+            let same = more::run_along(&px, w, h, angle, |_, i, o| o.copy_from_slice(i));
+            assert_eq!(same, px, "angle {angle}");
+            let mut flipped = more::run_along(&px, w, h, angle, |_, i, o| {
+                for (d, s) in o.iter_mut().zip(i.iter().rev()) {
+                    *d = *s;
+                }
+            });
+            let mut sorted = px.clone();
+            sorted.sort();
+            flipped.sort();
+            assert_eq!(sorted, flipped, "angle {angle}");
+        }
     }
 }

@@ -1214,23 +1214,22 @@ impl Inner {
             let pages = pages.clone();
             effects_back.connect_clicked(move |_| pages.set_visible_child_name("main"));
         }
-        let effects_list = gtk::Box::new(gtk::Orientation::Vertical, 4);
-        for kind in crate::effects::EffectKind::ALL {
-            let button = gtk::Button::with_label(kind.name());
-            button.set_focusable(false);
-            button.set_tooltip_text(Some(kind.summary()));
+        let effects_list = {
             let (canvas, menu, row, layer_id) = (self.canvas.clone(), menu.clone(), row.clone(), info.id);
-            button.connect_clicked(move |_| {
-                menu.popdown();
-                crate::effects_ui::open(&row, &canvas, layer_id, kind);
-            });
-            effects_list.append(&button);
-        }
+            crate::effects_ui::picker(
+                None,
+                2,
+                std::rc::Rc::new(move |_b: &gtk::Button, kind| {
+                    menu.popdown();
+                    crate::effects_ui::open(&row, &canvas, layer_id, kind);
+                }),
+            )
+        };
         let effects_scroll = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
             .propagate_natural_height(true)
-            .max_content_height(240)
-            .min_content_width(190)
+            .max_content_height(320)
+            .min_content_width(210)
             .child(&effects_list)
             .build();
         let effects_page = gtk::Box::new(gtk::Orientation::Vertical, 6);

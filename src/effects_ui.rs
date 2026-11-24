@@ -20,7 +20,7 @@ use crate::canvas::InkCanvas;
 use crate::effects::{EffectKind, Kind, ParamDef, Params, Value};
 use crate::dock::DOCK_RESERVE;
 use gtk4 as gtk;
-use gtk::{gdk, gio, glib, prelude::*};
+use gtk::{cairo, gdk, gio, glib, prelude::*};
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
@@ -258,6 +258,36 @@ const CSS: &str = "
     background: #8ab4f8;
     border-color: #8ab4f8;
 }
+.ink-chips label.ink-chip-group {
+    font-size: 11px;
+    font-weight: 700;
+    color: alpha(#ececef, 0.55);
+    margin: 6px 2px 1px 2px;
+}
+.ink-chips button.ink-chip {
+    min-height: 26px;
+    padding: 0 6px;
+    border: none;
+    border-radius: 8px;
+    box-shadow: none;
+    background: alpha(white, 0.08);
+    color: #ececef;
+    transition: background 120ms ease;
+}
+.ink-chips button.ink-chip label {
+    font-size: 12.5px;
+    color: #ececef;
+}
+.ink-chips button.ink-chip:hover {
+    background: alpha(white, 0.17);
+}
+.ink-chips button.ink-chip.current {
+    background: alpha(#8ab4f8, 0.32);
+}
+.ink-chips button.ink-chip.current label {
+    font-weight: 700;
+    color: white;
+}
 .ink-fx switch slider {
     background: #f4f4f6;
     border: none;
@@ -305,6 +335,8 @@ enum Input {
     Choice(gtk::DropDown),
     Toggle(gtk::Switch),
     Colour(gtk::ColorDialogButton),
+    /// The number of a direction wheel, in degrees (the wheel next to it draws and sets it).
+    Angle(gtk::SpinButton),
 }
 
 impl Input {
@@ -313,6 +345,7 @@ impl Input {
             Input::Slider(s) => Value::Num(s.value()),
             Input::Choice(d) => Value::Index(d.selected() as usize),
             Input::Toggle(t) => Value::Flag(t.is_active()),
+            Input::Angle(s) => Value::Num(s.value()),
             Input::Colour(b) => {
                 let c = b.rgba();
                 let byte = |v: f32| (v * 255.0).round().clamp(0.0, 255.0) as u8;
@@ -326,6 +359,7 @@ impl Input {
             (Input::Slider(s), Value::Num(n)) => s.set_value(n),
             (Input::Choice(d), Value::Index(i)) => d.set_selected(i as u32),
             (Input::Toggle(t), Value::Flag(f)) => t.set_active(f),
+            (Input::Angle(s), Value::Num(n)) => s.set_value(n.rem_euclid(360.0).round()),
             (Input::Colour(b), Value::Colour(c)) => {
                 b.set_rgba(&gdk::RGBA::new(c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, 1.0))
             }
@@ -456,6 +490,82 @@ fn build_field(def: &'static ParamDef, start: Value, min_side: f64) -> Field {
             let row = one_line(&name_label(def.label), &sw);
             Field { def, row, input: Input::Toggle(sw) }
         }
+        Kind::Angle { .. } => {
+            let spin = gtk::SpinButton::with_range(0.0, 359.0, 1.0);
+            spin.set_wrap(true);
+            spin.set_digits(0);
+            spin.set_width_chars(4);
+            spin.set_valign(gtk::Align::Center);
+            spin.connect_output(|s| {
+                s.set_text(&format!("{}°", s.value().round() as i32));
+                glib::Propagation::Stop
+            });
+            spin.connect_input(|s| {
+                let t: String = s.text().chars().filter(|c| c.is_ascii_digit() || *c == '-').collect();
+                Some(t.parse::<f64>().map(|v| v.rem_euclid(360.0)).map_err(|_| ()))
+            });
+            spin.connect_activate(|s| {
+                if let Some(root) = s.root() {
+                    root.set_focus(None::<&gtk::Widget>);
+                }
+            });
+            if let Value::Num(v) = start {
+                spin.set_value(v.rem_euclid(360.0).round());
+            }
+            spin.update();
+            let mut child = spin.first_child();
+            while let Some(w) = child {
+                child = w.next_sibling();
+                if !w.is::<gtk::Text>() {
+                    w.set_visible(false);
+                }
+            }
+            // The wheel: drag anywhere on it, the pointer turns to where you are (and snaps near
+            // the 45° marks); the number next to it is the same value, typed.
+            let dial = gtk::DrawingArea::new();
+            dial.set_content_width(DIAL as i32);
+            dial.set_content_height(DIAL as i32);
+            dial.set_valign(gtk::Align::Center);
+            dial.set_cursor_from_name(Some("pointer"));
+            dial.set_tooltip_text(Some("Drag to turn (0° is right, 90° is up)"));
+            let spin_w = spin.downgrade();
+            dial.set_draw_func(move |_, cr, w, h| {
+                let Some(spin) = spin_w.upgrade() else { return };
+                draw_dial(cr, w as f64, h as f64, spin.value());
+            });
+            let drag = gtk::GestureDrag::new();
+            let start_at = Rc::new(Cell::new((0.0f64, 0.0f64)));
+            {
+                let (spin_w, start_at) = (spin.downgrade(), start_at.clone());
+                drag.connect_drag_begin(move |_, x, y| {
+                    start_at.set((x, y));
+                    dial_drag(&spin_w, x, y);
+                });
+            }
+            {
+                let spin_w = spin.downgrade();
+                drag.connect_drag_update(move |_, ox, oy| {
+                    let (sx, sy) = start_at.get();
+                    dial_drag(&spin_w, sx + ox, sy + oy);
+                });
+            }
+            dial.add_controller(drag);
+            let dial_w = dial.downgrade();
+            spin.connect_value_changed(move |_| {
+                if let Some(d) = dial_w.upgrade() {
+                    d.queue_draw();
+                }
+            });
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            row.set_size_request(CELL_W, 32);
+            row.set_valign(gtk::Align::Start);
+            let name = name_label(def.label);
+            name.set_valign(gtk::Align::Center);
+            row.append(&name);
+            row.append(&spin);
+            row.append(&dial);
+            Field { def, row, input: Input::Angle(spin) }
+        }
         Kind::Colour { .. } => {
             let dialog = gtk::ColorDialog::new();
             dialog.set_with_alpha(false);
@@ -466,6 +576,91 @@ fn build_field(def: &'static ParamDef, start: Value, min_side: f64) -> Field {
             field
         }
     }
+}
+
+/// The size of a direction wheel.
+const DIAL: f64 = 30.0;
+
+/// The wheel: a disc with ticks at the four directions and a pointer at `degrees`.
+fn draw_dial(cr: &cairo::Context, w: f64, h: f64, degrees: f64) {
+    let (cx, cy) = (w / 2.0, h / 2.0);
+    let r = w.min(h) / 2.0 - 2.0;
+    cr.arc(cx, cy, r, 0.0, std::f64::consts::TAU);
+    cr.set_source_rgba(1.0, 1.0, 1.0, 0.12);
+    let _ = cr.fill_preserve();
+    cr.set_source_rgba(1.0, 1.0, 1.0, 0.55);
+    cr.set_line_width(1.3);
+    let _ = cr.stroke();
+    cr.set_line_width(1.0);
+    for i in 0..4 {
+        let a = i as f64 * std::f64::consts::FRAC_PI_2;
+        cr.move_to(cx + (r - 3.0) * a.cos(), cy - (r - 3.0) * a.sin());
+        cr.line_to(cx + r * a.cos(), cy - r * a.sin());
+    }
+    let _ = cr.stroke();
+    let a = degrees.to_radians();
+    let (px, py) = (cx + (r - 4.0) * a.cos(), cy - (r - 4.0) * a.sin());
+    cr.set_source_rgb(0.54, 0.71, 0.97);
+    cr.set_line_width(2.4);
+    cr.set_line_cap(cairo::LineCap::Round);
+    cr.move_to(cx, cy);
+    cr.line_to(px, py);
+    let _ = cr.stroke();
+    cr.arc(px, py, 3.0, 0.0, std::f64::consts::TAU);
+    let _ = cr.fill();
+}
+
+/// Points the wheel's number at the pointer: the angle from the wheel's centre to (x, y), snapped
+/// to the 45° marks when close to one.
+fn dial_drag(spin: &glib::WeakRef<gtk::SpinButton>, x: f64, y: f64) {
+    let Some(spin) = spin.upgrade() else { return };
+    let a = (-(y - DIAL / 2.0)).atan2(x - DIAL / 2.0).to_degrees().rem_euclid(360.0);
+    let mark = (a / 45.0).round() * 45.0;
+    let v = if (a - mark).abs() < 4.0 { mark } else { a.round() };
+    spin.set_value(v.rem_euclid(360.0));
+}
+
+/// The list of effects as compact chips under their headings, `per_line` to a row. `on_pick` is
+/// called with the chip clicked and its effect; `current` (if any) is lit. Used by the dock's
+/// effects page and by the bar's name button.
+pub fn picker(
+    current: Option<EffectKind>,
+    per_line: u32,
+    on_pick: Rc<dyn Fn(&gtk::Button, EffectKind)>,
+) -> gtk::Box {
+    add_style();
+    let root = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    root.add_css_class("ink-chips");
+    for group in crate::effects::GROUPS {
+        let heading = gtk::Label::new(Some(group));
+        heading.set_xalign(0.0);
+        heading.add_css_class("ink-chip-group");
+        root.append(&heading);
+        let flow = gtk::FlowBox::new();
+        flow.set_selection_mode(gtk::SelectionMode::None);
+        flow.set_homogeneous(true);
+        flow.set_min_children_per_line(per_line);
+        flow.set_max_children_per_line(per_line);
+        flow.set_column_spacing(4);
+        flow.set_row_spacing(4);
+        for kind in EffectKind::ALL.into_iter().filter(|k| k.group() == group) {
+            let label = gtk::Label::new(Some(kind.name()));
+            label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            label.set_max_width_chars(14);
+            let chip = gtk::Button::new();
+            chip.set_child(Some(&label));
+            chip.add_css_class("ink-chip");
+            chip.set_tooltip_text(Some(&format!("{}: {}", kind.name(), kind.summary())));
+            if current == Some(kind) {
+                chip.add_css_class("current");
+            }
+            let on_pick = on_pick.clone();
+            chip.connect_clicked(move |b| on_pick(b, kind));
+            flow.append(&chip);
+        }
+        root.append(&flow);
+    }
+    root
 }
 
 /// The most settings that can show at once, over every way of picking the choices.
@@ -774,22 +969,20 @@ fn open_inner(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64,
     title.set_child(Some(&gtk::Label::new(Some(&format!("{}  ▾", kind.name())))));
     let menu = gtk::Popover::new();
     menu.set_has_arrow(false);
-    let menu_list = gtk::Box::new(gtk::Orientation::Vertical, 2);
-    let mut items: Vec<(EffectKind, gtk::Button)> = Vec::new();
-    for k in EffectKind::ALL {
-        let label = gtk::Label::new(Some(k.name()));
-        label.set_xalign(0.0);
-        label.set_hexpand(true);
-        let item = gtk::Button::new();
-        item.set_child(Some(&label));
-        item.add_css_class("ink-fx-item");
-        item.set_tooltip_text(Some(k.summary()));
-        if k == kind {
-            item.add_css_class("current");
-        }
-        menu_list.append(&item);
-        items.push((k, item));
-    }
+    // (The session does not exist yet: the list finds it through this once it does.)
+    let slot: Rc<RefCell<Weak<Session>>> = Rc::new(RefCell::new(Weak::new()));
+    let menu_list = picker(Some(kind), 3, {
+        let slot = slot.clone();
+        Rc::new(move |b: &gtk::Button, k: EffectKind| {
+            if let Some(p) = b.ancestor(gtk::Popover::static_type()).and_then(|w| w.downcast::<gtk::Popover>().ok()) {
+                p.popdown();
+            }
+            let session = slot.borrow().upgrade();
+            if let Some(s) = session {
+                glib::idle_add_local_once(move || swap(&s, k));
+            }
+        })
+    });
     menu.set_child(Some(&menu_list));
     title.set_popover(Some(&menu));
     let spinner = gtk::Spinner::new(); // (always there, so showing it moves nothing)
@@ -955,6 +1148,10 @@ fn open_inner(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64,
                 let c = on_change(&s);
                 button.connect_rgba_notify(move |_| c());
             }
+            Input::Angle(spin) => {
+                let c = on_change(&s);
+                spin.connect_value_changed(move |_| c());
+            }
         }
     }
     {
@@ -1046,19 +1243,7 @@ fn open_inner(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64,
             glib::ControlFlow::Continue
         });
     }
-    for (k, item) in items {
-        // Picking another effect in the name's list: close the list, then swap (one step later, as
-        // the list is part of what is being replaced).
-        let weak: Weak<Session> = Rc::downgrade(&s);
-        item.connect_clicked(move |b| {
-            if let Some(p) = b.ancestor(gtk::Popover::static_type()).and_then(|w| w.downcast::<gtk::Popover>().ok()) {
-                p.popdown();
-            }
-            if let Some(s) = weak.upgrade() {
-                glib::idle_add_local_once(move || swap(&s, k));
-            }
-        });
-    }
+    *slot.borrow_mut() = Rc::downgrade(&s);
     {
         // (Revealed once it is on screen, or there would be nothing to see slide.)
         let shell = shell.clone();
