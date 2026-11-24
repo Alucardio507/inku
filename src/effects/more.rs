@@ -753,7 +753,7 @@ pub fn run_pixelate(p: &Params, w: usize, h: usize, px: Vec<u32>) -> Vec<u32> {
     out
 }
 
-pub fn run_noise(p: &Params, w: usize, h: usize, px: Vec<u32>) -> Vec<u32> {
+pub fn run_noise(p: &Params, w: usize, _h: usize, px: Vec<u32>) -> Vec<u32> {
     let amount = (p.num("amount") / 100.0) as f32 * 255.0;
     let size = p.num("size").round().max(1.0) as usize;
     let mono = p.flag("mono");
