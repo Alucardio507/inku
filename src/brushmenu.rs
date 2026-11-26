@@ -18,8 +18,43 @@ use std::rc::Rc;
 
 /// Room at both ends of the track for the thumbs.
 const PAD: f64 = 11.0;
+/// Visible thumb radius and the slightly larger area that counts as grabbing a thumb.
+const THUMB_RADIUS: f64 = 8.0;
+const THUMB_HIT_RADIUS: f64 = 12.0;
 /// The thumbs never get closer than this (fraction of the whole range).
 const MIN_GAP: f64 = 0.01;
+
+/// The one track geometry used by drawing, hit testing and dragging. Keeping these calculations
+/// together prevents the pointer mapping from drifting away from the centres drawn on screen.
+fn track_geometry(width: f64) -> (f64, f64) {
+    // Keep a non-zero mapping even when the popover is squeezed narrower than the thumb padding.
+    let half = (width.max(1.0) - 1.0) * 0.5;
+    let start = PAD.min(half);
+    (start, (width - 2.0 * start).max(1.0))
+}
+
+fn value_at_x(x: f64, width: f64) -> f64 {
+    let (start, span) = track_geometry(width);
+    ((x - start) / span).clamp(0.0, 1.0)
+}
+
+fn x_at_value(value: f64, width: f64) -> f64 {
+    let (start, span) = track_geometry(width);
+    start + value.clamp(0.0, 1.0) * span
+}
+
+/// Pick the closest thumb. At an exact tie, use the side of the midpoint that was clicked.
+fn choose_thumb(value: f64, lo: f64, hi: f64) -> u8 {
+    let left = (value - lo).abs();
+    let right = (value - hi).abs();
+    if (left - right).abs() <= 1e-9 {
+        if value <= (lo + hi) * 0.5 { 1 } else { 2 }
+    } else if left < right {
+        1
+    } else {
+        2
+    }
+}
 
 /// `[ 20% ]  ----o=======o----  [ 80% ]`: two values between 0 and 1, the smaller on the left.
 struct Range {
@@ -69,29 +104,44 @@ impl Range {
         });
 
         // Which thumb is being dragged (0: none, 1: left, 2: right), and where the drag began.
-        let (grab, from) = (Rc::new(Cell::new(0u8)), Rc::new(Cell::new(0.0)));
+        // GTK reports drag updates as offsets from the original press. Keep the pointer-to-thumb
+        // offset when the press landed on a thumb; otherwise a click on the track centres the
+        // nearest thumb on the pointer and dragging continues from that point.
+        let (grab, from, grab_offset) = (Rc::new(Cell::new(0u8)), Rc::new(Cell::new(0.0)), Rc::new(Cell::new(0.0)));
         let drag = gtk::GestureDrag::new();
         drag.set_button(gdk::BUTTON_PRIMARY);
         {
-            let (weak, grab, from) = (Rc::downgrade(&me), grab.clone(), from.clone());
+            let (weak, grab, from, grab_offset) = (Rc::downgrade(&me), grab.clone(), from.clone(), grab_offset.clone());
             drag.connect_drag_begin(move |_, x, _| {
                 let Some(me) = weak.upgrade() else { return };
+                let width = me.area.width() as f64;
                 let v = me.value_at(x);
                 let (lo, hi) = (me.lo.get(), me.hi.get());
-                // The nearer thumb; when they sit together, the one on the side that was clicked.
-                let left = if (v - lo).abs() == (v - hi).abs() { v < lo } else { (v - lo).abs() < (v - hi).abs() };
-                grab.set(if left { 1 } else { 2 });
+                let which = choose_thumb(v, lo, hi);
+                let thumb_x = x_at_value(if which == 1 { lo } else { hi }, width);
+                grab.set(which);
                 from.set(x);
-                me.drag_to(grab.get(), v);
+                let offset = x - thumb_x;
+                if offset.abs() <= THUMB_HIT_RADIUS {
+                    grab_offset.set(offset);
+                } else {
+                    grab_offset.set(0.0);
+                    me.drag_to(which, v); // track press: click-to-set
+                }
             });
         }
         {
-            let weak = Rc::downgrade(&me);
+            let (weak, grab, from, grab_offset) = (Rc::downgrade(&me), grab.clone(), from.clone(), grab_offset.clone());
             drag.connect_drag_update(move |_, dx, _| {
                 if let Some(me) = weak.upgrade() {
-                    me.drag_to(grab.get(), me.value_at(from.get() + dx));
+                    let pointer_x = from.get() + dx - grab_offset.get();
+                    me.drag_to(grab.get(), value_at_x(pointer_x, me.area.width() as f64));
                 }
             });
+        }
+        {
+            let grab = grab.clone();
+            drag.connect_drag_end(move |_, _, _| grab.set(0));
         }
         me.area.add_controller(drag);
         me
@@ -113,8 +163,7 @@ impl Range {
 
     /// The value (0..1) under x pixels from the left of the track area.
     fn value_at(&self, x: f64) -> f64 {
-        let w = (self.area.width() as f64 - 2.0 * PAD).max(1.0);
-        ((x - PAD) / w).clamp(0.0, 1.0)
+        value_at_x(x, self.area.width() as f64)
     }
 
     /// Move thumb `which` to `v` (it stops at the other one) and tell whoever listens.
@@ -133,13 +182,14 @@ impl Range {
 
     fn draw(&self, cr: &cairo::Context, w: f64, h: f64, enabled: bool) {
         let dim = if enabled { 1.0 } else { 0.35 };
-        let (y, span) = (h * 0.5, w - 2.0 * PAD);
-        let (x_lo, x_hi) = (PAD + self.lo.get() * span, PAD + self.hi.get() * span);
+        let y = h * 0.5;
+        let (x_lo, x_hi) = (x_at_value(self.lo.get(), w), x_at_value(self.hi.get(), w));
+        let (track_start, track_span) = track_geometry(w);
         cr.set_line_cap(cairo::LineCap::Round);
         cr.set_line_width(6.0);
         cr.set_source_rgba(1.0, 1.0, 1.0, 0.16 * dim); // the track
-        cr.move_to(PAD, y);
-        cr.line_to(w - PAD, y);
+        cr.move_to(track_start, y);
+        cr.line_to(track_start + track_span, y);
         let _ = cr.stroke();
         cr.set_source_rgba(0.54, 0.71, 0.97, dim); // the chosen part
         cr.move_to(x_lo, y);
@@ -147,10 +197,10 @@ impl Range {
         let _ = cr.stroke();
         for x in [x_lo, x_hi] {
             cr.set_source_rgba(0.0, 0.0, 0.0, 0.35 * dim); // a little shadow
-            cr.arc(x, y + 1.0, 8.5, 0.0, std::f64::consts::TAU);
+            cr.arc(x, y + 1.0, THUMB_RADIUS + 0.5, 0.0, std::f64::consts::TAU);
             let _ = cr.fill();
             cr.set_source_rgba(0.96, 0.96, 0.97, dim);
-            cr.arc(x, y, 8.0, 0.0, std::f64::consts::TAU);
+            cr.arc(x, y, THUMB_RADIUS, 0.0, std::f64::consts::TAU);
             let _ = cr.fill();
         }
     }
@@ -541,5 +591,46 @@ impl BrushMenu {
         cr.set_line_width(1.0);
         cr.rectangle(ox - 0.5, oy - 0.5, size as f64 + 1.0, size as f64 + 1.0);
         let _ = cr.stroke();
+    }
+}
+
+
+#[cfg(test)]
+mod range_tests {
+    use super::*;
+
+    #[test]
+    fn range_mapping_uses_the_same_track_geometry_in_both_directions() {
+        for width in [1.0, 10.0, 24.0, 120.0, 240.0, 512.0] {
+            assert!((value_at_x(x_at_value(0.0, width), width)).abs() < 1e-12);
+            assert!((value_at_x(x_at_value(1.0, width), width) - 1.0).abs() < 1e-12);
+            for value in [0.0, 0.01, 0.125, 0.5, 0.875, 0.99, 1.0] {
+                let roundtrip = value_at_x(x_at_value(value, width), width);
+                assert!((roundtrip - value).abs() < 1e-12, "width={width}, value={value}, got={roundtrip}");
+            }
+        }
+    }
+
+    #[test]
+    fn dragging_a_thumb_preserves_the_original_pointer_offset() {
+        for width in [120.0, 240.0, 512.0] {
+            let thumb = x_at_value(0.37, width);
+            for pointer_offset in [-7.0, -2.0, 0.0, 3.0, 7.0] {
+                let pointer_at_press = thumb + pointer_offset;
+                let pointer_after = pointer_at_press + 18.0;
+                let thumb_after = pointer_after - pointer_offset;
+                let value = value_at_x(thumb_after, width);
+                assert!((value - value_at_x(thumb + 18.0, width)).abs() < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn close_handles_choose_the_nearest_side_consistently() {
+        assert_eq!(choose_thumb(0.200, 0.20, 0.21), 1);
+        assert_eq!(choose_thumb(0.210, 0.20, 0.21), 2);
+        assert_eq!(choose_thumb(0.205, 0.20, 0.21), 1); // exact tie resolves left
+        assert_eq!(choose_thumb(0.75, 0.20, 0.80), 2);
+        assert_eq!(choose_thumb(0.25, 0.20, 0.80), 1);
     }
 }

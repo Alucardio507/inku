@@ -64,6 +64,7 @@ mod effects_ui;
 mod io;
 mod names;
 mod perf;
+mod pixel_buffer;
 mod raster;
 mod select;
 mod stroke;

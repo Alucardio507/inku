@@ -225,7 +225,6 @@ const CSS: &str = "
     border-radius: 99px;
     min-width: 18px;
     min-height: 18px;
-    margin: 0;
     padding: 0;
     box-shadow: 0 1px 3px alpha(black, 0.35);
 }

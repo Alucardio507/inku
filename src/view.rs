@@ -278,6 +278,43 @@ mod tests {
     }
 
     #[test]
+    fn camera_linear_part_is_a_uniform_rotation_with_optional_mirrors() {
+        let angles = [0.0, 15.0, 30.0, 45.0, 60.0, 90.0, 135.0, 180.0, 270.0];
+        let zooms = [0.25, 0.5, 1.0, 2.0, 4.0, 8.0];
+        let dpis = [1.0, 1.25, 1.5, 2.0];
+        for angle in angles {
+            for zoom in zooms {
+                for dpi in dpis {
+                    for flip_x in [false, true] {
+                        for flip_y in [false, true] {
+                            let mut v = View::new(4096.0, 3072.0);
+                            v.zoom = zoom;
+                            v.dpi = dpi;
+                            v.flip_x = flip_x;
+                            v.flip_y = flip_y;
+                            v.set_angle(angle);
+                            let x = v.lin(1.0, 0.0);
+                            let y = v.lin(0.0, 1.0);
+                            let lx = (x.0 * x.0 + x.1 * x.1).sqrt();
+                            let ly = (y.0 * y.0 + y.1 * y.1).sqrt();
+                            let dot = x.0 * y.0 + x.1 * y.1;
+                            assert!((lx - zoom).abs() < 1e-9, "angle={angle} zoom={zoom} dpi={dpi} x={x:?}");
+                            assert!((ly - zoom).abs() < 1e-9, "angle={angle} zoom={zoom} dpi={dpi} y={y:?}");
+                            assert!(dot.abs() < 1e-9 * zoom * zoom, "angle={angle} zoom={zoom} dot={dot}");
+                            for (cx, cy) in [(0.0, 0.0), (0.5, 0.5), (123.25, 456.75), (4095.0, 3071.0)] {
+                                let (sx, sy) = v.to_screen(cx, cy);
+                                let (rx, ry) = v.to_canvas(sx, sy);
+                                assert!((rx - cx).abs() < 1e-8 && (ry - cy).abs() < 1e-8,
+                                    "angle={angle} zoom={zoom} flips=({flip_x},{flip_y}) point=({cx},{cy}) back=({rx},{ry})");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn quarter_turns_are_exact_and_tile_edges_stay_whole_pixels() {
         let whole = |x: f64, dpi: f64| (x * dpi - (x * dpi).round()).abs() < 1e-6;
         for angle in [0.0, 90.0, 180.0, 270.0] {

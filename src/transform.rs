@@ -88,6 +88,18 @@ impl Xf {
         (self.rotation_mdeg as f64 / 1000.0).to_radians()
     }
 
+    /// Exact sine/cosine at quarter turns. Avoid tiny floating-point residuals moving a
+    /// pixel-centre sample across an integer boundary during a lossless 90°/180°/270° turn.
+    pub(crate) fn rotation_sin_cos(&self) -> (f64, f64) {
+        match self.rotation_mdeg.rem_euclid(360_000) {
+            0 => (0.0, 1.0),
+            90_000 => (1.0, 0.0),
+            180_000 => (0.0, -1.0),
+            270_000 => (-1.0, 0.0),
+            _ => self.angle_rad().sin_cos(),
+        }
+    }
+
     pub fn angle_degrees(&self) -> f64 {
         self.rotation_mdeg as f64 / 1000.0
     }
@@ -98,14 +110,14 @@ impl Xf {
 
     fn rotate_point(&self, p: (f64, f64)) -> (f64, f64) {
         let (cx, cy) = self.center();
-        let (s, c) = self.angle_rad().sin_cos();
+        let (s, c) = self.rotation_sin_cos();
         let (x, y) = (p.0 - cx, p.1 - cy);
         (cx + c * x - s * y, cy + s * x + c * y)
     }
 
     /// Convert a canvas-space drag vector to the transform box's unrotated local axes.
     pub fn vector_to_local(&self, v: (f64, f64)) -> (f64, f64) {
-        let (s, c) = self.angle_rad().sin_cos();
+        let (s, c) = self.rotation_sin_cos();
         (c * v.0 + s * v.1, -s * v.0 + c * v.1)
     }
 
@@ -176,7 +188,7 @@ impl Xf {
     /// This convenience wrapper is exercised by the transform geometry tests.
     #[cfg(test)]
     pub fn source_pixel(&self, sw: i32, sh: i32, x: i32, y: i32) -> Option<(i32, i32)> {
-        let (s, c) = self.angle_rad().sin_cos();
+        let (s, c) = self.rotation_sin_cos();
         self.source_pixel_with_trig(sw, sh, x, y, s, c)
     }
 
@@ -503,6 +515,23 @@ mod tests {
         assert_eq!(x.source_pixel(2, 1, 11, 19), Some((0, 0)));
         assert_eq!(x.source_pixel(2, 1, 11, 20), Some((1, 0)));
         assert_eq!(x.source_pixel(2, 1, 10, 19), None);
+    }
+
+    #[test]
+    fn quarter_turn_rotation_uses_exact_cardinal_matrices() {
+        let cases = [
+            (0, (0.0, 1.0), (100.0, 100.0)),
+            (90_000, (1.0, 0.0), (175.0, 75.0)),
+            (180_000, (0.0, -1.0), (200.0, 150.0)),
+            (270_000, (-1.0, 0.0), (125.0, 175.0)),
+            (-90_000, (-1.0, 0.0), (125.0, 175.0)),
+        ];
+        for (angle, expected_trig, expected_corner) in cases {
+            let xf = Xf { rotation_mdeg: angle, ..BOX };
+            assert_eq!(xf.rotation_sin_cos(), expected_trig);
+            let corner = xf.corners()[0];
+            assert_eq!(corner, expected_corner, "angle={angle}");
+        }
     }
 
     #[test]

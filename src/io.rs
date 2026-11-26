@@ -18,6 +18,7 @@
 //! Any failure removes the temporary file and reports an error; the target is untouched.
 
 use crate::doc::{data_from_pixels, DocData, LayerData, Snapshot, StackData};
+use crate::pixel_buffer::{AlphaMode, ColorSpace, PixelBuffer, PixelLayout};
 use jpegxl_rs::{encode::EncoderSpeed, ThreadsRunner};
 use std::{
     fs,
@@ -75,7 +76,7 @@ struct Decoded {
     w: u32,
     h: u32,
     channels: usize,
-    px: Vec<u8>,
+    pixels: PixelBuffer,
 }
 
 /// Decode, whatever channel layout the file has. The pixels are NOT expanded to RGBA: for the
@@ -101,12 +102,23 @@ fn decode_jxl(bytes: &[u8]) -> Result<Decoded, String> {
     if !(1..=4).contains(&channels) {
         return Err(format!("unsupported channel count: {channels}"));
     }
-    Ok(Decoded { w, h, channels, px })
+    let layout = match channels {
+        1 => PixelLayout::Gray8,
+        2 => PixelLayout::GrayAlpha8,
+        3 => PixelLayout::Rgb8,
+        4 => PixelLayout::Rgba8,
+        _ => unreachable!("channel count was validated above"),
+    };
+    let alpha = if channels == 2 || channels == 4 { AlphaMode::Straight } else { AlphaMode::Opaque };
+    let stride = (w as usize).checked_mul(channels).ok_or("decoded pixel row size overflows address space")?;
+    let pixels = PixelBuffer::from_u8(w, h, stride, layout, alpha, ColorSpace::Unspecified, px)
+        .map_err(|e| format!("decoder returned an invalid pixel buffer: {e}"))?;
+    Ok(Decoded { w, h, channels, pixels })
 }
 
 /// Colour and alpha of pixel `i` of a decoded image.
 fn px_at(d: &Decoded, i: usize) -> ([u8; 3], u8) {
-    let p = &d.px[i * d.channels..(i + 1) * d.channels];
+    let p = &d.pixels.data()[i * d.channels..(i + 1) * d.channels];
     match d.channels {
         1 => ([p[0]; 3], 255),
         2 => ([p[0]; 3], p[1]),
@@ -118,11 +130,11 @@ fn px_at(d: &Decoded, i: usize) -> ([u8; 3], u8) {
 /// Is the decoded image exactly `rgb` (opaque RGB8)?
 fn same_picture(rgb: &[u8], d: &Decoded) -> bool {
     let n = rgb.len() / 3;
-    if rgb.len() % 3 != 0 || d.px.len() != n * d.channels {
+    if rgb.len() % 3 != 0 || d.pixels.data().len() != n * d.channels {
         return false;
     }
     if d.channels == 3 {
-        return rgb == d.px.as_slice(); // one memcmp
+        return rgb == d.pixels.data(); // one memcmp
     }
     (0..n).all(|i| {
         let (c, a) = px_at(d, i);
@@ -134,10 +146,10 @@ fn same_picture(rgb: &[u8], d: &Decoded) -> bool {
 /// The colour under a fully transparent pixel does not count: nothing can see it.
 fn same_layer(src: &[u8], colours: &Decoded, alpha: Option<&Decoded>) -> bool {
     let n = src.len() / 4;
-    if src.len() % 4 != 0 || colours.px.len() != n * colours.channels {
+    if src.len() % 4 != 0 || colours.pixels.data().len() != n * colours.channels {
         return false;
     }
-    if alpha.is_some_and(|a| a.px.len() != n * a.channels) {
+    if alpha.is_some_and(|a| a.pixels.data().len() != n * a.channels) {
         return false;
     }
     (0..n).all(|i| {
@@ -580,7 +592,7 @@ pub fn load_jxl(path: &Path) -> Result<Loaded, String> {
         visible: true,
         locked: false,
         opacity: 1.0,
-        pixels: data_from_pixels(w, h, d.channels, &d.px),
+        pixels: data_from_pixels(w, h, d.channels, d.pixels.data()),
     };
     Ok(Loaded { data: StackData { w, h, layers: vec![layer], active: 0 }, warning })
 }
@@ -599,7 +611,7 @@ fn read_layers(payload: &[u8]) -> Result<StackData, String> {
                 return Err(fail("it has a different size from the drawing".into()));
             }
             if rec.alpha.is_empty() {
-                data_from_pixels(wi, hi, c.channels, &c.px) // opaque: the colours are the layer
+                data_from_pixels(wi, hi, c.channels, c.pixels.data()) // opaque: the colours are the layer
             } else {
                 let a = decode_jxl(rec.alpha).map_err(fail)?;
                 if (a.w, a.h) != (w, h) {

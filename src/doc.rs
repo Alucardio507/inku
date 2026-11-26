@@ -1341,7 +1341,7 @@ impl Doc {
             let (xa, xb, ya, yb) = (bounds.x0.max(0), bounds.x1.min(self.w), bounds.y0.max(0), bounds.y1.min(self.h));
             if xa < xb && ya < yb {
                 let mut row = vec![0u32; (xb - xa) as usize];
-                let (sin, cos) = xf.angle_rad().sin_cos();
+                let (sin, cos) = xf.rotation_sin_cos();
                 for y in ya..yb {
                     row.fill(0);
                     let mut any = false;

@@ -142,31 +142,14 @@ popover.ink-brush > contents {
     border-radius: 99px;
     min-width: 18px;
     min-height: 18px;
-    margin: 0;
     box-shadow: 0 1px 3px alpha(black, 0.4);
 }
 .ink-brush-body scale marks label {
     font-size: 10px;
     opacity: 0.55;
 }
-/* GTK themes may apply negative margins to the Scale thumb. Match both GTK's possible
-   slider-node placements (directly under scale or under trough), with stronger selectors,
-   so the internal GtkGizmo never ends up with a negative requested size. */
-scale slider,
-scale trough slider,
-.ink-brush-body scale.ink-brush-slider slider,
-.ink-brush-body scale.ink-brush-slider trough slider,
-.ink-dock scale.ink-dock-slider slider,
-.ink-dock scale.ink-dock-slider trough slider {
-    min-width: 20px;
-    min-height: 20px;
-    margin: 0;
-    margin-top: 0;
-    margin-bottom: 0;
-    margin-left: 0;
-    margin-right: 0;
-    padding: 0;
-}
+/* Keep thumb sizing local to each control below. Do not globally override GtkRange thumb
+   margins: GTK uses its styled slider/trough geometry for pointer-to-value mapping. */
 window.csd {
     /* Let GTK's native CSD/theme own the corner shape. Only replace the default white
        surface behind the clipped canvas with the canvas backdrop. */
@@ -230,7 +213,6 @@ window.csd {
     border-radius: 99px;
     min-width: 20px;
     min-height: 20px;
-    margin: 0;
     box-shadow: 0 1px 3px alpha(black, 0.35);
 }
 .ink-dock scale:disabled {
@@ -675,6 +657,7 @@ impl Dock {
     pub fn reset_transient(&self) {
         let me = &self.inner;
         me.held.set(false);
+        me.sync(); // reconcile a slider if focus was lost before its release event arrived
         me.colors.close(); // (tells `wheel_open` through `connect_closed` when it was open)
         me.wheel_open.set(false);
         me.layers_open.set(me.layers_popover.is_visible()); // (a popover closed by the focus change may not have said so)
@@ -687,8 +670,8 @@ fn install_css() {
     let Some(display) = gdk::Display::default() else { return };
     let css = gtk::CssProvider::new();
     css.load_from_string(CSS);
-    // Be explicit above both theme and application-level providers: GTK themes frequently
-    // install negative margins on the internal Scale slider gizmo.
+    // Keep application thumb dimensions stable without overriding GtkRange's native margins,
+    // which participate in the same geometry GTK uses to map pointer positions to values.
     gtk::style_context_add_provider_for_display(&display, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
 }
 
@@ -969,8 +952,13 @@ impl Inner {
     fn sync(&self) {
         let p = self.canvas.tool_panel();
         self.syncing.set(true);
-        set_if_moved(&self.size, size_to_t(p.size, p.size_min, p.size_max));
-        set_if_moved(&self.opacity, (p.opacity * 100.0).round());
+        // External model notifications arrive during a native Scale drag too. Writing the model
+        // value back here steals the thumb from the pointer (and is especially visible on the
+        // logarithmic size control). Let the active pointer interaction finish first.
+        if !self.held.get() {
+            set_if_moved(&self.size, size_to_t(p.size, p.size_min, p.size_max));
+            set_if_moved(&self.opacity, (p.opacity * 100.0).round());
+        }
         self.syncing.set(false);
 
         self.size_label.set_text(&format!("{}", p.size.round() as i64));
@@ -1407,13 +1395,25 @@ impl Inner {
                 E::ButtonPress | E::TouchBegin => {
                     if me.pointer.get().is_some_and(|p| me.over_panel(p)) {
                         me.held.set(true);
+                        me.cancel_timer();
+                        // A drag starts at the dock's current position. Do not keep sliding the
+                        // panel underneath the pointer while GTK owns the pointer grab.
+                        me.set_target(me.anim.get());
                     } else if me.editing.get() {
                         me.canvas.grab_focus(); // a click elsewhere: the field loses the focus, which applies what was typed
                     }
                 }
                 E::ButtonRelease | E::TouchEnd | E::TouchCancel => {
                     if me.held.replace(false) {
-                        me.evaluate();
+                        // Let GtkRange finish its release handling before reconciling the model.
+                        // The model stayed authoritative while the pointer owned the slider.
+                        let weak = Rc::downgrade(&me);
+                        glib::idle_add_local_once(move || {
+                            if let Some(me) = weak.upgrade() {
+                                me.sync();
+                                me.evaluate();
+                            }
+                        });
                     }
                 }
                 // A pen lifted out of the tablet's range sends no more motion: it is gone.
@@ -1485,6 +1485,11 @@ impl Inner {
     }
 
     fn evaluate(self: &Rc<Self>) {
+        if self.held.get() {
+            self.cancel_timer();
+            self.set_target(self.anim.get());
+            return;
+        }
         let want = self.want();
         if want >= 1.0 {
             self.cancel_timer();
