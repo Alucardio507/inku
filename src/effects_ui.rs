@@ -17,6 +17,7 @@
 //! The settings of each effect are remembered until the app closes.
 
 use crate::canvas::InkCanvas;
+use crate::compute::CancellationToken;
 use crate::effects::{EffectKind, Kind, ParamDef, Params, Value};
 use crate::dock::DOCK_RESERVE;
 use gtk4 as gtk;
@@ -712,6 +713,10 @@ struct Session {
     /// The settings (their `revision`) the picture on the canvas shows; `u64::MAX` = none (the original).
     shown: Cell<u64>,
     running: Cell<bool>,
+    /// The active preview/final kernel; parameter changes and teardown cooperatively cancel it.
+    cancel_token: RefCell<Option<CancellationToken>>,
+    pending_finish: Cell<bool>,
+    pending_keep: Cell<bool>,
     finishing: Cell<bool>,
     preview: gtk::ToggleButton,
     spinner: gtk::Spinner,
@@ -739,6 +744,9 @@ impl Session {
 
     /// The bar goes away and the rest of the window wakes up.
     fn teardown(&self, slide: bool) {
+        if let Some(token) = self.cancel_token.borrow_mut().take() {
+            token.cancel();
+        }
         // The bar slides away (and is taken out once it has), while everything else wakes at once.
         if slide {
             self.shell.set_sensitive(false);
@@ -765,6 +773,9 @@ impl Session {
 /// changes pile up and the next run takes the latest, so dragging a slider never queues work.)
 fn changed(s: &Rc<Session>) {
     s.revision.set(s.revision.get() + 1);
+    if let Some(token) = s.cancel_token.borrow().as_ref() {
+        token.cancel();
+    }
     run_preview(s);
 }
 
@@ -791,27 +802,59 @@ fn run_preview(s: &Rc<Session>) {
     s.spinner.start();
     let params = s.params();
     let (source, kind, w, h) = (s.source.clone(), s.kind, s.w, s.h);
+    let token = CancellationToken::new();
+    *s.cancel_token.borrow_mut() = Some(token.clone());
     let s = s.clone();
     glib::spawn_future_local(async move {
-        let result = gio::spawn_blocking(move || kind.run(&params, w, h, (*source).clone())).await;
+        let worker_token = token.clone();
+        let result = gio::spawn_blocking(move || {
+            kind.run_cancellable(&params, w, h, (*source).clone(), &worker_token)
+        }).await;
         s.running.set(false);
+        s.cancel_token.borrow_mut().take();
         s.spinner.stop();
+
+        // A click on Apply/Cancel during a preview waits for the current chunk to stop before
+        // starting a final-quality run or closing the session. This avoids duplicate full-image jobs.
+        if s.pending_finish.replace(false) {
+            let keep = s.pending_keep.get();
+            end(&s, keep);
+            return;
+        }
         match result {
-            Ok(out) => {
-                // (A result for settings that have changed since is thrown away.)
+            Ok(Ok(out)) => {
+                // A result for settings that have changed since is thrown away.
                 if !s.finishing.get() && s.preview.is_active() && s.revision.get() == g {
                     s.canvas.effect_show(s.layer_id, &out);
                     s.shown.set(g);
                 }
-                run_preview(&s); // settings changed while it was working: go again
             }
-            Err(_) => s.canvas.notice("The effect failed; nothing was changed"),
+            Ok(Err(message)) if message != "cancelled" => {
+                if !s.finishing.get() { s.canvas.notice("The effect failed; nothing was changed"); }
+            }
+            Err(_) => {
+                if !s.finishing.get() { s.canvas.notice("The effect worker failed; nothing was changed"); }
+            }
+            _ => {}
         }
+        run_preview(&s); // settings changed while it was working: go again
     });
 }
 
 /// The tick (`keep`) or the cross.
 fn end(s: &Rc<Session>, keep: bool) {
+    if s.finishing.get() {
+        return;
+    }
+    if s.running.get() {
+        s.pending_keep.set(keep);
+        s.pending_finish.set(true);
+        s.bar.set_sensitive(false);
+        if let Some(token) = s.cancel_token.borrow().as_ref() {
+            token.cancel();
+        }
+        return;
+    }
     if s.finishing.replace(true) {
         return;
     }
@@ -832,15 +875,22 @@ fn end(s: &Rc<Session>, keep: bool) {
     s.spinner.start();
     let params = s.params();
     let (source, kind, w, h) = (s.source.clone(), s.kind, s.w, s.h);
+    let token = CancellationToken::new();
+    *s.cancel_token.borrow_mut() = Some(token.clone());
     let s = s.clone();
     glib::spawn_future_local(async move {
-        let result = gio::spawn_blocking(move || kind.run(&params, w, h, (*source).clone())).await;
+        let worker_token = token.clone();
+        let result = gio::spawn_blocking(move || {
+            kind.run_cancellable(&params, w, h, (*source).clone(), &worker_token)
+        }).await;
+        s.cancel_token.borrow_mut().take();
         let keep = match result {
-            Ok(out) => {
+            Ok(Ok(out)) => {
                 s.canvas.effect_show(s.layer_id, &out);
                 true
             }
-            Err(_) => {
+            Ok(Err(message)) if message == "cancelled" => false,
+            _ => {
                 s.canvas.notice("The effect failed; nothing was changed");
                 false
             }
@@ -856,6 +906,7 @@ fn swap(s: &Rc<Session>, kind: EffectKind) {
     if kind == s.kind || s.finishing.replace(true) {
         return;
     }
+    if let Some(token) = s.cancel_token.borrow().as_ref() { token.cancel(); }
     s.canvas.effect_finish(s.layer_id, false);
     s.teardown(false);
     open_inner(&s.window, &s.canvas, s.layer_id, kind, false);
@@ -1052,6 +1103,9 @@ fn open_inner(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64,
         revision: Cell::new(0),
         shown: Cell::new(u64::MAX),
         running: Cell::new(false),
+        cancel_token: RefCell::new(None),
+        pending_finish: Cell::new(false),
+        pending_keep: Cell::new(false),
         finishing: Cell::new(false),
         preview: preview.clone(),
         spinner,
@@ -1105,6 +1159,7 @@ fn open_inner(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64,
             if sw.is_active() {
                 run_preview(&s);
             } else if !s.finishing.get() {
+                if let Some(token) = s.cancel_token.borrow().as_ref() { token.cancel(); }
                 s.shown.set(u64::MAX); // the original is back on the canvas
                 s.canvas.effect_restore(s.layer_id);
             }

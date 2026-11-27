@@ -13,7 +13,7 @@
 //! All the heavy loops run on every core (rows, or bands of columns, are handed out one by one),
 //! except error-diffusion dithering, which is sequential by nature.
 
-use std::sync::Mutex;
+use crate::compute::par_chunks;
 
 mod more;
 
@@ -121,6 +121,21 @@ impl Params {
 }
 
 // ---- the list of effects ---------------------------------------------------------------------
+
+/// Conservative execution scope for an effect. This describes the mathematical dependency of
+/// a kernel, not merely how its current implementation happens to parallelise it.
+#[allow(dead_code)] // Consumed by the next-stage application job coordinator; retained as effect metadata.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EffectExecutionClass {
+    /// Each output pixel depends only on the matching source pixel.
+    Pointwise,
+    /// Output pixels depend on a bounded neighbourhood or sampling footprint.
+    Neighbourhood,
+    /// The algorithm needs document-wide information (for example an adaptive palette).
+    Global,
+    /// Output depends on an ordered scan or mutable simulation state.
+    Sequential,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EffectKind {
@@ -283,6 +298,40 @@ impl EffectKind {
             EffectKind::RgbShift => more::RGBSHIFT,
             EffectKind::Glitch => more::GLITCH,
             EffectKind::Distort => more::DISTORT,
+        }
+    }
+
+    /// Classifies the effect for tile scheduling and resource planning. Mixed-technique effects
+    /// use the most conservative class until a specific parameter combination is described.
+    #[allow(dead_code)] // See EffectExecutionClass: the UI coordinator is not wired to scheduling yet.
+    pub fn execution_class(self) -> EffectExecutionClass {
+        use EffectExecutionClass as C;
+        match self {
+            Self::Noise | Self::HueSat | Self::Brightness | Self::Invert | Self::Threshold
+            | Self::Posterise | Self::GradientMap | Self::Vignette => C::Pointwise,
+            Self::Palette | Self::Blur => C::Global,
+            Self::Sharpen | Self::Pixelate | Self::LineArt | Self::NormalMap | Self::Emboss
+            | Self::Glow | Self::Erosion | Self::RgbShift | Self::Glitch | Self::Distort => C::Neighbourhood,
+            Self::Dither | Self::PixelSort | Self::Gravity => C::Sequential,
+        }
+    }
+
+    /// Runs an effect with cooperative cancellation between independent compute chunks. A
+    /// cancelled output is never returned to the caller, even if cancellation arrives after the
+    /// last chunk was scheduled.
+    pub(crate) fn run_cancellable(
+        self,
+        p: &Params,
+        w: usize,
+        h: usize,
+        px: Vec<u32>,
+        token: &crate::compute::CancellationToken,
+    ) -> Result<Vec<u32>, String> {
+        let output = crate::compute::with_cancellation(token, || self.run(p, w, h, px));
+        if token.is_cancelled() {
+            Err("cancelled".into())
+        } else {
+            Ok(output)
         }
     }
 
@@ -667,44 +716,10 @@ const EROSION: &[ParamDef] = &[
     },
 ];
 
-// ---- threads -----------------------------------------------------------------------------------
-
-fn workers() -> usize {
-    std::thread::available_parallelism().map_or(1, |n| n.get()).min(32)
-}
-
-/// Calls `f(i, chunk)` for every `chunk_len`-long chunk of `data` (the last may be shorter), on
-/// all cores: each core takes the next chunk when it is free, so a few slow chunks don't hold
-/// the rest up.
-fn par_chunks<T: Send>(data: &mut [T], chunk_len: usize, f: impl Fn(usize, &mut [T]) + Sync) {
-    if data.is_empty() || chunk_len == 0 {
-        return;
-    }
-    let items: Vec<(usize, &mut [T])> = data.chunks_mut(chunk_len).enumerate().collect();
-    let n = workers().min(items.len());
-    if n <= 1 {
-        for (i, c) in items {
-            f(i, c);
-        }
-        return;
-    }
-    let queue = Mutex::new(items.into_iter());
-    let (queue, f) = (&queue, &f);
-    std::thread::scope(|s| {
-        for _ in 0..n {
-            s.spawn(move || loop {
-                let next = queue.lock().unwrap().next();
-                match next {
-                    Some((i, c)) => f(i, c),
-                    None => break,
-                }
-            });
-        }
-    });
-}
+// ---- shared CPU execution ----------------------------------------------------------------------
 
 /// A new image, row by row: `f(y, source row, output row)`.
-fn map_rows(src: &[u32], w: usize, h: usize, f: impl Fn(usize, &[u32], &mut [u32]) + Sync) -> Vec<u32> {
+fn map_rows(src: &[u32], w: usize, h: usize, f: impl Fn(usize, &[u32], &mut [u32]) + Send + Sync) -> Vec<u32> {
     let mut out = vec![0u32; w * h];
     par_chunks(&mut out, w, |y, row| f(y, &src[y * w..(y + 1) * w], row));
     out
@@ -714,7 +729,7 @@ fn map_rows(src: &[u32], w: usize, h: usize, f: impl Fn(usize, &[u32], &mut [u32
 const BAND: usize = 32;
 
 /// A new image, column by column: `f(x, source column, output column)`, each column `h` long.
-fn map_columns(src: &[u32], w: usize, h: usize, f: impl Fn(usize, &[u32], &mut [u32]) + Sync) -> Vec<u32> {
+fn map_columns(src: &[u32], w: usize, h: usize, f: impl Fn(usize, &[u32], &mut [u32]) + Send + Sync) -> Vec<u32> {
     let bands = (w + BAND - 1) / BAND;
     let mut work: Vec<Vec<u32>> = (0..bands).map(|b| vec![0u32; BAND.min(w - b * BAND) * h]).collect();
     par_chunks(&mut work, 1, |b, slot| {
@@ -1918,5 +1933,34 @@ mod tests {
             flipped.sort();
             assert_eq!(sorted, flipped, "angle {angle}");
         }
+    }
+}
+
+
+#[cfg(test)]
+mod execution_description_tests {
+    use super::*;
+
+    #[test]
+    fn execution_classes_are_conservative_and_cover_every_effect() {
+        assert_eq!(EffectKind::Invert.execution_class(), EffectExecutionClass::Pointwise);
+        assert_eq!(EffectKind::Blur.execution_class(), EffectExecutionClass::Global);
+        assert_eq!(EffectKind::Palette.execution_class(), EffectExecutionClass::Global);
+        assert_eq!(EffectKind::Dither.execution_class(), EffectExecutionClass::Sequential);
+        assert_eq!(EffectKind::Gravity.execution_class(), EffectExecutionClass::Sequential);
+        assert_eq!(EffectKind::ALL.len(), 23);
+        for kind in EffectKind::ALL {
+            let _ = kind.execution_class();
+        }
+    }
+
+    #[test]
+    fn cancelled_effect_does_not_return_a_partial_output() {
+        let token = crate::compute::CancellationToken::new();
+        token.cancel();
+        let source = vec![0x0101_0101; 16 * 16];
+        let result = EffectKind::Invert.run_cancellable(&Params::default(), 16, 16, source, &token);
+        assert!(result.is_err());
+        assert_eq!(result.unwrap_err(), "cancelled");
     }
 }

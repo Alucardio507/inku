@@ -57,15 +57,19 @@ mod brushmenu;
 mod calc;
 mod canvas;
 mod color;
+mod color_math;
+mod compute;
 mod dock;
 mod doc;
 mod effects;
 mod effects_ui;
+mod geometry;
 mod io;
 mod names;
 mod perf;
 mod pixel_buffer;
 mod raster;
+mod render;
 mod select;
 mod stroke;
 mod tool;
@@ -244,14 +248,16 @@ async fn save_inner(app: &Rc<App>) -> Result<(), String> {
         }
     }
 
-    // Snapshot after the dialog closes, so the file matches what is on screen now.
-    let canvas::Export { image, state_id } = app.canvas.export();
+    // Capture only shared tile references on the GTK thread. Full-resolution compositing,
+    // layer extraction, encoding and verification all happen in the worker.
+    let canvas::Export { image, state_id, document_id } = app.canvas.export();
     let target = path.clone();
-    gio::spawn_blocking(move || io::save_jxl(&target, &image))
+    let save_ticket = io::begin_save(&target);
+    gio::spawn_blocking(move || io::save_jxl_shared_with_ticket(save_ticket, image))
         .await
         .map_err(|_| "The save worker crashed; nothing was written.".to_string())??;
 
-    app.canvas.mark_saved(state_id);
+    app.canvas.mark_saved(document_id, state_id);
     app.remember_dir(&file);
     app.update_title();
     Ok(())

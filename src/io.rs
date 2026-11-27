@@ -1,4 +1,5 @@
 //! JPEG XL (lossless) save / open, with layers, built to never leave a bad file behind.
+//! Drawing-file I/O is invoked only by explicit user Open and Save commands.
 //!
 //! The file
 //!   A standard JPEG XL container. Its picture (the `jxlc` box) is the drawing as it looks over
@@ -17,20 +18,90 @@
 //!   5. atomically rename it over the target (the old file stays intact until this instant)
 //! Any failure removes the temporary file and reports an error; the target is untouched.
 
-use crate::doc::{data_from_pixels, DocData, LayerData, Snapshot, StackData};
+use crate::doc::{data_from_pixels, DocData, LayerData, Snapshot, SnapshotSource, StackData};
 use crate::pixel_buffer::{AlphaMode, ColorSpace, PixelBuffer, PixelLayout};
 use jpegxl_rs::{encode::EncoderSpeed, ThreadsRunner};
 use std::{
     fs,
     fs::OpenOptions,
     io::{Read, Write},
+    collections::HashMap,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex, OnceLock,
+    },
 };
 
 pub const MAX_DIM: u32 = 16384;
 const MAX_FILE_BYTES: u64 = 1 << 30;
 static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+static SAVE_REQUEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+static SAVE_TARGETS: OnceLock<Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
+
+fn save_targets() -> &'static Mutex<HashMap<PathBuf, u64>> {
+    SAVE_TARGETS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// A save request is registered on the caller's thread, before work is queued. This preserves
+/// user request order even when worker scheduling starts jobs in a different order.
+pub struct SaveTicket {
+    path: PathBuf,
+    generation: u64,
+}
+
+impl Drop for SaveTicket {
+    fn drop(&mut self) {
+        let mut active = save_targets().lock().unwrap_or_else(|e| e.into_inner());
+        if active.get(&self.path) == Some(&self.generation) {
+            active.remove(&self.path);
+        }
+    }
+}
+
+pub fn begin_save(path: &Path) -> SaveTicket {
+    let mut active = save_targets().lock().unwrap_or_else(|e| e.into_inner());
+    let generation = SAVE_REQUEST_SEQUENCE.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    active.insert(path.to_path_buf(), generation);
+    SaveTicket { path: path.to_path_buf(), generation }
+}
+
+fn save_is_current(ticket: &SaveTicket) -> bool {
+    save_targets().lock().unwrap_or_else(|e| e.into_inner())
+        .get(&ticket.path) == Some(&ticket.generation)
+}
+
+fn abandon_save(ticket: &SaveTicket) {
+    let mut active = save_targets().lock().unwrap_or_else(|e| e.into_inner());
+    if active.get(&ticket.path) == Some(&ticket.generation) {
+        active.remove(&ticket.path);
+    }
+}
+
+/// Encode, write and verify the temporary file without holding the registry lock. Only the final
+/// atomic rename is serialized with new registrations, so a save cannot block the GTK thread
+/// while a large file is being copied back for verification.
+fn commit_latest_save(ticket: &SaveTicket, bytes: &[u8]) -> Result<(), String> {
+    if !save_is_current(ticket) {
+        return Err("a newer save for this file superseded this one; the older result was discarded".into());
+    }
+    let tmp = write_verified_temp(&ticket.path, bytes)?;
+    let mut active = save_targets().lock().unwrap_or_else(|e| e.into_inner());
+    if active.get(&ticket.path) != Some(&ticket.generation) {
+        let _ = fs::remove_file(&tmp);
+        return Err("a newer save for this file superseded this one; the older result was discarded".into());
+    }
+    let result = replace_with_temp(&ticket.path, &tmp);
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    active.remove(&ticket.path);
+    drop(active);
+    if result.is_ok() {
+        sync_parent_directory(&ticket.path);
+    }
+    result
+}
 
 /// Checked byte count for a tightly packed image buffer.
 fn expected_len(w: u32, h: u32, channels: usize) -> Option<usize> {
@@ -422,8 +493,14 @@ fn validate_snapshot(snap: &Snapshot) -> Result<(), String> {
         return Err(format!("image size {w}x{h} is not supported (maximum {MAX_DIM}x{MAX_DIM})"));
     }
     let rgba_len = expected_len(w, h, 4).ok_or_else(|| "the image dimensions overflow the supported buffer size".to_string())?;
-    if snap.composite.len() != rgba_len {
-        return Err("the composite pixel buffer has the wrong size".into());
+    if snap.composite.width() != w
+        || snap.composite.height() != h
+        || snap.composite.layout() != PixelLayout::Rgba8
+        || snap.composite.alpha_mode() != AlphaMode::Straight
+        || snap.composite.stride() != w as usize * 4
+        || snap.composite.data().len() != rgba_len
+    {
+        return Err("the composite pixel buffer has the wrong size or layout".into());
     }
     if snap.layers.len() > MAX_LAYERS {
         return Err(format!("too many layers ({})", snap.layers.len()));
@@ -435,14 +512,21 @@ fn validate_snapshot(snap: &Snapshot) -> Result<(), String> {
         if !layer.opacity.is_finite() || !(0.0..=1.0).contains(&layer.opacity) {
             return Err(format!("layer {} has an invalid opacity", index + 1));
         }
-        if layer.rgba.as_ref().is_some_and(|pixels| pixels.len() != rgba_len) {
-            return Err(format!("layer {} has a pixel buffer with the wrong size", index + 1));
+        if layer.rgba.as_ref().is_some_and(|pixels| {
+            pixels.width() != w
+                || pixels.height() != h
+                || pixels.layout() != PixelLayout::Rgba8
+                || pixels.alpha_mode() != AlphaMode::Straight
+                || pixels.stride() != w as usize * 4
+                || pixels.data().len() != rgba_len
+        }) {
+            return Err(format!("layer {} has a pixel buffer with the wrong size or layout", index + 1));
         }
     }
     Ok(())
 }
 
-fn write_verified(target: &Path, bytes: &[u8]) -> Result<(), String> {
+fn write_verified_temp(target: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
     let (tmp, mut file) = create_temp_file(target)?;
     let write_result = file
         .write_all(bytes)
@@ -474,34 +558,72 @@ fn write_verified(target: &Path, bytes: &[u8]) -> Result<(), String> {
         if off != bytes.len() {
             return Err(mismatch());
         }
-        fs::rename(&tmp, target).map_err(|e| format!("could not move the file into place: {e}"))?;
-        // Make the rename itself durable (best effort).
-        if let Some(dir) = target.parent() {
-            if let Ok(d) = fs::File::open(dir) {
-                let _ = d.sync_all();
-            }
-        }
         Ok(())
     })();
-    if result.is_err() {
+    if let Err(error) = result {
         let _ = fs::remove_file(&tmp);
+        return Err(error);
     }
-    result
+    Ok(tmp)
+}
+
+fn replace_with_temp(target: &Path, tmp: &Path) -> Result<(), String> {
+    fs::rename(tmp, target).map_err(|e| format!("could not move the file into place: {e}"))
+}
+
+/// Best-effort directory sync after the generation-checked rename. Keep this potentially slower
+/// filesystem operation outside the save-registry lock so a new UI request is not held up by it.
+fn sync_parent_directory(target: &Path) {
+    if let Some(dir) = target.parent() {
+        if let Ok(d) = fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
+    }
 }
 
 /// Encode the drawing and its layers as lossless JPEG XL, verify the result, and write it to
 /// `path` atomically.
+#[cfg(test)]
 pub fn save_jxl(path: &Path, snap: &Snapshot) -> Result<(), String> {
+    let ticket = begin_save(path);
+    let result = save_jxl_generation(&ticket, snap);
+    if result.is_err() {
+        abandon_save(&ticket);
+    }
+    result
+}
+
+/// The ticket should be created before dispatching the worker so generation order follows the
+/// user's requests, not nondeterministic worker start order.
+pub(crate) fn save_jxl_shared_with_ticket(ticket: SaveTicket, source: SnapshotSource) -> Result<(), String> {
+    let result = if save_is_current(&ticket) {
+        source.prepare().and_then(|snapshot| save_jxl_generation(&ticket, &snapshot))
+    } else {
+        Err("this save was superseded before preparation began".into())
+    };
+    if result.is_err() {
+        abandon_save(&ticket);
+    }
+    result
+}
+
+fn save_jxl_generation(ticket: &SaveTicket, snap: &Snapshot) -> Result<(), String> {
+    if !save_is_current(ticket) {
+        return Err("a newer save for this file superseded this one; the older result was discarded".into());
+    }
     validate_snapshot(snap)?;
     let (w, h) = (snap.w, snap.h);
-    let flat = over_white(&snap.composite);
+    let flat = over_white(snap.composite.data());
     let picture = encode_jxl(&flat, w, h)?;
+    if !save_is_current(ticket) {
+        return Err("a newer save for this file superseded this one; the older result was discarded".into());
+    }
     let mut blobs = Vec::with_capacity(snap.layers.len());
     for l in &snap.layers {
         blobs.push(match &l.rgba {
             None => Blobs { colours: Vec::new(), alpha: Vec::new() }, // an empty layer costs nothing
             Some(px) => {
-                let (colours, alpha) = split_layer(px);
+                let (colours, alpha) = split_layer(px.data());
                 Blobs {
                     colours: encode_jxl(&colours, w, h)?,
                     alpha: match alpha {
@@ -511,6 +633,9 @@ pub fn save_jxl(path: &Path, snap: &Snapshot) -> Result<(), String> {
                 }
             }
         });
+        if !save_is_current(ticket) {
+            return Err("a newer save for this file superseded this one; the older result was discarded".into());
+        }
     }
     let bytes = assemble(picture, &write_layers(snap, &blobs))?;
     drop(blobs);
@@ -539,7 +664,7 @@ pub fn save_jxl(path: &Path, snap: &Snapshot) -> Result<(), String> {
                 let a = if rec.alpha.is_empty() { None } else { Some(decode_jxl(rec.alpha)?) };
                 (c.w, c.h) == (w, h)
                     && a.as_ref().map_or(true, |a| (a.w, a.h) == (w, h))
-                    && same_layer(px, &c, a.as_ref())
+                    && same_layer(px.data(), &c, a.as_ref())
             }
             _ => false,
         };
@@ -547,7 +672,10 @@ pub fn save_jxl(path: &Path, snap: &Snapshot) -> Result<(), String> {
             return Err(bad(&format!("layer {} (“{}”)", i + 1, l.name)));
         }
     }
-    write_verified(path, &bytes)
+    if !save_is_current(ticket) {
+        return Err("a newer save for this file superseded this one; the older result was discarded".into());
+    }
+    commit_latest_save(ticket, &bytes)
 }
 
 /// What an open brings: the drawing, and something to tell the user if it was not whole.
@@ -636,6 +764,18 @@ mod tests {
     use super::*;
     use crate::doc::{LayerExport, LayerStack};
 
+    fn rgba_buffer(w: u32, h: u32, data: Vec<u8>) -> PixelBuffer {
+        PixelBuffer::from_u8(
+            w,
+            h,
+            w as usize * 4,
+            PixelLayout::Rgba8,
+            AlphaMode::Straight,
+            ColorSpace::Unspecified,
+            data,
+        ).expect("valid RGBA pixel buffer")
+    }
+
     fn noise(w: usize, h: usize, mut seed: u32) -> Vec<u8> {
         let mut rgba = Vec::with_capacity(w * h * 4);
         for _ in 0..w * h {
@@ -703,14 +843,14 @@ mod tests {
 
     #[test]
     fn snapshot_validation_rejects_inconsistent_buffers_before_encoding() {
-        let snap = Snapshot { w: 2, h: 2, composite: vec![0; 15], layers: Vec::new(), active: 0 };
+        let snap = Snapshot { w: 2, h: 2, composite: rgba_buffer(1, 1, vec![0; 4]), layers: Vec::new(), active: 0 };
         assert!(validate_snapshot(&snap).unwrap_err().contains("composite pixel buffer"));
         assert!(save_jxl(&std::env::temp_dir().join("ink-invalid-snapshot.jxl"), &snap).is_err());
 
         let invalid_layer = Snapshot {
             w: 1,
             h: 1,
-            composite: vec![0; 4],
+            composite: rgba_buffer(1, 1, vec![0; 4]),
             layers: vec![LayerExport { name: "Bad".into(), visible: true, locked: false, opacity: f32::NAN, rgba: None }],
             active: 0,
         };
@@ -740,7 +880,7 @@ mod tests {
         let snap = Snapshot {
             w: 1,
             h: 1,
-            composite: vec![0; 4],
+            composite: rgba_buffer(1, 1, vec![0; 4]),
             layers: vec![LayerExport { name: "Empty".into(), visible: true, locked: false, opacity: 1.0, rgba: None }],
             active: 0,
         };
@@ -753,7 +893,7 @@ mod tests {
         let snap = Snapshot {
             w: 1,
             h: 1,
-            composite: vec![0; 4],
+            composite: rgba_buffer(1, 1, vec![0; 4]),
             layers: vec![LayerExport { name: "Only layer".into(), visible: true, locked: false, opacity: 1.0, rgba: None }],
             active: 1,
         };
@@ -766,7 +906,7 @@ mod tests {
         let snap = Snapshot {
             w: 5,
             h: 4,
-            composite: vec![0; 5 * 4 * 4],
+            composite: rgba_buffer(5, 4, vec![0; 5 * 4 * 4]),
             layers: vec![
                 LayerExport { name: "Sky ☁".into(), visible: true, locked: false, opacity: 1.0, rgba: None },
                 LayerExport { name: "Ink".into(), visible: false, locked: true, opacity: 0.25, rgba: None },
@@ -830,6 +970,48 @@ mod tests {
         let snap = LayerStack::from_data(loaded.data).snapshot();
         assert_eq!(snap.layers.len(), 1);
         let expected: Vec<u8> = flat.chunks_exact(3).flat_map(|c| [c[0], c[1], c[2], 255]).collect();
-        assert_eq!(snap.composite, expected);
+        assert_eq!(snap.composite.data(), expected);
+    }
+}
+
+
+#[cfg(test)]
+mod save_generation_tests {
+    use super::*;
+
+    #[test]
+    fn older_save_request_cannot_replace_a_newer_generation() {
+        let sequence = TEMP_FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let target = std::env::temp_dir().join(format!(
+            "ink-save-generation-{}-{sequence}.tmp",
+            std::process::id(),
+        ));
+        let older = begin_save(&target);
+        let newer = begin_save(&target);
+
+        let stale = commit_latest_save(&older, b"older");
+        assert!(stale.is_err());
+        assert!(!target.exists(), "a stale generation must not create the target");
+
+        commit_latest_save(&newer, b"newer").expect("latest generation commits");
+        assert_eq!(fs::read(&target).expect("written target"), b"newer");
+        let _ = fs::remove_file(&target);
+    }
+
+    #[test]
+    fn save_request_order_is_decided_before_workers_start() {
+        let sequence = TEMP_FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let target = std::env::temp_dir().join(format!(
+            "ink-save-queued-order-{}-{sequence}.tmp",
+            std::process::id(),
+        ));
+        let older = begin_save(&target);
+        let newer = begin_save(&target);
+
+        // Simulate the newer worker starting and finishing before the older queued worker.
+        commit_latest_save(&newer, b"newer").expect("newest request commits");
+        assert!(commit_latest_save(&older, b"older").is_err());
+        assert_eq!(fs::read(&target).expect("written target"), b"newer");
+        let _ = fs::remove_file(&target);
     }
 }

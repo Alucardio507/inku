@@ -36,140 +36,23 @@ use std::f64::consts::{PI, SQRT_2};
 use std::rc::Rc;
 use std::sync::OnceLock;
 
-pub type Rgb = (u8, u8, u8);
+pub(crate) use crate::color_math::{
+    hsv_to_rgb, in_gamut, linear_to_rgb8, max_chroma, oklab_to_linear, oklch_to_linear,
+    oklch_to_rgb, rgb_to_hsv, rgb_to_oklch, Rgb, CMAX,
+};
 
 /// The wheel's size before the window's size is known, the least and most it grows to, and the
-/// share of the window's height it aims for: the bigger the window, the bigger the wheel (more
-/// room to aim, and no empty window around a small wheel).
+/// share of the window's height it aims for: the bigger the window, the bigger the wheel.
 const WHEEL_DEFAULT: f64 = 280.0;
 const WHEEL_MIN: f64 = 230.0;
 const WHEEL_MAX: f64 = 380.0;
 const WHEEL_FRAC: f64 = 0.34;
-/// Thickness of the hue ring, as a share of the wheel.
 const RING_FRAC: f64 = 0.115;
-/// Room around the picker inside its panel.
 const PAD: i32 = 10;
-/// What the panel needs below the wheel (fields, buttons, margins), without and with the OKLCH sliders.
-const BELOW_HSV: f64 = 167.0; // (includes the opacity slider's row)
+const BELOW_HSV: f64 = 167.0;
 const BELOW_OKLCH: f64 = 282.0;
-/// The most chroma the sliders and fields take (the sRGB gamut tops out near 0.32).
-const CMAX: f64 = 0.33;
-/// The OKLCH hue ring is drawn at this lightness and (as far as the gamut allows) chroma.
 const RING_L: f64 = 0.75;
 const RING_C: f64 = 0.12;
-
-// ---- colour maths ---------------------------------------------------------------------------
-
-fn to8(x: f64) -> u8 {
-    (x.clamp(0.0, 1.0) * 255.0).round() as u8
-}
-
-/// Hue 0..1 (wraps), saturation 0..1, value 0..1.
-pub fn hsv_to_rgb(h: f64, s: f64, v: f64) -> Rgb {
-    let h = h.rem_euclid(1.0) * 6.0;
-    let i = h.floor();
-    let f = h - i;
-    let (p, q, t) = (v * (1.0 - s), v * (1.0 - s * f), v * (1.0 - s * (1.0 - f)));
-    let (r, g, b) = match i as i32 % 6 {
-        0 => (v, t, p),
-        1 => (q, v, p),
-        2 => (p, v, t),
-        3 => (p, q, v),
-        4 => (t, p, v),
-        _ => (v, p, q),
-    };
-    (to8(r), to8(g), to8(b))
-}
-
-pub fn rgb_to_hsv((r, g, b): Rgb) -> (f64, f64, f64) {
-    let (r, g, b) = (r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0);
-    let max = r.max(g).max(b);
-    let d = max - r.min(g).min(b);
-    let sixths = if d == 0.0 {
-        0.0
-    } else if max == r {
-        ((g - b) / d).rem_euclid(6.0)
-    } else if max == g {
-        (b - r) / d + 2.0
-    } else {
-        (r - g) / d + 4.0
-    };
-    (sixths / 6.0, if max == 0.0 { 0.0 } else { d / max }, max)
-}
-
-
-// ---- OKLCH ----------------------------------------------------------------------------------
-// OKLab (Bjorn Ottosson, 2020) is a perceptual colour space: the same step in L (lightness) or
-// C (chroma) looks like the same change anywhere in it, unlike HSV. Hue here is in turns (0..1),
-// like the HSV hue above; the text form uses degrees, as CSS does.
-
-fn srgb_to_linear(u: f64) -> f64 {
-    if u <= 0.04045 { u / 12.92 } else { ((u + 0.055) / 1.055).powf(2.4) }
-}
-
-fn linear_to_srgb(l: f64) -> f64 {
-    if l <= 0.003_130_8 { l * 12.92 } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 }
-}
-
-/// sRGB -> (lightness 0..1, chroma, hue in turns).
-pub fn rgb_to_oklch((r, g, b): Rgb) -> (f64, f64, f64) {
-    let (r, g, b) = (srgb_to_linear(r as f64 / 255.0), srgb_to_linear(g as f64 / 255.0), srgb_to_linear(b as f64 / 255.0));
-    let l = (0.412_221_470_8 * r + 0.536_332_536_3 * g + 0.051_445_992_9 * b).cbrt();
-    let m = (0.211_903_498_2 * r + 0.680_699_545_1 * g + 0.107_396_956_6 * b).cbrt();
-    let s = (0.088_302_461_9 * r + 0.281_718_837_6 * g + 0.629_978_700_5 * b).cbrt();
-    let lightness = 0.210_454_255_3 * l + 0.793_617_785_0 * m - 0.004_072_046_8 * s;
-    let a = 1.977_998_495_1 * l - 2.428_592_205_0 * m + 0.450_593_709_9 * s;
-    let bb = 0.025_904_037_1 * l + 0.782_771_766_2 * m - 0.808_675_766_0 * s;
-    (lightness, a.hypot(bb), bb.atan2(a).rem_euclid(2.0 * PI) / (2.0 * PI))
-}
-
-/// OKLCH -> linear sRGB, not clamped (a channel outside 0..1 means the colour is out of gamut).
-fn oklch_to_linear(l: f64, c: f64, h: f64) -> (f64, f64, f64) {
-    oklab_to_linear(l, c * (h * 2.0 * PI).cos(), c * (h * 2.0 * PI).sin())
-}
-
-/// OKLab -> linear sRGB, not clamped.
-fn oklab_to_linear(l: f64, a: f64, b: f64) -> (f64, f64, f64) {
-    let l_ = l + 0.396_337_777_4 * a + 0.215_803_757_3 * b;
-    let m_ = l - 0.105_561_345_8 * a - 0.063_854_172_8 * b;
-    let s_ = l - 0.089_484_177_5 * a - 1.291_485_548_0 * b;
-    let (l3, m3, s3) = (l_ * l_ * l_, m_ * m_ * m_, s_ * s_ * s_);
-    (
-        4.076_741_662_1 * l3 - 3.307_711_591_3 * m3 + 0.230_969_929_2 * s3,
-        -1.268_438_004_6 * l3 + 2.609_757_401_1 * m3 - 0.341_319_396_5 * s3,
-        -0.004_196_086_3 * l3 - 0.703_418_614_7 * m3 + 1.707_614_701_0 * s3,
-    )
-}
-
-/// Is a linear colour inside the sRGB cube (give or take rounding)?
-fn in_gamut((r, g, b): (f64, f64, f64)) -> bool {
-    const EPS: f64 = 2e-4;
-    [r, g, b].iter().all(|v| (-EPS..=1.0 + EPS).contains(v))
-}
-
-fn linear_to_rgb8((r, g, b): (f64, f64, f64)) -> Rgb {
-    let enc = |v: f64| to8(linear_to_srgb(v.clamp(0.0, 1.0)));
-    (enc(r), enc(g), enc(b))
-}
-
-/// OKLCH -> sRGB; a colour outside the gamut is clipped channel by channel (callers that care
-/// bring the chroma into the gamut first: see `max_chroma`).
-pub fn oklch_to_rgb(l: f64, c: f64, h: f64) -> Rgb {
-    linear_to_rgb8(oklch_to_linear(l, c, h))
-}
-
-/// The most chroma (up to `CMAX`) that lightness `l` and hue `h` can have inside sRGB.
-pub fn max_chroma(l: f64, h: f64) -> f64 {
-    if in_gamut(oklch_to_linear(l, CMAX, h)) {
-        return CMAX;
-    }
-    let (mut lo, mut hi) = (0.0, CMAX);
-    for _ in 0..18 {
-        let mid = 0.5 * (lo + hi);
-        if in_gamut(oklch_to_linear(l, mid, h)) { lo = mid } else { hi = mid }
-    }
-    lo
-}
 
 /// The OKLCH hue ring's colours, one per 1/1024 turn (computed once: finding the gamut edge
 /// for every pixel of the ring would be a waste).
@@ -432,7 +315,7 @@ fn put_px(row: &mut [u8], x: usize, rgb: (f64, f64, f64), cover: f64) {
 /// Every row is handed to exactly one call, so the result does not depend on the thread count.
 fn fill_rows<F>(data: &mut [u8], stride: usize, rows: std::ops::Range<usize>, f: F)
 where
-    F: Fn(usize, &mut [u8]) + Sync,
+    F: Fn(usize, &mut [u8]) + Send + Sync,
 {
     let (start, end) = (rows.start, rows.end);
     if end <= start || stride == 0 || data.len() < end * stride {
@@ -440,23 +323,13 @@ where
     }
     let n = end - start;
     let region = &mut data[start * stride..end * stride];
-    let cores = std::thread::available_parallelism().map_or(1, |t| t.get());
-    let threads = cores.min(16).min(n.div_ceil(32)).max(1);
-    if threads == 1 {
-        for (i, row) in region.chunks_mut(stride).enumerate() {
-            f(start + i, row);
-        }
-        return;
-    }
-    let band = n.div_ceil(threads);
-    let f = &f;
-    std::thread::scope(|s| {
-        for (b, chunk) in region.chunks_mut(band * stride).enumerate() {
-            s.spawn(move || {
-                for (i, row) in chunk.chunks_mut(stride).enumerate() {
-                    f(start + b * band + i, row);
-                }
-            });
+    // Keep at most sixteen sizeable bands in flight. All application CPU kernels use the same
+    // bounded Rayon pool; this Cairo cache no longer starts a fresh scoped-thread group per draw.
+    let band_rows = n.div_ceil(16).max(1);
+    let band_bytes = stride.saturating_mul(band_rows).max(stride);
+    crate::compute::par_chunks(region, band_bytes, |band, chunk| {
+        for (i, row) in chunk.chunks_mut(stride).enumerate() {
+            f(start + band * band_rows + i, row);
         }
     });
 }

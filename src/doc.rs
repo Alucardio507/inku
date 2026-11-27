@@ -9,7 +9,9 @@
 //!     it to the tile rect, so bilinear/mipmap filtering near a tile edge reads real
 //!     neighbour pixels instead of clamping: no seams, at any zoom. (GUTTER = 16 is
 //!     a multiple of the mip texel size down to 1/16 zoom, so mip levels stay aligned.)
-//!   * Each tile owns one GPU texture, rebuilt only when the tile changed.
+//!   * Tile storage contains only authoritative pixel data plus renderer-neutral damage bounds.
+//!     GDK textures and upload bytes live in a disposable cache outside this module; snapshots
+//!     share tile allocations until a write.
 //!
 //! Undo / redo
 //!   * While a stroke is drawn, the first write to a tile saves a copy of it (nothing at
@@ -36,8 +38,8 @@
 use crate::raster::{hull_rows, IRect};
 use crate::tool::{pixel, Ink};
 use crate::select::Selection;
-use crate::transform::Xf;
-use gtk4::{cairo, gdk, glib};
+use crate::geometry::Xf;
+use std::sync::Arc;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::ops::{Deref, DerefMut};
@@ -50,10 +52,15 @@ use std::ops::{Deref, DerefMut};
 /// What is drawn from a copy of the pixels (see `LayerStack::sample_area`) can tell from it
 /// whether its copy is stale, without comparing a single pixel.
 static PIXEL_GEN: AtomicU64 = AtomicU64::new(0);
+static DOCUMENT_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn next_document_id() -> u64 {
+    DOCUMENT_GEN.fetch_add(1, AtomicOrdering::Relaxed).wrapping_add(1)
+}
 
 #[inline]
-fn bump_pixel_gen() {
-    PIXEL_GEN.fetch_add(1, AtomicOrdering::Relaxed);
+fn bump_pixel_gen() -> u64 {
+    PIXEL_GEN.fetch_add(1, AtomicOrdering::Relaxed).wrapping_add(1)
 }
 
 pub const TILE: i32 = 256;
@@ -69,76 +76,11 @@ fn fdiv(a: i32, b: i32) -> i32 {
     a.div_euclid(b)
 }
 
-/// Below this many pixels (or tiles) a job is not worth waking other threads for.
+use crate::compute::{par_each, par_map};
+use crate::pixel_buffer::{AlphaMode, ColorSpace, PixelBuffer, PixelLayout};
+
 const PARALLEL_MIN_PIXELS: usize = 1 << 20;
 const PARALLEL_MIN_ITEMS: usize = 8;
-
-/// Number of worker threads. Cached: `available_parallelism` reads cgroup/affinity files on
-/// Linux, far too slow to ask on every frame.
-fn workers() -> usize {
-    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()).min(32))
-}
-
-/// Run `f` on every item, spread over the CPU cores (scoped threads: no dependency, no
-/// 'static, panics propagate). Items must be independent.
-///
-/// Scheduling is dynamic: every thread pulls the next item when it is free, so one slow tile
-/// (a dense one, a border one) cannot leave the other cores idle the way fixed chunks would.
-/// The calling thread works too, so only `n - 1` threads are spawned.
-fn par_each<T: Send>(items: &mut [T], f: impl Fn(&mut T) + Sync) {
-    let n = workers().min(items.len());
-    if n <= 1 {
-        items.iter_mut().for_each(f);
-        return;
-    }
-    let queue = std::sync::Mutex::new(items.iter_mut());
-    let run = || loop {
-        // The lock is held only to take the next item, never while working on it.
-        let next = queue.lock().expect("work queue poisoned").next();
-        match next {
-            Some(item) => f(item),
-            None => break,
-        }
-    };
-    std::thread::scope(|s| {
-        for _ in 1..n {
-            s.spawn(&run);
-        }
-        run();
-    });
-}
-
-/// `items.iter().map(f).collect()`, spread over the CPU cores when there are enough items
-/// (dynamic scheduling, results in input order).
-fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    let n = if items.len() < PARALLEL_MIN_ITEMS { 1 } else { workers().min(items.len()) };
-    if n <= 1 {
-        return items.iter().map(f).collect();
-    }
-    let queue = std::sync::Mutex::new(items.iter().enumerate());
-    let run = || {
-        let mut out: Vec<(usize, R)> = Vec::new();
-        loop {
-            let next = queue.lock().expect("work queue poisoned").next();
-            match next {
-                Some((i, item)) => out.push((i, f(item))),
-                None => break,
-            }
-        }
-        out
-    };
-    let mut all: Vec<(usize, R)> = std::thread::scope(|s| {
-        let handles: Vec<_> = (1..n).map(|_| s.spawn(&run)).collect();
-        let mut all = run();
-        for h in handles {
-            all.extend(h.join().expect("worker thread panicked"));
-        }
-        all
-    });
-    all.sort_unstable_by_key(|(i, _)| *i);
-    all.into_iter().map(|(_, r)| r).collect()
-}
 
 /// One touched tile at the end of a stroke: what it was, where it was written, what it is now.
 struct Diff<'a> {
@@ -184,14 +126,6 @@ fn diff_patch(d: &Diff) -> Option<Patch> {
     }
 }
 
-/// A cairo region covering `r` (None if `r` is empty, which means "no information").
-fn damage_region(r: IRect) -> Option<cairo::Region> {
-    if r.x1 <= r.x0 || r.y1 <= r.y0 {
-        return None;
-    }
-    Some(cairo::Region::create_rectangle(&cairo::RectangleInt::new(r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0)))
-}
-
 /// Paint `ink` on the pixels `range` of one tile buffer. A translucent ink mixes from the tile
 /// as it was before the stroke (`backup`), so painting the same pixel twice leaves it as once.
 fn paint_run(pix: &mut [u32], backup: &Backup, range: std::ops::Range<usize>, ink: Ink) {
@@ -221,30 +155,6 @@ fn write_rows(pix: &mut [u32], backup: &Backup, l: IRect, ink: Ink) {
     for y in l.y0..l.y1 {
         let b = (y * BUF) as usize;
         paint_run(pix, backup, b + l.x0 as usize..b + l.x1 as usize, ink);
-    }
-}
-
-/// In a tile's BUF x BUF buffer, overwrite everything that lies outside the canvas by repeating the
-/// nearest canvas pixel (clamp to edge). Only the sides of the tile on the canvas border have
-/// anything outside; elsewhere the gutter holds the neighbouring tile's real pixels.
-fn clamp_outside(buf: &mut [u32], tx: i32, ty: i32, tw: i32, th: i32, cw: i32, ch: i32) {
-    let (b, g) = (BUF as usize, GUTTER as usize);
-    // The range of buffer columns / rows that are real canvas.
-    let x_lo = if tx == 0 { g } else { 0 };
-    let x_hi = if tx == tw - 1 { g + (cw - tx * TILE).clamp(1, TILE) as usize } else { b };
-    let y_lo = if ty == 0 { g } else { 0 };
-    let y_hi = if ty == th - 1 { g + (ch - ty * TILE).clamp(1, TILE) as usize } else { b };
-    for y in 0..b {
-        let row = &mut buf[y * b..(y + 1) * b];
-        let (first, last) = (row[x_lo], row[x_hi - 1]);
-        row[..x_lo].fill(first);
-        row[x_hi..].fill(last);
-    }
-    for y in 0..y_lo {
-        buf.copy_within(y_lo * b..(y_lo + 1) * b, y * b);
-    }
-    for y in y_hi..b {
-        buf.copy_within((y_hi - 1) * b..y_hi * b, y * b);
     }
 }
 
@@ -280,46 +190,32 @@ fn swap_patch(pix: &mut [u32], p: &mut Patch) {
     }
 }
 
-/// The bytes GTK gets for a tile texture: the buffer itself, or for a tile on the canvas border
-/// a copy whose outside-the-canvas part repeats the edge pixels. Pure function of the pixels, so
-/// it can run on any thread (`glib::Bytes` is thread safe).
-fn tile_bytes(pix: &[u32], tx: i32, ty: i32, tw: i32, th: i32, cw: i32, ch: i32) -> glib::Bytes {
-    let on_border = tx == 0 || ty == 0 || tx == tw - 1 || ty == th - 1;
-    if on_border {
-        // What lies outside the canvas is blank in the stored buffer, but a sample taken a
-        // hair off (at some zooms and screen scales) would show it as a white line along the
-        // canvas border. In the copy that goes to the GPU, repeat the edge pixels there.
-        let mut copy = pix.to_vec();
-        clamp_outside(&mut copy, tx, ty, tw, th, cw, ch);
-        glib::Bytes::from(as_bytes(&copy))
-    } else {
-        glib::Bytes::from(as_bytes(pix))
-    }
-}
-
 struct Tile {
-    /// BUF x BUF premultiplied RGBA pixels (inner TILE x TILE area at offset GUTTER).
-    pix: Vec<u32>,
-    tex: Option<gdk::Texture>,
-    /// The pixels changed since `tex` was built.
-    dirty: bool,
-    /// Where (buffer coordinates), since `tex` was built. Handed to GTK with the next texture
-    /// so it only re-renders and re-uploads that part. EMPTY + `dirty` = "everything".
+    /// Immutable shared tile storage. Snapshots clone this Arc; an edit uses copy-on-write.
+    /// Pixels are premultiplied RGBA in native-endian u32 words.
+    pix: Arc<Vec<u32>>,
+    /// Monotonic pixel revision used by the renderer's disposable texture cache.
+    pixel_revision: u64,
+    /// Union of pixel-buffer coordinates changed since the renderer last prepared an upload.
+    /// EMPTY means the region is unknown or a whole-tile update is required.
     damage: IRect,
     /// What the tile looked like before the current stroke touched it (for undo).
     backup: Backup,
     /// Bounding box written during the current stroke, in buffer coordinates.
     touch: IRect,
-    /// Texture bytes already prepared (on a worker thread) for the next `tile_texture` call.
-    /// Dropped whenever the pixels change, so it can never be stale.
-    upload: Option<glib::Bytes>,
 }
 
 impl Tile {
     fn from_pixels(pix: Vec<u32>) -> Self {
         debug_assert_eq!(pix.len(), BUF_PIX);
-        bump_pixel_gen();
-        Tile { pix, tex: None, dirty: true, damage: IRect::EMPTY, backup: Backup::None, touch: IRect::EMPTY, upload: None }
+        let pixel_revision = bump_pixel_gen();
+        Tile {
+            pix: Arc::new(pix),
+            pixel_revision,
+            damage: IRect::EMPTY,
+            backup: Backup::None,
+            touch: IRect::EMPTY,
+        }
     }
     fn blank() -> Self {
         Self::from_pixels(vec![0; BUF_PIX])
@@ -485,7 +381,8 @@ pub struct LayerExport {
     pub visible: bool,
     pub locked: bool,
     pub opacity: f32,
-    pub rgba: Option<Vec<u8>>,
+    /// Straight-alpha RGBA8 pixels with explicit dimensions, stride and colour-space metadata.
+    pub rgba: Option<PixelBuffer>,
 }
 
 /// Everything a save needs, copied out of the live document so a worker thread can have it:
@@ -493,10 +390,207 @@ pub struct LayerExport {
 pub struct Snapshot {
     pub w: u32,
     pub h: u32,
-    pub composite: Vec<u8>,
+    /// Flattened straight-alpha RGBA8 buffer (transparency preserved).
+    pub composite: PixelBuffer,
     /// Bottom to top.
     pub layers: Vec<LayerExport>,
     pub active: usize,
+}
+
+/// Immutable, revision-tagged document state suitable for handing to a background worker.
+/// Cloning it only increments tile `Arc` counts and copies layer metadata; full-resolution
+/// compositing and straight-alpha extraction happen in `prepare`, never on the GTK thread.
+#[derive(Clone)]
+pub struct SnapshotSource {
+    w: u32,
+    h: u32,
+    active: usize,
+    state_id: u64,
+    document_id: u64,
+    document_revision: u64,
+    layers: Vec<LayerSnapshot>,
+}
+
+#[derive(Clone)]
+struct LayerSnapshot {
+    name: String,
+    visible: bool,
+    locked: bool,
+    opacity: f64,
+    tw: usize,
+    tiles: Vec<Option<Arc<Vec<u32>>>>,
+}
+
+impl SnapshotSource {
+    pub fn state_id(&self) -> u64 { self.state_id }
+    pub fn document_id(&self) -> u64 { self.document_id }
+    pub fn document_revision(&self) -> u64 { self.document_revision }
+    pub fn dimensions(&self) -> (u32, u32) { (self.w, self.h) }
+
+    /// Materialise a save-ready `Snapshot`. This must run on a worker, not the GTK main context.
+    pub fn prepare(self) -> Result<Snapshot, String> {
+        let pixels = (self.w as usize)
+            .checked_mul(self.h as usize)
+            .ok_or_else(|| "document dimensions overflow address space".to_string())?;
+        let nonempty_layers = self.layers.iter().filter(|layer| !snapshot_layer_is_blank(layer)).count();
+        let layer_bytes = pixels.checked_mul(4)
+            .and_then(|n| n.checked_mul(nonempty_layers))
+            .ok_or_else(|| "layer export size overflows address space".to_string())?;
+        let composite_bytes = pixels.checked_mul(4)
+            .ok_or_else(|| "composite export size overflows address space".to_string())?;
+        let estimated = layer_bytes.checked_add(composite_bytes)
+            .ok_or_else(|| "snapshot memory estimate overflows address space".to_string())?;
+        const MAX_SNAPSHOT_PREP_BYTES: usize = 2 * 1024 * 1024 * 1024;
+        if estimated > MAX_SNAPSHOT_PREP_BYTES {
+            return Err(format!(
+                "preparing this export needs about {:.1} GiB for composite and layer buffers; the safe preparation budget is {:.1} GiB",
+                estimated as f64 / (1024.0 * 1024.0 * 1024.0),
+                MAX_SNAPSHOT_PREP_BYTES as f64 / (1024.0 * 1024.0 * 1024.0),
+            ));
+        }
+
+        let composite = snapshot_rgba_buffer(
+            self.w,
+            self.h,
+            composite_snapshot_rgba(self.w, self.h, &self.layers)?,
+        )?;
+        let mut layers = Vec::with_capacity(self.layers.len());
+        for layer in &self.layers {
+            let rgba = if snapshot_layer_is_blank(layer) {
+                None
+            } else {
+                Some(snapshot_rgba_buffer(
+                    self.w,
+                    self.h,
+                    snapshot_layer_rgba(self.w, self.h, layer)?,
+                )?)
+            };
+            layers.push(LayerExport {
+                name: layer.name.clone(),
+                visible: layer.visible,
+                locked: layer.locked,
+                opacity: layer.opacity as f32,
+                rgba,
+            });
+        }
+        Ok(Snapshot { w: self.w, h: self.h, composite, layers, active: self.active })
+    }
+}
+
+fn snapshot_rgba_buffer(w: u32, h: u32, data: Vec<u8>) -> Result<PixelBuffer, String> {
+    let stride = usize::try_from(w)
+        .ok()
+        .and_then(|width| width.checked_mul(4))
+        .ok_or_else(|| "RGBA row size overflows address space".to_string())?;
+    PixelBuffer::from_u8(w, h, stride, PixelLayout::Rgba8, AlphaMode::Straight, ColorSpace::Unspecified, data)
+}
+
+fn zeroed_bytes(len: usize, purpose: &str) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len)
+        .map_err(|_| format!("not enough memory to allocate {purpose} ({} bytes)", len))?;
+    bytes.resize(len, 0);
+    Ok(bytes)
+}
+
+fn snapshot_layer_is_blank(layer: &LayerSnapshot) -> bool {
+    layer.tiles.iter().all(|tile| tile.as_ref().map_or(true, |pixels| pixels.iter().all(|&p| p == 0)))
+}
+
+fn snapshot_layer_rgba(w: u32, h: u32, layer: &LayerSnapshot) -> Result<Vec<u8>, String> {
+    let (w, h) = (w as usize, h as usize);
+    let row_bytes = w.checked_mul(4).ok_or_else(|| "layer row size overflows address space".to_string())?;
+    let total = row_bytes.checked_mul(h).ok_or_else(|| "layer buffer size overflows address space".to_string())?;
+    let mut out = zeroed_bytes(total, "layer RGBA buffer")?;
+    let pix: Vec<Option<&[u32]>> = layer.tiles.iter().map(|tile| tile.as_ref().map(|p| p.as_slice())).collect();
+    let tw = layer.tw as i32;
+    let mut bands: Vec<(i32, &mut [u8])> = out
+        .chunks_mut(TILE as usize * row_bytes)
+        .enumerate()
+        .map(|(i, band)| (i as i32, band))
+        .collect();
+    par_each(&mut bands, |(ty, band)| {
+        let y0 = *ty * TILE;
+        for tx in 0..tw {
+            let Some(tile) = pix[(*ty * tw + tx) as usize] else { continue };
+            let x0 = tx * TILE;
+            for ly in 0..TILE.min(h as i32 - y0) {
+                for lx in 0..TILE.min(w as i32 - x0) {
+                    let value = tile[((ly + GUTTER) * BUF + lx + GUTTER) as usize];
+                    if value == 0 { continue; }
+                    let [r, g, b, a] = value.to_ne_bytes();
+                    let offset = (ly as usize * w + (x0 + lx) as usize) * 4;
+                    band[offset..offset + 4].copy_from_slice(&unpremultiply(r, g, b, a));
+                }
+            }
+        }
+    });
+    Ok(out)
+}
+
+fn composite_snapshot_rgba(w: u32, h: u32, layers: &[LayerSnapshot]) -> Result<Vec<u8>, String> {
+    let (w, h) = (w as usize, h as usize);
+    let row_bytes = w.checked_mul(4).ok_or_else(|| "composite row size overflows address space".to_string())?;
+    let total = row_bytes.checked_mul(h).ok_or_else(|| "composite buffer size overflows address space".to_string())?;
+    let mut out = zeroed_bytes(total, "composite RGBA buffer")?;
+    struct CompositeLayer<'a> {
+        opacity: f64,
+        tiles: Vec<Option<&'a [u32]>>,
+    }
+    let visible: Vec<CompositeLayer<'_>> = layers.iter().filter(|layer| layer.visible).map(|layer| CompositeLayer {
+        opacity: layer.opacity as f64,
+        tiles: layer.tiles.iter().map(|tile| tile.as_ref().map(|p| p.as_slice())).collect(),
+    }).collect();
+    let tw = w.div_ceil(TILE as usize) as i32;
+    let th = h.div_ceil(TILE as usize) as i32;
+    let mut bands: Vec<(i32, &mut [u8])> = out
+        .chunks_mut(TILE as usize * row_bytes)
+        .enumerate()
+        .map(|(i, band)| (i as i32, band))
+        .collect();
+    debug_assert_eq!(bands.len() as i32, th);
+    par_each(&mut bands, |(ty, band)| {
+        let rows = band.len() / row_bytes;
+        for tx in 0..tw {
+            let tile_index = (*ty * tw + tx) as usize;
+            let x0 = tx * TILE;
+            let cols = TILE.min(w as i32 - x0) as usize;
+            for layer in &visible {
+                let Some(tile) = layer.tiles[tile_index] else { continue };
+                let adjust_opacity = layer.opacity < 1.0;
+                let opacity = layer.opacity.clamp(0.0, 1.0);
+                for ly in 0..rows {
+                    let src_row = ((ly as i32 + GUTTER) * BUF + GUTTER) as usize;
+                    let dst_row = ly * row_bytes + x0 as usize * 4;
+                    for lx in 0..cols {
+                        let mut src = tile[src_row + lx].to_ne_bytes();
+                        if adjust_opacity {
+                            for channel in &mut src {
+                                *channel = (*channel as f64 * opacity).round() as u8;
+                            }
+                        }
+                        let offset = dst_row + lx * 4;
+                        let inverse = 255u32 - src[3] as u32;
+                        for channel in 0..4 {
+                            let dst = band[offset + channel] as u32;
+                            band[offset + channel] = (src[channel] as u32 + (dst * inverse + 127) / 255).min(255) as u8;
+                        }
+                    }
+                }
+            }
+            for ly in 0..rows {
+                let row = ly * row_bytes + x0 as usize * 4;
+                for lx in 0..cols {
+                    let offset = row + lx * 4;
+                    let [r, g, b, a] = band[offset..offset + 4].try_into().expect("four-byte pixel");
+                    if a != 0 {
+                        band[offset..offset + 4].copy_from_slice(&unpremultiply(r, g, b, a));
+                    }
+                }
+            }
+        }
+    });
+    Ok(out)
 }
 
 /// One layer as it comes out of a file, ready to become a layer.
@@ -718,14 +812,14 @@ impl Doc {
                 if let Some(t) = slot.and_then(|s| s.as_deref_mut()) {
                     let Tile { pix, backup, .. } = t;
                     let backup: &Backup = backup;
-                    work.push((pix.as_mut_slice(), backup, *local));
+                    work.push((Arc::make_mut(pix).as_mut_slice(), backup, *local));
                 }
             }
             par_each(&mut work, |(pix, backup, local)| write_rows(pix, *backup, *local, ink));
         } else {
             for (idx, local) in &jobs {
                 if let Some(t) = self.tiles[*idx].as_deref_mut() {
-                    write_rows(&mut t.pix, &t.backup, *local, ink);
+                    write_rows(Arc::make_mut(&mut t.pix).as_mut_slice(), &t.backup, *local, ink);
                 }
             }
         }
@@ -739,16 +833,14 @@ impl Doc {
         if self.in_stroke {
             if matches!(tile.backup, Backup::None) {
                 // A tile this stroke creates was blank: no need to copy 330 KB of zeros.
-                tile.backup = if is_new { Backup::Blank } else { Backup::Copy(tile.pix.clone()) };
+                tile.backup = if is_new { Backup::Blank } else { Backup::Copy(tile.pix.as_ref().clone()) };
                 tile.touch = IRect::EMPTY;
                 self.touched.push(idx);
             }
             tile.touch = tile.touch.union(local);
         }
-        bump_pixel_gen();
-        tile.dirty = true;
-        tile.upload = None;
         tile.damage = tile.damage.union(local);
+        tile.pixel_revision = bump_pixel_gen();
         tile
     }
 
@@ -865,7 +957,7 @@ impl Doc {
                     }
                     let idx = (ty * self.tw + tx) as usize;
                     if let Some(tile) = self.tiles[idx].as_deref_mut() {
-                        paint_run(&mut tile.pix, &tile.backup, base + lx0 as usize..base + lx1 as usize, ink);
+                        paint_run(Arc::make_mut(&mut tile.pix).as_mut_slice(), &tile.backup, base + lx0 as usize..base + lx1 as usize, ink);
                     }
                 }
             }
@@ -964,7 +1056,7 @@ impl Doc {
                 let idx = (ty * self.tw + tx) as usize;
                 let tile = self.tile_for_write(idx, IRect { x0: lx0, y0: ly, x1: lx1, y1: ly + 1 });
                 let base = (ly * BUF) as usize;
-                paint_run(&mut tile.pix, &tile.backup, base + lx0 as usize..base + lx1 as usize, ink);
+                paint_run(Arc::make_mut(&mut tile.pix).as_mut_slice(), &tile.backup, base + lx0 as usize..base + lx1 as usize, ink);
             }
         }
     }
@@ -1138,15 +1230,12 @@ impl Doc {
         for idx in std::mem::take(&mut self.touched) {
             let Some(tile) = self.tiles[idx].as_mut() else { continue };
             match std::mem::replace(&mut tile.backup, Backup::None) {
-                Backup::Copy(before) => tile.pix = before,
-                Backup::Blank => tile.pix.fill(0),
+                Backup::Copy(before) => tile.pix = Arc::new(before),
+                Backup::Blank => Arc::make_mut(&mut tile.pix).fill(0),
                 Backup::None => continue,
             }
             tile.touch = IRect::EMPTY;
-            bump_pixel_gen();
-            tile.dirty = true;
-            tile.upload = None;
-            tile.damage = IRect::EMPTY; // empty + dirty = the whole tile is new
+            tile.pixel_revision = bump_pixel_gen(); // rollback is a new pixel generation
         }
     }
 
@@ -1297,7 +1386,7 @@ impl Doc {
                 let idx = (ty * self.tw + tx) as usize;
                 let tile = self.tile_for_write(idx, IRect { x0: lx0, y0: ly, x1: lx1, y1: ly + 1 });
                 let base = (ly * BUF) as usize;
-                let dst = &mut tile.pix[base + lx0 as usize..base + lx1 as usize];
+                let dst = &mut Arc::make_mut(&mut tile.pix)[base + lx0 as usize..base + lx1 as usize];
                 if over_existing {
                     for (d, &s) in dst.iter_mut().zip(src) {
                         *d = over(s, *d);
@@ -1489,7 +1578,7 @@ impl Doc {
             for p in e.patches.iter_mut() {
                 let slot = tiles.by_ref().find(|(i, _)| *i == p.tile).map(|(_, s)| s);
                 let tile = slot.and_then(|s| s.as_deref_mut()).expect("patched tile exists");
-                work.push((&mut tile.pix, p));
+                work.push((Arc::make_mut(&mut tile.pix), p));
             }
             if work.len() >= PARALLEL_MIN_ITEMS {
                 par_each(&mut work, |(pix, p)| swap_patch(pix, p));
@@ -1503,12 +1592,10 @@ impl Doc {
         for p in &e.patches {
             bytes += p.data.as_ref().map_or(0, |d| d.len() * 4);
         }
-        for (idx, r) in marks {
+        for (idx, damage) in marks {
             let tile = self.tiles[idx].as_mut().expect("patched tile exists");
-            bump_pixel_gen();
-            tile.dirty = true;
-            tile.upload = None;
-            tile.damage = tile.damage.union(r);
+            tile.damage = tile.damage.union(damage);
+            tile.pixel_revision = bump_pixel_gen();
         }
         if let Some(s) = e.sel.as_mut() {
             self.sel.swap_content(s);
@@ -1533,7 +1620,7 @@ impl Doc {
     /// ordinary, undoable document edit. (Flat areas are converted once: the result for a colour
     /// is remembered.)
     pub fn invert_colors(&mut self) -> bool {
-        use crate::color::{oklch_to_rgb, rgb_to_oklch};
+        use crate::color_math::{oklch_to_rgb, rgb_to_oklch};
         use std::collections::HashMap;
         self.end_stroke();
         self.begin_stroke();
@@ -1541,7 +1628,7 @@ impl Doc {
         let ids: Vec<usize> = self.tiles.iter().enumerate().filter_map(|(i, t)| t.as_ref().map(|_| i)).collect();
         for idx in ids {
             let tile = self.tile_for_write(idx, IRect { x0: 0, y0: 0, x1: BUF, y1: BUF });
-            for value in &mut tile.pix {
+            for value in Arc::make_mut(&mut tile.pix).iter_mut() {
                 let [r, g, b, a] = value.to_ne_bytes();
                 if a == 0 {
                     continue;
@@ -1623,159 +1710,17 @@ impl Doc {
     pub fn duplicate_pixels(&self) -> Doc {
         let mut doc = Doc::new(self.w, self.h);
         for (slot, tile) in doc.tiles.iter_mut().zip(&self.tiles) {
-            *slot = tile.as_ref().map(|t| Box::new(Tile::from_pixels(t.pix.clone())));
+            *slot = tile.as_ref().map(|t| Box::new(Tile {
+                pix: t.pix.clone(),
+                pixel_revision: t.pixel_revision,
+                damage: IRect::EMPTY,
+                backup: Backup::None,
+                touch: IRect::EMPTY,
+            }));
         }
         doc
     }
 
-    // ---- output ------------------------------------------------------------
-
-    /// Prepares, on all cores, the texture bytes of every stale tile in the given tile rectangle
-    /// (inclusive). Call it with the visible tiles right before asking for their textures: the
-    /// per-tile memcpy (330 KB each, more on a border tile) then happens in parallel instead of
-    /// one after another on the UI thread, which is what a huge brush dirties thousands of
-    /// tiles per frame for. Only a few stale tiles: nothing to gain, `tile_texture` does it.
-    pub fn prepare_textures(&mut self, tx0: i32, ty0: i32, tx1: i32, ty1: i32) {
-        let (tw, th, cw, ch) = (self.tw, self.th, self.w, self.h);
-        let (tx0, ty0, tx1, ty1) = (tx0.max(0), ty0.max(0), tx1.min(tw - 1), ty1.min(th - 1));
-        let mut idxs: Vec<usize> = Vec::new();
-        for ty in ty0..=ty1 {
-            for tx in tx0..=tx1 {
-                let i = (ty * tw + tx) as usize;
-                if let Some(t) = self.tiles[i].as_ref() {
-                    if (t.dirty || t.tex.is_none()) && t.upload.is_none() {
-                        idxs.push(i);
-                    }
-                }
-            }
-        }
-        if idxs.len() < PARALLEL_MIN_ITEMS {
-            return;
-        }
-        let made: Vec<glib::Bytes> = {
-            let srcs: Vec<(&[u32], i32, i32)> = idxs
-                .iter()
-                .map(|&i| (self.tiles[i].as_ref().expect("checked above").pix.as_slice(), i as i32 % tw, i as i32 / tw))
-                .collect();
-            par_map(&srcs, |&(pix, tx, ty)| tile_bytes(pix, tx, ty, tw, th, cw, ch))
-        };
-        for (i, b) in idxs.into_iter().zip(made) {
-            self.tiles[i].as_mut().expect("checked above").upload = Some(b);
-        }
-    }
-
-    /// GPU texture for a tile (BUF x BUF, gutter included), rebuilt only if it changed.
-    /// `None` for blank tiles.
-    pub fn tile_texture(&mut self, tx: i32, ty: i32) -> Option<gdk::Texture> {
-        if tx < 0 || ty < 0 || tx >= self.tw || ty >= self.th {
-            return None;
-        }
-        let (tw, th, cw, ch) = (self.tw, self.th, self.w, self.h);
-        let on_border = tx == 0 || ty == 0 || tx == tw - 1 || ty == th - 1;
-        let tile = self.tiles[(ty * self.tw + tx) as usize].as_mut()?;
-        if tile.dirty || tile.tex.is_none() {
-            let bytes = match tile.upload.take() {
-                Some(b) => b, // prepared in parallel by `prepare_textures`
-                None => tile_bytes(&tile.pix, tx, ty, tw, th, cw, ch),
-            };
-            // (gtk4-rs 0.11's builder setters take `self` and return it: chain them.)
-            let mut b = gdk::MemoryTextureBuilder::new()
-                .set_bytes(Some(&bytes))
-                .set_width(BUF)
-                .set_height(BUF)
-                .set_stride((BUF * 4) as usize)
-                .set_format(gdk::MemoryFormat::R8g8b8a8Premultiplied);
-            // GTK 4.16+: say which part of the previous texture this one changes. GTK then only
-            // re-renders (and can re-upload) that part, instead of the whole tile, which at
-            // high zoom is the whole screen.
-            // (Border tiles are uploaded whole: the repeated edge changes with the edge pixels.)
-            if let (Some(old), Some(region), false) = (tile.tex.as_ref(), damage_region(tile.damage), on_border) {
-                b = b.set_update_texture(Some(old)).set_update_region(Some(&region));
-            }
-            tile.tex = Some(b.build());
-            tile.dirty = false;
-            tile.damage = IRect::EMPTY;
-        }
-        tile.tex.clone()
-    }
-
-    /// Nothing painted: every pixel transparent.
-    pub fn is_blank(&self) -> bool {
-        self.tiles.iter().all(|t| t.as_ref().map_or(true, |t| t.pix.iter().all(|&v| v == 0)))
-    }
-
-    /// The layer's pixels as tightly packed straight-alpha RGBA8, w*h*4 bytes (what a file
-    /// holds; the tiles themselves are premultiplied).
-    pub fn to_rgba(&self) -> Vec<u8> {
-        let (w, h) = (self.w as usize, self.h as usize);
-        let mut out = vec![0u8; w * h * 4];
-        let (tw, cw, ch) = (self.tw, self.w, self.h);
-        let pix: Vec<Option<&[u32]>> = self.tiles.iter().map(|t| t.as_ref().map(|t| t.pix.as_slice())).collect();
-        // One band of output rows per row of tiles, each filled by whichever core is free.
-        let mut bands: Vec<(i32, &mut [u8])> =
-            out.chunks_mut(TILE as usize * w * 4).enumerate().map(|(i, c)| (i as i32, c)).collect();
-        par_each(&mut bands, |(ty, band)| {
-            let y0 = *ty * TILE;
-            for tx in 0..tw {
-                let Some(p) = pix[(*ty * tw + tx) as usize] else { continue };
-                let x0 = tx * TILE;
-                for ly in 0..TILE.min(ch - y0) {
-                    for lx in 0..TILE.min(cw - x0) {
-                        let v = p[((ly + GUTTER) * BUF + lx + GUTTER) as usize];
-                        if v == 0 {
-                            continue; // transparent: already zero
-                        }
-                        let [r, g, b, a] = v.to_ne_bytes();
-                        let o = (ly as usize * w + (x0 + lx) as usize) * 4;
-                        band[o..o + 4].copy_from_slice(&unpremultiply(r, g, b, a));
-                    }
-                }
-            }
-        });
-        out
-    }
-
-    /// The drawing composited over white paper: tightly packed RGB8, w*h*3 bytes.
-    /// The layer-stack implementation is used by the application; this single-document helper
-    /// remains available to the document's unit tests.
-    #[cfg(test)]
-    pub fn flatten_rgb(&self) -> Vec<u8> {
-        let (w, h) = (self.w as usize, self.h as usize);
-        // Zeroed lazily by the OS; every band paints itself white on its own core below (a
-        // `vec![255; n]` would memset all of it, up to ~800 MB, on one thread first).
-        let mut out = vec![0u8; w * h * 3];
-        let (tw, th) = (self.tw, self.th);
-        let (cw, ch) = (self.w, self.h);
-        // Plain pixel slices (tiles themselves hold GPU objects and can't cross threads).
-        let pix: Vec<Option<&[u32]>> = self.tiles.iter().map(|t| t.as_ref().map(|t| t.pix.as_slice())).collect();
-        // One band of output rows per row of tiles, each filled by whichever core is free.
-        let mut bands: Vec<(i32, &mut [u8])> =
-            out.chunks_mut(TILE as usize * w * 3).enumerate().map(|(i, c)| (i as i32, c)).collect();
-        debug_assert_eq!(bands.len() as i32, th);
-        par_each(&mut bands, |(ty, band)| {
-            band.fill(255);
-            let y0 = *ty * TILE;
-            for tx in 0..tw {
-                let Some(p) = pix[(*ty * tw + tx) as usize] else { continue };
-                let x0 = tx * TILE;
-                for ly in 0..TILE.min(ch - y0) {
-                    for lx in 0..TILE.min(cw - x0) {
-                        let v = p[((ly + GUTTER) * BUF + lx + GUTTER) as usize];
-                        if v == 0 {
-                            continue; // blank paper: already white
-                        }
-                        let px = v.to_ne_bytes();
-                        let inv = 255 - px[3]; // premultiplied over white: c + (1 - a)
-                        let o = (ly as usize * w + (x0 + lx) as usize) * 3;
-                        band[o] = px[0].saturating_add(inv);
-                        band[o + 1] = px[1].saturating_add(inv);
-                        band[o + 2] = px[2].saturating_add(inv);
-                    }
-                }
-            }
-        });
-        out
-    }
 }
 
 /// The UI-facing description of one layer. Indices are bottom-to-top: 0 is the bottom layer.
@@ -1823,11 +1768,37 @@ struct Layer {
 /// This lets the stroke, transform, fill and undo engines continue to work unchanged while the
 /// renderer composites every visible layer. The stack may hold no layers at all: it is then
 /// just transparent.
+/// Renderer-neutral view of a tile. Pixel storage is shared while preparing an upload; the
+/// renderer owns its GBytes allocation so a displayed texture cannot force document copy-on-write.
+#[derive(Clone, Copy)]
+pub(crate) struct TileRenderMetadata {
+    pub document_id: u64,
+    pub layer_id: u64,
+    pub tile_index: usize,
+    pub revision: u64,
+    pub damage: IRect,
+    pub tile_grid: (i32, i32),
+    pub canvas_size: (i32, i32),
+}
+
+pub struct TileRenderData {
+    pub document_id: u64,
+    pub layer_id: u64,
+    pub tile_index: usize,
+    pub revision: u64,
+    pub damage: IRect,
+    pub pixels: Arc<Vec<u32>>,
+    pub tile_grid: (i32, i32),
+    pub canvas_size: (i32, i32),
+}
+
 pub struct LayerStack {
     layers: Vec<Layer>, // bottom -> top
     active: usize,
     next_id: u64,
     revision: u64,
+    /// Unique identity for this document lifetime; guards late worker results across document swaps.
+    document_id: u64,
     /// Stands in for the selected layer while there are none. It gives the canvas its size and
     /// is never drawn or saved; `ensure_layer` makes a real layer before anything is edited.
     empty: Doc,
@@ -1840,6 +1811,7 @@ impl LayerStack {
             active: 0,
             next_id: 2,
             revision: 1,
+            document_id: next_document_id(),
             empty: Doc::new(w, h),
         }
     }
@@ -1853,6 +1825,7 @@ impl LayerStack {
             active: 1,
             next_id: 3,
             revision: 1,
+            document_id: next_document_id(),
             empty: Doc::new(w, h),
         }
     }
@@ -1878,29 +1851,36 @@ impl LayerStack {
             .collect();
         let next_id = layers.len() as u64 + 1;
         let active = data.active.min(layers.len().saturating_sub(1));
-        LayerStack { layers, active, next_id, revision: 1, empty: Doc::new(w, h) }
+        LayerStack { layers, active, next_id, revision: 1, document_id: next_document_id(), empty: Doc::new(w, h) }
     }
 
-    /// Copy out everything a save needs (see `Snapshot`).
-    pub fn snapshot(&self) -> Snapshot {
-        let (w, h) = (self.active_doc().width(), self.active_doc().height());
-        Snapshot {
-            w: w as u32,
-            h: h as u32,
-            composite: self.composite_rgba(),
-            layers: self
-                .layers
-                .iter()
-                .map(|l| LayerExport {
-                    name: l.name.clone(),
-                    visible: l.visible,
-                    locked: l.locked,
-                    opacity: l.opacity as f32,
-                    rgba: (!l.doc.is_blank()).then(|| l.doc.to_rgba()),
-                })
-                .collect(),
+    /// Capture an immutable, revision-tagged source for an asynchronous save. Tile data is
+    /// shared by reference count; the next edit to a shared tile performs copy-on-write.
+    pub fn snapshot_shared(&self) -> SnapshotSource {
+        let (w, h) = (self.active_doc().width() as u32, self.active_doc().height() as u32);
+        SnapshotSource {
+            w,
+            h,
             active: self.active,
+            state_id: self.state_id(),
+            document_id: self.document_id,
+            document_revision: self.revision,
+            layers: self.layers.iter().map(|layer| LayerSnapshot {
+                name: layer.name.clone(),
+                visible: layer.visible,
+                locked: layer.locked,
+                opacity: layer.opacity,
+                tw: layer.doc.tw as usize,
+                tiles: layer.doc.tiles.iter().map(|tile| tile.as_ref().map(|tile| tile.pix.clone())).collect(),
+            }).collect(),
         }
+    }
+
+    /// Synchronous convenience for tests and non-UI callers. UI saves must use `snapshot_shared`
+    /// and prepare the result on a worker.
+    #[cfg(test)]
+    pub fn snapshot(&self) -> Snapshot {
+        self.snapshot_shared().prepare().expect("snapshot preparation failed")
     }
 
     /// The visible layers composited, as straight-alpha RGBA8: transparency stays transparent.
@@ -1910,6 +1890,7 @@ impl LayerStack {
     /// resolves the visible layer tiles once, skips empty tiles, and distributes independent
     /// output tile-rows across the CPU workers. It deliberately uses the same integer blend
     /// arithmetic as `pixel_at`, so this is an execution optimisation, not a colour change.
+    #[cfg(test)]
     pub fn composite_rgba(&self) -> Vec<u8> {
         let (w, h) = (self.active_doc().width(), self.active_doc().height());
         let (tw, th) = ((w + TILE - 1) / TILE, (h + TILE - 1) / TILE);
@@ -1917,7 +1898,7 @@ impl LayerStack {
         let mut out = vec![0u8; row_bytes * h as usize];
 
         // Keep only plain pixel-slice references in the worker closure. In particular, do not
-        // capture Tile (which also owns GTK texture resources) across worker threads.
+        // capture Tile and its editing/history bookkeeping across worker threads.
         struct CompositeLayer<'a> {
             opacity: f64,
             tiles: Vec<Option<&'a [u32]>>,
@@ -2020,6 +2001,105 @@ impl LayerStack {
         self.layers.len()
     }
 
+    /// Presentation opacity for one layer. Invalid metadata is treated as fully opaque, matching
+    /// the decoder's conservative fallback and keeping NaNs out of GTK opacity nodes.
+    pub fn layer_opacity(&self, index: usize) -> f64 {
+        self.layers.get(index).map_or(1.0, |layer| {
+            if layer.opacity.is_finite() { layer.opacity.clamp(0.0, 1.0) } else { 1.0 }
+        })
+    }
+
+    /// Identity of this document lifetime; distinct from layer and content revisions.
+    pub fn document_id(&self) -> u64 {
+        self.document_id
+    }
+
+    /// Changes only when layer membership/order/visibility metadata changes, not when pixels are
+    /// painted. The renderer uses it to decide when the visible cache membership needs pruning.
+    pub(crate) fn render_structure_stamp(&self) -> u64 {
+        self.revision
+    }
+
+    /// Stable ids used by tests to verify layer identity survives reordering.
+    #[cfg(test)]
+    pub fn layer_ids(&self) -> Vec<u64> {
+        self.layers.iter().map(|layer| layer.id).collect()
+    }
+
+
+
+    /// Cheap revision metadata for renderer cache hits. This avoids cloning an `Arc` for every
+    /// visible tile on frames where only a small subset has changed.
+    pub(crate) fn tile_render_metadata(
+        &self,
+        layer_index: usize,
+        tx: i32,
+        ty: i32,
+    ) -> Option<TileRenderMetadata> {
+        if tx < 0 || ty < 0 {
+            return None;
+        }
+        let layer = self.layers.get(layer_index)?;
+        if !layer.visible || tx >= layer.doc.tw || ty >= layer.doc.th {
+            return None;
+        }
+        let tile_index = (ty * layer.doc.tw + tx) as usize;
+        let tile = layer.doc.tiles.get(tile_index)?.as_ref()?;
+        Some(TileRenderMetadata {
+            document_id: self.document_id,
+            layer_id: layer.id,
+            tile_index,
+            revision: tile.pixel_revision,
+            damage: tile.damage,
+            tile_grid: (layer.doc.tw, layer.doc.th),
+            canvas_size: (layer.doc.w, layer.doc.h),
+        })
+    }
+
+    /// Read-only pixel source for the renderer. Texture creation and caching are deliberately
+    /// owned by the UI/rendering layer, not by `Doc` or `LayerStack`.
+    pub fn tile_render_data(&self, layer_index: usize, tx: i32, ty: i32) -> Option<TileRenderData> {
+        if tx < 0 || ty < 0 {
+            return None;
+        }
+        let layer = self.layers.get(layer_index)?;
+        if !layer.visible {
+            return None;
+        }
+        let doc = &layer.doc;
+        if tx >= doc.tw || ty >= doc.th {
+            return None;
+        }
+        let tile_index = (ty * doc.tw + tx) as usize;
+        let tile = doc.tiles.get(tile_index)?.as_ref()?;
+        Some(TileRenderData {
+            document_id: self.document_id,
+            layer_id: layer.id,
+            tile_index,
+            revision: tile.pixel_revision,
+            damage: tile.damage,
+            pixels: tile.pix.clone(),
+            tile_grid: (doc.tw, doc.th),
+            canvas_size: (doc.w, doc.h),
+        })
+    }
+
+    /// Return renderer data and consume the accumulated damage rectangle. Damage is metadata
+    /// only: keeping it here preserves the document/renderer boundary while allowing GTK to
+    /// submit partial texture updates for small brush edits.
+    pub(crate) fn take_tile_render_data(
+        &mut self,
+        layer_index: usize,
+        tx: i32,
+        ty: i32,
+    ) -> Option<TileRenderData> {
+        let data = self.tile_render_data(layer_index, tx, ty)?;
+        let tile = self.layers.get_mut(layer_index)?
+            .doc.tiles.get_mut(data.tile_index)?.as_deref_mut()?;
+        tile.damage = IRect::EMPTY;
+        Some(data)
+    }
+
     /// Call before an edit: if there is no layer, make one, so that whatever is drawn always has
     /// somewhere to go. True if a layer was made.
     pub fn ensure_layer(&mut self) -> bool {
@@ -2036,7 +2116,9 @@ impl LayerStack {
     pub fn composite_stamp(&self) -> u64 {
         let mut h = PIXEL_GEN.load(AtomicOrdering::Relaxed) ^ self.revision.rotate_left(32);
         for l in &self.layers {
-            h = h.wrapping_mul(0x0000_0100_0000_01B3) ^ (l.id << 1 | l.visible as u64);
+            h = h.wrapping_mul(0x0000_0100_0000_01B3)
+                ^ (l.id << 1 | l.visible as u64)
+                ^ l.opacity.to_bits().rotate_left(17);
         }
         h
     }
@@ -2049,23 +2131,30 @@ impl LayerStack {
     /// a view that shows several canvas pixels per screen pixel. What is outside the canvas is
     /// transparent. Rows are done on all cores, from the tile buffers.
     #[allow(dead_code)]
-    pub fn sample_area(&self, w: usize, h: usize, n: usize, at: impl Fn(f64, f64) -> (f64, f64) + Sync) -> Vec<u8> {
+    pub fn sample_area(&self, w: usize, h: usize, n: usize, at: impl Fn(f64, f64) -> (f64, f64) + Send + Sync) -> Vec<u8> {
         self.sample_area_part(w, h, n, LayerPart::All, at)
     }
 
     /// `sample_area` for only part of the stack: every visible layer, those up to and including the
     /// selected one, or those above it (a floating transform is drawn between the last two).
-    pub fn sample_area_part(&self, w: usize, h: usize, n: usize, part: LayerPart, at: impl Fn(f64, f64) -> (f64, f64) + Sync) -> Vec<u8> {
+    pub fn sample_area_part(&self, w: usize, h: usize, n: usize, part: LayerPart, at: impl Fn(f64, f64) -> (f64, f64) + Send + Sync) -> Vec<u8> {
         let (cw, ch) = (self.width(), self.height());
         let tw = self.tile_grid().0;
         let n = n.clamp(1, 8);
         let active = self.active;
-        let layers: Vec<Vec<Option<&[u32]>>> = self
+        struct SampleLayer<'a> {
+            opacity: f64,
+            tiles: Vec<Option<&'a [u32]>>,
+        }
+        let layers: Vec<SampleLayer<'_>> = self
             .layers
             .iter()
             .enumerate()
             .filter(|(i, l)| l.visible && part.includes(*i, active))
-            .map(|(_, l)| l.doc.tiles.iter().map(|t| t.as_ref().map(|t| t.pix.as_slice())).collect())
+            .map(|(_, l)| SampleLayer {
+                opacity: l.opacity.clamp(0.0, 1.0),
+                tiles: l.doc.tiles.iter().map(|t| t.as_ref().map(|t| t.pix.as_slice())).collect(),
+            })
             .collect();
         // The sub-samples of one pixel, as offsets from its middle (in pixels): n x n, evenly spread.
         let offsets: Vec<f64> = (0..n).map(|k| (k as f64 + 0.5) / n as f64 - 0.5).collect();
@@ -2092,8 +2181,13 @@ impl LayerStack {
                         let px = ((y - ty * TILE + GUTTER) * BUF + (x - tx * TILE + GUTTER)) as usize;
                         let mut out = [0u32; 4];
                         for layer in &layers {
-                            let Some(pix) = layer[ti] else { continue };
-                            let src = pix[px].to_ne_bytes();
+                            let Some(pix) = layer.tiles[ti] else { continue };
+                            let mut src = pix[px].to_ne_bytes();
+                            if layer.opacity < 1.0 {
+                                for channel in &mut src {
+                                    *channel = (*channel as f64 * layer.opacity).round() as u8;
+                                }
+                            }
                             if src[3] == 0 {
                                 continue;
                             }
@@ -2129,20 +2223,6 @@ impl LayerStack {
 
     pub fn visible_layer_indices(&self) -> Vec<usize> {
         self.layers.iter().enumerate().filter_map(|(i, l)| l.visible.then_some(i)).collect()
-    }
-
-    pub fn prepare_visible_textures(&mut self, tx0: i32, ty0: i32, tx1: i32, ty1: i32) {
-        for layer in &mut self.layers {
-            if layer.visible {
-                layer.doc.prepare_textures(tx0, ty0, tx1, ty1);
-            }
-        }
-    }
-
-    pub fn layer_tile_texture(&mut self, index: usize, tx: i32, ty: i32) -> Option<gdk::Texture> {
-        let layer = self.layers.get_mut(index)?;
-        if !layer.visible { return None; }
-        layer.doc.tile_texture(tx, ty)
     }
 
     /// The visible layers composited over transparency (premultiplied RGBA). With no visible
@@ -2318,9 +2398,11 @@ impl LayerStack {
         merged.sel = below.doc.sel.clone();
         if below.opacity < 1.0 {
             for tile in merged.tiles.iter_mut().flatten() {
-                for p in &mut tile.pix {
+                for p in Arc::make_mut(&mut tile.pix).iter_mut() {
                     *p = faded(*p, below.opacity);
                 }
+                tile.damage = IRect { x0: 0, y0: 0, x1: BUF, y1: BUF };
+                tile.pixel_revision = bump_pixel_gen();
             }
         }
         // Every pixel of a tile buffer (gutter included) is blended on its own, so the gutters
@@ -2328,12 +2410,11 @@ impl LayerStack {
         for (slot, up) in merged.tiles.iter_mut().zip(&above.doc.tiles) {
             let Some(up) = up else { continue };
             let tile = slot.get_or_insert_with(|| Box::new(Tile::blank()));
-            for (dst, &src) in tile.pix.iter_mut().zip(&up.pix) {
+            for (dst, &src) in Arc::make_mut(&mut tile.pix).iter_mut().zip(up.pix.iter()) {
                 *dst = over(faded(src, above.opacity), *dst);
             }
-            tile.dirty = true;
-            tile.damage = IRect::EMPTY;
-            tile.upload = None;
+            tile.damage = IRect { x0: 0, y0: 0, x1: BUF, y1: BUF };
+            tile.pixel_revision = bump_pixel_gen();
         }
         bump_pixel_gen();
         self.layers[index - 1].doc = merged;
@@ -3026,42 +3107,6 @@ mod tests {
         assert!(!d.flood_fill(5, 5, Ink { pixel: 0, alpha: 128, set: false }));
     }
 
-    /// Border tiles get the canvas edge repeated outside it; inner gutters are left alone.
-    #[test]
-    fn outside_the_canvas_repeats_the_edge_pixels() {
-        let at = |x: i32, y: i32| (y * BUF + x) as usize;
-        // Canvas 300 x 260 = 2 x 2 tiles; tile (1,1) holds canvas x 256..300 and y 256..260.
-        let (rx, ry) = (GUTTER + 44, GUTTER + 4); // first buffer column / row outside the canvas
-        let mut b = vec![0u32; (BUF * BUF) as usize];
-        for y in 0..ry {
-            for x in 0..rx {
-                b[at(x, y)] = 1 + (y * 1000 + x) as u32;
-            }
-        }
-        clamp_outside(&mut b, 1, 1, 2, 2, 300, 260);
-        assert_eq!(b[at(rx, 5)], b[at(rx - 1, 5)]);
-        assert_eq!(b[at(BUF - 1, 5)], b[at(rx - 1, 5)]);
-        assert_eq!(b[at(7, ry)], b[at(7, ry - 1)]);
-        assert_eq!(b[at(7, BUF - 1)], b[at(7, ry - 1)]);
-        assert_eq!(b[at(BUF - 1, BUF - 1)], b[at(rx - 1, ry - 1)]); // corner
-        assert_eq!(b[at(0, 0)], 1); // this tile's left/top gutter is real neighbour data
-        assert_eq!(b[at(3, 3)], 1 + (3 * 1000 + 3) as u32);
-
-        // Tile (0,0): its left and top gutter lie outside the canvas; the right and bottom do not.
-        let mut t = vec![0u32; (BUF * BUF) as usize];
-        for y in GUTTER..BUF {
-            for x in GUTTER..BUF {
-                t[at(x, y)] = 1 + (y * 1000 + x) as u32;
-            }
-        }
-        let keep = t[at(BUF - 1, BUF - 1)];
-        clamp_outside(&mut t, 0, 0, 2, 2, 300, 260);
-        assert_eq!(t[at(0, 40)], t[at(GUTTER, 40)]);
-        assert_eq!(t[at(40, 0)], t[at(40, GUTTER)]);
-        assert_eq!(t[at(0, 0)], t[at(GUTTER, GUTTER)]);
-        assert_eq!(t[at(BUF - 1, BUF - 1)], keep);
-    }
-
     #[test]
     fn rgba_roundtrip_is_exact_over_white() {
         let (w, h) = (150, 140);
@@ -3299,6 +3344,36 @@ mod layer_file_tests {
     }
 
     #[test]
+    fn layer_opacity_accessor_sanitizes_invalid_values() {
+        let mut stack = LayerStack::new(2, 2);
+        stack.layers[0].opacity = 0.25;
+        assert_eq!(stack.layer_opacity(0), 0.25);
+        stack.layers[0].opacity = f64::NAN;
+        assert_eq!(stack.layer_opacity(0), 1.0);
+        assert_eq!(stack.layer_opacity(1), 1.0);
+    }
+
+    #[test]
+    fn viewport_sampling_applies_layer_opacity_like_pixel_compositing() {
+        let rgba = [200u8, 100, 50, 128].repeat(4);
+        let stack = LayerStack::from_data(StackData {
+            w: 2,
+            h: 2,
+            layers: vec![LayerData {
+                name: "Translucent".into(),
+                visible: true,
+                locked: false,
+                opacity: 0.5,
+                pixels: data_from_rgba(2, 2, &rgba),
+            }],
+            active: 0,
+        });
+        let expected = stack.pixel_at(0, 0).to_ne_bytes();
+        let sampled = stack.sample_area_part(1, 1, 1, LayerPart::All, |_, _| (0.0, 0.0));
+        assert_eq!(&sampled[..4], &expected);
+    }
+
+    #[test]
     fn tile_parallel_composite_matches_pixel_reference() {
         let (w, h) = (620usize, 530usize);
         let layers = vec![
@@ -3338,6 +3413,80 @@ mod layer_file_tests {
     }
 
     #[test]
+    fn tile_damage_is_consumed_by_renderer_and_republished_for_undo() {
+        let mut stack = LayerStack::new(64, 64);
+        stack.begin_stroke();
+        stack.fill_rect(IRect { x0: 4, y0: 5, x1: 12, y1: 13 }, INK);
+        assert!(stack.end_stroke());
+
+        let dirty = stack.tile_render_data(0, 0, 0).expect("painted tile").damage;
+        assert!(dirty.x1 > dirty.x0 && dirty.y1 > dirty.y0);
+        let _prepared = stack.take_tile_render_data(0, 0, 0).expect("renderer source");
+        assert_eq!(stack.tile_render_data(0, 0, 0).expect("tile remains").damage, IRect::EMPTY);
+
+        assert!(stack.undo());
+        let undone = stack.tile_render_data(0, 0, 0).expect("undo leaves tile allocated").damage;
+        assert!(undone.x1 > undone.x0 && undone.y1 > undone.y0);
+    }
+
+    #[test]
+    fn shared_snapshot_is_immutable_and_copy_on_write_after_capture() {
+        let mut stack = LayerStack::new(32, 32);
+        stack.begin_stroke();
+        stack.fill_rect(IRect { x0: 0, y0: 0, x1: 4, y1: 4 }, INK);
+        assert!(stack.end_stroke());
+
+        let before_state = stack.state_id();
+        let before_stamp = stack.composite_stamp();
+        let before_tile = stack.tile_render_data(0, 0, 0).expect("painted tile");
+        let before_revision = before_tile.revision;
+        let snapshot = stack.snapshot_shared();
+        assert_eq!(snapshot.state_id(), before_state);
+        assert_eq!(snapshot.document_id(), stack.document_id());
+        assert_eq!(snapshot.document_revision(), stack.revision);
+        let shared_pixels = snapshot.layers[0].tiles[0].as_ref().expect("shared tile").clone();
+        assert!(std::sync::Arc::ptr_eq(
+            &shared_pixels,
+            &stack.layers[0].doc.tiles[0].as_ref().expect("live tile").pix,
+        ));
+
+        // The live document mutates the tile; copy-on-write must preserve the captured source.
+        stack.begin_stroke();
+        stack.fill_rect(IRect { x0: 8, y0: 8, x1: 12, y1: 12 }, 0x0202_0202);
+        assert!(stack.end_stroke());
+        let after_tile = stack.tile_render_data(0, 0, 0).expect("still-painted tile");
+        assert_ne!(after_tile.revision, before_revision);
+        assert!(!std::sync::Arc::ptr_eq(
+            &shared_pixels,
+            &stack.layers[0].doc.tiles[0].as_ref().expect("updated tile").pix,
+        ));
+        assert_ne!(stack.composite_stamp(), before_stamp);
+        assert_ne!(stack.state_id(), before_state);
+
+        let prepared = snapshot.prepare().expect("worker-side snapshot preparation");
+        assert_eq!(prepared.composite.data().len(), 32 * 32 * 4);
+        let old_layer = prepared.layers[0].rgba.as_ref().expect("non-empty layer");
+        assert_eq!(&old_layer.data()[0..4], &[255, 255, 255, 1]);
+        assert_eq!(&old_layer.data()[(8 * 32 + 8) * 4..(8 * 32 + 8) * 4 + 4], &[0, 0, 0, 0]);
+        assert_eq!(&prepared.composite.data()[(8 * 32 + 8) * 4..(8 * 32 + 8) * 4 + 4], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn tile_revisions_change_on_write_but_layer_ids_survive_reordering() {
+        let mut stack = LayerStack::new(32, 32);
+        stack.begin_stroke();
+        stack.fill_rect(IRect { x0: 1, y0: 1, x1: 2, y1: 2 }, INK);
+        assert!(stack.end_stroke());
+        let layer_id = stack.layers()[0].id;
+        let revision = stack.tile_render_data(0, 0, 0).unwrap().revision;
+        stack.begin_stroke();
+        stack.fill_rect(IRect { x0: 3, y0: 3, x1: 4, y1: 4 }, INK);
+        assert!(stack.end_stroke());
+        assert_ne!(stack.tile_render_data(0, 0, 0).unwrap().revision, revision);
+        assert_eq!(stack.layer_ids(), vec![layer_id]);
+    }
+
+    #[test]
     fn layers_come_back_from_a_file_exactly() {
         let (w, h) = (300usize, 270usize); // more than one tile each way
         let mut stack = LayerStack::new(w as i32, h as i32);
@@ -3355,7 +3504,7 @@ mod layer_file_tests {
         let snap = stack.snapshot();
         assert_eq!((snap.w, snap.h, snap.layers.len(), snap.active), (w as u32, h as u32, 3, 1));
         assert!(snap.layers[1].rgba.is_none(), "an empty layer is saved as empty");
-        assert_eq!(snap.composite.len(), w * h * 4);
+        assert_eq!(snap.composite.data().len(), w * h * 4);
 
         let data = StackData {
             w: w as i32,
@@ -3369,7 +3518,7 @@ mod layer_file_tests {
                     locked: l.locked,
                     opacity: l.opacity,
                     pixels: match l.rgba {
-                        Some(px) => data_from_rgba(w as i32, h as i32, &px),
+                        Some(px) => data_from_rgba(w as i32, h as i32, px.data()),
                         None => DocData::blank(w as i32, h as i32),
                     },
                 })

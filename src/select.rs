@@ -13,7 +13,7 @@
 
 use crate::doc::TILE;
 use crate::raster::IRect;
-use gtk4::glib;
+use std::time::{Duration, Instant};
 
 const WORDS_PER_ROW: usize = TILE as usize / 64;
 const MASK_WORDS: usize = WORDS_PER_ROW * TILE as usize;
@@ -39,7 +39,7 @@ pub struct Selection {
     /// The outer boundary of the selection as polylines (see `rebuild_contour`).
     contour: Vec<Vec<(f32, f32)>>,
     version: u64,
-    changed_at: i64,
+    changed_at: Instant,
 }
 
 impl Selection {
@@ -55,7 +55,7 @@ impl Selection {
             shapes: Vec::new(),
             contour: Vec::new(),
             version: 0,
-            changed_at: 0,
+            changed_at: Instant::now(),
         }
     }
 
@@ -136,9 +136,9 @@ impl Selection {
         self.version
     }
 
-    /// When it last changed (`glib::monotonic_time`, microseconds): the glint plays from there.
-    pub fn changed_at(&self) -> i64 {
-        self.changed_at
+    /// Time since the selection last changed; used by the presentation layer for its glint.
+    pub fn changed_age(&self) -> Duration {
+        self.changed_at.elapsed()
     }
 
     pub fn shapes(&self) -> &[Vec<(f32, f32)>] {
@@ -153,13 +153,13 @@ impl Selection {
     /// freshly constructed mask may otherwise coincidentally have the same small version number.
     pub(crate) fn set_version_after(&mut self, previous: u64) {
         self.version = previous.wrapping_add(1);
-        self.changed_at = glib::monotonic_time();
+        self.changed_at = Instant::now();
     }
 
     fn changed(&mut self) {
         self.active = self.all || self.tiles.iter().any(|t| !matches!(t, TileMask::Empty));
         self.version += 1;
-        self.changed_at = glib::monotonic_time();
+        self.changed_at = Instant::now();
     }
 
     /// Exchanges everything that makes up the selection with `other` (a snapshot of the same
@@ -172,7 +172,7 @@ impl Selection {
         std::mem::swap(&mut self.shapes, &mut other.shapes);
         std::mem::swap(&mut self.contour, &mut other.contour);
         self.version += 1; // cached paths are stale now
-        self.changed_at = glib::monotonic_time();
+        self.changed_at = Instant::now();
     }
 
     /// Roughly how much memory this selection takes (what a history snapshot costs).

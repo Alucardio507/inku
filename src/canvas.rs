@@ -263,6 +263,8 @@ impl Resize {
 /// Everything mutable lives here, behind one RefCell.
 pub(crate) struct State {
     doc: LayerStack,
+    /// Disposable GTK textures derived from the document's renderer-neutral tile storage.
+    tile_cache: crate::render::TileTextureCache,
     view: View,
     view_ready: bool,
     /// The view is still the automatic "fit the window" one (until the user zooms or pans).
@@ -780,6 +782,7 @@ impl State {
         settings[Tool::Blend.index()].brush.hardness = 0.4; // a soft finger, not a stamp
         State {
             doc,
+            tile_cache: crate::render::TileTextureCache::default(),
             view: View::new(DEFAULT_W as f64, DEFAULT_H as f64),
             view_ready: false,
             fit: true,
@@ -1351,7 +1354,7 @@ impl State {
     }
 
     /// How long a horizontal and a vertical edge of the box look on screen.
-    fn edge_lengths(&self, xf: &crate::transform::Xf) -> (f64, f64) {
+    fn edge_lengths(&self, xf: &crate::geometry::Xf) -> (f64, f64) {
         let v = self.view;
         let len = |a: (f64, f64), b: (f64, f64)| ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt();
         let corners = xf.corners().map(|p| v.to_screen(p.0, p.1));
@@ -2181,19 +2184,31 @@ impl State {
         let ty0 = ((ay / t).floor() as i32).max(0);
         let ty1 = ((by / t).floor() as i32).min(th - 1);
 
-        // Build the texture bytes of every stale visible tile on all cores before the loop asks for
-        // them (a huge brush dirties thousands of tiles per frame).
+        // Presentation resources are cached here, outside the document's authoritative data.
         let layer_order = self.doc.visible_layer_indices();
         let active_layer = self.doc.active_index();
-        if aligned {
-            // (A rolled view is drawn from the pixels directly: see `draw_rolled`.)
-            self.doc.prepare_visible_textures(tx0, ty0, tx1, ty1);
-        }
+        // Mip textures keep zoomed-out views within the bounded per-tile byte budget. Only if the
+        // visible set still exceeds that budget do we use the cached viewport compositor.
+        let tile_mip = crate::render::texture_mip_factor(v.zoom, v.dpi);
+        let tile_smooth = self.filter == FilterMode::Smooth;
+        let tile_aligned = if aligned {
+            self.tile_cache.prepare_visible_tiles(
+                &mut self.doc,
+                tx0,
+                ty0,
+                tx1,
+                ty1,
+                tile_mip,
+                tile_smooth,
+            )
+        } else {
+            false
+        };
 
         let filter = self.scaling_filter();
         let (buf, gut) = (doc::BUF as f64, doc::GUTTER as f64);
 
-        if aligned {
+        if tile_aligned {
             // Rolled by a multiple of 90 degrees (or not at all): tile edges are snapped to whole
             // device pixels, and each texture is turned and mirrored about its own centre.
             let turned_or_mirrored = v.angle != 0.0 || v.flip_x || v.flip_y;
@@ -2209,9 +2224,13 @@ impl State {
                 self.draw_floating(snap);
             }
             for &layer_index in &layer_order {
+                let layer_opacity = self.doc.layer_opacity(layer_index);
+                if layer_opacity < 1.0 {
+                    snap.push_opacity(layer_opacity);
+                }
                 for ty in ty0..=ty1 {
                     for tx in tx0..=tx1 {
-                        let Some(tex) = self.doc.layer_tile_texture(layer_index, tx, ty) else { continue };
+                        let Some(tex) = self.tile_cache.tile_texture(&self.doc, layer_index, tx, ty) else { continue };
                         // The tile's canvas rect, and where it lands on screen (snapped to whole
                         // *device* pixels, which on a 125% screen are not whole logical ones;
                         // neighbours share the exact same snapped edge: no gaps, no overlap, no seam).
@@ -2260,12 +2279,16 @@ impl State {
                         snap.pop();
                     }
                 }
+                if layer_opacity < 1.0 {
+                    snap.pop();
+                }
                 if float_after == Some(layer_index) {
                     self.draw_floating(snap);
                 }
             }
         } else {
-            // Rolled by some other angle: nothing lines up with the screen's pixels. See `draw_rolled`.
+            // Used for arbitrary rotations and, as a last resort, when even reduced visible tile
+            // textures exceed the bounded byte budget. The cached viewport image avoids tile churn.
             self.draw_rolled(snap, region);
         }
         // (The floating transform was drawn above, between the layers it belongs between.)
@@ -2279,8 +2302,7 @@ impl State {
         if !sel.is_active() || self.transform.is_some() {
             return; // (while it floats, the transform draws the selection's outline itself)
         }
-        let now_us = glib::monotonic_time();
-        let age = (now_us - sel.changed_at()) as f32 / 1_000_000.0;
+        let age = sel.changed_age().as_secs_f32();
         if self.sel_cache.as_ref().map_or(true, |c| c.version != sel.version()) {
             self.sel_cache = Some(build_sel_cache(sel, self.doc.width(), self.doc.height()));
         }
@@ -3159,8 +3181,10 @@ glib::wrapper! {
 
 /// A copy of the drawing (the picture and every layer), ready to hand to a worker thread.
 pub struct Export {
-    pub image: doc::Snapshot,
+    /// Immutable shared tile snapshot. Preparing full-resolution buffers is deferred to the save worker.
+    pub image: doc::SnapshotSource,
     pub state_id: u64,
+    pub document_id: u64,
 }
 
 impl InkCanvas {
@@ -3617,13 +3641,22 @@ impl InkCanvas {
     /// Flatten the drawing onto white paper (for saving).
     pub fn export(&self) -> Export {
         let st = self.imp().state.borrow();
-        Export { image: st.doc.snapshot(), state_id: st.doc.state_id() }
+        let image = st.doc.snapshot_shared();
+        let state_id = image.state_id();
+        let document_id = image.document_id();
+        Export { image, state_id, document_id }
     }
 
-    pub fn mark_saved(&self, state_id: u64) {
-        self.imp().state.borrow_mut().saved_id = state_id;
+    pub fn mark_saved(&self, document_id: u64, state_id: u64) -> bool {
+        let mut st = self.imp().state.borrow_mut();
+        if st.doc.document_id() != document_id {
+            return false; // a late save from a document that has since been replaced
+        }
+        st.saved_id = state_id;
+        drop(st);
         self.notify_changed();
         crate::perf::trim_memory_soon(); // the flattened copy used for saving is gone now
+        true
     }
 
     /// Replace the whole document (open). History starts fresh; the view is re-centred.
@@ -4262,6 +4295,7 @@ impl InkCanvas {
             let mut st = self.imp().state.borrow_mut();
             // The old drawing (every tile, texture and undo patch) is freed right here.
             st.doc = doc;
+            st.tile_cache.clear();
             st.transform = None; // (its lifted pixels belonged to the old drawing)
             st.notice = None;
             st.pulses.clear();
