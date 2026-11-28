@@ -50,7 +50,8 @@ const DEFAULT_EDGE: Edge = Edge::Right;
 const MARGIN: f64 = 12.0;
 /// The dock stays at least this far from the top and bottom of the window.
 const MIN_GAP: f64 = 48.0;
-/// Preferred height as a share of the window height, and the most it ever gets.
+/// Preferred height as a share of the window height. `MAX_H` caps discretionary space, but
+/// the dock may exceed it when GTK reports that its controls need more room.
 const HEIGHT_FRAC: f64 = 0.72;
 const MAX_H: f64 = 620.0;
 /// Closer to the window edge than this, the dock is fully out.
@@ -417,9 +418,14 @@ window.csd {
 /// width (less than the full width while it slides), `natural_h` its preferred content height.
 fn dock_rect(edge: Edge, w: f64, h: f64, dw: f64, natural_h: f64) -> (f64, f64, f64, f64) {
     let safe_room = (h - 2.0 * MIN_GAP).max(0.0);
-    let preferred = (h * HEIGHT_FRAC).max(natural_h).min(MAX_H);
-    // Preserve the breathing room when the panel fits; if it does not, use the otherwise
-    // empty edge margin before clipping controls. Never allocate beyond the window itself.
+    // MAX_H limits discretionary height, not the space GTK says the controls require. The
+    // previous unconditional `.min(MAX_H)` could allocate 620px to a box whose minimum was
+    // 633px (the two dock sliders plus the controls), producing a GTK critical on every layout.
+    // Keep at least the natural content height whenever the window can fit it; only borrow the
+    // top/bottom breathing room when necessary. If the window itself is shorter than the content,
+    // use all available height rather than positioning the dock outside the window.
+    let content_min = natural_h.min(h.max(0.0));
+    let preferred = (h * HEIGHT_FRAC).max(natural_h).min(MAX_H).max(content_min);
     let dh = if preferred <= safe_room { preferred } else { preferred.min(h.max(0.0)) };
     let y = ((h - dh) * 0.5).max(0.0).round();
     let x = match edge {
@@ -2491,6 +2497,10 @@ mod tests {
         assert_eq!(h_tall, 560.0);
         assert_eq!(y_tall, 20.0);
         let (_, _, _, capped) = dock_rect(Edge::Right, 1000.0, 900.0, 84.0, MAX_H + 40.0);
-        assert_eq!(capped, MAX_H);
+        assert_eq!(capped, MAX_H + 40.0);
+        // Regression: a 633px GTK minimum must not be squeezed into the old 620px cap.
+        let (_, y_minimum, _, minimum_fit) = dock_rect(Edge::Right, 1280.0, 800.0, 104.0, 633.0);
+        assert_eq!(minimum_fit, 633.0);
+        assert!(y_minimum >= 0.0 && y_minimum + minimum_fit <= 800.0);
     }
 }
