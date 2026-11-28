@@ -49,7 +49,7 @@ pub const DEFAULT_W: i32 = 4096;
 pub const DEFAULT_H: i32 = 4096;
 const BACKDROP: (f32, f32, f32) = (0.13, 0.13, 0.14);
 /// What transparent canvas looks like (just above the backdrop, so the canvas stays visible).
-const TRANSPARENT: (f32, f32, f32) = (0.20, 0.20, 0.215);
+pub(crate) const TRANSPARENT: (f32, f32, f32) = (0.20, 0.20, 0.215);
 /// How long (ms) the right button must be held before the temporary eyedropper arms. A plain
 /// right-click (which opens the colour wheel on release) is well under this.
 const RIGHT_HOLD_MS: u64 = 300;
@@ -61,17 +61,23 @@ const PICKER_FADE_IN: f32 = 0.14;
 /// ebbs in one slow, even motion, and at the dimmest moment it is gone, so the canvas can be
 /// seen as it will render.
 const CHECKER_CELL: f32 = 14.0;
-const CHECKER_LIGHT: f32 = 0.045;
-const CHECKER_DARK: f32 = 0.12;
+pub(crate) const CHECKER_LIGHT: f32 = 0.045;
+pub(crate) const CHECKER_DARK: f32 = 0.12;
 const CHECKER_PERIOD_S: f64 = 12.0;
 /// While only the checkerboard is animating, redraw at about this rate (it is a slow fade).
-const CHECKER_FRAME_US: i64 = 40_000;
+pub(crate) const CHECKER_FRAME_US: i64 = 40_000;
 
 /// 0 (checkerboard invisible) .. 1 (fully shown) at time `now_us`: a plain cosine, so it is
 /// always moving, eases at both turning points and has no flat stretch anywhere.
 fn checker_fade(now_us: i64) -> f32 {
     let t = now_us as f64 / 1_000_000.0 / CHECKER_PERIOD_S;
     (0.5 - 0.5 * (std::f64::consts::TAU * t).cos()) as f32
+}
+
+/// The dock's thumbnails use the same slow alpha-checker breathing cycle as the canvas.
+/// Keeping the clock in one place makes transparency previews feel like part of the same view.
+pub(crate) fn transparency_checker_fade() -> f64 {
+    checker_fade(glib::monotonic_time()) as f64
 }
 
 /// Paint the checkerboard over `rect` (anchored at its top-left corner) with squares `cell` wide.
@@ -2744,13 +2750,17 @@ mod imp {
         pub(crate) on_change: RefCell<Option<Rc<dyn Fn()>>>,
         /// Called when the active tool or a tool's size/opacity changes (the dock listens).
         pub(crate) on_tool: RefCell<Vec<Rc<dyn Fn()>>>,
+        /// Called when the camera moves, zooms, rolls or mirrors (the dock navigator listens).
+        pub(crate) on_view: RefCell<Vec<Rc<dyn Fn()>>>,
+        /// Called while pixels are changing, so visible layer/navigator previews can refresh.
+        pub(crate) on_preview: RefCell<Vec<Rc<dyn Fn()>>>,
         /// Called with the pointer position (widget coordinates) on a right click.
         pub(crate) on_color: RefCell<Option<Rc<dyn Fn(f64, f64)>>>,
     }
 
     impl Default for InkCanvas {
         fn default() -> Self {
-            Self { state: RefCell::new(State::new()), on_change: RefCell::new(None), on_tool: RefCell::new(Vec::new()), on_color: RefCell::new(None) }
+            Self { state: RefCell::new(State::new()), on_change: RefCell::new(None), on_tool: RefCell::new(Vec::new()), on_view: RefCell::new(Vec::new()), on_preview: RefCell::new(Vec::new()), on_color: RefCell::new(None) }
         }
     }
 
@@ -2856,6 +2866,7 @@ mod imp {
             // changes when the window is dragged to another monitor): tile edges snap to these.
             let dpi = obj.native().and_then(|n| n.surface()).map_or(1.0, |s| s.scale()).max(1.0);
             let mut st = self.state.borrow_mut();
+            let size_changed = st.last_size != (w, h);
             st.view.dpi = dpi;
             st.sync_size(w, h);
             let cursor = st.cursor_spec();
@@ -2899,6 +2910,10 @@ mod imp {
                 let label = obj.create_pango_layout(None);
                 st.draw_notice(snapshot, &label, (w, h));
             }
+            drop(st);
+            if size_changed {
+                obj.notify_view_changed();
+            }
         }
     }
 
@@ -2937,6 +2952,7 @@ mod imp {
 
             let mut committed = false;
             let mut cursor_changed = false;
+            let mut view_changed = false;
             let tool_changed;
             let mut color_request = None;
             let mut right_hold_generation = None;
@@ -2996,14 +3012,17 @@ mod imp {
                         // Come back at the pointer's real position, not where it was last seen
                         // (the cursor would flash at the old spot until the first motion).
                         st.inside = true;
+                        cursor_changed = true; // re-apply the hidden/custom system cursor on re-entry
                         if let Some((_, _, wx, wy)) = pos {
                             st.pointer = (wx, wy);
                         }
                     }
                     E::LeaveNotify | E::ProximityOut => {
-                        if st.mode == Mode::Idle {
-                            st.inside = false;
-                        }
+                        // A draw/pan may keep running until the matching release is observed, but
+                        // the brush preview belongs only under the pointer. Leaving for a popup
+                        // must not strand a second, painted cursor on the canvas under the real one.
+                        st.inside = false;
+                        cursor_changed = true;
                         // A right-hold is a canvas gesture. Leaving the canvas cancels it so a
                         // delayed timer cannot arm the picker after the button is released over
                         // the dock or another widget. A picker armed from the wheel is unaffected.
@@ -3021,6 +3040,7 @@ mod imp {
                         }
                     }
                     E::ProximityIn => {
+                        cursor_changed = true;
                         if let Some((_, _, wx, wy)) = pos {
                             st.pointer = (wx, wy);
                             st.inside = true;
@@ -3035,7 +3055,11 @@ mod imp {
                         if let Some((sx, sy, wx, wy)) = pos {
                             // Motion over the canvas means the pointer is in it, even if the
                             // Enter that should have said so never came (focus changes can eat it).
+                            let was_inside = st.inside;
                             st.inside = true;
+                            if !was_inside {
+                                cursor_changed = true; // restore the hidden cursor after a missed Enter
+                            }
                             let (dx, dy) = (wx - sx, wy - sy);
                             let mut samples: Vec<Sample> = Vec::new();
                             if matches!(st.mode, Mode::Draw | Mode::Lasso) {
@@ -3046,7 +3070,9 @@ mod imp {
                                 }
                             }
                             samples.push((wx, wy, pressure_now()));
+                            let was_panning = st.mode == Mode::Pan;
                             st.motion(&samples);
+                            view_changed |= was_panning;
                         }
                     }
                     E::ButtonPress => {
@@ -3124,6 +3150,9 @@ mod imp {
             obj.queue_draw();
             if committed {
                 obj.notify_changed();
+            }
+            if view_changed {
+                obj.notify_view_changed();
             }
             if tool_changed {
                 obj.notify_changed(); // the title shows the tool
@@ -3207,6 +3236,20 @@ impl InkCanvas {
         if let Some(cb) = cb {
             cb();
         }
+        self.notify_preview_changed();
+    }
+
+    /// Subscribe to pixel/layer content changes so disposable UI previews can be refreshed
+    /// when a document edit is committed or its layer structure changes.
+    pub fn connect_preview_changed<F: Fn() + 'static>(&self, f: F) {
+        self.imp().on_preview.borrow_mut().push(Rc::new(f));
+    }
+
+    fn notify_preview_changed(&self) {
+        let listeners = self.imp().on_preview.borrow().clone();
+        for f in listeners {
+            f();
+        }
     }
 
     /// Be told whenever the active tool, or the size or opacity of a tool, changes.
@@ -3216,6 +3259,18 @@ impl InkCanvas {
 
     fn notify_tool_changed(&self) {
         let listeners = self.imp().on_tool.borrow().clone(); // no borrow held while they run
+        for f in listeners {
+            f();
+        }
+    }
+
+    /// Subscribe to camera movement without forcing the dock to rebuild its tool controls.
+    pub fn connect_view_changed<F: Fn() + 'static>(&self, f: F) {
+        self.imp().on_view.borrow_mut().push(Rc::new(f));
+    }
+
+    fn notify_view_changed(&self) {
+        let listeners = self.imp().on_view.borrow().clone();
         for f in listeners {
             f();
         }
@@ -3528,6 +3583,7 @@ impl InkCanvas {
         }
         self.queue_draw();
         self.notify_changed(); // (the zoom is in the title)
+        self.notify_view_changed();
     }
 
     /// Ctrl+Shift+wheel: roll the view around the middle of the window (scrolling down turns
@@ -3540,6 +3596,7 @@ impl InkCanvas {
             st.fit = false;
         }
         self.queue_draw();
+        self.notify_view_changed();
     }
 
     /// Mirror the view: horizontally (M) or vertically (Shift+M), around the cursor when it is over
@@ -3562,6 +3619,7 @@ impl InkCanvas {
         }
         self.queue_draw();
         self.notify_changed(); // (the mirror state is in the title)
+        self.notify_view_changed();
     }
 
     /// Wheel zoom around `at` (the wheel event's own position), else the last known pointer.
@@ -3577,6 +3635,7 @@ impl InkCanvas {
         }
         self.queue_draw();
         self.notify_changed(); // (the zoom is in the title)
+        self.notify_view_changed();
     }
 
     /// Ctrl+wheel: scale the active brush, including while drawing. The in-progress stroke
@@ -3907,6 +3966,9 @@ impl InkCanvas {
             st.right_down = false;
             st.right_picking = false;
             st.right_generation = st.right_generation.wrapping_add(1);
+            // Focus changes can happen while GTK is transferring a popover grab. Do not leave
+            // the custom brush preview painted at its old position when the pointer is elsewhere.
+            st.inside = false;
             let button = st.button;
             st.release(button) // (does nothing when idle)
         };
@@ -4055,6 +4117,68 @@ impl InkCanvas {
     /// Current layer stack, in bottom-to-top order.
     pub fn layers(&self) -> Vec<LayerInfo> {
         self.imp().state.borrow().doc.layers()
+    }
+
+    /// Cheap revision token for an individual cropped layer preview.
+    pub fn layer_preview_stamp(&self, index: usize) -> Option<u64> {
+        self.imp().state.borrow().doc.layer_preview_stamp(index)
+    }
+
+    /// Premultiplied RGBA thumbnail cropped to the non-transparent bounds of one layer.
+    pub fn layer_preview(&self, index: usize, max_w: u32, max_h: u32) -> Option<(u32, u32, Vec<u8>)> {
+        self.imp().state.borrow().doc.layer_thumbnail(index, max_w, max_h)
+    }
+
+    /// Revision token for the whole-canvas navigator thumbnail.
+    pub fn navigator_preview_stamp(&self) -> u64 {
+        self.imp().state.borrow().doc.composite_stamp()
+    }
+
+    /// The visible composite, sampled into a small image while preserving the document's aspect ratio.
+    /// Pixels are premultiplied RGBA8 and can be drawn directly by the dock's thumbnail helper.
+    pub fn navigator_preview(&self, max_w: u32, max_h: u32) -> Option<(u64, u32, u32, Vec<u8>)> {
+        if max_w == 0 || max_h == 0 {
+            return None;
+        }
+        let st = self.imp().state.borrow();
+        let (cw, ch) = (st.doc.width().max(1) as f64, st.doc.height().max(1) as f64);
+        let scale = (max_w as f64 / cw).min(max_h as f64 / ch);
+        let out_w = ((cw * scale).round() as u32).clamp(1, max_w);
+        let out_h = ((ch * scale).round() as u32).clamp(1, max_h);
+        let sample = st.doc.sample_area(out_w as usize, out_h as usize, 2, move |x, y| {
+            ((x + 0.5) * cw / out_w as f64, (y + 0.5) * ch / out_h as f64)
+        });
+        Some((st.doc.composite_stamp(), out_w, out_h, sample))
+    }
+
+    /// The visible portion of the canvas in normalized document coordinates. A rotated or
+    /// mirrored view is represented by its clipped axis-aligned bounds, which is enough to show
+    /// where the viewport sits in the navigator.
+    pub fn navigator_viewport(&self) -> Option<(f64, f64, f64, f64)> {
+        let st = self.imp().state.borrow();
+        let (cw, ch) = (st.doc.width() as f64, st.doc.height() as f64);
+        if cw <= 0.0 || ch <= 0.0 {
+            return None;
+        }
+        let (vw, vh) = (self.width().max(1) as f64, self.height().max(1) as f64);
+        let corners = [
+            st.view.to_canvas(0.0, 0.0),
+            st.view.to_canvas(vw, 0.0),
+            st.view.to_canvas(0.0, vh),
+            st.view.to_canvas(vw, vh),
+        ];
+        let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for (x, y) in corners {
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x);
+            y1 = y1.max(y);
+        }
+        x0 = x0.clamp(0.0, cw);
+        y0 = y0.clamp(0.0, ch);
+        x1 = x1.clamp(0.0, cw);
+        y1 = y1.clamp(0.0, ch);
+        (x1 > x0 && y1 > y0).then_some((x0 / cw, y0 / ch, (x1 - x0) / cw, (y1 - y0) / ch))
     }
 
     pub fn add_layer(&self) {
@@ -4233,6 +4357,7 @@ impl InkCanvas {
             }
         }
         self.queue_draw();
+        self.notify_preview_changed();
     }
 
     /// Shows the layer as it was before the effect.
@@ -4243,6 +4368,7 @@ impl InkCanvas {
             st.doc.finish_layer_preview(index, false);
         }
         self.queue_draw();
+        self.notify_preview_changed();
     }
 
     /// The effect is over. With `keep` what is shown becomes one undo step (true if the picture

@@ -157,8 +157,9 @@ impl App {
         };
         let title = format!("{shown} — {app_name}");
         if *self.last_title.borrow() != title {
-            self.window.set_title(Some(&title)); // (task bar, window switcher)
-            self.title_label.set_text(&title);
+            self.window.set_title(Some(&title)); // full text for the task bar and window switcher
+            self.title_label.set_text(&title); // clipped in-window copy keeps WindowControls visible
+            self.title_label.set_tooltip_text(Some(&title)); // full text remains available on hover
             *self.last_title.borrow_mut() = title;
         }
     }
@@ -559,8 +560,19 @@ fn build_ui(gtk_app: &gtk::Application) {
     // button layout) at the right.
     let title_label = gtk::Label::new(None);
     title_label.add_css_class("ink-wintitle");
+    // Long drawing names and status text must never push the system window buttons off-screen.
+    // Ellipsize the in-window copy; the full title remains available in the task switcher/title.
+    title_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    title_label.set_width_chars(1); // small minimum so WindowControls always keep their space
+    title_label.set_max_width_chars(64);
+    title_label.set_hexpand(true);
+    title_label.set_halign(gtk::Align::Fill);
+    title_label.set_xalign(0.5);
     let controls = gtk::WindowControls::new(gtk::PackType::End);
+    controls.set_hexpand(false);
+    controls.set_halign(gtk::Align::End);
     let strip = gtk::CenterBox::new();
+    strip.set_hexpand(true);
     strip.set_center_widget(Some(&title_label));
     strip.set_end_widget(Some(&controls));
     let handle = gtk::WindowHandle::new();
@@ -690,6 +702,12 @@ fn build_ui(gtk_app: &gtk::Application) {
             let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
             let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
             let k = key.to_lower();
+
+            // Non-modal dock panels are explicitly dismissible. Handle Escape before tool/edit
+            // shortcuts so a stray popup can never trap input or leave a stale pointer grab.
+            if k == gdk::Key::Escape && app.dock.dismiss_popovers() {
+                return glib::Propagation::Stop;
+            }
 
             // An effect is being set up (its bar is up): nothing here may draw or edit. Keys go on
             // to the bar's own fields, whose Enter and Esc apply and cancel it; only the view keys stay.

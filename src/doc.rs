@@ -1650,6 +1650,88 @@ impl Doc {
         self.end_stroke()
     }
 
+    /// A cheap stamp for UI previews. It changes whenever a tile that belongs to this layer
+    /// changes, without reading the pixels or allocating a full-size image.
+    fn preview_stamp(&self) -> u64 {
+        let mut stamp = 0xcbf2_9ce4_8422_2325u64;
+        for (index, tile) in self.tiles.iter().enumerate() {
+            if let Some(tile) = tile {
+                stamp = stamp.wrapping_mul(0x0000_0100_0000_01B3)
+                    ^ tile.pixel_revision.rotate_left((index % 63) as u32)
+                    ^ index as u64;
+            }
+        }
+        stamp
+    }
+
+    /// A small RGBA preview cropped to the non-transparent pixel bounds of the layer. The scan
+    /// for the bounds visits only allocated tile interiors; the thumbnail itself uses a regular
+    /// 4x4 area sample per output pixel, so even a 4096-square layer stays cheap to display.
+    fn thumbnail_rgba(&self, max_w: u32, max_h: u32) -> Option<(u32, u32, Vec<u8>)> {
+        if max_w == 0 || max_h == 0 {
+            return None;
+        }
+        let (mut x0, mut y0, mut x1, mut y1) = (self.w, self.h, 0, 0);
+        for ty in 0..self.th {
+            for tx in 0..self.tw {
+                let tile_index = (ty * self.tw + tx) as usize;
+                let Some(tile) = self.tiles.get(tile_index).and_then(Option::as_ref) else { continue };
+                let ox = tx * TILE;
+                let oy = ty * TILE;
+                let cols = TILE.min(self.w - ox) as usize;
+                let rows = TILE.min(self.h - oy) as usize;
+                let pixels = tile.pix.as_slice();
+                for ly in 0..rows {
+                    let start = ((ly as i32 + GUTTER) * BUF + GUTTER) as usize;
+                    let row = &pixels[start..start + cols];
+                    let Some(first) = row.iter().position(|p| p.to_ne_bytes()[3] != 0) else { continue };
+                    let last = row.iter().rposition(|p| p.to_ne_bytes()[3] != 0).unwrap_or(first);
+                    x0 = x0.min(ox + first as i32);
+                    x1 = x1.max(ox + last as i32 + 1);
+                    y0 = y0.min(oy + ly as i32);
+                    y1 = y1.max(oy + ly as i32 + 1);
+                }
+            }
+        }
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+
+        let bw = (x1 - x0) as u32;
+        let bh = (y1 - y0) as u32;
+        let scale = (max_w as f64 / bw as f64).min(max_h as f64 / bh as f64);
+        let out_w = ((bw as f64 * scale).round() as u32).clamp(1, max_w);
+        let out_h = ((bh as f64 * scale).round() as u32).clamp(1, max_h);
+        const SAMPLES: u32 = 4;
+        let mut out = vec![0u8; out_w as usize * out_h as usize * 4];
+        for py in 0..out_h {
+            let sy0 = y0 as u32 + py * bh / out_h;
+            let sy1 = y0 as u32 + ((py + 1) * bh / out_h).max(py * bh / out_h + 1).min(bh);
+            for px in 0..out_w {
+                let sx0 = x0 as u32 + px * bw / out_w;
+                let sx1 = x0 as u32 + ((px + 1) * bw / out_w).max(px * bw / out_w + 1).min(bw);
+                let (span_x, span_y) = (sx1 - sx0, sy1 - sy0);
+                let mut sum = [0u32; 4];
+                for iy in 0..SAMPLES {
+                    let y = (sy0 + ((2 * iy + 1) * span_y) / (2 * SAMPLES)).min(y1 as u32 - 1) as i32;
+                    for ix in 0..SAMPLES {
+                        let x = (sx0 + ((2 * ix + 1) * span_x) / (2 * SAMPLES)).min(x1 as u32 - 1) as i32;
+                        let channels = self.pixel_at(x, y).to_ne_bytes();
+                        for k in 0..4 {
+                            sum[k] += channels[k] as u32;
+                        }
+                    }
+                }
+                let dst = (py as usize * out_w as usize + px as usize) * 4;
+                let count = (SAMPLES * SAMPLES) as u32;
+                for k in 0..4 {
+                    out[dst + k] = ((sum[k] + count / 2) / count) as u8;
+                }
+            }
+        }
+        Some((out_w, out_h, out))
+    }
+
     /// Every pixel of the layer, premultiplied, `w * h` of them in row order (what an effect
     /// works on). Built on all cores, a band of rows per tile row; blank tiles cost nothing.
     pub fn read_pixels(&self) -> (usize, usize, Vec<u32>) {
@@ -2437,6 +2519,17 @@ impl LayerStack {
     /// Where the layer with this id is in the stack now (ids survive reordering).
     pub fn index_of(&self, id: u64) -> Option<usize> {
         self.layers.iter().position(|l| l.id == id)
+    }
+
+    /// Cheap revision stamp for a layer thumbnail. It changes when any of its pixel tiles change.
+    pub fn layer_preview_stamp(&self, index: usize) -> Option<u64> {
+        self.layers.get(index).map(|layer| layer.doc.preview_stamp())
+    }
+
+    /// A small cropped layer image (premultiplied RGBA8), containing only its non-transparent
+    /// bounds. Empty layers have no image; their row still keeps its normal placeholder.
+    pub fn layer_thumbnail(&self, index: usize, max_w: u32, max_h: u32) -> Option<(u32, u32, Vec<u8>)> {
+        self.layers.get(index)?.doc.thumbnail_rgba(max_w, max_h)
     }
 
     /// A copy of a layer's pixels for an effect: (width, height, premultiplied pixels).

@@ -29,7 +29,7 @@ use crate::canvas::InkCanvas;
 use crate::color::{self, ColorPopover};
 use crate::doc::LayerInfo;
 use gtk4 as gtk;
-use gtk::{gdk, glib, prelude::*};
+use gtk::{cairo, gdk, glib, prelude::*};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
@@ -228,6 +228,24 @@ window.csd {
     padding: 0 4px;
     font-size: 12px;
     font-weight: 600;
+}
+.ink-dock button.ink-navigator {
+    background: alpha(white, 0.10);
+    color: inherit;
+    border: 1px solid alpha(white, 0.12);
+    border-radius: 10px;
+    box-shadow: none;
+    min-width: 0;
+    min-height: 40px;
+    padding: 2px 4px;
+}
+.ink-dock button.ink-navigator:hover {
+    background: alpha(white, 0.18);
+    border-color: alpha(#8ab4f8, 0.65);
+}
+.ink-layer-preview {
+    background: alpha(black, 0.18);
+    border-radius: 5px;
 }
 .ink-layers-body {
     padding: 12px;
@@ -456,8 +474,15 @@ struct Inner {
     color_btn: gtk::Button,
     color_redraw: Box<dyn Fn()>,
     layers_btn: gtk::Button,
+    navigator_preview: gtk::DrawingArea,
     layers_popover: gtk::Popover,
     layers_open: Cell<bool>,
+    /// Invalidates pending close timers whenever the pointer enters any layer UI surface.
+    layer_hover_gen: Cell<u64>,
+    /// Number of layer UI surfaces currently under the pointer (button, list, rows, context menu).
+    layer_hover_count: Cell<u32>,
+    settings_hovered: Cell<bool>,
+    settings_btn_hovered: Cell<bool>,
     settings_btn: gtk::Button,
     settings_popover: gtk::Popover,
     performance_title: gtk::Switch,
@@ -519,6 +544,7 @@ struct Widgets {
     color_btn: gtk::Button,
     color_redraw: Box<dyn Fn()>,
     layers_btn: gtk::Button,
+    navigator_preview: gtk::DrawingArea,
     layers_popover: gtk::Popover,
     settings_btn: gtk::Button,
     settings_popover: gtk::Popover,
@@ -591,8 +617,13 @@ impl Dock {
             color_btn: w.color_btn,
             color_redraw: w.color_redraw,
             layers_btn: w.layers_btn,
+            navigator_preview: w.navigator_preview,
             layers_popover: w.layers_popover,
             layers_open: Cell::new(false),
+            layer_hover_gen: Cell::new(0),
+            layer_hover_count: Cell::new(0),
+            settings_hovered: Cell::new(false),
+            settings_btn_hovered: Cell::new(false),
             settings_btn: w.settings_btn,
             settings_popover: w.settings_popover,
             performance_title: w.performance_title,
@@ -629,11 +660,40 @@ impl Dock {
         inner.connect_controls();
         inner.connect_layer_drag();
         inner.connect_pointer();
+        // GTK may deliver an initial motion-enter while the window is still being mapped,
+        // without a matching leave until focus changes. Start with clean hover bookkeeping;
+        // subsequent enter events will establish the actual pointer state.
+        {
+            let weak = Rc::downgrade(&inner);
+            inner.overlay.connect_map(move |_| {
+                if let Some(me) = weak.upgrade() {
+                    me.layer_hover_count.set(0);
+                    me.layer_hover_gen.set(me.layer_hover_gen.get().wrapping_add(1));
+                    me.settings_hovered.set(false);
+                    me.settings_btn_hovered.set(false);
+                }
+            });
+        }
         {
             let weak = Rc::downgrade(&inner);
             canvas.connect_tool_changed(move || {
                 if let Some(i) = weak.upgrade() {
                     i.sync();
+                }
+            });
+            let weak = Rc::downgrade(&inner);
+            canvas.connect_view_changed(move || {
+                if let Some(i) = weak.upgrade() {
+                    i.navigator_preview.queue_draw();
+                }
+            });
+            let weak = Rc::downgrade(&inner);
+            canvas.connect_preview_changed(move || {
+                if let Some(i) = weak.upgrade() {
+                    i.navigator_preview.queue_draw();
+                    if i.layers_open.get() {
+                        i.refresh_layers();
+                    }
                 }
             });
             let weak = Rc::downgrade(&inner);
@@ -681,9 +741,16 @@ impl Dock {
         me.sync(); // reconcile a slider if focus was lost before its release event arrived
         me.colors.close(); // (tells `wheel_open` through `connect_closed` when it was open)
         me.wheel_open.set(false);
-        me.layers_open.set(me.layers_popover.is_visible()); // (a popover closed by the focus change may not have said so)
-        me.settings_open.set(me.settings_popover.is_visible());
+        me.settings_btn_hovered.set(false); // crossing-window leave events are not guaranteed
+        // A popup must never survive a focus transition: GTK can otherwise retain a stale
+        // pointer/keyboard grab and leave the app feeling modal after it has visually closed.
+        me.dismiss_popovers();
         me.evaluate();
+    }
+
+    /// Close every panel popover. Returns true when something was open.
+    pub fn dismiss_popovers(&self) -> bool {
+        self.inner.dismiss_popovers()
     }
 }
 
@@ -695,6 +762,78 @@ fn install_css() {
     // Keep application thumb dimensions stable without overriding GtkRange's native margins,
     // which participate in the same geometry GTK uses to map pointer positions to values.
     gtk::style_context_add_provider_for_display(&display, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
+}
+
+/// The same breathing alpha-checker used by the canvas, clipped to the image's own rectangle.
+/// The base colour is the canvas's transparent-paper tone; the two checker tones are overlays,
+/// not opaque replacement colours, so the fade behaves exactly like transparency on the canvas.
+fn draw_checkerboard(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, cell: f64, fade: f64) {
+    if w <= 0.0 || h <= 0.0 { return; }
+    let _ = cr.save();
+    cr.rectangle(x, y, w, h);
+    cr.clip();
+    cr.set_source_rgb(
+        crate::canvas::TRANSPARENT.0 as f64,
+        crate::canvas::TRANSPARENT.1 as f64,
+        crate::canvas::TRANSPARENT.2 as f64,
+    );
+    cr.rectangle(x, y, w, h);
+    let _ = cr.fill();
+    let columns = (w / cell).ceil() as i32;
+    let rows = (h / cell).ceil() as i32;
+    // Build both parity groups separately so each can use the canvas's matching overlay alpha.
+    let _ = cr.new_path();
+    for cy in 0..rows {
+        for cx in 0..columns {
+            if (cx + cy) & 1 == 0 {
+                cr.rectangle(x + cx as f64 * cell, y + cy as f64 * cell, cell, cell);
+            }
+        }
+    }
+    cr.set_source_rgba(1.0, 1.0, 1.0, crate::canvas::CHECKER_LIGHT as f64 * fade.clamp(0.0, 1.0));
+    let _ = cr.fill();
+    let _ = cr.new_path();
+    for cy in 0..rows {
+        for cx in 0..columns {
+            if (cx + cy) & 1 != 0 {
+                cr.rectangle(x + cx as f64 * cell, y + cy as f64 * cell, cell, cell);
+            }
+        }
+    }
+    cr.set_source_rgba(0.0, 0.0, 0.0, crate::canvas::CHECKER_DARK as f64 * fade.clamp(0.0, 1.0));
+    let _ = cr.fill();
+    let _ = cr.restore();
+}
+
+/// Convert our premultiplied RGBA bytes to Cairo's native-endian ARGB32 surface and scale it
+/// into the supplied rectangle. The source vector remains owned by the UI preview cache.
+fn paint_rgba_thumbnail(cr: &cairo::Context, width: u32, height: u32, rgba: &[u8], x: f64, y: f64, w: f64, h: f64) {
+    if width == 0 || height == 0 || w <= 0.0 || h <= 0.0 || rgba.len() < width as usize * height as usize * 4 {
+        return;
+    }
+    let Ok(mut surface) = cairo::ImageSurface::create(cairo::Format::ARgb32, width as i32, height as i32) else { return };
+    let stride = surface.stride() as usize;
+    {
+        let Ok(mut data) = surface.data() else { return };
+        for row in 0..height as usize {
+            for col in 0..width as usize {
+                let src = (row * width as usize + col) * 4;
+                let dst = row * stride + col * 4;
+                let (r, g, b, a) = (rgba[src], rgba[src + 1], rgba[src + 2], rgba[src + 3]);
+                #[cfg(target_endian = "little")]
+                data[dst..dst + 4].copy_from_slice(&[b, g, r, a]);
+                #[cfg(target_endian = "big")]
+                data[dst..dst + 4].copy_from_slice(&[a, r, g, b]);
+            }
+        }
+    }
+    surface.mark_dirty();
+    let _ = cr.save();
+    cr.translate(x, y);
+    cr.scale(w / width as f64, h / height as f64);
+    let _ = cr.set_source_surface(&surface, 0.0, 0.0);
+    let _ = cr.paint();
+    let _ = cr.restore();
 }
 
 /// The widgets, top to bottom: size label and slider, tool and colour buttons, layers, then
@@ -758,18 +897,79 @@ fn build_panel(canvas: &InkCanvas) -> Widgets {
     panel.append(&tool);
     panel.append(&color_btn);
 
-    // Layers live directly beneath the colour wheel. The popover is native GTK, so its rows
-    // can use normal controls, right-click gestures and GTK drag-and-drop.
-    let layers_btn = gtk::Button::with_label("Layers");
-    layers_btn.add_css_class("dock-tool");
+    // The navigator button is a live miniature of the whole canvas. Its outlined rectangle is
+    // the current viewport; clicking it (or simply hovering) opens the individual layer list.
+    let layers_btn = gtk::Button::new();
+    layers_btn.add_css_class("ink-navigator");
     layers_btn.set_focusable(false);
     layers_btn.set_focus_on_click(false);
-    layers_btn.set_tooltip_text(Some("Layers   ( left or right click to open · in the list: drag to reorder, right-click a layer for operations )"));
+    layers_btn.set_tooltip_text(Some("Canvas navigator · hover or click to inspect layers"));
+    let navigator_preview = gtk::DrawingArea::new();
+    // Keep the navigator at the same 40px control height as the old dock button. The
+    // thumbnail itself is a wide, shallow drawing area and fits the canvas aspect ratio inside it.
+    navigator_preview.set_content_width(72);
+    navigator_preview.set_content_height(34);
+    navigator_preview.set_hexpand(false);
+    navigator_preview.set_vexpand(false);
+    navigator_preview.set_halign(gtk::Align::Center);
+    navigator_preview.set_valign(gtk::Align::Center);
+    navigator_preview.set_draw_func({
+        let canvas = canvas.clone();
+        let cache: Rc<RefCell<Option<(u64, u32, u32, Vec<u8>)>>> = Rc::new(RefCell::new(None));
+        move |_, cr, w, h| {
+            cr.set_source_rgb(0.10, 0.10, 0.11);
+            cr.rectangle(0.0, 0.0, w as f64, h as f64);
+            let _ = cr.fill();
+            let stamp = canvas.navigator_preview_stamp();
+            if cache.borrow().as_ref().is_none_or(|preview| preview.0 != stamp) {
+                *cache.borrow_mut() = canvas.navigator_preview(64, 64);
+            }
+            let preview = cache.borrow();
+            let Some((_, iw, ih, rgba)) = preview.as_ref() else { return };
+            if *iw == 0 || *ih == 0 { return; }
+            let pad = 3.0;
+            let (area_w, area_h) = ((w as f64 - pad * 2.0).max(1.0), (h as f64 - pad * 2.0).max(1.0));
+            let scale = (area_w / *iw as f64).min(area_h / *ih as f64);
+            let (dw, dh) = (*iw as f64 * scale, *ih as f64 * scale);
+            let (x, y) = ((w as f64 - dw) * 0.5, (h as f64 - dh) * 0.5);
+            draw_checkerboard(cr, x, y, dw, dh, 5.0, crate::canvas::transparency_checker_fade());
+            paint_rgba_thumbnail(cr, *iw, *ih, rgba, x, y, dw, dh);
+            if let Some((vx, vy, vw, vh)) = canvas.navigator_viewport() {
+                cr.set_source_rgba(0.46, 0.68, 1.0, 0.15);
+                cr.rectangle(x + vx * dw, y + vy * dh, (vw * dw).max(1.0), (vh * dh).max(1.0));
+                let _ = cr.fill_preserve();
+                cr.set_source_rgba(0.55, 0.74, 1.0, 0.98);
+                cr.set_line_width(1.5);
+                let _ = cr.stroke();
+            }
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.24);
+            cr.set_line_width(1.0);
+            cr.rectangle(x + 0.5, y + 0.5, (dw - 1.0).max(0.0), (dh - 1.0).max(0.0));
+            let _ = cr.stroke();
+        }
+    });
+    navigator_preview.add_tick_callback({
+        let last_frame = Cell::new(0_i64);
+        move |widget, clock| {
+            let frame = clock.frame_time();
+            if widget.is_mapped() && frame - last_frame.get() >= crate::canvas::CHECKER_FRAME_US {
+                last_frame.set(frame);
+                widget.queue_draw();
+            }
+            glib::ControlFlow::Continue
+        }
+    });
+    layers_btn.set_child(Some(&navigator_preview));
     let layer_popover = gtk::Popover::new();
     layer_popover.set_parent(&layers_btn);
     layer_popover.set_position(gtk::PositionType::Left);
     layer_popover.set_has_arrow(false);
-    layer_popover.set_autohide(true);
+    // The navigator is a non-modal hover panel. Its lifetime is managed by explicit
+    // hover/click/Escape handling so nested per-layer menus cannot dismiss it accidentally.
+    layer_popover.set_autohide(false);
+    // A row's right-click menu is a child popover. Closing that child (including its normal
+    // outside-click dismissal) must not cascade into closing the whole layer navigator.
+    layer_popover.set_cascade_popdown(false);
     layer_popover.add_css_class("ink-brush");
     let layer_title = gtk::Label::new(Some("Layers"));
     layer_title.set_xalign(0.0);
@@ -817,7 +1017,9 @@ fn build_panel(canvas: &InkCanvas) -> Widgets {
     settings_popover.set_parent(&settings_btn);
     settings_popover.set_position(gtk::PositionType::Left);
     settings_popover.set_has_arrow(false);
-    settings_popover.set_autohide(true);
+    // Keep settings non-modal: canvas input (including middle-button panning) remains live.
+    // Outside clicks and Escape dismiss it explicitly.
+    settings_popover.set_autohide(false);
     settings_popover.add_css_class("ink-brush");
 
     let settings_title = gtk::Label::new(Some("Settings"));
@@ -862,6 +1064,7 @@ fn build_panel(canvas: &InkCanvas) -> Widgets {
         color_btn,
         color_redraw: Box::new(color_redraw),
         layers_btn,
+        navigator_preview,
         layers_popover: layer_popover,
         settings_btn,
         settings_popover,
@@ -946,6 +1149,7 @@ impl Inner {
                 let Some(me) = weak.upgrade() else { return };
                 g.set_state(gtk::EventSequenceState::Claimed);
                 me.close_edits();
+                me.dismiss_popovers();
                 me.brush_open.set(true);
                 me.brush_menu.popup();
             });
@@ -968,6 +1172,7 @@ impl Inner {
                 Edge::Right => gtk::PositionType::Left,
                 Edge::Left => gtk::PositionType::Right,
             };
+            me.dismiss_popovers();
             me.wheel_open.set(true); // keeps the dock out while the wheel is open
             me.colors.open(b, side, None);
             me.evaluate();
@@ -988,6 +1193,46 @@ impl Inner {
                 me.open_layers();
             }
         });
+        // Hovering the navigator, layer list, or an individual right-click layer menu keeps
+        // the hierarchy open. A short delayed close lets the pointer cross small gaps.
+        let hover = gtk::EventControllerMotion::new();
+        let weak = Rc::downgrade(self);
+        hover.connect_enter(move |_, _, _| {
+            if let Some(me) = weak.upgrade() { me.layer_hover_enter(); }
+        });
+        let weak = Rc::downgrade(self);
+        hover.connect_leave(move |_| {
+            if let Some(me) = weak.upgrade() { me.layer_hover_leave(); }
+        });
+        self.layers_btn.add_controller(hover);
+        let popover_hover = gtk::EventControllerMotion::new();
+        let weak = Rc::downgrade(self);
+        popover_hover.connect_enter(move |_, _, _| {
+            if let Some(me) = weak.upgrade() { me.layer_hover_enter(); }
+        });
+        let weak = Rc::downgrade(self);
+        popover_hover.connect_leave(move |_| {
+            if let Some(me) = weak.upgrade() { me.layer_hover_leave(); }
+        });
+        self.layers_popover.add_controller(popover_hover);
+        // A context menu is intentionally non-modal (otherwise the mouse-button release that
+        // opened it can be treated as an outside click). Clicking anywhere else in the layer list
+        // dismisses the child menu without dismissing this parent popover. Events in a child
+        // context-menu surface do not propagate through this controller.
+        let close_child_menus = gtk::GestureClick::new();
+        close_child_menus.set_button(0);
+        close_child_menus.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = Rc::downgrade(self);
+        close_child_menus.connect_pressed(move |_, _, _, _| {
+            if let Some(me) = weak.upgrade() {
+                for row in me.layer_rows.borrow().iter() {
+                    if row.menu.is_visible() {
+                        row.menu.popdown();
+                    }
+                }
+            }
+        });
+        self.layers_popover.add_controller(close_child_menus);
         // Right-click opens the layer menu as well, like the click does.
         let right = gtk::GestureClick::new();
         right.set_button(gdk::BUTTON_SECONDARY);
@@ -1004,6 +1249,8 @@ impl Inner {
         self.layers_popover.connect_closed(move |_| {
             if let Some(me) = weak.upgrade() {
                 me.layers_open.set(false);
+                me.layer_hover_count.set(0);
+                me.layer_hover_gen.set(me.layer_hover_gen.get().wrapping_add(1));
                 me.canvas.grab_focus();
                 me.evaluate();
             }
@@ -1013,8 +1260,13 @@ impl Inner {
         self.settings_btn.connect_clicked(move |_| {
             if let Some(me) = weak.upgrade() {
                 me.close_edits();
-                me.settings_open.set(true);
-                me.settings_popover.popup();
+                if me.settings_popover.is_visible() {
+                    me.settings_popover.popdown();
+                } else {
+                    me.dismiss_popovers();
+                    me.settings_open.set(true);
+                    me.settings_popover.popup();
+                }
                 me.evaluate();
             }
         });
@@ -1022,10 +1274,41 @@ impl Inner {
         self.settings_popover.connect_closed(move |_| {
             if let Some(me) = weak.upgrade() {
                 me.settings_open.set(false);
+                me.settings_hovered.set(false);
                 me.canvas.grab_focus();
                 me.evaluate();
             }
         });
+        let settings_hover = gtk::EventControllerMotion::new();
+        let weak = Rc::downgrade(self);
+        settings_hover.connect_enter(move |_, _, _| {
+            if let Some(me) = weak.upgrade() {
+                me.settings_hovered.set(true);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        settings_hover.connect_leave(move |_| {
+            if let Some(me) = weak.upgrade() {
+                me.settings_hovered.set(false);
+            }
+        });
+        self.settings_popover.add_controller(settings_hover);
+        // Treat the settings trigger as part of the panel so clicking it toggles the popup
+        // instead of the overlay's outside-click handler dismissing it first.
+        let settings_anchor_hover = gtk::EventControllerMotion::new();
+        let weak = Rc::downgrade(self);
+        settings_anchor_hover.connect_enter(move |_, _, _| {
+            if let Some(me) = weak.upgrade() {
+                me.settings_btn_hovered.set(true);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        settings_anchor_hover.connect_leave(move |_| {
+            if let Some(me) = weak.upgrade() {
+                me.settings_btn_hovered.set(false);
+            }
+        });
+        self.settings_btn.add_controller(settings_anchor_hover);
         let weak = Rc::downgrade(self);
         self.performance_title.connect_active_notify(move |s| {
             crate::settings::set_performance_in_title(s.is_active());
@@ -1048,18 +1331,95 @@ impl Inner {
         }
     }
 
+    /// Whether an event belongs to the layer navigator or one of its row context menus.
+    /// GTK popovers own separate native surfaces, so pointer counters on the main window are not
+    /// a reliable way to decide whether an event is an outside click.
+    fn is_layer_popup_surface(&self, surface: &gdk::Surface) -> bool {
+        let same_surface = |popover: &gtk::Popover| {
+            popover.surface().as_ref().is_some_and(|candidate| candidate == surface)
+        };
+        same_surface(&self.layers_popover)
+            || self.layer_rows.borrow().iter().any(|row| same_surface(&row.menu))
+    }
+
+    /// Close non-modal panels explicitly for clicks outside their native popup surfaces and for
+    /// Escape. Layer context menus are non-modal too; clicks in the layer list close the child
+    /// menu without closing the parent navigator.
+    fn dismiss_popovers(self: &Rc<Self>) -> bool {
+        let mut was_open = self.layers_popover.is_visible() || self.settings_popover.is_visible();
+        for row in self.layer_rows.borrow().iter() {
+            if row.menu.is_visible() {
+                was_open = true;
+                row.menu.popdown();
+            }
+        }
+        if self.layers_popover.is_visible() {
+            self.layers_popover.popdown();
+        }
+        if self.settings_popover.is_visible() {
+            self.settings_popover.popdown();
+        }
+        self.layers_open.set(false);
+        self.settings_open.set(false);
+        self.layer_hover_count.set(0);
+        self.settings_hovered.set(false);
+        self.layer_hover_gen.set(self.layer_hover_gen.get().wrapping_add(1));
+        if was_open {
+            self.canvas.grab_focus();
+            self.evaluate();
+        }
+        was_open
+    }
+
     /// Show the layer menu (from the layers button, by a click of either kind).
     fn open_layers(self: &Rc<Self>) {
+        self.settings_popover.popdown();
+        self.settings_open.set(false);
         self.refresh_layers();
         self.layers_open.set(true);
         self.layers_popover.popup();
         self.evaluate();
     }
 
+    fn layer_hover_enter(self: &Rc<Self>) {
+        self.layer_hover_count.set(self.layer_hover_count.get().saturating_add(1));
+        self.layer_hover_gen.set(self.layer_hover_gen.get().wrapping_add(1));
+        if !self.layers_popover.is_visible() {
+            self.open_layers();
+        }
+    }
+
+    fn layer_hover_leave(self: &Rc<Self>) {
+        let count = self.layer_hover_count.get().saturating_sub(1);
+        self.layer_hover_count.set(count);
+        if count > 0 {
+            return;
+        }
+        let generation = self.layer_hover_gen.get().wrapping_add(1);
+        self.layer_hover_gen.set(generation);
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local_once(Duration::from_millis(220), move || {
+            let Some(me) = weak.upgrade() else { return };
+            // Entering either widget increments the generation, cancelling this
+            // close. This avoids GTK APIs that are not available in all supported
+            // gtk4-rs versions (such as Widget::contains_pointer).
+            if me.layer_hover_gen.get() != generation {
+                return;
+            }
+            // A non-modal row context menu may briefly have no pointer motion over either
+            // surface while GTK transfers the pointer between the row and its popup. Never hide
+            // the parent while one of those child menus is still visible.
+            if me.layer_rows.borrow().iter().any(|row| row.menu.is_visible()) {
+                return;
+            }
+            me.layers_popover.popdown();
+        });
+    }
+
     // ---- canvas -> controls ----
 
     /// Show what the canvas says: the one place the widgets are updated from the model.
-    fn sync(&self) {
+    fn sync(self: &Rc<Self>) {
         let p = self.canvas.tool_panel();
         self.syncing.set(true);
         // External model notifications arrive during a native Scale drag too. Writing the model
@@ -1087,6 +1447,7 @@ impl Inner {
         self.opacity.set_sensitive(!p.lasso && !p.transform);
         (self.color_redraw)();
         self.colors.sync();
+        self.navigator_preview.queue_draw();
         if self.layers_open.get() {
             self.refresh_layers();
         }
@@ -1096,7 +1457,7 @@ impl Inner {
     /// the rows never keep their own copy of layer state. Rows are *kept*, one per layer, and
     /// updated in place: tearing the list down and rebuilding it on every change (which is what
     /// this used to do) destroyed the very checkbox being clicked, so clicks were lost.
-    fn refresh_layers(&self) {
+    fn refresh_layers(self: &Rc<Self>) {
         let mut infos = self.canvas.layers();
         infos.reverse(); // frontmost layer first, as in common painting applications
         let mut rows = self.layer_rows.borrow_mut();
@@ -1132,6 +1493,12 @@ impl Inner {
         for (pos, info) in infos.iter().enumerate() {
             let Some(r) = rows.iter().find(|r| r.id == info.id) else { continue };
             r.index.set(info.index);
+            let preview_stamp = self.canvas.layer_preview_stamp(info.index).unwrap_or(0);
+            if r.preview_stamp.get() != preview_stamp {
+                *r.preview_data.borrow_mut() = self.canvas.layer_preview(info.index, 64, 36);
+                r.preview_stamp.set(preview_stamp);
+                r.preview.queue_draw();
+            }
             let number = (info.index + 1).to_string();
             if r.number.text().as_str() != number {
                 r.number.set_text(&number);
@@ -1167,7 +1534,7 @@ impl Inner {
     /// The row of one layer: a visibility box, its name (click to select) and a delete button,
     /// with the right-click menu attached. The callbacks look the layer's index up when they
     /// run, so the row stays valid when layers are reordered.
-    fn build_layer_row(&self, info: &LayerInfo) -> LayerRow {
+    fn build_layer_row(self: &Rc<Self>, info: &LayerInfo) -> LayerRow {
         let index = Rc::new(Cell::new(info.index));
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 5);
         row.add_css_class("ink-layer-row");
@@ -1189,6 +1556,51 @@ impl Inner {
         number.set_opacity(0.55);
         number.set_valign(gtk::Align::Center);
         number.set_tooltip_text(Some("Place in the stack (1 = bottom)"));
+
+        // This thumbnail is cropped to the pixels that actually exist in this layer. It does not
+        // reserve empty space for the rest of the canvas, so small marks remain easy to recognize.
+        let preview_data: Rc<RefCell<Option<(u32, u32, Vec<u8>)>>> = Rc::new(RefCell::new(None));
+        let preview = gtk::DrawingArea::new();
+        preview.add_css_class("ink-layer-preview");
+        preview.set_content_width(52);
+        preview.set_content_height(32);
+        preview.set_valign(gtk::Align::Center);
+        preview.set_draw_func({
+            let data = preview_data.clone();
+            move |_, cr, w, h| {
+                cr.set_source_rgb(0.12, 0.12, 0.13);
+                cr.rectangle(0.0, 0.0, w as f64, h as f64);
+                let _ = cr.fill();
+                let data = data.borrow();
+                if let Some((iw, ih, rgba)) = data.as_ref() {
+                    let pad = 2.0;
+                    let area_w = (w as f64 - pad * 2.0).max(1.0);
+                    let area_h = (h as f64 - pad * 2.0).max(1.0);
+                    let scale = (area_w / *iw as f64).min(area_h / *ih as f64);
+                    let (dw, dh) = (*iw as f64 * scale, *ih as f64 * scale);
+                    let (x, y) = ((w as f64 - dw) * 0.5, (h as f64 - dh) * 0.5);
+                    draw_checkerboard(cr, x, y, dw, dh, 4.0, crate::canvas::transparency_checker_fade());
+                    paint_rgba_thumbnail(cr, *iw, *ih, rgba, x, y, dw, dh);
+                } else {
+                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.18);
+                    cr.set_line_width(1.0);
+                    cr.move_to(8.0, h as f64 - 8.0);
+                    cr.line_to(w as f64 - 8.0, 8.0);
+                    let _ = cr.stroke();
+                }
+            }
+        });
+        preview.add_tick_callback({
+            let last_frame = Cell::new(0_i64);
+            move |widget, clock| {
+                let frame = clock.frame_time();
+                if widget.is_mapped() && frame - last_frame.get() >= crate::canvas::CHECKER_FRAME_US {
+                    last_frame.set(frame);
+                    widget.queue_draw();
+                }
+                glib::ControlFlow::Continue
+            }
+        });
 
         let name_button = gtk::Button::new();
         let label = gtk::Label::new(Some(&info.name));
@@ -1220,6 +1632,7 @@ impl Inner {
         }
         row.append(&check);
         row.append(&number);
+        row.append(&preview);
         row.append(&name_button);
         row.append(&delete);
 
@@ -1228,6 +1641,11 @@ impl Inner {
         menu.set_parent(&row);
         menu.set_position(gtk::PositionType::Left);
         menu.set_has_arrow(false);
+        // This is a child of the layer navigator. Keep it non-modal: a modal popover grabs the
+        // pointer, so the release of the right-click that opened it can count as an outside click
+        // and immediately dismiss both menus. Outside clicks are handled by the dock/list owners.
+        menu.set_autohide(false);
+        menu.set_cascade_popdown(false);
         menu.add_css_class("ink-brush");
         let menu_body = gtk::Box::new(gtk::Orientation::Vertical, 6);
         menu_body.add_css_class("ink-layer-menu");
@@ -1304,13 +1722,59 @@ impl Inner {
         menu_body.append(&effects_open);
         menu_body.append(&rename_entry);
         menu.set_child(Some(&menu_body));
+        let menu_hover = gtk::EventControllerMotion::new();
+        let weak = Rc::downgrade(self);
+        menu_hover.connect_enter(move |_, _, _| {
+            if let Some(me) = weak.upgrade() {
+                me.layer_hover_enter();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        menu_hover.connect_leave(move |_| {
+            if let Some(me) = weak.upgrade() {
+                me.layer_hover_leave();
+            }
+        });
+        menu.add_controller(menu_hover);
+        let weak = Rc::downgrade(self);
+        menu.connect_closed(move |_| {
+            if let Some(me) = weak.upgrade() {
+                if me.layer_hover_count.get() == 0 {
+                    // The menu no longer protects the parent; resume the normal hover timeout.
+                    me.layer_hover_leave();
+                }
+            }
+        });
+        // When the context menu closes under the pointer, it is now effectively over this row.
+        // Tracking the row too cancels the pending close even on GTK versions that do not emit
+        // a fresh enter on the parent popover after its child popup disappears.
+        let row_hover = gtk::EventControllerMotion::new();
+        let weak = Rc::downgrade(self);
+        row_hover.connect_enter(move |_, _, _| {
+            if let Some(me) = weak.upgrade() {
+                me.layer_hover_enter();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        row_hover.connect_leave(move |_| {
+            if let Some(me) = weak.upgrade() {
+                me.layer_hover_leave();
+            }
+        });
+        row.add_controller(row_hover);
         let right = gtk::GestureClick::new();
         right.set_button(gdk::BUTTON_SECONDARY);
         right.set_propagation_phase(gtk::PropagationPhase::Capture);
         {
-            let menu = menu.clone();
+            let (menu, weak) = (menu.clone(), Rc::downgrade(self));
             right.connect_pressed(move |gesture, _, x, y| {
                 gesture.set_state(gtk::EventSequenceState::Claimed);
+                if let Some(me) = weak.upgrade() {
+                    // The click itself is a reason to keep the layer navigator alive. This also
+                    // invalidates a delayed hover-close queued during a GTK surface transition.
+                    me.layer_hover_count.set(me.layer_hover_count.get().max(1));
+                    me.layer_hover_gen.set(me.layer_hover_gen.get().wrapping_add(1));
+                }
                 let point = gdk::Rectangle::new(x.round() as i32, y.round() as i32, 1, 1);
                 menu.set_pointing_to(Some(&point));
                 menu.popup();
@@ -1325,6 +1789,9 @@ impl Inner {
             delete,
             label,
             number,
+            preview,
+            preview_data,
+            preview_stamp: Cell::new(0),
             name_button,
             rename_entry,
             menu,
@@ -1503,14 +1970,33 @@ impl Inner {
             }
             match ev.event_type() {
                 E::ButtonPress | E::TouchBegin => {
-                    if me.pointer.get().is_some_and(|p| me.over_panel(p)) {
+                    let on_panel = me.pointer.get().is_some_and(|p| me.over_panel(p));
+                    // Hover counters are only hints for delayed hover-closing. GTK can miss
+                    // a leave event during initial map / native-surface transitions, leaving
+                    // layer_hover_count stale until the next focus change. Never let that stale
+                    // counter veto an outside click: native popover surfaces are checked below,
+                    // while the actual settings trigger keeps its own click-toggle behavior.
+                    let on_popup = me.settings_hovered.get()
+                        || me.settings_btn_hovered.get();
+                    // Popovers are separate GDK surfaces. Do not interpret events originating
+                    // inside the layer navigator or one of its child context menus as outside
+                    // clicks, even if a motion leave/enter pair was missed by the window surface.
+                    let on_layer_surface = ev.surface().as_ref()
+                        .is_some_and(|surface| me.is_layer_popup_surface(surface));
+                    // Dismiss when the press is outside the actual popup surfaces, including
+                    // clicks on other dock controls. The trigger is tracked separately so clicking
+                    // Settings itself remains a proper toggle.
+                    if !on_popup && !on_layer_surface {
+                        me.dismiss_popovers();
+                    }
+                    if on_panel {
                         me.held.set(true);
                         me.cancel_timer();
                         // A drag starts at the dock's current position. Do not keep sliding the
                         // panel underneath the pointer while GTK owns the pointer grab.
                         me.set_target(me.anim.get());
-                    } else if me.editing.get() {
-                        me.canvas.grab_focus(); // a click elsewhere: the field loses the focus, which applies what was typed
+                    } else if !on_popup && me.editing.get() {
+                        me.canvas.grab_focus(); // a click elsewhere applies the typed value
                     }
                 }
                 E::ButtonRelease | E::TouchEnd | E::TouchCancel => {
@@ -1745,7 +2231,12 @@ impl Inner {
         label.add_controller(click);
 
         // The typed text as a value: false if it is not a number.
-        fn take(me: &Inner, e: &gtk::Entry, current: fn(&Inner) -> f64, apply: fn(&Inner, f64)) -> bool {
+        fn take(
+            me: &Rc<Inner>,
+            e: &gtk::Entry,
+            current: fn(&Inner) -> f64,
+            apply: fn(&Inner, f64),
+        ) -> bool {
             let text = e.text();
             let text = text.trim().trim_end_matches('%').trim();
             match calc::eval_from(text, current(me)).filter(|v| v.is_finite()) {
@@ -1832,10 +2323,10 @@ impl Inner {
 }
 
 /// Layer rows are placed by hand: this is their size and spacing.
-const ROW_H: f64 = 36.0;
+const ROW_H: f64 = 44.0;
 const ROW_GAP: f64 = 5.0;
 const ROW_PITCH: f64 = ROW_H + ROW_GAP;
-const ROW_W: i32 = 232;
+const ROW_W: i32 = 248;
 /// How much room the dock takes up beside the canvas (its width, its padding and its gap to the
 /// window's edge): other bars over the canvas stop this far from the window's sides.
 pub const DOCK_RESERVE: i32 = ROW_W + 56;
@@ -1851,6 +2342,9 @@ struct LayerRow {
     label: gtk::Label,
     /// The layer's place in the stack: 1 at the bottom, counting up to the top.
     number: gtk::Label,
+    preview: gtk::DrawingArea,
+    preview_data: Rc<RefCell<Option<(u32, u32, Vec<u8>)>>>,
+    preview_stamp: Cell<u64>,
     name_button: gtk::Button,
     rename_entry: gtk::Entry,
     menu: gtk::Popover,
