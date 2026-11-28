@@ -1782,8 +1782,6 @@ pub(crate) struct TileRenderMetadata {
 }
 
 pub struct TileRenderData {
-    pub document_id: u64,
-    pub layer_id: u64,
     pub tile_index: usize,
     pub revision: u64,
     pub damage: IRect,
@@ -2073,8 +2071,6 @@ impl LayerStack {
         let tile_index = (ty * doc.tw + tx) as usize;
         let tile = doc.tiles.get(tile_index)?.as_ref()?;
         Some(TileRenderData {
-            document_id: self.document_id,
-            layer_id: layer.id,
             tile_index,
             revision: tile.pixel_revision,
             damage: tile.damage,

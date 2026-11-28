@@ -49,6 +49,17 @@ impl Default for Settings {
     }
 }
 
+/// The three tools' initial settings. Keep this in one place so reset buttons and the on-disk
+/// preferences use exactly the same defaults as a fresh canvas.
+pub fn default_settings() -> [Settings; 3] {
+    let mut settings = [Settings::default(); 3];
+    // The blend brush starts round and soft, while the pen and eraser keep their original square
+    // tips. Resetting Blend should restore this finger-like default, not a hard square.
+    settings[Tool::Blend.index()].brush.roundness = 1.0;
+    settings[Tool::Blend.index()].brush.hardness = 0.4;
+    settings
+}
+
 /// Which way the brush's footprint points. Only matters for a footprint that is not a perfect
 /// circle (a square or rounded-square brush). The three are mutually exclusive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]

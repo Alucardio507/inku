@@ -458,6 +458,12 @@ struct Inner {
     layers_btn: gtk::Button,
     layers_popover: gtk::Popover,
     layers_open: Cell<bool>,
+    settings_btn: gtk::Button,
+    settings_popover: gtk::Popover,
+    performance_title: gtk::Switch,
+    version_title: gtk::Switch,
+    settings_open: Cell<bool>,
+    settings_changed: RefCell<Option<Rc<dyn Fn()>>>,
     layer_list: gtk::Fixed,
     layer_hint: gtk::Label,
     /// One row per layer, kept for the layer's whole life and updated in place.
@@ -514,6 +520,10 @@ struct Widgets {
     color_redraw: Box<dyn Fn()>,
     layers_btn: gtk::Button,
     layers_popover: gtk::Popover,
+    settings_btn: gtk::Button,
+    settings_popover: gtk::Popover,
+    performance_title: gtk::Switch,
+    version_title: gtk::Switch,
     layer_list: gtk::Fixed,
     layer_hint: gtk::Label,
     layer_add: gtk::Button,
@@ -583,6 +593,12 @@ impl Dock {
             layers_btn: w.layers_btn,
             layers_popover: w.layers_popover,
             layers_open: Cell::new(false),
+            settings_btn: w.settings_btn,
+            settings_popover: w.settings_popover,
+            performance_title: w.performance_title,
+            version_title: w.version_title,
+            settings_open: Cell::new(false),
+            settings_changed: RefCell::new(None),
             layer_list: w.layer_list,
             layer_hint: w.layer_hint,
             layer_rows: Rc::new(RefCell::new(Vec::new())),
@@ -638,6 +654,11 @@ impl Dock {
         &self.root
     }
 
+    /// Notify the application when one of the user-facing settings switches changes.
+    pub fn connect_settings_changed(&self, f: impl Fn() + 'static) {
+        *self.inner.settings_changed.borrow_mut() = Some(Rc::new(f));
+    }
+
     /// Move the dock to another window edge. (No setting uses this yet.)
     #[allow(dead_code)]
     pub fn set_edge(&self, edge: Edge) {
@@ -661,6 +682,7 @@ impl Dock {
         me.colors.close(); // (tells `wheel_open` through `connect_closed` when it was open)
         me.wheel_open.set(false);
         me.layers_open.set(me.layers_popover.is_visible()); // (a popover closed by the focus change may not have said so)
+        me.settings_open.set(me.settings_popover.is_visible());
         me.evaluate();
     }
 }
@@ -782,8 +804,54 @@ fn build_panel(canvas: &InkCanvas) -> Widgets {
     layer_popover.set_child(Some(&layer_body));
 
     panel.append(&layers_btn);
+
+    // A compact preferences popover is attached to the dock itself. The values live in the
+    // shared settings store, not in the widgets, and are written only when a switch changes.
+    let settings_btn = gtk::Button::with_label("Settings");
+    settings_btn.add_css_class("dock-tool");
+    settings_btn.set_focusable(false);
+    settings_btn.set_focus_on_click(false);
+    settings_btn.set_tooltip_text(Some("Application settings"));
+
+    let settings_popover = gtk::Popover::new();
+    settings_popover.set_parent(&settings_btn);
+    settings_popover.set_position(gtk::PositionType::Left);
+    settings_popover.set_has_arrow(false);
+    settings_popover.set_autohide(true);
+    settings_popover.add_css_class("ink-brush");
+
+    let settings_title = gtk::Label::new(Some("Settings"));
+    settings_title.set_xalign(0.0);
+    settings_title.add_css_class("brush-title");
+    let performance_title = gtk::Switch::new();
+    performance_title.set_active(crate::settings::performance_in_title());
+    performance_title.set_valign(gtk::Align::Center);
+    let version_title = gtk::Switch::new();
+    version_title.set_active(crate::settings::show_version_in_title());
+    version_title.set_valign(gtk::Align::Center);
+    let settings_row = |label: &str, control: &gtk::Switch| {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 16);
+        let text = gtk::Label::new(Some(label));
+        text.set_xalign(0.0);
+        text.set_hexpand(true);
+        row.append(&text);
+        row.append(control);
+        row
+    };
+    let settings_body = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    settings_body.set_margin_top(12);
+    settings_body.set_margin_bottom(12);
+    settings_body.set_margin_start(14);
+    settings_body.set_margin_end(14);
+    settings_body.set_size_request(250, -1);
+    settings_body.append(&settings_title);
+    settings_body.append(&settings_row("Performance in title", &performance_title));
+    settings_body.append(&settings_row("App version in title", &version_title));
+    settings_popover.set_child(Some(&settings_body));
+
     panel.append(&opacity_stack);
     panel.append(&opacity);
+    panel.append(&settings_btn);
     Widgets {
         panel,
         size,
@@ -795,6 +863,10 @@ fn build_panel(canvas: &InkCanvas) -> Widgets {
         color_redraw: Box::new(color_redraw),
         layers_btn,
         layers_popover: layer_popover,
+        settings_btn,
+        settings_popover,
+        performance_title,
+        version_title,
         layer_list,
         layer_hint,
         layer_add,
@@ -936,6 +1008,44 @@ impl Inner {
                 me.evaluate();
             }
         });
+
+        let weak = Rc::downgrade(self);
+        self.settings_btn.connect_clicked(move |_| {
+            if let Some(me) = weak.upgrade() {
+                me.close_edits();
+                me.settings_open.set(true);
+                me.settings_popover.popup();
+                me.evaluate();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.settings_popover.connect_closed(move |_| {
+            if let Some(me) = weak.upgrade() {
+                me.settings_open.set(false);
+                me.canvas.grab_focus();
+                me.evaluate();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.performance_title.connect_active_notify(move |s| {
+            crate::settings::set_performance_in_title(s.is_active());
+            if let Some(me) = weak.upgrade() {
+                me.notify_settings_changed();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.version_title.connect_active_notify(move |s| {
+            crate::settings::set_show_version_in_title(s.is_active());
+            if let Some(me) = weak.upgrade() {
+                me.notify_settings_changed();
+            }
+        });
+    }
+
+    fn notify_settings_changed(&self) {
+        if let Some(callback) = self.settings_changed.borrow().as_ref() {
+            callback();
+        }
     }
 
     /// Show the layer menu (from the layers button, by a click of either kind).
@@ -1463,7 +1573,13 @@ impl Inner {
 
     /// How far out the dock should be, from where the pointer is.
     fn want(&self) -> f64 {
-        if self.held.get() || self.wheel_open.get() || self.layers_open.get() || self.editing.get() || self.brush_open.get() {
+        if self.held.get()
+            || self.wheel_open.get()
+            || self.layers_open.get()
+            || self.settings_open.get()
+            || self.editing.get()
+            || self.brush_open.get()
+        {
             return 1.0; // a slider is in hand, or the wheel hangs on the dock: never pull it away
         }
         let Some(p) = self.pointer.get() else { return 0.0 };

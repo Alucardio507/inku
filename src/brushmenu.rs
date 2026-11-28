@@ -4,8 +4,8 @@
 //! soft its edge, and whether pen pressure changes its size and / or its opacity, with a
 //! min-max slider to say how much (the left number is the lightest touch, the right one the
 //! hardest), and which way a square footprint points (upright, random, or along the stroke: a
-//! three-way switch, so it is plain that only one can be on). Nothing is saved: the options live with the tool until the app closes. Every
-//! default is the brush as it always was, and "Reset" brings them back.
+//! three-way switch, so it is plain that only one can be on). Options are remembered between
+//! sessions; "Reset" brings the tool back to its defaults.
 
 use crate::canvas::InkCanvas;
 use crate::tool::{dab_coverage, BrushDirection, BrushOpts, Tool};
@@ -501,7 +501,8 @@ impl BrushMenu {
         });
         reset.connect_clicked(move |_| {
             if let Some(me) = weak.upgrade() {
-                me.edit(|o| *o = BrushOpts::default());
+                let defaults = crate::tool::default_settings();
+                me.edit(|o| *o = defaults[me.tool.get().index()].brush);
             }
         });
     }

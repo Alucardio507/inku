@@ -1,5 +1,5 @@
 {
-  description = "ink - barebones pressure-sensitive drawing canvas";
+  description = "inku - barebones pressure-sensitive drawing canvas";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 

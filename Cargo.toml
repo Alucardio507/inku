@@ -1,10 +1,10 @@
 [package]
-name = "ink"
+name = "inku"
 version = "0.3.5"
 edition = "2024"
 # Minimum compiler and rustup toolchain are pinned to Rust 1.92.0; the Nix input still needs flake.lock for exact reproduction.
 rust-version = "1.92"
-description = "ink - barebones pressure-sensitive drawing canvas"
+description = "inku - barebones pressure-sensitive drawing canvas"
 
 [dependencies]
 # v4_16: GdkMemoryTextureBuilder (update-texture / update-region: GTK re-renders only the changed

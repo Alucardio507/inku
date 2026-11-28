@@ -14,7 +14,7 @@
 //! The effect is previewed live on the layer: the result is worked out on a worker thread a
 //! moment after the last change and shown as an open edit of the layer. While the bar is up the
 //! dock's panels are locked, so nothing else can touch the layer (the view, and F11, still work).
-//! The settings of each effect are remembered until the app closes.
+//! The last applied settings of each effect are remembered between sessions.
 
 use crate::canvas::InkCanvas;
 use crate::compute::CancellationToken;
@@ -307,10 +307,13 @@ thread_local! {
 }
 
 fn remembered(kind: EffectKind) -> Option<Params> {
-    REMEMBERED.with(|r| r.borrow().iter().find(|(k, _)| *k == kind).map(|(_, p)| p.clone()))
+    REMEMBERED
+        .with(|r| r.borrow().iter().find(|(k, _)| *k == kind).map(|(_, p)| p.clone()))
+        .or_else(|| crate::settings::effect_params(kind))
 }
 
 fn remember(kind: EffectKind, params: Params) {
+    crate::settings::save_effect_params(kind, &params);
     REMEMBERED.with(|r| {
         let mut r = r.borrow_mut();
         r.retain(|(k, _)| *k != kind);

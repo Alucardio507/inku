@@ -45,8 +45,8 @@ const RESIZE_FADE_IN: f32 = 0.14; // seconds, the guide fades in
 /// Most points averaged per side for one screen pixel of a rolled, zoomed-out view (so 16 at most).
 const ROLL_MAX_SAMPLES: usize = 4;
 const FIT_MARGIN: f64 = 12.0; // screen px kept free around the canvas when fitting
-pub const DEFAULT_W: i32 = 2048;
-pub const DEFAULT_H: i32 = 2048;
+pub const DEFAULT_W: i32 = 4096;
+pub const DEFAULT_H: i32 = 4096;
 const BACKDROP: (f32, f32, f32) = (0.13, 0.13, 0.14);
 /// What transparent canvas looks like (just above the backdrop, so the canvas stays visible).
 const TRANSPARENT: (f32, f32, f32) = (0.20, 0.20, 0.215);
@@ -776,10 +776,7 @@ impl State {
     fn new() -> Self {
         let doc = LayerStack::with_paper(DEFAULT_W, DEFAULT_H);
         let saved_id = doc.state_id();
-        let mut settings = [Settings::default(); 3];
-        // The blend brush starts round, while the pen and eraser keep their original square tips.
-        settings[Tool::Blend.index()].brush.roundness = 1.0;
-        settings[Tool::Blend.index()].brush.hardness = 0.4; // a soft finger, not a stamp
+        let settings = crate::tool::default_settings();
         State {
             doc,
             tile_cache: crate::render::TileTextureCache::default(),
@@ -836,7 +833,11 @@ impl State {
 
     fn set_scale(&mut self, tool: Tool, k: f64) {
         let (lo, hi) = self.scale_range(tool);
-        self.settings[tool.index()].scale = k.clamp(lo, hi);
+        let next = k.clamp(lo, hi);
+        if self.settings[tool.index()].scale != next {
+            self.settings[tool.index()].scale = next;
+            crate::settings::save_tool_settings(self.settings);
+        }
     }
 
     /// The tool's style at its current brush size and opacity.
@@ -853,7 +854,11 @@ impl State {
     fn pick_at(&mut self, x: f64, y: f64) -> bool {
         let Some((rgb, alpha)) = self.rgba_at(x, y) else { return false };
         self.color = rgb;
-        self.settings[Tool::Pen.index()].opacity = (alpha as f64 / 255.0).clamp(MIN_OPACITY, 1.0);
+        let opacity = (alpha as f64 / 255.0).clamp(MIN_OPACITY, 1.0);
+        if self.settings[Tool::Pen.index()].opacity != opacity {
+            self.settings[Tool::Pen.index()].opacity = opacity;
+            crate::settings::save_tool_settings(self.settings);
+        }
         self.picking = false;
         self.right_picking = false;
         self.tool = Tool::Pen;
@@ -3257,10 +3262,23 @@ impl InkCanvas {
         self.imp().state.borrow().settings[Tool::Pen.index()].opacity
     }
 
+    /// Restore the persisted tool settings before the first frame is drawn.
+    pub fn set_tool_settings(&self, settings: [Settings; 3]) {
+        self.imp().state.borrow_mut().settings = settings;
+        self.queue_draw();
+        self.notify_tool_changed();
+    }
+
+    /// A snapshot of the current brush, eraser and blend settings for persistence.
+    pub fn tool_settings(&self) -> [Settings; 3] {
+        self.imp().state.borrow().settings
+    }
+
     /// Choose the pen's colour and / or opacity (the wheel). Like choosing a colour, choosing an
     /// opacity there means painting with it: the pen returns.
     pub fn set_pen(&self, rgb: Option<(u8, u8, u8)>, opacity: Option<f64>) {
         let tool_switched;
+        let settings_changed;
         {
             let mut st = self.imp().state.borrow_mut();
             if st.mode != Mode::Idle || st.transform.is_some() {
@@ -3274,10 +3292,14 @@ impl InkCanvas {
                 return;
             }
             tool_switched = !on_pen;
+            settings_changed = st.settings[pen].opacity != opacity;
             st.color = rgb;
             st.settings[pen].opacity = opacity;
             st.tool = Tool::Pen;
             st.selecting = false;
+        }
+        if settings_changed {
+            crate::settings::save_tool_settings(self.tool_settings());
         }
         // Dragging the wheel calls this over and over: only a change of tool needs the cursor and
         // the title (which shows the tool) touched; a new colour alone changes nothing on the canvas.
@@ -3390,8 +3412,14 @@ impl InkCanvas {
     pub fn set_opacity(&self, opacity: f64) {
         let mut st = self.imp().state.borrow_mut();
         let tool = st.panel_tool();
-        st.settings[tool.index()].opacity = opacity.clamp(MIN_OPACITY, 1.0);
+        let next = opacity.clamp(MIN_OPACITY, 1.0);
+        let changed = st.settings[tool.index()].opacity != next;
+        st.settings[tool.index()].opacity = next;
+        let settings = st.settings;
         drop(st);
+        if changed {
+            crate::settings::save_tool_settings(settings);
+        }
         self.notify_tool_changed();
     }
 
@@ -3786,7 +3814,15 @@ impl InkCanvas {
 
     /// Set the options of the tool the editor is showing. The strokes that follow use them.
     pub fn set_brush_options(&self, tool: Tool, opts: BrushOpts) {
-        self.imp().state.borrow_mut().settings[tool.index()].brush = opts;
+        let settings = {
+            let mut st = self.imp().state.borrow_mut();
+            if st.settings[tool.index()].brush == opts {
+                return;
+            }
+            st.settings[tool.index()].brush = opts;
+            st.settings
+        };
+        crate::settings::save_tool_settings(settings);
         self.queue_draw();
     }
 

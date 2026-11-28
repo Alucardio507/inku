@@ -1,4 +1,4 @@
-//! ink: a barebones pressure-sensitive pixel canvas.
+//! inku: a barebones pressure-sensitive pixel canvas.
 //!
 //! Draw ............ pen tip / left mouse button (square brush, pressure = size)
 //! Erase ........... flip the pen
@@ -71,6 +71,7 @@ mod pixel_buffer;
 mod raster;
 mod render;
 mod select;
+mod settings;
 mod stroke;
 mod tool;
 mod transform;
@@ -117,6 +118,10 @@ struct App {
     last_activity: Cell<Instant>,
     /// The performance readout shown in the title (empty when it is switched off).
     perf_text: RefCell<String>,
+    /// User preference for showing the performance readout in the title.
+    performance_in_title: Cell<bool>,
+    /// User preference for adding the app version to the title.
+    show_version_in_title: Cell<bool>,
     /// The title as last set: it is only set again when it really changes.
     last_title: RefCell<String>,
     /// The same information, small and translucent in the corner of the window (there is no
@@ -131,7 +136,7 @@ impl App {
         let tool = self.canvas.tool_label().map_or(String::new(), |t| format!(" [{t}]"));
         let spent = format_spent(self.spent_secs.get());
         let perf = self.perf_text.borrow();
-        let perf = if perf.is_empty() { String::new() } else { format!(" — {perf}") };
+        let perf = if self.performance_in_title.get() && !perf.is_empty() { format!(" — {perf}") } else { String::new() };
         let (cw, ch) = self.canvas.canvas_size();
         // 100% = the whole canvas just fits the window.
         let zoom = self.canvas.zoom_percent().map_or(String::new(), |p| {
@@ -145,16 +150,24 @@ impl App {
         };
         let layer = self.canvas.active_layer_name().map_or(String::new(), |n| format!(" — layer {n}"));
         let shown = format!("{name}{dirty}{tool}{layer}{mirror} — {cw} × {ch} px{zoom} — {spent}{perf}");
-        let title = format!("{shown} — ink");
+        let app_name = if self.show_version_in_title.get() {
+            format!("inku v{}", env!("CARGO_PKG_VERSION"))
+        } else {
+            "inku".to_string()
+        };
+        let title = format!("{shown} — {app_name}");
         if *self.last_title.borrow() != title {
             self.window.set_title(Some(&title)); // (task bar, window switcher)
-            self.title_label.set_text(&shown);
+            self.title_label.set_text(&title);
             *self.last_title.borrow_mut() = title;
         }
     }
 
     fn remember_dir(&self, file: &gio::File) {
         *self.last_dir.borrow_mut() = file.parent();
+        if let Some(path) = self.last_dir.borrow().as_ref().and_then(|dir| dir.path()) {
+            settings::set_last_save_folder(Some(&path));
+        }
     }
 
     fn dialog(&self, title: &str, initial_name: Option<&str>) -> gtk::FileDialog {
@@ -531,7 +544,9 @@ fn refresh_hz(window: &gtk::ApplicationWindow) -> Option<f64> {
 const TITLEBAR_HEIGHT: i32 = 34;
 
 fn build_ui(gtk_app: &gtk::Application) {
+    settings::init();
     let canvas = InkCanvas::new();
+    canvas.set_tool_settings(settings::load_tool_settings());
     let dock = Dock::new(&canvas); // the canvas, with the tool dock over its edge
 
     // ---- window chrome without a title bar ----
@@ -560,7 +575,7 @@ fn build_ui(gtk_app: &gtk::Application) {
 
     let window = gtk::ApplicationWindow::builder()
         .application(gtk_app)
-        .title("ink")
+        .title("inku")
         .default_width(1280)
         .default_height(800)
         .child(&root)
@@ -578,15 +593,28 @@ fn build_ui(gtk_app: &gtk::Application) {
         canvas: canvas.clone(),
         busy: Cell::new(false),
         force_close: Cell::new(false),
-        last_dir: RefCell::new(None),
+        last_dir: RefCell::new(settings::last_save_folder().filter(|path| path.is_dir()).map(|path| gio::File::for_path(path))),
         name: RefCell::new(DrawingName::random()),
         dock,
         spent_secs: Cell::new(0),
         last_activity: Cell::new(Instant::now()),
         perf_text: RefCell::new(String::new()),
+        performance_in_title: Cell::new(settings::performance_in_title()),
+        show_version_in_title: Cell::new(settings::show_version_in_title()),
         last_title: RefCell::new(String::new()),
         title_label,
     });
+
+    {
+        let weak = Rc::downgrade(&app);
+        app.dock.connect_settings_changed(move || {
+            if let Some(app) = weak.upgrade() {
+                app.performance_in_title.set(settings::performance_in_title());
+                app.show_version_in_title.set(settings::show_version_in_title());
+                app.update_title();
+            }
+        });
+    }
 
     // ---- frame statistics (title bar) ----
     if perf::enabled() {
@@ -809,6 +837,7 @@ fn build_ui(gtk_app: &gtk::Application) {
         let app = app.clone();
         window.connect_close_request(move |_| {
             app.dock.teardown();
+            settings::flush();
             glib::Propagation::Proceed
         });
     }
@@ -835,7 +864,7 @@ fn build_ui(gtk_app: &gtk::Application) {
 }
 
 fn main() -> glib::ExitCode {
-    let app = gtk::Application::builder().application_id("dev.barebones.ink").build();
+    let app = gtk::Application::builder().application_id("dev.barebones.inku").build();
     app.connect_activate(build_ui);
     app.run()
 }
