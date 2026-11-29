@@ -11,10 +11,10 @@ use std::collections::{HashMap, HashSet};
 
 use crate::compute::par_map;
 
-/// The tile payload cache stays bounded to the memory used by 1,024 full-resolution tile
-/// textures (about 316 MiB at 288 × 288 RGBA8). At zoomed-out views, cached mip textures use
-/// substantially more visible tiles to stay on the GPU path.
-const MAX_TILE_CACHE_BYTES: usize = 1024 * (doc::BUF as usize) * (doc::BUF as usize) * 4;
+/// Keep the upload cache at its original budget (about 316 MiB for 1,024 288 × 288 RGBA8 tiles).
+/// Wider source gutters reduce the full-resolution tile count slightly; zoomed-out mip textures
+/// use substantially more visible tiles while staying inside the same memory budget.
+const MAX_TILE_CACHE_BYTES: usize = 1024 * (doc::TILE as usize + 32) * (doc::TILE as usize + 32) * 4;
 /// Bound GSK node count independently from texture memory. Mips make individual textures
 /// smaller, but thousands of tiny texture nodes still overwhelm scene construction/compositing.
 const MAX_VISIBLE_TILE_NODES: usize = 8192;
@@ -26,6 +26,7 @@ struct TileKey {
     tile_index: usize,
     mip_factor: u8,
     smooth: bool,
+    gpu_mips: bool,
 }
 
 struct CachedTexture {
@@ -49,6 +50,7 @@ struct ViewSignature {
     ty1: i32,
     mip_factor: u8,
     smooth: bool,
+    gpu_mips: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -61,11 +63,12 @@ struct VisibleSignature {
     ty1: i32,
     mip_factor: u8,
     smooth: bool,
+    gpu_mips: bool,
 }
 
 /// Pick a power-of-two source reduction that leaves roughly one texture pixel per device pixel.
-/// The factor is capped at 16, matching the document's 16-pixel gutters and keeping the tile
-/// texture dimensions integral. A higher-resolution texture is still used for magnified views.
+/// The factor is capped at 16; the 64-pixel gutters provide one output-texel safety margin plus
+/// the full Lanczos3 support radius at that smallest mip level, aligned at every reduction.
 pub(crate) fn texture_mip_factor(zoom: f64, dpi: f64) -> u8 {
     let device_scale = zoom * dpi;
     if !device_scale.is_finite() || device_scale >= 1.0 {
@@ -102,6 +105,7 @@ pub(crate) struct TileTextureCache {
     tile_mode: bool,
     mip_factor: u8,
     smooth: bool,
+    gpu_mips: bool,
 }
 
 impl TileTextureCache {
@@ -112,6 +116,8 @@ impl TileTextureCache {
         self.view_signature = None;
         self.tile_mode = false;
         self.mip_factor = 1;
+        self.smooth = false;
+        self.gpu_mips = false;
     }
 
     /// Prepare all visible tiles for the upcoming draw. Returns false only if the visible set
@@ -129,6 +135,7 @@ impl TileTextureCache {
         smooth: bool,
     ) -> bool {
         let mip_factor = if mip_factor.is_power_of_two() && mip_factor <= 16 { mip_factor } else { 1 };
+        let gpu_mips = smooth && mip_factor > 1 && crate::gpu::supports_lanczos3();
         let signature = VisibleSignature {
             document_id: stack.document_id(),
             composite_stamp: stack.composite_stamp(),
@@ -138,6 +145,7 @@ impl TileTextureCache {
             ty1,
             mip_factor,
             smooth,
+            gpu_mips,
         };
         let view_signature = ViewSignature {
             document_id: stack.document_id(),
@@ -148,6 +156,7 @@ impl TileTextureCache {
             ty1,
             mip_factor,
             smooth,
+            gpu_mips,
         };
         let prune_view_cache = self.view_signature != Some(view_signature);
         if self.signature == Some(signature) {
@@ -155,6 +164,7 @@ impl TileTextureCache {
         }
         self.mip_factor = mip_factor;
         self.smooth = smooth;
+        self.gpu_mips = gpu_mips;
 
         struct Source {
             key: TileKey,
@@ -186,6 +196,7 @@ impl TileTextureCache {
                         tile_index: meta.tile_index,
                         mip_factor,
                         smooth,
+                        gpu_mips,
                     };
                     visible_count += 1;
                     if visible_count > max_visible_tiles {
@@ -237,20 +248,45 @@ impl TileTextureCache {
 
         // Old textures remain in the cache until tile_texture builds the replacement, allowing
         // GTK to update only the damaged region. Stale prepared buffers were removed at collection.
-        let prepared = par_map(&sources, |source| {
-            let pixels = prepare_tile_pixels(
-                &source.pixels,
-                source.tx,
-                source.ty,
-                source.tw,
-                source.th,
-                source.cw,
-                source.ch,
-                mip_factor as usize,
-                smooth,
-            );
-            let bytes = glib::Bytes::from_owned(OwnedTilePixels(pixels));
-            (source.key, source.revision, source.damage, bytes)
+        // The GPU path is preferred for smooth zoomed-out views. Its single readback per small
+        // batch returns renderer-owned pixels for the ordinary GDK texture upload path.
+        let gpu_prepared = if gpu_mips {
+            let inputs: Vec<Vec<u32>> = sources
+                .iter()
+                .map(|source| {
+                    let mut pixels = source.pixels.as_ref().clone();
+                    if source.tx == 0 || source.ty == 0 || source.tx == source.tw - 1 || source.ty == source.th - 1 {
+                        clamp_outside(&mut pixels, source.tx, source.ty, source.tw, source.th, source.cw, source.ch);
+                    }
+                    pixels
+                })
+                .collect();
+            crate::gpu::lanczos3_downsample_tiles(&inputs, mip_factor as u32)
+                .map(|outputs| {
+                    sources.iter().zip(outputs).map(|(source, pixels)| {
+                        let bytes = glib::Bytes::from_owned(OwnedTilePixels(pixels));
+                        (source.key, source.revision, source.damage, bytes)
+                    }).collect::<Vec<_>>()
+                })
+        } else {
+            None
+        };
+        let prepared = gpu_prepared.unwrap_or_else(|| {
+            par_map(&sources, |source| {
+                let pixels = prepare_tile_pixels(
+                    &source.pixels,
+                    source.tx,
+                    source.ty,
+                    source.tw,
+                    source.th,
+                    source.cw,
+                    source.ch,
+                    mip_factor as usize,
+                    smooth,
+                );
+                let bytes = glib::Bytes::from_owned(OwnedTilePixels(pixels));
+                (source.key, source.revision, source.damage, bytes)
+            })
         });
         for (key, revision, damage, bytes) in prepared {
             self.prepared.insert(key, PreparedTile { revision, damage, bytes });
@@ -279,6 +315,7 @@ impl TileTextureCache {
             tile_index: meta.tile_index,
             mip_factor: self.mip_factor.max(1),
             smooth: self.smooth,
+            gpu_mips: self.gpu_mips,
         };
         if let Some(entry) = self.textures.get(&key) {
             if entry.revision == meta.revision {
@@ -343,10 +380,11 @@ fn mip_region_bounds(damage: IRect, mip_factor: u8) -> Option<(i32, i32, i32, i3
     }
     let factor = mip_factor.max(1) as i32;
     let side = doc::BUF / factor;
-    let x0 = damage.x0.div_euclid(factor).clamp(0, side);
-    let y0 = damage.y0.div_euclid(factor).clamp(0, side);
-    let x1 = (damage.x1.saturating_add(factor - 1).div_euclid(factor)).clamp(0, side);
-    let y1 = (damage.y1.saturating_add(factor - 1).div_euclid(factor)).clamp(0, side);
+    let support = if factor > 1 { 3 * factor } else { 0 };
+    let x0 = damage.x0.saturating_sub(support).div_euclid(factor).clamp(0, side);
+    let y0 = damage.y0.saturating_sub(support).div_euclid(factor).clamp(0, side);
+    let x1 = damage.x1.saturating_add(support).saturating_add(factor - 1).div_euclid(factor).clamp(0, side);
+    let y1 = damage.y1.saturating_add(support).saturating_add(factor - 1).div_euclid(factor).clamp(0, side);
     (x1 > x0 && y1 > y0).then_some((x0, y0, x1 - x0, y1 - y0))
 }
 
@@ -382,8 +420,52 @@ fn prepare_tile_pixels(
     downsample_tile(source, doc::BUF as usize, factor, smooth)
 }
 
-/// Downsample premultiplied RGBA words. Smooth mode averages each factor×factor footprint;
-/// nearest mode samples its centre pixel, retaining crisp hard-filter behaviour when zoomed out.
+/// Lanczos3 reconstruction weights for one reduced texel. The wider document gutter supplies
+/// the complete support on every visible tile edge; clamping here only affects hidden gutter texels.
+fn lanczos_weights(dst: usize, source_side: usize, factor: usize) -> Vec<(usize, f32)> {
+    let scale = factor as f32;
+    let centre = (dst as f32 + 0.5) * scale - 0.5;
+    let radius = 3.0 * scale;
+    let first = (centre - radius).floor() as isize;
+    let last = (centre + radius).ceil() as isize;
+    let mut weights = Vec::with_capacity((factor * 6 + 2).min(source_side + 1));
+    let mut total = 0.0f32;
+    for sample in first..=last {
+        let x = (sample as f32 - centre) / scale;
+        if x.abs() >= 3.0 {
+            continue;
+        }
+        let sinc = |v: f32| {
+            if v.abs() < 1e-6 { 1.0 } else {
+                let p = std::f32::consts::PI * v;
+                p.sin() / p
+            }
+        };
+        let weight = sinc(x) * sinc(x / 3.0);
+        let source = sample.clamp(0, source_side as isize - 1) as usize;
+        weights.push((source, weight));
+        total += weight;
+    }
+    if total.abs() > 1e-6 {
+        for (_, weight) in &mut weights {
+            *weight /= total;
+        }
+    }
+    weights
+}
+
+fn pack_premultiplied(rgba: [f32; 4]) -> u32 {
+    let channel = |value: f32| value.round().clamp(0.0, 255.0) as u8;
+    let a = channel(rgba[3]);
+    let r = channel(rgba[0]).min(a);
+    let g = channel(rgba[1]).min(a);
+    let b = channel(rgba[2]).min(a);
+    u32::from_ne_bytes([r, g, b, a])
+}
+
+/// Downsample premultiplied RGBA words. Smooth mode uses a separable Lanczos3 windowed-sinc
+/// filter; the GPU compute path uses the same kernel by default. Nearest remains available for
+/// deliberately hard pixel previews and as a diagnostic fallback.
 fn downsample_tile(source: &[u32], side: usize, factor: usize, smooth: bool) -> Vec<u32> {
     debug_assert!(factor > 1 && side % factor == 0);
     debug_assert_eq!(source.len(), side * side);
@@ -393,28 +475,38 @@ fn downsample_tile(source: &[u32], side: usize, factor: usize, smooth: bool) -> 
         let centre = factor / 2;
         for y in 0..out_side {
             for x in 0..out_side {
-                let sx = x * factor + centre;
-                let sy = y * factor + centre;
-                out[y * out_side + x] = source[sy * side + sx];
+                out[y * out_side + x] = source[(y * factor + centre) * side + x * factor + centre];
             }
         }
         return out;
     }
 
-    let count = (factor * factor) as u32;
-    for y in 0..out_side {
+    let weights: Vec<Vec<(usize, f32)>> = (0..out_side)
+        .map(|i| lanczos_weights(i, side, factor))
+        .collect();
+    let mut horizontal = vec![[0.0f32; 4]; side * out_side];
+    for y in 0..side {
         for x in 0..out_side {
-            let mut sum = [0u32; 4];
-            for sy in y * factor..(y + 1) * factor {
-                for sx in x * factor..(x + 1) * factor {
-                    let rgba = source[sy * side + sx].to_ne_bytes();
-                    for channel in 0..4 {
-                        sum[channel] += rgba[channel] as u32;
-                    }
+            let mut sum = [0.0f32; 4];
+            for &(sx, weight) in &weights[x] {
+                let rgba = source[y * side + sx].to_ne_bytes();
+                for c in 0..4 {
+                    sum[c] += rgba[c] as f32 * weight;
                 }
             }
-            let rgba = sum.map(|value| ((value + count / 2) / count) as u8);
-            out[y * out_side + x] = u32::from_ne_bytes(rgba);
+            horizontal[y * out_side + x] = sum;
+        }
+    }
+    for y in 0..out_side {
+        for x in 0..out_side {
+            let mut sum = [0.0f32; 4];
+            for &(sy, weight) in &weights[y] {
+                let rgba = horizontal[sy * out_side + x];
+                for c in 0..4 {
+                    sum[c] += rgba[c] * weight;
+                }
+            }
+            out[y * out_side + x] = pack_premultiplied(sum);
         }
     }
     out
@@ -493,21 +585,21 @@ mod tests {
     #[test]
     fn mip_damage_rounds_outward_to_cover_filter_footprints() {
         let damage = IRect { x0: 3, y0: 5, x1: 9, y1: 10 };
-        assert_eq!(mip_region_bounds(damage, 4), Some((0, 1, 3, 2)));
+        assert_eq!(mip_region_bounds(damage, 4), Some((0, 0, 6, 6)));
         assert_eq!(mip_region_bounds(IRect::EMPTY, 4), None);
-        assert_eq!(mip_region_bounds(IRect { x0: 287, y0: 287, x1: 288, y1: 288 }, 16), Some((17, 17, 1, 1)));
+        assert_eq!(mip_region_bounds(IRect { x0: 383, y0: 383, x1: 384, y1: 384 }, 16), Some((20, 20, 4, 4)));
     }
 
     #[test]
-    fn smooth_mip_averages_premultiplied_channels() {
-        let source = vec![
-            u32::from_ne_bytes([0, 10, 20, 30]),
-            u32::from_ne_bytes([100, 110, 120, 130]),
-            u32::from_ne_bytes([200, 210, 220, 230]),
-            u32::from_ne_bytes([40, 50, 60, 70]),
-        ];
-        let reduced = downsample_tile(&source, 2, 2, true);
-        assert_eq!(reduced, vec![u32::from_ne_bytes([85, 95, 105, 115])]);
+    fn lanczos3_mip_preserves_constant_premultiplied_colours() {
+        let colour = u32::from_ne_bytes([48, 32, 16, 128]);
+        let source = vec![colour; 16 * 16];
+        let reduced = downsample_tile(&source, 16, 2, true);
+        assert!(reduced.iter().all(|&pixel| pixel == colour));
+        assert!(reduced.iter().all(|&pixel| {
+            let [r, g, b, a] = pixel.to_ne_bytes();
+            r <= a && g <= a && b <= a
+        }));
     }
 
     #[test]

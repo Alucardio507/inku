@@ -37,6 +37,124 @@ pub(crate) const MAX_GPU_PIXELS: usize = 4_000_000;
 pub(crate) const MAX_GPU_DABS: usize = 64;
 
 const FLOW_LUT_SIZE: usize = 1024;
+// Lanczos3 mip generation for zoomed-out canvas tiles. The two separable passes keep the
+// number of taps linear in the source footprint instead of doing a large 2D convolution.
+const MIP_HORIZONTAL_WGSL: &str = r#"
+struct MipParams {
+    src_side: u32,
+    dst_side: u32,
+    factor: u32,
+    tile_count: u32,
+};
+@group(0) @binding(0) var<storage, read> source_pixels: array<u32>;
+@group(0) @binding(1) var<storage, read_write> horizontal_pixels: array<vec4<f32>>;
+@group(0) @binding(2) var<uniform> mp: MipParams;
+
+fn sinc(x: f32) -> f32 {
+    if abs(x) < 1.0e-6 { return 1.0; }
+    let p = 3.141592653589793 * x;
+    return sin(p) / p;
+}
+
+fn lanczos3(x: f32) -> f32 {
+    if abs(x) >= 3.0 { return 0.0; }
+    return sinc(x) * sinc(x / 3.0);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let x = id.x;
+    let y = id.y;
+    let tile = id.z;
+    if x >= mp.dst_side || y >= mp.src_side || tile >= mp.tile_count { return; }
+
+    let scale = f32(mp.factor);
+    let centre = (f32(x) + 0.5) * scale - 0.5;
+    let radius = 3.0 * scale;
+    let first = i32(floor(centre - radius));
+    let last = i32(ceil(centre + radius));
+    let tile_base = tile * mp.src_side * mp.src_side;
+    var sum = vec4<f32>(0.0);
+    var total = 0.0;
+    for (var sx = first; sx <= last; sx = sx + 1) {
+        let weight = lanczos3((f32(sx) - centre) / scale);
+        if weight == 0.0 { continue; }
+        let clamped_x = u32(clamp(sx, 0, i32(mp.src_side) - 1));
+        let packed = source_pixels[tile_base + y * mp.src_side + clamped_x];
+        let rgba = vec4<f32>(
+            f32(packed & 255u),
+            f32((packed >> 8u) & 255u),
+            f32((packed >> 16u) & 255u),
+            f32((packed >> 24u) & 255u)
+        );
+        sum += rgba * weight;
+        total += weight;
+    }
+    let value = select(sum, sum / total, abs(total) > 1.0e-6);
+    let out_base = tile * mp.src_side * mp.dst_side;
+    horizontal_pixels[out_base + y * mp.dst_side + x] = value;
+}
+"#;
+
+const MIP_VERTICAL_WGSL: &str = r#"
+struct MipParams {
+    src_side: u32,
+    dst_side: u32,
+    factor: u32,
+    tile_count: u32,
+};
+@group(0) @binding(0) var<storage, read> horizontal_pixels: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read_write> reduced_pixels: array<u32>;
+@group(0) @binding(2) var<uniform> mp: MipParams;
+
+fn sinc(x: f32) -> f32 {
+    if abs(x) < 1.0e-6 { return 1.0; }
+    let p = 3.141592653589793 * x;
+    return sin(p) / p;
+}
+
+fn lanczos3(x: f32) -> f32 {
+    if abs(x) >= 3.0 { return 0.0; }
+    return sinc(x) * sinc(x / 3.0);
+}
+
+fn pack_premultiplied(value: vec4<f32>) -> u32 {
+    let c = clamp(value, vec4<f32>(0.0), vec4<f32>(255.0));
+    let a = u32(round(c.a));
+    let r = min(u32(round(c.r)), a);
+    let g = min(u32(round(c.g)), a);
+    let b = min(u32(round(c.b)), a);
+    return r | (g << 8u) | (b << 16u) | (a << 24u);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let x = id.x;
+    let y = id.y;
+    let tile = id.z;
+    if x >= mp.dst_side || y >= mp.dst_side || tile >= mp.tile_count { return; }
+
+    let scale = f32(mp.factor);
+    let centre = (f32(y) + 0.5) * scale - 0.5;
+    let radius = 3.0 * scale;
+    let first = i32(floor(centre - radius));
+    let last = i32(ceil(centre + radius));
+    let tile_base = tile * mp.src_side * mp.dst_side;
+    var sum = vec4<f32>(0.0);
+    var total = 0.0;
+    for (var sy = first; sy <= last; sy = sy + 1) {
+        let weight = lanczos3((f32(sy) - centre) / scale);
+        if weight == 0.0 { continue; }
+        let clamped_y = u32(clamp(sy, 0, i32(mp.src_side) - 1));
+        sum += horizontal_pixels[tile_base + clamped_y * mp.dst_side + x] * weight;
+        total += weight;
+    }
+    let value = select(sum, sum / total, abs(total) > 1.0e-6);
+    let out_base = tile * mp.dst_side * mp.dst_side;
+    reduced_pixels[out_base + y * mp.dst_side + x] = pack_premultiplied(value);
+}
+"#;
+
 const WORKGROUP: u32 = 16;
 const MAX_CHUNKS_PER_SUBMIT: usize = 16;
 
@@ -542,6 +660,15 @@ struct MaskParams {
     dims: [u32; 4],
 }
 
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct MipParams {
+    src_side: u32,
+    dst_side: u32,
+    factor: u32,
+    tile_count: u32,
+}
+
 /// One uploaded dab. Coordinates are relative to the flush origin (see `GpuBrushEngine::run`).
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -636,9 +763,24 @@ pub(crate) fn shared_context() -> Option<Arc<GpuContext>> {
     context_slot().lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// The view filter runs on the shared high-performance compute adapter whenever its pipelines exist.
+pub(crate) fn supports_lanczos3() -> bool {
+    shared_context().is_some_and(|context| context.supports_lanczos3())
+}
+
+/// Prepare mip tiles with the GPU Lanczos3 compute path, if the device and pipelines are ready.
+pub(crate) fn lanczos3_downsample_tiles(tiles: &[Vec<u32>], factor: u32) -> Option<Vec<Vec<u32>>> {
+    shared_context()?.lanczos3_downsample_tiles(tiles, factor)
+}
+
 /// Whether a compute device has finished initialising.
 pub(crate) fn is_ready() -> bool {
     *state().lock().unwrap_or_else(|e| e.into_inner()) == InitState::Ready
+}
+
+/// Whether asynchronous GPU initialisation reached either a ready or failed terminal state.
+pub(crate) fn initialization_finished() -> bool {
+    matches!(*state().lock().unwrap_or_else(|e| e.into_inner()), InitState::Ready | InitState::Failed)
 }
 
 fn make_buffer(device: &wgpu::Device, label: &str, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
@@ -686,6 +828,9 @@ pub(crate) struct GpuContext {
     layout: wgpu::BindGroupLayout,
     mask_pipeline: wgpu::ComputePipeline,
     mask_layout: wgpu::BindGroupLayout,
+    /// Separable GPU Lanczos3 downsampler used by the canvas mip cache when available.
+    mip_horizontal: Option<wgpu::ComputePipeline>,
+    mip_vertical: Option<wgpu::ComputePipeline>,
     /// Immutable paper-grain texture shared by every stroke on this device.
     grain_view: wgpu::TextureView,
     _grain_texture: wgpu::Texture,
@@ -776,6 +921,40 @@ impl GpuContext {
         }
         let layout = pipeline.get_bind_group_layout(0);
         let mask_layout = mask_pipeline.get_bind_group_layout(0);
+        // A separate validation scope keeps a shader/compiler issue in the optional view filter
+        // from disabling the already-working GPU brush engine.
+        let mip_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let mip_h_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("inku Lanczos3 mip horizontal WGSL"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(MIP_HORIZONTAL_WGSL)),
+        });
+        let mip_v_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("inku Lanczos3 mip vertical WGSL"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(MIP_VERTICAL_WGSL)),
+        });
+        let mip_horizontal = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("inku Lanczos3 mip horizontal pass"),
+            layout: None,
+            module: &mip_h_shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let mip_vertical = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("inku Lanczos3 mip vertical pass"),
+            layout: None,
+            module: &mip_v_shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let mip_error = pollster::block_on(mip_scope.pop()).is_some();
+        let (mip_horizontal, mip_vertical) = if mip_error {
+            eprintln!("[inku] GPU Lanczos3 view filter unavailable; using the matching CPU filter");
+            (None, None)
+        } else {
+            (Some(mip_horizontal), Some(mip_vertical))
+        };
         // Built here, on the init thread, so the first Blend stroke never waits for a shader compile.
         let smudge = crate::gpu_smudge::Pipelines::new(&device);
         let grain_texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -815,6 +994,8 @@ impl GpuContext {
             layout,
             mask_pipeline,
             mask_layout,
+            mip_horizontal,
+            mip_vertical,
             grain_view,
             _grain_texture: grain_texture,
             dummy_mask,
@@ -822,6 +1003,149 @@ impl GpuContext {
             pool: Mutex::new(None),
             max_slots,
         })
+    }
+
+    /// Whether both passes of the canvas Lanczos3 filter were validated on this device.
+    pub(crate) fn supports_lanczos3(&self) -> bool {
+        self.mip_horizontal.is_some() && self.mip_vertical.is_some()
+    }
+
+    /// Downsample a batch of equally-sized tile buffers on the GPU. The two compute passes are
+    /// submitted together and copied back once per bounded batch; GDK then owns the resulting bytes.
+    pub(crate) fn lanczos3_downsample_tiles(&self, tiles: &[Vec<u32>], factor: u32) -> Option<Vec<Vec<u32>>> {
+        let horizontal = self.mip_horizontal.as_ref()?;
+        let vertical = self.mip_vertical.as_ref()?;
+        if tiles.is_empty() || factor <= 1 || factor > 16 || !factor.is_power_of_two() {
+            return None;
+        }
+        let src_side = crate::doc::BUF as usize;
+        if src_side % factor as usize != 0 {
+            return None;
+        }
+        let dst_side = src_side / factor as usize;
+        let source_pixels = src_side.checked_mul(src_side)?;
+        let output_pixels = dst_side.checked_mul(dst_side)?;
+        if tiles.iter().any(|tile| tile.len() != source_pixels) {
+            return None;
+        }
+        let input_per_tile = source_pixels.checked_mul(4)? as u64;
+        let horizontal_per_tile = src_side.checked_mul(dst_side)?.checked_mul(16)? as u64;
+        let output_per_tile = output_pixels.checked_mul(4)? as u64;
+        let limits = self.device.limits();
+        let binding_limit = (limits.max_storage_buffer_binding_size as u64).min(limits.max_buffer_size);
+        let largest_per_tile = input_per_tile.max(horizontal_per_tile).max(output_per_tile);
+        // Larger batches reduce map/readback synchronisations during wide zoomed-out views;
+        // the adapter's actual storage binding limit still caps memory on smaller GPUs.
+        let batch_size = ((binding_limit / largest_per_tile).min(32)) as usize;
+        if batch_size == 0 {
+            return None;
+        }
+
+        let mut results = Vec::with_capacity(tiles.len());
+        for batch in tiles.chunks(batch_size) {
+            let count = batch.len();
+            let input_bytes = input_per_tile.checked_mul(count as u64)?;
+            let horizontal_bytes = horizontal_per_tile.checked_mul(count as u64)?;
+            let output_bytes = output_per_tile.checked_mul(count as u64)?;
+            let mut input_words = Vec::with_capacity(source_pixels * count);
+            for tile in batch {
+                input_words.extend_from_slice(tile);
+            }
+
+            let source = make_buffer(
+                &self.device,
+                "inku Lanczos3 tile source",
+                input_bytes,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            );
+            let horizontal_pixels = make_buffer(
+                &self.device,
+                "inku Lanczos3 horizontal intermediate",
+                horizontal_bytes,
+                wgpu::BufferUsages::STORAGE,
+            );
+            let reduced = make_buffer(
+                &self.device,
+                "inku Lanczos3 reduced tiles",
+                output_bytes,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            );
+            let readback = make_buffer(
+                &self.device,
+                "inku Lanczos3 tile readback",
+                output_bytes,
+                wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            );
+            let params = make_buffer(
+                &self.device,
+                "inku Lanczos3 parameters",
+                std::mem::size_of::<MipParams>() as u64,
+                wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            );
+            self.queue.write_buffer(&source, 0, bytemuck::cast_slice(&input_words));
+            self.queue.write_buffer(&params, 0, bytemuck::bytes_of(&MipParams {
+                src_side: src_side as u32,
+                dst_side: dst_side as u32,
+                factor,
+                tile_count: count as u32,
+            }));
+
+            let horizontal_bindings = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("inku Lanczos3 horizontal bindings"),
+                layout: &horizontal.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: source.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: horizontal_pixels.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: params.as_entire_binding() },
+                ],
+            });
+            let vertical_bindings = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("inku Lanczos3 vertical bindings"),
+                layout: &vertical.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: horizontal_pixels.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: reduced.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: params.as_entire_binding() },
+                ],
+            });
+            let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("inku Lanczos3 mip encoder"),
+            });
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("inku Lanczos3 horizontal pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(horizontal);
+                pass.set_bind_group(0, &horizontal_bindings, &[]);
+                pass.dispatch_workgroups((dst_side as u32).div_ceil(8), (src_side as u32).div_ceil(8), count as u32);
+            }
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("inku Lanczos3 vertical pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(vertical);
+                pass.set_bind_group(0, &vertical_bindings, &[]);
+                pass.dispatch_workgroups((dst_side as u32).div_ceil(8), (dst_side as u32).div_ceil(8), count as u32);
+            }
+            encoder.copy_buffer_to_buffer(&reduced, 0, &readback, 0, output_bytes);
+            self.queue.submit([encoder.finish()]);
+
+            let slice = readback.slice(..output_bytes);
+            let (tx, rx) = mpsc::sync_channel(1);
+            slice.map_async(wgpu::MapMode::Read, move |result| { let _ = tx.send(result); });
+            self.instance.poll_all(true);
+            rx.recv().ok()?.ok()?;
+            let view = slice.get_mapped_range().ok()?;
+            let words: &[u32] = bytemuck::cast_slice(&view);
+            for tile in words.chunks_exact(output_pixels) {
+                results.push(tile.to_vec());
+            }
+            drop(view);
+            readback.unmap();
+        }
+        Some(results)
     }
 
     /// The supersampled R8 mask for a shape, generated on the GPU the first time it is needed and

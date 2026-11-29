@@ -6,9 +6,9 @@
 //!     neighbours' pixels*. All writes go through `fill_span`, which writes a pixel
 //!     into every tile whose buffer contains it, so gutters are always exact. The
 //!     renderer draws each tile's texture slightly larger than the tile and clips
-//!     it to the tile rect, so bilinear/mipmap filtering near a tile edge reads real
-//!     neighbour pixels instead of clamping: no seams, at any zoom. (GUTTER = 16 is
-//!     a multiple of the mip texel size down to 1/16 zoom, so mip levels stay aligned.)
+//!     it to the tile rect, so Lanczos3 prefiltering and linear sampling near a tile edge read real
+//!     neighbour pixels instead of clamping: no seams, at any zoom. (GUTTER = 64 leaves one
+//!     complete output-texel safety gutter beyond the Lanczos3 support at 1/16 zoom.)
 //!   * Tile storage contains only authoritative pixel data plus renderer-neutral damage bounds.
 //!     GDK textures and upload bytes live in a disposable cache outside this module; snapshots
 //!     share tile allocations until a write.
@@ -44,9 +44,8 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::ops::{Deref, DerefMut};
 
-// 256 + 2*16 = 288 = 9 * 2^5: every mip level of a tile texture down to 1/16 is an exact box
-// filter whose texel grid lines up with the tile border (the gutter is a whole number of
-// texels at every one of those levels), so neighbouring tiles agree on every pixel they share.
+// 256 + 2*64 = 384 = 24 * 2^4: every mip level down to 1/16 stays grid-aligned, with four
+// output gutter texels at the smallest level (one linear-sampling texel plus Lanczos3 support).
 // Larger tiles also mean 4x fewer tiles (draw nodes, textures) than 128 did.
 /// Counts every change to any tile's pixels (writes, undo and redo, aborted strokes, new tiles).
 /// What is drawn from a copy of the pixels (see `LayerStack::sample_area`) can tell from it
@@ -64,7 +63,7 @@ fn bump_pixel_gen() -> u64 {
 }
 
 pub const TILE: i32 = 256;
-pub const GUTTER: i32 = 16;
+pub const GUTTER: i32 = 64;
 pub const BUF: i32 = TILE + 2 * GUTTER;
 const BUF_PIX: usize = (BUF * BUF) as usize;
 

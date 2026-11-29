@@ -106,9 +106,232 @@ fn format_spent(secs: u64) -> String {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileAction {
+    Save,
+    Open,
+    New,
+}
+
+impl FileAction {
+    fn progress_text(self) -> &'static str {
+        match self {
+            Self::Save => "Saving drawing…",
+            Self::Open => "Opening drawing…",
+            Self::New => "Preparing new canvas…",
+        }
+    }
+
+    fn gerund(self) -> &'static str {
+        match self {
+            Self::Save => "saving",
+            Self::Open => "opening",
+            Self::New => "creating a new canvas",
+        }
+    }
+
+    fn action_phrase(self) -> &'static str {
+        match self {
+            Self::Save => "save another file",
+            Self::Open => "open another file",
+            Self::New => "create another canvas",
+        }
+    }
+}
+
+/// A small, non-interactive status swatch over the canvas. It stays visible while file work is
+/// active, flashes red when a second file command is rejected, and fades after completion.
+struct FileStatus {
+    widget: gtk::Box,
+    label: gtk::Label,
+    spinner: gtk::Spinner,
+    progress: gtk::ProgressBar,
+    active: Cell<bool>,
+    action: Cell<FileAction>,
+    epoch: Cell<u64>,
+    blocked_epoch: Cell<u64>,
+    message: RefCell<String>,
+}
+
+impl FileStatus {
+    fn new() -> Rc<Self> {
+        let widget = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(6)
+            .halign(gtk::Align::Center)
+            .valign(gtk::Align::End)
+            .build();
+        widget.add_css_class("ink-file-status");
+        widget.set_margin_bottom(20);
+        widget.set_margin_start(12);
+        widget.set_margin_end(12);
+        widget.set_visible(false);
+        widget.set_opacity(0.0);
+        widget.set_can_target(false);
+
+        let row = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(9).build();
+        let spinner = gtk::Spinner::new();
+        spinner.set_size_request(16, 16);
+        let label = gtk::Label::new(None);
+        label.set_xalign(0.0);
+        row.append(&spinner);
+        row.append(&label);
+        let progress = gtk::ProgressBar::new();
+        progress.set_size_request(190, 4);
+        progress.set_pulse_step(0.18);
+        progress.set_show_text(false);
+        widget.append(&row);
+        widget.append(&progress);
+
+        Rc::new(Self {
+            widget,
+            label,
+            spinner,
+            progress,
+            active: Cell::new(false),
+            action: Cell::new(FileAction::Save),
+            epoch: Cell::new(0),
+            blocked_epoch: Cell::new(0),
+            message: RefCell::new(String::new()),
+        })
+    }
+
+    fn begin(self: &Rc<Self>, action: FileAction) {
+        let epoch = self.epoch.get().wrapping_add(1);
+        self.epoch.set(epoch);
+        self.blocked_epoch.set(self.blocked_epoch.get().wrapping_add(1));
+        self.active.set(true);
+        self.action.set(action);
+        *self.message.borrow_mut() = action.progress_text().to_string();
+        self.label.set_text(&self.message.borrow());
+        for class in ["blocked", "done", "failed", "cancelled"] {
+            self.widget.remove_css_class(class);
+        }
+        self.widget.add_css_class("active");
+        self.widget.set_visible(true);
+        self.widget.set_opacity(1.0);
+        self.progress.set_fraction(0.0);
+        self.progress.set_visible(true);
+        self.spinner.start();
+
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local(Duration::from_millis(70), move || {
+            let Some(status) = weak.upgrade() else { return glib::ControlFlow::Break };
+            if !status.active.get() || status.epoch.get() != epoch {
+                return glib::ControlFlow::Break;
+            }
+            status.progress.pulse();
+            glib::ControlFlow::Continue
+        });
+    }
+
+    fn blocked(self: &Rc<Self>, attempted: FileAction) {
+        if !self.active.get() {
+            return;
+        }
+        let blocked_epoch = self.blocked_epoch.get().wrapping_add(1);
+        self.blocked_epoch.set(blocked_epoch);
+        let current = self.action.get();
+        let text = if current == attempted {
+            format!("Finish {} before you {}", current.gerund(), attempted.action_phrase())
+        } else {
+            format!("{} in progress — can't {} yet", current.progress_text().trim_end_matches('…'), attempted.action_phrase())
+        };
+        self.label.set_text(&text);
+        self.widget.add_css_class("blocked");
+
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local(Duration::from_millis(900), move || {
+            let Some(status) = weak.upgrade() else { return glib::ControlFlow::Break };
+            if status.blocked_epoch.get() == blocked_epoch && status.active.get() {
+                status.widget.remove_css_class("blocked");
+                status.label.set_text(&status.message.borrow());
+            }
+            glib::ControlFlow::Break
+        });
+    }
+
+    fn finish(self: &Rc<Self>, succeeded: bool, message: &str) {
+        self.active.set(false);
+        self.epoch.set(self.epoch.get().wrapping_add(1));
+        self.blocked_epoch.set(self.blocked_epoch.get().wrapping_add(1));
+        self.spinner.stop();
+        self.progress.set_fraction(1.0);
+        self.progress.set_visible(false);
+        self.label.set_text(message);
+        self.widget.remove_css_class("active");
+        self.widget.remove_css_class("blocked");
+        self.widget.remove_css_class("failed");
+        self.widget.remove_css_class("cancelled");
+        let state_class = if succeeded {
+            "done"
+        } else if message.to_ascii_lowercase().contains("failed") {
+            "failed"
+        } else {
+            "cancelled"
+        };
+        self.widget.add_css_class(state_class);
+        self.widget.set_opacity(1.0);
+        self.widget.set_visible(true);
+
+        let epoch = self.epoch.get();
+        let started = Instant::now();
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local(Duration::from_millis(16), move || {
+            let Some(status) = weak.upgrade() else { return glib::ControlFlow::Break };
+            if status.epoch.get() != epoch {
+                return glib::ControlFlow::Break;
+            }
+            let elapsed = started.elapsed().as_secs_f64();
+            let fade = ((elapsed - 0.30) / 0.55).clamp(0.0, 1.0);
+            status.widget.set_opacity(1.0 - fade);
+            if fade >= 1.0 {
+                status.widget.set_visible(false);
+                status.widget.remove_css_class("done");
+                status.widget.remove_css_class("failed");
+                status.widget.remove_css_class("cancelled");
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
+        });
+    }
+}
+
+fn install_file_status_style() {
+    const CSS: &str = "
+.ink-file-status {
+    background-color: alpha(#202025, 0.96);
+    color: #f0f0f2;
+    border: 1px solid alpha(white, 0.14);
+    border-radius: 12px;
+    padding: 9px 14px 8px 14px;
+    box-shadow: 0 5px 22px alpha(black, 0.42);
+}
+.ink-file-status label { color: #f0f0f2; font-size: 12px; font-weight: 600; }
+.ink-file-status progressbar { min-height: 4px; }
+.ink-file-status progressbar trough { min-height: 4px; border: 0; border-radius: 4px; background-color: alpha(white, 0.14); }
+.ink-file-status progressbar progress { min-height: 4px; border-radius: 4px; background-color: #77c9a1; }
+.ink-file-status.blocked { background-color: alpha(#621f2b, 0.98); border-color: #f06472; }
+.ink-file-status.blocked label { color: #fff0f1; }
+.ink-file-status.blocked progressbar progress { background-color: #ff6575; }
+.ink-file-status.done { border-color: alpha(#83d4aa, 0.72); }
+.ink-file-status.done label { color: #c8f4d8; }
+.ink-file-status.failed { background-color: alpha(#621f2b, 0.98); border-color: #f06472; }
+.ink-file-status.failed label { color: #fff0f1; }
+.ink-file-status.cancelled { border-color: alpha(white, 0.20); }
+";
+    if let Some(display) = gdk::Display::default() {
+        let provider = gtk::CssProvider::new();
+        provider.load_from_string(CSS);
+        gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 2);
+    }
+}
+
 struct App {
     window: gtk::ApplicationWindow,
     canvas: InkCanvas,
+    file_status: Rc<FileStatus>,
     busy: Cell<bool>,
     force_close: Cell<bool>,
     last_dir: RefCell<Option<gio::File>>,
@@ -232,22 +455,33 @@ fn dismissed(e: &glib::Error) -> bool {
 // ---- save ------------------------------------------------------------------
 
 async fn save(app: Rc<App>) {
-    if app.busy.get() || app.canvas.is_drawing() {
+    if app.busy.get() {
+        app.file_status.blocked(FileAction::Save);
+        return;
+    }
+    if app.canvas.is_drawing() {
+        app.canvas.notice("Finish the current stroke before saving");
         return;
     }
     app.busy.set(true);
+    app.file_status.begin(FileAction::Save);
     let result = save_inner(&app).await;
     app.busy.set(false);
-    if let Err(msg) = result {
-        app.alert("The drawing was not saved", &msg);
+    match result {
+        Ok(true) => app.file_status.finish(true, "Saved"),
+        Ok(false) => app.file_status.finish(false, "Save cancelled"),
+        Err(msg) => {
+            app.file_status.finish(false, "Save failed");
+            app.alert("The drawing was not saved", &msg);
+        }
     }
 }
 
-async fn save_inner(app: &Rc<App>) -> Result<(), String> {
+async fn save_inner(app: &Rc<App>) -> Result<bool, String> {
     let suggested = default_name(&app.name.borrow());
     let file = match app.dialog("Save drawing", Some(&suggested)).save_future(Some(&app.window)).await {
         Ok(f) => f,
-        Err(e) if dismissed(&e) => return Ok(()),
+        Err(e) if dismissed(&e) => return Ok(false),
         Err(e) => return Err(e.to_string()),
     };
     let mut path = file.path().ok_or("Please choose a folder on a local disk.")?;
@@ -261,7 +495,7 @@ async fn save_inner(app: &Rc<App>) -> Result<(), String> {
         if path.exists() {
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             if !app.confirm(&format!("Replace “{name}”?"), "A file with that name already exists.", "Replace").await {
-                return Ok(());
+                return Ok(false);
             }
         }
     }
@@ -278,27 +512,38 @@ async fn save_inner(app: &Rc<App>) -> Result<(), String> {
     app.canvas.mark_saved(document_id, state_id);
     app.remember_dir(&file);
     app.update_title();
-    Ok(())
+    Ok(true)
 }
 
 // ---- open ------------------------------------------------------------------
 
 async fn open(app: Rc<App>) {
-    if app.busy.get() || app.canvas.is_drawing() {
+    if app.busy.get() {
+        app.file_status.blocked(FileAction::Open);
+        return;
+    }
+    if app.canvas.is_drawing() {
+        app.canvas.notice("Finish the current stroke before opening a file");
         return;
     }
     app.busy.set(true);
+    app.file_status.begin(FileAction::Open);
     let result = open_inner(&app).await;
     app.busy.set(false);
-    if let Err(msg) = result {
-        app.alert("The drawing could not be opened", &msg);
+    match result {
+        Ok(true) => app.file_status.finish(true, "File opened"),
+        Ok(false) => app.file_status.finish(false, "Open cancelled"),
+        Err(msg) => {
+            app.file_status.finish(false, "Open failed");
+            app.alert("The drawing could not be opened", &msg);
+        }
     }
 }
 
-async fn open_inner(app: &Rc<App>) -> Result<(), String> {
+async fn open_inner(app: &Rc<App>) -> Result<bool, String> {
     let file = match app.dialog("Open drawing", None).open_future(Some(&app.window)).await {
         Ok(f) => f,
-        Err(e) if dismissed(&e) => return Ok(()),
+        Err(e) if dismissed(&e) => return Ok(false),
         Err(e) => return Err(e.to_string()),
     };
     let path = file.path().ok_or("Please choose a file on a local disk.")?;
@@ -306,7 +551,7 @@ async fn open_inner(app: &Rc<App>) -> Result<(), String> {
     if app.canvas.is_dirty()
         && !app.confirm("Discard unsaved changes?", "Opening a file replaces the current drawing.", "Discard and open").await
     {
-        return Ok(());
+        return Ok(false);
     }
 
     // Decode off the main thread; the current drawing is untouched unless this succeeds.
@@ -325,16 +570,22 @@ async fn open_inner(app: &Rc<App>) -> Result<(), String> {
     let name = path.file_name().map(|n| DrawingName::from_file_name(&n.to_string_lossy()));
     *app.name.borrow_mut() = name.unwrap_or_else(DrawingName::random);
     app.update_title();
-    Ok(())
+    Ok(true)
 }
 
 // ---- new -------------------------------------------------------------------
 
 async fn new_file(app: Rc<App>, size: Option<(i32, i32)>) {
-    if app.busy.get() || app.canvas.is_drawing() {
+    if app.busy.get() {
+        app.file_status.blocked(FileAction::New);
+        return;
+    }
+    if app.canvas.is_drawing() {
+        app.canvas.notice("Finish the current stroke before creating a new canvas");
         return;
     }
     app.busy.set(true); // a second Ctrl+N while the dialog is open must not stack another
+    app.file_status.begin(FileAction::New);
     let go = !app.canvas.is_dirty()
         || app.confirm("Discard unsaved changes?", "A new drawing replaces the current one.", "Discard and start new").await;
     if go {
@@ -343,6 +594,9 @@ async fn new_file(app: Rc<App>, size: Option<(i32, i32)>) {
         app.spent_secs.set(0);
         *app.name.borrow_mut() = DrawingName::random(); // a new canvas is a new drawing
         app.update_title();
+        app.file_status.finish(true, "New canvas ready");
+    } else {
+        app.file_status.finish(false, "New canvas cancelled");
     }
     app.busy.set(false);
 }
@@ -366,10 +620,16 @@ fn ratio_text(w: i32, h: i32) -> String {
 
 /// Ctrl+Shift+N: ask for the canvas size (width, height, the ratio shown for information).
 fn new_sized(app: Rc<App>) {
-    if app.busy.get() || app.canvas.is_drawing() {
+    if app.busy.get() {
+        app.file_status.blocked(FileAction::New);
+        return;
+    }
+    if app.canvas.is_drawing() {
+        app.canvas.notice("Finish the current stroke before creating a new canvas");
         return;
     }
     app.busy.set(true);
+    app.file_status.begin(FileAction::New);
 
     let spin = |v: i32| {
         let adj = gtk::Adjustment::new(v as f64, 1.0, io::MAX_DIM as f64, 1.0, 64.0, 0.0);
@@ -459,10 +719,14 @@ fn new_sized(app: Rc<App>) {
         .build();
     win.set_default_widget(Some(&ok));
 
+    let accepted = Rc::new(Cell::new(false));
     {
-        let app = app.clone();
+        let (app, accepted) = (app.clone(), accepted.clone());
         win.connect_close_request(move |_| {
             app.busy.set(false);
+            if !accepted.get() {
+                app.file_status.finish(false, "New canvas cancelled");
+            }
             glib::Propagation::Proceed
         });
     }
@@ -471,11 +735,12 @@ fn new_sized(app: Rc<App>) {
         cancel.connect_clicked(move |_| win.close());
     }
     {
-        let (win, app, w, h) = (win.clone(), app.clone(), w.clone(), h.clone());
+        let (win, app, w, h, accepted) = (win.clone(), app.clone(), w.clone(), h.clone(), accepted.clone());
         ok.connect_clicked(move |_| {
             w.update(); // take a value that was typed but not confirmed yet
             h.update();
             let size = (w.value_as_int(), h.value_as_int());
+            accepted.set(true);
             win.close();
             glib::spawn_future_local(new_file(app.clone(), Some(size)));
         });
@@ -550,6 +815,8 @@ const TITLEBAR_HEIGHT: i32 = 34;
 
 fn build_ui(gtk_app: &gtk::Application) {
     settings::init();
+    crate::gpu::initialize_async();
+    install_file_status_style();
     let canvas = InkCanvas::new();
     canvas.set_tool_settings(settings::load_tool_settings());
     let dock = Dock::new(&canvas); // the canvas, with the tool dock over its edge
@@ -588,6 +855,8 @@ fn build_ui(gtk_app: &gtk::Application) {
     let root = gtk::Overlay::new();
     root.set_child(Some(dock.widget()));
     root.add_overlay(&handle);
+    let file_status = FileStatus::new();
+    root.add_overlay(&file_status.widget);
 
     let window = gtk::ApplicationWindow::builder()
         .application(gtk_app)
@@ -607,6 +876,7 @@ fn build_ui(gtk_app: &gtk::Application) {
     let app = Rc::new(App {
         window: window.clone(),
         canvas: canvas.clone(),
+        file_status,
         busy: Cell::new(false),
         force_close: Cell::new(false),
         last_dir: RefCell::new(settings::last_save_folder().filter(|path| path.is_dir()).map(|path| gio::File::for_path(path))),
@@ -628,6 +898,24 @@ fn build_ui(gtk_app: &gtk::Application) {
                 app.performance_in_title.set(settings::performance_in_title());
                 app.show_version_in_title.set(settings::show_version_in_title());
                 app.update_title();
+            }
+        });
+    }
+
+    // GPU initialisation is asynchronous so the window appears immediately. Once the device is
+    // ready, one redraw invalidates the mip cache's backend signature and moves zoomed-out tiles
+    // from the matching CPU fallback to GPU Lanczos3.
+    {
+        let weak = Rc::downgrade(&app);
+        glib::timeout_add_local(Duration::from_millis(35), move || {
+            let Some(app) = weak.upgrade() else { return glib::ControlFlow::Break };
+            if crate::gpu::initialization_finished() {
+                if crate::gpu::supports_lanczos3() {
+                    app.canvas.queue_draw();
+                }
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
             }
         });
     }

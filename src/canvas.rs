@@ -1,9 +1,8 @@
 //! The canvas widget: GPU rendering + all pointer input.
 //!
 //! Rendering
-//!   Each visible tile's texture is drawn by GSK (GPU), smoothly filtered by default (see
-//!   `FilterMode`: GSK has no bicubic, mipmapped trilinear is the best it offers), but only
-//!   below 100% zoom; at 100% and above pixels stay hard, never blurred. The view can be rolled; at the cardinal directions the
+//!   Each visible tile is prefiltered with a GPU Lanczos3 mip pass when zoomed out, then sampled
+//!   linearly by GSK. At 100% zoom and above pixels stay hard, never blurred. The view can be rolled; at the cardinal directions the
 //!   tiles are snapped to whole device pixels, in between they are drawn in canvas space and
 //!   rotated by GSK. Only tiles that changed since the last frame are re-uploaded. Nothing is redrawn while
 //!   idle, and a redraw is requested at most once per frame by GTK's frame clock,
@@ -42,8 +41,8 @@ const ROLL_STEP: f64 = 3.0; // Ctrl+Shift+wheel, degrees per notch
 const RESIZE_SPAN_MIN: f64 = 140.0;
 const RESIZE_SPAN_MAX: f64 = 360.0;
 const RESIZE_FADE_IN: f32 = 0.14; // seconds, the guide fades in
-/// Most points averaged per side for one screen pixel of a rolled, zoomed-out view (so 16 at most).
-const ROLL_MAX_SAMPLES: usize = 4;
+/// Samples averaged per side for a rolled, zoomed-out view (the axis-aligned view uses GPU Lanczos3).
+const ROLL_MAX_SAMPLES: usize = 8;
 const FIT_MARGIN: f64 = 12.0; // screen px kept free around the canvas when fitting
 pub const DEFAULT_W: i32 = 4096;
 pub const DEFAULT_H: i32 = 4096;
@@ -199,14 +198,11 @@ const ACCENT: (f32, f32, f32) = (0.2, 0.55, 1.0);
 /// The pen's colour at start-up: the near-black the pen always had.
 const DEFAULT_COLOR: (u8, u8, u8) = (18, 18, 20);
 
-/// How tile textures are scaled. GSK offers nearest, linear and (mipmapped) trilinear only;
-/// there is no bicubic, so `Smooth` is trilinear: bilinear when magnified, mipmapped when
-/// zoomed out.
+/// How tile textures are reconstructed on screen. Zoomed-out textures already contain
+/// GPU-generated Lanczos3 mip images, so the final GSK sampling step is linear.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum FilterMode {
-    /// Hard pixels from 100% zoom up (a canvas pixel is at least a screen pixel: smoothing
-    /// would only blur it); smooth filtering only below that, where several canvas pixels
-    /// share one screen pixel.
+    /// Lanczos3 prefiltering below 100% zoom; hard pixels at 100% and above.
     Smooth,
     /// Hard pixels at every zoom.
     #[allow(dead_code)] // a future setting
@@ -1539,7 +1535,7 @@ impl State {
     fn draw_floating(&self, snap: &gtk::Snapshot) {
         let Some(t) = self.transform.as_ref() else { return };
         let (xf, v) = (t.xf, self.view);
-        // The tiles' rule (hard pixels up close, trilinear when shrunk), judged by the size the
+        // The tiles' rule (hard pixels up close, linear reconstruction when shrunk), judged by the size the
         // picture's own pixels really have on screen: the view's zoom times how much the box
         // stretches the picture. (Zoom alone got it backwards for a picture scaled up or down.)
         let filter = self.floating_filter(&t.tex, &xf);
@@ -1891,21 +1887,21 @@ impl State {
 
     // ---- drawing -----------------------------------------------------------
 
-    /// The scaling filter for the tiles right now.
+    /// The final sampling step for tiles. Lanczos3 is already baked into zoomed-out mip textures.
     fn scaling_filter(&self) -> gsk::ScalingFilter {
         match self.filter {
-            FilterMode::Smooth if self.view.zoom < 1.0 => gsk::ScalingFilter::Trilinear,
+            FilterMode::Smooth if self.view.zoom < 1.0 => gsk::ScalingFilter::Linear,
             _ => gsk::ScalingFilter::Nearest,
         }
     }
 
-    /// The scaling filter for the floating picture of the transform tool: trilinear once one of
-    /// its pixels is shown smaller than a screen pixel (along either axis), hard pixels otherwise.
+    /// The floating transform uses linear reconstruction when reduced; the regular canvas uses
+    /// the GPU Lanczos3 mip path above.
     fn floating_filter(&self, tex: &gdk::Texture, xf: &Xf) -> gsk::ScalingFilter {
         let stretch = |shown: i32, own: i32| shown.abs().max(1) as f64 / own.max(1) as f64;
         let (sx, sy) = (stretch(xf.w(), tex.width()), stretch(xf.h(), tex.height()));
         match self.filter {
-            FilterMode::Smooth if self.view.zoom * sx.min(sy) < 1.0 => gsk::ScalingFilter::Trilinear,
+            FilterMode::Smooth if self.view.zoom * sx.min(sy) < 1.0 => gsk::ScalingFilter::Linear,
             _ => gsk::ScalingFilter::Nearest,
         }
     }
