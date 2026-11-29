@@ -2763,11 +2763,13 @@ mod imp {
         pub(crate) on_preview: RefCell<Vec<Rc<dyn Fn()>>>,
         /// Called with the pointer position (widget coordinates) on a right click.
         pub(crate) on_color: RefCell<Option<Rc<dyn Fn(f64, f64)>>>,
+        /// A coalesced title refresh is already scheduled (see `notify_title_soon`).
+        pub(crate) title_pending: std::cell::Cell<bool>,
     }
 
     impl Default for InkCanvas {
         fn default() -> Self {
-            Self { state: RefCell::new(State::new()), on_change: RefCell::new(None), on_tool: RefCell::new(Vec::new()), on_view: RefCell::new(Vec::new()), on_preview: RefCell::new(Vec::new()), on_color: RefCell::new(None) }
+            Self { state: RefCell::new(State::new()), on_change: RefCell::new(None), on_tool: RefCell::new(Vec::new()), on_view: RefCell::new(Vec::new()), on_preview: RefCell::new(Vec::new()), on_color: RefCell::new(None), title_pending: std::cell::Cell::new(false) }
         }
     }
 
@@ -3599,8 +3601,28 @@ impl InkCanvas {
             st.fit_view(self.width(), self.height());
         }
         self.queue_draw();
-        self.notify_changed(); // (the zoom is in the title)
+        self.notify_title_soon(); // (the zoom is in the title)
         self.notify_view_changed();
+    }
+
+    /// Refresh the window title shortly, at most about 30 times a second. A wheel burst can
+    /// deliver hundreds of events a second, and every title change costs string building, a label
+    /// relayout and a round trip to the compositor on the same thread that draws the frame. The
+    /// last change of a burst always lands. (Zooming changes no pixels, so the navigator and the
+    /// layer list are not refreshed here, unlike `notify_changed`.)
+    fn notify_title_soon(&self) {
+        if self.imp().title_pending.replace(true) {
+            return;
+        }
+        let weak = self.downgrade();
+        glib::timeout_add_local_once(std::time::Duration::from_millis(33), move || {
+            let Some(canvas) = weak.upgrade() else { return };
+            canvas.imp().title_pending.set(false);
+            let cb = canvas.imp().on_change.borrow().clone();
+            if let Some(cb) = cb {
+                cb();
+            }
+        });
     }
 
     /// Ctrl+Shift+wheel: roll the view around the middle of the window (scrolling down turns

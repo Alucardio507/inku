@@ -51,6 +51,15 @@ const WORKER_BATCH: usize = 16;
 const RING_LOGICAL_PX: f64 = 200.0;
 /// All mip factors, as powers of two (index = log2).
 const MAX_MIP_EXP: i32 = 4;
+/// Every tile of the document also keeps a permanent coarsest-level (1/16) texture: a 24 x 24
+/// picture of 2.3 KB. It is the stand-in that guarantees a tile is never a hole, however fast the
+/// zoom outruns the level being built (tiles that were off screen a moment ago have no other
+/// texture at all). Built by the worker once the content holds still, exempt from eviction.
+const STANDIN_FACTOR: u8 = 16;
+/// Most stand-ins queued per pass (the scan continues on the next pass as results land).
+const STANDIN_BATCH: usize = 256;
+/// Upper bound on kept stand-ins (about 28 MB): bigger documents simply keep the nearest ones.
+const MAX_STANDINS: usize = 12_000;
 
 type TileId = (u64, usize);
 
@@ -401,6 +410,13 @@ pub(crate) struct TileTextureCache {
     /// How many times the document's damage for a tile has been consumed. A texture may be
     /// patched with the consumed damage only if nobody else consumed any since it was built.
     take_serial: HashMap<TileId, u64>,
+    /// Keys of the permanent coarsest-level stand-in textures (see `STANDIN_FACTOR`).
+    standins: HashSet<TileKey>,
+    /// Content/structure stamp (and filter) for which every stand-in was found complete: no
+    /// rescan until the document changes.
+    standin_scan: Option<(u64, u64, bool)>,
+    /// Stand-ins are still being built: the canvas keeps drawing so the scan carries on.
+    standin_busy: bool,
 }
 
 impl TileTextureCache {
@@ -409,6 +425,9 @@ impl TileTextureCache {
         self.prepared.clear();
         self.reset_async();
         self.take_serial.clear();
+        self.standins.clear();
+        self.standin_scan = None;
+        self.standin_busy = false;
         self.last_stamp = None;
         self.signature = None;
         self.view_signature = None;
@@ -430,7 +449,7 @@ impl TileTextureCache {
 
     /// True while a tile in view waits for its own mip level: the canvas should draw again soon.
     pub(crate) fn pending_required(&self) -> bool {
-        !self.required_keys.is_empty()
+        !self.required_keys.is_empty() || self.standin_busy
     }
 
     fn gpu_flag(&self, smooth: bool, factor: u8) -> bool {
@@ -440,6 +459,7 @@ impl TileTextureCache {
     /// Move finished worker output into `prepared`.
     fn drain_finished(&mut self) {
         let mut received_required = false;
+        let mut received_standin = false;
         let mut dead = false;
         if let Some(results) = self.worker.results.as_ref() {
             loop {
@@ -456,6 +476,17 @@ impl TileTextureCache {
                         }
                         let built = self.textures.get(&done.key).is_some_and(|entry| entry.revision == done.revision);
                         if built {
+                            continue;
+                        }
+                        if done.key.mip_factor == STANDIN_FACTOR {
+                            // Tiny: turned into a texture at once, so it can stand in right away.
+                            let texture = standin_texture(done.pixels);
+                            self.textures.insert(
+                                done.key,
+                                CachedTexture { revision: done.revision, serial: done.serial, used: self.tick, texture },
+                            );
+                            self.standins.insert(done.key);
+                            received_standin = true;
                             continue;
                         }
                         let bytes = glib::Bytes::from_owned(OwnedTilePixels(done.pixels));
@@ -478,9 +509,10 @@ impl TileTextureCache {
             self.worker = worker;
             self.inflight.clear();
             self.required_keys.clear();
+            self.standin_busy = false;
             self.signature = None;
         }
-        if received_required {
+        if received_required || received_standin {
             // Look again: what arrived can be shown now, and anything that arrived stale
             // (its tile was edited meanwhile) has to be asked for again.
             self.signature = None;
@@ -543,6 +575,59 @@ impl TileTextureCache {
                 PreparedTile { revision: job.revision, serial: job.serial, damage: job.damage, used: self.tick, bytes },
             );
         }
+    }
+
+    /// Find tiles of the whole document that still lack a current stand-in and queue up to
+    /// `STANDIN_BATCH` of them (in `out`). Stand-ins already on their way are added to `wanted`
+    /// so `submit` keeps them. Returns true while stand-ins remain to be built or are in flight.
+    /// When nothing is left the scan is remembered and skipped until the document changes.
+    fn collect_standins(
+        &mut self,
+        stack: &LayerStack,
+        smooth: bool,
+        scan_stamp: (u64, u64, bool),
+        wanted: &mut HashMap<TileKey, u64>,
+        out: &mut Vec<Want>,
+    ) -> bool {
+        let (grid_w, grid_h) = stack.tile_grid();
+        let gpu_mips = self.gpu_flag(smooth, STANDIN_FACTOR);
+        let mut waiting = false;
+        let mut truncated = false;
+        'scan: for layer_index in 0..stack.layer_count() {
+            for ty in 0..grid_h {
+                for tx in 0..grid_w {
+                    let Some(meta) = stack.tile_render_metadata(layer_index, tx, ty) else { continue };
+                    let key = TileKey {
+                        document_id: meta.document_id,
+                        layer_id: meta.layer_id,
+                        tile_index: meta.tile_index,
+                        mip_factor: STANDIN_FACTOR,
+                        smooth,
+                        gpu_mips,
+                    };
+                    if self.textures.get(&key).is_some_and(|entry| entry.revision == meta.revision) {
+                        continue;
+                    }
+                    if self.inflight.get(&key) == Some(&meta.revision) {
+                        wanted.insert(key, meta.revision);
+                        waiting = true;
+                        continue;
+                    }
+                    if out.len() >= STANDIN_BATCH || self.standins.len() + out.len() >= MAX_STANDINS {
+                        truncated = out.len() >= STANDIN_BATCH;
+                        break 'scan;
+                    }
+                    wanted.insert(key, meta.revision);
+                    out.push(Want { layer_index, tx, ty, key, revision: meta.revision });
+                }
+            }
+        }
+        let busy = waiting || truncated || !out.is_empty();
+        if !busy {
+            // Complete (or the cap was reached): nothing more to do until the document changes.
+            self.standin_scan = Some(scan_stamp);
+        }
+        busy
     }
 
     /// Replace the worker's queue: keep the jobs still wanted (urgent ones first), drop the rest,
@@ -680,6 +765,9 @@ impl TileTextureCache {
                         if visible_count > max_visible_tiles {
                             self.textures.clear();
                             self.prepared.clear();
+                            self.standins.clear();
+                            self.standin_scan = None;
+                            self.standin_busy = false;
                             self.reset_async();
                             self.signature = Some(signature);
                             self.view_signature = Some(view_signature);
@@ -730,7 +818,8 @@ impl TileTextureCache {
         }
 
         // Keep what is in or next to the view; trim everything else to the retained budgets.
-        if let Some(protected) = visible {
+        if let Some(mut protected) = visible {
+            protected.extend(self.standins.iter().copied()); // the stand-ins are never evicted
             trim_lru(&mut self.textures, &protected, RETAINED_TEXTURE_BYTES, |entry| entry.used);
             trim_lru(&mut self.prepared, &protected, RETAINED_PREPARED_BYTES, |entry| entry.used);
         }
@@ -740,9 +829,23 @@ impl TileTextureCache {
         // look again on the next draw (the signature is dropped at the end of this pass).
         let quiet = self.last_stamp == Some(signature.composite_stamp);
         self.last_stamp = Some(signature.composite_stamp);
-        let deferred = !quiet && !background_wants.is_empty();
+        // The stand-ins of the whole document (not only the view and its ring) are built in the
+        // same quiet moments: they are what a tile falls back on when the zoom outruns its level.
+        let scan_stamp = (signature.composite_stamp, stack.render_structure_stamp(), smooth);
+        let standins_stale = !self.worker.failed && self.standin_scan != Some(scan_stamp);
+        let mut standin_wants: Vec<Want> = Vec::new();
+        let mut standins_busy = false;
+        if quiet && standins_stale {
+            standins_busy = self.collect_standins(stack, smooth, scan_stamp, &mut wanted, &mut standin_wants);
+        }
+        let deferred = !quiet && (!background_wants.is_empty() || standins_stale);
         if !quiet {
             background_wants.clear();
+        }
+        if !standin_wants.is_empty() {
+            // Cheap and valuable: ahead of the ring and the neighbouring level.
+            standin_wants.append(&mut background_wants);
+            background_wants = standin_wants;
         }
 
         // Work that cannot wait: tiles edited in view, and tiles with nothing to show (up to a
@@ -789,6 +892,7 @@ impl TileTextureCache {
                     }
                 }
                 self.required_keys = required_set;
+                self.standin_busy = standins_busy;
                 self.submit(&shared, urgent_jobs, background_jobs, &wanted);
                 let inflight = &self.inflight;
                 self.required_keys.retain(|key| inflight.contains_key(key));
@@ -802,6 +906,7 @@ impl TileTextureCache {
                 }
                 self.required_keys.clear();
                 self.inflight.clear();
+                self.standin_busy = false;
             }
         }
         self.build_sync(sync_jobs);
@@ -913,6 +1018,14 @@ impl TileTextureCache {
         }
         None
     }
+}
+
+/// A finished coarsest-level mip as a texture (the same pixels `build_texture` would upload).
+fn standin_texture(pixels: Vec<u32>) -> gdk::Texture {
+    let side = doc::BUF / STANDIN_FACTOR as i32;
+    let bytes = glib::Bytes::from_owned(OwnedTilePixels(pixels));
+    gdk::MemoryTexture::new(side, side, gdk::MemoryFormat::R8g8b8a8Premultiplied, &bytes, (side * 4) as usize)
+        .upcast::<gdk::Texture>()
 }
 
 /// Convert source-buffer damage to mip-texel coordinates, rounding outward so every texel
