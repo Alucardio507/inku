@@ -836,11 +836,29 @@ impl GpuContext {
             }
         };
 
-        let validation_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        // Log the actual adapter before compiling. In particular, Mesa/RADV may print its
+        // non-conformance notice here; that notice is independent of WGSL validation.
+        eprintln!(
+            "[inku] WGPU adapter: {} (vendor {:#06x}, device {:#06x}, {:?}, {:?})",
+            info.name, info.vendor, info.device, info.device_type, info.backend,
+        );
+
+        // Keep module and pipeline validation in separate scopes. The previous combined scope
+        // discarded the ValidationError, turning every shader/compiler issue into an opaque
+        // "shader validation failed" message and making backend-specific failures impossible
+        // to diagnose.
+        let shader_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("inku brush raster / compositing WGSL"),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(BRUSH_SHADER)),
         });
+        if let Some(error) = pollster::block_on(shader_scope.pop()) {
+            eprintln!("[inku] GPU brush WGSL module validation failed: {error}");
+            eprintln!("[inku] Using CPU brush engine");
+            return None;
+        }
+
+        let pipeline_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("inku batched brush compute pipeline"),
             layout: None,
@@ -849,8 +867,9 @@ impl GpuContext {
             compilation_options: Default::default(),
             cache: None,
         });
-        if pollster::block_on(validation_scope.pop()).is_some() {
-            eprintln!("[inku] GPU brush shader validation failed; using CPU brush engine");
+        if let Some(error) = pollster::block_on(pipeline_scope.pop()) {
+            eprintln!("[inku] GPU brush compute-pipeline validation failed: {error}");
+            eprintln!("[inku] Using CPU brush engine");
             return None;
         }
         let layout = pipeline.get_bind_group_layout(0);
