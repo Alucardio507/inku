@@ -49,7 +49,17 @@ struct MipParams {
 @group(0) @binding(0) var<storage, read> source_pixels: array<u32>;
 @group(0) @binding(1) var<storage, read_write> horizontal_pixels: array<vec4<f32>>;
 @group(0) @binding(2) var<uniform> mp: MipParams;
-@group(0) @binding(3) var<storage, read> filter_weights: array<f32>;
+
+fn sinc(x: f32) -> f32 {
+    if abs(x) < 1.0e-6 { return 1.0; }
+    let p = 3.141592653589793 * x;
+    return sin(p) / p;
+}
+
+fn lanczos3(x: f32) -> f32 {
+    if abs(x) >= 3.0 { return 0.0; }
+    return sinc(x) * sinc(x / 3.0);
+}
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -58,16 +68,17 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let tile = id.z;
     if x >= mp.dst_side || y >= mp.src_side || tile >= mp.tile_count { return; }
 
-    // Every supported reduction factor is an even power of two, so each output centre has
-    // the same half-pixel phase. Precomputed normalized weights replace dozens of per-pixel
-    // sin() evaluations and keep the filter mathematically identical at every location.
-    let first = i32(x * mp.factor) - i32((mp.factor * 5u) / 2u);
-    let tap_count = mp.factor * 6u;
+    let scale = f32(mp.factor);
+    let centre = (f32(x) + 0.5) * scale - 0.5;
+    let radius = 3.0 * scale;
+    let first = i32(floor(centre - radius));
+    let last = i32(ceil(centre + radius));
     let tile_base = tile * mp.src_side * mp.src_side;
     var sum = vec4<f32>(0.0);
-    for (var k = 0u; k < tap_count; k = k + 1u) {
-        let sx = first + i32(k);
-        let weight = filter_weights[k];
+    var total = 0.0;
+    for (var sx = first; sx <= last; sx = sx + 1) {
+        let weight = lanczos3((f32(sx) - centre) / scale);
+        if weight == 0.0 { continue; }
         let clamped_x = u32(clamp(sx, 0, i32(mp.src_side) - 1));
         let packed = source_pixels[tile_base + y * mp.src_side + clamped_x];
         let rgba = vec4<f32>(
@@ -77,9 +88,11 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             f32((packed >> 24u) & 255u)
         );
         sum += rgba * weight;
+        total += weight;
     }
+    let value = select(sum, sum / total, abs(total) > 1.0e-6);
     let out_base = tile * mp.src_side * mp.dst_side;
-    horizontal_pixels[out_base + y * mp.dst_side + x] = sum;
+    horizontal_pixels[out_base + y * mp.dst_side + x] = value;
 }
 "#;
 
@@ -93,7 +106,17 @@ struct MipParams {
 @group(0) @binding(0) var<storage, read> horizontal_pixels: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read_write> reduced_pixels: array<u32>;
 @group(0) @binding(2) var<uniform> mp: MipParams;
-@group(0) @binding(3) var<storage, read> filter_weights: array<f32>;
+
+fn sinc(x: f32) -> f32 {
+    if abs(x) < 1.0e-6 { return 1.0; }
+    let p = 3.141592653589793 * x;
+    return sin(p) / p;
+}
+
+fn lanczos3(x: f32) -> f32 {
+    if abs(x) >= 3.0 { return 0.0; }
+    return sinc(x) * sinc(x / 3.0);
+}
 
 fn pack_premultiplied(value: vec4<f32>) -> u32 {
     let c = clamp(value, vec4<f32>(0.0), vec4<f32>(255.0));
@@ -111,18 +134,24 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let tile = id.z;
     if x >= mp.dst_side || y >= mp.dst_side || tile >= mp.tile_count { return; }
 
-    let first = i32(y * mp.factor) - i32((mp.factor * 5u) / 2u);
-    let tap_count = mp.factor * 6u;
+    let scale = f32(mp.factor);
+    let centre = (f32(y) + 0.5) * scale - 0.5;
+    let radius = 3.0 * scale;
+    let first = i32(floor(centre - radius));
+    let last = i32(ceil(centre + radius));
     let tile_base = tile * mp.src_side * mp.dst_side;
     var sum = vec4<f32>(0.0);
-    for (var k = 0u; k < tap_count; k = k + 1u) {
-        let sy = first + i32(k);
-        let weight = filter_weights[k];
+    var total = 0.0;
+    for (var sy = first; sy <= last; sy = sy + 1) {
+        let weight = lanczos3((f32(sy) - centre) / scale);
+        if weight == 0.0 { continue; }
         let clamped_y = u32(clamp(sy, 0, i32(mp.src_side) - 1));
         sum += horizontal_pixels[tile_base + clamped_y * mp.dst_side + x] * weight;
+        total += weight;
     }
+    let value = select(sum, sum / total, abs(total) > 1.0e-6);
     let out_base = tile * mp.dst_side * mp.dst_side;
-    reduced_pixels[out_base + y * mp.dst_side + x] = pack_premultiplied(sum);
+    reduced_pixels[out_base + y * mp.dst_side + x] = pack_premultiplied(value);
 }
 "#;
 
@@ -740,7 +769,7 @@ pub(crate) fn supports_lanczos3() -> bool {
 }
 
 /// Prepare mip tiles with the GPU Lanczos3 compute path, if the device and pipelines are ready.
-pub(crate) fn lanczos3_downsample_tiles(tiles: &[&[u32]], factor: u32) -> Option<Vec<Vec<u32>>> {
+pub(crate) fn lanczos3_downsample_tiles(tiles: &[Vec<u32>], factor: u32) -> Option<Vec<Vec<u32>>> {
     shared_context()?.lanczos3_downsample_tiles(tiles, factor)
 }
 
@@ -802,8 +831,6 @@ pub(crate) struct GpuContext {
     /// Separable GPU Lanczos3 downsampler used by the canvas mip cache when available.
     mip_horizontal: Option<wgpu::ComputePipeline>,
     mip_vertical: Option<wgpu::ComputePipeline>,
-    /// Per-factor Lanczos coefficient buffers, uploaded once and reused by every tile batch.
-    mip_weights: Mutex<[Option<Arc<wgpu::Buffer>>; 4]>,
     /// Immutable paper-grain texture shared by every stroke on this device.
     grain_view: wgpu::TextureView,
     _grain_texture: wgpu::Texture,
@@ -969,7 +996,6 @@ impl GpuContext {
             mask_layout,
             mip_horizontal,
             mip_vertical,
-            mip_weights: Mutex::new(std::array::from_fn(|_| None)),
             grain_view,
             _grain_texture: grain_texture,
             dummy_mask,
@@ -984,56 +1010,9 @@ impl GpuContext {
         self.mip_horizontal.is_some() && self.mip_vertical.is_some()
     }
 
-    /// Return the immutable Lanczos coefficient buffer for one mip factor. The half-pixel phase
-    /// is shared by every output coordinate for even power-of-two reductions, so one tiny buffer
-    /// is sufficient for all x/y passes and all future tile uploads.
-    fn lanczos_weight_buffer(&self, factor: u32) -> Option<Arc<wgpu::Buffer>> {
-        if factor < 2 || factor > 16 || !factor.is_power_of_two() {
-            return None;
-        }
-        let slot = factor.trailing_zeros().checked_sub(1)? as usize;
-        let mut cache = self.mip_weights.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(buffer) = cache.get(slot).and_then(Option::as_ref) {
-            return Some(buffer.clone());
-        }
-
-        let tap_count = (factor * 6) as usize;
-        let sinc = |value: f32| {
-            if value.abs() < 1.0e-6 {
-                1.0
-            } else {
-                let p = std::f32::consts::PI * value;
-                p.sin() / p
-            }
-        };
-        let mut weights = Vec::with_capacity(tap_count);
-        let mut weight_sum = 0.0f32;
-        for tap in 0..tap_count {
-            let offset = (tap as f32 - 3.0 * factor as f32 + 0.5) / factor as f32;
-            let weight = if offset.abs() >= 3.0 { 0.0 } else { sinc(offset) * sinc(offset / 3.0) };
-            weights.push(weight);
-            weight_sum += weight;
-        }
-        if weight_sum.abs() <= 1.0e-6 {
-            return None;
-        }
-        for weight in &mut weights {
-            *weight /= weight_sum;
-        }
-        let buffer = Arc::new(make_buffer(
-            &self.device,
-            "inku Lanczos3 precomputed weights",
-            (weights.len() * std::mem::size_of::<f32>()) as u64,
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        ));
-        self.queue.write_buffer(&buffer, 0, bytemuck::cast_slice(&weights));
-        cache[slot] = Some(buffer.clone());
-        Some(buffer)
-    }
-
     /// Downsample a batch of equally-sized tile buffers on the GPU. The two compute passes are
     /// submitted together and copied back once per bounded batch; GDK then owns the resulting bytes.
-    pub(crate) fn lanczos3_downsample_tiles(&self, tiles: &[&[u32]], factor: u32) -> Option<Vec<Vec<u32>>> {
+    pub(crate) fn lanczos3_downsample_tiles(&self, tiles: &[Vec<u32>], factor: u32) -> Option<Vec<Vec<u32>>> {
         let horizontal = self.mip_horizontal.as_ref()?;
         let vertical = self.mip_vertical.as_ref()?;
         if tiles.is_empty() || factor <= 1 || factor > 16 || !factor.is_power_of_two() {
@@ -1061,8 +1040,6 @@ impl GpuContext {
         if batch_size == 0 {
             return None;
         }
-
-        let weight_buffer = self.lanczos_weight_buffer(factor)?;
 
         let mut results = Vec::with_capacity(tiles.len());
         for batch in tiles.chunks(batch_size) {
@@ -1120,7 +1097,6 @@ impl GpuContext {
                     wgpu::BindGroupEntry { binding: 0, resource: source.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 1, resource: horizontal_pixels.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 2, resource: params.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: weight_buffer.as_entire_binding() },
                 ],
             });
             let vertical_bindings = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1130,7 +1106,6 @@ impl GpuContext {
                     wgpu::BindGroupEntry { binding: 0, resource: horizontal_pixels.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 1, resource: reduced.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 2, resource: params.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: weight_buffer.as_entire_binding() },
                 ],
             });
             let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {

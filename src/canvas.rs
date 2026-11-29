@@ -2217,7 +2217,6 @@ impl State {
         };
 
         let filter = self.scaling_filter();
-        let live_drawing = self.mode == Mode::Draw;
         let (buf, gut) = (doc::BUF as f64, doc::GUTTER as f64);
 
         if tile_aligned {
@@ -2242,13 +2241,7 @@ impl State {
                 }
                 for ty in ty0..=ty1 {
                     for tx in tx0..=tx1 {
-                        let Some(tex) = self.tile_cache.tile_texture(
-                            &self.doc,
-                            layer_index,
-                            tx,
-                            ty,
-                            live_drawing,
-                        ) else { continue };
+                        let Some(tex) = self.tile_cache.tile_texture(&self.doc, layer_index, tx, ty) else { continue };
                         // The tile's canvas rect, and where it lands on screen (snapped to whole
                         // *device* pixels, which on a 125% screen are not whole logical ones;
                         // neighbours share the exact same snapped edge: no gaps, no overlap, no seam).
@@ -2814,14 +2807,7 @@ mod imp {
                     st.expire_pulses(now);
                     // (the eyedropper's overlay fades in over its first moments)
                     let fading = st.picking && (st.picking_since == 0 || (now - st.picking_since) as f32 / 1_000_000.0 < PICKER_FADE_IN + 0.05);
-                    st.doc.selection().is_active()
-                        || st.transform.is_some()
-                        || st.notice.is_some()
-                        || !st.pulses.is_empty()
-                        || fading
-                        || st.hint.live
-                        || st.mode == Mode::Resize
-                        || st.tile_cache.has_pending()
+                    st.doc.selection().is_active() || st.transform.is_some() || st.notice.is_some() || !st.pulses.is_empty() || fading || st.hint.live || st.mode == Mode::Resize
                 };
                 if animate {
                     w.queue_draw();
