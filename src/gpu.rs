@@ -769,7 +769,7 @@ pub(crate) fn supports_lanczos3() -> bool {
 }
 
 /// Prepare mip tiles with the GPU Lanczos3 compute path, if the device and pipelines are ready.
-pub(crate) fn lanczos3_downsample_tiles(tiles: &[Vec<u32>], factor: u32) -> Option<Vec<Vec<u32>>> {
+pub(crate) fn lanczos3_downsample_tiles(tiles: &[std::borrow::Cow<'_, [u32]>], factor: u32) -> Option<Vec<Vec<u32>>> {
     shared_context()?.lanczos3_downsample_tiles(tiles, factor)
 }
 
@@ -1012,7 +1012,7 @@ impl GpuContext {
 
     /// Downsample a batch of equally-sized tile buffers on the GPU. The two compute passes are
     /// submitted together and copied back once per bounded batch; GDK then owns the resulting bytes.
-    pub(crate) fn lanczos3_downsample_tiles(&self, tiles: &[Vec<u32>], factor: u32) -> Option<Vec<Vec<u32>>> {
+    pub(crate) fn lanczos3_downsample_tiles(&self, tiles: &[std::borrow::Cow<'_, [u32]>], factor: u32) -> Option<Vec<Vec<u32>>> {
         let horizontal = self.mip_horizontal.as_ref()?;
         let vertical = self.mip_vertical.as_ref()?;
         if tiles.is_empty() || factor <= 1 || factor > 16 || !factor.is_power_of_two() {
@@ -1047,11 +1047,6 @@ impl GpuContext {
             let input_bytes = input_per_tile.checked_mul(count as u64)?;
             let horizontal_bytes = horizontal_per_tile.checked_mul(count as u64)?;
             let output_bytes = output_per_tile.checked_mul(count as u64)?;
-            let mut input_words = Vec::with_capacity(source_pixels * count);
-            for tile in batch {
-                input_words.extend_from_slice(tile);
-            }
-
             let source = make_buffer(
                 &self.device,
                 "inku Lanczos3 tile source",
@@ -1082,7 +1077,11 @@ impl GpuContext {
                 std::mem::size_of::<MipParams>() as u64,
                 wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             );
-            self.queue.write_buffer(&source, 0, bytemuck::cast_slice(&input_words));
+            // Each tile goes straight to its slot: no intermediate concatenated copy.
+            for (index, tile) in batch.iter().enumerate() {
+                let words: &[u32] = tile;
+                self.queue.write_buffer(&source, index as u64 * input_per_tile, bytemuck::cast_slice(words));
+            }
             self.queue.write_buffer(&params, 0, bytemuck::bytes_of(&MipParams {
                 src_side: src_side as u32,
                 dst_side: dst_side as u32,

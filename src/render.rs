@@ -2,12 +2,29 @@
 //!
 //! This cache is intentionally disposable: it owns textures derived from read-only document
 //! pixels, while the document engine knows only tile contents, identity and revisions.
+//!
+//! Zooming and panning must never wait for a filter. The rules that keep them smooth (the same
+//! ones a GPU canvas such as Krita's follows) are:
+//!
+//! * A zoom level's Lanczos3 mips are built on a worker thread, in small batches, never on the
+//!   GTK thread. The UI only picks up finished results.
+//! * The next zoom level (in the direction the zoom is heading) and a ring of tiles around the
+//!   window are built ahead of time, so crossing a level or panning a tile further finds
+//!   everything ready: the picture is exactly the one that would have been built on demand.
+//! * Textures of other levels and of tiles that scrolled away are kept (bounded, least recently
+//!   used first). While a level is still being built, a tile is drawn from the closest level
+//!   that holds the *same pixels* (same revision): never a stale picture, never a hole.
+//! * Only what must follow the pen (a tile edited in view) or has nothing at all to show
+//!   (a handful of cold tiles) is still built right away.
 
-use crate::doc::{self, LayerStack};
+use crate::doc::{self, LayerStack, TileRenderMetadata};
 use crate::raster::IRect;
 use gtk4::{cairo, gdk, glib};
 use gtk4::glib::object::Cast;
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 
 use crate::compute::par_map;
 
@@ -18,6 +35,24 @@ const MAX_TILE_CACHE_BYTES: usize = 1024 * (doc::TILE as usize + 32) * (doc::TIL
 /// Bound GSK node count independently from texture memory. Mips make individual textures
 /// smaller, but thousands of tiny texture nodes still overwhelm scene construction/compositing.
 const MAX_VISIBLE_TILE_NODES: usize = 8192;
+/// Textures that are not part of the current view (other zoom levels kept as stand-ins, tiles
+/// that scrolled away) are kept up to this many bytes, least recently used going first.
+const RETAINED_TEXTURE_BYTES: usize = 192 << 20;
+/// Same bound for finished-but-not-yet-uploaded mips (prefetched levels wait here as plain bytes).
+const RETAINED_PREPARED_BYTES: usize = 96 << 20;
+/// Tiles with nothing to show at all are built on the spot up to this many per pass (a pan
+/// reveals a few); a bigger jump (loading, "fit") is built by the worker and fills in at once.
+const SYNC_COLD_TILES: usize = 24;
+/// Never queue more than this many jobs for the worker.
+const MAX_QUEUED_JOBS: usize = 768;
+/// Tiles per worker batch: small enough that urgent work never waits long behind prefetching.
+const WORKER_BATCH: usize = 16;
+/// The prefetch ring around the window covers about this many logical pixels.
+const RING_LOGICAL_PX: f64 = 200.0;
+/// All mip factors, as powers of two (index = log2).
+const MAX_MIP_EXP: i32 = 4;
+
+type TileId = (u64, usize);
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 struct TileKey {
@@ -31,12 +66,18 @@ struct TileKey {
 
 struct CachedTexture {
     revision: u64,
+    /// The tile's take serial when this texture was built (see `TileTextureCache::take_serial`).
+    serial: u64,
+    /// Last tick this texture was drawn or built; the eviction order.
+    used: u64,
     texture: gdk::Texture,
 }
 
 struct PreparedTile {
     revision: u64,
+    serial: u64,
     damage: IRect,
+    used: u64,
     bytes: glib::Bytes,
 }
 
@@ -61,6 +102,8 @@ struct VisibleSignature {
     ty0: i32,
     tx1: i32,
     ty1: i32,
+    ring: i32,
+    prefetch: u8,
     mip_factor: u8,
     smooth: bool,
     gpu_mips: bool,
@@ -77,8 +120,40 @@ pub(crate) fn texture_mip_factor(zoom: f64, dpi: f64) -> u8 {
     if device_scale <= 0.0 {
         return 16;
     }
-    let exponent = (-device_scale.log2()).floor().clamp(0.0, 4.0) as u32;
+    let exponent = (-device_scale.log2()).floor().clamp(0.0, MAX_MIP_EXP as f64) as u32;
     1u8 << exponent
+}
+
+/// The mip level the zoom is about to need, if it is close to a level boundary: the next coarser
+/// level once the zoom is in the last part of its octave going out, the next finer one in the
+/// first part going in. Building it ahead of time is what makes crossing the boundary free.
+/// Never changes which level is *shown*: that stays `texture_mip_factor`.
+pub(crate) fn prefetch_mip_factor(zoom: f64, dpi: f64) -> Option<u8> {
+    let device_scale = zoom * dpi;
+    if !device_scale.is_finite() || device_scale <= 0.0 || device_scale >= 1.0 {
+        return None;
+    }
+    let octave = -device_scale.log2();
+    // Beyond the coarsest level (plus the lead) there is nothing left to cross.
+    if octave > MAX_MIP_EXP as f64 + 0.4 {
+        return None;
+    }
+    let current = texture_mip_factor(zoom, dpi);
+    let phase = octave - octave.floor();
+    if phase >= 0.6 && current < 16 {
+        Some(current << 1)
+    } else if phase <= 0.4 && current > 1 {
+        Some(current >> 1)
+    } else {
+        None
+    }
+}
+
+/// How many tiles around the window are built ahead for panning: about `RING_LOGICAL_PX` of
+/// picture, whatever the zoom (more tiles when they are small on screen), between 1 and 4.
+pub(crate) fn prefetch_ring(zoom: f64, _dpi: f64) -> i32 {
+    let tile_px = (doc::TILE as f64 * zoom).max(1e-6);
+    ((RING_LOGICAL_PX / tile_px).ceil() as i32).clamp(1, 4)
 }
 
 /// Renderer-owned upload storage. Do not retain the document's Arc in a GBytes texture: doing so
@@ -89,6 +164,208 @@ struct OwnedTilePixels(Vec<u32>);
 impl AsRef<[u8]> for OwnedTilePixels {
     fn as_ref(&self) -> &[u8] {
         doc::as_bytes(self.0.as_slice())
+    }
+}
+
+// ---- the mip worker -------------------------------------------------------------------------
+
+/// One tile to turn into upload pixels. Holds the document's pixel Arc only until it is built.
+struct Job {
+    epoch: u64,
+    key: TileKey,
+    revision: u64,
+    serial: u64,
+    damage: IRect,
+    pixels: Arc<Vec<u32>>,
+    tx: i32,
+    ty: i32,
+    tw: i32,
+    th: i32,
+    cw: i32,
+    ch: i32,
+}
+
+impl Job {
+    fn on_border(&self) -> bool {
+        self.tx == 0 || self.ty == 0 || self.tx == self.tw - 1 || self.ty == self.th - 1
+    }
+}
+
+struct Finished {
+    epoch: u64,
+    key: TileKey,
+    revision: u64,
+    serial: u64,
+    damage: IRect,
+    pixels: Vec<u32>,
+}
+
+struct WorkerShared {
+    queue: Mutex<VecDeque<Job>>,
+    wake: Condvar,
+    closed: AtomicBool,
+}
+
+#[derive(Default)]
+struct MipWorker {
+    shared: Option<Arc<WorkerShared>>,
+    results: Option<mpsc::Receiver<Finished>>,
+    /// The thread could not be started or died: everything is then built on the spot, as before.
+    failed: bool,
+}
+
+impl MipWorker {
+    /// The worker's queue, starting the thread on first use. None if there is no worker.
+    fn shared(&mut self) -> Option<Arc<WorkerShared>> {
+        if self.shared.is_none() && !self.failed {
+            let shared = Arc::new(WorkerShared {
+                queue: Mutex::new(VecDeque::new()),
+                wake: Condvar::new(),
+                closed: AtomicBool::new(false),
+            });
+            let (sender, receiver) = mpsc::channel();
+            let for_thread = shared.clone();
+            match std::thread::Builder::new()
+                .name("inku-mip".into())
+                .spawn(move || worker_loop(for_thread, sender))
+            {
+                Ok(_) => {
+                    self.shared = Some(shared);
+                    self.results = Some(receiver);
+                }
+                Err(_) => self.failed = true,
+            }
+        }
+        self.shared.clone()
+    }
+}
+
+impl Drop for MipWorker {
+    fn drop(&mut self) {
+        if let Some(shared) = &self.shared {
+            shared.closed.store(true, Ordering::Release);
+            shared.wake.notify_all();
+        }
+    }
+}
+
+fn worker_loop(shared: Arc<WorkerShared>, results: mpsc::Sender<Finished>) {
+    loop {
+        let batch: Vec<Job> = {
+            let mut queue = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if shared.closed.load(Ordering::Acquire) {
+                    return;
+                }
+                if !queue.is_empty() {
+                    break;
+                }
+                queue = shared.wake.wait(queue).unwrap_or_else(|e| e.into_inner());
+            }
+            let Some(first) = queue.pop_front() else { continue };
+            let (factor, smooth, gpu) = (first.key.mip_factor, first.key.smooth, first.key.gpu_mips);
+            let mut batch = vec![first];
+            while batch.len() < WORKER_BATCH {
+                let same = queue.front().is_some_and(|job| {
+                    job.key.mip_factor == factor && job.key.smooth == smooth && job.key.gpu_mips == gpu
+                });
+                if !same {
+                    break;
+                }
+                if let Some(job) = queue.pop_front() {
+                    batch.push(job);
+                }
+            }
+            batch
+        };
+        let outputs = build_tiles(&batch);
+        for (job, pixels) in batch.iter().zip(outputs) {
+            let done = Finished {
+                epoch: job.epoch,
+                key: job.key,
+                revision: job.revision,
+                serial: job.serial,
+                damage: job.damage,
+                pixels,
+            };
+            if results.send(done).is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// Upload pixels for a batch of jobs that share one mip factor and filter. The GPU path hands
+/// the document's own pixels to the device (only border tiles, which need their outside clamped,
+/// are copied first); the CPU path runs the same kernel on all cores.
+fn build_tiles(jobs: &[Job]) -> Vec<Vec<u32>> {
+    let Some(first) = jobs.first() else { return Vec::new() };
+    let factor = first.key.mip_factor.max(1) as usize;
+    let smooth = first.key.smooth;
+    if smooth && first.key.gpu_mips && factor > 1 {
+        let inputs: Vec<Cow<[u32]>> = jobs
+            .iter()
+            .map(|job| {
+                if job.on_border() {
+                    let mut pixels = job.pixels.as_ref().clone();
+                    clamp_outside(&mut pixels, job.tx, job.ty, job.tw, job.th, job.cw, job.ch);
+                    Cow::Owned(pixels)
+                } else {
+                    Cow::Borrowed(job.pixels.as_slice())
+                }
+            })
+            .collect();
+        if let Some(outputs) = crate::gpu::lanczos3_downsample_tiles(&inputs, factor as u32) {
+            if outputs.len() == jobs.len() {
+                return outputs;
+            }
+        }
+    }
+    par_map(jobs, |job| {
+        prepare_tile_pixels(&job.pixels, job.tx, job.ty, job.tw, job.th, job.cw, job.ch, factor, smooth)
+    })
+}
+
+// ---- the cache ------------------------------------------------------------------------------
+
+/// A tile the scan decided something has to be done for.
+#[derive(Clone, Copy)]
+struct Want {
+    layer_index: usize,
+    tx: i32,
+    ty: i32,
+    key: TileKey,
+    revision: u64,
+}
+
+fn key_bytes(key: &TileKey) -> usize {
+    let side = doc::BUF as usize / key.mip_factor.max(1) as usize;
+    side * side * 4
+}
+
+/// Drop least recently used entries that are not `protected` until the unprotected ones fit in
+/// `budget` bytes.
+fn trim_lru<V>(map: &mut HashMap<TileKey, V>, protected: &HashSet<TileKey>, budget: usize, used: impl Fn(&V) -> u64) {
+    let mut total = 0usize;
+    let mut candidates: Vec<(u64, TileKey, usize)> = Vec::new();
+    for (key, value) in map.iter() {
+        if protected.contains(key) {
+            continue;
+        }
+        let bytes = key_bytes(key);
+        total += bytes;
+        candidates.push((used(value), *key, bytes));
+    }
+    if total <= budget {
+        return;
+    }
+    candidates.sort_unstable_by_key(|candidate| candidate.0);
+    for (_, key, bytes) in candidates {
+        if total <= budget {
+            break;
+        }
+        map.remove(&key);
+        total -= bytes;
     }
 }
 
@@ -106,12 +383,33 @@ pub(crate) struct TileTextureCache {
     mip_factor: u8,
     smooth: bool,
     gpu_mips: bool,
+    /// Whether the GPU Lanczos3 path is usable (asked once per pass, not per tile).
+    gpu_ok: bool,
+    /// Counts passes; stamps textures for the least-recently-used order.
+    tick: u64,
+    /// Bumped by `clear`: results of work started before it are thrown away.
+    epoch: u64,
+    worker: MipWorker,
+    /// Jobs handed to the worker whose results have not come back: key -> revision.
+    inflight: HashMap<TileKey, u64>,
+    /// Tiles in view that are shown from another level (or not at all) until their own level
+    /// arrives: while any is outstanding the canvas keeps drawing so the swap happens at once.
+    required_keys: HashSet<TileKey>,
+    /// The content stamp of the previous pass: prefetching waits until the content holds still
+    /// (while a stroke is running it would only compete with the brush for the GPU).
+    last_stamp: Option<u64>,
+    /// How many times the document's damage for a tile has been consumed. A texture may be
+    /// patched with the consumed damage only if nobody else consumed any since it was built.
+    take_serial: HashMap<TileId, u64>,
 }
 
 impl TileTextureCache {
     pub(crate) fn clear(&mut self) {
         self.textures.clear();
         self.prepared.clear();
+        self.reset_async();
+        self.take_serial.clear();
+        self.last_stamp = None;
         self.signature = None;
         self.view_signature = None;
         self.tile_mode = false;
@@ -120,10 +418,171 @@ impl TileTextureCache {
         self.gpu_mips = false;
     }
 
+    /// Forget all queued and running work (its results will be ignored).
+    fn reset_async(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.inflight.clear();
+        self.required_keys.clear();
+        if let Some(shared) = &self.worker.shared {
+            shared.queue.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+    }
+
+    /// True while a tile in view waits for its own mip level: the canvas should draw again soon.
+    pub(crate) fn pending_required(&self) -> bool {
+        !self.required_keys.is_empty()
+    }
+
+    fn gpu_flag(&self, smooth: bool, factor: u8) -> bool {
+        smooth && factor > 1 && self.gpu_ok
+    }
+
+    /// Move finished worker output into `prepared`.
+    fn drain_finished(&mut self) {
+        let mut received_required = false;
+        let mut dead = false;
+        if let Some(results) = self.worker.results.as_ref() {
+            loop {
+                match results.try_recv() {
+                    Ok(done) => {
+                        if done.epoch != self.epoch {
+                            continue;
+                        }
+                        if self.inflight.get(&done.key) == Some(&done.revision) {
+                            self.inflight.remove(&done.key);
+                        }
+                        if self.required_keys.remove(&done.key) {
+                            received_required = true;
+                        }
+                        let built = self.textures.get(&done.key).is_some_and(|entry| entry.revision == done.revision);
+                        if built {
+                            continue;
+                        }
+                        let bytes = glib::Bytes::from_owned(OwnedTilePixels(done.pixels));
+                        self.prepared.insert(
+                            done.key,
+                            PreparedTile { revision: done.revision, serial: done.serial, damage: done.damage, used: self.tick, bytes },
+                        );
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        dead = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if dead {
+            let mut worker = MipWorker::default();
+            worker.failed = true;
+            self.worker = worker;
+            self.inflight.clear();
+            self.required_keys.clear();
+            self.signature = None;
+        }
+        if received_required {
+            // Look again: what arrived can be shown now, and anything that arrived stale
+            // (its tile was edited meanwhile) has to be asked for again.
+            self.signature = None;
+        }
+    }
+
+    /// Is the tile's picture (this revision) already held at some other mip level?
+    fn has_fallback(&self, key: &TileKey, revision: u64) -> bool {
+        (0..=MAX_MIP_EXP).any(|exp| {
+            let factor = 1u8 << exp;
+            if factor == key.mip_factor {
+                return false;
+            }
+            let other = TileKey { mip_factor: factor, gpu_mips: self.gpu_flag(key.smooth, factor), ..*key };
+            self.textures.get(&other).is_some_and(|entry| entry.revision == revision)
+        })
+    }
+
+    /// A job for the tile. `take` consumes the document's damage for it (only for a refresh of a
+    /// texture that already exists: it can then be patched instead of re-uploaded).
+    fn make_job(&mut self, stack: &mut LayerStack, want: &Want, take: bool) -> Option<Job> {
+        let data = if take {
+            stack.take_tile_render_data(want.layer_index, want.tx, want.ty)?
+        } else {
+            stack.tile_render_data(want.layer_index, want.tx, want.ty)?
+        };
+        let serial = {
+            let counter = self.take_serial.entry((want.key.layer_id, want.key.tile_index)).or_insert(0);
+            if take {
+                *counter += 1;
+            }
+            *counter
+        };
+        Some(Job {
+            epoch: self.epoch,
+            key: want.key,
+            revision: data.revision,
+            serial,
+            damage: if take { data.damage } else { IRect::EMPTY },
+            pixels: data.pixels,
+            tx: want.tx,
+            ty: want.ty,
+            tw: data.tile_grid.0,
+            th: data.tile_grid.1,
+            cw: data.canvas_size.0,
+            ch: data.canvas_size.1,
+        })
+    }
+
+    /// Build jobs right now, on this thread (edited tiles, cold tiles, or no worker).
+    fn build_sync(&mut self, jobs: Vec<Job>) {
+        if jobs.is_empty() {
+            return;
+        }
+        let outputs = build_tiles(&jobs);
+        for (job, pixels) in jobs.iter().zip(outputs) {
+            let bytes = glib::Bytes::from_owned(OwnedTilePixels(pixels));
+            self.prepared.insert(
+                job.key,
+                PreparedTile { revision: job.revision, serial: job.serial, damage: job.damage, used: self.tick, bytes },
+            );
+        }
+    }
+
+    /// Replace the worker's queue: keep the jobs still wanted (urgent ones first), drop the rest,
+    /// add the new ones.
+    fn submit(&mut self, shared: &WorkerShared, urgent: Vec<Job>, mut background: Vec<Job>, wanted: &HashMap<TileKey, u64>) {
+        let mut queue = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let mut kept_urgent = Vec::new();
+        let mut kept_background = Vec::new();
+        for job in queue.drain(..) {
+            if wanted.get(&job.key) == Some(&job.revision) {
+                if self.required_keys.contains(&job.key) {
+                    kept_urgent.push(job);
+                } else {
+                    kept_background.push(job);
+                }
+            } else if self.inflight.get(&job.key) == Some(&job.revision) {
+                self.inflight.remove(&job.key);
+            }
+        }
+        let room = MAX_QUEUED_JOBS.saturating_sub(kept_urgent.len() + urgent.len() + kept_background.len());
+        background.truncate(room);
+        for job in urgent.iter().chain(background.iter()) {
+            self.inflight.insert(job.key, job.revision);
+        }
+        queue.extend(kept_urgent);
+        queue.extend(urgent);
+        queue.extend(kept_background);
+        queue.extend(background);
+        drop(queue);
+        shared.wake.notify_one();
+    }
+
     /// Prepare all visible tiles for the upcoming draw. Returns false only if the visible set
     /// exceeds the byte budget even after mip selection; the caller then uses its cached viewport
     /// compositor. Texture bytes stay within a 1,024-full-tile payload budget and the scene keeps
     /// a separate maximum of 8,192 visible tile nodes.
+    ///
+    /// Besides the tiles in view (`tx0..=tx1`, `ty0..=ty1`) this schedules, in the background,
+    /// a ring of `ring` tiles around them and, if `prefetch_mip` is not 0, that neighbouring mip
+    /// level for the tiles in view.
     pub(crate) fn prepare_visible_tiles(
         &mut self,
         stack: &mut LayerStack,
@@ -133,9 +592,20 @@ impl TileTextureCache {
         ty1: i32,
         mip_factor: u8,
         smooth: bool,
+        ring: i32,
+        prefetch_mip: u8,
     ) -> bool {
+        self.tick = self.tick.wrapping_add(1);
+        self.drain_finished();
         let mip_factor = if mip_factor.is_power_of_two() && mip_factor <= 16 { mip_factor } else { 1 };
-        let gpu_mips = smooth && mip_factor > 1 && crate::gpu::supports_lanczos3();
+        let prefetch_mip = if prefetch_mip != mip_factor && prefetch_mip.is_power_of_two() && prefetch_mip <= 16 {
+            prefetch_mip
+        } else {
+            0
+        };
+        let ring = ring.clamp(0, 8);
+        self.gpu_ok = smooth && crate::gpu::supports_lanczos3();
+        let gpu_mips = self.gpu_flag(smooth, mip_factor);
         let signature = VisibleSignature {
             document_id: stack.document_id(),
             composite_stamp: stack.composite_stamp(),
@@ -143,6 +613,8 @@ impl TileTextureCache {
             ty0,
             tx1,
             ty1,
+            ring,
+            prefetch: prefetch_mip,
             mip_factor,
             smooth,
             gpu_mips,
@@ -166,29 +638,34 @@ impl TileTextureCache {
         self.smooth = smooth;
         self.gpu_mips = gpu_mips;
 
-        struct Source {
-            key: TileKey,
-            revision: u64,
-            pixels: std::sync::Arc<Vec<u32>>,
-            tx: i32,
-            ty: i32,
-            tw: i32,
-            th: i32,
-            cw: i32,
-            ch: i32,
-            damage: IRect,
-        }
-
         let side = doc::BUF as usize / mip_factor as usize;
         let bytes_per_tile = side.saturating_mul(side).saturating_mul(4);
-        let max_visible_tiles = (MAX_TILE_CACHE_BYTES / bytes_per_tile.max(1))
-            .min(MAX_VISIBLE_TILE_NODES);
-        let mut sources = Vec::new();
-        let mut visible_count = 0usize;
+        let max_visible_tiles = (MAX_TILE_CACHE_BYTES / bytes_per_tile.max(1)).min(MAX_VISIBLE_TILE_NODES);
+
+        let (grid_w, grid_h) = stack.tile_grid();
+        let has_view = tx0 <= tx1 && ty0 <= ty1;
+        let (rx0, ry0, rx1, ry1) = if has_view {
+            ((tx0 - ring).max(0), (ty0 - ring).max(0), (tx1 + ring).min(grid_w - 1), (ty1 + ring).min(grid_h - 1))
+        } else {
+            (tx0, ty0, tx1, ty1)
+        };
+        let ahead_gpu = prefetch_mip != 0 && self.gpu_flag(smooth, prefetch_mip);
+
         let mut visible = prune_view_cache.then(HashSet::new);
+        // Everything that should exist eventually (so queued work that is still wanted stays).
+        let mut wanted: HashMap<TileKey, u64> = HashMap::new();
+        // In-view tiles that are drawn from another level (or not at all) until theirs is built.
+        let mut required_set: HashSet<TileKey> = HashSet::new();
+        let mut refresh: Vec<Want> = Vec::new(); // edited, in view: must follow the pen
+        let mut cold: Vec<Want> = Vec::new(); // in view, nothing at all to show
+        let mut urgent_wants: Vec<Want> = Vec::new(); // in view, shown from another level meanwhile
+        let mut background_wants: Vec<Want> = Vec::new(); // ring and neighbouring level
+        let mut visible_count = 0usize;
+
         for layer_index in 0..stack.layer_count() {
-            for ty in ty0..=ty1 {
-                for tx in tx0..=tx1 {
+            for ty in ry0..=ry1 {
+                for tx in rx0..=rx1 {
+                    let in_view = (tx0..=tx1).contains(&tx) && (ty0..=ty1).contains(&ty);
                     let Some(meta) = stack.tile_render_metadata(layer_index, tx, ty) else { continue };
                     let key = TileKey {
                         document_id: meta.document_id,
@@ -198,106 +675,145 @@ impl TileTextureCache {
                         smooth,
                         gpu_mips,
                     };
-                    visible_count += 1;
-                    if visible_count > max_visible_tiles {
-                        self.textures.clear();
-                        self.prepared.clear();
-                        self.signature = Some(signature);
-                        self.view_signature = Some(view_signature);
-                        self.tile_mode = false;
-                        return false;
+                    if in_view {
+                        visible_count += 1;
+                        if visible_count > max_visible_tiles {
+                            self.textures.clear();
+                            self.prepared.clear();
+                            self.reset_async();
+                            self.signature = Some(signature);
+                            self.view_signature = Some(view_signature);
+                            self.tile_mode = false;
+                            return false;
+                        }
                     }
                     if let Some(keys) = visible.as_mut() {
-                        keys.insert(key);
+                        keys.insert(key); // the ring is kept too: it is about to scroll in
+                    }
+                    let want = Want { layer_index, tx, ty, key, revision: meta.revision };
+                    let texture_revision = self.textures.get(&key).map(|entry| entry.revision);
+                    let ready = texture_revision == Some(meta.revision)
+                        || self.prepared.get(&key).is_some_and(|entry| entry.revision == meta.revision);
+                    if !ready {
+                        if !in_view {
+                            // Only ever build what is missing entirely: a stale texture out of
+                            // view is refreshed if and when it comes into view.
+                            if texture_revision.is_none() {
+                                wanted.insert(key, meta.revision);
+                                background_wants.push(want);
+                            }
+                        } else if texture_revision.is_some() {
+                            refresh.push(want);
+                        } else if self.has_fallback(&key, meta.revision) {
+                            wanted.insert(key, meta.revision);
+                            required_set.insert(key);
+                            urgent_wants.push(want);
+                        } else {
+                            cold.push(want);
+                        }
                     }
 
-                    let texture_ready = self.textures.get(&key)
-                        .is_some_and(|entry| entry.revision == meta.revision);
-                    let prepared_ready = self.prepared.get(&key)
-                        .is_some_and(|entry| entry.revision == meta.revision);
-                    if texture_ready || prepared_ready {
-                        continue;
+                    if in_view && prefetch_mip != 0 {
+                        let ahead = TileKey { mip_factor: prefetch_mip, gpu_mips: ahead_gpu, ..key };
+                        let have = self.textures.contains_key(&ahead)
+                            || self.prepared.get(&ahead).is_some_and(|entry| entry.revision == meta.revision);
+                        if let Some(keys) = visible.as_mut() {
+                            keys.insert(ahead);
+                        }
+                        if !have {
+                            wanted.insert(ahead, meta.revision);
+                            background_wants.push(Want { key: ahead, ..want });
+                        }
                     }
-                    // Only clone pixel storage for tiles that need an upload. Cache hits inspect
-                    // cheap revision metadata and leave their immutable allocations untouched.
-                    let Some(tile) = stack.take_tile_render_data(layer_index, tx, ty) else { continue };
-                    self.prepared.remove(&key);
-                    sources.push(Source {
-                        key,
-                        revision: tile.revision,
-                        pixels: tile.pixels,
-                        tx,
-                        ty,
-                        tw: tile.tile_grid.0,
-                        th: tile.tile_grid.1,
-                        cw: tile.canvas_size.0,
-                        ch: tile.canvas_size.1,
-                        damage: tile.damage,
-                    });
                 }
             }
         }
 
-        // Prune old view membership only when the viewport, mip/filter mode or layer structure
-        // changes. A brush edit changes the content stamp but not the visible cache membership.
-        if let Some(visible) = visible {
-            self.textures.retain(|key, _| visible.contains(key));
-            self.prepared.retain(|key, _| visible.contains(key));
+        // Keep what is in or next to the view; trim everything else to the retained budgets.
+        if let Some(protected) = visible {
+            trim_lru(&mut self.textures, &protected, RETAINED_TEXTURE_BYTES, |entry| entry.used);
+            trim_lru(&mut self.prepared, &protected, RETAINED_PREPARED_BYTES, |entry| entry.used);
         }
         self.view_signature = Some(view_signature);
 
-        // Old textures remain in the cache until tile_texture builds the replacement, allowing
-        // GTK to update only the damaged region. Stale prepared buffers were removed at collection.
-        // The GPU path is preferred for smooth zoomed-out views. Its single readback per small
-        // batch returns renderer-owned pixels for the ordinary GDK texture upload path.
-        let gpu_prepared = if gpu_mips {
-            let inputs: Vec<Vec<u32>> = sources
-                .iter()
-                .map(|source| {
-                    let mut pixels = source.pixels.as_ref().clone();
-                    if source.tx == 0 || source.ty == 0 || source.tx == source.tw - 1 || source.ty == source.th - 1 {
-                        clamp_outside(&mut pixels, source.tx, source.ty, source.tw, source.th, source.cw, source.ch);
-                    }
-                    pixels
-                })
-                .collect();
-            crate::gpu::lanczos3_downsample_tiles(&inputs, mip_factor as u32)
-                .map(|outputs| {
-                    sources.iter().zip(outputs).map(|(source, pixels)| {
-                        let bytes = glib::Bytes::from_owned(OwnedTilePixels(pixels));
-                        (source.key, source.revision, source.damage, bytes)
-                    }).collect::<Vec<_>>()
-                })
-        } else {
-            None
-        };
-        let prepared = gpu_prepared.unwrap_or_else(|| {
-            par_map(&sources, |source| {
-                let pixels = prepare_tile_pixels(
-                    &source.pixels,
-                    source.tx,
-                    source.ty,
-                    source.tw,
-                    source.th,
-                    source.cw,
-                    source.ch,
-                    mip_factor as usize,
-                    smooth,
-                );
-                let bytes = glib::Bytes::from_owned(OwnedTilePixels(pixels));
-                (source.key, source.revision, source.damage, bytes)
-            })
-        });
-        for (key, revision, damage, bytes) in prepared {
-            self.prepared.insert(key, PreparedTile { revision, damage, bytes });
+        // Prefetching only runs once the content has held still for a pass. If it was held back,
+        // look again on the next draw (the signature is dropped at the end of this pass).
+        let quiet = self.last_stamp == Some(signature.composite_stamp);
+        self.last_stamp = Some(signature.composite_stamp);
+        let deferred = !quiet && !background_wants.is_empty();
+        if !quiet {
+            background_wants.clear();
         }
-        self.signature = Some(signature);
+
+        // Work that cannot wait: tiles edited in view, and tiles with nothing to show (up to a
+        // few; a big cold set is left to the worker and fills in as it lands).
+        let need_async = !urgent_wants.is_empty() || cold.len() > SYNC_COLD_TILES || !background_wants.is_empty();
+        let shared = if need_async { self.worker.shared() } else { self.worker.shared.clone() };
+        let mut sync_jobs: Vec<Job> = Vec::new();
+        for want in &refresh {
+            if let Some(job) = self.make_job(stack, want, true) {
+                sync_jobs.push(job);
+            }
+        }
+        for (index, want) in cold.iter().enumerate() {
+            if index < SYNC_COLD_TILES || shared.is_none() {
+                if let Some(job) = self.make_job(stack, want, false) {
+                    sync_jobs.push(job);
+                }
+            } else {
+                wanted.insert(want.key, want.revision);
+                required_set.insert(want.key);
+                urgent_wants.push(*want);
+            }
+        }
+
+        match shared {
+            Some(shared) => {
+                let mut urgent_jobs = Vec::new();
+                for want in &urgent_wants {
+                    if self.inflight.get(&want.key) != Some(&want.revision) {
+                        if let Some(job) = self.make_job(stack, want, false) {
+                            urgent_jobs.push(job);
+                        }
+                    }
+                }
+                let mut background_jobs = Vec::new();
+                for want in &background_wants {
+                    if background_jobs.len() >= MAX_QUEUED_JOBS {
+                        break;
+                    }
+                    if self.inflight.get(&want.key) != Some(&want.revision) {
+                        if let Some(job) = self.make_job(stack, want, false) {
+                            background_jobs.push(job);
+                        }
+                    }
+                }
+                self.required_keys = required_set;
+                self.submit(&shared, urgent_jobs, background_jobs, &wanted);
+                let inflight = &self.inflight;
+                self.required_keys.retain(|key| inflight.contains_key(key));
+            }
+            None => {
+                // No worker: everything that is needed is built here, as it always was.
+                for want in &urgent_wants {
+                    if let Some(job) = self.make_job(stack, want, false) {
+                        sync_jobs.push(job);
+                    }
+                }
+                self.required_keys.clear();
+                self.inflight.clear();
+            }
+        }
+        self.build_sync(sync_jobs);
+
+        self.signature = if deferred { None } else { Some(signature) };
         self.tile_mode = true;
         true
     }
 
-    /// Retrieve the texture for a visible tile, rebuilding it only after that tile's revision
-    /// or selected mip level changes. All GTK texture resources remain owned by this renderer.
+    /// Retrieve the texture for a visible tile. Its own level is used once built; until then the
+    /// closest other level holding the same pixels stands in, so there is never a hole or an old
+    /// picture. All GTK texture resources remain owned by this renderer.
     pub(crate) fn tile_texture(
         &mut self,
         stack: &LayerStack,
@@ -317,35 +833,33 @@ impl TileTextureCache {
             smooth: self.smooth,
             gpu_mips: self.gpu_mips,
         };
-        if let Some(entry) = self.textures.get(&key) {
+        if let Some(entry) = self.textures.get_mut(&key) {
             if entry.revision == meta.revision {
+                entry.used = self.tick;
                 return Some(entry.texture.clone());
             }
         }
-        let old_texture = self.textures.remove(&key);
+        if self.prepared.get(&key).is_some_and(|entry| entry.revision == meta.revision) {
+            let prepared = self.prepared.remove(&key)?;
+            let old = self.textures.remove(&key);
+            return Some(self.build_texture(key, &meta, tx, ty, prepared, old));
+        }
+        self.fallback_texture(&key, meta.revision)
+    }
 
-        let (bytes, damage) = match self.prepared.remove(&key) {
-            Some(entry) if entry.revision == meta.revision => (entry.bytes, entry.damage),
-            _ => {
-                let tile = stack.tile_render_data(layer_index, tx, ty)?;
-                let pixels = prepare_tile_pixels(
-                    &tile.pixels,
-                    tx,
-                    ty,
-                    meta.tile_grid.0,
-                    meta.tile_grid.1,
-                    meta.canvas_size.0,
-                    meta.canvas_size.1,
-                    key.mip_factor as usize,
-                    key.smooth,
-                );
-                (glib::Bytes::from_owned(OwnedTilePixels(pixels)), meta.damage)
-            }
-        };
+    fn build_texture(
+        &mut self,
+        key: TileKey,
+        meta: &TileRenderMetadata,
+        tx: i32,
+        ty: i32,
+        prepared: PreparedTile,
+        old: Option<CachedTexture>,
+    ) -> gdk::Texture {
         let side = doc::BUF / key.mip_factor as i32;
         let on_border = tx == 0 || ty == 0 || tx == meta.tile_grid.0 - 1 || ty == meta.tile_grid.1 - 1;
         let mut builder = gdk::MemoryTextureBuilder::new()
-            .set_bytes(Some(&bytes))
+            .set_bytes(Some(&prepared.bytes))
             .set_width(side)
             .set_height(side)
             .set_stride((side * 4) as usize)
@@ -353,22 +867,51 @@ impl TileTextureCache {
 
         // GTK 4.16 can retain the previous texture and limit redraw/upload to the region that
         // changed. Border tiles are uploaded whole because edge-clamping affects their gutters.
+        // The damage is only trusted if this texture's pixels were the last ones built from the
+        // tile: any other consumer of the document's damage (another level) makes it incomplete.
         if !on_border {
-            if let (Some(old), Some((x, y, width, height))) = (
-                old_texture.as_ref(),
-                mip_region_bounds(damage, key.mip_factor),
-            ) {
-                let region = cairo::Region::create_rectangle(&cairo::RectangleInt::new(x, y, width, height));
-                builder = builder
-                    .set_update_texture(Some(&old.texture))
-                    .set_update_region(Some(&region));
+            if let Some(old) = old.as_ref() {
+                if old.serial.checked_add(1) == Some(prepared.serial) {
+                    if let Some((x, y, width, height)) = mip_region_bounds(prepared.damage, key.mip_factor) {
+                        let region = cairo::Region::create_rectangle(&cairo::RectangleInt::new(x, y, width, height));
+                        builder = builder
+                            .set_update_texture(Some(&old.texture))
+                            .set_update_region(Some(&region));
+                    }
+                }
             }
         }
         let texture = builder.build().upcast::<gdk::Texture>();
-        // `meta` was read before either the prepared or fallback upload path, and both paths
-        // are accepted only for that same revision. Do not depend on a branch-local TileRenderData.
-        self.textures.insert(key, CachedTexture { revision: meta.revision, texture: texture.clone() });
-        Some(texture)
+        // The revision was checked against the document's before this was called, and prepared
+        // bytes are only accepted for that same revision.
+        self.textures.insert(
+            key,
+            CachedTexture { revision: prepared.revision, serial: prepared.serial, used: self.tick, texture: texture.clone() },
+        );
+        texture
+    }
+
+    /// The texture of the nearest other mip level that holds this revision of the tile; finer
+    /// levels first at equal distance (sharper rather than blurrier). The same tile area is
+    /// covered by every level, so it is drawn into the same rectangle.
+    fn fallback_texture(&mut self, key: &TileKey, revision: u64) -> Option<gdk::Texture> {
+        let target = key.mip_factor.max(1).trailing_zeros() as i32;
+        for distance in 1..=MAX_MIP_EXP {
+            for exp in [target - distance, target + distance] {
+                if !(0..=MAX_MIP_EXP).contains(&exp) {
+                    continue;
+                }
+                let factor = 1u8 << exp;
+                let other = TileKey { mip_factor: factor, gpu_mips: self.gpu_flag(key.smooth, factor), ..*key };
+                if let Some(entry) = self.textures.get_mut(&other) {
+                    if entry.revision == revision {
+                        entry.used = self.tick;
+                        return Some(entry.texture.clone());
+                    }
+                }
+            }
+        }
+        None
     }
 }
 
@@ -613,4 +1156,44 @@ mod tests {
         let reduced = downsample_tile(&source, 2, 2, false);
         assert_eq!(reduced, vec![source[3]]);
     }
+
+    #[test]
+    fn prefetch_targets_the_level_the_zoom_is_heading_for() {
+        // Going out, late in the octave: the next coarser level.
+        assert_eq!(prefetch_mip_factor(0.55, 1.0), Some(2));
+        assert_eq!(prefetch_mip_factor(0.3, 1.0), Some(4));
+        // Going in, early in the octave: the next finer level.
+        assert_eq!(prefetch_mip_factor(0.45, 1.0), Some(1));
+        assert_eq!(prefetch_mip_factor(0.2, 1.0), Some(2));
+        // Mid-octave, at or above 1:1, and far beyond the coarsest level: nothing to cross.
+        assert_eq!(prefetch_mip_factor(0.7, 1.0), None);
+        assert_eq!(prefetch_mip_factor(1.5, 1.0), None);
+        assert_eq!(prefetch_mip_factor(0.01, 1.0), None);
+        // It never changes the level that is shown.
+        assert_eq!(texture_mip_factor(0.55, 1.0), 1);
+        assert_eq!(texture_mip_factor(0.3, 1.0), 2);
+    }
+
+    #[test]
+    fn prefetch_ring_grows_as_tiles_shrink_on_screen() {
+        assert_eq!(prefetch_ring(1.0, 1.0), 1);
+        assert_eq!(prefetch_ring(0.25, 1.0), 4);
+        assert_eq!(prefetch_ring(0.01, 1.0), 4);
+    }
+
+    #[test]
+    fn eviction_keeps_protected_and_recent_entries() {
+        let key = |i: usize| TileKey { document_id: 1, layer_id: 1, tile_index: i, mip_factor: 16, smooth: true, gpu_mips: false };
+        let mut map: HashMap<TileKey, u64> = HashMap::new();
+        for i in 0..4 {
+            map.insert(key(i), i as u64); // used stamp = index: 0 is the oldest
+        }
+        let protected: HashSet<TileKey> = [key(0)].into_iter().collect();
+        // Room for two unprotected entries: of 1, 2, 3 the oldest (1) goes; 0 is protected.
+        trim_lru(&mut map, &protected, key_bytes(&key(0)) * 2, |used| *used);
+        assert!(map.contains_key(&key(0)));
+        assert!(!map.contains_key(&key(1)));
+        assert!(map.contains_key(&key(2)) && map.contains_key(&key(3)));
+    }
 }
+

@@ -2202,6 +2202,11 @@ impl State {
         // visible set still exceeds that budget do we use the cached viewport compositor.
         let tile_mip = crate::render::texture_mip_factor(v.zoom, v.dpi);
         let tile_smooth = self.filter == FilterMode::Smooth;
+        // Build ahead, off the UI thread: the mip level the zoom is heading for, and a ring of
+        // tiles around the window for panning. (Only ever extra work for the worker: what is
+        // shown is still decided by `tile_mip`, so the picture is the same as without it.)
+        let tile_ring = crate::render::prefetch_ring(v.zoom, v.dpi);
+        let tile_ahead = crate::render::prefetch_mip_factor(v.zoom, v.dpi).unwrap_or(0);
         let tile_aligned = if aligned {
             self.tile_cache.prepare_visible_tiles(
                 &mut self.doc,
@@ -2211,6 +2216,8 @@ impl State {
                 ty1,
                 tile_mip,
                 tile_smooth,
+                tile_ring,
+                tile_ahead,
             )
         } else {
             false
@@ -2910,7 +2917,13 @@ mod imp {
                 let label = obj.create_pango_layout(None);
                 st.draw_notice(snapshot, &label, (w, h));
             }
+            // A tile in view is still being built for this zoom level (another level stands in
+            // for it): draw again as soon as it lands so the swap is not left waiting for input.
+            let tiles_pending = st.tile_cache.pending_required();
             drop(st);
+            if tiles_pending {
+                obj.queue_draw();
+            }
             if size_changed {
                 obj.notify_view_changed();
             }
