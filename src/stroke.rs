@@ -4,6 +4,10 @@
 //! soft edges, blend modes, flow, wide spacing and pressure-driven opacity also use dabs. The Blend
 //! tool has its own engine, `Smudge`.
 //!
+//! GPU strokes keep their stroke alpha and pre-stroke pixels resident on the device (see `gpu.rs`):
+//! a pointer event's dabs are planned into compact chunks, tiles are uploaded once per stroke, and
+//! only the spans of pixels whose alpha rose are written back into the document.
+//!
 //! The dab engine
 //!   * Stamps are placed at an exact distance along the path (carried across pointer events), so
 //!     the line looks the same however fast the pen moves or however often it is sampled.
@@ -61,6 +65,8 @@ pub struct Stroke {
     spans: Vec<(i32, i32, i32)>,
     /// The blend tool's engine (None until the stroke has picked something up).
     smudge: Option<Smudge>,
+    /// Inside `begin_batch`..`end_batch` GPU dabs are queued instead of stamped one by one.
+    batching: bool,
 }
 
 impl Stroke {
@@ -74,7 +80,32 @@ impl Stroke {
             round: None,
             spans: Vec::new(),
             smudge: None,
+            batching: false,
         }
+    }
+
+    /// Start collecting the samples of one pointer event. The dabs they produce are evaluated
+    /// together (one GPU submit and one synchronisation) when `end_batch` is called, instead
+    /// of paying a GPU round trip per coalesced sample.
+    pub fn begin_batch(&mut self) {
+        self.batching = true;
+    }
+
+    /// Stamp everything queued since `begin_batch`. Cheap when nothing is queued.
+    pub fn end_batch(&mut self, doc: &mut Doc) {
+        self.batching = false;
+        let st = self.style;
+        if let Some(dabs) = self.dabs.as_mut() {
+            dabs.defer = false;
+            dabs.flush(doc, &st);
+        }
+    }
+
+    fn add_dab(&mut self, doc: &mut Doc, st: &Style, x: f64, y: f64, pressure: f64) {
+        let defer = self.batching;
+        let dabs = self.dabs.get_or_insert_with(|| Dabs::new(doc.width(), doc.height()));
+        dabs.defer = defer;
+        dabs.add(doc, st, x, y, pressure);
     }
 
     pub fn style(&self) -> Style {
@@ -97,10 +128,8 @@ impl Stroke {
             self.add_blend(doc, x, y, pressure);
             return;
         }
-        // Select the GPU dab engine once, at the beginning of a large-brush stroke. Keeping
-        // that choice stable avoids switching raster semantics halfway through a pressure ramp.
-        // Existing custom/soft brushes already use Dabs and transparently gain the GPU path
-        // whenever an adapter is ready.
+        // Select the GPU dab engine once at stroke start. Keeping the choice stable avoids
+        // switching raster semantics halfway through a pressure ramp.
         let stamp_size = brush_px(st.width(pressure));
         let gpu_stroke = self.dabs.is_some()
             || (self.last.is_none()
@@ -108,7 +137,7 @@ impl Stroke {
                 && stamp_size >= crate::gpu::MIN_GPU_BRUSH_SIZE
                 && crate::gpu::is_ready());
         if gpu_stroke {
-            self.dabs.get_or_insert_with(|| Dabs::new(doc.width(), doc.height())).add(doc, &st, x, y, pressure);
+            self.add_dab(doc, &st, x, y, pressure);
             return;
         }
         if st.is_hard_round() {
@@ -125,7 +154,7 @@ impl Stroke {
             return;
         }
         if !st.is_plain_square() {
-            self.dabs.get_or_insert_with(|| Dabs::new(doc.width(), doc.height())).add(doc, &st, x, y, pressure);
+            self.add_dab(doc, &st, x, y, pressure);
             return;
         }
         let ink = st.ink();
@@ -356,6 +385,25 @@ fn coverage(st: &Style, d: &Dab, size: i32, r: IRect, mask: &mut Option<Mask>, o
     }
 }
 
+/// The canvas pixels a dab can touch (clipped to a `w` x `h` canvas), or None if none.
+fn dab_rect(d: &Dab, size: i32, w: i32, h: i32) -> Option<IRect> {
+    let half = size as f64 * 0.5;
+    let (sin, cos) = d.angle.sin_cos();
+    let (x0, y0, x1, y1) = if d.angle != 0.0 {
+        let e = half * (cos.abs() + sin.abs());
+        ((d.x - e).floor() as i32, (d.y - e).floor() as i32, (d.x + e).ceil() as i32, (d.y + e).ceil() as i32)
+    } else {
+        let (left, top) = (d.x - half, d.y - half);
+        (left.floor() as i32, top.floor() as i32, (left + size as f64).ceil() as i32, (top + size as f64).ceil() as i32)
+    };
+    let r = IRect { x0: x0.max(0), y0: y0.max(0), x1: x1.min(w), y1: y1.min(h) };
+    (r.x0 < r.x1 && r.y0 < r.y1).then_some(r)
+}
+
+fn rect_area(r: &IRect) -> i64 {
+    (r.x1 - r.x0).max(0) as i64 * (r.y1 - r.y0).max(0) as i64
+}
+
 // ---- the dab engine ---------------------------------------------------------------------------
 
 /// The dab engine (see the module notes).
@@ -387,16 +435,21 @@ struct Dabs {
     row_span: Vec<(i32, i32)>,
     base: Vec<u32>,
     out: Vec<u32>,
-    /// Per-stroke WGPU buffers/pipeline handle (device/context is shared process-wide).
+    /// Canvas height in tiles.
+    th: i32,
+    /// Per-stroke GPU engine (device and masks are shared process-wide; stroke alpha lives here).
     gpu: Option<crate::gpu::GpuBrushEngine>,
-    /// Dabs generated by one pointer-movement segment; submitted together to avoid per-dab stalls.
+    /// Set after a GPU failure: the rest of the stroke stays on the CPU kernels.
+    gpu_failed: bool,
+    /// Dabs generated so far and not yet stamped.
     batch: Vec<Dab>,
-    /// Reused upload/readback staging arrays for the GPU segment path.
-    gpu_alpha: Vec<u32>,
-    gpu_base: Vec<u32>,
-    gpu_pixels: Vec<u32>,
+    /// While true, `add` only queues dabs; `flush` stamps them (see `Stroke::begin_batch`).
+    defer: bool,
+    /// Reused planning/upload scratch for the GPU path.
+    gpu_kept: Vec<(IRect, i32, Dab)>,
     gpu_dabs: Vec<crate::gpu::GpuDab>,
-    gpu_spans: Vec<(i32, i32)>,
+    gpu_chunks: Vec<crate::gpu::Chunk>,
+    gpu_tile: Vec<u32>,
 }
 
 /// Distance between stamps (px).
@@ -426,13 +479,15 @@ impl Dabs {
             row_span: Vec::new(),
             base: Vec::new(),
             out: Vec::new(),
+            th,
             gpu: None,
+            gpu_failed: false,
             batch: Vec::new(),
-            gpu_alpha: Vec::new(),
-            gpu_base: Vec::new(),
-            gpu_pixels: Vec::new(),
+            defer: false,
+            gpu_kept: Vec::new(),
             gpu_dabs: Vec::new(),
-            gpu_spans: Vec::new(),
+            gpu_chunks: Vec::new(),
+            gpu_tile: Vec::new(),
         }
     }
 
@@ -472,14 +527,12 @@ impl Dabs {
             // (The very first stamp has no direction to follow yet: it is upright, or random.)
             let angle = if turns && st.direction == BrushDirection::Random { self.random_angle() } else { 0.0 };
             let cur = Dab { angle, ..cur };
-            let mut batch = std::mem::take(&mut self.batch);
-            batch.clear();
-            batch.push(cur);
-            self.stamp_batch(doc, st, &batch);
-            batch.clear();
-            self.batch = batch;
+            self.batch.push(cur);
             self.last = Some(cur);
             self.remain = spacing_px(st, cur.size);
+            if !self.defer {
+                self.flush(doc, st);
+            }
             return;
         };
         let dist = (cur.x - prev.x).hypot(cur.y - prev.y);
@@ -509,232 +562,209 @@ impl Dabs {
         }
         self.remain = if count >= MAX_STAMPS_PER_SEGMENT { spacing_px(st, cur.size) } else { at - dist };
         self.last = Some(cur);
-        if !self.batch.is_empty() {
-            let mut batch = std::mem::take(&mut self.batch);
-            self.stamp_batch(doc, st, &batch);
-            batch.clear();
-            self.batch = batch;
+        if !self.defer {
+            self.flush(doc, st);
         }
     }
 
-    /// Process one complete pointer-movement segment. Eligible dab strokes are evaluated by one
-    /// GPU dispatch and one readback; unsupported shape batches or unavailable devices keep using
-    /// the reference CPU dab implementation below.
+    /// Stamp the queued dabs (nothing happens when none are queued).
+    fn flush(&mut self, doc: &mut Doc, st: &Style) {
+        if self.batch.is_empty() {
+            return;
+        }
+        let mut batch = std::mem::take(&mut self.batch);
+        self.stamp_batch(doc, st, &batch);
+        batch.clear();
+        self.batch = batch;
+    }
+
+    /// Stamp a run of dabs: on the GPU when a device is ready and the brush is large, otherwise
+    /// (or if the device fails) with the reference CPU kernel.
+    ///
+    /// Once a stroke owns a GPU engine, every later dab goes to it whatever its size: the stroke
+    /// alpha then lives on the GPU only, so mixing in CPU stamps would let the two diverge. A
+    /// stroke that starts small and grows is seeded from the CPU alpha tile by tile.
     fn stamp_batch(&mut self, doc: &mut Doc, st: &Style, dabs: &[Dab]) {
         if dabs.is_empty() {
             return;
         }
-        let mut bx0 = i32::MAX;
-        let mut by0 = i32::MAX;
-        let mut bx1 = i32::MIN;
-        let mut by1 = i32::MIN;
-        let mut max_size = 0;
-        for d in dabs.iter().filter(|d| d.strength > 0.0) {
-            let size = brush_px(d.size);
-            max_size = max_size.max(size);
-            let half = size as f64 * 0.5;
-            let (sin, cos) = d.angle.sin_cos();
-            let (x0, y0, x1, y1) = if d.angle != 0.0 {
-                let extent = half * (cos.abs() + sin.abs());
-                ((d.x - extent).floor() as i32, (d.y - extent).floor() as i32,
-                    (d.x + extent).ceil() as i32, (d.y + extent).ceil() as i32)
-            } else {
-                let left = d.x - half;
-                let top = d.y - half;
-                (left.floor() as i32, top.floor() as i32,
-                    (left + size as f64).ceil() as i32, (top + size as f64).ceil() as i32)
-            };
-            bx0 = bx0.min(x0);
-            by0 = by0.min(y0);
-            bx1 = bx1.max(x1);
-            by1 = by1.max(y1);
+        if self.gpu.is_none()
+            && !self.gpu_failed
+            && crate::gpu::is_ready()
+            && dabs.iter().any(|d| d.strength > 0.0 && brush_px(d.size) >= crate::gpu::MIN_GPU_BRUSH_SIZE)
+        {
+            self.gpu = crate::gpu::GpuBrushEngine::try_new(self.tw as u32, self.th as u32);
         }
-        if max_size == 0 {
+        if self.gpu.is_some() && self.stamp_gpu(doc, st, dabs) {
             return;
         }
-        let r = IRect { x0: bx0.max(0), y0: by0.max(0), x1: bx1.min(self.w), y1: by1.min(self.h) };
-        if r.x0 >= r.x1 || r.y0 >= r.y1 {
-            return;
-        }
-        let bw = (r.x1 - r.x0) as usize;
-        let bh = (r.y1 - r.y0) as usize;
-        let area = bw.saturating_mul(bh);
-        // One compute dispatch has one mask texture. The CPU reference cache can change mask
-        // resolution when pressure crosses a power-of-two size bucket, so keep those mixed-bucket
-        // segments on the CPU rather than subtly changing their edge sampling.
-        let mut mask_bucket = None;
-        let mut mask_buckets_match = true;
-        if st.roundness < 1.0 {
-            for size in dabs.iter()
-                .filter(|dab| dab.angle == 0.0)
-                .map(|dab| brush_px(dab.size))
-                .filter(|size| *size <= MASK_MAX)
-            {
-                let dim = mask_dim(size);
-                if mask_bucket.is_some_and(|old| old != dim) {
-                    mask_buckets_match = false;
-                    break;
-                }
-                mask_bucket = Some(dim);
-            }
-        }
-        let gpu_eligible = mask_buckets_match
-            && max_size >= crate::gpu::MIN_GPU_BRUSH_SIZE
-            && area >= 256
-            && area <= crate::gpu::MAX_GPU_PIXELS
-            && dabs.len() <= crate::gpu::MAX_GPU_DABS
-            && area.saturating_mul(dabs.len()) <= 24_000_000;
-
-        if gpu_eligible {
-            if self.gpu.is_none() {
-                self.gpu = crate::gpu::GpuBrushEngine::try_new();
-            }
-            if self.gpu.is_some() {
-                // The flow response curve is shared by the whole segment.
-                let flow = st.flow.clamp(0.01, 1.0) as f32;
-                if flow < 1.0 && (self.lut_key != st.spacing.to_bits() || self.flow_lut.is_empty()) {
-                    let k = (st.spacing / DEFAULT_SPACING).clamp(0.25, 25.0);
-                    self.flow_lut = (0..1024)
-                        .map(|i| (1.0 - (1.0 - i as f64 / 1023.0).powf(k)) as f32)
-                        .collect();
-                    self.lut_key = st.spacing.to_bits();
-                }
-
-                // Build the normalized mask for this segment. The eligibility check above keeps
-                // all unturned dabs in one CPU-equivalent size bucket.
-                let mask_max = dabs.iter()
-                    .filter(|d| d.angle == 0.0)
-                    .map(|d| brush_px(d.size))
-                    .filter(|size| *size <= MASK_MAX)
-                    .max();
-                if st.roundness < 1.0 {
-                    if let Some(size) = mask_max {
-                        let dim = mask_dim(size);
-                        let stale = self.mask.as_ref().map_or(true, |m| {
-                            m.dim != dim || m.roundness != st.roundness || m.hardness != st.hardness
-                        });
-                        if stale {
-                            self.mask = Some(Mask {
-                                dim,
-                                roundness: st.roundness,
-                                hardness: st.hardness,
-                                samples: build_mask(dim, st.roundness, st.hardness),
-                            });
-                        }
-                    }
-                }
-                let mask_ref = if st.roundness < 1.0 && mask_max.is_some() {
-                    self.mask.as_ref().map(|m| (m.dim, m.samples.as_slice()))
-                } else {
-                    None
-                };
-
-                // Seed the GPU alpha image from the stroke's sparse tiled accumulator.
-                self.gpu_alpha.clear();
-                self.gpu_alpha.resize(area, 0);
-                let tw = self.tw;
-                let mut seed_at = 0usize;
-                for y in r.y0..r.y1 {
-                    let row0 = ((y % TILE) * TILE) as usize;
-                    for x in r.x0..r.x1 {
-                        let tile_index = ((y / TILE) * tw + x / TILE) as usize;
-                        let tile = self.acc[tile_index]
-                            .get_or_insert_with(|| vec![0u16; (TILE * TILE) as usize].into_boxed_slice());
-                        let slot = row0 + (x % TILE) as usize;
-                        self.gpu_alpha[seed_at] = tile[slot] as u32;
-                        seed_at += 1;
-                    }
-                }
-
-                self.gpu_dabs.clear();
-                self.gpu_dabs.reserve(dabs.len());
-                for d in dabs {
-                    self.gpu_dabs.push(crate::gpu::GpuDab::new(
-                        d.x - r.x0 as f64,
-                        d.y - r.y0 as f64,
-                        brush_px(d.size),
-                        d.angle,
-                        d.strength,
-                    ));
-                }
-
-                // Every paint blend mode is implemented by the WGSL composite kernel, so the
-                // destination pixels always travel through the GPU rather than branching back
-                // into a CPU per-pixel blend loop.
-                self.gpu_base.clear();
-                self.gpu_base.resize(area, 0);
-                for y in r.y0..r.y1 {
-                    let ry = (y - r.y0) as usize;
-                    let from = ry * bw;
-                    doc.read_row(y, r.x0, &mut self.gpu_base[from..from + bw], true);
-                }
-
-                let gpu_result = {
-                    let engine = self.gpu.as_mut().expect("GPU brush engine initialised");
-                    engine.apply_dabs(
-                        &mut self.gpu_alpha,
-                        &self.gpu_base,
-                        r,
-                        &self.gpu_dabs,
-                        st,
-                        &self.flow_lut,
-                        mask_ref,
-                        &mut self.gpu_pixels,
-                    )
-                };
-                match gpu_result {
-                    Ok(()) => {
-                        self.gpu_spans.clear();
-                        self.gpu_spans.resize(bh, (i32::MAX, i32::MIN));
-                        let mut at = 0usize;
-                        for y in r.y0..r.y1 {
-                            let ry = (y - r.y0) as usize;
-                            let row0 = ((y % TILE) * TILE) as usize;
-                            let mut x = r.x0;
-                            while x < r.x1 {
-                                let tx = x / TILE;
-                                let end = r.x1.min((tx + 1) * TILE);
-                                let tile_index = ((y / TILE) * tw + tx) as usize;
-                                let tile = self.acc[tile_index]
-                                    .get_or_insert_with(|| vec![0u16; (TILE * TILE) as usize].into_boxed_slice());
-                                for xx in x..end {
-                                    let q = self.gpu_alpha[at].min(65535) as u16;
-                                    let slot = &mut tile[row0 + (xx % TILE) as usize];
-                                    if q > *slot {
-                                        *slot = q;
-                                        let span = &mut self.gpu_spans[ry];
-                                        span.0 = span.0.min(xx);
-                                        span.1 = span.1.max(xx + 1);
-                                    }
-                                    at += 1;
-                                }
-                                x = end;
-                            }
-                        }
-
-                        for y in r.y0..r.y1 {
-                            let ry = (y - r.y0) as usize;
-                            let (xa, xb) = self.gpu_spans[ry];
-                            if xa < xb {
-                                let from = ry * bw + (xa - r.x0) as usize;
-                                doc.write_row(y, xa, &self.gpu_pixels[from..from + (xb - xa) as usize]);
-                            }
-                        }
-                        return;
-                    }
-                    Err(()) => {
-                        // Drop the per-stroke engine and transparently continue with the proven
-                        // CPU path if a buffer mapping/device operation fails.
-                        self.gpu = None;
-                    }
-                }
-            }
-        }
-
-        // Compatibility path (also used for small brushes and stamps outside the bounded GPU
-        // working set). It retains all existing shape, flow, blend, and dithering behaviour.
+        // Compatibility path (small brushes, no device, or a GPU failure): the reference kernel
+        // with all existing shape, flow, blend and dithering behaviour.
         for &dab in dabs {
             self.stamp_cpu(doc, st, dab);
+        }
+    }
+
+    /// The GPU path. Returns false (with the engine dropped and the stroke alpha recovered into
+    /// the CPU accumulator) if anything on the device failed; the caller then stamps on the CPU.
+    ///
+    /// Per call the CPU does work proportional to what is new: it uploads the tiles this stroke
+    /// has not touched yet (once each), plans compact chunks, and writes back only the spans of
+    /// pixels whose alpha rose. No per-pixel CPU loop over the brush footprint remains.
+    fn stamp_gpu(&mut self, doc: &mut Doc, st: &Style, dabs: &[Dab]) -> bool {
+        let Some(mut engine) = self.gpu.take() else { return false };
+
+        // The flow response curve is shared by the whole batch.
+        let flow = st.flow.clamp(0.01, 1.0) as f32;
+        if flow < 1.0 && (self.lut_key != st.spacing.to_bits() || self.flow_lut.is_empty()) {
+            let k = (st.spacing / DEFAULT_SPACING).clamp(0.25, 25.0);
+            self.flow_lut = (0..1024).map(|i| (1.0 - (1.0 - i as f64 / 1023.0).powf(k)) as f32).collect();
+            self.lut_key = st.spacing.to_bits();
+        }
+
+        // Footprints (clipped to the canvas) and the mask each dab needs. The GPU generates and
+        // caches masks itself; only the bucket (resolution) matters here.
+        let (w, h) = (self.w, self.h);
+        self.gpu_kept.clear();
+        let (mut ox, mut oy) = (i32::MAX, i32::MAX);
+        for d in dabs.iter().filter(|d| d.strength > 0.0) {
+            let size = brush_px(d.size);
+            let Some(rect) = dab_rect(d, size, w, h) else { continue };
+            let mask = if st.roundness < 1.0 && d.angle == 0.0 && size <= MASK_MAX { mask_dim(size) } else { 0 };
+            ox = ox.min(rect.x0);
+            oy = oy.min(rect.y0);
+            self.gpu_kept.push((rect, mask, *d));
+        }
+        if self.gpu_kept.is_empty() {
+            self.gpu = Some(engine);
+            return true;
+        }
+        self.gpu_dabs.clear();
+        for (_, _, d) in &self.gpu_kept {
+            self.gpu_dabs.push(crate::gpu::GpuDab::new(
+                d.x - ox as f64,
+                d.y - oy as f64,
+                brush_px(d.size),
+                d.angle,
+                d.strength,
+            ));
+        }
+
+        // Group consecutive dabs into compact chunks. A long pointer jump would otherwise be one
+        // huge, mostly empty bounding box; a chunk may not mix mask resolutions; a chunk holds at
+        // most MAX_GPU_DABS dabs; and a chunk taller than the pixel budget is cut into bands.
+        self.gpu_chunks.clear();
+        let mut start = 0;
+        while start < self.gpu_kept.len() {
+            let (mut rect, mut mask, _) = self.gpu_kept[start];
+            let mut biggest = rect_area(&rect);
+            let mut end = start + 1;
+            while end < self.gpu_kept.len() && end - start < crate::gpu::MAX_GPU_DABS {
+                let (next, next_mask, _) = self.gpu_kept[end];
+                if mask != 0 && next_mask != 0 && mask != next_mask {
+                    break;
+                }
+                let single = rect_area(&next).max(biggest);
+                let merged = IRect {
+                    x0: rect.x0.min(next.x0),
+                    y0: rect.y0.min(next.y0),
+                    x1: rect.x1.max(next.x1),
+                    y1: rect.y1.max(next.y1),
+                };
+                if rect_area(&merged) > single * 2 + 4096 {
+                    break;
+                }
+                rect = merged;
+                biggest = single;
+                if mask == 0 {
+                    mask = next_mask;
+                }
+                end += 1;
+            }
+            let width = (rect.x1 - rect.x0).max(1) as usize;
+            let rows = (crate::gpu::MAX_GPU_PIXELS / width).max(1) as i32;
+            let mut y = rect.y0;
+            while y < rect.y1 {
+                let y1 = y.saturating_add(rows).min(rect.y1);
+                self.gpu_chunks.push(crate::gpu::Chunk {
+                    rect: IRect { x0: rect.x0, y0: y, x1: rect.x1, y1 },
+                    dabs: start..end,
+                    mask_dim: mask,
+                });
+                y = y1;
+            }
+            start = end;
+        }
+
+        // Make every tile under the chunks resident. A tile is uploaded once per stroke: its
+        // pre-stroke pixels, and the stroke alpha if an earlier CPU stamp already built some.
+        let tw = self.tw;
+        let tile_px = (TILE * TILE) as usize;
+        let mut failed = false;
+        'resident: for chunk in &self.gpu_chunks {
+            let r = chunk.rect;
+            for ty in r.y0 / TILE..=(r.y1 - 1) / TILE {
+                for tx in r.x0 / TILE..=(r.x1 - 1) / TILE {
+                    let tile = (ty * tw + tx) as usize;
+                    if engine.is_resident(tile) {
+                        continue;
+                    }
+                    self.gpu_tile.resize(tile_px, 0);
+                    for ly in 0..TILE {
+                        let from = (ly * TILE) as usize;
+                        doc.read_row(ty * TILE + ly, tx * TILE, &mut self.gpu_tile[from..from + TILE as usize], true);
+                    }
+                    let seed = self.acc[tile].as_deref();
+                    if engine.upload_tile(tile, &self.gpu_tile, seed).is_err() {
+                        failed = true;
+                        break 'resident;
+                    }
+                }
+            }
+        }
+
+        let result = if failed {
+            Err(())
+        } else {
+            // Spans come back as [~min_x, max_x + 1] per row (0 = nothing changed there).
+            let mut visit = |rect: &IRect, painted: &[u32], spans: &[u32]| {
+                let bw = (rect.x1 - rect.x0) as usize;
+                for ry in 0..(rect.y1 - rect.y0) as usize {
+                    let (lo, hi) = (spans[ry * 2], spans[ry * 2 + 1]);
+                    if lo == 0 || hi == 0 {
+                        continue;
+                    }
+                    let xa = rect.x0 + (u32::MAX - lo) as i32;
+                    let xb = rect.x0 + hi as i32;
+                    if xb <= xa {
+                        continue;
+                    }
+                    let from = ry * bw + (xa - rect.x0) as usize;
+                    doc.write_row(rect.y0 + ry as i32, xa, &painted[from..from + (xb - xa) as usize]);
+                }
+            };
+            engine.run((ox, oy), &self.gpu_dabs, &self.gpu_chunks, st, &self.flow_lut, &mut visit)
+        };
+
+        match result {
+            Ok(()) => {
+                self.gpu = Some(engine);
+                true
+            }
+            Err(()) => {
+                // Bring the stroke alpha home so the CPU kernels continue seamlessly, then give
+                // up on the device for the rest of this stroke.
+                if let Ok(tiles) = engine.download_alpha() {
+                    for (tile, words) in tiles {
+                        let acc = self.acc[tile].get_or_insert_with(|| vec![0u16; tile_px].into_boxed_slice());
+                        for (slot, &v) in acc.iter_mut().zip(&words) {
+                            *slot = (*slot).max(v.min(65535) as u16);
+                        }
+                    }
+                }
+                self.gpu_failed = true;
+                false
+            }
         }
     }
 
@@ -1739,6 +1769,15 @@ mod tests {
         let mut d = Doc::new(200, 200);
         d.begin_stroke();
         (d, Stroke::new(Tool::Pen.style().with_brush(&opts)))
+    }
+
+    #[test]
+    fn dab_rect_is_clipped_to_the_canvas_and_empty_when_off_canvas() {
+        let on_edge = Dab { x: 0.0, y: 0.0, size: 40.0, strength: 1.0, angle: 0.0 };
+        assert_eq!(dab_rect(&on_edge, 40, 100, 100), Some(IRect { x0: 0, y0: 0, x1: 20, y1: 20 }));
+        let outside = Dab { x: -100.0, ..on_edge };
+        assert_eq!(dab_rect(&outside, 40, 100, 100), None);
+        assert_eq!(rect_area(&IRect { x0: 2, y0: 3, x1: 12, y1: 8 }), 50);
     }
 
     #[test]

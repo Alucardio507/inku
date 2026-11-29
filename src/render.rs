@@ -237,78 +237,21 @@ impl TileTextureCache {
 
         // Old textures remain in the cache until tile_texture builds the replacement, allowing
         // GTK to update only the damaged region. Stale prepared buffers were removed at collection.
-        // Zoomed-out smooth views are especially expensive on the CPU: every destination texel
-        // averages up to 256 source pixels. A bounded WGPU batch can perform that reduction too.
-        // This path reads back synchronously, so keep it to one moderate batch; tiny, large, or
-        // unsupported batches stay on the existing parallel CPU path.
-        let factor = mip_factor as usize;
-        let use_gpu_mips = smooth
-            && factor > 1
-            // One bounded dispatch avoids repeated queue synchronisation. Larger visible sets
-            // stay on Rayon until tile preparation can be fully asynchronous.
-            && (8..=32).contains(&sources.len())
-            && crate::gpu::supports_pointwise();
-        let mut prepared = Vec::with_capacity(sources.len());
-        let mut gpu_mips_succeeded = false;
-        if use_gpu_mips {
-            let source_side = doc::BUF as usize;
-            let source_tile_len = source_side * source_side;
-            let output_side = source_side / factor;
-            let output_tile_len = output_side * output_side;
-            let mut upload = Vec::with_capacity(sources.len() * source_tile_len);
-            for source in &sources {
-                let on_border = source.tx == 0
-                    || source.ty == 0
-                    || source.tx == source.tw - 1
-                    || source.ty == source.th - 1;
-                if on_border {
-                    let mut pixels = source.pixels.as_ref().clone();
-                    clamp_outside(
-                        &mut pixels,
-                        source.tx,
-                        source.ty,
-                        source.tw,
-                        source.th,
-                        source.cw,
-                        source.ch,
-                    );
-                    upload.extend_from_slice(&pixels);
-                } else {
-                    upload.extend_from_slice(source.pixels.as_slice());
-                }
-            }
-            if let Some(mips) = crate::gpu::downsample_mip_batch(&upload, source_side, sources.len(), factor) {
-                if mips.len() == sources.len() * output_tile_len {
-                    for (source, pixels) in sources.iter().zip(mips.chunks_exact(output_tile_len)) {
-                        let bytes = glib::Bytes::from_owned(OwnedTilePixels(pixels.to_vec()));
-                        prepared.push((source.key, source.revision, source.damage, bytes));
-                    }
-                    gpu_mips_succeeded = true;
-                }
-            }
-        }
-        if !gpu_mips_succeeded {
-            // A failed/unsupported GPU dispatch is not fatal: discard any partial results and
-            // rebuild the complete visible set with the CPU reference implementation.
-            prepared.clear();
-        }
-        if !gpu_mips_succeeded || !use_gpu_mips {
-            prepared = par_map(&sources, |source| {
-                let pixels = prepare_tile_pixels(
-                    &source.pixels,
-                    source.tx,
-                    source.ty,
-                    source.tw,
-                    source.th,
-                    source.cw,
-                    source.ch,
-                    factor,
-                    smooth,
-                );
-                let bytes = glib::Bytes::from_owned(OwnedTilePixels(pixels));
-                (source.key, source.revision, source.damage, bytes)
-            });
-        }
+        let prepared = par_map(&sources, |source| {
+            let pixels = prepare_tile_pixels(
+                &source.pixels,
+                source.tx,
+                source.ty,
+                source.tw,
+                source.th,
+                source.cw,
+                source.ch,
+                mip_factor as usize,
+                smooth,
+            );
+            let bytes = glib::Bytes::from_owned(OwnedTilePixels(pixels));
+            (source.key, source.revision, source.damage, bytes)
+        });
         for (key, revision, damage, bytes) in prepared {
             self.prepared.insert(key, PreparedTile { revision, damage, bytes });
         }

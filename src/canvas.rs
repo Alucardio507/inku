@@ -1,10 +1,8 @@
 //! The canvas widget: GPU rendering + all pointer input.
 //!
 //! Rendering
-//!   Each visible tile's texture is drawn by GSK (GPU), and bounded batches of zoomed-out smooth
-//!   tile mips can be prepared by WGPU compute. Smooth textures use GSK filtering by default
-//!   (see `FilterMode`: GSK has no
-//!   bicubic, mipmapped trilinear is the best it offers), but only
+//!   Each visible tile's texture is drawn by GSK (GPU), smoothly filtered by default (see
+//!   `FilterMode`: GSK has no bicubic, mipmapped trilinear is the best it offers), but only
 //!   below 100% zoom; at 100% and above pixels stay hard, never blurred. The view can be rolled; at the cardinal directions the
 //!   tiles are snapped to whole device pixels, in between they are drawn in canvas space and
 //!   rotated by GSK. Only tiles that changed since the last frame are re-uploaded. Nothing is redrawn while
@@ -1168,12 +1166,16 @@ impl State {
                 let State { doc, view, stroke, pressure, .. } = self;
                 if let Some(s) = stroke.as_mut() {
                     let default_p = s.style().default_pressure();
+                    // One pointer event can carry many coalesced samples: collect their dabs and
+                    // evaluate them together (one GPU submit and one synchronisation).
+                    s.begin_batch();
                     for &(sx, sy, p) in samples {
                         let p = p.unwrap_or(default_p);
                         let (cx, cy) = view.to_canvas(sx, sy);
                         s.add(doc, cx, cy, p);
                         *pressure = p;
                     }
+                    s.end_batch(doc);
                 }
             }
             Mode::Xform => self.xform_drag(x, y),
