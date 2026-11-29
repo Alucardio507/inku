@@ -1889,9 +1889,7 @@ pub(crate) struct TileRenderMetadata {
     pub layer_id: u64,
     pub tile_index: usize,
     pub revision: u64,
-    pub damage: IRect,
     pub tile_grid: (i32, i32),
-    pub canvas_size: (i32, i32),
 }
 
 pub struct TileRenderData {
@@ -2161,9 +2159,7 @@ impl LayerStack {
             layer_id: layer.id,
             tile_index,
             revision: tile.pixel_revision,
-            damage: tile.damage,
             tile_grid: (layer.doc.tw, layer.doc.th),
-            canvas_size: (layer.doc.w, layer.doc.h),
         })
     }
 

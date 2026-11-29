@@ -2241,6 +2241,73 @@ impl State {
             if self.transform.is_some() && float_after.is_none() {
                 self.draw_floating(snap);
             }
+            // Nothing floats between the layers: draw tile position by position, every layer of a
+            // position inside ONE clip, with the geometry worked out once. Snapped tile rects never
+            // overlap in these views, so this is the same picture as layer by layer, with a
+            // fraction of the scene nodes (a 4096 px canvas of 5 layers at 1/2 zoom is ~1,300
+            // tile textures: 1 clip per position instead of 5 halves what GTK has to walk and
+            // draw every frame).
+            let grouped = float_after.is_none() && self.transform.is_none();
+            if grouped {
+                let opacities: Vec<f64> = layer_order.iter().map(|&i| self.doc.layer_opacity(i)).collect();
+                let mut layers_here: Vec<(f64, gdk::Texture)> = Vec::with_capacity(layer_order.len());
+                for ty in ty0..=ty1 {
+                    for tx in tx0..=tx1 {
+                        layers_here.clear();
+                        for (slot, &layer_index) in layer_order.iter().enumerate() {
+                            if let Some(tex) = self.tile_cache.tile_texture(&self.doc, layer_index, tx, ty) {
+                                layers_here.push((opacities[slot], tex));
+                            }
+                        }
+                        if layers_here.is_empty() {
+                            continue;
+                        }
+                        let (c0x, c0y) = ((tx * doc::TILE) as f64, (ty * doc::TILE) as f64);
+                        let (c1x, c1y) = (((tx + 1) * doc::TILE).min(cw) as f64, ((ty + 1) * doc::TILE).min(ch) as f64);
+                        let (sx0, sy0, sx1, sy1) = v.screen_rect(c0x, c0y, c1x, c1y);
+                        if sx1 <= sx0 || sy1 <= sy0 {
+                            continue;
+                        }
+                        let ((ua, va), (ub, vb)) = (v.to_screen(c0x, c0y), v.to_screen(c1x, c1y));
+                        let (ux0, ux1, uy0, uy1) = (ua.min(ub), ua.max(ub), va.min(vb), va.max(vb));
+                        if ux1 <= ux0 || uy1 <= uy0 {
+                            continue;
+                        }
+                        let (kx, ky) = ((sx1 - sx0) / (ux1 - ux0), (sy1 - sy0) / (uy1 - uy0));
+                        let (qa, qb) = (v.to_screen(c0x - gut, c0y - gut), v.to_screen(c0x - gut + buf, c0y - gut + buf));
+                        let qx0 = sx0 + (qa.0.min(qb.0) - ux0) * kx;
+                        let qx1 = sx0 + (qa.0.max(qb.0) - ux0) * kx;
+                        let qy0 = sy0 + (qa.1.min(qb.1) - uy0) * ky;
+                        let qy1 = sy0 + (qa.1.max(qb.1) - uy0) * ky;
+                        let (qw, qh) = (qx1 - qx0, qy1 - qy0);
+
+                        snap.push_clip(&graphene::Rect::new(sx0 as f32, sy0 as f32, (sx1 - sx0) as f32, (sy1 - sy0) as f32));
+                        let dest = if turned_or_mirrored {
+                            snap.save();
+                            snap.translate(&graphene::Point::new((qx0 + qw * 0.5) as f32, (qy0 + qh * 0.5) as f32));
+                            snap.rotate(v.angle as f32);
+                            snap.scale(fx, fy);
+                            let (lw, lh) = if swapped { (qh, qw) } else { (qw, qh) };
+                            graphene::Rect::new((-lw * 0.5) as f32, (-lh * 0.5) as f32, lw as f32, lh as f32)
+                        } else {
+                            graphene::Rect::new(qx0 as f32, qy0 as f32, qw as f32, qh as f32)
+                        };
+                        for (opacity, tex) in &layers_here {
+                            if *opacity < 1.0 {
+                                snap.push_opacity(*opacity);
+                            }
+                            snap.append_scaled_texture(tex, filter, &dest);
+                            if *opacity < 1.0 {
+                                snap.pop();
+                            }
+                        }
+                        if turned_or_mirrored {
+                            snap.restore();
+                        }
+                        snap.pop();
+                    }
+                }
+            } else {
             for &layer_index in &layer_order {
                 let layer_opacity = self.doc.layer_opacity(layer_index);
                 if layer_opacity < 1.0 {
@@ -2303,6 +2370,7 @@ impl State {
                 if float_after == Some(layer_index) {
                     self.draw_floating(snap);
                 }
+            }
             }
         } else {
             // Used for arbitrary rotations and, as a last resort, when even reduced visible tile
