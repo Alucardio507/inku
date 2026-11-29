@@ -149,8 +149,8 @@ fn premultiplied_mix(pixel: u32, colour: vec3<f32>, amount: f32, alpha: u32) -> 
         f32((pixel >> 16u) & 255u)
     );
     let straight = vec3<u32>(byte_round(colour.x), byte_round(colour.y), byte_round(colour.z));
-    let target = (straight * vec3<u32>(alpha) + vec3<u32>(127u)) / vec3<u32>(255u);
-    let mixed = clamp(source + (vec3<f32>(target) - source) * amount, vec3<f32>(0.0), vec3<f32>(f32(alpha)));
+    let premultiplied_colour = (straight * vec3<u32>(alpha) + vec3<u32>(127u)) / vec3<u32>(255u);
+    let mixed = clamp(source + (vec3<f32>(premultiplied_colour) - source) * amount, vec3<f32>(0.0), vec3<f32>(f32(alpha)));
     let rgb = vec3<u32>(floor(mixed + vec3<f32>(0.5)));
     return rgb.x | (rgb.y << 8u) | (rgb.z << 16u) | (alpha << 24u);
 }
@@ -316,7 +316,7 @@ struct Params {
     // mask dimension (zero means analytic), paint enabled, direct mode, erase mode
     flags: vec4<u32>,
     // number of dabs, BlendMode::ALL index, reserved, reserved
-    meta: vec4<u32>,
+    batch: vec4<u32>,
 };
 
 struct Dab {
@@ -562,11 +562,11 @@ fn set_lum(c: vec3<f32>, l: f32) -> vec3<f32> {
     return clip_color(c + vec3<f32>(l - lum(c)));
 }
 
-fn set_sat(c: vec3<f32>, target: f32) -> vec3<f32> {
+fn set_sat(c: vec3<f32>, target_saturation: f32) -> vec3<f32> {
     let mx = max(c.r, max(c.g, c.b));
     let mn = min(c.r, min(c.g, c.b));
     if mx > mn {
-        return (c - vec3<f32>(mn)) * (target / (mx - mn));
+        return (c - vec3<f32>(mn)) * (target_saturation / (mx - mn));
     }
     return vec3<f32>(0.0);
 }
@@ -599,7 +599,7 @@ fn composite(base: u32, opacity: f32) -> vec4<f32> {
         return vec4<f32>(pb * k, a * k);
     }
 
-    let mode = p.meta.y;
+    let mode = p.batch.y;
     let ink = p.ink.xyz;
     if mode == 0u {
         if p.flags.z == 1u {
@@ -649,7 +649,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 
     // The alpha accumulator is quantised after each dab just like the CPU path. This preserves
     // the established flow/build-up response while doing every dab in the segment in one pass.
-    for (var dab_index = 0u; dab_index < p.meta.x; dab_index = dab_index + 1u) {
+    for (var dab_index = 0u; dab_index < p.batch.x; dab_index = dab_index + 1u) {
         let dab = dabs[dab_index];
         let c = dab_coverage_at(pixel, dab);
         if c > 0.0 {
@@ -697,7 +697,7 @@ struct Params {
     ink: [f32; 4],
     shape: [f32; 4],
     flags: [u32; 4],
-    meta: [u32; 4],
+    batch: [u32; 4],
 }
 
 #[repr(C, align(16))]
@@ -876,26 +876,35 @@ impl GpuContext {
 
         // The brush engine and image effects intentionally share one WGPU device/queue. A
         // pointwise shader validation failure disables only effect acceleration, not GPU drawing.
-        let pointwise_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let pointwise_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("inku pointwise image effects WGSL"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(POINTWISE_SHADER)),
-        });
-        let pointwise_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("inku pointwise image effects pipeline"),
-            layout: None,
-            module: &pointwise_shader,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        let pointwise_failed = pollster::block_on(pointwise_scope.pop()).is_some();
-        let (pointwise_pipeline, pointwise_layout) = if pointwise_failed {
-            eprintln!("[inku] GPU pointwise effects shader validation failed; effects will use the CPU");
-            (None, None)
-        } else {
-            let effect_layout = pointwise_pipeline.get_bind_group_layout(0);
-            (Some(pointwise_pipeline), Some(effect_layout))
+        // Keep module parsing and pipeline validation separate and preserve the full error so a
+        // future WGSL/backend issue is diagnosable instead of silently degrading to the CPU.
+        let (pointwise_pipeline, pointwise_layout) = {
+            let pointwise_shader_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let pointwise_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("inku pointwise image effects WGSL"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(POINTWISE_SHADER)),
+            });
+            if let Some(error) = pollster::block_on(pointwise_shader_scope.pop()) {
+                eprintln!("[inku] GPU pointwise WGSL module validation failed: {error}");
+                (None, None)
+            } else {
+                let pointwise_pipeline_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+                let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("inku pointwise image effects pipeline"),
+                    layout: None,
+                    module: &pointwise_shader,
+                    entry_point: Some("main"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                });
+                if let Some(error) = pollster::block_on(pointwise_pipeline_scope.pop()) {
+                    eprintln!("[inku] GPU pointwise compute-pipeline validation failed: {error}");
+                    (None, None)
+                } else {
+                    let effect_layout = pipeline.get_bind_group_layout(0);
+                    (Some(pipeline), Some(effect_layout))
+                }
+            }
         };
         let grain_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("inku tileable brush paper grain"),
@@ -1420,7 +1429,7 @@ impl GpuBrushEngine {
                 if style.direct { 1 } else { 0 },
                 if erase { 1 } else { 0 },
             ],
-            meta: [dabs.len() as u32, style.paint_mode.index() as u32, 0, 0],
+            batch: [dabs.len() as u32, style.paint_mode.index() as u32, 0, 0],
         };
         self.context.queue.write_buffer(&self.params_buffer, 0, bytemuck::bytes_of(&params));
         let bind_group = self.context.device.create_bind_group(&wgpu::BindGroupDescriptor {
