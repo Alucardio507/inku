@@ -15,7 +15,8 @@
 //!
 //! The document stays the authoritative, undoable tiled pixel store: spans are written through
 //! `Doc::write_row`, so layers, selections, undo, save/load and partial texture updates behave
-//! exactly as before. The Blend/smudge tool keeps its CPU engine.
+//! exactly as before. The Blend/smudge tool has its own resident engine in `gpu_smudge.rs`, which
+//! shares this module's device (its CPU engine stays as the fallback).
 
 use std::{
     borrow::Cow,
@@ -54,7 +55,7 @@ const MAX_MASK_DIM: u32 = 2048;
 // ---- shaders ------------------------------------------------------------------------------------
 
 /// Shared by the brush kernel and the mask generator.
-const COVERAGE_WGSL: &str = r#"fn soft_edge(value: f32) -> f32 {
+pub(crate) const COVERAGE_WGSL: &str = r#"fn soft_edge(value: f32) -> f32 {
     let t = clamp(value, 0.0, 1.0);
     return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
 }
@@ -630,6 +631,11 @@ pub(crate) fn initialize_async() {
     }
 }
 
+/// The shared compute device, once it has finished initialising.
+pub(crate) fn shared_context() -> Option<Arc<GpuContext>> {
+    context_slot().lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 /// Whether a compute device has finished initialising.
 pub(crate) fn is_ready() -> bool {
     *state().lock().unwrap_or_else(|e| e.into_inner()) == InitState::Ready
@@ -670,10 +676,12 @@ struct MaskCache {
     entries: Vec<MaskEntry>,
 }
 
-struct GpuContext {
-    instance: wgpu::Instance,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+pub(crate) struct GpuContext {
+    pub(crate) instance: wgpu::Instance,
+    pub(crate) device: wgpu::Device,
+    pub(crate) queue: wgpu::Queue,
+    /// The Blend tool's compute pipelines (None if they failed to build: the CPU engine is used).
+    pub(crate) smudge: Option<crate::gpu_smudge::Pipelines>,
     pipeline: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
     mask_pipeline: wgpu::ComputePipeline,
@@ -768,6 +776,8 @@ impl GpuContext {
         }
         let layout = pipeline.get_bind_group_layout(0);
         let mask_layout = mask_pipeline.get_bind_group_layout(0);
+        // Built here, on the init thread, so the first Blend stroke never waits for a shader compile.
+        let smudge = crate::gpu_smudge::Pipelines::new(&device);
         let grain_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("inku tileable brush paper grain"),
             size: wgpu::Extent3d { width: crate::brush_texture::SIZE as u32, height: crate::brush_texture::SIZE as u32, depth_or_array_layers: 1 },
@@ -800,6 +810,7 @@ impl GpuContext {
             instance,
             device,
             queue,
+            smudge,
             pipeline,
             layout,
             mask_pipeline,

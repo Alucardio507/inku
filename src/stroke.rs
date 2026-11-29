@@ -44,14 +44,24 @@
 //!     levels, so each pixel it writes remembers how far the exact value was from the byte
 //!     (`Leftovers`) and starts the next stamp from the exact value. A weak smudge therefore
 //!     builds up smoothly instead of rounding away to nothing, with no random noise at all.
+//!   * With a ready GPU and a brush of at least `MIN_GPU_BRUSH_SIZE` px the whole engine runs on the
+//!     device instead (`gpu_smudge.rs`): the touched tiles and the carried paint stay resident for
+//!     the stroke, every stamp of a pointer event is one compute pass, and only the changed rows
+//!     come back. This file still decides everything that depends on geometry alone (stamp
+//!     positions, pickup shares, slide) and keeps the CPU engine as reference and fallback.
 //!   * Stamps are batched over a bounded region. Large brushes get a larger batch budget, so
 //!     overlapping stamps share one canvas read/convert and one byte write instead of repeatedly
 //!     loading and flushing nearly the same megapixel footprint.
+
+use bytemuck::Zeroable;
 
 use crate::{
     blend::{dither, pack, MixSpace, Paint},
     compute::par_chunks,
     doc::{Doc, TILE},
+    gpu_smudge::{
+        GpuStamp, Job, SmudgeGpu, CARRY_HALF, FLAG_INIT, OP_LAY, OP_MIX, OP_RESAMPLE, OP_SMEAR_UPDATE, OP_SOFTEN,
+    },
     raster::{IRect, RoundBrush},
     tool::{brush_px, dab_coverage, soft_edge, BrushDirection, SmudgeKind, Style, DEFAULT_SPACING},
 };
@@ -894,6 +904,45 @@ impl Dabs {
 
 // ---- the Blend tool ---------------------------------------------------------------------------
 
+/// The GPU engine reads back the union of a group of stamps; groups stay under this many pixels.
+const GPU_GROUP_AREA: i64 = 4_000_000;
+
+thread_local! {
+    /// Tests pick the engine explicitly (`Some(true)` = GPU if a device exists, `Some(false)` = CPU);
+    /// otherwise tests always run the CPU reference and the app uses the GPU when it can.
+    static GPU_BLEND: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Should a Blend stroke with a brush of `size` px run on the GPU? Set `INKU_BLEND_CPU=1` to force
+/// the CPU engine (for comparing, or for debugging a driver).
+fn gpu_blend_wanted(size: i32) -> bool {
+    if let Some(forced) = GPU_BLEND.with(|c| c.get()) {
+        return forced && crate::gpu::is_ready();
+    }
+    if cfg!(test) {
+        return false;
+    }
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let off = *OFF.get_or_init(|| std::env::var_os("INKU_BLEND_CPU").is_some_and(|v| v != "0"));
+    !off && size >= crate::gpu::MIN_GPU_BRUSH_SIZE && crate::gpu::is_ready()
+}
+
+fn kind_code(kind: SmudgeKind) -> u32 {
+    match kind {
+        SmudgeKind::Smear => 0,
+        SmudgeKind::Mix => 1,
+        SmudgeKind::Soften => 2,
+    }
+}
+
+fn space_code(space: MixSpace) -> u32 {
+    match space {
+        MixSpace::Standard => 0,
+        MixSpace::Light => 1,
+        MixSpace::Paint => 2,
+    }
+}
+
 /// Biggest blend brush (px). Its working region is a few floats per pixel (16 MB per megapixel).
 const SMUDGE_MAX: i32 = 1024;
 
@@ -1200,6 +1249,16 @@ struct Smudge {
     blurred: Vec<[f32; 4]>,
     exact: Vec<[f32; 4]>,
     out: Vec<u32>,
+    /// The resident GPU engine (None = this stroke runs on the CPU).
+    gpu: Option<SmudgeGpu>,
+    /// Where the stroke began, until the GPU has picked the paint up there.
+    gpu_init: Option<(f64, f64)>,
+    /// Which half of the GPU's double-buffered carried grid is current (0 or 1).
+    gpu_half: u32,
+    /// Pressure resized the brush: the (cell, cells across) the carried grid still has on the GPU.
+    gpu_resample: Option<(i32, usize)>,
+    /// Scratch for the jobs of one pointer event.
+    jobs: Vec<Job>,
 }
 
 impl Smudge {
@@ -1235,10 +1294,22 @@ impl Smudge {
             blurred: Vec::new(),
             exact: Vec::new(),
             out: Vec::new(),
+            gpu: None,
+            gpu_init: None,
+            gpu_half: 0,
+            gpu_resample: None,
+            jobs: Vec::new(),
         };
         s.reset_carry();
-        s.ensure_cell_mask(st);
-        s.pick_up(doc, x, y);
+        if gpu_blend_wanted(size) {
+            s.gpu = SmudgeGpu::try_new(doc);
+        }
+        if s.gpu.is_some() {
+            s.gpu_init = Some((x, y)); // the GPU picks up with the first stamps it is given
+        } else {
+            s.ensure_cell_mask(st);
+            s.pick_up(doc, x, y);
+        }
         s
     }
 
@@ -1270,7 +1341,13 @@ impl Smudge {
             return;
         }
         let (new_cell, new_g) = (cell_for(size), grid_dim(size, cell_for(size)));
-        if self.kind == SmudgeKind::Smear && !self.needs_pickup {
+        if self.kind == SmudgeKind::Smear && !self.needs_pickup && self.gpu.is_some() {
+            // The carried paint is on the device: remember what grid it has (the oldest one, if
+            // the brush is resized several times before the next stamp) and resample it there.
+            if self.gpu_resample.is_none() {
+                self.gpu_resample = Some((self.cell, self.g));
+            }
+        } else if self.kind == SmudgeKind::Smear && !self.needs_pickup {
             // Resample the carried paint onto the new grid, both centred on the brush.
             let (old_g, old_cell) = (self.g, self.cell as f64);
             let mut carry = vec![[0.0f32; 4]; new_g * new_g];
@@ -1469,6 +1546,10 @@ impl Smudge {
     /// Lay down the stamps `pts` (canvas positions, in order). `strength` is the opacity setting
     /// (0..=1) and `e` the stamp spacing in brush sizes.
     fn run(&mut self, doc: &mut Doc, st: &Style, pts: &[(f64, f64)], strength: f32, e: f64) {
+        if self.gpu.is_some() {
+            self.run_gpu(doc, st, pts, strength, e);
+            return;
+        }
         let mut start = 0;
         if self.needs_pickup {
             let Some(&(x, y)) = pts.first() else { return };
@@ -1503,6 +1584,234 @@ impl Smudge {
             self.batch(doc, st, &pts[i..end], union, strength, e);
             i = end;
         }
+    }
+
+    // ---- the GPU path --------------------------------------------------------------------------------
+
+    /// The canvas region a GPU stamp reads: the footprint plus how far the carried grid's taps (or
+    /// the blur) reach, clipped. Generous on purpose: a tile that is not resident would read as blank.
+    fn gpu_read_region(&self, fp: IRect) -> IRect {
+        let m = match self.kind {
+            SmudgeKind::Soften => self.soften_radius() as i32 + 1,
+            _ => 2 * self.cell + 3,
+        };
+        let (w, h) = self.canvas;
+        IRect { x0: (fp.x0 - m).max(0), y0: (fp.y0 - m).max(0), x1: (fp.x1 + m).min(w), y1: (fp.y1 + m).min(h) }
+    }
+
+    fn base_stamp(&self, st: &Style, x: f64, y: f64, fp: IRect, strength: f32, e: f64) -> GpuStamp {
+        let mut s = GpuStamp::zeroed();
+        s.pos = [x as f32, y as f32, 0.0, 0.0];
+        s.fp = [fp.x0, fp.y0, fp.x1, fp.y1];
+        s.shape = [self.size as f32, st.roundness as f32, st.hardness as f32, strength];
+        s.amounts[0] = e as f32;
+        s.grid = [self.cell as u32, self.g as u32, kind_code(self.kind), space_code(self.space)];
+        s
+    }
+
+    /// The GPU version of `pick_up`: the job that fills the carried paint from the canvas under a
+    /// brush centred on (x, y). Nothing is painted.
+    fn gpu_pick_up(&mut self, st: &Style, x: f64, y: f64, strength: f32, e: f64) -> Option<Job> {
+        self.needs_pickup = false;
+        self.pickup_travel = 0.0;
+        self.last = (x, y);
+        self.gpu_resample = None; // the whole grid is rebuilt
+        if self.kind == SmudgeKind::Soften {
+            return None;
+        }
+        let Some(fp) = self.footprint(x, y) else {
+            self.needs_pickup = true; // not on the canvas yet: try again at the next stamp
+            return None;
+        };
+        let mut stamp = self.base_stamp(st, x, y, fp, strength, e);
+        stamp.misc[1] = FLAG_INIT;
+        let off = self.gpu_half * CARRY_HALF;
+        let ops = if self.kind == SmudgeKind::Smear {
+            stamp.misc[2] = off;
+            stamp.misc[3] = off;
+            OP_SMEAR_UPDATE
+        } else {
+            OP_MIX // the single carried colour lives in cell 0
+        };
+        Some(Job { stamp, ops, read: self.gpu_read_region(fp) })
+    }
+
+    /// The job that resamples the carried grid after pressure resized the brush.
+    fn gpu_resample_job(&mut self) -> Option<Job> {
+        let (old_cell, old_g) = self.gpu_resample.take()?;
+        if self.kind != SmudgeKind::Smear || self.needs_pickup {
+            return None;
+        }
+        let mut stamp = GpuStamp::zeroed();
+        stamp.grid = [self.cell as u32, self.g as u32, 0, 0];
+        stamp.fp = [old_cell, old_g as i32, 0, 0];
+        stamp.misc[2] = self.gpu_half * CARRY_HALF;
+        self.gpu_half ^= 1;
+        stamp.misc[3] = self.gpu_half * CARRY_HALF;
+        Some(Job { stamp, ops: OP_RESAMPLE, read: IRect::EMPTY })
+    }
+
+    /// One stamp as a GPU job: the same bookkeeping as `stamp` (how far the brush has moved, how
+    /// much paint is exchanged), none of the pixel work.
+    fn plan_stamp(&mut self, st: &Style, x: f64, y: f64, strength: f32, e: f64) -> Option<Job> {
+        let Some(fp) = self.footprint(x, y) else {
+            self.last = (x, y);
+            return None;
+        };
+        let (mdx, mdy) = (x - self.last.0, y - self.last.1);
+        self.last = (x, y);
+        let travelled = mdx.hypot(mdy);
+        let dir = if travelled > 1e-9 { (mdx / travelled, mdy / travelled) } else { (0.0, 0.0) };
+        let pickup_travel = if self.kind == SmudgeKind::Soften {
+            self.pickup_travel = 0.0;
+            0.0
+        } else {
+            self.pickup_travel += travelled / self.size.max(1) as f64;
+            let sample_every = pickup_interval(self.size, st.length, e);
+            if self.pickup_travel + 1e-12 >= sample_every {
+                let accumulated = self.pickup_travel;
+                self.pickup_travel = 0.0;
+                accumulated
+            } else {
+                0.0
+            }
+        };
+        let pickup = pickup_share(st.pickup, pickup_travel);
+        let mut stamp = self.base_stamp(st, x, y, fp, strength, e);
+        stamp.pos[2] = mdx as f32;
+        stamp.pos[3] = mdy as f32;
+        stamp.amounts[1] = pickup;
+        let mut ops = OP_LAY;
+        let current = self.gpu_half * CARRY_HALF;
+        stamp.misc[2] = current;
+        stamp.misc[3] = current;
+        match self.kind {
+            SmudgeKind::Smear => {
+                let (sl, cellf) = (slide(st.length) as f64, self.cell as f64);
+                let (sx, sy) = ((mdx * sl / cellf) as f32, (mdy * sl / cellf) as f32);
+                stamp.amounts[2] = sx;
+                stamp.amounts[3] = sy;
+                if sx.abs() > 1e-9 || sy.abs() > 1e-9 || pickup > 0.0 {
+                    ops |= OP_SMEAR_UPDATE;
+                    self.gpu_half ^= 1;
+                    stamp.misc[3] = self.gpu_half * CARRY_HALF; // slide reads the old half, writes the new
+                }
+            }
+            SmudgeKind::Mix => {
+                stamp.misc[2] = 0;
+                stamp.misc[3] = 0;
+                if pickup > 0.0 {
+                    let mix = pickup * (1.0 - st.length.clamp(0.0, 1.0).powf(pickup_travel) as f32);
+                    stamp.extra = [dir.0 as f32, dir.1 as f32, mix, 0.0];
+                    ops |= OP_MIX;
+                }
+            }
+            SmudgeKind::Soften => {
+                let r = self.soften_radius() as i32;
+                let (w, h) = self.canvas;
+                stamp.sb = [(fp.x0 - r).max(0), (fp.y0 - r).max(0), (fp.x1 + r).min(w), (fp.y1 + r).min(h)];
+                stamp.extra[3] = r as f32;
+                ops |= OP_SOFTEN;
+            }
+        }
+        Some(Job { stamp, ops, read: self.gpu_read_region(fp) })
+    }
+
+    /// Plan every stamp of a pointer movement and run them on the device, a few thousand pixels of
+    /// readback at a time. If anything on the device fails the stroke carries on on the CPU
+    /// (picking the paint up again from the canvas).
+    fn run_gpu(&mut self, doc: &mut Doc, st: &Style, pts: &[(f64, f64)], strength: f32, e: f64) {
+        let Some(mut gpu) = self.gpu.take() else { return };
+        let mut jobs = std::mem::take(&mut self.jobs);
+        jobs.clear();
+        let ok = self.plan_and_run(&mut gpu, doc, st, pts, strength, e, &mut jobs);
+        jobs.clear();
+        self.jobs = jobs;
+        if ok {
+            self.gpu = Some(gpu);
+        } else {
+            eprintln!("[inku] GPU blend failed; the rest of this stroke runs on the CPU");
+            self.gpu_init = None;
+            self.gpu_resample = None;
+            self.needs_pickup = true;
+            self.pickup_travel = 0.0;
+            self.reset_carry();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_and_run(
+        &mut self,
+        gpu: &mut SmudgeGpu,
+        doc: &mut Doc,
+        st: &Style,
+        pts: &[(f64, f64)],
+        strength: f32,
+        e: f64,
+        jobs: &mut Vec<Job>,
+    ) -> bool {
+        let mut start = 0;
+        let stroke_start = self.gpu_init.take();
+        let init_at = if self.needs_pickup {
+            // Off the canvas at the last stamp, or the kind changed: pick up at the first stamp.
+            let Some(&p) = pts.first() else { return true };
+            start = 1;
+            Some(p)
+        } else {
+            stroke_start
+        };
+        if let Some((x, y)) = init_at {
+            if let Some(job) = self.gpu_pick_up(st, x, y, strength, e) {
+                jobs.push(job);
+            }
+        } else if let Some(job) = self.gpu_resample_job() {
+            jobs.push(job);
+        }
+        let mut group = IRect::EMPTY;
+        for &(x, y) in &pts[start..] {
+            let Some(job) = self.plan_stamp(st, x, y, strength, e) else { continue };
+            let fp = IRect { x0: job.stamp.fp[0], y0: job.stamp.fp[1], x1: job.stamp.fp[2], y1: job.stamp.fp[3] };
+            let merged = group.union(fp);
+            let area = (merged.x1 - merged.x0) as i64 * (merged.y1 - merged.y0) as i64;
+            if !jobs.is_empty() && group.x0 < group.x1 && area > GPU_GROUP_AREA {
+                if !self.flush_gpu(gpu, doc, jobs, group) {
+                    return false;
+                }
+                jobs.clear();
+                group = IRect::EMPTY;
+            }
+            group = group.union(fp);
+            jobs.push(job);
+        }
+        self.flush_gpu(gpu, doc, jobs, group)
+    }
+
+    /// Run the jobs of one group and write the rows they changed back into the document.
+    fn flush_gpu(&mut self, gpu: &mut SmudgeGpu, doc: &mut Doc, jobs: &[Job], touched: IRect) -> bool {
+        if jobs.is_empty() {
+            return true;
+        }
+        let gather = if touched.x0 < touched.x1 && touched.y0 < touched.y1 { Some(touched) } else { None };
+        if gpu.prepare(&*doc, jobs, gather).is_err() {
+            return false;
+        }
+        let mut visit = |rect: &IRect, px: &[u32], spans: &[u32]| {
+            let bw = (rect.x1 - rect.x0) as usize;
+            for ry in 0..(rect.y1 - rect.y0) as usize {
+                // Spans are `[~min_x, max_x + 1]` in canvas x; 0 = nothing changed on that row.
+                let (lo, hi) = (spans[ry * 2], spans[ry * 2 + 1]);
+                if lo == 0 || hi == 0 {
+                    continue;
+                }
+                let (xa, xb) = ((u32::MAX - lo) as i32, hi as i32);
+                if xb <= xa || xa < rect.x0 || xb > rect.x1 {
+                    continue;
+                }
+                let from = ry * bw + (xa - rect.x0) as usize;
+                doc.write_row(rect.y0 + ry as i32, xa, &px[from..from + (xb - xa) as usize]);
+            }
+        };
+        gpu.execute(jobs, gather, &mut visit).is_ok()
     }
 
     /// One batch: read the region once, stamp every position on the float copy, write back once.
@@ -2349,6 +2658,70 @@ mod tests {
         for (x, (a, b)) in coarse.iter().zip(&fine).enumerate() {
             for k in 0..4 {
                 assert!((a[k] as i32 - b[k] as i32).abs() <= 4, "x = {}: {a:?} vs {b:?}", x + 40);
+            }
+        }
+    }
+
+    /// With a compute device, the GPU engine paints what the CPU reference paints, up to rounding.
+    /// (Skipped where there is no device.) The CPU engine rounds once per batch of stamps and the
+    /// GPU engine after every stamp, and the GPU uses exact transcendental functions where the CPU
+    /// uses tables, so the two agree to a few levels, not bit for bit.
+    #[test]
+    fn gpu_blend_matches_the_cpu_reference() {
+        crate::gpu::initialize_async();
+        for _ in 0..100 {
+            if crate::gpu::is_ready() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        if !crate::gpu::is_ready() {
+            eprintln!("no compute device: skipping the GPU blend comparison");
+            return;
+        }
+        let picture = || {
+            let mut d = Doc::new(400, 120);
+            d.fill_rect(IRect { x0: 0, y0: 0, x1: 200, y1: 120 }, crate::tool::pixel(240, 30, 20, 255));
+            d.fill_rect(IRect { x0: 200, y0: 0, x1: 400, y1: 120 }, crate::tool::pixel(20, 40, 240, 255));
+            d.fill_rect(IRect { x0: 120, y0: 30, x1: 150, y1: 80 }, crate::tool::pixel(30, 200, 60, 255));
+            d.fill_rect(IRect { x0: 250, y0: 40, x1: 270, y1: 90 }, crate::tool::pixel(240, 220, 30, 255));
+            d
+        };
+        let paint = |gpu: bool, kind: SmudgeKind, space: MixSpace| {
+            GPU_BLEND.with(|c| c.set(Some(gpu)));
+            let mut d = picture();
+            let mut style = blend_style(BrushOpts { smudge: kind, mix_space: space, length: 0.6, ..BrushOpts::default() });
+            style.default_width = 48.0;
+            let mut s = Stroke::new(style);
+            d.begin_stroke();
+            s.add(&mut d, 60.0, 60.0, 1.0);
+            for i in 1..=90 {
+                let t = i as f64 / 90.0;
+                s.begin_batch();
+                s.add(&mut d, 60.0 + 280.0 * t, 60.0 + 12.0 * (t * 6.0).sin(), 1.0);
+                s.end_batch(&mut d);
+            }
+            d.end_stroke();
+            GPU_BLEND.with(|c| c.set(None));
+            d
+        };
+        for kind in [SmudgeKind::Smear, SmudgeKind::Mix, SmudgeKind::Soften] {
+            for space in MixSpace::ALL {
+                let (cpu, gpu) = (paint(false, kind, space), paint(true, kind, space));
+                let (mut worst, mut total, mut n) = (0i32, 0i64, 0i64);
+                for y in 0..120 {
+                    for x in 0..400 {
+                        let (a, b) = (cpu.pixel_at(x, y).to_ne_bytes(), gpu.pixel_at(x, y).to_ne_bytes());
+                        for k in 0..4 {
+                            let diff = (a[k] as i32 - b[k] as i32).abs();
+                            worst = worst.max(diff);
+                            total += diff as i64;
+                            n += 1;
+                        }
+                    }
+                }
+                let mean = total as f64 / n as f64;
+                assert!(worst <= 12 && mean < 1.0, "{kind:?} in {space:?}: worst {worst}, mean {mean:.3}");
             }
         }
     }
