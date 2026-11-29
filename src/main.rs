@@ -54,6 +54,7 @@
 //!                   a short right-click opens the wheel. Moving off the canvas cancels the hold.
 
 mod blend;
+mod brush_texture;
 mod brushmenu;
 mod calc;
 mod canvas;

@@ -224,6 +224,9 @@ pub struct BrushMenu {
     roundness_val: gtk::Label,
     hardness: gtk::Scale,
     hardness_val: gtk::Label,
+    texture_row: gtk::Box,
+    texture: gtk::Scale,
+    texture_val: gtk::Label,
     /// The three-way direction switch (one button per `DIRECTIONS`) and the row that holds it.
     direction: Vec<gtk::ToggleButton>,
     direction_row: gtk::Box,
@@ -423,6 +426,8 @@ impl BrushMenu {
 
         let (round_row, roundness, roundness_val) = slider_row("Roundness", "Square", "Round");
         let (hard_row, hardness, hardness_val) = slider_row("Hardness", "Soft", "Hard");
+        let (texture_row, texture, texture_val) = slider_row("Texture", "Clean", "Grainy");
+        texture_row.set_tooltip_text(Some("Adds document-anchored paper and fibre grain to the brush. The pattern stays fixed while you paint and uses the GPU when available."));
         let (flow_row, flow, flow_val) = slider_row("Flow", "Light", "Full");
         flow_row.set_tooltip_text(Some("Full: every stroke is even. Lower: each stamp is lighter and they build up where they overlap, like an airbrush."));
         let (spacing_row, spacing, spacing_val) = slider_row("Spacing", "Tight", "Wide");
@@ -454,6 +459,7 @@ impl BrushMenu {
             preview.upcast_ref(),
             round_row.upcast_ref(),
             hard_row.upcast_ref(),
+            texture_row.upcast_ref(),
             mode_row.upcast_ref(),
             kind_row.upcast_ref(),
             length_row.upcast_ref(),
@@ -494,6 +500,9 @@ impl BrushMenu {
             roundness_val,
             hardness,
             hardness_val,
+            texture_row,
+            texture,
+            texture_val,
             direction,
             direction_row,
             size_on,
@@ -548,6 +557,14 @@ impl BrushMenu {
             move |s| {
                 if let Some(me) = weak.upgrade() {
                     me.edit(|o| o.hardness = s.value() / 100.0);
+                }
+            }
+        });
+        self.texture.connect_value_changed({
+            let weak = weak.clone();
+            move |s| {
+                if let Some(me) = weak.upgrade() {
+                    me.edit(|o| o.texture = (s.value() / 100.0).clamp(0.0, 1.0));
                 }
             }
         });
@@ -709,6 +726,8 @@ impl BrushMenu {
         self.roundness_val.set_text(&format!("{}%", (o.roundness * 100.0).round() as i64));
         set_scale(&self.hardness, (o.hardness * 100.0).round());
         self.hardness_val.set_text(&format!("{}%", (o.hardness * 100.0).round() as i64));
+        set_scale(&self.texture, (o.texture * 100.0).round());
+        self.texture_val.set_text(&format!("{}%", (o.texture * 100.0).round() as i64));
         for (button, (direction, _, _)) in self.direction.iter().zip(DIRECTIONS) {
             if o.direction == direction && !button.is_active() {
                 button.set_active(true);
@@ -718,6 +737,7 @@ impl BrushMenu {
         let tool = self.tool.get();
         let blending = tool == Tool::Blend;
         self.mode_row.set_visible(tool == Tool::Pen);
+        self.texture_row.set_visible(!blending);
         self.flow_row.set_visible(!blending);
         self.kind_row.set_visible(blending);
         self.length_row.set_visible(blending && o.smudge != SmudgeKind::Soften);
@@ -774,7 +794,8 @@ impl BrushMenu {
             let half = size as f64 * 0.5;
             for y in 0..size {
                 for x in 0..size {
-                    let c = dab_coverage((x as f64 + 0.5 - half) / half, (y as f64 + 0.5 - half) / half, o.roundness, o.hardness);
+                    let shape = dab_coverage((x as f64 + 0.5 - half) / half, (y as f64 + 0.5 - half) / half, o.roundness, o.hardness);
+                    let c = shape * crate::brush_texture::factor(x, y, o.texture) as f64;
                     let a = (c * 255.0).round() as u32;
                     let ch = |v: u32| v * a / 255; // premultiplied
                     let px = a << 24 | ch(236) << 16 | ch(236) << 8 | ch(239);

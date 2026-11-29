@@ -1,14 +1,14 @@
 //! GPU brush rasterisation and compositing.
 //!
 //! A pointer-movement segment is uploaded as a compact array of dabs. One WGPU compute dispatch
-//! evaluates all those dabs per pixel, applies the stroke-flow accumulator, and composites the
-//! result for Normal/Eraser brushes. This deliberately batches dabs: mapping a GPU buffer back for
-//! every dab would serialize the CPU and GPU and can be slower than the old CPU kernel.
+//! evaluates all those dabs per pixel, applies the stroke-flow accumulator, samples a persistent
+//! R8 paper-grain texture, and composites all brush blend modes. This deliberately batches dabs:
+//! mapping a GPU buffer back for every dab would serialize the CPU and GPU and can be slower than
+//! the old CPU kernel.
 //!
-//! The document remains the authoritative, undoable tiled pixel store in this first GPU step.
-//! Only the touched rectangle is read back, once per input segment, so the existing layer, undo,
-//! save/load, and partial-texture-update paths remain compatible. Unsupported artistic blend
-//! modes and smudging continue to use their existing CPU implementations.
+//! The document remains the authoritative, undoable tiled pixel store. Only the touched rectangle
+//! is read back once per input segment, preserving the existing layer, undo, save/load, and
+//! partial-texture-update paths. The specialised Blend/smudge tool retains its CPU engine.
 
 use std::{
     borrow::Cow,
@@ -17,16 +17,15 @@ use std::{
 };
 
 use bytemuck::{Pod, Zeroable};
-use wgpu::util::DeviceExt;
 
-use crate::{blend::BlendMode, raster::IRect, tool::Style};
+use crate::{raster::IRect, tool::Style};
 
 /// Minimum brush diameter for switching the large-dab path to the GPU.
-pub(crate) const MIN_GPU_BRUSH_SIZE: i32 = 64;
+pub(crate) const MIN_GPU_BRUSH_SIZE: i32 = 32;
 /// Bound scratch/readback allocations for unusually large stamps.
 pub(crate) const MAX_GPU_PIXELS: usize = 4_000_000;
 /// Bound the per-invocation dab loop. Ordinary pointer events contain far fewer dabs.
-pub(crate) const MAX_GPU_DABS: usize = 32;
+pub(crate) const MAX_GPU_DABS: usize = 64;
 
 const FLOW_LUT_SIZE: usize = 1024;
 const WORKGROUP: u32 = 8;
@@ -37,11 +36,11 @@ struct Params {
     rect: vec4<u32>,
     // straight ink RGB in byte units, brush opacity (0..1)
     ink: vec4<f32>,
-    // roundness, hardness, flow, unused
+    // roundness, hardness, flow, document-anchored grain strength
     shape: vec4<f32>,
     // mask dimension (zero means analytic), paint enabled, direct mode, erase mode
     flags: vec4<u32>,
-    // number of dabs, unused
+    // number of dabs, BlendMode::ALL index, reserved, reserved
     meta: vec4<u32>,
 };
 
@@ -59,6 +58,7 @@ struct Dab {
 @group(0) @binding(4) var mask_texture: texture_2d<f32>;
 @group(0) @binding(5) var<storage, read> flow_lut: array<f32>;
 @group(0) @binding(6) var<storage, read> dabs: array<Dab>;
+@group(0) @binding(7) var grain_texture: texture_2d<f32>;
 
 fn soft_edge(value: f32) -> f32 {
     let t = clamp(value, 0.0, 1.0);
@@ -208,39 +208,160 @@ fn pack_pixel(value: vec4<f32>, x: i32, y: i32) -> u32 {
     return r | (g << 8u) | (b << 16u) | (a << 24u);
 }
 
+fn hard_light(cb: f32, cs: f32) -> f32 {
+    if cs <= 0.5 {
+        return cb * (2.0 * cs);
+    }
+    let t = 2.0 * cs - 1.0;
+    return cb + t - cb * t;
+}
+
+fn soft_light(cb: f32, cs: f32) -> f32 {
+    if cs <= 0.5 {
+        return cb - (1.0 - 2.0 * cs) * cb * (1.0 - cb);
+    }
+    var d = sqrt(max(cb, 0.0));
+    if cb <= 0.25 {
+        d = ((16.0 * cb - 12.0) * cb + 4.0) * cb;
+    }
+    return cb + (2.0 * cs - 1.0) * (d - cb);
+}
+
+// Numeric mode cases must stay in the same order as BlendMode::ALL in blend.rs.
+fn blend_channel(mode: u32, cb: f32, cs: f32) -> f32 {
+    switch mode {
+        case 1u: { return cb * cs; }
+        case 2u: { return cb + cs - cb * cs; }
+        case 3u: { return hard_light(cs, cb); }
+        case 4u: { return soft_light(cb, cs); }
+        case 5u: { return hard_light(cb, cs); }
+        case 6u: { return min(cb, cs); }
+        case 7u: { return max(cb, cs); }
+        case 8u: {
+            if cb <= 0.0 { return 0.0; }
+            if cs >= 1.0 { return 1.0; }
+            return min(cb / (1.0 - cs), 1.0);
+        }
+        case 9u: {
+            if cb >= 1.0 { return 1.0; }
+            if cs <= 0.0 { return 0.0; }
+            return 1.0 - min((1.0 - cb) / cs, 1.0);
+        }
+        case 10u: { return max(cb + cs - 1.0, 0.0); }
+        case 11u: { return min(cb + cs, 1.0); }
+        case 12u: { return abs(cb - cs); }
+        case 13u: { return cb + cs - 2.0 * cb * cs; }
+        default: { return cs; }
+    }
+}
+
+fn lum(c: vec3<f32>) -> f32 {
+    return 0.3 * c.r + 0.59 * c.g + 0.11 * c.b;
+}
+
+fn sat(c: vec3<f32>) -> f32 {
+    return max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
+}
+
+fn clip_color(c_in: vec3<f32>) -> vec3<f32> {
+    let l = lum(c_in);
+    let n = min(c_in.r, min(c_in.g, c_in.b));
+    let x = max(c_in.r, max(c_in.g, c_in.b));
+    var c = c_in;
+    if n < 0.0 {
+        let d = l - n;
+        if abs(d) > 1.0e-12 {
+            c = vec3<f32>(l) + (c - vec3<f32>(l)) * (l / d);
+        }
+    }
+    if x > 1.0 {
+        let d = x - l;
+        if abs(d) > 1.0e-12 {
+            c = vec3<f32>(l) + (c - vec3<f32>(l)) * ((1.0 - l) / d);
+        }
+    }
+    return c;
+}
+
+fn set_lum(c: vec3<f32>, l: f32) -> vec3<f32> {
+    return clip_color(c + vec3<f32>(l - lum(c)));
+}
+
+fn set_sat(c: vec3<f32>, target: f32) -> vec3<f32> {
+    let mx = max(c.r, max(c.g, c.b));
+    let mn = min(c.r, min(c.g, c.b));
+    if mx > mn {
+        return (c - vec3<f32>(mn)) * (target / (mx - mn));
+    }
+    return vec3<f32>(0.0);
+}
+
+fn blend_rgb(mode: u32, cb: vec3<f32>, cs: vec3<f32>) -> vec3<f32> {
+    switch mode {
+        case 14u: { return set_lum(set_sat(cs, sat(cb)), lum(cb)); }
+        case 15u: { return set_lum(set_sat(cb, sat(cs)), lum(cb)); }
+        case 16u: { return set_lum(cs, lum(cb)); }
+        case 17u: { return set_lum(cb, lum(cs)); }
+        default: { return cs; }
+    }
+}
+
 fn composite(base: u32, opacity: f32) -> vec4<f32> {
     let r = f32(base & 255u);
     let g = f32((base >> 8u) & 255u);
     let b = f32((base >> 16u) & 255u);
     let a = f32((base >> 24u) & 255u);
+    let pb = vec3<f32>(r, g, b);
     let k = 1.0 - opacity;
 
     if p.flags.w == 1u {
         if p.flags.z == 1u {
             let cap = 255.0 * k;
-            if a <= cap {
-                return vec4<f32>(r, g, b, a);
-            }
-            if a <= 0.0 {
-                return vec4<f32>(0.0);
-            }
-            let ratio = cap / a;
-            return vec4<f32>(r * ratio, g * ratio, b * ratio, cap);
+            if a <= cap { return vec4<f32>(pb, a); }
+            if a <= 0.0 { return vec4<f32>(0.0); }
+            return vec4<f32>(pb * (cap / a), cap);
         }
-        return vec4<f32>(r * k, g * k, b * k, a * k);
+        return vec4<f32>(pb * k, a * k);
     }
 
-    if p.flags.z == 1u {
-        return vec4<f32>(p.ink.xyz * opacity, 255.0 * opacity);
+    let mode = p.meta.y;
+    let ink = p.ink.xyz;
+    if mode == 0u {
+        if p.flags.z == 1u {
+            return vec4<f32>(ink * opacity, 255.0 * opacity);
+        }
+        return vec4<f32>(pb * k + ink * opacity, a * k + 255.0 * opacity);
     }
-    return vec4<f32>(
-        r * k + p.ink.x * opacity,
-        g * k + p.ink.y * opacity,
-        b * k + p.ink.z * opacity,
-        a * k + 255.0 * opacity,
-    );
+    if mode == 18u {
+        let w = opacity * (1.0 - a / 255.0);
+        return vec4<f32>(pb + ink * w, a + 255.0 * w);
+    }
+    if mode == 19u {
+        let w = opacity * a / 255.0;
+        return vec4<f32>(pb * k + ink * w, a);
+    }
+
+    let ab = a / 255.0;
+    let cs = ink / 255.0;
+    var cb = cs;
+    if a > 0.0 {
+        cb = pb / a;
+    }
+    var blended: vec3<f32>;
+    if mode == 14u || mode == 15u || mode == 16u || mode == 17u {
+        blended = blend_rgb(mode, cb, cs);
+    } else {
+        blended = vec3<f32>(
+            blend_channel(mode, cb.r, cs.r),
+            blend_channel(mode, cb.g, cs.g),
+            blend_channel(mode, cb.b, cs.b)
+        );
+    }
+    let under = (1.0 - ab) * opacity;
+    let both = opacity * ab * 255.0;
+    let out_rgb = ink * under + pb * k + blended * both;
+    return vec4<f32>(out_rgb, a * k + 255.0 * opacity);
 }
-
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= p.rect.x || id.y >= p.rect.y {
@@ -257,8 +378,16 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         let dab = dabs[dab_index];
         let c = dab_coverage_at(pixel, dab);
         if c > 0.0 {
+            let gx = i32(p.rect.z + id.x);
+            let gy = i32(p.rect.w + id.y);
+            var texture_factor = 1.0;
+            if p.shape.w > 0.0 {
+                let grain_xy = vec2<i32>(gx % 256, gy % 256);
+                let grain = textureLoad(grain_texture, grain_xy, 0).r;
+                texture_factor = mix(1.0, 0.25 + 0.75 * grain, clamp(p.shape.w, 0.0, 1.0));
+            }
             let old = f32(current) / 65535.0;
-            let af = min(c * dab.extra.x, 1.0) * flow;
+            let af = min(c * texture_factor * dab.extra.x, 1.0) * flow;
             let maximum = max(old, af);
             var raised = maximum;
             if flow < 1.0 {
@@ -280,9 +409,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             painted_pixels[index] = base;
         } else {
             let colour = composite(base, opacity);
-            let gx = i32(p.rect.z + id.x);
-            let gy = i32(p.rect.w + id.y);
-            painted_pixels[index] = pack_pixel(colour, gx, gy);
+            painted_pixels[index] = pack_pixel(colour, i32(p.rect.z + id.x), i32(p.rect.w + id.y));
         }
     }
 }
@@ -376,6 +503,9 @@ struct GpuContext {
     queue: wgpu::Queue,
     pipeline: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
+    /// Immutable paper-grain texture shared by every stroke on this device.
+    grain_view: wgpu::TextureView,
+    _grain_texture: wgpu::Texture,
 }
 
 impl GpuContext {
@@ -435,8 +565,34 @@ impl GpuContext {
             return None;
         }
         let layout = pipeline.get_bind_group_layout(0);
+        let grain_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("inku tileable brush paper grain"),
+            size: wgpu::Extent3d { width: crate::brush_texture::SIZE as u32, height: crate::brush_texture::SIZE as u32, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &grain_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            crate::brush_texture::grain(),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(crate::brush_texture::SIZE as u32),
+                rows_per_image: Some(crate::brush_texture::SIZE as u32),
+            },
+            wgpu::Extent3d { width: crate::brush_texture::SIZE as u32, height: crate::brush_texture::SIZE as u32, depth_or_array_layers: 1 },
+        );
+        let grain_view = grain_texture.create_view(&wgpu::TextureViewDescriptor::default());
         eprintln!("[inku] GPU brush compute ready: {} ({:?}, {:?})", info.name, info.device_type, info.backend);
-        Some(Self { instance, device, queue, pipeline, layout })
+        Some(Self { instance, device, queue, pipeline, layout, grain_view, _grain_texture: grain_texture })
     }
 }
 
@@ -455,6 +611,8 @@ pub(crate) struct GpuBrushEngine {
     readback_buffer: Option<wgpu::Buffer>,
     capacity_bytes: u64,
     flow_buffer: wgpu::Buffer,
+    /// Per-stroke uniform storage reused for every pointer segment.
+    params_buffer: wgpu::Buffer,
     mask_texture: wgpu::Texture,
     mask_view: wgpu::TextureView,
     mask_key: Option<MaskKey>,
@@ -466,6 +624,12 @@ impl GpuBrushEngine {
             label: Some("inku flow response lookup"),
             size: (FLOW_LUT_SIZE * std::mem::size_of::<f32>()) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let params_buffer = context.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("inku reusable brush parameters"),
+            size: std::mem::size_of::<Params>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let mask_texture = context.device.create_texture(&wgpu::TextureDescriptor {
@@ -499,6 +663,7 @@ impl GpuBrushEngine {
             readback_buffer: None,
             capacity_bytes: 0,
             flow_buffer,
+            params_buffer,
             mask_texture,
             mask_view,
             mask_key: None,
@@ -531,7 +696,7 @@ impl GpuBrushEngine {
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             }));
-            // One staging allocation holds both alpha and the optional composited pixels.
+            // One staging allocation holds alpha and the composited pixels.
             self.readback_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("inku GPU brush readback"), size: capacity * 2,
                 usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
@@ -590,20 +755,19 @@ impl GpuBrushEngine {
     }
 
     /// Apply a whole pointer-movement segment. `alpha` is widened u16 stroke accumulation state;
-    /// on success it contains the resulting u16 values widened back to u32. A painted region is
-    /// written into reusable `painted` scratch only for Normal and Eraser, whose compositing
-    /// kernels are implemented in WGSL. The return value says whether that scratch is valid.
+    /// on success it contains the resulting u16 values widened back to u32. The destination pixels
+    /// are read and all 20 brush blend modes are composited in WGSL into reusable `painted` scratch.
     pub(crate) fn apply_dabs(
         &mut self,
         alpha: &mut [u32],
-        base: Option<&[u32]>,
+        base: &[u32],
         bounds: IRect,
         dabs: &[GpuDab],
         style: &Style,
         flow_lut: &[f32],
         mask: Option<(i32, &[u8])>,
         painted: &mut Vec<u32>,
-    ) -> Result<bool, ()> {
+    ) -> Result<(), ()> {
         let width = (bounds.x1 - bounds.x0).max(0) as usize;
         let height = (bounds.y1 - bounds.y0).max(0) as usize;
         let len = width.checked_mul(height).ok_or(())?;
@@ -623,14 +787,11 @@ impl GpuBrushEngine {
             }
         }
 
+        if base.len() != len {
+            return Err(());
+        }
         let paint_pixel = style.pixel.to_ne_bytes();
         let erase = paint_pixel[3] == 0;
-        let gpu_paint = erase || style.paint_mode == BlendMode::Normal;
-        let base = if gpu_paint {
-            base.filter(|pixels| pixels.len() == len).ok_or(())?
-        } else {
-            &[]
-        };
         let bytes = (len * std::mem::size_of::<u32>()) as u64;
         let dab_bytes = (dabs.len() * std::mem::size_of::<GpuDab>()) as u64;
         self.ensure_buffers(bytes, dab_bytes);
@@ -640,9 +801,7 @@ impl GpuBrushEngine {
         let dabs_buffer = self.dabs_buffer.as_ref().ok_or(())?;
         let readback_buffer = self.readback_buffer.as_ref().ok_or(())?;
         self.context.queue.write_buffer(alpha_buffer, 0, bytemuck::cast_slice(alpha));
-        if gpu_paint {
-            self.context.queue.write_buffer(base_buffer, 0, bytemuck::cast_slice(base));
-        }
+        self.context.queue.write_buffer(base_buffer, 0, bytemuck::cast_slice(base));
         self.context.queue.write_buffer(dabs_buffer, 0, bytemuck::cast_slice(dabs));
         if flow_lut.len() == FLOW_LUT_SIZE {
             self.context.queue.write_buffer(&self.flow_buffer, 0, bytemuck::cast_slice(flow_lut));
@@ -655,20 +814,16 @@ impl GpuBrushEngine {
         let params = Params {
             rect: [width as u32, height as u32, bounds.x0 as u32, bounds.y0 as u32],
             ink: [paint_pixel[0] as f32, paint_pixel[1] as f32, paint_pixel[2] as f32, opacity],
-            shape: [style.roundness as f32, style.hardness as f32, style.flow.clamp(0.01, 1.0) as f32, 0.0],
+            shape: [style.roundness as f32, style.hardness as f32, style.flow.clamp(0.01, 1.0) as f32, style.texture.clamp(0.0, 1.0) as f32],
             flags: [
                 mask.map_or(0, |(dim, _)| dim as u32),
-                if gpu_paint { 1 } else { 0 },
+                1,
                 if style.direct { 1 } else { 0 },
                 if erase { 1 } else { 0 },
             ],
-            meta: [dabs.len() as u32, 0, 0, 0],
+            meta: [dabs.len() as u32, style.paint_mode.index() as u32, 0, 0],
         };
-        let uniform = self.context.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("inku brush segment parameters"),
-            contents: bytemuck::bytes_of(&params),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
+        self.context.queue.write_buffer(&self.params_buffer, 0, bytemuck::bytes_of(&params));
         let bind_group = self.context.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("inku brush segment bindings"),
             layout: &self.context.layout,
@@ -676,10 +831,11 @@ impl GpuBrushEngine {
                 wgpu::BindGroupEntry { binding: 0, resource: alpha_buffer.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: base_buffer.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 2, resource: painted_buffer.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: uniform.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: self.params_buffer.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&self.mask_view) },
                 wgpu::BindGroupEntry { binding: 5, resource: self.flow_buffer.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 6, resource: dabs_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&self.context.grain_view) },
             ],
         });
 
@@ -696,16 +852,13 @@ impl GpuBrushEngine {
             pass.dispatch_workgroups((width as u32).div_ceil(WORKGROUP), (height as u32).div_ceil(WORKGROUP), 1);
         }
         encoder.copy_buffer_to_buffer(alpha_buffer, 0, readback_buffer, 0, bytes);
-        let mapped_bytes = if gpu_paint {
-            encoder.copy_buffer_to_buffer(painted_buffer, 0, readback_buffer, bytes, bytes);
-            bytes.checked_mul(2).ok_or(())?
-        } else {
-            bytes
-        };
+        encoder.copy_buffer_to_buffer(painted_buffer, 0, readback_buffer, bytes, bytes);
+        let mapped_bytes = bytes.checked_mul(2).ok_or(())?;
         self.context.queue.submit([encoder.finish()]);
 
-        // Read back once per input segment, never once per dab. This is the compatibility bridge
-        // until document layers themselves become GPU-resident.
+        // Read back once per input segment, never once per dab. Brush coverage, stroke flow,
+        // paper grain, all 20 blend modes, and final premultiplied packing are GPU-computed; the
+        // readback is only the compatibility bridge to the CPU-authoritative document tiles.
         let slice = readback_buffer.slice(..mapped_bytes);
         let (tx, rx) = mpsc::sync_channel(1);
         slice.map_async(wgpu::MapMode::Read, move |result| { let _ = tx.send(result); });
@@ -715,11 +868,9 @@ impl GpuBrushEngine {
         let words: &[u32] = bytemuck::cast_slice(&view);
         alpha.copy_from_slice(&words[..len]);
         painted.clear();
-        if gpu_paint {
-            painted.extend_from_slice(&words[len..len * 2]);
-        }
+        painted.extend_from_slice(&words[len..len * 2]);
         drop(view);
         readback_buffer.unmap();
-        Ok(gpu_paint)
+        Ok(())
     }
 }

@@ -146,6 +146,8 @@ pub struct BrushOpts {
     pub roundness: f64,
     /// 1 = hard edge (the original); lower = the edge fades out over more of the brush.
     pub hardness: f64,
+    /// 0 = clean ink; higher values reveal a tileable paper/fibre grain in the dab coverage.
+    pub texture: f64,
     /// Does pressure change the size? (The original: yes.)
     pub size_pressure: bool,
     /// Smallest and largest size, as fractions of the tool's biggest size. `None`: the tool's own.
@@ -185,6 +187,7 @@ impl Default for BrushOpts {
         BrushOpts {
             roundness: 0.0,
             hardness: 1.0,
+            texture: 0.0,
             size_pressure: true,
             size_range: None,
             opacity_pressure: false,
@@ -300,6 +303,8 @@ pub struct Style {
     pub roundness: f64,
     /// 1 = hard edge, lower = soft.
     pub hardness: f64,
+    /// Strength of the document-anchored paper grain (0..=1).
+    pub texture: f64,
     /// Does pressure change the size? If not, the size is `default_width`.
     pub size_pressure: bool,
     /// Pressure changes the opacity: the fraction of `alpha` at no pressure and at full pressure.
@@ -338,6 +343,7 @@ impl Tool {
                 alpha: 255,
                 roundness: 0.0,
                 hardness: 1.0,
+                texture: 0.0,
                 size_pressure: true,
                 opacity_pressure: None,
                 blend: false,
@@ -360,6 +366,7 @@ impl Tool {
                 alpha: 255,
                 roundness: 0.0,
                 hardness: 1.0,
+                texture: 0.0,
                 size_pressure: true,
                 opacity_pressure: None,
                 blend: false,
@@ -382,6 +389,7 @@ impl Tool {
                 alpha: 255,
                 roundness: 1.0,
                 hardness: 1.0,
+                texture: 0.0,
                 size_pressure: true,
                 opacity_pressure: None,
                 blend: true,
@@ -426,6 +434,7 @@ impl Style {
         let mut s = Style {
             roundness: o.roundness.clamp(0.0, 1.0),
             hardness: o.hardness.clamp(0.0, 1.0),
+            texture: o.texture.clamp(0.0, 1.0),
             size_pressure: o.size_pressure,
             opacity_pressure: o.opacity_pressure.then_some((o.opacity_range.0.clamp(0.0, 1.0), o.opacity_range.1.clamp(0.0, 1.0))),
             direct: o.direct,
@@ -450,7 +459,7 @@ impl Style {
     /// Is this the original brush (a hard square at a fixed opacity)? The CPU fallback can draw
     /// it with the fast exact square engine; when available, large instances use GPU dabs first.
     pub fn is_plain_square(&self) -> bool {
-        !self.blend && self.roundness <= 0.0 && self.hardness >= 1.0 && self.opacity_pressure.is_none() && !self.turns() && self.swept()
+        !self.blend && self.roundness <= 0.0 && self.hardness >= 1.0 && self.texture <= 0.0 && self.opacity_pressure.is_none() && !self.turns() && self.swept()
     }
 
     /// Can the brush be drawn as one continuous swept shape? Only if it simply covers (normal
@@ -476,7 +485,7 @@ impl Style {
     /// can use the swept polygon engine (`raster::RoundBrush`); large ones may use GPU dabs first.
     /// Soft edges and pressure-driven opacity need the dab engine instead.
     pub fn is_hard_round(&self) -> bool {
-        !self.blend && self.roundness > 0.0 && self.hardness >= 1.0 && self.opacity_pressure.is_none() && !self.turns() && self.swept()
+        !self.blend && self.roundness > 0.0 && self.hardness >= 1.0 && self.texture <= 0.0 && self.opacity_pressure.is_none() && !self.turns() && self.swept()
     }
 
     /// The fraction of the opacity setting a touch of this pressure applies.
@@ -699,6 +708,16 @@ mod tests {
         assert_eq!(configured.alpha, 153);
         assert_eq!(configured.roundness, 1.0);
         assert!(!configured.is_plain_square() && !configured.is_hard_round());
+    }
+
+    #[test]
+    fn textured_brushes_use_the_dab_engine_and_keep_texture_strength() {
+        let options = BrushOpts { texture: 0.65, ..BrushOpts::default() };
+        let square = Tool::Pen.style().with_brush(&options);
+        let round = Tool::Pen.style().with_brush(&BrushOpts { roundness: 1.0, ..options });
+        assert!((square.texture - 0.65).abs() < 1e-12);
+        assert!(!square.is_plain_square());
+        assert!(!round.is_hard_round());
     }
 
     #[test]

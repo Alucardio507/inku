@@ -517,9 +517,9 @@ impl Dabs {
         }
     }
 
-    /// Process one complete pointer-movement segment. Large/simple strokes are evaluated by one
-    /// GPU dispatch and one readback; unsupported modes or unavailable devices keep using the
-    /// reference CPU dab implementation below.
+    /// Process one complete pointer-movement segment. Eligible dab strokes are evaluated by one
+    /// GPU dispatch and one readback; unsupported shape batches or unavailable devices keep using
+    /// the reference CPU dab implementation below.
     fn stamp_batch(&mut self, doc: &mut Doc, st: &Style, dabs: &[Dab]) {
         if dabs.is_empty() {
             return;
@@ -658,25 +658,22 @@ impl Dabs {
                     ));
                 }
 
-                let paint_pixel = st.pixel.to_ne_bytes();
-                let gpu_paints = paint_pixel[3] == 0 || st.paint_mode == crate::blend::BlendMode::Normal;
-                if gpu_paints {
-                    self.gpu_base.clear();
-                    self.gpu_base.resize(area, 0);
-                    for y in r.y0..r.y1 {
-                        let ry = (y - r.y0) as usize;
-                        let from = ry * bw;
-                        doc.read_row(y, r.x0, &mut self.gpu_base[from..from + bw], true);
-                    }
-                } else {
-                    self.gpu_base.clear();
+                // Every paint blend mode is implemented by the WGSL composite kernel, so the
+                // destination pixels always travel through the GPU rather than branching back
+                // into a CPU per-pixel blend loop.
+                self.gpu_base.clear();
+                self.gpu_base.resize(area, 0);
+                for y in r.y0..r.y1 {
+                    let ry = (y - r.y0) as usize;
+                    let from = ry * bw;
+                    doc.read_row(y, r.x0, &mut self.gpu_base[from..from + bw], true);
                 }
 
                 let gpu_result = {
                     let engine = self.gpu.as_mut().expect("GPU brush engine initialised");
                     engine.apply_dabs(
                         &mut self.gpu_alpha,
-                        if gpu_paints { Some(&self.gpu_base) } else { None },
+                        &self.gpu_base,
                         r,
                         &self.gpu_dabs,
                         st,
@@ -686,7 +683,7 @@ impl Dabs {
                     )
                 };
                 match gpu_result {
-                    Ok(gpu_painted) => {
+                    Ok(()) => {
                         self.gpu_spans.clear();
                         self.gpu_spans.resize(bh, (i32::MAX, i32::MIN));
                         let mut at = 0usize;
@@ -715,42 +712,13 @@ impl Dabs {
                             }
                         }
 
-                        if gpu_painted {
-                            for y in r.y0..r.y1 {
-                                let ry = (y - r.y0) as usize;
-                                let (xa, xb) = self.gpu_spans[ry];
-                                if xa < xb {
-                                    let from = ry * bw + (xa - r.x0) as usize;
-                                    doc.write_row(y, xa, &self.gpu_pixels[from..from + (xb - xa) as usize]);
-                                }
-                            }
-                        } else {
-                            // Advanced blend modes share the GPU alpha/coverage work but keep
-                            // their established compositing formulas on the CPU.
-                            let paint = Paint::new(st.paint_mode, st.pixel, st.direct);
-                            let opacity = st.alpha as f32 / 255.0;
-                            let mut base = std::mem::take(&mut self.base);
-                            let mut out = std::mem::take(&mut self.out);
-                            for y in r.y0..r.y1 {
-                                let ry = (y - r.y0) as usize;
-                                let (xa, xb) = self.gpu_spans[ry];
-                                if xa >= xb {
-                                    continue;
-                                }
-                                let n = (xb - xa) as usize;
-                                base.clear();
-                                base.resize(n, 0);
-                                doc.read_row(y, xa, &mut base, true);
+                        for y in r.y0..r.y1 {
+                            let ry = (y - r.y0) as usize;
+                            let (xa, xb) = self.gpu_spans[ry];
+                            if xa < xb {
                                 let from = ry * bw + (xa - r.x0) as usize;
-                                out.clear();
-                                for i in 0..n {
-                                    let a = self.gpu_alpha[from + i] as f32 * (1.0 / 65535.0) * opacity;
-                                    out.push(if a < 0.001 { base[i] } else { pack(paint.over(base[i], a), dither(xa + i as i32, y)) });
-                                }
-                                doc.write_row(y, xa, &out);
+                                doc.write_row(y, xa, &self.gpu_pixels[from..from + (xb - xa) as usize]);
                             }
-                            self.base = base;
-                            self.out = out;
                         }
                         return;
                     }
@@ -796,6 +764,15 @@ impl Dabs {
 
         let mut cov = std::mem::take(&mut self.cov);
         coverage(st, &d, size, r, &mut self.mask, &mut cov);
+        if st.texture > 0.0 {
+            for y in r.y0..r.y1 {
+                let row = (y - r.y0) as usize * bw;
+                for x in r.x0..r.x1 {
+                    let i = row + (x - r.x0) as usize;
+                    cov[i] *= crate::brush_texture::factor(x, y, st.texture);
+                }
+            }
+        }
 
         // Raise the stroke alpha under the stamp, remembering what changed on each row.
         let flow = st.flow.clamp(0.01, 1.0) as f32;
