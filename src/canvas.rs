@@ -1,8 +1,10 @@
 //! The canvas widget: GPU rendering + all pointer input.
 //!
 //! Rendering
-//!   Each visible tile's texture is drawn by GSK (GPU), smoothly filtered by default (see
-//!   `FilterMode`: GSK has no bicubic, mipmapped trilinear is the best it offers), but only
+//!   Each visible tile's texture is drawn by GSK (GPU), and bounded batches of zoomed-out smooth
+//!   tile mips can be prepared by WGPU compute. Smooth textures use GSK filtering by default
+//!   (see `FilterMode`: GSK has no
+//!   bicubic, mipmapped trilinear is the best it offers), but only
 //!   below 100% zoom; at 100% and above pixels stay hard, never blurred. The view can be rolled; at the cardinal directions the
 //!   tiles are snapped to whole device pixels, in between they are drawn in canvas space and
 //!   rotated by GSK. Only tiles that changed since the last frame are re-uploaded. Nothing is redrawn while

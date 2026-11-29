@@ -316,9 +316,9 @@ impl EffectKind {
         }
     }
 
-    /// Runs an effect with cooperative cancellation between independent compute chunks. A
-    /// cancelled output is never returned to the caller, even if cancellation arrives after the
-    /// last chunk was scheduled.
+    /// Runs an effect and never returns its output after cancellation. CPU kernels check their
+    /// token between independent chunks; a bounded GPU dispatch cannot be pre-empted once
+    /// submitted, so cancellation during that dispatch discards its result after readback.
     pub(crate) fn run_cancellable(
         self,
         p: &Params,
@@ -339,6 +339,12 @@ impl EffectKind {
     pub fn run(self, p: &Params, w: usize, h: usize, px: Vec<u32>) -> Vec<u32> {
         if w == 0 || h == 0 || px.len() != w * h {
             return px;
+        }
+        // Independent colour and tone operations can run as one massively parallel WGPU
+        // dispatch. The GPU module applies a size threshold and returns None for unsupported
+        // modes or unavailable hardware, preserving the established CPU implementation below.
+        if let Some(output) = crate::gpu::run_pointwise_effect(self, p, w, h, &px) {
+            return output;
         }
         match self {
             EffectKind::Blur => run_blur(p, w, h, px),

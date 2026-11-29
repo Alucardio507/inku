@@ -1,4 +1,4 @@
-//! GPU brush rasterisation and compositing.
+//! GPU compute kernels for brush rasterisation, image effects, and canvas mip preparation.
 //!
 //! A pointer-movement segment is uploaded as a compact array of dabs. One WGPU compute dispatch
 //! evaluates all those dabs per pixel, applies the stroke-flow accumulator, samples a persistent
@@ -18,17 +18,292 @@ use std::{
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::{raster::IRect, tool::Style};
+use crate::{effects::{EffectKind, Params as EffectParams}, raster::IRect, tool::Style};
 
 /// Minimum brush diameter for switching the large-dab path to the GPU.
 pub(crate) const MIN_GPU_BRUSH_SIZE: i32 = 32;
-/// Bound scratch/readback allocations for unusually large stamps.
+/// Bound scratch/readback allocations for unusually large brush and image dispatches.
 pub(crate) const MAX_GPU_PIXELS: usize = 4_000_000;
 /// Bound the per-invocation dab loop. Ordinary pointer events contain far fewer dabs.
 pub(crate) const MAX_GPU_DABS: usize = 64;
 
 const FLOW_LUT_SIZE: usize = 1024;
 const WORKGROUP: u32 = 8;
+/// Pointwise GPU effects are only dispatched when the transfer cost is amortised by enough
+/// pixels. Smaller selections stay on the existing SIMD-friendly Rayon CPU path.
+pub(crate) const MIN_GPU_EFFECT_PIXELS: usize = 512 * 1024;
+const EFFECT_WORKGROUP: u32 = 128;
+
+const POINTWISE_SHADER: &str = r#"
+struct PointParams {
+    // width, height, effect mode, reserved
+    dimensions: vec4<u32>,
+    // Effect-specific scalar values
+    values: vec4<f32>,
+    // Effect-specific integer flags / seed
+    flags: vec4<u32>,
+    colour0: vec4<f32>,
+    colour1: vec4<f32>,
+    colour2: vec4<f32>,
+};
+
+@group(0) @binding(0) var<storage, read> source_pixels: array<u32>;
+@group(0) @binding(1) var<storage, read_write> destination_pixels: array<u32>;
+@group(0) @binding(2) var<uniform> p: PointParams;
+@group(0) @binding(3) var<storage, read> brightness_lut: array<f32>;
+
+fn straight_channels(pixel: u32) -> vec3<u32> {
+    let a = (pixel >> 24u) & 255u;
+    let stored = vec3<u32>(pixel & 255u, (pixel >> 8u) & 255u, (pixel >> 16u) & 255u);
+    if a == 0u || a == 255u {
+        return stored;
+    }
+    return min((stored * vec3<u32>(255u) + vec3<u32>(a / 2u)) / vec3<u32>(a), vec3<u32>(255u));
+}
+
+fn byte_round(value: f32) -> u32 {
+    return u32(clamp(floor(value * 255.0 + 0.5), 0.0, 255.0));
+}
+
+fn pack_straight(rgb: vec3<f32>, alpha: u32) -> u32 {
+    let c = vec3<u32>(byte_round(rgb.x), byte_round(rgb.y), byte_round(rgb.z));
+    let a = min(alpha, 255u);
+    let premul = (c * vec3<u32>(a) + vec3<u32>(127u)) / vec3<u32>(255u);
+    return premul.x | (premul.y << 8u) | (premul.z << 16u) | (a << 24u);
+}
+
+fn smooth_edge(a: f32, b: f32, x: f32) -> f32 {
+    let t = clamp((x - a) / (b - a), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+fn mix_rgb(a: vec3<f32>, b: vec3<f32>, t: f32) -> vec3<f32> {
+    return a + (b - a) * t;
+}
+
+fn luma_rgb(c: vec3<f32>) -> f32 {
+    return 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z;
+}
+
+fn rgb_to_hsl(c: vec3<f32>) -> vec3<f32> {
+    let mx = max(c.x, max(c.y, c.z));
+    let mn = min(c.x, min(c.y, c.z));
+    let light = (mx + mn) * 0.5;
+    let delta = mx - mn;
+    if delta <= 1.0e-6 {
+        return vec3<f32>(0.0, 0.0, light);
+    }
+    let saturation = min(delta / max(1.0 - abs(2.0 * light - 1.0), 1.0e-6), 1.0);
+    var hue = 0.0;
+    if mx == c.x {
+        hue = ((c.y - c.z) / delta);
+        hue = hue - floor(hue / 6.0) * 6.0;
+    } else if mx == c.y {
+        hue = (c.z - c.x) / delta + 2.0;
+    } else {
+        hue = (c.x - c.y) / delta + 4.0;
+    }
+    return vec3<f32>(hue * 60.0, saturation, light);
+}
+
+fn hsl_to_rgb(hsl: vec3<f32>) -> vec3<f32> {
+    let chroma = (1.0 - abs(2.0 * hsl.z - 1.0)) * hsl.y;
+    let hue_degrees = hsl.x - floor(hsl.x / 360.0) * 360.0;
+    let hue = hue_degrees / 60.0;
+    let hue_pair = hue - floor(hue / 2.0) * 2.0;
+    let x = chroma * (1.0 - abs(hue_pair - 1.0));
+    var rgb = vec3<f32>(0.0);
+    switch u32(hue) {
+        case 0u: { rgb = vec3<f32>(chroma, x, 0.0); }
+        case 1u: { rgb = vec3<f32>(x, chroma, 0.0); }
+        case 2u: { rgb = vec3<f32>(0.0, chroma, x); }
+        case 3u: { rgb = vec3<f32>(0.0, x, chroma); }
+        case 4u: { rgb = vec3<f32>(x, 0.0, chroma); }
+        default: { rgb = vec3<f32>(chroma, 0.0, x); }
+    }
+    let m = hsl.z - chroma * 0.5;
+    return rgb + vec3<f32>(m);
+}
+
+fn hash32(input: u32) -> u32 {
+    var x = input;
+    x = x ^ (x >> 16u);
+    x = x * 0x7feb352du;
+    x = x ^ (x >> 15u);
+    x = x * 0x846ca68bu;
+    return x ^ (x >> 16u);
+}
+
+fn hash3(a: u32, b: u32, c: u32) -> u32 {
+    return hash32(a * 0x9e3779b1u ^ hash32(b * 0x85ebca6bu ^ hash32(c ^ 0x27d4eb2fu)));
+}
+
+fn unit_hash(h: u32) -> f32 {
+    return f32(h >> 8u) / 16777216.0;
+}
+
+fn premultiplied_mix(pixel: u32, colour: vec3<f32>, amount: f32, alpha: u32) -> u32 {
+    let source = vec3<f32>(
+        f32(pixel & 255u),
+        f32((pixel >> 8u) & 255u),
+        f32((pixel >> 16u) & 255u)
+    );
+    let straight = vec3<u32>(byte_round(colour.x), byte_round(colour.y), byte_round(colour.z));
+    let target = (straight * vec3<u32>(alpha) + vec3<u32>(127u)) / vec3<u32>(255u);
+    let mixed = clamp(source + (vec3<f32>(target) - source) * amount, vec3<f32>(0.0), vec3<f32>(f32(alpha)));
+    let rgb = vec3<u32>(floor(mixed + vec3<f32>(0.5)));
+    return rgb.x | (rgb.y << 8u) | (rgb.z << 16u) | (alpha << 24u);
+}
+
+@compute @workgroup_size(128, 1, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let index = id.x;
+    var count = p.dimensions.x * p.dimensions.y;
+    if p.dimensions.z == 8u {
+        count = p.dimensions.y * p.dimensions.y * p.dimensions.w;
+    }
+    if index >= count {
+        return;
+    }
+    let pixel = source_pixels[index];
+    let alpha = (pixel >> 24u) & 255u;
+    let bytes = straight_channels(pixel);
+    let rgb = vec3<f32>(bytes) / 255.0;
+    var result = pixel;
+
+    // Keep these mode numbers in sync with the EffectKind match in gpu.rs.
+    switch p.dimensions.z {
+        case 0u: { // Invert
+            var colour = rgb;
+            for (var channel = 0u; channel < 3u; channel = channel + 1u) {
+                if p.flags[channel] != 0u {
+                    colour[channel] = rgb[channel] + ((1.0 - rgb[channel]) - rgb[channel]) * p.values.x;
+                }
+            }
+            result = pack_straight(colour, alpha);
+        }
+        case 1u: { // Brightness / contrast / gamma (CPU-precomputed lookup preserves its curve)
+            if alpha != 0u {
+                let colour = vec3<f32>(
+                    brightness_lut[bytes.x],
+                    brightness_lut[bytes.y],
+                    brightness_lut[bytes.z]
+                );
+                result = pack_straight(colour, alpha);
+            }
+        }
+        case 2u: { // Two-colour threshold
+            let luma = luma_rgb(rgb);
+            var t = 0.0;
+            if p.values.y <= 0.0 {
+                if luma >= p.values.x { t = 1.0; }
+            } else {
+                t = smooth_edge(p.values.x - p.values.y, p.values.x + p.values.y, luma);
+            }
+            result = pack_straight(mix_rgb(p.colour0.xyz, p.colour1.xyz, t), alpha);
+        }
+        case 3u: { // Posterise
+            let levels = max(floor(p.values.x + 0.5), 2.0) - 1.0;
+            let colour = floor(rgb * levels + vec3<f32>(0.5)) / levels;
+            result = pack_straight(colour, alpha);
+        }
+        case 4u: { // Three-stop gradient map
+            let luma = luma_rgb(rgb);
+            var mapped = vec3<f32>(0.0);
+            if luma < 0.5 {
+                mapped = mix_rgb(p.colour0.xyz, p.colour1.xyz, luma * 2.0);
+            } else {
+                mapped = mix_rgb(p.colour1.xyz, p.colour2.xyz, (luma - 0.5) * 2.0);
+            }
+            result = pack_straight(mix_rgb(rgb, mapped, p.values.x), alpha);
+        }
+        case 5u: { // Hue, saturation and lightness
+            if alpha != 0u {
+                var hsl = rgb_to_hsl(rgb);
+                hsl.y = clamp(hsl.y * (1.0 + p.values.y), 0.0, 1.0);
+                if p.values.z >= 0.0 {
+                    hsl.z = hsl.z + (1.0 - hsl.z) * p.values.z;
+                } else {
+                    hsl.z = hsl.z * (1.0 + p.values.z);
+                }
+                hsl.x = hsl.x + p.values.x;
+                result = pack_straight(hsl_to_rgb(hsl), alpha);
+            }
+        }
+        case 6u: { // Deterministic film grain
+            if alpha != 0u {
+                let width = p.dimensions.x;
+                let x = index % width;
+                let y = index / width;
+                let size = max(u32(p.values.y), 1u);
+                let gx = x / size;
+                let gy = y / size;
+                let amount = p.values.x;
+                let seed = p.flags.x * 7u;
+                let n0 = (unit_hash(hash3(gx, gy, seed)) * 2.0 - 1.0) * amount;
+                let n1 = (unit_hash(hash3(gx, gy, seed + 1u)) * 2.0 - 1.0) * amount;
+                let n2 = (unit_hash(hash3(gx, gy, seed + 2u)) * 2.0 - 1.0) * amount;
+                var noise = vec3<f32>(n0, n1, n2);
+                if p.flags.y != 0u {
+                    noise = vec3<f32>(n0);
+                }
+                let stored = vec3<f32>(
+                    f32(pixel & 255u),
+                    f32((pixel >> 8u) & 255u),
+                    f32((pixel >> 16u) & 255u)
+                );
+                let grain = clamp(stored + noise * (f32(alpha) / 255.0), vec3<f32>(0.0), vec3<f32>(f32(alpha)));
+                let out_bytes = vec3<u32>(floor(grain + vec3<f32>(0.5)));
+                result = out_bytes.x | (out_bytes.y << 8u) | (out_bytes.z << 16u) | (alpha << 24u);
+            }
+        }
+        case 7u: { // Vignette
+            if alpha != 0u {
+                let width = f32(p.dimensions.x);
+                let height = f32(p.dimensions.y);
+                let cx = (width - 1.0) * 0.5;
+                let cy = (height - 1.0) * 0.5;
+                let x = f32(index % p.dimensions.x);
+                let y = f32(index / p.dimensions.x);
+                let dx = (x - cx) / max(cx, 1.0);
+                let dy = (y - cy) / max(cy, 1.0);
+                let distance = sqrt(dx * dx + dy * dy) / 1.41421356237;
+                let t = smooth_edge(p.values.y - p.values.z, p.values.y + p.values.z, distance) * p.values.x;
+                result = premultiplied_mix(pixel, p.colour0.xyz, t, alpha);
+            }
+        }
+        case 8u: { // Smooth tile mip generation; a single dispatch handles many visible tiles
+            let source_side = p.dimensions.x;
+            let output_side = p.dimensions.y;
+            let output_tile_len = output_side * output_side;
+            let tile = index / output_tile_len;
+            let local = index % output_tile_len;
+            let ox = local % output_side;
+            let oy = local / output_side;
+            let factor = u32(p.values.x);
+            let source_base = tile * source_side * source_side;
+            let sample_count = factor * factor;
+            var sum = vec4<u32>(0u);
+            for (var sy = 0u; sy < factor; sy = sy + 1u) {
+                for (var sx = 0u; sx < factor; sx = sx + 1u) {
+                    let source_index = source_base + (oy * factor + sy) * source_side + ox * factor + sx;
+                    let source_pixel = source_pixels[source_index];
+                    sum = sum + vec4<u32>(
+                        source_pixel & 255u,
+                        (source_pixel >> 8u) & 255u,
+                        (source_pixel >> 16u) & 255u,
+                        (source_pixel >> 24u) & 255u
+                    );
+                }
+            }
+            let average = (sum + vec4<u32>(sample_count / 2u)) / vec4<u32>(sample_count);
+            result = average.x | (average.y << 8u) | (average.z << 16u) | (average.w << 24u);
+        }
+        default: {}
+    }
+    destination_pixels[index] = result;
+}
+"#;
 
 const BRUSH_SHADER: &str = r#"
 struct Params {
@@ -425,6 +700,17 @@ struct Params {
     meta: [u32; 4],
 }
 
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct PointwiseParams {
+    dimensions: [u32; 4],
+    values: [f32; 4],
+    flags: [u32; 4],
+    colour0: [f32; 4],
+    colour1: [f32; 4],
+    colour2: [f32; 4],
+}
+
 /// One uploaded dab. Coordinates are relative to the compute rectangle.
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -503,6 +789,9 @@ struct GpuContext {
     queue: wgpu::Queue,
     pipeline: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
+    /// Pixel-independent image effects share this second compute pipeline.
+    pointwise_pipeline: Option<wgpu::ComputePipeline>,
+    pointwise_layout: Option<wgpu::BindGroupLayout>,
     /// Immutable paper-grain texture shared by every stroke on this device.
     grain_view: wgpu::TextureView,
     _grain_texture: wgpu::Texture,
@@ -565,6 +854,30 @@ impl GpuContext {
             return None;
         }
         let layout = pipeline.get_bind_group_layout(0);
+
+        // The brush engine and image effects intentionally share one WGPU device/queue. A
+        // pointwise shader validation failure disables only effect acceleration, not GPU drawing.
+        let pointwise_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let pointwise_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("inku pointwise image effects WGSL"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(POINTWISE_SHADER)),
+        });
+        let pointwise_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("inku pointwise image effects pipeline"),
+            layout: None,
+            module: &pointwise_shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let pointwise_failed = pollster::block_on(pointwise_scope.pop()).is_some();
+        let (pointwise_pipeline, pointwise_layout) = if pointwise_failed {
+            eprintln!("[inku] GPU pointwise effects shader validation failed; effects will use the CPU");
+            (None, None)
+        } else {
+            let effect_layout = pointwise_pipeline.get_bind_group_layout(0);
+            (Some(pointwise_pipeline), Some(effect_layout))
+        };
         let grain_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("inku tileable brush paper grain"),
             size: wgpu::Extent3d { width: crate::brush_texture::SIZE as u32, height: crate::brush_texture::SIZE as u32, depth_or_array_layers: 1 },
@@ -591,8 +904,124 @@ impl GpuContext {
             wgpu::Extent3d { width: crate::brush_texture::SIZE as u32, height: crate::brush_texture::SIZE as u32, depth_or_array_layers: 1 },
         );
         let grain_view = grain_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        eprintln!("[inku] GPU brush compute ready: {} ({:?}, {:?})", info.name, info.device_type, info.backend);
-        Some(Self { instance, device, queue, pipeline, layout, grain_view, _grain_texture: grain_texture })
+        eprintln!(
+            "[inku] GPU compute ready: {} ({:?}, {:?}); pointwise effects {}",
+            info.name,
+            info.device_type,
+            info.backend,
+            if pointwise_pipeline.is_some() { "enabled" } else { "using CPU fallback" },
+        );
+        Some(Self {
+            instance,
+            device,
+            queue,
+            pipeline,
+            layout,
+            pointwise_pipeline,
+            pointwise_layout,
+            grain_view,
+            _grain_texture: grain_texture,
+        })
+    }
+
+    fn apply_pointwise(
+        &self,
+        pixels: &[u32],
+        params: &PointwiseParams,
+        lut: &[f32; 256],
+    ) -> Result<Vec<u32>, ()> {
+        let pipeline = self.pointwise_pipeline.as_ref().ok_or(())?;
+        let layout = self.pointwise_layout.as_ref().ok_or(())?;
+        let input_bytes = u64::try_from(pixels.len()).map_err(|_| ())?
+            .checked_mul(std::mem::size_of::<u32>() as u64).ok_or(())?;
+        let output_count = if params.dimensions[2] == 8 {
+            (params.dimensions[1] as usize)
+                .checked_mul(params.dimensions[1] as usize)
+                .and_then(|n| n.checked_mul(params.dimensions[3] as usize)).ok_or(())?
+        } else {
+            pixels.len()
+        };
+        let output_bytes = u64::try_from(output_count).map_err(|_| ())?
+            .checked_mul(std::mem::size_of::<u32>() as u64).ok_or(())?;
+        let max_storage = self.device.limits().max_storage_buffer_binding_size as u64;
+        if input_bytes == 0 || output_bytes == 0 || input_bytes > max_storage || output_bytes > max_storage {
+            return Err(());
+        }
+        let groups = (output_count as u32).div_ceil(EFFECT_WORKGROUP);
+        if groups > self.device.limits().max_compute_workgroups_per_dimension {
+            return Err(());
+        }
+
+        let source = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("inku pointwise source pixels"),
+            size: input_bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let destination = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("inku pointwise destination pixels"),
+            size: output_bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("inku pointwise effect readback"),
+            size: output_bytes,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let params_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("inku pointwise effect parameters"),
+            size: std::mem::size_of::<PointwiseParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let lut_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("inku brightness lookup table"),
+            size: (256 * std::mem::size_of::<f32>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue.write_buffer(&source, 0, bytemuck::cast_slice(pixels));
+        self.queue.write_buffer(&params_buffer, 0, bytemuck::bytes_of(params));
+        self.queue.write_buffer(&lut_buffer, 0, bytemuck::cast_slice(lut));
+
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("inku pointwise effect bindings"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: source.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: destination.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: params_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: lut_buffer.as_entire_binding() },
+            ],
+        });
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("inku pointwise effect command encoder"),
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("inku pointwise image effect"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(groups, 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&destination, 0, &readback, 0, output_bytes);
+        self.queue.submit([encoder.finish()]);
+
+        let slice = readback.slice(..output_bytes);
+        let (tx, rx) = mpsc::sync_channel(1);
+        slice.map_async(wgpu::MapMode::Read, move |result| { let _ = tx.send(result); });
+        self.instance.poll_all(true);
+        rx.recv().map_err(|_| ())?.map_err(|_| ())?;
+        let mapped = slice.get_mapped_range().map_err(|_| ())?;
+        let words: &[u32] = bytemuck::cast_slice(&mapped);
+        let output = words.to_vec();
+        drop(mapped);
+        readback.unmap();
+        Ok(output)
     }
 }
 
@@ -600,6 +1029,157 @@ struct MaskKey {
     dim: i32,
     roundness: u64,
     hardness: u64,
+}
+
+fn rgb_uniform(colour: [u8; 3]) -> [f32; 4] {
+    [colour[0] as f32 / 255.0, colour[1] as f32 / 255.0, colour[2] as f32 / 255.0, 0.0]
+}
+
+fn pointwise_parameters(
+    kind: EffectKind,
+    p: &EffectParams,
+    width: usize,
+    height: usize,
+) -> Option<(PointwiseParams, [f32; 256])> {
+    let (mode, values, flags, colour0, colour1, colour2, lut) = match kind {
+        EffectKind::Invert => (
+            0,
+            [(p.num("amount") / 100.0) as f32, 0.0, 0.0, 0.0],
+            [p.flag("red") as u32, p.flag("green") as u32, p.flag("blue") as u32, 0],
+            [0.0; 4], [0.0; 4], [0.0; 4], [0.0; 256],
+        ),
+        EffectKind::Brightness => {
+            let brightness = (p.num("brightness") / 100.0) as f32;
+            let contrast = ((p.num("contrast") / 100.0) as f32).clamp(-0.99, 0.99);
+            let inverse_gamma = 1.0 / (p.num("gamma") as f32).max(0.05);
+            let factor = ((contrast + 1.0) * std::f32::consts::FRAC_PI_4).tan();
+            let mut lut = [0.0f32; 256];
+            for (index, value) in lut.iter_mut().enumerate() {
+                let x = (index as f32 / 255.0).powf(inverse_gamma);
+                *value = ((x - 0.5) * factor + 0.5 + brightness).clamp(0.0, 1.0);
+            }
+            (1, [brightness, contrast, inverse_gamma, 0.0], [0; 4], [0.0; 4], [0.0; 4], [0.0; 4], lut)
+        }
+        EffectKind::Threshold => (
+            2,
+            [(p.num("level") / 100.0) as f32, (p.num("softness") / 100.0) as f32 * 0.5, 0.0, 0.0],
+            [0; 4], rgb_uniform(p.colour("dark")), rgb_uniform(p.colour("light")), [0.0; 4], [0.0; 256],
+        ),
+        EffectKind::Posterise => (
+            3,
+            [p.num("levels") as f32, 0.0, 0.0, 0.0],
+            [0; 4], [0.0; 4], [0.0; 4], [0.0; 4], [0.0; 256],
+        ),
+        EffectKind::GradientMap => (
+            4,
+            [(p.num("amount") / 100.0) as f32, 0.0, 0.0, 0.0],
+            [0; 4], rgb_uniform(p.colour("shadows")), rgb_uniform(p.colour("mids")), rgb_uniform(p.colour("lights")), [0.0; 256],
+        ),
+        EffectKind::HueSat => (
+            5,
+            [p.num("hue") as f32, (p.num("saturation") / 100.0) as f32, (p.num("lightness") / 100.0) as f32, 0.0],
+            [0; 4], [0.0; 4], [0.0; 4], [0.0; 4], [0.0; 256],
+        ),
+        EffectKind::Noise => (
+            6,
+            [
+                (p.num("amount") / 100.0) as f32 * 255.0,
+                p.num("size").round().max(1.0) as f32,
+                0.0,
+                0.0,
+            ],
+            [p.num("seed") as u32, p.flag("mono") as u32, 0, 0],
+            [0.0; 4], [0.0; 4], [0.0; 4], [0.0; 256],
+        ),
+        EffectKind::Vignette => (
+            7,
+            [
+                (p.num("amount") / 100.0) as f32,
+                (p.num("size") / 100.0) as f32,
+                0.05 + 0.5 * (p.num("softness") / 100.0) as f32,
+                0.0,
+            ],
+            [0; 4], rgb_uniform(p.colour("colour")), [0.0; 4], [0.0; 4], [0.0; 256],
+        ),
+        _ => return None,
+    };
+    Some((
+        PointwiseParams {
+            dimensions: [u32::try_from(width).ok()?, u32::try_from(height).ok()?, mode, 0],
+            values,
+            flags,
+            colour0,
+            colour1,
+            colour2,
+        },
+        lut,
+    ))
+}
+
+/// Run independent per-pixel effects on the shared compute device. `None` means the caller
+/// should keep using its normal CPU implementation (small image, unsupported effect, or no GPU).
+pub(crate) fn run_pointwise_effect(
+    kind: EffectKind,
+    params: &EffectParams,
+    width: usize,
+    height: usize,
+    pixels: &[u32],
+) -> Option<Vec<u32>> {
+    let len = width.checked_mul(height)?;
+    if width == 0 || height == 0 || len != pixels.len()
+        || len < MIN_GPU_EFFECT_PIXELS || len > MAX_GPU_PIXELS
+    {
+        return None;
+    }
+    let context = context_slot().lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+    let (uniform, lut) = pointwise_parameters(kind, params, width, height)?;
+    context.apply_pointwise(pixels, &uniform, &lut).ok()
+}
+
+/// Whether the shared WGPU context has a usable pointwise compute pipeline.
+pub(crate) fn supports_pointwise() -> bool {
+    context_slot().lock().unwrap_or_else(|e| e.into_inner())
+        .as_ref().is_some_and(|context| context.pointwise_pipeline.is_some())
+}
+
+/// Downsample a batch of already edge-clamped square tiles with one compute dispatch.
+/// Input is a flat sequence of `tile_count` square images; output is the matching sequence
+/// of factor-reduced images. The caller batches uploads to keep storage bounded.
+pub(crate) fn downsample_mip_batch(
+    source_pixels: &[u32],
+    source_side: usize,
+    tile_count: usize,
+    factor: usize,
+) -> Option<Vec<u32>> {
+    if tile_count == 0 || factor < 2 || factor > 16 || !factor.is_power_of_two()
+        || source_side == 0 || source_side % factor != 0
+    {
+        return None;
+    }
+    let source_tile_len = source_side.checked_mul(source_side)?;
+    let expected = source_tile_len.checked_mul(tile_count)?;
+    if source_pixels.len() != expected || expected > MAX_GPU_PIXELS {
+        return None;
+    }
+    let context = context_slot().lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+    if context.pointwise_pipeline.is_none() {
+        return None;
+    }
+    let output_side = source_side / factor;
+    let uniform = PointwiseParams {
+        dimensions: [
+            u32::try_from(source_side).ok()?,
+            u32::try_from(output_side).ok()?,
+            8,
+            u32::try_from(tile_count).ok()?,
+        ],
+        values: [factor as f32, 0.0, 0.0, 0.0],
+        flags: [0; 4],
+        colour0: [0.0; 4],
+        colour1: [0.0; 4],
+        colour2: [0.0; 4],
+    };
+    context.apply_pointwise(source_pixels, &uniform, &[0.0; 256]).ok()
 }
 
 pub(crate) struct GpuBrushEngine {
