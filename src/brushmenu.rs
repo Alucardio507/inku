@@ -8,7 +8,8 @@
 //! sessions; "Reset" brings the tool back to its defaults.
 
 use crate::canvas::InkCanvas;
-use crate::tool::{dab_coverage, BrushDirection, BrushOpts, Tool};
+use crate::blend::{BlendMode, MixSpace};
+use crate::tool::{dab_coverage, BrushDirection, BrushOpts, SmudgeKind, Tool, MIN_SPACING};
 use gtk4 as gtk;
 use gtk::{cairo, gdk, prelude::*};
 use std::cell::{Cell, RefCell};
@@ -231,6 +232,69 @@ pub struct BrushMenu {
     opacity_on: gtk::Switch,
     direct_on: gtk::Switch,
     opacity_range: Rc<Range>,
+    mode_row: gtk::Box,
+    mode_dd: gtk::DropDown,
+    flow_row: gtk::Box,
+    flow: gtk::Scale,
+    flow_val: gtk::Label,
+    spacing: gtk::Scale,
+    spacing_val: gtk::Label,
+    /// The Blend tool's own rows: what it does, how far its pick-up travels, what it mixes in.
+    kind: Vec<gtk::ToggleButton>,
+    kind_row: gtk::Box,
+    length_row: gtk::Box,
+    length: gtk::Scale,
+    length_val: gtk::Label,
+    space_row: gtk::Box,
+    space_dd: gtk::DropDown,
+}
+
+/// The spacing slider is quadratic, so the useful small spacings get most of its travel:
+/// 0 is the closest (2%), 100 is one brush size apart.
+fn spacing_from_slider(v: f64) -> f64 {
+    let t = (v / 100.0).clamp(0.0, 1.0);
+    MIN_SPACING + (1.0 - MIN_SPACING) * t * t
+}
+
+fn slider_from_spacing(spacing: f64) -> f64 {
+    ((spacing - MIN_SPACING) / (1.0 - MIN_SPACING)).clamp(0.0, 1.0).sqrt() * 100.0
+}
+
+/// A title over a drop-down listing `items`.
+fn dropdown_row(title: &str, items: &[&str]) -> (gtk::Box, gtk::DropDown) {
+    let name = gtk::Label::new(Some(title));
+    name.set_xalign(0.0);
+    name.set_hexpand(true);
+    let dd = gtk::DropDown::from_strings(items);
+    dd.set_focusable(false);
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    row.append(&name);
+    row.append(&dd);
+    (row, dd)
+}
+
+/// A title over a row of joined buttons of which exactly one is on: what the Blend tool does.
+fn kind_switch() -> (gtk::Box, Vec<gtk::ToggleButton>) {
+    let name = gtk::Label::new(Some("Blend mode"));
+    name.set_xalign(0.0);
+    let segments = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    segments.add_css_class("ink-segmented");
+    segments.set_homogeneous(true);
+    let mut buttons: Vec<gtk::ToggleButton> = Vec::new();
+    for kind in SmudgeKind::ALL {
+        let b = gtk::ToggleButton::with_label(kind.label());
+        b.set_focusable(false);
+        b.set_tooltip_text(Some(kind.tip()));
+        if let Some(first) = buttons.first() {
+            b.set_group(Some(first));
+        }
+        segments.append(&b);
+        buttons.push(b);
+    }
+    let col = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    col.append(&name);
+    col.append(&segments);
+    (col, buttons)
 }
 
 /// The ways the footprint can point, in the order of the switch's buttons: what each is called
@@ -356,6 +420,17 @@ impl BrushMenu {
 
         let (round_row, roundness, roundness_val) = slider_row("Roundness", "Square", "Round");
         let (hard_row, hardness, hardness_val) = slider_row("Hardness", "Soft", "Hard");
+        let (flow_row, flow, flow_val) = slider_row("Flow", "Light", "Full");
+        flow_row.set_tooltip_text(Some("Full: every stroke is even. Lower: each stamp is lighter and they build up where they overlap, like an airbrush."));
+        let (spacing_row, spacing, spacing_val) = slider_row("Spacing", "Tight", "Wide");
+        spacing_row.set_tooltip_text(Some("Distance between stamps. Tight is smooth; wide leaves a trail of separate dabs."));
+        let mode_labels: Vec<&str> = BlendMode::ALL.iter().map(|m| m.label()).collect();
+        let (mode_row, mode_dd) = dropdown_row("Blend mode", &mode_labels);
+        let (kind_row, kind) = kind_switch();
+        let (length_row, length, length_val) = slider_row("Length", "Short", "Long");
+        length_row.set_tooltip_text(Some("How far what the brush picks up travels before it has worn off into what it passes."));
+        let space_labels: Vec<&str> = MixSpace::ALL.iter().map(|m| m.label()).collect();
+        let (space_row, space_dd) = dropdown_row("Mixing", &space_labels);
         let (direction_row, direction) = direction_switch();
         direction_row.set_tooltip_text(Some("Which way a square footprint points. A perfectly round brush looks the same either way."));
         let (size_head, size_on) = switch_row("Pressure changes size");
@@ -374,6 +449,12 @@ impl BrushMenu {
             preview.upcast_ref(),
             round_row.upcast_ref(),
             hard_row.upcast_ref(),
+            mode_row.upcast_ref(),
+            kind_row.upcast_ref(),
+            length_row.upcast_ref(),
+            space_row.upcast_ref(),
+            flow_row.upcast_ref(),
+            spacing_row.upcast_ref(),
             direction_row.upcast_ref(),
             size_head.upcast_ref(),
             size_range.row.upcast_ref(),
@@ -414,6 +495,20 @@ impl BrushMenu {
             opacity_on,
             direct_on,
             opacity_range,
+            mode_row,
+            mode_dd,
+            flow_row,
+            flow,
+            flow_val,
+            spacing,
+            spacing_val,
+            kind,
+            kind_row,
+            length_row,
+            length,
+            length_val,
+            space_row,
+            space_dd,
         });
         me.wire(&reset);
         me
@@ -447,6 +542,61 @@ impl BrushMenu {
                 }
             }
         });
+        self.flow.connect_value_changed({
+            let weak = weak.clone();
+            move |s| {
+                if let Some(me) = weak.upgrade() {
+                    me.edit(|o| o.flow = (s.value() / 100.0).clamp(0.01, 1.0));
+                }
+            }
+        });
+        self.spacing.connect_value_changed({
+            let weak = weak.clone();
+            move |s| {
+                if let Some(me) = weak.upgrade() {
+                    me.edit(|o| o.spacing = spacing_from_slider(s.value()));
+                }
+            }
+        });
+        self.length.connect_value_changed({
+            let weak = weak.clone();
+            move |s| {
+                if let Some(me) = weak.upgrade() {
+                    me.edit(|o| o.length = (s.value() / 100.0).clamp(0.0, 1.0));
+                }
+            }
+        });
+        self.mode_dd.connect_selected_notify({
+            let weak = weak.clone();
+            move |dd| {
+                if let Some(me) = weak.upgrade() {
+                    let mode = BlendMode::ALL.get(dd.selected() as usize).copied().unwrap_or_default();
+                    dd.set_tooltip_text(Some(mode.tip()));
+                    me.edit(|o| o.mode = mode);
+                }
+            }
+        });
+        self.space_dd.connect_selected_notify({
+            let weak = weak.clone();
+            move |dd| {
+                if let Some(me) = weak.upgrade() {
+                    let space = MixSpace::ALL.get(dd.selected() as usize).copied().unwrap_or_default();
+                    dd.set_tooltip_text(Some(space.tip()));
+                    me.edit(|o| o.mix_space = space);
+                }
+            }
+        });
+        for (button, kind) in self.kind.iter().zip(SmudgeKind::ALL) {
+            let weak = weak.clone();
+            button.connect_toggled(move |b| {
+                if !b.is_active() {
+                    return;
+                }
+                if let Some(me) = weak.upgrade() {
+                    me.edit(|o| o.smudge = kind);
+                }
+            });
+        }
         for (button, (direction, _, _)) in self.direction.iter().zip(DIRECTIONS) {
             let weak = weak.clone();
             button.connect_toggled(move |b| {
@@ -547,6 +697,35 @@ impl BrushMenu {
                 button.set_active(true);
             }
         }
+        // Each tool shows only the controls that mean something for it.
+        let tool = self.tool.get();
+        let blending = tool == Tool::Blend;
+        self.mode_row.set_visible(tool == Tool::Pen);
+        self.flow_row.set_visible(!blending);
+        self.kind_row.set_visible(blending);
+        self.length_row.set_visible(blending && o.smudge != SmudgeKind::Soften);
+        self.space_row.set_visible(blending && o.smudge != SmudgeKind::Soften);
+        self.direction_row.set_visible(!blending);
+        set_scale(&self.flow, (o.flow * 100.0).round());
+        self.flow_val.set_text(&format!("{}%", (o.flow * 100.0).round() as i64));
+        set_scale(&self.spacing, slider_from_spacing(o.spacing).round());
+        self.spacing_val.set_text(&format!("{}%", (o.spacing * 100.0).round() as i64));
+        set_scale(&self.length, (o.length * 100.0).round());
+        self.length_val.set_text(&format!("{}%", (o.length * 100.0).round() as i64));
+        for (button, kind) in self.kind.iter().zip(SmudgeKind::ALL) {
+            if o.smudge == kind && !button.is_active() {
+                button.set_active(true);
+            }
+        }
+        let (mode_i, space_i) = (o.mode.index() as u32, o.mix_space.index() as u32);
+        if self.mode_dd.selected() != mode_i {
+            self.mode_dd.set_selected(mode_i);
+        }
+        self.mode_dd.set_tooltip_text(Some(o.mode.tip()));
+        if self.space_dd.selected() != space_i {
+            self.space_dd.set_selected(space_i);
+        }
+        self.space_dd.set_tooltip_text(Some(o.mix_space.tip()));
         // A round footprint has no direction: say so by dimming the switch.
         self.direction_row.set_sensitive(o.roundness < 1.0);
         set_switch(&self.size_on, o.size_pressure);
@@ -599,6 +778,18 @@ impl BrushMenu {
 #[cfg(test)]
 mod range_tests {
     use super::*;
+
+    #[test]
+    fn the_spacing_slider_round_trips_and_spans_the_allowed_range() {
+        assert!((spacing_from_slider(0.0) - MIN_SPACING).abs() < 1e-12);
+        assert!((spacing_from_slider(100.0) - 1.0).abs() < 1e-12);
+        for v in [0.0, 10.0, 25.0, 60.0, 100.0] {
+            assert!((slider_from_spacing(spacing_from_slider(v)) - v).abs() < 1e-9, "{v}");
+        }
+        // The default spacing is somewhere the user can see, not jammed at an end.
+        let at = slider_from_spacing(crate::tool::DEFAULT_SPACING);
+        assert!(at > 10.0 && at < 50.0, "{at}");
+    }
 
     #[test]
     fn range_mapping_uses_the_same_track_geometry_in_both_directions() {

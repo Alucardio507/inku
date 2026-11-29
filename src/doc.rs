@@ -1070,6 +1070,38 @@ impl Doc {
         }
     }
 
+    /// Copies the pixels of row `y`, x in `xa..xa + out.len()`, into `out`: one slice copy per
+    /// tile instead of a lookup per pixel. Anything off the canvas or in an empty tile reads as
+    /// blank. With `before_stroke`, a tile the current stroke has already painted on reads as it
+    /// was when the stroke began, so a brush can repaint its own stroke from a fixed start
+    /// instead of piling up on itself.
+    pub fn read_row(&self, y: i32, xa: i32, out: &mut [u32], before_stroke: bool) {
+        out.fill(0);
+        let n = out.len() as i32;
+        if n == 0 || y < 0 || y >= self.h {
+            return;
+        }
+        let (x0, x1) = (xa.max(0), (xa + n).min(self.w));
+        if x0 >= x1 {
+            return;
+        }
+        let ty = y / TILE;
+        let ly = y - ty * TILE + GUTTER;
+        for tx in x0 / TILE..=(x1 - 1) / TILE {
+            let Some(tile) = &self.tiles[(ty * self.tw + tx) as usize] else { continue };
+            let pix: &[u32] = match (&tile.backup, before_stroke) {
+                (Backup::Copy(before), true) => before.as_slice(),
+                (Backup::Blank, true) => continue,
+                _ => tile.pix.as_slice(),
+            };
+            let (seg0, seg1) = (x0.max(tx * TILE), x1.min(tx * TILE + TILE));
+            let from = (ly * BUF + seg0 - tx * TILE + GUTTER) as usize;
+            let len = (seg1 - seg0) as usize;
+            let to = (seg0 - xa) as usize;
+            out[to..to + len].copy_from_slice(&pix[from..from + len]);
+        }
+    }
+
     /// For every canvas row, the runs `(x0, x1)` of pixels that are not fully transparent
     /// (maximal, sorted, `x1` exclusive). Reads the tile buffers directly, a row at a time and
     /// all rows on all cores; blank tiles are skipped without looking at a pixel.

@@ -1,6 +1,8 @@
 //! Tools are plain data. The dock (dock.rs) only picks a `Tool` and edits its `Settings`;
 //! nothing else in the app needs to change.
 
+use crate::blend::{BlendMode, MixSpace};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
     Pen,
@@ -57,6 +59,9 @@ pub fn default_settings() -> [Settings; 3] {
     // tips. Resetting Blend should restore this finger-like default, not a hard square.
     settings[Tool::Blend.index()].brush.roundness = 1.0;
     settings[Tool::Blend.index()].brush.hardness = 0.4;
+    // A smudge at full strength drags colour in a hard-edged tube; most of the time a firm but
+    // not total push looks better.
+    settings[Tool::Blend.index()].opacity = 0.7;
     settings
 }
 
@@ -72,6 +77,59 @@ pub enum BrushDirection {
     /// The footprint turns to face the way the stroke is moving.
     Follow,
 }
+
+/// What the Blend tool does with the colour under it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SmudgeKind {
+    /// Drags the picture along, detail and all, like a finger through wet paint.
+    #[default]
+    Smear,
+    /// Carries one colour that mixes with what it passes, like a palette knife: always smooth.
+    Mix,
+    /// Blurs what is under the brush.
+    Soften,
+}
+
+impl SmudgeKind {
+    pub const ALL: [SmudgeKind; 3] = [SmudgeKind::Smear, SmudgeKind::Mix, SmudgeKind::Soften];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SmudgeKind::Smear => "Smear",
+            SmudgeKind::Mix => "Mix",
+            SmudgeKind::Soften => "Soften",
+        }
+    }
+
+    pub fn tip(self) -> &'static str {
+        match self {
+            SmudgeKind::Smear => "Drags the picture along like a finger in wet paint, keeping its detail.",
+            SmudgeKind::Mix => "Carries one colour that mixes with what it passes: always smooth.",
+            SmudgeKind::Soften => "Blurs what is under the brush.",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            SmudgeKind::Smear => "smear",
+            SmudgeKind::Mix => "mix",
+            SmudgeKind::Soften => "soften",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<SmudgeKind> {
+        SmudgeKind::ALL.iter().copied().find(|k| k.key() == key)
+    }
+}
+
+/// Distance between two stamps as a fraction of the brush size: the default, the smallest and the
+/// biggest the editor allows.
+pub const DEFAULT_SPACING: f64 = 0.08;
+pub const MIN_SPACING: f64 = 0.02;
+pub const MAX_SPACING: f64 = 2.0;
+/// A hard brush whose spacing is no wider than this is drawn as one continuous swept shape (it is
+/// indistinguishable from stamps this close, and far faster); wider spacing needs real stamps.
+pub const SWEPT_SPACING: f64 = 0.10;
 
 /// What the brush editor changes. Every default is the original brush: a hard square whose size
 /// follows the pen's pressure and whose opacity does not.
@@ -96,6 +154,19 @@ pub struct BrushOpts {
     pub direct: bool,
     /// Which way the footprint points (the original: always upright).
     pub direction: BrushDirection,
+    /// How the ink combines with the layer (the original: it covers).
+    pub mode: BlendMode,
+    /// 1 = every stroke is even, however often it crosses itself (the original). Lower = each
+    /// stamp is lighter and they build up where they overlap, like an airbrush.
+    pub flow: f64,
+    /// Distance between stamps, as a fraction of the brush size.
+    pub spacing: f64,
+    /// Blend tool: what it does.
+    pub smudge: SmudgeKind,
+    /// Blend tool: how far what it picks up travels before it has worn off (0..=1).
+    pub length: f64,
+    /// Blend tool: the colour space it mixes in.
+    pub mix_space: MixSpace,
 }
 
 impl Default for BrushOpts {
@@ -109,6 +180,12 @@ impl Default for BrushOpts {
             opacity_range: (0.1, 1.0),
             direct: false,
             direction: BrushDirection::Fixed,
+            mode: BlendMode::Normal,
+            flow: 1.0,
+            spacing: DEFAULT_SPACING,
+            smudge: SmudgeKind::Smear,
+            length: 0.5,
+            mix_space: MixSpace::Standard,
         }
     }
 }
@@ -221,6 +298,18 @@ pub struct Style {
     pub direct: bool,
     /// Which way the footprint points (see `BrushDirection`).
     pub direction: BrushDirection,
+    /// How the ink combines with the layer.
+    pub paint_mode: BlendMode,
+    /// Per-stamp strength / build-up (see `BrushOpts::flow`).
+    pub flow: f64,
+    /// Stamp distance as a fraction of the brush size.
+    pub spacing: f64,
+    /// What the Blend tool does.
+    pub smudge: SmudgeKind,
+    /// How far the Blend tool's pick-up travels.
+    pub length: f64,
+    /// The Blend tool's mixing space.
+    pub mix_space: MixSpace,
 }
 
 impl Tool {
@@ -240,6 +329,12 @@ impl Tool {
                 blend: false,
                 direct: false,
                 direction: BrushDirection::Fixed,
+                paint_mode: BlendMode::Normal,
+                flow: 1.0,
+                spacing: DEFAULT_SPACING,
+                smudge: SmudgeKind::Smear,
+                length: 0.5,
+                mix_space: MixSpace::Standard,
             },
             Tool::Eraser => Style {
                 min_width: 6.0,
@@ -255,6 +350,12 @@ impl Tool {
                 blend: false,
                 direct: false,
                 direction: BrushDirection::Fixed,
+                paint_mode: BlendMode::Normal,
+                flow: 1.0,
+                spacing: DEFAULT_SPACING,
+                smudge: SmudgeKind::Smear,
+                length: 0.5,
+                mix_space: MixSpace::Standard,
             },
             Tool::Blend => Style {
                 min_width: 4.0,
@@ -270,6 +371,12 @@ impl Tool {
                 blend: true,
                 direct: false,
                 direction: BrushDirection::Fixed,
+                paint_mode: BlendMode::Normal,
+                flow: 1.0,
+                spacing: DEFAULT_SPACING,
+                smudge: SmudgeKind::Smear,
+                length: 0.5,
+                mix_space: MixSpace::Standard,
             },
         }
     }
@@ -306,6 +413,12 @@ impl Style {
             opacity_pressure: o.opacity_pressure.then_some((o.opacity_range.0.clamp(0.0, 1.0), o.opacity_range.1.clamp(0.0, 1.0))),
             direct: o.direct,
             direction: o.direction,
+            paint_mode: o.mode,
+            flow: o.flow.clamp(0.01, 1.0),
+            spacing: o.spacing.clamp(MIN_SPACING, MAX_SPACING),
+            smudge: o.smudge,
+            length: o.length.clamp(0.0, 1.0),
+            mix_space: o.mix_space,
             ..self
         };
         if let Some((lo, hi)) = o.size_range {
@@ -319,7 +432,19 @@ impl Style {
     /// Is this the original brush (a hard square at a fixed opacity)? Then the fast exact
     /// square engine draws it; anything else goes through the dab engine in stroke.rs.
     pub fn is_plain_square(&self) -> bool {
-        !self.blend && self.roundness <= 0.0 && self.hardness >= 1.0 && self.opacity_pressure.is_none() && !self.turns()
+        !self.blend && self.roundness <= 0.0 && self.hardness >= 1.0 && self.opacity_pressure.is_none() && !self.turns() && self.swept()
+    }
+
+    /// Can the brush be drawn as one continuous swept shape? Only if it simply covers (normal
+    /// mode), has no per-stamp build-up and its stamps are close enough to merge anyway. Anything
+    /// else needs real stamps, and so the dab engine.
+    pub fn swept(&self) -> bool {
+        self.paint_mode == BlendMode::Normal && self.flow >= 1.0 && self.spacing <= SWEPT_SPACING
+    }
+
+    /// Does this brush erase (its ink is blank)?
+    pub fn erases(&self) -> bool {
+        !self.blend && self.pixel.to_ne_bytes()[3] == 0
     }
 
     /// Does the footprint get turned (random or along the stroke)? A perfect circle looks the
@@ -333,7 +458,7 @@ impl Style {
     /// opaque-edged, so it is swept with the polygon engine (`raster::RoundBrush`), as fast as the
     /// square. Soft edges and pressure-driven opacity need the dab engine instead.
     pub fn is_hard_round(&self) -> bool {
-        !self.blend && self.roundness > 0.0 && self.hardness >= 1.0 && self.opacity_pressure.is_none() && !self.turns()
+        !self.blend && self.roundness > 0.0 && self.hardness >= 1.0 && self.opacity_pressure.is_none() && !self.turns() && self.swept()
     }
 
     /// The fraction of the opacity setting a touch of this pressure applies.
@@ -367,9 +492,22 @@ impl Style {
     }
 }
 
+/// Below this roundness the soft falloff of a square-ish brush is blended towards the separable
+/// (per-axis) falloff, which has no diagonal creases (see `dab_coverage`).
+const SQUARE_FALLOFF_BLEND: f64 = 0.5;
+
 /// How much of a dab covers the point (u, v) of its footprint, where -1..=1 spans the footprint
 /// both ways. Roundness 0 is the square, 1 the circle, in between a rounded square. Hardness 1
 /// is a hard edge (all or nothing); lower fades from full at the centre to nothing at the edge.
+///
+/// The *outline* of the shape is the superellipse `|u|^p + |v|^p = 1` (p = 2 / roundness), the
+/// same one `raster::RoundBrush` sweeps for hard brushes. The *fade* needs more care: fading by
+/// the distance to the outline (`1 - d`) is right for a circle, but for a square `d` is
+/// `max(|u|, |v|)`, whose contours are squares with sharp corners. A fade built on it is a
+/// pyramid with a crease along both diagonals, which is the "star" a soft square used to show.
+/// A square is instead faded per axis (the product of two 1-D fades): it is flat in the core,
+/// smooth across the diagonals, and its corners fade naturally. Rounded squares blend between
+/// that and the radial fade as they get rounder, so every roundness is continuous.
 pub fn dab_coverage(u: f64, v: f64, roundness: f64, hardness: f64) -> f64 {
     let (au, av) = (u.abs(), v.abs());
     // 0 at the centre, 1 on the edge.
@@ -387,8 +525,28 @@ pub fn dab_coverage(u: f64, v: f64, roundness: f64, hardness: f64) -> f64 {
     if hardness >= 1.0 {
         return 1.0;
     }
-    let t = ((1.0 - d) / (1.0 - hardness.clamp(0.0, 0.999))).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t) // smoothstep
+    // Width of the fade, in half-brush units (1 = it starts at the centre).
+    let w = 1.0 - hardness.clamp(0.0, 0.999);
+    let radial = soft_edge((1.0 - d) / w);
+    if roundness >= SQUARE_FALLOFF_BLEND {
+        return radial;
+    }
+    let separable = soft_edge((1.0 - au) / w) * soft_edge((1.0 - av) / w);
+    if roundness <= 0.0 {
+        return separable;
+    }
+    let m = (roundness / SQUARE_FALLOFF_BLEND).clamp(0.0, 1.0);
+    let m = m * m * (3.0 - 2.0 * m);
+    separable + (radial - separable) * m
+}
+
+/// The soft brush's profile: 0 at the edge (`t` = 0) rising to 1 (`t` >= 1). A quintic
+/// "smootherstep", whose slope *and* curvature vanish at both ends, so the edge melts into the
+/// background and the core has no visible rim (smoothstep's kink at the edge reads as a halo).
+#[inline]
+pub fn soft_edge(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
 }
 
 /// The brush is a whole-pixel square; strokes and cursor both use this.
@@ -546,5 +704,78 @@ mod tests {
         // a harder brush stays full for longer
         assert_eq!(dab_coverage(0.5, 0.0, 1.0, 0.6), 1.0);
         assert!(dab_coverage(0.8, 0.0, 1.0, 0.6) < 1.0);
+    }
+
+    #[test]
+    fn a_soft_square_is_a_square_not_a_star() {
+        // Fully soft square: full in the middle, a smooth fade, symmetric in both axes.
+        assert_eq!(dab_coverage(0.0, 0.0, 0.0, 0.0), 1.0);
+        assert!((dab_coverage(0.3, 0.7, 0.0, 0.0) - dab_coverage(0.7, 0.3, 0.0, 0.0)).abs() < 1e-12);
+        // The fade is the product of the two per-axis fades (this is what removes the diagonal
+        // creases of a fade by `max(|u|, |v|)`).
+        let f = |t: f64| soft_edge(1.0 - t);
+        for &(u, v) in &[(0.2, 0.2), (0.5, 0.5), (0.6, 0.3), (0.8, 0.8)] {
+            let got = dab_coverage(u, v, 0.0, 0.0);
+            assert!((got - f(u) * f(v)).abs() < 1e-12, "({u}, {v}): {got}");
+        }
+        // No crease: crossing the diagonal, the coverage has no kink (second difference small
+        // compared to the slope), where the old pyramid flipped its gradient direction.
+        let (a, h) = (0.5, 0.01);
+        let s = |du: f64| dab_coverage(a + du, a - du, 0.0, 0.0);
+        let kink = (s(h) - 2.0 * s(0.0) + s(-h)).abs();
+        assert!(kink < 0.01, "{kink}");
+        // Corners stay inside the square outline, and coverage is zero just outside it.
+        assert!(dab_coverage(0.95, 0.95, 0.0, 0.0) < dab_coverage(0.95, 0.0, 0.0, 0.0));
+        assert_eq!(dab_coverage(1.01, 0.0, 0.0, 0.0), 0.0);
+        // A nearly hard soft square still has the hard square's corners.
+        assert!(dab_coverage(0.9, 0.9, 0.0, 0.95) > 0.9);
+        // Every roundness is continuous: no jump between the separable and the radial fade.
+        let mut prev = dab_coverage(0.6, 0.6, 0.0, 0.3);
+        for i in 1..=100 {
+            let r = i as f64 / 100.0;
+            let c = dab_coverage(0.6, 0.6, r, 0.3);
+            assert!((c - prev).abs() < 0.1, "roundness {r}: {prev} -> {c}");
+            prev = c;
+        }
+    }
+
+    #[test]
+    fn blend_modes_flow_and_wide_spacing_need_the_dab_engine() {
+        let round = BrushOpts { roundness: 1.0, ..BrushOpts::default() };
+        assert!(Tool::Pen.style().with_brush(&round).is_hard_round(), "the default stays on the fast engine");
+        let slow = [
+            BrushOpts { mode: BlendMode::Multiply, ..round },
+            BrushOpts { flow: 0.5, ..round },
+            BrushOpts { spacing: 0.5, ..round },
+        ];
+        for opts in slow {
+            let st = Tool::Pen.style().with_brush(&opts);
+            assert!(!st.swept() && !st.is_hard_round() && !st.is_plain_square(), "{opts:?}");
+        }
+        let square = BrushOpts { mode: BlendMode::Screen, ..BrushOpts::default() };
+        assert!(!Tool::Pen.style().with_brush(&square).is_plain_square());
+        // Tight spacing is still "continuous".
+        assert!(Tool::Pen.style().with_brush(&BrushOpts { spacing: SWEPT_SPACING, ..round }).is_hard_round());
+    }
+
+    #[test]
+    fn only_the_eraser_erases() {
+        assert!(Tool::Eraser.style().erases());
+        assert!(!Tool::Pen.style().erases());
+        assert!(!Tool::Blend.style().erases());
+    }
+
+    #[test]
+    fn out_of_range_options_are_clamped_into_the_style() {
+        let st = Tool::Pen.style().with_brush(&BrushOpts { flow: 7.0, spacing: 0.0, length: -3.0, ..BrushOpts::default() });
+        assert_eq!((st.flow, st.spacing, st.length), (1.0, MIN_SPACING, 0.0));
+    }
+
+    #[test]
+    fn the_blend_tool_defaults_to_a_firm_but_not_total_push() {
+        let d = default_settings()[Tool::Blend.index()];
+        assert_eq!(d.opacity, 0.7);
+        assert_eq!(d.brush.smudge, SmudgeKind::Smear);
+        assert_eq!(default_settings()[Tool::Pen.index()].opacity, 1.0);
     }
 }

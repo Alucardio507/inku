@@ -6,7 +6,8 @@
 //! differ from the code defaults are stored. Writes are debounced and atomic.
 
 use crate::effects::{EffectKind, Kind, Params, Value};
-use crate::tool::{self, BrushDirection, Settings, Tool};
+use crate::blend::{BlendMode, MixSpace};
+use crate::tool::{self, BrushDirection, Settings, SmudgeKind, Tool};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -325,6 +326,12 @@ pub fn load_tool_settings() -> [Settings; 3] {
                 Some("fixed") | None => defaults.brush.direction,
                 _ => defaults.brush.direction,
             };
+            brush.mode = read("brush.mode").and_then(BlendMode::from_key).unwrap_or(defaults.brush.mode);
+            brush.flow = parse_float(read("brush.flow"), brush.flow).clamp(0.01, 1.0);
+            brush.spacing = parse_float(read("brush.spacing"), brush.spacing).clamp(tool::MIN_SPACING, tool::MAX_SPACING);
+            brush.smudge = read("brush.smudge").and_then(SmudgeKind::from_key).unwrap_or(defaults.brush.smudge);
+            brush.length = parse_float(read("brush.length"), brush.length).clamp(0.0, 1.0);
+            brush.mix_space = read("brush.mix_space").and_then(MixSpace::from_key).unwrap_or(defaults.brush.mix_space);
             settings.brush = brush;
             result[tool.index()] = settings;
         }
@@ -364,6 +371,12 @@ pub fn save_tool_settings(settings: [Settings; 3]) {
                 BrushDirection::Follow => "follow",
             };
             set("brush.direction", direction(b.direction).into(), direction(d.direction).into());
+            set("brush.mode", b.mode.key().into(), d.mode.key().into());
+            set("brush.flow", b.flow.to_string(), d.flow.to_string());
+            set("brush.spacing", b.spacing.to_string(), d.spacing.to_string());
+            set("brush.smudge", b.smudge.key().into(), d.smudge.key().into());
+            set("brush.length", b.length.to_string(), d.length.to_string());
+            set("brush.mix_space", b.mix_space.key().into(), d.mix_space.key().into());
         }
         changed
     });

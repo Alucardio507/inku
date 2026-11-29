@@ -1,12 +1,50 @@
 //! A stroke in progress. Hard-edged square and round brushes use swept integer shapes: the area
 //! between consecutive samples is filled exactly, with no gaps, and only newly swept pixels are
-//! written. Soft brushes use a subpixel dab engine with cached, supersampled coverage masks; the
-//! Blend tool carries and resamples the pixels under its footprint as it moves.
+//! written. Everything else (soft edges, blend modes, flow, wide spacing, pressure-driven opacity)
+//! uses the dab engine below; the Blend tool has its own engine, `Smudge`.
+//!
+//! The dab engine
+//!   * Stamps are placed at an exact distance along the path (carried across pointer events), so
+//!     the line looks the same however fast the pen moves or however often it is sampled.
+//!   * Each stamp's coverage is computed analytically for circles (exact at any subpixel
+//!     position) or from a cached supersampled mask for other shapes.
+//!   * A stroke keeps one 16-bit "stroke alpha" per pixel (`Dabs::acc`): with flow 100% a stamp
+//!     can only raise it to its own coverage (an even stroke, like Procreate); with less flow
+//!     stamps add up (airbrush build-up). The stroke is then *repainted from the pixels it began
+//!     on*, at that alpha and in the brush's blend mode. Repainting from a fixed start is what
+//!     makes blend modes (multiply, overlay...) safe: a pixel is never multiplied twice.
+//!
+//! The Blend tool (`Smudge`)
+//!   * The brush carries paint, like a finger in wet paint: a small float picture of what is on
+//!     it (`carry`, in brush space, at a resolution that drops as the brush grows). Two things
+//!     happen to that paint at every stamp:
+//!       - it *slides back along the brush* as the brush moves, so what was picked up at the
+//!         front flows through the brush and is left behind at the back. The paint that is laid
+//!         down is therefore always what the brush picked up recently along its path, never a
+//!         frozen copy of what was under it at pointer-down. (`length` makes it slide slower, so
+//!         it is dragged further);
+//!       - it *exchanges paint with the canvas* under it. The share is scaled by the stamp spacing,
+//!         so `length` is the fraction that is left after one brush size of travel. Where contact
+//!         is light (the rim) the exchange is total, which is how fresh canvas enters at the
+//!         front.
+//!     The paint is then laid down through the soft brush edge. Because the carried paint is
+//!     smooth and moves, two crossing strokes blend into each other instead of leaving seams.
+//!   * Mix carries one colour instead (a palette knife), picked mostly from the canvas ahead of the
+//!     brush; Soften blurs what is under it.
+//!   * It mixes in a chosen colour space (`blend::MixSpace`). The canvas only holds whole 8-bit
+//!     levels, so each pixel it writes remembers how far the exact value was from the byte
+//!     (`Leftovers`) and starts the next stamp from the exact value. A weak smudge therefore
+//!     builds up smoothly instead of rounding away to nothing, with no random noise at all.
+//!   * The stamps of one pointer movement are laid down together on one float copy of the region
+//!     they cover, which is read and converted once and rounded and written once, so a fast
+//!     stroke costs about one pass over the pixels per pointer event, not one per stamp.
 
 use crate::{
-    doc::Doc,
+    blend::{dither, pack, MixSpace, Paint},
+    compute::par_chunks,
+    doc::{Doc, TILE},
     raster::{IRect, RoundBrush},
-    tool::{brush_px, dab_coverage, BrushDirection, Ink, Style},
+    tool::{brush_px, dab_coverage, soft_edge, BrushDirection, SmudgeKind, Style, DEFAULT_SPACING},
 };
 
 pub struct Stroke {
@@ -16,7 +54,7 @@ pub struct Stroke {
     round: Option<RoundBrush>,
     /// Scratch for the spans one sample paints (reused, so a sample allocates nothing).
     spans: Vec<(i32, i32, i32)>,
-    /// The blend tool's carried bitmap (None until the stroke has picked something up).
+    /// The blend tool's engine (None until the stroke has picked something up).
     smudge: Option<Smudge>,
 }
 
@@ -81,13 +119,9 @@ impl Stroke {
         self.last = Some(r);
     }
 
-    /// Smudge/blend, the way painting apps do it: on pointer-down the brush picks up the
-    /// pixels under it (nothing is painted yet, so a click changes nothing). Moving it then
-    /// stamps that carried bitmap along the path, pixel for pixel, so detail is dragged along
-    /// instead of being flattened to one colour, and the brush picks up what it passes over so
-    /// colours mix. The opacity setting is the strength: low strength only nudges what is
-    /// there, full strength drags paint a long way. Writes go through `Doc::write_row`, which
-    /// honours the selection and the one-stroke undo record.
+    /// The Blend tool. On pointer-down the brush picks up the pixels under it (nothing is
+    /// painted, so a click changes nothing). Moving it then stamps along the path at an exact
+    /// spacing; the stamps of one movement are laid down together (see `Smudge`).
     fn add_blend(&mut self, doc: &mut Doc, x: f64, y: f64, pressure: f64) {
         let st = self.style;
         let size = brush_px(st.width(pressure)).min(SMUDGE_MAX);
@@ -97,28 +131,29 @@ impl Stroke {
             self.smudge = Some(Smudge::new(doc, x, y, size, &st));
             return;
         };
-        if smudge.size != size || smudge.shape != (st.roundness, st.hardness) {
-            smudge.reshape(size, &st);
-        }
+        smudge.retune(size, &st);
         let (last_x, last_y) = smudge.pos;
         let dist = (x - last_x).hypot(y - last_y);
-        if dist < 0.25 {
+        if dist < 1e-3 {
             self.smudge = Some(smudge);
             return;
         }
         if strength > 0.002 {
-            // Fractional, antialiased stamps keep the moving bitmap continuous along quick strokes.
-            let step = (size as f64 * 0.10).max(0.75);
-            let n = (dist / step).ceil().max(1.0) as i32;
+            let step = (size as f64 * st.spacing).max(1.0);
             // Per-stamp amounts are scaled by the spacing, so the result does not depend on how
             // finely the path happens to be sampled.
-            let e = ((dist / n as f64) / size as f64).clamp(0.01, 1.0) as f32;
-            let deposit = deposit_table(strength as f32, e);
-            let pickup = pickup_rate(strength as f32, e);
-            for k in 1..=n {
-                let t = k as f64 / n as f64;
-                smudge.stamp(doc, last_x + (x - last_x) * t, last_y + (y - last_y) * t, &deposit, pickup);
+            let e = (step / size as f64).clamp(0.01, 1.0);
+            let mut pts = std::mem::take(&mut smudge.pts);
+            pts.clear();
+            let mut at = smudge.remain;
+            while at <= dist && pts.len() < MAX_STAMPS_PER_SEGMENT {
+                let t = at / dist;
+                pts.push((last_x + (x - last_x) * t, last_y + (y - last_y) * t));
+                at += step;
             }
+            smudge.remain = if pts.len() >= MAX_STAMPS_PER_SEGMENT { step } else { at - dist };
+            smudge.run(doc, &st, &pts, strength as f32, e);
+            smudge.pts = pts;
         }
         smudge.pos = (x, y);
         self.smudge = Some(smudge);
@@ -135,198 +170,8 @@ fn random_seed() -> u64 {
     (n ^ c).max(1)
 }
 
-/// Biggest blend brush (px): its carried bitmap holds four f32 per pixel (16 MB at this size).
-const SMUDGE_MAX: i32 = 1024;
-
-/// How much of the carried bitmap a stamp lays down where the brush covers a pixel with
-/// coverage `c / 255`: indexed by `c`. Overlapping stamps add up to `strength * coverage`.
-fn deposit_table(strength: f32, e: f32) -> [f32; 256] {
-    let mut t = [0.0f32; 256];
-    for (c, v) in t.iter_mut().enumerate() {
-        *v = 1.0 - (1.0 - strength * c as f32 / 255.0).powf(e);
-    }
-    t
-}
-
-/// The fraction of the carried bitmap that one stamp replaces with what is under the brush.
-/// Over one brush diameter of travel the bitmap keeps `0.8 * strength^2` of itself: a strong
-/// smudge drags colour a long way, a weak one mostly just rubs the surface.
-fn pickup_rate(strength: f32, e: f32) -> f32 {
-    1.0 - (0.8 * strength * strength).powf(e)
-}
-
-/// The blend brush's hand: a bitmap of what was under it, which moves with it.
-struct Smudge {
-    size: i32,
-    /// Where the last sample was.
-    pos: (f64, f64),
-    /// What the brush carries (premultiplied RGBA, 0..=255), `size` x `size`, row by row.
-    carry: Vec<[f32; 4]>,
-    /// (roundness, hardness) used to shape the current footprint.
-    shape: (f64, f64),
-    /// Scratch for the row being written.
-    row: Vec<u32>,
-}
-
-/// The canvas pixel at (x, y), transparent outside the canvas.
-fn pixel_or_blank(doc: &Doc, x: i32, y: i32) -> u32 {
-    if x >= 0 && y >= 0 && x < doc.width() && y < doc.height() {
-        doc.pixel_at(x, y)
-    } else {
-        0
-    }
-}
-
-/// Bilinear sample of the document. Pixel values are sampled at pixel centres (n + 0.5), so
-/// dragging the blend brush by a fraction of a pixel does not snap its pickup to a new pixel.
-fn sample_doc(doc: &Doc, x: f64, y: f64) -> [f32; 4] {
-    let (gx, gy) = (x - 0.5, y - 0.5);
-    let (x0, y0) = (gx.floor() as i32, gy.floor() as i32);
-    let (tx, ty) = ((gx - x0 as f64) as f32, (gy - y0 as f64) as f32);
-    let a = pixel_or_blank(doc, x0, y0).to_ne_bytes();
-    let b = pixel_or_blank(doc, x0 + 1, y0).to_ne_bytes();
-    let c = pixel_or_blank(doc, x0, y0 + 1).to_ne_bytes();
-    let d = pixel_or_blank(doc, x0 + 1, y0 + 1).to_ne_bytes();
-    let mut out = [0.0; 4];
-    for i in 0..4 {
-        let top = a[i] as f32 + (b[i] as f32 - a[i] as f32) * tx;
-        let bottom = c[i] as f32 + (d[i] as f32 - c[i] as f32) * tx;
-        out[i] = top + (bottom - top) * ty;
-    }
-    out
-}
-
-/// Bilinear sample of a square carried bitmap. Integer coordinates refer to pixel centres.
-fn sample_carry(carry: &[[f32; 4]], size: usize, x: f64, y: f64) -> [f32; 4] {
-    let max = size.saturating_sub(1) as f64;
-    let (x, y) = (x.clamp(0.0, max), y.clamp(0.0, max));
-    let (x0, y0) = (x.floor() as usize, y.floor() as usize);
-    let (x1, y1) = ((x0 + 1).min(size - 1), (y0 + 1).min(size - 1));
-    let (tx, ty) = ((x - x0 as f64) as f32, (y - y0 as f64) as f32);
-    let (a, b, c, d) = (
-        carry[y0 * size + x0],
-        carry[y0 * size + x1],
-        carry[y1 * size + x0],
-        carry[y1 * size + x1],
-    );
-    let mut out = [0.0; 4];
-    for i in 0..4 {
-        let top = a[i] + (b[i] - a[i]) * tx;
-        let bottom = c[i] + (d[i] - c[i]) * tx;
-        out[i] = top + (bottom - top) * ty;
-    }
-    out
-}
-
-impl Smudge {
-    /// Pick up a subpixel-aligned picture under a brush centred on (x, y).
-    fn new(doc: &Doc, x: f64, y: f64, size: i32, st: &Style) -> Smudge {
-        let (left, top) = (x - size as f64 * 0.5, y - size as f64 * 0.5);
-        let mut carry = Vec::with_capacity(size as usize * size as usize);
-        for j in 0..size {
-            for i in 0..size {
-                carry.push(sample_doc(doc, left + i as f64 + 0.5, top + j as f64 + 0.5));
-            }
-        }
-        Smudge {
-            size,
-            pos: (x, y),
-            carry,
-            shape: (st.roundness, st.hardness),
-            row: Vec::with_capacity(size as usize),
-        }
-    }
-
-    /// The brush changed size (pressure) or shape: keep the carried picture, resampled smoothly.
-    fn reshape(&mut self, size: i32, st: &Style) {
-        if size != self.size {
-            let (old, new) = (self.size as usize, size as usize);
-            let mut carry = vec![[0.0f32; 4]; new * new];
-            for j in 0..new {
-                let y = (j as f64 + 0.5) * old as f64 / new as f64 - 0.5;
-                for i in 0..new {
-                    let x = (i as f64 + 0.5) * old as f64 / new as f64 - 0.5;
-                    carry[j * new + i] = sample_carry(&self.carry, old, x, y);
-                }
-            }
-            self.carry = carry;
-            self.size = size;
-        }
-        self.shape = (st.roundness, st.hardness);
-    }
-
-    /// Lay the carried bitmap down with the brush centred on (x, y), then pick up what was
-    /// there. Position and sampling stay fractional, avoiding pixel jumps on soft strokes.
-    fn stamp(&mut self, doc: &mut Doc, x: f64, y: f64, deposit: &[f32; 256], pickup: f32) {
-        let size = self.size;
-        let half = size as f64 * 0.5;
-        let (left, top) = (x - half, y - half);
-        let (right, bottom) = (left + size as f64, top + size as f64);
-        let (w, h) = (doc.width(), doc.height());
-        let (x0, x1) = ((left.floor() as i32).max(0), (right.ceil() as i32).min(w));
-        let (y0, y1) = ((top.floor() as i32).max(0), (bottom.ceil() as i32).min(h));
-        if x0 >= x1 || y0 >= y1 {
-            return;
-        }
-        let (roundness, hardness) = self.shape;
-        for cy in y0..y1 {
-            self.row.clear();
-            let mut changed = false;
-            for cx in x0..x1 {
-                let under = doc.pixel_at(cx, cy);
-                let mut coverage = 0.0;
-                for oy in [0.25, 0.75] {
-                    for ox in [0.25, 0.75] {
-                        let u = (cx as f64 + ox - x) / half;
-                        let v = (cy as f64 + oy - y) / half;
-                        coverage += dab_coverage(u, v, roundness, hardness) * 0.25;
-                    }
-                }
-                let cov = (coverage * 255.0).round().clamp(0.0, 255.0) as u8;
-                if cov == 0 {
-                    self.row.push(under);
-                    continue;
-                }
-
-                // Pixel centre (cx + 0.5) maps to carried-array index (cx - left).
-                let local_x = (cx as f64 - left).clamp(0.0, size as f64 - 1.0);
-                let local_y = (cy as f64 - top).clamp(0.0, size as f64 - 1.0);
-                let carried = sample_carry(&self.carry, size as usize, local_x, local_y);
-                let d = under.to_ne_bytes();
-                let k = deposit[cov as usize];
-                let p = pickup * cov as f32 / 255.0;
-                let mut out = [0u8; 4];
-                let mut pickup_delta = [0.0f32; 4];
-                for c in 0..4 {
-                    let dv = d[c] as f32;
-                    out[c] = (dv + (carried[c] - dv) * k + 0.5).clamp(0.0, 255.0) as u8;
-                    pickup_delta[c] = (dv - carried[c]) * p;
-                }
-                // Pick up into the carried bitmap with a bilinear splat. A nearest-cell update
-                // made the smudge's colour pickup jump by a pixel as the pointer moved subpixels.
-                let (ix, iy) = (local_x.floor() as usize, local_y.floor() as usize);
-                let (jx, jy) = ((ix + 1).min(size as usize - 1), (iy + 1).min(size as usize - 1));
-                let (tx, ty) = ((local_x - ix as f64) as f32, (local_y - iy as f64) as f32);
-                for (carry_y, wy) in [(iy, 1.0 - ty), (jy, ty)] {
-                    for (carry_x, wx) in [(ix, 1.0 - tx), (jx, tx)] {
-                        let weight = wx * wy;
-                        if weight == 0.0 { continue; }
-                        let slot = &mut self.carry[carry_y * size as usize + carry_x];
-                        for c in 0..4 {
-                            slot[c] += pickup_delta[c] * weight;
-                        }
-                    }
-                }
-                let value = u32::from_ne_bytes(out);
-                changed |= value != under;
-                self.row.push(value);
-            }
-            if changed {
-                doc.write_row(cy, x0, &self.row);
-            }
-        }
-    }
-}
+/// A pointer jump this long is cut short rather than stamped end to end (a runaway guard).
+const MAX_STAMPS_PER_SEGMENT: usize = 4096;
 
 /// One stamp of the brush: where, how big (pixels, not yet rounded) and the fraction of the
 /// opacity setting it applies.
@@ -340,29 +185,7 @@ struct Dab {
     angle: f64,
 }
 
-/// The dab engine. The brush is stamped along the path between samples, close enough together
-/// that the line has no gaps. `cover` remembers the strongest stamp touching each pixel, so the
-/// opacity of a stroke does not build up where consecutive soft stamps overlap.
-struct Dabs {
-    w: i32,
-    h: i32,
-    /// Strongest stamp (0..=255, quantised to two alpha levels) per pixel.
-    cover: Vec<u8>,
-    last: Option<Dab>,
-    /// Spans to write for each quantised alpha level (`alpha / 2`).
-    levels: Vec<Vec<(i32, i32, i32)>>,
-    /// Supersampled mask cached for the current unturned brush shape.
-    mask: Option<(i32, f64, f64, Vec<u8>)>,
-    /// Coverage -> the quantised strength to write, for the strength in `lut_strength`.
-    lut: [u8; 256],
-    lut_strength: f64,
-    /// Follow-the-stroke direction: the angle the footprint has now, and whether the stroke has
-    /// moved far enough yet to have one.
-    heading: f64,
-    has_heading: bool,
-    /// State of the random direction's generator.
-    rng: u64,
-}
+// ---- brush footprint --------------------------------------------------------------------------
 
 /// Supersampling factor for cached masks. Four coverage samples per output pixel give soft edges
 /// subpixel stability without requiring a high-resolution canvas buffer.
@@ -407,20 +230,153 @@ fn sample_mask(mask: &[u8], dim: i32, x: f64, y: f64) -> u8 {
     (top + (bottom - top) * ty).round().clamp(0.0, 255.0) as u8
 }
 
+/// A cached supersampled coverage mask for one unturned, non-circular shape.
+struct Mask {
+    size: i32,
+    roundness: f64,
+    hardness: f64,
+    samples: Vec<u8>,
+}
+
+/// The coverage (0..=1) of one stamp over the pixels of `r` (already clipped to the canvas), row
+/// by row into `out`. A circle is computed exactly from the distance to its centre, with a
+/// one-pixel antialiased rim when hard, so it is right at any subpixel position and costs no
+/// mask. Other shapes come from the cached mask, or (turned) from four samples per pixel.
+fn coverage(st: &Style, d: &Dab, size: i32, r: IRect, mask: &mut Option<Mask>, out: &mut Vec<f32>) {
+    let bw = (r.x1 - r.x0).max(0) as usize;
+    let bh = (r.y1 - r.y0).max(0) as usize;
+    out.clear();
+    out.resize(bw * bh, 0.0);
+    if bw == 0 || bh == 0 {
+        return;
+    }
+    let half = size as f64 * 0.5;
+
+    if st.roundness >= 1.0 {
+        let hard = st.hardness >= 0.999;
+        let inv = 1.0 / half;
+        let soft = 1.0 / (1.0 - st.hardness.clamp(0.0, 0.999));
+        for y in r.y0..r.y1 {
+            let dy = y as f64 + 0.5 - d.y;
+            let start = (y - r.y0) as usize * bw;
+            let row = &mut out[start..start + bw];
+            for (i, c) in row.iter_mut().enumerate() {
+                let dx = (r.x0 + i as i32) as f64 + 0.5 - d.x;
+                let dist = (dx * dx + dy * dy).sqrt();
+                *c = if hard {
+                    (half - dist + 0.5).clamp(0.0, 1.0) as f32
+                } else {
+                    soft_edge((1.0 - dist * inv) * soft) as f32
+                };
+            }
+        }
+        return;
+    }
+
+    if d.angle == 0.0 && size <= MASK_MAX {
+        let stale = mask.as_ref().map_or(true, |m| m.size != size || m.roundness != st.roundness || m.hardness != st.hardness);
+        if stale {
+            *mask = Some(Mask { size, roundness: st.roundness, hardness: st.hardness, samples: build_mask(size, st.roundness, st.hardness) });
+        }
+        if let Some(m) = mask.as_ref() {
+            let dim = size * MASK_SCALE;
+            let (left, top) = (d.x - half, d.y - half);
+            for y in r.y0..r.y1 {
+                let my = (y as f64 + 0.5 - top) * MASK_SCALE as f64 - 0.5;
+                let start = (y - r.y0) as usize * bw;
+                for i in 0..bw {
+                    let mx = ((r.x0 + i as i32) as f64 + 0.5 - left) * MASK_SCALE as f64 - 0.5;
+                    out[start + i] = sample_mask(&m.samples, dim, mx, my) as f32 * (1.0 / 255.0);
+                }
+            }
+            return;
+        }
+    }
+
+    // Turned or very large: four subpixel samples per pixel.
+    let (sin, cos) = d.angle.sin_cos();
+    let turned = d.angle != 0.0;
+    for y in r.y0..r.y1 {
+        let start = (y - r.y0) as usize * bw;
+        for i in 0..bw {
+            let x = r.x0 + i as i32;
+            let mut sum = 0.0;
+            for oy in [0.25, 0.75] {
+                for ox in [0.25, 0.75] {
+                    let (dx, dy) = (x as f64 + ox - d.x, y as f64 + oy - d.y);
+                    let (u, v) = if turned {
+                        ((dx * cos + dy * sin) / half, (-dx * sin + dy * cos) / half)
+                    } else {
+                        (dx / half, dy / half)
+                    };
+                    sum += dab_coverage(u, v, st.roundness, st.hardness) * 0.25;
+                }
+            }
+            out[start + i] = sum as f32;
+        }
+    }
+}
+
+// ---- the dab engine ---------------------------------------------------------------------------
+
+/// The dab engine (see the module notes).
+struct Dabs {
+    w: i32,
+    h: i32,
+    /// Canvas size in tiles.
+    tw: i32,
+    /// The stroke alpha (0..=65535) of every pixel, in tiles of `TILE` x `TILE`, allocated where
+    /// the stroke goes.
+    acc: Vec<Option<Box<[u16]>>>,
+    last: Option<Dab>,
+    /// Distance along the path from the last stamp to where the next one goes.
+    remain: f64,
+    mask: Option<Mask>,
+    /// Per-stamp build-up table: `1 - (1 - a)^k` for `a` in 0..=1 (1024 steps).
+    flow_lut: Vec<f32>,
+    /// Bits of the spacing `flow_lut` was made for.
+    lut_key: u64,
+    /// Follow-the-stroke direction: the angle the footprint has now, and whether the stroke has
+    /// moved far enough yet to have one.
+    heading: f64,
+    has_heading: bool,
+    /// State of the random direction's generator.
+    rng: u64,
+    // Scratch, reused so a stamp allocates nothing.
+    cov: Vec<f32>,
+    alpha: Vec<f32>,
+    row_span: Vec<(i32, i32)>,
+    base: Vec<u32>,
+    out: Vec<u32>,
+}
+
+/// Distance between stamps (px).
+fn spacing_px(st: &Style, size: f64) -> f64 {
+    (st.spacing * size).max(0.5)
+}
+
 impl Dabs {
     fn new(w: i32, h: i32) -> Self {
+        let tw = (w + TILE - 1) / TILE;
+        let th = (h + TILE - 1) / TILE;
         Dabs {
             w,
             h,
-            cover: vec![0; w.max(0) as usize * h.max(0) as usize],
+            tw,
+            acc: (0..(tw.max(0) * th.max(0))).map(|_| None).collect(),
             last: None,
-            levels: vec![Vec::new(); 129],
+            remain: 0.0,
             mask: None,
-            lut: [0; 256],
-            lut_strength: -1.0,
+            flow_lut: Vec::new(),
+            lut_key: 0,
             heading: 0.0,
             has_heading: false,
             rng: random_seed(),
+            cov: Vec::new(),
+            alpha: Vec::new(),
+            row_span: Vec::new(),
+            base: Vec::new(),
+            out: Vec::new(),
         }
     }
 
@@ -462,126 +418,951 @@ impl Dabs {
             let cur = Dab { angle, ..cur };
             self.stamp(doc, st, cur);
             self.last = Some(cur);
+            self.remain = spacing_px(st, cur.size);
             return;
         };
         let dist = (cur.x - prev.x).hypot(cur.y - prev.y);
-        if dist < 0.25 && (cur.size - prev.size).abs() < 0.5 && (cur.strength - prev.strength).abs() < 0.02 {
-            return; // nothing visible would change (`last` stays: slow drift adds up to a move)
+        if dist < 1e-3 {
+            return; // no movement, no stamps (the next real move starts from `prev`)
         }
-        // Fractional spacing keeps soft edges continuous without oversampling huge brushes.
-        let step = (prev.size.min(cur.size) * 0.08).max(0.5);
-        let n = (dist / step).ceil().max(1.0) as i32;
         if turns && st.direction == BrushDirection::Follow {
             self.follow(cur.x - prev.x, cur.y - prev.y);
         }
-        for k in 1..=n {
-            let t = k as f64 / n as f64;
+        // Stamps go at exact distances along the path: `at` is how far along this segment the
+        // next one is, and what is left over carries into the next segment.
+        let mut at = self.remain;
+        let mut count = 0;
+        while at <= dist && count < MAX_STAMPS_PER_SEGMENT {
+            let t = at / dist;
             let lerp = |a: f64, b: f64| a + (b - a) * t;
+            let size = lerp(prev.size, cur.size);
             let angle = match (turns, st.direction) {
                 (true, BrushDirection::Random) => self.random_angle(),
                 (true, BrushDirection::Follow) => self.heading,
                 _ => 0.0,
             };
-            self.stamp(
-                doc,
-                st,
-                Dab { x: lerp(prev.x, cur.x), y: lerp(prev.y, cur.y), size: lerp(prev.size, cur.size), strength: lerp(prev.strength, cur.strength), angle },
-            );
+            self.stamp(doc, st, Dab { x: lerp(prev.x, cur.x), y: lerp(prev.y, cur.y), size, strength: lerp(prev.strength, cur.strength), angle });
+            at += spacing_px(st, size);
+            count += 1;
         }
+        self.remain = if count >= MAX_STAMPS_PER_SEGMENT { spacing_px(st, cur.size) } else { at - dist };
         self.last = Some(cur);
     }
 
     fn stamp(&mut self, doc: &mut Doc, st: &Style, d: Dab) {
         let size = brush_px(d.size);
         let half = size as f64 * 0.5;
-        let left = d.x - half;
-        let top = d.y - half;
-        let strength = (st.alpha as f64 * d.strength).clamp(0.0, 255.0);
-        if strength < 0.5 {
+        let strength = d.strength.clamp(0.0, 1.0) as f32;
+        if strength <= 0.0 {
             return;
         }
-        if strength != self.lut_strength {
-            // Quantise to two alpha levels: substantially smoother than the old four-level LUT.
-            for c in 0..256usize {
-                let raw = (c as f64 / 255.0 * strength).round() as u32;
-                self.lut[c] = (((raw + 1) / 2) * 2).min(255) as u8;
-            }
-            self.lut_strength = strength;
-        }
-
-        let turned = d.angle != 0.0;
         let (sin, cos) = d.angle.sin_cos();
-        let mask = if !turned && size <= MASK_MAX {
-            let stale = self.mask.as_ref().map_or(true, |(s, roundness, hardness, _)| {
-                *s != size || *roundness != st.roundness || *hardness != st.hardness
-            });
-            if stale {
-                self.mask = Some((size, st.roundness, st.hardness, build_mask(size, st.roundness, st.hardness)));
-            }
-            self.mask.take()
-        } else {
-            None
-        };
-
         // The pixel bounds include fractional edge pixels. A turned square extends further by
         // half * (|cos| + |sin|); its individual coverage is sampled in the brush's own axes.
-        let (bx0, by0, bx1, by1) = if turned {
+        let (bx0, by0, bx1, by1) = if d.angle != 0.0 {
             let e = half * (cos.abs() + sin.abs());
             ((d.x - e).floor() as i32, (d.y - e).floor() as i32, (d.x + e).ceil() as i32, (d.y + e).ceil() as i32)
         } else {
+            let (left, top) = (d.x - half, d.y - half);
             (left.floor() as i32, top.floor() as i32, (left + size as f64).ceil() as i32, (top + size as f64).ceil() as i32)
         };
-        for spans in &mut self.levels {
-            spans.clear();
+        let r = IRect { x0: bx0.max(0), y0: by0.max(0), x1: bx1.min(self.w), y1: by1.min(self.h) };
+        if r.x0 >= r.x1 || r.y0 >= r.y1 {
+            return;
         }
-        for y in by0.max(0)..by1.min(self.h) {
-            for x in bx0.max(0)..bx1.min(self.w) {
-                let cov = match &mask {
-                    Some((_, _, _, samples)) => sample_mask(
-                        samples,
-                        size * MASK_SCALE,
-                        (x as f64 + 0.5 - left) * MASK_SCALE as f64 - 0.5,
-                        (y as f64 + 0.5 - top) * MASK_SCALE as f64 - 0.5,
-                    ),
-                    None => {
-                        // Four subpixel samples antialias both hard edges and rotated/large brushes.
-                        let mut coverage = 0.0;
-                        for oy in [0.25, 0.75] {
-                            for ox in [0.25, 0.75] {
-                                let (dx, dy) = (x as f64 + ox - d.x, y as f64 + oy - d.y);
-                                let (u, v) = if turned {
-                                    ((dx * cos + dy * sin) / half, (-dx * sin + dy * cos) / half)
-                                } else {
-                                    (dx / half, dy / half)
-                                };
-                                coverage += dab_coverage(u, v, st.roundness, st.hardness) * 0.25;
-                            }
+        let bw = (r.x1 - r.x0) as usize;
+        let bh = (r.y1 - r.y0) as usize;
+
+        let mut cov = std::mem::take(&mut self.cov);
+        coverage(st, &d, size, r, &mut self.mask, &mut cov);
+
+        // Raise the stroke alpha under the stamp, remembering what changed on each row.
+        let flow = st.flow.clamp(0.01, 1.0) as f32;
+        if flow < 1.0 && (self.lut_key != st.spacing.to_bits() || self.flow_lut.is_empty()) {
+            // Closer stamps overlap more, so each is scaled to keep the build-up per distance
+            // the same whatever the spacing.
+            let k = (st.spacing / DEFAULT_SPACING).clamp(0.25, 25.0);
+            self.flow_lut = (0..1024).map(|i| (1.0 - (1.0 - i as f64 / 1023.0).powf(k)) as f32).collect();
+            self.lut_key = st.spacing.to_bits();
+        }
+        let mut alpha = std::mem::take(&mut self.alpha);
+        alpha.clear();
+        alpha.resize(bw * bh, 0.0);
+        let mut spans = std::mem::take(&mut self.row_span);
+        spans.clear();
+        spans.resize(bh, (i32::MAX, i32::MIN));
+        let inv = 1.0 / 65535.0;
+        let tw = self.tw;
+        for y in r.y0..r.y1 {
+            let ry = (y - r.y0) as usize;
+            let mut x = r.x0;
+            while x < r.x1 {
+                let tx = x / TILE;
+                let seg_end = r.x1.min((tx + 1) * TILE);
+                let tile = self.acc[((y / TILE) * tw + tx) as usize]
+                    .get_or_insert_with(|| vec![0u16; (TILE * TILE) as usize].into_boxed_slice());
+                let row0 = ((y % TILE) * TILE) as usize;
+                for xx in x..seg_end {
+                    let i = ry * bw + (xx - r.x0) as usize;
+                    let slot = &mut tile[row0 + (xx % TILE) as usize];
+                    let old = *slot as f32 * inv;
+                    let c = cov[i];
+                    let mut now = old;
+                    if c > 0.0 {
+                        let af = (c * strength).min(1.0) * flow;
+                        let amax = old.max(af);
+                        let raised = if flow >= 1.0 {
+                            amax
+                        } else {
+                            let ak = self.flow_lut[(af * 1023.0 + 0.5) as usize];
+                            let built = old + ak * (1.0 - old);
+                            amax + (built - amax) * (1.0 - flow)
+                        };
+                        let q = (raised.min(1.0) * 65535.0 + 0.5) as u16;
+                        if q > *slot {
+                            *slot = q;
+                            now = q as f32 * inv;
+                            let s = &mut spans[ry];
+                            s.0 = s.0.min(xx);
+                            s.1 = s.1.max(xx + 1);
                         }
-                        (coverage * 255.0).round().clamp(0.0, 255.0) as u8
                     }
-                };
-                if cov == 0 {
+                    alpha[i] = now;
+                }
+                x = seg_end;
+            }
+        }
+
+        // Repaint what changed, from the pixels the stroke started on.
+        let paint = Paint::new(st.paint_mode, st.pixel, st.direct);
+        let opacity = st.alpha as f32 / 255.0;
+        let mut base = std::mem::take(&mut self.base);
+        let mut out = std::mem::take(&mut self.out);
+        for y in r.y0..r.y1 {
+            let ry = (y - r.y0) as usize;
+            let (xa, xb) = spans[ry];
+            if xa >= xb {
+                continue;
+            }
+            let n = (xb - xa) as usize;
+            base.clear();
+            base.resize(n, 0);
+            doc.read_row(y, xa, &mut base, true);
+            let from = ry * bw + (xa - r.x0) as usize;
+            out.clear();
+            for i in 0..n {
+                let a = alpha[from + i] * opacity;
+                out.push(if a < 0.001 { base[i] } else { pack(paint.over(base[i], a), dither(xa + i as i32, y)) });
+            }
+            doc.write_row(y, xa, &out);
+        }
+        self.cov = cov;
+        self.alpha = alpha;
+        self.row_span = spans;
+        self.base = base;
+        self.out = out;
+    }
+}
+
+// ---- the Blend tool ---------------------------------------------------------------------------
+
+/// Biggest blend brush (px). Its working region is a few floats per pixel (16 MB per megapixel).
+const SMUDGE_MAX: i32 = 1024;
+
+/// Rows below this many pixels are processed on one thread: waking the pool would cost more.
+const PARALLEL_MIN_AREA: usize = 24 * 1024;
+
+/// The carried paint is kept on a grid of at most about this many cells across, however big the
+/// brush: small brushes keep every pixel, big ones carry a coarser (and cheaper, silkier) picture.
+const GRID_TARGET: i32 = 96;
+
+/// The stamps of one pointer movement are laid down together on one float working region (read
+/// from the canvas once, rounded and written back once). A batch ends before its region would
+/// cover more than this many pixels, or hold more than `BATCH_MAX_STAMPS` stamps.
+const BATCH_MAX_AREA: i64 = 400_000;
+const BATCH_MAX_STAMPS: usize = 48;
+
+/// Canvas pixels per cell of the carried paint.
+fn cell_for(size: i32) -> i32 {
+    ((size + GRID_TARGET - 1) / GRID_TARGET).max(1)
+}
+
+/// Cells across the carried paint (one spare so a brush between cells is still covered).
+fn grid_dim(size: i32, cell: i32) -> usize {
+    (size as usize).div_ceil(cell as usize) + 1
+}
+
+/// How fast the paint on the brush slides back along it, as a fraction of the brush's own speed.
+/// 1 would leave every bit of paint where it was picked up (nothing is dragged); 0 would freeze
+/// it to the brush (a tube of the first colour, forever). A longer `length` drags further.
+fn slide(length: f64) -> f32 {
+    (0.30 - 0.25 * length.clamp(0.0, 1.0)) as f32
+}
+
+/// Bilinear sample of a `w` x `h` picture; `u`, `v` are cell indices (cell i has its centre at
+/// i), clamped to the picture.
+fn sample_img(img: &[[f32; 4]], w: usize, h: usize, u: f64, v: f64) -> [f32; 4] {
+    let u = u.clamp(0.0, (w - 1) as f64);
+    let v = v.clamp(0.0, (h - 1) as f64);
+    let (x0, y0) = (u as usize, v as usize);
+    let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
+    let (tx, ty) = ((u - x0 as f64) as f32, (v - y0 as f64) as f32);
+    let (a, b, c, d) = (img[y0 * w + x0], img[y0 * w + x1], img[y1 * w + x0], img[y1 * w + x1]);
+    let mut out = [0.0f32; 4];
+    for k in 0..4 {
+        let top = a[k] + (b[k] - a[k]) * tx;
+        let bottom = c[k] + (d[k] - c[k]) * tx;
+        out[k] = top + (bottom - top) * ty;
+    }
+    out
+}
+
+/// The working picture under one grid cell: the mean of `n` x `n` bilinear taps spread over the
+/// cell (a cheap box filter, so a coarse grid is not aliased). `(cx, cy)` is the cell's centre in
+/// canvas pixels, `rg` the region `work` holds (`rw` x `rh`); taps beyond it clamp to its edge.
+fn tap_avg(work: &[[f32; 4]], rw: usize, rh: usize, rg: IRect, cx: f64, cy: f64, cell: f64, n: usize) -> [f32; 4] {
+    let (ox, oy) = (rg.x0 as f64 + 0.5, rg.y0 as f64 + 0.5);
+    let nf = n as f64;
+    let mut sum = [0.0f32; 4];
+    for b in 0..n {
+        let v = cy + ((b as f64 + 0.5) / nf - 0.5) * cell - oy;
+        for a in 0..n {
+            let u = cx + ((a as f64 + 0.5) / nf - 0.5) * cell - ox;
+            let s = sample_img(work, rw, rh, u, v);
+            for k in 0..4 {
+                sum[k] += s[k];
+            }
+        }
+    }
+    let inv = 1.0 / (n * n) as f32;
+    for k in 0..4 {
+        sum[k] *= inv;
+    }
+    sum
+}
+
+/// A box blur along the rows of a `w` x `h` picture (radius `r`, clamped at its edges), with a
+/// running sum: the cost does not depend on the radius.
+fn box_h(src: &[[f32; 4]], w: usize, h: usize, r: usize, dst: &mut Vec<[f32; 4]>) {
+    dst.clear();
+    dst.resize(w * h, [0.0; 4]);
+    let inv = 1.0 / (2 * r + 1) as f32;
+    let (last, ri) = (w as isize - 1, r as isize);
+    for y in 0..h {
+        let row = &src[y * w..(y + 1) * w];
+        let out = &mut dst[y * w..(y + 1) * w];
+        let mut sum = [0.0f32; 4];
+        for k in -ri..=ri {
+            let p = row[k.clamp(0, last) as usize];
+            for c in 0..4 {
+                sum[c] += p[c];
+            }
+        }
+        for x in 0..w {
+            for c in 0..4 {
+                out[x][c] = sum[c] * inv;
+            }
+            let add = row[(x as isize + ri + 1).clamp(0, last) as usize];
+            let sub = row[(x as isize - ri).clamp(0, last) as usize];
+            for c in 0..4 {
+                sum[c] += add[c] - sub[c];
+            }
+        }
+    }
+}
+
+/// `box_h` down the columns (one running sum per column, walking the rows in order so memory is
+/// read sequentially).
+fn box_v(src: &[[f32; 4]], w: usize, h: usize, r: usize, dst: &mut Vec<[f32; 4]>) {
+    dst.clear();
+    dst.resize(w * h, [0.0; 4]);
+    let inv = 1.0 / (2 * r + 1) as f32;
+    let (last, ri) = (h as isize - 1, r as isize);
+    let mut sums = vec![[0.0f32; 4]; w];
+    for k in -ri..=ri {
+        let y = k.clamp(0, last) as usize;
+        for x in 0..w {
+            for c in 0..4 {
+                sums[x][c] += src[y * w + x][c];
+            }
+        }
+    }
+    for y in 0..h {
+        for x in 0..w {
+            for c in 0..4 {
+                dst[y * w + x][c] = sums[x][c] * inv;
+            }
+        }
+        let add = (y as isize + ri + 1).clamp(0, last) as usize;
+        let sub = (y as isize - ri).clamp(0, last) as usize;
+        for x in 0..w {
+            for c in 0..4 {
+                sums[x][c] += src[add * w + x][c] - src[sub * w + x][c];
+            }
+        }
+    }
+}
+
+/// What the Blend tool remembers about a pixel it wrote: the byte pixel it stored, and how far
+/// the exact value it meant to store was from it (in 1/127 of a level, per channel).
+#[derive(Clone, Copy, Default)]
+struct Left {
+    px: u32,
+    err: [i8; 4],
+}
+
+/// Scale of `Left::err`: +-127 is a whole level.
+const ERR_SCALE: f32 = 127.0;
+
+/// `Left` for every pixel a blend stroke has written, in tiles allocated where it goes.
+/// Rounding the result of every stamp to bytes would lose (or randomise) every change smaller
+/// than one level, and a smudge is made of exactly such changes. Instead the error is kept and
+/// added back when the pixel is next read, so the stroke works on the exact values and the bytes
+/// are only ever the rounded view of them. The error only counts while the canvas still holds
+/// the byte it belongs to (an undo, a selection that stopped a write, ... all reset it).
+struct Leftovers {
+    tw: i32,
+    tiles: Vec<Option<Box<[Left]>>>,
+}
+
+impl Leftovers {
+    fn new(w: i32, h: i32) -> Self {
+        let tw = (w + TILE - 1) / TILE;
+        let th = (h + TILE - 1) / TILE;
+        Leftovers { tw, tiles: (0..(tw.max(0) * th.max(0))).map(|_| None).collect() }
+    }
+
+    fn tile(&self, tx: i32, ty: i32) -> Option<&[Left]> {
+        self.tiles.get((ty * self.tw + tx) as usize).and_then(|t| t.as_deref())
+    }
+
+    fn tile_mut(&mut self, tx: i32, ty: i32) -> &mut [Left] {
+        self.tiles[(ty * self.tw + tx) as usize]
+            .get_or_insert_with(|| vec![Left::default(); (TILE * TILE) as usize].into_boxed_slice())
+    }
+}
+
+/// The exact premultiplied value (0..=255 floats) behind the byte pixel `p`, given what was left
+/// over when it was written.
+#[inline]
+fn exact_pixel(p: u32, left: Left) -> [f32; 4] {
+    let [r, g, b, a] = p.to_ne_bytes();
+    let mut v = [r as f32, g as f32, b as f32, a as f32];
+    if left.px == p {
+        for k in 0..4 {
+            v[k] += left.err[k] as f32 * (1.0 / ERR_SCALE);
+        }
+    }
+    v
+}
+
+/// Round an exact premultiplied value to the nearest byte pixel (plain rounding, nothing random)
+/// and report what the rounding left over. Colour is never above alpha.
+#[inline]
+fn quantize(v: [f32; 4]) -> Left {
+    let a = (v[3] + 0.5).floor().clamp(0.0, 255.0);
+    let mut px = [0u8; 4];
+    let mut err = [0i8; 4];
+    for k in 0..3 {
+        let c = (v[k] + 0.5).floor().clamp(0.0, a);
+        px[k] = c as u8;
+        err[k] = ((v[k] - c) * ERR_SCALE).round().clamp(-ERR_SCALE, ERR_SCALE) as i8;
+    }
+    px[3] = a as u8;
+    err[3] = ((v[3] - a) * ERR_SCALE).round().clamp(-ERR_SCALE, ERR_SCALE) as i8;
+    Left { px: u32::from_ne_bytes(px), err }
+}
+
+/// `1 - (1 - x)^e` for `x` in 0..=1 (1024 steps): the share of the way to the carried colour that
+/// one stamp of spacing `e` (in brush sizes) goes where the brush covers a pixel with `x`.
+fn deposit_table(e: f32) -> Vec<f32> {
+    (0..1024).map(|i| (1.0 - (1.0 - i as f64 / 1023.0).powf(e as f64)) as f32).collect()
+}
+
+/// Linear interpolation in a `deposit_table` (it samples `x` in 0..=1 evenly): a plain nearest
+/// lookup is too coarse for the tiny shares a faint stroke or a soft brush edge asks for.
+#[inline]
+fn lookup(table: &[f32], x: f32) -> f32 {
+    let t = x.clamp(0.0, 1.0) * (table.len() - 1) as f32;
+    let i = (t as usize).min(table.len() - 2);
+    table[i] + (table[i + 1] - table[i]) * (t - i as f32)
+}
+
+/// Coverage of a round brush at an offset (`dx`, `dy`) from its centre: exact at any subpixel
+/// position (the same maths as the circle case of `coverage`, but cheap enough to evaluate inside
+/// the parallel laying loop).
+#[inline]
+fn circle_cov(dx: f64, dy: f64, half: f64, hard: bool, soft: f64, inv_half: f64) -> f32 {
+    let dist = (dx * dx + dy * dy).sqrt();
+    if hard {
+        (half - dist + 0.5).clamp(0.0, 1.0) as f32
+    } else {
+        soft_edge((1.0 - dist * inv_half) * soft) as f32
+    }
+}
+
+/// The blend brush's hand (see the module notes).
+struct Smudge {
+    kind: SmudgeKind,
+    space: MixSpace,
+    size: i32,
+    /// Canvas pixels per cell of the carried paint, and cells across it.
+    cell: i32,
+    g: usize,
+    /// What the brush carries, premultiplied in the mixing space: `g * g` cells for Smear (the
+    /// paint on the finger, in brush space), one colour for Mix, nothing for Soften.
+    carry: Vec<[f32; 4]>,
+    /// The carried paint is stale (the kind or the mixing space changed): pick up again.
+    needs_pickup: bool,
+    canvas: (i32, i32),
+    /// Where the last pointer sample was, and how far along the path the next stamp goes.
+    pos: (f64, f64),
+    remain: f64,
+    /// Where the last stamp was (the paint slides back by how far the brush has moved since).
+    last: (f64, f64),
+    /// The rounding error of every pixel written so far (see `Leftovers`).
+    left: Leftovers,
+    mask: Option<Mask>,
+    dep: Vec<f32>,
+    dep_key: u32,
+    /// Coverage of the brush at the centre of every grid cell (the grid never moves relative to
+    /// the brush), and what it was made for.
+    cell_mask: Vec<f32>,
+    cell_key: (i32, i32, u64, u64),
+    // Scratch, reused so a pointer movement allocates (almost) nothing.
+    pts: Vec<(f64, f64)>,
+    cov: Vec<f32>,
+    rows: Vec<u32>,
+    work: Vec<[f32; 4]>,
+    next: Vec<[f32; 4]>,
+    tmp: Vec<[f32; 4]>,
+    tmp2: Vec<[f32; 4]>,
+    blurred: Vec<[f32; 4]>,
+    exact: Vec<[f32; 4]>,
+    out: Vec<u32>,
+}
+
+impl Smudge {
+    /// Pick up the picture under a brush centred on (x, y). Nothing is painted.
+    fn new(doc: &Doc, x: f64, y: f64, size: i32, st: &Style) -> Smudge {
+        let cell = cell_for(size);
+        let mut s = Smudge {
+            kind: st.smudge,
+            space: st.mix_space,
+            size,
+            cell,
+            g: grid_dim(size, cell),
+            carry: Vec::new(),
+            needs_pickup: false,
+            canvas: (doc.width(), doc.height()),
+            pos: (x, y),
+            remain: (size as f64 * st.spacing).max(1.0),
+            last: (x, y),
+            left: Leftovers::new(doc.width(), doc.height()),
+            mask: None,
+            dep: Vec::new(),
+            dep_key: 0,
+            cell_mask: Vec::new(),
+            cell_key: (0, 0, 0, 0),
+            pts: Vec::new(),
+            cov: Vec::new(),
+            rows: Vec::new(),
+            work: Vec::new(),
+            next: Vec::new(),
+            tmp: Vec::new(),
+            tmp2: Vec::new(),
+            blurred: Vec::new(),
+            exact: Vec::new(),
+            out: Vec::new(),
+        };
+        s.reset_carry();
+        s.ensure_cell_mask(st);
+        s.pick_up(doc, x, y);
+        s
+    }
+
+    fn reset_carry(&mut self) {
+        let n = match self.kind {
+            SmudgeKind::Smear => self.g * self.g,
+            SmudgeKind::Mix => 1,
+            SmudgeKind::Soften => 0,
+        };
+        self.carry.clear();
+        self.carry.resize(n, [0.0; 4]);
+    }
+
+    /// The brush changed (pressure resized it, or the editor changed something): keep what is
+    /// carried where that still makes sense.
+    fn retune(&mut self, size: i32, st: &Style) {
+        if st.smudge != self.kind || st.mix_space != self.space {
+            self.kind = st.smudge;
+            self.space = st.mix_space;
+            self.size = size;
+            self.cell = cell_for(size);
+            self.g = grid_dim(size, self.cell);
+            self.reset_carry();
+            self.needs_pickup = true;
+            return;
+        }
+        if size == self.size {
+            return;
+        }
+        let (new_cell, new_g) = (cell_for(size), grid_dim(size, cell_for(size)));
+        if self.kind == SmudgeKind::Smear && !self.needs_pickup {
+            // Resample the carried paint onto the new grid, both centred on the brush.
+            let (old_g, old_cell) = (self.g, self.cell as f64);
+            let mut carry = vec![[0.0f32; 4]; new_g * new_g];
+            for j in 0..new_g {
+                let oy = (j as f64 + 0.5 - new_g as f64 * 0.5) * new_cell as f64;
+                let v = oy / old_cell + old_g as f64 * 0.5 - 0.5;
+                for i in 0..new_g {
+                    let ox = (i as f64 + 0.5 - new_g as f64 * 0.5) * new_cell as f64;
+                    let u = ox / old_cell + old_g as f64 * 0.5 - 0.5;
+                    carry[j * new_g + i] = sample_img(&self.carry, old_g, old_g, u, v);
+                }
+            }
+            self.carry = carry;
+        }
+        self.size = size;
+        self.cell = new_cell;
+        self.g = new_g;
+        if self.kind == SmudgeKind::Smear && self.carry.len() != new_g * new_g {
+            self.reset_carry(); // a pick-up was pending: the old picture has the wrong shape
+        }
+    }
+
+    /// The pixels the brush at (x, y) touches, clipped to the canvas.
+    fn footprint(&self, x: f64, y: f64) -> Option<IRect> {
+        let half = self.size as f64 * 0.5;
+        let (w, h) = self.canvas;
+        let fp = IRect {
+            x0: ((x - half).floor() as i32).max(0),
+            y0: ((y - half).floor() as i32).max(0),
+            x1: ((x - half + self.size as f64).ceil() as i32).min(w),
+            y1: ((y - half + self.size as f64).ceil() as i32).min(h),
+        };
+        if fp.x0 >= fp.x1 || fp.y0 >= fp.y1 {
+            None
+        } else {
+            Some(fp)
+        }
+    }
+
+    /// How far beyond the footprint the canvas is read: the carried grid reaches a cell past the
+    /// brush (and each cell averages taps half a cell either side), the blur reaches its radius.
+    fn margin(&self) -> i32 {
+        match self.kind {
+            SmudgeKind::Soften => self.soften_radius() as i32 + 1,
+            _ => self.cell + 2,
+        }
+    }
+
+    /// The region read for a footprint (or the union of several).
+    fn region_for(&self, fp: IRect) -> IRect {
+        let m = self.margin();
+        let (w, h) = self.canvas;
+        IRect { x0: (fp.x0 - m).max(0), y0: (fp.y0 - m).max(0), x1: (fp.x1 + m).min(w), y1: (fp.y1 + m).min(h) }
+    }
+
+    /// Blur radius (px) of a soften stamp: bigger brushes blur wider.
+    fn soften_radius(&self) -> usize {
+        ((self.size as f64 / 120.0).round() as usize).clamp(1, 3)
+    }
+
+    fn ensure_dep(&mut self, e: f32) {
+        if self.dep_key != e.to_bits() || self.dep.is_empty() {
+            self.dep = deposit_table(e);
+            self.dep_key = e.to_bits();
+        }
+    }
+
+    fn ensure_cell_mask(&mut self, st: &Style) {
+        let key = (self.size, self.cell, st.roundness.to_bits(), st.hardness.to_bits());
+        if self.cell_key == key && self.cell_mask.len() == self.g * self.g {
+            return;
+        }
+        let (g, cellf, half) = (self.g, self.cell as f64, self.size as f64 * 0.5);
+        self.cell_mask.clear();
+        for j in 0..g {
+            let ry = ((j as f64 + 0.5) - g as f64 * 0.5) * cellf / half;
+            for i in 0..g {
+                let rx = ((i as f64 + 0.5) - g as f64 * 0.5) * cellf / half;
+                self.cell_mask.push(dab_coverage(rx, ry, st.roundness, st.hardness) as f32);
+            }
+        }
+        self.cell_key = key;
+    }
+
+    /// Read the region into `rows` (as stored) and `work` (the exact values, in the mixing space).
+    fn load(&mut self, doc: &Doc, rg: IRect) {
+        let rw = (rg.x1 - rg.x0) as usize;
+        let rh = (rg.y1 - rg.y0) as usize;
+        self.rows.clear();
+        self.rows.resize(rw * rh, 0);
+        for (j, y) in (rg.y0..rg.y1).enumerate() {
+            doc.read_row(y, rg.x0, &mut self.rows[j * rw..(j + 1) * rw], false);
+        }
+        self.work.clear();
+        self.work.resize(rw * rh, [0.0; 4]);
+        let (rows, left, space) = (&self.rows, &self.left, self.space);
+        let conv = |j: usize, out: &mut [[f32; 4]]| {
+            let y = rg.y0 + j as i32;
+            let ty = y / TILE;
+            let row0 = ((y % TILE) * TILE) as usize;
+            let src = &rows[j * rw..(j + 1) * rw];
+            let mut x = rg.x0;
+            while x < rg.x1 {
+                let tx = x / TILE;
+                let seg_end = rg.x1.min((tx + 1) * TILE);
+                let tile = left.tile(tx, ty);
+                for xx in x..seg_end {
+                    let i = (xx - rg.x0) as usize;
+                    let l = tile.map_or_else(Left::default, |t| t[row0 + (xx % TILE) as usize]);
+                    out[i] = space.to_work_f(exact_pixel(src[i], l));
+                }
+                x = seg_end;
+            }
+        };
+        if rw * rh >= PARALLEL_MIN_AREA {
+            par_chunks(&mut self.work, rw, &conv);
+        } else {
+            for (j, out) in self.work.chunks_mut(rw).enumerate() {
+                conv(j, out);
+            }
+        }
+    }
+
+    /// The colour a Mix brush wants to carry: the mean of the canvas under the brush, weighted
+    /// by the brush's coverage and by how far ahead (along `dir`) each cell is. Weighting the
+    /// leading side matters: the trailing side has just been painted with the carried colour
+    /// itself, and averaging that in would make the brush hold on to the colour it started with.
+    fn mix_target(&self, rg: IRect, x: f64, y: f64, dir: (f64, f64)) -> Option<[f32; 4]> {
+        let (g, cellf, half) = (self.g, self.cell as f64, self.size as f64 * 0.5);
+        let (rw, rh) = ((rg.x1 - rg.x0) as usize, (rg.y1 - rg.y0) as usize);
+        let (gl, gt) = (x - g as f64 * cellf * 0.5, y - g as f64 * cellf * 0.5);
+        let taps = (self.cell as usize).clamp(1, 3);
+        let mut sum = [0.0f32; 4];
+        let mut total = 0.0f32;
+        for j in 0..g {
+            let cy = gt + (j as f64 + 0.5) * cellf;
+            for i in 0..g {
+                let m = self.cell_mask[j * g + i];
+                if m <= 0.0 {
                     continue;
                 }
-                let alpha = self.lut[cov as usize];
-                let i = y as usize * self.w as usize + x as usize;
-                if alpha == 0 || alpha <= self.cover[i] {
+                let cx = gl + (i as f64 + 0.5) * cellf;
+                let t = (((cx - x) * dir.0 + (cy - y) * dir.1) / half).clamp(-1.0, 1.0);
+                let lead = (0.5 + 0.5 * t) as f32;
+                let w = m * (lead * lead + 0.02);
+                let under = tap_avg(&self.work, rw, rh, rg, cx, cy, cellf, taps);
+                for k in 0..4 {
+                    sum[k] += under[k] * w;
+                }
+                total += w;
+            }
+        }
+        if total <= 0.0 {
+            return None;
+        }
+        for k in 0..4 {
+            sum[k] /= total;
+        }
+        Some(sum)
+    }
+
+    /// Fill the carried paint from the canvas under the brush (the start of a stroke, or after the
+    /// settings it depends on changed). Nothing is painted.
+    fn pick_up(&mut self, doc: &Doc, x: f64, y: f64) {
+        self.needs_pickup = false;
+        self.last = (x, y);
+        if self.kind == SmudgeKind::Soften {
+            return;
+        }
+        let Some(fp) = self.footprint(x, y) else {
+            self.needs_pickup = true; // not on the canvas yet: try again at the next stamp
+            return;
+        };
+        let rg = self.region_for(fp);
+        self.load(doc, rg);
+        if self.kind == SmudgeKind::Mix {
+            self.carry[0] = self.mix_target(rg, x, y, (0.0, 0.0)).unwrap_or([0.0; 4]);
+            return;
+        }
+        let (g, cellf) = (self.g, self.cell as f64);
+        let (rw, rh) = ((rg.x1 - rg.x0) as usize, (rg.y1 - rg.y0) as usize);
+        let (gl, gt) = (x - g as f64 * cellf * 0.5, y - g as f64 * cellf * 0.5);
+        let taps = (self.cell as usize).clamp(1, 3);
+        for j in 0..g {
+            let cy = gt + (j as f64 + 0.5) * cellf;
+            for i in 0..g {
+                let cx = gl + (i as f64 + 0.5) * cellf;
+                self.carry[j * g + i] = tap_avg(&self.work, rw, rh, rg, cx, cy, cellf, taps);
+            }
+        }
+    }
+
+    /// Lay down the stamps `pts` (canvas positions, in order). `strength` is the opacity setting
+    /// (0..=1) and `e` the stamp spacing in brush sizes.
+    fn run(&mut self, doc: &mut Doc, st: &Style, pts: &[(f64, f64)], strength: f32, e: f64) {
+        let mut start = 0;
+        if self.needs_pickup {
+            let Some(&(x, y)) = pts.first() else { return };
+            self.ensure_cell_mask(st);
+            self.pick_up(&*doc, x, y);
+            start = 1;
+        }
+        self.ensure_cell_mask(st);
+        self.ensure_dep(e as f32);
+        let mut i = start;
+        while i < pts.len() {
+            // Grow a batch while its region stays a sensible size.
+            let mut end = i;
+            let mut union = IRect::EMPTY;
+            while end < pts.len() && end - i < BATCH_MAX_STAMPS {
+                if let Some(fp) = self.footprint(pts[end].0, pts[end].1) {
+                    let u = union.union(fp);
+                    let area = (u.x1 - u.x0) as i64 * (u.y1 - u.y0) as i64;
+                    if end > i && area > BATCH_MAX_AREA {
+                        break;
+                    }
+                    union = u;
+                }
+                end += 1;
+            }
+            self.batch(doc, st, &pts[i..end], union, strength, e);
+            i = end;
+        }
+    }
+
+    /// One batch: read the region once, stamp every position on the float copy, write back once.
+    fn batch(&mut self, doc: &mut Doc, st: &Style, pts: &[(f64, f64)], union: IRect, strength: f32, e: f64) {
+        if union.x0 >= union.x1 || union.y0 >= union.y1 {
+            if let Some(&p) = pts.last() {
+                self.last = p; // off the canvas: nothing to read or write
+            }
+            return;
+        }
+        let rg = self.region_for(union);
+        self.load(&*doc, rg);
+        for &(x, y) in pts {
+            self.stamp(st, rg, x, y, strength, e);
+        }
+        self.flush(doc, union, rg);
+    }
+
+    /// Paint on the brush slides back along it as the brush moves (see `slide`), and where the
+    /// brush is touching the canvas the two exchange paint: the carried paint moves towards what
+    /// it is touching by `1 - keep` (more towards the rim, where contact is light, so fresh
+    /// canvas keeps entering at the front and flowing back through the brush).
+    fn update_grid(&mut self, rg: IRect, x: f64, y: f64, mdx: f64, mdy: f64, keep: f32, slide: f32) {
+        let g = self.g;
+        let cellf = self.cell as f64;
+        let (sx, sy) = (mdx * slide as f64 / cellf, mdy * slide as f64 / cellf);
+        if sx.abs() > 1e-9 || sy.abs() > 1e-9 {
+            self.next.clear();
+            self.next.resize(g * g, [0.0; 4]);
+            for j in 0..g {
+                for i in 0..g {
+                    self.next[j * g + i] = sample_img(&self.carry, g, g, i as f64 + sx, j as f64 + sy);
+                }
+            }
+            std::mem::swap(&mut self.carry, &mut self.next);
+        }
+        let (rw, rh) = ((rg.x1 - rg.x0) as usize, (rg.y1 - rg.y0) as usize);
+        let (gl, gt) = (x - g as f64 * cellf * 0.5, y - g as f64 * cellf * 0.5);
+        let taps = (self.cell as usize).clamp(1, 3);
+        for j in 0..g {
+            let cy = gt + (j as f64 + 0.5) * cellf;
+            for i in 0..g {
+                let m = self.cell_mask[j * g + i];
+                let om = 1.0 - m;
+                let a = m * (1.0 - keep) + om * om * om * om;
+                if a <= 0.0 {
                     continue;
                 }
-                self.cover[i] = alpha;
-                let spans = &mut self.levels[(alpha as usize + 1) / 2];
-                match spans.last_mut() {
-                    Some(span) if span.0 == y && span.2 == x => span.2 = x + 1,
-                    _ => spans.push((y, x, x + 1)),
+                let cx = gl + (i as f64 + 0.5) * cellf;
+                let under = tap_avg(&self.work, rw, rh, rg, cx, cy, cellf, taps);
+                let c = &mut self.carry[j * g + i];
+                for k in 0..4 {
+                    c[k] += (under[k] - c[k]) * a;
                 }
             }
         }
-        if !turned {
-            self.mask = mask;
+    }
+
+    /// One stamp centred on (x, y), on the working region `rg`: update what is carried from the
+    /// canvas, then lay it down through the brush edge.
+    fn stamp(&mut self, st: &Style, rg: IRect, x: f64, y: f64, strength: f32, e: f64) {
+        let Some(fp) = self.footprint(x, y) else {
+            self.last = (x, y);
+            return;
+        };
+        let (mdx, mdy) = (x - self.last.0, y - self.last.1);
+        self.last = (x, y);
+        let rw = (rg.x1 - rg.x0) as usize;
+        let (fw, fh) = ((fp.x1 - fp.x0) as usize, (fp.y1 - fp.y0) as usize);
+        let half = self.size as f64 * 0.5;
+        let circle = st.roundness >= 1.0;
+        if !circle {
+            let d = Dab { x, y, size: self.size as f64, strength: 1.0, angle: 0.0 };
+            coverage(st, &d, self.size, fp, &mut self.mask, &mut self.cov);
         }
-        for (level, spans) in self.levels.iter().enumerate() {
-            if !spans.is_empty() {
-                doc.paint_alpha(spans, Ink { alpha: (level * 2).min(255) as u8, ..st.ink() });
+
+        // How much of the carried paint is kept, per stamp: `length` per brush size travelled.
+        let keep = (st.length.clamp(0.0, 1.0)).powf(e) as f32;
+        let travelled = mdx.hypot(mdy);
+        let dir = if travelled > 1e-9 { (mdx / travelled, mdy / travelled) } else { (0.0, 0.0) };
+        let kind = self.kind;
+        let mut sb = fp; // the part of the region the soften blur was made for
+        let mut sw = 0usize;
+        match kind {
+            SmudgeKind::Smear => self.update_grid(rg, x, y, mdx, mdy, keep, slide(st.length)),
+            SmudgeKind::Mix => {
+                if let Some(target) = self.mix_target(rg, x, y, dir) {
+                    let c = &mut self.carry[0];
+                    for k in 0..4 {
+                        c[k] += (target[k] - c[k]) * (1.0 - keep);
+                    }
+                }
+            }
+            SmudgeKind::Soften => {
+                let r = self.soften_radius();
+                let ri = r as i32;
+                sb = IRect { x0: (fp.x0 - ri).max(rg.x0), y0: (fp.y0 - ri).max(rg.y0), x1: (fp.x1 + ri).min(rg.x1), y1: (fp.y1 + ri).min(rg.y1) };
+                sw = (sb.x1 - sb.x0) as usize;
+                let sh = (sb.y1 - sb.y0) as usize;
+                self.tmp.clear();
+                for yy in sb.y0..sb.y1 {
+                    let s = ((yy - rg.y0) as usize) * rw + (sb.x0 - rg.x0) as usize;
+                    self.tmp.extend_from_slice(&self.work[s..s + sw]);
+                }
+                box_h(&self.tmp, sw, sh, r, &mut self.tmp2);
+                box_v(&self.tmp2, sw, sh, r, &mut self.blurred);
+            }
+        }
+
+        // Lay it down: each pixel moves towards the carried colour by the stamp's share.
+        let g = self.g;
+        let cellf = self.cell as f64;
+        let (gl, gt) = (x - g as f64 * cellf * 0.5, y - g as f64 * cellf * 0.5);
+        let inv_cell = 1.0 / cellf;
+        let hard = st.hardness >= 0.999;
+        let soft = 1.0 / (1.0 - st.hardness.clamp(0.0, 0.999));
+        let inv_half = 1.0 / half;
+        let xoff = (fp.x0 - rg.x0) as usize;
+        let rows_start = (fp.y0 - rg.y0) as usize;
+        let (cov, carry, blurred, dep) = (&self.cov, &self.carry, &self.blurred, &self.dep);
+        let lay = |ri: usize, row: &mut [[f32; 4]]| {
+            let py = fp.y0 + ri as i32;
+            let dy = py as f64 + 0.5 - y;
+            // The two rows of the carried grid this pixel row sits between.
+            let (r0, r1, ty) = if kind == SmudgeKind::Smear {
+                let v = ((py as f64 + 0.5 - gt) * inv_cell - 0.5).clamp(0.0, (g - 1) as f64);
+                let y0 = (v as usize).min(g - 1);
+                let y1 = (y0 + 1).min(g - 1);
+                (&carry[y0 * g..y0 * g + g], &carry[y1 * g..y1 * g + g], (v - y0 as f64) as f32)
+            } else {
+                (&carry[..0], &carry[..0], 0.0f32)
+            };
+            for i in 0..fw {
+                let px = fp.x0 + i as i32;
+                let c = if circle { circle_cov(px as f64 + 0.5 - x, dy, half, hard, soft, inv_half) } else { cov[ri * fw + i] };
+                if c <= 0.0 {
+                    continue;
+                }
+                let share = lookup(dep, strength * c);
+                if share <= 0.0 {
+                    continue;
+                }
+                let under = row[xoff + i];
+                let carried = match kind {
+                    SmudgeKind::Smear => {
+                        let u = ((px as f64 + 0.5 - gl) * inv_cell - 0.5).clamp(0.0, (g - 1) as f64);
+                        let x0 = (u as usize).min(g - 1);
+                        let x1 = (x0 + 1).min(g - 1);
+                        let tx = (u - x0 as f64) as f32;
+                        let mut v = [0.0f32; 4];
+                        for k in 0..4 {
+                            let top = r0[x0][k] + (r0[x1][k] - r0[x0][k]) * tx;
+                            let bottom = r1[x0][k] + (r1[x1][k] - r1[x0][k]) * tx;
+                            v[k] = top + (bottom - top) * ty;
+                        }
+                        v
+                    }
+                    SmudgeKind::Mix => carry[0],
+                    SmudgeKind::Soften => blurred[((py - sb.y0) as usize) * sw + (px - sb.x0) as usize],
+                };
+                let mut now = under;
+                for k in 0..4 {
+                    now[k] = under[k] + (carried[k] - under[k]) * share;
+                }
+                row[xoff + i] = now;
+            }
+        };
+        let rows = &mut self.work[rows_start * rw..(rows_start + fh) * rw];
+        if fw * fh >= PARALLEL_MIN_AREA {
+            par_chunks(rows, rw, &lay);
+        } else {
+            for (ri, row) in rows.chunks_mut(rw).enumerate() {
+                lay(ri, row);
+            }
+        }
+    }
+
+    /// Round the working region's footprint to bytes (remembering what the rounding left over)
+    /// and write back the rows that changed.
+    fn flush(&mut self, doc: &mut Doc, fp: IRect, rg: IRect) {
+        let rw = (rg.x1 - rg.x0) as usize;
+        let (fw, fh) = ((fp.x1 - fp.x0) as usize, (fp.y1 - fp.y0) as usize);
+        let space = self.space;
+        self.exact.clear();
+        self.exact.resize(fw * fh, [0.0; 4]);
+        {
+            let work = &self.work;
+            let conv = |ri: usize, row: &mut [[f32; 4]]| {
+                let base = ((fp.y0 - rg.y0) as usize + ri) * rw + (fp.x0 - rg.x0) as usize;
+                for i in 0..fw {
+                    row[i] = space.from_work(work[base + i]);
+                }
+            };
+            if fw * fh >= PARALLEL_MIN_AREA {
+                par_chunks(&mut self.exact, fw, &conv);
+            } else {
+                for (ri, row) in self.exact.chunks_mut(fw).enumerate() {
+                    conv(ri, row);
+                }
+            }
+        }
+        self.out.clear();
+        self.out.resize(fw * fh, 0);
+        for j in 0..fh {
+            let src = ((fp.y0 - rg.y0) as usize + j) * rw + (fp.x0 - rg.x0) as usize;
+            self.out[j * fw..(j + 1) * fw].copy_from_slice(&self.rows[src..src + fw]);
+        }
+        for j in 0..fh {
+            let py = fp.y0 + j as i32;
+            let ty = py / TILE;
+            let row0 = ((py % TILE) * TILE) as usize;
+            let mut x = fp.x0;
+            while x < fp.x1 {
+                let tx = x / TILE;
+                let seg_end = fp.x1.min((tx + 1) * TILE);
+                let tile = self.left.tile_mut(tx, ty);
+                for xx in x..seg_end {
+                    let i = j * fw + (xx - fp.x0) as usize;
+                    let left = quantize(self.exact[i]);
+                    tile[row0 + (xx % TILE) as usize] = left;
+                    self.out[i] = left.px;
+                }
+                x = seg_end;
+            }
+        }
+        for ri in 0..fh {
+            let py = fp.y0 + ri as i32;
+            let src = ((py - rg.y0) as usize) * rw + (fp.x0 - rg.x0) as usize;
+            let row = &self.out[ri * fw..(ri + 1) * fw];
+            if row != &self.rows[src..src + fw] {
+                doc.write_row(py, fp.x0, row);
             }
         }
     }
@@ -590,7 +1371,8 @@ impl Dabs {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tool::{BrushDirection, BrushOpts, Tool};
+    use crate::blend::{BlendMode, MixSpace};
+    use crate::tool::{BrushDirection, BrushOpts, SmudgeKind, Tool};
 
     fn stroke_of(opts: BrushOpts) -> (Doc, Stroke) {
         let mut d = Doc::new(200, 200);
@@ -711,7 +1493,7 @@ mod tests {
         let alpha = |x: i32| d.pixel_at(x, 100).to_ne_bytes()[3];
         assert_eq!(alpha(90), 0, "the fractional edge should not snap outwards");
         assert!(alpha(91) > 0 && alpha(91) < 255, "the first covered pixel should be antialiased");
-        assert_eq!(alpha(100), 255);
+        assert!(alpha(100) >= 254, "the core is (all but) solid: {}", alpha(100));
     }
 
     #[test]
@@ -738,7 +1520,9 @@ mod tests {
         let opts = BrushOpts { opacity_pressure: true, opacity_range: (0.0, 1.0), ..BrushOpts::default() };
         let (mut d, mut s) = stroke_of(opts);
         s.add(&mut d, 50.0, 50.0, 0.5); // half the pressure: half the opacity
-        assert_eq!(d.pixel_at(50, 50).to_ne_bytes()[3], 128);
+        // (Rounding is dithered, so 127.5 may land on either side.)
+        let a = d.pixel_at(50, 50).to_ne_bytes()[3];
+        assert!((a as i32 - 128).abs() <= 1, "{a}");
         let (mut d, mut s) = stroke_of(opts);
         s.add(&mut d, 50.0, 50.0, 1.0);
         assert_eq!(d.pixel_at(50, 50).to_ne_bytes()[3], 255);
@@ -807,5 +1591,319 @@ mod tests {
         s.add(&mut d, 20.0, 100.0, 1.0);
         s.add(&mut d, 180.0, 100.0, 1.0); // one long jump
         assert!((20..=180).all(|x| d.pixel_at(x, 100) != 0));
+    }
+
+    fn alpha_at(d: &Doc, x: i32, y: i32) -> u8 {
+        d.pixel_at(x, y).to_ne_bytes()[3]
+    }
+
+    fn round(opts: BrushOpts) -> BrushOpts {
+        BrushOpts { roundness: 1.0, size_pressure: false, ..opts }
+    }
+
+    #[test]
+    fn flow_below_one_builds_up_and_lower_flow_is_lighter() {
+        let paint = |flow: f64| {
+            let (mut d, mut s) = stroke_of(round(BrushOpts { flow, ..BrushOpts::default() }));
+            for i in 0..60 {
+                s.add(&mut d, 60.0 + i as f64, 100.0, 1.0);
+            }
+            alpha_at(&d, 90, 100)
+        };
+        let (full, mid, low) = (paint(1.0), paint(0.3), paint(0.1));
+        assert_eq!(full, 255);
+        assert!(mid > 100 && mid < 255, "{mid}");
+        assert!(low < mid, "{low} {mid}");
+    }
+
+    #[test]
+    fn opacity_caps_a_stroke_whatever_the_flow() {
+        let mut d = Doc::new(200, 200);
+        d.begin_stroke();
+        let style = Tool::Pen.style().with_opacity(0.4).with_brush(&round(BrushOpts { flow: 0.2, ..BrushOpts::default() }));
+        let mut s = Stroke::new(style);
+        for i in 0..200 {
+            s.add(&mut d, 20.0 + i as f64 * 0.5, 100.0, 1.0);
+            s.add(&mut d, 20.0 + i as f64 * 0.5, 101.0, 1.0);
+        }
+        let a = alpha_at(&d, 70, 100) as i32;
+        assert!(a <= 103, "40% of 255 is 102; got {a}");
+        assert!(a > 60, "{a}");
+    }
+
+    #[test]
+    fn multiply_does_not_multiply_twice_where_a_stroke_overlaps_itself() {
+        let mut d = Doc::white(200, 200);
+        d.begin_stroke();
+        let style = Tool::Pen.style().with_color((128, 128, 128)).with_brush(&round(BrushOpts { mode: BlendMode::Multiply, ..BrushOpts::default() }));
+        let mut s = Stroke::new(style);
+        for i in 0..80 {
+            s.add(&mut d, 50.0 + i as f64 * 0.5, 100.0, 1.0);
+            s.add(&mut d, 90.0 - i as f64 * 0.5, 100.0, 1.0);
+        }
+        let [r, g, b, a] = d.pixel_at(70, 100).to_ne_bytes();
+        // White times grey is the grey, once: not 64.
+        assert!(a == 255 && (r as i32 - 128).abs() <= 1 && (g as i32 - 128).abs() <= 1 && (b as i32 - 128).abs() <= 1, "{r} {g} {b} {a}");
+        assert_eq!(d.pixel_at(5, 5), crate::tool::pixel(255, 255, 255, 255), "elsewhere is untouched");
+    }
+
+    #[test]
+    fn lock_alpha_never_paints_on_blank_paper_and_behind_never_covers() {
+        let red = crate::tool::pixel(220, 30, 30, 255);
+        let blue = (20u8, 40u8, 220u8);
+        let run = |mode: BlendMode| {
+            let mut d = Doc::new(200, 100);
+            d.fill_rect(IRect { x0: 0, y0: 0, x1: 100, y1: 100 }, red);
+            d.begin_stroke();
+            let mut s = Stroke::new(Tool::Pen.style().with_color(blue).with_brush(&round(BrushOpts { mode, ..BrushOpts::default() })));
+            s.add(&mut d, 60.0, 50.0, 1.0);
+            s.add(&mut d, 140.0, 50.0, 1.0);
+            d
+        };
+        let lock = run(BlendMode::LockAlpha);
+        assert_eq!(lock.pixel_at(80, 50).to_ne_bytes()[3], 255);
+        assert_ne!(lock.pixel_at(80, 50), red, "paint went onto the paint");
+        assert_eq!(lock.pixel_at(130, 50), 0, "and none onto the empty paper");
+        let behind = run(BlendMode::Behind);
+        assert_eq!(behind.pixel_at(80, 50), red, "behind leaves what is there");
+        assert_eq!(behind.pixel_at(130, 50), crate::tool::pixel(20, 40, 220, 255), "and fills what is empty");
+    }
+
+    #[test]
+    fn a_wide_spacing_leaves_gaps_and_a_default_spacing_does_not() {
+        let line = |spacing: f64| {
+            let (mut d, mut s) = stroke_of(round(BrushOpts { spacing, ..BrushOpts::default() }));
+            s.add(&mut d, 20.0, 100.0, 1.0);
+            s.add(&mut d, 180.0, 100.0, 1.0);
+            d
+        };
+        let dotted = line(1.5);
+        assert_ne!(dotted.pixel_at(20, 100), 0);
+        assert_eq!(dotted.pixel_at(26, 100), 0, "between two dots");
+        assert_ne!(dotted.pixel_at(32, 100), 0);
+        let solid = line(0.3);
+        assert!((20..=180).all(|x| solid.pixel_at(x, 100) != 0));
+    }
+
+    #[test]
+    fn the_line_does_not_depend_on_how_often_the_pointer_was_sampled() {
+        let opts = round(BrushOpts { hardness: 0.3, flow: 0.5, ..BrushOpts::default() });
+        let (mut a, mut sa) = stroke_of(opts);
+        sa.add(&mut a, 30.0, 100.0, 1.0);
+        sa.add(&mut a, 130.0, 100.0, 1.0);
+        let (mut b, mut sb) = stroke_of(opts);
+        for i in 0..=100 {
+            sb.add(&mut b, 30.0 + i as f64, 100.0, 1.0);
+        }
+        let worst = (80..120)
+            .flat_map(|y| (20..140).map(move |x| (x, y)))
+            .map(|(x, y)| (alpha_at(&a, x, y) as i32 - alpha_at(&b, x, y) as i32).abs())
+            .max()
+            .unwrap();
+        assert!(worst <= 2, "stamps at exact distances: {worst}");
+    }
+
+    #[test]
+    fn a_soft_low_opacity_stroke_has_no_rings() {
+        // At 10% opacity there are only 26 alpha levels; dithering must still make the falloff
+        // smooth, with neighbouring pixels never jumping by more than a couple of levels.
+        let mut d = Doc::new(200, 200);
+        d.begin_stroke();
+        let style = Tool::Pen.style().with_opacity(0.1).scaled(8.0).with_brush(&BrushOpts { roundness: 1.0, hardness: 0.0, size_pressure: false, ..BrushOpts::default() });
+        let mut s = Stroke::new(style);
+        s.add(&mut d, 100.0, 100.0, 1.0);
+        let row: Vec<i32> = (40..=100).map(|x| alpha_at(&d, x, 100) as i32).collect();
+        assert!(row.windows(2).all(|w| (w[1] - w[0]).abs() <= 3), "{row:?}");
+        assert!(*row.last().unwrap() >= 24 && row[0] <= 1, "{row:?}");
+    }
+
+    /// Red on the left, blue on the right, opaque.
+    fn red_and_blue(w: i32, edge: i32) -> Doc {
+        let mut d = Doc::new(w, 80);
+        d.fill_rect(IRect { x0: 0, y0: 0, x1: edge, y1: 80 }, crate::tool::pixel(240, 30, 20, 255));
+        d.fill_rect(IRect { x0: edge, y0: 0, x1: w, y1: 80 }, crate::tool::pixel(20, 40, 240, 255));
+        d
+    }
+
+    fn blend_style(opts: BrushOpts) -> Style {
+        Tool::Blend.style().with_brush(&BrushOpts { roundness: 1.0, hardness: 0.4, size_pressure: false, ..opts })
+    }
+
+    #[test]
+    fn a_smear_wears_off_into_what_it_passes() {
+        // The old tool painted a tube of the colour it picked up, forever.
+        let mut d = red_and_blue(300, 100);
+        let mut s = Stroke::new(blend_style(BrushOpts { length: 0.8, ..BrushOpts::default() }));
+        d.begin_stroke();
+        s.add(&mut d, 60.0, 40.0, 1.0);
+        for i in 1..=100 {
+            s.add(&mut d, 60.0 + i as f64 * 2.0, 40.0, 1.0);
+        }
+        d.end_stroke();
+        let red_at = |x: i32| d.pixel_at(x, 40).to_ne_bytes()[0] as i32;
+        assert!(red_at(110) > red_at(250), "{} vs {}", red_at(110), red_at(250));
+        assert!(red_at(250) < 200, "it has mixed into the blue: {}", red_at(250));
+        assert!(red_at(110) > 60, "but it did drag red across the edge: {}", red_at(110));
+    }
+
+    #[test]
+    fn mix_carries_one_smooth_colour() {
+        let mut d = red_and_blue(300, 100);
+        let mut s = Stroke::new(blend_style(BrushOpts { smudge: SmudgeKind::Mix, length: 0.6, ..BrushOpts::default() }));
+        d.begin_stroke();
+        s.add(&mut d, 60.0, 40.0, 1.0);
+        for i in 1..=100 {
+            s.add(&mut d, 60.0 + i as f64 * 2.0, 40.0, 1.0);
+        }
+        assert!(d.end_stroke());
+        // Along the stroke the colour moves smoothly from red towards blue: no pixel jumps.
+        let reds: Vec<i32> = (70..250).map(|x| d.pixel_at(x, 40).to_ne_bytes()[0] as i32).collect();
+        assert!(reds.windows(2).all(|w| (w[1] - w[0]).abs() < 80), "{reds:?}");
+    }
+
+    #[test]
+    fn a_weak_smudge_still_moves_paint() {
+        // Per-stamp changes far below one 8-bit level used to round away to nothing.
+        let mut d = red_and_blue(200, 100);
+        let mut s = Stroke::new(blend_style(BrushOpts::default()).with_opacity(MIN_OPACITY_FOR_TEST));
+        d.begin_stroke();
+        s.add(&mut d, 70.0, 40.0, 1.0);
+        for i in 1..=120 {
+            s.add(&mut d, 70.0 + i as f64, 40.0, 1.0);
+        }
+        assert!(d.end_stroke(), "something changed");
+    }
+
+    const MIN_OPACITY_FOR_TEST: f64 = 0.05;
+
+    #[test]
+    fn soften_blurs_a_hard_edge() {
+        let mut d = Doc::new(200, 80);
+        d.fill_rect(IRect { x0: 0, y0: 0, x1: 200, y1: 80 }, crate::tool::pixel(255, 255, 255, 255));
+        d.fill_rect(IRect { x0: 0, y0: 0, x1: 100, y1: 80 }, crate::tool::pixel(0, 0, 0, 255));
+        let mut s = Stroke::new(blend_style(BrushOpts { smudge: SmudgeKind::Soften, ..BrushOpts::default() }));
+        d.begin_stroke();
+        s.add(&mut d, 70.0, 40.0, 1.0);
+        for i in 1..=60 {
+            s.add(&mut d, 70.0 + i as f64, 40.0, 1.0);
+        }
+        d.end_stroke();
+        let grey = |x: i32| d.pixel_at(x, 40).to_ne_bytes()[0] as i32;
+        assert!(grey(98) > 10, "the dark side got lighter: {}", grey(98));
+        assert!(grey(102) < 245, "the light side got darker: {}", grey(102));
+        assert_eq!(grey(10), 0, "far away is untouched");
+    }
+
+    #[test]
+    fn mixing_space_changes_the_blend() {
+        let run = |space: MixSpace| {
+            let mut d = red_and_blue(300, 100);
+            let mut s = Stroke::new(blend_style(BrushOpts { smudge: SmudgeKind::Mix, mix_space: space, length: 0.3, ..BrushOpts::default() }));
+            d.begin_stroke();
+            s.add(&mut d, 70.0, 40.0, 1.0);
+            for i in 1..=60 {
+                s.add(&mut d, 70.0 + i as f64, 40.0, 1.0);
+            }
+            d.end_stroke();
+            d.pixel_at(100, 40)
+        };
+        let (standard, light) = (run(MixSpace::Standard), run(MixSpace::Light));
+        assert_ne!(standard, light);
+    }
+
+    #[test]
+    fn a_smudge_stays_inside_the_selection() {
+        let mut d = red_and_blue(200, 100);
+        assert!(d.add_lasso(&[(0.0, 0.0), (120.0, 0.0), (120.0, 80.0), (0.0, 80.0)]));
+        let mut s = Stroke::new(blend_style(BrushOpts { length: 0.9, ..BrushOpts::default() }));
+        d.begin_stroke();
+        s.add(&mut d, 70.0, 40.0, 1.0);
+        for i in 1..=100 {
+            s.add(&mut d, 70.0 + i as f64, 40.0, 1.0);
+        }
+        d.end_stroke();
+        assert_eq!(d.pixel_at(150, 40), crate::tool::pixel(20, 40, 240, 255), "outside the selection nothing moved");
+    }
+
+    #[test]
+    fn rounding_keeps_the_exact_value() {
+        for v in [[10.4, 20.5, 30.6, 40.7], [0.0, 0.0, 0.0, 0.3], [255.0, 255.0, 255.0, 255.0], [12.3, 4.9, 0.2, 13.0]] {
+            let left = quantize(v);
+            let back = exact_pixel(left.px, left);
+            for k in 0..4 {
+                assert!((back[k] - v[k]).abs() < 0.01, "{v:?} -> {back:?}");
+            }
+            let [r, g, b, a] = left.px.to_ne_bytes();
+            assert!(r <= a && g <= a && b <= a, "colour above alpha for {v:?}");
+        }
+        // The remembered error only counts while the canvas still holds the byte it belongs to.
+        let left = quantize([10.4, 10.4, 10.4, 255.0]);
+        let other = crate::tool::pixel(11, 10, 10, 255);
+        assert_eq!(exact_pixel(other, left), [11.0, 10.0, 10.0, 255.0]);
+    }
+
+    #[test]
+    fn blending_a_flat_colour_changes_nothing() {
+        // No rounding noise: smudging a flat area must leave every pixel exactly as it was.
+        for kind in [SmudgeKind::Smear, SmudgeKind::Mix, SmudgeKind::Soften] {
+            for space in MixSpace::ALL {
+                let mut d = Doc::new(160, 80);
+                let c = crate::tool::pixel(100, 150, 200, 255);
+                d.fill_rect(IRect { x0: 0, y0: 0, x1: 160, y1: 80 }, c);
+                let mut s = Stroke::new(blend_style(BrushOpts { smudge: kind, mix_space: space, ..BrushOpts::default() }).with_opacity(0.3));
+                d.begin_stroke();
+                s.add(&mut d, 40.0, 40.0, 1.0);
+                for i in 1..=60 {
+                    s.add(&mut d, 40.0 + i as f64, 40.0, 1.0);
+                }
+                assert!(!d.end_stroke(), "a flat colour changed in {space:?}");
+                for x in (0..160).step_by(7) {
+                    assert_eq!(d.pixel_at(x, 40), c, "x = {x} in {space:?}");
+                }
+            }
+        }
+    }
+    #[test]
+    fn a_smear_follows_what_it_passes_not_only_where_it_started() {
+        // Three bands. A brush that keeps the colour it started on would still be painting red at
+        // the far end; this one has long since picked up the green it has been moving through.
+        let mut d = Doc::new(320, 80);
+        let bands = [(0, 100, crate::tool::pixel(240, 30, 20, 255)), (100, 200, crate::tool::pixel(20, 40, 240, 255)), (200, 320, crate::tool::pixel(20, 220, 50, 255))];
+        for (x0, x1, c) in bands {
+            d.fill_rect(IRect { x0, y0: 0, x1, y1: 80 }, c);
+        }
+        let mut s = Stroke::new(blend_style(BrushOpts::default()));
+        d.begin_stroke();
+        s.add(&mut d, 40.0, 40.0, 1.0);
+        for i in 1..=130 {
+            s.add(&mut d, 40.0 + i as f64 * 2.0, 40.0, 1.0);
+        }
+        d.end_stroke();
+        let [r, g, b, _] = d.pixel_at(285, 40).to_ne_bytes();
+        assert!(g > r && g > b, "green by the end: {r} {g} {b}");
+        // And it did drag colour across the first boundary on the way.
+        let [r, _, b, _] = d.pixel_at(115, 40).to_ne_bytes();
+        assert!(r > 20 && b < 240, "red was carried into the blue: {r} {b}");
+    }
+
+    #[test]
+    fn a_blend_does_not_depend_on_how_often_the_pointer_was_sampled() {
+        let run = |steps: i32| {
+            let mut d = red_and_blue(260, 100);
+            let mut s = Stroke::new(blend_style(BrushOpts::default()).with_opacity(0.7));
+            d.begin_stroke();
+            s.add(&mut d, 50.0, 40.0, 1.0);
+            for i in 1..=steps {
+                s.add(&mut d, 50.0 + 160.0 * i as f64 / steps as f64, 40.0, 1.0);
+            }
+            d.end_stroke();
+            (40..220).map(|x| d.pixel_at(x, 40).to_ne_bytes()).collect::<Vec<_>>()
+        };
+        let (coarse, fine) = (run(4), run(160));
+        for (x, (a, b)) in coarse.iter().zip(&fine).enumerate() {
+            for k in 0..4 {
+                assert!((a[k] as i32 - b[k] as i32).abs() <= 4, "x = {}: {a:?} vs {b:?}", x + 40);
+            }
+        }
     }
 }
