@@ -57,11 +57,18 @@ pub fn default_settings() -> [Settings; 3] {
     let mut settings = [Settings::default(); 3];
     // The blend brush starts round and soft, while the pen and eraser keep their original square
     // tips. Resetting Blend should restore this finger-like default, not a hard square.
-    settings[Tool::Blend.index()].brush.roundness = 1.0;
-    settings[Tool::Blend.index()].brush.hardness = 0.4;
+    let blend = &mut settings[Tool::Blend.index()];
+    blend.brush.roundness = 1.0;
+    blend.brush.hardness = 0.4;
+    // Keep carried pigment alive a little longer, while giving the brush a stronger,
+    // independently adjustable colour pickup rate. Linear-light mixing avoids the dull,
+    // dark mid-tones of averaging sRGB channel values.
+    blend.brush.length = 0.68;
+    blend.brush.pickup = 0.72;
+    blend.brush.mix_space = MixSpace::Light;
     // A smudge at full strength drags colour in a hard-edged tube; most of the time a firm but
     // not total push looks better.
-    settings[Tool::Blend.index()].opacity = 0.7;
+    blend.opacity = 0.7;
     settings
 }
 
@@ -163,8 +170,12 @@ pub struct BrushOpts {
     pub spacing: f64,
     /// Blend tool: what it does.
     pub smudge: SmudgeKind,
-    /// Blend tool: how far what it picks up travels before it has worn off (0..=1).
+    /// Blend tool: how far the carried paint travels through the brush before it slides out (0..=1).
     pub length: f64,
+    /// Blend tool: how quickly the brush takes fresh colour from the canvas over one brush-width.
+    /// This is deliberately separate from `length`: pickup controls colour exchange, while length
+    /// controls how far the carried paint is dragged before it slides through the brush.
+    pub pickup: f64,
     /// Blend tool: the colour space it mixes in.
     pub mix_space: MixSpace,
 }
@@ -185,6 +196,7 @@ impl Default for BrushOpts {
             spacing: DEFAULT_SPACING,
             smudge: SmudgeKind::Smear,
             length: 0.5,
+            pickup: 0.72,
             mix_space: MixSpace::Standard,
         }
     }
@@ -306,8 +318,10 @@ pub struct Style {
     pub spacing: f64,
     /// What the Blend tool does.
     pub smudge: SmudgeKind,
-    /// How far the Blend tool's pick-up travels.
+    /// How far the Blend tool's carried paint travels through the brush.
     pub length: f64,
+    /// How quickly the Blend tool picks up fresh canvas colour.
+    pub pickup: f64,
     /// The Blend tool's mixing space.
     pub mix_space: MixSpace,
 }
@@ -334,6 +348,7 @@ impl Tool {
                 spacing: DEFAULT_SPACING,
                 smudge: SmudgeKind::Smear,
                 length: 0.5,
+                pickup: 0.72,
                 mix_space: MixSpace::Standard,
             },
             Tool::Eraser => Style {
@@ -355,6 +370,7 @@ impl Tool {
                 spacing: DEFAULT_SPACING,
                 smudge: SmudgeKind::Smear,
                 length: 0.5,
+                pickup: 0.72,
                 mix_space: MixSpace::Standard,
             },
             Tool::Blend => Style {
@@ -375,8 +391,9 @@ impl Tool {
                 flow: 1.0,
                 spacing: DEFAULT_SPACING,
                 smudge: SmudgeKind::Smear,
-                length: 0.5,
-                mix_space: MixSpace::Standard,
+                length: 0.68,
+                pickup: 0.72,
+                mix_space: MixSpace::Light,
             },
         }
     }
@@ -418,6 +435,7 @@ impl Style {
             spacing: o.spacing.clamp(MIN_SPACING, MAX_SPACING),
             smudge: o.smudge,
             length: o.length.clamp(0.0, 1.0),
+            pickup: o.pickup.clamp(0.0, 1.0),
             mix_space: o.mix_space,
             ..self
         };
@@ -429,8 +447,8 @@ impl Style {
         s
     }
 
-    /// Is this the original brush (a hard square at a fixed opacity)? Then the fast exact
-    /// square engine draws it; anything else goes through the dab engine in stroke.rs.
+    /// Is this the original brush (a hard square at a fixed opacity)? The CPU fallback can draw
+    /// it with the fast exact square engine; when available, large instances use GPU dabs first.
     pub fn is_plain_square(&self) -> bool {
         !self.blend && self.roundness <= 0.0 && self.hardness >= 1.0 && self.opacity_pressure.is_none() && !self.turns() && self.swept()
     }
@@ -454,9 +472,9 @@ impl Style {
         !self.blend && self.direction != BrushDirection::Fixed && self.roundness < 1.0
     }
 
-    /// A hard-edged round (or rounded-square) brush at a fixed opacity per stroke? Convex and
-    /// opaque-edged, so it is swept with the polygon engine (`raster::RoundBrush`), as fast as the
-    /// square. Soft edges and pressure-driven opacity need the dab engine instead.
+    /// A hard-edged round (or rounded-square) brush at a fixed opacity per stroke? Small instances
+    /// can use the swept polygon engine (`raster::RoundBrush`); large ones may use GPU dabs first.
+    /// Soft edges and pressure-driven opacity need the dab engine instead.
     pub fn is_hard_round(&self) -> bool {
         !self.blend && self.roundness > 0.0 && self.hardness >= 1.0 && self.opacity_pressure.is_none() && !self.turns() && self.swept()
     }
@@ -492,52 +510,80 @@ impl Style {
     }
 }
 
-/// Below this roundness the soft falloff of a square-ish brush is blended towards the separable
-/// (per-axis) falloff, which has no diagonal creases (see `dab_coverage`).
+/// Below this roundness the square's separable profile is blended towards the rounded
+/// superellipse's Euclidean-distance profile. This keeps the square's corners soft without
+/// introducing the diagonal creases that a radial fade over a max-norm produces.
 const SQUARE_FALLOFF_BLEND: f64 = 0.5;
 
+/// Approximate the Euclidean distance from an interior point to a superellipse boundary.
+/// The first-order signed-distance estimate `(1 - d) / |grad(d)|` is exact for circles and
+/// very accurate near the outline for intermediate superellipses. Unlike `1 - d` alone, it
+/// measures feather width in screen-space pixels rather than in the shape's non-Euclidean norm.
+#[inline]
+fn superellipse_edge_distance(au: f64, av: f64, roundness: f64, d: f64) -> f64 {
+    if d <= 1e-12 {
+        return 1.0;
+    }
+    let p = 2.0 / roundness.clamp(1e-6, 1.0);
+    // Divide by d before exponentiating; both ratios are in [0, 1], even for very square tips.
+    let q = 2.0 * p - 2.0;
+    let grad = ((au / d).powf(q) + (av / d).powf(q)).sqrt();
+    if grad <= 1e-12 { 1.0 } else { ((1.0 - d) / grad).clamp(0.0, 1.0) }
+}
+
 /// How much of a dab covers the point (u, v) of its footprint, where -1..=1 spans the footprint
-/// both ways. Roundness 0 is the square, 1 the circle, in between a rounded square. Hardness 1
-/// is a hard edge (all or nothing); lower fades from full at the centre to nothing at the edge.
-///
-/// The *outline* of the shape is the superellipse `|u|^p + |v|^p = 1` (p = 2 / roundness), the
-/// same one `raster::RoundBrush` sweeps for hard brushes. The *fade* needs more care: fading by
-/// the distance to the outline (`1 - d`) is right for a circle, but for a square `d` is
-/// `max(|u|, |v|)`, whose contours are squares with sharp corners. A fade built on it is a
-/// pyramid with a crease along both diagonals, which is the "star" a soft square used to show.
-/// A square is instead faded per axis (the product of two 1-D fades): it is flat in the core,
-/// smooth across the diagonals, and its corners fade naturally. Rounded squares blend between
-/// that and the radial fade as they get rounder, so every roundness is continuous.
+/// both ways. Roundness 0 is a square, 1 a circle, and intermediate values are superellipses.
+/// Hardness 1 is a hard edge; lower values fade over a constant *screen-space distance* from the
+/// outline. The square blends from a separable per-axis fade to the superellipse distance field;
+/// this avoids the star-shaped diagonal ridges that appear when a square-ish brush is feathered
+/// using only its implicit superellipse radius.
 pub fn dab_coverage(u: f64, v: f64, roundness: f64, hardness: f64) -> f64 {
     let (au, av) = (u.abs(), v.abs());
-    // 0 at the centre, 1 on the edge.
+    let roundness = roundness.clamp(0.0, 1.0);
+
+    // Implicit radius of the actual footprint. Use a scaled evaluation to avoid underflow for
+    // roundness values close to zero (large superellipse exponents).
     let d = if roundness <= 0.0 {
         au.max(av)
     } else if roundness >= 1.0 {
-        (au * au + av * av).sqrt()
+        au.hypot(av)
     } else {
         let p = 2.0 / roundness;
-        (au.powf(p) + av.powf(p)).powf(1.0 / p)
+        let m = au.max(av);
+        if m <= 1e-12 {
+            0.0
+        } else {
+            m * ((au / m).powf(p) + (av / m).powf(p)).powf(1.0 / p)
+        }
     };
+
     if d > 1.0 {
         return 0.0;
     }
     if hardness >= 1.0 {
         return 1.0;
     }
-    // Width of the fade, in half-brush units (1 = it starts at the centre).
+
+    // Width of the feather in half-brush units (1 = it starts at the centre).
     let w = 1.0 - hardness.clamp(0.0, 0.999);
-    let radial = soft_edge((1.0 - d) / w);
+    let distance = if roundness <= 0.0 {
+        1.0
+    } else {
+        superellipse_edge_distance(au, av, roundness, d)
+    };
+    let rounded = soft_edge(distance / w);
+
     if roundness >= SQUARE_FALLOFF_BLEND {
-        return radial;
+        return rounded;
     }
+
     let separable = soft_edge((1.0 - au) / w) * soft_edge((1.0 - av) / w);
     if roundness <= 0.0 {
         return separable;
     }
-    let m = (roundness / SQUARE_FALLOFF_BLEND).clamp(0.0, 1.0);
-    let m = m * m * (3.0 - 2.0 * m);
-    separable + (radial - separable) * m
+    let t = (roundness / SQUARE_FALLOFF_BLEND).clamp(0.0, 1.0);
+    let blend = t * t * (3.0 - 2.0 * t);
+    separable + (rounded - separable) * blend
 }
 
 /// The soft brush's profile: 0 at the edge (`t` = 0) rising to 1 (`t` >= 1). A quintic
@@ -737,6 +783,33 @@ mod tests {
             assert!((c - prev).abs() < 0.1, "roundness {r}: {prev} -> {c}");
             prev = c;
         }
+    }
+
+    #[test]
+    fn rounded_square_soft_falloff_has_no_diagonal_star_ridges() {
+        for roundness in [0.1, 0.2, 0.35, 0.49, 0.5, 0.65, 0.8, 0.95] {
+            for hardness in [0.0, 0.25, 0.6] {
+                let (a, h) = (0.58, 0.005);
+                let along_diagonal = |offset: f64| {
+                    dab_coverage(a + offset, a - offset, roundness, hardness)
+                };
+                let centre = along_diagonal(0.0);
+                let kink = (along_diagonal(h) - 2.0 * centre + along_diagonal(-h)).abs();
+                assert!(kink < 0.025, "roundness {roundness}, hardness {hardness}: {kink}");
+            }
+        }
+    }
+
+    #[test]
+    fn blend_pickup_is_clamped_and_separate_from_length() {
+        let options = BrushOpts { length: 0.95, pickup: 1.5, ..BrushOpts::default() };
+        let style = Tool::Blend.style().with_brush(&options);
+        assert_eq!(style.length, 0.95);
+        assert_eq!(style.pickup, 1.0);
+        let options = BrushOpts { length: 0.05, pickup: -1.0, ..BrushOpts::default() };
+        let style = Tool::Blend.style().with_brush(&options);
+        assert_eq!(style.length, 0.05);
+        assert_eq!(style.pickup, 0.0);
     }
 
     #[test]

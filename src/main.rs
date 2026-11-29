@@ -65,6 +65,7 @@ mod doc;
 mod effects;
 mod effects_ui;
 mod geometry;
+mod gpu;
 mod io;
 mod names;
 mod perf;

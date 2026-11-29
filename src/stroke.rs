@@ -1,7 +1,8 @@
-//! A stroke in progress. Hard-edged square and round brushes use swept integer shapes: the area
-//! between consecutive samples is filled exactly, with no gaps, and only newly swept pixels are
-//! written. Everything else (soft edges, blend modes, flow, wide spacing, pressure-driven opacity)
-//! uses the dab engine below; the Blend tool has its own engine, `Smudge`.
+//! A stroke in progress. Small hard-edged square and round brushes use swept integer shapes: the
+//! area between consecutive samples is filled exactly, with no gaps, and only newly swept pixels
+//! are written. Large brushes are promoted to the batched WGPU dab engine when a device is ready;
+//! soft edges, blend modes, flow, wide spacing and pressure-driven opacity also use dabs. The Blend
+//! tool has its own engine, `Smudge`.
 //!
 //! The dab engine
 //!   * Stamps are placed at an exact distance along the path (carried across pointer events), so
@@ -23,21 +24,25 @@
 //!         down is therefore always what the brush picked up recently along its path, never a
 //!         frozen copy of what was under it at pointer-down. (`length` makes it slide slower, so
 //!         it is dragged further);
-//!       - it *exchanges paint with the canvas* under it. The share is scaled by the stamp spacing,
-//!         so `length` is the fraction that is left after one brush size of travel. Where contact
-//!         is light (the rim) the exchange is total, which is how fresh canvas enters at the
-//!         front.
+//!       - it *exchanges paint with the canvas* under it. `pickup` sets the exchange rate per
+//!         brush-width of travel, independently of `length` and stamp spacing. Feather cells get
+//!         a small response boost without bypassing the pickup control, avoiding abrupt colour
+//!         resets at the edge.
 //!     The paint is then laid down through the soft brush edge. Because the carried paint is
 //!     smooth and moves, two crossing strokes blend into each other instead of leaving seams.
 //!   * Mix carries one colour instead (a palette knife), picked mostly from the canvas ahead of the
 //!     brush; Soften blurs what is under it.
+//!   * Pickup rate and brush length are independent: pickup controls how quickly fresh canvas
+//!     colour enters the carried paint, while length controls how far that paint travels through
+//!     the brush before it slides out. Pickup is expressed per brush-width of travel, so changing
+//!     spacing does not change the total amount of colour exchanged.
 //!   * It mixes in a chosen colour space (`blend::MixSpace`). The canvas only holds whole 8-bit
 //!     levels, so each pixel it writes remembers how far the exact value was from the byte
 //!     (`Leftovers`) and starts the next stamp from the exact value. A weak smudge therefore
 //!     builds up smoothly instead of rounding away to nothing, with no random noise at all.
-//!   * The stamps of one pointer movement are laid down together on one float copy of the region
-//!     they cover, which is read and converted once and rounded and written once, so a fast
-//!     stroke costs about one pass over the pixels per pointer event, not one per stamp.
+//!   * Stamps are batched over a bounded region. Large brushes get a larger batch budget, so
+//!     overlapping stamps share one canvas read/convert and one byte write instead of repeatedly
+//!     loading and flushing nearly the same megapixel footprint.
 
 use crate::{
     blend::{dither, pack, MixSpace, Paint},
@@ -92,8 +97,22 @@ impl Stroke {
             self.add_blend(doc, x, y, pressure);
             return;
         }
+        // Select the GPU dab engine once, at the beginning of a large-brush stroke. Keeping
+        // that choice stable avoids switching raster semantics halfway through a pressure ramp.
+        // Existing custom/soft brushes already use Dabs and transparently gain the GPU path
+        // whenever an adapter is ready.
+        let stamp_size = brush_px(st.width(pressure));
+        let gpu_stroke = self.dabs.is_some()
+            || (self.last.is_none()
+                && self.round.is_none()
+                && stamp_size >= crate::gpu::MIN_GPU_BRUSH_SIZE
+                && crate::gpu::is_ready());
+        if gpu_stroke {
+            self.dabs.get_or_insert_with(|| Dabs::new(doc.width(), doc.height())).add(doc, &st, x, y, pressure);
+            return;
+        }
         if st.is_hard_round() {
-            let r = IRect::square(x, y, brush_px(st.width(pressure)));
+            let r = IRect::square(x, y, stamp_size);
             if self.last == Some(r) {
                 return; // would change nothing
             }
@@ -142,7 +161,7 @@ impl Stroke {
             let step = (size as f64 * st.spacing).max(1.0);
             // Per-stamp amounts are scaled by the spacing, so the result does not depend on how
             // finely the path happens to be sampled.
-            let e = (step / size as f64).clamp(0.01, 1.0);
+            let e = (step / size as f64).max(0.01);
             let mut pts = std::mem::take(&mut smudge.pts);
             pts.clear();
             let mut at = smudge.remain;
@@ -190,18 +209,28 @@ struct Dab {
 /// Supersampling factor for cached masks. Four coverage samples per output pixel give soft edges
 /// subpixel stability without requiring a high-resolution canvas buffer.
 const MASK_SCALE: i32 = 2;
-/// Biggest brush (px) whose supersampled coverage mask is kept (1 MB at this size).
-const MASK_MAX: i32 = 512;
+/// Biggest brush (px) whose normalized supersampled coverage mask is used.
+const MASK_MAX: i32 = 1024;
+/// Keep a mask at 2x the next power-of-two brush size. Pressure changes within the same size
+/// bucket reuse it, while small brushes don't pay to build a full 2048² mask.
+fn mask_dim(size: i32) -> i32 {
+    // `next_power_of_two` is defined for unsigned integers. Brush sizes are positive here
+    // (and the cached-mask caller caps them at MASK_MAX), but keep the conversion bounded
+    // so an unexpectedly large value cannot wrap back to a negative i32.
+    let bucket = (size.max(32) as u32).next_power_of_two();
+    bucket
+        .saturating_mul(MASK_SCALE as u32)
+        .min(i32::MAX as u32) as i32
+}
 
-/// Coverage samples at the centres of a `size * MASK_SCALE` square mask.
-fn build_mask(size: i32, roundness: f64, hardness: f64) -> Vec<u8> {
-    let dim = size * MASK_SCALE;
-    let half = size as f64 * 0.5;
+/// Coverage samples at the centres of a normalized, supersampled mask.
+fn build_mask(dim: i32, roundness: f64, hardness: f64) -> Vec<u8> {
+    let half = dim as f64 * 0.5;
     let mut cov = vec![0u8; dim as usize * dim as usize];
     for y in 0..dim {
-        let v = (y as f64 + 0.5 - dim as f64 * 0.5) / (MASK_SCALE as f64 * half);
+        let v = (y as f64 + 0.5 - half) / half;
         for x in 0..dim {
-            let u = (x as f64 + 0.5 - dim as f64 * 0.5) / (MASK_SCALE as f64 * half);
+            let u = (x as f64 + 0.5 - half) / half;
             cov[y as usize * dim as usize + x as usize] =
                 (dab_coverage(u, v, roundness, hardness) * 255.0).round() as u8;
         }
@@ -232,7 +261,7 @@ fn sample_mask(mask: &[u8], dim: i32, x: f64, y: f64) -> u8 {
 
 /// A cached supersampled coverage mask for one unturned, non-circular shape.
 struct Mask {
-    size: i32,
+    dim: i32,
     roundness: f64,
     hardness: f64,
     samples: Vec<u8>,
@@ -274,19 +303,29 @@ fn coverage(st: &Style, d: &Dab, size: i32, r: IRect, mask: &mut Option<Mask>, o
     }
 
     if d.angle == 0.0 && size <= MASK_MAX {
-        let stale = mask.as_ref().map_or(true, |m| m.size != size || m.roundness != st.roundness || m.hardness != st.hardness);
+        // The mask is stored in normalized brush coordinates, so nearby pressure sizes reuse it.
+        // Size buckets keep the one-time build proportional to the brush actually being used.
+        let dim = mask_dim(size);
+        let stale = mask.as_ref().map_or(true, |m| {
+            m.dim != dim || m.roundness != st.roundness || m.hardness != st.hardness
+        });
         if stale {
-            *mask = Some(Mask { size, roundness: st.roundness, hardness: st.hardness, samples: build_mask(size, st.roundness, st.hardness) });
+            *mask = Some(Mask {
+                dim,
+                roundness: st.roundness,
+                hardness: st.hardness,
+                samples: build_mask(dim, st.roundness, st.hardness),
+            });
         }
         if let Some(m) = mask.as_ref() {
-            let dim = size * MASK_SCALE;
-            let (left, top) = (d.x - half, d.y - half);
+            let scale = m.dim as f64 / size as f64;
+            let centre = m.dim as f64 * 0.5 - 0.5;
             for y in r.y0..r.y1 {
-                let my = (y as f64 + 0.5 - top) * MASK_SCALE as f64 - 0.5;
+                let my = (y as f64 + 0.5 - d.y) * scale + centre;
                 let start = (y - r.y0) as usize * bw;
                 for i in 0..bw {
-                    let mx = ((r.x0 + i as i32) as f64 + 0.5 - left) * MASK_SCALE as f64 - 0.5;
-                    out[start + i] = sample_mask(&m.samples, dim, mx, my) as f32 * (1.0 / 255.0);
+                    let mx = ((r.x0 + i as i32) as f64 + 0.5 - d.x) * scale + centre;
+                    out[start + i] = sample_mask(&m.samples, m.dim, mx, my) as f32 * (1.0 / 255.0);
                 }
             }
             return;
@@ -348,6 +387,16 @@ struct Dabs {
     row_span: Vec<(i32, i32)>,
     base: Vec<u32>,
     out: Vec<u32>,
+    /// Per-stroke WGPU buffers/pipeline handle (device/context is shared process-wide).
+    gpu: Option<crate::gpu::GpuBrushEngine>,
+    /// Dabs generated by one pointer-movement segment; submitted together to avoid per-dab stalls.
+    batch: Vec<Dab>,
+    /// Reused upload/readback staging arrays for the GPU segment path.
+    gpu_alpha: Vec<u32>,
+    gpu_base: Vec<u32>,
+    gpu_pixels: Vec<u32>,
+    gpu_dabs: Vec<crate::gpu::GpuDab>,
+    gpu_spans: Vec<(i32, i32)>,
 }
 
 /// Distance between stamps (px).
@@ -377,6 +426,13 @@ impl Dabs {
             row_span: Vec::new(),
             base: Vec::new(),
             out: Vec::new(),
+            gpu: None,
+            batch: Vec::new(),
+            gpu_alpha: Vec::new(),
+            gpu_base: Vec::new(),
+            gpu_pixels: Vec::new(),
+            gpu_dabs: Vec::new(),
+            gpu_spans: Vec::new(),
         }
     }
 
@@ -416,7 +472,12 @@ impl Dabs {
             // (The very first stamp has no direction to follow yet: it is upright, or random.)
             let angle = if turns && st.direction == BrushDirection::Random { self.random_angle() } else { 0.0 };
             let cur = Dab { angle, ..cur };
-            self.stamp(doc, st, cur);
+            let mut batch = std::mem::take(&mut self.batch);
+            batch.clear();
+            batch.push(cur);
+            self.stamp_batch(doc, st, &batch);
+            batch.clear();
+            self.batch = batch;
             self.last = Some(cur);
             self.remain = spacing_px(st, cur.size);
             return;
@@ -441,15 +502,275 @@ impl Dabs {
                 (true, BrushDirection::Follow) => self.heading,
                 _ => 0.0,
             };
-            self.stamp(doc, st, Dab { x: lerp(prev.x, cur.x), y: lerp(prev.y, cur.y), size, strength: lerp(prev.strength, cur.strength), angle });
+            let dab = Dab { x: lerp(prev.x, cur.x), y: lerp(prev.y, cur.y), size, strength: lerp(prev.strength, cur.strength), angle };
+            self.batch.push(dab);
             at += spacing_px(st, size);
             count += 1;
         }
         self.remain = if count >= MAX_STAMPS_PER_SEGMENT { spacing_px(st, cur.size) } else { at - dist };
         self.last = Some(cur);
+        if !self.batch.is_empty() {
+            let mut batch = std::mem::take(&mut self.batch);
+            self.stamp_batch(doc, st, &batch);
+            batch.clear();
+            self.batch = batch;
+        }
     }
 
-    fn stamp(&mut self, doc: &mut Doc, st: &Style, d: Dab) {
+    /// Process one complete pointer-movement segment. Large/simple strokes are evaluated by one
+    /// GPU dispatch and one readback; unsupported modes or unavailable devices keep using the
+    /// reference CPU dab implementation below.
+    fn stamp_batch(&mut self, doc: &mut Doc, st: &Style, dabs: &[Dab]) {
+        if dabs.is_empty() {
+            return;
+        }
+        let mut bx0 = i32::MAX;
+        let mut by0 = i32::MAX;
+        let mut bx1 = i32::MIN;
+        let mut by1 = i32::MIN;
+        let mut max_size = 0;
+        for d in dabs.iter().filter(|d| d.strength > 0.0) {
+            let size = brush_px(d.size);
+            max_size = max_size.max(size);
+            let half = size as f64 * 0.5;
+            let (sin, cos) = d.angle.sin_cos();
+            let (x0, y0, x1, y1) = if d.angle != 0.0 {
+                let extent = half * (cos.abs() + sin.abs());
+                ((d.x - extent).floor() as i32, (d.y - extent).floor() as i32,
+                    (d.x + extent).ceil() as i32, (d.y + extent).ceil() as i32)
+            } else {
+                let left = d.x - half;
+                let top = d.y - half;
+                (left.floor() as i32, top.floor() as i32,
+                    (left + size as f64).ceil() as i32, (top + size as f64).ceil() as i32)
+            };
+            bx0 = bx0.min(x0);
+            by0 = by0.min(y0);
+            bx1 = bx1.max(x1);
+            by1 = by1.max(y1);
+        }
+        if max_size == 0 {
+            return;
+        }
+        let r = IRect { x0: bx0.max(0), y0: by0.max(0), x1: bx1.min(self.w), y1: by1.min(self.h) };
+        if r.x0 >= r.x1 || r.y0 >= r.y1 {
+            return;
+        }
+        let bw = (r.x1 - r.x0) as usize;
+        let bh = (r.y1 - r.y0) as usize;
+        let area = bw.saturating_mul(bh);
+        // One compute dispatch has one mask texture. The CPU reference cache can change mask
+        // resolution when pressure crosses a power-of-two size bucket, so keep those mixed-bucket
+        // segments on the CPU rather than subtly changing their edge sampling.
+        let mut mask_bucket = None;
+        let mut mask_buckets_match = true;
+        if st.roundness < 1.0 {
+            for size in dabs.iter()
+                .filter(|dab| dab.angle == 0.0)
+                .map(|dab| brush_px(dab.size))
+                .filter(|size| *size <= MASK_MAX)
+            {
+                let dim = mask_dim(size);
+                if mask_bucket.is_some_and(|old| old != dim) {
+                    mask_buckets_match = false;
+                    break;
+                }
+                mask_bucket = Some(dim);
+            }
+        }
+        let gpu_eligible = mask_buckets_match
+            && max_size >= crate::gpu::MIN_GPU_BRUSH_SIZE
+            && area >= 256
+            && area <= crate::gpu::MAX_GPU_PIXELS
+            && dabs.len() <= crate::gpu::MAX_GPU_DABS
+            && area.saturating_mul(dabs.len()) <= 24_000_000;
+
+        if gpu_eligible {
+            if self.gpu.is_none() {
+                self.gpu = crate::gpu::GpuBrushEngine::try_new();
+            }
+            if self.gpu.is_some() {
+                // The flow response curve is shared by the whole segment.
+                let flow = st.flow.clamp(0.01, 1.0) as f32;
+                if flow < 1.0 && (self.lut_key != st.spacing.to_bits() || self.flow_lut.is_empty()) {
+                    let k = (st.spacing / DEFAULT_SPACING).clamp(0.25, 25.0);
+                    self.flow_lut = (0..1024)
+                        .map(|i| (1.0 - (1.0 - i as f64 / 1023.0).powf(k)) as f32)
+                        .collect();
+                    self.lut_key = st.spacing.to_bits();
+                }
+
+                // Build the normalized mask for this segment. The eligibility check above keeps
+                // all unturned dabs in one CPU-equivalent size bucket.
+                let mask_max = dabs.iter()
+                    .filter(|d| d.angle == 0.0)
+                    .map(|d| brush_px(d.size))
+                    .filter(|size| *size <= MASK_MAX)
+                    .max();
+                if st.roundness < 1.0 {
+                    if let Some(size) = mask_max {
+                        let dim = mask_dim(size);
+                        let stale = self.mask.as_ref().map_or(true, |m| {
+                            m.dim != dim || m.roundness != st.roundness || m.hardness != st.hardness
+                        });
+                        if stale {
+                            self.mask = Some(Mask {
+                                dim,
+                                roundness: st.roundness,
+                                hardness: st.hardness,
+                                samples: build_mask(dim, st.roundness, st.hardness),
+                            });
+                        }
+                    }
+                }
+                let mask_ref = if st.roundness < 1.0 && mask_max.is_some() {
+                    self.mask.as_ref().map(|m| (m.dim, m.samples.as_slice()))
+                } else {
+                    None
+                };
+
+                // Seed the GPU alpha image from the stroke's sparse tiled accumulator.
+                self.gpu_alpha.clear();
+                self.gpu_alpha.resize(area, 0);
+                let tw = self.tw;
+                let mut seed_at = 0usize;
+                for y in r.y0..r.y1 {
+                    let row0 = ((y % TILE) * TILE) as usize;
+                    for x in r.x0..r.x1 {
+                        let tile_index = ((y / TILE) * tw + x / TILE) as usize;
+                        let tile = self.acc[tile_index]
+                            .get_or_insert_with(|| vec![0u16; (TILE * TILE) as usize].into_boxed_slice());
+                        let slot = row0 + (x % TILE) as usize;
+                        self.gpu_alpha[seed_at] = tile[slot] as u32;
+                        seed_at += 1;
+                    }
+                }
+
+                self.gpu_dabs.clear();
+                self.gpu_dabs.reserve(dabs.len());
+                for d in dabs {
+                    self.gpu_dabs.push(crate::gpu::GpuDab::new(
+                        d.x - r.x0 as f64,
+                        d.y - r.y0 as f64,
+                        brush_px(d.size),
+                        d.angle,
+                        d.strength,
+                    ));
+                }
+
+                let paint_pixel = st.pixel.to_ne_bytes();
+                let gpu_paints = paint_pixel[3] == 0 || st.paint_mode == crate::blend::BlendMode::Normal;
+                if gpu_paints {
+                    self.gpu_base.clear();
+                    self.gpu_base.resize(area, 0);
+                    for y in r.y0..r.y1 {
+                        let ry = (y - r.y0) as usize;
+                        let from = ry * bw;
+                        doc.read_row(y, r.x0, &mut self.gpu_base[from..from + bw], true);
+                    }
+                } else {
+                    self.gpu_base.clear();
+                }
+
+                let gpu_result = {
+                    let engine = self.gpu.as_mut().expect("GPU brush engine initialised");
+                    engine.apply_dabs(
+                        &mut self.gpu_alpha,
+                        if gpu_paints { Some(&self.gpu_base) } else { None },
+                        r,
+                        &self.gpu_dabs,
+                        st,
+                        &self.flow_lut,
+                        mask_ref,
+                        &mut self.gpu_pixels,
+                    )
+                };
+                match gpu_result {
+                    Ok(gpu_painted) => {
+                        self.gpu_spans.clear();
+                        self.gpu_spans.resize(bh, (i32::MAX, i32::MIN));
+                        let mut at = 0usize;
+                        for y in r.y0..r.y1 {
+                            let ry = (y - r.y0) as usize;
+                            let row0 = ((y % TILE) * TILE) as usize;
+                            let mut x = r.x0;
+                            while x < r.x1 {
+                                let tx = x / TILE;
+                                let end = r.x1.min((tx + 1) * TILE);
+                                let tile_index = ((y / TILE) * tw + tx) as usize;
+                                let tile = self.acc[tile_index]
+                                    .get_or_insert_with(|| vec![0u16; (TILE * TILE) as usize].into_boxed_slice());
+                                for xx in x..end {
+                                    let q = self.gpu_alpha[at].min(65535) as u16;
+                                    let slot = &mut tile[row0 + (xx % TILE) as usize];
+                                    if q > *slot {
+                                        *slot = q;
+                                        let span = &mut self.gpu_spans[ry];
+                                        span.0 = span.0.min(xx);
+                                        span.1 = span.1.max(xx + 1);
+                                    }
+                                    at += 1;
+                                }
+                                x = end;
+                            }
+                        }
+
+                        if gpu_painted {
+                            for y in r.y0..r.y1 {
+                                let ry = (y - r.y0) as usize;
+                                let (xa, xb) = self.gpu_spans[ry];
+                                if xa < xb {
+                                    let from = ry * bw + (xa - r.x0) as usize;
+                                    doc.write_row(y, xa, &self.gpu_pixels[from..from + (xb - xa) as usize]);
+                                }
+                            }
+                        } else {
+                            // Advanced blend modes share the GPU alpha/coverage work but keep
+                            // their established compositing formulas on the CPU.
+                            let paint = Paint::new(st.paint_mode, st.pixel, st.direct);
+                            let opacity = st.alpha as f32 / 255.0;
+                            let mut base = std::mem::take(&mut self.base);
+                            let mut out = std::mem::take(&mut self.out);
+                            for y in r.y0..r.y1 {
+                                let ry = (y - r.y0) as usize;
+                                let (xa, xb) = self.gpu_spans[ry];
+                                if xa >= xb {
+                                    continue;
+                                }
+                                let n = (xb - xa) as usize;
+                                base.clear();
+                                base.resize(n, 0);
+                                doc.read_row(y, xa, &mut base, true);
+                                let from = ry * bw + (xa - r.x0) as usize;
+                                out.clear();
+                                for i in 0..n {
+                                    let a = self.gpu_alpha[from + i] as f32 * (1.0 / 65535.0) * opacity;
+                                    out.push(if a < 0.001 { base[i] } else { pack(paint.over(base[i], a), dither(xa + i as i32, y)) });
+                                }
+                                doc.write_row(y, xa, &out);
+                            }
+                            self.base = base;
+                            self.out = out;
+                        }
+                        return;
+                    }
+                    Err(()) => {
+                        // Drop the per-stroke engine and transparently continue with the proven
+                        // CPU path if a buffer mapping/device operation fails.
+                        self.gpu = None;
+                    }
+                }
+            }
+        }
+
+        // Compatibility path (also used for small brushes and stamps outside the bounded GPU
+        // working set). It retains all existing shape, flow, blend, and dithering behaviour.
+        for &dab in dabs {
+            self.stamp_cpu(doc, st, dab);
+        }
+    }
+
+    fn stamp_cpu(&mut self, doc: &mut Doc, st: &Style, d: Dab) {
         let size = brush_px(d.size);
         let half = size as f64 * 0.5;
         let strength = d.strength.clamp(0.0, 1.0) as f32;
@@ -574,12 +895,13 @@ const PARALLEL_MIN_AREA: usize = 24 * 1024;
 
 /// The carried paint is kept on a grid of at most about this many cells across, however big the
 /// brush: small brushes keep every pixel, big ones carry a coarser (and cheaper, silkier) picture.
-const GRID_TARGET: i32 = 96;
+const GRID_TARGET: i32 = 160;
 
 /// The stamps of one pointer movement are laid down together on one float working region (read
 /// from the canvas once, rounded and written back once). A batch ends before its region would
 /// cover more than this many pixels, or hold more than `BATCH_MAX_STAMPS` stamps.
-const BATCH_MAX_AREA: i64 = 400_000;
+const BATCH_MIN_AREA: i64 = 400_000;
+const BATCH_MAX_AREA: i64 = 2_000_000;
 const BATCH_MAX_STAMPS: usize = 48;
 
 /// Canvas pixels per cell of the carried paint.
@@ -779,6 +1101,34 @@ fn deposit_table(e: f32) -> Vec<f32> {
     (0..1024).map(|i| (1.0 - (1.0 - i as f64 / 1023.0).powf(e as f64)) as f32).collect()
 }
 
+/// Canvas colour exchanged into the carried paint over `travel` brush-widths. The exponential
+/// form makes pickup independent of how densely the pointer events or stamps are sampled.
+#[inline]
+fn pickup_share(pickup: f64, travel: f64) -> f32 {
+    (1.0 - (1.0 - pickup.clamp(0.0, 1.0)).powf(travel.max(0.0))) as f32
+}
+
+/// Partial-coverage cells get a little extra exchange so colour flows through the feather.
+/// Untouched cells do not sample at all: that avoids contaminating the carried paint with colour
+/// from outside the brush footprint. The user's pickup rate still caps the amount.
+#[inline]
+fn grid_pickup_share(coverage: f32, pickup: f32) -> f32 {
+    let m = coverage.clamp(0.0, 1.0);
+    let feather_boost = m.sqrt() * (1.0 - m);
+    pickup.clamp(0.0, 1.0) * (m + 0.35 * feather_boost)
+}
+
+/// How far the brush travels between canvas samples. Small brushes keep the smooth per-stamp
+/// sampling; large brushes with a long carry interval can skip redundant reads. The accumulated
+/// travel is converted back into one equivalent pickup share, so spacing does not change the rate.
+#[inline]
+fn pickup_interval(size: i32, length: f64, spacing: f64) -> f64 {
+    let spacing = spacing.max(0.01);
+    let size_factor = ((size.max(1) as f64) / 256.0).sqrt().clamp(1.0, 2.0);
+    let stride = 1.0 + (size_factor - 1.0) * (1.0 + length.clamp(0.0, 1.0));
+    (spacing * stride).min(spacing.max(0.32))
+}
+
 /// Linear interpolation in a `deposit_table` (it samples `x` in 0..=1 evenly): a plain nearest
 /// lookup is too coarse for the tiny shares a faint stroke or a soft brush edge asks for.
 #[inline]
@@ -814,6 +1164,9 @@ struct Smudge {
     carry: Vec<[f32; 4]>,
     /// The carried paint is stale (the kind or the mixing space changed): pick up again.
     needs_pickup: bool,
+    /// Brush-widths travelled since the last canvas colour sample. Large, long smears can sample
+    /// less often while applying the accumulated exchange in one smooth update.
+    pickup_travel: f64,
     canvas: (i32, i32),
     /// Where the last pointer sample was, and how far along the path the next stamp goes.
     pos: (f64, f64),
@@ -854,6 +1207,7 @@ impl Smudge {
             g: grid_dim(size, cell),
             carry: Vec::new(),
             needs_pickup: false,
+            pickup_travel: 0.0,
             canvas: (doc.width(), doc.height()),
             pos: (x, y),
             remain: (size as f64 * st.spacing).max(1.0),
@@ -902,6 +1256,7 @@ impl Smudge {
             self.g = grid_dim(size, self.cell);
             self.reset_carry();
             self.needs_pickup = true;
+            self.pickup_travel = 0.0;
             return;
         }
         if size == self.size {
@@ -1040,7 +1395,9 @@ impl Smudge {
         let (g, cellf, half) = (self.g, self.cell as f64, self.size as f64 * 0.5);
         let (rw, rh) = ((rg.x1 - rg.x0) as usize, (rg.y1 - rg.y0) as usize);
         let (gl, gt) = (x - g as f64 * cellf * 0.5, y - g as f64 * cellf * 0.5);
-        let taps = (self.cell as usize).clamp(1, 3);
+        // Two area samples keep coarse large-brush cells antialiased without the 3x3 sampling
+        // cost on every stamp. The carried grid is denser at large sizes than the old engine.
+        let taps = (self.cell as usize).clamp(1, 2);
         let mut sum = [0.0f32; 4];
         let mut total = 0.0f32;
         for j in 0..g {
@@ -1074,6 +1431,7 @@ impl Smudge {
     /// settings it depends on changed). Nothing is painted.
     fn pick_up(&mut self, doc: &Doc, x: f64, y: f64) {
         self.needs_pickup = false;
+        self.pickup_travel = 0.0;
         self.last = (x, y);
         if self.kind == SmudgeKind::Soften {
             return;
@@ -1091,7 +1449,7 @@ impl Smudge {
         let (g, cellf) = (self.g, self.cell as f64);
         let (rw, rh) = ((rg.x1 - rg.x0) as usize, (rg.y1 - rg.y0) as usize);
         let (gl, gt) = (x - g as f64 * cellf * 0.5, y - g as f64 * cellf * 0.5);
-        let taps = (self.cell as usize).clamp(1, 3);
+        let taps = (self.cell as usize).clamp(1, 2);
         for j in 0..g {
             let cy = gt + (j as f64 + 0.5) * cellf;
             for i in 0..g {
@@ -1113,6 +1471,12 @@ impl Smudge {
         }
         self.ensure_cell_mask(st);
         self.ensure_dep(e as f32);
+        // Keep memory bounded, but let a large brush batch several overlapping stamps together.
+        // The work buffers are proportional to the union area; a size-scaled budget prevents a
+        // 1024px brush from forcing one full read/flush for every stamp.
+        let brush_area = (self.size as i64).saturating_mul(self.size as i64);
+        let batch_area_limit = (brush_area.saturating_mul(3) / 2)
+            .clamp(BATCH_MIN_AREA, BATCH_MAX_AREA);
         let mut i = start;
         while i < pts.len() {
             // Grow a batch while its region stays a sensible size.
@@ -1122,7 +1486,7 @@ impl Smudge {
                 if let Some(fp) = self.footprint(pts[end].0, pts[end].1) {
                     let u = union.union(fp);
                     let area = (u.x1 - u.x0) as i64 * (u.y1 - u.y0) as i64;
-                    if end > i && area > BATCH_MAX_AREA {
+                    if end > i && area > batch_area_limit {
                         break;
                     }
                     union = u;
@@ -1152,9 +1516,9 @@ impl Smudge {
 
     /// Paint on the brush slides back along it as the brush moves (see `slide`), and where the
     /// brush is touching the canvas the two exchange paint: the carried paint moves towards what
-    /// it is touching by `1 - keep` (more towards the rim, where contact is light, so fresh
+    /// it is touching by the pickup share (more towards the rim, where contact is light, so fresh
     /// canvas keeps entering at the front and flowing back through the brush).
-    fn update_grid(&mut self, rg: IRect, x: f64, y: f64, mdx: f64, mdy: f64, keep: f32, slide: f32) {
+    fn update_grid(&mut self, rg: IRect, x: f64, y: f64, mdx: f64, mdy: f64, pickup: f32, slide: f32) {
         let g = self.g;
         let cellf = self.cell as f64;
         let (sx, sy) = (mdx * slide as f64 / cellf, mdy * slide as f64 / cellf);
@@ -1168,15 +1532,17 @@ impl Smudge {
             }
             std::mem::swap(&mut self.carry, &mut self.next);
         }
+        if pickup <= 0.0 {
+            return;
+        }
         let (rw, rh) = ((rg.x1 - rg.x0) as usize, (rg.y1 - rg.y0) as usize);
         let (gl, gt) = (x - g as f64 * cellf * 0.5, y - g as f64 * cellf * 0.5);
-        let taps = (self.cell as usize).clamp(1, 3);
+        let taps = (self.cell as usize).clamp(1, 2);
         for j in 0..g {
             let cy = gt + (j as f64 + 0.5) * cellf;
             for i in 0..g {
                 let m = self.cell_mask[j * g + i];
-                let om = 1.0 - m;
-                let a = m * (1.0 - keep) + om * om * om * om;
+                let a = grid_pickup_share(m, pickup);
                 if a <= 0.0 {
                     continue;
                 }
@@ -1208,20 +1574,38 @@ impl Smudge {
             coverage(st, &d, self.size, fp, &mut self.mask, &mut self.cov);
         }
 
-        // How much of the carried paint is kept, per stamp: `length` per brush size travelled.
-        let keep = (st.length.clamp(0.0, 1.0)).powf(e) as f32;
+        // Sampling at every stamp is wasteful for a large brush: its footprint has barely moved.
+        // Accumulate the skipped travel and make one equivalent colour exchange at the next sample.
         let travelled = mdx.hypot(mdy);
         let dir = if travelled > 1e-9 { (mdx / travelled, mdy / travelled) } else { (0.0, 0.0) };
+        let pickup_travel = if self.kind == SmudgeKind::Soften {
+            self.pickup_travel = 0.0;
+            0.0
+        } else {
+            self.pickup_travel += travelled / self.size.max(1) as f64;
+            let sample_every = pickup_interval(self.size, st.length, e);
+            if self.pickup_travel + 1e-12 >= sample_every {
+                let accumulated = self.pickup_travel;
+                self.pickup_travel = 0.0;
+                accumulated
+            } else {
+                0.0
+            }
+        };
+        let pickup = pickup_share(st.pickup, pickup_travel);
         let kind = self.kind;
         let mut sb = fp; // the part of the region the soften blur was made for
         let mut sw = 0usize;
         match kind {
-            SmudgeKind::Smear => self.update_grid(rg, x, y, mdx, mdy, keep, slide(st.length)),
+            SmudgeKind::Smear => self.update_grid(rg, x, y, mdx, mdy, pickup, slide(st.length)),
             SmudgeKind::Mix => {
-                if let Some(target) = self.mix_target(rg, x, y, dir) {
-                    let c = &mut self.carry[0];
-                    for k in 0..4 {
-                        c[k] += (target[k] - c[k]) * (1.0 - keep);
+                if pickup > 0.0 {
+                    if let Some(target) = self.mix_target(rg, x, y, dir) {
+                        let mix = pickup * (1.0 - st.length.clamp(0.0, 1.0).powf(pickup_travel) as f32);
+                        let c = &mut self.carry[0];
+                        for k in 0..4 {
+                            c[k] += (target[k] - c[k]) * mix;
+                        }
                     }
                 }
             }
@@ -1378,6 +1762,52 @@ mod tests {
         let mut d = Doc::new(200, 200);
         d.begin_stroke();
         (d, Stroke::new(Tool::Pen.style().with_brush(&opts)))
+    }
+
+    #[test]
+    fn mask_dimensions_are_bucketed_and_supersampled() {
+        assert_eq!(mask_dim(1), 64);
+        assert_eq!(mask_dim(24), 64);
+        assert_eq!(mask_dim(32), 64);
+        assert_eq!(mask_dim(33), 128);
+        assert_eq!(mask_dim(64), 128);
+        assert_eq!(mask_dim(1024), 2048);
+        assert_eq!(mask_dim(i32::MAX), i32::MAX);
+    }
+
+    #[test]
+    fn pickup_rate_is_independent_of_stamp_spacing() {
+        let pickup = 0.72;
+        let one_wide = pickup_share(pickup, 1.0);
+        let four_tight = pickup_share(pickup, 0.25);
+        let accumulated = 1.0 - (1.0 - four_tight).powi(4);
+        assert!((one_wide - accumulated).abs() < 1e-6);
+        assert_eq!(pickup_share(0.0, 1.0), 0.0);
+        assert_eq!(pickup_share(1.0, 0.08), 1.0);
+        assert!(pickup_share(0.8, 0.08) > pickup_share(0.3, 0.08));
+    }
+
+    #[test]
+    fn pickup_setting_limits_the_feathered_rim_too() {
+        assert_eq!(grid_pickup_share(0.0, 0.0), 0.0);
+        assert_eq!(grid_pickup_share(0.5, 0.0), 0.0);
+        assert_eq!(grid_pickup_share(1.0, 0.0), 0.0);
+        let pickup = 0.25;
+        assert_eq!(grid_pickup_share(0.0, pickup), 0.0);
+        assert!(grid_pickup_share(0.5, pickup) > pickup * 0.5);
+        assert!(grid_pickup_share(0.5, pickup) < grid_pickup_share(1.0, pickup));
+        assert!((grid_pickup_share(1.0, pickup) - pickup).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn large_long_brushes_sample_canvas_less_often() {
+        let small = pickup_interval(128, 0.8, 0.08);
+        let large = pickup_interval(1024, 0.8, 0.08);
+        let large_short = pickup_interval(1024, 0.0, 0.08);
+        assert_eq!(small, 0.08);
+        assert!(large > large_short);
+        assert!(large > small);
+        assert_eq!(pickup_interval(1024, 1.0, 0.5), 0.5);
     }
 
     #[test]

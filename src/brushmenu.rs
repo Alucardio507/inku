@@ -245,6 +245,9 @@ pub struct BrushMenu {
     length_row: gtk::Box,
     length: gtk::Scale,
     length_val: gtk::Label,
+    pickup_row: gtk::Box,
+    pickup: gtk::Scale,
+    pickup_val: gtk::Label,
     space_row: gtk::Box,
     space_dd: gtk::DropDown,
 }
@@ -428,7 +431,9 @@ impl BrushMenu {
         let (mode_row, mode_dd) = dropdown_row("Blend mode", &mode_labels);
         let (kind_row, kind) = kind_switch();
         let (length_row, length, length_val) = slider_row("Length", "Short", "Long");
-        length_row.set_tooltip_text(Some("How far what the brush picks up travels before it has worn off into what it passes."));
+        length_row.set_tooltip_text(Some("How far the colour already on the brush is dragged before it slides through the brush."));
+        let (pickup_row, pickup, pickup_val) = slider_row("Pickup", "Less", "More");
+        pickup_row.set_tooltip_text(Some("How quickly the brush absorbs fresh colour from the canvas over one brush-width of travel. Lower values preserve the carried colour; higher values mix in new colours faster."));
         let space_labels: Vec<&str> = MixSpace::ALL.iter().map(|m| m.label()).collect();
         let (space_row, space_dd) = dropdown_row("Mixing", &space_labels);
         let (direction_row, direction) = direction_switch();
@@ -452,6 +457,7 @@ impl BrushMenu {
             mode_row.upcast_ref(),
             kind_row.upcast_ref(),
             length_row.upcast_ref(),
+            pickup_row.upcast_ref(),
             space_row.upcast_ref(),
             flow_row.upcast_ref(),
             spacing_row.upcast_ref(),
@@ -507,6 +513,9 @@ impl BrushMenu {
             length_row,
             length,
             length_val,
+            pickup_row,
+            pickup,
+            pickup_val,
             space_row,
             space_dd,
         });
@@ -563,6 +572,14 @@ impl BrushMenu {
             move |s| {
                 if let Some(me) = weak.upgrade() {
                     me.edit(|o| o.length = (s.value() / 100.0).clamp(0.0, 1.0));
+                }
+            }
+        });
+        self.pickup.connect_value_changed({
+            let weak = weak.clone();
+            move |s| {
+                if let Some(me) = weak.upgrade() {
+                    me.edit(|o| o.pickup = (s.value() / 100.0).clamp(0.0, 1.0));
                 }
             }
         });
@@ -704,6 +721,7 @@ impl BrushMenu {
         self.flow_row.set_visible(!blending);
         self.kind_row.set_visible(blending);
         self.length_row.set_visible(blending && o.smudge != SmudgeKind::Soften);
+        self.pickup_row.set_visible(blending && o.smudge != SmudgeKind::Soften);
         self.space_row.set_visible(blending && o.smudge != SmudgeKind::Soften);
         self.direction_row.set_visible(!blending);
         set_scale(&self.flow, (o.flow * 100.0).round());
@@ -712,6 +730,8 @@ impl BrushMenu {
         self.spacing_val.set_text(&format!("{}%", (o.spacing * 100.0).round() as i64));
         set_scale(&self.length, (o.length * 100.0).round());
         self.length_val.set_text(&format!("{}%", (o.length * 100.0).round() as i64));
+        set_scale(&self.pickup, (o.pickup * 100.0).round());
+        self.pickup_val.set_text(&format!("{}%", (o.pickup * 100.0).round() as i64));
         for (button, kind) in self.kind.iter().zip(SmudgeKind::ALL) {
             if o.smudge == kind && !button.is_active() {
                 button.set_active(true);

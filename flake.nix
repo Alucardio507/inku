@@ -26,6 +26,9 @@
           graphene
           libjxl
           adwaita-icon-theme
+          # WGPU compute backends used by the GPU brush engine (Vulkan first, GLES fallback).
+          vulkan-loader
+          libglvnd
         ];
         shellHook = ''
           export XDG_DATA_DIRS="$GSETTINGS_SCHEMAS_PATH:$XDG_DATA_DIRS"

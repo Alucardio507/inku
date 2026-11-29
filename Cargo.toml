@@ -15,6 +15,11 @@ gtk4 = { version = "0.11", features = ["v4_16"] }
 jpegxl-rs = "0.11"
 # One bounded process-wide pool shared by document kernels and effects.
 rayon = "1.10"
+# GPU brush compute (Vulkan / Metal / D3D12 / GLES where available). The brush engine
+# automatically falls back to its CPU kernels when no hardware adapter can be opened.
+wgpu = { version = "30.0.2", features = ["wgsl"] }
+bytemuck = { version = "1.25", features = ["derive"] }
+pollster = "0.4"
 
 # Pixel loops are painfully slow unoptimised, and a drawing app you can't draw in is no use for
 # testing: optimise `cargo build` / `cargo run` too (it keeps debug info and overflow checks).
