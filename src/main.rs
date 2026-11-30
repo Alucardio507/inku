@@ -67,6 +67,7 @@ mod effects;
 mod effects_ui;
 mod geometry;
 mod gpu;
+mod gpu_fx;
 mod gpu_smudge;
 mod io;
 mod names;

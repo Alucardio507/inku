@@ -340,6 +340,10 @@ impl EffectKind {
         if w == 0 || h == 0 || px.len() != w * h {
             return px;
         }
+        // Optional GPU fast path (blur and the pointwise colour effects); `None` = run the CPU kernel.
+        if let Some(out) = crate::gpu_fx::try_run(self, p, w, h, &px) {
+            return out;
+        }
         match self {
             EffectKind::Blur => run_blur(p, w, h, px),
             EffectKind::Sharpen => more::run_sharpen(p, w, h, px),
@@ -871,7 +875,7 @@ fn blur_line(inp: &[u32], out: &mut [u32], radii: &[usize]) {
 }
 
 /// Radii of three box blurs that together come very close to a Gaussian of deviation `sigma`.
-fn gaussian_boxes(sigma: f64) -> [usize; 3] {
+pub(crate) fn gaussian_boxes(sigma: f64) -> [usize; 3] {
     let n = 3.0;
     let ideal = (12.0 * sigma * sigma / n + 1.0).sqrt();
     let mut wl = ideal.floor() as i64;

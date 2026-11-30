@@ -577,15 +577,18 @@ pub fn run_bright(p: &Params, w: usize, _h: usize, px: Vec<u32>) -> Vec<u32> {
 pub fn run_invert(p: &Params, w: usize, _h: usize, px: Vec<u32>) -> Vec<u32> {
     let amount = (p.num("amount") / 100.0) as f32;
     let on = [p.flag("red"), p.flag("green"), p.flag("blue")];
+    // Straight "255 - c" is `alpha - c` on premultiplied bytes: exact, and its own inverse, so
+    // inverting twice at 100% restores the picture bit for bit. (GPU twin: `gpu_fx` mode 1.)
     each_pixel(px, w, |v| {
-        let (c, a) = to_f(v);
-        let mut o = c;
+        let mut bytes = v.to_ne_bytes();
+        let a = bytes[3] as f32;
         for i in 0..3 {
             if on[i] {
-                o[i] = c[i] + ((1.0 - c[i]) - c[i]) * amount;
+                let c = bytes[i] as f32;
+                bytes[i] = (c + (a - 2.0 * c) * amount).round().clamp(0.0, a) as u8;
             }
         }
-        from_f(o, a)
+        u32::from_ne_bytes(bytes)
     })
 }
 

@@ -454,6 +454,7 @@ Soil
 Solar
 Solid
 Spark
+Soup
 Sparrow
 Spicy
 Spider

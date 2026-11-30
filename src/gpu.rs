@@ -749,6 +749,8 @@ pub(crate) fn initialize_async() {
             if let Some(context) = created {
                 *context_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(context);
                 *state().lock().unwrap_or_else(|e| e.into_inner()) = InitState::Ready;
+                // Compile the layer-effect shaders now, off the UI thread.
+                crate::gpu_fx::warm_up();
             } else {
                 *state().lock().unwrap_or_else(|e| e.into_inner()) = InitState::Failed;
             }
