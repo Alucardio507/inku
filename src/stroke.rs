@@ -144,7 +144,7 @@ impl Stroke {
         let gpu_stroke = self.dabs.is_some()
             || (self.last.is_none()
                 && self.round.is_none()
-                && stamp_size >= crate::gpu::MIN_GPU_BRUSH_SIZE
+                && stamp_size >= crate::gpu::min_gpu_brush_size()
                 && crate::gpu::is_ready());
         if gpu_stroke {
             self.add_dab(doc, &st, x, y, pressure);
@@ -601,7 +601,7 @@ impl Dabs {
         if self.gpu.is_none()
             && !self.gpu_failed
             && crate::gpu::is_ready()
-            && dabs.iter().any(|d| d.strength > 0.0 && brush_px(d.size) >= crate::gpu::MIN_GPU_BRUSH_SIZE)
+            && dabs.iter().any(|d| d.strength > 0.0 && brush_px(d.size) >= crate::gpu::min_gpu_brush_size())
         {
             self.gpu = crate::gpu::GpuBrushEngine::try_new(self.tw as u32, self.th as u32);
         }
@@ -924,7 +924,7 @@ fn gpu_blend_wanted(size: i32) -> bool {
     }
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let off = *OFF.get_or_init(|| std::env::var_os("INKU_BLEND_CPU").is_some_and(|v| v != "0"));
-    !off && size >= crate::gpu::MIN_GPU_BRUSH_SIZE && crate::gpu::is_ready()
+    !off && size >= crate::gpu::min_gpu_brush_size() && crate::gpu::is_ready()
 }
 
 fn kind_code(kind: SmudgeKind) -> u32 {

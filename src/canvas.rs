@@ -3154,7 +3154,11 @@ mod imp {
                             }
                             samples.push((wx, wy, pressure_now()));
                             let was_panning = st.mode == Mode::Pan;
+                            let applying = std::time::Instant::now();
                             st.motion(&samples);
+                            // Stroke latency as the overlay shows it: the whole pen batch,
+                            // GPU wait included.
+                            crate::perf::input_event(applying.elapsed().as_micros() as u64);
                             view_changed |= was_panning;
                         }
                     }

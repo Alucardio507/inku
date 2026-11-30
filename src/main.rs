@@ -72,6 +72,7 @@ mod gpu_smudge;
 mod io;
 mod names;
 mod perf;
+mod perf_hud;
 mod pixel_buffer;
 mod raster;
 mod render;
@@ -326,6 +327,9 @@ fn install_file_status_style() {
         let provider = gtk::CssProvider::new();
         provider.load_from_string(CSS);
         gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 2);
+        let hud = gtk::CssProvider::new();
+        hud.load_from_string(perf_hud::CSS);
+        gtk::style_context_add_provider_for_display(&display, &hud, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 2);
     }
 }
 
@@ -355,6 +359,8 @@ struct App {
     /// The same information, small and translucent in the corner of the window (there is no
     /// title bar to show it in).
     title_label: gtk::Label,
+    /// The togglable performance overlay (see perf_hud.rs).
+    perf_hud: Rc<perf_hud::PerfHud>,
 }
 
 impl App {
@@ -858,6 +864,10 @@ fn build_ui(gtk_app: &gtk::Application) {
     root.add_overlay(&handle);
     let file_status = FileStatus::new();
     root.add_overlay(&file_status.widget);
+    // Over the canvas, under nothing: it takes no input, so the pen goes straight through it.
+    let perf_hud = perf_hud::PerfHud::new();
+    root.add_overlay(&perf_hud.widget);
+    perf_hud.set_visible(settings::performance_overlay());
 
     let window = gtk::ApplicationWindow::builder()
         .application(gtk_app)
@@ -890,6 +900,7 @@ fn build_ui(gtk_app: &gtk::Application) {
         show_version_in_title: Cell::new(settings::show_version_in_title()),
         last_title: RefCell::new(String::new()),
         title_label,
+        perf_hud: perf_hud.clone(),
     });
 
     {
@@ -898,6 +909,7 @@ fn build_ui(gtk_app: &gtk::Application) {
             if let Some(app) = weak.upgrade() {
                 app.performance_in_title.set(settings::performance_in_title());
                 app.show_version_in_title.set(settings::show_version_in_title());
+                app.perf_hud.set_visible(settings::performance_overlay());
                 app.update_title();
             }
         });
@@ -968,8 +980,16 @@ fn build_ui(gtk_app: &gtk::Application) {
             let weak = Rc::downgrade(&app);
             glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
                 let Some(app) = weak.upgrade() else { return glib::ControlFlow::Break };
-                *app.perf_text.borrow_mut() = perf::summary(glib::monotonic_time(), refresh_hz(&app.window));
-                app.update_title();
+                let title_perf = app.performance_in_title.get();
+                let hud_on = app.perf_hud.is_visible();
+                if title_perf || hud_on {
+                    let (now, hz) = (glib::monotonic_time(), refresh_hz(&app.window));
+                    if title_perf {
+                        *app.perf_text.borrow_mut() = perf::summary(now, hz);
+                        app.update_title();
+                    }
+                    app.perf_hud.update(now, hz);
+                }
                 glib::ControlFlow::Continue
             });
         }

@@ -21,6 +21,8 @@ use std::time::Instant;
 const REST_US: i64 = 250_000;
 /// How long the "worst" frame is held.
 const HOLD_US: i64 = 1_000_000;
+/// Frame intervals kept for the overlay's graph and percentiles.
+pub const HISTORY_LEN: usize = 240;
 
 #[derive(Default)]
 struct Stats {
@@ -30,6 +32,10 @@ struct Stats {
     gaps: VecDeque<(i64, i64)>,
     /// CPU time of the canvas's last frame, in milliseconds.
     draw_ms: f64,
+    /// Longest canvas draw since the readout last asked (peak hold for the overlay).
+    draw_peak_ms: f64,
+    /// The last `HISTORY_LEN` frame intervals in milliseconds, oldest first (the graph).
+    history: VecDeque<f32>,
 }
 
 thread_local! {
@@ -48,6 +54,13 @@ pub fn frame(now_us: i64) {
             let gap = now_us - prev;
             if gap > 0 && gap < REST_US {
                 s.gaps.push_back((now_us, gap));
+                s.history.push_back(gap as f32 / 1000.0);
+                while s.history.len() > HISTORY_LEN {
+                    s.history.pop_front();
+                }
+            } else if gap >= REST_US {
+                // The app rested: the graph starts again instead of drawing a fake spike.
+                s.history.clear();
             }
         }
         s.last = Some(now_us);
@@ -69,7 +82,13 @@ impl DrawTimer {
 impl Drop for DrawTimer {
     fn drop(&mut self) {
         let ms = self.0.elapsed().as_secs_f64() * 1000.0;
-        STATS.with(|s| s.borrow_mut().draw_ms = ms);
+        STATS.with(|s| {
+            let mut s = s.borrow_mut();
+            s.draw_ms = ms;
+            if ms > s.draw_peak_ms {
+                s.draw_peak_ms = ms;
+            }
+        });
     }
 }
 
@@ -120,7 +139,7 @@ pub fn rss_bytes() -> Option<u64> {
     Some(kb * 1024)
 }
 
-fn format_bytes(b: u64) -> String {
+pub fn format_bytes(b: u64) -> String {
     const MB: f64 = 1024.0 * 1024.0;
     let mb = b as f64 / MB;
     if mb >= 1024.0 { format!("{:.1} GB", mb / 1024.0) } else { format!("{mb:.0} MB") }
@@ -147,6 +166,162 @@ pub fn summary(now_us: i64, refresh_hz: Option<f64>) -> String {
         parts.push(format_bytes(rss));
     }
     parts.join(" · ")
+}
+
+
+// ---- detailed counters (the performance overlay) ---------------------------------------------
+//
+// Everything below is lock-free and costs a few nanoseconds per call, so the instrumentation is
+// always compiled in and always on: only the *display* is switched by the setting. The counters
+// are cumulative; the overlay turns them into per-second rates by differencing two readings.
+// They may be bumped from any thread (the GPU init thread, the mip worker, the UI thread).
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+static GPU_SUBMITS: AtomicU64 = AtomicU64::new(0);
+static GPU_WAIT_US: AtomicU64 = AtomicU64::new(0);
+static GPU_READBACK_BYTES: AtomicU64 = AtomicU64::new(0);
+static GPU_UPLOAD_BYTES: AtomicU64 = AtomicU64::new(0);
+static GPU_TILE_UPLOADS: AtomicU64 = AtomicU64::new(0);
+/// Last brush submit's pure GPU execution time (timestamp queries), in nanoseconds; 0 = unknown.
+static GPU_EXEC_NS: AtomicU64 = AtomicU64::new(0);
+static MIP_TILES: AtomicU64 = AtomicU64::new(0);
+static MIP_US: AtomicU64 = AtomicU64::new(0);
+static TEX_UPLOADS: AtomicU64 = AtomicU64::new(0);
+static TEX_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Time the last pointer-motion batch took to apply (stroke engine included), microseconds.
+static INPUT_US: AtomicU64 = AtomicU64::new(0);
+static INPUT_PEAK_US: AtomicU64 = AtomicU64::new(0);
+static INPUT_EVENTS: AtomicU64 = AtomicU64::new(0);
+static ADAPTER: Mutex<String> = Mutex::new(String::new());
+
+/// One brush submit finished: how long the CPU waited for the GPU, and what came back.
+pub fn gpu_submit(wait_us: u64, readback_bytes: u64) {
+    GPU_SUBMITS.fetch_add(1, Relaxed);
+    GPU_WAIT_US.fetch_add(wait_us, Relaxed);
+    GPU_READBACK_BYTES.fetch_add(readback_bytes, Relaxed);
+}
+
+/// A tile went to the GPU (bytes written to its buffers).
+pub fn gpu_tile_upload(bytes: u64) {
+    GPU_TILE_UPLOADS.fetch_add(1, Relaxed);
+    GPU_UPLOAD_BYTES.fetch_add(bytes, Relaxed);
+}
+
+/// The GPU's own measurement of the last brush submit (nanoseconds).
+pub fn gpu_exec_ns(ns: u64) {
+    GPU_EXEC_NS.store(ns, Relaxed);
+}
+
+/// A batch of zoomed-out tiles was reduced (on the GPU or the CPU).
+pub fn mip_batch(tiles: u64, us: u64) {
+    MIP_TILES.fetch_add(tiles, Relaxed);
+    MIP_US.fetch_add(us, Relaxed);
+}
+
+/// A tile texture was handed to GDK.
+pub fn texture_upload(bytes: u64) {
+    TEX_UPLOADS.fetch_add(1, Relaxed);
+    TEX_BYTES.fetch_add(bytes, Relaxed);
+}
+
+/// Applying one pointer-motion batch took `us` microseconds.
+pub fn input_event(us: u64) {
+    INPUT_US.store(us, Relaxed);
+    INPUT_PEAK_US.fetch_max(us, Relaxed);
+    INPUT_EVENTS.fetch_add(1, Relaxed);
+}
+
+/// Names the compute adapter for the overlay ("" while there is none).
+pub fn set_gpu_info(text: String) {
+    *ADAPTER.lock().unwrap_or_else(|e| e.into_inner()) = text;
+}
+
+pub fn gpu_info() -> String {
+    ADAPTER.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Cumulative counters at one moment.
+#[derive(Clone, Copy, Default)]
+pub struct Totals {
+    pub gpu_submits: u64,
+    pub gpu_wait_us: u64,
+    pub gpu_readback_bytes: u64,
+    pub gpu_upload_bytes: u64,
+    pub gpu_tile_uploads: u64,
+    pub gpu_exec_ns: u64,
+    pub mip_tiles: u64,
+    pub mip_us: u64,
+    pub tex_uploads: u64,
+    pub tex_bytes: u64,
+    pub input_us: u64,
+    pub input_events: u64,
+}
+
+pub fn totals() -> Totals {
+    Totals {
+        gpu_submits: GPU_SUBMITS.load(Relaxed),
+        gpu_wait_us: GPU_WAIT_US.load(Relaxed),
+        gpu_readback_bytes: GPU_READBACK_BYTES.load(Relaxed),
+        gpu_upload_bytes: GPU_UPLOAD_BYTES.load(Relaxed),
+        gpu_tile_uploads: GPU_TILE_UPLOADS.load(Relaxed),
+        gpu_exec_ns: GPU_EXEC_NS.load(Relaxed),
+        mip_tiles: MIP_TILES.load(Relaxed),
+        mip_us: MIP_US.load(Relaxed),
+        tex_uploads: TEX_UPLOADS.load(Relaxed),
+        tex_bytes: TEX_BYTES.load(Relaxed),
+        input_us: INPUT_US.load(Relaxed),
+        input_events: INPUT_EVENTS.load(Relaxed),
+    }
+}
+
+/// The longest pointer batch since the last call, in microseconds (peak hold, then reset).
+pub fn take_input_peak_us() -> u64 {
+    INPUT_PEAK_US.swap(0, Relaxed)
+}
+
+/// The longest canvas draw since the last call, in milliseconds (peak hold, then reset).
+pub fn take_draw_peak_ms() -> f64 {
+    STATS.with(|s| std::mem::take(&mut s.borrow_mut().draw_peak_ms))
+}
+
+/// CPU time of the canvas's last frame, in milliseconds.
+pub fn last_draw_ms() -> f64 {
+    STATS.with(|s| s.borrow().draw_ms)
+}
+
+/// The recent frame intervals in milliseconds, oldest first (empty while the app rests).
+pub fn frame_history() -> Vec<f32> {
+    STATS.with(|s| s.borrow().history.iter().copied().collect())
+}
+
+/// Frame-time statistics of a window of intervals (milliseconds).
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct FrameStats {
+    pub avg_ms: f32,
+    pub p95_ms: f32,
+    pub p99_ms: f32,
+    pub max_ms: f32,
+}
+
+/// Mean, 95th / 99th percentile and maximum of `frames`. None when there are none.
+pub fn frame_stats(frames: &[f32]) -> Option<FrameStats> {
+    if frames.is_empty() {
+        return None;
+    }
+    let mut sorted = frames.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let at = |q: f32| -> f32 {
+        let i = ((sorted.len() as f32 - 1.0) * q).round() as usize;
+        sorted[i.min(sorted.len() - 1)]
+    };
+    Some(FrameStats {
+        avg_ms: sorted.iter().sum::<f32>() / sorted.len() as f32,
+        p95_ms: at(0.95),
+        p99_ms: at(0.99),
+        max_ms: *sorted.last().unwrap_or(&0.0),
+    })
 }
 
 #[cfg(test)]
@@ -191,5 +366,16 @@ mod tests {
     fn sizes_read_naturally() {
         assert_eq!(format_bytes(412 * 1024 * 1024), "412 MB");
         assert_eq!(format_bytes(1536 * 1024 * 1024), "1.5 GB");
+    }
+
+    #[test]
+    fn frame_stats_percentiles() {
+        let mut frames = vec![4.0f32; 99];
+        frames.push(40.0);
+        let st = frame_stats(&frames).unwrap();
+        assert_eq!(st.max_ms, 40.0);
+        assert_eq!(st.p95_ms, 4.0);
+        assert!((st.avg_ms - 4.36).abs() < 0.01, "{}", st.avg_ms);
+        assert!(frame_stats(&[]).is_none());
     }
 }

@@ -36,6 +36,18 @@ pub(crate) const MAX_GPU_PIXELS: usize = 4_000_000;
 /// Dabs evaluated per pixel by one dispatch. Longer batches are split into several chunks.
 pub(crate) const MAX_GPU_DABS: usize = 64;
 
+/// The brush diameter at which a stroke moves to the GPU. `INKU_GPU_MIN_BRUSH=<px>` overrides it
+/// (read once) so the crossover can be measured on a given machine with the performance overlay.
+pub(crate) fn min_gpu_brush_size() -> i32 {
+    static MIN: OnceLock<i32> = OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("INKU_GPU_MIN_BRUSH")
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .map_or(MIN_GPU_BRUSH_SIZE, |v| v.clamp(1, 4096))
+    })
+}
+
 const FLOW_LUT_SIZE: usize = 1024;
 // Lanczos3 mip generation for zoomed-out canvas tiles. The two separable passes keep the
 // number of taps linear in the source footprint instead of doing a large 2D convolution.
@@ -162,6 +174,8 @@ const TILE_SIZE: usize = crate::doc::TILE as usize;
 const TILE_PIXELS: usize = TILE_SIZE * TILE_SIZE;
 const SLOT_BYTES: u64 = (TILE_PIXELS * 4) as u64;
 const NO_SLOT: u32 = u32::MAX;
+/// Two u64 timestamps travel at the end of each submit's readback.
+const TIMESTAMP_BYTES: u64 = 16;
 const _: () = assert!(TILE_SIZE == 256, "the brush shader addresses tiles with 8-bit shifts");
 /// Slots in a fresh resident pool (2 buffers x 16 x 256 KiB).
 const INITIAL_SLOTS: u32 = 16;
@@ -843,12 +857,37 @@ pub(crate) struct GpuContext {
     pool: Mutex<Option<Resident>>,
     /// Most tile slots one stroke can hold (device buffer limits).
     max_slots: u32,
+    /// The device was opened with timestamp queries: brush submits report their GPU time.
+    timestamps: bool,
+    /// Buffers of the Lanczos3 mip filter, kept from one call to the next (see `MipScratch`).
+    mip_scratch: Mutex<Option<MipScratch>>,
+}
+
+/// Scratch buffers and bindings of the GPU mip filter. Zooming asks for batches of 16 tiles many
+/// times a second; creating five buffers and two bind groups for each of them was pure churn.
+/// The scratch is rebuilt only when the geometry changes or a bigger batch is needed.
+struct MipScratch {
+    src_side: usize,
+    dst_side: usize,
+    /// Tiles the buffers can hold.
+    capacity: usize,
+    source: wgpu::Buffer,
+    reduced: wgpu::Buffer,
+    readback: wgpu::Buffer,
+    params: wgpu::Buffer,
+    horizontal_bindings: wgpu::BindGroup,
+    vertical_bindings: wgpu::BindGroup,
 }
 
 impl GpuContext {
     fn create() -> Option<Self> {
         if !cfg!(target_endian = "little") {
             eprintln!("[inku] GPU brush disabled: packed document pixels require little-endian storage");
+            return None;
+        }
+
+        if matches!(std::env::var("INKU_GPU").as_deref(), Ok("0") | Ok("off") | Ok("false") | Ok("cpu")) {
+            eprintln!("[inku] GPU compute disabled by INKU_GPU; using the CPU engines");
             return None;
         }
 
@@ -879,9 +918,11 @@ impl GpuContext {
             eprintln!("[inku] GPU brush storage limits too small ({max_binding} bytes); using CPU brush engine");
             return None;
         }
+        // Timestamp queries are optional: they only feed the performance overlay's "exec" figure.
+        let timestamps = adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
         let (device, queue) = match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("inku brush compute device"),
-            required_features: wgpu::Features::empty(),
+            required_features: if timestamps { wgpu::Features::TIMESTAMP_QUERY } else { wgpu::Features::empty() },
             required_limits: adapter_limits,
             ..Default::default()
         })) {
@@ -986,7 +1027,15 @@ impl GpuContext {
         );
         let grain_view = grain_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let dummy_mask = Arc::new(make_buffer(&device, "inku empty brush mask", 16, wgpu::BufferUsages::STORAGE));
-        eprintln!("[inku] GPU brush compute ready: {} ({:?}, {:?}), up to {} resident tiles", info.name, info.device_type, info.backend, max_slots);
+        eprintln!(
+            "[inku] GPU brush compute ready: {} ({:?}, {:?}), up to {} resident tiles, GPU timing {}",
+            info.name,
+            info.device_type,
+            info.backend,
+            max_slots,
+            if timestamps { "on" } else { "unavailable" }
+        );
+        crate::perf::set_gpu_info(format!("{} · {:?}", info.name, info.backend));
         Some(Self {
             instance,
             device,
@@ -1004,6 +1053,8 @@ impl GpuContext {
             masks: Mutex::new(MaskCache::default()),
             pool: Mutex::new(None),
             max_slots,
+            timestamps,
+            mip_scratch: Mutex::new(None),
         })
     }
 
@@ -1043,72 +1094,32 @@ impl GpuContext {
             return None;
         }
 
+        // Reuse the previous call's buffers when they fit (zooming repeats the same batch shape
+        // many times a second); otherwise build a set big enough for this call's largest batch.
+        let largest_batch = tiles.len().min(batch_size);
+        let mut scratch = self.mip_scratch.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if !scratch.as_ref().is_some_and(|s| s.src_side == src_side && s.dst_side == dst_side && s.capacity >= largest_batch) {
+            let capacity = largest_batch.next_power_of_two().min(batch_size).max(largest_batch);
+            scratch = Some(self.new_mip_scratch(horizontal, vertical, src_side, dst_side, capacity, input_per_tile, horizontal_per_tile, output_per_tile));
+        }
+        let scratch = scratch?;
+
         let mut results = Vec::with_capacity(tiles.len());
         for batch in tiles.chunks(batch_size) {
             let count = batch.len();
-            let input_bytes = input_per_tile.checked_mul(count as u64)?;
-            let horizontal_bytes = horizontal_per_tile.checked_mul(count as u64)?;
             let output_bytes = output_per_tile.checked_mul(count as u64)?;
-            let source = make_buffer(
-                &self.device,
-                "inku Lanczos3 tile source",
-                input_bytes,
-                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            );
-            let horizontal_pixels = make_buffer(
-                &self.device,
-                "inku Lanczos3 horizontal intermediate",
-                horizontal_bytes,
-                wgpu::BufferUsages::STORAGE,
-            );
-            let reduced = make_buffer(
-                &self.device,
-                "inku Lanczos3 reduced tiles",
-                output_bytes,
-                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            );
-            let readback = make_buffer(
-                &self.device,
-                "inku Lanczos3 tile readback",
-                output_bytes,
-                wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            );
-            let params = make_buffer(
-                &self.device,
-                "inku Lanczos3 parameters",
-                std::mem::size_of::<MipParams>() as u64,
-                wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            );
             // Each tile goes straight to its slot: no intermediate concatenated copy.
             for (index, tile) in batch.iter().enumerate() {
                 let words: &[u32] = tile;
-                self.queue.write_buffer(&source, index as u64 * input_per_tile, bytemuck::cast_slice(words));
+                self.queue.write_buffer(&scratch.source, index as u64 * input_per_tile, bytemuck::cast_slice(words));
             }
-            self.queue.write_buffer(&params, 0, bytemuck::bytes_of(&MipParams {
+            self.queue.write_buffer(&scratch.params, 0, bytemuck::bytes_of(&MipParams {
                 src_side: src_side as u32,
                 dst_side: dst_side as u32,
                 factor,
                 tile_count: count as u32,
             }));
 
-            let horizontal_bindings = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("inku Lanczos3 horizontal bindings"),
-                layout: &horizontal.get_bind_group_layout(0),
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: source.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: horizontal_pixels.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: params.as_entire_binding() },
-                ],
-            });
-            let vertical_bindings = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("inku Lanczos3 vertical bindings"),
-                layout: &vertical.get_bind_group_layout(0),
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: horizontal_pixels.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: reduced.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: params.as_entire_binding() },
-                ],
-            });
             let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("inku Lanczos3 mip encoder"),
             });
@@ -1118,7 +1129,7 @@ impl GpuContext {
                     timestamp_writes: None,
                 });
                 pass.set_pipeline(horizontal);
-                pass.set_bind_group(0, &horizontal_bindings, &[]);
+                pass.set_bind_group(0, &scratch.horizontal_bindings, &[]);
                 pass.dispatch_workgroups((dst_side as u32).div_ceil(8), (src_side as u32).div_ceil(8), count as u32);
             }
             {
@@ -1127,13 +1138,13 @@ impl GpuContext {
                     timestamp_writes: None,
                 });
                 pass.set_pipeline(vertical);
-                pass.set_bind_group(0, &vertical_bindings, &[]);
+                pass.set_bind_group(0, &scratch.vertical_bindings, &[]);
                 pass.dispatch_workgroups((dst_side as u32).div_ceil(8), (dst_side as u32).div_ceil(8), count as u32);
             }
-            encoder.copy_buffer_to_buffer(&reduced, 0, &readback, 0, output_bytes);
+            encoder.copy_buffer_to_buffer(&scratch.reduced, 0, &scratch.readback, 0, output_bytes);
             self.queue.submit([encoder.finish()]);
 
-            let slice = readback.slice(..output_bytes);
+            let slice = scratch.readback.slice(..output_bytes);
             let (tx, rx) = mpsc::sync_channel(1);
             slice.map_async(wgpu::MapMode::Read, move |result| { let _ = tx.send(result); });
             self.instance.poll_all(true);
@@ -1144,9 +1155,54 @@ impl GpuContext {
                 results.push(tile.to_vec());
             }
             drop(view);
-            readback.unmap();
+            scratch.readback.unmap();
+        }
+        // Keep the bigger of this and any scratch another thread stored meanwhile.
+        let mut slot = self.mip_scratch.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_none_or(|other| other.capacity < scratch.capacity) {
+            *slot = Some(scratch);
         }
         Some(results)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_mip_scratch(
+        &self,
+        horizontal: &wgpu::ComputePipeline,
+        vertical: &wgpu::ComputePipeline,
+        src_side: usize,
+        dst_side: usize,
+        capacity: usize,
+        input_per_tile: u64,
+        horizontal_per_tile: u64,
+        output_per_tile: u64,
+    ) -> MipScratch {
+        let n = capacity as u64;
+        let source = make_buffer(&self.device, "inku Lanczos3 tile source", input_per_tile * n, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
+        let horizontal_pixels = make_buffer(&self.device, "inku Lanczos3 horizontal intermediate", horizontal_per_tile * n, wgpu::BufferUsages::STORAGE);
+        let reduced = make_buffer(&self.device, "inku Lanczos3 reduced tiles", output_per_tile * n, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
+        let readback = make_buffer(&self.device, "inku Lanczos3 tile readback", output_per_tile * n, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+        let params = make_buffer(&self.device, "inku Lanczos3 parameters", std::mem::size_of::<MipParams>() as u64, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
+        let horizontal_bindings = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("inku Lanczos3 horizontal bindings"),
+            layout: &horizontal.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: source.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: horizontal_pixels.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: params.as_entire_binding() },
+            ],
+        });
+        let vertical_bindings = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("inku Lanczos3 vertical bindings"),
+            layout: &vertical.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: horizontal_pixels.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: reduced.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: params.as_entire_binding() },
+            ],
+        });
+        // (The intermediate buffer lives on inside the bind groups; the scratch need not name it.)
+        MipScratch { src_side, dst_side, capacity, source, reduced, readback, params, horizontal_bindings, vertical_bindings }
     }
 
     /// The supersampled R8 mask for a shape, generated on the GPU the first time it is needed and
@@ -1229,6 +1285,9 @@ pub(crate) struct GpuBrushEngine {
     spans: wgpu::Buffer,
     readback: wgpu::Buffer,
     tile_scratch: Vec<u32>,
+    /// Two timestamps around each submit's compute pass, and where they are resolved to.
+    query_set: Option<wgpu::QuerySet>,
+    query_resolve: Option<wgpu::Buffer>,
 }
 
 impl GpuBrushEngine {
@@ -1269,6 +1328,19 @@ impl GpuBrushEngine {
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
         );
         let readback = make_buffer(device, "inku GPU brush readback", 8192, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+        let (query_set, query_resolve) = if context.timestamps {
+            (
+                Some(device.create_query_set(&wgpu::QuerySetDescriptor {
+                    label: Some("inku brush timestamps"),
+                    ty: wgpu::QueryType::Timestamp,
+                    count: 2,
+                })),
+                // Resolve targets are 256-byte aligned; the two results are copied on from here.
+                Some(make_buffer(device, "inku brush timestamp resolve", 256, wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC)),
+            )
+        } else {
+            (None, None)
+        };
         Some(Self {
             context,
             tiles_w,
@@ -1283,6 +1355,8 @@ impl GpuBrushEngine {
             spans,
             readback,
             tile_scratch: Vec::new(),
+            query_set,
+            query_resolve,
         })
     }
 
@@ -1314,6 +1388,7 @@ impl GpuBrushEngine {
             queue.write_buffer(&resident.alpha, offset, bytemuck::cast_slice(&self.tile_scratch));
         }
         queue.write_buffer(&self.table, tile as u64 * 4, bytemuck::bytes_of(&slot));
+        crate::perf::gpu_tile_upload(SLOT_BYTES * if seed.is_some() { 2 } else { 1 });
         self.slot_of[tile] = slot;
         self.slot_tile.push(tile);
         Ok(())
@@ -1366,7 +1441,7 @@ impl GpuBrushEngine {
                 wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
             );
         }
-        let readback = painted_bytes + span_bytes;
+        let readback = painted_bytes + span_bytes + TIMESTAMP_BYTES;
         if self.readback.size() < readback {
             self.readback = make_buffer(
                 device,
@@ -1533,9 +1608,14 @@ impl GpuBrushEngine {
         encoder.clear_buffer(&self.spans, 0, Some(span_bytes));
         {
             // Dispatches of one pass run in order, so overlapping chunks see each other's alpha.
+            let timestamp_writes = self.query_set.as_ref().map(|query_set| wgpu::ComputePassTimestampWrites {
+                query_set,
+                beginning_of_pass_write_index: Some(0),
+                end_of_pass_write_index: Some(1),
+            });
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("inku resident batched brush raster and composite"),
-                timestamp_writes: None,
+                timestamp_writes,
             });
             pass.set_pipeline(&self.context.pipeline);
             for (k, chunk) in group.iter().enumerate() {
@@ -1546,16 +1626,33 @@ impl GpuBrushEngine {
         }
         encoder.copy_buffer_to_buffer(&self.painted, 0, &self.readback, 0, painted_bytes);
         encoder.copy_buffer_to_buffer(&self.spans, 0, &self.readback, painted_bytes, span_bytes);
+        let stamps = self.query_set.is_some() && self.query_resolve.is_some();
+        if let (Some(query_set), Some(resolve)) = (self.query_set.as_ref(), self.query_resolve.as_ref()) {
+            encoder.resolve_query_set(query_set, 0..2, resolve, 0);
+            encoder.copy_buffer_to_buffer(resolve, 0, &self.readback, painted_bytes + span_bytes, TIMESTAMP_BYTES);
+        }
         self.context.queue.submit([encoder.finish()]);
 
         // One synchronisation per submit; only painted pixels and the span table come back.
-        let slice = self.readback.slice(..painted_bytes + span_bytes);
+        let mapped_bytes = painted_bytes + span_bytes + if stamps { TIMESTAMP_BYTES } else { 0 };
+        let waiting = std::time::Instant::now();
+        let slice = self.readback.slice(..mapped_bytes);
         let (tx, rx) = mpsc::sync_channel(1);
         slice.map_async(wgpu::MapMode::Read, move |result| { let _ = tx.send(result); });
         self.context.instance.poll_all(true);
         rx.recv().map_err(|_| ())?.map_err(|_| ())?;
+        crate::perf::gpu_submit(waiting.elapsed().as_micros() as u64, mapped_bytes);
         let view = slice.get_mapped_range().map_err(|_| ())?;
-        let words: &[u32] = bytemuck::cast_slice(&view);
+        if stamps {
+            let at = (painted_bytes + span_bytes) as usize;
+            let stamp = |offset: usize| u64::from_le_bytes(view[at + offset..at + offset + 8].try_into().unwrap_or([0u8; 8]));
+            let (begin, end) = (stamp(0), stamp(8));
+            if end > begin {
+                let period = self.context.queue.get_timestamp_period() as f64;
+                crate::perf::gpu_exec_ns(((end - begin) as f64 * period) as u64);
+            }
+        }
+        let words: &[u32] = bytemuck::cast_slice(&view[..(painted_bytes + span_bytes) as usize]);
         for (k, chunk) in group.iter().enumerate() {
             let (w, h) = chunk_size(chunk);
             let area = w as usize * h as usize;

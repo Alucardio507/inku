@@ -308,6 +308,16 @@ fn worker_loop(shared: Arc<WorkerShared>, results: mpsc::Sender<Finished>) {
 /// the document's own pixels to the device (only border tiles, which need their outside clamped,
 /// are copied first); the CPU path runs the same kernel on all cores.
 fn build_tiles(jobs: &[Job]) -> Vec<Vec<u32>> {
+    let started = std::time::Instant::now();
+    let tiles = build_tiles_inner(jobs);
+    // (Full-resolution jobs are plain copies: only real reductions count as "mip" work.)
+    if jobs.first().is_some_and(|job| job.key.mip_factor > 1) {
+        crate::perf::mip_batch(tiles.len() as u64, started.elapsed().as_micros() as u64);
+    }
+    tiles
+}
+
+fn build_tiles_inner(jobs: &[Job]) -> Vec<Vec<u32>> {
     let Some(first) = jobs.first() else { return Vec::new() };
     let factor = first.key.mip_factor.max(1) as usize;
     let smooth = first.key.smooth;
@@ -987,6 +997,7 @@ impl TileTextureCache {
             }
         }
         let texture = builder.build().upcast::<gdk::Texture>();
+        crate::perf::texture_upload(side as u64 * side as u64 * 4);
         // The revision was checked against the document's before this was called, and prepared
         // bytes are only accepted for that same revision.
         self.textures.insert(

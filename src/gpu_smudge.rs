@@ -1097,6 +1097,7 @@ impl SmudgeGpu {
         enc.copy_buffer_to_buffer(&self.ctl, (SPAN0 as u64 + 2 * r.y0 as u64) * 4, &self.readback, px_bytes, span_bytes);
         ctx.queue.submit([enc.finish()]);
 
+        let waiting = std::time::Instant::now();
         let slice = self.readback.slice(..px_bytes + span_bytes);
         let (tx, rx) = mpsc::sync_channel(1);
         slice.map_async(wgpu::MapMode::Read, move |result| {
@@ -1104,6 +1105,7 @@ impl SmudgeGpu {
         });
         ctx.instance.poll_all(true);
         rx.recv().map_err(|_| ())?.map_err(|_| ())?;
+        crate::perf::gpu_submit(waiting.elapsed().as_micros() as u64, px_bytes + span_bytes);
         let view = slice.get_mapped_range().map_err(|_| ())?;
         let words: &[u32] = bytemuck::cast_slice(&view);
         let area = (gw * gh) as usize;

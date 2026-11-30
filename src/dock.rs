@@ -492,6 +492,7 @@ struct Inner {
     settings_btn: gtk::Button,
     settings_popover: gtk::Popover,
     performance_title: gtk::Switch,
+    performance_overlay: gtk::Switch,
     version_title: gtk::Switch,
     settings_open: Cell<bool>,
     settings_changed: RefCell<Option<Rc<dyn Fn()>>>,
@@ -555,6 +556,7 @@ struct Widgets {
     settings_btn: gtk::Button,
     settings_popover: gtk::Popover,
     performance_title: gtk::Switch,
+    performance_overlay: gtk::Switch,
     version_title: gtk::Switch,
     layer_list: gtk::Fixed,
     layer_hint: gtk::Label,
@@ -633,6 +635,7 @@ impl Dock {
             settings_btn: w.settings_btn,
             settings_popover: w.settings_popover,
             performance_title: w.performance_title,
+            performance_overlay: w.performance_overlay,
             version_title: w.version_title,
             settings_open: Cell::new(false),
             settings_changed: RefCell::new(None),
@@ -1034,6 +1037,10 @@ fn build_panel(canvas: &InkCanvas) -> Widgets {
     let performance_title = gtk::Switch::new();
     performance_title.set_active(crate::settings::performance_in_title());
     performance_title.set_valign(gtk::Align::Center);
+    let performance_overlay = gtk::Switch::new();
+    performance_overlay.set_active(crate::settings::performance_overlay());
+    performance_overlay.set_valign(gtk::Align::Center);
+    performance_overlay.set_tooltip_text(Some("Frame graph, percentiles and GPU / mip / upload rates over the canvas"));
     let version_title = gtk::Switch::new();
     version_title.set_active(crate::settings::show_version_in_title());
     version_title.set_valign(gtk::Align::Center);
@@ -1054,6 +1061,7 @@ fn build_panel(canvas: &InkCanvas) -> Widgets {
     settings_body.set_size_request(250, -1);
     settings_body.append(&settings_title);
     settings_body.append(&settings_row("Performance in title", &performance_title));
+    settings_body.append(&settings_row("Performance overlay", &performance_overlay));
     settings_body.append(&settings_row("App version in title", &version_title));
     settings_popover.set_child(Some(&settings_body));
 
@@ -1075,6 +1083,7 @@ fn build_panel(canvas: &InkCanvas) -> Widgets {
         settings_btn,
         settings_popover,
         performance_title,
+        performance_overlay,
         version_title,
         layer_list,
         layer_hint,
@@ -1318,6 +1327,13 @@ impl Inner {
         let weak = Rc::downgrade(self);
         self.performance_title.connect_active_notify(move |s| {
             crate::settings::set_performance_in_title(s.is_active());
+            if let Some(me) = weak.upgrade() {
+                me.notify_settings_changed();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.performance_overlay.connect_active_notify(move |s| {
+            crate::settings::set_performance_overlay(s.is_active());
             if let Some(me) = weak.upgrade() {
                 me.notify_settings_changed();
             }

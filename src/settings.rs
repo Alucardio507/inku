@@ -197,6 +197,15 @@ pub fn set_performance_in_title(enabled: bool) {
     set_value("app.performance_in_title".into(), (!enabled).then(|| "false".to_string()));
 }
 
+/// The performance overlay (frame graph, percentiles, GPU/mip/upload rates). Off by default.
+pub fn performance_overlay() -> bool {
+    with_store(|s| parse_bool(s.get("app.performance_overlay"), false))
+}
+
+pub fn set_performance_overlay(enabled: bool) {
+    set_value("app.performance_overlay".into(), enabled.then(|| "true".to_string()));
+}
+
 pub fn show_version_in_title() -> bool {
     with_store(|s| parse_bool(s.get("app.show_version_in_title"), false))
 }
