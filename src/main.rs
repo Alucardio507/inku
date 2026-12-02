@@ -70,6 +70,7 @@ mod gpu;
 mod gpu_fx;
 mod gpu_smudge;
 mod io;
+mod log;
 mod names;
 mod perf;
 mod perf_hud;
@@ -440,6 +441,7 @@ impl App {
     }
 
     fn alert(&self, message: &str, detail: &str) {
+        log::error(format!("{message}: {detail}"));
         gtk::AlertDialog::builder().message(message).detail(detail).modal(true).build().show(Some(&self.window));
     }
 }
@@ -817,11 +819,22 @@ fn refresh_hz(window: &gtk::ApplicationWindow) -> Option<f64> {
     (mhz > 0).then(|| mhz as f64 / 1000.0)
 }
 
+/// Monitor facts for the diagnostic log (size, refresh rate, scale), once the window has one.
+fn log_display(window: &gtk::ApplicationWindow) {
+    let Some(surface) = window.surface() else { return };
+    let Some(monitor) = surface.display().monitor_at_surface(&surface) else { return };
+    let size = monitor.geometry();
+    let hz = refresh_hz(window).map_or("unknown refresh".to_string(), |hz| format!("{hz:.0} Hz"));
+    log::fact("display", format!("{}x{} px, {hz}, scale {:.2}", size.width(), size.height(), monitor.scale()));
+    log::fact("gtk", format!("{}.{}.{}", gtk::major_version(), gtk::minor_version(), gtk::micro_version()));
+}
+
 /// Height of the (invisible) title bar strip along the top edge, which moves the window.
 const TITLEBAR_HEIGHT: i32 = 34;
 
 fn build_ui(gtk_app: &gtk::Application) {
     settings::init();
+    log::set_enabled(settings::diagnostic_log()); // before the GPU thread starts, to catch its messages
     crate::gpu::initialize_async();
     install_file_status_style();
     let canvas = InkCanvas::new();
@@ -910,6 +923,7 @@ fn build_ui(gtk_app: &gtk::Application) {
                 app.performance_in_title.set(settings::performance_in_title());
                 app.show_version_in_title.set(settings::show_version_in_title());
                 app.perf_hud.set_visible(settings::performance_overlay());
+                log::set_enabled(settings::diagnostic_log());
                 app.update_title();
             }
         });
@@ -972,6 +986,13 @@ fn build_ui(gtk_app: &gtk::Application) {
                 app.spent_secs.set(app.spent_secs.get() + 1);
             }
             app.update_title(); // only sets the title if something in it changed
+            if log::enabled() {
+                if !log::has_fact("display") {
+                    log_display(&app.window);
+                }
+                app.canvas.log_snapshot();
+                log::tick(); // samples memory now and then, writes only when something changed
+            }
             glib::ControlFlow::Continue
         });
 
@@ -1190,11 +1211,18 @@ fn build_ui(gtk_app: &gtk::Application) {
         });
     }
 
+    // Last, so it runs only when no earlier handler stopped the close: a clean quit.
+    window.connect_close_request(move |_| {
+        log::shutdown();
+        glib::Propagation::Proceed
+    });
+
     window.present();
     canvas.grab_focus();
 }
 
 fn main() -> glib::ExitCode {
+    log::install_panic_hook();
     let app = gtk::Application::builder().application_id("dev.barebones.inku").build();
     app.connect_activate(build_ui);
     app.run()

@@ -77,7 +77,7 @@ impl Store {
                 Ok(()) => self.last_written = None,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
-                    eprintln!("inku: could not clear default settings: {error}");
+                    crate::log::warn(format!("could not clear default settings: {error}"));
                     return;
                 }
             }
@@ -91,7 +91,7 @@ impl Store {
         }
         let Some(parent) = path.parent() else { return };
         if let Err(error) = fs::create_dir_all(parent) {
-            eprintln!("inku: could not create the settings folder: {error}");
+            crate::log::warn(format!("could not create the settings folder: {error}"));
             return;
         }
         let file_name = path.file_name().unwrap_or_else(|| std::ffi::OsStr::new("inku")).to_string_lossy();
@@ -110,7 +110,7 @@ impl Store {
             }
             Err(error) => {
                 let _ = fs::remove_file(&temp);
-                eprintln!("inku: could not save settings: {error}");
+                crate::log::warn(format!("could not save settings: {error}"));
             }
         }
     }
@@ -204,6 +204,16 @@ pub fn performance_overlay() -> bool {
 
 pub fn set_performance_overlay(enabled: bool) {
     set_value("app.performance_overlay".into(), enabled.then(|| "true".to_string()));
+}
+
+/// The diagnostic log (see log.rs): errors, warnings and performance trouble written to one
+/// small file in the cache folder. Off by default.
+pub fn diagnostic_log() -> bool {
+    with_store(|s| parse_bool(s.get("app.diagnostic_log"), false))
+}
+
+pub fn set_diagnostic_log(enabled: bool) {
+    set_value("app.diagnostic_log".into(), enabled.then(|| "true".to_string()));
 }
 
 pub fn show_version_in_title() -> bool {
@@ -315,6 +325,7 @@ pub fn load_tool_settings() -> [Settings; 3] {
             let mut brush = defaults.brush;
             brush.roundness = parse_float(read("brush.roundness"), brush.roundness).clamp(0.0, 1.0);
             brush.hardness = parse_float(read("brush.hardness"), brush.hardness).clamp(0.0, 1.0);
+            brush.contour_smoothing = parse_bool(read("brush.contour_smoothing"), brush.contour_smoothing);
             brush.texture = parse_float(read("brush.texture"), brush.texture).clamp(0.0, 1.0);
             brush.size_pressure = parse_bool(read("brush.size_pressure"), brush.size_pressure);
             brush.size_range = match read("brush.size_range") {
@@ -367,6 +378,7 @@ pub fn save_tool_settings(settings: [Settings; 3]) {
             let d = default.brush;
             set("brush.roundness", b.roundness.to_string(), d.roundness.to_string());
             set("brush.hardness", b.hardness.to_string(), d.hardness.to_string());
+            set("brush.contour_smoothing", b.contour_smoothing.to_string(), d.contour_smoothing.to_string());
             set("brush.texture", b.texture.to_string(), d.texture.to_string());
             set("brush.size_pressure", b.size_pressure.to_string(), d.size_pressure.to_string());
             set(

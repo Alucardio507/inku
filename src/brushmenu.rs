@@ -224,6 +224,8 @@ pub struct BrushMenu {
     roundness_val: gtk::Label,
     hardness: gtk::Scale,
     hardness_val: gtk::Label,
+    contour_row: gtk::Box,
+    contour_on: gtk::Switch,
     texture_row: gtk::Box,
     texture: gtk::Scale,
     texture_val: gtk::Label,
@@ -426,6 +428,10 @@ impl BrushMenu {
 
         let (round_row, roundness, roundness_val) = slider_row("Roundness", "Square", "Round");
         let (hard_row, hardness, hardness_val) = slider_row("Hardness", "Soft", "Hard");
+        let (contour_row, contour_on) = switch_row("Contour smoothing");
+        contour_row.set_tooltip_text(Some(
+            "On: smooth the brush outline with antialiasing. Off: test pixel centres instead, removing antialiased edge coverage from hard brushes. Feathering, opacity and texture still work.",
+        ));
         let (texture_row, texture, texture_val) = slider_row("Texture", "Clean", "Grainy");
         texture_row.set_tooltip_text(Some("Adds document-anchored paper and fibre grain to the brush. The pattern stays fixed while you paint and uses the GPU when available."));
         let (flow_row, flow, flow_val) = slider_row("Flow", "Light", "Full");
@@ -459,6 +465,7 @@ impl BrushMenu {
             preview.upcast_ref(),
             round_row.upcast_ref(),
             hard_row.upcast_ref(),
+            contour_row.upcast_ref(),
             texture_row.upcast_ref(),
             mode_row.upcast_ref(),
             kind_row.upcast_ref(),
@@ -500,6 +507,8 @@ impl BrushMenu {
             roundness_val,
             hardness,
             hardness_val,
+            contour_row,
+            contour_on,
             texture_row,
             texture,
             texture_val,
@@ -557,6 +566,14 @@ impl BrushMenu {
             move |s| {
                 if let Some(me) = weak.upgrade() {
                     me.edit(|o| o.hardness = s.value() / 100.0);
+                }
+            }
+        });
+        self.contour_on.connect_active_notify({
+            let weak = weak.clone();
+            move |s| {
+                if let Some(me) = weak.upgrade() {
+                    me.edit(|o| o.contour_smoothing = s.is_active());
                 }
             }
         });
@@ -726,6 +743,7 @@ impl BrushMenu {
         self.roundness_val.set_text(&format!("{}%", (o.roundness * 100.0).round() as i64));
         set_scale(&self.hardness, (o.hardness * 100.0).round());
         self.hardness_val.set_text(&format!("{}%", (o.hardness * 100.0).round() as i64));
+        set_switch(&self.contour_on, o.contour_smoothing);
         set_scale(&self.texture, (o.texture * 100.0).round());
         self.texture_val.set_text(&format!("{}%", (o.texture * 100.0).round() as i64));
         for (button, (direction, _, _)) in self.direction.iter().zip(DIRECTIONS) {
@@ -737,6 +755,7 @@ impl BrushMenu {
         let tool = self.tool.get();
         let blending = tool == Tool::Blend;
         self.mode_row.set_visible(tool == Tool::Pen);
+        self.contour_row.set_visible(!blending);
         self.texture_row.set_visible(!blending);
         self.flow_row.set_visible(!blending);
         self.kind_row.set_visible(blending);

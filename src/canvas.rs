@@ -1101,6 +1101,17 @@ impl State {
         self.set_scale(tool, px / base);
     }
 
+    /// Bring home GPU brush results that finished since the last look, without waiting for the
+    /// device. True if the picture changed and needs a redraw. (Strokes read their pixels back
+    /// asynchronously, so the last dabs before a pause arrive here, not in a pointer event.)
+    fn pump_stroke(&mut self) -> bool {
+        let State { doc, stroke, .. } = self;
+        match stroke.as_mut() {
+            Some(s) if s.has_pending() => s.poll(doc),
+            _ => false,
+        }
+    }
+
     fn press(&mut self, button: u32, x: f64, y: f64, pressure: Option<f64>, eraser: bool) {
         self.pointer = (x, y);
         self.inside = true;
@@ -1163,7 +1174,7 @@ impl State {
                 if let Some(s) = stroke.as_mut() {
                     let default_p = s.style().default_pressure();
                     // One pointer event can carry many coalesced samples: collect their dabs and
-                    // evaluate them together (one GPU submit and one synchronisation).
+                    // evaluate them together (one GPU submit, whose results arrive asynchronously).
                     s.begin_batch();
                     for &(sx, sy, p) in samples {
                         let p = p.unwrap_or(default_p);
@@ -1208,7 +1219,11 @@ impl State {
         let (was_draw, was_lasso, was_xform) = (self.mode == Mode::Draw, self.mode == Mode::Lasso, self.mode == Mode::Xform);
         let was_resize = self.mode == Mode::Resize;
         self.mode = Mode::Idle;
-        self.stroke = None;
+        // GPU brush results are read back asynchronously: write the last ones into the document
+        // before `end_stroke` turns what changed into a history step.
+        if let Some(mut stroke) = self.stroke.take() {
+            stroke.finish(&mut self.doc);
+        }
         if was_resize {
             self.resize = None; // the size stays; the brush goes back to following the pointer
             return false;
@@ -2878,15 +2893,17 @@ mod imp {
             obj.add_tick_callback(move |w, clock| {
                 // (the transform's marching ants and the short messages animate too)
                 let now = glib::monotonic_time();
-                let animate = {
+                let (animate, pumped) = {
                     let mut st = w.imp().state.borrow_mut();
+                    let pumped = st.pump_stroke();
                     st.expire_notice();
                     st.expire_pulses(now);
                     // (the eyedropper's overlay fades in over its first moments)
                     let fading = st.picking && (st.picking_since == 0 || (now - st.picking_since) as f32 / 1_000_000.0 < PICKER_FADE_IN + 0.05);
-                    st.doc.selection().is_active() || st.transform.is_some() || st.notice.is_some() || !st.pulses.is_empty() || fading || st.hint.live || st.mode == Mode::Resize
+                    let animate = st.doc.selection().is_active() || st.transform.is_some() || st.notice.is_some() || !st.pulses.is_empty() || fading || st.hint.live || st.mode == Mode::Resize;
+                    (animate, pumped)
                 };
-                if animate {
+                if animate || pumped {
                     w.queue_draw();
                 } else {
                     let active = w
@@ -4186,6 +4203,16 @@ impl InkCanvas {
         }
         if self.is_transforming() {
             self.queue_draw();
+        }
+    }
+
+    /// Canvas facts for the diagnostic log (size, layer count, zoom). Cheap; skipped while busy.
+    pub fn log_snapshot(&self) {
+        if let Ok(st) = self.imp().state.try_borrow() {
+            crate::log::fact(
+                "canvas",
+                format!("{}x{} px, {} layers, zoom {:.2}", st.doc.width(), st.doc.height(), st.doc.layer_count(), st.view.zoom),
+            );
         }
     }
 

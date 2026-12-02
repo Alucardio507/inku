@@ -146,6 +146,9 @@ pub struct BrushOpts {
     pub roundness: f64,
     /// 1 = hard edge (the original); lower = the edge fades out over more of the brush.
     pub hardness: f64,
+    /// Antialias the outside contour. Turning this off makes coverage a pixel-centre test, so
+    /// hard edges are binary instead of gaining partially covered boundary pixels.
+    pub contour_smoothing: bool,
     /// 0 = clean ink; higher values reveal a tileable paper/fibre grain in the dab coverage.
     pub texture: f64,
     /// Does pressure change the size? (The original: yes.)
@@ -187,6 +190,7 @@ impl Default for BrushOpts {
         BrushOpts {
             roundness: 0.0,
             hardness: 1.0,
+            contour_smoothing: false,
             texture: 0.0,
             size_pressure: true,
             size_range: None,
@@ -303,6 +307,8 @@ pub struct Style {
     pub roundness: f64,
     /// 1 = hard edge, lower = soft.
     pub hardness: f64,
+    /// Whether the edge coverage is antialiased (see `BrushOpts::contour_smoothing`).
+    pub contour_smoothing: bool,
     /// Strength of the document-anchored paper grain (0..=1).
     pub texture: f64,
     /// Does pressure change the size? If not, the size is `default_width`.
@@ -343,6 +349,7 @@ impl Tool {
                 alpha: 255,
                 roundness: 0.0,
                 hardness: 1.0,
+                contour_smoothing: true,
                 texture: 0.0,
                 size_pressure: true,
                 opacity_pressure: None,
@@ -366,6 +373,7 @@ impl Tool {
                 alpha: 255,
                 roundness: 0.0,
                 hardness: 1.0,
+                contour_smoothing: true,
                 texture: 0.0,
                 size_pressure: true,
                 opacity_pressure: None,
@@ -389,6 +397,7 @@ impl Tool {
                 alpha: 255,
                 roundness: 1.0,
                 hardness: 1.0,
+                contour_smoothing: true,
                 texture: 0.0,
                 size_pressure: true,
                 opacity_pressure: None,
@@ -434,6 +443,7 @@ impl Style {
         let mut s = Style {
             roundness: o.roundness.clamp(0.0, 1.0),
             hardness: o.hardness.clamp(0.0, 1.0),
+            contour_smoothing: o.contour_smoothing,
             texture: o.texture.clamp(0.0, 1.0),
             size_pressure: o.size_pressure,
             opacity_pressure: o.opacity_pressure.then_some((o.opacity_range.0.clamp(0.0, 1.0), o.opacity_range.1.clamp(0.0, 1.0))),

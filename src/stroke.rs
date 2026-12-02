@@ -6,7 +6,10 @@
 //!
 //! GPU strokes keep their stroke alpha and pre-stroke pixels resident on the device (see `gpu.rs`):
 //! a pointer event's dabs are planned into compact chunks, tiles are uploaded once per stroke, and
-//! only the spans of pixels whose alpha rose are written back into the document.
+//! only the spans of pixels whose alpha rose are written back into the document. The write-back is
+//! asynchronous: a pointer event queues its work and returns, and the pixels land when the device
+//! has finished (in `add`/`end_batch` of a later event, in `Stroke::poll` once per frame, or in
+//! `Stroke::finish`, which the owner must call before the stroke is committed to history).
 //!
 //! The dab engine
 //!   * Stamps are placed at an exact distance along the path (carried across pointer events), so
@@ -95,7 +98,7 @@ impl Stroke {
     }
 
     /// Start collecting the samples of one pointer event. The dabs they produce are evaluated
-    /// together (one GPU submit and one synchronisation) when `end_batch` is called, instead
+    /// together (one GPU submit, read back asynchronously) when `end_batch` is called, instead
     /// of paying a GPU round trip per coalesced sample.
     pub fn begin_batch(&mut self) {
         self.batching = true;
@@ -108,6 +111,30 @@ impl Stroke {
         if let Some(dabs) = self.dabs.as_mut() {
             dabs.defer = false;
             dabs.flush(doc, &st);
+        }
+    }
+
+    /// Bring home the GPU brush results that have finished since the last call, without waiting
+    /// for the device. Returns true if pixels were written (the canvas needs a redraw).
+    ///
+    /// GPU strokes read their painted pixels back asynchronously, so a pointer event returns as
+    /// soon as its work is queued. Call this about once per frame while a stroke is down, so the
+    /// last dabs before a pause show up without needing another pointer event.
+    pub fn poll(&mut self, doc: &mut Doc) -> bool {
+        self.dabs.as_mut().is_some_and(|d| d.collect(doc, crate::gpu::Collect::Ready))
+    }
+
+    /// Whether GPU results are still on their way to the document.
+    pub fn has_pending(&self) -> bool {
+        self.dabs.as_ref().is_some_and(Dabs::has_pending)
+    }
+
+    /// Wait for every GPU result still on its way and write it into the document. Must be called
+    /// when the stroke ends, before the document commits it to history; a stroke that is dropped
+    /// without it loses the pixels of its last few submits.
+    pub fn finish(&mut self, doc: &mut Doc) {
+        if let Some(d) = self.dabs.as_mut() {
+            d.collect(doc, crate::gpu::Collect::All);
         }
     }
 
@@ -319,6 +346,28 @@ fn coverage(st: &Style, d: &Dab, size: i32, r: IRect, mask: &mut Option<Mask>, o
         return;
     }
     let half = size as f64 * 0.5;
+
+    if !st.contour_smoothing {
+        // Deliberately skip the half-pixel rim, supersampled mask and subpixel sampling. One
+        // centre sample per canvas pixel keeps a fully hard contour strictly binary while still
+        // preserving the brush's feather when hardness is below 100%.
+        let (sin, cos) = d.angle.sin_cos();
+        let turned = d.angle != 0.0;
+        for y in r.y0..r.y1 {
+            let start = (y - r.y0) as usize * bw;
+            for i in 0..bw {
+                let x = r.x0 + i as i32;
+                let (dx, dy) = (x as f64 + 0.5 - d.x, y as f64 + 0.5 - d.y);
+                let (u, v) = if turned {
+                    ((dx * cos + dy * sin) / half, (-dx * sin + dy * cos) / half)
+                } else {
+                    (dx / half, dy / half)
+                };
+                out[start + i] = dab_coverage(u, v, st.roundness, st.hardness) as f32;
+            }
+        }
+        return;
+    }
 
     if st.roundness >= 1.0 {
         let hard = st.hardness >= 0.999;
@@ -615,12 +664,53 @@ impl Dabs {
         }
     }
 
+    fn has_pending(&self) -> bool {
+        self.gpu.as_ref().is_some_and(|g| g.in_flight() > 0)
+    }
+
+    /// Write finished GPU results into the document (see `gpu::Collect`). Returns true if any
+    /// pixel changed. If the device fails while collecting, the stroke carries on on the CPU.
+    fn collect(&mut self, doc: &mut Doc, mode: crate::gpu::Collect) -> bool {
+        let Some(mut engine) = self.gpu.take() else { return false };
+        let mut wrote = false;
+        let result = engine.collect(mode, &mut |rect: &IRect, painted: &[u32], spans: &[u32]| {
+            wrote |= write_back_spans(doc, rect, painted, spans);
+        });
+        match result {
+            Ok(()) => self.gpu = Some(engine),
+            Err(()) => self.abandon_gpu(doc, engine),
+        }
+        wrote
+    }
+
+    /// The device failed: bring the stroke alpha home into the CPU accumulator and stay on the
+    /// CPU kernels for the rest of the stroke.
+    fn abandon_gpu(&mut self, doc: &mut Doc, mut engine: crate::gpu::GpuBrushEngine) {
+        // Results that did come back are older than anything the CPU stamps from here on: put
+        // them in the picture first, so they can never overwrite newer rows afterwards.
+        let _ = engine.collect(crate::gpu::Collect::All, &mut |rect: &IRect, painted: &[u32], spans: &[u32]| {
+            write_back_spans(doc, rect, painted, spans);
+        });
+        let tile_px = (TILE * TILE) as usize;
+        if let Ok(tiles) = engine.download_alpha() {
+            for (tile, words) in tiles {
+                let acc = self.acc[tile].get_or_insert_with(|| vec![0u16; tile_px].into_boxed_slice());
+                for (slot, &v) in acc.iter_mut().zip(&words) {
+                    *slot = (*slot).max(v.min(65535) as u16);
+                }
+            }
+        }
+        self.gpu_failed = true;
+    }
+
     /// The GPU path. Returns false (with the engine dropped and the stroke alpha recovered into
     /// the CPU accumulator) if anything on the device failed; the caller then stamps on the CPU.
     ///
     /// Per call the CPU does work proportional to what is new: it uploads the tiles this stroke
-    /// has not touched yet (once each), plans compact chunks, and writes back only the spans of
-    /// pixels whose alpha rose. No per-pixel CPU loop over the brush footprint remains.
+    /// has not touched yet (once each), plans compact chunks, queues them on the device and
+    /// writes back only the spans of pixels whose alpha rose. No per-pixel CPU loop over the
+    /// brush footprint remains, and no wait for the device: the pixels of a submit are written
+    /// when its readback completes (a later call, `Stroke::poll`, or `Stroke::finish`).
     fn stamp_gpu(&mut self, doc: &mut Doc, st: &Style, dabs: &[Dab]) -> bool {
         let Some(mut engine) = self.gpu.take() else { return false };
 
@@ -640,7 +730,7 @@ impl Dabs {
         for d in dabs.iter().filter(|d| d.strength > 0.0) {
             let size = brush_px(d.size);
             let Some(rect) = dab_rect(d, size, w, h) else { continue };
-            let mask = if st.roundness < 1.0 && d.angle == 0.0 && size <= MASK_MAX { mask_dim(size) } else { 0 };
+            let mask = if st.contour_smoothing && st.roundness < 1.0 && d.angle == 0.0 && size <= MASK_MAX { mask_dim(size) } else { 0 };
             ox = ox.min(rect.x0);
             oy = oy.min(rect.y0);
             self.gpu_kept.push((rect, mask, *d));
@@ -736,22 +826,10 @@ impl Dabs {
         let result = if failed {
             Err(())
         } else {
-            // Spans come back as [~min_x, max_x + 1] per row (0 = nothing changed there).
+            // Queues the work. Whatever earlier submits have finished meanwhile is written back
+            // too (oldest first); the rest arrives through `collect`.
             let mut visit = |rect: &IRect, painted: &[u32], spans: &[u32]| {
-                let bw = (rect.x1 - rect.x0) as usize;
-                for ry in 0..(rect.y1 - rect.y0) as usize {
-                    let (lo, hi) = (spans[ry * 2], spans[ry * 2 + 1]);
-                    if lo == 0 || hi == 0 {
-                        continue;
-                    }
-                    let xa = rect.x0 + (u32::MAX - lo) as i32;
-                    let xb = rect.x0 + hi as i32;
-                    if xb <= xa {
-                        continue;
-                    }
-                    let from = ry * bw + (xa - rect.x0) as usize;
-                    doc.write_row(rect.y0 + ry as i32, xa, &painted[from..from + (xb - xa) as usize]);
-                }
+                write_back_spans(doc, rect, painted, spans);
             };
             engine.run((ox, oy), &self.gpu_dabs, &self.gpu_chunks, st, &self.flow_lut, &mut visit)
         };
@@ -764,15 +842,7 @@ impl Dabs {
             Err(()) => {
                 // Bring the stroke alpha home so the CPU kernels continue seamlessly, then give
                 // up on the device for the rest of this stroke.
-                if let Ok(tiles) = engine.download_alpha() {
-                    for (tile, words) in tiles {
-                        let acc = self.acc[tile].get_or_insert_with(|| vec![0u16; tile_px].into_boxed_slice());
-                        for (slot, &v) in acc.iter_mut().zip(&words) {
-                            *slot = (*slot).max(v.min(65535) as u16);
-                        }
-                    }
-                }
-                self.gpu_failed = true;
+                self.abandon_gpu(doc, engine);
                 false
             }
         }
@@ -900,6 +970,29 @@ impl Dabs {
         self.base = base;
         self.out = out;
     }
+}
+
+/// Write the rows one GPU chunk changed back into the document. `spans` holds, per row of `rect`,
+/// `[~min_x, max_x + 1]` relative to the rectangle (0 = nothing changed there). Returns true if
+/// any row was written.
+fn write_back_spans(doc: &mut Doc, rect: &IRect, painted: &[u32], spans: &[u32]) -> bool {
+    let bw = (rect.x1 - rect.x0) as usize;
+    let mut wrote = false;
+    for ry in 0..(rect.y1 - rect.y0) as usize {
+        let (lo, hi) = (spans[ry * 2], spans[ry * 2 + 1]);
+        if lo == 0 || hi == 0 {
+            continue;
+        }
+        let xa = rect.x0 + (u32::MAX - lo) as i32;
+        let xb = rect.x0 + hi as i32;
+        if xb <= xa {
+            continue;
+        }
+        let from = ry * bw + (xa - rect.x0) as usize;
+        doc.write_row(rect.y0 + ry as i32, xa, &painted[from..from + (xb - xa) as usize]);
+        wrote = true;
+    }
+    wrote
 }
 
 // ---- the Blend tool ---------------------------------------------------------------------------
@@ -1730,7 +1823,7 @@ impl Smudge {
         if ok {
             self.gpu = Some(gpu);
         } else {
-            eprintln!("[inku] GPU blend failed; the rest of this stroke runs on the CPU");
+            crate::log::warn("GPU blend failed; the rest of this stroke runs on the CPU");
             self.gpu_init = None;
             self.gpu_resample = None;
             self.needs_pickup = true;
@@ -2252,6 +2345,32 @@ mod tests {
     }
 
     #[test]
+    fn disabling_contour_smoothing_keeps_hard_edge_coverage_binary() {
+        let dab = Dab { x: 10.55, y: 10.5, size: 10.0, strength: 1.0, angle: 0.0 };
+        let rect = IRect { x0: 10, y0: 10, x1: 16, y1: 11 };
+        for roundness in [0.5, 1.0] {
+            let coverage_at_edge = |contour_smoothing| {
+                let style = Tool::Pen.style().with_brush(&BrushOpts {
+                    roundness,
+                    hardness: 1.0,
+                    contour_smoothing,
+                    size_pressure: false,
+                    ..BrushOpts::default()
+                });
+                let mut mask = None;
+                let mut out = Vec::new();
+                coverage(&style, &dab, 10, rect, &mut mask, &mut out);
+                out[5]
+            };
+
+            let smoothed = coverage_at_edge(true);
+            let crisp = coverage_at_edge(false);
+            assert!(smoothed > 0.0 && smoothed < 1.0, "roundness {roundness}: {smoothed}");
+            assert_eq!(crisp, 1.0, "roundness {roundness}: a covered pixel must remain fully opaque");
+        }
+    }
+
+    #[test]
     fn blend_moves_its_carried_picture_at_fractional_positions() {
         let mut d = Doc::new(200, 80);
         let red = crate::tool::pixel(240, 30, 20, 255);
@@ -2658,6 +2777,55 @@ mod tests {
         for (x, (a, b)) in coarse.iter().zip(&fine).enumerate() {
             for k in 0..4 {
                 assert!((a[k] as i32 - b[k] as i32).abs() <= 4, "x = {}: {a:?} vs {b:?}", x + 40);
+            }
+        }
+    }
+
+    /// With a compute device, brush results that come back late paint exactly what waiting for
+    /// every submit paints: the readback is pipelined, but applied in submit order. (Skipped where
+    /// there is no device.)
+    #[test]
+    fn gpu_brush_readback_may_lag_without_changing_the_picture() {
+        crate::gpu::initialize_async();
+        for _ in 0..100 {
+            if crate::gpu::is_ready() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        if !crate::gpu::is_ready() {
+            eprintln!("no compute device: skipping the GPU brush readback comparison");
+            return;
+        }
+        let paint = |wait_every_event: bool| {
+            let mut d = Doc::new(640, 240);
+            d.fill_rect(IRect { x0: 0, y0: 0, x1: 640, y1: 240 }, crate::tool::pixel(30, 160, 90, 255));
+            let mut style = Tool::Pen.style().with_brush(&BrushOpts::default());
+            style.size_pressure = false;
+            style.default_width = 96.0; // well over the GPU threshold
+            let mut s = Stroke::new(style);
+            d.begin_stroke();
+            s.add(&mut d, 60.0, 120.0, 0.4);
+            // A weaving path that overlaps itself, so rows are repainted by several submits and
+            // the order the results are applied in matters.
+            for i in 1..=120 {
+                let t = i as f64 / 120.0;
+                s.begin_batch();
+                s.add(&mut d, 60.0 + 520.0 * t, 120.0 + 70.0 * (t * 9.0).sin(), 0.4 + 0.6 * t);
+                s.end_batch(&mut d);
+                if wait_every_event {
+                    s.finish(&mut d);
+                }
+            }
+            s.finish(&mut d);
+            assert!(!s.has_pending(), "finish leaves nothing in flight");
+            d.end_stroke();
+            d
+        };
+        let (lagging, waited) = (paint(false), paint(true));
+        for y in 0..240 {
+            for x in 0..640 {
+                assert_eq!(lagging.pixel_at(x, y), waited.pixel_at(x, y), "pixel ({x}, {y})");
             }
         }
     }

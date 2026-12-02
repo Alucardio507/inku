@@ -494,6 +494,7 @@ struct Inner {
     performance_title: gtk::Switch,
     performance_overlay: gtk::Switch,
     version_title: gtk::Switch,
+    diagnostic_log: gtk::Switch,
     settings_open: Cell<bool>,
     settings_changed: RefCell<Option<Rc<dyn Fn()>>>,
     layer_list: gtk::Fixed,
@@ -558,6 +559,7 @@ struct Widgets {
     performance_title: gtk::Switch,
     performance_overlay: gtk::Switch,
     version_title: gtk::Switch,
+    diagnostic_log: gtk::Switch,
     layer_list: gtk::Fixed,
     layer_hint: gtk::Label,
     layer_add: gtk::Button,
@@ -637,6 +639,7 @@ impl Dock {
             performance_title: w.performance_title,
             performance_overlay: w.performance_overlay,
             version_title: w.version_title,
+            diagnostic_log: w.diagnostic_log,
             settings_open: Cell::new(false),
             settings_changed: RefCell::new(None),
             layer_list: w.layer_list,
@@ -1044,6 +1047,12 @@ fn build_panel(canvas: &InkCanvas) -> Widgets {
     let version_title = gtk::Switch::new();
     version_title.set_active(crate::settings::show_version_in_title());
     version_title.set_valign(gtk::Align::Center);
+    let diagnostic_log = gtk::Switch::new();
+    diagnostic_log.set_active(crate::settings::diagnostic_log());
+    diagnostic_log.set_valign(gtk::Align::Center);
+    diagnostic_log.set_tooltip_text(Some(
+        "Writes errors, warnings and performance trouble (sizes, counts, timings, hardware; no file or layer names) to one small file, replaced at every launch: ~/.cache/inku/inku.log",
+    ));
     let settings_row = |label: &str, control: &gtk::Switch| {
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 16);
         let text = gtk::Label::new(Some(label));
@@ -1063,6 +1072,7 @@ fn build_panel(canvas: &InkCanvas) -> Widgets {
     settings_body.append(&settings_row("Performance in title", &performance_title));
     settings_body.append(&settings_row("Performance overlay", &performance_overlay));
     settings_body.append(&settings_row("App version in title", &version_title));
+    settings_body.append(&settings_row("Diagnostic log", &diagnostic_log));
     settings_popover.set_child(Some(&settings_body));
 
     panel.append(&opacity_stack);
@@ -1085,6 +1095,7 @@ fn build_panel(canvas: &InkCanvas) -> Widgets {
         performance_title,
         performance_overlay,
         version_title,
+        diagnostic_log,
         layer_list,
         layer_hint,
         layer_add,
@@ -1341,6 +1352,13 @@ impl Inner {
         let weak = Rc::downgrade(self);
         self.version_title.connect_active_notify(move |s| {
             crate::settings::set_show_version_in_title(s.is_active());
+            if let Some(me) = weak.upgrade() {
+                me.notify_settings_changed();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.diagnostic_log.connect_active_notify(move |s| {
+            crate::settings::set_diagnostic_log(s.is_active());
             if let Some(me) = weak.upgrade() {
                 me.notify_settings_changed();
             }

@@ -327,7 +327,7 @@ fn build_pipelines(device: &wgpu::Device) -> Option<Pipelines> {
         point: make("inku fx pointwise", POINT_WGSL),
     };
     if pollster::block_on(scope.pop()).is_some() {
-        eprintln!("[inku] GPU layer effects unavailable (shader validation failed); using the CPU effects");
+        crate::log::warn("GPU layer effects unavailable (shader validation failed); using the CPU effects");
         return None;
     }
     Some(pipelines)

@@ -11,7 +11,9 @@
 //!     window paints nothing, so the readout says "idle" rather than pretending.
 //!   * Memory is the resident set of the process (`VmRSS`).
 //!
-//! Nothing is written to a file. Switched on by default; `INK_PERF=0` turns it off.
+//! Nothing here is written to a file by itself. Switched on by default; `INK_PERF=0` turns it off.
+//! When the diagnostic log (log.rs) is on, anything slower than the SLOW_* limits below is also
+//! reported to it, merged per kind, so a hitch comes with its context but costs nothing otherwise.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -23,6 +25,13 @@ const REST_US: i64 = 250_000;
 const HOLD_US: i64 = 1_000_000;
 /// Frame intervals kept for the overlay's graph and percentiles.
 pub const HISTORY_LEN: usize = 240;
+
+// Past these, a measurement is worth a line in the diagnostic log.
+const SLOW_FRAME_US: i64 = 50_000;
+const SLOW_DRAW_MS: f64 = 33.0;
+const SLOW_INPUT_US: u64 = 33_000;
+const SLOW_GPU_WAIT_US: u64 = 30_000;
+const SLOW_MIP_US: u64 = 50_000;
 
 #[derive(Default)]
 struct Stats {
@@ -53,6 +62,12 @@ pub fn frame(now_us: i64) {
         if let Some(prev) = s.last {
             let gap = now_us - prev;
             if gap > 0 && gap < REST_US {
+                // A hitch inside a stream of frames (the one before was quick too), or a
+                // sustained crawl. A lone slow repaint after a pause is just the app waking up.
+                let after_stream = s.gaps.back().is_some_and(|&(_, g)| g < 2 * SLOW_FRAME_US);
+                if gap >= SLOW_FRAME_US && after_stream {
+                    crate::log::metric("slow frame (gap between paints > 50 ms)", gap as f64 / 1000.0, "ms");
+                }
                 s.gaps.push_back((now_us, gap));
                 s.history.push_back(gap as f32 / 1000.0);
                 while s.history.len() > HISTORY_LEN {
@@ -82,6 +97,9 @@ impl DrawTimer {
 impl Drop for DrawTimer {
     fn drop(&mut self) {
         let ms = self.0.elapsed().as_secs_f64() * 1000.0;
+        if ms >= SLOW_DRAW_MS {
+            crate::log::metric("canvas draw on CPU > 33 ms", ms, "ms");
+        }
         STATS.with(|s| {
             let mut s = s.borrow_mut();
             s.draw_ms = ms;
@@ -198,6 +216,9 @@ static ADAPTER: Mutex<String> = Mutex::new(String::new());
 
 /// One brush submit finished: how long the CPU waited for the GPU, and what came back.
 pub fn gpu_submit(wait_us: u64, readback_bytes: u64) {
+    if wait_us >= SLOW_GPU_WAIT_US {
+        crate::log::metric("CPU waiting on GPU brush submit > 30 ms", wait_us as f64 / 1000.0, "ms");
+    }
     GPU_SUBMITS.fetch_add(1, Relaxed);
     GPU_WAIT_US.fetch_add(wait_us, Relaxed);
     GPU_READBACK_BYTES.fetch_add(readback_bytes, Relaxed);
@@ -216,6 +237,9 @@ pub fn gpu_exec_ns(ns: u64) {
 
 /// A batch of zoomed-out tiles was reduced (on the GPU or the CPU).
 pub fn mip_batch(tiles: u64, us: u64) {
+    if us >= SLOW_MIP_US {
+        crate::log::metric("zoomed-out tile reduction batch > 50 ms", us as f64 / 1000.0, "ms");
+    }
     MIP_TILES.fetch_add(tiles, Relaxed);
     MIP_US.fetch_add(us, Relaxed);
 }
@@ -228,6 +252,9 @@ pub fn texture_upload(bytes: u64) {
 
 /// Applying one pointer-motion batch took `us` microseconds.
 pub fn input_event(us: u64) {
+    if us >= SLOW_INPUT_US {
+        crate::log::metric("pointer batch (stroke engine) > 33 ms", us as f64 / 1000.0, "ms");
+    }
     INPUT_US.store(us, Relaxed);
     INPUT_PEAK_US.fetch_max(us, Relaxed);
     INPUT_EVENTS.fetch_add(1, Relaxed);

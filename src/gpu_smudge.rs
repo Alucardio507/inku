@@ -733,7 +733,7 @@ impl Pipelines {
             })
             .collect();
         if let Some(error) = pollster::block_on(scope.pop()) {
-            eprintln!("[inku] GPU blend shaders failed to validate ({error}); the Blend tool stays on the CPU");
+            crate::log::warn(format!("GPU blend shaders failed to validate ({error}); the Blend tool stays on the CPU"));
             return None;
         }
         Some(Self { pipes })
