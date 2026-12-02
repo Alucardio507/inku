@@ -13,6 +13,10 @@ pub const MIN_CANVAS_EXTENT: f64 = 64.0;
 /// Rolling sticks to a cardinal direction (0, 90, 180, 270 degrees) within this many degrees
 /// of it: the wheel can move on without the picture moving, then lets go smoothly.
 pub const ROLL_SNAP: f64 = 6.0;
+/// Wheel zoom and roll glide to where they are going instead of jumping: the shown camera
+/// closes this fraction-per-second of the remaining way exponentially (time constant in
+/// seconds). Short enough that the view never lags the hand; long enough for the eye to follow.
+pub const GLIDE_TAU: f64 = 0.032;
 
 /// Roll angle (degrees, any value) -> what is shown: exactly a multiple of 90 inside the snap
 /// zone around it, and a continuous curve outside it (the angles in between are squeezed into
@@ -46,17 +50,33 @@ pub struct View {
     /// is the middle of a device pixel on a fractional-scale screen, and tiles clipped there
     /// show a faint seam.
     pub dpi: f64,
+    /// Where the camera is going while it glides (see `glide_from`); the fields above are what
+    /// is on screen meanwhile.
+    glide: Option<Glide>,
+}
+
+/// The camera a glide ends on, exactly; the canvas point (cx, cy) that stays at screen point
+/// (px, py) all the way there; and the frame time of its last step (0 = not stepped).
+#[derive(Clone, Copy)]
+struct Glide {
+    zoom: f64,
+    angle: f64,
+    ox: f64,
+    oy: f64,
+    pivot: (f64, f64, f64, f64),
+    last_us: i64,
 }
 
 impl View {
     pub fn new(canvas_w: f64, canvas_h: f64) -> Self {
-        let mut v = Self { zoom: 1.0, ox: 0.0, oy: 0.0, flip_x: false, flip_y: false, angle: 0.0, roll_raw: 0.0, min_zoom: 0.0, dpi: 1.0 };
+        let mut v = Self { zoom: 1.0, ox: 0.0, oy: 0.0, flip_x: false, flip_y: false, angle: 0.0, roll_raw: 0.0, min_zoom: 0.0, dpi: 1.0, glide: None };
         v.set_canvas(canvas_w, canvas_h);
         v
     }
 
     /// Tell the camera how big the canvas is: that sets how far out it may zoom.
     pub fn set_canvas(&mut self, canvas_w: f64, canvas_h: f64) {
+        self.settle();
         self.min_zoom = (MIN_CANVAS_EXTENT / canvas_w.max(canvas_h).max(1.0)).min(MAX_ZOOM);
         self.zoom = self.zoom.clamp(self.min_zoom, MAX_ZOOM);
     }
@@ -144,6 +164,7 @@ impl View {
 
     /// Set the roll directly (no snapping): the wheel's accumulator follows.
     pub fn set_angle(&mut self, degrees: f64) {
+        self.settle();
         self.angle = degrees.rem_euclid(360.0);
         self.roll_raw = self.angle;
     }
@@ -157,6 +178,90 @@ impl View {
         self.pin(cx, cy, px, py);
     }
 
+    /// The camera as it will be once any glide has ended.
+    pub fn target(&self) -> View {
+        let mut v = *self;
+        v.settle();
+        v
+    }
+
+    /// End any glide now, on its exact destination.
+    pub fn settle(&mut self) {
+        if let Some(g) = self.glide.take() {
+            (self.zoom, self.angle, self.ox, self.oy) = (g.zoom, g.angle, g.ox, g.oy);
+        }
+    }
+
+    /// Change the camera with `change` exactly as if it were instant (on top of where any
+    /// running glide is going), but show it gliding there from what is on screen now.
+    pub fn glide(&mut self, change: impl FnOnce(&mut View)) {
+        let shown = *self;
+        self.settle();
+        change(self);
+        self.glide_from(shown);
+    }
+
+    /// The camera was just changed (settled, then moved instantly) from `shown`, which is what
+    /// is still on screen: put `shown` back on screen and glide from it to the new camera.
+    ///
+    /// The glide turns and scales around the one point that the change from `shown` to the new
+    /// camera leaves in place (for a wheel zoom: the point under the cursor). It is found once,
+    /// here, from the exact cameras at both ends, so it cannot wander while gliding.
+    pub fn glide_from(&mut self, shown: View) {
+        if (shown.flip_x, shown.flip_y) != (self.flip_x, self.flip_y) {
+            return; // (mirrors do not glide)
+        }
+        // The canvas point c with o + L c = o' + L' c.
+        let (a, b) = (shown.lin(1.0, 0.0), shown.lin(0.0, 1.0));
+        let (ga, gb) = (self.lin(1.0, 0.0), self.lin(0.0, 1.0));
+        let (m00, m01, m10, m11) = (a.0 - ga.0, b.0 - gb.0, a.1 - ga.1, b.1 - gb.1);
+        let det = m00 * m11 - m01 * m10;
+        if det.abs() <= 1e-9 * self.zoom * self.zoom {
+            return; // nothing turns or scales: no glide, it is just there
+        }
+        let (rx, ry) = (self.ox - shown.ox, self.oy - shown.oy);
+        let (cx, cy) = ((m11 * rx - m01 * ry) / det, (m00 * ry - m10 * rx) / det);
+        let (px, py) = shown.to_screen(cx, cy);
+        let last_us = shown.glide.map_or(0, |g| g.last_us);
+        self.glide = Some(Glide { zoom: self.zoom, angle: self.angle, ox: self.ox, oy: self.oy, pivot: (cx, cy, px, py), last_us });
+        (self.zoom, self.angle, self.ox, self.oy) = (shown.zoom, shown.angle, shown.ox, shown.oy);
+    }
+
+    /// Is the camera gliding? (Its offset is then not on whole pixels, and the picture should
+    /// be drawn as one piece rather than as pixel-snapped tiles.)
+    pub fn gliding(&self) -> bool {
+        self.glide.is_some()
+    }
+
+    /// Advance a glide to frame time `now_us`. `reach` is how far (screen pixels) the farthest
+    /// visible point can be from the pivot; once what is left would move it by under a quarter
+    /// pixel, the camera lands exactly on its destination. Returns whether it is still gliding.
+    ///
+    /// Zoom (in log space) and roll ease out together around the glide's fixed pivot. The
+    /// offset follows from the pivot and is not rounded meanwhile: rounding it every frame
+    /// would shake the picture by up to half a pixel against the zoom.
+    pub fn step(&mut self, now_us: i64, reach: f64) -> bool {
+        let Some(mut g) = self.glide else { return false };
+        let dt = if g.last_us == 0 { 1.0 / 240.0 } else { ((now_us - g.last_us) as f64 * 1e-6).clamp(0.0, 0.05) };
+        g.last_us = now_us;
+        let dl = (g.zoom / self.zoom).ln();
+        let da = (g.angle - self.angle + 540.0).rem_euclid(360.0) - 180.0;
+        if (dl.abs() + da.abs().to_radians()) * reach < 0.25 {
+            self.settle();
+            return false;
+        }
+        let k = 1.0 - (-dt / GLIDE_TAU).exp();
+        self.zoom *= (dl * k).exp();
+        if da != 0.0 {
+            self.angle = (self.angle + da * k).rem_euclid(360.0);
+        }
+        let (cx, cy, px, py) = g.pivot;
+        let (lx, ly) = self.lin(cx, cy);
+        (self.ox, self.oy) = (px - lx, py - ly);
+        self.glide = Some(g);
+        true
+    }
+
     pub fn center(&mut self, view_w: f64, view_h: f64, canvas_w: f64, canvas_h: f64) {
         self.pin(canvas_w * 0.5, canvas_h * 0.5, view_w * 0.5, view_h * 0.5);
     }
@@ -168,6 +273,7 @@ impl View {
     /// A mirror of the *screen* across a vertical or horizontal line turns a roll of `a`
     /// into `-a`, which is what makes it a flip of one canvas axis plus a negated roll here.
     pub fn toggle_flip(&mut self, horizontal: bool, px: f64, py: f64) {
+        self.settle();
         let (cx, cy) = self.to_canvas(px, py);
         if horizontal {
             self.flip_x = !self.flip_x;
@@ -216,6 +322,42 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// A glide shows the way there but lands exactly where the instant change would have,
+    /// and the canvas point under the cursor stays under it (to within the whole-pixel offset)
+    /// the whole way, also when the wheel moves again mid-glide.
+    #[test]
+    fn glides_land_exactly_and_keep_the_cursor_point() {
+        for angle in [0.0, 30.0, 90.0] {
+            let mut v = View::new(4000.0, 3000.0);
+            v.set_angle(angle);
+            v.set_offset(100.0, 50.0);
+            let mut instant = v;
+            let (px, py) = (640.0, 410.0);
+            let mut t = 1_000_000;
+            for notch in 0..3 {
+                v.glide(|v| v.zoom_at(px, py, 1.25));
+                instant.zoom_at(px, py, 1.25);
+                let under = v.target().to_canvas(px, py);
+                for _ in 0..notch * 3 {
+                    t += 4_167;
+                    assert!(v.step(t, 2000.0));
+                    let (x, y) = v.to_screen(under.0, under.1);
+                    assert!((x - px).abs() <= 1.0 && (y - py).abs() <= 1.0, "angle {angle}: ({x}, {y})");
+                }
+            }
+            v.glide(|v| v.roll_by(20.0, 500.0, 400.0));
+            instant.roll_by(20.0, 500.0, 400.0);
+            let mut frames = 0;
+            while v.step(t, 2000.0) {
+                t += 4_167;
+                frames += 1;
+                assert!(frames < 240, "a glide must end");
+            }
+            assert!(frames > 5, "it glides ({frames} frames)");
+            assert_eq!((v.zoom, v.angle, v.ox, v.oy), (instant.zoom, instant.angle, instant.ox, instant.oy));
         }
     }
 

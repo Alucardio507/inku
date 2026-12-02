@@ -972,8 +972,40 @@ pub(crate) fn supports_lanczos3() -> bool {
     shared_context().is_some_and(|context| context.supports_lanczos3())
 }
 
+/// A full-resolution tile picture (BUF x BUF, premultiplied) on its way to the GPU: plain
+/// pixels, or a document tile window, whose bordered picture is then put together straight in
+/// the upload memory (the document keeps no bordered copy; see `doc::TileWindow`).
+#[derive(Clone, Copy)]
+pub(crate) enum TileSource<'a> {
+    Pixels(&'a [u32]),
+    Window(&'a crate::doc::TileWindow),
+}
+
+impl TileSource<'_> {
+    fn is_complete(&self) -> bool {
+        match self {
+            TileSource::Pixels(p) => p.len() == (crate::doc::BUF * crate::doc::BUF) as usize,
+            TileSource::Window(_) => true,
+        }
+    }
+
+    /// Write the picture into a queued buffer write of exactly its size.
+    pub(crate) fn write_to(&self, view: &mut wgpu::QueueWriteBufferView) {
+        match self {
+            TileSource::Pixels(p) => view.copy_from_slice(bytemuck::cast_slice(p)),
+            TileSource::Window(w) => {
+                let all = crate::raster::IRect { x0: 0, y0: 0, x1: crate::doc::BUF, y1: crate::doc::BUF };
+                w.runs(all, |at, run| match run {
+                    Ok(px) => view.slice(at * 4..(at + px.len()) * 4).copy_from_slice(bytemuck::cast_slice(px)),
+                    Err(n) => view.slice(at * 4..(at + n) * 4).fill(0),
+                });
+            }
+        }
+    }
+}
+
 /// Prepare mip tiles with the GPU Lanczos3 compute path, if the device and pipelines are ready.
-pub(crate) fn lanczos3_downsample_tiles(tiles: &[std::borrow::Cow<'_, [u32]>], factor: u32) -> Option<Vec<Vec<u32>>> {
+pub(crate) fn lanczos3_downsample_tiles(tiles: &[TileSource<'_>], factor: u32) -> Option<Vec<Vec<u32>>> {
     shared_context()?.lanczos3_downsample_tiles(tiles, factor)
 }
 
@@ -1320,7 +1352,7 @@ impl GpuContext {
 
     /// Downsample a batch of equally-sized tile buffers on the GPU. The two compute passes are
     /// submitted together and copied back once per bounded batch; GDK then owns the resulting bytes.
-    pub(crate) fn lanczos3_downsample_tiles(&self, tiles: &[std::borrow::Cow<'_, [u32]>], factor: u32) -> Option<Vec<Vec<u32>>> {
+    pub(crate) fn lanczos3_downsample_tiles(&self, tiles: &[TileSource<'_>], factor: u32) -> Option<Vec<Vec<u32>>> {
         let horizontal = self.mip_horizontal.as_ref()?;
         let vertical = self.mip_vertical.as_ref()?;
         if tiles.is_empty() || factor <= 1 || factor > 16 || !factor.is_power_of_two() {
@@ -1333,7 +1365,7 @@ impl GpuContext {
         let dst_side = src_side / factor as usize;
         let source_pixels = src_side.checked_mul(src_side)?;
         let output_pixels = dst_side.checked_mul(dst_side)?;
-        if tiles.iter().any(|tile| tile.len() != source_pixels) {
+        if source_pixels != (crate::doc::BUF * crate::doc::BUF) as usize || tiles.iter().any(|tile| !tile.is_complete()) {
             return None;
         }
         let input_per_tile = source_pixels.checked_mul(4)? as u64;
@@ -1365,8 +1397,8 @@ impl GpuContext {
             let output_bytes = output_per_tile.checked_mul(count as u64)?;
             // Each tile goes straight to its slot: no intermediate concatenated copy.
             for (index, tile) in batch.iter().enumerate() {
-                let words: &[u32] = tile;
-                self.queue.write_buffer(&scratch.source, index as u64 * input_per_tile, bytemuck::cast_slice(words));
+                let mut view = self.queue.write_buffer_with(&scratch.source, index as u64 * input_per_tile, wgpu::BufferSize::new(input_per_tile)?)?;
+                tile.write_to(&mut view);
             }
             self.queue.write_buffer(&scratch.params, 0, bytemuck::bytes_of(&MipParams {
                 src_side: src_side as u32,
@@ -1429,7 +1461,7 @@ impl GpuContext {
     /// layer `layers[i]` of `atlas` (a 2D array texture with storage binding, side BUF / factor).
     /// Only queues the work: nothing is read back and nothing waits, so a canvas frame submitted
     /// afterwards sees the new texels. False if the device cannot do it (nothing was queued).
-    pub(crate) fn lanczos3_into_atlas(&self, tiles: &[&[u32]], factor: u32, atlas: &wgpu::Texture, layers: &[u32]) -> bool {
+    pub(crate) fn lanczos3_into_atlas(&self, tiles: &[TileSource<'_>], factor: u32, atlas: &wgpu::Texture, layers: &[u32]) -> bool {
         let (Some(horizontal), Some(vertical)) = (self.mip_horizontal.as_ref(), self.mip_vertical_atlas.as_ref()) else {
             return false;
         };
@@ -1438,7 +1470,7 @@ impl GpuContext {
             return false;
         }
         let dst_side = src_side / factor as usize;
-        if tiles.iter().any(|tile| tile.len() != src_side * src_side) {
+        if tiles.iter().any(|tile| !tile.is_complete()) {
             return false;
         }
         const BATCH: usize = 16;
@@ -1481,7 +1513,9 @@ impl GpuContext {
         for (batch, batch_layers) in tiles.chunks(scratch.capacity).zip(layers.chunks(scratch.capacity)) {
             let count = batch.len();
             for (index, tile) in batch.iter().enumerate() {
-                self.queue.write_buffer(&scratch.source, index as u64 * input_per_tile, bytemuck::cast_slice(tile));
+                let Some(size) = wgpu::BufferSize::new(input_per_tile) else { return false };
+                let Some(mut view) = self.queue.write_buffer_with(&scratch.source, index as u64 * input_per_tile, size) else { return false };
+                tile.write_to(&mut view);
             }
             self.queue.write_buffer(&scratch.layers, 0, bytemuck::cast_slice(batch_layers));
             self.queue.write_buffer(&scratch.params, 0, bytemuck::bytes_of(&MipParams {

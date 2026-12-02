@@ -1,14 +1,19 @@
 //! The document: a sparse grid of pixel tiles plus patch-based undo/redo.
 //!
 //! Tiles
-//!   * TILE x TILE pixels, allocated on first write (blank areas cost nothing).
-//!   * Every tile buffer carries a GUTTER-pixel border holding a *copy of its
-//!     neighbours' pixels*. All writes go through `fill_span`, which writes a pixel
-//!     into every tile whose buffer contains it, so gutters are always exact. The
-//!     renderer draws each tile's texture slightly larger than the tile and clips
-//!     it to the tile rect, so Lanczos3 prefiltering and linear sampling near a tile edge read real
-//!     neighbour pixels instead of clamping: no seams, at any zoom. (GUTTER = 64 leaves one
-//!     complete output-texel safety gutter beyond the Lanczos3 support at 1/16 zoom.)
+//!   * TILE x TILE pixels, allocated on first write (blank areas cost nothing). The document
+//!     stores only the tile's own pixels: nothing is duplicated, so a layer costs what its
+//!     drawn tiles hold, and every whole-layer edit, undo copy and save moves only real pixels.
+//!   * The renderer draws each tile's picture slightly larger than the tile and clips it to the
+//!     tile rect, so Lanczos3 prefiltering and linear sampling near a tile edge read real
+//!     neighbour pixels instead of clamping: no seams, at any zoom. Those pictures carry a
+//!     GUTTER-pixel border copied from the neighbouring tiles when they are uploaded
+//!     (`TileWindow`); only the renderer's copies (GPU atlas, GDK textures) hold it.
+//!     (GUTTER = 64 leaves one complete output-texel safety gutter beyond the Lanczos3 support
+//!     at 1/16 zoom.)
+//!   * Render bookkeeping (`RenderMeta`: revision and damage of each tile's *bordered picture*)
+//!     is kept for every grid cell, also for a missing tile whose border shows a neighbour's
+//!     pixels: a write near a tile edge marks the neighbours' pictures as changed too.
 //!   * Tile storage contains only authoritative pixel data plus renderer-neutral damage bounds.
 //!     GDK textures and upload bytes live in a disposable cache outside this module; snapshots
 //!     share tile allocations until a write.
@@ -44,9 +49,6 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::ops::{Deref, DerefMut};
 
-// 256 + 2*64 = 384 = 24 * 2^4: every mip level down to 1/16 stays grid-aligned, with four
-// output gutter texels at the smallest level (one linear-sampling texel plus Lanczos3 support).
-// Larger tiles also mean 4x fewer tiles (draw nodes, textures) than 128 did.
 /// Counts every change to any tile's pixels (writes, undo and redo, aborted strokes, new tiles).
 /// What is drawn from a copy of the pixels (see `LayerStack::sample_area`) can tell from it
 /// whether its copy is stale, without comparing a single pixel.
@@ -63,9 +65,13 @@ fn bump_pixel_gen() -> u64 {
 }
 
 pub const TILE: i32 = 256;
+/// Pixels in one document tile (no border: see the module notes).
+const TILE_PIX: usize = (TILE * TILE) as usize;
+// The renderer's tile pictures: 256 + 2*64 = 384 = 24 * 2^4, so every mip level down to 1/16
+// stays grid-aligned, with four output gutter texels at the smallest level (one linear-sampling
+// texel plus Lanczos3 support).
 pub const GUTTER: i32 = 64;
 pub const BUF: i32 = TILE + 2 * GUTTER;
-const BUF_PIX: usize = (BUF * BUF) as usize;
 
 pub const MAX_UNDO_STEPS: usize = 1000;
 pub const MAX_UNDO_BYTES: usize = 256 << 20;
@@ -100,7 +106,7 @@ fn diff_patch(d: &Diff) -> Option<Patch> {
         // It was blank: the stroke changed it if anything non-blank is in the box now.
         Backup::Blank => {
             let changed = (r.y0..r.y1).any(|y| {
-                let a = (y * BUF + r.x0) as usize;
+                let a = (y * TILE + r.x0) as usize;
                 d.pix[a..a + w].iter().any(|&p| p != 0)
             });
             changed.then(|| Patch { tile: d.idx, r, data: None })
@@ -109,7 +115,7 @@ fn diff_patch(d: &Diff) -> Option<Patch> {
             let mut data = Vec::with_capacity(w * h);
             let mut same = true;
             for y in r.y0..r.y1 {
-                let a = (y * BUF + r.x0) as usize;
+                let a = (y * TILE + r.x0) as usize;
                 same &= before[a..a + w] == d.pix[a..a + w];
                 data.extend_from_slice(&before[a..a + w]);
             }
@@ -149,10 +155,10 @@ fn paint_run(pix: &mut [u32], backup: &Backup, range: std::ops::Range<usize>, in
     }
 }
 
-/// Paint the rows of buffer-coordinate rectangle `l` in one tile buffer.
+/// Paint the rows of tile-coordinate rectangle `l` in one tile.
 fn write_rows(pix: &mut [u32], backup: &Backup, l: IRect, ink: Ink) {
     for y in l.y0..l.y1 {
-        let b = (y * BUF) as usize;
+        let b = (y * TILE) as usize;
         paint_run(pix, backup, b + l.x0 as usize..b + l.x1 as usize, ink);
     }
 }
@@ -169,7 +175,7 @@ fn swap_patch(pix: &mut [u32], p: &mut Patch) {
     match p.data.as_mut() {
         Some(data) => {
             for (i, y) in (p.r.y0..p.r.y1).enumerate() {
-                let a = (y * BUF + p.r.x0) as usize;
+                let a = (y * TILE + p.r.x0) as usize;
                 pix[a..a + w].swap_with_slice(&mut data[i * w..(i + 1) * w]);
             }
         }
@@ -177,7 +183,7 @@ fn swap_patch(pix: &mut [u32], p: &mut Patch) {
             // The patch is blank: keep what is there now, put blank pixels in.
             let mut now = Vec::with_capacity(w * h);
             for y in p.r.y0..p.r.y1 {
-                let a = (y * BUF + p.r.x0) as usize;
+                let a = (y * TILE + p.r.x0) as usize;
                 now.extend_from_slice(&pix[a..a + w]);
                 pix[a..a + w].fill(0);
             }
@@ -190,34 +196,167 @@ fn swap_patch(pix: &mut [u32], p: &mut Patch) {
 }
 
 struct Tile {
-    /// Immutable shared tile storage. Snapshots clone this Arc; an edit uses copy-on-write.
-    /// Pixels are premultiplied RGBA in native-endian u32 words.
+    /// Immutable shared tile storage (TILE x TILE, no border). Snapshots clone this Arc; an
+    /// edit uses copy-on-write. Pixels are premultiplied RGBA in native-endian u32 words.
     pix: Arc<Vec<u32>>,
-    /// Monotonic pixel revision used by the renderer's disposable texture cache.
-    pixel_revision: u64,
-    /// Union of pixel-buffer coordinates changed since the renderer last prepared an upload.
-    /// EMPTY means the region is unknown or a whole-tile update is required.
-    damage: IRect,
     /// What the tile looked like before the current stroke touched it (for undo).
     backup: Backup,
-    /// Bounding box written during the current stroke, in buffer coordinates.
+    /// Bounding box written during the current stroke, in tile coordinates.
     touch: IRect,
 }
 
 impl Tile {
     fn from_pixels(pix: Vec<u32>) -> Self {
-        debug_assert_eq!(pix.len(), BUF_PIX);
-        let pixel_revision = bump_pixel_gen();
-        Tile {
-            pix: Arc::new(pix),
-            pixel_revision,
-            damage: IRect::EMPTY,
-            backup: Backup::None,
-            touch: IRect::EMPTY,
-        }
+        debug_assert_eq!(pix.len(), TILE_PIX);
+        Tile { pix: Arc::new(pix), backup: Backup::None, touch: IRect::EMPTY }
     }
     fn blank() -> Self {
-        Self::from_pixels(vec![0; BUF_PIX])
+        Self::from_pixels(vec![0; TILE_PIX])
+    }
+}
+
+/// What the renderer needs to know about one grid cell's *picture*: the tile with a GUTTER-wide
+/// border of its neighbours' pixels (BUF x BUF, see `TileWindow`). Kept for every cell, so a
+/// missing tile whose border shows a neighbour's pixels still has a picture.
+#[derive(Clone, Copy)]
+struct RenderMeta {
+    /// Changes whenever any pixel of the picture does (0 = the picture is blank and was never
+    /// anything else: nothing to draw).
+    revision: u64,
+    /// Union of picture coordinates (0..BUF) changed since the renderer last took it.
+    /// EMPTY means the region is unknown or a whole-picture update is required.
+    damage: IRect,
+}
+
+impl RenderMeta {
+    const NONE: RenderMeta = RenderMeta { revision: 0, damage: IRect::EMPTY };
+}
+
+/// Record that tile `idx` changed inside `local` (tile coordinates): its own picture and every
+/// neighbour's whose border shows those pixels get a new revision and the damage.
+fn mark_render(render: &mut [RenderMeta], tw: i32, th: i32, idx: usize, local: IRect) {
+    if local.x1 <= local.x0 || local.y1 <= local.y0 {
+        return;
+    }
+    let revision = bump_pixel_gen();
+    let (tx, ty) = (idx as i32 % tw, idx as i32 / tw);
+    let (cx0, cy0) = (tx * TILE + local.x0, ty * TILE + local.y0);
+    let (cx1, cy1) = (tx * TILE + local.x1, ty * TILE + local.y1);
+    for ny in fdiv(cy0 - GUTTER, TILE).max(0).max(ty - 1)..=fdiv(cy1 - 1 + GUTTER, TILE).min(th - 1).min(ty + 1) {
+        let oy = ny * TILE - GUTTER;
+        for nx in fdiv(cx0 - GUTTER, TILE).max(0).max(tx - 1)..=fdiv(cx1 - 1 + GUTTER, TILE).min(tw - 1).min(tx + 1) {
+            let ox = nx * TILE - GUTTER;
+            let r = IRect { x0: (cx0 - ox).max(0), y0: (cy0 - oy).max(0), x1: (cx1 - ox).min(BUF), y1: (cy1 - oy).min(BUF) };
+            if r.x1 <= r.x0 || r.y1 <= r.y0 {
+                continue;
+            }
+            let m = &mut render[(ny * tw + nx) as usize];
+            m.revision = revision;
+            m.damage = m.damage.union(r);
+        }
+    }
+}
+
+/// Fresh render bookkeeping for a whole grid of tiles (a document built from pixels): every
+/// tile's picture is new, and so is a missing tile's whose border shows non-blank pixels of a
+/// neighbour.
+fn fresh_render(tiles: &[Option<Box<Tile>>], tw: i32, th: i32) -> Vec<RenderMeta> {
+    let cells: Vec<usize> = (0..tiles.len()).collect();
+    par_map(&cells, |&i| {
+        let (tx, ty) = (i as i32 % tw, i as i32 / tw);
+        let shows = tiles[i].is_some() || {
+            let mut any = false;
+            'n: for ny in (ty - 1).max(0)..=(ty + 1).min(th - 1) {
+                for nx in (tx - 1).max(0)..=(tx + 1).min(tw - 1) {
+                    let Some(n) = tiles[(ny * tw + nx) as usize].as_ref() else { continue };
+                    // The part of the neighbour inside this cell's border (tile coordinates).
+                    let (x0, x1) = match nx - tx { -1 => (TILE - GUTTER, TILE), 0 => (0, TILE), _ => (0, GUTTER) };
+                    let (y0, y1) = match ny - ty { -1 => (TILE - GUTTER, TILE), 0 => (0, TILE), _ => (0, GUTTER) };
+                    for y in y0..y1 {
+                        let row = (y * TILE) as usize;
+                        if n.pix[row + x0 as usize..row + x1 as usize].iter().any(|&p| p != 0) {
+                            any = true;
+                            break 'n;
+                        }
+                    }
+                }
+            }
+            any
+        };
+        if shows { RenderMeta { revision: bump_pixel_gen(), damage: IRect::EMPTY } } else { RenderMeta::NONE }
+    })
+}
+
+/// One tile's picture as the renderer draws it: the tile and its eight neighbours (shared
+/// storage, nothing copied), from which `write_into` builds the BUF x BUF picture with the
+/// GUTTER-wide border of neighbour pixels. Missing tiles (and what is off the grid) are blank.
+#[derive(Clone)]
+pub struct TileWindow {
+    /// Row by row, (-1, -1) to (1, 1) around the tile.
+    parts: [Option<Arc<Vec<u32>>>; 9],
+}
+
+impl TileWindow {
+    /// The ranges of one part: (picture start, tile start, length) along an axis, for a
+    /// neighbour offset of -1, 0 or 1.
+    fn axis(d: usize) -> (i32, i32, i32) {
+        match d {
+            0 => (0, TILE - GUTTER, GUTTER),
+            1 => (GUTTER, 0, TILE),
+            _ => (GUTTER + TILE, 0, GUTTER),
+        }
+    }
+
+    /// Every run of picture rectangle `r` (picture coordinates, inside 0..BUF), as laid out in
+    /// an `r`-sized block (`r`'s width per row): `run(offset, pixels)` with the run's first
+    /// pixel's offset in that block, and its pixels (`Ok`) or, where no tile is, its length
+    /// (`Err`: blank). Lets a picture be built wherever it is needed (GPU upload memory) with
+    /// no intermediate copy.
+    pub fn runs(&self, r: IRect, mut run: impl FnMut(usize, Result<&[u32], usize>)) {
+        let w = (r.x1 - r.x0).max(0) as usize;
+        debug_assert!(r.x0 >= 0 && r.y0 >= 0 && r.x1 <= BUF && r.y1 <= BUF);
+        if w == 0 || r.y1 <= r.y0 {
+            return;
+        }
+        for (k, part) in self.parts.iter().enumerate() {
+            let ((bx, sx, len_x), (by, sy, len_y)) = (Self::axis(k % 3), Self::axis(k / 3));
+            let (x0, x1) = (r.x0.max(bx), r.x1.min(bx + len_x));
+            let (y0, y1) = (r.y0.max(by), r.y1.min(by + len_y));
+            if x0 >= x1 || y0 >= y1 {
+                continue;
+            }
+            let n = (x1 - x0) as usize;
+            for y in y0..y1 {
+                let dst = (y - r.y0) as usize * w + (x0 - r.x0) as usize;
+                match part {
+                    Some(p) => {
+                        let src = ((y - by + sy) * TILE + x0 - bx + sx) as usize;
+                        run(dst, Ok(&p[src..src + n]));
+                    }
+                    None => run(dst, Err(n)),
+                }
+            }
+        }
+    }
+
+    /// Picture rectangle `r` (picture coordinates, inside 0..BUF) into `out`, `r`'s width per row.
+    pub fn write_rect(&self, r: IRect, out: &mut [u32]) {
+        self.runs(r, |at, run| match run {
+            Ok(px) => out[at..at + px.len()].copy_from_slice(px),
+            Err(n) => out[at..at + n].fill(0),
+        });
+    }
+
+    /// The whole BUF x BUF picture into `out`.
+    pub fn write_into(&self, out: &mut [u32]) {
+        self.write_rect(IRect { x0: 0, y0: 0, x1: BUF, y1: BUF }, out);
+    }
+
+    /// The whole BUF x BUF picture.
+    pub fn to_vec(&self) -> Vec<u32> {
+        let mut out = vec![0u32; (BUF * BUF) as usize];
+        self.write_into(&mut out);
+        out
     }
 }
 
@@ -292,7 +431,7 @@ fn copy_row_from_tiles(tiles: &[Option<Box<Tile>>], tw: i32, y: i32, x0: i32, ou
         let tx = x / TILE;
         let end = ((tx + 1) * TILE).min(x1);
         if let Some(tile) = &tiles[(ty * tw + tx) as usize] {
-            let src = ((y - ty * TILE + GUTTER) * BUF + (x - tx * TILE + GUTTER)) as usize;
+            let src = ((y - ty * TILE) * TILE + (x - tx * TILE)) as usize;
             let len = (end - x) as usize;
             out[(x - x0) as usize..(end - x0) as usize].copy_from_slice(&tile.pix[src..src + len]);
         }
@@ -368,7 +507,7 @@ fn tile_bounds(pix: &[u32], tx: i32, ty: i32, cw: i32, ch: i32) -> Option<IRect>
     let (w, h) = (TILE.min(cw - tx * TILE).max(0), TILE.min(ch - ty * TILE).max(0));
     let mut b = IRect::EMPTY;
     for ly in 0..h {
-        let start = ((ly + GUTTER) * BUF + GUTTER) as usize;
+        let start = (ly * TILE) as usize;
         let row = &pix[start..start + w as usize];
         let Some(first) = row.iter().position(|&v| v != 0) else { continue };
         let last = row.iter().rposition(|&v| v != 0).unwrap_or(first);
@@ -603,7 +742,7 @@ fn snapshot_layer_rgba(w: u32, h: u32, layer: &LayerSnapshot) -> Result<Vec<u8>,
             let x0 = tx * TILE;
             for ly in 0..TILE.min(h as i32 - y0) {
                 for lx in 0..TILE.min(w as i32 - x0) {
-                    let value = tile[((ly + GUTTER) * BUF + lx + GUTTER) as usize];
+                    let value = tile[(ly * TILE + lx) as usize];
                     if value == 0 { continue; }
                     let [r, g, b, a] = value.to_ne_bytes();
                     let offset = (ly as usize * w + (x0 + lx) as usize) * 4;
@@ -647,7 +786,7 @@ fn composite_snapshot_rgba(w: u32, h: u32, layers: &[LayerSnapshot]) -> Result<V
                 let adjust_opacity = layer.opacity < 1.0;
                 let opacity = layer.opacity.clamp(0.0, 1.0);
                 for ly in 0..rows {
-                    let src_row = ((ly as i32 + GUTTER) * BUF + GUTTER) as usize;
+                    let src_row = ly * TILE as usize;
                     let dst_row = ly * row_bytes + x0 as usize * 4;
                     for lx in 0..cols {
                         let mut src = tile[src_row + lx].to_ne_bytes();
@@ -718,6 +857,8 @@ pub struct Doc {
     tw: i32,
     th: i32,
     tiles: Vec<Option<Box<Tile>>>,
+    /// Per grid cell: the renderer's view of its picture (see `RenderMeta`).
+    render: Vec<RenderMeta>,
     touched: Vec<usize>,
     in_stroke: bool,
     undo: VecDeque<Entry>,
@@ -747,6 +888,7 @@ impl Doc {
             tw,
             th,
             tiles: (0..tw * th).map(|_| None).collect(),
+            render: vec![RenderMeta::NONE; (tw * th) as usize],
             touched: Vec::new(),
             in_stroke: false,
             undo: VecDeque::new(),
@@ -783,6 +925,7 @@ impl Doc {
         for (slot, px) in doc.tiles.iter_mut().zip(d.tiles) {
             *slot = px.map(|p| Box::new(Tile::from_pixels(p)));
         }
+        doc.render = fresh_render(&doc.tiles, doc.tw, doc.th);
         doc
     }
 
@@ -868,20 +1011,18 @@ impl Doc {
             self.paint_clipped(&spans, ink);
             return;
         }
-        let tx0 = fdiv(xa - GUTTER, TILE).max(0);
-        let tx1 = fdiv(xb - 1 + GUTTER, TILE).min(self.tw - 1);
-        let ty0 = fdiv(ya - GUTTER, TILE).max(0);
-        let ty1 = fdiv(yb - 1 + GUTTER, TILE).min(self.th - 1);
+        let (tx0, tx1) = (xa / TILE, (xb - 1) / TILE);
+        let (ty0, ty1) = (ya / TILE, (yb - 1) / TILE);
 
         // Bookkeeping (creating tiles, undo copies) first, one tile at a time...
         let mut jobs: Vec<(usize, IRect)> = Vec::new();
         let mut area = 0usize;
         for ty in ty0..=ty1 {
-            let oy = ty * TILE - GUTTER;
-            let (ly0, ly1) = (ya.max(oy) - oy, yb.min(oy + BUF) - oy);
+            let oy = ty * TILE;
+            let (ly0, ly1) = (ya.max(oy) - oy, yb.min(oy + TILE) - oy);
             for tx in tx0..=tx1 {
-                let ox = tx * TILE - GUTTER;
-                let (lx0, lx1) = (xa.max(ox) - ox, xb.min(ox + BUF) - ox);
+                let ox = tx * TILE;
+                let (lx0, lx1) = (xa.max(ox) - ox, xb.min(ox + TILE) - ox);
                 if lx0 >= lx1 || ly0 >= ly1 {
                     continue;
                 }
@@ -895,7 +1036,7 @@ impl Doc {
             }
         }
         // Undo copies of existing tiles are made on all cores first (a huge dab over a drawn
-        // canvas would otherwise memcpy thousands of 330 KB tiles one after another)...
+        // canvas would otherwise memcpy thousands of 256 KB tiles one after another)...
         let idxs: Vec<usize> = jobs.iter().map(|j| j.0).collect();
         self.prime_backups(&idxs);
         for &(idx, local) in &jobs {
@@ -925,21 +1066,21 @@ impl Doc {
     }
 
     /// The tile at `idx` (created blank if missing), made ready to be written inside `local`
-    /// (buffer coordinates): undo bookkeeping for the current stroke, and marked for a new texture.
+    /// (tile coordinates): undo bookkeeping for the current stroke, and its picture (and the
+    /// neighbours' whose border shows `local`) marked for a new texture.
     fn tile_for_write(&mut self, idx: usize, local: IRect) -> &mut Tile {
+        mark_render(&mut self.render, self.tw, self.th, idx, local);
         let is_new = self.tiles[idx].is_none();
         let tile = self.tiles[idx].get_or_insert_with(|| Box::new(Tile::blank()));
         if self.in_stroke {
             if matches!(tile.backup, Backup::None) {
-                // A tile this stroke creates was blank: no need to copy 330 KB of zeros.
+                // A tile this stroke creates was blank: no need to copy 256 KB of zeros.
                 tile.backup = if is_new { Backup::Blank } else { Backup::Copy(tile.pix.as_ref().clone()) };
                 tile.touch = IRect::EMPTY;
                 self.touched.push(idx);
             }
             tile.touch = tile.touch.union(local);
         }
-        tile.damage = tile.damage.union(local);
-        tile.pixel_revision = bump_pixel_gen();
         tile
     }
 
@@ -1002,13 +1143,13 @@ impl Doc {
             return;
         }
         let (y_first, y_last) = (spans[0].0, spans[spans.len() - 1].0);
-        let ty0 = fdiv(y_first - GUTTER, TILE).max(0);
-        let ty1 = fdiv(y_last + GUTTER, TILE).min(self.th - 1);
+        let ty0 = fdiv(y_first, TILE).max(0);
+        let ty1 = fdiv(y_last, TILE).min(self.th - 1);
         for ty in ty0..=ty1 {
-            let oy = ty * TILE - GUTTER;
-            // The spans whose row lies in this tile row's buffer (gutters included).
+            let oy = ty * TILE;
+            // The spans whose row lies in this tile row.
             let lo = spans.partition_point(|s| s.0 < oy);
-            let hi = spans.partition_point(|s| s.0 < oy + BUF);
+            let hi = spans.partition_point(|s| s.0 < oy + TILE);
             if lo >= hi {
                 continue;
             }
@@ -1018,8 +1159,8 @@ impl Doc {
                 xmin = xmin.min(a);
                 xmax = xmax.max(b);
             }
-            let tx0 = fdiv(xmin - GUTTER, TILE).max(0);
-            let tx1 = fdiv(xmax - 1 + GUTTER, TILE).min(self.tw - 1);
+            let tx0 = fdiv(xmin, TILE).max(0);
+            let tx1 = fdiv(xmax - 1, TILE).min(self.tw - 1);
             if tx1 < tx0 {
                 continue;
             }
@@ -1027,9 +1168,9 @@ impl Doc {
             let mut local = vec![IRect::EMPTY; (tx1 - tx0 + 1) as usize];
             for &(y, a, b) in band {
                 let ly = y - oy;
-                for tx in fdiv(a - GUTTER, TILE).max(tx0)..=fdiv(b - 1 + GUTTER, TILE).min(tx1) {
-                    let ox = tx * TILE - GUTTER;
-                    let (lx0, lx1) = (a.max(ox) - ox, b.min(ox + BUF) - ox);
+                for tx in fdiv(a, TILE).max(tx0)..=fdiv(b - 1, TILE).min(tx1) {
+                    let ox = tx * TILE;
+                    let (lx0, lx1) = (a.max(ox) - ox, b.min(ox + TILE) - ox);
                     if lx0 < lx1 {
                         let r = &mut local[(tx - tx0) as usize];
                         *r = r.union(IRect { x0: lx0, y0: ly, x1: lx1, y1: ly + 1 });
@@ -1047,10 +1188,10 @@ impl Doc {
             }
             // 3. The pixels.
             for &(y, a, b) in band {
-                let base = ((y - oy) * BUF) as usize;
-                for tx in fdiv(a - GUTTER, TILE).max(tx0)..=fdiv(b - 1 + GUTTER, TILE).min(tx1) {
-                    let ox = tx * TILE - GUTTER;
-                    let (lx0, lx1) = (a.max(ox) - ox, b.min(ox + BUF) - ox);
+                let base = ((y - oy) * TILE) as usize;
+                for tx in fdiv(a, TILE).max(tx0)..=fdiv(b - 1, TILE).min(tx1) {
+                    let ox = tx * TILE;
+                    let (lx0, lx1) = (a.max(ox) - ox, b.min(ox + TILE) - ox);
                     if lx0 >= lx1 {
                         continue;
                     }
@@ -1132,31 +1273,21 @@ impl Doc {
         self.run_buf = runs;
     }
 
-    /// Paints `ink` on pixels x in [xa, xb) of row `y`, in every tile buffer containing them.
+    /// Paints `ink` on pixels x in [xa, xb) of row `y`, tile by tile.
     fn fill_span_raw(&mut self, y: i32, xa: i32, xb: i32, ink: Ink) {
         let (xa, xb) = (xa.max(0), xb.min(self.w));
         if y < 0 || y >= self.h || xa >= xb {
             return;
         }
-        let tx0 = fdiv(xa - GUTTER, TILE).max(0);
-        let tx1 = fdiv(xb - 1 + GUTTER, TILE).min(self.tw - 1);
-        let ty0 = fdiv(y - GUTTER, TILE).max(0);
-        let ty1 = fdiv(y + GUTTER, TILE).min(self.th - 1);
-        for ty in ty0..=ty1 {
-            let oy = ty * TILE - GUTTER;
-            let ly = y - oy;
-            for tx in tx0..=tx1 {
-                let ox = tx * TILE - GUTTER;
-                let lx0 = xa.max(ox) - ox;
-                let lx1 = xb.min(ox + BUF) - ox;
-                if lx0 >= lx1 {
-                    continue;
-                }
-                let idx = (ty * self.tw + tx) as usize;
-                let tile = self.tile_for_write(idx, IRect { x0: lx0, y0: ly, x1: lx1, y1: ly + 1 });
-                let base = (ly * BUF) as usize;
-                paint_run(Arc::make_mut(&mut tile.pix).as_mut_slice(), &tile.backup, base + lx0 as usize..base + lx1 as usize, ink);
-            }
+        let ty = y / TILE;
+        let ly = y - ty * TILE;
+        for tx in xa / TILE..=(xb - 1) / TILE {
+            let ox = tx * TILE;
+            let (lx0, lx1) = (xa.max(ox) - ox, xb.min(ox + TILE) - ox);
+            let idx = (ty * self.tw + tx) as usize;
+            let tile = self.tile_for_write(idx, IRect { x0: lx0, y0: ly, x1: lx1, y1: ly + 1 });
+            let base = (ly * TILE) as usize;
+            paint_run(Arc::make_mut(&mut tile.pix).as_mut_slice(), &tile.backup, base + lx0 as usize..base + lx1 as usize, ink);
         }
     }
 
@@ -1164,7 +1295,7 @@ impl Doc {
     pub fn pixel_at(&self, x: i32, y: i32) -> u32 {
         let (tx, ty) = (x / TILE, y / TILE);
         match &self.tiles[(ty * self.tw + tx) as usize] {
-            Some(t) => t.pix[((y - ty * TILE + GUTTER) * BUF + (x - tx * TILE + GUTTER)) as usize],
+            Some(t) => t.pix[((y - ty * TILE) * TILE + (x - tx * TILE)) as usize],
             None => 0,
         }
     }
@@ -1201,7 +1332,7 @@ impl Doc {
             return;
         }
         let ty = y / TILE;
-        let ly = y - ty * TILE + GUTTER;
+        let ly = y - ty * TILE;
         for tx in x0 / TILE..=(x1 - 1) / TILE {
             let Some(tile) = &self.tiles[(ty * self.tw + tx) as usize] else { continue };
             let pix: &[u32] = match (&tile.backup, before_stroke) {
@@ -1210,7 +1341,7 @@ impl Doc {
                 _ => tile.pix.as_slice(),
             };
             let (seg0, seg1) = (x0.max(tx * TILE), x1.min(tx * TILE + TILE));
-            let from = (ly * BUF + seg0 - tx * TILE + GUTTER) as usize;
+            let from = (ly * TILE + seg0 - tx * TILE) as usize;
             let len = (seg1 - seg0) as usize;
             let to = (seg0 - xa) as usize;
             out[to..to + len].copy_from_slice(&pix[from..from + len]);
@@ -1238,7 +1369,7 @@ impl Doc {
                     }
                     Some(pix) => {
                         let n = (TILE.min(w - base)) as usize;
-                        let from = ((ly + GUTTER) * BUF + GUTTER) as usize;
+                        let from = (ly * TILE) as usize;
                         for (i, p) in pix[from..from + n].iter().enumerate() {
                             let on = p.to_ne_bytes()[3] != 0;
                             match (on, start) {
@@ -1381,8 +1512,9 @@ impl Doc {
                 Backup::Blank => Arc::make_mut(&mut tile.pix).fill(0),
                 Backup::None => continue,
             }
-            tile.touch = IRect::EMPTY;
-            tile.pixel_revision = bump_pixel_gen(); // rollback is a new pixel generation
+            // Rollback is a new pixel generation (only what the stroke wrote changes back).
+            let touch = std::mem::replace(&mut tile.touch, IRect::EMPTY);
+            mark_render(&mut self.render, self.tw, self.th, idx, touch);
         }
     }
 
@@ -1510,7 +1642,7 @@ impl Doc {
     }
 
     /// Writes the pixels of one row, starting at x = `xa`, over what the canvas holds there
-    /// (premultiplied source-over), in every tile buffer that contains them.
+    /// (premultiplied source-over).
     fn blend_row(&mut self, y: i32, xa: i32, row: &[u32]) {
         self.put_row(y, xa, row, true);
     }
@@ -1537,36 +1669,28 @@ impl Doc {
     }
 
     /// `blend_row` / `write_row` without the selection: source-over when `over_existing`,
-    /// otherwise a plain copy, in every tile buffer that contains the pixels.
+    /// otherwise a plain copy, tile by tile.
     fn put_row(&mut self, y: i32, xa: i32, row: &[u32], over_existing: bool) {
         let xb = xa + row.len() as i32;
         if row.is_empty() || y < 0 || y >= self.h || xa < 0 || xb > self.w {
             return;
         }
-        let tx0 = fdiv(xa - GUTTER, TILE).max(0);
-        let tx1 = fdiv(xb - 1 + GUTTER, TILE).min(self.tw - 1);
-        let ty0 = fdiv(y - GUTTER, TILE).max(0);
-        let ty1 = fdiv(y + GUTTER, TILE).min(self.th - 1);
-        for ty in ty0..=ty1 {
-            let ly = y - (ty * TILE - GUTTER);
-            for tx in tx0..=tx1 {
-                let ox = tx * TILE - GUTTER;
-                let (lx0, lx1) = (xa.max(ox) - ox, xb.min(ox + BUF) - ox);
-                if lx0 >= lx1 {
-                    continue;
+        let ty = y / TILE;
+        let ly = y - ty * TILE;
+        for tx in xa / TILE..=(xb - 1) / TILE {
+            let ox = tx * TILE;
+            let (lx0, lx1) = (xa.max(ox) - ox, xb.min(ox + TILE) - ox);
+            let src = &row[(ox + lx0 - xa) as usize..(ox + lx1 - xa) as usize];
+            let idx = (ty * self.tw + tx) as usize;
+            let tile = self.tile_for_write(idx, IRect { x0: lx0, y0: ly, x1: lx1, y1: ly + 1 });
+            let base = (ly * TILE) as usize;
+            let dst = &mut Arc::make_mut(&mut tile.pix)[base + lx0 as usize..base + lx1 as usize];
+            if over_existing {
+                for (d, &s) in dst.iter_mut().zip(src) {
+                    *d = over(s, *d);
                 }
-                let src = &row[(ox + lx0 - xa) as usize..(ox + lx1 - xa) as usize];
-                let idx = (ty * self.tw + tx) as usize;
-                let tile = self.tile_for_write(idx, IRect { x0: lx0, y0: ly, x1: lx1, y1: ly + 1 });
-                let base = (ly * BUF) as usize;
-                let dst = &mut Arc::make_mut(&mut tile.pix)[base + lx0 as usize..base + lx1 as usize];
-                if over_existing {
-                    for (d, &s) in dst.iter_mut().zip(src) {
-                        *d = over(s, *d);
-                    }
-                } else {
-                    dst.copy_from_slice(src);
-                }
+            } else {
+                dst.copy_from_slice(src);
             }
         }
     }
@@ -1688,9 +1812,8 @@ impl Doc {
 
     /// Remember which pixels the step being undone / redone really changes (canvas coordinates),
     /// by comparing each patch with the tile it is about to be swapped into, so the canvas can
-    /// glow on exactly those pixels and not on the whole bounding box of a stroke. A patch's
-    /// gutter part duplicates the neighbour's pixels, so only the tile's own area is compared.
-    /// The comparison has a budget: a step over a huge area reports its remaining tiles as fully
+    /// glow on exactly those pixels and not on the whole bounding box of a stroke. (Only the part
+    /// on the canvas is compared: an edge tile reaches past it.) The comparison has a budget: a step over a huge area reports its remaining tiles as fully
     /// changed instead of reading every pixel.
     fn record_changed(&mut self, patches: &[Patch]) {
         let mut budget: i64 = 16_000_000; // pixels compared
@@ -1698,10 +1821,10 @@ impl Doc {
         for p in patches {
             let Some(tile) = self.tiles[p.tile].as_deref() else { continue };
             let (tx, ty) = (p.tile as i32 % self.tw, p.tile as i32 / self.tw);
-            let (ox, oy) = (tx * TILE - GUTTER, ty * TILE - GUTTER); // buffer -> canvas
-            // The patch, cut to the tile's own area and to the canvas (buffer coordinates).
-            let (x0, x1) = (p.r.x0.max(GUTTER), p.r.x1.min(GUTTER + TILE).min(self.w - ox));
-            let (y0, y1) = (p.r.y0.max(GUTTER), p.r.y1.min(GUTTER + TILE).min(self.h - oy));
+            let (ox, oy) = (tx * TILE, ty * TILE); // tile -> canvas
+            // The patch, cut to the canvas (tile coordinates).
+            let (x0, x1) = (p.r.x0, p.r.x1.min(self.w - ox));
+            let (y0, y1) = (p.r.y0, p.r.y1.min(self.h - oy));
             if x1 <= x0 || y1 <= y0 {
                 continue;
             }
@@ -1715,7 +1838,7 @@ impl Doc {
                 budget -= (w * h) as i64;
                 let pw = (p.r.x1 - p.r.x0) as usize;
                 for (j, y) in (y0..y1).enumerate() {
-                    let row = &tile.pix[(y * BUF + x0) as usize..(y * BUF + x1) as usize];
+                    let row = &tile.pix[(y * TILE + x0) as usize..(y * TILE + x1) as usize];
                     let out = &mut mask[j * w..(j + 1) * w];
                     let base = (y - p.r.y0) as usize * pw + (x0 - p.r.x0) as usize;
                     for (i, (&now, m)) in row.iter().zip(out.iter_mut()).enumerate() {
@@ -1777,10 +1900,8 @@ impl Doc {
         for p in &e.patches {
             bytes += p.data.as_ref().map_or(0, |d| d.len() * 4);
         }
-        for (idx, damage) in marks {
-            let tile = self.tiles[idx].as_mut().expect("patched tile exists");
-            tile.damage = tile.damage.union(damage);
-            tile.pixel_revision = bump_pixel_gen();
+        for (idx, r) in marks {
+            mark_render(&mut self.render, self.tw, self.th, idx, r);
         }
         if let Some(s) = e.sel.as_mut() {
             self.sel.swap_content(s);
@@ -1813,7 +1934,7 @@ impl Doc {
         // (Serially, a 16k layer took over a second on the UI thread.)
         self.prime_backups(&ids);
         for &idx in &ids {
-            self.tile_for_write(idx, IRect { x0: 0, y0: 0, x1: BUF, y1: BUF });
+            self.tile_for_write(idx, IRect { x0: 0, y0: 0, x1: TILE, y1: TILE });
         }
         par_each(&mut self.tiles, |slot| {
             let Some(tile) = slot.as_mut() else { return };
@@ -1832,10 +1953,10 @@ impl Doc {
     /// changes, without reading the pixels or allocating a full-size image.
     fn preview_stamp(&self) -> u64 {
         let mut stamp = 0xcbf2_9ce4_8422_2325u64;
-        for (index, tile) in self.tiles.iter().enumerate() {
-            if let Some(tile) = tile {
+        for (index, (tile, meta)) in self.tiles.iter().zip(&self.render).enumerate() {
+            if tile.is_some() {
                 stamp = stamp.wrapping_mul(0x0000_0100_0000_01B3)
-                    ^ tile.pixel_revision.rotate_left((index % 63) as u32)
+                    ^ meta.revision.rotate_left((index % 63) as u32)
                     ^ index as u64;
             }
         }
@@ -1860,7 +1981,7 @@ impl Doc {
                 let rows = TILE.min(self.h - oy) as usize;
                 let pixels = tile.pix.as_slice();
                 for ly in 0..rows {
-                    let start = ((ly as i32 + GUTTER) * BUF + GUTTER) as usize;
+                    let start = ly * TILE as usize;
                     let row = &pixels[start..start + cols];
                     let Some(first) = row.iter().position(|p| p.to_ne_bytes()[3] != 0) else { continue };
                     let last = row.iter().rposition(|p| p.to_ne_bytes()[3] != 0).unwrap_or(first);
@@ -1926,7 +2047,7 @@ impl Doc {
                 let x0 = (tx * TILE) as usize;
                 let cols = TILE.min(cw - tx * TILE) as usize;
                 for ly in 0..rows {
-                    let from = ((ly as i32 + GUTTER) * BUF + GUTTER) as usize;
+                    let from = ly * TILE as usize;
                     band[ly * w + x0..ly * w + x0 + cols].copy_from_slice(&p[from..from + cols]);
                 }
             }
@@ -1953,7 +2074,7 @@ impl Doc {
                 let new = &px[y * w + x0..y * w + x1];
                 let same = match &self.tiles[(ty * self.tw + tx) as usize] {
                     Some(t) => {
-                        let base = ((y as i32 - ty * TILE + GUTTER) * BUF + GUTTER) as usize;
+                        let base = ((y as i32 - ty * TILE) * TILE) as usize;
                         t.pix[base..base + new.len()] == *new
                     }
                     None => new.iter().all(|&v| v == 0),
@@ -1966,18 +2087,25 @@ impl Doc {
         true
     }
 
+    /// The picture of grid cell (tx, ty): it and its neighbours, shared (see `TileWindow`).
+    fn tile_window(&self, tx: i32, ty: i32) -> TileWindow {
+        let part = |dx: i32, dy: i32| -> Option<Arc<Vec<u32>>> {
+            let (x, y) = (tx + dx, ty + dy);
+            if x < 0 || y < 0 || x >= self.tw || y >= self.th {
+                return None;
+            }
+            self.tiles[(y * self.tw + x) as usize].as_ref().map(|t| t.pix.clone())
+        };
+        TileWindow { parts: std::array::from_fn(|k| part(k as i32 % 3 - 1, k as i32 / 3 - 1)) }
+    }
+
     /// A new document with a copy of this one's pixels: no undo history, no selection.
     pub fn duplicate_pixels(&self) -> Doc {
         let mut doc = Doc::new(self.w, self.h);
         for (slot, tile) in doc.tiles.iter_mut().zip(&self.tiles) {
-            *slot = tile.as_ref().map(|t| Box::new(Tile {
-                pix: t.pix.clone(),
-                pixel_revision: t.pixel_revision,
-                damage: IRect::EMPTY,
-                backup: Backup::None,
-                touch: IRect::EMPTY,
-            }));
+            *slot = tile.as_ref().map(|t| Box::new(Tile { pix: t.pix.clone(), backup: Backup::None, touch: IRect::EMPTY }));
         }
+        doc.render = self.render.iter().map(|m| RenderMeta { revision: m.revision, damage: IRect::EMPTY }).collect();
         doc
     }
 
@@ -2042,8 +2170,10 @@ pub(crate) struct TileRenderMetadata {
 pub struct TileRenderData {
     pub tile_index: usize,
     pub revision: u64,
+    /// Changed part of the picture (picture coordinates, 0..BUF); EMPTY = unknown / all of it.
     pub damage: IRect,
-    pub pixels: Arc<Vec<u32>>,
+    /// The tile and its neighbours: the BUF x BUF picture is built from them on upload.
+    pub pixels: TileWindow,
     pub tile_grid: (i32, i32),
     pub canvas_size: (i32, i32),
 }
@@ -2187,7 +2317,7 @@ impl LayerStack {
                     let adjust_opacity = layer.opacity < 1.0;
                     let opacity = layer.opacity.clamp(0.0, 1.0);
                     for ly in 0..rows {
-                        let src_row = ((ly as i32 + GUTTER) * BUF + GUTTER) as usize;
+                        let src_row = ly * TILE as usize;
                         let dst_row = ly * row_bytes + x0 as usize * 4;
                         for lx in 0..cols {
                             let mut src = pix[src_row + lx].to_ne_bytes();
@@ -2257,9 +2387,8 @@ impl LayerStack {
         self.layers.len()
     }
 
-    /// Where the document's memory is, for the diagnostic log: allocated tiles (with the 64 px
-    /// gutter each one is ~2.25x the bare 256x256 pixels), how many are also held by a snapshot
-    /// or copy-on-write, and the undo history.
+    /// Where the document's memory is, for the diagnostic log: allocated tiles, how many are
+    /// also held by a snapshot or copy-on-write, and the undo history.
     pub fn memory_split(&self) -> String {
         let (mut tiles, mut shared, mut undo_bytes, mut undo_steps, mut redo_steps) = (0usize, 0usize, 0usize, 0usize, 0usize);
         for layer in &self.layers {
@@ -2275,7 +2404,7 @@ impl LayerStack {
         }
         format!(
             "doc tiles {tiles} ({}, {shared} shared), undo {undo_steps} steps / {}, redo {redo_steps}",
-            crate::perf::format_bytes((tiles * BUF_PIX * 4) as u64),
+            crate::perf::format_bytes((tiles * TILE_PIX * 4) as u64),
             crate::perf::format_bytes(undo_bytes as u64),
         )
     }
@@ -2328,12 +2457,15 @@ impl LayerStack {
             return None;
         }
         let tile_index = (ty * layer.doc.tw + tx) as usize;
-        let tile = layer.doc.tiles.get(tile_index)?.as_ref()?;
+        let meta = layer.doc.render.get(tile_index)?;
+        if meta.revision == 0 {
+            return None; // blank, and nothing of a neighbour shows in its border
+        }
         Some(TileRenderMetadata {
             document_id: self.document_id,
             layer_id: layer.id,
             tile_index,
-            revision: tile.pixel_revision,
+            revision: meta.revision,
             tile_grid: (layer.doc.tw, layer.doc.th),
         })
     }
@@ -2353,12 +2485,15 @@ impl LayerStack {
             return None;
         }
         let tile_index = (ty * doc.tw + tx) as usize;
-        let tile = doc.tiles.get(tile_index)?.as_ref()?;
+        let meta = *doc.render.get(tile_index)?;
+        if meta.revision == 0 {
+            return None;
+        }
         Some(TileRenderData {
             tile_index,
-            revision: tile.pixel_revision,
-            damage: tile.damage,
-            pixels: tile.pix.clone(),
+            revision: meta.revision,
+            damage: meta.damage,
+            pixels: doc.tile_window(tx, ty),
             tile_grid: (doc.tw, doc.th),
             canvas_size: (doc.w, doc.h),
         })
@@ -2374,9 +2509,8 @@ impl LayerStack {
         ty: i32,
     ) -> Option<TileRenderData> {
         let data = self.tile_render_data(layer_index, tx, ty)?;
-        let tile = self.layers.get_mut(layer_index)?
-            .doc.tiles.get_mut(data.tile_index)?.as_deref_mut()?;
-        tile.damage = IRect::EMPTY;
+        let meta = self.layers.get_mut(layer_index)?.doc.render.get_mut(data.tile_index)?;
+        meta.damage = IRect::EMPTY;
         Some(data)
     }
 
@@ -2458,7 +2592,7 @@ impl LayerStack {
                         }
                         let (tx, ty) = (x / TILE, y / TILE);
                         let ti = (ty * tw + tx) as usize;
-                        let px = ((y - ty * TILE + GUTTER) * BUF + (x - tx * TILE + GUTTER)) as usize;
+                        let px = ((y - ty * TILE) * TILE + (x - tx * TILE)) as usize;
                         let mut out = [0u32; 4];
                         for layer in &layers {
                             let Some(pix) = layer.tiles[ti] else { continue };
@@ -2681,21 +2815,17 @@ impl LayerStack {
                 for p in Arc::make_mut(&mut tile.pix).iter_mut() {
                     *p = faded(*p, below.opacity);
                 }
-                tile.damage = IRect { x0: 0, y0: 0, x1: BUF, y1: BUF };
-                tile.pixel_revision = bump_pixel_gen();
             }
         }
-        // Every pixel of a tile buffer (gutter included) is blended on its own, so the gutters
-        // keep copying the neighbouring tile's pixels.
         for (slot, up) in merged.tiles.iter_mut().zip(&above.doc.tiles) {
             let Some(up) = up else { continue };
             let tile = slot.get_or_insert_with(|| Box::new(Tile::blank()));
             for (dst, &src) in Arc::make_mut(&mut tile.pix).iter_mut().zip(up.pix.iter()) {
                 *dst = over(faded(src, above.opacity), *dst);
             }
-            tile.damage = IRect { x0: 0, y0: 0, x1: BUF, y1: BUF };
-            tile.pixel_revision = bump_pixel_gen();
         }
+        // Every picture is new (and a missing tile may now show a new neighbour in its border).
+        merged.render = fresh_render(&merged.tiles, merged.tw, merged.th);
         bump_pixel_gen();
         self.layers[index - 1].doc = merged;
         self.layers[index - 1].opacity = 1.0;
@@ -2809,18 +2939,18 @@ pub fn data_from_pixels(w: i32, h: i32, ch: usize, px: &[u8]) -> DocData {
     DocData { w, h, tiles: slots.into_iter().map(|(_, t)| t).collect() }
 }
 
-/// One tile buffer (inner area + gutter copied from the neighbours), None if it is all paper.
+/// One tile, None if it is all paper.
 fn build_tile(tx: i32, ty: i32, w: i32, h: i32, ch: usize, px: &[u8]) -> Option<Vec<u32>> {
-    let (ox, oy) = (tx * TILE - GUTTER, ty * TILE - GUTTER);
-    let (bx0, bx1) = ((-ox).max(0), (w - ox).min(BUF));
+    let (ox, oy) = (tx * TILE, ty * TILE);
+    let (bx0, bx1) = (0, (w - ox).min(TILE));
     if bx0 >= bx1 {
         return None;
     }
-    let mut buf = vec![0u32; BUF_PIX];
+    let mut buf = vec![0u32; TILE_PIX];
     let mut any = false;
-    for by in 0..BUF {
+    for by in 0..TILE {
         let gy = oy + by;
-        if gy < 0 || gy >= h {
+        if gy >= h {
             continue;
         }
         let row = gy as usize * w as usize;
@@ -2842,7 +2972,7 @@ fn build_tile(tx: i32, ty: i32, w: i32, h: i32, ch: usize, px: &[u8]) -> Option<
             };
             if v != 0 {
                 any = true;
-                buf[(by * BUF + bx) as usize] = v;
+                buf[(by * TILE + bx) as usize] = v;
             }
         }
     }
@@ -2950,19 +3080,25 @@ mod tests {
         assert_eq!(d.pixel_at(5, 5), pixel(255, 255, 255, 255));
     }
 
-    /// Every tile buffer (inner area AND gutter) must equal the flat picture.
+    /// Every tile's picture (tile AND the border of neighbour pixels the renderer draws with)
+    /// must equal the flat picture, and a picture with anything in it must be drawn (a render
+    /// revision).
     fn check_gutters(d: &Doc, flat: &dyn Fn(i32, i32) -> u32) {
         for ty in 0..d.th {
             for tx in 0..d.tw {
+                let picture = d.tile_window(tx, ty).to_vec();
+                let mut any = false;
                 for by in 0..BUF {
                     for bx in 0..BUF {
                         let (gx, gy) = (tx * TILE - GUTTER + bx, ty * TILE - GUTTER + by);
                         let want = if gx >= 0 && gy >= 0 && gx < d.w && gy < d.h { flat(gx, gy) } else { 0 };
-                        let got = d.tiles[(ty * d.tw + tx) as usize]
-                            .as_ref()
-                            .map_or(0, |t| t.pix[(by * BUF + bx) as usize]);
+                        let got = picture[(by * BUF + bx) as usize];
                         assert_eq!(got, want, "tile {tx},{ty} buf {bx},{by}");
+                        any |= got != 0;
                     }
+                }
+                if any {
+                    assert_ne!(d.render[(ty * d.tw + tx) as usize].revision, 0, "tile {tx},{ty} shows pixels but has no picture");
                 }
             }
         }
@@ -2984,7 +3120,7 @@ mod tests {
                 if let Some(t) = &d.tiles[(ty * d.tw + tx) as usize] {
                     for ly in 0..TILE {
                         for lx in 0..TILE {
-                            let v = t.pix[((ly + GUTTER) * BUF + lx + GUTTER) as usize];
+                            let v = t.pix[(ly * TILE + lx) as usize];
                             if v != 0 {
                                 flat.insert((tx * TILE + lx, ty * TILE + ly), v);
                             }
@@ -2995,6 +3131,74 @@ mod tests {
         }
         assert!(!flat.is_empty());
         check_gutters(&d, &|x, y| *flat.get(&(x, y)).unwrap_or(&0));
+    }
+
+    /// What the renderer does with the bookkeeping: a cached picture is patched with only the
+    /// damage when its revision changes. Across strokes near tile edges, undo, redo, an aborted
+    /// stroke and an invert, the patched pictures must stay equal to freshly built ones, and a
+    /// cell whose revision did not change must not have changed.
+    #[test]
+    fn render_damage_keeps_patched_pictures_exact() {
+        let mut d = Doc::new(700, 600);
+        let cells = (d.tw * d.th) as usize;
+        let mut cache: Vec<Option<(u64, Vec<u32>)>> = vec![None; cells];
+        let mut sync = |d: &mut Doc, label: &str| {
+            for i in 0..cells {
+                let (tx, ty) = (i as i32 % d.tw, i as i32 / d.tw);
+                let fresh = d.tile_window(tx, ty).to_vec();
+                let meta = d.render[i];
+                match &mut cache[i] {
+                    Some((rev, pic)) if *rev == meta.revision => assert!(*pic == fresh, "{label}: cell {tx},{ty} changed without a new revision"),
+                    Some((rev, pic)) => {
+                        let r = meta.damage;
+                        assert!(r.x1 > r.x0 && r.y1 > r.y0, "{label}: a changed picture must say where");
+                        let (w, h) = ((r.x1 - r.x0) as usize, (r.y1 - r.y0) as usize);
+                        let mut patch = vec![0u32; w * h];
+                        d.tile_window(tx, ty).write_rect(r, &mut patch);
+                        for y in 0..h {
+                            let at = (r.y0 as usize + y) * BUF as usize + r.x0 as usize;
+                            pic[at..at + w].copy_from_slice(&patch[y * w..(y + 1) * w]);
+                        }
+                        assert!(*pic == fresh, "{label}: cell {tx},{ty} patched with its damage differs");
+                        *rev = meta.revision;
+                    }
+                    None if meta.revision != 0 => cache[i] = Some((meta.revision, fresh)),
+                    None => assert!(fresh.iter().all(|&p| p == 0), "{label}: cell {tx},{ty} shows pixels but has no picture"),
+                }
+                d.render[i].damage = IRect::EMPTY; // taken by the renderer
+            }
+        };
+        let strokes = [
+            IRect { x0: 250, y0: 240, x1: 262, y1: 300 }, // across a vertical tile edge
+            IRect { x0: 500, y0: 300, x1: 520, y1: 320 }, // near (not across) one: only borders
+            IRect { x0: 0, y0: 0, x1: 700, y1: 3 },       // the whole top row
+            IRect { x0: 190, y0: 190, x1: 330, y1: 330 }, // a corner of four tiles
+        ];
+        for (k, r) in strokes.iter().enumerate() {
+            d.begin_stroke();
+            d.fill_rect(*r, pixel(10 * k as u8, 40, 90, 255));
+            assert!(d.end_stroke());
+            sync(&mut d, &format!("stroke {k}"));
+        }
+        for k in 0..2 {
+            assert!(d.undo());
+            sync(&mut d, &format!("undo {k}"));
+        }
+        assert!(d.redo());
+        sync(&mut d, "redo");
+        d.begin_stroke();
+        d.fill_rect(IRect { x0: 380, y0: 500, x1: 450, y1: 600 }, INK);
+        d.abort_stroke();
+        sync(&mut d, "abort");
+        assert!(d.invert_colors());
+        sync(&mut d, "invert");
+        // A document built from pixels: only cells that show something have a picture.
+        let rebuilt = Doc::from_data(DocData { w: d.w, h: d.h, tiles: d.tiles.iter().map(|t| t.as_ref().map(|t| t.pix.as_ref().clone())).collect() });
+        for i in 0..cells {
+            let (tx, ty) = (i as i32 % d.tw, i as i32 / d.tw);
+            let shows = rebuilt.tile_window(tx, ty).to_vec().iter().any(|&p| p != 0);
+            assert_eq!(rebuilt.render[i].revision != 0, shows || rebuilt.tiles[i].is_some(), "loaded cell {tx},{ty}");
+        }
     }
 
     #[test]
@@ -3096,7 +3300,7 @@ mod tests {
                 assert_eq!(old.is_some(), new.is_some());
                 continue;
             };
-            // Every pixel of every buffer (gutters too: they mirror the neighbours' pixels).
+            // Every pixel of every tile.
             for (&o, &n) in old.iter().zip(new.pix.iter()) {
                 let [r, g, b, a] = o.to_ne_bytes();
                 let want = if a == 0 { o } else { u32::from_ne_bytes([a - r.min(a), a - g.min(a), a - b.min(a), a]) };
@@ -3343,7 +3547,7 @@ mod tests {
                 if let Some(t) = &d.tiles[(ty * d.tw + tx) as usize] {
                     for ly in 0..TILE {
                         for lx in 0..TILE {
-                            let v = t.pix[((ly + GUTTER) * BUF + lx + GUTTER) as usize];
+                            let v = t.pix[(ly * TILE + lx) as usize];
                             if v != 0 {
                                 flat.insert((tx * TILE + lx, ty * TILE + ly), v);
                             }

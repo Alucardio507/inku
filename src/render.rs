@@ -21,7 +21,6 @@ use crate::doc::{self, LayerStack, TileRenderMetadata};
 use crate::raster::IRect;
 use gtk4::{cairo, gdk, glib};
 use gtk4::glib::object::Cast;
-use std::borrow::Cow;
 // FxHash: the keys are the renderer's own integers (tile ids, revisions), so a DoS-resistant
 // hasher buys nothing, and a big view looks up tens of thousands of them per frame.
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
@@ -218,7 +217,8 @@ impl AsRef<[u8]> for OwnedTilePixels {
 
 // ---- the mip worker -------------------------------------------------------------------------
 
-/// One tile to turn into upload pixels. Holds the document's pixel Arc only until it is built.
+/// One tile to turn into upload pixels. Holds the document's pixel Arcs (the tile and its
+/// neighbours, whose pixels make the picture's border) only until it is built.
 struct Job {
     epoch: u64,
     key: TileKey,
@@ -227,7 +227,7 @@ struct Job {
     damage: IRect,
     /// The document's damage was consumed for this job: the tile was edited (see `make_job`).
     edited: bool,
-    pixels: Arc<Vec<u32>>,
+    pixels: doc::TileWindow,
     tx: i32,
     ty: i32,
     tw: i32,
@@ -239,6 +239,16 @@ struct Job {
 impl Job {
     fn on_border(&self) -> bool {
         self.tx == 0 || self.ty == 0 || self.tx == self.tw - 1 || self.ty == self.th - 1
+    }
+
+    /// The tile's full-resolution picture (BUF x BUF): the tile, the border its neighbours
+    /// show, and on the canvas edge the edge pixels repeated outward.
+    fn picture(&self) -> Vec<u32> {
+        let mut pixels = self.pixels.to_vec();
+        if self.on_border() {
+            clamp_outside(&mut pixels, self.tx, self.ty, self.tw, self.th, self.cw, self.ch);
+        }
+        pixels
     }
 }
 
@@ -347,8 +357,7 @@ fn worker_loop(shared: Arc<WorkerShared>, results: mpsc::Sender<Finished>) {
 }
 
 /// Upload pixels for a batch of jobs that share one mip factor and filter. The GPU path hands
-/// the document's own pixels to the device (only border tiles, which need their outside clamped,
-/// are copied first); the CPU path runs the same kernel on all cores.
+/// each tile's picture to the device; the CPU path runs the same kernel on all cores.
 fn build_tiles(jobs: &[Job]) -> Vec<Vec<u32>> {
     let started = std::time::Instant::now();
     let (tiles, on_gpu) = build_tiles_inner(jobs);
@@ -366,16 +375,15 @@ fn build_tiles_inner(jobs: &[Job]) -> (Vec<Vec<u32>>, bool) {
     let factor = first.key.mip_factor.max(1) as usize;
     let smooth = first.key.smooth;
     if smooth && first.key.gpu_mips && factor > 1 {
-        let inputs: Vec<Cow<[u32]>> = jobs
+        // Interior tiles' pictures are put together straight in the GPU's upload memory; only
+        // canvas-edge tiles (their outside repeats the edge pixels) are built here first.
+        let edges: Vec<Option<Vec<u32>>> = jobs.iter().map(|job| job.on_border().then(|| job.picture())).collect();
+        let inputs: Vec<crate::gpu::TileSource> = jobs
             .iter()
-            .map(|job| {
-                if job.on_border() {
-                    let mut pixels = job.pixels.as_ref().clone();
-                    clamp_outside(&mut pixels, job.tx, job.ty, job.tw, job.th, job.cw, job.ch);
-                    Cow::Owned(pixels)
-                } else {
-                    Cow::Borrowed(job.pixels.as_slice())
-                }
+            .zip(&edges)
+            .map(|(job, edge)| match edge {
+                Some(p) => crate::gpu::TileSource::Pixels(p),
+                None => crate::gpu::TileSource::Window(&job.pixels),
             })
             .collect();
         if let Some(outputs) = crate::gpu::lanczos3_downsample_tiles(&inputs, factor as u32) {
@@ -388,9 +396,7 @@ fn build_tiles_inner(jobs: &[Job]) -> (Vec<Vec<u32>>, bool) {
             crate::log::note(format!("GPU mip batch fell back to the CPU kernel (1/{factor} scale, {} tiles)", jobs.len()));
         }
     }
-    let outputs = par_map(jobs, |job| {
-        prepare_tile_pixels(&job.pixels, job.tx, job.ty, job.tw, job.th, job.cw, job.ch, factor, smooth)
-    });
+    let outputs = par_map(jobs, |job| prepare_tile_pixels(job.picture(), factor, smooth));
     (outputs, false)
 }
 
@@ -626,7 +632,7 @@ impl TileTextureCache {
                     let serial = *self.take_serial.entry((layer_id, tile_index)).or_insert(0);
                     let revision = match stack.tile_render_data(layer_index, tx, ty) {
                         Some(data) => {
-                            gpu.upload(&slot, doc::as_bytes(data.pixels.as_slice()), None);
+                            gpu.upload_window(&slot, &data.pixels, None);
                             data.revision
                         }
                         None => {
@@ -657,7 +663,7 @@ impl TileTextureCache {
     }
 
     /// Verification: compare every ahead tile's resident copy (read back from the GPU) with the
-    /// document's pixels, gutters included. Returns (tiles compared, pixels that differ). Call
+    /// picture built from the document's pixels, border included. Returns (tiles compared, pixels that differ). Call
     /// after the stroke's readbacks are in the document and before `gpu_stroke_ended`.
     pub(crate) fn gpu_verify_ahead(&mut self, stack: &LayerStack) -> (u64, u64) {
         let (mut tiles, mut differing) = (0u64, 0u64);
@@ -672,7 +678,7 @@ impl TileTextureCache {
             let Some(gpu) = self.gpu.as_mut() else { break };
             let Some(resident) = gpu.read_slot(&slot) else { continue };
             let expected: Vec<u32> = match stack.tile_render_data(layer_index, tx, ty) {
-                Some(data) => data.pixels.as_ref().clone(),
+                Some(data) => data.pixels.to_vec(),
                 None => vec![0; (doc::BUF * doc::BUF) as usize],
             };
             tiles += 1;
@@ -993,11 +999,9 @@ impl TileTextureCache {
                 },
             };
             if job.on_border() {
-                let mut pixels = job.pixels.as_ref().clone();
-                clamp_outside(&mut pixels, job.tx, job.ty, job.tw, job.th, job.cw, job.ch);
-                gpu.upload(&slot, doc::as_bytes(&pixels), None);
+                gpu.upload(&slot, doc::as_bytes(&job.picture()), None);
             } else {
-                gpu.upload(&slot, doc::as_bytes(job.pixels.as_slice()), patch);
+                gpu.upload_window(&slot, &job.pixels, patch);
             }
             self.prepared.remove(&key0);
             self.textures.insert(
@@ -1067,19 +1071,17 @@ impl TileTextureCache {
                 rest.extend(group);
                 continue;
             }
-            // Border tiles repeat their edge pixels into the gutter first (as on the CPU path).
-            let clamped: Vec<Option<Vec<u32>>> = group
+            // Interior tiles' pictures are put together in the GPU's upload memory; canvas-edge
+            // tiles repeat their edge pixels into the gutter first (as on the CPU path).
+            let edges: Vec<Option<Vec<u32>>> = group.iter().map(|job| job.on_border().then(|| job.picture())).collect();
+            let tiles: Vec<crate::gpu::TileSource> = group
                 .iter()
-                .map(|job| {
-                    job.on_border().then(|| {
-                        let mut pixels = job.pixels.as_ref().clone();
-                        clamp_outside(&mut pixels, job.tx, job.ty, job.tw, job.th, job.cw, job.ch);
-                        pixels
-                    })
+                .zip(&edges)
+                .map(|(job, edge)| match edge {
+                    Some(p) => crate::gpu::TileSource::Pixels(p),
+                    None => crate::gpu::TileSource::Window(&job.pixels),
                 })
                 .collect();
-            let tiles: Vec<&[u32]> =
-                group.iter().zip(&clamped).map(|(job, own)| own.as_deref().unwrap_or(job.pixels.as_slice())).collect();
             if !gpu.reduce_into(&slots, &tiles, factor as u32) {
                 rest.extend(group);
                 continue;
@@ -1688,40 +1690,18 @@ fn mip_region_bounds(damage: IRect, mip_factor: u8) -> Option<(i32, i32, i32, i3
     (x1 > x0 && y1 > y0).then_some((x0, y0, x1 - x0, y1 - y0))
 }
 
-/// Prepare renderer-owned pixels. Full-resolution interior tiles are copied as-is; border tiles
-/// are clamped, and zoomed-out tiles are reduced to a mip image before their bytes reach GDK.
-fn prepare_tile_pixels(
-    pixels: &std::sync::Arc<Vec<u32>>,
-    tx: i32,
-    ty: i32,
-    tw: i32,
-    th: i32,
-    cw: i32,
-    ch: i32,
-    factor: usize,
-    smooth: bool,
-) -> Vec<u32> {
-    let on_border = tx == 0 || ty == 0 || tx == tw - 1 || ty == th - 1;
-    if factor == 1 && !on_border {
-        // Renderer-owned copy prevents its lifetime from making document tiles permanently shared.
-        return pixels.as_ref().clone();
-    }
+/// Prepare renderer-owned pixels from a tile's full-resolution picture (see `Job::picture`):
+/// as it is at full resolution, otherwise reduced to a mip image before its bytes reach GDK.
+fn prepare_tile_pixels(picture: Vec<u32>, factor: usize, smooth: bool) -> Vec<u32> {
     if factor == 1 {
-        let mut copy = pixels.as_ref().clone();
-        clamp_outside(&mut copy, tx, ty, tw, th, cw, ch);
-        return copy;
+        return picture;
     }
-
-    let mut clamped = if on_border { Some(pixels.as_ref().clone()) } else { None };
-    if let Some(copy) = clamped.as_mut() {
-        clamp_outside(copy, tx, ty, tw, th, cw, ch);
-    }
-    let source = clamped.as_deref().unwrap_or(pixels.as_slice());
-    downsample_tile(source, doc::BUF as usize, factor, smooth)
+    downsample_tile(&picture, doc::BUF as usize, factor, smooth)
 }
 
-/// Lanczos3 reconstruction weights for one reduced texel. The wider document gutter supplies
-/// the complete support on every visible tile edge; clamping here only affects hidden gutter texels.
+/// Lanczos3 reconstruction weights for one reduced texel. The picture's border of neighbour
+/// pixels supplies the complete support on every visible tile edge; clamping here only affects
+/// hidden gutter texels.
 fn lanczos_weights(dst: usize, source_side: usize, factor: usize) -> Vec<(usize, f32)> {
     let scale = factor as f32;
     let centre = (dst as f32 + 0.5) * scale - 0.5;

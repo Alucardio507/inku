@@ -1023,7 +1023,7 @@ impl State {
     /// window sees it now: a rolled canvas counts by its bounding box. This is "100%" in the title.
     fn exact_fit(&self, w: i32, h: i32) -> f64 {
         let (cw, ch) = (self.doc.width() as f64, self.doc.height() as f64);
-        let (c, sn) = self.view.cos_sin();
+        let (c, sn) = self.view.target().cos_sin();
         let (ew, eh) = (cw * c.abs() + ch * sn.abs(), cw * sn.abs() + ch * c.abs());
         ((w as f64 - 2.0 * FIT_MARGIN) / ew).min((h as f64 - 2.0 * FIT_MARGIN) / eh)
     }
@@ -1034,6 +1034,7 @@ impl State {
             return;
         }
         let (cw, ch) = (self.doc.width() as f64, self.doc.height() as f64);
+        self.view.settle();
         let fit = self.exact_fit(w, h);
         let z = if fit >= 1.0 { fit.floor() } else { fit };
         self.view.zoom = z.clamp(self.view.min_zoom, MAX_ZOOM);
@@ -1056,6 +1057,7 @@ impl State {
             if self.fit {
                 self.fit_view(w, h);
             } else {
+                self.view.settle();
                 let (lw, lh) = self.last_size;
                 let (ox, oy) = (self.view.ox + (w - lw) as f64 * 0.5, self.view.oy + (h - lh) as f64 * 0.5);
                 self.view.set_offset(ox, oy);
@@ -1178,6 +1180,7 @@ impl State {
         match button {
             // An effect is being set up: the picture can be moved about, never drawn on.
             1 | 2 if self.effect_active => {
+                self.view.settle(); // (a glide would fight the hand)
                 self.pan_anchor = self.view.to_canvas(x, y);
                 self.mode = Mode::Pan;
                 self.button = button;
@@ -1211,6 +1214,7 @@ impl State {
             }
             // Space+left, middle button (also a pen barrel button mapped to middle click): pan.
             1 | 2 => {
+                self.view.settle(); // (a glide would fight the hand)
                 self.pan_anchor = self.view.to_canvas(x, y);
                 self.mode = Mode::Pan;
                 self.button = button;
@@ -2422,7 +2426,8 @@ impl State {
         {
             let clear = gdk::RGBA::new(TRANSPARENT.0, TRANSPARENT.1, TRANSPARENT.2, 1.0);
             let fade = checker_fade(glib::monotonic_time());
-            if aligned {
+            // (Snapped to whole pixels only when the picture on it is: not while gliding.)
+            if aligned && !v.gliding() {
                 let (px0, py0, px1, py1) = v.screen_rect(0.0, 0.0, cw as f64, ch as f64);
                 let rect = graphene::Rect::new(px0 as f32, py0 as f32, (px1 - px0) as f32, (py1 - py0) as f32);
                 snap.append_color(&clear, &rect);
@@ -2486,7 +2491,11 @@ impl State {
         // The GPU canvas: all tiles of all layers composited by wgpu into one texture.
         let mut gpu_drawn = false;
         if tile_aligned && gpu {
-            gpu_drawn = self.draw_tiles_gpu(snap, region, (tx0, ty0, tx1, ty1), &layer_order, active_layer, !aligned);
+            // While the camera glides, the tiles are placed by one continuous canvas -> screen
+            // map (as for a rolled view), not snapped one by one to whole pixels: snapped tiles
+            // each round differently every frame and would shimmer against each other.
+            let continuous = !aligned || v.gliding();
+            gpu_drawn = self.draw_tiles_gpu(snap, region, (tx0, ty0, tx1, ty1), &layer_order, active_layer, continuous);
             if !gpu_drawn {
                 // The compositor gave up (and switched itself off): this frame, and every later
                 // one, is drawn by the GSK tile path.
@@ -3183,12 +3192,15 @@ mod imp {
                 let (animate, pumped) = {
                     let mut st = w.imp().state.borrow_mut();
                     let pumped = st.pump_stroke();
+                    // Wheel zoom / roll gliding to its destination (see `View::step`).
+                    let reach = (w.width() as f64).hypot(w.height() as f64);
+                    let gliding = st.view.step(clock.frame_time(), reach);
                     st.expire_notice();
                     st.expire_pulses(now);
                     // (the eyedropper's overlay fades in over its first moments)
                     let fading = st.picking && (st.picking_since == 0 || (now - st.picking_since) as f32 / 1_000_000.0 < PICKER_FADE_IN + 0.05);
                     let animate = st.doc.selection().is_active() || st.transform.is_some() || st.notice.is_some() || !st.pulses.is_empty() || fading || st.hint.live || st.mode == Mode::Resize;
-                    (animate, pumped)
+                    (animate || gliding, pumped)
                 };
                 if animate || pumped {
                     w.queue_draw();
@@ -3974,8 +3986,10 @@ impl InkCanvas {
     pub fn reset_view(&self) {
         {
             let mut st = self.imp().state.borrow_mut();
+            let shown = st.view;
             st.view.set_angle(0.0);
             st.fit_view(self.width(), self.height());
+            st.view.glide_from(shown);
         }
         self.queue_draw();
         self.notify_title_soon(); // (the zoom is in the title)
@@ -4008,7 +4022,9 @@ impl InkCanvas {
         {
             let mut st = self.imp().state.borrow_mut();
             let (w, h) = (self.width() as f64, self.height() as f64);
-            st.view.roll_by(notches * ROLL_STEP, w * 0.5, h * 0.5);
+            let roll = |v: &mut View| v.roll_by(notches * ROLL_STEP, w * 0.5, h * 0.5);
+            // (mid-pan the hand holds the camera: no glide to fight it)
+            if st.mode == Mode::Pan { roll(&mut st.view) } else { st.view.glide(roll) }
             st.fit = false;
         }
         self.queue_draw();
@@ -4046,7 +4062,8 @@ impl InkCanvas {
                 st.pointer = p;
             }
             let (px, py) = st.pointer;
-            st.view.zoom_at(px, py, (-notches * ZOOM_SPEED).exp());
+            let zoom = |v: &mut View| v.zoom_at(px, py, (-notches * ZOOM_SPEED).exp());
+            if st.mode == Mode::Pan { zoom(&mut st.view) } else { st.view.glide(zoom) }
             st.fit = false;
         }
         self.queue_draw();
@@ -4591,11 +4608,12 @@ impl InkCanvas {
             return None;
         }
         let (vw, vh) = (self.width().max(1) as f64, self.height().max(1) as f64);
+        let v = st.view.target(); // (where a glide is going: the navigator is not redrawn per frame)
         let corners = [
-            st.view.to_canvas(0.0, 0.0),
-            st.view.to_canvas(vw, 0.0),
-            st.view.to_canvas(0.0, vh),
-            st.view.to_canvas(vw, vh),
+            v.to_canvas(0.0, 0.0),
+            v.to_canvas(vw, 0.0),
+            v.to_canvas(0.0, vh),
+            v.to_canvas(vw, vh),
         ];
         let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
         for (x, y) in corners {
@@ -4850,7 +4868,7 @@ impl InkCanvas {
     pub fn zoom_percent(&self) -> Option<f64> {
         let st = self.imp().state.borrow();
         let fit = st.exact_fit(self.width(), self.height());
-        (self.width() > 0 && self.height() > 0 && fit.is_finite() && fit > 0.0).then(|| st.view.zoom / fit * 100.0)
+        (self.width() > 0 && self.height() > 0 && fit.is_finite() && fit > 0.0).then(|| st.view.target().zoom / fit * 100.0)
     }
 
     /// Is the view mirrored left-right / top-bottom (for the title bar)?
@@ -4903,6 +4921,7 @@ impl InkCanvas {
             }
             let fit = st.exact_fit(w, h);
             let z = (fit * zoom_rel).clamp(st.view.min_zoom, MAX_ZOOM);
+            st.view.settle();
             st.view.zoom = z;
             let (cw, ch) = (st.doc.width() as f64, st.doc.height() as f64);
             st.view.pin(cw * fx, ch * fy, w as f64 * 0.5, h as f64 * 0.5);

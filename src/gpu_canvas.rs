@@ -59,6 +59,8 @@ const DRM_FORMAT_ABGR8888: u32 = u32::from_le_bytes(*b"AB24");
 const DRM_FORMAT_MOD_LINEAR: u64 = 0;
 /// Uploads at least this big skip the staging batch (see `GpuCanvas::upload`).
 const DIRECT_UPLOAD_BYTES: u32 = 64 * 1024;
+/// Room in the window upload buffer (see `GpuCanvas::upload_window`): this many whole tiles.
+const WINDOW_BATCH_TILES: u64 = 16;
 /// Array layers per atlas page.
 const PAGE_LAYERS: u32 = 256;
 /// Shared output images kept normally (GTK may still be drawing with several recent ones).
@@ -151,7 +153,7 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
 
 /// Writes a brush submit's results (see `gpu::BrushOutput`) into the resident full-resolution
 /// document tiles of the atlas: every changed pixel into its own tile and into the gutter of each
-/// neighbour whose buffer holds a copy of it (as `Doc::write_row` does on the CPU). One
+/// neighbour whose picture's border shows it (the border `doc::TileWindow` builds on upload). One
 /// workgroup layer per chunk; tiles whose slot is on another page are left for that page's
 /// dispatch.
 const SCATTER_SHADER: &str = r#"
@@ -652,8 +654,14 @@ pub(crate) struct GpuCanvas {
     /// Uploads waiting for `flush_uploads`: their bytes (rows padded for the copy) and where
     /// each goes.
     staged: Vec<u8>,
+    /// Reused for `upload_window`: the part of a tile picture being built.
+    window_scratch: Vec<u32>,
     copies: Vec<StagedCopy>,
     staging: Option<wgpu::Buffer>,
+    /// Big tile pictures are put together straight in queued writes to this buffer (see
+    /// `upload_window`); `window_used` bytes of it are waiting for `flush_uploads`.
+    window_buf: Option<wgpu::Buffer>,
+    window_used: u64,
     /// The floating transform picture: its identity and its bind groups (nearest, linear).
     float: Option<(u64, wgpu::Texture, wgpu::BindGroup, wgpu::BindGroup)>,
     /// Writes brush results into resident tiles (None: unsupported on this device).
@@ -661,8 +669,9 @@ pub(crate) struct GpuCanvas {
 }
 
 /// One staged upload: the rectangle (x, y, w, h) of `slot`, whose rows start at `offset` in the
-/// staging bytes, `row` bytes apart. It holds the slot: a slot with a copy on its way cannot be
-/// freed and handed to another tile (the copy would land on that tile's picture).
+/// staging bytes (or, `window`, in the window upload buffer), `row` bytes apart. It holds the
+/// slot: a slot with a copy on its way cannot be freed and handed to another tile (the copy
+/// would land on that tile's picture).
 struct StagedCopy {
     slot: Rc<GpuSlot>,
     x: u32,
@@ -671,6 +680,7 @@ struct StagedCopy {
     h: u32,
     offset: u64,
     row: u32,
+    window: bool,
 }
 
 impl GpuCanvas {
@@ -851,8 +861,11 @@ impl GpuCanvas {
             page_layers,
             tick: 0,
             staged: Vec::new(),
+            window_scratch: Vec::new(),
             copies: Vec::new(),
             staging: None,
+            window_buf: None,
+            window_used: 0,
             float: None,
             scatter,
         })
@@ -910,15 +923,83 @@ impl GpuCanvas {
         Some(Rc::new(GpuSlot { exp, page, layer, lists: self.lists.clone() }))
     }
 
-    /// Write `region` (x, y, w, h in texels; None = all) of a tile picture into its slot.
-    pub(crate) fn upload(&mut self, slot: &Rc<GpuSlot>, pixels: &[u8], region: Option<(i32, i32, i32, i32)>) {
+    /// The part of a slot `region` (x, y, w, h in texels; None = all) covers, clipped to it.
+    fn clip_region(slot: &GpuSlot, region: Option<(i32, i32, i32, i32)>) -> (u32, u32, u32, u32) {
         let side = (crate::doc::BUF as u32) >> slot.exp;
         let (x, y, w, h) = match region {
             Some((x, y, w, h)) => (x.max(0) as u32, y.max(0) as u32, w.max(0) as u32, h.max(0) as u32),
             None => (0, 0, side, side),
         };
-        let (w, h) = (w.min(side.saturating_sub(x)), h.min(side.saturating_sub(y)));
+        let (x, y) = (x.min(side), y.min(side));
+        (x, y, w.min(side - x), h.min(side - y))
+    }
+
+    /// Write `region` (x, y, w, h in texels; None = all) of a tile picture into its slot.
+    pub(crate) fn upload(&mut self, slot: &Rc<GpuSlot>, pixels: &[u8], region: Option<(i32, i32, i32, i32)>) {
+        let side = (crate::doc::BUF as u32) >> slot.exp;
+        let (x, y, w, h) = Self::clip_region(slot, region);
         if w == 0 || h == 0 || pixels.len() < (side * side * 4) as usize {
+            return;
+        }
+        let start = ((y * side + x) * 4) as usize;
+        self.upload_block(slot, (x, y, w, h), &pixels[start..], side * 4);
+    }
+
+    /// Write `region` (None = all) of a full-resolution tile's picture into its (level 0) slot,
+    /// building just that part of the picture from the document's tiles (see `TileWindow`):
+    /// the document keeps no bordered copy, so this is the one place its border is put together.
+    /// A big region is put together straight in wgpu's upload memory (one pass over its bytes,
+    /// as many as uploading a ready picture costs); a small one goes through the staging batch.
+    pub(crate) fn upload_window(&mut self, slot: &Rc<GpuSlot>, window: &crate::doc::TileWindow, region: Option<(i32, i32, i32, i32)>) {
+        if slot.exp != 0 {
+            return;
+        }
+        let (x, y, w, h) = Self::clip_region(slot, region);
+        if w == 0 || h == 0 {
+            return;
+        }
+        let r = crate::raster::IRect { x0: x as i32, y0: y as i32, x1: (x + w) as i32, y1: (y + h) as i32 };
+        if w * h * 4 >= DIRECT_UPLOAD_BYTES {
+            let row = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+            let bytes = row as u64 * h as u64;
+            let capacity = WINDOW_BATCH_TILES * (crate::doc::BUF * crate::doc::BUF * 4) as u64;
+            if self.window_used + bytes > capacity {
+                self.flush_uploads();
+            }
+            let buffer = self.window_buf.get_or_insert_with(|| {
+                self.context.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("inku canvas window uploads"),
+                    size: capacity,
+                    usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })
+            });
+            let offset = self.window_used;
+            if let Some(mut view) = wgpu::BufferSize::new(bytes).and_then(|size| self.context.queue.write_buffer_with(buffer, offset, size)) {
+                let at = |i: usize| (i / w as usize) * row as usize + (i % w as usize) * 4;
+                window.runs(r, |i, run| match run {
+                    Ok(px) => view.slice(at(i)..at(i) + px.len() * 4).copy_from_slice(crate::doc::as_bytes(px)),
+                    Err(n) => view.slice(at(i)..at(i) + n * 4).fill(0),
+                });
+                drop(view);
+                self.window_used += bytes;
+                self.copies.push(StagedCopy { slot: slot.clone(), x, y, w, h, offset, row, window: true });
+                crate::perf::texture_upload(w as u64 * h as u64 * 4);
+                self.lists.borrow_mut().generation += 1;
+                return;
+            }
+        }
+        let mut block = std::mem::take(&mut self.window_scratch);
+        block.resize((w * h) as usize, 0);
+        window.write_rect(r, &mut block);
+        self.upload_block(slot, (x, y, w, h), crate::doc::as_bytes(&block), w * 4);
+        self.window_scratch = block;
+    }
+
+    /// Write the texels (x, y, w, h) of a slot from `pixels`, which starts at the block's first
+    /// texel and has `stride` bytes per row.
+    fn upload_block(&mut self, slot: &Rc<GpuSlot>, (x, y, w, h): (u32, u32, u32, u32), pixels: &[u8], stride: u32) {
+        if w == 0 || h == 0 || pixels.len() < ((h - 1) * stride + w * 4) as usize {
             return;
         }
         // A big upload (a whole tile) goes straight to wgpu: one copy of its bytes. Small ones
@@ -930,7 +1011,6 @@ impl GpuCanvas {
             // the command buffers of the submit it rides with).
             self.flush_uploads();
             let Some(page) = self.pages[slot.exp as usize].get(slot.page as usize) else { return };
-            let start = ((y * side + x) * 4) as usize;
             self.context.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &page.texture,
@@ -938,8 +1018,8 @@ impl GpuCanvas {
                     origin: wgpu::Origin3d { x, y, z: slot.layer as u32 },
                     aspect: wgpu::TextureAspect::All,
                 },
-                &pixels[start..],
-                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(side * 4), rows_per_image: Some(h) },
+                &pixels[..((h - 1) * stride + w * 4) as usize],
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(stride), rows_per_image: Some(h) },
                 wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
             );
             crate::perf::texture_upload(w as u64 * h as u64 * 4);
@@ -950,11 +1030,11 @@ impl GpuCanvas {
         let offset = self.staged.len() as u64;
         self.staged.resize(self.staged.len() + (row * h) as usize, 0);
         for r in 0..h {
-            let src = (((y + r) * side + x) * 4) as usize;
+            let src = (r * stride) as usize;
             let dst = offset as usize + (r * row) as usize;
             self.staged[dst..dst + (w * 4) as usize].copy_from_slice(&pixels[src..src + (w * 4) as usize]);
         }
-        self.copies.push(StagedCopy { slot: slot.clone(), x, y, w, h, offset, row });
+        self.copies.push(StagedCopy { slot: slot.clone(), x, y, w, h, offset, row, window: false });
         crate::perf::texture_upload(w as u64 * h as u64 * 4);
         self.lists.borrow_mut().generation += 1;
     }
@@ -975,14 +1055,22 @@ impl GpuCanvas {
             }));
         }
         let Some(staging) = self.staging.as_ref() else { return };
-        self.staged.resize(bytes as usize, 0);
-        self.context.queue.write_buffer(staging, 0, &self.staged);
+        if bytes > 0 {
+            self.staged.resize(bytes as usize, 0);
+            self.context.queue.write_buffer(staging, 0, &self.staged);
+        }
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku canvas uploads") });
+        // (In the order they were made: a later upload into the same slot lands on top.)
         for copy in &self.copies {
             let Some(page) = self.pages[copy.slot.exp as usize].get(copy.slot.page as usize) else { continue };
+            let buffer = match (&self.window_buf, copy.window) {
+                (Some(window), true) => window,
+                (None, true) => continue,
+                _ => staging,
+            };
             encoder.copy_buffer_to_texture(
                 wgpu::TexelCopyBufferInfo {
-                    buffer: staging,
+                    buffer,
                     layout: wgpu::TexelCopyBufferLayout { offset: copy.offset, bytes_per_row: Some(copy.row), rows_per_image: Some(copy.h) },
                 },
                 wgpu::TexelCopyTextureInfo {
@@ -997,6 +1085,7 @@ impl GpuCanvas {
         self.context.queue.submit(Some(encoder.finish()));
         self.staged.clear();
         self.copies.clear();
+        self.window_used = 0;
     }
 
     /// Whether `reduce_into` can be used (the device has the atlas mip pass).
@@ -1007,7 +1096,7 @@ impl GpuCanvas {
     /// Reduce full-resolution tile pixels by `factor` (Lanczos3) straight into `slots`, on the
     /// GPU, without reading anything back. All slots must be of the matching mip level. False if
     /// nothing was done (the caller then prepares the pixels itself).
-    pub(crate) fn reduce_into(&mut self, slots: &[Rc<GpuSlot>], tiles: &[&[u32]], factor: u32) -> bool {
+    pub(crate) fn reduce_into(&mut self, slots: &[Rc<GpuSlot>], tiles: &[crate::gpu::TileSource<'_>], factor: u32) -> bool {
         if slots.is_empty() || slots.len() != tiles.len() {
             return false;
         }
@@ -1028,7 +1117,7 @@ impl GpuCanvas {
                 end += 1;
             }
             let Some(page) = self.pages[exp as usize].get(page_index as usize) else { return false };
-            let group_tiles: Vec<&[u32]> = order[start..end].iter().map(|&i| tiles[i]).collect();
+            let group_tiles: Vec<crate::gpu::TileSource<'_>> = order[start..end].iter().map(|&i| tiles[i]).collect();
             let group_layers: Vec<u32> = order[start..end].iter().map(|&i| slots[i].layer as u32).collect();
             if !self.context.lanczos3_into_atlas(&group_tiles, factor, &page.texture, &group_layers) {
                 return false;
@@ -1645,7 +1734,7 @@ mod tests {
             })
             .collect();
         for factor in [2u32, 4, 16] {
-            let expected = crate::gpu::lanczos3_downsample_tiles(&[std::borrow::Cow::Borrowed(&tile[..])], factor)
+            let expected = crate::gpu::lanczos3_downsample_tiles(&[crate::gpu::TileSource::Pixels(&tile[..])], factor)
                 .expect("read-back path")
                 .remove(0);
             // From uploaded pixels, and from a resident full-resolution copy: the same texels.
@@ -1654,7 +1743,7 @@ mod tests {
             let from_resident = canvas.alloc(factor.trailing_zeros() as u8).unwrap();
             assert!(canvas.reduce_resident(&[from_resident.clone()], &[resident.clone()], factor));
             let slot = canvas.alloc(factor.trailing_zeros() as u8).unwrap();
-            assert!(canvas.reduce_into(&[slot.clone()], &[&tile[..]], factor));
+            assert!(canvas.reduce_into(&[slot.clone()], &[crate::gpu::TileSource::Pixels(&tile[..])], factor));
             let dst = side / factor as usize;
             let edge = dst as f32;
             let frame = Frame {
@@ -1680,6 +1769,72 @@ mod tests {
             let got = canvas.read_target(index);
             let differing = got.iter().zip(&want).filter(|(a, b)| a != b).count();
             assert_eq!(differing, 0, "factor {factor}, from the resident copy: {differing} bytes differ");
+        }
+    }
+
+    /// A tile picture put together from the document's tiles (`upload_window`: whole, a big
+    /// region straight in wgpu's upload memory, a small one through the staging batch; and the
+    /// atlas mip pass fed from the window) gives exactly the texels of the ready-made picture.
+    #[test]
+    fn window_uploads_match_the_assembled_picture() {
+        let Some((mut canvas, _gtk)) = test_canvas() else { return };
+        // Busy pixels with gaps: some neighbours of the tiles below are missing.
+        let (w, h) = (900, 700);
+        let rgba: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                let (x, y) = ((i % w) as u32, (i / w) as u32);
+                let gap = (300..560).contains(&x) && y < 250;
+                let a = if gap { 0 } else { ((x * 13 + y * 7) % 251) as u8 };
+                [(x * 5 % 256) as u8, (y * 3 % 256) as u8, ((x ^ y) % 256) as u8, a]
+            })
+            .collect();
+        let stack = crate::doc::LayerStack::from_data(crate::doc::StackData {
+            w: w as i32,
+            h: h as i32,
+            layers: vec![crate::doc::LayerData {
+                name: "test".into(),
+                visible: true,
+                locked: false,
+                opacity: 1.0,
+                pixels: crate::doc::data_from_pixels(w as i32, h as i32, 4, &rgba),
+            }],
+            active: 0,
+        });
+        for (tx, ty) in [(1, 1), (2, 0), (1, 0)] {
+            let window = stack.tile_render_data(0, tx, ty).expect("a picture").pixels;
+            let picture = window.to_vec();
+            let regions = [None, Some((10, 20, 300, 200)), Some((70, 3, 9, 5))];
+            let reference = canvas.alloc(0).unwrap();
+            canvas.upload(&reference, crate::doc::as_bytes(&picture), None);
+            let want = canvas.read_slot(&reference).expect("read back");
+            for region in regions {
+                let slot = canvas.alloc(0).unwrap();
+                // Start from the picture with one region wrong, then upload just that region.
+                let mut stale = picture.clone();
+                if let Some((x, y, rw, rh)) = region {
+                    for yy in y..y + rh {
+                        for xx in x..x + rw {
+                            stale[(yy * crate::doc::BUF + xx) as usize] = 0xdead_beef;
+                        }
+                    }
+                    canvas.upload(&slot, crate::doc::as_bytes(&stale), None);
+                }
+                canvas.upload_window(&slot, &window, region);
+                let got = canvas.read_slot(&slot).expect("read back");
+                assert!(got == want, "tile {tx},{ty} region {region:?} differs");
+            }
+            if canvas.can_reduce() {
+                for factor in [2u32, 8] {
+                    let exp = factor.trailing_zeros() as u8;
+                    let (a, b) = (canvas.alloc(exp).unwrap(), canvas.alloc(exp).unwrap());
+                    assert!(canvas.reduce_into(&[a.clone()], &[crate::gpu::TileSource::Pixels(&picture)], factor));
+                    assert!(canvas.reduce_into(&[b.clone()], &[crate::gpu::TileSource::Window(&window)], factor));
+                    assert!(canvas.read_slot(&a) == canvas.read_slot(&b), "tile {tx},{ty} mip 1/{factor} differs");
+                }
+                let read_back = crate::gpu::lanczos3_downsample_tiles(&[crate::gpu::TileSource::Window(&window)], 4);
+                let expected = crate::gpu::lanczos3_downsample_tiles(&[crate::gpu::TileSource::Pixels(&picture)], 4);
+                assert!(read_back == expected, "tile {tx},{ty}: read-back mips differ");
+            }
         }
     }
 
