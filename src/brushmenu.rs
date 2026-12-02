@@ -253,6 +253,9 @@ pub struct BrushMenu {
     pickup_row: gtk::Box,
     pickup: gtk::Scale,
     pickup_val: gtk::Label,
+    colour_row: gtk::Box,
+    colour: gtk::Scale,
+    colour_val: gtk::Label,
     space_row: gtk::Box,
     space_dd: gtk::DropDown,
 }
@@ -442,9 +445,11 @@ impl BrushMenu {
         let (mode_row, mode_dd) = dropdown_row("Blend mode", &mode_labels);
         let (kind_row, kind) = kind_switch();
         let (length_row, length, length_val) = slider_row("Length", "Short", "Long");
-        length_row.set_tooltip_text(Some("How far the colour already on the brush is dragged before it slides through the brush."));
+        length_row.set_tooltip_text(Some("How long the paint on the brush lasts: long drags it far across what it passes, short lets the canvas take over quickly."));
         let (pickup_row, pickup, pickup_val) = slider_row("Pickup", "Less", "More");
-        pickup_row.set_tooltip_text(Some("How quickly the brush absorbs fresh colour from the canvas over one brush-width of travel. Lower values preserve the carried colour; higher values mix in new colours faster."));
+        pickup_row.set_tooltip_text(Some("How much fresh paint the brush takes from where it has just been, per brush-width. Full pickup with a short length is a finger tip: it pushes the picture along, sharp. Little pickup keeps carrying what it started with."));
+        let (colour_row, colour, colour_val) = slider_row("Colour", "None", "All");
+        colour_row.set_tooltip_text(Some("Loads the current colour into the paint on the brush as it travels, so it paints and blends at once (like a wet brush). None only moves what is already on the canvas."));
         let space_labels: Vec<&str> = MixSpace::ALL.iter().map(|m| m.label()).collect();
         let (space_row, space_dd) = dropdown_row("Mixing", &space_labels);
         let (direction_row, direction) = direction_switch();
@@ -471,6 +476,7 @@ impl BrushMenu {
             kind_row.upcast_ref(),
             length_row.upcast_ref(),
             pickup_row.upcast_ref(),
+            colour_row.upcast_ref(),
             space_row.upcast_ref(),
             flow_row.upcast_ref(),
             spacing_row.upcast_ref(),
@@ -534,6 +540,9 @@ impl BrushMenu {
             pickup_row,
             pickup,
             pickup_val,
+            colour_row,
+            colour,
+            colour_val,
             space_row,
             space_dd,
         });
@@ -614,6 +623,14 @@ impl BrushMenu {
             move |s| {
                 if let Some(me) = weak.upgrade() {
                     me.edit(|o| o.pickup = (s.value() / 100.0).clamp(0.0, 1.0));
+                }
+            }
+        });
+        self.colour.connect_value_changed({
+            let weak = weak.clone();
+            move |s| {
+                if let Some(me) = weak.upgrade() {
+                    me.edit(|o| o.colour = (s.value() / 100.0).clamp(0.0, 1.0));
                 }
             }
         });
@@ -756,11 +773,18 @@ impl BrushMenu {
         let blending = tool == Tool::Blend;
         self.mode_row.set_visible(tool == Tool::Pen);
         self.contour_row.set_visible(!blending);
-        self.texture_row.set_visible(!blending);
+        // (Blending, the texture is the bristles that streak what the brush drags.)
+        self.texture_row.set_visible(!blending || o.smudge != SmudgeKind::Soften);
+        self.texture_row.set_tooltip_text(Some(if blending {
+            "Bristles: streaks in what the brush lays down, following the stroke, like a real brush dragging paint."
+        } else {
+            "Adds document-anchored paper and fibre grain to the brush. The pattern stays fixed while you paint and uses the GPU when available."
+        }));
         self.flow_row.set_visible(!blending);
         self.kind_row.set_visible(blending);
         self.length_row.set_visible(blending && o.smudge != SmudgeKind::Soften);
         self.pickup_row.set_visible(blending && o.smudge != SmudgeKind::Soften);
+        self.colour_row.set_visible(blending && o.smudge != SmudgeKind::Soften);
         self.space_row.set_visible(blending && o.smudge != SmudgeKind::Soften);
         self.direction_row.set_visible(!blending);
         set_scale(&self.flow, (o.flow * 100.0).round());
@@ -771,6 +795,8 @@ impl BrushMenu {
         self.length_val.set_text(&format!("{}%", (o.length * 100.0).round() as i64));
         set_scale(&self.pickup, (o.pickup * 100.0).round());
         self.pickup_val.set_text(&format!("{}%", (o.pickup * 100.0).round() as i64));
+        set_scale(&self.colour, (o.colour * 100.0).round());
+        self.colour_val.set_text(&format!("{}%", (o.colour * 100.0).round() as i64));
         for (button, kind) in self.kind.iter().zip(SmudgeKind::ALL) {
             if o.smudge == kind && !button.is_active() {
                 button.set_active(true);

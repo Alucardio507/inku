@@ -89,6 +89,14 @@ pub(crate) struct GpuStamp {
     pub canvas: [u32; 4],
     /// Mix: direction x, y of travel, mix share; Soften: blur radius.
     pub extra: [f32; 4],
+    /// The carried grid's top-left corner (canvas px, whole cells) at this stamp and at the
+    /// previous one (where Smear takes fresh paint from).
+    pub org: [f32; 4],
+    /// The brush colour in the mixing space (premultiplied).
+    pub ink: [f32; 4],
+    /// Share of the brush colour loaded into the carried paint, bristle texture strength, and the
+    /// unit vector across the stroke divided by the bristle width.
+    pub tex: [f32; 4],
 }
 
 /// One stamp (or pick-up, or resample) and the dispatches it needs.
@@ -113,6 +121,9 @@ struct Stamp {
     misc: vec4<u32>,
     canvas: vec4<u32>,
     extra: vec4<f32>,
+    org: vec4<f32>,
+    ink: vec4<f32>,
+    tex: vec4<f32>,
 };
 
 @group(0) @binding(0) var<storage, read_write> state: array<u32>;
@@ -352,13 +363,38 @@ fn grid_pickup_share(coverage: f32, pickup: f32) -> f32 {
     return clamp(pickup, 0.0, 1.0) * (m + 0.35 * boost);
 }
 
+// Centre of grid cell (i, j) on the canvas: the grid's corner is snapped to whole cells (see
+// stroke::grid_origin), at this stamp (org.xy) or at the previous one (org.zw).
 fn cell_centre(i: u32, j: u32, s: Stamp) -> vec2<f32> {
-    let g = f32(s.grid.y);
     let cell = f32(s.grid.x);
-    return vec2<f32>(
-        s.pos.x - g * cell * 0.5 + (f32(i) + 0.5) * cell,
-        s.pos.y - g * cell * 0.5 + (f32(j) + 0.5) * cell
-    );
+    return s.org.xy + (vec2<f32>(f32(i), f32(j)) + 0.5) * cell;
+}
+
+fn prev_cell_centre(i: u32, j: u32, s: Stamp) -> vec2<f32> {
+    let cell = f32(s.grid.x);
+    return s.org.zw + (vec2<f32>(f32(i), f32(j)) + 0.5) * cell;
+}
+
+// The bristles of a textured blend brush (must match stroke::bristle).
+fn bristle_hash(k: i32) -> f32 {
+    var x = bitcast<u32>(k) * 0x9E3779B1u ^ 0x85EBCA77u;
+    x = x ^ (x >> 15u);
+    x = x * 0x2C1B3C6Du;
+    x = x ^ (x >> 12u);
+    x = x * 0x297A2D39u;
+    x = x ^ (x >> 15u);
+    return f32(x >> 8u) * (1.0 / 16777216.0);
+}
+
+fn bristle(v: f32) -> f32 {
+    let i = floor(v);
+    let f = v - i;
+    let k = i32(i);
+    let a = bristle_hash(k);
+    let b = bristle_hash(k + 1);
+    let n = a + (b - a) * (f * f * (3.0 - 2.0 * f));
+    let t = clamp((n - 0.2) / 0.6, 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
 }
 
 // ---- kernels: the carried paint -----------------------------------------------------------------------
@@ -385,8 +421,9 @@ fn resample(@builtin(global_invocation_id) id: vec3<u32>) {
     carry[s.misc.w + id.y * ng + id.x] = sample_carry(s.misc.z, old_g, u, v);
 }
 
-// Smear: slide the paint back along the brush, then exchange paint with the canvas under it.
-// With FLAG_INIT every cell is simply filled from the canvas (the pick-up, nothing is painted).
+// Smear: the paint moves with the brush and takes fresh paint from the canvas where the brush has
+// just been (org.zw), then loads the brush colour (tex.x). With FLAG_INIT every cell is simply
+// filled from the canvas under the brush (the pick-up, nothing is painted).
 @compute @workgroup_size(16, 16, 1)
 fn smear_update(@builtin(global_invocation_id) id: vec3<u32>) {
     if touch_all() == 0xFFFFFFFFu {
@@ -401,20 +438,22 @@ fn smear_update(@builtin(global_invocation_id) id: vec3<u32>) {
     let cell = f32(s.grid.x);
     let taps = clamp(s.grid.x, 1u, 3u);
     var c = carry[s.misc.z + id.y * g + id.x];
-    if !init && (abs(s.amounts.z) > 1.0e-9 || abs(s.amounts.w) > 1.0e-9) {
-        c = sample_carry(s.misc.z, g, f32(id.x) + s.amounts.z, f32(id.y) + s.amounts.w);
-    }
-    var a = 1.0;
-    if !init {
-        a = 0.0;
-        if s.amounts.y > 0.0 {
-            a = grid_pickup_share(cell_coverage(id.x, id.y, s), s.amounts.y);
-        }
-    }
-    if a > 0.0 {
+    if init {
         let ctr = cell_centre(id.x, id.y, s);
-        let under = tap_avg(ctr.x, ctr.y, cell, taps, s);
-        c = c + (under - c) * a;
+        c = tap_avg(ctr.x, ctr.y, cell, taps, s);
+    } else {
+        let m = cell_coverage(id.x, id.y, s);
+        if m > 0.0 {
+            if s.amounts.y > 0.0 {
+                let a = grid_pickup_share(m, s.amounts.y);
+                let ctr = prev_cell_centre(id.x, id.y, s);
+                let under = tap_avg(ctr.x, ctr.y, cell, taps, s);
+                c = c + (under - c) * a;
+            }
+            if s.tex.x > 0.0 {
+                c = c + (s.ink - c) * (s.tex.x * m);
+            }
+        }
     }
     carry[s.misc.w + id.y * g + id.x] = c;
 }
@@ -485,19 +524,24 @@ fn mix_apply() {
         tot = tot + scratch[k * 2u + 1u].x;
     }
     let init = (s.misc.y & 2u) != 0u;
+    var c = carry[s.misc.w];
     if tot <= 0.0 {
         if init {
             carry[s.misc.w] = vec4<f32>(0.0);
+            return;
         }
-        return;
+    } else {
+        let tgt = sum / tot;
+        var m = s.extra.z;
+        if init {
+            m = 1.0;
+        }
+        c = c + (tgt - c) * m;
     }
-    let tgt = sum / tot;
-    var m = s.extra.z;
-    if init {
-        m = 1.0;
+    if !init && s.tex.x > 0.0 {
+        c = c + (s.ink - c) * s.tex.x;
     }
-    let c = carry[s.misc.w];
-    carry[s.misc.w] = c + (tgt - c) * m;
+    carry[s.misc.w] = c;
 }
 
 // ---- kernels: soften ------------------------------------------------------------------------------------
@@ -616,7 +660,11 @@ fn lay(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_i
         }
         if selected {
             let c = brush_coverage(gx, gy, s);
-            let share = deposit(s.shape.w * c, s.amounts.x);
+            var share = deposit(s.shape.w * c, s.amounts.x);
+            if s.tex.y > 0.0 {
+                let v = (f32(gx) + 0.5 - s.pos.x) * s.tex.z + (f32(gy) + 0.5 - s.pos.y) * s.tex.w;
+                share = share * (1.0 - s.tex.y * (1.0 - bristle(v)));
+            }
             let b = state_base(gx, gy, tw);
             if share > 0.0 && b != NONE {
                 let space = s.grid.w;
@@ -625,8 +673,8 @@ fn lay(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_i
                 if s.grid.z == 0u {
                     let g = s.grid.y;
                     let cell = f32(s.grid.x);
-                    let u = (f32(gx) + 0.5 - (s.pos.x - f32(g) * cell * 0.5)) / cell - 0.5;
-                    let v = (f32(gy) + 0.5 - (s.pos.y - f32(g) * cell * 0.5)) / cell - 0.5;
+                    let u = (f32(gx) + 0.5 - s.org.x) / cell - 0.5;
+                    let v = (f32(gy) + 0.5 - s.org.y) / cell - 0.5;
                     carried = sample_carry(s.misc.w, g, u, v);
                 } else if s.grid.z == 1u {
                     carried = carry[s.misc.w];
@@ -707,6 +755,9 @@ const ENTRIES: [&str; 10] =
 
 pub(crate) struct Pipelines {
     pipes: Vec<wgpu::ComputePipeline>,
+    /// The one bind group layout every kernel shares (so a pass binds its resources once and
+    /// then only switches kernels: two calls per dispatch instead of three).
+    layout: wgpu::BindGroupLayout,
 }
 
 impl Pipelines {
@@ -718,12 +769,36 @@ impl Pipelines {
             label: Some("inku blend tool WGSL"),
             source: wgpu::ShaderSource::Wgsl(Cow::Owned(shader_source())),
         });
+        let storage = |binding: u32, read_only: bool| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only }, has_dynamic_offset: false, min_binding_size: None },
+            count: None,
+        };
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("inku blend bindings"),
+            entries: &[
+                storage(0, false),
+                storage(1, true),
+                storage(2, true),
+                storage(3, false),
+                storage(4, true),
+                storage(5, false),
+                storage(6, false),
+                storage(7, false),
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("inku blend pipeline layout"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
         let pipes: Vec<wgpu::ComputePipeline> = ENTRIES
             .iter()
             .map(|&name| {
                 device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                     label: Some(name),
-                    layout: None,
+                    layout: Some(&pipeline_layout),
                     module: &module,
                     entry_point: Some(name),
                     compilation_options: Default::default(),
@@ -735,7 +810,7 @@ impl Pipelines {
             crate::log::warn(format!("GPU blend shaders failed to validate ({error}); the Blend tool stays on the CPU"));
             return None;
         }
-        Some(Self { pipes })
+        Some(Self { pipes, layout })
     }
 }
 
@@ -969,13 +1044,12 @@ impl SmudgeGpu {
         if !self.bind_groups.is_empty() {
             return Ok(());
         }
-        let pipes = &self.ctx.smudge.as_ref().ok_or(())?.pipes;
-        let mut made = Vec::with_capacity(pipes.len());
-        for pipe in pipes {
-            let layout = pipe.get_bind_group_layout(0);
+        let layout = &self.ctx.smudge.as_ref().ok_or(())?.layout;
+        let mut made = Vec::with_capacity(1);
+        {
             made.push(self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("inku blend bindings"),
-                layout: &layout,
+                layout,
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: self.state.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 1, resource: self.sel.as_entire_binding() },
@@ -1007,7 +1081,7 @@ impl SmudgeGpu {
         }
         let ctx = self.ctx.clone();
         let pipes = &ctx.smudge.as_ref().ok_or(())?.pipes;
-        if self.bind_groups.len() != pipes.len() {
+        if self.bind_groups.len() != 1 {
             return Err(());
         }
         let patch = |mut s: GpuStamp, this: &Self| {
@@ -1039,15 +1113,22 @@ impl SmudgeGpu {
         }
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("inku blend stamps"), timestamp_writes: None });
-            let run = |pass: &mut wgpu::ComputePass<'_>, k: usize, x: u32, y: u32| -> bool {
+            // Every kernel shares one layout: the resources are bound once for the whole pass.
+            // (Encoding is most of the CPU cost of a blend event, and a smear has several
+            // dispatches per stamp.)
+            pass.set_bind_group(0, &self.bind_groups[0], &[]);
+            let mut bound = usize::MAX;
+            let mut run = |pass: &mut wgpu::ComputePass<'_>, k: usize, x: u32, y: u32| -> bool {
                 if x == 0 || y == 0 {
                     return true;
                 }
                 if x > max_groups || y > max_groups {
                     return false;
                 }
-                pass.set_pipeline(&pipes[k]);
-                pass.set_bind_group(0, &self.bind_groups[k], &[]);
+                if bound != k {
+                    pass.set_pipeline(&pipes[k]);
+                    bound = k;
+                }
                 pass.dispatch_workgroups(x, y, 1);
                 true
             };

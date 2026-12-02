@@ -67,6 +67,14 @@ const CHECKER_PERIOD_S: f64 = 12.0;
 /// document (see `TileTextureCache::gpu_verify_ahead`; slow, testing only).
 pub(crate) static VERIFY_GPU_STROKES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Set by the benchmark: every GPU frame's tile slots are read back and compared with the
+/// pictures the CPU builds from the document (see `TileTextureCache::gpu_verify_frame`; very
+/// slow, testing only).
+pub(crate) static VERIFY_FRAMES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) static VERIFY_COMPOSITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static VERIFY_BAD_COMPOSITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Set by the benchmark's screenshot scenarios: time-driven decoration holds still.
 pub(crate) static FROZEN_CLOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -892,7 +900,8 @@ impl State {
         let (lo, hi) = self.scale_range(tool); // a smaller canvas may have lowered the cap
         let s = self.settings[tool.index()];
         let style = tool.style().scaled(s.scale.clamp(lo, hi)).with_opacity(s.opacity).with_brush(&s.brush);
-        if tool == Tool::Pen { style.with_color(self.color) } else { style }
+        // (The Blend tool can load the colour into its paint too: `BrushOpts::colour`.)
+        if matches!(tool, Tool::Pen | Tool::Blend) { style.with_color(self.color) } else { style }
     }
 
     /// Colour picker: take the colour *and the opacity* under screen point (x, y). Picking means
@@ -2371,12 +2380,19 @@ impl State {
             }),
             float,
         };
+        let verify = VERIFY_FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        let mut drawn = Vec::new();
         for &layer_index in layer_order {
             let opacity = self.doc.layer_opacity(layer_index) as f32;
             let mut tiles = Vec::with_capacity(places.len());
             for &(tx, ty, clip, quad) in &places {
                 match self.tile_cache.tile_texture(&self.doc, layer_index, tx, ty) {
-                    Some(crate::render::TileTex::Gpu(slot)) => tiles.push((slot, clip, quad)),
+                    Some(crate::render::TileTex::Gpu(slot)) => {
+                        if verify {
+                            drawn.push((layer_index, tx, ty, slot.clone()));
+                        }
+                        tiles.push((slot, clip, quad))
+                    }
                     // (No metadata = an empty tile: nothing to show, not a hole.)
                     _ if self.doc.tile_render_metadata(layer_index, tx, ty).is_some() => holes += 1,
                     _ => {}
@@ -2386,6 +2402,10 @@ impl State {
         }
         if holes > 0 {
             crate::perf::tile_holes(holes);
+        }
+        if verify && !drawn.is_empty() {
+            let (checked, bad) = self.tile_cache.gpu_verify_frame(&self.doc, &drawn);
+            crate::perf::frame_tiles_verified(checked, bad);
         }
         let (c, s) = v.cos_sin();
         let view = FrameView {
@@ -2401,6 +2421,9 @@ impl State {
         }
         let Some(texture) = self.tile_cache.gpu_render(view, &frame) else { return false };
         snap.append_texture(&texture, &rect);
+        if verify && self.transform.is_none() {
+            self.verify_composite(v, rx0, ry0);
+        }
         // (Keyed after the tiles were walked: drawing may have uploaded prepared pictures.)
         let mut key = key;
         let (stamp_a, stamp_b, stamp_c) = self.tile_cache.content_stamp();
@@ -2409,6 +2432,55 @@ impl State {
         key[5] = stamp_c as u64;
         self.gpu_frame = Some((key, texture));
         true
+    }
+
+    /// Verification: compare the composited frame with the document sampled on the CPU at the
+    /// same view, in 8 x 8 device-pixel blocks (filters differ in detail; a misplaced or wrong
+    /// tile differs everywhere it lies). Logs frames where blocks disagree.
+    fn verify_composite(&mut self, v: View, rx0: f32, ry0: f32) {
+        let Some((got, w, h)) = self.tile_cache.gpu_read_last_frame() else { return };
+        let scale = v.dpi.max(1.0);
+        let at = |x: f64, y: f64| v.to_canvas(rx0 as f64 + x / scale, ry0 as f64 + y / scale);
+        let want = self.doc.sample_area(w as usize, h as usize, 2, at);
+        let (bw, bh) = (w as usize / 8, h as usize / 8);
+        let mut bad = 0usize;
+        let mut first = None;
+        for by in 0..bh {
+            for bx in 0..bw {
+                let mut d = [0i64; 4];
+                for y in by * 8..by * 8 + 8 {
+                    for x in bx * 8..bx * 8 + 8 {
+                        let i = (y * w as usize + x) * 4;
+                        for c in 0..4 {
+                            d[c] += got[i + c] as i64 - want[i + c] as i64;
+                        }
+                    }
+                }
+                if d.iter().any(|d| d.abs() / 64 > 40) {
+                    bad += 1;
+                    first.get_or_insert((bx * 8, by * 8));
+                }
+            }
+        }
+        VERIFY_COMPOSITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if bad * 100 > bw * bh {
+            let n = VERIFY_BAD_COMPOSITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            eprintln!(
+                "composite verify: {bad} of {} blocks differ (first at {first:?}); zoom {:.4} off ({:.1},{:.1}) gliding {} angle {} mip {}; stale tiles this frame {} (longest run {}, old pictures so far {})",
+                bw * bh, v.zoom, v.ox, v.oy, v.gliding(), v.angle, crate::render::texture_mip_factor(v.zoom, v.dpi),
+                self.tile_cache.verify_frame_stale, self.tile_cache.verify_stale_max, self.tile_cache.verify_ancient
+            );
+            if n < 4 {
+                let dir = std::env::var("INKU_BENCH_SHOTS").unwrap_or_else(|_| "/tmp".into());
+                let save = |name: &str, px: &[u8]| {
+                    let bytes = glib::Bytes::from(px);
+                    let tex = gdk::MemoryTexture::new(w as i32, h as i32, gdk::MemoryFormat::R8g8b8a8Premultiplied, &bytes, w as usize * 4);
+                    let _ = tex.save_to_png(format!("{dir}/verify-{n}-{name}.png"));
+                };
+                save("gpu", &got);
+                save("cpu", &want);
+            }
+        }
     }
 
     fn draw_scene(&mut self, snap: &gtk::Snapshot, region: (f32, f32, f32, f32)) {
@@ -4928,6 +5000,23 @@ impl InkCanvas {
             st.fit = false;
             st.view_ready = true;
             st.last_size = (w, h);
+        }
+        self.queue_draw();
+    }
+
+    /// A wheel zoom of `notches` around screen point (x, y), gliding like the real wheel.
+    pub fn bench_wheel(&self, notches: f64, x: f64, y: f64) {
+        self.zoom(notches, Some((x, y)));
+    }
+
+    /// Drag the view by (dx, dy) screen pixels (a pan: any glide settles first).
+    pub fn bench_pan_by(&self, dx: f64, dy: f64) {
+        {
+            let mut st = self.imp().state.borrow_mut();
+            st.view.settle();
+            let (ox, oy) = (st.view.ox + dx, st.view.oy + dy);
+            st.view.set_offset(ox, oy);
+            st.fit = false;
         }
         self.queue_draw();
     }

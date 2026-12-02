@@ -502,6 +502,20 @@ pub(crate) struct TileTextureCache {
     mass_edit: bool,
     /// How many textures were cached right after the last trim (see `TRIM_EVERY`).
     trimmed_len: usize,
+    /// The pass of the last frame that was drawn tile by tile (`tile_texture`), and of the one
+    /// before it. A picture whose `used` is at least the last one was on screen a moment ago
+    /// (frames redrawn from the finished image in between change nothing).
+    walk_tick: u64,
+    prev_walk_tick: u64,
+    /// Frame verification only: the CPU's pictures by (layer, tx, ty, exp) -> (revision, pixels).
+    verify_cache: HashMap<(usize, i32, i32, u8), (u64, Vec<u32>)>,
+    verify_bad: u64,
+    verify_stale: HashMap<TileKey, u64>,
+    pub(crate) verify_frame_stale: usize,
+    verify_last_rev: HashMap<(usize, i32, i32), u64>,
+    pub(crate) verify_ancient: u64,
+    pub(crate) verify_stale_max: u64,
+    pub(crate) verify_stale_shown: u64,
 }
 
 /// Resident full-resolution tiles that a GPU stroke paints into directly (stage 2 of the GPU
@@ -687,6 +701,131 @@ impl TileTextureCache {
             differing += want.iter().zip(got).filter(|(a, b)| a != b).count() as u64;
         }
         (tiles, differing)
+    }
+
+    /// Verification: compare the atlas slot every drawn tile of a frame was given with the
+    /// picture the CPU builds for that tile from the document (at the slot's own level). Tiles
+    /// that legitimately show something else (a deferred refresh's previous picture, a GPU
+    /// stroke's resident copy) are skipped. Returns (tiles compared, tiles that differ), and logs
+    /// the first few that differ, with the tile whose picture the slot holds instead if found.
+    pub(crate) fn gpu_verify_frame(&mut self, stack: &LayerStack, drawn: &[(usize, i32, i32, Rc<crate::gpu_canvas::GpuSlot>)]) -> (u64, u64) {
+        let (tw, th) = stack.tile_grid();
+        let smooth = self.smooth;
+        let differs = |want: &[u32], got: &[u8]| -> (usize, u32) {
+            let (got, _) = got.as_chunks::<4>();
+            let mut n = 0usize;
+            let mut worst = 0u32;
+            for (w, g) in want.iter().zip(got) {
+                let w = w.to_ne_bytes();
+                let d = (0..4).map(|c| (w[c] as i32 - g[c] as i32).unsigned_abs()).max().unwrap_or(0);
+                worst = worst.max(d);
+                if d > 6 {
+                    n += 1;
+                }
+            }
+            (n, worst)
+        };
+        // Which tiles to compare (and what they should hold).
+        let mut todo: Vec<(usize, i32, i32, &Rc<crate::gpu_canvas::GpuSlot>, u64)> = Vec::new();
+        for (layer_index, tx, ty, slot) in drawn {
+            let Some(meta) = stack.tile_render_metadata(*layer_index, *tx, *ty) else { continue };
+            let key = TileKey {
+                document_id: meta.document_id,
+                layer_id: meta.layer_id,
+                tile_index: meta.tile_index,
+                mip_factor: self.mip_factor.max(1),
+                smooth: self.smooth,
+                gpu_mips: self.gpu_mips,
+            };
+            if self.is_ahead(&key) {
+                continue;
+            }
+            let shown_rev = self.textures.get(&key).map(|e| e.revision);
+            if self.stale_ok.contains(&key) && shown_rev.is_some_and(|r| r != meta.revision) {
+                // A deferred refresh showing an older picture: how long does it last, and is it
+                // the picture that was on screen before (not one many edits old)?
+                let frames = self.verify_stale.entry(key).or_insert(0);
+                *frames += 1;
+                self.verify_stale_max = self.verify_stale_max.max(*frames);
+                self.verify_stale_shown += 1;
+                let last = self.verify_last_rev.get(&(*layer_index, *tx, *ty)).copied();
+                if last.is_some() && last != shown_rev {
+                    self.verify_ancient += 1;
+                    if self.verify_ancient <= 6 {
+                        eprintln!("frame verify: layer {layer_index} tile ({tx},{ty}) shows an old picture (rev {shown_rev:?}; on screen before: {last:?}; now {})", meta.revision);
+                    }
+                }
+                continue;
+            }
+            self.verify_stale.remove(&key);
+            self.verify_last_rev.insert((*layer_index, *tx, *ty), meta.revision);
+            todo.push((*layer_index, *tx, *ty, slot, meta.revision));
+        }
+        // The CPU's pictures, built on all cores and kept while the tile's revision holds.
+        let mut cache = std::mem::take(&mut self.verify_cache);
+        let missing: Vec<(usize, i32, i32, u8, u64)> = {
+            let mut m: Vec<_> = todo
+                .iter()
+                .map(|&(l, x, y, slot, rev)| (l, x, y, slot.exp(), rev))
+                .filter(|&(l, x, y, e, rev)| cache.get(&(l, x, y, e)).is_none_or(|(r, _)| *r != rev))
+                .collect();
+            m.sort_unstable();
+            m.dedup();
+            m
+        };
+        let build = |&(l, x, y, e, _): &(usize, i32, i32, u8, u64)| -> Option<Vec<u32>> {
+            let data = stack.tile_render_data(l, x, y)?;
+            let mut pixels = data.pixels.to_vec();
+            if x == 0 || y == 0 || x == tw - 1 || y == th - 1 {
+                clamp_outside(&mut pixels, x, y, data.tile_grid.0, data.tile_grid.1, data.canvas_size.0, data.canvas_size.1);
+            }
+            Some(prepare_tile_pixels(pixels, 1usize << e, smooth))
+        };
+        let built = par_map(&missing, build);
+        for (m, b) in missing.iter().zip(built) {
+            if let Some(b) = b {
+                cache.insert((m.0, m.1, m.2, m.3), (m.4, b));
+            }
+        }
+        let slots: Vec<&crate::gpu_canvas::GpuSlot> = todo.iter().map(|t| &**t.3).collect();
+        let Some(got) = self.gpu.as_mut().and_then(|gpu| gpu.read_slots(&slots)) else {
+            self.verify_cache = cache;
+            return (0, 0);
+        };
+        let (mut checked, mut bad) = (0u64, 0u64);
+        self.verify_frame_stale = drawn.len() - todo.len();
+        for (&(layer_index, tx, ty, slot, _), got) in todo.iter().zip(&got) {
+            let exp = slot.exp();
+            let Some((_, want)) = cache.get(&(layer_index, tx, ty, exp)) else { continue };
+            checked += 1;
+            let (n, worst) = differs(want, got);
+            // (GPU and CPU Lanczos3 round differently by a step or two; a wrong picture differs a lot.)
+            if n * 200 > want.len() {
+                bad += 1;
+                self.verify_bad += 1;
+                if self.verify_bad <= 12 {
+                    // Whose picture is it? Look for a tile (any layer, same level) that matches.
+                    let found = cache
+                        .iter()
+                        .filter(|((_, _, _, e), _)| *e == exp)
+                        .find(|(_, (_, other))| differs(other, got).0 * 200 <= other.len())
+                        .map(|(k, _)| (k.0, k.1, k.2));
+                    let msg = format!(
+                        "frame verify: layer {layer_index} tile ({tx},{ty}) slot exp {exp} (shown level {}) differs: {n} px, worst {worst}; holds the picture of {found:?}",
+                        self.mip_factor,
+                    );
+                    eprintln!("{msg}");
+                    crate::log::warn(msg);
+                }
+            }
+        }
+        self.verify_cache = cache;
+        (checked, bad)
+    }
+
+    /// Verification: the last composited frame (see `GpuCanvas::read_last_frame`).
+    pub(crate) fn gpu_read_last_frame(&self) -> Option<(Vec<u8>, u32, u32)> {
+        self.gpu.as_ref()?.read_last_frame()
     }
 
     /// The GPU stroke ended and all its readbacks are in the document: the resident copies and
@@ -1323,17 +1462,21 @@ impl TileTextureCache {
                     }
                     let want = Want { layer_index, tx, ty, key, revision: meta.revision };
                     let texture_revision = self.textures.get(&key).map(|entry| entry.revision);
+                    // Was this level's picture of the tile on screen a moment ago? Only then is it
+                    // "the previous picture" a deferred refresh may keep showing. A picture this
+                    // level kept from an earlier visit can be many edits old (from before an
+                    // effect, or an earlier preview of it): shown next to current tiles it put
+                    // old content back on the canvas, as if the picture repeated.
+                    let on_screen = self.textures.get(&key).is_some_and(|entry| entry.used >= self.walk_tick);
                     let ready = texture_revision == Some(meta.revision)
                         || self.prepared.get(&key).is_some_and(|entry| entry.revision == meta.revision);
                     if !ready {
                         if !in_view {
-                            // Only ever build what is missing entirely: a stale texture out of
-                            // view is refreshed if and when it comes into view.
-                            if texture_revision.is_none() {
-                                wanted.insert(key, meta.revision);
-                                background_wants.push(want);
-                            }
-                        } else if texture_revision.is_some() {
+                            // Out of view: built (or brought up to date) in the background, so
+                            // a pan or zoom finds current pictures instead of old ones.
+                            wanted.insert(key, meta.revision);
+                            background_wants.push(want);
+                        } else if texture_revision.is_some() && on_screen {
                             refresh.push(want);
                         } else if self.has_fallback(&key, meta.revision) {
                             wanted.insert(key, meta.revision);
@@ -1346,7 +1489,7 @@ impl TileTextureCache {
 
                     if in_view && prefetch_mip != 0 {
                         let ahead = TileKey { mip_factor: prefetch_mip, gpu_mips: ahead_gpu, ..key };
-                        let have = self.textures.contains_key(&ahead)
+                        let have = self.textures.get(&ahead).is_some_and(|entry| entry.revision == meta.revision)
                             || self.prepared.get(&ahead).is_some_and(|entry| entry.revision == meta.revision);
                         if let Some(keys) = visible.as_mut() {
                             keys.insert(ahead);
@@ -1501,6 +1644,11 @@ impl TileTextureCache {
         tx: i32,
         ty: i32,
     ) -> Option<TileTex> {
+        if self.walk_tick != self.tick {
+            // The first tile of a frame that is drawn tile by tile.
+            self.prev_walk_tick = self.walk_tick;
+            self.walk_tick = self.tick;
+        }
         // Check the cheap identity/revision metadata before asking the document for its Arc.
         // A cache hit is the common case during pointer motion and repeated draws; cloning the
         // pixel Arc here would add refcount traffic for every visible tile on every frame.
@@ -1540,9 +1688,16 @@ impl TileTextureCache {
         if let Some(fallback) = self.fallback_texture(&key, meta.revision) {
             return Some(fallback);
         }
-        // A deferred refresh: the previous picture until the new one arrives.
+        // A deferred refresh: the previous picture until the new one arrives, as long as it is
+        // the picture that was on screen (it stays so while it is drawn every frame). One kept
+        // from an earlier visit to this level may be many edits old: never shown.
         if self.stale_ok.contains(&key) {
-            return self.textures.get(&key).map(|entry| entry.texture.clone());
+            let (tick, shown) = (self.tick, self.prev_walk_tick);
+            if let Some(entry) = self.textures.get_mut(&key).filter(|entry| entry.used >= shown) {
+                entry.used = tick;
+                return Some(entry.texture.clone());
+            }
+            self.stale_ok.remove(&key);
         }
         None
     }

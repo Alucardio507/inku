@@ -252,7 +252,13 @@ impl Stroke {
             return;
         }
         if strength > 0.002 {
-            let step = (size as f64 * st.spacing).max(1.0);
+            let mut step = (size as f64 * st.spacing).max(1.0);
+            if st.smudge == SmudgeKind::Smear {
+                // A smear moves the paint by one step per stamp: steps wider than a pixel or two
+                // leave a comb of copies of every edge it drags. (The per-stamp amounts scale
+                // with the step, so a finer step changes nothing else.)
+                step = step.min(smear_step(size));
+            }
             // Per-stamp amounts are scaled by the spacing, so the result does not depend on how
             // finely the path happens to be sampled.
             let e = (step / size as f64).max(0.01);
@@ -1114,11 +1120,72 @@ fn grid_dim(size: i32, cell: i32) -> usize {
     (size as usize).div_ceil(cell as usize) + 1
 }
 
-/// How fast the paint on the brush slides back along it, as a fraction of the brush's own speed.
-/// 1 would leave every bit of paint where it was picked up (nothing is dragged); 0 would freeze
-/// it to the brush (a tube of the first colour, forever). A longer `length` drags further.
-fn slide(length: f64) -> f32 {
-    (0.30 - 0.25 * length.clamp(0.0, 1.0)) as f32
+/// The top-left corner of the carried grid of a brush centred on (x, y), snapped to whole cells
+/// of the canvas. The paint on the brush moves with it in whole cells (whole pixels for every
+/// brush up to the grid target): what is dragged is moved, never resampled, so it stays as sharp
+/// as it was however long the stroke. (Resampling the carried picture at fractional offsets every
+/// stamp blurred it a little more each time: the muddy smear of the old engine.) The brush's own
+/// outline still sits at the exact sub-pixel position.
+fn grid_origin(x: f64, y: f64, g: usize, cell: i32) -> (f64, f64) {
+    let c = cell as f64;
+    let half = g as f64 * c * 0.5;
+    (((x - half) / c).round() * c, ((y - half) / c).round() * c)
+}
+
+/// How far the carried paint moves towards fresh paint (Smear: what is under the brush where it
+/// has just been; Mix: the colour ahead of it) over `travel` brush-widths. `pickup` is the rate per
+/// brush-width and `length` makes the paint last longer. Full pickup and no length replace the
+/// paint at every stamp: a finger tip pushing the picture along. Exponential in the travel, so
+/// it depends neither on stamp spacing nor on how often the pointer is sampled.
+#[inline]
+fn carry_share(pickup: f64, length: f64, travel: f64) -> f32 {
+    let rate = pickup.clamp(0.0, 1.0) * (1.0 - 0.9 * length.clamp(0.0, 1.0));
+    (1.0 - (1.0 - rate).powf(travel.max(0.0))) as f32
+}
+
+/// How much of the brush colour is loaded into the carried paint over `travel` brush-widths.
+#[inline]
+fn colour_share(colour: f64, travel: f64) -> f32 {
+    (1.0 - (1.0 - colour.clamp(0.0, 1.0)).powf(travel.max(0.0))) as f32
+}
+
+/// Longest stamp step (px) of a Smear brush of `size` px (see `add_blend`).
+fn smear_step(size: i32) -> f64 {
+    (size as f64 * 0.035).max(1.0)
+}
+
+/// Width (px) of one bristle of a blend brush of `size` px.
+fn bristle_width(size: i32) -> f64 {
+    (size as f64 * 0.06).max(2.0)
+}
+
+/// How much paint a bristle lays down, 0..=1, at `v` bristle-widths across the brush. Smooth
+/// value noise (the same hash on the GPU), pushed towards 0 and 1 so bristles read as streaks.
+#[inline]
+fn bristle(v: f32) -> f32 {
+    let i = v.floor();
+    let f = v - i;
+    let h = |k: i32| {
+        let mut x = (k as u32).wrapping_mul(0x9E37_79B1) ^ 0x85EB_CA77;
+        x ^= x >> 15;
+        x = x.wrapping_mul(0x2C1B_3C6D);
+        x ^= x >> 12;
+        x = x.wrapping_mul(0x297A_2D39);
+        x ^= x >> 15;
+        (x >> 8) as f32 * (1.0 / 16_777_216.0)
+    };
+    let (a, b) = (h(i as i32), h(i as i32 + 1));
+    let n = a + (b - a) * (f * f * (3.0 - 2.0 * f));
+    let t = ((n - 0.2) / 0.6).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// The share a stamp lays down at a pixel is multiplied by this: 1 for a clean brush, the
+/// bristle under the pixel for a textured one. `across` is the pixel's offset across the stroke
+/// in bristle widths.
+#[inline]
+fn bristle_factor(texture: f32, across: f32) -> f32 {
+    if texture <= 0.0 { 1.0 } else { 1.0 - texture * (1.0 - bristle(across)) }
 }
 
 /// Bilinear sample of a `w` x `h` picture; `u`, `v` are cell indices (cell i has its centre at
@@ -1311,23 +1378,6 @@ fn deposit(x: f32, e: f32) -> f32 {
 /// match `DEPOSIT_MAX` in the GPU shader).
 const DEPOSIT_MAX: f32 = 0.985;
 
-/// Canvas colour exchanged into the carried paint over `travel` brush-widths. The exponential
-/// form makes pickup independent of how densely the pointer events or stamps are sampled.
-#[inline]
-fn pickup_share(pickup: f64, travel: f64) -> f32 {
-    (1.0 - (1.0 - pickup.clamp(0.0, 1.0)).powf(travel.max(0.0))) as f32
-}
-
-/// How far a Mix brush's single colour moves towards the canvas over `travel` brush-widths.
-/// `pickup` is the exchange rate per brush-width and `length` holds the colour longer (drags it
-/// further). Exponential in the travel, so it does not depend on stamp spacing, on how often the
-/// pointer is sampled, or (through the sampling interval) on the brush size.
-#[inline]
-fn mix_share(pickup: f64, length: f64, travel: f64) -> f32 {
-    let rate = pickup.clamp(0.0, 1.0) * (1.0 - 0.85 * length.clamp(0.0, 1.0));
-    (1.0 - (1.0 - rate).powf(travel.max(0.0))) as f32
-}
-
 /// Partial-coverage cells get a little extra exchange so colour flows through the feather.
 /// Untouched cells do not sample at all: that avoids contaminating the carried paint with colour
 /// from outside the brush footprint. The user's pickup rate still caps the amount.
@@ -1385,8 +1435,10 @@ struct Smudge {
     /// Where the last pointer sample was, and how far along the path the next stamp goes.
     pos: (f64, f64),
     remain: f64,
-    /// Where the last stamp was (the paint slides back by how far the brush has moved since).
+    /// Where the last stamp was: Smear takes fresh paint from there.
     last: (f64, f64),
+    /// The direction the brush last moved in (unit), which the bristles lie along.
+    dir: (f64, f64),
     /// The rounding error of every pixel written so far (see `Leftovers`).
     left: Leftovers,
     mask: Option<Mask>,
@@ -1399,7 +1451,6 @@ struct Smudge {
     cov: Vec<f32>,
     rows: Vec<u32>,
     work: Vec<[f32; 4]>,
-    next: Vec<[f32; 4]>,
     tmp: Vec<[f32; 4]>,
     tmp2: Vec<[f32; 4]>,
     blurred: Vec<[f32; 4]>,
@@ -1438,6 +1489,7 @@ impl Smudge {
             pos: (x, y),
             remain: (size as f64 * st.spacing).max(1.0),
             last: (x, y),
+            dir: (1.0, 0.0),
             left: Leftovers::new(doc.width(), doc.height()),
             mask: None,
             cell_mask: Vec::new(),
@@ -1446,7 +1498,6 @@ impl Smudge {
             cov: Vec::new(),
             rows: Vec::new(),
             work: Vec::new(),
-            next: Vec::new(),
             tmp: Vec::new(),
             tmp2: Vec::new(),
             blurred: Vec::new(),
@@ -1632,7 +1683,7 @@ impl Smudge {
     fn mix_target(&self, rg: IRect, x: f64, y: f64, dir: (f64, f64)) -> Option<[f32; 4]> {
         let (g, cellf, half) = (self.g, self.cell as f64, self.size as f64 * 0.5);
         let (rw, rh) = ((rg.x1 - rg.x0) as usize, (rg.y1 - rg.y0) as usize);
-        let (gl, gt) = (x - g as f64 * cellf * 0.5, y - g as f64 * cellf * 0.5);
+        let (gl, gt) = grid_origin(x, y, g, self.cell);
         // Two area samples keep coarse large-brush cells antialiased without the 3x3 sampling
         // cost on every stamp. The carried grid is denser at large sizes than the old engine.
         let taps = (self.cell as usize).clamp(1, 2);
@@ -1686,7 +1737,7 @@ impl Smudge {
         }
         let (g, cellf) = (self.g, self.cell as f64);
         let (rw, rh) = ((rg.x1 - rg.x0) as usize, (rg.y1 - rg.y0) as usize);
-        let (gl, gt) = (x - g as f64 * cellf * 0.5, y - g as f64 * cellf * 0.5);
+        let (gl, gt) = grid_origin(x, y, g, self.cell);
         let taps = (self.cell as usize).clamp(1, 2);
         for j in 0..g {
             let cy = gt + (j as f64 + 0.5) * cellf;
@@ -1755,6 +1806,8 @@ impl Smudge {
     fn base_stamp(&self, st: &Style, x: f64, y: f64, fp: IRect, strength: f32, e: f64) -> GpuStamp {
         let mut s = GpuStamp::zeroed();
         s.pos = [x as f32, y as f32, 0.0, 0.0];
+        let (ox, oy) = grid_origin(x, y, self.g, self.cell);
+        s.org = [ox as f32, oy as f32, ox as f32, oy as f32];
         s.fp = [fp.x0, fp.y0, fp.x1, fp.y1];
         s.shape = [self.size as f32, st.roundness as f32, st.hardness as f32, strength];
         s.amounts[0] = e as f32;
@@ -1812,9 +1865,13 @@ impl Smudge {
             return None;
         };
         let (mdx, mdy) = (x - self.last.0, y - self.last.1);
+        let prev = grid_origin(self.last.0, self.last.1, self.g, self.cell);
         self.last = (x, y);
         let travelled = mdx.hypot(mdy);
         let dir = if travelled > 1e-9 { (mdx / travelled, mdy / travelled) } else { (0.0, 0.0) };
+        if travelled > 1e-9 {
+            self.dir = dir;
+        }
         let pickup_travel = if self.kind == SmudgeKind::Soften {
             self.pickup_travel = 0.0;
             0.0
@@ -1830,33 +1887,35 @@ impl Smudge {
                 0.0
             }
         };
-        let pickup = pickup_share(st.pickup, pickup_travel);
+        let share = carry_share(st.pickup, st.length, pickup_travel);
+        let colour = colour_share(st.colour, pickup_travel);
         let mut stamp = self.base_stamp(st, x, y, fp, strength, e);
         stamp.pos[2] = mdx as f32;
         stamp.pos[3] = mdy as f32;
-        stamp.amounts[1] = pickup;
+        stamp.org[2] = prev.0 as f32;
+        stamp.org[3] = prev.1 as f32;
+        stamp.amounts[1] = share;
+        let inv_bw = 1.0 / bristle_width(self.size);
+        let texture = if self.kind == SmudgeKind::Soften { 0.0 } else { st.texture as f32 };
+        stamp.ink = self.space.to_work(st.pixel);
+        stamp.tex = [colour, texture, (-self.dir.1 * inv_bw) as f32, (self.dir.0 * inv_bw) as f32];
         let mut ops = OP_LAY;
         let current = self.gpu_half * CARRY_HALF;
         stamp.misc[2] = current;
         stamp.misc[3] = current;
         match self.kind {
             SmudgeKind::Smear => {
-                let (sl, cellf) = (slide(st.length) as f64, self.cell as f64);
-                let (sx, sy) = ((mdx * sl / cellf) as f32, (mdy * sl / cellf) as f32);
-                stamp.amounts[2] = sx;
-                stamp.amounts[3] = sy;
-                if sx.abs() > 1e-9 || sy.abs() > 1e-9 || pickup > 0.0 {
+                if share > 0.0 || colour > 0.0 {
                     ops |= OP_SMEAR_UPDATE;
                     self.gpu_half ^= 1;
-                    stamp.misc[3] = self.gpu_half * CARRY_HALF; // slide reads the old half, writes the new
+                    stamp.misc[3] = self.gpu_half * CARRY_HALF; // the update reads the old half, writes the new
                 }
             }
             SmudgeKind::Mix => {
                 stamp.misc[2] = 0;
                 stamp.misc[3] = 0;
-                if pickup > 0.0 {
-                    let mix = mix_share(st.pickup, st.length, pickup_travel);
-                    stamp.extra = [dir.0 as f32, dir.1 as f32, mix, 0.0];
+                if share > 0.0 || colour > 0.0 {
+                    stamp.extra = [dir.0 as f32, dir.1 as f32, share, 0.0];
                     ops |= OP_MIX;
                 }
             }
@@ -1991,43 +2050,37 @@ impl Smudge {
         self.flush(doc, union, rg);
     }
 
-    /// Paint on the brush slides back along it as the brush moves (see `slide`), and where the
-    /// brush is touching the canvas the two exchange paint: the carried paint moves towards what
-    /// it is touching by the pickup share (more towards the rim, where contact is light, so fresh
-    /// canvas keeps entering at the front and flowing back through the brush).
-    fn update_grid(&mut self, rg: IRect, x: f64, y: f64, mdx: f64, mdy: f64, pickup: f32, slide: f32) {
+    /// The paint on the brush moves with it. Where the brush touches the canvas, it takes fresh
+    /// paint from where it has just been (`prev`, the grid origin of the previous stamp) by the
+    /// share `share`: what the brush passes keeps flowing into it, and what it lays down is the
+    /// picture from a step back, moved forward (with `share` 1, exactly: a finger tip). More at the
+    /// rim, where contact is light. Then `colour` of the brush colour `ink` is loaded in.
+    fn update_grid(&mut self, rg: IRect, prev: (f64, f64), share: f32, colour: f32, ink: [f32; 4]) {
         let g = self.g;
         let cellf = self.cell as f64;
-        let (sx, sy) = (mdx * slide as f64 / cellf, mdy * slide as f64 / cellf);
-        if sx.abs() > 1e-9 || sy.abs() > 1e-9 {
-            self.next.clear();
-            self.next.resize(g * g, [0.0; 4]);
-            for j in 0..g {
-                for i in 0..g {
-                    self.next[j * g + i] = sample_img(&self.carry, g, g, i as f64 + sx, j as f64 + sy);
-                }
-            }
-            std::mem::swap(&mut self.carry, &mut self.next);
-        }
-        if pickup <= 0.0 {
-            return;
-        }
         let (rw, rh) = ((rg.x1 - rg.x0) as usize, (rg.y1 - rg.y0) as usize);
-        let (gl, gt) = (x - g as f64 * cellf * 0.5, y - g as f64 * cellf * 0.5);
         let taps = (self.cell as usize).clamp(1, 2);
         for j in 0..g {
-            let cy = gt + (j as f64 + 0.5) * cellf;
+            let cy = prev.1 + (j as f64 + 0.5) * cellf;
             for i in 0..g {
                 let m = self.cell_mask[j * g + i];
-                let a = grid_pickup_share(m, pickup);
-                if a <= 0.0 {
+                if m <= 0.0 {
                     continue;
                 }
-                let cx = gl + (i as f64 + 0.5) * cellf;
-                let under = tap_avg(&self.work, rw, rh, rg, cx, cy, cellf, taps);
                 let c = &mut self.carry[j * g + i];
-                for k in 0..4 {
-                    c[k] += (under[k] - c[k]) * a;
+                let a = grid_pickup_share(m, share);
+                if a > 0.0 {
+                    let cx = prev.0 + (i as f64 + 0.5) * cellf;
+                    let under = tap_avg(&self.work, rw, rh, rg, cx, cy, cellf, taps);
+                    for k in 0..4 {
+                        c[k] += (under[k] - c[k]) * a;
+                    }
+                }
+                if colour > 0.0 {
+                    let a = colour * m;
+                    for k in 0..4 {
+                        c[k] += (ink[k] - c[k]) * a;
+                    }
                 }
             }
         }
@@ -2041,6 +2094,7 @@ impl Smudge {
             return;
         };
         let (mdx, mdy) = (x - self.last.0, y - self.last.1);
+        let prev = grid_origin(self.last.0, self.last.1, self.g, self.cell);
         self.last = (x, y);
         let rw = (rg.x1 - rg.x0) as usize;
         let (fw, fh) = ((fp.x1 - fp.x0) as usize, (fp.y1 - fp.y0) as usize);
@@ -2055,6 +2109,9 @@ impl Smudge {
         // Accumulate the skipped travel and make one equivalent colour exchange at the next sample.
         let travelled = mdx.hypot(mdy);
         let dir = if travelled > 1e-9 { (mdx / travelled, mdy / travelled) } else { (0.0, 0.0) };
+        if travelled > 1e-9 {
+            self.dir = dir;
+        }
         let pickup_travel = if self.kind == SmudgeKind::Soften {
             self.pickup_travel = 0.0;
             0.0
@@ -2070,20 +2127,31 @@ impl Smudge {
                 0.0
             }
         };
-        let pickup = pickup_share(st.pickup, pickup_travel);
+        let share = carry_share(st.pickup, st.length, pickup_travel);
+        let colour = colour_share(st.colour, pickup_travel);
+        let ink = self.space.to_work(st.pixel);
         let kind = self.kind;
         let mut sb = fp; // the part of the region the soften blur was made for
         let mut sw = 0usize;
         match kind {
-            SmudgeKind::Smear => self.update_grid(rg, x, y, mdx, mdy, pickup, slide(st.length)),
+            SmudgeKind::Smear => {
+                if share > 0.0 || colour > 0.0 {
+                    self.update_grid(rg, prev, share, colour, ink);
+                }
+            }
             SmudgeKind::Mix => {
-                if pickup > 0.0 {
+                if share > 0.0 {
                     if let Some(target) = self.mix_target(rg, x, y, dir) {
-                        let mix = mix_share(st.pickup, st.length, pickup_travel);
                         let c = &mut self.carry[0];
                         for k in 0..4 {
-                            c[k] += (target[k] - c[k]) * mix;
+                            c[k] += (target[k] - c[k]) * share;
                         }
+                    }
+                }
+                if colour > 0.0 {
+                    let c = &mut self.carry[0];
+                    for k in 0..4 {
+                        c[k] += (ink[k] - c[k]) * colour;
                     }
                 }
             }
@@ -2103,10 +2171,14 @@ impl Smudge {
             }
         }
 
-        // Lay it down: each pixel moves towards the carried colour by the stamp's share.
+        // Lay it down: each pixel moves towards the carried colour by the stamp's share (less
+        // between the bristles of a textured brush).
         let g = self.g;
         let cellf = self.cell as f64;
-        let (gl, gt) = (x - g as f64 * cellf * 0.5, y - g as f64 * cellf * 0.5);
+        let (gl, gt) = grid_origin(x, y, g, self.cell);
+        let texture = if kind == SmudgeKind::Soften { 0.0 } else { st.texture as f32 };
+        let inv_bw = 1.0 / bristle_width(self.size);
+        let across = (-self.dir.1 * inv_bw, self.dir.0 * inv_bw);
         let inv_cell = 1.0 / cellf;
         let hard = st.hardness >= 0.999;
         let soft = 1.0 / (1.0 - st.hardness.clamp(0.0, 0.999));
@@ -2133,7 +2205,11 @@ impl Smudge {
                 if c <= 0.0 {
                     continue;
                 }
-                let share = deposit(strength * c, ef);
+                let mut share = deposit(strength * c, ef);
+                if texture > 0.0 {
+                    let v = ((px as f64 + 0.5 - x) * across.0 + dy * across.1) as f32;
+                    share *= bristle_factor(texture, v);
+                }
                 if share <= 0.0 {
                     continue;
                 }
@@ -2265,14 +2341,15 @@ mod tests {
 
     #[test]
     fn pickup_rate_is_independent_of_stamp_spacing() {
-        let pickup = 0.72;
-        let one_wide = pickup_share(pickup, 1.0);
-        let four_tight = pickup_share(pickup, 0.25);
+        let one_wide = carry_share(0.72, 0.3, 1.0);
+        let four_tight = carry_share(0.72, 0.3, 0.25);
         let accumulated = 1.0 - (1.0 - four_tight).powi(4);
         assert!((one_wide - accumulated).abs() < 1e-6);
-        assert_eq!(pickup_share(0.0, 1.0), 0.0);
-        assert_eq!(pickup_share(1.0, 0.08), 1.0);
-        assert!(pickup_share(0.8, 0.08) > pickup_share(0.3, 0.08));
+        assert_eq!(carry_share(0.0, 0.0, 1.0), 0.0);
+        assert_eq!(carry_share(1.0, 0.0, 0.08), 1.0, "full pickup, no length: a finger tip");
+        assert!(carry_share(0.8, 0.3, 0.08) > carry_share(0.3, 0.3, 0.08));
+        assert_eq!(colour_share(0.0, 1.0), 0.0);
+        assert!((colour_share(0.5, 1.0) - 0.5).abs() < 1e-6);
     }
 
     #[test]
@@ -2776,11 +2853,11 @@ mod tests {
 
     #[test]
     fn mix_rate_is_independent_of_stamp_spacing() {
-        let one = 1.0 - mix_share(0.72, 0.6, 1.0) as f64;
-        let ten = (1.0 - mix_share(0.72, 0.6, 0.1) as f64).powi(10);
+        let one = 1.0 - carry_share(0.72, 0.6, 1.0) as f64;
+        let ten = (1.0 - carry_share(0.72, 0.6, 0.1) as f64).powi(10);
         assert!((one - ten).abs() < 1e-5, "{one} vs {ten}");
-        assert!(mix_share(0.72, 0.6, 1.0) > 0.2, "a Mix brush picks up a useful amount per width");
-        assert!(mix_share(0.72, 1.0, 1.0) < mix_share(0.72, 0.0, 1.0), "length holds the colour longer");
+        assert!(carry_share(0.72, 0.6, 1.0) > 0.2, "a Mix brush picks up a useful amount per width");
+        assert!(carry_share(0.72, 1.0, 1.0) < carry_share(0.72, 0.0, 1.0), "length holds the colour longer");
     }
 
     #[test]
@@ -2978,10 +3055,11 @@ mod tests {
             d.fill_rect(IRect { x0: 250, y0: 40, x1: 270, y1: 90 }, crate::tool::pixel(240, 220, 30, 255));
             d
         };
-        let paint = |gpu: bool, kind: SmudgeKind, space: MixSpace| {
+        let paint = |gpu: bool, kind: SmudgeKind, space: MixSpace, (texture, colour): (f64, f64)| {
             GPU_BLEND.with(|c| c.set(Some(gpu)));
             let mut d = picture();
-            let mut style = blend_style(BrushOpts { smudge: kind, mix_space: space, length: 0.6, ..BrushOpts::default() });
+            let mut style = blend_style(BrushOpts { smudge: kind, mix_space: space, length: 0.6, texture, colour, ..BrushOpts::default() })
+                .with_color((250, 240, 40));
             style.default_width = 48.0;
             let mut s = Stroke::new(style);
             d.begin_stroke();
@@ -2996,9 +3074,15 @@ mod tests {
             GPU_BLEND.with(|c| c.set(None));
             d
         };
-        for kind in [SmudgeKind::Smear, SmudgeKind::Mix, SmudgeKind::Soften] {
+        for (kind, extras) in [
+            (SmudgeKind::Smear, (0.0, 0.0)),
+            (SmudgeKind::Smear, (0.8, 0.35)),
+            (SmudgeKind::Mix, (0.0, 0.0)),
+            (SmudgeKind::Mix, (0.8, 0.35)),
+            (SmudgeKind::Soften, (0.0, 0.0)),
+        ] {
             for space in MixSpace::ALL {
-                let (cpu, gpu) = (paint(false, kind, space), paint(true, kind, space));
+                let (cpu, gpu) = (paint(false, kind, space, extras), paint(true, kind, space, extras));
                 let (mut worst, mut total, mut n) = (0i32, 0i64, 0i64);
                 for y in 0..120 {
                     for x in 0..400 {
@@ -3012,8 +3096,69 @@ mod tests {
                     }
                 }
                 let mean = total as f64 / n as f64;
-                assert!(worst <= 12 && mean < 1.0, "{kind:?} in {space:?}: worst {worst}, mean {mean:.3}");
+                assert!(worst <= 12 && mean < 1.0, "{kind:?} {extras:?} in {space:?}: worst {worst}, mean {mean:.3}");
             }
         }
+    }
+
+    fn showcase_rows() -> Vec<BrushOpts> {
+        let b = crate::tool::default_settings()[Tool::Blend.index()].brush;
+        vec![
+            b,
+            BrushOpts { pickup: 1.0, length: 0.0, ..b },
+            BrushOpts { pickup: 0.5, length: 0.8, ..b },
+            BrushOpts { texture: 0.85, ..b },
+            BrushOpts { colour: 0.25, texture: 0.6, ..b },
+            BrushOpts { smudge: SmudgeKind::Mix, ..b },
+            BrushOpts { smudge: SmudgeKind::Mix, texture: 0.8, colour: 0.15, ..b },
+        ]
+    }
+
+    /// Renders sample blend strokes to `INKU_SHOWCASE` (a PNG path), for judging the look.
+    #[test]
+    #[ignore]
+    fn blend_showcase() {
+        let Ok(out) = std::env::var("INKU_SHOWCASE") else { return };
+        let (w, h) = (1000, 760);
+        let mut d = Doc::new(w, h);
+        let bands = [(230, 40, 40), (245, 150, 30), (250, 225, 50), (60, 180, 80), (40, 90, 220), (140, 60, 190), (245, 245, 240), (25, 25, 30)];
+        let bw = w / bands.len() as i32;
+        for (i, &(r, g, b)) in bands.iter().enumerate() {
+            d.fill_rect(IRect { x0: i as i32 * bw, y0: 0, x1: (i as i32 + 1) * bw, y1: h }, crate::tool::pixel(r, g, b, 255));
+        }
+        // Fine detail: thin dark lines and small light dots.
+        for k in 0..(w / 62) {
+            d.fill_rect(IRect { x0: k * 62 + 30, y0: 0, x1: k * 62 + 33, y1: h }, crate::tool::pixel(15, 15, 20, 255));
+        }
+        for k in 0..(h / 95) {
+            d.fill_rect(IRect { x0: 0, y0: k * 95 + 20, x1: w, y1: k * 95 + 22 }, crate::tool::pixel(250, 250, 250, 255));
+        }
+        let rows: Vec<BrushOpts> = showcase_rows();
+        for (row, opts) in rows.iter().enumerate() {
+            let mut style = Tool::Blend.style().with_brush(&BrushOpts { roundness: 1.0, hardness: 0.5, size_pressure: false, ..*opts }).with_color((250, 250, 245)).with_opacity(0.7);
+            style.default_width = 56.0;
+            let mut s = Stroke::new(style);
+            d.begin_stroke();
+            let y0 = 60.0 + row as f64 * (h as f64 - 100.0) / rows.len().max(1) as f64;
+            s.add(&mut d, 30.0, y0, 1.0);
+            for i in 1..=300 {
+                let t = i as f64 / 300.0;
+                s.begin_batch();
+                s.add(&mut d, 30.0 + (w as f64 - 60.0) * t, y0 + 22.0 * (t * 9.0).sin(), 1.0);
+                s.end_batch(&mut d);
+            }
+            d.end_stroke();
+        }
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                px[i..i + 4].copy_from_slice(&d.pixel_at(x, y).to_ne_bytes());
+            }
+        }
+        let bytes = gtk4::glib::Bytes::from(&px);
+        let tex = gtk4::gdk::MemoryTexture::new(w, h, gtk4::gdk::MemoryFormat::R8g8b8a8Premultiplied, &bytes, w as usize * 4);
+        use gtk4::prelude::TextureExt;
+        tex.save_to_png(&out).unwrap();
     }
 }

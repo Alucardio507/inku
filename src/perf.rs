@@ -226,6 +226,8 @@ static HOLE_TILES: AtomicU64 = AtomicU64::new(0);
 /// Verified GPU strokes: resident tiles compared with the document, and pixels that differed.
 static VERIFIED_TILES: AtomicU64 = AtomicU64::new(0);
 static VERIFY_MISMATCHES: AtomicU64 = AtomicU64::new(0);
+static FRAME_TILES_VERIFIED: AtomicU64 = AtomicU64::new(0);
+static FRAME_TILES_WRONG: AtomicU64 = AtomicU64::new(0);
 /// Frames drawn from the CPU-sampled picture instead of tile textures.
 static CPU_PICTURES: AtomicU64 = AtomicU64::new(0);
 static ADAPTER: Mutex<String> = Mutex::new(String::new());
@@ -300,6 +302,12 @@ pub fn gpu_stroke_verified(tiles: u64, differing_pixels: u64) {
     VERIFY_MISMATCHES.fetch_add(differing_pixels, Relaxed);
 }
 
+/// Frame verification (see `TileTextureCache::gpu_verify_frame`): tiles compared, and wrong.
+pub fn frame_tiles_verified(tiles: u64, wrong: u64) {
+    FRAME_TILES_VERIFIED.fetch_add(tiles, Relaxed);
+    FRAME_TILES_WRONG.fetch_add(wrong, Relaxed);
+}
+
 /// A frame was drawn from the CPU-sampled picture (the slow fallback path).
 pub fn cpu_picture() {
     CPU_PICTURES.fetch_add(1, Relaxed);
@@ -336,6 +344,8 @@ pub struct Totals {
     pub cpu_pictures: u64,
     pub verified_tiles: u64,
     pub verify_mismatches: u64,
+    pub frame_tiles_verified: u64,
+    pub frame_tiles_wrong: u64,
 }
 
 pub fn totals() -> Totals {
@@ -359,6 +369,8 @@ pub fn totals() -> Totals {
         cpu_pictures: CPU_PICTURES.load(Relaxed),
         verified_tiles: VERIFIED_TILES.load(Relaxed),
         verify_mismatches: VERIFY_MISMATCHES.load(Relaxed),
+        frame_tiles_verified: FRAME_TILES_VERIFIED.load(Relaxed),
+        frame_tiles_wrong: FRAME_TILES_WRONG.load(Relaxed),
     }
 }
 

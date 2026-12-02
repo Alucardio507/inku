@@ -300,6 +300,13 @@ pub(crate) struct GpuSlot {
     lists: Rc<RefCell<FreeLists>>,
 }
 
+impl GpuSlot {
+    /// The mip exponent of the slot's level (side = BUF >> exp).
+    pub(crate) fn exp(&self) -> u8 {
+        self.exp
+    }
+}
+
 impl Drop for GpuSlot {
     fn drop(&mut self) {
         if let Ok(mut lists) = self.lists.try_borrow_mut() {
@@ -320,7 +327,6 @@ struct Page {
 
 struct Target {
     /// Kept alive with the view; read back directly only by the tests.
-    #[cfg_attr(not(test), allow(dead_code))]
     texture: wgpu::Texture,
     view: wgpu::TextureView,
     fd: OwnedFd,
@@ -1613,6 +1619,64 @@ impl GpuCanvas {
         Some(out)
     }
 
+    /// `read_slot` for many slots with one submit and one wait (verification).
+    pub(crate) fn read_slots(&mut self, slots: &[&GpuSlot]) -> Option<Vec<Vec<u8>>> {
+        self.flush_uploads();
+        let device = &self.context.device;
+        let mut layout = Vec::with_capacity(slots.len());
+        let mut size = 0u64;
+        for slot in slots {
+            let side = (crate::doc::BUF as u32) >> slot.exp;
+            let row = (side * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+            layout.push((size, side, row));
+            size += (row as u64 * side as u64).next_multiple_of(256);
+        }
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("inku slots readback (verification)"),
+            size: size.max(256),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        for (slot, &(offset, side, row)) in slots.iter().zip(&layout) {
+            let page = self.pages[slot.exp as usize].get(slot.page as usize)?;
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &page.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x: 0, y: 0, z: slot.layer as u32 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buffer,
+                    layout: wgpu::TexelCopyBufferLayout { offset, bytes_per_row: Some(row), rows_per_image: None },
+                },
+                wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+            );
+        }
+        self.context.queue.submit(Some(encoder.finish()));
+        buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
+        let data = buffer.slice(..).get_mapped_range().ok()?;
+        let mut all = Vec::with_capacity(slots.len());
+        for &(offset, side, row) in &layout {
+            let mut out = Vec::with_capacity((side * side * 4) as usize);
+            for y in 0..side as u64 {
+                let start = (offset + y * row as u64) as usize;
+                out.extend_from_slice(&data[start..start + (side * 4) as usize]);
+            }
+            all.push(out);
+        }
+        Some(all)
+    }
+
+    /// The image the last composite drew (RGBA, width, height): verification only.
+    pub(crate) fn read_last_frame(&self) -> Option<(Vec<u8>, u32, u32)> {
+        let index = self.targets.iter().enumerate().max_by_key(|(_, t)| t.age)?.0;
+        let t = &self.targets[index];
+        Some((self.read_target(index), t.width, t.height))
+    }
+
     /// Bumped by every slot allocation, release and upload.
     pub(crate) fn generation(&self) -> u64 {
         self.lists.borrow().generation
@@ -1630,8 +1694,7 @@ impl GpuCanvas {
         pages + targets
     }
 
-    /// Read the last output image back (tests only).
-    #[cfg(test)]
+    /// Read an output image back (tests and verification only).
     fn read_target(&self, index: usize) -> Vec<u8> {
         let target = &self.targets[index];
         let device = &self.context.device;

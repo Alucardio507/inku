@@ -354,6 +354,7 @@ pub fn load_tool_settings() -> [Settings; 3] {
             brush.length = parse_float(read("brush.length"), brush.length).clamp(0.0, 1.0);
             brush.pickup = parse_float(read("brush.pickup"), brush.pickup).clamp(0.0, 1.0);
             brush.mix_space = read("brush.mix_space").and_then(MixSpace::from_key).unwrap_or(defaults.brush.mix_space);
+            brush.colour = parse_float(read("brush.colour"), brush.colour).clamp(0.0, 1.0);
             settings.brush = brush;
             result[tool.index()] = settings;
         }
@@ -402,6 +403,7 @@ pub fn save_tool_settings(settings: [Settings; 3]) {
             set("brush.length", b.length.to_string(), d.length.to_string());
             set("brush.pickup", b.pickup.to_string(), d.pickup.to_string());
             set("brush.mix_space", b.mix_space.key().into(), d.mix_space.key().into());
+            set("brush.colour", b.colour.to_string(), d.colour.to_string());
         }
         changed
     });

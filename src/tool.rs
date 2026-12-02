@@ -60,11 +60,12 @@ pub fn default_settings() -> [Settings; 3] {
     let blend = &mut settings[Tool::Blend.index()];
     blend.brush.roundness = 1.0;
     blend.brush.hardness = 0.4;
-    // Keep carried pigment alive a little longer, while giving the brush a stronger,
-    // independently adjustable colour pickup rate. Linear-light mixing avoids the dull,
-    // dark mid-tones of averaging sRGB channel values.
-    blend.brush.length = 0.68;
-    blend.brush.pickup = 0.72;
+    // A smear that keeps taking fresh paint from where it has just been and carries it a
+    // little way (about a brush-width): it pushes colours into each other instead of dragging
+    // one colour across everything. Linear-light mixing avoids the dull, dark mid-tones of
+    // averaging sRGB channel values.
+    blend.brush.length = 0.35;
+    blend.brush.pickup = 0.85;
     blend.brush.mix_space = MixSpace::Light;
     // A smudge at full strength drags colour in a hard-edged tube; most of the time a firm but
     // not total push looks better.
@@ -183,6 +184,10 @@ pub struct BrushOpts {
     pub pickup: f64,
     /// Blend tool: the colour space it mixes in.
     pub mix_space: MixSpace,
+    /// Blend tool: how much of the current colour the brush loads into the paint it carries over
+    /// one brush-width of travel (0 = only blends what is on the canvas; like Krita's "colour
+    /// rate" or Clip Studio's "amount of paint").
+    pub colour: f64,
 }
 
 impl Default for BrushOpts {
@@ -205,6 +210,7 @@ impl Default for BrushOpts {
             length: 0.5,
             pickup: 0.72,
             mix_space: MixSpace::Standard,
+            colour: 0.0,
         }
     }
 }
@@ -335,6 +341,8 @@ pub struct Style {
     pub pickup: f64,
     /// The Blend tool's mixing space.
     pub mix_space: MixSpace,
+    /// How much of `pixel` the Blend tool loads into its carried paint (see `BrushOpts::colour`).
+    pub colour: f64,
 }
 
 impl Tool {
@@ -363,6 +371,7 @@ impl Tool {
                 length: 0.5,
                 pickup: 0.72,
                 mix_space: MixSpace::Standard,
+                colour: 0.0,
             },
             Tool::Eraser => Style {
                 min_width: 6.0,
@@ -387,6 +396,7 @@ impl Tool {
                 length: 0.5,
                 pickup: 0.72,
                 mix_space: MixSpace::Standard,
+                colour: 0.0,
             },
             Tool::Blend => Style {
                 min_width: 4.0,
@@ -408,9 +418,10 @@ impl Tool {
                 flow: 1.0,
                 spacing: DEFAULT_SPACING,
                 smudge: SmudgeKind::Smear,
-                length: 0.68,
-                pickup: 0.72,
+                length: 0.35,
+                pickup: 0.85,
                 mix_space: MixSpace::Light,
+                colour: 0.0,
             },
         }
     }
@@ -456,6 +467,7 @@ impl Style {
             length: o.length.clamp(0.0, 1.0),
             pickup: o.pickup.clamp(0.0, 1.0),
             mix_space: o.mix_space,
+            colour: o.colour.clamp(0.0, 1.0),
             ..self
         };
         if let Some((lo, hi)) = o.size_range {

@@ -60,6 +60,12 @@ enum Action {
     /// Change a whole layer (invert it), then undo and redo it, over and over: what every tile
     /// of a big view refreshing at once costs (one step every 0.4 s).
     BigEdit,
+    /// A layer effect (gravity) previewed and re-previewed with changing settings, then kept,
+    /// while the view wheel-zooms out and in and pans: every tile refreshes while levels change.
+    EffectZoom,
+    /// An effect preview shown at "fit", changed while zoomed in close, then the view jumps
+    /// back out to "fit", over and over (pictures cached per level go out of date).
+    EffectLevels,
     /// Save and open a synthetic drawing of `canvas` px and `layers` layers through the real file
     /// code (temporary file), timing each step and its peak memory.
     FileIo,
@@ -89,6 +95,9 @@ const SCENARIOS: &[Scenario] = &[
     Scenario { name: "roll", canvas: 4096, layers: 6, seconds: 3.0, zoom_rel: 1.4, action: Action::Roll },
     Scenario { name: "shot-roll", canvas: 4096, layers: 2, seconds: 0.6, zoom_rel: 2.4, action: Action::Shot(33.0, false, false) },
     Scenario { name: "shot-roll-far", canvas: 4096, layers: 2, seconds: 0.6, zoom_rel: 0.6, action: Action::Shot(-71.0, true, false) },
+    Scenario { name: "effect-zoom", canvas: 4096, layers: 2, seconds: 6.0, zoom_rel: 6.0, action: Action::EffectZoom },
+    Scenario { name: "effect-levels", canvas: 4096, layers: 2, seconds: 6.0, zoom_rel: 1.0, action: Action::EffectLevels },
+    Scenario { name: "huge-effect-zoom", canvas: 16384, layers: 2, seconds: 8.0, zoom_rel: 1.0, action: Action::EffectZoom },
     Scenario { name: "file-io", canvas: 4096, layers: 6, seconds: 2.0, zoom_rel: 1.0, action: Action::FileIo },
     Scenario { name: "file-io-huge", canvas: 16384, layers: 3, seconds: 2.5, zoom_rel: 1.0, action: Action::FileIo },
     Scenario { name: "shot-strokes-far", canvas: 4096, layers: 2, seconds: 1.6, zoom_rel: 0.45, action: Action::StrokeShot(140.0) },
@@ -183,6 +192,8 @@ struct Run {
     frame_no: u64,
     /// Per finished scenario (see `RunResult`).
     results: Vec<RunResult>,
+    /// A running effect preview (layer id, the layer's pixels when it began).
+    effect: Option<(u64, (usize, usize, Vec<u32>))>,
 }
 
 fn percentile(sorted: &[f32], q: f32) -> f32 {
@@ -365,6 +376,98 @@ impl Run {
                     canvas.queue_draw();
                 }
             }
+            Action::EffectLevels => {
+                let k = self.frame_no;
+                self.frame_no += 1;
+                if k == 0 {
+                    for id in canvas.layers().iter().map(|l| l.id) {
+                        match canvas.effect_begin(id) {
+                            Some(snap) if snap.2.iter().any(|&p| p != 0) && snap.2.iter().any(|&p| p == 0) => {
+                                self.effect = Some((id, snap));
+                                break;
+                            }
+                            Some(_) => {
+                                canvas.effect_finish(id, false);
+                            }
+                            None => {}
+                        }
+                    }
+                }
+                // Every 60 frames: at "fit" for 20 frames, then close up (a new preview there),
+                // then back at "fit".
+                let phase = k % 60;
+                if phase == 0 {
+                    canvas.bench_view(1.0, 0.5, 0.5);
+                } else if phase == 20 {
+                    canvas.bench_view(4.0 + (k / 60 % 3) as f64, 0.3 + 0.2 * (k / 60 % 3) as f64, 0.5);
+                } else if phase == 30 {
+                    if let Some((id, (w, h, px))) = self.effect.as_ref() {
+                        let kind = crate::effects::EffectKind::Gravity;
+                        let mut p = crate::effects::Params::defaults(kind.params());
+                        let n = (k / 60) as f64;
+                        p.set("direction", crate::effects::Value::Num((n * 67.0) % 360.0));
+                        p.set("amount", crate::effects::Value::Num(30.0 + (n * 23.0) % 70.0));
+                        let out = kind.run(&p, *w, *h, px.clone());
+                        canvas.effect_show(*id, &out);
+                    }
+                } else {
+                    canvas.queue_draw();
+                }
+            }
+            Action::EffectZoom => {
+                let k = self.frame_no;
+                self.frame_no += 1;
+                if k == 0 {
+                    // (On the first layer that has something drawn on it.)
+                    for id in canvas.layers().iter().map(|l| l.id) {
+                        match canvas.effect_begin(id) {
+                            Some(snap) if snap.2.iter().any(|&p| p != 0) && snap.2.iter().any(|&p| p == 0) => {
+                                self.effect = Some((id, snap));
+                                break;
+                            }
+                            Some(_) => {
+                                canvas.effect_finish(id, false);
+                            }
+                            None => {}
+                        }
+                    }
+                }
+                // A new preview every 20 frames for the first 2/3 of the run (like a slider being
+                // dragged), then the result is kept.
+                let total = (sc.seconds * self.refresh_hz) as u64;
+                if let Some((id, (w, h, px))) = self.effect.as_ref() {
+                    if k % 20 == 0 && k < total * 2 / 3 {
+                        let kind = crate::effects::EffectKind::Gravity;
+                        let mut p = crate::effects::Params::defaults(kind.params());
+                        let n = (k / 20) as f64;
+                        p.set("direction", crate::effects::Value::Num((n * 67.0) % 360.0));
+                        p.set("amount", crate::effects::Value::Num(30.0 + (n * 23.0) % 70.0));
+                        // (Every third preview treats white as empty: the whole layer turns opaque.)
+                        if (k / 20) % 3 == 2 {
+                            p.set("empty", crate::effects::Value::Index(1));
+                        }
+                        let out = kind.run(&p, *w, *h, px.clone());
+                        canvas.effect_show(*id, &out);
+                    } else if k == total * 2 / 3 {
+                        canvas.effect_finish(*id, true);
+                        self.effect = None;
+                    }
+                }
+                // Wheel bursts out and back in at moving points, with pans in between.
+                let (vw, vh) = (canvas.width() as f64, canvas.height() as f64);
+                let phase = k % 150;
+                let at = ((k / 150) as f64 * 1.7).sin() * 0.35 + 0.5;
+                if phase < 60 && phase % 3 == 0 {
+                    canvas.bench_wheel(1.0, vw * at, vh * (1.0 - at));
+                } else if (60..90).contains(&phase) {
+                    let a = k as f64 * 0.21 + (k / 150) as f64;
+                    canvas.bench_pan_by(a.cos() * 37.0, a.sin() * 23.0);
+                } else if (90..150).contains(&phase) && phase % 3 == 0 {
+                    canvas.bench_wheel(-1.0, vw * (1.0 - at), vh * at);
+                } else {
+                    canvas.queue_draw();
+                }
+            }
             Action::Roll => {
                 canvas.bench_orient(t * 23.0, false, false);
                 canvas.bench_view(sc.zoom_rel, 0.5 + 0.1 * (t * 0.9).cos(), 0.5 + 0.1 * (t * 0.9).sin());
@@ -464,6 +567,9 @@ impl Run {
         if matches!(sc.action, Action::Transform) {
             canvas.cancel_transform();
         }
+        if let Some((id, _)) = self.effect.take() {
+            canvas.effect_finish(id, false);
+        }
         // Presentation feedback: intervals between consecutive presented frames.
         let mut last_presented: Option<i64> = None;
         for &counter in &self.samples.counters {
@@ -538,12 +644,14 @@ impl Run {
         self.report.push_str(&describe("stroke release", &s.release_ms));
         let _ = writeln!(
             self.report,
-            "  holes: {} frames had visible tiles with nothing to show ({} tiles); {} frames fell back to the CPU picture\n  GPU strokes verified: {} resident tiles, {} pixels differ from the document\n  gpu: {} submits, wait {:.1} ms, readback {:.1} MB, tile uploads {} ({:.1} MB); mips {} tiles in {:.1} ms; textures {} ({:.1} MB); canvas composites {} (wait avg {:.2} ms)",
+            "  holes: {} frames had visible tiles with nothing to show ({} tiles); {} frames fell back to the CPU picture\n  GPU strokes verified: {} resident tiles, {} pixels differ from the document; frames verified: {} tiles, {} wrong\n  gpu: {} submits, wait {:.1} ms, readback {:.1} MB, tile uploads {} ({:.1} MB); mips {} tiles in {:.1} ms; textures {} ({:.1} MB); canvas composites {} (wait avg {:.2} ms)",
             holes.0,
             holes.1,
             holes.2,
             after.verified_tiles - before.verified_tiles,
             after.verify_mismatches - before.verify_mismatches,
+            after.frame_tiles_verified - before.frame_tiles_verified,
+            after.frame_tiles_wrong - before.frame_tiles_wrong,
             after.gpu_submits - before.gpu_submits,
             (after.gpu_wait_us - before.gpu_wait_us) as f64 / 1000.0,
             mb(after.gpu_readback_bytes - before.gpu_readback_bytes),
@@ -582,8 +690,15 @@ impl std::fmt::Debug for ActionName {
             Action::StrokeShot(size) => write!(f, "fixed strokes, {size:.0} px, then a screenshot"),
             Action::FileIo => write!(f, "frames right after the open"),
             Action::BigEdit => write!(f, "invert a whole layer, undo, redo"),
+            Action::EffectZoom => write!(f, "gravity previews while wheel-zooming and panning"),
+            Action::EffectLevels => write!(f, "gravity previews changed at another zoom level"),
         }
     }
+}
+
+/// `INKU_BENCH_STRETCH`: scenarios run this many times longer (for slow verification runs).
+fn stretch() -> f64 {
+    std::env::var("INKU_BENCH_STRETCH").ok().and_then(|v| v.parse::<f64>().ok()).filter(|v| *v > 0.0).unwrap_or(1.0)
 }
 
 /// Peak resident memory since the last `reset_peak` (Linux `VmHWM`), in bytes.
@@ -747,11 +862,15 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
         window: window.clone(),
         frame_no: 0,
         results: Vec::new(),
+        effect: None,
     }));
     let (app, window, canvas) = (app.clone(), window.clone(), canvas.clone());
     canvas.bench_take_input();
     if std::env::var("INKU_BENCH_VERIFY").is_ok_and(|v| v != "0") {
         crate::canvas::VERIFY_GPU_STROKES.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    if std::env::var("INKU_BENCH_VERIFY_FRAMES").is_ok_and(|v| v != "0") {
+        crate::canvas::VERIFY_FRAMES.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     // Give the window a moment to reach its final size before measuring anything.
     glib::timeout_add_local_once(std::time::Duration::from_millis(600), move || {
@@ -830,7 +949,7 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
             let Some(sc) = r.scenario() else { return glib::ControlFlow::Break };
             let started = *r.started.get_or_insert(now);
             let t = (now - started) as f64 / 1e6;
-            if t >= sc.seconds + WARMUP_S {
+            if t >= sc.seconds * stretch() + WARMUP_S {
                 r.finish_scenario(canvas, clock);
                 r.index += 1;
                 r.started = None;
