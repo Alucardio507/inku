@@ -1223,6 +1223,8 @@ fn build_ui(gtk_app: &gtk::Application) {
 
 fn main() -> glib::ExitCode {
     log::install_panic_hook();
+    log::install_glib_capture(); // GTK / GDK / GSK / GLib warnings and criticals
+    log::install_rust_log_capture(); // wgpu / naga / Vulkan driver warnings and errors
     let app = gtk::Application::builder().application_id("dev.barebones.inku").build();
     app.connect_activate(build_ui);
     app.run()

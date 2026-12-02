@@ -341,6 +341,10 @@ fn build_tiles_inner(jobs: &[Job]) -> (Vec<Vec<u32>>, bool) {
                 return (outputs, true);
             }
         }
+        // The GPU declined or failed this batch (readback error, device busy / lost): CPU kernel.
+        if crate::log::enabled() {
+            crate::log::note(format!("GPU mip batch fell back to the CPU kernel (1/{factor} scale, {} tiles)", jobs.len()));
+        }
     }
     let outputs = par_map(jobs, |job| {
         prepare_tile_pixels(&job.pixels, job.tx, job.ty, job.tw, job.th, job.cw, job.ch, factor, smooth)
@@ -433,6 +437,19 @@ pub(crate) struct TileTextureCache {
 }
 
 impl TileTextureCache {
+    /// Cached GPU textures and prepared (mip / upload) tiles, for the diagnostic log.
+    pub(crate) fn memory_split(&self) -> String {
+        let textures: usize = self.textures.keys().map(key_bytes).sum();
+        let prepared: usize = self.prepared.keys().map(key_bytes).sum();
+        format!(
+            "texture cache {} tiles ({}), prepared {} tiles ({})",
+            self.textures.len(),
+            crate::perf::format_bytes(textures as u64),
+            self.prepared.len(),
+            crate::perf::format_bytes(prepared as u64),
+        )
+    }
+
     pub(crate) fn clear(&mut self) {
         self.textures.clear();
         self.prepared.clear();
@@ -776,6 +793,16 @@ impl TileTextureCache {
                     if in_view {
                         visible_count += 1;
                         if visible_count > max_visible_tiles {
+                            // The cause of "canvas draw on CPU" hitches on huge canvases: logged once.
+                            if crate::log::enabled() {
+                                let needed = stack.layer_count()
+                                    * (tx1 - tx0 + 1).max(0) as usize
+                                    * (ty1 - ty0 + 1).max(0) as usize;
+                                crate::log::note(format!(
+                                    "tile view over its node limit (needs {needed}, limit {max_visible_tiles} tiles at 1/{mip_factor} scale, {} layers): canvas drawing falls back to the slower path",
+                                    stack.layer_count()
+                                ));
+                            }
                             self.textures.clear();
                             self.prepared.clear();
                             self.standins.clear();

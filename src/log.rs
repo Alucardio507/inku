@@ -22,7 +22,7 @@
 use std::collections::HashMap;
 use std::fmt::{Display, Write as _};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 use std::sync::{Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
@@ -38,6 +38,12 @@ const GB: u64 = 1024 * 1024 * 1024;
 
 static ON: AtomicBool = AtomicBool::new(false);
 static LOG: Mutex<Option<Log>> = Mutex::new(None);
+/// Long background operations running right now (bit flags). Printed with every slow-frame /
+/// slow-draw "worst at" line, so a hitch can be told apart from a save or an open running
+/// alongside it. One relaxed atomic: free whether or not logging is on.
+static BUSY: AtomicU8 = AtomicU8::new(0);
+pub const BUSY_SAVE: u8 = 1;
+pub const BUSY_OPEN: u8 = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Level {
@@ -88,6 +94,10 @@ struct Log {
     last_write: Option<Instant>,
     ticks: u32,
     peak_rss: u64,
+    /// Canvas + memory breakdown captured when process memory last set a new high (by 0.5 GB or
+    /// more). The exit-time breakdown is of a calmer moment; this one shows what the peak was made of.
+    peak_context: String,
+    peak_context_rss: u64,
     rss_marks: u32,
     low_mem_reported: bool,
     ended: Option<String>,
@@ -97,6 +107,15 @@ struct Log {
 
 pub fn enabled() -> bool {
     ON.load(Relaxed)
+}
+
+/// Mark a long operation as running (`on`) or finished. See `BUSY`.
+pub fn busy(flag: u8, on: bool) {
+    if on {
+        BUSY.fetch_or(flag, Relaxed);
+    } else {
+        BUSY.fetch_and(!flag, Relaxed);
+    }
 }
 
 /// Where the log goes (for the settings tooltip).
@@ -135,6 +154,17 @@ pub fn set_enabled(on: bool) {
 /// Also echoed to stderr (these were `eprintln!`s before the log existed).
 pub fn info(msg: impl Display) {
     echo_and_record(Level::Info, msg.to_string());
+}
+
+/// Like `info` but only recorded in the log file: no stderr echo, nothing at all while logging
+/// is off. For messages that can repeat from hot paths (merged into one `xN` line). Callers
+/// should still wrap the `format!` in `if log::enabled()` to skip building the text.
+pub fn note(msg: impl Display) {
+    if !enabled() {
+        return;
+    }
+    let text = msg.to_string();
+    with(|l| l.record(Level::Info, text, MAX_CHARS));
 }
 
 pub fn warn(msg: impl Display) {
@@ -198,6 +228,70 @@ pub fn shutdown() {
         l.write();
     });
     ON.store(false, Relaxed);
+}
+
+/// Milliseconds since `started`, recorded as a slow-operation metric only if it passed the
+/// threshold (so quick saves / opens cost nothing and add nothing to the file).
+pub fn timed(label: &str, started: Instant, threshold_ms: f64) {
+    if !enabled() {
+        return;
+    }
+    let ms = started.elapsed().as_secs_f64() * 1000.0;
+    if ms >= threshold_ms {
+        with(|l| l.metric(label, ms, "ms"));
+    }
+}
+
+/// Send GTK / GDK / GSK / GLib warnings and criticals (the `Gsk-WARNING: Clipping is broken`
+/// kind, which otherwise only appear on the terminal) into the log. Still echoed to stderr.
+/// Installed once at startup; costs one atomic load per message while logging is off.
+pub fn install_glib_capture() {
+    use gtk4::glib::LogLevel;
+    let _ = gtk4::glib::log_set_default_handler(|domain, level, message| {
+        let (label, kind) = match level {
+            LogLevel::Error => ("ERROR", Some(Level::Error)),
+            LogLevel::Critical => ("CRITICAL", Some(Level::Error)),
+            LogLevel::Warning => ("WARNING", Some(Level::Warn)),
+            LogLevel::Message => ("Message", None),
+            LogLevel::Info => ("Info", None),
+            _ => ("Debug", None),
+        };
+        let domain = domain.unwrap_or("GLib");
+        if kind.is_some() || std::env::var_os("G_MESSAGES_DEBUG").is_some() {
+            eprintln!("{domain}-{label}: {message}");
+        }
+        if let (Some(kind), true) = (kind, enabled()) {
+            with(|l| l.record(kind, format!("{domain}: {message}"), MAX_CHARS));
+        }
+    });
+}
+
+/// Forward warnings and errors that wgpu, naga and the graphics driver layers report through
+/// the Rust `log` facade (nothing listened to them before).
+pub fn install_rust_log_capture() {
+    struct Forward;
+    impl rlog::Log for Forward {
+        fn enabled(&self, metadata: &rlog::Metadata) -> bool {
+            enabled() && metadata.level() <= rlog::Level::Warn
+        }
+        fn log(&self, record: &rlog::Record) {
+            if !enabled() {
+                return;
+            }
+            let kind = match record.level() {
+                rlog::Level::Error => Level::Error,
+                rlog::Level::Warn => Level::Warn,
+                _ => return,
+            };
+            let text = format!("{}: {}", record.target(), record.args());
+            with(|l| l.record(kind, text, MAX_CHARS));
+        }
+        fn flush(&self) {}
+    }
+    static FORWARD: Forward = Forward;
+    if rlog::set_logger(&FORWARD).is_ok() {
+        rlog::set_max_level(rlog::LevelFilter::Warn);
+    }
 }
 
 /// Record panics (message, source location, short call trace) and write them immediately.
@@ -271,6 +365,8 @@ fn clean(text: &str, limit: usize) -> String {
         let home_path = home.as_deref().is_some_and(|h| bare.starts_with(h));
         if path_like || home_path {
             out.push_str("<path>");
+        } else if bare.starts_with("0x") && bare.len() > 4 {
+            out.push_str("0x…"); // addresses differ every run and would defeat the de-duplication
         } else {
             out.push_str(word);
         }
@@ -309,6 +405,8 @@ impl Log {
             last_write: None,
             ticks: 0,
             peak_rss: 0,
+            peak_context: String::new(),
+            peak_context_rss: 0,
             rss_marks: 0,
             low_mem_reported: false,
             ended: None,
@@ -369,7 +467,29 @@ impl Log {
             parts.push(format!("system free {}", crate::perf::format_bytes(kb * 1024)));
         }
         parts.push(if crate::perf::gpu_info().is_empty() { "gpu: off".to_string() } else { "gpu: on".to_string() });
+        let busy = BUSY.load(Relaxed);
+        if busy != 0 {
+            let mut what = Vec::new();
+            if busy & BUSY_SAVE != 0 {
+                what.push("saving");
+            }
+            if busy & BUSY_OPEN != 0 {
+                what.push("opening");
+            }
+            parts.push(format!("during: {}", what.join("+")));
+        }
         parts.join(", ")
+    }
+
+    /// `context` plus where the memory is (document tiles, undo, texture caches), for the memory
+    /// milestones: this is what tells an AI which part to shrink.
+    fn context_with_memory(&self) -> String {
+        let mut text = self.context();
+        if let Some((_, split)) = self.facts.iter().find(|(k, _)| *k == "memory_split") {
+            text.push_str("; ");
+            text.push_str(split);
+        }
+        text
     }
 
     /// Add a message, or count it again when the same one is already there.
@@ -410,7 +530,7 @@ impl Log {
         let now = self.ms();
         if let Some(&i) = self.index.get(&key) {
             let worse = self.entries[i].stat.as_ref().is_some_and(|s| value > s.max);
-            let context = if worse { Some(self.context()) } else { None };
+            let context = if worse { Some(self.context_with_memory()) } else { None };
             let e = &mut self.entries[i];
             e.count = e.count.saturating_add(1);
             e.last_ms = now;
@@ -431,7 +551,7 @@ impl Log {
             self.dropped += 1;
             return;
         }
-        let at_max = self.context();
+        let at_max = self.context_with_memory();
         self.index.insert(key, self.entries.len());
         self.entries.push(Entry {
             level: Level::Perf,
@@ -447,12 +567,17 @@ impl Log {
     fn sample_memory(&mut self) {
         if let Some(rss) = crate::perf::rss_bytes() {
             self.peak_rss = self.peak_rss.max(rss);
+            if rss >= self.peak_context_rss + GB / 2 {
+                self.peak_context_rss = rss;
+                self.peak_context = self.context_with_memory();
+                self.dirty = true;
+            }
             // Report each doubling once: 1, 2, 4, 8, 16 GB.
             for bit in 0..5u32 {
                 let mark = 1u32 << bit;
                 if rss >= GB * mark as u64 && self.rss_marks & mark == 0 {
                     self.rss_marks |= mark;
-                    let context = self.context();
+                    let context = self.context_with_memory();
                     self.add(Level::Info, format!("process memory passed {mark} GB ({context})"));
                 }
             }
@@ -461,7 +586,7 @@ impl Log {
             let (avail, total) = (avail * 1024, total * 1024);
             if !self.low_mem_reported && avail < (total / 12).max(512 * 1024 * 1024) {
                 self.low_mem_reported = true;
-                let context = self.context();
+                let context = self.context_with_memory();
                 self.record(
                     Level::Warn,
                     format!("system memory low: {} free of {} ({context})", crate::perf::format_bytes(avail), crate::perf::format_bytes(total)),
@@ -481,6 +606,9 @@ impl Log {
         let gpu = crate::perf::gpu_info();
         let _ = writeln!(out, "gpu: {}", if gpu.is_empty() { "none (CPU engines) or still starting" } else { gpu.as_str() });
         let _ = writeln!(out, "peak process memory: {}", crate::perf::format_bytes(self.peak_rss));
+        if !self.peak_context.is_empty() {
+            let _ = writeln!(out, "peak memory state (last new high): {}", self.peak_context);
+        }
         let _ = writeln!(
             out,
             "end: {}",

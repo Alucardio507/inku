@@ -22,6 +22,7 @@ use crate::doc::{data_from_pixels, DocData, LayerData, Snapshot, SnapshotSource,
 use crate::pixel_buffer::{AlphaMode, ColorSpace, PixelBuffer, PixelLayout};
 use jpegxl_rs::{encode::EncoderSpeed, ThreadsRunner};
 use std::{
+    borrow::Cow,
     fs,
     fs::OpenOptions,
     io::{Read, Write},
@@ -207,10 +208,22 @@ fn same_picture(rgb: &[u8], d: &Decoded) -> bool {
     if d.channels == 3 {
         return rgb == d.pixels.data(); // one memcmp
     }
-    (0..n).all(|i| {
+    all_pixels(n, |i| {
         let (c, a) = px_at(d, i);
         a == 255 && c == [rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2]]
     })
+}
+
+/// Pixels per parallel work item in the save / verify loops below.
+const PAR_PIXELS: usize = 1 << 16;
+
+/// `check(i)` for every `i < n`, spread over all cores (a serial loop over a 268-megapixel
+/// canvas costs seconds). True if every one holds.
+fn all_pixels(n: usize, check: impl Fn(usize) -> bool + Sync) -> bool {
+    let ranges: Vec<(usize, usize)> = (0..n.div_ceil(PAR_PIXELS))
+        .map(|c| (c * PAR_PIXELS, ((c + 1) * PAR_PIXELS).min(n)))
+        .collect();
+    crate::compute::par_map(&ranges, |&(a, b)| (a..b).all(|i| check(i))).into_iter().all(|ok| ok)
 }
 
 /// Do the decoded colours and alpha (`None` = opaque) make exactly `src` (straight RGBA8)?
@@ -223,7 +236,7 @@ fn same_layer(src: &[u8], colours: &Decoded, alpha: Option<&Decoded>) -> bool {
     if alpha.is_some_and(|a| a.pixels.data().len() != n * a.channels) {
         return false;
     }
-    (0..n).all(|i| {
+    all_pixels(n, |i| {
         let s = &src[i * 4..i * 4 + 4];
         let (c, _) = px_at(colours, i);
         let a = alpha.map_or(255, |d| px_at(d, i).0[0]);
@@ -233,42 +246,57 @@ fn same_layer(src: &[u8], colours: &Decoded, alpha: Option<&Decoded>) -> bool {
 
 /// The drawing over white paper, as RGB8 (what other JPEG XL viewers will show).
 fn over_white(rgba: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(rgba.len() / 4 * 3);
-    for p in rgba.chunks_exact(4) {
-        match p[3] {
-            255 => out.extend_from_slice(&p[..3]),
-            0 => out.extend_from_slice(&[255, 255, 255]),
-            a => {
-                let a = a as u32;
-                for &c in &p[..3] {
-                    out.push(((c as u32 * a + 255 * (255 - a) + 127) / 255) as u8);
+    let mut out = vec![0u8; rgba.len() / 4 * 3];
+    crate::compute::par_chunks(&mut out, PAR_PIXELS * 3, |chunk, dst| {
+        let first = chunk * PAR_PIXELS;
+        for (k, o) in dst.chunks_exact_mut(3).enumerate() {
+            let p = &rgba[(first + k) * 4..(first + k) * 4 + 4];
+            match p[3] {
+                255 => o.copy_from_slice(&p[..3]),
+                0 => o.copy_from_slice(&[255, 255, 255]),
+                a => {
+                    let a = a as u32;
+                    for (slot, &c) in o.iter_mut().zip(&p[..3]) {
+                        *slot = ((c as u32 * a + 255 * (255 - a) + 127) / 255) as u8;
+                    }
                 }
             }
         }
-    }
+    });
     out
 }
 
 /// A layer's pixels as plain RGB images: its colours (straight, zero where nothing shows) and,
 /// unless it is fully opaque, its alpha as grey RGB.
 fn split_layer(rgba: &[u8]) -> (Vec<u8>, Option<Vec<u8>>) {
-    let mut rgb = Vec::with_capacity(rgba.len() / 4 * 3);
-    let mut opaque = true;
-    for p in rgba.chunks_exact(4) {
-        if p[3] == 0 {
-            rgb.extend_from_slice(&[0, 0, 0]);
-        } else {
-            rgb.extend_from_slice(&p[..3]);
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut rgb = vec![0u8; rgba.len() / 4 * 3];
+    let all_opaque = AtomicBool::new(true);
+    crate::compute::par_chunks(&mut rgb, PAR_PIXELS * 3, |chunk, dst| {
+        let first = chunk * PAR_PIXELS;
+        let mut opaque = true;
+        for (k, o) in dst.chunks_exact_mut(3).enumerate() {
+            let p = &rgba[(first + k) * 4..(first + k) * 4 + 4];
+            if p[3] != 0 {
+                o.copy_from_slice(&p[..3]); // (already zero where nothing shows)
+            }
+            opaque &= p[3] == 255;
         }
-        opaque &= p[3] == 255;
-    }
-    if opaque {
+        if !opaque {
+            all_opaque.store(false, Ordering::Relaxed);
+        }
+    });
+    if all_opaque.load(Ordering::Relaxed) {
         return (rgb, None);
     }
-    let mut alpha = Vec::with_capacity(rgba.len() / 4 * 3);
-    for p in rgba.chunks_exact(4) {
-        alpha.extend_from_slice(&[p[3], p[3], p[3]]);
-    }
+    let mut alpha = vec![0u8; rgba.len() / 4 * 3];
+    crate::compute::par_chunks(&mut alpha, PAR_PIXELS * 3, |chunk, dst| {
+        let first = chunk * PAR_PIXELS;
+        for (k, o) in dst.chunks_exact_mut(3).enumerate() {
+            let a = rgba[(first + k) * 4 + 3];
+            o.copy_from_slice(&[a, a, a]);
+        }
+    });
     (rgb, Some(alpha))
 }
 
@@ -401,16 +429,18 @@ impl<'a> Reader<'a> {
 /// Layout (little endian): "INKL", version, width, height, layer count, selected layer, then per
 /// layer: flags (1 = visible, 2 = locked), opacity (f32), name length (u16) and name (UTF-8),
 /// then the colour image and the alpha image, each a length (u64) and a JPEG XL file.
-fn write_layers(snap: &Snapshot, blobs: &[Blobs]) -> Vec<u8> {
+fn write_layers<S: SaveInput>(snap: &S, blobs: &[Blobs]) -> Vec<u8> {
+    let (w, h) = snap.size();
     let mut out = Vec::new();
     out.extend_from_slice(LAYERS_MAGIC);
-    for v in [LAYERS_VERSION, snap.w, snap.h, snap.layers.len() as u32, snap.active as u32] {
+    for v in [LAYERS_VERSION, w, h, snap.layer_count() as u32, snap.active() as u32] {
         out.extend_from_slice(&v.to_le_bytes());
     }
-    for (l, b) in snap.layers.iter().zip(blobs) {
-        out.push(l.visible as u8 | (l.locked as u8) << 1);
-        out.extend_from_slice(&l.opacity.to_le_bytes());
-        let name: String = l.name.chars().take(48).collect(); // (48 characters is the most the app allows)
+    for (i, b) in blobs.iter().enumerate() {
+        let (name, visible, locked, opacity) = snap.layer_props(i);
+        out.push(visible as u8 | (locked as u8) << 1);
+        out.extend_from_slice(&opacity.to_le_bytes());
+        let name: String = name.chars().take(48).collect(); // (48 characters is the most the app allows)
         out.extend_from_slice(&(name.len() as u16).to_le_bytes());
         out.extend_from_slice(name.as_bytes());
         for blob in [&b.colours, &b.alpha] {
@@ -485,6 +515,39 @@ fn create_temp_file(target: &Path) -> Result<(PathBuf, fs::File), String> {
         }
     }
     Err("could not reserve a unique temporary file in that folder".into())
+}
+
+/// What a save reads its pixels from. Buffers are produced ONE AT A TIME and dropped again, so a
+/// 16384x16384 drawing with five layers never holds five 1 GiB layer copies plus a composite
+/// (that is what pushed the process past 23 GB and made the save refuse). `Snapshot` (already
+/// materialised, used by tests) borrows; `SnapshotSource` builds each buffer when asked.
+pub(crate) trait SaveInput {
+    fn size(&self) -> (u32, u32);
+    fn active(&self) -> usize;
+    fn layer_count(&self) -> usize;
+    /// name, visible, locked, opacity
+    fn layer_props(&self, i: usize) -> (String, bool, bool, f32);
+    /// Cheap sanity / memory-budget check before any big buffer exists.
+    fn check(&self) -> Result<(), String>;
+    /// Straight-alpha RGBA8 composite, w*h*4 bytes.
+    fn composite(&self) -> Result<Cow<'_, [u8]>, String>;
+    /// Straight-alpha RGBA8 pixels of layer `i`, or `None` for an empty layer.
+    fn layer_rgba(&self, i: usize) -> Result<Option<Cow<'_, [u8]>>, String>;
+}
+
+impl SaveInput for Snapshot {
+    fn size(&self) -> (u32, u32) { (self.w, self.h) }
+    fn active(&self) -> usize { self.active }
+    fn layer_count(&self) -> usize { self.layers.len() }
+    fn layer_props(&self, i: usize) -> (String, bool, bool, f32) {
+        let l = &self.layers[i];
+        (l.name.clone(), l.visible, l.locked, l.opacity)
+    }
+    fn check(&self) -> Result<(), String> { validate_snapshot(self) }
+    fn composite(&self) -> Result<Cow<'_, [u8]>, String> { Ok(Cow::Borrowed(self.composite.data())) }
+    fn layer_rgba(&self, i: usize) -> Result<Option<Cow<'_, [u8]>>, String> {
+        Ok(self.layers[i].rgba.as_ref().map(|px| Cow::Borrowed(px.data())))
+    }
 }
 
 fn validate_snapshot(snap: &Snapshot) -> Result<(), String> {
@@ -596,86 +659,164 @@ pub fn save_jxl(path: &Path, snap: &Snapshot) -> Result<(), String> {
 /// The ticket should be created before dispatching the worker so generation order follows the
 /// user's requests, not nondeterministic worker start order.
 pub(crate) fn save_jxl_shared_with_ticket(ticket: SaveTicket, source: SnapshotSource) -> Result<(), String> {
+    crate::log::busy(crate::log::BUSY_SAVE, true);
     let result = if save_is_current(&ticket) {
-        source.prepare().and_then(|snapshot| save_jxl_generation(&ticket, &snapshot))
+        let encoding = std::time::Instant::now();
+        let result = save_jxl_generation(&ticket, &source);
+        crate::log::timed("save: encode + write > 2 s", encoding, 2000.0);
+        result
     } else {
         Err("this save was superseded before preparation began".into())
     };
+    crate::log::busy(crate::log::BUSY_SAVE, false);
     if result.is_err() {
         abandon_save(&ticket);
     }
     result
 }
 
-fn save_jxl_generation(ticket: &SaveTicket, snap: &Snapshot) -> Result<(), String> {
+fn superseded() -> String {
+    "a newer save for this file superseded this one; the older result was discarded".to_string()
+}
+
+/// Peak memory of one save is about 10 bytes per pixel, whatever the layer count: the picture
+/// phase holds a 4-byte composite + 3-byte flat copy + 3-byte decoded copy; the layer phase holds
+/// one layer at a time (4 straight RGBA + 3 colours + 3 alpha, or 4 + 3 + 3 decoded).
+pub(crate) fn save_peak_bytes_estimate(w: u32, h: u32) -> usize {
+    (w as usize).saturating_mul(h as usize).saturating_mul(10)
+}
+
+fn save_jxl_generation<S: SaveInput>(ticket: &SaveTicket, input: &S) -> Result<(), String> {
     if !save_is_current(ticket) {
-        return Err("a newer save for this file superseded this one; the older result was discarded".into());
+        return Err(superseded());
     }
-    validate_snapshot(snap)?;
-    let (w, h) = (snap.w, snap.h);
-    let flat = over_white(snap.composite.data());
+    input.check()?;
+    let (w, h) = input.size();
+    let rgba_len = expected_len(w, h, 4).ok_or_else(|| "the image dimensions overflow the supported buffer size".to_string())?;
+    let layer_total = input.layer_count();
+    // Stage timings (only logged past 1 s): which part of a slow save to speed up.
+    let stage = std::time::Instant::now();
+    let flat = {
+        let composite = input.composite()?;
+        if composite.len() != rgba_len {
+            return Err("the composite pixel buffer has the wrong size or layout".into());
+        }
+        over_white(&composite)
+        // the 4-byte composite is dropped here; only the 3-byte flat picture stays
+    };
+    crate::log::timed("save stage: composite + flatten > 1 s", stage, 1000.0);
+    let stage = std::time::Instant::now();
     let picture = encode_jxl(&flat, w, h)?;
+    crate::log::timed("save stage: picture encode > 1 s", stage, 1000.0);
     if !save_is_current(ticket) {
-        return Err("a newer save for this file superseded this one; the older result was discarded".into());
+        return Err(superseded());
     }
-    let mut blobs = Vec::with_capacity(snap.layers.len());
-    for l in &snap.layers {
-        blobs.push(match &l.rgba {
-            None => Blobs { colours: Vec::new(), alpha: Vec::new() }, // an empty layer costs nothing
-            Some(px) => {
-                let (colours, alpha) = split_layer(px.data());
-                Blobs {
-                    colours: encode_jxl(&colours, w, h)?,
-                    alpha: match alpha {
-                        Some(a) => encode_jxl(&a, w, h)?,
-                        None => Vec::new(),
-                    },
-                }
-            }
-        });
-        if !save_is_current(ticket) {
-            return Err("a newer save for this file superseded this one; the older result was discarded".into());
+
+    let bad = |what: &str| format!("verification failed: {what} does not match the drawing, nothing was written");
+    // Check the picture now, inside a container of the same shape (picture + a layers box), so
+    // the flattened copy can be freed before the layers are built. The finished file is decoded
+    // again at the end for its size.
+    let stage = std::time::Instant::now();
+    {
+        let probe = assemble(picture.clone(), &[])?;
+        let back = decode_jxl(&probe)?;
+        if (back.w, back.h) != (w, h) || !same_picture(&flat, &back) {
+            return Err(bad("the encoded picture"));
         }
     }
-    let bytes = assemble(picture, &write_layers(snap, &blobs))?;
-    drop(blobs);
+    drop(flat);
+    crate::log::timed("save stage: picture verify decode > 1 s", stage, 1000.0);
+    // Encode each layer, check it against its own pixels while they are still in memory, then
+    // free everything of that layer before the next one is built.
+    let mut blobs = Vec::with_capacity(layer_total);
+    let mut encode_ms = 0.0f64;
+    let mut verify_ms = 0.0f64;
+    for i in 0..layer_total {
+        let Some(px) = input.layer_rgba(i)? else {
+            blobs.push(Blobs { colours: Vec::new(), alpha: Vec::new() }); // an empty layer costs nothing
+            continue;
+        };
+        if px.len() != rgba_len {
+            return Err(format!("layer {} has a pixel buffer with the wrong size or layout", i + 1));
+        }
+        let t = std::time::Instant::now();
+        let (colours, alpha) = split_layer(&px);
+        let blob = Blobs {
+            colours: encode_jxl(&colours, w, h)?,
+            alpha: match &alpha {
+                Some(a) => encode_jxl(a, w, h)?,
+                None => Vec::new(),
+            },
+        };
+        drop(colours);
+        drop(alpha);
+        encode_ms += t.elapsed().as_secs_f64() * 1000.0;
+        let t = std::time::Instant::now();
+        {
+            let c = decode_jxl(&blob.colours)?;
+            let a = if blob.alpha.is_empty() { None } else { Some(decode_jxl(&blob.alpha)?) };
+            let same = (c.w, c.h) == (w, h)
+                && a.as_ref().map_or(true, |a| (a.w, a.h) == (w, h))
+                && same_layer(&px, &c, a.as_ref());
+            if !same {
+                let name = input.layer_props(i).0;
+                return Err(bad(&format!("layer {} (“{}”)", i + 1, name)));
+            }
+        }
+        verify_ms += t.elapsed().as_secs_f64() * 1000.0;
+        drop(px);
+        blobs.push(blob);
+        if !save_is_current(ticket) {
+            return Err(superseded());
+        }
+    }
+    if encode_ms >= 1000.0 {
+        crate::log::metric("save stage: layer encodes > 1 s", encode_ms, "ms");
+    }
+    if verify_ms >= 1000.0 {
+        crate::log::metric("save stage: layer verify decodes > 1 s", verify_ms, "ms");
+    }
 
-    // Read it all back from the finished bytes, as an opener would, and compare.
-    let bad = |what: &str| format!("verification failed: {what} does not match the drawing, nothing was written");
+    // The container: layer box built from the encoded blobs, then checked as an opener would.
+    let lens: Vec<(usize, usize)> = blobs.iter().map(|b| (b.colours.len(), b.alpha.len())).collect();
+    let props: Vec<(String, bool, bool, f32)> = (0..layer_total).map(|i| input.layer_props(i)).collect();
+    let layer_box = write_layers(input, &blobs);
+    drop(blobs);
+    let bytes = assemble(picture, &layer_box)?;
+    drop(layer_box);
+
+    let stage = std::time::Instant::now();
+    // Nothing else is held now, so decoding the finished file (as an opener would) is cheap in memory.
     let back = decode_jxl(&bytes)?;
-    if (back.w, back.h) != (w, h) || !same_picture(&flat, &back) {
-        return Err(bad("the encoded picture"));
+    if (back.w, back.h) != (w, h) {
+        return Err(bad("the size of the encoded picture"));
     }
     drop(back);
     let payload = find_box(&bytes, LAYERS_BOX).ok_or_else(|| bad("the layer box"))?;
     let (bw, bh, active, records) = parse_layers(payload)?;
-    if (bw, bh, active) != (w, h, snap.active) || records.len() != snap.layers.len() {
+    if (bw, bh, active) != (w, h, input.active()) || records.len() != layer_total {
         return Err(bad("the layer list"));
     }
-    for (i, (rec, l)) in records.iter().zip(&snap.layers).enumerate() {
-        let same_props = rec.name == l.name.chars().take(48).collect::<String>()
-            && rec.visible == l.visible
-            && rec.locked == l.locked
-            && rec.opacity.to_bits() == l.opacity.to_bits();
-        let same_image = match (&l.rgba, rec.colours.is_empty()) {
-            (None, true) => rec.alpha.is_empty(),
-            (Some(px), false) => {
-                let c = decode_jxl(rec.colours)?;
-                let a = if rec.alpha.is_empty() { None } else { Some(decode_jxl(rec.alpha)?) };
-                (c.w, c.h) == (w, h)
-                    && a.as_ref().map_or(true, |a| (a.w, a.h) == (w, h))
-                    && same_layer(px.data(), &c, a.as_ref())
-            }
-            _ => false,
-        };
+    for (i, (rec, (name, visible, locked, opacity))) in records.iter().zip(&props).enumerate() {
+        let same_props = rec.name == name.chars().take(48).collect::<String>()
+            && rec.visible == *visible
+            && rec.locked == *locked
+            && rec.opacity.to_bits() == opacity.to_bits();
+        // The layer images were compared with their pixels above; here the container must hand
+        // back blobs of exactly the lengths that went in.
+        let same_image = rec.colours.len() == lens[i].0 && rec.alpha.len() == lens[i].1;
         if !same_props || !same_image {
-            return Err(bad(&format!("layer {} (“{}”)", i + 1, l.name)));
+            return Err(bad(&format!("layer {} (“{}”)", i + 1, name)));
         }
     }
     if !save_is_current(ticket) {
-        return Err("a newer save for this file superseded this one; the older result was discarded".into());
+        return Err(superseded());
     }
-    commit_latest_save(ticket, &bytes)
+    crate::log::timed("save stage: container verify decode > 1 s", stage, 1000.0);
+    let stage = std::time::Instant::now();
+    let result = commit_latest_save(ticket, &bytes);
+    crate::log::timed("save stage: write + read-back + rename > 1 s", stage, 1000.0);
+    result
 }
 
 /// What an open brings: the drawing, and something to tell the user if it was not whole.
@@ -687,6 +828,15 @@ pub struct Loaded {
 /// Read and decode a JPEG XL file into layers (runs on a worker thread). A file saved by ink
 /// brings its layers back; any other JPEG XL image becomes a single layer.
 pub fn load_jxl(path: &Path) -> Result<Loaded, String> {
+    let started = std::time::Instant::now();
+    crate::log::busy(crate::log::BUSY_OPEN, true);
+    let result = load_jxl_inner(path);
+    crate::log::busy(crate::log::BUSY_OPEN, false);
+    crate::log::timed("open: read + decode > 2 s", started, 2000.0);
+    result
+}
+
+fn load_jxl_inner(path: &Path) -> Result<Loaded, String> {
     let file = fs::File::open(path).map_err(|e| format!("cannot open the file: {e}"))?;
     let len = file.metadata().map_err(|e| format!("cannot inspect the file: {e}"))?.len();
     if len > MAX_FILE_BYTES {
@@ -702,6 +852,10 @@ pub fn load_jxl(path: &Path) -> Result<Loaded, String> {
         return Err("the file is too large".into());
     }
 
+    if crate::log::enabled() {
+        // Size class of the compressed file: tells a heavy open from a light one without a name.
+        crate::log::note(format!("open: file read, about {} MB compressed (rounded up to a power of two)", (len >> 20).max(1).next_power_of_two()));
+    }
     let mut warning = None;
     if let Some(payload) = find_box(&bytes, LAYERS_BOX) {
         match read_layers(payload) {
@@ -746,11 +900,16 @@ fn read_layers(payload: &[u8]) -> Result<StackData, String> {
                     return Err(fail("its transparency has a different size from the drawing".into()));
                 }
                 let n = w as usize * h as usize;
-                let mut rgba = Vec::with_capacity(n * 4);
-                for k in 0..n {
-                    rgba.extend_from_slice(&px_at(&c, k).0);
-                    rgba.push(px_at(&a, k).0[0]);
-                }
+                // Merge colours + alpha over all cores (a serial per-pixel loop was a large part
+                // of the open time on a 16-megapixel two-layer file).
+                let mut rgba = vec![0u8; n * 4];
+                crate::compute::par_chunks(&mut rgba, PAR_PIXELS * 4, |chunk, dst| {
+                    let first = chunk * PAR_PIXELS;
+                    for (k, o) in dst.chunks_exact_mut(4).enumerate() {
+                        o[..3].copy_from_slice(&px_at(&c, first + k).0);
+                        o[3] = px_at(&a, first + k).0[0];
+                    }
+                });
                 data_from_pixels(wi, hi, 4, &rgba)
             }
         };

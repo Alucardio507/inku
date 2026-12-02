@@ -32,6 +32,7 @@ struct Rates {
     mip_ms_per_tile: f64,
     tex_per_s: f64,
     tex_kb_per_s: f64,
+    input_per_s: f64,
 }
 
 fn rates_between(old: &Totals, new: &Totals, dt_s: f64) -> Rates {
@@ -48,6 +49,7 @@ fn rates_between(old: &Totals, new: &Totals, dt_s: f64) -> Rates {
         mip_ms_per_tile: if mip_tiles > 0.0 { d(old.mip_us, new.mip_us) / mip_tiles / 1000.0 } else { 0.0 },
         tex_per_s: d(old.tex_uploads, new.tex_uploads) / dt_s,
         tex_kb_per_s: d(old.tex_bytes, new.tex_bytes) / 1024.0 / dt_s,
+        input_per_s: d(old.input_events, new.input_events) / dt_s,
     }
 }
 
@@ -189,11 +191,12 @@ impl PerfHud {
             None => lines.push("idle (nothing is being painted)".to_string()),
         }
         lines.push(format!(
-            "draw {:.1} ms (peak {:.1}) · input {:.2} ms (peak {:.2})",
+            "draw {:.1} ms (peak {:.1}) · input {:.2} ms (peak {:.2}) · {:.0} batches/s",
             perf::last_draw_ms(),
             self.draw_peak.get().max(perf::last_draw_ms()),
             totals.input_us as f64 / 1000.0,
             self.input_peak.get().max(totals.input_us) as f64 / 1000.0,
+            r.input_per_s,
         ));
 
         let gpu = perf::gpu_info();

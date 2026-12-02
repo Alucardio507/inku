@@ -75,7 +75,7 @@ fn fdiv(a: i32, b: i32) -> i32 {
     a.div_euclid(b)
 }
 
-use crate::compute::{par_each, par_map};
+use crate::compute::{par_chunks, par_each, par_map};
 use crate::pixel_buffer::{AlphaMode, ColorSpace, PixelBuffer, PixelLayout};
 
 const PARALLEL_MIN_PIXELS: usize = 1 << 20;
@@ -278,7 +278,27 @@ pub enum LiftError {
 }
 
 /// More pixels than this are not picked up (the floating bitmap is stored densely, 4 bytes each).
-const MAX_LIFT_PIXELS: i64 = 100_000_000;
+/// This is the largest canvas there can be (16384 x 16384); what really limits a lift is the
+/// free-memory check in `lift`.
+const MAX_LIFT_PIXELS: i64 = 16384 * 16384;
+
+/// Copies canvas row `y`, columns `x0 .. x0 + out.len()`, out of the tile grid in one slice copy
+/// per tile. `out` must already be blank (empty tiles are skipped); the span must lie on the canvas.
+fn copy_row_from_tiles(tiles: &[Option<Box<Tile>>], tw: i32, y: i32, x0: i32, out: &mut [u32]) {
+    let x1 = x0 + out.len() as i32;
+    let ty = y / TILE;
+    let mut x = x0;
+    while x < x1 {
+        let tx = x / TILE;
+        let end = ((tx + 1) * TILE).min(x1);
+        if let Some(tile) = &tiles[(ty * tw + tx) as usize] {
+            let src = ((y - ty * TILE + GUTTER) * BUF + (x - tx * TILE + GUTTER)) as usize;
+            let len = (end - x) as usize;
+            out[(x - x0) as usize..(end - x0) as usize].copy_from_slice(&tile.pix[src..src + len]);
+        }
+        x = end;
+    }
+}
 
 /// The pixels a transform picked up. The canvas no longer holds them: they come back through
 /// `Doc::commit_lifted` (or `Doc::abort_stroke`).
@@ -426,7 +446,9 @@ impl SnapshotSource {
     pub fn document_revision(&self) -> u64 { self.document_revision }
     pub fn dimensions(&self) -> (u32, u32) { (self.w, self.h) }
 
-    /// Materialise a save-ready `Snapshot`. This must run on a worker, not the GTK main context.
+    /// Materialise a save-ready `Snapshot` with every layer in memory at once. Real saves no
+    /// longer use this (see `io::SaveInput`: one layer at a time); tests still do.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn prepare(self) -> Result<Snapshot, String> {
         let pixels = (self.w as usize)
             .checked_mul(self.h as usize)
@@ -443,9 +465,11 @@ impl SnapshotSource {
         // a 16384x16384 canvas with two layers needs ~3 GiB to export, which a fixed cap refused
         // (the drawing could not be saved) while 17 GB were free. Half of what is available
         // leaves room for the encoder's own transient copies; never go below the old 2 GiB floor.
+        // (Five eighths now: a 3-layer 16k canvas needs 4.0 GiB and was refused at a 3.9 GiB
+        // budget with 8.5 GB free. The save's own conversion buffers are one layer at a time.)
         const MIN_SNAPSHOT_PREP_BYTES: usize = 2 * 1024 * 1024 * 1024;
         let max_snapshot_prep_bytes = available_memory_bytes()
-            .map(|avail| (avail / 2) as usize)
+            .map(|avail| (avail / 8 * 5) as usize)
             .unwrap_or(MIN_SNAPSHOT_PREP_BYTES)
             .max(MIN_SNAPSHOT_PREP_BYTES);
         if estimated > max_snapshot_prep_bytes {
@@ -481,6 +505,55 @@ impl SnapshotSource {
             });
         }
         Ok(Snapshot { w: self.w, h: self.h, composite, layers, active: self.active })
+    }
+}
+
+/// The real save reads this directly: composite and layers are built one at a time on the worker.
+impl crate::io::SaveInput for SnapshotSource {
+    fn size(&self) -> (u32, u32) { (self.w, self.h) }
+    fn active(&self) -> usize { self.active }
+    fn layer_count(&self) -> usize { self.layers.len() }
+    fn layer_props(&self, i: usize) -> (String, bool, bool, f32) {
+        let l = &self.layers[i];
+        (l.name.clone(), l.visible, l.locked, l.opacity as f32)
+    }
+    fn check(&self) -> Result<(), String> {
+        if self.w == 0 || self.h == 0 || self.w > crate::io::MAX_DIM || self.h > crate::io::MAX_DIM {
+            return Err(format!("image size {}x{} is not supported (maximum {}x{})", self.w, self.h, crate::io::MAX_DIM, crate::io::MAX_DIM));
+        }
+        if self.layers.is_empty() && self.active != 0 || !self.layers.is_empty() && self.active >= self.layers.len() {
+            return Err("the selected layer index is outside the layer list".into());
+        }
+        if let Some(i) = self.layers.iter().position(|l| !l.opacity.is_finite() || !(0.0..=1.0).contains(&l.opacity)) {
+            return Err(format!("layer {} has an invalid opacity", i + 1));
+        }
+        let estimated = crate::io::save_peak_bytes_estimate(self.w, self.h);
+        const MIN_SNAPSHOT_PREP_BYTES: usize = 2 * 1024 * 1024 * 1024;
+        let avail = available_memory_bytes();
+        let budget = avail
+            .map(|a| (a / 8 * 5) as usize)
+            .unwrap_or(MIN_SNAPSHOT_PREP_BYTES)
+            .max(MIN_SNAPSHOT_PREP_BYTES);
+        if estimated > budget {
+            const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+            return Err(format!(
+                "saving this canvas needs about {:.1} GiB of working memory (one layer at a time); the safe budget is {:.1} GiB with {:.1} GiB free. Close other programs, or merge or delete layers, and try again",
+                estimated as f64 / GIB,
+                budget as f64 / GIB,
+                avail.unwrap_or(0) as f64 / GIB,
+            ));
+        }
+        Ok(())
+    }
+    fn composite(&self) -> Result<std::borrow::Cow<'_, [u8]>, String> {
+        composite_snapshot_rgba(self.w, self.h, &self.layers).map(std::borrow::Cow::Owned)
+    }
+    fn layer_rgba(&self, i: usize) -> Result<Option<std::borrow::Cow<'_, [u8]>>, String> {
+        let layer = &self.layers[i];
+        if snapshot_layer_is_blank(layer) {
+            return Ok(None);
+        }
+        snapshot_layer_rgba(self.w, self.h, layer).map(|v| Some(std::borrow::Cow::Owned(v)))
     }
 }
 
@@ -775,12 +848,21 @@ impl Doc {
     /// Fill a rectangle. Walks tile by tile (not row by row), and a big one is written by all
     /// CPU cores at once: the first dab of a huge brush can be most of the canvas.
     pub fn fill_rect(&mut self, r: IRect, ink: impl Into<Ink>) {
-        let ink: Ink = ink.into();
+        self.fill_rect_inner(r, ink.into(), false);
+    }
+
+    /// `fill_rect` for the transform lift: ignores the selection and only touches tiles that
+    /// already exist, so blanking a huge area never allocates the empty tiles inside it.
+    fn clear_existing_rect(&mut self, r: IRect) {
+        self.fill_rect_inner(r, Ink::solid(0), true);
+    }
+
+    fn fill_rect_inner(&mut self, r: IRect, ink: Ink, existing_only: bool) {
         let (xa, xb, ya, yb) = (r.x0.max(0), r.x1.min(self.w), r.y0.max(0), r.y1.min(self.h));
         if xa >= xb || ya >= yb {
             return;
         }
-        if self.sel.is_active() {
+        if !existing_only && self.sel.is_active() {
             // Clipped to the selection, and written tile by tile like everything else.
             let spans: Vec<Span> = (ya..yb).map(|y| (y, xa, xb)).collect();
             self.paint_clipped(&spans, ink);
@@ -805,6 +887,9 @@ impl Doc {
                 }
                 let local = IRect { x0: lx0, y0: ly0, x1: lx1, y1: ly1 };
                 let idx = (ty * self.tw + tx) as usize;
+                if existing_only && self.tiles[idx].is_none() {
+                    continue;
+                }
                 area += ((lx1 - lx0) * (ly1 - ly0)) as usize;
                 jobs.push((idx, local));
             }
@@ -1306,6 +1391,7 @@ impl Doc {
     /// floating bitmap. The stroke this opens stays open until `commit_lifted` (one history
     /// step for the whole session) or `abort_stroke` (nothing happened).
     pub fn lift(&mut self) -> Result<Lifted, LiftError> {
+        let lift_started = std::time::Instant::now();
         self.end_stroke();
         let selected = self.sel.is_active();
         let found = if selected { self.sel.bounds() } else { self.content_bounds() };
@@ -1314,13 +1400,37 @@ impl Doc {
         if bw * bh > MAX_LIFT_PIXELS {
             return Err(LiftError::TooLarge);
         }
+        // The lifted bitmap, the history copy of the hole it leaves and the copy a clipboard or
+        // preview makes: refuse before allocating if the machine cannot hold about three of them.
+        if available_memory_bytes().is_some_and(|free| (bw * bh) as u64 * 4 * 3 > free) {
+            crate::log::note(format!("transform lift refused: {} MP needs about {} MB, not enough free memory", bw * bh / 1_000_000, bw * bh * 12 >> 20));
+            return Err(LiftError::TooLarge);
+        }
         let (bw, bh) = (bw as usize, bh as usize);
         let mut pix = vec![0u32; bw * bh];
         let at = |x: i32, y: i32| (y - bounds.y0) as usize * bw + (x - bounds.x0) as usize;
 
         self.begin_stroke();
         let mut runs: Vec<(i32, i32)> = Vec::new();
+        // Everything inside the rectangle (no selection, or Select All): copy whole tile rows on
+        // all cores and blank only the tiles that exist, instead of a lookup per pixel.
+        let whole = !selected || self.sel.is_all();
+        if whole {
+            let tiles = &self.tiles;
+            let tw = self.tw;
+            const ROWS: usize = 16;
+            par_chunks(&mut pix, bw * ROWS, |chunk, rows| {
+                for (r, row) in rows.chunks_mut(bw).enumerate() {
+                    let y = bounds.y0 + (chunk * ROWS + r) as i32;
+                    copy_row_from_tiles(tiles, tw, y, bounds.x0, row);
+                }
+            });
+            self.clear_existing_rect(bounds);
+        }
         for y in bounds.y0..bounds.y1 {
+            if whole {
+                break;
+            }
             runs.clear();
             if selected {
                 self.sel.runs(y, bounds.x0, bounds.x1, &mut |a, b| runs.push((a, b)));
@@ -1359,6 +1469,7 @@ impl Doc {
         } else {
             (Source::Layer, None, None)
         };
+        crate::log::timed("transform: lift (pick up pixels) > 500 ms", lift_started, 500.0);
         Ok(Lifted { bounds, pix, what, shapes, before })
     }
 
@@ -1449,6 +1560,7 @@ impl Doc {
     /// closes the session's stroke: ONE history step that undoes all of it, the lift included.
     /// Returns true if a history step was made.
     pub fn commit_lifted(&mut self, lifted: Lifted, xf: Xf) -> bool {
+        let commit_started = std::time::Instant::now();
         let (sw, sh) = lifted.size();
         if xf.rotation_mdeg == 0 {
             // Keep the original fast path for the overwhelmingly common move / scale operation.
@@ -1501,7 +1613,9 @@ impl Doc {
                 self.sel.add_polygon(&moved);
             }
         }
-        self.finish_stroke(lifted.before)
+        let made_step = self.finish_stroke(lifted.before);
+        crate::log::timed("transform: apply (resample + history step) > 500 ms", commit_started, 500.0);
+        made_step
     }
 
     /// Appends a history entry (a new action invalidates the redo branch) and trims the oldest
@@ -1509,6 +1623,15 @@ impl Doc {
     fn push_entry(&mut self, id: u64, patches: Vec<Patch>, sel: Option<Box<Selection>>) {
         let bytes: usize = patches.iter().map(|p| p.data.as_ref().map_or(0, |d| d.len() * 4)).sum::<usize>()
             + sel.as_ref().map_or(0, |s| s.approx_bytes());
+        if bytes > MAX_UNDO_BYTES && crate::log::enabled() {
+            // One step is always kept so undo works, even when it alone is over the budget.
+            // Rounded up to a power of two so repeats merge into one log line.
+            crate::log::note(format!(
+                "one undo step is over the history budget ({} MB > {} MB per layer); it is kept anyway",
+                bytes.next_power_of_two() >> 20,
+                MAX_UNDO_BYTES >> 20
+            ));
+        }
         self.redo.clear();
         self.undo.push_back(Entry { id, patches, sel, bytes });
         self.undo_bytes += bytes;
@@ -2109,6 +2232,29 @@ impl LayerStack {
 
     pub fn layer_count(&self) -> usize {
         self.layers.len()
+    }
+
+    /// Where the document's memory is, for the diagnostic log: allocated tiles (with the 64 px
+    /// gutter each one is ~2.25x the bare 256x256 pixels), how many are also held by a snapshot
+    /// or copy-on-write, and the undo history.
+    pub fn memory_split(&self) -> String {
+        let (mut tiles, mut shared, mut undo_bytes, mut undo_steps, mut redo_steps) = (0usize, 0usize, 0usize, 0usize, 0usize);
+        for layer in &self.layers {
+            for tile in layer.doc.tiles.iter().flatten() {
+                tiles += 1;
+                if Arc::strong_count(&tile.pix) > 1 {
+                    shared += 1;
+                }
+            }
+            undo_bytes += layer.doc.undo_bytes;
+            undo_steps += layer.doc.undo.len();
+            redo_steps += layer.doc.redo.len();
+        }
+        format!(
+            "doc tiles {tiles} ({}, {shared} shared), undo {undo_steps} steps / {}, redo {redo_steps}",
+            crate::perf::format_bytes((tiles * BUF_PIX * 4) as u64),
+            crate::perf::format_bytes(undo_bytes as u64),
+        )
     }
 
     /// Presentation opacity for one layer. Invalid metadata is treated as fully opaque, matching
@@ -3316,6 +3462,29 @@ mod tests {
         assert_eq!(d.state_id(), id);
         assert!(d.redo(), "cancelling must not throw the redo history away");
         assert_eq!(d.pixel_at(305, 205), INK);
+    }
+
+    #[test]
+    fn lifting_a_whole_layer_spans_tiles_and_allocates_nothing_new() {
+        let mut d = Doc::new(1000, 900);
+        paint(&mut d, IRect { x0: 10, y0: 10, x1: 20, y1: 20 }, INK);
+        paint(&mut d, IRect { x0: 700, y0: 600, x1: 720, y1: 640 }, INK); // other tiles, incl. gutters
+        d.end_stroke();
+        let tiles_before = d.tiles.iter().flatten().count();
+        let before = d.flatten_rgb();
+
+        let l = d.lift().expect("something is drawn");
+        assert_eq!(l.bounds, IRect { x0: 10, y0: 10, x1: 720, y1: 640 });
+        let (w, _) = l.size();
+        assert_eq!(l.pix[0], INK, "top-left corner of the drawing");
+        assert_eq!(l.pix[(610 * w + 690) as usize], INK, "a pixel in a far tile");
+        assert_eq!(l.pix[(300 * w + 300) as usize], 0, "blank paper between");
+        assert_eq!(d.pixel_at(15, 15), 0, "lifted off the canvas");
+        assert_eq!(d.pixel_at(710, 620), 0, "lifted off the canvas, far tile");
+        assert_eq!(d.tiles.iter().flatten().count(), tiles_before, "blanking creates no tiles");
+
+        d.abort_stroke();
+        assert_eq!(d.flatten_rgb(), before, "cancelling restores everything");
     }
 
     #[test]

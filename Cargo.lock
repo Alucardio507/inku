@@ -747,6 +747,7 @@ dependencies = [
  "bytemuck",
  "gtk4",
  "jpegxl-rs",
+ "log",
  "pollster",
  "rayon",
  "wgpu",

@@ -1375,7 +1375,7 @@ impl State {
                 self.update_hover();
             }
             Err(LiftError::Empty) => self.say("Nothing to transform: nothing is drawn or selected"),
-            Err(LiftError::TooLarge) => self.say("Too large to transform (over 100 megapixels)"),
+            Err(LiftError::TooLarge) => self.say("Too large to transform: not enough free memory"),
         }
     }
 
@@ -1553,7 +1553,7 @@ impl State {
         // The tiles' rule (hard pixels up close, linear reconstruction when shrunk), judged by the size the
         // picture's own pixels really have on screen: the view's zoom times how much the box
         // stretches the picture. (Zoom alone got it backwards for a picture scaled up or down.)
-        let filter = self.floating_filter(&t.tex, &xf);
+        let filter = self.floating_filter(t.src.size(), &xf);
         let paint = |snap: &gtk::Snapshot| {
             let (w, h) = (xf.w() as f32, xf.h() as f32);
             snap.save();
@@ -1912,9 +1912,10 @@ impl State {
 
     /// The floating transform uses linear reconstruction when reduced; the regular canvas uses
     /// the GPU Lanczos3 mip path above.
-    fn floating_filter(&self, tex: &gdk::Texture, xf: &Xf) -> gsk::ScalingFilter {
+    /// `own` is the picture's real size (its texture may be a reduced preview of it).
+    fn floating_filter(&self, own: (i32, i32), xf: &Xf) -> gsk::ScalingFilter {
         let stretch = |shown: i32, own: i32| shown.abs().max(1) as f64 / own.max(1) as f64;
-        let (sx, sy) = (stretch(xf.w(), tex.width()), stretch(xf.h(), tex.height()));
+        let (sx, sy) = (stretch(xf.w(), own.0), stretch(xf.h(), own.1));
         match self.filter {
             FilterMode::Smooth if self.view.zoom * sx.min(sy) < 1.0 => gsk::ScalingFilter::Linear,
             _ => gsk::ScalingFilter::Nearest,
@@ -4045,7 +4046,7 @@ impl InkCanvas {
                     false
                 }
                 Err(LiftError::TooLarge) => {
-                    st.say("Too large to copy (over 100 megapixels)");
+                    st.say("Too large to copy: not enough free memory");
                     false
                 }
             }
@@ -4213,6 +4214,7 @@ impl InkCanvas {
                 "canvas",
                 format!("{}x{} px, {} layers, zoom {:.2}", st.doc.width(), st.doc.height(), st.doc.layer_count(), st.view.zoom),
             );
+            crate::log::fact("memory_split", format!("{}; {}", st.doc.memory_split(), st.tile_cache.memory_split()));
         }
     }
 

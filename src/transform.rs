@@ -23,6 +23,15 @@ use gtk4::{gdk, glib, prelude::*};
 
 pub use crate::geometry::{Drag, Handle, Hit, Xf};
 
+/// Owns the reduced preview pixels so the texture can take them without another copy.
+struct OwnedPixels(Vec<u32>);
+
+impl AsRef<[u8]> for OwnedPixels {
+    fn as_ref(&self) -> &[u8] {
+        as_bytes(&self.0)
+    }
+}
+
 /// The tool's session: what floats, where it is, and the steps for undo / redo.
 pub struct Transform {
     pub src: Lifted,
@@ -39,12 +48,51 @@ pub struct Transform {
     pub hover: Hit,
 }
 
+/// The floating picture is shown from a texture no wider or taller than this. A bigger lift (a
+/// whole 16k layer) is box-reduced by a whole factor for display only: GPUs limit texture size,
+/// and a 1 GB upload is pointless when the screen shows a fraction of it. The full-resolution
+/// pixels stay in `Lifted` and are what Enter applies.
+const PREVIEW_MAX_SIDE: i32 = 8192;
+
+/// `pix` (w x h, premultiplied RGBA bytes) averaged in `f` x `f` blocks, on all cores.
+fn box_reduce(pix: &[u32], w: usize, h: usize, f: usize) -> (Vec<u32>, usize, usize) {
+    let (ow, oh) = (w.div_ceil(f), h.div_ceil(f));
+    let mut out = vec![0u32; ow * oh];
+    crate::compute::par_chunks(&mut out, ow, |oy, row| {
+        let (y0, y1) = (oy * f, (oy * f + f).min(h));
+        for (ox, o) in row.iter_mut().enumerate() {
+            let (x0, x1) = (ox * f, (ox * f + f).min(w));
+            let mut sum = [0u32; 4];
+            for y in y0..y1 {
+                for &p in &pix[y * w + x0..y * w + x1] {
+                    let b = p.to_ne_bytes();
+                    for k in 0..4 {
+                        sum[k] += b[k] as u32;
+                    }
+                }
+            }
+            let n = ((y1 - y0) * (x1 - x0)) as u32;
+            let avg = |v: u32| ((v + n / 2) / n) as u8;
+            *o = u32::from_ne_bytes([avg(sum[0]), avg(sum[1]), avg(sum[2]), avg(sum[3])]);
+        }
+    });
+    (out, ow, oh)
+}
+
 impl Transform {
     pub fn new(src: Lifted) -> Self {
         let (w, h) = src.size();
-        let bytes = glib::Bytes::from(as_bytes(&src.pix));
-        let tex = gdk::MemoryTexture::new(w, h, gdk::MemoryFormat::R8g8b8a8Premultiplied, &bytes, (w * 4) as usize)
-            .upcast::<gdk::Texture>();
+        let tex = if w.max(h) > PREVIEW_MAX_SIDE {
+            let f = (w.max(h) as usize).div_ceil(PREVIEW_MAX_SIDE as usize);
+            let (small, ow, oh) = box_reduce(&src.pix, w as usize, h as usize, f);
+            let bytes = glib::Bytes::from_owned(OwnedPixels(small));
+            gdk::MemoryTexture::new(ow as i32, oh as i32, gdk::MemoryFormat::R8g8b8a8Premultiplied, &bytes, ow * 4)
+                .upcast::<gdk::Texture>()
+        } else {
+            let bytes = glib::Bytes::from(as_bytes(&src.pix));
+            gdk::MemoryTexture::new(w, h, gdk::MemoryFormat::R8g8b8a8Premultiplied, &bytes, (w * 4) as usize)
+                .upcast::<gdk::Texture>()
+        };
         let xf = Xf::of_bounds(src.bounds);
         Transform { src, tex, born: glib::monotonic_time(), xf, start: xf, steps: vec![xf], at: 0, drag: None, hover: Hit::Body }
     }

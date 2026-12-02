@@ -1084,10 +1084,13 @@ impl GpuContext {
         );
         let grain_view = grain_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let dummy_mask = Arc::new(make_buffer(&device, "inku empty brush mask", 16, wgpu::BufferUsages::STORAGE));
-        crate::log::info(format!("GPU brush compute ready: {} ({:?}, {:?}), up to {} resident tiles, GPU timing {}",
+        crate::log::info(format!("GPU brush compute ready: {} ({:?}, {:?}), driver {} {}, max storage binding {} MB, up to {} resident tiles, GPU timing {}",
             info.name,
             info.device_type,
             info.backend,
+            info.driver,
+            info.driver_info,
+            max_binding >> 20,
             max_slots,
             if timestamps { "on" } else { "unavailable" }
         ));
