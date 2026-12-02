@@ -22,6 +22,8 @@ bytemuck = { version = "1.25", features = ["derive"] }
 # Raw Vulkan, the same version wgpu-hal uses: the GPU canvas allocates its dmabuf-exportable output
 # images on wgpu's own device (see gpu_canvas.rs).
 ash = "0.38"
+# Fast hashing for the renderer's tile caches (internal integer keys: no need for SipHash).
+rustc-hash = "2.1"
 # dmabuf fence export (DMA_BUF_IOCTL_EXPORT_SYNC_FILE) and poll, for safe reuse of shared images.
 libc = "0.2"
 pollster = "1.0"

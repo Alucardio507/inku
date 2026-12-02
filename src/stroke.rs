@@ -84,6 +84,8 @@ pub struct Stroke {
     smudge: Option<Smudge>,
     /// Inside `begin_batch`..`end_batch` GPU dabs are queued instead of stamped one by one.
     batching: bool,
+    /// See `set_gpu_capture`.
+    gpu_capture: bool,
 }
 
 impl Stroke {
@@ -98,6 +100,7 @@ impl Stroke {
             spans: Vec::new(),
             smudge: None,
             batching: false,
+            gpu_capture: false,
         }
     }
 
@@ -128,6 +131,23 @@ impl Stroke {
         self.dabs.as_mut().is_some_and(|d| d.collect(doc, crate::gpu::Collect::Ready))
     }
 
+    /// Ask the GPU brush (now and for the rest of the stroke) to keep a GPU-side copy of its
+    /// results for `take_gpu_outputs` (see `gpu::BrushOutput`).
+    pub fn set_gpu_capture(&mut self, on: bool) {
+        self.gpu_capture = on;
+        if let Some(dabs) = self.dabs.as_mut() {
+            dabs.gpu_capture = on;
+            if let Some(engine) = dabs.gpu.as_mut() {
+                engine.set_capture(on);
+            }
+        }
+    }
+
+    /// The GPU brush results captured since the last call (empty unless `set_gpu_capture`).
+    pub fn take_gpu_outputs(&mut self) -> Vec<crate::gpu::BrushOutput> {
+        self.dabs.as_mut().and_then(|d| d.gpu.as_mut()).map_or_else(Vec::new, |g| g.take_outputs())
+    }
+
     /// Whether GPU results are still on their way to the document.
     pub fn has_pending(&self) -> bool {
         self.dabs.as_ref().is_some_and(Dabs::has_pending)
@@ -144,8 +164,10 @@ impl Stroke {
 
     fn add_dab(&mut self, doc: &mut Doc, st: &Style, x: f64, y: f64, pressure: f64) {
         let defer = self.batching;
+        let capture = self.gpu_capture;
         let dabs = self.dabs.get_or_insert_with(|| Dabs::new(doc.width(), doc.height()));
         dabs.defer = defer;
+        dabs.gpu_capture = capture;
         dabs.add(doc, st, x, y, pressure);
     }
 
@@ -504,6 +526,8 @@ struct Dabs {
     th: i32,
     /// Per-stroke GPU engine (device and masks are shared process-wide; stroke alpha lives here).
     gpu: Option<crate::gpu::GpuBrushEngine>,
+    /// Hand GPU results to the canvas on the GPU too (see `Stroke::set_gpu_capture`).
+    gpu_capture: bool,
     /// Set after a GPU failure: the rest of the stroke stays on the CPU kernels.
     gpu_failed: bool,
     /// Dabs generated so far and not yet stamped.
@@ -546,6 +570,7 @@ impl Dabs {
             out: Vec::new(),
             th,
             gpu: None,
+            gpu_capture: false,
             gpu_failed: false,
             batch: Vec::new(),
             defer: false,
@@ -659,6 +684,9 @@ impl Dabs {
             && dabs.iter().any(|d| d.strength > 0.0 && brush_px(d.size) >= crate::gpu::min_gpu_brush_size())
         {
             self.gpu = crate::gpu::GpuBrushEngine::try_new(self.tw as u32, self.th as u32);
+            if let Some(engine) = self.gpu.as_mut() {
+                engine.set_capture(self.gpu_capture);
+            }
         }
         if self.gpu.is_some() && self.stamp_gpu(doc, st, dabs) {
             return;

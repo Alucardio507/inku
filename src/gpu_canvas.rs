@@ -17,9 +17,35 @@
 //! same device as the brush engine. If anything needed is missing (not Vulkan, no dmabuf export,
 //! GTK cannot import the format) the canvas keeps using the GSK tile path, unchanged.
 //! `INKU_GPU_CANVAS=0` switches the compositor off.
+//!
+//! ## The GPU side of the document
+//!
+//! Layers: `doc.rs` owns the pixels (authoritative, undoable, saved); `render.rs`
+//! (`TileTextureCache`) decides which pictures must exist and keeps their bookkeeping
+//! (revisions, damage serials); this module owns the GPU memory and the GPU work. It knows
+//! nothing about documents, only slots, frames and brush outputs.
+//!
+//! * Level 0 of the atlas holds *resident* full-resolution copies of the tiles being edited,
+//!   gutters included. Edits patch them with only the changed rectangle; zoomed-out pictures are
+//!   reduced from them GPU to GPU (`reduce_resident`).
+//! * A GPU stroke's results are written straight into those copies (`scatter_brush`), so a dab
+//!   shows in the frame it was painted; the readback still writes the same pixels into the
+//!   document. While that is pending the tiles are *ahead* of the document, and the cache never
+//!   overwrites them from the document's older pixels (see `render::GpuAhead`).
+//!
+//! Invariants that keep it correct (each has a test or a verification mode):
+//!
+//! * An image GTK may still be reading is never drawn into (`acquire_target`: dmabuf fences
+//!   plus a rest period).
+//! * A slot with an upload on its way cannot be freed and reused (`StagedCopy` holds it).
+//! * Uploads land before any GPU work that reads them (`flush_uploads` runs first in
+//!   `render`, `reduce_*` and `scatter_brush`; big uploads flush the staged ones before going).
+//! * Ahead tiles match the document once their stroke's readbacks are in: `INKU_BENCH_VERIFY=1`
+//!   checks every one, gutters included, at the end of every GPU stroke.
 
 use crate::gpu::GpuContext;
 use ash::vk;
+use bytemuck::Zeroable;
 use gtk4::{gdk, glib};
 use gtk4::prelude::*;
 use std::cell::RefCell;
@@ -44,6 +70,17 @@ const REUSE_AFTER_US: i64 = 40_000;
 const WAIT_LIMIT: std::time::Duration = std::time::Duration::from_millis(250);
 
 const SHADER: &str = r#"
+// A map from an instance's "source space" to the screen: upright tiles live in screen pixels,
+// tiles of a freely rolled view in canvas pixels, the floating transform in its own pixels.
+// Every instance names one of these (they are shared: tile instances stay small).
+struct Xform {
+    m: vec4<f32>,     // source -> screen, linear part: (m.x, m.y) = image of x, (m.z, m.w) = of y
+    t_uv: vec4<f32>,  // screen translation (x, y); uv mode (0 frame basis, 1 straight)
+    cm: vec4<f32>,    // source -> canvas, linear part (for the clip)
+    ct: vec4<f32>,    // canvas translation (x, y)
+    clip: vec4<f32>,  // canvas-space clip rectangle x0, y0, x1, y1
+};
+
 struct Frame {
     size: vec2<f32>,
     scale: f32,
@@ -52,19 +89,13 @@ struct Frame {
     uvdx: vec2<f32>,
     uvdy: vec2<f32>,
     pad1: vec2<f32>,
+    xf: array<Xform, 2>,
 };
 
-// Every instance is a rectangle of its own "source space" (screen pixels for upright tiles,
-// canvas pixels for tiles of a freely rolled view, the picture's own pixels for the floating
-// transform), drawn through its own affine map onto the screen.
 struct Inst {
-    rect: vec4<f32>,    // x0, y0, x1, y1 (source space): what is drawn
-    tex: vec4<f32>,     // x, y, w, h (source space): where the whole texture lies
-    m: vec4<f32>,       // source -> screen, linear part: (m.x, m.y) = image of x, (m.z, m.w) = of y
-    t_mode: vec4<f32>,  // screen translation (x, y); clip mode (0 none, 1 inside, 2 outside); uv mode (0 frame basis, 1 straight)
-    cm: vec4<f32>,      // source -> canvas, linear part (for the clip)
-    ct_lo: vec4<f32>,   // canvas translation (x, y); atlas layer; opacity
-    clip: vec4<f32>,    // canvas-space clip rectangle x0, y0, x1, y1
+    rect: vec4<f32>,  // x0, y0, x1, y1 (source space): what is drawn
+    tex: vec4<f32>,   // x, y, w, h (source space): where the whole texture lies
+    p: vec4<f32>,     // atlas layer; opacity; transform index; clip mode (0 none, 1 inside, 2 outside)
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -82,6 +113,7 @@ struct VOut {
 @vertex
 fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut {
     let inst = insts[ii];
+    let xf = frame.xf[u32(inst.p.z)];
     var corners = array<vec2<f32>, 6>(
         vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0),
         vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0),
@@ -90,13 +122,13 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
     let p = mix(inst.rect.xy, inst.rect.zw, c);
     let local = (p - inst.tex.xy) / inst.tex.zw;
     var out: VOut;
-    if inst.t_mode.w > 0.5 {
+    if xf.t_uv.z > 0.5 {
         out.uv = local;
     } else {
         out.uv = frame.uv0 + local.x * frame.uvdx + local.y * frame.uvdy;
     }
-    let screen = inst.m.xy * p.x + inst.m.zw * p.y + inst.t_mode.xy;
-    out.canvas = inst.cm.xy * p.x + inst.cm.zw * p.y + inst.ct_lo.xy;
+    let screen = xf.m.xy * p.x + xf.m.zw * p.y + xf.t_uv.xy;
+    out.canvas = xf.cm.xy * p.x + xf.cm.zw * p.y + xf.ct.xy;
     out.pos = vec4<f32>(screen.x / frame.size.x * 2.0 - 1.0, 1.0 - screen.y / frame.size.y * 2.0, 0.0, 1.0);
     out.index = ii;
     return out;
@@ -105,16 +137,111 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
 @fragment
 fn fs(in: VOut) -> @location(0) vec4<f32> {
     let inst = insts[in.index];
-    let mode = inst.t_mode.z;
+    let mode = inst.p.w;
     if mode > 0.5 {
-        let inside = all(in.canvas >= inst.clip.xy) && all(in.canvas < inst.clip.zw);
+        let clip = frame.xf[u32(inst.p.z)].clip;
+        let inside = all(in.canvas >= clip.xy) && all(in.canvas < clip.zw);
         if (mode < 1.5 && !inside) || (mode > 1.5 && inside) {
             discard;
         }
     }
-    return textureSampleLevel(atlas, samp, in.uv, i32(inst.ct_lo.z), 0.0) * inst.ct_lo.w;
+    return textureSampleLevel(atlas, samp, in.uv, i32(inst.p.x), 0.0) * inst.p.y;
 }
 "#;
+
+/// Writes a brush submit's results (see `gpu::BrushOutput`) into the resident full-resolution
+/// document tiles of the atlas: every changed pixel into its own tile and into the gutter of each
+/// neighbour whose buffer holds a copy of it (as `Doc::write_row` does on the CPU). One
+/// workgroup layer per chunk; tiles whose slot is on another page are left for that page's
+/// dispatch.
+const SCATTER_SHADER: &str = r#"
+struct Scatter {
+    tiles_w: u32,
+    tiles_h: u32,
+    page: u32,
+    tile: i32,
+    gutter: i32,
+    buf: i32,
+    pad0: u32,
+    pad1: u32,
+};
+struct Chunk {
+    x0: i32,
+    y0: i32,
+    w: i32,
+    h: i32,
+    painted: u32,
+    spans: u32,
+    pad0: u32,
+    pad1: u32,
+};
+@group(0) @binding(0) var<storage, read> data: array<u32>;
+@group(0) @binding(1) var<storage, read> chunks: array<Chunk>;
+@group(0) @binding(2) var<storage, read> table: array<u32>;
+@group(0) @binding(3) var<uniform> sc: Scatter;
+@group(0) @binding(4) var atlas: texture_storage_2d_array<rgba8unorm, write>;
+
+fn floor_div(a: i32, b: i32) -> i32 {
+    return select(a / b, (a - b + 1) / b, a < 0);
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let c = chunks[id.z];
+    let rx = i32(id.x);
+    let ry = i32(id.y);
+    if rx >= c.w || ry >= c.h { return; }
+    let lo = data[c.spans + u32(ry) * 2u];
+    let hi = data[c.spans + u32(ry) * 2u + 1u];
+    if lo == 0u || hi == 0u { return; }
+    if rx < i32(0xFFFFFFFFu - lo) || rx >= i32(hi) { return; }
+    let v = data[c.painted + u32(ry * c.w + rx)];
+    let colour = vec4<f32>(f32(v & 255u), f32((v >> 8u) & 255u), f32((v >> 16u) & 255u), f32(v >> 24u)) / 255.0;
+    let x = c.x0 + rx;
+    let y = c.y0 + ry;
+    let tx0 = max(floor_div(x - sc.gutter, sc.tile), 0);
+    let tx1 = min(floor_div(x + sc.gutter, sc.tile), i32(sc.tiles_w) - 1);
+    let ty0 = max(floor_div(y - sc.gutter, sc.tile), 0);
+    let ty1 = min(floor_div(y + sc.gutter, sc.tile), i32(sc.tiles_h) - 1);
+    for (var ty = ty0; ty <= ty1; ty = ty + 1) {
+        for (var tx = tx0; tx <= tx1; tx = tx + 1) {
+            let entry = table[u32(ty) * sc.tiles_w + u32(tx)];
+            if entry == 0xFFFFFFFFu || (entry >> 16u) != sc.page { continue; }
+            let lx = x - (tx * sc.tile - sc.gutter);
+            let ly = y - (ty * sc.tile - sc.gutter);
+            if lx < 0 || ly < 0 || lx >= sc.buf || ly >= sc.buf { continue; }
+            textureStore(atlas, vec2<i32>(lx, ly), i32(entry & 0xFFFFu), colour);
+        }
+    }
+}
+"#;
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct ScatterUniform {
+    tiles_w: u32,
+    tiles_h: u32,
+    page: u32,
+    tile: i32,
+    gutter: i32,
+    buf: i32,
+    pad: [u32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct ScatterChunk {
+    x0: i32,
+    y0: i32,
+    w: i32,
+    h: i32,
+    painted: u32,
+    spans: u32,
+    pad: [u32; 2],
+}
+
+/// No resident slot for this tile in a scatter table.
+pub(crate) const NO_SLOT: u32 = u32::MAX;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -126,19 +253,32 @@ struct FrameUniform {
     uvdx: [f32; 2],
     uvdy: [f32; 2],
     pad1: [f32; 2],
+    xf: [XformUniform; 2],
 }
 
+/// One drawn rectangle (48 bytes: a 16k view of six layers draws ~25 000 of them).
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, PartialEq)]
 struct GpuInst {
     rect: [f32; 4],
     tex: [f32; 4],
+    /// Atlas layer, opacity, transform index (`XFORM_*`), clip mode.
+    p: [f32; 4],
+}
+
+/// The transforms instances refer to (see the shader's `Xform`).
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, PartialEq)]
+struct XformUniform {
     m: [f32; 4],
-    t_mode: [f32; 4],
+    t_uv: [f32; 4],
     cm: [f32; 4],
-    ct_lo: [f32; 4],
+    ct: [f32; 4],
     clip: [f32; 4],
 }
+
+const XFORM_TILES: f32 = 0.0;
+const XFORM_FLOAT: f32 = 1.0;
 
 // ---- atlas slots ------------------------------------------------------------------------------
 
@@ -450,6 +590,7 @@ type Draw = (Source, bool, u32, u32);
 /// What the last composite drew, and the texture GTK got for it.
 struct LastFrame {
     view: FrameView,
+    xf: [XformUniform; 2],
     insts: Vec<GpuInst>,
     draws: Vec<Draw>,
     generation: u64,
@@ -515,14 +656,15 @@ pub(crate) struct GpuCanvas {
     staging: Option<wgpu::Buffer>,
     /// The floating transform picture: its identity and its bind groups (nearest, linear).
     float: Option<(u64, wgpu::Texture, wgpu::BindGroup, wgpu::BindGroup)>,
+    /// Writes brush results into resident tiles (None: unsupported on this device).
+    scatter: Option<wgpu::ComputePipeline>,
 }
 
-/// One staged upload: the rectangle (x, y, w, h) of slot (exp, page, layer), whose rows start at
-/// `offset` in the staging bytes, `row` bytes apart.
+/// One staged upload: the rectangle (x, y, w, h) of `slot`, whose rows start at `offset` in the
+/// staging bytes, `row` bytes apart. It holds the slot: a slot with a copy on its way cannot be
+/// freed and handed to another tile (the copy would land on that tile's picture).
 struct StagedCopy {
-    exp: u8,
-    page: u16,
-    layer: u16,
+    slot: Rc<GpuSlot>,
     x: u32,
     y: u32,
     w: u32,
@@ -570,7 +712,7 @@ impl GpuCanvas {
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -669,6 +811,27 @@ impl GpuCanvas {
         if let Some(error) = pollster::block_on(scope.pop()) {
             return Err(format!("compositor pipeline failed ({error})"));
         }
+        // Optional: without it, brush results reach the screen through the readback only.
+        let scatter_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let scatter_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("inku brush scatter into resident tiles"),
+            source: wgpu::ShaderSource::Wgsl(SCATTER_SHADER.into()),
+        });
+        let scatter = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("inku brush scatter into resident tiles"),
+            layout: None,
+            module: &scatter_module,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let scatter = match pollster::block_on(scatter_scope.pop()) {
+            None => Some(scatter),
+            Some(error) => {
+                crate::log::warn(format!("GPU brush-to-canvas path unavailable ({error}); strokes show through the readback"));
+                None
+            }
+        };
         let page_layers = PAGE_LAYERS.min(device.limits().max_texture_array_layers).max(1);
         Ok(GpuCanvas {
             context,
@@ -691,6 +854,7 @@ impl GpuCanvas {
             copies: Vec::new(),
             staging: None,
             float: None,
+            scatter,
         })
     }
 
@@ -712,7 +876,10 @@ impl GpuCanvas {
                     dimension: wgpu::TextureDimension::D2,
                     format: wgpu::TextureFormat::Rgba8Unorm,
                     // (Storage: reduced tiles are written straight in by the GPU mip pass.)
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::STORAGE_BINDING,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::COPY_DST
+                        | wgpu::TextureUsages::COPY_SRC
+                        | wgpu::TextureUsages::STORAGE_BINDING,
                     view_formats: &[],
                 });
                 let view = texture.create_view(&wgpu::TextureViewDescriptor {
@@ -744,7 +911,7 @@ impl GpuCanvas {
     }
 
     /// Write `region` (x, y, w, h in texels; None = all) of a tile picture into its slot.
-    pub(crate) fn upload(&mut self, slot: &GpuSlot, pixels: &[u8], region: Option<(i32, i32, i32, i32)>) {
+    pub(crate) fn upload(&mut self, slot: &Rc<GpuSlot>, pixels: &[u8], region: Option<(i32, i32, i32, i32)>) {
         let side = (crate::doc::BUF as u32) >> slot.exp;
         let (x, y, w, h) = match region {
             Some((x, y, w, h)) => (x.max(0) as u32, y.max(0) as u32, w.max(0) as u32, h.max(0) as u32),
@@ -787,7 +954,7 @@ impl GpuCanvas {
             let dst = offset as usize + (r * row) as usize;
             self.staged[dst..dst + (w * 4) as usize].copy_from_slice(&pixels[src..src + (w * 4) as usize]);
         }
-        self.copies.push(StagedCopy { exp: slot.exp, page: slot.page, layer: slot.layer, x, y, w, h, offset, row });
+        self.copies.push(StagedCopy { slot: slot.clone(), x, y, w, h, offset, row });
         crate::perf::texture_upload(w as u64 * h as u64 * 4);
         self.lists.borrow_mut().generation += 1;
     }
@@ -812,7 +979,7 @@ impl GpuCanvas {
         self.context.queue.write_buffer(staging, 0, &self.staged);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku canvas uploads") });
         for copy in &self.copies {
-            let Some(page) = self.pages[copy.exp as usize].get(copy.page as usize) else { continue };
+            let Some(page) = self.pages[copy.slot.exp as usize].get(copy.slot.page as usize) else { continue };
             encoder.copy_buffer_to_texture(
                 wgpu::TexelCopyBufferInfo {
                     buffer: staging,
@@ -821,7 +988,7 @@ impl GpuCanvas {
                 wgpu::TexelCopyTextureInfo {
                     texture: &page.texture,
                     mip_level: 0,
-                    origin: wgpu::Origin3d { x: copy.x, y: copy.y, z: copy.layer as u32 },
+                    origin: wgpu::Origin3d { x: copy.x, y: copy.y, z: copy.slot.layer as u32 },
                     aspect: wgpu::TextureAspect::All,
                 },
                 wgpu::Extent3d { width: copy.w, height: copy.h, depth_or_array_layers: 1 },
@@ -908,6 +1075,117 @@ impl GpuCanvas {
         true
     }
 
+    /// Whether brush results can be written straight into resident tiles (`scatter_brush`).
+    pub(crate) fn can_scatter(&self) -> bool {
+        self.scatter.is_some()
+    }
+
+    /// The scatter-table code of a level-0 slot (see `scatter_brush`).
+    pub(crate) fn slot_code(slot: &GpuSlot) -> Option<u32> {
+        (slot.exp == 0).then_some(((slot.page as u32) << 16) | slot.layer as u32)
+    }
+
+    /// Write brush results into the resident full-resolution tiles: `table` maps every tile of
+    /// the layer (`grid` = tiles across, down) to `slot_code` of its level-0 slot, or `NO_SLOT`
+    /// (that tile is left alone). Queued after everything submitted so far, so a frame composited
+    /// afterwards shows it. False if the device cannot do it (nothing was queued).
+    pub(crate) fn scatter_brush(&mut self, outputs: &[crate::gpu::BrushOutput], table: &[u32], grid: (u32, u32)) -> bool {
+        if self.scatter.is_none() || table.len() != (grid.0 * grid.1) as usize {
+            return false;
+        }
+        if outputs.is_empty() {
+            return true;
+        }
+        // The resident copies must be complete (staged uploads land first).
+        self.flush_uploads();
+        let Some(pipeline) = self.scatter.as_ref() else { return false };
+        let device = &self.context.device;
+        let pages: std::collections::BTreeSet<u32> =
+            table.iter().filter(|&&code| code != NO_SLOT).map(|&code| code >> 16).collect();
+        if pages.is_empty() {
+            return true;
+        }
+        let table_buffer = {
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("inku scatter tile table"),
+                size: (table.len() * 4) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.context.queue.write_buffer(&buffer, 0, bytemuck::cast_slice(table));
+            buffer
+        };
+        let layout = pipeline.get_bind_group_layout(0);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku brush scatter") });
+        for &page_index in &pages {
+            let Some(page) = self.pages[0].get(page_index as usize) else { continue };
+            let view = page.texture.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            });
+            let uniform = ScatterUniform {
+                tiles_w: grid.0,
+                tiles_h: grid.1,
+                page: page_index,
+                tile: crate::doc::TILE,
+                gutter: crate::doc::GUTTER,
+                buf: crate::doc::BUF,
+                pad: [0; 2],
+            };
+            let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("inku scatter parameters"),
+                size: std::mem::size_of::<ScatterUniform>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.context.queue.write_buffer(&uniform_buffer, 0, bytemuck::bytes_of(&uniform));
+            for output in outputs {
+                if output.chunks.is_empty() {
+                    continue;
+                }
+                let chunks: Vec<ScatterChunk> = output
+                    .chunks
+                    .iter()
+                    .map(|c| ScatterChunk {
+                        x0: c.rect.x0,
+                        y0: c.rect.y0,
+                        w: c.rect.x1 - c.rect.x0,
+                        h: c.rect.y1 - c.rect.y0,
+                        painted: c.painted_word,
+                        spans: c.span_word,
+                        pad: [0; 2],
+                    })
+                    .collect();
+                let (max_w, max_h) = chunks.iter().fold((0, 0), |(w, h), c| (w.max(c.w), h.max(c.h)));
+                let chunk_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("inku scatter chunks"),
+                    size: (chunks.len() * std::mem::size_of::<ScatterChunk>()) as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                self.context.queue.write_buffer(&chunk_buffer, 0, bytemuck::cast_slice(&chunks));
+                let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("inku scatter bindings"),
+                    layout: &layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: output.buffer.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: chunk_buffer.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 2, resource: table_buffer.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 3, resource: uniform_buffer.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&view) },
+                    ],
+                });
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("inku brush scatter"), timestamp_writes: None });
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &bind, &[]);
+                pass.dispatch_workgroups((max_w.max(1) as u32).div_ceil(16), (max_h.max(1) as u32).div_ceil(16), chunks.len() as u32);
+            }
+        }
+        self.context.queue.submit(Some(encoder.finish()));
+        self.lists.borrow_mut().generation += 1;
+        true
+    }
+
     /// Composite `frame` and hand it to GTK as one texture. None if the GPU path failed (the
     /// caller then switches back to the GSK tile path).
     pub(crate) fn render(&mut self, view: FrameView, frame: &Frame) -> Option<gdk::Texture> {
@@ -934,6 +1212,23 @@ impl GpuCanvas {
             Some(affine) => (affine, 1.0),
             None => (Affine::IDENTITY, 0.0),
         };
+        let mut xf = [XformUniform::zeroed(); 2];
+        xf[0] = XformUniform {
+            m: space.m,
+            t_uv: [space.t[0], space.t[1], uv_mode, 0.0],
+            cm: [1.0, 0.0, 0.0, 1.0],
+            ct: [0.0; 4],
+            clip: [0.0; 4],
+        };
+        if let Some((_, f)) = frame.float {
+            xf[1] = XformUniform {
+                m: f.to_screen.m,
+                t_uv: [f.to_screen.t[0], f.to_screen.t[1], 1.0, 0.0],
+                cm: f.to_canvas.m,
+                ct: [f.to_canvas.t[0], f.to_canvas.t[1], 0.0, 0.0],
+                clip: [0.0, 0.0, f.canvas[0], f.canvas[1]],
+            };
+        }
         let mut float_done = false;
         let draw_float = |insts: &mut Vec<GpuInst>, draws: &mut Vec<Draw>| {
             let Some((_, f)) = frame.float else { return };
@@ -942,15 +1237,7 @@ impl GpuCanvas {
                 if opacity <= 0.0 {
                     continue;
                 }
-                let inst = GpuInst {
-                    rect: f.rect,
-                    tex: [x0, y0, x1 - x0, y1 - y0],
-                    m: f.to_screen.m,
-                    t_mode: [f.to_screen.t[0], f.to_screen.t[1], mode, 1.0],
-                    cm: f.to_canvas.m,
-                    ct_lo: [f.to_canvas.t[0], f.to_canvas.t[1], 0.0, opacity],
-                    clip: [0.0, 0.0, f.canvas[0], f.canvas[1]],
-                };
+                let inst = GpuInst { rect: f.rect, tex: [x0, y0, x1 - x0, y1 - y0], p: [0.0, opacity, XFORM_FLOAT, mode] };
                 push(insts, draws, inst, Source::Float, f.linear);
             }
         };
@@ -962,19 +1249,15 @@ impl GpuCanvas {
             if tiles.is_empty() || *opacity <= 0.0 {
                 continue;
             }
+            let page_of = |i: usize| (tiles[i].0.exp, tiles[i].0.page);
             let mut order: Vec<usize> = (0..tiles.len()).collect();
-            order.sort_by_key(|&i| (tiles[i].0.exp, tiles[i].0.page));
+            // (Usually every tile of a layer is on one page: then there is nothing to sort.)
+            if (1..tiles.len()).any(|i| page_of(i) != page_of(0)) {
+                order.sort_by_key(|&i| page_of(i));
+            }
             for i in order {
                 let (slot, rect, tex) = &tiles[i];
-                let inst = GpuInst {
-                    rect: *rect,
-                    tex: *tex,
-                    m: space.m,
-                    t_mode: [space.t[0], space.t[1], 0.0, uv_mode],
-                    cm: [1.0, 0.0, 0.0, 1.0],
-                    ct_lo: [0.0, 0.0, slot.layer as f32, *opacity],
-                    clip: [0.0; 4],
-                };
+                let inst = GpuInst { rect: *rect, tex: *tex, p: [slot.layer as f32, *opacity, XFORM_TILES, 0.0] };
                 push(&mut insts, &mut draws, inst, Source::Atlas(slot.exp, slot.page), view.linear);
             }
         }
@@ -986,6 +1269,7 @@ impl GpuCanvas {
         let generation = self.lists.borrow().generation;
         if let Some(last) = &self.last
             && last.view == view
+            && last.xf == xf
             && last.generation == generation
             && last.insts == insts
             && last.draws == draws
@@ -998,7 +1282,7 @@ impl GpuCanvas {
         let queue = &self.context.queue;
 
         let (uv0, uvdx, uvdy) = view.uv_basis();
-        let uniform = FrameUniform { size: [lw, lh], scale: view.scale, pad0: 0.0, uv0, uvdx, uvdy, pad1: [0.0; 2] };
+        let uniform = FrameUniform { size: [lw, lh], scale: view.scale, pad0: 0.0, uv0, uvdx, uvdy, pad1: [0.0; 2], xf };
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
         let needed = (insts.len().max(1) * std::mem::size_of::<GpuInst>()) as u64;
         if self.instances.is_none() || self.instance_capacity < needed {
@@ -1095,7 +1379,7 @@ impl GpuCanvas {
         }) };
         match texture {
             Ok(texture) => {
-                self.last = Some(LastFrame { view, insts, draws, generation, texture: texture.clone() });
+                self.last = Some(LastFrame { view, xf, insts, draws, generation, texture: texture.clone() });
                 Some(texture)
             }
             Err(error) => {
@@ -1199,6 +1483,45 @@ impl GpuCanvas {
     /// Forget the floating picture (the transform ended).
     pub(crate) fn clear_float(&mut self) {
         self.float = None;
+    }
+
+    /// The texels of a slot, read back from the GPU (waits for the device: verification only).
+    pub(crate) fn read_slot(&mut self, slot: &GpuSlot) -> Option<Vec<u8>> {
+        self.flush_uploads();
+        let side = (crate::doc::BUF as u32) >> slot.exp;
+        let page = self.pages[slot.exp as usize].get(slot.page as usize)?;
+        let device = &self.context.device;
+        let row = (side * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("inku slot readback (verification)"),
+            size: row as u64 * side as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &page.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x: 0, y: 0, z: slot.layer as u32 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None },
+            },
+            wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+        );
+        self.context.queue.submit(Some(encoder.finish()));
+        buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
+        let data = buffer.slice(..).get_mapped_range().ok()?;
+        let mut out = Vec::with_capacity((side * side * 4) as usize);
+        for y in 0..side {
+            let start = (y * row) as usize;
+            out.extend_from_slice(&data[start..start + (side * 4) as usize]);
+        }
+        Some(out)
     }
 
     /// Bumped by every slot allocation, release and upload.
@@ -1416,6 +1739,32 @@ mod tests {
         let faded = at(40, 24);
         assert!((faded[3] as i32 - 102).abs() <= 1, "{faded:?}"); // outside: 0.4
         assert_eq!(at(2, 2), vec![0, 0, 0, 0]); // outside the picture
+    }
+
+    /// A slot with a staged (not yet sent) upload is not handed to another tile when its own
+    /// tile lets go of it: the late copy must never land on someone else's picture.
+    #[test]
+    fn a_pending_upload_keeps_its_slot_from_being_reused() {
+        let Some((mut canvas, _gtk)) = test_canvas() else { return };
+        let side = crate::doc::BUF as usize;
+        let red: Vec<u8> = (0..side * side).flat_map(|_| [255u8, 0, 0, 255]).collect();
+        let blue: Vec<u8> = (0..side * side).flat_map(|_| [0u8, 0, 255, 255]).collect();
+        let a = canvas.alloc(0).unwrap();
+        // A small patch (staged), then tile A is evicted before anything is flushed.
+        canvas.upload(&a, &red, Some((10, 10, 8, 8)));
+        let a_place = (a.page, a.layer);
+        drop(a);
+        let b = canvas.alloc(0).unwrap();
+        assert_ne!((b.page, b.layer), a_place, "a slot with a staged copy was reused");
+        canvas.upload(&b, &blue, None);
+        let s = side as f32;
+        let frame = Frame { layers: vec![(1.0, vec![(b.clone(), [0.0, 0.0, s, s], [0.0, 0.0, s, s])])], space: None, float: None };
+        let view = FrameView { size: (s, s), scale: 1.0, turn: (1.0, 0.0), flip: (1.0, 1.0), linear: false };
+        canvas.render(view, &frame).expect("composite");
+        let index = canvas.targets.iter().enumerate().max_by_key(|(_, t)| t.age).unwrap().0;
+        let px = canvas.read_target(index);
+        let at = |x: usize, y: usize| px[(y * side + x) * 4..(y * side + x) * 4 + 4].to_vec();
+        assert_eq!(at(12, 12), vec![0, 0, 255, 255]);
     }
 
     /// The composite matches premultiplied "over" with layer opacity, pixel for pixel.

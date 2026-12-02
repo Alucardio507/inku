@@ -878,6 +878,25 @@ impl GpuDab {
     }
 }
 
+/// A brush submit's results kept on the GPU, for a consumer that applies them there (the GPU
+/// canvas writes them into its resident document tiles, so a dab shows on screen without waiting
+/// for the readback; see `GpuBrushEngine::set_capture`). The readback into the document happens
+/// as always: this is a second, GPU-side copy of the same results.
+pub(crate) struct BrushOutput {
+    /// The painted pixels of every chunk (packed premultiplied RGBA words), then their span
+    /// tables (per row `[!min_x, max_x + 1]`, relative to the chunk; 0 = row unchanged).
+    pub(crate) buffer: wgpu::Buffer,
+    pub(crate) chunks: Vec<OutputChunk>,
+}
+
+/// Where one chunk's results lie in `BrushOutput::buffer` (offsets in 32-bit words).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OutputChunk {
+    pub(crate) rect: IRect,
+    pub(crate) painted_word: u32,
+    pub(crate) span_word: u32,
+}
+
 /// A rectangle of the canvas evaluated by one dispatch, with the dabs that cover it.
 #[derive(Clone, Debug)]
 pub(crate) struct Chunk {
@@ -1128,6 +1147,12 @@ impl GpuContext {
             }
         };
 
+        // wgpu's default for an error no scope caught is to panic, which would take the whole
+        // app and the unsaved drawing down for a GPU-side bug. Log it instead: the affected path
+        // fails its own checks (scopes, readbacks) and falls back.
+        device.on_uncaptured_error(Arc::new(|error: wgpu::Error| {
+            crate::log::error(format!("GPU error outside any check (the app carries on): {error}"));
+        }));
         let validation_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("inku brush raster / compositing WGSL"),
@@ -1713,9 +1738,25 @@ pub(crate) struct GpuBrushEngine {
     /// Two timestamps around each submit's compute pass, and where they are resolved to.
     query_set: Option<wgpu::QuerySet>,
     query_resolve: Option<wgpu::Buffer>,
+    /// Keep a GPU copy of every submit's results for `take_outputs` (see `BrushOutput`).
+    capture: bool,
+    outputs: Vec<BrushOutput>,
 }
 
 impl GpuBrushEngine {
+    /// Keep (or stop keeping) a GPU-side copy of each submit's results (see `BrushOutput`).
+    pub(crate) fn set_capture(&mut self, on: bool) {
+        self.capture = on;
+        if !on {
+            self.outputs.clear();
+        }
+    }
+
+    /// The results captured since the last call, oldest first.
+    pub(crate) fn take_outputs(&mut self) -> Vec<BrushOutput> {
+        std::mem::take(&mut self.outputs)
+    }
+
     /// A fresh per-stroke engine for a canvas of `tiles_w` x `tiles_h` tiles, if the asynchronous
     /// device initialiser has completed.
     pub(crate) fn try_new(tiles_w: u32, tiles_h: u32) -> Option<Self> {
@@ -1782,6 +1823,8 @@ impl GpuBrushEngine {
             tile_scratch: Vec::new(),
             query_set,
             query_resolve,
+            capture: false,
+            outputs: Vec::new(),
         })
     }
 
@@ -2075,6 +2118,25 @@ impl GpuBrushEngine {
         let staging = self.take_staging(mapped_bytes);
         encoder.copy_buffer_to_buffer(&self.painted, 0, &staging, 0, painted_bytes);
         encoder.copy_buffer_to_buffer(&self.spans, 0, &staging, painted_bytes, span_bytes);
+        if self.capture {
+            // The GPU-side copy for `take_outputs`: the same bytes the readback gets, in a buffer
+            // the next submit does not overwrite.
+            let buffer = make_buffer(
+                &self.context.device,
+                "inku captured brush results",
+                (painted_bytes + span_bytes).max(4),
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            );
+            encoder.copy_buffer_to_buffer(&self.painted, 0, &buffer, 0, painted_bytes);
+            encoder.copy_buffer_to_buffer(&self.spans, 0, &buffer, painted_bytes, span_bytes);
+            let span_base = (painted_bytes / 4) as u32;
+            let chunks = group
+                .iter()
+                .zip(painted_words.iter().zip(&span_words))
+                .map(|(chunk, (&p, &s))| OutputChunk { rect: chunk.rect, painted_word: p as u32, span_word: span_base + s as u32 })
+                .collect();
+            self.outputs.push(BrushOutput { buffer, chunks });
+        }
         if let (Some(query_set), Some(resolve)) = (self.query_set.as_ref(), self.query_resolve.as_ref()) {
             encoder.resolve_query_set(query_set, 0..2, resolve, 0);
             encoder.copy_buffer_to_buffer(resolve, 0, &staging, painted_bytes + span_bytes, TIMESTAMP_BYTES);

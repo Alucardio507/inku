@@ -22,7 +22,10 @@ use crate::raster::IRect;
 use gtk4::{cairo, gdk, glib};
 use gtk4::glib::object::Cast;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet, VecDeque};
+// FxHash: the keys are the renderer's own integers (tile ids, revisions), so a DoS-resistant
+// hasher buys nothing, and a big view looks up tens of thousands of them per frame.
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -65,6 +68,11 @@ const RETAINED_PREPARED_BYTES: usize = 96 << 20;
 /// Tiles with nothing to show at all are built on the spot up to this many per pass (a pan
 /// reveals a few); a bigger jump (loading, "fit") is built by the worker and fills in at once.
 const SYNC_COLD_TILES: usize = 24;
+/// Cached pictures added since the last trim that trigger another one even if the view holds still.
+const TRIM_EVERY: usize = 512;
+/// Edited tiles in view rebuilt on the spot per pass; more than this is a mass edit (see
+/// `prepare_visible_tiles`).
+const REFRESH_SYNC_TILES: usize = 64;
 /// The same for the GPU canvas (about 50 MB of full-resolution uploads at most).
 const GPU_SYNC_COLD_TILES: usize = 96;
 /// Never queue more than this many jobs for the worker.
@@ -478,7 +486,36 @@ pub(crate) struct TileTextureCache {
     gpu_tried: bool,
     /// Counts pictures put into `prepared` (they become textures when next drawn).
     prepared_inserts: u64,
+    /// A GPU stroke's direct path into the resident tiles (see `gpu_apply_brush`).
+    ahead: GpuAhead,
+    /// Edited tiles whose rebuild was deferred (a mass edit): until their picture arrives they
+    /// show the previous one, rather than nothing.
+    stale_ok: HashSet<TileKey>,
+    /// This pass refreshes more tiles than `REFRESH_SYNC_TILES`: edited tiles get no resident
+    /// full-resolution copy (worth it for a brush, not for a whole layer).
+    mass_edit: bool,
+    /// How many textures were cached right after the last trim (see `TRIM_EVERY`).
+    trimmed_len: usize,
 }
+
+/// Resident full-resolution tiles that a GPU stroke paints into directly (stage 2 of the GPU
+/// document): their atlas copy is *ahead* of the document until the stroke's readbacks land.
+///
+/// The rule that keeps this consistent: while a tile is ahead, nothing overwrites its resident
+/// copy from the document's pixels (they are older); only the bookkeeping (revision, damage
+/// serial) follows the document. When the stroke ends every readback has landed, the document
+/// and the GPU agree again, and the set is cleared.
+#[derive(Default)]
+struct GpuAhead {
+    /// (layer id, tile index) of the tiles a running stroke paints on the GPU.
+    tiles: HashSet<(u64, usize)>,
+    /// Ahead tiles painted since the last pass: their zoomed-out pictures need reducing again.
+    painted: HashSet<(u64, usize)>,
+}
+
+/// Revision recorded for a resident copy of a tile the document does not have yet (a GPU stroke
+/// painted where the layer was empty; the document's tile appears when the readback lands).
+const NO_REVISION: u64 = u64::MAX;
 
 impl TileTextureCache {
     /// Cached GPU textures and prepared (mip / upload) tiles, for the diagnostic log.
@@ -526,6 +563,169 @@ impl TileTextureCache {
         }
     }
 
+    /// Whether a GPU stroke's results can go straight into the resident tiles
+    /// (`gpu_apply_brush`); if not, strokes show through the readback as before.
+    /// `INKU_GPU_STROKES=0` switches the direct path off (strokes then show after the readback).
+    pub(crate) fn gpu_takes_strokes(&self) -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let enabled = *ENABLED.get_or_init(|| !matches!(std::env::var("INKU_GPU_STROKES").as_deref(), Ok("0") | Ok("off") | Ok("false")));
+        enabled && self.gpu.as_ref().is_some_and(|g| g.can_scatter())
+    }
+
+    fn is_ahead(&self, key: &TileKey) -> bool {
+        !self.ahead.tiles.is_empty() && self.ahead.tiles.contains(&(key.layer_id, key.tile_index))
+    }
+
+    /// Write a GPU stroke's results (layer `layer_index`) straight into the resident tiles, so
+    /// they show this frame instead of after the readback. Tiles touched for the first time are
+    /// made resident from the document first (they hold everything before this stroke: earlier
+    /// dabs of it are already in tiles that are ahead). Canvas-border tiles are left to the
+    /// readback (their gutters are clamped copies of the edge, which the CPU path rebuilds).
+    pub(crate) fn gpu_apply_brush(&mut self, stack: &mut LayerStack, layer_index: usize, outputs: Vec<crate::gpu::BrushOutput>) {
+        let Some(layer_id) = stack.layer_id(layer_index) else { return };
+        if outputs.is_empty() || self.gpu.as_ref().is_none_or(|g| !g.can_scatter()) {
+            return;
+        }
+        let (tw, th) = stack.tile_grid();
+        let (t, g) = (doc::TILE, doc::GUTTER);
+        let fdiv = |a: i32, b: i32| a.div_euclid(b);
+        let mut touched: Vec<(i32, i32)> = Vec::new();
+        for output in &outputs {
+            for chunk in &output.chunks {
+                let r = chunk.rect;
+                for ty in fdiv(r.y0 - g, t).max(1)..=fdiv(r.y1 - 1 + g, t).min(th - 2) {
+                    for tx in fdiv(r.x0 - g, t).max(1)..=fdiv(r.x1 - 1 + g, t).min(tw - 2) {
+                        touched.push((tx, ty));
+                    }
+                }
+            }
+        }
+        touched.sort_unstable();
+        touched.dedup();
+        let document_id = stack.document_id();
+        let mut table = vec![crate::gpu_canvas::NO_SLOT; (tw * th).max(0) as usize];
+        for (tx, ty) in touched {
+            let tile_index = (ty * tw + tx) as usize;
+            let key0 = TileKey { document_id, layer_id, tile_index, mip_factor: 1, smooth: self.smooth, gpu_mips: false };
+            if !self.ahead.tiles.contains(&(layer_id, tile_index)) {
+                // First touch: the resident copy must hold the document's picture of the tile.
+                let meta = stack.tile_render_metadata(layer_index, tx, ty);
+                let current = match (&meta, self.textures.get(&key0)) {
+                    (Some(meta), Some(entry)) => entry.revision == meta.revision && matches!(entry.texture, TileTex::Gpu(_)),
+                    _ => false,
+                };
+                if !current {
+                    let Some(gpu) = self.gpu.as_mut() else { return };
+                    let slot = match self.textures.get(&key0).map(|entry| &entry.texture) {
+                        Some(TileTex::Gpu(slot)) => slot.clone(),
+                        _ => match gpu.alloc(0) {
+                            Some(slot) => slot,
+                            None => continue,
+                        },
+                    };
+                    let serial = *self.take_serial.entry((layer_id, tile_index)).or_insert(0);
+                    let revision = match stack.tile_render_data(layer_index, tx, ty) {
+                        Some(data) => {
+                            gpu.upload(&slot, doc::as_bytes(data.pixels.as_slice()), None);
+                            data.revision
+                        }
+                        None => {
+                            gpu.upload(&slot, doc::as_bytes(&vec![0u32; (doc::BUF * doc::BUF) as usize]), None);
+                            NO_REVISION
+                        }
+                    };
+                    self.prepared.remove(&key0);
+                    self.textures.insert(key0, CachedTexture { revision, serial, used: self.tick, texture: TileTex::Gpu(slot) });
+                }
+                self.ahead.tiles.insert((layer_id, tile_index));
+            }
+            if let Some(CachedTexture { texture: TileTex::Gpu(slot), .. }) = self.textures.get_mut(&key0) {
+                if let Some(code) = crate::gpu_canvas::GpuCanvas::slot_code(slot) {
+                    table[tile_index] = code;
+                    self.ahead.painted.insert((layer_id, tile_index));
+                }
+            }
+            if let Some(entry) = self.textures.get_mut(&key0) {
+                entry.used = self.tick;
+            }
+        }
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.scatter_brush(&outputs, &table, (tw as u32, th as u32));
+        }
+        // Draw again: what changed is on the GPU only, the document's stamps do not show it.
+        self.signature = None;
+    }
+
+    /// Verification: compare every ahead tile's resident copy (read back from the GPU) with the
+    /// document's pixels, gutters included. Returns (tiles compared, pixels that differ). Call
+    /// after the stroke's readbacks are in the document and before `gpu_stroke_ended`.
+    pub(crate) fn gpu_verify_ahead(&mut self, stack: &LayerStack) -> (u64, u64) {
+        let (mut tiles, mut differing) = (0u64, 0u64);
+        let ahead: Vec<(u64, usize)> = self.ahead.tiles.iter().copied().collect();
+        let (tw, _) = stack.tile_grid();
+        for (layer_id, tile_index) in ahead {
+            let Some(layer_index) = (0..stack.layer_count()).find(|&i| stack.layer_id(i) == Some(layer_id)) else { continue };
+            let (tx, ty) = ((tile_index as i32) % tw, (tile_index as i32) / tw);
+            let key0 = TileKey { document_id: stack.document_id(), layer_id, tile_index, mip_factor: 1, smooth: self.smooth, gpu_mips: false };
+            let Some(CachedTexture { texture: TileTex::Gpu(slot), .. }) = self.textures.get(&key0) else { continue };
+            let slot = slot.clone();
+            let Some(gpu) = self.gpu.as_mut() else { break };
+            let Some(resident) = gpu.read_slot(&slot) else { continue };
+            let expected: Vec<u32> = match stack.tile_render_data(layer_index, tx, ty) {
+                Some(data) => data.pixels.as_ref().clone(),
+                None => vec![0; (doc::BUF * doc::BUF) as usize],
+            };
+            tiles += 1;
+            let (want, _) = doc::as_bytes(&expected).as_chunks::<4>();
+            let (got, _) = resident.as_chunks::<4>();
+            differing += want.iter().zip(got).filter(|(a, b)| a != b).count() as u64;
+        }
+        (tiles, differing)
+    }
+
+    /// The GPU stroke ended and all its readbacks are in the document: the resident copies and
+    /// the document agree again.
+    pub(crate) fn gpu_stroke_ended(&mut self) {
+        self.ahead.tiles.clear();
+    }
+
+    /// Reduce the zoomed-out pictures of tiles a GPU stroke painted since the last pass, from
+    /// their resident copies (GPU to GPU), at the level the view shows.
+    fn reduce_painted(&mut self, document_id: u64, mip_factor: u8, smooth: bool) {
+        if self.ahead.painted.is_empty() {
+            return;
+        }
+        let painted: Vec<(u64, usize)> = self.ahead.painted.drain().collect();
+        let gpu_mips = self.gpu_flag(smooth, mip_factor);
+        let Some(gpu) = self.gpu.as_mut() else { return };
+        if mip_factor <= 1 || !smooth || !gpu.can_reduce() {
+            return; // (full resolution: the resident copy is what is shown)
+        }
+        let mut sources = Vec::new();
+        let mut targets = Vec::new();
+        let mut keys = Vec::new();
+        for (layer_id, tile_index) in painted {
+            let key0 = TileKey { document_id, layer_id, tile_index, mip_factor: 1, smooth, gpu_mips: false };
+            let Some(CachedTexture { texture: TileTex::Gpu(source), revision, serial, .. }) = self.textures.get(&key0) else { continue };
+            let key = TileKey { mip_factor, gpu_mips, ..key0 };
+            let target = match self.textures.get(&key).map(|entry| &entry.texture) {
+                Some(TileTex::Gpu(slot)) => slot.clone(),
+                _ => match gpu.alloc(mip_factor.trailing_zeros() as u8) {
+                    Some(slot) => slot,
+                    None => continue,
+                },
+            };
+            sources.push(source.clone());
+            targets.push(target);
+            keys.push((key, *revision, *serial));
+        }
+        if !targets.is_empty() && gpu.reduce_resident(&targets, &sources, mip_factor as u32) {
+            for ((key, revision, serial), slot) in keys.into_iter().zip(targets) {
+                self.textures.insert(key, CachedTexture { revision, serial, used: self.tick, texture: TileTex::Gpu(slot) });
+            }
+        }
+    }
+
     /// The floating transform picture for the GPU canvas (uploaded once per `id`).
     pub(crate) fn gpu_set_float(&mut self, id: u64, texture: &gdk::Texture) -> bool {
         self.gpu.as_mut().is_some_and(|g| g.set_float(id, texture))
@@ -555,6 +755,9 @@ impl TileTextureCache {
     }
 
     pub(crate) fn clear(&mut self) {
+        self.ahead = GpuAhead::default();
+        self.stale_ok.clear();
+        self.trimmed_len = 0;
         self.textures.clear();
         self.prepared.clear();
         self.reset_async();
@@ -744,16 +947,32 @@ impl TileTextureCache {
                 rest.push(job);
                 continue;
             }
-            if factor > 1 && !job.edited {
-                from_cpu.push(job);
-                continue;
-            }
-            // Full resolution, or an edit: bring the resident full-resolution copy up to date.
             let key0 = TileKey { mip_factor: 1, gpu_mips: false, ..job.key };
             let old = match self.textures.get(&key0) {
                 Some(CachedTexture { texture: TileTex::Gpu(slot), serial, .. }) => Some((slot.clone(), *serial)),
                 _ => None,
             };
+            // A tile a GPU stroke paints into: its resident copy is newer than the document's
+            // pixels. Only the bookkeeping follows the document; nothing is uploaded.
+            if let (true, Some((slot, _))) = (self.ahead.tiles.contains(&(key0.layer_id, key0.tile_index)), old.as_ref()) {
+                let slot = slot.clone();
+                self.prepared.remove(&key0);
+                self.textures.insert(
+                    key0,
+                    CachedTexture { revision: job.revision, serial: job.serial, used: self.tick, texture: TileTex::Gpu(slot.clone()) },
+                );
+                if factor > 1 {
+                    from_resident.push((job, slot));
+                }
+                continue;
+            }
+            // A zoomed-out tile seen for the first time, or edited by a mass edit without a
+            // resident copy yet: built into its level only.
+            if factor > 1 && (!job.edited || (self.mass_edit && old.is_none())) {
+                from_cpu.push(job);
+                continue;
+            }
+            // Full resolution, or an edit: bring the resident full-resolution copy up to date.
             // Only the changed rectangle, if this copy holds exactly the picture from before the
             // damage was taken (see `take_serial`); border tiles are clamped, so whole.
             let patch = match &old {
@@ -982,6 +1201,11 @@ impl TileTextureCache {
         self.tick = self.tick.wrapping_add(1);
         self.try_start_gpu();
         self.drain_finished();
+        // (Before the early return below: a GPU stroke changes pixels the document's stamps do
+        // not know about yet.)
+        if mip_factor.is_power_of_two() && mip_factor <= 16 {
+            self.reduce_painted(stack.document_id(), mip_factor, smooth);
+        }
         let mip_factor = if mip_factor.is_power_of_two() && mip_factor <= 16 { mip_factor } else { 1 };
         let prefetch_mip = if prefetch_mip != mip_factor && prefetch_mip.is_power_of_two() && prefetch_mip <= 16 {
             prefetch_mip
@@ -1015,7 +1239,9 @@ impl TileTextureCache {
             smooth,
             gpu_mips,
         };
-        let prune_view_cache = self.view_signature != Some(view_signature);
+        // Trim when the view changes, and also when many pictures were added since the last
+        // trim (painting a lot without moving the view used to let them pile up for good).
+        let prune_view_cache = self.view_signature != Some(view_signature) || self.textures.len() > self.trimmed_len + TRIM_EVERY;
         if self.signature == Some(signature) {
             return self.tile_mode;
         }
@@ -1041,11 +1267,11 @@ impl TileTextureCache {
         };
         let ahead_gpu = prefetch_mip != 0 && self.gpu_flag(smooth, prefetch_mip);
 
-        let mut visible = prune_view_cache.then(HashSet::new);
+        let mut visible = prune_view_cache.then(HashSet::default);
         // Everything that should exist eventually (so queued work that is still wanted stays).
-        let mut wanted: HashMap<TileKey, u64> = HashMap::new();
+        let mut wanted: HashMap<TileKey, u64> = HashMap::default();
         // In-view tiles that are drawn from another level (or not at all) until theirs is built.
-        let mut required_set: HashSet<TileKey> = HashSet::new();
+        let mut required_set: HashSet<TileKey> = HashSet::default();
         let mut refresh: Vec<Want> = Vec::new(); // edited, in view: must follow the pen
         let mut cold: Vec<Want> = Vec::new(); // in view, nothing at all to show
         let mut urgent_wants: Vec<Want> = Vec::new(); // in view, shown from another level meanwhile
@@ -1133,13 +1359,21 @@ impl TileTextureCache {
         }
 
         // Keep what is in or next to the view; trim everything else to the retained budgets.
-        if let Some(protected) = visible {
+        if let Some(mut protected) = visible {
+            // The resident copies a GPU stroke paints into are the only up-to-date picture of
+            // those tiles until its readbacks land: never evicted meanwhile.
+            for &(layer_id, tile_index) in &self.ahead.tiles {
+                protected.insert(TileKey { document_id: stack.document_id(), layer_id, tile_index, mip_factor: 1, smooth, gpu_mips: false });
+            }
             // (The stand-ins are never evicted: `trim_lru` exempts their level.)
             let retained = if self.gpu.is_some() { GPU_RETAINED_BYTES } else { RETAINED_TEXTURE_BYTES };
             trim_lru(&mut self.textures, &protected, retained, |entry| entry.used);
             trim_lru(&mut self.prepared, &protected, RETAINED_PREPARED_BYTES, |entry| entry.used);
         }
         self.view_signature = Some(view_signature);
+        if prune_view_cache {
+            self.trimmed_len = self.textures.len();
+        }
 
         // Prefetching only runs once the content has held still for a pass. If it was held back,
         // look again on the next draw (the signature is dropped at the end of this pass).
@@ -1170,13 +1404,32 @@ impl TileTextureCache {
         // afford more of them per frame than the GSK path, and every one built now is a hole
         // (a layer showing what is under it) that never appears.
         let sync_cold = if self.gpu.is_some() { GPU_SYNC_COLD_TILES } else { SYNC_COLD_TILES };
-        let need_async = !urgent_wants.is_empty() || cold.len() > sync_cold || !background_wants.is_empty();
+        let need_async = !urgent_wants.is_empty()
+            || cold.len() > sync_cold
+            || !background_wants.is_empty()
+            || refresh.len() > REFRESH_SYNC_TILES;
         let shared = if need_async { self.worker.shared() } else { self.worker.shared.clone() };
         let mut sync_jobs: Vec<Job> = Vec::new();
-        for want in &refresh {
+        // Edited tiles follow the pen right away, up to a budget: a brush touches a handful per
+        // frame. An edit of a whole layer (fill, invert, undo of a transform) touches every tile
+        // in view at once; building them all in one frame froze a 16k view for half a second.
+        // The rest go to the worker and keep their previous picture until theirs arrives.
+        self.mass_edit = refresh.len() > REFRESH_SYNC_TILES;
+        let mut deferred_refresh: Vec<Want> = Vec::new();
+        for (index, want) in refresh.iter().enumerate() {
+            if index >= REFRESH_SYNC_TILES {
+                deferred_refresh.push(*want);
+                continue;
+            }
             if let Some(job) = self.make_job(stack, want, true) {
                 sync_jobs.push(job);
             }
+        }
+        for want in deferred_refresh {
+            wanted.insert(want.key, want.revision);
+            required_set.insert(want.key);
+            self.stale_ok.insert(want.key);
+            urgent_wants.push(want);
         }
         for (index, want) in cold.iter().enumerate() {
             if index < sync_cold || shared.is_none() {
@@ -1249,7 +1502,9 @@ impl TileTextureCache {
         // Check the cheap identity/revision metadata before asking the document for its Arc.
         // A cache hit is the common case during pointer motion and repeated draws; cloning the
         // pixel Arc here would add refcount traffic for every visible tile on every frame.
-        let meta = stack.tile_render_metadata(layer_index, tx, ty)?;
+        let Some(meta) = stack.tile_render_metadata(layer_index, tx, ty) else {
+            return self.ahead_texture(stack, layer_index, tx, ty);
+        };
         let key = TileKey {
             document_id: meta.document_id,
             layer_id: meta.layer_id,
@@ -1258,18 +1513,66 @@ impl TileTextureCache {
             smooth: self.smooth,
             gpu_mips: self.gpu_mips,
         };
+        let ahead = self.is_ahead(&key);
         if let Some(entry) = self.textures.get_mut(&key) {
-            if entry.revision == meta.revision {
+            // (An ahead tile's picture is newer than the document's revision says.)
+            if entry.revision == meta.revision || ahead {
                 entry.used = self.tick;
-                return Some(entry.texture.clone());
+                let texture = entry.texture.clone();
+                if !self.stale_ok.is_empty() {
+                    self.stale_ok.remove(&key); // (current again)
+                }
+                return Some(texture);
             }
+        }
+        if ahead {
+            // Never a picture built from the document's older pixels: the resident copy stands in.
+            return self.ahead_texture(stack, layer_index, tx, ty);
         }
         if self.prepared.get(&key).is_some_and(|entry| entry.revision == meta.revision) {
             let prepared = self.prepared.remove(&key)?;
             let old = self.textures.remove(&key);
+            self.stale_ok.remove(&key);
             return self.build_texture(key, &meta, tx, ty, prepared, old);
         }
-        self.fallback_texture(&key, meta.revision)
+        if let Some(fallback) = self.fallback_texture(&key, meta.revision) {
+            return Some(fallback);
+        }
+        // A deferred refresh: the previous picture until the new one arrives.
+        if self.stale_ok.contains(&key) {
+            return self.textures.get(&key).map(|entry| entry.texture.clone());
+        }
+        None
+    }
+
+    /// A tile a GPU stroke is painting (possibly one the document does not have yet): its
+    /// picture at the shown level if reduced, else its resident full-resolution copy.
+    fn ahead_texture(&mut self, stack: &LayerStack, layer_index: usize, tx: i32, ty: i32) -> Option<TileTex> {
+        if self.ahead.tiles.is_empty() {
+            return None;
+        }
+        let layer_id = stack.layer_id(layer_index)?;
+        let (tw, _) = stack.tile_grid();
+        let tile_index = (ty * tw + tx) as usize;
+        if !self.ahead.tiles.contains(&(layer_id, tile_index)) {
+            return None;
+        }
+        let key = TileKey {
+            document_id: stack.document_id(),
+            layer_id,
+            tile_index,
+            mip_factor: self.mip_factor.max(1),
+            smooth: self.smooth,
+            gpu_mips: self.gpu_mips,
+        };
+        let key0 = TileKey { mip_factor: 1, gpu_mips: false, ..key };
+        for key in [key, key0] {
+            if let Some(entry) = self.textures.get_mut(&key) {
+                entry.used = self.tick;
+                return Some(entry.texture.clone());
+            }
+        }
+        None
     }
 
     fn build_texture(
@@ -1639,7 +1942,7 @@ mod tests {
     fn eviction_keeps_protected_and_recent_entries() {
         let key = |i: usize| TileKey { document_id: 1, layer_id: 1, tile_index: i, mip_factor: 8, smooth: true, gpu_mips: false };
         let standin = TileKey { mip_factor: STANDIN_FACTOR, ..key(99) };
-        let mut map: HashMap<TileKey, u64> = HashMap::new();
+        let mut map: HashMap<TileKey, u64> = HashMap::default();
         for i in 0..4 {
             map.insert(key(i), i as u64); // used stamp = index: 0 is the oldest
         }

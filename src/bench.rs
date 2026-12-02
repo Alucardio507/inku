@@ -57,6 +57,12 @@ enum Action {
     /// Paint a fixed set of strokes of this size, one sample batch per frame (so the result does
     /// not depend on the frame rate), then save a screenshot like `Shot`.
     StrokeShot(f64),
+    /// Change a whole layer (invert it), then undo and redo it, over and over: what every tile
+    /// of a big view refreshing at once costs (one step every 0.4 s).
+    BigEdit,
+    /// Save and open a synthetic drawing of `canvas` px and `layers` layers through the real file
+    /// code (temporary file), timing each step and its peak memory.
+    FileIo,
 }
 
 pub struct Scenario {
@@ -83,6 +89,8 @@ const SCENARIOS: &[Scenario] = &[
     Scenario { name: "roll", canvas: 4096, layers: 6, seconds: 3.0, zoom_rel: 1.4, action: Action::Roll },
     Scenario { name: "shot-roll", canvas: 4096, layers: 2, seconds: 0.6, zoom_rel: 2.4, action: Action::Shot(33.0, false, false) },
     Scenario { name: "shot-roll-far", canvas: 4096, layers: 2, seconds: 0.6, zoom_rel: 0.6, action: Action::Shot(-71.0, true, false) },
+    Scenario { name: "file-io", canvas: 4096, layers: 6, seconds: 2.0, zoom_rel: 1.0, action: Action::FileIo },
+    Scenario { name: "file-io-huge", canvas: 16384, layers: 3, seconds: 2.5, zoom_rel: 1.0, action: Action::FileIo },
     Scenario { name: "shot-strokes-far", canvas: 4096, layers: 2, seconds: 1.6, zoom_rel: 0.45, action: Action::StrokeShot(140.0) },
     Scenario { name: "shot-strokes-near", canvas: 4096, layers: 2, seconds: 1.6, zoom_rel: 3.0, action: Action::StrokeShot(40.0) },
     Scenario { name: "shot-fit", canvas: 4096, layers: 2, seconds: 0.6, zoom_rel: 1.0, action: Action::Shot(0.0, false, false) },
@@ -95,6 +103,11 @@ const SCENARIOS: &[Scenario] = &[
     Scenario { name: "huge-static", canvas: 16384, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::Static },
     Scenario { name: "huge-zoom", canvas: 16384, layers: 2, seconds: 5.0, zoom_rel: 1.0, action: Action::Zoom },
     Scenario { name: "huge-pan", canvas: 16384, layers: 2, seconds: 3.0, zoom_rel: 3.0, action: Action::Pan },
+    Scenario { name: "huge6-static", canvas: 16384, layers: 6, seconds: 3.0, zoom_rel: 1.0, action: Action::Static },
+    Scenario { name: "huge6-zoom", canvas: 16384, layers: 6, seconds: 4.0, zoom_rel: 1.0, action: Action::Zoom },
+    Scenario { name: "huge6-stroke", canvas: 16384, layers: 6, seconds: 3.0, zoom_rel: 1.0, action: Action::Stroke(Tool::Pen, 900.0) },
+    Scenario { name: "big-edit", canvas: 4096, layers: 6, seconds: 3.0, zoom_rel: 1.0, action: Action::BigEdit },
+    Scenario { name: "huge6-big-edit", canvas: 16384, layers: 6, seconds: 3.0, zoom_rel: 1.0, action: Action::BigEdit },
     Scenario { name: "huge-stroke", canvas: 16384, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::Stroke(Tool::Pen, 900.0) },
 ];
 
@@ -108,12 +121,17 @@ pub fn requested() -> Option<Vec<&'static Scenario>> {
     let picked: Vec<&Scenario> = match spec {
         "full" | "1" | "all" => SCENARIOS.iter().filter(|s| !matches!(s.action, Action::Shot(..) | Action::StrokeShot(..))).collect(),
         "quick" => SCENARIOS.iter().filter(|s| s.canvas <= 4096 && !matches!(s.action, Action::Shot(..) | Action::StrokeShot(..))).collect(),
+        "io" => SCENARIOS.iter().filter(|s| matches!(s.action, Action::FileIo)).collect(),
         "shots" => SCENARIOS.iter().filter(|s| matches!(s.action, Action::Shot(..) | Action::StrokeShot(..))).collect(),
         list => {
             let names: Vec<&str> = list.split(',').map(str::trim).collect();
             SCENARIOS.iter().filter(|s| names.contains(&s.name)).collect()
         }
     };
+    // INKU_BENCH_REPEAT=N: the whole list N times over (interleaved, so a slow patch of the
+    // machine hits every scenario alike); the report ends with each scenario's median.
+    let repeat = std::env::var("INKU_BENCH_REPEAT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).clamp(1, 20);
+    let picked: Vec<&Scenario> = (0..repeat).flat_map(|_| picked.iter().copied()).collect();
     (!picked.is_empty()).then_some(picked)
 }
 
@@ -137,6 +155,10 @@ struct Samples {
     counters: Vec<i64>,
 }
 
+/// One finished scenario: name, fps, % of frames on time, p99 frame interval and p99 frame
+/// CPU time (ms).
+type RunResult = (&'static str, f32, f32, f32, f32);
+
 struct Run {
     scenarios: Vec<&'static Scenario>,
     index: usize,
@@ -159,6 +181,8 @@ struct Run {
     window: gtk::ApplicationWindow,
     /// Frames stepped in this scenario (frame-counted scripts).
     frame_no: u64,
+    /// Per finished scenario (see `RunResult`).
+    results: Vec<RunResult>,
 }
 
 fn percentile(sorted: &[f32], q: f32) -> f32 {
@@ -220,6 +244,11 @@ impl Run {
 
     fn begin(&mut self, canvas: &InkCanvas) {
         let Some(sc) = self.scenario() else { return };
+        if matches!(sc.action, Action::FileIo) {
+            let text = file_io(canvas, sc.canvas, sc.layers);
+            let _ = writeln!(self.report, "\n[{}] {}x{} px, {} layers, save + open\n{text}", sc.name, sc.canvas, sc.canvas, sc.layers);
+            self.seeded = None; // (the canvas holds the synthetic drawing now)
+        }
         let need_new = self.seeded != Some((sc.canvas, sc.layers));
         if need_new {
             self.seeded = Some((sc.canvas, sc.layers));
@@ -269,7 +298,7 @@ impl Run {
         let (w, h) = (canvas.width() as f64, canvas.height() as f64);
         let (cx, cy) = (w * 0.5, h * 0.5);
         match sc.action {
-            Action::Static | Action::Shot(..) => canvas.queue_draw(),
+            Action::Static | Action::Shot(..) | Action::FileIo => canvas.queue_draw(),
             Action::PanFullscreen => {
                 let a = t * 1.6;
                 canvas.bench_view(sc.zoom_rel, 0.5 + 0.18 * a.cos(), 0.5 + 0.18 * a.sin());
@@ -318,6 +347,20 @@ impl Run {
                 } else if self.pen_down {
                     canvas.bench_release();
                     self.pen_down = false;
+                } else {
+                    canvas.queue_draw();
+                }
+            }
+            Action::BigEdit => {
+                // Step k: invert, undo, redo, undo, redo...
+                let k = (t / 0.4) as u64;
+                if k != self.frame_no {
+                    self.frame_no = k;
+                    match k % 4 {
+                        0 => canvas.invert_layer(0),
+                        1 | 3 => canvas.undo(),
+                        _ => canvas.redo(),
+                    }
                 } else {
                     canvas.queue_draw();
                 }
@@ -376,6 +419,38 @@ impl Run {
                     self.stroke_no += 1;
                 }
             }
+        }
+    }
+
+    /// With repeats: each scenario's median and range, so one noisy run cannot mislead.
+    fn summarise(&mut self) {
+        let mut names: Vec<&str> = self.results.iter().map(|r| r.0).collect();
+        names.dedup();
+        let mut seen = std::collections::HashSet::new();
+        names.retain(|n| seen.insert(*n));
+        if self.results.len() <= names.len() {
+            return;
+        }
+        let _ = writeln!(self.report, "\nsummary: median over repeats [min .. max]");
+        let _ = writeln!(self.report, "  {:<16} {:>22} {:>22} {:>22} {:>22}", "scenario", "fps", "% on time", "p99 frame ms", "p99 frame CPU ms");
+        for name in names {
+            let runs: Vec<_> = self.results.iter().filter(|r| r.0 == name).collect();
+            let column = |f: &dyn Fn(&RunResult) -> f32| {
+                let mut v: Vec<f32> = runs.iter().map(|r| f(r)).collect();
+                v.sort_by(|a, b| a.total_cmp(b));
+                // (An even count averages the middle two: never the better of two runs.)
+                let n = v.len();
+                let median = if n % 2 == 0 { (v[n / 2 - 1] + v[n / 2]) * 0.5 } else { v[n / 2] };
+                format!("{median:7.1} [{:6.1} ..{:6.1}]", v[0], v[n - 1])
+            };
+            let _ = writeln!(
+                self.report,
+                "  {name:<16} {} {} {} {}",
+                column(&|r| r.1),
+                column(&|r| r.2),
+                column(&|r| r.3),
+                column(&|r| r.4)
+            );
         }
     }
 
@@ -447,6 +522,12 @@ impl Run {
             "  fps {fps:6.1} / {:.0} Hz   on time {on_time:5.1}%   missed vblank {missed}   warm-up worst {:.1} ms",
             self.refresh_hz, s.warmup_worst_ms
         );
+        let p99 = |v: &[f32]| {
+            let mut v = v.to_vec();
+            v.sort_by(|a, b| a.total_cmp(b));
+            percentile(&v, 0.99)
+        };
+        self.results.push((sc.name, fps, on_time, p99(&s.frame_ms), p99(&s.cpu_ms)));
         self.report.push_str(&describe("frame interval", &s.frame_ms));
         self.report.push_str(&describe("presented", &s.presented_ms));
         self.report.push_str(&describe("frame CPU", &s.cpu_ms));
@@ -457,10 +538,12 @@ impl Run {
         self.report.push_str(&describe("stroke release", &s.release_ms));
         let _ = writeln!(
             self.report,
-            "  holes: {} frames had visible tiles with nothing to show ({} tiles); {} frames fell back to the CPU picture\n  gpu: {} submits, wait {:.1} ms, readback {:.1} MB, tile uploads {} ({:.1} MB); mips {} tiles in {:.1} ms; textures {} ({:.1} MB); canvas composites {} (wait avg {:.2} ms)",
+            "  holes: {} frames had visible tiles with nothing to show ({} tiles); {} frames fell back to the CPU picture\n  GPU strokes verified: {} resident tiles, {} pixels differ from the document\n  gpu: {} submits, wait {:.1} ms, readback {:.1} MB, tile uploads {} ({:.1} MB); mips {} tiles in {:.1} ms; textures {} ({:.1} MB); canvas composites {} (wait avg {:.2} ms)",
             holes.0,
             holes.1,
             holes.2,
+            after.verified_tiles - before.verified_tiles,
+            after.verify_mismatches - before.verify_mismatches,
             after.gpu_submits - before.gpu_submits,
             (after.gpu_wait_us - before.gpu_wait_us) as f64 / 1000.0,
             mb(after.gpu_readback_bytes - before.gpu_readback_bytes),
@@ -497,8 +580,117 @@ impl std::fmt::Debug for ActionName {
             Action::Transform => write!(f, "transform drag"),
             Action::Roll => write!(f, "free roll + pan"),
             Action::StrokeShot(size) => write!(f, "fixed strokes, {size:.0} px, then a screenshot"),
+            Action::FileIo => write!(f, "frames right after the open"),
+            Action::BigEdit => write!(f, "invert a whole layer, undo, redo"),
         }
     }
+}
+
+/// Peak resident memory since the last `reset_peak` (Linux `VmHWM`), in bytes.
+fn peak_rss() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let kb: u64 = status.lines().find_map(|l| l.strip_prefix("VmHWM:"))?.split_whitespace().next()?.parse().ok()?;
+    Some(kb * 1024)
+}
+
+/// Start measuring peak memory afresh (writing 5 to clear_refs resets `VmHWM`).
+fn reset_peak() {
+    let _ = std::fs::write("/proc/self/clear_refs", "5");
+}
+
+/// A synthetic drawing that compresses like real artwork: smooth gradients, hatching, some
+/// noise; the bottom layer opaque, the others partly transparent with soft edges.
+fn synthetic_drawing(size: i32, layers: usize) -> crate::doc::StackData {
+    use rayon::prelude::*;
+    let n = size as usize;
+    let layers = (0..layers)
+        .map(|l| {
+            let mut px = vec![0u8; n * n * 4];
+            px.par_chunks_mut(n * 4).enumerate().for_each(|(y, row)| {
+                for x in 0..n {
+                    let (fx, fy) = (x as f32 / n as f32, y as f32 / n as f32);
+                    let k = l as f32 * 1.7;
+                    let wave = ((fx * 9.0 + k).sin() * (fy * 7.0 - k).cos()) * 0.5 + 0.5;
+                    let hatch = (((x + y * 3 + l * 11) / 7) % 5 == 0) as u8 as f32 * 0.15;
+                    let h = (x as u32).wrapping_mul(0x9E37_79B9) ^ (y as u32).wrapping_mul(0x85EB_CA6B) ^ (l as u32 * 0xC2B2_AE35);
+                    let grain = ((h >> 24) as f32 / 255.0 - 0.5) * 0.06;
+                    let v = (wave + hatch + grain).clamp(0.0, 1.0);
+                    let alpha = if l == 0 {
+                        255.0
+                    } else {
+                        // Soft blobs: about half of each upper layer is painted.
+                        let blob = ((fx * 5.0 + k).sin() + (fy * 4.0 + k * 0.5).cos()) * 0.5;
+                        ((blob * 2.0).clamp(0.0, 1.0) * 255.0).round()
+                    };
+                    let o = x * 4;
+                    row[o] = (v * 230.0) as u8;
+                    row[o + 1] = ((1.0 - v) * 180.0 + l as f32 * 10.0) as u8;
+                    row[o + 2] = (fx * 200.0 + l as f32 * 7.0) as u8;
+                    row[o + 3] = alpha as u8;
+                }
+            });
+            crate::doc::LayerData {
+                name: format!("Layer {}", l + 1),
+                visible: true,
+                locked: false,
+                opacity: 1.0,
+                pixels: crate::doc::data_from_pixels(size, size, 4, &px),
+            }
+        })
+        .collect();
+    crate::doc::StackData { w: size, h: size, layers, active: 0 }
+}
+
+/// Save the canvas's drawing (replaced by a synthetic one) and open it again, through the real
+/// file code; report time, file size and the peak memory of each step.
+fn file_io(canvas: &InkCanvas, size: i32, layers: usize) -> String {
+    let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
+    let mut out = String::new();
+    canvas.replace(synthetic_drawing(size, layers));
+    let base = crate::perf::rss_bytes().unwrap_or(0);
+    let dir = std::env::var_os("XDG_CACHE_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")))
+        .unwrap_or_else(std::env::temp_dir)
+        .join("inku");
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join(format!("bench-io-{}.jxl", std::process::id()));
+
+    reset_peak();
+    let started = std::time::Instant::now();
+    let export = canvas.export();
+    let saved = crate::io::save_jxl_shared_with_ticket(crate::io::begin_save(&path), export.image);
+    let save_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let save_peak = peak_rss().unwrap_or(0);
+    let bytes = std::fs::metadata(&path).map_or(0, |m| m.len());
+    let _ = writeln!(
+        out,
+        "  save   {save_ms:8.0} ms   file {:.1} MB   peak memory +{:.2} GB{}",
+        bytes as f64 / 1e6,
+        gb(save_peak.saturating_sub(base)),
+        saved.err().map_or(String::new(), |e| format!("   FAILED: {e}"))
+    );
+
+    crate::perf::trim_memory();
+    let base = crate::perf::rss_bytes().unwrap_or(0);
+    reset_peak();
+    let started = std::time::Instant::now();
+    let loaded = crate::io::load_jxl(&path);
+    let open_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let open_peak = peak_rss().unwrap_or(0);
+    let _ = writeln!(
+        out,
+        "  open   {open_ms:8.0} ms   peak memory +{:.2} GB{}",
+        gb(open_peak.saturating_sub(base)),
+        loaded.as_ref().err().map_or(String::new(), |e| format!("   FAILED: {e}"))
+    );
+    if let Ok(loaded) = loaded {
+        let started = std::time::Instant::now();
+        canvas.replace(loaded.data);
+        let _ = writeln!(out, "  replace {:7.0} ms (the opened drawing becomes the canvas)", started.elapsed().as_secs_f64() * 1000.0);
+    }
+    let _ = std::fs::remove_file(&path);
+    out
 }
 
 /// Render the canvas widget exactly as it is on screen (with the window's own renderer) and
@@ -554,9 +746,13 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
         seeded: None,
         window: window.clone(),
         frame_no: 0,
+        results: Vec::new(),
     }));
     let (app, window, canvas) = (app.clone(), window.clone(), canvas.clone());
     canvas.bench_take_input();
+    if std::env::var("INKU_BENCH_VERIFY").is_ok_and(|v| v != "0") {
+        crate::canvas::VERIFY_GPU_STROKES.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     // Give the window a moment to reach its final size before measuring anything.
     glib::timeout_add_local_once(std::time::Duration::from_millis(600), move || {
         let Some(clock) = window.frame_clock() else {
@@ -640,6 +836,7 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
                 r.started = None;
                 r.last_paint = None;
                 if r.scenario().is_none() {
+                    r.summarise();
                     let report = std::mem::take(&mut r.report);
                     drop(r);
                     println!("{report}");

@@ -1808,8 +1808,15 @@ impl Doc {
         self.end_stroke();
         self.begin_stroke();
         let ids: Vec<usize> = self.tiles.iter().enumerate().filter_map(|(i, t)| t.as_ref().map(|_| i)).collect();
-        for idx in ids {
-            let tile = self.tile_for_write(idx, IRect { x0: 0, y0: 0, x1: BUF, y1: BUF });
+        // The undo copies on all cores first; then `tile_for_write` only does the bookkeeping
+        // (damage, revision, history), and the pixels are inverted on all cores, a tile each.
+        // (Serially, a 16k layer took over a second on the UI thread.)
+        self.prime_backups(&ids);
+        for &idx in &ids {
+            self.tile_for_write(idx, IRect { x0: 0, y0: 0, x1: BUF, y1: BUF });
+        }
+        par_each(&mut self.tiles, |slot| {
+            let Some(tile) = slot.as_mut() else { return };
             for value in Arc::make_mut(&mut tile.pix).iter_mut() {
                 let [r, g, b, a] = value.to_ne_bytes();
                 if a == 0 {
@@ -1817,7 +1824,7 @@ impl Doc {
                 }
                 *value = u32::from_ne_bytes([a.saturating_sub(r), a.saturating_sub(g), a.saturating_sub(b), a]);
             }
-        }
+        });
         self.end_stroke()
     }
 
@@ -2290,6 +2297,11 @@ impl LayerStack {
     /// painted. The renderer uses it to decide when the visible cache membership needs pruning.
     pub(crate) fn render_structure_stamp(&self) -> u64 {
         self.revision
+    }
+
+    /// The stable id of the layer at `index` (it survives reordering; renderer caches key on it).
+    pub(crate) fn layer_id(&self, index: usize) -> Option<u64> {
+        self.layers.get(index).map(|layer| layer.id)
     }
 
     /// Stable ids used by tests to verify layer identity survives reordering.
@@ -3069,6 +3081,31 @@ mod tests {
         // and undoing it all restores blank paper
         assert!(a.undo());
         assert!(a.flatten_rgb().iter().all(|&v| v == 255));
+    }
+
+    #[test]
+    fn invert_changes_every_pixel_gutters_included_and_undo_restores_it() {
+        let mut d = Doc::new(1000, 700); // several tiles, a ragged edge
+        d.begin_stroke();
+        d.fill_rect(IRect { x0: 100, y0: 50, x1: 900, y1: 650 }, INK);
+        assert!(d.end_stroke());
+        let before: Vec<Option<Vec<u32>>> = d.tiles.iter().map(|t| t.as_ref().map(|t| t.pix.as_ref().clone())).collect();
+        assert!(d.invert_colors());
+        for (old, new) in before.iter().zip(&d.tiles) {
+            let (Some(old), Some(new)) = (old, new.as_ref()) else {
+                assert_eq!(old.is_some(), new.is_some());
+                continue;
+            };
+            // Every pixel of every buffer (gutters too: they mirror the neighbours' pixels).
+            for (&o, &n) in old.iter().zip(new.pix.iter()) {
+                let [r, g, b, a] = o.to_ne_bytes();
+                let want = if a == 0 { o } else { u32::from_ne_bytes([a - r.min(a), a - g.min(a), a - b.min(a), a]) };
+                assert_eq!(n, want);
+            }
+        }
+        assert!(d.undo());
+        let after: Vec<Option<Vec<u32>>> = d.tiles.iter().map(|t| t.as_ref().map(|t| t.pix.as_ref().clone())).collect();
+        assert_eq!(after, before);
     }
 
     #[test]

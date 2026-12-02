@@ -63,6 +63,10 @@ const CHECKER_CELL: f32 = 14.0;
 pub(crate) const CHECKER_LIGHT: f32 = 0.045;
 pub(crate) const CHECKER_DARK: f32 = 0.12;
 const CHECKER_PERIOD_S: f64 = 12.0;
+/// Set by the benchmark: at the end of every GPU stroke, check its resident tiles against the
+/// document (see `TileTextureCache::gpu_verify_ahead`; slow, testing only).
+pub(crate) static VERIFY_GPU_STROKES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Set by the benchmark's screenshot scenarios: time-driven decoration holds still.
 pub(crate) static FROZEN_CLOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -305,6 +309,8 @@ pub(crate) struct State {
     /// The rolled view, resampled once and then only slid about while the view is panned
     /// (see `draw_rolled`).
     rot_cache: Option<RollBuf>,
+    /// The brush cursor's outline as a node, for (size, roundness, zoom) (see `draw_cursor_round`).
+    cursor_node: RefCell<Option<((i32, u64, u64), gsk::RenderNode)>>,
     /// The GPU canvas's last frame: what it showed (see `gpu_frame_key`) and its texture. A frame
     /// with the same key re-uses the texture without walking the tiles at all.
     gpu_frame: Option<(Vec<u64>, gdk::Texture)>,
@@ -839,6 +845,7 @@ impl State {
             xform_glint: RefCell::new(None),
             rot_cache: None,
             gpu_frame: None,
+            cursor_node: RefCell::new(None),
             transform: None,
             effect_active: false,
             clip: None,
@@ -1139,6 +1146,18 @@ impl State {
         self.set_scale(tool, px / base);
     }
 
+    /// Hand the GPU brush results of the running stroke to the canvas's resident tiles (stage 2 of
+    /// the GPU document: they show this frame; the readback still writes them into the document).
+    fn apply_gpu_stroke(&mut self) {
+        let State { doc, stroke, tile_cache, .. } = self;
+        let Some(s) = stroke.as_mut() else { return };
+        let outputs = s.take_gpu_outputs();
+        if !outputs.is_empty() {
+            let layer = doc.active_index();
+            tile_cache.gpu_apply_brush(doc, layer, outputs);
+        }
+    }
+
     /// Bring home GPU brush results that finished since the last look, without waiting for the
     /// device. True if the picture changed and needs a redraw. (Strokes read their pixels back
     /// asynchronously, so the last dabs before a pause arrive here, not in a pointer event.)
@@ -1178,9 +1197,14 @@ impl State {
                 self.doc.ensure_layer(); // painting with no layer makes one (the dock notices)
                 self.doc.begin_stroke();
                 let mut s = Stroke::new(style);
+                // GPU brush results also go straight into the canvas's resident tiles (shown
+                // this frame, not after the readback). Not with a selection: it is applied when
+                // the results are written into the document, on the CPU.
+                s.set_gpu_capture(self.tile_cache.gpu_takes_strokes() && !self.doc.selection().is_active());
                 let (cx, cy) = self.view.to_canvas(x, y);
                 s.add(&mut self.doc, cx, cy, p);
                 self.stroke = Some(s);
+                self.apply_gpu_stroke();
                 self.pressure = p;
                 self.mode = Mode::Draw;
                 self.button = button;
@@ -1222,6 +1246,7 @@ impl State {
                     }
                     s.end_batch(doc);
                 }
+                self.apply_gpu_stroke();
             }
             Mode::Xform => self.xform_drag(x, y),
             Mode::Lasso => {
@@ -1259,9 +1284,16 @@ impl State {
         self.mode = Mode::Idle;
         // GPU brush results are read back asynchronously: write the last ones into the document
         // before `end_stroke` turns what changed into a history step.
+        self.apply_gpu_stroke();
         if let Some(mut stroke) = self.stroke.take() {
             stroke.finish(&mut self.doc);
         }
+        // Every readback is in the document now: it and the resident tiles agree again.
+        if VERIFY_GPU_STROKES.load(std::sync::atomic::Ordering::Relaxed) {
+            let (tiles, differing) = self.tile_cache.gpu_verify_ahead(&self.doc);
+            crate::perf::gpu_stroke_verified(tiles, differing);
+        }
+        self.tile_cache.gpu_stroke_ended();
         if was_resize {
             self.resize = None; // the size stays; the brush goes back to following the pointer
             return false;
@@ -2983,25 +3015,45 @@ impl State {
         let v = self.view;
         let (x, y, size, round) = cur;
         let (cx, cy) = v.to_canvas(x, y);
-        let pts = round_outline(round, IRect::square(cx, cy, size));
         let t = (1.0 / v.zoom) as f32; // one screen pixel, in canvas units
         let white = gdk::RGBA::new(1.0, 1.0, 1.0, 1.0);
         let black = gdk::RGBA::new(0.0, 0.0, 0.0, 0.9);
-        let path = gsk::PathBuilder::new();
-        for (i, p) in pts.iter().enumerate() {
-            if i == 0 {
-                path.move_to(p.0 as f32, p.1 as f32);
-            } else {
-                path.line_to(p.0 as f32, p.1 as f32);
+        // The outline only depends on the brush size, its roundness and the zoom; where it is
+        // is a translation. So it is built once (as a node at the footprint's own origin) and
+        // moved: a big brush's outline has hundreds of points, and stroking a new path on every
+        // frame of a stroke cost GTK about a millisecond of CPU per frame.
+        let footprint = IRect::square(cx, cy, size);
+        let key = (size, round.to_bits(), v.zoom.to_bits());
+        let node = {
+            let mut cache = self.cursor_node.borrow_mut();
+            if cache.as_ref().is_none_or(|(k, _)| *k != key) {
+                let pts = round_outline(round, IRect { x0: 0, y0: 0, x1: size, y1: size });
+                let path = gsk::PathBuilder::new();
+                for (i, p) in pts.iter().enumerate() {
+                    if i == 0 {
+                        path.move_to(p.0 as f32, p.1 as f32);
+                    } else {
+                        path.line_to(p.0 as f32, p.1 as f32);
+                    }
+                }
+                path.close();
+                let path = path.to_path();
+                let local = gtk::Snapshot::new();
+                local.append_stroke(&path, &gsk::Stroke::new(3.0 * t), &black);
+                local.append_stroke(&path, &gsk::Stroke::new(t), &white);
+                *cache = local.to_node().map(|node| (key, node));
             }
-        }
-        path.close();
-        let path = path.to_path();
+            cache.as_ref().map(|(_, node)| node.clone())
+        };
         let (px, py) = (cx.floor() as f32, cy.floor() as f32);
         let outline_pixel = v.zoom >= 3.0;
         enter_canvas_space(snap, &v);
-        snap.append_stroke(&path, &gsk::Stroke::new(3.0 * t), &black);
-        snap.append_stroke(&path, &gsk::Stroke::new(t), &white);
+        if let Some(node) = node {
+            snap.save();
+            snap.translate(&graphene::Point::new(footprint.x0 as f32, footprint.y0 as f32));
+            snap.append_node(&node);
+            snap.restore();
+        }
         if outline_pixel {
             let square = gsk::PathBuilder::new();
             square.move_to(px, py);
