@@ -309,16 +309,18 @@ fn worker_loop(shared: Arc<WorkerShared>, results: mpsc::Sender<Finished>) {
 /// are copied first); the CPU path runs the same kernel on all cores.
 fn build_tiles(jobs: &[Job]) -> Vec<Vec<u32>> {
     let started = std::time::Instant::now();
-    let tiles = build_tiles_inner(jobs);
+    let (tiles, on_gpu) = build_tiles_inner(jobs);
     // (Full-resolution jobs are plain copies: only real reductions count as "mip" work.)
     if jobs.first().is_some_and(|job| job.key.mip_factor > 1) {
-        crate::perf::mip_batch(tiles.len() as u64, started.elapsed().as_micros() as u64);
+        crate::perf::mip_batch(tiles.len() as u64, started.elapsed().as_micros() as u64, on_gpu);
     }
     tiles
 }
 
-fn build_tiles_inner(jobs: &[Job]) -> Vec<Vec<u32>> {
-    let Some(first) = jobs.first() else { return Vec::new() };
+/// The reduced tiles, and whether the GPU produced them (false = CPU kernel, either because the
+/// GPU path is off for this view or because it declined/failed this batch).
+fn build_tiles_inner(jobs: &[Job]) -> (Vec<Vec<u32>>, bool) {
+    let Some(first) = jobs.first() else { return (Vec::new(), false) };
     let factor = first.key.mip_factor.max(1) as usize;
     let smooth = first.key.smooth;
     if smooth && first.key.gpu_mips && factor > 1 {
@@ -336,13 +338,14 @@ fn build_tiles_inner(jobs: &[Job]) -> Vec<Vec<u32>> {
             .collect();
         if let Some(outputs) = crate::gpu::lanczos3_downsample_tiles(&inputs, factor as u32) {
             if outputs.len() == jobs.len() {
-                return outputs;
+                return (outputs, true);
             }
         }
     }
-    par_map(jobs, |job| {
+    let outputs = par_map(jobs, |job| {
         prepare_tile_pixels(&job.pixels, job.tx, job.ty, job.tw, job.th, job.cw, job.ch, factor, smooth)
-    })
+    });
+    (outputs, false)
 }
 
 // ---- the cache ------------------------------------------------------------------------------

@@ -439,12 +439,20 @@ impl SnapshotSource {
             .ok_or_else(|| "composite export size overflows address space".to_string())?;
         let estimated = layer_bytes.checked_add(composite_bytes)
             .ok_or_else(|| "snapshot memory estimate overflows address space".to_string())?;
-        const MAX_SNAPSHOT_PREP_BYTES: usize = 2 * 1024 * 1024 * 1024;
-        if estimated > MAX_SNAPSHOT_PREP_BYTES {
+        // The budget follows the memory the machine actually has free instead of a fixed 2 GiB:
+        // a 16384x16384 canvas with two layers needs ~3 GiB to export, which a fixed cap refused
+        // (the drawing could not be saved) while 17 GB were free. Half of what is available
+        // leaves room for the encoder's own transient copies; never go below the old 2 GiB floor.
+        const MIN_SNAPSHOT_PREP_BYTES: usize = 2 * 1024 * 1024 * 1024;
+        let max_snapshot_prep_bytes = available_memory_bytes()
+            .map(|avail| (avail / 2) as usize)
+            .unwrap_or(MIN_SNAPSHOT_PREP_BYTES)
+            .max(MIN_SNAPSHOT_PREP_BYTES);
+        if estimated > max_snapshot_prep_bytes {
             return Err(format!(
                 "preparing this export needs about {:.1} GiB for composite and layer buffers; the safe preparation budget is {:.1} GiB",
                 estimated as f64 / (1024.0 * 1024.0 * 1024.0),
-                MAX_SNAPSHOT_PREP_BYTES as f64 / (1024.0 * 1024.0 * 1024.0),
+                max_snapshot_prep_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             ));
         }
 
@@ -474,6 +482,13 @@ impl SnapshotSource {
         }
         Ok(Snapshot { w: self.w, h: self.h, composite, layers, active: self.active })
     }
+}
+
+/// Memory the OS says is available right now (Linux `MemAvailable`), in bytes.
+fn available_memory_bytes() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kb: u64 = text.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?.split_whitespace().next()?.parse().ok()?;
+    Some(kb * 1024)
 }
 
 fn snapshot_rgba_buffer(w: u32, h: u32, data: Vec<u8>) -> Result<PixelBuffer, String> {

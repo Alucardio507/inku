@@ -236,9 +236,15 @@ pub fn gpu_exec_ns(ns: u64) {
 }
 
 /// A batch of zoomed-out tiles was reduced (on the GPU or the CPU).
-pub fn mip_batch(tiles: u64, us: u64) {
+pub fn mip_batch(tiles: u64, us: u64, on_gpu: bool) {
     if us >= SLOW_MIP_US {
-        crate::log::metric("zoomed-out tile reduction batch > 50 ms", us as f64 / 1000.0, "ms");
+        // Separate labels so the log shows whether the slow batches ran on the GPU or the CPU.
+        let label = if on_gpu {
+            "zoomed-out tile reduction batch (GPU Lanczos) > 50 ms"
+        } else {
+            "zoomed-out tile reduction batch (CPU) > 50 ms"
+        };
+        crate::log::metric(label, us as f64 / 1000.0, "ms");
     }
     MIP_TILES.fetch_add(tiles, Relaxed);
     MIP_US.fetch_add(us, Relaxed);
