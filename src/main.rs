@@ -53,6 +53,7 @@
 //!                   Hold right-click for 0.3s, then release over a canvas pixel to sample;
 //!                   a short right-click opens the wheel. Moving off the canvas cancels the hold.
 
+mod bench;
 mod blend;
 mod brush_texture;
 mod brushmenu;
@@ -67,6 +68,7 @@ mod effects;
 mod effects_ui;
 mod geometry;
 mod gpu;
+mod gpu_canvas;
 mod gpu_fx;
 mod gpu_smudge;
 mod io;
@@ -827,6 +829,9 @@ fn log_display(window: &gtk::ApplicationWindow) {
     let hz = refresh_hz(window).map_or("unknown refresh".to_string(), |hz| format!("{hz:.0} Hz"));
     log::fact("display", format!("{}x{} px, {hz}, scale {:.2}", size.width(), size.height(), monitor.scale()));
     log::fact("gtk", format!("{}.{}.{}", gtk::major_version(), gtk::minor_version(), gtk::micro_version()));
+    if let Some(renderer) = window.renderer() {
+        log::fact("gsk_renderer", renderer.type_().name().to_string());
+    }
 }
 
 /// Height of the (invisible) title bar strip along the top edge, which moves the window.
@@ -1219,6 +1224,12 @@ fn build_ui(gtk_app: &gtk::Application) {
 
     window.present();
     canvas.grab_focus();
+
+    // INKU_BENCH=quick|full|<names>: run the scripted benchmark, write its report, quit.
+    if let Some(scenarios) = bench::requested() {
+        app.force_close.set(true);
+        bench::start(gtk_app, &window, &canvas, scenarios);
+    }
 }
 
 fn main() -> glib::ExitCode {

@@ -63,12 +63,17 @@ const CHECKER_CELL: f32 = 14.0;
 pub(crate) const CHECKER_LIGHT: f32 = 0.045;
 pub(crate) const CHECKER_DARK: f32 = 0.12;
 const CHECKER_PERIOD_S: f64 = 12.0;
+/// Set by the benchmark's screenshot scenarios: time-driven decoration holds still.
+pub(crate) static FROZEN_CLOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// While only the checkerboard is animating, redraw at about this rate (it is a slow fade).
 pub(crate) const CHECKER_FRAME_US: i64 = 40_000;
 
 /// 0 (checkerboard invisible) .. 1 (fully shown) at time `now_us`: a plain cosine, so it is
 /// always moving, eases at both turning points and has no flat stretch anywhere.
 fn checker_fade(now_us: i64) -> f32 {
+    // (A benchmark's screenshots must not depend on when they were taken.)
+    let now_us = if FROZEN_CLOCK.load(std::sync::atomic::Ordering::Relaxed) { 0 } else { now_us };
     let t = now_us as f64 / 1_000_000.0 / CHECKER_PERIOD_S;
     (0.5 - 0.5 * (std::f64::consts::TAU * t).cos()) as f32
 }
@@ -300,6 +305,9 @@ pub(crate) struct State {
     /// The rolled view, resampled once and then only slid about while the view is panned
     /// (see `draw_rolled`).
     rot_cache: Option<RollBuf>,
+    /// The GPU canvas's last frame: what it showed (see `gpu_frame_key`) and its texture. A frame
+    /// with the same key re-uses the texture without walking the tiles at all.
+    gpu_frame: Option<(Vec<u64>, gdk::Texture)>,
     hint: Hint,
     /// The glint of the floating picture's outline, rebuilt only when the transform moves.
     xform_glint: RefCell<Option<((Xf, usize, usize), SelCache)>>,
@@ -801,6 +809,7 @@ impl State {
             hint: Hint::default(),
             xform_glint: RefCell::new(None),
             rot_cache: None,
+            gpu_frame: None,
             transform: None,
             effect_active: false,
             clip: None,
@@ -2162,6 +2171,141 @@ impl State {
         self.rot_cache = Some(buf);
     }
 
+    /// The tiles of the region drawn by the GPU canvas compositor (see gpu_canvas.rs): every tile
+    /// of every visible layer composited into one texture, appended as a single node. While a
+    /// transform floats, the layers below it and above it are two textures with the floating
+    /// picture drawn between them. False if the compositor failed (it has switched itself off).
+    fn draw_tiles_gpu(
+        &mut self,
+        snap: &gtk::Snapshot,
+        region: (f32, f32, f32, f32),
+        (tx0, ty0, tx1, ty1): (i32, i32, i32, i32),
+        layer_order: &[usize],
+        active_layer: usize,
+    ) -> bool {
+        use crate::gpu_canvas::{Frame, FrameView};
+        let v = self.view;
+        let (cw, ch) = (self.doc.width(), self.doc.height());
+        let (buf, gut) = (doc::BUF as f64, doc::GUTTER as f64);
+        let (rx0, ry0, rx1, ry1) = region;
+        let rect = graphene::Rect::new(rx0, ry0, rx1 - rx0, ry1 - ry0);
+
+        // Nothing that shapes the picture changed since the last frame (the cursor moved, an
+        // overlay animates...): show the same texture again. On a huge canvas this skips walking
+        // thousands of tiles every frame. (Not while a transform floats: it is two textures.)
+        let key = (self.transform.is_none()).then(|| {
+            let (stamp_a, stamp_b, stamp_c) = self.tile_cache.content_stamp();
+            let mut key = vec![
+                self.doc.document_id(),
+                self.doc.composite_stamp(),
+                self.doc.render_structure_stamp(),
+                stamp_a,
+                stamp_b,
+                stamp_c as u64,
+                ((tx0 as u64) << 48) ^ ((ty0 as u64) << 32) ^ ((tx1 as u64) << 16) ^ ty1 as u64,
+                (self.scaling_filter() == gsk::ScalingFilter::Linear) as u64,
+            ];
+            key.extend(
+                [v.zoom, v.ox, v.oy, v.angle, v.dpi, v.sx(), v.sy(), rx0 as f64, ry0 as f64, rx1 as f64, ry1 as f64]
+                    .map(f64::to_bits),
+            );
+            for &layer in layer_order {
+                key.push(layer as u64);
+                key.push(self.doc.layer_opacity(layer).to_bits());
+            }
+            key
+        });
+        if let (Some(key), Some((last_key, texture))) = (key.as_ref(), self.gpu_frame.as_ref())
+            && key == last_key
+        {
+            snap.append_texture(texture, &rect);
+            return true;
+        }
+
+        // Where each tile position lands on screen, worked out once for all layers: the tile's
+        // own snapped rectangle (the clip) and where its whole texture, gutter included, goes.
+        let mut places: Vec<(i32, i32, [f32; 4], [f32; 4])> = Vec::new();
+        for ty in ty0..=ty1 {
+            for tx in tx0..=tx1 {
+                let (c0x, c0y) = ((tx * doc::TILE) as f64, (ty * doc::TILE) as f64);
+                let (c1x, c1y) = (((tx + 1) * doc::TILE).min(cw) as f64, ((ty + 1) * doc::TILE).min(ch) as f64);
+                let (sx0, sy0, sx1, sy1) = v.screen_rect(c0x, c0y, c1x, c1y);
+                if sx1 <= sx0 || sy1 <= sy0 {
+                    continue;
+                }
+                let ((ua, va), (ub, vb)) = (v.to_screen(c0x, c0y), v.to_screen(c1x, c1y));
+                let (ux0, ux1, uy0, uy1) = (ua.min(ub), ua.max(ub), va.min(vb), va.max(vb));
+                if ux1 <= ux0 || uy1 <= uy0 {
+                    continue;
+                }
+                let (kx, ky) = ((sx1 - sx0) / (ux1 - ux0), (sy1 - sy0) / (uy1 - uy0));
+                let (qa, qb) = (v.to_screen(c0x - gut, c0y - gut), v.to_screen(c0x - gut + buf, c0y - gut + buf));
+                let qx0 = sx0 + (qa.0.min(qb.0) - ux0) * kx;
+                let qx1 = sx0 + (qa.0.max(qb.0) - ux0) * kx;
+                let qy0 = sy0 + (qa.1.min(qb.1) - uy0) * ky;
+                let qy1 = sy0 + (qa.1.max(qb.1) - uy0) * ky;
+                let clip = [(sx0 as f32 - rx0), (sy0 as f32 - ry0), (sx1 as f32 - rx0), (sy1 as f32 - ry0)];
+                let quad = [(qx0 as f32 - rx0), (qy0 as f32 - ry0), (qx1 - qx0) as f32, (qy1 - qy0) as f32];
+                places.push((tx, ty, clip, quad));
+            }
+        }
+
+        let float_after = self.transform.is_some().then(|| layer_order.iter().copied().rfind(|&i| i <= active_layer));
+        let mut below = Frame::default();
+        let mut above = Frame::default();
+        for &layer_index in layer_order {
+            let opacity = self.doc.layer_opacity(layer_index) as f32;
+            let mut tiles = Vec::with_capacity(places.len());
+            for &(tx, ty, clip, quad) in &places {
+                if let Some(crate::render::TileTex::Gpu(slot)) = self.tile_cache.tile_texture(&self.doc, layer_index, tx, ty) {
+                    tiles.push((slot, clip, quad));
+                }
+            }
+            // Layers above the floating transform's own layer go on top of it.
+            let on_top = match float_after {
+                Some(Some(last_below)) => layer_index > last_below,
+                Some(None) => true, // nothing at or below the active layer: it floats under all
+                None => false,
+            };
+            if on_top { &mut above } else { &mut below }.layers.push((opacity, tiles));
+        }
+
+        let (c, s) = v.cos_sin();
+        let view = FrameView {
+            size: (rx1 - rx0, ry1 - ry0),
+            scale: v.dpi.max(1.0) as f32,
+            turn: (c.round() as f32, s.round() as f32),
+            flip: (v.sx().signum() as f32, v.sy().signum() as f32),
+            linear: self.scaling_filter() == gsk::ScalingFilter::Linear,
+        };
+        self.gpu_frame = None;
+        let draw = |cache: &mut crate::render::TileTextureCache, frame: &Frame| -> Option<Option<gdk::Texture>> {
+            if frame.is_empty() {
+                return Some(None);
+            }
+            let texture = cache.gpu_render(view, frame)?;
+            snap.append_texture(&texture, &rect);
+            Some(Some(texture))
+        };
+        let Some(lower) = draw(&mut self.tile_cache, &below) else { return false };
+        if let (Some(key), Some(texture)) = (key, lower) {
+            // (Built after the tiles were walked: drawing may have uploaded prepared pictures.)
+            let mut key = key;
+            let (stamp_a, stamp_b, stamp_c) = self.tile_cache.content_stamp();
+            key[3] = stamp_a;
+            key[4] = stamp_b;
+            key[5] = stamp_c as u64;
+            self.gpu_frame = Some((key, texture));
+        }
+        if self.transform.is_some() {
+            self.draw_floating(snap);
+            if draw(&mut self.tile_cache, &above).is_none() {
+                return false;
+            }
+        }
+        true
+    }
+
     fn draw_scene(&mut self, snap: &gtk::Snapshot, region: (f32, f32, f32, f32)) {
         let (rx0, ry0, rx1, ry1) = region;
         let v = self.view;
@@ -2223,26 +2367,36 @@ impl State {
         // shown is still decided by `tile_mip`, so the picture is the same as without it.)
         let tile_ring = crate::render::prefetch_ring(v.zoom, v.dpi);
         let tile_ahead = crate::render::prefetch_mip_factor(v.zoom, v.dpi).unwrap_or(0);
-        let tile_aligned = if aligned {
-            self.tile_cache.prepare_visible_tiles(
-                &mut self.doc,
-                tx0,
-                ty0,
-                tx1,
-                ty1,
-                tile_mip,
-                tile_smooth,
-                tile_ring,
-                tile_ahead,
-            )
-        } else {
-            false
-        };
+        let mut tile_aligned = aligned
+            && self.tile_cache.prepare_visible_tiles(&mut self.doc, tx0, ty0, tx1, ty1, tile_mip, tile_smooth, tile_ring, tile_ahead);
 
         let filter = self.scaling_filter();
         let (buf, gut) = (doc::BUF as f64, doc::GUTTER as f64);
 
-        if tile_aligned {
+        // The GPU canvas: all tiles of all layers composited by wgpu into one texture.
+        let mut gpu_drawn = false;
+        if tile_aligned && self.tile_cache.gpu_active() {
+            gpu_drawn = self.draw_tiles_gpu(snap, region, (tx0, ty0, tx1, ty1), &layer_order, active_layer);
+            if !gpu_drawn {
+                // The compositor gave up (and switched itself off): this frame, and every later
+                // one, is drawn by the GSK tile path.
+                tile_aligned = self.tile_cache.prepare_visible_tiles(
+                    &mut self.doc,
+                    tx0,
+                    ty0,
+                    tx1,
+                    ty1,
+                    tile_mip,
+                    tile_smooth,
+                    tile_ring,
+                    tile_ahead,
+                );
+            }
+        }
+
+        if gpu_drawn {
+            // (Drawn above, floating transform included.)
+        } else if tile_aligned {
             // Rolled by a multiple of 90 degrees (or not at all): tile edges are snapped to whole
             // device pixels, and each texture is turned and mirrored about its own centre.
             let turned_or_mirrored = v.angle != 0.0 || v.flip_x || v.flip_y;
@@ -2271,7 +2425,7 @@ impl State {
                     for tx in tx0..=tx1 {
                         layers_here.clear();
                         for (slot, &layer_index) in layer_order.iter().enumerate() {
-                            if let Some(tex) = self.tile_cache.tile_texture(&self.doc, layer_index, tx, ty) {
+                            if let Some(crate::render::TileTex::Gdk(tex)) = self.tile_cache.tile_texture(&self.doc, layer_index, tx, ty) {
                                 layers_here.push((opacities[slot], tex));
                             }
                         }
@@ -2331,7 +2485,7 @@ impl State {
                 }
                 for ty in ty0..=ty1 {
                     for tx in tx0..=tx1 {
-                        let Some(tex) = self.tile_cache.tile_texture(&self.doc, layer_index, tx, ty) else { continue };
+                        let Some(crate::render::TileTex::Gdk(tex)) = self.tile_cache.tile_texture(&self.doc, layer_index, tx, ty) else { continue };
                         // The tile's canvas rect, and where it lands on screen (snapped to whole
                         // *device* pixels, which on a 125% screen are not whole logical ones;
                         // neighbours share the exact same snapped edge: no gaps, no overlap, no seam).
@@ -2849,11 +3003,13 @@ mod imp {
         pub(crate) on_color: RefCell<Option<Rc<dyn Fn(f64, f64)>>>,
         /// A coalesced title refresh is already scheduled (see `notify_title_soon`).
         pub(crate) title_pending: std::cell::Cell<bool>,
+        /// A scripted benchmark drives the canvas: real pointer events are ignored.
+        pub(crate) scripted: std::cell::Cell<bool>,
     }
 
     impl Default for InkCanvas {
         fn default() -> Self {
-            Self { state: RefCell::new(State::new()), on_change: RefCell::new(None), on_tool: RefCell::new(Vec::new()), on_view: RefCell::new(Vec::new()), on_preview: RefCell::new(Vec::new()), on_color: RefCell::new(None), title_pending: std::cell::Cell::new(false) }
+            Self { state: RefCell::new(State::new()), on_change: RefCell::new(None), on_tool: RefCell::new(Vec::new()), on_view: RefCell::new(Vec::new()), on_preview: RefCell::new(Vec::new()), on_color: RefCell::new(None), title_pending: std::cell::Cell::new(false), scripted: std::cell::Cell::new(false) }
         }
     }
 
@@ -3035,7 +3191,8 @@ mod imp {
             if !matches!(
                 ty,
                 E::ButtonPress | E::ButtonRelease | E::MotionNotify | E::EnterNotify | E::LeaveNotify | E::ProximityIn | E::ProximityOut
-            ) {
+            ) || self.scripted.get()
+            {
                 return glib::Propagation::Proceed;
             }
 
@@ -4090,6 +4247,9 @@ impl InkCanvas {
     /// pan, lasso or transform drag, and forget a right-button hold, so the canvas is idle and the
     /// colour wheel can be opened again the moment the window is back.
     pub fn reset_input(&self) {
+        if self.imp().scripted.get() {
+            return; // (a benchmark's scripted gesture does not depend on window focus)
+        }
         let committed = {
             let mut st = self.imp().state.borrow_mut();
             st.right_down = false;
@@ -4590,6 +4750,107 @@ impl InkCanvas {
         } else {
             None
         }
+    }
+
+    // ---- scripted benchmark (bench.rs) ------------------------------------
+    //
+    // These drive the same state the pointer handlers drive, so a benchmark measures the real
+    // stroke engine, tile cache and scene building, on the real frame clock.
+
+    /// From now on only the script moves the pointer: real pointer events are ignored (a mouse
+    /// resting over the window would otherwise end every scripted stroke).
+    pub fn bench_take_input(&self) {
+        self.imp().scripted.set(true);
+    }
+
+    /// Zoom (relative to "fit") centred on canvas point (fx, fy), given as fractions of the canvas.
+    pub fn bench_view(&self, zoom_rel: f64, fx: f64, fy: f64) {
+        {
+            let mut st = self.imp().state.borrow_mut();
+            let (w, h) = (self.width(), self.height());
+            if w <= 0 || h <= 0 {
+                return;
+            }
+            let fit = st.exact_fit(w, h);
+            let z = (fit * zoom_rel).clamp(st.view.min_zoom, MAX_ZOOM);
+            st.view.zoom = z;
+            let (cw, ch) = (st.doc.width() as f64, st.doc.height() as f64);
+            st.view.pin(cw * fx, ch * fy, w as f64 * 0.5, h as f64 * 0.5);
+            st.fit = false;
+            st.view_ready = true;
+            st.last_size = (w, h);
+        }
+        self.queue_draw();
+    }
+
+    /// Turn and mirror the view (call before `bench_view`, which centres it). The pointer leaves
+    /// the canvas so no brush cursor is drawn.
+    pub fn bench_orient(&self, angle: f64, flip_x: bool, flip_y: bool) {
+        {
+            let mut st = self.imp().state.borrow_mut();
+            st.view.set_angle(angle);
+            st.view.flip_x = flip_x;
+            st.view.flip_y = flip_y;
+            st.inside = false;
+        }
+        self.queue_draw();
+    }
+
+    /// The pointer hovers at widget point (x, y) (the brush cursor follows it).
+    pub fn bench_hover(&self, x: f64, y: f64) {
+        {
+            let mut st = self.imp().state.borrow_mut();
+            st.pointer = (x, y);
+            st.inside = true;
+        }
+        self.queue_draw();
+    }
+
+    /// Select a drawing tool and its size in canvas pixels.
+    pub fn bench_tool(&self, tool: Tool, size_px: f64) {
+        {
+            let mut st = self.imp().state.borrow_mut();
+            st.tool = tool;
+            st.selecting = false;
+            st.picking = false;
+            let base = tool.style().default_width;
+            st.set_scale(tool, size_px / base.max(1e-6));
+        }
+        self.queue_draw();
+    }
+
+    /// Pen down at widget point (x, y).
+    pub fn bench_press(&self, x: f64, y: f64, pressure: f64) {
+        self.imp().state.borrow_mut().press(1, x, y, Some(pressure), false);
+        self.queue_draw();
+    }
+
+    /// One pointer event carrying `samples` (oldest first). Returns the microseconds it took.
+    pub fn bench_motion(&self, samples: &[(f64, f64, Option<f64>)]) -> u64 {
+        let started = std::time::Instant::now();
+        self.imp().state.borrow_mut().motion(samples);
+        let us = started.elapsed().as_micros() as u64;
+        crate::perf::input_event(us);
+        self.queue_draw();
+        us
+    }
+
+    /// Pen up. Returns the microseconds the release (final readback + history step) took.
+    pub fn bench_release(&self) -> u64 {
+        let started = std::time::Instant::now();
+        let committed = self.imp().state.borrow_mut().release(1);
+        let us = started.elapsed().as_micros() as u64;
+        self.queue_draw();
+        if committed {
+            self.notify_changed();
+        }
+        us
+    }
+
+    /// One-line summary of document and cache memory, for the benchmark report.
+    pub fn bench_memory(&self) -> String {
+        let st = self.imp().state.borrow();
+        format!("{}; {}", st.doc.memory_split(), st.tile_cache.memory_split())
     }
 
     fn replace_doc(&self, doc: LayerStack) {

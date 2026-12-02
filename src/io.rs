@@ -137,10 +137,7 @@ fn encode_jxl(rgb: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
         .speed(speed_for(w as u64 * h as u64))
         .build()
         .map_err(|e| format!("could not start the JPEG XL encoder: {e}"))?;
-    let out = enc
-        .encode::<u8, u8>(rgb, w, h)
-        .map_err(|e| format!("JPEG XL encoding failed: {e}"))?;
-    Ok(out.data)
+    enc.encode::<u8>(rgb, w, h).map_err(|e| format!("JPEG XL encoding failed: {e}"))
 }
 
 /// Pixels as the decoder produced them: `channels` interleaved u8 values per pixel.

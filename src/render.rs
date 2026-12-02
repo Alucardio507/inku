@@ -73,13 +73,21 @@ struct TileKey {
     gpu_mips: bool,
 }
 
+/// A tile picture ready to draw: a GDK texture (GSK tile path) or a slot in the GPU canvas
+/// atlas (see gpu_canvas.rs). Cheap to clone.
+#[derive(Clone)]
+pub(crate) enum TileTex {
+    Gdk(gdk::Texture),
+    Gpu(std::rc::Rc<crate::gpu_canvas::GpuSlot>),
+}
+
 struct CachedTexture {
     revision: u64,
     /// The tile's take serial when this texture was built (see `TileTextureCache::take_serial`).
     serial: u64,
     /// Last tick this texture was drawn or built; the eviction order.
     used: u64,
-    texture: gdk::Texture,
+    texture: TileTex,
 }
 
 struct PreparedTile {
@@ -370,24 +378,28 @@ fn key_bytes(key: &TileKey) -> usize {
 }
 
 /// Drop least recently used entries that are not `protected` until the unprotected ones fit in
-/// `budget` bytes.
+/// `budget` bytes. Once over budget it trims to `TRIM_TO` of it, so the calls that follow (one per
+/// tile crossed while panning) find room and return after one allocation-free pass, instead of
+/// sorting every cached tile each time.
+/// Coarsest-level entries are never evicted: the permanent stand-ins are exactly these (see
+/// `STANDIN_FACTOR`), and the few view textures of that level are the same pictures.
 fn trim_lru<V>(map: &mut HashMap<TileKey, V>, protected: &HashSet<TileKey>, budget: usize, used: impl Fn(&V) -> u64) {
-    let mut total = 0usize;
-    let mut candidates: Vec<(u64, TileKey, usize)> = Vec::new();
-    for (key, value) in map.iter() {
-        if protected.contains(key) {
-            continue;
-        }
-        let bytes = key_bytes(key);
-        total += bytes;
-        candidates.push((used(value), *key, bytes));
-    }
+    const TRIM_TO: f64 = 0.85;
+    let protected = |key: &TileKey| key.mip_factor == STANDIN_FACTOR || protected.contains(key);
+    let total: usize = map.keys().filter(|key| !protected(key)).map(key_bytes).sum();
     if total <= budget {
         return;
     }
+    let mut candidates: Vec<(u64, TileKey, usize)> = map
+        .iter()
+        .filter(|(key, _)| !protected(key))
+        .map(|(key, value)| (used(value), *key, key_bytes(key)))
+        .collect();
     candidates.sort_unstable_by_key(|candidate| candidate.0);
+    let target = (budget as f64 * TRIM_TO) as usize;
+    let mut total = total;
     for (_, key, bytes) in candidates {
-        if total <= budget {
+        if total <= target {
             break;
         }
         map.remove(&key);
@@ -434,6 +446,12 @@ pub(crate) struct TileTextureCache {
     standin_scan: Option<(u64, u64, bool)>,
     /// Stand-ins are still being built: the canvas keeps drawing so the scan carries on.
     standin_busy: bool,
+    /// The GPU compositor, once the device is ready (None: GSK tile path).
+    gpu: Option<crate::gpu_canvas::GpuCanvas>,
+    /// The compositor was tried (once per run; a failure at draw time also ends it).
+    gpu_tried: bool,
+    /// Counts pictures put into `prepared` (they become textures when next drawn).
+    prepared_inserts: u64,
 }
 
 impl TileTextureCache {
@@ -441,13 +459,61 @@ impl TileTextureCache {
     pub(crate) fn memory_split(&self) -> String {
         let textures: usize = self.textures.keys().map(key_bytes).sum();
         let prepared: usize = self.prepared.keys().map(key_bytes).sum();
+        let gpu = self
+            .gpu
+            .as_ref()
+            .map_or(String::new(), |g| format!(", GPU canvas {}", crate::perf::format_bytes(g.memory_bytes())));
         format!(
-            "texture cache {} tiles ({}), prepared {} tiles ({})",
+            "texture cache {} tiles ({}), prepared {} tiles ({}){gpu}",
             self.textures.len(),
             crate::perf::format_bytes(textures as u64),
             self.prepared.len(),
             crate::perf::format_bytes(prepared as u64),
         )
+    }
+
+    /// Changes whenever what `tile_texture` would hand out may have changed: a picture was
+    /// prepared, uploaded, allocated or evicted. With an unchanged document and view, an equal
+    /// stamp means the last frame's picture is still exact.
+    pub(crate) fn content_stamp(&self) -> (u64, u64, usize) {
+        (self.prepared_inserts, self.gpu.as_ref().map_or(0, |g| g.generation()), self.textures.len())
+    }
+
+    /// Tiles are pictures in the GPU canvas atlas: the canvas must draw them with `gpu_render`.
+    pub(crate) fn gpu_active(&self) -> bool {
+        self.gpu.is_some()
+    }
+
+    /// Start the GPU compositor once the device is ready. Cached GDK textures are dropped: from
+    /// now on every tile picture lives in the GPU atlas.
+    fn try_start_gpu(&mut self) {
+        if self.gpu_tried || !crate::gpu::initialization_finished() {
+            return;
+        }
+        self.gpu_tried = true;
+        if let Some(gpu) = crate::gpu_canvas::GpuCanvas::new() {
+            self.clear();
+            self.gpu = Some(gpu);
+            crate::log::fact("canvas_renderer", "GPU compositor (wgpu, one dmabuf texture per frame)".into());
+        } else {
+            crate::log::fact("canvas_renderer", "GSK tiles (one texture node per tile and layer)".into());
+        }
+    }
+
+    /// Composite a frame on the GPU. On failure the compositor is switched off for good and the
+    /// cache is emptied, so the next frame is drawn by the GSK tile path.
+    pub(crate) fn gpu_render(
+        &mut self,
+        view: crate::gpu_canvas::FrameView,
+        frame: &crate::gpu_canvas::Frame,
+    ) -> Option<gdk::Texture> {
+        let result = self.gpu.as_mut()?.render(view, frame);
+        if result.is_none() {
+            self.clear();
+            self.gpu = None;
+            crate::log::fact("canvas_renderer", "GSK tiles (the GPU compositor failed and switched itself off)".into());
+        }
+        result
     }
 
     pub(crate) fn clear(&mut self) {
@@ -490,6 +556,7 @@ impl TileTextureCache {
     fn drain_finished(&mut self) {
         let mut received_required = false;
         let mut received_standin = false;
+        let mut standins_done: Vec<Finished> = Vec::new();
         let mut dead = false;
         if let Some(results) = self.worker.results.as_ref() {
             loop {
@@ -509,17 +576,13 @@ impl TileTextureCache {
                             continue;
                         }
                         if done.key.mip_factor == STANDIN_FACTOR {
-                            // Tiny: turned into a texture at once, so it can stand in right away.
-                            let texture = standin_texture(done.pixels);
-                            self.textures.insert(
-                                done.key,
-                                CachedTexture { revision: done.revision, serial: done.serial, used: self.tick, texture },
-                            );
-                            self.standins.insert(done.key);
-                            received_standin = true;
+                            // Tiny: turned into a texture right after this loop, so it can
+                            // stand in at once.
+                            standins_done.push(done);
                             continue;
                         }
                         let bytes = glib::Bytes::from_owned(OwnedTilePixels(done.pixels));
+                        self.prepared_inserts = self.prepared_inserts.wrapping_add(1);
                         self.prepared.insert(
                             done.key,
                             PreparedTile { revision: done.revision, serial: done.serial, damage: done.damage, used: self.tick, bytes },
@@ -532,6 +595,12 @@ impl TileTextureCache {
                     }
                 }
             }
+        }
+        for done in standins_done {
+            let Some(texture) = self.standin_texture(done.pixels) else { continue };
+            self.textures.insert(done.key, CachedTexture { revision: done.revision, serial: done.serial, used: self.tick, texture });
+            self.standins.insert(done.key);
+            received_standin = true;
         }
         if dead {
             let mut worker = MipWorker::default();
@@ -594,17 +663,80 @@ impl TileTextureCache {
 
     /// Build jobs right now, on this thread (edited tiles, cold tiles, or no worker).
     fn build_sync(&mut self, jobs: Vec<Job>) {
+        let jobs = self.build_sync_on_gpu(jobs);
         if jobs.is_empty() {
             return;
         }
         let outputs = build_tiles(&jobs);
         for (job, pixels) in jobs.iter().zip(outputs) {
             let bytes = glib::Bytes::from_owned(OwnedTilePixels(pixels));
+            self.prepared_inserts = self.prepared_inserts.wrapping_add(1);
             self.prepared.insert(
                 job.key,
                 PreparedTile { revision: job.revision, serial: job.serial, damage: job.damage, used: self.tick, bytes },
             );
         }
+    }
+
+    /// GPU canvas: reduce zoomed-out tiles straight into their atlas slots on the GPU (no
+    /// readback, no wait: the frame's composite, submitted after, sees them). Returns the jobs it
+    /// did not take (full resolution, nearest filter, or no GPU path), to be built as usual.
+    fn build_sync_on_gpu(&mut self, jobs: Vec<Job>) -> Vec<Job> {
+        let Some(gpu) = self.gpu.as_mut() else { return jobs };
+        if !gpu.can_reduce() || jobs.is_empty() {
+            return jobs;
+        }
+        let (direct, mut rest): (Vec<Job>, Vec<Job>) =
+            jobs.into_iter().partition(|job| job.key.mip_factor > 1 && job.key.smooth && job.key.gpu_mips);
+        let mut factors: Vec<u8> = direct.iter().map(|job| job.key.mip_factor).collect();
+        factors.sort_unstable();
+        factors.dedup();
+        let mut direct = direct;
+        for factor in factors {
+            let group: Vec<Job>;
+            (group, direct) = direct.into_iter().partition(|job| job.key.mip_factor == factor);
+            let exp = factor.trailing_zeros() as u8;
+            let mut slots = Vec::with_capacity(group.len());
+            for job in &group {
+                let reuse = match self.textures.get(&job.key).map(|entry| &entry.texture) {
+                    Some(TileTex::Gpu(slot)) => Some(slot.clone()),
+                    _ => None,
+                };
+                match reuse.or_else(|| gpu.alloc(exp)) {
+                    Some(slot) => slots.push(slot),
+                    None => break,
+                }
+            }
+            if slots.len() != group.len() {
+                rest.extend(group);
+                continue;
+            }
+            // Border tiles repeat their edge pixels into the gutter first (as on the CPU path).
+            let clamped: Vec<Option<Vec<u32>>> = group
+                .iter()
+                .map(|job| {
+                    job.on_border().then(|| {
+                        let mut pixels = job.pixels.as_ref().clone();
+                        clamp_outside(&mut pixels, job.tx, job.ty, job.tw, job.th, job.cw, job.ch);
+                        pixels
+                    })
+                })
+                .collect();
+            let tiles: Vec<&[u32]> =
+                group.iter().zip(&clamped).map(|(job, own)| own.as_deref().unwrap_or(job.pixels.as_slice())).collect();
+            if !gpu.reduce_into(&slots, &tiles, factor as u32) {
+                rest.extend(group);
+                continue;
+            }
+            for (job, slot) in group.iter().zip(slots) {
+                self.prepared.remove(&job.key);
+                self.textures.insert(
+                    job.key,
+                    CachedTexture { revision: job.revision, serial: job.serial, used: self.tick, texture: TileTex::Gpu(slot) },
+                );
+            }
+        }
+        rest
     }
 
     /// Find tiles of the whole document that still lack a current stand-in and queue up to
@@ -711,6 +843,7 @@ impl TileTextureCache {
         prefetch_mip: u8,
     ) -> bool {
         self.tick = self.tick.wrapping_add(1);
+        self.try_start_gpu();
         self.drain_finished();
         let mip_factor = if mip_factor.is_power_of_two() && mip_factor <= 16 { mip_factor } else { 1 };
         let prefetch_mip = if prefetch_mip != mip_factor && prefetch_mip.is_power_of_two() && prefetch_mip <= 16 {
@@ -755,7 +888,9 @@ impl TileTextureCache {
 
         let side = doc::BUF as usize / mip_factor as usize;
         let bytes_per_tile = side.saturating_mul(side).saturating_mul(4);
-        let max_visible_tiles = (MAX_TILE_CACHE_BYTES / bytes_per_tile.max(1)).min(MAX_VISIBLE_TILE_NODES);
+        // (The node limit is GSK's: the GPU compositor draws any number of tiles in a few calls.)
+        let node_limit = if self.gpu.is_some() { usize::MAX } else { MAX_VISIBLE_TILE_NODES };
+        let max_visible_tiles = (MAX_TILE_CACHE_BYTES / bytes_per_tile.max(1)).min(node_limit);
 
         let (grid_w, grid_h) = stack.tile_grid();
         let has_view = tx0 <= tx1 && ty0 <= ty1;
@@ -858,8 +993,8 @@ impl TileTextureCache {
         }
 
         // Keep what is in or next to the view; trim everything else to the retained budgets.
-        if let Some(mut protected) = visible {
-            protected.extend(self.standins.iter().copied()); // the stand-ins are never evicted
+        if let Some(protected) = visible {
+            // (The stand-ins are never evicted: `trim_lru` exempts their level.)
             trim_lru(&mut self.textures, &protected, RETAINED_TEXTURE_BYTES, |entry| entry.used);
             trim_lru(&mut self.prepared, &protected, RETAINED_PREPARED_BYTES, |entry| entry.used);
         }
@@ -965,7 +1100,7 @@ impl TileTextureCache {
         layer_index: usize,
         tx: i32,
         ty: i32,
-    ) -> Option<gdk::Texture> {
+    ) -> Option<TileTex> {
         // Check the cheap identity/revision metadata before asking the document for its Arc.
         // A cache hit is the common case during pointer motion and repeated draws; cloning the
         // pixel Arc here would add refcount traffic for every visible tile on every frame.
@@ -987,7 +1122,7 @@ impl TileTextureCache {
         if self.prepared.get(&key).is_some_and(|entry| entry.revision == meta.revision) {
             let prepared = self.prepared.remove(&key)?;
             let old = self.textures.remove(&key);
-            return Some(self.build_texture(key, &meta, tx, ty, prepared, old));
+            return self.build_texture(key, &meta, tx, ty, prepared, old);
         }
         self.fallback_texture(&key, meta.revision)
     }
@@ -1000,47 +1135,58 @@ impl TileTextureCache {
         ty: i32,
         prepared: PreparedTile,
         old: Option<CachedTexture>,
-    ) -> gdk::Texture {
+    ) -> Option<TileTex> {
         let side = doc::BUF / key.mip_factor as i32;
         let on_border = tx == 0 || ty == 0 || tx == meta.tile_grid.0 - 1 || ty == meta.tile_grid.1 - 1;
-        let mut builder = gdk::MemoryTextureBuilder::new()
-            .set_bytes(Some(&prepared.bytes))
-            .set_width(side)
-            .set_height(side)
-            .set_stride((side * 4) as usize)
-            .set_format(gdk::MemoryFormat::R8g8b8a8Premultiplied);
-
-        // GTK 4.16 can retain the previous texture and limit redraw/upload to the region that
-        // changed. Border tiles are uploaded whole because edge-clamping affects their gutters.
         // The damage is only trusted if this texture's pixels were the last ones built from the
         // tile: any other consumer of the document's damage (another level) makes it incomplete.
-        if !on_border {
-            if let Some(old) = old.as_ref() {
-                if old.serial.checked_add(1) == Some(prepared.serial) {
-                    if let Some((x, y, width, height)) = mip_region_bounds(prepared.damage, key.mip_factor) {
-                        let region = cairo::Region::create_rectangle(&cairo::RectangleInt::new(x, y, width, height));
-                        builder = builder
-                            .set_update_texture(Some(&old.texture))
-                            .set_update_region(Some(&region));
-                    }
-                }
+        // Border tiles are uploaded whole because edge-clamping affects their gutters.
+        let patch = if on_border {
+            None
+        } else {
+            old.as_ref()
+                .filter(|old| old.serial.checked_add(1) == Some(prepared.serial))
+                .and_then(|_| mip_region_bounds(prepared.damage, key.mip_factor))
+        };
+
+        let texture = if let Some(gpu) = self.gpu.as_mut() {
+            // GPU canvas: the picture goes into an atlas slot; an edit patches the old slot in
+            // place with just the rectangle that changed.
+            let (slot, region) = match old.map(|o| o.texture) {
+                Some(TileTex::Gpu(slot)) if patch.is_some() => (slot, patch),
+                _ => (gpu.alloc(key.mip_factor.trailing_zeros() as u8)?, None),
+            };
+            gpu.upload(&slot, &prepared.bytes, region);
+            TileTex::Gpu(slot)
+        } else {
+            let mut builder = gdk::MemoryTextureBuilder::new()
+                .set_bytes(Some(&prepared.bytes))
+                .set_width(side)
+                .set_height(side)
+                .set_stride((side * 4) as usize)
+                .set_format(gdk::MemoryFormat::R8g8b8a8Premultiplied);
+            // GTK 4.16 can retain the previous texture and limit redraw/upload to the region
+            // that changed.
+            if let (Some((x, y, width, height)), Some(TileTex::Gdk(old_texture))) = (patch, old.as_ref().map(|o| &o.texture)) {
+                let region = cairo::Region::create_rectangle(&cairo::RectangleInt::new(x, y, width, height));
+                builder = builder.set_update_texture(Some(old_texture)).set_update_region(Some(&region));
             }
-        }
-        let texture = builder.build().upcast::<gdk::Texture>();
-        crate::perf::texture_upload(side as u64 * side as u64 * 4);
+            crate::perf::texture_upload(side as u64 * side as u64 * 4);
+            TileTex::Gdk(builder.build().upcast::<gdk::Texture>())
+        };
         // The revision was checked against the document's before this was called, and prepared
         // bytes are only accepted for that same revision.
         self.textures.insert(
             key,
             CachedTexture { revision: prepared.revision, serial: prepared.serial, used: self.tick, texture: texture.clone() },
         );
-        texture
+        Some(texture)
     }
 
     /// The texture of the nearest other mip level that holds this revision of the tile; finer
     /// levels first at equal distance (sharper rather than blurrier). The same tile area is
     /// covered by every level, so it is drawn into the same rectangle.
-    fn fallback_texture(&mut self, key: &TileKey, revision: u64) -> Option<gdk::Texture> {
+    fn fallback_texture(&mut self, key: &TileKey, revision: u64) -> Option<TileTex> {
         let target = key.mip_factor.max(1).trailing_zeros() as i32;
         for distance in 1..=MAX_MIP_EXP {
             for exp in [target - distance, target + distance] {
@@ -1061,12 +1207,21 @@ impl TileTextureCache {
     }
 }
 
-/// A finished coarsest-level mip as a texture (the same pixels `build_texture` would upload).
-fn standin_texture(pixels: Vec<u32>) -> gdk::Texture {
-    let side = doc::BUF / STANDIN_FACTOR as i32;
-    let bytes = glib::Bytes::from_owned(OwnedTilePixels(pixels));
-    gdk::MemoryTexture::new(side, side, gdk::MemoryFormat::R8g8b8a8Premultiplied, &bytes, (side * 4) as usize)
-        .upcast::<gdk::Texture>()
+impl TileTextureCache {
+    /// A finished coarsest-level mip as a texture (the same pixels `build_texture` would upload).
+    fn standin_texture(&mut self, pixels: Vec<u32>) -> Option<TileTex> {
+        let side = doc::BUF / STANDIN_FACTOR as i32;
+        if let Some(gpu) = self.gpu.as_mut() {
+            let slot = gpu.alloc(STANDIN_FACTOR.trailing_zeros() as u8)?;
+            gpu.upload(&slot, doc::as_bytes(&pixels), None);
+            return Some(TileTex::Gpu(slot));
+        }
+        let bytes = glib::Bytes::from_owned(OwnedTilePixels(pixels));
+        Some(TileTex::Gdk(
+            gdk::MemoryTexture::new(side, side, gdk::MemoryFormat::R8g8b8a8Premultiplied, &bytes, (side * 4) as usize)
+                .upcast::<gdk::Texture>(),
+        ))
+    }
 }
 
 /// Convert source-buffer damage to mip-texel coordinates, rounding outward so every texel
@@ -1337,17 +1492,25 @@ mod tests {
 
     #[test]
     fn eviction_keeps_protected_and_recent_entries() {
-        let key = |i: usize| TileKey { document_id: 1, layer_id: 1, tile_index: i, mip_factor: 16, smooth: true, gpu_mips: false };
+        let key = |i: usize| TileKey { document_id: 1, layer_id: 1, tile_index: i, mip_factor: 8, smooth: true, gpu_mips: false };
+        let standin = TileKey { mip_factor: STANDIN_FACTOR, ..key(99) };
         let mut map: HashMap<TileKey, u64> = HashMap::new();
         for i in 0..4 {
             map.insert(key(i), i as u64); // used stamp = index: 0 is the oldest
         }
+        map.insert(standin, 0); // the oldest of all, but a stand-in
         let protected: HashSet<TileKey> = [key(0)].into_iter().collect();
-        // Room for two unprotected entries: of 1, 2, 3 the oldest (1) goes; 0 is protected.
+        // Room for two unprotected entries, trimmed with headroom (to 85%: 1.7 entries): of 1, 2
+        // and 3 the two oldest go and the newest stays; 0 is protected.
         trim_lru(&mut map, &protected, key_bytes(&key(0)) * 2, |used| *used);
         assert!(map.contains_key(&key(0)));
-        assert!(!map.contains_key(&key(1)));
-        assert!(map.contains_key(&key(2)) && map.contains_key(&key(3)));
+        assert!(!map.contains_key(&key(1)) && !map.contains_key(&key(2)));
+        assert!(map.contains_key(&key(3)));
+        assert!(map.contains_key(&standin));
+        // Under budget: nothing is touched.
+        let before = map.len();
+        trim_lru(&mut map, &protected, key_bytes(&key(0)) * 2, |used| *used);
+        assert_eq!(map.len(), before);
     }
 }
 

@@ -45,6 +45,8 @@ struct Stats {
     draw_peak_ms: f64,
     /// The last `HISTORY_LEN` frame intervals in milliseconds, oldest first (the graph).
     history: VecDeque<f32>,
+    /// When the canvas's last draw started and ended (wall clock).
+    draw_span: Option<(Instant, Instant)>,
 }
 
 thread_local! {
@@ -96,13 +98,15 @@ impl DrawTimer {
 
 impl Drop for DrawTimer {
     fn drop(&mut self) {
-        let ms = self.0.elapsed().as_secs_f64() * 1000.0;
+        let end = Instant::now();
+        let ms = (end - self.0).as_secs_f64() * 1000.0;
         if ms >= SLOW_DRAW_MS {
             crate::log::metric("canvas draw on CPU > 33 ms", ms, "ms");
         }
         STATS.with(|s| {
             let mut s = s.borrow_mut();
             s.draw_ms = ms;
+            s.draw_span = Some((self.0, end));
             if ms > s.draw_peak_ms {
                 s.draw_peak_ms = ms;
             }
@@ -212,6 +216,9 @@ static TEX_BYTES: AtomicU64 = AtomicU64::new(0);
 static INPUT_US: AtomicU64 = AtomicU64::new(0);
 static INPUT_PEAK_US: AtomicU64 = AtomicU64::new(0);
 static INPUT_EVENTS: AtomicU64 = AtomicU64::new(0);
+/// Canvas frames composited on the GPU, and the time spent waiting for them to finish.
+static COMPOSITES: AtomicU64 = AtomicU64::new(0);
+static COMPOSITE_WAIT_US: AtomicU64 = AtomicU64::new(0);
 static ADAPTER: Mutex<String> = Mutex::new(String::new());
 
 /// One brush submit finished: how long the CPU waited for the GPU, and what came back.
@@ -266,6 +273,12 @@ pub fn input_event(us: u64) {
     INPUT_EVENTS.fetch_add(1, Relaxed);
 }
 
+/// The GPU canvas composited a frame; `wait_us` is how long the UI thread waited for it.
+pub fn canvas_composite(wait_us: u64) {
+    COMPOSITES.fetch_add(1, Relaxed);
+    COMPOSITE_WAIT_US.fetch_add(wait_us, Relaxed);
+}
+
 /// Names the compute adapter for the overlay ("" while there is none).
 pub fn set_gpu_info(text: String) {
     *ADAPTER.lock().unwrap_or_else(|e| e.into_inner()) = text;
@@ -290,6 +303,8 @@ pub struct Totals {
     pub tex_bytes: u64,
     pub input_us: u64,
     pub input_events: u64,
+    pub composites: u64,
+    pub composite_wait_us: u64,
 }
 
 pub fn totals() -> Totals {
@@ -306,6 +321,8 @@ pub fn totals() -> Totals {
         tex_bytes: TEX_BYTES.load(Relaxed),
         input_us: INPUT_US.load(Relaxed),
         input_events: INPUT_EVENTS.load(Relaxed),
+        composites: COMPOSITES.load(Relaxed),
+        composite_wait_us: COMPOSITE_WAIT_US.load(Relaxed),
     }
 }
 
@@ -317,6 +334,11 @@ pub fn take_input_peak_us() -> u64 {
 /// The longest canvas draw since the last call, in milliseconds (peak hold, then reset).
 pub fn take_draw_peak_ms() -> f64 {
     STATS.with(|s| std::mem::take(&mut s.borrow_mut().draw_peak_ms))
+}
+
+/// When the canvas's last draw started and ended.
+pub fn last_draw_span() -> Option<(Instant, Instant)> {
+    STATS.with(|s| s.borrow().draw_span)
 }
 
 /// CPU time of the canvas's last frame, in milliseconds.
@@ -412,3 +434,4 @@ mod tests {
         assert!(frame_stats(&[]).is_none());
     }
 }
+

@@ -12,14 +12,17 @@ description = "inku - barebones pressure-sensitive drawing canvas"
 # Needs GTK >= 4.16 installed; the newest bindings are used so we get their fixes and speedups.
 gtk4 = { version = "0.11", features = ["v4_16"] }
 # JPEG XL via libjxl (system library, see flake.nix). Add `features = ["vendored"]` to build it from source instead.
-jpegxl-rs = "0.11"
+jpegxl-rs = "0.17"
 # One bounded process-wide pool shared by document kernels and effects.
 rayon = "1.10"
 # GPU brush compute (Vulkan / Metal / D3D12 / GLES where available). The brush engine
 # automatically falls back to its CPU kernels when no hardware adapter can be opened.
 wgpu = { version = "30.0.2", features = ["wgsl"] }
 bytemuck = { version = "1.25", features = ["derive"] }
-pollster = "0.4"
+# Raw Vulkan, the same version wgpu-hal uses: the GPU canvas allocates its dmabuf-exportable output
+# images on wgpu's own device (see gpu_canvas.rs).
+ash = "0.38"
+pollster = "1.0"
 # The `log` facade wgpu / naga / the Vulkan layer report warnings through; renamed because the
 # app has its own `mod log`. Already in the dependency tree, so this adds no new code.
 rlog = { package = "log", version = "0.4" }

@@ -1,0 +1,566 @@
+//! Scripted benchmark: drives the real canvas on the real frame clock and writes a report.
+//!
+//!   INKU_BENCH=quick cargo run --release     (about 25 s: 4096 px scenarios)
+//!   INKU_BENCH=full  cargo run --release     (about 60 s: adds 16384 px scenarios)
+//!   INKU_BENCH=pan,stroke-large ...          (only the named scenarios; see `SCENARIOS`)
+//!
+//! The report goes to stdout and to `INKU_BENCH_OUT` (default `~/.cache/inku/bench-<time>.txt`).
+//! The app quits when the run is over; nothing is saved and no setting is changed.
+//!
+//! What is measured, per scenario, every frame:
+//!   * frame interval: the time between two consecutive paints on the frame clock. At 240 Hz a
+//!     perfect run is 4.17 ms every frame; "on time" counts frames under 1.5 refresh intervals,
+//!     "missed" frames over 2 (at least one vblank skipped).
+//!   * presented interval: the same from the compositor's presentation feedback, when GDK has it
+//!     (what actually reached the screen).
+//!   * snapshot: CPU time of the canvas's scene build (`perf::DrawTimer`).
+//!   * input: CPU time of the scripted pointer event (stroke engine, GPU submit and readback).
+//!   * release: CPU time of finishing a stroke (final readback and undo step).
+//!
+//! The scenario drives input from a tick callback, i.e. once per frame, with several pen samples
+//! per event like a 1 kHz tablet delivers on a 240 Hz display.
+
+use crate::canvas::InkCanvas;
+use crate::tool::Tool;
+use gtk4 as gtk;
+use gtk::{gdk, glib, prelude::*};
+use std::cell::RefCell;
+use std::fmt::Write as _;
+use std::rc::Rc;
+
+/// Pen samples per scripted pointer event (1 kHz tablet / 240 Hz display ≈ 4).
+const SAMPLES_PER_EVENT: usize = 4;
+/// Seconds at the start of a scenario that are reported separately (caches warm up there).
+const WARMUP_S: f64 = 0.5;
+
+#[derive(Clone, Copy)]
+enum Action {
+    /// Redraw every frame without changing anything (the floor of what a frame costs).
+    Static,
+    /// Move the cursor around (nothing else changes).
+    Hover,
+    /// Pan in a circle.
+    Pan,
+    /// Zoom in and out around the middle (crosses every mip level).
+    Zoom,
+    /// Draw strokes of `size` px with `tool`.
+    Stroke(Tool, f64),
+    /// Hold still in this orientation (degrees, mirror x, mirror y) and save a screenshot of the
+    /// canvas at the end (to `INKU_BENCH_SHOTS`, a directory), to compare renderers pixel by pixel.
+    Shot(f64, bool, bool),
+}
+
+pub struct Scenario {
+    name: &'static str,
+    canvas: i32,
+    layers: usize,
+    seconds: f64,
+    zoom_rel: f64,
+    action: Action,
+}
+
+const SCENARIOS: &[Scenario] = &[
+    Scenario { name: "static", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::Static },
+    Scenario { name: "hover", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::Hover },
+    Scenario { name: "pan", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 2.5, action: Action::Pan },
+    Scenario { name: "zoom", canvas: 4096, layers: 2, seconds: 4.0, zoom_rel: 1.0, action: Action::Zoom },
+    Scenario { name: "stroke-small", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::Stroke(Tool::Pen, 12.0) },
+    Scenario { name: "stroke-large", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::Stroke(Tool::Pen, 320.0) },
+    Scenario { name: "stroke-zoomed", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 4.0, action: Action::Stroke(Tool::Pen, 60.0) },
+    Scenario { name: "eraser-large", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::Stroke(Tool::Eraser, 400.0) },
+    Scenario { name: "blend", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::Stroke(Tool::Blend, 160.0) },
+    Scenario { name: "shot-fit", canvas: 4096, layers: 2, seconds: 0.6, zoom_rel: 1.0, action: Action::Shot(0.0, false, false) },
+    Scenario { name: "shot-close", canvas: 4096, layers: 2, seconds: 0.6, zoom_rel: 7.3, action: Action::Shot(0.0, false, false) },
+    Scenario { name: "shot-far", canvas: 4096, layers: 2, seconds: 0.6, zoom_rel: 0.31, action: Action::Shot(0.0, false, false) },
+    Scenario { name: "shot-mirror", canvas: 4096, layers: 2, seconds: 0.6, zoom_rel: 2.2, action: Action::Shot(0.0, true, false) },
+    Scenario { name: "shot-turn90", canvas: 4096, layers: 2, seconds: 0.6, zoom_rel: 1.7, action: Action::Shot(90.0, false, false) },
+    Scenario { name: "shot-turn270-flip", canvas: 4096, layers: 2, seconds: 0.6, zoom_rel: 3.1, action: Action::Shot(270.0, false, true) },
+    Scenario { name: "shot-turn180-both", canvas: 4096, layers: 2, seconds: 0.6, zoom_rel: 0.7, action: Action::Shot(180.0, true, true) },
+    Scenario { name: "huge-static", canvas: 16384, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::Static },
+    Scenario { name: "huge-zoom", canvas: 16384, layers: 2, seconds: 5.0, zoom_rel: 1.0, action: Action::Zoom },
+    Scenario { name: "huge-pan", canvas: 16384, layers: 2, seconds: 3.0, zoom_rel: 3.0, action: Action::Pan },
+    Scenario { name: "huge-stroke", canvas: 16384, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::Stroke(Tool::Pen, 900.0) },
+];
+
+/// The scenarios asked for by `INKU_BENCH`, if any.
+pub fn requested() -> Option<Vec<&'static Scenario>> {
+    let spec = std::env::var("INKU_BENCH").ok()?;
+    let spec = spec.trim();
+    if spec.is_empty() || spec == "0" {
+        return None;
+    }
+    let picked: Vec<&Scenario> = match spec {
+        "full" | "1" | "all" => SCENARIOS.iter().filter(|s| !matches!(s.action, Action::Shot(..))).collect(),
+        "quick" => SCENARIOS.iter().filter(|s| s.canvas <= 4096 && !matches!(s.action, Action::Shot(..))).collect(),
+        "shots" => SCENARIOS.iter().filter(|s| matches!(s.action, Action::Shot(..))).collect(),
+        list => {
+            let names: Vec<&str> = list.split(',').map(str::trim).collect();
+            SCENARIOS.iter().filter(|s| names.contains(&s.name)).collect()
+        }
+    };
+    (!picked.is_empty()).then_some(picked)
+}
+
+#[derive(Default)]
+struct Samples {
+    frame_ms: Vec<f32>,
+    snapshot_ms: Vec<f32>,
+    input_ms: Vec<f32>,
+    release_ms: Vec<f32>,
+    presented_ms: Vec<f32>,
+    /// Main-thread time of the whole frame (before-paint to after-paint).
+    cpu_ms: Vec<f32>,
+    /// From the start of the frame to the canvas snapshot: tick callbacks (scripted input,
+    /// stroke pump), layout, and the widgets snapshotted before the canvas.
+    before_ms: Vec<f32>,
+    /// From the end of the canvas snapshot to after-paint: the overlays' snapshots, GSK render
+    /// and the frame's submission.
+    after_ms: Vec<f32>,
+    warmup_worst_ms: f32,
+    /// Frame counters of this scenario, for presentation feedback at the end.
+    counters: Vec<i64>,
+}
+
+struct Run {
+    scenarios: Vec<&'static Scenario>,
+    index: usize,
+    /// Frame time (µs) at which the current scenario started; None until its first tick.
+    started: Option<i64>,
+    last_paint: Option<i64>,
+    samples: Samples,
+    report: String,
+    /// Stroke state: whether the pen is down, and the scripted path parameter.
+    pen_down: bool,
+    stroke_t: f64,
+    stroke_no: u32,
+    pending_input_ms: Option<f32>,
+    /// Wall-clock mark of the frame being processed: before-paint.
+    frame_begin: Option<std::time::Instant>,
+    totals_before: crate::perf::Totals,
+    refresh_hz: f64,
+    /// The canvas size and layer count the content was last seeded for.
+    seeded: Option<(i32, usize)>,
+}
+
+fn percentile(sorted: &[f32], q: f32) -> f32 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let i = ((sorted.len() as f32 - 1.0) * q).round() as usize;
+    sorted[i.min(sorted.len() - 1)]
+}
+
+fn describe(label: &str, values: &[f32]) -> String {
+    if values.is_empty() {
+        return format!("  {label:<18} -\n");
+    }
+    let mut v = values.to_vec();
+    v.sort_by(|a, b| a.total_cmp(b));
+    let avg = v.iter().sum::<f32>() / v.len() as f32;
+    format!(
+        "  {label:<18} avg {avg:7.2}  p50 {:7.2}  p95 {:7.2}  p99 {:7.2}  max {:7.2} ms  (n={})\n",
+        percentile(&v, 0.5),
+        percentile(&v, 0.95),
+        percentile(&v, 0.99),
+        v[v.len() - 1],
+        v.len()
+    )
+}
+
+/// Draw a few big strokes on every layer (layer 0 is the white paper a new canvas starts
+/// with), so the scenarios have real, partly transparent content to show and mix.
+fn seed_content(canvas: &InkCanvas, layers: usize) {
+    while canvas.layers().len() < layers {
+        canvas.add_layer();
+    }
+    let (w, h) = (canvas.width() as f64, canvas.height() as f64);
+    for layer in 0..layers {
+        canvas.select_layer(layer);
+        canvas.set_color([(220, 80, 60), (60, 120, 220), (80, 200, 120)][layer % 3]);
+        canvas.bench_tool(Tool::Pen, 220.0);
+        for k in 0..3 {
+            let y = h * (0.25 + 0.25 * k as f64) + layer as f64 * 30.0;
+            canvas.bench_press(w * 0.1, y, 0.8);
+            let samples: Vec<_> = (0..=40)
+                .map(|i| {
+                    let x = w * (0.1 + 0.8 * i as f64 / 40.0);
+                    (x, y + (i as f64 * 0.4 + layer as f64).sin() * h * 0.08, Some(0.4 + 0.5 * (i as f64 * 0.3).sin().abs()))
+                })
+                .collect();
+            canvas.bench_motion(&samples);
+            canvas.bench_release();
+        }
+    }
+    canvas.set_color((30, 30, 30));
+}
+
+impl Run {
+    fn scenario(&self) -> Option<&'static Scenario> {
+        self.scenarios.get(self.index).copied()
+    }
+
+    fn begin(&mut self, canvas: &InkCanvas) {
+        let Some(sc) = self.scenario() else { return };
+        let need_new = self.seeded != Some((sc.canvas, sc.layers));
+        if need_new {
+            self.seeded = Some((sc.canvas, sc.layers));
+            canvas.new_blank(sc.canvas, sc.canvas);
+            canvas.bench_view(1.0, 0.5, 0.5);
+            seed_content(canvas, sc.layers);
+        }
+        let shot = matches!(sc.action, Action::Shot(..));
+        crate::canvas::FROZEN_CLOCK.store(shot, std::sync::atomic::Ordering::Relaxed);
+        match sc.action {
+            // (Off-centre, so mirroring and turning really move the picture.)
+            Action::Shot(angle, fx, fy) => {
+                canvas.bench_orient(angle, fx, fy);
+                canvas.bench_view(sc.zoom_rel, 0.37, 0.43);
+            }
+            _ => {
+                canvas.bench_orient(0.0, false, false);
+                canvas.bench_view(sc.zoom_rel, 0.5, 0.5);
+            }
+        }
+        if let Action::Stroke(tool, size) = sc.action {
+            canvas.bench_tool(tool, size);
+        } else {
+            canvas.bench_tool(Tool::Pen, 24.0);
+        }
+        self.samples = Samples::default();
+        self.pen_down = false;
+        self.stroke_t = 0.0;
+        self.pending_input_ms = None;
+        self.totals_before = crate::perf::totals();
+    }
+
+    /// Advance the scripted action to time `t` seconds into the scenario.
+    fn step(&mut self, canvas: &InkCanvas, sc: &Scenario, t: f64) {
+        let (w, h) = (canvas.width() as f64, canvas.height() as f64);
+        let (cx, cy) = (w * 0.5, h * 0.5);
+        match sc.action {
+            Action::Static | Action::Shot(..) => canvas.queue_draw(),
+            Action::Hover => {
+                let a = t * 3.0;
+                canvas.bench_hover(cx + a.cos() * w * 0.3, cy + (a * 1.3).sin() * h * 0.3);
+            }
+            Action::Pan => {
+                let a = t * 1.6;
+                canvas.bench_view(sc.zoom_rel, 0.5 + 0.18 * a.cos(), 0.5 + 0.18 * a.sin());
+            }
+            Action::Zoom => {
+                // 1/4 .. 6x of fit, exponentially, a full cycle every 2 s.
+                let phase = (t * std::f64::consts::PI).sin();
+                let zoom = (phase * 1.6).exp() * sc.zoom_rel;
+                canvas.bench_view(zoom, 0.5 + 0.05 * (t * 0.7).sin(), 0.5);
+            }
+            Action::Stroke(..) => {
+                // Strokes of 0.8 s with a short lift between them.
+                const LEN: f64 = 0.8;
+                let cycle = t % (LEN + 0.1);
+                let path = |s: f64| {
+                    let k = self.stroke_no as f64 * 0.7;
+                    (
+                        cx + (s * 2.1 + k).sin() * w * 0.35,
+                        cy + (s * 3.3 + k * 1.3).cos() * h * 0.3,
+                        0.35 + 0.6 * (s * 5.0).sin().abs(),
+                    )
+                };
+                if cycle < LEN {
+                    if !self.pen_down {
+                        let (x, y, p) = path(t);
+                        canvas.bench_press(x, y, p);
+                        self.pen_down = true;
+                    } else {
+                        // The samples a tablet would have delivered since the last frame.
+                        let from = self.stroke_t;
+                        let mut samples = Vec::with_capacity(SAMPLES_PER_EVENT);
+                        for i in 1..=SAMPLES_PER_EVENT {
+                            let (x, y, p) = path(from + (t - from) * i as f64 / SAMPLES_PER_EVENT as f64);
+                            samples.push((x, y, Some(p)));
+                        }
+                        let us = canvas.bench_motion(&samples);
+                        self.pending_input_ms = Some(us as f32 / 1000.0);
+                    }
+                    self.stroke_t = t;
+                } else if self.pen_down {
+                    let us = canvas.bench_release();
+                    self.samples.release_ms.push(us as f32 / 1000.0);
+                    self.pen_down = false;
+                    self.stroke_no += 1;
+                }
+            }
+        }
+    }
+
+    fn finish_scenario(&mut self, canvas: &InkCanvas, clock: &gdk::FrameClock) {
+        let Some(sc) = self.scenario() else { return };
+        if self.pen_down {
+            let us = canvas.bench_release();
+            self.samples.release_ms.push(us as f32 / 1000.0);
+            self.pen_down = false;
+        }
+        // Presentation feedback: intervals between consecutive presented frames.
+        let mut last_presented: Option<i64> = None;
+        for &counter in &self.samples.counters {
+            let Some(timings) = clock.timings(counter) else {
+                last_presented = None;
+                continue;
+            };
+            let presented = timings.presentation_time();
+            if !timings.is_complete() || presented == 0 {
+                last_presented = None;
+                continue;
+            }
+            if let Some(prev) = last_presented {
+                self.samples.presented_ms.push((presented - prev) as f32 / 1000.0);
+            }
+            last_presented = Some(presented);
+        }
+
+        if matches!(sc.action, Action::Shot(..)) {
+            if let Some(dir) = std::env::var_os("INKU_BENCH_SHOTS") {
+                let path = std::path::PathBuf::from(dir).join(format!("{}.png", sc.name));
+                match screenshot(canvas, &path) {
+                    Ok(()) => {
+                        let _ = writeln!(self.report, "\n[{}] screenshot saved to {}", sc.name, path.display());
+                    }
+                    Err(e) => {
+                        let _ = writeln!(self.report, "\n[{}] screenshot failed: {e}", sc.name);
+                    }
+                }
+            }
+            return;
+        }
+        let s = &self.samples;
+        let refresh_ms = 1000.0 / self.refresh_hz as f32;
+        let frames = s.frame_ms.len().max(1) as f32;
+        let on_time = s.frame_ms.iter().filter(|&&f| f < refresh_ms * 1.5).count() as f32 / frames * 100.0;
+        let missed = s.frame_ms.iter().filter(|&&f| f > refresh_ms * 2.0 + 0.5).count();
+        let total_s = s.frame_ms.iter().sum::<f32>() / 1000.0;
+        let fps = if total_s > 0.0 { s.frame_ms.len() as f32 / total_s } else { 0.0 };
+        let after = crate::perf::totals();
+        let before = self.totals_before;
+        let mb = |b: u64| b as f64 / (1024.0 * 1024.0);
+        let _ = writeln!(
+            self.report,
+            "\n[{}] {}x{} px, {} layers, zoom {:.2}x fit, {:?}",
+            sc.name,
+            sc.canvas,
+            sc.canvas,
+            sc.layers,
+            sc.zoom_rel,
+            ActionName(sc.action)
+        );
+        let _ = writeln!(
+            self.report,
+            "  fps {fps:6.1} / {:.0} Hz   on time {on_time:5.1}%   missed vblank {missed}   warm-up worst {:.1} ms",
+            self.refresh_hz, s.warmup_worst_ms
+        );
+        self.report.push_str(&describe("frame interval", &s.frame_ms));
+        self.report.push_str(&describe("presented", &s.presented_ms));
+        self.report.push_str(&describe("frame CPU", &s.cpu_ms));
+        self.report.push_str(&describe("  before canvas", &s.before_ms));
+        self.report.push_str(&describe("  canvas snapshot", &s.snapshot_ms));
+        self.report.push_str(&describe("  after (GSK)", &s.after_ms));
+        self.report.push_str(&describe("input event", &s.input_ms));
+        self.report.push_str(&describe("stroke release", &s.release_ms));
+        let _ = writeln!(
+            self.report,
+            "  gpu: {} submits, wait {:.1} ms, readback {:.1} MB, tile uploads {} ({:.1} MB); mips {} tiles in {:.1} ms; textures {} ({:.1} MB); canvas composites {} (wait avg {:.2} ms)",
+            after.gpu_submits - before.gpu_submits,
+            (after.gpu_wait_us - before.gpu_wait_us) as f64 / 1000.0,
+            mb(after.gpu_readback_bytes - before.gpu_readback_bytes),
+            after.gpu_tile_uploads - before.gpu_tile_uploads,
+            mb(after.gpu_upload_bytes - before.gpu_upload_bytes),
+            after.mip_tiles - before.mip_tiles,
+            (after.mip_us - before.mip_us) as f64 / 1000.0,
+            after.tex_uploads - before.tex_uploads,
+            mb(after.tex_bytes - before.tex_bytes),
+            after.composites - before.composites,
+            (after.composite_wait_us - before.composite_wait_us) as f64 / 1000.0 / (after.composites - before.composites).max(1) as f64,
+        );
+        let _ = writeln!(
+            self.report,
+            "  memory: process {}; {}",
+            crate::perf::rss_bytes().map_or("?".into(), crate::perf::format_bytes),
+            canvas.bench_memory()
+        );
+    }
+}
+
+struct ActionName(Action);
+
+impl std::fmt::Debug for ActionName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Action::Static => write!(f, "static redraw"),
+            Action::Hover => write!(f, "cursor hover"),
+            Action::Pan => write!(f, "pan"),
+            Action::Zoom => write!(f, "zoom sweep"),
+            Action::Stroke(tool, size) => write!(f, "{} strokes, {size:.0} px", tool.label()),
+            Action::Shot(angle, fx, fy) => write!(f, "screenshot, turned {angle:.0}°, mirrored {fx}/{fy}"),
+        }
+    }
+}
+
+/// Render the canvas widget exactly as it is on screen (with the window's own renderer) and
+/// save it as a PNG.
+fn screenshot(canvas: &InkCanvas, path: &std::path::Path) -> Result<(), String> {
+    let (w, h) = (canvas.width() as f64, canvas.height() as f64);
+    let paintable = gtk::WidgetPaintable::new(Some(canvas));
+    let snapshot = gtk::Snapshot::new();
+    paintable.snapshot(&snapshot, w, h);
+    let node = snapshot.to_node().ok_or("the canvas drew nothing")?;
+    let renderer = canvas.native().and_then(|n| n.renderer()).ok_or("no renderer")?;
+    let texture = renderer.render_texture(&node, Some(&gtk::graphene::Rect::new(0.0, 0.0, w as f32, h as f32)));
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    texture.save_to_png(path).map_err(|e| e.to_string())
+}
+
+fn renderer_name(window: &gtk::Window) -> String {
+    window
+        .renderer()
+        .map_or_else(|| "unknown".to_string(), |r| r.type_().name().to_string())
+}
+
+fn out_path() -> std::path::PathBuf {
+    if let Some(p) = std::env::var_os("INKU_BENCH_OUT") {
+        return p.into();
+    }
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")))
+        .unwrap_or_else(std::env::temp_dir);
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    base.join("inku").join(format!("bench-{secs}.txt"))
+}
+
+/// Start the scripted run once the window is mapped; quits the application at the end.
+pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &InkCanvas, scenarios: Vec<&'static Scenario>) {
+    let run = Rc::new(RefCell::new(Run {
+        scenarios,
+        index: 0,
+        started: None,
+        last_paint: None,
+        samples: Samples::default(),
+        report: String::new(),
+        pen_down: false,
+        stroke_t: 0.0,
+        stroke_no: 0,
+        pending_input_ms: None,
+        frame_begin: None,
+        totals_before: crate::perf::totals(),
+        refresh_hz: 60.0,
+        seeded: None,
+    }));
+    let (app, window, canvas) = (app.clone(), window.clone(), canvas.clone());
+    canvas.bench_take_input();
+    // Give the window a moment to reach its final size before measuring anything.
+    glib::timeout_add_local_once(std::time::Duration::from_millis(600), move || {
+        let Some(clock) = window.frame_clock() else {
+            eprintln!("inku bench: the window has no frame clock");
+            app.quit();
+            return;
+        };
+        {
+            let mut r = run.borrow_mut();
+            r.refresh_hz = crate::refresh_hz(&window).unwrap_or(60.0);
+            let hz = r.refresh_hz;
+            let _ = writeln!(
+                &mut r.report,
+                "inku {} benchmark — {}\nrenderer {} (GSK_RENDERER={}), gtk {}.{}.{}, display {:.0} Hz, window {}x{}\ngpu: {}",
+                env!("CARGO_PKG_VERSION"),
+                if cfg!(debug_assertions) { "debug build" } else { "release build" },
+                renderer_name(window.upcast_ref()),
+                std::env::var("GSK_RENDERER").unwrap_or_else(|_| "default".into()),
+                gtk::major_version(),
+                gtk::minor_version(),
+                gtk::micro_version(),
+                hz,
+                canvas.width(),
+                canvas.height(),
+                crate::perf::gpu_info(),
+            );
+            r.begin(&canvas);
+        }
+
+        // Phase marks for the main thread's share of each frame.
+        {
+            let run = run.clone();
+            clock.connect_before_paint(move |_| run.borrow_mut().frame_begin = Some(std::time::Instant::now()));
+        }
+        // Paint side: frame intervals and the snapshot's CPU time.
+        {
+            let run = run.clone();
+            clock.connect_after_paint(move |clock| {
+                let mut r = run.borrow_mut();
+                let Some(started) = r.started else { return };
+                let now = clock.frame_time();
+                if let Some(prev) = r.last_paint {
+                    let ms = (now - prev) as f32 / 1000.0;
+                    if (now - started) as f64 / 1e6 < WARMUP_S {
+                        r.samples.warmup_worst_ms = r.samples.warmup_worst_ms.max(ms);
+                    } else {
+                        r.samples.frame_ms.push(ms);
+                        let snapshot = crate::perf::last_draw_ms() as f32;
+                        r.samples.snapshot_ms.push(snapshot);
+                        let end = std::time::Instant::now();
+                        if let (Some(begin), Some((draw_start, draw_end))) = (r.frame_begin, crate::perf::last_draw_span()) {
+                            let ms = |d: std::time::Duration| d.as_secs_f32() * 1000.0;
+                            r.samples.cpu_ms.push(ms(end - begin));
+                            // (Only frames that drew the canvas split around it.)
+                            if draw_start >= begin {
+                                r.samples.before_ms.push(ms(draw_start - begin));
+                                r.samples.after_ms.push(ms(end - draw_end));
+                            }
+                        }
+                        if let Some(input) = r.pending_input_ms.take() {
+                            r.samples.input_ms.push(input);
+                        }
+                        r.samples.counters.push(clock.frame_counter());
+                    }
+                }
+                r.last_paint = Some(now);
+            });
+        }
+
+        // Update side: the scripted input, once per frame.
+        let (app2, window2) = (app.clone(), window.clone());
+        canvas.add_tick_callback(move |canvas, clock| {
+            let now = clock.frame_time();
+            let mut r = run.borrow_mut();
+            let Some(sc) = r.scenario() else { return glib::ControlFlow::Break };
+            let started = *r.started.get_or_insert(now);
+            let t = (now - started) as f64 / 1e6;
+            if t >= sc.seconds + WARMUP_S {
+                r.finish_scenario(canvas, clock);
+                r.index += 1;
+                r.started = None;
+                r.last_paint = None;
+                if r.scenario().is_none() {
+                    let report = std::mem::take(&mut r.report);
+                    drop(r);
+                    println!("{report}");
+                    let path = out_path();
+                    if let Some(dir) = path.parent() {
+                        let _ = std::fs::create_dir_all(dir);
+                    }
+                    match std::fs::write(&path, &report) {
+                        Ok(()) => eprintln!("inku bench: report written to {}", path.display()),
+                        Err(e) => eprintln!("inku bench: could not write {}: {e}", path.display()),
+                    }
+                    window2.set_visible(false);
+                    app2.quit();
+                    return glib::ControlFlow::Break;
+                }
+                r.begin(canvas);
+                canvas.queue_draw();
+                return glib::ControlFlow::Continue;
+            }
+            r.step(canvas, sc, t);
+            glib::ControlFlow::Continue
+        });
+    });
+}

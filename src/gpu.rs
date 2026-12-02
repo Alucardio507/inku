@@ -176,6 +176,62 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 "#;
 
+/// The vertical Lanczos3 pass for the GPU canvas: the same filter, but the reduced tile is
+/// written straight into its slot of a canvas atlas page (a 2D array texture) instead of a
+/// buffer that would have to be read back. Same rounding as `pack_premultiplied`, so the stored
+/// texels are bit-identical to the read-back path.
+const MIP_VERTICAL_ATLAS_WGSL: &str = r#"
+struct MipParams {
+    src_side: u32,
+    dst_side: u32,
+    factor: u32,
+    tile_count: u32,
+};
+@group(0) @binding(0) var<storage, read> horizontal_pixels: array<vec4<f32>>;
+@group(0) @binding(1) var atlas: texture_storage_2d_array<rgba8unorm, write>;
+@group(0) @binding(2) var<uniform> mp: MipParams;
+@group(0) @binding(3) var<storage, read> layers: array<u32>;
+
+fn sinc(x: f32) -> f32 {
+    if abs(x) < 1.0e-6 { return 1.0; }
+    let p = 3.141592653589793 * x;
+    return sin(p) / p;
+}
+
+fn lanczos3(x: f32) -> f32 {
+    if abs(x) >= 3.0 { return 0.0; }
+    return sinc(x) * sinc(x / 3.0);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let x = id.x;
+    let y = id.y;
+    let tile = id.z;
+    if x >= mp.dst_side || y >= mp.dst_side || tile >= mp.tile_count { return; }
+
+    let scale = f32(mp.factor);
+    let centre = (f32(y) + 0.5) * scale - 0.5;
+    let radius = 3.0 * scale;
+    let first = i32(floor(centre - radius));
+    let last = i32(ceil(centre + radius));
+    let tile_base = tile * mp.src_side * mp.dst_side;
+    var sum = vec4<f32>(0.0);
+    var total = 0.0;
+    for (var sy = first; sy <= last; sy = sy + 1) {
+        let weight = lanczos3((f32(sy) - centre) / scale);
+        if weight == 0.0 { continue; }
+        let clamped_y = u32(clamp(sy, 0, i32(mp.src_side) - 1));
+        sum += horizontal_pixels[tile_base + clamped_y * mp.dst_side + x] * weight;
+        total += weight;
+    }
+    let value = clamp(select(sum, sum / total, abs(total) > 1.0e-6), vec4<f32>(0.0), vec4<f32>(255.0));
+    let a = round(value.a);
+    let rgb = min(round(value.rgb), vec3<f32>(a));
+    textureStore(atlas, vec2<i32>(i32(x), i32(y)), i32(layers[tile]), vec4<f32>(rgb, a) / 255.0);
+}
+"#;
+
 const WORKGROUP: u32 = 16;
 const MAX_CHUNKS_PER_SUBMIT: usize = 16;
 /// Brush submits whose readback may still be on its way before the CPU blocks on the GPU. The
@@ -904,6 +960,10 @@ pub(crate) struct GpuContext {
     /// Separable GPU Lanczos3 downsampler used by the canvas mip cache when available.
     mip_horizontal: Option<wgpu::ComputePipeline>,
     mip_vertical: Option<wgpu::ComputePipeline>,
+    /// The vertical pass writing into a GPU canvas atlas page (see `lanczos3_into_atlas`).
+    mip_vertical_atlas: Option<wgpu::ComputePipeline>,
+    /// Buffers of `lanczos3_into_atlas` (the UI thread's own, apart from the mip worker's).
+    atlas_scratch: Mutex<Option<AtlasScratch>>,
     /// Immutable paper-grain texture shared by every stroke on this device.
     grain_view: wgpu::TextureView,
     _grain_texture: wgpu::Texture,
@@ -934,6 +994,17 @@ struct MipScratch {
     params: wgpu::Buffer,
     horizontal_bindings: wgpu::BindGroup,
     vertical_bindings: wgpu::BindGroup,
+}
+
+/// Buffers of the GPU canvas's direct mip path: tile sources, the horizontal intermediate, the
+/// parameters and the destination layer of each tile.
+struct AtlasScratch {
+    capacity: usize,
+    source: wgpu::Buffer,
+    horizontal: wgpu::Buffer,
+    params: wgpu::Buffer,
+    layers: wgpu::Buffer,
+    horizontal_bindings: wgpu::BindGroup,
 }
 
 impl GpuContext {
@@ -1055,6 +1126,21 @@ impl GpuContext {
         } else {
             (Some(mip_horizontal), Some(mip_vertical))
         };
+        // The atlas-writing variant is optional on top (the GPU canvas reduces edited tiles with it).
+        let atlas_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let mip_atlas_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("inku Lanczos3 mip vertical-to-atlas WGSL"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(MIP_VERTICAL_ATLAS_WGSL)),
+        });
+        let mip_vertical_atlas = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("inku Lanczos3 mip vertical-to-atlas pass"),
+            layout: None,
+            module: &mip_atlas_shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let mip_vertical_atlas = (pollster::block_on(atlas_scope.pop()).is_none() && !mip_error).then_some(mip_vertical_atlas);
         // Built here, on the init thread, so the first Blend stroke never waits for a shader compile.
         let smudge = crate::gpu_smudge::Pipelines::new(&device);
         let grain_texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -1106,6 +1192,8 @@ impl GpuContext {
             mask_layout,
             mip_horizontal,
             mip_vertical,
+            mip_vertical_atlas,
+            atlas_scratch: Mutex::new(None),
             grain_view,
             _grain_texture: grain_texture,
             dummy_mask,
@@ -1222,6 +1310,97 @@ impl GpuContext {
             *slot = Some(scratch);
         }
         Some(results)
+    }
+
+    /// Whether `lanczos3_into_atlas` can run on this device.
+    pub(crate) fn supports_atlas_mips(&self) -> bool {
+        self.mip_horizontal.is_some() && self.mip_vertical_atlas.is_some()
+    }
+
+    /// Reduce full-resolution tiles by `factor` with Lanczos3 and write each result straight into
+    /// layer `layers[i]` of `atlas` (a 2D array texture with storage binding, side BUF / factor).
+    /// Only queues the work: nothing is read back and nothing waits, so a canvas frame submitted
+    /// afterwards sees the new texels. False if the device cannot do it (nothing was queued).
+    pub(crate) fn lanczos3_into_atlas(&self, tiles: &[&[u32]], factor: u32, atlas: &wgpu::Texture, layers: &[u32]) -> bool {
+        let (Some(horizontal), Some(vertical)) = (self.mip_horizontal.as_ref(), self.mip_vertical_atlas.as_ref()) else {
+            return false;
+        };
+        let src_side = crate::doc::BUF as usize;
+        if tiles.is_empty() || tiles.len() != layers.len() || factor <= 1 || factor > 16 || !factor.is_power_of_two() {
+            return false;
+        }
+        let dst_side = src_side / factor as usize;
+        if tiles.iter().any(|tile| tile.len() != src_side * src_side) {
+            return false;
+        }
+        const BATCH: usize = 16;
+        let input_per_tile = (src_side * src_side * 4) as u64;
+        let horizontal_per_tile = (src_side * (src_side / 2) * 16) as u64; // the widest (factor 2) case
+        let mut guard = self.atlas_scratch.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            let source = make_buffer(&self.device, "inku atlas mip source", input_per_tile * BATCH as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
+            let horizontal_buf = make_buffer(&self.device, "inku atlas mip horizontal", horizontal_per_tile * BATCH as u64, wgpu::BufferUsages::STORAGE);
+            let params = make_buffer(&self.device, "inku atlas mip parameters", std::mem::size_of::<MipParams>() as u64, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
+            let layers_buf = make_buffer(&self.device, "inku atlas mip layers", 4 * BATCH as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
+            let horizontal_bindings = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("inku atlas mip horizontal bindings"),
+                layout: &horizontal.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: source.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: horizontal_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: params.as_entire_binding() },
+                ],
+            });
+            *guard = Some(AtlasScratch { capacity: BATCH, source, horizontal: horizontal_buf, params, layers: layers_buf, horizontal_bindings });
+        }
+        let Some(scratch) = guard.as_ref() else { return false };
+        let atlas_view = atlas.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("inku atlas page (storage)"),
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        let vertical_bindings = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("inku atlas mip vertical bindings"),
+            layout: &vertical.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: scratch.horizontal.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&atlas_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: scratch.params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: scratch.layers.as_entire_binding() },
+            ],
+        });
+        let started = std::time::Instant::now();
+        for (batch, batch_layers) in tiles.chunks(scratch.capacity).zip(layers.chunks(scratch.capacity)) {
+            let count = batch.len();
+            for (index, tile) in batch.iter().enumerate() {
+                self.queue.write_buffer(&scratch.source, index as u64 * input_per_tile, bytemuck::cast_slice(tile));
+            }
+            self.queue.write_buffer(&scratch.layers, 0, bytemuck::cast_slice(batch_layers));
+            self.queue.write_buffer(&scratch.params, 0, bytemuck::bytes_of(&MipParams {
+                src_side: src_side as u32,
+                dst_side: dst_side as u32,
+                factor,
+                tile_count: count as u32,
+            }));
+            let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku atlas mip encoder") });
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("inku atlas mip horizontal"), timestamp_writes: None });
+                pass.set_pipeline(horizontal);
+                pass.set_bind_group(0, &scratch.horizontal_bindings, &[]);
+                pass.dispatch_workgroups((dst_side as u32).div_ceil(8), (src_side as u32).div_ceil(8), count as u32);
+            }
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("inku atlas mip vertical"), timestamp_writes: None });
+                pass.set_pipeline(vertical);
+                pass.set_bind_group(0, &vertical_bindings, &[]);
+                pass.dispatch_workgroups((dst_side as u32).div_ceil(8), (dst_side as u32).div_ceil(8), count as u32);
+            }
+            // Submitted per batch: the next batch rewrites the same scratch buffers, and queue
+            // writes land before the submit that follows them.
+            self.queue.submit([encoder.finish()]);
+        }
+        crate::perf::mip_batch(tiles.len() as u64, started.elapsed().as_micros() as u64, true);
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
