@@ -761,6 +761,35 @@ fn circle_path(cx: f32, cy: f32, r: f32) -> gsk::Path {
 }
 
 /// A filled rounded rectangle.
+/// A closed polygon outline (screen points) `width` px wide, optionally dashed (on, off), made of
+/// turned rectangles: GSK draws those on the GPU, where a stroked path is rasterised on the CPU
+/// over its whole bounding box. Each edge reaches half the width past its ends, so corners close.
+fn line_loop(snap: &gtk::Snapshot, pts: &[(f64, f64)], width: f32, dash: Option<(f32, f32)>, color: &gdk::RGBA) {
+    for i in 0..pts.len() {
+        let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
+        let (dx, dy) = ((b.0 - a.0) as f32, (b.1 - a.1) as f32);
+        let len = dx.hypot(dy);
+        if len < 0.5 {
+            continue;
+        }
+        snap.save();
+        snap.translate(&graphene::Point::new(a.0 as f32, a.1 as f32));
+        snap.rotate(dy.atan2(dx).to_degrees());
+        let h = width * 0.5;
+        match dash {
+            None => snap.append_color(color, &graphene::Rect::new(-h, -h, len + width, width)),
+            Some((on, off)) => {
+                let mut x = 0.0;
+                while x < len {
+                    snap.append_color(color, &graphene::Rect::new(x, -h, on.min(len - x), width));
+                    x += on + off;
+                }
+            }
+        }
+        snap.restore();
+    }
+}
+
 fn rounded(snap: &gtk::Snapshot, r: graphene::Rect, radius: f32, fill: &gdk::RGBA) {
     snap.push_rounded_clip(&gsk::RoundedRect::from_rect(r, radius));
     snap.append_color(fill, &r);
@@ -1612,38 +1641,21 @@ impl State {
         let from = t.src.bounds;
         let rgba = |(r, g, b): (f32, f32, f32), a: f32| gdk::RGBA::new(r, g, b, a);
         let (black, white, accent) = ((0.0, 0.0, 0.0), (1.0, 1.0, 1.0), ACCENT);
-        // A canvas-space rectangle as a screen-space path (it is turned if the view is rolled).
-        let quad = |l: f64, tp: f64, r: f64, b: f64| -> gsk::Path {
-            let pts = [(l, tp), (r, tp), (r, b), (l, b)].map(|(x, y)| v.to_screen(x, y));
-            let path = gsk::PathBuilder::new();
-            path.move_to(pts[0].0 as f32, pts[0].1 as f32);
-            for p in &pts[1..] {
-                path.line_to(p.0 as f32, p.1 as f32);
-            }
-            path.close();
-            path.to_path()
-        };
+        // Long outlines are drawn as thin turned rectangles, not stroked paths: GTK rasterises a
+        // stroke over its whole bounding box on the CPU, and these span the screen and change on
+        // every frame of a drag (that alone held a transform drag to about 100 fps).
+        let screen = |(x, y): (f64, f64)| v.to_screen(x, y);
+        let (fx0, fy0, fx1, fy1) = (from.x0 as f64, from.y0 as f64, from.x1 as f64, from.y1 as f64);
+        let origin = [(fx0, fy0), (fx1, fy0), (fx1, fy1), (fx0, fy1)].map(screen);
 
         // Where it came from: a faint dashed outline, so a move can be judged against the start.
-        let origin = quad(from.x0 as f64, from.y0 as f64, from.x1 as f64, from.y1 as f64);
-        snap.append_stroke(&origin, &gsk::Stroke::new(1.0), &rgba(white, 0.55));
-        let dashed = gsk::Stroke::new(1.0);
-        dashed.set_dash(&[4.0, 4.0]);
-        snap.append_stroke(&origin, &dashed, &rgba(black, 0.55));
+        line_loop(snap, &origin, 1.0, None, &rgba(white, 0.55));
+        line_loop(snap, &origin, 1.0, Some((4.0, 4.0)), &rgba(black, 0.55));
 
         // The box.
-        let corners = xf.corners();
-        let outline_builder = gsk::PathBuilder::new();
-        let first = v.to_screen(corners[0].0, corners[0].1);
-        outline_builder.move_to(first.0 as f32, first.1 as f32);
-        for p in &corners[1..] {
-            let screen = v.to_screen(p.0, p.1);
-            outline_builder.line_to(screen.0 as f32, screen.1 as f32);
-        }
-        outline_builder.close();
-        let outline = outline_builder.to_path();
-        snap.append_stroke(&outline, &gsk::Stroke::new(3.0), &rgba(black, 0.7));
-        snap.append_stroke(&outline, &gsk::Stroke::new(1.0), &rgba(white, 1.0));
+        let outline = xf.corners().map(screen);
+        line_loop(snap, &outline, 3.0, None, &rgba(black, 0.7));
+        line_loop(snap, &outline, 1.0, None, &rgba(white, 1.0));
 
         // The fixed point of a scale in progress.
         if let Some(Drag { hit: Hit::Handle(h), xf0, .. }) = t.drag {
@@ -2020,6 +2032,7 @@ impl State {
     /// pixels); zoomed out it averages a few points per screen pixel instead of skipping most
     /// canvas pixels.
     fn draw_rolled(&mut self, snap: &gtk::Snapshot, region: (f32, f32, f32, f32)) {
+        crate::perf::cpu_picture();
         let (rx0, ry0, rx1, ry1) = (region.0 as f64, region.1 as f64, region.2 as f64, region.3 as f64);
         let v = self.view;
         let dpi = v.dpi.max(1.0);
@@ -2172,9 +2185,13 @@ impl State {
     }
 
     /// The tiles of the region drawn by the GPU canvas compositor (see gpu_canvas.rs): every tile
-    /// of every visible layer composited into one texture, appended as a single node. While a
-    /// transform floats, the layers below it and above it are two textures with the floating
-    /// picture drawn between them. False if the compositor failed (it has switched itself off).
+    /// of every visible layer composited into one texture, appended as a single node. A running
+    /// transform's floating picture is drawn in the same pass, between the layers it belongs
+    /// between. Upright views (quarter turns and mirrors included) place tiles on whole device
+    /// pixels like the GSK path; a freely rolled view draws them in canvas space through the
+    /// view's matrix (shared tile edges, gutters under the filter: no seams). False if the
+    /// compositor failed (it has switched itself off).
+    #[allow(clippy::too_many_arguments)]
     fn draw_tiles_gpu(
         &mut self,
         snap: &gtk::Snapshot,
@@ -2182,18 +2199,61 @@ impl State {
         (tx0, ty0, tx1, ty1): (i32, i32, i32, i32),
         layer_order: &[usize],
         active_layer: usize,
+        rolled: bool,
     ) -> bool {
-        use crate::gpu_canvas::{Frame, FrameView};
+        use crate::gpu_canvas::{Affine, FloatDraw, Frame, FrameView};
         let v = self.view;
         let (cw, ch) = (self.doc.width(), self.doc.height());
         let (buf, gut) = (doc::BUF as f64, doc::GUTTER as f64);
         let (rx0, ry0, rx1, ry1) = region;
         let rect = graphene::Rect::new(rx0, ry0, rx1 - rx0, ry1 - ry0);
 
+        // The floating transform: its picture goes to the GPU once per session.
+        if self.transform.is_none() {
+            self.tile_cache.gpu_clear_float();
+        }
+        let float = match self.transform.as_ref() {
+            Some(t) => {
+                let id = t.tex.as_ptr() as usize as u64;
+                if !self.tile_cache.gpu_set_float(id, &t.tex) {
+                    return false;
+                }
+                let xf = t.xf;
+                let (w, h) = (xf.w() as f64, xf.h() as f64);
+                let (cx, cy) = xf.center();
+                let (sn, cs) = xf.angle_rad().sin_cos();
+                let (fx, fy) = (if xf.flip_x { -1.0 } else { 1.0 }, if xf.flip_y { -1.0 } else { 1.0 });
+                // Own space: the picture centred on the origin, unturned and unmirrored.
+                let to_canvas = move |x: f64, y: f64| {
+                    let (x, y) = (x * fx, y * fy);
+                    (cx + x * cs - y * sn, cy + x * sn + y * cs)
+                };
+                let to_screen = |x: f64, y: f64| {
+                    let (px, py) = to_canvas(x, y);
+                    let (sx, sy) = v.to_screen(px, py);
+                    (sx - rx0 as f64, sy - ry0 as f64)
+                };
+                let after = layer_order.iter().filter(|&&i| i <= active_layer).count();
+                Some((
+                    after,
+                    FloatDraw {
+                        id,
+                        rect: [(-w * 0.5) as f32, (-h * 0.5) as f32, (w * 0.5) as f32, (h * 0.5) as f32],
+                        to_screen: Affine::from_fn(to_screen),
+                        to_canvas: Affine::from_fn(to_canvas),
+                        outside_opacity: 0.4,
+                        canvas: [cw as f32, ch as f32],
+                        linear: self.floating_filter(t.src.size(), &xf) == gsk::ScalingFilter::Linear,
+                    },
+                ))
+            }
+            None => None,
+        };
+
         // Nothing that shapes the picture changed since the last frame (the cursor moved, an
         // overlay animates...): show the same texture again. On a huge canvas this skips walking
-        // thousands of tiles every frame. (Not while a transform floats: it is two textures.)
-        let key = (self.transform.is_none()).then(|| {
+        // thousands of tiles every frame.
+        let key = {
             let (stamp_a, stamp_b, stamp_c) = self.tile_cache.content_stamp();
             let mut key = vec![
                 self.doc.document_id(),
@@ -2204,6 +2264,7 @@ impl State {
                 stamp_c as u64,
                 ((tx0 as u64) << 48) ^ ((ty0 as u64) << 32) ^ ((tx1 as u64) << 16) ^ ty1 as u64,
                 (self.scaling_filter() == gsk::ScalingFilter::Linear) as u64,
+                rolled as u64,
             ];
             key.extend(
                 [v.zoom, v.ox, v.oy, v.angle, v.dpi, v.sx(), v.sy(), rx0 as f64, ry0 as f64, rx1 as f64, ry1 as f64]
@@ -2213,22 +2274,35 @@ impl State {
                 key.push(layer as u64);
                 key.push(self.doc.layer_opacity(layer).to_bits());
             }
+            if let Some((after, f)) = &float {
+                key.push(*after as u64);
+                key.push(f.id);
+                key.push(f.linear as u64);
+                key.extend(f.to_screen.m.iter().chain(&f.to_screen.t).map(|x| x.to_bits() as u64));
+            }
             key
-        });
-        if let (Some(key), Some((last_key, texture))) = (key.as_ref(), self.gpu_frame.as_ref())
-            && key == last_key
+        };
+        if let Some((last_key, texture)) = self.gpu_frame.as_ref()
+            && *last_key == key
         {
             snap.append_texture(texture, &rect);
             return true;
         }
 
-        // Where each tile position lands on screen, worked out once for all layers: the tile's
-        // own snapped rectangle (the clip) and where its whole texture, gutter included, goes.
+        // What each tile position draws: in screen space (upright views) the tile's own snapped
+        // rectangle and where its whole texture, gutter included, goes; in canvas space (rolled)
+        // simply the tile's canvas rectangle and its texture's.
         let mut places: Vec<(i32, i32, [f32; 4], [f32; 4])> = Vec::new();
         for ty in ty0..=ty1 {
             for tx in tx0..=tx1 {
                 let (c0x, c0y) = ((tx * doc::TILE) as f64, (ty * doc::TILE) as f64);
                 let (c1x, c1y) = (((tx + 1) * doc::TILE).min(cw) as f64, ((ty + 1) * doc::TILE).min(ch) as f64);
+                if rolled {
+                    let r = [c0x as f32, c0y as f32, c1x as f32, c1y as f32];
+                    let q = [(c0x - gut) as f32, (c0y - gut) as f32, buf as f32, buf as f32];
+                    places.push((tx, ty, r, q));
+                    continue;
+                }
                 let (sx0, sy0, sx1, sy1) = v.screen_rect(c0x, c0y, c1x, c1y);
                 if sx1 <= sx0 || sy1 <= sy0 {
                     continue;
@@ -2250,26 +2324,33 @@ impl State {
             }
         }
 
-        let float_after = self.transform.is_some().then(|| layer_order.iter().copied().rfind(|&i| i <= active_layer));
-        let mut below = Frame::default();
-        let mut above = Frame::default();
+        let mut holes = 0u64;
+        let mut frame = Frame {
+            layers: Vec::with_capacity(layer_order.len()),
+            space: rolled.then(|| {
+                Affine::from_fn(|x, y| {
+                    let (sx, sy) = v.to_screen(x, y);
+                    (sx - rx0 as f64, sy - ry0 as f64)
+                })
+            }),
+            float,
+        };
         for &layer_index in layer_order {
             let opacity = self.doc.layer_opacity(layer_index) as f32;
             let mut tiles = Vec::with_capacity(places.len());
             for &(tx, ty, clip, quad) in &places {
-                if let Some(crate::render::TileTex::Gpu(slot)) = self.tile_cache.tile_texture(&self.doc, layer_index, tx, ty) {
-                    tiles.push((slot, clip, quad));
+                match self.tile_cache.tile_texture(&self.doc, layer_index, tx, ty) {
+                    Some(crate::render::TileTex::Gpu(slot)) => tiles.push((slot, clip, quad)),
+                    // (No metadata = an empty tile: nothing to show, not a hole.)
+                    _ if self.doc.tile_render_metadata(layer_index, tx, ty).is_some() => holes += 1,
+                    _ => {}
                 }
             }
-            // Layers above the floating transform's own layer go on top of it.
-            let on_top = match float_after {
-                Some(Some(last_below)) => layer_index > last_below,
-                Some(None) => true, // nothing at or below the active layer: it floats under all
-                None => false,
-            };
-            if on_top { &mut above } else { &mut below }.layers.push((opacity, tiles));
+            frame.layers.push((opacity, tiles));
         }
-
+        if holes > 0 {
+            crate::perf::tile_holes(holes);
+        }
         let (c, s) = v.cos_sin();
         let view = FrameView {
             size: (rx1 - rx0, ry1 - ry0),
@@ -2279,30 +2360,18 @@ impl State {
             linear: self.scaling_filter() == gsk::ScalingFilter::Linear,
         };
         self.gpu_frame = None;
-        let draw = |cache: &mut crate::render::TileTextureCache, frame: &Frame| -> Option<Option<gdk::Texture>> {
-            if frame.is_empty() {
-                return Some(None);
-            }
-            let texture = cache.gpu_render(view, frame)?;
-            snap.append_texture(&texture, &rect);
-            Some(Some(texture))
-        };
-        let Some(lower) = draw(&mut self.tile_cache, &below) else { return false };
-        if let (Some(key), Some(texture)) = (key, lower) {
-            // (Built after the tiles were walked: drawing may have uploaded prepared pictures.)
-            let mut key = key;
-            let (stamp_a, stamp_b, stamp_c) = self.tile_cache.content_stamp();
-            key[3] = stamp_a;
-            key[4] = stamp_b;
-            key[5] = stamp_c as u64;
-            self.gpu_frame = Some((key, texture));
+        if frame.is_empty() {
+            return true;
         }
-        if self.transform.is_some() {
-            self.draw_floating(snap);
-            if draw(&mut self.tile_cache, &above).is_none() {
-                return false;
-            }
-        }
+        let Some(texture) = self.tile_cache.gpu_render(view, &frame) else { return false };
+        snap.append_texture(&texture, &rect);
+        // (Keyed after the tiles were walked: drawing may have uploaded prepared pictures.)
+        let mut key = key;
+        let (stamp_a, stamp_b, stamp_c) = self.tile_cache.content_stamp();
+        key[3] = stamp_a;
+        key[4] = stamp_b;
+        key[5] = stamp_c as u64;
+        self.gpu_frame = Some((key, texture));
         true
     }
 
@@ -2367,7 +2436,16 @@ impl State {
         // shown is still decided by `tile_mip`, so the picture is the same as without it.)
         let tile_ring = crate::render::prefetch_ring(v.zoom, v.dpi);
         let tile_ahead = crate::render::prefetch_mip_factor(v.zoom, v.dpi).unwrap_or(0);
-        let mut tile_aligned = aligned
+        // The GPU canvas draws any view (rolled ones too), and its texture budget is video
+        // memory: when even that is short, the view is drawn from a coarser level, never dropped.
+        let gpu = self.tile_cache.gpu_active();
+        let tile_mip = if gpu {
+            let positions = ((tx1 - tx0 + 1).max(0) * (ty1 - ty0 + 1).max(0)) as usize;
+            crate::render::gpu_fit_mip(tile_mip, positions * layer_order.len())
+        } else {
+            tile_mip
+        };
+        let mut tile_aligned = (aligned || gpu)
             && self.tile_cache.prepare_visible_tiles(&mut self.doc, tx0, ty0, tx1, ty1, tile_mip, tile_smooth, tile_ring, tile_ahead);
 
         let filter = self.scaling_filter();
@@ -2375,12 +2453,12 @@ impl State {
 
         // The GPU canvas: all tiles of all layers composited by wgpu into one texture.
         let mut gpu_drawn = false;
-        if tile_aligned && self.tile_cache.gpu_active() {
-            gpu_drawn = self.draw_tiles_gpu(snap, region, (tx0, ty0, tx1, ty1), &layer_order, active_layer);
+        if tile_aligned && gpu {
+            gpu_drawn = self.draw_tiles_gpu(snap, region, (tx0, ty0, tx1, ty1), &layer_order, active_layer, !aligned);
             if !gpu_drawn {
                 // The compositor gave up (and switched itself off): this frame, and every later
                 // one, is drawn by the GSK tile path.
-                tile_aligned = self.tile_cache.prepare_visible_tiles(
+                tile_aligned = aligned && self.tile_cache.prepare_visible_tiles(
                     &mut self.doc,
                     tx0,
                     ty0,

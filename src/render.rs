@@ -24,6 +24,7 @@ use gtk4::glib::object::Cast;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 
 use crate::compute::par_map;
@@ -35,6 +36,27 @@ const MAX_TILE_CACHE_BYTES: usize = 1024 * (doc::TILE as usize + 32) * (doc::TIL
 /// Bound GSK node count independently from texture memory. Mips make individual textures
 /// smaller, but thousands of tiny texture nodes still overwhelm scene construction/compositing.
 const MAX_VISIBLE_TILE_NODES: usize = 8192;
+/// The GPU canvas keeps tile pictures in video memory: the visible set may use this much (a
+/// fullscreen view of many layers at 1:1 needs ~1 GB; the GSK budget above would force the
+/// slow fallback, and its churn showed as flickering layers).
+const GPU_VISIBLE_BYTES: usize = 3 << 30;
+/// And this much for pictures out of view (other levels, tiles panned away).
+const GPU_RETAINED_BYTES: usize = 768 << 20;
+
+/// The mip factor the GPU canvas draws `tiles` visible tiles at: `wanted`, or coarser if their
+/// pictures would not fit `GPU_VISIBLE_BYTES` (a softer picture instead of a missing one).
+pub(crate) fn gpu_fit_mip(wanted: u8, tiles: usize) -> u8 {
+    let mut factor = wanted.clamp(1, 16);
+    while factor < 16 {
+        let side = doc::BUF as usize / factor as usize;
+        if tiles.saturating_mul(side * side * 4) <= GPU_VISIBLE_BYTES {
+            break;
+        }
+        factor *= 2;
+    }
+    factor
+}
+
 /// Textures that are not part of the current view (other zoom levels kept as stand-ins, tiles
 /// that scrolled away) are kept up to this many bytes, least recently used going first.
 const RETAINED_TEXTURE_BYTES: usize = 192 << 20;
@@ -43,6 +65,8 @@ const RETAINED_PREPARED_BYTES: usize = 96 << 20;
 /// Tiles with nothing to show at all are built on the spot up to this many per pass (a pan
 /// reveals a few); a bigger jump (loading, "fit") is built by the worker and fills in at once.
 const SYNC_COLD_TILES: usize = 24;
+/// The same for the GPU canvas (about 50 MB of full-resolution uploads at most).
+const GPU_SYNC_COLD_TILES: usize = 96;
 /// Never queue more than this many jobs for the worker.
 const MAX_QUEUED_JOBS: usize = 768;
 /// Tiles per worker batch: small enough that urgent work never waits long behind prefetching.
@@ -193,6 +217,8 @@ struct Job {
     revision: u64,
     serial: u64,
     damage: IRect,
+    /// The document's damage was consumed for this job: the tile was edited (see `make_job`).
+    edited: bool,
     pixels: Arc<Vec<u32>>,
     tx: i32,
     ty: i32,
@@ -500,6 +526,18 @@ impl TileTextureCache {
         }
     }
 
+    /// The floating transform picture for the GPU canvas (uploaded once per `id`).
+    pub(crate) fn gpu_set_float(&mut self, id: u64, texture: &gdk::Texture) -> bool {
+        self.gpu.as_mut().is_some_and(|g| g.set_float(id, texture))
+    }
+
+    /// No transform floats any more: let its picture go.
+    pub(crate) fn gpu_clear_float(&mut self) {
+        if let Some(g) = self.gpu.as_mut() {
+            g.clear_float();
+        }
+    }
+
     /// Composite a frame on the GPU. On failure the compositor is switched off for good and the
     /// cache is emptied, so the next frame is drawn by the GSK tile path.
     pub(crate) fn gpu_render(
@@ -651,6 +689,7 @@ impl TileTextureCache {
             revision: data.revision,
             serial,
             damage: if take { data.damage } else { IRect::EMPTY },
+            edited: take,
             pixels: data.pixels,
             tx: want.tx,
             ty: want.ty,
@@ -678,20 +717,118 @@ impl TileTextureCache {
         }
     }
 
-    /// GPU canvas: reduce zoomed-out tiles straight into their atlas slots on the GPU (no
-    /// readback, no wait: the frame's composite, submitted after, sees them). Returns the jobs it
-    /// did not take (full resolution, nearest filter, or no GPU path), to be built as usual.
+    /// GPU canvas: build tile pictures on the GPU, without the worker and without reading
+    /// anything back. Returns the jobs it did not take (nearest-filtered mips, no GPU path), to be
+    /// built as usual.
+    ///
+    /// * An *edited* tile keeps a full-resolution copy in the atlas: the resident document. The
+    ///   edit uploads only the rectangle that changed into it, and a zoomed-out view's picture is
+    ///   reduced from it GPU to GPU. (A stroke used to upload every touched tile whole, every
+    ///   frame, only for the GPU to shrink it.)
+    /// * A tile shown for the first time at full resolution is uploaded straight from the
+    ///   document's pixels; zoomed out, it is uploaded and reduced into its level only (keeping
+    ///   whole huge documents resident would not fit video memory).
     fn build_sync_on_gpu(&mut self, jobs: Vec<Job>) -> Vec<Job> {
         let Some(gpu) = self.gpu.as_mut() else { return jobs };
-        if !gpu.can_reduce() || jobs.is_empty() {
+        if jobs.is_empty() {
             return jobs;
         }
-        let (direct, mut rest): (Vec<Job>, Vec<Job>) =
-            jobs.into_iter().partition(|job| job.key.mip_factor > 1 && job.key.smooth && job.key.gpu_mips);
-        let mut factors: Vec<u8> = direct.iter().map(|job| job.key.mip_factor).collect();
+        let gpu_mips = gpu.can_reduce();
+        let mut rest = Vec::new();
+        let mut from_cpu: Vec<Job> = Vec::new();
+        // (job, its resident full-resolution slot) to reduce GPU to GPU.
+        let mut from_resident: Vec<(Job, Rc<crate::gpu_canvas::GpuSlot>)> = Vec::new();
+        for job in jobs {
+            let factor = job.key.mip_factor;
+            if factor > 1 && !(job.key.smooth && job.key.gpu_mips && gpu_mips) {
+                rest.push(job);
+                continue;
+            }
+            if factor > 1 && !job.edited {
+                from_cpu.push(job);
+                continue;
+            }
+            // Full resolution, or an edit: bring the resident full-resolution copy up to date.
+            let key0 = TileKey { mip_factor: 1, gpu_mips: false, ..job.key };
+            let old = match self.textures.get(&key0) {
+                Some(CachedTexture { texture: TileTex::Gpu(slot), serial, .. }) => Some((slot.clone(), *serial)),
+                _ => None,
+            };
+            // Only the changed rectangle, if this copy holds exactly the picture from before the
+            // damage was taken (see `take_serial`); border tiles are clamped, so whole.
+            let patch = match &old {
+                Some((_, serial)) if job.edited && !job.on_border() && serial.checked_add(1) == Some(job.serial) => {
+                    mip_region_bounds(job.damage, 1)
+                }
+                _ => None,
+            };
+            let slot = match (old, patch) {
+                (Some((slot, _)), Some(_)) => slot,
+                (Some((slot, _)), None) => slot,
+                (None, _) => match gpu.alloc(0) {
+                    Some(slot) => slot,
+                    None => {
+                        rest.push(job);
+                        continue;
+                    }
+                },
+            };
+            if job.on_border() {
+                let mut pixels = job.pixels.as_ref().clone();
+                clamp_outside(&mut pixels, job.tx, job.ty, job.tw, job.th, job.cw, job.ch);
+                gpu.upload(&slot, doc::as_bytes(&pixels), None);
+            } else {
+                gpu.upload(&slot, doc::as_bytes(job.pixels.as_slice()), patch);
+            }
+            self.prepared.remove(&key0);
+            self.textures.insert(
+                key0,
+                CachedTexture { revision: job.revision, serial: job.serial, used: self.tick, texture: TileTex::Gpu(slot.clone()) },
+            );
+            if factor > 1 {
+                from_resident.push((job, slot));
+            }
+        }
+
+        // Edited tiles of a zoomed-out view: reduced from their resident copies.
+        let mut factors: Vec<u8> = from_resident.iter().map(|(job, _)| job.key.mip_factor).collect();
         factors.sort_unstable();
         factors.dedup();
-        let mut direct = direct;
+        for factor in factors {
+            let group: Vec<&(Job, Rc<crate::gpu_canvas::GpuSlot>)> =
+                from_resident.iter().filter(|(job, _)| job.key.mip_factor == factor).collect();
+            let exp = factor.trailing_zeros() as u8;
+            let mut targets = Vec::with_capacity(group.len());
+            for (job, _) in &group {
+                let reuse = match self.textures.get(&job.key).map(|entry| &entry.texture) {
+                    Some(TileTex::Gpu(slot)) => Some(slot.clone()),
+                    _ => None,
+                };
+                match reuse.or_else(|| gpu.alloc(exp)) {
+                    Some(slot) => targets.push(slot),
+                    None => break,
+                }
+            }
+            let sources: Vec<_> = group.iter().map(|(_, slot)| slot.clone()).collect();
+            if targets.len() != group.len() || !gpu.reduce_resident(&targets, &sources, factor as u32) {
+                // (Not expected; the next pass simply tries again.)
+                continue;
+            }
+            for ((job, _), slot) in group.iter().zip(targets) {
+                self.prepared.remove(&job.key);
+                self.textures.insert(
+                    job.key,
+                    CachedTexture { revision: job.revision, serial: job.serial, used: self.tick, texture: TileTex::Gpu(slot) },
+                );
+            }
+        }
+
+        // Tiles seen for the first time at a zoomed-out level: uploaded and reduced into that
+        // level only.
+        let mut factors: Vec<u8> = from_cpu.iter().map(|job| job.key.mip_factor).collect();
+        factors.sort_unstable();
+        factors.dedup();
+        let mut direct = from_cpu;
         for factor in factors {
             let group: Vec<Job>;
             (group, direct) = direct.into_iter().partition(|job| job.key.mip_factor == factor);
@@ -889,8 +1026,11 @@ impl TileTextureCache {
         let side = doc::BUF as usize / mip_factor as usize;
         let bytes_per_tile = side.saturating_mul(side).saturating_mul(4);
         // (The node limit is GSK's: the GPU compositor draws any number of tiles in a few calls.)
-        let node_limit = if self.gpu.is_some() { usize::MAX } else { MAX_VISIBLE_TILE_NODES };
-        let max_visible_tiles = (MAX_TILE_CACHE_BYTES / bytes_per_tile.max(1)).min(node_limit);
+        let max_visible_tiles = if self.gpu.is_some() {
+            GPU_VISIBLE_BYTES / bytes_per_tile.max(1)
+        } else {
+            (MAX_TILE_CACHE_BYTES / bytes_per_tile.max(1)).min(MAX_VISIBLE_TILE_NODES)
+        };
 
         let (grid_w, grid_h) = stack.tile_grid();
         let has_view = tx0 <= tx1 && ty0 <= ty1;
@@ -995,7 +1135,8 @@ impl TileTextureCache {
         // Keep what is in or next to the view; trim everything else to the retained budgets.
         if let Some(protected) = visible {
             // (The stand-ins are never evicted: `trim_lru` exempts their level.)
-            trim_lru(&mut self.textures, &protected, RETAINED_TEXTURE_BYTES, |entry| entry.used);
+            let retained = if self.gpu.is_some() { GPU_RETAINED_BYTES } else { RETAINED_TEXTURE_BYTES };
+            trim_lru(&mut self.textures, &protected, retained, |entry| entry.used);
             trim_lru(&mut self.prepared, &protected, RETAINED_PREPARED_BYTES, |entry| entry.used);
         }
         self.view_signature = Some(view_signature);
@@ -1025,7 +1166,11 @@ impl TileTextureCache {
 
         // Work that cannot wait: tiles edited in view, and tiles with nothing to show (up to a
         // few; a big cold set is left to the worker and fills in as it lands).
-        let need_async = !urgent_wants.is_empty() || cold.len() > SYNC_COLD_TILES || !background_wants.is_empty();
+        // The GPU canvas builds a missing tile with one upload (and a GPU reduction): it can
+        // afford more of them per frame than the GSK path, and every one built now is a hole
+        // (a layer showing what is under it) that never appears.
+        let sync_cold = if self.gpu.is_some() { GPU_SYNC_COLD_TILES } else { SYNC_COLD_TILES };
+        let need_async = !urgent_wants.is_empty() || cold.len() > sync_cold || !background_wants.is_empty();
         let shared = if need_async { self.worker.shared() } else { self.worker.shared.clone() };
         let mut sync_jobs: Vec<Job> = Vec::new();
         for want in &refresh {
@@ -1034,7 +1179,7 @@ impl TileTextureCache {
             }
         }
         for (index, want) in cold.iter().enumerate() {
-            if index < SYNC_COLD_TILES || shared.is_none() {
+            if index < sync_cold || shared.is_none() {
                 if let Some(job) = self.make_job(stack, want, false) {
                     sync_jobs.push(job);
                 }

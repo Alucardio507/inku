@@ -219,6 +219,12 @@ static INPUT_EVENTS: AtomicU64 = AtomicU64::new(0);
 /// Canvas frames composited on the GPU, and the time spent waiting for them to finish.
 static COMPOSITES: AtomicU64 = AtomicU64::new(0);
 static COMPOSITE_WAIT_US: AtomicU64 = AtomicU64::new(0);
+/// Frames in which visible tiles with content had no picture at any level (a hole: the layers
+/// under them showed through), and how many tiles that was in all.
+static HOLE_FRAMES: AtomicU64 = AtomicU64::new(0);
+static HOLE_TILES: AtomicU64 = AtomicU64::new(0);
+/// Frames drawn from the CPU-sampled picture instead of tile textures.
+static CPU_PICTURES: AtomicU64 = AtomicU64::new(0);
 static ADAPTER: Mutex<String> = Mutex::new(String::new());
 
 /// One brush submit finished: how long the CPU waited for the GPU, and what came back.
@@ -279,6 +285,17 @@ pub fn canvas_composite(wait_us: u64) {
     COMPOSITE_WAIT_US.fetch_add(wait_us, Relaxed);
 }
 
+/// A frame was drawn with `n` visible tiles missing their picture (only call with n > 0).
+pub fn tile_holes(n: u64) {
+    HOLE_FRAMES.fetch_add(1, Relaxed);
+    HOLE_TILES.fetch_add(n, Relaxed);
+}
+
+/// A frame was drawn from the CPU-sampled picture (the slow fallback path).
+pub fn cpu_picture() {
+    CPU_PICTURES.fetch_add(1, Relaxed);
+}
+
 /// Names the compute adapter for the overlay ("" while there is none).
 pub fn set_gpu_info(text: String) {
     *ADAPTER.lock().unwrap_or_else(|e| e.into_inner()) = text;
@@ -305,6 +322,9 @@ pub struct Totals {
     pub input_events: u64,
     pub composites: u64,
     pub composite_wait_us: u64,
+    pub hole_frames: u64,
+    pub hole_tiles: u64,
+    pub cpu_pictures: u64,
 }
 
 pub fn totals() -> Totals {
@@ -323,6 +343,9 @@ pub fn totals() -> Totals {
         input_events: INPUT_EVENTS.load(Relaxed),
         composites: COMPOSITES.load(Relaxed),
         composite_wait_us: COMPOSITE_WAIT_US.load(Relaxed),
+        hole_frames: HOLE_FRAMES.load(Relaxed),
+        hole_tiles: HOLE_TILES.load(Relaxed),
+        cpu_pictures: CPU_PICTURES.load(Relaxed),
     }
 }
 

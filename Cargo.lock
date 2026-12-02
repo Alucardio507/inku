@@ -733,6 +733,7 @@ dependencies = [
  "bytemuck",
  "gtk4",
  "jpegxl-rs",
+ "libc",
  "log",
  "pollster",
  "rayon",

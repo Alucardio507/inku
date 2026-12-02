@@ -48,6 +48,15 @@ enum Action {
     /// Hold still in this orientation (degrees, mirror x, mirror y) and save a screenshot of the
     /// canvas at the end (to `INKU_BENCH_SHOTS`, a directory), to compare renderers pixel by pixel.
     Shot(f64, bool, bool),
+    /// Pan with the window fullscreen (a big view: many tiles of many layers in sight).
+    PanFullscreen,
+    /// Drag a transform of the active layer around in a circle.
+    Transform,
+    /// Roll the view continuously (free angles, not quarter turns) while panning a little.
+    Roll,
+    /// Paint a fixed set of strokes of this size, one sample batch per frame (so the result does
+    /// not depend on the frame rate), then save a screenshot like `Shot`.
+    StrokeShot(f64),
 }
 
 pub struct Scenario {
@@ -69,6 +78,13 @@ const SCENARIOS: &[Scenario] = &[
     Scenario { name: "stroke-zoomed", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 4.0, action: Action::Stroke(Tool::Pen, 60.0) },
     Scenario { name: "eraser-large", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::Stroke(Tool::Eraser, 400.0) },
     Scenario { name: "blend", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::Stroke(Tool::Blend, 160.0) },
+    Scenario { name: "fullscreen-6", canvas: 4096, layers: 6, seconds: 3.0, zoom_rel: 2.6, action: Action::PanFullscreen },
+    Scenario { name: "transform", canvas: 4096, layers: 6, seconds: 3.0, zoom_rel: 1.0, action: Action::Transform },
+    Scenario { name: "roll", canvas: 4096, layers: 6, seconds: 3.0, zoom_rel: 1.4, action: Action::Roll },
+    Scenario { name: "shot-roll", canvas: 4096, layers: 2, seconds: 0.6, zoom_rel: 2.4, action: Action::Shot(33.0, false, false) },
+    Scenario { name: "shot-roll-far", canvas: 4096, layers: 2, seconds: 0.6, zoom_rel: 0.6, action: Action::Shot(-71.0, true, false) },
+    Scenario { name: "shot-strokes-far", canvas: 4096, layers: 2, seconds: 1.6, zoom_rel: 0.45, action: Action::StrokeShot(140.0) },
+    Scenario { name: "shot-strokes-near", canvas: 4096, layers: 2, seconds: 1.6, zoom_rel: 3.0, action: Action::StrokeShot(40.0) },
     Scenario { name: "shot-fit", canvas: 4096, layers: 2, seconds: 0.6, zoom_rel: 1.0, action: Action::Shot(0.0, false, false) },
     Scenario { name: "shot-close", canvas: 4096, layers: 2, seconds: 0.6, zoom_rel: 7.3, action: Action::Shot(0.0, false, false) },
     Scenario { name: "shot-far", canvas: 4096, layers: 2, seconds: 0.6, zoom_rel: 0.31, action: Action::Shot(0.0, false, false) },
@@ -90,9 +106,9 @@ pub fn requested() -> Option<Vec<&'static Scenario>> {
         return None;
     }
     let picked: Vec<&Scenario> = match spec {
-        "full" | "1" | "all" => SCENARIOS.iter().filter(|s| !matches!(s.action, Action::Shot(..))).collect(),
-        "quick" => SCENARIOS.iter().filter(|s| s.canvas <= 4096 && !matches!(s.action, Action::Shot(..))).collect(),
-        "shots" => SCENARIOS.iter().filter(|s| matches!(s.action, Action::Shot(..))).collect(),
+        "full" | "1" | "all" => SCENARIOS.iter().filter(|s| !matches!(s.action, Action::Shot(..) | Action::StrokeShot(..))).collect(),
+        "quick" => SCENARIOS.iter().filter(|s| s.canvas <= 4096 && !matches!(s.action, Action::Shot(..) | Action::StrokeShot(..))).collect(),
+        "shots" => SCENARIOS.iter().filter(|s| matches!(s.action, Action::Shot(..) | Action::StrokeShot(..))).collect(),
         list => {
             let names: Vec<&str> = list.split(',').map(str::trim).collect();
             SCENARIOS.iter().filter(|s| names.contains(&s.name)).collect()
@@ -140,6 +156,9 @@ struct Run {
     refresh_hz: f64,
     /// The canvas size and layer count the content was last seeded for.
     seeded: Option<(i32, usize)>,
+    window: gtk::ApplicationWindow,
+    /// Frames stepped in this scenario (frame-counted scripts).
+    frame_no: u64,
 }
 
 fn percentile(sorted: &[f32], q: f32) -> f32 {
@@ -208,7 +227,8 @@ impl Run {
             canvas.bench_view(1.0, 0.5, 0.5);
             seed_content(canvas, sc.layers);
         }
-        let shot = matches!(sc.action, Action::Shot(..));
+        let shot = matches!(sc.action, Action::Shot(..) | Action::StrokeShot(..));
+        self.frame_no = 0;
         crate::canvas::FROZEN_CLOCK.store(shot, std::sync::atomic::Ordering::Relaxed);
         match sc.action {
             // (Off-centre, so mirroring and turning really move the picture.)
@@ -221,10 +241,21 @@ impl Run {
                 canvas.bench_view(sc.zoom_rel, 0.5, 0.5);
             }
         }
-        if let Action::Stroke(tool, size) = sc.action {
+        if let Action::StrokeShot(size) = sc.action {
+            canvas.bench_tool(Tool::Pen, size);
+            canvas.set_color((240, 170, 30));
+        } else if let Action::Stroke(tool, size) = sc.action {
             canvas.bench_tool(tool, size);
         } else {
             canvas.bench_tool(Tool::Pen, 24.0);
+        }
+        if matches!(sc.action, Action::PanFullscreen) {
+            self.window.fullscreen();
+        } else if self.window.is_fullscreen() {
+            self.window.unfullscreen();
+        }
+        if matches!(sc.action, Action::Transform) {
+            canvas.begin_transform();
         }
         self.samples = Samples::default();
         self.pen_down = false;
@@ -239,6 +270,62 @@ impl Run {
         let (cx, cy) = (w * 0.5, h * 0.5);
         match sc.action {
             Action::Static | Action::Shot(..) => canvas.queue_draw(),
+            Action::PanFullscreen => {
+                let a = t * 1.6;
+                canvas.bench_view(sc.zoom_rel, 0.5 + 0.18 * a.cos(), 0.5 + 0.18 * a.sin());
+            }
+            Action::Transform => {
+                // Grab the middle of the box and carry it round a circle (one drag per second).
+                let a = t * 2.0;
+                let (x, y) = (cx + a.cos() * w * 0.15, cy + a.sin() * h * 0.15);
+                if t % 1.0 < 0.9 {
+                    if !self.pen_down {
+                        canvas.bench_press(x, y, 1.0);
+                        self.pen_down = true;
+                    } else {
+                        let us = canvas.bench_motion(&[(x, y, Some(1.0))]);
+                        self.pending_input_ms = Some(us as f32 / 1000.0);
+                    }
+                } else if self.pen_down {
+                    let us = canvas.bench_release();
+                    self.samples.release_ms.push(us as f32 / 1000.0);
+                    self.pen_down = false;
+                }
+            }
+            Action::StrokeShot(_) => {
+                // 4 strokes of 48 frames (3 samples each), then nothing: counted in frames.
+                let k = self.frame_no;
+                self.frame_no += 1;
+                let (stroke, at) = (k / 56, k % 56);
+                if stroke < 4 && at < 48 {
+                    let path = |u: f64| {
+                        let a = stroke as f64 * 1.3;
+                        (cx + (u * 3.0 + a).sin() * w * 0.3, cy + (u * 2.0 + a * 0.7).cos() * h * 0.3, 0.3 + 0.6 * (u * 4.0).sin().abs())
+                    };
+                    if at == 0 {
+                        let (x, y, p) = path(0.0);
+                        canvas.bench_press(x, y, p);
+                        self.pen_down = true;
+                    } else {
+                        let samples: Vec<_> = (1..=3)
+                            .map(|i| {
+                                let (x, y, p) = path((at as f64 - 1.0 + i as f64 / 3.0) / 48.0);
+                                (x, y, Some(p))
+                            })
+                            .collect();
+                        canvas.bench_motion(&samples);
+                    }
+                } else if self.pen_down {
+                    canvas.bench_release();
+                    self.pen_down = false;
+                } else {
+                    canvas.queue_draw();
+                }
+            }
+            Action::Roll => {
+                canvas.bench_orient(t * 23.0, false, false);
+                canvas.bench_view(sc.zoom_rel, 0.5 + 0.1 * (t * 0.9).cos(), 0.5 + 0.1 * (t * 0.9).sin());
+            }
             Action::Hover => {
                 let a = t * 3.0;
                 canvas.bench_hover(cx + a.cos() * w * 0.3, cy + (a * 1.3).sin() * h * 0.3);
@@ -299,6 +386,9 @@ impl Run {
             self.samples.release_ms.push(us as f32 / 1000.0);
             self.pen_down = false;
         }
+        if matches!(sc.action, Action::Transform) {
+            canvas.cancel_transform();
+        }
         // Presentation feedback: intervals between consecutive presented frames.
         let mut last_presented: Option<i64> = None;
         for &counter in &self.samples.counters {
@@ -317,7 +407,7 @@ impl Run {
             last_presented = Some(presented);
         }
 
-        if matches!(sc.action, Action::Shot(..)) {
+        if matches!(sc.action, Action::Shot(..) | Action::StrokeShot(..)) {
             if let Some(dir) = std::env::var_os("INKU_BENCH_SHOTS") {
                 let path = std::path::PathBuf::from(dir).join(format!("{}.png", sc.name));
                 match screenshot(canvas, &path) {
@@ -341,6 +431,7 @@ impl Run {
         let after = crate::perf::totals();
         let before = self.totals_before;
         let mb = |b: u64| b as f64 / (1024.0 * 1024.0);
+        let holes = (after.hole_frames - before.hole_frames, after.hole_tiles - before.hole_tiles, after.cpu_pictures - before.cpu_pictures);
         let _ = writeln!(
             self.report,
             "\n[{}] {}x{} px, {} layers, zoom {:.2}x fit, {:?}",
@@ -366,7 +457,10 @@ impl Run {
         self.report.push_str(&describe("stroke release", &s.release_ms));
         let _ = writeln!(
             self.report,
-            "  gpu: {} submits, wait {:.1} ms, readback {:.1} MB, tile uploads {} ({:.1} MB); mips {} tiles in {:.1} ms; textures {} ({:.1} MB); canvas composites {} (wait avg {:.2} ms)",
+            "  holes: {} frames had visible tiles with nothing to show ({} tiles); {} frames fell back to the CPU picture\n  gpu: {} submits, wait {:.1} ms, readback {:.1} MB, tile uploads {} ({:.1} MB); mips {} tiles in {:.1} ms; textures {} ({:.1} MB); canvas composites {} (wait avg {:.2} ms)",
+            holes.0,
+            holes.1,
+            holes.2,
             after.gpu_submits - before.gpu_submits,
             (after.gpu_wait_us - before.gpu_wait_us) as f64 / 1000.0,
             mb(after.gpu_readback_bytes - before.gpu_readback_bytes),
@@ -399,6 +493,10 @@ impl std::fmt::Debug for ActionName {
             Action::Zoom => write!(f, "zoom sweep"),
             Action::Stroke(tool, size) => write!(f, "{} strokes, {size:.0} px", tool.label()),
             Action::Shot(angle, fx, fy) => write!(f, "screenshot, turned {angle:.0}°, mirrored {fx}/{fy}"),
+            Action::PanFullscreen => write!(f, "pan, fullscreen"),
+            Action::Transform => write!(f, "transform drag"),
+            Action::Roll => write!(f, "free roll + pan"),
+            Action::StrokeShot(size) => write!(f, "fixed strokes, {size:.0} px, then a screenshot"),
         }
     }
 }
@@ -454,6 +552,8 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
         totals_before: crate::perf::totals(),
         refresh_hz: 60.0,
         seeded: None,
+        window: window.clone(),
+        frame_no: 0,
     }));
     let (app, window, canvas) = (app.clone(), window.clone(), canvas.clone());
     canvas.bench_take_input();

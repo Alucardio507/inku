@@ -26,15 +26,20 @@ use std::cell::RefCell;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// DRM fourcc "AB24": bytes R, G, B, A in memory, i.e. `Rgba8Unorm`.
 const DRM_FORMAT_ABGR8888: u32 = u32::from_le_bytes(*b"AB24");
 const DRM_FORMAT_MOD_LINEAR: u64 = 0;
+/// Uploads at least this big skip the staging batch (see `GpuCanvas::upload`).
+const DIRECT_UPLOAD_BYTES: u32 = 64 * 1024;
 /// Array layers per atlas page.
 const PAGE_LAYERS: u32 = 256;
-/// Shared output images kept at most (GTK holds the one on screen and maybe one more).
-const MAX_TARGETS: usize = 6;
+/// Shared output images kept normally (GTK may still be drawing with several recent ones).
+const MAX_TARGETS: usize = 12;
+/// An image GTK released is not drawn into again for this long (µs): GTK's own GPU work with
+/// it may still be in flight (GSK keeps a few frames queued).
+const REUSE_AFTER_US: i64 = 40_000;
 /// How long a frame may wait for its own composite before giving up on the GPU path.
 const WAIT_LIMIT: std::time::Duration = std::time::Duration::from_millis(250);
 
@@ -49,13 +54,17 @@ struct Frame {
     pad1: vec2<f32>,
 };
 
+// Every instance is a rectangle of its own "source space" (screen pixels for upright tiles,
+// canvas pixels for tiles of a freely rolled view, the picture's own pixels for the floating
+// transform), drawn through its own affine map onto the screen.
 struct Inst {
-    clip: vec4<f32>,   // x0, y0, x1, y1 (logical px): the tile's own, snapped rectangle
-    quad: vec4<f32>,   // x, y, w, h (logical px): where the whole texture (gutter included) lands
-    layer: u32,
-    opacity: f32,
-    pad0: u32,
-    pad1: u32,
+    rect: vec4<f32>,    // x0, y0, x1, y1 (source space): what is drawn
+    tex: vec4<f32>,     // x, y, w, h (source space): where the whole texture lies
+    m: vec4<f32>,       // source -> screen, linear part: (m.x, m.y) = image of x, (m.z, m.w) = of y
+    t_mode: vec4<f32>,  // screen translation (x, y); clip mode (0 none, 1 inside, 2 outside); uv mode (0 frame basis, 1 straight)
+    cm: vec4<f32>,      // source -> canvas, linear part (for the clip)
+    ct_lo: vec4<f32>,   // canvas translation (x, y); atlas layer; opacity
+    clip: vec4<f32>,    // canvas-space clip rectangle x0, y0, x1, y1
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -66,8 +75,8 @@ struct Inst {
 struct VOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
-    @location(1) @interpolate(flat) layer: u32,
-    @location(2) @interpolate(flat) opacity: f32,
+    @location(1) canvas: vec2<f32>,
+    @location(2) @interpolate(flat) index: u32,
 };
 
 @vertex
@@ -78,19 +87,32 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
         vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0),
     );
     let c = corners[vi];
-    let p = mix(inst.clip.xy, inst.clip.zw, c);
-    let local = (p - inst.quad.xy) / inst.quad.zw;
+    let p = mix(inst.rect.xy, inst.rect.zw, c);
+    let local = (p - inst.tex.xy) / inst.tex.zw;
     var out: VOut;
-    out.uv = frame.uv0 + local.x * frame.uvdx + local.y * frame.uvdy;
-    out.pos = vec4<f32>(p.x / frame.size.x * 2.0 - 1.0, 1.0 - p.y / frame.size.y * 2.0, 0.0, 1.0);
-    out.layer = inst.layer;
-    out.opacity = inst.opacity;
+    if inst.t_mode.w > 0.5 {
+        out.uv = local;
+    } else {
+        out.uv = frame.uv0 + local.x * frame.uvdx + local.y * frame.uvdy;
+    }
+    let screen = inst.m.xy * p.x + inst.m.zw * p.y + inst.t_mode.xy;
+    out.canvas = inst.cm.xy * p.x + inst.cm.zw * p.y + inst.ct_lo.xy;
+    out.pos = vec4<f32>(screen.x / frame.size.x * 2.0 - 1.0, 1.0 - screen.y / frame.size.y * 2.0, 0.0, 1.0);
+    out.index = ii;
     return out;
 }
 
 @fragment
 fn fs(in: VOut) -> @location(0) vec4<f32> {
-    return textureSampleLevel(atlas, samp, in.uv, i32(in.layer), 0.0) * in.opacity;
+    let inst = insts[in.index];
+    let mode = inst.t_mode.z;
+    if mode > 0.5 {
+        let inside = all(in.canvas >= inst.clip.xy) && all(in.canvas < inst.clip.zw);
+        if (mode < 1.5 && !inside) || (mode > 1.5 && inside) {
+            discard;
+        }
+    }
+    return textureSampleLevel(atlas, samp, in.uv, i32(inst.ct_lo.z), 0.0) * inst.ct_lo.w;
 }
 "#;
 
@@ -109,11 +131,13 @@ struct FrameUniform {
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, PartialEq)]
 struct GpuInst {
+    rect: [f32; 4],
+    tex: [f32; 4],
+    m: [f32; 4],
+    t_mode: [f32; 4],
+    cm: [f32; 4],
+    ct_lo: [f32; 4],
     clip: [f32; 4],
-    quad: [f32; 4],
-    layer: u32,
-    opacity: f32,
-    pad: [u32; 2],
 }
 
 // ---- atlas slots ------------------------------------------------------------------------------
@@ -164,8 +188,47 @@ struct Target {
     height: u32,
     /// GTK still holds a texture made from this image.
     busy: Arc<AtomicBool>,
+    /// When GTK released it (monotonic µs; 0 = never handed out).
+    released: Arc<AtomicU64>,
     /// Frames since it was last used (the oldest is recycled first).
     age: u64,
+}
+
+impl Target {
+    /// GTK released it and it has rested long enough for GTK's last frame with it to finish.
+    fn reusable(&self, now: i64) -> bool {
+        if self.busy.load(Ordering::Acquire) {
+            return false;
+        }
+        let released = self.released.load(Ordering::Acquire) as i64;
+        released == 0 || now - released >= REUSE_AFTER_US
+    }
+}
+
+/// Wait up to `timeout_ms` until every fence on the dmabuf has signalled (readers and writers:
+/// what a writer must wait for). True when it is idle. Drivers that attach no implicit fences
+/// make this a no-op (then `REUSE_AFTER_US` is what protects the image).
+fn wait_dmabuf_idle(fd: &OwnedFd, timeout_ms: i32) -> bool {
+    #[repr(C)]
+    struct ExportSyncFile {
+        flags: u32,
+        fd: i32,
+    }
+    const DMA_BUF_SYNC_WRITE: u32 = 2;
+    // _IOWR('b', 2, struct dma_buf_export_sync_file)
+    const DMA_BUF_IOCTL_EXPORT_SYNC_FILE: libc::c_ulong = 0xC008_6202;
+    let mut request = ExportSyncFile { flags: DMA_BUF_SYNC_WRITE, fd: -1 };
+    // SAFETY: a valid dmabuf fd and a correctly laid out request; the kernel fills `fd`.
+    let result = unsafe { libc::ioctl(fd.as_raw_fd(), DMA_BUF_IOCTL_EXPORT_SYNC_FILE as _, &mut request) };
+    if result != 0 || request.fd < 0 {
+        return true; // (an old kernel: nothing to wait on here)
+    }
+    // SAFETY: the kernel handed us this new fd; we own it from here.
+    let sync = unsafe { OwnedFd::from_raw_fd(request.fd) };
+    let mut poll = libc::pollfd { fd: sync.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // SAFETY: one valid pollfd.
+    let ready = unsafe { libc::poll(&mut poll, 1, timeout_ms) };
+    ready > 0
 }
 
 /// Allocate a linear, dmabuf-exportable RGBA8 image on wgpu's own Vulkan device and wrap it as a
@@ -315,24 +378,74 @@ fn create_target(device: &wgpu::Device, width: u32, height: u32) -> Result<Targe
             wgpu::TextureUses::UNINITIALIZED,
         );
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        Ok(Target { texture, view, fd, stride, offset, width, height, busy: Arc::new(AtomicBool::new(false)), age: 0 })
+        Ok(Target { texture, view, fd, stride, offset, width, height, busy: Arc::new(AtomicBool::new(false)), released: Arc::new(AtomicU64::new(0)), age: 0 })
     }
 }
 
 // ---- the compositor ---------------------------------------------------------------------------
 
-/// One tile of a frame: its picture, its clip rectangle (x0, y0, x1, y1) and where its whole
-/// texture lands (x, y, w, h), in logical pixels of the widget.
-pub(crate) type FrameTile = (Rc<GpuSlot>, [f32; 4], [f32; 4]);
-
-/// What one frame asks for: per layer (bottom first), its opacity and its tiles.
-#[derive(Default)]
-pub(crate) struct Frame {
-    pub(crate) layers: Vec<(f32, Vec<FrameTile>)>,
+/// An affine map: `p' = (m[0], m[1]) * p.x + (m[2], m[3]) * p.y + t`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct Affine {
+    pub(crate) m: [f32; 4],
+    pub(crate) t: [f32; 2],
 }
 
-/// A draw call: atlas mip exponent, page, first instance, instance count.
-type Draw = (u8, u16, u32, u32);
+impl Affine {
+    pub(crate) const IDENTITY: Affine = Affine { m: [1.0, 0.0, 0.0, 1.0], t: [0.0, 0.0] };
+
+    /// The map that sends (0,0), (1,0) and (0,1) where `f` does (exact for any affine `f`).
+    pub(crate) fn from_fn(f: impl Fn(f64, f64) -> (f64, f64)) -> Affine {
+        let o = f(0.0, 0.0);
+        let x = f(1.0, 0.0);
+        let y = f(0.0, 1.0);
+        Affine {
+            m: [(x.0 - o.0) as f32, (x.1 - o.1) as f32, (y.0 - o.0) as f32, (y.1 - o.1) as f32],
+            t: [o.0 as f32, o.1 as f32],
+        }
+    }
+}
+
+/// One tile of a frame: its picture, the rectangle drawn (x0, y0, x1, y1) and where its whole
+/// texture lies (x, y, w, h), both in the frame's tile space (see `Frame::space`).
+pub(crate) type FrameTile = (Rc<GpuSlot>, [f32; 4], [f32; 4]);
+
+/// The floating picture of a running transform, drawn between the layers.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct FloatDraw {
+    /// Identity of the picture's texture (see `GpuCanvas::set_float`).
+    pub(crate) id: u64,
+    /// Its rectangle in its own space (x0, y0, x1, y1): the texture covers exactly this.
+    pub(crate) rect: [f32; 4],
+    /// Own space -> screen, and own space -> canvas.
+    pub(crate) to_screen: Affine,
+    pub(crate) to_canvas: Affine,
+    /// Inside the canvas it is drawn at full strength, outside at this opacity.
+    pub(crate) outside_opacity: f32,
+    pub(crate) canvas: [f32; 2],
+    pub(crate) linear: bool,
+}
+
+/// What one frame asks for.
+pub(crate) struct Frame {
+    /// Per layer (bottom first), its opacity and its tiles.
+    pub(crate) layers: Vec<(f32, Vec<FrameTile>)>,
+    /// None: tile rectangles are screen pixels, the textures oriented by the view's quarter turn
+    /// and mirror (`FrameView::uv_basis`). Some: they are canvas pixels, mapped to the screen by
+    /// this (a freely rolled view).
+    pub(crate) space: Option<Affine>,
+    /// The floating transform, drawn after the first `float_after` layers.
+    pub(crate) float: Option<(usize, FloatDraw)>,
+}
+
+/// A draw call: what it samples (atlas page of a mip exponent, or the floating picture), whether
+/// with the linear sampler, first instance and instance count.
+#[derive(Clone, Copy, PartialEq)]
+enum Source {
+    Atlas(u8, u16),
+    Float,
+}
+type Draw = (Source, bool, u32, u32);
 
 /// What the last composite drew, and the texture GTK got for it.
 struct LastFrame {
@@ -345,7 +458,7 @@ struct LastFrame {
 
 impl Frame {
     pub(crate) fn is_empty(&self) -> bool {
-        self.layers.iter().all(|(_, tiles)| tiles.is_empty())
+        self.float.is_none() && self.layers.iter().all(|(_, tiles)| tiles.is_empty())
     }
 }
 
@@ -400,6 +513,8 @@ pub(crate) struct GpuCanvas {
     staged: Vec<u8>,
     copies: Vec<StagedCopy>,
     staging: Option<wgpu::Buffer>,
+    /// The floating transform picture: its identity and its bind groups (nearest, linear).
+    float: Option<(u64, wgpu::Texture, wgpu::BindGroup, wgpu::BindGroup)>,
 }
 
 /// One staged upload: the rectangle (x, y, w, h) of slot (exp, page, layer), whose rows start at
@@ -465,7 +580,8 @@ impl GpuCanvas {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
-                    visibility: wgpu::ShaderStages::VERTEX,
+                    // (The fragment stage reads its instance too: clip mode and atlas layer.)
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Storage { read_only: true },
                         has_dynamic_offset: false,
@@ -574,6 +690,7 @@ impl GpuCanvas {
             staged: Vec::new(),
             copies: Vec::new(),
             staging: None,
+            float: None,
         })
     }
 
@@ -637,8 +754,31 @@ impl GpuCanvas {
         if w == 0 || h == 0 || pixels.len() < (side * side * 4) as usize {
             return;
         }
-        // Staged, not written: all of a frame's uploads go to the GPU in one buffer write and one
-        // submit (`flush_uploads`). Hundreds of small `write_texture` calls cost far more.
+        // A big upload (a whole tile) goes straight to wgpu: one copy of its bytes. Small ones
+        // (patches, stand-ins) are staged: all of a frame's go to the GPU in one buffer write
+        // and one submit (`flush_uploads`); hundreds of small `write_texture` calls cost far more,
+        // and copying big ones twice costs more than the call.
+        if w * h * 4 >= DIRECT_UPLOAD_BYTES {
+            // Staged copies were queued first: they must land first (a queue write runs before
+            // the command buffers of the submit it rides with).
+            self.flush_uploads();
+            let Some(page) = self.pages[slot.exp as usize].get(slot.page as usize) else { return };
+            let start = ((y * side + x) * 4) as usize;
+            self.context.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &page.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x, y, z: slot.layer as u32 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &pixels[start..],
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(side * 4), rows_per_image: Some(h) },
+                wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            );
+            crate::perf::texture_upload(w as u64 * h as u64 * 4);
+            self.lists.borrow_mut().generation += 1;
+            return;
+        }
         let row = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let offset = self.staged.len() as u64;
         self.staged.resize(self.staged.len() + (row * h) as usize, 0);
@@ -732,6 +872,42 @@ impl GpuCanvas {
         true
     }
 
+    /// Reduce full-resolution tiles already in the atlas (`sources`, level 0) by `factor` into
+    /// `targets` (of that level), GPU to GPU. False if nothing was done.
+    pub(crate) fn reduce_resident(&mut self, targets: &[Rc<GpuSlot>], sources: &[Rc<GpuSlot>], factor: u32) -> bool {
+        let exp = factor.trailing_zeros() as u8;
+        if targets.is_empty()
+            || targets.len() != sources.len()
+            || targets.iter().any(|t| t.exp != exp)
+            || sources.iter().any(|s| s.exp != 0)
+        {
+            return false;
+        }
+        // Pending uploads into the sources (the patch of this very edit) must land first.
+        self.flush_uploads();
+        let mut order: Vec<usize> = (0..targets.len()).collect();
+        order.sort_by_key(|&i| (sources[i].page, targets[i].page));
+        let mut start = 0;
+        while start < order.len() {
+            let (sp, tp) = (sources[order[start]].page, targets[order[start]].page);
+            let mut end = start;
+            while end < order.len() && sources[order[end]].page == sp && targets[order[end]].page == tp {
+                end += 1;
+            }
+            let (Some(src), Some(dst)) = (self.pages[0].get(sp as usize), self.pages[exp as usize].get(tp as usize)) else {
+                return false;
+            };
+            let src_layers: Vec<u32> = order[start..end].iter().map(|&i| sources[i].layer as u32).collect();
+            let dst_layers: Vec<u32> = order[start..end].iter().map(|&i| targets[i].layer as u32).collect();
+            if !self.context.lanczos3_atlas_to_atlas(&src.texture, &src_layers, factor, &dst.texture, &dst_layers) {
+                return false;
+            }
+            start = end;
+        }
+        self.lists.borrow_mut().generation += 1;
+        true
+    }
+
     /// Composite `frame` and hand it to GTK as one texture. None if the GPU path failed (the
     /// caller then switches back to the GSK tile path).
     pub(crate) fn render(&mut self, view: FrameView, frame: &Frame) -> Option<gdk::Texture> {
@@ -742,25 +918,68 @@ impl GpuCanvas {
         let height = (lh * view.scale).ceil().max(1.0) as u32;
 
         // Instances in draw order: layer by layer, and within a layer grouped by atlas page
-        // (tiles of one layer never overlap, so their order does not matter).
+        // (tiles of one layer never overlap, so their order does not matter). The floating
+        // transform goes in between the layers it belongs between.
         let mut insts: Vec<GpuInst> = Vec::new();
-        // (exp, page, first instance, count) per draw call.
         let mut draws: Vec<Draw> = Vec::new();
-        for (opacity, tiles) in &frame.layers {
+        let push = |insts: &mut Vec<GpuInst>, draws: &mut Vec<Draw>, inst: GpuInst, source: Source, linear: bool| {
+            let start = insts.len() as u32;
+            insts.push(inst);
+            match draws.last_mut() {
+                Some(d) if d.0 == source && d.1 == linear && d.2 + d.3 == start => d.3 += 1,
+                _ => draws.push((source, linear, start, 1)),
+            }
+        };
+        let (space, uv_mode) = match frame.space {
+            Some(affine) => (affine, 1.0),
+            None => (Affine::IDENTITY, 0.0),
+        };
+        let mut float_done = false;
+        let draw_float = |insts: &mut Vec<GpuInst>, draws: &mut Vec<Draw>| {
+            let Some((_, f)) = frame.float else { return };
+            let [x0, y0, x1, y1] = f.rect;
+            for (mode, opacity) in [(1.0, 1.0), (2.0, f.outside_opacity)] {
+                if opacity <= 0.0 {
+                    continue;
+                }
+                let inst = GpuInst {
+                    rect: f.rect,
+                    tex: [x0, y0, x1 - x0, y1 - y0],
+                    m: f.to_screen.m,
+                    t_mode: [f.to_screen.t[0], f.to_screen.t[1], mode, 1.0],
+                    cm: f.to_canvas.m,
+                    ct_lo: [f.to_canvas.t[0], f.to_canvas.t[1], 0.0, opacity],
+                    clip: [0.0, 0.0, f.canvas[0], f.canvas[1]],
+                };
+                push(insts, draws, inst, Source::Float, f.linear);
+            }
+        };
+        for (index, (opacity, tiles)) in frame.layers.iter().enumerate() {
+            if !float_done && frame.float.is_some_and(|(after, _)| after == index) {
+                draw_float(&mut insts, &mut draws);
+                float_done = true;
+            }
             if tiles.is_empty() || *opacity <= 0.0 {
                 continue;
             }
             let mut order: Vec<usize> = (0..tiles.len()).collect();
             order.sort_by_key(|&i| (tiles[i].0.exp, tiles[i].0.page));
             for i in order {
-                let (slot, clip, quad) = &tiles[i];
-                let start = insts.len() as u32;
-                insts.push(GpuInst { clip: *clip, quad: *quad, layer: slot.layer as u32, opacity: *opacity, pad: [0; 2] });
-                match draws.last_mut() {
-                    Some(d) if d.0 == slot.exp && d.1 == slot.page && d.2 + d.3 == start => d.3 += 1,
-                    _ => draws.push((slot.exp, slot.page, start, 1)),
-                }
+                let (slot, rect, tex) = &tiles[i];
+                let inst = GpuInst {
+                    rect: *rect,
+                    tex: *tex,
+                    m: space.m,
+                    t_mode: [space.t[0], space.t[1], 0.0, uv_mode],
+                    cm: [1.0, 0.0, 0.0, 1.0],
+                    ct_lo: [0.0, 0.0, slot.layer as f32, *opacity],
+                    clip: [0.0; 4],
+                };
+                push(&mut insts, &mut draws, inst, Source::Atlas(slot.exp, slot.page), view.linear);
             }
+        }
+        if !float_done {
+            draw_float(&mut insts, &mut draws);
         }
 
         // Nothing changed since the last frame: GTK gets the same texture (no damage, no work).
@@ -825,9 +1044,18 @@ impl GpuCanvas {
             pass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 1.0);
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &frame_bind, &[]);
-            for &(exp, page, first, count) in &draws {
-                let Some(page) = self.pages[exp as usize].get(page as usize) else { continue };
-                pass.set_bind_group(1, if view.linear { &page.linear } else { &page.nearest }, &[]);
+            for &(source, linear, first, count) in &draws {
+                let bind = match source {
+                    Source::Atlas(exp, page) => {
+                        let Some(page) = self.pages[exp as usize].get(page as usize) else { continue };
+                        if linear { &page.linear } else { &page.nearest }
+                    }
+                    Source::Float => {
+                        let Some((_, _, nearest, linear_bind)) = self.float.as_ref() else { continue };
+                        if linear { linear_bind } else { nearest }
+                    }
+                };
+                pass.set_bind_group(1, bind, &[]);
                 pass.draw(0..6, first..first + count);
             }
         }
@@ -848,6 +1076,7 @@ impl GpuCanvas {
         target.busy.store(true, Ordering::Release);
         target.age = self.tick;
         let busy = target.busy.clone();
+        let released = target.released.clone();
         let builder = gdk::DmabufTextureBuilder::new()
             .set_display(&self.display)
             .set_width(target.width)
@@ -860,7 +1089,10 @@ impl GpuCanvas {
             .set_offset(0, target.offset);
         // SAFETY: the fd stays open (owned by `target`) for as long as the target exists, and the
         // target is not reused or dropped while `busy` is set, i.e. until GTK releases the texture.
-        let texture = unsafe { builder.set_fd(0, target.fd.as_raw_fd()).build_with_release_func(move || busy.store(false, Ordering::Release)) };
+        let texture = unsafe { builder.set_fd(0, target.fd.as_raw_fd()).build_with_release_func(move || {
+            released.store(glib::monotonic_time().max(1) as u64, Ordering::Release);
+            busy.store(false, Ordering::Release);
+        }) };
         match texture {
             Ok(texture) => {
                 self.last = Some(LastFrame { view, insts, draws, generation, texture: texture.clone() });
@@ -874,38 +1106,99 @@ impl GpuCanvas {
         }
     }
 
-    /// Index of an output image of this size that GTK no longer holds (made if needed).
+    /// Index of an output image of this size that GTK is done with (made if needed).
+    ///
+    /// GTK lets go of a texture when it has *submitted* its last frame that uses it, which may
+    /// still be running on the GPU. Drawing into the image then would let GTK show a half-drawn
+    /// canvas (cleared, upper layers missing): the flicker seen in big windows. So an image is
+    /// only reused once (a) GTK released it, (b) it rested `REUSE_AFTER_US`, and (c) every
+    /// fence attached to its dmabuf (GTK's reads, where the driver tracks them) has signalled.
     fn acquire_target(&mut self, width: u32, height: u32) -> Option<usize> {
+        let now = glib::monotonic_time();
         // Images of another size are dropped once GTK lets go of them (the window was resized).
-        let last_texture_size = (width, height);
-        self.targets.retain(|t| (t.width, t.height) == last_texture_size || t.busy.load(Ordering::Acquire));
-        let free = self
-            .targets
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| (t.width, t.height) == (width, height) && !t.busy.load(Ordering::Acquire))
-            .min_by_key(|(_, t)| t.age)
-            .map(|(i, _)| i);
-        if let Some(index) = free {
-            return Some(index);
-        }
-        if self.targets.len() >= MAX_TARGETS {
-            // GTK holds every image: recycle the oldest of the right size rather than stall.
-            if let Some((index, _)) = self
-                .targets
-                .iter()
-                .enumerate()
-                .filter(|(_, t)| (t.width, t.height) == (width, height))
-                .min_by_key(|(_, t)| t.age)
-            {
+        self.targets.retain(|t| (t.width, t.height) == (width, height) || !t.reusable(now));
+        let mut candidates: Vec<usize> = (0..self.targets.len())
+            .filter(|&i| {
+                let t = &self.targets[i];
+                (t.width, t.height) == (width, height) && t.reusable(now)
+            })
+            .collect();
+        candidates.sort_by_key(|&i| self.targets[i].age);
+        for &index in &candidates {
+            if wait_dmabuf_idle(&self.targets[index].fd, 0) {
                 return Some(index);
             }
-            let oldest = self.targets.iter().enumerate().min_by_key(|(_, t)| t.age).map(|(i, _)| i)?;
-            self.targets.remove(oldest);
         }
+        if self.targets.len() < MAX_TARGETS {
+            let target = create_target(&self.context.device, width, height).ok()?;
+            self.targets.push(target);
+            return Some(self.targets.len() - 1);
+        }
+        // Every image is still in use: wait (briefly) for the oldest released one.
+        if let Some(&index) = candidates.first() {
+            wait_dmabuf_idle(&self.targets[index].fd, 20);
+            return Some(index);
+        }
+        // GTK holds all of them: a new one, beyond the usual count, rather than a torn frame.
         let target = create_target(&self.context.device, width, height).ok()?;
         self.targets.push(target);
         Some(self.targets.len() - 1)
+    }
+
+    /// Show `texture` as the floating transform picture from now on (uploaded once per picture:
+    /// `id` names it, and the same id again does nothing).
+    pub(crate) fn set_float(&mut self, id: u64, texture: &gdk::Texture) -> bool {
+        if self.float.as_ref().is_some_and(|f| f.0 == id) {
+            return true;
+        }
+        let (w, h) = (texture.width().max(1) as u32, texture.height().max(1) as u32);
+        let limit = self.context.device.limits().max_texture_dimension_2d;
+        if w > limit || h > limit {
+            return false;
+        }
+        let mut downloader = gdk::TextureDownloader::new(texture);
+        downloader.set_format(gdk::MemoryFormat::R8g8b8a8Premultiplied);
+        let (bytes, stride) = downloader.download_bytes();
+        let device = &self.context.device;
+        let gpu_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("inku floating transform picture"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        self.context.queue.write_texture(
+            gpu_texture.as_image_copy(),
+            &bytes,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(stride as u32), rows_per_image: Some(h) },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        let view = gpu_texture.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        let bind = |sampler: &wgpu::Sampler| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("inku floating picture"),
+                layout: &self.atlas_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
+                ],
+            })
+        };
+        let (nearest, linear) = (bind(&self.nearest), bind(&self.linear));
+        self.float = Some((id, gpu_texture, nearest, linear));
+        self.lists.borrow_mut().generation += 1;
+        true
+    }
+
+    /// Forget the floating picture (the transform ended).
+    pub(crate) fn clear_float(&mut self) {
+        self.float = None;
     }
 
     /// Bumped by every slot allocation, release and upload.
@@ -999,10 +1292,14 @@ mod tests {
         }
         match GpuCanvas::try_new() {
             Ok(canvas) => Some((canvas, guard)),
-            Err(reason) => {
+            // Skip only where the machine lacks what is needed; anything else is a real failure.
+            Err(reason)
+                if ["no GPU device", "no display", "cannot import", "cannot export"].iter().any(|r| reason.contains(r)) =>
+            {
                 eprintln!("no GPU canvas on this machine ({reason}): skipping");
                 None
             }
+            Err(reason) => panic!("the GPU canvas failed to start: {reason}"),
         }
     }
 
@@ -1028,11 +1325,20 @@ mod tests {
             let expected = crate::gpu::lanczos3_downsample_tiles(&[std::borrow::Cow::Borrowed(&tile[..])], factor)
                 .expect("read-back path")
                 .remove(0);
+            // From uploaded pixels, and from a resident full-resolution copy: the same texels.
+            let resident = canvas.alloc(0).unwrap();
+            canvas.upload(&resident, crate::doc::as_bytes(&tile), None);
+            let from_resident = canvas.alloc(factor.trailing_zeros() as u8).unwrap();
+            assert!(canvas.reduce_resident(&[from_resident.clone()], &[resident.clone()], factor));
             let slot = canvas.alloc(factor.trailing_zeros() as u8).unwrap();
             assert!(canvas.reduce_into(&[slot.clone()], &[&tile[..]], factor));
             let dst = side / factor as usize;
             let edge = dst as f32;
-            let frame = Frame { layers: vec![(1.0, vec![(slot.clone(), [0.0, 0.0, edge, edge], [0.0, 0.0, edge, edge])])] };
+            let frame = Frame {
+                layers: vec![(1.0, vec![(slot.clone(), [0.0, 0.0, edge, edge], [0.0, 0.0, edge, edge])])],
+                space: None,
+                float: None,
+            };
             let view = FrameView { size: (edge, edge), scale: 1.0, turn: (1.0, 0.0), flip: (1.0, 1.0), linear: false };
             canvas.render(view, &frame).expect("composite");
             let index = canvas.targets.iter().enumerate().max_by_key(|(_, t)| t.age).unwrap().0;
@@ -1041,7 +1347,75 @@ mod tests {
             assert_eq!(got.len(), want.len());
             let differing = got.iter().zip(&want).filter(|(a, b)| a != b).count();
             assert_eq!(differing, 0, "factor {factor}: {differing} bytes differ");
+            let frame = Frame {
+                layers: vec![(1.0, vec![(from_resident.clone(), [0.0, 0.0, edge, edge], [0.0, 0.0, edge, edge])])],
+                space: None,
+                float: None,
+            };
+            canvas.render(view, &frame).expect("composite");
+            let index = canvas.targets.iter().enumerate().max_by_key(|(_, t)| t.age).unwrap().0;
+            let got = canvas.read_target(index);
+            let differing = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+            assert_eq!(differing, 0, "factor {factor}, from the resident copy: {differing} bytes differ");
         }
+    }
+
+    /// The floating picture is full strength inside the canvas and faded outside it; tiles in
+    /// canvas space go through the frame's affine map (here: a quarter turn).
+    #[test]
+    fn floating_picture_and_rolled_tiles() {
+        let Some((mut canvas, _gtk)) = test_canvas() else { return };
+        let side = crate::doc::BUF as usize;
+        // A tile whose left half is red and right half blue (opaque).
+        let tile: Vec<u8> = (0..side * side)
+            .flat_map(|i| if i % side < side / 2 { [255, 0, 0, 255] } else { [0, 0, 255, 255] })
+            .collect();
+        let slot = canvas.alloc(0).unwrap();
+        canvas.upload(&slot, &tile, None);
+        let s = side as f32;
+        // Canvas space = the tile's own pixels; screen = turned a quarter clockwise, then moved
+        // right by the tile's height: canvas (x, y) -> screen (s - y, x).
+        let space = Affine { m: [0.0, 1.0, -1.0, 0.0], t: [s, 0.0] };
+        let frame = Frame { layers: vec![(1.0, vec![(slot.clone(), [0.0, 0.0, s, s], [0.0, 0.0, s, s])])], space: Some(space), float: None };
+        let view = FrameView { size: (s, s), scale: 1.0, turn: (1.0, 0.0), flip: (1.0, 1.0), linear: false };
+        canvas.render(view, &frame).expect("composite");
+        let index = canvas.targets.iter().enumerate().max_by_key(|(_, t)| t.age).unwrap().0;
+        let px = canvas.read_target(index);
+        let at = |x: usize, y: usize| px[(y * side + x) * 4..(y * side + x) * 4 + 4].to_vec();
+        // The red left half of the tile is now the top half of the screen.
+        assert_eq!(at(side / 2, 10), vec![255, 0, 0, 255]);
+        assert_eq!(at(side / 2, side - 10), vec![0, 0, 255, 255]);
+
+        // A white 40 x 20 floating picture centred at screen (32, 24), canvas 32 x 48 wide.
+        let white = gdk::MemoryTexture::new(
+            40,
+            20,
+            gdk::MemoryFormat::R8g8b8a8Premultiplied,
+            &glib::Bytes::from_owned(vec![255u8; 40 * 20 * 4]),
+            160,
+        )
+        .upcast::<gdk::Texture>();
+        assert!(canvas.set_float(7, &white));
+        let place = Affine { m: [1.0, 0.0, 0.0, 1.0], t: [32.0, 24.0] };
+        let float = FloatDraw {
+            id: 7,
+            rect: [-20.0, -10.0, 20.0, 10.0],
+            to_screen: place,
+            to_canvas: place,
+            outside_opacity: 0.4,
+            canvas: [32.0, 48.0],
+            linear: false,
+        };
+        let frame = Frame { layers: Vec::new(), space: None, float: Some((0, float)) };
+        let view = FrameView { size: (64.0, 48.0), scale: 1.0, turn: (1.0, 0.0), flip: (1.0, 1.0), linear: false };
+        canvas.render(view, &frame).expect("composite");
+        let index = canvas.targets.iter().enumerate().max_by_key(|(_, t)| t.age).unwrap().0;
+        let px = canvas.read_target(index);
+        let at = |x: usize, y: usize| px[(y * 64 + x) * 4..(y * 64 + x) * 4 + 4].to_vec();
+        assert_eq!(at(20, 24), vec![255, 255, 255, 255]); // inside the canvas: full strength
+        let faded = at(40, 24);
+        assert!((faded[3] as i32 - 102).abs() <= 1, "{faded:?}"); // outside: 0.4
+        assert_eq!(at(2, 2), vec![0, 0, 0, 0]); // outside the picture
     }
 
     /// The composite matches premultiplied "over" with layer opacity, pixel for pixel.
@@ -1058,6 +1432,8 @@ mod tests {
         let clip = [10.0, 10.0, 50.0, 40.0];
         let frame = Frame {
             layers: vec![(1.0, vec![(bottom.clone(), clip, quad)]), (0.5, vec![(top.clone(), clip, quad)])],
+            space: None,
+            float: None,
         };
         let view = FrameView { size: (64.0, 48.0), scale: 1.0, turn: (1.0, 0.0), flip: (1.0, 1.0), linear: false };
         let texture = canvas.render(view, &frame).expect("composite");
