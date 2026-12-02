@@ -1169,6 +1169,22 @@ impl Doc {
         }
     }
 
+    /// This document alone, as RGB8 over white (premultiplied pixels, so a transparent pixel is
+    /// white). The application exports through `LayerStack::flatten_rgb`; this is for unit tests.
+    #[cfg(test)]
+    pub fn flatten_rgb(&self) -> Vec<u8> {
+        let (w, h) = (self.w, self.h);
+        let mut out = Vec::with_capacity(w as usize * h as usize * 3);
+        for y in 0..h {
+            for x in 0..w {
+                let [r, g, b, a] = self.pixel_at(x, y).to_ne_bytes();
+                let white = 255 - a;
+                out.extend([r.saturating_add(white), g.saturating_add(white), b.saturating_add(white)]);
+            }
+        }
+        out
+    }
+
     /// Copies the pixels of row `y`, x in `xa..xa + out.len()`, into `out`: one slice copy per
     /// tile instead of a lookup per pixel. Anything off the canvas or in an empty tile reads as
     /// blank. With `before_stroke`, a tile the current stroke has already painted on reads as it
@@ -3584,6 +3600,8 @@ mod tests {
 mod layer_file_tests {
     use super::*;
 
+    const INK: u32 = 0x0101_0101;
+
     #[test]
     fn merging_down_composites_the_upper_layer_and_removes_it() {
         let (red, blue) = (crate::tool::pixel(255, 0, 0, 255), crate::tool::pixel(0, 0, 255, 255));
@@ -3686,6 +3704,7 @@ mod layer_file_tests {
             },
         ];
         let stack = LayerStack::from_data(StackData { w: w as i32, h: h as i32, layers, active: 1 });
+        let stack = &stack;
 
         let expected: Vec<u8> = (0..h as i32)
             .flat_map(|y| {

@@ -52,6 +52,10 @@
 //!     the stroke, every stamp of a pointer event is one compute pass, and only the changed rows
 //!     come back. This file still decides everything that depends on geometry alone (stamp
 //!     positions, pickup shares, slide) and keeps the CPU engine as reference and fallback.
+//!   * Everything scales with the brush: pickup and Mix exchange are rates per brush-width of
+//!     travel, the slide is relative to the brush, Soften's blur radius is a fraction of the brush,
+//!     and the GPU engine carries a fine (up to 384 cells) grid and takes brushes up to
+//!     `SMUDGE_MAX_GPU` px, so a big blend brush looks like a small one scaled up.
 //!   * Stamps are batched over a bounded region. Large brushes get a larger batch budget, so
 //!     overlapping stamps share one canvas read/convert and one byte write instead of repeatedly
 //!     loading and flushing nearly the same megapixel footprint.
@@ -209,13 +213,15 @@ impl Stroke {
     /// spacing; the stamps of one movement are laid down together (see `Smudge`).
     fn add_blend(&mut self, doc: &mut Doc, x: f64, y: f64, pressure: f64) {
         let st = self.style;
-        let size = brush_px(st.width(pressure)).min(SMUDGE_MAX);
+        let size = brush_px(st.width(pressure)).clamp(1, SMUDGE_MAX_GPU);
         let strength = (st.alpha as f64 * st.opacity_factor(pressure) / 255.0).clamp(0.0, 1.0);
 
         let Some(mut smudge) = self.smudge.take() else {
             self.smudge = Some(Smudge::new(doc, x, y, size, &st));
             return;
         };
+        // The CPU engine has a lower cap than the GPU one (its working region is in host memory).
+        let size = size.min(smudge.max_size());
         smudge.retune(size, &st);
         let (last_x, last_y) = smudge.pos;
         let dist = (x - last_x).hypot(y - last_y);
@@ -997,7 +1003,8 @@ fn write_back_spans(doc: &mut Doc, rect: &IRect, painted: &[u32], spans: &[u32])
 
 // ---- the Blend tool ---------------------------------------------------------------------------
 
-/// The GPU engine reads back the union of a group of stamps; groups stay under this many pixels.
+/// The GPU engine reads back the union of a group of stamps; groups stay under this many pixels
+/// (or a couple of brush areas, for brushes so big that one stamp is already over it).
 const GPU_GROUP_AREA: i64 = 4_000_000;
 
 thread_local! {
@@ -1036,15 +1043,23 @@ fn space_code(space: MixSpace) -> u32 {
     }
 }
 
-/// Biggest blend brush (px). Its working region is a few floats per pixel (16 MB per megapixel).
-const SMUDGE_MAX: i32 = 1024;
+/// Biggest blend brush (px) on the CPU engine. Its working region is a few floats per pixel
+/// (16 MB per megapixel), so this stays bounded.
+const SMUDGE_MAX_CPU: i32 = 1024;
+/// Biggest blend brush (px) on the GPU engine: everything stays resident on the device, so the
+/// blend tool scales with the brush like the other tools do.
+const SMUDGE_MAX_GPU: i32 = 4096;
 
 /// Rows below this many pixels are processed on one thread: waking the pool would cost more.
 const PARALLEL_MIN_AREA: usize = 24 * 1024;
 
 /// The carried paint is kept on a grid of at most about this many cells across, however big the
-/// brush: small brushes keep every pixel, big ones carry a coarser (and cheaper, silkier) picture.
-const GRID_TARGET: i32 = 160;
+/// brush: small brushes keep every pixel, big ones carry a coarser (and cheaper) picture. The GPU
+/// can afford a much finer grid, so big brushes keep their detail when smearing (like Krita's
+/// full-resolution smudge) instead of turning into a blurry, blocky copy.
+const GRID_TARGET_CPU: i32 = 160;
+const GRID_TARGET_GPU: i32 = 384;
+const _: () = assert!((GRID_TARGET_GPU + 2) as u32 <= crate::gpu_smudge::MAX_G);
 
 /// The stamps of one pointer movement are laid down together on one float working region (read
 /// from the canvas once, rounded and written back once). A batch ends before its region would
@@ -1054,9 +1069,17 @@ const BATCH_MAX_AREA: i64 = 2_000_000;
 const BATCH_MAX_STAMPS: usize = 48;
 
 /// Canvas pixels per cell of the carried paint.
-fn cell_for(size: i32) -> i32 {
-    ((size + GRID_TARGET - 1) / GRID_TARGET).max(1)
+fn cell_for(size: i32, target: i32) -> i32 {
+    ((size + target - 1) / target).max(1)
 }
+
+/// Soften blur radius (px) for a brush of `size` px: proportional to the brush, so a big soften
+/// brush blurs as much (relative to its size) as a small one, instead of stopping at a few pixels.
+fn soften_radius_for(size: i32) -> usize {
+    ((size as f64 * SOFTEN_RADIUS_PER_PX).round() as usize).clamp(1, SOFTEN_RADIUS_MAX)
+}
+const SOFTEN_RADIUS_PER_PX: f64 = 0.07;
+const SOFTEN_RADIUS_MAX: usize = 64;
 
 /// Cells across the carried paint (one spare so a brush between cells is still covered).
 fn grid_dim(size: i32, cell: i32) -> usize {
@@ -1244,17 +1267,37 @@ fn quantize(v: [f32; 4]) -> Left {
     Left { px: u32::from_ne_bytes(px), err }
 }
 
-/// `1 - (1 - x)^e` for `x` in 0..=1 (1024 steps): the share of the way to the carried colour that
-/// one stamp of spacing `e` (in brush sizes) goes where the brush covers a pixel with `x`.
-fn deposit_table(e: f32) -> Vec<f32> {
-    (0..1024).map(|i| (1.0 - (1.0 - i as f64 / 1023.0).powf(e as f64)) as f32).collect()
+/// `1 - (1 - x)^e`: the share of the way to the carried colour that one stamp of spacing `e` (in
+/// brush sizes) goes where the brush covers a pixel with `x`. Computed exactly, like the GPU does:
+/// the curve is vertical at x = 1, so any evenly spaced table badly overshoots near full coverage.
+/// `x` is scaled by `DEPOSIT_MAX` first: at exactly 1 the share would jump to a full replacement
+/// while 0.99 gives about a third, which left a hard-edged disc inside soft brushes (and made the
+/// result hinge on float rounding at its rim).
+#[inline]
+fn deposit(x: f32, e: f32) -> f32 {
+    let rem = 1.0 - x.clamp(0.0, 1.0) * DEPOSIT_MAX;
+    1.0 - rem.powf(e)
 }
+
+/// The most of the way to the carried colour the brush goes per brush-width of travel (must
+/// match `DEPOSIT_MAX` in the GPU shader).
+const DEPOSIT_MAX: f32 = 0.985;
 
 /// Canvas colour exchanged into the carried paint over `travel` brush-widths. The exponential
 /// form makes pickup independent of how densely the pointer events or stamps are sampled.
 #[inline]
 fn pickup_share(pickup: f64, travel: f64) -> f32 {
     (1.0 - (1.0 - pickup.clamp(0.0, 1.0)).powf(travel.max(0.0))) as f32
+}
+
+/// How far a Mix brush's single colour moves towards the canvas over `travel` brush-widths.
+/// `pickup` is the exchange rate per brush-width and `length` holds the colour longer (drags it
+/// further). Exponential in the travel, so it does not depend on stamp spacing, on how often the
+/// pointer is sampled, or (through the sampling interval) on the brush size.
+#[inline]
+fn mix_share(pickup: f64, length: f64, travel: f64) -> f32 {
+    let rate = pickup.clamp(0.0, 1.0) * (1.0 - 0.85 * length.clamp(0.0, 1.0));
+    (1.0 - (1.0 - rate).powf(travel.max(0.0))) as f32
 }
 
 /// Partial-coverage cells get a little extra exchange so colour flows through the feather.
@@ -1278,14 +1321,6 @@ fn pickup_interval(size: i32, length: f64, spacing: f64) -> f64 {
     (spacing * stride).min(spacing.max(0.32))
 }
 
-/// Linear interpolation in a `deposit_table` (it samples `x` in 0..=1 evenly): a plain nearest
-/// lookup is too coarse for the tiny shares a faint stroke or a soft brush edge asks for.
-#[inline]
-fn lookup(table: &[f32], x: f32) -> f32 {
-    let t = x.clamp(0.0, 1.0) * (table.len() - 1) as f32;
-    let i = (t as usize).min(table.len() - 2);
-    table[i] + (table[i + 1] - table[i]) * (t - i as f32)
-}
 
 /// Coverage of a round brush at an offset (`dx`, `dy`) from its centre: exact at any subpixel
 /// position (the same maths as the circle case of `coverage`, but cheap enough to evaluate inside
@@ -1305,6 +1340,8 @@ struct Smudge {
     kind: SmudgeKind,
     space: MixSpace,
     size: i32,
+    /// About how many cells across the carried paint may have (depends on the engine).
+    grid_target: i32,
     /// Canvas pixels per cell of the carried paint, and cells across it.
     cell: i32,
     g: usize,
@@ -1325,8 +1362,6 @@ struct Smudge {
     /// The rounding error of every pixel written so far (see `Leftovers`).
     left: Leftovers,
     mask: Option<Mask>,
-    dep: Vec<f32>,
-    dep_key: u32,
     /// Coverage of the brush at the centre of every grid cell (the grid never moves relative to
     /// the brush), and what it was made for.
     cell_mask: Vec<f32>,
@@ -1357,11 +1392,15 @@ struct Smudge {
 impl Smudge {
     /// Pick up the picture under a brush centred on (x, y). Nothing is painted.
     fn new(doc: &Doc, x: f64, y: f64, size: i32, st: &Style) -> Smudge {
-        let cell = cell_for(size);
+        let gpu = if gpu_blend_wanted(size) { SmudgeGpu::try_new(doc) } else { None };
+        let (size, grid_target) =
+            if gpu.is_some() { (size.min(SMUDGE_MAX_GPU), GRID_TARGET_GPU) } else { (size.min(SMUDGE_MAX_CPU), GRID_TARGET_CPU) };
+        let cell = cell_for(size, grid_target);
         let mut s = Smudge {
             kind: st.smudge,
             space: st.mix_space,
             size,
+            grid_target,
             cell,
             g: grid_dim(size, cell),
             carry: Vec::new(),
@@ -1373,8 +1412,6 @@ impl Smudge {
             last: (x, y),
             left: Leftovers::new(doc.width(), doc.height()),
             mask: None,
-            dep: Vec::new(),
-            dep_key: 0,
             cell_mask: Vec::new(),
             cell_key: (0, 0, 0, 0),
             pts: Vec::new(),
@@ -1387,16 +1424,13 @@ impl Smudge {
             blurred: Vec::new(),
             exact: Vec::new(),
             out: Vec::new(),
-            gpu: None,
+            gpu,
             gpu_init: None,
             gpu_half: 0,
             gpu_resample: None,
             jobs: Vec::new(),
         };
         s.reset_carry();
-        if gpu_blend_wanted(size) {
-            s.gpu = SmudgeGpu::try_new(doc);
-        }
         if s.gpu.is_some() {
             s.gpu_init = Some((x, y)); // the GPU picks up with the first stamps it is given
         } else {
@@ -1404,6 +1438,11 @@ impl Smudge {
             s.pick_up(doc, x, y);
         }
         s
+    }
+
+    /// The biggest brush the engine this stroke runs on can take.
+    fn max_size(&self) -> i32 {
+        if self.gpu.is_some() { SMUDGE_MAX_GPU } else { SMUDGE_MAX_CPU }
     }
 
     fn reset_carry(&mut self) {
@@ -1423,7 +1462,7 @@ impl Smudge {
             self.kind = st.smudge;
             self.space = st.mix_space;
             self.size = size;
-            self.cell = cell_for(size);
+            self.cell = cell_for(size, self.grid_target);
             self.g = grid_dim(size, self.cell);
             self.reset_carry();
             self.needs_pickup = true;
@@ -1433,7 +1472,8 @@ impl Smudge {
         if size == self.size {
             return;
         }
-        let (new_cell, new_g) = (cell_for(size), grid_dim(size, cell_for(size)));
+        let new_cell = cell_for(size, self.grid_target);
+        let new_g = grid_dim(size, new_cell);
         if self.kind == SmudgeKind::Smear && !self.needs_pickup && self.gpu.is_some() {
             // The carried paint is on the device: remember what grid it has (the oldest one, if
             // the brush is resized several times before the next stamp) and resample it there.
@@ -1498,14 +1538,7 @@ impl Smudge {
 
     /// Blur radius (px) of a soften stamp: bigger brushes blur wider.
     fn soften_radius(&self) -> usize {
-        ((self.size as f64 / 120.0).round() as usize).clamp(1, 3)
-    }
-
-    fn ensure_dep(&mut self, e: f32) {
-        if self.dep_key != e.to_bits() || self.dep.is_empty() {
-            self.dep = deposit_table(e);
-            self.dep_key = e.to_bits();
-        }
+        soften_radius_for(self.size)
     }
 
     fn ensure_cell_mask(&mut self, st: &Style) {
@@ -1651,7 +1684,6 @@ impl Smudge {
             start = 1;
         }
         self.ensure_cell_mask(st);
-        self.ensure_dep(e as f32);
         // Keep memory bounded, but let a large brush batch several overlapping stamps together.
         // The work buffers are proportional to the union area; a size-scaled budget prevents a
         // 1024px brush from forcing one full read/flush for every stamp.
@@ -1760,7 +1792,8 @@ impl Smudge {
             0.0
         } else {
             self.pickup_travel += travelled / self.size.max(1) as f64;
-            let sample_every = pickup_interval(self.size, st.length, e);
+            // Mix's one colour is cheap to sample, and sampling it in coarse steps leaves bands.
+            let sample_every = if self.kind == SmudgeKind::Mix { 0.0 } else { pickup_interval(self.size, st.length, e) };
             if self.pickup_travel + 1e-12 >= sample_every {
                 let accumulated = self.pickup_travel;
                 self.pickup_travel = 0.0;
@@ -1794,7 +1827,7 @@ impl Smudge {
                 stamp.misc[2] = 0;
                 stamp.misc[3] = 0;
                 if pickup > 0.0 {
-                    let mix = pickup * (1.0 - st.length.clamp(0.0, 1.0).powf(pickup_travel) as f32);
+                    let mix = mix_share(st.pickup, st.length, pickup_travel);
                     stamp.extra = [dir.0 as f32, dir.1 as f32, mix, 0.0];
                     ops |= OP_MIX;
                 }
@@ -1828,6 +1861,11 @@ impl Smudge {
             self.gpu_resample = None;
             self.needs_pickup = true;
             self.pickup_travel = 0.0;
+            // The CPU engine has a smaller size cap and a coarser grid.
+            self.grid_target = GRID_TARGET_CPU;
+            self.size = self.size.min(SMUDGE_MAX_CPU);
+            self.cell = cell_for(self.size, self.grid_target);
+            self.g = grid_dim(self.size, self.cell);
             self.reset_carry();
         }
     }
@@ -1860,13 +1898,15 @@ impl Smudge {
         } else if let Some(job) = self.gpu_resample_job() {
             jobs.push(job);
         }
+        let brush_area = (self.size as i64).saturating_mul(self.size as i64);
+        let group_limit = GPU_GROUP_AREA.max(brush_area.saturating_mul(2));
         let mut group = IRect::EMPTY;
         for &(x, y) in &pts[start..] {
             let Some(job) = self.plan_stamp(st, x, y, strength, e) else { continue };
             let fp = IRect { x0: job.stamp.fp[0], y0: job.stamp.fp[1], x1: job.stamp.fp[2], y1: job.stamp.fp[3] };
             let merged = group.union(fp);
             let area = (merged.x1 - merged.x0) as i64 * (merged.y1 - merged.y0) as i64;
-            if !jobs.is_empty() && group.x0 < group.x1 && area > GPU_GROUP_AREA {
+            if !jobs.is_empty() && group.x0 < group.x1 && area > group_limit {
                 if !self.flush_gpu(gpu, doc, jobs, group) {
                     return false;
                 }
@@ -1992,7 +2032,8 @@ impl Smudge {
             0.0
         } else {
             self.pickup_travel += travelled / self.size.max(1) as f64;
-            let sample_every = pickup_interval(self.size, st.length, e);
+            // Mix's one colour is cheap to sample, and sampling it in coarse steps leaves bands.
+            let sample_every = if self.kind == SmudgeKind::Mix { 0.0 } else { pickup_interval(self.size, st.length, e) };
             if self.pickup_travel + 1e-12 >= sample_every {
                 let accumulated = self.pickup_travel;
                 self.pickup_travel = 0.0;
@@ -2010,7 +2051,7 @@ impl Smudge {
             SmudgeKind::Mix => {
                 if pickup > 0.0 {
                     if let Some(target) = self.mix_target(rg, x, y, dir) {
-                        let mix = pickup * (1.0 - st.length.clamp(0.0, 1.0).powf(pickup_travel) as f32);
+                        let mix = mix_share(st.pickup, st.length, pickup_travel);
                         let c = &mut self.carry[0];
                         for k in 0..4 {
                             c[k] += (target[k] - c[k]) * mix;
@@ -2044,7 +2085,8 @@ impl Smudge {
         let inv_half = 1.0 / half;
         let xoff = (fp.x0 - rg.x0) as usize;
         let rows_start = (fp.y0 - rg.y0) as usize;
-        let (cov, carry, blurred, dep) = (&self.cov, &self.carry, &self.blurred, &self.dep);
+        let (cov, carry, blurred) = (&self.cov, &self.carry, &self.blurred);
+        let ef = e as f32;
         let lay = |ri: usize, row: &mut [[f32; 4]]| {
             let py = fp.y0 + ri as i32;
             let dy = py as f64 + 0.5 - y;
@@ -2063,7 +2105,7 @@ impl Smudge {
                 if c <= 0.0 {
                     continue;
                 }
-                let share = lookup(dep, strength * c);
+                let share = deposit(strength * c, ef);
                 if share <= 0.0 {
                     continue;
                 }
@@ -2666,6 +2708,59 @@ mod tests {
         assert!(grey(98) > 10, "the dark side got lighter: {}", grey(98));
         assert!(grey(102) < 245, "the light side got darker: {}", grey(102));
         assert_eq!(grey(10), 0, "far away is untouched");
+    }
+
+    /// The same stroke on a picture scaled up `k` times, with a brush `k` times bigger, blends the
+    /// same relative distance: the blend tool scales with its size instead of topping out.
+    #[test]
+    fn a_blend_scales_with_the_brush_size() {
+        // A dark/light edge at x = 300k; one horizontal stroke across it. Returns the width (in
+        // units of k) of the band on the row through the stroke that is visibly neither colour.
+        let blended_width = |kind: SmudgeKind, k: i32| -> f64 {
+            let (w, h) = (600 * k, 160 * k);
+            let mut d = Doc::new(w, h);
+            d.fill_rect(IRect { x0: 0, y0: 0, x1: w, y1: h }, crate::tool::pixel(255, 255, 255, 255));
+            d.fill_rect(IRect { x0: 0, y0: 0, x1: 300 * k, y1: h }, crate::tool::pixel(0, 0, 0, 255));
+            let mut style = blend_style(BrushOpts { smudge: kind, ..BrushOpts::default() });
+            style.default_width = 100.0 * k as f64;
+            style.min_width = style.default_width;
+            style.max_width = style.default_width;
+            let mut s = Stroke::new(style);
+            let (y, kf) = (80.0 * k as f64, k as f64);
+            d.begin_stroke();
+            s.add(&mut d, 200.0 * kf, y, 1.0);
+            for i in 1..=100 {
+                s.begin_batch();
+                s.add(&mut d, (200.0 + 2.0 * i as f64) * kf, y, 1.0);
+                s.end_batch(&mut d);
+            }
+            d.end_stroke();
+            let mid = (0..w).filter(|&x| (20..=235).contains(&d.pixel_at(x, y as i32).to_ne_bytes()[0])).count();
+            mid as f64 / kf
+        };
+        for kind in [SmudgeKind::Smear, SmudgeKind::Mix, SmudgeKind::Soften] {
+            let (small, big) = (blended_width(kind, 1), blended_width(kind, 8));
+            assert!(small > 2.0, "{kind:?}: a small brush blends ({small})");
+            let ratio = big / small;
+            assert!((0.6..1.6).contains(&ratio), "{kind:?}: 1x blends {small:.1}, 8x blends {big:.1} (per unit)");
+        }
+    }
+
+    #[test]
+    fn mix_rate_is_independent_of_stamp_spacing() {
+        let one = 1.0 - mix_share(0.72, 0.6, 1.0) as f64;
+        let ten = (1.0 - mix_share(0.72, 0.6, 0.1) as f64).powi(10);
+        assert!((one - ten).abs() < 1e-5, "{one} vs {ten}");
+        assert!(mix_share(0.72, 0.6, 1.0) > 0.2, "a Mix brush picks up a useful amount per width");
+        assert!(mix_share(0.72, 1.0, 1.0) < mix_share(0.72, 0.0, 1.0), "length holds the colour longer");
+    }
+
+    #[test]
+    fn soften_radius_grows_with_the_brush() {
+        assert_eq!(soften_radius_for(10), 1);
+        assert!(soften_radius_for(400) >= 8);
+        assert!(soften_radius_for(1200) > soften_radius_for(400));
+        assert_eq!(soften_radius_for(100_000), SOFTEN_RADIUS_MAX);
     }
 
     #[test]

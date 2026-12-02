@@ -637,7 +637,10 @@ mod tests {
         let erased = eraser.over(ink);
         assert_eq!(erased.to_ne_bytes()[3], 127);
         assert_eq!(eraser.over(erased), erased);
-        assert_eq!(eraser.over(once), once, "already fainter than the cap: untouched");
+        // The cap is 255 - 128 = 127: a pixel at opacity 100 is already fainter, so it is untouched.
+        let faint = Ink { pixel: ink, alpha: 100, set: true }.over(0);
+        assert_eq!(faint.to_ne_bytes()[3], 100);
+        assert_eq!(eraser.over(faint), faint, "already fainter than the cap: untouched");
         let [r, g, b, a] = erased.to_ne_bytes();
         assert!(r <= a && g <= a && b <= a, "still a valid premultiplied pixel");
     }

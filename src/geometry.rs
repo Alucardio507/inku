@@ -336,7 +336,7 @@ mod tests {
     fn a_corner_scales_uniformly_around_the_opposite_corner() {
         // bottom-right handle pulled 100 right, 100 down: the diagonal projection gives k = 2.2
         let g = BOX.scaled(h(1, 1), 100.0, 100.0, false);
-        let k = (200.0 * 100.0 + 150.0 * 50.0) / (100.0 * 100.0 + 50.0 * 50.0); // (u.d0)/(d0.d0)
+        let k: f64 = (200.0 * 100.0 + 150.0 * 50.0) / (100.0 * 100.0 + 50.0 * 50.0); // (u.d0)/(d0.d0)
         assert_eq!(g.l, 100);
         assert_eq!(g.t, 100);
         assert_eq!(g.r, 100 + (100.0 * k).round() as i32);

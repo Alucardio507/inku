@@ -39,8 +39,9 @@ const SEL_SLOT_BYTES: u64 = (SEL_SLOT_WORDS * 4) as u64;
 const NO_SLOT: u32 = u32::MAX;
 const INITIAL_SLOTS: u32 = 8;
 
-/// Largest carried grid (cells across). `stroke::cell_for` keeps grids at 161 cells or fewer.
-pub(crate) const MAX_G: u32 = 164;
+/// Largest carried grid (cells across). `stroke::cell_for` keeps GPU grids at
+/// `GRID_TARGET_GPU + 1` cells or fewer (checked at compile time there).
+pub(crate) const MAX_G: u32 = 388;
 /// Cells in one half of the carry buffer (the grid is double-buffered: slide reads one, writes the other).
 pub(crate) const CARRY_HALF: u32 = MAX_G * MAX_G;
 /// Scratch layout in `vec4`s: a small head for reduction partials, then two equal regions.
@@ -398,7 +399,7 @@ fn smear_update(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let init = (s.misc.y & 2u) != 0u;
     let cell = f32(s.grid.x);
-    let taps = clamp(s.grid.x, 1u, 2u);
+    let taps = clamp(s.grid.x, 1u, 3u);
     var c = carry[s.misc.z + id.y * g + id.x];
     if !init && (abs(s.amounts.z) > 1.0e-9 || abs(s.amounts.w) > 1.0e-9) {
         c = sample_carry(s.misc.z, g, f32(id.x) + s.amounts.z, f32(id.y) + s.amounts.w);
@@ -428,7 +429,7 @@ fn mix_partial(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_
     let n = g * g;
     let cell = f32(s.grid.x);
     let hs = s.shape.x * 0.5;
-    let taps = clamp(s.grid.x, 1u, 2u);
+    let taps = clamp(s.grid.x, 1u, 3u);
     var sum = vec4<f32>(keep);
     var tot = 0.0;
     var idx = wid.x * 256u + lid.x;
@@ -586,13 +587,11 @@ fn brush_coverage(gx: u32, gy: u32, s: Stamp) -> f32 {
 }
 
 // The share of the way to the carried colour that one stamp of spacing e goes where the brush
-// covers a pixel with x: 1 - (1 - x)^e.
+// covers a pixel with x: 1 - (1 - x * DEPOSIT_MAX)^e.
+// x is scaled by DEPOSIT_MAX so the share has no jump at full coverage (see stroke::deposit).
+const DEPOSIT_MAX: f32 = 0.985;
 fn deposit(x_in: f32, e: f32) -> f32 {
-    let x = clamp(x_in, 0.0, 1.0);
-    let rem = 1.0 - x;
-    if rem <= 0.0 {
-        return 1.0;
-    }
+    let rem = 1.0 - clamp(x_in, 0.0, 1.0) * DEPOSIT_MAX;
     return 1.0 - pow(rem, e);
 }
 
