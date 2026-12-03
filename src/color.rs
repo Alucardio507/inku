@@ -694,11 +694,15 @@ impl Picker {
         if ow < 1.0 || oh < 1.0 {
             return;
         }
-        let size = (oh - BELOW - 2.0 * EDGE as f64)
+        let room = oh - BELOW - 2.0 * EDGE as f64;
+        // WHEEL_MIN only while it fits: in a very small window the wheel shrinks further rather
+        // than pushing the panel past the window's edge.
+        let size = room
             .min(oh * WHEEL_FRAC)
             .min(ow * 0.6)
             .min(WHEEL_MAX)
-            .max(WHEEL_MIN)
+            .max(WHEEL_MIN.min(room))
+            .max(120.0)
             .round();
         self.set_size(size);
     }
@@ -1462,6 +1466,18 @@ impl ColorPopover {
         }
         overlay.add_controller(legacy);
 
+        // The window changed size while the panel is open (e.g. leaving fullscreen): the wheel
+        // was sized for the old window, so size it again (placement already follows by itself).
+        {
+            let weak = Rc::downgrade(&me);
+            canvas.connect_resized(move || {
+                let Some(me) = weak.upgrade() else { return };
+                if me.is_open() {
+                    me.picker.set_available(me.overlay.width() as f64, me.overlay.height() as f64);
+                    me.overlay.queue_resize();
+                }
+            });
+        }
         me
     }
 

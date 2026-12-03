@@ -743,6 +743,20 @@ impl Dock {
             syncing: Cell::new(false),
             timer: RefCell::new(None),
         });
+        // The window changed size (resize, maximise, fullscreen): an open popover hangs on a dock
+        // button that has moved with the dock, and a plain button does not re-place the popovers
+        // parented to it. Present them again so they follow.
+        {
+            let weak = Rc::downgrade(&inner);
+            canvas.connect_resized(move || {
+                let Some(me) = weak.upgrade() else { return };
+                for popover in [&me.layers_popover, &me.settings_popover, me.brush_menu.popover()] {
+                    if popover.is_visible() {
+                        popover.present();
+                    }
+                }
+            });
+        }
         inner.connect_controls();
         inner.connect_layer_drag();
         inner.connect_pointer();

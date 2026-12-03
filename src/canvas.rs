@@ -3782,6 +3782,10 @@ mod imp {
         pub(crate) on_view: RefCell<Vec<Rc<dyn Fn()>>>,
         /// Called while pixels are changing, so visible layer/navigator previews can refresh.
         pub(crate) on_preview: RefCell<Vec<Rc<dyn Fn()>>>,
+        /// Called (from an idle, after the frame) when the canvas, i.e. the window, changed size.
+        pub(crate) on_resize: RefCell<Vec<Rc<dyn Fn()>>>,
+        /// A resize notification is already scheduled.
+        pub(crate) resize_pending: std::cell::Cell<bool>,
         /// Called with the pointer position (widget coordinates) on a right click.
         pub(crate) on_color: RefCell<Option<Rc<dyn Fn(f64, f64)>>>,
         /// Called with the new centre (fractions of the canvas) when the effect handle is dragged.
@@ -3794,7 +3798,7 @@ mod imp {
 
     impl Default for InkCanvas {
         fn default() -> Self {
-            Self { state: RefCell::new(State::new()), on_change: RefCell::new(None), on_tool: RefCell::new(Vec::new()), on_view: RefCell::new(Vec::new()), on_preview: RefCell::new(Vec::new()), on_color: RefCell::new(None), on_effect_centre: RefCell::new(None), title_pending: std::cell::Cell::new(false), scripted: std::cell::Cell::new(false) }
+            Self { state: RefCell::new(State::new()), on_change: RefCell::new(None), on_tool: RefCell::new(Vec::new()), on_view: RefCell::new(Vec::new()), on_preview: RefCell::new(Vec::new()), on_resize: RefCell::new(Vec::new()), resize_pending: std::cell::Cell::new(false), on_color: RefCell::new(None), on_effect_centre: RefCell::new(None), title_pending: std::cell::Cell::new(false), scripted: std::cell::Cell::new(false) }
         }
     }
 
@@ -3988,6 +3992,19 @@ mod imp {
             }
             if size_changed {
                 obj.notify_view_changed();
+                // Panels sized or placed for the old window follow it. Not from here: a widget
+                // resized during a snapshot only takes effect a frame later, with a GTK warning.
+                if !self.resize_pending.replace(true) {
+                    let weak = obj.downgrade();
+                    glib::idle_add_local_once(move || {
+                        let Some(obj) = weak.upgrade() else { return };
+                        obj.imp().resize_pending.set(false);
+                        let listeners = obj.imp().on_resize.borrow().clone();
+                        for f in listeners {
+                            f();
+                        }
+                    });
+                }
             }
         }
     }
@@ -4387,6 +4404,12 @@ impl InkCanvas {
     }
 
     /// Subscribe to camera movement without forcing the dock to rebuild its tool controls.
+    /// `f` runs after a frame in which the canvas (the whole window) changed size: a resize,
+    /// (un)maximising, (un)fullscreening.
+    pub fn connect_resized<F: Fn() + 'static>(&self, f: F) {
+        self.imp().on_resize.borrow_mut().push(Rc::new(f));
+    }
+
     pub fn connect_view_changed<F: Fn() + 'static>(&self, f: F) {
         self.imp().on_view.borrow_mut().push(Rc::new(f));
     }
