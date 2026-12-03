@@ -340,6 +340,8 @@ pub(crate) struct State {
     /// with the same key re-uses the texture without walking the tiles at all.
     gpu_frame: Option<(Vec<u64>, gdk::Texture)>,
     hint: Hint,
+    /// Hold M: the canvas is shown as values only (brightness), see `draw_scene_valued`.
+    value_view: ValueView,
     /// The glint of the floating picture's outline, rebuilt only when the transform moves.
     xform_glint: RefCell<Option<((Xf, usize, usize), SelCache)>>,
     /// The transform tool (Ctrl+T) is running: the picked-up pixels float over the canvas.
@@ -714,6 +716,41 @@ struct RollBuf {
     above: Option<RollPart>,
 }
 
+/// The held-M value view: how much of it shows (eased in and out) and whether M is down.
+/// Purely a way of looking: nothing in the document changes.
+#[derive(Clone, Copy, Default)]
+struct ValueView {
+    held: bool,
+    /// 0 (colour) .. 1 (values only).
+    level: f32,
+    /// When it was last stepped (`glib::monotonic_time`); 0 while at rest.
+    last: i64,
+}
+
+impl ValueView {
+    /// Seconds for the fade in (and out).
+    const FADE: f32 = 0.16;
+
+    /// Moves `level` towards where M wants it; true while it is still on its way.
+    fn step(&mut self, now: i64) -> bool {
+        let target = if self.held { 1.0 } else { 0.0 };
+        if self.level == target {
+            self.last = 0;
+            return false;
+        }
+        let dt = if self.last == 0 { 1.0 / 240.0 } else { ((now - self.last) as f32 / 1_000_000.0).min(0.1) };
+        self.last = now;
+        let step = dt / Self::FADE;
+        self.level = if self.held { (self.level + step).min(1.0) } else { (self.level - step).max(0.0) };
+        true
+    }
+
+    /// Fading in or out: the frame clock should keep redrawing.
+    fn moving(&self) -> bool {
+        self.level != if self.held { 1.0 } else { 0.0 }
+    }
+}
+
 /// The off-screen direction hint's state (see `draw_offscreen_hint`).
 #[derive(Clone, Copy, Default)]
 struct Hint {
@@ -721,12 +758,28 @@ struct Hint {
     level: f32,
     /// When it was last drawn (`glib::monotonic_time`); 0 while it is not showing.
     last: i64,
-    /// Unit vector on screen from the window's middle to the canvas's, as last seen.
-    dir: (f32, f32),
     /// 0 = just out of view .. 1 = very far.
     far: f32,
+    /// How far the canvas is from the window now (screen px; 0 while any of it is in).
+    gap: f32,
     /// Showing or fading: the frame clock should keep redrawing.
     live: bool,
+    /// This frame's light went out with the GPU overlay (else the GSK fallback draws it).
+    on_gpu: bool,
+}
+
+impl Hint {
+    /// Peak strength of the light now (its slow breath included).
+    fn strength(&self, now: i64) -> f32 {
+        // A very slow breath, like the glint's: it never quite holds still, never draws the eye.
+        let breath = 0.92 + 0.08 * ((now as f64 / 1_000_000.0) * std::f64::consts::TAU / 3.5).sin() as f32;
+        0.26 * self.level * (0.65 + 0.35 * self.far) * breath
+    }
+
+    /// How far into the window the light reaches (screen px): a little further when far away.
+    fn spread(&self) -> f32 {
+        220.0 + 80.0 * self.far
+    }
 }
 
 #[derive(Default)]
@@ -903,6 +956,7 @@ impl State {
             lasso_on_gpu: false,
             pulses_on_gpu: false,
             hint: Hint::default(),
+            value_view: ValueView::default(),
             xform_glint: RefCell::new(None),
             rot_cache: None,
             gpu_frame: None,
@@ -2151,13 +2205,11 @@ impl State {
         }
     }
 
-    /// Backdrop, paper and tiles for the screen region (x0, y0, x1, y1).
-    /// With the canvas out of the window, a soft glow rises from the window's edge where the
-    /// canvas lies (the point where the line from the window's middle to the canvas's middle
-    /// leaves the window, so it follows any angle, corners included)
-    /// pointing the way. It fades in as the canvas leaves, grows a little with the distance, and
-    /// fades out again (still pointing where it was) when the canvas comes back into view.
-    fn draw_offscreen_hint(&mut self, snap: &gtk::Snapshot, (w, h): (i32, i32)) {
+    /// With the canvas out of the window, light spills into it from under the canvas, from where
+    /// the canvas really is: it fades in as the canvas leaves, reaches a little further with the
+    /// distance, and as the canvas comes back it settles round the canvas's edge and goes. This
+    /// steps it (once per frame, before the scene, whose GPU overlay draws it).
+    fn step_hint(&mut self, (w, h): (i32, i32)) {
         let (wf, hf) = (w as f64, h as f64);
         let (cw, ch) = (self.doc.width() as f64, self.doc.height() as f64);
         let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
@@ -2165,8 +2217,8 @@ impl State {
             let (x, y) = self.view.to_screen(cx, cy);
             (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
         }
-        // How far the canvas is from the window (0 while any of it is in).
         let gap = (x0 - wf).max(-x1).max(0.0).hypot((y0 - hf).max(-y1).max(0.0));
+        self.hint.gap = gap as f32;
         let now = glib::monotonic_time();
         let dt = if self.hint.last == 0 { 0.0 } else { ((now - self.hint.last) as f32 / 1_000_000.0).min(0.1) };
         self.hint.last = now;
@@ -2176,38 +2228,50 @@ impl State {
             t * t * (3.0 - 2.0 * t)
         };
         if target > 0.0 {
-            let (mx, my) = self.view.to_screen(cw * 0.5, ch * 0.5);
-            let (dx, dy) = (mx - wf * 0.5, my - hf * 0.5);
-            let len = dx.hypot(dy);
-            if len > 1.0 {
-                self.hint.dir = ((dx / len) as f32, (dy / len) as f32);
-            }
             self.hint.far = (1.0 - (-gap / 2000.0).exp()) as f32;
         }
-        // Ease towards it: gently up, a little quicker down.
-        let tau = if target > self.hint.level { 0.30 } else { 0.20 };
+        // Ease towards it: gently up, quickly down (back in view, it should get out of the way).
+        let tau = if target > self.hint.level { 0.30 } else { 0.09 };
         self.hint.level += (target - self.hint.level) * (1.0 - (-dt / tau).exp());
         self.hint.live = target > 0.0 || self.hint.level > 0.004;
         if !self.hint.live {
             self.hint.level = 0.0;
             self.hint.last = 0;
+        }
+    }
+
+    /// The way-back light for the GPU overlay: (strength, gap, spread, corner radius), all off
+    /// while it is not showing.
+    fn hint_glow(&self) -> (f32, f32, f32, f32) {
+        if !self.hint.live {
+            return (0.0, 0.0, 0.0, 0.0);
+        }
+        let now = glib::monotonic_time();
+        (self.hint.strength(now), self.hint.gap, self.hint.spread(), self.canvas_corner_radius() as f32)
+    }
+
+    /// Without the GPU overlay: a soft glow from the window's edge, where the line from the
+    /// window's middle to the canvas's leaves it (worked out afresh every frame).
+    fn draw_offscreen_hint(&mut self, snap: &gtk::Snapshot, (w, h): (i32, i32)) {
+        if !self.hint.live || self.hint.on_gpu {
             return;
         }
-        let (dx, dy) = self.hint.dir;
-        if dx == 0.0 && dy == 0.0 {
-            return;
-        }
-        let (level, far) = (self.hint.level, self.hint.far);
-        // Where the line from the window's middle towards the canvas leaves the window.
+        let (cw, ch) = (self.doc.width() as f64, self.doc.height() as f64);
+        let (mx, my) = self.view.to_screen(cw * 0.5, ch * 0.5);
         let (cx, cy) = (w as f32 * 0.5, h as f32 * 0.5);
+        let (dx, dy) = (mx as f32 - cx, my as f32 - cy);
+        let len = dx.hypot(dy);
+        if len < 1.0 {
+            return;
+        }
+        let (dx, dy) = (dx / len, dy / len);
         let tx = if dx.abs() > 1e-4 { cx / dx.abs() } else { f32::MAX };
         let ty = if dy.abs() > 1e-4 { cy / dy.abs() } else { f32::MAX };
-        let t = tx.min(ty);
+        // (Back in view, the canvas's middle is nearer than the edge: the glow sits there.)
+        let t = tx.min(ty).min(len);
         let (px, py) = (cx + dx * t, cy + dy * t);
-        // A very slow breath, like the glint's: it never quite holds still, never draws the eye.
-        let breath = 0.92 + 0.08 * ((now as f64 / 1_000_000.0) * std::f64::consts::TAU / 3.5).sin() as f32;
-        let radius = 250.0 - 100.0 * far;
-        let peak = 0.24 * level * (0.65 + 0.35 * far) * breath;
+        let radius = self.hint.spread();
+        let peak = self.hint.strength(glib::monotonic_time()) * 0.9;
         let (r, g, b) = (0.80, 0.87, 1.0);
         let stops = [
             gsk::ColorStop::new(0.0, gdk::RGBA::new(r, g, b, peak)),
@@ -2646,6 +2710,72 @@ impl State {
         }
     }
 
+    /// `draw_scene`, seen through the held-M value view: a colour matrix that keeps only the
+    /// brightness, faded in and out by `ValueView::level`. Only what is shown changes.
+    /// The canvas corners' radius on screen: 9 px at 100%, a little bigger zoomed out, smaller
+    /// zoomed in; never more than a sixth of the canvas's shorter side on screen.
+    fn canvas_corner_radius(&self) -> f64 {
+        let zoom = self.view.zoom.max(1e-6);
+        let (cw, ch) = (self.doc.width() as f64, self.doc.height() as f64);
+        (9.0 / zoom.sqrt()).min(12.0).min(cw.min(ch) * zoom / 6.0)
+    }
+
+    fn draw_scene_valued(&mut self, snap: &gtk::Snapshot, region: (f32, f32, f32, f32)) {
+        self.value_view.step(glib::monotonic_time());
+        let t = self.value_view.level;
+        if t <= 0.0 {
+            self.draw_scene(snap, region);
+            return;
+        }
+        // Luma weights (as a "luminosity" check in other paint programs), on the shown colours.
+        // GSK's layout: row i says where input channel i goes (as its CSS `grayscale()` does).
+        const W: [f32; 3] = [0.299, 0.587, 0.114];
+        let mut m = [0.0f32; 16];
+        for i in 0..3 {
+            for j in 0..3 {
+                let identity = if i == j { 1.0 } else { 0.0 };
+                m[i * 4 + j] = identity + (W[i] - identity) * t;
+            }
+        }
+        m[15] = 1.0;
+        snap.push_color_matrix(&graphene::Matrix::from_float(m), &graphene::Vec4::zero());
+        self.draw_scene(snap, region);
+        snap.pop();
+    }
+
+    /// Rounded canvas corners: the backdrop covers a quarter circle's outside at each corner.
+    /// The radius is a fixed-ish size on screen, so the corners always read as rounded, yet the
+    /// canvas pixels it hides shrink as you zoom in (about 9 px at 100%, under one at 300%+).
+    fn draw_canvas_corners(&self, snap: &gtk::Snapshot) {
+        let v = self.view;
+        let zoom = v.zoom.max(1e-6);
+        let (cw, ch) = (self.doc.width() as f64, self.doc.height() as f64);
+        let screen = self.canvas_corner_radius();
+        if screen < 0.5 {
+            return;
+        }
+        let r = (screen / zoom) as f32; // in canvas pixels
+        let e = (1.5 / zoom) as f32; // a little past the canvas edge, over its antialiasing
+        // The ring between the corner's circle and one big enough to reach past the corner,
+        // clipped to the corner's square: exactly the square minus the quarter disc.
+        let big = (r + e) * 1.5;
+        let backdrop = gdk::RGBA::new(BACKDROP.0, BACKDROP.1, BACKDROP.2, 1.0);
+        let (w, h) = (cw as f32, ch as f32);
+        enter_canvas_space(snap, &v);
+        for (cx, cy, sx, sy) in [(0.0, 0.0, 1.0, 1.0), (w, 0.0, -1.0, 1.0), (0.0, h, 1.0, -1.0), (w, h, -1.0, -1.0)] {
+            // The circle's centre, r in from both edges, and the corner square (plus the slack).
+            let (ox, oy) = (cx + sx * r, cy + sy * r);
+            let (ax, bx) = (cx - sx * e, ox);
+            let (ay, by) = (cy - sy * e, oy);
+            snap.push_clip(&graphene::Rect::new(ax.min(bx), ay.min(by), (ax - bx).abs(), (ay - by).abs()));
+            let outline = gsk::RoundedRect::from_rect(graphene::Rect::new(ox - big, oy - big, 2.0 * big, 2.0 * big), big);
+            let width = big - r;
+            snap.append_border(&outline, &[width; 4], &[backdrop; 4]);
+            snap.pop();
+        }
+        snap.restore();
+    }
+
     fn draw_scene(&mut self, snap: &gtk::Snapshot, region: (f32, f32, f32, f32)) {
         let (rx0, ry0, rx1, ry1) = region;
         let v = self.view;
@@ -2902,6 +3032,7 @@ impl State {
             self.draw_rolled(snap, region);
         }
         // (The floating transform was drawn above, between the layers it belongs between.)
+        self.draw_canvas_corners(snap);
         self.draw_selection(snap);
         self.draw_transform_glint(snap);
     }
@@ -2910,16 +3041,19 @@ impl State {
     fn draw_selection(&mut self, snap: &gtk::Snapshot) {
         self.lasso_on_gpu = false;
         self.pulses_on_gpu = false;
+        self.hint.on_gpu = false;
         // (While it floats, the transform draws the selection's outline itself.)
         let shown = self.doc.selection().is_active() && self.transform.is_none();
         let lasso = self.mode == Mode::Lasso && self.lasso.len() >= 2;
-        // The undo / redo ripples are drawn in the same GPU pass (see `draw_pulses` otherwise).
-        if !shown && !lasso && self.pulses.is_empty() {
+        // The undo / redo ripples and the way-back light are drawn in the same GPU pass (see
+        // `draw_pulses` and `draw_offscreen_hint` otherwise).
+        if !shown && !lasso && self.pulses.is_empty() && !self.hint.live {
             return;
         }
         if self.draw_selection_gpu(snap, shown, lasso) {
             self.lasso_on_gpu = lasso;
             self.pulses_on_gpu = true;
+            self.hint.on_gpu = true;
             return;
         }
         if !shown {
@@ -2963,6 +3097,7 @@ impl State {
         } else {
             Coverage::Mask(key)
         };
+        let glow = self.hint_glow();
         let Some(overlay) = self.tile_cache.gpu_selection_overlay() else { return false };
         if matches!(coverage, Coverage::Mask(_)) && overlay.mask_version() != Some(key) {
             // Coverage, one byte per pixel (halved until the device takes it), filled from the
@@ -3022,6 +3157,7 @@ impl State {
             bands: [band(&GLINT_LAYERS[0]), band(&GLINT_LAYERS[1])],
             origin: (origin.0 as f32, origin.1 as f32),
             accent: ACCENT,
+            glow,
             lasso: if lasso {
                 self.lasso.iter().map(|&(x, y)| {
                     let (sx, sy) = v.to_screen(x, y);
@@ -3635,7 +3771,7 @@ mod imp {
                     st.expire_pulses(now);
                     // (the eyedropper's overlay fades in over its first moments)
                     let fading = st.picking && (st.picking_since == 0 || (now - st.picking_since) as f32 / 1_000_000.0 < PICKER_FADE_IN + 0.05);
-                    let animate = st.doc.selection().is_active() || st.transform.is_some() || st.notice.is_some() || !st.pulses.is_empty() || fading || st.hint.live || st.mode == Mode::Resize;
+                    let animate = st.doc.selection().is_active() || st.transform.is_some() || st.notice.is_some() || !st.pulses.is_empty() || fading || st.hint.live || st.value_view.moving() || st.mode == Mode::Resize;
                     (animate || gliding, pumped, resized)
                 };
                 if resized {
@@ -3705,7 +3841,8 @@ mod imp {
             if !st.picking {
                 st.picking_since = 0;
             }
-            st.draw_scene(snapshot, (0.0, 0.0, w as f32, h as f32));
+            st.step_hint((w, h));
+            st.draw_scene_valued(snapshot, (0.0, 0.0, w as f32, h as f32));
             st.draw_pulses(snapshot);
             st.draw_offscreen_hint(snapshot, (w, h));
             st.draw_effect_centre(snapshot);
@@ -4450,6 +4587,18 @@ impl InkCanvas {
             (changed, restacked)
         };
         self.after_history_step(changed, restacked);
+    }
+
+    /// M held (or let go): show the canvas as values only, fading in (or out). A way of looking only.
+    pub fn set_value_view(&self, held: bool) {
+        {
+            let mut st = self.imp().state.borrow_mut();
+            if st.value_view.held == held {
+                return;
+            }
+            st.value_view.held = held;
+        }
+        self.queue_draw();
     }
 
     pub fn set_space(&self, held: bool) {

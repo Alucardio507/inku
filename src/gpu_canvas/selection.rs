@@ -47,6 +47,7 @@ struct Sel {
     mode: f32,          // 0 nothing selected, 1 the mask, 2 everything
     segs: f32,          // lasso segments
     accent: vec3<f32>,
+    glow: vec4<f32>,    // the way back: strength (0 = off), gap and reach (screen px), corner radius
 };
 
 struct Seg {
@@ -61,6 +62,40 @@ struct Seg {
 @group(0) @binding(1) var mask: texture_2d<f32>;
 @group(0) @binding(2) var samp: sampler;
 @group(0) @binding(3) var<storage, read> segs: array<Seg>;
+
+/// Signed distance (canvas px) from `c` to the canvas rectangle with corners rounded by `r`.
+fn canvas_sdf(c: vec2<f32>, r: f32) -> f32 {
+    let half = u.canvas * 0.5;
+    let q = abs(c - half) - half + vec2<f32>(r);
+    return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+
+/// The way back to a canvas out of sight: light spilling out from under the canvas itself, so it
+/// always rises where the canvas really is, and settles round it (then goes) as it comes back.
+/// Its brightest at the window's edge nearest the canvas, falling off into the window.
+fn way_back(pos: vec2<f32>, c: vec2<f32>, reach: f32) -> vec4<f32> {
+    if u.glow.x <= 0.0 {
+        return vec4<f32>(0.0);
+    }
+    let ds = canvas_sdf(c, u.glow.w * reach) / reach; // screen px, positive outside
+    if ds <= 0.0 {
+        return vec4<f32>(0.0);
+    }
+    let x = max(ds - u.glow.y, 0.0) / u.glow.z;
+    if x >= 1.0 {
+        return vec4<f32>(0.0);
+    }
+    let k = 1.0 - x;
+    // A soft body and a brighter rim right at the source.
+    let body = k * k * k;
+    let rim = exp(-x * 9.0) * 0.45;
+    // (8-bit dark gradients band: a little noise below one step hides that.)
+    let n = fract(sin(dot(pos, vec2<f32>(12.9898, 78.233))) * 43758.5453) - 0.5;
+    let a = clamp(u.glow.x * (body + rim) * smoothstep(0.0, 1.5, ds) + n / 255.0, 0.0, 1.0);
+    // Cool white at the source, the accent further out.
+    let rgb = mix(vec3<f32>(0.86, 0.91, 1.0), u.accent, 0.55 * x);
+    return vec4<f32>(rgb * a, a);
+}
 
 fn over(top: vec4<f32>, under: vec4<f32>) -> vec4<f32> {
     return top + under * (1.0 - top.a);
@@ -87,6 +122,9 @@ fn fs_sel(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let c = u.m.xy * p.x + u.m.zw * p.y + u.t;
     // Canvas px per screen px: how far one screen pixel reaches on the canvas.
     let reach = length(u.m.xy);
+    if u.mode < 0.5 {
+        return way_back(pos.xy, c, reach); // nothing selected: only the way back (if any)
+    }
 
     // Signed distance to the selection's edge, in screen px (positive inside): the bilinear
     // coverage over its gradient, the gradient from central differences one screen pixel
@@ -152,6 +190,7 @@ fn fs_sel(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         let line = mix(vec3<f32>(1.0), vec3<f32>(0.06, 0.07, 0.09), dash);
         col = over(vec4<f32>(line * core, core), col);
     }
+    col = over(col, way_back(pos.xy, c, reach));
     return col;
 }
 
@@ -315,6 +354,7 @@ struct SelUniform {
     segs: f32,
     pad: [f32; 3],
     accent: [f32; 4],
+    glow: [f32; 4],
 }
 
 #[repr(C)]
@@ -397,6 +437,9 @@ pub(crate) struct Overlay {
     pub(crate) bands: [Band; 2],
     pub(crate) origin: (f32, f32),
     pub(crate) accent: (f32, f32, f32),
+    /// The light from under an out-of-sight canvas: strength (0 = none), the canvas's gap to the
+    /// window and how far the light reaches into it (screen px), the canvas corners' radius.
+    pub(crate) glow: (f32, f32, f32, f32),
     /// The lasso being dragged, in screen coordinates (empty: none).
     pub(crate) lasso: Vec<(f32, f32)>,
     /// Undo / redo ripples still running, oldest first.
@@ -680,6 +723,7 @@ impl SelectionOverlay {
             segs: segs.len() as f32,
             pad: [0.0; 3],
             accent: [o.accent.0, o.accent.1, o.accent.2, 0.0],
+            glow: [o.glow.0, o.glow.1, o.glow.2.max(1.0), o.glow.3],
         };
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -715,7 +759,7 @@ impl SelectionOverlay {
             });
             pass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 1.0);
             pass.set_bind_group(0, &bind, &[]);
-            if mode > 0.0 {
+            if mode > 0.0 || o.glow.0 > 0.0 {
                 pass.set_pipeline(&self.full);
                 pass.draw(0..3, 0..1);
             }
@@ -886,7 +930,7 @@ mod tests {
 
     #[test]
     fn uniform_layout_matches_the_shader() {
-        assert_eq!(std::mem::size_of::<super::SelUniform>(), 176);
+        assert_eq!(std::mem::size_of::<super::SelUniform>(), 192);
         assert_eq!(std::mem::size_of::<super::GpuSeg>(), 32);
         assert_eq!(std::mem::size_of::<super::PulseUniform>(), 64);
     }

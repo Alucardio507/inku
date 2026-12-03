@@ -26,12 +26,8 @@ impl Store {
     fn load() -> Self {
         let path = config_path();
         let contents = path.as_ref().and_then(|p| fs::read_to_string(p).ok());
-        let mut values: BTreeMap<String, String> = contents.as_deref().map(parse_file).unwrap_or_default();
-        // Effect settings used to be kept here; they only last a session now: drop the old ones.
-        let before = values.len();
-        values.retain(|k, _| !k.starts_with("effect."));
-        let dirty = values.len() != before;
-        Store { path, values, last_written: contents, dirty }
+        let values: BTreeMap<String, String> = contents.as_deref().map(parse_file).unwrap_or_default();
+        Store { path, values, last_written: contents, dirty: false }
     }
 
     fn get(&self, key: &str) -> Option<&str> {

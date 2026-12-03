@@ -10,6 +10,7 @@
 //!                   0, 90, 180 and 270 degrees, where the picture is as crisp as unrolled)
 //! Reset view ...... Home  (upright and fitted)
 //! Mirror view ..... H (horizontal)   Shift+H (vertical)
+//! Value view ...... hold M  (the canvas fades to brightness only while held; view only, never saved)
 //! Undo / redo ..... Ctrl+Z / Ctrl+Shift+Z or Ctrl+Y  (strokes, fills and selection changes)
 //!                   (a ripple leaves the changed pixels: gold-pink for undo, cyan-violet for redo; a message at either end)
 //! Save ............ Ctrl+S  (lossless JPEG XL with all layers, system file dialog)
@@ -1048,9 +1049,95 @@ fn build_ui(gtk_app: &gtk::Application) {
     let e_held = Rc::new(Cell::new(false)); // ...and for the pen/eraser switch
     let g_held = Rc::new(Cell::new(false)); // ...and for the selection tool
     let f11_held = Rc::new(Cell::new(false)); // ...and for fullscreen (one press = one toggle)
-    {
+    // Keys that change no pixels: the view (pan, value, Home, mirror, fullscreen), the brush
+    // size and the tool choice. They stay live while an effect is being set up, too.
+    let harmless: Rc<dyn Fn(gdk::Key, bool, bool) -> bool> = {
+        let (app, h_held, e_held, g_held, f11_held) =
+            (app.clone(), h_held.clone(), e_held.clone(), g_held.clone(), f11_held.clone());
+        Rc::new(move |k, shift, ctrl| {
+            match k {
+                // [ and ]: brush smaller / bigger, with any modifier, because on some layouts
+                // they are typed with AltGr, which can read as Ctrl.
+                gdk::Key::bracketleft => app.canvas.nudge_brush(false),
+                gdk::Key::bracketright => app.canvas.nudge_brush(true),
+                gdk::Key::F11 => {
+                    if !f11_held.replace(true) {
+                        toggle_fullscreen(&app.window);
+                    }
+                }
+                _ if ctrl => return false,
+                gdk::Key::space => app.canvas.set_space(true),
+                gdk::Key::m => app.canvas.set_value_view(true), // key repeat is harmless
+                gdk::Key::Home => app.canvas.reset_view(),
+                gdk::Key::h => {
+                    if !h_held.replace(true) {
+                        app.canvas.flip(!shift); // H: left<->right, Shift+H: up<->down
+                    }
+                }
+                gdk::Key::e => {
+                    if !e_held.replace(true) {
+                        app.canvas.toggle_tool();
+                    }
+                }
+                gdk::Key::g => {
+                    if !g_held.replace(true) {
+                        app.canvas.toggle_lasso();
+                    }
+                }
+                gdk::Key::b => app.canvas.select_blend(), // idempotent: key repeat is harmless
+                gdk::Key::c => app.canvas.select_pen(), // pen brush; key repeat is harmless
+                _ => return false,
+            }
+            true
+        })
+    };
+    // Every key let go, whichever controller took its press. (GTK hands a key's release only to
+    // the controller that handled its press and stops it there, so both must do this, or a key
+    // taken by the effect controller would stay "held": H would flip once and never again.)
+    let released: Rc<dyn Fn(gdk::Key)> = {
         let (app, h_held, f_held, e_held, g_held, f11_held) =
             (app.clone(), h_held.clone(), f_held.clone(), e_held.clone(), g_held.clone(), f11_held.clone());
+        Rc::new(move |k| match k {
+            gdk::Key::space => app.canvas.set_space(false),
+            gdk::Key::m => app.canvas.set_value_view(false),
+            gdk::Key::Shift_L | gdk::Key::Shift_R => app.canvas.set_shift(false),
+            // Ctrl or Alt up ends a Ctrl+Alt+drag brush resize.
+            gdk::Key::Control_L | gdk::Key::Control_R | gdk::Key::Alt_L | gdk::Key::Alt_R => app.canvas.end_resize(),
+            gdk::Key::h => h_held.set(false),
+            gdk::Key::f => f_held.set(false),
+            gdk::Key::e => e_held.set(false),
+            gdk::Key::g => g_held.set(false),
+            gdk::Key::F11 => f11_held.set(false),
+            _ => {}
+        })
+    };
+    {
+        // While an effect is up, its bar's sliders may hold the focus, and a slider eats Home
+        // (and would eat the rest on the way): take the harmless keys first. A number box being
+        // typed in and the effect list keep their keys.
+        let effect_keys = gtk::EventControllerKey::new();
+        effect_keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let (app, harmless) = (app.clone(), harmless.clone());
+        effect_keys.connect_key_pressed(move |_, key, _, mods| {
+            if !app.canvas.is_effect_active() {
+                return glib::Propagation::Proceed;
+            }
+            let typing = gtk::prelude::GtkWindowExt::focus(&app.window)
+                .is_some_and(|f| f.is::<gtk::Text>() || f.ancestor(gtk::Popover::static_type()).is_some());
+            let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
+            let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
+            if !typing && harmless(key.to_lower(), shift, ctrl) {
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        // (Not gated on the effect: it may end while the key is still down.)
+        let released = released.clone();
+        effect_keys.connect_key_released(move |_, key, _, _| released(key.to_lower()));
+        window.add_controller(effect_keys);
+    }
+    {
+        let (app, f_held, harmless) = (app.clone(), f_held.clone(), harmless.clone());
         keys.connect_key_pressed(move |_, key, _, mods| {
             let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
             let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
@@ -1062,24 +1149,14 @@ fn build_ui(gtk_app: &gtk::Application) {
                 return glib::Propagation::Stop;
             }
 
-            // An effect is being set up (its bar is up): nothing here may draw or edit. Keys go on
-            // to the bar's own fields, whose Enter and Esc apply and cancel it; only the view keys stay.
-            if app.canvas.is_effect_active() && !matches!(k, gdk::Key::Home | gdk::Key::space | gdk::Key::F11) {
-                return glib::Propagation::Proceed;
+            // The keys that touch no pixels (view, brush size, tool choice) work everywhere.
+            if harmless(k, shift, ctrl) {
+                return glib::Propagation::Stop;
             }
-
-            // [ and ]: brush smaller / bigger. Handled first (and with any modifier) because
-            // on some layouts they are typed with AltGr, which can read as Ctrl.
-            match k {
-                gdk::Key::bracketleft => {
-                    app.canvas.nudge_brush(false);
-                    return glib::Propagation::Stop;
-                }
-                gdk::Key::bracketright => {
-                    app.canvas.nudge_brush(true);
-                    return glib::Propagation::Stop;
-                }
-                _ => {}
+            // An effect is being set up (its bar is up): nothing else here may draw or edit. Keys
+            // go on to the bar's own fields, whose Enter and Esc apply and cancel it.
+            if app.canvas.is_effect_active() {
+                return glib::Propagation::Proceed;
             }
 
             if matches!(k, gdk::Key::Shift_L | gdk::Key::Shift_R) {
@@ -1129,33 +1206,9 @@ fn build_ui(gtk_app: &gtk::Application) {
                         return glib::Propagation::Proceed;
                     }
                 }
-                gdk::Key::space => app.canvas.set_space(true),
-                gdk::Key::Home => app.canvas.reset_view(),
-                gdk::Key::h => {
-                    if !h_held.replace(true) {
-                        app.canvas.flip(!shift); // H: left<->right, Shift+H: up<->down
-                    }
-                }
                 gdk::Key::f => {
                     if !f_held.replace(true) {
                         app.canvas.fill();
-                    }
-                }
-                gdk::Key::e => {
-                    if !e_held.replace(true) {
-                        app.canvas.toggle_tool();
-                    }
-                }
-                gdk::Key::g => {
-                    if !g_held.replace(true) {
-                        app.canvas.toggle_lasso();
-                    }
-                }
-                gdk::Key::b => app.canvas.select_blend(), // idempotent: key repeat is harmless
-                gdk::Key::c => app.canvas.select_pen(), // pen brush; key repeat is harmless
-                gdk::Key::F11 => {
-                    if !f11_held.replace(true) {
-                        toggle_fullscreen(&app.window);
                     }
                 }
                 _ => return glib::Propagation::Proceed,
@@ -1164,20 +1217,8 @@ fn build_ui(gtk_app: &gtk::Application) {
         });
     }
     {
-        let (app, h_held, f_held, e_held, g_held, f11_held) =
-            (app.clone(), h_held.clone(), f_held.clone(), e_held.clone(), g_held.clone(), f11_held.clone());
-        keys.connect_key_released(move |_, key, _, _| match key.to_lower() {
-            gdk::Key::space => app.canvas.set_space(false),
-            gdk::Key::Shift_L | gdk::Key::Shift_R => app.canvas.set_shift(false),
-            // Ctrl or Alt up ends a Ctrl+Alt+drag brush resize.
-            gdk::Key::Control_L | gdk::Key::Control_R | gdk::Key::Alt_L | gdk::Key::Alt_R => app.canvas.end_resize(),
-            gdk::Key::h => h_held.set(false),
-            gdk::Key::f => f_held.set(false),
-            gdk::Key::e => e_held.set(false),
-            gdk::Key::g => g_held.set(false),
-            gdk::Key::F11 => f11_held.set(false),
-            _ => {}
-        });
+        let released = released.clone();
+        keys.connect_key_released(move |_, key, _, _| released(key.to_lower()));
     }
     window.add_controller(keys);
     {
@@ -1189,6 +1230,7 @@ fn build_ui(gtk_app: &gtk::Application) {
             // Keys: both ways. A key let go in another window never reaches us.
             app.canvas.set_space(false);
             app.canvas.set_shift(false);
+            app.canvas.set_value_view(false);
             for held in [&h_held, &f_held, &e_held, &g_held, &f11_held] {
                 held.set(false);
             }
