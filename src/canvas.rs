@@ -32,7 +32,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 /// A mouse is ignored (while idle) for this long after the pen last moved or hovered.
-const PEN_PRIORITY_US: i64 = 800_000;
+pub(crate) const PEN_PRIORITY_US: i64 = 800_000;
 const ZOOM_SPEED: f64 = 0.2; // per wheel notch, exponential
 const BRUSH_SPEED: f64 = 0.15; // Ctrl+wheel, per notch, exponential
 const ROLL_STEP: f64 = 3.0; // Ctrl+Shift+wheel, degrees per notch
@@ -314,6 +314,9 @@ pub(crate) struct State {
     lasso: Vec<(f64, f64)>,
     /// Vector paths of the selection, rebuilt when it changes.
     sel_cache: Option<SelCache>,
+    /// The lasso being dragged was drawn by the GPU overlay this frame (the GSK cursor overlay
+    /// then draws only the dot and the label).
+    lasso_on_gpu: bool,
     /// The rolled view, resampled once and then only slid about while the view is panned
     /// (see `draw_rolled`).
     rot_cache: Option<RollBuf>,
@@ -757,23 +760,6 @@ fn enter_canvas_space(snap: &gtk::Snapshot, v: &View) {
     snap.scale(v.sx() as f32, v.sy() as f32);
 }
 
-/// A circle as a closed polyline path, in whatever space the snapshot is in.
-fn circle_path(cx: f32, cy: f32, r: f32) -> gsk::Path {
-    let n = ((r * 0.6) as usize).clamp(32, 200);
-    let b = gsk::PathBuilder::new();
-    for i in 0..n {
-        let a = i as f32 * std::f32::consts::TAU / n as f32;
-        let (x, y) = (cx + r * a.cos(), cy + r * a.sin());
-        if i == 0 {
-            b.move_to(x, y);
-        } else {
-            b.line_to(x, y);
-        }
-    }
-    b.close();
-    b.to_path()
-}
-
 /// A filled rounded rectangle.
 /// A closed polygon outline (screen points) `width` px wide, optionally dashed (on, off), made of
 /// turned rectangles: GSK draws those on the GPU, where a stroked path is rasterised on the CPU
@@ -849,6 +835,7 @@ impl State {
             selecting: false,
             lasso: Vec::new(),
             sel_cache: None,
+            lasso_on_gpu: false,
             hint: Hint::default(),
             xform_glint: RefCell::new(None),
             rot_cache: None,
@@ -1432,8 +1419,6 @@ impl State {
     fn undo_limit_text(&self) -> &'static str {
         if self.doc.history_trimmed() {
             "Reached the oldest undo step (older history was dropped)"
-        } else if self.doc.layer_count() > 1 {
-            "Nothing more to undo on this layer"
         } else {
             "Nothing more to undo"
         }
@@ -2745,16 +2730,136 @@ impl State {
 
     /// The selection: a constant, soft diagonal glint over it, and marching ants around it.
     fn draw_selection(&mut self, snap: &gtk::Snapshot) {
-        let sel = self.doc.selection();
-        if !sel.is_active() || self.transform.is_some() {
-            return; // (while it floats, the transform draws the selection's outline itself)
+        self.lasso_on_gpu = false;
+        // (While it floats, the transform draws the selection's outline itself.)
+        let shown = self.doc.selection().is_active() && self.transform.is_none();
+        let lasso = self.mode == Mode::Lasso && self.lasso.len() >= 2;
+        if !shown && !lasso {
+            return;
         }
+        if self.draw_selection_gpu(snap, shown, lasso) {
+            self.lasso_on_gpu = lasso;
+            return;
+        }
+        if !shown {
+            return;
+        }
+        let sel = self.doc.selection();
         let age = sel.changed_age().as_secs_f32();
         if self.sel_cache.as_ref().map_or(true, |c| c.version != sel.version()) {
             self.sel_cache = Some(build_sel_cache(sel, self.doc.width(), self.doc.height()));
         }
         let Some(cache) = self.sel_cache.as_ref() else { return };
         self.draw_glint(snap, cache, age, (&GLINT_BASE, &GLINT_LAYERS));
+    }
+
+    /// The selection (and the lasso being dragged) drawn by a shader into one texture over the
+    /// window: see `gpu_canvas/selection.rs`. False if the GPU overlay is not available (the GSK
+    /// overlay is drawn instead).
+    fn draw_selection_gpu(&mut self, snap: &gtk::Snapshot, shown: bool, lasso: bool) -> bool {
+        use crate::gpu_canvas::{Affine, Band, Coverage, Overlay};
+        let v = self.view;
+        let (cw, ch) = (self.doc.width(), self.doc.height());
+        let (ww, wh) = (self.last_size.0 as f32, self.last_size.1 as f32);
+        if ww <= 0.0 || wh <= 0.0 {
+            return false;
+        }
+        let sel = self.doc.selection();
+        let age = sel.changed_age().as_secs_f32();
+        // Selections are per layer: the mask is named by document, layer and version.
+        let key = {
+            let layer = self.doc.layer_id(self.doc.active_index()).unwrap_or(0);
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for x in [self.doc.document_id(), layer, sel.version()] {
+                h = (h ^ x).wrapping_mul(0x100_0000_01b3);
+            }
+            h
+        };
+        let coverage = if !shown {
+            Coverage::Nothing
+        } else if sel.is_all() {
+            Coverage::All
+        } else {
+            Coverage::Mask(key)
+        };
+        let Some(overlay) = self.tile_cache.gpu_selection_overlay() else { return false };
+        if matches!(coverage, Coverage::Mask(_)) && overlay.mask_version() != Some(key) {
+            // Coverage, one byte per pixel (halved until the device takes it), filled from the
+            // selection's runs, rows on all cores.
+            let max = overlay.max_side().max(1) as i32;
+            let mut k = 1i32;
+            while (cw + k - 1) / k > max || (ch + k - 1) / k > max {
+                k *= 2;
+            }
+            let (mw, mh) = ((cw + k - 1) / k, (ch + k - 1) / k);
+            let mut bytes = vec![0u8; (mw * mh) as usize];
+            {
+                use rayon::prelude::*;
+                bytes.par_chunks_mut(mw as usize).enumerate().for_each(|(my, row)| {
+                    let sy = (my as i32 * k + k / 2).min(ch - 1);
+                    sel.runs(sy, 0, cw, &mut |a, b| {
+                        // Mask texel x covers canvas k*x..k*x+k: on if its middle pixel is.
+                        let x0 = ((a - k / 2 + k - 1) / k).max(0);
+                        let x1 = ((b - 1 - k / 2) / k + 1).min(mw);
+                        if x1 > x0 {
+                            row[x0 as usize..x1 as usize].fill(255);
+                        }
+                    });
+                });
+            }
+            overlay.set_mask(key, mw as u32, mh as u32, &bytes);
+        }
+
+        let fade = {
+            let a = (age / GLINT_FADE_IN).clamp(0.0, 1.0);
+            a * a * (3.0 - 2.0 * a)
+        };
+        // The bands start from the selection's corner that is top-left as seen on screen.
+        let origin = sel
+            .bounds()
+            .map(|b| {
+                [(b.x0, b.y0), (b.x1, b.y0), (b.x0, b.y1), (b.x1, b.y1)]
+                    .into_iter()
+                    .map(|(x, y)| v.to_screen(x as f64, y as f64))
+                    .min_by(|a, b| (a.0 + a.1).total_cmp(&(b.0 + b.1)))
+                    .unwrap_or((0.0, 0.0))
+            })
+            .unwrap_or((0.0, 0.0));
+        let band = |l: &GlintLayer| {
+            let a = l.angle.to_radians();
+            Band { dir: (a.cos(), a.sin()), period: l.period, speed: l.speed, rgb: l.tint, peak: l.peak }
+        };
+        let o = Overlay {
+            size: (ww, wh),
+            scale: v.dpi.max(1.0) as f32,
+            to_canvas: Affine::from_fn(|x, y| v.to_canvas(x, y)),
+            canvas: (cw as f32, ch as f32),
+            coverage,
+            time: ((glib::monotonic_time() % 3_600_000_000) as f64 / 1_000_000.0) as f32,
+            fade,
+            tint: GLINT_BASE,
+            bands: [band(&GLINT_LAYERS[0]), band(&GLINT_LAYERS[1])],
+            origin: (origin.0 as f32, origin.1 as f32),
+            accent: ACCENT,
+            lasso: if lasso {
+                self.lasso.iter().map(|&(x, y)| {
+                    let (sx, sy) = v.to_screen(x, y);
+                    (sx as f32, sy as f32)
+                }).collect()
+            } else {
+                Vec::new()
+            },
+        };
+        match overlay.render(&o) {
+            Some(texture) => {
+                snap.append_texture(&texture, &graphene::Rect::new(0.0, 0.0, ww, wh));
+                true
+            }
+            None => {
+                self.tile_cache.gpu_drop_selection_overlay();
+                false
+            }
+        }
     }
 
     /// The selection's overlay: a faint tint, bands of light drifting across it, and marching
@@ -2843,117 +2948,137 @@ impl State {
         snap.restore();
     }
 
-    /// The selection tool's cursor: a dot (changes while pressed), its name, and the lasso
-    /// being dragged.
-    /// The guide of a Ctrl+Alt+drag resize, over the brush outline (which is drawn at the true
-    /// size at the locked spot): a track from the brush's centre with ticks at 1, 2, 5, 10, 20...
-    /// px (it is logarithmic, so small sizes get as much room as big ones), a dashed circle at the
-    /// knob's distance, an arrow from the centre to the knob, chevrons showing which way is
-    /// bigger and which smaller, and a card with the size. The knob glows amber at either end.
+    /// The guide of a Ctrl+Alt+drag resize: a dial round the locked brush. The brush size is
+    /// the distance from the centre (on a logarithmic scale, so small sizes get as much room as
+    /// big ones): drag away from the centre, in any direction, to grow it, back towards it to
+    /// shrink it. Faint concentric rings mark 1, 10, 100... px; a bright ring with a knob on it
+    /// is where the pointer stands; an arc round the rim fills clockwise from the top with the
+    /// size; a card above names the size. All of it amber at either end of the range.
+    ///
+    /// Only circles (GSK border nodes), gradients and masks: GSK draws those on the GPU, where
+    /// stroked paths are rasterised on the CPU.
     fn draw_resize_guide(&self, snap: &gtk::Snapshot, label: &gtk::pango::Layout, widget: (i32, i32)) {
         let Some(r) = self.resize else { return };
         let now = glib::monotonic_time();
         let t = ((now - r.started) as f32 / 1_000_000.0 / RESIZE_FADE_IN).clamp(0.0, 1.0);
+        let ease = t * t * (3.0 - 2.0 * t);
         let (ax, ay) = (r.anchor.0 as f32, r.anchor.1 as f32);
-        let (ux, uy) = (r.dir.0 as f32, r.dir.1 as f32); // along the track, outwards
-        let (nx, ny) = (-uy, ux); // across it
         let (len, span) = (r.len() as f32, r.span as f32);
-        let at = |d: f32, off: f32| (ax + ux * d + nx * off, ay + uy * d + ny * off);
+        let frac = (len / span).clamp(0.0, 1.0);
+        let at_limit = len >= span - 0.5 || len <= 0.5;
         let rgba = |c: (f32, f32, f32), a: f32| gdk::RGBA::new(c.0, c.1, c.2, a);
-        let (white, black, accent, amber) = ((1.0, 1.0, 1.0), (0.0, 0.0, 0.0), ACCENT, (1.0, 0.72, 0.42));
-        let line = |pts: &[(f32, f32)], width: f32, c: gdk::RGBA| {
-            let b = gsk::PathBuilder::new();
-            for (i, p) in pts.iter().enumerate() {
-                if i == 0 {
-                    b.move_to(p.0, p.1);
-                } else {
-                    b.line_to(p.0, p.1);
-                }
-            }
-            let stroke = gsk::Stroke::new(width);
-            stroke.set_line_cap(gsk::LineCap::Round);
-            stroke.set_line_join(gsk::LineJoin::Round);
-            snap.append_stroke(&b.to_path(), &stroke, &c);
+        let (white, black, amber) = ((1.0, 1.0, 1.0), (0.0, 0.0, 0.0), (1.0, 0.72, 0.42));
+        let tint = if at_limit { amber } else { ACCENT };
+        let light = if at_limit { (1.0, 0.85, 0.65) } else { (0.62, 0.82, 1.0) };
+        let square = |rad: f32| graphene::Rect::new(ax - rad, ay - rad, 2.0 * rad, 2.0 * rad);
+        // A ring of radius `rad` (its middle) and width `w`.
+        let ring = |rad: f32, w: f32, c: gdk::RGBA| {
+            let outer = rad + w * 0.5;
+            let rr = gsk::RoundedRect::from_rect(square(outer), outer);
+            snap.append_border(&rr, &[w; 4], &[c, c, c, c]);
         };
-        // The labels go on the side of the track facing the middle of the window, the size card
-        // on the other, so neither runs off the edge nor onto the other.
-        let side = if (widget.0 as f32 * 0.5 - ax) * nx + (widget.1 as f32 * 0.5 - ay) * ny >= 0.0 { 1.0 } else { -1.0 };
+        let disc = |cx: f32, cy: f32, rad: f32, c: &gdk::RGBA| {
+            rounded(snap, graphene::Rect::new(cx - rad, cy - rad, 2.0 * rad, 2.0 * rad), rad, c);
+        };
 
-        snap.push_opacity((t * t * (3.0 - 2.0 * t)) as f64); // ease in-out
+        snap.push_opacity(ease as f64);
+        // A small grow-in about the centre as it appears.
+        let grow = 0.9 + 0.1 * ease;
+        snap.save();
+        snap.translate(&graphene::Point::new(ax, ay));
+        snap.scale(grow, grow);
+        snap.translate(&graphene::Point::new(-ax, -ay));
 
-        // The track, and its ticks.
-        let (a, b) = (at(0.0, 0.0), at(span, 0.0));
-        line(&[a, b], 7.0, rgba(black, 0.30));
-        line(&[a, b], 3.0, rgba(white, 0.22));
+        // A soft dark well under the dial, so it reads on any picture.
+        let well = span + 26.0;
+        snap.append_radial_gradient(
+            &square(well),
+            &graphene::Point::new(ax, ay),
+            well,
+            well,
+            0.0,
+            1.0,
+            &[
+                gsk::ColorStop::new(0.0, rgba(black, 0.10)),
+                gsk::ColorStop::new(0.75, rgba(black, 0.26)),
+                gsk::ColorStop::new(1.0, rgba(black, 0.0)),
+            ],
+        );
+
+        // The scale: a faint ring at every power of ten, labelled on the side of the dial that
+        // faces the middle of the window (so the labels stay on screen).
+        let up = if ay - span - 70.0 > 0.0 || ay * 2.0 > widget.1 as f32 { -1.0 } else { 1.0 };
         let mut decade = 1.0_f64;
-        'ticks: loop {
-            for m in [1.0, 2.0, 5.0] {
-                let px = m * decade;
-                if px > r.max_px {
-                    break 'ticks;
-                }
-                let d = r.len_of(px) as f32;
-                let major = m == 1.0;
-                let half = if major { 7.0 } else { 4.0 };
-                let tick = [at(d, -half), at(d, half)];
-                line(&tick, 3.0, rgba(black, 0.35));
-                line(&tick, 1.2, rgba(white, if major { 0.85 } else { 0.5 }));
-                if major {
-                    let name = if px >= 1000.0 { format!("{}k", (px / 1000.0) as i64) } else { format!("{}", px as i64) };
+        while decade <= r.max_px {
+            if decade >= r.min_px {
+                let d = r.len_of(decade) as f32;
+                if d > 6.0 {
+                    ring(d, 1.0, rgba(white, 0.13));
+                    let name = if decade >= 1000.0 { format!("{}k", (decade / 1000.0) as i64) } else { format!("{}", decade as i64) };
                     label.set_markup(&format!("<span size=\"x-small\" foreground=\"#c4c9d0\">{name}</span>"));
                     let (tw, th) = label.pixel_size();
-                    let (cx, cy) = at(d, side * 17.0);
+                    let (tw, th) = (tw as f32, th as f32);
+                    let cy = ay + up * d;
+                    rounded(snap, graphene::Rect::new(ax - tw * 0.5 - 4.0, cy - th * 0.5, tw + 8.0, th), th * 0.5, &rgba((0.08, 0.09, 0.11), 0.75));
                     snap.save();
-                    snap.translate(&graphene::Point::new(cx - tw as f32 * 0.5, cy - th as f32 * 0.5));
-                    snap.append_layout(label, &rgba(white, 0.9));
+                    snap.translate(&graphene::Point::new(ax - tw * 0.5, cy - th * 0.5));
+                    snap.append_layout(label, &rgba(white, 0.85));
                     snap.restore();
                 }
             }
             decade *= 10.0;
         }
 
-        // The circle the knob is on, and the arrow from the centre to it.
-        if len > 8.0 {
-            let ring = circle_path(ax, ay, len);
-            snap.append_stroke(&ring, &gsk::Stroke::new(3.0), &rgba(black, 0.18));
-            let dashed = gsk::Stroke::new(1.2);
-            dashed.set_dash(&[5.0, 5.0]);
-            snap.append_stroke(&ring, &dashed, &rgba(white, 0.45));
-        }
-        if len > 22.0 {
-            let shaft = [at(4.0, 0.0), at(len - 10.0, 0.0)];
-            line(&shaft, 6.0, rgba(black, 0.45));
-            line(&shaft, 3.0, rgba(accent, 1.0));
-        }
-
-        // Which way is bigger, which smaller: two chevrons that nudge that way and back.
-        let nudge = ((now as f64 / 1_000_000.0) * std::f64::consts::TAU / 1.2).sin() as f32 * 2.5;
-        let chevron = |c: (f32, f32), dir: (f32, f32)| {
-            let s = 5.5_f32;
-            let (px, py) = (-dir.1, dir.0);
-            let tip = (c.0 + dir.0 * s * 0.7, c.1 + dir.1 * s * 0.7);
-            let w1 = (c.0 - dir.0 * s * 0.5 + px * s, c.1 - dir.1 * s * 0.5 + py * s);
-            let w2 = (c.0 - dir.0 * s * 0.5 - px * s, c.1 - dir.1 * s * 0.5 - py * s);
-            line(&[w1, tip, w2], 5.0, rgba(black, 0.35));
-            line(&[w1, tip, w2], 2.4, rgba(white, 0.95));
-        };
-        if len < span - 14.0 {
-            chevron(at(len + 26.0 + nudge, 0.0), (ux, uy));
-        }
-        if len > 40.0 {
-            chevron(at(len - 26.0 - nudge, 0.0), (-ux, -uy));
+        // The rim, and the size as an arc filling it clockwise from the top.
+        ring(span, 9.0, rgba(black, 0.30));
+        ring(span, 5.0, rgba(white, 0.10));
+        if frac > 0.002 {
+            let rim = |w: f32| {
+                let outer = span + w * 0.5;
+                gsk::RoundedRect::from_rect(square(outer), outer)
+            };
+            let opaque = rgba(white, 1.0);
+            snap.push_mask(gsk::MaskMode::Alpha);
+            snap.append_border(&rim(5.0), &[5.0; 4], &[opaque, opaque, opaque, opaque]);
+            snap.pop();
+            let end = frac.min(0.9995);
+            snap.append_conic_gradient(
+                &square(span + 4.0),
+                &graphene::Point::new(ax, ay),
+                0.0,
+                &[
+                    gsk::ColorStop::new(0.0, rgba(tint, 0.85)),
+                    gsk::ColorStop::new(end, rgba(light, 1.0)),
+                    gsk::ColorStop::new(end, rgba(light, 0.0)),
+                    gsk::ColorStop::new(1.0, rgba(light, 0.0)),
+                ],
+            );
+            snap.pop();
         }
 
-        // The knob.
-        let (kx, ky) = at(len, 0.0);
-        let at_limit = len >= span - 0.5 || len <= 0.5;
-        let glow = 30.0_f32;
-        let tint = if at_limit { amber } else { accent };
-        let stops = [
-            gsk::ColorStop::new(0.0, rgba(tint, 0.55)),
-            gsk::ColorStop::new(0.5, rgba(tint, 0.18)),
-            gsk::ColorStop::new(1.0, rgba(tint, 0.0)),
-        ];
+        // Where the pointer stands: a soft glow inside a bright ring, and the knob on it.
+        if len > 2.0 {
+            snap.append_radial_gradient(
+                &square(len + 10.0),
+                &graphene::Point::new(ax, ay),
+                len + 10.0,
+                len + 10.0,
+                0.0,
+                1.0,
+                &[
+                    gsk::ColorStop::new(0.0, rgba(tint, 0.0)),
+                    gsk::ColorStop::new((len / (len + 10.0) - 0.08).max(0.0), rgba(tint, 0.10)),
+                    gsk::ColorStop::new(len / (len + 10.0), rgba(tint, 0.22)),
+                    gsk::ColorStop::new(1.0, rgba(tint, 0.0)),
+                ],
+            );
+            ring(len, 4.0, rgba(black, 0.40));
+            ring(len, 1.8, rgba(white, 0.92));
+        }
+        disc(ax, ay, 3.0, &rgba(black, 0.5));
+        disc(ax, ay, 1.8, &rgba(white, 0.9));
+        let (kx, ky) = (ax + r.dir.0 as f32 * len, ay + r.dir.1 as f32 * len);
+        let glow = 26.0_f32;
         snap.append_radial_gradient(
             &graphene::Rect::new(kx - glow, ky - glow, 2.0 * glow, 2.0 * glow),
             &graphene::Point::new(kx, ky),
@@ -2961,13 +3086,18 @@ impl State {
             glow,
             0.0,
             1.0,
-            &stops,
+            &[
+                gsk::ColorStop::new(0.0, rgba(tint, 0.55)),
+                gsk::ColorStop::new(0.5, rgba(tint, 0.16)),
+                gsk::ColorStop::new(1.0, rgba(tint, 0.0)),
+            ],
         );
-        for (rad, c) in [(11.0_f32, rgba(black, 0.55)), (9.5, rgba(white, 1.0)), (5.5, rgba(tint, 1.0))] {
-            rounded(snap, graphene::Rect::new(kx - rad, ky - rad, 2.0 * rad, 2.0 * rad), rad, &c);
-        }
+        disc(kx, ky, 9.0, &rgba(black, 0.5));
+        disc(kx, ky, 7.5, &rgba(white, 1.0));
+        disc(kx, ky, 4.5, &rgba(tint, 1.0));
+        snap.restore();
 
-        // The size, in a card beside the knob.
+        // The size, in a card just outside the rim (above, or below near the top of the window).
         let px = brush_px(self.style(r.tool).default_width);
         let mut markup = String::new();
         if r.tool != Tool::Pen {
@@ -2977,27 +3107,34 @@ impl State {
         if at_limit {
             let word = if len <= 0.5 { "smallest" } else { "largest" };
             markup += &format!("\n<span size=\"small\" foreground=\"#ffb86b\">{word}</span>");
+        } else {
+            markup += "\n<span size=\"x-small\" foreground=\"#8a9099\">outward = bigger</span>";
         }
         label.set_markup(&markup);
+        label.set_alignment(gtk::pango::Alignment::Center);
         let (tw, th) = label.pixel_size();
         let (pad, w, h) = (9.0_f32, tw as f32 + 18.0, th as f32 + 18.0);
-        let off = 26.0 + 0.5 * (nx.abs() * w + ny.abs() * h);
-        let (cx, cy) = at(len, -side * off);
-        let rx = (cx - w * 0.5).min(widget.0 as f32 - w - 6.0).max(6.0);
+        let gap = span * grow + 14.0;
+        let below = ay - gap - h < 6.0;
+        let cy = if below { ay + gap + h * 0.5 } else { ay - gap - h * 0.5 };
+        let rx = (ax - w * 0.5).min(widget.0 as f32 - w - 6.0).max(6.0);
         let ry = (cy - h * 0.5).min(widget.1 as f32 - h - 6.0).max(6.0);
         card(snap, graphene::Rect::new(rx, ry, w, h), 12.0);
         snap.save();
         snap.translate(&graphene::Point::new(rx + pad, ry + pad));
         snap.append_layout(label, &rgba(white, 1.0));
         snap.restore();
+        label.set_alignment(gtk::pango::Alignment::Left);
 
         snap.pop();
     }
 
+    /// The selection tool's cursor: a dot (changes while pressed), its name, and the lasso
+    /// being dragged.
     fn draw_lasso_overlay(&self, snap: &gtk::Snapshot, label: &gtk::pango::Layout, widget: (i32, i32)) {
         let v = self.view;
         let z = v.zoom as f32;
-        if self.mode == Mode::Lasso && self.lasso.len() >= 2 {
+        if self.mode == Mode::Lasso && self.lasso.len() >= 2 && !self.lasso_on_gpu {
             let b = gsk::PathBuilder::new();
             b.move_to(self.lasso[0].0 as f32, self.lasso[0].1 as f32);
             for p in &self.lasso[1..] {
@@ -4012,8 +4149,7 @@ impl InkCanvas {
             if changed {
                 st.pulse_changes(true);
             } else if idle {
-                let text = if st.doc.layer_count() > 1 { "Nothing more to redo on this layer" } else { "Nothing more to redo" };
-                st.say(text);
+                st.say("Nothing more to redo");
             }
             changed
         };
@@ -4225,6 +4361,11 @@ impl InkCanvas {
 
     /// A stroke is being drawn, or the transform tool holds part of the drawing in the air:
     /// not a moment to save, open or replace the drawing.
+    /// The pen (or mouse) is down painting a stroke right now.
+    pub fn is_stroking(&self) -> bool {
+        self.imp().state.borrow().mode == Mode::Draw
+    }
+
     pub fn is_drawing(&self) -> bool {
         let st = self.imp().state.borrow();
         st.mode == Mode::Draw || st.transform.is_some()

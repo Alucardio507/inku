@@ -43,6 +43,9 @@
 //! * Ahead tiles match the document once their stroke's readbacks are in: `INKU_BENCH_VERIFY=1`
 //!   checks every one, gutters included, at the end of every GPU stroke.
 
+mod selection;
+pub(crate) use selection::{Band, Coverage, Overlay, SelectionOverlay};
+
 use crate::gpu::GpuContext;
 use ash::vk;
 use bytemuck::Zeroable;
@@ -672,6 +675,9 @@ pub(crate) struct GpuCanvas {
     float: Option<(u64, wgpu::Texture, wgpu::BindGroup, wgpu::BindGroup)>,
     /// Writes brush results into resident tiles (None: unsupported on this device).
     scatter: Option<wgpu::ComputePipeline>,
+    /// The shader-drawn selection overlay, made on first use (`overlay_failed`: it cannot be).
+    overlay: Option<SelectionOverlay>,
+    overlay_failed: bool,
 }
 
 /// One staged upload: the rectangle (x, y, w, h) of `slot`, whose rows start at `offset` in the
@@ -874,7 +880,29 @@ impl GpuCanvas {
             window_used: 0,
             float: None,
             scatter,
+            overlay: None,
+            overlay_failed: false,
         })
+    }
+
+    /// The selection overlay renderer (see `selection.rs`), made on first use.
+    pub(crate) fn selection_overlay(&mut self) -> Option<&mut SelectionOverlay> {
+        if self.overlay.is_none() && !self.overlay_failed {
+            match SelectionOverlay::new(self.context.clone(), self.display.clone()) {
+                Ok(overlay) => self.overlay = Some(overlay),
+                Err(reason) => {
+                    crate::log::warn(format!("GPU selection overlay off: {reason}; using the GSK overlay"));
+                    self.overlay_failed = true;
+                }
+            }
+        }
+        self.overlay.as_mut()
+    }
+
+    /// The overlay failed: off for good (the GSK overlay draws the selection from now on).
+    pub(crate) fn drop_selection_overlay(&mut self) {
+        self.overlay = None;
+        self.overlay_failed = true;
     }
 
     /// A free slot for a tile picture of `side` x `side` texels (side = BUF >> exp).
@@ -1696,35 +1724,39 @@ impl GpuCanvas {
 
     /// Read an output image back (tests and verification only).
     fn read_target(&self, index: usize) -> Vec<u8> {
-        let target = &self.targets[index];
-        let device = &self.context.device;
-        let row = (target.width * 4).next_multiple_of(256);
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: row as u64 * target.height as u64,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut encoder = device.create_command_encoder(&Default::default());
-        encoder.copy_texture_to_buffer(
-            target.texture.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
-                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None },
-            },
-            wgpu::Extent3d { width: target.width, height: target.height, depth_or_array_layers: 1 },
-        );
-        self.context.queue.submit(Some(encoder.finish()));
-        buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-        let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        let data = buffer.slice(..).get_mapped_range().expect("mapped");
-        let mut out = Vec::with_capacity((target.width * target.height * 4) as usize);
-        for y in 0..target.height {
-            let start = (y * row) as usize;
-            out.extend_from_slice(&data[start..start + (target.width * 4) as usize]);
-        }
-        out
+        read_image(&self.context, &self.targets[index])
     }
+}
+
+/// An output image's pixels (tightly packed RGBA rows), read back from the GPU.
+fn read_image(context: &GpuContext, target: &Target) -> Vec<u8> {
+    let device = &context.device;
+    let row = (target.width * 4).next_multiple_of(256);
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: row as u64 * target.height as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.copy_texture_to_buffer(
+        target.texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None },
+        },
+        wgpu::Extent3d { width: target.width, height: target.height, depth_or_array_layers: 1 },
+    );
+    context.queue.submit(Some(encoder.finish()));
+    buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    let data = buffer.slice(..).get_mapped_range().expect("mapped");
+    let mut out = Vec::with_capacity((target.width * target.height * 4) as usize);
+    for y in 0..target.height {
+        let start = (y * row) as usize;
+        out.extend_from_slice(&data[start..start + (target.width * 4) as usize]);
+    }
+    out
 }
 
 /// A plain glib handle type check (keeps `glib` used when tests are off).
@@ -1776,6 +1808,43 @@ mod tests {
             }
             Err(reason) => panic!("the GPU canvas failed to start: {reason}"),
         }
+    }
+
+    /// The selection overlay builds, draws a mask and a lasso, and puts the ants on the edge:
+    /// opaque-ish right at the selection's border, nothing far outside it.
+    #[test]
+    fn selection_overlay_draws_ants_on_the_edge() {
+        let Some((mut canvas, _gtk)) = test_canvas() else { return };
+        let Some(overlay) = canvas.selection_overlay() else { panic!("the selection overlay failed to build") };
+        // A 64x64 canvas, its middle 32x32 selected, shown 1:1 in a 64x64 window.
+        let mut mask = vec![0u8; 64 * 64];
+        for y in 16..48 {
+            mask[y * 64 + 16..y * 64 + 48].fill(255);
+        }
+        overlay.set_mask(7, 64, 64, &mask);
+        let band = Band { dir: (1.0, 0.0), period: 100.0, speed: 10.0, rgb: (1.0, 1.0, 1.0), peak: 0.0 };
+        let o = Overlay {
+            size: (64.0, 64.0),
+            scale: 1.0,
+            to_canvas: Affine::IDENTITY,
+            canvas: (64.0, 64.0),
+            coverage: Coverage::Mask(7),
+            time: 0.0,
+            fade: 1.0,
+            tint: (0.0, 0.0, 0.0, 0.0),
+            bands: [band, band],
+            origin: (0.0, 0.0),
+            accent: (0.2, 0.55, 1.0),
+            lasso: vec![(2.0, 60.0), (30.0, 60.0), (60.0, 60.0)],
+        };
+        let _texture = overlay.render(&o).expect("the overlay renders");
+        let bytes = overlay.read_newest();
+        let alpha = |x: usize, y: usize| bytes[(y * 64 + x) * 4 + 3];
+        assert!(alpha(16, 32) > 100, "ants on the left edge: {}", alpha(16, 32));
+        assert!(alpha(32, 16) > 100, "ants on the top edge: {}", alpha(32, 16));
+        assert!(alpha(32, 32) < 10, "nothing in the middle: {}", alpha(32, 32));
+        assert!(alpha(4, 4) < 10, "nothing far outside: {}", alpha(4, 4));
+        assert!(alpha(20, 60) > 100, "the lasso line: {}", alpha(20, 60));
     }
 
     /// Mips reduced straight into the atlas are the very texels the read-back GPU path makes.

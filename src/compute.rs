@@ -72,6 +72,43 @@ fn ensure_pool() {
     });
 }
 
+/// The pool file work runs on (see `background`).
+static BACKGROUND: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+
+/// Lower the calling thread's CPU priority (nice 10). On Linux the nice value is per thread and
+/// threads inherit it from the thread that starts them.
+fn lower_thread_priority() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: plain syscalls on the calling thread; raising one's own nice value is always allowed.
+    unsafe {
+        let tid = libc::gettid();
+        libc::setpriority(libc::PRIO_PROCESS as _, tid as libc::id_t, 10);
+    }
+}
+
+/// Run long file work (saving, opening) where it cannot take the CPU from drawing: on a pool
+/// of its own at a low priority (nice 10), so every parallel kernel it starts runs there
+/// instead of in the shared pool the brush and the canvas use, and every thread it starts
+/// (libjxl's encoder workers) inherits the low priority. Without this a save filled every core
+/// at the drawing's own priority, and the pen's events and the brush's kernels queued behind
+/// it: strokes stuttered and samples were lost for as long as the save ran. The work still
+/// gets every idle core.
+pub(crate) fn background<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    let pool = BACKGROUND.get_or_init(|| {
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, MAX_WORKERS);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .thread_name(|i| format!("ink-file-{i}"))
+            .start_handler(|_| lower_thread_priority())
+            .build()
+            .ok()
+    });
+    match pool {
+        Some(pool) => pool.install(f),
+        None => f(), // (no pool: run here, as before)
+    }
+}
+
 /// Apply an independent mutable operation to each item, in place.
 pub(crate) fn par_each<T: Send>(items: &mut [T], f: impl Fn(&mut T) + Send + Sync) {
     let cancel = current_cancellation();

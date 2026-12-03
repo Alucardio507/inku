@@ -206,6 +206,16 @@ pub fn set_performance_overlay(enabled: bool) {
     set_value("app.performance_overlay".into(), enabled.then(|| "true".to_string()));
 }
 
+/// Hovering the pen or mouse over the window asks the desktop to give it the keyboard focus,
+/// so shortcuts work at once when coming back from another app. On by default.
+pub fn focus_on_hover() -> bool {
+    with_store(|s| parse_bool(s.get("app.focus_on_hover"), true))
+}
+
+pub fn set_focus_on_hover(enabled: bool) {
+    set_value("app.focus_on_hover".into(), Some(enabled.to_string()));
+}
+
 /// The diagnostic log (see log.rs): errors, warnings and performance trouble written to one
 /// small file in the cache folder. Off by default.
 pub fn diagnostic_log() -> bool {

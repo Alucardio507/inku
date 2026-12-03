@@ -470,11 +470,22 @@ async fn save(app: Rc<App>) {
         app.file_status.blocked(FileAction::Save);
         return;
     }
-    if app.canvas.is_drawing() {
-        app.canvas.notice("Finish the current stroke before saving");
+    if app.canvas.is_transforming() {
+        app.canvas.notice("Finish the transform first: Enter applies it, Esc cancels it");
         return;
     }
     app.busy.set(true);
+    // Ctrl+S with the pen still down: the save is not refused (the shortcut would be lost), it
+    // waits for the stroke to end and then saves the drawing with that stroke in it.
+    let waited = Instant::now();
+    while app.canvas.is_stroking() {
+        if waited.elapsed() > Duration::from_secs(60) {
+            app.busy.set(false);
+            app.canvas.notice("Lift the pen to save");
+            return;
+        }
+        glib::timeout_future(Duration::from_millis(16)).await;
+    }
     app.file_status.begin(FileAction::Save);
     let result = save_inner(&app).await;
     app.busy.set(false);
@@ -516,7 +527,8 @@ async fn save_inner(app: &Rc<App>) -> Result<bool, String> {
     let canvas::Export { image, state_id, document_id } = app.canvas.export();
     let target = path.clone();
     let save_ticket = io::begin_save(&target);
-    gio::spawn_blocking(move || io::save_jxl_shared_with_ticket(save_ticket, image))
+    // Low priority, on its own pool: the pen keeps the CPU while the file is written.
+    gio::spawn_blocking(move || compute::background(|| io::save_jxl_shared_with_ticket(save_ticket, image)))
         .await
         .map_err(|_| "The save worker crashed; nothing was written.".to_string())??;
 
@@ -567,7 +579,7 @@ async fn open_inner(app: &Rc<App>) -> Result<bool, String> {
 
     // Decode off the main thread; the current drawing is untouched unless this succeeds.
     let p = path.clone();
-    let loaded = gio::spawn_blocking(move || io::load_jxl(&p))
+    let loaded = gio::spawn_blocking(move || compute::background(|| io::load_jxl(&p)))
         .await
         .map_err(|_| "The open worker crashed.".to_string())??;
 
@@ -1171,20 +1183,74 @@ fn build_ui(gtk_app: &gtk::Application) {
         // Space would stay "held" (and E, G... would stay deaf to key repeat) until pressed again.
         let (app, m_held, f_held, e_held, g_held, f11_held) =
             (app.clone(), m_held.clone(), f_held.clone(), e_held.clone(), g_held.clone(), f11_held.clone());
-        window.connect_is_active_notify(move |_| {
-            // Both ways: leaving, the releases that follow go to another window; coming back,
-            // the pointer may have moved, clicked or let go while we were not looking. Either
-            // way nothing may be left half done, or the canvas (and with it the colour wheel,
-            // which is opened by a right-click or from the dock, both of which wait for the
-            // canvas to be idle) would stay stuck.
+        window.connect_is_active_notify(move |w| {
+            // Keys: both ways. A key let go in another window never reaches us.
             app.canvas.set_space(false);
             app.canvas.set_shift(false);
             for held in [&m_held, &f_held, &e_held, &g_held, &f11_held] {
                 held.set(false);
             }
+            if w.is_active() {
+                app.dock.window_activated();
+                // Coming back must not touch the pointer: the window is very often activated BY
+                // the pen touching the canvas, and ending "whatever was half done" here ended
+                // that very stroke, so the first stroke after switching apps was cut short and
+                // the rest of it lost. A gesture whose release really went elsewhere is caught
+                // by the canvas itself (the next event no longer has the button held).
+                return;
+            }
+            // Leaving: whatever the pointer was in the middle of may never be finished here, or
+            // the canvas (and with it the colour wheel, which waits for it to be idle) would
+            // stay stuck.
             app.canvas.cancel_picking();
             app.canvas.reset_input();
             app.dock.reset_transient();
+        });
+    }
+
+    // ---- focus on hover ----
+    {
+        // Pen or mouse over the window while another app has the focus: ask the desktop for it,
+        // so shortcuts (undo, space-pan, tool keys...) work the moment the pen is back. Pointer
+        // and pen input reach the canvas either way; only the keyboard follows the focus. Asked
+        // once per visit (the compositor decides; KWin may only highlight the task instead), and
+        // never while one of our dialogs or a file chooser is up.
+        let hover = gtk::EventControllerMotion::new();
+        hover.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let asked = Rc::new(Cell::new(false));
+        let ask = {
+            let (app, asked) = (Rc::downgrade(&app), asked.clone());
+            move || {
+                let Some(app) = app.upgrade() else { return };
+                if app.window.is_active() || asked.get() || app.busy.get() || !settings::focus_on_hover() {
+                    return;
+                }
+                let others = gtk::Window::list_toplevels()
+                    .iter()
+                    .filter_map(|w| w.downcast_ref::<gtk::Window>().cloned())
+                    .any(|w| w != *app.window.upcast_ref::<gtk::Window>() && w.is_visible());
+                if others {
+                    return;
+                }
+                asked.set(true);
+                app.window.present();
+            }
+        };
+        let ask = Rc::new(ask);
+        {
+            let ask = ask.clone();
+            hover.connect_enter(move |_, _, _| ask());
+        }
+        hover.connect_motion(move |_, _, _| ask());
+        {
+            let asked = asked.clone();
+            hover.connect_leave(move |_| asked.set(false)); // next visit may ask again
+        }
+        window.add_controller(hover);
+        window.connect_is_active_notify(move |w| {
+            if !w.is_active() {
+                asked.set(false);
+            }
         });
     }
 

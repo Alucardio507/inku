@@ -46,6 +46,7 @@ pub enum Edge {
 const DEFAULT_EDGE: Edge = Edge::Right;
 
 // All sizes are logical pixels (GTK scales them on high-DPI screens).
+use crate::canvas::PEN_PRIORITY_US;
 /// Gap between the dock and the window edge it sits on.
 const MARGIN: f64 = 12.0;
 /// The dock stays at least this far from the top and bottom of the window.
@@ -495,7 +496,10 @@ struct Inner {
     performance_overlay: gtk::Switch,
     version_title: gtk::Switch,
     diagnostic_log: gtk::Switch,
+    focus_hover: gtk::Switch,
     settings_open: Cell<bool>,
+    /// When a pen last moved over the window (monotonic us): a mouse is ignored meanwhile.
+    pen_seen: Cell<i64>,
     settings_changed: RefCell<Option<Rc<dyn Fn()>>>,
     layer_list: gtk::Fixed,
     layer_hint: gtk::Label,
@@ -560,6 +564,7 @@ struct Widgets {
     performance_overlay: gtk::Switch,
     version_title: gtk::Switch,
     diagnostic_log: gtk::Switch,
+    focus_hover: gtk::Switch,
     layer_list: gtk::Fixed,
     layer_hint: gtk::Label,
     layer_add: gtk::Button,
@@ -640,7 +645,9 @@ impl Dock {
             performance_overlay: w.performance_overlay,
             version_title: w.version_title,
             diagnostic_log: w.diagnostic_log,
+            focus_hover: w.focus_hover,
             settings_open: Cell::new(false),
+            pen_seen: Cell::new(0),
             settings_changed: RefCell::new(None),
             layer_list: w.layer_list,
             layer_hint: w.layer_hint,
@@ -750,6 +757,7 @@ impl Dock {
     pub fn reset_transient(&self) {
         let me = &self.inner;
         me.held.set(false);
+        me.forget_pointer();
         me.sync(); // reconcile a slider if focus was lost before its release event arrived
         me.colors.close(); // (tells `wheel_open` through `connect_closed` when it was open)
         me.wheel_open.set(false);
@@ -758,6 +766,18 @@ impl Dock {
         // pointer/keyboard grab and leave the app feeling modal after it has visually closed.
         me.dismiss_popovers();
         me.evaluate();
+    }
+
+    /// The window came back to the front: where the pointer was before the focus changed means
+    /// nothing now (the leave may never have come, and a mouse parked by the dock's edge would
+    /// slide it out under a pen on the other side). Forget it, so the dock does not come out at
+    /// a stale spot; the next real motion over the window places it again. A slider grabbed by
+    /// the very click that activated the window keeps its grab.
+    pub fn window_activated(&self) {
+        let me = &self.inner;
+        if !me.held.get() {
+            me.forget_pointer();
+        }
     }
 
     /// Close every panel popover. Returns true when something was open.
@@ -1053,6 +1073,12 @@ fn build_panel(canvas: &InkCanvas) -> Widgets {
     diagnostic_log.set_tooltip_text(Some(
         "Writes errors, warnings and performance trouble (sizes, counts, timings, hardware; no file or layer names) to one small file, replaced at every launch: ~/.cache/inku/inku.log",
     ));
+    let focus_hover = gtk::Switch::new();
+    focus_hover.set_active(crate::settings::focus_on_hover());
+    focus_hover.set_valign(gtk::Align::Center);
+    focus_hover.set_tooltip_text(Some(
+        "Pen or mouse over the window takes the keyboard focus, so shortcuts work right after switching back from another app",
+    ));
     let settings_row = |label: &str, control: &gtk::Switch| {
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 16);
         let text = gtk::Label::new(Some(label));
@@ -1072,6 +1098,7 @@ fn build_panel(canvas: &InkCanvas) -> Widgets {
     settings_body.append(&settings_row("Performance in title", &performance_title));
     settings_body.append(&settings_row("Performance overlay", &performance_overlay));
     settings_body.append(&settings_row("App version in title", &version_title));
+    settings_body.append(&settings_row("Focus on hover", &focus_hover));
     settings_body.append(&settings_row("Diagnostic log", &diagnostic_log));
     settings_popover.set_child(Some(&settings_body));
 
@@ -1096,6 +1123,7 @@ fn build_panel(canvas: &InkCanvas) -> Widgets {
         performance_overlay,
         version_title,
         diagnostic_log,
+        focus_hover,
         layer_list,
         layer_hint,
         layer_add,
@@ -1352,6 +1380,13 @@ impl Inner {
         let weak = Rc::downgrade(self);
         self.version_title.connect_active_notify(move |s| {
             crate::settings::set_show_version_in_title(s.is_active());
+            if let Some(me) = weak.upgrade() {
+                me.notify_settings_changed();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.focus_hover.connect_active_notify(move |s| {
+            crate::settings::set_focus_on_hover(s.is_active());
             if let Some(me) = weak.upgrade() {
                 me.notify_settings_changed();
             }
@@ -1969,15 +2004,19 @@ impl Inner {
         let motion = gtk::EventControllerMotion::new();
         motion.set_propagation_phase(gtk::PropagationPhase::Capture);
         let weak = Rc::downgrade(self);
-        motion.connect_enter(move |_, x, y| {
+        motion.connect_enter(move |c, x, y| {
             if let Some(me) = weak.upgrade() {
-                me.moved(x, y);
+                if me.accept_pointer(c) {
+                    me.moved(x, y);
+                }
             }
         });
         let weak = Rc::downgrade(self);
-        motion.connect_motion(move |_, x, y| {
+        motion.connect_motion(move |c, x, y| {
             if let Some(me) = weak.upgrade() {
-                me.moved(x, y);
+                if me.accept_pointer(c) {
+                    me.moved(x, y);
+                }
             }
         });
         let weak = Rc::downgrade(self);
@@ -1988,6 +2027,9 @@ impl Inner {
                 return;
             }
             if let Some(me) = weak.upgrade() {
+                if !me.accept_pointer(c) {
+                    return; // a mouse leaving while the pen is in use says nothing about the pen
+                }
                 me.pointer.set(None);
                 me.evaluate();
             }
@@ -2063,6 +2105,34 @@ impl Inner {
             glib::Propagation::Proceed
         });
         self.overlay.add_controller(legacy);
+    }
+
+    /// Should the event the motion controller is handling move the dock's idea of the pointer?
+    /// A pen always does. A mouse (or touchpad) does not while a pen was in use a moment ago:
+    /// the mouse may be parked by the dock's edge while the pen hovers on the other side, and its
+    /// jitter, or the synthetic enter it gets when the window comes back, would slide the dock
+    /// out under the pen and make the cursor flicker between the dock's and the canvas's. The
+    /// same rule as the canvas's (see `PEN_PRIORITY_US` there).
+    fn accept_pointer(&self, c: &gtk::EventControllerMotion) -> bool {
+        let now = glib::monotonic_time();
+        let pen = c.current_event().is_some_and(|ev| ev.device_tool().is_some());
+        if pen {
+            self.pen_seen.set(now);
+            return true;
+        }
+        if self.held.get() {
+            return true; // a slider in the mouse's hand follows the mouse
+        }
+        let seen = self.pen_seen.get();
+        seen == 0 || now - seen >= PEN_PRIORITY_US
+    }
+
+    fn forget_pointer(self: &Rc<Self>) {
+        self.pointer.set(None);
+        self.pen_seen.set(0);
+        self.out.set(false);
+        self.cancel_timer();
+        self.evaluate();
     }
 
     fn moved(self: &Rc<Self>, x: f64, y: f64) {

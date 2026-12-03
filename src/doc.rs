@@ -873,6 +873,10 @@ pub struct Doc {
     changed: Vec<Change>,
     /// The oldest history was dropped to stay within MAX_UNDO_STEPS / MAX_UNDO_BYTES.
     trimmed: bool,
+    /// History entries ever pushed, and how many of them the layer stack's global history has
+    /// already recorded (see `LayerStack::sync_history`).
+    pushes: u64,
+    logged: u64,
     run_buf: Vec<(i32, i32)>,
     /// Scratch for `extend_hull` / selection clipping (reused, so a stroke allocates nothing).
     span_buf: Vec<Span>,
@@ -899,6 +903,8 @@ impl Doc {
             sel: Selection::new(w, h),
             changed: Vec::new(),
             trimmed: false,
+            pushes: 0,
+            logged: 0,
             run_buf: Vec::new(),
             span_buf: Vec::new(),
             clip_buf: Vec::new(),
@@ -917,6 +923,7 @@ impl Doc {
         doc.undo_bytes = 0;
         doc.floor_id = 0;
         doc.trimmed = false;
+        doc.pushes = 0;
         doc
     }
 
@@ -1773,6 +1780,7 @@ impl Doc {
             ));
         }
         self.redo.clear();
+        self.pushes += 1;
         self.undo.push_back(Entry { id, patches, sel, bytes });
         self.undo_bytes += bytes;
         while self.undo.len() > MAX_UNDO_STEPS
@@ -2188,7 +2196,17 @@ pub struct LayerStack {
     /// Stands in for the selected layer while there are none. It gives the canvas its size and
     /// is never drawn or saved; `ensure_layer` makes a real layer before anything is edited.
     empty: Doc,
+    /// Global history: the id of the layer each undo step belongs to, oldest first, across all
+    /// layers. Undo walks it backwards whichever layer is selected; `future` is the redo side.
+    history: Vec<u64>,
+    future: Vec<u64>,
+    /// The layer the last undo / redo changed (its `changes` are what the ripple shows).
+    last_changed: Option<u64>,
 }
+
+/// The global history keeps at most this many step ids (each layer trims its own steps anyway;
+/// ids whose step is gone are skipped).
+const MAX_GLOBAL_HISTORY: usize = 1 << 16;
 
 impl LayerStack {
     pub fn new(w: i32, h: i32) -> Self {
@@ -2199,6 +2217,9 @@ impl LayerStack {
             revision: 1,
             document_id: next_document_id(),
             empty: Doc::new(w, h),
+            history: Vec::new(),
+            future: Vec::new(),
+            last_changed: None,
         }
     }
 
@@ -2213,6 +2234,9 @@ impl LayerStack {
             revision: 1,
             document_id: next_document_id(),
             empty: Doc::new(w, h),
+            history: Vec::new(),
+            future: Vec::new(),
+            last_changed: None,
         }
     }
 
@@ -2237,7 +2261,17 @@ impl LayerStack {
             .collect();
         let next_id = layers.len() as u64 + 1;
         let active = data.active.min(layers.len().saturating_sub(1));
-        LayerStack { layers, active, next_id, revision: 1, document_id: next_document_id(), empty: Doc::new(w, h) }
+        LayerStack {
+            layers,
+            active,
+            next_id,
+            revision: 1,
+            document_id: next_document_id(),
+            empty: Doc::new(w, h),
+            history: Vec::new(),
+            future: Vec::new(),
+            last_changed: None,
+        }
     }
 
     /// Capture an immutable, revision-tagged source for an asynchronous save. Tile data is
@@ -2694,6 +2728,7 @@ impl LayerStack {
     }
 
     pub fn select_layer(&mut self, index: usize) -> bool {
+        self.sync_history(); // the steps made on the layer being left are recorded in order
         let Some(layer) = self.layers.get(index) else { return false };
         if layer.locked || self.active == index { return false; }
         self.active = index;
@@ -2704,6 +2739,7 @@ impl LayerStack {
 
     /// A new empty layer just above the selected one (on top if there is none), selected.
     pub fn add_layer(&mut self) -> usize {
+        self.sync_history();
         let mut n = 1usize;
         while self.layers.iter().any(|layer| layer.name == format!("Layer {n}")) {
             n += 1;
@@ -2727,6 +2763,7 @@ impl LayerStack {
 
     /// A copy of a layer, right above it and selected: same pixels, visibility and opacity.
     pub fn duplicate_layer(&mut self, index: usize) -> bool {
+        self.sync_history();
         let Some(src) = self.layers.get(index) else { return false };
         let base: String = src.name.chars().take(40).collect();
         let mut name = format!("{base} copy");
@@ -2753,6 +2790,7 @@ impl LayerStack {
 
     /// Removes any layer, including the last one: a stack with no layers is simply transparent.
     pub fn delete_layer(&mut self, index: usize) -> bool {
+        self.sync_history();
         if index >= self.layers.len() { return false; }
         self.layers.remove(index);
         if self.layers.is_empty() {
@@ -2767,6 +2805,7 @@ impl LayerStack {
     }
 
     pub fn move_layer(&mut self, from: usize, to: usize) -> bool {
+        self.sync_history();
         if from >= self.layers.len() || to >= self.layers.len() || from == to {
             return false;
         }
@@ -2787,6 +2826,7 @@ impl LayerStack {
     /// (otherwise undoing one of its older strokes would run on pixels it no longer matches);
     /// its selection is kept.
     pub fn merge_down(&mut self, index: usize) -> Result<(), &'static str> {
+        self.sync_history();
         if index == 0 || index >= self.layers.len() {
             return Err("There is no layer below to merge into");
         }
@@ -2845,7 +2885,96 @@ impl LayerStack {
     }
 
     pub fn invert_layer(&mut self, index: usize) -> bool {
-        self.layers.get_mut(index).is_some_and(|l| l.doc.invert_colors())
+        self.sync_history();
+        let changed = self.layers.get_mut(index).is_some_and(|l| l.doc.invert_colors());
+        self.sync_history();
+        changed
+    }
+
+    // ---- global history ----------------------------------------------------
+
+    /// Record, in the global history, every step the layers pushed since the last call. Edits
+    /// only reach the selected layer (through `DerefMut`) or a layer named by index (whose
+    /// methods call this before and after), so the order is exact. A new step anywhere ends
+    /// every layer's redo branch, as it would in a single history.
+    fn sync_history(&mut self) {
+        let mut fresh = false;
+        for layer in &mut self.layers {
+            let doc = &mut layer.doc;
+            if doc.pushes > doc.logged {
+                let n = (doc.pushes - doc.logged) as usize;
+                self.history.extend(std::iter::repeat_n(layer.id, n));
+                doc.logged = doc.pushes;
+                fresh = true;
+            }
+        }
+        if fresh {
+            self.future.clear();
+            for layer in &mut self.layers {
+                layer.doc.redo.clear();
+            }
+            if self.history.len() > MAX_GLOBAL_HISTORY {
+                let extra = self.history.len() - MAX_GLOBAL_HISTORY;
+                self.history.drain(..extra);
+            }
+        }
+    }
+
+    /// Is a stroke (or an effect preview) open on any layer? The history is locked meanwhile.
+    fn history_locked(&self) -> bool {
+        self.layers.iter().any(|l| l.doc.in_stroke)
+    }
+
+    /// Undo the most recent step on any layer (the selected layer stays selected).
+    pub fn undo(&mut self) -> bool {
+        if self.history_locked() {
+            return false;
+        }
+        self.sync_history();
+        while let Some(id) = self.history.pop() {
+            // A step of a deleted layer, or one its layer already dropped, is skipped.
+            let Some(layer) = self.layers.iter_mut().find(|l| l.id == id) else { continue };
+            if layer.doc.undo() {
+                self.future.push(id);
+                self.last_changed = Some(id);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Redo the most recently undone step, on whichever layer it was.
+    pub fn redo(&mut self) -> bool {
+        if self.history_locked() {
+            return false;
+        }
+        self.sync_history();
+        while let Some(id) = self.future.pop() {
+            let Some(layer) = self.layers.iter_mut().find(|l| l.id == id) else { continue };
+            if layer.doc.redo() {
+                self.history.push(id);
+                self.last_changed = Some(id);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Is there a step left to undo, on any layer?
+    pub fn can_undo(&self) -> bool {
+        self.layers.iter().any(|l| l.doc.can_undo())
+    }
+
+    /// True once any layer dropped its oldest history steps.
+    pub fn history_trimmed(&self) -> bool {
+        self.layers.iter().any(|l| l.doc.history_trimmed())
+    }
+
+    /// What the last undo / redo changed, on the layer it changed.
+    pub fn changes(&self) -> &[Change] {
+        self.last_changed
+            .and_then(|id| self.layers.iter().find(|l| l.id == id))
+            .map_or_else(|| self.active_doc().changes(), |l| l.doc.changes())
     }
 
     /// Where the layer with this id is in the stack now (ids survive reordering).
@@ -2876,6 +3005,7 @@ impl LayerStack {
     /// Shows an effect's result on a layer as an open edit (see `Doc::write_pixels_open`),
     /// replacing the previous preview if there was one.
     pub fn preview_layer_pixels(&mut self, index: usize, px: &[u32]) -> bool {
+        self.sync_history();
         match self.layers.get_mut(index) {
             Some(layer) if !layer.locked => {
                 layer.doc.abort_stroke();
@@ -2888,16 +3018,20 @@ impl LayerStack {
     /// Ends the open edit of `preview_layer_pixels`: `keep` makes it one undo step (true if the
     /// picture changed), otherwise the layer is exactly as it was.
     pub fn finish_layer_preview(&mut self, index: usize, keep: bool) -> bool {
+        self.sync_history();
         let Some(layer) = self.layers.get_mut(index) else { return false };
-        if keep {
+        let made = if keep {
             layer.doc.end_stroke()
         } else {
             layer.doc.abort_stroke();
             false
-        }
+        };
+        self.sync_history();
+        made
     }
 
     pub fn layer_alpha_to_selection(&mut self, index: usize) -> bool {
+        self.sync_history();
         let Some(source) = self.layers.get(index) else { return false };
         let (w, h) = (source.doc.width(), source.doc.height());
         // Runs of opaque-ish pixels straight from the tiles: no per-pixel lookups, no w*h flags.
@@ -2999,6 +3133,66 @@ mod tests {
         assert!(stack.undo());
         assert!(!stack.undo(), "the paper is not an undo step");
         assert_eq!(stack.pixel_at(10, 10), crate::tool::pixel(255, 255, 255, 255));
+    }
+
+    /// Undo and redo walk one history across all layers, whichever layer is selected.
+    #[test]
+    fn undo_and_redo_are_global_across_layers() {
+        let mut stack = LayerStack::new(48, 48);
+        stack.add_layer(); // layer 1 (top), selected
+        let mark = |stack: &mut LayerStack, x: i32| {
+            stack.begin_stroke();
+            stack.fill_rect(IRect { x0: x, y0: 0, x1: x + 4, y1: 4 }, INK);
+            assert!(stack.end_stroke());
+        };
+        let painted = |stack: &LayerStack, layer: usize, x: i32| {
+            let doc = &stack.layers[layer].doc;
+            doc.tiles[0].as_ref().is_some_and(|t| t.pix[x as usize + 1] != 0)
+        };
+        mark(&mut stack, 0); // top: A
+        assert!(stack.select_layer(0));
+        mark(&mut stack, 10); // bottom: B
+        assert!(stack.select_layer(1));
+        mark(&mut stack, 20); // top: C
+
+        // From the top layer: C, then B (on the bottom layer, not selected), then A.
+        assert!(stack.undo());
+        assert!(!painted(&stack, 1, 20) && painted(&stack, 0, 10));
+        assert!(stack.undo());
+        assert!(!painted(&stack, 0, 10), "the bottom layer's stroke is undone from the top layer");
+        assert_eq!(stack.active_index(), 1, "undo leaves the selected layer selected");
+        assert!(painted(&stack, 1, 0));
+        assert!(stack.undo());
+        assert!(!painted(&stack, 1, 0));
+        assert!(!stack.undo() && !stack.can_undo());
+
+        // Redo in the same order, from the bottom layer this time.
+        assert!(stack.select_layer(0));
+        assert!(stack.redo() && painted(&stack, 1, 0));
+        assert!(stack.redo() && painted(&stack, 0, 10));
+        // A new step anywhere ends every layer's redo branch.
+        mark(&mut stack, 30);
+        assert!(!stack.redo(), "a new stroke ends the redo branch on every layer");
+        assert!(!painted(&stack, 1, 20));
+        assert!(stack.undo());
+        assert!(!painted(&stack, 0, 30));
+        assert!(stack.undo() && !painted(&stack, 0, 10));
+    }
+
+    /// Steps of a deleted layer are skipped; the history goes on with the others.
+    #[test]
+    fn global_undo_skips_deleted_layers() {
+        let mut stack = LayerStack::new(48, 48);
+        stack.begin_stroke();
+        stack.fill_rect(IRect { x0: 0, y0: 0, x1: 4, y1: 4 }, INK);
+        assert!(stack.end_stroke());
+        stack.add_layer();
+        stack.begin_stroke();
+        stack.fill_rect(IRect { x0: 8, y0: 0, x1: 12, y1: 4 }, INK);
+        assert!(stack.end_stroke());
+        assert!(stack.delete_layer(1));
+        assert!(stack.undo(), "the remaining layer's stroke is next");
+        assert!(!stack.undo());
     }
 
     #[test]

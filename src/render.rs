@@ -876,6 +876,17 @@ impl TileTextureCache {
         self.gpu.as_mut().is_some_and(|g| g.set_float(id, texture))
     }
 
+    /// The GPU selection overlay, while the GPU canvas is on and the overlay works.
+    pub(crate) fn gpu_selection_overlay(&mut self) -> Option<&mut crate::gpu_canvas::SelectionOverlay> {
+        self.gpu.as_mut()?.selection_overlay()
+    }
+
+    pub(crate) fn gpu_drop_selection_overlay(&mut self) {
+        if let Some(g) = self.gpu.as_mut() {
+            g.drop_selection_overlay();
+        }
+    }
+
     /// No transform floats any more: let its picture go.
     pub(crate) fn gpu_clear_float(&mut self) {
         if let Some(g) = self.gpu.as_mut() {
