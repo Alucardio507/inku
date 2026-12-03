@@ -342,6 +342,10 @@ pub(crate) struct State {
     hint: Hint,
     /// Hold M: the canvas is shown as values only (brightness), see `draw_scene_valued`.
     value_view: ValueView,
+    /// The living background (backdrop.rs): None of its work runs during a gesture.
+    backdrop: crate::backdrop::Backdrop,
+    /// The frame clock's time of the frame being drawn (µs).
+    frame_us: i64,
     /// The glint of the floating picture's outline, rebuilt only when the transform moves.
     xform_glint: RefCell<Option<((Xf, usize, usize), SelCache)>>,
     /// The transform tool (Ctrl+T) is running: the picked-up pixels float over the canvas.
@@ -957,6 +961,8 @@ impl State {
             pulses_on_gpu: false,
             hint: Hint::default(),
             value_view: ValueView::default(),
+            backdrop: crate::backdrop::Backdrop::new(),
+            frame_us: 0,
             xform_glint: RefCell::new(None),
             rot_cache: None,
             gpu_frame: None,
@@ -2746,7 +2752,7 @@ impl State {
     /// Rounded canvas corners: the backdrop covers a quarter circle's outside at each corner.
     /// The radius is a fixed-ish size on screen, so the corners always read as rounded, yet the
     /// canvas pixels it hides shrink as you zoom in (about 9 px at 100%, under one at 300%+).
-    fn draw_canvas_corners(&self, snap: &gtk::Snapshot) {
+    fn draw_canvas_corners(&self, snap: &gtk::Snapshot, size: (f32, f32)) {
         let v = self.view;
         let zoom = v.zoom.max(1e-6);
         let (cw, ch) = (self.doc.width() as f64, self.doc.height() as f64);
@@ -2759,10 +2765,13 @@ impl State {
         // The ring between the corner's circle and one big enough to reach past the corner,
         // clipped to the corner's square: exactly the square minus the quarter disc.
         let big = (r + e) * 1.5;
-        let backdrop = gdk::RGBA::new(BACKDROP.0, BACKDROP.1, BACKDROP.2, 1.0);
         let (w, h) = (cw as f32, ch as f32);
         enter_canvas_space(snap, &v);
         for (cx, cy, sx, sy) in [(0.0, 0.0, 1.0, 1.0), (w, 0.0, -1.0, 1.0), (0.0, h, 1.0, -1.0), (w, h, -1.0, -1.0)] {
+            // (Over the living background: its colour at that corner; it is blurry enough to match.)
+            let (sx_, sy_) = v.to_screen(cx as f64, cy as f64);
+            let (br, bg, bb) = self.backdrop.color_at(sx_, sy_, size).unwrap_or(BACKDROP);
+            let backdrop = gdk::RGBA::new(br, bg, bb, 1.0);
             // The circle's centre, r in from both edges, and the corner square (plus the slack).
             let (ox, oy) = (cx + sx * r, cy + sy * r);
             let (ax, bx) = (cx - sx * e, ox);
@@ -2782,10 +2791,24 @@ impl State {
         let (cw, ch) = (self.doc.width(), self.doc.height());
         let aligned = v.is_axis_aligned();
 
-        snap.append_color(
-            &gdk::RGBA::new(BACKDROP.0, BACKDROP.1, BACKDROP.2, 1.0),
-            &graphene::Rect::new(rx0, ry0, rx1 - rx0, ry1 - ry0),
-        );
+        let screen = graphene::Rect::new(rx0, ry0, rx1 - rx0, ry1 - ry0);
+        {
+            // (The glow around the canvas is part of the background: it needs the canvas's place.)
+            let (o, x, y) = (v.to_canvas(0.0, 0.0), v.to_canvas(1.0, 0.0), v.to_canvas(0.0, 1.0));
+            let (a, b) = (v.to_screen(0.0, 0.0), v.to_screen(1.0, 0.0));
+            let place = crate::backdrop::Placement {
+                size: (rx1, ry1),
+                to_canvas: ([(x.0 - o.0) as f32, (x.1 - o.1) as f32, (y.0 - o.0) as f32, (y.1 - o.1) as f32], [o.0 as f32, o.1 as f32]),
+                zoom: (b.0 - a.0).hypot(b.1 - a.1) as f32,
+                canvas: (cw as f32, ch as f32),
+                radius: self.canvas_corner_radius() as f32,
+            };
+            self.backdrop.step(self.frame_us, &place, self.mode != Mode::Idle, &self.doc);
+        }
+        match self.backdrop.texture() {
+            Some(tex) => snap.append_scaled_texture(tex, gsk::ScalingFilter::Linear, &screen),
+            None => snap.append_color(&gdk::RGBA::new(BACKDROP.0, BACKDROP.1, BACKDROP.2, 1.0), &screen),
+        }
         // No layer is special and none is required: an empty canvas is simply transparent, drawn
         // as a slightly lighter tone than the backdrop so its extent stays visible.
         {
@@ -3032,7 +3055,7 @@ impl State {
             self.draw_rolled(snap, region);
         }
         // (The floating transform was drawn above, between the layers it belongs between.)
-        self.draw_canvas_corners(snap);
+        self.draw_canvas_corners(snap, (rx1, ry1));
         self.draw_selection(snap);
         self.draw_transform_glint(snap);
     }
@@ -3760,7 +3783,7 @@ mod imp {
             obj.add_tick_callback(move |w, clock| {
                 // (the transform's marching ants and the short messages animate too)
                 let now = glib::monotonic_time();
-                let (animate, pumped, resized) = {
+                let (animate, pumped, resized, backdrop) = {
                     let mut st = w.imp().state.borrow_mut();
                     let pumped = st.pump_stroke();
                     let resized = st.pump_resize();
@@ -3772,7 +3795,7 @@ mod imp {
                     // (the eyedropper's overlay fades in over its first moments)
                     let fading = st.picking && (st.picking_since == 0 || (now - st.picking_since) as f32 / 1_000_000.0 < PICKER_FADE_IN + 0.05);
                     let animate = st.doc.selection().is_active() || st.transform.is_some() || st.notice.is_some() || !st.pulses.is_empty() || fading || st.hint.live || st.value_view.moving() || st.mode == Mode::Resize;
-                    (animate || gliding, pumped, resized)
+                    (animate || gliding, pumped, resized, st.backdrop.running())
                 };
                 if resized {
                     w.notify_tool_changed(); // the dock's size slider follows
@@ -3785,7 +3808,8 @@ mod imp {
                         .and_then(|r| r.dynamic_cast::<gtk::Window>().ok())
                         .map_or(true, |win| win.is_active());
                     let frame = clock.frame_time();
-                    if active && frame - last_checker.get() >= CHECKER_FRAME_US {
+                    // (The living background animates at the display's rate, while the window is active.)
+                    if active && (backdrop || frame - last_checker.get() >= CHECKER_FRAME_US) {
                         last_checker.set(frame);
                         w.queue_draw();
                     }
@@ -3842,6 +3866,7 @@ mod imp {
                 st.picking_since = 0;
             }
             st.step_hint((w, h));
+            st.frame_us = obj.frame_clock().map_or_else(glib::monotonic_time, |c| c.frame_time());
             st.draw_scene_valued(snapshot, (0.0, 0.0, w as f32, h as f32));
             st.draw_pulses(snapshot);
             st.draw_offscreen_hint(snapshot, (w, h));

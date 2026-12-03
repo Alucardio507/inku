@@ -56,6 +56,7 @@
 //!                   Hold right-click for 0.3s, then release over a canvas pixel to sample;
 //!                   a short right-click opens the wheel. Moving off the canvas cancels the hold.
 
+mod backdrop;
 mod bench;
 mod blend;
 mod brushmenu;

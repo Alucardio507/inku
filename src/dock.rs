@@ -1090,6 +1090,11 @@ fn build_panel(canvas: &InkCanvas) -> Widgets {
     focus_hover.set_tooltip_text(Some(
         "Pen or mouse over the window takes the keyboard focus, so shortcuts work right after switching back from another app",
     ));
+    let living_backdrop = gtk::Switch::new();
+    living_backdrop.set_active(crate::settings::living_backdrop());
+    living_backdrop.set_valign(gtk::Align::Center);
+    living_backdrop.set_tooltip_text(Some("Soft, slowly drifting shapes in the drawing's colours behind the canvas (paused while you draw)"));
+    living_backdrop.connect_active_notify(|s| crate::settings::set_living_backdrop(s.is_active()));
     let settings_row = |label: &str, control: &gtk::Switch| {
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 16);
         let text = gtk::Label::new(Some(label));
@@ -1109,6 +1114,7 @@ fn build_panel(canvas: &InkCanvas) -> Widgets {
     settings_body.append(&settings_row("Performance in title", &performance_title));
     settings_body.append(&settings_row("Performance overlay", &performance_overlay));
     settings_body.append(&settings_row("App version in title", &version_title));
+    settings_body.append(&settings_row("Living background", &living_backdrop));
     settings_body.append(&settings_row("Focus on hover", &focus_hover));
     settings_body.append(&settings_row("Diagnostic log", &diagnostic_log));
     settings_popover.set_child(Some(&settings_body));

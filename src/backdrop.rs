@@ -1,0 +1,788 @@
+//! The living background behind the canvas: soft blobs in the drawing's own colours, slowly
+//! drifting, with a glow (dark backgrounds) or a shadow (light ones) around the canvas so it
+//! stays obvious. Ported from `inkubackgroundlab.html`. Settings > "Living background".
+//!
+//! Kept cheap and out of the way on purpose:
+//! * Rendered by wgpu at 1/10 of the window (about 256 x 144 px), glow included (any view,
+//!   rolled ones too). GSK's linear upscale is the blur: there is no blur pass.
+//! * One render per displayed frame, read back through a small ring of buffers: a frame never
+//!   waits for the GPU, it shows the newest finished picture. During a gesture it yields: at
+//!   most one render in flight, so brush work queued on the GPU always comes first, and the
+//!   drawing is not sampled for its colours.
+//! * The palette is a coverage-weighted k-means over a 32 x 32 sample of the drawing, redone at
+//!   most once a second while idle and only when the picture changed. Everything glides (colours
+//!   in OKLab, the per-drawing layout as a continuous phase), so switching files never jumps.
+//! * No GPU, a failed pipeline or the setting off: `texture()` is None and the canvas draws its
+//!   old flat backdrop. Removing this feature = deleting this file and its few call sites.
+
+use crate::doc::LayerStack;
+use crate::gpu::GpuContext;
+use gtk4::prelude::*;
+use gtk4::{gdk, glib};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+/// Window pixels per background pixel.
+const DIV: f64 = 10.0;
+const MAX_SIDE: u32 = 400;
+/// Readbacks kept in flight at most (1 during a gesture).
+const RING: usize = 3;
+/// The palette is looked at again at most this often.
+const PALETTE_US: i64 = 1_000_000;
+const SAMPLE: usize = 32;
+/// Blobs in the shader (keep in step with `array<vec4<f32>, 8>` and the loop there).
+const BLOBS: usize = 8;
+/// How far the background's lightness is pushed away from the canvas's (0..1).
+const CONTRAST_PULL: f32 = 0.35;
+/// Shown while the drawing has no colour yet (the lab's "Dark ink").
+const DEFAULT_PALETTE: [u32; 5] = [0x1a1a2e, 0x16213e, 0x0f3460, 0x2b2d42, 0x3d1e6d];
+
+const SHADER: &str = r#"
+struct U {
+    a: vec4<f32>,      // background size (px), time, layout phase
+    b: vec4<f32>,      // blob size, warp, edge glow, depth
+    c: vec4<f32>,      // widget px per background px (x, y), screen px per canvas px, corner radius (canvas px)
+    m: vec4<f32>,      // screen -> canvas: linear part
+    d: vec4<f32>,      // screen -> canvas: offset (x, y); canvas half size (x, y)
+    glow: vec4<f32>,   // glow colour (OKLab), strength
+    e: vec4<f32>,      // glow y offset, unused, sigma (screen px), unused
+    base: vec4<f32>,   // OKLab
+    pal: array<vec4<f32>, 8>, // OKLab
+};
+@group(0) @binding(0) var<uniform> u: U;
+
+@vertex
+fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+    let p = vec2<f32>(f32((vi << 1u) & 2u), f32(vi & 2u));
+    return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+}
+
+fn h(n: f32) -> f32 { return fract(sin(n * 127.1 + 31.7) * 43758.5453); }
+
+// Signed distance (screen px) from a screen point to the canvas's rounded rectangle.
+fn canvas_distance(s: vec2<f32>) -> f32 {
+    let c = vec2<f32>(u.m.x * s.x + u.m.z * s.y, u.m.y * s.x + u.m.w * s.y) + u.d.xy;
+    let r = u.c.w;
+    let q = abs(c - u.d.zw) - u.d.zw + r;
+    return (length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r) * u.c.z;
+}
+
+// OKLab -> sRGB-encoded (linear channels clamped: the palette is already in gamut).
+fn srgb(lab: vec3<f32>) -> vec3<f32> {
+    let l = pow(lab.x + 0.3963377774 * lab.y + 0.2158037573 * lab.z, 3.0);
+    let m = pow(lab.x - 0.1055613458 * lab.y - 0.0638541728 * lab.z, 3.0);
+    let s = pow(lab.x - 0.0894841775 * lab.y - 1.2914855480 * lab.z, 3.0);
+    let c = clamp(vec3<f32>(
+        4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+        -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+        -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s), vec3<f32>(0.0), vec3<f32>(1.0));
+    return select(1.055 * pow(c, vec3<f32>(1.0 / 2.4)) - 0.055, c * 12.92, c <= vec3<f32>(0.0031308));
+}
+
+@fragment
+fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let res = u.a.xy; let t = u.a.z; let seed = u.a.w;
+    let size = u.b.x; let warp = u.b.y; let rim_k = u.b.z; let depth = u.b.w;
+    let aspect = res.x / res.y;
+    let p = (pos.xy / res - 0.5) * vec2<f32>(aspect, 1.0);
+    // Warp the space: every shape wobbles like wax in a lamp.
+    var q = p;
+    for (var i = 0; i < 3; i++) {
+        let k = f32(i) + 1.0;
+        q += warp * 0.1 / k * vec2<f32>(
+            sin(q.y * 3.1 * k + t * 0.31 + h(k) * 6.28 + seed * 0.7),
+            sin(q.x * 2.7 * k - t * 0.27 + h(k + 9.0) * 6.28 + seed * 0.9));
+    }
+    // Metaballs: big blobs whose slow sine paths span the whole window. The layout phase
+    // (`seed`) moves continuously, so a new drawing makes them travel, never jump.
+    // Colours are mixed in OKLab: two colours meet in a clean blend, never a muddy grey.
+    var acc = vec3<f32>(0.0);
+    var tot = 0.0;
+    for (var i = 0; i < 8; i++) {
+        let f = f32(i);
+        let c = vec2<f32>(
+            sin(t * (0.11 + 0.08 * h(f)) + h(f + 1.0) * 6.28 + seed * (0.6 + h(f + 5.0))) * 0.48 * aspect,
+            sin(t * (0.09 + 0.07 * h(f + 2.0)) + h(f + 3.0) * 6.28 + seed * (0.6 + h(f + 6.0))) * 0.5);
+        let r = size * (0.6 + h(f + 4.0) * 0.5);
+        let w = pow(r / (length(q - c) + 0.02), 3.0);
+        acc += u.pal[i].xyz * w;
+        tot += w;
+    }
+    var lab = mix(u.base.xyz, acc / tot, smoothstep(0.3, 2.0, tot));
+    // Light from the field, on perceptual lightness: lit cores, shaded valleys, and a soft
+    // brighter, slightly richer seam where blobs merge.
+    let core = smoothstep(0.5, 8.0, tot);
+    lab.x *= 1.0 + depth * 0.3 * (core - 0.45);
+    let l = log(tot / 1.3) * 2.6;
+    let rim = rim_k * exp(-(l * l)) * 0.5;
+    lab = vec3<f32>(lab.x + rim * 0.1, lab.yz * (1.0 + rim * 0.3));
+    // Calm corners.
+    lab.x *= 1.0 - 0.18 * dot(p, p);
+    // The canvas's glow / shadow, tinted with the background's hue: a wide, soft gaussian
+    // outside its rounded rectangle (wide enough to stay smooth at this resolution).
+    let screen = pos.xy * u.c.xy - vec2<f32>(0.0, u.e.x);
+    let d = max(canvas_distance(screen), 0.0);
+    lab = mix(lab, u.glow.xyz, u.glow.a * exp(-d * d / (2.0 * u.e.z * u.e.z)));
+    return vec4<f32>(srgb(lab), 1.0);
+}
+"#;
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct Uniforms {
+    a: [f32; 4],
+    b: [f32; 4],
+    c: [f32; 4],
+    m: [f32; 4],
+    d: [f32; 4],
+    glow: [f32; 4],
+    e: [f32; 4],
+    base: [f32; 4],
+    pal: [[f32; 4]; BLOBS],
+}
+
+/// Where the canvas is on screen, for its glow.
+pub(crate) struct Placement {
+    /// Widget size (logical px).
+    pub(crate) size: (f32, f32),
+    /// Screen -> canvas: canvas = (m0 x + m2 y + t0, m1 x + m3 y + t1).
+    pub(crate) to_canvas: ([f32; 4], [f32; 2]),
+    /// Screen px per canvas px.
+    pub(crate) zoom: f32,
+    pub(crate) canvas: (f32, f32),
+    /// Corner radius (screen px).
+    pub(crate) radius: f32,
+}
+
+const IDLE: u8 = 0;
+const WAITING: u8 = 1;
+const MAPPED: u8 = 2;
+const FAILED: u8 = 3;
+
+struct Slot {
+    buffer: wgpu::Buffer,
+    state: Arc<AtomicU8>,
+    serial: u64,
+}
+
+struct Gpu {
+    ctx: Arc<GpuContext>,
+    pipeline: wgpu::RenderPipeline,
+    uniforms: wgpu::Buffer,
+    bind: wgpu::BindGroup,
+    /// The render target, its size and row pitch, and the readback ring for that size.
+    target: Option<(wgpu::Texture, u32, u32, u32)>,
+    slots: Vec<Slot>,
+    serial: u64,
+}
+
+impl Gpu {
+    fn new(ctx: Arc<GpuContext>) -> Option<Gpu> {
+        let device = &ctx.device;
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("inku backdrop"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("inku backdrop"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                count: None,
+            }],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("inku backdrop"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("inku backdrop"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("inku backdrop"),
+            size: std::mem::size_of::<Uniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("inku backdrop"),
+            layout: &layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniforms.as_entire_binding() }],
+        });
+        if let Some(error) = pollster::block_on(scope.pop()) {
+            crate::log::warn(format!("living background off: {error}"));
+            return None;
+        }
+        Some(Gpu { ctx, pipeline, uniforms, bind, target: None, slots: Vec::new(), serial: 0 })
+    }
+
+    /// The newest finished picture (tightly packed RGBA), if a new one landed. Never waits;
+    /// older finished ones are dropped.
+    fn collect(&mut self) -> Result<Option<(u32, u32, Vec<u8>)>, ()> {
+        if self.slots.iter().any(|s| s.state.load(Ordering::Acquire) == WAITING) {
+            let _ = self.ctx.device.poll(wgpu::PollType::Poll);
+        }
+        if self.slots.iter().any(|s| s.state.load(Ordering::Acquire) == FAILED) {
+            return Err(());
+        }
+        let Some((_, w, h, row)) = self.target else { return Ok(None) };
+        let newest = self.slots.iter().filter(|s| s.state.load(Ordering::Acquire) == MAPPED).max_by_key(|s| s.serial).map(|s| s.serial);
+        let Some(newest) = newest else { return Ok(None) };
+        let mut out = None;
+        for s in self.slots.iter().filter(|s| s.state.load(Ordering::Acquire) == MAPPED) {
+            if s.serial == newest {
+                let mut px = Vec::with_capacity((w * h * 4) as usize);
+                let data = s.buffer.slice(..).get_mapped_range().map_err(|_| ())?;
+                for y in 0..h as usize {
+                    let start = y * row as usize;
+                    px.extend_from_slice(&data[start..start + (w * 4) as usize]);
+                }
+                drop(data);
+                out = Some((w, h, px));
+            }
+            s.buffer.unmap();
+            s.state.store(IDLE, Ordering::Release);
+        }
+        Ok(out)
+    }
+
+    /// Start one render + readback into a free slot. `yielding`: only if nothing is in flight.
+    fn submit(&mut self, w: u32, h: u32, uniforms: &Uniforms, yielding: bool) {
+        let in_flight = self.slots.iter().filter(|s| s.state.load(Ordering::Acquire) == WAITING).count();
+        if in_flight >= if yielding { 1 } else { RING } {
+            return;
+        }
+        let device = &self.ctx.device;
+        if self.target.as_ref().map_or(true, |t| (t.1, t.2) != (w, h)) {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("inku backdrop"),
+                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let row = (w * 4).next_multiple_of(256);
+            self.target = Some((texture, w, h, row));
+            // (Buffers of the old size still on their way are simply dropped.)
+            self.slots = (0..RING)
+                .map(|_| Slot {
+                    buffer: device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("inku backdrop readback"),
+                        size: row as u64 * h as u64,
+                        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                        mapped_at_creation: false,
+                    }),
+                    state: Arc::new(AtomicU8::new(IDLE)),
+                    serial: 0,
+                })
+                .collect();
+        }
+        let Some(slot) = self.slots.iter_mut().find(|s| s.state.load(Ordering::Acquire) == IDLE) else { return };
+        let (texture, _, _, row) = self.target.as_ref().expect("made above");
+        self.ctx.queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(uniforms));
+        let view = texture.create_view(&Default::default());
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku backdrop") });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("inku backdrop"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &self.bind, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo { buffer: &slot.buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(*row), rows_per_image: None } },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        self.ctx.queue.submit(Some(encoder.finish()));
+        self.serial += 1;
+        slot.serial = self.serial;
+        slot.state.store(WAITING, Ordering::Release);
+        let state = slot.state.clone();
+        slot.buffer.slice(..).map_async(wgpu::MapMode::Read, move |r| state.store(if r.is_ok() { MAPPED } else { FAILED }, Ordering::Release));
+    }
+}
+
+/// The background's state, owned by the canvas.
+pub(crate) struct Backdrop {
+    gpu: Option<Gpu>,
+    /// The GPU path failed for good: stay flat.
+    broken: bool,
+    shown: Option<(gdk::Texture, u32, u32, Vec<u8>)>,
+    /// Animation clock (seconds); it only runs while the background is drawn.
+    clock: f64,
+    last_us: i64,
+    /// Per-blob colours and the base colour: wanted (from the drawing) and shown, in OKLab.
+    goal: [[f32; 3]; BLOBS + 1],
+    cur: [[f32; 3]; BLOBS + 1],
+    stamp: u64,
+    palette_us: i64,
+    /// The per-drawing layout phase: wanted and shown (it glides).
+    seed_goal: f32,
+    seed: f32,
+    /// 0 = white glow (dark background) .. 1 = dark shadow (light background), gliding.
+    light: f32,
+    light_goal: bool,
+}
+
+impl Backdrop {
+    pub(crate) fn new() -> Self {
+        let lab = DEFAULT_PALETTE.map(|c| oklab([(c >> 16) as u8, (c >> 8) as u8, c as u8]));
+        let goal = blob_colours(&Palette { colours: lab, weights: [0.2; 5] });
+        Backdrop {
+            gpu: None,
+            broken: false,
+            shown: None,
+            clock: 0.0,
+            last_us: 0,
+            goal,
+            cur: goal,
+            stamp: 0,
+            palette_us: 0,
+            seed_goal: 0.0,
+            seed: 0.0,
+            light: 0.0,
+            light_goal: false,
+        }
+    }
+
+    /// Is it on (the canvas then redraws every frame while the window is active)?
+    pub(crate) fn running(&self) -> bool {
+        !self.broken && crate::settings::living_backdrop()
+    }
+
+    /// Called once per canvas frame, `now_us` being the frame clock's time. `busy`: a stroke or
+    /// another gesture is running (the background then yields to it).
+    pub(crate) fn step(&mut self, now_us: i64, place: &Placement, busy: bool, doc: &LayerStack) {
+        if !self.running() {
+            self.shown = None;
+            return;
+        }
+        if now_us == self.last_us {
+            return; // (another snapshot of the same frame)
+        }
+        let dt = if self.last_us == 0 { 0.0 } else { ((now_us - self.last_us) as f64 / 1e6).clamp(0.0, 0.1) as f32 };
+        self.last_us = now_us;
+
+        if self.gpu.is_none() {
+            let Some(ctx) = crate::gpu::shared_context() else { return }; // (not ready yet)
+            self.gpu = Gpu::new(ctx);
+            if self.gpu.is_none() {
+                self.broken = true;
+                return;
+            }
+        }
+        if !busy && now_us - self.palette_us >= PALETTE_US {
+            self.palette_us = now_us;
+            let stamp = doc.composite_stamp();
+            if stamp != self.stamp {
+                self.stamp = stamp;
+                if let Some(p) = palette_of(doc) {
+                    self.goal = blob_colours(&p);
+                }
+                self.seed_goal = (unit(doc.document_id() as f64 * 0.618) * 12.566) as f32;
+            }
+        }
+
+        self.clock += dt as f64;
+        let sec = self.clock;
+        let glide = |tau: f32| 1.0 - (-dt / tau).exp();
+        self.seed += (self.seed_goal - self.seed) * glide(1.5);
+        let seed = self.seed as f64;
+        // Each look parameter wanders slowly inside its range, on its own pace (50-170 s).
+        let wander = |k: f64, lo: f32, hi: f32| {
+            let (a, b) = (unit(k * 1.37), unit(k * 2.71));
+            let v = ((sec * std::f64::consts::TAU / (50.0 + 60.0 * a) + unit(k * 3.1) * 6.283 + seed * 0.9).sin()
+                + (sec * std::f64::consts::TAU / (80.0 + 90.0 * b) + unit(k * 4.9) * 6.283 + seed * 1.3).sin())
+                / 4.0
+                + 0.5;
+            lo + (hi - lo) * v as f32
+        };
+        let g = glide(wander(5.0, 3.0, 6.0));
+        for (c, goal) in self.cur.iter_mut().zip(&self.goal) {
+            for j in 0..3 {
+                c[j] += (goal[j] - c[j]) * g;
+            }
+        }
+        // Contrast rule, with hysteresis: a white glow on dark backgrounds, a dark shadow on light.
+        let l = self.cur[..BLOBS].iter().map(|c| c[0]).sum::<f32>() / BLOBS as f32 * 0.85;
+        self.light_goal = if self.light_goal { l > 0.52 } else { l > 0.62 };
+        self.light += ((self.light_goal as u8 as f32) - self.light) * glide(0.4);
+
+        let (w, h) = (((place.size.0 as f64 / DIV).ceil() as u32).clamp(2, MAX_SIDE), ((place.size.1 as f64 / DIV).ceil() as u32).clamp(2, MAX_SIDE));
+        let k = self.light;
+        let lab = |c: [f32; 3]| [c[0], c[1], c[2], 1.0];
+        // Glow: a near-white with a breath of the background's hue; shadow: a deep shade of it.
+        let base = self.cur[BLOBS];
+        let glow = [0.97 - 0.85 * k, base[1] * (0.25 + 0.25 * k), base[2] * (0.25 + 0.25 * k)];
+        let zoom = place.zoom.max(1e-6);
+        let mut u = Uniforms {
+            a: [w as f32, h as f32, (sec * 0.3) as f32, self.seed],
+            b: [wander(1.0, 0.55, 0.85), wander(2.0, 0.5, 1.6), wander(3.0, 0.15, 0.85), wander(4.0, 0.25, 0.8)],
+            c: [place.size.0 / w as f32, place.size.1 / h as f32, zoom, place.radius / zoom],
+            m: place.to_canvas.0,
+            d: [place.to_canvas.1[0], place.to_canvas.1[1], place.canvas.0 * 0.5, place.canvas.1 * 0.5],
+            glow: [glow[0], glow[1], glow[2], 0.2 + 0.1 * k],
+            e: [8.0 * k, 0.0, 30.0 + 4.0 * k, 0.0],
+            base: lab(base),
+            pal: [[0.0; 4]; BLOBS],
+        };
+        for (p, c) in u.pal.iter_mut().zip(&self.cur) {
+            *p = lab(*c);
+        }
+        let gpu = self.gpu.as_mut().expect("made above");
+        match gpu.collect() {
+            Ok(Some((w, h, px))) => {
+                let bytes = glib::Bytes::from(&px[..]);
+                let tex = gdk::MemoryTexture::new(w as i32, h as i32, gdk::MemoryFormat::R8g8b8a8, &bytes, w as usize * 4);
+                self.shown = Some((tex.upcast(), w, h, px));
+            }
+            Ok(None) => {}
+            Err(()) => {
+                crate::log::warn("living background readback failed; flat backdrop from now on");
+                self.broken = true;
+                self.gpu = None;
+                self.shown = None;
+                return;
+            }
+        }
+        gpu.submit(w, h, &u, busy);
+    }
+
+    /// The picture to stretch over the whole widget (linear filter), if the background is on.
+    pub(crate) fn texture(&self) -> Option<&gdk::Texture> {
+        self.shown.as_ref().map(|s| &s.0)
+    }
+
+    /// The background's colour at widget point (x, y) of a widget `size` big (as GSK's linear
+    /// upscale shows it), for the bits of backdrop drawn over the canvas's rounded corners.
+    pub(crate) fn color_at(&self, x: f64, y: f64, size: (f32, f32)) -> Option<(f32, f32, f32)> {
+        let (_, w, h, px) = self.shown.as_ref()?;
+        let (w, h) = (*w as i64, *h as i64);
+        let fx = (x / size.0.max(1.0) as f64 * w as f64 - 0.5).clamp(0.0, (w - 1) as f64);
+        let fy = (y / size.1.max(1.0) as f64 * h as f64 - 0.5).clamp(0.0, (h - 1) as f64);
+        let (x0, y0) = (fx.floor() as i64, fy.floor() as i64);
+        let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
+        let (tx, ty) = ((fx - x0 as f64) as f32, (fy - y0 as f64) as f32);
+        let at = |x: i64, y: i64, c: usize| px[((y * w + x) * 4) as usize + c] as f32 / 255.0;
+        let c = |i| {
+            let top = at(x0, y0, i) * (1.0 - tx) + at(x1, y0, i) * tx;
+            let bottom = at(x0, y1, i) * (1.0 - tx) + at(x1, y1, i) * tx;
+            top * (1.0 - ty) + bottom * ty
+        };
+        Some((c(0), c(1), c(2)))
+    }
+}
+
+/// A repeatable 0..1 value for `x`.
+fn unit(x: f64) -> f64 {
+    let mut h = (x * 1e4) as i64 as u64;
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
+    (h >> 11) as f64 / (1u64 << 53) as f64
+}
+
+fn lin(c: f32) -> f32 {
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+}
+
+#[cfg(test)]
+fn unlin(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
+}
+
+fn oklab(rgb: [u8; 3]) -> [f32; 3] {
+    let [r, g, b] = rgb.map(|c| lin(c as f32 / 255.0));
+    let l = (0.412_221_47 * r + 0.536_332_55 * g + 0.051_445_99 * b).cbrt();
+    let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b).cbrt();
+    let s = (0.088_302_46 * r + 0.281_718_85 * g + 0.629_978_7 * b).cbrt();
+    [
+        0.210_454_26 * l + 0.793_617_8 * m - 0.004_072_047 * s,
+        1.977_998_5 * l - 2.428_592_2 * m + 0.450_593_7 * s,
+        0.025_904_037 * l + 0.782_771_77 * m - 0.808_675_77 * s,
+    ]
+}
+
+/// OKLab -> linear sRGB (may be out of 0..1).
+fn linear_of([l, a, b]: [f32; 3]) -> [f32; 3] {
+    let l_ = (l + 0.396_337_78 * a + 0.215_803_76 * b).powi(3);
+    let m_ = (l - 0.105_561_346 * a - 0.063_854_17 * b).powi(3);
+    let s_ = (l - 0.089_484_18 * a - 1.291_485_5 * b).powi(3);
+    [
+        4.076_741_7 * l_ - 3.307_711_6 * m_ + 0.230_969_94 * s_,
+        -1.268_438 * l_ + 2.609_757_4 * m_ - 0.341_319_38 * s_,
+        -0.004_196_086_3 * l_ - 0.703_418_6 * m_ + 1.707_614_7 * s_,
+    ]
+}
+
+/// OKLab -> sRGB-encoded 0..1 (clamped).
+#[cfg(test)]
+fn srgb_of(lab: [f32; 3]) -> [f32; 3] {
+    linear_of(lab).map(unlin)
+}
+
+/// The drawing's main colours (OKLab) and the share of the canvas each covers.
+struct Palette {
+    colours: [[f32; 3]; 5],
+    weights: [f32; 5],
+}
+
+/// None while there is (almost) nothing painted.
+fn palette_of(doc: &LayerStack) -> Option<Palette> {
+    let (cw, ch) = (doc.width().max(1) as f64, doc.height().max(1) as f64);
+    let n = SAMPLE as f64;
+    let px = doc.sample_area(SAMPLE, SAMPLE, 1, move |x, y| ((x + 0.5) * cw / n, (y + 0.5) * ch / n));
+    palette_from_rgba(&px)
+}
+
+/// A small k-means in OKLab over premultiplied RGBA8 pixels; near-duplicate clusters merged.
+fn palette_from_rgba(px: &[u8]) -> Option<Palette> {
+    let points: Vec<[f32; 3]> = px
+        .chunks_exact(4)
+        .filter(|p| p[3] >= 64)
+        .map(|p| {
+            let un = |c: u8| ((c as u32 * 255 + p[3] as u32 / 2) / p[3] as u32).min(255) as u8;
+            oklab([un(p[0]), un(p[1]), un(p[2])])
+        })
+        .collect();
+    if points.len() < 8 {
+        return None;
+    }
+    let d2 = |a: &[f32; 3], b: &[f32; 3]| (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>();
+    // Seeds: the first point, then each time the point farthest from every seed so far, so a
+    // small accent colour gets its own cluster instead of being averaged away.
+    let mut centres = [points[0]; 5];
+    for k in 1..5 {
+        let far = points.iter().max_by(|a, b| {
+            let da = centres[..k].iter().map(|c| d2(a, c)).fold(f32::MAX, f32::min);
+            let db = centres[..k].iter().map(|c| d2(b, c)).fold(f32::MAX, f32::min);
+            da.total_cmp(&db)
+        });
+        centres[k] = *far.expect("not empty");
+    }
+    let mut counts = [0.0f32; 5];
+    for _ in 0..8 {
+        let mut sum = [[0.0f32; 3]; 5];
+        counts = [0.0; 5];
+        for p in &points {
+            let k = (0..5).min_by(|&i, &j| d2(p, &centres[i]).total_cmp(&d2(p, &centres[j]))).expect("five");
+            for i in 0..3 {
+                sum[k][i] += p[i];
+            }
+            counts[k] += 1.0;
+        }
+        for k in 0..5 {
+            if counts[k] > 0.0 {
+                centres[k] = sum[k].map(|s| s / counts[k]);
+            }
+        }
+    }
+    // Clusters of (nearly) one colour count as one.
+    for i in 0..5 {
+        for j in i + 1..5 {
+            if counts[i] > 0.0 && counts[j] > 0.0 && d2(&centres[i], &centres[j]) < 0.03 * 0.03 {
+                let (a, b) = if counts[i] >= counts[j] { (i, j) } else { (j, i) };
+                counts[a] += counts[b];
+                counts[b] = 0.0;
+            }
+        }
+    }
+    let total = counts.iter().sum::<f32>();
+    Some(Palette { colours: centres, weights: counts.map(|c| c / total) })
+}
+
+/// Each blob's colour, plus the base colour (last), from the palette, all in OKLab:
+/// * blobs per colour follow its coverage, softened (share^0.6) so a small accent still shows;
+/// * `harmonise` keeps every colour pleasant (see there).
+fn blob_colours(p: &Palette) -> [[f32; 3]; BLOBS + 1] {
+    let mean_l: f32 = (0..5).map(|i| p.colours[i][0] * p.weights[i]).sum();
+    // The accent hue: the most colourful colour that covers a noticeable share. A drawing
+    // without one gets a cool slate.
+    let accent = (0..5)
+        .filter(|&i| p.weights[i] >= 0.02)
+        .map(|i| (p.colours[i][1], p.colours[i][2]))
+        .max_by(|a, b| a.0.hypot(a.1).total_cmp(&b.0.hypot(b.1)))
+        .filter(|(a, b)| a.hypot(*b) > 0.03)
+        .unwrap_or((-0.01, -0.03));
+    let fix = |c| harmonise(c, mean_l, accent);
+    let mut order: Vec<usize> = (0..5).filter(|&i| p.weights[i] > 0.0).collect();
+    order.sort_by(|&a, &b| p.weights[b].total_cmp(&p.weights[a]));
+    let soft: Vec<f32> = order.iter().map(|&i| p.weights[i].powf(0.6)).collect();
+    let total: f32 = soft.iter().sum();
+    let mut out = [[0.0; 3]; BLOBS + 1];
+    for (blob, colour) in out[..BLOBS].iter_mut().enumerate() {
+        let q = (blob as f32 + 0.5) / BLOBS as f32 * total;
+        let mut cum = 0.0;
+        let pick = order.iter().zip(&soft).find(|(_, w)| {
+            cum += **w;
+            cum >= q
+        });
+        *colour = fix(p.colours[*pick.map_or(order.last().expect("one colour at least"), |(i, _)| i)]);
+    }
+    let mut base = [0.0; 3];
+    for i in 0..5 {
+        for j in 0..3 {
+            base[j] += p.colours[i][j] * p.weights[i];
+        }
+    }
+    // The base (what shows between blobs) is a deeper, quieter version of the mean.
+    let base = fix(base);
+    out[BLOBS] = [base[0] * 0.65, base[1] * 0.7, base[2] * 0.7];
+    out
+}
+
+/// Colour rules that keep the background good-looking whatever the drawing:
+/// * lightness pushed away from the canvas's average (the canvas stands out), then kept in a
+///   comfortable middle band: never pure black, never glaring white;
+/// * greys pick up a breath of the accent hue (an analogous, unified scheme instead of flat grey);
+/// * chroma capped (no neon glare), and out-of-gamut colours brought in by lowering chroma
+///   only, so the hue never shifts.
+fn harmonise([l, a, b]: [f32; 3], canvas_l: f32, (ha, hb): (f32, f32)) -> [f32; 3] {
+    let l = (l + ((1.0 - canvas_l) - l) * CONTRAST_PULL).clamp(0.25, 0.8);
+    let mut c = a.hypot(b);
+    let (mut da, mut db) = if c > 1e-4 { (a / c, b / c) } else { (0.0, 0.0) };
+    const GREY: f32 = 0.04;
+    if c < GREY {
+        let hc = ha.hypot(hb).max(1e-4);
+        let t = 1.0 - c / GREY; // how grey it is
+        let (ma, mb) = (da * c + ha / hc * 0.035 * t, db * c + hb / hc * 0.035 * t);
+        c = ma.hypot(mb);
+        (da, db) = if c > 1e-4 { (ma / c, mb / c) } else { (0.0, 0.0) };
+    }
+    c = c.min(0.17);
+    let in_gamut = |c: f32| linear_of([l, da * c, db * c]).iter().all(|v| (-1e-3..=1.0 + 1e-3).contains(v));
+    if !in_gamut(c) {
+        let (mut lo, mut hi) = (0.0, c);
+        for _ in 0..12 {
+            let mid = (lo + hi) * 0.5;
+            if in_gamut(mid) { lo = mid } else { hi = mid }
+        }
+        c = lo;
+    }
+    [l, da * c, db * c]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oklab_round_trips() {
+        for c in [[255u8, 94, 91], [0, 229, 255], [26, 26, 46], [255, 255, 255]] {
+            let back = srgb_of(oklab(c));
+            for i in 0..3 {
+                assert!((back[i] * 255.0 - c[i] as f32).abs() < 1.0, "{c:?} -> {back:?}");
+            }
+        }
+    }
+
+    /// The shader builds and renders come back through the async readback, in colour.
+    #[test]
+    fn renders_and_reads_back() {
+        crate::gpu::initialize_async();
+        let started = std::time::Instant::now();
+        while !crate::gpu::initialization_finished() && started.elapsed().as_secs() < 20 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let Some(ctx) = crate::gpu::shared_context() else {
+            eprintln!("no GPU: skipping");
+            return;
+        };
+        let mut gpu = Gpu::new(ctx).expect("pipeline builds");
+        let red = oklab([255, 94, 91]);
+        let mut u: Uniforms = bytemuck::Zeroable::zeroed();
+        u.a = [32.0, 18.0, 3.0, 1.0];
+        u.b = [0.55, 1.0, 0.5, 0.5];
+        u.c = [1.0, 1.0, 1.0, 0.0];
+        u.m = [1.0, 0.0, 0.0, 1.0];
+        u.e = [0.0, 0.0, 1.0, 0.0];
+        u.base = [red[0] * 0.6, red[1] * 0.6, red[2] * 0.6, 1.0];
+        u.pal = [[red[0], red[1], red[2], 1.0]; BLOBS];
+        for _ in 0..RING + 1 {
+            gpu.submit(32, 18, &u, false); // (the ring is full after RING: the last is skipped)
+        }
+        let px = loop {
+            if let Some((w, h, px)) = gpu.collect().expect("no readback failure") {
+                assert_eq!((w, h, px.len()), (32, 18, 32 * 18 * 4));
+                break px;
+            }
+            assert!(started.elapsed().as_secs() < 30, "readback never landed");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        };
+        let (r, g) = px.chunks_exact(4).fold((0u64, 0u64), |(r, g), p| (r + p[0] as u64, g + p[1] as u64));
+        assert!(r > g * 3 / 2, "a red palette paints red: r {r} g {g}");
+    }
+
+    fn paper_with_red(red_every: usize) -> Vec<u8> {
+        let mut px = Vec::new();
+        for i in 0..1000 {
+            px.extend_from_slice(if i % red_every == 0 { &[220, 30, 40, 255] } else { &[250, 250, 250, 255] });
+        }
+        px
+    }
+
+    #[test]
+    fn blobs_follow_coverage_yet_keep_an_accent() {
+        let red = oklab([220, 30, 40]);
+        let is_red = |c: &[f32; 3]| c[1] > 0.1; // (lightness is pulled, the hue is not)
+        // 10% red on white paper: most blobs paper, at least one red.
+        let blobs = blob_colours(&palette_from_rgba(&paper_with_red(10)).expect("painted"));
+        let reds = blobs[..BLOBS].iter().filter(|c| is_red(c)).count();
+        assert!((1..=3).contains(&reds), "{reds} red blobs of {BLOBS}");
+        assert!(red[1] > 0.1);
+        // Half red: about half the blobs.
+        let blobs = blob_colours(&palette_from_rgba(&paper_with_red(2)).expect("painted"));
+        let reds = blobs[..BLOBS].iter().filter(|c| is_red(c)).count();
+        assert!((3..=5).contains(&reds), "{reds} red blobs of {BLOBS}");
+        // White paper makes a darker background than the paper itself.
+        assert!(blobs.iter().all(|c| c[0] < 0.9));
+        assert!(palette_from_rgba(&[0; 400 * 4]).is_none()); // nothing painted
+    }
+
+    #[test]
+    fn harmonised_colours_are_calm_in_gamut_and_tinted() {
+        let accent = (0.15, 0.06); // a red
+        for c in [[255u8, 0, 0], [0, 255, 0], [0, 0, 255], [255, 0, 255], [255, 255, 255], [0, 0, 0], [128, 128, 128]] {
+            for canvas_l in [0.0, 0.5, 1.0] {
+                let h = harmonise(oklab(c), canvas_l, accent);
+                assert!((0.25..=0.8).contains(&h[0]), "{c:?}: L {}", h[0]);
+                assert!(h[1].hypot(h[2]) <= 0.17 + 1e-4, "{c:?}: chroma");
+                assert!(linear_of(h).iter().all(|v| (-2e-3..=1.002).contains(v)), "{c:?} out of gamut: {h:?}");
+            }
+        }
+        // Pure grey takes the accent's hue, faintly.
+        let g = harmonise(oklab([128, 128, 128]), 0.5, accent);
+        let c = g[1].hypot(g[2]);
+        assert!(c > 0.02 && c < 0.05 && g[1] > 0.0, "{g:?}");
+        // A saturated colour keeps its hue while its chroma is capped.
+        let blue = oklab([0, 0, 255]);
+        let h = harmonise(blue, 0.5, accent);
+        let angle = |c: [f32; 3]| c[2].atan2(c[1]);
+        assert!((angle(h) - angle(blue)).abs() < 1e-3);
+    }
+}

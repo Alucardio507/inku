@@ -225,6 +225,15 @@ pub fn set_diagnostic_log(enabled: bool) {
     set_value("app.diagnostic_log".into(), enabled.then(|| "true".to_string()));
 }
 
+/// The living background behind the canvas (see backdrop.rs). On by default.
+pub fn living_backdrop() -> bool {
+    with_store(|s| parse_bool(s.get("app.living_backdrop"), true))
+}
+
+pub fn set_living_backdrop(enabled: bool) {
+    set_value("app.living_backdrop".into(), (!enabled).then(|| "false".to_string()));
+}
+
 pub fn show_version_in_title() -> bool {
     with_store(|s| parse_bool(s.get("app.show_version_in_title"), false))
 }
