@@ -209,7 +209,7 @@ pub fn set_performance_overlay(enabled: bool) {
 /// Hovering the pen or mouse over the window asks the desktop to give it the keyboard focus,
 /// so shortcuts work at once when coming back from another app. On by default.
 pub fn focus_on_hover() -> bool {
-    with_store(|s| parse_bool(s.get("app.focus_on_hover"), true))
+    with_store(|s| parse_bool(s.get("app.focus_on_hover"), false))
 }
 
 pub fn set_focus_on_hover(enabled: bool) {
