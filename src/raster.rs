@@ -1,4 +1,4 @@
-//! Exact, gap-free rasterisation of "a square swept from one place/size to another".
+//! Exact, gap-free raster of a square swept between two places/sizes
 //!
 //! The old code stamped many squares along each segment. Here the swept shape
 //! (the union of linearly interpolated squares = the convex hull of the two end

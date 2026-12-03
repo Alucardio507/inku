@@ -46,6 +46,12 @@ const CSS: &str = "
 .ink-fx {
     color: #ececef;
 }
+.ink-fx scale.ink-fx-snap marks mark indicator {
+    min-height: 7px;
+    min-width: 2px;
+    color: alpha(white, 0.75);
+    background-color: alpha(white, 0.75);
+}
 .ink-fx-notch, .ink-fx-body {
     background-color: #26262b;
     border: 1px solid alpha(white, 0.09);
@@ -433,6 +439,31 @@ fn build_field(def: &'static ParamDef, start: Value, min_side: f64) -> Field {
             if let Value::Num(v) = start {
                 scale.set_value(v);
             }
+            // A slider with a neutral middle (no hue change, -% / +%, the canvas's centre) shows
+            // a bar there, and a drag sticks to it when it comes near.
+            let points = snap_points(def.key, min, top);
+            if !points.is_empty() {
+                scale.add_css_class("ink-fx-snap");
+                for &p in &points {
+                    scale.add_mark(p, gtk::PositionType::Bottom, None);
+                }
+                let reach = (top - min) * SLIDER_SNAP;
+                scale.connect_change_value(move |r, scroll, v| {
+                    // (Only drags and clicks stick: the arrow keys must be able to step off it.)
+                    if scroll != gtk::ScrollType::Jump {
+                        return glib::Propagation::Proceed;
+                    }
+                    match points.iter().find(|&&p| (v - p).abs() <= reach) {
+                        Some(&p) => {
+                            if r.value() != p {
+                                r.set_value(p);
+                            }
+                            glib::Propagation::Stop
+                        }
+                        None => glib::Propagation::Proceed,
+                    }
+                });
+            }
             // The number next to it shares the slider's adjustment: type a value, or drag.
             let digits: u32 = if step >= 1.0 { 0 } else if step >= 0.1 { 1 } else { 2 };
             let spin = gtk::SpinButton::new(Some(&scale.adjustment()), step, digits);
@@ -566,6 +597,32 @@ fn build_field(def: &'static ParamDef, start: Value, min_side: f64) -> Field {
 
 /// How close (degrees) an angle slider must be to a cardinal direction to stick to it.
 const ANGLE_SNAP: f64 = 5.0;
+
+/// How close a number slider must be to its middle (as a share of its range) to stick to it.
+const SLIDER_SNAP: f64 = 0.025;
+
+/// Where a number slider has a neutral middle it sticks to: zero when it runs from negative to
+/// positive (a hue shift, -% / +%), 50% for a centre, 1 for a gamma.
+fn snap_points(key: &str, min: f64, max: f64) -> Vec<f64> {
+    let middle = match key {
+        "cx" | "cy" => Some(50.0),
+        "gamma" => Some(1.0),
+        _ if min < 0.0 && max > 0.0 => Some(0.0),
+        _ => None,
+    };
+    middle.filter(|m| (min..=max).contains(m)).into_iter().collect()
+}
+
+/// The effect's centre, if it has one showing (its "cx" and "cy" settings, in % of the canvas).
+fn centre_of(fields: &[Field]) -> Option<(f64, f64)> {
+    let get = |key: &str| {
+        fields.iter().find(|f| f.def.key == key && is_shown(fields, f)).and_then(|f| match f.input.value() {
+            Value::Num(n) => Some(n / 100.0),
+            _ => None,
+        })
+    };
+    Some((get("cx")?, get("cy")?))
+}
 
 /// The list of effects as compact chips under their headings, `per_line` to a row. `on_pick` is
 /// called with the chip clicked and its effect; `current` (if any) is lit. Used by the bar's name
@@ -750,6 +807,8 @@ impl Session {
         if let Some(token) = self.cancel_token.borrow_mut().take() {
             token.cancel();
         }
+        self.canvas.connect_effect_centre(None);
+        self.canvas.set_effect_centre(None);
         // The bar slides away (and is taken out once it has), while everything else wakes at once.
         if slide {
             self.shell.set_sensitive(false);
@@ -775,6 +834,7 @@ impl Session {
 /// The settings changed: show the effect with them at once. (While one is being worked out the
 /// changes pile up and the next run takes the latest, so dragging a slider never queues work.)
 fn changed(s: &Rc<Session>) {
+    s.canvas.set_effect_centre(centre_of(&s.fields));
     s.revision.set(s.revision.get() + 1);
     if let Some(token) = s.cancel_token.borrow().as_ref() {
         token.cancel();
@@ -1251,6 +1311,24 @@ fn open_inner(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64,
         if slide {
             glib::idle_add_local_once(move || shell.set_reveal_child(true));
         }
+    }
+
+    {
+        // Effects with a centre: a handle on the canvas shows it, and dragging it (pen or mouse)
+        // moves the "Centre X / Y" sliders with it.
+        let weak: Weak<Session> = Rc::downgrade(&s);
+        canvas.connect_effect_centre(Some(Rc::new(move |u, v| {
+            let Some(s) = weak.upgrade() else { return };
+            for f in s.fields.iter() {
+                let n = match f.def.key {
+                    "cx" => u,
+                    "cy" => v,
+                    _ => continue,
+                };
+                f.input.set(Value::Num(n * 100.0));
+            }
+        })));
+        canvas.set_effect_centre(centre_of(&s.fields));
     }
 
     ACTIVE.with(|a| *a.borrow_mut() = Some(s.clone()));

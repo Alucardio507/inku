@@ -238,6 +238,8 @@ pub(crate) enum Mode {
     /// Ctrl+Alt + press and drag: the pointer is locked in place and its movement sets the
     /// brush size (see `Resize`).
     Resize,
+    /// Dragging the centre handle of an effect that has one (zoom / spin blur, twirl...).
+    Centre,
 }
 
 /// A brush resize by dragging (Ctrl+Alt + press). The brush stays put at `anchor`; the pointer's
@@ -332,6 +334,11 @@ pub(crate) struct State {
     transform: Option<Transform>,
     /// An effect's pop-up is open (its preview is an open edit of one layer): nothing may draw.
     effect_active: bool,
+    /// The centre of the effect being set up, as fractions (0..=1) of the canvas's width and
+    /// height, for effects that have one: a handle shows there and the pen or mouse moves it.
+    effect_centre: Option<(f64, f64)>,
+    /// The handle was dragged here: the effect bar is told (outside the state borrow).
+    centre_moved: Option<(f64, f64)>,
     /// What Ctrl+C / Ctrl+X kept (it outlives the drawing: it can be pasted into another one).
     clip: Option<Clip>,
     /// Shift is held (free, non-uniform scaling).
@@ -347,6 +354,8 @@ pub(crate) struct State {
     mode: Mode,
     /// The Ctrl+Alt+drag brush resize in progress (`Some` exactly while `mode` is `Resize`).
     resize: Option<Resize>,
+    /// The mouse pointer is locked where a resize began (Wayland), so it is still there after it.
+    pointer_lock: Option<crate::pointer_lock::PointerLock>,
     button: u32, // button that started the current Draw/Pan
     space: bool,
     pan_anchor: (f64, f64), // canvas point that was under the pointer when the pan began
@@ -843,6 +852,8 @@ impl State {
             cursor_node: RefCell::new(None),
             transform: None,
             effect_active: false,
+            effect_centre: None,
+            centre_moved: None,
             clip: None,
             shift: false,
             xform_action: None,
@@ -850,6 +861,7 @@ impl State {
             pulses: Vec::new(),
             mode: Mode::Idle,
             resize: None,
+            pointer_lock: None,
             button: 0,
             space: false,
             pan_anchor: (0.0, 0.0),
@@ -865,11 +877,13 @@ impl State {
 
     /// Smallest and largest brush-size multiplier for a tool: from a 1px brush up to one that
     /// covers the whole canvas with some margin (and no further, that would be pointless).
-    /// "Brush size" is the tool's default width, i.e. what the mouse draws with.
+    /// "Brush size" is the tool's default width, i.e. what the mouse draws with. The cap is set by
+    /// the canvas's diagonal, not its longest side: a round brush's diameter must span the
+    /// diagonal for one dab in the middle to reach all four corners.
     fn scale_range(&self, tool: Tool) -> (f64, f64) {
         let base = tool.style().default_width;
-        let canvas = self.doc.width().max(self.doc.height()) as f64;
-        let limit = (canvas * 1.1 + 32.0).max(base);
+        let diagonal = (self.doc.width() as f64).hypot(self.doc.height() as f64);
+        let limit = (diagonal * 1.1 + 32.0).max(base);
         (1.0 / base, limit / base)
     }
 
@@ -1124,6 +1138,18 @@ impl State {
         self.button = 1;
     }
 
+    /// A locked pointer's movement during a resize (polled once per frame). True if the size may
+    /// have changed.
+    fn pump_resize(&mut self) -> bool {
+        let (Some(lock), Some(r)) = (self.pointer_lock.as_ref(), self.resize) else { return false };
+        let (dx, dy) = lock.take_motion();
+        if dx == 0.0 && dy == 0.0 {
+            return false;
+        }
+        self.resize_drag(r.last.0 + dx, r.last.1 + dy);
+        true
+    }
+
     /// The pointer moved during a resize: the knob moves with it (it stops at the biggest size
     /// but follows the pointer back at once), and the brush takes the size the knob stands for.
     fn resize_drag(&mut self, x: f64, y: f64) {
@@ -1142,6 +1168,60 @@ impl State {
         let (tool, px, base) = (r.tool, r.px_at(len), r.base);
         self.resize = Some(r);
         self.set_scale(tool, px / base);
+    }
+
+    /// The effect's centre handle follows the pointer (kept on the canvas).
+    fn centre_drag(&mut self, x: f64, y: f64) {
+        let (cx, cy) = self.view.to_canvas(x, y);
+        let (w, h) = (self.doc.width().max(1) as f64, self.doc.height().max(1) as f64);
+        let c = ((cx / w).clamp(0.0, 1.0), (cy / h).clamp(0.0, 1.0));
+        if self.effect_centre != Some(c) {
+            self.effect_centre = Some(c);
+            self.centre_moved = Some(c);
+        }
+    }
+
+    /// The effect's centre handle: a ring with a dot and four short arms, dark-edged so it reads
+    /// on any picture. Brighter while it is being dragged.
+    fn draw_effect_centre(&self, snap: &gtk::Snapshot) {
+        let Some((u, v)) = self.effect_centre else { return };
+        if !self.effect_active {
+            return;
+        }
+        let (w, h) = (self.doc.width() as f64, self.doc.height() as f64);
+        let (x, y) = self.view.to_screen(u * w, v * h);
+        let (x, y) = (x as f32, y as f32);
+        let active = self.mode == Mode::Centre;
+        let white = gdk::RGBA::new(1.0, 1.0, 1.0, if active { 1.0 } else { 0.9 });
+        let dark = gdk::RGBA::new(0.0, 0.0, 0.0, 0.55);
+        let accent = gdk::RGBA::new(ACCENT.0, ACCENT.1, ACCENT.2, 1.0);
+        let ring = |rad: f32, width: f32, c: &gdk::RGBA| {
+            let outer = rad + width * 0.5;
+            let r = graphene::Rect::new(x - outer, y - outer, 2.0 * outer, 2.0 * outer);
+            snap.append_border(&gsk::RoundedRect::from_rect(r, outer), &[width; 4], &[*c, *c, *c, *c]);
+        };
+        let rad = if active { 12.0 } else { 10.0 };
+        ring(rad, 4.0, &dark);
+        ring(rad, 2.0, if active { &accent } else { &white });
+        // Arms: from just outside the ring, outwards (dark under, light on top).
+        let (a0, a1) = (rad + 3.0, rad + 11.0);
+        for (dx, dy) in [(1.0f32, 0.0f32), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+            let arm = |thick: f32, c: &gdk::RGBA| {
+                let (x0, x1) = (x + dx * a0, x + dx * a1);
+                let (y0, y1) = (y + dy * a0, y + dy * a1);
+                let r = graphene::Rect::new(
+                    x0.min(x1) - thick * 0.5,
+                    y0.min(y1) - thick * 0.5,
+                    (x1 - x0).abs() + thick,
+                    (y1 - y0).abs() + thick,
+                );
+                snap.append_color(c, &r);
+            };
+            arm(4.0, &dark);
+            arm(2.0, &white);
+        }
+        rounded(snap, graphene::Rect::new(x - 3.0, y - 3.0, 6.0, 6.0), 3.0, &dark);
+        rounded(snap, graphene::Rect::new(x - 2.0, y - 2.0, 4.0, 4.0), 2.0, &white);
     }
 
     /// Hand the GPU brush results of the running stroke to the canvas's resident tiles (stage 2 of
@@ -1175,6 +1255,13 @@ impl State {
         }
         match button {
             // An effect is being set up: the picture can be moved about, never drawn on.
+            // An effect with a centre: the left button (pen tip) puts the centre where it
+            // touches, and drags it from there.
+            1 if self.effect_active && self.effect_centre.is_some() && !self.space => {
+                self.mode = Mode::Centre;
+                self.button = button;
+                self.centre_drag(x, y);
+            }
             1 | 2 if self.effect_active => {
                 self.view.settle(); // (a glide would fight the hand)
                 self.pan_anchor = self.view.to_canvas(x, y);
@@ -1223,14 +1310,18 @@ impl State {
     fn motion(&mut self, samples: &[Sample]) {
         let Some(&(x, y, _)) = samples.last() else { return };
         if self.mode == Mode::Resize {
-            // The brush stays where the gesture began; only the knob follows the pointer.
-            self.resize_drag(x, y);
+            // The brush stays where the gesture began; only the knob follows the pointer. (A
+            // locked pointer reports its movement as relative motion instead: see `pump_resize`.)
+            if self.pointer_lock.is_none() {
+                self.resize_drag(x, y);
+            }
             return;
         }
         self.pointer = (x, y);
         self.inside = true;
         match self.mode {
             Mode::Idle | Mode::Resize => {}
+            Mode::Centre => self.centre_drag(x, y),
             Mode::Draw => {
                 let State { doc, view, stroke, pressure, .. } = self;
                 if let Some(s) = stroke.as_mut() {
@@ -1281,7 +1372,11 @@ impl State {
         }
         let (was_draw, was_lasso, was_xform) = (self.mode == Mode::Draw, self.mode == Mode::Lasso, self.mode == Mode::Xform);
         let was_resize = self.mode == Mode::Resize;
+        let was_centre = self.mode == Mode::Centre;
         self.mode = Mode::Idle;
+        if was_centre {
+            return false; // (the handle stays where it was let go)
+        }
         // GPU brush results are read back asynchronously: write the last ones into the document
         // before `end_stroke` turns what changed into a history step.
         self.apply_gpu_stroke();
@@ -1295,7 +1390,13 @@ impl State {
         }
         self.tile_cache.gpu_stroke_ended();
         if was_resize {
-            self.resize = None; // the size stays; the brush goes back to following the pointer
+            // The size stays; the brush goes back to following the pointer, which is let go
+            // right where the resize began (a locked pointer never left it).
+            if let Some(r) = self.resize.take() {
+                if self.pointer_lock.take().is_some() {
+                    self.pointer = r.anchor;
+                }
+            }
             return false;
         }
         if was_xform {
@@ -1324,7 +1425,7 @@ impl State {
     fn drop_stale_gesture(&mut self, pressure: Option<f64>, held: bool) -> bool {
         let stale = match (self.mode, pressure) {
             (Mode::Idle, _) => false,
-            (Mode::Draw | Mode::Lasso | Mode::Xform | Mode::Resize, Some(p)) => p <= 0.0, // pen: no pressure = tip is not touching
+            (Mode::Draw | Mode::Lasso | Mode::Xform | Mode::Resize | Mode::Centre, Some(p)) => p <= 0.0, // pen: no pressure = tip is not touching
             (Mode::Pan, Some(_)) => false,     // pen barrel-button pan: pressure says nothing
             (_, None) => !held,                // mouse: the button mask is reliable
         };
@@ -1901,6 +2002,9 @@ impl State {
     fn cursor_spec(&self) -> Option<(f64, f64, i32, f64)> {
         if !self.inside || self.space || self.picking || self.mode == Mode::Pan || self.transform.is_some() {
             return None;
+        }
+        if self.effect_active && self.effect_centre.is_some() {
+            return None; // (the system crosshair points at where the centre would go)
         }
         let (st, pressure) = if self.mode == Mode::Draw {
             let st = self.stroke.as_ref().map_or_else(|| self.style(self.tool), |s| s.style());
@@ -3349,6 +3453,8 @@ mod imp {
         pub(crate) on_preview: RefCell<Vec<Rc<dyn Fn()>>>,
         /// Called with the pointer position (widget coordinates) on a right click.
         pub(crate) on_color: RefCell<Option<Rc<dyn Fn(f64, f64)>>>,
+        /// Called with the new centre (fractions of the canvas) when the effect handle is dragged.
+        pub(crate) on_effect_centre: RefCell<Option<Rc<dyn Fn(f64, f64)>>>,
         /// A coalesced title refresh is already scheduled (see `notify_title_soon`).
         pub(crate) title_pending: std::cell::Cell<bool>,
         /// A scripted benchmark drives the canvas: real pointer events are ignored.
@@ -3357,7 +3463,7 @@ mod imp {
 
     impl Default for InkCanvas {
         fn default() -> Self {
-            Self { state: RefCell::new(State::new()), on_change: RefCell::new(None), on_tool: RefCell::new(Vec::new()), on_view: RefCell::new(Vec::new()), on_preview: RefCell::new(Vec::new()), on_color: RefCell::new(None), title_pending: std::cell::Cell::new(false), scripted: std::cell::Cell::new(false) }
+            Self { state: RefCell::new(State::new()), on_change: RefCell::new(None), on_tool: RefCell::new(Vec::new()), on_view: RefCell::new(Vec::new()), on_preview: RefCell::new(Vec::new()), on_color: RefCell::new(None), on_effect_centre: RefCell::new(None), title_pending: std::cell::Cell::new(false), scripted: std::cell::Cell::new(false) }
         }
     }
 
@@ -3398,9 +3504,10 @@ mod imp {
             obj.add_tick_callback(move |w, clock| {
                 // (the transform's marching ants and the short messages animate too)
                 let now = glib::monotonic_time();
-                let (animate, pumped) = {
+                let (animate, pumped, resized) = {
                     let mut st = w.imp().state.borrow_mut();
                     let pumped = st.pump_stroke();
+                    let resized = st.pump_resize();
                     // Wheel zoom / roll gliding to its destination (see `View::step`).
                     let reach = (w.width() as f64).hypot(w.height() as f64);
                     let gliding = st.view.step(clock.frame_time(), reach);
@@ -3409,8 +3516,11 @@ mod imp {
                     // (the eyedropper's overlay fades in over its first moments)
                     let fading = st.picking && (st.picking_since == 0 || (now - st.picking_since) as f32 / 1_000_000.0 < PICKER_FADE_IN + 0.05);
                     let animate = st.doc.selection().is_active() || st.transform.is_some() || st.notice.is_some() || !st.pulses.is_empty() || fading || st.hint.live || st.mode == Mode::Resize;
-                    (animate || gliding, pumped)
+                    (animate || gliding, pumped, resized)
                 };
+                if resized {
+                    w.notify_tool_changed(); // the dock's size slider follows
+                }
                 if animate || pumped {
                     w.queue_draw();
                 } else {
@@ -3478,6 +3588,7 @@ mod imp {
             st.draw_scene(snapshot, (0.0, 0.0, w as f32, h as f32));
             st.draw_pulses(snapshot);
             st.draw_offscreen_hint(snapshot, (w, h));
+            st.draw_effect_centre(snapshot);
             if st.transform.is_some() {
                 let hud = obj.create_pango_layout(None);
                 st.draw_transform(snapshot, &hud, (w, h));
@@ -3567,6 +3678,7 @@ mod imp {
             let mut right_hold_generation = None;
             let mut finish_right_pick = false;
             let resized;
+            let centre_moved;
             {
                 let mut st = self.state.borrow_mut();
                 let now = glib::monotonic_time();
@@ -3701,6 +3813,10 @@ mod imp {
                             }
                             if b.button() == 1 && resize_keys && st.can_start_resize() {
                                 st.begin_resize(wx, wy, eraser); // Ctrl+Alt+press: lock the brush, drag to resize
+                                if !pen {
+                                    // The mouse pointer stays put too, so it is still here after.
+                                    st.pointer_lock = crate::pointer_lock::PointerLock::lock(&*self.obj(), wx, wy);
+                                }
                             } else {
                                 st.press(b.button(), wx, wy, pressure_now(), eraser);
                             }
@@ -3744,8 +3860,15 @@ mod imp {
                 }
                 tool_changed = before != (st.color, st.picking, st.tool, st.selecting, st.doc.layer_count(), st.hover_eraser);
                 resized = was_resizing || st.mode == Mode::Resize; // the size may have changed
+                centre_moved = st.centre_moved.take();
             }
             let obj = self.obj();
+            if let Some((u, v)) = centre_moved {
+                let f = self.on_effect_centre.borrow().clone();
+                if let Some(f) = f {
+                    f(u, v);
+                }
+            }
             if let Some(generation) = right_hold_generation {
                 let weak = obj.downgrade();
                 glib::timeout_add_local_once(std::time::Duration::from_millis(RIGHT_HOLD_MS), move || {
@@ -4107,6 +4230,7 @@ impl InkCanvas {
                 (Mode::Pan, _) => "grabbing",
                 (_, true) => "grab",
                 _ if st.picking => "crosshair",
+                _ if st.effect_active && st.effect_centre.is_some() => "crosshair",
                 _ if st.transform.is_some() => st.transform_cursor(),
                 _ => "none",
             }
@@ -4239,7 +4363,7 @@ impl InkCanvas {
         self.notify_view_changed();
     }
 
-    /// Mirror the view: horizontally (M) or vertically (Shift+M), around the cursor when it is over
+    /// Mirror the view: horizontally (H) or vertically (Shift+H), around the cursor when it is over
     /// the canvas, else around the canvas's own middle. Ignored mid-gesture.
     pub fn flip(&self, horizontal: bool) {
         {
@@ -4392,14 +4516,22 @@ impl InkCanvas {
         true
     }
 
-    /// Replace the whole document (open). History starts fresh; the view is re-centred.
+    /// Replace the whole document. History starts fresh; the view is re-centred and upright.
     pub fn replace(&self, data: doc::StackData) {
-        self.replace_doc(LayerStack::from_data(data));
+        self.replace_doc(LayerStack::from_data(data), false);
+    }
+
+    /// Open a document (Ctrl+E): like `replace`, but the camera carries over: the roll and the
+    /// mirrors stay as they were, and the new drawing is framed like the old one was (the same
+    /// relative spot of the canvas in the middle of the window, at the same size relative to
+    /// "fit"). A fitted view stays fitted.
+    pub fn open_document(&self, data: doc::StackData) {
+        self.replace_doc(LayerStack::from_data(data), true);
     }
 
     /// Ctrl+N / Ctrl+Shift+N: a clean, blank canvas. Brush sizes are kept.
     pub fn new_blank(&self, w: i32, h: i32) {
-        self.replace_doc(LayerStack::with_paper(w, h));
+        self.replace_doc(LayerStack::with_paper(w, h), false);
     }
 
     /// E: switch between the pen and eraser. From Blend, E selects the eraser. Not mid-stroke.
@@ -5042,6 +5174,7 @@ impl InkCanvas {
                 None => false,
             };
             st.effect_active = false;
+            st.effect_centre = None;
             if keep && !changed {
                 st.say("The effect changed nothing");
             }
@@ -5054,6 +5187,29 @@ impl InkCanvas {
         }
         self.notify_tool_changed();
         changed
+    }
+
+    /// The effect being set up has a centre at (u, v), fractions of the canvas (`None`: it has
+    /// none, or the setting that uses it is not picked). A handle shows there for the pen or mouse.
+    pub fn set_effect_centre(&self, centre: Option<(f64, f64)>) {
+        let changed = {
+            let mut st = self.imp().state.borrow_mut();
+            let centre = centre.filter(|_| st.effect_active);
+            let changed = st.effect_centre != centre;
+            if st.mode != Mode::Centre {
+                st.effect_centre = centre; // (mid-drag, the handle is the source of truth)
+            }
+            changed
+        };
+        if changed {
+            self.refresh_cursor();
+            self.queue_draw();
+        }
+    }
+
+    /// Be told when the effect's centre handle is dragged (fractions of the canvas). One listener.
+    pub fn connect_effect_centre(&self, f: Option<Rc<dyn Fn(f64, f64)>>) {
+        *self.imp().on_effect_centre.borrow_mut() = f;
     }
 
     /// An effect is being set up: the drawing is locked until it is applied or cancelled.
@@ -5232,9 +5388,18 @@ impl InkCanvas {
         format!("{}; {}", st.doc.memory_split(), st.tile_cache.memory_split())
     }
 
-    fn replace_doc(&self, doc: LayerStack) {
+    fn replace_doc(&self, doc: LayerStack, keep_view: bool) {
         {
             let mut st = self.imp().state.borrow_mut();
+            let (w, h) = (self.width(), self.height());
+            // How the old drawing was framed, as fractions of the canvas and of "fit", so the new
+            // one can be framed alike whatever its size (`None`: fitted, or nothing to keep).
+            st.view.settle();
+            let framing = (keep_view && !st.fit && st.view_ready && w > 0 && h > 0).then(|| {
+                let (ow, oh) = (st.doc.width() as f64, st.doc.height() as f64);
+                let (cx, cy) = st.view.to_canvas(w as f64 * 0.5, h as f64 * 0.5);
+                (cx / ow, cy / oh, st.view.zoom / st.exact_fit(w, h))
+            });
             // The old drawing (every tile, texture and undo patch) is freed right here.
             st.doc = doc;
             st.tile_cache.clear();
@@ -5245,11 +5410,23 @@ impl InkCanvas {
             st.sel_cache = None;
             let (cw, ch) = (st.doc.width() as f64, st.doc.height() as f64);
             st.view.set_canvas(cw, ch); // zoom limits follow the canvas size
-            st.view.set_angle(0.0); // a new drawing opens upright
+            if !keep_view {
+                st.view.set_angle(0.0); // a new drawing opens upright
+            }
             st.saved_id = st.doc.state_id();
             st.mode = Mode::Idle;
             st.stroke = None;
-            st.fit_view(self.width(), self.height()); // every new drawing opens fitted
+            match framing {
+                Some((u, v, rel)) => {
+                    let fit = st.exact_fit(w, h);
+                    st.view.zoom = (rel * fit).clamp(st.view.min_zoom, MAX_ZOOM);
+                    st.view.pin(u * cw, v * ch, w as f64 * 0.5, h as f64 * 0.5);
+                    st.fit = false;
+                    st.view_ready = true;
+                    st.last_size = (w, h);
+                }
+                None => st.fit_view(w, h), // fitted (keeping any roll and mirror when opening)
+            }
         }
         self.refresh_cursor();
         self.queue_draw();

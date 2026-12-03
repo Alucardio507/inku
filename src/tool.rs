@@ -1,3 +1,5 @@
+//! Tools and their settings as plain data (the dock picks and edits them)
+//!
 //! Tools are plain data. The dock (dock.rs) only picks a `Tool` and edits its `Settings`;
 //! nothing else in the app needs to change.
 

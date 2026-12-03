@@ -1,3 +1,5 @@
+//! App entry: window, wiring, shortcuts (the header lists every shortcut)
+//!
 //! inku: a barebones pressure-sensitive pixel canvas.
 //!
 //! Draw ............ pen tip / left mouse button (square brush, pressure = size)
@@ -7,7 +9,7 @@
 //! Roll view ....... Ctrl+Shift + scroll wheel (turns around the middle of the window; sticks to
 //!                   0, 90, 180 and 270 degrees, where the picture is as crisp as unrolled)
 //! Reset view ...... Home  (upright and fitted)
-//! Mirror view ..... M (horizontal)   Shift+M (vertical)
+//! Mirror view ..... H (horizontal)   Shift+H (vertical)
 //! Undo / redo ..... Ctrl+Z / Ctrl+Shift+Z or Ctrl+Y  (strokes, fills and selection changes)
 //!                   (a ripple leaves the changed pixels: gold-pink for undo, cyan-violet for redo; a message at either end)
 //! Save ............ Ctrl+S  (lossless JPEG XL with all layers, system file dialog)
@@ -77,6 +79,7 @@ mod names;
 mod perf;
 mod perf_hud;
 mod pixel_buffer;
+mod pointer_lock;
 mod raster;
 mod render;
 mod select;
@@ -583,7 +586,7 @@ async fn open_inner(app: &Rc<App>) -> Result<bool, String> {
         .await
         .map_err(|_| "The open worker crashed.".to_string())??;
 
-    app.canvas.replace(loaded.data);
+    app.canvas.open_document(loaded.data);
     if let Some(warning) = &loaded.warning {
         app.canvas.notice(warning); // (the picture opened, but the layers could not be read)
     }
@@ -1041,14 +1044,14 @@ fn build_ui(gtk_app: &gtk::Application) {
 
     // ---- keyboard ----
     let keys = gtk::EventControllerKey::new();
-    let m_held = Rc::new(Cell::new(false)); // ignore key auto-repeat for the mirror toggle
+    let h_held = Rc::new(Cell::new(false)); // ignore key auto-repeat for the mirror toggle
     let f_held = Rc::new(Cell::new(false)); // ...and for fill (one key press = one undo step)
     let e_held = Rc::new(Cell::new(false)); // ...and for the pen/eraser switch
     let g_held = Rc::new(Cell::new(false)); // ...and for the selection tool
     let f11_held = Rc::new(Cell::new(false)); // ...and for fullscreen (one press = one toggle)
     {
-        let (app, m_held, f_held, e_held, g_held, f11_held) =
-            (app.clone(), m_held.clone(), f_held.clone(), e_held.clone(), g_held.clone(), f11_held.clone());
+        let (app, h_held, f_held, e_held, g_held, f11_held) =
+            (app.clone(), h_held.clone(), f_held.clone(), e_held.clone(), g_held.clone(), f11_held.clone());
         keys.connect_key_pressed(move |_, key, _, mods| {
             let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
             let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
@@ -1129,9 +1132,9 @@ fn build_ui(gtk_app: &gtk::Application) {
                 }
                 gdk::Key::space => app.canvas.set_space(true),
                 gdk::Key::Home => app.canvas.reset_view(),
-                gdk::Key::m => {
-                    if !m_held.replace(true) {
-                        app.canvas.flip(!shift); // M: left<->right, Shift+M: up<->down
+                gdk::Key::h => {
+                    if !h_held.replace(true) {
+                        app.canvas.flip(!shift); // H: left<->right, Shift+H: up<->down
                     }
                 }
                 gdk::Key::f => {
@@ -1162,14 +1165,14 @@ fn build_ui(gtk_app: &gtk::Application) {
         });
     }
     {
-        let (app, m_held, f_held, e_held, g_held, f11_held) =
-            (app.clone(), m_held.clone(), f_held.clone(), e_held.clone(), g_held.clone(), f11_held.clone());
+        let (app, h_held, f_held, e_held, g_held, f11_held) =
+            (app.clone(), h_held.clone(), f_held.clone(), e_held.clone(), g_held.clone(), f11_held.clone());
         keys.connect_key_released(move |_, key, _, _| match key.to_lower() {
             gdk::Key::space => app.canvas.set_space(false),
             gdk::Key::Shift_L | gdk::Key::Shift_R => app.canvas.set_shift(false),
             // Ctrl or Alt up ends a Ctrl+Alt+drag brush resize.
             gdk::Key::Control_L | gdk::Key::Control_R | gdk::Key::Alt_L | gdk::Key::Alt_R => app.canvas.end_resize(),
-            gdk::Key::m => m_held.set(false),
+            gdk::Key::h => h_held.set(false),
             gdk::Key::f => f_held.set(false),
             gdk::Key::e => e_held.set(false),
             gdk::Key::g => g_held.set(false),
@@ -1181,13 +1184,13 @@ fn build_ui(gtk_app: &gtk::Application) {
     {
         // A key released while another window had the focus never reaches us: without this,
         // Space would stay "held" (and E, G... would stay deaf to key repeat) until pressed again.
-        let (app, m_held, f_held, e_held, g_held, f11_held) =
-            (app.clone(), m_held.clone(), f_held.clone(), e_held.clone(), g_held.clone(), f11_held.clone());
+        let (app, h_held, f_held, e_held, g_held, f11_held) =
+            (app.clone(), h_held.clone(), f_held.clone(), e_held.clone(), g_held.clone(), f11_held.clone());
         window.connect_is_active_notify(move |w| {
             // Keys: both ways. A key let go in another window never reaches us.
             app.canvas.set_space(false);
             app.canvas.set_shift(false);
-            for held in [&m_held, &f_held, &e_held, &g_held, &f11_held] {
+            for held in [&h_held, &f_held, &e_held, &g_held, &f11_held] {
                 held.set(false);
             }
             if w.is_active() {

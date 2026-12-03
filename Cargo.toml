@@ -30,6 +30,9 @@ pollster = "1.0"
 # The `log` facade wgpu / naga / the Vulkan layer report warnings through; renamed because the
 # app has its own `mod log`. Already in the dependency tree, so this adds no new code.
 rlog = { package = "log", version = "0.4" }
+gdk4-wayland = { version = "0.11", features = ["wayland_crate"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 
 # Pixel loops are painfully slow unoptimised, and a drawing app you can't draw in is no use for
 # testing: optimise `cargo build` / `cargo run` too (it keeps debug info and overflow checks).

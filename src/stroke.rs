@@ -1,3 +1,5 @@
+//! Stroke engine: CPU swept shapes + dabs, GPU hand-off, Blend (`Smudge`)
+//!
 //! A stroke in progress. Small hard-edged square and round brushes use swept integer shapes: the
 //! area between consecutive samples is filled exactly, with no gaps, and only newly swept pixels
 //! are written. Large brushes are promoted to the batched WGPU dab engine when a device is ready;
