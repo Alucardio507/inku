@@ -57,7 +57,6 @@
 
 mod bench;
 mod blend;
-mod brush_texture;
 mod brushmenu;
 mod calc;
 mod canvas;

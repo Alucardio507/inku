@@ -65,7 +65,7 @@
 use bytemuck::Zeroable;
 
 use crate::{
-    blend::{dither, pack, MixSpace, Paint},
+    blend::{pack, MixSpace, Paint},
     compute::par_chunks,
     doc::{Doc, TILE},
     gpu_smudge::{
@@ -916,15 +916,6 @@ impl Dabs {
 
         let mut cov = std::mem::take(&mut self.cov);
         coverage(st, &d, size, r, &mut self.mask, &mut cov);
-        if st.texture > 0.0 {
-            for y in r.y0..r.y1 {
-                let row = (y - r.y0) as usize * bw;
-                for x in r.x0..r.x1 {
-                    let i = row + (x - r.x0) as usize;
-                    cov[i] *= crate::brush_texture::factor(x, y, st.texture);
-                }
-            }
-        }
 
         // Raise the stroke alpha under the stamp, remembering what changed on each row.
         let flow = st.flow.clamp(0.01, 1.0) as f32;
@@ -1002,7 +993,7 @@ impl Dabs {
             out.clear();
             for i in 0..n {
                 let a = alpha[from + i] * opacity;
-                out.push(if a < 0.001 { base[i] } else { pack(paint.over(base[i], a), dither(xa + i as i32, y)) });
+                out.push(if a < 0.001 { base[i] } else { pack(paint.over(base[i], a)) });
             }
             doc.write_row(y, xa, &out);
         }

@@ -166,11 +166,18 @@ const NOTICE_HOP_US: i64 = 160_000;
 /// more, each on its own clock), and its colours (below).
 const PULSE_US: i64 = 560_000;
 const MAX_PULSES: usize = 32;
-/// The ripple is pre-drawn as this many frames (cross-faded while it plays).
+/// Without the GPU overlay, the ripple is pre-drawn as this many frames (cross-faded while it plays).
 const PULSE_FRAMES: usize = 6;
-/// Size of one texel of the ripple's texture on screen, and how far the ring travels, in screen pixels.
+/// Size of one texel of the ripple's field on screen, and how far the ring travels, in screen
+/// pixels. (The shader's `PULSE_REACH`.)
 const PULSE_CELL_PX: f64 = 1.5;
-const PULSE_REACH_PX: f32 = 14.0;
+const PULSE_REACH_PX: f32 = 18.0;
+/// The field's signed distance (screen px) as bytes: -IN..OUT -> 0..255. (The shader's
+/// `PULSE_IN` / `PULSE_OUT`.)
+const PULSE_FIELD_IN: f32 = 12.0;
+const PULSE_FIELD_OUT: f32 = 40.0;
+/// Names each ripple's field for the GPU overlay (uploaded once, on its first frame).
+static PULSE_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 /// The most texels across (before the margin) one ripple's texture gets.
 const PULSE_MAX_CELLS: f64 = 192.0;
 /// Each ripple is a gradient between two hues: near the changed pixels to far from them (and a
@@ -263,6 +270,9 @@ struct Resize {
     base: f64,
     /// `glib::monotonic_time` at the start: the guide fades in from here.
     started: i64,
+    /// A pen drives it: a pen cannot be held still, so the dial (and the brush) ride under the
+    /// tip instead of staying where the press was, and lifting the pen never moves the brush.
+    ride: bool,
 }
 
 impl Resize {
@@ -319,6 +329,8 @@ pub(crate) struct State {
     /// The lasso being dragged was drawn by the GPU overlay this frame (the GSK cursor overlay
     /// then draws only the dot and the label).
     lasso_on_gpu: bool,
+    /// The undo / redo ripples were drawn by the GPU overlay this frame (with the selection).
+    pulses_on_gpu: bool,
     /// The rolled view, resampled once and then only slid about while the view is panned
     /// (see `draw_rolled`).
     rot_cache: Option<RollBuf>,
@@ -391,17 +403,31 @@ struct SelCache {
     nodes: RefCell<SelNodes>,
 }
 
-/// A ripple around what one undo or redo just changed: a bright flash on the changed pixels, and
-/// a thin ring that leaves their outline, travels outwards and fades, over a faint halo. All
-/// the tiles of a step are one shape, so a stroke across tiles gets one outline and no seams.
-/// The frames are drawn once into one small texture (an atlas, side by side) when the step is
-/// undone; showing it is two cross-faded textured quads. Each ripple has its own clock.
+/// A ripple around what one undo or redo just changed: a bright flash and a sheen on the changed
+/// pixels, and a ring (and its echo) that leaves their outline, travels outwards and fades, over
+/// a faint halo. All the tiles of a step are one shape, so a stroke across tiles gets one outline
+/// and no seams. The signed distance to that outline is worked out once, when the step is
+/// undone; the GPU overlay's shader animates it every frame (`gpu_canvas/selection.rs`).
+/// Without it, the frames are drawn once into one small texture (side by side) the first time
+/// it is shown and cross-faded. Each ripple has its own clock.
 struct Pulse {
-    tex: gdk::Texture,
-    /// One frame's place on the canvas: x, y, width, height.
+    id: u64,
+    /// Signed distance, screen px (positive outside), per texel, and as bytes for the GPU.
+    sd: Vec<f32>,
+    field: Arc<Vec<u8>>,
+    /// Texels across and down, the margin round the changed area, the area's span (texels).
+    size: (usize, usize),
+    margin: usize,
+    span: f32,
+    /// Screen px per texel when it was made.
+    cs: f32,
+    grad: (Rgb, Rgb),
+    /// The field's place on the canvas: x, y, width, height.
     r: (f32, f32, f32, f32),
     /// `glib::monotonic_time` when it started.
     at: i64,
+    /// The pre-drawn frames, for the GSK path (made the first time they are needed).
+    baked: std::cell::OnceCell<gdk::Texture>,
 }
 
 /// `#rrggbb` of a colour, for Pango markup.
@@ -511,7 +537,7 @@ fn make_pulse(changes: &[doc::Change], zoom: f64, vis: (f64, f64, f64, f64), gra
     let c = (PULSE_CELL_PX / zoom.max(1e-6)).max(rw.max(rh) / PULSE_MAX_CELLS) as f32; // canvas px per texel
     let cs = c * zoom as f32; // screen px per texel
     let (gw, gh) = ((rw as f32 / c).ceil() as usize, (rh as f32 / c).ceil() as usize);
-    let reach = (((PULSE_REACH_PX + 6.0) / cs).ceil() as usize).clamp(1, 16); // margin for the ring
+    let reach = (((PULSE_REACH_PX + 10.0) / cs).ceil() as usize).clamp(1, 24); // margin for the ring and its tail
     let (tw, th) = (gw + 2 * reach, gh + 2 * reach);
 
     // 1. Which texels hold changed pixels.
@@ -570,56 +596,86 @@ fn make_pulse(changes: &[doc::Change], zoom: f64, vis: (f64, f64, f64, f64), gra
         .map(|i| if inside[i] { 0.5 - inside_d[i].sqrt() } else { outside_d[i].sqrt() - 0.5 })
         .collect();
 
-    // 3. The frames, side by side. Everything is a smooth function of the signed distance in
-    // screen pixels, so the texture holds no hard edges for the stretching to show.
-    let sigma = 1.4_f32.max(0.7 * cs); // ring half-thickness
-    let feather = 1.2_f32.max(0.8 * cs); // softness of the flash's edge
-    let aw = tw * PULSE_FRAMES;
-    let mut bytes = vec![0u8; aw * th * 4];
-    let span = (gw + gh).max(1) as f32;
-    for k in 0..PULSE_FRAMES {
-        let u = k as f32 / (PULSE_FRAMES - 1) as f32;
-        let rho = 1.2 + (PULSE_REACH_PX - 1.2) * (1.0 - (1.0 - u).powi(3)); // the ring travels out, easing off
-        let ring_amp = 0.9 * (1.0 - u).powf(1.6);
-        let core_amp = 0.5 * (1.0 - u / 0.35).max(0.0).powi(2); // the flash is gone in a third of the time
-        let halo_amp = 0.16 * (1.0 - u) * (1.0 - u);
-        for y in 0..th {
-            for x in 0..tw {
-                let i = y * tw + x;
-                let ds = sd[i] * cs;
-                let t = (ds - rho) / sigma;
-                let f = (0.5 - ds / (2.0 * feather)).clamp(0.0, 1.0);
-                let core = core_amp * f * f * (3.0 - 2.0 * f);
-                let ring = ring_amp * (-0.5 * t * t).exp() + halo_amp * (-ds.max(0.0) / 7.0).exp();
-                // Hue: gold -> pink (or cyan -> violet) with the distance from the shape, shifted a
-                // little along the picture's diagonal.
-                let diag = ((x as f32 - reach as f32) + (y as f32 - reach as f32)) / span;
-                let m = (0.65 * (ds / (PULSE_REACH_PX + 4.0)).clamp(0.0, 1.0) + 0.35 * diag.clamp(0.0, 1.0)).clamp(0.0, 1.0);
-                let base = mix_rgb(grad.0, grad.1, m);
-                let (rc, cc) = (mix_rgb(base, (1.0, 1.0, 1.0), 0.2), mix_rgb(base, (1.0, 1.0, 1.0), 0.55));
-                let a = (core + ring).min(1.0);
-                let o = (y * aw + k * tw + x) * 4;
-                if a > 0.0 {
-                    let w = core / (core + ring); // share of the flash in this texel's colour
-                    let col = mix_rgb(rc, cc, w);
-                    bytes[o] = (col.0 * a * 255.0 + 0.5) as u8;
-                    bytes[o + 1] = (col.1 * a * 255.0 + 0.5) as u8;
-                    bytes[o + 2] = (col.2 * a * 255.0 + 0.5) as u8;
-                    bytes[o + 3] = (a * 255.0 + 0.5) as u8;
+    // In screen px from here on, and as bytes for the GPU's field.
+    let sd: Vec<f32> = sd.into_iter().map(|d| d * cs).collect();
+    let field: Vec<u8> = sd
+        .iter()
+        .map(|&d| (((d + PULSE_FIELD_IN) / (PULSE_FIELD_IN + PULSE_FIELD_OUT)).clamp(0.0, 1.0) * 255.0).round() as u8)
+        .collect();
+    let r = (x0 as f32 - reach as f32 * c, y0 as f32 - reach as f32 * c, tw as f32 * c, th as f32 * c);
+    Some(Pulse {
+        id: PULSE_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        sd,
+        field: Arc::new(field),
+        size: (tw, th),
+        margin: reach,
+        span: (gw + gh).max(1) as f32,
+        cs,
+        grad,
+        r,
+        at: glib::monotonic_time(),
+        baked: std::cell::OnceCell::new(),
+    })
+}
+
+impl Pulse {
+    /// The frames side by side, for the GSK path. Everything is a smooth function of the signed
+    /// distance in screen pixels, so the texture holds no hard edges for the stretching to show.
+    fn bake(&self) -> gdk::Texture {
+        let (tw, th) = self.size;
+        let (reach, cs, grad) = (self.margin, self.cs, self.grad);
+        let sigma = 1.4_f32.max(0.7 * cs); // ring half-thickness
+        let feather = 1.2_f32.max(0.8 * cs); // softness of the flash's edge
+        let aw = tw * PULSE_FRAMES;
+        let mut bytes = vec![0u8; aw * th * 4];
+        let span = self.span;
+        for k in 0..PULSE_FRAMES {
+            let u = k as f32 / (PULSE_FRAMES - 1) as f32;
+            let rho = 1.2 + (PULSE_REACH_PX - 1.2) * (1.0 - (1.0 - u).powi(3)); // the ring travels out, easing off
+            let ring_amp = 0.9 * (1.0 - u).powf(1.6);
+            let core_amp = 0.5 * (1.0 - u / 0.35).max(0.0).powi(2); // the flash is gone in a third of the time
+            let halo_amp = 0.16 * (1.0 - u) * (1.0 - u);
+            for y in 0..th {
+                for x in 0..tw {
+                    let ds = self.sd[y * tw + x];
+                    let t = (ds - rho) / sigma;
+                    let f = (0.5 - ds / (2.0 * feather)).clamp(0.0, 1.0);
+                    let core = core_amp * f * f * (3.0 - 2.0 * f);
+                    let ring = ring_amp * (-0.5 * t * t).exp() + halo_amp * (-ds.max(0.0) / 7.0).exp();
+                    // Hue: near -> far colour with the distance from the shape, shifted a little
+                    // along the picture's diagonal.
+                    let diag = ((x as f32 - reach as f32) + (y as f32 - reach as f32)) / span;
+                    let m = (0.65 * (ds / (PULSE_REACH_PX + 4.0)).clamp(0.0, 1.0) + 0.35 * diag.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                    let base = mix_rgb(grad.0, grad.1, m);
+                    let (rc, cc) = (mix_rgb(base, (1.0, 1.0, 1.0), 0.2), mix_rgb(base, (1.0, 1.0, 1.0), 0.55));
+                    let a = (core + ring).min(1.0);
+                    let o = (y * aw + k * tw + x) * 4;
+                    if a > 0.0 {
+                        let w = core / (core + ring); // share of the flash in this texel's colour
+                        let col = mix_rgb(rc, cc, w);
+                        bytes[o] = (col.0 * a * 255.0 + 0.5) as u8;
+                        bytes[o + 1] = (col.1 * a * 255.0 + 0.5) as u8;
+                        bytes[o + 2] = (col.2 * a * 255.0 + 0.5) as u8;
+                        bytes[o + 3] = (a * 255.0 + 0.5) as u8;
+                    }
                 }
             }
         }
+        gdk::MemoryTexture::new(
+            aw as i32,
+            th as i32,
+            gdk::MemoryFormat::R8g8b8a8Premultiplied,
+            &glib::Bytes::from_owned(bytes),
+            aw * 4,
+        )
+        .upcast::<gdk::Texture>()
     }
-    let tex = gdk::MemoryTexture::new(
-        aw as i32,
-        th as i32,
-        gdk::MemoryFormat::R8g8b8a8Premultiplied,
-        &glib::Bytes::from_owned(bytes),
-        aw * 4,
-    )
-    .upcast::<gdk::Texture>();
-    let r = (x0 as f32 - reach as f32 * c, y0 as f32 - reach as f32 * c, tw as f32 * c, th as f32 * c);
-    Some(Pulse { tex, r, at: glib::monotonic_time() })
+
+    /// 0..1 through the ripple, and its fade-in (it appears at once, without a pop).
+    fn moment(&self, now: i64) -> (f32, f32) {
+        let age = now - self.at;
+        ((age as f32 / PULSE_US as f32).clamp(0.0, 1.0), (age as f32 / 25_000.0).clamp(0.0, 1.0))
+    }
 }
 
 /// The bytes of a rolled picture, shared between the cache (which slides them to the next
@@ -845,6 +901,7 @@ impl State {
             lasso: Vec::new(),
             sel_cache: None,
             lasso_on_gpu: false,
+            pulses_on_gpu: false,
             hint: Hint::default(),
             xform_glint: RefCell::new(None),
             rot_cache: None,
@@ -1087,7 +1144,7 @@ impl State {
     /// Start a brush resize at screen point (x, y): lock the brush there and put the knob where
     /// the current size is. The knob points the way with the most room for the pointer to go
     /// both ways (bigger further along it, smaller back towards the centre).
-    fn begin_resize(&mut self, x: f64, y: f64, eraser: bool) {
+    fn begin_resize(&mut self, x: f64, y: f64, eraser: bool, ride: bool) {
         let tool = if eraser { Tool::Eraser } else { self.tool };
         let base = tool.style().default_width;
         let (lo, hi) = self.scale_range(tool);
@@ -1104,6 +1161,7 @@ impl State {
             max_px: hi * base,
             base,
             started: glib::monotonic_time(),
+            ride,
         };
         let len = r.len_of(self.settings[tool.index()].scale * base);
         // How far a ray from (x, y) along (dx, dy) runs before it leaves the window.
@@ -1310,10 +1368,14 @@ impl State {
     fn motion(&mut self, samples: &[Sample]) {
         let Some(&(x, y, _)) = samples.last() else { return };
         if self.mode == Mode::Resize {
-            // The brush stays where the gesture began; only the knob follows the pointer. (A
+            // The brush stays where the gesture began (a pen carries it along); the knob follows. (A
             // locked pointer reports its movement as relative motion instead: see `pump_resize`.)
             if self.pointer_lock.is_none() {
                 self.resize_drag(x, y);
+                if let Some(r) = self.resize.as_mut().filter(|r| r.ride) {
+                    r.anchor = (x, y); // (a pen: the dial rides under the tip)
+                    self.pointer = (x, y);
+                }
             }
             return;
         }
@@ -1455,6 +1517,17 @@ impl State {
         self.notice = Some((text.to_string(), now, now, i64::MIN / 2));
     }
 
+    /// Did the layer stack change shape since `stamp` (an undo / redo added or removed layers)?
+    /// If so, the per-layer selection cache is stale.
+    fn restacked(&mut self, stamp: u64) -> bool {
+        let moved = self.doc.render_structure_stamp() != stamp;
+        if moved {
+            self.sel_cache = None;
+            self.picking = false;
+        }
+        moved
+    }
+
     /// Ripple over what the last undo / redo changed.
     fn pulse_changes(&mut self, redo: bool) {
         let changes = self.doc.changes();
@@ -1484,16 +1557,17 @@ impl State {
         }
     }
 
+    /// The ripples the GSK way (when the GPU overlay did not draw them with the selection).
     fn draw_pulses(&self, snap: &gtk::Snapshot) {
-        if self.pulses.is_empty() {
+        if self.pulses.is_empty() || self.pulses_on_gpu {
             return;
         }
         let now = glib::monotonic_time();
         enter_canvas_space(snap, &self.view);
         for p in &self.pulses {
-            let age = now - p.at;
-            let fade_in = (age as f32 / 25_000.0).min(1.0); // appears at once, without a pop
-            let pos = (age as f32 / PULSE_US as f32).clamp(0.0, 1.0) * (PULSE_FRAMES - 1) as f32;
+            let (t, fade_in) = p.moment(now);
+            let tex = p.baked.get_or_init(|| p.bake());
+            let pos = t * (PULSE_FRAMES - 1) as f32;
             let k = (pos.floor() as usize).min(PULSE_FRAMES - 1);
             let f = pos - k as f32;
             let (x, y, w, h) = p.r;
@@ -1505,7 +1579,7 @@ impl State {
                 snap.push_opacity((weight * fade_in) as f64);
                 snap.push_clip(&graphene::Rect::new(x, y, w, h));
                 snap.append_scaled_texture(
-                    &p.tex,
+                    tex,
                     gsk::ScalingFilter::Linear,
                     &graphene::Rect::new(x - frame as f32 * w, y, w * PULSE_FRAMES as f32, h),
                 );
@@ -2835,14 +2909,17 @@ impl State {
     /// The selection: a constant, soft diagonal glint over it, and marching ants around it.
     fn draw_selection(&mut self, snap: &gtk::Snapshot) {
         self.lasso_on_gpu = false;
+        self.pulses_on_gpu = false;
         // (While it floats, the transform draws the selection's outline itself.)
         let shown = self.doc.selection().is_active() && self.transform.is_none();
         let lasso = self.mode == Mode::Lasso && self.lasso.len() >= 2;
-        if !shown && !lasso {
+        // The undo / redo ripples are drawn in the same GPU pass (see `draw_pulses` otherwise).
+        if !shown && !lasso && self.pulses.is_empty() {
             return;
         }
         if self.draw_selection_gpu(snap, shown, lasso) {
             self.lasso_on_gpu = lasso;
+            self.pulses_on_gpu = true;
             return;
         }
         if !shown {
@@ -2870,11 +2947,11 @@ impl State {
         }
         let sel = self.doc.selection();
         let age = sel.changed_age().as_secs_f32();
-        // Selections are per layer: the mask is named by document, layer and version.
+        // One selection for the whole drawing (it moves with the selected layer): the mask is
+        // named by document and version.
         let key = {
-            let layer = self.doc.layer_id(self.doc.active_index()).unwrap_or(0);
             let mut h = 0xcbf2_9ce4_8422_2325u64;
-            for x in [self.doc.document_id(), layer, sel.version()] {
+            for x in [self.doc.document_id(), sel.version()] {
                 h = (h ^ x).wrapping_mul(0x100_0000_01b3);
             }
             h
@@ -2952,6 +3029,27 @@ impl State {
                 }).collect()
             } else {
                 Vec::new()
+            },
+            pulses: {
+                let now = glib::monotonic_time();
+                self.pulses
+                    .iter()
+                    .map(|p| {
+                        let (t, fade) = p.moment(now);
+                        crate::gpu_canvas::PulseDraw {
+                            id: p.id,
+                            field: p.field.clone(),
+                            size: (p.size.0 as u32, p.size.1 as u32),
+                            rect: p.r,
+                            margin: p.margin as f32,
+                            span: p.span,
+                            t,
+                            fade,
+                            near: p.grad.0,
+                            far: p.grad.1,
+                        }
+                    })
+                    .collect()
             },
         };
         match overlay.render(&o) {
@@ -3494,6 +3592,28 @@ mod imp {
             });
             obj.add_controller(legacy);
 
+            // The dock, the colour wheel and the other panels float over the canvas, and the
+            // pointer's events go to them while it is over one: the canvas hears nothing more,
+            // and the brush cursor would stay frozen under the panel. Crossing tells it: the
+            // brush disappears when the pointer goes onto a panel, and comes back exactly where
+            // the pointer comes back onto the canvas.
+            let crossing = gtk::EventControllerMotion::new();
+            let weak = obj.downgrade();
+            crossing.connect_leave(move |c| {
+                if let Some(w) = weak.upgrade() {
+                    let pen = c.current_event().and_then(|e| e.device_tool()).is_some();
+                    w.imp().crossed(None, pen);
+                }
+            });
+            let weak = obj.downgrade();
+            crossing.connect_enter(move |c, x, y| {
+                if let Some(w) = weak.upgrade() {
+                    let pen = c.current_event().and_then(|e| e.device_tool()).is_some();
+                    w.imp().crossed(Some((x, y)), pen);
+                }
+            });
+            obj.add_controller(crossing);
+
             // The marching ants and the glint animate: redraw once per frame of the display (the
             // frame clock keeps it smooth), but only while there is a selection, so nothing is
             // redrawn while idle.
@@ -3645,6 +3765,32 @@ mod imp {
             let (nx, ny) = native.surface_transform();
             let nw: &gtk::Widget = native.upcast_ref();
             nw.translate_coordinates(&*obj, sx - nx, sy - ny).unwrap_or((sx, sy))
+        }
+
+        /// The pointer went off the canvas onto a panel over it (`None`), or came back at `at`.
+        /// Only while no gesture runs: a stroke keeps its cursor wherever the pointer goes.
+        fn crossed(&self, at: Option<(f64, f64)>, pen: bool) {
+            if self.scripted.get() {
+                return;
+            }
+            {
+                let mut st = self.state.borrow_mut();
+                if st.mode != Mode::Idle {
+                    return;
+                }
+                // A mouse beside the pen (see `handle_event`) must not move the pen's cursor.
+                if !pen && st.pen_seen != 0 && glib::monotonic_time() - st.pen_seen < PEN_PRIORITY_US {
+                    return;
+                }
+                match at {
+                    None => st.inside = false,
+                    Some(p) => {
+                        st.pointer = p;
+                        st.inside = true;
+                    }
+                }
+            }
+            self.obj().queue_draw();
         }
 
         fn handle_event(&self, ev: &gdk::Event) -> glib::Propagation {
@@ -3812,7 +3958,7 @@ mod imp {
                                 }
                             }
                             if b.button() == 1 && resize_keys && st.can_start_resize() {
-                                st.begin_resize(wx, wy, eraser); // Ctrl+Alt+press: lock the brush, drag to resize
+                                st.begin_resize(wx, wy, eraser, pen); // Ctrl+Alt+press: lock the brush, drag to resize
                                 if !pen {
                                     // The mouse pointer stays put too, so it is still here after.
                                     st.pointer_lock = crate::pointer_lock::PointerLock::lock(&*self.obj(), wx, wy);
@@ -4218,6 +4364,16 @@ impl InkCanvas {
         self.notify_tool_changed();
     }
 
+    /// The pointer is over a panel floating on the canvas (the dock), at canvas widget point
+    /// (x, y): the brush cursor stays hidden, but its place follows, so it comes back exactly
+    /// under the pointer instead of flashing at where it was last seen on the canvas.
+    pub fn track_hidden_pointer(&self, x: f64, y: f64) {
+        let mut st = self.imp().state.borrow_mut();
+        if !st.inside && st.mode == Mode::Idle {
+            st.pointer = (x, y);
+        }
+    }
+
     /// A press, drag or lasso is under way (the dock keeps out of the way meanwhile).
     pub fn is_busy(&self) -> bool {
         self.imp().state.borrow().mode != Mode::Idle
@@ -4242,10 +4398,12 @@ impl InkCanvas {
         if self.step_transform(false) {
             return;
         }
-        let changed = {
+        let (changed, restacked) = {
             let mut st = self.imp().state.borrow_mut();
             let idle = st.mode == Mode::Idle; // (mid-stroke the history is locked: not "the end")
+            let stamp = st.doc.render_structure_stamp();
             let changed = st.doc.undo();
+            let restacked = st.restacked(stamp);
             // The message comes as soon as the last step is undone, not on the next press.
             if changed {
                 st.pulse_changes(false);
@@ -4254,11 +4412,23 @@ impl InkCanvas {
                 let text = st.undo_limit_text();
                 st.say(text);
             }
-            changed
+            (changed, restacked)
         };
+        self.after_history_step(changed, restacked);
+    }
+
+    /// After an undo / redo: redraw, and when it added or removed layers, let the layer list and
+    /// the cursor know.
+    fn after_history_step(&self, changed: bool, restacked: bool) {
+        if restacked {
+            self.refresh_cursor();
+        }
         self.queue_draw();
         if changed {
             self.notify_changed();
+        }
+        if restacked {
+            self.notify_tool_changed();
         }
     }
 
@@ -4266,21 +4436,20 @@ impl InkCanvas {
         if self.step_transform(true) {
             return;
         }
-        let changed = {
+        let (changed, restacked) = {
             let mut st = self.imp().state.borrow_mut();
             let idle = st.mode == Mode::Idle;
+            let stamp = st.doc.render_structure_stamp();
             let changed = st.doc.redo();
+            let restacked = st.restacked(stamp);
             if changed {
                 st.pulse_changes(true);
             } else if idle {
                 st.say("Nothing more to redo");
             }
-            changed
+            (changed, restacked)
         };
-        self.queue_draw();
-        if changed {
-            self.notify_changed();
-        }
+        self.after_history_step(changed, restacked);
     }
 
     pub fn set_space(&self, held: bool) {
@@ -4871,6 +5040,13 @@ impl InkCanvas {
     }
 
     /// Show a short message on the canvas.
+    /// A panel just opened under the pointer: hide the brush cursor until the pointer is back
+    /// on the canvas (its next movement there shows it again, right where it is).
+    pub fn cursor_covered(&self) {
+        self.imp().state.borrow_mut().inside = false;
+        self.queue_draw();
+    }
+
     pub fn notice(&self, text: &str) {
         self.imp().state.borrow_mut().say(text);
         self.queue_draw();

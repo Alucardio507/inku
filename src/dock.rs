@@ -66,6 +66,10 @@ const BAND_PAD: f64 = 120.0;
 /// Once out, the pointer may be this far from the dock before it counts as having left.
 const KEEP_PAD: f64 = 36.0;
 const HIDE_DELAY_MS: u64 = 600;
+/// A hover panel (layers, brush editor) closes this long after the pointer left it.
+const POPUP_CLOSE_MS: u64 = 220;
+/// Popovers from the dock open this far clear of it.
+const POPUP_GAP: f32 = 10.0;
 /// Below this "how far out", the dock is not drawn at all (a few pixels would be all there is).
 const MIN_SHOW: f64 = 0.04;
 /// How fast it eases (per second): coming out is brisker than going away.
@@ -519,6 +523,9 @@ struct Inner {
     /// The brush editor (right-click the brush button), and whether it is open: the dock stays out.
     brush_menu: Rc<BrushMenu>,
     brush_open: Cell<bool>,
+    /// Like `layer_hover_*`, for the brush editor and the brush button.
+    brush_hover_gen: Cell<u64>,
+    brush_hover_count: Cell<u32>,
     /// Counts the times a field was opened, so a timer from an earlier opening can tell it is stale.
     edit_gen: Cell<u64>,
     colors: Rc<ColorPopover>,
@@ -663,6 +670,8 @@ impl Dock {
             edit_gen: Cell::new(0),
             brush_menu,
             brush_open: Cell::new(false),
+            brush_hover_gen: Cell::new(0),
+            brush_hover_count: Cell::new(0),
             colors: ColorPopover::new(canvas, &overlay),
             edge,
             anim,
@@ -688,6 +697,8 @@ impl Dock {
                 if let Some(me) = weak.upgrade() {
                     me.layer_hover_count.set(0);
                     me.layer_hover_gen.set(me.layer_hover_gen.get().wrapping_add(1));
+                    me.brush_hover_count.set(0);
+                    me.brush_hover_gen.set(me.brush_hover_gen.get().wrapping_add(1));
                     me.settings_hovered.set(false);
                     me.settings_btn_hovered.set(false);
                 }
@@ -1205,17 +1216,46 @@ impl Inner {
                 me.close_edits();
                 me.dismiss_popovers();
                 me.brush_open.set(true);
-                me.brush_menu.popup();
+                me.brush_hover_count.set(1); // the pointer is on the brush button
+                me.brush_hover_gen.set(me.brush_hover_gen.get().wrapping_add(1));
+                me.brush_menu.popup(me.beside_dock(me.tool.upcast_ref()));
+                me.evaluate();
             });
             self.tool.add_controller(right);
             let weak = Rc::downgrade(self);
             self.brush_menu.connect_closed(move || {
                 if let Some(me) = weak.upgrade() {
                     me.brush_open.set(false);
+                    me.brush_hover_count.set(0);
+                    me.brush_hover_gen.set(me.brush_hover_gen.get().wrapping_add(1));
                     me.canvas.grab_focus(); // the shortcuts work again
                     me.evaluate();
                 }
             });
+            // Like the layer list: it stays while the pointer is over it or the brush button,
+            // and goes a moment after the pointer left both.
+            for widget in [self.tool.upcast_ref::<gtk::Widget>(), self.brush_menu.popover().upcast_ref()] {
+                let hover = gtk::EventControllerMotion::new();
+                let weak = Rc::downgrade(self);
+                hover.connect_enter(move |_, _, _| {
+                    if let Some(me) = weak.upgrade() {
+                        me.brush_hover_count.set(me.brush_hover_count.get().saturating_add(1));
+                        me.brush_hover_gen.set(me.brush_hover_gen.get().wrapping_add(1));
+                    }
+                });
+                let weak = Rc::downgrade(self);
+                hover.connect_leave(move |_| {
+                    if let Some(me) = weak.upgrade() {
+                        let count = me.brush_hover_count.get().saturating_sub(1);
+                        me.brush_hover_count.set(count);
+                        if count == 0 {
+                            me.brush_hover_gen.set(me.brush_hover_gen.get().wrapping_add(1));
+                            me.close_brush_later(me.brush_hover_gen.get());
+                        }
+                    }
+                });
+                widget.add_controller(hover);
+            }
         }
 
         // The colour button opens the wheel, growing out of the button, on the side facing the window.
@@ -1319,6 +1359,7 @@ impl Inner {
                 } else {
                     me.dismiss_popovers();
                     me.settings_open.set(true);
+                    me.settings_popover.set_pointing_to(me.beside_dock(me.settings_btn.upcast_ref()).as_ref());
                     me.settings_popover.popup();
                 }
                 me.evaluate();
@@ -1406,15 +1447,12 @@ impl Inner {
         }
     }
 
-    /// Whether an event belongs to the layer navigator or one of its row context menus.
+    /// Whether an event happened in a popup over the window (the layer navigator, a row's
+    /// context menu, the brush editor or a list it opened) rather than in the window itself.
     /// GTK popovers own separate native surfaces, so pointer counters on the main window are not
     /// a reliable way to decide whether an event is an outside click.
-    fn is_layer_popup_surface(&self, surface: &gdk::Surface) -> bool {
-        let same_surface = |popover: &gtk::Popover| {
-            popover.surface().as_ref().is_some_and(|candidate| candidate == surface)
-        };
-        same_surface(&self.layers_popover)
-            || self.layer_rows.borrow().iter().any(|row| same_surface(&row.menu))
+    fn is_popup_surface(&self, surface: &gdk::Surface) -> bool {
+        self.overlay.native().is_some_and(|window| window.surface().as_ref() != Some(surface))
     }
 
     /// Close non-modal panels explicitly for clicks outside their native popup surfaces and for
@@ -1422,6 +1460,10 @@ impl Inner {
     /// menu without closing the parent navigator.
     fn dismiss_popovers(self: &Rc<Self>) -> bool {
         let mut was_open = self.layers_popover.is_visible() || self.settings_popover.is_visible();
+        if self.brush_menu.popover().is_visible() {
+            was_open = true;
+            self.brush_menu.popover().popdown();
+        }
         for row in self.layer_rows.borrow().iter() {
             if row.menu.is_visible() {
                 was_open = true;
@@ -1452,6 +1494,7 @@ impl Inner {
         self.settings_open.set(false);
         self.refresh_layers();
         self.layers_open.set(true);
+        self.layers_popover.set_pointing_to(self.beside_dock(self.layers_btn.upcast_ref()).as_ref());
         self.layers_popover.popup();
         self.evaluate();
     }
@@ -1473,7 +1516,7 @@ impl Inner {
         let generation = self.layer_hover_gen.get().wrapping_add(1);
         self.layer_hover_gen.set(generation);
         let weak = Rc::downgrade(self);
-        glib::timeout_add_local_once(Duration::from_millis(220), move || {
+        glib::timeout_add_local_once(Duration::from_millis(POPUP_CLOSE_MS), move || {
             let Some(me) = weak.upgrade() else { return };
             // Entering either widget increments the generation, cancelling this
             // close. This avoids GTK APIs that are not available in all supported
@@ -1489,6 +1532,43 @@ impl Inner {
             }
             me.layers_popover.popdown();
         });
+    }
+
+    /// The brush editor closes `POPUP_CLOSE_MS` after the pointer left it and the brush
+    /// button, unless it came back meanwhile (`generation` moved on). A button still held (a
+    /// slider dragged out of the panel) or the pointer still over a popup postpones it.
+    fn close_brush_later(self: &Rc<Self>, generation: u64) {
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local_once(Duration::from_millis(POPUP_CLOSE_MS), move || {
+            let Some(me) = weak.upgrade() else { return };
+            if me.brush_hover_gen.get() != generation || !me.brush_menu.popover().is_visible() {
+                return;
+            }
+            let pointer = me.overlay.display().default_seat().and_then(|seat| seat.pointer());
+            let held = pointer.as_ref().is_some_and(|p| {
+                p.modifier_state().intersects(gdk::ModifierType::BUTTON1_MASK | gdk::ModifierType::BUTTON3_MASK)
+            });
+            // Still over a popup (the editor itself, or a list one of its drop-downs opened):
+            // the leave was GTK handing the pointer between surfaces.
+            let over_popup = pointer.as_ref().and_then(|p| p.surface_at_position().0).is_some_and(|s| me.is_popup_surface(&s));
+            if held || over_popup {
+                me.close_brush_later(generation);
+                return;
+            }
+            me.brush_menu.popover().popdown();
+        });
+    }
+
+    /// Where a popover from `anchor` (a widget in the dock) should point so that it opens fully
+    /// clear of the dock: a thin rectangle `POPUP_GAP` beyond the dock's inner edge, level with
+    /// the anchor, in the anchor's coordinates.
+    fn beside_dock(&self, anchor: &gtk::Widget) -> Option<gdk::Rectangle> {
+        let dock = self.panel.compute_bounds(anchor)?;
+        let x = match self.edge.get() {
+            Edge::Right => dock.x() - POPUP_GAP,
+            Edge::Left => dock.x() + dock.width() + POPUP_GAP,
+        };
+        Some(gdk::Rectangle::new(x.round() as i32, 0, 1, anchor.height().max(1)))
     }
 
     // ---- canvas -> controls ----
@@ -1517,9 +1597,8 @@ impl Inner {
         } else {
             p.tool.label()
         });
-        // The sliders edit the selected drawing tool; while the lasso is out they don't apply.
-        self.size.set_sensitive(!p.lasso && !p.transform);
-        self.opacity.set_sensitive(!p.lasso && !p.transform);
+        // The sliders always edit the selected drawing tool: with the lasso, picker or transform
+        // out they set it up for when it is back (nothing is locked).
         (self.color_redraw)();
         self.colors.sync();
         self.navigator_preview.queue_draw();
@@ -1777,7 +1856,8 @@ impl Inner {
             let menu = menu.clone();
             rename_entry.connect_activate(move |_| menu.popdown());
         }
-        // "Effects": straight to the effect bar (see effects_ui), on Blur; the bar's name button
+        // "Effects": straight to the effect bar (see effects_ui), on the effect last used (Blur
+        // at first), with the settings it was last applied with this session; the bar's name button
         // swaps it for any other effect. No second menu page to go through.
         let effects_open = gtk::Button::with_label("Effects");
         effects_open.set_focusable(false);
@@ -1786,7 +1866,7 @@ impl Inner {
             let (canvas, menu, row, layer_id) = (self.canvas.clone(), menu.clone(), row.clone(), info.id);
             effects_open.connect_clicked(move |_| {
                 menu.popdown();
-                crate::effects_ui::open(&row, &canvas, layer_id, crate::effects::EffectKind::Blur);
+                crate::effects_ui::open_last(&row, &canvas, layer_id);
             });
         }
 
@@ -2064,7 +2144,7 @@ impl Inner {
                     // inside the layer navigator or one of its child context menus as outside
                     // clicks, even if a motion leave/enter pair was missed by the window surface.
                     let on_layer_surface = ev.surface().as_ref()
-                        .is_some_and(|surface| me.is_layer_popup_surface(surface));
+                        .is_some_and(|surface| me.is_popup_surface(surface));
                     // Dismiss when the press is outside the actual popup surfaces, including
                     // clicks on other dock controls. The trigger is tracked separately so clicking
                     // Settings itself remains a proper toggle.
@@ -2137,6 +2217,10 @@ impl Inner {
 
     fn moved(self: &Rc<Self>, x: f64, y: f64) {
         self.pointer.set(Some((x, y)));
+        // Over the dock the canvas hears nothing: keep its (hidden) brush cursor in step.
+        if let Some(p) = self.overlay.compute_point(&self.canvas, &gtk::graphene::Point::new(x as f32, y as f32)) {
+            self.canvas.track_hidden_pointer(p.x() as f64, p.y() as f64);
+        }
         self.evaluate();
     }
 
@@ -2299,9 +2383,6 @@ impl Inner {
                 (Rc::downgrade(self), stack.clone(), label.clone(), entry.clone(), armed.clone());
             click.connect_released(move |_, _, _, _| {
                 let Some(me) = weak.upgrade() else { return };
-                if !me.size.is_sensitive() {
-                    return; // the lasso or the transform is out: no pen size or opacity to edit
-                }
                 if me.editing.get() {
                     me.canvas.grab_focus(); // the field that is open applies what was typed
                     me.close_edits();

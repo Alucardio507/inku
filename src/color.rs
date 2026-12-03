@@ -1599,6 +1599,9 @@ impl ColorPopover {
             Some(p) => Anchor::Point(p),
             None => Anchor::Beside(anchor.upcast_ref::<gtk::Widget>().clone(), side),
         });
+        if point.is_some() {
+            self.picker.canvas.cursor_covered(); // (opened at the pointer: it is over the wheel)
+        }
         self.picker.reset_transient();
         self.picker.set_available(self.overlay.width() as f64, self.overlay.height() as f64);
         self.picker.sync();

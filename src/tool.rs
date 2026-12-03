@@ -152,7 +152,7 @@ pub struct BrushOpts {
     /// Antialias the outside contour. Turning this off makes coverage a pixel-centre test, so
     /// hard edges are binary instead of gaining partially covered boundary pixels.
     pub contour_smoothing: bool,
-    /// 0 = clean ink; higher values reveal a tileable paper/fibre grain in the dab coverage.
+    /// Blend tool only: how strongly the bristles streak what the brush drags (0 = none).
     pub texture: f64,
     /// Does pressure change the size? (The original: yes.)
     pub size_pressure: bool,
@@ -317,7 +317,7 @@ pub struct Style {
     pub hardness: f64,
     /// Whether the edge coverage is antialiased (see `BrushOpts::contour_smoothing`).
     pub contour_smoothing: bool,
-    /// Strength of the document-anchored paper grain (0..=1).
+    /// Bristle streaks of the Blend tool (0..=1); always 0 for the other tools.
     pub texture: f64,
     /// Does pressure change the size? If not, the size is `default_width`.
     pub size_pressure: bool,
@@ -472,6 +472,9 @@ impl Style {
             colour: o.colour.clamp(0.0, 1.0),
             ..self
         };
+        if !s.blend {
+            s.texture = 0.0; // only the Blend tool has a texture (its bristles)
+        }
         if let Some((lo, hi)) = o.size_range {
             let big = self.max_width;
             s.min_width = big * lo.clamp(0.0, 1.0);
@@ -738,13 +741,15 @@ mod tests {
     }
 
     #[test]
-    fn textured_brushes_use_the_dab_engine_and_keep_texture_strength() {
+    fn only_the_blend_tool_keeps_a_texture() {
         let options = BrushOpts { texture: 0.65, ..BrushOpts::default() };
         let square = Tool::Pen.style().with_brush(&options);
         let round = Tool::Pen.style().with_brush(&BrushOpts { roundness: 1.0, ..options });
-        assert!((square.texture - 0.65).abs() < 1e-12);
-        assert!(!square.is_plain_square());
-        assert!(!round.is_hard_round());
+        assert_eq!(square.texture, 0.0, "the brush has no paper grain");
+        assert!(square.is_plain_square());
+        assert!(round.is_hard_round());
+        let blend = Tool::Blend.style().with_brush(&options);
+        assert!((blend.texture - 0.65).abs() < 1e-12, "the Blend tool keeps its bristles");
     }
 
     #[test]

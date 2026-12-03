@@ -44,7 +44,7 @@
 //!   checks every one, gutters included, at the end of every GPU stroke.
 
 mod selection;
-pub(crate) use selection::{Band, Coverage, Overlay, SelectionOverlay};
+pub(crate) use selection::{Band, Coverage, Overlay, PulseDraw, SelectionOverlay};
 
 use crate::gpu::GpuContext;
 use ash::vk;
@@ -1836,6 +1836,7 @@ mod tests {
             origin: (0.0, 0.0),
             accent: (0.2, 0.55, 1.0),
             lasso: vec![(2.0, 60.0), (30.0, 60.0), (60.0, 60.0)],
+            pulses: Vec::new(),
         };
         let _texture = overlay.render(&o).expect("the overlay renders");
         let bytes = overlay.read_newest();
@@ -1845,6 +1846,56 @@ mod tests {
         assert!(alpha(32, 32) < 10, "nothing in the middle: {}", alpha(32, 32));
         assert!(alpha(4, 4) < 10, "nothing far outside: {}", alpha(4, 4));
         assert!(alpha(20, 60) > 100, "the lasso line: {}", alpha(20, 60));
+    }
+
+    /// An undo ripple just started: a flash on the changed square, nothing far from it.
+    #[test]
+    fn undo_ripple_flashes_what_changed() {
+        let Some((mut canvas, _gtk)) = test_canvas() else { return };
+        let Some(overlay) = canvas.selection_overlay() else { panic!("the selection overlay failed to build") };
+        // Distance to the square 16..48 (screen px = texels here), encoded as the shader reads it.
+        let mut field = vec![0u8; 64 * 64];
+        for y in 0..64 {
+            for x in 0..64 {
+                let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+                let out = ((16.0 - fx).max(fx - 48.0).max(0.0)).hypot((16.0 - fy).max(fy - 48.0).max(0.0));
+                let inn = (fx - 16.0).min(48.0 - fx).min(fy - 16.0).min(48.0 - fy);
+                let d = if out > 0.0 { out } else { -inn };
+                field[y * 64 + x] = (((d + 12.0) / 52.0).clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+        }
+        let band = Band { dir: (1.0, 0.0), period: 100.0, speed: 10.0, rgb: (1.0, 1.0, 1.0), peak: 0.0 };
+        let o = Overlay {
+            size: (64.0, 64.0),
+            scale: 1.0,
+            to_canvas: Affine::IDENTITY,
+            canvas: (64.0, 64.0),
+            coverage: Coverage::Nothing,
+            time: 0.0,
+            fade: 1.0,
+            tint: (0.0, 0.0, 0.0, 0.0),
+            bands: [band, band],
+            origin: (0.0, 0.0),
+            accent: (0.2, 0.55, 1.0),
+            lasso: Vec::new(),
+            pulses: vec![PulseDraw {
+                id: 1,
+                field: std::sync::Arc::new(field),
+                size: (64, 64),
+                rect: (0.0, 0.0, 64.0, 64.0),
+                margin: 16.0,
+                span: 64.0,
+                t: 0.01,
+                fade: 1.0,
+                near: (1.0, 0.8, 0.3),
+                far: (1.0, 0.4, 0.5),
+            }],
+        };
+        let _texture = overlay.render(&o).expect("the overlay renders");
+        let bytes = overlay.read_newest();
+        let alpha = |x: usize, y: usize| bytes[(y * 64 + x) * 4 + 3];
+        assert!(alpha(32, 32) > 60, "the flash on the changed square: {}", alpha(32, 32));
+        assert!(alpha(1, 1) < alpha(32, 32) / 2, "fainter far away: {} vs {}", alpha(1, 1), alpha(32, 32));
     }
 
     /// Mips reduced straight into the atlas are the very texels the read-back GPU path makes.

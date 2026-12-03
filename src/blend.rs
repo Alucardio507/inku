@@ -1,4 +1,4 @@
-//! The pixel maths of the brush engines: blend modes, dithering and the colour spaces the Blend
+//! The pixel maths of the brush engines: blend modes, quantising and the colour spaces the Blend
 //! tool mixes in. Everything here is pure (no `Doc`, no GTK), so it is cheap to test exhaustively
 //! and the same kernels can later serve layer blend modes.
 //!
@@ -10,16 +10,12 @@
 //!     stored (sRGB-encoded), which is what Photoshop, Krita, Clip Studio and Procreate do. A
 //!     brush blends with the *layer it paints on*.
 //!
-//! Dithering
-//!   * A soft, low-opacity stroke has only a few dozen distinct 8-bit alpha levels across its
-//!     edge, which shows up as rings. The dab engine's `pack` rounds with a *static, low-
-//!     discrepancy* threshold (`dither`, interleaved gradient noise) instead of to nearest: the
-//!     expected value stays exact, gradients stay smooth, and the pattern is far less visible
-//!     than white noise. One threshold is shared by all four channels of a pixel, so a
-//!     premultiplied pixel never ends up with colour > alpha.
-//!   * The Blend tool does not dither at all (see `stroke::Smudge`): it keeps each pixel's
-//!     rounding error and feeds it back into the next stamp, so weak smudges accumulate exactly
-//!     and nothing is random.
+//! Quantising
+//!   * The dab engine's `pack` rounds every channel to nearest, with no dither: a static dither
+//!     threshold errs the same way at a pixel in every stroke, so overlapping translucent strokes
+//!     piled the errors up into a visible grain.
+//!   * The Blend tool keeps each pixel's rounding error and feeds it back into the next stamp
+//!     (see `stroke::Smudge`), so weak smudges accumulate exactly.
 
 use std::sync::OnceLock;
 
@@ -375,42 +371,15 @@ impl Paint {
     }
 }
 
-// ---- dithering ---------------------------------------------------------------------------------
+// ---- quantising --------------------------------------------------------------------------------
 
-/// White threshold noise in 0..1 (never reaching 1), fixed for a pixel and a `salt`. No brush
-/// engine uses it any more (`dither` is smoother, and the Blend tool carries its rounding error
-/// instead), but it stays for anything that wants plain random thresholds.
-#[allow(dead_code)]
+/// Quantise a premultiplied pixel (0..=255 floats) to bytes: every channel rounds to nearest,
+/// colour never above alpha. No dither: a threshold fixed per pixel errs the same way in every
+/// stroke, so where translucent strokes overlap the errors pile up into visible grain.
 #[inline]
-pub fn noise(x: i32, y: i32, salt: u32) -> f32 {
-    let mut h = (x as u32).wrapping_mul(0x9E37_79B1) ^ (y as u32).wrapping_mul(0x85EB_CA77) ^ salt.wrapping_mul(0xC2B2_AE3D);
-    h ^= h >> 15;
-    h = h.wrapping_mul(0x2C1B_3C6D);
-    h ^= h >> 12;
-    h = h.wrapping_mul(0x297A_2D39);
-    h ^= h >> 15;
-    (h >> 16) as f32 / 65536.0
-}
-
-/// A fixed threshold in 0..1 (never reaching 1) for a pixel: interleaved gradient noise. Like
-/// `noise` it is the same every time for a pixel (a stroke repainted from its starting pixels
-/// never shimmers), but neighbouring thresholds are spread evenly instead of clumping at
-/// random, so the dithering reads as a fine, even texture rather than speckle.
-#[inline]
-pub fn dither(x: i32, y: i32) -> f32 {
-    let f = x as f32 * 0.067_110_56 + y as f32 * 0.005_837_15;
-    let g = 52.982_918_9 * (f - f.floor());
-    (g - g.floor()).min(0.999_999)
-}
-
-/// Quantise a premultiplied pixel (0..=255 floats) to bytes. Each channel rounds down after
-/// adding the threshold `t` (0..1), i.e. up with probability equal to its fraction. An opacity
-/// under one level is rounded plainly, so a faint halo never sprinkles opaque-ish specks into
-/// blank paper. Colour is never above alpha.
-#[inline]
-pub fn pack(v: [f32; 4], t: f32) -> u32 {
-    let a = (if v[3] < 1.0 { (v[3] + 0.5).floor() } else { (v[3] + t).floor() }).clamp(0.0, 255.0);
-    let q = |c: f32| (c + t).floor().clamp(0.0, a);
+pub fn pack(v: [f32; 4]) -> u32 {
+    let a = (v[3] + 0.5).floor().clamp(0.0, 255.0);
+    let q = |c: f32| (c + 0.5).floor().clamp(0.0, a);
     u32::from_ne_bytes([q(v[0]) as u8, q(v[1]) as u8, q(v[2]) as u8, a as u8])
 }
 
@@ -671,12 +640,12 @@ mod tests {
         for mode in BlendMode::ALL {
             let paint = Paint::new(mode, ink, false);
             let none = paint.over(under, 0.0);
-            assert_eq!(pack(none, 0.5), under, "{mode:?}: opacity 0 must be a no-op");
+            assert_eq!(pack(none), under, "{mode:?}: opacity 0 must be a no-op");
         }
         let normal = Paint::new(BlendMode::Normal, ink, false);
         for t in [0.0, 0.3, 0.99998] {
-            assert_eq!(pack(normal.over(under, 1.0), t), ink, "solid ink, threshold {t}");
-            assert_eq!(pack(normal.over(0, 1.0), t), ink);
+            assert_eq!(pack(normal.over(under, 1.0)), ink, "solid ink, threshold {t}");
+            assert_eq!(pack(normal.over(0, 1.0)), ink);
         }
     }
 
@@ -684,47 +653,23 @@ mod tests {
     fn direct_opacity_sets_and_caps_like_the_old_engine() {
         let ink = px(20, 40, 60, 255);
         let pen = Paint::new(BlendMode::Normal, ink, true);
-        let once = pack(pen.over(0, 0.5), 0.5);
-        assert_eq!(pack(pen.over(once, 0.5), 0.5), once, "painting again changes nothing");
-        assert_eq!(pack(pen.over(ink, 0.5), 0.5), once, "it sets, it does not mix");
+        let once = pack(pen.over(0, 0.5));
+        assert_eq!(pack(pen.over(once, 0.5)), once, "painting again changes nothing");
+        assert_eq!(pack(pen.over(ink, 0.5)), once, "it sets, it does not mix");
         let eraser = Paint::new(BlendMode::Normal, 0, true);
-        let erased = pack(eraser.over(ink, 0.5), 0.0);
-        assert_eq!(erased.to_ne_bytes()[3], 127);
-        assert_eq!(pack(eraser.over(erased, 0.5), 0.0), erased, "erasing again takes no more");
+        let erased = pack(eraser.over(ink, 0.5));
+        assert_eq!(erased.to_ne_bytes()[3], 128);
+        assert_eq!(pack(eraser.over(erased, 0.5)), erased, "erasing again takes no more");
     }
 
     #[test]
-    fn pack_is_unbiased_and_keeps_colour_below_alpha() {
-        // 100.25 rounds up a quarter of the time.
-        let ups = (0..1000).filter(|&i| pack([100.25, 0.0, 0.0, 255.0], i as f32 / 1000.0).to_ne_bytes()[0] == 101).count();
-        assert!((240..=260).contains(&ups), "{ups}");
-        // Nowhere does a channel exceed alpha, even where they are equal and non-integer.
-        for i in 0..1000 {
-            let t = i as f32 / 1000.0;
-            let [r, g, b, a] = pack([37.6, 37.6, 37.6, 37.6], t).to_ne_bytes();
-            assert!(r <= a && g <= a && b <= a);
-        }
-        // Under one level of opacity, round plainly: no speckle in blank paper.
-        assert_eq!(pack([0.3, 0.3, 0.3, 0.3], 0.99), 0);
-        assert_eq!(pack([0.0, 0.0, 0.0, 0.7], 0.0).to_ne_bytes()[3], 1);
-    }
-
-    #[test]
-    fn dither_is_static_below_one_and_evenly_spread() {
-        let mut sum = 0.0f64;
-        for y in 0..64 {
-            for x in 0..64 {
-                let t = dither(x, y);
-                assert!((0.0..1.0).contains(&t), "{t}");
-                assert_eq!(t, dither(x, y));
-                sum += t as f64;
-            }
-        }
-        let mean = sum / (64.0 * 64.0);
-        assert!((mean - 0.5).abs() < 0.03, "{mean}");
-        // Far-flung pixels are not all the same (and the large-canvas coordinates stay valid).
-        assert_ne!(dither(1, 1), dither(2, 1));
-        assert!((0.0..1.0).contains(&dither(9_999, 9_999)));
+    fn pack_rounds_to_nearest_and_keeps_colour_below_alpha() {
+        assert_eq!(pack([100.49, 0.0, 0.0, 255.0]).to_ne_bytes()[0], 100);
+        assert_eq!(pack([100.5, 0.0, 0.0, 255.0]).to_ne_bytes()[0], 101);
+        let [r, g, b, a] = pack([37.6, 37.6, 37.6, 37.6]).to_ne_bytes();
+        assert!(r <= a && g <= a && b <= a);
+        assert_eq!(pack([0.3, 0.3, 0.3, 0.3]), 0);
+        assert_eq!(pack([0.0, 0.0, 0.0, 0.7]).to_ne_bytes()[3], 1);
     }
 
     #[test]
@@ -733,21 +678,6 @@ mod tests {
             let p = px(200, 90, 30, 220);
             assert_eq!(space.to_work(p), space.to_work_f([200.0, 90.0, 30.0, 220.0]));
         }
-    }
-
-    #[test]
-    fn noise_stays_below_one_and_is_spread_out() {
-        let mut sum = 0.0f64;
-        for y in 0..64 {
-            for x in 0..64 {
-                let n = noise(x, y, 7);
-                assert!((0.0..1.0).contains(&n));
-                sum += n as f64;
-            }
-        }
-        let mean = sum / 4096.0;
-        assert!((0.45..0.55).contains(&mean), "{mean}");
-        assert_ne!(noise(3, 4, 1), noise(3, 4, 2));
     }
 
     #[test]

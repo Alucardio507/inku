@@ -2196,12 +2196,28 @@ pub struct LayerStack {
     /// Stands in for the selected layer while there are none. It gives the canvas its size and
     /// is never drawn or saved; `ensure_layer` makes a real layer before anything is edited.
     empty: Doc,
-    /// Global history: the id of the layer each undo step belongs to, oldest first, across all
-    /// layers. Undo walks it backwards whichever layer is selected; `future` is the redo side.
-    history: Vec<u64>,
-    future: Vec<u64>,
-    /// The layer the last undo / redo changed (its `changes` are what the ripple shows).
+    /// Global history, oldest first, across all layers: pixel steps name the layer they belong
+    /// to; layer creations and deletions are steps of their own. Undo walks it backwards whichever
+    /// layer is selected; `future` is the redo side.
+    history: Vec<Step>,
+    future: Vec<Step>,
+    /// The layer the last undo / redo changed (its `changes` are what the ripple shows); `None`
+    /// after a step that added or removed layers (no ripple).
     last_changed: Option<u64>,
+}
+
+/// One step of the global history (see `LayerStack::flip`).
+enum Step {
+    /// A step in the own history of the layer with this id (a stroke, a selection change...).
+    Paint(u64),
+    /// The layer with this id is in the stack: flipping takes it out. `select` is the layer to
+    /// select afterwards (`None`: the one below).
+    Exists { id: u64, select: Option<u64> },
+    /// The layer is out of the stack (with its own history): flipping puts it back at `at`.
+    /// `select` as above (`None`: the layer put back).
+    Gone { layer: Box<Layer>, at: usize, select: Option<u64> },
+    /// Several structural steps made as one (a merge).
+    Group(Vec<Step>),
 }
 
 /// The global history keeps at most this many step ids (each layer trims its own steps anyway;
@@ -2404,6 +2420,35 @@ impl LayerStack {
             Some(layer) => &mut layer.doc,
             None => &mut self.empty,
         }
+    }
+
+    /// The selection belongs to the drawing, not to a layer: it lives in the doc being edited
+    /// (every paint operation clips to its own doc's) and goes along whenever another layer is
+    /// selected. The other layers hold an empty stand-in. This takes it out of the active doc...
+    fn take_selection(&mut self) -> Selection {
+        let doc = self.active_doc_mut();
+        let blank = Selection::new(doc.w, doc.h);
+        std::mem::replace(&mut doc.sel, blank)
+    }
+
+    /// ...and this puts it into the (now) active one.
+    fn put_selection(&mut self, sel: Selection) {
+        self.active_doc_mut().sel = sel;
+    }
+
+    /// Undo / redo on layer `index`, which may not be the selected one: the live selection
+    /// visits it for the step (a selection step swaps it), then comes back.
+    fn step_on(&mut self, index: usize, f: impl FnOnce(&mut Doc) -> bool) -> bool {
+        if index == self.active {
+            return f(&mut self.layers[index].doc);
+        }
+        let sel = self.take_selection();
+        let doc = &mut self.layers[index].doc;
+        let blank = std::mem::replace(&mut doc.sel, sel);
+        let done = f(doc);
+        let sel = std::mem::replace(&mut doc.sel, blank);
+        self.put_selection(sel);
+        done
     }
 
     pub fn layers(&self) -> Vec<LayerInfo> {
@@ -2731,15 +2776,19 @@ impl LayerStack {
         self.sync_history(); // the steps made on the layer being left are recorded in order
         let Some(layer) = self.layers.get(index) else { return false };
         if layer.locked || self.active == index { return false; }
+        let sel = self.take_selection();
         self.active = index;
+        self.put_selection(sel);
         // Merely choosing the layer is view state, not a document edit: do not mark the
         // drawing unsaved until its pixels or the stack structure actually changes.
         true
     }
 
     /// A new empty layer just above the selected one (on top if there is none), selected.
+    /// An undo step.
     pub fn add_layer(&mut self) -> usize {
-        self.sync_history();
+        self.begin_structural();
+        let before = self.active_id();
         let mut n = 1usize;
         while self.layers.iter().any(|layer| layer.name == format!("Layer {n}")) {
             n += 1;
@@ -2748,6 +2797,7 @@ impl LayerStack {
         let id = self.next_id;
         self.next_id += 1;
         let at = if self.layers.is_empty() { 0 } else { (self.active + 1).min(self.layers.len()) };
+        let sel = self.take_selection();
         self.layers.insert(at, Layer {
             id,
             name: format!("Layer {n}"),
@@ -2757,14 +2807,19 @@ impl LayerStack {
             doc: Doc::new(w, h),
         });
         self.active = at;
+        self.put_selection(sel);
         self.revision = self.revision.wrapping_add(1);
+        self.record(Step::Exists { id, select: before });
         at
     }
 
     /// A copy of a layer, right above it and selected: same pixels, visibility and opacity.
+    /// An undo step.
     pub fn duplicate_layer(&mut self, index: usize) -> bool {
-        self.sync_history();
-        let Some(src) = self.layers.get(index) else { return false };
+        if index >= self.layers.len() { return false; }
+        self.begin_structural();
+        let before = self.active_id();
+        let src = &self.layers[index];
         let base: String = src.name.chars().take(40).collect();
         let mut name = format!("{base} copy");
         let mut n = 2;
@@ -2772,11 +2827,15 @@ impl LayerStack {
             name = format!("{base} copy {n}");
             n += 1;
         }
-        let copy = Layer { id: self.next_id, name, visible: src.visible, opacity: src.opacity, locked: false, doc: src.doc.duplicate_pixels() };
+        let id = self.next_id;
+        let copy = Layer { id, name, visible: src.visible, opacity: src.opacity, locked: false, doc: src.doc.duplicate_pixels() };
         self.next_id += 1;
+        let sel = self.take_selection();
         self.layers.insert(index + 1, copy);
         self.active = index + 1;
+        self.put_selection(sel);
         self.revision = self.revision.wrapping_add(1);
+        self.record(Step::Exists { id, select: before });
         true
     }
 
@@ -2789,10 +2848,13 @@ impl LayerStack {
     }
 
     /// Removes any layer, including the last one: a stack with no layers is simply transparent.
+    /// An undo step: undoing puts the layer back, with its own history.
     pub fn delete_layer(&mut self, index: usize) -> bool {
-        self.sync_history();
         if index >= self.layers.len() { return false; }
-        self.layers.remove(index);
+        self.begin_structural();
+        let before = self.active_id();
+        let sel = self.take_selection();
+        let layer = Box::new(self.layers.remove(index));
         if self.layers.is_empty() {
             self.active = 0;
         } else if index < self.active {
@@ -2800,7 +2862,9 @@ impl LayerStack {
         } else if index == self.active {
             self.active = index.saturating_sub(1).min(self.layers.len() - 1); // the one below
         }
+        self.put_selection(sel);
         self.revision = self.revision.wrapping_add(1);
+        self.record(Step::Gone { layer, at: index, select: before });
         true
     }
 
@@ -2822,11 +2886,9 @@ impl LayerStack {
     /// layer keeps its name and place, becomes the selected layer, and the upper layer is gone.
     /// `Err` says why nothing happened.
     ///
-    /// Like deleting a layer this is not an undo step. The lower layer starts a fresh history
-    /// (otherwise undoing one of its older strokes would run on pixels it no longer matches);
-    /// its selection is kept.
+    /// One undo step. The merged layer is a new layer (new id, fresh history) that takes the
+    /// place of the two; undoing puts both back with their own histories. The selection is kept.
     pub fn merge_down(&mut self, index: usize) -> Result<(), &'static str> {
-        self.sync_history();
         if index == 0 || index >= self.layers.len() {
             return Err("There is no layer below to merge into");
         }
@@ -2849,7 +2911,6 @@ impl LayerStack {
             u32::from_ne_bytes(b)
         };
         let mut merged = below.doc.duplicate_pixels();
-        merged.sel = below.doc.sel.clone();
         if below.opacity < 1.0 {
             for tile in merged.tiles.iter_mut().flatten() {
                 for p in Arc::make_mut(&mut tile.pix).iter_mut() {
@@ -2867,11 +2928,23 @@ impl LayerStack {
         // Every picture is new (and a missing tile may now show a new neighbour in its border).
         merged.render = fresh_render(&merged.tiles, merged.tw, merged.th);
         bump_pixel_gen();
-        self.layers[index - 1].doc = merged;
-        self.layers[index - 1].opacity = 1.0;
-        self.layers.remove(index);
+        self.begin_structural();
+        let before = self.active_id();
+        let id = self.next_id;
+        self.next_id += 1;
+        let sel = self.take_selection();
+        let upper = Box::new(self.layers.remove(index));
+        let below = &self.layers[index - 1];
+        let joined = Layer { id, name: below.name.clone(), visible: true, opacity: 1.0, locked: false, doc: merged };
+        let lower = Box::new(std::mem::replace(&mut self.layers[index - 1], joined));
         self.active = index - 1;
+        self.put_selection(sel);
         self.revision = self.revision.wrapping_add(1);
+        self.record(Step::Group(vec![
+            Step::Gone { layer: upper, at: index, select: before },
+            Step::Gone { layer: lower, at: index - 1, select: None },
+            Step::Exists { id, select: None },
+        ]));
         Ok(())
     }
 
@@ -2903,19 +2976,96 @@ impl LayerStack {
             let doc = &mut layer.doc;
             if doc.pushes > doc.logged {
                 let n = (doc.pushes - doc.logged) as usize;
-                self.history.extend(std::iter::repeat_n(layer.id, n));
+                let id = layer.id;
+                self.history.extend((0..n).map(|_| Step::Paint(id)));
                 doc.logged = doc.pushes;
                 fresh = true;
             }
         }
         if fresh {
-            self.future.clear();
-            for layer in &mut self.layers {
-                layer.doc.redo.clear();
+            self.end_redo_branch();
+        }
+    }
+
+    /// A new step was made: nothing can be redone any more, on any layer. Also keeps the global
+    /// history within its length.
+    fn end_redo_branch(&mut self) {
+        self.future.clear();
+        for layer in &mut self.layers {
+            layer.doc.redo.clear();
+        }
+        if self.history.len() > MAX_GLOBAL_HISTORY {
+            let extra = self.history.len() - MAX_GLOBAL_HISTORY;
+            self.history.drain(..extra);
+        }
+    }
+
+    /// Before a structural edit (a layer added, removed, merged): pending pixel steps are logged
+    /// first, and the redo branch ends.
+    fn begin_structural(&mut self) {
+        self.sync_history();
+        self.end_redo_branch();
+    }
+
+    /// Log a structural step made after `begin_structural`.
+    fn record(&mut self, step: Step) {
+        self.history.push(step);
+        if self.history.len() > MAX_GLOBAL_HISTORY {
+            self.history.remove(0);
+        }
+    }
+
+    fn active_id(&self) -> Option<u64> {
+        self.layers.get(self.active).map(|l| l.id)
+    }
+
+    /// Select the layer with id `id` if it is there, else the one at `fallback` (clamped).
+    fn select_after_flip(&mut self, id: Option<u64>, fallback: usize) {
+        self.active = id
+            .and_then(|id| self.layers.iter().position(|l| l.id == id))
+            .unwrap_or_else(|| fallback.min(self.layers.len().saturating_sub(1)));
+    }
+
+    /// Undo (`redo` false) or redo one step. Returns the step that reverses it, or `None` when
+    /// the step could not be applied (its layer is gone, or its own history dropped it).
+    fn flip(&mut self, step: Step, redo: bool) -> Option<Step> {
+        match step {
+            Step::Paint(id) => {
+                let index = self.layers.iter().position(|l| l.id == id)?;
+                let done = self.step_on(index, if redo { Doc::redo } else { Doc::undo });
+                done.then(|| {
+                    self.last_changed = Some(id);
+                    Step::Paint(id)
+                })
             }
-            if self.history.len() > MAX_GLOBAL_HISTORY {
-                let extra = self.history.len() - MAX_GLOBAL_HISTORY;
-                self.history.drain(..extra);
+            Step::Exists { id, select } => {
+                let at = self.layers.iter().position(|l| l.id == id)?;
+                let now = self.active_id();
+                let sel = self.take_selection();
+                let layer = Box::new(self.layers.remove(at));
+                self.select_after_flip(select, at.saturating_sub(1));
+                self.put_selection(sel);
+                self.revision = self.revision.wrapping_add(1);
+                self.last_changed = None;
+                Some(Step::Gone { layer, at, select: now })
+            }
+            Step::Gone { layer, at, select } => {
+                let now = self.active_id();
+                let id = layer.id;
+                let at = at.min(self.layers.len());
+                let sel = self.take_selection();
+                self.layers.insert(at, *layer);
+                self.select_after_flip(select, at);
+                self.put_selection(sel);
+                self.revision = self.revision.wrapping_add(1);
+                self.last_changed = None;
+                Some(Step::Exists { id, select: now })
+            }
+            Step::Group(steps) => {
+                // Applied last to first; the reverse group is then stored in that order, so
+                // flipping it again (also last to first) replays the original order.
+                let flipped: Vec<Step> = steps.into_iter().rev().filter_map(|s| self.flip(s, redo)).collect();
+                (!flipped.is_empty()).then_some(Step::Group(flipped))
             }
         }
     }
@@ -2931,12 +3081,10 @@ impl LayerStack {
             return false;
         }
         self.sync_history();
-        while let Some(id) = self.history.pop() {
-            // A step of a deleted layer, or one its layer already dropped, is skipped.
-            let Some(layer) = self.layers.iter_mut().find(|l| l.id == id) else { continue };
-            if layer.doc.undo() {
-                self.future.push(id);
-                self.last_changed = Some(id);
+        while let Some(step) = self.history.pop() {
+            // A step of a layer that is gone, or one its layer already dropped, is skipped.
+            if let Some(back) = self.flip(step, false) {
+                self.future.push(back);
                 return true;
             }
         }
@@ -2949,11 +3097,9 @@ impl LayerStack {
             return false;
         }
         self.sync_history();
-        while let Some(id) = self.future.pop() {
-            let Some(layer) = self.layers.iter_mut().find(|l| l.id == id) else { continue };
-            if layer.doc.redo() {
-                self.history.push(id);
-                self.last_changed = Some(id);
+        while let Some(step) = self.future.pop() {
+            if let Some(back) = self.flip(step, true) {
+                self.history.push(back);
                 return true;
             }
         }
@@ -2962,7 +3108,7 @@ impl LayerStack {
 
     /// Is there a step left to undo, on any layer?
     pub fn can_undo(&self) -> bool {
-        self.layers.iter().any(|l| l.doc.can_undo())
+        self.history.iter().any(|s| !matches!(s, Step::Paint(_))) || self.layers.iter().any(|l| l.doc.can_undo())
     }
 
     /// True once any layer dropped its oldest history steps.
@@ -2972,9 +3118,8 @@ impl LayerStack {
 
     /// What the last undo / redo changed, on the layer it changed.
     pub fn changes(&self) -> &[Change] {
-        self.last_changed
-            .and_then(|id| self.layers.iter().find(|l| l.id == id))
-            .map_or_else(|| self.active_doc().changes(), |l| l.doc.changes())
+        let Some(id) = self.last_changed else { return &[] };
+        self.layers.iter().find(|l| l.id == id).map_or(&[], |l| l.doc.changes())
     }
 
     /// Where the layer with this id is in the stack now (ids survive reordering).
@@ -3164,7 +3309,7 @@ mod tests {
         assert!(painted(&stack, 1, 0));
         assert!(stack.undo());
         assert!(!painted(&stack, 1, 0));
-        assert!(!stack.undo() && !stack.can_undo());
+        assert!(stack.can_undo(), "making the top layer is a step too");
 
         // Redo in the same order, from the bottom layer this time.
         assert!(stack.select_layer(0));
@@ -3179,20 +3324,64 @@ mod tests {
         assert!(stack.undo() && !painted(&stack, 0, 10));
     }
 
-    /// Steps of a deleted layer are skipped; the history goes on with the others.
+    /// Creating and deleting layers are undo steps; a deleted layer comes back with its history.
     #[test]
-    fn global_undo_skips_deleted_layers() {
+    fn layer_creation_and_deletion_are_undone() {
         let mut stack = LayerStack::new(48, 48);
         stack.begin_stroke();
         stack.fill_rect(IRect { x0: 0, y0: 0, x1: 4, y1: 4 }, INK);
         assert!(stack.end_stroke());
         stack.add_layer();
+        let top = stack.layer_ids()[1];
         stack.begin_stroke();
         stack.fill_rect(IRect { x0: 8, y0: 0, x1: 12, y1: 4 }, INK);
         assert!(stack.end_stroke());
         assert!(stack.delete_layer(1));
-        assert!(stack.undo(), "the remaining layer's stroke is next");
-        assert!(!stack.undo());
+        assert_eq!(stack.layer_count(), 1);
+
+        assert!(stack.undo(), "the deletion is undone");
+        assert_eq!(stack.layer_ids()[1], top);
+        assert_eq!(stack.active_index(), 1, "the deleted layer was selected: it is again");
+        assert!(stack.layers[1].doc.tiles[0].is_some());
+        assert!(stack.undo(), "then its stroke");
+        assert!(stack.layers[1].doc.tiles[0].as_ref().is_none_or(|t| t.pix[9] == 0));
+        assert!(stack.undo(), "then its creation");
+        assert_eq!(stack.layer_count(), 1);
+        assert_eq!(stack.active_index(), 0);
+        assert!(stack.undo(), "then the first stroke");
+        assert!(!stack.undo() && !stack.can_undo());
+
+        assert!(stack.redo() && stack.redo(), "stroke, then the layer");
+        assert_eq!(stack.layer_ids(), vec![1, top]);
+        assert!(stack.redo() && stack.layers[1].doc.tiles[0].as_ref().is_some_and(|t| t.pix[9] != 0));
+        assert!(stack.redo() && stack.layer_count() == 1, "and the deletion again");
+        assert!(!stack.redo());
+
+        // A new action ends the redo branch, layer steps included.
+        assert!(stack.undo() && stack.layer_count() == 2);
+        stack.add_layer();
+        assert!(!stack.redo());
+    }
+
+    /// Duplicating and merging down undo in one step each.
+    #[test]
+    fn duplicate_and_merge_are_undone() {
+        let mut stack = LayerStack::new(48, 48);
+        stack.begin_stroke();
+        stack.fill_rect(IRect { x0: 0, y0: 0, x1: 4, y1: 4 }, INK);
+        assert!(stack.end_stroke());
+        assert!(stack.duplicate_layer(0));
+        assert_eq!(stack.layer_count(), 2);
+        let ids = stack.layer_ids();
+        assert!(stack.merge_down(1).is_ok());
+        assert_eq!(stack.layer_count(), 1);
+        assert!(stack.undo(), "the merge is undone in one step");
+        assert_eq!(stack.layer_ids(), ids);
+        assert_eq!(stack.active_index(), 1);
+        assert!(stack.redo() && stack.layer_count() == 1);
+        assert!(stack.undo() && stack.undo(), "the merge, then the duplicate");
+        assert_eq!(stack.layer_ids(), vec![ids[0]]);
+        assert!(stack.layers[0].doc.tiles[0].is_some(), "the original keeps its stroke");
     }
 
     #[test]
@@ -3557,6 +3746,32 @@ mod tests {
         assert_eq!(a.flatten_rgb(), b.flatten_rgb());
         assert!(a.redo());
         assert_eq!(a.flatten_rgb(), painted);
+    }
+
+    #[test]
+    fn the_selection_follows_the_selected_layer() {
+        let mut stack = LayerStack::new(300, 260);
+        let sq = [(10.0, 10.0), (100.0, 10.0), (100.0, 100.0), (10.0, 100.0)];
+        assert!(stack.add_lasso(&sq)); // on layer 1
+        stack.add_layer(); // layer 2, selected: the lasso came along
+        assert!(stack.selection().contains(50, 50) && !stack.selection().contains(200, 200));
+        stack.begin_stroke();
+        stack.fill_rect(IRect { x0: 0, y0: 0, x1: 300, y1: 260 }, INK); // clipped to it
+        assert!(stack.end_stroke());
+        assert_ne!(stack.pixel_at(50, 50), 0);
+        assert_eq!(stack.pixel_at(200, 200), 0);
+        assert!(stack.select_layer(0));
+        assert!(stack.selection().contains(50, 50), "back on layer 1, still selected");
+        assert!(stack.undo()); // the stroke on layer 2
+        assert!(stack.undo()); // making layer 2
+        assert!(stack.selection().contains(50, 50), "removing a layer by undo keeps the selection");
+        assert!(stack.undo()); // the lasso (made on layer 1): gone, wherever we are
+        assert!(!stack.selection().is_active());
+        assert!(stack.redo() && stack.redo());
+        assert!(stack.selection().contains(50, 50));
+        assert!(stack.selection().contains(50, 50));
+        assert!(stack.delete_layer(1));
+        assert!(stack.selection().contains(50, 50), "deleting a layer keeps the selection");
     }
 
     #[test]

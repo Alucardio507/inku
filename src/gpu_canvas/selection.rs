@@ -12,6 +12,12 @@
 //! * The lasso being dragged is one instanced quad per segment, its fragments shaded by their
 //!   distance to the segment (round joins come free) with dashes running along its length.
 //!
+//! * The undo / redo ripple: each step's changed pixels come as a small signed-distance field
+//!   (made once, on the CPU, when the step is undone), drawn as one quad over its part of the
+//!   canvas. Every frame the shader turns the distance into the ring running out from the
+//!   outline, its echo, the flash and the sheen over what changed: a continuous animation at the
+//!   display's rate, not a few pre-drawn frames cross-faded.
+//!
 //! The result is its own shared dmabuf image (a separate pool from the canvas composite, which
 //! stays cached while the overlay animates). Any failure turns the overlay off for good; the
 //! canvas then draws the selection the GSK way again.
@@ -203,6 +209,90 @@ fn fs_seg(in: SegOut) -> @location(0) vec4<f32> {
     let rgb = line * core; // premultiplied, over the black halo
     return vec4<f32>(rgb, a);
 }
+
+// ---- the undo / redo ripple ----
+
+struct Pulse {
+    rect: vec4<f32>,    // the field's place on the canvas: x, y, width, height
+    geo: vec4<f32>,     // texels across, down, the margin round the changed area, its span (texels)
+    c0: vec4<f32>,      // colour near the changed pixels (rgb); a: 0..1 through the ripple
+    c1: vec4<f32>,      // colour far from them (rgb); a: fade-in
+};
+
+@group(1) @binding(0) var<uniform> pu: Pulse;
+@group(1) @binding(1) var field: texture_2d<f32>;
+@group(1) @binding(2) var fsamp: sampler;
+
+// The field holds the signed distance to the changed pixels' outline in screen px (positive
+// outside), mapped from -PULSE_IN..PULSE_OUT to 0..1. (`canvas::PULSE_FIELD_IN/OUT`.)
+const PULSE_IN: f32 = 12.0;
+const PULSE_OUT: f32 = 40.0;
+// How far the ring runs out (screen px). (`canvas::PULSE_REACH_PX`.)
+const PULSE_REACH: f32 = 18.0;
+
+struct PulseOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_pulse(@builtin(vertex_index) vi: u32) -> PulseOut {
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0),
+        vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0),
+    );
+    let k = corners[vi];
+    // Canvas -> screen: the inverse of the view's screen -> canvas map.
+    let c = pu.rect.xy + k * pu.rect.zw - u.t;
+    let det = u.m.x * u.m.w - u.m.z * u.m.y;
+    let p = vec2<f32>(u.m.w * c.x - u.m.z * c.y, u.m.x * c.y - u.m.y * c.x) / det;
+    var out: PulseOut;
+    out.pos = vec4<f32>(p.x / u.size.x * 2.0 - 1.0, 1.0 - p.y / u.size.y * 2.0, 0.0, 1.0);
+    out.uv = k;
+    return out;
+}
+
+/// A bump of half-width `w` at 0 (the ring's profile).
+fn bump(x: f32, w: f32) -> f32 {
+    return exp(-0.5 * x * x / (w * w));
+}
+
+@fragment
+fn fs_pulse(in: PulseOut) -> @location(0) vec4<f32> {
+    let d = textureSampleLevel(field, fsamp, in.uv, 0.0).r * (PULSE_IN + PULSE_OUT) - PULSE_IN;
+    let t = clamp(pu.c0.a, 0.0, 1.0);
+    let k = 1.0 - t;
+
+    // The ring leaves the outline and runs out, easing off: a crisp leading edge with a soft
+    // tail behind it. An echo follows a moment later, nearer and fainter.
+    let rho = 1.0 + (PULSE_REACH - 1.0) * (1.0 - k * k * k);
+    let x = d - rho;
+    let ring = 0.95 * pow(k, 1.5) * select(bump(x, 1.1), bump(x, 3.2), x < 0.0);
+    let t2 = clamp((t - 0.16) / 0.84, 0.0, 1.0);
+    let k2 = 1.0 - t2;
+    let rho2 = 1.0 + (PULSE_REACH * 0.65 - 1.0) * (1.0 - k2 * k2 * k2);
+    let echo = select(0.0, 0.38 * k2 * k2 * bump(d - rho2, 1.5), t > 0.16);
+    let halo = 0.16 * k * k * exp(-max(d, 0.0) / 7.0);
+
+    // On the changed pixels: a flash, gone in a third of the time, and a sheen sweeping across
+    // them along the diagonal.
+    let inside = 1.0 - smoothstep(-1.0, 1.0, d);
+    let f = max(1.0 - t / 0.35, 0.0);
+    let flash = 0.5 * f * f * inside;
+    let texel = in.uv * pu.geo.xy - vec2<f32>(pu.geo.z);
+    let diag = (texel.x + texel.y) / max(pu.geo.w, 1.0);
+    let sx = (diag - (t * 1.5 - 0.2)) / 0.08;
+    let sheen = 0.32 * exp(-sx * sx) * inside * k;
+
+    // Hue: near -> far colour with the distance from the outline, shifted along the diagonal.
+    let m = clamp(0.65 * clamp(d / (PULSE_REACH + 4.0), 0.0, 1.0) + 0.35 * clamp(diag, 0.0, 1.0), 0.0, 1.0);
+    let base = mix(pu.c0.rgb, pu.c1.rgb, m);
+    let glow = ring + echo + halo;
+    let hot = flash + sheen;
+    let a = min(glow + hot, 1.0) * pu.c1.a;
+    let rgb = mix(mix(base, vec3<f32>(1.0), 0.2), mix(base, vec3<f32>(1.0), 0.6), hot / max(glow + hot, 1e-5));
+    return vec4<f32>(rgb * a, a);
+}
 "#;
 
 #[repr(C)]
@@ -229,6 +319,15 @@ struct SelUniform {
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct PulseUniform {
+    rect: [f32; 4],
+    geo: [f32; 4],
+    c0: [f32; 4],
+    c1: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct GpuSeg {
     a: [f32; 2],
     b: [f32; 2],
@@ -246,6 +345,33 @@ pub(crate) struct Band {
     pub(crate) speed: f32,
     pub(crate) rgb: (f32, f32, f32),
     pub(crate) peak: f32,
+}
+
+/// One undo / redo ripple, as the canvas made it (see `canvas::Pulse`).
+#[derive(Clone)]
+pub(crate) struct PulseDraw {
+    /// Names the field: it is uploaded once, the first time this id is drawn.
+    pub(crate) id: u64,
+    /// The signed-distance field (`size` bytes, see the shader's `PULSE_IN` / `PULSE_OUT`).
+    pub(crate) field: Arc<Vec<u8>>,
+    pub(crate) size: (u32, u32),
+    /// Its place on the canvas: x, y, width, height.
+    pub(crate) rect: (f32, f32, f32, f32),
+    /// The margin round the changed area and the area's span, in texels.
+    pub(crate) margin: f32,
+    pub(crate) span: f32,
+    /// 0..1 through the ripple, and its fade-in.
+    pub(crate) t: f32,
+    pub(crate) fade: f32,
+    pub(crate) near: (f32, f32, f32),
+    pub(crate) far: (f32, f32, f32),
+}
+
+/// A ripple's field on the GPU.
+struct PulseGpu {
+    id: u64,
+    uniform: wgpu::Buffer,
+    bind: wgpu::BindGroup,
 }
 
 /// What is selected.
@@ -273,6 +399,8 @@ pub(crate) struct Overlay {
     pub(crate) accent: (f32, f32, f32),
     /// The lasso being dragged, in screen coordinates (empty: none).
     pub(crate) lasso: Vec<(f32, f32)>,
+    /// Undo / redo ripples still running, oldest first.
+    pub(crate) pulses: Vec<PulseDraw>,
 }
 
 pub(crate) struct SelectionOverlay {
@@ -280,7 +408,11 @@ pub(crate) struct SelectionOverlay {
     display: gdk::Display,
     full: wgpu::RenderPipeline,
     seg: wgpu::RenderPipeline,
+    pulse: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
+    pulse_layout: wgpu::BindGroupLayout,
+    /// The ripples' fields, kept while their ripple runs.
+    pulses: Vec<PulseGpu>,
     sampler: wgpu::Sampler,
     uniform: wgpu::Buffer,
     segs: wgpu::Buffer,
@@ -336,9 +468,41 @@ impl SelectionOverlay {
                 },
             ],
         });
+        let pulse_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("inku undo ripple"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("inku selection overlay"),
             bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pulse_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("inku undo ripple"),
+            bind_group_layouts: &[Some(&layout), Some(&pulse_layout)],
             immediate_size: 0,
         });
         let over = wgpu::BlendComponent {
@@ -349,10 +513,10 @@ impl SelectionOverlay {
         // The lasso's segments overlap at their joins: the brighter of the two wins, so a join
         // is never darker or more opaque than the line on either side of it.
         let max = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Max };
-        let pipeline = |label: &str, vs: &str, fs: &str, blend: wgpu::BlendComponent| {
+        let pipeline = |label: &str, vs: &str, fs: &str, blend: wgpu::BlendComponent, layout: &wgpu::PipelineLayout| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
-                layout: Some(&pipeline_layout),
+                layout: Some(layout),
                 vertex: wgpu::VertexState { module: &module, entry_point: Some(vs), compilation_options: Default::default(), buffers: &[] },
                 fragment: Some(wgpu::FragmentState {
                     module: &module,
@@ -371,8 +535,9 @@ impl SelectionOverlay {
                 cache: None,
             })
         };
-        let full = pipeline("inku selection overlay", "vs_full", "fs_sel", over);
-        let seg = pipeline("inku lasso", "vs_seg", "fs_seg", max);
+        let full = pipeline("inku selection overlay", "vs_full", "fs_sel", over, &pipeline_layout);
+        let seg = pipeline("inku lasso", "vs_seg", "fs_seg", max, &pipeline_layout);
+        let pulse = pipeline("inku undo ripple", "vs_pulse", "fs_pulse", over, &pulse_pipeline_layout);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("inku selection mask"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -398,7 +563,10 @@ impl SelectionOverlay {
             display,
             full,
             seg,
+            pulse,
             layout,
+            pulse_layout,
+            pulses: Vec::new(),
             sampler,
             uniform,
             segs,
@@ -525,6 +693,8 @@ impl SelectionOverlay {
             ],
         });
 
+        self.prepare_pulses(&o.pulses);
+
         let index = self.acquire_target(width, height)?;
         let (device, queue) = (&self.context.device, &self.context.queue);
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -548,6 +718,13 @@ impl SelectionOverlay {
             if mode > 0.0 {
                 pass.set_pipeline(&self.full);
                 pass.draw(0..3, 0..1);
+            }
+            if !self.pulses.is_empty() {
+                pass.set_pipeline(&self.pulse);
+                for p in &self.pulses {
+                    pass.set_bind_group(1, &p.bind, &[]);
+                    pass.draw(0..6, 0..1);
+                }
             }
             if !segs.is_empty() {
                 pass.set_pipeline(&self.seg);
@@ -598,6 +775,52 @@ impl SelectionOverlay {
                 None
             }
         }
+    }
+
+    /// The ripples to draw this frame: fields seen for the first time go up to the GPU, those
+    /// of finished ripples are let go, and every one gets this frame's moment.
+    fn prepare_pulses(&mut self, pulses: &[PulseDraw]) {
+        self.pulses.retain(|g| pulses.iter().any(|p| p.id == g.id));
+        let (device, queue) = (&self.context.device, &self.context.queue);
+        let mut ordered = Vec::with_capacity(pulses.len());
+        for p in pulses {
+            let found = self.pulses.iter().position(|g| g.id == p.id);
+            let g = match found {
+                Some(i) => self.pulses.swap_remove(i),
+                None => {
+                    let (w, h) = (p.size.0.max(1), p.size.1.max(1));
+                    if p.field.len() < (w * h) as usize {
+                        continue;
+                    }
+                    let view = Self::mask_texture(&self.context, w, h, &p.field);
+                    let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("inku undo ripple"),
+                        size: std::mem::size_of::<PulseUniform>() as u64,
+                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("inku undo ripple"),
+                        layout: &self.pulse_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
+                            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                        ],
+                    });
+                    PulseGpu { id: p.id, uniform, bind }
+                }
+            };
+            let u = PulseUniform {
+                rect: [p.rect.0, p.rect.1, p.rect.2, p.rect.3],
+                geo: [p.size.0 as f32, p.size.1 as f32, p.margin, p.span],
+                c0: [p.near.0, p.near.1, p.near.2, p.t],
+                c1: [p.far.0, p.far.1, p.far.2, p.fade],
+            };
+            queue.write_buffer(&g.uniform, 0, bytemuck::bytes_of(&u));
+            ordered.push(g);
+        }
+        self.pulses = ordered;
     }
 
     /// The image drawn last (tests).
@@ -665,5 +888,6 @@ mod tests {
     fn uniform_layout_matches_the_shader() {
         assert_eq!(std::mem::size_of::<super::SelUniform>(), 176);
         assert_eq!(std::mem::size_of::<super::GpuSeg>(), 32);
+        assert_eq!(std::mem::size_of::<super::PulseUniform>(), 64);
     }
 }

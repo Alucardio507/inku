@@ -306,20 +306,21 @@ const CSS: &str = "
 ";
 
 thread_local! {
+    /// This session's last applied settings of each effect (in memory only: a new session
+    /// starts every effect at its defaults).
     static REMEMBERED: RefCell<Vec<(EffectKind, Params)>> = const { RefCell::new(Vec::new()) };
     static STYLED: Cell<bool> = const { Cell::new(false) };
     /// The effect being set up (the widgets only hold it weakly, so it is not a loop).
     static ACTIVE: RefCell<Option<Rc<Session>>> = const { RefCell::new(None) };
+    /// The effect last opened this session: "Effects" comes back to it.
+    static LAST: Cell<Option<EffectKind>> = const { Cell::new(None) };
 }
 
 fn remembered(kind: EffectKind) -> Option<Params> {
-    REMEMBERED
-        .with(|r| r.borrow().iter().find(|(k, _)| *k == kind).map(|(_, p)| p.clone()))
-        .or_else(|| crate::settings::effect_params(kind))
+    REMEMBERED.with(|r| r.borrow().iter().find(|(k, _)| *k == kind).map(|(_, p)| p.clone()))
 }
 
 fn remember(kind: EffectKind, params: Params) {
-    crate::settings::save_effect_params(kind, &params);
     REMEMBERED.with(|r| {
         let mut r = r.borrow_mut();
         r.retain(|(k, _)| *k != kind);
@@ -981,12 +982,19 @@ pub fn open(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64, k
     open_inner(anchor, canvas, layer_id, kind, true);
 }
 
+/// Like `open`, on the effect last used this session (Blur the first time).
+pub fn open_last(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64) {
+    let kind = LAST.with(Cell::get).unwrap_or(EffectKind::Blur);
+    open(anchor, canvas, layer_id, kind);
+}
+
 /// (`slide`: whether the bar slides up from the bottom, or is simply there.)
 fn open_inner(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64, kind: EffectKind, slide: bool) {
     let Some(window) = anchor.root().and_then(|r| r.dynamic_cast::<gtk::Window>().ok()) else { return };
     let Some(overlay) = window.child().and_then(|c| c.downcast::<gtk::Overlay>().ok()) else { return };
     let Some((w, h, pixels)) = canvas.effect_begin(layer_id) else { return };
     add_style();
+    LAST.with(|l| l.set(Some(kind)));
 
     let (cw, ch) = canvas.canvas_size();
     let min_side = cw.min(ch).max(1) as f64;

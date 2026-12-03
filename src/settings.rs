@@ -5,7 +5,6 @@
 //! an older build erase settings it does not understand. Defaults are implicit: only values that
 //! differ from the code defaults are stored. Writes are debounced and atomic.
 
-use crate::effects::{EffectKind, Kind, Params, Value};
 use crate::blend::{BlendMode, MixSpace};
 use crate::tool::{self, BrushDirection, Settings, SmudgeKind, Tool};
 use std::cell::{Cell, RefCell};
@@ -27,8 +26,12 @@ impl Store {
     fn load() -> Self {
         let path = config_path();
         let contents = path.as_ref().and_then(|p| fs::read_to_string(p).ok());
-        let values = contents.as_deref().map(parse_file).unwrap_or_default();
-        Store { path, values, last_written: contents, dirty: false }
+        let mut values: BTreeMap<String, String> = contents.as_deref().map(parse_file).unwrap_or_default();
+        // Effect settings used to be kept here; they only last a session now: drop the old ones.
+        let before = values.len();
+        values.retain(|k, _| !k.starts_with("effect."));
+        let dirty = values.len() != before;
+        Store { path, values, last_written: contents, dirty }
     }
 
     fn get(&self, key: &str) -> Option<&str> {
@@ -414,109 +417,6 @@ pub fn save_tool_settings(settings: [Settings; 3]) {
             set("brush.pickup", b.pickup.to_string(), d.pickup.to_string());
             set("brush.mix_space", b.mix_space.key().into(), d.mix_space.key().into());
             set("brush.colour", b.colour.to_string(), d.colour.to_string());
-        }
-        changed
-    });
-    if changed {
-        schedule_save();
-    }
-}
-
-fn effect_key(kind: EffectKind) -> &'static str {
-    match kind {
-        EffectKind::Blur => "blur",
-        EffectKind::Sharpen => "sharpen",
-        EffectKind::Pixelate => "pixelate",
-        EffectKind::Noise => "noise",
-        EffectKind::HueSat => "hue_sat",
-        EffectKind::Brightness => "brightness",
-        EffectKind::Invert => "invert",
-        EffectKind::Threshold => "threshold",
-        EffectKind::Posterise => "posterise",
-        EffectKind::GradientMap => "gradient_map",
-        EffectKind::Palette => "palette",
-        EffectKind::Dither => "dither",
-        EffectKind::LineArt => "line_art",
-        EffectKind::NormalMap => "normal_map",
-        EffectKind::Emboss => "emboss",
-        EffectKind::Glow => "glow",
-        EffectKind::Vignette => "vignette",
-        EffectKind::Erosion => "erosion",
-        EffectKind::PixelSort => "pixel_sort",
-        EffectKind::Gravity => "gravity",
-        EffectKind::RgbShift => "rgb_shift",
-        EffectKind::Glitch => "glitch",
-        EffectKind::Distort => "distort",
-    }
-}
-
-fn effect_value(kind: Kind, value: &str) -> Option<Value> {
-    match kind {
-        Kind::Slider { min, max, .. } => {
-            let n = value.parse::<f64>().ok()?.clamp(min, max);
-            n.is_finite().then_some(Value::Num(n))
-        }
-        Kind::Angle { .. } => {
-            let n = value.parse::<f64>().ok()?;
-            n.is_finite().then_some(Value::Num(n.rem_euclid(360.0)))
-        }
-        Kind::Choice { options, .. } => {
-            let n = value.parse::<usize>().ok()?;
-            (n < options.len()).then_some(Value::Index(n))
-        }
-        Kind::Toggle { .. } => match value {
-            "true" => Some(Value::Flag(true)),
-            "false" => Some(Value::Flag(false)),
-            _ => None,
-        },
-        Kind::Colour { .. } => {
-            let (r, rest) = value.split_once(',')?;
-            let (g, b) = rest.split_once(',')?;
-            Some(Value::Colour([r.parse().ok()?, g.parse().ok()?, b.parse().ok()?]))
-        }
-    }
-}
-
-fn format_effect_value(value: Value) -> String {
-    match value {
-        Value::Num(v) => v.to_string(),
-        Value::Index(v) => v.to_string(),
-        Value::Flag(v) => v.to_string(),
-        Value::Colour([r, g, b]) => format!("{r},{g},{b}"),
-    }
-}
-
-/// Get the last applied parameters for an effect. Missing values use that effect's defaults.
-pub fn effect_params(kind: EffectKind) -> Option<Params> {
-    with_store(|store| {
-        let defs = kind.params();
-        let mut params = Params::defaults(defs);
-        let mut found = false;
-        for def in defs {
-            let key = format!("effect.{}.{}", effect_key(kind), def.key);
-            if let Some(raw) = store.get(&key) {
-                if let Some(value) = effect_value(def.kind, raw) {
-                    params.set(def.key, value);
-                    found = true;
-                }
-            }
-        }
-        found.then_some(params)
-    })
-}
-
-/// Keep only non-default values for the last applied effect settings.
-pub fn save_effect_params(kind: EffectKind, params: &Params) {
-    let changed = with_store(|store| {
-        let mut changed = false;
-        for def in kind.params() {
-            let value = params.get(def.key).unwrap_or_else(|| def.default_value());
-            let default = def.default_value();
-            let key = format!("effect.{}.{}", effect_key(kind), def.key);
-            changed |= store.set(
-                key,
-                (value != default).then(|| format_effect_value(value)),
-            );
         }
         changed
     });

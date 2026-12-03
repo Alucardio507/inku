@@ -436,7 +436,7 @@ impl BrushMenu {
             "On: smooth the brush outline with antialiasing. Off: test pixel centres instead, removing antialiased edge coverage from hard brushes. Feathering, opacity and texture still work.",
         ));
         let (texture_row, texture, texture_val) = slider_row("Texture", "Clean", "Grainy");
-        texture_row.set_tooltip_text(Some("Adds document-anchored paper and fibre grain to the brush. The pattern stays fixed while you paint and uses the GPU when available."));
+        texture_row.set_tooltip_text(Some("Bristles: streaks in what the brush lays down, following the stroke, like a real brush dragging paint."));
         let (flow_row, flow, flow_val) = slider_row("Flow", "Light", "Full");
         flow_row.set_tooltip_text(Some("Full: every stroke is even. Lower: each stamp is lighter and they build up where they overlap, like an airbrush."));
         let (spacing_row, spacing, spacing_val) = slider_row("Spacing", "Tight", "Wide");
@@ -497,6 +497,10 @@ impl BrushMenu {
         popover.set_parent(parent);
         popover.set_position(gtk::PositionType::Left); // the dock is on the right edge
         popover.set_has_arrow(false);
+        // Like the layer list: not modal, never takes the keyboard (every shortcut keeps
+        // working), and the dock closes it (pointer gone a moment, a click elsewhere, Escape).
+        popover.set_autohide(false);
+        popover.set_cascade_popdown(false);
         popover.add_css_class("ink-brush");
         popover.set_child(Some(&body));
 
@@ -725,14 +729,21 @@ impl BrushMenu {
         });
     }
 
-    /// Open the editor on the tool in hand.
-    pub fn popup(&self) {
+    /// Open the editor on the tool in hand, pointing at `at` (in the parent button's
+    /// coordinates) when given.
+    pub fn popup(&self, at: Option<gdk::Rectangle>) {
         let st = self.canvas.brush_editor_state();
         self.tool.set(st.tool);
         self.opts.set(st.opts);
         self.default_range.set(st.default_size_range);
         self.show_options();
+        self.popover.set_pointing_to(at.as_ref());
         self.popover.popup();
+    }
+
+    /// The popover itself (the dock watches the pointer over it and closes it).
+    pub fn popover(&self) -> &gtk::Popover {
+        &self.popover
     }
 
     /// `f` is called when the menu closes.
@@ -773,13 +784,8 @@ impl BrushMenu {
         let blending = tool == Tool::Blend;
         self.mode_row.set_visible(tool == Tool::Pen);
         self.contour_row.set_visible(!blending);
-        // (Blending, the texture is the bristles that streak what the brush drags.)
-        self.texture_row.set_visible(!blending || o.smudge != SmudgeKind::Soften);
-        self.texture_row.set_tooltip_text(Some(if blending {
-            "Bristles: streaks in what the brush lays down, following the stroke, like a real brush dragging paint."
-        } else {
-            "Adds document-anchored paper and fibre grain to the brush. The pattern stays fixed while you paint and uses the GPU when available."
-        }));
+        // Only the Blend tool has a texture: the bristles that streak what the brush drags.
+        self.texture_row.set_visible(blending && o.smudge != SmudgeKind::Soften);
         self.flow_row.set_visible(!blending);
         self.kind_row.set_visible(blending);
         self.length_row.set_visible(blending && o.smudge != SmudgeKind::Soften);
@@ -840,8 +846,7 @@ impl BrushMenu {
             for y in 0..size {
                 for x in 0..size {
                     let shape = dab_coverage((x as f64 + 0.5 - half) / half, (y as f64 + 0.5 - half) / half, o.roundness, o.hardness);
-                    let c = shape * crate::brush_texture::factor(x, y, o.texture) as f64;
-                    let a = (c * 255.0).round() as u32;
+                    let a = (shape * 255.0).round() as u32;
                     let ch = |v: u32| v * a / 255; // premultiplied
                     let px = a << 24 | ch(236) << 16 | ch(236) << 8 | ch(239);
                     let at = y as usize * stride + x as usize * 4;
