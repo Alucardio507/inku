@@ -226,9 +226,6 @@ pub struct BrushMenu {
     hardness_val: gtk::Label,
     contour_row: gtk::Box,
     contour_on: gtk::Switch,
-    texture_row: gtk::Box,
-    texture: gtk::Scale,
-    texture_val: gtk::Label,
     /// The three-way direction switch (one button per `DIRECTIONS`) and the row that holds it.
     direction: Vec<gtk::ToggleButton>,
     direction_row: gtk::Box,
@@ -433,10 +430,8 @@ impl BrushMenu {
         let (hard_row, hardness, hardness_val) = slider_row("Hardness", "Soft", "Hard");
         let (contour_row, contour_on) = switch_row("Contour smoothing");
         contour_row.set_tooltip_text(Some(
-            "On: smooth the brush outline with antialiasing. Off: test pixel centres instead, removing antialiased edge coverage from hard brushes. Feathering, opacity and texture still work.",
+            "On: smooth the brush outline with antialiasing. Off: test pixel centres instead, removing antialiased edge coverage from hard brushes. Feathering and opacity still work.",
         ));
-        let (texture_row, texture, texture_val) = slider_row("Texture", "Clean", "Grainy");
-        texture_row.set_tooltip_text(Some("Bristles: streaks in what the brush lays down, following the stroke, like a real brush dragging paint."));
         let (flow_row, flow, flow_val) = slider_row("Flow", "Light", "Full");
         flow_row.set_tooltip_text(Some("Full: every stroke is even. Lower: each stamp is lighter and they build up where they overlap, like an airbrush."));
         let (spacing_row, spacing, spacing_val) = slider_row("Spacing", "Tight", "Wide");
@@ -471,7 +466,6 @@ impl BrushMenu {
             round_row.upcast_ref(),
             hard_row.upcast_ref(),
             contour_row.upcast_ref(),
-            texture_row.upcast_ref(),
             mode_row.upcast_ref(),
             kind_row.upcast_ref(),
             length_row.upcast_ref(),
@@ -519,9 +513,6 @@ impl BrushMenu {
             hardness_val,
             contour_row,
             contour_on,
-            texture_row,
-            texture,
-            texture_val,
             direction,
             direction_row,
             size_on,
@@ -587,14 +578,6 @@ impl BrushMenu {
             move |s| {
                 if let Some(me) = weak.upgrade() {
                     me.edit(|o| o.contour_smoothing = s.is_active());
-                }
-            }
-        });
-        self.texture.connect_value_changed({
-            let weak = weak.clone();
-            move |s| {
-                if let Some(me) = weak.upgrade() {
-                    me.edit(|o| o.texture = (s.value() / 100.0).clamp(0.0, 1.0));
                 }
             }
         });
@@ -772,8 +755,6 @@ impl BrushMenu {
         set_scale(&self.hardness, (o.hardness * 100.0).round());
         self.hardness_val.set_text(&format!("{}%", (o.hardness * 100.0).round() as i64));
         set_switch(&self.contour_on, o.contour_smoothing);
-        set_scale(&self.texture, (o.texture * 100.0).round());
-        self.texture_val.set_text(&format!("{}%", (o.texture * 100.0).round() as i64));
         for (button, (direction, _, _)) in self.direction.iter().zip(DIRECTIONS) {
             if o.direction == direction && !button.is_active() {
                 button.set_active(true);
@@ -784,14 +765,15 @@ impl BrushMenu {
         let blending = tool == Tool::Blend;
         self.mode_row.set_visible(tool == Tool::Pen);
         self.contour_row.set_visible(!blending);
-        // Only the Blend tool has a texture: the bristles that streak what the brush drags.
-        self.texture_row.set_visible(blending && o.smudge != SmudgeKind::Soften);
         self.flow_row.set_visible(!blending);
         self.kind_row.set_visible(blending);
-        self.length_row.set_visible(blending && o.smudge != SmudgeKind::Soften);
-        self.pickup_row.set_visible(blending && o.smudge != SmudgeKind::Soften);
-        self.colour_row.set_visible(blending && o.smudge != SmudgeKind::Soften);
-        self.space_row.set_visible(blending && o.smudge != SmudgeKind::Soften);
+        // Soften ignores these: dim them rather than hide them. Hiding resized the panel under the
+        // pointer (it is centred on the brush button), which then counted as leaving it and closed it.
+        let carries = o.smudge != SmudgeKind::Soften;
+        for row in [&self.length_row, &self.pickup_row, &self.colour_row, &self.space_row] {
+            row.set_visible(blending);
+            row.set_sensitive(carries);
+        }
         self.direction_row.set_visible(!blending);
         set_scale(&self.flow, (o.flow * 100.0).round());
         self.flow_val.set_text(&format!("{}%", (o.flow * 100.0).round() as i64));

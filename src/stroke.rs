@@ -88,6 +88,8 @@ pub struct Stroke {
     batching: bool,
     /// See `set_gpu_capture`.
     gpu_capture: bool,
+    /// The last sample (canvas x, y, pressure), so a size change can be stamped at once.
+    sample: Option<(f64, f64, f64)>,
 }
 
 impl Stroke {
@@ -103,6 +105,7 @@ impl Stroke {
             smudge: None,
             batching: false,
             gpu_capture: false,
+            sample: None,
         }
     }
 
@@ -177,8 +180,9 @@ impl Stroke {
         self.style
     }
 
-    /// Update the active stroke's style. Brush-size changes are applied on the next sample;
-    /// the existing last dab/square is retained so the transition is swept continuously.
+    /// Update the active stroke's style. The existing last dab/square is retained so the
+    /// transition is swept continuously; call `restamp` to show a new size without waiting for
+    /// the pointer to move.
     pub fn set_style(&mut self, style: Style) {
         if self.style.roundness != style.roundness {
             self.round = None;
@@ -186,8 +190,17 @@ impl Stroke {
         self.style = style;
     }
 
+    /// Feed the last sample again (after `set_style`), so a bigger brush is stamped where the
+    /// pointer is right away instead of on the next movement.
+    pub fn restamp(&mut self, doc: &mut Doc) {
+        if let Some((x, y, pressure)) = self.sample {
+            self.add(doc, x, y, pressure);
+        }
+    }
+
     /// Add one sample (canvas-space position, raw pressure 0..1).
     pub fn add(&mut self, doc: &mut Doc, x: f64, y: f64, pressure: f64) {
+        self.sample = Some((x, y, pressure));
         let st = self.style;
         if st.blend {
             self.add_blend(doc, x, y, pressure);
@@ -635,7 +648,19 @@ impl Dabs {
         };
         let dist = (cur.x - prev.x).hypot(cur.y - prev.y);
         if dist < 1e-3 {
-            return; // no movement, no stamps (the next real move starts from `prev`)
+            // No movement. The brush may still have grown (more pressure, a resize mid-stroke):
+            // stamp it again where it is, at once. A smaller or lighter brush changes nothing
+            // (it lies inside what is already down); the next real move starts from `prev`.
+            let grew = brush_px(cur.size) > brush_px(prev.size) || cur.strength > prev.strength + 1e-3;
+            if grew {
+                let dab = Dab { size: cur.size.max(prev.size), strength: cur.strength.max(prev.strength), ..prev };
+                self.batch.push(dab);
+                self.last = Some(dab);
+                if !self.defer {
+                    self.flush(doc, st);
+                }
+            }
+            return;
         }
         if turns && st.direction == BrushDirection::Follow {
             self.follow(cur.x - prev.x, cur.y - prev.y);
@@ -1147,40 +1172,6 @@ fn smear_step(size: i32) -> f64 {
     (size as f64 * 0.035).max(1.0)
 }
 
-/// Width (px) of one bristle of a blend brush of `size` px.
-fn bristle_width(size: i32) -> f64 {
-    (size as f64 * 0.06).max(2.0)
-}
-
-/// How much paint a bristle lays down, 0..=1, at `v` bristle-widths across the brush. Smooth
-/// value noise (the same hash on the GPU), pushed towards 0 and 1 so bristles read as streaks.
-#[inline]
-fn bristle(v: f32) -> f32 {
-    let i = v.floor();
-    let f = v - i;
-    let h = |k: i32| {
-        let mut x = (k as u32).wrapping_mul(0x9E37_79B1) ^ 0x85EB_CA77;
-        x ^= x >> 15;
-        x = x.wrapping_mul(0x2C1B_3C6D);
-        x ^= x >> 12;
-        x = x.wrapping_mul(0x297A_2D39);
-        x ^= x >> 15;
-        (x >> 8) as f32 * (1.0 / 16_777_216.0)
-    };
-    let (a, b) = (h(i as i32), h(i as i32 + 1));
-    let n = a + (b - a) * (f * f * (3.0 - 2.0 * f));
-    let t = ((n - 0.2) / 0.6).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
-/// The share a stamp lays down at a pixel is multiplied by this: 1 for a clean brush, the
-/// bristle under the pixel for a textured one. `across` is the pixel's offset across the stroke
-/// in bristle widths.
-#[inline]
-fn bristle_factor(texture: f32, across: f32) -> f32 {
-    if texture <= 0.0 { 1.0 } else { 1.0 - texture * (1.0 - bristle(across)) }
-}
-
 /// Bilinear sample of a `w` x `h` picture; `u`, `v` are cell indices (cell i has its centre at
 /// i), clamped to the picture.
 fn sample_img(img: &[[f32; 4]], w: usize, h: usize, u: f64, v: f64) -> [f32; 4] {
@@ -1430,8 +1421,6 @@ struct Smudge {
     remain: f64,
     /// Where the last stamp was: Smear takes fresh paint from there.
     last: (f64, f64),
-    /// The direction the brush last moved in (unit), which the bristles lie along.
-    dir: (f64, f64),
     /// The rounding error of every pixel written so far (see `Leftovers`).
     left: Leftovers,
     mask: Option<Mask>,
@@ -1482,7 +1471,6 @@ impl Smudge {
             pos: (x, y),
             remain: (size as f64 * st.spacing).max(1.0),
             last: (x, y),
-            dir: (1.0, 0.0),
             left: Leftovers::new(doc.width(), doc.height()),
             mask: None,
             cell_mask: Vec::new(),
@@ -1862,9 +1850,6 @@ impl Smudge {
         self.last = (x, y);
         let travelled = mdx.hypot(mdy);
         let dir = if travelled > 1e-9 { (mdx / travelled, mdy / travelled) } else { (0.0, 0.0) };
-        if travelled > 1e-9 {
-            self.dir = dir;
-        }
         let pickup_travel = if self.kind == SmudgeKind::Soften {
             self.pickup_travel = 0.0;
             0.0
@@ -1888,10 +1873,8 @@ impl Smudge {
         stamp.org[2] = prev.0 as f32;
         stamp.org[3] = prev.1 as f32;
         stamp.amounts[1] = share;
-        let inv_bw = 1.0 / bristle_width(self.size);
-        let texture = if self.kind == SmudgeKind::Soften { 0.0 } else { st.texture as f32 };
         stamp.ink = self.space.to_work(st.pixel);
-        stamp.tex = [colour, texture, (-self.dir.1 * inv_bw) as f32, (self.dir.0 * inv_bw) as f32];
+        stamp.tex = [colour, 0.0, 0.0, 0.0];
         let mut ops = OP_LAY;
         let current = self.gpu_half * CARRY_HALF;
         stamp.misc[2] = current;
@@ -2102,9 +2085,6 @@ impl Smudge {
         // Accumulate the skipped travel and make one equivalent colour exchange at the next sample.
         let travelled = mdx.hypot(mdy);
         let dir = if travelled > 1e-9 { (mdx / travelled, mdy / travelled) } else { (0.0, 0.0) };
-        if travelled > 1e-9 {
-            self.dir = dir;
-        }
         let pickup_travel = if self.kind == SmudgeKind::Soften {
             self.pickup_travel = 0.0;
             0.0
@@ -2164,14 +2144,10 @@ impl Smudge {
             }
         }
 
-        // Lay it down: each pixel moves towards the carried colour by the stamp's share (less
-        // between the bristles of a textured brush).
+        // Lay it down: each pixel moves towards the carried colour by the stamp's share.
         let g = self.g;
         let cellf = self.cell as f64;
         let (gl, gt) = grid_origin(x, y, g, self.cell);
-        let texture = if kind == SmudgeKind::Soften { 0.0 } else { st.texture as f32 };
-        let inv_bw = 1.0 / bristle_width(self.size);
-        let across = (-self.dir.1 * inv_bw, self.dir.0 * inv_bw);
         let inv_cell = 1.0 / cellf;
         let hard = st.hardness >= 0.999;
         let soft = 1.0 / (1.0 - st.hardness.clamp(0.0, 0.999));
@@ -2198,11 +2174,7 @@ impl Smudge {
                 if c <= 0.0 {
                     continue;
                 }
-                let mut share = deposit(strength * c, ef);
-                if texture > 0.0 {
-                    let v = ((px as f64 + 0.5 - x) * across.0 + dy * across.1) as f32;
-                    share *= bristle_factor(texture, v);
-                }
+                let share = deposit(strength * c, ef);
                 if share <= 0.0 {
                     continue;
                 }
@@ -2540,6 +2512,33 @@ mod tests {
         let (mut d, mut s) = stroke_of(opts);
         s.add(&mut d, 50.0, 50.0, 1.0);
         assert_eq!(d.pixel_at(50, 50).to_ne_bytes()[3], 255);
+    }
+
+    #[test]
+    fn a_still_brush_that_grows_is_stamped_at_once() {
+        // Pressing harder without moving (or resizing mid-stroke) shows the bigger brush right
+        // away, not on the next movement.
+        let mut d = Doc::new(200, 200);
+        d.begin_stroke();
+        let style = Tool::Pen.style().scaled(3.0).with_brush(&BrushOpts { hardness: 0.5, ..BrushOpts::default() });
+        let (small, big) = (style.width(0.1), style.width(1.0));
+        assert!(big > small + 8.0, "{small} {big}");
+        let probe = (100.0 + (small + big) * 0.25) as i32; // between the two edges
+        let mut s = Stroke::new(style);
+        s.add(&mut d, 100.0, 100.0, 0.1);
+        s.finish(&mut d);
+        assert_eq!(d.pixel_at(probe, 100).to_ne_bytes()[3], 0);
+        s.add(&mut d, 100.0, 100.0, 1.0);
+        s.finish(&mut d);
+        assert!(d.pixel_at(probe, 100).to_ne_bytes()[3] > 0);
+        // A resize mid-stroke, with the pointer still: `restamp` shows it.
+        let bigger = Tool::Pen.style().scaled(5.0).with_brush(&BrushOpts { hardness: 0.5, ..BrushOpts::default() });
+        let far = (100.0 + (big + bigger.width(1.0)) * 0.25) as i32;
+        assert_eq!(d.pixel_at(far, 100).to_ne_bytes()[3], 0);
+        s.set_style(bigger);
+        s.restamp(&mut d);
+        s.finish(&mut d);
+        assert!(d.pixel_at(far, 100).to_ne_bytes()[3] > 0);
     }
 
     #[test]
@@ -3048,10 +3047,10 @@ mod tests {
             d.fill_rect(IRect { x0: 250, y0: 40, x1: 270, y1: 90 }, crate::tool::pixel(240, 220, 30, 255));
             d
         };
-        let paint = |gpu: bool, kind: SmudgeKind, space: MixSpace, (texture, colour): (f64, f64)| {
+        let paint = |gpu: bool, kind: SmudgeKind, space: MixSpace, colour: f64| {
             GPU_BLEND.with(|c| c.set(Some(gpu)));
             let mut d = picture();
-            let mut style = blend_style(BrushOpts { smudge: kind, mix_space: space, length: 0.6, texture, colour, ..BrushOpts::default() })
+            let mut style = blend_style(BrushOpts { smudge: kind, mix_space: space, length: 0.6, colour, ..BrushOpts::default() })
                 .with_color((250, 240, 40));
             style.default_width = 48.0;
             let mut s = Stroke::new(style);
@@ -3068,11 +3067,11 @@ mod tests {
             d
         };
         for (kind, extras) in [
-            (SmudgeKind::Smear, (0.0, 0.0)),
-            (SmudgeKind::Smear, (0.8, 0.35)),
-            (SmudgeKind::Mix, (0.0, 0.0)),
-            (SmudgeKind::Mix, (0.8, 0.35)),
-            (SmudgeKind::Soften, (0.0, 0.0)),
+            (SmudgeKind::Smear, 0.0),
+            (SmudgeKind::Smear, 0.35),
+            (SmudgeKind::Mix, 0.0),
+            (SmudgeKind::Mix, 0.35),
+            (SmudgeKind::Soften, 0.0),
         ] {
             for space in MixSpace::ALL {
                 let (cpu, gpu) = (paint(false, kind, space, extras), paint(true, kind, space, extras));
@@ -3100,10 +3099,9 @@ mod tests {
             b,
             BrushOpts { pickup: 1.0, length: 0.0, ..b },
             BrushOpts { pickup: 0.5, length: 0.8, ..b },
-            BrushOpts { texture: 0.85, ..b },
-            BrushOpts { colour: 0.25, texture: 0.6, ..b },
+            BrushOpts { colour: 0.25, ..b },
             BrushOpts { smudge: SmudgeKind::Mix, ..b },
-            BrushOpts { smudge: SmudgeKind::Mix, texture: 0.8, colour: 0.15, ..b },
+            BrushOpts { smudge: SmudgeKind::Mix, colour: 0.15, ..b },
         ]
     }
 

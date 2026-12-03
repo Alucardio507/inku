@@ -1342,6 +1342,18 @@ impl State {
         rounded(snap, graphene::Rect::new(x - 2.0, y - 2.0, 4.0, 4.0), 2.0, &white);
     }
 
+    /// The brush changed size mid-stroke: the stroke takes the new style and shows it where
+    /// the pointer is now, without waiting for the next movement.
+    fn restyle_stroke(&mut self, tool: Tool) {
+        let style = self.style(tool);
+        let State { doc, stroke, .. } = self;
+        if let Some(s) = stroke.as_mut() {
+            s.set_style(style);
+            s.restamp(doc);
+        }
+        self.apply_gpu_stroke();
+    }
+
     /// Hand the GPU brush results of the running stroke to the canvas's resident tiles (stage 2 of
     /// the GPU document: they show this frame; the readback still writes them into the document).
     fn apply_gpu_stroke(&mut self) {
@@ -4501,10 +4513,7 @@ impl InkCanvas {
             let base = tool.style().default_width;
             st.set_scale(tool, px / base);
             if st.mode == Mode::Draw {
-                let style = st.style(tool);
-                if let Some(stroke) = st.stroke.as_mut() {
-                    stroke.set_style(style);
-                }
+                st.restyle_stroke(tool);
             }
         }
         self.queue_draw(); // the cursor and active stroke show the new size
@@ -4759,10 +4768,7 @@ impl InkCanvas {
             let k = st.settings[tool.index()].scale * (-notches * BRUSH_SPEED).exp();
             st.set_scale(tool, k);
             if st.mode == Mode::Draw {
-                let style = st.style(tool);
-                if let Some(stroke) = st.stroke.as_mut() {
-                    stroke.set_style(style);
-                }
+                st.restyle_stroke(tool);
             }
         }
         self.queue_draw(); // the cursor and active stroke show the new size

@@ -100,7 +100,7 @@ struct Frame {
 struct Inst {
     rect: vec4<f32>,  // x0, y0, x1, y1 (source space): what is drawn
     tex: vec4<f32>,   // x, y, w, h (source space): where the whole texture lies
-    p: vec4<f32>,     // atlas layer; opacity; transform index; clip mode (0 none, 1 inside, 2 outside)
+    p: vec4<f32>,     // atlas layer; opacity; transform index; clip mode (0 none, 1 inside, 2 outside) + 4 if smooth
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -139,10 +139,26 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
     return out;
 }
 
+// Texture coordinate (in texels) to sample for a screen pixel covering `w` texels per axis.
+// Enlarged (w < 1): crisp texels whose edges are blended over exactly one screen pixel, so every
+// texel shows the same size at any zoom (plain nearest makes some a pixel wider than others,
+// and the pattern crawls while the zoom glides); at whole-number zooms this is exact nearest.
+// At w >= 1 it is plain bilinear (the two meet continuously at w = 1).
+fn sharp(t: vec2<f32>, w: vec2<f32>) -> vec2<f32> {
+    let edge = floor(t + 0.5);
+    return edge + clamp((t - edge) / min(w, vec2<f32>(1.0)), vec2<f32>(-0.5), vec2<f32>(0.5));
+}
+
 @fragment
 fn fs(in: VOut) -> @location(0) vec4<f32> {
     let inst = insts[in.index];
-    let mode = inst.p.w;
+    // p.w: clip mode (0 none, 1 inside, 2 outside), + 4 for smooth reduction.
+    let soft = inst.p.w > 3.5;
+    let mode = select(inst.p.w, inst.p.w - 4.0, soft);
+    // (Derivatives first: they need uniform control flow.)
+    let dims = vec2<f32>(textureDimensions(atlas));
+    let dx = dpdx(in.uv);
+    let dy = dpdy(in.uv);
     if mode > 0.5 {
         let clip = frame.xf[u32(inst.p.z)].clip;
         let inside = all(in.canvas >= clip.xy) && all(in.canvas < clip.zw);
@@ -150,7 +166,28 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
             discard;
         }
     }
-    return textureSampleLevel(atlas, samp, in.uv, i32(inst.p.x), 0.0) * inst.p.y;
+    let layer = i32(inst.p.x);
+    // Texels per screen pixel along each texture axis (exact under rotation, unlike fwidth).
+    let w = sqrt(dx * dx * dims * dims + dy * dy * dims * dims);
+    let reduce = max(w.x, w.y);
+    if reduce <= 1.0 {
+        return textureSampleLevel(atlas, samp, sharp(in.uv * dims, w) / dims, layer, 0.0) * inst.p.y;
+    }
+    if !soft {
+        // Pixel filter, zoomed out: true nearest, as asked for.
+        return textureSampleLevel(atlas, samp, (floor(in.uv * dims) + 0.5) / dims, layer, 0.0) * inst.p.y;
+    }
+    // Zoomed out between two mip levels (up to 2 texels per pixel): one bilinear tap aliases
+    // there, and the step to the next (Lanczos) level then shows as a jump. Four taps spread over
+    // the pixel's footprint, growing in from a single tap at w = 1, average it like a box filter.
+    let spread = clamp(reduce - 1.0, 0.0, 1.0) * 0.25;
+    let ox = dx * spread;
+    let oy = dy * spread;
+    let c = textureSampleLevel(atlas, samp, in.uv - ox - oy, layer, 0.0)
+        + textureSampleLevel(atlas, samp, in.uv + ox - oy, layer, 0.0)
+        + textureSampleLevel(atlas, samp, in.uv - ox + oy, layer, 0.0)
+        + textureSampleLevel(atlas, samp, in.uv + ox + oy, layer, 0.0);
+    return c * (0.25 * inst.p.y);
 }
 "#;
 
@@ -321,8 +358,7 @@ impl Drop for GpuSlot {
 
 struct Page {
     texture: wgpu::Texture,
-    /// Bind groups with the nearest and the linear sampler.
-    nearest: wgpu::BindGroup,
+    /// Bind group with the linear sampler (the shader does its own filtering).
     linear: wgpu::BindGroup,
 }
 
@@ -647,7 +683,6 @@ pub(crate) struct GpuCanvas {
     pipeline: wgpu::RenderPipeline,
     frame_layout: wgpu::BindGroupLayout,
     atlas_layout: wgpu::BindGroupLayout,
-    nearest: wgpu::Sampler,
     linear: wgpu::Sampler,
     uniform: wgpu::Buffer,
     instances: Option<wgpu::Buffer>,
@@ -671,8 +706,8 @@ pub(crate) struct GpuCanvas {
     /// `upload_window`); `window_used` bytes of it are waiting for `flush_uploads`.
     window_buf: Option<wgpu::Buffer>,
     window_used: u64,
-    /// The floating transform picture: its identity and its bind groups (nearest, linear).
-    float: Option<(u64, wgpu::Texture, wgpu::BindGroup, wgpu::BindGroup)>,
+    /// The floating transform picture: its identity and its bind group.
+    float: Option<(u64, wgpu::Texture, wgpu::BindGroup)>,
     /// Writes brush results into resident tiles (None: unsupported on this device).
     scatter: Option<wgpu::ComputePipeline>,
     /// The shader-drawn selection overlay, made on first use (`overlay_failed`: it cannot be).
@@ -822,7 +857,6 @@ impl GpuCanvas {
                 ..Default::default()
             })
         };
-        let nearest = sampler(wgpu::FilterMode::Nearest, "inku canvas nearest");
         let linear = sampler(wgpu::FilterMode::Linear, "inku canvas linear");
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("inku canvas frame uniform"),
@@ -861,7 +895,6 @@ impl GpuCanvas {
             pipeline,
             frame_layout,
             atlas_layout,
-            nearest,
             linear,
             uniform,
             instances: None,
@@ -943,10 +976,10 @@ impl GpuCanvas {
                         ],
                     })
                 };
-                let (nearest, linear) = (bind(&self.nearest), bind(&self.linear));
+                let linear = bind(&self.linear);
                 let pages = &mut self.pages[exp as usize];
                 let page = u16::try_from(pages.len()).ok()?;
-                pages.push(Page { texture, nearest, linear });
+                pages.push(Page { texture, linear });
                 let mut lists = self.lists.borrow_mut();
                 // Hand out low layers first (pop takes from the back).
                 lists.free[exp as usize].extend((1..self.page_layers as u16).rev().map(|l| (page, l)));
@@ -1360,10 +1393,12 @@ impl GpuCanvas {
                 if opacity <= 0.0 {
                     continue;
                 }
+                let mode = mode + if f.linear { 4.0 } else { 0.0 };
                 let inst = GpuInst { rect: f.rect, tex: [x0, y0, x1 - x0, y1 - y0], p: [0.0, opacity, XFORM_FLOAT, mode] };
                 push(insts, draws, inst, Source::Float, f.linear);
             }
         };
+        let smooth_flag = if view.linear { 4.0 } else { 0.0 };
         for (index, (opacity, tiles)) in frame.layers.iter().enumerate() {
             if !float_done && frame.float.is_some_and(|(after, _)| after == index) {
                 draw_float(&mut insts, &mut draws);
@@ -1380,7 +1415,7 @@ impl GpuCanvas {
             }
             for i in order {
                 let (slot, rect, tex) = &tiles[i];
-                let inst = GpuInst { rect: *rect, tex: *tex, p: [slot.layer as f32, *opacity, XFORM_TILES, 0.0] };
+                let inst = GpuInst { rect: *rect, tex: *tex, p: [slot.layer as f32, *opacity, XFORM_TILES, smooth_flag] };
                 push(&mut insts, &mut draws, inst, Source::Atlas(slot.exp, slot.page), view.linear);
             }
         }
@@ -1451,15 +1486,16 @@ impl GpuCanvas {
             pass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 1.0);
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &frame_bind, &[]);
-            for &(source, linear, first, count) in &draws {
+            // Always the linear sampler: the shader picks the filter itself (`fs`).
+            for &(source, _, first, count) in &draws {
                 let bind = match source {
                     Source::Atlas(exp, page) => {
                         let Some(page) = self.pages[exp as usize].get(page as usize) else { continue };
-                        if linear { &page.linear } else { &page.nearest }
+                        &page.linear
                     }
                     Source::Float => {
-                        let Some((_, _, nearest, linear_bind)) = self.float.as_ref() else { continue };
-                        if linear { linear_bind } else { nearest }
+                        let Some((_, _, linear_bind)) = self.float.as_ref() else { continue };
+                        linear_bind
                     }
                 };
                 pass.set_bind_group(1, bind, &[]);
@@ -1597,8 +1633,8 @@ impl GpuCanvas {
                 ],
             })
         };
-        let (nearest, linear) = (bind(&self.nearest), bind(&self.linear));
-        self.float = Some((id, gpu_texture, nearest, linear));
+        let linear = bind(&self.linear);
+        self.float = Some((id, gpu_texture, linear));
         self.lists.borrow_mut().generation += 1;
         true
     }

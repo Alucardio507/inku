@@ -344,7 +344,6 @@ pub fn load_tool_settings() -> [Settings; 3] {
             brush.roundness = parse_float(read("brush.roundness"), brush.roundness).clamp(0.0, 1.0);
             brush.hardness = parse_float(read("brush.hardness"), brush.hardness).clamp(0.0, 1.0);
             brush.contour_smoothing = parse_bool(read("brush.contour_smoothing"), brush.contour_smoothing);
-            brush.texture = parse_float(read("brush.texture"), brush.texture).clamp(0.0, 1.0);
             brush.size_pressure = parse_bool(read("brush.size_pressure"), brush.size_pressure);
             brush.size_range = match read("brush.size_range") {
                 Some("none") | None => None,
@@ -398,7 +397,6 @@ pub fn save_tool_settings(settings: [Settings; 3]) {
             set("brush.roundness", b.roundness.to_string(), d.roundness.to_string());
             set("brush.hardness", b.hardness.to_string(), d.hardness.to_string());
             set("brush.contour_smoothing", b.contour_smoothing.to_string(), d.contour_smoothing.to_string());
-            set("brush.texture", b.texture.to_string(), d.texture.to_string());
             set("brush.size_pressure", b.size_pressure.to_string(), d.size_pressure.to_string());
             set(
                 "brush.size_range",

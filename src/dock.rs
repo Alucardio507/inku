@@ -117,6 +117,33 @@ popover.ink-brush > contents {
 .ink-brush-body button:hover {
     background: alpha(white, 0.18);
 }
+/* Switches (effect bar, brush menu, settings): a clear outline and a pale knob, blue when on
+   (grey on grey was hard to see). */
+.ink-fx switch, .ink-brush switch {
+    min-width: 44px;
+    min-height: 24px;
+    background: alpha(white, 0.22);
+    border: 1px solid alpha(white, 0.45);
+    border-radius: 99px;
+    box-shadow: none;
+    outline: none;
+}
+.ink-fx switch:checked, .ink-brush switch:checked {
+    background: #8ab4f8;
+    border-color: #8ab4f8;
+}
+.ink-fx switch slider, .ink-brush switch slider {
+    background: #f4f4f6;
+    border: none;
+    border-radius: 99px;
+    min-width: 20px;
+    min-height: 20px;
+    margin: 1px;
+    box-shadow: 0 1px 2px alpha(black, 0.45);
+}
+.ink-brush switch:disabled {
+    opacity: 0.45;
+}
 /* The three-way direction switch: joined buttons, the chosen one lit. */
 .ink-brush-body .ink-segmented button {
     border-radius: 0;

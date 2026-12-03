@@ -94,8 +94,7 @@ pub(crate) struct GpuStamp {
     pub org: [f32; 4],
     /// The brush colour in the mixing space (premultiplied).
     pub ink: [f32; 4],
-    /// Share of the brush colour loaded into the carried paint, bristle texture strength, and the
-    /// unit vector across the stroke divided by the bristle width.
+    /// x: share of the brush colour loaded into the carried paint; y, z, w unused (padding).
     pub tex: [f32; 4],
 }
 
@@ -375,28 +374,6 @@ fn prev_cell_centre(i: u32, j: u32, s: Stamp) -> vec2<f32> {
     return s.org.zw + (vec2<f32>(f32(i), f32(j)) + 0.5) * cell;
 }
 
-// The bristles of a textured blend brush (must match stroke::bristle).
-fn bristle_hash(k: i32) -> f32 {
-    var x = bitcast<u32>(k) * 0x9E3779B1u ^ 0x85EBCA77u;
-    x = x ^ (x >> 15u);
-    x = x * 0x2C1B3C6Du;
-    x = x ^ (x >> 12u);
-    x = x * 0x297A2D39u;
-    x = x ^ (x >> 15u);
-    return f32(x >> 8u) * (1.0 / 16777216.0);
-}
-
-fn bristle(v: f32) -> f32 {
-    let i = floor(v);
-    let f = v - i;
-    let k = i32(i);
-    let a = bristle_hash(k);
-    let b = bristle_hash(k + 1);
-    let n = a + (b - a) * (f * f * (3.0 - 2.0 * f));
-    let t = clamp((n - 0.2) / 0.6, 0.0, 1.0);
-    return t * t * (3.0 - 2.0 * t);
-}
-
 // ---- kernels: the carried paint -----------------------------------------------------------------------
 
 // Resample the carried grid onto a new cell size, both grids centred on the brush.
@@ -660,11 +637,7 @@ fn lay(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_i
         }
         if selected {
             let c = brush_coverage(gx, gy, s);
-            var share = deposit(s.shape.w * c, s.amounts.x);
-            if s.tex.y > 0.0 {
-                let v = (f32(gx) + 0.5 - s.pos.x) * s.tex.z + (f32(gy) + 0.5 - s.pos.y) * s.tex.w;
-                share = share * (1.0 - s.tex.y * (1.0 - bristle(v)));
-            }
+            let share = deposit(s.shape.w * c, s.amounts.x);
             let b = state_base(gx, gy, tw);
             if share > 0.0 && b != NONE {
                 let space = s.grid.w;

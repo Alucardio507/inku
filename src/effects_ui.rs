@@ -250,20 +250,7 @@ const CSS: &str = "
     min-height: 0;
     padding: 0 2px;
 }
-/* Switches: a clear outline and a pale knob, blue when on (grey on grey was hard to see). */
-.ink-fx switch {
-    min-width: 44px;
-    min-height: 24px;
-    background: alpha(white, 0.22);
-    border: 1px solid alpha(white, 0.45);
-    border-radius: 99px;
-    box-shadow: none;
-    outline: none;
-}
-.ink-fx switch:checked {
-    background: #8ab4f8;
-    border-color: #8ab4f8;
-}
+/* Switches: styled app-wide in dock.rs (`.ink-fx switch, .ink-brush switch`). */
 .ink-chips label.ink-chip-group {
     font-size: 11px;
     font-weight: 700;
@@ -293,15 +280,6 @@ const CSS: &str = "
 .ink-chips button.ink-chip.current label {
     font-weight: 700;
     color: white;
-}
-.ink-fx switch slider {
-    background: #f4f4f6;
-    border: none;
-    border-radius: 99px;
-    min-width: 20px;
-    min-height: 20px;
-    margin: 1px;
-    box-shadow: 0 1px 2px alpha(black, 0.45);
 }
 ";
 
