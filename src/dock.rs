@@ -160,6 +160,23 @@ popover.ink-brush > contents {
     background: #8ab4f8;
     color: #14161a;
 }
+/* The blend-mode button (opens the list) and the list: chips, the chosen one lit. */
+.ink-brush-body button.ink-choice {
+    padding: 0 10px;
+}
+.ink-mode-list {
+    padding: 12px;
+}
+.ink-mode-list button.ink-mode {
+    min-height: 28px;
+    padding: 0 6px;
+    font-size: 11px;
+    border-radius: 8px;
+}
+.ink-mode-list button.ink-mode:checked {
+    background: #8ab4f8;
+    color: #14161a;
+}
 .ink-brush-body scale trough {
     background: alpha(white, 0.16);
     border-radius: 99px;
@@ -209,7 +226,7 @@ window.csd {
     background-color: alpha(#1c1c1f, 0.92);
     border: 1px solid alpha(white, 0.12);
     border-radius: 22px;
-    padding: 14px 10px;
+    padding: 14px 8px;
     color: #ececef;
 }
 .ink-dock entry.dock-edit {
@@ -423,6 +440,20 @@ window.csd {
     min-width: 64px;
     font-weight: 600;
     font-size: 12px;
+}
+/* Recent colours: small round swatches, the one in use ringed. */
+.ink-wheel button.ink-swatch {
+    background: transparent;
+    min-height: 0;
+    min-width: 0;
+    padding: 3px;
+    border-radius: 99px;
+}
+.ink-wheel button.ink-swatch:hover {
+    background: alpha(white, 0.14);
+}
+.ink-wheel button.ink-swatch.current {
+    box-shadow: inset 0 0 0 2px #8ab4f8;
 }
 .ink-dock button.dock-color {
     background: alpha(white, 0.10);
@@ -961,7 +992,6 @@ fn build_panel(canvas: &InkCanvas) -> Widgets {
 
     let panel = gtk::Box::new(gtk::Orientation::Vertical, 9);
     panel.add_css_class("ink-dock");
-    panel.set_size_request(84, -1);
     panel.append(&size_stack);
     panel.append(&size);
     panel.append(&tool);
@@ -977,8 +1007,10 @@ fn build_panel(canvas: &InkCanvas) -> Widgets {
     let navigator_preview = gtk::DrawingArea::new();
     // Keep the navigator at the same 40px control height as the old dock button. The
     // thumbnail itself is a wide, shallow drawing area and fits the canvas aspect ratio inside it.
-    navigator_preview.set_content_width(72);
-    navigator_preview.set_content_height(34);
+    // As wide as the colour button and a little taller than the old 34px, so the navigator no
+    // longer sets the dock's width (at 72px it made the dock ~20px wider than everything else).
+    navigator_preview.set_content_width(50);
+    navigator_preview.set_content_height(38);
     navigator_preview.set_hexpand(false);
     navigator_preview.set_vexpand(false);
     navigator_preview.set_halign(gtk::Align::Center);

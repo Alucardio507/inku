@@ -235,7 +235,13 @@ pub struct BrushMenu {
     direct_on: gtk::Switch,
     opacity_range: Rc<Range>,
     mode_row: gtk::Box,
-    mode_dd: gtk::DropDown,
+    /// The blend mode: a button showing the current one, and the list it opens. The list is a
+    /// non-grabbing child popover (a `DropDown`'s grabbing list under this non-grabbing panel made
+    /// the compositor dismiss the whole chain, closing the editor on every click).
+    mode_btn: gtk::Button,
+    mode_label: gtk::Label,
+    mode_menu: gtk::Popover,
+    mode_items: Vec<gtk::ToggleButton>,
     flow_row: gtk::Box,
     flow: gtk::Scale,
     flow_val: gtk::Label,
@@ -254,7 +260,7 @@ pub struct BrushMenu {
     colour: gtk::Scale,
     colour_val: gtk::Label,
     space_row: gtk::Box,
-    space_dd: gtk::DropDown,
+    space: Vec<gtk::ToggleButton>,
 }
 
 /// The spacing slider is quadratic, so the useful small spacings get most of its travel:
@@ -268,61 +274,95 @@ fn slider_from_spacing(spacing: f64) -> f64 {
     ((spacing - MIN_SPACING) / (1.0 - MIN_SPACING)).clamp(0.0, 1.0).sqrt() * 100.0
 }
 
-/// A title over a drop-down listing `items`.
-fn dropdown_row(title: &str, items: &[&str]) -> (gtk::Box, gtk::DropDown) {
-    let name = gtk::Label::new(Some(title));
-    name.set_xalign(0.0);
-    name.set_hexpand(true);
-    let dd = gtk::DropDown::from_strings(items);
-    dd.set_focusable(false);
-    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    row.append(&name);
-    row.append(&dd);
-    (row, dd)
-}
-
-/// A title over a row of joined buttons of which exactly one is on: what the Blend tool does.
-fn kind_switch() -> (gtk::Box, Vec<gtk::ToggleButton>) {
-    let name = gtk::Label::new(Some("Blend mode"));
-    name.set_xalign(0.0);
-    let segments = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    segments.add_css_class("ink-segmented");
-    segments.set_homogeneous(true);
-    let mut buttons: Vec<gtk::ToggleButton> = Vec::new();
-    for kind in SmudgeKind::ALL {
-        let b = gtk::ToggleButton::with_label(kind.label());
-        b.set_focusable(false);
-        b.set_tooltip_text(Some(kind.tip()));
-        if let Some(first) = buttons.first() {
-            b.set_group(Some(first));
-        }
-        segments.append(&b);
-        buttons.push(b);
-    }
-    let col = gtk::Box::new(gtk::Orientation::Vertical, 4);
-    col.append(&name);
-    col.append(&segments);
-    (col, buttons)
-}
-
-/// The ways the footprint can point, in the order of the switch's buttons: what each is called
-/// and what it does.
-const DIRECTIONS: [(BrushDirection, &str, &str); 3] = [
-    (BrushDirection::Fixed, "Upright", "The footprint always points the same way (the original brush)."),
-    (BrushDirection::Random, "Random", "Every stamp is turned a random way."),
-    (BrushDirection::Follow, "Follow stroke", "The footprint turns to face the way the stroke is moving."),
+/// The blend modes as the chooser groups them: a heading and its modes.
+const MODE_GROUPS: [(&str, &[BlendMode]); 6] = [
+    ("Basic", &[BlendMode::Normal, BlendMode::Behind, BlendMode::LockAlpha]),
+    ("Darken", &[BlendMode::Multiply, BlendMode::Darken, BlendMode::ColorBurn, BlendMode::LinearBurn]),
+    ("Lighten", &[BlendMode::Screen, BlendMode::Lighten, BlendMode::ColorDodge, BlendMode::Add]),
+    ("Contrast", &[BlendMode::Overlay, BlendMode::SoftLight, BlendMode::HardLight]),
+    ("Difference", &[BlendMode::Difference, BlendMode::Exclusion]),
+    ("Colour", &[BlendMode::Hue, BlendMode::Saturation, BlendMode::Color, BlendMode::Luminosity]),
 ];
 
+/// "Blend mode  [ Normal  ▾ ]" and the grouped list it opens, one button per mode (in
+/// `BlendMode::ALL` order in the returned vector, so `index()` finds a mode's button).
+fn mode_chooser() -> (gtk::Box, gtk::Button, gtk::Label, gtk::Popover, Vec<gtk::ToggleButton>) {
+    let name = gtk::Label::new(Some("Blend mode"));
+    name.set_xalign(0.0);
+    name.set_hexpand(true);
+    let current = gtk::Label::new(Some(BlendMode::Normal.label()));
+    current.set_xalign(0.0);
+    current.set_hexpand(true);
+    let arrow = gtk::Label::new(Some("▾"));
+    arrow.add_css_class("dim");
+    let inside = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    inside.append(&current);
+    inside.append(&arrow);
+    let button = gtk::Button::new();
+    button.set_child(Some(&inside));
+    button.add_css_class("ink-choice");
+    button.set_focusable(false);
+    button.set_size_request(150, -1);
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    row.append(&name);
+    row.append(&button);
+
+    let list = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    list.add_css_class("ink-brush-body");
+    list.add_css_class("ink-mode-list");
+    let mut slots: Vec<Option<gtk::ToggleButton>> = vec![None; BlendMode::ALL.len()];
+    let mut first: Option<gtk::ToggleButton> = None;
+    for (heading, modes) in MODE_GROUPS {
+        let head = gtk::Label::new(Some(heading));
+        head.set_xalign(0.0);
+        head.add_css_class("dim");
+        let line = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        line.set_homogeneous(true);
+        for &mode in modes {
+            let b = gtk::ToggleButton::with_label(mode.label());
+            b.set_focusable(false);
+            b.set_tooltip_text(Some(mode.tip()));
+            b.add_css_class("ink-mode");
+            match &first {
+                Some(f) => b.set_group(Some(f)),
+                None => first = Some(b.clone()),
+            }
+            line.append(&b);
+            slots[mode.index()] = Some(b);
+        }
+        // Short groups keep the same button width as the long ones.
+        for _ in modes.len()..4 {
+            line.append(&gtk::Box::new(gtk::Orientation::Horizontal, 0));
+        }
+        let group = gtk::Box::new(gtk::Orientation::Vertical, 3);
+        group.append(&head);
+        group.append(&line);
+        list.append(&group);
+    }
+    let items: Vec<gtk::ToggleButton> = slots.into_iter().map(|b| b.expect("every blend mode is in a group")).collect();
+
+    let menu = gtk::Popover::new();
+    menu.set_parent(&button);
+    menu.set_position(gtk::PositionType::Bottom);
+    menu.set_has_arrow(false);
+    // Non-grabbing like the editor itself (see `mode_btn`); the editor closes it.
+    menu.set_autohide(false);
+    menu.set_cascade_popdown(false);
+    menu.add_css_class("ink-brush");
+    menu.set_child(Some(&list));
+    (row, button, current, menu, items)
+}
+
 /// A title over a row of joined buttons of which exactly one is on (radio buttons that look like
-/// one switch with several positions).
-fn direction_switch() -> (gtk::Box, Vec<gtk::ToggleButton>) {
-    let name = gtk::Label::new(Some("Direction"));
+/// one switch with several positions), one per (label, tooltip).
+fn segmented(title: &str, items: &[(&str, &str)]) -> (gtk::Box, Vec<gtk::ToggleButton>) {
+    let name = gtk::Label::new(Some(title));
     name.set_xalign(0.0);
     let segments = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     segments.add_css_class("ink-segmented");
     segments.set_homogeneous(true);
     let mut buttons: Vec<gtk::ToggleButton> = Vec::new();
-    for (_, label, tip) in DIRECTIONS {
+    for (label, tip) in items {
         let b = gtk::ToggleButton::with_label(label);
         b.set_focusable(false);
         b.set_tooltip_text(Some(tip));
@@ -336,6 +376,25 @@ fn direction_switch() -> (gtk::Box, Vec<gtk::ToggleButton>) {
     col.append(&name);
     col.append(&segments);
     (col, buttons)
+}
+
+/// What the Blend tool does: one of `SmudgeKind::ALL`.
+fn kind_switch() -> (gtk::Box, Vec<gtk::ToggleButton>) {
+    let items: Vec<(&str, &str)> = SmudgeKind::ALL.iter().map(|k| (k.label(), k.tip())).collect();
+    segmented("Blend action", &items)
+}
+
+/// The ways the footprint can point, in the order of the switch's buttons: what each is called
+/// and what it does.
+const DIRECTIONS: [(BrushDirection, &str, &str); 3] = [
+    (BrushDirection::Fixed, "Upright", "The footprint always points the same way (the original brush)."),
+    (BrushDirection::Random, "Random", "Every stamp is turned a random way."),
+    (BrushDirection::Follow, "Follow stroke", "The footprint turns to face the way the stroke is moving."),
+];
+
+fn direction_switch() -> (gtk::Box, Vec<gtk::ToggleButton>) {
+    let items: Vec<(&str, &str)> = DIRECTIONS.iter().map(|(_, l, t)| (*l, *t)).collect();
+    segmented("Direction", &items)
 }
 
 /// A title with its value on the right, over a 0-100 slider whose ends are named.
@@ -436,8 +495,7 @@ impl BrushMenu {
         flow_row.set_tooltip_text(Some("Full: every stroke is even. Lower: each stamp is lighter and they build up where they overlap, like an airbrush."));
         let (spacing_row, spacing, spacing_val) = slider_row("Spacing", "Tight", "Wide");
         spacing_row.set_tooltip_text(Some("Distance between stamps. Tight is smooth; wide leaves a trail of separate dabs."));
-        let mode_labels: Vec<&str> = BlendMode::ALL.iter().map(|m| m.label()).collect();
-        let (mode_row, mode_dd) = dropdown_row("Blend mode", &mode_labels);
+        let (mode_row, mode_btn, mode_label, mode_menu, mode_items) = mode_chooser();
         let (kind_row, kind) = kind_switch();
         let (length_row, length, length_val) = slider_row("Length", "Short", "Long");
         length_row.set_tooltip_text(Some("How long the paint on the brush lasts: long drags it far across what it passes, short lets the canvas take over quickly."));
@@ -445,8 +503,8 @@ impl BrushMenu {
         pickup_row.set_tooltip_text(Some("How much fresh paint the brush takes from where it has just been, per brush-width. Full pickup with a short length is a finger tip: it pushes the picture along, sharp. Little pickup keeps carrying what it started with."));
         let (colour_row, colour, colour_val) = slider_row("Colour", "None", "All");
         colour_row.set_tooltip_text(Some("Loads the current colour into the paint on the brush as it travels, so it paints and blends at once (like a wet brush). None only moves what is already on the canvas."));
-        let space_labels: Vec<&str> = MixSpace::ALL.iter().map(|m| m.label()).collect();
-        let (space_row, space_dd) = dropdown_row("Mixing", &space_labels);
+        let space_items: Vec<(&str, &str)> = MixSpace::ALL.iter().map(|m| (m.label(), m.tip())).collect();
+        let (space_row, space) = segmented("Mixing", &space_items);
         let (direction_row, direction) = direction_switch();
         direction_row.set_tooltip_text(Some("Which way a square footprint points. A perfectly round brush looks the same either way."));
         let (size_head, size_on) = switch_row("Pressure changes size");
@@ -521,7 +579,10 @@ impl BrushMenu {
             direct_on,
             opacity_range,
             mode_row,
-            mode_dd,
+            mode_btn,
+            mode_label,
+            mode_menu,
+            mode_items,
             flow_row,
             flow,
             flow_val,
@@ -539,7 +600,7 @@ impl BrushMenu {
             colour,
             colour_val,
             space_row,
-            space_dd,
+            space,
         });
         me.wire(&reset);
         me
@@ -621,26 +682,67 @@ impl BrushMenu {
                 }
             }
         });
-        self.mode_dd.connect_selected_notify({
+        for (button, mode) in self.mode_items.iter().zip(BlendMode::ALL) {
             let weak = weak.clone();
-            move |dd| {
+            button.connect_clicked(move |_| {
                 if let Some(me) = weak.upgrade() {
-                    let mode = BlendMode::ALL.get(dd.selected() as usize).copied().unwrap_or_default();
-                    dd.set_tooltip_text(Some(mode.tip()));
+                    me.mode_menu.popdown();
                     me.edit(|o| o.mode = mode);
                 }
-            }
-        });
-        self.space_dd.connect_selected_notify({
+            });
+        }
+        self.mode_btn.connect_clicked({
             let weak = weak.clone();
-            move |dd| {
+            move |_| {
                 if let Some(me) = weak.upgrade() {
-                    let space = MixSpace::ALL.get(dd.selected() as usize).copied().unwrap_or_default();
-                    dd.set_tooltip_text(Some(space.tip()));
-                    me.edit(|o| o.mix_space = space);
+                    if me.mode_menu.is_visible() {
+                        me.mode_menu.popdown();
+                    } else {
+                        me.mode_menu.popup();
+                    }
                 }
             }
         });
+        // A click anywhere else in the editor closes the list (it does not grab, so nothing
+        // else would). The button itself toggles it.
+        {
+            let press = gtk::GestureClick::new();
+            press.set_propagation_phase(gtk::PropagationPhase::Capture);
+            let weak = weak.clone();
+            press.connect_pressed(move |g, _, x, y| {
+                let Some(me) = weak.upgrade() else { return };
+                if !me.mode_menu.is_visible() {
+                    return;
+                }
+                let Some(body) = g.widget() else { return };
+                let on_button = body.pick(x, y, gtk::PickFlags::DEFAULT).is_some_and(|w| w == me.mode_btn.clone().upcast::<gtk::Widget>() || w.is_ancestor(&me.mode_btn));
+                if !on_button {
+                    me.mode_menu.popdown();
+                }
+            });
+            if let Some(body) = self.popover.child() {
+                body.add_controller(press);
+            }
+        }
+        self.popover.connect_closed({
+            let weak = weak.clone();
+            move |_| {
+                if let Some(me) = weak.upgrade() {
+                    me.mode_menu.popdown();
+                }
+            }
+        });
+        for (button, space) in self.space.iter().zip(MixSpace::ALL) {
+            let weak = weak.clone();
+            button.connect_toggled(move |b| {
+                if !b.is_active() {
+                    return;
+                }
+                if let Some(me) = weak.upgrade() {
+                    me.edit(|o| o.mix_space = space);
+                }
+            });
+        }
         for (button, kind) in self.kind.iter().zip(SmudgeKind::ALL) {
             let weak = weak.clone();
             button.connect_toggled(move |b| {
@@ -790,15 +892,18 @@ impl BrushMenu {
                 button.set_active(true);
             }
         }
-        let (mode_i, space_i) = (o.mode.index() as u32, o.mix_space.index() as u32);
-        if self.mode_dd.selected() != mode_i {
-            self.mode_dd.set_selected(mode_i);
+        if let Some(b) = self.mode_items.get(o.mode.index()) {
+            if !b.is_active() {
+                b.set_active(true);
+            }
         }
-        self.mode_dd.set_tooltip_text(Some(o.mode.tip()));
-        if self.space_dd.selected() != space_i {
-            self.space_dd.set_selected(space_i);
+        self.mode_label.set_text(o.mode.label());
+        self.mode_btn.set_tooltip_text(Some(o.mode.tip()));
+        for (button, space) in self.space.iter().zip(MixSpace::ALL) {
+            if o.mix_space == space && !button.is_active() {
+                button.set_active(true);
+            }
         }
-        self.space_dd.set_tooltip_text(Some(o.mix_space.tip()));
         // A round footprint has no direction: say so by dimming the switch.
         self.direction_row.set_sensitive(o.roundness < 1.0);
         set_switch(&self.size_on, o.size_pressure);

@@ -875,6 +875,21 @@ fn build_sel_cache(sel: &Selection, cw: i32, ch: i32) -> SelCache {
 
 /// Enter canvas coordinates: until the matching `snap.restore()`, (x, y) is canvas pixel (x, y)
 /// (rolled, mirrored and zoomed the way the view says).
+/// The brush cursor's lines: a white line with a dark halo just outside it, so at least one of
+/// the two stands out on any colour. The halo is translucent: it separates without looking heavy.
+const CURSOR_LINE: gdk::RGBA = gdk::RGBA::new(1.0, 1.0, 1.0, 0.95);
+const CURSOR_HALO: gdk::RGBA = gdk::RGBA::new(0.0, 0.0, 0.0, 0.55);
+/// From this zoom (screen pixels per canvas pixel) the pixel under the pointer is drawn filled
+/// and outlined; below it, a dot stands in for it.
+const CURSOR_PIXEL_ZOOM: f64 = 4.0;
+
+/// How the brush cursor fills the pixel under the pointer (see `cursor_fill`).
+enum CursorFill {
+    Color(gdk::RGBA),
+    Checker,
+    Empty,
+}
+
 fn enter_canvas_space(snap: &gtk::Snapshot, v: &View) {
     snap.save();
     snap.translate(&graphene::Point::new(v.ox as f32, v.oy as f32));
@@ -3568,8 +3583,8 @@ impl State {
         let pixel = v.screen_rect(px, py, px + 1.0, py + 1.0);
 
         let t = (v.dpi.round().max(1.0) / v.dpi) as f32; // one line: whole device pixels, about one logical pixel
-        let white = gdk::RGBA::new(1.0, 1.0, 1.0, 1.0);
-        let black = gdk::RGBA::new(0.0, 0.0, 0.0, 0.9);
+        let white = CURSOR_LINE;
+        let black = CURSOR_HALO;
         // A frame `t` thick whose inner edge lies `gap` outside rectangle `r`.
         let frame = |r: (f64, f64, f64, f64), gap: f32, c: &gdk::RGBA| {
             let (x0, y0) = (r.0 as f32 - gap - t, r.1 as f32 - gap - t);
@@ -3588,14 +3603,63 @@ impl State {
             frame(r, 0.0, &white); // inner, touching the footprint
         };
         outline(footprint);
-        if (pixel.2 - pixel.0) as f32 >= 3.0 * t && (pixel.3 - pixel.1) as f32 >= 3.0 * t {
-            outline(pixel); // zoomed in: the pixel the stroke would start on
+        if v.zoom >= CURSOR_PIXEL_ZOOM {
+            // Zoomed in: the pixel the stroke would start on, filled with what it would get.
+            let r = graphene::Rect::new(pixel.0 as f32, pixel.1 as f32, (pixel.2 - pixel.0) as f32, (pixel.3 - pixel.1) as f32);
+            self.fill_cursor_pixel(snap, &r);
+            outline(pixel);
         } else {
-            // Zoomed out: that pixel is smaller than its own outline, so show a dot instead.
-            let (a, b) = (x.round() as f32, y.round() as f32);
-            let d = 2.0 * t;
-            snap.append_color(&black, &graphene::Rect::new(a - d, b - d, 2.0 * d, 2.0 * d));
-            snap.append_color(&white, &graphene::Rect::new(a - t, b - t, 2.0 * t, 2.0 * t));
+            self.draw_cursor_dot(snap, x, y);
+        }
+    }
+
+    /// What the pixel under the pointer is filled with: the colour the pen would put there, a
+    /// checkerboard (transparency) for the eraser, nothing for Blend (it carries what is there).
+    fn cursor_fill(&self) -> CursorFill {
+        match self.cursor_tool() {
+            Tool::Pen => {
+                let (r, g, b) = self.color;
+                CursorFill::Color(gdk::RGBA::new(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0))
+            }
+            Tool::Eraser => CursorFill::Checker,
+            _ => CursorFill::Empty,
+        }
+    }
+
+    /// Fills rectangle `r` (in the snapshot's current space: screen, or canvas for a rolled or
+    /// round cursor) as `cursor_fill` says. Plain colour nodes: GSK draws them on the GPU.
+    fn fill_cursor_pixel(&self, snap: &gtk::Snapshot, r: &graphene::Rect) {
+        match self.cursor_fill() {
+            CursorFill::Color(c) => snap.append_color(&c, r),
+            CursorFill::Checker => {
+                let (w, h) = (r.width() * 0.5, r.height() * 0.5);
+                let light = gdk::RGBA::new(0.92, 0.92, 0.94, 1.0);
+                let dark = gdk::RGBA::new(0.62, 0.62, 0.66, 1.0);
+                for (i, (dx, dy)) in [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)].into_iter().enumerate() {
+                    let c = if i == 0 || i == 3 { &light } else { &dark };
+                    snap.append_color(c, &graphene::Rect::new(r.x() + dx, r.y() + dy, w, h));
+                }
+            }
+            CursorFill::Empty => {}
+        }
+    }
+
+    /// Zoomed out, the pixel under the pointer is smaller than its own outline: a round dot
+    /// (soft dark halo, white ring, the fill in the middle) marks it instead. Rounded clips over
+    /// colour nodes: anti-aliased by GSK's shaders, no path rasterised on the CPU.
+    fn draw_cursor_dot(&self, snap: &gtk::Snapshot, x: f64, y: f64) {
+        let (a, b) = (x.round() as f32, y.round() as f32);
+        let disc = |r: f32, fill: &dyn Fn(&graphene::Rect)| {
+            let rect = graphene::Rect::new(a - r, b - r, 2.0 * r, 2.0 * r);
+            snap.push_rounded_clip(&gsk::RoundedRect::from_rect(rect, r));
+            fill(&rect);
+            snap.pop();
+        };
+        disc(4.5, &|r| snap.append_color(&CURSOR_HALO, r));
+        disc(3.5, &|r| snap.append_color(&CURSOR_LINE, r));
+        match self.cursor_fill() {
+            CursorFill::Empty => disc(1.0, &|r| snap.append_color(&CURSOR_HALO, r)),
+            _ => disc(2.5, &|r| self.fill_cursor_pixel(snap, r)),
         }
     }
 
@@ -3607,8 +3671,8 @@ impl State {
         let (x, y, size, round) = cur;
         let (cx, cy) = v.to_canvas(x, y);
         let t = (1.0 / v.zoom) as f32; // one screen pixel, in canvas units
-        let white = gdk::RGBA::new(1.0, 1.0, 1.0, 1.0);
-        let black = gdk::RGBA::new(0.0, 0.0, 0.0, 0.9);
+        let white = CURSOR_LINE;
+        let black = CURSOR_HALO;
         // The outline only depends on the brush size, its roundness and the zoom; where it is
         // is a translation. So it is built once (as a node at the footprint's own origin) and
         // moved: a big brush's outline has hundreds of points, and stroking a new path on every
@@ -3637,7 +3701,7 @@ impl State {
             cache.as_ref().map(|(_, node)| node.clone())
         };
         let (px, py) = (cx.floor() as f32, cy.floor() as f32);
-        let outline_pixel = v.zoom >= 3.0;
+        let outline_pixel = v.zoom >= CURSOR_PIXEL_ZOOM;
         enter_canvas_space(snap, &v);
         if let Some(node) = node {
             snap.save();
@@ -3646,6 +3710,7 @@ impl State {
             snap.restore();
         }
         if outline_pixel {
+            self.fill_cursor_pixel(snap, &graphene::Rect::new(px, py, 1.0, 1.0));
             let square = gsk::PathBuilder::new();
             square.move_to(px, py);
             square.line_to(px + 1.0, py);
@@ -3658,9 +3723,7 @@ impl State {
         }
         snap.restore();
         if !outline_pixel {
-            let (a, b) = (x.round() as f32, y.round() as f32);
-            snap.append_color(&black, &graphene::Rect::new(a - 2.0, b - 2.0, 4.0, 4.0));
-            snap.append_color(&white, &graphene::Rect::new(a - 1.0, b - 1.0, 2.0, 2.0));
+            self.draw_cursor_dot(snap, x, y);
         }
     }
 
@@ -3676,8 +3739,8 @@ impl State {
         let (rx, ry) = ((cx - s * 0.5).round(), (cy - s * 0.5).round());
         let (px, py) = (cx.floor(), cy.floor());
         let t = (1.0 / v.zoom) as f32; // one screen pixel, in canvas units
-        let white = gdk::RGBA::new(1.0, 1.0, 1.0, 1.0);
-        let black = gdk::RGBA::new(0.0, 0.0, 0.0, 0.9);
+        let white = CURSOR_LINE;
+        let black = CURSOR_HALO;
         // A square outline `t` wide whose inner edge lies `gap` outside the square (x0, y0, side).
         let ring = |x0: f64, y0: f64, side: f64, gap: f32, c: &gdk::RGBA| {
             let grow = gap + t * 0.5; // the stroke is centred on its path
@@ -3694,16 +3757,15 @@ impl State {
         enter_canvas_space(snap, &v);
         ring(rx, ry, s, t, &black);
         ring(rx, ry, s, 0.0, &white);
-        let outline_pixel = v.zoom >= 3.0;
+        let outline_pixel = v.zoom >= CURSOR_PIXEL_ZOOM;
         if outline_pixel {
+            self.fill_cursor_pixel(snap, &graphene::Rect::new(px as f32, py as f32, 1.0, 1.0));
             ring(px, py, 1.0, t, &black);
             ring(px, py, 1.0, 0.0, &white);
         }
         snap.restore();
         if !outline_pixel {
-            let (a, b) = (x.round() as f32, y.round() as f32);
-            snap.append_color(&black, &graphene::Rect::new(a - 2.0, b - 2.0, 4.0, 4.0));
-            snap.append_color(&white, &graphene::Rect::new(a - 1.0, b - 1.0, 2.0, 2.0));
+            self.draw_cursor_dot(snap, x, y);
         }
     }
 }

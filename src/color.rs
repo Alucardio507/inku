@@ -1,22 +1,20 @@
-//! Colour choice: a hue ring with a saturation/value triangle inside it, the usual minimal wheel,
-//! or (the button beside "Pick from canvas" switches between the two) an OKLCH wheel: a hue ring
-//! with a lightness/chroma square inside it (the square's chroma axis is stretched to the hue's
-//! own gamut, so it is filled with colour), and under it a slider and a number for each of L, C
-//! and H. The sliders are painted with the colours they pass through; Shift-drag (or Shift-scroll)
-//! on the square, the ring or a slider is the fine control. A field under it all shows the colour
-//! as hex (HSV wheel) or `oklch(L C H)` (OKLCH wheel) and takes either, pasted or typed.
-//! Under the wheel (whichever model it shows) sits the pen's opacity: a slider painted as a
-//! ramp from clear to the colour, over a checkerboard, and a number in percent. Opacity belongs
-//! to the colour, so it is the pen's (what "Pick from canvas" now takes along with the colour).
-//! The wheel's size follows the window's.
+//! Colour choice: an OKLCH wheel, a hue ring with a lightness/chroma square inside it (the
+//! square's chroma axis is stretched to the hue's own gamut, so it is filled with colour), and
+//! under it a slider and a number for each of L, C and H. The sliders are painted with the colours
+//! they pass through; Shift-drag (or Shift-scroll) on the square, the ring or a slider is the fine
+//! control. A field under it all shows the colour as `oklch(L C H)` and takes that or a hex
+//! colour, pasted or typed (Enter rewrites a hex as OKLCH). Under the sliders sits the pen's
+//! opacity: a slider painted as a ramp from clear to the colour, over a checkerboard, and a number
+//! in percent. Opacity belongs to the colour, so it is the pen's (what the canvas picker takes
+//! along with the colour). Then the recent colours. The wheel's size follows the window's.
 //!
 //! Pieces
-//!   * `hsv_to_rgb` / `rgb_to_hsv`, `oklch_to_rgb` / `rgb_to_oklch`, `parse_color` and `Geo`
-//!     (where the ring, the triangle and the square are, and the maths to go between a point
-//!     and a colour) are plain functions, tested without a window.
+//!   * `oklch_to_rgb` / `rgb_to_oklch`, `parse_color` and `Geo` (where the ring and the square
+//!     are, and the maths to go between a point and a colour) are plain functions, tested
+//!     without a window.
 //!   * the wheel is painted into cairo surfaces pixel by pixel (cairo has no conic gradient),
 //!     on all CPU cores. The same ring routine draws the picker and the small icon on the dock.
-//!   * `Picker` is the panel: the wheel, a "pick from canvas" button, the model switch and the colour field.
+//!   * `Picker` is the panel: the wheel, the sliders, the recent colours and the colour field.
 //!   * `ColorPopover` shows a `Picker` in a panel inside the window (not a popover surface, which
 //!     capped the frame rate). The same panel opens from the dock's colour
 //!     button (growing out of it) or at the cursor (right click).
@@ -37,8 +35,8 @@ use std::rc::Rc;
 use std::sync::OnceLock;
 
 pub(crate) use crate::color_math::{
-    hsv_to_rgb, in_gamut, linear_to_rgb8, max_chroma, oklab_to_linear, oklch_to_linear,
-    oklch_to_rgb, rgb_to_hsv, rgb_to_oklch, Rgb, CMAX,
+    in_gamut, linear_to_rgb8, max_chroma, oklab_to_linear, oklch_to_linear, oklch_to_rgb,
+    rgb_to_oklch, Rgb, CMAX,
 };
 
 /// The wheel's size before the window's size is known, the least and most it grows to, and the
@@ -49,8 +47,8 @@ const WHEEL_MAX: f64 = 380.0;
 const WHEEL_FRAC: f64 = 0.34;
 const RING_FRAC: f64 = 0.115;
 const PAD: i32 = 10;
-const BELOW_HSV: f64 = 167.0;
-const BELOW_OKLCH: f64 = 282.0;
+/// Height of everything under the wheel (sliders, recent colours, the field).
+const BELOW: f64 = 272.0;
 const RING_L: f64 = 0.75;
 const RING_C: f64 = 0.12;
 
@@ -69,34 +67,9 @@ fn oklch_ring_colours() -> &'static [Rgb] {
     })
 }
 
-/// The two colour models the wheel can show.
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum Model {
-    Hsv,
-    Oklch,
-}
-
-impl Model {
-    fn label(self) -> &'static str {
-        match self {
-            Model::Hsv => "HSV",
-            Model::Oklch => "OKLCH",
-        }
-    }
-    fn other(self) -> Model {
-        match self {
-            Model::Hsv => Model::Oklch,
-            Model::Oklch => Model::Hsv,
-        }
-    }
-}
-
-/// The colour of the hue ring at `hue` for `model`.
-fn ring_colour(model: Model, hue: f64) -> Rgb {
-    match model {
-        Model::Hsv => hsv_to_rgb(hue, 1.0, 1.0),
-        Model::Oklch => oklch_ring_colours()[((hue.rem_euclid(1.0) * RING_STEPS as f64) as usize).min(RING_STEPS - 1)],
-    }
+/// The colour of the hue ring at `hue`.
+fn ring_colour(hue: f64) -> Rgb {
+    oklch_ring_colours()[((hue.rem_euclid(1.0) * RING_STEPS as f64) as usize).min(RING_STEPS - 1)]
 }
 
 // ---- typed / pasted colours -----------------------------------------------------------------
@@ -172,45 +145,25 @@ fn format_oklch(l: f64, c: f64, h: f64) -> String {
 
 type P = (f64, f64);
 
-/// Where things are in a square wheel of `size` logical pixels. The triangle's corners, for a
-/// hue, are: the pure colour, white, black (at 120 degrees from each other, the pure colour
-/// pointing the way the hue marker points on the ring).
+/// Where things are in a square wheel of `size` logical pixels: the hue ring, and inside it the
+/// lightness/chroma square (in a circle of radius `inner_r`).
 #[derive(Clone, Copy, Debug)]
 pub struct Geo {
     pub size: f64,
     pub ring_in: f64,
     pub ring_out: f64,
-    tri_r: f64,
+    inner_r: f64,
 }
 
 impl Geo {
     pub fn new(size: f64, ring_width: f64) -> Geo {
         let ring_out = size / 2.0 - size * 0.03;
         let ring_in = ring_out - ring_width;
-        Geo { size, ring_in, ring_out, tri_r: ring_in - size * 0.045 }
+        Geo { size, ring_in, ring_out, inner_r: ring_in - size * 0.045 }
     }
 
     fn centre(&self) -> P {
         (self.size / 2.0, self.size / 2.0)
-    }
-
-    /// Triangle corners for `hue`: (pure colour, white, black).
-    fn corners(&self, hue: f64) -> [P; 3] {
-        let (cx, cy) = self.centre();
-        let a0 = hue * 2.0 * PI;
-        [0.0, 1.0, 2.0].map(|k| {
-            let a = a0 + k * 2.0 * PI / 3.0;
-            (cx + self.tri_r * a.cos(), cy + self.tri_r * a.sin())
-        })
-    }
-
-    /// Weights of (pure, white, black) at `p`; negative outside the triangle.
-    fn bary(&self, hue: f64, p: P) -> (f64, f64, f64) {
-        let [a, b, c] = self.corners(hue);
-        let den = (b.1 - c.1) * (a.0 - c.0) + (c.0 - b.0) * (a.1 - c.1);
-        let wa = ((b.1 - c.1) * (p.0 - c.0) + (c.0 - b.0) * (p.1 - c.1)) / den;
-        let wb = ((c.1 - a.1) * (p.0 - c.0) + (a.0 - c.0) * (p.1 - c.1)) / den;
-        (wa, wb, 1.0 - wa - wb)
     }
 
     /// Hue of the ring at `p` (the angle from the centre).
@@ -225,30 +178,10 @@ impl Geo {
         (p.0 - cx).hypot(p.1 - cy) >= self.ring_in - 3.0
     }
 
-    /// Saturation and value for `p`; a point outside the triangle gives the nearest-ish edge.
-    pub fn sv_at(&self, hue: f64, p: P) -> (f64, f64) {
-        let (a, b, c) = self.bary(hue, p);
-        let (a, b, c) = (a.max(0.0), b.max(0.0), c.max(0.0));
-        let sum = a + b + c;
-        if sum <= 1e-12 {
-            return (0.0, 0.0);
-        }
-        let (a, b) = (a / sum, b / sum);
-        let v = a + b;
-        (if v > 1e-9 { a / v } else { 0.0 }, v)
-    }
-
-    /// Where saturation `s` and value `v` sit in the triangle of `hue`.
-    pub fn point_of(&self, hue: f64, s: f64, v: f64) -> P {
-        let [pa, pb, pc] = self.corners(hue);
-        let (a, b, c) = (s * v, v * (1.0 - s), 1.0 - v);
-        (a * pa.0 + b * pb.0 + c * pc.0, a * pa.1 + b * pb.1 + c * pc.1)
-    }
-
     /// The OKLCH wheel's square (left, top, side): the biggest one that fits in the ring.
     fn square(&self) -> (f64, f64, f64) {
         let (cx, cy) = self.centre();
-        let half = self.tri_r / SQRT_2;
+        let half = self.inner_r / SQRT_2;
         (cx - half, cy - half, 2.0 * half)
     }
 
@@ -334,9 +267,9 @@ where
     });
 }
 
-/// The hue ring. It never changes (only with the display scale, the size and the model), so it
-/// is drawn once and kept: it is the expensive part (an angle and a colour for every pixel).
-fn ring_surface(geo: Geo, sf: i32, model: Model) -> Option<cairo::ImageSurface> {
+/// The hue ring. It never changes (only with the display scale and the size), so it is drawn
+/// once and kept: it is the expensive part (an angle and a colour for every pixel).
+fn ring_surface(geo: Geo, sf: i32) -> Option<cairo::ImageSurface> {
     let (mut surface, px) = blank(geo, sf)?;
     let stride = surface.stride() as usize;
     let (cx, cy) = geo.centre();
@@ -353,50 +286,9 @@ fn ring_surface(geo: Geo, sf: i32, model: Model) -> Option<cairo::ImageSurface> 
                 }
                 let cover = (d - geo.ring_in + 0.5).clamp(0.0, 1.0) * (geo.ring_out - d + 0.5).clamp(0.0, 1.0);
                 if cover > 0.0 {
-                    let c = ring_colour(model, geo.hue_at(p));
+                    let c = ring_colour(geo.hue_at(p));
                     put_px(row, x, (c.0 as f64, c.1 as f64, c.2 as f64), cover);
                 }
-            }
-        });
-    }
-    Some(surface)
-}
-
-/// The triangle shaded for `hue`, drawn only inside its own bounding box (a fraction of the wheel).
-fn triangle_surface(geo: Geo, sf: i32, hue: f64) -> Option<cairo::ImageSurface> {
-    let (mut surface, px) = blank(geo, sf)?;
-    let stride = surface.stride() as usize;
-    let corners = geo.corners(hue);
-    let pure = hsv_to_rgb(hue, 1.0, 1.0);
-    let altitude = 1.5 * geo.tri_r; // distance from a corner to the opposite side
-    let lo = |f: fn(&P) -> f64| corners.iter().map(f).fold(f64::MAX, f64::min);
-    let hi = |f: fn(&P) -> f64| corners.iter().map(f).fold(f64::MIN, f64::max);
-    let to_px = |v: f64, up: bool| {
-        let d = v * sf as f64;
-        (if up { d.ceil() + 2.0 } else { d.floor() - 2.0 }).clamp(0.0, px as f64) as usize
-    };
-    let (x0, x1) = (to_px(lo(|p| p.0), false), to_px(hi(|p| p.0), true));
-    let (y0, y1) = (to_px(lo(|p| p.1), false), to_px(hi(|p| p.1), true));
-    let scale = sf as f64;
-    {
-        let mut data = surface.data().ok()?;
-        fill_rows(&mut data, stride, y0..y1, |y, row| {
-            for x in x0..x1 {
-                let p = ((x as f64 + 0.5) / scale, (y as f64 + 0.5) / scale);
-                let (a, b, c) = geo.bary(hue, p);
-                let cover = (a.min(b).min(c) * altitude + 0.5).clamp(0.0, 1.0);
-                if cover <= 0.0 {
-                    continue;
-                }
-                let (a, b) = (a.max(0.0), b.max(0.0));
-                let n = a + b + c.max(0.0);
-                let (a, b) = (a / n, b / n);
-                let rgb = (
-                    a * pure.0 as f64 + b * 255.0,
-                    a * pure.1 as f64 + b * 255.0,
-                    a * pure.2 as f64 + b * 255.0,
-                );
-                put_px(row, x, rgb, cover);
             }
         });
     }
@@ -457,6 +349,32 @@ fn square_surface(geo: Geo, sf: i32, hue: f64) -> Option<cairo::ImageSurface> {
 }
 
 /// A round marker: filled with `fill`, with a white ring and a dark outline so it shows on anything.
+/// A change of colour counts as finished this long after its last step (a scroll run, typing).
+const CHANGE_SETTLE_MS: u64 = 450;
+
+/// `#RRGGBB`.
+fn hex((r, g, b): Rgb) -> String {
+    format!("#{r:02X}{g:02X}{b:02X}")
+}
+
+/// A rounded rectangle (a circle when `radius` is half the size) filled with `c`, with a thin
+/// outline that shows on dark and light colours alike.
+fn swatch(cr: &cairo::Context, w: f64, h: f64, radius: f64, c: Rgb) {
+    let r = radius.min(w * 0.5).min(h * 0.5);
+    let (x0, y0, x1, y1) = (0.5, 0.5, w - 0.5, h - 0.5);
+    cr.new_sub_path();
+    cr.arc(x1 - r, y0 + r, r, -PI / 2.0, 0.0);
+    cr.arc(x1 - r, y1 - r, r, 0.0, PI / 2.0);
+    cr.arc(x0 + r, y1 - r, r, PI / 2.0, PI);
+    cr.arc(x0 + r, y0 + r, r, PI, 1.5 * PI);
+    cr.close_path();
+    cr.set_source_rgb(c.0 as f64 / 255.0, c.1 as f64 / 255.0, c.2 as f64 / 255.0);
+    let _ = cr.fill_preserve();
+    cr.set_source_rgba(1.0, 1.0, 1.0, 0.35);
+    cr.set_line_width(1.0);
+    let _ = cr.stroke();
+}
+
 fn marker(cr: &cairo::Context, (x, y): P, r: f64, fill: Rgb) {
     cr.new_path();
     cr.arc(x, y, r, 0.0, 2.0 * PI);
@@ -474,7 +392,7 @@ fn marker(cr: &cairo::Context, (x, y): P, r: f64, fill: Rgb) {
     let _ = cr.stroke();
 }
 
-/// The small round icon for the dock's colour button: the ring, and the current colour in the triangle.
+/// The small round icon for the dock's colour button: the OKLCH ring, and the current colour in a disc inside it.
 pub fn icon(canvas: &InkCanvas) -> (gtk::DrawingArea, impl Fn() + use<>) {
     const SIZE: i32 = 34;
     let area = gtk::DrawingArea::new();
@@ -484,25 +402,22 @@ pub fn icon(canvas: &InkCanvas) -> (gtk::DrawingArea, impl Fn() + use<>) {
     area.set_valign(gtk::Align::Center);
     let canvas = canvas.clone();
     let geo = Geo::new(SIZE as f64, 6.5);
-    // The ring is drawn once per display scale; only the triangle's fill follows the colour.
+    // The ring is drawn once per display scale; only the disc's fill follows the colour.
     let ring: RefCell<Option<(i32, cairo::ImageSurface)>> = RefCell::new(None);
     area.set_draw_func(move |a, cr, _, _| {
         let sf = a.scale_factor().max(1);
         let mut ring = ring.borrow_mut();
         if !matches!(&*ring, Some((s, _)) if *s == sf) {
-            *ring = ring_surface(geo, sf, Model::Hsv).map(|surf| (sf, surf));
+            *ring = ring_surface(geo, sf).map(|surf| (sf, surf));
         }
         if let Some((_, surf)) = &*ring {
             let _ = cr.set_source_surface(surf, 0.0, 0.0);
             let _ = cr.paint();
         }
         let (r, g, b) = canvas.tool_panel().color;
-        let [p0, p1, p2] = geo.corners(0.0);
+        let (cx, cy) = geo.centre();
         cr.new_path();
-        cr.move_to(p0.0, p0.1);
-        cr.line_to(p1.0, p1.1);
-        cr.line_to(p2.0, p2.1);
-        cr.close_path();
+        cr.arc(cx, cy, geo.inner_r, 0.0, 2.0 * PI);
         cr.set_source_rgb(r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0);
         let _ = cr.fill();
     });
@@ -515,7 +430,7 @@ pub fn icon(canvas: &InkCanvas) -> (gtk::DrawingArea, impl Fn() + use<>) {
 #[derive(Clone, Copy, PartialEq)]
 enum Grab {
     Ring,
-    /// The triangle (HSV) or the square (OKLCH).
+    /// The lightness/chroma square.
     Inner,
 }
 
@@ -579,7 +494,7 @@ impl Track {
         entry.add_css_class("ink-num");
         entry.set_width_chars(6);
         entry.set_max_width_chars(6);
-        gtk::prelude::EditableExt::set_alignment(&entry, 1.0);
+        gtk::prelude::EditableExt::set_alignment(&entry, 0.5);
         entry.set_tooltip_text(Some(entry_tip));
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         row.append(&label);
@@ -593,12 +508,18 @@ pub struct Picker {
     root: gtk::Box,
     area: gtk::DrawingArea,
     entry: gtk::Entry,
-    model_btn: gtk::Button,
-    pick: gtk::Button,
-    last_btn: gtk::Button,
-    /// The OKLCH sliders (shown only for the OKLCH wheel).
-    controls: gtk::Box,
-    /// L, C, H (OKLCH only) and, last, the opacity slider (always shown).
+    /// The recent colours, newest first, as a row of swatches under the sliders.
+    recent_row: gtk::Box,
+    recent_btns: Vec<(gtk::Button, gtk::DrawingArea)>,
+    recent: RefCell<Vec<Rgb>>,
+    /// The canvas colour when the current change began (a drag, a scroll run, typing), so that
+    /// only where a gesture ends joins the recent colours, not every colour along the way.
+    base: Cell<Option<Rgb>>,
+    /// A drag on the wheel or a slider is in progress: the change has not ended yet.
+    held: Cell<bool>,
+    /// Counts changes, so a pending "the change is over" timer can tell it is stale.
+    change_gen: Cell<u64>,
+    /// L, C, H and, last, the opacity slider.
     tracks: [Track; 4],
     /// The pen's opacity 0..=1, as the wheel has it (the canvas owns the real one, as with the colour).
     alpha: Cell<f64>,
@@ -606,8 +527,6 @@ pub struct Picker {
     geo: Cell<Geo>,
     /// The room the panel may use (the window), as told when it opens.
     avail: Cell<(f64, f64)>,
-    /// Which wheel is showing.
-    model: Cell<Model>,
     /// What is being dragged (decided where the drag started).
     grab: Cell<Grab>,
     /// The drag's "effective" point and the last raw one: with Shift held the first moves
@@ -616,12 +535,8 @@ pub struct Picker {
     drag_last: Cell<P>,
     /// A slider's Shift-drag: the value and pointer x it is relative to.
     fine_base: Cell<Option<(f64, f64)>>,
-    /// The HSV wheel's colour...
-    h: Cell<f64>,
-    s: Cell<f64>,
-    v: Cell<f64>,
-    /// ...and the OKLCH wheel's (lightness, chroma, hue in turns). Both are kept (not derived
-    /// from the canvas's 8-bit colour each time) so a marker never creeps while you drag it.
+    /// The wheel's colour (lightness, chroma, hue in turns), kept (not derived from the canvas's
+    /// 8-bit colour each time) so a marker never creeps while you drag it.
     /// `ok_c` is the chroma *asked for*: what shows is `eff_c`, the part of it that fits in sRGB
     /// at that lightness and hue, so going to white and back again does not lose the chroma.
     ok_l: Cell<f64>,
@@ -633,18 +548,15 @@ pub struct Picker {
     syncing: Cell<bool>,
     /// A colour change is waiting for the next frame (see `commit`).
     pending: Cell<bool>,
-    /// Previous committed colour; the button swaps it with the current colour.
-    last_color: Cell<Rgb>,
     /// Prevent a colour set by this wheel from being mistaken for an external colour change.
     committing: Cell<bool>,
 }
 
-/// The wheel's images, kept between frames: the ring for a display scale, size and model, the
-/// inner shape (triangle or square) for a hue.
+/// The wheel's images, kept between frames: the ring for a display scale and size, the
+/// lightness/chroma square for a hue.
 struct WheelImages {
     sf: i32,
     size: i32,
-    model: Model,
     ring: Option<cairo::ImageSurface>,
     hue_key: u64,
     inner: Option<cairo::ImageSurface>,
@@ -659,22 +571,23 @@ impl Picker {
         area.set_halign(gtk::Align::Center);
         area.set_hexpand(false);
 
-        let pick = gtk::Button::with_label("Pick from canvas");
-        pick.set_hexpand(true);
-        pick.set_focusable(false);
-        pick.set_tooltip_text(Some("Click to arm a one-shot pick, or hold right-click briefly and release over the canvas to sample"));
-        let last_btn = gtk::Button::with_label("Last color");
-        last_btn.set_focusable(false);
-        last_btn.set_tooltip_text(Some("Restore the previous colour; clicking again swaps the two colours"));
-        let model_btn = gtk::Button::with_label(Model::Oklch.label());
-        model_btn.add_css_class("ink-model");
-        model_btn.set_focusable(false);
-        model_btn.set_tooltip_text(Some("Switch the wheel between the HSV and OKLCH colour models"));
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        row.append(&pick);
-        row.append(&last_btn);
-        row.append(&model_btn);
-
+        // Recent colours: fixed slots (so the panel keeps its width), the unused ones hidden.
+        let recent_row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        recent_row.add_css_class("ink-recent");
+        recent_row.set_homogeneous(true);
+        let recent_btns: Vec<(gtk::Button, gtk::DrawingArea)> = (0..crate::settings::RECENT_COLOURS)
+            .map(|_| {
+                let area = gtk::DrawingArea::new();
+                area.set_content_width(18);
+                area.set_content_height(18);
+                let b = gtk::Button::new();
+                b.set_child(Some(&area));
+                b.add_css_class("ink-swatch");
+                b.set_focusable(false);
+                recent_row.append(&b);
+                (b, area)
+            })
+            .collect();
         // Monospace and a fixed width: a text that sets the width made the whole panel (wheel
         // included) change size on every colour change.
         let entry = gtk::Entry::new();
@@ -690,7 +603,6 @@ impl Picker {
         for t in &tracks[..3] {
             controls.append(&t.row);
         }
-        controls.set_visible(true); // (OKLCH is the default; the HSV wheel has no sliders)
 
         let root = gtk::Box::new(gtk::Orientation::Vertical, 10);
         root.set_size_request(WHEEL_DEFAULT as i32 + 2 * PAD, -1); // as wide as the wheel, always
@@ -700,41 +612,37 @@ impl Picker {
         root.set_margin_end(PAD);
         root.append(&area);
         root.append(&controls);
-        root.append(&tracks[3].row); // opacity: part of the wheel, for either model
-        root.append(&row);
+        root.append(&tracks[3].row); // opacity: part of the colour
+        root.append(&recent_row);
         root.append(&entry);
 
         let rgb = canvas.tool_panel().color;
-        let (h, s, v) = rgb_to_hsv(rgb);
         let (ok_l, ok_c, ok_h) = rgb_to_oklch(rgb);
         let me = Rc::new(Picker {
             root,
             area,
             entry,
-            model_btn,
-            pick,
-            last_btn,
-            controls,
+            recent_row,
+            recent_btns,
+            recent: RefCell::new(crate::settings::recent_colours()),
+            base: Cell::new(None),
+            held: Cell::new(false),
+            change_gen: Cell::new(0),
             tracks,
             alpha: Cell::new(canvas.pen_opacity()),
             canvas: canvas.clone(),
             geo: Cell::new(geo),
             avail: Cell::new((0.0, 0.0)),
-            model: Cell::new(Model::Oklch),
             grab: Cell::new(Grab::Ring),
             drag_eff: Cell::new((0.0, 0.0)),
             drag_last: Cell::new((0.0, 0.0)),
             fine_base: Cell::new(None),
-            h: Cell::new(h),
-            s: Cell::new(s),
-            v: Cell::new(v),
             ok_l: Cell::new(ok_l),
             ok_c: Cell::new(ok_c),
             ok_h: Cell::new(ok_h),
             editing: Cell::new(false),
             syncing: Cell::new(false),
             pending: Cell::new(false),
-            last_color: Cell::new(rgb),
             committing: Cell::new(false),
         });
         me.connect_drawing();
@@ -742,39 +650,32 @@ impl Picker {
         me.connect_scroll();
         me.connect_entry();
         me.connect_tracks();
-        me.connect_model_button();
-        {
+        for (i, (button, area)) in me.recent_btns.iter().enumerate() {
             let weak = Rc::downgrade(&me);
-            me.last_btn.connect_clicked(move |_| {
+            area.set_draw_func(move |_, cr, w, h| {
                 if let Some(me) = weak.upgrade() {
-                    let current = me.current_rgb();
-                    let previous = me.last_color.get();
-                    me.last_color.set(current);
-                    me.committing.set(true);
-                    me.canvas.set_color(previous);
-                    me.committing.set(false);
-                    me.sync();
-                    me.area.queue_draw();
+                    if let Some(&c) = me.recent.borrow().get(i) {
+                        swatch(cr, w as f64, h as f64, w.min(h) as f64 * 0.5, c);
+                    }
+                }
+            });
+            let weak = Rc::downgrade(&me);
+            button.connect_clicked(move |_| {
+                if let Some(me) = weak.upgrade() {
+                    let c = me.recent.borrow().get(i).copied();
+                    if let Some(c) = c {
+                        me.jump_to(c);
+                    }
                 }
             });
         }
+        me.refresh_swatches();
         me.sync();
         me
     }
 
     pub fn widget(&self) -> &gtk::Box {
         &self.root
-    }
-
-    /// Run `f` when the user presses "Pick from canvas" (after the picker is armed).
-    pub fn connect_pick<F: Fn() + 'static>(self: &Rc<Self>, f: F) {
-        let weak = Rc::downgrade(self);
-        self.pick.connect_clicked(move |_| {
-            if let Some(me) = weak.upgrade() {
-                me.canvas.start_picking();
-            }
-            f();
-        });
     }
 
     // ---- size ----
@@ -793,11 +694,7 @@ impl Picker {
         if ow < 1.0 || oh < 1.0 {
             return;
         }
-        let below = match self.model.get() {
-            Model::Hsv => BELOW_HSV,
-            Model::Oklch => BELOW_OKLCH,
-        };
-        let size = (oh - below - 2.0 * EDGE as f64)
+        let size = (oh - BELOW - 2.0 * EDGE as f64)
             .min(oh * WHEEL_FRAC)
             .min(ow * 0.6)
             .min(WHEEL_MAX)
@@ -826,10 +723,7 @@ impl Picker {
 
     /// The colour the wheel's own state stands for.
     fn current_rgb(&self) -> Rgb {
-        match self.model.get() {
-            Model::Hsv => hsv_to_rgb(self.h.get(), self.s.get(), self.v.get()),
-            Model::Oklch => oklch_to_rgb(self.ok_l.get(), self.eff_c(), self.ok_h.get()),
-        }
+        oklch_to_rgb(self.ok_l.get(), self.eff_c(), self.ok_h.get())
     }
 
     /// Follow the canvas's colour (it may have changed by picking). The hue is kept when the
@@ -837,27 +731,16 @@ impl Picker {
     pub fn sync(&self) {
         let rgb = self.canvas.tool_panel().color;
         if self.current_rgb() != rgb {
-            if !self.committing.get() {
-                self.last_color.set(self.current_rgb());
+            if !self.committing.get() && self.base.get().is_none() {
+                // A colour from elsewhere (the canvas picker, a shortcut) joins the recent colours.
+                self.push_recent(rgb);
             }
-            match self.model.get() {
-                Model::Hsv => {
-                    let (h, s, v) = rgb_to_hsv(rgb);
-                    if s > 0.0 && v > 0.0 {
-                        self.h.set(h);
-                    }
-                    self.s.set(s);
-                    self.v.set(v);
-                }
-                Model::Oklch => {
-                    let (l, c, h) = rgb_to_oklch(rgb);
-                    if c > 1e-4 {
-                        self.ok_h.set(h);
-                    }
-                    self.ok_l.set(l);
-                    self.ok_c.set(c);
-                }
+            let (l, c, h) = rgb_to_oklch(rgb);
+            if c > 1e-4 {
+                self.ok_h.set(h);
             }
+            self.ok_l.set(l);
+            self.ok_c.set(c);
         }
         if !self.pending.get() {
             // (A change of the wheel's own that has not reached the canvas yet must not be undone.)
@@ -866,9 +749,87 @@ impl Picker {
         if !self.editing.get() {
             self.show_text();
         }
-        self.last_btn.set_sensitive(self.last_color.get() != self.current_rgb());
+        self.refresh_swatches();
         self.refresh_controls();
         self.area.queue_draw();
+    }
+
+    /// Show the recent colours as they are now.
+    fn refresh_swatches(&self) {
+        let now = self.canvas.tool_panel().color;
+        let recent = self.recent.borrow();
+        self.recent_row.set_visible(!recent.is_empty());
+        for (i, (button, area)) in self.recent_btns.iter().enumerate() {
+            let colour = recent.get(i).copied();
+            button.set_visible(colour.is_some());
+            if let Some(c) = colour {
+                button.set_tooltip_text(Some(&hex(c)));
+                if c == now { button.add_css_class("current"); } else { button.remove_css_class("current"); }
+            }
+            area.queue_draw();
+        }
+    }
+
+    /// Put `c` first in the recent colours (and remember them).
+    fn push_recent(&self, c: Rgb) {
+        {
+            let mut recent = self.recent.borrow_mut();
+            if recent.first() == Some(&c) {
+                return;
+            }
+            recent.retain(|&r| r != c);
+            recent.insert(0, c);
+            recent.truncate(crate::settings::RECENT_COLOURS);
+            crate::settings::set_recent_colours(&recent);
+        }
+        self.refresh_swatches();
+    }
+
+    /// Change to `c` at once (a recent swatch).
+    fn jump_to(&self, c: Rgb) {
+        self.end_change();
+        let now = self.canvas.tool_panel().color;
+        if c == now {
+            return;
+        }
+        self.committing.set(true);
+        self.canvas.set_color(c);
+        self.committing.set(false);
+        // (`sync` takes the new colour into the wheel's own state.)
+        self.sync();
+        self.push_recent(c);
+    }
+
+    /// A change of the wheel's own (drag, scroll, typing) reaches the canvas: remember where it
+    /// started, if this is its first step.
+    fn begin_change(&self) {
+        if self.base.get().is_none() {
+            self.base.set(Some(self.canvas.tool_panel().color));
+        }
+    }
+
+    /// The change is over once nothing moved for a moment and no drag is held.
+    fn end_change_later(self: &Rc<Self>) {
+        let generation = self.change_gen.get().wrapping_add(1);
+        self.change_gen.set(generation);
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local_once(std::time::Duration::from_millis(CHANGE_SETTLE_MS), move || {
+            if let Some(me) = weak.upgrade() {
+                if me.change_gen.get() == generation && !me.held.get() && !me.pending.get() {
+                    me.end_change();
+                }
+            }
+        });
+    }
+
+    /// Close the current change: where it ended joins the recent colours.
+    fn end_change(&self) {
+        let Some(base) = self.base.take() else { return };
+        let now = self.canvas.tool_panel().color;
+        if now != base {
+            self.push_recent(now);
+        }
+        self.refresh_swatches();
     }
 
     /// The panel is going away: forget what only makes sense while it is on screen. (A frame
@@ -880,15 +841,9 @@ impl Picker {
         self.fine_base.set(None);
     }
 
-    /// Put the colour in the field, in the notation of the wheel that is showing.
+    /// Put the colour in the field, as `oklch(L C H)` (a typed hex is rewritten so on Enter).
     fn show_text(&self) {
-        let text = match self.model.get() {
-            Model::Hsv => {
-                let (r, g, b) = self.canvas.tool_panel().color;
-                format!("#{r:02X}{g:02X}{b:02X}")
-            }
-            Model::Oklch => format_oklch(self.ok_l.get(), self.eff_c(), self.ok_h.get()),
-        };
+        let text = format_oklch(self.ok_l.get(), self.eff_c(), self.ok_h.get());
         if self.entry.text().as_str() != text {
             self.syncing.set(true);
             self.entry.set_text(&text);
@@ -899,7 +854,7 @@ impl Picker {
 
     /// Take the colour written in the field, if it is one. OKLCH colours beyond what sRGB can
     /// show keep their lightness and hue and lose the chroma that does not fit.
-    fn apply_text(&self) {
+    fn apply_text(self: &Rc<Self>) {
         let text = self.entry.text();
         let previous = self.canvas.tool_panel().color;
         let next = match parse_color(text.as_str()) {
@@ -908,20 +863,20 @@ impl Picker {
                 self.ok_l.set(l.clamp(0.0, 1.0));
                 self.ok_c.set(c.clamp(0.0, CMAX));
                 self.ok_h.set(h);
-                Some(self.current_rgb_oklch())
+                Some(self.current_rgb())
             }
             None => None,
         };
         if let Some(rgb) = next {
-            if rgb != previous { self.last_color.set(previous); }
+            if rgb != previous {
+                self.begin_change();
+            }
+            self.committing.set(true);
             self.canvas.set_color(rgb);
+            self.committing.set(false);
         }
         self.sync();
-    }
-
-    /// The OKLCH state as a colour, whichever wheel is showing.
-    fn current_rgb_oklch(&self) -> Rgb {
-        oklch_to_rgb(self.ok_l.get(), self.eff_c(), self.ok_h.get())
+        self.end_change_later();
     }
 
     // ---- the sliders ----
@@ -957,11 +912,7 @@ impl Picker {
 
     /// Repaint the sliders and their numbers (a number being typed is left alone).
     fn refresh_controls(&self) {
-        let oklch = self.model.get() == Model::Oklch;
         for t in &self.tracks {
-            if t.axis != Axis::A && !oklch {
-                continue; // the L, C and H sliders are hidden with the HSV wheel
-            }
             t.area.queue_draw();
             if t.entry.state_flags().contains(gtk::StateFlags::FOCUS_WITHIN) {
                 continue;
@@ -1128,7 +1079,7 @@ impl Picker {
 
         // The knob.
         let x = x0 + self.axis_t(axis).clamp(0.0, 1.0) * span;
-        marker(cr, (x, cy), 6.5, if axis == Axis::A { self.current_rgb() } else { self.current_rgb_oklch() });
+        marker(cr, (x, cy), 6.5, self.current_rgb());
     }
 
     // ---- connecting the widgets ----
@@ -1149,6 +1100,7 @@ impl Picker {
             let weak = Rc::downgrade(self);
             drag.connect_drag_begin(move |g, x, _| {
                 if let Some(me) = weak.upgrade() {
+                    me.held.set(true);
                     me.fine_base.set(None);
                     me.track_drag(axis, x, g.current_event_state().contains(gdk::ModifierType::SHIFT_MASK));
                 }
@@ -1157,6 +1109,13 @@ impl Picker {
             drag.connect_drag_update(move |g, dx, _| {
                 if let (Some(me), Some((sx, _))) = (weak.upgrade(), g.start_point()) {
                     me.track_drag(axis, sx + dx, g.current_event_state().contains(gdk::ModifierType::SHIFT_MASK));
+                }
+            });
+            let weak = Rc::downgrade(self);
+            drag.connect_drag_end(move |_, _, _| {
+                if let Some(me) = weak.upgrade() {
+                    me.held.set(false);
+                    me.end_change_later();
                 }
             });
             t.area.add_controller(drag);
@@ -1255,46 +1214,25 @@ impl Picker {
         self.entry.add_controller(focus);
     }
 
-    fn connect_model_button(self: &Rc<Self>) {
-        let weak = Rc::downgrade(self);
-        self.model_btn.connect_clicked(move |b| {
-            let Some(me) = weak.upgrade() else { return };
-            let model = me.model.get().other();
-            me.model.set(model);
-            b.set_label(model.label());
-            me.controls.set_visible(model == Model::Oklch);
-            me.fit(); // the sliders take room: the wheel may have to give some back
-            me.editing.set(false); // the text follows the new wheel now
-            me.sync();
-        });
-    }
-
     fn connect_drawing(self: &Rc<Self>) {
         let me = Rc::downgrade(self);
-        // The ring depends only on the display scale, the size and the model, and the inner
-        // shape only on the hue (and those three): each is redrawn only when its own input changes.
+        // The ring depends only on the display scale and the size, and the square only on the
+        // hue (and those two): each is redrawn only when its own input changes.
         let cache: RefCell<Option<WheelImages>> = RefCell::new(None);
         self.area.set_draw_func(move |a, cr, _, _| {
             let Some(me) = me.upgrade() else { return };
             let sf = a.scale_factor().max(1);
-            let model = me.model.get();
             let geo = me.geo.get();
             let size = geo.size.round() as i32;
-            let hue = match model {
-                Model::Hsv => me.h.get(),
-                Model::Oklch => me.ok_h.get(),
-            };
+            let hue = me.ok_h.get();
             let key = (hue * 4096.0).round() as u64;
             let mut cache = cache.borrow_mut();
-            if !matches!(&*cache, Some(c) if c.sf == sf && c.model == model && c.size == size) {
-                *cache = Some(WheelImages { sf, size, model, ring: ring_surface(geo, sf, model), hue_key: u64::MAX, inner: None });
+            if !matches!(&*cache, Some(c) if c.sf == sf && c.size == size) {
+                *cache = Some(WheelImages { sf, size, ring: ring_surface(geo, sf), hue_key: u64::MAX, inner: None });
             }
             if let Some(c) = cache.as_mut() {
                 if c.hue_key != key {
-                    c.inner = match model {
-                        Model::Hsv => triangle_surface(geo, sf, hue),
-                        Model::Oklch => square_surface(geo, sf, hue),
-                    };
+                    c.inner = square_surface(geo, sf, hue);
                     c.hue_key = key;
                 }
                 for surf in [&c.ring, &c.inner].into_iter().flatten() {
@@ -1303,17 +1241,9 @@ impl Picker {
                 }
             }
             let k = (geo.size / 248.0).clamp(1.0, 1.7); // markers grow with the wheel
-            marker(cr, geo.ring_point(hue), 7.5 * k, ring_colour(model, hue));
-            match model {
-                Model::Hsv => {
-                    let (s, v) = (me.s.get(), me.v.get());
-                    marker(cr, geo.point_of(hue, s, v), 7.0 * k, hsv_to_rgb(hue, s, v));
-                }
-                Model::Oklch => {
-                    let (l, c) = (me.ok_l.get(), me.eff_c());
-                    marker(cr, geo.lc_point(l, c, plane_range(hue)), 7.0 * k, oklch_to_rgb(l, c, hue));
-                }
-            }
+            marker(cr, geo.ring_point(hue), 7.5 * k, ring_colour(hue));
+            let (l, c) = (me.ok_l.get(), me.eff_c());
+            marker(cr, geo.lc_point(l, c, plane_range(hue)), 7.0 * k, oklch_to_rgb(l, c, hue));
         });
     }
 
@@ -1323,6 +1253,7 @@ impl Picker {
         let weak = Rc::downgrade(self);
         drag.connect_drag_begin(move |_, x, y| {
             if let Some(me) = weak.upgrade() {
+                me.held.set(true);
                 me.grab.set(if me.geo.get().on_ring((x, y)) { Grab::Ring } else { Grab::Inner });
                 me.drag_eff.set((x, y));
                 me.drag_last.set((x, y));
@@ -1343,6 +1274,13 @@ impl Picker {
                 me.drag_to(next);
             }
         });
+        let weak = Rc::downgrade(self);
+        drag.connect_drag_end(move |_, _, _| {
+            if let Some(me) = weak.upgrade() {
+                me.held.set(false);
+                me.end_change_later();
+            }
+        });
         self.area.add_controller(drag);
     }
 
@@ -1354,10 +1292,7 @@ impl Picker {
             if let Some(me) = weak.upgrade() {
                 let step = if sc.current_event_state().contains(gdk::ModifierType::SHIFT_MASK) { 0.2 } else { 1.0 };
                 let d = -dy * step / 360.0;
-                match me.model.get() {
-                    Model::Hsv => me.h.set((me.h.get() + d).rem_euclid(1.0)),
-                    Model::Oklch => me.ok_h.set((me.ok_h.get() + d).rem_euclid(1.0)),
-                }
+                me.ok_h.set((me.ok_h.get() + d).rem_euclid(1.0));
                 me.commit();
             }
             glib::Propagation::Stop
@@ -1368,18 +1303,12 @@ impl Picker {
     /// Follow the pointer to `p` (a point of the wheel).
     fn drag_to(self: &Rc<Self>, p: P) {
         let geo = self.geo.get();
-        match (self.model.get(), self.grab.get()) {
-            (Model::Hsv, Grab::Ring) => self.h.set(geo.hue_at(p)),
-            (Model::Hsv, Grab::Inner) => {
-                let (s, v) = geo.sv_at(self.h.get(), p);
-                self.s.set(s);
-                self.v.set(v);
-            }
+        match self.grab.get() {
             // The hue changes; the chroma asked for stays (what shows is as much of it as the
             // new hue's gamut has room for).
-            (Model::Oklch, Grab::Ring) => self.ok_h.set(geo.hue_at(p)),
+            Grab::Ring => self.ok_h.set(geo.hue_at(p)),
             // Out of the gamut the marker slides along its edge, the chroma asked for further out.
-            (Model::Oklch, Grab::Inner) => {
+            Grab::Inner => {
                 let (l, c) = geo.lc_at(p, plane_range(self.ok_h.get()));
                 self.ok_l.set(l);
                 self.ok_c.set(c);
@@ -1411,15 +1340,18 @@ impl Picker {
         });
     }
 
-    fn flush(&self) {
+    fn flush(self: &Rc<Self>) {
         self.pending.set(false);
         let previous = self.canvas.tool_panel().color;
         let next = self.current_rgb();
-        if next != previous { self.last_color.set(previous); }
+        if next != previous {
+            self.begin_change();
+        }
         self.committing.set(true);
         self.canvas.set_pen(Some(next), Some(self.alpha.get()));
         self.committing.set(false);
-        self.last_btn.set_sensitive(self.last_color.get() != next);
+        self.refresh_swatches();
+        self.end_change_later();
     }
 }
 
@@ -1530,15 +1462,6 @@ impl ColorPopover {
         }
         overlay.add_controller(legacy);
 
-        // "Pick from canvas" closes the panel, like the popover did.
-        {
-            let weak = Rc::downgrade(&me);
-            me.picker.connect_pick(move || {
-                if let Some(me) = weak.upgrade() {
-                    me.close();
-                }
-            });
-        }
         me
     }
 
@@ -1697,45 +1620,6 @@ mod tests {
     /// A wheel of the size the picker started with, and a big one.
     fn wheels() -> [Geo; 2] {
         [Geo::new(WHEEL_DEFAULT, WHEEL_DEFAULT * RING_FRAC), Geo::new(560.0, 560.0 * RING_FRAC)]
-    }
-
-    #[test]
-    fn hsv_rgb_roundtrip_and_known_colours() {
-        assert_eq!(hsv_to_rgb(0.0, 1.0, 1.0), (255, 0, 0));
-        assert_eq!(hsv_to_rgb(1.0 / 3.0, 1.0, 1.0), (0, 255, 0));
-        assert_eq!(hsv_to_rgb(2.0 / 3.0, 1.0, 1.0), (0, 0, 255));
-        assert_eq!(hsv_to_rgb(0.5, 0.0, 1.0), (255, 255, 255));
-        assert_eq!(hsv_to_rgb(0.9, 0.7, 0.0), (0, 0, 0));
-        assert_eq!(hsv_to_rgb(1.25, 1.0, 1.0), hsv_to_rgb(0.25, 1.0, 1.0)); // hue wraps
-        for r in (0..=255).step_by(15) {
-            for g in (0..=255).step_by(15) {
-                for b in (0..=255).step_by(15) {
-                    let (h, s, v) = rgb_to_hsv((r as u8, g as u8, b as u8));
-                    assert_eq!(hsv_to_rgb(h, s, v), (r as u8, g as u8, b as u8), "{r},{g},{b}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn triangle_maps_colours_to_points_and_back() {
-        for geo in wheels() {
-            for hue in [0.0, 0.1, 0.5, 0.83] {
-                // Corners: pure colour, white, black.
-                let near = |p: P, q: P| (p.0 - q.0).hypot(p.1 - q.1) < 1e-6;
-                let [pa, pb, pc] = geo.corners(hue);
-                assert!(near(geo.point_of(hue, 1.0, 1.0), pa));
-                assert!(near(geo.point_of(hue, 0.0, 1.0), pb));
-                assert!(near(geo.point_of(hue, 0.5, 0.0), pc)); // any saturation at v = 0 is black
-                for (s, v) in [(0.0, 1.0), (1.0, 1.0), (0.3, 0.8), (0.9, 0.2), (0.5, 0.5)] {
-                    let (s2, v2) = geo.sv_at(hue, geo.point_of(hue, s, v));
-                    assert!((s - s2).abs() < 1e-9 && (v - v2).abs() < 1e-9, "{hue} {s} {v}");
-                }
-                // Dragging far outside the triangle still gives a valid colour.
-                let (s, v) = geo.sv_at(hue, (-500.0, 900.0));
-                assert!((0.0..=1.0).contains(&s) && (0.0..=1.0).contains(&v));
-            }
-        }
     }
 
     #[test]

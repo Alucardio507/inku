@@ -253,6 +253,31 @@ pub fn set_last_save_folder(path: Option<&Path>) {
     );
 }
 
+/// The colour wheel's recent colours, newest first (at most `RECENT_COLOURS`).
+pub const RECENT_COLOURS: usize = 10;
+
+pub fn recent_colours() -> Vec<(u8, u8, u8)> {
+    with_store(|s| {
+        s.get("app.recent_colours")
+            .map(|v| v.split(',').filter_map(parse_hex_colour).take(RECENT_COLOURS).collect())
+            .unwrap_or_default()
+    })
+}
+
+pub fn set_recent_colours(colours: &[(u8, u8, u8)]) {
+    let text: Vec<String> = colours.iter().take(RECENT_COLOURS).map(|(r, g, b)| format!("{r:02x}{g:02x}{b:02x}")).collect();
+    set_value("app.recent_colours".into(), (!text.is_empty()).then(|| text.join(",")));
+}
+
+fn parse_hex_colour(text: &str) -> Option<(u8, u8, u8)> {
+    let t = text.trim();
+    if t.len() != 6 || !t.is_ascii() {
+        return None;
+    }
+    let byte = |i: usize| u8::from_str_radix(&t[i..i + 2], 16).ok();
+    Some((byte(0)?, byte(2)?, byte(4)?))
+}
+
 fn encode_path(path: &str) -> String {
     let chars: Vec<char> = path.chars().collect();
     let mut out = String::with_capacity(path.len());

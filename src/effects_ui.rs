@@ -432,6 +432,7 @@ fn build_field(def: &'static ParamDef, start: Value, min_side: f64) -> Field {
             let digits: u32 = if step >= 1.0 { 0 } else if step >= 0.1 { 1 } else { 2 };
             let spin = gtk::SpinButton::new(Some(&scale.adjustment()), step, digits);
             spin.set_width_chars(5);
+            gtk::prelude::EditableExt::set_alignment(&spin, 0.5); // the number centred in its box
             spin.set_valign(gtk::Align::Center);
             spin.connect_output(move |s| {
                 s.set_text(&format_number(s.value(), step, unit));
@@ -508,6 +509,7 @@ fn build_field(def: &'static ParamDef, start: Value, min_side: f64) -> Field {
             // The number shares the slider's adjustment: type a value, or drag.
             let spin = gtk::SpinButton::new(Some(&scale.adjustment()), 1.0, 0);
             spin.set_width_chars(5);
+            gtk::prelude::EditableExt::set_alignment(&spin, 0.5); // the number centred in its box
             spin.set_valign(gtk::Align::Center);
             spin.connect_output(|s| {
                 s.set_text(&format!("{}°", (s.value().round() as i32).rem_euclid(360)));

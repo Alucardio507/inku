@@ -50,9 +50,9 @@
 //! Tool dock ....... move the mouse or pen towards the right edge of the window: size, tool,
 //!                   colour, layers and opacity of the brush / eraser / blend tool. It peeks out as you approach and
 //!                   hides again by itself.
-//! Colour .......... right click = colour wheel at the cursor (or the round button on the dock);
-//!                   its HSV / OKLCH button switches the wheel's colour model, and the field under
-//!                   it takes a pasted hex (#RRGGBB) or OKLCH (oklch(0.7 0.15 150)) colour
+//! Colour .......... right click = colour wheel at the cursor (or the round button on the dock):
+//!                   an OKLCH wheel; the field under it takes a pasted hex (#RRGGBB) or OKLCH
+//!                   (oklch(0.7 0.15 150)) colour, and Enter shows a hex as OKLCH
 //!                   Hold right-click for 0.3s, then release over a canvas pixel to sample;
 //!                   a short right-click opens the wheel. Moving off the canvas cancels the hold.
 
@@ -338,6 +338,39 @@ fn install_file_status_style() {
         hud.load_from_string(perf_hud::CSS);
         gtk::style_context_add_provider_for_display(&display, &hud, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 2);
     }
+}
+
+/// Some GTK themes (KDE's Breeze: `window.csd { border-radius: 5px 5px 0 0 }`) round only the
+/// top corners, because they expect a title bar on top and a square status area below. inku is
+/// canvas edge to edge, so on those themes the bottom corners get the same radius as the top.
+/// Themes that already round every corner (GTK's own, Adwaita) are left alone.
+fn round_bottom_corners(window: &gtk::ApplicationWindow) {
+    const CSS: &str = "
+window.csd.ink-round-bottom:not(.maximized):not(.fullscreen):not(.tiled):not(.tiled-top):not(.tiled-bottom):not(.tiled-left):not(.tiled-right) {
+    border-bottom-left-radius: 5px;
+    border-bottom-right-radius: 5px;
+}
+";
+    if let Some(display) = gdk::Display::default() {
+        let provider = gtk::CssProvider::new();
+        provider.load_from_string(CSS);
+        gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+    }
+    let Some(settings) = gtk::Settings::default() else { return };
+    let apply = {
+        let window = window.downgrade();
+        move |settings: &gtk::Settings| {
+            let Some(window) = window.upgrade() else { return };
+            let theme = settings.gtk_theme_name().map(|t| t.to_lowercase()).unwrap_or_default();
+            if theme.starts_with("breeze") {
+                window.add_css_class("ink-round-bottom");
+            } else {
+                window.remove_css_class("ink-round-bottom");
+            }
+        }
+    };
+    apply(&settings);
+    settings.connect_gtk_theme_name_notify(apply);
 }
 
 struct App {
@@ -912,6 +945,7 @@ fn build_ui(gtk_app: &gtk::Application) {
         .build();
     window.set_titlebar(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0)));
     window.set_overflow(gtk::Overflow::Hidden); // the content follows the window's rounded corners
+    round_bottom_corners(&window);
     // Fullscreen is all canvas.
     {
         let handle = handle.clone();

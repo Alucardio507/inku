@@ -14,39 +14,6 @@ fn to8(x: f64) -> u8 {
     (x.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
-/// Hue 0..1 (wraps), saturation 0..1, value 0..1.
-pub fn hsv_to_rgb(h: f64, s: f64, v: f64) -> Rgb {
-    let h = h.rem_euclid(1.0) * 6.0;
-    let i = h.floor();
-    let f = h - i;
-    let (p, q, t) = (v * (1.0 - s), v * (1.0 - s * f), v * (1.0 - s * (1.0 - f)));
-    let (r, g, b) = match i as i32 % 6 {
-        0 => (v, t, p),
-        1 => (q, v, p),
-        2 => (p, v, t),
-        3 => (p, q, v),
-        4 => (t, p, v),
-        _ => (v, p, q),
-    };
-    (to8(r), to8(g), to8(b))
-}
-
-pub fn rgb_to_hsv((r, g, b): Rgb) -> (f64, f64, f64) {
-    let (r, g, b) = (r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0);
-    let max = r.max(g).max(b);
-    let d = max - r.min(g).min(b);
-    let sixths = if d == 0.0 {
-        0.0
-    } else if max == r {
-        ((g - b) / d).rem_euclid(6.0)
-    } else if max == g {
-        (b - r) / d + 2.0
-    } else {
-        (r - g) / d + 4.0
-    };
-    (sixths / 6.0, if max == 0.0 { 0.0 } else { d / max }, max)
-}
-
 fn srgb_to_linear(u: f64) -> f64 {
     if u <= 0.04045 { u / 12.92 } else { ((u + 0.055) / 1.055).powf(2.4) }
 }
@@ -125,7 +92,5 @@ mod tests {
             let (l, c, h) = rgb_to_oklch(rgb);
             assert_eq!(oklch_to_rgb(l, c, h), rgb);
         }
-        assert_eq!(hsv_to_rgb(0.0, 1.0, 1.0), (255, 0, 0));
-        assert_eq!(rgb_to_hsv((255, 0, 0)).0, 0.0);
     }
 }
