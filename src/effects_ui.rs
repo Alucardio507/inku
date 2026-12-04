@@ -912,6 +912,9 @@ impl Session {
         if let Some(token) = self.cancel_token.borrow_mut().take() {
             token.cancel();
         }
+        // (The GPU effects keep their transfer buffers between previews; not past the session.)
+        crate::gpu_fx::release_staging();
+        crate::effects::clear_pool();
         self.canvas.connect_effect_centre(None);
         self.canvas.set_effect_centre(None);
         // The bar slides away (and is taken out once it has), while everything else wakes at once.
@@ -977,7 +980,7 @@ fn run_preview(s: &Rc<Session>) {
     glib::spawn_future_local(async move {
         let worker_token = token.clone();
         let result = gio::spawn_blocking(move || {
-            kind.run_cancellable(&params, w, h, (*source).clone(), &worker_token).map(|out| prepare(base, out))
+            kind.run_cancellable(&params, w, h, crate::effects::pooled_copy(&source), &worker_token).map(|out| prepare(base, out))
         }).await;
         s.running.set(false);
         s.cancel_token.borrow_mut().take();
@@ -1028,6 +1031,8 @@ fn show(s: &Rc<Session>, out: Shown) {
         Some(prep) => s.canvas.effect_show_prepared(s.layer_id, prep, &out.pixels),
         None => s.canvas.effect_show(s.layer_id, &out.pixels),
     }
+    // (Not dropped here: unmapping 64 MB would cost the UI thread. The next preview reuses it.)
+    crate::effects::recycle(out.pixels);
 }
 
 /// The tick (`keep`) or the cross.
@@ -1071,7 +1076,7 @@ fn end(s: &Rc<Session>, keep: bool) {
     glib::spawn_future_local(async move {
         let worker_token = token.clone();
         let result = gio::spawn_blocking(move || {
-            kind.run_cancellable(&params, w, h, (*source).clone(), &worker_token).map(|out| prepare(base, out))
+            kind.run_cancellable(&params, w, h, crate::effects::pooled_copy(&source), &worker_token).map(|out| prepare(base, out))
         }).await;
         s.cancel_token.borrow_mut().take();
         let keep = match result {

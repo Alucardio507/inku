@@ -364,7 +364,7 @@ fn start_effect(
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let started = std::time::Instant::now();
-        let out = kind.run(&p, w, h, (*px).clone());
+        let out = kind.run(&p, w, h, crate::effects::pooled_copy(&px));
         let effect_ms = started.elapsed().as_secs_f32() * 1000.0;
         let prepared = base.and_then(|b| b.prepare(&out));
         let _ = tx.send((out, prepared, effect_ms));
@@ -855,6 +855,7 @@ impl Run {
             Some(prep) => canvas.effect_show_prepared(*id, prep, &out),
             None => canvas.effect_show(*id, &out),
         }
+        crate::effects::recycle(out);
         self.pending_input_ms = Some(started.elapsed().as_secs_f32() * 1000.0);
     }
 
@@ -873,6 +874,9 @@ impl Run {
         if let Some((id, _)) = self.effect.take() {
             canvas.effect_finish(id, false);
         }
+        // (As the effect bar's teardown does.)
+        crate::gpu_fx::release_staging();
+        crate::effects::clear_pool();
         // Presentation feedback: intervals between consecutive presented frames.
         let mut last_presented: Option<i64> = None;
         for &counter in &self.samples.counters {

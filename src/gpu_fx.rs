@@ -24,7 +24,7 @@
 //! then simply runs the CPU kernel. Nothing here ever panics on a device error: every submission
 //! sits inside error scopes.
 
-use std::sync::{OnceLock, mpsc};
+use std::sync::{Mutex, OnceLock, mpsc};
 
 use bytemuck::{Pod, Zeroable};
 
@@ -668,7 +668,77 @@ enum Plan {
 }
 
 /// Run `kind` on the GPU if it is supported and worthwhile; `None` means "use the CPU kernel".
-pub(crate) fn try_run(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> Option<Vec<u32>> {
+///
+/// The result is written over `px` itself (its pages are already in memory: a fresh 64 MB
+/// vector cost more page faults than the whole GPU run). `Err` hands `px` back unchanged.
+pub(crate) fn try_run(kind: EffectKind, p: &Params, w: usize, h: usize, mut px: Vec<u32>) -> Result<Vec<u32>, Vec<u32>> {
+    let Some((staging, readback)) = run_mapped(kind, p, w, h, &px) else { return Err(px) };
+    let copied = match readback.slice(..staging.bytes).get_mapped_range() {
+        Ok(view) => {
+            px.copy_from_slice(bytemuck::cast_slice(&view));
+            true
+        }
+        Err(_) => false,
+    };
+    readback.unmap();
+    if copied {
+        keep_staging(staging);
+        Ok(px)
+    } else {
+        Err(px)
+    }
+}
+
+/// The host-visible buffers a run moves the pixels through, kept for the next run of the same
+/// size (a slider being dragged): new ones cost page faults on every run, a few ms per 64 MB.
+struct Staging {
+    upload: wgpu::Buffer,
+    readback: wgpu::Buffer,
+    bytes: u64,
+}
+
+static STAGING: Mutex<Option<Staging>> = Mutex::new(None);
+
+fn staging(device: &wgpu::Device, bytes: u64) -> Staging {
+    let kept = STAGING.lock().unwrap_or_else(|e| e.into_inner()).take();
+    match kept {
+        Some(s) if s.bytes == bytes => s,
+        _ => Staging {
+            upload: buffer(device, "inku fx upload", bytes, wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC),
+            readback: buffer(device, "inku fx readback", bytes, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),
+            bytes,
+        },
+    }
+}
+
+fn keep_staging(s: Staging) {
+    *STAGING.lock().unwrap_or_else(|e| e.into_inner()) = Some(s);
+}
+
+/// Let go of the kept transfer buffers (the effect bar closed).
+pub(crate) fn release_staging() {
+    STAGING.lock().unwrap_or_else(|e| e.into_inner()).take();
+}
+
+/// Copy `px` into the staging upload buffer (mapping it waits for nothing: the run that used it
+/// last has finished) and encode its copy into `target`.
+fn upload(context: &GpuContext, st: &Staging, px: &[u32], encoder: &mut wgpu::CommandEncoder, target: &wgpu::Buffer) -> Option<()> {
+    let slice = st.upload.slice(..st.bytes);
+    let (tx, rx) = mpsc::sync_channel(1);
+    slice.map_async(wgpu::MapMode::Write, move |result| {
+        let _ = tx.send(result);
+    });
+    context.instance.poll_all(true);
+    rx.recv().ok()?.ok()?;
+    slice.get_mapped_range_mut().ok()?.copy_from_slice(bytemuck::cast_slice(px));
+    st.upload.unmap();
+    encoder.copy_buffer_to_buffer(&st.upload, 0, target, 0, st.bytes);
+    Some(())
+}
+
+/// Run the GPU path up to a mapped readback buffer holding the result (checked for device
+/// errors before anything is copied out of it); `None`: use the CPU kernel.
+fn run_mapped(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> Option<(Staging, wgpu::Buffer)> {
     let count = w.checked_mul(h)?;
     if count < MIN_PIXELS || px.len() != count || u32::try_from(w).is_err() || u32::try_from(h).is_err() {
         return None;
@@ -688,14 +758,22 @@ pub(crate) fn try_run(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u3
             if float_bytes > binding_limit || total > MAX_TOTAL_BYTES {
                 return None;
             }
-            guarded(&context.device, || run_blur(&context, pl, w, h, px, &radii, rows, columns))
+            {
+                let st = staging(&context.device, (count * 4) as u64);
+                let readback = guarded(&context.device, || run_blur(&context, pl, w, h, px, &st, &radii, rows, columns))?;
+                Some((st, readback))
+            }
         }
         Plan::Point { fx, lut } => {
             let bytes = (count as u64).checked_mul(4)?;
             if bytes > binding_limit || bytes.checked_mul(2)? > MAX_TOTAL_BYTES {
                 return None;
             }
-            guarded(&context.device, || run_point(&context, pl, w, h, px, fx, lut.as_deref()))
+            {
+                let st = staging(&context.device, (count * 4) as u64);
+                let readback = guarded(&context.device, || run_point(&context, pl, w, h, px, &st, fx, lut.as_deref()))?;
+                Some((st, readback))
+            }
         }
         Plan::Neigh { pre, pre_f, radii, post } => {
             let float_bytes = (count as u64).checked_mul(16)?;
@@ -703,7 +781,11 @@ pub(crate) fn try_run(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u3
             if float_bytes > binding_limit || total > MAX_TOTAL_BYTES {
                 return None;
             }
-            guarded(&context.device, || run_neigh(&context, pl, w, h, px, pre, pre_f, radii.as_deref(), post))
+            {
+                let st = staging(&context.device, (count * 4) as u64);
+                let readback = guarded(&context.device, || run_neigh(&context, pl, w, h, px, &st, pre, pre_f, radii.as_deref(), post))?;
+                Some((st, readback))
+            }
         }
     }
 }
@@ -955,9 +1037,9 @@ fn dispatch(encoder: &mut wgpu::CommandEncoder, label: &str, pipeline: &wgpu::Co
     pass.dispatch_workgroups(groups.0, groups.1, 1);
 }
 
-/// Copy `source` into a mappable buffer, wait for the GPU and return its words.
-fn read_back(context: &GpuContext, mut encoder: wgpu::CommandEncoder, source: &wgpu::Buffer, bytes: u64, readback: &wgpu::Buffer) -> Option<Vec<u32>> {
-    encoder.copy_buffer_to_buffer(source, 0, readback, 0, bytes);
+/// Copy `source` into the mappable `readback`, wait for the GPU, and return `readback` mapped.
+fn read_back(context: &GpuContext, mut encoder: wgpu::CommandEncoder, source: &wgpu::Buffer, bytes: u64, readback: wgpu::Buffer) -> Option<wgpu::Buffer> {
+    encoder.copy_buffer_to_buffer(source, 0, &readback, 0, bytes);
     context.queue.submit([encoder.finish()]);
     let slice = readback.slice(..bytes);
     let (tx, rx) = mpsc::sync_channel(1);
@@ -966,12 +1048,7 @@ fn read_back(context: &GpuContext, mut encoder: wgpu::CommandEncoder, source: &w
     });
     context.instance.poll_all(true);
     rx.recv().ok()?.ok()?;
-    let view = slice.get_mapped_range().ok()?;
-    let words: &[u32] = bytemuck::cast_slice(&view);
-    let out = words.to_vec();
-    drop(view);
-    readback.unmap();
-    Some(out)
+    Some(readback)
 }
 
 // ---- kernels -----------------------------------------------------------------------------------
@@ -1049,10 +1126,11 @@ fn run_blur(
     w: usize,
     h: usize,
     px: &[u32],
+    st: &Staging,
     radii: &[u32],
     rows: bool,
     columns: bool,
-) -> Option<Vec<u32>> {
+) -> Option<wgpu::Buffer> {
     let pixel_bytes = (w * h) as u64 * 4;
     // (Dispatch limits: column workgroups across, one row per workgroup down.)
     if w.div_ceil(64) > 65_535 || h > 65_535 {
@@ -1065,9 +1143,8 @@ fn run_blur(
         pixel_bytes,
         wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
     );
-    let readback = buffer(device, "inku fx readback", pixel_bytes, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
-    context.queue.write_buffer(&pixels, 0, bytemuck::cast_slice(px));
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku fx blur encoder") });
+    upload(context, st, px, &mut encoder, &pixels)?;
     let mut chain = BlurChain::new(context, pl, w, h);
     if rows {
         chain.axis(&mut encoder, &pixels, &pixels, radii, false);
@@ -1075,7 +1152,7 @@ fn run_blur(
     if columns {
         chain.axis(&mut encoder, &pixels, &pixels, radii, true);
     }
-    read_back(context, encoder, &pixels, pixel_bytes, &readback)
+    read_back(context, encoder, &pixels, pixel_bytes, st.readback.clone())
 }
 
 fn run_point(
@@ -1084,9 +1161,10 @@ fn run_point(
     w: usize,
     h: usize,
     px: &[u32],
+    st: &Staging,
     mut fx: PointParams,
     lut: Option<&[f32]>,
-) -> Option<Vec<u32>> {
+) -> Option<wgpu::Buffer> {
     let count = w * h;
     let pixel_bytes = count as u64 * 4;
     fx.head[1] = w as u32;
@@ -1104,10 +1182,8 @@ fn run_point(
         pixel_bytes,
         wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
     );
-    let readback = buffer(device, "inku fx readback", pixel_bytes, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
     let table_len = lut.map_or(1, <[f32]>::len).max(1);
     let table = buffer(device, "inku fx lookup table", table_len as u64 * 4, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
-    context.queue.write_buffer(&pixels, 0, bytemuck::cast_slice(px));
     if let Some(lut) = lut {
         context.queue.write_buffer(&table, 0, bytemuck::cast_slice(lut));
     }
@@ -1115,8 +1191,9 @@ fn run_point(
     let group = bind(context, &pl.point, &[&pixels, &params, &table]);
 
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku fx point encoder") });
+    upload(context, st, px, &mut encoder, &pixels)?;
     dispatch(&mut encoder, "inku fx pointwise", &pl.point, &group, grid(count, 256));
-    read_back(context, encoder, &pixels, pixel_bytes, &readback)
+    read_back(context, encoder, &pixels, pixel_bytes, st.readback.clone())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1126,11 +1203,12 @@ fn run_neigh(
     w: usize,
     h: usize,
     px: &[u32],
+    st: &Staging,
     pre: Option<u32>,
     pre_f: [f32; 4],
     radii: Option<&[u32]>,
     mut post: NeighParams,
-) -> Option<Vec<u32>> {
+) -> Option<wgpu::Buffer> {
     let count = w * h;
     let pixel_bytes = count as u64 * 4;
     if w.div_ceil(64) > 65_535 || h > 65_535 {
@@ -1145,10 +1223,8 @@ fn run_neigh(
     // The result (and, before that, the picture being blurred between steps).
     let work = buffer(device, "inku fx work", pixel_bytes, storage | wgpu::BufferUsages::COPY_SRC);
     let soft = buffer(device, "inku fx blurred", if radii.is_some() { pixel_bytes } else { 4 }, storage);
-    let readback = buffer(device, "inku fx readback", pixel_bytes, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
-    context.queue.write_buffer(&original, 0, bytemuck::cast_slice(px));
-
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku fx neighbourhood encoder") });
+    upload(context, st, px, &mut encoder, &original)?;
     let mut keep: Vec<(wgpu::Buffer, wgpu::BindGroup)> = Vec::new();
     let groups = grid(count, 256);
 
@@ -1172,7 +1248,7 @@ fn run_neigh(
     let params = uniform(context, "inku fx neighbourhood params", bytemuck::bytes_of(&post));
     let group = bind(context, &pl.neigh, &[&original, &soft, &work, &params]);
     dispatch(&mut encoder, "inku fx neighbourhood", &pl.neigh, &group, groups);
-    read_back(context, encoder, &work, pixel_bytes, &readback)
+    read_back(context, encoder, &work, pixel_bytes, st.readback.clone())
 }
 
 #[cfg(test)]
@@ -1220,7 +1296,7 @@ mod tests {
     fn agree(kind: EffectKind, p: &Params, step: u8, share: f64) {
         let (w, h) = (701, 503); // (odd sizes: rows that do not fill a workgroup)
         let px = picture(w, h);
-        let Some(gpu) = try_run(kind, p, w, h, &px) else { panic!("{kind:?}: the GPU path declined") };
+        let Ok(gpu) = try_run(kind, p, w, h, px.clone()) else { panic!("{kind:?}: the GPU path declined") };
         let cpu = kind.run_cpu(p, w, h, px);
         let mut differing = 0usize;
         let mut worst = 0u8;
@@ -1340,10 +1416,12 @@ mod tests {
             t.sort_by(f64::total_cmp);
             t[2]
         };
-        for kind in [EffectKind::Blur, EffectKind::Sharpen, EffectKind::Glow, EffectKind::Emboss] {
+        for kind in [EffectKind::Invert, EffectKind::Blur, EffectKind::Sharpen, EffectKind::Glow, EffectKind::Emboss] {
             let p = Params::defaults(kind.params());
-            let gpu = median(&mut || assert!(try_run(kind, &p, w, h, &px).is_some()));
-            let cpu = median(&mut || drop(kind.run_cpu(&p, w, h, px.clone())));
+            // (Both get a copy of the input from the pool and hand the output back, as the effect
+            // bar does.)
+            let gpu = median(&mut || crate::effects::recycle(try_run(kind, &p, w, h, crate::effects::pooled_copy(&px)).expect("GPU path")));
+            let cpu = median(&mut || crate::effects::recycle(kind.run_cpu(&p, w, h, crate::effects::pooled_copy(&px))));
             eprintln!("{kind:?}: GPU {gpu:6.1} ms  CPU {cpu:6.1} ms  ({:.1}x)", cpu / gpu);
         }
     }

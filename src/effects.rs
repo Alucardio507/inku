@@ -341,11 +341,11 @@ impl EffectKind {
         if w == 0 || h == 0 || px.len() != w * h {
             return px;
         }
-        // Optional GPU fast path (blur and the pointwise colour effects); `None` = run the CPU kernel.
-        if let Some(out) = crate::gpu_fx::try_run(self, p, w, h, &px) {
-            return out;
+        // Optional GPU fast path (`gpu_fx`); `Err` hands the pixels back for the CPU kernel.
+        match crate::gpu_fx::try_run(self, p, w, h, px) {
+            Ok(out) => out,
+            Err(px) => self.run_cpu(p, w, h, px),
         }
-        self.run_cpu(p, w, h, px)
     }
 
     /// The reference implementation on the CPU (`run` without the GPU fast path).
@@ -828,6 +828,54 @@ fn lerp_pixel(a: u32, b: u32, t: f32) -> u32 {
     // (A mix of two valid premultiplied pixels is one; this only guards the rounding.)
     let a = o[3];
     u32::from_ne_bytes([o[0].min(a), o[1].min(a), o[2].min(a), a])
+}
+
+// ---- pixel buffer pool ---------------------------------------------------------------------------
+
+/// Whole-layer pixel buffers handed back after a preview was shown, for the next preview's copy
+/// of the layer. A fresh 64 MB vector (4096 x 4096) costs about 20 ms of page faults and kernel
+/// zeroing, and dropping one unmaps it on whichever thread drops it (the UI thread, for a
+/// shown preview); a reused one is a plain 4 ms copy.
+static POOL: std::sync::Mutex<Vec<Vec<u32>>> = std::sync::Mutex::new(Vec::new());
+/// Buffers smaller than this are not worth keeping (the allocator recycles those itself).
+const POOL_MIN: usize = 1 << 20;
+const POOL_KEEP: usize = 2;
+
+/// A copy of `source`, in a pooled buffer of the same length when there is one.
+pub(crate) fn pooled_copy(source: &[u32]) -> Vec<u32> {
+    let reused = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        pool.iter().position(|v| v.len() == source.len()).map(|i| pool.swap_remove(i))
+    };
+    match reused {
+        Some(mut v) => {
+            v.copy_from_slice(source);
+            v
+        }
+        None => source.to_vec(),
+    }
+}
+
+/// Hands a buffer back for `pooled_copy` (a few are kept; the oldest goes).
+pub(crate) fn recycle(v: Vec<u32>) {
+    if v.len() < POOL_MIN {
+        return;
+    }
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    pool.push(v);
+    if pool.len() > POOL_KEEP {
+        let oldest = pool.remove(0);
+        drop(pool);
+        drop(oldest);
+    }
+}
+
+/// Empties the pool (an effect session ended). The buffers are freed on a worker thread.
+pub(crate) fn clear_pool() {
+    let kept = std::mem::take(&mut *POOL.lock().unwrap_or_else(|e| e.into_inner()));
+    if !kept.is_empty() {
+        std::thread::spawn(move || drop(kept));
+    }
 }
 
 // ---- blur ----------------------------------------------------------------------------------------
