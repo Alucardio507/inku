@@ -5841,6 +5841,26 @@ impl InkCanvas {
         self.imp().scripted.set(true);
     }
 
+    /// Uncapped benchmark: one frame of the canvas's own work, as fast as the app can go. The
+    /// per-frame update its tick callback does (GPU stroke results, the view's glide, stepped by
+    /// real elapsed time) and a full render of the canvas, GPU composite finished, into a
+    /// snapshot that is thrown away: nothing is presented, so no display refresh limits it.
+    pub fn bench_frame_offscreen(&self) {
+        {
+            let mut st = self.imp().state.borrow_mut();
+            st.pump_stroke();
+            st.pump_resize();
+            let reach = (self.width() as f64).hypot(self.height() as f64);
+            st.view.step(glib::monotonic_time(), reach);
+        }
+        self.imp().state.borrow_mut().apply_gpu_stroke();
+        crate::gpu_canvas::OFFSCREEN_FRAMES.store(true, std::sync::atomic::Ordering::Relaxed);
+        let snapshot = gtk::Snapshot::new();
+        self.imp().snapshot(&snapshot);
+        drop(snapshot.to_node());
+        crate::gpu_canvas::OFFSCREEN_FRAMES.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Zoom (relative to "fit") centred on canvas point (fx, fy), given as fractions of the canvas.
     pub fn bench_view(&self, zoom_rel: f64, fx: f64, fy: f64) {
         {

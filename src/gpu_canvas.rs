@@ -102,6 +102,10 @@ const MAX_TARGETS: usize = 12;
 /// An image GTK released is not drawn into again for this long (µs): GTK's own GPU work with
 /// it may still be in flight (GSK keeps a few frames queued).
 const REUSE_AFTER_US: i64 = 40_000;
+/// Set while the uncapped benchmark renders frames that are never shown (`InkCanvas::
+/// bench_frame_offscreen`): images handed out meanwhile skip `REUSE_AFTER_US`, which only
+/// protects GTK's reads, so a burst of thousands of frames does not pile up images.
+pub(crate) static OFFSCREEN_FRAMES: AtomicBool = AtomicBool::new(false);
 /// How long a frame may wait for its own composite before giving up on the GPU path.
 const WAIT_LIMIT: std::time::Duration = std::time::Duration::from_millis(250);
 
@@ -524,6 +528,8 @@ pub(crate) struct Target {
     busy: Arc<AtomicBool>,
     /// When GTK released it (monotonic µs; 0 = never handed out).
     released: Arc<AtomicU64>,
+    /// Handed out during `OFFSCREEN_FRAMES` and never put on screen since: GTK never read it.
+    unshown: Arc<AtomicBool>,
     /// Frames since it was last used (the oldest is recycled first).
     age: u64,
 }
@@ -532,6 +538,7 @@ impl Target {
     /// Wrap the (finished) image as a GDK texture, marked busy until GTK lets go of it.
     pub(crate) fn hand_to_gtk(&mut self, display: &gdk::Display, age: u64) -> Result<gdk::Texture, glib::Error> {
         self.busy.store(true, Ordering::Release);
+        self.unshown.store(OFFSCREEN_FRAMES.load(Ordering::Relaxed), Ordering::Release);
         self.age = age;
         let busy = self.busy.clone();
         let released = self.released.clone();
@@ -565,7 +572,7 @@ impl Target {
             return false;
         }
         let released = self.released.load(Ordering::Acquire) as i64;
-        released == 0 || now - released >= REUSE_AFTER_US
+        released == 0 || self.unshown.load(Ordering::Acquire) || now - released >= REUSE_AFTER_US
     }
 }
 
@@ -742,7 +749,7 @@ pub(crate) fn create_target(device: &wgpu::Device, width: u32, height: u32, form
             wgpu::TextureUses::UNINITIALIZED,
         );
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        Ok(Target { texture, view, format, fd, stride, offset, width, height, busy: Arc::new(AtomicBool::new(false)), released: Arc::new(AtomicU64::new(0)), age: 0 })
+        Ok(Target { texture, view, format, fd, stride, offset, width, height, busy: Arc::new(AtomicBool::new(false)), released: Arc::new(AtomicU64::new(0)), unshown: Arc::new(AtomicBool::new(false)), age: 0 })
     }
 }
 
@@ -916,6 +923,8 @@ struct LastFrame {
     /// The finish it got (None: the layers went straight into the shared image).
     finish: Option<FinishUniform>,
     texture: gdk::Texture,
+    /// The image's `Target::unshown` (cleared when a shown frame hands this texture out again).
+    unshown: Arc<AtomicBool>,
 }
 
 /// The view parameters a frame is drawn with (all tiles share them).
@@ -1768,6 +1777,9 @@ impl GpuCanvas {
             last.view == view && last.xf == xf && last.generation == generation && last.insts == insts && last.draws == draws
         });
         if same_layers && let Some(last) = &self.last && last.finish == finish {
+            if !OFFSCREEN_FRAMES.load(Ordering::Relaxed) {
+                last.unshown.store(false, Ordering::Release); // on screen now: it rests again
+            }
             return Some(last.texture.clone());
         }
         // Finished, the layers are composited into a private image that is kept: when only the
@@ -1907,7 +1919,8 @@ impl GpuCanvas {
         let target = &mut self.targets[target_index];
         match target.hand_to_gtk(&self.display, self.tick) {
             Ok(texture) => {
-                self.last = Some(LastFrame { view, xf, insts, draws, generation, finish, texture: texture.clone() });
+                let unshown = target.unshown.clone();
+                self.last = Some(LastFrame { view, xf, insts, draws, generation, finish, texture: texture.clone(), unshown });
                 Some(texture)
             }
             Err(error) => {

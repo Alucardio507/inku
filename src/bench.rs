@@ -12,6 +12,19 @@
 //! surface/compositing bugs a widget snapshot cannot see show up; the report lists the files).
 //!
 //! The report goes to stdout and to `INKU_BENCH_OUT` (default `~/.cache/inku/bench-<time>.txt`).
+//!
+//! `INKU_BENCH_UNCAPPED=1`: no display refresh limit. Each frame is the scripted step plus a
+//! full render of the canvas (GPU composite included and finished), done back to back and never
+//! presented, so the numbers are the app's own cost per frame and the fps is what it could
+//! reach. The script runs on a virtual 240 Hz clock (one step per frame, whatever monitor the
+//! window is on); view animation still steps by real elapsed time. GTK's compositing
+//! and presentation are not in it (the normal run measures those). Shots, UI probes and file
+//! I/O always run normally.
+//!
+//! Isolation: the run uses the default settings (tools, brushes, preferences) in memory and
+//! never writes them, so your own settings neither bias the numbers nor get changed; set
+//! `INKU_BENCH_SETTINGS=user` to measure with yours. Pointer, keyboard and scroll input to the
+//! window are ignored while it runs (closing the window still quits).
 //! The app quits when the run is over; nothing is saved and no setting is changed.
 //!
 //! What is measured, per scenario, every frame:
@@ -40,6 +53,60 @@ use std::rc::Rc;
 const SAMPLES_PER_EVENT: usize = 4;
 /// Seconds at the start of a scenario that are reported separately (caches warm up there).
 const WARMUP_S: f64 = 0.5;
+/// Uncapped runs: how long one burst of frames may hold the main loop before GTK gets a turn
+/// (to paint a progress frame and handle the window).
+const BURST: std::time::Duration = std::time::Duration::from_millis(150);
+/// Uncapped runs step the script at this many frames per (virtual) second, whatever display the
+/// window is on, so their numbers compare across machines and monitors.
+const UNCAPPED_HZ: f64 = 240.0;
+
+/// `INKU_BENCH_UNCAPPED=1`: frames are rendered back to back, never presented (see the header).
+fn uncapped() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("INKU_BENCH_UNCAPPED").is_ok_and(|v| !v.trim().is_empty() && v.trim() != "0"))
+}
+
+/// While a benchmark runs, the window ignores the person at the computer: pointer, pen, touch,
+/// scroll and keyboard input never reach a widget (the scripted run drives the canvas and the
+/// panels directly, not through events). Closing the window (the compositor's close) still quits.
+///
+/// A capture-phase controller on the window sees every event before any widget inside it. Other
+/// controllers on the window itself may run before or after it, so this is installed both
+/// before the window gets any (right after it is made) and after it has all of them.
+pub fn lock_input(window: &impl IsA<gtk::Widget>) {
+    use gdk::EventType as E;
+    let block = gtk::EventControllerLegacy::new();
+    block.set_propagation_phase(gtk::PropagationPhase::Capture);
+    block.connect_event(|_, ev| match ev.event_type() {
+        E::ButtonPress
+        | E::ButtonRelease
+        | E::MotionNotify
+        | E::Scroll
+        | E::KeyPress
+        | E::KeyRelease
+        | E::TouchBegin
+        | E::TouchUpdate
+        | E::TouchEnd
+        | E::TouchCancel
+        | E::TouchpadSwipe
+        | E::TouchpadPinch
+        | E::TouchpadHold
+        | E::PadButtonPress
+        | E::PadButtonRelease
+        | E::PadRing
+        | E::PadStrip
+        | E::PadGroupMode
+        | E::ProximityIn
+        | E::ProximityOut => glib::Propagation::Stop,
+        _ => glib::Propagation::Proceed,
+    });
+    window.add_controller(block);
+}
+
+/// Whether the run keeps the user's settings (`INKU_BENCH_SETTINGS=user`); otherwise defaults.
+pub fn user_settings() -> bool {
+    std::env::var("INKU_BENCH_SETTINGS").is_ok_and(|v| v.trim() == "user")
+}
 
 #[derive(Clone, Copy)]
 enum Action {
@@ -145,6 +212,10 @@ impl Scenario {
     fn is_ui(&self) -> bool {
         matches!(self.action, Action::LayerMenu)
     }
+    /// Can run uncapped: not a screenshot, UI probe or file test (those need real frames).
+    fn can_burst(&self) -> bool {
+        !self.is_shot() && !self.is_ui() && !matches!(self.action, Action::FileIo)
+    }
 }
 
 /// What the UI probes can do to the app's widgets outside the canvas (given by main.rs).
@@ -244,6 +315,11 @@ struct Run {
     /// The preview being worked out on a worker thread, as the effect bar does it: the UI thread
     /// only pays for showing the result (timed as the scenario's input event).
     effect_job: Option<std::sync::mpsc::Receiver<EffectOut>>,
+    /// This scenario runs uncapped (`INKU_BENCH_UNCAPPED`), and the frames it has stepped.
+    burst: bool,
+    vframe: u64,
+    /// Uncapped: an effect result already waited for (outside the timed frames), to be shown.
+    effect_ready: Option<EffectOut>,
     ui: Rc<Ui>,
     /// UI probe: the script step reached (each step runs once).
     ui_step: usize,
@@ -334,7 +410,10 @@ impl Run {
             let _ = writeln!(self.report, "\n[{}] {}x{} px, {} layers, save + open\n{text}", sc.name, sc.canvas, sc.canvas, sc.layers);
             self.seeded = None; // (the canvas holds the synthetic drawing now)
         }
-        let need_new = self.seeded != Some((sc.canvas, sc.layers));
+        // (The effect scenarios need a layer with both paint and empty pixels: an earlier
+        // scenario may have kept an effect that left none, so they always start from fresh content.)
+        let fresh = matches!(sc.action, Action::EffectZoom | Action::EffectLevels);
+        let need_new = fresh || self.seeded != Some((sc.canvas, sc.layers));
         if need_new {
             self.seeded = Some((sc.canvas, sc.layers));
             canvas.new_blank(sc.canvas, sc.canvas);
@@ -373,6 +452,8 @@ impl Run {
             canvas.begin_transform();
         }
         self.samples = Samples::default();
+        self.burst = uncapped() && sc.can_burst();
+        self.vframe = 0;
         self.pen_down = false;
         self.stroke_t = 0.0;
         self.pending_input_ms = None;
@@ -699,7 +780,8 @@ impl Run {
     /// Shows a preview the worker has finished; the UI thread's cost of that is the scenario's
     /// "input event" time.
     fn show_finished_effect(&mut self, canvas: &InkCanvas) {
-        let Some((out, prepared)) = self.effect_job.as_ref().and_then(|rx| rx.try_recv().ok()) else { return };
+        let ready = self.effect_ready.take().or_else(|| self.effect_job.as_ref().and_then(|rx| rx.try_recv().ok()));
+        let Some((out, prepared)) = ready else { return };
         self.effect_job = None;
         let Some((id, _)) = self.effect.as_ref() else { return };
         let started = std::time::Instant::now();
@@ -721,6 +803,7 @@ impl Run {
             canvas.cancel_transform();
         }
         self.effect_job = None;
+        self.effect_ready = None;
         if let Some((id, _)) = self.effect.take() {
             canvas.effect_finish(id, false);
         }
@@ -757,9 +840,13 @@ impl Run {
             return;
         }
         let s = &self.samples;
-        let refresh_ms = 1000.0 / self.refresh_hz as f32;
+        let hz = if self.burst { UNCAPPED_HZ } else { self.refresh_hz };
+        let refresh_ms = 1000.0 / hz as f32;
         let frames = s.frame_ms.len().max(1) as f32;
-        let on_time = s.frame_ms.iter().filter(|&&f| f < refresh_ms * 1.5).count() as f32 / frames * 100.0;
+        // (Uncapped: frame_ms is each frame's work, and "on time" is the share that fits in one
+        // display refresh.)
+        let on_time_limit = if self.burst { refresh_ms } else { refresh_ms * 1.5 };
+        let on_time = s.frame_ms.iter().filter(|&&f| f < on_time_limit).count() as f32 / frames * 100.0;
         let missed = s.frame_ms.iter().filter(|&&f| f > refresh_ms * 2.0 + 0.5).count();
         let total_s = s.frame_ms.iter().sum::<f32>() / 1000.0;
         let fps = if total_s > 0.0 { s.frame_ms.len() as f32 / total_s } else { 0.0 };
@@ -777,23 +864,37 @@ impl Run {
             sc.zoom_rel,
             ActionName(sc.action)
         );
-        let _ = writeln!(
-            self.report,
-            "  fps {fps:6.1} / {:.0} Hz   on time {on_time:5.1}%   missed vblank {missed}   warm-up worst {:.1} ms",
-            self.refresh_hz, s.warmup_worst_ms
-        );
+        if self.burst {
+            let _ = writeln!(
+                self.report,
+                "  fps {fps:6.1} UNCAPPED (offscreen: script + canvas render, never presented)   fits {hz:.0} Hz {on_time:5.1}%   over 2 refreshes {missed}   warm-up worst {:.1} ms",
+                s.warmup_worst_ms
+            );
+        } else {
+            let _ = writeln!(
+                self.report,
+                "  fps {fps:6.1} / {:.0} Hz   on time {on_time:5.1}%   missed vblank {missed}   warm-up worst {:.1} ms",
+                self.refresh_hz, s.warmup_worst_ms
+            );
+        }
         let p99 = |v: &[f32]| {
             let mut v = v.to_vec();
             v.sort_by(|a, b| a.total_cmp(b));
             percentile(&v, 0.99)
         };
         self.results.push((sc.name, fps, on_time, p99(&s.frame_ms), p99(&s.cpu_ms)));
-        self.report.push_str(&describe("frame interval", &s.frame_ms));
-        self.report.push_str(&describe("presented", &s.presented_ms));
-        self.report.push_str(&describe("frame CPU", &s.cpu_ms));
-        self.report.push_str(&describe("  before canvas", &s.before_ms));
-        self.report.push_str(&describe("  canvas snapshot", &s.snapshot_ms));
-        self.report.push_str(&describe("  after (GSK)", &s.after_ms));
+        if self.burst {
+            self.report.push_str(&describe("frame work", &s.frame_ms));
+            self.report.push_str(&describe("  script step", &s.before_ms));
+            self.report.push_str(&describe("  canvas render", &s.snapshot_ms));
+        } else {
+            self.report.push_str(&describe("frame interval", &s.frame_ms));
+            self.report.push_str(&describe("presented", &s.presented_ms));
+            self.report.push_str(&describe("frame CPU", &s.cpu_ms));
+            self.report.push_str(&describe("  before canvas", &s.before_ms));
+            self.report.push_str(&describe("  canvas snapshot", &s.snapshot_ms));
+            self.report.push_str(&describe("  after (GSK)", &s.after_ms));
+        }
         self.report.push_str(&describe("input event", &s.input_ms));
         self.report.push_str(&describe("stroke release", &s.release_ms));
         let _ = writeln!(
@@ -1039,11 +1140,15 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
         results: Vec::new(),
         effect: None,
         effect_job: None,
+        burst: false,
+        vframe: 0,
+        effect_ready: None,
         ui: Rc::new(ui),
         ui_step: 0,
     }));
     let (app, window, canvas) = (app.clone(), window.clone(), canvas.clone());
     canvas.bench_take_input();
+    lock_input(&window); // (the second copy; see `lock_input`)
     if std::env::var("INKU_BENCH_VERIFY").is_ok_and(|v| v != "0") {
         crate::canvas::VERIFY_GPU_STROKES.store(true, std::sync::atomic::Ordering::Relaxed);
     }
@@ -1063,7 +1168,7 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
             let hz = r.refresh_hz;
             let _ = writeln!(
                 &mut r.report,
-                "inku {} benchmark — {}\nrenderer {} (GSK_RENDERER={}), gtk {}.{}.{}, display {:.0} Hz, window {}x{}\ngpu: {}",
+                "inku {} benchmark — {}\nrenderer {} (GSK_RENDERER={}), gtk {}.{}.{}, display {:.0} Hz, window {}x{}\ngpu: {}\nsettings: {}; frames: {}; input from the window: ignored",
                 env!("CARGO_PKG_VERSION"),
                 if cfg!(debug_assertions) { "debug build" } else { "release build" },
                 renderer_name(window.upcast_ref()),
@@ -1075,6 +1180,8 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
                 canvas.width(),
                 canvas.height(),
                 crate::perf::gpu_info(),
+                if user_settings() { "yours (INKU_BENCH_SETTINGS=user)" } else { "defaults (yours ignored, nothing saved)" },
+                if uncapped() { "uncapped (INKU_BENCH_UNCAPPED=1: offscreen, never presented)" } else { "at the display refresh" },
             );
             r.begin(&canvas);
         }
@@ -1089,6 +1196,9 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
             let run = run.clone();
             clock.connect_after_paint(move |clock| {
                 let mut r = run.borrow_mut();
+                if r.burst {
+                    return; // (uncapped: the bursts record their own frames)
+                }
                 let Some(started) = r.started else { return };
                 let now = clock.frame_time();
                 if let Some(prev) = r.last_paint {
@@ -1126,7 +1236,45 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
             let mut r = run.borrow_mut();
             let Some(sc) = r.scenario() else { return glib::ControlFlow::Break };
             let started = *r.started.get_or_insert(now);
-            let t = (now - started) as f64 / 1e6;
+            let mut t = (now - started) as f64 / 1e6;
+            if r.burst {
+                // Uncapped: frames back to back on a virtual clock, for up to `BURST` of wall
+                // time, then GTK gets a turn.
+                let burst = std::time::Instant::now();
+                loop {
+                    t = r.vframe as f64 / UNCAPPED_HZ;
+                    if t >= sc.seconds * stretch() + WARMUP_S || burst.elapsed() >= BURST {
+                        break;
+                    }
+                    r.vframe += 1;
+                    // An effect preview being worked out is waited for here, untimed: at
+                    // thousands of frames a second the script would otherwise outrun it.
+                    if let Some(rx) = r.effect_job.take() {
+                        r.effect_ready = rx.recv().ok();
+                    }
+                    let a = std::time::Instant::now();
+                    r.step(canvas, sc, t);
+                    let b = std::time::Instant::now();
+                    canvas.bench_frame_offscreen();
+                    let c = std::time::Instant::now();
+                    let ms = |d: std::time::Duration| d.as_secs_f32() * 1000.0;
+                    let input = r.pending_input_ms.take();
+                    if t < WARMUP_S {
+                        r.samples.warmup_worst_ms = r.samples.warmup_worst_ms.max(ms(c - a));
+                        continue;
+                    }
+                    let s = &mut r.samples;
+                    s.frame_ms.push(ms(c - a));
+                    s.cpu_ms.push(ms(c - a));
+                    s.before_ms.push(ms(b - a));
+                    s.snapshot_ms.push(ms(c - b));
+                    s.input_ms.extend(input);
+                }
+                if t < sc.seconds * stretch() + WARMUP_S {
+                    canvas.queue_draw(); // (a progress frame)
+                    return glib::ControlFlow::Continue;
+                }
+            }
             if t >= sc.seconds * stretch() + WARMUP_S {
                 r.finish_scenario(canvas, clock);
                 r.index += 1;
@@ -1153,7 +1301,9 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
                 canvas.queue_draw();
                 return glib::ControlFlow::Continue;
             }
-            r.step(canvas, sc, t);
+            if !r.burst {
+                r.step(canvas, sc, t);
+            }
             glib::ControlFlow::Continue
         });
     });

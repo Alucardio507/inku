@@ -887,7 +887,12 @@ fn log_display(window: &gtk::ApplicationWindow) {
 const TITLEBAR_HEIGHT: i32 = 34;
 
 fn build_ui(gtk_app: &gtk::Application) {
-    settings::init();
+    // A benchmark runs on the default settings (in memory only) unless asked otherwise.
+    if bench::requested().is_some() && !bench::user_settings() {
+        settings::init_defaults();
+    } else {
+        settings::init();
+    }
     log::set_enabled(settings::diagnostic_log()); // before the GPU thread starts, to catch its messages
     crate::gpu::initialize_async();
     install_file_status_style();
@@ -943,6 +948,9 @@ fn build_ui(gtk_app: &gtk::Application) {
         .default_height(800)
         .child(&root)
         .build();
+    if bench::requested().is_some() {
+        bench::lock_input(&window); // first, before any other controller of the window
+    }
     window.set_titlebar(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0)));
     window.set_overflow(gtk::Overflow::Hidden); // the content follows the window's rounded corners
     round_bottom_corners(&window);

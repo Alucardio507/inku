@@ -183,6 +183,14 @@ pub fn init() {
     SAVE_GENERATION.with(|g| g.set(g.get().wrapping_add(1)));
 }
 
+/// Use the code defaults for everything, kept in memory only: nothing is read from or ever
+/// written to the user's file. For the benchmark, so the user's settings neither bias it nor
+/// get changed by it.
+pub fn init_defaults() {
+    STORE.with(|slot| *slot.borrow_mut() = Some(Store { path: None, values: BTreeMap::new(), last_written: None, dirty: false }));
+    SAVE_GENERATION.with(|g| g.set(g.get().wrapping_add(1)));
+}
+
 /// Flush a pending write (also called when the main window closes).
 pub fn flush() {
     with_store(Store::save_now);

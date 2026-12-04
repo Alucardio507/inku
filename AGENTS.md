@@ -11,7 +11,7 @@ Keep the hand-written part under 20 lines. Only the map is auto-generated (`scri
 - WGSL shaders are inline `const ..._WGSL` strings in `gpu*.rs` (+ `gpu_canvas/selection.rs`).
 - Build/test: `cargo build`, `cargo test` (dev is opt-level 3). Needs GTK >= 4.16 + libjxl (Nix `flake.nix`).
 - Env: `INKU_GPU=0` CPU brush, `INKU_BLEND_CPU=1` CPU blend, `INKU_GPU_CANVAS=0` no GPU compositor.
-- Test rendering/perf changes with bench.rs: `INKU_BENCH=quick cargo run --release` (`full`, or named scenarios); `INKU_BENCH_SHOTS=dir` saves frames to compare renderers.
+- Test rendering/perf changes with bench.rs: `INKU_BENCH=quick cargo run --release` (`full`, or named scenarios); `INKU_BENCH_SHOTS=dir` saves frames to compare renderers; `INKU_BENCH_UNCAPPED=1` no vsync (offscreen); `INKU_BENCH_REPEAT=N` medians. Runs use default settings and ignore window input.
 - Debug log: Settings > Diagnostic log → `~/.cache/inku/inku.log`.
 
 ## Map (auto-generated, do not edit). Paths under src/: file, lines, desc
