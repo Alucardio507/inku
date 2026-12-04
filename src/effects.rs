@@ -1669,19 +1669,51 @@ fn sort_line(line: usize, inp: &[u32], out: &mut [u32], c: &SortCfg) {
     }
 }
 
+impl SortCfg {
+    fn new(p: &Params) -> SortCfg {
+        SortCfg {
+            by: p.index("by"),
+            descending: p.index("order") == 1,
+            mode: p.index("mode"),
+            low: (p.num("low").min(p.num("high")) * 2.55).round() as i32,
+            high: (p.num("low").max(p.num("high")) * 2.55).round() as i32,
+            invert: p.flag("invert"),
+            edge: (p.num("edge") * 2.55).round() as i32,
+            max_len: p.num("length").round().max(0.0) as usize,
+            seed: p.num("seed") as u32,
+            skip_clear: p.flag("skip_clear"),
+        }
+    }
+}
+
+/// Pixel Sort for the GPU (`gpu_fx`): the same settings and lines `run_sort` uses.
+pub(crate) struct SortPlan {
+    pub layout: more::LineLayout,
+    /// by, descending, mode, low, high, invert, edge, max length, seed, skip transparent.
+    pub words: [u32; 10],
+}
+
+pub(crate) fn sort_plan(p: &Params, w: usize, h: usize) -> SortPlan {
+    let c = SortCfg::new(p);
+    SortPlan {
+        layout: more::line_layout(w, h, p.num("direction")),
+        words: [
+            c.by.min(6) as u32,
+            u32::from(c.descending),
+            c.mode.min(3) as u32,
+            c.low as u32,
+            c.high as u32,
+            u32::from(c.invert),
+            c.edge as u32,
+            c.max_len.min(u32::MAX as usize) as u32,
+            c.seed,
+            u32::from(c.skip_clear),
+        ],
+    }
+}
+
 fn run_sort(p: &Params, w: usize, h: usize, px: Vec<u32>) -> Vec<u32> {
-    let cfg = SortCfg {
-        by: p.index("by"),
-        descending: p.index("order") == 1,
-        mode: p.index("mode"),
-        low: (p.num("low").min(p.num("high")) * 2.55).round() as i32,
-        high: (p.num("low").max(p.num("high")) * 2.55).round() as i32,
-        invert: p.flag("invert"),
-        edge: (p.num("edge") * 2.55).round() as i32,
-        max_len: p.num("length").round().max(0.0) as usize,
-        seed: p.num("seed") as u32,
-        skip_clear: p.flag("skip_clear"),
-    };
+    let cfg = SortCfg::new(p);
     more::run_along(&px, w, h, p.num("direction"), |line, i, o| sort_line(line, i, o, &cfg))
 }
 

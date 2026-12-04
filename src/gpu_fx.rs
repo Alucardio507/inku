@@ -1422,6 +1422,261 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
 }
 "#;
 
+/// Pixel Sort (`effects::sort_line` along `more::run_along`'s lines): one workgroup per line,
+/// at most `SORT_MAX` pixels long. Every pixel's sort key and run test go to shared memory; one
+/// thread then finds the runs exactly as the CPU walks them (its random lengths, edges, limits);
+/// a bitonic sort by (run, key, place) orders each run as a stable sort does, and pixels outside
+/// runs stay where they are. The pixels move by their old place.
+const SORT_WGSL: &str = r#"
+struct So {
+    a: vec4<u32>,   // width, height, by, descending
+    b: vec4<u32>,   // along x, forward, steps, kmin (i32 bits)
+    c: vec4<u32>,   // mode, low, high (i32 bits), invert
+    d: vec4<u32>,   // edge (i32 bits), max length, seed, skip transparent
+    e: vec4<u32>,   // lines
+}
+@group(0) @binding(0) var<storage, read> src: array<u32>;
+@group(0) @binding(1) var<storage, read_write> dst: array<u32>;
+@group(0) @binding(2) var<uniform> so: So;
+@group(0) @binding(3) var<storage, read> offsets: array<i32>;
+@group(0) @binding(4) var<storage, read> lines: array<vec4<u32>>;
+
+const N: u32 = 4096u;
+// Per place: the sort key; and first (qualifies << 8 | brightness), then (run << 12 | place).
+var<workgroup> keys: array<u32, 4096>;
+var<workgroup> tags: array<u32, 4096>;
+
+fn straight(p: u32) -> vec4<u32> {
+    let r = p & 255u;
+    let g = (p >> 8u) & 255u;
+    let b = (p >> 16u) & 255u;
+    let a = p >> 24u;
+    if (a == 255u || a == 0u) {
+        return vec4<u32>(r, g, b, a);
+    }
+    return vec4<u32>(
+        min((r * 255u + a / 2u) / a, 255u),
+        min((g * 255u + a / 2u) / a, 255u),
+        min((b * 255u + a / 2u) / a, 255u),
+        a);
+}
+
+fn luma8(s: vec4<u32>) -> u32 {
+    return (54u * s.x + 183u * s.y + 18u * s.z) / 255u;
+}
+
+fn hash32(v: u32) -> u32 {
+    var x = v;
+    x ^= x >> 16u;
+    x *= 0x7feb352du;
+    x ^= x >> 15u;
+    x *= 0x846ca68bu;
+    return x ^ (x >> 16u);
+}
+
+fn hash3(a: u32, b: u32, c: u32) -> u32 {
+    return hash32((a * 0x9E3779B1u) ^ hash32((b * 0x85EBCA6Bu) ^ hash32(c ^ 0x27d4eb2fu)));
+}
+
+// `a / b` correctly rounded (see GATHER_WGSL).
+fn div(a: f32, b: f32) -> f32 {
+    let q = a / b;
+    if (q == 0.0 || abs(q) > 3.0e38) {
+        return q;
+    }
+    let bits = bitcast<u32>(q);
+    var best = q;
+    var err = abs(fma(-q, b, a));
+    for (var k = 0u; k < 2u; k = k + 1u) {
+        let c = bitcast<f32>(select(bits - 1u, bits + 1u, k == 1u));
+        let e = abs(fma(-c, b, a));
+        if (e < err || (e == err && (bitcast<u32>(c) & 1u) == 0u)) {
+            best = c;
+            err = e;
+        }
+    }
+    return best;
+}
+
+// `effects::sort_key`.
+fn sort_key(s: vec4<u32>) -> u32 {
+    var k = 0u;
+    let by = so.a.z;
+    if (by == 0u) {
+        k = luma8(s) * 256u;
+    } else if (by == 1u || by == 2u) {
+        let r = f32(s.x);
+        let g = f32(s.y);
+        let b = f32(s.z);
+        let mx = max(max(r, g), b);
+        let mn = min(min(r, g), b);
+        let d = mx - mn;
+        if (d > 0.0) {
+            if (by == 1u) {
+                var hh = 0.0;
+                if (mx == r) {
+                    hh = div(g - b, d);
+                    if (hh < 0.0) {
+                        hh = hh + 6.0;
+                    }
+                } else if (mx == g) {
+                    hh = div(b - r, d) + 2.0;
+                } else {
+                    hh = div(r - g, d) + 4.0;
+                }
+                // ((h * 60) * 64: the second product is exact.)
+                k = u32(fma(hh, 60.0, -0.0) * 64.0);
+            } else {
+                k = u32(fma(div(d, mx), 65535.0, -0.0));
+            }
+        }
+    } else if (by == 3u) {
+        k = s.x;
+    } else if (by == 4u) {
+        k = s.y;
+    } else if (by == 5u) {
+        k = s.z;
+    } else {
+        k = s.w;
+    }
+    if (so.a.w == 1u) {
+        return 0xffffffffu - k;
+    }
+    return k;
+}
+
+fn cell(n: u32, start: u32, v: u32) -> u32 {
+    let s = start + v;
+    var i = s;
+    if (so.b.y == 0u) {
+        i = so.b.z - 1u - s;
+    }
+    let c = u32(bitcast<i32>(so.b.w) + i32(n) - offsets[i]);
+    if (so.b.x == 1u) {
+        return c * so.a.x + i;
+    }
+    return i * so.a.x + c;
+}
+
+// (run, key, place) of `a` before that of `b`.
+fn before(a: u32, b: u32) -> bool {
+    let ra = tags[a] >> 12u;
+    let rb = tags[b] >> 12u;
+    if (ra != rb) {
+        return ra < rb;
+    }
+    if (keys[a] != keys[b]) {
+        return keys[a] < keys[b];
+    }
+    return (tags[a] & 4095u) < (tags[b] & 4095u);
+}
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+    let n = wg.x;
+    if (n >= so.e.x) { return; }
+    let line = lines[n];
+    let start = line.x;
+    let len = line.y;
+    var size = 1u;
+    while (size < len) {
+        size = size * 2u;
+    }
+    for (var v = li; v < size; v = v + 256u) {
+        if (v < len) {
+            let p = src[cell(n, start, v)];
+            let s = straight(p);
+            let l = luma8(s);
+            var q = true;
+            if (so.d.w == 1u && s.w == 0u) {
+                q = false;
+            } else if (so.c.x == 1u) {
+                let li32 = i32(l);
+                q = (li32 >= bitcast<i32>(so.c.y) && li32 <= bitcast<i32>(so.c.z)) != (so.c.w == 1u);
+            }
+            keys[v] = sort_key(s);
+            tags[v] = (select(0u, 1u, q) << 8u) | l;
+        } else {
+            keys[v] = 0xffffffffu;
+            tags[v] = 0xffffffffu;
+        }
+    }
+    workgroupBarrier();
+    if (li == 0u) {
+        // `sort_line`'s walk: every run gets a number, every pixel outside one a number of its own.
+        var rng = hash3(so.d.z, n, 0x5eedu);
+        var run = 0u;
+        var i = 0u;
+        let mode = so.c.x;
+        let max_len = so.d.y;
+        while (i < len) {
+            let t = tags[i];
+            if ((t >> 8u) == 0u) {
+                tags[i] = (run << 12u) | i;
+                run = run + 1u;
+                i = i + 1u;
+                continue;
+            }
+            let first = i;
+            var limit = len;
+            if (mode == 3u) {
+                rng = hash32(rng);
+                var top = max_len;
+                if (top == 0u) {
+                    top = 64u;
+                }
+                limit = 1u + rng % max(top, 1u);
+            } else if (max_len != 0u) {
+                limit = max_len;
+            }
+            var prev = t & 255u;
+            tags[i] = (run << 12u) | i;
+            var j = i + 1u;
+            loop {
+                if (j >= len || j - first >= limit) { break; }
+                let u = tags[j];
+                if ((u >> 8u) == 0u) { break; }
+                let l = u & 255u;
+                if (mode == 2u && abs(i32(prev) - i32(l)) > bitcast<i32>(so.d.x)) { break; }
+                tags[j] = (run << 12u) | j;
+                prev = l;
+                j = j + 1u;
+            }
+            run = run + 1u;
+            i = j;
+        }
+    }
+    workgroupBarrier();
+    // Bitonic sort of the `size` places by (run, key, place).
+    for (var k = 2u; k <= size; k = k * 2u) {
+        for (var j = k / 2u; j > 0u; j = j / 2u) {
+            for (var t = li; t < size; t = t + 256u) {
+                let o = t ^ j;
+                if (o > t) {
+                    let up = (t & k) == 0u;
+                    if (before(o, t) == up) {
+                        let kt = keys[t];
+                        keys[t] = keys[o];
+                        keys[o] = kt;
+                        let tt = tags[t];
+                        tags[t] = tags[o];
+                        tags[o] = tt;
+                    }
+                }
+            }
+            workgroupBarrier();
+        }
+    }
+    for (var v = li; v < len; v = v + 256u) {
+        dst[cell(n, start, v)] = src[cell(n, start, tags[v] & 4095u)];
+    }
+}
+"#;
+
+/// The longest line `SORT_WGSL` sorts, and the workgroup memory it needs for that.
+const SORT_MAX: usize = 4096;
+const SORT_SHARED: u32 = 2 * 4096 * 4;
+
 // ---- uniforms ----------------------------------------------------------------------------------
 
 #[repr(C)]
@@ -1499,6 +1754,9 @@ struct Pipelines {
     gravity: wgpu::ComputePipeline,
     morph: wgpu::ComputePipeline,
     dither: wgpu::ComputePipeline,
+    /// (`None` on devices with less than `SORT_SHARED` of workgroup memory: Pixel Sort then
+    /// stays on the CPU.)
+    sort: Option<wgpu::ComputePipeline>,
     map_from_px: wgpu::ComputePipeline,
     map_scan: wgpu::ComputePipeline,
     map_window: wgpu::ComputePipeline,
@@ -1536,6 +1794,7 @@ fn build_pipelines(device: &wgpu::Device) -> Option<Pipelines> {
         gravity: make("inku fx gravity", GRAVITY_WGSL),
         morph: make("inku fx erosion", MORPH_WGSL),
         dither: make("inku fx ordered dither", DITHER_WGSL),
+        sort: (device.limits().max_compute_workgroup_storage_size >= SORT_SHARED).then(|| make("inku fx pixel sort", SORT_WGSL)),
         map_from_px: make("inku fx map from pixels", &format!("{MAP_COMMON}{MAP_FROM_PX_WGSL}")),
         map_scan: make("inku fx map scan", &map_scan_source()),
         map_window: make("inku fx map window", &format!("{MAP_COMMON}{MAP_WINDOW_WGSL}")),
@@ -1577,6 +1836,7 @@ enum Plan {
     Map(MapPlan),
     Gravity(crate::effects::GravityPlan),
     Dither(crate::effects::OrderedPlan),
+    Sort(crate::effects::SortPlan),
     /// Erosion: its passes (`effects::erosion_passes`), roughness, strength.
     Erosion(Vec<(u32, bool, u32, u32)>, f32, f32),
 }
@@ -1726,6 +1986,21 @@ fn run_mapped(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> O
             }
             let st = staging(&context.device, bytes);
             let readback = guarded(&context.device, || run_erosion(&context, pl, w, h, px, &st, &passes, rough, strength))?;
+            Some((st, readback))
+        }
+        Plan::Sort(plan) => {
+            let bytes = (count as u64).checked_mul(4)?;
+            let longest = plan.layout.lines.iter().map(|l| l.1 as usize).max().unwrap_or(0);
+            if pl.sort.is_none()
+                || longest > SORT_MAX
+                || plan.layout.lines.len() > 65_535
+                || bytes > binding_limit
+                || bytes.checked_mul(4)? > MAX_TOTAL_BYTES
+            {
+                return None;
+            }
+            let st = staging(&context.device, bytes);
+            let readback = guarded(&context.device, || run_sort(&context, pl, w, h, px, &st, &plan))?;
             Some((st, readback))
         }
         Plan::Dither(plan) => {
@@ -1989,6 +2264,14 @@ fn plan_for(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> Opt
             Some(Plan::Erosion(passes, rough, strength))
         }
         EffectKind::Dither => crate::effects::ordered_plan(p).map(Plan::Dither),
+        EffectKind::PixelSort => {
+            // (Straight along rows or columns the CPU sorts contiguous lines faster than this
+            // does: 37 against 53 ms at 4096 px. At any other angle the GPU is ~3x faster.)
+            if p.num("direction").rem_euclid(90.0) == 0.0 {
+                return None;
+            }
+            Some(Plan::Sort(crate::effects::sort_plan(p, w, h)))
+        }
         EffectKind::Gravity => Some(Plan::Gravity(crate::effects::gravity_plan(p, w, h))),
         EffectKind::NormalMap => {
             // (`more::run_normal`.)
@@ -2387,6 +2670,44 @@ fn run_gather(
     read_back(context, encoder, &result, pixel_bytes, st.readback.clone())
 }
 
+fn run_sort(context: &GpuContext, pl: &Pipelines, w: usize, h: usize, px: &[u32], st: &Staging, plan: &crate::effects::SortPlan) -> Option<wgpu::Buffer> {
+    let bytes = (w * h) as u64 * 4;
+    let layout = &plan.layout;
+    let c = plan.words;
+    #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable)]
+    struct So {
+        a: [u32; 4],
+        b: [u32; 4],
+        c: [u32; 4],
+        d: [u32; 4],
+        e: [u32; 4],
+    }
+    let so = So {
+        a: [w as u32, h as u32, c[0], c[1]],
+        b: [u32::from(layout.along_x), u32::from(layout.forward), layout.steps as u32, layout.kmin as u32],
+        c: [c[2], c[3], c[4], c[5]],
+        d: [c[6], c[7], c[8], c[9]],
+        e: [layout.lines.len() as u32, 0, 0, 0],
+    };
+    let lines: Vec<[u32; 4]> = layout.lines.iter().map(|&(start, len)| [start, len, 0, 0]).collect();
+    let device = &context.device;
+    let storage = wgpu::BufferUsages::STORAGE;
+    let source = buffer(device, "inku fx source", bytes, storage | wgpu::BufferUsages::COPY_DST);
+    let result = buffer(device, "inku fx result", bytes, storage | wgpu::BufferUsages::COPY_SRC);
+    let offsets = buffer(device, "inku fx line offsets", (layout.offsets.len().max(1) * 4) as u64, storage | wgpu::BufferUsages::COPY_DST);
+    let line_buf = buffer(device, "inku fx lines", (lines.len().max(1) * 16) as u64, storage | wgpu::BufferUsages::COPY_DST);
+    context.queue.write_buffer(&offsets, 0, bytemuck::cast_slice(&layout.offsets));
+    context.queue.write_buffer(&line_buf, 0, bytemuck::cast_slice(&lines));
+    let pipeline = pl.sort.as_ref()?;
+    let params = uniform(context, "inku fx sort params", bytemuck::bytes_of(&so));
+    let group = bind(context, pipeline, &[&source, &result, &params, &offsets, &line_buf]);
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku fx sort encoder") });
+    upload(context, st, px, &mut encoder, &source)?;
+    dispatch(&mut encoder, "inku fx pixel sort", pipeline, &group, (lines.len() as u32, 1));
+    read_back(context, encoder, &result, bytes, st.readback.clone())
+}
+
 fn run_dither(context: &GpuContext, pl: &Pipelines, w: usize, h: usize, px: &[u32], st: &Staging, plan: &crate::effects::OrderedPlan) -> Option<wgpu::Buffer> {
     let count = w * h;
     let bytes = count as u64 * 4;
@@ -2764,6 +3085,28 @@ mod tests {
     }
 
     #[test]
+    fn pixel_sort_matches_the_cpu() {
+        if !device_ready() {
+            return;
+        }
+        let s = |set: &[(&'static str, Value)]| params(EffectKind::PixelSort, set);
+        // (Exact: the pixels only move.)
+        for by in 0..7 {
+            agree(EffectKind::PixelSort, &s(&[("by", Value::Index(by)), ("direction", Value::Num(11.0))]), 0, 0.0);
+        }
+        for mode in 0..4 {
+            agree(EffectKind::PixelSort, &s(&[("mode", Value::Index(mode)), ("direction", Value::Num(33.0)), ("order", Value::Index(1))]), 0, 0.0);
+        }
+        agree(EffectKind::PixelSort, &s(&[("mode", Value::Index(1)), ("invert", Value::Flag(true)), ("direction", Value::Num(260.0))]), 0, 0.0);
+        agree(EffectKind::PixelSort, &s(&[("length", Value::Num(40.0)), ("skip_clear", Value::Flag(false)), ("direction", Value::Num(181.0))]), 0, 0.0);
+        // (Straight along rows or columns: the CPU's, which is faster there.)
+        for direction in [0.0, 90.0, 180.0, 270.0] {
+            assert!(try_run(EffectKind::PixelSort, &s(&[("direction", Value::Num(direction))]), 701, 503, picture(701, 503)).is_err());
+        }
+        agree(EffectKind::PixelSort, &s(&[("mode", Value::Index(3)), ("length", Value::Num(17.0)), ("direction", Value::Num(123.0)), ("seed", Value::Num(55.0))]), 0, 0.0);
+    }
+
+    #[test]
     fn ordered_dither_matches_the_cpu() {
         if !device_ready() {
             return;
@@ -2916,6 +3259,8 @@ mod tests {
             (EffectKind::Distort, params(EffectKind::Distort, &[])),
             (EffectKind::Dither, params(EffectKind::Dither, &[("method", Value::Index(8))])),
             (EffectKind::Dither, params(EffectKind::Dither, &[("method", Value::Index(8)), ("palette", Value::Index(4))])),
+            (EffectKind::PixelSort, params(EffectKind::PixelSort, &[("direction", Value::Num(33.0))])),
+            (EffectKind::PixelSort, params(EffectKind::PixelSort, &[("direction", Value::Num(33.0)), ("by", Value::Index(1))])),
             (EffectKind::Erosion, params(EffectKind::Erosion, &[])),
             (EffectKind::Erosion, params(EffectKind::Erosion, &[("radius", Value::Num(12.0)), ("operation", Value::Index(2))])),
             (EffectKind::Gravity, params(EffectKind::Gravity, &[])),
@@ -2950,6 +3295,8 @@ mod tests {
             ("gravity 67deg", EffectKind::Gravity, params(EffectKind::Gravity, &[("direction", Value::Num(67.0)), ("amount", Value::Num(53.0))])),
             ("gravity 134 white", EffectKind::Gravity, params(EffectKind::Gravity, &[("direction", Value::Num(134.0)), ("empty", Value::Index(1))])),
             ("pixel sort", EffectKind::PixelSort, params(EffectKind::PixelSort, &[])),
+            ("pixel sort 33deg", EffectKind::PixelSort, params(EffectKind::PixelSort, &[("direction", Value::Num(33.0))])),
+            ("pixel sort hue", EffectKind::PixelSort, params(EffectKind::PixelSort, &[("by", Value::Index(1))])),
             ("erosion", EffectKind::Erosion, params(EffectKind::Erosion, &[])),
             ("pixelate avg", EffectKind::Pixelate, params(EffectKind::Pixelate, &[])),
             ("pixelate centre", EffectKind::Pixelate, params(EffectKind::Pixelate, &[("mode", Value::Index(1))])),
