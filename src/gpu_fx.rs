@@ -1167,6 +1167,107 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 }
 "#;
 
+/// Erosion: one `effects::morph_step` per dispatch (mode 0), or the final mix with the original
+/// at `strength` (mode 1, `effects::lerp_pixel`). Integer maths throughout but that mix.
+const MORPH_WGSL: &str = r#"
+struct Mo {
+    a: vec4<u32>,   // width, height, mode, step (0 cross, 1 across, 2 down)
+    b: vec4<u32>,   // take the minimum, key (0 channels, 1 brightness), roughness seed, -
+    f: vec4<f32>,   // roughness, strength
+}
+@group(0) @binding(0) var<storage, read> src: array<u32>;
+@group(0) @binding(1) var<storage, read> orig: array<u32>;
+@group(0) @binding(2) var<storage, read_write> dst: array<u32>;
+@group(0) @binding(3) var<uniform> mo: Mo;
+
+// `effects::hash32` / `hash3` / `unit`.
+fn hash32(v: u32) -> u32 {
+    var x = v;
+    x ^= x >> 16u;
+    x *= 0x7feb352du;
+    x ^= x >> 15u;
+    x *= 0x846ca68bu;
+    return x ^ (x >> 16u);
+}
+
+fn hash3(a: u32, b: u32, c: u32) -> u32 {
+    return hash32((a * 0x9E3779B1u) ^ hash32((b * 0x85EBCA6Bu) ^ hash32(c ^ 0x27d4eb2fu)));
+}
+
+fn unit(h: u32) -> f32 {
+    return f32(h >> 8u) / 16777216.0;
+}
+
+// `effects::paper_light`.
+fn paper_light(p: u32) -> u32 {
+    return (54u * (p & 255u) + 183u * ((p >> 8u) & 255u) + 18u * ((p >> 16u) & 255u)) / 255u + (255u - (p >> 24u));
+}
+
+fn bytes(p: u32) -> vec4<u32> {
+    return vec4<u32>(p & 255u, (p >> 8u) & 255u, (p >> 16u) & 255u, p >> 24u);
+}
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+    let i = gid.x + gid.y * nwg.x * 256u;
+    let w = mo.a.x;
+    let h = mo.a.y;
+    if (i >= w * h) { return; }
+    if (mo.a.z == 1u) {
+        // `lerp_pixel(original, eroded, strength)`.
+        let x = bytes(orig[i]);
+        let y = bytes(src[i]);
+        var o = vec4<u32>(0u);
+        for (var k = 0u; k < 4u; k = k + 1u) {
+            let a = f32(x[k]);
+            o[k] = u32(clamp(floor(a + (f32(y[k]) - a) * mo.f.y + 0.5), 0.0, 255.0));
+        }
+        dst[i] = min(o.x, o.w) | (min(o.y, o.w) << 8u) | (min(o.z, o.w) << 16u) | (o.w << 24u);
+        return;
+    }
+    let x = i % w;
+    let y = i / w;
+    let xm = x - min(x, 1u);
+    let xp = min(x + 1u, w - 1u);
+    let ym = y - min(y, 1u);
+    let yp = min(y + 1u, h - 1u);
+    let here = src[i];
+    var c = array<u32, 5>(here, src[y * w + xm], src[y * w + xp], src[ym * w + x], src[yp * w + x]);
+    if (mo.a.w == 1u) {
+        c[3] = here;
+        c[4] = here;
+    } else if (mo.a.w == 2u) {
+        c[1] = src[ym * w + x];
+        c[2] = src[yp * w + x];
+        c[3] = here;
+        c[4] = here;
+    }
+    let take_min = mo.b.x == 1u;
+    var v = c[0];
+    if (mo.b.y == 0u) {
+        var o = bytes(c[0]);
+        for (var k = 1u; k < 5u; k = k + 1u) {
+            let q = bytes(c[k]);
+            o = select(max(o, q), min(o, q), take_min);
+        }
+        v = o.x | (o.y << 8u) | (o.z << 16u) | (o.w << 24u);
+    } else {
+        var best_key = paper_light(v);
+        for (var k = 1u; k < 5u; k = k + 1u) {
+            let key = paper_light(c[k]);
+            if ((take_min && key < best_key) || (!take_min && key > best_key)) {
+                v = c[k];
+                best_key = key;
+            }
+        }
+    }
+    if (mo.f.x > 0.0 && unit(hash3(x, y, mo.b.z)) < mo.f.x) {
+        v = here;
+    }
+    dst[i] = v;
+}
+"#;
+
 // ---- uniforms ----------------------------------------------------------------------------------
 
 #[repr(C)]
@@ -1242,6 +1343,7 @@ struct Pipelines {
     neigh: wgpu::ComputePipeline,
     gather: wgpu::ComputePipeline,
     gravity: wgpu::ComputePipeline,
+    morph: wgpu::ComputePipeline,
     map_from_px: wgpu::ComputePipeline,
     map_scan: wgpu::ComputePipeline,
     map_window: wgpu::ComputePipeline,
@@ -1277,6 +1379,7 @@ fn build_pipelines(device: &wgpu::Device) -> Option<Pipelines> {
         neigh: make("inku fx neighbourhood", NEIGH_WGSL),
         gather: make("inku fx gather", GATHER_WGSL),
         gravity: make("inku fx gravity", GRAVITY_WGSL),
+        morph: make("inku fx erosion", MORPH_WGSL),
         map_from_px: make("inku fx map from pixels", &format!("{MAP_COMMON}{MAP_FROM_PX_WGSL}")),
         map_scan: make("inku fx map scan", &map_scan_source()),
         map_window: make("inku fx map window", &format!("{MAP_COMMON}{MAP_WINDOW_WGSL}")),
@@ -1317,6 +1420,8 @@ enum Plan {
     /// Normal Map or Line Art on float maps (`MAP_*_WGSL`).
     Map(MapPlan),
     Gravity(crate::effects::GravityPlan),
+    /// Erosion: its passes (`effects::erosion_passes`), roughness, strength.
+    Erosion(Vec<(u32, bool, u32, u32)>, f32, f32),
 }
 
 /// What `run_map` does: the map taken from the pixels, the Gaussians (box radii) applied to it,
@@ -1456,6 +1561,15 @@ fn run_mapped(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> O
                 let readback = guarded(&context.device, || run_neigh(&context, pl, w, h, px, &st, pre, pre_f, radii.as_deref(), post))?;
                 Some((st, readback))
             }
+        }
+        Plan::Erosion(passes, rough, strength) => {
+            let bytes = (count as u64).checked_mul(4)?;
+            if bytes > binding_limit || bytes.checked_mul(4)? > MAX_TOTAL_BYTES || passes.len() > 4096 {
+                return None;
+            }
+            let st = staging(&context.device, bytes);
+            let readback = guarded(&context.device, || run_erosion(&context, pl, w, h, px, &st, &passes, rough, strength))?;
+            Some((st, readback))
         }
         Plan::Gravity(plan) => {
             let bytes = (count as u64).checked_mul(4)?;
@@ -1703,6 +1817,10 @@ fn plan_for(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> Opt
                 f1: [a.cos() as f32, -(a.sin() as f32), a.sin() as f32, a.cos() as f32],
             };
             Some(Plan::Gather { ga, table: Vec::new() })
+        }
+        EffectKind::Erosion => {
+            let (passes, rough, strength) = crate::effects::erosion_passes(p);
+            Some(Plan::Erosion(passes, rough, strength))
         }
         EffectKind::Gravity => Some(Plan::Gravity(crate::effects::gravity_plan(p, w, h))),
         EffectKind::NormalMap => {
@@ -2102,6 +2220,58 @@ fn run_gather(
     read_back(context, encoder, &result, pixel_bytes, st.readback.clone())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_erosion(
+    context: &GpuContext,
+    pl: &Pipelines,
+    w: usize,
+    h: usize,
+    px: &[u32],
+    st: &Staging,
+    passes: &[(u32, bool, u32, u32)],
+    rough: f32,
+    strength: f32,
+) -> Option<wgpu::Buffer> {
+    let count = w * h;
+    let bytes = count as u64 * 4;
+    #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable)]
+    struct Mo {
+        a: [u32; 4],
+        b: [u32; 4],
+        f: [f32; 4],
+    }
+    let device = &context.device;
+    let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
+    let original = buffer(device, "inku fx original", bytes, usage);
+    let ping = buffer(device, "inku fx erosion A", bytes, usage);
+    let pong = buffer(device, "inku fx erosion B", bytes, usage);
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku fx erosion encoder") });
+    upload(context, st, px, &mut encoder, &original)?;
+    let groups = grid(count, 256);
+    let mut keep = Vec::new();
+    let mut current = &original;
+    let mut pass = |encoder: &mut wgpu::CommandEncoder, from: &wgpu::Buffer, to: &wgpu::Buffer, mo: Mo| {
+        let params = uniform(context, "inku fx erosion params", bytemuck::bytes_of(&mo));
+        let group = bind(context, &pl.morph, &[from, &original, to, &params]);
+        dispatch(encoder, "inku fx erosion", &pl.morph, &group, groups);
+        keep.push((params, group));
+    };
+    for (k, &(step, take_min, key, seed)) in passes.iter().enumerate() {
+        let to = if k % 2 == 0 { &ping } else { &pong };
+        let mo = Mo { a: [w as u32, h as u32, 0, step], b: [u32::from(take_min), key, seed, 0], f: [rough, strength, 0.0, 0.0] };
+        pass(&mut encoder, current, to, mo);
+        current = to;
+    }
+    if strength < 1.0 {
+        let to = if std::ptr::eq(current, &ping) { &pong } else { &ping };
+        pass(&mut encoder, current, to, Mo { a: [w as u32, h as u32, 1, 0], b: [0; 4], f: [rough, strength, 0.0, 0.0] });
+        current = to;
+    }
+    drop(pass);
+    read_back(context, encoder, current, bytes, st.readback.clone())
+}
+
 fn run_gravity(context: &GpuContext, pl: &Pipelines, w: usize, h: usize, px: &[u32], st: &Staging, plan: &crate::effects::GravityPlan) -> Option<wgpu::Buffer> {
     let bytes = (w * h) as u64 * 4;
     let layout = &plan.layout;
@@ -2390,6 +2560,24 @@ mod tests {
     }
 
     #[test]
+    fn erosion_matches_the_cpu() {
+        if !device_ready() {
+            return;
+        }
+        let e = |set: &[(&'static str, Value)]| params(EffectKind::Erosion, set);
+        for object in 0..3 {
+            for operation in 0..4 {
+                agree(EffectKind::Erosion, &e(&[("object", Value::Index(object)), ("operation", Value::Index(operation))]), 0, 0.0);
+            }
+        }
+        for shape in 0..5 {
+            agree(EffectKind::Erosion, &e(&[("shape", Value::Index(shape)), ("radius", Value::Num(4.0)), ("roughness", Value::Num(30.0))]), 0, 0.0);
+        }
+        // (The partial strength mixes in floats: the odd channel a step off.)
+        agree(EffectKind::Erosion, &e(&[("strength", Value::Num(45.0))]), 1, 0.001);
+    }
+
+    #[test]
     fn gravity_matches_the_cpu() {
         if !device_ready() {
             return;
@@ -2490,6 +2678,8 @@ mod tests {
             (EffectKind::Blur, params(EffectKind::Blur, &[("technique", Value::Index(6))])),
             (EffectKind::RgbShift, params(EffectKind::RgbShift, &[])),
             (EffectKind::Distort, params(EffectKind::Distort, &[])),
+            (EffectKind::Erosion, params(EffectKind::Erosion, &[])),
+            (EffectKind::Erosion, params(EffectKind::Erosion, &[("radius", Value::Num(12.0)), ("operation", Value::Index(2))])),
             (EffectKind::Gravity, params(EffectKind::Gravity, &[])),
             (EffectKind::Gravity, params(EffectKind::Gravity, &[("direction", Value::Num(67.0)), ("amount", Value::Num(53.0))])),
             (EffectKind::Gravity, params(EffectKind::Gravity, &[("direction", Value::Num(134.0)), ("empty", Value::Index(1))])),

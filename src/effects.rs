@@ -1846,6 +1846,40 @@ fn unit_steps(shape: usize, i: usize) -> &'static [Step] {
     }
 }
 
+/// Erosion's passes in order, for the GPU (`gpu_fx`): (step: 0 cross, 1 across, 2 down;
+/// take the minimum; key: 0 channels, 1 brightness; the hash seed of its roughness), with the
+/// roughness and the final strength. The same sequence `run_erosion` runs.
+pub(crate) fn erosion_passes(p: &Params) -> (Vec<(u32, bool, u32, u32)>, f32, f32) {
+    let object = p.index("object");
+    let key = if object == 2 { 0 } else { 1 };
+    let erode_takes_min = object != 1;
+    let phases: Vec<bool> = match p.index("operation") {
+        0 => vec![erode_takes_min],
+        1 => vec![!erode_takes_min],
+        2 => vec![erode_takes_min, !erode_takes_min],
+        _ => vec![!erode_takes_min, erode_takes_min],
+    };
+    let radius = p.num("radius").round().max(1.0) as usize;
+    let shape = p.index("shape");
+    let seed = p.num("seed") as u32;
+    let mut passes = Vec::new();
+    let mut n = 0u32;
+    for take_min in phases {
+        for i in 0..radius {
+            for &step in unit_steps(shape, i) {
+                let code = match step {
+                    Step::Cross => 0,
+                    Step::Hor => 1,
+                    Step::Ver => 2,
+                };
+                passes.push((code, take_min, key, seed ^ n.wrapping_mul(0x9E37_79B1)));
+                n += 1;
+            }
+        }
+    }
+    (passes, (p.num("roughness") / 100.0) as f32, (p.num("strength") / 100.0) as f32)
+}
+
 fn run_erosion(p: &Params, w: usize, h: usize, px: Vec<u32>) -> Vec<u32> {
     let object = p.index("object");
     let key = if object == 2 { Key::Channels } else { Key::Brightness };
