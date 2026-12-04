@@ -194,6 +194,44 @@ impl Geo {
         (l, c)
     }
 
+    /// The colour a drag on the square picks at `p` for `hue`: (lightness, chroma to keep).
+    /// Inside the hue's gamut that is just what is under the pointer. Outside it (past the
+    /// gamut's edge, or out of the square altogether) it is the gamut's nearest point. The gamut
+    /// is a lens with a sharp corner at its most colourful point (the cusp), so every pointer
+    /// out beyond that corner, a whole wedge of directions, lands exactly on it: dragging far
+    /// out right picks the most saturated colour however the hand wobbles, and only a clear move
+    /// up or down slides it along the light or dark edge. The chroma kept is the one asked for
+    /// further out (as `lc_at` gives it), so a later hue change can show more if it has room.
+    pub fn pick_lc(&self, p: P, hue: f64) -> (f64, f64) {
+        let cmax = plane_range(hue);
+        let (l, c) = self.lc_at(p, cmax);
+        let (left, top, side) = self.square();
+        let inside = (left..=left + side).contains(&p.0) && (top..=top + side).contains(&p.1);
+        if inside && c <= max_chroma(l, hue) {
+            return (l, c);
+        }
+        let mut boundary = gamut_outline(hue);
+        boundary.push((0.0, 0.0)); // (down the grey axis, back to black)
+        let to_px = |(l, c): (f64, f64)| (left + c / cmax * side, top + (1.0 - l) * side);
+        let mut best = (f64::INFINITY, boundary[0]);
+        for w in boundary.windows(2) {
+            let (a, b) = (to_px(w[0]), to_px(w[1]));
+            let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+            let len2 = dx * dx + dy * dy;
+            let t = if len2 > 0.0 { (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len2).clamp(0.0, 1.0) } else { 0.0 };
+            let q = (a.0 + t * dx, a.1 + t * dy);
+            let d = (p.0 - q.0).hypot(p.1 - q.1);
+            if d < best.0 {
+                let lc = (w[0].0 + t * (w[1].0 - w[0].0), w[0].1 + t * (w[1].1 - w[0].1));
+                best = (d, lc);
+            }
+        }
+        let (bl, bc) = best.1;
+        let bl = bl.clamp(0.0, 1.0);
+        // On the curved edge keep the further-out chroma asked for; on the grey axis, none.
+        (bl, if bc > 1e-6 { c.max(bc) } else { 0.0 })
+    }
+
     /// Where lightness `l` and chroma `c` sit in the square.
     pub fn lc_point(&self, l: f64, c: f64, cmax: f64) -> P {
         let (left, top, side) = self.square();
@@ -212,6 +250,32 @@ impl Geo {
 /// The most chroma any lightness can have at `hue` inside sRGB (the gamut's "cusp").
 pub fn cusp_chroma(hue: f64) -> f64 {
     (1..=48).map(|i| max_chroma(i as f64 / 48.0, hue)).fold(0.0, f64::max)
+}
+
+/// The edge of `hue`'s gamut in the lightness/chroma plane, as (l, c) points from black up
+/// the most colourful edge to white (the grey axis closes it). The cusp is found exactly and
+/// is one of the points, so a pick that snaps to it gets the truly most saturated colour.
+fn gamut_outline(hue: f64) -> Vec<(f64, f64)> {
+    const N: usize = 96;
+    let mut pts: Vec<(f64, f64)> = (0..=N).map(|i| {
+        let l = i as f64 / N as f64;
+        (l, max_chroma(l, hue))
+    }).collect();
+    pts[0].1 = 0.0; // (black and white have no chroma; the search leaves a crumb)
+    pts[N].1 = 0.0;
+    let k = (1..N).max_by(|&a, &b| pts[a].1.total_cmp(&pts[b].1)).unwrap_or(N / 2);
+    let (mut lo, mut hi) = (pts[k - 1].0, pts[k + 1].0);
+    for _ in 0..40 {
+        let (m1, m2) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0);
+        if max_chroma(m1, hue) < max_chroma(m2, hue) { lo = m1 } else { hi = m2 }
+    }
+    let l = 0.5 * (lo + hi);
+    let cusp = (l, max_chroma(l, hue));
+    let at = if l < pts[k].0 { k } else { k + 1 };
+    if cusp.1 >= pts[k].1 {
+        pts.insert(at, cusp);
+    }
+    pts
 }
 
 /// What the right edge of the lightness/chroma square stands for at `hue`: just past the
@@ -1311,9 +1375,9 @@ impl Picker {
             // The hue changes; the chroma asked for stays (what shows is as much of it as the
             // new hue's gamut has room for).
             Grab::Ring => self.ok_h.set(geo.hue_at(p)),
-            // Out of the gamut the marker slides along its edge, the chroma asked for further out.
+            // Out of the gamut the marker goes to the gamut's nearest point (see `pick_lc`).
             Grab::Inner => {
-                let (l, c) = geo.lc_at(p, plane_range(self.ok_h.get()));
+                let (l, c) = geo.pick_lc(p, self.ok_h.get());
                 self.ok_l.set(l);
                 self.ok_c.set(c);
             }
@@ -1704,6 +1768,34 @@ mod tests {
             // Dragging far outside still gives a valid lightness and chroma.
             let (l, c) = geo.lc_at((-900.0, 900.0), 0.2);
             assert!((0.0..=1.0).contains(&l) && (0.0..=0.2).contains(&c));
+        }
+    }
+
+    #[test]
+    fn dragging_far_out_snaps_to_the_most_saturated_colour() {
+        for geo in wheels() {
+            let (left, top, side) = geo.square();
+            for i in 0..24 {
+                let hue = i as f64 / 24.0;
+                let cusp = cusp_chroma(hue);
+                let cmax = plane_range(hue);
+                // Far out to the right, at the cusp's height give or take a wobble: the cusp.
+                let (cl, _) = gamut_outline(hue).into_iter().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+                let y = top + (1.0 - cl) * side;
+                for wobble in [-30.0, -5.0, 0.0, 5.0, 30.0] {
+                    let (l, c) = geo.pick_lc((left + side * 4.0, y + wobble), hue);
+                    let shown = c.min(max_chroma(l, hue));
+                    assert!((l - cl).abs() < 1e-6, "hue {hue} wobble {wobble}: l {l} vs {cl}");
+                    assert!(shown >= cusp - 1e-3, "hue {hue}: {shown} < {cusp}");
+                }
+                // Inside the gamut nothing changes.
+                let p = geo.lc_point(0.5, max_chroma(0.5, hue) * 0.5, cmax);
+                let (l, c) = geo.pick_lc(p, hue);
+                assert!((l - 0.5).abs() < 1e-9 && (c - max_chroma(0.5, hue) * 0.5).abs() < 1e-9);
+                // Far left: grey, at the pointer's lightness.
+                let (l, c) = geo.pick_lc((left - 200.0, top + 0.25 * side), hue);
+                assert!((l - 0.75).abs() < 1e-6 && c == 0.0, "hue {hue}: {l} {c} {:?}", gamut_outline(hue).last());
+            }
         }
     }
 

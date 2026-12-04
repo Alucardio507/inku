@@ -3977,7 +3977,9 @@ mod imp {
                 }
                 if let Some(w) = weak.upgrade() {
                     if ctrl && shift {
-                        w.roll(dy); // Ctrl + Shift + wheel: roll the canvas
+                        // Ctrl + Shift + wheel: roll the canvas around the pointer (see `roll`)
+                        let at = c.current_event().and_then(|e| e.position()).map(|(sx, sy)| w.imp().to_widget(sx, sy));
+                        w.roll(dy, at);
                     } else if ctrl {
                         w.resize_brush(dy); // Ctrl + wheel: brush size
                     } else {
@@ -4854,13 +4856,25 @@ impl InkCanvas {
         });
     }
 
-    /// Ctrl+Shift+wheel: roll the view around the middle of the window (scrolling down turns
-    /// it clockwise). It sticks to the cardinal directions (see `view::snap_angle`).
-    fn roll(&self, notches: f64) {
+    /// Ctrl+Shift+wheel: roll the view around the pointer when it is over the canvas, else
+    /// around the canvas's own middle, so it turns on itself and stays where it is (scrolling
+    /// down turns it clockwise). It sticks to the cardinal directions (see `view::snap_angle`).
+    fn roll(&self, notches: f64, at: Option<(f64, f64)>) {
         {
             let mut st = self.imp().state.borrow_mut();
-            let (w, h) = (self.width() as f64, self.height() as f64);
-            let roll = |v: &mut View| v.roll_by(notches * ROLL_STEP, w * 0.5, h * 0.5);
+            if let Some(p) = at {
+                st.pointer = p;
+            }
+            let (cw, ch) = (st.doc.width() as f64, st.doc.height() as f64);
+            let (inside, pointer) = (st.inside || at.is_some(), st.pointer);
+            // The pivot is picked on the camera the glide is heading to (that is the one the
+            // roll is applied to), so successive notches mid-glide keep the same canvas point.
+            let roll = |v: &mut View| {
+                let (x, y) = v.to_canvas(pointer.0, pointer.1);
+                let over_canvas = inside && (0.0..cw).contains(&x) && (0.0..ch).contains(&y);
+                let (px, py) = if over_canvas { pointer } else { v.to_screen(cw * 0.5, ch * 0.5) };
+                v.roll_by(notches * ROLL_STEP, px, py);
+            };
             // (mid-pan the hand holds the camera: no glide to fight it)
             if st.mode == Mode::Pan { roll(&mut st.view) } else { st.view.glide(roll) }
             st.fit = false;
