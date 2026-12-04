@@ -1470,6 +1470,58 @@ fn upscale(small: &[u32], sw: usize, w: usize, h: usize, b: usize) -> Vec<u32> {
     out
 }
 
+/// Ordered dithering for the GPU (`gpu_fx`), from the same tables the CPU uses. Only the
+/// patterns whose thresholds the GPU can reproduce exactly (Bayer, white noise, gradient noise),
+/// one pixel per pixel and no dithered transparency; otherwise `None` (the CPU does it).
+pub(crate) struct OrderedPlan {
+    /// 0 = Bayer, 1 = white noise, 2 = gradient noise.
+    pub pattern: u32,
+    /// Bayer: the matrix side, and its thresholds; white noise: the seed.
+    pub bayer: (u32, Vec<f32>),
+    pub seed: u32,
+    pub strength: f32,
+    pub lut: [f32; 256],
+    /// 0 = tones (grey), 1 = channels, 2 = palette.
+    pub quantiser: u32,
+    /// Tones / channels: one value per level; palette: three per colour.
+    pub work: Vec<f32>,
+    /// Per level or colour: its bytes (r, g, b).
+    pub out: Vec<[u8; 3]>,
+    pub spread: f32,
+}
+
+pub(crate) fn ordered_plan(p: &Params) -> Option<OrderedPlan> {
+    let method = p.index("method");
+    let pattern = match method {
+        8 => 0,
+        10 => 1,
+        11 => 2,
+        _ => return None,
+    };
+    if (p.num("pixel").round() as usize).max(1) > 1 || p.flag("dither_alpha") {
+        return None;
+    }
+    let gamma = p.flag("gamma");
+    let q = build_quantiser(p, gamma);
+    let n = 2usize << p.index("bayer").min(3);
+    let (quantiser, work, out, spread) = match q.kind {
+        QKind::Tone { work, out } => (0, work, out, 0.0),
+        QKind::Channels { work, out } => (1, work, out.iter().map(|&v| [v, v, v]).collect(), 0.0),
+        QKind::Palette { work, out, spread } => (2, work.iter().flatten().copied().collect(), out, spread),
+    };
+    Some(OrderedPlan {
+        pattern,
+        bayer: (n as u32, bayer_matrix(n)),
+        seed: p.num("seed") as u32,
+        strength: (p.num("strength") / 100.0) as f32,
+        lut: build_lut(gamma, p.num("brightness") as f32, p.num("contrast") as f32),
+        quantiser,
+        work,
+        out,
+        spread,
+    })
+}
+
 fn run_dither(p: &Params, w: usize, h: usize, px: Vec<u32>) -> Vec<u32> {
     let gamma = p.flag("gamma");
     let q = build_quantiser(p, gamma);

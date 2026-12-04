@@ -1268,6 +1268,160 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
 }
 "#;
 
+/// Ordered dithering (Bayer, white noise, gradient noise), mirroring `effects::dither_core`'s
+/// ordered branch and `Quantiser::ordered`: a pixel's level hangs on `frac > t`, so every
+/// product is rounded on its own (`mul`) and every division exactly (`div`), as on the CPU, and
+/// all tables come from the CPU (`effects::ordered_plan`). `tab`: the 256-entry tone table, the
+/// Bayer matrix, the levels (or palette colours), then each level's bytes.
+const DITHER_WGSL: &str = r#"
+struct Dt {
+    a: vec4<u32>,   // width, pixel count, pattern (0 Bayer, 1 white, 2 gradient), quantiser
+    b: vec4<u32>,   // Bayer side, seed, levels / colours, where the levels start in `tab`
+    c: vec4<u32>,   // where the bytes start in `tab`
+    f: vec4<f32>,   // strength, spread, 0 (always: see `mul`)
+}
+@group(0) @binding(0) var<storage, read> src: array<u32>;
+@group(0) @binding(1) var<storage, read_write> dst: array<u32>;
+@group(0) @binding(2) var<uniform> dt: Dt;
+@group(0) @binding(3) var<storage, read> tab: array<u32>;
+
+fn mul(a: f32, b: f32) -> f32 {
+    return fma(a, b, dt.f.z);
+}
+
+// `a / b` correctly rounded (see GATHER_WGSL).
+fn div(a: f32, b: f32) -> f32 {
+    let q = a / b;
+    if (q == 0.0 || abs(q) > 3.0e38) {
+        return q;
+    }
+    let bits = bitcast<u32>(q);
+    var best = q;
+    var err = abs(fma(-q, b, a));
+    for (var k = 0u; k < 2u; k = k + 1u) {
+        let c = bitcast<f32>(select(bits - 1u, bits + 1u, k == 1u));
+        let e = abs(fma(-c, b, a));
+        if (e < err || (e == err && (bitcast<u32>(c) & 1u) == 0u)) {
+            best = c;
+            err = e;
+        }
+    }
+    return best;
+}
+
+fn tf(i: u32) -> f32 {
+    return bitcast<f32>(tab[i]);
+}
+
+fn hash32(v: u32) -> u32 {
+    var x = v;
+    x ^= x >> 16u;
+    x *= 0x7feb352du;
+    x ^= x >> 15u;
+    x *= 0x846ca68bu;
+    return x ^ (x >> 16u);
+}
+
+fn hash3(a: u32, b: u32, c: u32) -> u32 {
+    return hash32((a * 0x9E3779B1u) ^ hash32((b * 0x85EBCA6Bu) ^ hash32(c ^ 0x27d4eb2fu)));
+}
+
+fn straight(p: u32) -> vec4<u32> {
+    let r = p & 255u;
+    let g = (p >> 8u) & 255u;
+    let b = (p >> 16u) & 255u;
+    let a = p >> 24u;
+    if (a == 255u || a == 0u) {
+        return vec4<u32>(r, g, b, a);
+    }
+    return vec4<u32>(
+        min((r * 255u + a / 2u) / a, 255u),
+        min((g * 255u + a / 2u) / a, 255u),
+        min((b * 255u + a / 2u) / a, 255u),
+        a);
+}
+
+// `effects::bracket_level` over the levels in `tab`.
+fn bracket(v: f32, t: f32) -> u32 {
+    let base = dt.b.w;
+    let n = dt.b.z;
+    if (v <= tf(base)) {
+        return 0u;
+    }
+    if (v >= tf(base + n - 1u)) {
+        return n - 1u;
+    }
+    var hi = 1u;
+    while (tf(base + hi) < v) {
+        hi = hi + 1u;
+    }
+    let lo = hi - 1u;
+    let frac = div(v - tf(base + lo), tf(base + hi) - tf(base + lo));
+    return select(lo, hi, frac > t);
+}
+
+fn level_bytes(k: u32) -> vec3<u32> {
+    let p = tab[dt.c.x + k];
+    return vec3<u32>(p & 255u, (p >> 8u) & 255u, (p >> 16u) & 255u);
+}
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+    let i = gid.x + gid.y * nwg.x * 256u;
+    if (i >= dt.a.y) { return; }
+    let s = straight(src[i]);
+    if (s.w == 0u) {
+        dst[i] = 0u;
+        return;
+    }
+    var c = vec3<f32>(tf(s.x), tf(s.y), tf(s.z));
+    if (dt.a.w == 0u) {
+        let y = (mul(0.2126, c.x) + mul(0.7152, c.y)) + mul(0.0722, c.z);
+        c = vec3<f32>(y);
+    }
+    let x = i % dt.a.x;
+    let yy = i / dt.a.x;
+    var t = 0.0;
+    if (dt.a.z == 0u) {
+        let n = dt.b.x;
+        t = tf(256u + (yy % n) * n + x % n);
+    } else if (dt.a.z == 1u) {
+        t = f32(hash3(x, yy, dt.b.y) >> 8u) / 16777216.0;
+    } else {
+        let v = mul(0.06711056, f32(x)) + mul(0.00583715, f32(yy));
+        let g = mul(52.9829189, v - floor(v));
+        t = abs(g - floor(g));
+    }
+    t = 0.5 + mul(t - 0.5, dt.f.x);
+    var o = vec3<u32>(0u);
+    if (dt.a.w == 0u) {
+        o = level_bytes(bracket(c.x, t));
+    } else if (dt.a.w == 1u) {
+        o = vec3<u32>(level_bytes(bracket(c.x, t)).x, level_bytes(bracket(c.y, t)).y, level_bytes(bracket(c.z, t)).z);
+    } else {
+        let push = mul(t - 0.5, dt.f.y);
+        let q = c + vec3<f32>(push);
+        var best = 0u;
+        var dist = 3.4028235e38;
+        for (var k = 0u; k < dt.b.z; k = k + 1u) {
+            let w = vec3<f32>(tf(dt.b.w + 3u * k), tf(dt.b.w + 3u * k + 1u), tf(dt.b.w + 3u * k + 2u)) - q;
+            let d = (mul(w.x, w.x) + mul(w.y, w.y)) + mul(w.z, w.z);
+            if (d < dist) {
+                dist = d;
+                best = k;
+            }
+        }
+        o = level_bytes(best);
+    }
+    // `pack_rgb`, then the pixel's own opacity back (`premultiply`).
+    let a = s.w;
+    if (a != 255u) {
+        o = (o * a + vec3<u32>(127u)) / 255u;
+    }
+    dst[i] = o.x | (o.y << 8u) | (o.z << 16u) | (a << 24u);
+}
+"#;
+
 // ---- uniforms ----------------------------------------------------------------------------------
 
 #[repr(C)]
@@ -1344,6 +1498,7 @@ struct Pipelines {
     gather: wgpu::ComputePipeline,
     gravity: wgpu::ComputePipeline,
     morph: wgpu::ComputePipeline,
+    dither: wgpu::ComputePipeline,
     map_from_px: wgpu::ComputePipeline,
     map_scan: wgpu::ComputePipeline,
     map_window: wgpu::ComputePipeline,
@@ -1380,6 +1535,7 @@ fn build_pipelines(device: &wgpu::Device) -> Option<Pipelines> {
         gather: make("inku fx gather", GATHER_WGSL),
         gravity: make("inku fx gravity", GRAVITY_WGSL),
         morph: make("inku fx erosion", MORPH_WGSL),
+        dither: make("inku fx ordered dither", DITHER_WGSL),
         map_from_px: make("inku fx map from pixels", &format!("{MAP_COMMON}{MAP_FROM_PX_WGSL}")),
         map_scan: make("inku fx map scan", &map_scan_source()),
         map_window: make("inku fx map window", &format!("{MAP_COMMON}{MAP_WINDOW_WGSL}")),
@@ -1420,6 +1576,7 @@ enum Plan {
     /// Normal Map or Line Art on float maps (`MAP_*_WGSL`).
     Map(MapPlan),
     Gravity(crate::effects::GravityPlan),
+    Dither(crate::effects::OrderedPlan),
     /// Erosion: its passes (`effects::erosion_passes`), roughness, strength.
     Erosion(Vec<(u32, bool, u32, u32)>, f32, f32),
 }
@@ -1569,6 +1726,15 @@ fn run_mapped(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> O
             }
             let st = staging(&context.device, bytes);
             let readback = guarded(&context.device, || run_erosion(&context, pl, w, h, px, &st, &passes, rough, strength))?;
+            Some((st, readback))
+        }
+        Plan::Dither(plan) => {
+            let bytes = (count as u64).checked_mul(4)?;
+            if bytes > binding_limit || bytes.checked_mul(4)? > MAX_TOTAL_BYTES {
+                return None;
+            }
+            let st = staging(&context.device, bytes);
+            let readback = guarded(&context.device, || run_dither(&context, pl, w, h, px, &st, &plan))?;
             Some((st, readback))
         }
         Plan::Gravity(plan) => {
@@ -1822,6 +1988,7 @@ fn plan_for(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> Opt
             let (passes, rough, strength) = crate::effects::erosion_passes(p);
             Some(Plan::Erosion(passes, rough, strength))
         }
+        EffectKind::Dither => crate::effects::ordered_plan(p).map(Plan::Dither),
         EffectKind::Gravity => Some(Plan::Gravity(crate::effects::gravity_plan(p, w, h))),
         EffectKind::NormalMap => {
             // (`more::run_normal`.)
@@ -2220,6 +2387,43 @@ fn run_gather(
     read_back(context, encoder, &result, pixel_bytes, st.readback.clone())
 }
 
+fn run_dither(context: &GpuContext, pl: &Pipelines, w: usize, h: usize, px: &[u32], st: &Staging, plan: &crate::effects::OrderedPlan) -> Option<wgpu::Buffer> {
+    let count = w * h;
+    let bytes = count as u64 * 4;
+    let mut tab: Vec<u32> = plan.lut.iter().map(|v| v.to_bits()).collect();
+    tab.extend(plan.bayer.1.iter().map(|v| v.to_bits()));
+    let work_at = tab.len() as u32;
+    tab.extend(plan.work.iter().map(|v| v.to_bits()));
+    let out_at = tab.len() as u32;
+    tab.extend(plan.out.iter().map(|&[r, g, b]| u32::from_le_bytes([r, g, b, 0])));
+    #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable)]
+    struct Dt {
+        a: [u32; 4],
+        b: [u32; 4],
+        c: [u32; 4],
+        f: [f32; 4],
+    }
+    let dt = Dt {
+        a: [w as u32, count as u32, plan.pattern, plan.quantiser],
+        b: [plan.bayer.0, plan.seed, plan.out.len() as u32, work_at],
+        c: [out_at, 0, 0, 0],
+        f: [plan.strength, plan.spread, 0.0, 0.0],
+    };
+    let device = &context.device;
+    let storage = wgpu::BufferUsages::STORAGE;
+    let source = buffer(device, "inku fx source", bytes, storage | wgpu::BufferUsages::COPY_DST);
+    let result = buffer(device, "inku fx result", bytes, storage | wgpu::BufferUsages::COPY_SRC);
+    let table = buffer(device, "inku fx dither tables", tab.len() as u64 * 4, storage | wgpu::BufferUsages::COPY_DST);
+    context.queue.write_buffer(&table, 0, bytemuck::cast_slice(&tab));
+    let params = uniform(context, "inku fx dither params", bytemuck::bytes_of(&dt));
+    let group = bind(context, &pl.dither, &[&source, &result, &params, &table]);
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku fx dither encoder") });
+    upload(context, st, px, &mut encoder, &source)?;
+    dispatch(&mut encoder, "inku fx ordered dither", &pl.dither, &group, grid(count, 256));
+    read_back(context, encoder, &result, bytes, st.readback.clone())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_erosion(
     context: &GpuContext,
@@ -2560,6 +2764,38 @@ mod tests {
     }
 
     #[test]
+    fn ordered_dither_matches_the_cpu() {
+        if !device_ready() {
+            return;
+        }
+        let d = |set: &[(&'static str, Value)]| params(EffectKind::Dither, set);
+        for method in [8usize, 10, 11] {
+            for palette in 0..5 {
+                agree(EffectKind::Dither, &d(&[("method", Value::Index(method)), ("palette", Value::Index(palette))]), 0, 0.0);
+            }
+            agree(
+                EffectKind::Dither,
+                &d(&[
+                    ("method", Value::Index(method)),
+                    ("palette", Value::Index(1)),
+                    ("levels", Value::Num(5.0)),
+                    ("gamma", Value::Flag(true)),
+                    ("brightness", Value::Num(12.0)),
+                    ("contrast", Value::Num(-20.0)),
+                    ("strength", Value::Num(140.0)),
+                ]),
+                0,
+                0.0,
+            );
+            agree(EffectKind::Dither, &d(&[("method", Value::Index(method)), ("tones", Value::Num(6.0)), ("dark", Value::Colour([30, 10, 80])), ("bayer", Value::Index(3))]), 0, 0.0);
+        }
+        // (Halftone, error diffusion, big pixels and dithered transparency stay on the CPU.)
+        for set in [&[("method", Value::Index(9))][..], &[("method", Value::Index(0))], &[("method", Value::Index(8)), ("pixel", Value::Num(3.0))]] {
+            assert!(try_run(EffectKind::Dither, &d(set), 701, 503, picture(701, 503)).is_err());
+        }
+    }
+
+    #[test]
     fn erosion_matches_the_cpu() {
         if !device_ready() {
             return;
@@ -2678,6 +2914,8 @@ mod tests {
             (EffectKind::Blur, params(EffectKind::Blur, &[("technique", Value::Index(6))])),
             (EffectKind::RgbShift, params(EffectKind::RgbShift, &[])),
             (EffectKind::Distort, params(EffectKind::Distort, &[])),
+            (EffectKind::Dither, params(EffectKind::Dither, &[("method", Value::Index(8))])),
+            (EffectKind::Dither, params(EffectKind::Dither, &[("method", Value::Index(8)), ("palette", Value::Index(4))])),
             (EffectKind::Erosion, params(EffectKind::Erosion, &[])),
             (EffectKind::Erosion, params(EffectKind::Erosion, &[("radius", Value::Num(12.0)), ("operation", Value::Index(2))])),
             (EffectKind::Gravity, params(EffectKind::Gravity, &[])),
