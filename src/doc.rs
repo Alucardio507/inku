@@ -98,10 +98,12 @@ struct Diff<'a> {
 /// The undo patch for a tile (None if the stroke left it unchanged).
 fn diff_patch(d: &Diff) -> Option<Patch> {
     let r = d.r;
-    let (w, h) = ((r.x1 - r.x0).max(0) as usize, (r.y1 - r.y0).max(0) as usize);
-    if w == 0 || h == 0 {
+    // An empty rectangle (`IRect::EMPTY` spans i32::MIN..MAX) changed nothing; test before
+    // subtracting, which would overflow.
+    if r.x1 <= r.x0 || r.y1 <= r.y0 {
         return None;
     }
+    let (w, h) = ((r.x1 - r.x0) as usize, (r.y1 - r.y0) as usize);
     match d.backup {
         // It was blank: the stroke changed it if anything non-blank is in the box now.
         Backup::Blank => {
@@ -2163,17 +2165,18 @@ impl Doc {
                     tile.touch = changed;
                     mark_render(&mut self.render, self.tw, self.th, idx, damage);
                 }
-                // Same as the base: undo what an earlier preview did here, if anything.
+                // Same as the base: undo what an earlier preview did here, if anything, and
+                // take the tile out of the open stroke (as `abort_stroke` does), so keeping
+                // this preview leaves it alone.
                 None => {
-                    let Some(tile) = tile else { continue };
-                    let original = match &tile.backup {
+                    let Some(t) = tile.as_mut() else { continue };
+                    let damage = std::mem::replace(&mut t.touch, IRect::EMPTY);
+                    match std::mem::replace(&mut t.backup, Backup::None) {
                         Backup::None => continue,
-                        Backup::Copy(c) => c.clone(),
-                        Backup::Blank => Arc::new(vec![0; TILE_PIX]),
-                    };
-                    let damage = std::mem::replace(&mut tile.touch, IRect::EMPTY);
+                        Backup::Copy(before) => t.pix = before,
+                        Backup::Blank => *tile = None,
+                    }
                     if damage.x1 > damage.x0 && damage.y1 > damage.y0 {
-                        tile.pix = original;
                         mark_render(&mut self.render, self.tw, self.th, idx, damage);
                     }
                 }
@@ -4476,6 +4479,36 @@ mod tests {
             assert!(!got.show_prepared(&base, base.prepare(&a).unwrap()));
             assert_eq!(got.read_pixels().2, kept);
         }
+    }
+
+    /// A preview that leaves a tile as the base had it, after an earlier preview changed that
+    /// tile, and is then kept: the tile is no part of the edit (this used to end the stroke
+    /// with an empty touch rectangle, an overflow in debug builds).
+    #[test]
+    fn kept_preview_after_a_tile_went_back_to_the_base() {
+        let start = || {
+            let mut d = Doc::new(600, 300);
+            d.begin_stroke();
+            d.fill_rect(IRect { x0: 0, y0: 0, x1: 600, y1: 300 }, INK);
+            d.end_stroke();
+            d
+        };
+        let (w, h, original) = start().read_pixels();
+        // `a` changes the left and right tiles, `b` only the left one.
+        let a: Vec<u32> = (0..w * h).map(|i| if i % w < 50 || i % w > 550 { 0xff00_80ff } else { original[i] }).collect();
+        let b: Vec<u32> = (0..w * h).map(|i| if i % w < 50 { 0xff00_80ff } else { original[i] }).collect();
+        let mut want = start();
+        assert!(want.write_pixels_open(&b));
+        let mut got = start();
+        let base = got.preview_base();
+        assert!(got.show_prepared(&base, base.prepare(&a).unwrap()));
+        assert!(got.show_prepared(&base, base.prepare(&b).unwrap()));
+        assert_eq!(got.end_stroke(), want.end_stroke());
+        assert_eq!(got.read_pixels().2, b);
+        assert!(got.undo());
+        assert_eq!(got.read_pixels().2, original);
+        assert!(got.redo());
+        assert_eq!(got.read_pixels().2, b);
     }
 }
 
