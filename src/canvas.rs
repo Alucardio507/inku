@@ -35,7 +35,7 @@ use std::sync::Arc;
 pub(crate) const PEN_PRIORITY_US: i64 = 800_000;
 const ZOOM_SPEED: f64 = 0.2; // per wheel notch, exponential
 const BRUSH_SPEED: f64 = 0.15; // Ctrl+wheel, per notch, exponential
-const ROLL_STEP: f64 = 3.0; // Ctrl+Shift+wheel, degrees per notch
+const ROLL_STEP: f64 = 5.0; // Ctrl+Shift+wheel, degrees per notch
 /// Ctrl+Alt+drag brush resize: how far (screen px) the pointer travels from the brush's centre
 /// to go from the smallest to the biggest brush. A share of the window, within these bounds.
 const RESIZE_SPAN_MIN: f64 = 140.0;

@@ -373,6 +373,11 @@ impl Shared {
         if std::env::var_os("INKU_GPU_CANVAS").is_some_and(|v| v == "0") {
             return None;
         }
+        // GDK may only be asked from GTK's own thread. (The app builds this there; a test on
+        // another thread, with GTK started elsewhere, would get NULL dmabuf formats back.)
+        if !gtk4::is_initialized_main_thread() {
+            return None;
+        }
         let display = gdk::Display::default()?;
         if !SharedFormat::RGBA16F.importable(&display) {
             crate::log::note("living background: GTK cannot import half-float dmabufs; reading pictures back");
