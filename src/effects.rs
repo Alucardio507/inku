@@ -16,6 +16,7 @@
 use crate::compute::par_chunks;
 
 mod more;
+pub(crate) use more::palette_colours;
 
 // ---- settings ------------------------------------------------------------------------------
 
@@ -343,6 +344,14 @@ impl EffectKind {
         // Optional GPU fast path (blur and the pointwise colour effects); `None` = run the CPU kernel.
         if let Some(out) = crate::gpu_fx::try_run(self, p, w, h, &px) {
             return out;
+        }
+        self.run_cpu(p, w, h, px)
+    }
+
+    /// The reference implementation on the CPU (`run` without the GPU fast path).
+    pub(crate) fn run_cpu(self, p: &Params, w: usize, h: usize, px: Vec<u32>) -> Vec<u32> {
+        if w == 0 || h == 0 || px.len() != w * h {
+            return px;
         }
         match self {
             EffectKind::Blur => run_blur(p, w, h, px),
@@ -768,6 +777,12 @@ fn hash32(mut x: u32) -> u32 {
     x ^= x >> 15;
     x = x.wrapping_mul(0x846c_a68b);
     x ^ (x >> 16)
+}
+
+/// A hash for test pictures elsewhere (`gpu_fx`).
+#[cfg(test)]
+pub(crate) fn tests_hash(a: u32, b: u32) -> u32 {
+    hash3(a, b, 0)
 }
 
 fn hash3(a: u32, b: u32, c: u32) -> u32 {
@@ -1288,7 +1303,7 @@ enum Pattern {
 }
 
 /// Bayer's matrix of size `n` (a power of two), as thresholds strictly between 0 and 1.
-fn bayer_matrix(n: usize) -> Vec<f32> {
+pub(crate) fn bayer_matrix(n: usize) -> Vec<f32> {
     let mut m = vec![0u32; 1];
     let mut size = 1;
     while size < n {

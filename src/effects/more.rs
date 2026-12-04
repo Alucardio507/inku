@@ -686,9 +686,11 @@ fn nearest(palette: &[[f32; 3]], c: [f32; 3]) -> usize {
     best.0
 }
 
-pub fn run_palette(p: &Params, w: usize, _h: usize, px: Vec<u32>) -> Vec<u32> {
+/// The colours the Palette effect maps to (0..255 each): a fixed palette, or `count` colours
+/// picked from the image. (Shared with the GPU path, which only does the per-pixel part.)
+pub(crate) fn palette_colours(p: &Params, px: &[u32]) -> Vec<[f32; 3]> {
     let fixed = |list: &[[u8; 3]]| -> Vec<[f32; 3]> { list.iter().map(|c| [c[0] as f32, c[1] as f32, c[2] as f32]).collect() };
-    let palette = match p.index("palette") {
+    match p.index("palette") {
         1 => fixed(GAME_BOY),
         2 => fixed(CGA),
         3 => fixed(PICO8),
@@ -696,8 +698,12 @@ pub fn run_palette(p: &Params, w: usize, _h: usize, px: Vec<u32>) -> Vec<u32> {
         5 => fixed(C64),
         6 => fixed(SWEETIE),
         7 => fixed(BLACK_WHITE),
-        _ => adaptive_palette(&px, p.num("count").round().max(2.0) as usize),
-    };
+        _ => adaptive_palette(px, p.num("count").round().max(2.0) as usize),
+    }
+}
+
+pub fn run_palette(p: &Params, w: usize, _h: usize, px: Vec<u32>) -> Vec<u32> {
+    let palette = palette_colours(p, &px);
     let spread = (p.num("dither") / 100.0) as f32 * 64.0;
     let bayer = bayer_matrix(4);
     let mut out = px.clone();

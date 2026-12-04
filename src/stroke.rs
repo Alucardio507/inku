@@ -2768,6 +2768,9 @@ mod tests {
         let style = Tool::Pen.style().with_opacity(0.1).scaled(8.0).with_brush(&BrushOpts { roundness: 1.0, hardness: 0.0, size_pressure: false, ..BrushOpts::default() });
         let mut s = Stroke::new(style);
         s.add(&mut d, 100.0, 100.0, 1.0);
+        // (With a compute device ready, which another test may have started, this brush is on
+        // the GPU and its pixels arrive asynchronously.)
+        s.finish(&mut d);
         let row: Vec<i32> = (40..=100).map(|x| alpha_at(&d, x, 100) as i32).collect();
         assert!(row.windows(2).all(|w| (w[1] - w[0]).abs() <= 3), "{row:?}");
         assert!(*row.last().unwrap() >= 24 && row[0] <= 1, "{row:?}");

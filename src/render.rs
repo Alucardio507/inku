@@ -531,6 +531,11 @@ struct GpuAhead {
     tiles: HashSet<(u64, usize)>,
     /// Ahead tiles painted since the last pass: their zoomed-out pictures need reducing again.
     painted: HashSet<(u64, usize)>,
+    /// Ahead tiles whose zoomed-out picture at this mip factor was reduced from the resident
+    /// copy after its last paint (`reduce_painted`). It already shows what the readback brings,
+    /// so when the readback lands only its bookkeeping follows the document: reducing it again
+    /// cost a large brush up to a millisecond of the UI thread per frame.
+    reduced: HashMap<(u64, usize), u8>,
 }
 
 /// Revision recorded for a resident copy of a tile the document does not have yet (a GPU stroke
@@ -663,6 +668,7 @@ impl TileTextureCache {
                 if let Some(code) = crate::gpu_canvas::GpuCanvas::slot_code(slot) {
                     table[tile_index] = code;
                     self.ahead.painted.insert((layer_id, tile_index));
+                    self.ahead.reduced.remove(&(layer_id, tile_index));
                 }
             }
             if let Some(entry) = self.textures.get_mut(&key0) {
@@ -832,6 +838,7 @@ impl TileTextureCache {
     /// the document agree again.
     pub(crate) fn gpu_stroke_ended(&mut self) {
         self.ahead.tiles.clear();
+        self.ahead.reduced.clear();
     }
 
     /// Reduce the zoomed-out pictures of tiles a GPU stroke painted since the last pass, from
@@ -866,6 +873,7 @@ impl TileTextureCache {
         }
         if !targets.is_empty() && gpu.reduce_resident(&targets, &sources, mip_factor as u32) {
             for ((key, revision, serial), slot) in keys.into_iter().zip(targets) {
+                self.ahead.reduced.insert((key.layer_id, key.tile_index), mip_factor);
                 self.textures.insert(key, CachedTexture { revision, serial, used: self.tick, texture: TileTex::Gpu(slot) });
             }
         }
@@ -926,7 +934,10 @@ impl TileTextureCache {
         self.view_signature = None;
         self.tile_mode = false;
         self.mip_factor = 1;
-        self.smooth = false;
+        // (`smooth` is kept: it is the canvas's filter, not per document. The resident tiles a
+        // GPU stroke paints are keyed with it; a stroke begun before the next pass set it back
+        // stored them under the other value, the frame after could not find them, and their
+        // dabs never reached the resident copies: tiles left wrong until the stroke ended.)
         self.gpu_mips = false;
     }
 
@@ -1118,7 +1129,18 @@ impl TileTextureCache {
                     CachedTexture { revision: job.revision, serial: job.serial, used: self.tick, texture: TileTex::Gpu(slot.clone()) },
                 );
                 if factor > 1 {
-                    from_resident.push((job, slot));
+                    // Already reduced from this very copy since its last paint: the picture is
+                    // current, only its bookkeeping follows the document.
+                    let current = self.ahead.reduced.get(&(key0.layer_id, key0.tile_index)) == Some(&factor);
+                    match self.textures.get_mut(&job.key) {
+                        Some(entry) if current && matches!(entry.texture, TileTex::Gpu(_)) => {
+                            entry.revision = job.revision;
+                            entry.serial = job.serial;
+                            entry.used = self.tick;
+                            self.prepared.remove(&job.key);
+                        }
+                        _ => from_resident.push((job, slot)),
+                    }
                 }
                 continue;
             }
