@@ -288,6 +288,11 @@ fn box_row(inp: &[f32], out: &mut [f32], r: usize) {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn tests_gauss_f32(src: &[f32], w: usize, h: usize, sigma: f64) -> Vec<f32> {
+    gauss_f32(src, w, h, sigma)
+}
+
 /// A gaussian-ish blur of a map (three box blurs).
 fn gauss_f32(src: &[f32], w: usize, h: usize, sigma: f64) -> Vec<f32> {
     let mut img = src.to_vec();

@@ -222,6 +222,9 @@ const SCENARIOS: &[Scenario] = &[
     Scenario { name: "fx-zoom", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::EffectPreview(EffectKind::Blur, &[("technique", Value::Index(5))]) },
     Scenario { name: "fx-spin", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::EffectPreview(EffectKind::Blur, &[("technique", Value::Index(6))]) },
     Scenario { name: "fx-rgb-shift", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::EffectPreview(EffectKind::RgbShift, &[]) },
+    Scenario { name: "fx-normal-map", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::EffectPreview(EffectKind::NormalMap, &[("smooth", Value::Num(4.0))]) },
+    Scenario { name: "fx-line-art", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::EffectPreview(EffectKind::LineArt, &[]) },
+    Scenario { name: "fx-line-art-dog", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::EffectPreview(EffectKind::LineArt, &[("method", Value::Index(1))]) },
     Scenario { name: "fx-distort", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::EffectPreview(EffectKind::Distort, &[]) },
 ];
 

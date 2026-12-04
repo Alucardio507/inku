@@ -779,6 +779,12 @@ fn hash32(mut x: u32) -> u32 {
     x ^ (x >> 16)
 }
 
+/// `more::gauss_f32`, for the GPU map blur's test (`gpu_fx`).
+#[cfg(test)]
+pub(crate) fn tests_gauss_f32(src: &[f32], w: usize, h: usize, sigma: f64) -> Vec<f32> {
+    more::tests_gauss_f32(src, w, h, sigma)
+}
+
 /// A hash for test pictures elsewhere (`gpu_fx`).
 #[cfg(test)]
 pub(crate) fn tests_hash(a: u32, b: u32) -> u32 {

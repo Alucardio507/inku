@@ -577,10 +577,25 @@ const TAU_HI: f32 = 6.28318548202514648438;
 const TAU_LO: f32 = -1.74845553146951715461e-7;
 
 // `a / b` correctly rounded, as on the CPU (the shader's own division may be a reciprocal
-// multiplication, a unit in the last place off).
+// multiplication, a unit in the last place off): of the shader's quotient and its two neighbours,
+// the one whose exact remainder (`fma`) is smallest (a tie goes to the even one).
 fn div(a: f32, b: f32) -> f32 {
     let q = a / b;
-    return q + fma(-q, b, a) / b;
+    if (q == 0.0 || abs(q) > 3.0e38) {
+        return q;
+    }
+    let bits = bitcast<u32>(q);
+    var best = q;
+    var err = abs(fma(-q, b, a));
+    for (var k = 0u; k < 2u; k = k + 1u) {
+        let c = bitcast<f32>(select(bits - 1u, bits + 1u, k == 1u));
+        let e = abs(fma(-c, b, a));
+        if (e < err || (e == err && (bitcast<u32>(c) & 1u) == 0u)) {
+            best = c;
+            err = e;
+        }
+    }
+    return best;
 }
 
 // The sine of a wide argument (Distort's waves reach tens of radians, where the GPU's own sine
@@ -711,6 +726,318 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
 }
 "#;
 
+/// The float-map effects (Normal Map, Line Art): a height or brightness map per pixel, blurred
+/// and differentiated, then turned back into pixels. Mirrors `effects::more::run_normal` /
+/// `run_lineart` and their helpers (`gauss_f32`, `box_row`, `max_row`). Every shader below starts
+/// with `MAP_COMMON`.
+const MAP_COMMON: &str = r#"
+struct Mp {
+    head: vec4<u32>,   // x = width, y = height, z = pixel count, w = mode
+    g: vec4<u32>,      // per stage
+    f0: vec4<f32>,
+    f1: vec4<f32>,
+    f2: vec4<f32>,     // (w is always 0: see `mul`)
+}
+
+// `a * b` rounded on its own, as on the CPU: `fma` with a zero the compiler cannot see, so the
+// product is never fused into the next addition (which would round the sum differently).
+fn mul(a: f32, b: f32) -> f32 {
+    return fma(a, b, mp.f2.w);
+}
+
+// The square root correctly rounded (one correction step).
+fn sqrt_cr(x: f32) -> f32 {
+    let s = sqrt(x);
+    if (s == 0.0) {
+        return s;
+    }
+    return s + div(fma(-s, s, x), 2.0 * s);
+}
+
+// `a / b` correctly rounded, as on the CPU: of the shader's quotient and its two neighbours,
+// the one whose exact remainder (`fma`) is smallest (a tie goes to the even one).
+fn div(a: f32, b: f32) -> f32 {
+    let q = a / b;
+    if (q == 0.0 || abs(q) > 3.0e38) {
+        return q;
+    }
+    let bits = bitcast<u32>(q);
+    var best = q;
+    var err = abs(fma(-q, b, a));
+    for (var k = 0u; k < 2u; k = k + 1u) {
+        let c = bitcast<f32>(select(bits - 1u, bits + 1u, k == 1u));
+        let e = abs(fma(-c, b, a));
+        if (e < err || (e == err && (bitcast<u32>(c) & 1u) == 0u)) {
+            best = c;
+            err = e;
+        }
+    }
+    return best;
+}
+
+fn luma8(r: u32, g: u32, b: u32) -> u32 {
+    return (54u * r + 183u * g + 18u * b) / 255u;
+}
+
+fn b8(v: f32) -> u32 {
+    return u32(floor(mul(clamp(v, 0.0, 1.0), 255.0) + 0.5));
+}
+
+// `more::from_f`: straight colour and opacity (0..1) to a premultiplied pixel.
+fn from_f(c: vec3<f32>, a: f32) -> u32 {
+    let al = b8(a);
+    var o = vec3<u32>(b8(c.x), b8(c.y), b8(c.z));
+    if (al != 255u) {
+        o = (o * al + vec3<u32>(127u)) / 255u;
+    }
+    return o.x | (o.y << 8u) | (o.z << 16u) | (al << 24u);
+}
+
+fn index(gid: vec3<u32>, nwg: vec3<u32>) -> u32 {
+    return gid.x + gid.y * nwg.x * 256u;
+}
+"#;
+
+/// Pixels to a map. mode 0 = luma, 1..4 = red, green, blue, opacity (Normal Map's sources, of
+/// the premultiplied bytes); 5 = Line Art's brightness on white paper.
+const MAP_FROM_PX_WGSL: &str = r#"
+@group(0) @binding(0) var<storage, read> px: array<u32>;
+@group(0) @binding(1) var<storage, read_write> out: array<f32>;
+@group(0) @binding(2) var<uniform> mp: Mp;
+// i / 255 for i in 0..=510, worked out on the CPU (one last-digit difference in a height turns a
+// flat slope's exact 127.5 into 127).
+@group(0) @binding(3) var<storage, read> over255: array<f32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+    let i = index(gid, nwg);
+    if (i >= mp.head.z) { return; }
+    let p = px[i];
+    let r = p & 255u;
+    let g = (p >> 8u) & 255u;
+    let b = (p >> 16u) & 255u;
+    let a = p >> 24u;
+    var v = 0u;
+    switch mp.head.w {
+        case 0u: { v = luma8(r, g, b); }
+        case 1u: { v = r; }
+        case 2u: { v = g; }
+        case 3u: { v = b; }
+        case 4u: { v = a; }
+        default: {
+            out[i] = min(over255[luma8(r, g, b) + 255u - a], 1.0);
+            return;
+        }
+    }
+    out[i] = over255[v];
+}
+"#;
+
+/// `more::box_row`, step 1: the running sum of every row (g.y = 0) or column (g.y = 1), one
+/// thread per line, added in the CPU's order (the CPU differences a float prefix sum, and its
+/// rounding is part of the result). `pre` at a pixel holds the sum up to and including it. The
+/// loads come sixteen at a time (`MAP_SCAN_BODY`, unrolled) so they do not wait on the sums.
+const MAP_SCAN_WGSL: &str = r#"
+@group(0) @binding(0) var<storage, read> src: array<f32>;
+@group(0) @binding(1) var<storage, read_write> pre: array<f32>;
+@group(0) @binding(2) var<uniform> mp: Mp;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = mp.head.x;
+    var n = w;
+    var lines = mp.head.y;
+    var step = 1u;
+    var base = gid.x * w;
+    if (mp.g.y == 1u) {
+        n = mp.head.y;
+        lines = w;
+        step = w;
+        base = gid.x;
+    }
+    if (gid.x >= lines) { return; }
+    var acc = 0.0;
+    var i = 0u;
+    for (; i + 16u <= n; i = i + 16u) {
+        let at = base + i * step;
+MAP_SCAN_BODY
+    }
+    for (; i < n; i = i + 1u) {
+        let at = base + i * step;
+        acc = acc + src[at];
+        pre[at] = acc;
+    }
+}
+"#;
+
+/// `more::box_row`, step 2: every pixel's window, radius g.x, from the running sums.
+const MAP_WINDOW_WGSL: &str = r#"
+@group(0) @binding(0) var<storage, read> src: array<f32>;
+@group(0) @binding(1) var<storage, read> pre: array<f32>;
+@group(0) @binding(2) var<storage, read_write> dst: array<f32>;
+@group(0) @binding(3) var<uniform> mp: Mp;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+    let idx = index(gid, nwg);
+    if (idx >= mp.head.z) { return; }
+    let w = mp.head.x;
+    var pos = idx % w;
+    var n = w;
+    var step = 1u;
+    if (mp.g.y == 1u) {
+        pos = idx / w;
+        n = mp.head.y;
+        step = w;
+    }
+    let base = idx - pos * step;
+    let r = i32(mp.g.x);
+    let lastc = i32(n) - 1;
+    let lo = i32(pos) - r;
+    let hi = i32(pos) + r;
+    let lo_c = max(lo, 0);
+    let hi_c = min(hi, lastc);
+    // (CPU: pre[hi_c + 1] - pre[lo_c], its pre[0] being 0.)
+    var below = 0.0;
+    if (lo_c > 0) {
+        below = pre[base + u32(lo_c - 1) * step];
+    }
+    var sum = pre[base + u32(hi_c) * step] - below;
+    if (lo < 0) {
+        sum = sum + mul(src[base], f32(-lo));
+    }
+    if (hi > lastc) {
+        sum = sum + mul(src[base + u32(lastc) * step], f32(hi - lastc));
+    }
+    dst[idx] = div(sum, f32(2 * r + 1));
+}
+"#;
+
+/// `MAP_SCAN_WGSL` with its loop body unrolled: sixteen loads, then their sums.
+fn map_scan_source() -> String {
+    let mut body = String::new();
+    for k in 0..16 {
+        body.push_str(&format!("        let v{k} = src[at + {k}u * step];\n"));
+    }
+    for k in 0..16 {
+        body.push_str(&format!("        acc = acc + v{k};\n        pre[at + {k}u * step] = acc;\n"));
+    }
+    format!("{MAP_COMMON}{}", MAP_SCAN_WGSL.replace("MAP_SCAN_BODY\n", &body))
+}
+
+/// `more::max_row` along every row (g.y = 0) or column (g.y = 1), radius g.x.
+const MAP_MAX_WGSL: &str = r#"
+@group(0) @binding(0) var<storage, read> src: array<f32>;
+@group(0) @binding(1) var<storage, read_write> dst: array<f32>;
+@group(0) @binding(2) var<uniform> mp: Mp;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+    let i = index(gid, nwg);
+    if (i >= mp.head.z) { return; }
+    let w = mp.head.x;
+    let x = i % w;
+    let y = i / w;
+    var pos = x;
+    var n = w;
+    var stride = 1u;
+    if (mp.g.y == 1u) {
+        pos = y;
+        n = mp.head.y;
+        stride = w;
+    }
+    let lo = pos - min(pos, mp.g.x);
+    let hi = min(pos + mp.g.x, n - 1u);
+    var m = 0.0;
+    for (var k = lo; k <= hi; k = k + 1u) {
+        m = max(m, src[i - pos * stride + k * stride]);
+    }
+    dst[i] = m;
+}
+"#;
+
+/// Line Art's edge strength: mode 0 = Sobel of `a`, 1 = difference of the two Gaussians `a`, `b`;
+/// then `((e - f0.x) / f0.y).clamp(0, 1)` (f0 = threshold - band, 2 * band).
+const MAP_EDGE_WGSL: &str = r#"
+@group(0) @binding(0) var<storage, read> a: array<f32>;
+@group(0) @binding(1) var<storage, read> b: array<f32>;
+@group(0) @binding(2) var<storage, read_write> dst: array<f32>;
+@group(0) @binding(3) var<uniform> mp: Mp;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+    let i = index(gid, nwg);
+    if (i >= mp.head.z) { return; }
+    var e = 0.0;
+    if (mp.head.w == 0u) {
+        let w = mp.head.x;
+        let h = mp.head.y;
+        let x = i % w;
+        let y = i / w;
+        let xm = x - min(x, 1u);
+        let xp = min(x + 1u, w - 1u);
+        let ym = y - min(y, 1u);
+        let yp = min(y + 1u, h - 1u);
+        let dx = (a[ym * w + xp] + 2.0 * a[y * w + xp] + a[yp * w + xp]) - (a[ym * w + xm] + 2.0 * a[y * w + xm] + a[yp * w + xm]);
+        let dy = (a[yp * w + xm] + 2.0 * a[yp * w + x] + a[yp * w + xp]) - (a[ym * w + xm] + 2.0 * a[ym * w + x] + a[ym * w + xp]);
+        e = sqrt_cr(mul(dx, dx) + mul(dy, dy)) / 4.0;
+    } else {
+        e = mul(abs(a[i] - b[i]), 3.0);
+    }
+    dst[i] = clamp(div(e - mp.f0.x, mp.f0.y), 0.0, 1.0);
+}
+"#;
+
+/// Maps back to pixels. mode 0 = Normal Map (the height in `src`, g.x = invert; f0 = (strength,
+/// flip)); 1 = Line Art (the line strength in `src`, g.x = transparent paper; f1 = ink,
+/// f2 = paper).
+const MAP_TO_PX_WGSL: &str = r#"
+@group(0) @binding(0) var<storage, read> src: array<f32>;
+@group(0) @binding(1) var<storage, read_write> px: array<u32>;
+@group(0) @binding(2) var<uniform> mp: Mp;
+
+fn height(i: u32) -> f32 {
+    if (mp.g.x == 1u) {
+        return 1.0 - src[i];
+    }
+    return src[i];
+}
+
+fn enc(v: f32, len: f32) -> u32 {
+    return u32(clamp(floor(mul(div(v, len) * 0.5 + 0.5, 255.0) + 0.5), 0.0, 255.0));
+}
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+    let i = index(gid, nwg);
+    if (i >= mp.head.z) { return; }
+    if (mp.head.w == 0u) {
+        let w = mp.head.x;
+        let h = mp.head.y;
+        let x = i % w;
+        let y = i / w;
+        let xm = x - min(x, 1u);
+        let xp = min(x + 1u, w - 1u);
+        let ym = y - min(y, 1u);
+        let yp = min(y + 1u, h - 1u);
+        let dx = (height(ym * w + xp) + 2.0 * height(y * w + xp) + height(yp * w + xp)) - (height(ym * w + xm) + 2.0 * height(y * w + xm) + height(yp * w + xm));
+        let dy = (height(yp * w + xm) + 2.0 * height(yp * w + x) + height(yp * w + xp)) - (height(ym * w + xm) + 2.0 * height(ym * w + x) + height(ym * w + xp));
+        let nx = mul(-dx, mp.f0.x);
+        let ny = mul(dy, mp.f0.x) * mp.f0.y;
+        let len = sqrt_cr(mul(nx, nx) + mul(ny, ny) + 1.0);
+        px[i] = enc(nx, len) | (enc(ny, len) << 8u) | (enc(1.0, len) << 16u) | (255u << 24u);
+    } else {
+        let t = src[i];
+        if (mp.g.x == 1u) {
+            px[i] = from_f(mp.f1.xyz, t);
+        } else {
+            let d = mp.f1.xyz - mp.f2.xyz;
+            px[i] = from_f(mp.f2.xyz + vec3<f32>(mul(d.x, t), mul(d.y, t), mul(d.z, t)), 1.0);
+        }
+    }
+}
+"#;
+
 // ---- uniforms ----------------------------------------------------------------------------------
 
 #[repr(C)]
@@ -734,6 +1061,16 @@ struct PointParams {
     f1: [f32; 4],
     c0: [f32; 4],
     c1: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct MapParams {
+    head: [u32; 4],
+    g: [u32; 4],
+    f0: [f32; 4],
+    f1: [f32; 4],
+    f2: [f32; 4],
 }
 
 #[repr(C)]
@@ -775,6 +1112,12 @@ struct Pipelines {
     point: wgpu::ComputePipeline,
     neigh: wgpu::ComputePipeline,
     gather: wgpu::ComputePipeline,
+    map_from_px: wgpu::ComputePipeline,
+    map_scan: wgpu::ComputePipeline,
+    map_window: wgpu::ComputePipeline,
+    map_max: wgpu::ComputePipeline,
+    map_edge: wgpu::ComputePipeline,
+    map_to_px: wgpu::ComputePipeline,
 }
 
 static PIPELINES: OnceLock<Option<Pipelines>> = OnceLock::new();
@@ -803,6 +1146,12 @@ fn build_pipelines(device: &wgpu::Device) -> Option<Pipelines> {
         point: make("inku fx pointwise", POINT_WGSL),
         neigh: make("inku fx neighbourhood", NEIGH_WGSL),
         gather: make("inku fx gather", GATHER_WGSL),
+        map_from_px: make("inku fx map from pixels", &format!("{MAP_COMMON}{MAP_FROM_PX_WGSL}")),
+        map_scan: make("inku fx map scan", &map_scan_source()),
+        map_window: make("inku fx map window", &format!("{MAP_COMMON}{MAP_WINDOW_WGSL}")),
+        map_max: make("inku fx map max", &format!("{MAP_COMMON}{MAP_MAX_WGSL}")),
+        map_edge: make("inku fx map edge", &format!("{MAP_COMMON}{MAP_EDGE_WGSL}")),
+        map_to_px: make("inku fx map to pixels", &format!("{MAP_COMMON}{MAP_TO_PX_WGSL}")),
     };
     if pollster::block_on(scope.pop()).is_some() {
         crate::log::warn("GPU layer effects unavailable (shader validation failed); using the CPU effects");
@@ -834,6 +1183,26 @@ enum Plan {
     Neigh { pre: Option<u32>, pre_f: [f32; 4], radii: Option<Vec<u32>>, post: NeighParams },
     /// Bilinear sampling (`GATHER_WGSL`), with its offsets / per-step turns.
     Gather { ga: GatherParams, table: Vec<(f32, f32)> },
+    /// Normal Map or Line Art on float maps (`MAP_*_WGSL`).
+    Map(MapPlan),
+}
+
+/// What `run_map` does: the map taken from the pixels, the Gaussians (box radii) applied to it,
+/// then Normal Map's encoding or Line Art's edges, thickening and colours.
+struct MapPlan {
+    /// `MAP_FROM_PX_WGSL` mode.
+    source: u32,
+    /// Normal Map: smoothing; Line Art (Sobel): smoothing before the edges; Line Art (DoG): the
+    /// first of the two Gaussians.
+    boxes_a: Vec<u32>,
+    /// Line Art (DoG): the second Gaussian (`None`: not DoG).
+    boxes_b: Option<Vec<u32>>,
+    /// Line Art: the edge strength step (threshold - band, 2 * band); `None` = Normal Map.
+    edge: Option<[f32; 2]>,
+    /// Line Art: thickening radius.
+    thick: u32,
+    /// The last step (`MAP_TO_PX_WGSL`).
+    out: MapParams,
 }
 
 /// Run `kind` on the GPU if it is supported and worthwhile; `None` means "use the CPU kernel".
@@ -955,6 +1324,18 @@ fn run_mapped(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> O
                 let readback = guarded(&context.device, || run_neigh(&context, pl, w, h, px, &st, pre, pre_f, radii.as_deref(), post))?;
                 Some((st, readback))
             }
+        }
+        Plan::Map(plan) => {
+            let bytes = (count as u64).checked_mul(4)?;
+            let longest = w.max(h);
+            if longest.div_ceil(64) > 65_535 || bytes > binding_limit
+                || bytes.checked_mul(8)? > MAX_TOTAL_BYTES
+            {
+                return None;
+            }
+            let st = staging(&context.device, bytes);
+            let readback = guarded(&context.device, || run_map(&context, pl, w, h, px, &st, &plan))?;
+            Some((st, readback))
         }
         Plan::Gather { ga, table } => {
             let bytes = (count as u64).checked_mul(4)?;
@@ -1182,6 +1563,53 @@ fn plan_for(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> Opt
             };
             Some(Plan::Gather { ga, table: Vec::new() })
         }
+        EffectKind::NormalMap => {
+            // (`more::run_normal`.)
+            let smooth = p.num("smooth");
+            let boxes_a = if smooth > 0.0 { gaussian_radii_raw(smooth) } else { Vec::new() };
+            Some(Plan::Map(MapPlan {
+                source: p.index("source").min(4) as u32,
+                boxes_a,
+                boxes_b: None,
+                edge: None,
+                thick: 0,
+                out: MapParams {
+                    head: [0; 4],
+                    g: [u32::from(p.flag("invert")), 0, 0, 0],
+                    f0: [p.num("strength") as f32 / 8.0, if p.flag("flip") { -1.0 } else { 1.0 }, 0.0, 0.0],
+                    f1: [0.0; 4],
+                    f2: [0.0; 4],
+                },
+            }))
+        }
+        EffectKind::LineArt => {
+            // (`more::run_lineart`.)
+            let smooth = p.num("smooth");
+            let sensitivity = (p.num("sensitivity") / 100.0) as f32;
+            let (boxes_a, boxes_b) = if p.index("method") == 0 {
+                (if smooth > 0.0 { gaussian_radii_raw(smooth) } else { Vec::new() }, None)
+            } else {
+                let s1 = 0.8 + smooth * 0.5;
+                (gaussian_radii_raw(s1), Some(gaussian_radii_raw(s1 * 1.6)))
+            };
+            let threshold = 0.5 * (1.0 - sensitivity) + 0.02;
+            let band = ((p.num("softness") / 100.0) as f32 * threshold).max(1e-4);
+            let rgb = |c: [u8; 3]| [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, 0.0];
+            Some(Plan::Map(MapPlan {
+                source: 5,
+                boxes_a,
+                boxes_b,
+                edge: Some([threshold - band, 2.0 * band]),
+                thick: (p.num("thickness").round().max(1.0) as u32 - 1).min(64),
+                out: MapParams {
+                    head: [0, 0, 0, 1],
+                    g: [u32::from(p.flag("clear")), 0, 0, 0],
+                    f0: [0.0; 4],
+                    f1: rgb(p.colour("ink")),
+                    f2: rgb(p.colour("paper")),
+                },
+            }))
+        }
         EffectKind::Sharpen => Some(Plan::Neigh {
             pre: None,
             pre_f: [0.0; 4],
@@ -1215,6 +1643,12 @@ fn plan_for(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> Opt
 /// nothing).
 fn gaussian_radii(sigma: f64) -> Vec<u32> {
     crate::effects::gaussian_boxes(sigma).into_iter().filter(|&r| r > 0).map(|r| r.min(1 << 20) as u32).collect()
+}
+
+/// The box radii of `more::gauss_f32` (zero ones included: it skips them itself, and so does
+/// `run_map`).
+fn gaussian_radii_raw(sigma: f64) -> Vec<u32> {
+    crate::effects::gaussian_boxes(sigma).into_iter().map(|r| r.min(1 << 20) as u32).collect()
 }
 
 /// Run `f` with validation and out-of-memory error scopes open, so a device problem becomes a
@@ -1526,6 +1960,86 @@ fn run_gather(
     read_back(context, encoder, &result, pixel_bytes, st.readback.clone())
 }
 
+/// Normal Map / Line Art: see `MapPlan`.
+fn run_map(context: &GpuContext, pl: &Pipelines, w: usize, h: usize, px: &[u32], st: &Staging, plan: &MapPlan) -> Option<wgpu::Buffer> {
+    let count = w * h;
+    let bytes = count as u64 * 4;
+    let device = &context.device;
+    let storage = wgpu::BufferUsages::STORAGE;
+    let source = buffer(device, "inku fx source", bytes, storage | wgpu::BufferUsages::COPY_DST);
+    let result = buffer(device, "inku fx result", bytes, storage | wgpu::BufferUsages::COPY_SRC);
+    let map = |label: &str| buffer(device, label, bytes, storage | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST);
+    let (a, b, c, tmp) = (map("inku fx map A"), map("inku fx map B"), map("inku fx map C"), map("inku fx map tmp"));
+    let mut keep: Vec<(wgpu::Buffer, wgpu::BindGroup)> = Vec::new();
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku fx map encoder") });
+    upload(context, st, px, &mut encoder, &source)?;
+    let groups = grid(count, 256);
+    let head = |mode: u32| [w as u32, h as u32, count as u32, mode];
+    let over255: Vec<f32> = (0..=510).map(|i| i as f32 / 255.0).collect();
+    let table = buffer(device, "inku fx map table", over255.len() as u64 * 4, storage | wgpu::BufferUsages::COPY_DST);
+    context.queue.write_buffer(&table, 0, bytemuck::cast_slice(&over255));
+    {
+        let params = uniform(context, "inku fx map params", bytemuck::bytes_of(&MapParams { head: head(plan.source), g: [0; 4], f0: [0.0; 4], f1: [0.0; 4], f2: [0.0; 4] }));
+        let group = bind(context, &pl.map_from_px, &[&source, &a, &params, &table]);
+        dispatch(&mut encoder, "inku fx map from pixels", &pl.map_from_px, &group, groups);
+        keep.push((params, group));
+    }
+    let mut stage = |encoder: &mut wgpu::CommandEncoder, pipeline: &wgpu::ComputePipeline, buffers: &[&wgpu::Buffer], mp: MapParams, groups: (u32, u32)| {
+        let params = uniform(context, "inku fx map params", bytemuck::bytes_of(&mp));
+        let mut all: Vec<&wgpu::Buffer> = buffers.to_vec();
+        all.push(&params);
+        let group = bind(context, pipeline, &all);
+        dispatch(encoder, "inku fx map", pipeline, &group, groups);
+        keep.push((params, group));
+    };
+    let plain = |mode: u32, g: [u32; 4]| MapParams { head: head(mode), g, f0: [0.0; 4], f1: [0.0; 4], f2: [0.0; 4] };
+
+    // `gauss_f32` of `from` into `to` (through `tmp`): per box, rows then columns.
+    let prefix = map("inku fx map prefix");
+    let mut gauss = |encoder: &mut wgpu::CommandEncoder, from: &wgpu::Buffer, to: &wgpu::Buffer, boxes: &[u32]| {
+        let mut current = from;
+        for &radius in boxes.iter().filter(|&&r| r > 0) {
+            stage(encoder, &pl.map_scan, &[current, &prefix], plain(0, [radius, 0, 0, 0]), (h.div_ceil(64) as u32, 1));
+            stage(encoder, &pl.map_window, &[current, &prefix, &tmp], plain(0, [radius, 0, 0, 0]), groups);
+            stage(encoder, &pl.map_scan, &[&tmp, &prefix], plain(0, [radius, 1, 0, 0]), (w.div_ceil(64) as u32, 1));
+            stage(encoder, &pl.map_window, &[&tmp, &prefix, to], plain(0, [radius, 1, 0, 0]), groups);
+            current = to;
+        }
+        if !std::ptr::eq(current, to) {
+            encoder.copy_buffer_to_buffer(from, 0, to, 0, bytes);
+        }
+    };
+    // The map to finish from (Normal Map: the smoothed height; Line Art: the line strength).
+    let finished = match (plan.edge, &plan.boxes_b) {
+        (None, _) => {
+            gauss(&mut encoder, &a, &b, &plan.boxes_a);
+            &b
+        }
+        (Some(edge), boxes_b) => {
+            gauss(&mut encoder, &a, &b, &plan.boxes_a);
+            let mode = match boxes_b {
+                Some(boxes_b) => {
+                    gauss(&mut encoder, &a, &c, boxes_b);
+                    1
+                }
+                None => 0,
+            };
+            let mp = MapParams { head: head(mode), g: [0; 4], f0: [edge[0], edge[1], 0.0, 0.0], f1: [0.0; 4], f2: [0.0; 4] };
+            stage(&mut encoder, &pl.map_edge, &[&b, &c, &a], mp, groups);
+            if plan.thick > 0 {
+                stage(&mut encoder, &pl.map_max, &[&a, &tmp], plain(0, [plan.thick, 0, 0, 0]), groups);
+                stage(&mut encoder, &pl.map_max, &[&tmp, &a], plain(0, [plan.thick, 1, 0, 0]), groups);
+            }
+            &a
+        }
+    };
+    let mut out = plan.out;
+    out.head = head(out.head[3]);
+    stage(&mut encoder, &pl.map_to_px, &[finished, &result], out, groups);
+    drop(stage);
+    read_back(context, encoder, &result, bytes, st.readback.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1686,12 +2200,62 @@ mod tests {
         agree(EffectKind::Blur, &blur(&[("technique", Value::Index(6)), ("radius", Value::Num(40.0)), ("cx", Value::Num(30.0))]), 1, 0.001);
         agree(EffectKind::RgbShift, &params(EffectKind::RgbShift, &[("angle", Value::Num(20.0))]), 1, 0.001);
         agree(EffectKind::RgbShift, &params(EffectKind::RgbShift, &[("mode", Value::Index(1)), ("amount", Value::Num(25.0))]), 1, 0.001);
-        // (Wave and ripple move pixels by up to `size / 2` times a sine: a last-digit difference
-        // in the sine shifts a sample by ~1e-6 px, which next to the test picture's noise rounds
-        // the odd channel the other way. Twirl and bulge stay within the usual share.)
-        for (kind, share) in [(0, 0.002), (1, 0.002), (2, 0.001), (3, 0.001)] {
-            agree(EffectKind::Distort, &params(EffectKind::Distort, &[("kind", Value::Index(kind)), ("angle", Value::Num(25.0))]), 1, share);
+        for kind in 0..4 {
+            agree(EffectKind::Distort, &params(EffectKind::Distort, &[("kind", Value::Index(kind)), ("angle", Value::Num(25.0))]), 1, 0.001);
         }
+    }
+
+    #[test]
+    fn normal_map_and_line_art_match_the_cpu() {
+        if !device_ready() {
+            return;
+        }
+        let normal = |set: &[(&'static str, Value)]| params(EffectKind::NormalMap, set);
+        agree(EffectKind::NormalMap, &normal(&[]), 1, 0.001);
+        agree(EffectKind::NormalMap, &normal(&[("smooth", Value::Num(4.0)), ("source", Value::Index(4)), ("invert", Value::Flag(true)), ("flip", Value::Flag(true))]), 1, 0.001);
+        let line = |set: &[(&'static str, Value)]| params(EffectKind::LineArt, set);
+        agree(EffectKind::LineArt, &line(&[]), 1, 0.001);
+        agree(EffectKind::LineArt, &line(&[("smooth", Value::Num(0.0)), ("thickness", Value::Num(3.0)), ("clear", Value::Flag(true))]), 1, 0.001);
+        agree(EffectKind::LineArt, &line(&[("method", Value::Index(1)), ("ink", Value::Colour([20, 40, 160]))]), 1, 0.001);
+    }
+
+    /// The map blur is the CPU's `gauss_f32` to the last bit (its float prefix sums and divisions
+    /// in the same order and rounding), which Normal Map's flat slopes need (see `over255`).
+    #[test]
+    fn map_blur_is_the_cpus_to_the_bit() {
+        if !device_ready() {
+            return;
+        }
+        let (w, h) = (701usize, 503usize);
+        let map: Vec<f32> = (0..w * h).map(|i| (crate::effects::tests_hash(i as u32, 7) & 255) as f32 / 255.0).collect();
+        // (One box of radius 1 per axis: gaussian_boxes(1.0) is [0, 0, 1].)
+        assert_eq!(crate::effects::gaussian_boxes(1.0), [0, 0, 1]);
+        let cpu = crate::effects::tests_gauss_f32(&map, w, h, 1.0);
+        let context = gpu::shared_context().unwrap();
+        let pl = pipelines(&context).unwrap();
+        let device = &context.device;
+        let bytes = (w * h * 4) as u64;
+        let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
+        let buf = |label| buffer(device, label, bytes, usage);
+        let (a, tmp, b, prefix) = (buf("a"), buf("t"), buf("b"), buf("prefix"));
+        context.queue.write_buffer(&a, 0, bytemuck::cast_slice(&map));
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let mut keep = Vec::new();
+        for (from, to, g, lines) in [(&a, &tmp, [1u32, 0, 0, 0], h), (&tmp, &b, [1, 1, 0, 0], w)] {
+            let mp = MapParams { head: [w as u32, h as u32, (w * h) as u32, 0], g, f0: [0.0; 4], f1: [0.0; 4], f2: [0.0; 4] };
+            let params = uniform(&context, "p", bytemuck::bytes_of(&mp));
+            let scan = bind(&context, &pl.map_scan, &[from, &prefix, &params]);
+            dispatch(&mut encoder, "scan", &pl.map_scan, &scan, (lines.div_ceil(64) as u32, 1));
+            let window = bind(&context, &pl.map_window, &[from, &prefix, to, &params]);
+            dispatch(&mut encoder, "window", &pl.map_window, &window, grid(w * h, 256));
+            keep.push((params, scan, window));
+        }
+        let rb = buffer(device, "rb", bytes, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+        let rb = read_back(&context, encoder, &b, bytes, rb).unwrap();
+        let view = rb.slice(..).get_mapped_range().unwrap();
+        let gpu: &[f32] = bytemuck::cast_slice(&view);
+        let differ = (0..w * h).filter(|&i| gpu[i].to_bits() != cpu[i].to_bits()).count();
+        assert_eq!(differ, 0, "{differ} of {} map values differ", w * h);
     }
 
     /// Times the GPU path against the CPU kernel at 4096 x 4096 (median of 5 each):
@@ -1727,13 +2291,17 @@ mod tests {
             (EffectKind::Blur, params(EffectKind::Blur, &[("technique", Value::Index(6))])),
             (EffectKind::RgbShift, params(EffectKind::RgbShift, &[])),
             (EffectKind::Distort, params(EffectKind::Distort, &[])),
+            (EffectKind::NormalMap, params(EffectKind::NormalMap, &[])),
+            (EffectKind::NormalMap, params(EffectKind::NormalMap, &[("smooth", Value::Num(4.0))])),
+            (EffectKind::LineArt, params(EffectKind::LineArt, &[])),
+            (EffectKind::LineArt, params(EffectKind::LineArt, &[("method", Value::Index(1))])),
         ];
         for (kind, p) in cases {
             // (Both get a copy of the input from the pool and hand the output back, as the effect
             // bar does.)
             let gpu = median(&mut || crate::effects::recycle(try_run(kind, &p, w, h, crate::effects::pooled_copy(&px)).expect("GPU path")));
             let cpu = median(&mut || crate::effects::recycle(kind.run_cpu(&p, w, h, crate::effects::pooled_copy(&px))));
-            eprintln!("{kind:?}: GPU {gpu:6.1} ms  CPU {cpu:6.1} ms  ({:.1}x)", cpu / gpu);
+            eprintln!("{kind:?} {:?}: GPU {gpu:6.1} ms  CPU {cpu:6.1} ms  ({:.1}x)", p.get(kind.params()[0].key), cpu / gpu);
         }
     }
 
