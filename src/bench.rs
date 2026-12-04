@@ -149,7 +149,8 @@ enum Action {
     /// One effect previewed over and over at "fit" on the whole 4096 px layer, a new preview as
     /// soon as the last is shown (a slider being dragged): what the effect itself costs on its
     /// worker ("effect compute") and what showing it costs the UI thread.
-    EffectPreview(crate::effects::EffectKind),
+    /// (With these settings over the defaults.)
+    EffectPreview(crate::effects::EffectKind, &'static [(&'static str, crate::effects::Value)]),
     /// UI probe: open and close the layer panel (and a row's right-click menu) in the ways a
     /// user does, screenshotting the whole monitor after each step (see the header).
     LayerMenu,
@@ -208,17 +209,23 @@ const SCENARIOS: &[Scenario] = &[
     Scenario { name: "big-edit", canvas: 4096, layers: 6, seconds: 3.0, zoom_rel: 1.0, action: Action::BigEdit },
     Scenario { name: "huge6-big-edit", canvas: 16384, layers: 6, seconds: 3.0, zoom_rel: 1.0, action: Action::BigEdit },
     Scenario { name: "huge-stroke", canvas: 16384, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::Stroke(Tool::Pen, 900.0) },
-    Scenario { name: "fx-blur", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::EffectPreview(EffectKind::Blur) },
-    Scenario { name: "fx-sharpen", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::EffectPreview(EffectKind::Sharpen) },
-    Scenario { name: "fx-glow", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::EffectPreview(EffectKind::Glow) },
-    Scenario { name: "fx-emboss", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::EffectPreview(EffectKind::Emboss) },
-    Scenario { name: "fx-gradient-map", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::EffectPreview(EffectKind::GradientMap) },
-    Scenario { name: "fx-vignette", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::EffectPreview(EffectKind::Vignette) },
-    Scenario { name: "fx-palette", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::EffectPreview(EffectKind::Palette) },
-    Scenario { name: "fx-noise", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::EffectPreview(EffectKind::Noise) },
+    Scenario { name: "fx-blur", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::EffectPreview(EffectKind::Blur, &[]) },
+    Scenario { name: "fx-sharpen", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::EffectPreview(EffectKind::Sharpen, &[]) },
+    Scenario { name: "fx-glow", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::EffectPreview(EffectKind::Glow, &[]) },
+    Scenario { name: "fx-emboss", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::EffectPreview(EffectKind::Emboss, &[]) },
+    Scenario { name: "fx-gradient-map", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::EffectPreview(EffectKind::GradientMap, &[]) },
+    Scenario { name: "fx-vignette", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::EffectPreview(EffectKind::Vignette, &[]) },
+    Scenario { name: "fx-palette", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::EffectPreview(EffectKind::Palette, &[]) },
+    Scenario { name: "fx-noise", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::EffectPreview(EffectKind::Noise, &[]) },
+    Scenario { name: "fx-motion", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::EffectPreview(EffectKind::Blur, &[("technique", Value::Index(3)), ("angle", Value::Num(33.0))]) },
+    Scenario { name: "fx-bokeh", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::EffectPreview(EffectKind::Blur, &[("technique", Value::Index(4))]) },
+    Scenario { name: "fx-zoom", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::EffectPreview(EffectKind::Blur, &[("technique", Value::Index(5))]) },
+    Scenario { name: "fx-spin", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::EffectPreview(EffectKind::Blur, &[("technique", Value::Index(6))]) },
+    Scenario { name: "fx-rgb-shift", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::EffectPreview(EffectKind::RgbShift, &[]) },
+    Scenario { name: "fx-distort", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::EffectPreview(EffectKind::Distort, &[]) },
 ];
 
-use crate::effects::EffectKind;
+use crate::effects::{EffectKind, Value};
 
 impl Scenario {
     fn is_shot(&self) -> bool {
@@ -228,7 +235,7 @@ impl Scenario {
         matches!(self.action, Action::LayerMenu)
     }
     fn is_fx(&self) -> bool {
-        matches!(self.action, Action::EffectPreview(_))
+        matches!(self.action, Action::EffectPreview(..))
     }
     /// Can run uncapped: not a screenshot, UI probe or file test (those need real frames).
     fn can_burst(&self) -> bool {
@@ -438,7 +445,7 @@ impl Run {
         }
         // (The effect scenarios need a layer with both paint and empty pixels: an earlier
         // scenario may have kept an effect that left none, so they always start from fresh content.)
-        let fresh = matches!(sc.action, Action::EffectZoom | Action::EffectLevels | Action::EffectPreview(_));
+        let fresh = matches!(sc.action, Action::EffectZoom | Action::EffectLevels | Action::EffectPreview(..));
         let need_new = fresh || self.seeded != Some((sc.canvas, sc.layers));
         if need_new {
             self.seeded = Some((sc.canvas, sc.layers));
@@ -603,7 +610,7 @@ impl Run {
                     canvas.queue_draw();
                 }
             }
-            Action::EffectPreview(kind) => {
+            Action::EffectPreview(kind, settings) => {
                 if self.frame_no == 0 {
                     self.frame_no = 1;
                     self.effect_no = 0;
@@ -616,6 +623,9 @@ impl Run {
                 {
                     // (Defaults, with the first slider nudged each time: a slider being dragged.)
                     let mut p = crate::effects::Params::defaults(kind.params());
+                    for &(key, value) in settings {
+                        p.set(key, value);
+                    }
                     if let Some(def) = kind.params().iter().find(|d| matches!(d.default_value(), crate::effects::Value::Num(_))) {
                         let crate::effects::Value::Num(v) = def.default_value() else { unreachable!() };
                         let step = [0.0, 0.1, 0.2, 0.1][self.effect_no as usize % 4];
@@ -1022,7 +1032,7 @@ impl std::fmt::Debug for ActionName {
             Action::BigEdit => write!(f, "invert a whole layer, undo, redo"),
             Action::EffectZoom => write!(f, "gravity previews while wheel-zooming and panning"),
             Action::EffectLevels => write!(f, "gravity previews changed at another zoom level"),
-            Action::EffectPreview(kind) => write!(f, "{} previews back to back at fit", kind.name()),
+            Action::EffectPreview(kind, settings) => write!(f, "{} previews back to back at fit {settings:?}", kind.name()),
             Action::LayerMenu => write!(f, "UI: layer panel + row menu opened/closed, monitor screenshots"),
         }
     }

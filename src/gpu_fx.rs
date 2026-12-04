@@ -555,6 +555,162 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
 }
 "#;
 
+/// Effects that move or mix pixels by bilinear samples: RGB Shift, Distort, and the angled
+/// Motion, Bokeh, Zoom and Spin blurs. Mirrors `effects::sample` / `pack` and the loops in
+/// `effects::motion_blur` and `effects::more` (same sample order, same sums); bokeh offsets and
+/// zoom/spin steps come from the CPU in `table` (`more::bokeh_offsets`, `more::radial_steps`).
+const GATHER_WGSL: &str = r#"
+struct Ga {
+    head: vec4<u32>,   // x = mode, y = width, z = height, w = pixel count
+    g: vec4<u32>,      // per mode
+    f0: vec4<f32>,
+    f1: vec4<f32>,
+}
+@group(0) @binding(0) var<storage, read> src: array<u32>;
+@group(0) @binding(1) var<storage, read_write> dst: array<u32>;
+@group(0) @binding(2) var<uniform> ga: Ga;
+@group(0) @binding(3) var<storage, read> table: array<vec2<f32>>;
+
+const TAU: f32 = 6.28318530717958647692;
+// 2 pi as two floats (their sum is far closer to it than one float), for `sin_wide`.
+const TAU_HI: f32 = 6.28318548202514648438;
+const TAU_LO: f32 = -1.74845553146951715461e-7;
+
+// `a / b` correctly rounded, as on the CPU (the shader's own division may be a reciprocal
+// multiplication, a unit in the last place off).
+fn div(a: f32, b: f32) -> f32 {
+    let q = a / b;
+    return q + fma(-q, b, a) / b;
+}
+
+// The sine of a wide argument (Distort's waves reach tens of radians, where the GPU's own sine
+// loses digits): brought back to [-pi, pi] first.
+fn sin_wide(x: f32) -> f32 {
+    let n = round(x / TAU);
+    let y = fma(-n, TAU_LO, fma(-n, TAU_HI, x));
+    return sin(y);
+}
+
+fn bytes(p: u32) -> vec4<f32> {
+    return vec4<f32>(f32(p & 255u), f32((p >> 8u) & 255u), f32((p >> 16u) & 255u), f32(p >> 24u));
+}
+
+// `effects::pack`.
+fn pack(v: vec4<f32>) -> u32 {
+    let q = vec4<u32>(clamp(floor(v + vec4<f32>(0.5)), vec4<f32>(0.0), vec4<f32>(255.0)));
+    return min(q.x, q.w) | (min(q.y, q.w) << 8u) | (min(q.z, q.w) << 16u) | (q.w << 24u);
+}
+
+// `effects::sample`: bilinear, the edge pixels repeating outward.
+fn sample(x: f32, y: f32) -> vec4<f32> {
+    let w = i32(ga.head.y);
+    let h = i32(ga.head.z);
+    let xf = floor(x);
+    let yf = floor(y);
+    let fx = x - xf;
+    let fy = y - yf;
+    let x0 = clamp(i32(clamp(xf, -1e9, 1e9)), 0, w - 1);
+    let x1 = clamp(i32(clamp(xf + 1.0, -1e9, 1e9)), 0, w - 1);
+    let y0 = clamp(i32(clamp(yf, -1e9, 1e9)), 0, h - 1);
+    let y1 = clamp(i32(clamp(yf + 1.0, -1e9, 1e9)), 0, h - 1);
+    let a = bytes(src[u32(y0 * w + x0)]);
+    let b = bytes(src[u32(y0 * w + x1)]);
+    let c = bytes(src[u32(y1 * w + x0)]);
+    let d = bytes(src[u32(y1 * w + x1)]);
+    let top = a + (b - a) * fx;
+    let bottom = c + (d - c) * fx;
+    return top + (bottom - top) * fy;
+}
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+    let i = gid.x + gid.y * nwg.x * 256u;
+    if (i >= ga.head.w) { return; }
+    let w = ga.head.y;
+    let fx = f32(i % w);
+    let fy = f32(i / w);
+    let mode = ga.head.x;
+
+    if (mode == 1u) {
+        // RGB shift. f0 = (dx, dy, k, radial), f1 = (cx, cy)
+        var o = ga.f0.xy;
+        if (ga.f0.w > 0.5) {
+            o = vec2<f32>((fx - ga.f1.x) * ga.f0.z, (fy - ga.f1.y) * ga.f0.z);
+        }
+        let r = sample(fx + o.x, fy + o.y);
+        let g = bytes(src[i]);
+        let b = sample(fx - o.x, fy - o.y);
+        dst[i] = pack(vec4<f32>(r.x, g.y, b.z, max(max(r.w, g.w), b.w)));
+    } else if (mode == 2u) {
+        // Distort, `g.x` = kind. f0 = (strength, size, cx, cy), f1 = (dir, perp)
+        let strength = ga.f0.x;
+        let size = ga.f0.y;
+        let c = ga.f0.zw;
+        let v = vec2<f32>(fx, fy) - c;
+        let r = sqrt(v.x * v.x + v.y * v.y);
+        var s = vec2<f32>(fx, fy);
+        if (ga.g.x == 0u) {
+            let u = fx * ga.f1.z + fy * ga.f1.w;
+            let d = strength * size * 0.5 * sin_wide(div(TAU * u, size));
+            s = vec2<f32>(fx + ga.f1.x * d, fy + ga.f1.y * d);
+        } else if (ga.g.x == 1u) {
+            if (r >= 1e-3) {
+                let d = strength * size * 0.5 * sin_wide(div(TAU * r, size));
+                s = vec2<f32>(fx + v.x / r * d, fy + v.y / r * d);
+            }
+        } else if (ga.g.x == 2u) {
+            let t = max(1.0 - r / size, 0.0);
+            let ang = strength * TAU * t * t;
+            let sn = sin(ang);
+            let cs = cos(ang);
+            s = vec2<f32>(c.x + v.x * cs - v.y * sn, c.y + v.x * sn + v.y * cs);
+        } else {
+            let t = min(r / size, 1.0);
+            let k = 1.0 - clamp(strength, -0.95, 0.95) * (1.0 - t) * (1.0 - t);
+            s = vec2<f32>(c.x + v.x * k, c.y + v.y * k);
+        }
+        dst[i] = pack(sample(s.x, s.y));
+    } else if (mode == 3u) {
+        // Motion blur along any angle: g.x = steps either way. f0 = (dx, dy, norm)
+        let steps = i32(ga.g.x);
+        var sum = vec4<f32>(0.0);
+        for (var t = -steps; t <= steps; t = t + 1) {
+            sum = sum + sample(fx + f32(t) * ga.f0.x, fy + f32(t) * ga.f0.y);
+        }
+        dst[i] = pack(sum * ga.f0.z);
+    } else if (mode == 4u) {
+        // Bokeh: g.x offsets in the table. f0 = (boost)
+        var sum = vec4<f32>(0.0);
+        var total = 0.0;
+        for (var k = 0u; k < ga.g.x; k = k + 1u) {
+            let o = table[k];
+            let s = sample(fx + o.x, fy + o.y);
+            let lum = (0.3 * s.x + 0.59 * s.y + 0.11 * s.z) / 255.0;
+            let l2 = lum * lum;
+            let wt = 1.0 + ga.f0.x * (l2 * l2);
+            sum = sum + s * wt;
+            total = total + wt;
+        }
+        dst[i] = pack(sum * (1.0 / total));
+    } else {
+        // Zoom (g.y = 0: table x = scale) or spin (g.y = 1: table = sine, cosine) blur, g.x steps.
+        // f0 = (cx, cy, norm)
+        let c = ga.f0.xy;
+        let v = vec2<f32>(fx, fy) - c;
+        var sum = vec4<f32>(0.0);
+        for (var k = 0u; k < ga.g.x; k = k + 1u) {
+            let t = table[k];
+            var s = vec2<f32>(c.x + v.x * t.x, c.y + v.y * t.x);
+            if (ga.g.y == 1u) {
+                s = vec2<f32>(c.x + v.x * t.y - v.y * t.x, c.y + v.x * t.x + v.y * t.y);
+            }
+            sum = sum + sample(s.x, s.y);
+        }
+        dst[i] = pack(sum * ga.f0.z);
+    }
+}
+"#;
+
 // ---- uniforms ----------------------------------------------------------------------------------
 
 #[repr(C)]
@@ -578,6 +734,15 @@ struct PointParams {
     f1: [f32; 4],
     c0: [f32; 4],
     c1: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GatherParams {
+    head: [u32; 4],
+    g: [u32; 4],
+    f0: [f32; 4],
+    f1: [f32; 4],
 }
 
 #[repr(C)]
@@ -609,6 +774,7 @@ struct Pipelines {
     box_rows: wgpu::ComputePipeline,
     point: wgpu::ComputePipeline,
     neigh: wgpu::ComputePipeline,
+    gather: wgpu::ComputePipeline,
 }
 
 static PIPELINES: OnceLock<Option<Pipelines>> = OnceLock::new();
@@ -636,6 +802,7 @@ fn build_pipelines(device: &wgpu::Device) -> Option<Pipelines> {
         box_rows: make("inku fx box blur rows", BOX_ROWS_WGSL),
         point: make("inku fx pointwise", POINT_WGSL),
         neigh: make("inku fx neighbourhood", NEIGH_WGSL),
+        gather: make("inku fx gather", GATHER_WGSL),
     };
     if pollster::block_on(scope.pop()).is_some() {
         crate::log::warn("GPU layer effects unavailable (shader validation failed); using the CPU effects");
@@ -665,6 +832,8 @@ enum Plan {
     /// (rounded to bytes after each axis, as the CPU does), then `post` combining the original
     /// with the blurred picture. No radii and no `pre`: `post` alone, on the original.
     Neigh { pre: Option<u32>, pre_f: [f32; 4], radii: Option<Vec<u32>>, post: NeighParams },
+    /// Bilinear sampling (`GATHER_WGSL`), with its offsets / per-step turns.
+    Gather { ga: GatherParams, table: Vec<(f32, f32)> },
 }
 
 /// Run `kind` on the GPU if it is supported and worthwhile; `None` means "use the CPU kernel".
@@ -746,7 +915,7 @@ fn run_mapped(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> O
     if cpu_only() {
         return None;
     }
-    let plan = plan_for(kind, p, px)?;
+    let plan = plan_for(kind, p, w, h, px)?;
     let context = gpu::shared_context()?;
     let pl = pipelines(&context)?;
     let limits = context.device.limits();
@@ -787,6 +956,15 @@ fn run_mapped(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> O
                 Some((st, readback))
             }
         }
+        Plan::Gather { ga, table } => {
+            let bytes = (count as u64).checked_mul(4)?;
+            if bytes > binding_limit || bytes.checked_mul(4)? > MAX_TOTAL_BYTES {
+                return None;
+            }
+            let st = staging(&context.device, bytes);
+            let readback = guarded(&context.device, || run_gather(&context, pl, w, h, px, &st, ga, &table))?;
+            Some((st, readback))
+        }
     }
 }
 
@@ -798,7 +976,7 @@ fn cpu_only() -> bool {
 
 /// Decide what the GPU would do for this effect and its settings, mirroring the CPU code's own
 /// decisions (`effects::run_blur`, `effects::more::run_*`).
-fn plan_for(kind: EffectKind, p: &Params, px: &[u32]) -> Option<Plan> {
+fn plan_for(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> Option<Plan> {
     let rgb = |c: [u8; 3]| [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, 0.0];
     match kind {
         EffectKind::Blur => {
@@ -819,8 +997,38 @@ fn plan_for(kind: EffectKind, p: &Params, px: &[u32]) -> Option<Plan> {
                     } else if angle == 90.0 {
                         (vec![radius.round() as usize], false, true)
                     } else {
-                        return None;
+                        // (`effects::motion_blur`.)
+                        let a = angle.to_radians();
+                        let steps = radius.ceil().max(1.0) as i32;
+                        if steps > 1 << 16 {
+                            return None;
+                        }
+                        let ga = GatherParams {
+                            head: [3, 0, 0, 0],
+                            g: [steps as u32, 0, 0, 0],
+                            f0: [a.cos() as f32, -(a.sin() as f32), 1.0 / (2 * steps + 1) as f32, 0.0],
+                            f1: [0.0; 4],
+                        };
+                        return Some(Plan::Gather { ga, table: Vec::new() });
                     }
+                }
+                4 => {
+                    let table = crate::effects::bokeh_offsets(radius, p.index("shape"));
+                    let boost = crate::effects::bokeh_boost(p.num("boost"));
+                    let ga = GatherParams { head: [4, 0, 0, 0], g: [table.len() as u32, 0, 0, 0], f0: [boost, 0.0, 0.0, 0.0], f1: [0.0; 4] };
+                    return Some(Plan::Gather { ga, table });
+                }
+                5 | 6 => {
+                    let spin = technique == 6;
+                    let (cx, cy) = crate::effects::radial_centre(w, h, p.num("cx"), p.num("cy"));
+                    let table = crate::effects::radial_steps(w, h, radius, spin);
+                    let ga = GatherParams {
+                        head: [5, 0, 0, 0],
+                        g: [table.len() as u32, u32::from(spin), 0, 0],
+                        f0: [cx, cy, 1.0 / table.len() as f32, 0.0],
+                        f1: [0.0; 4],
+                    };
+                    return Some(Plan::Gather { ga, table });
                 }
                 _ => return None,
             };
@@ -950,6 +1158,29 @@ fn plan_for(kind: EffectKind, p: &Params, px: &[u32]) -> Option<Plan> {
                 },
                 lut: None,
             })
+        }
+        EffectKind::RgbShift => {
+            // (`more::run_rgbshift`; the radial centre needs the image size: see `run_gather`.)
+            let amount = p.num("amount") as f32;
+            let a = p.num("angle").to_radians();
+            let ga = GatherParams {
+                head: [1, 0, 0, 0],
+                g: [0; 4],
+                f0: [a.cos() as f32 * amount, -(a.sin() as f32) * amount, amount, if p.index("mode") == 1 { 1.0 } else { 0.0 }],
+                f1: [0.0; 4],
+            };
+            Some(Plan::Gather { ga, table: Vec::new() })
+        }
+        EffectKind::Distort => {
+            // (`more::run_distort`; the centre needs the image size: see `run_gather`.)
+            let a = p.num("angle").to_radians();
+            let ga = GatherParams {
+                head: [2, 0, 0, 0],
+                g: [p.index("kind").min(3) as u32, 0, 0, 0],
+                f0: [(p.num("strength") / 100.0) as f32, p.num("size").max(1.0) as f32, p.num("cx") as f32, p.num("cy") as f32],
+                f1: [a.cos() as f32, -(a.sin() as f32), a.sin() as f32, a.cos() as f32],
+            };
+            Some(Plan::Gather { ga, table: Vec::new() })
         }
         EffectKind::Sharpen => Some(Plan::Neigh {
             pre: None,
@@ -1251,6 +1482,50 @@ fn run_neigh(
     read_back(context, encoder, &work, pixel_bytes, st.readback.clone())
 }
 
+fn run_gather(
+    context: &GpuContext,
+    pl: &Pipelines,
+    w: usize,
+    h: usize,
+    px: &[u32],
+    st: &Staging,
+    mut ga: GatherParams,
+    table: &[(f32, f32)],
+) -> Option<wgpu::Buffer> {
+    let count = w * h;
+    let pixel_bytes = count as u64 * 4;
+    ga.head[1..].copy_from_slice(&[w as u32, h as u32, count as u32]);
+    match ga.head[0] {
+        // RGB shift: the lens centre, and the shift per pixel from it.
+        1 => {
+            let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
+            ga.f0[2] = ga.f0[2] / (cx * cx + cy * cy).sqrt().max(1.0);
+            ga.f1 = [cx, cy, 0.0, 0.0];
+        }
+        // Distort: the centre in pixels.
+        2 => {
+            ga.f0[2] = ga.f0[2] / 100.0 * w as f32;
+            ga.f0[3] = ga.f0[3] / 100.0 * h as f32;
+        }
+        _ => {}
+    }
+    let device = &context.device;
+    let storage = wgpu::BufferUsages::STORAGE;
+    let source = buffer(device, "inku fx source", pixel_bytes, storage | wgpu::BufferUsages::COPY_DST);
+    let result = buffer(device, "inku fx result", pixel_bytes, storage | wgpu::BufferUsages::COPY_SRC);
+    let flat: Vec<f32> = table.iter().flat_map(|&(a, b)| [a, b]).collect();
+    let table_buf = buffer(device, "inku fx gather table", (flat.len().max(2) * 4) as u64, storage | wgpu::BufferUsages::COPY_DST);
+    if !flat.is_empty() {
+        context.queue.write_buffer(&table_buf, 0, bytemuck::cast_slice(&flat));
+    }
+    let params = uniform(context, "inku fx gather params", bytemuck::bytes_of(&ga));
+    let group = bind(context, &pl.gather, &[&source, &result, &params, &table_buf]);
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku fx gather encoder") });
+    upload(context, st, px, &mut encoder, &source)?;
+    dispatch(&mut encoder, "inku fx gather", &pl.gather, &group, grid(count, 256));
+    read_back(context, encoder, &result, pixel_bytes, st.readback.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1315,6 +1590,9 @@ mod tests {
         }
         let allowed = (share * cpu.len() as f64).ceil() as usize;
         assert!(worst <= step, "{kind:?}: a channel differs by {worst} (allowed {step})");
+        if std::env::var("INKU_FX_TEST_VERBOSE").is_ok() {
+            eprintln!("{kind:?}: {differing} differ, worst {worst}");
+        }
         assert!(differing <= allowed, "{kind:?}: {differing} pixels differ (allowed {allowed})");
     }
 
@@ -1395,6 +1673,27 @@ mod tests {
         agree(EffectKind::Emboss, &params(EffectKind::Emboss, &[("light", Value::Num(20.0)), ("depth", Value::Num(13.0)), ("colours", Value::Index(1))]), 1, 0.001);
     }
 
+    #[test]
+    fn sampling_effects_match_the_cpu() {
+        if !device_ready() {
+            return;
+        }
+        let blur = |set: &[(&'static str, Value)]| params(EffectKind::Blur, set);
+        agree(EffectKind::Blur, &blur(&[("technique", Value::Index(3)), ("angle", Value::Num(33.0)), ("radius", Value::Num(9.0))]), 1, 0.001);
+        agree(EffectKind::Blur, &blur(&[("technique", Value::Index(4))]), 1, 0.001);
+        agree(EffectKind::Blur, &blur(&[("technique", Value::Index(4)), ("shape", Value::Index(1)), ("boost", Value::Num(80.0))]), 1, 0.001);
+        agree(EffectKind::Blur, &blur(&[("technique", Value::Index(5)), ("radius", Value::Num(40.0))]), 1, 0.001);
+        agree(EffectKind::Blur, &blur(&[("technique", Value::Index(6)), ("radius", Value::Num(40.0)), ("cx", Value::Num(30.0))]), 1, 0.001);
+        agree(EffectKind::RgbShift, &params(EffectKind::RgbShift, &[("angle", Value::Num(20.0))]), 1, 0.001);
+        agree(EffectKind::RgbShift, &params(EffectKind::RgbShift, &[("mode", Value::Index(1)), ("amount", Value::Num(25.0))]), 1, 0.001);
+        // (Wave and ripple move pixels by up to `size / 2` times a sine: a last-digit difference
+        // in the sine shifts a sample by ~1e-6 px, which next to the test picture's noise rounds
+        // the odd channel the other way. Twirl and bulge stay within the usual share.)
+        for (kind, share) in [(0, 0.002), (1, 0.002), (2, 0.001), (3, 0.001)] {
+            agree(EffectKind::Distort, &params(EffectKind::Distort, &[("kind", Value::Index(kind)), ("angle", Value::Num(25.0))]), 1, share);
+        }
+    }
+
     /// Times the GPU path against the CPU kernel at 4096 x 4096 (median of 5 each):
     /// `cargo test --release effect_timings -- --ignored --nocapture`.
     #[test]
@@ -1416,13 +1715,53 @@ mod tests {
             t.sort_by(f64::total_cmp);
             t[2]
         };
-        for kind in [EffectKind::Invert, EffectKind::Blur, EffectKind::Sharpen, EffectKind::Glow, EffectKind::Emboss] {
-            let p = Params::defaults(kind.params());
+        let cases: Vec<(EffectKind, Params)> = vec![
+            (EffectKind::Invert, params(EffectKind::Invert, &[])),
+            (EffectKind::Blur, params(EffectKind::Blur, &[])),
+            (EffectKind::Sharpen, params(EffectKind::Sharpen, &[])),
+            (EffectKind::Glow, params(EffectKind::Glow, &[])),
+            (EffectKind::Emboss, params(EffectKind::Emboss, &[])),
+            (EffectKind::Blur, params(EffectKind::Blur, &[("technique", Value::Index(3)), ("angle", Value::Num(33.0))])),
+            (EffectKind::Blur, params(EffectKind::Blur, &[("technique", Value::Index(4))])),
+            (EffectKind::Blur, params(EffectKind::Blur, &[("technique", Value::Index(5))])),
+            (EffectKind::Blur, params(EffectKind::Blur, &[("technique", Value::Index(6))])),
+            (EffectKind::RgbShift, params(EffectKind::RgbShift, &[])),
+            (EffectKind::Distort, params(EffectKind::Distort, &[])),
+        ];
+        for (kind, p) in cases {
             // (Both get a copy of the input from the pool and hand the output back, as the effect
             // bar does.)
             let gpu = median(&mut || crate::effects::recycle(try_run(kind, &p, w, h, crate::effects::pooled_copy(&px)).expect("GPU path")));
             let cpu = median(&mut || crate::effects::recycle(kind.run_cpu(&p, w, h, crate::effects::pooled_copy(&px))));
             eprintln!("{kind:?}: GPU {gpu:6.1} ms  CPU {cpu:6.1} ms  ({:.1}x)", cpu / gpu);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn cpu_timings_of_the_rest() {
+        let (w, h) = (4096, 4096);
+        let px = picture(w, h);
+        let cases: Vec<(&str, EffectKind, Params)> = vec![
+            ("pixelate avg", EffectKind::Pixelate, params(EffectKind::Pixelate, &[])),
+            ("pixelate centre", EffectKind::Pixelate, params(EffectKind::Pixelate, &[("mode", Value::Index(1))])),
+            ("rgb shift", EffectKind::RgbShift, params(EffectKind::RgbShift, &[])),
+            ("rgb shift radial", EffectKind::RgbShift, params(EffectKind::RgbShift, &[("mode", Value::Index(1))])),
+            ("distort wave", EffectKind::Distort, params(EffectKind::Distort, &[])),
+            ("distort twirl", EffectKind::Distort, params(EffectKind::Distort, &[("kind", Value::Index(2))])),
+            ("motion 33deg", EffectKind::Blur, params(EffectKind::Blur, &[("technique", Value::Index(3)), ("angle", Value::Num(33.0))])),
+            ("bokeh", EffectKind::Blur, params(EffectKind::Blur, &[("technique", Value::Index(4))])),
+            ("zoom", EffectKind::Blur, params(EffectKind::Blur, &[("technique", Value::Index(5))])),
+            ("spin", EffectKind::Blur, params(EffectKind::Blur, &[("technique", Value::Index(6))])),
+            ("normal map", EffectKind::NormalMap, params(EffectKind::NormalMap, &[])),
+            ("normal smooth 4", EffectKind::NormalMap, params(EffectKind::NormalMap, &[("smooth", Value::Num(4.0))])),
+            ("line art sobel", EffectKind::LineArt, params(EffectKind::LineArt, &[])),
+            ("line art dog", EffectKind::LineArt, params(EffectKind::LineArt, &[("method", Value::Index(1))])),
+        ];
+        for (name, kind, p) in cases {
+            let s = std::time::Instant::now();
+            drop(kind.run_cpu(&p, w, h, px.clone()));
+            eprintln!("{name:<18} CPU {:7.1} ms", s.elapsed().as_secs_f64() * 1000.0);
         }
     }
 }

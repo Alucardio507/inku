@@ -16,7 +16,7 @@
 use crate::compute::par_chunks;
 
 mod more;
-pub(crate) use more::palette_colours;
+pub(crate) use more::{bokeh_boost, bokeh_offsets, palette_colours, radial_centre, radial_steps};
 
 // ---- settings ------------------------------------------------------------------------------
 
