@@ -2283,6 +2283,12 @@ impl State {
         (self.hint.strength(now), self.hint.gap, self.hint.spread(), self.canvas_corner_radius() as f32)
     }
 
+    /// The way-back light's colours: themed on the living background, else cool white and the
+    /// accent.
+    fn hint_colours(&self) -> ([f32; 3], [f32; 3], f32, f32) {
+        self.backdrop.hint_colours().unwrap_or(([0.86, 0.91, 1.0], [ACCENT.0, ACCENT.1, ACCENT.2], 0.0, 0.3))
+    }
+
     /// Without the GPU overlay: a soft glow from the window's edge, where the line from the
     /// window's middle to the canvas's leaves it (worked out afresh every frame).
     fn draw_offscreen_hint(&mut self, snap: &gtk::Snapshot, (w, h): (i32, i32)) {
@@ -2304,8 +2310,9 @@ impl State {
         let t = tx.min(ty).min(len);
         let (px, py) = (cx + dx * t, cy + dy * t);
         let radius = self.hint.spread();
-        let peak = self.hint.strength(glib::monotonic_time()) * 0.9;
-        let (r, g, b) = (0.80, 0.87, 1.0);
+        let (near, _, k, _) = self.hint_colours();
+        let peak = self.hint.strength(glib::monotonic_time()) * 0.9 * (1.0 + 0.4 * k);
+        let [r, g, b] = near;
         let stops = [
             gsk::ColorStop::new(0.0, gdk::RGBA::new(r, g, b, peak)),
             gsk::ColorStop::new(0.2, gdk::RGBA::new(r, g, b, peak * 0.72)),
@@ -3148,6 +3155,7 @@ impl State {
             Coverage::Mask(key)
         };
         let glow = self.hint_glow();
+        let glow_colours = self.hint_colours();
         let Some(overlay) = self.tile_cache.gpu_selection_overlay() else { return false };
         if matches!(coverage, Coverage::Mask(_)) && overlay.mask_version() != Some(key) {
             // Coverage, one byte per pixel (halved until the device takes it), filled from the
@@ -3208,6 +3216,7 @@ impl State {
             origin: (origin.0 as f32, origin.1 as f32),
             accent: ACCENT,
             glow,
+            glow_colours,
             lasso: if lasso {
                 self.lasso.iter().map(|&(x, y)| {
                     let (sx, sy) = v.to_screen(x, y);

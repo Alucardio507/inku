@@ -1872,6 +1872,7 @@ mod tests {
             origin: (0.0, 0.0),
             accent: (0.2, 0.55, 1.0),
             glow: (0.0, 0.0, 0.0, 0.0),
+            glow_colours: ([1.0; 3], [1.0; 3], 0.0, 0.3),
             lasso: vec![(2.0, 60.0), (30.0, 60.0), (60.0, 60.0)],
             pulses: Vec::new(),
         };
@@ -1915,6 +1916,7 @@ mod tests {
             origin: (0.0, 0.0),
             accent: (0.2, 0.55, 1.0),
             glow: (0.0, 0.0, 0.0, 0.0),
+            glow_colours: ([1.0; 3], [1.0; 3], 0.0, 0.3),
             lasso: Vec::new(),
             pulses: vec![PulseDraw {
                 id: 1,

@@ -3,6 +3,13 @@
 //!   INKU_BENCH=quick cargo run --release     (about 25 s: 4096 px scenarios)
 //!   INKU_BENCH=full  cargo run --release     (about 60 s: adds 16384 px scenarios)
 //!   INKU_BENCH=pan,stroke-large ...          (only the named scenarios; see `SCENARIOS`)
+//!   INKU_BENCH=list                          (print every scenario and group with what it tests, quit)
+//!   INKU_BENCH=ui                            (UI probes: dock panels driven by script, screenshotted)
+//!
+//! Groups: `quick`, `full`, `io` (file save/open), `shots` (canvas pixels to `INKU_BENCH_SHOTS`
+//! to compare renderers), `ui` (popovers opened/closed by script; each step is captured from the
+//! real compositor with `spectacle` into `INKU_BENCH_SHOTS`, default `~/.cache/inku/shots`, so
+//! surface/compositing bugs a widget snapshot cannot see show up; the report lists the files).
 //!
 //! The report goes to stdout and to `INKU_BENCH_OUT` (default `~/.cache/inku/bench-<time>.txt`).
 //! The app quits when the run is over; nothing is saved and no setting is changed.
@@ -66,6 +73,9 @@ enum Action {
     /// An effect preview shown at "fit", changed while zoomed in close, then the view jumps
     /// back out to "fit", over and over (pictures cached per level go out of date).
     EffectLevels,
+    /// UI probe: open and close the layer panel (and a row's right-click menu) in the ways a
+    /// user does, screenshotting the whole monitor after each step (see the header).
+    LayerMenu,
     /// Save and open a synthetic drawing of `canvas` px and `layers` layers through the real file
     /// code (temporary file), timing each step and its peak memory.
     FileIo,
@@ -98,6 +108,7 @@ const SCENARIOS: &[Scenario] = &[
     Scenario { name: "effect-zoom", canvas: 4096, layers: 2, seconds: 6.0, zoom_rel: 6.0, action: Action::EffectZoom },
     Scenario { name: "effect-levels", canvas: 4096, layers: 2, seconds: 6.0, zoom_rel: 1.0, action: Action::EffectLevels },
     Scenario { name: "huge-effect-zoom", canvas: 16384, layers: 2, seconds: 8.0, zoom_rel: 1.0, action: Action::EffectZoom },
+    Scenario { name: "ui-layer-menu", canvas: 4096, layers: 4, seconds: 9.0, zoom_rel: 1.0, action: Action::LayerMenu },
     Scenario { name: "file-io", canvas: 4096, layers: 6, seconds: 2.0, zoom_rel: 1.0, action: Action::FileIo },
     Scenario { name: "file-io-huge", canvas: 16384, layers: 3, seconds: 2.5, zoom_rel: 1.0, action: Action::FileIo },
     Scenario { name: "shot-strokes-far", canvas: 4096, layers: 2, seconds: 1.6, zoom_rel: 0.45, action: Action::StrokeShot(140.0) },
@@ -120,6 +131,27 @@ const SCENARIOS: &[Scenario] = &[
     Scenario { name: "huge-stroke", canvas: 16384, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::Stroke(Tool::Pen, 900.0) },
 ];
 
+impl Scenario {
+    fn is_shot(&self) -> bool {
+        matches!(self.action, Action::Shot(..) | Action::StrokeShot(..))
+    }
+    fn is_ui(&self) -> bool {
+        matches!(self.action, Action::LayerMenu)
+    }
+}
+
+/// What the UI probes can do to the app's widgets outside the canvas (given by main.rs).
+pub struct Ui {
+    /// Open the layer panel as a click on its dock button does.
+    pub open_layers: Box<dyn Fn()>,
+    /// Open layer row `n`'s right-click menu (0 = top row); false when there is no such row.
+    pub open_layer_menu: Box<dyn Fn(usize) -> bool>,
+    /// Close the layer panel the way the pointer leaving it does (its own popdown).
+    pub close_layers: Box<dyn Fn()>,
+    /// Close every dock panel (Escape / a click outside).
+    pub dismiss: Box<dyn Fn()>,
+}
+
 /// The scenarios asked for by `INKU_BENCH`, if any.
 pub fn requested() -> Option<Vec<&'static Scenario>> {
     let spec = std::env::var("INKU_BENCH").ok()?;
@@ -128,10 +160,18 @@ pub fn requested() -> Option<Vec<&'static Scenario>> {
         return None;
     }
     let picked: Vec<&Scenario> = match spec {
-        "full" | "1" | "all" => SCENARIOS.iter().filter(|s| !matches!(s.action, Action::Shot(..) | Action::StrokeShot(..))).collect(),
-        "quick" => SCENARIOS.iter().filter(|s| s.canvas <= 4096 && !matches!(s.action, Action::Shot(..) | Action::StrokeShot(..))).collect(),
+        "full" | "1" | "all" => SCENARIOS.iter().filter(|s| !s.is_shot() && !s.is_ui()).collect(),
+        "quick" => SCENARIOS.iter().filter(|s| s.canvas <= 4096 && !s.is_shot() && !s.is_ui()).collect(),
         "io" => SCENARIOS.iter().filter(|s| matches!(s.action, Action::FileIo)).collect(),
         "shots" => SCENARIOS.iter().filter(|s| matches!(s.action, Action::Shot(..) | Action::StrokeShot(..))).collect(),
+        "ui" => SCENARIOS.iter().filter(|s| s.is_ui()).collect(),
+        "list" => {
+            println!("groups: quick (<= 4096 px, no shots/ui), full (all but shots/ui), io, shots, ui\nscenarios:");
+            for s in SCENARIOS {
+                println!("  {:<20} {:>5} px, {} layers, {:>4.1} s, zoom x{:<4}  {:?}", s.name, s.canvas, s.layers, s.seconds, s.zoom_rel, ActionName(s.action));
+            }
+            std::process::exit(0);
+        }
         list => {
             let names: Vec<&str> = list.split(',').map(str::trim).collect();
             SCENARIOS.iter().filter(|s| names.contains(&s.name)).collect()
@@ -194,6 +234,9 @@ struct Run {
     results: Vec<RunResult>,
     /// A running effect preview (layer id, the layer's pixels when it began).
     effect: Option<(u64, (usize, usize, Vec<u32>))>,
+    ui: Rc<Ui>,
+    /// UI probe: the script step reached (each step runs once).
+    ui_step: usize,
 }
 
 fn percentile(sorted: &[f32], q: f32) -> f32 {
@@ -269,6 +312,7 @@ impl Run {
         }
         let shot = matches!(sc.action, Action::Shot(..) | Action::StrokeShot(..));
         self.frame_no = 0;
+        self.ui_step = 0;
         crate::canvas::FROZEN_CLOCK.store(shot, std::sync::atomic::Ordering::Relaxed);
         match sc.action {
             // (Off-centre, so mirroring and turning really move the picture.)
@@ -310,6 +354,51 @@ impl Run {
         let (cx, cy) = (w * 0.5, h * 0.5);
         match sc.action {
             Action::Static | Action::Shot(..) | Action::FileIo => canvas.queue_draw(),
+            Action::LayerMenu => {
+                canvas.queue_draw();
+                // (time, what to do, label of the screenshot taken just before the next step)
+                const SCRIPT: &[(f64, &str)] = &[
+                    (0.3, "open"),
+                    (1.2, "shot:1-open"),
+                    (1.6, "row-menu"),
+                    (2.5, "shot:2-row-menu"),
+                    (2.9, "close"),
+                    (3.6, "open"),
+                    (4.5, "shot:3-reopened-after-close-with-menu"),
+                    (4.9, "dismiss"),
+                    (5.4, "open"),
+                    (6.3, "shot:4-reopened-after-dismiss"),
+                    (6.6, "close"),
+                    (7.0, "open"),
+                    (7.9, "shot:5-reopened-again"),
+                    (8.3, "dismiss"),
+                ];
+                while let Some(&(at, what)) = SCRIPT.get(self.ui_step) {
+                    if t < at {
+                        break;
+                    }
+                    self.ui_step += 1;
+                    let ui = self.ui.clone();
+                    match what {
+                        "open" => (ui.open_layers)(),
+                        "row-menu" => {
+                            if !(ui.open_layer_menu)(0) {
+                                let _ = writeln!(self.report, "  (no layer row to open a menu on)");
+                            }
+                        }
+                        "close" => (ui.close_layers)(),
+                        "dismiss" => (ui.dismiss)(),
+                        shot => {
+                            let label = shot.trim_start_matches("shot:");
+                            let line = match screen_shot(&format!("{}-{label}", sc.name)) {
+                                Ok(path) => format!("  {label}: {}", path.display()),
+                                Err(e) => format!("  {label}: screenshot failed: {e}"),
+                            };
+                            let _ = writeln!(self.report, "{line}");
+                        }
+                    }
+                }
+            }
             Action::PanFullscreen => {
                 let a = t * 1.6;
                 canvas.bench_view(sc.zoom_rel, 0.5 + 0.18 * a.cos(), 0.5 + 0.18 * a.sin());
@@ -692,6 +781,7 @@ impl std::fmt::Debug for ActionName {
             Action::BigEdit => write!(f, "invert a whole layer, undo, redo"),
             Action::EffectZoom => write!(f, "gravity previews while wheel-zooming and panning"),
             Action::EffectLevels => write!(f, "gravity previews changed at another zoom level"),
+            Action::LayerMenu => write!(f, "UI: layer panel + row menu opened/closed, monitor screenshots"),
         }
     }
 }
@@ -824,6 +914,24 @@ fn screenshot(canvas: &InkCanvas, path: &std::path::Path) -> Result<(), String> 
     texture.save_to_png(path).map_err(|e| e.to_string())
 }
 
+/// Capture the whole current monitor as the compositor shows it (popups included) with KDE's
+/// `spectacle`, in the background; returns where the picture will be.
+fn screen_shot(name: &str) -> Result<std::path::PathBuf, String> {
+    let dir = std::env::var_os("INKU_BENCH_SHOTS")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| glib::user_cache_dir().join("inku").join("shots"));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join(format!("{name}.png"));
+    std::process::Command::new("spectacle")
+        .args(["-b", "-n", "-m", "-o"])
+        .arg(&path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("spectacle: {e}"))?;
+    Ok(path)
+}
+
 fn renderer_name(window: &gtk::Window) -> String {
     window
         .renderer()
@@ -843,7 +951,7 @@ fn out_path() -> std::path::PathBuf {
 }
 
 /// Start the scripted run once the window is mapped; quits the application at the end.
-pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &InkCanvas, scenarios: Vec<&'static Scenario>) {
+pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &InkCanvas, scenarios: Vec<&'static Scenario>, ui: Ui) {
     let run = Rc::new(RefCell::new(Run {
         scenarios,
         index: 0,
@@ -863,6 +971,8 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
         frame_no: 0,
         results: Vec::new(),
         effect: None,
+        ui: Rc::new(ui),
+        ui_step: 0,
     }));
     let (app, window, canvas) = (app.clone(), window.clone(), canvas.clone());
     canvas.bench_take_input();

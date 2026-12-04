@@ -867,6 +867,41 @@ impl Dock {
     pub fn dismiss_popovers(&self) -> bool {
         self.inner.dismiss_popovers()
     }
+
+    /// The dock actions the benchmark's UI probes drive.
+    pub fn bench_ui(&self) -> crate::bench::Ui {
+        let weak = Rc::downgrade(&self.inner);
+        let (w1, w2, w3, w4) = (weak.clone(), weak.clone(), weak.clone(), weak);
+        crate::bench::Ui {
+            open_layers: Box::new(move || {
+                if let Some(me) = w1.upgrade() {
+                    me.open_layers();
+                }
+            }),
+            open_layer_menu: Box::new(move |n| {
+                let Some(me) = w2.upgrade() else { return false };
+                let rows = me.layer_rows.borrow();
+                let mut rows: Vec<_> = rows.iter().collect();
+                rows.sort_by(|a, b| a.target.get().total_cmp(&b.target.get()));
+                let Some(row) = rows.get(n) else { return false };
+                me.layer_hover_count.set(me.layer_hover_count.get().max(1));
+                me.layer_hover_gen.set(me.layer_hover_gen.get().wrapping_add(1));
+                row.menu.set_pointing_to(Some(&gdk::Rectangle::new(40, 10, 1, 1)));
+                row.menu.popup();
+                true
+            }),
+            close_layers: Box::new(move || {
+                if let Some(me) = w3.upgrade() {
+                    me.layers_popover.popdown();
+                }
+            }),
+            dismiss: Box::new(move || {
+                if let Some(me) = w4.upgrade() {
+                    me.dismiss_popovers();
+                }
+            }),
+        }
+    }
 }
 
 #[allow(deprecated)] // the display-wide CSS hook is the usual way for an app-wide stylesheet
@@ -1421,6 +1456,9 @@ impl Inner {
         let weak = Rc::downgrade(self);
         self.layers_popover.connect_closed(move |_| {
             if let Some(me) = weak.upgrade() {
+                // A row's menu left "visible" here would come back with the panel, unplaced
+                // (an empty square behind it), until something redrew it: close it with the panel.
+                me.close_layer_menus();
                 me.layers_open.set(false);
                 me.layer_hover_count.set(0);
                 me.layer_hover_gen.set(me.layer_hover_gen.get().wrapping_add(1));
@@ -1571,11 +1609,23 @@ impl Inner {
     fn open_layers(self: &Rc<Self>) {
         self.settings_popover.popdown();
         self.settings_open.set(false);
+        if !self.layers_popover.is_visible() {
+            self.close_layer_menus();
+        }
         self.refresh_layers();
         self.layers_open.set(true);
         self.layers_popover.set_pointing_to(self.beside_dock(self.layers_btn.upcast_ref()).as_ref());
         self.layers_popover.popup();
         self.evaluate();
+    }
+
+    /// Close every layer row's right-click menu.
+    fn close_layer_menus(&self) {
+        for row in self.layer_rows.borrow().iter() {
+            if row.menu.is_visible() {
+                row.menu.popdown();
+            }
+        }
     }
 
     fn layer_hover_enter(self: &Rc<Self>) {

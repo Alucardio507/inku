@@ -48,6 +48,8 @@ struct Sel {
     segs: f32,          // lasso segments
     accent: vec3<f32>,
     glow: vec4<f32>,    // the way back: strength (0 = off), gap and reach (screen px), corner radius
+    hint0: vec4<f32>,   // the way back: colour at the source, 0 = a light .. 1 = a shadow
+    hint1: vec4<f32>,   // ... colour further out, the background's mean lightness (OKLab)
 };
 
 struct Seg {
@@ -91,9 +93,13 @@ fn way_back(pos: vec2<f32>, c: vec2<f32>, reach: f32) -> vec4<f32> {
     let rim = exp(-x * 9.0) * 0.45;
     // (8-bit dark gradients band: a little noise below one step hides that.)
     let n = fract(sin(dot(pos, vec2<f32>(12.9898, 78.233))) * 43758.5453) - 0.5;
-    let a = clamp(u.glow.x * (body + rim) * smoothstep(0.0, 1.5, ds) + n / 255.0, 0.0, 1.0);
-    // Cool white at the source, the accent further out.
-    let rgb = mix(vec3<f32>(0.86, 0.91, 1.0), u.accent, 0.55 * x);
+    // A light needs more over a mid-tone background; a shadow needs a little more to show.
+    let gain = mix(1.0 + 0.6 * smoothstep(0.35, 0.65, u.hint1.w), 1.4, u.hint0.w);
+    let a = clamp(u.glow.x * gain * (body + rim) * smoothstep(0.0, 1.5, ds) + n / 255.0, 0.0, 1.0);
+    // The background's theme: one colour at the source, another further out, and the two
+    // sliding slowly along the edge, so it is never one flat colour.
+    let wob = 0.5 + 0.5 * sin(dot(pos, vec2<f32>(0.0037, 0.0029)) + u.time * 0.5);
+    let rgb = mix(u.hint0.rgb, u.hint1.rgb, clamp(0.35 * wob + 0.55 * x, 0.0, 1.0));
     return vec4<f32>(rgb * a, a);
 }
 
@@ -355,6 +361,8 @@ struct SelUniform {
     pad: [f32; 3],
     accent: [f32; 4],
     glow: [f32; 4],
+    hint0: [f32; 4],
+    hint1: [f32; 4],
 }
 
 #[repr(C)]
@@ -440,6 +448,9 @@ pub(crate) struct Overlay {
     /// The light from under an out-of-sight canvas: strength (0 = none), the canvas's gap to the
     /// window and how far the light reaches into it (screen px), the canvas corners' radius.
     pub(crate) glow: (f32, f32, f32, f32),
+    /// Its colours: (at the source, further out) as sRGB, 0 = a light .. 1 = a shadow, and the
+    /// background's mean lightness (OKLab).
+    pub(crate) glow_colours: ([f32; 3], [f32; 3], f32, f32),
     /// The lasso being dragged, in screen coordinates (empty: none).
     pub(crate) lasso: Vec<(f32, f32)>,
     /// Undo / redo ripples still running, oldest first.
@@ -724,6 +735,8 @@ impl SelectionOverlay {
             pad: [0.0; 3],
             accent: [o.accent.0, o.accent.1, o.accent.2, 0.0],
             glow: [o.glow.0, o.glow.1, o.glow.2.max(1.0), o.glow.3],
+            hint0: [o.glow_colours.0[0], o.glow_colours.0[1], o.glow_colours.0[2], o.glow_colours.2],
+            hint1: [o.glow_colours.1[0], o.glow_colours.1[1], o.glow_colours.1[2], o.glow_colours.3],
         };
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -925,12 +938,12 @@ mod tests {
             label: Some("test selection overlay"),
             source: wgpu::ShaderSource::Wgsl(SHADER.into()),
         });
-        assert!(pollster::block_on(scope.pop()).is_none(), "the selection overlay shader does not validate");
+        if let Some(e) = pollster::block_on(scope.pop()) { panic!("the selection overlay shader does not validate: {e}"); }
     }
 
     #[test]
     fn uniform_layout_matches_the_shader() {
-        assert_eq!(std::mem::size_of::<super::SelUniform>(), 192);
+        assert_eq!(std::mem::size_of::<super::SelUniform>(), 224);
         assert_eq!(std::mem::size_of::<super::GpuSeg>(), 32);
         assert_eq!(std::mem::size_of::<super::PulseUniform>(), 64);
     }

@@ -34,6 +34,11 @@ const SAMPLE: usize = 32;
 const BLOBS: usize = 8;
 /// How far the background's lightness is pushed away from the canvas's (0..1).
 const CONTRAST_PULL: f32 = 0.35;
+/// The darkest a blob gets (OKLab L): next to black; the blobs' light and colour keep it
+/// from being flat.
+const L_FLOOR: f32 = 0.065;
+/// The lightest a blob gets (OKLab L).
+const L_CAP: f32 = 0.86;
 /// Shown while the drawing has no colour yet (the lab's "Dark ink").
 const DEFAULT_PALETTE: [u32; 5] = [0x1a1a2e, 0x16213e, 0x0f3460, 0x2b2d42, 0x3d1e6d];
 
@@ -44,8 +49,8 @@ struct U {
     c: vec4<f32>,      // widget px per background px (x, y), screen px per canvas px, corner radius (canvas px)
     m: vec4<f32>,      // screen -> canvas: linear part
     d: vec4<f32>,      // screen -> canvas: offset (x, y); canvas half size (x, y)
-    glow: vec4<f32>,   // glow colour (OKLab), strength
-    e: vec4<f32>,      // glow y offset, unused, sigma (screen px), unused
+    glow: vec4<f32>,   // 0 glow .. 1 shadow, zoomed-out boost, theme hue A (OKLab a, b)
+    e: vec4<f32>,      // glow y offset, hue B a, sigma (screen px), hue B b
     base: vec4<f32>,   // OKLab
     pal: array<vec4<f32>, 8>, // OKLab
 };
@@ -118,12 +123,29 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     lab = vec3<f32>(lab.x + rim * 0.1, lab.yz * (1.0 + rim * 0.3));
     // Calm corners.
     lab.x *= 1.0 - 0.18 * dot(p, p);
-    // The canvas's glow / shadow, tinted with the background's hue: a wide, soft gaussian
-    // outside its rounded rectangle (wide enough to stay smooth at this resolution).
+    // The canvas's glow / shadow outside its rounded rectangle, as a lightness step sized to
+    // the background under it, so it reads the same everywhere: a light glow stays faint on
+    // near-black (a little light shows a lot there), a shadow deepens the brighter the
+    // background gets. Its profile is a light's, not a band's: a soft core plus a long halo
+    // that thins out like scattered light (~1/x^3) instead of stopping, so it never has an edge.
     let screen = pos.xy * u.c.xy - vec2<f32>(0.0, u.e.x);
-    let d = max(canvas_distance(screen), 0.0);
-    lab = mix(lab, u.glow.xyz, u.glow.a * exp(-d * d / (2.0 * u.e.z * u.e.z)));
-    return vec4<f32>(srgb(lab), 1.0);
+    let x = max(canvas_distance(screen), 0.0) / u.e.z;
+    let halo = pow(1.0 + x * x * 0.2, -1.5);
+    // (and it breathes a little along the edge, so it is not one even ring)
+    let breathe = 0.88 + 0.12 * sin(dot(screen, vec2<f32>(0.0029, -0.0021)) - t * 1.3 + seed * 2.0);
+    let g = (0.4 * exp(-1.1 * x * x) + 0.6 * halo) * breathe * u.glow.y;
+    let k = u.glow.x;
+    let lift = mix(0.05, 0.12, smoothstep(0.08, 0.45, lab.x));
+    let sink = mix(0.07, 0.2, smoothstep(0.5, 0.85, lab.x));
+    lab.x = clamp(lab.x + g * mix(lift, -sink, k), 0.0, 1.0);
+    // Its colour is not uniform: two theme hues slide along it, slowly.
+    let gg = min(g, 1.0);
+    let wob = 0.5 + 0.5 * sin(dot(screen, vec2<f32>(0.0042, 0.0031)) + t * 1.7 + seed);
+    let hue = mix(u.glow.zw, u.e.yw, wob);
+    lab = vec3<f32>(lab.x, mix(lab.yz * (1.0 - gg * mix(0.3, 0.05, k)), hue, gg * 0.45));
+    // (a fraction of an 8-bit step of noise, so the wide dark gradients never band)
+    let n = fract(sin(dot(pos.xy, vec2<f32>(12.9898, 78.233))) * 43758.5453) - 0.5;
+    return vec4<f32>(srgb(lab) + n / 255.0, 1.0);
 }
 "#;
 
@@ -346,6 +368,13 @@ pub(crate) struct Backdrop {
     /// 0 = white glow (dark background) .. 1 = dark shadow (light background), gliding.
     light: f32,
     light_goal: bool,
+    /// 0 = the drawing has an accent .. 1 = colourless (then faint hues drift in and out), gliding.
+    colourless: f32,
+    colourless_goal: bool,
+    /// 0 = canvas big on screen .. 1 = zoomed far out (the background dims and calms), gliding.
+    dim: f32,
+    /// The way-back light's colours (see `hint_colours`).
+    hint: ([f32; 3], [f32; 3], f32, f32),
 }
 
 impl Backdrop {
@@ -366,6 +395,10 @@ impl Backdrop {
             seed: 0.0,
             light: 0.0,
             light_goal: false,
+            colourless: 0.0,
+            colourless_goal: false,
+            dim: 0.0,
+            hint: ([0.86, 0.91, 1.0], [0.2, 0.55, 1.0], 0.0, 0.3),
         }
     }
 
@@ -402,6 +435,7 @@ impl Backdrop {
                 self.stamp = stamp;
                 if let Some(p) = palette_of(doc) {
                     self.goal = blob_colours(&p);
+                    self.colourless_goal = accent_of(&p).is_none();
                 }
                 self.seed_goal = (unit(doc.document_id() as f64 * 0.618) * 12.566) as f32;
             }
@@ -427,30 +461,84 @@ impl Backdrop {
                 c[j] += (goal[j] - c[j]) * g;
             }
         }
+        // A colourless drawing stays mostly neutral: now and then a few blobs take a faint colour
+        // (each on its own slow breath), all close to one slowly turning theme hue, and a touch
+        // lighter than the neutral ones so they read even on near-black.
+        self.colourless += ((self.colourless_goal as u8 as f32) - self.colourless) * glide(2.0);
+        let mut shown = self.cur;
+        if self.colourless > 1e-3 {
+            use std::f64::consts::TAU;
+            let theme = seed * 1.7 + sec * TAU / 300.0 + 0.8 * (sec * TAU / 170.0).sin();
+            for (i, c) in shown.iter_mut().enumerate() {
+                let f = i as f64 + 1.0;
+                let hue = theme + (unit(f * 3.7) - 0.5) * 0.7 + 0.15 * (sec * TAU / (60.0 + 50.0 * unit(f * 2.3))).sin();
+                let breath = 0.5 + 0.5 * (sec * TAU / (35.0 + 40.0 * unit(f * 5.3)) + unit(f * 1.9) * TAU).sin();
+                // On only near the top of its breath: a few blobs at a time, the base never.
+                let on = if i == BLOBS { 0.0 } else { smoothstep(0.6, 0.95, breath as f32) };
+                let amp = 0.006 + 0.04 * on;
+                let (a, b) = (hue.cos() as f32 * amp, hue.sin() as f32 * amp);
+                c[0] += 0.05 * on * self.colourless;
+                c[1] += (a - c[1]) * self.colourless;
+                c[2] += (b - c[2]) * self.colourless;
+            }
+        }
+        // Zoomed far out the canvas is small: the background dims and quietens, so it is easy
+        // to find (gliding, so a zoom never makes it jump).
+        let zoom = place.zoom.max(1e-6);
+        let span = (place.canvas.0 * zoom / place.size.0.max(1.0)).max(place.canvas.1 * zoom / place.size.1.max(1.0));
+        self.dim += ((1.0 - smoothstep(0.04, 0.22, span)) - self.dim) * glide(0.35);
+        let dim = self.dim;
+        for c in shown.iter_mut() {
+            let chroma = 1.0 - 0.3 * dim;
+            *c = [0.04 + (c[0] - 0.04) * (1.0 - 0.35 * dim), c[1] * chroma, c[2] * chroma];
+        }
         // Contrast rule, with hysteresis: a white glow on dark backgrounds, a dark shadow on light.
-        let l = self.cur[..BLOBS].iter().map(|c| c[0]).sum::<f32>() / BLOBS as f32 * 0.85;
+        let mean_l = shown[..BLOBS].iter().map(|c| c[0]).sum::<f32>() / BLOBS as f32;
+        let l = mean_l * 0.85;
         self.light_goal = if self.light_goal { l > 0.52 } else { l > 0.62 };
         self.light += ((self.light_goal as u8 as f32) - self.light) * glide(0.4);
 
         let (w, h) = (((place.size.0 as f64 / DIV).ceil() as u32).clamp(2, MAX_SIDE), ((place.size.1 as f64 / DIV).ceil() as u32).clamp(2, MAX_SIDE));
         let k = self.light;
         let lab = |c: [f32; 3]| [c[0], c[1], c[2], 1.0];
-        // Glow: a near-white with a breath of the background's hue; shadow: a deep shade of it.
-        let base = self.cur[BLOBS];
-        let glow = [0.97 - 0.85 * k, base[1] * (0.25 + 0.25 * k), base[2] * (0.25 + 0.25 * k)];
-        let zoom = place.zoom.max(1e-6);
+        let base = shown[BLOBS];
+        // Two theme hues for the lights, sliding slowly through the blobs' colours.
+        let hue_at = |phase: f64| {
+            let i = phase.rem_euclid(BLOBS as f64);
+            let (a, t) = (i.floor() as usize, (i.fract() as f32).powi(2) * (3.0 - 2.0 * i.fract() as f32));
+            let (p, q) = (shown[a], shown[(a + 1) % BLOBS]);
+            let (x, y) = (p[1] + (q[1] - p[1]) * t, p[2] + (q[2] - p[2]) * t);
+            let c = x.hypot(y);
+            let cap = c.min(0.07) / c.max(1e-4);
+            [x * cap, y * cap]
+        };
+        let (hue_a, hue_b) = (hue_at(sec / 23.0 + seed), hue_at(sec / 31.0 + seed + 3.5));
+        // The way-back light (window edge): pale tints of them as a light, deep shades as a shadow.
+        let tone = |light: f32, dark: f32, h: [f32; 2], cl: f32, cd: f32| {
+            let lab = [light + (dark - light) * k, h[0] * (cl + (cd - cl) * k), h[1] * (cl + (cd - cl) * k)];
+            srgb_of(lab)
+        };
+        self.hint = (tone(0.93, 0.13, hue_a, 0.6, 0.7), tone(0.8, 0.22, hue_b, 1.2, 0.9), k, mean_l);
+        // Zoomed out, the canvas is a small thing to find: its glow grows wider and a bit
+        // stronger as it shrinks on screen.
+        let small = 1.0 - smoothstep(0.06, 0.4, span);
         let mut u = Uniforms {
             a: [w as f32, h as f32, (sec * 0.3) as f32, self.seed],
-            b: [wander(1.0, 0.55, 0.85), wander(2.0, 0.5, 1.6), wander(3.0, 0.15, 0.85), wander(4.0, 0.25, 0.8)],
+            b: [
+                wander(1.0, 0.55, 0.85),
+                wander(2.0, 0.5, 1.6) * (1.0 - 0.5 * dim),
+                wander(3.0, 0.15, 0.85) * (1.0 - 0.4 * dim),
+                wander(4.0, 0.2, 1.15) * (1.0 - 0.6 * dim),
+            ],
             c: [place.size.0 / w as f32, place.size.1 / h as f32, zoom, place.radius / zoom],
             m: place.to_canvas.0,
             d: [place.to_canvas.1[0], place.to_canvas.1[1], place.canvas.0 * 0.5, place.canvas.1 * 0.5],
-            glow: [glow[0], glow[1], glow[2], 0.2 + 0.1 * k],
-            e: [8.0 * k, 0.0, 30.0 + 4.0 * k, 0.0],
+            glow: [k, 1.0 + 0.3 * small, hue_a[0], hue_a[1]],
+            e: [8.0 * k, hue_b[0], (28.0 + 4.0 * k) * (1.0 + 0.6 * small), hue_b[1]],
             base: lab(base),
             pal: [[0.0; 4]; BLOBS],
         };
-        for (p, c) in u.pal.iter_mut().zip(&self.cur) {
+        for (p, c) in u.pal.iter_mut().zip(&shown) {
             *p = lab(*c);
         }
         let gpu = self.gpu.as_mut().expect("made above");
@@ -470,6 +558,13 @@ impl Backdrop {
             }
         }
         gpu.submit(w, h, &u, busy);
+    }
+
+    /// The way-back light's colours, themed on the background: (at the source, further out) as
+    /// sRGB 0..1, 0 = a light .. 1 = a shadow, and the background's mean lightness (OKLab).
+    /// None while the background is off.
+    pub(crate) fn hint_colours(&self) -> Option<([f32; 3], [f32; 3], f32, f32)> {
+        (self.running() && self.shown.is_some()).then_some(self.hint)
     }
 
     /// The picture to stretch over the whole widget (linear filter), if the background is on.
@@ -498,6 +593,11 @@ impl Backdrop {
 }
 
 /// A repeatable 0..1 value for `x`.
+fn smoothstep(lo: f32, hi: f32, x: f32) -> f32 {
+    let t = ((x - lo) / (hi - lo)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 fn unit(x: f64) -> f64 {
     let mut h = (x * 1e4) as i64 as u64;
     h ^= h >> 33;
@@ -510,7 +610,6 @@ fn lin(c: f32) -> f32 {
     if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
 }
 
-#[cfg(test)]
 fn unlin(c: f32) -> f32 {
     let c = c.clamp(0.0, 1.0);
     if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
@@ -541,7 +640,6 @@ fn linear_of([l, a, b]: [f32; 3]) -> [f32; 3] {
 }
 
 /// OKLab -> sRGB-encoded 0..1 (clamped).
-#[cfg(test)]
 fn srgb_of(lab: [f32; 3]) -> [f32; 3] {
     linear_of(lab).map(unlin)
 }
@@ -616,23 +714,28 @@ fn palette_from_rgba(px: &[u8]) -> Option<Palette> {
     Some(Palette { colours: centres, weights: counts.map(|c| c / total) })
 }
 
+/// The accent hue: the most colourful colour that covers a noticeable share (None: colourless).
+fn accent_of(p: &Palette) -> Option<(f32, f32)> {
+    (0..5)
+        .filter(|&i| p.weights[i] >= 0.02)
+        .map(|i| (p.colours[i][1], p.colours[i][2]))
+        .max_by(|a, b| a.0.hypot(a.1).total_cmp(&b.0.hypot(b.1)))
+        .filter(|(a, b)| a.hypot(*b) > 0.03)
+}
+
 /// Each blob's colour, plus the base colour (last), from the palette, all in OKLab:
 /// * blobs per colour follow its coverage, softened (share^0.6) so a small accent still shows;
 /// * `harmonise` keeps every colour pleasant (see there).
 fn blob_colours(p: &Palette) -> [[f32; 3]; BLOBS + 1] {
     let mean_l: f32 = (0..5).map(|i| p.colours[i][0] * p.weights[i]).sum();
-    // The accent hue: the most colourful colour that covers a noticeable share. A drawing
-    // without one gets a cool slate.
-    let accent = (0..5)
-        .filter(|&i| p.weights[i] >= 0.02)
-        .map(|i| (p.colours[i][1], p.colours[i][2]))
-        .max_by(|a, b| a.0.hypot(a.1).total_cmp(&b.0.hypot(b.1)))
-        .filter(|(a, b)| a.hypot(*b) > 0.03)
-        .unwrap_or((-0.01, -0.03));
+    // A drawing without an accent gets a cool slate here (`step` then lets colours drift in).
+    let accent = accent_of(p).unwrap_or((-0.01, -0.03));
     let fix = |c| harmonise(c, mean_l, accent);
     let mut order: Vec<usize> = (0..5).filter(|&i| p.weights[i] > 0.0).collect();
     order.sort_by(|&a, &b| p.weights[b].total_cmp(&p.weights[a]));
-    let soft: Vec<f32> = order.iter().map(|&i| p.weights[i].powf(0.6)).collect();
+    // (A vivid colour also counts a little more: a drawing's bright colours are what make
+    // the background interesting.)
+    let soft: Vec<f32> = order.iter().map(|&i| p.weights[i].powf(0.6) * (1.0 + 2.0 * p.colours[i][1].hypot(p.colours[i][2]))).collect();
     let total: f32 = soft.iter().sum();
     let mut out = [[0.0; 3]; BLOBS + 1];
     for (blob, colour) in out[..BLOBS].iter_mut().enumerate() {
@@ -650,20 +753,25 @@ fn blob_colours(p: &Palette) -> [[f32; 3]; BLOBS + 1] {
             base[j] += p.colours[i][j] * p.weights[i];
         }
     }
-    // The base (what shows between blobs) is a deeper, quieter version of the mean.
+    // The base (what shows between blobs) is a deeper, quieter version of the mean (on dark
+    // drawings it stays a touch above black, so the valleys keep some depth).
     let base = fix(base);
-    out[BLOBS] = [base[0] * 0.65, base[1] * 0.7, base[2] * 0.7];
+    out[BLOBS] = [base[0] * 0.62 + 0.012, base[1] * 0.7, base[2] * 0.7];
     out
 }
 
 /// Colour rules that keep the background good-looking whatever the drawing:
-/// * lightness pushed away from the canvas's average (the canvas stands out), then kept in a
-///   comfortable middle band: never pure black, never glaring white;
+/// * a light drawing pushes the lightness down (the canvas stands out); a dark one does not push
+///   it up, so a dark drawing gets a dark background (the glow finds the canvas). Then dark
+///   tones are compressed above `L_FLOOR` rather than clipped (never flat black) and the top is
+///   capped (never glaring white);
 /// * greys pick up a breath of the accent hue (an analogous, unified scheme instead of flat grey);
-/// * chroma capped (no neon glare), and out-of-gamut colours brought in by lowering chroma
-///   only, so the hue never shifts.
+/// * chroma capped, higher for vivid sources (colour, but no neon glare), and out-of-gamut
+///   colours brought in by lowering chroma only, so the hue never shifts.
 fn harmonise([l, a, b]: [f32; 3], canvas_l: f32, (ha, hb): (f32, f32)) -> [f32; 3] {
-    let l = (l + ((1.0 - canvas_l) - l) * CONTRAST_PULL).clamp(0.25, 0.8);
+    let l = l + ((1.0 - canvas_l) - l) * CONTRAST_PULL * smoothstep(0.25, 0.6, canvas_l);
+    const KNEE: f32 = 0.45;
+    let l = if l < KNEE { L_FLOOR + (KNEE - L_FLOOR) * (l.max(0.0) / KNEE).powf(1.8) } else { l.min(L_CAP) };
     let mut c = a.hypot(b);
     let (mut da, mut db) = if c > 1e-4 { (a / c, b / c) } else { (0.0, 0.0) };
     const GREY: f32 = 0.04;
@@ -674,7 +782,8 @@ fn harmonise([l, a, b]: [f32; 3], canvas_l: f32, (ha, hb): (f32, f32)) -> [f32; 
         c = ma.hypot(mb);
         (da, db) = if c > 1e-4 { (ma / c, mb / c) } else { (0.0, 0.0) };
     }
-    c = c.min(0.17);
+    // A vivid source keeps much of its colour (up to 0.22); a calm one stays calm.
+    c = c.min(0.17 + 0.05 * smoothstep(0.15, 0.25, c));
     let in_gamut = |c: f32| linear_of([l, da * c, db * c]).iter().all(|v| (-1e-3..=1.0 + 1e-3).contains(v));
     if !in_gamut(c) {
         let (mut lo, mut hi) = (0.0, c);
@@ -765,13 +874,21 @@ mod tests {
     }
 
     #[test]
+    fn dark_drawings_get_a_dark_background() {
+        let black: Vec<u8> = [10u8, 10, 12, 255].repeat(1000);
+        let blobs = blob_colours(&palette_from_rgba(&black).expect("painted"));
+        assert!(blobs[..BLOBS].iter().all(|c| c[0] < 0.2), "{blobs:?}");
+        assert!(blobs[BLOBS][0] > 0.05, "never flat black: {:?}", blobs[BLOBS]);
+    }
+
+    #[test]
     fn harmonised_colours_are_calm_in_gamut_and_tinted() {
         let accent = (0.15, 0.06); // a red
         for c in [[255u8, 0, 0], [0, 255, 0], [0, 0, 255], [255, 0, 255], [255, 255, 255], [0, 0, 0], [128, 128, 128]] {
             for canvas_l in [0.0, 0.5, 1.0] {
                 let h = harmonise(oklab(c), canvas_l, accent);
-                assert!((0.25..=0.8).contains(&h[0]), "{c:?}: L {}", h[0]);
-                assert!(h[1].hypot(h[2]) <= 0.17 + 1e-4, "{c:?}: chroma");
+                assert!((L_FLOOR..=L_CAP).contains(&h[0]), "{c:?}: L {}", h[0]);
+                assert!(h[1].hypot(h[2]) <= 0.22 + 1e-4, "{c:?}: chroma");
                 assert!(linear_of(h).iter().all(|v| (-2e-3..=1.002).contains(v)), "{c:?} out of gamut: {h:?}");
             }
         }
