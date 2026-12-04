@@ -5,9 +5,14 @@
 //! map well onto a GPU:
 //!
 //!   * Blur (Gaussian, Box, Triangle, and straight horizontal/vertical Motion): the same chain of
-//!     box blurs as the CPU code, as one compute thread per row/column running a sliding window.
-//!     Between passes the pixels stay on the device as packed 16-bit floats (8 bytes per pixel),
-//!     so a chain of three boxes per axis costs one upload and one readback in total.
+//!     box blurs as the CPU code. Rows: a workgroup per 256 pixels, its window in shared memory;
+//!     columns (and very wide rows): a thread per column segment with a sliding window. Between
+//!     boxes the pixels stay on the device as 32-bit floats (16 bytes per pixel) and are rounded
+//!     back to bytes after each axis, exactly where `blur_line` rounds, so a chain of three boxes
+//!     per axis costs one upload and one readback in total.
+//!   * Sharpen and Glow (that blur chain with a per-pixel step before and/or after) and Emboss
+//!     (3 x 3): one neighbourhood kernel. Its divisions by 255 come from a table the CPU worked
+//!     out, since the shader's own division rounds differently now and then.
 //!   * Invert, Brightness/Contrast/Gamma, Posterise, Threshold, Hue/Saturation/Lightness, Gradient
 //!     Map, Vignette, Palette (its colours are still chosen on the CPU) and Noise (the same integer
 //!     hash per pixel, so the grain is identical): one pointwise kernel that reproduces the CPU
@@ -38,7 +43,7 @@ const MAX_TOTAL_BYTES: u64 = 1 << 31;
 const TO_F_WGSL: &str = r#"
 struct Dims { v: vec4<u32> }
 @group(0) @binding(0) var<storage, read> src: array<u32>;
-@group(0) @binding(1) var<storage, read_write> dst: array<vec2<u32>>;
+@group(0) @binding(1) var<storage, read_write> dst: array<vec4<f32>>;
 @group(0) @binding(2) var<uniform> dims: Dims;
 
 @compute @workgroup_size(256)
@@ -46,14 +51,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
     let i = gid.x + gid.y * nwg.x * 256u;
     if (i >= dims.v.z) { return; }
     let p = src[i];
-    let c = vec4<f32>(f32(p & 255u), f32((p >> 8u) & 255u), f32((p >> 16u) & 255u), f32(p >> 24u));
-    dst[i] = vec2<u32>(pack2x16float(c.xy), pack2x16float(c.zw));
+    dst[i] = vec4<f32>(f32(p & 255u), f32((p >> 8u) & 255u), f32((p >> 16u) & 255u), f32(p >> 24u));
 }
 "#;
 
 const FROM_F_WGSL: &str = r#"
 struct Dims { v: vec4<u32> }
-@group(0) @binding(0) var<storage, read> src: array<vec2<u32>>;
+@group(0) @binding(0) var<storage, read> src: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read_write> dst: array<u32>;
 @group(0) @binding(2) var<uniform> dims: Dims;
 
@@ -66,31 +70,31 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
     let i = gid.x + gid.y * nwg.x * 256u;
     if (i >= dims.v.z) { return; }
     let s = src[i];
-    let rg = unpack2x16float(s.x);
-    let ba = unpack2x16float(s.y);
-    let a = q(ba.y);
-    let r = min(q(rg.x), a);
-    let g = min(q(rg.y), a);
-    let b = min(q(ba.x), a);
+    let a = q(s.w);
+    let r = min(q(s.x), a);
+    let g = min(q(s.y), a);
+    let b = min(q(s.z), a);
     dst[i] = r | (g << 8u) | (b << 16u) | (a << 24u);
 }
 "#;
 
 /// One box blur along every row (`dims.w == 0`) or every column (`dims.w == 1`); each thread
-/// walks one line with a sliding window, the line's ends repeating outward (as `box_line` does).
+/// walks one segment of a line with a sliding window, the line's ends repeating outward (as
+/// `box_line` does). Segments (`s.x` long, the second dispatch dimension) keep thousands of
+/// threads busy and every dispatch short: one thread per whole line held the GPU long enough
+/// for the canvas's frames to queue behind it.
 const BOX_WGSL: &str = r#"
-struct Dims { v: vec4<u32> }   // x = width, y = height, z = radius, w = 1 for columns
-@group(0) @binding(0) var<storage, read> src: array<vec2<u32>>;
-@group(0) @binding(1) var<storage, read_write> dst: array<vec2<u32>>;
+struct Dims { v: vec4<u32>, s: vec4<u32> }   // v: width, height, radius, 1 for columns; s.x = segment length
+@group(0) @binding(0) var<storage, read> src: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read_write> dst: array<vec4<f32>>;
 @group(0) @binding(2) var<uniform> dims: Dims;
 
 fn load(idx: u32) -> vec4<f32> {
-    let s = src[idx];
-    return vec4<f32>(unpack2x16float(s.x), unpack2x16float(s.y));
+    return src[idx];
 }
 
 fn store(idx: u32, v: vec4<f32>) {
-    dst[idx] = vec2<u32>(pack2x16float(v.xy), pack2x16float(v.zw));
+    dst[idx] = v;
 }
 
 fn at(line: u32, i: i32, n: i32, w: u32, vertical: bool) -> u32 {
@@ -115,16 +119,59 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let line = gid.x;
     if (line >= lines) { return; }
+    let start = i32(gid.y * dims.s.x);
+    if (start >= n) { return; }
+    let end = min(start + i32(dims.s.x), n);
 
     let win = f32(2 * r + 1);
     var sum = vec4<f32>(0.0);
-    for (var k = -r; k <= r; k = k + 1) {
+    for (var k = start - r; k <= start + r; k = k + 1) {
         sum = sum + load(at(line, k, n, w, vertical));
     }
-    for (var i = 0; i < n; i = i + 1) {
+    for (var i = start; i < end; i = i + 1) {
         store(at(line, i, n, w, vertical), sum / win);
         sum = sum + load(at(line, i + r + 1, n, w, vertical)) - load(at(line, i - r, n, w, vertical));
     }
+}
+"#;
+
+/// The largest radius `BOX_ROWS_WGSL` takes (its workgroup tile holds 256 pixels and the window
+/// either side); wider boxes go through `BOX_WGSL`.
+const ROW_TILE_RADIUS: u32 = 64;
+
+/// One box blur along every row, for radii up to `ROW_TILE_RADIUS`: a workgroup reads 256
+/// pixels of one row and the window either side into shared memory (neighbouring threads,
+/// neighbouring pixels: the reads combine), then each thread sums its own window from there.
+const BOX_ROWS_WGSL: &str = r#"
+struct Dims { v: vec4<u32>, s: vec4<u32> }   // v: width, height, radius, -
+@group(0) @binding(0) var<storage, read> src: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read_write> dst: array<vec4<f32>>;
+@group(0) @binding(2) var<uniform> dims: Dims;
+
+const R_MAX: i32 = 64;
+var<workgroup> tile: array<vec4<f32>, 384>;   // 256 + 2 * R_MAX
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+    let w = i32(dims.v.x);
+    let r = i32(dims.v.z);
+    let row = wg.y;
+    let base = i32(wg.x) * 256;
+    let line = row * dims.v.x;
+    // tile[k] holds pixel base - r + k (clamped to the row: its ends repeat outward).
+    let count = 256 + 2 * r;
+    for (var k = i32(li); k < count; k = k + 256) {
+        let x = clamp(base - r + k, 0, w - 1);
+        tile[k] = src[line + u32(x)];
+    }
+    workgroupBarrier();
+    let x = base + i32(li);
+    if (x >= w) { return; }
+    var sum = vec4<f32>(0.0);
+    for (var k = 0; k <= 2 * r; k = k + 1) {
+        sum = sum + tile[i32(li) + k];
+    }
+    dst[line + u32(x)] = sum / f32(2 * r + 1);
 }
 "#;
 
@@ -377,12 +424,150 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
 }
 "#;
 
+/// The per-pixel steps around a blur (Sharpen, Glow) and the 3 x 3 Emboss. Mirrors
+/// `effects::more::run_sharpen` / `run_glow` / `run_emboss`, roundings included.
+const NEIGH_WGSL: &str = r#"
+struct Nb {
+    head: vec4<u32>,   // x = mode, y = width, z = height, w = pixel count
+    f: vec4<f32>,
+    g: vec4<u32>,      // x = Emboss: keep colours
+    // i / 255 for every byte i, worked out on the CPU: a division in the shader may be done as a
+    // multiplication by 1/255, which rounds differently now and then.
+    div: array<vec4<f32>, 64>,
+}
+@group(0) @binding(0) var<storage, read> src: array<u32>;
+@group(0) @binding(1) var<storage, read> aux: array<u32>;
+@group(0) @binding(2) var<storage, read_write> dst: array<u32>;
+@group(0) @binding(3) var<uniform> nb: Nb;
+
+fn straight(p: u32) -> vec4<u32> {
+    let r = p & 255u;
+    let g = (p >> 8u) & 255u;
+    let b = (p >> 16u) & 255u;
+    let a = p >> 24u;
+    if (a == 255u || a == 0u) {
+        return vec4<u32>(r, g, b, a);
+    }
+    return vec4<u32>(
+        min((r * 255u + a / 2u) / a, 255u),
+        min((g * 255u + a / 2u) / a, 255u),
+        min((b * 255u + a / 2u) / a, 255u),
+        a);
+}
+
+fn premul(c: vec3<u32>, a: u32) -> u32 {
+    var o = c;
+    if (a != 255u) {
+        o = (c * a + vec3<u32>(127u)) / 255u;
+    }
+    return o.x | (o.y << 8u) | (o.z << 16u) | (a << 24u);
+}
+
+fn over255(i: u32) -> f32 {
+    return nb.div[i >> 2u][i & 3u];
+}
+
+fn b8(v: f32) -> u32 {
+    return u32(floor(clamp(v, 0.0, 1.0) * 255.0 + 0.5));
+}
+
+fn from_f(c: vec3<f32>, a: f32) -> u32 {
+    return premul(vec3<u32>(b8(c.x), b8(c.y), b8(c.z)), b8(a));
+}
+
+// `effects::luma8`, of straight bytes.
+fn luma8(s: vec4<u32>) -> u32 {
+    return (54u * s.x + 183u * s.y + 18u * s.z) / 255u;
+}
+
+fn bytes(p: u32) -> vec4<f32> {
+    return vec4<f32>(f32(p & 255u), f32((p >> 8u) & 255u), f32((p >> 16u) & 255u), f32(p >> 24u));
+}
+
+// `effects::pack`: rounded, clamped, kept premultiplied.
+fn pack(v: vec4<f32>) -> u32 {
+    let q = vec4<u32>(clamp(floor(v + vec4<f32>(0.5)), vec4<f32>(0.0), vec4<f32>(255.0)));
+    return min(q.x, q.w) | (min(q.y, q.w) << 8u) | (min(q.z, q.w) << 16u) | (q.w << 24u);
+}
+
+// (Of the premultiplied bytes, as `run_emboss` builds its height map.)
+fn height(i: u32) -> f32 {
+    let p = src[i];
+    return over255(luma8(vec4<u32>(p & 255u, (p >> 8u) & 255u, (p >> 16u) & 255u, p >> 24u)));
+}
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+    let i = gid.x + gid.y * nwg.x * 256u;
+    if (i >= nb.head.w) { return; }
+    let w = nb.head.y;
+    let h = nb.head.z;
+    let p = src[i];
+    let mode = nb.head.x;
+
+    if (mode == 1u) {
+        // Glow, the bright part: premultiplied bytes scaled by how far over the threshold the
+        // brightness is (truncated, as `as u8`). f = (threshold, ...)
+        let l = over255(luma8(straight(p)));
+        let k = clamp((l - nb.f.x) / (1.0 - nb.f.x + 1e-3), 0.0, 1.0);
+        let o = vec4<u32>(bytes(p) * k);
+        dst[i] = o.x | (o.y << 8u) | (o.z << 16u) | (o.w << 24u);
+    } else if (mode == 2u) {
+        // Sharpen: original + (original - blurred) * amount, kept under alpha. f = (amount, ...)
+        let a = bytes(p);
+        let b = bytes(aux[i]);
+        let d = a.xyz + (a.xyz - b.xyz) * nb.f.x;
+        let o = vec3<u32>(clamp(floor(d + vec3<f32>(0.5)), vec3<f32>(0.0), vec3<f32>(a.w)));
+        dst[i] = o.x | (o.y << 8u) | (o.z << 16u) | (p & 0xff000000u);
+    } else if (mode == 3u) {
+        // Glow, added over the original. f = (intensity, ...)
+        let a = bytes(p);
+        let g = bytes(aux[i]);
+        let k = nb.f.x;
+        let alpha = a.w + g.w * k * (1.0 - a.w / 255.0);
+        dst[i] = pack(vec4<f32>(a.xyz + g.xyz * k, alpha));
+    } else {
+        // Emboss: the brightness slope against the light. f = (light x, light y, depth)
+        let al = p >> 24u;
+        if (al == 0u) {
+            dst[i] = p;
+            return;
+        }
+        let x = i % w;
+        let y = i / w;
+        let xm = select(x - 1u, 0u, x == 0u);
+        let xp = min(x + 1u, w - 1u);
+        let ym = select(y - 1u, 0u, y == 0u);
+        let yp = min(y + 1u, h - 1u);
+        let gx = (height(y * w + xp) - height(y * w + xm)) / 2.0;
+        let gy = (height(yp * w + x) - height(ym * w + x)) / 2.0;
+        let lit = 0.5 - (gx * nb.f.x + gy * nb.f.y) * nb.f.z;
+        if (nb.g.x == 1u) {
+            let s = straight(p);
+            let k = clamp(lit, 0.0, 1.0) * 2.0;
+            let c = vec3<f32>(over255(s.x), over255(s.y), over255(s.z));
+            dst[i] = from_f(c * k, over255(s.w));
+        } else {
+            let g = clamp(lit, 0.0, 1.0);
+            dst[i] = from_f(vec3<f32>(g), over255(al));
+        }
+    }
+}
+"#;
+
 // ---- uniforms ----------------------------------------------------------------------------------
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Dims {
     v: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct BoxDims {
+    v: [u32; 4],
+    s: [u32; 4],
 }
 
 #[repr(C)]
@@ -395,13 +580,35 @@ struct PointParams {
     c1: [f32; 4],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct NeighParams {
+    head: [u32; 4],
+    f: [f32; 4],
+    g: [u32; 4],
+    /// i / 255 for every byte i (the shader's own division may round differently).
+    div: [f32; 256],
+}
+
+impl NeighParams {
+    fn new(mode: u32, f: [f32; 4], g: [u32; 4]) -> Self {
+        let mut div = [0f32; 256];
+        for (i, v) in div.iter_mut().enumerate() {
+            *v = i as f32 / 255.0;
+        }
+        NeighParams { head: [mode, 0, 0, 0], f, g, div }
+    }
+}
+
 // ---- pipelines ---------------------------------------------------------------------------------
 
 struct Pipelines {
     to_f: wgpu::ComputePipeline,
     from_f: wgpu::ComputePipeline,
     boxed: wgpu::ComputePipeline,
+    box_rows: wgpu::ComputePipeline,
     point: wgpu::ComputePipeline,
+    neigh: wgpu::ComputePipeline,
 }
 
 static PIPELINES: OnceLock<Option<Pipelines>> = OnceLock::new();
@@ -426,7 +633,9 @@ fn build_pipelines(device: &wgpu::Device) -> Option<Pipelines> {
         to_f: make("inku fx to-float", TO_F_WGSL),
         from_f: make("inku fx from-float", FROM_F_WGSL),
         boxed: make("inku fx box blur", BOX_WGSL),
+        box_rows: make("inku fx box blur rows", BOX_ROWS_WGSL),
         point: make("inku fx pointwise", POINT_WGSL),
+        neigh: make("inku fx neighbourhood", NEIGH_WGSL),
     };
     if pollster::block_on(scope.pop()).is_some() {
         crate::log::warn("GPU layer effects unavailable (shader validation failed); using the CPU effects");
@@ -452,12 +661,19 @@ pub(crate) fn warm_up() {
 enum Plan {
     Blur { radii: Vec<u32>, rows: bool, columns: bool },
     Point { fx: PointParams, lut: Option<Vec<f32>> },
+    /// Optionally a per-pixel step before (`pre`, NEIGH mode), a Gaussian of `radii` per axis
+    /// (rounded to bytes after each axis, as the CPU does), then `post` combining the original
+    /// with the blurred picture. No radii and no `pre`: `post` alone, on the original.
+    Neigh { pre: Option<u32>, pre_f: [f32; 4], radii: Option<Vec<u32>>, post: NeighParams },
 }
 
 /// Run `kind` on the GPU if it is supported and worthwhile; `None` means "use the CPU kernel".
 pub(crate) fn try_run(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> Option<Vec<u32>> {
     let count = w.checked_mul(h)?;
     if count < MIN_PIXELS || px.len() != count || u32::try_from(w).is_err() || u32::try_from(h).is_err() {
+        return None;
+    }
+    if cpu_only() {
         return None;
     }
     let plan = plan_for(kind, p, px)?;
@@ -467,8 +683,8 @@ pub(crate) fn try_run(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u3
     let binding_limit = (limits.max_storage_buffer_binding_size as u64).min(limits.max_buffer_size);
     match plan {
         Plan::Blur { radii, rows, columns } => {
-            let float_bytes = (count as u64).checked_mul(8)?;
-            let total = (count as u64).checked_mul(24)?;
+            let float_bytes = (count as u64).checked_mul(16)?;
+            let total = (count as u64).checked_mul(40)?;
             if float_bytes > binding_limit || total > MAX_TOTAL_BYTES {
                 return None;
             }
@@ -481,7 +697,21 @@ pub(crate) fn try_run(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u3
             }
             guarded(&context.device, || run_point(&context, pl, w, h, px, fx, lut.as_deref()))
         }
+        Plan::Neigh { pre, pre_f, radii, post } => {
+            let float_bytes = (count as u64).checked_mul(16)?;
+            let total = (count as u64).checked_mul(48)?;
+            if float_bytes > binding_limit || total > MAX_TOTAL_BYTES {
+                return None;
+            }
+            guarded(&context.device, || run_neigh(&context, pl, w, h, px, pre, pre_f, radii.as_deref(), post))
+        }
     }
+}
+
+/// `INKU_FX_CPU=1`: every effect on the CPU (for before/after measurements).
+fn cpu_only() -> bool {
+    static CPU: OnceLock<bool> = OnceLock::new();
+    *CPU.get_or_init(|| std::env::var("INKU_FX_CPU").is_ok_and(|v| v == "1"))
 }
 
 /// Decide what the GPU would do for this effect and its settings, mirroring the CPU code's own
@@ -639,8 +869,39 @@ fn plan_for(kind: EffectKind, p: &Params, px: &[u32]) -> Option<Plan> {
                 lut: None,
             })
         }
+        EffectKind::Sharpen => Some(Plan::Neigh {
+            pre: None,
+            pre_f: [0.0; 4],
+            radii: Some(gaussian_radii(p.num("radius"))),
+            post: NeighParams::new(2, [(p.num("amount") / 100.0) as f32, 0.0, 0.0, 0.0], [0; 4]),
+        }),
+        EffectKind::Glow => Some(Plan::Neigh {
+            pre: Some(1),
+            pre_f: [(p.num("threshold") / 100.0) as f32, 0.0, 0.0, 0.0],
+            radii: Some(gaussian_radii(p.num("radius"))),
+            post: NeighParams::new(3, [(p.num("intensity") / 100.0) as f32, 0.0, 0.0, 0.0], [0; 4]),
+        }),
+        EffectKind::Emboss => {
+            let a = p.num("light").to_radians();
+            Some(Plan::Neigh {
+                pre: None,
+                pre_f: [0.0; 4],
+                radii: None,
+                post: NeighParams::new(
+                    4,
+                    [a.cos() as f32, -(a.sin() as f32), p.num("depth") as f32 * 2.0, 0.0],
+                    [u32::from(p.index("colours") == 1), 0, 0, 0],
+                ),
+            })
+        }
         _ => None,
     }
+}
+
+/// The box radii of `effects::gaussian_boxes`, without the empty ones (a radius 0 box changes
+/// nothing).
+fn gaussian_radii(sigma: f64) -> Vec<u32> {
+    crate::effects::gaussian_boxes(sigma).into_iter().filter(|&r| r > 0).map(|r| r.min(1 << 20) as u32).collect()
 }
 
 /// Run `f` with validation and out-of-memory error scopes open, so a device problem becomes a
@@ -715,6 +976,72 @@ fn read_back(context: &GpuContext, mut encoder: wgpu::CommandEncoder, source: &w
 
 // ---- kernels -----------------------------------------------------------------------------------
 
+/// Everything a blur chain needs on the device: two float pictures (16 bytes per pixel each).
+struct BlurChain<'a> {
+    context: &'a GpuContext,
+    pl: &'a Pipelines,
+    w: usize,
+    h: usize,
+    float_a: wgpu::Buffer,
+    float_b: wgpu::Buffer,
+    whole: wgpu::Buffer,
+    /// Uniforms and bind groups the encoded passes use, alive until submission.
+    keep: Vec<(Option<wgpu::Buffer>, wgpu::BindGroup)>,
+}
+
+impl<'a> BlurChain<'a> {
+    fn new(context: &'a GpuContext, pl: &'a Pipelines, w: usize, h: usize) -> Self {
+        let float_bytes = (w * h) as u64 * 16;
+        let device = &context.device;
+        let whole = Dims { v: [w as u32, h as u32, (w * h) as u32, 0] };
+        BlurChain {
+            context,
+            pl,
+            w,
+            h,
+            float_a: buffer(device, "inku fx float A", float_bytes, wgpu::BufferUsages::STORAGE),
+            float_b: buffer(device, "inku fx float B", float_bytes, wgpu::BufferUsages::STORAGE),
+            whole: uniform(context, "inku fx dims", bytemuck::bytes_of(&whole)),
+            keep: Vec::new(),
+        }
+    }
+
+    /// Encode the boxes of `radii` along rows or columns, from the bytes in `input` to the bytes
+    /// in `output` (which may be the same buffer). Like `effects::blur_line`: floats in between
+    /// the boxes, rounded back to premultiplied bytes at the end of the axis.
+    fn axis(&mut self, encoder: &mut wgpu::CommandEncoder, input: &wgpu::Buffer, output: &wgpu::Buffer, radii: &[u32], vertical: bool) {
+        let (context, pl, w, h) = (self.context, self.pl, self.w, self.h);
+        let groups = grid(w * h, 256);
+        let to_f = bind(context, &pl.to_f, &[input, &self.float_a, &self.whole]);
+        dispatch(encoder, "inku fx to-float", &pl.to_f, &to_f, groups);
+        self.keep.push((None, to_f));
+        let mut in_a = true;
+        for &radius in radii {
+            let (lines, n) = if vertical { (w, h) } else { (h, w) };
+            // (Each segment first sums its window: segments a few windows long keep that small.)
+            let segment = (4 * (2 * radius as usize + 1)).clamp(128, n.max(1));
+            let dims = BoxDims { v: [w as u32, h as u32, radius, u32::from(vertical)], s: [segment as u32, 0, 0, 0] };
+            let params = uniform(context, "inku fx box params", bytemuck::bytes_of(&dims));
+            let (from, to) = if in_a { (&self.float_a, &self.float_b) } else { (&self.float_b, &self.float_a) };
+            if !vertical && radius <= ROW_TILE_RADIUS {
+                let group = bind(context, &pl.box_rows, &[from, to, &params]);
+                dispatch(encoder, "inku fx box rows", &pl.box_rows, &group, (w.div_ceil(256) as u32, h as u32));
+                self.keep.push((Some(params), group));
+                in_a = !in_a;
+                continue;
+            }
+            let group = bind(context, &pl.boxed, &[from, to, &params]);
+            dispatch(encoder, "inku fx box", &pl.boxed, &group, (lines.div_ceil(64) as u32, n.div_ceil(segment) as u32));
+            in_a = !in_a;
+            self.keep.push((Some(params), group));
+        }
+        let current = if in_a { &self.float_a } else { &self.float_b };
+        let from_f = bind(context, &pl.from_f, &[current, output, &self.whole]);
+        dispatch(encoder, "inku fx from-float", &pl.from_f, &from_f, groups);
+        self.keep.push((None, from_f));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_blur(
     context: &GpuContext,
@@ -726,14 +1053,11 @@ fn run_blur(
     rows: bool,
     columns: bool,
 ) -> Option<Vec<u32>> {
-    let count = w * h;
-    let pixel_bytes = count as u64 * 4;
-    let float_bytes = count as u64 * 8;
-    // One thread per row / column.
-    if w.div_ceil(64) > 65_535 || h.div_ceil(64) > 65_535 {
+    let pixel_bytes = (w * h) as u64 * 4;
+    // (Dispatch limits: column workgroups across, one row per workgroup down.)
+    if w.div_ceil(64) > 65_535 || h > 65_535 {
         return None;
     }
-
     let device = &context.device;
     let pixels = buffer(
         device,
@@ -741,47 +1065,16 @@ fn run_blur(
         pixel_bytes,
         wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
     );
-    let ping = buffer(device, "inku fx float A", float_bytes, wgpu::BufferUsages::STORAGE);
-    let pong = buffer(device, "inku fx float B", float_bytes, wgpu::BufferUsages::STORAGE);
     let readback = buffer(device, "inku fx readback", pixel_bytes, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
     context.queue.write_buffer(&pixels, 0, bytemuck::cast_slice(px));
-
-    let whole = Dims { v: [w as u32, h as u32, count as u32, 0] };
-    let whole_uniform = uniform(context, "inku fx dims", bytemuck::bytes_of(&whole));
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku fx blur encoder") });
-
-    let to_f = bind(context, &pl.to_f, &[&pixels, &ping, &whole_uniform]);
-    dispatch(&mut encoder, "inku fx to-float", &pl.to_f, &to_f, grid(count, 256));
-
-    // Which buffer holds the current image: A (ping) or B (pong).
-    let mut in_ping = true;
-    let mut uniforms = Vec::new();
-    let mut groups_keep = Vec::new();
-    let mut axes: Vec<bool> = Vec::new();
+    let mut chain = BlurChain::new(context, pl, w, h);
     if rows {
-        axes.push(false);
+        chain.axis(&mut encoder, &pixels, &pixels, radii, false);
     }
     if columns {
-        axes.push(true);
+        chain.axis(&mut encoder, &pixels, &pixels, radii, true);
     }
-    for vertical in axes {
-        for &radius in radii {
-            let dims = Dims { v: [w as u32, h as u32, radius, u32::from(vertical)] };
-            let params = uniform(context, "inku fx box params", bytemuck::bytes_of(&dims));
-            let (from, to) = if in_ping { (&ping, &pong) } else { (&pong, &ping) };
-            let group = bind(context, &pl.boxed, &[from, to, &params]);
-            let lines = if vertical { w } else { h };
-            dispatch(&mut encoder, "inku fx box", &pl.boxed, &group, (lines.div_ceil(64) as u32, 1));
-            in_ping = !in_ping;
-            uniforms.push(params);
-            groups_keep.push(group);
-        }
-    }
-
-    let current = if in_ping { &ping } else { &pong };
-    let from_f = bind(context, &pl.from_f, &[current, &pixels, &whole_uniform]);
-    dispatch(&mut encoder, "inku fx from-float", &pl.from_f, &from_f, grid(count, 256));
-
     read_back(context, encoder, &pixels, pixel_bytes, &readback)
 }
 
@@ -824,6 +1117,62 @@ fn run_point(
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku fx point encoder") });
     dispatch(&mut encoder, "inku fx pointwise", &pl.point, &group, grid(count, 256));
     read_back(context, encoder, &pixels, pixel_bytes, &readback)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_neigh(
+    context: &GpuContext,
+    pl: &Pipelines,
+    w: usize,
+    h: usize,
+    px: &[u32],
+    pre: Option<u32>,
+    pre_f: [f32; 4],
+    radii: Option<&[u32]>,
+    mut post: NeighParams,
+) -> Option<Vec<u32>> {
+    let count = w * h;
+    let pixel_bytes = count as u64 * 4;
+    if w.div_ceil(64) > 65_535 || h > 65_535 {
+        return None;
+    }
+    let head = [0, w as u32, h as u32, count as u32];
+    post.head[1..].copy_from_slice(&head[1..]);
+
+    let device = &context.device;
+    let storage = wgpu::BufferUsages::STORAGE;
+    let original = buffer(device, "inku fx original", pixel_bytes, storage | wgpu::BufferUsages::COPY_DST);
+    // The result (and, before that, the picture being blurred between steps).
+    let work = buffer(device, "inku fx work", pixel_bytes, storage | wgpu::BufferUsages::COPY_SRC);
+    let soft = buffer(device, "inku fx blurred", if radii.is_some() { pixel_bytes } else { 4 }, storage);
+    let readback = buffer(device, "inku fx readback", pixel_bytes, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+    context.queue.write_buffer(&original, 0, bytemuck::cast_slice(px));
+
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku fx neighbourhood encoder") });
+    let mut keep: Vec<(wgpu::Buffer, wgpu::BindGroup)> = Vec::new();
+    let groups = grid(count, 256);
+
+    let mut chain = BlurChain::new(context, pl, if radii.is_some() { w } else { 0 }, h);
+    if let Some(radii) = radii {
+        // What gets blurred: the original, or the `pre` step's picture (in `work`).
+        let mut input = &original;
+        if let Some(mode) = pre {
+            let mut params = NeighParams::new(mode, pre_f, [0; 4]);
+            params.head[1..].copy_from_slice(&head[1..]);
+            let params = uniform(context, "inku fx neighbourhood params", bytemuck::bytes_of(&params));
+            let group = bind(context, &pl.neigh, &[&original, &soft, &work, &params]);
+            dispatch(&mut encoder, "inku fx neighbourhood pre", &pl.neigh, &group, groups);
+            keep.push((params, group));
+            input = &work;
+        }
+        chain.axis(&mut encoder, input, &soft, radii, false);
+        chain.axis(&mut encoder, &soft, &soft, radii, true);
+    }
+
+    let params = uniform(context, "inku fx neighbourhood params", bytemuck::bytes_of(&post));
+    let group = bind(context, &pl.neigh, &[&original, &soft, &work, &params]);
+    dispatch(&mut encoder, "inku fx neighbourhood", &pl.neigh, &group, groups);
+    read_back(context, encoder, &work, pixel_bytes, &readback)
 }
 
 #[cfg(test)]
@@ -944,5 +1293,58 @@ mod tests {
         }
         agree(EffectKind::Noise, &params(EffectKind::Noise, &[]), 1, 0.001);
         agree(EffectKind::Noise, &params(EffectKind::Noise, &[("mono", Value::Flag(false)), ("size", Value::Num(3.0)), ("seed", Value::Num(417.0)), ("amount", Value::Num(80.0))]), 1, 0.001);
+    }
+
+    #[test]
+    fn blur_matches_the_cpu() {
+        if !device_ready() {
+            return;
+        }
+        // (Box 150: wider than the row tile, through the sliding-window kernel.)
+        for (technique, radius) in [(0, 3.0), (0, 11.5), (1, 6.0), (2, 9.0), (1, 150.0)] {
+            agree(EffectKind::Blur, &params(EffectKind::Blur, &[("technique", Value::Index(technique)), ("radius", Value::Num(radius))]), 1, 0.001);
+        }
+    }
+
+    #[test]
+    fn sharpen_glow_and_emboss_match_the_cpu() {
+        if !device_ready() {
+            return;
+        }
+        agree(EffectKind::Sharpen, &params(EffectKind::Sharpen, &[]), 1, 0.001);
+        agree(EffectKind::Sharpen, &params(EffectKind::Sharpen, &[("amount", Value::Num(250.0)), ("radius", Value::Num(6.0))]), 1, 0.001);
+        agree(EffectKind::Glow, &params(EffectKind::Glow, &[]), 1, 0.001);
+        agree(EffectKind::Glow, &params(EffectKind::Glow, &[("radius", Value::Num(40.0)), ("threshold", Value::Num(20.0)), ("intensity", Value::Num(180.0))]), 2, 0.001);
+        agree(EffectKind::Emboss, &params(EffectKind::Emboss, &[]), 1, 0.001);
+        agree(EffectKind::Emboss, &params(EffectKind::Emboss, &[("light", Value::Num(20.0)), ("depth", Value::Num(13.0)), ("colours", Value::Index(1))]), 1, 0.001);
+    }
+
+    /// Times the GPU path against the CPU kernel at 4096 x 4096 (median of 5 each):
+    /// `cargo test --release effect_timings -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn effect_timings() {
+        if !device_ready() {
+            return;
+        }
+        let (w, h) = (4096, 4096);
+        let px = picture(w, h);
+        let median = |f: &mut dyn FnMut()| {
+            let mut t: Vec<f64> = (0..5)
+                .map(|_| {
+                    let s = std::time::Instant::now();
+                    f();
+                    s.elapsed().as_secs_f64() * 1000.0
+                })
+                .collect();
+            t.sort_by(f64::total_cmp);
+            t[2]
+        };
+        for kind in [EffectKind::Blur, EffectKind::Sharpen, EffectKind::Glow, EffectKind::Emboss] {
+            let p = Params::defaults(kind.params());
+            let gpu = median(&mut || assert!(try_run(kind, &p, w, h, &px).is_some()));
+            let cpu = median(&mut || drop(kind.run_cpu(&p, w, h, px.clone())));
+            eprintln!("{kind:?}: GPU {gpu:6.1} ms  CPU {cpu:6.1} ms  ({:.1}x)", cpu / gpu);
+        }
     }
 }

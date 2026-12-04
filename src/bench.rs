@@ -6,7 +6,8 @@
 //!   INKU_BENCH=list                          (print every scenario and group with what it tests, quit)
 //!   INKU_BENCH=ui                            (UI probes: dock panels driven by script, screenshotted)
 //!
-//! Groups: `quick`, `full`, `io` (file save/open), `shots` (canvas pixels to `INKU_BENCH_SHOTS`
+//! Groups: `quick`, `full`, `io` (file save/open), `fx` (one effect's preview per scenario;
+//! `INKU_FX_CPU=1` runs the effects on the CPU, for a before/after), `shots` (canvas pixels to `INKU_BENCH_SHOTS`
 //! to compare renderers), `ui` (popovers opened/closed by script; each step is captured from the
 //! real compositor with `spectacle` into `INKU_BENCH_SHOTS`, default `~/.cache/inku/shots`, so
 //! surface/compositing bugs a widget snapshot cannot see show up; the report lists the files).
@@ -145,6 +146,10 @@ enum Action {
     /// An effect preview shown at "fit", changed while zoomed in close, then the view jumps
     /// back out to "fit", over and over (pictures cached per level go out of date).
     EffectLevels,
+    /// One effect previewed over and over at "fit" on the whole 4096 px layer, a new preview as
+    /// soon as the last is shown (a slider being dragged): what the effect itself costs on its
+    /// worker ("effect compute") and what showing it costs the UI thread.
+    EffectPreview(crate::effects::EffectKind),
     /// UI probe: open and close the layer panel (and a row's right-click menu) in the ways a
     /// user does, screenshotting the whole monitor after each step (see the header).
     LayerMenu,
@@ -203,7 +208,17 @@ const SCENARIOS: &[Scenario] = &[
     Scenario { name: "big-edit", canvas: 4096, layers: 6, seconds: 3.0, zoom_rel: 1.0, action: Action::BigEdit },
     Scenario { name: "huge6-big-edit", canvas: 16384, layers: 6, seconds: 3.0, zoom_rel: 1.0, action: Action::BigEdit },
     Scenario { name: "huge-stroke", canvas: 16384, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::Stroke(Tool::Pen, 900.0) },
+    Scenario { name: "fx-blur", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::EffectPreview(EffectKind::Blur) },
+    Scenario { name: "fx-sharpen", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::EffectPreview(EffectKind::Sharpen) },
+    Scenario { name: "fx-glow", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::EffectPreview(EffectKind::Glow) },
+    Scenario { name: "fx-emboss", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::EffectPreview(EffectKind::Emboss) },
+    Scenario { name: "fx-gradient-map", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::EffectPreview(EffectKind::GradientMap) },
+    Scenario { name: "fx-vignette", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::EffectPreview(EffectKind::Vignette) },
+    Scenario { name: "fx-palette", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::EffectPreview(EffectKind::Palette) },
+    Scenario { name: "fx-noise", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::EffectPreview(EffectKind::Noise) },
 ];
+
+use crate::effects::EffectKind;
 
 impl Scenario {
     fn is_shot(&self) -> bool {
@@ -211,6 +226,9 @@ impl Scenario {
     }
     fn is_ui(&self) -> bool {
         matches!(self.action, Action::LayerMenu)
+    }
+    fn is_fx(&self) -> bool {
+        matches!(self.action, Action::EffectPreview(_))
     }
     /// Can run uncapped: not a screenshot, UI probe or file test (those need real frames).
     fn can_burst(&self) -> bool {
@@ -239,12 +257,13 @@ pub fn requested() -> Option<Vec<&'static Scenario>> {
     }
     let picked: Vec<&Scenario> = match spec {
         "full" | "1" | "all" => SCENARIOS.iter().filter(|s| !s.is_shot() && !s.is_ui()).collect(),
-        "quick" => SCENARIOS.iter().filter(|s| s.canvas <= 4096 && !s.is_shot() && !s.is_ui()).collect(),
+        "quick" => SCENARIOS.iter().filter(|s| s.canvas <= 4096 && !s.is_shot() && !s.is_ui() && !s.is_fx()).collect(),
+        "fx" => SCENARIOS.iter().filter(|s| s.is_fx()).collect(),
         "io" => SCENARIOS.iter().filter(|s| matches!(s.action, Action::FileIo)).collect(),
         "shots" => SCENARIOS.iter().filter(|s| matches!(s.action, Action::Shot(..) | Action::StrokeShot(..))).collect(),
         "ui" => SCENARIOS.iter().filter(|s| s.is_ui()).collect(),
         "list" => {
-            println!("groups: quick (<= 4096 px, no shots/ui), full (all but shots/ui), io, shots, ui\nscenarios:");
+            println!("groups: quick (<= 4096 px, no shots/ui/fx), full (all but shots/ui), io, shots, ui, fx (effect previews)\nscenarios:");
             for s in SCENARIOS {
                 println!("  {:<20} {:>5} px, {} layers, {:>4.1} s, zoom x{:<4}  {:?}", s.name, s.canvas, s.layers, s.seconds, s.zoom_rel, ActionName(s.action));
             }
@@ -268,6 +287,8 @@ struct Samples {
     snapshot_ms: Vec<f32>,
     input_ms: Vec<f32>,
     release_ms: Vec<f32>,
+    /// Worker time of each effect preview (the effect alone, not showing it).
+    effect_ms: Vec<f32>,
     presented_ms: Vec<f32>,
     /// Main-thread time of the whole frame (before-paint to after-paint).
     cpu_ms: Vec<f32>,
@@ -320,13 +341,16 @@ struct Run {
     vframe: u64,
     /// Uncapped: an effect result already waited for (outside the timed frames), to be shown.
     effect_ready: Option<EffectOut>,
+    /// Previews started (`EffectPreview`).
+    effect_no: u32,
     ui: Rc<Ui>,
     /// UI probe: the script step reached (each step runs once).
     ui_step: usize,
 }
 
-/// An effect's pixels, and the tiles they give the layer (see `doc::PreviewBase::prepare`).
-type EffectOut = (Vec<u32>, Option<crate::doc::PreparedPixels>);
+/// An effect's pixels, the tiles they give the layer (see `doc::PreviewBase::prepare`), and
+/// the worker's time for the effect itself (ms).
+type EffectOut = (Vec<u32>, Option<crate::doc::PreparedPixels>, f32);
 
 /// Works out an effect on a worker thread, as the effect bar does (`effects_ui::run_preview`).
 fn start_effect(
@@ -339,9 +363,11 @@ fn start_effect(
 ) -> std::sync::mpsc::Receiver<EffectOut> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
+        let started = std::time::Instant::now();
         let out = kind.run(&p, w, h, (*px).clone());
+        let effect_ms = started.elapsed().as_secs_f32() * 1000.0;
         let prepared = base.and_then(|b| b.prepare(&out));
-        let _ = tx.send((out, prepared));
+        let _ = tx.send((out, prepared, effect_ms));
     });
     rx
 }
@@ -412,7 +438,7 @@ impl Run {
         }
         // (The effect scenarios need a layer with both paint and empty pixels: an earlier
         // scenario may have kept an effect that left none, so they always start from fresh content.)
-        let fresh = matches!(sc.action, Action::EffectZoom | Action::EffectLevels);
+        let fresh = matches!(sc.action, Action::EffectZoom | Action::EffectLevels | Action::EffectPreview(_));
         let need_new = fresh || self.seeded != Some((sc.canvas, sc.layers));
         if need_new {
             self.seeded = Some((sc.canvas, sc.layers));
@@ -576,6 +602,29 @@ impl Run {
                 } else {
                     canvas.queue_draw();
                 }
+            }
+            Action::EffectPreview(kind) => {
+                if self.frame_no == 0 {
+                    self.frame_no = 1;
+                    self.effect_no = 0;
+                    self.effect = self.begin_effect_on_painted_layer(canvas);
+                }
+                self.show_finished_effect(canvas);
+                if let Some((id, (w, h, px))) = self.effect.as_ref()
+                    && self.effect_job.is_none()
+                    && self.effect_ready.is_none()
+                {
+                    // (Defaults, with the first slider nudged each time: a slider being dragged.)
+                    let mut p = crate::effects::Params::defaults(kind.params());
+                    if let Some(def) = kind.params().iter().find(|d| matches!(d.default_value(), crate::effects::Value::Num(_))) {
+                        let crate::effects::Value::Num(v) = def.default_value() else { unreachable!() };
+                        let step = [0.0, 0.1, 0.2, 0.1][self.effect_no as usize % 4];
+                        p.set(def.key, crate::effects::Value::Num(v * (1.0 + step)));
+                    }
+                    self.effect_no += 1;
+                    self.effect_job = Some(start_effect(kind, p, *w, *h, px.clone(), canvas.effect_base(*id)));
+                }
+                canvas.queue_draw();
             }
             Action::EffectLevels => {
                 let k = self.frame_no;
@@ -777,12 +826,29 @@ impl Run {
         }
     }
 
+    /// Begins an effect preview on the first layer with both paint and empty pixels.
+    fn begin_effect_on_painted_layer(&self, canvas: &InkCanvas) -> Option<(u64, (usize, usize, std::sync::Arc<Vec<u32>>))> {
+        for id in canvas.layers().iter().map(|l| l.id) {
+            match canvas.effect_begin(id) {
+                Some(snap) if snap.2.iter().any(|&p| p != 0) && snap.2.iter().any(|&p| p == 0) => {
+                    return Some((id, (snap.0, snap.1, std::sync::Arc::new(snap.2))));
+                }
+                Some(_) => {
+                    canvas.effect_finish(id, false);
+                }
+                None => {}
+            }
+        }
+        None
+    }
+
     /// Shows a preview the worker has finished; the UI thread's cost of that is the scenario's
     /// "input event" time.
     fn show_finished_effect(&mut self, canvas: &InkCanvas) {
         let ready = self.effect_ready.take().or_else(|| self.effect_job.as_ref().and_then(|rx| rx.try_recv().ok()));
-        let Some((out, prepared)) = ready else { return };
+        let Some((out, prepared, effect_ms)) = ready else { return };
         self.effect_job = None;
+        self.samples.effect_ms.push(effect_ms);
         let Some((id, _)) = self.effect.as_ref() else { return };
         let started = std::time::Instant::now();
         match prepared {
@@ -897,6 +963,9 @@ impl Run {
         }
         self.report.push_str(&describe("input event", &s.input_ms));
         self.report.push_str(&describe("stroke release", &s.release_ms));
+        if !s.effect_ms.is_empty() {
+            self.report.push_str(&describe("effect compute", &s.effect_ms));
+        }
         let _ = writeln!(
             self.report,
             "  holes: {} frames had visible tiles with nothing to show ({} tiles); {} frames fell back to the CPU picture\n  GPU strokes verified: {} resident tiles, {} pixels differ from the document; frames verified: {} tiles, {} wrong\n  gpu: {} submits, wait {:.1} ms, readback {:.1} MB, tile uploads {} ({:.1} MB); mips {} tiles in {:.1} ms; textures {} ({:.1} MB); canvas composites {} (wait avg {:.2} ms)",
@@ -949,6 +1018,7 @@ impl std::fmt::Debug for ActionName {
             Action::BigEdit => write!(f, "invert a whole layer, undo, redo"),
             Action::EffectZoom => write!(f, "gravity previews while wheel-zooming and panning"),
             Action::EffectLevels => write!(f, "gravity previews changed at another zoom level"),
+            Action::EffectPreview(kind) => write!(f, "{} previews back to back at fit", kind.name()),
             Action::LayerMenu => write!(f, "UI: layer panel + row menu opened/closed, monitor screenshots"),
         }
     }
@@ -1143,6 +1213,7 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
         burst: false,
         vframe: 0,
         effect_ready: None,
+        effect_no: 0,
         ui: Rc::new(ui),
         ui_step: 0,
     }));
