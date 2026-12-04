@@ -352,6 +352,9 @@ pub(crate) struct State {
     transform: Option<Transform>,
     /// An effect's pop-up is open (its preview is an open edit of one layer): nothing may draw.
     effect_active: bool,
+    /// The layer as the running effect found it: what its previews are put together against
+    /// (`doc::PreviewBase`), on the effect's worker thread.
+    effect_base: Option<std::sync::Arc<crate::doc::PreviewBase>>,
     /// The centre of the effect being set up, as fractions (0..=1) of the canvas's width and
     /// height, for effects that have one: a handle shows there and the pen or mouse moves it.
     effect_centre: Option<(f64, f64)>,
@@ -984,6 +987,7 @@ impl State {
             cursor_node: RefCell::new(None),
             transform: None,
             effect_active: false,
+            effect_base: None,
             effect_centre: None,
             centre_moved: None,
             clip: None,
@@ -5658,6 +5662,7 @@ impl InkCanvas {
             st.picking = false;
         }
         st.effect_active = true;
+        st.effect_base = st.doc.layer_preview_base(index).map(std::sync::Arc::new);
         drop(st);
         self.notify_changed();
         self.notify_tool_changed();
@@ -5666,15 +5671,46 @@ impl InkCanvas {
 
     /// Shows an effect's result on the layer (a preview: nothing is kept until `effect_finish`).
     pub fn effect_show(&self, layer_id: u64, pixels: &[u32]) {
-        {
+        let prepared = self.effect_base(layer_id).and_then(|base| base.prepare(pixels));
+        let shown = {
             let mut st = self.imp().state.borrow_mut();
             let Some(index) = st.doc.index_of(layer_id) else { return };
-            if !st.effect_active || !st.doc.preview_layer_pixels(index, pixels) {
+            if !st.effect_active {
                 return;
             }
+            let fast = match (prepared, st.effect_base.clone()) {
+                (Some(prep), Some(base)) => st.doc.preview_layer_prepared(index, &base, prep),
+                _ => false,
+            };
+            fast || st.doc.preview_layer_pixels(index, pixels)
+        };
+        if shown {
+            self.queue_draw();
+            self.notify_preview_changed();
         }
-        self.queue_draw();
-        self.notify_preview_changed();
+    }
+
+    /// What the running effect's previews of this layer are put together against, so a worker
+    /// thread can do it (`PreviewBase::prepare`, then `effect_show_prepared`).
+    pub fn effect_base(&self, layer_id: u64) -> Option<std::sync::Arc<crate::doc::PreviewBase>> {
+        let st = self.imp().state.borrow();
+        st.doc.index_of(layer_id)?;
+        st.effect_base.clone()
+    }
+
+    /// `effect_show` for a preview already put together against `effect_base`: the UI thread only
+    /// swaps tiles. Falls back to writing `pixels` if the layer is no longer what the base was.
+    pub fn effect_show_prepared(&self, layer_id: u64, prep: crate::doc::PreparedPixels, pixels: &[u32]) {
+        let shown = {
+            let mut st = self.imp().state.borrow_mut();
+            let Some(index) = st.doc.index_of(layer_id) else { return };
+            let Some(base) = st.effect_base.clone().filter(|_| st.effect_active) else { return };
+            st.doc.preview_layer_prepared(index, &base, prep) || st.doc.preview_layer_pixels(index, pixels)
+        };
+        if shown {
+            self.queue_draw();
+            self.notify_preview_changed();
+        }
     }
 
     /// Shows the layer as it was before the effect.
@@ -5698,6 +5734,7 @@ impl InkCanvas {
                 None => false,
             };
             st.effect_active = false;
+            st.effect_base = None;
             st.effect_centre = None;
             if keep && !changed {
                 st.say("The effect changed nothing");

@@ -369,7 +369,9 @@ enum Backup {
     None,
     /// The stroke created the tile: it was entirely blank, so there is nothing to copy.
     Blank,
-    Copy(Vec<u32>),
+    /// The tile's pixels before the stroke. Shared: it may be the very allocation the tile had
+    /// (the first write then copies it, `Arc::make_mut`), or an effect preview's original tile.
+    Copy(Arc<Vec<u32>>),
 }
 
 struct Patch {
@@ -1082,7 +1084,7 @@ impl Doc {
         if self.in_stroke {
             if matches!(tile.backup, Backup::None) {
                 // A tile this stroke creates was blank: no need to copy 256 KB of zeros.
-                tile.backup = if is_new { Backup::Blank } else { Backup::Copy(tile.pix.as_ref().clone()) };
+                tile.backup = if is_new { Backup::Blank } else { Backup::Copy(tile.pix.clone()) };
                 tile.touch = IRect::EMPTY;
                 self.touched.push(idx);
             }
@@ -1116,7 +1118,7 @@ impl Doc {
         };
         for (i, copy) in todo.into_iter().zip(copies) {
             let tile = self.tiles[i].as_mut().expect("checked above");
-            tile.backup = Backup::Copy(copy);
+            tile.backup = Backup::Copy(Arc::new(copy));
             tile.touch = IRect::EMPTY;
             self.touched.push(i);
         }
@@ -1514,13 +1516,14 @@ impl Doc {
         self.in_stroke = false;
         for idx in std::mem::take(&mut self.touched) {
             let Some(tile) = self.tiles[idx].as_mut() else { continue };
+            let touch = std::mem::replace(&mut tile.touch, IRect::EMPTY);
             match std::mem::replace(&mut tile.backup, Backup::None) {
-                Backup::Copy(before) => tile.pix = Arc::new(before),
-                Backup::Blank => Arc::make_mut(&mut tile.pix).fill(0),
+                Backup::Copy(before) => tile.pix = before,
+                // The stroke created the tile: there was none.
+                Backup::Blank => self.tiles[idx] = None,
                 Backup::None => continue,
             }
             // Rollback is a new pixel generation (only what the stroke wrote changes back).
-            let touch = std::mem::replace(&mut tile.touch, IRect::EMPTY);
             mark_render(&mut self.render, self.tw, self.th, idx, touch);
         }
     }
@@ -2095,6 +2098,90 @@ impl Doc {
         true
     }
 
+    /// What an effect's previews start from: this layer's tiles (shared, nothing is copied) and
+    /// its selection, as they are now. See `PreviewBase::prepare` and `show_prepared`.
+    pub fn preview_base(&self) -> PreviewBase {
+        PreviewBase {
+            w: self.w,
+            h: self.h,
+            tw: self.tw,
+            tiles: self.tiles.iter().map(|t| t.as_ref().map(|t| t.pix.clone())).collect(),
+            sel: self.sel.clone(),
+        }
+    }
+
+    /// Shows a preview worked out by `PreviewBase::prepare` as an OPEN stroke, exactly like
+    /// `write_pixels_open` would (keep it with `end_stroke`, drop it with `abort_stroke`), but
+    /// without touching a pixel: each changed tile gets the prepared tile, a tile the previous
+    /// preview changed and this one does not gets the original back. A previous preview of the
+    /// same base stays open and is replaced; only the tiles that differ from it get new
+    /// pictures. False (nothing changed) if the layer is no longer what `base` was taken from:
+    /// the caller then uses `write_pixels_open`.
+    pub fn show_prepared(&mut self, base: &PreviewBase, prep: PreparedPixels) -> bool {
+        let n = self.tiles.len();
+        if (base.w, base.h, prep.w, prep.h) != (self.w, self.h, self.w, self.h) || base.tiles.len() != n || prep.cells.len() != n {
+            return false;
+        }
+        // Every tile must be the base's, either still in place or kept as this open stroke's backup.
+        let matches_base = |i: usize, t: &Option<Box<Tile>>| match (t, &base.tiles[i]) {
+            (None, None) => true,
+            (Some(t), b) => match (&t.backup, b) {
+                (Backup::None, Some(b)) => Arc::ptr_eq(&t.pix, b),
+                (Backup::Copy(c), Some(b)) => Arc::ptr_eq(c, b),
+                (Backup::Blank, None) => true,
+                _ => false,
+            },
+            (None, Some(_)) => false,
+        };
+        if self.tiles.iter().enumerate().any(|(i, t)| !matches_base(i, t)) {
+            return false;
+        }
+        if !self.in_stroke {
+            self.begin_stroke();
+        }
+        let PreparedPixels { cells, .. } = prep;
+        for (idx, cell) in cells.into_iter().enumerate() {
+            let tile = &mut self.tiles[idx];
+            match cell {
+                Some((pix, changed)) => {
+                    let tile = match tile {
+                        Some(t) => t,
+                        None => tile.insert(Box::new(Tile { pix: Arc::new(Vec::new()), backup: Backup::Blank, touch: IRect::EMPTY })),
+                    };
+                    if Arc::ptr_eq(&tile.pix, &pix) {
+                        continue;
+                    }
+                    if matches!(tile.backup, Backup::None) {
+                        tile.backup = Backup::Copy(tile.pix.clone());
+                        tile.touch = IRect::EMPTY;
+                    }
+                    if !self.touched.contains(&idx) {
+                        self.touched.push(idx);
+                    }
+                    let damage = tile.touch.union(changed);
+                    tile.pix = pix;
+                    tile.touch = changed;
+                    mark_render(&mut self.render, self.tw, self.th, idx, damage);
+                }
+                // Same as the base: undo what an earlier preview did here, if anything.
+                None => {
+                    let Some(tile) = tile else { continue };
+                    let original = match &tile.backup {
+                        Backup::None => continue,
+                        Backup::Copy(c) => c.clone(),
+                        Backup::Blank => Arc::new(vec![0; TILE_PIX]),
+                    };
+                    let damage = std::mem::replace(&mut tile.touch, IRect::EMPTY);
+                    if damage.x1 > damage.x0 && damage.y1 > damage.y0 {
+                        tile.pix = original;
+                        mark_render(&mut self.render, self.tw, self.th, idx, damage);
+                    }
+                }
+            }
+        }
+        true
+    }
+
     /// The picture of grid cell (tx, ty): it and its neighbours, shared (see `TileWindow`).
     fn tile_window(&self, tx: i32, ty: i32) -> TileWindow {
         let part = |dx: i32, dy: i32| -> Option<Arc<Vec<u32>>> {
@@ -2117,6 +2204,77 @@ impl Doc {
         doc
     }
 
+}
+
+/// A layer as an effect found it (`Doc::preview_base`): its tiles, shared with the layer, and
+/// its selection. `Send`, so a preview's tiles are put together on the effect's worker thread
+/// and the UI thread only swaps them in (`Doc::show_prepared`).
+pub struct PreviewBase {
+    w: i32,
+    h: i32,
+    tw: i32,
+    tiles: Vec<Option<Arc<Vec<u32>>>>,
+    sel: Selection,
+}
+
+/// A whole-layer preview against a `PreviewBase`: per grid cell, `None` where it equals the
+/// base, otherwise the new tile and the box (tile coordinates) of the pixels that differ.
+pub struct PreparedPixels {
+    w: i32,
+    h: i32,
+    cells: Vec<Option<(Arc<Vec<u32>>, IRect)>>,
+}
+
+impl PreviewBase {
+    /// The tiles `px` (premultiplied, `w * h`, row order) gives this layer: the same picture
+    /// `Doc::write_pixels_open` makes (only selected pixels change when there is a selection),
+    /// built on all cores. A tile that does not change is not copied. `None` if `px` is the
+    /// wrong size.
+    pub fn prepare(&self, px: &[u32]) -> Option<PreparedPixels> {
+        let (w, h) = (self.w as usize, self.h as usize);
+        if px.len() != w * h {
+            return None;
+        }
+        let cells: Vec<usize> = (0..self.tiles.len()).collect();
+        let cells = par_map(&cells, |&idx| self.prepare_tile(px, idx));
+        Some(PreparedPixels { w: self.w, h: self.h, cells })
+    }
+
+    fn prepare_tile(&self, px: &[u32], idx: usize) -> Option<(Arc<Vec<u32>>, IRect)> {
+        let w = self.w as usize;
+        let (tx, ty) = (idx as i32 % self.tw, idx as i32 / self.tw);
+        let (x0, y0) = (tx * TILE, ty * TILE);
+        let cols = TILE.min(self.w - x0);
+        let rows = TILE.min(self.h - y0);
+        let base = self.tiles[idx].as_deref();
+        let mut out: Option<Vec<u32>> = None;
+        let mut changed = IRect::EMPTY;
+        let mut runs: Vec<(i32, i32)> = Vec::new();
+        for ly in 0..rows {
+            let y = y0 + ly;
+            runs.clear();
+            if self.sel.is_active() {
+                self.sel.runs(y, x0, x0 + cols, &mut |a, b| runs.push((a.max(x0), b.min(x0 + cols))));
+            } else {
+                runs.push((x0, x0 + cols));
+            }
+            let row = (ly * TILE) as usize;
+            for &(a, b) in &runs {
+                if a >= b {
+                    continue;
+                }
+                let (la, lb) = ((a - x0) as usize, (b - x0) as usize);
+                let new = &px[y as usize * w + a as usize..y as usize * w + b as usize];
+                let old = |i: usize| base.map_or(0, |p| p[row + i]);
+                let Some(first) = (0..new.len()).find(|&i| new[i] != old(la + i)) else { continue };
+                let last = (0..new.len()).rev().find(|&i| new[i] != old(la + i)).unwrap_or(first);
+                let dst = out.get_or_insert_with(|| base.map_or_else(|| vec![0; TILE_PIX], |p| p.clone()));
+                dst[row + la..row + lb].copy_from_slice(new);
+                changed = changed.union(IRect { x0: (la + first) as i32, y0: ly, x1: (la + last + 1) as i32, y1: ly + 1 });
+            }
+        }
+        out.map(|pix| (Arc::new(pix), changed))
+    }
 }
 
 /// The UI-facing description of one layer. Indices are bottom-to-top: 0 is the bottom layer.
@@ -3156,6 +3314,22 @@ impl LayerStack {
                 layer.doc.abort_stroke();
                 layer.doc.write_pixels_open(px)
             }
+            _ => false,
+        }
+    }
+
+    /// What an effect's previews of this layer start from (see `Doc::preview_base`).
+    pub fn layer_preview_base(&self, index: usize) -> Option<PreviewBase> {
+        self.layers.get(index).filter(|l| !l.locked).map(|l| l.doc.preview_base())
+    }
+
+    /// `preview_layer_pixels` for a preview already put together off the UI thread
+    /// (`PreviewBase::prepare`): only tiles are swapped. False if the layer is no longer what
+    /// `base` was taken from (nothing changed; use `preview_layer_pixels`).
+    pub fn preview_layer_prepared(&mut self, index: usize, base: &PreviewBase, prep: PreparedPixels) -> bool {
+        self.sync_history();
+        match self.layers.get_mut(index) {
+            Some(layer) if !layer.locked => layer.doc.show_prepared(base, prep),
             _ => false,
         }
     }
@@ -4243,6 +4417,65 @@ mod tests {
         assert!(d.selection().contains(105, 55) && !d.selection().contains(15, 15));
         assert!(d.undo());
         assert_eq!(d.flatten_rgb(), before);
+    }
+
+    /// An effect preview put together off the UI thread (`PreviewBase::prepare` +
+    /// `show_prepared`) is the same edit as `write_pixels_open`: same pixels after each preview,
+    /// after a preview replaces another, after cancel, and through undo / redo. Partial edge
+    /// tiles, blank tiles that gain paint, painted tiles that go blank and a selection included.
+    #[test]
+    fn prepared_previews_match_writing_the_pixels() {
+        for selected in [false, true] {
+            let start = || {
+                let mut d = Doc::new(600, 520);
+                d.begin_stroke();
+                d.fill_rect(IRect { x0: 10, y0: 10, x1: 240, y1: 200 }, INK);
+                d.fill_rect(IRect { x0: 520, y0: 300, x1: 600, y1: 520 }, crate::tool::pixel(9, 80, 200, 255));
+                d.end_stroke();
+                if selected {
+                    assert!(d.add_lasso(&[(100.0, 50.0), (560.0, 80.0), (590.0, 500.0), (60.0, 400.0)]));
+                }
+                d
+            };
+            let (w, h, original) = start().read_pixels();
+            // Two "effects": one paints a band across blank and painted tiles, the other wipes
+            // the bottom-right block and shifts colours elsewhere.
+            let a: Vec<u32> = (0..w * h).map(|i| if (i / w) % 97 < 30 { 0xff00_80ff } else { original[i] }).collect();
+            let b: Vec<u32> = (0..w * h)
+                .map(|i| match (i % w, i / w) {
+                    (x, y) if x >= 500 && y >= 280 => 0,
+                    _ if original[i] != 0 => original[i] ^ 0x0000_ff00,
+                    _ => original[i],
+                })
+                .collect();
+
+            let mut want = start();
+            let mut got = start();
+            let base = got.preview_base();
+            for px in [&a, &b, &a] {
+                want.abort_stroke();
+                assert!(want.write_pixels_open(px));
+                assert!(got.show_prepared(&base, base.prepare(px).unwrap()));
+                assert_eq!(got.read_pixels().2, want.read_pixels().2, "preview (selection {selected})");
+            }
+            // Cancel puts the layer back exactly.
+            got.abort_stroke();
+            assert_eq!(got.read_pixels().2, original);
+            // Shown again after a cancel, then kept: one undo step, same as the old path.
+            assert!(got.show_prepared(&base, base.prepare(&b).unwrap()));
+            want.abort_stroke();
+            assert!(want.write_pixels_open(&b));
+            assert_eq!(got.end_stroke(), want.end_stroke());
+            let kept = want.read_pixels().2;
+            assert_eq!(got.read_pixels().2, kept);
+            assert!(got.undo() && want.undo());
+            assert_eq!(got.read_pixels().2, original);
+            assert!(got.redo());
+            assert_eq!(got.read_pixels().2, kept);
+            // The layer has changed since the base was taken: refused, nothing touched.
+            assert!(!got.show_prepared(&base, base.prepare(&a).unwrap()));
+            assert_eq!(got.read_pixels().2, kept);
+        }
     }
 }
 

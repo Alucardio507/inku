@@ -21,7 +21,8 @@
 //!   * presented interval: the same from the compositor's presentation feedback, when GDK has it
 //!     (what actually reached the screen).
 //!   * snapshot: CPU time of the canvas's scene build (`perf::DrawTimer`).
-//!   * input: CPU time of the scripted pointer event (stroke engine, GPU submit and readback).
+//!   * input: CPU time of the scripted pointer event (stroke engine, GPU submit and readback), or
+//!     of showing an effect preview (the effect itself runs on a worker thread, as in the app).
 //!   * release: CPU time of finishing a stroke (final readback and undo step).
 //!
 //! The scenario drives input from a tick callback, i.e. once per frame, with several pen samples
@@ -239,10 +240,34 @@ struct Run {
     /// Per finished scenario (see `RunResult`).
     results: Vec<RunResult>,
     /// A running effect preview (layer id, the layer's pixels when it began).
-    effect: Option<(u64, (usize, usize, Vec<u32>))>,
+    effect: Option<(u64, (usize, usize, std::sync::Arc<Vec<u32>>))>,
+    /// The preview being worked out on a worker thread, as the effect bar does it: the UI thread
+    /// only pays for showing the result (timed as the scenario's input event).
+    effect_job: Option<std::sync::mpsc::Receiver<EffectOut>>,
     ui: Rc<Ui>,
     /// UI probe: the script step reached (each step runs once).
     ui_step: usize,
+}
+
+/// An effect's pixels, and the tiles they give the layer (see `doc::PreviewBase::prepare`).
+type EffectOut = (Vec<u32>, Option<crate::doc::PreparedPixels>);
+
+/// Works out an effect on a worker thread, as the effect bar does (`effects_ui::run_preview`).
+fn start_effect(
+    kind: crate::effects::EffectKind,
+    p: crate::effects::Params,
+    w: usize,
+    h: usize,
+    px: std::sync::Arc<Vec<u32>>,
+    base: Option<std::sync::Arc<crate::doc::PreviewBase>>,
+) -> std::sync::mpsc::Receiver<EffectOut> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let out = kind.run(&p, w, h, (*px).clone());
+        let prepared = base.and_then(|b| b.prepare(&out));
+        let _ = tx.send((out, prepared));
+    });
+    rx
 }
 
 fn percentile(sorted: &[f32], q: f32) -> f32 {
@@ -478,7 +503,7 @@ impl Run {
                     for id in canvas.layers().iter().map(|l| l.id) {
                         match canvas.effect_begin(id) {
                             Some(snap) if snap.2.iter().any(|&p| p != 0) && snap.2.iter().any(|&p| p == 0) => {
-                                self.effect = Some((id, snap));
+                                self.effect = Some((id, (snap.0, snap.1, std::sync::Arc::new(snap.2))));
                                 break;
                             }
                             Some(_) => {
@@ -502,12 +527,14 @@ impl Run {
                         let n = (k / 60) as f64;
                         p.set("direction", crate::effects::Value::Num((n * 67.0) % 360.0));
                         p.set("amount", crate::effects::Value::Num(30.0 + (n * 23.0) % 70.0));
-                        let out = kind.run(&p, *w, *h, px.clone());
-                        canvas.effect_show(*id, &out);
+                        if self.effect_job.is_none() {
+                            self.effect_job = Some(start_effect(kind, p, *w, *h, px.clone(), canvas.effect_base(*id)));
+                        }
                     }
                 } else {
                     canvas.queue_draw();
                 }
+                self.show_finished_effect(canvas);
             }
             Action::EffectZoom => {
                 let k = self.frame_no;
@@ -517,7 +544,7 @@ impl Run {
                     for id in canvas.layers().iter().map(|l| l.id) {
                         match canvas.effect_begin(id) {
                             Some(snap) if snap.2.iter().any(|&p| p != 0) && snap.2.iter().any(|&p| p == 0) => {
-                                self.effect = Some((id, snap));
+                                self.effect = Some((id, (snap.0, snap.1, std::sync::Arc::new(snap.2))));
                                 break;
                             }
                             Some(_) => {
@@ -541,13 +568,16 @@ impl Run {
                         if (k / 20) % 3 == 2 {
                             p.set("empty", crate::effects::Value::Index(1));
                         }
-                        let out = kind.run(&p, *w, *h, px.clone());
-                        canvas.effect_show(*id, &out);
+                        if self.effect_job.is_none() {
+                            self.effect_job = Some(start_effect(kind, p, *w, *h, px.clone(), canvas.effect_base(*id)));
+                        }
                     } else if k == total * 2 / 3 {
+                        self.effect_job = None;
                         canvas.effect_finish(*id, true);
                         self.effect = None;
                     }
                 }
+                self.show_finished_effect(canvas);
                 // Wheel bursts out and back in at moving points, with pans in between.
                 let (vw, vh) = (canvas.width() as f64, canvas.height() as f64);
                 let phase = k % 150;
@@ -666,6 +696,20 @@ impl Run {
         }
     }
 
+    /// Shows a preview the worker has finished; the UI thread's cost of that is the scenario's
+    /// "input event" time.
+    fn show_finished_effect(&mut self, canvas: &InkCanvas) {
+        let Some((out, prepared)) = self.effect_job.as_ref().and_then(|rx| rx.try_recv().ok()) else { return };
+        self.effect_job = None;
+        let Some((id, _)) = self.effect.as_ref() else { return };
+        let started = std::time::Instant::now();
+        match prepared {
+            Some(prep) => canvas.effect_show_prepared(*id, prep, &out),
+            None => canvas.effect_show(*id, &out),
+        }
+        self.pending_input_ms = Some(started.elapsed().as_secs_f32() * 1000.0);
+    }
+
     fn finish_scenario(&mut self, canvas: &InkCanvas, clock: &gdk::FrameClock) {
         let Some(sc) = self.scenario() else { return };
         if self.pen_down {
@@ -676,6 +720,7 @@ impl Run {
         if matches!(sc.action, Action::Transform) {
             canvas.cancel_transform();
         }
+        self.effect_job = None;
         if let Some((id, _)) = self.effect.take() {
             canvas.effect_finish(id, false);
         }
@@ -993,6 +1038,7 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
         frame_no: 0,
         results: Vec::new(),
         effect: None,
+        effect_job: None,
         ui: Rc::new(ui),
         ui_step: 0,
     }));

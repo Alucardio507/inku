@@ -970,13 +970,14 @@ fn run_preview(s: &Rc<Session>) {
     s.spinner.start();
     let params = s.params();
     let (source, kind, w, h) = (s.source.clone(), s.kind, s.w, s.h);
+    let base = s.canvas.effect_base(s.layer_id);
     let token = CancellationToken::new();
     *s.cancel_token.borrow_mut() = Some(token.clone());
     let s = s.clone();
     glib::spawn_future_local(async move {
         let worker_token = token.clone();
         let result = gio::spawn_blocking(move || {
-            kind.run_cancellable(&params, w, h, (*source).clone(), &worker_token)
+            kind.run_cancellable(&params, w, h, (*source).clone(), &worker_token).map(|out| prepare(base, out))
         }).await;
         s.running.set(false);
         s.cancel_token.borrow_mut().take();
@@ -993,7 +994,7 @@ fn run_preview(s: &Rc<Session>) {
             Ok(Ok(out)) => {
                 // A result for settings that have changed since is thrown away.
                 if !s.finishing.get() && s.preview.is_active() && s.revision.get() == g {
-                    s.canvas.effect_show(s.layer_id, &out);
+                    show(&s, out);
                     s.shown.set(g);
                 }
             }
@@ -1007,6 +1008,26 @@ fn run_preview(s: &Rc<Session>) {
         }
         run_preview(&s); // settings changed while it was working: go again
     });
+}
+
+/// An effect's result, with the tiles it gives the layer when they could be put together on the
+/// worker thread (then the UI thread only swaps tiles in).
+struct Shown {
+    pixels: Vec<u32>,
+    prepared: Option<crate::doc::PreparedPixels>,
+}
+
+/// Runs on the worker, after the effect.
+fn prepare(base: Option<Arc<crate::doc::PreviewBase>>, pixels: Vec<u32>) -> Shown {
+    let prepared = base.and_then(|b| b.prepare(&pixels));
+    Shown { pixels, prepared }
+}
+
+fn show(s: &Rc<Session>, out: Shown) {
+    match out.prepared {
+        Some(prep) => s.canvas.effect_show_prepared(s.layer_id, prep, &out.pixels),
+        None => s.canvas.effect_show(s.layer_id, &out.pixels),
+    }
 }
 
 /// The tick (`keep`) or the cross.
@@ -1043,18 +1064,19 @@ fn end(s: &Rc<Session>, keep: bool) {
     s.spinner.start();
     let params = s.params();
     let (source, kind, w, h) = (s.source.clone(), s.kind, s.w, s.h);
+    let base = s.canvas.effect_base(s.layer_id);
     let token = CancellationToken::new();
     *s.cancel_token.borrow_mut() = Some(token.clone());
     let s = s.clone();
     glib::spawn_future_local(async move {
         let worker_token = token.clone();
         let result = gio::spawn_blocking(move || {
-            kind.run_cancellable(&params, w, h, (*source).clone(), &worker_token)
+            kind.run_cancellable(&params, w, h, (*source).clone(), &worker_token).map(|out| prepare(base, out))
         }).await;
         s.cancel_token.borrow_mut().take();
         let keep = match result {
             Ok(Ok(out)) => {
-                s.canvas.effect_show(s.layer_id, &out);
+                show(&s, out);
                 true
             }
             Ok(Err(message)) if message == "cancelled" => false,

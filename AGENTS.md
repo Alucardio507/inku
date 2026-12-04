@@ -16,20 +16,20 @@ Keep the hand-written part under 20 lines. Only the map is auto-generated (`scri
 
 ## Map (auto-generated, do not edit). Paths under src/: file, lines, desc
 <!-- map:start -->
-backdrop.rs 1056L gtk The living background behind the canvas: soft blobs in the drawing's
-bench.rs 1114L gtk Scripted benchmark: drives the real canvas on the real frame clock
+backdrop.rs 1061L gtk The living background behind the canvas: soft blobs in the drawing's
+bench.rs 1160L gtk Scripted benchmark: drives the real canvas on the real frame clock
 blend.rs 744L The pixel maths of the brush engines: blend modes, quantising
 brushmenu.rs 1006L gtk The brush editor: right-click the brush button in the dock
 calc.rs 146L A tiny calculator for number fields (as in Krita): type `1024*2`
-canvas.rs 5984L gtk The canvas widget: GPU rendering + all pointer input
+canvas.rs 6035L gtk The canvas widget: GPU rendering + all pointer input
 color_math.rs 96L UI-independent colour conversion routines shared by the document engine
-color.rs 1773L gtk Colour choice: an OKLCH wheel, a hue ring with a lightness/chroma
+color.rs 1865L gtk Colour choice: an OKLCH wheel, a hue ring with a lightness/chroma
 compute.rs 208L The application's single bounded CPU execution pool
 dock.rs 2820L gtk The tool dock: a small panel at one edge of the window that stays out
-doc.rs 4500L The document: a sparse grid of pixel tiles plus patch-based undo/redo
+doc.rs 4733L The document: a sparse grid of pixel tiles plus patch-based undo/redo
 effects/more.rs 1061L The rest of the effects: colour adjustments, a palette, RGB shift
 effects.rs 1970L Layer effects: blur, dithering, pixel sorting, pixel gravity and erosion
-effects_ui.rs 1448L gtk The effect bar: where an effect's settings are set, over the canvas
+effects_ui.rs 1470L gtk The effect bar: where an effect's settings are set, over the canvas
 geometry.rs 463L GTK-independent transform geometry and raster sampling rules
 gpu_canvas.rs 2640L gtk The GPU canvas compositor: every visible tile of every layer is drawn
 gpu_canvas/selection.rs 901L gtk The selection overlay, drawn by a shader: the glint over what
