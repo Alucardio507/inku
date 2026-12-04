@@ -293,14 +293,14 @@ const MAX_CHUNKS_PER_SUBMIT: usize = 16;
 /// Brush submits whose readback may still be on its way before the CPU blocks on the GPU. The
 /// stroke alpha never leaves the device, so nothing a later submit computes depends on an
 /// earlier readback: the results are only the *output* path, and can lag behind safely.
-const MAX_IN_FLIGHT: usize = 3;
+pub(crate) const MAX_IN_FLIGHT: usize = 3;
 /// Give up on a readback that has not completed after this many 100 us sleeps (about 2 s).
-const STALL_LIMIT: u32 = 20_000;
+pub(crate) const STALL_LIMIT: u32 = 20_000;
 /// `Pending::state` values, written by the `map_async` callback (which may run on any thread
 /// that polls the device).
-const MAP_WAITING: u8 = 0;
-const MAP_OK: u8 = 1;
-const MAP_FAILED: u8 = 2;
+pub(crate) const MAP_WAITING: u8 = 0;
+pub(crate) const MAP_OK: u8 = 1;
+pub(crate) const MAP_FAILED: u8 = 2;
 
 /// Whether brush readbacks are pipelined (the default). `INKU_BRUSH_SYNC=1` makes every pointer
 /// event wait for its own results again, for comparing latency or debugging a driver.
@@ -882,6 +882,9 @@ pub(crate) struct OutputChunk {
     pub(crate) rect: IRect,
     pub(crate) painted_word: u32,
     pub(crate) span_word: u32,
+    /// The canvas x that span x 0 stands for: the chunk's left edge for the brush (its spans
+    /// are relative to the chunk), 0 for the Blend tool (its spans are canvas x).
+    pub(crate) span_x0: i32,
 }
 
 /// A rectangle of the canvas evaluated by one dispatch, with the dabs that cover it.
@@ -2122,7 +2125,7 @@ impl GpuBrushEngine {
             let chunks = group
                 .iter()
                 .zip(painted_words.iter().zip(&span_words))
-                .map(|(chunk, (&p, &s))| OutputChunk { rect: chunk.rect, painted_word: p as u32, span_word: span_base + s as u32 })
+                .map(|(chunk, (&p, &s))| OutputChunk { rect: chunk.rect, painted_word: p as u32, span_word: span_base + s as u32, span_x0: chunk.rect.x0 })
                 .collect();
             self.outputs.push(BrushOutput { buffer, chunks });
         }

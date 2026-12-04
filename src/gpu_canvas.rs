@@ -333,7 +333,8 @@ struct Chunk {
     h: i32,
     painted: u32,
     spans: u32,
-    pad0: u32,
+    // How far the span table's x origin is left of x0 (0 = spans relative to the chunk).
+    span_shift: i32,
     pad1: u32,
 };
 @group(0) @binding(0) var<storage, read> data: array<u32>;
@@ -355,7 +356,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let lo = data[c.spans + u32(ry) * 2u];
     let hi = data[c.spans + u32(ry) * 2u + 1u];
     if lo == 0u || hi == 0u { return; }
-    if rx < i32(0xFFFFFFFFu - lo) || rx >= i32(hi) { return; }
+    let sx = rx + c.span_shift;
+    if sx < i32(0xFFFFFFFFu - lo) || sx >= i32(hi) { return; }
     let v = data[c.painted + u32(ry * c.w + rx)];
     let colour = vec4<f32>(f32(v & 255u), f32((v >> 8u) & 255u), f32((v >> 16u) & 255u), f32(v >> 24u)) / 255.0;
     let x = c.x0 + rx;
@@ -398,7 +400,8 @@ struct ScatterChunk {
     h: i32,
     painted: u32,
     spans: u32,
-    pad: [u32; 2],
+    span_shift: i32,
+    pad: u32,
 }
 
 /// No resident slot for this tile in a scatter table.
@@ -1637,7 +1640,8 @@ impl GpuCanvas {
                         h: c.rect.y1 - c.rect.y0,
                         painted: c.painted_word,
                         spans: c.span_word,
-                        pad: [0; 2],
+                        span_shift: c.rect.x0 - c.span_x0,
+                        pad: 0,
                     })
                     .collect();
                 let (max_w, max_h) = chunks.iter().fold((0, 0), |(w, h), c| (w.max(c.w), h.max(c.h)));

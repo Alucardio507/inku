@@ -133,7 +133,9 @@ impl Stroke {
     /// soon as its work is queued. Call this about once per frame while a stroke is down, so the
     /// last dabs before a pause show up without needing another pointer event.
     pub fn poll(&mut self, doc: &mut Doc) -> bool {
-        self.dabs.as_mut().is_some_and(|d| d.collect(doc, crate::gpu::Collect::Ready))
+        let brush = self.dabs.as_mut().is_some_and(|d| d.collect(doc, crate::gpu::Collect::Ready));
+        let blend = self.smudge.as_mut().is_some_and(|s| s.collect_gpu(doc, crate::gpu::Collect::Ready));
+        brush || blend
     }
 
     /// Ask the GPU brush (now and for the rest of the stroke) to keep a GPU-side copy of its
@@ -146,16 +148,24 @@ impl Stroke {
                 engine.set_capture(on);
             }
         }
+        if let Some(engine) = self.smudge.as_mut().and_then(|s| s.gpu.as_mut()) {
+            engine.set_capture(on);
+        }
     }
 
     /// The GPU brush results captured since the last call (empty unless `set_gpu_capture`).
     pub fn take_gpu_outputs(&mut self) -> Vec<crate::gpu::BrushOutput> {
-        self.dabs.as_mut().and_then(|d| d.gpu.as_mut()).map_or_else(Vec::new, |g| g.take_outputs())
+        let mut out = self.dabs.as_mut().and_then(|d| d.gpu.as_mut()).map_or_else(Vec::new, |g| g.take_outputs());
+        if let Some(engine) = self.smudge.as_mut().and_then(|s| s.gpu.as_mut()) {
+            out.append(&mut engine.take_outputs());
+        }
+        out
     }
 
     /// Whether GPU results are still on their way to the document.
     pub fn has_pending(&self) -> bool {
         self.dabs.as_ref().is_some_and(Dabs::has_pending)
+            || self.smudge.as_ref().and_then(|s| s.gpu.as_ref()).is_some_and(SmudgeGpu::has_pending)
     }
 
     /// Wait for every GPU result still on its way and write it into the document. Must be called
@@ -164,6 +174,9 @@ impl Stroke {
     pub fn finish(&mut self, doc: &mut Doc) {
         if let Some(d) = self.dabs.as_mut() {
             d.collect(doc, crate::gpu::Collect::All);
+        }
+        if let Some(s) = self.smudge.as_mut() {
+            s.collect_gpu(doc, crate::gpu::Collect::All);
         }
     }
 
@@ -254,7 +267,11 @@ impl Stroke {
         let strength = (st.alpha as f64 * st.opacity_factor(pressure) / 255.0).clamp(0.0, 1.0);
 
         let Some(mut smudge) = self.smudge.take() else {
-            self.smudge = Some(Smudge::new(doc, x, y, size, &st));
+            let mut smudge = Smudge::new(doc, x, y, size, &st);
+            if let Some(engine) = smudge.gpu.as_mut() {
+                engine.set_capture(self.gpu_capture);
+            }
+            self.smudge = Some(smudge);
             return;
         };
         // The CPU engine has a lower cap than the GPU one (its working region is in host memory).
@@ -1450,6 +1467,24 @@ struct Smudge {
     jobs: Vec<Job>,
 }
 
+/// Write the GPU Blend results of one gathered rectangle into the document: per row, the span
+/// `[~min_x, max_x + 1]` (canvas x; 0 = nothing changed) of the row-major pixels `px`.
+fn write_spans(doc: &mut Doc, rect: &IRect, px: &[u32], spans: &[u32]) {
+    let bw = (rect.x1 - rect.x0) as usize;
+    for ry in 0..(rect.y1 - rect.y0) as usize {
+        let (lo, hi) = (spans[ry * 2], spans[ry * 2 + 1]);
+        if lo == 0 || hi == 0 {
+            continue;
+        }
+        let (xa, xb) = ((u32::MAX - lo) as i32, hi as i32);
+        if xb <= xa || xa < rect.x0 || xb > rect.x1 {
+            continue;
+        }
+        let from = ry * bw + (xa - rect.x0) as usize;
+        doc.write_row(rect.y0 + ry as i32, xa, &px[from..from + (xb - xa) as usize]);
+    }
+}
+
 impl Smudge {
     /// Pick up the picture under a brush centred on (x, y). Nothing is painted.
     fn new(doc: &Doc, x: f64, y: f64, size: i32, st: &Style) -> Smudge {
@@ -1919,6 +1954,11 @@ impl Smudge {
         if ok {
             self.gpu = Some(gpu);
         } else {
+            // What the device finished before the failure goes into the document first: the CPU
+            // engine picks its paint up from there.
+            if gpu.collect(crate::gpu::Collect::All, &mut |r, px, spans| write_spans(doc, r, px, spans)).is_err() {
+                crate::log::warn("GPU blend results were lost; part of this stroke may be missing");
+            }
             crate::log::warn("GPU blend failed; the rest of this stroke runs on the CPU");
             self.gpu_init = None;
             self.gpu_resample = None;
@@ -1988,26 +2028,29 @@ impl Smudge {
             return true;
         }
         let gather = if touched.x0 < touched.x1 && touched.y0 < touched.y1 { Some(touched) } else { None };
-        if gpu.prepare(&*doc, jobs, gather).is_err() {
+        if gpu.prepare(&*doc, jobs, gather).is_err() || gpu.execute(jobs, gather).is_err() {
             return false;
         }
-        let mut visit = |rect: &IRect, px: &[u32], spans: &[u32]| {
-            let bw = (rect.x1 - rect.x0) as usize;
-            for ry in 0..(rect.y1 - rect.y0) as usize {
-                // Spans are `[~min_x, max_x + 1]` in canvas x; 0 = nothing changed on that row.
-                let (lo, hi) = (spans[ry * 2], spans[ry * 2 + 1]);
-                if lo == 0 || hi == 0 {
-                    continue;
-                }
-                let (xa, xb) = ((u32::MAX - lo) as i32, hi as i32);
-                if xb <= xa || xa < rect.x0 || xb > rect.x1 {
-                    continue;
-                }
-                let from = ry * bw + (xa - rect.x0) as usize;
-                doc.write_row(rect.y0 + ry as i32, xa, &px[from..from + (xb - xa) as usize]);
-            }
-        };
-        gpu.execute(jobs, gather, &mut visit).is_ok()
+        // The pixels come back asynchronously (see `SmudgeGpu::execute`): take what has arrived,
+        // and wait only if the device is more than a few submits behind.
+        let mode = if crate::gpu::async_readback_enabled() { crate::gpu::Collect::Throttle } else { crate::gpu::Collect::All };
+        gpu.collect(mode, &mut |r, px, spans| write_spans(doc, r, px, spans)).is_ok()
+    }
+
+    /// Write the Blend results that have arrived into the document (`Ready`: without waiting;
+    /// `All`: everything, at the end of the stroke). True if pixels were written. A readback that
+    /// fails loses its pixels (logged); the stroke itself goes on.
+    fn collect_gpu(&mut self, doc: &mut Doc, mode: crate::gpu::Collect) -> bool {
+        let Some(gpu) = self.gpu.as_mut().filter(|g| g.has_pending()) else { return false };
+        let mut wrote = false;
+        let result = gpu.collect(mode, &mut |r, px, spans| {
+            write_spans(doc, r, px, spans);
+            wrote = true;
+        });
+        if result.is_err() {
+            crate::log::warn("GPU blend results were lost; part of this stroke may be missing");
+        }
+        wrote
     }
 
     /// One batch: read the region once, stamp every position on the float copy, write back once.
@@ -3062,6 +3105,7 @@ mod tests {
                 s.add(&mut d, 60.0 + 280.0 * t, 60.0 + 12.0 * (t * 6.0).sin(), 1.0);
                 s.end_batch(&mut d);
             }
+            s.finish(&mut d); // (GPU results arrive asynchronously)
             d.end_stroke();
             GPU_BLEND.with(|c| c.set(None));
             d
@@ -3138,6 +3182,7 @@ mod tests {
                 s.add(&mut d, 30.0 + (w as f64 - 60.0) * t, y0 + 22.0 * (t * 9.0).sin(), 1.0);
                 s.end_batch(&mut d);
             }
+            s.finish(&mut d);
             d.end_stroke();
         }
         let mut px = vec![0u8; (w * h * 4) as usize];
