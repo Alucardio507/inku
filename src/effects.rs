@@ -1647,6 +1647,27 @@ struct Fall {
 }
 
 impl Fall {
+    fn new(p: &Params) -> Fall {
+        let mode = p.index("empty");
+        let colour = p.colour("colour");
+        Fall {
+            mode,
+            colour,
+            tolerance: (p.num("tolerance") / 100.0 * 441.67) as f32,
+            threshold: (p.num("threshold") * 2.55).round() as i32,
+            fill: if mode == 0 { 0 } else { pack_rgb(colour) },
+            amount: p.num("amount") / 100.0,
+            variation: p.num("variation") / 100.0,
+            seed: p.num("seed") as u32,
+        }
+    }
+
+    /// How much of its full fall every pixel of line `line` makes.
+    fn share(&self, line: usize) -> f64 {
+        let rand = unit(hash3(self.seed, line as u32, 7)) as f64;
+        (self.amount * (1.0 - self.variation * rand)).clamp(0.0, 1.0)
+    }
+
     fn is_empty(&self, p: u32) -> bool {
         let s = straight(p);
         if s[3] == 0 {
@@ -1672,8 +1693,7 @@ impl Fall {
 /// pixel further from the ground never falls less than one nearer to it, so none overlap.
 fn fall_line(line: usize, inp: &[u32], out: &mut [u32], toward_start: bool, f: &Fall) {
     let n = inp.len();
-    let rand = unit(hash3(f.seed, line as u32, 7)) as f64;
-    let k = (f.amount * (1.0 - f.variation * rand)).clamp(0.0, 1.0);
+    let k = f.share(line);
     out.fill(f.fill);
     let at = |v: usize| if toward_start { n - 1 - v } else { v };
     let solid: Vec<usize> = (0..n).filter(|&v| !f.is_empty(inp[at(v)])).collect();
@@ -1685,19 +1705,39 @@ fn fall_line(line: usize, inp: &[u32], out: &mut [u32], toward_start: bool, f: &
     }
 }
 
+/// What the GPU needs for Gravity (`gpu_fx`), from the same `Fall` the CPU uses.
+pub(crate) struct GravityPlan {
+    pub layout: more::LineLayout,
+    /// Per line, `Fall::share`.
+    pub shares: Vec<f64>,
+    /// 0 = only transparent pixels are empty; 1 = near the colour; 2 = lighter; 3 = darker.
+    pub mode: u32,
+    pub colour: [u8; 3],
+    /// Mode 1: the largest squared colour distance (a whole number) that still counts as
+    /// near: `sqrt(d2) <= tolerance` in floats, as `is_empty` asks, for every d2 up to it.
+    pub near: u32,
+    pub threshold: i32,
+    pub fill: u32,
+}
+
+pub(crate) fn gravity_plan(p: &Params, w: usize, h: usize) -> GravityPlan {
+    let f = Fall::new(p);
+    let layout = more::line_layout(w, h, p.num("direction"));
+    let shares = (0..layout.lines.len()).map(|n| f.share(n)).collect();
+    // (Squared distances are whole numbers up to 3 * 255^2; the float square root only grows.)
+    let max = 3 * 255 * 255;
+    let (mut lo, mut hi) = (0u32, max + 1);
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if (mid as f32).sqrt() <= f.tolerance { lo = mid + 1 } else { hi = mid }
+    }
+    // (A tolerance is never negative, so a distance of 0 always counts: `lo` is at least 1.)
+    let near = lo.saturating_sub(1);
+    GravityPlan { layout, shares, mode: f.mode.min(3) as u32, colour: f.colour, near, threshold: f.threshold, fill: f.fill }
+}
+
 fn run_gravity(p: &Params, w: usize, h: usize, px: Vec<u32>) -> Vec<u32> {
-    let mode = p.index("empty");
-    let colour = p.colour("colour");
-    let fall = Fall {
-        mode,
-        colour,
-        tolerance: (p.num("tolerance") / 100.0 * 441.67) as f32,
-        threshold: (p.num("threshold") * 2.55).round() as i32,
-        fill: if mode == 0 { 0 } else { pack_rgb(colour) },
-        amount: p.num("amount") / 100.0,
-        variation: p.num("variation") / 100.0,
-        seed: p.num("seed") as u32,
-    };
+    let fall = Fall::new(p);
     // The pixels fall toward the end of every line, the lines running the way the wheel points.
     more::run_along(&px, w, h, p.num("direction"), |line, i, o| fall_line(line, i, o, false, &fall))
 }

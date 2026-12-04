@@ -1038,6 +1038,135 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
 }
 "#;
 
+/// Gravity (`effects::fall_line` along `more::run_along`'s lines): one workgroup per line. Its
+/// solid pixels are counted per thread, ranked across the workgroup, and each lands where the
+/// CPU puts it; the line's other pixels take the fill. The line layout and every line's share of
+/// the fall come from the CPU (`effects::gravity_plan`); the share is an f64 there, here a pair
+/// of floats whose product with a whole number is rounded as the f64 one is.
+const GRAVITY_WGSL: &str = r#"
+struct Gv {
+    a: vec4<u32>,   // width, height, mode, fill
+    b: vec4<u32>,   // along x, forward, steps, kmin (i32 bits)
+    c: vec4<u32>,   // near (squared distance), threshold (i32 bits), colour (packed), lines
+}
+@group(0) @binding(0) var<storage, read> src: array<u32>;
+@group(0) @binding(1) var<storage, read_write> dst: array<u32>;
+@group(0) @binding(2) var<uniform> gv: Gv;
+@group(0) @binding(3) var<storage, read> offsets: array<i32>;
+// Per line: first step, length, share (high float bits, low float bits).
+@group(0) @binding(4) var<storage, read> lines: array<vec4<u32>>;
+
+var<workgroup> counts: array<u32, 256>;
+var<workgroup> solid_total: u32;
+
+fn straight(p: u32) -> vec4<u32> {
+    let r = p & 255u;
+    let g = (p >> 8u) & 255u;
+    let b = (p >> 16u) & 255u;
+    let a = p >> 24u;
+    if (a == 255u || a == 0u) {
+        return vec4<u32>(r, g, b, a);
+    }
+    return vec4<u32>(
+        min((r * 255u + a / 2u) / a, 255u),
+        min((g * 255u + a / 2u) / a, 255u),
+        min((b * 255u + a / 2u) / a, 255u),
+        a);
+}
+
+// `Fall::is_empty`.
+fn is_empty(p: u32) -> bool {
+    let s = straight(p);
+    if (s.w == 0u) {
+        return true;
+    }
+    let mode = gv.a.z;
+    if (mode == 0u) {
+        return false;
+    }
+    if (mode == 1u) {
+        let c = vec3<i32>(i32(gv.c.z & 255u), i32((gv.c.z >> 8u) & 255u), i32((gv.c.z >> 16u) & 255u));
+        let d = vec3<i32>(s.xyz) - c;
+        return u32(d.x * d.x + d.y * d.y + d.z * d.z) <= gv.c.x;
+    }
+    let l = i32((54u * s.x + 183u * s.y + 18u * s.z) / 255u);
+    if (mode == 2u) {
+        return l >= bitcast<i32>(gv.c.y);
+    }
+    return l <= bitcast<i32>(gv.c.y);
+}
+
+// The pixel index of step `v` of line `n` (see `more::LineLayout`).
+fn cell(n: u32, start: u32, v: u32) -> u32 {
+    let s = start + v;
+    var i = s;
+    if (gv.b.y == 0u) {
+        i = gv.b.z - 1u - s;
+    }
+    let c = u32(bitcast<i32>(gv.b.w) + i32(n) - offsets[i]);
+    if (gv.b.x == 1u) {
+        return c * gv.a.x + i;
+    }
+    return i * gv.a.x + c;
+}
+
+// round(share * d), the share being hi + lo: the product's rounding error (`fma`) is kept, so
+// only a value within ~1e-7 of a half could round otherwise than the f64 product does.
+fn fall(hi: f32, lo: f32, d: u32) -> u32 {
+    let df = f32(d);
+    let p = hi * df;
+    let e = fma(hi, df, -p);
+    let n0 = floor(p);
+    let r = (p - n0) + (e + lo * df);
+    return u32(n0) + select(0u, 1u, r >= 0.5);
+}
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+    let n = wg.x;
+    if (n >= gv.c.w) { return; }
+    let line = lines[n];
+    let start = line.x;
+    let len = line.y;
+    let chunk = (len + 255u) / 256u;
+    let v0 = min(li * chunk, len);
+    let v1 = min(v0 + chunk, len);
+    var count = 0u;
+    for (var v = v0; v < v1; v = v + 1u) {
+        let at = cell(n, start, v);
+        if (!is_empty(src[at])) {
+            count = count + 1u;
+        }
+        dst[at] = gv.a.w;
+    }
+    counts[li] = count;
+    workgroupBarrier();
+    storageBarrier();
+    if (li == 0u) {
+        var total = 0u;
+        for (var k = 0u; k < 256u; k = k + 1u) {
+            let c = counts[k];
+            counts[k] = total;
+            total = total + c;
+        }
+        solid_total = total;
+    }
+    workgroupBarrier();
+    let m = solid_total;
+    var j = counts[li];
+    let hi = bitcast<f32>(line.z);
+    let lo = bitcast<f32>(line.w);
+    for (var v = v0; v < v1; v = v + 1u) {
+        let p = src[cell(n, start, v)];
+        if (!is_empty(p)) {
+            let rest = len - m + j;
+            dst[cell(n, start, v + fall(hi, lo, rest - v))] = p;
+            j = j + 1u;
+        }
+    }
+}
+"#;
+
 // ---- uniforms ----------------------------------------------------------------------------------
 
 #[repr(C)]
@@ -1112,6 +1241,7 @@ struct Pipelines {
     point: wgpu::ComputePipeline,
     neigh: wgpu::ComputePipeline,
     gather: wgpu::ComputePipeline,
+    gravity: wgpu::ComputePipeline,
     map_from_px: wgpu::ComputePipeline,
     map_scan: wgpu::ComputePipeline,
     map_window: wgpu::ComputePipeline,
@@ -1146,6 +1276,7 @@ fn build_pipelines(device: &wgpu::Device) -> Option<Pipelines> {
         point: make("inku fx pointwise", POINT_WGSL),
         neigh: make("inku fx neighbourhood", NEIGH_WGSL),
         gather: make("inku fx gather", GATHER_WGSL),
+        gravity: make("inku fx gravity", GRAVITY_WGSL),
         map_from_px: make("inku fx map from pixels", &format!("{MAP_COMMON}{MAP_FROM_PX_WGSL}")),
         map_scan: make("inku fx map scan", &map_scan_source()),
         map_window: make("inku fx map window", &format!("{MAP_COMMON}{MAP_WINDOW_WGSL}")),
@@ -1185,6 +1316,7 @@ enum Plan {
     Gather { ga: GatherParams, table: Vec<(f32, f32)> },
     /// Normal Map or Line Art on float maps (`MAP_*_WGSL`).
     Map(MapPlan),
+    Gravity(crate::effects::GravityPlan),
 }
 
 /// What `run_map` does: the map taken from the pixels, the Gaussians (box radii) applied to it,
@@ -1324,6 +1456,15 @@ fn run_mapped(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> O
                 let readback = guarded(&context.device, || run_neigh(&context, pl, w, h, px, &st, pre, pre_f, radii.as_deref(), post))?;
                 Some((st, readback))
             }
+        }
+        Plan::Gravity(plan) => {
+            let bytes = (count as u64).checked_mul(4)?;
+            if plan.layout.lines.len() > 65_535 || bytes > binding_limit || bytes.checked_mul(4)? > MAX_TOTAL_BYTES {
+                return None;
+            }
+            let st = staging(&context.device, bytes);
+            let readback = guarded(&context.device, || run_gravity(&context, pl, w, h, px, &st, &plan))?;
+            Some((st, readback))
         }
         Plan::Map(plan) => {
             let bytes = (count as u64).checked_mul(4)?;
@@ -1563,6 +1704,7 @@ fn plan_for(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> Opt
             };
             Some(Plan::Gather { ga, table: Vec::new() })
         }
+        EffectKind::Gravity => Some(Plan::Gravity(crate::effects::gravity_plan(p, w, h))),
         EffectKind::NormalMap => {
             // (`more::run_normal`.)
             let smooth = p.num("smooth");
@@ -1960,6 +2102,48 @@ fn run_gather(
     read_back(context, encoder, &result, pixel_bytes, st.readback.clone())
 }
 
+fn run_gravity(context: &GpuContext, pl: &Pipelines, w: usize, h: usize, px: &[u32], st: &Staging, plan: &crate::effects::GravityPlan) -> Option<wgpu::Buffer> {
+    let bytes = (w * h) as u64 * 4;
+    let layout = &plan.layout;
+    let [r, g, b] = plan.colour;
+    #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable)]
+    struct Gv {
+        a: [u32; 4],
+        b: [u32; 4],
+        c: [u32; 4],
+    }
+    let gv = Gv {
+        a: [w as u32, h as u32, plan.mode, plan.fill],
+        b: [u32::from(layout.along_x), u32::from(layout.forward), layout.steps as u32, layout.kmin as u32],
+        c: [plan.near, plan.threshold as u32, u32::from_le_bytes([r, g, b, 0]), layout.lines.len() as u32],
+    };
+    let lines: Vec<[u32; 4]> = layout
+        .lines
+        .iter()
+        .zip(&plan.shares)
+        .map(|(&(start, len), &share)| {
+            let hi = share as f32;
+            let lo = (share - hi as f64) as f32;
+            [start, len, hi.to_bits(), lo.to_bits()]
+        })
+        .collect();
+    let device = &context.device;
+    let storage = wgpu::BufferUsages::STORAGE;
+    let source = buffer(device, "inku fx source", bytes, storage | wgpu::BufferUsages::COPY_DST);
+    let result = buffer(device, "inku fx result", bytes, storage | wgpu::BufferUsages::COPY_SRC);
+    let offsets = buffer(device, "inku fx line offsets", (layout.offsets.len().max(1) * 4) as u64, storage | wgpu::BufferUsages::COPY_DST);
+    let line_buf = buffer(device, "inku fx lines", (lines.len().max(1) * 16) as u64, storage | wgpu::BufferUsages::COPY_DST);
+    context.queue.write_buffer(&offsets, 0, bytemuck::cast_slice(&layout.offsets));
+    context.queue.write_buffer(&line_buf, 0, bytemuck::cast_slice(&lines));
+    let params = uniform(context, "inku fx gravity params", bytemuck::bytes_of(&gv));
+    let group = bind(context, &pl.gravity, &[&source, &result, &params, &offsets, &line_buf]);
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku fx gravity encoder") });
+    upload(context, st, px, &mut encoder, &source)?;
+    dispatch(&mut encoder, "inku fx gravity", &pl.gravity, &group, (lines.len() as u32, 1));
+    read_back(context, encoder, &result, bytes, st.readback.clone())
+}
+
 /// Normal Map / Line Art: see `MapPlan`.
 fn run_map(context: &GpuContext, pl: &Pipelines, w: usize, h: usize, px: &[u32], st: &Staging, plan: &MapPlan) -> Option<wgpu::Buffer> {
     let count = w * h;
@@ -2206,6 +2390,21 @@ mod tests {
     }
 
     #[test]
+    fn gravity_matches_the_cpu() {
+        if !device_ready() {
+            return;
+        }
+        let g = |set: &[(&'static str, Value)]| params(EffectKind::Gravity, set);
+        // (Exact: the pixels only move, and land where the CPU puts them.)
+        for direction in [270.0, 0.0, 90.0, 180.0, 67.0, 134.0, 333.0] {
+            agree(EffectKind::Gravity, &g(&[("direction", Value::Num(direction)), ("amount", Value::Num(53.0)), ("variation", Value::Num(40.0))]), 0, 0.0);
+        }
+        agree(EffectKind::Gravity, &g(&[("empty", Value::Index(1)), ("tolerance", Value::Num(35.0)), ("direction", Value::Num(201.0))]), 0, 0.0);
+        agree(EffectKind::Gravity, &g(&[("empty", Value::Index(2)), ("threshold", Value::Num(40.0))]), 0, 0.0);
+        agree(EffectKind::Gravity, &g(&[("empty", Value::Index(3)), ("threshold", Value::Num(60.0)), ("direction", Value::Num(45.0))]), 0, 0.0);
+    }
+
+    #[test]
     fn normal_map_and_line_art_match_the_cpu() {
         if !device_ready() {
             return;
@@ -2291,6 +2490,9 @@ mod tests {
             (EffectKind::Blur, params(EffectKind::Blur, &[("technique", Value::Index(6))])),
             (EffectKind::RgbShift, params(EffectKind::RgbShift, &[])),
             (EffectKind::Distort, params(EffectKind::Distort, &[])),
+            (EffectKind::Gravity, params(EffectKind::Gravity, &[])),
+            (EffectKind::Gravity, params(EffectKind::Gravity, &[("direction", Value::Num(67.0)), ("amount", Value::Num(53.0))])),
+            (EffectKind::Gravity, params(EffectKind::Gravity, &[("direction", Value::Num(134.0)), ("empty", Value::Index(1))])),
             (EffectKind::NormalMap, params(EffectKind::NormalMap, &[])),
             (EffectKind::NormalMap, params(EffectKind::NormalMap, &[("smooth", Value::Num(4.0))])),
             (EffectKind::LineArt, params(EffectKind::LineArt, &[])),
@@ -2311,6 +2513,16 @@ mod tests {
         let (w, h) = (4096, 4096);
         let px = picture(w, h);
         let cases: Vec<(&str, EffectKind, Params)> = vec![
+            ("dither bayer", EffectKind::Dither, params(EffectKind::Dither, &[("method", Value::Index(8))])),
+            ("dither bayer pico", EffectKind::Dither, params(EffectKind::Dither, &[("method", Value::Index(8)), ("palette", Value::Index(4))])),
+            ("dither halftone", EffectKind::Dither, params(EffectKind::Dither, &[("method", Value::Index(9))])),
+            ("dither white", EffectKind::Dither, params(EffectKind::Dither, &[("method", Value::Index(10))])),
+            ("dither floyd", EffectKind::Dither, params(EffectKind::Dither, &[("method", Value::Index(0))])),
+            ("gravity", EffectKind::Gravity, params(EffectKind::Gravity, &[])),
+            ("gravity 67deg", EffectKind::Gravity, params(EffectKind::Gravity, &[("direction", Value::Num(67.0)), ("amount", Value::Num(53.0))])),
+            ("gravity 134 white", EffectKind::Gravity, params(EffectKind::Gravity, &[("direction", Value::Num(134.0)), ("empty", Value::Index(1))])),
+            ("pixel sort", EffectKind::PixelSort, params(EffectKind::PixelSort, &[])),
+            ("erosion", EffectKind::Erosion, params(EffectKind::Erosion, &[])),
             ("pixelate avg", EffectKind::Pixelate, params(EffectKind::Pixelate, &[])),
             ("pixelate centre", EffectKind::Pixelate, params(EffectKind::Pixelate, &[("mode", Value::Index(1))])),
             ("rgb shift", EffectKind::RgbShift, params(EffectKind::RgbShift, &[])),
@@ -2327,9 +2539,18 @@ mod tests {
             ("line art dog", EffectKind::LineArt, params(EffectKind::LineArt, &[("method", Value::Index(1))])),
         ];
         for (name, kind, p) in cases {
-            let s = std::time::Instant::now();
-            drop(kind.run_cpu(&p, w, h, px.clone()));
-            eprintln!("{name:<18} CPU {:7.1} ms", s.elapsed().as_secs_f64() * 1000.0);
+            let mut t: Vec<f64> = (0..3)
+                .map(|_| {
+                    let input = crate::effects::pooled_copy(&px);
+                    let s = std::time::Instant::now();
+                    let out = kind.run_cpu(&p, w, h, input);
+                    let ms = s.elapsed().as_secs_f64() * 1000.0;
+                    crate::effects::recycle(out);
+                    ms
+                })
+                .collect();
+            t.sort_by(f64::total_cmp);
+            eprintln!("{name:<18} CPU {:7.1} ms", t[1]);
         }
     }
 }

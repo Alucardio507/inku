@@ -367,6 +367,52 @@ impl Lines {
     }
 }
 
+/// The lines `run_along` cuts the image into, for the GPU (`gpu_fx`): the very same pixels in the
+/// same order. Line `n`'s `v`-th pixel: `s = start + v`, `i = forward ? s : steps - 1 - s`,
+/// `c = kmin + n - offsets[i]`, at (i, c) along x, else (c, i).
+pub(crate) struct LineLayout {
+    pub along_x: bool,
+    pub forward: bool,
+    pub steps: usize,
+    pub kmin: i32,
+    pub offsets: Vec<i32>,
+    /// Per line: its first step and its length (every line has at least one pixel).
+    pub lines: Vec<(u32, u32)>,
+}
+
+pub(crate) fn line_layout(w: usize, h: usize, angle_deg: f64) -> LineLayout {
+    let lines = Lines::new(w, h, angle_deg.rem_euclid(360.0));
+    let (steps, cross) = if lines.along_x { (w, h) } else { (h, w) };
+    let offsets: Vec<i32> = (0..steps).map(|i| lines.offset(i)).collect();
+    let at = |s: usize| if lines.forward { s } else { steps - 1 - s };
+    // The first step in 0..steps where `pred` turns true (`pred` false, then true).
+    let first_true = |pred: &dyn Fn(usize) -> bool| {
+        let (mut lo, mut hi) = (0usize, steps);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if pred(mid) { hi = mid } else { lo = mid + 1 }
+        }
+        lo
+    };
+    let cross = cross as i32;
+    let ranges = (0..lines.count)
+        .map(|n| {
+            let k = lines.kmin + n as i32;
+            let c = |s: usize| k - offsets[at(s)];
+            // (Along a line the cross position only ever moves one way, so its pixels are one
+            // run of steps: where it enters 0..cross, and where it leaves.)
+            let rising = steps == 0 || c(steps - 1) >= c(0);
+            let (start, end) = if rising {
+                (first_true(&|s| c(s) >= 0), first_true(&|s| c(s) >= cross))
+            } else {
+                (first_true(&|s| c(s) < cross), first_true(&|s| c(s) < 0))
+            };
+            (start as u32, end.saturating_sub(start) as u32)
+        })
+        .collect();
+    LineLayout { along_x: lines.along_x, forward: lines.forward, steps, kmin: lines.kmin, offsets, lines: ranges }
+}
+
 /// Runs `f(line number, line in, line out)` along every line of the image at `angle_deg`
 /// (0 = rightwards, 90 = upwards, counter-clockwise), each line read in the direction it points.
 /// Straight along the rows or columns it is the fast path; at other angles the pixels keep their
@@ -420,6 +466,38 @@ pub fn run_along(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    /// `line_layout` names the very pixels `Lines::cells` travels, in order, at any angle.
+    #[test]
+    fn line_layout_matches_the_lines() {
+        for &(w, h) in &[(37usize, 23usize), (64, 64), (5, 90)] {
+            for angle in [0.0, 12.0, 33.0, 45.0, 90.0, 133.0, 180.0, 211.0, 270.0, 300.5, 359.0] {
+                let lines = Lines::new(w, h, angle);
+                let layout = line_layout(w, h, angle);
+                assert_eq!(layout.lines.len(), lines.count);
+                let mut cells = Vec::new();
+                for n in 0..lines.count {
+                    lines.cells(n, &mut cells);
+                    let (start, len) = layout.lines[n];
+                    let mine: Vec<usize> = (0..len as usize)
+                        .map(|v| {
+                            let s = start as usize + v;
+                            let i = if layout.forward { s } else { layout.steps - 1 - s };
+                            let c = (layout.kmin + n as i32 - layout.offsets[i]) as usize;
+                            let (x, y) = if layout.along_x { (i, c) } else { (c, i) };
+                            y * w + x
+                        })
+                        .collect();
+                    assert_eq!(mine, cells, "{w}x{h} at {angle}: line {n}");
+                }
+            }
+        }
+    }
 }
 
 // ---- more blurs ---------------------------------------------------------------------------------------
