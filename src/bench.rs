@@ -50,6 +50,10 @@ enum Action {
     Pan,
     /// Zoom in and out around the middle (crosses every mip level).
     Zoom,
+    /// Fast wheel zooming in and out off-centre, through the real glide: the view moves freely
+    /// (unsnapped), the canvas's outline is antialiased on the move, the living background dims
+    /// and brightens. True: stop mid-glide and save a screenshot (edges, corners) like `Shot`.
+    Wheel(bool),
     /// Draw strokes of `size` px with `tool`.
     Stroke(Tool, f64),
     /// Hold still in this orientation (degrees, mirror x, mirror y) and save a screenshot of the
@@ -95,6 +99,7 @@ const SCENARIOS: &[Scenario] = &[
     Scenario { name: "hover", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::Hover },
     Scenario { name: "pan", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 2.5, action: Action::Pan },
     Scenario { name: "zoom", canvas: 4096, layers: 2, seconds: 4.0, zoom_rel: 1.0, action: Action::Zoom },
+    Scenario { name: "wheel", canvas: 4096, layers: 2, seconds: 4.0, zoom_rel: 0.8, action: Action::Wheel(false) },
     Scenario { name: "stroke-small", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::Stroke(Tool::Pen, 12.0) },
     Scenario { name: "stroke-large", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::Stroke(Tool::Pen, 320.0) },
     Scenario { name: "stroke-zoomed", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 4.0, action: Action::Stroke(Tool::Pen, 60.0) },
@@ -103,6 +108,7 @@ const SCENARIOS: &[Scenario] = &[
     Scenario { name: "fullscreen-6", canvas: 4096, layers: 6, seconds: 3.0, zoom_rel: 2.6, action: Action::PanFullscreen },
     Scenario { name: "transform", canvas: 4096, layers: 6, seconds: 3.0, zoom_rel: 1.0, action: Action::Transform },
     Scenario { name: "roll", canvas: 4096, layers: 6, seconds: 3.0, zoom_rel: 1.4, action: Action::Roll },
+    Scenario { name: "shot-wheel", canvas: 4096, layers: 2, seconds: 1.03, zoom_rel: 0.8, action: Action::Wheel(true) },
     Scenario { name: "shot-roll", canvas: 4096, layers: 2, seconds: 0.6, zoom_rel: 2.4, action: Action::Shot(33.0, false, false) },
     Scenario { name: "shot-roll-far", canvas: 4096, layers: 2, seconds: 0.6, zoom_rel: 0.6, action: Action::Shot(-71.0, true, false) },
     Scenario { name: "effect-zoom", canvas: 4096, layers: 2, seconds: 6.0, zoom_rel: 6.0, action: Action::EffectZoom },
@@ -133,7 +139,7 @@ const SCENARIOS: &[Scenario] = &[
 
 impl Scenario {
     fn is_shot(&self) -> bool {
-        matches!(self.action, Action::Shot(..) | Action::StrokeShot(..))
+        matches!(self.action, Action::Shot(..) | Action::StrokeShot(..) | Action::Wheel(true))
     }
     fn is_ui(&self) -> bool {
         matches!(self.action, Action::LayerMenu)
@@ -569,6 +575,20 @@ impl Run {
                 let a = t * 1.6;
                 canvas.bench_view(sc.zoom_rel, 0.5 + 0.18 * a.cos(), 0.5 + 0.18 * a.sin());
             }
+            Action::Wheel(_) => {
+                // Bursts of wheel notches, out then back in (down to a small canvas: the
+                // background dims), every 0.12 s, around points that wander.
+                let k = (t / 0.12) as u64;
+                if k + 1 != self.frame_no {
+                    self.frame_no = k + 1; // (0 = none yet)
+                    let (vw, vh) = (canvas.width() as f64, canvas.height() as f64);
+                    let at = (k as f64 * 0.9).sin() * 0.25 + 0.5;
+                    let notches = if (k / 4) % 2 == 0 { -1.5 } else { 1.5 };
+                    canvas.bench_wheel(notches, vw * at, vh * (1.0 - at));
+                } else {
+                    canvas.queue_draw();
+                }
+            }
             Action::Zoom => {
                 // 1/4 .. 6x of fit, exponentially, a full cycle every 2 s.
                 let phase = (t * std::f64::consts::PI).sin();
@@ -677,7 +697,7 @@ impl Run {
             last_presented = Some(presented);
         }
 
-        if matches!(sc.action, Action::Shot(..) | Action::StrokeShot(..)) {
+        if sc.is_shot() {
             if let Some(dir) = std::env::var_os("INKU_BENCH_SHOTS") {
                 let path = std::path::PathBuf::from(dir).join(format!("{}.png", sc.name));
                 match screenshot(canvas, &path) {
@@ -771,6 +791,8 @@ impl std::fmt::Debug for ActionName {
             Action::Hover => write!(f, "cursor hover"),
             Action::Pan => write!(f, "pan"),
             Action::Zoom => write!(f, "zoom sweep"),
+            Action::Wheel(false) => write!(f, "wheel zoom bursts, gliding"),
+            Action::Wheel(true) => write!(f, "wheel zoom bursts, screenshot mid-glide"),
             Action::Stroke(tool, size) => write!(f, "{} strokes, {size:.0} px", tool.label()),
             Action::Shot(angle, fx, fy) => write!(f, "screenshot, turned {angle:.0}°, mirrored {fx}/{fy}"),
             Action::PanFullscreen => write!(f, "pan, fullscreen"),

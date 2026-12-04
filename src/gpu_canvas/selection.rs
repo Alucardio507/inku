@@ -22,12 +22,10 @@
 //! stays cached while the overlay animates). Any failure turns the overlay off for good; the
 //! canvas then draws the selection the GSK way again.
 
-use super::{Affine, Target, create_target, wait_dmabuf_idle, DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR, MAX_TARGETS};
+use super::{Affine, MAX_TARGETS, SharedFormat, Target};
 use crate::gpu::GpuContext;
-use gtk4::{gdk, glib};
-use std::os::fd::AsRawFd;
+use gtk4::gdk;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 const SHADER: &str = r#"
 struct Sel {
@@ -802,32 +800,10 @@ impl SelectionOverlay {
         }
 
         let target = &mut self.targets[index];
-        target.busy.store(true, Ordering::Release);
-        target.age = self.tick;
-        let busy = target.busy.clone();
-        let released = target.released.clone();
-        let builder = gdk::DmabufTextureBuilder::new()
-            .set_display(&self.display)
-            .set_width(target.width)
-            .set_height(target.height)
-            .set_fourcc(DRM_FORMAT_ABGR8888)
-            .set_modifier(DRM_FORMAT_MOD_LINEAR)
-            .set_premultiplied(true)
-            .set_n_planes(1)
-            .set_stride(0, target.stride)
-            .set_offset(0, target.offset);
-        // SAFETY: as for the canvas composite: the fd lives as long as the target, and the target
-        // is not drawn into or dropped while `busy` is set (until GTK releases the texture).
-        let texture = unsafe {
-            builder.set_fd(0, target.fd.as_raw_fd()).build_with_release_func(move || {
-                released.store(glib::monotonic_time().max(1) as u64, Ordering::Release);
-                busy.store(false, Ordering::Release);
-            })
-        };
-        match texture {
+        // (As for the canvas composite: not drawn into or dropped until GTK releases it.)
+        match target.hand_to_gtk(&self.display, self.tick) {
             Ok(texture) => Some(texture),
             Err(error) => {
-                target.busy.store(false, Ordering::Release);
                 crate::log::warn(format!("GTK refused the selection overlay image ({error}); back to the GSK overlay"));
                 None
             }
@@ -884,37 +860,12 @@ impl SelectionOverlay {
     #[cfg(test)]
     pub(crate) fn read_newest(&self) -> Vec<u8> {
         let newest = self.targets.iter().max_by_key(|t| t.age).expect("an image was drawn");
-        super::read_image(&self.context, newest)
+        super::read_image(&self.context, &newest.texture, newest.width, newest.height)
     }
 
-    /// An output image of this size that GTK is done with (see `GpuCanvas::acquire_target`).
+    /// An output image of this size that GTK is done with (see `gpu_canvas::acquire_target`).
     fn acquire_target(&mut self, width: u32, height: u32) -> Option<usize> {
-        let now = glib::monotonic_time();
-        self.targets.retain(|t| (t.width, t.height) == (width, height) || !t.reusable(now));
-        let mut candidates: Vec<usize> = (0..self.targets.len())
-            .filter(|&i| {
-                let t = &self.targets[i];
-                (t.width, t.height) == (width, height) && t.reusable(now)
-            })
-            .collect();
-        candidates.sort_by_key(|&i| self.targets[i].age);
-        for &index in &candidates {
-            if wait_dmabuf_idle(&self.targets[index].fd, 0) {
-                return Some(index);
-            }
-        }
-        if self.targets.len() < MAX_TARGETS {
-            let target = create_target(&self.context.device, width, height).ok()?;
-            self.targets.push(target);
-            return Some(self.targets.len() - 1);
-        }
-        if let Some(&index) = candidates.first() {
-            wait_dmabuf_idle(&self.targets[index].fd, 20);
-            return Some(index);
-        }
-        let target = create_target(&self.context.device, width, height).ok()?;
-        self.targets.push(target);
-        Some(self.targets.len() - 1)
+        super::acquire_target(&mut self.targets, &self.context.device, width, height, SharedFormat::RGBA8, MAX_TARGETS)
     }
 }
 

@@ -1,5 +1,5 @@
 # AGENTS.md — token saver, not documentation
-Keep the hand-written part under 15 lines. Only the map is auto-generated (`scripts/agents-map.sh`). Never add notes, history or context here.
+Keep the hand-written part under 20 lines. Only the map is auto-generated (`scripts/agents-map.sh`). Never add notes, history or context here.
 
 **inku**: Rust 2024, GTK4 + wgpu pressure-sensitive drawing canvas. JPEG XL files. Sparse tile grid + patch undo. GPU path with CPU fallback.
 
@@ -16,29 +16,29 @@ Keep the hand-written part under 15 lines. Only the map is auto-generated (`scri
 
 ## Map (auto-generated, do not edit). Paths under src/: file, lines, desc
 <!-- map:start -->
-backdrop.rs 788L gtk The living background behind the canvas: soft blobs in the drawing's
-bench.rs 982L gtk Scripted benchmark: drives the real canvas on the real frame clock
+backdrop.rs 1056L gtk The living background behind the canvas: soft blobs in the drawing's
+bench.rs 1114L gtk Scripted benchmark: drives the real canvas on the real frame clock
 blend.rs 744L The pixel maths of the brush engines: blend modes, quantising
-brushmenu.rs 901L gtk The brush editor: right-click the brush button in the dock
+brushmenu.rs 1006L gtk The brush editor: right-click the brush button in the dock
 calc.rs 146L A tiny calculator for number fields (as in Krita): type `1024*2`
-canvas.rs 5830L gtk The canvas widget: GPU rendering + all pointer input
-color_math.rs 131L UI-independent colour conversion routines shared by the document engine
-color.rs 1873L gtk Colour choice: a hue ring with a saturation/value triangle
+canvas.rs 5984L gtk The canvas widget: GPU rendering + all pointer input
+color_math.rs 96L UI-independent colour conversion routines shared by the document engine
+color.rs 1773L gtk Colour choice: an OKLCH wheel, a hue ring with a lightness/chroma
 compute.rs 208L The application's single bounded CPU execution pool
-dock.rs 2697L gtk The tool dock: a small panel at one edge of the window that stays out
+dock.rs 2820L gtk The tool dock: a small panel at one edge of the window that stays out
 doc.rs 4500L The document: a sparse grid of pixel tiles plus patch-based undo/redo
 effects/more.rs 1061L The rest of the effects: colour adjustments, a palette, RGB shift
 effects.rs 1970L Layer effects: blur, dithering, pixel sorting, pixel gravity and erosion
-effects_ui.rs 1468L gtk The effect bar: where an effect's settings are set, over the canvas
+effects_ui.rs 1448L gtk The effect bar: where an effect's settings are set, over the canvas
 geometry.rs 463L GTK-independent transform geometry and raster sampling rules
-gpu_canvas.rs 2145L gtk The GPU canvas compositor: every visible tile of every layer is drawn
-gpu_canvas/selection.rs 937L gtk The selection overlay, drawn by a shader: the glint over what
+gpu_canvas.rs 2640L gtk The GPU canvas compositor: every visible tile of every layer is drawn
+gpu_canvas/selection.rs 901L gtk The selection overlay, drawn by a shader: the glint over what
 gpu_fx.rs 656L Layer effects on the GPU
 gpu.rs 2314L GPU brush rasterisation and compositing
 gpu_smudge.rs 1170L The Blend tool on the GPU
 io.rs 1173L JPEG XL (lossless) save / open, with layers, built to never leave a bad
 log.rs 725L Opt-in diagnostic log, written for another AI (or a human) to read
-main.rs 1371L gtk App entry: window, wiring, shortcuts (the header lists every shortcut)
+main.rs 1408L gtk App entry: window, wiring, shortcuts (the header lists every shortcut)
 names.rs 145L Random three-word drawing names ("quiet-amber-fox"), so a drawing
 perf_hud.rs 268L gtk The performance overlay: a small translucent panel over the canvas
 perf.rs 485L The performance readout for the title bar: raw per-frame numbers
@@ -47,7 +47,7 @@ pointer_lock.rs 132L gtk Wayland pointer lock for the Ctrl+Alt brush resize: the
 raster.rs 420L Exact, gap-free raster of a square swept between two places/sizes
 render.rs 2110L gtk GTK/GDK presentation resources for document tiles
 select.rs 756L Selection: which canvas pixels may be painted
-settings.rs 447L Small, versioned user preferences for inku
+settings.rs 472L Small, versioned user preferences for inku
 stroke.rs 3155L Stroke engine: CPU swept shapes + dabs, GPU hand-off, Blend (`Smudge`)
 tool.rs 881L Tools and their settings as plain data (the dock picks and edits them)
 transform.rs 169L gtk The transform tool (Ctrl+T): move and scale the selection, or the whole

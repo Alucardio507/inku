@@ -2513,7 +2513,7 @@ impl State {
         active_layer: usize,
         rolled: bool,
     ) -> bool {
-        use crate::gpu_canvas::{Affine, FloatDraw, Frame, FrameView};
+        use crate::gpu_canvas::{Affine, CanvasShape, Finish, FloatDraw, Frame, FrameView};
         let v = self.view;
         let (cw, ch) = (self.doc.width(), self.doc.height());
         let (buf, gut) = (doc::BUF as f64, doc::GUTTER as f64);
@@ -2562,6 +2562,40 @@ impl State {
             None => None,
         };
 
+        // The canvas's own look (fill, fading checker) and outline, finished by the GPU too: one
+        // antialiased edge for everything, in any shape, nothing of it left to GSK.
+        let finish = {
+            let fade = checker_fade(glib::monotonic_time());
+            let (light, dark) = if fade < 0.004 { (0.0, 0.0) } else { (CHECKER_LIGHT * fade, CHECKER_DARK * fade) };
+            let radius = self.canvas_corner_radius() as f32;
+            let fill = [TRANSPARENT.0, TRANSPARENT.1, TRANSPARENT.2];
+            let scale = v.dpi.max(1.0) as f32;
+            if rolled {
+                // Moving freely (or rolled): the outline is the canvas's, in canvas pixels.
+                let zoom = v.zoom.max(1e-6) as f32;
+                Finish {
+                    to_shape: Affine::from_fn(|x, y| v.to_canvas(x + rx0 as f64, y + ry0 as f64)),
+                    px: zoom * scale,
+                    shape: CanvasShape::RoundedRect { rect: [0.0, 0.0, cw as f32, ch as f32], radius: radius / zoom },
+                    snapped: false,
+                    fill,
+                    checker: (CHECKER_CELL / zoom, light, dark),
+                }
+            } else {
+                // Snapped: the outline is the canvas's whole-pixel rectangle on screen.
+                let (px0, py0, px1, py1) = v.screen_rect(0.0, 0.0, cw as f64, ch as f64);
+                let rect = [px0 as f32 - rx0, py0 as f32 - ry0, px1 as f32 - rx0, py1 as f32 - ry0];
+                Finish {
+                    to_shape: Affine::IDENTITY,
+                    px: scale,
+                    shape: CanvasShape::RoundedRect { rect, radius },
+                    snapped: true,
+                    fill,
+                    checker: (CHECKER_CELL, light, dark),
+                }
+            }
+        };
+
         // Nothing that shapes the picture changed since the last frame (the cursor moved, an
         // overlay animates...): show the same texture again. On a huge canvas this skips walking
         // thousands of tiles every frame.
@@ -2586,6 +2620,9 @@ impl State {
                 key.push(layer as u64);
                 key.push(self.doc.layer_opacity(layer).to_bits());
             }
+            key.extend([finish.checker.1, finish.checker.2, finish.px].map(|x| x.to_bits() as u64));
+            let CanvasShape::RoundedRect { rect, radius } = finish.shape;
+            key.extend(rect.iter().chain([&radius]).map(|x| x.to_bits() as u64));
             if let Some((after, f)) = &float {
                 key.push(*after as u64);
                 key.push(f.id);
@@ -2646,6 +2683,7 @@ impl State {
                 })
             }),
             float,
+            finish: Some(finish),
         };
         let verify = VERIFY_FRAMES.load(std::sync::atomic::Ordering::Relaxed);
         let mut drawn = Vec::new();
@@ -2683,9 +2721,6 @@ impl State {
             linear: self.scaling_filter() == gsk::ScalingFilter::Linear,
         };
         self.gpu_frame = None;
-        if frame.is_empty() {
-            return true;
-        }
         let Some(texture) = self.tile_cache.gpu_render(view, &frame) else { return false };
         snap.append_texture(&texture, &rect);
         if verify && self.transform.is_none() {
@@ -2786,7 +2821,7 @@ impl State {
     /// Rounded canvas corners: the backdrop covers a quarter circle's outside at each corner.
     /// The radius is a fixed-ish size on screen, so the corners always read as rounded, yet the
     /// canvas pixels it hides shrink as you zoom in (about 9 px at 100%, under one at 300%+).
-    fn draw_canvas_corners(&self, snap: &gtk::Snapshot, size: (f32, f32)) {
+    fn draw_canvas_corners(&self, snap: &gtk::Snapshot, area: &graphene::Rect) {
         let v = self.view;
         let zoom = v.zoom.max(1e-6);
         let (cw, ch) = (self.doc.width() as f64, self.doc.height() as f64);
@@ -2801,11 +2836,9 @@ impl State {
         let big = (r + e) * 1.5;
         let (w, h) = (cw as f32, ch as f32);
         enter_canvas_space(snap, &v);
+        let living = self.backdrop.texture().is_some();
+        let flat = gdk::RGBA::new(BACKDROP.0, BACKDROP.1, BACKDROP.2, 1.0);
         for (cx, cy, sx, sy) in [(0.0, 0.0, 1.0, 1.0), (w, 0.0, -1.0, 1.0), (0.0, h, 1.0, -1.0), (w, h, -1.0, -1.0)] {
-            // (Over the living background: its colour at that corner; it is blurry enough to match.)
-            let (sx_, sy_) = v.to_screen(cx as f64, cy as f64);
-            let (br, bg, bb) = self.backdrop.color_at(sx_, sy_, size).unwrap_or(BACKDROP);
-            let backdrop = gdk::RGBA::new(br, bg, bb, 1.0);
             // The circle's centre, r in from both edges, and the corner square (plus the slack).
             let (ox, oy) = (cx + sx * r, cy + sy * r);
             let (ax, bx) = (cx - sx * e, ox);
@@ -2813,10 +2846,52 @@ impl State {
             snap.push_clip(&graphene::Rect::new(ax.min(bx), ay.min(by), (ax - bx).abs(), (ay - by).abs()));
             let outline = gsk::RoundedRect::from_rect(graphene::Rect::new(ox - big, oy - big, 2.0 * big, 2.0 * big), big);
             let width = big - r;
-            snap.append_border(&outline, &[width; 4], &[backdrop; 4]);
+            if living {
+                // The living background itself, through the corner's shape: exactly the pixels
+                // around it, this very frame.
+                // (GSK records a mask node's mask first, then its source.)
+                snap.push_mask(gsk::MaskMode::Alpha);
+                snap.append_border(&outline, &[width; 4], &[gdk::RGBA::WHITE; 4]);
+                snap.pop();
+                snap.save();
+                // (Back to screen space: `enter_canvas_space` undone.)
+                snap.scale(1.0 / v.sx() as f32, 1.0 / v.sy() as f32);
+                snap.rotate(-v.angle as f32);
+                snap.translate(&graphene::Point::new(-v.ox as f32, -v.oy as f32));
+                self.backdrop.append(snap, area);
+                snap.restore();
+                snap.pop();
+            } else {
+                snap.append_border(&outline, &[width; 4], &[flat; 4]);
+            }
             snap.pop();
         }
         snap.restore();
+    }
+
+    /// The canvas under its layers, drawn by GSK (when the GPU canvas does not draw: it finishes
+    /// its own). No layer is special and none is required: an empty canvas is simply
+    /// transparent, drawn as a slightly lighter tone than the backdrop so its extent stays visible.
+    fn draw_canvas_base(&self, snap: &gtk::Snapshot) {
+        let v = self.view;
+        let (cw, ch) = (self.doc.width(), self.doc.height());
+        let aligned = v.is_axis_aligned();
+        let clear = gdk::RGBA::new(TRANSPARENT.0, TRANSPARENT.1, TRANSPARENT.2, 1.0);
+        let fade = checker_fade(glib::monotonic_time());
+        // (Snapped to whole pixels only when the picture on it is: not while gliding.)
+        if aligned && !v.gliding() {
+            let (px0, py0, px1, py1) = v.screen_rect(0.0, 0.0, cw as f64, ch as f64);
+            let rect = graphene::Rect::new(px0 as f32, py0 as f32, (px1 - px0) as f32, (py1 - py0) as f32);
+            snap.append_color(&clear, &rect);
+            draw_checker(snap, &rect, CHECKER_CELL, fade);
+        } else {
+            enter_canvas_space(snap, &v);
+            let rect = graphene::Rect::new(0.0, 0.0, cw as f32, ch as f32);
+            snap.append_color(&clear, &rect);
+            // (In canvas space a square is `cell / zoom` canvas pixels, so it keeps its size on screen.)
+            draw_checker(snap, &rect, CHECKER_CELL / (v.zoom as f32).max(1e-6), fade);
+            snap.restore();
+        }
     }
 
     fn draw_scene(&mut self, snap: &gtk::Snapshot, region: (f32, f32, f32, f32)) {
@@ -2839,31 +2914,9 @@ impl State {
             };
             self.backdrop.step(self.frame_us, &place, self.mode != Mode::Idle, &self.doc);
         }
-        match self.backdrop.texture() {
-            Some(tex) => snap.append_scaled_texture(tex, gsk::ScalingFilter::Linear, &screen),
-            None => snap.append_color(&gdk::RGBA::new(BACKDROP.0, BACKDROP.1, BACKDROP.2, 1.0), &screen),
+        if !self.backdrop.append(snap, &screen) {
+            snap.append_color(&gdk::RGBA::new(BACKDROP.0, BACKDROP.1, BACKDROP.2, 1.0), &screen);
         }
-        // No layer is special and none is required: an empty canvas is simply transparent, drawn
-        // as a slightly lighter tone than the backdrop so its extent stays visible.
-        {
-            let clear = gdk::RGBA::new(TRANSPARENT.0, TRANSPARENT.1, TRANSPARENT.2, 1.0);
-            let fade = checker_fade(glib::monotonic_time());
-            // (Snapped to whole pixels only when the picture on it is: not while gliding.)
-            if aligned && !v.gliding() {
-                let (px0, py0, px1, py1) = v.screen_rect(0.0, 0.0, cw as f64, ch as f64);
-                let rect = graphene::Rect::new(px0 as f32, py0 as f32, (px1 - px0) as f32, (py1 - py0) as f32);
-                snap.append_color(&clear, &rect);
-                draw_checker(snap, &rect, CHECKER_CELL, fade);
-            } else {
-                enter_canvas_space(snap, &v);
-                let rect = graphene::Rect::new(0.0, 0.0, cw as f32, ch as f32);
-                snap.append_color(&clear, &rect);
-                // (In canvas space a square is `cell / zoom` canvas pixels, so it keeps its size on screen.)
-                draw_checker(snap, &rect, CHECKER_CELL / (v.zoom as f32).max(1e-6), fade);
-                snap.restore();
-            }
-        }
-
         // Tiles that intersect the region (1px of slack: snapped tile rects can poke out). Once
         // the view is rolled, the region is a rotated rectangle on the canvas: take its corners.
         let (mut ax, mut ay, mut bx, mut by) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
@@ -2910,8 +2963,12 @@ impl State {
         let filter = self.scaling_filter();
         let (buf, gut) = (doc::BUF as f64, doc::GUTTER as f64);
 
-        // The GPU canvas: all tiles of all layers composited by wgpu into one texture.
+        // The GPU canvas: all tiles of all layers composited by wgpu into one texture, finished
+        // with the canvas's fill, checker and outline. Otherwise GSK draws those first.
         let mut gpu_drawn = false;
+        if !(tile_aligned && gpu) {
+            self.draw_canvas_base(snap);
+        }
         if tile_aligned && gpu {
             // While the camera glides, the tiles are placed by one continuous canvas -> screen
             // map (as for a rolled view), not snapped one by one to whole pixels: snapped tiles
@@ -2919,6 +2976,7 @@ impl State {
             let continuous = !aligned || v.gliding();
             gpu_drawn = self.draw_tiles_gpu(snap, region, (tx0, ty0, tx1, ty1), &layer_order, active_layer, continuous);
             if !gpu_drawn {
+                self.draw_canvas_base(snap);
                 // The compositor gave up (and switched itself off): this frame, and every later
                 // one, is drawn by the GSK tile path.
                 tile_aligned = aligned && self.tile_cache.prepare_visible_tiles(
@@ -3089,7 +3147,9 @@ impl State {
             self.draw_rolled(snap, region);
         }
         // (The floating transform was drawn above, between the layers it belongs between.)
-        self.draw_canvas_corners(snap, (rx1, ry1));
+        if !gpu_drawn {
+            self.draw_canvas_corners(snap, &screen);
+        }
         self.draw_selection(snap);
         self.draw_transform_glint(snap);
     }

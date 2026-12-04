@@ -12,6 +12,10 @@
 //!   window-sized image. GTK gets one `GdkDmabufTexture` node instead of thousands of nodes.
 //! * A frame whose picture did not change hands GTK the very same texture again, so GTK's
 //!   damage tracking sees nothing new and the compositor has nothing to do.
+//! * The canvas's own look is finished here too (`FINISH_WGSL`): the transparent-canvas fill,
+//!   the fading checker and the outline (`CanvasShape`, a signed distance in `SHAPE_WGSL`, so
+//!   any shape can be added), with one antialiased edge. The layers are composited into a kept
+//!   image only when they change; the finish is one cheap pass over it.
 //!
 //! The shared image is allocated by Vulkan itself (linear, exportable as a dmabuf) on the
 //! same device as the brush engine. If anything needed is missing (not Vulkan, no dmabuf export,
@@ -60,6 +64,33 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 /// DRM fourcc "AB24": bytes R, G, B, A in memory, i.e. `Rgba8Unorm`.
 const DRM_FORMAT_ABGR8888: u32 = u32::from_le_bytes(*b"AB24");
 const DRM_FORMAT_MOD_LINEAR: u64 = 0;
+/// DRM fourcc "AB4H": half floats R, G, B, A in memory, i.e. `Rgba16Float`.
+const DRM_FORMAT_ABGR16161616F: u32 = u32::from_le_bytes(*b"AB4H");
+
+/// The pixel format of a shared output image (see `create_target`).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct SharedFormat {
+    vk: vk::Format,
+    wgpu: wgpu::TextureFormat,
+    fourcc: u32,
+}
+
+impl SharedFormat {
+    /// 8-bit RGBA: the canvas.
+    pub(crate) const RGBA8: SharedFormat =
+        SharedFormat { vk: vk::Format::R8G8B8A8_UNORM, wgpu: wgpu::TextureFormat::Rgba8Unorm, fourcc: DRM_FORMAT_ABGR8888 };
+    /// Half-float RGBA: smooth gradients that never band (the living background).
+    pub(crate) const RGBA16F: SharedFormat = SharedFormat {
+        vk: vk::Format::R16G16B16A16_SFLOAT,
+        wgpu: wgpu::TextureFormat::Rgba16Float,
+        fourcc: DRM_FORMAT_ABGR16161616F,
+    };
+
+    /// Can GTK import linear images of this format on `display`?
+    pub(crate) fn importable(self, display: &gdk::Display) -> bool {
+        display.dmabuf_formats().contains(self.fourcc, DRM_FORMAT_MOD_LINEAR)
+    }
+}
 /// Uploads at least this big skip the staging batch (see `GpuCanvas::upload`).
 const DIRECT_UPLOAD_BYTES: u32 = 64 * 1024;
 /// Room in the window upload buffer (see `GpuCanvas::upload_window`): this many whole tiles.
@@ -95,6 +126,7 @@ struct Frame {
     uvdy: vec2<f32>,
     pad1: vec2<f32>,
     xf: array<Xform, 2>,
+    shape: Shape,
 };
 
 struct Inst {
@@ -159,10 +191,17 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
     let dims = vec2<f32>(textureDimensions(atlas));
     let dx = dpdx(in.uv);
     let dy = dpdy(in.uv);
+    // (Outside the canvas's shape, when it has one: what the shape leaves uncovered.)
+    var outside = 1.0;
     if mode > 0.5 {
         let clip = frame.xf[u32(inst.p.z)].clip;
         let inside = all(in.canvas >= clip.xy) && all(in.canvas < clip.zw);
-        if (mode < 1.5 && !inside) || (mode > 1.5 && inside) {
+        if mode > 1.5 && frame.shape.kind.x >= 0.0 {
+            outside = 1.0 - shape_coverage(frame.shape, in.pos.xy, frame.scale);
+            if outside <= 0.0 {
+                discard;
+            }
+        } else if (mode < 1.5 && !inside) || (mode > 1.5 && inside) {
             discard;
         }
     }
@@ -171,11 +210,11 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
     let w = sqrt(dx * dx * dims * dims + dy * dy * dims * dims);
     let reduce = max(w.x, w.y);
     if reduce <= 1.0 {
-        return textureSampleLevel(atlas, samp, sharp(in.uv * dims, w) / dims, layer, 0.0) * inst.p.y;
+        return textureSampleLevel(atlas, samp, sharp(in.uv * dims, w) / dims, layer, 0.0) * (inst.p.y * outside);
     }
     if !soft {
         // Pixel filter, zoomed out: true nearest, as asked for.
-        return textureSampleLevel(atlas, samp, (floor(in.uv * dims) + 0.5) / dims, layer, 0.0) * inst.p.y;
+        return textureSampleLevel(atlas, samp, (floor(in.uv * dims) + 0.5) / dims, layer, 0.0) * (inst.p.y * outside);
     }
     // Zoomed out between two mip levels (up to 2 texels per pixel): one bilinear tap aliases
     // there, and the step to the next (Lanczos) level then shows as a jump. Four taps spread over
@@ -187,7 +226,87 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
         + textureSampleLevel(atlas, samp, in.uv + ox - oy, layer, 0.0)
         + textureSampleLevel(atlas, samp, in.uv - ox + oy, layer, 0.0)
         + textureSampleLevel(atlas, samp, in.uv + ox + oy, layer, 0.0);
-    return c * (0.25 * inst.p.y);
+    return c * (0.25 * inst.p.y * outside);
+}
+"#;
+
+/// The canvas's shape on screen, shared by the compositor and the finish pass. Everything about
+/// the outline lives here: a new shape is a new `kind` in `shape_distance`, nothing else.
+const SHAPE_WGSL: &str = r#"
+struct Shape {
+    m: vec4<f32>,     // frame px (logical) -> shape space, linear part: (m.x, m.y) image of x, (m.z, m.w) of y
+    t: vec4<f32>,     // translation (x, y); device px per shape unit; edge: 0.5 centred on the outline, 0 just inside it
+    rect: vec4<f32>,  // bounds x0, y0, x1, y1 (shape space)
+    kind: vec4<f32>,  // kind (-1 no shape, 0 rounded rectangle); corner radius (shape units)
+};
+
+fn shape_point(s: Shape, device: vec2<f32>, scale: f32) -> vec2<f32> {
+    let p = device / scale;
+    return vec2<f32>(s.m.x * p.x + s.m.z * p.y, s.m.y * p.x + s.m.w * p.y) + s.t.xy;
+}
+
+// Signed distance (shape units) to the outline, negative inside. New shapes go here.
+fn shape_distance(s: Shape, q: vec2<f32>) -> f32 {
+    // kind 0: a rectangle with round corners.
+    let c = (s.rect.xy + s.rect.zw) * 0.5;
+    let h = (s.rect.zw - s.rect.xy) * 0.5;
+    let r = clamp(s.kind.y, 0.0, min(h.x, h.y));
+    let d = abs(q - c) - h + r;
+    return length(max(d, vec2<f32>(0.0))) + min(max(d.x, d.y), 0.0) - r;
+}
+
+// How much of the device pixel centred at `device` the shape covers (antialiased over one pixel).
+fn shape_coverage(s: Shape, device: vec2<f32>, scale: f32) -> f32 {
+    if s.kind.x < 0.0 {
+        return 1.0;
+    }
+    let d = shape_distance(s, shape_point(s, device, scale)) * s.t.z;
+    return clamp(s.t.w - d, 0.0, 1.0);
+}
+"#;
+
+/// The finish pass: the composited layers (`content`) laid over the canvas's own look (its
+/// transparent-canvas fill and the fading checker), cut to the canvas's shape with one
+/// antialiased edge. One cheap full-window pass: the composite itself is only redone when the
+/// layers change, while this runs whenever the checker fades or the view moves.
+const FINISH_WGSL: &str = r#"
+struct Finish {
+    shape: Shape,
+    fill: vec4<f32>,     // transparent-canvas colour (sRGB-encoded); device px per logical px
+    checker: vec4<f32>,  // cell (shape units), light cells' white alpha, dark cells' black alpha
+};
+@group(0) @binding(0) var<uniform> u: Finish;
+@group(0) @binding(1) var content: texture_2d<f32>;
+
+@vertex
+fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+    let p = vec2<f32>(f32((vi << 1u) & 2u), f32(vi & 2u));
+    return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+}
+
+// A box-filtered checker over a footprint `w` (cells): 0 on even cells, 1 on odd ones,
+// blending smoothly across their edges (no crawl while the view glides).
+fn checker(p: vec2<f32>, w: vec2<f32>) -> f32 {
+    let i = 2.0 * (abs(fract((p - 0.5 * w) * 0.5) - 0.5) - abs(fract((p + 0.5 * w) * 0.5) - 0.5)) / w;
+    return 0.5 - 0.5 * i.x * i.y;
+}
+
+@fragment
+fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let scale = u.fill.w;
+    let cov = shape_coverage(u.shape, pos.xy, scale);
+    if cov <= 0.0 {
+        return vec4<f32>(0.0);
+    }
+    var base = u.fill.rgb;
+    if u.checker.y > 0.0 || u.checker.z > 0.0 {
+        let cell = u.checker.x;
+        let q = (shape_point(u.shape, pos.xy, scale) - u.shape.rect.xy) / cell;
+        let k = checker(q, vec2<f32>(1.0 / max(cell * u.shape.t.z, 1e-3)));
+        base = mix(mix(base, vec3<f32>(1.0), u.checker.y), base * (1.0 - u.checker.z), k);
+    }
+    let c = textureLoad(content, vec2<i32>(pos.xy), 0);
+    return vec4<f32>(c.rgb + (1.0 - c.a) * base, 1.0) * cov;
 }
 "#;
 
@@ -296,6 +415,30 @@ struct FrameUniform {
     uvdy: [f32; 2],
     pad1: [f32; 2],
     xf: [XformUniform; 2],
+    shape: ShapeUniform,
+}
+
+/// `Shape` in `SHAPE_WGSL`.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, PartialEq, Debug)]
+struct ShapeUniform {
+    m: [f32; 4],
+    t: [f32; 4],
+    rect: [f32; 4],
+    kind: [f32; 4],
+}
+
+impl ShapeUniform {
+    const NONE: ShapeUniform = ShapeUniform { m: [1.0, 0.0, 0.0, 1.0], t: [0.0; 4], rect: [0.0; 4], kind: [-1.0, 0.0, 0.0, 0.0] };
+}
+
+/// `Finish` in `FINISH_WGSL`.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, PartialEq, Debug)]
+struct FinishUniform {
+    shape: ShapeUniform,
+    fill: [f32; 4],
+    checker: [f32; 4],
 }
 
 /// One drawn rectangle (48 bytes: a 16k view of six layers draws ~25 000 of them).
@@ -364,10 +507,11 @@ struct Page {
 
 // ---- shared output images ---------------------------------------------------------------------
 
-struct Target {
-    /// Kept alive with the view; read back directly only by the tests.
-    texture: wgpu::Texture,
-    view: wgpu::TextureView,
+pub(crate) struct Target {
+    /// Kept alive with the view; read back directly only by the tests (and the background).
+    pub(crate) texture: wgpu::Texture,
+    pub(crate) view: wgpu::TextureView,
+    format: SharedFormat,
     fd: OwnedFd,
     stride: u32,
     offset: u32,
@@ -382,6 +526,36 @@ struct Target {
 }
 
 impl Target {
+    /// Wrap the (finished) image as a GDK texture, marked busy until GTK lets go of it.
+    pub(crate) fn hand_to_gtk(&mut self, display: &gdk::Display, age: u64) -> Result<gdk::Texture, glib::Error> {
+        self.busy.store(true, Ordering::Release);
+        self.age = age;
+        let busy = self.busy.clone();
+        let released = self.released.clone();
+        let builder = gdk::DmabufTextureBuilder::new()
+            .set_display(display)
+            .set_width(self.width)
+            .set_height(self.height)
+            .set_fourcc(self.format.fourcc)
+            .set_modifier(DRM_FORMAT_MOD_LINEAR)
+            .set_premultiplied(true)
+            .set_n_planes(1)
+            .set_stride(0, self.stride)
+            .set_offset(0, self.offset);
+        // SAFETY: the fd stays open (owned by the target) for as long as the target exists, and the
+        // target is not reused or dropped while `busy` is set, i.e. until GTK releases the texture.
+        let texture = unsafe {
+            builder.set_fd(0, self.fd.as_raw_fd()).build_with_release_func(move || {
+                released.store(glib::monotonic_time().max(1) as u64, Ordering::Release);
+                busy.store(false, Ordering::Release);
+            })
+        };
+        if texture.is_err() {
+            self.busy.store(false, Ordering::Release);
+        }
+        texture
+    }
+
     /// GTK released it and it has rested long enough for GTK's last frame with it to finish.
     fn reusable(&self, now: i64) -> bool {
         if self.busy.load(Ordering::Acquire) {
@@ -420,7 +594,7 @@ fn wait_dmabuf_idle(fd: &OwnedFd, timeout_ms: i32) -> bool {
 
 /// Allocate a linear, dmabuf-exportable RGBA8 image on wgpu's own Vulkan device and wrap it as a
 /// wgpu texture. Returns None if the driver cannot do it.
-fn create_target(device: &wgpu::Device, width: u32, height: u32) -> Result<Target, &'static str> {
+pub(crate) fn create_target(device: &wgpu::Device, width: u32, height: u32, format: SharedFormat) -> Result<Target, &'static str> {
     use wgpu::hal::api::Vulkan;
     // SAFETY: everything below uses the raw Vulkan device wgpu created, following the Vulkan
     // spec; the image and memory are handed to wgpu-hal, which owns and frees them.
@@ -445,7 +619,7 @@ fn create_target(device: &wgpu::Device, width: u32, height: u32) -> Result<Targe
             .drm_format_modifier(DRM_FORMAT_MOD_LINEAR)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         let query = vk::PhysicalDeviceImageFormatInfo2::default()
-            .format(vk::Format::R8G8B8A8_UNORM)
+            .format(format.vk)
             .ty(vk::ImageType::TYPE_2D)
             .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
             .usage(usage)
@@ -455,8 +629,8 @@ fn create_target(device: &wgpu::Device, width: u32, height: u32) -> Result<Targe
         let extent = {
             let mut props = vk::ImageFormatProperties2::default().push_next(&mut external_props);
             if let Err(e) = instance.get_physical_device_image_format_properties2(physical, &query, &mut props) {
-                crate::log::note(format!("GPU canvas: linear RGBA8 exportable image unsupported ({e:?})"));
-                return Err("linear exportable RGBA8 images are not supported");
+                crate::log::note(format!("GPU canvas: linear {:?} exportable image unsupported ({e:?})", format.vk));
+                return Err("linear exportable images of this format are not supported");
             }
             props.image_format_properties.max_extent
         };
@@ -474,7 +648,7 @@ fn create_target(device: &wgpu::Device, width: u32, height: u32) -> Result<Targe
         let mut modifier_list = vk::ImageDrmFormatModifierListCreateInfoEXT::default().drm_format_modifiers(&modifiers);
         let info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
-            .format(vk::Format::R8G8B8A8_UNORM)
+            .format(format.vk)
             .extent(vk::Extent3D { width, height, depth: 1 })
             .mip_levels(1)
             .array_layers(1)
@@ -542,7 +716,7 @@ fn create_target(device: &wgpu::Device, width: u32, height: u32) -> Result<Targe
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
+            format: format.wgpu,
             usage: wgpu::TextureUses::COLOR_TARGET | wgpu::TextureUses::COPY_SRC,
             memory_flags: wgpu::hal::MemoryFlags::empty(),
             view_formats: Vec::new(),
@@ -558,15 +732,61 @@ fn create_target(device: &wgpu::Device, width: u32, height: u32) -> Result<Targe
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
+                format: format.wgpu,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
             },
             wgpu::TextureUses::UNINITIALIZED,
         );
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        Ok(Target { texture, view, fd, stride, offset, width, height, busy: Arc::new(AtomicBool::new(false)), released: Arc::new(AtomicU64::new(0)), age: 0 })
+        Ok(Target { texture, view, format, fd, stride, offset, width, height, busy: Arc::new(AtomicBool::new(false)), released: Arc::new(AtomicU64::new(0)), age: 0 })
     }
+}
+
+/// Index of an output image of this size that GTK is done with (made if needed).
+///
+/// GTK lets go of a texture when it has *submitted* its last frame that uses it, which may
+/// still be running on the GPU. Drawing into the image then would let GTK show a half-drawn
+/// canvas (cleared, upper layers missing): the flicker seen in big windows. So an image is
+/// only reused once (a) GTK released it, (b) it rested `REUSE_AFTER_US`, and (c) every
+/// fence attached to its dmabuf (GTK's reads, where the driver tracks them) has signalled.
+pub(crate) fn acquire_target(
+targets: &mut Vec<Target>,
+device: &wgpu::Device,
+width: u32,
+height: u32,
+format: SharedFormat,
+max: usize,
+) -> Option<usize> {
+    let now = glib::monotonic_time();
+    // Images of another size are dropped once GTK lets go of them (the window was resized).
+    targets.retain(|t| (t.width, t.height) == (width, height) || !t.reusable(now));
+    let mut candidates: Vec<usize> = (0..targets.len())
+        .filter(|&i| {
+            let t = &targets[i];
+            (t.width, t.height) == (width, height) && t.reusable(now)
+        })
+        .collect();
+    candidates.sort_by_key(|&i| targets[i].age);
+    for &index in &candidates {
+        if wait_dmabuf_idle(&targets[index].fd, 0) {
+            return Some(index);
+        }
+    }
+    if targets.len() < max {
+        let target = create_target(device, width, height, format).ok()?;
+        targets.push(target);
+        return Some(targets.len() - 1);
+    }
+    // Every image is still in use: wait (briefly) for the oldest released one.
+    if let Some(&index) = candidates.first() {
+        wait_dmabuf_idle(&targets[index].fd, 20);
+        return Some(index);
+    }
+    // GTK holds all of them: a new one, beyond the usual count, rather than a torn frame.
+    let target = create_target(device, width, height, format).ok()?;
+    targets.push(target);
+    Some(targets.len() - 1)
 }
 
 // ---- the compositor ---------------------------------------------------------------------------
@@ -623,6 +843,55 @@ pub(crate) struct Frame {
     pub(crate) space: Option<Affine>,
     /// The floating transform, drawn after the first `float_after` layers.
     pub(crate) float: Option<(usize, FloatDraw)>,
+    /// The canvas's own look and outline. None: only the layers, on transparent (the tests).
+    pub(crate) finish: Option<Finish>,
+}
+
+/// The canvas's outline. Distances are worked out in the shader (`SHAPE_WGSL`), so any shape
+/// with a signed distance function can join: add a variant here and a `kind` there.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum CanvasShape {
+    /// x0, y0, x1, y1 and the corners' radius (shape space).
+    RoundedRect { rect: [f32; 4], radius: f32 },
+}
+
+/// How the composited layers are finished into the canvas seen on screen.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct Finish {
+    /// The frame's points (logical px from its top left) -> the shape's space (screen px for an
+    /// upright snapped view, canvas px otherwise: the shape then turns and scales with it).
+    pub(crate) to_shape: Affine,
+    /// Device px per shape unit.
+    pub(crate) px: f32,
+    pub(crate) shape: CanvasShape,
+    /// True: the outline sits on whole pixels (snapped view), antialiased about its line. False:
+    /// it moves freely, antialiased just inside it, so every pixel it touches has its layers drawn
+    /// (tiles are drawn where pixel centres are inside the canvas).
+    pub(crate) snapped: bool,
+    /// The transparent canvas's colour (sRGB-encoded).
+    pub(crate) fill: [f32; 3],
+    /// The checker over it: cell size (shape units), white alpha on even cells, black on odd ones.
+    pub(crate) checker: (f32, f32, f32),
+}
+
+impl Finish {
+    fn shape_uniform(&self) -> ShapeUniform {
+        let CanvasShape::RoundedRect { rect, radius } = self.shape;
+        ShapeUniform {
+            m: self.to_shape.m,
+            t: [self.to_shape.t[0], self.to_shape.t[1], self.px, if self.snapped { 0.5 } else { 0.0 }],
+            rect,
+            kind: [0.0, radius, 0.0, 0.0],
+        }
+    }
+
+    fn uniform(&self, scale: f32) -> FinishUniform {
+        FinishUniform {
+            shape: self.shape_uniform(),
+            fill: [self.fill[0], self.fill[1], self.fill[2], scale],
+            checker: [self.checker.0, self.checker.1, self.checker.2, 0.0],
+        }
+    }
 }
 
 /// A draw call: what it samples (atlas page of a mip exponent, or the floating picture), whether
@@ -641,13 +910,9 @@ struct LastFrame {
     insts: Vec<GpuInst>,
     draws: Vec<Draw>,
     generation: u64,
+    /// The finish it got (None: the layers went straight into the shared image).
+    finish: Option<FinishUniform>,
     texture: gdk::Texture,
-}
-
-impl Frame {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.float.is_none() && self.layers.iter().all(|(_, tiles)| tiles.is_empty())
-    }
 }
 
 /// The view parameters a frame is drawn with (all tiles share them).
@@ -693,6 +958,12 @@ pub(crate) struct GpuCanvas {
     targets: Vec<Target>,
     /// What the last frame drew, and the GTK texture it produced (reused while nothing changes).
     last: Option<LastFrame>,
+    /// The finish pass (see `FINISH_WGSL`), its uniform, and the private image the layers are
+    /// composited into when a frame is finished (kept: the finish alone redoes only that pass).
+    finish_pipeline: wgpu::RenderPipeline,
+    finish_layout: wgpu::BindGroupLayout,
+    finish_uniform: wgpu::Buffer,
+    content: Option<(wgpu::Texture, wgpu::TextureView, u32, u32)>,
     page_layers: u32,
     tick: u64,
     /// Uploads waiting for `flush_uploads`: their bytes (rows padded for the copy) and where
@@ -757,12 +1028,12 @@ impl GpuCanvas {
         }
         let device = &context.device;
         // Probe: one small exportable image must work before anything is switched over.
-        let probe = create_target(device, 64, 64).map_err(|e| format!("the Vulkan device cannot export a dmabuf image: {e}"))?;
+        let probe = create_target(device, 64, 64, SharedFormat::RGBA8).map_err(|e| format!("the Vulkan device cannot export a dmabuf image: {e}"))?;
 
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("inku canvas compositor"),
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+            source: wgpu::ShaderSource::Wgsl(format!("{SHAPE_WGSL}{SHADER}").into()),
         });
         let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("inku canvas frame"),
@@ -846,6 +1117,59 @@ impl GpuCanvas {
             multiview_mask: None,
             cache: None,
         });
+        let finish_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("inku canvas finish"),
+            source: wgpu::ShaderSource::Wgsl(format!("{SHAPE_WGSL}{FINISH_WGSL}").into()),
+        });
+        let finish_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("inku canvas finish"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let finish_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("inku canvas finish"),
+            bind_group_layouts: &[Some(&finish_layout)],
+            immediate_size: 0,
+        });
+        let finish_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("inku canvas finish"),
+            layout: Some(&finish_pipeline_layout),
+            vertex: wgpu::VertexState { module: &finish_module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+            fragment: Some(wgpu::FragmentState {
+                module: &finish_module,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                // (It writes every pixel: no blending.)
+                targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let finish_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("inku canvas finish uniform"),
+            size: std::mem::size_of::<FinishUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let sampler = |filter: wgpu::FilterMode, label: &str| {
             device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some(label),
@@ -903,6 +1227,10 @@ impl GpuCanvas {
             lists: Rc::new(RefCell::new(FreeLists::default())),
             targets: vec![probe],
             last: None,
+            finish_pipeline,
+            finish_layout,
+            finish_uniform,
+            content: None,
             page_layers,
             tick: 0,
             staged: Vec::new(),
@@ -1386,22 +1714,27 @@ impl GpuCanvas {
             };
         }
         let mut float_done = false;
-        let draw_float = |insts: &mut Vec<GpuInst>, draws: &mut Vec<Draw>| {
+        // (Finished frames draw the floating picture's part outside the canvas over the finished
+        // canvas, in `outside`: the finish cuts everything under it to the canvas's shape.)
+        let mut outside: Vec<Draw> = Vec::new();
+        let finished = frame.finish.is_some();
+        let draw_float = |insts: &mut Vec<GpuInst>, draws: &mut Vec<Draw>, outside: &mut Vec<Draw>| {
             let Some((_, f)) = frame.float else { return };
             let [x0, y0, x1, y1] = f.rect;
             for (mode, opacity) in [(1.0, 1.0), (2.0, f.outside_opacity)] {
                 if opacity <= 0.0 {
                     continue;
                 }
+                let into = if mode > 1.5 && finished { &mut *outside } else { &mut *draws };
                 let mode = mode + if f.linear { 4.0 } else { 0.0 };
                 let inst = GpuInst { rect: f.rect, tex: [x0, y0, x1 - x0, y1 - y0], p: [0.0, opacity, XFORM_FLOAT, mode] };
-                push(insts, draws, inst, Source::Float, f.linear);
+                push(insts, into, inst, Source::Float, f.linear);
             }
         };
         let smooth_flag = if view.linear { 4.0 } else { 0.0 };
         for (index, (opacity, tiles)) in frame.layers.iter().enumerate() {
             if !float_done && frame.float.is_some_and(|(after, _)| after == index) {
-                draw_float(&mut insts, &mut draws);
+                draw_float(&mut insts, &mut draws, &mut outside);
                 float_done = true;
             }
             if tiles.is_empty() || *opacity <= 0.0 {
@@ -1420,19 +1753,39 @@ impl GpuCanvas {
             }
         }
         if !float_done {
-            draw_float(&mut insts, &mut draws);
+            draw_float(&mut insts, &mut draws, &mut outside);
         }
+        let finish = frame.finish.map(|f| f.uniform(view.scale));
+        let shape = frame.finish.map_or(ShapeUniform::NONE, |f| f.shape_uniform());
 
         // Nothing changed since the last frame: GTK gets the same texture (no damage, no work).
         let generation = self.lists.borrow().generation;
-        if let Some(last) = &self.last
-            && last.view == view
-            && last.xf == xf
-            && last.generation == generation
-            && last.insts == insts
-            && last.draws == draws
-        {
+        let same_layers = self.last.as_ref().is_some_and(|last| {
+            last.view == view && last.xf == xf && last.generation == generation && last.insts == insts && last.draws == draws
+        });
+        if same_layers && let Some(last) = &self.last && last.finish == finish {
             return Some(last.texture.clone());
+        }
+        // Finished, the layers are composited into a private image that is kept: when only the
+        // finish changed (the checker fading), that composite is not redone.
+        let mut recomposite = true;
+        if finished {
+            let fits = self.content.as_ref().is_some_and(|c| (c.2, c.3) == (width, height));
+            if !fits {
+                let texture = self.context.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("inku canvas layers"),
+                    size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                });
+                let view = texture.create_view(&Default::default());
+                self.content = Some((texture, view, width, height));
+            }
+            recomposite = !(fits && same_layers && self.last.as_ref().is_some_and(|l| l.finish.is_some()));
         }
 
         let target_index = self.acquire_target(width, height)?;
@@ -1440,7 +1793,7 @@ impl GpuCanvas {
         let queue = &self.context.queue;
 
         let (uv0, uvdx, uvdy) = view.uv_basis();
-        let uniform = FrameUniform { size: [lw, lh], scale: view.scale, pad0: 0.0, uv0, uvdx, uvdy, pad1: [0.0; 2], xf };
+        let uniform = FrameUniform { size: [lw, lh], scale: view.scale, pad0: 0.0, uv0, uvdx, uvdy, pad1: [0.0; 2], xf, shape };
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
         let needed = (insts.len().max(1) * std::mem::size_of::<GpuInst>()) as u64;
         if self.instances.is_none() || self.instance_capacity < needed {
@@ -1468,26 +1821,13 @@ impl GpuCanvas {
 
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku canvas frame") });
-        {
-            let target = &self.targets[target_index];
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("inku canvas composite"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &target.view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
+        // Every draw of `list`, in order, with the compositor.
+        let composite = |pass: &mut wgpu::RenderPass<'_>, list: &[Draw]| {
             pass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 1.0);
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &frame_bind, &[]);
             // Always the linear sampler: the shader picks the filter itself (`fs`).
-            for &(source, _, first, count) in &draws {
+            for &(source, _, first, count) in list {
                 let bind = match source {
                     Source::Atlas(exp, page) => {
                         let Some(page) = self.pages[exp as usize].get(page as usize) else { continue };
@@ -1500,6 +1840,51 @@ impl GpuCanvas {
                 };
                 pass.set_bind_group(1, bind, &[]);
                 pass.draw(0..6, first..first + count);
+            }
+        };
+        let begin = |encoder: &'_ mut wgpu::CommandEncoder, view: &wgpu::TextureView, label: &'static str| {
+            encoder
+                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some(label),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                })
+                .forget_lifetime()
+        };
+        let target_view = &self.targets[target_index].view;
+        match (&finish, &self.content) {
+            (Some(finish), Some((_, content_view, _, _))) => {
+                if recomposite {
+                    let mut pass = begin(&mut encoder, content_view, "inku canvas composite");
+                    composite(&mut pass, &draws);
+                }
+                queue.write_buffer(&self.finish_uniform, 0, bytemuck::bytes_of(finish));
+                let finish_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("inku canvas finish"),
+                    layout: &self.finish_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: self.finish_uniform.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(content_view) },
+                    ],
+                });
+                let mut pass = begin(&mut encoder, target_view, "inku canvas finish");
+                pass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 1.0);
+                pass.set_pipeline(&self.finish_pipeline);
+                pass.set_bind_group(0, &finish_bind, &[]);
+                pass.draw(0..3, 0..1);
+                composite(&mut pass, &outside);
+            }
+            _ => {
+                let mut pass = begin(&mut encoder, target_view, "inku canvas composite");
+                composite(&mut pass, &draws);
             }
         }
         let submission = queue.submit(Some(encoder.finish()));
@@ -1516,76 +1901,20 @@ impl GpuCanvas {
         crate::perf::canvas_composite(waited.elapsed().as_micros() as u64);
 
         let target = &mut self.targets[target_index];
-        target.busy.store(true, Ordering::Release);
-        target.age = self.tick;
-        let busy = target.busy.clone();
-        let released = target.released.clone();
-        let builder = gdk::DmabufTextureBuilder::new()
-            .set_display(&self.display)
-            .set_width(target.width)
-            .set_height(target.height)
-            .set_fourcc(DRM_FORMAT_ABGR8888)
-            .set_modifier(DRM_FORMAT_MOD_LINEAR)
-            .set_premultiplied(true)
-            .set_n_planes(1)
-            .set_stride(0, target.stride)
-            .set_offset(0, target.offset);
-        // SAFETY: the fd stays open (owned by `target`) for as long as the target exists, and the
-        // target is not reused or dropped while `busy` is set, i.e. until GTK releases the texture.
-        let texture = unsafe { builder.set_fd(0, target.fd.as_raw_fd()).build_with_release_func(move || {
-            released.store(glib::monotonic_time().max(1) as u64, Ordering::Release);
-            busy.store(false, Ordering::Release);
-        }) };
-        match texture {
+        match target.hand_to_gtk(&self.display, self.tick) {
             Ok(texture) => {
-                self.last = Some(LastFrame { view, xf, insts, draws, generation, texture: texture.clone() });
+                self.last = Some(LastFrame { view, xf, insts, draws, generation, finish, texture: texture.clone() });
                 Some(texture)
             }
             Err(error) => {
-                target.busy.store(false, Ordering::Release);
                 crate::log::warn(format!("GTK refused the GPU canvas image ({error}); back to the GSK tile path"));
                 None
             }
         }
     }
 
-    /// Index of an output image of this size that GTK is done with (made if needed).
-    ///
-    /// GTK lets go of a texture when it has *submitted* its last frame that uses it, which may
-    /// still be running on the GPU. Drawing into the image then would let GTK show a half-drawn
-    /// canvas (cleared, upper layers missing): the flicker seen in big windows. So an image is
-    /// only reused once (a) GTK released it, (b) it rested `REUSE_AFTER_US`, and (c) every
-    /// fence attached to its dmabuf (GTK's reads, where the driver tracks them) has signalled.
     fn acquire_target(&mut self, width: u32, height: u32) -> Option<usize> {
-        let now = glib::monotonic_time();
-        // Images of another size are dropped once GTK lets go of them (the window was resized).
-        self.targets.retain(|t| (t.width, t.height) == (width, height) || !t.reusable(now));
-        let mut candidates: Vec<usize> = (0..self.targets.len())
-            .filter(|&i| {
-                let t = &self.targets[i];
-                (t.width, t.height) == (width, height) && t.reusable(now)
-            })
-            .collect();
-        candidates.sort_by_key(|&i| self.targets[i].age);
-        for &index in &candidates {
-            if wait_dmabuf_idle(&self.targets[index].fd, 0) {
-                return Some(index);
-            }
-        }
-        if self.targets.len() < MAX_TARGETS {
-            let target = create_target(&self.context.device, width, height).ok()?;
-            self.targets.push(target);
-            return Some(self.targets.len() - 1);
-        }
-        // Every image is still in use: wait (briefly) for the oldest released one.
-        if let Some(&index) = candidates.first() {
-            wait_dmabuf_idle(&self.targets[index].fd, 20);
-            return Some(index);
-        }
-        // GTK holds all of them: a new one, beyond the usual count, rather than a torn frame.
-        let target = create_target(&self.context.device, width, height).ok()?;
-        self.targets.push(target);
-        Some(self.targets.len() - 1)
+        acquire_target(&mut self.targets, &self.context.device, width, height, SharedFormat::RGBA8, MAX_TARGETS)
     }
 
     /// Show `texture` as the floating transform picture from now on (uploaded once per picture:
@@ -1735,7 +2064,13 @@ impl GpuCanvas {
     }
 
     /// The image the last composite drew (RGBA, width, height): verification only.
+    /// The layers as last composited (before any finish: what the document should look like).
     pub(crate) fn read_last_frame(&self) -> Option<(Vec<u8>, u32, u32)> {
+        if self.last.as_ref().is_some_and(|l| l.finish.is_some())
+            && let Some((texture, _, w, h)) = &self.content
+        {
+            return Some((read_image(&self.context, texture, *w, *h), *w, *h));
+        }
         let index = self.targets.iter().enumerate().max_by_key(|(_, t)| t.age)?.0;
         let t = &self.targets[index];
         Some((self.read_target(index), t.width, t.height))
@@ -1760,37 +2095,38 @@ impl GpuCanvas {
 
     /// Read an output image back (tests and verification only).
     fn read_target(&self, index: usize) -> Vec<u8> {
-        read_image(&self.context, &self.targets[index])
+        let t = &self.targets[index];
+        read_image(&self.context, &t.texture, t.width, t.height)
     }
 }
 
 /// An output image's pixels (tightly packed RGBA rows), read back from the GPU.
-fn read_image(context: &GpuContext, target: &Target) -> Vec<u8> {
+fn read_image(context: &GpuContext, texture: &wgpu::Texture, width: u32, height: u32) -> Vec<u8> {
     let device = &context.device;
-    let row = (target.width * 4).next_multiple_of(256);
+    let row = (width * 4).next_multiple_of(256);
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
-        size: row as u64 * target.height as u64,
+        size: row as u64 * height as u64,
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
     let mut encoder = device.create_command_encoder(&Default::default());
     encoder.copy_texture_to_buffer(
-        target.texture.as_image_copy(),
+        texture.as_image_copy(),
         wgpu::TexelCopyBufferInfo {
             buffer: &buffer,
             layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None },
         },
-        wgpu::Extent3d { width: target.width, height: target.height, depth_or_array_layers: 1 },
+        wgpu::Extent3d { width: width, height: height, depth_or_array_layers: 1 },
     );
     context.queue.submit(Some(encoder.finish()));
     buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
     let _ = device.poll(wgpu::PollType::wait_indefinitely());
     let data = buffer.slice(..).get_mapped_range().expect("mapped");
-    let mut out = Vec::with_capacity((target.width * target.height * 4) as usize);
-    for y in 0..target.height {
+    let mut out = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
         let start = (y * row) as usize;
-        out.extend_from_slice(&data[start..start + (target.width * 4) as usize]);
+        out.extend_from_slice(&data[start..start + (width * 4) as usize]);
     }
     out
 }
@@ -1973,6 +2309,7 @@ mod tests {
                 layers: vec![(1.0, vec![(slot.clone(), [0.0, 0.0, edge, edge], [0.0, 0.0, edge, edge])])],
                 space: None,
                 float: None,
+                finish: None,
             };
             let view = FrameView { size: (edge, edge), scale: 1.0, turn: (1.0, 0.0), flip: (1.0, 1.0), linear: false };
             canvas.render(view, &frame).expect("composite");
@@ -1986,6 +2323,7 @@ mod tests {
                 layers: vec![(1.0, vec![(from_resident.clone(), [0.0, 0.0, edge, edge], [0.0, 0.0, edge, edge])])],
                 space: None,
                 float: None,
+                finish: None,
             };
             canvas.render(view, &frame).expect("composite");
             let index = canvas.targets.iter().enumerate().max_by_key(|(_, t)| t.age).unwrap().0;
@@ -2077,7 +2415,7 @@ mod tests {
         // Canvas space = the tile's own pixels; screen = turned a quarter clockwise, then moved
         // right by the tile's height: canvas (x, y) -> screen (s - y, x).
         let space = Affine { m: [0.0, 1.0, -1.0, 0.0], t: [s, 0.0] };
-        let frame = Frame { layers: vec![(1.0, vec![(slot.clone(), [0.0, 0.0, s, s], [0.0, 0.0, s, s])])], space: Some(space), float: None };
+        let frame = Frame { layers: vec![(1.0, vec![(slot.clone(), [0.0, 0.0, s, s], [0.0, 0.0, s, s])])], space: Some(space), float: None, finish: None };
         let view = FrameView { size: (s, s), scale: 1.0, turn: (1.0, 0.0), flip: (1.0, 1.0), linear: false };
         canvas.render(view, &frame).expect("composite");
         let index = canvas.targets.iter().enumerate().max_by_key(|(_, t)| t.age).unwrap().0;
@@ -2107,7 +2445,7 @@ mod tests {
             canvas: [32.0, 48.0],
             linear: false,
         };
-        let frame = Frame { layers: Vec::new(), space: None, float: Some((0, float)) };
+        let frame = Frame { layers: Vec::new(), space: None, float: Some((0, float)), finish: None };
         let view = FrameView { size: (64.0, 48.0), scale: 1.0, turn: (1.0, 0.0), flip: (1.0, 1.0), linear: false };
         canvas.render(view, &frame).expect("composite");
         let index = canvas.targets.iter().enumerate().max_by_key(|(_, t)| t.age).unwrap().0;
@@ -2136,7 +2474,7 @@ mod tests {
         assert_ne!((b.page, b.layer), a_place, "a slot with a staged copy was reused");
         canvas.upload(&b, &blue, None);
         let s = side as f32;
-        let frame = Frame { layers: vec![(1.0, vec![(b.clone(), [0.0, 0.0, s, s], [0.0, 0.0, s, s])])], space: None, float: None };
+        let frame = Frame { layers: vec![(1.0, vec![(b.clone(), [0.0, 0.0, s, s], [0.0, 0.0, s, s])])], space: None, float: None, finish: None };
         let view = FrameView { size: (s, s), scale: 1.0, turn: (1.0, 0.0), flip: (1.0, 1.0), linear: false };
         canvas.render(view, &frame).expect("composite");
         let index = canvas.targets.iter().enumerate().max_by_key(|(_, t)| t.age).unwrap().0;
@@ -2146,6 +2484,124 @@ mod tests {
     }
 
     /// The composite matches premultiplied "over" with layer opacity, pixel for pixel.
+    /// The finish: layers over the canvas's fill, cut to its shape (round corners gone, one
+    /// antialiased edge), and a change of the checker alone does not composite the layers again.
+    #[test]
+    fn finish_cuts_the_shape_and_fills_under_the_layers() {
+        let Some((mut canvas, _gtk)) = test_canvas() else { return };
+        let side = crate::doc::BUF as usize;
+        let red = canvas.alloc(0).unwrap();
+        canvas.upload(&red, &(0..side * side).flat_map(|_| [200u8, 0, 0, 255]).collect::<Vec<u8>>(), None);
+        let quad = [0.0, 0.0, side as f32, side as f32];
+        let fill = [0.2, 0.2, 0.2];
+        let finish = |light: f32| Finish {
+            to_shape: Affine::IDENTITY,
+            px: 1.0,
+            shape: CanvasShape::RoundedRect { rect: [0.0, 0.0, 64.0, 48.0], radius: 12.0 },
+            snapped: true,
+            fill,
+            checker: (8.0, light, 0.0),
+        };
+        // Red on the left half; nothing on the right.
+        let frame = |light: f32| Frame {
+            layers: vec![(1.0, vec![(red.clone(), [0.0, 0.0, 32.0, 48.0], quad)])],
+            space: None,
+            float: None,
+            finish: Some(finish(light)),
+        };
+        let view = FrameView { size: (64.0, 48.0), scale: 1.0, turn: (1.0, 0.0), flip: (1.0, 1.0), linear: false };
+        canvas.render(view, &frame(0.0)).expect("finished frame");
+        let newest = |canvas: &GpuCanvas| canvas.targets.iter().enumerate().max_by_key(|(_, t)| t.age).unwrap().0;
+        let px = canvas.read_target(newest(&canvas));
+        let at = |px: &[u8], x: usize, y: usize| <[u8; 4]>::try_from(&px[(y * 64 + x) * 4..][..4]).unwrap();
+        assert_eq!(at(&px, 0, 0), [0, 0, 0, 0], "a round corner is cut away");
+        assert_eq!(at(&px, 63, 47), [0, 0, 0, 0], "every corner");
+        assert_eq!(at(&px, 10, 24), [200, 0, 0, 255], "the layers inside");
+        assert_eq!(at(&px, 50, 24), [51, 51, 51, 255], "the fill where no layer is");
+        assert_eq!(at(&px, 0, 24)[3], 255, "straight snapped edges are whole pixels");
+        let edge = at(&px, 3, 3)[3]; // (centre 3.5: right on the corner's arc, 12 px about (12, 12))
+        assert!(edge > 0 && edge < 255, "the arc is antialiased: {edge}");
+        // Only the checker changes: same layers, a new image, the composite kept.
+        let layers_before = canvas.read_last_frame().unwrap().0;
+        let before = canvas.last.as_ref().unwrap().texture.clone();
+        let after = canvas.render(view, &frame(0.5)).expect("finished again");
+        assert_ne!(before, after, "a new finish, a new image");
+        assert_eq!(canvas.read_last_frame().unwrap().0, layers_before);
+        let px = canvas.read_target(newest(&canvas));
+        assert!(at(&px, 52, 20)[0] > 51, "a light checker cell shows: {:?}", at(&px, 52, 20)); // (cell (6, 2))
+        // And the very same frame again is the very same image.
+        let again = canvas.render(view, &frame(0.5)).expect("same");
+        assert_eq!(after, again);
+    }
+
+    /// A half-float image's texels, as f32.
+    fn read_image_f16(context: &GpuContext, texture: &wgpu::Texture, width: u32, height: u32) -> Vec<f32> {
+        let device = &context.device;
+        let row = (width * 8).next_multiple_of(256);
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: row as u64 * height as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None } },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+        context.queue.submit(Some(encoder.finish()));
+        buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let data = buffer.slice(..).get_mapped_range().expect("mapped");
+        let half = |b: &[u8]| {
+            let h = u16::from_le_bytes([b[0], b[1]]) as u32;
+            let (exp, man) = ((h >> 10) & 0x1f, h & 0x3ff);
+            // (Normal numbers are all these hold.)
+            if exp == 0 { 0.0 } else { f32::from_bits(((h >> 15) << 31) | ((exp + 112) << 23) | (man << 13)) }
+        };
+        (0..height as usize).flat_map(|y| data[y * row as usize..][..width as usize * 8].chunks_exact(2).map(half).collect::<Vec<_>>()).collect()
+    }
+
+    /// A half-float shared image (the living background's) goes to GTK and comes back intact:
+    /// with more than 8 bits of precision, in this very frame.
+    #[test]
+    fn half_float_images_reach_gtk() {
+        let Some((canvas, _gtk)) = test_canvas() else { return };
+        if !SharedFormat::RGBA16F.importable(&canvas.display) {
+            eprintln!("GTK cannot import half-float dmabufs here: skipping");
+            return;
+        }
+        let device = &canvas.context.device;
+        let mut targets = Vec::new();
+        let index = acquire_target(&mut targets, device, 8, 4, SharedFormat::RGBA16F, 4).expect("a half-float image");
+        // A value between two 8-bit steps: only a deeper format keeps it.
+        let v = 100.25 / 255.0;
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &targets[index].view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: v, g: 0.5, b: 0.0, a: 1.0 }), store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        let submission = canvas.context.queue.submit(Some(encoder.finish()));
+        device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None }).unwrap();
+        // (Not downloaded through GDK: a dmabuf download is finished on GTK's main thread, which
+        // no test runs, and waits for it forever.)
+        let texture = targets[index].hand_to_gtk(&canvas.display, 1).expect("GTK takes the image");
+        assert_eq!((texture.width(), texture.height()), (8, 4));
+        let px = read_image_f16(&canvas.context, &targets[index].texture, 8, 4);
+        assert!((px[0] - v as f32).abs() < 1e-3, "red {} (wanted {v}): finer than 8 bits", px[0]);
+        assert!((px[1] - 0.5).abs() < 1e-3 && px[3] > 0.999, "{:?}", &px[..4]);
+    }
+
     #[test]
     fn composite_matches_the_cpu_over_operator() {
         let Some((mut canvas, _gtk)) = test_canvas() else { return };
@@ -2161,6 +2617,7 @@ mod tests {
             layers: vec![(1.0, vec![(bottom.clone(), clip, quad)]), (0.5, vec![(top.clone(), clip, quad)])],
             space: None,
             float: None,
+            finish: None,
         };
         let view = FrameView { size: (64.0, 48.0), scale: 1.0, turn: (1.0, 0.0), flip: (1.0, 1.0), linear: false };
         let texture = canvas.render(view, &frame).expect("composite");
