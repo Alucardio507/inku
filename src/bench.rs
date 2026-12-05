@@ -12,7 +12,7 @@
 //! real compositor with `spectacle` into `INKU_BENCH_SHOTS`, default `~/.cache/inku/shots`, so
 //! surface/compositing bugs a widget snapshot cannot see show up; the report lists the files).
 //!
-//! Scenarios whose name ends in `-hard` show zoomed-out pictures with hard (centre-sample) mips
+//! Scenarios whose name contains `-hard` show zoomed-out pictures with hard (centre-sample) mips
 //! instead of the default smooth ones. Each screenshot gets a `<name>.canvas` file beside it: the
 //! canvas's four corners on screen, so comparisons can leave out the living background (it moves
 //! on its own and differs from run to run).
@@ -128,6 +128,14 @@ enum Action {
     /// size (device scale 1.5 down to 1/24: past the coarsest level), while drifting sideways.
     /// (Starts from a fresh drawing: no level is cached yet.)
     ZoomLevels,
+    /// `ZoomLevels` over a drawing whose every layer is painted edge to edge first: every tile
+    /// exists, so its size in video memory is known (to put it just under or over the GPU
+    /// canvas's full-residency budget. On a 16 GB card (6.5 GiB budget, 577 KiB per resident
+    /// tile) 12288 px x 5 layers, 11520 tiles, is ~98% of it; 6 layers ~117%).
+    ZoomLevelsFull,
+    /// `ZoomLevels` again over the drawing the previous scenario left (not a fresh one): the
+    /// steady state, every level visited once already.
+    ZoomLevelsWarm,
     /// Fast wheel zooming in and out off-centre, through the real glide: the view moves freely
     /// (unsnapped), the canvas's outline is antialiased on the move, the living background dims
     /// and brightens. True: stop mid-glide and save a screenshot (edges, corners) like `Shot`.
@@ -218,8 +226,12 @@ const SCENARIOS: &[Scenario] = &[
     Scenario { name: "huge-static", canvas: 16384, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::Static },
     Scenario { name: "huge-zoom", canvas: 16384, layers: 2, seconds: 5.0, zoom_rel: 1.0, action: Action::Zoom },
     Scenario { name: "huge-zoom-levels", canvas: 16384, layers: 2, seconds: 6.0, zoom_rel: 1.0, action: Action::ZoomLevels },
+    Scenario { name: "huge-zoom-levels-warm", canvas: 16384, layers: 2, seconds: 6.0, zoom_rel: 1.0, action: Action::ZoomLevelsWarm },
     Scenario { name: "huge-zoom-levels-hard", canvas: 16384, layers: 2, seconds: 6.0, zoom_rel: 1.0, action: Action::ZoomLevels },
+    Scenario { name: "huge-zoom-levels-hard-warm", canvas: 16384, layers: 2, seconds: 6.0, zoom_rel: 1.0, action: Action::ZoomLevelsWarm },
     Scenario { name: "huge6-zoom-levels", canvas: 16384, layers: 6, seconds: 6.0, zoom_rel: 1.0, action: Action::ZoomLevels },
+    Scenario { name: "budget-zoom-levels", canvas: 12288, layers: 5, seconds: 8.0, zoom_rel: 1.0, action: Action::ZoomLevelsFull },
+    Scenario { name: "over-budget-zoom-levels", canvas: 12288, layers: 6, seconds: 8.0, zoom_rel: 1.0, action: Action::ZoomLevelsFull },
     Scenario { name: "huge-pan", canvas: 16384, layers: 2, seconds: 3.0, zoom_rel: 3.0, action: Action::Pan },
     Scenario { name: "huge6-static", canvas: 16384, layers: 6, seconds: 3.0, zoom_rel: 1.0, action: Action::Static },
     Scenario { name: "huge6-zoom", canvas: 16384, layers: 6, seconds: 4.0, zoom_rel: 1.0, action: Action::Zoom },
@@ -473,13 +485,22 @@ impl Run {
         }
         // (The effect scenarios need a layer with both paint and empty pixels: an earlier
         // scenario may have kept an effect that left none, so they always start from fresh content.)
-        let fresh = matches!(sc.action, Action::EffectZoom | Action::EffectLevels | Action::EffectPreview(..) | Action::ZoomLevels);
+        let fresh = matches!(sc.action, Action::EffectZoom | Action::EffectLevels | Action::EffectPreview(..) | Action::ZoomLevels | Action::ZoomLevelsFull);
         let need_new = fresh || self.seeded != Some((sc.canvas, sc.layers));
         if need_new {
             self.seeded = Some((sc.canvas, sc.layers));
             canvas.new_blank(sc.canvas, sc.canvas);
             canvas.bench_view(1.0, 0.5, 0.5);
+            if matches!(sc.action, Action::ZoomLevelsFull) {
+                while canvas.layers().len() < sc.layers {
+                    canvas.add_layer();
+                }
+                canvas.bench_fill_layers();
+            }
             seed_content(canvas, sc.layers);
+            if matches!(sc.action, Action::ZoomLevelsFull) {
+                self.seeded = None; // (not the usual drawing: the next scenario starts afresh)
+            }
         }
         let shot = matches!(sc.action, Action::Shot(..) | Action::StrokeShot(..));
         self.frame_no = 0;
@@ -504,8 +525,8 @@ impl Run {
         } else {
             canvas.bench_tool(Tool::Pen, 24.0);
         }
-        // Scenarios named "...-hard" show zoomed-out pictures with hard (centre-sample) mips.
-        canvas.bench_filter(!sc.name.ends_with("-hard"));
+        // Scenarios named "...-hard..." show zoomed-out pictures with hard (centre-sample) mips.
+        canvas.bench_filter(!sc.name.contains("-hard"));
         if matches!(sc.action, Action::PanFullscreen) {
             self.window.fullscreen();
         } else if self.window.is_fullscreen() {
@@ -795,7 +816,7 @@ impl Run {
                     canvas.queue_draw();
                 }
             }
-            Action::ZoomLevels => {
+            Action::ZoomLevels | Action::ZoomLevelsFull | Action::ZoomLevelsWarm => {
                 // Device scale 2^0.6 .. 2^-4.6 and back (a triangle in octaves), every 3 s:
                 // about 3.5 octaves a second, every level crossed twice per cycle.
                 let phase = (t / 3.0).fract();
@@ -1054,6 +1075,11 @@ impl Run {
             after.composites - before.composites,
             (after.composite_wait_us - before.composite_wait_us) as f64 / 1000.0 / (after.composites - before.composites).max(1) as f64,
         );
+        if crate::canvas::VERIFY_GPU_STROKES.load(std::sync::atomic::Ordering::Relaxed) {
+            // (A spread-out sample on big drawings: reading every tile back takes long.)
+            let (tiles, differing) = canvas.bench_verify_resident(2048);
+            let _ = writeln!(self.report, "  resident tiles verified: {tiles} tiles, {differing} pixels differ from the document");
+        }
         let _ = writeln!(
             self.report,
             "  memory: process {}; VRAM peak {} (now {}); {}",
@@ -1075,6 +1101,8 @@ impl std::fmt::Debug for ActionName {
             Action::Pan => write!(f, "pan"),
             Action::Zoom => write!(f, "zoom sweep"),
             Action::ZoomLevels => write!(f, "zoom through every level"),
+            Action::ZoomLevelsFull => write!(f, "zoom through every level, every tile painted"),
+            Action::ZoomLevelsWarm => write!(f, "zoom through every level again (warm)"),
             Action::Wheel(false) => write!(f, "wheel zoom bursts, gliding"),
             Action::Wheel(true) => write!(f, "wheel zoom bursts, screenshot mid-glide"),
             Action::Stroke(tool, size) => write!(f, "{} strokes, {size:.0} px", tool.label()),

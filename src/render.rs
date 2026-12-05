@@ -16,6 +16,11 @@
 //!   that holds the *same pixels* (same revision): never a stale picture, never a hole.
 //! * Only what must follow the pen (a tile edited in view) or has nothing at all to show
 //!   (a handful of cold tiles) is still built right away.
+//! * GPU canvas, full residency: when the whole document fits a share of video memory
+//!   (`resident_budget`), every tile's full-resolution picture is kept in the atlas (filled in
+//!   idle passes), and every zoom level of every tile is reduced from it GPU to GPU in the pass
+//!   that wants it, smooth or hard: nothing waits for the CPU. Bigger documents keep the tiled
+//!   residency above (`INKU_FULL_RESIDENCY=0` forces it).
 
 use crate::doc::{self, LayerStack, TileRenderMetadata};
 use crate::raster::IRect;
@@ -91,6 +96,69 @@ const STANDIN_FACTOR: u8 = 16;
 const STANDIN_BATCH: usize = 256;
 /// Upper bound on kept stand-ins (about 28 MB): bigger documents simply keep the nearest ones.
 const MAX_STANDINS: usize = 12_000;
+
+/// Full residency (GPU canvas): the whole document's full-resolution tiles are kept in the atlas,
+/// so every zoom level of every tile is reduced GPU to GPU, never built on the CPU. It takes this
+/// share of the device's video memory at most...
+const RESIDENT_SHARE: f64 = 0.5;
+/// ...less this, always left for the rest: the brush engine's resident tiles, effect previews,
+/// the visible zoomed-out pictures and the compositor's images. (The other half of video memory
+/// is the desktop's and other programs'.)
+const RESIDENT_HEADROOM: u64 = 1536 << 20;
+/// Once on, full residency is left only when the document outgrows the budget by this factor,
+/// so a drawing right at the limit does not flip between the two modes stroke by stroke.
+const RESIDENT_LEAVE: f64 = 1.05;
+/// The uploads that make tiles resident take at most this much of the UI thread per pass.
+/// (Measured at 240 Hz on zoom sweeps right after opening 16384 px drawings: 250 and 500 us left
+/// tiles on the slower path for longer and showed more holes; 2000 us cost frames.)
+const RESIDENT_FILL_US: u128 = 1000;
+/// The fill waits until the content has held still for this many passes: a whole-layer edit or
+/// an effect preview makes every resident copy stale, and the next preview often replaces it
+/// before a refill would be worth its uploads.
+const RESIDENT_SETTLE_PASSES: u32 = 8;
+/// At most this many tile positions are looked at per pass while filling (bounds the scan).
+const RESIDENT_SCAN: usize = 8192;
+/// Zoomed-out pictures reduced from resident tiles per pass: in view, and ahead (ring,
+/// neighbouring level, stand-ins). More waits a pass, shown meanwhile from another level.
+/// The work lands on the GPU before the frame's composite, so it is sized in GPU time: about a
+/// millisecond on an RX 9070 XT (smooth: 64 tiles ~0.6-1 ms, 256 tiles 2-8 ms, which missed
+/// frames; hard mips are copies, 512 well under a millisecond).
+const RESIDENT_REDUCE_SMOOTH: (usize, usize) = (64, 16);
+const RESIDENT_REDUCE_HARD: (usize, usize) = (512, 128);
+
+/// The video memory full residency may use on a device with `device_local` bytes of it.
+pub(crate) fn resident_budget(device_local: u64) -> u64 {
+    ((device_local as f64 * RESIDENT_SHARE) as u64).saturating_sub(RESIDENT_HEADROOM)
+}
+
+/// Whether a document of `tiles` tiles (`tile_bytes` each at full resolution) is kept fully
+/// resident with `budget` bytes; `on`: it is now (it then stays so up to `RESIDENT_LEAVE`).
+pub(crate) fn resident_fits(tiles: usize, tile_bytes: u64, budget: u64, on: bool) -> bool {
+    let need = tiles as u64 * tile_bytes;
+    if on { need as f64 <= budget as f64 * RESIDENT_LEAVE } else { need <= budget }
+}
+
+/// The state of full residency (see `RESIDENT_SHARE`).
+#[derive(Default)]
+struct Residency {
+    on: bool,
+    budget: u64,
+    /// What one resident tile takes in video memory (see `GpuCanvas::level0_tile_bytes`).
+    tile_bytes: u64,
+    /// The document's tile count, and for which (document, content, structure) it was counted.
+    tiles: usize,
+    counted: Option<(u64, u64, u64)>,
+    /// Video memory to assume instead of the device's (tests).
+    device_local_override: Option<u64>,
+    /// The fill's scan: next position in (layer, tile) order, positions found current in a row,
+    /// the stamp they were found for, and the stamp for which every tile was found resident.
+    cursor: usize,
+    clean_run: usize,
+    /// Passes in a row the content held still (see `RESIDENT_SETTLE_PASSES`).
+    still: u32,
+    scan_stamp: Option<(u64, u64, u64, bool)>,
+    complete: Option<(u64, u64, u64, bool)>,
+}
 
 type TileId = (u64, usize);
 
@@ -422,10 +490,17 @@ fn key_bytes(key: &TileKey) -> usize {
 /// tile crossed while panning) find room and return after one allocation-free pass, instead of
 /// sorting every cached tile each time.
 /// Coarsest-level entries are never evicted: the permanent stand-ins are exactly these (see
-/// `STANDIN_FACTOR`), and the few view textures of that level are the same pictures.
-fn trim_lru<V>(map: &mut HashMap<TileKey, V>, protected: &HashSet<TileKey>, budget: usize, used: impl Fn(&V) -> u64) {
+/// `STANDIN_FACTOR`), and the few view textures of that level are the same pictures. Neither
+/// are the entries `keep` says so of (the resident document under full residency).
+fn trim_lru<V>(
+    map: &mut HashMap<TileKey, V>,
+    protected: &HashSet<TileKey>,
+    budget: usize,
+    used: impl Fn(&V) -> u64,
+    keep: impl Fn(&TileKey) -> bool,
+) {
     const TRIM_TO: f64 = 0.85;
-    let protected = |key: &TileKey| key.mip_factor == STANDIN_FACTOR || protected.contains(key);
+    let protected = |key: &TileKey| key.mip_factor == STANDIN_FACTOR || protected.contains(key) || keep(key);
     let total: usize = map.keys().filter(|key| !protected(key)).map(key_bytes).sum();
     if total <= budget {
         return;
@@ -494,6 +569,10 @@ pub(crate) struct TileTextureCache {
     prepared_inserts: u64,
     /// A GPU stroke's direct path into the resident tiles (see `gpu_apply_brush`).
     ahead: GpuAhead,
+    /// Full residency of the document on the GPU (see `RESIDENT_SHARE`).
+    residency: Residency,
+    /// Residency is still being filled, or resident pictures wait for a pass: draw again.
+    residency_busy: bool,
     /// Edited tiles whose rebuild was deferred (a mass edit): until their picture arrives they
     /// show the previous one, rather than nothing.
     stale_ok: HashSet<TileKey>,
@@ -509,6 +588,8 @@ pub(crate) struct TileTextureCache {
     prev_walk_tick: u64,
     /// Frame verification only: the CPU's pictures by (layer, tx, ty, exp) -> (revision, pixels).
     verify_cache: HashMap<(usize, i32, i32, u8), (u64, Vec<u32>)>,
+    /// The filter `verify_cache`'s pictures were made with (smooth or hard).
+    verify_cache_smooth: Option<bool>,
     verify_bad: u64,
     verify_stale: HashMap<TileKey, u64>,
     pub(crate) verify_frame_stale: usize,
@@ -552,8 +633,19 @@ impl TileTextureCache {
             .gpu
             .as_ref()
             .map_or(String::new(), |g| format!(", GPU canvas {}", crate::perf::format_bytes(g.memory_bytes())));
+        let residency = if self.gpu.is_none() {
+            String::new()
+        } else {
+            format!(
+                ", full residency {} ({} tiles = {} of a {} budget)",
+                if self.residency.on { "on" } else { "off" },
+                self.residency.tiles,
+                crate::perf::format_bytes(self.residency.tiles as u64 * self.residency.tile_bytes),
+                crate::perf::format_bytes(self.residency.budget),
+            )
+        };
         format!(
-            "texture cache {} tiles ({}), prepared {} tiles ({}){gpu}",
+            "texture cache {} tiles ({}), prepared {} tiles ({}){gpu}{residency}",
             self.textures.len(),
             crate::perf::format_bytes(textures as u64),
             self.prepared.len(),
@@ -607,11 +699,14 @@ impl TileTextureCache {
     /// made resident from the document first (they hold everything before this stroke: earlier
     /// dabs of it are already in tiles that are ahead). Canvas-border tiles are left to the
     /// readback (their gutters are clamped copies of the edge, which the CPU path rebuilds).
-    pub(crate) fn gpu_apply_brush(&mut self, stack: &mut LayerStack, layer_index: usize, outputs: Vec<crate::gpu::BrushOutput>) {
+    /// `smooth`: the canvas's filter now. Tiles are keyed with it, as the next pass will look for
+    /// them, even if the last pass still ran with the other filter (it just changed).
+    pub(crate) fn gpu_apply_brush(&mut self, stack: &mut LayerStack, layer_index: usize, outputs: Vec<crate::gpu::BrushOutput>, smooth: bool) {
         let Some(layer_id) = stack.layer_id(layer_index) else { return };
         if outputs.is_empty() || self.gpu.as_ref().is_none_or(|g| !g.can_scatter()) {
             return;
         }
+        self.smooth = smooth;
         let (tw, th) = stack.tile_grid();
         let (t, g) = (doc::TILE, doc::GUTTER);
         let fdiv = |a: i32, b: i32| a.div_euclid(b);
@@ -710,6 +805,50 @@ impl TileTextureCache {
         (tiles, differing)
     }
 
+    /// Verification: compare resident full-resolution copies (read back from the GPU) with the
+    /// pictures built from the document's pixels, gutters included: every copy whose revision is
+    /// the document's (ahead tiles are `gpu_verify_ahead`'s), at most `limit` of them spread over
+    /// the document. Returns (tiles compared, pixels that differ).
+    pub(crate) fn gpu_verify_resident(&mut self, stack: &LayerStack, limit: usize) -> (u64, u64) {
+        let (tw, th) = stack.tile_grid();
+        let mut todo: Vec<(usize, i32, i32, Rc<crate::gpu_canvas::GpuSlot>)> = Vec::new();
+        for layer_index in 0..stack.layer_count() {
+            for ty in 0..th {
+                for tx in 0..tw {
+                    let Some(meta) = stack.tile_render_metadata(layer_index, tx, ty) else { continue };
+                    let key0 = TileKey { document_id: meta.document_id, layer_id: meta.layer_id, tile_index: meta.tile_index, mip_factor: 1, smooth: self.smooth, gpu_mips: false };
+                    if self.is_ahead(&key0) {
+                        continue;
+                    }
+                    if let Some(CachedTexture { texture: TileTex::Gpu(slot), revision, .. }) = self.textures.get(&key0) {
+                        if *revision == meta.revision {
+                            todo.push((layer_index, tx, ty, slot.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        let step = todo.len().div_ceil(limit.max(1)).max(1);
+        let todo: Vec<_> = todo.into_iter().step_by(step).collect();
+        let (mut tiles, mut differing) = (0u64, 0u64);
+        for chunk in todo.chunks(64) {
+            let slots: Vec<&crate::gpu_canvas::GpuSlot> = chunk.iter().map(|t| &*t.3).collect();
+            let Some(got) = self.gpu.as_mut().and_then(|gpu| gpu.read_slots(&slots)) else { break };
+            for ((layer_index, tx, ty, _), got) in chunk.iter().zip(&got) {
+                let Some(data) = stack.tile_render_data(*layer_index, *tx, *ty) else { continue };
+                let mut want = data.pixels.to_vec();
+                if *tx == 0 || *ty == 0 || *tx == tw - 1 || *ty == th - 1 {
+                    clamp_outside(&mut want, *tx, *ty, data.tile_grid.0, data.tile_grid.1, data.canvas_size.0, data.canvas_size.1);
+                }
+                tiles += 1;
+                let (want, _) = doc::as_bytes(&want).as_chunks::<4>();
+                let (got, _) = got.as_chunks::<4>();
+                differing += want.iter().zip(got).filter(|(a, b)| a != b).count() as u64;
+            }
+        }
+        (tiles, differing)
+    }
+
     /// Verification: compare the atlas slot every drawn tile of a frame was given with the
     /// picture the CPU builds for that tile from the document (at the slot's own level). Tiles
     /// that legitimately show something else (a deferred refresh's previous picture, a GPU
@@ -768,8 +907,13 @@ impl TileTextureCache {
             self.verify_last_rev.insert((*layer_index, *tx, *ty), meta.revision);
             todo.push((*layer_index, *tx, *ty, slot, meta.revision));
         }
-        // The CPU's pictures, built on all cores and kept while the tile's revision holds.
+        // The CPU's pictures, built on all cores and kept while the tile's revision holds (and the
+        // filter: the same revision pictured with the other filter is another picture).
         let mut cache = std::mem::take(&mut self.verify_cache);
+        if self.verify_cache_smooth != Some(smooth) {
+            cache.clear();
+            self.verify_cache_smooth = Some(smooth);
+        }
         let missing: Vec<(usize, i32, i32, u8, u64)> = {
             let mut m: Vec<_> = todo
                 .iter()
@@ -940,6 +1084,9 @@ impl TileTextureCache {
         // stored them under the other value, the frame after could not find them, and their
         // dabs never reached the resident copies: tiles left wrong until the stroke ended.)
         self.gpu_mips = false;
+        // (Counted again, and filled again, for the next document.)
+        self.residency = Residency { device_local_override: self.residency.device_local_override, ..Residency::default() };
+        self.residency_busy = false;
     }
 
     /// Forget all queued and running work (its results will be ignored).
@@ -954,7 +1101,7 @@ impl TileTextureCache {
 
     /// True while a tile in view waits for its own mip level: the canvas should draw again soon.
     pub(crate) fn pending_required(&self) -> bool {
-        !self.required_keys.is_empty() || self.standin_busy
+        !self.required_keys.is_empty() || self.standin_busy || self.residency_busy
     }
 
     fn gpu_flag(&self, smooth: bool, factor: u8) -> bool {
@@ -1272,6 +1419,183 @@ impl TileTextureCache {
         rest
     }
 
+    /// Decide whether the document is kept fully resident (GPU canvas, a GPU mip pass for this
+    /// filter, and the whole document within `resident_budget` of the device's video memory).
+    /// `INKU_FULL_RESIDENCY=0` keeps the tiled residency whatever the budget.
+    fn update_residency(&mut self, stack: &LayerStack, smooth: bool) {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let enabled = *ENABLED.get_or_init(|| !matches!(std::env::var("INKU_FULL_RESIDENCY").as_deref(), Ok("0") | Ok("off") | Ok("false")));
+        let Some(gpu) = self.gpu.as_ref().filter(|_| enabled || self.residency.device_local_override.is_some()) else {
+            self.residency.on = false;
+            return;
+        };
+        let stamp = (stack.document_id(), stack.composite_stamp(), stack.render_structure_stamp());
+        if self.residency.counted != Some(stamp) {
+            self.residency.counted = Some(stamp);
+            self.residency.tiles = stack.tile_count();
+        }
+        let device_local = self.residency.device_local_override.unwrap_or_else(|| gpu.device_local_bytes());
+        self.residency.budget = resident_budget(device_local);
+        let tile_bytes = gpu.level0_tile_bytes();
+        self.residency.tile_bytes = tile_bytes;
+        let on = gpu.can_reduce(smooth) && resident_fits(self.residency.tiles, tile_bytes, self.residency.budget, self.residency.on);
+        if on != self.residency.on {
+            self.residency.on = on;
+            self.residency.complete = None;
+            self.residency.scan_stamp = None;
+            self.signature = None;
+            crate::log::fact(
+                "full_residency",
+                format!(
+                    "{} ({} tiles, {} of a {} budget)",
+                    if on { "on" } else { "off" },
+                    self.residency.tiles,
+                    crate::perf::format_bytes(self.residency.tiles as u64 * tile_bytes),
+                    crate::perf::format_bytes(self.residency.budget),
+                ),
+            );
+        }
+    }
+
+    /// Make the document's tiles resident (their full-resolution pictures uploaded and current),
+    /// the view first, for at most `budget_us` of this pass. True once every tile is.
+    fn fill_residency(&mut self, stack: &mut LayerStack, smooth: bool, view: (i32, i32, i32, i32), budget_us: u128) -> bool {
+        let stamp = (stack.document_id(), stack.composite_stamp(), stack.render_structure_stamp(), smooth);
+        if self.residency.complete == Some(stamp) {
+            return true;
+        }
+        if self.residency.scan_stamp != Some(stamp) {
+            self.residency.scan_stamp = Some(stamp);
+            self.residency.clean_run = 0;
+        }
+        let started = std::time::Instant::now();
+        let (gw, gh) = stack.tile_grid();
+        let per_layer = (gw.max(0) * gh.max(0)) as usize;
+        let total = per_layer * stack.layer_count();
+        if total == 0 {
+            self.residency.complete = Some(stamp);
+            return true;
+        }
+        // Does this tile need uploading? (Ahead tiles are newer on the GPU than the document.)
+        let need = |this: &Self, stack: &LayerStack, layer_index: usize, tx: i32, ty: i32| -> Option<Want> {
+            let meta = stack.tile_render_metadata(layer_index, tx, ty)?;
+            let key = TileKey { document_id: meta.document_id, layer_id: meta.layer_id, tile_index: meta.tile_index, mip_factor: 1, smooth, gpu_mips: false };
+            let current = this.is_ahead(&key)
+                || this.textures.get(&key).is_some_and(|entry| entry.revision == meta.revision && matches!(entry.texture, TileTex::Gpu(_)));
+            (!current).then_some(Want { layer_index, tx, ty, key, revision: meta.revision })
+        };
+        let mut view_done = false;
+        let mut scanned = 0usize;
+        loop {
+            // A small batch: the view's tiles first, then the next ones of the whole document.
+            let mut batch: Vec<Want> = Vec::new();
+            if !view_done {
+                let (tx0, ty0, tx1, ty1) = view;
+                'view: for layer_index in 0..stack.layer_count() {
+                    for ty in ty0.max(0)..=ty1.min(gh - 1) {
+                        for tx in tx0.max(0)..=tx1.min(gw - 1) {
+                            if let Some(want) = need(self, stack, layer_index, tx, ty) {
+                                batch.push(want);
+                                if batch.len() >= 8 {
+                                    break 'view;
+                                }
+                            }
+                        }
+                    }
+                }
+                view_done = batch.is_empty();
+            }
+            while batch.is_empty() && scanned < RESIDENT_SCAN {
+                let at = self.residency.cursor % total;
+                self.residency.cursor = (at + 1) % total;
+                scanned += 1;
+                let (layer_index, tile) = (at / per_layer, (at % per_layer) as i32);
+                match need(self, stack, layer_index, tile % gw, tile / gw) {
+                    Some(want) => {
+                        self.residency.clean_run = 0;
+                        batch.push(want);
+                    }
+                    None => {
+                        self.residency.clean_run += 1;
+                        if self.residency.clean_run >= total {
+                            self.residency.complete = Some(stamp);
+                            crate::log::note(format!("full residency complete: {} tiles", self.residency.tiles));
+                            return true;
+                        }
+                    }
+                }
+            }
+            if batch.is_empty() {
+                return false; // (scan budget used up: carry on next pass)
+            }
+            let jobs: Vec<Job> = batch.iter().filter_map(|want| self.make_job(stack, want, false)).collect();
+            if !self.build_sync_on_gpu(jobs).is_empty() {
+                return false; // (no atlas room: try again next pass)
+            }
+            if started.elapsed().as_micros() >= budget_us {
+                return false;
+            }
+        }
+    }
+
+    /// Split `wants` into those that can be reduced from a resident, current full-resolution
+    /// copy with a GPU pass of their filter (zoomed-out levels only), and the rest. A tile a GPU
+    /// stroke paints (ahead) counts as current: its resident copy is the newest picture there is.
+    fn split_resident(&self, wants: Vec<Want>) -> (Vec<Want>, Vec<Want>) {
+        let Some(gpu) = self.gpu.as_ref() else { return (Vec::new(), wants) };
+        let (smooth_ok, hard_ok) = (gpu.can_reduce(true), gpu.can_reduce(false));
+        wants.into_iter().partition(|want| {
+            let key = want.key;
+            let filter_ok = if key.smooth { key.gpu_mips && smooth_ok } else { hard_ok };
+            let key0 = TileKey { mip_factor: 1, gpu_mips: false, ..key };
+            let ahead = self.is_ahead(&key);
+            key.mip_factor > 1
+                && filter_ok
+                && self.textures.get(&key0).is_some_and(|entry| (ahead || entry.revision == want.revision) && matches!(entry.texture, TileTex::Gpu(_)))
+        })
+    }
+
+    /// Reduce up to `cap` of `wants` (all from `split_resident`) from their resident copies, GPU
+    /// to GPU. Returns the ones over the cap (or that found no atlas room).
+    fn reduce_from_resident(&mut self, mut wants: Vec<Want>, cap: usize) -> Vec<Want> {
+        let later = if wants.len() > cap { wants.split_off(cap) } else { Vec::new() };
+        let mut left = later;
+        let mut groups: Vec<(u8, bool)> = wants.iter().map(|want| (want.key.mip_factor, want.key.smooth)).collect();
+        groups.sort_unstable();
+        groups.dedup();
+        for (factor, smooth) in groups {
+            let group: Vec<Want>;
+            (group, wants) = wants.into_iter().partition(|want| (want.key.mip_factor, want.key.smooth) == (factor, smooth));
+            let Some(gpu) = self.gpu.as_mut() else { return left };
+            let mut sources = Vec::with_capacity(group.len());
+            let mut targets = Vec::with_capacity(group.len());
+            for want in &group {
+                let key0 = TileKey { mip_factor: 1, gpu_mips: false, ..want.key };
+                let Some(CachedTexture { texture: TileTex::Gpu(source), .. }) = self.textures.get(&key0) else { break };
+                let reuse = match self.textures.get(&want.key).map(|entry| &entry.texture) {
+                    Some(TileTex::Gpu(slot)) => Some(slot.clone()),
+                    _ => None,
+                };
+                let Some(target) = reuse.or_else(|| gpu.alloc(factor.trailing_zeros() as u8)) else { break };
+                sources.push(source.clone());
+                targets.push(target);
+            }
+            if targets.len() != group.len() || !gpu.reduce_resident(&targets, &sources, factor as u32, smooth) {
+                left.extend(group);
+                continue;
+            }
+            for (want, slot) in group.iter().zip(targets) {
+                let serial = self.take_serial.get(&(want.key.layer_id, want.key.tile_index)).copied().unwrap_or(0);
+                self.prepared.remove(&want.key);
+                self.textures.insert(want.key, CachedTexture { revision: want.revision, serial, used: self.tick, texture: TileTex::Gpu(slot) });
+                if factor == STANDIN_FACTOR {
+                    self.standins.insert(want.key);
+                }
+            }
+        }
+        left
+    }
+
     /// Find tiles of the whole document that still lack a current stand-in and queue up to
     /// `STANDIN_BATCH` of them (in `out`). Stand-ins already on their way are added to `wanted`
     /// so `submit` keeps them. Returns true while stand-ins remain to be built or are in flight.
@@ -1392,6 +1716,7 @@ impl TileTextureCache {
         let ring = ring.clamp(0, 8);
         self.gpu_ok = smooth && crate::gpu::supports_lanczos3();
         let gpu_mips = self.gpu_flag(smooth, mip_factor);
+        self.update_residency(stack, smooth);
         let signature = VisibleSignature {
             document_id: stack.document_id(),
             composite_stamp: stack.composite_stamp(),
@@ -1418,7 +1743,8 @@ impl TileTextureCache {
         };
         // Trim when the view changes, and also when many pictures were added since the last
         // trim (painting a lot without moving the view used to let them pile up for good).
-        let prune_view_cache = self.view_signature != Some(view_signature) || self.textures.len() > self.trimmed_len + TRIM_EVERY;
+        let view_moved = self.view_signature != Some(view_signature);
+        let prune_view_cache = view_moved || self.textures.len() > self.trimmed_len + TRIM_EVERY;
         if self.signature == Some(signature) {
             return self.tile_mode;
         }
@@ -1547,9 +1873,12 @@ impl TileTextureCache {
                 protected.insert(TileKey { document_id: stack.document_id(), layer_id, tile_index, mip_factor: 1, smooth, gpu_mips: false });
             }
             // (The stand-ins are never evicted: `trim_lru` exempts their level.)
+            // Under full residency the document's full-resolution copies are never evicted either.
             let retained = if self.gpu.is_some() { GPU_RETAINED_BYTES } else { RETAINED_TEXTURE_BYTES };
-            trim_lru(&mut self.textures, &protected, retained, |entry| entry.used);
-            trim_lru(&mut self.prepared, &protected, RETAINED_PREPARED_BYTES, |entry| entry.used);
+            let (resident, document_id) = (self.residency.on, stack.document_id());
+            let keep = |key: &TileKey| resident && key.mip_factor == 1 && key.smooth == smooth && key.document_id == document_id;
+            trim_lru(&mut self.textures, &protected, retained, |entry| entry.used, keep);
+            trim_lru(&mut self.prepared, &protected, RETAINED_PREPARED_BYTES, |entry| entry.used, |_| false);
         }
         self.view_signature = Some(view_signature);
         if prune_view_cache {
@@ -1577,6 +1906,49 @@ impl TileTextureCache {
             // Cheap and valuable: ahead of the ring and the neighbouring level.
             standin_wants.append(&mut background_wants);
             background_wants = standin_wants;
+        }
+
+        // Full residency: a zoomed-out picture wanted of a tile whose full-resolution copy is
+        // resident and current is reduced from it on the GPU right now (up to a cap per pass),
+        // never by the worker. Quiet passes fill in the rest of the residency.
+        let mut resident_waiting: Vec<TileKey> = Vec::new();
+        let mut resident_busy = false;
+        if self.residency.on {
+            // The fill only uses idle passes: content settled, the view holding still and nothing
+            // else built this pass or waited for from the worker. (Filling during a zoom right after opening, or between the
+            // previews of an effect, cost those frames more than it later saved them.)
+            self.residency.still = if quiet { self.residency.still.saturating_add(1) } else { 0 };
+            let idle = !view_moved && refresh.is_empty() && cold.is_empty() && urgent_wants.is_empty() && self.required_keys.is_empty();
+            if self.residency.still >= RESIDENT_SETTLE_PASSES && idle {
+                resident_busy |= !self.fill_residency(stack, smooth, (tx0, ty0, tx1, ty1), RESIDENT_FILL_US);
+            } else {
+                // (Not filled for this content yet: look again next pass, once it is idle.)
+                let stamp = (stack.document_id(), signature.composite_stamp, stack.render_structure_stamp(), smooth);
+                resident_busy |= self.residency.complete != Some(stamp);
+            }
+            let (mut in_view, rest) = self.split_resident(std::mem::take(&mut cold));
+            cold = rest;
+            let (urgent_now, rest) = self.split_resident(std::mem::take(&mut urgent_wants));
+            urgent_wants = rest;
+            in_view.extend(urgent_now);
+            // Ahead work for tiles not resident yet is left to the fill, which reaches them soon
+            // (the worker would build pictures the GPU is about to make anyway), except stand-ins
+            // until the fill is complete: zooming out before then must find them, or tiles show
+            // nothing. (Sending all of it to the worker meanwhile cost a zoom right after opening
+            // a big drawing 5% of its frames on time.)
+            let (ahead_now, rest) = self.split_resident(std::mem::take(&mut background_wants));
+            let filled = self.residency.complete
+                == Some((stack.document_id(), signature.composite_stamp, stack.render_structure_stamp(), smooth));
+            if !filled {
+                background_wants = rest.into_iter().filter(|want| want.key.mip_factor == STANDIN_FACTOR).collect();
+            }
+            let (view_cap, ahead_cap) = if smooth { RESIDENT_REDUCE_SMOOTH } else { RESIDENT_REDUCE_HARD };
+            resident_waiting = self.reduce_from_resident(in_view, view_cap).into_iter().map(|want| want.key).collect();
+            resident_busy |= !resident_waiting.is_empty();
+            resident_busy |= !self.reduce_from_resident(ahead_now, ahead_cap).is_empty();
+            // (Stand-ins made here never come back from the worker, which is what would drop the
+            // signature for the next scan: drop it now, while any remain.)
+            resident_busy |= standins_busy;
         }
 
         // Work that cannot wait: tiles edited in view, and tiles with nothing to show (up to a
@@ -1664,8 +2036,11 @@ impl TileTextureCache {
             }
         }
         self.build_sync(sync_jobs);
+        // (Resident tiles over this pass's cap: drawn from another level until the next pass.)
+        self.required_keys.extend(resident_waiting);
+        self.residency_busy = resident_busy;
 
-        self.signature = if deferred { None } else { Some(signature) };
+        self.signature = if deferred || resident_busy { None } else { Some(signature) };
         self.tile_mode = true;
         true
     }
@@ -2121,14 +2496,14 @@ mod tests {
         let protected: HashSet<TileKey> = [key(0)].into_iter().collect();
         // Room for two unprotected entries, trimmed with headroom (to 85%: 1.7 entries): of 1, 2
         // and 3 the two oldest go and the newest stays; 0 is protected.
-        trim_lru(&mut map, &protected, key_bytes(&key(0)) * 2, |used| *used);
+        trim_lru(&mut map, &protected, key_bytes(&key(0)) * 2, |used| *used, |_| false);
         assert!(map.contains_key(&key(0)));
         assert!(!map.contains_key(&key(1)) && !map.contains_key(&key(2)));
         assert!(map.contains_key(&key(3)));
         assert!(map.contains_key(&standin));
         // Under budget: nothing is touched.
         let before = map.len();
-        trim_lru(&mut map, &protected, key_bytes(&key(0)) * 2, |used| *used);
+        trim_lru(&mut map, &protected, key_bytes(&key(0)) * 2, |used| *used, |_| false);
         assert_eq!(map.len(), before);
     }
 
@@ -2180,7 +2555,15 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        panic!("tiles never settled at 1/{factor}");
+        panic!(
+            "tiles never settled at 1/{factor} (smooth {smooth}): resident {} (complete {}), busy {}, required {}, stand-ins busy {}, in flight {}",
+            cache.residency.on,
+            cache.residency.complete.is_some(),
+            cache.residency_busy,
+            cache.required_keys.len(),
+            cache.standin_busy,
+            cache.inflight.len()
+        );
     }
 
     /// Every tile the cache hands out is a slot of its own level whose texels are the CPU
@@ -2251,7 +2634,7 @@ mod tests {
         let colour = u32::from_ne_bytes([200, 40, 90, 255]);
         let (tw, th) = stack.tile_grid();
         let active = stack.active_index();
-        cache.gpu_apply_brush(stack, active, vec![brush_output(rect, colour)]);
+        cache.gpu_apply_brush(stack, active, vec![brush_output(rect, colour)], smooth);
         cache.prepare_visible_tiles(stack, 0, 0, tw - 1, th - 1, factor, smooth, 0, 0);
         stack.begin_stroke();
         stack.fill_rect(rect, crate::tool::Ink::solid(colour));
@@ -2275,9 +2658,29 @@ mod tests {
     /// strokes under the wrong key), and an edit while zoomed out.
     #[test]
     fn gpu_cache_matches_the_cpu_through_open_create_and_strokes() {
-        for smooth in [false, true] {
+        // A budget of plenty, and of 10 tiles (the busy drawings have ~40 tiles; the blank one
+        // with a stroke a handful, so it is resident in both).
+        for (budget_tiles, resident) in [(1u64 << 20, true), (10, false)] {
+            for smooth in [false, true] {
+                open_create_and_strokes(smooth, budget_tiles, resident);
+            }
+        }
+    }
+
+    /// Video memory that gives a residency budget of `tiles` tiles on this cache's device.
+    fn vram_for(cache: &TileTextureCache, tiles: u64) -> u64 {
+        let tile_bytes = cache.gpu.as_ref().map_or(0, |g| g.level0_tile_bytes());
+        2 * (tiles * tile_bytes + RESIDENT_HEADROOM) + 2
+    }
+
+    fn open_create_and_strokes(smooth: bool, budget_tiles: u64, resident: bool) {
+        {
             let Some((mut cache, _gtk)) = gpu_cache() else { return };
+            let vram = vram_for(&cache, budget_tiles);
+            cache.residency.device_local_override = Some(vram);
             let mut stack = busy_stack(1000, 900, 0);
+            settle(&mut cache, &mut stack, 1, smooth);
+            assert_eq!(cache.residency.on, resident, "residency with {vram} bytes of video memory");
             for factor in [1u8, 2, 4, 8, 16, 4, 1] {
                 settle(&mut cache, &mut stack, factor, smooth);
                 check(&mut cache, &mut stack, factor, smooth, "zooming");
@@ -2305,6 +2708,70 @@ mod tests {
             stack.end_stroke();
             settle(&mut cache, &mut stack, 2, smooth);
             check(&mut cache, &mut stack, 2, smooth, "edited at 1/2");
+            // The filter switched, and a stroke begins before any pass has run with it, while
+            // full-resolution copies under both filters exist (the view was shown 1:1 in each).
+            settle(&mut cache, &mut stack, 1, !smooth);
+            settle(&mut cache, &mut stack, 1, smooth);
+            gpu_stroke(&mut cache, &mut stack, 4, !smooth, IRect { x0: 300, y0: 600, x1: 640, y1: 650 }, "filter switched, stroke at once");
+        }
+    }
+
+    /// The budget follows the device's video memory, leaves headroom, and does not flap.
+    #[test]
+    fn residency_budget_follows_device_memory() {
+        let gib = 1u64 << 30;
+        assert_eq!(resident_budget(16 * gib), 8 * gib - RESIDENT_HEADROOM);
+        assert_eq!(resident_budget(8 * gib), 4 * gib - RESIDENT_HEADROOM);
+        assert_eq!(resident_budget(2 * gib), 0, "small cards keep the tiled residency");
+        assert_eq!(resident_budget(0), 0, "unknown memory: never fully resident");
+        let tile = 1000u64;
+        assert!(resident_fits(100, tile, 100_000, false));
+        assert!(!resident_fits(101, tile, 100_000, false), "over budget: not entered");
+        assert!(resident_fits(104, tile, 100_000, true), "a little over: kept");
+        assert!(!resident_fits(106, tile, 100_000, true), "well over: left");
+        assert!(resident_fits(0, tile, 0, false), "an empty drawing fits anything");
+    }
+
+    /// Fully resident: once filled, every zoomed-out level of every tile is built in one pass on
+    /// the GPU (no worker job) and is the CPU reference picture. Over budget: the tiled path,
+    /// which builds them on the worker, still gives the same pictures.
+    #[test]
+    fn full_residency_builds_every_level_on_the_gpu_in_one_pass() {
+        for smooth in [false, true] {
+            for (budget_tiles, resident) in [(1u64 << 20, true), (10, false)] {
+                let Some((mut cache, _gtk)) = gpu_cache() else { return };
+                cache.residency.device_local_override = Some(vram_for(&cache, budget_tiles));
+                let mut stack = busy_stack(1000, 900, 5);
+                // A view of one corner only: the fill must make the rest resident by itself.
+                for _ in 0..4000 {
+                    cache.prepare_visible_tiles(&mut stack, 0, 0, 0, 0, 1, smooth, 0, 0);
+                    let _ = cache.tile_texture(&stack, 0, 0, 0);
+                    if !cache.pending_required() {
+                        break;
+                    }
+                }
+                assert_eq!(cache.residency.on, resident);
+                let tile_bytes = cache.gpu.as_ref().map_or(0, |g| g.level0_tile_bytes());
+                assert!(tile_bytes >= crate::gpu_canvas::level0_texel_bytes(), "a resident tile costs at least its texels");
+                let level0 = cache.textures.keys().filter(|key| key.mip_factor == 1).count();
+                if resident {
+                    assert_eq!(level0, stack.tile_count(), "every tile resident");
+                } else {
+                    assert!(level0 < stack.tile_count(), "over budget: not filled ({level0} of {})", stack.tile_count());
+                }
+                let (tw, th) = stack.tile_grid();
+                for factor in [2u8, 4, 8, 16] {
+                    cache.prepare_visible_tiles(&mut stack, 0, 0, tw - 1, th - 1, factor, smooth, 0, 0);
+                    if resident {
+                        // (Stand-ins asked for while the fill ran may still be on their way.)
+                        assert!(cache.inflight.keys().all(|key| key.mip_factor == STANDIN_FACTOR && factor != STANDIN_FACTOR), "1/{factor}: nothing for the worker");
+                        assert!(cache.required_keys.is_empty(), "1/{factor}: every tile at its own level at once");
+                    } else {
+                        settle(&mut cache, &mut stack, factor, smooth);
+                    }
+                    check(&mut cache, &mut stack, factor, smooth, if resident { "resident" } else { "over budget" });
+                }
+            }
         }
     }
 }

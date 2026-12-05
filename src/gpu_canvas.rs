@@ -29,9 +29,10 @@
 //! (revisions, damage serials); this module owns the GPU memory and the GPU work. It knows
 //! nothing about documents, only slots, frames and brush outputs.
 //!
-//! * Level 0 of the atlas holds *resident* full-resolution copies of the tiles being edited,
-//!   gutters included. Edits patch them with only the changed rectangle; zoomed-out pictures are
-//!   reduced from them GPU to GPU (`reduce_resident`).
+//! * Level 0 of the atlas holds *resident* full-resolution copies of the tiles being edited (of
+//!   every tile, under full residency: see `render.rs`), gutters included. Edits patch them with
+//!   only the changed rectangle; zoomed-out pictures are reduced from them GPU to GPU
+//!   (`reduce_resident`; Lanczos3 or the hard centre sample).
 //! * A GPU stroke's results are written straight into those copies (`scatter_brush`), so a dab
 //!   shows in the frame it was painted; the readback still writes the same pixels into the
 //!   document. While that is pending the tiles are *ahead* of the document, and the cache never
@@ -45,7 +46,8 @@
 //! * Uploads land before any GPU work that reads them (`flush_uploads` runs first in
 //!   `render`, `reduce_*` and `scatter_brush`; big uploads flush the staged ones before going).
 //! * Ahead tiles match the document once their stroke's readbacks are in: `INKU_BENCH_VERIFY=1`
-//!   checks every one, gutters included, at the end of every GPU stroke.
+//!   checks every one, gutters included, at the end of every GPU stroke, and the other resident
+//!   copies (a sample of up to 2048) at the end of every scenario.
 
 mod selection;
 pub(crate) use selection::{Band, Coverage, Overlay, PulseDraw, SelectionOverlay};
@@ -95,8 +97,10 @@ impl SharedFormat {
 const DIRECT_UPLOAD_BYTES: u32 = 64 * 1024;
 /// Room in the window upload buffer (see `GpuCanvas::upload_window`): this many whole tiles.
 const WINDOW_BATCH_TILES: u64 = 16;
-/// Array layers per atlas page.
-const PAGE_LAYERS: u32 = 256;
+/// Array layers per atlas page: a full-resolution page is then just under 128 MiB, so two share
+/// one of the allocator's 256 MiB blocks (at 256 layers, 144 MB, each page took a block of its
+/// own: 1 MiB of video memory per 576 KiB tile). See `atlas_pages_fit_two_to_an_allocator_block`.
+const PAGE_LAYERS: u32 = 227;
 /// Shared output images kept normally (GTK may still be drawing with several recent ones).
 const MAX_TARGETS: usize = 12;
 /// An image GTK released is not drawn into again for this long (µs): GTK's own GPU work with
@@ -602,6 +606,63 @@ fn wait_dmabuf_idle(fd: &OwnedFd, timeout_ms: i32) -> bool {
     ready > 0
 }
 
+/// The size of the device's largest device-local memory heap (its video memory; on an
+/// integrated GPU the share of system memory the driver gives it). None if not Vulkan.
+fn device_local_bytes(device: &wgpu::Device) -> Option<u64> {
+    use wgpu::hal::api::Vulkan;
+    // SAFETY: a read-only query of the physical device wgpu opened.
+    unsafe {
+        let hal_device = device.as_hal::<Vulkan>()?;
+        let instance = hal_device.shared_instance().raw_instance();
+        let props = instance.get_physical_device_memory_properties(hal_device.raw_physical_device());
+        (0..props.memory_heap_count as usize)
+            .map(|i| props.memory_heaps[i])
+            .filter(|heap| heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+            .map(|heap| heap.size)
+            .max()
+    }
+}
+
+/// Texels of one full-resolution tile picture, gutters included (4 bytes each).
+pub(crate) fn level0_texel_bytes() -> u64 {
+    let side = crate::doc::BUF as u64;
+    side * side * 4
+}
+
+/// What the driver asks for one layer of a level-0 atlas page (`layers` layers of BUF x BUF
+/// RGBA8, optimal tiling, the atlas's usages), from the memory requirements of such an image;
+/// nothing is allocated. None if not Vulkan or the image cannot be made.
+fn page_layer_bytes(device: &wgpu::Device, layers: u32) -> Option<u64> {
+    use wgpu::hal::api::Vulkan;
+    // SAFETY: an image is created and destroyed on the raw device wgpu opened; it is never bound
+    // to memory or used.
+    unsafe {
+        let hal_device = device.as_hal::<Vulkan>()?;
+        let raw = hal_device.raw_device();
+        let side = crate::doc::BUF as u32;
+        let info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .extent(vk::Extent3D { width: side, height: side, depth: 1 })
+            .mip_levels(1)
+            .array_layers(layers.max(1))
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(
+                vk::ImageUsageFlags::SAMPLED
+                    | vk::ImageUsageFlags::STORAGE
+                    | vk::ImageUsageFlags::TRANSFER_SRC
+                    | vk::ImageUsageFlags::TRANSFER_DST,
+            )
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        let image = raw.create_image(&info, None).ok()?;
+        let requirements = raw.get_image_memory_requirements(image);
+        raw.destroy_image(image, None);
+        Some(requirements.size / layers.max(1) as u64)
+    }
+}
+
 /// Allocate a linear, dmabuf-exportable RGBA8 image on wgpu's own Vulkan device and wrap it as a
 /// wgpu texture. Returns None if the driver cannot do it.
 pub(crate) fn create_target(device: &wgpu::Device, width: u32, height: u32, format: SharedFormat) -> Result<Target, &'static str> {
@@ -977,6 +1038,10 @@ pub(crate) struct GpuCanvas {
     finish_uniform: wgpu::Buffer,
     content: Option<(wgpu::Texture, wgpu::TextureView, u32, u32)>,
     page_layers: u32,
+    /// Size of the device's largest device-local memory heap (video memory), 0 if unknown.
+    device_local: u64,
+    /// What one layer of a level-0 atlas page costs in video memory (see `level0_tile_bytes`).
+    level0_layer_bytes: u64,
     tick: u64,
     /// Uploads waiting for `flush_uploads`: their bytes (rows padded for the copy) and where
     /// each goes.
@@ -1225,6 +1290,12 @@ impl GpuCanvas {
             }
         };
         let page_layers = PAGE_LAYERS.min(device.limits().max_texture_array_layers).max(1);
+        let device_local = device_local_bytes(device).unwrap_or(0);
+        let level0_layer_bytes = page_layer_bytes(device, page_layers).unwrap_or_else(level0_texel_bytes);
+        crate::log::fact(
+            "gpu_device_local_memory",
+            format!("{}; a full-resolution atlas tile takes {} KiB", crate::perf::format_bytes(device_local), level0_layer_bytes >> 10),
+        );
         Ok(GpuCanvas {
             context,
             display,
@@ -1244,6 +1315,8 @@ impl GpuCanvas {
             finish_uniform,
             content: None,
             page_layers,
+            device_local,
+            level0_layer_bytes,
             tick: 0,
             staged: Vec::new(),
             window_scratch: Vec::new(),
@@ -1493,6 +1566,18 @@ impl GpuCanvas {
         self.staged.clear();
         self.copies.clear();
         self.window_used = 0;
+    }
+
+    /// Size of the device's video memory (its largest device-local heap), 0 if unknown.
+    pub(crate) fn device_local_bytes(&self) -> u64 {
+        self.device_local
+    }
+
+    /// Video memory one full-resolution (level 0) tile picture really takes in the atlas: what
+    /// the driver asks for a page, per layer. More than its texels on GPUs that pad each layer
+    /// to their tiling (RDNA: a 384 x 384 layer is laid out as 512 x 512, 1 MiB, not 576 KiB).
+    pub(crate) fn level0_tile_bytes(&self) -> u64 {
+        self.level0_layer_bytes.max(level0_texel_bytes())
     }
 
     /// Whether `reduce_into` and `reduce_resident` can be used for this filter (smooth =
@@ -2351,6 +2436,17 @@ pub(crate) mod tests {
             let differing = got.iter().zip(&want).filter(|(a, b)| a != b).count();
             assert_eq!(differing, 0, "factor {factor}, from the resident copy: {differing} bytes differ");
         }
+    }
+
+    /// A full-resolution atlas page must stay within 128 MiB: the allocator places pages in
+    /// 256 MiB blocks, and a 144 MB page (256 layers) took a block of its own, 1 MiB of video
+    /// memory per 576 KiB tile (measured on RADV through DRM fdinfo). Two pages of 227 layers
+    /// share a block: 577 KiB per tile. Each coarser level's page is a quarter of the one above,
+    /// so the same holds for them.
+    #[test]
+    fn atlas_pages_fit_two_to_an_allocator_block() {
+        assert!(PAGE_LAYERS as u64 * level0_texel_bytes() <= 128 << 20);
+        assert!((PAGE_LAYERS as u64 + 1) * level0_texel_bytes() > 128 << 20, "no layer of the block left unused");
     }
 
     /// Hard mips on the GPU (the centre sample, uploaded pictures, document windows and resident

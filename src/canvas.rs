@@ -1375,12 +1375,15 @@ impl State {
     /// Hand the GPU brush results of the running stroke to the canvas's resident tiles (stage 2 of
     /// the GPU document: they show this frame; the readback still writes them into the document).
     fn apply_gpu_stroke(&mut self) {
+        // (The canvas's filter, not the one of the cache's last pass: a stroke begun right after
+        // the filter changed must key its tiles as the next pass will look for them.)
+        let smooth = self.filter == FilterMode::Smooth;
         let State { doc, stroke, tile_cache, .. } = self;
         let Some(s) = stroke.as_mut() else { return };
         let outputs = s.take_gpu_outputs();
         if !outputs.is_empty() {
             let layer = doc.active_index();
-            tile_cache.gpu_apply_brush(doc, layer, outputs);
+            tile_cache.gpu_apply_brush(doc, layer, outputs, smooth);
         }
     }
 
@@ -5881,6 +5884,14 @@ impl InkCanvas {
         self.queue_draw();
     }
 
+    /// Verification: resident full-resolution tiles against the document (see
+    /// `TileTextureCache::gpu_verify_resident`). (tiles compared, pixels that differ).
+    pub fn bench_verify_resident(&self, limit: usize) -> (u64, u64) {
+        let mut st = self.imp().state.borrow_mut();
+        let State { doc, tile_cache, .. } = &mut *st;
+        tile_cache.gpu_verify_resident(doc, limit)
+    }
+
     /// The zoom that fits the canvas in the window (what `bench_view`'s zoom is relative to).
     pub fn bench_fit(&self) -> f64 {
         let st = self.imp().state.borrow();
@@ -5893,6 +5904,26 @@ impl InkCanvas {
         let st = self.imp().state.borrow();
         let (w, h) = (st.doc.width() as f64, st.doc.height() as f64);
         [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)].map(|(x, y)| st.view.to_screen(x, y))
+    }
+
+    /// Paint every layer edge to edge with a flat colour (one undo step each), so every tile of
+    /// the drawing exists: its size in video memory is then known exactly.
+    pub fn bench_fill_layers(&self) {
+        {
+            let mut st = self.imp().state.borrow_mut();
+            let (w, h) = (st.doc.width(), st.doc.height());
+            let active = st.doc.active_index();
+            for layer in 0..st.doc.layer_count() {
+                st.doc.select_layer(layer);
+                let shade = 40 + (layer as u32 * 37) % 160;
+                let colour = u32::from_ne_bytes([shade as u8, (255 - shade) as u8, 128, 255]);
+                st.doc.begin_stroke();
+                st.doc.fill_rect(crate::raster::IRect { x0: 0, y0: 0, x1: w, y1: h }, crate::tool::Ink::solid(colour));
+                st.doc.end_stroke();
+            }
+            st.doc.select_layer(active);
+        }
+        self.queue_draw();
     }
 
     /// Zoomed-out pictures smoothed (Lanczos3 mips, the default) or hard (centre sample).

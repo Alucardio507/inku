@@ -2627,6 +2627,16 @@ impl LayerStack {
         self.layers.len()
     }
 
+    /// Tiles the renderer pictures, over all visible layers: those `tile_render_metadata` gives
+    /// (painted ones, and blank ones a neighbour's pixels show in the border of).
+    pub(crate) fn tile_count(&self) -> usize {
+        self.layers
+            .iter()
+            .filter(|layer| layer.visible)
+            .map(|layer| layer.doc.render.iter().filter(|meta| meta.revision != 0).count())
+            .sum()
+    }
+
     /// Where the document's memory is, for the diagnostic log: allocated tiles, how many are
     /// also held by a snapshot or copy-on-write, and the undo history.
     pub fn memory_split(&self) -> String {
