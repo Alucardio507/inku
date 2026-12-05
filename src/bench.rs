@@ -12,6 +12,11 @@
 //! real compositor with `spectacle` into `INKU_BENCH_SHOTS`, default `~/.cache/inku/shots`, so
 //! surface/compositing bugs a widget snapshot cannot see show up; the report lists the files).
 //!
+//! Scenarios whose name ends in `-hard` show zoomed-out pictures with hard (centre-sample) mips
+//! instead of the default smooth ones. Each screenshot gets a `<name>.canvas` file beside it: the
+//! canvas's four corners on screen, so comparisons can leave out the living background (it moves
+//! on its own and differs from run to run).
+//!
 //! The report goes to stdout and to `INKU_BENCH_OUT` (default `~/.cache/inku/bench-<time>.txt`).
 //!
 //! `INKU_BENCH_UNCAPPED=1`: no display refresh limit. Each frame is the scripted step plus a
@@ -119,6 +124,10 @@ enum Action {
     Pan,
     /// Zoom in and out around the middle (crosses every mip level).
     Zoom,
+    /// Sweep the zoom through every mip level and back, in absolute terms whatever the canvas
+    /// size (device scale 1.5 down to 1/24: past the coarsest level), while drifting sideways.
+    /// (Starts from a fresh drawing: no level is cached yet.)
+    ZoomLevels,
     /// Fast wheel zooming in and out off-centre, through the real glide: the view moves freely
     /// (unsnapped), the canvas's outline is antialiased on the move, the living background dims
     /// and brightens. True: stop mid-glide and save a screenshot (edges, corners) like `Shot`.
@@ -173,9 +182,13 @@ const SCENARIOS: &[Scenario] = &[
     Scenario { name: "hover", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::Hover },
     Scenario { name: "pan", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 2.5, action: Action::Pan },
     Scenario { name: "zoom", canvas: 4096, layers: 2, seconds: 4.0, zoom_rel: 1.0, action: Action::Zoom },
+    Scenario { name: "zoom-levels", canvas: 4096, layers: 2, seconds: 6.0, zoom_rel: 1.0, action: Action::ZoomLevels },
+    Scenario { name: "zoom-levels-hard", canvas: 4096, layers: 2, seconds: 6.0, zoom_rel: 1.0, action: Action::ZoomLevels },
     Scenario { name: "wheel", canvas: 4096, layers: 2, seconds: 4.0, zoom_rel: 0.8, action: Action::Wheel(false) },
     Scenario { name: "stroke-small", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::Stroke(Tool::Pen, 12.0) },
     Scenario { name: "stroke-large", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::Stroke(Tool::Pen, 320.0) },
+    Scenario { name: "stroke-far", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 0.45, action: Action::Stroke(Tool::Pen, 140.0) },
+    Scenario { name: "stroke-far-hard", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 0.45, action: Action::Stroke(Tool::Pen, 140.0) },
     Scenario { name: "stroke-zoomed", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 4.0, action: Action::Stroke(Tool::Pen, 60.0) },
     Scenario { name: "eraser-large", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::Stroke(Tool::Eraser, 400.0) },
     Scenario { name: "blend", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::Stroke(Tool::Blend, 160.0) },
@@ -193,6 +206,8 @@ const SCENARIOS: &[Scenario] = &[
     Scenario { name: "file-io-huge", canvas: 16384, layers: 3, seconds: 2.5, zoom_rel: 1.0, action: Action::FileIo },
     Scenario { name: "shot-strokes-far", canvas: 4096, layers: 2, seconds: 1.6, zoom_rel: 0.45, action: Action::StrokeShot(140.0) },
     Scenario { name: "shot-strokes-near", canvas: 4096, layers: 2, seconds: 1.6, zoom_rel: 3.0, action: Action::StrokeShot(40.0) },
+    Scenario { name: "shot-strokes-far-hard", canvas: 4096, layers: 2, seconds: 1.6, zoom_rel: 0.45, action: Action::StrokeShot(140.0) },
+    Scenario { name: "shot-far-hard", canvas: 4096, layers: 2, seconds: 0.6, zoom_rel: 0.31, action: Action::Shot(0.0, false, false) },
     Scenario { name: "shot-fit", canvas: 4096, layers: 2, seconds: 0.6, zoom_rel: 1.0, action: Action::Shot(0.0, false, false) },
     Scenario { name: "shot-close", canvas: 4096, layers: 2, seconds: 0.6, zoom_rel: 7.3, action: Action::Shot(0.0, false, false) },
     Scenario { name: "shot-far", canvas: 4096, layers: 2, seconds: 0.6, zoom_rel: 0.31, action: Action::Shot(0.0, false, false) },
@@ -202,6 +217,9 @@ const SCENARIOS: &[Scenario] = &[
     Scenario { name: "shot-turn180-both", canvas: 4096, layers: 2, seconds: 0.6, zoom_rel: 0.7, action: Action::Shot(180.0, true, true) },
     Scenario { name: "huge-static", canvas: 16384, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::Static },
     Scenario { name: "huge-zoom", canvas: 16384, layers: 2, seconds: 5.0, zoom_rel: 1.0, action: Action::Zoom },
+    Scenario { name: "huge-zoom-levels", canvas: 16384, layers: 2, seconds: 6.0, zoom_rel: 1.0, action: Action::ZoomLevels },
+    Scenario { name: "huge-zoom-levels-hard", canvas: 16384, layers: 2, seconds: 6.0, zoom_rel: 1.0, action: Action::ZoomLevels },
+    Scenario { name: "huge6-zoom-levels", canvas: 16384, layers: 6, seconds: 6.0, zoom_rel: 1.0, action: Action::ZoomLevels },
     Scenario { name: "huge-pan", canvas: 16384, layers: 2, seconds: 3.0, zoom_rel: 3.0, action: Action::Pan },
     Scenario { name: "huge6-static", canvas: 16384, layers: 6, seconds: 3.0, zoom_rel: 1.0, action: Action::Static },
     Scenario { name: "huge6-zoom", canvas: 16384, layers: 6, seconds: 4.0, zoom_rel: 1.0, action: Action::Zoom },
@@ -315,6 +333,9 @@ struct Samples {
     warmup_worst_ms: f32,
     /// Frame counters of this scenario, for presentation feedback at the end.
     counters: Vec<i64>,
+    /// Steps taken (VRAM is sampled every few of them) and the most VRAM seen (bytes).
+    steps: u64,
+    vram_peak: Option<u64>,
 }
 
 /// One finished scenario: name, fps, % of frames on time, p99 frame interval and p99 frame
@@ -452,7 +473,7 @@ impl Run {
         }
         // (The effect scenarios need a layer with both paint and empty pixels: an earlier
         // scenario may have kept an effect that left none, so they always start from fresh content.)
-        let fresh = matches!(sc.action, Action::EffectZoom | Action::EffectLevels | Action::EffectPreview(..));
+        let fresh = matches!(sc.action, Action::EffectZoom | Action::EffectLevels | Action::EffectPreview(..) | Action::ZoomLevels);
         let need_new = fresh || self.seeded != Some((sc.canvas, sc.layers));
         if need_new {
             self.seeded = Some((sc.canvas, sc.layers));
@@ -483,6 +504,8 @@ impl Run {
         } else {
             canvas.bench_tool(Tool::Pen, 24.0);
         }
+        // Scenarios named "...-hard" show zoomed-out pictures with hard (centre-sample) mips.
+        canvas.bench_filter(!sc.name.ends_with("-hard"));
         if matches!(sc.action, Action::PanFullscreen) {
             self.window.fullscreen();
         } else if self.window.is_fullscreen() {
@@ -502,6 +525,12 @@ impl Run {
 
     /// Advance the scripted action to time `t` seconds into the scenario.
     fn step(&mut self, canvas: &InkCanvas, sc: &Scenario, t: f64) {
+        if self.samples.steps % 16 == 0 {
+            if let Some(now) = crate::perf::process_vram_bytes() {
+                self.samples.vram_peak = Some(self.samples.vram_peak.unwrap_or(0).max(now));
+            }
+        }
+        self.samples.steps += 1;
         let (w, h) = (canvas.width() as f64, canvas.height() as f64);
         let (cx, cy) = (w * 0.5, h * 0.5);
         match sc.action {
@@ -766,6 +795,16 @@ impl Run {
                     canvas.queue_draw();
                 }
             }
+            Action::ZoomLevels => {
+                // Device scale 2^0.6 .. 2^-4.6 and back (a triangle in octaves), every 3 s:
+                // about 3.5 octaves a second, every level crossed twice per cycle.
+                let phase = (t / 3.0).fract();
+                let tri = 1.0 - (2.0 * phase - 1.0).abs(); // 0 -> 1 -> 0
+                let octave = 0.6 - 5.2 * tri;
+                let dpi = canvas.scale_factor().max(1) as f64;
+                let zoom = 2f64.powf(octave) / dpi;
+                canvas.bench_view(zoom / canvas.bench_fit().max(1e-9), 0.5 + 0.15 * (t * 0.9).sin(), 0.5 + 0.1 * (t * 0.6).cos());
+            }
             Action::Zoom => {
                 // 1/4 .. 6x of fit, exponentially, a full cycle every 2 s.
                 let phase = (t * std::f64::consts::PI).sin();
@@ -917,6 +956,11 @@ impl Run {
                 let path = std::path::PathBuf::from(dir).join(format!("{}.png", sc.name));
                 match screenshot(canvas, &path) {
                     Ok(()) => {
+                        // Beside it: the canvas's corners on screen, so a comparison can leave out
+                        // the living background (it moves on its own, differently every run).
+                        let corners = canvas.bench_canvas_corners();
+                        let text: String = corners.iter().map(|(x, y)| format!("{x:.2} {y:.2}\n")).collect();
+                        let _ = std::fs::write(path.with_extension("canvas"), text);
                         let _ = writeln!(self.report, "\n[{}] screenshot saved to {}", sc.name, path.display());
                     }
                     Err(e) => {
@@ -989,7 +1033,7 @@ impl Run {
         }
         let _ = writeln!(
             self.report,
-            "  holes: {} frames had visible tiles with nothing to show ({} tiles); {} frames fell back to the CPU picture\n  GPU strokes verified: {} resident tiles, {} pixels differ from the document; frames verified: {} tiles, {} wrong\n  gpu: {} submits, wait {:.1} ms, readback {:.1} MB, tile uploads {} ({:.1} MB); mips {} tiles in {:.1} ms; textures {} ({:.1} MB); canvas composites {} (wait avg {:.2} ms)",
+            "  holes: {} frames had visible tiles with nothing to show ({} tiles); {} frames fell back to the CPU picture\n  GPU strokes verified: {} resident tiles, {} pixels differ from the document; frames verified: {} tiles, {} wrong\n  gpu: {} submits, wait {:.1} ms, readback {:.1} MB, tile uploads {} ({:.1} MB); mips {} tiles ({} on the CPU) in {:.1} ms; textures {} ({:.1} MB); canvas composites {} (wait avg {:.2} ms)",
             holes.0,
             holes.1,
             holes.2,
@@ -1003,6 +1047,7 @@ impl Run {
             after.gpu_tile_uploads - before.gpu_tile_uploads,
             mb(after.gpu_upload_bytes - before.gpu_upload_bytes),
             after.mip_tiles - before.mip_tiles,
+            after.mip_cpu_tiles - before.mip_cpu_tiles,
             (after.mip_us - before.mip_us) as f64 / 1000.0,
             after.tex_uploads - before.tex_uploads,
             mb(after.tex_bytes - before.tex_bytes),
@@ -1011,8 +1056,10 @@ impl Run {
         );
         let _ = writeln!(
             self.report,
-            "  memory: process {}; {}",
+            "  memory: process {}; VRAM peak {} (now {}); {}",
             crate::perf::rss_bytes().map_or("?".into(), crate::perf::format_bytes),
+            s.vram_peak.map_or("?".into(), crate::perf::format_bytes),
+            crate::perf::process_vram_bytes().map_or("?".into(), crate::perf::format_bytes),
             canvas.bench_memory()
         );
     }
@@ -1027,6 +1074,7 @@ impl std::fmt::Debug for ActionName {
             Action::Hover => write!(f, "cursor hover"),
             Action::Pan => write!(f, "pan"),
             Action::Zoom => write!(f, "zoom sweep"),
+            Action::ZoomLevels => write!(f, "zoom through every level"),
             Action::Wheel(false) => write!(f, "wheel zoom bursts, gliding"),
             Action::Wheel(true) => write!(f, "wheel zoom bursts, screenshot mid-glide"),
             Action::Stroke(tool, size) => write!(f, "{} strokes, {size:.0} px", tool.label()),

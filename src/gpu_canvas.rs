@@ -1495,15 +1495,17 @@ impl GpuCanvas {
         self.window_used = 0;
     }
 
-    /// Whether `reduce_into` can be used (the device has the atlas mip pass).
-    pub(crate) fn can_reduce(&self) -> bool {
-        self.context.supports_atlas_mips()
+    /// Whether `reduce_into` and `reduce_resident` can be used for this filter (smooth =
+    /// Lanczos3, otherwise the hard centre sample): the device has the atlas mip passes.
+    pub(crate) fn can_reduce(&self, smooth: bool) -> bool {
+        self.context.supports_atlas_mips(smooth) && self.context.supports_atlas_to_atlas(smooth)
     }
 
-    /// Reduce full-resolution tile pixels by `factor` (Lanczos3) straight into `slots`, on the
-    /// GPU, without reading anything back. All slots must be of the matching mip level. False if
-    /// nothing was done (the caller then prepares the pixels itself).
-    pub(crate) fn reduce_into(&mut self, slots: &[Rc<GpuSlot>], tiles: &[crate::gpu::TileSource<'_>], factor: u32) -> bool {
+    /// Reduce full-resolution tile pixels by `factor` (Lanczos3 if `smooth`, else the centre
+    /// sample) straight into `slots`, on the GPU, without reading anything back. All slots must be
+    /// of the matching mip level. False if nothing was done (the caller then prepares the pixels
+    /// itself).
+    pub(crate) fn reduce_into(&mut self, slots: &[Rc<GpuSlot>], tiles: &[crate::gpu::TileSource<'_>], factor: u32, smooth: bool) -> bool {
         if slots.is_empty() || slots.len() != tiles.len() {
             return false;
         }
@@ -1526,7 +1528,7 @@ impl GpuCanvas {
             let Some(page) = self.pages[exp as usize].get(page_index as usize) else { return false };
             let group_tiles: Vec<crate::gpu::TileSource<'_>> = order[start..end].iter().map(|&i| tiles[i]).collect();
             let group_layers: Vec<u32> = order[start..end].iter().map(|&i| slots[i].layer as u32).collect();
-            if !self.context.lanczos3_into_atlas(&group_tiles, factor, &page.texture, &group_layers) {
+            if !self.context.mip_into_atlas(&group_tiles, factor, &page.texture, &group_layers, smooth) {
                 return false;
             }
             start = end;
@@ -1536,8 +1538,9 @@ impl GpuCanvas {
     }
 
     /// Reduce full-resolution tiles already in the atlas (`sources`, level 0) by `factor` into
-    /// `targets` (of that level), GPU to GPU. False if nothing was done.
-    pub(crate) fn reduce_resident(&mut self, targets: &[Rc<GpuSlot>], sources: &[Rc<GpuSlot>], factor: u32) -> bool {
+    /// `targets` (of that level), GPU to GPU, with the filter `smooth` picks (see `reduce_into`).
+    /// False if nothing was done.
+    pub(crate) fn reduce_resident(&mut self, targets: &[Rc<GpuSlot>], sources: &[Rc<GpuSlot>], factor: u32, smooth: bool) -> bool {
         let exp = factor.trailing_zeros() as u8;
         if targets.is_empty()
             || targets.len() != sources.len()
@@ -1562,7 +1565,7 @@ impl GpuCanvas {
             };
             let src_layers: Vec<u32> = order[start..end].iter().map(|&i| sources[i].layer as u32).collect();
             let dst_layers: Vec<u32> = order[start..end].iter().map(|&i| targets[i].layer as u32).collect();
-            if !self.context.lanczos3_atlas_to_atlas(&src.texture, &src_layers, factor, &dst.texture, &dst_layers) {
+            if !self.context.mip_atlas_to_atlas(&src.texture, &src_layers, factor, &dst.texture, &dst_layers, smooth) {
                 return false;
             }
             start = end;
@@ -2153,7 +2156,7 @@ fn read_image(context: &GpuContext, texture: &wgpu::Texture, width: u32, height:
 fn _assert_types(_: glib::Bytes) {}
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -2174,7 +2177,7 @@ mod tests {
 
     /// A GPU canvas on this machine, or None (no display / GPU / dmabuf export: the test skips).
     /// GTK may only be used from one thread, so the GTK-using tests run one at a time.
-    fn test_canvas() -> Option<(GpuCanvas, std::sync::MutexGuard<'static, ()>)> {
+    pub(crate) fn test_canvas() -> Option<(GpuCanvas, std::sync::MutexGuard<'static, ()>)> {
         static GTK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let guard = GTK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::gpu::initialize_async();
@@ -2295,7 +2298,7 @@ mod tests {
     #[test]
     fn atlas_mips_match_the_read_back_gpu_filter() {
         let Some((mut canvas, _gtk)) = test_canvas() else { return };
-        if !canvas.can_reduce() {
+        if !canvas.can_reduce(true) {
             eprintln!("no atlas mip pass: skipping");
             return;
         }
@@ -2317,9 +2320,9 @@ mod tests {
             let resident = canvas.alloc(0).unwrap();
             canvas.upload(&resident, crate::doc::as_bytes(&tile), None);
             let from_resident = canvas.alloc(factor.trailing_zeros() as u8).unwrap();
-            assert!(canvas.reduce_resident(&[from_resident.clone()], &[resident.clone()], factor));
+            assert!(canvas.reduce_resident(&[from_resident.clone()], &[resident.clone()], factor, true));
             let slot = canvas.alloc(factor.trailing_zeros() as u8).unwrap();
-            assert!(canvas.reduce_into(&[slot.clone()], &[crate::gpu::TileSource::Pixels(&tile[..])], factor));
+            assert!(canvas.reduce_into(&[slot.clone()], &[crate::gpu::TileSource::Pixels(&tile[..])], factor, true));
             let dst = side / factor as usize;
             let edge = dst as f32;
             let frame = Frame {
@@ -2347,6 +2350,62 @@ mod tests {
             let got = canvas.read_target(index);
             let differing = got.iter().zip(&want).filter(|(a, b)| a != b).count();
             assert_eq!(differing, 0, "factor {factor}, from the resident copy: {differing} bytes differ");
+        }
+    }
+
+    /// Hard mips on the GPU (the centre sample, uploaded pictures, document windows and resident
+    /// copies alike) are bit-identical to the CPU reference (`render::downsample_tile`).
+    /// Tolerance: zero; nothing is filtered, every texel is a copy of one source texel.
+    #[test]
+    fn hard_atlas_mips_match_the_cpu_centre_sample() {
+        let Some((mut canvas, _gtk)) = test_canvas() else { return };
+        if !canvas.can_reduce(false) {
+            eprintln!("no nearest atlas mip pass: skipping");
+            return;
+        }
+        // Every texel different (a wrong offset shows), alpha over its whole range, premultiplied.
+        let (w, h) = (900, 700);
+        let rgba: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                let (x, y) = ((i % w) as u32, (i / w) as u32);
+                let a = ((x * 13 + y * 7) % 256) as u8;
+                let c = |k: u32| (((x * k) ^ (y * (k + 2))) % 256) as u8;
+                [c(5).min(a), c(11).min(a), c(17).min(a), a]
+            })
+            .collect();
+        let stack = crate::doc::LayerStack::from_data(crate::doc::StackData {
+            w: w as i32,
+            h: h as i32,
+            layers: vec![crate::doc::LayerData {
+                name: "test".into(),
+                visible: true,
+                locked: false,
+                opacity: 1.0,
+                pixels: crate::doc::data_from_pixels(w as i32, h as i32, 4, &rgba),
+            }],
+            active: 0,
+        });
+        let side = crate::doc::BUF as usize;
+        let window = stack.tile_render_data(0, 1, 1).expect("a picture").pixels;
+        let picture = window.to_vec();
+        let resident = canvas.alloc(0).unwrap();
+        canvas.upload(&resident, crate::doc::as_bytes(&picture), None);
+        for factor in [2u32, 4, 8, 16] {
+            let want: Vec<u8> = crate::render::downsample_tile(&picture, side, factor as usize, false)
+                .iter()
+                .flat_map(|p| p.to_ne_bytes())
+                .collect();
+            let exp = factor.trailing_zeros() as u8;
+            let (a, b, c) = (canvas.alloc(exp).unwrap(), canvas.alloc(exp).unwrap(), canvas.alloc(exp).unwrap());
+            assert!(canvas.reduce_into(&[a.clone()], &[crate::gpu::TileSource::Pixels(&picture)], factor, false));
+            assert!(canvas.reduce_into(&[b.clone()], &[crate::gpu::TileSource::Window(&window)], factor, false));
+            assert!(canvas.reduce_resident(&[c.clone()], &[resident.clone()], factor, false));
+            for (name, slot) in [("uploaded picture", &a), ("document window", &b), ("resident copy", &c)] {
+                let got = canvas.read_slot(slot).expect("read back");
+                assert_eq!(got.len(), want.len());
+                let differing = got.iter().zip(&want).filter(|(g, w)| g != w).count();
+                assert_eq!(differing, 0, "1/{factor} from the {name}: {differing} bytes differ from the CPU");
+            }
         }
     }
 
@@ -2401,12 +2460,12 @@ mod tests {
                 let got = canvas.read_slot(&slot).expect("read back");
                 assert!(got == want, "tile {tx},{ty} region {region:?} differs");
             }
-            if canvas.can_reduce() {
+            if canvas.can_reduce(true) {
                 for factor in [2u32, 8] {
                     let exp = factor.trailing_zeros() as u8;
                     let (a, b) = (canvas.alloc(exp).unwrap(), canvas.alloc(exp).unwrap());
-                    assert!(canvas.reduce_into(&[a.clone()], &[crate::gpu::TileSource::Pixels(&picture)], factor));
-                    assert!(canvas.reduce_into(&[b.clone()], &[crate::gpu::TileSource::Window(&window)], factor));
+                    assert!(canvas.reduce_into(&[a.clone()], &[crate::gpu::TileSource::Pixels(&picture)], factor, true));
+                    assert!(canvas.reduce_into(&[b.clone()], &[crate::gpu::TileSource::Window(&window)], factor, true));
                     assert!(canvas.read_slot(&a) == canvas.read_slot(&b), "tile {tx},{ty} mip 1/{factor} differs");
                 }
                 let read_back = crate::gpu::lanczos3_downsample_tiles(&[crate::gpu::TileSource::Window(&window)], 4);

@@ -266,6 +266,45 @@ pub fn mip_batch(tiles: u64, us: u64, on_gpu: bool) {
     }
     MIP_TILES.fetch_add(tiles, Relaxed);
     MIP_US.fetch_add(us, Relaxed);
+    if !on_gpu {
+        MIP_CPU_TILES.fetch_add(tiles, Relaxed);
+    }
+}
+
+/// Zoomed-out tiles reduced on the CPU (a subset of the `mip_batch` tiles).
+static MIP_CPU_TILES: AtomicU64 = AtomicU64::new(0);
+
+/// Video memory this process holds right now, as the kernel's DRM fdinfo reports it (Linux;
+/// `drm-total-vram` summed over this process's DRM clients, each counted once). None where the
+/// driver does not report it. Reads a few small /proc files: for benchmarks and logs, not per frame.
+pub fn process_vram_bytes() -> Option<u64> {
+    let mut clients: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    for entry in std::fs::read_dir("/proc/self/fdinfo").ok()?.flatten() {
+        let Ok(text) = std::fs::read_to_string(entry.path()) else { continue };
+        let (mut client, mut vram) = (None, None);
+        for line in text.lines() {
+            let Some((key, value)) = line.split_once(':') else { continue };
+            match key.trim() {
+                "drm-client-id" => client = Some(value.trim().to_string()),
+                "drm-total-vram" => {
+                    let mut parts = value.split_whitespace();
+                    let n: u64 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                    let unit = match parts.next() {
+                        Some("KiB") => 1 << 10,
+                        Some("MiB") => 1 << 20,
+                        Some("GiB") => 1 << 30,
+                        _ => 1,
+                    };
+                    vram = Some(n * unit);
+                }
+                _ => {}
+            }
+        }
+        if let (Some(client), Some(vram)) = (client, vram) {
+            clients.insert(client, vram);
+        }
+    }
+    (!clients.is_empty()).then(|| clients.values().sum())
 }
 
 /// A tile texture was handed to GDK.
@@ -333,6 +372,7 @@ pub struct Totals {
     pub gpu_exec_ns: u64,
     pub mip_tiles: u64,
     pub mip_us: u64,
+    pub mip_cpu_tiles: u64,
     pub tex_uploads: u64,
     pub tex_bytes: u64,
     pub input_us: u64,
@@ -358,6 +398,7 @@ pub fn totals() -> Totals {
         gpu_exec_ns: GPU_EXEC_NS.load(Relaxed),
         mip_tiles: MIP_TILES.load(Relaxed),
         mip_us: MIP_US.load(Relaxed),
+        mip_cpu_tiles: MIP_CPU_TILES.load(Relaxed),
         tex_uploads: TEX_UPLOADS.load(Relaxed),
         tex_bytes: TEX_BYTES.load(Relaxed),
         input_us: INPUT_US.load(Relaxed),

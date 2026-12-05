@@ -288,6 +288,69 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 "#;
 
+/// Hard (nearest) mips for the GPU canvas: each reduced texel is the source's centre sample,
+/// `(x * factor + factor / 2, y * factor + factor / 2)`, as `render::downsample_tile` does on the
+/// CPU. Nothing is filtered, so the stored texels are bit-identical to the CPU reference. This
+/// variant reads uploaded tile pictures (the same source buffer layout as the Lanczos3 passes).
+const NEAREST_INTO_ATLAS_WGSL: &str = r#"
+struct MipParams {
+    src_side: u32,
+    dst_side: u32,
+    factor: u32,
+    tile_count: u32,
+};
+@group(0) @binding(0) var<storage, read> source_pixels: array<u32>;
+@group(0) @binding(1) var atlas: texture_storage_2d_array<rgba8unorm, write>;
+@group(0) @binding(2) var<uniform> mp: MipParams;
+@group(0) @binding(3) var<storage, read> layers: array<u32>;
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let x = id.x;
+    let y = id.y;
+    let tile = id.z;
+    if x >= mp.dst_side || y >= mp.dst_side || tile >= mp.tile_count { return; }
+    let c = mp.factor / 2u;
+    let packed = source_pixels[tile * mp.src_side * mp.src_side + (y * mp.factor + c) * mp.src_side + x * mp.factor + c];
+    let rgba = vec4<f32>(
+        f32(packed & 255u),
+        f32((packed >> 8u) & 255u),
+        f32((packed >> 16u) & 255u),
+        f32((packed >> 24u) & 255u)
+    );
+    textureStore(atlas, vec2<i32>(i32(x), i32(y)), i32(layers[tile]), rgba / 255.0);
+}
+"#;
+
+/// Hard mips reduced GPU to GPU: the centre sample of a resident full-resolution tile (an atlas
+/// level-0 page) stored into a slot of the reduced level. Texels go through the same exact
+/// 0..255 integers as `NEAREST_INTO_ATLAS_WGSL`.
+const NEAREST_ATLAS_TO_ATLAS_WGSL: &str = r#"
+struct MipParams {
+    src_side: u32,
+    dst_side: u32,
+    factor: u32,
+    tile_count: u32,
+};
+@group(0) @binding(0) var source: texture_2d_array<f32>;
+@group(0) @binding(1) var atlas: texture_storage_2d_array<rgba8unorm, write>;
+@group(0) @binding(2) var<uniform> mp: MipParams;
+@group(0) @binding(3) var<storage, read> source_layers: array<u32>;
+@group(0) @binding(4) var<storage, read> layers: array<u32>;
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let x = id.x;
+    let y = id.y;
+    let tile = id.z;
+    if x >= mp.dst_side || y >= mp.dst_side || tile >= mp.tile_count { return; }
+    let c = i32(mp.factor / 2u);
+    let f = i32(mp.factor);
+    let texel = textureLoad(source, vec2<i32>(i32(x) * f + c, i32(y) * f + c), i32(source_layers[tile]), 0);
+    textureStore(atlas, vec2<i32>(i32(x), i32(y)), i32(layers[tile]), round(texel * 255.0) / 255.0);
+}
+"#;
+
 const WORKGROUP: u32 = 16;
 const MAX_CHUNKS_PER_SUBMIT: usize = 16;
 /// Brush submits whose readback may still be on its way before the CPU blocks on the GPU. The
@@ -1057,11 +1120,15 @@ pub(crate) struct GpuContext {
     /// Separable GPU Lanczos3 downsampler used by the canvas mip cache when available.
     mip_horizontal: Option<wgpu::ComputePipeline>,
     mip_vertical: Option<wgpu::ComputePipeline>,
-    /// The vertical pass writing into a GPU canvas atlas page (see `lanczos3_into_atlas`).
+    /// The vertical pass writing into a GPU canvas atlas page (see `mip_into_atlas`).
     mip_vertical_atlas: Option<wgpu::ComputePipeline>,
-    /// The horizontal pass reading from an atlas page (see `lanczos3_atlas_to_atlas`).
+    /// The horizontal pass reading from an atlas page (see `mip_atlas_to_atlas`).
     mip_horizontal_atlas: Option<wgpu::ComputePipeline>,
-    /// Buffers of `lanczos3_into_atlas` (the UI thread's own, apart from the mip worker's).
+    /// Hard (centre-sample) mips written into an atlas page, from uploaded pictures and from
+    /// resident level-0 tiles (see `mip_into_atlas`, `mip_atlas_to_atlas`).
+    nearest_into_atlas: Option<wgpu::ComputePipeline>,
+    nearest_atlas_to_atlas: Option<wgpu::ComputePipeline>,
+    /// Buffers of `mip_into_atlas` (the UI thread's own, apart from the mip worker's).
     atlas_scratch: Mutex<Option<AtlasScratch>>,
     atlas_to_atlas_scratch: Mutex<Option<AtlasToAtlas>>,
     /// Bound when a chunk needs no mask (the binding must still be valid).
@@ -1093,7 +1160,7 @@ struct MipScratch {
     vertical_bindings: wgpu::BindGroup,
 }
 
-/// Buffers of `lanczos3_atlas_to_atlas`.
+/// Buffers of `mip_atlas_to_atlas`.
 struct AtlasToAtlas {
     horizontal: wgpu::Buffer,
     params: wgpu::Buffer,
@@ -1109,7 +1176,8 @@ struct AtlasScratch {
     horizontal: wgpu::Buffer,
     params: wgpu::Buffer,
     layers: wgpu::Buffer,
-    horizontal_bindings: wgpu::BindGroup,
+    /// (None if the Lanczos3 passes are unavailable: only hard mips use the scratch then.)
+    horizontal_bindings: Option<wgpu::BindGroup>,
 }
 
 impl GpuContext {
@@ -1266,6 +1334,31 @@ impl GpuContext {
         let atlas_ok = pollster::block_on(atlas_scope.pop()).is_none() && !mip_error;
         let mip_vertical_atlas = atlas_ok.then_some(mip_vertical_atlas);
         let mip_horizontal_atlas = atlas_ok.then_some(mip_horizontal_atlas);
+        // Hard mips into the atlas: independent of the Lanczos3 passes (a failure here only sends
+        // hard mips back to the CPU, as before).
+        let nearest_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let nearest_pipeline = |label: &str, wgsl: &'static str| {
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(wgsl)),
+            });
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(label),
+                layout: None,
+                module: &module,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let nearest_into_atlas = nearest_pipeline("inku nearest mip into atlas", NEAREST_INTO_ATLAS_WGSL);
+        let nearest_atlas_to_atlas = nearest_pipeline("inku nearest mip atlas-to-atlas", NEAREST_ATLAS_TO_ATLAS_WGSL);
+        let nearest_ok = pollster::block_on(nearest_scope.pop()).is_none();
+        if !nearest_ok {
+            crate::log::warn("GPU nearest mip passes unavailable; hard mips stay on the CPU");
+        }
+        let nearest_into_atlas = nearest_ok.then_some(nearest_into_atlas);
+        let nearest_atlas_to_atlas = nearest_ok.then_some(nearest_atlas_to_atlas);
         // Built here, on the init thread, so the first Blend stroke never waits for a shader compile.
         let smudge = crate::gpu_smudge::Pipelines::new(&device);
         let dummy_mask = Arc::new(make_buffer(&device, "inku empty brush mask", 16, wgpu::BufferUsages::STORAGE));
@@ -1293,6 +1386,8 @@ impl GpuContext {
             mip_vertical,
             mip_vertical_atlas,
             mip_horizontal_atlas,
+            nearest_into_atlas,
+            nearest_atlas_to_atlas,
             atlas_scratch: Mutex::new(None),
             atlas_to_atlas_scratch: Mutex::new(None),
             dummy_mask,
@@ -1411,19 +1506,34 @@ impl GpuContext {
         Some(results)
     }
 
-    /// Whether `lanczos3_into_atlas` can run on this device.
-    pub(crate) fn supports_atlas_mips(&self) -> bool {
-        self.mip_horizontal.is_some() && self.mip_vertical_atlas.is_some()
+    /// Whether `mip_into_atlas` can run on this device for this filter (smooth = Lanczos3,
+    /// otherwise the hard centre sample).
+    pub(crate) fn supports_atlas_mips(&self, smooth: bool) -> bool {
+        if smooth {
+            self.mip_horizontal.is_some() && self.mip_vertical_atlas.is_some()
+        } else {
+            self.nearest_into_atlas.is_some()
+        }
     }
 
-    /// Reduce full-resolution tiles by `factor` with Lanczos3 and write each result straight into
-    /// layer `layers[i]` of `atlas` (a 2D array texture with storage binding, side BUF / factor).
-    /// Only queues the work: nothing is read back and nothing waits, so a canvas frame submitted
-    /// afterwards sees the new texels. False if the device cannot do it (nothing was queued).
-    pub(crate) fn lanczos3_into_atlas(&self, tiles: &[TileSource<'_>], factor: u32, atlas: &wgpu::Texture, layers: &[u32]) -> bool {
-        let (Some(horizontal), Some(vertical)) = (self.mip_horizontal.as_ref(), self.mip_vertical_atlas.as_ref()) else {
+    /// Whether `mip_atlas_to_atlas` can run on this device for this filter.
+    pub(crate) fn supports_atlas_to_atlas(&self, smooth: bool) -> bool {
+        if smooth {
+            self.mip_horizontal_atlas.is_some() && self.mip_vertical_atlas.is_some()
+        } else {
+            self.nearest_atlas_to_atlas.is_some()
+        }
+    }
+
+    /// Reduce full-resolution tiles by `factor` (Lanczos3 if `smooth`, else the hard centre
+    /// sample) and write each result straight into layer `layers[i]` of `atlas` (a 2D array
+    /// texture with storage binding, side BUF / factor). Only queues the work: nothing is read
+    /// back and nothing waits, so a canvas frame submitted afterwards sees the new texels. False
+    /// if the device cannot do it (nothing was queued).
+    pub(crate) fn mip_into_atlas(&self, tiles: &[TileSource<'_>], factor: u32, atlas: &wgpu::Texture, layers: &[u32], smooth: bool) -> bool {
+        if !self.supports_atlas_mips(smooth) {
             return false;
-        };
+        }
         let src_side = crate::doc::BUF as usize;
         if tiles.is_empty() || tiles.len() != layers.len() || factor <= 1 || factor > 16 || !factor.is_power_of_two() {
             return false;
@@ -1441,14 +1551,16 @@ impl GpuContext {
             let horizontal_buf = make_buffer(&self.device, "inku atlas mip horizontal", horizontal_per_tile * BATCH as u64, wgpu::BufferUsages::STORAGE);
             let params = make_buffer(&self.device, "inku atlas mip parameters", std::mem::size_of::<MipParams>() as u64, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
             let layers_buf = make_buffer(&self.device, "inku atlas mip layers", 4 * BATCH as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
-            let horizontal_bindings = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("inku atlas mip horizontal bindings"),
-                layout: &horizontal.get_bind_group_layout(0),
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: source.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: horizontal_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: params.as_entire_binding() },
-                ],
+            let horizontal_bindings = self.mip_horizontal.as_ref().map(|horizontal| {
+                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("inku atlas mip horizontal bindings"),
+                    layout: &horizontal.get_bind_group_layout(0),
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: source.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: horizontal_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 2, resource: params.as_entire_binding() },
+                    ],
+                })
             });
             *guard = Some(AtlasScratch { capacity: BATCH, source, horizontal: horizontal_buf, params, layers: layers_buf, horizontal_bindings });
         }
@@ -1458,16 +1570,39 @@ impl GpuContext {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
             ..Default::default()
         });
-        let vertical_bindings = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("inku atlas mip vertical bindings"),
-            layout: &vertical.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: scratch.horizontal.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&atlas_view) },
-                wgpu::BindGroupEntry { binding: 2, resource: scratch.params.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: scratch.layers.as_entire_binding() },
-            ],
-        });
+        // Smooth: the horizontal pass into the scratch, then the vertical pass into the atlas.
+        // Hard: one pass, source buffer to atlas.
+        let (first, second) = if smooth {
+            let (Some(horizontal), Some(vertical), Some(horizontal_bindings)) =
+                (self.mip_horizontal.as_ref(), self.mip_vertical_atlas.as_ref(), scratch.horizontal_bindings.as_ref())
+            else {
+                return false;
+            };
+            let vertical_bindings = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("inku atlas mip vertical bindings"),
+                layout: &vertical.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: scratch.horizontal.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&atlas_view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: scratch.params.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: scratch.layers.as_entire_binding() },
+                ],
+            });
+            (Some((horizontal, horizontal_bindings.clone())), (vertical, vertical_bindings))
+        } else {
+            let Some(nearest) = self.nearest_into_atlas.as_ref() else { return false };
+            let bindings = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("inku atlas nearest mip bindings"),
+                layout: &nearest.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: scratch.source.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&atlas_view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: scratch.params.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: scratch.layers.as_entire_binding() },
+                ],
+            });
+            (None, (nearest, bindings))
+        };
         let started = std::time::Instant::now();
         for (batch, batch_layers) in tiles.chunks(scratch.capacity).zip(layers.chunks(scratch.capacity)) {
             let count = batch.len();
@@ -1484,16 +1619,16 @@ impl GpuContext {
                 tile_count: count as u32,
             }));
             let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku atlas mip encoder") });
-            {
+            if let Some((horizontal, horizontal_bindings)) = &first {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("inku atlas mip horizontal"), timestamp_writes: None });
                 pass.set_pipeline(horizontal);
-                pass.set_bind_group(0, &scratch.horizontal_bindings, &[]);
+                pass.set_bind_group(0, horizontal_bindings, &[]);
                 pass.dispatch_workgroups((dst_side as u32).div_ceil(8), (src_side as u32).div_ceil(8), count as u32);
             }
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("inku atlas mip vertical"), timestamp_writes: None });
-                pass.set_pipeline(vertical);
-                pass.set_bind_group(0, &vertical_bindings, &[]);
+                pass.set_pipeline(second.0);
+                pass.set_bind_group(0, &second.1, &[]);
                 pass.dispatch_workgroups((dst_side as u32).div_ceil(8), (dst_side as u32).div_ceil(8), count as u32);
             }
             // Submitted per batch: the next batch rewrites the same scratch buffers, and queue
@@ -1505,19 +1640,21 @@ impl GpuContext {
     }
 
     /// Reduce full-resolution tiles that already live on the GPU (layers `src_layers` of atlas
-    /// page `src`) by `factor`, into layers `dst_layers` of page `dst`. Nothing crosses the bus
-    /// but the layer numbers. Only queues the work. False if the device cannot do it.
-    pub(crate) fn lanczos3_atlas_to_atlas(
+    /// page `src`) by `factor` (Lanczos3 if `smooth`, else the hard centre sample), into layers
+    /// `dst_layers` of page `dst`. Nothing crosses the bus but the layer numbers. Only queues the
+    /// work. False if the device cannot do it.
+    pub(crate) fn mip_atlas_to_atlas(
         &self,
         src: &wgpu::Texture,
         src_layers: &[u32],
         factor: u32,
         dst: &wgpu::Texture,
         dst_layers: &[u32],
+        smooth: bool,
     ) -> bool {
-        let (Some(horizontal), Some(vertical)) = (self.mip_horizontal_atlas.as_ref(), self.mip_vertical_atlas.as_ref()) else {
+        if !self.supports_atlas_to_atlas(smooth) {
             return false;
-        };
+        }
         if src_layers.is_empty() || src_layers.len() != dst_layers.len() || factor <= 1 || factor > 16 || !factor.is_power_of_two() {
             return false;
         }
@@ -1536,26 +1673,48 @@ impl GpuContext {
             texture.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() })
         };
         let (src_view, dst_view) = (array_view(src), array_view(dst));
-        let horizontal_bindings = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("inku atlas-to-atlas horizontal bindings"),
-            layout: &horizontal.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&src_view) },
-                wgpu::BindGroupEntry { binding: 1, resource: scratch.horizontal.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: scratch.params.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: scratch.src_layers.as_entire_binding() },
-            ],
-        });
-        let vertical_bindings = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("inku atlas-to-atlas vertical bindings"),
-            layout: &vertical.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: scratch.horizontal.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&dst_view) },
-                wgpu::BindGroupEntry { binding: 2, resource: scratch.params.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: scratch.dst_layers.as_entire_binding() },
-            ],
-        });
+        // Smooth: horizontal pass (atlas to scratch), vertical pass (scratch to atlas). Hard: one
+        // pass, atlas to atlas.
+        let (first, second) = if smooth {
+            let (Some(horizontal), Some(vertical)) = (self.mip_horizontal_atlas.as_ref(), self.mip_vertical_atlas.as_ref()) else {
+                return false;
+            };
+            let horizontal_bindings = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("inku atlas-to-atlas horizontal bindings"),
+                layout: &horizontal.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&src_view) },
+                    wgpu::BindGroupEntry { binding: 1, resource: scratch.horizontal.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: scratch.params.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: scratch.src_layers.as_entire_binding() },
+                ],
+            });
+            let vertical_bindings = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("inku atlas-to-atlas vertical bindings"),
+                layout: &vertical.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: scratch.horizontal.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&dst_view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: scratch.params.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: scratch.dst_layers.as_entire_binding() },
+                ],
+            });
+            (Some((horizontal, horizontal_bindings)), (vertical, vertical_bindings))
+        } else {
+            let Some(nearest) = self.nearest_atlas_to_atlas.as_ref() else { return false };
+            let bindings = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("inku atlas-to-atlas nearest bindings"),
+                layout: &nearest.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&src_view) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&dst_view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: scratch.params.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: scratch.src_layers.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: scratch.dst_layers.as_entire_binding() },
+                ],
+            });
+            (None, (nearest, bindings))
+        };
         let started = std::time::Instant::now();
         for (batch_src, batch_dst) in src_layers.chunks(BATCH).zip(dst_layers.chunks(BATCH)) {
             let count = batch_src.len();
@@ -1568,16 +1727,16 @@ impl GpuContext {
                 tile_count: count as u32,
             }));
             let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku atlas-to-atlas mip") });
-            {
+            if let Some((horizontal, horizontal_bindings)) = &first {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("inku atlas-to-atlas horizontal"), timestamp_writes: None });
                 pass.set_pipeline(horizontal);
-                pass.set_bind_group(0, &horizontal_bindings, &[]);
+                pass.set_bind_group(0, horizontal_bindings, &[]);
                 pass.dispatch_workgroups((dst_side as u32).div_ceil(8), (src_side as u32).div_ceil(8), count as u32);
             }
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("inku atlas-to-atlas vertical"), timestamp_writes: None });
-                pass.set_pipeline(vertical);
-                pass.set_bind_group(0, &vertical_bindings, &[]);
+                pass.set_pipeline(second.0);
+                pass.set_bind_group(0, &second.1, &[]);
                 pass.dispatch_workgroups((dst_side as u32).div_ceil(8), (dst_side as u32).div_ceil(8), count as u32);
             }
             self.queue.submit([encoder.finish()]);

@@ -228,8 +228,7 @@ const DEFAULT_COLOR: (u8, u8, u8) = (18, 18, 20);
 pub(crate) enum FilterMode {
     /// Lanczos3 prefiltering below 100% zoom; hard pixels at 100% and above.
     Smooth,
-    /// Hard pixels at every zoom.
-    #[allow(dead_code)] // a future setting
+    /// Hard pixels at every zoom (a future setting; the benchmark measures it already).
     Nearest,
 }
 
@@ -5879,6 +5878,26 @@ impl InkCanvas {
             st.view_ready = true;
             st.last_size = (w, h);
         }
+        self.queue_draw();
+    }
+
+    /// The zoom that fits the canvas in the window (what `bench_view`'s zoom is relative to).
+    pub fn bench_fit(&self) -> f64 {
+        let st = self.imp().state.borrow();
+        st.exact_fit(self.width(), self.height())
+    }
+
+    /// The canvas's four corners on screen (widget pixels): where a screenshot shows the drawing
+    /// (the living background around it moves on its own and differs from run to run).
+    pub fn bench_canvas_corners(&self) -> [(f64, f64); 4] {
+        let st = self.imp().state.borrow();
+        let (w, h) = (st.doc.width() as f64, st.doc.height() as f64);
+        [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)].map(|(x, y)| st.view.to_screen(x, y))
+    }
+
+    /// Zoomed-out pictures smoothed (Lanczos3 mips, the default) or hard (centre sample).
+    pub fn bench_filter(&self, smooth: bool) {
+        self.imp().state.borrow_mut().filter = if smooth { FilterMode::Smooth } else { FilterMode::Nearest };
         self.queue_draw();
     }
 
