@@ -472,6 +472,7 @@ pub(crate) struct SelectionOverlay {
     /// The selection's coverage (version, view), or a blank 1x1 one.
     mask: (Option<u64>, wgpu::TextureView),
     targets: Vec<Target>,
+    fence: super::FrameFence,
     tick: u64,
 }
 
@@ -611,6 +612,7 @@ impl SelectionOverlay {
             return Err(format!("selection overlay pipeline failed ({error})"));
         }
         Ok(SelectionOverlay {
+            fence: super::FrameFence::new(context.clone()),
             context,
             display,
             full,
@@ -751,7 +753,7 @@ impl SelectionOverlay {
         self.prepare_pulses(&o.pulses);
 
         let index = self.acquire_target(width, height)?;
-        let (device, queue) = (&self.context.device, &self.context.queue);
+        let device = &self.context.device;
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku selection overlay") });
         {
@@ -786,16 +788,13 @@ impl SelectionOverlay {
                 pass.draw(0..6, 0..segs.len() as u32);
             }
         }
-        let submission = queue.submit(Some(encoder.finish()));
+        let commands = encoder.finish();
         if let Some(error) = pollster::block_on(scope.pop()) {
             crate::log::warn(format!("GPU selection overlay failed ({error}); back to the GSK overlay"));
             return None;
         }
-        if device
-            .poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: Some(std::time::Duration::from_millis(250)) })
-            .is_err()
-        {
-            crate::log::warn("GPU selection overlay did not finish in time; back to the GSK overlay");
+        if let Err(why) = self.fence.submit(commands, &self.targets[index]) {
+            crate::log::warn(format!("GPU selection overlay {why}; back to the GSK overlay"));
             return None;
         }
 

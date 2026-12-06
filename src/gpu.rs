@@ -1142,6 +1142,42 @@ pub(crate) struct GpuContext {
     timestamps: bool,
     /// Buffers of the Lanczos3 mip filter, kept from one call to the next (see `MipScratch`).
     mip_scratch: Mutex<Option<MipScratch>>,
+    /// The device was opened with `VK_KHR_external_semaphore_fd`: a submission's end can be
+    /// exported as a sync_file (the GPU canvas fences its shared images with it).
+    pub(crate) sync_fd: bool,
+}
+
+/// Open the device on Vulkan with `VK_KHR_external_semaphore_fd` added to what wgpu enables
+/// (wgpu has no switch for it). None if not Vulkan, the extension is missing, `INKU_GPU_FENCE=0`,
+/// or the device could not be opened this way: the caller opens it the usual way.
+fn open_with_sync_fd(adapter: &wgpu::Adapter, descriptor: &wgpu::DeviceDescriptor<'_>) -> Option<(wgpu::Device, wgpu::Queue)> {
+    use wgpu::hal::api::Vulkan;
+    if matches!(std::env::var("INKU_GPU_FENCE").as_deref(), Ok("0")) {
+        return None;
+    }
+    // SAFETY: the hal adapter is only used to open a device with wgpu's own extension list plus
+    // one more, which wgpu then wraps (`create_device_from_hal`) with the same descriptor.
+    unsafe {
+        let open = {
+            let hal_adapter = adapter.as_hal::<Vulkan>()?;
+            if !hal_adapter.physical_device_capabilities().supports_extension(ash::khr::external_semaphore_fd::NAME) {
+                return None;
+            }
+            hal_adapter
+                .open_with_callback(
+                    descriptor.required_features,
+                    &descriptor.required_limits,
+                    &descriptor.memory_hints,
+                    Some(Box::new(|args: wgpu::hal::vulkan::CreateDeviceCallbackArgs<'_, '_, '_>| {
+                        if !args.extensions.contains(&ash::khr::external_semaphore_fd::NAME) {
+                            args.extensions.push(ash::khr::external_semaphore_fd::NAME);
+                        }
+                    })),
+                )
+                .ok()?
+        };
+        adapter.create_device_from_hal::<Vulkan>(open, descriptor).ok()
+    }
 }
 
 /// Scratch buffers and bindings of the GPU mip filter. Zooming asks for batches of 16 tiles many
@@ -1221,13 +1257,18 @@ impl GpuContext {
         }
         // Timestamp queries are optional: they only feed the performance overlay's "exec" figure.
         let timestamps = adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
-        let (device, queue) = match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        let descriptor = wgpu::DeviceDescriptor {
             label: Some("inku brush compute device"),
             required_features: if timestamps { wgpu::Features::TIMESTAMP_QUERY } else { wgpu::Features::empty() },
             required_limits: adapter_limits,
             ..Default::default()
-        })) {
-            Ok(device_queue) => device_queue,
+        };
+        let opened = match open_with_sync_fd(&adapter, &descriptor) {
+            Some(device_queue) => Ok((device_queue, true)),
+            None => pollster::block_on(adapter.request_device(&descriptor)).map(|dq| (dq, false)),
+        };
+        let ((device, queue), sync_fd) = match opened {
+            Ok(opened) => opened,
             Err(error) => {
                 crate::log::warn(format!("GPU brush device request failed ({error}); using CPU brush engine"));
                 return None;
@@ -1396,6 +1437,7 @@ impl GpuContext {
             max_slots,
             timestamps,
             mip_scratch: Mutex::new(None),
+            sync_fd,
         })
     }
 

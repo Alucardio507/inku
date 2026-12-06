@@ -10,7 +10,7 @@ Keep the hand-written part under 20 lines. Only the map is auto-generated (`scri
 - CPU reference twins: gpu_fx↔effects, gpu↔stroke (dabs), gpu_smudge↔stroke::Smudge. Change both.
 - WGSL shaders are inline `const ..._WGSL` strings in `gpu*.rs` (+ `gpu_canvas/selection.rs`).
 - Build/test: `cargo build`, `cargo test` (dev is opt-level 3). Needs GTK >= 4.16 + libjxl (Nix `flake.nix`).
-- Env: `INKU_GPU=0` CPU brush, `INKU_BLEND_CPU=1` CPU blend, `INKU_GPU_CANVAS=0` no GPU compositor, `INKU_FULL_RESIDENCY=0` tiled residency only.
+- Env: `INKU_GPU=0` CPU brush, `INKU_BLEND_CPU=1` CPU blend, `INKU_GPU_CANVAS=0` no GPU compositor, `INKU_GPU_FENCE=0` CPU waits for each frame (no dmabuf fence), `INKU_FULL_RESIDENCY=0` tiled residency only.
 - Perf/rendering changes: `scripts/bench.sh -b HEAD [scenarios]` (A/B vs HEAD: 3 interleaved pinned runs a side; `-U` capped+uncapped, `-B 'K=V'` A/B an env flag, `-p` plan, `-l` list, `-h` all). Prints only the verdict; the rest stays in its session dir (`results.tsv`, `compare.tsv`, `frames/`, shot diffs): grep it, never cat. Details: `head -70 src/bench.rs`.
 - Debug log: Settings > Diagnostic log → `~/.cache/inku/inku.log`.
 

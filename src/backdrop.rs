@@ -211,6 +211,7 @@ struct Gpu {
 struct Shared {
     display: gdk::Display,
     targets: Vec<crate::gpu_canvas::Target>,
+    fence: crate::gpu_canvas::FrameFence,
     tick: u64,
 }
 
@@ -260,7 +261,7 @@ impl Gpu {
             crate::log::warn(format!("living background off: {error}"));
             return None;
         }
-        let shared = Shared::new(&ctx.device);
+        let shared = Shared::new(&ctx);
         Some(Gpu { ctx, pipeline, uniforms, bind, target: None, slots: Vec::new(), serial: 0, shared })
     }
 
@@ -276,9 +277,9 @@ impl Gpu {
         self.ctx.queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(uniforms));
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku backdrop") });
         draw_pass(&mut encoder, &target.view, &self.pipeline, &self.bind);
-        let submission = self.ctx.queue.submit(Some(encoder.finish()));
-        // GTK reads the image as soon as it has the texture: it must be finished.
-        device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: Some(std::time::Duration::from_millis(250)) }).ok()?;
+        // GTK reads the image as soon as it has the texture: it must be finished (fenced on the
+        // GPU, or waited for: `FrameFence`).
+        shared.fence.submit(encoder.finish(), target).ok()?;
         target.hand_to_gtk(&shared.display, shared.tick).ok()
     }
 
@@ -368,7 +369,8 @@ impl Gpu {
 
 impl Shared {
     /// Shared images, if GTK can import linear half-float dmabufs and the device can make them.
-    fn new(device: &wgpu::Device) -> Option<Shared> {
+    fn new(ctx: &Arc<GpuContext>) -> Option<Shared> {
+        let device = &ctx.device;
         use crate::gpu_canvas::{SharedFormat, create_target};
         if std::env::var_os("INKU_GPU_CANVAS").is_some_and(|v| v == "0") {
             return None;
@@ -384,7 +386,7 @@ impl Shared {
             return None;
         }
         match create_target(device, 16, 16, SharedFormat::RGBA16F) {
-            Ok(probe) => Some(Shared { display, targets: vec![probe], tick: 0 }),
+            Ok(probe) => Some(Shared { display, targets: vec![probe], fence: crate::gpu_canvas::FrameFence::new(ctx.clone()), tick: 0 }),
             Err(e) => {
                 crate::log::note(format!("living background: no shared images ({e}); reading pictures back"));
                 None

@@ -168,6 +168,15 @@ enum Action {
     Wheel(bool),
     /// Draw strokes of `size` px with `tool`.
     Stroke(Tool, f64),
+    /// One stroke of `size` px held down for the whole scenario, let go at the very end: the
+    /// steady per-frame cost of a long stroke, and one big release.
+    StrokeLong(Tool, f64),
+    /// `Stroke` with the view on the canvas's left edge: the strokes cross it, painting the
+    /// border tiles (whose clamped gutters the GPU stroke path leaves to the readback).
+    StrokeEdge(Tool, f64),
+    /// The whole canvas selected, holding still: the marching ants (the shader-drawn selection
+    /// overlay, a shared image of its own every frame) over a static canvas.
+    Ants,
     /// Hold still in this orientation (degrees, mirror x, mirror y) and save a screenshot of the
     /// canvas at the end (to `INKU_BENCH_SHOTS`, a directory), to compare renderers pixel by pixel.
     Shot(f64, bool, bool),
@@ -226,6 +235,9 @@ const SCENARIOS: &[Scenario] = &[
     Scenario { name: "stroke-zoomed", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 4.0, action: Action::Stroke(Tool::Pen, 60.0) },
     Scenario { name: "eraser-large", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::Stroke(Tool::Eraser, 400.0) },
     Scenario { name: "blend", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::Stroke(Tool::Blend, 160.0) },
+    Scenario { name: "stroke-long", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::StrokeLong(Tool::Pen, 320.0) },
+    Scenario { name: "stroke-edge", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::StrokeEdge(Tool::Pen, 320.0) },
+    Scenario { name: "ants", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::Ants },
     Scenario { name: "fullscreen-6", canvas: 4096, layers: 6, seconds: 3.0, zoom_rel: 2.6, action: Action::PanFullscreen },
     Scenario { name: "transform", canvas: 4096, layers: 6, seconds: 3.0, zoom_rel: 1.0, action: Action::Transform },
     Scenario { name: "roll", canvas: 4096, layers: 6, seconds: 3.0, zoom_rel: 1.4, action: Action::Roll },
@@ -491,6 +503,8 @@ struct Run {
     report: String,
     /// Stroke state: whether the pen is down, and the scripted path parameter.
     pen_down: bool,
+    /// The canvas has the selection `Action::Ants` made (dropped before any other scenario).
+    selected: bool,
     stroke_t: f64,
     stroke_no: u32,
     pending_input_ms: Option<f32>,
@@ -670,15 +684,27 @@ impl Run {
                 canvas.bench_orient(angle, fx, fy);
                 canvas.bench_view(sc.zoom_rel, 0.37, 0.43);
             }
+            Action::StrokeEdge(..) => {
+                canvas.bench_orient(0.0, false, false);
+                canvas.bench_view(sc.zoom_rel, 0.02, 0.5);
+            }
             _ => {
                 canvas.bench_orient(0.0, false, false);
                 canvas.bench_view(sc.zoom_rel, 0.5, 0.5);
             }
         }
+        // (A selection blocks the GPU stroke path: only `Ants` has one.)
+        if matches!(sc.action, Action::Ants) {
+            canvas.select_all();
+            self.selected = true;
+        } else if self.selected {
+            canvas.deselect();
+            self.selected = false;
+        }
         if let Action::StrokeShot(size) = sc.action {
             canvas.bench_tool(Tool::Pen, size);
             canvas.set_color((240, 170, 30));
-        } else if let Action::Stroke(tool, size) = sc.action {
+        } else if let Action::Stroke(tool, size) | Action::StrokeLong(tool, size) | Action::StrokeEdge(tool, size) = sc.action {
             canvas.bench_tool(tool, size);
         } else {
             canvas.bench_tool(Tool::Pen, 24.0);
@@ -713,7 +739,7 @@ impl Run {
         let (w, h) = (canvas.width() as f64, canvas.height() as f64);
         let (cx, cy) = (w * 0.5, h * 0.5);
         match sc.action {
-            Action::Static | Action::Shot(..) | Action::FileIo => canvas.queue_draw(),
+            Action::Static | Action::Shot(..) | Action::FileIo | Action::Ants => canvas.queue_draw(),
             Action::LayerMenu => {
                 canvas.queue_draw();
                 // (time, what to do, label of the screenshot taken just before the next step)
@@ -995,10 +1021,11 @@ impl Run {
                 let zoom = (phase * 1.6).exp() * sc.zoom_rel;
                 canvas.bench_view(zoom, 0.5 + 0.05 * (t * 0.7).sin(), 0.5);
             }
-            Action::Stroke(..) => {
-                // Strokes of 0.8 s with a short lift between them.
-                const LEN: f64 = 0.8;
-                let cycle = t % (LEN + 0.1);
+            Action::Stroke(..) | Action::StrokeEdge(..) | Action::StrokeLong(..) => {
+                // Strokes of 0.8 s with a short lift between them (a long one: all but the end).
+                let long = matches!(sc.action, Action::StrokeLong(..));
+                let len = if long { (sc.seconds * stretch() - 0.15).max(0.2) } else { 0.8 };
+                let cycle = if long { t } else { t % (len + 0.1) };
                 let path = |s: f64| {
                     let k = self.stroke_no as f64 * 0.7;
                     (
@@ -1007,7 +1034,7 @@ impl Run {
                         0.35 + 0.6 * (s * 5.0).sin().abs(),
                     )
                 };
-                if cycle < LEN {
+                if cycle < len {
                     if !self.pen_down {
                         let (x, y, p) = path(t);
                         canvas.bench_press(x, y, p);
@@ -1572,6 +1599,9 @@ impl std::fmt::Debug for ActionName {
             Action::Wheel(false) => write!(f, "wheel zoom bursts, gliding"),
             Action::Wheel(true) => write!(f, "wheel zoom bursts, screenshot mid-glide"),
             Action::Stroke(tool, size) => write!(f, "{} strokes, {size:.0} px", tool.label()),
+            Action::StrokeLong(tool, size) => write!(f, "{} one long stroke, {size:.0} px", tool.label()),
+            Action::StrokeEdge(tool, size) => write!(f, "{} strokes across the canvas edge, {size:.0} px", tool.label()),
+            Action::Ants => write!(f, "whole canvas selected: marching ants"),
             Action::Shot(angle, fx, fy) => write!(f, "screenshot, turned {angle:.0}°, mirrored {fx}/{fy}"),
             Action::PanFullscreen => write!(f, "pan, fullscreen"),
             Action::Transform => write!(f, "transform drag"),
@@ -1817,6 +1847,7 @@ const KNOWN_VARS: &[&str] = &[
     "INKU_FX_TEST_VERBOSE",
     "INKU_GPU",
     "INKU_GPU_CANVAS",
+    "INKU_GPU_FENCE",
     "INKU_GPU_MIN_BRUSH",
     "INKU_GPU_STROKES",
     "INKU_SHOWCASE",
@@ -1968,6 +1999,7 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
         pen_down: false,
         stroke_t: 0.0,
         stroke_no: 0,
+        selected: false,
         pending_input_ms: None,
         frame_begin: None,
         totals_before: crate::perf::totals(),

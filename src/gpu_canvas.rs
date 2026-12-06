@@ -860,6 +860,158 @@ max: usize,
     Some(targets.len() - 1)
 }
 
+// ---- frame fences ------------------------------------------------------------------------------
+
+/// How a frame's shared image is made safe for GTK to read without the CPU waiting for the GPU:
+/// the end of the frame's GPU work is exported as a sync_file and attached to the image's dmabuf
+/// as a write fence (`DMA_BUF_IOCTL_IMPORT_SYNC_FILE`). GTK's renderer waits for the image's
+/// fences before reading it (GSK Vulkan imports them as a semaphore; GL drivers sync
+/// implicitly), so the wait moves from this thread to the GPU.
+///
+/// Ordering: the semaphore is armed *after* the frame's own submit and carried by an empty
+/// submit, because the hal signal list is queue-wide and another thread (the mip worker, an
+/// effect) may submit in between. wgpu serialises submits, so whichever submit picks it up is
+/// ordered after the frame's commands, and the fence never fires before they are done.
+///
+/// Safety net: the previous fenced submission is waited for (normally long finished) at the
+/// next frame, so a hung or lost GPU is still caught, one frame late, and the caller falls back
+/// as before. Without the extension, or once anything in the chain fails (logged once), the CPU
+/// waits for each frame as it used to. `INKU_GPU_FENCE=0` forces that.
+pub(crate) struct FrameFence {
+    context: Arc<GpuContext>,
+    semaphore: Option<(vk::Semaphore, ash::khr::external_semaphore_fd::Device)>,
+    previous: Option<wgpu::SubmissionIndex>,
+}
+
+impl FrameFence {
+    pub(crate) fn new(context: Arc<GpuContext>) -> Self {
+        let semaphore = if context.sync_fd { Self::make_semaphore(&context.device) } else { None };
+        FrameFence { context, semaphore, previous: None }
+    }
+
+    /// Whether frames are fenced on the GPU (false: the CPU waits for each one).
+    pub(crate) fn on(&self) -> bool {
+        self.semaphore.is_some()
+    }
+
+    fn make_semaphore(device: &wgpu::Device) -> Option<(vk::Semaphore, ash::khr::external_semaphore_fd::Device)> {
+        use wgpu::hal::api::Vulkan;
+        // SAFETY: a semaphore is created on wgpu's own raw device, which the context keeps alive
+        // for as long as this fence (it holds the context); it is destroyed in `Drop`.
+        unsafe {
+            let hal_device = device.as_hal::<Vulkan>()?;
+            if !hal_device.enabled_device_extensions().contains(&ash::khr::external_semaphore_fd::NAME) {
+                return None;
+            }
+            let instance = hal_device.shared_instance().raw_instance();
+            let raw = hal_device.raw_device();
+            let props = {
+                let mut props = vk::ExternalSemaphoreProperties::default();
+                let info = vk::PhysicalDeviceExternalSemaphoreInfo::default().handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
+                instance.get_physical_device_external_semaphore_properties(hal_device.raw_physical_device(), &info, &mut props);
+                props
+            };
+            if !props.external_semaphore_features.contains(vk::ExternalSemaphoreFeatureFlags::EXPORTABLE) {
+                return None;
+            }
+            let mut export = vk::ExportSemaphoreCreateInfo::default().handle_types(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
+            let info = vk::SemaphoreCreateInfo::default().push_next(&mut export);
+            let semaphore = raw.create_semaphore(&info, None).ok()?;
+            let fns = ash::khr::external_semaphore_fd::Device::new(instance, raw);
+            Some((semaphore, fns))
+        }
+    }
+
+    /// Submit `commands` (which draw into `target`) so that GTK may read the image as soon as
+    /// it is handed over. Err: the GPU path must be given up (as the CPU wait's timeout did).
+    pub(crate) fn submit(&mut self, commands: wgpu::CommandBuffer, target: &Target) -> Result<(), &'static str> {
+        let context = self.context.clone();
+        let (device, queue) = (&context.device, &context.queue);
+        if let Some(previous) = self.previous.take()
+            && device.poll(wgpu::PollType::Wait { submission_index: Some(previous), timeout: Some(WAIT_LIMIT) }).is_err()
+        {
+            return Err("an earlier frame did not finish in time");
+        }
+        let submission = queue.submit(Some(commands));
+        if let Some((semaphore, fns)) = self.semaphore.as_ref() {
+            let waited = std::time::Instant::now();
+            match Self::fence(queue, *semaphore, fns).filter(|sync| attach_write_fence(&target.fd, sync)) {
+                Some(_) => {
+                    crate::perf::canvas_composite(waited.elapsed().as_micros() as u64);
+                    self.previous = Some(submission);
+                    return Ok(());
+                }
+                None => {
+                    crate::log::warn("GPU frame fences failed (sync_file export or dmabuf import); the CPU waits for each frame from now on");
+                    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                    self.drop_semaphore();
+                }
+            }
+        }
+        let waited = std::time::Instant::now();
+        if device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: Some(WAIT_LIMIT) }).is_err() {
+            return Err("did not finish in time");
+        }
+        crate::perf::canvas_composite(waited.elapsed().as_micros() as u64);
+        Ok(())
+    }
+
+    /// Arm the semaphore, carry it with an empty submit, export it as a sync_file.
+    fn fence(queue: &wgpu::Queue, semaphore: vk::Semaphore, fns: &ash::khr::external_semaphore_fd::Device) -> Option<OwnedFd> {
+        use wgpu::hal::api::Vulkan;
+        // SAFETY: the semaphore belongs to this device, has no pending signal (each one is
+        // exported, which with SYNC_FD's copy transference resets it), and is signalled by the
+        // very next submit on the queue, which `queue.submit` below guarantees.
+        unsafe {
+            queue.as_hal::<Vulkan>()?.add_signal_semaphore(semaphore, None);
+        }
+        queue.submit(std::iter::empty());
+        let info = vk::SemaphoreGetFdInfoKHR::default().semaphore(semaphore).handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
+        // SAFETY: the semaphore has a submitted signal operation (the submit above returned).
+        let fd = unsafe { fns.get_semaphore_fd(&info) }.ok()?;
+        if fd < 0 {
+            // (-1: already signalled. Nothing to wait for; a dmabuf import needs a real fd.)
+            return None;
+        }
+        // SAFETY: the driver handed us a new fd, ours from here.
+        Some(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    fn drop_semaphore(&mut self) {
+        use wgpu::hal::api::Vulkan;
+        if let Some((semaphore, _)) = self.semaphore.take() {
+            // SAFETY: the device is idle for it (callers waited, or every export consumed its signal).
+            unsafe {
+                if let Some(hal_device) = self.context.device.as_hal::<Vulkan>() {
+                    hal_device.raw_device().destroy_semaphore(semaphore, None);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for FrameFence {
+    fn drop(&mut self) {
+        let _ = self.context.device.poll(wgpu::PollType::wait_indefinitely());
+        self.drop_semaphore();
+    }
+}
+
+/// Attach `sync` to the dmabuf as a write fence: readers that sync implicitly (GTK) wait for it.
+fn attach_write_fence(dmabuf: &OwnedFd, sync: &OwnedFd) -> bool {
+    #[repr(C)]
+    struct ImportSyncFile {
+        flags: u32,
+        fd: i32,
+    }
+    const DMA_BUF_SYNC_WRITE: u32 = 2;
+    // _IOW('b', 3, struct dma_buf_import_sync_file)
+    const DMA_BUF_IOCTL_IMPORT_SYNC_FILE: libc::c_ulong = 0x4008_6203;
+    let request = ImportSyncFile { flags: DMA_BUF_SYNC_WRITE, fd: sync.as_raw_fd() };
+    // SAFETY: a valid dmabuf fd and a correctly laid out request; the kernel only reads it.
+    unsafe { libc::ioctl(dmabuf.as_raw_fd(), DMA_BUF_IOCTL_IMPORT_SYNC_FILE as _, &request) == 0 }
+}
+
 // ---- the compositor ---------------------------------------------------------------------------
 
 /// An affine map: `p' = (m[0], m[1]) * p.x + (m[2], m[3]) * p.y + t`.
@@ -1061,6 +1213,8 @@ pub(crate) struct GpuCanvas {
     /// The shader-drawn selection overlay, made on first use (`overlay_failed`: it cannot be).
     overlay: Option<SelectionOverlay>,
     overlay_failed: bool,
+    /// Makes each frame's image safe for GTK to read (see `FrameFence`).
+    fence: FrameFence,
 }
 
 /// One staged upload: the rectangle (x, y, w, h) of `slot`, whose rows start at `offset` in the
@@ -1084,7 +1238,10 @@ impl GpuCanvas {
     pub(crate) fn new() -> Option<GpuCanvas> {
         match Self::try_new() {
             Ok(canvas) => {
-                crate::log::info("GPU canvas compositor on: tiles composited by wgpu, shown as one dmabuf texture");
+                crate::log::info(format!(
+                    "GPU canvas compositor on: tiles composited by wgpu, shown as one dmabuf texture ({})",
+                    if canvas.fence.on() { "frames fenced on the GPU" } else { "the CPU waits for each frame" }
+                ));
                 Some(canvas)
             }
             Err(reason) => {
@@ -1297,6 +1454,7 @@ impl GpuCanvas {
             format!("{}; a full-resolution atlas tile takes {} KiB", crate::perf::format_bytes(device_local), level0_layer_bytes >> 10),
         );
         Ok(GpuCanvas {
+            fence: FrameFence::new(context.clone()),
             context,
             display,
             pipeline,
@@ -1991,18 +2149,17 @@ impl GpuCanvas {
                 composite(&mut pass, &draws);
             }
         }
-        let submission = queue.submit(Some(encoder.finish()));
+        let commands = encoder.finish();
         if let Some(error) = pollster::block_on(scope.pop()) {
             crate::log::warn(format!("GPU canvas frame failed ({error}); back to the GSK tile path"));
             return None;
         }
-        // GTK reads the image as soon as it has the texture: the composite must be finished.
-        let waited = std::time::Instant::now();
-        if device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: Some(WAIT_LIMIT) }).is_err() {
-            crate::log::warn("GPU canvas frame did not finish in time; back to the GSK tile path");
+        // GTK reads the image as soon as it has the texture: the composite must be finished
+        // first (fenced on the GPU, or waited for here: `FrameFence`).
+        if let Err(why) = self.fence.submit(commands, &self.targets[target_index]) {
+            crate::log::warn(format!("GPU canvas frame {why}; back to the GSK tile path"));
             return None;
         }
-        crate::perf::canvas_composite(waited.elapsed().as_micros() as u64);
 
         let target = &mut self.targets[target_index];
         match target.hand_to_gtk(&self.display, self.tick) {
@@ -2808,5 +2965,87 @@ pub(crate) mod tests {
         // Nothing changed: the same texture comes back without drawing again.
         let again = canvas.render(view, &frame).unwrap();
         assert_eq!(again, texture);
+    }
+
+    /// The frame's image carries a write fence (what GTK waits for before reading it) that
+    /// fires only once the frame's GPU work is done, and the pixels are complete by then.
+    #[test]
+    fn frames_are_fenced_on_the_shared_image() {
+        let Some((mut canvas, _gtk)) = test_canvas() else { return };
+        if !canvas.fence.on() {
+            assert!(!canvas.context.sync_fd || std::env::var("INKU_GPU_FENCE").is_ok_and(|v| v == "0"), "the device can fence but the canvas does not");
+            eprintln!("no sync_file semaphores here: frames are waited for on the CPU; skipping");
+            return;
+        }
+        let side = crate::doc::BUF as usize;
+        let tile = canvas.alloc(0).unwrap();
+        canvas.upload(&tile, &(0..side * side).flat_map(|_| [10u8, 200, 30, 255]).collect::<Vec<u8>>(), None);
+        let quad = [0.0, 0.0, 2048.0, 2048.0];
+        let clip = [0.0, 0.0, 2048.0, 2048.0];
+        for round in 0..3 {
+            // Many layers over a big image: GPU work that takes a while.
+            let layers = (0..24).map(|_| (0.9, vec![(tile.clone(), clip, quad)])).collect();
+            let frame = Frame { layers, space: None, float: None, finish: None };
+            let size = 2048.0 + round as f32;
+            let view = FrameView { size: (size, size), scale: 1.0, turn: (1.0, 0.0), flip: (1.0, 1.0), linear: false };
+            let texture = canvas.render(view, &frame).expect("composite");
+            let done = Arc::new(AtomicBool::new(false));
+            let flag = done.clone();
+            canvas.context.queue.on_submitted_work_done(move || flag.store(true, Ordering::Release));
+            let index = canvas.targets.iter().position(|t| t.busy.load(Ordering::Acquire) && t.width == texture.width() as u32).unwrap();
+            // What a reader gets from the dmabuf: its write fences.
+            #[repr(C)]
+            struct ExportSyncFile {
+                flags: u32,
+                fd: i32,
+            }
+            let mut request = ExportSyncFile { flags: 1 /* DMA_BUF_SYNC_READ */, fd: -1 };
+            let result = unsafe { libc::ioctl(canvas.targets[index].fd.as_raw_fd(), 0xC008_6202 as libc::c_ulong as _, &mut request) };
+            assert!(result == 0 && request.fd >= 0, "no fence to export from the frame's dmabuf");
+            let sync = unsafe { OwnedFd::from_raw_fd(request.fd) };
+            let mut poll = libc::pollfd { fd: sync.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            assert!(unsafe { libc::poll(&mut poll, 1, 2000) } > 0, "the frame's fence never fired");
+            // Fired: the frame's submissions are complete (wgpu sees them done without waiting).
+            let _ = canvas.context.device.poll(wgpu::PollType::Poll);
+            assert!(done.load(Ordering::Acquire), "the fence fired before the frame's GPU work was done");
+            let pixels = canvas.read_target(index);
+            let at = |x: usize, y: usize| &pixels[(y * size as usize + x) * 4..(y * size as usize + x) * 4 + 4];
+            assert_eq!(at(1000, 1000), &[10, 200, 30, 255]);
+        }
+    }
+
+    /// Measurement, not a check (`cargo test error_scope_cost -- --ignored --nocapture`): what
+    /// the per-frame validation scope costs the UI thread, alone and around a frame-sized encode.
+    #[test]
+    #[ignore]
+    fn error_scope_cost() {
+        let Some((canvas, _gtk)) = test_canvas() else { return };
+        let device = &canvas.context.device;
+        let n = 200_000;
+        for round in 0..3 {
+            let t = std::time::Instant::now();
+            for _ in 0..n {
+                let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+                assert!(pollster::block_on(scope.pop()).is_none());
+            }
+            let scope_ns = t.elapsed().as_nanos() as f64 / n as f64;
+            // A frame-like encode (an encoder and an empty render-free pass), with and without the scope.
+            let m = 20_000;
+            let encode = |scoped: bool| {
+                let t = std::time::Instant::now();
+                for _ in 0..m {
+                    let scope = scoped.then(|| device.push_error_scope(wgpu::ErrorFilter::Validation));
+                    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+                    drop(encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes: None }));
+                    drop(encoder.finish());
+                    if let Some(scope) = scope {
+                        assert!(pollster::block_on(scope.pop()).is_none());
+                    }
+                }
+                t.elapsed().as_nanos() as f64 / m as f64
+            };
+            let (bare, scoped) = (encode(false), encode(true));
+            eprintln!("round {round}: push+pop {scope_ns:.0} ns; encode {bare:.0} ns bare, {scoped:.0} ns scoped (+{:.0} ns)", scoped - bare);
+        }
     }
 }
