@@ -1873,16 +1873,13 @@ impl Smudge {
         Some(Job { stamp, ops: OP_RESAMPLE, read: IRect::EMPTY })
     }
 
-    /// One stamp as a GPU job: the same bookkeeping as `stamp` (how far the brush has moved, how
-    /// much paint is exchanged), none of the pixel work.
-    fn plan_stamp(&mut self, st: &Style, x: f64, y: f64, strength: f32, e: f64) -> Option<Job> {
-        let Some(fp) = self.footprint(x, y) else {
-            self.last = (x, y);
-            return None;
-        };
-        let (mdx, mdy) = (x - self.last.0, y - self.last.1);
-        let prev = grid_origin(self.last.0, self.last.1, self.g, self.cell);
-        self.last = (x, y);
+    /// The paint exchange of a stamp after the brush moved by `(mdx, mdy)`: the direction of
+    /// travel, and the shares of the carried paint (`carry_share`) and of the brush colour
+    /// (`colour_share`) this stamp exchanges. The CPU `stamp` and the GPU `plan_stamp` both use it.
+    ///
+    /// Sampling at every stamp is wasteful for a large brush: its footprint has barely moved. The
+    /// skipped travel is accumulated and makes one equivalent colour exchange at the next sample.
+    fn exchange(&mut self, st: &Style, mdx: f64, mdy: f64, e: f64) -> ((f64, f64), f32, f32) {
         let travelled = mdx.hypot(mdy);
         let dir = if travelled > 1e-9 { (mdx / travelled, mdy / travelled) } else { (0.0, 0.0) };
         let pickup_travel = if self.kind == SmudgeKind::Soften {
@@ -1902,6 +1899,20 @@ impl Smudge {
         };
         let share = carry_share(st.pickup, st.length, pickup_travel);
         let colour = colour_share(st.colour, pickup_travel);
+        (dir, share, colour)
+    }
+
+    /// One stamp as a GPU job: the same bookkeeping as `stamp` (how far the brush has moved, how
+    /// much paint is exchanged), none of the pixel work.
+    fn plan_stamp(&mut self, st: &Style, x: f64, y: f64, strength: f32, e: f64) -> Option<Job> {
+        let Some(fp) = self.footprint(x, y) else {
+            self.last = (x, y);
+            return None;
+        };
+        let (mdx, mdy) = (x - self.last.0, y - self.last.1);
+        let prev = grid_origin(self.last.0, self.last.1, self.g, self.cell);
+        self.last = (x, y);
+        let (dir, share, colour) = self.exchange(st, mdx, mdy, e);
         let mut stamp = self.base_stamp(st, x, y, fp, strength, e);
         stamp.pos[2] = mdx as f32;
         stamp.pos[3] = mdy as f32;
@@ -2124,27 +2135,7 @@ impl Smudge {
             coverage(st, &d, self.size, fp, &mut self.mask, &mut self.cov);
         }
 
-        // Sampling at every stamp is wasteful for a large brush: its footprint has barely moved.
-        // Accumulate the skipped travel and make one equivalent colour exchange at the next sample.
-        let travelled = mdx.hypot(mdy);
-        let dir = if travelled > 1e-9 { (mdx / travelled, mdy / travelled) } else { (0.0, 0.0) };
-        let pickup_travel = if self.kind == SmudgeKind::Soften {
-            self.pickup_travel = 0.0;
-            0.0
-        } else {
-            self.pickup_travel += travelled / self.size.max(1) as f64;
-            // Mix's one colour is cheap to sample, and sampling it in coarse steps leaves bands.
-            let sample_every = if self.kind == SmudgeKind::Mix { 0.0 } else { pickup_interval(self.size, st.length, e) };
-            if self.pickup_travel + 1e-12 >= sample_every {
-                let accumulated = self.pickup_travel;
-                self.pickup_travel = 0.0;
-                accumulated
-            } else {
-                0.0
-            }
-        };
-        let share = carry_share(st.pickup, st.length, pickup_travel);
-        let colour = colour_share(st.colour, pickup_travel);
+        let (dir, share, colour) = self.exchange(st, mdx, mdy, e);
         let ink = self.space.to_work(st.pixel);
         let kind = self.kind;
         let mut sb = fp; // the part of the region the soften blur was made for
