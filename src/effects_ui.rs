@@ -403,6 +403,42 @@ fn one_line(name: &gtk::Label, control: &impl IsA<gtk::Widget>) -> gtk::Box {
     row
 }
 
+/// The cell of a slider and its number: the name and the number share a line, the slider has the
+/// cell's whole width under it. `spin` shares the slider's adjustment, its text formatting
+/// (`connect_output` / `connect_input`) already connected.
+fn slider_cell(label: &str, scale: &gtk::Scale, spin: &gtk::SpinButton) -> gtk::Box {
+    spin.set_width_chars(5);
+    gtk::prelude::EditableExt::set_alignment(spin, 0.5); // the number centred in its box
+    spin.set_valign(gtk::Align::Center);
+    // Enter in the box takes the number, and hands the keyboard back (so the next Enter applies).
+    spin.connect_activate(|s| {
+        if let Some(root) = s.root() {
+            root.set_focus(None::<&gtk::Widget>);
+        }
+    });
+    spin.update();
+    // No arrows (the slider does that job): hide the buttons themselves. (Shrinking their icons
+    // to 0px in CSS makes GTK complain about every icon lookup.)
+    let mut child = spin.first_child();
+    while let Some(w) = child {
+        child = w.next_sibling();
+        if !w.is::<gtk::Text>() {
+            w.set_visible(false);
+        }
+    }
+    spin.set_halign(gtk::Align::End);
+    let head = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    head.set_size_request(-1, 24);
+    head.append(&name_label(label));
+    head.append(spin);
+    let row = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    row.set_size_request(CELL_W, -1);
+    row.set_valign(gtk::Align::Start);
+    row.append(&head);
+    row.append(scale);
+    row
+}
+
 fn build_field(def: &'static ParamDef, start: Value, min_side: f64) -> Field {
     match def.kind {
         Kind::Slider { min, max, step, unit, canvas_max, .. } => {
@@ -431,9 +467,6 @@ fn build_field(def: &'static ParamDef, start: Value, min_side: f64) -> Field {
             // The number next to it shares the slider's adjustment: type a value, or drag.
             let digits: u32 = if step >= 1.0 { 0 } else if step >= 0.1 { 1 } else { 2 };
             let spin = gtk::SpinButton::new(Some(&scale.adjustment()), step, digits);
-            spin.set_width_chars(5);
-            gtk::prelude::EditableExt::set_alignment(&spin, 0.5); // the number centred in its box
-            spin.set_valign(gtk::Align::Center);
             spin.connect_output(move |s| {
                 s.set_text(&format_number(s.value(), step, unit));
                 glib::Propagation::Stop
@@ -443,33 +476,7 @@ fn build_field(def: &'static ParamDef, start: Value, min_side: f64) -> Field {
                 let t: String = s.text().chars().filter(|c| c.is_ascii_digit() || *c == '.' || *c == '-').collect();
                 Some(t.parse::<f64>().map_err(|_| ()))
             });
-            // Enter in the box takes the number, and hands the keyboard back (so the next Enter applies).
-            spin.connect_activate(|s| {
-                if let Some(root) = s.root() {
-                    root.set_focus(None::<&gtk::Widget>);
-                }
-            });
-            spin.update();
-            // No arrows (the slider does that job): hide the buttons themselves. (Shrinking their
-            // icons to 0px in CSS makes GTK complain about every icon lookup.)
-            let mut child = spin.first_child();
-            while let Some(w) = child {
-                child = w.next_sibling();
-                if !w.is::<gtk::Text>() {
-                    w.set_visible(false);
-                }
-            }
-            spin.set_halign(gtk::Align::End);
-            // The name and the number share a line, the slider has the cell's whole width under it.
-            let head = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-            head.set_size_request(-1, 24);
-            head.append(&name_label(def.label));
-            head.append(&spin);
-            let row = gtk::Box::new(gtk::Orientation::Vertical, 2);
-            row.set_size_request(CELL_W, -1);
-            row.set_valign(gtk::Align::Start);
-            row.append(&head);
-            row.append(&scale);
+            let row = slider_cell(def.label, &scale, &spin);
             Field { def, row, input: Input::Slider(scale) }
         }
         Kind::Choice { options, .. } => {
@@ -508,9 +515,6 @@ fn build_field(def: &'static ParamDef, start: Value, min_side: f64) -> Field {
             precise(&scale, 1.0, marks, ANGLE_SNAP);
             // The number shares the slider's adjustment: type a value, or drag.
             let spin = gtk::SpinButton::new(Some(&scale.adjustment()), 1.0, 0);
-            spin.set_width_chars(5);
-            gtk::prelude::EditableExt::set_alignment(&spin, 0.5); // the number centred in its box
-            spin.set_valign(gtk::Align::Center);
             spin.connect_output(|s| {
                 s.set_text(&format!("{}°", (s.value().round() as i32).rem_euclid(360)));
                 glib::Propagation::Stop
@@ -519,29 +523,7 @@ fn build_field(def: &'static ParamDef, start: Value, min_side: f64) -> Field {
                 let t: String = s.text().chars().filter(|c| c.is_ascii_digit() || *c == '-').collect();
                 Some(t.parse::<f64>().map(|v| v.rem_euclid(360.0)).map_err(|_| ()))
             });
-            spin.connect_activate(|s| {
-                if let Some(root) = s.root() {
-                    root.set_focus(None::<&gtk::Widget>);
-                }
-            });
-            spin.update();
-            let mut child = spin.first_child();
-            while let Some(w) = child {
-                child = w.next_sibling();
-                if !w.is::<gtk::Text>() {
-                    w.set_visible(false);
-                }
-            }
-            spin.set_halign(gtk::Align::End);
-            let head = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-            head.set_size_request(-1, 24);
-            head.append(&name_label(def.label));
-            head.append(&spin);
-            let row = gtk::Box::new(gtk::Orientation::Vertical, 2);
-            row.set_size_request(CELL_W, -1);
-            row.set_valign(gtk::Align::Start);
-            row.append(&head);
-            row.append(&scale);
+            let row = slider_cell(def.label, &scale, &spin);
             Field { def, row, input: Input::Angle(scale) }
         }
         Kind::Colour { .. } => {
