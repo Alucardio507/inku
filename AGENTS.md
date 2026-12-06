@@ -11,13 +11,14 @@ Keep the hand-written part under 20 lines. Only the map is auto-generated (`scri
 - WGSL shaders are inline `const ..._WGSL` strings in `gpu*.rs` (+ `gpu_canvas/selection.rs`).
 - Build/test: `cargo build`, `cargo test` (dev is opt-level 3). Needs GTK >= 4.16 + libjxl (Nix `flake.nix`).
 - Env: `INKU_GPU=0` CPU brush, `INKU_BLEND_CPU=1` CPU blend, `INKU_GPU_CANVAS=0` no GPU compositor, `INKU_FULL_RESIDENCY=0` tiled residency only.
-- Test rendering/perf changes with bench.rs: `INKU_BENCH=quick cargo run --release` (`full`, or named scenarios); `INKU_BENCH_SHOTS=dir` saves frames to compare renderers; `INKU_BENCH_UNCAPPED=1` no vsync (offscreen); `INKU_BENCH_REPEAT=N` medians. Runs use default settings and ignore window input.
+- Perf/rendering changes: `scripts/bench.sh -b HEAD [scenarios]` (A/B vs HEAD: 3 interleaved pinned runs a side; `-U` capped+uncapped, `-B 'K=V'` A/B an env flag, `-p` plan, `-l` list, `-h` all). Prints only the verdict; the rest stays in its session dir (`results.tsv`, `compare.tsv`, `frames/`, shot diffs): grep it, never cat. Details: `head -70 src/bench.rs`.
 - Debug log: Settings > Diagnostic log → `~/.cache/inku/inku.log`.
 
 ## Map (auto-generated, do not edit). Paths under src/: file, lines, desc
 <!-- map:start -->
 backdrop.rs 1061L gtk The living background behind the canvas: soft blobs in the drawing's
-bench.rs 1478L gtk Scripted benchmark: drives the real canvas on the real frame clock
+bench.rs 2190L gtk Scripted benchmark: drives the real canvas on the real frame clock
+bench_stats.rs 1044L Benchmark results as data (GTK-free): the `results.tsv` the scripted
 blend.rs 744L The pixel maths of the brush engines: blend modes, quantising
 brushmenu.rs 1006L gtk The brush editor: right-click the brush button in the dock
 calc.rs 146L A tiny calculator for number fields (as in Krita): type `1024*2`
@@ -38,10 +39,10 @@ gpu.rs 2500L GPU brush rasterisation and compositing
 gpu_smudge.rs 1291L The Blend tool on the GPU
 io.rs 1173L JPEG XL (lossless) save / open, with layers, built to never leave a bad
 log.rs 725L Opt-in diagnostic log, written for another AI (or a human) to read
-main.rs 1416L gtk App entry: window, wiring, shortcuts (the header lists every shortcut)
+main.rs 1423L gtk App entry: window, wiring, shortcuts (the header lists every shortcut)
 names.rs 145L Random three-word drawing names ("quiet-amber-fox"), so a drawing
 perf_hud.rs 268L gtk The performance overlay: a small translucent panel over the canvas
-perf.rs 526L The performance readout for the title bar: raw per-frame numbers
+perf.rs 535L The performance readout for the title bar: raw per-frame numbers
 pixel_buffer.rs 155L Explicit metadata for tightly packed or row-padded 8-bit image buffers
 pointer_lock.rs 132L gtk Wayland pointer lock for the Ctrl+Alt brush resize: the mouse pointer
 raster.rs 420L Exact, gap-free raster of a square swept between two places/sizes

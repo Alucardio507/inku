@@ -58,6 +58,7 @@
 
 mod backdrop;
 mod bench;
+mod bench_stats;
 mod blend;
 mod brushmenu;
 mod calc;
@@ -1389,12 +1390,18 @@ fn main() -> glib::ExitCode {
     log::install_panic_hook();
     log::install_glib_capture(); // GTK / GDK / GSK / GLib warnings and criticals
     log::install_rust_log_capture(); // wgpu / naga / Vulkan driver warnings and errors
+    // INKU_BENCH_COMPARE=[base,]new: compare benchmark results and quit (no window).
+    if let Some(code) = bench::compare_from_env() {
+        return code;
+    }
     // A benchmark run is its own process even while inku is already open (otherwise GApplication
     // hands it to the running instance and nothing is measured). `list` just prints and quits.
     let flags = if bench::requested().is_some() { gio::ApplicationFlags::NON_UNIQUE } else { gio::ApplicationFlags::empty() };
     let app = gtk::Application::builder().application_id("dev.barebones.inku").flags(flags).build();
     app.connect_activate(build_ui);
-    app.run()
+    let code = app.run();
+    // A benchmark whose checks failed (screenshot, file, wrong pixels) says so in its exit code.
+    if bench::failed() { glib::ExitCode::FAILURE } else { code }
 }
 
 #[cfg(test)]

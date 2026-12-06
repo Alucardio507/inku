@@ -208,6 +208,9 @@ static GPU_UPLOAD_BYTES: AtomicU64 = AtomicU64::new(0);
 static GPU_TILE_UPLOADS: AtomicU64 = AtomicU64::new(0);
 /// Last brush submit's pure GPU execution time (timestamp queries), in nanoseconds; 0 = unknown.
 static GPU_EXEC_NS: AtomicU64 = AtomicU64::new(0);
+/// Sum and count of every GPU-timed brush submit (the benchmark reports their total).
+static GPU_EXEC_TOTAL_NS: AtomicU64 = AtomicU64::new(0);
+static GPU_EXEC_COUNT: AtomicU64 = AtomicU64::new(0);
 static MIP_TILES: AtomicU64 = AtomicU64::new(0);
 static MIP_US: AtomicU64 = AtomicU64::new(0);
 static TEX_UPLOADS: AtomicU64 = AtomicU64::new(0);
@@ -251,6 +254,8 @@ pub fn gpu_tile_upload(bytes: u64) {
 /// The GPU's own measurement of the last brush submit (nanoseconds).
 pub fn gpu_exec_ns(ns: u64) {
     GPU_EXEC_NS.store(ns, Relaxed);
+    GPU_EXEC_TOTAL_NS.fetch_add(ns, Relaxed);
+    GPU_EXEC_COUNT.fetch_add(1, Relaxed);
 }
 
 /// A batch of zoomed-out tiles was reduced (on the GPU or the CPU).
@@ -370,6 +375,8 @@ pub struct Totals {
     pub gpu_upload_bytes: u64,
     pub gpu_tile_uploads: u64,
     pub gpu_exec_ns: u64,
+    pub gpu_exec_total_ns: u64,
+    pub gpu_exec_count: u64,
     pub mip_tiles: u64,
     pub mip_us: u64,
     pub mip_cpu_tiles: u64,
@@ -396,6 +403,8 @@ pub fn totals() -> Totals {
         gpu_upload_bytes: GPU_UPLOAD_BYTES.load(Relaxed),
         gpu_tile_uploads: GPU_TILE_UPLOADS.load(Relaxed),
         gpu_exec_ns: GPU_EXEC_NS.load(Relaxed),
+        gpu_exec_total_ns: GPU_EXEC_TOTAL_NS.load(Relaxed),
+        gpu_exec_count: GPU_EXEC_COUNT.load(Relaxed),
         mip_tiles: MIP_TILES.load(Relaxed),
         mip_us: MIP_US.load(Relaxed),
         mip_cpu_tiles: MIP_CPU_TILES.load(Relaxed),
