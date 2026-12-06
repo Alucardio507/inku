@@ -144,6 +144,32 @@ impl View {
         (snap(ax.min(bx)), snap(ay.min(by)), snap(ax.max(bx)), snap(ay.max(by)))
     }
 
+    /// Where a tile lands on screen, for upright (`is_axis_aligned`) views: its canvas rectangle
+    /// `c0..c1` snapped (`screen_rect`), and the rectangle its texture is drawn over (a square of
+    /// `tex_side` canvas pixels from `tex0`: the tile plus its gutter). The texture is mapped to
+    /// the screen, then stretched by exactly as much as the snapping stretched the tile, so the
+    /// picture is continuous across every tile border whatever the zoom is (the gutter lands on
+    /// whichever side the roll and the mirror put it). Both as `[x0, y0, x1, y1]`; `None` when
+    /// the tile covers no pixel.
+    pub fn snap_with_texture(&self, c0: (f64, f64), c1: (f64, f64), tex0: (f64, f64), tex_side: f64) -> Option<([f64; 4], [f64; 4])> {
+        let (sx0, sy0, sx1, sy1) = self.screen_rect(c0.0, c0.1, c1.0, c1.1);
+        if sx1 <= sx0 || sy1 <= sy0 {
+            return None;
+        }
+        let ((ua, va), (ub, vb)) = (self.to_screen(c0.0, c0.1), self.to_screen(c1.0, c1.1));
+        let (ux0, ux1, uy0, uy1) = (ua.min(ub), ua.max(ub), va.min(vb), va.max(vb));
+        if ux1 <= ux0 || uy1 <= uy0 {
+            return None;
+        }
+        let (kx, ky) = ((sx1 - sx0) / (ux1 - ux0), (sy1 - sy0) / (uy1 - uy0));
+        let (qa, qb) = (self.to_screen(tex0.0, tex0.1), self.to_screen(tex0.0 + tex_side, tex0.1 + tex_side));
+        let qx0 = sx0 + (qa.0.min(qb.0) - ux0) * kx;
+        let qx1 = sx0 + (qa.0.max(qb.0) - ux0) * kx;
+        let qy0 = sy0 + (qa.1.min(qb.1) - uy0) * ky;
+        let qy1 = sy0 + (qa.1.max(qb.1) - uy0) * ky;
+        Some(([sx0, sy0, sx1, sy1], [qx0, qy0, qx1, qy1]))
+    }
+
     pub fn set_offset(&mut self, ox: f64, oy: f64) {
         self.ox = ox.round();
         self.oy = oy.round();

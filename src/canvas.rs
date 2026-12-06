@@ -2665,21 +2665,9 @@ impl State {
                     places.push((tx, ty, r, q));
                     continue;
                 }
-                let (sx0, sy0, sx1, sy1) = v.screen_rect(c0x, c0y, c1x, c1y);
-                if sx1 <= sx0 || sy1 <= sy0 {
+                let Some(([sx0, sy0, sx1, sy1], [qx0, qy0, qx1, qy1])) = v.snap_with_texture((c0x, c0y), (c1x, c1y), (c0x - gut, c0y - gut), buf) else {
                     continue;
-                }
-                let ((ua, va), (ub, vb)) = (v.to_screen(c0x, c0y), v.to_screen(c1x, c1y));
-                let (ux0, ux1, uy0, uy1) = (ua.min(ub), ua.max(ub), va.min(vb), va.max(vb));
-                if ux1 <= ux0 || uy1 <= uy0 {
-                    continue;
-                }
-                let (kx, ky) = ((sx1 - sx0) / (ux1 - ux0), (sy1 - sy0) / (uy1 - uy0));
-                let (qa, qb) = (v.to_screen(c0x - gut, c0y - gut), v.to_screen(c0x - gut + buf, c0y - gut + buf));
-                let qx0 = sx0 + (qa.0.min(qb.0) - ux0) * kx;
-                let qx1 = sx0 + (qa.0.max(qb.0) - ux0) * kx;
-                let qy0 = sy0 + (qa.1.min(qb.1) - uy0) * ky;
-                let qy1 = sy0 + (qa.1.max(qb.1) - uy0) * ky;
+                };
                 let clip = [(sx0 as f32 - rx0), (sy0 as f32 - ry0), (sx1 as f32 - rx0), (sy1 as f32 - ry0)];
                 let quad = [(qx0 as f32 - rx0), (qy0 as f32 - ry0), (qx1 - qx0) as f32, (qy1 - qy0) as f32];
                 places.push((tx, ty, clip, quad));
@@ -3014,6 +3002,37 @@ impl State {
             let turned_or_mirrored = v.angle != 0.0 || v.flip_x || v.flip_y;
             let (fx, fy) = (v.sx().signum() as f32, v.sy().signum() as f32);
             let swapped = v.cos_sin().0 == 0.0; // a quarter or three quarters: x and y trade places
+            // One tile position: its textures (with their opacities, bottom first) in its snapped
+            // screen rectangle (see `View::snap_with_texture`).
+            let draw_tile = |snap: &gtk::Snapshot, ([sx0, sy0, sx1, sy1], [qx0, qy0, qx1, qy1]): ([f64; 4], [f64; 4]), textures: &[(f64, gdk::Texture)]| {
+                let (qw, qh) = (qx1 - qx0, qy1 - qy0);
+                snap.push_clip(&graphene::Rect::new(sx0 as f32, sy0 as f32, (sx1 - sx0) as f32, (sy1 - sy0) as f32));
+                let dest = if turned_or_mirrored {
+                    snap.save();
+                    snap.translate(&graphene::Point::new((qx0 + qw * 0.5) as f32, (qy0 + qh * 0.5) as f32));
+                    snap.rotate(v.angle as f32);
+                    snap.scale(fx, fy);
+                    // The texture's own width and height: on screen they trade places when the
+                    // picture lies on its side.
+                    let (lw, lh) = if swapped { (qh, qw) } else { (qw, qh) };
+                    graphene::Rect::new((-lw * 0.5) as f32, (-lh * 0.5) as f32, lw as f32, lh as f32)
+                } else {
+                    graphene::Rect::new(qx0 as f32, qy0 as f32, qw as f32, qh as f32)
+                };
+                for (opacity, tex) in textures {
+                    if *opacity < 1.0 {
+                        snap.push_opacity(*opacity);
+                    }
+                    snap.append_scaled_texture(tex, filter, &dest);
+                    if *opacity < 1.0 {
+                        snap.pop();
+                    }
+                }
+                if turned_or_mirrored {
+                    snap.restore();
+                }
+                snap.pop();
+            };
             // Composite one complete layer at a time. This matters for rolled views where
             // neighbouring tile clips overlap slightly to hide seams.
             // The floating transform belongs to the selected layer: it is drawn right after the last
@@ -3046,47 +3065,8 @@ impl State {
                         }
                         let (c0x, c0y) = ((tx * doc::TILE) as f64, (ty * doc::TILE) as f64);
                         let (c1x, c1y) = (((tx + 1) * doc::TILE).min(cw) as f64, ((ty + 1) * doc::TILE).min(ch) as f64);
-                        let (sx0, sy0, sx1, sy1) = v.screen_rect(c0x, c0y, c1x, c1y);
-                        if sx1 <= sx0 || sy1 <= sy0 {
-                            continue;
-                        }
-                        let ((ua, va), (ub, vb)) = (v.to_screen(c0x, c0y), v.to_screen(c1x, c1y));
-                        let (ux0, ux1, uy0, uy1) = (ua.min(ub), ua.max(ub), va.min(vb), va.max(vb));
-                        if ux1 <= ux0 || uy1 <= uy0 {
-                            continue;
-                        }
-                        let (kx, ky) = ((sx1 - sx0) / (ux1 - ux0), (sy1 - sy0) / (uy1 - uy0));
-                        let (qa, qb) = (v.to_screen(c0x - gut, c0y - gut), v.to_screen(c0x - gut + buf, c0y - gut + buf));
-                        let qx0 = sx0 + (qa.0.min(qb.0) - ux0) * kx;
-                        let qx1 = sx0 + (qa.0.max(qb.0) - ux0) * kx;
-                        let qy0 = sy0 + (qa.1.min(qb.1) - uy0) * ky;
-                        let qy1 = sy0 + (qa.1.max(qb.1) - uy0) * ky;
-                        let (qw, qh) = (qx1 - qx0, qy1 - qy0);
-
-                        snap.push_clip(&graphene::Rect::new(sx0 as f32, sy0 as f32, (sx1 - sx0) as f32, (sy1 - sy0) as f32));
-                        let dest = if turned_or_mirrored {
-                            snap.save();
-                            snap.translate(&graphene::Point::new((qx0 + qw * 0.5) as f32, (qy0 + qh * 0.5) as f32));
-                            snap.rotate(v.angle as f32);
-                            snap.scale(fx, fy);
-                            let (lw, lh) = if swapped { (qh, qw) } else { (qw, qh) };
-                            graphene::Rect::new((-lw * 0.5) as f32, (-lh * 0.5) as f32, lw as f32, lh as f32)
-                        } else {
-                            graphene::Rect::new(qx0 as f32, qy0 as f32, qw as f32, qh as f32)
-                        };
-                        for (opacity, tex) in &layers_here {
-                            if *opacity < 1.0 {
-                                snap.push_opacity(*opacity);
-                            }
-                            snap.append_scaled_texture(tex, filter, &dest);
-                            if *opacity < 1.0 {
-                                snap.pop();
-                            }
-                        }
-                        if turned_or_mirrored {
-                            snap.restore();
-                        }
-                        snap.pop();
+                        let Some(place) = v.snap_with_texture((c0x, c0y), (c1x, c1y), (c0x - gut, c0y - gut), buf) else { continue };
+                        draw_tile(snap, place, &layers_here);
                     }
                 }
             } else {
@@ -3103,47 +3083,8 @@ impl State {
                         // neighbours share the exact same snapped edge: no gaps, no overlap, no seam).
                         let (c0x, c0y) = ((tx * doc::TILE) as f64, (ty * doc::TILE) as f64);
                         let (c1x, c1y) = (((tx + 1) * doc::TILE).min(cw) as f64, ((ty + 1) * doc::TILE).min(ch) as f64);
-                        let (sx0, sy0, sx1, sy1) = v.screen_rect(c0x, c0y, c1x, c1y);
-                        if sx1 <= sx0 || sy1 <= sy0 {
-                            continue;
-                        }
-                        // Place the texture (tile + gutter) from those SAME snapped edges, so the
-                        // picture is continuous across every tile border whatever the zoom is: map
-                        // the texture's canvas rect to the screen, then stretch it by exactly the
-                        // amount the snapping stretched the tile. (The gutter lands on whichever
-                        // side of the tile the roll and the mirror put it.)
-                        let ((ua, va), (ub, vb)) = (v.to_screen(c0x, c0y), v.to_screen(c1x, c1y));
-                        let (ux0, ux1, uy0, uy1) = (ua.min(ub), ua.max(ub), va.min(vb), va.max(vb));
-                        if ux1 <= ux0 || uy1 <= uy0 {
-                            continue;
-                        }
-                        let (kx, ky) = ((sx1 - sx0) / (ux1 - ux0), (sy1 - sy0) / (uy1 - uy0));
-                        let (qa, qb) = (v.to_screen(c0x - gut, c0y - gut), v.to_screen(c0x - gut + buf, c0y - gut + buf));
-                        let qx0 = sx0 + (qa.0.min(qb.0) - ux0) * kx;
-                        let qx1 = sx0 + (qa.0.max(qb.0) - ux0) * kx;
-                        let qy0 = sy0 + (qa.1.min(qb.1) - uy0) * ky;
-                        let qy1 = sy0 + (qa.1.max(qb.1) - uy0) * ky;
-                        let (qw, qh) = (qx1 - qx0, qy1 - qy0);
-
-                        snap.push_clip(&graphene::Rect::new(sx0 as f32, sy0 as f32, (sx1 - sx0) as f32, (sy1 - sy0) as f32));
-                        if turned_or_mirrored {
-                            snap.save();
-                            snap.translate(&graphene::Point::new((qx0 + qw * 0.5) as f32, (qy0 + qh * 0.5) as f32));
-                            snap.rotate(v.angle as f32);
-                            snap.scale(fx, fy);
-                            // The texture's own width and height: on screen they trade places
-                            // when the picture lies on its side.
-                            let (lw, lh) = if swapped { (qh, qw) } else { (qw, qh) };
-                            snap.append_scaled_texture(
-                                &tex,
-                                filter,
-                                &graphene::Rect::new((-lw * 0.5) as f32, (-lh * 0.5) as f32, lw as f32, lh as f32),
-                            );
-                            snap.restore();
-                        } else {
-                            snap.append_scaled_texture(&tex, filter, &graphene::Rect::new(qx0 as f32, qy0 as f32, qw as f32, qh as f32));
-                        }
-                        snap.pop();
+                        let Some(place) = v.snap_with_texture((c0x, c0y), (c1x, c1y), (c0x - gut, c0y - gut), buf) else { continue };
+                        draw_tile(snap, place, &[(1.0, tex)]);
                     }
                 }
                 if layer_opacity < 1.0 {
