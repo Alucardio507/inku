@@ -328,6 +328,8 @@ pub(crate) struct State {
     /// The lasso being dragged was drawn by the GPU overlay this frame (the GSK cursor overlay
     /// then draws only the dot and the label).
     lasso_on_gpu: bool,
+    /// The transform's warm glint was drawn by the GPU selection overlay this frame.
+    xform_glint_on_gpu: bool,
     /// The undo / redo ripples were drawn by the GPU overlay this frame (with the selection).
     pulses_on_gpu: bool,
     /// The rolled view, resampled once and then only slid about while the view is panned
@@ -975,6 +977,7 @@ impl State {
             lasso: Vec::new(),
             sel_cache: None,
             lasso_on_gpu: false,
+            xform_glint_on_gpu: false,
             pulses_on_gpu: false,
             hint: Hint::default(),
             value_view: ValueView::default(),
@@ -1849,6 +1852,10 @@ impl State {
             *self.xform_glint.borrow_mut() = None;
             return;
         };
+        if self.xform_glint_on_gpu {
+            *self.xform_glint.borrow_mut() = None;
+            return;
+        }
         let Some(shapes) = t.src.shapes.as_ref() else { return };
         let (xf, from) = (t.xf, t.src.bounds);
         let key = (xf, shapes.as_ptr() as usize, shapes.len());
@@ -3163,17 +3170,20 @@ impl State {
     /// The selection: a constant, soft diagonal glint over it, and marching ants around it.
     fn draw_selection(&mut self, snap: &gtk::Snapshot) {
         self.lasso_on_gpu = false;
+        self.xform_glint_on_gpu = false;
         self.pulses_on_gpu = false;
         self.hint.on_gpu = false;
-        // (While it floats, the transform draws the selection's outline itself.)
+        // (While it floats, the transform's selection is drawn instead, warm, carried by the box.)
+        let floating = self.transform.as_ref().is_some_and(|t| t.src.shapes.is_some());
         let shown = self.doc.selection().is_active() && self.transform.is_none();
         let lasso = self.mode == Mode::Lasso && self.lasso.len() >= 2;
         // The undo / redo ripples and the way-back light are drawn in the same GPU pass (see
         // `draw_pulses` and `draw_offscreen_hint` otherwise).
-        if !shown && !lasso && self.pulses.is_empty() && !self.hint.live {
+        if !shown && !floating && !lasso && self.pulses.is_empty() && !self.hint.live {
             return;
         }
         if self.draw_selection_gpu(snap, shown, lasso) {
+            self.xform_glint_on_gpu = floating;
             self.lasso_on_gpu = lasso;
             self.pulses_on_gpu = true;
             self.hint.on_gpu = true;
@@ -3203,42 +3213,25 @@ impl State {
             return false;
         }
         let sel = self.doc.selection();
-        let age = sel.changed_age().as_secs_f32();
-        // One selection for the whole drawing (it moves with the selected layer): the mask is
-        // named by document and version.
-        let key = {
-            let mut h = 0xcbf2_9ce4_8422_2325u64;
-            for x in [self.doc.document_id(), sel.version()] {
-                h = (h ^ x).wrapping_mul(0x100_0000_01b3);
-            }
-            h
-        };
-        let coverage = if !shown {
-            Coverage::Nothing
-        } else if sel.is_all() {
-            Coverage::All
-        } else {
-            Coverage::Mask(key)
-        };
         let glow = self.hint_glow();
         let glow_colours = self.hint_colours();
         let Some(overlay) = self.tile_cache.gpu_selection_overlay() else { return false };
-        if matches!(coverage, Coverage::Mask(_)) && overlay.mask_version() != Some(key) {
-            // Coverage, one byte per pixel (halved until the device takes it), filled from the
-            // selection's runs, rows on all cores.
+        // Coverage, one byte per pixel (halved until the device takes it), filled from a
+        // selection's runs, rows on all cores.
+        let upload = |overlay: &mut crate::gpu_canvas::SelectionOverlay, key: u64, sel: &crate::select::Selection, w: i32, h: i32| {
             let max = overlay.max_side().max(1) as i32;
             let mut k = 1i32;
-            while (cw + k - 1) / k > max || (ch + k - 1) / k > max {
+            while (w + k - 1) / k > max || (h + k - 1) / k > max {
                 k *= 2;
             }
-            let (mw, mh) = ((cw + k - 1) / k, (ch + k - 1) / k);
+            let (mw, mh) = ((w + k - 1) / k, (h + k - 1) / k);
             let mut bytes = vec![0u8; (mw * mh) as usize];
             {
                 use rayon::prelude::*;
                 bytes.par_chunks_mut(mw as usize).enumerate().for_each(|(my, row)| {
-                    let sy = (my as i32 * k + k / 2).min(ch - 1);
-                    sel.runs(sy, 0, cw, &mut |a, b| {
-                        // Mask texel x covers canvas k*x..k*x+k: on if its middle pixel is.
+                    let sy = (my as i32 * k + k / 2).min(h - 1);
+                    sel.runs(sy, 0, w, &mut |a, b| {
+                        // Mask texel x covers k*x..k*x+k: on if its middle pixel is.
                         let x0 = ((a - k / 2 + k - 1) / k).max(0);
                         let x1 = ((b - 1 - k / 2) / k + 1).min(mw);
                         if x1 > x0 {
@@ -3248,23 +3241,75 @@ impl State {
                 });
             }
             overlay.set_mask(key, mw as u32, mh as u32, &bytes);
-        }
+        };
+        let hash = |xs: &[u64]| {
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for &x in xs {
+                h = (h ^ x).wrapping_mul(0x100_0000_01b3);
+            }
+            h
+        };
+        let floating = self.transform.as_ref().and_then(|t| t.src.shapes.as_ref().map(|shapes| (t, shapes)));
+        let (coverage, to_mask, extent, age, look, origin) = if let Some((t, shapes)) = floating {
+            // A transform floats a selection: its own mask, in the picked-up area's space, made
+            // once per session; the box only changes the map from the screen to it.
+            let from = t.src.bounds;
+            let (sw, sh) = t.src.size();
+            let key = hash(&[0x7f_0a7, t.born as u64, shapes.as_ptr() as usize as u64, shapes.len() as u64]);
+            if overlay.mask_version() != Some(key) && sw > 0 && sh > 0 {
+                let mut local = crate::select::Selection::new(sw, sh);
+                let (ox, oy) = (from.x0 as f32, from.y0 as f32);
+                for poly in shapes {
+                    let moved: Vec<(f32, f32)> = poly.iter().map(|&(x, y)| (x - ox, y - oy)).collect();
+                    local.add_polygon(&moved);
+                }
+                upload(overlay, key, &local, sw, sh);
+            }
+            let xf = t.xf;
+            let to_mask = Affine::from_fn(|x, y| {
+                let (sx, sy) = xf.unmap_point(from, v.to_canvas(x, y));
+                (sx - from.x0 as f64, sy - from.y0 as f64)
+            });
+            let origin = xf
+                .corners()
+                .into_iter()
+                .map(|(x, y)| v.to_screen(x, y))
+                .min_by(|a, b| (a.0 + a.1).total_cmp(&(b.0 + b.1)))
+                .unwrap_or((0.0, 0.0));
+            (Coverage::Mask(key), to_mask, (sw as f32, sh as f32), 10.0, (&TRANSFORM_BASE, &TRANSFORM_LAYERS), origin)
+        } else {
+            // One selection for the whole drawing (it moves with the selected layer): the mask is
+            // named by document and version.
+            let key = hash(&[self.doc.document_id(), sel.version()]);
+            let coverage = if !shown {
+                Coverage::Nothing
+            } else if sel.is_all() {
+                Coverage::All
+            } else {
+                Coverage::Mask(key)
+            };
+            if matches!(coverage, Coverage::Mask(_)) && overlay.mask_version() != Some(key) {
+                upload(overlay, key, sel, cw, ch);
+            }
+            // The bands start from the selection's corner that is top-left as seen on screen.
+            let origin = sel
+                .bounds()
+                .map(|b| {
+                    [(b.x0, b.y0), (b.x1, b.y0), (b.x0, b.y1), (b.x1, b.y1)]
+                        .into_iter()
+                        .map(|(x, y)| v.to_screen(x as f64, y as f64))
+                        .min_by(|a, b| (a.0 + a.1).total_cmp(&(b.0 + b.1)))
+                        .unwrap_or((0.0, 0.0))
+                })
+                .unwrap_or((0.0, 0.0));
+            let to_canvas = Affine::from_fn(|x, y| v.to_canvas(x, y));
+            (coverage, to_canvas, (cw as f32, ch as f32), sel.changed_age().as_secs_f32(), (&GLINT_BASE, &GLINT_LAYERS), origin)
+        };
 
         let fade = {
             let a = (age / GLINT_FADE_IN).clamp(0.0, 1.0);
             a * a * (3.0 - 2.0 * a)
         };
-        // The bands start from the selection's corner that is top-left as seen on screen.
-        let origin = sel
-            .bounds()
-            .map(|b| {
-                [(b.x0, b.y0), (b.x1, b.y0), (b.x0, b.y1), (b.x1, b.y1)]
-                    .into_iter()
-                    .map(|(x, y)| v.to_screen(x as f64, y as f64))
-                    .min_by(|a, b| (a.0 + a.1).total_cmp(&(b.0 + b.1)))
-                    .unwrap_or((0.0, 0.0))
-            })
-            .unwrap_or((0.0, 0.0));
         let band = |l: &GlintLayer| {
             let a = l.angle.to_radians();
             Band { dir: (a.cos(), a.sin()), period: l.period, speed: l.speed, rgb: l.tint, peak: l.peak }
@@ -3274,11 +3319,13 @@ impl State {
             scale: v.dpi.max(1.0) as f32,
             to_canvas: Affine::from_fn(|x, y| v.to_canvas(x, y)),
             canvas: (cw as f32, ch as f32),
+            to_mask,
+            mask_extent: extent,
             coverage,
             time: ((glib::monotonic_time() % 3_600_000_000) as f64 / 1_000_000.0) as f32,
             fade,
-            tint: GLINT_BASE,
-            bands: [band(&GLINT_LAYERS[0]), band(&GLINT_LAYERS[1])],
+            tint: *look.0,
+            bands: [band(&look.1[0]), band(&look.1[1])],
             origin: (origin.0 as f32, origin.1 as f32),
             accent: ACCENT,
             glow,
@@ -5922,6 +5969,27 @@ impl InkCanvas {
                 st.doc.end_stroke();
             }
             st.doc.select_layer(active);
+        }
+        self.queue_draw();
+    }
+
+    /// Select a big wobbly lasso round the middle of the canvas (2000 points), as one undo step.
+    pub fn bench_select_blob(&self) {
+        {
+            let mut st = self.imp().state.borrow_mut();
+            if st.mode != Mode::Idle || st.transform.is_some() {
+                return;
+            }
+            let (w, h) = (st.doc.width() as f32, st.doc.height() as f32);
+            let n = 2000;
+            let pts: Vec<(f32, f32)> = (0..n)
+                .map(|i| {
+                    let a = i as f32 / n as f32 * std::f32::consts::TAU;
+                    let r = 0.28 + 0.05 * (5.0 * a).sin() + 0.02 * (23.0 * a).cos();
+                    (w * (0.5 + r * a.cos()), h * (0.5 + r * a.sin()))
+                })
+                .collect();
+            st.doc.add_lasso(&pts);
         }
         self.queue_draw();
     }

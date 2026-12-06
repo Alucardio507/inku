@@ -182,8 +182,9 @@ enum Action {
     Shot(f64, bool, bool),
     /// Pan with the window fullscreen (a big view: many tiles of many layers in sight).
     PanFullscreen,
-    /// Drag a transform of the active layer around in a circle.
-    Transform,
+    /// Drag a transform of the active layer around in a circle (true: of a big lasso selection,
+    /// its glint and marching ants carried along).
+    Transform(bool),
     /// Roll the view continuously (free angles, not quarter turns) while panning a little.
     Roll,
     /// Paint a fixed set of strokes of this size, one sample batch per frame (so the result does
@@ -239,7 +240,8 @@ const SCENARIOS: &[Scenario] = &[
     Scenario { name: "stroke-edge", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::StrokeEdge(Tool::Pen, 320.0) },
     Scenario { name: "ants", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::Ants },
     Scenario { name: "fullscreen-6", canvas: 4096, layers: 6, seconds: 3.0, zoom_rel: 2.6, action: Action::PanFullscreen },
-    Scenario { name: "transform", canvas: 4096, layers: 6, seconds: 3.0, zoom_rel: 1.0, action: Action::Transform },
+    Scenario { name: "transform", canvas: 4096, layers: 6, seconds: 3.0, zoom_rel: 1.0, action: Action::Transform(false) },
+    Scenario { name: "transform-lasso", canvas: 4096, layers: 6, seconds: 3.0, zoom_rel: 1.0, action: Action::Transform(true) },
     Scenario { name: "roll", canvas: 4096, layers: 6, seconds: 3.0, zoom_rel: 1.4, action: Action::Roll },
     Scenario { name: "shot-wheel", canvas: 4096, layers: 2, seconds: 1.03, zoom_rel: 0.8, action: Action::Wheel(true) },
     Scenario { name: "shot-roll", canvas: 4096, layers: 2, seconds: 0.6, zoom_rel: 2.4, action: Action::Shot(33.0, false, false) },
@@ -503,7 +505,8 @@ struct Run {
     report: String,
     /// Stroke state: whether the pen is down, and the scripted path parameter.
     pen_down: bool,
-    /// The canvas has the selection `Action::Ants` made (dropped before any other scenario).
+    /// The canvas has the selection `Action::Ants` or `Action::Transform(true)` made (dropped
+    /// before any other scenario).
     selected: bool,
     stroke_t: f64,
     stroke_no: u32,
@@ -697,6 +700,9 @@ impl Run {
         if matches!(sc.action, Action::Ants) {
             canvas.select_all();
             self.selected = true;
+        } else if matches!(sc.action, Action::Transform(true)) {
+            canvas.bench_select_blob();
+            self.selected = true;
         } else if self.selected {
             canvas.deselect();
             self.selected = false;
@@ -716,7 +722,7 @@ impl Run {
         } else if self.window.is_fullscreen() {
             self.window.unfullscreen();
         }
-        if matches!(sc.action, Action::Transform) {
+        if matches!(sc.action, Action::Transform(_)) {
             canvas.begin_transform();
         }
         self.samples = Samples::default();
@@ -794,7 +800,7 @@ impl Run {
                 let a = t * 1.6;
                 canvas.bench_view(sc.zoom_rel, 0.5 + 0.18 * a.cos(), 0.5 + 0.18 * a.sin());
             }
-            Action::Transform => {
+            Action::Transform(_) => {
                 // Grab the middle of the box and carry it round a circle (one drag per second).
                 let a = t * 2.0;
                 let (x, y) = (cx + a.cos() * w * 0.15, cy + a.sin() * h * 0.15);
@@ -1133,7 +1139,7 @@ impl Run {
             self.samples.release_ms.push(us as f32 / 1000.0);
             self.pen_down = false;
         }
-        if matches!(sc.action, Action::Transform) {
+        if matches!(sc.action, Action::Transform(_)) {
             canvas.cancel_transform();
         }
         self.effect_job = None;
@@ -1604,7 +1610,8 @@ impl std::fmt::Debug for ActionName {
             Action::Ants => write!(f, "whole canvas selected: marching ants"),
             Action::Shot(angle, fx, fy) => write!(f, "screenshot, turned {angle:.0}°, mirrored {fx}/{fy}"),
             Action::PanFullscreen => write!(f, "pan, fullscreen"),
-            Action::Transform => write!(f, "transform drag"),
+            Action::Transform(false) => write!(f, "transform drag"),
+            Action::Transform(true) => write!(f, "transform drag of a lasso selection"),
             Action::Roll => write!(f, "free roll + pan"),
             Action::StrokeShot(size) => write!(f, "fixed strokes, {size:.0} px, then a screenshot"),
             Action::FileIo => write!(f, "frames right after the open"),

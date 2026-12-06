@@ -48,6 +48,9 @@ struct Sel {
     glow: vec4<f32>,    // the way back: strength (0 = off), gap and reach (screen px), corner radius
     hint0: vec4<f32>,   // the way back: colour at the source, 0 = a light .. 1 = a shadow
     hint1: vec4<f32>,   // ... colour further out, the background's mean lightness (OKLab)
+    mm: vec4<f32>,      // screen (logical) -> mask space, linear part (the canvas, or a
+    mt: vec2<f32>,      // ... and translation         transform's picked-up area)
+    mext: vec2<f32>,    // the mask's extent in mask space
 };
 
 struct Seg {
@@ -105,9 +108,9 @@ fn over(top: vec4<f32>, under: vec4<f32>) -> vec4<f32> {
     return top + under * (1.0 - top.a);
 }
 
-/// Selected coverage at canvas point `c` (bilinear; nothing outside the canvas).
+/// Selected coverage at mask point `c` (bilinear; nothing outside the mask).
 fn cover(c: vec2<f32>) -> f32 {
-    let uv = c / u.canvas;
+    let uv = c / u.mext;
     let outside = any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0));
     return select(textureSampleLevel(mask, samp, uv, 0.0).r, 0.0, outside);
 }
@@ -134,13 +137,17 @@ fn fs_sel(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     // coverage over its gradient, the gradient from central differences one screen pixel
     // either side. (Not `dpdx`: that is per 2x2 quad, and at 1:1 an edge between two quads
     // would have no gradient at all.)
-    let m = cover(c);
-    let g = vec2<f32>(cover(c + u.m.xy) - cover(c - u.m.xy), cover(c + u.m.zw) - cover(c - u.m.zw)) * 0.5;
+    // (The mask has its own space: the canvas's, or while a transform floats the picked-up
+    // area's, carried along by the box: moved, scaled, mirrored, turned.)
+    let cm = u.mm.xy * p.x + u.mm.zw * p.y + u.mt;
+    let m = cover(cm);
+    let g = vec2<f32>(cover(cm + u.mm.xy) - cover(cm - u.mm.xy), cover(cm + u.mm.zw) - cover(cm - u.mm.zw)) * 0.5;
     let gl = length(g);
     let dm = select(select(-1e4, 1e4, m > 0.5), (m - 0.5) / gl, gl > 1e-4);
-    // Everything selected: the canvas rectangle, exactly.
-    let q = min(c, u.canvas - c);
-    let da = min(q.x, q.y) / reach;
+    // Everything selected: the mask's rectangle, exactly (distance in screen px along each of
+    // its axes, which a scaled box stretches differently).
+    let q = min(cm, u.mext - cm);
+    let da = min(q.x / length(vec2<f32>(u.mm.x, u.mm.z)), q.y / length(vec2<f32>(u.mm.y, u.mm.w)));
     let all_sel = u.mode > 1.5;
     let d = select(dm, da, all_sel);
     // Across the edge, on screen (for the direction of the dashes).
@@ -361,6 +368,9 @@ struct SelUniform {
     glow: [f32; 4],
     hint0: [f32; 4],
     hint1: [f32; 4],
+    mm: [f32; 4],
+    mt: [f32; 2],
+    mext: [f32; 2],
 }
 
 #[repr(C)]
@@ -436,6 +446,11 @@ pub(crate) struct Overlay {
     /// Screen (logical px) -> canvas.
     pub(crate) to_canvas: Affine,
     pub(crate) canvas: (f32, f32),
+    /// Screen (logical px) -> the mask's space, and the mask's extent there: the canvas itself
+    /// (= `to_canvas`, `canvas`), or while a transform floats, the picked-up area, carried
+    /// along by the box. (`Coverage::All` is this whole extent.)
+    pub(crate) to_mask: Affine,
+    pub(crate) mask_extent: (f32, f32),
     pub(crate) coverage: Coverage,
     pub(crate) time: f32,
     pub(crate) fade: f32,
@@ -737,6 +752,9 @@ impl SelectionOverlay {
             glow: [o.glow.0, o.glow.1, o.glow.2.max(1.0), o.glow.3],
             hint0: [o.glow_colours.0[0], o.glow_colours.0[1], o.glow_colours.0[2], o.glow_colours.2],
             hint1: [o.glow_colours.1[0], o.glow_colours.1[1], o.glow_colours.1[2], o.glow_colours.3],
+            mm: o.to_mask.m,
+            mt: o.to_mask.t,
+            mext: [o.mask_extent.0.max(1e-3), o.mask_extent.1.max(1e-3)],
         };
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -893,7 +911,7 @@ mod tests {
 
     #[test]
     fn uniform_layout_matches_the_shader() {
-        assert_eq!(std::mem::size_of::<super::SelUniform>(), 224);
+        assert_eq!(std::mem::size_of::<super::SelUniform>(), 256);
         assert_eq!(std::mem::size_of::<super::GpuSeg>(), 32);
         assert_eq!(std::mem::size_of::<super::PulseUniform>(), 64);
     }

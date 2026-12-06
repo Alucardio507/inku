@@ -264,6 +264,26 @@ impl Xf {
         (mapped.0 as f32, mapped.1 as f32)
     }
 
+    /// The inverse of `map_point`: which point of the picked-up area (`src` = its canvas
+    /// rectangle) lands on canvas point `q`.
+    pub fn unmap_point(&self, src: IRect, q: (f64, f64)) -> (f64, f64) {
+        let (cx, cy) = self.center();
+        let (s, c) = self.rotation_sin_cos();
+        let (x, y) = (q.0 - cx, q.1 - cy);
+        let p = (cx + c * x + s * y, cy - s * x + c * y);
+        let (w, h) = (self.w() as f64, self.h() as f64);
+        let mut fx = if w != 0.0 { (p.0 - self.l as f64) / w } else { 0.0 };
+        let mut fy = if h != 0.0 { (p.1 - self.t as f64) / h } else { 0.0 };
+        if self.flip_x {
+            fx = 1.0 - fx;
+        }
+        if self.flip_y {
+            fy = 1.0 - fy;
+        }
+        let (sw, sh) = ((src.x1 - src.x0).max(1) as f64, (src.y1 - src.y0).max(1) as f64);
+        (src.x0 as f64 + fx * sw, src.y0 as f64 + fy * sh)
+    }
+
     /// Nearest-neighbour: which of the `n` source pixels along one axis shows in destination
     /// pixel `pos`, when the box spans `lo..lo+len` (sampled at the pixel's centre).
     fn src_index(pos: i32, lo: i32, len: i32, n: i32, flip: bool) -> i32 {
@@ -397,7 +417,18 @@ mod tests {
     }
 
     #[test]
-    fn inverse_rotation_samples_the_original_pixels() {
+    fn unmap_point_undoes_map_point() {
+        let src = IRect { x0: 10, y0: 20, x1: 110, y1: 70 };
+        let xf = Xf { l: -30, t: 5, r: 170, b: 45, flip_x: true, flip_y: false, rotation_mdeg: 33_500 };
+        for p in [(10.0f32, 20.0f32), (110.0, 70.0), (47.5, 33.25)] {
+            let q = xf.map_point(src, p);
+            let back = xf.unmap_point(src, (q.0 as f64, q.1 as f64));
+            assert!((back.0 - p.0 as f64).abs() < 1e-3 && (back.1 - p.1 as f64).abs() < 1e-3, "{p:?} -> {q:?} -> {back:?}");
+        }
+    }
+
+    #[test]
+        fn inverse_rotation_samples_the_original_pixels() {
         let x = Xf { l: 10, t: 20, r: 12, b: 21, flip_x: false, flip_y: false, rotation_mdeg: 90_000 };
         // The two source pixels are now vertically stacked in reverse order about the box centre.
         assert_eq!(x.source_pixel(2, 1, 11, 19), Some((0, 0)));

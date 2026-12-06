@@ -2462,6 +2462,8 @@ pub(crate) mod tests {
             scale: 1.0,
             to_canvas: Affine::IDENTITY,
             canvas: (64.0, 64.0),
+            to_mask: Affine::IDENTITY,
+            mask_extent: (64.0, 64.0),
             coverage: Coverage::Mask(7),
             time: 0.0,
             fade: 1.0,
@@ -2482,6 +2484,46 @@ pub(crate) mod tests {
         assert!(alpha(32, 32) < 10, "nothing in the middle: {}", alpha(32, 32));
         assert!(alpha(4, 4) < 10, "nothing far outside: {}", alpha(4, 4));
         assert!(alpha(20, 60) > 100, "the lasso line: {}", alpha(20, 60));
+    }
+
+    /// A floating transform's selection: the mask has its own space, carried by the box. Here the
+    /// box halves it (screen -> mask is x2), so the square 16..48 of the mask shows at 8..24.
+    #[test]
+    fn transform_mask_follows_its_box() {
+        let Some((mut canvas, _gtk)) = test_canvas() else { return };
+        let Some(overlay) = canvas.selection_overlay() else { panic!("the selection overlay failed to build") };
+        let mut mask = vec![0u8; 64 * 64];
+        for y in 16..48 {
+            mask[y * 64 + 16..y * 64 + 48].fill(255);
+        }
+        overlay.set_mask(9, 64, 64, &mask);
+        let band = Band { dir: (1.0, 0.0), period: 100.0, speed: 10.0, rgb: (1.0, 1.0, 1.0), peak: 0.0 };
+        let o = Overlay {
+            size: (64.0, 64.0),
+            scale: 1.0,
+            to_canvas: Affine::IDENTITY,
+            canvas: (64.0, 64.0),
+            to_mask: Affine { m: [2.0, 0.0, 0.0, 2.0], t: [0.0, 0.0] },
+            mask_extent: (64.0, 64.0),
+            coverage: Coverage::Mask(9),
+            time: 0.0,
+            fade: 1.0,
+            tint: (0.0, 0.0, 0.0, 0.0),
+            bands: [band, band],
+            origin: (0.0, 0.0),
+            accent: (0.2, 0.55, 1.0),
+            glow: (0.0, 0.0, 0.0, 0.0),
+            glow_colours: ([1.0; 3], [1.0; 3], 0.0, 0.3),
+            lasso: Vec::new(),
+            pulses: Vec::new(),
+        };
+        let _texture = overlay.render(&o).expect("the overlay renders");
+        let bytes = overlay.read_newest();
+        let alpha = |x: usize, y: usize| bytes[(y * 64 + x) * 4 + 3];
+        assert!(alpha(8, 16) > 100, "ants on the moved left edge: {}", alpha(8, 16));
+        assert!(alpha(16, 16) < 10, "nothing in the moved middle: {}", alpha(16, 16));
+        assert!(alpha(16, 24) > 100, "ants on the moved bottom edge: {}", alpha(16, 24));
+        assert!(alpha(32, 32) < 10, "nothing where the mask is unmoved: {}", alpha(32, 32));
     }
 
     /// An undo ripple just started: a flash on the changed square, nothing far from it.
@@ -2506,6 +2548,8 @@ pub(crate) mod tests {
             scale: 1.0,
             to_canvas: Affine::IDENTITY,
             canvas: (64.0, 64.0),
+            to_mask: Affine::IDENTITY,
+            mask_extent: (64.0, 64.0),
             coverage: Coverage::Nothing,
             time: 0.0,
             fade: 1.0,
