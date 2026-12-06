@@ -4523,7 +4523,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod layer_file_tests {
+pub(crate) mod layer_file_tests {
     use super::*;
 
     const INK: u32 = 0x0101_0101;
@@ -4557,8 +4557,8 @@ mod layer_file_tests {
         assert_eq!(stack.layers().len(), 2, "nothing was merged");
     }
 
-    /// Straight-alpha pixels of every kind: transparent, opaque and in between.
-    fn noise(w: usize, h: usize, mut seed: u32) -> Vec<u8> {
+    /// Straight-alpha pixels of every kind: transparent, opaque and in between (also `io`'s tests).
+    pub(crate) fn noise(w: usize, h: usize, mut seed: u32) -> Vec<u8> {
         let mut rgba = Vec::with_capacity(w * h * 4);
         for _ in 0..w * h {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);

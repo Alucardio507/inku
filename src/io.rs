@@ -918,7 +918,7 @@ fn read_layers(payload: &[u8]) -> Result<StackData, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::doc::{LayerExport, LayerStack};
+    use crate::doc::{LayerExport, LayerStack, layer_file_tests::noise};
 
     fn rgba_buffer(w: u32, h: u32, data: Vec<u8>) -> PixelBuffer {
         PixelBuffer::from_u8(
@@ -930,21 +930,6 @@ mod tests {
             ColorSpace::Unspecified,
             data,
         ).expect("valid RGBA pixel buffer")
-    }
-
-    fn noise(w: usize, h: usize, mut seed: u32) -> Vec<u8> {
-        let mut rgba = Vec::with_capacity(w * h * 4);
-        for _ in 0..w * h {
-            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            let v = seed.to_be_bytes();
-            let a = match v[3] % 4 {
-                0 => 0,
-                1 => 255,
-                _ => v[3],
-            };
-            rgba.extend([v[0], v[1], v[2], a]);
-        }
-        rgba
     }
 
     fn stack_of(w: i32, h: i32, layers: Vec<(&str, bool, Option<Vec<u8>>)>, active: usize) -> LayerStack {

@@ -2399,6 +2399,30 @@ pub(crate) mod tests {
         }
     }
 
+    /// A 64x64 window showing a 64x64 canvas 1:1, ants in two plain bands, nothing else drawn.
+    fn test_overlay(coverage: Coverage) -> Overlay {
+        let band = Band { dir: (1.0, 0.0), period: 100.0, speed: 10.0, rgb: (1.0, 1.0, 1.0), peak: 0.0 };
+        Overlay {
+            size: (64.0, 64.0),
+            scale: 1.0,
+            to_canvas: Affine::IDENTITY,
+            canvas: (64.0, 64.0),
+            to_mask: Affine::IDENTITY,
+            mask_extent: (64.0, 64.0),
+            coverage,
+            time: 0.0,
+            fade: 1.0,
+            tint: (0.0, 0.0, 0.0, 0.0),
+            bands: [band, band],
+            origin: (0.0, 0.0),
+            accent: (0.2, 0.55, 1.0),
+            glow: (0.0, 0.0, 0.0, 0.0),
+            glow_colours: ([1.0; 3], [1.0; 3], 0.0, 0.3),
+            lasso: Vec::new(),
+            pulses: Vec::new(),
+        }
+    }
+
     /// The selection overlay builds, draws a mask and a lasso, and puts the ants on the edge:
     /// opaque-ish right at the selection's border, nothing far outside it.
     #[test]
@@ -2411,25 +2435,9 @@ pub(crate) mod tests {
             mask[y * 64 + 16..y * 64 + 48].fill(255);
         }
         overlay.set_mask(7, 64, 64, &mask);
-        let band = Band { dir: (1.0, 0.0), period: 100.0, speed: 10.0, rgb: (1.0, 1.0, 1.0), peak: 0.0 };
         let o = Overlay {
-            size: (64.0, 64.0),
-            scale: 1.0,
-            to_canvas: Affine::IDENTITY,
-            canvas: (64.0, 64.0),
-            to_mask: Affine::IDENTITY,
-            mask_extent: (64.0, 64.0),
-            coverage: Coverage::Mask(7),
-            time: 0.0,
-            fade: 1.0,
-            tint: (0.0, 0.0, 0.0, 0.0),
-            bands: [band, band],
-            origin: (0.0, 0.0),
-            accent: (0.2, 0.55, 1.0),
-            glow: (0.0, 0.0, 0.0, 0.0),
-            glow_colours: ([1.0; 3], [1.0; 3], 0.0, 0.3),
             lasso: vec![(2.0, 60.0), (30.0, 60.0), (60.0, 60.0)],
-            pulses: Vec::new(),
+            ..test_overlay(Coverage::Mask(7))
         };
         let _texture = overlay.render(&o).expect("the overlay renders");
         let bytes = overlay.read_newest();
@@ -2452,25 +2460,9 @@ pub(crate) mod tests {
             mask[y * 64 + 16..y * 64 + 48].fill(255);
         }
         overlay.set_mask(9, 64, 64, &mask);
-        let band = Band { dir: (1.0, 0.0), period: 100.0, speed: 10.0, rgb: (1.0, 1.0, 1.0), peak: 0.0 };
         let o = Overlay {
-            size: (64.0, 64.0),
-            scale: 1.0,
-            to_canvas: Affine::IDENTITY,
-            canvas: (64.0, 64.0),
             to_mask: Affine { m: [2.0, 0.0, 0.0, 2.0], t: [0.0, 0.0] },
-            mask_extent: (64.0, 64.0),
-            coverage: Coverage::Mask(9),
-            time: 0.0,
-            fade: 1.0,
-            tint: (0.0, 0.0, 0.0, 0.0),
-            bands: [band, band],
-            origin: (0.0, 0.0),
-            accent: (0.2, 0.55, 1.0),
-            glow: (0.0, 0.0, 0.0, 0.0),
-            glow_colours: ([1.0; 3], [1.0; 3], 0.0, 0.3),
-            lasso: Vec::new(),
-            pulses: Vec::new(),
+            ..test_overlay(Coverage::Mask(9))
         };
         let _texture = overlay.render(&o).expect("the overlay renders");
         let bytes = overlay.read_newest();
@@ -2497,24 +2489,7 @@ pub(crate) mod tests {
                 field[y * 64 + x] = (((d + 12.0) / 52.0).clamp(0.0, 1.0) * 255.0).round() as u8;
             }
         }
-        let band = Band { dir: (1.0, 0.0), period: 100.0, speed: 10.0, rgb: (1.0, 1.0, 1.0), peak: 0.0 };
         let o = Overlay {
-            size: (64.0, 64.0),
-            scale: 1.0,
-            to_canvas: Affine::IDENTITY,
-            canvas: (64.0, 64.0),
-            to_mask: Affine::IDENTITY,
-            mask_extent: (64.0, 64.0),
-            coverage: Coverage::Nothing,
-            time: 0.0,
-            fade: 1.0,
-            tint: (0.0, 0.0, 0.0, 0.0),
-            bands: [band, band],
-            origin: (0.0, 0.0),
-            accent: (0.2, 0.55, 1.0),
-            glow: (0.0, 0.0, 0.0, 0.0),
-            glow_colours: ([1.0; 3], [1.0; 3], 0.0, 0.3),
-            lasso: Vec::new(),
             pulses: vec![PulseDraw {
                 id: 1,
                 field: std::sync::Arc::new(field),
@@ -2527,6 +2502,7 @@ pub(crate) mod tests {
                 near: (1.0, 0.8, 0.3),
                 far: (1.0, 0.4, 0.5),
             }],
+            ..test_overlay(Coverage::Nothing)
         };
         let _texture = overlay.render(&o).expect("the overlay renders");
         let bytes = overlay.read_newest();
