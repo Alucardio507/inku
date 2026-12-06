@@ -40,6 +40,112 @@ const MAX_TOTAL_BYTES: u64 = 1 << 31;
 
 // ---- shaders -----------------------------------------------------------------------------------
 
+// Shared WGSL helpers, each the GPU twin of the CPU helper it names. A shader lists the ones it
+// uses in `build_pipelines`; they are prepended to its source.
+
+/// `effects::straight`: a premultiplied pixel as straight bytes (r, g, b, a).
+const STRAIGHT_WGSL: &str = r#"
+fn straight(p: u32) -> vec4<u32> {
+    let r = p & 255u;
+    let g = (p >> 8u) & 255u;
+    let b = (p >> 16u) & 255u;
+    let a = p >> 24u;
+    if (a == 255u || a == 0u) {
+        return vec4<u32>(r, g, b, a);
+    }
+    return vec4<u32>(
+        min((r * 255u + a / 2u) / a, 255u),
+        min((g * 255u + a / 2u) / a, 255u),
+        min((b * 255u + a / 2u) / a, 255u),
+        a);
+}
+"#;
+
+/// `effects::premultiply` and `more::from_f`: straight colour back to a premultiplied pixel.
+const PREMUL_WGSL: &str = r#"
+fn premul(c: vec3<u32>, a: u32) -> u32 {
+    var o = c;
+    if (a != 255u) {
+        o = (c * a + vec3<u32>(127u)) / 255u;
+    }
+    return o.x | (o.y << 8u) | (o.z << 16u) | (a << 24u);
+}
+
+fn b8(v: f32) -> u32 {
+    return u32(floor(clamp(v, 0.0, 1.0) * 255.0 + 0.5));
+}
+
+fn from_f(c: vec3<f32>, a: f32) -> u32 {
+    return premul(vec3<u32>(b8(c.x), b8(c.y), b8(c.z)), b8(a));
+}
+"#;
+
+/// `effects::hash32` / `hash3`.
+const HASH_WGSL: &str = r#"
+fn hash32(v: u32) -> u32 {
+    var x = v;
+    x ^= x >> 16u;
+    x *= 0x7feb352du;
+    x ^= x >> 15u;
+    x *= 0x846ca68bu;
+    return x ^ (x >> 16u);
+}
+
+fn hash3(a: u32, b: u32, c: u32) -> u32 {
+    return hash32((a * 0x9E3779B1u) ^ hash32((b * 0x85EBCA6Bu) ^ hash32(c ^ 0x27d4eb2fu)));
+}
+"#;
+
+/// `effects::unit`: a hash as a number in [0, 1).
+const UNIT_WGSL: &str = r#"
+fn unit(h: u32) -> f32 {
+    return f32(h >> 8u) / 16777216.0;
+}
+"#;
+
+/// `a / b` correctly rounded, as on the CPU (the shader's own division may be a reciprocal
+/// multiplication, a unit in the last place off): of the shader's quotient and its two
+/// neighbours, the one whose exact remainder (`fma`) is smallest (a tie goes to the even one).
+const DIV_WGSL: &str = r#"
+fn div(a: f32, b: f32) -> f32 {
+    let q = a / b;
+    if (q == 0.0 || abs(q) > 3.0e38) {
+        return q;
+    }
+    let bits = bitcast<u32>(q);
+    var best = q;
+    var err = abs(fma(-q, b, a));
+    for (var k = 0u; k < 2u; k = k + 1u) {
+        let c = bitcast<f32>(select(bits - 1u, bits + 1u, k == 1u));
+        let e = abs(fma(-c, b, a));
+        if (e < err || (e == err && (bitcast<u32>(c) & 1u) == 0u)) {
+            best = c;
+            err = e;
+        }
+    }
+    return best;
+}
+"#;
+
+/// `effects::luma8`, of straight bytes.
+const LUMA8_WGSL: &str = r#"
+fn luma8(s: vec4<u32>) -> u32 {
+    return (54u * s.x + 183u * s.y + 18u * s.z) / 255u;
+}
+"#;
+
+/// A pixel's bytes as floats, and `effects::pack` (rounded, clamped, kept premultiplied) back.
+const PACK_WGSL: &str = r#"
+fn bytes(p: u32) -> vec4<f32> {
+    return vec4<f32>(f32(p & 255u), f32((p >> 8u) & 255u), f32((p >> 16u) & 255u), f32(p >> 24u));
+}
+
+fn pack(v: vec4<f32>) -> u32 {
+    let q = vec4<u32>(clamp(floor(v + vec4<f32>(0.5)), vec4<f32>(0.0), vec4<f32>(255.0)));
+    return min(q.x, q.w) | (min(q.y, q.w) << 8u) | (min(q.z, q.w) << 16u) | (q.w << 24u);
+}
+"#;
+
 const TO_F_WGSL: &str = r#"
 struct Dims { v: vec4<u32> }
 @group(0) @binding(0) var<storage, read> src: array<u32>;
@@ -189,41 +295,6 @@ struct Fx {
 @group(0) @binding(1) var<uniform> fx: Fx;
 @group(0) @binding(2) var<storage, read> lut: array<f32>;
 
-fn straight(p: u32) -> vec4<u32> {
-    let r = p & 255u;
-    let g = (p >> 8u) & 255u;
-    let b = (p >> 16u) & 255u;
-    let a = p >> 24u;
-    if (a == 255u || a == 0u) {
-        return vec4<u32>(r, g, b, a);
-    }
-    return vec4<u32>(
-        min((r * 255u + a / 2u) / a, 255u),
-        min((g * 255u + a / 2u) / a, 255u),
-        min((b * 255u + a / 2u) / a, 255u),
-        a);
-}
-
-fn premul(c: vec3<u32>, a: u32) -> u32 {
-    var r = c.x;
-    var g = c.y;
-    var b = c.z;
-    if (a != 255u) {
-        r = (c.x * a + 127u) / 255u;
-        g = (c.y * a + 127u) / 255u;
-        b = (c.z * a + 127u) / 255u;
-    }
-    return r | (g << 8u) | (b << 16u) | (a << 24u);
-}
-
-fn b8(v: f32) -> u32 {
-    return u32(floor(clamp(v, 0.0, 1.0) * 255.0 + 0.5));
-}
-
-fn from_f(c: vec3<f32>, a: f32) -> u32 {
-    return premul(vec3<u32>(b8(c.x), b8(c.y), b8(c.z)), b8(a));
-}
-
 fn rgb_to_hsl(c: vec3<f32>) -> vec3<f32> {
     let mx = max(c.x, max(c.y, c.z));
     let mn = min(c.x, min(c.y, c.z));
@@ -285,24 +356,6 @@ fn lerp_px(a: u32, b: u32, t: f32) -> u32 {
         o[k] = u32(clamp(floor(x + (y - x) * t + 0.5), 0.0, 255.0));
     }
     return min(o.x, o.w) | (min(o.y, o.w) << 8u) | (min(o.z, o.w) << 16u) | (o.w << 24u);
-}
-
-// `effects::hash32` / `hash3`.
-fn hash32(v: u32) -> u32 {
-    var x = v;
-    x ^= x >> 16u;
-    x *= 0x7feb352du;
-    x ^= x >> 15u;
-    x *= 0x846ca68bu;
-    return x ^ (x >> 16u);
-}
-
-fn hash3(a: u32, b: u32, c: u32) -> u32 {
-    return hash32((a * 0x9E3779B1u) ^ hash32((b * 0x85EBCA6Bu) ^ hash32(c ^ 0x27d4eb2fu)));
-}
-
-fn unit(h: u32) -> f32 {
-    return f32(h >> 8u) / 16777216.0;
 }
 
 @compute @workgroup_size(256)
@@ -440,54 +493,8 @@ struct Nb {
 @group(0) @binding(2) var<storage, read_write> dst: array<u32>;
 @group(0) @binding(3) var<uniform> nb: Nb;
 
-fn straight(p: u32) -> vec4<u32> {
-    let r = p & 255u;
-    let g = (p >> 8u) & 255u;
-    let b = (p >> 16u) & 255u;
-    let a = p >> 24u;
-    if (a == 255u || a == 0u) {
-        return vec4<u32>(r, g, b, a);
-    }
-    return vec4<u32>(
-        min((r * 255u + a / 2u) / a, 255u),
-        min((g * 255u + a / 2u) / a, 255u),
-        min((b * 255u + a / 2u) / a, 255u),
-        a);
-}
-
-fn premul(c: vec3<u32>, a: u32) -> u32 {
-    var o = c;
-    if (a != 255u) {
-        o = (c * a + vec3<u32>(127u)) / 255u;
-    }
-    return o.x | (o.y << 8u) | (o.z << 16u) | (a << 24u);
-}
-
 fn over255(i: u32) -> f32 {
     return nb.div[i >> 2u][i & 3u];
-}
-
-fn b8(v: f32) -> u32 {
-    return u32(floor(clamp(v, 0.0, 1.0) * 255.0 + 0.5));
-}
-
-fn from_f(c: vec3<f32>, a: f32) -> u32 {
-    return premul(vec3<u32>(b8(c.x), b8(c.y), b8(c.z)), b8(a));
-}
-
-// `effects::luma8`, of straight bytes.
-fn luma8(s: vec4<u32>) -> u32 {
-    return (54u * s.x + 183u * s.y + 18u * s.z) / 255u;
-}
-
-fn bytes(p: u32) -> vec4<f32> {
-    return vec4<f32>(f32(p & 255u), f32((p >> 8u) & 255u), f32((p >> 16u) & 255u), f32(p >> 24u));
-}
-
-// `effects::pack`: rounded, clamped, kept premultiplied.
-fn pack(v: vec4<f32>) -> u32 {
-    let q = vec4<u32>(clamp(floor(v + vec4<f32>(0.5)), vec4<f32>(0.0), vec4<f32>(255.0)));
-    return min(q.x, q.w) | (min(q.y, q.w) << 8u) | (min(q.z, q.w) << 16u) | (q.w << 24u);
 }
 
 // (Of the premultiplied bytes, as `run_emboss` builds its height map.)
@@ -576,44 +583,12 @@ const TAU: f32 = 6.28318530717958647692;
 const TAU_HI: f32 = 6.28318548202514648438;
 const TAU_LO: f32 = -1.74845553146951715461e-7;
 
-// `a / b` correctly rounded, as on the CPU (the shader's own division may be a reciprocal
-// multiplication, a unit in the last place off): of the shader's quotient and its two neighbours,
-// the one whose exact remainder (`fma`) is smallest (a tie goes to the even one).
-fn div(a: f32, b: f32) -> f32 {
-    let q = a / b;
-    if (q == 0.0 || abs(q) > 3.0e38) {
-        return q;
-    }
-    let bits = bitcast<u32>(q);
-    var best = q;
-    var err = abs(fma(-q, b, a));
-    for (var k = 0u; k < 2u; k = k + 1u) {
-        let c = bitcast<f32>(select(bits - 1u, bits + 1u, k == 1u));
-        let e = abs(fma(-c, b, a));
-        if (e < err || (e == err && (bitcast<u32>(c) & 1u) == 0u)) {
-            best = c;
-            err = e;
-        }
-    }
-    return best;
-}
-
 // The sine of a wide argument (Distort's waves reach tens of radians, where the GPU's own sine
 // loses digits): brought back to [-pi, pi] first.
 fn sin_wide(x: f32) -> f32 {
     let n = round(x / TAU);
     let y = fma(-n, TAU_LO, fma(-n, TAU_HI, x));
     return sin(y);
-}
-
-fn bytes(p: u32) -> vec4<f32> {
-    return vec4<f32>(f32(p & 255u), f32((p >> 8u) & 255u), f32((p >> 16u) & 255u), f32(p >> 24u));
-}
-
-// `effects::pack`.
-fn pack(v: vec4<f32>) -> u32 {
-    let q = vec4<u32>(clamp(floor(v + vec4<f32>(0.5)), vec4<f32>(0.0), vec4<f32>(255.0)));
-    return min(q.x, q.w) | (min(q.y, q.w) << 8u) | (min(q.z, q.w) << 16u) | (q.w << 24u);
 }
 
 // `effects::sample`: bilinear, the edge pixels repeating outward.
@@ -729,7 +704,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
 /// The float-map effects (Normal Map, Line Art): a height or brightness map per pixel, blurred
 /// and differentiated, then turned back into pixels. Mirrors `effects::more::run_normal` /
 /// `run_lineart` and their helpers (`gauss_f32`, `box_row`, `max_row`). Every shader below starts
-/// with `MAP_COMMON`.
+/// with `DIV_WGSL` and `MAP_COMMON`.
 const MAP_COMMON: &str = r#"
 struct Mp {
     head: vec4<u32>,   // x = width, y = height, z = pixel count, w = mode
@@ -752,27 +727,6 @@ fn sqrt_cr(x: f32) -> f32 {
         return s;
     }
     return s + div(fma(-s, s, x), 2.0 * s);
-}
-
-// `a / b` correctly rounded, as on the CPU: of the shader's quotient and its two neighbours,
-// the one whose exact remainder (`fma`) is smallest (a tie goes to the even one).
-fn div(a: f32, b: f32) -> f32 {
-    let q = a / b;
-    if (q == 0.0 || abs(q) > 3.0e38) {
-        return q;
-    }
-    let bits = bitcast<u32>(q);
-    var best = q;
-    var err = abs(fma(-q, b, a));
-    for (var k = 0u; k < 2u; k = k + 1u) {
-        let c = bitcast<f32>(select(bits - 1u, bits + 1u, k == 1u));
-        let e = abs(fma(-c, b, a));
-        if (e < err || (e == err && (bitcast<u32>(c) & 1u) == 0u)) {
-            best = c;
-            err = e;
-        }
-    }
-    return best;
 }
 
 fn luma8(r: u32, g: u32, b: u32) -> u32 {
@@ -922,7 +876,7 @@ fn map_scan_source() -> String {
     for k in 0..16 {
         body.push_str(&format!("        acc = acc + v{k};\n        pre[at + {k}u * step] = acc;\n"));
     }
-    format!("{MAP_COMMON}{}", MAP_SCAN_WGSL.replace("MAP_SCAN_BODY\n", &body))
+    format!("{DIV_WGSL}{MAP_COMMON}{}", MAP_SCAN_WGSL.replace("MAP_SCAN_BODY\n", &body))
 }
 
 /// `more::max_row` along every row (g.y = 0) or column (g.y = 1), radius g.x.
@@ -1059,21 +1013,6 @@ struct Gv {
 var<workgroup> counts: array<u32, 256>;
 var<workgroup> solid_total: u32;
 
-fn straight(p: u32) -> vec4<u32> {
-    let r = p & 255u;
-    let g = (p >> 8u) & 255u;
-    let b = (p >> 16u) & 255u;
-    let a = p >> 24u;
-    if (a == 255u || a == 0u) {
-        return vec4<u32>(r, g, b, a);
-    }
-    return vec4<u32>(
-        min((r * 255u + a / 2u) / a, 255u),
-        min((g * 255u + a / 2u) / a, 255u),
-        min((b * 255u + a / 2u) / a, 255u),
-        a);
-}
-
 // `Fall::is_empty`.
 fn is_empty(p: u32) -> bool {
     let s = straight(p);
@@ -1180,24 +1119,6 @@ struct Mo {
 @group(0) @binding(2) var<storage, read_write> dst: array<u32>;
 @group(0) @binding(3) var<uniform> mo: Mo;
 
-// `effects::hash32` / `hash3` / `unit`.
-fn hash32(v: u32) -> u32 {
-    var x = v;
-    x ^= x >> 16u;
-    x *= 0x7feb352du;
-    x ^= x >> 15u;
-    x *= 0x846ca68bu;
-    return x ^ (x >> 16u);
-}
-
-fn hash3(a: u32, b: u32, c: u32) -> u32 {
-    return hash32((a * 0x9E3779B1u) ^ hash32((b * 0x85EBCA6Bu) ^ hash32(c ^ 0x27d4eb2fu)));
-}
-
-fn unit(h: u32) -> f32 {
-    return f32(h >> 8u) / 16777216.0;
-}
-
 // `effects::paper_light`.
 fn paper_light(p: u32) -> u32 {
     return (54u * (p & 255u) + 183u * ((p >> 8u) & 255u) + 18u * ((p >> 16u) & 255u)) / 255u + (255u - (p >> 24u));
@@ -1289,56 +1210,8 @@ fn mul(a: f32, b: f32) -> f32 {
     return fma(a, b, dt.f.z);
 }
 
-// `a / b` correctly rounded (see GATHER_WGSL).
-fn div(a: f32, b: f32) -> f32 {
-    let q = a / b;
-    if (q == 0.0 || abs(q) > 3.0e38) {
-        return q;
-    }
-    let bits = bitcast<u32>(q);
-    var best = q;
-    var err = abs(fma(-q, b, a));
-    for (var k = 0u; k < 2u; k = k + 1u) {
-        let c = bitcast<f32>(select(bits - 1u, bits + 1u, k == 1u));
-        let e = abs(fma(-c, b, a));
-        if (e < err || (e == err && (bitcast<u32>(c) & 1u) == 0u)) {
-            best = c;
-            err = e;
-        }
-    }
-    return best;
-}
-
 fn tf(i: u32) -> f32 {
     return bitcast<f32>(tab[i]);
-}
-
-fn hash32(v: u32) -> u32 {
-    var x = v;
-    x ^= x >> 16u;
-    x *= 0x7feb352du;
-    x ^= x >> 15u;
-    x *= 0x846ca68bu;
-    return x ^ (x >> 16u);
-}
-
-fn hash3(a: u32, b: u32, c: u32) -> u32 {
-    return hash32((a * 0x9E3779B1u) ^ hash32((b * 0x85EBCA6Bu) ^ hash32(c ^ 0x27d4eb2fu)));
-}
-
-fn straight(p: u32) -> vec4<u32> {
-    let r = p & 255u;
-    let g = (p >> 8u) & 255u;
-    let b = (p >> 16u) & 255u;
-    let a = p >> 24u;
-    if (a == 255u || a == 0u) {
-        return vec4<u32>(r, g, b, a);
-    }
-    return vec4<u32>(
-        min((r * 255u + a / 2u) / a, 255u),
-        min((g * 255u + a / 2u) / a, 255u),
-        min((b * 255u + a / 2u) / a, 255u),
-        a);
 }
 
 // `effects::bracket_level` over the levels in `tab`.
@@ -1445,58 +1318,6 @@ const N: u32 = 4096u;
 // Per place: the sort key; and first (qualifies << 8 | brightness), then (run << 12 | place).
 var<workgroup> keys: array<u32, 4096>;
 var<workgroup> tags: array<u32, 4096>;
-
-fn straight(p: u32) -> vec4<u32> {
-    let r = p & 255u;
-    let g = (p >> 8u) & 255u;
-    let b = (p >> 16u) & 255u;
-    let a = p >> 24u;
-    if (a == 255u || a == 0u) {
-        return vec4<u32>(r, g, b, a);
-    }
-    return vec4<u32>(
-        min((r * 255u + a / 2u) / a, 255u),
-        min((g * 255u + a / 2u) / a, 255u),
-        min((b * 255u + a / 2u) / a, 255u),
-        a);
-}
-
-fn luma8(s: vec4<u32>) -> u32 {
-    return (54u * s.x + 183u * s.y + 18u * s.z) / 255u;
-}
-
-fn hash32(v: u32) -> u32 {
-    var x = v;
-    x ^= x >> 16u;
-    x *= 0x7feb352du;
-    x ^= x >> 15u;
-    x *= 0x846ca68bu;
-    return x ^ (x >> 16u);
-}
-
-fn hash3(a: u32, b: u32, c: u32) -> u32 {
-    return hash32((a * 0x9E3779B1u) ^ hash32((b * 0x85EBCA6Bu) ^ hash32(c ^ 0x27d4eb2fu)));
-}
-
-// `a / b` correctly rounded (see GATHER_WGSL).
-fn div(a: f32, b: f32) -> f32 {
-    let q = a / b;
-    if (q == 0.0 || abs(q) > 3.0e38) {
-        return q;
-    }
-    let bits = bitcast<u32>(q);
-    var best = q;
-    var err = abs(fma(-q, b, a));
-    for (var k = 0u; k < 2u; k = k + 1u) {
-        let c = bitcast<f32>(select(bits - 1u, bits + 1u, k == 1u));
-        let e = abs(fma(-c, b, a));
-        if (e < err || (e == err && (bitcast<u32>(c) & 1u) == 0u)) {
-            best = c;
-            err = e;
-        }
-    }
-    return best;
-}
 
 // `effects::sort_key`.
 fn sort_key(s: vec4<u32>) -> u32 {
@@ -1788,19 +1609,19 @@ fn build_pipelines(device: &wgpu::Device) -> Option<Pipelines> {
         from_f: make("inku fx from-float", FROM_F_WGSL),
         boxed: make("inku fx box blur", BOX_WGSL),
         box_rows: make("inku fx box blur rows", BOX_ROWS_WGSL),
-        point: make("inku fx pointwise", POINT_WGSL),
-        neigh: make("inku fx neighbourhood", NEIGH_WGSL),
-        gather: make("inku fx gather", GATHER_WGSL),
-        gravity: make("inku fx gravity", GRAVITY_WGSL),
-        morph: make("inku fx erosion", MORPH_WGSL),
-        dither: make("inku fx ordered dither", DITHER_WGSL),
-        sort: (device.limits().max_compute_workgroup_storage_size >= SORT_SHARED).then(|| make("inku fx pixel sort", SORT_WGSL)),
-        map_from_px: make("inku fx map from pixels", &format!("{MAP_COMMON}{MAP_FROM_PX_WGSL}")),
+        point: make("inku fx pointwise", &[STRAIGHT_WGSL, PREMUL_WGSL, HASH_WGSL, UNIT_WGSL, POINT_WGSL].concat()),
+        neigh: make("inku fx neighbourhood", &[STRAIGHT_WGSL, PREMUL_WGSL, LUMA8_WGSL, PACK_WGSL, NEIGH_WGSL].concat()),
+        gather: make("inku fx gather", &[DIV_WGSL, PACK_WGSL, GATHER_WGSL].concat()),
+        gravity: make("inku fx gravity", &[STRAIGHT_WGSL, GRAVITY_WGSL].concat()),
+        morph: make("inku fx erosion", &[HASH_WGSL, UNIT_WGSL, MORPH_WGSL].concat()),
+        dither: make("inku fx ordered dither", &[STRAIGHT_WGSL, HASH_WGSL, DIV_WGSL, DITHER_WGSL].concat()),
+        sort: (device.limits().max_compute_workgroup_storage_size >= SORT_SHARED).then(|| make("inku fx pixel sort", &[STRAIGHT_WGSL, LUMA8_WGSL, HASH_WGSL, DIV_WGSL, SORT_WGSL].concat())),
+        map_from_px: make("inku fx map from pixels", &format!("{DIV_WGSL}{MAP_COMMON}{MAP_FROM_PX_WGSL}")),
         map_scan: make("inku fx map scan", &map_scan_source()),
-        map_window: make("inku fx map window", &format!("{MAP_COMMON}{MAP_WINDOW_WGSL}")),
-        map_max: make("inku fx map max", &format!("{MAP_COMMON}{MAP_MAX_WGSL}")),
-        map_edge: make("inku fx map edge", &format!("{MAP_COMMON}{MAP_EDGE_WGSL}")),
-        map_to_px: make("inku fx map to pixels", &format!("{MAP_COMMON}{MAP_TO_PX_WGSL}")),
+        map_window: make("inku fx map window", &format!("{DIV_WGSL}{MAP_COMMON}{MAP_WINDOW_WGSL}")),
+        map_max: make("inku fx map max", &format!("{DIV_WGSL}{MAP_COMMON}{MAP_MAX_WGSL}")),
+        map_edge: make("inku fx map edge", &format!("{DIV_WGSL}{MAP_COMMON}{MAP_EDGE_WGSL}")),
+        map_to_px: make("inku fx map to pixels", &format!("{DIV_WGSL}{MAP_COMMON}{MAP_TO_PX_WGSL}")),
     };
     if pollster::block_on(scope.pop()).is_some() {
         crate::log::warn("GPU layer effects unavailable (shader validation failed); using the CPU effects");
