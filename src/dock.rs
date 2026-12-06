@@ -534,17 +534,8 @@ pub struct Dock {
 struct Inner {
     canvas: InkCanvas,
     overlay: gtk::Overlay,
-    panel: gtk::Box,
-    size: gtk::Scale,
-    size_label: gtk::Label,
-    size_stack: gtk::Stack,
-    size_entry: gtk::Entry,
-    tool: gtk::Button,
-    color_btn: gtk::Button,
-    color_redraw: Box<dyn Fn()>,
-    layers_btn: gtk::Button,
-    navigator_preview: gtk::DrawingArea,
-    layers_popover: gtk::Popover,
+    /// The panel's widgets (see `build_panel`).
+    ui: Widgets,
     layers_open: Cell<bool>,
     /// Invalidates pending close timers whenever the pointer enters any layer UI surface.
     layer_hover_gen: Cell<u64>,
@@ -552,30 +543,16 @@ struct Inner {
     layer_hover_count: Cell<u32>,
     settings_hovered: Cell<bool>,
     settings_btn_hovered: Cell<bool>,
-    settings_btn: gtk::Button,
-    settings_popover: gtk::Popover,
-    performance_title: gtk::Switch,
-    performance_overlay: gtk::Switch,
-    version_title: gtk::Switch,
-    diagnostic_log: gtk::Switch,
-    focus_hover: gtk::Switch,
     settings_open: Cell<bool>,
     /// When a pen last moved over the window (monotonic us): a mouse is ignored meanwhile.
     pen_seen: Cell<i64>,
     settings_changed: RefCell<Option<Rc<dyn Fn()>>>,
-    layer_list: gtk::Fixed,
-    layer_hint: gtk::Label,
     /// One row per layer, kept for the layer's whole life and updated in place.
     layer_rows: Rc<RefCell<Vec<LayerRow>>>,
     /// The row being dragged, if any.
     layer_drag: Rc<RefCell<Option<LayerDrag>>>,
     /// A glide animation is running.
     layer_ticking: Rc<Cell<bool>>,
-    layer_add: gtk::Button,
-    opacity: gtk::Scale,
-    opacity_label: gtk::Label,
-    opacity_stack: gtk::Stack,
-    opacity_entry: gtk::Entry,
     /// A number is being typed into one of the two fields: the dock stays out.
     editing: Cell<bool>,
     /// The brush editor (right-click the brush button), and whether it is open: the dock stays out.
@@ -688,42 +665,18 @@ impl Dock {
         let inner = Rc::new(Inner {
             canvas: canvas.clone(),
             overlay: overlay.clone(),
-            panel,
-            size: w.size,
-            size_label: w.size_label,
-            size_stack: w.size_stack,
-            size_entry: w.size_entry,
-            tool: w.tool,
-            color_btn: w.color_btn,
-            color_redraw: w.color_redraw,
-            layers_btn: w.layers_btn,
-            navigator_preview: w.navigator_preview,
-            layers_popover: w.layers_popover,
+            ui: w,
             layers_open: Cell::new(false),
             layer_hover_gen: Cell::new(0),
             layer_hover_count: Cell::new(0),
             settings_hovered: Cell::new(false),
             settings_btn_hovered: Cell::new(false),
-            settings_btn: w.settings_btn,
-            settings_popover: w.settings_popover,
-            performance_title: w.performance_title,
-            performance_overlay: w.performance_overlay,
-            version_title: w.version_title,
-            diagnostic_log: w.diagnostic_log,
-            focus_hover: w.focus_hover,
             settings_open: Cell::new(false),
             pen_seen: Cell::new(0),
             settings_changed: RefCell::new(None),
-            layer_list: w.layer_list,
-            layer_hint: w.layer_hint,
             layer_rows: Rc::new(RefCell::new(Vec::new())),
             layer_drag: Rc::new(RefCell::new(None)),
             layer_ticking: Rc::new(Cell::new(false)),
-            layer_add: w.layer_add,
-            opacity: w.opacity,
-            opacity_label: w.opacity_label,
-            opacity_stack: w.opacity_stack,
-            opacity_entry: w.opacity_entry,
             editing: Cell::new(false),
             edit_gen: Cell::new(0),
             brush_menu,
@@ -750,7 +703,7 @@ impl Dock {
             let weak = Rc::downgrade(&inner);
             canvas.connect_resized(move || {
                 let Some(me) = weak.upgrade() else { return };
-                for popover in [&me.layers_popover, &me.settings_popover, me.brush_menu.popover()] {
+                for popover in [&me.ui.layers_popover, &me.ui.settings_popover, me.brush_menu.popover()] {
                     if popover.is_visible() {
                         popover.present();
                     }
@@ -786,13 +739,13 @@ impl Dock {
             let weak = Rc::downgrade(&inner);
             canvas.connect_view_changed(move || {
                 if let Some(i) = weak.upgrade() {
-                    i.navigator_preview.queue_draw();
+                    i.ui.navigator_preview.queue_draw();
                 }
             });
             let weak = Rc::downgrade(&inner);
             canvas.connect_preview_changed(move || {
                 if let Some(i) = weak.upgrade() {
-                    i.navigator_preview.queue_draw();
+                    i.ui.navigator_preview.queue_draw();
                     if i.layers_open.get() {
                         i.refresh_layers();
                     }
@@ -892,7 +845,7 @@ impl Dock {
             }),
             close_layers: Box::new(move || {
                 if let Some(me) = w3.upgrade() {
-                    me.layers_popover.popdown();
+                    me.ui.layers_popover.popdown();
                 }
             }),
             dismiss: Box::new(move || {
@@ -1281,7 +1234,7 @@ impl Inner {
 
     fn connect_controls(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
-        self.size.connect_value_changed(move |s| {
+        self.ui.size.connect_value_changed(move |s| {
             let Some(me) = weak.upgrade() else { return };
             if me.syncing.get() {
                 return;
@@ -1291,7 +1244,7 @@ impl Inner {
             me.canvas.set_brush_size(t_to_size(s.value(), p.size_min, p.size_max));
         });
         let weak = Rc::downgrade(self);
-        self.opacity.connect_value_changed(move |s| {
+        self.ui.opacity.connect_value_changed(move |s| {
             let Some(me) = weak.upgrade() else { return };
             if !me.syncing.get() {
                 me.close_edits();
@@ -1300,9 +1253,9 @@ impl Inner {
         });
         // Size: pixels, within what the canvas allows. Opacity: percent, 1 to 100.
         self.wire_edit(
-            &self.size_stack,
-            &self.size_label,
-            &self.size_entry,
+            &self.ui.size_stack,
+            &self.ui.size_label,
+            &self.ui.size_entry,
             |me| me.canvas.tool_panel().size,
             |me, v| {
                 let p = me.canvas.tool_panel();
@@ -1310,15 +1263,15 @@ impl Inner {
             },
         );
         self.wire_edit(
-            &self.opacity_stack,
-            &self.opacity_label,
-            &self.opacity_entry,
+            &self.ui.opacity_stack,
+            &self.ui.opacity_label,
+            &self.ui.opacity_entry,
             |me| (me.canvas.tool_panel().opacity * 100.0).round(),
             // Anything typed is clamped to 0..100 % (the canvas keeps a stroke at least barely visible).
             |me, v| me.canvas.set_opacity(v.clamp(0.0, 100.0) / 100.0),
         );
         let canvas = self.canvas.clone();
-        self.tool.connect_clicked(move |_| canvas.toggle_tool());
+        self.ui.tool.connect_clicked(move |_| canvas.toggle_tool());
         // Right-click the brush button: the brush editor.
         {
             let weak = Rc::downgrade(self);
@@ -1332,10 +1285,10 @@ impl Inner {
                 me.brush_open.set(true);
                 me.brush_hover_count.set(1); // the pointer is on the brush button
                 me.brush_hover_gen.set(me.brush_hover_gen.get().wrapping_add(1));
-                me.brush_menu.popup(me.beside_dock(me.tool.upcast_ref()));
+                me.brush_menu.popup(me.beside_dock(me.ui.tool.upcast_ref()));
                 me.evaluate();
             });
-            self.tool.add_controller(right);
+            self.ui.tool.add_controller(right);
             let weak = Rc::downgrade(self);
             self.brush_menu.connect_closed(move || {
                 if let Some(me) = weak.upgrade() {
@@ -1348,7 +1301,7 @@ impl Inner {
             });
             // Like the layer list: it stays while the pointer is over it or the brush button,
             // and goes a moment after the pointer left both.
-            for widget in [self.tool.upcast_ref::<gtk::Widget>(), self.brush_menu.popover().upcast_ref()] {
+            for widget in [self.ui.tool.upcast_ref::<gtk::Widget>(), self.brush_menu.popover().upcast_ref()] {
                 let hover = gtk::EventControllerMotion::new();
                 let weak = Rc::downgrade(self);
                 hover.connect_enter(move |_, _, _| {
@@ -1374,7 +1327,7 @@ impl Inner {
 
         // The colour button opens the wheel, growing out of the button, on the side facing the window.
         let weak = Rc::downgrade(self);
-        self.color_btn.connect_clicked(move |b| {
+        self.ui.color_btn.connect_clicked(move |b| {
             let Some(me) = weak.upgrade() else { return };
             let side = match me.edge.get() {
                 Edge::Right => gtk::PositionType::Left,
@@ -1394,9 +1347,9 @@ impl Inner {
         });
 
         let canvas = self.canvas.clone();
-        self.layer_add.connect_clicked(move |_| canvas.add_layer());
+        self.ui.layer_add.connect_clicked(move |_| canvas.add_layer());
         let weak = Rc::downgrade(self);
-        self.layers_btn.connect_clicked(move |_| {
+        self.ui.layers_btn.connect_clicked(move |_| {
             if let Some(me) = weak.upgrade() {
                 me.open_layers();
             }
@@ -1412,7 +1365,7 @@ impl Inner {
         hover.connect_leave(move |_| {
             if let Some(me) = weak.upgrade() { me.layer_hover_leave(); }
         });
-        self.layers_btn.add_controller(hover);
+        self.ui.layers_btn.add_controller(hover);
         let popover_hover = gtk::EventControllerMotion::new();
         let weak = Rc::downgrade(self);
         popover_hover.connect_enter(move |_, _, _| {
@@ -1422,7 +1375,7 @@ impl Inner {
         popover_hover.connect_leave(move |_| {
             if let Some(me) = weak.upgrade() { me.layer_hover_leave(); }
         });
-        self.layers_popover.add_controller(popover_hover);
+        self.ui.layers_popover.add_controller(popover_hover);
         // A context menu is intentionally non-modal (otherwise the mouse-button release that
         // opened it can be treated as an outside click). Clicking anywhere else in the layer list
         // dismisses the child menu without dismissing this parent popover. Events in a child
@@ -1440,7 +1393,7 @@ impl Inner {
                 }
             }
         });
-        self.layers_popover.add_controller(close_child_menus);
+        self.ui.layers_popover.add_controller(close_child_menus);
         // Right-click opens the layer menu as well, like the click does.
         let right = gtk::GestureClick::new();
         right.set_button(gdk::BUTTON_SECONDARY);
@@ -1452,9 +1405,9 @@ impl Inner {
                 me.open_layers();
             }
         });
-        self.layers_btn.add_controller(right);
+        self.ui.layers_btn.add_controller(right);
         let weak = Rc::downgrade(self);
-        self.layers_popover.connect_closed(move |_| {
+        self.ui.layers_popover.connect_closed(move |_| {
             if let Some(me) = weak.upgrade() {
                 // A row's menu left "visible" here would come back with the panel, unplaced
                 // (an empty square behind it), until something redrew it: close it with the panel.
@@ -1468,22 +1421,22 @@ impl Inner {
         });
 
         let weak = Rc::downgrade(self);
-        self.settings_btn.connect_clicked(move |_| {
+        self.ui.settings_btn.connect_clicked(move |_| {
             if let Some(me) = weak.upgrade() {
                 me.close_edits();
-                if me.settings_popover.is_visible() {
-                    me.settings_popover.popdown();
+                if me.ui.settings_popover.is_visible() {
+                    me.ui.settings_popover.popdown();
                 } else {
                     me.dismiss_popovers();
                     me.settings_open.set(true);
-                    me.settings_popover.set_pointing_to(me.beside_dock(me.settings_btn.upcast_ref()).as_ref());
-                    me.settings_popover.popup();
+                    me.ui.settings_popover.set_pointing_to(me.beside_dock(me.ui.settings_btn.upcast_ref()).as_ref());
+                    me.ui.settings_popover.popup();
                 }
                 me.evaluate();
             }
         });
         let weak = Rc::downgrade(self);
-        self.settings_popover.connect_closed(move |_| {
+        self.ui.settings_popover.connect_closed(move |_| {
             if let Some(me) = weak.upgrade() {
                 me.settings_open.set(false);
                 me.settings_hovered.set(false);
@@ -1504,7 +1457,7 @@ impl Inner {
                 me.settings_hovered.set(false);
             }
         });
-        self.settings_popover.add_controller(settings_hover);
+        self.ui.settings_popover.add_controller(settings_hover);
         // Treat the settings trigger as part of the panel so clicking it toggles the popup
         // instead of the overlay's outside-click handler dismissing it first.
         let settings_anchor_hover = gtk::EventControllerMotion::new();
@@ -1520,37 +1473,37 @@ impl Inner {
                 me.settings_btn_hovered.set(false);
             }
         });
-        self.settings_btn.add_controller(settings_anchor_hover);
+        self.ui.settings_btn.add_controller(settings_anchor_hover);
         let weak = Rc::downgrade(self);
-        self.performance_title.connect_active_notify(move |s| {
+        self.ui.performance_title.connect_active_notify(move |s| {
             crate::settings::set_performance_in_title(s.is_active());
             if let Some(me) = weak.upgrade() {
                 me.notify_settings_changed();
             }
         });
         let weak = Rc::downgrade(self);
-        self.performance_overlay.connect_active_notify(move |s| {
+        self.ui.performance_overlay.connect_active_notify(move |s| {
             crate::settings::set_performance_overlay(s.is_active());
             if let Some(me) = weak.upgrade() {
                 me.notify_settings_changed();
             }
         });
         let weak = Rc::downgrade(self);
-        self.version_title.connect_active_notify(move |s| {
+        self.ui.version_title.connect_active_notify(move |s| {
             crate::settings::set_show_version_in_title(s.is_active());
             if let Some(me) = weak.upgrade() {
                 me.notify_settings_changed();
             }
         });
         let weak = Rc::downgrade(self);
-        self.focus_hover.connect_active_notify(move |s| {
+        self.ui.focus_hover.connect_active_notify(move |s| {
             crate::settings::set_focus_on_hover(s.is_active());
             if let Some(me) = weak.upgrade() {
                 me.notify_settings_changed();
             }
         });
         let weak = Rc::downgrade(self);
-        self.diagnostic_log.connect_active_notify(move |s| {
+        self.ui.diagnostic_log.connect_active_notify(move |s| {
             crate::settings::set_diagnostic_log(s.is_active());
             if let Some(me) = weak.upgrade() {
                 me.notify_settings_changed();
@@ -1576,7 +1529,7 @@ impl Inner {
     /// Escape. Layer context menus are non-modal too; clicks in the layer list close the child
     /// menu without closing the parent navigator.
     fn dismiss_popovers(self: &Rc<Self>) -> bool {
-        let mut was_open = self.layers_popover.is_visible() || self.settings_popover.is_visible();
+        let mut was_open = self.ui.layers_popover.is_visible() || self.ui.settings_popover.is_visible();
         if self.brush_menu.popover().is_visible() {
             was_open = true;
             self.brush_menu.popover().popdown();
@@ -1587,11 +1540,11 @@ impl Inner {
                 row.menu.popdown();
             }
         }
-        if self.layers_popover.is_visible() {
-            self.layers_popover.popdown();
+        if self.ui.layers_popover.is_visible() {
+            self.ui.layers_popover.popdown();
         }
-        if self.settings_popover.is_visible() {
-            self.settings_popover.popdown();
+        if self.ui.settings_popover.is_visible() {
+            self.ui.settings_popover.popdown();
         }
         self.layers_open.set(false);
         self.settings_open.set(false);
@@ -1607,15 +1560,15 @@ impl Inner {
 
     /// Show the layer menu (from the layers button, by a click of either kind).
     fn open_layers(self: &Rc<Self>) {
-        self.settings_popover.popdown();
+        self.ui.settings_popover.popdown();
         self.settings_open.set(false);
-        if !self.layers_popover.is_visible() {
+        if !self.ui.layers_popover.is_visible() {
             self.close_layer_menus();
         }
         self.refresh_layers();
         self.layers_open.set(true);
-        self.layers_popover.set_pointing_to(self.beside_dock(self.layers_btn.upcast_ref()).as_ref());
-        self.layers_popover.popup();
+        self.ui.layers_popover.set_pointing_to(self.beside_dock(self.ui.layers_btn.upcast_ref()).as_ref());
+        self.ui.layers_popover.popup();
         self.evaluate();
     }
 
@@ -1631,7 +1584,7 @@ impl Inner {
     fn layer_hover_enter(self: &Rc<Self>) {
         self.layer_hover_count.set(self.layer_hover_count.get().saturating_add(1));
         self.layer_hover_gen.set(self.layer_hover_gen.get().wrapping_add(1));
-        if !self.layers_popover.is_visible() {
+        if !self.ui.layers_popover.is_visible() {
             self.open_layers();
         }
     }
@@ -1659,7 +1612,7 @@ impl Inner {
             if me.layer_rows.borrow().iter().any(|row| row.menu.is_visible()) {
                 return;
             }
-            me.layers_popover.popdown();
+            me.ui.layers_popover.popdown();
         });
     }
 
@@ -1692,7 +1645,7 @@ impl Inner {
     /// clear of the dock: a thin rectangle `POPUP_GAP` beyond the dock's inner edge, level with
     /// the anchor, in the anchor's coordinates.
     fn beside_dock(&self, anchor: &gtk::Widget) -> Option<gdk::Rectangle> {
-        let dock = self.panel.compute_bounds(anchor)?;
+        let dock = self.ui.panel.compute_bounds(anchor)?;
         let x = match self.edge.get() {
             Edge::Right => dock.x() - POPUP_GAP,
             Edge::Left => dock.x() + dock.width() + POPUP_GAP,
@@ -1710,14 +1663,14 @@ impl Inner {
         // value back here steals the thumb from the pointer (and is especially visible on the
         // logarithmic size control). Let the active pointer interaction finish first.
         if !self.held.get() {
-            set_if_moved(&self.size, size_to_t(p.size, p.size_min, p.size_max));
-            set_if_moved(&self.opacity, (p.opacity * 100.0).round());
+            set_if_moved(&self.ui.size, size_to_t(p.size, p.size_min, p.size_max));
+            set_if_moved(&self.ui.opacity, (p.opacity * 100.0).round());
         }
         self.syncing.set(false);
 
-        self.size_label.set_text(&format!("{}", p.size.round() as i64));
-        self.opacity_label.set_text(&format!("{}%", (p.opacity * 100.0).round() as i64));
-        self.tool.set_label(if p.transform {
+        self.ui.size_label.set_text(&format!("{}", p.size.round() as i64));
+        self.ui.opacity_label.set_text(&format!("{}%", (p.opacity * 100.0).round() as i64));
+        self.ui.tool.set_label(if p.transform {
             "Transform"
         } else if p.picking {
             "Picker"
@@ -1728,9 +1681,9 @@ impl Inner {
         });
         // The sliders always edit the selected drawing tool: with the lasso, picker or transform
         // out they set it up for when it is back (nothing is locked).
-        (self.color_redraw)();
+        (self.ui.color_redraw)();
         self.colors.sync();
-        self.navigator_preview.queue_draw();
+        self.ui.navigator_preview.queue_draw();
         if self.layers_open.get() {
             self.refresh_layers();
         }
@@ -1751,7 +1704,7 @@ impl Inner {
             if !alive {
                 r.menu.popdown();
                 r.menu.unparent();
-                self.layer_list.remove(&r.row);
+                self.ui.layer_list.remove(&r.row);
             }
             alive
         });
@@ -1768,7 +1721,7 @@ impl Inner {
                 let y = pos as f64 * ROW_PITCH;
                 row.y.set(y);
                 row.target.set(y);
-                self.layer_list.put(&row.row, 0.0, y);
+                self.ui.layer_list.put(&row.row, 0.0, y);
                 rows.push(row);
             }
         }
@@ -1808,10 +1761,10 @@ impl Inner {
             r.name_button.set_tooltip_text(Some(if info.selected { "Selected layer" } else { "Select layer" }));
         }
         let height = (infos.len() as f64 * ROW_PITCH - ROW_GAP).max(0.0);
-        self.layer_list.set_size_request(ROW_W, height as i32);
-        self.layer_hint.set_visible(infos.is_empty());
+        self.ui.layer_list.set_size_request(ROW_W, height as i32);
+        self.ui.layer_hint.set_visible(infos.is_empty());
         drop(rows);
-        glide_layers(&self.layer_list, &self.layer_rows, &self.layer_drag, &self.layer_ticking);
+        glide_layers(&self.ui.layer_list, &self.layer_rows, &self.layer_drag, &self.layer_ticking);
     }
 
     /// The row of one layer: a visibility box, its name (click to select) and a delete button,
@@ -2119,7 +2072,7 @@ impl Inner {
                 me.layer_drag_end();
             }
         });
-        self.layer_list.add_controller(drag);
+        self.ui.layer_list.add_controller(drag);
     }
 
     /// The pointer went down on the list: remember which row, and select it right away (on
@@ -2136,7 +2089,7 @@ impl Inner {
             return;
         };
         // The checkbox and the delete button do their own thing and never start a drag.
-        let on_control = self.layer_list.pick(x, y, gtk::PickFlags::DEFAULT).is_some_and(|w| {
+        let on_control = self.ui.layer_list.pick(x, y, gtk::PickFlags::DEFAULT).is_some_and(|w| {
             let (c, d) = (check.upcast_ref::<gtk::Widget>(), delete.upcast_ref::<gtk::Widget>());
             w == *c || w.is_ancestor(c) || w == *d || w.is_ancestor(d)
         });
@@ -2166,11 +2119,11 @@ impl Inner {
                 let rows = self.layer_rows.borrow();
                 if let Some(r) = rows.iter().find(|r| r.id == id) {
                     r.row.add_css_class("dragging");
-                    self.layer_list.remove(&r.row);
-                    self.layer_list.put(&r.row, 0.0, r.y.get());
+                    self.ui.layer_list.remove(&r.row);
+                    self.ui.layer_list.put(&r.row, 0.0, r.y.get());
                 }
             }
-            glide_layers(&self.layer_list, &self.layer_rows, &self.layer_drag, &self.layer_ticking);
+            glide_layers(&self.ui.layer_list, &self.layer_rows, &self.layer_drag, &self.layer_ticking);
         }
         let (index, count) = {
             let rows = self.layer_rows.borrow();
@@ -2178,7 +2131,7 @@ impl Inner {
             let top = (rows.len().saturating_sub(1)) as f64 * ROW_PITCH;
             let y = (start + dy - grab).clamp(0.0, top);
             r.y.set(y);
-            self.layer_list.move_(&r.row, 0.0, y);
+            self.ui.layer_list.move_(&r.row, 0.0, y);
             (r.index.get(), rows.len())
         };
         // Which place is the row over now? (The list is front-to-back, the model back-to-front.)
@@ -2202,7 +2155,7 @@ impl Inner {
             r.row.remove_css_class("dragging");
         }
         // Let go: the row glides from where the pointer left it into its place.
-        glide_layers(&self.layer_list, &self.layer_rows, &self.layer_drag, &self.layer_ticking);
+        glide_layers(&self.ui.layer_list, &self.layer_rows, &self.layer_drag, &self.layer_ticking);
     }
 
     // ---- coming and going ----
@@ -2624,8 +2577,8 @@ impl Inner {
         if !self.editing.replace(false) {
             return;
         }
-        self.size_stack.set_visible_child_name("label");
-        self.opacity_stack.set_visible_child_name("label");
+        self.ui.size_stack.set_visible_child_name("label");
+        self.ui.opacity_stack.set_visible_child_name("label");
         self.canvas.grab_focus();
         self.evaluate();
     }
@@ -2634,10 +2587,10 @@ impl Inner {
     fn apply_anim(&self) {
         let a = self.anim.get();
         let show = a > MIN_SHOW;
-        if self.panel.is_visible() != show {
-            self.panel.set_visible(show);
+        if self.ui.panel.is_visible() != show {
+            self.ui.panel.set_visible(show);
         }
-        self.panel.set_opacity(a.clamp(0.0, 1.0).sqrt());
+        self.ui.panel.set_opacity(a.clamp(0.0, 1.0).sqrt());
         self.overlay.queue_allocate();
     }
 }
