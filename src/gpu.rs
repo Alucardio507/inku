@@ -30,13 +30,13 @@
 use std::{
     borrow::Cow,
     ops::Range,
-    sync::{Arc, Mutex, OnceLock, atomic::AtomicU8, mpsc},
+    sync::{Arc, Mutex, OnceLock, mpsc},
     thread,
 };
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::{raster::IRect, tool::Style};
+use crate::{gpu_readback::Readbacks, raster::IRect, tool::Style};
 
 /// Minimum brush diameter for switching a stroke to the GPU dab path.
 pub(crate) const MIN_GPU_BRUSH_SIZE: i32 = 32;
@@ -265,13 +265,6 @@ const MAX_CHUNKS_PER_SUBMIT: usize = 16;
 /// stroke alpha never leaves the device, so nothing a later submit computes depends on an
 /// earlier readback: the results are only the *output* path, and can lag behind safely.
 pub(crate) const MAX_IN_FLIGHT: usize = 3;
-/// Give up on a readback that has not completed after this many 100 us sleeps (about 2 s).
-pub(crate) const STALL_LIMIT: u32 = 20_000;
-/// `Pending::state` values, written by the `map_async` callback (which may run on any thread
-/// that polls the device).
-pub(crate) const MAP_WAITING: u8 = 0;
-pub(crate) const MAP_OK: u8 = 1;
-pub(crate) const MAP_FAILED: u8 = 2;
 
 /// Whether brush readbacks are pipelined (the default). `INKU_BRUSH_SYNC=1` makes every pointer
 /// event wait for its own results again, for comparing latency or debugging a driver.
@@ -1759,12 +1752,8 @@ impl GpuContext {
 
 // ---- per-stroke engine --------------------------------------------------------------------------
 
-/// One submit whose painted pixels and span table are being copied back to the CPU.
-struct Pending {
-    /// Holds `painted | spans | timestamps`; mapped as soon as the submit was queued.
-    staging: wgpu::Buffer,
-    /// `MAP_WAITING` until the `map_async` callback has run, then `MAP_OK` or `MAP_FAILED`.
-    state: Arc<AtomicU8>,
+/// Where one submit's results lie in its readback: `painted | spans | timestamps`.
+struct Submitted {
     /// Per chunk: its rectangle and where its painted pixels / span words start in the readback.
     rects: Vec<IRect>,
     painted_words: Vec<usize>,
@@ -1772,8 +1761,6 @@ struct Pending {
     px_total: usize,
     painted_bytes: u64,
     span_bytes: u64,
-    /// Bytes of `staging` that are mapped (timestamps included).
-    mapped_bytes: u64,
     stamps: bool,
 }
 
@@ -1793,11 +1780,8 @@ pub(crate) struct GpuBrushEngine {
     dabs_buffer: wgpu::Buffer,
     painted: wgpu::Buffer,
     spans: wgpu::Buffer,
-    /// Idle readback buffers. Every in-flight submit owns one of its own, because a buffer that
-    /// is mapped cannot be copied into by the next submit.
-    staging_free: Vec<wgpu::Buffer>,
-    /// Submits whose results have not been applied yet, oldest first.
-    pending: std::collections::VecDeque<Pending>,
+    /// Submits whose results have not been applied yet.
+    readbacks: Readbacks<Submitted>,
     tile_scratch: Vec<u32>,
     /// Two timestamps around each submit's compute pass, and where they are resolved to.
     query_set: Option<wgpu::QuerySet>,
@@ -1882,8 +1866,7 @@ impl GpuBrushEngine {
             dabs_buffer,
             painted,
             spans,
-            staging_free: Vec::new(),
-            pending: std::collections::VecDeque::new(),
+            readbacks: Readbacks::new("inku GPU brush readback"),
             tile_scratch: Vec::new(),
             query_set,
             query_resolve,
@@ -1976,23 +1959,9 @@ impl GpuBrushEngine {
     }
 
     /// A readback buffer of at least `bytes`, recycled when one is free.
-    fn take_staging(&mut self, bytes: u64) -> wgpu::Buffer {
-        if let Some(i) = self.staging_free.iter().position(|b| b.size() >= bytes) {
-            return self.staging_free.swap_remove(i);
-        }
-        // Nothing big enough: retire a too-small spare instead of letting the pool grow.
-        self.staging_free.pop();
-        make_buffer(
-            &self.context.device,
-            "inku GPU brush readback",
-            bytes.next_power_of_two().max(8192),
-            wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        )
-    }
-
     /// Submits in flight, i.e. results not yet applied to the document.
     pub(crate) fn in_flight(&self) -> usize {
-        self.pending.len()
+        self.readbacks.len()
     }
 
     /// Queue `chunks` for evaluation, in order. `origin` is the canvas position the `dabs`
@@ -2178,7 +2147,7 @@ impl GpuBrushEngine {
         let mapped_bytes = painted_bytes + span_bytes + if stamps { TIMESTAMP_BYTES } else { 0 };
         // The next submit overwrites `painted` and `spans`, which is fine: queue order runs this
         // copy first. Only the staging buffer must be this submit's own.
-        let staging = self.take_staging(mapped_bytes);
+        let staging = self.readbacks.staging(&self.context.device, mapped_bytes);
         encoder.copy_buffer_to_buffer(&self.painted, 0, &staging, 0, painted_bytes);
         encoder.copy_buffer_to_buffer(&self.spans, 0, &staging, painted_bytes, span_bytes);
         if self.capture {
@@ -2206,26 +2175,16 @@ impl GpuBrushEngine {
         }
         self.context.queue.submit([encoder.finish()]);
 
-        // Ask for the results now, but do not wait for them: the callback runs from whichever
-        // `poll` first sees the submit finished, and only flips a flag.
-        let state = Arc::new(AtomicU8::new(MAP_WAITING));
-        let flag = state.clone();
-        staging.slice(..mapped_bytes).map_async(wgpu::MapMode::Read, move |result| {
-            let value = if result.is_ok() { MAP_OK } else { MAP_FAILED };
-            flag.store(value, std::sync::atomic::Ordering::Release);
-        });
-        self.pending.push_back(Pending {
-            staging,
-            state,
+        let submitted = Submitted {
             rects: group.iter().map(|chunk| chunk.rect).collect(),
             painted_words,
             span_words,
             px_total,
             painted_bytes,
             span_bytes,
-            mapped_bytes,
             stamps,
-        });
+        };
+        self.readbacks.push(staging, mapped_bytes, submitted);
         Ok(())
     }
 
@@ -2236,77 +2195,15 @@ impl GpuBrushEngine {
     /// had been waited for in turn. `mode` says whether to wait for the device at all. On error
     /// the remaining readbacks are dropped and the caller should recover the stroke alpha with
     /// [`download_alpha`](Self::download_alpha).
-    pub(crate) fn collect(
-        &mut self,
-        mode: Collect,
-        visit: &mut dyn FnMut(&IRect, &[u32], &[u32]),
-    ) -> Result<(), ()> {
-        use std::sync::atomic::Ordering::Acquire;
-
-        if self.pending.is_empty() {
-            return Ok(());
-        }
-        let keep = match mode {
-            Collect::Ready => usize::MAX,
-            Collect::Throttle => MAX_IN_FLIGHT,
-            Collect::All => 0,
-        };
-        // Cheap and non-blocking: runs the callbacks of everything that has finished.
-        self.context.instance.poll_all(false);
-        let (mut blocked_us, mut stalls, mut waited) = (0u64, 0u32, false);
-        loop {
-            let mut applied = 0usize;
-            while self.pending.front().is_some_and(|p| p.state.load(Acquire) != MAP_WAITING) {
-                let Some(entry) = self.pending.pop_front() else { break };
-                // The time spent blocked is charged to the first result it let through.
-                if self.apply(entry, std::mem::take(&mut blocked_us), visit).is_err() {
-                    self.pending.clear();
-                    return Err(());
-                }
-                applied += 1;
-            }
-            if self.pending.len() <= keep {
-                return Ok(());
-            }
-            if applied > 0 {
-                stalls = 0;
-            } else if waited {
-                // A finished device poll that still left the oldest map unresolved: give the
-                // driver a moment, and give up rather than hang the UI forever.
-                stalls += 1;
-                if stalls > STALL_LIMIT {
-                    self.pending.clear();
-                    return Err(());
-                }
-                thread::sleep(std::time::Duration::from_micros(100));
-            }
-            let waiting = std::time::Instant::now();
-            self.context.instance.poll_all(true);
-            blocked_us += waiting.elapsed().as_micros() as u64;
-            waited = true;
-        }
-    }
-
-    /// Hand one finished submit's results to `visit` and recycle its staging buffer.
-    fn apply(
-        &mut self,
-        entry: Pending,
-        blocked_us: u64,
-        visit: &mut dyn FnMut(&IRect, &[u32], &[u32]),
-    ) -> Result<(), ()> {
-        if entry.state.load(std::sync::atomic::Ordering::Acquire) != MAP_OK {
-            return Err(());
-        }
-        {
-            let slice = entry.staging.slice(..entry.mapped_bytes);
-            let view = slice.get_mapped_range().map_err(|_| ())?;
+    pub(crate) fn collect(&mut self, mode: Collect, visit: &mut dyn FnMut(&IRect, &[u32], &[u32])) -> Result<(), ()> {
+        let queue = &self.context.queue;
+        self.readbacks.collect(&self.context.instance, mode, |view, entry| {
             if entry.stamps {
                 let at = (entry.painted_bytes + entry.span_bytes) as usize;
                 let stamp = |offset: usize| u64::from_le_bytes(view[at + offset..at + offset + 8].try_into().unwrap_or([0u8; 8]));
                 let (begin, end) = (stamp(0), stamp(8));
                 if end > begin {
-                    let period = self.context.queue.get_timestamp_period() as f64;
-                    crate::perf::gpu_exec_ns(((end - begin) as f64 * period) as u64);
+                    crate::perf::gpu_exec_ns(((end - begin) as f64 * queue.get_timestamp_period() as f64) as u64);
                 }
             }
             let words: &[u32] = bytemuck::cast_slice(&view[..(entry.painted_bytes + entry.span_bytes) as usize]);
@@ -2317,16 +2214,8 @@ impl GpuBrushEngine {
                 let spans = &words[at..at + h * 2];
                 visit(rect, painted, spans);
             }
-            drop(view);
-        }
-        entry.staging.unmap();
-        // `blocked_us` is how long the CPU really stood still for this result: ~0 when the
-        // pipeline works, which the overlay's "wait" figure now shows.
-        crate::perf::gpu_submit(blocked_us, entry.mapped_bytes);
-        if self.staging_free.len() <= MAX_IN_FLIGHT {
-            self.staging_free.push(entry.staging);
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Bring the GPU-held stroke alpha back (failure recovery only): `(tile, TILE*TILE alpha words)`.

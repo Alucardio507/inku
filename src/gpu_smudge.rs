@@ -24,13 +24,14 @@
 //! is still decided on the CPU and uploaded as plain numbers; only what depends on pixels runs on
 //! the device. The CPU engine remains the reference and the fallback.
 
-use std::{borrow::Cow, collections::VecDeque, sync::Arc, sync::atomic::AtomicU8};
+use std::{borrow::Cow, sync::Arc};
 
 use bytemuck::{Pod, Zeroable};
 
 use crate::{
     doc::Doc,
-    gpu::{BrushOutput, Collect, GpuContext, OutputChunk, MAP_OK, MAP_WAITING},
+    gpu::{BrushOutput, Collect, GpuContext, OutputChunk},
+    gpu_readback::Readbacks,
     raster::IRect,
 };
 
@@ -825,11 +826,8 @@ pub(crate) struct SmudgeGpu {
     /// Size of each of the two scratch regions, in `vec4`s.
     scratch_cap: u32,
     out_px: wgpu::Buffer,
-    /// Idle readback buffers. Every submit in flight owns one (a mapped buffer cannot be copied
-    /// into by the next submit).
-    staging_free: Vec<wgpu::Buffer>,
-    /// Submits whose pixels are on their way back, oldest first (see `collect`).
-    pending: VecDeque<Pending>,
+    /// Submits whose pixels are on their way back: each one's gathered rectangle (see `collect`).
+    readbacks: Readbacks<IRect>,
     /// Keep a GPU-side copy of every submit's results for `take_outputs` (the GPU canvas writes
     /// them into its resident tiles, so a blend shows this frame, before the readback lands).
     capture: bool,
@@ -889,8 +887,7 @@ impl SmudgeGpu {
             scratch,
             scratch_cap: 1,
             out_px,
-            staging_free: Vec::new(),
-            pending: VecDeque::new(),
+            readbacks: Readbacks::new("inku blend readback"),
             capture: false,
             outputs: Vec::new(),
             bind_groups: Vec::new(),
@@ -1157,7 +1154,7 @@ impl SmudgeGpu {
         let span_at = (SPAN0 as u64 + 2 * r.y0 as u64) * 4;
         // The next submit overwrites `out_px` and the spans, which is fine: queue order runs these
         // copies first. Only the readback buffer must be this submit's own.
-        let staging = self.take_staging(px_bytes + span_bytes);
+        let staging = self.readbacks.staging(&self.ctx.device, px_bytes + span_bytes);
         enc.copy_buffer_to_buffer(&self.out_px, 0, &staging, 0, px_bytes);
         enc.copy_buffer_to_buffer(&self.ctl, span_at, &staging, px_bytes, span_bytes);
         if self.capture {
@@ -1170,30 +1167,13 @@ impl SmudgeGpu {
         }
         ctx.queue.submit([enc.finish()]);
 
-        // Ask for the results now, but do not wait: the callback runs from whichever poll first
-        // sees the submit finished, and only flips a flag.
-        let state = Arc::new(AtomicU8::new(MAP_WAITING));
-        let flag = state.clone();
-        staging.slice(..px_bytes + span_bytes).map_async(wgpu::MapMode::Read, move |result| {
-            let value = if result.is_ok() { MAP_OK } else { crate::gpu::MAP_FAILED };
-            flag.store(value, std::sync::atomic::Ordering::Release);
-        });
-        self.pending.push_back(Pending { staging, state, rect: r, px_bytes, span_bytes });
+        self.readbacks.push(staging, px_bytes + span_bytes, r);
         Ok(())
-    }
-
-    /// A readback buffer of at least `bytes`, recycled when one is free.
-    fn take_staging(&mut self, bytes: u64) -> wgpu::Buffer {
-        if let Some(i) = self.staging_free.iter().position(|b| b.size() >= bytes) {
-            return self.staging_free.swap_remove(i);
-        }
-        self.staging_free.pop(); // retire a too-small spare instead of growing the pool
-        buf(&self.ctx.device, "inku blend readback", bytes.next_power_of_two().max(8192), wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST)
     }
 
     /// Whether results of earlier submits are still on their way.
     pub(crate) fn has_pending(&self) -> bool {
-        !self.pending.is_empty()
+        !self.readbacks.is_empty()
     }
 
     /// Bring finished submits home: `visit` gets, oldest first, the gathered rectangle of every
@@ -1203,66 +1183,12 @@ impl SmudgeGpu {
     /// says whether to wait for the device (see `gpu::Collect`). On error the remaining results
     /// are dropped.
     pub(crate) fn collect(&mut self, mode: Collect, visit: &mut dyn FnMut(&IRect, &[u32], &[u32])) -> Result<(), ()> {
-        use std::sync::atomic::Ordering::Acquire;
-        if self.pending.is_empty() {
-            return Ok(());
-        }
-        let keep = match mode {
-            Collect::Ready => usize::MAX,
-            Collect::Throttle => crate::gpu::MAX_IN_FLIGHT,
-            Collect::All => 0,
-        };
-        self.ctx.instance.poll_all(false);
-        let (mut blocked_us, mut stalls, mut waited) = (0u64, 0u32, false);
-        loop {
-            let mut applied = 0usize;
-            while self.pending.front().is_some_and(|p| p.state.load(Acquire) != MAP_WAITING) {
-                let Some(entry) = self.pending.pop_front() else { break };
-                if self.apply(entry, std::mem::take(&mut blocked_us), visit).is_err() {
-                    self.pending.clear();
-                    return Err(());
-                }
-                applied += 1;
-            }
-            if self.pending.len() <= keep {
-                return Ok(());
-            }
-            if applied > 0 {
-                stalls = 0;
-            } else if waited {
-                // The device poll finished but the oldest map is still unresolved: give the driver
-                // a moment, and give up rather than hang the UI forever.
-                stalls += 1;
-                if stalls > crate::gpu::STALL_LIMIT {
-                    self.pending.clear();
-                    return Err(());
-                }
-                std::thread::sleep(std::time::Duration::from_micros(100));
-            }
-            let waiting = std::time::Instant::now();
-            self.ctx.instance.poll_all(true);
-            blocked_us += waiting.elapsed().as_micros() as u64;
-            waited = true;
-        }
-    }
-
-    fn apply(&mut self, entry: Pending, blocked_us: u64, visit: &mut dyn FnMut(&IRect, &[u32], &[u32])) -> Result<(), ()> {
-        if entry.state.load(std::sync::atomic::Ordering::Acquire) != MAP_OK {
-            return Err(());
-        }
-        let bytes = entry.px_bytes + entry.span_bytes;
-        {
-            let view = entry.staging.slice(..bytes).get_mapped_range().map_err(|_| ())?;
-            let words: &[u32] = bytemuck::cast_slice(&view);
-            let area = (entry.px_bytes / 4) as usize;
-            visit(&entry.rect, &words[..area], &words[area..area + (entry.span_bytes / 4) as usize]);
-        }
-        entry.staging.unmap();
-        crate::perf::gpu_submit(blocked_us, bytes);
-        if self.staging_free.len() <= crate::gpu::MAX_IN_FLIGHT {
-            self.staging_free.push(entry.staging);
-        }
-        Ok(())
+        self.readbacks.collect(&self.ctx.instance, mode, |view, rect| {
+            let words: &[u32] = bytemuck::cast_slice(view);
+            let (w, h) = ((rect.x1 - rect.x0) as usize, (rect.y1 - rect.y0) as usize);
+            visit(rect, &words[..w * h], &words[w * h..w * h + h * 2]);
+            Ok(())
+        })
     }
 
     /// Keep (or stop keeping) a GPU-side copy of each submit's results (see `capture`).
@@ -1277,15 +1203,4 @@ impl SmudgeGpu {
     pub(crate) fn take_outputs(&mut self) -> Vec<BrushOutput> {
         std::mem::take(&mut self.outputs)
     }
-}
-
-/// One submit whose gathered pixels and spans are being copied back to the CPU.
-struct Pending {
-    /// Holds `pixels | spans`; mapped as soon as the submit was queued.
-    staging: wgpu::Buffer,
-    /// `MAP_WAITING` until the `map_async` callback has run, then `MAP_OK` or `MAP_FAILED`.
-    state: Arc<AtomicU8>,
-    rect: IRect,
-    px_bytes: u64,
-    span_bytes: u64,
 }
