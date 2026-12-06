@@ -58,19 +58,31 @@ pub(crate) fn min_gpu_brush_size() -> i32 {
 }
 
 const FLOW_LUT_SIZE: usize = 1024;
-// Lanczos3 mip generation for zoomed-out canvas tiles. The two separable passes keep the
-// number of taps linear in the source footprint instead of doing a large 2D convolution.
-const MIP_HORIZONTAL_WGSL: &str = r#"
+// Mip generation for zoomed-out canvas tiles. Every mip shader starts with `MIP_COMMON_WGSL`; the
+// Lanczos3 ones also with `LANCZOS_WGSL`, whose two separable passes keep the number of taps
+// linear in the source footprint instead of doing a large 2D convolution.
+const MIP_COMMON_WGSL: &str = r#"
 struct MipParams {
     src_side: u32,
     dst_side: u32,
     factor: u32,
     tile_count: u32,
 };
-@group(0) @binding(0) var<storage, read> source_pixels: array<u32>;
-@group(0) @binding(1) var<storage, read_write> horizontal_pixels: array<vec4<f32>>;
-@group(0) @binding(2) var<uniform> mp: MipParams;
 
+fn texel(packed: u32) -> vec4<f32> {
+    return vec4<f32>(
+        f32(packed & 255u),
+        f32((packed >> 8u) & 255u),
+        f32((packed >> 16u) & 255u),
+        f32((packed >> 24u) & 255u)
+    );
+}
+"#;
+
+/// The Lanczos3 filter along one axis. Each shader using it defines `tap(tile, along, across)`:
+/// its source texel (0..255 floats) at `along` on the filtered axis (already clamped to the
+/// tile) and `across` on the other.
+const LANCZOS_WGSL: &str = r#"
 fn sinc(x: f32) -> f32 {
     if abs(x) < 1.0e-6 { return 1.0; }
     let p = 3.141592653589793 * x;
@@ -80,6 +92,36 @@ fn sinc(x: f32) -> f32 {
 fn lanczos3(x: f32) -> f32 {
     if abs(x) >= 3.0 { return 0.0; }
     return sinc(x) * sinc(x / 3.0);
+}
+
+// The filtered value of reduced texel `along` (on the filtered axis), `across` the other.
+fn lanczos(tile: u32, along: u32, across: u32) -> vec4<f32> {
+    let scale = f32(mp.factor);
+    let centre = (f32(along) + 0.5) * scale - 0.5;
+    let radius = 3.0 * scale;
+    let first = i32(floor(centre - radius));
+    let last = i32(ceil(centre + radius));
+    var sum = vec4<f32>(0.0);
+    var total = 0.0;
+    for (var s = first; s <= last; s = s + 1) {
+        let weight = lanczos3((f32(s) - centre) / scale);
+        if weight == 0.0 { continue; }
+        let clamped = u32(clamp(s, 0, i32(mp.src_side) - 1));
+        sum += tap(tile, clamped, across) * weight;
+        total += weight;
+    }
+    return select(sum, sum / total, abs(total) > 1.0e-6);
+}
+"#;
+
+/// Horizontal pass: uploaded tile pictures to a float buffer of `dst_side x src_side` per tile.
+const MIP_HORIZONTAL_WGSL: &str = r#"
+@group(0) @binding(0) var<storage, read> source_pixels: array<u32>;
+@group(0) @binding(1) var<storage, read_write> horizontal_pixels: array<vec4<f32>>;
+@group(0) @binding(2) var<uniform> mp: MipParams;
+
+fn tap(tile: u32, x: u32, y: u32) -> vec4<f32> {
+    return texel(source_pixels[tile * mp.src_side * mp.src_side + y * mp.src_side + x]);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -88,55 +130,18 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let y = id.y;
     let tile = id.z;
     if x >= mp.dst_side || y >= mp.src_side || tile >= mp.tile_count { return; }
-
-    let scale = f32(mp.factor);
-    let centre = (f32(x) + 0.5) * scale - 0.5;
-    let radius = 3.0 * scale;
-    let first = i32(floor(centre - radius));
-    let last = i32(ceil(centre + radius));
-    let tile_base = tile * mp.src_side * mp.src_side;
-    var sum = vec4<f32>(0.0);
-    var total = 0.0;
-    for (var sx = first; sx <= last; sx = sx + 1) {
-        let weight = lanczos3((f32(sx) - centre) / scale);
-        if weight == 0.0 { continue; }
-        let clamped_x = u32(clamp(sx, 0, i32(mp.src_side) - 1));
-        let packed = source_pixels[tile_base + y * mp.src_side + clamped_x];
-        let rgba = vec4<f32>(
-            f32(packed & 255u),
-            f32((packed >> 8u) & 255u),
-            f32((packed >> 16u) & 255u),
-            f32((packed >> 24u) & 255u)
-        );
-        sum += rgba * weight;
-        total += weight;
-    }
-    let value = select(sum, sum / total, abs(total) > 1.0e-6);
-    let out_base = tile * mp.src_side * mp.dst_side;
-    horizontal_pixels[out_base + y * mp.dst_side + x] = value;
+    horizontal_pixels[tile * mp.src_side * mp.dst_side + y * mp.dst_side + x] = lanczos(tile, x, y);
 }
 "#;
 
+/// Vertical pass: the horizontal pass's buffer to packed premultiplied pixels (read back).
 const MIP_VERTICAL_WGSL: &str = r#"
-struct MipParams {
-    src_side: u32,
-    dst_side: u32,
-    factor: u32,
-    tile_count: u32,
-};
 @group(0) @binding(0) var<storage, read> horizontal_pixels: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read_write> reduced_pixels: array<u32>;
 @group(0) @binding(2) var<uniform> mp: MipParams;
 
-fn sinc(x: f32) -> f32 {
-    if abs(x) < 1.0e-6 { return 1.0; }
-    let p = 3.141592653589793 * x;
-    return sin(p) / p;
-}
-
-fn lanczos3(x: f32) -> f32 {
-    if abs(x) >= 3.0 { return 0.0; }
-    return sinc(x) * sinc(x / 3.0);
+fn tap(tile: u32, y: u32, x: u32) -> vec4<f32> {
+    return horizontal_pixels[tile * mp.src_side * mp.dst_side + y * mp.dst_side + x];
 }
 
 fn pack_premultiplied(value: vec4<f32>) -> u32 {
@@ -154,25 +159,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let y = id.y;
     let tile = id.z;
     if x >= mp.dst_side || y >= mp.dst_side || tile >= mp.tile_count { return; }
-
-    let scale = f32(mp.factor);
-    let centre = (f32(y) + 0.5) * scale - 0.5;
-    let radius = 3.0 * scale;
-    let first = i32(floor(centre - radius));
-    let last = i32(ceil(centre + radius));
-    let tile_base = tile * mp.src_side * mp.dst_side;
-    var sum = vec4<f32>(0.0);
-    var total = 0.0;
-    for (var sy = first; sy <= last; sy = sy + 1) {
-        let weight = lanczos3((f32(sy) - centre) / scale);
-        if weight == 0.0 { continue; }
-        let clamped_y = u32(clamp(sy, 0, i32(mp.src_side) - 1));
-        sum += horizontal_pixels[tile_base + clamped_y * mp.dst_side + x] * weight;
-        total += weight;
-    }
-    let value = select(sum, sum / total, abs(total) > 1.0e-6);
-    let out_base = tile * mp.dst_side * mp.dst_side;
-    reduced_pixels[out_base + y * mp.dst_side + x] = pack_premultiplied(value);
+    reduced_pixels[tile * mp.dst_side * mp.dst_side + y * mp.dst_side + x] = pack_premultiplied(lanczos(tile, y, x));
 }
 "#;
 
@@ -181,26 +168,13 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 /// buffer that would have to be read back. Same rounding as `pack_premultiplied`, so the stored
 /// texels are bit-identical to the read-back path.
 const MIP_VERTICAL_ATLAS_WGSL: &str = r#"
-struct MipParams {
-    src_side: u32,
-    dst_side: u32,
-    factor: u32,
-    tile_count: u32,
-};
 @group(0) @binding(0) var<storage, read> horizontal_pixels: array<vec4<f32>>;
 @group(0) @binding(1) var atlas: texture_storage_2d_array<rgba8unorm, write>;
 @group(0) @binding(2) var<uniform> mp: MipParams;
 @group(0) @binding(3) var<storage, read> layers: array<u32>;
 
-fn sinc(x: f32) -> f32 {
-    if abs(x) < 1.0e-6 { return 1.0; }
-    let p = 3.141592653589793 * x;
-    return sin(p) / p;
-}
-
-fn lanczos3(x: f32) -> f32 {
-    if abs(x) >= 3.0 { return 0.0; }
-    return sinc(x) * sinc(x / 3.0);
+fn tap(tile: u32, y: u32, x: u32) -> vec4<f32> {
+    return horizontal_pixels[tile * mp.src_side * mp.dst_side + y * mp.dst_side + x];
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -209,23 +183,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let y = id.y;
     let tile = id.z;
     if x >= mp.dst_side || y >= mp.dst_side || tile >= mp.tile_count { return; }
-
-    let scale = f32(mp.factor);
-    let centre = (f32(y) + 0.5) * scale - 0.5;
-    let radius = 3.0 * scale;
-    let first = i32(floor(centre - radius));
-    let last = i32(ceil(centre + radius));
-    let tile_base = tile * mp.src_side * mp.dst_side;
-    var sum = vec4<f32>(0.0);
-    var total = 0.0;
-    for (var sy = first; sy <= last; sy = sy + 1) {
-        let weight = lanczos3((f32(sy) - centre) / scale);
-        if weight == 0.0 { continue; }
-        let clamped_y = u32(clamp(sy, 0, i32(mp.src_side) - 1));
-        sum += horizontal_pixels[tile_base + clamped_y * mp.dst_side + x] * weight;
-        total += weight;
-    }
-    let value = clamp(select(sum, sum / total, abs(total) > 1.0e-6), vec4<f32>(0.0), vec4<f32>(255.0));
+    let value = clamp(lanczos(tile, y, x), vec4<f32>(0.0), vec4<f32>(255.0));
     let a = round(value.a);
     let rgb = min(round(value.rgb), vec3<f32>(a));
     textureStore(atlas, vec2<i32>(i32(x), i32(y)), i32(layers[tile]), vec4<f32>(rgb, a) / 255.0);
@@ -237,26 +195,13 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 /// edited tile are rebuilt entirely on the GPU. Texels are turned back into the exact 0..255
 /// integers the buffer path reads, so both paths filter the same numbers.
 const MIP_HORIZONTAL_FROM_ATLAS_WGSL: &str = r#"
-struct MipParams {
-    src_side: u32,
-    dst_side: u32,
-    factor: u32,
-    tile_count: u32,
-};
 @group(0) @binding(0) var source: texture_2d_array<f32>;
 @group(0) @binding(1) var<storage, read_write> horizontal_pixels: array<vec4<f32>>;
 @group(0) @binding(2) var<uniform> mp: MipParams;
 @group(0) @binding(3) var<storage, read> source_layers: array<u32>;
 
-fn sinc(x: f32) -> f32 {
-    if abs(x) < 1.0e-6 { return 1.0; }
-    let p = 3.141592653589793 * x;
-    return sin(p) / p;
-}
-
-fn lanczos3(x: f32) -> f32 {
-    if abs(x) >= 3.0 { return 0.0; }
-    return sinc(x) * sinc(x / 3.0);
+fn tap(tile: u32, x: u32, y: u32) -> vec4<f32> {
+    return round(textureLoad(source, vec2<i32>(i32(x), i32(y)), i32(source_layers[tile]), 0) * 255.0);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -265,26 +210,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let y = id.y;
     let tile = id.z;
     if x >= mp.dst_side || y >= mp.src_side || tile >= mp.tile_count { return; }
-
-    let scale = f32(mp.factor);
-    let centre = (f32(x) + 0.5) * scale - 0.5;
-    let radius = 3.0 * scale;
-    let first = i32(floor(centre - radius));
-    let last = i32(ceil(centre + radius));
-    let layer = i32(source_layers[tile]);
-    var sum = vec4<f32>(0.0);
-    var total = 0.0;
-    for (var sx = first; sx <= last; sx = sx + 1) {
-        let weight = lanczos3((f32(sx) - centre) / scale);
-        if weight == 0.0 { continue; }
-        let clamped_x = clamp(sx, 0, i32(mp.src_side) - 1);
-        let rgba = round(textureLoad(source, vec2<i32>(clamped_x, i32(y)), layer, 0) * 255.0);
-        sum += rgba * weight;
-        total += weight;
-    }
-    let value = select(sum, sum / total, abs(total) > 1.0e-6);
-    let out_base = tile * mp.src_side * mp.dst_side;
-    horizontal_pixels[out_base + y * mp.dst_side + x] = value;
+    horizontal_pixels[tile * mp.src_side * mp.dst_side + y * mp.dst_side + x] = lanczos(tile, x, y);
 }
 "#;
 
@@ -293,12 +219,6 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 /// CPU. Nothing is filtered, so the stored texels are bit-identical to the CPU reference. This
 /// variant reads uploaded tile pictures (the same source buffer layout as the Lanczos3 passes).
 const NEAREST_INTO_ATLAS_WGSL: &str = r#"
-struct MipParams {
-    src_side: u32,
-    dst_side: u32,
-    factor: u32,
-    tile_count: u32,
-};
 @group(0) @binding(0) var<storage, read> source_pixels: array<u32>;
 @group(0) @binding(1) var atlas: texture_storage_2d_array<rgba8unorm, write>;
 @group(0) @binding(2) var<uniform> mp: MipParams;
@@ -312,13 +232,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if x >= mp.dst_side || y >= mp.dst_side || tile >= mp.tile_count { return; }
     let c = mp.factor / 2u;
     let packed = source_pixels[tile * mp.src_side * mp.src_side + (y * mp.factor + c) * mp.src_side + x * mp.factor + c];
-    let rgba = vec4<f32>(
-        f32(packed & 255u),
-        f32((packed >> 8u) & 255u),
-        f32((packed >> 16u) & 255u),
-        f32((packed >> 24u) & 255u)
-    );
-    textureStore(atlas, vec2<i32>(i32(x), i32(y)), i32(layers[tile]), rgba / 255.0);
+    textureStore(atlas, vec2<i32>(i32(x), i32(y)), i32(layers[tile]), texel(packed) / 255.0);
 }
 "#;
 
@@ -326,12 +240,6 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 /// level-0 page) stored into a slot of the reduced level. Texels go through the same exact
 /// 0..255 integers as `NEAREST_INTO_ATLAS_WGSL`.
 const NEAREST_ATLAS_TO_ATLAS_WGSL: &str = r#"
-struct MipParams {
-    src_side: u32,
-    dst_side: u32,
-    factor: u32,
-    tile_count: u32,
-};
 @group(0) @binding(0) var source: texture_2d_array<f32>;
 @group(0) @binding(1) var atlas: texture_storage_2d_array<rgba8unorm, write>;
 @group(0) @binding(2) var<uniform> mp: MipParams;
@@ -1072,6 +980,22 @@ pub(crate) fn initialization_finished() -> bool {
     matches!(*state().lock().unwrap_or_else(|e| e.into_inner()), InitState::Ready | InitState::Failed)
 }
 
+/// A compute pipeline (with the layout the shader implies) straight from WGSL source.
+pub(crate) fn compute_pipeline(device: &wgpu::Device, label: &str, source: &str, entry: &str) -> wgpu::ComputePipeline {
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(label),
+        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(source)),
+    });
+    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(label),
+        layout: None,
+        module: &module,
+        entry_point: Some(entry),
+        compilation_options: Default::default(),
+        cache: None,
+    })
+}
+
 fn make_buffer(device: &wgpu::Device, label: &str, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false })
 }
@@ -1282,30 +1206,8 @@ impl GpuContext {
             crate::log::error(format!("GPU error outside any check (the app carries on): {error}"));
         }));
         let validation_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("inku brush raster / compositing WGSL"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Owned(brush_shader_source())),
-        });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("inku resident batched brush compute pipeline"),
-            layout: None,
-            module: &shader,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        let mask_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("inku brush mask generator WGSL"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Owned(mask_shader_source())),
-        });
-        let mask_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("inku brush mask generator pipeline"),
-            layout: None,
-            module: &mask_shader,
-            entry_point: Some("gen_mask"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        let pipeline = compute_pipeline(&device, "inku resident batched brush compute pipeline", &brush_shader_source(), "main");
+        let mask_pipeline = compute_pipeline(&device, "inku brush mask generator pipeline", &mask_shader_source(), "gen_mask");
         if pollster::block_on(validation_scope.pop()).is_some() {
             crate::log::warn("GPU brush shader validation failed; using CPU brush engine");
             return None;
@@ -1315,30 +1217,9 @@ impl GpuContext {
         // A separate validation scope keeps a shader/compiler issue in the optional view filter
         // from disabling the already-working GPU brush engine.
         let mip_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let mip_h_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("inku Lanczos3 mip horizontal WGSL"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(MIP_HORIZONTAL_WGSL)),
-        });
-        let mip_v_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("inku Lanczos3 mip vertical WGSL"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(MIP_VERTICAL_WGSL)),
-        });
-        let mip_horizontal = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("inku Lanczos3 mip horizontal pass"),
-            layout: None,
-            module: &mip_h_shader,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        let mip_vertical = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("inku Lanczos3 mip vertical pass"),
-            layout: None,
-            module: &mip_v_shader,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        let mip = |label: &str, main: &str| compute_pipeline(&device, label, &[MIP_COMMON_WGSL, LANCZOS_WGSL, main].concat(), "main");
+        let mip_horizontal = mip("inku Lanczos3 mip horizontal pass", MIP_HORIZONTAL_WGSL);
+        let mip_vertical = mip("inku Lanczos3 mip vertical pass", MIP_VERTICAL_WGSL);
         let mip_error = pollster::block_on(mip_scope.pop()).is_some();
         let (mip_horizontal, mip_vertical) = if mip_error {
             crate::log::warn("GPU Lanczos3 view filter unavailable; using the matching CPU filter");
@@ -1348,52 +1229,17 @@ impl GpuContext {
         };
         // The atlas-writing variant is optional on top (the GPU canvas reduces edited tiles with it).
         let atlas_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let mip_atlas_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("inku Lanczos3 mip vertical-to-atlas WGSL"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(MIP_VERTICAL_ATLAS_WGSL)),
-        });
-        let mip_vertical_atlas = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("inku Lanczos3 mip vertical-to-atlas pass"),
-            layout: None,
-            module: &mip_atlas_shader,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        let mip_from_atlas_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("inku Lanczos3 mip horizontal-from-atlas WGSL"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(MIP_HORIZONTAL_FROM_ATLAS_WGSL)),
-        });
-        let mip_horizontal_atlas = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("inku Lanczos3 mip horizontal-from-atlas pass"),
-            layout: None,
-            module: &mip_from_atlas_shader,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        let mip_vertical_atlas = mip("inku Lanczos3 mip vertical-to-atlas pass", MIP_VERTICAL_ATLAS_WGSL);
+        let mip_horizontal_atlas = mip("inku Lanczos3 mip horizontal-from-atlas pass", MIP_HORIZONTAL_FROM_ATLAS_WGSL);
         let atlas_ok = pollster::block_on(atlas_scope.pop()).is_none() && !mip_error;
         let mip_vertical_atlas = atlas_ok.then_some(mip_vertical_atlas);
         let mip_horizontal_atlas = atlas_ok.then_some(mip_horizontal_atlas);
         // Hard mips into the atlas: independent of the Lanczos3 passes (a failure here only sends
         // hard mips back to the CPU, as before).
         let nearest_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let nearest_pipeline = |label: &str, wgsl: &'static str| {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(wgsl)),
-            });
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(label),
-                layout: None,
-                module: &module,
-                entry_point: Some("main"),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        };
-        let nearest_into_atlas = nearest_pipeline("inku nearest mip into atlas", NEAREST_INTO_ATLAS_WGSL);
-        let nearest_atlas_to_atlas = nearest_pipeline("inku nearest mip atlas-to-atlas", NEAREST_ATLAS_TO_ATLAS_WGSL);
+        let nearest = |label: &str, main: &str| compute_pipeline(&device, label, &[MIP_COMMON_WGSL, main].concat(), "main");
+        let nearest_into_atlas = nearest("inku nearest mip into atlas", NEAREST_INTO_ATLAS_WGSL);
+        let nearest_atlas_to_atlas = nearest("inku nearest mip atlas-to-atlas", NEAREST_ATLAS_TO_ATLAS_WGSL);
         let nearest_ok = pollster::block_on(nearest_scope.pop()).is_none();
         if !nearest_ok {
             crate::log::warn("GPU nearest mip passes unavailable; hard mips stay on the CPU");

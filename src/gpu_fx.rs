@@ -1590,20 +1590,7 @@ static PIPELINES: OnceLock<Option<Pipelines>> = OnceLock::new();
 
 fn build_pipelines(device: &wgpu::Device) -> Option<Pipelines> {
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let make = |label: &str, source: &str| {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(label),
-            source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Owned(source.to_owned())),
-        });
-        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some(label),
-            layout: None,
-            module: &module,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        })
-    };
+    let make = |label: &str, source: &str| gpu::compute_pipeline(device, label, source, "main");
     let pipelines = Pipelines {
         to_f: make("inku fx to-float", TO_F_WGSL),
         from_f: make("inku fx from-float", FROM_F_WGSL),
