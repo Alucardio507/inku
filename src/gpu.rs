@@ -28,7 +28,6 @@
 //! shares this module's device (its CPU engine stays as the fallback).
 
 use std::{
-    borrow::Cow,
     ops::Range,
     sync::{Arc, Mutex, OnceLock, mpsc},
     thread,
@@ -36,7 +35,7 @@ use std::{
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::{gpu_readback::Readbacks, raster::IRect, tool::Style};
+use crate::{gpu_readback::Readbacks, gpu_util::compute_pipeline, raster::IRect, tool::Style};
 
 /// Minimum brush diameter for switching a stroke to the GPU dab path.
 pub(crate) const MIN_GPU_BRUSH_SIZE: i32 = 32;
@@ -971,22 +970,6 @@ pub(crate) fn is_ready() -> bool {
 /// Whether asynchronous GPU initialisation reached either a ready or failed terminal state.
 pub(crate) fn initialization_finished() -> bool {
     matches!(*state().lock().unwrap_or_else(|e| e.into_inner()), InitState::Ready | InitState::Failed)
-}
-
-/// A compute pipeline (with the layout the shader implies) straight from WGSL source.
-pub(crate) fn compute_pipeline(device: &wgpu::Device, label: &str, source: &str, entry: &str) -> wgpu::ComputePipeline {
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some(label),
-        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(source)),
-    });
-    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some(label),
-        layout: None,
-        module: &module,
-        entry_point: Some(entry),
-        compilation_options: Default::default(),
-        cache: None,
-    })
 }
 
 fn make_buffer(device: &wgpu::Device, label: &str, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {

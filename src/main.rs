@@ -75,6 +75,7 @@ mod gpu;
 mod gpu_canvas;
 mod gpu_fx;
 mod gpu_readback;
+mod gpu_util;
 mod gpu_smudge;
 mod io;
 mod log;

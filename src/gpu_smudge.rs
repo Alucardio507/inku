@@ -32,6 +32,7 @@ use crate::{
     doc::Doc,
     gpu::{BrushOutput, Collect, GpuContext, OutputChunk},
     gpu_readback::Readbacks,
+    gpu_util::storage_entry,
     raster::IRect,
 };
 
@@ -747,12 +748,7 @@ impl Pipelines {
             label: Some("inku blend tool WGSL"),
             source: wgpu::ShaderSource::Wgsl(Cow::Owned(shader_source())),
         });
-        let storage = |binding: u32, read_only: bool| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only }, has_dynamic_offset: false, min_binding_size: None },
-            count: None,
-        };
+        let storage = |binding: u32, read_only: bool| storage_entry(binding, wgpu::ShaderStages::COMPUTE, read_only);
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("inku blend bindings"),
             entries: &[
