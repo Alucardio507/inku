@@ -19,6 +19,9 @@
 //!     rounding steps (straight/premultiplied conversion in integer maths). Its float maths may
 //!     round a channel one step differently now and then; the tests bound that.
 //!
+//!   * ASCII art: a thread per cell averages it, then a thread per pixel picks the cell's glyph and
+//!     draws it, in the same integer maths as `effects::ascii` (so the bytes are identical).
+//!
 //! `try_run` returns `None` whenever the GPU cannot or should not do the job (not ready, small
 //! image, unsupported setting, buffer limits, out of memory, any validation problem); the caller
 //! then simply runs the CPU kernel. Nothing here ever panics on a device error: every submission
@@ -1498,6 +1501,140 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 const SORT_MAX: usize = 4096;
 const SORT_SHARED: u32 = 2 * 4096 * 4;
 
+/// ASCII art (`effects::ascii`), first pass: a thread per cell sums its pixels
+/// (`ascii::cell_stats`).
+const ASCII_COMMON_WGSL: &str = r#"
+struct As {
+    a: vec4<u32>,   // width, height, cell width, cell height
+    b: vec4<u32>,   // columns, rows, edge strength² (0xffffffff: no edges), bold
+    c: vec4<u32>,   // ink mode, ink rgb, background mode, paper rgb
+    d: vec4<u32>,   // dim, where the font starts in `tab`, pixel count, -
+}
+
+fn cell_luma(c: u32) -> u32 {
+    return (54u * (c & 255u) + 183u * ((c >> 8u) & 255u) + 18u * ((c >> 16u) & 255u)) / 255u;
+}
+"#;
+
+const ASCII_CELLS_WGSL: &str = r#"
+@group(0) @binding(0) var<storage, read> src: array<u32>;
+@group(0) @binding(1) var<storage, read_write> cells: array<u32>;
+@group(0) @binding(2) var<uniform> u: As;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+    let i = gid.x + gid.y * nwg.x * 64u;
+    let cols = u.b.x;
+    if (i >= cols * u.b.y) { return; }
+    let x0 = (i % cols) * u.a.z;
+    let y0 = (i / cols) * u.a.w;
+    let x1 = min(x0 + u.a.z, u.a.x);
+    let y1 = min(y0 + u.a.w, u.a.y);
+    var s = vec4<u32>(0u);
+    for (var y = y0; y < y1; y = y + 1u) {
+        for (var x = x0; x < x1; x = x + 1u) {
+            let p = src[y * u.a.x + x];
+            s = s + vec4<u32>(p & 255u, (p >> 8u) & 255u, (p >> 16u) & 255u, p >> 24u);
+        }
+    }
+    let n = (x1 - x0) * (y1 - y0);
+    let a = (s.w + n / 2u) / n;
+    var c = vec3<u32>(0u);
+    if (s.w != 0u) {
+        c = min((s.xyz * 255u + vec3<u32>(s.w / 2u)) / s.w, vec3<u32>(255u));
+    }
+    cells[i] = c.x | (c.y << 8u) | (c.z << 16u) | (a << 24u);
+}
+"#;
+
+/// Second pass: a thread per pixel picks its cell's glyph (`ascii::cell_glyph`) and draws it
+/// (`ascii::draw_pixel`).
+const ASCII_DRAW_WGSL: &str = r#"
+@group(0) @binding(0) var<storage, read> src: array<u32>;
+@group(0) @binding(1) var<storage, read_write> dst: array<u32>;
+@group(0) @binding(2) var<storage, read> cells: array<u32>;
+@group(0) @binding(3) var<uniform> u: As;
+@group(0) @binding(4) var<storage, read> tab: array<u32>;
+
+fn edge_l(cx: i32, cy: i32, dx: i32, dy: i32) -> i32 {
+    let x = u32(clamp(cx + dx, 0, i32(u.b.x) - 1));
+    let y = u32(clamp(cy + dy, 0, i32(u.b.y) - 1));
+    let c = cells[y * u.b.x + x];
+    return i32(cell_luma(c) * (c >> 24u) / 255u);
+}
+
+fn ink_at(g: u32, gx: u32, gy: u32) -> bool {
+    let word = tab[u.d.y + 2u * g + gy / 4u];
+    return ((word >> ((gy % 4u) * 8u + gx)) & 1u) == 1u;
+}
+
+fn premul(c: u32, a: u32) -> u32 {
+    var o = vec3<u32>(c & 255u, (c >> 8u) & 255u, (c >> 16u) & 255u);
+    if (a != 255u) {
+        o = (o * a + vec3<u32>(127u)) / 255u;
+    }
+    return o.x | (o.y << 8u) | (o.z << 16u) | (a << 24u);
+}
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+    let i = gid.x + gid.y * nwg.x * 256u;
+    if (i >= u.d.z) { return; }
+    let x = i % u.a.x;
+    let y = i / u.a.x;
+    let cx = x / u.a.z;
+    let cy = y / u.a.w;
+    let cell = cells[cy * u.b.x + cx];
+    let a = cell >> 24u;
+    if (a == 0u) {
+        dst[i] = 0u;
+        return;
+    }
+    var g = tab[cell_luma(cell)];
+    if (u.b.z != 0xffffffffu) {
+        let ix = i32(cx);
+        let iy = i32(cy);
+        let gx = edge_l(ix, iy, 1, -1) + 2 * edge_l(ix, iy, 1, 0) + edge_l(ix, iy, 1, 1)
+            - edge_l(ix, iy, -1, -1) - 2 * edge_l(ix, iy, -1, 0) - edge_l(ix, iy, -1, 1);
+        let gy = edge_l(ix, iy, -1, 1) + 2 * edge_l(ix, iy, 0, 1) + edge_l(ix, iy, 1, 1)
+            - edge_l(ix, iy, -1, -1) - 2 * edge_l(ix, iy, 0, -1) - edge_l(ix, iy, 1, -1);
+        if (u32(gx * gx + gy * gy) >= u.b.z) {
+            let ax = abs(gx);
+            let ay = abs(gy);
+            var dir = 3u;
+            if (5 * ay <= 2 * ax) {
+                dir = 0u;
+            } else if (5 * ax <= 2 * ay) {
+                dir = 1u;
+            } else if ((gx > 0) == (gy > 0)) {
+                dir = 2u;
+            }
+            g = tab[256u + dir];
+        }
+    }
+    let gx = (x % u.a.z) * 6u / u.a.z;
+    let gy = (y % u.a.w) * 8u / u.a.w;
+    let on = ink_at(g, gx, gy) || (u.b.w != 0u && gx > 0u && ink_at(g, gx - 1u, gy));
+    if (on) {
+        if (u.c.x == 0u) {
+            dst[i] = premul(cell, a);
+        } else if (u.c.x == 1u) {
+            dst[i] = src[i];
+        } else {
+            dst[i] = premul(u.c.y, a);
+        }
+    } else if (u.c.z == 0u) {
+        dst[i] = 0u;
+    } else if (u.c.z == 1u) {
+        dst[i] = premul(u.c.w, a);
+    } else {
+        let p = src[i];
+        let d = (vec3<u32>(p & 255u, (p >> 8u) & 255u, (p >> 16u) & 255u) * u.d.x + vec3<u32>(127u)) / 255u;
+        dst[i] = d.x | (d.y << 8u) | (d.z << 16u) | (p & 0xff000000u);
+    }
+}
+"#;
+
 // ---- uniforms ----------------------------------------------------------------------------------
 
 #[repr(C)]
@@ -1584,6 +1721,8 @@ struct Pipelines {
     map_max: wgpu::ComputePipeline,
     map_edge: wgpu::ComputePipeline,
     map_to_px: wgpu::ComputePipeline,
+    ascii_cells: wgpu::ComputePipeline,
+    ascii_draw: wgpu::ComputePipeline,
 }
 
 static PIPELINES: OnceLock<Option<Pipelines>> = OnceLock::new();
@@ -1609,6 +1748,8 @@ fn build_pipelines(device: &wgpu::Device) -> Option<Pipelines> {
         map_max: make("inku fx map max", &format!("{DIV_WGSL}{MAP_COMMON}{MAP_MAX_WGSL}")),
         map_edge: make("inku fx map edge", &format!("{DIV_WGSL}{MAP_COMMON}{MAP_EDGE_WGSL}")),
         map_to_px: make("inku fx map to pixels", &format!("{DIV_WGSL}{MAP_COMMON}{MAP_TO_PX_WGSL}")),
+        ascii_cells: make("inku fx ascii cells", &[ASCII_COMMON_WGSL, ASCII_CELLS_WGSL].concat()),
+        ascii_draw: make("inku fx ascii draw", &[ASCII_COMMON_WGSL, ASCII_DRAW_WGSL].concat()),
     };
     if pollster::block_on(scope.pop()).is_some() {
         crate::log::warn("GPU layer effects unavailable (shader validation failed); using the CPU effects");
@@ -1645,6 +1786,7 @@ enum Plan {
     Gravity(crate::effects::GravityPlan),
     Dither(crate::effects::OrderedPlan),
     Sort(crate::effects::SortPlan),
+    Ascii(crate::effects::AsciiPlan),
     /// Erosion: its passes (`effects::erosion_passes`), roughness, strength.
     Erosion(Vec<(u32, bool, u32, u32)>, f32, f32),
 }
@@ -1839,6 +1981,15 @@ fn run_mapped(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> O
             }
             let st = staging(&context.device, bytes);
             let readback = guarded(&context.device, || run_map(&context, pl, w, h, px, &st, &plan))?;
+            Some((st, readback))
+        }
+        Plan::Ascii(plan) => {
+            let bytes = (count as u64).checked_mul(4)?;
+            if bytes > binding_limit || bytes.checked_mul(3)? > MAX_TOTAL_BYTES {
+                return None;
+            }
+            let st = staging(&context.device, bytes);
+            let readback = guarded(&context.device, || run_ascii(&context, pl, w, h, px, &st, &plan))?;
             Some((st, readback))
         }
         Plan::Gather { ga, table } => {
@@ -2072,6 +2223,7 @@ fn plan_for(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> Opt
             Some(Plan::Erosion(passes, rough, strength))
         }
         EffectKind::Dither => crate::effects::ordered_plan(p).map(Plan::Dither),
+        EffectKind::Ascii => Some(Plan::Ascii(crate::effects::ascii_plan(p))),
         EffectKind::PixelSort => {
             // (Straight along rows or columns the CPU sorts contiguous lines faster than this
             // does: 37 against 53 ms at 4096 px. At any other angle the GPU is ~3x faster.)
@@ -2553,6 +2705,34 @@ fn run_dither(context: &GpuContext, pl: &Pipelines, w: usize, h: usize, px: &[u3
     read_back(context, encoder, &result, bytes, st.readback.clone())
 }
 
+fn run_ascii(context: &GpuContext, pl: &Pipelines, w: usize, h: usize, px: &[u32], st: &Staging, plan: &crate::effects::AsciiPlan) -> Option<wgpu::Buffer> {
+    let count = w * h;
+    let bytes = count as u64 * 4;
+    let (cols, rows) = (w.div_ceil(plan.cw as usize), h.div_ceil(plan.ch as usize));
+    let rgb = |c: [u8; 3]| u32::from_le_bytes([c[0], c[1], c[2], 0]);
+    let us = [
+        [w as u32, h as u32, plan.cw, plan.ch],
+        [cols as u32, rows as u32, plan.edge2, plan.bold as u32],
+        [plan.ink_mode, rgb(plan.ink), plan.bg_mode, rgb(plan.paper)],
+        [plan.dim, crate::effects::FONT_AT as u32, count as u32, 0],
+    ];
+    let device = &context.device;
+    let storage = wgpu::BufferUsages::STORAGE;
+    let source = buffer(device, "inku fx source", bytes, storage | wgpu::BufferUsages::COPY_DST);
+    let result = buffer(device, "inku fx result", bytes, storage | wgpu::BufferUsages::COPY_SRC);
+    let cells = buffer(device, "inku fx ascii cells", (cols * rows) as u64 * 4, storage);
+    let table = buffer(device, "inku fx ascii tables", plan.table.len() as u64 * 4, storage | wgpu::BufferUsages::COPY_DST);
+    context.queue.write_buffer(&table, 0, bytemuck::cast_slice(&plan.table));
+    let params = uniform(context, "inku fx ascii params", bytemuck::cast_slice(&us));
+    let first = bind(context, &pl.ascii_cells, &[&source, &cells, &params]);
+    let second = bind(context, &pl.ascii_draw, &[&source, &result, &cells, &params, &table]);
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku fx ascii encoder") });
+    upload(context, st, px, &mut encoder, &source)?;
+    dispatch(&mut encoder, "inku fx ascii cells", &pl.ascii_cells, &first, grid(cols * rows, 64));
+    dispatch(&mut encoder, "inku fx ascii draw", &pl.ascii_draw, &second, grid(count, 256));
+    read_back(context, encoder, &result, bytes, st.readback.clone())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_erosion(
     context: &GpuContext,
@@ -2912,6 +3092,20 @@ mod tests {
             assert!(try_run(EffectKind::PixelSort, &s(&[("direction", Value::Num(direction))]), 701, 503, picture(701, 503)).is_err());
         }
         agree(EffectKind::PixelSort, &s(&[("mode", Value::Index(3)), ("length", Value::Num(17.0)), ("direction", Value::Num(123.0)), ("seed", Value::Num(55.0))]), 0, 0.0);
+    }
+
+    #[test]
+    fn ascii_matches_the_cpu() {
+        if !device_ready() {
+            return;
+        }
+        let a = |set: &[(&'static str, Value)]| params(EffectKind::Ascii, set);
+        for charset in 0..5 {
+            agree(EffectKind::Ascii, &a(&[("charset", Value::Index(charset))]), 0, 0.0);
+        }
+        agree(EffectKind::Ascii, &a(&[("edges", Value::Index(1)), ("ink", Value::Index(1)), ("background", Value::Index(2)), ("size", Value::Num(7.0)), ("bold", Value::Flag(true))]), 0, 0.0);
+        agree(EffectKind::Ascii, &a(&[("edges", Value::Index(2)), ("ink", Value::Index(2)), ("background", Value::Index(1)), ("dense", Value::Index(1)), ("height", Value::Num(235.0))]), 0, 0.0);
+        agree(EffectKind::Ascii, &a(&[("size", Value::Num(64.0)), ("contrast", Value::Num(250.0)), ("brightness", Value::Num(-30.0))]), 0, 0.0);
     }
 
     #[test]

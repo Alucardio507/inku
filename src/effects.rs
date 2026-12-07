@@ -15,7 +15,9 @@
 
 use crate::compute::par_chunks;
 
+mod ascii;
 mod more;
+pub(crate) use ascii::{AsciiPlan, FONT_AT, ascii_plan};
 pub(crate) use more::{bokeh_boost, bokeh_offsets, palette_colours, radial_centre, radial_steps};
 
 // ---- settings ------------------------------------------------------------------------------
@@ -153,6 +155,7 @@ pub enum EffectKind {
     Palette,
     Dither,
     LineArt,
+    Ascii,
     NormalMap,
     Emboss,
     Glow,
@@ -170,7 +173,7 @@ pub const GROUPS: [&str; 4] = ["Blur & detail", "Colour", "Stylise", "Distort & 
 
 impl EffectKind {
     /// In the order the menu shows them (grouped as `GROUPS`).
-    pub const ALL: [EffectKind; 23] = [
+    pub const ALL: [EffectKind; 24] = [
         EffectKind::Blur,
         EffectKind::Sharpen,
         EffectKind::Pixelate,
@@ -184,6 +187,7 @@ impl EffectKind {
         EffectKind::Palette,
         EffectKind::Dither,
         EffectKind::LineArt,
+        EffectKind::Ascii,
         EffectKind::NormalMap,
         EffectKind::Emboss,
         EffectKind::Glow,
@@ -211,6 +215,7 @@ impl EffectKind {
             EffectKind::Palette => "Palettise",
             EffectKind::Dither => "Dithering",
             EffectKind::LineArt => "Line art",
+            EffectKind::Ascii => "ASCII art",
             EffectKind::NormalMap => "Normal map",
             EffectKind::Emboss => "Emboss",
             EffectKind::Glow => "Glow",
@@ -237,6 +242,7 @@ impl EffectKind {
             | EffectKind::Palette => GROUPS[1],
             EffectKind::Dither
             | EffectKind::LineArt
+            | EffectKind::Ascii
             | EffectKind::NormalMap
             | EffectKind::Emboss
             | EffectKind::Glow
@@ -261,6 +267,7 @@ impl EffectKind {
             EffectKind::Palette => "Redraw the layer with a palette: an adaptive one, or a retro machine's.",
             EffectKind::Dither => "Reduce the layer to a few colours, with a dither pattern to hide the steps.",
             EffectKind::LineArt => "Extract the lines of the picture as ink on paper.",
+            EffectKind::Ascii => "Redraw the layer as text characters: ramps, edges, ink and paper.",
             EffectKind::NormalMap => "Make a normal map from the picture's brightness or a channel.",
             EffectKind::Emboss => "Make the picture look carved, lit from any direction.",
             EffectKind::Glow => "Let the bright parts bloom.",
@@ -289,6 +296,7 @@ impl EffectKind {
             EffectKind::Palette => more::PALETTE,
             EffectKind::Dither => DITHER,
             EffectKind::LineArt => more::LINEART,
+            EffectKind::Ascii => ascii::ASCII,
             EffectKind::NormalMap => more::NORMAL,
             EffectKind::Emboss => more::EMBOSS,
             EffectKind::Glow => more::GLOW,
@@ -311,7 +319,7 @@ impl EffectKind {
             Self::Noise | Self::HueSat | Self::Brightness | Self::Invert | Self::Threshold
             | Self::Posterise | Self::GradientMap | Self::Vignette => C::Pointwise,
             Self::Palette | Self::Blur => C::Global,
-            Self::Sharpen | Self::Pixelate | Self::LineArt | Self::NormalMap | Self::Emboss
+            Self::Sharpen | Self::Pixelate | Self::LineArt | Self::Ascii | Self::NormalMap | Self::Emboss
             | Self::Glow | Self::Erosion | Self::RgbShift | Self::Glitch | Self::Distort => C::Neighbourhood,
             Self::Dither | Self::PixelSort | Self::Gravity => C::Sequential,
         }
@@ -367,6 +375,7 @@ impl EffectKind {
             EffectKind::Palette => more::run_palette(p, w, h, px),
             EffectKind::Dither => run_dither(p, w, h, px),
             EffectKind::LineArt => more::run_lineart(p, w, h, px),
+            EffectKind::Ascii => ascii::run_ascii(p, w, h, px),
             EffectKind::NormalMap => more::run_normal(p, w, h, px),
             EffectKind::Emboss => more::run_emboss(p, w, h, px),
             EffectKind::Glow => more::run_glow(p, w, h, px),
@@ -2179,7 +2188,7 @@ mod execution_description_tests {
         assert_eq!(EffectKind::Palette.execution_class(), EffectExecutionClass::Global);
         assert_eq!(EffectKind::Dither.execution_class(), EffectExecutionClass::Sequential);
         assert_eq!(EffectKind::Gravity.execution_class(), EffectExecutionClass::Sequential);
-        assert_eq!(EffectKind::ALL.len(), 23);
+        assert_eq!(EffectKind::ALL.len(), 24);
         for kind in EffectKind::ALL {
             let _ = kind.execution_class();
         }

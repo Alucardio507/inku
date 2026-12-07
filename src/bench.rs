@@ -300,6 +300,7 @@ const SCENARIOS: &[Scenario] = &[
     Scenario { name: "fx-dither-bayer", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::EffectPreview(EffectKind::Dither, &[("method", Value::Index(8)), ("palette", Value::Index(4))]) },
     Scenario { name: "fx-pixel-sort", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::EffectPreview(EffectKind::PixelSort, &[("direction", Value::Num(33.0))]) },
     Scenario { name: "fx-distort", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::EffectPreview(EffectKind::Distort, &[]) },
+    Scenario { name: "fx-ascii", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::EffectPreview(EffectKind::Ascii, &[("edges", Value::Index(1))]) },
 ];
 
 use crate::effects::{EffectKind, Value};

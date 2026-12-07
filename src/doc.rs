@@ -1962,6 +1962,32 @@ impl Doc {
         self.end_stroke()
     }
 
+    /// Every pixel becomes `rgb` at its own opacity (a black line turns exactly `rgb`, not a
+    /// darkened one). Returns whether anything changed.
+    pub fn recolor(&mut self, rgb: (u8, u8, u8)) -> bool {
+        self.end_stroke();
+        self.begin_stroke();
+        let ids: Vec<usize> = self.tiles.iter().enumerate().filter_map(|(i, t)| t.as_ref().map(|_| i)).collect();
+        // (As `invert_colors`: undo copies on all cores, then the pixels on all cores.)
+        self.prime_backups(&ids);
+        for &idx in &ids {
+            self.tile_for_write(idx, IRect { x0: 0, y0: 0, x1: TILE, y1: TILE });
+        }
+        let (r, g, b) = rgb;
+        par_each(&mut self.tiles, |slot| {
+            let Some(tile) = slot.as_mut() else { return };
+            for value in Arc::make_mut(&mut tile.pix).iter_mut() {
+                let a = (*value >> 24) as u8;
+                if a == 0 {
+                    continue;
+                }
+                let m = |c: u8| ((c as u32 * a as u32 + 127) / 255) as u8;
+                *value = u32::from_ne_bytes([m(r), m(g), m(b), a]);
+            }
+        });
+        self.end_stroke()
+    }
+
     /// A cheap stamp for UI previews. It changes whenever a tile that belongs to this layer
     /// changes, without reading the pixels or allocating a full-size image.
     fn preview_stamp(&self) -> u64 {
@@ -3135,6 +3161,13 @@ impl LayerStack {
         changed
     }
 
+    pub fn recolor_layer(&mut self, index: usize, rgb: (u8, u8, u8)) -> bool {
+        self.sync_history();
+        let changed = self.layers.get_mut(index).is_some_and(|l| l.doc.recolor(rgb));
+        self.sync_history();
+        changed
+    }
+
     // ---- global history ----------------------------------------------------
 
     /// Record, in the global history, every step the layers pushed since the last call. Edits
@@ -3855,6 +3888,29 @@ mod tests {
         // and undoing it all restores blank paper
         assert!(a.undo());
         assert!(a.flatten_rgb().iter().all(|&v| v == 255));
+    }
+
+    #[test]
+    fn recolor_keeps_alpha_replaces_colour_and_undoes() {
+        let mut d = Doc::new(600, 400);
+        d.begin_stroke();
+        d.fill_rect(IRect { x0: 10, y0: 10, x1: 500, y1: 300 }, INK);
+        d.fill_rect(IRect { x0: 300, y0: 100, x1: 590, y1: 390 }, u32::from_ne_bytes([0, 0, 0, 128])); // half-transparent black
+        d.fill_rect(IRect { x0: 50, y0: 200, x1: 90, y1: 390 }, u32::from_ne_bytes([20, 30, 40, 255]));
+        assert!(d.end_stroke());
+        let before: Vec<Option<Vec<u32>>> = d.tiles.iter().map(|t| t.as_ref().map(|t| t.pix.as_ref().clone())).collect();
+        assert!(d.recolor((255, 0, 0)));
+        for (old, new) in before.iter().zip(&d.tiles) {
+            let (Some(old), Some(new)) = (old, new.as_ref()) else { continue };
+            for (&o, &n) in old.iter().zip(new.pix.iter()) {
+                let a = o.to_ne_bytes()[3];
+                let want = if a == 0 { o } else { u32::from_ne_bytes([a, 0, 0, a]) };
+                assert_eq!(n, want);
+            }
+        }
+        assert!(d.undo());
+        let after: Vec<Option<Vec<u32>>> = d.tiles.iter().map(|t| t.as_ref().map(|t| t.pix.as_ref().clone())).collect();
+        assert_eq!(after, before);
     }
 
     #[test]

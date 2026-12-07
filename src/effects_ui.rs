@@ -2,9 +2,10 @@
 //!
 //! Every effect gets the same bar, built from its list of settings (`effects::ParamDef`): a
 //! slider for a number, a drop-down for a choice, a switch, a colour button, in equal cells side by
-//! side. The bar is exactly as wide as what shows (a setting that only matters for one choice, say
-//! the angle of a motion blur, takes no room while that choice is not picked); only when the window
-//! is too narrow for them all do they go onto a second row.
+//! side. Every setting keeps its spot: the settings that only matter for one choice (say the angle
+//! of a motion blur) share a few spots kept for them, so picking another choice only changes what is
+//! in those spots, and the bar never changes size nor moves the rest. Only when the window is too
+//! narrow for them all do they go onto a second row.
 //!
 //! A small notch sits on top of the settings: the effect's name, the preview switch, Reset, the
 //! round buttons (tick = keep it as ONE undo step, cross = put the layer back exactly as it was)
@@ -14,7 +15,7 @@
 //! The effect is previewed live on the layer: the result is worked out on a worker thread a
 //! moment after the last change and shown as an open edit of the layer. While the bar is up the
 //! dock's panels are locked, so nothing else can touch the layer (the view, and F11, still work).
-//! The last applied settings of each effect are remembered for the session.
+//! The last settings of each effect (applied, cancelled or swapped away from) are remembered for the session.
 
 use crate::canvas::InkCanvas;
 use crate::compute::CancellationToken;
@@ -754,24 +755,27 @@ pub fn picker(
     root
 }
 
-/// The most settings that can show at once, over every way of picking the choices.
+/// How many spots the settings that hang on the choice `key` share: the most of them any one
+/// option shows.
+fn group_spots<'a>(defs: impl Iterator<Item = &'a ParamDef> + Clone, key: &str) -> usize {
+    let options = match defs.clone().find(|d| d.key == key).map(|d| d.kind) {
+        Some(Kind::Choice { options, .. }) => options.len(),
+        _ => 0,
+    };
+    (0..options)
+        .map(|v| defs.clone().filter(|d| matches!(d.when, Some((k, a)) if k == key && a.contains(&v))).count())
+        .max()
+        .unwrap_or(0)
+}
+
+/// The most settings that can show at once, over every way of picking the choices (= the number
+/// of spots of the bar).
 fn most_visible(defs: &[ParamDef]) -> usize {
     let always = defs.iter().filter(|d| d.when.is_none()).count();
     let mut keys: Vec<&str> = defs.iter().filter_map(|d| d.when.map(|w| w.0)).collect();
     keys.sort_unstable();
     keys.dedup();
-    let mut extra = 0;
-    for key in keys {
-        let options = match defs.iter().find(|d| d.key == key).map(|d| d.kind) {
-            Some(Kind::Choice { options, .. }) => options.len(),
-            _ => 0,
-        };
-        extra += (0..options)
-            .map(|v| defs.iter().filter(|d| matches!(d.when, Some((k, a)) if k == key && a.contains(&v))).count())
-            .max()
-            .unwrap_or(0);
-    }
-    always + extra
+    always + keys.into_iter().map(|k| group_spots(defs.iter(), k)).sum::<usize>()
 }
 
 /// The width of a cell and how many sit across, for a window this wide and an effect whose
@@ -792,10 +796,13 @@ fn geometry(window_w: i32, most: usize) -> (i32, usize) {
     (MIN_CELL, 1)
 }
 
-/// Gives every cell this width.
-fn set_cell_width(fields: &[Field], w: i32) {
+/// Gives every cell (and every empty spot) this width.
+fn set_cell_width(fields: &[Field], spots: &[gtk::Box], w: i32) {
     for f in fields {
         f.row.set_size_request(w, -1);
+    }
+    for b in spots {
+        b.set_size_request(w, b.height_request());
     }
 }
 
@@ -825,23 +832,50 @@ fn place(grid: &gtk::Grid, cell: &gtk::Box, col: i32, row: i32) {
     }
 }
 
-/// Shows the settings that apply and packs them side by side, left to right: a hidden setting
-/// takes no room at all, so the bar is exactly as wide as what is showing. Only when more settings
-/// show than fit across (`max_per_line`) do they go onto extra rows, spread evenly.
-fn layout(fields: &[Field], grid: &gtk::Grid, max_per_line: usize) {
-    let mut shown = Vec::new();
-    for f in fields {
-        let show = is_shown(fields, f);
-        f.row.set_visible(show);
-        if show {
-            shown.push(f);
-        }
-    }
-    let count = shown.len().max(1);
+/// Shows the settings that apply, each in its spot. The spots never move: a setting shown for every
+/// choice has its own, and the settings that hang on a choice share a run of spots (as many as its
+/// busiest option needs, kept where the first of them is listed), filled from the left. An empty
+/// spot keeps its room (`spots` holds one blank cell per spot), so changing a choice changes only
+/// what is inside that run. Spots go onto extra rows (spread evenly) only when there are more than
+/// fit across (`max_per_line`).
+fn layout(fields: &[Field], spots: &[gtk::Box], grid: &gtk::Grid, max_per_line: usize) {
+    let count = spots.len().max(1);
     let rows = count.div_ceil(max_per_line.max(1));
     let per_line = count.div_ceil(rows);
-    for (i, f) in shown.into_iter().enumerate() {
-        place(grid, &f.row, (i % per_line) as i32, (i / per_line) as i32);
+    let at = |i: usize| ((i % per_line) as i32, (i / per_line) as i32);
+    for (i, b) in spots.iter().enumerate() {
+        let (c, r) = at(i);
+        place(grid, b, c, r);
+    }
+    let mut next = 0;
+    // Per choice: where its run starts, and how much of it is used.
+    let mut runs: Vec<(&str, usize, usize)> = Vec::new();
+    for f in fields {
+        let spot = match f.def.when {
+            None => {
+                next += 1;
+                Some(next - 1)
+            }
+            Some((key, _)) => {
+                let i = match runs.iter().position(|r| r.0 == key) {
+                    Some(i) => i,
+                    None => {
+                        runs.push((key, next, 0));
+                        next += group_spots(fields.iter().map(|f| f.def), key);
+                        runs.len() - 1
+                    }
+                };
+                is_shown(fields, f).then(|| {
+                    runs[i].2 += 1;
+                    runs[i].1 + runs[i].2 - 1
+                })
+            }
+        };
+        f.row.set_visible(spot.is_some());
+        if let Some(spot) = spot {
+            let (c, r) = at(spot);
+            place(grid, &f.row, c, r);
+        }
     }
 }
 
@@ -875,6 +909,8 @@ struct Session {
     bar: gtk::Box,
     /// Where the settings sit, and how many fit across before a second row starts.
     grid: gtk::Grid,
+    /// One blank cell per spot, under whatever setting is in it (so an empty spot keeps its room).
+    spots: Vec<gtk::Box>,
     max_per_line: Cell<usize>,
     cell_w: Cell<i32>,
     /// The most settings that can show at once (the window's width sets rows and cell width by it).
@@ -1034,12 +1070,13 @@ fn end(s: &Rc<Session>, keep: bool) {
     if s.finishing.replace(true) {
         return;
     }
+    // (Cancelled or not, the settings are what the effect starts with next time this session.)
+    remember(s.kind, s.params());
     if !keep {
         s.canvas.effect_finish(s.layer_id, false);
         s.teardown(true);
         return;
     }
-    remember(s.kind, s.params());
     if s.shown.get() == s.revision.get() {
         // The picture on the canvas already is this one.
         s.canvas.effect_finish(s.layer_id, true);
@@ -1083,6 +1120,7 @@ fn swap(s: &Rc<Session>, kind: EffectKind) {
     if kind == s.kind || s.finishing.replace(true) {
         return;
     }
+    remember(s.kind, s.params());
     if let Some(token) = s.cancel_token.borrow().as_ref() { token.cancel(); }
     s.canvas.effect_finish(s.layer_id, false);
     s.teardown(false);
@@ -1119,9 +1157,9 @@ fn open_inner(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64,
             .collect(),
     );
 
-    // The settings sit side by side in equal cells of a fixed width. The bar is as wide as the
-    // settings that show (a hidden one takes no room), and only starts a second row when there
-    // is no more room across.
+    // The settings sit side by side in equal cells of a fixed width, each in a spot of its own
+    // (see `layout`): the bar's size never depends on the choices, and only starts a second row
+    // when there is no more room across.
     let window_w = if window.width() > 0 { window.width() } else { 1400 };
     let most = most_visible(defs).max(1);
     let (cell_w, max_per_line) = geometry(window_w, most);
@@ -1131,11 +1169,38 @@ fn open_inner(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64,
     grid.set_column_homogeneous(true);
     grid.set_halign(gtk::Align::Center);
     grid.set_valign(gtk::Align::Start);
+    let spots: Vec<gtk::Box> = (0..most).map(|_| gtk::Box::new(gtk::Orientation::Vertical, 0)).collect();
+    for b in &spots {
+        b.set_can_target(false);
+        grid.attach(b, 0, 0, 1, 1);
+    }
     for f in fields.iter() {
         grid.attach(&f.row, 0, 0, 1, 1);
     }
-    set_cell_width(&fields, cell_w);
-    layout(&fields, &grid, max_per_line);
+    set_cell_width(&fields, &spots, cell_w);
+    layout(&fields, &spots, &grid, max_per_line);
+    // Every spot is as tall as the tallest setting the effect has (shown or not, measured once the
+    // styles apply), so a row never grows or shrinks when a choice changes what is in it.
+    grid.connect_realize({
+        let (fields, spots) = (fields.clone(), spots.clone());
+        move |_| {
+            // (GTK measures a hidden widget as nothing: show each one for a moment to measure it.)
+            let tallest = fields
+                .iter()
+                .map(|f| {
+                    let shown = f.row.is_visible();
+                    f.row.set_visible(true);
+                    let h = f.row.measure(gtk::Orientation::Vertical, -1).1;
+                    f.row.set_visible(shown);
+                    h
+                })
+                .max()
+                .unwrap_or(0);
+            for b in &spots {
+                b.set_size_request(b.width_request(), tallest);
+            }
+        }
+    });
 
     // The notch: the name, then the little controls. Nothing in here ever changes size.
     // The name is a button: it opens the list of effects, to swap this one for another.
@@ -1298,6 +1363,7 @@ fn open_inner(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64,
         shell: shell.clone(),
         bar: bar.clone(),
         grid: grid.clone(),
+        spots,
         max_per_line: Cell::new(max_per_line),
         cell_w: Cell::new(cell_w),
         most,
@@ -1316,7 +1382,7 @@ fn open_inner(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64,
                 let weak: Weak<Session> = Rc::downgrade(&s);
                 dd.connect_selected_notify(move |_| {
                     if let Some(s) = weak.upgrade() {
-                        layout(&s.fields, &s.grid, s.max_per_line.get());
+                        layout(&s.fields, &s.spots, &s.grid, s.max_per_line.get());
                     }
                     c();
                 });
@@ -1356,7 +1422,7 @@ fn open_inner(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64,
             for f in s.fields.iter() {
                 f.input.set(f.def.default_value());
             }
-            layout(&s.fields, &s.grid, s.max_per_line.get());
+            layout(&s.fields, &s.spots, &s.grid, s.max_per_line.get());
             changed(&s);
         });
     }
@@ -1415,11 +1481,11 @@ fn open_inner(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64,
                 let (cell_w, n) = geometry(w, s.most);
                 if cell_w != s.cell_w.get() {
                     s.cell_w.set(cell_w);
-                    set_cell_width(&s.fields, cell_w);
+                    set_cell_width(&s.fields, &s.spots, cell_w);
                 }
                 if n != s.max_per_line.get() {
                     s.max_per_line.set(n);
-                    layout(&s.fields, &s.grid, n);
+                    layout(&s.fields, &s.spots, &s.grid, n);
                 }
             }
             glib::ControlFlow::Continue

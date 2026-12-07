@@ -5623,6 +5623,20 @@ impl InkCanvas {
         }
     }
 
+    /// Paint the whole layer in the current colour, each pixel keeping its own opacity.
+    pub fn recolor_layer(&self, index: usize) {
+        let changed = {
+            let mut st = self.imp().state.borrow_mut();
+            let rgb = st.color;
+            st.doc.recolor_layer(index, rgb)
+        };
+        if changed {
+            self.queue_draw();
+            self.notify_changed();
+            self.notify_tool_changed();
+        }
+    }
+
     /// An effect starts on the layer with this id: returns a copy of its pixels (width, height,
     /// premultiplied) to work on elsewhere, and locks the canvas against drawing until
     /// `effect_finish`. `None`, with a short notice, while a stroke or transform is going on, or

@@ -1912,6 +1912,52 @@ impl Inner {
                 canvas.invert_layer(index.get());
             });
         }
+        // Recolour: every pixel takes the current colour at its own opacity. The swatch shows
+        // which colour that is (drawn when the menu opens, so it is always the current one).
+        let recolor = gtk::Button::new();
+        recolor.set_focusable(false);
+        recolor.set_tooltip_text(Some("Paint every pixel of the layer in the current colour, keeping its opacity"));
+        {
+            let content = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            content.set_halign(gtk::Align::Center);
+            let swatch = gtk::DrawingArea::new();
+            swatch.set_content_width(14);
+            swatch.set_content_height(14);
+            swatch.set_valign(gtk::Align::Center);
+            let canvas = self.canvas.clone();
+            swatch.set_draw_func(move |_, cr, w, h| {
+                let (r, g, b) = canvas.tool_panel().color;
+                let (w, h) = (w as f64, h as f64);
+                let radius = 3.0;
+                cr.new_sub_path();
+                cr.arc(w - radius - 0.5, radius + 0.5, radius, -std::f64::consts::FRAC_PI_2, 0.0);
+                cr.arc(w - radius - 0.5, h - radius - 0.5, radius, 0.0, std::f64::consts::FRAC_PI_2);
+                cr.arc(radius + 0.5, h - radius - 0.5, radius, std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
+                cr.arc(radius + 0.5, radius + 0.5, radius, std::f64::consts::PI, 1.5 * std::f64::consts::PI);
+                cr.close_path();
+                cr.set_source_rgb(r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0);
+                let _ = cr.fill_preserve();
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.35);
+                cr.set_line_width(1.0);
+                let _ = cr.stroke();
+            });
+            {
+                let swatch = swatch.clone();
+                menu.connect_show(move |_| swatch.queue_draw());
+            }
+            let text = gtk::Label::new(Some("Recolour with current colour"));
+            text.set_xalign(0.0);
+            content.append(&swatch);
+            content.append(&text);
+            recolor.set_child(Some(&content));
+        }
+        {
+            let (canvas, menu, index) = (self.canvas.clone(), menu.clone(), index.clone());
+            recolor.connect_clicked(move |_| {
+                menu.popdown();
+                canvas.recolor_layer(index.get());
+            });
+        }
         let merge = gtk::Button::with_label("Merge down");
         merge.set_focusable(false);
         merge.set_tooltip_text(Some("Combine this layer with the one below it"));
@@ -1956,6 +2002,7 @@ impl Inner {
         menu_body.append(&merge);
         menu_body.append(&alpha);
         menu_body.append(&invert);
+        menu_body.append(&recolor);
         menu_body.append(&effects_open);
         menu_body.append(&rename_entry);
         menu.set_child(Some(&menu_body));
