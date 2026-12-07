@@ -382,16 +382,17 @@ window.csd {
 .ink-winbar {
     padding: 0 6px 0 12px;
     color: #ececef;
-    opacity: 0.8;
-    transition: opacity 150ms ease;
+    opacity: 0.4;
+    transition: opacity 400ms ease;
 }
 .ink-winbar:hover {
     opacity: 1;
+    transition: opacity 120ms ease;
 }
 /* No background: a dark halo keeps the text readable on white paper and on the dark backdrop. */
 .ink-winbar label.ink-wintitle {
     font-size: 12px;
-    font-weight: 600;
+    font-weight: 500;
     font-variant-numeric: tabular-nums;
     text-shadow: 0 0 3px alpha(black, 0.95), 0 1px 2px alpha(black, 0.9);
 }
@@ -1958,14 +1959,51 @@ impl Inner {
                 canvas.recolor_layer(index.get());
             });
         }
+        // Holding Shift while the menu is open swaps in the alternative: merge this layer and
+        // every layer below it. The keyboard's modifier state is watched only while it is open.
         let merge = gtk::Button::with_label("Merge down");
         merge.set_focusable(false);
-        merge.set_tooltip_text(Some("Combine this layer with the one below it"));
+        let merge_all = Rc::new(Cell::new(false));
+        let show_merge = {
+            let (merge, merge_all) = (merge.clone(), merge_all.clone());
+            move |shift: bool| {
+                merge_all.set(shift);
+                if shift {
+                    merge.set_label("Merge all down");
+                    merge.set_tooltip_text(Some("Combine this layer and every layer below it into one"));
+                } else {
+                    merge.set_label("Merge down");
+                    merge.set_tooltip_text(Some("Combine this layer with the one below it (Shift: every layer below)"));
+                }
+            }
+        };
+        show_merge(false);
+        {
+            let watch: Rc<RefCell<Option<(gdk::Device, glib::SignalHandlerId)>>> = Rc::default();
+            let (on_show, watch_on) = (show_merge.clone(), watch.clone());
+            menu.connect_show(move |menu| {
+                let Some(keyboard) = menu.display().default_seat().and_then(|seat| seat.keyboard()) else { return };
+                on_show(keyboard.modifier_state().contains(gdk::ModifierType::SHIFT_MASK));
+                let show_merge = on_show.clone();
+                let id = keyboard.connect_modifier_state_notify(move |kb| {
+                    show_merge(kb.modifier_state().contains(gdk::ModifierType::SHIFT_MASK));
+                });
+                if let Some((old, old_id)) = watch_on.replace(Some((keyboard, id))) {
+                    old.disconnect(old_id);
+                }
+            });
+            menu.connect_closed(move |_| {
+                if let Some((keyboard, id)) = watch.take() {
+                    keyboard.disconnect(id);
+                }
+                show_merge(false);
+            });
+        }
         {
             let (canvas, menu, index) = (self.canvas.clone(), menu.clone(), index.clone());
             merge.connect_clicked(move |_| {
                 menu.popdown();
-                canvas.merge_layer_down(index.get());
+                canvas.merge_layer_down(index.get(), merge_all.get());
             });
         }
         // The name is changed as it is typed: no button to press.

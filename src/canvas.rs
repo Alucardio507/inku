@@ -5581,14 +5581,16 @@ impl InkCanvas {
         }
     }
 
-    /// Merge a layer into the one below it (see `LayerStack::merge_down`).
-    pub fn merge_layer_down(&self, index: usize) {
+    /// Merge a layer into the one below it (see `LayerStack::merge_down`), or with `all`, it
+    /// and every layer below it into one (`LayerStack::merge_all_down`).
+    pub fn merge_layer_down(&self, index: usize, all: bool) {
         let merged = {
             let mut st = self.imp().state.borrow_mut();
             if st.mode != Mode::Idle || st.transform.is_some() {
                 return; // the layer being drawn on must not change under a stroke or a transform
             }
-            match st.doc.merge_down(index) {
+            let result = if all { st.doc.merge_all_down(index) } else { st.doc.merge_down(index) };
+            match result {
                 Ok(()) => {
                     st.sel_cache = None; // selections are stored per layer
                     st.picking = false;
@@ -5803,6 +5805,11 @@ impl InkCanvas {
         let st = self.imp().state.borrow();
         let fit = st.exact_fit(self.width(), self.height());
         (self.width() > 0 && self.height() > 0 && fit.is_finite() && fit > 0.0).then(|| st.view.target().zoom / fit * 100.0)
+    }
+
+    /// The view's roll in degrees, clockwise, 0..360 (for the title bar's north arrow).
+    pub fn view_angle(&self) -> f64 {
+        self.imp().state.borrow().view.target().angle
     }
 
     /// Is the view mirrored left-right / top-bottom (for the title bar)?

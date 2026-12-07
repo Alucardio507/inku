@@ -3089,13 +3089,35 @@ impl LayerStack {
         if index == 0 || index >= self.layers.len() {
             return Err("There is no layer below to merge into");
         }
-        let (below, above) = (&self.layers[index - 1], &self.layers[index]);
-        if below.locked {
+        if self.layers[index - 1].locked {
             return Err("The layer below is locked");
         }
-        if !below.visible || !above.visible {
+        if !self.layers[index - 1].visible || !self.layers[index].visible {
             return Err("Show both layers to merge them");
         }
+        self.merge_range(index - 1, index);
+        Ok(())
+    }
+
+    /// Merge the layer at `index` and every layer below it into the bottom layer, as
+    /// `merge_down` does for two (Shift in the layer menu). One undo step.
+    pub fn merge_all_down(&mut self, index: usize) -> Result<(), &'static str> {
+        if index == 0 || index >= self.layers.len() {
+            return Err("There is no layer below to merge into");
+        }
+        if self.layers[0].locked {
+            return Err("The bottom layer is locked");
+        }
+        if self.layers[..=index].iter().any(|l| !l.visible) {
+            return Err("Show every layer from this one down to merge them");
+        }
+        self.merge_range(0, index);
+        Ok(())
+    }
+
+    /// Composite layers `lo..=hi` (bottom first, each at its own opacity) into one new layer
+    /// that takes their place with the bottom layer's name. Checks are the caller's.
+    fn merge_range(&mut self, lo: usize, hi: usize) {
         // The same scaling `LayerStack::pixel_at` applies to a translucent layer.
         let faded = |p: u32, k: f64| -> u32 {
             if k >= 1.0 {
@@ -3107,19 +3129,22 @@ impl LayerStack {
             }
             u32::from_ne_bytes(b)
         };
-        let mut merged = below.doc.duplicate_pixels();
-        if below.opacity < 1.0 {
+        let bottom = &self.layers[lo];
+        let mut merged = bottom.doc.duplicate_pixels();
+        if bottom.opacity < 1.0 {
             for tile in merged.tiles.iter_mut().flatten() {
                 for p in Arc::make_mut(&mut tile.pix).iter_mut() {
-                    *p = faded(*p, below.opacity);
+                    *p = faded(*p, bottom.opacity);
                 }
             }
         }
-        for (slot, up) in merged.tiles.iter_mut().zip(&above.doc.tiles) {
-            let Some(up) = up else { continue };
-            let tile = slot.get_or_insert_with(|| Box::new(Tile::blank()));
-            for (dst, &src) in Arc::make_mut(&mut tile.pix).iter_mut().zip(up.pix.iter()) {
-                *dst = over(faded(src, above.opacity), *dst);
+        for above in &self.layers[lo + 1..=hi] {
+            for (slot, up) in merged.tiles.iter_mut().zip(&above.doc.tiles) {
+                let Some(up) = up else { continue };
+                let tile = slot.get_or_insert_with(|| Box::new(Tile::blank()));
+                for (dst, &src) in Arc::make_mut(&mut tile.pix).iter_mut().zip(up.pix.iter()) {
+                    *dst = over(faded(src, above.opacity), *dst);
+                }
             }
         }
         // Every picture is new (and a missing tile may now show a new neighbour in its border).
@@ -3130,19 +3155,21 @@ impl LayerStack {
         let id = self.next_id;
         self.next_id += 1;
         let sel = self.take_selection();
-        let upper = Box::new(self.layers.remove(index));
-        let below = &self.layers[index - 1];
-        let joined = Layer { id, name: below.name.clone(), visible: true, opacity: 1.0, locked: false, doc: merged };
-        let lower = Box::new(std::mem::replace(&mut self.layers[index - 1], joined));
-        self.active = index - 1;
+        let name = self.layers[lo].name.clone();
+        let joined = Layer { id, name, visible: true, opacity: 1.0, locked: false, doc: merged };
+        // Undo flips a group last to first: the new layer goes, then the old ones come back
+        // bottom first, the top one last (it restores the selection).
+        let mut steps = Vec::with_capacity(hi - lo + 2);
+        for at in (lo..=hi).rev() {
+            let layer = Box::new(self.layers.remove(at));
+            steps.push(Step::Gone { layer, at, select: if at == hi { before } else { None } });
+        }
+        self.layers.insert(lo, joined);
+        steps.push(Step::Exists { id, select: None });
+        self.active = lo;
         self.put_selection(sel);
         self.revision = self.revision.wrapping_add(1);
-        self.record(Step::Group(vec![
-            Step::Gone { layer: upper, at: index, select: before },
-            Step::Gone { layer: lower, at: index - 1, select: None },
-            Step::Exists { id, select: None },
-        ]));
-        Ok(())
+        self.record(Step::Group(steps));
     }
 
     pub fn rename_layer(&mut self, index: usize, name: &str) -> bool {
@@ -4611,6 +4638,27 @@ pub(crate) mod layer_file_tests {
         stack.layers[0].locked = true;
         assert!(stack.merge_down(1).is_err());
         assert_eq!(stack.layers().len(), 2, "nothing was merged");
+    }
+
+    #[test]
+    fn merging_all_down_joins_every_layer_below_in_one_step() {
+        let (red, blue) = (crate::tool::pixel(255, 0, 0, 255), crate::tool::pixel(0, 0, 255, 255));
+        let mut stack = LayerStack::new(100, 80);
+        stack.layers[0].doc.fill_rect(IRect { x0: 0, y0: 0, x1: 20, y1: 20 }, red);
+        stack.add_layer();
+        stack.layers[1].doc.fill_rect(IRect { x0: 10, y0: 10, x1: 30, y1: 30 }, blue);
+        stack.add_layer();
+        stack.add_layer(); // the top one stays out of the merge
+        let ids = stack.layer_ids();
+        assert_eq!(stack.merge_all_down(2), Ok(()));
+        assert_eq!(stack.layers().len(), 2);
+        assert_eq!(stack.active, 0);
+        assert_eq!(stack.layer_ids()[1], ids[3], "the layer above is untouched");
+        assert_eq!(stack.pixel_at(5, 5), red);
+        assert_eq!(stack.pixel_at(15, 15), blue);
+        assert!(stack.undo(), "one undo step");
+        assert_eq!(stack.layer_ids(), ids);
+        assert!(stack.redo() && stack.layers().len() == 2);
     }
 
     /// Straight-alpha pixels of every kind: transparent, opaque and in between (also `io`'s tests).

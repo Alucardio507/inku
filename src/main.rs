@@ -408,31 +408,36 @@ struct App {
 
 impl App {
     fn update_title(&self) {
+        // Short separators: the title is read at a glance, and every character costs width.
+        const SEP: &str = " · ";
         let name = self.name.borrow().title().to_string();
-        let dirty = if self.canvas.is_dirty() { " •" } else { "" };
+        // Saved or not, first: a filled dot while there are unsaved changes, a hollow one when
+        // saved (both the same width, so the rest does not shift).
+        let dirty = if self.canvas.is_dirty() { "• " } else { "◦ " };
         let tool = self.canvas.tool_label().map_or(String::new(), |t| format!(" [{t}]"));
         let spent = format_spent(self.spent_secs.get());
         let perf = self.perf_text.borrow();
-        let perf = if self.performance_in_title.get() && !perf.is_empty() { format!(" — {perf}") } else { String::new() };
+        let perf = if self.performance_in_title.get() && !perf.is_empty() { format!("{SEP}{perf}") } else { String::new() };
         let (cw, ch) = self.canvas.canvas_size();
         // 100% = the whole canvas just fits the window.
         let zoom = self.canvas.zoom_percent().map_or(String::new(), |p| {
-            if p >= 10.0 { format!(" — {p:.0}%") } else { format!(" — {p:.1}%") }
+            if p >= 10.0 { format!(" {p:.0}%") } else { format!(" {p:.1}%") }
         });
+        let north = north_arrow(self.canvas.view_angle(), self.canvas.mirrored());
         let mirror = match self.canvas.mirrored() {
             (false, false) => "",
-            (true, false) => " — mirrored ↔",
-            (false, true) => " — mirrored ↕",
-            (true, true) => " — mirrored ↔↕",
+            (true, false) => " ↔",
+            (false, true) => " ↕",
+            (true, true) => " ↔↕",
         };
-        let layer = self.canvas.active_layer_name().map_or(String::new(), |n| format!(" — layer {n}"));
-        let shown = format!("{name}{dirty}{tool}{layer}{mirror} — {cw} × {ch} px{zoom} — {spent}{perf}");
+        let layer = self.canvas.active_layer_name().map_or(String::new(), |n| format!("{SEP}{n}"));
+        let shown = format!("{dirty}{name}{tool}{layer}{SEP}{cw}×{ch}{SEP}{north}{zoom}{mirror}{SEP}{spent}{perf}");
         let app_name = if self.show_version_in_title.get() {
             format!("inku v{}", env!("CARGO_PKG_VERSION"))
         } else {
             "inku".to_string()
         };
-        let title = format!("{shown} — {app_name}");
+        let title = format!("{shown}{SEP}{app_name}");
         if *self.last_title.borrow() != title {
             self.window.set_title(Some(&title)); // full text for the task bar and window switcher
             self.title_label.set_text(&title); // clipped in-window copy keeps WindowControls visible
@@ -886,6 +891,15 @@ fn log_display(window: &gtk::ApplicationWindow) {
     }
 }
 
+/// An arrow pointing where the top of the canvas is on screen (↑ when upright), to the nearest
+/// eighth of a turn. `angle` is the view's roll in degrees, clockwise; a top-bottom mirror
+/// turns the canvas's top downwards first (a left-right one does not move it).
+fn north_arrow(angle: f64, (_, flip_y): (bool, bool)) -> char {
+    const ARROWS: [char; 8] = ['↑', '↗', '→', '↘', '↓', '↙', '←', '↖'];
+    let bearing = if flip_y { angle + 180.0 } else { angle };
+    ARROWS[((bearing / 45.0).round() as i64).rem_euclid(8) as usize]
+}
+
 /// Height of the (invisible) title bar strip along the top edge, which moves the window.
 const TITLEBAR_HEIGHT: i32 = 34;
 
@@ -1085,6 +1099,11 @@ fn build_ui(gtk_app: &gtk::Application) {
     {
         let app = app.clone();
         canvas.connect_changed(move || app.update_title());
+    }
+    {
+        // Zoom, roll and mirroring are in the title too (it is only set when its text changes).
+        let app = app.clone();
+        canvas.connect_view_changed(move || app.update_title());
     }
     app.update_title();
 
@@ -1408,7 +1427,7 @@ fn main() -> glib::ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::format_spent;
+    use super::{format_spent, north_arrow};
 
     #[test]
     fn time_spent_reads_naturally_down_to_the_second() {
@@ -1421,5 +1440,14 @@ mod tests {
         assert_eq!(format_spent(3600), "1h 00m 00s");
         assert_eq!(format_spent(3600 + 2 * 60 + 5), "1h 02m 05s");
         assert_eq!(format_spent(27 * 3600 + 61), "27h 01m 01s");
+    }
+
+    #[test]
+    fn north_arrow_follows_the_roll_and_the_vertical_mirror() {
+        assert_eq!(north_arrow(0.0, (false, false)), '↑');
+        assert_eq!(north_arrow(90.0, (false, false)), '→', "rolled clockwise, the top is on the right");
+        assert_eq!(north_arrow(359.0, (false, false)), '↑');
+        assert_eq!(north_arrow(30.0, (true, false)), '↗', "a left-right mirror leaves the top where it is");
+        assert_eq!(north_arrow(0.0, (false, true)), '↓');
     }
 }
