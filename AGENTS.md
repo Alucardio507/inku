@@ -22,18 +22,18 @@ bench_stats.rs 1044L Benchmark results as data (GTK-free): the `results.tsv` the
 blend.rs 744L The pixel maths of the brush engines: blend modes, quantising
 brushmenu.rs 1006L gtk The brush editor: right-click the brush button in the dock
 calc.rs 146L A tiny calculator for number fields (as in Krita): type `1024*2`
-canvas.rs 6128L gtk The canvas widget: GPU rendering + all pointer input
+canvas.rs 6151L gtk The canvas widget: GPU rendering + all pointer input
 color_math.rs 96L UI-independent colour conversion routines shared by the document engine
 color.rs 1865L gtk Colour choice: an OKLCH wheel, a hue ring with a lightness/chroma
 compute.rs 208L The application's single bounded CPU execution pool
-dock.rs 2820L gtk The tool dock: a small panel at one edge of the window that stays out
-doc.rs 4832L The document: a sparse grid of pixel tiles plus patch-based undo/redo
+dock.rs 2738L gtk The tool dock: a small panel at one edge of the window that stays out
+doc.rs 4880L The document: a sparse grid of pixel tiles plus patch-based undo/redo
 effects/ascii.rs 368L ASCII art: the layer redrawn as a grid of text characters, one per
 effects/more.rs 1171L The rest of the effects: colour adjustments, a palette, RGB shift
 effects.rs 2206L Layer effects: blur, dithering, pixel sorting, pixel gravity and erosion
-effects_ui.rs 1457L gtk The effect bar: where an effect's settings are set, over the canvas
+effects_ui.rs 1523L gtk The effect bar: where an effect's settings are set, over the canvas
 geometry.rs 494L GTK-independent transform geometry and raster sampling rules
-gpu_canvas.rs 3026L gtk The GPU canvas compositor: every visible tile of every layer is drawn
+gpu_canvas.rs 3032L gtk The GPU canvas compositor: every visible tile of every layer is drawn
 gpu_canvas/selection.rs 872L gtk The selection overlay, drawn by a shader: the glint over what
 gpu_fx.rs 3333L Layer effects on the GPU
 gpu_readback.rs 157L Results of GPU submits coming back to the CPU without stalling it: each
@@ -42,7 +42,7 @@ gpu_smudge.rs 1202L The Blend tool on the GPU
 gpu_util.rs 56L Small wgpu builders shared by every GPU module: a compute pipeline
 io.rs 1158L JPEG XL (lossless) save / open, with layers, built to never leave a bad
 log.rs 725L Opt-in diagnostic log, written for another AI (or a human) to read
-main.rs 1425L gtk App entry: window, wiring, shortcuts (the header lists every shortcut)
+main.rs 1510L gtk App entry: window, wiring, shortcuts (the header lists every shortcut)
 names.rs 145L Random three-word drawing names ("quiet-amber-fox"), so a drawing
 perf_hud.rs 268L gtk The performance overlay: a small translucent panel over the canvas
 perf.rs 535L The performance readout for the title bar: raw per-frame numbers
@@ -53,6 +53,7 @@ render.rs 2777L gtk GTK/GDK presentation resources for document tiles
 select.rs 756L Selection: which canvas pixels may be painted
 settings.rs 480L Small, versioned user preferences for inku
 stroke.rs 3194L Stroke engine: CPU swept shapes + dabs, GPU hand-off, Blend (`Smudge`)
+thumb.rs 215L gtk Small thumbnails drawn by GSK on the GPU (the dock's navigator
 tool.rs 856L Tools and their settings as plain data (the dock picks and edits them)
 transform.rs 169L gtk The transform tool (Ctrl+T): move and scale the selection, or the whole
 view.rs 510L Camera: screen = offset + R(angle) * diag(fx, fy) * zoom * canvas

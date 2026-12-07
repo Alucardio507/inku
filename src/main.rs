@@ -89,6 +89,7 @@ mod render;
 mod select;
 mod settings;
 mod stroke;
+mod thumb;
 mod tool;
 mod transform;
 mod view;
@@ -900,6 +901,61 @@ fn north_arrow(angle: f64, (_, flip_y): (bool, bool)) -> char {
     ARROWS[((bearing / 45.0).round() as i64).rem_euclid(8) as usize]
 }
 
+/// The title bar stays faint until the pointer is over it. The fade is stepped on the frame
+/// clock by real frame time (a CSS transition only advanced when something else redrew, so it
+/// stuttered along with the pointer), and the tick runs only while it is fading.
+fn fade_on_hover(widget: &gtk::Widget) {
+    const FAINT: f64 = 0.4;
+    const IN_SECS: f64 = 0.12;
+    const OUT_SECS: f64 = 0.4;
+    struct Fade {
+        /// 0 = faint, 1 = full; eased into the opacity.
+        t: Cell<f64>,
+        hovered: Cell<bool>,
+        last_us: Cell<i64>,
+        tick: RefCell<Option<gtk::TickCallbackId>>,
+    }
+    let fade = Rc::new(Fade { t: Cell::new(0.0), hovered: Cell::new(false), last_us: Cell::new(0), tick: RefCell::new(None) });
+    widget.set_opacity(FAINT);
+    let start = {
+        let fade = fade.clone();
+        move |widget: &gtk::Widget, hovered: bool| {
+            fade.hovered.set(hovered);
+            if fade.tick.borrow().is_some() {
+                return;
+            }
+            fade.last_us.set(0);
+            let f = fade.clone();
+            let id = widget.add_tick_callback(move |widget, clock| {
+                let now = clock.frame_time();
+                let dt = if f.last_us.get() == 0 { 0.0 } else { (now - f.last_us.get()) as f64 / 1e6 };
+                f.last_us.set(now);
+                let (goal, secs) = if f.hovered.get() { (1.0, IN_SECS) } else { (0.0, OUT_SECS) };
+                let step = (dt / secs).min(1.0);
+                let t = f.t.get();
+                let t = if goal > t { (t + step).min(goal) } else { (t - step).max(goal) };
+                f.t.set(t);
+                let eased = t * t * (3.0 - 2.0 * t);
+                widget.set_opacity(FAINT + (1.0 - FAINT) * eased);
+                if t == goal {
+                    f.tick.borrow_mut().take();
+                    glib::ControlFlow::Break
+                } else {
+                    glib::ControlFlow::Continue
+                }
+            });
+            *fade.tick.borrow_mut() = Some(id);
+        }
+    };
+    let motion = gtk::EventControllerMotion::new();
+    {
+        let start = start.clone();
+        motion.connect_enter(move |m, _, _| start(&m.widget().unwrap(), true));
+    }
+    motion.connect_leave(move |m| start(&m.widget().unwrap(), false));
+    widget.add_controller(motion);
+}
+
 /// Height of the (invisible) title bar strip along the top edge, which moves the window.
 const TITLEBAR_HEIGHT: i32 = 34;
 
@@ -948,6 +1004,7 @@ fn build_ui(gtk_app: &gtk::Application) {
     handle.set_height_request(TITLEBAR_HEIGHT);
     handle.set_halign(gtk::Align::Fill);
     handle.set_valign(gtk::Align::Start);
+    fade_on_hover(handle.upcast_ref());
     let root = gtk::Overlay::new();
     root.set_child(Some(dock.widget()));
     root.add_overlay(&handle);

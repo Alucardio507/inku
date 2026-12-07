@@ -308,13 +308,19 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0);
     }
     var base = u.fill.rgb;
+    let c = textureLoad(content, vec2<i32>(pos.xy), 0);
     if u.checker.y > 0.0 || u.checker.z > 0.0 {
         let cell = u.checker.x;
         let q = (shape_point(u.shape, pos.xy, scale) - u.shape.rect.xy) / cell;
         let k = checker(q, vec2<f32>(1.0 / max(cell * u.shape.t.z, 1e-3)));
         base = mix(mix(base, vec3<f32>(1.0), u.checker.y), base * (1.0 - u.checker.z), k);
+        // The checker's whole fade spans only a few 8-bit levels: undithered, every pixel
+        // steps at once (a visible tick). A fixed screen-space dither of under half a level
+        // spreads each step over the pixels, so the fade reads as continuous. (Where nothing
+        // shows through, it adds nothing.)
+        let ign = fract(52.9829189 * fract(dot(floor(pos.xy), vec2<f32>(0.06711056, 0.00583715))));
+        base = base + vec3<f32>((ign - 0.5) * (0.98 / 255.0));
     }
-    let c = textureLoad(content, vec2<i32>(pos.xy), 0);
     return vec4<f32>(c.rgb + (1.0 - c.a) * base, 1.0) * cov;
 }
 "#;

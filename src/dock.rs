@@ -29,7 +29,7 @@ use crate::canvas::InkCanvas;
 use crate::color::{self, ColorPopover};
 use crate::doc::LayerInfo;
 use gtk4 as gtk;
-use gtk::{cairo, gdk, glib, prelude::*};
+use gtk::{gdk, glib, graphene, gsk, prelude::*};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
@@ -382,12 +382,6 @@ window.csd {
 .ink-winbar {
     padding: 0 6px 0 12px;
     color: #ececef;
-    opacity: 0.4;
-    transition: opacity 400ms ease;
-}
-.ink-winbar:hover {
-    opacity: 1;
-    transition: opacity 120ms ease;
 }
 /* No background: a dark halo keeps the text readable on white paper and on the dark backdrop. */
 .ink-winbar label.ink-wintitle {
@@ -599,7 +593,7 @@ struct Widgets {
     color_btn: gtk::Button,
     color_redraw: Box<dyn Fn()>,
     layers_btn: gtk::Button,
-    navigator_preview: gtk::DrawingArea,
+    navigator_preview: crate::thumb::Thumb,
     layers_popover: gtk::Popover,
     settings_btn: gtk::Button,
     settings_popover: gtk::Popover,
@@ -868,77 +862,17 @@ fn install_css() {
     gtk::style_context_add_provider_for_display(&display, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
 }
 
-/// The same breathing alpha-checker used by the canvas, clipped to the image's own rectangle.
-/// The base colour is the canvas's transparent-paper tone; the two checker tones are overlays,
-/// not opaque replacement colours, so the fade behaves exactly like transparency on the canvas.
-fn draw_checkerboard(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, cell: f64, fade: f64) {
-    if w <= 0.0 || h <= 0.0 { return; }
-    let _ = cr.save();
-    cr.rectangle(x, y, w, h);
-    cr.clip();
-    cr.set_source_rgb(
-        crate::canvas::TRANSPARENT.0 as f64,
-        crate::canvas::TRANSPARENT.1 as f64,
-        crate::canvas::TRANSPARENT.2 as f64,
-    );
-    cr.rectangle(x, y, w, h);
-    let _ = cr.fill();
-    let columns = (w / cell).ceil() as i32;
-    let rows = (h / cell).ceil() as i32;
-    // Build both parity groups separately so each can use the canvas's matching overlay alpha.
-    let _ = cr.new_path();
-    for cy in 0..rows {
-        for cx in 0..columns {
-            if (cx + cy) & 1 == 0 {
-                cr.rectangle(x + cx as f64 * cell, y + cy as f64 * cell, cell, cell);
-            }
-        }
-    }
-    cr.set_source_rgba(1.0, 1.0, 1.0, crate::canvas::CHECKER_LIGHT as f64 * fade.clamp(0.0, 1.0));
-    let _ = cr.fill();
-    let _ = cr.new_path();
-    for cy in 0..rows {
-        for cx in 0..columns {
-            if (cx + cy) & 1 != 0 {
-                cr.rectangle(x + cx as f64 * cell, y + cy as f64 * cell, cell, cell);
-            }
-        }
-    }
-    cr.set_source_rgba(0.0, 0.0, 0.0, crate::canvas::CHECKER_DARK as f64 * fade.clamp(0.0, 1.0));
-    let _ = cr.fill();
-    let _ = cr.restore();
+/// A line `width` wide centred on the edge of `rect` (as a cairo stroke of it would be).
+fn append_outline(snap: &gtk::Snapshot, rect: &graphene::Rect, width: f32, color: gdk::RGBA) {
+    let half = width * 0.5;
+    let outer = graphene::Rect::new(rect.x() - half, rect.y() - half, rect.width() + width, rect.height() + width);
+    let rounded = gsk::RoundedRect::from_rect(outer, 0.0);
+    snap.append_border(&rounded, &[width; 4], &[color; 4]);
 }
 
-/// Convert our premultiplied RGBA bytes to Cairo's native-endian ARGB32 surface and scale it
-/// into the supplied rectangle. The source vector remains owned by the UI preview cache.
-fn paint_rgba_thumbnail(cr: &cairo::Context, width: u32, height: u32, rgba: &[u8], x: f64, y: f64, w: f64, h: f64) {
-    if width == 0 || height == 0 || w <= 0.0 || h <= 0.0 || rgba.len() < width as usize * height as usize * 4 {
-        return;
-    }
-    let Ok(mut surface) = cairo::ImageSurface::create(cairo::Format::ARgb32, width as i32, height as i32) else { return };
-    let stride = surface.stride() as usize;
-    {
-        let Ok(mut data) = surface.data() else { return };
-        for row in 0..height as usize {
-            for col in 0..width as usize {
-                let src = (row * width as usize + col) * 4;
-                let dst = row * stride + col * 4;
-                let (r, g, b, a) = (rgba[src], rgba[src + 1], rgba[src + 2], rgba[src + 3]);
-                #[cfg(target_endian = "little")]
-                data[dst..dst + 4].copy_from_slice(&[b, g, r, a]);
-                #[cfg(target_endian = "big")]
-                data[dst..dst + 4].copy_from_slice(&[a, r, g, b]);
-            }
-        }
-    }
-    surface.mark_dirty();
-    let _ = cr.save();
-    cr.translate(x, y);
-    cr.scale(w / width as f64, h / height as f64);
-    let _ = cr.set_source_surface(&surface, 0.0, 0.0);
-    let _ = cr.paint();
-    let _ = cr.restore();
-}
+/// The dock's thumbnails remake their picture at most this often while the drawing changes
+/// (a stroke changes it every frame); their checker still breathes every displayed frame.
+const PREVIEW_REFRESH_US: i64 = 40_000;
 
 /// The widgets, top to bottom: size label and slider, tool and colour buttons, layers, then
 /// opacity label and slider. Nothing in here can take keyboard focus (the canvas keeps it).
@@ -1007,63 +941,53 @@ fn build_panel(canvas: &InkCanvas) -> Widgets {
     layers_btn.set_focusable(false);
     layers_btn.set_focus_on_click(false);
     layers_btn.set_tooltip_text(Some("Canvas navigator · hover or click to inspect layers"));
-    let navigator_preview = gtk::DrawingArea::new();
     // Keep the navigator at the same 40px control height as the old dock button. The
-    // thumbnail itself is a wide, shallow drawing area and fits the canvas aspect ratio inside it.
+    // thumbnail itself is a wide, shallow area and fits the canvas aspect ratio inside it.
     // As wide as the colour button and a little taller than the old 34px, so the navigator no
     // longer sets the dock's width (at 72px it made the dock ~20px wider than everything else).
-    navigator_preview.set_content_width(50);
-    navigator_preview.set_content_height(38);
+    // Drawn by GSK (thumb.rs): the picture is a texture remade only when the drawing changed,
+    // at most every `PREVIEW_REFRESH_US` (a stroke changes it every frame); the checker under
+    // it breathes every displayed frame.
+    let navigator_preview = crate::thumb::Thumb::new(50, 38, {
+        let canvas = canvas.clone();
+        // (stamp, when made, size, picture)
+        let cache: RefCell<Option<(u64, i64, u32, u32, gdk::Texture)>> = RefCell::new(None);
+        move |thumb, snap, w, h| {
+            snap.append_color(&gdk::RGBA::new(0.10, 0.10, 0.11, 1.0), &graphene::Rect::new(0.0, 0.0, w, h));
+            let stamp = canvas.navigator_preview_stamp();
+            let now = glib::monotonic_time();
+            let (changed, stale) = cache.borrow().as_ref().map_or((true, true), |c| (c.0 != stamp, c.0 != stamp && now - c.1 >= PREVIEW_REFRESH_US));
+            if changed && !stale {
+                thumb.redraw_soon(); // too soon to remake it: look again next frame
+            }
+            if stale {
+                *cache.borrow_mut() = canvas
+                    .navigator_preview(64, 64)
+                    .and_then(|(stamp, iw, ih, rgba)| crate::thumb::texture(iw, ih, &rgba).map(|t| (stamp, now, iw, ih, t)));
+            }
+            let cache = cache.borrow();
+            let Some((_, _, iw, ih, texture)) = cache.as_ref() else { return };
+            let pad = 3.0;
+            let (area_w, area_h) = ((w - pad * 2.0).max(1.0), (h - pad * 2.0).max(1.0));
+            let scale = (area_w / *iw as f32).min(area_h / *ih as f32);
+            let (dw, dh) = (*iw as f32 * scale, *ih as f32 * scale);
+            let (x, y) = ((w - dw) * 0.5, (h - dh) * 0.5);
+            let rect = graphene::Rect::new(x, y, dw, dh);
+            crate::thumb::append_checker(snap, &rect, 5, thumb.scale_factor(), thumb.checker_level());
+            crate::thumb::append_picture(snap, texture, &rect);
+            if let Some((vx, vy, vw, vh)) = canvas.navigator_viewport() {
+                let view = graphene::Rect::new(x + vx as f32 * dw, y + vy as f32 * dh, (vw as f32 * dw).max(1.0), (vh as f32 * dh).max(1.0));
+                snap.append_color(&gdk::RGBA::new(0.46, 0.68, 1.0, 0.15), &view);
+                // A 1.5 px line centred on the rectangle's edge, as the cairo stroke was.
+                append_outline(snap, &view, 1.5, gdk::RGBA::new(0.55, 0.74, 1.0, 0.98));
+            }
+            append_outline(snap, &graphene::Rect::new(x + 0.5, y + 0.5, (dw - 1.0).max(0.0), (dh - 1.0).max(0.0)), 1.0, gdk::RGBA::new(1.0, 1.0, 1.0, 0.24));
+        }
+    });
     navigator_preview.set_hexpand(false);
     navigator_preview.set_vexpand(false);
     navigator_preview.set_halign(gtk::Align::Center);
     navigator_preview.set_valign(gtk::Align::Center);
-    navigator_preview.set_draw_func({
-        let canvas = canvas.clone();
-        let cache: Rc<RefCell<Option<(u64, u32, u32, Vec<u8>)>>> = Rc::new(RefCell::new(None));
-        move |_, cr, w, h| {
-            cr.set_source_rgb(0.10, 0.10, 0.11);
-            cr.rectangle(0.0, 0.0, w as f64, h as f64);
-            let _ = cr.fill();
-            let stamp = canvas.navigator_preview_stamp();
-            if cache.borrow().as_ref().is_none_or(|preview| preview.0 != stamp) {
-                *cache.borrow_mut() = canvas.navigator_preview(64, 64);
-            }
-            let preview = cache.borrow();
-            let Some((_, iw, ih, rgba)) = preview.as_ref() else { return };
-            if *iw == 0 || *ih == 0 { return; }
-            let pad = 3.0;
-            let (area_w, area_h) = ((w as f64 - pad * 2.0).max(1.0), (h as f64 - pad * 2.0).max(1.0));
-            let scale = (area_w / *iw as f64).min(area_h / *ih as f64);
-            let (dw, dh) = (*iw as f64 * scale, *ih as f64 * scale);
-            let (x, y) = ((w as f64 - dw) * 0.5, (h as f64 - dh) * 0.5);
-            draw_checkerboard(cr, x, y, dw, dh, 5.0, crate::canvas::transparency_checker_fade());
-            paint_rgba_thumbnail(cr, *iw, *ih, rgba, x, y, dw, dh);
-            if let Some((vx, vy, vw, vh)) = canvas.navigator_viewport() {
-                cr.set_source_rgba(0.46, 0.68, 1.0, 0.15);
-                cr.rectangle(x + vx * dw, y + vy * dh, (vw * dw).max(1.0), (vh * dh).max(1.0));
-                let _ = cr.fill_preserve();
-                cr.set_source_rgba(0.55, 0.74, 1.0, 0.98);
-                cr.set_line_width(1.5);
-                let _ = cr.stroke();
-            }
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.24);
-            cr.set_line_width(1.0);
-            cr.rectangle(x + 0.5, y + 0.5, (dw - 1.0).max(0.0), (dh - 1.0).max(0.0));
-            let _ = cr.stroke();
-        }
-    });
-    navigator_preview.add_tick_callback({
-        let last_frame = Cell::new(0_i64);
-        move |widget, clock| {
-            let frame = clock.frame_time();
-            if widget.is_mapped() && frame - last_frame.get() >= crate::canvas::CHECKER_FRAME_US {
-                last_frame.set(frame);
-                widget.queue_draw();
-            }
-            glib::ControlFlow::Continue
-        }
-    });
     layers_btn.set_child(Some(&navigator_preview));
     let layer_popover = gtk::Popover::new();
     layer_popover.set_parent(&layers_btn);
@@ -1732,7 +1656,10 @@ impl Inner {
             r.index.set(info.index);
             let preview_stamp = self.canvas.layer_preview_stamp(info.index).unwrap_or(0);
             if r.preview_stamp.get() != preview_stamp {
-                *r.preview_data.borrow_mut() = self.canvas.layer_preview(info.index, 64, 36);
+                *r.preview_data.borrow_mut() = self
+                    .canvas
+                    .layer_preview(info.index, 64, 36)
+                    .and_then(|(iw, ih, rgba)| crate::thumb::texture(iw, ih, &rgba).map(|t| (iw, ih, t)));
                 r.preview_stamp.set(preview_stamp);
                 r.preview.queue_draw();
             }
@@ -1796,48 +1723,31 @@ impl Inner {
 
         // This thumbnail is cropped to the pixels that actually exist in this layer. It does not
         // reserve empty space for the rest of the canvas, so small marks remain easy to recognize.
-        let preview_data: Rc<RefCell<Option<(u32, u32, Vec<u8>)>>> = Rc::new(RefCell::new(None));
-        let preview = gtk::DrawingArea::new();
-        preview.add_css_class("ink-layer-preview");
-        preview.set_content_width(52);
-        preview.set_content_height(32);
-        preview.set_valign(gtk::Align::Center);
-        preview.set_draw_func({
+        // Drawn by GSK (thumb.rs): the picture is a texture made when the layer changes.
+        let preview_data: Rc<RefCell<Option<(u32, u32, gdk::Texture)>>> = Rc::new(RefCell::new(None));
+        let preview = crate::thumb::Thumb::new(52, 32, {
             let data = preview_data.clone();
-            move |_, cr, w, h| {
-                cr.set_source_rgb(0.12, 0.12, 0.13);
-                cr.rectangle(0.0, 0.0, w as f64, h as f64);
-                let _ = cr.fill();
-                let data = data.borrow();
-                if let Some((iw, ih, rgba)) = data.as_ref() {
+            move |thumb, snap, w, h| {
+                snap.append_color(&gdk::RGBA::new(0.12, 0.12, 0.13, 1.0), &graphene::Rect::new(0.0, 0.0, w, h));
+                if let Some((iw, ih, texture)) = data.borrow().as_ref() {
                     let pad = 2.0;
-                    let area_w = (w as f64 - pad * 2.0).max(1.0);
-                    let area_h = (h as f64 - pad * 2.0).max(1.0);
-                    let scale = (area_w / *iw as f64).min(area_h / *ih as f64);
-                    let (dw, dh) = (*iw as f64 * scale, *ih as f64 * scale);
-                    let (x, y) = ((w as f64 - dw) * 0.5, (h as f64 - dh) * 0.5);
-                    draw_checkerboard(cr, x, y, dw, dh, 4.0, crate::canvas::transparency_checker_fade());
-                    paint_rgba_thumbnail(cr, *iw, *ih, rgba, x, y, dw, dh);
+                    let (area_w, area_h) = ((w - pad * 2.0).max(1.0), (h - pad * 2.0).max(1.0));
+                    let scale = (area_w / *iw as f32).min(area_h / *ih as f32);
+                    let (dw, dh) = (*iw as f32 * scale, *ih as f32 * scale);
+                    let rect = graphene::Rect::new((w - dw) * 0.5, (h - dh) * 0.5, dw, dh);
+                    crate::thumb::append_checker(snap, &rect, 4, thumb.scale_factor(), thumb.checker_level());
+                    crate::thumb::append_picture(snap, texture, &rect);
                 } else {
-                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.18);
-                    cr.set_line_width(1.0);
-                    cr.move_to(8.0, h as f64 - 8.0);
-                    cr.line_to(w as f64 - 8.0, 8.0);
-                    let _ = cr.stroke();
+                    // No pixels: a faint diagonal line.
+                    let path = gsk::PathBuilder::new();
+                    path.move_to(8.0, h - 8.0);
+                    path.line_to(w - 8.0, 8.0);
+                    snap.append_stroke(&path.to_path(), &gsk::Stroke::new(1.0), &gdk::RGBA::new(1.0, 1.0, 1.0, 0.18));
                 }
             }
         });
-        preview.add_tick_callback({
-            let last_frame = Cell::new(0_i64);
-            move |widget, clock| {
-                let frame = clock.frame_time();
-                if widget.is_mapped() && frame - last_frame.get() >= crate::canvas::CHECKER_FRAME_US {
-                    last_frame.set(frame);
-                    widget.queue_draw();
-                }
-                glib::ControlFlow::Continue
-            }
-        });
+        preview.add_css_class("ink-layer-preview");
+        preview.set_valign(gtk::Align::Center);
 
         let name_button = gtk::Button::new();
         let label = gtk::Label::new(Some(&info.name));
@@ -1959,52 +1869,22 @@ impl Inner {
                 canvas.recolor_layer(index.get());
             });
         }
-        // Holding Shift while the menu is open swaps in the alternative: merge this layer and
-        // every layer below it. The keyboard's modifier state is watched only while it is open.
-        let merge = gtk::Button::with_label("Merge down");
-        merge.set_focusable(false);
-        let merge_all = Rc::new(Cell::new(false));
-        let show_merge = {
-            let (merge, merge_all) = (merge.clone(), merge_all.clone());
-            move |shift: bool| {
-                merge_all.set(shift);
-                if shift {
-                    merge.set_label("Merge all down");
-                    merge.set_tooltip_text(Some("Combine this layer and every layer below it into one"));
-                } else {
-                    merge.set_label("Merge down");
-                    merge.set_tooltip_text(Some("Combine this layer with the one below it (Shift: every layer below)"));
-                }
-            }
-        };
-        show_merge(false);
-        {
-            let watch: Rc<RefCell<Option<(gdk::Device, glib::SignalHandlerId)>>> = Rc::default();
-            let (on_show, watch_on) = (show_merge.clone(), watch.clone());
-            menu.connect_show(move |menu| {
-                let Some(keyboard) = menu.display().default_seat().and_then(|seat| seat.keyboard()) else { return };
-                on_show(keyboard.modifier_state().contains(gdk::ModifierType::SHIFT_MASK));
-                let show_merge = on_show.clone();
-                let id = keyboard.connect_modifier_state_notify(move |kb| {
-                    show_merge(kb.modifier_state().contains(gdk::ModifierType::SHIFT_MASK));
-                });
-                if let Some((old, old_id)) = watch_on.replace(Some((keyboard, id))) {
-                    old.disconnect(old_id);
-                }
-            });
-            menu.connect_closed(move |_| {
-                if let Some((keyboard, id)) = watch.take() {
-                    keyboard.disconnect(id);
-                }
-                show_merge(false);
-            });
-        }
-        {
+        // Merge: this layer into the one below, or it and every layer below it into one.
+        let merge_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        merge_row.set_homogeneous(true);
+        for (label, tip, all) in [
+            ("Merge down", "Combine this layer with the one below it", false),
+            ("Merge all down", "Combine this layer and every layer below it into one", true),
+        ] {
+            let button = gtk::Button::with_label(label);
+            button.set_focusable(false);
+            button.set_tooltip_text(Some(tip));
             let (canvas, menu, index) = (self.canvas.clone(), menu.clone(), index.clone());
-            merge.connect_clicked(move |_| {
+            button.connect_clicked(move |_| {
                 menu.popdown();
-                canvas.merge_layer_down(index.get(), merge_all.get());
+                canvas.merge_layer_down(index.get(), all);
             });
+            merge_row.append(&button);
         }
         // The name is changed as it is typed: no button to press.
         let rename_entry = gtk::Entry::new();
@@ -2037,7 +1917,7 @@ impl Inner {
         }
 
         menu_body.append(&duplicate);
-        menu_body.append(&merge);
+        menu_body.append(&merge_row);
         menu_body.append(&alpha);
         menu_body.append(&invert);
         menu_body.append(&recolor);
@@ -2700,8 +2580,8 @@ struct LayerRow {
     label: gtk::Label,
     /// The layer's place in the stack: 1 at the bottom, counting up to the top.
     number: gtk::Label,
-    preview: gtk::DrawingArea,
-    preview_data: Rc<RefCell<Option<(u32, u32, Vec<u8>)>>>,
+    preview: crate::thumb::Thumb,
+    preview_data: Rc<RefCell<Option<(u32, u32, gdk::Texture)>>>,
     preview_stamp: Cell<u64>,
     name_button: gtk::Button,
     rename_entry: gtk::Entry,

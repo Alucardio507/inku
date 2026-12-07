@@ -78,22 +78,30 @@ pub(crate) static VERIFY_BAD_COMPOSITES: std::sync::atomic::AtomicU64 = std::syn
 /// Set by the benchmark's screenshot scenarios: time-driven decoration holds still.
 pub(crate) static FROZEN_CLOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// While only the checkerboard is animating, redraw at about this rate (it is a slow fade).
-pub(crate) const CHECKER_FRAME_US: i64 = 40_000;
-
 /// 0 (checkerboard invisible) .. 1 (fully shown) at time `now_us`: a plain cosine, so it is
-/// always moving, eases at both turning points and has no flat stretch anywhere.
-fn checker_fade(now_us: i64) -> f32 {
+/// always moving, eases at both turning points and has no flat stretch anywhere. The dock's
+/// thumbnails (thumb.rs) breathe on the same clock.
+pub(crate) fn checker_fade(now_us: i64) -> f32 {
     // (A benchmark's screenshots must not depend on when they were taken.)
     let now_us = if FROZEN_CLOCK.load(std::sync::atomic::Ordering::Relaxed) { 0 } else { now_us };
     let t = now_us as f64 / 1_000_000.0 / CHECKER_PERIOD_S;
     (0.5 - 0.5 * (std::f64::consts::TAU * t).cos()) as f32
 }
 
-/// The dock's thumbnails use the same slow alpha-checker breathing cycle as the canvas.
-/// Keeping the clock in one place makes transparency previews feel like part of the same view.
-pub(crate) fn transparency_checker_fade() -> f64 {
-    checker_fade(glib::monotonic_time()) as f64
+/// The checker is drawn at one of this many fade levels, and redrawn only when the level
+/// changes (at most ~67 times a second, far less near its ends): the frames in between would
+/// be the same picture. With the dither (gpu_canvas's finish pass, thumb.rs) each level step
+/// moves only a few pixels by one 8-bit level, so it still reads as continuous.
+pub(crate) const CHECKER_LEVELS: u32 = 256;
+
+/// The fade level (0..CHECKER_LEVELS) at time `now_us`.
+pub(crate) fn checker_level(now_us: i64) -> u32 {
+    (checker_fade(now_us) * (CHECKER_LEVELS - 1) as f32).round() as u32
+}
+
+/// The fade (0..1) a level is drawn at.
+pub(crate) fn level_fade(level: u32) -> f32 {
+    level.min(CHECKER_LEVELS - 1) as f32 / (CHECKER_LEVELS - 1) as f32
 }
 
 /// Paint the checkerboard over `rect` (anchored at its top-left corner) with squares `cell` wide.
@@ -2578,7 +2586,7 @@ impl State {
         // The canvas's own look (fill, fading checker) and outline, finished by the GPU too: one
         // antialiased edge for everything, in any shape, nothing of it left to GSK.
         let finish = {
-            let fade = checker_fade(glib::monotonic_time());
+            let fade = level_fade(checker_level(self.checker_clock()));
             let (light, dark) = if fade < 0.004 { (0.0, 0.0) } else { (CHECKER_LIGHT * fade, CHECKER_DARK * fade) };
             let radius = self.canvas_corner_radius() as f32;
             let fill = [TRANSPARENT.0, TRANSPARENT.1, TRANSPARENT.2];
@@ -2870,6 +2878,11 @@ impl State {
         snap.restore();
     }
 
+    /// The time the checker's breath is drawn at: the frame clock's for this frame.
+    fn checker_clock(&self) -> i64 {
+        if self.frame_us != 0 { self.frame_us } else { glib::monotonic_time() }
+    }
+
     /// The canvas under its layers, drawn by GSK (when the GPU canvas does not draw: it finishes
     /// its own). No layer is special and none is required: an empty canvas is simply
     /// transparent, drawn as a slightly lighter tone than the backdrop so its extent stays visible.
@@ -2878,7 +2891,7 @@ impl State {
         let (cw, ch) = (self.doc.width(), self.doc.height());
         let aligned = v.is_axis_aligned();
         let clear = gdk::RGBA::new(TRANSPARENT.0, TRANSPARENT.1, TRANSPARENT.2, 1.0);
-        let fade = checker_fade(glib::monotonic_time());
+        let fade = level_fade(checker_level(self.checker_clock()));
         // (Snapped to whole pixels only when the picture on it is: not while gliding.)
         if aligned && !v.gliding() {
             let (px0, py0, px1, py1) = v.screen_rect(0.0, 0.0, cw as f64, ch as f64);
@@ -3917,14 +3930,15 @@ mod imp {
             // The marching ants and the glint animate: redraw once per frame of the display (the
             // frame clock keeps it smooth), but only while there is a selection, so nothing is
             // redrawn while idle.
-            // The checkerboard on transparent canvas breathes too, but slowly: while it is all
-            // that animates, a redraw about 30 times a second is plenty, and none at all while
-            // the window is in the background.
-            let last_checker = std::cell::Cell::new(0_i64);
+            // The checkerboard on transparent canvas breathes too: redrawn on the first displayed
+            // frame of each new fade level (see `CHECKER_LEVELS`; on the GPU canvas only its
+            // cheap finishing pass runs again, the layers' composite is kept) while the window
+            // is in front or the pointer is over the canvas.
+            let checker_shown = std::cell::Cell::new(u32::MAX);
             obj.add_tick_callback(move |w, clock| {
                 // (the transform's marching ants and the short messages animate too)
                 let now = glib::monotonic_time();
-                let (animate, pumped, resized, backdrop) = {
+                let (animate, pumped, resized, inside, backdrop) = {
                     let mut st = w.imp().state.borrow_mut();
                     let pumped = st.pump_stroke();
                     let resized = st.pump_resize();
@@ -3936,22 +3950,24 @@ mod imp {
                     // (the eyedropper's overlay fades in over its first moments)
                     let fading = st.picking && (st.picking_since == 0 || (now - st.picking_since) as f32 / 1_000_000.0 < PICKER_FADE_IN + 0.05);
                     let animate = st.doc.selection().is_active() || st.transform.is_some() || st.notice.is_some() || !st.pulses.is_empty() || fading || st.hint.live || st.value_view.moving() || st.mode == Mode::Resize;
-                    (animate || gliding, pumped, resized, st.backdrop.running())
+                    (animate || gliding, pumped, resized, st.inside, st.backdrop.running())
                 };
                 if resized {
                     w.notify_tool_changed(); // the dock's size slider follows
                 }
+                let level = checker_level(clock.frame_time());
                 if animate || pumped {
+                    checker_shown.set(level);
                     w.queue_draw();
                 } else {
                     let active = w
                         .root()
                         .and_then(|r| r.dynamic_cast::<gtk::Window>().ok())
                         .map_or(true, |win| win.is_active());
-                    let frame = clock.frame_time();
-                    // (The living background animates at the display's rate, while the window is active.)
-                    if active && (backdrop || frame - last_checker.get() >= CHECKER_FRAME_US) {
-                        last_checker.set(frame);
+                    // (The living background animates at the display's rate; the checker when its
+                    // level changes.)
+                    if (active || inside) && (backdrop || level != checker_shown.get()) {
+                        checker_shown.set(level);
                         w.queue_draw();
                     }
                 }
