@@ -894,6 +894,11 @@ const CURSOR_HALO: gdk::RGBA = gdk::RGBA::new(0.0, 0.0, 0.0, 0.55);
 /// From this zoom (screen pixels per canvas pixel) the pixel under the pointer is drawn filled
 /// and outlined; below it, a dot stands in for it.
 const CURSOR_PIXEL_ZOOM: f64 = 4.0;
+/// The centre marker drawn below that zoom (see `draw_cursor_dot`): its size as a share of the
+/// footprint on screen, its largest size, and the size below which it is left out (logical px).
+const CURSOR_MARK_SHARE: f64 = 0.3;
+const CURSOR_MARK_MAX: f64 = 9.0;
+const CURSOR_MARK_MIN: f64 = 6.0;
 
 /// How the brush cursor fills the pixel under the pointer (see `cursor_fill`).
 enum CursorFill {
@@ -3685,7 +3690,7 @@ impl State {
             self.fill_cursor_pixel(snap, &r);
             outline(pixel);
         } else {
-            self.draw_cursor_dot(snap, x, y);
+            self.draw_cursor_dot(snap, cur);
         }
     }
 
@@ -3720,23 +3725,41 @@ impl State {
         }
     }
 
-    /// Zoomed out, the pixel under the pointer is smaller than its own outline: a round dot
-    /// (soft dark halo, white ring, the fill in the middle) marks it instead. Rounded clips over
-    /// colour nodes: anti-aliased by GSK's shaders, no path rasterised on the CPU.
-    fn draw_cursor_dot(&self, snap: &gtk::Snapshot, x: f64, y: f64) {
-        let (a, b) = (x.round() as f32, y.round() as f32);
+    /// Zoomed out, the pixel under the pointer is smaller than its own outline: a small marker
+    /// (dark halo, white ring, the fill in the middle) sits at the footprint's centre instead.
+    /// It has the brush's shape (square, rounded or round, turned with the view) and scales with
+    /// the footprint on screen, never covering more than about a third of it; once the footprint
+    /// is too small for that, only the outline is drawn, so nothing hides what is being drawn
+    /// on. Rounded clips over colour nodes: anti-aliased by GSK's shaders, nothing rasterised
+    /// on the CPU.
+    fn draw_cursor_dot(&self, snap: &gtk::Snapshot, cur: (f64, f64, i32, f64)) {
+        let v = self.view;
+        let (x, y, size, round) = cur;
+        let d = (size as f64 * v.zoom * CURSOR_MARK_SHARE).min(CURSOR_MARK_MAX);
+        if d < CURSOR_MARK_MIN {
+            return;
+        }
+        // Centred on the footprint (snapped to whole canvas pixels), so it sits in the outline.
+        let (cx, cy) = v.to_canvas(x, y);
+        let f = IRect::square(cx, cy, size);
+        let (a, b) = v.to_screen((f.x0 + f.x1) as f64 * 0.5, (f.y0 + f.y1) as f64 * 0.5);
+        snap.save();
+        snap.translate(&graphene::Point::new(a as f32, b as f32));
+        snap.rotate(v.angle as f32); // a square brush's marker turns with the canvas
         let disc = |r: f32, fill: &dyn Fn(&graphene::Rect)| {
-            let rect = graphene::Rect::new(a - r, b - r, 2.0 * r, 2.0 * r);
-            snap.push_rounded_clip(&gsk::RoundedRect::from_rect(rect, r));
+            let rect = graphene::Rect::new(-r, -r, 2.0 * r, 2.0 * r);
+            snap.push_rounded_clip(&gsk::RoundedRect::from_rect(rect, r * round as f32));
             fill(&rect);
             snap.pop();
         };
-        disc(4.5, &|r| snap.append_color(&CURSOR_HALO, r));
-        disc(3.5, &|r| snap.append_color(&CURSOR_LINE, r));
+        let r = (d * 0.5) as f32;
+        disc(r, &|q| snap.append_color(&CURSOR_HALO, q));
+        disc(r - 1.0, &|q| snap.append_color(&CURSOR_LINE, q));
         match self.cursor_fill() {
-            CursorFill::Empty => disc(1.0, &|r| snap.append_color(&CURSOR_HALO, r)),
-            _ => disc(2.5, &|r| self.fill_cursor_pixel(snap, r)),
+            CursorFill::Empty => disc(((r - 1.0) * 0.3).max(0.75), &|q| snap.append_color(&CURSOR_HALO, q)),
+            _ => disc((r - 2.0).max(0.75), &|q| self.fill_cursor_pixel(snap, q)),
         }
+        snap.restore();
     }
 
     /// `draw_cursor` for a round (or rounded-square) brush: the outline of the very shape the
@@ -3799,7 +3822,7 @@ impl State {
         }
         snap.restore();
         if !outline_pixel {
-            self.draw_cursor_dot(snap, x, y);
+            self.draw_cursor_dot(snap, cur);
         }
     }
 
@@ -3841,7 +3864,7 @@ impl State {
         }
         snap.restore();
         if !outline_pixel {
-            self.draw_cursor_dot(snap, x, y);
+            self.draw_cursor_dot(snap, cur);
         }
     }
 }
