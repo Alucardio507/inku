@@ -29,7 +29,7 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
         Mutex, OnceLock,
     },
 };
@@ -39,6 +39,82 @@ const MAX_FILE_BYTES: u64 = 1 << 30;
 static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static SAVE_REQUEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static SAVE_TARGETS: OnceLock<Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
+
+/// How far a save or an open has got, written by the worker and read by the UI (which polls it
+/// on its frame clock). `done` is the share of the work finished; `next` is where the step now
+/// running will end (libjxl cannot report inside one encode, so the UI may ease towards it);
+/// `stage` says in words what is happening. A fresh `Progress` reads 0, 0, "".
+#[derive(Default)]
+pub struct Progress {
+    done: AtomicU32,
+    next: AtomicU32,
+    stage: Mutex<String>,
+}
+
+const PROGRESS_ONE: f64 = 1_000_000.0;
+
+impl Progress {
+    /// (done, end of the running step, what is happening), fractions in 0..=1.
+    pub fn read(&self) -> (f64, f64, String) {
+        let done = self.done.load(Ordering::Acquire) as f64 / PROGRESS_ONE;
+        let next = self.next.load(Ordering::Acquire) as f64 / PROGRESS_ONE;
+        let stage = self.stage.lock().map(|s| s.clone()).unwrap_or_default();
+        (done, next.max(done), stage)
+    }
+
+    /// A step begins: it runs from what is done so far up to `until`.
+    pub fn step(&self, until: f64, stage: impl Into<String>) {
+        if let Ok(mut s) = self.stage.lock() {
+            *s = stage.into();
+        }
+        self.next.store((until.clamp(0.0, 1.0) * PROGRESS_ONE) as u32, Ordering::Release);
+    }
+
+    /// Never goes backwards.
+    pub fn reach(&self, done: f64) {
+        self.done.fetch_max((done.clamp(0.0, 1.0) * PROGRESS_ONE) as u32, Ordering::AcqRel);
+    }
+}
+
+/// Splits a job into weighted units so `Progress` advances in proportion to the work.
+struct Steps<'a> {
+    progress: &'a Progress,
+    total: f64,
+    done: f64,
+}
+
+impl<'a> Steps<'a> {
+    fn new(progress: &'a Progress, total: f64) -> Self {
+        Self { progress, total: total.max(1e-9), done: 0.0 }
+    }
+
+    /// Announce a step of `units` that is about to run.
+    fn begin(&self, units: f64, stage: impl Into<String>) {
+        self.progress.step((self.done + units) / self.total, stage);
+    }
+
+    /// Part of the running step is finished (`part` of `units`, 0..=1).
+    fn partial(&self, units: f64, part: f64) {
+        self.progress.reach((self.done + units * part.clamp(0.0, 1.0)) / self.total);
+    }
+
+    fn end(&mut self, units: f64) {
+        self.done += units;
+        self.progress.reach(self.done / self.total);
+    }
+}
+
+/// "812 KB", "12.4 MB", "1.2 GB".
+pub fn human_bytes(n: u64) -> String {
+    let n = n as f64;
+    if n < 1e6 {
+        format!("{:.0} KB", (n / 1e3).max(1.0))
+    } else if n < 1e9 {
+        format!("{:.1} MB", n / 1e6)
+    } else {
+        format!("{:.2} GB", n / 1e9)
+    }
+}
 
 fn save_targets() -> &'static Mutex<HashMap<PathBuf, u64>> {
     SAVE_TARGETS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -82,11 +158,18 @@ fn abandon_save(ticket: &SaveTicket) {
 /// Encode, write and verify the temporary file without holding the registry lock. Only the final
 /// atomic rename is serialized with new registrations, so a save cannot block the GTK thread
 /// while a large file is being copied back for verification.
+#[cfg(test)]
 fn commit_latest_save(ticket: &SaveTicket, bytes: &[u8]) -> Result<(), String> {
+    commit_latest_save_with(ticket, bytes, &mut Steps::new(&Progress::default(), 2.0))
+}
+
+/// Write, read back and move into place; `steps` gets two units (writing, reading back).
+fn commit_latest_save_with(ticket: &SaveTicket, bytes: &[u8], steps: &mut Steps) -> Result<(), String> {
     if !save_is_current(ticket) {
         return Err("a newer save for this file superseded this one; the older result was discarded".into());
     }
-    let tmp = write_verified_temp(&ticket.path, bytes)?;
+    let tmp = write_verified_temp(&ticket.path, bytes, steps)?;
+    steps.begin(0.0, "Moving the new file into place");
     let mut active = save_targets().lock().unwrap_or_else(|e| e.into_inner());
     if active.get(&ticket.path) != Some(&ticket.generation) {
         let _ = fs::remove_file(&tmp);
@@ -586,24 +669,41 @@ fn validate_snapshot(snap: &Snapshot) -> Result<(), String> {
     Ok(())
 }
 
-fn write_verified_temp(target: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
+/// Pieces the file is written and read back in (also how often the progress moves).
+const IO_CHUNK: usize = 4 << 20;
+
+fn write_verified_temp(target: &Path, bytes: &[u8], steps: &mut Steps) -> Result<PathBuf, String> {
     let (tmp, mut file) = create_temp_file(target)?;
-    let write_result = file
-        .write_all(bytes)
-        .map_err(|e| format!("write failed: {e}"))
-        .and_then(|_| file.sync_all().map_err(|e| format!("could not flush the file to disk: {e}")));
+    let size = human_bytes(bytes.len() as u64);
+    steps.begin(1.0, format!("Writing {size} to a temporary file"));
+    let total = bytes.len().max(1) as f64;
+    let write_result = (|| -> Result<(), String> {
+        let mut off = 0usize;
+        for piece in bytes.chunks(IO_CHUNK) {
+            file.write_all(piece).map_err(|e| format!("write failed: {e}"))?;
+            off += piece.len();
+            steps.partial(1.0, 0.9 * off as f64 / total);
+        }
+        Ok(())
+    })()
+    .and_then(|_| {
+        steps.begin(1.0, "Flushing to disk");
+        file.sync_all().map_err(|e| format!("could not flush the file to disk: {e}"))
+    });
     drop(file);
     if let Err(error) = write_result {
         let _ = fs::remove_file(&tmp);
         return Err(error);
     }
+    steps.end(1.0);
+    steps.begin(1.0, format!("Reading {size} back to compare byte for byte"));
 
     // Read it back in 4 MiB pieces and compare as we go (reading it whole would need a second
     // copy of a file that can be hundreds of MB).
     let result = (|| -> Result<(), String> {
         let mismatch = || "the file on disk does not match what was written (disk or filesystem problem)".to_string();
         let mut back = fs::File::open(&tmp).map_err(|e| format!("could not read the file back: {e}"))?;
-        let mut chunk = vec![0u8; 4 << 20];
+        let mut chunk = vec![0u8; IO_CHUNK];
         let mut off = 0usize;
         loop {
             let n = back.read(&mut chunk).map_err(|e| format!("could not read the file back: {e}"))?;
@@ -614,6 +714,7 @@ fn write_verified_temp(target: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
                 return Err(mismatch());
             }
             off += n;
+            steps.partial(1.0, off as f64 / total);
         }
         if off != bytes.len() {
             return Err(mismatch());
@@ -624,6 +725,7 @@ fn write_verified_temp(target: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
         let _ = fs::remove_file(&tmp);
         return Err(error);
     }
+    steps.end(1.0);
     Ok(tmp)
 }
 
@@ -646,7 +748,7 @@ fn sync_parent_directory(target: &Path) {
 #[cfg(test)]
 pub fn save_jxl(path: &Path, snap: &Snapshot) -> Result<(), String> {
     let ticket = begin_save(path);
-    let result = save_jxl_generation(&ticket, snap);
+    let result = save_jxl_generation(&ticket, snap, &Progress::default()).map(|_| ());
     if result.is_err() {
         abandon_save(&ticket);
     }
@@ -655,11 +757,12 @@ pub fn save_jxl(path: &Path, snap: &Snapshot) -> Result<(), String> {
 
 /// The ticket should be created before dispatching the worker so generation order follows the
 /// user's requests, not nondeterministic worker start order.
-pub(crate) fn save_jxl_shared_with_ticket(ticket: SaveTicket, source: SnapshotSource) -> Result<(), String> {
+/// Returns the size of the file written, in bytes. `progress` follows the work as it goes.
+pub(crate) fn save_jxl_shared_with_ticket(ticket: SaveTicket, source: SnapshotSource, progress: &Progress) -> Result<u64, String> {
     crate::log::busy(crate::log::BUSY_SAVE, true);
     let result = if save_is_current(&ticket) {
         let encoding = std::time::Instant::now();
-        let result = save_jxl_generation(&ticket, &source);
+        let result = save_jxl_generation(&ticket, &source, progress);
         crate::log::timed("save: encode + write > 2 s", encoding, 2000.0);
         result
     } else {
@@ -683,14 +786,26 @@ pub(crate) fn save_peak_bytes_estimate(w: u32, h: u32) -> usize {
     (w as usize).saturating_mul(h as usize).saturating_mul(10)
 }
 
-fn save_jxl_generation<S: SaveInput>(ticket: &SaveTicket, input: &S) -> Result<(), String> {
+// Relative cost of each save step, for the progress bar (measured roughly on large drawings:
+// an encode costs about twice its verifying decode; writing is cheap next to both).
+const W_FLATTEN: f64 = 1.0;
+const W_ENCODE: f64 = 4.0;
+const W_VERIFY: f64 = 2.0;
+const W_CONTAINER: f64 = 2.0;
+const W_DISK: f64 = 1.0;
+
+fn save_jxl_generation<S: SaveInput>(ticket: &SaveTicket, input: &S, progress: &Progress) -> Result<u64, String> {
     if !save_is_current(ticket) {
         return Err(superseded());
     }
+    let layer_total = input.layer_count();
+    let total = W_FLATTEN + W_ENCODE + W_VERIFY + layer_total as f64 * (W_ENCODE + W_VERIFY) + W_CONTAINER + 2.0 * W_DISK;
+    let mut steps = Steps::new(progress, total);
+    steps.begin(0.0, "Checking the drawing");
     input.check()?;
     let (w, h) = input.size();
     let rgba_len = expected_len(w, h, 4).ok_or_else(|| "the image dimensions overflow the supported buffer size".to_string())?;
-    let layer_total = input.layer_count();
+    steps.begin(W_FLATTEN, "Flattening the layers over white (the preview image)");
     // Stage timings (only logged past 1 s): which part of a slow save to speed up.
     let stage = std::time::Instant::now();
     let flat = {
@@ -702,9 +817,12 @@ fn save_jxl_generation<S: SaveInput>(ticket: &SaveTicket, input: &S) -> Result<(
         // the 4-byte composite is dropped here; only the 3-byte flat picture stays
     };
     crate::log::timed("save stage: composite + flatten > 1 s", stage, 1000.0);
+    steps.end(W_FLATTEN);
+    steps.begin(W_ENCODE, "Compressing the preview image (lossless)");
     let stage = std::time::Instant::now();
     let picture = encode_jxl(&flat, w, h)?;
     crate::log::timed("save stage: picture encode > 1 s", stage, 1000.0);
+    steps.end(W_ENCODE);
     if !save_is_current(ticket) {
         return Err(superseded());
     }
@@ -713,6 +831,7 @@ fn save_jxl_generation<S: SaveInput>(ticket: &SaveTicket, input: &S) -> Result<(
     // Check the picture now, inside a container of the same shape (picture + a layers box), so
     // the flattened copy can be freed before the layers are built. The finished file is decoded
     // again at the end for its size.
+    steps.begin(W_VERIFY, "Verifying the preview image pixel by pixel");
     let stage = std::time::Instant::now();
     {
         let probe = assemble(picture.clone(), &[])?;
@@ -723,14 +842,18 @@ fn save_jxl_generation<S: SaveInput>(ticket: &SaveTicket, input: &S) -> Result<(
     }
     drop(flat);
     crate::log::timed("save stage: picture verify decode > 1 s", stage, 1000.0);
+    steps.end(W_VERIFY);
     // Encode each layer, check it against its own pixels while they are still in memory, then
     // free everything of that layer before the next one is built.
     let mut blobs = Vec::with_capacity(layer_total);
     let mut encode_ms = 0.0f64;
     let mut verify_ms = 0.0f64;
     for i in 0..layer_total {
+        let which = format!("layer {} of {layer_total} · “{}”", i + 1, input.layer_props(i).0);
+        steps.begin(W_ENCODE, format!("Compressing {which}"));
         let Some(px) = input.layer_rgba(i)? else {
             blobs.push(Blobs { colours: Vec::new(), alpha: Vec::new() }); // an empty layer costs nothing
+            steps.end(W_ENCODE + W_VERIFY);
             continue;
         };
         if px.len() != rgba_len {
@@ -748,6 +871,8 @@ fn save_jxl_generation<S: SaveInput>(ticket: &SaveTicket, input: &S) -> Result<(
         drop(colours);
         drop(alpha);
         encode_ms += t.elapsed().as_secs_f64() * 1000.0;
+        steps.end(W_ENCODE);
+        steps.begin(W_VERIFY, format!("Verifying {which}"));
         let t = std::time::Instant::now();
         {
             let c = decode_jxl(&blob.colours)?;
@@ -761,6 +886,7 @@ fn save_jxl_generation<S: SaveInput>(ticket: &SaveTicket, input: &S) -> Result<(
             }
         }
         verify_ms += t.elapsed().as_secs_f64() * 1000.0;
+        steps.end(W_VERIFY);
         drop(px);
         blobs.push(blob);
         if !save_is_current(ticket) {
@@ -775,6 +901,7 @@ fn save_jxl_generation<S: SaveInput>(ticket: &SaveTicket, input: &S) -> Result<(
     }
 
     // The container: layer box built from the encoded blobs, then checked as an opener would.
+    steps.begin(W_CONTAINER, "Checking the finished file as an opener would read it");
     let lens: Vec<(usize, usize)> = blobs.iter().map(|b| (b.colours.len(), b.alpha.len())).collect();
     let props: Vec<(String, bool, bool, f32)> = (0..layer_total).map(|i| input.layer_props(i)).collect();
     let layer_box = write_layers(input, &blobs);
@@ -810,10 +937,11 @@ fn save_jxl_generation<S: SaveInput>(ticket: &SaveTicket, input: &S) -> Result<(
         return Err(superseded());
     }
     crate::log::timed("save stage: container verify decode > 1 s", stage, 1000.0);
+    steps.end(W_CONTAINER);
     let stage = std::time::Instant::now();
-    let result = commit_latest_save(ticket, &bytes);
+    let result = commit_latest_save_with(ticket, &bytes, &mut steps);
     crate::log::timed("save stage: write + read-back + rename > 1 s", stage, 1000.0);
-    result
+    result.map(|_| bytes.len() as u64)
 }
 
 /// What an open brings: the drawing, and something to tell the user if it was not whole.
@@ -825,15 +953,26 @@ pub struct Loaded {
 /// Read and decode a JPEG XL file into layers (runs on a worker thread). A file saved by ink
 /// brings its layers back; any other JPEG XL image becomes a single layer.
 pub fn load_jxl(path: &Path) -> Result<Loaded, String> {
+    load_jxl_with(path, &Progress::default())
+}
+
+/// `load_jxl`, with `progress` following the work: reading takes the first tenth, decoding the
+/// layers most of the rest; the last 5% are left for the caller to put the layers in place.
+pub fn load_jxl_with(path: &Path, progress: &Progress) -> Result<Loaded, String> {
     let started = std::time::Instant::now();
     crate::log::busy(crate::log::BUSY_OPEN, true);
-    let result = load_jxl_inner(path);
+    let result = load_jxl_inner(path, progress);
     crate::log::busy(crate::log::BUSY_OPEN, false);
     crate::log::timed("open: read + decode > 2 s", started, 2000.0);
     result
 }
 
-fn load_jxl_inner(path: &Path) -> Result<Loaded, String> {
+/// Share of an open spent reading the file, and where decoding ends (the rest is the caller's:
+/// building the canvas from the layers).
+const READ_SHARE: f64 = 0.1;
+const DECODE_END: f64 = 0.95;
+
+fn load_jxl_inner(path: &Path, progress: &Progress) -> Result<Loaded, String> {
     let file = fs::File::open(path).map_err(|e| format!("cannot open the file: {e}"))?;
     let len = file.metadata().map_err(|e| format!("cannot inspect the file: {e}"))?.len();
     if len > MAX_FILE_BYTES {
@@ -842,9 +981,22 @@ fn load_jxl_inner(path: &Path) -> Result<Loaded, String> {
     let capacity = usize::try_from(len).map_err(|_| "the file is too large for this platform".to_string())?;
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(capacity).map_err(|_| "not enough memory to read this file".to_string())?;
-    file.take(MAX_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("cannot read the file: {e}"))?;
+    progress.step(READ_SHARE, format!("Reading {} from disk", human_bytes(len)));
+    let mut reader = file.take(MAX_FILE_BYTES + 1);
+    let mut chunk = vec![0u8; IO_CHUNK];
+    loop {
+        let n = reader.read(&mut chunk).map_err(|e| format!("cannot read the file: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..n]);
+        progress.reach(READ_SHARE * bytes.len() as f64 / len.max(1) as f64);
+        if bytes.len() as u64 > MAX_FILE_BYTES {
+            break;
+        }
+    }
+    drop(chunk);
+    progress.reach(READ_SHARE);
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err("the file is too large".into());
     }
@@ -855,13 +1007,14 @@ fn load_jxl_inner(path: &Path) -> Result<Loaded, String> {
     }
     let mut warning = None;
     if let Some(payload) = find_box(&bytes, LAYERS_BOX) {
-        match read_layers(payload) {
+        match read_layers(payload, progress) {
             Ok(data) => return Ok(Loaded { data, warning: None }),
             // The picture itself is fine: better to open that than nothing.
             Err(e) => warning = Some(format!("The layers in this file could not be read ({e}). Opened the picture as one layer.")),
         }
     }
 
+    progress.step(DECODE_END, "Decoding the picture");
     let decoded = decode_jxl(&bytes);
     drop(bytes); // the compressed file is not needed while the tiles are built
     let d = decoded?;
@@ -873,14 +1026,19 @@ fn load_jxl_inner(path: &Path) -> Result<Loaded, String> {
         opacity: 1.0,
         pixels: data_from_pixels(w, h, d.channels, d.pixels.data()),
     };
+    progress.reach(DECODE_END);
     Ok(Loaded { data: StackData { w, h, layers: vec![layer], active: 0 }, warning })
 }
 
-fn read_layers(payload: &[u8]) -> Result<StackData, String> {
+fn read_layers(payload: &[u8], progress: &Progress) -> Result<StackData, String> {
     let (w, h, active, records) = parse_layers(payload)?;
     let (wi, hi) = (w as i32, h as i32);
     let mut layers = Vec::with_capacity(records.len());
+    let n = records.len().max(1) as f64;
     for (i, rec) in records.iter().enumerate() {
+        let share = |k: f64| READ_SHARE + (DECODE_END - READ_SHARE) * k / n;
+        progress.reach(share(i as f64));
+        progress.step(share(i as f64 + 1.0), format!("Decoding layer {} of {} · “{}”", i + 1, records.len(), rec.name));
         let fail = |e: String| format!("layer {}: {e}", i + 1);
         let pixels = if rec.colours.is_empty() {
             DocData::blank(wi, hi)
@@ -911,6 +1069,7 @@ fn read_layers(payload: &[u8]) -> Result<StackData, String> {
             }
         };
         layers.push(LayerData { name: rec.name.clone(), visible: rec.visible, locked: rec.locked, opacity: rec.opacity, pixels });
+        progress.reach(share(i as f64 + 1.0));
     }
     Ok(StackData { w: wi, h: hi, layers, active })
 }
@@ -1096,6 +1255,33 @@ mod tests {
             assert_eq!(a.rgba, b.rgba);
         }
         assert_eq!(snap.composite, again.composite);
+    }
+
+    #[test]
+    fn progress_runs_to_the_end_of_a_save_and_an_open() {
+        let (w, h) = (96, 80);
+        let stack = stack_of(
+            w,
+            h,
+            vec![("Paper", true, Some(noise(w as usize, h as usize, 3))), ("Empty", true, None)],
+            0,
+        );
+        let snap = stack.snapshot();
+        let path = std::env::temp_dir().join(format!("ink-progress-test-{}.jxl", std::process::id()));
+        let ticket = begin_save(&path);
+        let saving = Progress::default();
+        let bytes = save_jxl_generation(&ticket, &snap, &saving).expect("save");
+        assert_eq!(bytes, fs::metadata(&path).expect("written").len());
+        let (done, next, stage) = saving.read();
+        assert!((done - 1.0).abs() < 1e-6 && (next - 1.0).abs() < 1e-6, "save ended at {done}/{next}");
+        assert!(!stage.is_empty());
+
+        let opening = Progress::default();
+        load_jxl_with(&path, &opening).expect("open");
+        let _ = fs::remove_file(&path);
+        let (done, _, stage) = opening.read();
+        assert!((done - DECODE_END).abs() < 1e-6, "open reached {done}");
+        assert!(stage.starts_with("Decoding layer 2 of 2"), "{stage}");
     }
 
     #[test]

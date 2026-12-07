@@ -16,8 +16,10 @@
 //! Save ............ Ctrl+S  (lossless JPEG XL with all layers, system file dialog)
 //! Open ............ Ctrl+E  (JPEG XL; a file saved here gets its layers back, any other
 //!                   JPEG XL image opens as one layer)
-//! New ............. Ctrl+N  (blank canvas; asks before discarding unsaved changes)
-//! New, sized ...... Ctrl+Shift+N  (pick the canvas width and height)
+//! New ............. Ctrl+N  (blank canvas; asks before discarding unsaved changes: Ctrl+S
+//!                   there saves first, Esc keeps the drawing)
+//! New, sized ...... Ctrl+Shift+N  (pick the canvas width and height; unsaved changes are
+//!                   asked about on a second page of the same card, Esc goes back)
 //! Pen / eraser .... E  (mouse and pen; from Blend, E switches to eraser)
 //! Brush ........... C  (the pen, from the eraser, blend or lasso)
 //! Blend ........... B  (smudge: the brush carries the pixels under it along; opacity = strength)
@@ -102,6 +104,7 @@ use gtk::{gdk, gio, glib, prelude::*};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// No input for this long and the clock stops: thinking counts, walking away does not.
@@ -127,11 +130,11 @@ enum FileAction {
 }
 
 impl FileAction {
-    fn progress_text(self) -> &'static str {
+    fn noun(self) -> &'static str {
         match self {
-            Self::Save => "Saving drawing…",
-            Self::Open => "Opening drawing…",
-            Self::New => "Preparing new canvas…",
+            Self::Save => "Saving",
+            Self::Open => "Opening",
+            Self::New => "Creating a new canvas",
         }
     }
 
@@ -139,105 +142,374 @@ impl FileAction {
         match self {
             Self::Save => "saving",
             Self::Open => "opening",
-            Self::New => "creating a new canvas",
+            Self::New => "creating the new canvas",
         }
     }
 
     fn action_phrase(self) -> &'static str {
         match self {
-            Self::Save => "save another file",
+            Self::Save => "save again",
             Self::Open => "open another file",
-            Self::New => "create another canvas",
+            Self::New => "start another canvas",
         }
     }
 }
 
-/// A small, non-interactive status swatch over the canvas. It stays visible while file work is
-/// active, flashes red when a second file command is rejected, and fades after completion.
+/// The glyph in the round badge at the left of the status card, drawn with cairo so it never
+/// depends on the icon theme or a font having the symbol.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Badge {
+    Save,
+    Open,
+    New,
+    Done,
+    Failed,
+    Cancelled,
+    Warning,
+    Blocked,
+}
+
+impl Badge {
+    fn of(action: FileAction) -> Self {
+        match action {
+            FileAction::Save => Self::Save,
+            FileAction::Open => Self::Open,
+            FileAction::New => Self::New,
+        }
+    }
+
+    /// (r, g, b) of the glyph; the disc behind it is the same colour, faint.
+    fn rgb(self) -> (f64, f64, f64) {
+        match self {
+            Self::Save | Self::Open | Self::New => (0.54, 0.71, 1.0),
+            Self::Done => (0.47, 0.79, 0.63),
+            Self::Failed | Self::Blocked => (1.0, 0.40, 0.46),
+            Self::Warning => (0.95, 0.77, 0.43),
+            Self::Cancelled => (0.66, 0.66, 0.70),
+        }
+    }
+
+    fn draw(self, cr: &gtk::cairo::Context, size: f64, waiting: bool) {
+        let (r, g, b) = self.rgb();
+        let s = size / 32.0; // the glyphs are laid out on a 32 px grid
+        cr.arc(size / 2.0, size / 2.0, size / 2.0, 0.0, std::f64::consts::TAU);
+        cr.set_source_rgba(r, g, b, if waiting { 0.10 } else { 0.18 });
+        let _ = cr.fill();
+        cr.set_source_rgba(r, g, b, if waiting { 0.65 } else { 1.0 });
+        cr.set_line_width(2.2 * s);
+        cr.set_line_cap(gtk::cairo::LineCap::Round);
+        cr.set_line_join(gtk::cairo::LineJoin::Round);
+        let path = |points: &[(f64, f64)]| {
+            for (i, &(x, y)) in points.iter().enumerate() {
+                if i == 0 { cr.move_to(x * s, y * s) } else { cr.line_to(x * s, y * s) }
+            }
+            let _ = cr.stroke();
+        };
+        let tray = || path(&[(9.5, 18.5), (9.5, 22.5), (22.5, 22.5), (22.5, 18.5)]);
+        match self {
+            Self::Save => {
+                path(&[(16.0, 8.5), (16.0, 18.0)]);
+                path(&[(12.0, 14.0), (16.0, 18.0), (20.0, 14.0)]);
+                tray();
+            }
+            Self::Open => {
+                path(&[(16.0, 18.0), (16.0, 8.5)]);
+                path(&[(12.0, 12.5), (16.0, 8.5), (20.0, 12.5)]);
+                tray();
+            }
+            Self::New => {
+                path(&[(16.0, 10.0), (16.0, 22.0)]);
+                path(&[(10.0, 16.0), (22.0, 16.0)]);
+            }
+            Self::Done => path(&[(10.5, 16.5), (14.5, 20.5), (22.0, 12.0)]),
+            Self::Failed => {
+                path(&[(11.5, 11.5), (20.5, 20.5)]);
+                path(&[(20.5, 11.5), (11.5, 20.5)]);
+            }
+            Self::Cancelled => path(&[(11.0, 16.0), (21.0, 16.0)]),
+            Self::Warning | Self::Blocked => {
+                path(&[(16.0, 9.5), (16.0, 17.0)]);
+                cr.arc(16.0 * s, 21.6 * s, 1.5 * s, 0.0, std::f64::consts::TAU);
+                let _ = cr.fill();
+            }
+        }
+    }
+}
+
+/// How a file action ended, as the status card shows it.
+enum Outcome {
+    /// Worked: shown for a moment, then faded out.
+    Done(String, String),
+    /// Worked, with something the user should read: stays until dismissed.
+    Warning(String, String),
+    /// The user backed out: shown briefly.
+    Cancelled(String, String),
+    /// Did not work: stays (with the reason) until dismissed.
+    Failed(String, String),
+}
+
+/// How long a finished card stays before it fades, and how long the fade takes.
+const DONE_HOLD_S: f64 = 2.6;
+const CANCEL_HOLD_S: f64 = 1.6;
+const FADE_S: f64 = 0.35;
+/// The bar eases towards the worker's progress over about this long (real frame time).
+const BAR_EASE_S: f64 = 0.12;
+/// Inside one long step (a single encode cannot report its own progress) the bar creeps on
+/// towards the step's end with this time constant, never quite reaching it.
+const STEP_CREEP_S: f64 = 1.5;
+
+/// The file status card over the bottom of the canvas: what is being saved or opened, which
+/// step the worker is on, a bar that follows the real work, and how it ended. Errors and
+/// warnings stay (the card can then be clicked away); a success or a cancel fades by itself.
+/// A second file command while one runs flashes the card red with the reason.
 struct FileStatus {
     widget: gtk::Box,
-    label: gtk::Label,
-    spinner: gtk::Spinner,
-    progress: gtk::ProgressBar,
+    badge: gtk::DrawingArea,
+    badge_kind: Cell<Badge>,
+    /// The badge is faint while the app waits for the user (file chooser, a question).
+    waiting: Cell<bool>,
+    title: gtk::Label,
+    percent: gtk::Label,
+    detail: gtk::Label,
+    elapsed: gtk::Label,
+    bar: gtk::ProgressBar,
+    close: gtk::Button,
     active: Cell<bool>,
     action: Cell<FileAction>,
     epoch: Cell<u64>,
     blocked_epoch: Cell<u64>,
-    message: RefCell<String>,
+    blocked_now: Cell<bool>,
+    /// The detail line as it should be once a red "blocked" flash is over.
+    detail_text: RefCell<String>,
+    progress: RefCell<Option<Arc<io::Progress>>>,
+    work_started: Cell<Option<Instant>>,
+    /// The bar as drawn (eased), the step end last seen and when that step began.
+    shown: Cell<f64>,
+    step_end: Cell<f64>,
+    step_since: Cell<Instant>,
+    /// Frame time of the previous tick (µs; 0 = first tick).
+    last_us: Cell<i64>,
+    /// After an ending: seconds to stay, then fade. None = stays (or still working).
+    hold: Cell<Option<f64>>,
+    hold_elapsed: Cell<f64>,
+    tick: RefCell<Option<gtk::TickCallbackId>>,
 }
 
 impl FileStatus {
     fn new() -> Rc<Self> {
         let widget = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
-            .spacing(6)
+            .spacing(10)
             .halign(gtk::Align::Center)
             .valign(gtk::Align::End)
             .build();
         widget.add_css_class("ink-file-status");
-        widget.set_margin_bottom(20);
+        widget.set_margin_bottom(22);
         widget.set_margin_start(12);
         widget.set_margin_end(12);
+        // A fixed width: the card does not jump about as the step text changes.
+        widget.set_size_request(400, -1);
         widget.set_visible(false);
-        widget.set_opacity(0.0);
         widget.set_can_target(false);
 
-        let row = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(9).build();
-        let spinner = gtk::Spinner::new();
-        spinner.set_size_request(16, 16);
-        let label = gtk::Label::new(None);
-        label.set_xalign(0.0);
-        row.append(&spinner);
-        row.append(&label);
-        let progress = gtk::ProgressBar::new();
-        progress.set_size_request(190, 4);
-        progress.set_pulse_step(0.18);
-        progress.set_show_text(false);
-        widget.append(&row);
-        widget.append(&progress);
+        const BADGE: i32 = 34;
+        let badge = gtk::DrawingArea::new();
+        badge.set_content_width(BADGE);
+        badge.set_content_height(BADGE);
+        badge.set_valign(gtk::Align::Center);
 
-        Rc::new(Self {
+        let title = gtk::Label::new(None);
+        title.add_css_class("ink-status-title");
+        title.set_xalign(0.0);
+        title.set_hexpand(true);
+        title.set_ellipsize(gtk::pango::EllipsizeMode::Middle); // keeps the start and the .jxl
+        let percent = gtk::Label::new(None);
+        percent.add_css_class("ink-status-percent");
+        percent.set_xalign(1.0);
+        percent.set_valign(gtk::Align::Baseline);
+        let top = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        top.append(&title);
+        top.append(&percent);
+
+        let detail = gtk::Label::new(None);
+        detail.add_css_class("ink-status-detail");
+        detail.set_xalign(0.0);
+        detail.set_hexpand(true);
+        detail.set_wrap(true);
+        detail.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        detail.set_max_width_chars(52);
+        detail.set_width_chars(1);
+        let elapsed = gtk::Label::new(None);
+        elapsed.add_css_class("ink-status-elapsed");
+        elapsed.set_xalign(1.0);
+        elapsed.set_valign(gtk::Align::Start);
+        let bottom = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        bottom.append(&detail);
+        bottom.append(&elapsed);
+
+        let text = gtk::Box::new(gtk::Orientation::Vertical, 3);
+        text.set_valign(gtk::Align::Center);
+        text.set_hexpand(true);
+        text.append(&top);
+        text.append(&bottom);
+
+        let close = gtk::Button::with_label("✕");
+        close.add_css_class("ink-status-close");
+        close.set_valign(gtk::Align::Center);
+        close.set_tooltip_text(Some("Dismiss"));
+        close.set_focus_on_click(false);
+        close.set_visible(false);
+
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        row.append(&badge);
+        row.append(&text);
+        row.append(&close);
+
+        let bar = gtk::ProgressBar::new();
+        bar.set_show_text(false);
+        bar.set_hexpand(true);
+
+        widget.append(&row);
+        widget.append(&bar);
+
+        let status = Rc::new(Self {
             widget,
-            label,
-            spinner,
-            progress,
+            badge,
+            badge_kind: Cell::new(Badge::Save),
+            waiting: Cell::new(false),
+            title,
+            percent,
+            detail,
+            elapsed,
+            bar,
+            close,
             active: Cell::new(false),
             action: Cell::new(FileAction::Save),
             epoch: Cell::new(0),
             blocked_epoch: Cell::new(0),
-            message: RefCell::new(String::new()),
-        })
+            blocked_now: Cell::new(false),
+            detail_text: RefCell::new(String::new()),
+            progress: RefCell::new(None),
+            work_started: Cell::new(None),
+            shown: Cell::new(0.0),
+            step_end: Cell::new(0.0),
+            step_since: Cell::new(Instant::now()),
+            last_us: Cell::new(0),
+            hold: Cell::new(None),
+            hold_elapsed: Cell::new(0.0),
+            tick: RefCell::new(None),
+        });
+        {
+            let weak = Rc::downgrade(&status);
+            status.badge.set_draw_func(move |_, cr, w, h| {
+                let Some(status) = weak.upgrade() else { return };
+                let size = w.min(h) as f64;
+                status.badge_kind.get().draw(cr, size, status.waiting.get());
+            });
+        }
+        {
+            let weak = Rc::downgrade(&status);
+            status.close.connect_clicked(move |_| {
+                if let Some(status) = weak.upgrade() {
+                    status.dismiss();
+                }
+            });
+        }
+        {
+            // A sticky card (an error or a warning) goes away when clicked anywhere.
+            let click = gtk::GestureClick::new();
+            let weak = Rc::downgrade(&status);
+            click.connect_released(move |_, _, _, _| {
+                if let Some(status) = weak.upgrade() {
+                    status.dismiss();
+                }
+            });
+            status.widget.add_controller(click);
+        }
+        status
     }
 
-    fn begin(self: &Rc<Self>, action: FileAction) {
-        let epoch = self.epoch.get().wrapping_add(1);
-        self.epoch.set(epoch);
+    fn set_badge(&self, badge: Badge, waiting: bool) {
+        if self.badge_kind.get() != badge || self.waiting.get() != waiting {
+            self.badge_kind.set(badge);
+            self.waiting.set(waiting);
+            self.badge.queue_draw();
+        }
+    }
+
+    fn set_detail(&self, text: &str) {
+        *self.detail_text.borrow_mut() = text.to_string();
+        if !self.blocked_now.get() {
+            self.detail.set_text(text);
+        }
+    }
+
+    fn set_state_class(&self, class: Option<&str>) {
+        for c in ["working", "waiting", "done", "failed", "warning", "cancelled"] {
+            self.widget.remove_css_class(c);
+        }
+        if let Some(c) = class {
+            self.widget.add_css_class(c);
+        }
+    }
+
+    /// A file action starts: the card shows what it waits for (the file chooser, the size of
+    /// a new canvas) until `working` or `finish`.
+    fn begin(self: &Rc<Self>, action: FileAction, title: &str, detail: &str) {
+        self.epoch.set(self.epoch.get().wrapping_add(1));
         self.blocked_epoch.set(self.blocked_epoch.get().wrapping_add(1));
+        self.blocked_now.set(false);
+        self.widget.remove_css_class("blocked");
         self.active.set(true);
         self.action.set(action);
-        *self.message.borrow_mut() = action.progress_text().to_string();
-        self.label.set_text(&self.message.borrow());
-        for class in ["blocked", "done", "failed", "cancelled"] {
-            self.widget.remove_css_class(class);
-        }
-        self.widget.add_css_class("active");
-        self.widget.set_visible(true);
+        self.progress.replace(None);
+        self.work_started.set(None);
+        self.hold.set(None);
+        self.set_state_class(Some("waiting"));
+        self.set_badge(Badge::of(action), true);
+        self.title.set_text(title);
+        self.set_detail(detail);
+        self.percent.set_visible(false);
+        self.elapsed.set_visible(false);
+        self.bar.set_visible(false);
+        self.close.set_visible(false);
+        self.widget.set_can_target(false);
         self.widget.set_opacity(1.0);
-        self.progress.set_fraction(0.0);
-        self.progress.set_visible(true);
-        self.spinner.start();
-
-        let weak = Rc::downgrade(self);
-        glib::timeout_add_local(Duration::from_millis(70), move || {
-            let Some(status) = weak.upgrade() else { return glib::ControlFlow::Break };
-            if !status.active.get() || status.epoch.get() != epoch {
-                return glib::ControlFlow::Break;
-            }
-            status.progress.pulse();
-            glib::ControlFlow::Continue
-        });
+        self.widget.set_visible(true);
+        self.stop_tick();
     }
 
+    /// Still waiting on the user, for something else (a question in a dialog).
+    fn waiting(&self, detail: &str) {
+        if self.active.get() {
+            self.set_detail(detail);
+        }
+    }
+
+    /// The real work starts: the bar follows `progress` (the worker's) from here on.
+    fn working(self: &Rc<Self>, title: &str, progress: Arc<io::Progress>) {
+        if !self.active.get() {
+            return;
+        }
+        self.set_state_class(Some("working"));
+        self.set_badge(Badge::of(self.action.get()), false);
+        self.title.set_text(title);
+        self.set_detail("Starting…");
+        self.progress.replace(Some(progress));
+        self.work_started.set(Some(Instant::now()));
+        self.shown.set(0.0);
+        self.step_end.set(0.0);
+        self.step_since.set(Instant::now());
+        self.bar.set_fraction(0.0);
+        self.bar.set_visible(true);
+        self.percent.set_text("0%");
+        self.percent.set_visible(true);
+        self.elapsed.set_text("");
+        self.elapsed.set_visible(true);
+        self.start_tick();
+    }
+
+    /// A second file command while one runs: say why nothing happens, in red, for a moment.
     fn blocked(self: &Rc<Self>, attempted: FileAction) {
         if !self.active.get() {
             return;
@@ -246,98 +518,245 @@ impl FileStatus {
         self.blocked_epoch.set(blocked_epoch);
         let current = self.action.get();
         let text = if current == attempted {
-            format!("Finish {} before you {}", current.gerund(), attempted.action_phrase())
+            format!("Still {} — wait for it to finish before you {}", current.gerund(), attempted.action_phrase())
         } else {
-            format!("{} in progress — can't {} yet", current.progress_text().trim_end_matches('…'), attempted.action_phrase())
+            format!("{} is still in progress — you can {} once it is done", current.noun(), attempted.action_phrase())
         };
-        self.label.set_text(&text);
+        self.blocked_now.set(true);
+        self.detail.set_text(&text);
         self.widget.add_css_class("blocked");
+        let (kind, waiting) = (self.badge_kind.get(), self.waiting.get());
+        self.set_badge(Badge::Blocked, false);
 
         let weak = Rc::downgrade(self);
-        glib::timeout_add_local(Duration::from_millis(900), move || {
-            let Some(status) = weak.upgrade() else { return glib::ControlFlow::Break };
+        glib::timeout_add_local_once(Duration::from_millis(1600), move || {
+            let Some(status) = weak.upgrade() else { return };
             if status.blocked_epoch.get() == blocked_epoch && status.active.get() {
+                status.blocked_now.set(false);
                 status.widget.remove_css_class("blocked");
-                status.label.set_text(&status.message.borrow());
+                status.detail.set_text(&status.detail_text.borrow());
+                if status.badge_kind.get() == Badge::Blocked {
+                    status.set_badge(kind, waiting);
+                }
             }
-            glib::ControlFlow::Break
         });
     }
 
-    fn finish(self: &Rc<Self>, succeeded: bool, message: &str) {
+    fn finish(self: &Rc<Self>, outcome: Outcome) {
         self.active.set(false);
         self.epoch.set(self.epoch.get().wrapping_add(1));
         self.blocked_epoch.set(self.blocked_epoch.get().wrapping_add(1));
-        self.spinner.stop();
-        self.progress.set_fraction(1.0);
-        self.progress.set_visible(false);
-        self.label.set_text(message);
-        self.widget.remove_css_class("active");
+        self.blocked_now.set(false);
         self.widget.remove_css_class("blocked");
-        self.widget.remove_css_class("failed");
-        self.widget.remove_css_class("cancelled");
-        let state_class = if succeeded {
-            "done"
-        } else if message.to_ascii_lowercase().contains("failed") {
-            "failed"
-        } else {
-            "cancelled"
+        let took = self.work_started.get().map(|t| t.elapsed());
+        self.progress.replace(None);
+        self.percent.set_visible(false);
+        let (badge, class, title, detail, hold, bar) = match outcome {
+            Outcome::Done(t, d) => (Badge::Done, "done", t, d, Some(DONE_HOLD_S), took.map(|_| 1.0)),
+            Outcome::Warning(t, d) => (Badge::Warning, "warning", t, d, None, took.map(|_| 1.0)),
+            Outcome::Cancelled(t, d) => (Badge::Cancelled, "cancelled", t, d, Some(CANCEL_HOLD_S), None),
+            Outcome::Failed(t, d) => (Badge::Failed, "failed", t, d, None, took.map(|_| self.shown.get())),
         };
-        self.widget.add_css_class(state_class);
+        self.set_state_class(Some(class));
+        self.set_badge(badge, false);
+        self.title.set_text(&title);
+        self.set_detail(&detail);
+        // The time the work took stays on a success; it means nothing for a cancel.
+        match (took, class) {
+            (Some(t), "done" | "warning") => {
+                self.elapsed.set_text(&format_seconds(t.as_secs_f64()));
+                self.elapsed.set_visible(true);
+            }
+            _ => self.elapsed.set_visible(false),
+        }
+        match bar {
+            Some(f) => {
+                self.bar.set_fraction(f);
+                self.bar.set_visible(true);
+            }
+            None => self.bar.set_visible(false),
+        }
+        let sticky = hold.is_none();
+        self.close.set_visible(sticky);
+        self.widget.set_can_target(sticky);
         self.widget.set_opacity(1.0);
         self.widget.set_visible(true);
+        self.hold.set(hold);
+        self.hold_elapsed.set(0.0);
+        if sticky {
+            self.stop_tick();
+        } else {
+            self.start_tick();
+        }
+    }
 
-        let epoch = self.epoch.get();
-        let started = Instant::now();
+    /// Esc: clear a card that would otherwise stay (an error or a warning). True if there was one.
+    fn dismiss_sticky(self: &Rc<Self>) -> bool {
+        let sticky = !self.active.get() && self.widget.is_visible() && self.hold.get().is_none();
+        if sticky {
+            self.dismiss();
+        }
+        sticky
+    }
+
+    /// Fade a finished card out now (the close button, a click on a sticky card).
+    fn dismiss(self: &Rc<Self>) {
+        if self.active.get() {
+            return; // never hide work in progress
+        }
+        self.close.set_visible(false);
+        self.widget.set_can_target(false);
+        self.hold.set(Some(0.0));
+        self.hold_elapsed.set(0.0);
+        self.start_tick();
+    }
+
+    fn stop_tick(&self) {
+        if let Some(id) = self.tick.borrow_mut().take() {
+            id.remove();
+        }
+    }
+
+    /// One frame-clock tick runs while the bar moves or the card fades, stepped by real frame
+    /// time; nothing runs while the card waits or stays.
+    fn start_tick(self: &Rc<Self>) {
+        if self.tick.borrow().is_some() {
+            return;
+        }
+        self.last_us.set(0);
         let weak = Rc::downgrade(self);
-        glib::timeout_add_local(Duration::from_millis(16), move || {
+        let id = self.widget.add_tick_callback(move |_, clock| {
             let Some(status) = weak.upgrade() else { return glib::ControlFlow::Break };
-            if status.epoch.get() != epoch {
-                return glib::ControlFlow::Break;
-            }
-            let elapsed = started.elapsed().as_secs_f64();
-            let fade = ((elapsed - 0.30) / 0.55).clamp(0.0, 1.0);
-            status.widget.set_opacity(1.0 - fade);
-            if fade >= 1.0 {
-                status.widget.set_visible(false);
-                status.widget.remove_css_class("done");
-                status.widget.remove_css_class("failed");
-                status.widget.remove_css_class("cancelled");
-                glib::ControlFlow::Break
-            } else {
+            let now = clock.frame_time();
+            let dt = if status.last_us.get() == 0 { 0.0 } else { (now - status.last_us.get()) as f64 / 1e6 };
+            status.last_us.set(now);
+            if status.step(dt) {
                 glib::ControlFlow::Continue
+            } else {
+                status.tick.borrow_mut().take();
+                glib::ControlFlow::Break
             }
         });
+        *self.tick.borrow_mut() = Some(id);
     }
+
+    /// Advance by `dt` seconds. False when there is nothing more to animate.
+    fn step(&self, dt: f64) -> bool {
+        if self.active.get() {
+            let Some(progress) = self.progress.borrow().clone() else { return false };
+            let (done, end, stage) = progress.read();
+            if (end - self.step_end.get()).abs() > 1e-9 {
+                self.step_end.set(end);
+                self.step_since.set(Instant::now());
+            }
+            // Inside a step the worker cannot measure, creep towards its end (never past it),
+            // so a long encode still reads as alive; the real numbers always win.
+            let inside = self.step_since.get().elapsed().as_secs_f64();
+            let creep = (end - done).max(0.0) * 0.9 * (1.0 - (-inside / STEP_CREEP_S).exp());
+            let target = (done + creep).min(1.0);
+            let ease = 1.0 - (-dt / BAR_EASE_S).exp();
+            let shown = (self.shown.get() + (target - self.shown.get()) * ease).max(self.shown.get());
+            self.shown.set(shown);
+            self.bar.set_fraction(shown);
+            self.percent.set_text(&format!("{:.0}%", (shown * 100.0).floor()));
+            if !stage.is_empty() && *self.detail_text.borrow() != stage {
+                self.set_detail(&stage);
+            }
+            if let Some(t) = self.work_started.get() {
+                let s = t.elapsed().as_secs_f64();
+                self.elapsed.set_text(&if s < 0.5 { String::new() } else { format_seconds(s) });
+            }
+            return true;
+        }
+        let Some(hold) = self.hold.get() else { return false };
+        let t = self.hold_elapsed.get() + dt;
+        self.hold_elapsed.set(t);
+        let fade = ((t - hold) / FADE_S).clamp(0.0, 1.0);
+        self.widget.set_opacity(1.0 - fade * fade * (3.0 - 2.0 * fade));
+        if fade >= 1.0 {
+            self.widget.set_visible(false);
+            self.set_state_class(None);
+            self.hold.set(None);
+            return false;
+        }
+        true
+    }
+}
+
+/// "0.4 s", "12.6 s", "1m 05s".
+fn format_seconds(s: f64) -> String {
+    if s < 60.0 { format!("{s:.1} s") } else { format_spent(s as u64) }
+}
+
+/// An error from the file code reads as a sentence: capital first, full stop at the end.
+fn sentence(text: &str) -> String {
+    let mut chars = text.trim().chars();
+    let mut out: String = chars.next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
+    out.push_str(chars.as_str());
+    if !out.ends_with(['.', '!', '?', ')']) {
+        out.push('.');
+    }
+    out
+}
+
+/// "1 layer", "3 layers".
+fn layers_text(n: usize) -> String {
+    if n == 1 { "1 layer".into() } else { format!("{n} layers") }
 }
 
 fn install_file_status_style() {
     const CSS: &str = "
 .ink-file-status {
-    background-color: alpha(#202025, 0.96);
+    background-color: alpha(#1b1b20, 0.97);
     color: #f0f0f2;
-    border: 1px solid alpha(white, 0.14);
-    border-radius: 12px;
-    padding: 9px 14px 8px 14px;
-    box-shadow: 0 5px 22px alpha(black, 0.42);
+    border: 1px solid alpha(white, 0.11);
+    border-radius: 14px;
+    padding: 12px 14px 12px 12px;
+    box-shadow: 0 8px 28px alpha(black, 0.45), 0 1px 3px alpha(black, 0.3);
 }
-.ink-file-status label { color: #f0f0f2; font-size: 12px; font-weight: 600; }
-.ink-file-status progressbar { min-height: 4px; }
-.ink-file-status progressbar trough { min-height: 4px; border: 0; border-radius: 4px; background-color: alpha(white, 0.14); }
-.ink-file-status progressbar progress { min-height: 4px; border-radius: 4px; background-color: #77c9a1; }
-.ink-file-status.blocked { background-color: alpha(#621f2b, 0.98); border-color: #f06472; }
-.ink-file-status.blocked label { color: #fff0f1; }
-.ink-file-status.blocked progressbar progress { background-color: #ff6575; }
-.ink-file-status.done { border-color: alpha(#83d4aa, 0.72); }
-.ink-file-status.done label { color: #c8f4d8; }
-.ink-file-status.failed { background-color: alpha(#621f2b, 0.98); border-color: #f06472; }
-.ink-file-status.failed label { color: #fff0f1; }
-.ink-file-status.cancelled { border-color: alpha(white, 0.20); }
+.ink-file-status label { color: #f0f0f2; }
+.ink-file-status .ink-status-title { font-size: 13px; font-weight: 600; }
+.ink-file-status .ink-status-detail { font-size: 12px; color: alpha(#f0f0f2, 0.66); }
+.ink-file-status .ink-status-percent { font-size: 13px; font-weight: 600; font-feature-settings: \"tnum\"; color: #8ab4ff; }
+.ink-file-status .ink-status-elapsed { font-size: 12px; font-feature-settings: \"tnum\"; color: alpha(#f0f0f2, 0.5); }
+.ink-file-status button.ink-status-close {
+    min-width: 26px; min-height: 26px; padding: 0; margin: 0;
+    border: 0; border-radius: 13px; box-shadow: none; background: none;
+    color: alpha(#f0f0f2, 0.6); font-size: 12px;
+}
+.ink-file-status button.ink-status-close label { color: inherit; }
+.ink-file-status button.ink-status-close:hover { background-color: alpha(white, 0.10); color: #ffffff; }
+.ink-file-status progressbar, .ink-file-status progressbar > trough { min-height: 6px; min-width: 0; }
+.ink-file-status progressbar > trough {
+    border: 0; border-radius: 3px; padding: 0; background-color: alpha(white, 0.09); box-shadow: none;
+}
+.ink-file-status progressbar > trough > progress {
+    min-height: 6px; border: 0; border-radius: 3px; box-shadow: none; background-image: none; background-color: #8ab4ff;
+}
+.ink-file-status.done { border-color: alpha(#77c9a1, 0.55); }
+.ink-file-status.done progressbar > trough > progress { background-color: #77c9a1; }
+.ink-file-status.warning { border-color: alpha(#f2c46d, 0.6); }
+.ink-file-status.warning .ink-status-detail { color: alpha(#fbeacb, 0.92); }
+.ink-file-status.warning progressbar > trough > progress { background-color: #f2c46d; }
+.ink-file-status.failed { background-color: alpha(#2a171b, 0.98); border-color: alpha(#ff6575, 0.75); }
+.ink-file-status.failed .ink-status-detail { color: alpha(#ffe4e7, 0.9); }
+.ink-file-status.failed progressbar > trough > progress { background-color: #ff6575; }
+.ink-file-status.blocked { border-color: #ff6575; }
+.ink-file-status.blocked .ink-status-detail { color: #ffb8c0; }
+.ink-new-canvas .ink-new-info { font-size: 12px; opacity: 0.6; }
+.ink-new-canvas .ink-new-message { font-size: 12px; padding: 7px 10px; border-radius: 8px; }
+.ink-new-canvas .ink-new-message.error { color: #ff8a95; background-color: alpha(#ff6575, 0.12); }
+.ink-new-canvas .ink-new-message.warning { color: #e9b95a; background-color: alpha(#f2c46d, 0.12); }
+.ink-new-canvas spinbutton.error { outline: 2px solid alpha(#ff6575, 0.8); outline-offset: -2px; }
+.ink-new-canvas spinbutton.warning { outline: 2px solid alpha(#f2c46d, 0.7); outline-offset: -2px; }
 ";
     if let Some(display) = gdk::Display::default() {
         let provider = gtk::CssProvider::new();
         provider.load_from_string(CSS);
         gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 2);
+        let ask = gtk::CssProvider::new();
+        ask.load_from_string(ASK_CSS);
+        gtk::style_context_add_provider_for_display(&display, &ask, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 2);
         let hud = gtk::CssProvider::new();
         hud.load_from_string(perf_hud::CSS);
         gtk::style_context_add_provider_for_display(&display, &hud, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 2);
@@ -388,7 +807,8 @@ struct App {
     name: RefCell<DrawingName>,
     /// The tool dock; kept here so it lives as long as the window.
     dock: Dock,
-    /// Seconds spent on the drawing now on the canvas (not saved: starts again with each file).
+    /// Seconds of unsaved work on the drawing now on the canvas: back to zero when it is saved,
+    /// opened or created.
     spent_secs: Cell<u64>,
     /// When the user last did anything in the window (the clock only runs while they do).
     last_activity: Cell<Instant>,
@@ -476,21 +896,327 @@ impl App {
         d
     }
 
-    async fn confirm(&self, message: &str, detail: &str, yes: &str) -> bool {
-        let d = gtk::AlertDialog::builder()
-            .message(message)
-            .detail(detail)
-            .buttons(["Cancel", yes])
-            .cancel_button(0)
-            .default_button(0)
-            .modal(true)
-            .build();
-        matches!(d.choose_future(Some(&self.window)).await, Ok(1))
+    /// Ask before something replaces or throws away work (see `Ask`). Resolves once the card
+    /// is answered; closing it any other way (Esc, the compositor) counts as `Answer::Keep`.
+    async fn ask(&self, q: Ask<'_>) -> Answer {
+        let slot: Rc<(Cell<Option<Answer>>, RefCell<Option<std::task::Waker>>)> = Rc::default();
+        let win = build_ask(self, &q, {
+            let slot = slot.clone();
+            move |a| {
+                if slot.0.get().is_none() {
+                    slot.0.set(Some(a));
+                    if let Some(w) = slot.1.borrow_mut().take() {
+                        w.wake();
+                    }
+                }
+            }
+        });
+        win.present();
+        std::future::poll_fn(|cx| match slot.0.get() {
+            Some(a) => std::task::Poll::Ready(a),
+            None => {
+                *slot.1.borrow_mut() = Some(cx.waker().clone());
+                std::task::Poll::Pending
+            }
+        })
+        .await
+    }
+}
+
+/// How a question card is answered.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Answer {
+    /// Leave everything as it is (Esc, closing the card).
+    Keep,
+    /// Save the drawing first, then go on (only offered when `Ask::save` is set).
+    Save,
+    /// Go ahead: discard, replace, quit.
+    Go,
+}
+
+/// A question card: inku's own modal (dark, like the dock and the file card) in place of the
+/// theme's plain alert, with symbols, colour for what is at stake, and key hints.
+struct Ask<'a> {
+    /// Red for losing work, amber for overwriting a file.
+    danger: bool,
+    title: &'a str,
+    detail: &'a str,
+    /// The safe button (focused, Esc): "Keep", "Cancel".
+    keep: &'a str,
+    /// The button that goes ahead, with its symbol: ("✕", "Discard").
+    go: (&'a str, &'a str),
+    /// Offer "Save first…" (Ctrl+S).
+    save: bool,
+    /// Show what is on the canvas: name, size, layers, time spent on it.
+    facts: bool,
+}
+
+const ASK_CSS: &str = "
+window.ink-ask, window.ink-ask.background {
+    background-color: #1c1c1f;
+    color: #ececef;
+    border-radius: 16px;
+}
+window.ink-ask.csd {
+    box-shadow: 0 6px 22px alpha(black, 0.45), 0 0 0 1px alpha(white, 0.10);
+}
+window.ink-ask.danger.csd { box-shadow: 0 6px 22px alpha(black, 0.45), 0 0 0 1px alpha(#ff6575, 0.40); }
+window.ink-ask.caution.csd { box-shadow: 0 6px 22px alpha(black, 0.45), 0 0 0 1px alpha(#f2c46d, 0.40); }
+window.ink-ask.info.csd { box-shadow: 0 6px 22px alpha(black, 0.45), 0 0 0 1px alpha(#8ab4f8, 0.40); }
+window.ink-ask label { color: #ececef; }
+window.ink-ask.info .ink-ask-badge { background-color: alpha(#8ab4f8, 0.16); color: #8ab4f8; }
+window.ink-ask spinbutton {
+    background-color: alpha(white, 0.06); border: 1px solid alpha(white, 0.10); border-radius: 9px;
+    box-shadow: none; color: #ececef; outline: none;
+}
+window.ink-ask spinbutton:focus-within { border-color: alpha(#8ab4f8, 0.7); }
+window.ink-ask spinbutton text { color: #ececef; font-feature-settings: \"tnum\"; }
+window.ink-ask spinbutton > button {
+    min-height: 0; min-width: 0; padding: 0 9px; border: 0; border-radius: 0;
+    background: none; color: alpha(#ececef, 0.7);
+}
+window.ink-ask spinbutton > button:hover { background-color: alpha(white, 0.08); color: #ffffff; }
+window.ink-ask check {
+    background-image: none; background-color: alpha(white, 0.08); border: 1px solid alpha(white, 0.2);
+    border-radius: 5px; box-shadow: none; color: #14161a;
+}
+window.ink-ask check:checked { background-color: #8ab4f8; border-color: #8ab4f8; }
+window.ink-ask checkbutton label { color: alpha(#ececef, 0.85); font-size: 12px; }
+window.ink-ask .ink-ask-badge {
+    min-width: 34px; min-height: 34px; border-radius: 99px;
+    font-size: 16px; font-weight: 800;
+}
+window.ink-ask.danger .ink-ask-badge { background-color: alpha(#ff6575, 0.16); color: #ff8a95; }
+window.ink-ask.caution .ink-ask-badge { background-color: alpha(#f2c46d, 0.16); color: #f2c46d; }
+window.ink-ask .ink-ask-title { font-size: 14px; font-weight: 700; }
+window.ink-ask .ink-ask-detail { font-size: 12px; color: alpha(#ececef, 0.68); }
+window.ink-ask .ink-ask-facts { background-color: alpha(white, 0.045); border-radius: 10px; padding: 8px 10px; }
+window.ink-ask .ink-ask-facts label { font-size: 11.5px; font-feature-settings: \"tnum\"; }
+window.ink-ask .ink-ask-facts .ink-ask-fact-glyph { color: #8ab4f8; }
+window.ink-ask .ink-ask-facts .ink-ask-fact-what { color: alpha(#ececef, 0.55); }
+window.ink-ask .ink-ask-facts .ink-ask-fact { color: alpha(#ececef, 0.9); }
+window.ink-ask .ink-ask-facts .unsaved { color: #ff8a95; }
+window.ink-ask button {
+    min-height: 32px; padding: 0 11px; border-radius: 9px; border: 1px solid alpha(white, 0.10);
+    background-image: none; background-color: alpha(white, 0.07); box-shadow: none; color: #ececef;
+}
+window.ink-ask button label { color: inherit; }
+window.ink-ask button:hover { background-color: alpha(white, 0.13); }
+window.ink-ask button:focus-visible { outline: 2px solid alpha(#8ab4f8, 0.8); outline-offset: 1px; }
+window.ink-ask .ink-ask-key {
+    font-size: 10px; padding: 0 4px; border-radius: 4px; margin-left: 2px;
+    border: 1px solid alpha(currentColor, 0.35); opacity: 0.75;
+}
+window.ink-ask button.ink-ask-save { background-color: #8ab4f8; border-color: #8ab4f8; color: #14161a; font-weight: 600; }
+window.ink-ask button.ink-ask-save:hover { background-color: #a5c5fa; }
+window.ink-ask.danger button.ink-ask-go { color: #ff8a95; border-color: alpha(#ff6575, 0.35); background-color: alpha(#ff6575, 0.08); }
+window.ink-ask.danger button.ink-ask-go:hover { background-color: #ff6575; border-color: #ff6575; color: #1c1c1f; }
+window.ink-ask.caution button.ink-ask-go { color: #f2c46d; border-color: alpha(#f2c46d, 0.35); background-color: alpha(#f2c46d, 0.08); }
+window.ink-ask.caution button.ink-ask-go:hover { background-color: #f2c46d; border-color: #f2c46d; color: #1c1c1f; }
+";
+
+/// A question card's content and its buttons: the body of `App::ask`'s window, and the
+/// second page of the New canvas dialog.
+struct AskCard {
+    card: gtk::Box,
+    keep: gtk::Button,
+    save: Option<gtk::Button>,
+    go: gtk::Button,
+}
+
+/// The column every card is laid out in.
+fn ask_column() -> gtk::Box {
+    let card = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    card.set_size_request(320, -1);
+    card.set_margin_top(18);
+    card.set_margin_bottom(14);
+    card.set_margin_start(16);
+    card.set_margin_end(16);
+    card
+}
+
+/// Badge, title and one line of what it means, centred.
+fn ask_head(glyph: &str, title: &str, detail: &str) -> gtk::Box {
+    let badge = gtk::Label::new(Some(glyph));
+    badge.add_css_class("ink-ask-badge");
+    badge.set_halign(gtk::Align::Center);
+    let title = gtk::Label::new(Some(title));
+    title.add_css_class("ink-ask-title");
+    title.set_justify(gtk::Justification::Center);
+    title.set_wrap(true);
+    title.set_max_width_chars(28);
+    let detail = gtk::Label::new(Some(detail));
+    detail.add_css_class("ink-ask-detail");
+    detail.set_justify(gtk::Justification::Center);
+    detail.set_wrap(true);
+    detail.set_max_width_chars(34);
+    let head = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    head.append(&badge);
+    head.append(&title);
+    head.append(&detail);
+    head
+}
+
+/// A card button: symbol + label, and the key that does the same, shown as a small keycap.
+fn ask_button(label: &str, key: Option<&str>) -> gtk::Button {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+    row.set_halign(gtk::Align::Center);
+    row.append(&gtk::Label::new(Some(label)));
+    if let Some(k) = key {
+        let k = gtk::Label::new(Some(k));
+        k.add_css_class("ink-ask-key");
+        k.set_valign(gtk::Align::Center);
+        row.append(&k);
+    }
+    let b = gtk::Button::new();
+    b.set_child(Some(&row));
+    b
+}
+
+/// A card window: a real (client-side decorated) window with an empty title bar, so GTK draws
+/// the rounded corners and the shadow itself. `tone`: "danger", "caution" or "info".
+fn ask_window(app: &App, title: &str, tone: &str, child: &impl IsA<gtk::Widget>) -> gtk::Window {
+    let win = gtk::Window::builder()
+        .title(title)
+        .transient_for(&app.window)
+        .modal(true)
+        .resizable(false)
+        .child(child)
+        .build();
+    win.set_titlebar(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0))); // no title bar, keep CSD
+    win.add_css_class("ink-ask");
+    win.add_css_class(tone);
+    win
+}
+
+fn ask_card(app: &App, q: &Ask) -> AskCard {
+    // A narrow column: badge, question, what is on the canvas, then the choices stacked.
+    let card = ask_column();
+
+    card.append(&ask_head(if q.danger { "!" } else { "⟳" }, q.title, q.detail));
+
+    // What would be lost: a small table, symbol + what on the left, the value on the right.
+    if q.facts {
+        let (w, h) = app.canvas.canvas_size();
+        let spent = app.spent_secs.get();
+        let mut rows = vec![
+            ("●", "Drawing", app.name.borrow().title().to_string(), true),
+            ("▦", "Size", format!("{w} × {h} px"), false),
+            ("≡", "Layers", app.canvas.layers().len().to_string(), false),
+        ];
+        if spent > 0 {
+            rows.push(("◷", "Unsaved work", format_spent(spent), false));
+        }
+        let grid = gtk::Grid::builder().row_spacing(3).column_spacing(8).build();
+        grid.add_css_class("ink-ask-facts");
+        for (i, (g, what, value, unsaved)) in rows.into_iter().enumerate() {
+            let g = gtk::Label::new(Some(g));
+            g.add_css_class("ink-ask-fact-glyph");
+            let what = gtk::Label::new(Some(what));
+            what.add_css_class("ink-ask-fact-what");
+            what.set_xalign(0.0);
+            let v = gtk::Label::new(Some(&value));
+            v.add_css_class("ink-ask-fact");
+            v.set_xalign(1.0);
+            v.set_hexpand(true);
+            v.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+            v.set_max_width_chars(22);
+            if unsaved {
+                g.add_css_class("unsaved");
+                v.add_css_class("unsaved");
+                v.set_tooltip_text(Some("Unsaved changes"));
+            }
+            let row = i as i32;
+            grid.attach(&g, 0, row, 1, 1);
+            grid.attach(&what, 1, row, 1, 1);
+            grid.attach(&v, 2, row, 1, 1);
+        }
+        card.append(&grid);
     }
 
-    fn alert(&self, message: &str, detail: &str) {
-        log::error(format!("{message}: {detail}"));
-        gtk::AlertDialog::builder().message(message).detail(detail).modal(true).build().show(Some(&self.window));
+    // Choices in one row: the one that throws work away apart on the left, then save and the
+    // safe one (focused) on the right. Short labels; the keys are shown on the buttons.
+    let go = ask_button(&format!("{} {}", q.go.0, q.go.1), None);
+    go.add_css_class("ink-ask-go");
+    let keep = ask_button(&format!("↩ {}", q.keep), Some("Esc"));
+    let save = q.save.then(|| {
+        let b = ask_button("↓ Save", Some("Ctrl+S"));
+        b.set_tooltip_text(Some("Save first, then go on"));
+        b.add_css_class("ink-ask-save");
+        b
+    });
+    let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    buttons.set_margin_top(2);
+    buttons.append(&go);
+    let gap = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    gap.set_hexpand(true);
+    gap.set_size_request(10, -1);
+    buttons.append(&gap);
+    if let Some(s) = &save {
+        buttons.append(s);
+    }
+    buttons.append(&keep);
+    card.append(&buttons);
+
+    AskCard { card, keep, save, go }
+}
+
+/// Builds (not shows) the card for `q`; `answer` is called once, with what was chosen.
+fn build_ask(app: &App, q: &Ask, answer: impl Fn(Answer) + 'static) -> gtk::Window {
+    let answer = Rc::new(answer);
+    let AskCard { card, keep, save, go } = ask_card(app, q);
+    let win = ask_window(app, q.title, if q.danger { "danger" } else { "caution" }, &card);
+    win.set_default_widget(Some(&keep));
+    gtk::prelude::GtkWindowExt::set_focus(&win, Some(&keep));
+
+    let choose = {
+        let (win, answer) = (win.clone(), answer.clone());
+        move |a: Answer| {
+            answer(a);
+            win.close();
+        }
+    };
+    {
+        let answer = answer.clone();
+        win.connect_close_request(move |_| {
+            answer(Answer::Keep); // ignored if a button already answered
+            glib::Propagation::Proceed
+        });
+    }
+    for (b, a) in [(Some(&keep), Answer::Keep), (save.as_ref(), Answer::Save), (Some(&go), Answer::Go)] {
+        if let Some(b) = b {
+            let choose = choose.clone();
+            b.connect_clicked(move |_| choose(a));
+        }
+    }
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let offers_save = q.save;
+    keys.connect_key_pressed(move |_, key, _, mods| {
+        if key == gdk::Key::Escape {
+            choose(Answer::Keep);
+            glib::Propagation::Stop
+        } else if offers_save && mods.contains(gdk::ModifierType::CONTROL_MASK) && matches!(key, gdk::Key::s | gdk::Key::S) {
+            choose(Answer::Save);
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    });
+    win.add_controller(keys);
+    win
+}
+
+/// Save before the drawing is replaced or the window closes. `Ok(true)`: saved, go on;
+/// `Ok(false)`: the save was cancelled, so stop; `Err`: the save failed (nothing replaced).
+async fn save_first(app: &Rc<App>) -> Result<bool, String> {
+    match save_inner(app).await {
+        Ok(Some(_)) => Ok(true),
+        Ok(None) => Ok(false),
+        Err(msg) => {
+            log::error(format!("The drawing was not saved: {msg}"));
+            Err(format!("{} The drawing was not saved, so it was not replaced", sentence(&msg).trim_end_matches('.')))
+        }
     }
 }
 
@@ -532,27 +1258,42 @@ async fn save(app: Rc<App>) {
         }
         glib::timeout_future(Duration::from_millis(16)).await;
     }
-    app.file_status.begin(FileAction::Save);
+    app.file_status.begin(FileAction::Save, "Save drawing", "Choose where to save it in the file chooser…");
     let result = save_inner(&app).await;
     app.busy.set(false);
-    match result {
-        Ok(true) => app.file_status.finish(true, "Saved"),
-        Ok(false) => app.file_status.finish(false, "Save cancelled"),
+    let outcome = match result {
+        Ok(Some(saved)) => Outcome::Done(format!("Saved “{}”", saved.file_name), saved.summary),
+        Ok(None) => Outcome::Cancelled("Save cancelled".into(), "Nothing was written.".into()),
         Err(msg) => {
-            app.file_status.finish(false, "Save failed");
-            app.alert("The drawing was not saved", &msg);
+            log::error(format!("The drawing was not saved: {msg}"));
+            Outcome::Failed(
+                "The drawing was not saved".into(),
+                format!("{} Your drawing is still here, and no existing file was changed.", sentence(&msg)),
+            )
         }
-    }
+    };
+    app.file_status.finish(outcome);
 }
 
-async fn save_inner(app: &Rc<App>) -> Result<bool, String> {
+/// What the card says after a save or an open worked.
+struct Finished {
+    file_name: String,
+    summary: String,
+}
+
+/// "3 layers · 4096 × 4096 px · 12.4 MB".
+fn file_summary(layers: usize, (w, h): (i64, i64), bytes: u64) -> String {
+    format!("{} · {w} × {h} px · {}", layers_text(layers), io::human_bytes(bytes))
+}
+
+async fn save_inner(app: &Rc<App>) -> Result<Option<Finished>, String> {
     let suggested = default_name(&app.name.borrow());
     let file = match app.dialog("Save drawing", Some(&suggested)).save_future(Some(&app.window)).await {
         Ok(f) => f,
-        Err(e) if dismissed(&e) => return Ok(false),
+        Err(e) if dismissed(&e) => return Ok(None),
         Err(e) => return Err(e.to_string()),
     };
-    let mut path = file.path().ok_or("Please choose a folder on a local disk.")?;
+    let mut path = file.path().ok_or("Please choose a folder on a local disk")?;
 
     // Always end up with a .jxl file; if we had to add the extension, the file chooser's own
     // "replace existing file?" question was about a different name, so ask again.
@@ -562,26 +1303,48 @@ async fn save_inner(app: &Rc<App>) -> Result<bool, String> {
         path = PathBuf::from(s);
         if path.exists() {
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            if !app.confirm(&format!("Replace “{name}”?"), "A file with that name already exists.", "Replace").await {
-                return Ok(false);
+            app.file_status.waiting(&format!("“{name}” already exists — waiting for your answer…"));
+            let title = format!("Replace “{name}”?");
+            let q = Ask {
+                danger: false,
+                title: &title,
+                detail: "A file with that name already exists; replacing overwrites it.",
+                keep: "Cancel",
+                go: ("⟳", "Replace"),
+                save: false,
+                facts: false,
+            };
+            if app.ask(q).await != Answer::Go {
+                return Ok(None);
             }
         }
     }
+    let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
 
     // Capture only shared tile references on the GTK thread. Full-resolution compositing,
     // layer extraction, encoding and verification all happen in the worker.
     let canvas::Export { image, state_id, document_id } = app.canvas.export();
+    // The time up to this snapshot is what the file saves; time spent while it is written is new
+    // unsaved work and stays on the clock.
+    let spent_at_export = app.spent_secs.get();
+    let (w, h) = image.dimensions();
+    let layers = image.layer_count();
     let target = path.clone();
     let save_ticket = io::begin_save(&target);
+    let progress = Arc::new(io::Progress::default());
+    app.file_status.working(&format!("Saving “{file_name}”"), progress.clone());
     // Low priority, on its own pool: the pen keeps the CPU while the file is written.
-    gio::spawn_blocking(move || compute::background(|| io::save_jxl_shared_with_ticket(save_ticket, image)))
+    let bytes = gio::spawn_blocking(move || compute::background(|| io::save_jxl_shared_with_ticket(save_ticket, image, &progress)))
         .await
-        .map_err(|_| "The save worker crashed; nothing was written.".to_string())??;
+        .map_err(|_| "The save worker crashed; nothing was written".to_string())??;
 
-    app.canvas.mark_saved(document_id, state_id);
+    if app.canvas.mark_saved(document_id, state_id) {
+        app.spent_secs.set(app.spent_secs.get().saturating_sub(spent_at_export));
+    }
     app.remember_dir(&file);
     app.update_title();
-    Ok(true)
+    let summary = format!("{} · verified", file_summary(layers, (w as i64, h as i64), bytes));
+    Ok(Some(Finished { file_name, summary }))
 }
 
 // ---- open ------------------------------------------------------------------
@@ -596,55 +1359,87 @@ async fn open(app: Rc<App>) {
         return;
     }
     app.busy.set(true);
-    app.file_status.begin(FileAction::Open);
+    app.file_status.begin(FileAction::Open, "Open drawing", "Choose a JPEG XL file in the file chooser…");
     let result = open_inner(&app).await;
     app.busy.set(false);
-    match result {
-        Ok(true) => app.file_status.finish(true, "File opened"),
-        Ok(false) => app.file_status.finish(false, "Open cancelled"),
-        Err(msg) => {
-            app.file_status.finish(false, "Open failed");
-            app.alert("The drawing could not be opened", &msg);
+    let outcome = match result {
+        Ok(Some((done, None))) => Outcome::Done(format!("Opened “{}”", done.file_name), done.summary),
+        Ok(Some((done, Some(warning)))) => {
+            Outcome::Warning(format!("Opened “{}”, with a problem", done.file_name), format!("{} {}", done.summary, sentence(&warning)))
         }
-    }
+        Ok(None) => Outcome::Cancelled("Open cancelled".into(), "The drawing on the canvas is unchanged.".into()),
+        Err(msg) => {
+            log::error(format!("The drawing could not be opened: {msg}"));
+            Outcome::Failed(
+                "The drawing could not be opened".into(),
+                format!("{} The drawing on the canvas is unchanged.", sentence(&msg)),
+            )
+        }
+    };
+    app.file_status.finish(outcome);
 }
 
-async fn open_inner(app: &Rc<App>) -> Result<bool, String> {
+async fn open_inner(app: &Rc<App>) -> Result<Option<(Finished, Option<String>)>, String> {
     let file = match app.dialog("Open drawing", None).open_future(Some(&app.window)).await {
         Ok(f) => f,
-        Err(e) if dismissed(&e) => return Ok(false),
+        Err(e) if dismissed(&e) => return Ok(None),
         Err(e) => return Err(e.to_string()),
     };
-    let path = file.path().ok_or("Please choose a file on a local disk.")?;
+    let path = file.path().ok_or("Please choose a file on a local disk")?;
+    let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
 
-    if app.canvas.is_dirty()
-        && !app.confirm("Discard unsaved changes?", "Opening a file replaces the current drawing.", "Discard and open").await
-    {
-        return Ok(false);
+    if app.canvas.is_dirty() {
+        app.file_status.waiting("The drawing has unsaved changes — waiting for your answer…");
+        let q = Ask {
+            danger: true,
+            title: "Discard unsaved changes?",
+            detail: &format!("Opening “{file_name}” replaces the drawing, and its unsaved changes are lost."),
+            keep: "Keep",
+            go: ("✕", "Discard"),
+            save: true,
+            facts: true,
+        };
+        match app.ask(q).await {
+            Answer::Keep => return Ok(None),
+            Answer::Save => {
+                if !save_first(app).await? {
+                    return Ok(None);
+                }
+            }
+            Answer::Go => {}
+        }
     }
 
     // Decode off the main thread; the current drawing is untouched unless this succeeds.
+    let progress = Arc::new(io::Progress::default());
+    app.file_status.working(&format!("Opening “{file_name}”"), progress.clone());
+    let bytes = std::fs::metadata(&path).map_or(0, |m| m.len());
     let p = path.clone();
-    let loaded = gio::spawn_blocking(move || compute::background(|| io::load_jxl(&p)))
+    let worker = progress.clone();
+    let loaded = gio::spawn_blocking(move || compute::background(|| io::load_jxl_with(&p, &worker)))
         .await
-        .map_err(|_| "The open worker crashed.".to_string())??;
+        .map_err(|_| "The open worker crashed".to_string())??;
 
+    // Building the canvas happens here, on the GTK thread: say so, and let the card draw first.
+    let layers = loaded.data.layers.len();
+    let (w, h) = (loaded.data.w as i64, loaded.data.h as i64);
+    progress.step(1.0, format!("Placing {} on the canvas", layers_text(layers)));
+    glib::timeout_future(Duration::from_millis(40)).await;
     app.canvas.open_document(loaded.data);
-    if let Some(warning) = &loaded.warning {
-        app.canvas.notice(warning); // (the picture opened, but the layers could not be read)
-    }
     app.spent_secs.set(0); // a different drawing: the clock starts again
     app.remember_dir(&file);
     // The drawing takes the name its file carries (three words, or just the file's own name).
     let name = path.file_name().map(|n| DrawingName::from_file_name(&n.to_string_lossy()));
     *app.name.borrow_mut() = name.unwrap_or_else(DrawingName::random);
     app.update_title();
-    Ok(true)
+    let summary = file_summary(layers, (w, h), bytes);
+    Ok(Some((Finished { file_name, summary }, loaded.warning)))
 }
 
 // ---- new -------------------------------------------------------------------
 
-async fn new_file(app: Rc<App>, size: Option<(i32, i32)>) {
+/// `answered`: the unsaved-changes question was already answered (in the New canvas dialog).
+async fn new_file(app: Rc<App>, size: Option<(i32, i32)>, answered: Option<Answer>) {
     if app.busy.get() {
         app.file_status.blocked(FileAction::New);
         return;
@@ -654,18 +1449,49 @@ async fn new_file(app: Rc<App>, size: Option<(i32, i32)>) {
         return;
     }
     app.busy.set(true); // a second Ctrl+N while the dialog is open must not stack another
-    app.file_status.begin(FileAction::New);
-    let go = !app.canvas.is_dirty()
-        || app.confirm("Discard unsaved changes?", "A new drawing replaces the current one.", "Discard and start new").await;
+    let (w, h) = size.unwrap_or((canvas::DEFAULT_W, canvas::DEFAULT_H));
+    let go = if app.canvas.is_dirty() {
+        app.file_status.begin(FileAction::New, "New canvas", "The drawing has unsaved changes — waiting for your answer…");
+        let detail = format!("A blank {w} × {h} px canvas replaces the drawing, and its unsaved changes are lost.");
+        let q = Ask {
+            danger: true,
+            title: "Discard unsaved changes?",
+            detail: &detail,
+            keep: "Keep",
+            go: ("✕", "Discard"),
+            save: true,
+            facts: true,
+        };
+        let answer = match answered {
+            Some(a) => a,
+            None => app.ask(q).await,
+        };
+        match answer {
+            Answer::Keep => Ok(false),
+            Answer::Save => save_first(&app).await,
+            Answer::Go => Ok(true),
+        }
+    } else {
+        Ok(true)
+    };
+    let go = match go {
+        Ok(go) => go,
+        Err(msg) => {
+            app.file_status.finish(Outcome::Failed("No new canvas".into(), format!("{msg}. The drawing is still here.")));
+            app.busy.set(false);
+            return;
+        }
+    };
     if go {
-        let (w, h) = size.unwrap_or((canvas::DEFAULT_W, canvas::DEFAULT_H));
-        app.canvas.new_blank(w, h);
+        app.canvas.new_blank(w, h, true);
         app.spent_secs.set(0);
         *app.name.borrow_mut() = DrawingName::random(); // a new canvas is a new drawing
         app.update_title();
-        app.file_status.finish(true, "New canvas ready");
+        app.file_status.begin(FileAction::New, "", "");
+        let name = app.name.borrow().title().to_string();
+        app.file_status.finish(Outcome::Done(format!("New canvas “{name}”"), format!("{w} × {h} px · blank, not saved yet")));
     } else {
-        app.file_status.finish(false, "New canvas cancelled");
+        app.file_status.finish(Outcome::Cancelled("New canvas cancelled".into(), "The drawing on the canvas is unchanged.".into()));
     }
     app.busy.set(false);
 }
@@ -684,7 +1510,33 @@ fn typed(sb: &gtk::SpinButton) -> i32 {
 
 fn ratio_text(w: i32, h: i32) -> String {
     let g = gcd(w, h);
-    format!("Ratio  {}:{}  ({:.2})", w / g, h / g, w as f64 / h.max(1) as f64)
+    let mp = w as f64 * h as f64 / 1e6;
+    format!("Ratio {}:{} ({:.2}) · {mp:.1} megapixels", w / g, h / g, w as f64 / h.max(1) as f64)
+}
+
+/// What is wrong with a size field, if anything: an error blocks Create, a warning only says
+/// what will happen to the number.
+enum SizeCheck {
+    Fine,
+    Warning(String),
+    Error(String),
+}
+
+fn check_size(what: &str, sb: &gtk::SpinButton) -> SizeCheck {
+    let text = sb.text();
+    let text = text.trim();
+    if text.is_empty() {
+        return SizeCheck::Error(format!("{what} is empty"));
+    }
+    match calc::eval_from(text, sb.value()) {
+        None => SizeCheck::Error(format!("{what}: “{text}” is not a number or a sum (1024*2 works)")),
+        Some(v) if !v.is_finite() => SizeCheck::Error(format!("{what}: “{text}” does not come to a number")),
+        Some(v) if v.round() < 1.0 => SizeCheck::Error(format!("{what} must be at least 1 px")),
+        Some(v) if v.round() > io::MAX_DIM as f64 => {
+            SizeCheck::Warning(format!("{what} {:.0} px is over the limit; it will be {} px", v.round(), io::MAX_DIM))
+        }
+        Some(_) => SizeCheck::Fine,
+    }
 }
 
 /// Ctrl+Shift+N: ask for the canvas size (width, height, the ratio shown for information).
@@ -698,7 +1550,7 @@ fn new_sized(app: Rc<App>) {
         return;
     }
     app.busy.set(true);
-    app.file_status.begin(FileAction::New);
+    app.file_status.begin(FileAction::New, "New canvas", "Choose the size in the dialog…");
 
     let spin = |v: i32| {
         let adj = gtk::Adjustment::new(v as f64, 1.0, io::MAX_DIM as f64, 1.0, 64.0, 0.0);
@@ -710,16 +1562,68 @@ fn new_sized(app: Rc<App>) {
             Some(v.ok_or(()))
         });
         s.set_tooltip_text(Some("Math works here: 1024*2, 4096/2, or *2 to double what is there"));
+        s.set_width_chars(8);
+        s.set_hexpand(true);
         s
     };
     let (w, h) = (spin(canvas::DEFAULT_W), spin(canvas::DEFAULT_H));
     let ratio = gtk::Label::new(Some(&ratio_text(canvas::DEFAULT_W, canvas::DEFAULT_H)));
-    ratio.set_halign(gtk::Align::Start);
+    ratio.set_xalign(0.0);
+    ratio.add_css_class("ink-new-info");
+
+    // Problems with what is typed, said under the fields as it is typed.
+    let message = gtk::Label::new(None);
+    message.set_xalign(0.0);
+    message.set_wrap(true);
+    message.set_max_width_chars(40);
+    message.add_css_class("ink-new-message");
+    message.set_visible(false);
+
+    let cancel = ask_button("↩ Cancel", Some("Esc"));
+    let ok = ask_button("+ Create", Some("Enter"));
+    ok.add_css_class("ink-ask-save");
+
+    let validate = {
+        let (w, h, ratio, message, ok) = (w.clone(), h.clone(), ratio.clone(), message.clone(), ok.clone());
+        move || {
+            let checks = [(check_size("Width", &w), &w), (check_size("Height", &h), &h)];
+            let mut errors = Vec::new();
+            let mut warnings = Vec::new();
+            for (check, sb) in &checks {
+                sb.remove_css_class("error");
+                sb.remove_css_class("warning");
+                match check {
+                    SizeCheck::Fine => {}
+                    SizeCheck::Warning(m) => {
+                        sb.add_css_class("warning");
+                        warnings.push(m.clone());
+                    }
+                    SizeCheck::Error(m) => {
+                        sb.add_css_class("error");
+                        errors.push(m.clone());
+                    }
+                }
+            }
+            message.remove_css_class("error");
+            message.remove_css_class("warning");
+            if !errors.is_empty() {
+                message.set_text(&format!("⚠  {}", errors.join("\n⚠  ")));
+                message.add_css_class("error");
+            } else if !warnings.is_empty() {
+                message.set_text(&format!("ⓘ  {}", warnings.join("\nⓘ  ")));
+                message.add_css_class("warning");
+            }
+            message.set_visible(!errors.is_empty() || !warnings.is_empty());
+            ok.set_sensitive(errors.is_empty());
+            ok.set_tooltip_text(if errors.is_empty() { None } else { Some("Fix the size first") });
+            ratio.set_text(&ratio_text(typed(&w), typed(&h)));
+        }
+    };
     for sb in [&w, &h] {
-        let (w, h, ratio) = (w.clone(), h.clone(), ratio.clone());
+        let validate = validate.clone();
         // `changed` fires on every keystroke (and on the +/- buttons); `value-changed` would
         // only fire once the typed number is confirmed.
-        sb.connect_changed(move |_| ratio.set_text(&ratio_text(typed(&w), typed(&h))));
+        sb.connect_changed(move |_| validate());
     }
 
     // Keep proportions: editing one size moves the other so the ratio stays what it was when
@@ -752,41 +1656,63 @@ fn new_sized(app: Rc<App>) {
         });
     }
 
-    let label = |t: &str| gtk::Label::builder().label(t).halign(gtk::Align::Start).build();
-    let hint = label("Fields take math: 1024*2, 4096/2, or *2 to double");
-    hint.add_css_class("dim-label");
-    let grid = gtk::Grid::builder().row_spacing(8).column_spacing(12).build();
-    grid.attach(&label("Width (px)"), 0, 0, 1, 1);
-    grid.attach(&w, 1, 0, 1, 1);
-    grid.attach(&label("Height (px)"), 0, 1, 1, 1);
-    grid.attach(&h, 1, 1, 1, 1);
-    grid.attach(&lock, 0, 2, 2, 1);
-    grid.attach(&ratio, 0, 3, 2, 1);
-    grid.attach(&hint, 0, 4, 2, 1);
+    let head = ask_head(
+        "+",
+        "New canvas",
+        &format!("Up to {0} × {0} px. Fields take math: 1024*2, 4096/2, or *2 to double.", io::MAX_DIM),
+    );
 
-    let cancel = gtk::Button::with_label("Cancel");
-    let ok = gtk::Button::with_label("OK");
-    ok.add_css_class("suggested-action");
-    let buttons = gtk::Box::builder().spacing(8).halign(gtk::Align::End).build();
+    let name = |t: &str| {
+        let l = gtk::Label::new(Some(t));
+        l.set_xalign(1.0);
+        l.set_valign(gtk::Align::Center);
+        l
+    };
+    let unit = || {
+        let l = gtk::Label::new(Some("px"));
+        l.add_css_class("ink-new-info");
+        l.set_valign(gtk::Align::Center);
+        l
+    };
+    let grid = gtk::Grid::builder().row_spacing(8).column_spacing(10).build();
+    grid.attach(&name("Width"), 0, 0, 1, 1);
+    grid.attach(&w, 1, 0, 1, 1);
+    grid.attach(&unit(), 2, 0, 1, 1);
+    grid.attach(&name("Height"), 0, 1, 1, 1);
+    grid.attach(&h, 1, 1, 1, 1);
+    grid.attach(&unit(), 2, 1, 1, 1);
+    grid.attach(&lock, 1, 2, 2, 1);
+
+    let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    buttons.set_margin_top(2);
     buttons.append(&cancel);
+    let gap = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    gap.set_hexpand(true);
+    buttons.append(&gap);
     buttons.append(&ok);
 
-    let content = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(16).build();
-    content.set_margin_top(16);
-    content.set_margin_bottom(16);
-    content.set_margin_start(16);
-    content.set_margin_end(16);
-    content.append(&grid);
-    content.append(&buttons);
+    let size_page = ask_column();
+    size_page.add_css_class("ink-new-canvas");
+    size_page.append(&head);
+    size_page.append(&grid);
+    size_page.append(&ratio);
+    size_page.append(&message);
+    size_page.append(&buttons);
 
-    let win = gtk::Window::builder()
-        .title("New canvas")
-        .transient_for(&app.window)
-        .modal(true)
-        .resizable(false)
-        .child(&content)
+    // Unsaved changes are asked about on a second page of this same card (it slides over),
+    // not in a second window: Back returns to the size, as it was typed.
+    let stack = gtk::Stack::builder()
+        .transition_type(gtk::StackTransitionType::SlideLeftRight)
+        .transition_duration(180)
+        .hhomogeneous(false)
+        .vhomogeneous(false)
+        .interpolate_size(true)
         .build();
+    stack.add_named(&size_page, Some("size"));
+
+    let win = ask_window(&app, "New canvas", "info", &stack);
     win.set_default_widget(Some(&ok));
+    validate();
 
     let accepted = Rc::new(Cell::new(false));
     {
@@ -794,7 +1720,7 @@ fn new_sized(app: Rc<App>) {
         win.connect_close_request(move |_| {
             app.busy.set(false);
             if !accepted.get() {
-                app.file_status.finish(false, "New canvas cancelled");
+                app.file_status.finish(Outcome::Cancelled("New canvas cancelled".into(), "The drawing on the canvas is unchanged.".into()));
             }
             glib::Propagation::Proceed
         });
@@ -803,57 +1729,137 @@ fn new_sized(app: Rc<App>) {
         let win = win.clone();
         cancel.connect_clicked(move |_| win.close());
     }
+    // Make the canvas (the window closes first: it holds `busy`).
+    let create: Rc<dyn Fn((i32, i32), Option<Answer>)> = {
+        let (win, app, accepted) = (win.clone(), app.clone(), accepted.clone());
+        Rc::new(move |size, answer| {
+            accepted.set(true);
+            win.close();
+            glib::spawn_future_local(new_file(app.clone(), Some(size), answer));
+        })
+    };
+    let show_size: Rc<dyn Fn()> = {
+        let (win, stack, ok) = (win.clone(), stack.clone(), ok.clone());
+        Rc::new(move || {
+            stack.set_visible_child_name("size");
+            win.remove_css_class("danger");
+            win.add_css_class("info");
+            win.set_title(Some("New canvas"));
+            win.set_default_widget(Some(&ok));
+            gtk::prelude::GtkWindowExt::set_focus(&win, Some(&ok));
+        })
+    };
+    // The Save button of the unsaved-changes page while it is shown (for Ctrl+S).
+    let page_save: Rc<RefCell<Option<gtk::Button>>> = Rc::default();
     {
-        let (win, app, w, h, accepted) = (win.clone(), app.clone(), w.clone(), h.clone(), accepted.clone());
-        ok.connect_clicked(move |_| {
+        let (win, app, w, h, stack) = (win.clone(), app.clone(), w.clone(), h.clone(), stack.clone());
+        let (create, show_size, page_save) = (create.clone(), show_size.clone(), page_save.clone());
+        ok.connect_clicked(move |ok| {
+            if !ok.is_sensitive() {
+                return; // (Enter in a field lands here too)
+            }
             w.update(); // take a value that was typed but not confirmed yet
             h.update();
             let size = (w.value_as_int(), h.value_as_int());
-            accepted.set(true);
-            win.close();
-            glib::spawn_future_local(new_file(app.clone(), Some(size)));
+            if !app.canvas.is_dirty() {
+                create(size, None);
+                return;
+            }
+            app.file_status.waiting("The drawing has unsaved changes — waiting for your answer…");
+            let detail = format!("A blank {} × {} px canvas replaces the drawing, and its unsaved changes are lost.", size.0, size.1);
+            let q = Ask {
+                danger: true,
+                title: "Discard unsaved changes?",
+                detail: &detail,
+                keep: "Back",
+                go: ("✕", "Discard"),
+                save: true,
+                facts: true,
+            };
+            let AskCard { card, keep, save, go } = ask_card(&app, &q);
+            if let Some(old) = stack.child_by_name("discard") {
+                stack.remove(&old);
+            }
+            stack.add_named(&card, Some("discard"));
+            {
+                let show_size = show_size.clone();
+                keep.connect_clicked(move |_| show_size());
+            }
+            {
+                let create = create.clone();
+                go.connect_clicked(move |_| create(size, Some(Answer::Go)));
+            }
+            if let Some(save) = &save {
+                let create = create.clone();
+                save.connect_clicked(move |_| create(size, Some(Answer::Save)));
+            }
+            *page_save.borrow_mut() = save;
+            stack.set_visible_child_name("discard");
+            win.remove_css_class("info");
+            win.add_css_class("danger");
+            win.set_title(Some("Discard unsaved changes?"));
+            win.set_default_widget(Some(&keep));
+            gtk::prelude::GtkWindowExt::set_focus(&win, Some(&keep));
         });
     }
     {
-        // Esc = Cancel; Enter in a size field = OK (a focused button keeps its own Enter).
-        let (win2, ok) = (win.clone(), ok.clone());
+        // Size page: Esc = Cancel; Enter in a size field = Create (a focused button keeps its
+        // own Enter). Unsaved-changes page: Esc = Back, Ctrl+S = Save first.
+        let (win2, ok, stack) = (win.clone(), ok.clone(), stack.clone());
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-        keys.connect_key_pressed(move |_, key, _, _| match key {
-            gdk::Key::Escape => {
-                win2.close();
-                glib::Propagation::Stop
-            }
-            gdk::Key::Return | gdk::Key::KP_Enter => {
-                let focus = gtk::prelude::GtkWindowExt::focus(&win2);
-                if focus.as_ref().is_some_and(|f| f.downcast_ref::<gtk::Button>().is_some()) {
-                    return glib::Propagation::Proceed;
-                }
-                // Enter in a size field that holds maths (`1024*2`): run it and show the number it
-                // came to, and stay, so the result can be seen. Enter again (a plain number) = OK.
-                let mut field = None;
-                let mut at = focus;
-                while let Some(w) = at {
-                    match w.downcast::<gtk::SpinButton>() {
-                        Ok(sb) => {
-                            field = Some(sb);
-                            break;
+        keys.connect_key_pressed(move |_, key, _, mods| {
+            if stack.visible_child_name().as_deref() == Some("discard") {
+                return match key {
+                    gdk::Key::Escape => {
+                        show_size();
+                        glib::Propagation::Stop
+                    }
+                    gdk::Key::s | gdk::Key::S if mods.contains(gdk::ModifierType::CONTROL_MASK) => {
+                        if let Some(b) = page_save.borrow().as_ref() {
+                            b.emit_clicked();
                         }
-                        Err(w) => at = w.parent(),
+                        glib::Propagation::Stop
                     }
-                }
-                if let Some(sb) = field {
-                    let typed = sb.text().to_string();
-                    sb.update();
-                    if sb.text().as_str() != typed {
-                        sb.select_region(0, -1);
-                        return glib::Propagation::Stop;
-                    }
-                }
-                ok.emit_clicked();
-                glib::Propagation::Stop
+                    _ => glib::Propagation::Proceed,
+                };
             }
-            _ => glib::Propagation::Proceed,
+            match key {
+                gdk::Key::Escape => {
+                    win2.close();
+                    glib::Propagation::Stop
+                }
+                gdk::Key::Return | gdk::Key::KP_Enter => {
+                    let focus = gtk::prelude::GtkWindowExt::focus(&win2);
+                    if focus.as_ref().is_some_and(|f| f.downcast_ref::<gtk::Button>().is_some()) {
+                        return glib::Propagation::Proceed;
+                    }
+                    // Enter in a size field that holds maths (`1024*2`): run it and show the number it
+                    // came to, and stay, so the result can be seen. Enter again (a plain number) = OK.
+                    let mut field = None;
+                    let mut at = focus;
+                    while let Some(w) = at {
+                        match w.downcast::<gtk::SpinButton>() {
+                            Ok(sb) => {
+                                field = Some(sb);
+                                break;
+                            }
+                            Err(w) => at = w.parent(),
+                        }
+                    }
+                    if let Some(sb) = field {
+                        let typed = sb.text().to_string();
+                        sb.update();
+                        if sb.text().as_str() != typed {
+                            sb.select_region(0, -1);
+                            return glib::Propagation::Stop;
+                        }
+                    }
+                    ok.emit_clicked();
+                    glib::Propagation::Stop
+                }
+                _ => glib::Propagation::Proceed,
+            }
         });
         win.add_controller(keys);
     }
@@ -1094,7 +2100,7 @@ fn build_ui(gtk_app: &gtk::Application) {
         });
     }
 
-    // ---- time spent on the drawing (shown in the title) ----
+    // ---- unsaved work time on the drawing (shown in the title; zero again on save/open/new) ----
     {
         // Any input in the window counts as activity (observed only: nothing is consumed).
         let activity = gtk::EventControllerLegacy::new();
@@ -1270,6 +2276,10 @@ fn build_ui(gtk_app: &gtk::Application) {
             if k == gdk::Key::Escape && app.dock.dismiss_popovers() {
                 return glib::Propagation::Stop;
             }
+            // An error or warning card from a save or an open stays until read: Esc clears it.
+            if k == gdk::Key::Escape && app.file_status.dismiss_sticky() {
+                return glib::Propagation::Stop;
+            }
 
             // The keys that touch no pixels (view, brush size, tool choice) work everywhere.
             if harmless(k, shift, ctrl) {
@@ -1310,7 +2320,7 @@ fn build_ui(gtk_app: &gtk::Application) {
                     }
                     gdk::Key::n if shift => new_sized(app.clone()),
                     gdk::Key::n => {
-                        glib::spawn_future_local(new_file(app.clone(), None));
+                        glib::spawn_future_local(new_file(app.clone(), None, None));
                     }
                     _ => return glib::Propagation::Proceed,
                 }
@@ -1439,7 +2449,39 @@ fn build_ui(gtk_app: &gtk::Application) {
             }
             let app = app.clone();
             glib::spawn_future_local(async move {
-                if app.confirm("Quit without saving?", "Your latest changes have not been saved.", "Quit").await {
+                // A save already running can't be joined by another: then only quit or stay.
+                let can_save = !app.busy.get() && !app.canvas.is_drawing();
+                let q = Ask {
+                    danger: true,
+                    title: "Quit without saving?",
+                    detail: "The latest changes have not been saved; quitting now loses them.",
+                    keep: "Keep",
+                    go: ("✕", "Quit"),
+                    save: can_save,
+                    facts: true,
+                };
+                let quit = match app.ask(q).await {
+                    Answer::Keep => false,
+                    Answer::Go => true,
+                    Answer::Save => {
+                        app.busy.set(true);
+                        app.file_status.begin(FileAction::Save, "Save drawing", "Choose where to save it in the file chooser…");
+                        let saved = save_first(&app).await;
+                        app.busy.set(false);
+                        match saved {
+                            Ok(true) => true,
+                            Ok(false) => {
+                                app.file_status.finish(Outcome::Cancelled("Save cancelled".into(), "Nothing was written; inku stays open.".into()));
+                                false
+                            }
+                            Err(msg) => {
+                                app.file_status.finish(Outcome::Failed("The drawing was not saved".into(), format!("{msg}; inku stays open.")));
+                                false
+                            }
+                        }
+                    }
+                };
+                if quit {
                     app.force_close.set(true);
                     app.window.close();
                 }

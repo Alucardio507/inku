@@ -665,7 +665,7 @@ impl Run {
         let need_new = fresh || self.seeded != Some((sc.canvas, sc.layers));
         if need_new {
             self.seeded = Some((sc.canvas, sc.layers));
-            canvas.new_blank(sc.canvas, sc.canvas);
+            canvas.new_blank(sc.canvas, sc.canvas, false);
             canvas.bench_view(1.0, 0.5, 0.5);
             if matches!(sc.action, Action::ZoomLevelsFull) {
                 while canvas.layers().len() < sc.layers {
@@ -1706,7 +1706,7 @@ fn file_io(canvas: &InkCanvas, size: i32, layers: usize) -> (String, Vec<(&'stat
     reset_peak();
     let started = std::time::Instant::now();
     let export = canvas.export();
-    let saved = crate::io::save_jxl_shared_with_ticket(crate::io::begin_save(&path), export.image);
+    let saved = crate::io::save_jxl_shared_with_ticket(crate::io::begin_save(&path), export.image, &crate::io::Progress::default());
     let save_ms = started.elapsed().as_secs_f64() * 1000.0;
     let save_peak = peak_rss().unwrap_or(0);
     let bytes = std::fs::metadata(&path).map_or(0, |m| m.len());

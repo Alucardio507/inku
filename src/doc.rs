@@ -588,6 +588,7 @@ impl SnapshotSource {
     pub fn document_id(&self) -> u64 { self.document_id }
     pub fn document_revision(&self) -> u64 { self.document_revision }
     pub fn dimensions(&self) -> (u32, u32) { (self.w, self.h) }
+    pub fn layer_count(&self) -> usize { self.layers.len() }
 
     /// Materialise a save-ready `Snapshot` with every layer in memory at once. Real saves no
     /// longer use this (see `io::SaveInput`: one layer at a time); tests still do.

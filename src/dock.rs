@@ -198,6 +198,11 @@ popover.ink-brush > contents {
     font-size: 10px;
     opacity: 0.55;
 }
+/* Breeze's scrollbar thumb is 6px + 2*5px border with -9px margins: -2px across, which GTK
+   warns about ('GtkGizmo (slider) reported min width -2') for every scrolled list. 8px makes
+   it exactly 0, what GTK clamped it to anyway, so nothing moves. */
+scrollbar.vertical slider { min-width: 8px; }
+scrollbar.horizontal slider { min-height: 8px; }
 /* Keep thumb sizing local to each control below. Do not globally override GtkRange thumb
    margins: GTK uses its styled slider/trough geometry for pointer-to-value mapping. */
 window.csd {

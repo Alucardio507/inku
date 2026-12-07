@@ -4072,14 +4072,15 @@ mod imp {
                 obj.queue_draw();
             }
             if size_changed {
-                obj.notify_view_changed();
-                // Panels sized or placed for the old window follow it. Not from here: a widget
-                // resized during a snapshot only takes effect a frame later, with a GTK warning.
+                // The title (zoom %) and panels sized or placed for the old window follow it.
+                // Not from here: a widget changed during a snapshot ("snapshot ... without a
+                // current allocation") only takes effect a frame later, with a GTK warning.
                 if !self.resize_pending.replace(true) {
                     let weak = obj.downgrade();
                     glib::idle_add_local_once(move || {
                         let Some(obj) = weak.upgrade() else { return };
                         obj.imp().resize_pending.set(false);
+                        obj.notify_view_changed();
                         let listeners = obj.imp().on_resize.borrow().clone();
                         for f in listeners {
                             f();
@@ -5056,9 +5057,11 @@ impl InkCanvas {
         self.replace_doc(LayerStack::from_data(data), true);
     }
 
-    /// Ctrl+N / Ctrl+Shift+N: a clean, blank canvas. Brush sizes are kept.
-    pub fn new_blank(&self, w: i32, h: i32) {
-        self.replace_doc(LayerStack::with_paper(w, h), false);
+    /// Ctrl+N / Ctrl+Shift+N: a clean, blank canvas. Brush sizes are kept. With `keep_view`
+    /// the camera carries over as in `open_document` (roll, mirrors, framing); without it the
+    /// new canvas is upright and fitted (the benchmark, so no scenario inherits the last view).
+    pub fn new_blank(&self, w: i32, h: i32, keep_view: bool) {
+        self.replace_doc(LayerStack::with_paper(w, h), keep_view);
     }
 
     /// E: switch between the pen and eraser. From Blend, E selects the eraser. Not mid-stroke.

@@ -22,12 +22,12 @@ bench_stats.rs 1044L Benchmark results as data (GTK-free): the `results.tsv` the
 blend.rs 744L The pixel maths of the brush engines: blend modes, quantising
 brushmenu.rs 1006L gtk The brush editor: right-click the brush button in the dock
 calc.rs 146L A tiny calculator for number fields (as in Krita): type `1024*2`
-canvas.rs 6151L gtk The canvas widget: GPU rendering + all pointer input
+canvas.rs 6154L gtk The canvas widget: GPU rendering + all pointer input
 color_math.rs 96L UI-independent colour conversion routines shared by the document engine
 color.rs 1865L gtk Colour choice: an OKLCH wheel, a hue ring with a lightness/chroma
 compute.rs 208L The application's single bounded CPU execution pool
-dock.rs 2738L gtk The tool dock: a small panel at one edge of the window that stays out
-doc.rs 4880L The document: a sparse grid of pixel tiles plus patch-based undo/redo
+dock.rs 2743L gtk The tool dock: a small panel at one edge of the window that stays out
+doc.rs 4881L The document: a sparse grid of pixel tiles plus patch-based undo/redo
 effects/ascii.rs 368L ASCII art: the layer redrawn as a grid of text characters, one per
 effects/more.rs 1171L The rest of the effects: colour adjustments, a palette, RGB shift
 effects.rs 2206L Layer effects: blur, dithering, pixel sorting, pixel gravity and erosion
@@ -40,9 +40,9 @@ gpu_readback.rs 157L Results of GPU submits coming back to the CPU without stall
 gpu.rs 2260L GPU brush rasterisation and compositing
 gpu_smudge.rs 1202L The Blend tool on the GPU
 gpu_util.rs 56L Small wgpu builders shared by every GPU module: a compute pipeline
-io.rs 1158L JPEG XL (lossless) save / open, with layers, built to never leave a bad
+io.rs 1344L JPEG XL (lossless) save / open, with layers, built to never leave a bad
 log.rs 725L Opt-in diagnostic log, written for another AI (or a human) to read
-main.rs 1510L gtk App entry: window, wiring, shortcuts (the header lists every shortcut)
+main.rs 2071L gtk App entry: window, wiring, shortcuts (the header lists every shortcut)
 names.rs 145L Random three-word drawing names ("quiet-amber-fox"), so a drawing
 perf_hud.rs 268L gtk The performance overlay: a small translucent panel over the canvas
 perf.rs 535L The performance readout for the title bar: raw per-frame numbers
