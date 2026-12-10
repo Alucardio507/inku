@@ -2225,6 +2225,44 @@ impl Doc {
     }
 
     /// A new document with a copy of this one's pixels: no undo history, no selection.
+    /// This layer's pixels on a canvas of `w` x `h` whose top-left corner is at (`x0`, `y0`) of
+    /// this one (negative = the canvas grows to the left / top). What falls outside is cut off,
+    /// new room is blank. No history and no selection: it is a fresh page.
+    fn resized(&self, x0: i32, y0: i32, w: i32, h: i32) -> Doc {
+        let mut doc = Doc::new(w, h);
+        let ntw = doc.tw;
+        for (i, tile) in self.tiles.iter().enumerate() {
+            let Some(tile) = tile else { continue };
+            let (ox, oy) = ((i as i32 % self.tw) * TILE, (i as i32 / self.tw) * TILE);
+            // The part of this tile that is on the old canvas and lands on the new one.
+            let (sx0, sx1) = (ox.max(x0), (ox + TILE).min(self.w).min(x0 + w));
+            let (sy0, sy1) = (oy.max(y0), (oy + TILE).min(self.h).min(y0 + h));
+            if sx0 >= sx1 || sy0 >= sy1 {
+                continue;
+            }
+            for sy in sy0..sy1 {
+                let src = &tile.pix[((sy - oy) * TILE) as usize..][..TILE as usize];
+                let dy = sy - y0;
+                let mut sx = sx0;
+                while sx < sx1 {
+                    let dx = sx - x0;
+                    let (dtx, lx) = (dx / TILE, dx % TILE);
+                    let n = (TILE - lx).min(sx1 - sx);
+                    let run = &src[(sx - ox) as usize..][..n as usize];
+                    if run.iter().any(|&p| p != 0) {
+                        let idx = ((dy / TILE) * ntw + dtx) as usize;
+                        let t = doc.tiles[idx].get_or_insert_with(|| Box::new(Tile::blank()));
+                        let pix = Arc::make_mut(&mut t.pix);
+                        pix[((dy % TILE) * TILE + lx) as usize..][..n as usize].copy_from_slice(run);
+                    }
+                    sx += n;
+                }
+            }
+        }
+        doc.render = fresh_render(&doc.tiles, doc.tw, doc.th);
+        doc
+    }
+
     pub fn duplicate_pixels(&self) -> Doc {
         let mut doc = Doc::new(self.w, self.h);
         for (slot, tile) in doc.tiles.iter_mut().zip(&self.tiles) {
@@ -2392,6 +2430,10 @@ pub struct LayerStack {
     /// The layer the last undo / redo changed (its `changes` are what the ripple shows); `None`
     /// after a step that added or removed layers (no ripple).
     last_changed: Option<u64>,
+    /// The last resize, undo or redo moved the canvas's corner: where the old top-left corner
+    /// went, in the new coordinates (the view moves along so the picture stays put on screen).
+    /// Taken by `take_canvas_shift`.
+    canvas_shift: Option<(i32, i32)>,
 }
 
 /// One step of the global history (see `LayerStack::flip`).
@@ -2406,6 +2448,18 @@ enum Step {
     Gone { layer: Box<Layer>, at: usize, select: Option<u64> },
     /// Several structural steps made as one (a merge).
     Group(Vec<Step>),
+    /// The canvas was resized: these are the layers (by id) as they were at the other size,
+    /// with their own histories, plus the stand-in and the selection of that size. Flipping
+    /// swaps them with the stack's. `shift` is where the current top-left corner lands once the
+    /// step is flipped (in the coordinates of the size it flips to).
+    Canvas(Box<CanvasStep>),
+}
+
+struct CanvasStep {
+    docs: Vec<(u64, Doc)>,
+    empty: Doc,
+    sel: Selection,
+    shift: (i32, i32),
 }
 
 /// The global history keeps at most this many step ids (each layer trims its own steps anyway;
@@ -2424,6 +2478,7 @@ impl LayerStack {
             history: Vec::new(),
             future: Vec::new(),
             last_changed: None,
+            canvas_shift: None,
         }
     }
 
@@ -2441,6 +2496,7 @@ impl LayerStack {
             history: Vec::new(),
             future: Vec::new(),
             last_changed: None,
+            canvas_shift: None,
         }
     }
 
@@ -2475,6 +2531,7 @@ impl LayerStack {
             history: Vec::new(),
             future: Vec::new(),
             last_changed: None,
+            canvas_shift: None,
         }
     }
 
@@ -3293,6 +3350,22 @@ impl LayerStack {
                 self.last_changed = None;
                 Some(Step::Exists { id, select: now })
             }
+            Step::Canvas(mut c) => {
+                let sel = self.take_selection();
+                for (id, doc) in &mut c.docs {
+                    let Some(layer) = self.layers.iter_mut().find(|l| l.id == *id) else { continue };
+                    std::mem::swap(&mut layer.doc, doc);
+                }
+                std::mem::swap(&mut self.empty, &mut c.empty);
+                let back = std::mem::replace(&mut c.sel, sel);
+                self.put_selection(back);
+                self.canvas_shift = Some(c.shift);
+                c.shift = (-c.shift.0, -c.shift.1); // (the way back moves it back)
+                self.document_id = next_document_id(); // every tile cache is for the other size
+                self.revision = self.revision.wrapping_add(1);
+                self.last_changed = None;
+                Some(Step::Canvas(c))
+            }
             Step::Group(steps) => {
                 // Applied last to first; the reverse group is then stored in that order, so
                 // flipping it again (also last to first) replays the original order.
@@ -3300,6 +3373,41 @@ impl LayerStack {
                 (!flipped.is_empty()).then_some(Step::Group(flipped))
             }
         }
+    }
+
+    /// Resize the canvas to `w` x `h` with its top-left corner at (`x0`, `y0`) of the current one
+    /// (negative grows it to the left / top): every layer is cut or extended alike, the selection
+    /// is dropped. One undo step. False if nothing changed or a stroke is open.
+    pub fn resize_canvas(&mut self, x0: i32, y0: i32, w: i32, h: i32) -> bool {
+        let (ow, oh) = (self.active_doc().width(), self.active_doc().height());
+        if w < 1 || h < 1 || (x0, y0, w, h) == (0, 0, ow, oh) || self.history_locked() {
+            return false;
+        }
+        self.begin_structural();
+        let sel = self.take_selection();
+        let docs: Vec<(u64, Doc)> = self
+            .layers
+            .iter_mut()
+            .map(|l| {
+                let fresh = l.doc.resized(x0, y0, w, h);
+                (l.id, std::mem::replace(&mut l.doc, fresh))
+            })
+            .collect();
+        let empty = std::mem::replace(&mut self.empty, Doc::new(w, h));
+        // (the selection was taken out of the old active doc: the new one already has a blank one)
+        let shift = (-x0, -y0);
+        // Undo puts the new corner at (x0, y0) of the old canvas.
+        self.record(Step::Canvas(Box::new(CanvasStep { docs, empty, sel, shift: (x0, y0) })));
+        self.canvas_shift = Some(shift);
+        self.document_id = next_document_id();
+        self.revision = self.revision.wrapping_add(1);
+        self.last_changed = None;
+        true
+    }
+
+    /// Where the old top-left corner went after the last resize / undo / redo that moved it.
+    pub fn take_canvas_shift(&mut self) -> Option<(i32, i32)> {
+        self.canvas_shift.take()
     }
 
     /// Is a stroke (or an effect preview) open on any layer? The history is locked meanwhile.
@@ -3529,6 +3637,44 @@ mod tests {
     }
 
     /// Undo and redo walk one history across all layers, whichever layer is selected.
+    #[test]
+    fn resizing_the_canvas_moves_every_layer_and_undoes_in_one_step() {
+        let mut stack = LayerStack::new(300, 200);
+        stack.add_layer();
+        let mark = |stack: &mut LayerStack, x: i32, y: i32| {
+            stack.begin_stroke();
+            stack.fill_rect(IRect { x0: x, y0: y, x1: x + 1, y1: y + 1 }, INK);
+            assert!(stack.end_stroke());
+        };
+        mark(&mut stack, 10, 10); // top layer
+        assert!(stack.select_layer(0));
+        mark(&mut stack, 299, 199); // bottom layer, the last pixel
+        // Grow 40 px to the left and 300 px up (across tile borders), cut 100 px on the right.
+        assert!(stack.resize_canvas(-40, -300, 240, 500));
+        assert_eq!(stack.take_canvas_shift(), Some((40, 300)));
+        assert_eq!((stack.width(), stack.height()), (240, 500));
+        assert_eq!(stack.pixel_at(50, 310), INK, "the top layer's pixel moved with the corner");
+        assert_eq!(stack.layers[1].doc.pixel_at(50, 310), INK);
+        assert_eq!(stack.layers[0].doc.pixel_at(50, 310), 0);
+        let others = (0..240).flat_map(|x| (0..500).map(move |y| (x, y))).filter(|&(x, y)| stack.pixel_at(x, y) != 0).count();
+        assert_eq!(others, 1, "the bottom layer's pixel was cut off, nothing else appeared");
+        // Painting at the new size, then undo walks back through it and the resize.
+        mark(&mut stack, 0, 0);
+        assert!(stack.undo());
+        assert_eq!(stack.take_canvas_shift(), None);
+        assert!(stack.undo());
+        assert_eq!(stack.take_canvas_shift(), Some((-40, -300)));
+        assert_eq!((stack.width(), stack.height()), (300, 200));
+        assert_eq!(stack.pixel_at(10, 10), INK);
+        assert_eq!(stack.pixel_at(299, 199), INK);
+        assert!(stack.undo(), "the strokes before the resize are still there to undo");
+        assert!(stack.redo() && stack.redo());
+        assert_eq!(stack.take_canvas_shift(), Some((40, 300)));
+        assert_eq!((stack.width(), stack.height()), (240, 500));
+        assert!(stack.redo() && stack.pixel_at(0, 0) == INK, "the stroke made at the new size comes back");
+        assert!(!stack.resize_canvas(0, 0, 240, 500), "the same size is no step");
+    }
+
     #[test]
     fn undo_and_redo_are_global_across_layers() {
         let mut stack = LayerStack::new(48, 48);

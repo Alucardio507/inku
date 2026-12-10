@@ -11,6 +11,10 @@
 //! Reset view ...... Home  (upright and fitted)
 //! Mirror view ..... H (horizontal)   Shift+H (vertical)
 //! Value view ...... hold M  (the canvas fades to brightness only while held; view only, never saved)
+//! Canvas frame .... hold N  (rule-of-thirds guides while held; drag an edge or corner of the canvas
+//!                   to resize it, live: it snaps to 1:1, 4:3, 3:2, 16:9, 16:10, 5:4, 2:1, 21:9
+//!                   (either way round) and to its own ratio and edges; Shift drags freely,
+//!                   Esc cancels; let go to apply, one undo step for every layer)
 //! Undo / redo ..... Ctrl+Z / Ctrl+Shift+Z or Ctrl+Y  (strokes, fills and selection changes)
 //!                   (a ripple leaves the changed pixels: gold-pink for undo, cyan-violet for redo; a message at either end)
 //! Save ............ Ctrl+S  (lossless JPEG XL with all layers, system file dialog)
@@ -2196,6 +2200,7 @@ fn build_ui(gtk_app: &gtk::Application) {
                 _ if ctrl => return false,
                 gdk::Key::space => app.canvas.set_space(true),
                 gdk::Key::m => app.canvas.set_value_view(true), // key repeat is harmless
+                gdk::Key::n => app.canvas.set_frame_view(true), // (so is this one)
                 gdk::Key::Home => app.canvas.reset_view(),
                 gdk::Key::h => {
                     if !h_held.replace(true) {
@@ -2228,6 +2233,7 @@ fn build_ui(gtk_app: &gtk::Application) {
         Rc::new(move |k| match k {
             gdk::Key::space => app.canvas.set_space(false),
             gdk::Key::m => app.canvas.set_value_view(false),
+            gdk::Key::n => app.canvas.set_frame_view(false),
             gdk::Key::Shift_L | gdk::Key::Shift_R => app.canvas.set_shift(false),
             // Ctrl or Alt up ends a Ctrl+Alt+drag brush resize.
             gdk::Key::Control_L | gdk::Key::Control_R | gdk::Key::Alt_L | gdk::Key::Alt_R => app.canvas.end_resize(),
@@ -2334,7 +2340,7 @@ fn build_ui(gtk_app: &gtk::Application) {
                     }
                 }
                 gdk::Key::Escape => {
-                    if !app.canvas.cancel_transform() && !app.canvas.cancel_picking() {
+                    if !app.canvas.cancel_frame() && !app.canvas.cancel_transform() && !app.canvas.cancel_picking() {
                         return glib::Propagation::Proceed;
                     }
                 }

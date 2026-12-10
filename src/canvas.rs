@@ -14,7 +14,8 @@
 //!   polyline of frame-sized segments. This widget uses an EventControllerLegacy
 //!   and reads `Event::history()` (the samples compressed away, with their own
 //!   pressure) so every hardware sample reaches the stroke, in order.
-//!   Pen, mouse and middle-button pan share this one path.
+//!   Pen, mouse and middle-button pan share this one path. A gesture belongs to the device
+//!   (and pen end) that started it: other pointers cannot move, end or restart it.
 
 use crate::{
     doc::{self, Clip, LayerInfo, LayerStack, LiftError},
@@ -254,6 +255,8 @@ pub(crate) enum Mode {
     Resize,
     /// Dragging the centre handle of an effect that has one (zoom / spin blur, twirl...).
     Centre,
+    /// N held + dragging a canvas edge or corner: resizing the canvas (see `Frame`).
+    Frame,
 }
 
 /// A brush resize by dragging (Ctrl+Alt + press). The brush stays put at `anchor`; the pointer's
@@ -351,6 +354,15 @@ pub(crate) struct State {
     hint: Hint,
     /// Hold M: the canvas is shown as values only (brightness), see `draw_scene_valued`.
     value_view: ValueView,
+    /// Hold N: rule-of-thirds guides fade in over the canvas, and its edges can be dragged
+    /// (see `draw_frame`). `level` is how much of the guides shows.
+    frame_view: ValueView,
+    /// The canvas resize being dragged (N held + an edge or corner).
+    frame: Option<Frame>,
+    /// The edges under the pointer while N is held (as `Frame::hx`, `hy`).
+    frame_hover: Option<(i32, i32)>,
+    /// The canvas changed size: the dock (largest brush) and the title want to know.
+    canvas_resized: bool,
     /// The living background (backdrop.rs): None of its work runs during a gesture.
     backdrop: crate::backdrop::Backdrop,
     /// The frame clock's time of the frame being drawn (µs).
@@ -395,6 +407,16 @@ pub(crate) struct State {
     /// When a pen last said anything (`glib::monotonic_time`), 0 if never: a mouse that moves
     /// just after is not allowed to drag the cursor away from the pen.
     pen_seen: i64,
+    /// The device (and pen end) that started the running gesture: while it runs, nothing else
+    /// may move, end or restart it (a touchpad brushed by the palm, a mouse nudged beside the
+    /// tablet, the pointer events some drivers send next to the pen's own). None while idle.
+    owner: Option<Source>,
+    /// When the owner last said anything (`glib::monotonic_time`). An owner silent for longer than
+    /// `PEN_PRIORITY_US` has lost its release somewhere: another device's press may take over.
+    owner_seen: i64,
+    /// Time stamp (ms) of the newest sample given to the gesture, so a sample delivered twice or
+    /// out of order (it happens with coalesced history) never sends the stroke back in time.
+    last_sample_ms: u32,
     stroke: Option<Stroke>,
     pressure: f64,
     saved_id: u64,
@@ -402,6 +424,14 @@ pub(crate) struct State {
 
 /// One input sample in widget coordinates; pressure None = no pressure info (mouse).
 type Sample = (f64, f64, Option<f64>);
+
+/// Where an event comes from: a mouse-like pointer, or one end of one pen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Source {
+    pen: bool,
+    serial: u64,
+    eraser: bool,
+}
 
 /// The selection as GSK paths (canvas coordinates), so drawing it costs no tracing per frame.
 struct SelCache {
@@ -767,6 +797,173 @@ impl ValueView {
     }
 }
 
+/// A canvas resize in progress (N held, an edge or corner dragged). Nothing changes until it is
+/// let go; then every layer is cut or extended to `rect` as one undo step.
+#[derive(Clone, Copy)]
+struct Frame {
+    /// The edges that move: -1 the left / top one, 1 the right / bottom one, 0 neither.
+    hx: i32,
+    hy: i32,
+    /// The canvas point grabbed.
+    grab: (f64, f64),
+    /// The canvas as it will be (x0, y0, x1, y1), in the current canvas's coordinates.
+    rect: (i32, i32, i32, i32),
+    /// The ratio it snapped to ("original": the canvas's own), if it did.
+    snapped: Option<&'static str>,
+    /// When the drag began (`glib::monotonic_time`): the popup fades in from here.
+    born: i64,
+}
+
+/// Screen pixels from a canvas edge that still grab it while N is held.
+const FRAME_GRAB: f64 = 12.0;
+/// Screen pixels within which a dragged size snaps to a ratio, or an edge back to where it was.
+const FRAME_SNAP: f64 = 10.0;
+/// The ratios a canvas resize snaps to (besides the canvas's own).
+const FRAME_RATIOS: [(&str, f64); 15] = [
+    ("1:1", 1.0),
+    ("4:3", 4.0 / 3.0),
+    ("3:4", 3.0 / 4.0),
+    ("3:2", 3.0 / 2.0),
+    ("2:3", 2.0 / 3.0),
+    ("16:9", 16.0 / 9.0),
+    ("9:16", 9.0 / 16.0),
+    ("16:10", 16.0 / 10.0),
+    ("10:16", 10.0 / 16.0),
+    ("5:4", 5.0 / 4.0),
+    ("4:5", 4.0 / 5.0),
+    ("2:1", 2.0),
+    ("1:2", 0.5),
+    ("21:9", 21.0 / 9.0),
+    ("9:21", 9.0 / 21.0),
+];
+
+/// Snap a dragged canvas rect (only the moving edges, `hx` / `hy` as in `Frame`): an edge near
+/// where it was goes back there, and a size near a common ratio, or the canvas's own (`old`),
+/// takes it exactly. `tol` is in canvas pixels. Returns the rect and the ratio it took.
+fn snap_frame(rect: (i32, i32, i32, i32), hx: i32, hy: i32, old: (i32, i32), tol: f64) -> ((i32, i32, i32, i32), Option<&'static str>) {
+    let (mut x0, mut y0, mut x1, mut y1) = rect;
+    let (ow, oh) = old;
+    let near = |a: i32, b: i32| ((a - b) as f64).abs() <= tol;
+    match hx {
+        -1 if near(x0, 0) => x0 = 0,
+        1 if near(x1, ow) => x1 = ow,
+        _ => {}
+    }
+    match hy {
+        -1 if near(y0, 0) => y0 = 0,
+        1 if near(y1, oh) => y1 = oh,
+        _ => {}
+    }
+    let (w, h) = ((x1 - x0) as f64, (y1 - y0) as f64);
+    let own = ("original", ow as f64 / oh.max(1) as f64);
+    // (distance, ratio, width, height); the canvas's own ratio comes first and wins a tie.
+    let mut best: Option<(f64, &'static str, i32, i32)> = None;
+    for &(name, r) in std::iter::once(&own).chain(FRAME_RATIOS.iter()) {
+        let mut consider = |nw: f64, nh: f64| {
+            let (nw, nh) = (nw.round().max(1.0), nh.round().max(1.0));
+            let d = (nw - w).abs() + (nh - h).abs();
+            if d <= tol && best.map_or(true, |b| d < b.0 - 1e-9) {
+                best = Some((d, name, nw as i32, nh as i32));
+            }
+        };
+        if hx != 0 {
+            consider(h * r, h); // the width moves to fit the height
+        }
+        if hy != 0 {
+            consider(w, w / r); // the height moves to fit the width
+        }
+    }
+    let Some((_, name, nw, nh)) = best else { return ((x0, y0, x1, y1), None) };
+    match hx {
+        -1 => x0 = x1 - nw,
+        1 => x1 = x0 + nw,
+        _ => {}
+    }
+    match hy {
+        -1 => y0 = y1 - nh,
+        1 => y1 = y0 + nh,
+        _ => {}
+    }
+    ((x0, y0, x1, y1), Some(name))
+}
+
+/// Keep the moving edges of `rect` so the canvas is 1 to `io::MAX_DIM` pixels each way.
+fn clamp_frame(rect: (i32, i32, i32, i32), hx: i32, hy: i32) -> (i32, i32, i32, i32) {
+    let max = crate::io::MAX_DIM as i32;
+    let (mut x0, mut y0, mut x1, mut y1) = rect;
+    match hx {
+        -1 => x0 = x0.clamp(x1 - max, x1 - 1),
+        1 => x1 = x1.clamp(x0 + 1, x0 + max),
+        _ => {}
+    }
+    match hy {
+        -1 => y0 = y0.clamp(y1 - max, y1 - 1),
+        1 => y1 = y1.clamp(y0 + 1, y0 + max),
+        _ => {}
+    }
+    (x0, y0, x1, y1)
+}
+
+/// `a` with `b` taken out, as up to four rectangles (x0, y0, x1, y1).
+fn rect_minus(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> Vec<(f64, f64, f64, f64)> {
+    let mut out = Vec::new();
+    let mut push = |r: (f64, f64, f64, f64)| {
+        if r.2 > r.0 && r.3 > r.1 {
+            out.push(r);
+        }
+    };
+    let (iy0, iy1) = (a.1.max(b.1), a.3.min(b.3));
+    push((a.0, a.1, a.2, b.1.min(a.3))); // above
+    push((a.0, b.3.max(a.1), a.2, a.3)); // below
+    if iy1 > iy0 {
+        push((a.0, iy0, b.0.min(a.2), iy1)); // left
+        push((b.2.max(a.0), iy0, a.2, iy1)); // right
+    }
+    out
+}
+
+/// A size's ratio in words: "16:9" when it reduces to small numbers, else "1.78:1".
+fn ratio_words(w: i32, h: i32) -> String {
+    fn gcd(a: i32, b: i32) -> i32 {
+        if b == 0 { a.max(1) } else { gcd(b, a % b) }
+    }
+    let g = gcd(w, h);
+    if w / g <= 32 && h / g <= 32 {
+        format!("{}:{}", w / g, h / g)
+    } else {
+        format!("{:.2}:1", w as f64 / h.max(1) as f64)
+    }
+}
+
+/// The system cursor for dragging something along screen direction (dx, dy).
+fn arrow_cursor(dx: f64, dy: f64) -> &'static str {
+    let deg = dy.atan2(dx).to_degrees().rem_euclid(180.0);
+    if deg < 22.5 || deg >= 157.5 {
+        "ew-resize"
+    } else if deg < 67.5 {
+        "nwse-resize"
+    } else if deg < 112.5 {
+        "ns-resize"
+    } else {
+        "nesw-resize"
+    }
+}
+
+/// One straight line between screen points `width` px wide (as an edge of `line_loop`).
+fn line(snap: &gtk::Snapshot, a: (f64, f64), b: (f64, f64), width: f32, color: &gdk::RGBA) {
+    let (dx, dy) = ((b.0 - a.0) as f32, (b.1 - a.1) as f32);
+    let len = dx.hypot(dy);
+    if len < 0.5 {
+        return;
+    }
+    snap.save();
+    snap.translate(&graphene::Point::new(a.0 as f32, a.1 as f32));
+    snap.rotate(dy.atan2(dx).to_degrees());
+    let h = width * 0.5;
+    snap.append_color(color, &graphene::Rect::new(-h, -h, len + width, width));
+    snap.restore();
+}
+
 /// The off-screen direction hint's state (see `draw_offscreen_hint`).
 #[derive(Clone, Copy, Default)]
 struct Hint {
@@ -994,6 +1191,10 @@ impl State {
             pulses_on_gpu: false,
             hint: Hint::default(),
             value_view: ValueView::default(),
+            frame_view: ValueView::default(),
+            frame: None,
+            frame_hover: None,
+            canvas_resized: false,
             backdrop: crate::backdrop::Backdrop::new(),
             frame_us: 0,
             xform_glint: RefCell::new(None),
@@ -1020,6 +1221,9 @@ impl State {
             inside: false,
             hover_eraser: false,
             pen_seen: 0,
+            owner: None,
+            owner_seen: 0,
+            last_sample_ms: 0,
             stroke: None,
             pressure: 0.0,
             saved_id,
@@ -1437,6 +1641,19 @@ impl State {
             }
             1 if !self.space && self.transform.is_some() => self.begin_xform_drag(x, y),
             1 if self.picking && !self.space => { self.pick_at(x, y); },
+            // N held: an edge or corner resizes the canvas; elsewhere a press does nothing (it is
+            // a way of looking, not of drawing).
+            1 if self.frame_view.held && !self.space => {
+                if let Some((hx, hy)) = self.frame_hit(x, y) {
+                    self.view.settle();
+                    let (w, h) = (self.doc.width(), self.doc.height());
+                    let born = glib::monotonic_time();
+                    self.frame = Some(Frame { hx, hy, grab: self.view.to_canvas(x, y), rect: (0, 0, w, h), snapped: None, born });
+                    self.mode = Mode::Frame;
+                    self.button = button;
+                    self.frame_drag(x, y);
+                }
+            }
             1 if !self.space && self.selecting => {
                 self.lasso.clear();
                 self.lasso.push(self.view.to_canvas(x, y));
@@ -1493,6 +1710,7 @@ impl State {
         match self.mode {
             Mode::Idle | Mode::Resize => {}
             Mode::Centre => self.centre_drag(x, y),
+            Mode::Frame => self.frame_drag(x, y),
             Mode::Draw => {
                 let State { doc, view, stroke, pressure, .. } = self;
                 if let Some(s) = stroke.as_mut() {
@@ -1544,9 +1762,13 @@ impl State {
         let (was_draw, was_lasso, was_xform) = (self.mode == Mode::Draw, self.mode == Mode::Lasso, self.mode == Mode::Xform);
         let was_resize = self.mode == Mode::Resize;
         let was_centre = self.mode == Mode::Centre;
+        let was_frame = self.mode == Mode::Frame;
         self.mode = Mode::Idle;
         if was_centre {
             return false; // (the handle stays where it was let go)
+        }
+        if was_frame {
+            return self.apply_frame();
         }
         // GPU brush results are read back asynchronously: write the last ones into the document
         // before `end_stroke` turns what changed into a history step.
@@ -1596,7 +1818,11 @@ impl State {
     fn drop_stale_gesture(&mut self, pressure: Option<f64>, held: bool) -> bool {
         let stale = match (self.mode, pressure) {
             (Mode::Idle, _) => false,
-            (Mode::Draw | Mode::Lasso | Mode::Xform | Mode::Resize | Mode::Centre, Some(p)) => p <= 0.0, // pen: no pressure = tip is not touching
+            // Pen: no pressure and no button = the tip is not touching. Pressure alone is not
+            // enough: a light stroke can read 0 for a sample or two while the tip is down, and
+            // ending the stroke there would cut it (the rest of the line never drawn). Some
+            // drivers never set the button mask for a pen: then pressure decides, as before.
+            (Mode::Draw | Mode::Lasso | Mode::Xform | Mode::Resize | Mode::Centre | Mode::Frame, Some(p)) => p <= 0.0 && !held,
             (Mode::Pan, Some(_)) => false,     // pen barrel-button pan: pressure says nothing
             (_, None) => !held,                // mouse: the button mask is reliable
         };
@@ -1608,6 +1834,216 @@ impl State {
     }
 
     // ---- transform tool -----------------------------------------------------
+
+    // ---- canvas frame (hold N) -------------------------------------------------
+
+    /// The canvas edges near screen point (x, y), as `Frame::hx`, `hy`; None if neither.
+    fn frame_hit(&self, x: f64, y: f64) -> Option<(i32, i32)> {
+        let (cx, cy) = self.view.to_canvas(x, y);
+        let (w, h) = (self.doc.width() as f64, self.doc.height() as f64);
+        let tol = FRAME_GRAB / self.view.zoom.max(1e-6);
+        if cx < -tol || cy < -tol || cx > w + tol || cy > h + tol {
+            return None;
+        }
+        let pick = |c: f64, size: f64| {
+            let (a, b) = (c.abs(), (c - size).abs());
+            if a <= tol && a <= b {
+                -1
+            } else if b <= tol {
+                1
+            } else {
+                0
+            }
+        };
+        let (hx, hy) = (pick(cx, w), pick(cy, h));
+        (hx != 0 || hy != 0).then_some((hx, hy))
+    }
+
+    /// The arrows for dragging edges (hx, hy), the way they move on screen (a rolled or mirrored
+    /// view gets the right ones).
+    fn frame_cursor(&self, hx: i32, hy: i32) -> &'static str {
+        let (w, h) = (self.doc.width() as f64, self.doc.height() as f64);
+        let (dx, dy) = self.view.lin(hx as f64 * w.max(1.0), hy as f64 * h.max(1.0));
+        arrow_cursor(dx, dy)
+    }
+
+    /// The pointer moved while an edge is dragged: the new canvas follows it, snapping (unless
+    /// Shift is held) to common ratios, the canvas's own, and the edges where they were.
+    fn frame_drag(&mut self, x: f64, y: f64) {
+        let Some(mut f) = self.frame else { return };
+        let (cx, cy) = self.view.to_canvas(x, y);
+        let (dx, dy) = ((cx - f.grab.0).round() as i32, (cy - f.grab.1).round() as i32);
+        let (w, h) = (self.doc.width(), self.doc.height());
+        let mut r = (0, 0, w, h);
+        match f.hx {
+            -1 => r.0 += dx,
+            1 => r.2 += dx,
+            _ => {}
+        }
+        match f.hy {
+            -1 => r.1 += dy,
+            1 => r.3 += dy,
+            _ => {}
+        }
+        let r = clamp_frame(r, f.hx, f.hy);
+        let (r, snapped) = if self.shift { (r, None) } else { snap_frame(r, f.hx, f.hy, (w, h), FRAME_SNAP / self.view.zoom.max(1e-6)) };
+        f.rect = clamp_frame(r, f.hx, f.hy);
+        f.snapped = snapped;
+        self.frame = Some(f);
+    }
+
+    /// The drag was let go: resize the canvas to it (one undo step). True if it changed.
+    fn apply_frame(&mut self) -> bool {
+        let Some(f) = self.frame.take() else { return false };
+        let (x0, y0, x1, y1) = f.rect;
+        if !self.doc.resize_canvas(x0, y0, x1 - x0, y1 - y0) {
+            return false;
+        }
+        self.after_canvas_resize();
+        self.update_hover();
+        let (w, h) = (x1 - x0, y1 - y0);
+        self.say(&format!("Canvas {w} × {h} ({})", ratio_words(w, h)));
+        true
+    }
+
+    /// After the canvas changed size (a resize, or its undo / redo): the view moves so the
+    /// picture stays where it was on screen, and what belonged to the old size is dropped.
+    /// Does nothing if the last step did not move the canvas.
+    fn after_canvas_resize(&mut self) {
+        let Some((dx, dy)) = self.doc.take_canvas_shift() else { return };
+        // An old canvas point p is p + (dx, dy) now: offset' + lin(p + d) = offset + lin(p).
+        let (cw, ch) = (self.doc.width() as f64, self.doc.height() as f64);
+        self.view.set_canvas(cw, ch); // (zoom limits follow the canvas size)
+        let (lx, ly) = self.view.lin(dx as f64, dy as f64);
+        let (ox, oy) = (self.view.ox - lx, self.view.oy - ly);
+        self.view.set_offset(ox, oy);
+        self.fit = false;
+        self.tile_cache.clear();
+        self.sel_cache = None;
+        self.pulses.clear();
+        self.lasso.clear();
+        self.frame = None;
+        self.canvas_resized = true;
+    }
+
+    /// Hold N: thirds over the canvas (or over the canvas a drag is making), the edge a press
+    /// would grab lit, and while dragging, the parts cut off dimmed, the new room tinted, and a
+    /// card by the pointer with the size and ratio.
+    fn draw_frame(&mut self, snap: &gtk::Snapshot, label: &gtk::pango::Layout, widget: (i32, i32)) {
+        self.frame_view.step(glib::monotonic_time());
+        let t = if self.frame.is_some() { 1.0 } else { smoothstep(self.frame_view.level) };
+        if t <= 0.0 {
+            return;
+        }
+        let rgba = |(r, g, b): (f32, f32, f32), a: f32| gdk::RGBA::new(r, g, b, a);
+        let (black, white) = ((0.0, 0.0, 0.0), (1.0, 1.0, 1.0));
+        let v = self.view;
+        let (ow, oh) = (self.doc.width(), self.doc.height());
+        let rect = self.frame.map_or((0, 0, ow, oh), |f| f.rect);
+        let (x0, y0, x1, y1) = (rect.0 as f64, rect.1 as f64, rect.2 as f64, rect.3 as f64);
+        snap.push_opacity(t as f64);
+
+        if self.frame.is_some() {
+            // In canvas coordinates: the camera's own transform (screen = offset + R * S * canvas).
+            snap.save();
+            snap.translate(&graphene::Point::new(v.ox as f32, v.oy as f32));
+            snap.rotate(v.angle as f32);
+            snap.scale(v.sx() as f32, v.sy() as f32);
+            let (old, new) = ((0.0, 0.0, ow as f64, oh as f64), (x0, y0, x1, y1));
+            let fill = |r: (f64, f64, f64, f64), c: &gdk::RGBA| {
+                snap.append_color(c, &graphene::Rect::new(r.0 as f32, r.1 as f32, (r.2 - r.0) as f32, (r.3 - r.1) as f32));
+            };
+            for r in rect_minus(old, new) {
+                fill(r, &rgba(black, 0.6)); // cut off
+            }
+            for r in rect_minus(new, old) {
+                fill(r, &rgba(ACCENT, 0.22)); // new, blank room
+            }
+            snap.restore();
+        }
+
+        let p = |x: f64, y: f64| v.to_screen(x, y);
+        // The thirds: a dark line under a light one, so they read on any picture.
+        for i in 1..=2 {
+            let f = i as f64 / 3.0;
+            let (gx, gy) = (x0 + (x1 - x0) * f, y0 + (y1 - y0) * f);
+            for (wid, c) in [(3.0, rgba(black, 0.35)), (1.0, rgba(white, 0.85))] {
+                line(snap, p(gx, y0), p(gx, y1), wid, &c);
+                line(snap, p(x0, gy), p(x1, gy), wid, &c);
+            }
+        }
+        let outline = [p(x0, y0), p(x1, y0), p(x1, y1), p(x0, y1)];
+        line_loop(snap, &outline, 3.0, None, &rgba(black, 0.6));
+        line_loop(snap, &outline, 1.0, None, &rgba(white, 0.95));
+        // The edges a press grabs (or is dragging), lit.
+        if let Some((hx, hy)) = self.frame.map(|f| (f.hx, f.hy)).or(self.frame_hover) {
+            let lit = rgba(ACCENT, 1.0);
+            match hx {
+                -1 => line(snap, outline[0], outline[3], 3.0, &lit),
+                1 => line(snap, outline[1], outline[2], 3.0, &lit),
+                _ => {}
+            }
+            match hy {
+                -1 => line(snap, outline[0], outline[1], 3.0, &lit),
+                1 => line(snap, outline[3], outline[2], 3.0, &lit),
+                _ => {}
+            }
+        }
+
+        // The card: by the pointer while dragging, else a hint at the bottom.
+        let dim = "#9aa0a6";
+        let accent = hex(ACCENT);
+        let markup = match self.frame {
+            Some(f) => {
+                let (w, h) = (rect.2 - rect.0, rect.3 - rect.1);
+                let ratio = match f.snapped {
+                    Some("original") => format!("<span foreground=\"{accent}\">{} · original</span>", ratio_words(w, h)),
+                    Some(name) => format!("<span foreground=\"{accent}\">{name}</span>"),
+                    None => ratio_words(w, h),
+                };
+                let delta = |d: i32| if d == 0 { "±0".to_string() } else { format!("{d:+}") };
+                format!(
+                    "<b>{w} × {h}</b>   {ratio}\n<span size=\"small\" foreground=\"{dim}\">was {ow} × {oh} ({}, {}) · Shift: no snap · Esc: cancel</span>",
+                    delta(w - ow),
+                    delta(h - oh),
+                )
+            }
+            None => format!(
+                "<b>{ow} × {oh}</b>   {}\n<span size=\"small\" foreground=\"{dim}\">drag an edge or corner to resize the canvas</span>",
+                ratio_words(ow, oh)
+            ),
+        };
+        label.set_markup(&markup);
+        let (tw, th) = label.pixel_size();
+        let pad = 10.0_f32;
+        let (cw, ch) = (tw as f32 + 2.0 * pad, th as f32 + 2.0 * pad);
+        let (ww, wh) = (widget.0 as f32, widget.1 as f32);
+        let (bx, by, appear) = match self.frame {
+            Some(f) => {
+                let (px, py) = (self.pointer.0 as f32, self.pointer.1 as f32);
+                let mut bx = px + 18.0;
+                if bx + cw > ww - 4.0 {
+                    bx = px - 18.0 - cw; // (flipped to the other side near the window's edge)
+                }
+                let mut by = py + 18.0;
+                if by + ch > wh - 4.0 {
+                    by = py - 18.0 - ch;
+                }
+                let appear = smoothstep((glib::monotonic_time() - f.born) as f32 / NOTICE_IN_US as f32);
+                (bx.clamp(4.0, (ww - cw - 4.0).max(4.0)), by.clamp(4.0, (wh - ch - 4.0).max(4.0)), appear)
+            }
+            None => (((ww - cw) * 0.5).max(4.0), wh - ch - 28.0 + (1.0 - t) * 8.0, 1.0),
+        };
+        snap.push_opacity(appear as f64);
+        let r = graphene::Rect::new(bx.round(), by.round(), cw, ch);
+        card(snap, r, 10.0);
+        snap.save();
+        snap.translate(&graphene::Point::new(r.x() + pad, r.y() + pad));
+        snap.append_layout(label, &rgba(white, 1.0));
+        snap.restore();
+        snap.pop();
+        snap.pop();
+    }
 
     /// Shows `text` for a moment, in a small panel near the top of the window.
     fn say(&mut self, text: &str) {
@@ -1776,8 +2212,15 @@ impl State {
 
     /// Looks again at what the pointer is over. True if that changed (the cursor follows it).
     fn update_hover(&mut self) -> bool {
+        let frame = if self.frame_view.held && self.inside && self.transform.is_none() && !self.effect_active {
+            self.frame_hit(self.pointer.0, self.pointer.1)
+        } else {
+            None
+        };
+        let frame_changed = frame != self.frame_hover;
+        self.frame_hover = frame;
         if self.transform.is_none() {
-            return false;
+            return frame_changed;
         }
         let hit = if self.inside { self.hit_test(self.pointer.0, self.pointer.1) } else { Hit::Body };
         let Some(t) = self.transform.as_mut() else { return false };
@@ -2189,6 +2632,9 @@ impl State {
     fn cursor_spec(&self) -> Option<(f64, f64, i32, f64)> {
         if !self.inside || self.space || self.picking || self.mode == Mode::Pan || self.transform.is_some() {
             return None;
+        }
+        if self.frame_view.held || self.mode == Mode::Frame {
+            return None; // (the system cursor shows what a press would grab)
         }
         if self.effect_active && self.effect_centre.is_some() {
             return None; // (the system crosshair points at where the centre would go)
@@ -3972,7 +4418,7 @@ mod imp {
                     st.expire_pulses(now);
                     // (the eyedropper's overlay fades in over its first moments)
                     let fading = st.picking && (st.picking_since == 0 || (now - st.picking_since) as f32 / 1_000_000.0 < PICKER_FADE_IN + 0.05);
-                    let animate = st.doc.selection().is_active() || st.transform.is_some() || st.notice.is_some() || !st.pulses.is_empty() || fading || st.hint.live || st.value_view.moving() || st.mode == Mode::Resize;
+                    let animate = st.doc.selection().is_active() || st.transform.is_some() || st.notice.is_some() || !st.pulses.is_empty() || fading || st.hint.live || st.value_view.moving() || st.frame_view.moving() || matches!(st.mode, Mode::Resize | Mode::Frame);
                     (animate || gliding, pumped, resized, st.inside, st.backdrop.running())
                 };
                 if resized {
@@ -4053,6 +4499,10 @@ mod imp {
             st.draw_pulses(snapshot);
             st.draw_offscreen_hint(snapshot, (w, h));
             st.draw_effect_centre(snapshot);
+            if st.frame_view.held || st.frame_view.moving() || st.frame.is_some() {
+                let label = obj.create_pango_layout(None);
+                st.draw_frame(snapshot, &label, (w, h));
+            }
             if st.transform.is_some() {
                 let hud = obj.create_pango_layout(None);
                 st.draw_transform(snapshot, &hud, (w, h));
@@ -4166,6 +4616,7 @@ mod imp {
             let tool = ev.device_tool();
             let pen = tool.is_some();
             let eraser = tool.as_ref().map_or(false, |t| t.tool_type() == gdk::DeviceToolType::Eraser);
+            let source = Source { pen, serial: tool.as_ref().map_or(0, |t| t.serial()), eraser };
 
             // Surface -> widget offset, computed once per event and applied to the history too.
             let pos = ev.position().map(|(sx, sy)| {
@@ -4177,7 +4628,7 @@ mod imp {
             let mut committed = false;
             let mut cursor_changed = false;
             let mut view_changed = false;
-            let tool_changed;
+            let mut tool_changed;
             let mut color_request = None;
             let mut right_hold_generation = None;
             let mut finish_right_pick = false;
@@ -4186,6 +4637,29 @@ mod imp {
             {
                 let mut st = self.state.borrow_mut();
                 let now = glib::monotonic_time();
+                if st.mode == Mode::Idle {
+                    st.owner = None;
+                }
+                // A gesture belongs to the device that started it. Events from anything else (a
+                // touchpad touched by the palm, a mouse beside the tablet, the plain pointer events
+                // some tablet drivers send alongside the pen's) would make the stroke jump to
+                // that other pointer's position and back: a straight line across the canvas.
+                if st.owner.is_some_and(|o| o != source) {
+                    let owner_alive = now - st.owner_seen < PEN_PRIORITY_US;
+                    if ty != E::ButtonPress || owner_alive {
+                        return glib::Propagation::Proceed;
+                    }
+                    // The owner has gone quiet and someone else presses: its release was lost.
+                    // End its gesture so the new press works (the canvas would stay stuck).
+                    let b = st.button;
+                    if st.release(b) {
+                        committed = true;
+                    }
+                    st.owner = None;
+                }
+                if st.owner.is_some() {
+                    st.owner_seen = now;
+                }
                 if pen {
                     st.pen_seen = now;
                 } else if matches!(ty, E::MotionNotify | E::EnterNotify | E::LeaveNotify)
@@ -4287,12 +4761,35 @@ mod imp {
                             }
                             let (dx, dy) = (wx - sx, wy - sy);
                             let mut samples: Vec<Sample> = Vec::new();
-                            if matches!(st.mode, Mode::Draw | Mode::Lasso) {
-                                // GDK's axis array: [1] = x, [2] = y, [5] = pressure (surface coords).
+                            let gesture = matches!(st.mode, Mode::Draw | Mode::Lasso);
+                            if gesture {
+                                // GDK's axis array is indexed by `AxisUse`: [1] = x, [2] = y,
+                                // [5] = pressure (surface coords). Only the axes named in `flags`
+                                // hold anything: the rest are 0, and reading them as a position
+                                // would put a sample in the canvas's corner (a jump there and back).
+                                let xy = gdk::AxisFlags::X | gdk::AxisFlags::Y;
                                 for tc in ev.history() {
+                                    let flags = tc.flags();
+                                    if !flags.contains(xy) || tc.time() < st.last_sample_ms {
+                                        continue;
+                                    }
                                     let a = tc.axes();
-                                    samples.push((a[1] + dx, a[2] + dy, pen.then(|| a[5])));
+                                    if !(a[1].is_finite() && a[2].is_finite()) {
+                                        continue;
+                                    }
+                                    let p = pen.then(|| {
+                                        if flags.contains(gdk::AxisFlags::PRESSURE) && a[5].is_finite() {
+                                            a[5].clamp(0.0, 1.0)
+                                        } else {
+                                            pressure_now().unwrap_or(0.5)
+                                        }
+                                    });
+                                    st.last_sample_ms = tc.time();
+                                    samples.push((a[1] + dx, a[2] + dy, p));
                                 }
+                            }
+                            if gesture {
+                                st.last_sample_ms = st.last_sample_ms.max(ev.time());
                             }
                             samples.push((wx, wy, pressure_now()));
                             let was_panning = st.mode == Mode::Pan;
@@ -4323,6 +4820,11 @@ mod imp {
                                 }
                             } else {
                                 st.press(b.button(), wx, wy, pressure_now(), eraser);
+                            }
+                            if st.mode != Mode::Idle && st.owner.is_none() {
+                                st.owner = Some(source);
+                                st.owner_seen = now;
+                                st.last_sample_ms = ev.time();
                             }
                             cursor_changed = true;
                             // A short right-click opens the colour wheel on release. Holding it
@@ -4363,6 +4865,10 @@ mod imp {
                     cursor_changed = true;
                 }
                 tool_changed = before != (st.color, st.picking, st.tool, st.selecting, st.doc.layer_count(), st.hover_eraser);
+                if std::mem::take(&mut st.canvas_resized) {
+                    tool_changed = true; // (the largest brush follows the canvas size)
+                    view_changed = true; // (the zoom, as a share of "fit", too)
+                }
                 resized = was_resizing || st.mode == Mode::Resize; // the size may have changed
                 centre_moved = st.centre_moved.take();
             }
@@ -4749,6 +5255,8 @@ impl InkCanvas {
                 _ if st.picking => "crosshair",
                 _ if st.effect_active && st.effect_centre.is_some() => "crosshair",
                 _ if st.transform.is_some() => st.transform_cursor(),
+                (Mode::Frame, _) => st.frame.map_or("default", |f| st.frame_cursor(f.hx, f.hy)),
+                _ if st.frame_view.held => st.frame_hover.map_or("default", |(hx, hy)| st.frame_cursor(hx, hy)),
                 _ => "none",
             }
         };
@@ -4764,6 +5272,7 @@ impl InkCanvas {
             let idle = st.mode == Mode::Idle; // (mid-stroke the history is locked: not "the end")
             let stamp = st.doc.render_structure_stamp();
             let changed = st.doc.undo();
+            st.after_canvas_resize();
             let restacked = st.restacked(stamp);
             // The message comes as soon as the last step is undone, not on the next press.
             if changed {
@@ -4784,6 +5293,9 @@ impl InkCanvas {
         if restacked {
             self.refresh_cursor();
         }
+        if std::mem::take(&mut self.imp().state.borrow_mut().canvas_resized) {
+            self.notify_view_changed();
+        }
         self.queue_draw();
         if changed {
             self.notify_changed();
@@ -4802,6 +5314,7 @@ impl InkCanvas {
             let idle = st.mode == Mode::Idle;
             let stamp = st.doc.render_structure_stamp();
             let changed = st.doc.redo();
+            st.after_canvas_resize();
             let restacked = st.restacked(stamp);
             if changed {
                 st.pulse_changes(true);
@@ -4823,6 +5336,38 @@ impl InkCanvas {
             st.value_view.held = held;
         }
         self.queue_draw();
+    }
+
+    /// N held (or let go): rule-of-thirds guides over the canvas, whose edges can then be
+    /// dragged to resize it. A resize being dragged carries on until it is let go.
+    pub fn set_frame_view(&self, held: bool) {
+        {
+            let mut st = self.imp().state.borrow_mut();
+            if st.frame_view.held == held {
+                return;
+            }
+            st.frame_view.held = held;
+            st.update_hover();
+        }
+        self.refresh_cursor();
+        self.queue_draw();
+    }
+
+    /// Esc during a canvas resize drag: the canvas stays as it was. False if none is running.
+    pub fn cancel_frame(&self) -> bool {
+        {
+            let mut st = self.imp().state.borrow_mut();
+            if st.mode != Mode::Frame {
+                return false;
+            }
+            st.mode = Mode::Idle;
+            st.frame = None;
+            st.owner = None;
+            st.update_hover();
+        }
+        self.refresh_cursor();
+        self.queue_draw();
+        true
     }
 
     pub fn set_space(&self, held: bool) {
@@ -5406,8 +5951,12 @@ impl InkCanvas {
                 let (x, y) = st.pointer;
                 st.xform_drag(x, y);
             }
+            if st.mode == Mode::Frame {
+                let (x, y) = st.pointer;
+                st.frame_drag(x, y); // Shift: no snapping
+            }
         }
-        if self.is_transforming() {
+        if self.is_transforming() || self.imp().state.borrow().mode == Mode::Frame {
             self.queue_draw();
         }
     }
@@ -6136,6 +6685,33 @@ impl InkCanvas {
         self.notify_changed();
         self.notify_tool_changed(); // the largest brush follows the canvas size
         crate::perf::trim_memory_soon(); // give the old drawing's memory back to the OS
+    }
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::{clamp_frame, ratio_words, rect_minus, snap_frame};
+
+    #[test]
+    fn a_dragged_edge_snaps_to_common_ratios_and_the_canvas_own() {
+        // Right edge of a 1000 x 1000 canvas dragged to 1772: 16:9 is 1778 wide.
+        assert_eq!(snap_frame((0, 0, 1772, 1000), 1, 0, (1000, 1000), 10.0), ((0, 0, 1778, 1000), Some("16:9")));
+        // Far from any ratio: left alone.
+        assert_eq!(snap_frame((0, 0, 1700, 1000), 1, 0, (1000, 1000), 10.0), ((0, 0, 1700, 1000), None));
+        // The top edge of a 1600 x 900 canvas: back to its own ratio (it wins over 16:9, the same).
+        assert_eq!(snap_frame((0, 5, 1600, 900), 0, -1, (1600, 900), 10.0), ((0, 0, 1600, 900), Some("original")));
+        // A corner: whichever side moves less.
+        assert_eq!(snap_frame((-3, 0, 1000, 1004), -1, 1, (800, 600), 10.0).1, Some("1:1"));
+    }
+
+    #[test]
+    fn frames_stay_at_least_one_pixel_and_rects_subtract() {
+        assert_eq!(clamp_frame((50, 0, 40, 10), -1, 0), (39, 0, 40, 10));
+        assert_eq!(rect_minus((0.0, 0.0, 10.0, 10.0), (0.0, 0.0, 10.0, 10.0)), vec![]);
+        let parts = rect_minus((0.0, 0.0, 10.0, 10.0), (2.0, 2.0, 8.0, 8.0));
+        assert_eq!(parts.iter().map(|r| (r.2 - r.0) * (r.3 - r.1)).sum::<f64>(), 64.0);
+        assert_eq!(ratio_words(1920, 1080), "16:9");
+        assert_eq!(ratio_words(1921, 1080), "1.78:1");
     }
 }
 

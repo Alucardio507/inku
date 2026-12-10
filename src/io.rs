@@ -6,13 +6,16 @@
 //!   white paper, so every JPEG XL viewer shows it. Next to it sits one extra box, `inkl`
 //!   (readers that do not know a box skip it), holding the layers: for each layer its name,
 //!   visibility, lock and opacity, its colours as a lossless JPEG XL image and, if it has any
-//!   transparency, its alpha as a second lossless JPEG XL image (grey). Nothing but plain
-//!   3-channel images ever goes through the encoder. Opening a file with that box brings the
+//!   transparency, its alpha as a second lossless JPEG XL image (1-channel grey; files from
+//!   before that stored it as 3-channel grey RGB, and both open). Only plain RGB or grey images
+//!   ever go through the encoder, never an alpha channel. Opening a file with that box brings the
 //!   layers back; any other JPEG XL image opens as a single layer.
 //!
 //! Save pipeline (all in memory until the very last step):
-//!   1. encode the picture and every layer losslessly with libjxl
-//!   2. decode all of it again, from the finished bytes, and compare every pixel and property
+//!   1. encode the picture and every layer losslessly with libjxl, or reuse the blobs of the
+//!      last save / open for what has not changed (found by a fingerprint of the pixels)
+//!   2. decode every image again (fresh or reused alike) and compare every pixel, then parse
+//!      the finished container as an opener would and compare every property
 //!   3. write to a temporary file next to the target, fsync it
 //!   4. read the temporary file back and compare it byte for byte
 //!   5. atomically rename it over the target (the old file stays intact until this instant)
@@ -203,12 +206,15 @@ fn speed_for(pixels: u64) -> EncoderSpeed {
     }
 }
 
-/// Encode losslessly: `rgb` is tightly packed RGB8, w*h*3 bytes.
-fn encode_jxl(rgb: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
+/// Encode losslessly: `px` is tightly packed RGB8 (w*h*3 bytes) or, with `grey`, one grey byte
+/// per pixel (w*h bytes; a third of the work for the encoder, the decoder and the verify).
+fn encode_jxl(px: &[u8], w: u32, h: u32, grey: bool) -> Result<Vec<u8>, String> {
+    use jpegxl_rs::encode::{ColorEncoding, EncoderFrame};
     if w == 0 || h == 0 || w > MAX_DIM || h > MAX_DIM {
         return Err(format!("image size {w}x{h} is not supported (maximum {MAX_DIM}x{MAX_DIM})"));
     }
-    if expected_len(w, h, 3) != Some(rgb.len()) {
+    let channels: u32 = if grey { 1 } else { 3 };
+    if expected_len(w, h, channels as usize) != Some(px.len()) {
         return Err("internal error: pixel buffer has the wrong size".into());
     }
     // libjxl's own thread pool: one worker per core (without a runner it encodes on one thread).
@@ -218,9 +224,25 @@ fn encode_jxl(rgb: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
         .lossless(true)
         .uses_original_profile(true)
         .speed(speed_for(w as u64 * h as u64))
+        .color_encoding(if grey { ColorEncoding::SrgbLuma } else { ColorEncoding::Srgb })
         .build()
         .map_err(|e| format!("could not start the JPEG XL encoder: {e}"))?;
-    enc.encode::<u8>(rgb, w, h).map_err(|e| format!("JPEG XL encoding failed: {e}"))
+    enc.encode_frame(&EncoderFrame::new(px).num_channels(channels), w, h)
+        .map_err(|e| format!("JPEG XL encoding failed: {e}"))
+}
+
+/// Decode a layer's colours and (if it has one) its alpha side by side: the alpha decode is small
+/// and libjxl does not keep every core busy on one image, so this costs no extra time or memory.
+fn decode_pair(colours: &[u8], alpha: &[u8]) -> (Result<Decoded, String>, Option<Result<Decoded, String>>) {
+    if alpha.is_empty() {
+        return (decode_jxl(colours), None);
+    }
+    std::thread::scope(|s| {
+        let a = s.spawn(|| decode_jxl(alpha));
+        let c = decode_jxl(colours);
+        let a = a.join().unwrap_or_else(|_| Err("the JPEG XL decoder failed".into()));
+        (c, Some(a))
+    })
 }
 
 /// Pixels as the decoder produced them: `channels` interleaved u8 values per pixel.
@@ -347,7 +369,7 @@ fn over_white(rgba: &[u8]) -> Vec<u8> {
 }
 
 /// A layer's pixels as plain RGB images: its colours (straight, zero where nothing shows) and,
-/// unless it is fully opaque, its alpha as grey RGB.
+/// unless it is fully opaque, its alpha as grey (one byte per pixel).
 fn split_layer(rgba: &[u8]) -> (Vec<u8>, Option<Vec<u8>>) {
     use std::sync::atomic::{AtomicBool, Ordering};
     let mut rgb = vec![0u8; rgba.len() / 4 * 3];
@@ -369,12 +391,11 @@ fn split_layer(rgba: &[u8]) -> (Vec<u8>, Option<Vec<u8>>) {
     if all_opaque.load(Ordering::Relaxed) {
         return (rgb, None);
     }
-    let mut alpha = vec![0u8; rgba.len() / 4 * 3];
-    crate::compute::par_chunks(&mut alpha, PAR_PIXELS * 3, |chunk, dst| {
+    let mut alpha = vec![0u8; rgba.len() / 4];
+    crate::compute::par_chunks(&mut alpha, PAR_PIXELS, |chunk, dst| {
         let first = chunk * PAR_PIXELS;
-        for (k, o) in dst.chunks_exact_mut(3).enumerate() {
-            let a = rgba[(first + k) * 4 + 3];
-            o.copy_from_slice(&[a, a, a]);
+        for (k, o) in dst.iter_mut().enumerate() {
+            *o = rgba[(first + k) * 4 + 3];
         }
     });
     (rgb, Some(alpha))
@@ -474,6 +495,86 @@ struct Blobs {
     alpha: Vec<u8>,
 }
 
+// ---- reusing unchanged layers -------------------------------------------------------------------
+
+/// The encoded layers of the last successful save or open. A save looks here before compressing
+/// a layer: a candidate is only ever used after it has been decoded and compared pixel by pixel
+/// with the layer, exactly like a freshly encoded one. So a stale or wrong entry can cost a
+/// wasted decode, never a wrong file. Saving after changing one layer of many then compresses
+/// only that layer.
+struct BlobCache {
+    w: u32,
+    h: u32,
+    /// Per layer index: the fingerprint of the straight RGBA it was saved from (`None` when it
+    /// came from opening a file: then it is tried for the layer at the same index), and its blobs.
+    layers: Vec<(Option<u64>, std::sync::Arc<Blobs>)>,
+    /// The fingerprint of the flattened picture (RGB over white) and its container (signature,
+    /// boxes and codestream, without the layers box), from the last save.
+    picture: Option<(u64, Vec<u8>)>,
+}
+
+static BLOB_CACHE: Mutex<Option<BlobCache>> = Mutex::new(None);
+/// Most compressed bytes kept for reuse; a bigger drawing is simply not cached.
+const BLOB_CACHE_MAX_BYTES: usize = 256 << 20;
+
+fn blob_cache() -> std::sync::MutexGuard<'static, Option<BlobCache>> {
+    BLOB_CACHE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Remember the blobs of a finished save or open (or forget everything if they are too big).
+fn remember_blobs(w: u32, h: u32, layers: Vec<(Option<u64>, std::sync::Arc<Blobs>)>, picture: Option<(u64, Vec<u8>)>) {
+    let bytes: usize = layers.iter().map(|(_, b)| b.colours.len() + b.alpha.len()).sum::<usize>()
+        + picture.as_ref().map_or(0, |(_, p)| p.len());
+    *blob_cache() = (bytes <= BLOB_CACHE_MAX_BYTES).then_some(BlobCache { w, h, layers, picture });
+}
+
+/// The picture container of the last save, if it was made from a flattened picture with
+/// fingerprint `fp` (still to be verified before use).
+fn cached_picture(w: u32, h: u32, fp: u64) -> Option<Vec<u8>> {
+    let cache = blob_cache();
+    let cache = cache.as_ref().filter(|c| (c.w, c.h) == (w, h))?;
+    cache.picture.as_ref().filter(|(f, _)| *f == fp).map(|(_, p)| p.clone())
+}
+
+/// A candidate for layer `index` of a `w`x`h` drawing whose pixels have fingerprint `fp`: first
+/// any layer saved from the same pixels (layers may have moved), else what was opened at `index`.
+fn cached_blobs(w: u32, h: u32, index: usize, fp: u64) -> Option<std::sync::Arc<Blobs>> {
+    let cache = blob_cache();
+    let cache = cache.as_ref().filter(|c| (c.w, c.h) == (w, h))?;
+    cache.layers.iter().find(|(f, _)| *f == Some(fp))
+        .or_else(|| cache.layers.get(index).filter(|(f, _)| f.is_none()))
+        .map(|(_, b)| b.clone())
+        .filter(|b| !b.colours.is_empty())
+}
+
+/// A fast 64-bit fingerprint of a pixel buffer, over all cores. It only picks a candidate to
+/// verify, so collisions cost time, never correctness.
+fn fingerprint(px: &[u8]) -> u64 {
+    const PART: usize = 1 << 20;
+    let ranges: Vec<(usize, usize)> = (0..px.len().div_ceil(PART)).map(|c| (c * PART, ((c + 1) * PART).min(px.len()))).collect();
+    let parts = crate::compute::par_map(&ranges, |&(a, b)| {
+        let mut h = 0x9E37_79B9_7F4A_7C15u64 ^ a as u64;
+        let words = px[a..b].chunks_exact(8);
+        let rest = words.remainder();
+        for w in words {
+            h = (h ^ u64::from_le_bytes(w.try_into().unwrap())).wrapping_mul(0xFF51_AFD7_ED55_8CCD).rotate_left(31);
+        }
+        for &byte in rest {
+            h = (h ^ byte as u64).wrapping_mul(0xC4CE_B9FE_1A85_EC53);
+        }
+        h
+    });
+    parts.into_iter().fold(px.len() as u64, |acc, h| (acc.rotate_left(17) ^ h).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+}
+
+/// Do `blob`'s images decode to exactly the straight RGBA `px` of a `w`x`h` layer?
+fn blobs_match(blob: &Blobs, px: &[u8], w: u32, h: u32) -> Result<bool, String> {
+    let (c, a) = decode_pair(&blob.colours, &blob.alpha);
+    let c = c?;
+    let a = a.transpose()?;
+    Ok((c.w, c.h) == (w, h) && a.as_ref().map_or(true, |a| (a.w, a.h) == (w, h)) && same_layer(px, &c, a.as_ref()))
+}
+
 struct Reader<'a> {
     b: &'a [u8],
 }
@@ -509,7 +610,7 @@ impl<'a> Reader<'a> {
 /// Layout (little endian): "INKL", version, width, height, layer count, selected layer, then per
 /// layer: flags (1 = visible, 2 = locked), opacity (f32), name length (u16) and name (UTF-8),
 /// then the colour image and the alpha image, each a length (u64) and a JPEG XL file.
-fn write_layers<S: SaveInput>(snap: &S, blobs: &[Blobs]) -> Vec<u8> {
+fn write_layers<S: SaveInput, B: std::borrow::Borrow<Blobs>>(snap: &S, blobs: &[B]) -> Vec<u8> {
     let (w, h) = snap.size();
     let mut out = Vec::new();
     out.extend_from_slice(LAYERS_MAGIC);
@@ -517,6 +618,7 @@ fn write_layers<S: SaveInput>(snap: &S, blobs: &[Blobs]) -> Vec<u8> {
         out.extend_from_slice(&v.to_le_bytes());
     }
     for (i, b) in blobs.iter().enumerate() {
+        let b: &Blobs = b.borrow();
         let (name, visible, locked, opacity) = snap.layer_props(i);
         out.push(visible as u8 | (locked as u8) << 1);
         out.extend_from_slice(&opacity.to_le_bytes());
@@ -781,7 +883,8 @@ fn superseded() -> String {
 
 /// Peak memory of one save is about 10 bytes per pixel, whatever the layer count: the picture
 /// phase holds a 4-byte composite + 3-byte flat copy + 3-byte decoded copy; the layer phase holds
-/// one layer at a time (4 straight RGBA + 3 colours + 3 alpha, or 4 + 3 + 3 decoded).
+/// one layer at a time (4 straight RGBA + 3 colours + 1 alpha, or 4 + 3 + 1 decoded). Files from
+/// before grey alpha decode their alpha as 3 bytes, which the estimate still covers.
 pub(crate) fn save_peak_bytes_estimate(w: u32, h: u32) -> usize {
     (w as usize).saturating_mul(h as usize).saturating_mul(10)
 }
@@ -818,53 +921,97 @@ fn save_jxl_generation<S: SaveInput>(ticket: &SaveTicket, input: &S, progress: &
     };
     crate::log::timed("save stage: composite + flatten > 1 s", stage, 1000.0);
     steps.end(W_FLATTEN);
-    steps.begin(W_ENCODE, "Compressing the preview image (lossless)");
-    let stage = std::time::Instant::now();
-    let picture = encode_jxl(&flat, w, h)?;
-    crate::log::timed("save stage: picture encode > 1 s", stage, 1000.0);
-    steps.end(W_ENCODE);
-    if !save_is_current(ticket) {
-        return Err(superseded());
-    }
-
     let bad = |what: &str| format!("verification failed: {what} does not match the drawing, nothing was written");
-    // Check the picture now, inside a container of the same shape (picture + a layers box), so
-    // the flattened copy can be freed before the layers are built. The finished file is decoded
-    // again at the end for its size.
-    steps.begin(W_VERIFY, "Verifying the preview image pixel by pixel");
-    let stage = std::time::Instant::now();
-    {
-        let probe = assemble(picture.clone(), &[])?;
-        let back = decode_jxl(&probe)?;
-        if (back.w, back.h) != (w, h) || !same_picture(&flat, &back) {
-            return Err(bad("the encoded picture"));
+    let picture_ok = |probe: &[u8]| decode_jxl(probe).is_ok_and(|back| (back.w, back.h) == (w, h) && same_picture(&flat, &back));
+    // `probe` is the picture in a container of the same shape as the file (picture + a layers
+    // box), checked pixel by pixel now so the flattened copy can be freed before the layers are
+    // built. It is kept: the finished file is this very container with the empty layers box
+    // replaced by the real one, so its picture is byte for byte the one verified here.
+    let flat_fp = fingerprint(&flat);
+    let mut reused = None;
+    if let Some(old) = cached_picture(w, h, flat_fp) {
+        steps.begin(W_ENCODE + W_VERIFY, "Checking the unchanged preview image");
+        let probe = assemble(old, &[])?;
+        if picture_ok(&probe) {
+            reused = Some(probe);
         }
     }
+    let mut probe = match reused {
+        Some(probe) => {
+            steps.end(W_ENCODE + W_VERIFY);
+            probe
+        }
+        None => {
+            steps.begin(W_ENCODE, "Compressing the preview image (lossless)");
+            let stage = std::time::Instant::now();
+            let picture = encode_jxl(&flat, w, h, false)?;
+            crate::log::timed("save stage: picture encode > 1 s", stage, 1000.0);
+            steps.end(W_ENCODE);
+            if !save_is_current(ticket) {
+                return Err(superseded());
+            }
+            steps.begin(W_VERIFY, "Verifying the preview image pixel by pixel");
+            let stage = std::time::Instant::now();
+            let probe = assemble(picture, &[])?;
+            if !picture_ok(&probe) {
+                return Err(bad("the encoded picture"));
+            }
+            crate::log::timed("save stage: picture verify decode > 1 s", stage, 1000.0);
+            steps.end(W_VERIFY);
+            probe
+        }
+    };
+    let empty_box = {
+        let mut b = Vec::new();
+        push_box(&mut b, LAYERS_BOX, &[]);
+        b
+    };
+    if !probe.ends_with(&empty_box) {
+        return Err(bad("the container of the encoded picture"));
+    }
+    let picture_len = probe.len() - empty_box.len();
+    probe.truncate(picture_len);
     drop(flat);
-    crate::log::timed("save stage: picture verify decode > 1 s", stage, 1000.0);
-    steps.end(W_VERIFY);
     // Encode each layer, check it against its own pixels while they are still in memory, then
     // free everything of that layer before the next one is built.
-    let mut blobs = Vec::with_capacity(layer_total);
+    let mut blobs: Vec<(Option<u64>, std::sync::Arc<Blobs>)> = Vec::with_capacity(layer_total);
     let mut encode_ms = 0.0f64;
     let mut verify_ms = 0.0f64;
     for i in 0..layer_total {
         let which = format!("layer {} of {layer_total} · “{}”", i + 1, input.layer_props(i).0);
         steps.begin(W_ENCODE, format!("Compressing {which}"));
         let Some(px) = input.layer_rgba(i)? else {
-            blobs.push(Blobs { colours: Vec::new(), alpha: Vec::new() }); // an empty layer costs nothing
+            // an empty layer costs nothing
+            blobs.push((None, std::sync::Arc::new(Blobs { colours: Vec::new(), alpha: Vec::new() })));
             steps.end(W_ENCODE + W_VERIFY);
             continue;
         };
         if px.len() != rgba_len {
             return Err(format!("layer {} has a pixel buffer with the wrong size or layout", i + 1));
         }
+        // Unchanged since the last save or open? Then its blobs only need verifying.
+        let fp = fingerprint(&px);
+        if let Some(old) = cached_blobs(w, h, i, fp) {
+            steps.begin(W_ENCODE + W_VERIFY, format!("Checking unchanged {which}"));
+            let t = std::time::Instant::now();
+            let reused = blobs_match(&old, &px, w, h).unwrap_or(false);
+            verify_ms += t.elapsed().as_secs_f64() * 1000.0;
+            if reused {
+                steps.end(W_ENCODE + W_VERIFY);
+                blobs.push((Some(fp), old));
+                if !save_is_current(ticket) {
+                    return Err(superseded());
+                }
+                continue;
+            }
+            steps.begin(W_ENCODE, format!("Compressing {which}"));
+        }
         let t = std::time::Instant::now();
         let (colours, alpha) = split_layer(&px);
         let blob = Blobs {
-            colours: encode_jxl(&colours, w, h)?,
+            colours: encode_jxl(&colours, w, h, false)?,
             alpha: match &alpha {
-                Some(a) => encode_jxl(a, w, h)?,
+                Some(a) => encode_jxl(a, w, h, true)?,
                 None => Vec::new(),
             },
         };
@@ -874,21 +1021,14 @@ fn save_jxl_generation<S: SaveInput>(ticket: &SaveTicket, input: &S, progress: &
         steps.end(W_ENCODE);
         steps.begin(W_VERIFY, format!("Verifying {which}"));
         let t = std::time::Instant::now();
-        {
-            let c = decode_jxl(&blob.colours)?;
-            let a = if blob.alpha.is_empty() { None } else { Some(decode_jxl(&blob.alpha)?) };
-            let same = (c.w, c.h) == (w, h)
-                && a.as_ref().map_or(true, |a| (a.w, a.h) == (w, h))
-                && same_layer(&px, &c, a.as_ref());
-            if !same {
-                let name = input.layer_props(i).0;
-                return Err(bad(&format!("layer {} (“{}”)", i + 1, name)));
-            }
+        if !blobs_match(&blob, &px, w, h)? {
+            let name = input.layer_props(i).0;
+            return Err(bad(&format!("layer {} (“{}”)", i + 1, name)));
         }
         verify_ms += t.elapsed().as_secs_f64() * 1000.0;
         steps.end(W_VERIFY);
         drop(px);
-        blobs.push(blob);
+        blobs.push((Some(fp), std::sync::Arc::new(blob)));
         if !save_is_current(ticket) {
             return Err(superseded());
         }
@@ -902,21 +1042,22 @@ fn save_jxl_generation<S: SaveInput>(ticket: &SaveTicket, input: &S, progress: &
 
     // The container: layer box built from the encoded blobs, then checked as an opener would.
     steps.begin(W_CONTAINER, "Checking the finished file as an opener would read it");
-    let lens: Vec<(usize, usize)> = blobs.iter().map(|b| (b.colours.len(), b.alpha.len())).collect();
+    let lens: Vec<(usize, usize)> = blobs.iter().map(|(_, b)| (b.colours.len(), b.alpha.len())).collect();
     let props: Vec<(String, bool, bool, f32)> = (0..layer_total).map(|i| input.layer_props(i)).collect();
-    let layer_box = write_layers(input, &blobs);
-    drop(blobs);
-    let bytes = assemble(picture, &layer_box)?;
-    drop(layer_box);
-
+    let layer_box = write_layers(input, &blobs.iter().map(|(_, b)| b.clone()).collect::<Vec<_>>());
     let stage = std::time::Instant::now();
-    // Nothing else is held now, so decoding the finished file (as an opener would) is cheap in memory.
-    let back = decode_jxl(&bytes)?;
-    if (back.w, back.h) != (w, h) {
-        return Err(bad("the size of the encoded picture"));
-    }
-    drop(back);
+    let mut bytes = probe;
+    bytes.reserve_exact(layer_box.len() + 16);
+    push_box(&mut bytes, LAYERS_BOX, &layer_box);
+    let layer_box_len = layer_box.len();
+    drop(layer_box);
+    // The picture part was decoded and compared pixel by pixel above; the layers box is parsed
+    // back below exactly as an opener reads it, and must be the very box appended last.
     let payload = find_box(&bytes, LAYERS_BOX).ok_or_else(|| bad("the layer box"))?;
+    let payload_end = payload.as_ptr() as usize + payload.len();
+    if payload.len() != layer_box_len || payload_end != bytes.as_ptr() as usize + bytes.len() || bytes.len() - layer_box_len < picture_len {
+        return Err(bad("the layer box"));
+    }
     let (bw, bh, active, records) = parse_layers(payload)?;
     if (bw, bh, active) != (w, h, input.active()) || records.len() != layer_total {
         return Err(bad("the layer list"));
@@ -939,8 +1080,15 @@ fn save_jxl_generation<S: SaveInput>(ticket: &SaveTicket, input: &S, progress: &
     crate::log::timed("save stage: container verify decode > 1 s", stage, 1000.0);
     steps.end(W_CONTAINER);
     let stage = std::time::Instant::now();
+    // Keep the blobs for the next save only if they are small enough to cache at all.
+    let blob_bytes: usize = lens.iter().map(|(c, a)| c + a).sum();
+    let keep = (blob_bytes <= BLOB_CACHE_MAX_BYTES).then_some(blobs);
     let result = commit_latest_save_with(ticket, &bytes, &mut steps);
     crate::log::timed("save stage: write + read-back + rename > 1 s", stage, 1000.0);
+    if result.is_ok() {
+        let picture = (picture_len + blob_bytes <= BLOB_CACHE_MAX_BYTES).then(|| (flat_fp, bytes[..picture_len].to_vec()));
+        remember_blobs(w, h, keep.unwrap_or_default(), picture);
+    }
     result.map(|_| bytes.len() as u64)
 }
 
@@ -1043,14 +1191,13 @@ fn read_layers(payload: &[u8], progress: &Progress) -> Result<StackData, String>
         let pixels = if rec.colours.is_empty() {
             DocData::blank(wi, hi)
         } else {
-            let c = decode_jxl(rec.colours).map_err(fail)?;
+            let (c, a) = decode_pair(rec.colours, rec.alpha);
+            let c = c.map_err(fail)?;
+            let a = a.transpose().map_err(fail)?;
             if (c.w, c.h) != (w, h) {
                 return Err(fail("it has a different size from the drawing".into()));
             }
-            if rec.alpha.is_empty() {
-                data_from_pixels(wi, hi, c.channels, c.pixels.data()) // opaque: the colours are the layer
-            } else {
-                let a = decode_jxl(rec.alpha).map_err(fail)?;
+            if let Some(a) = a {
                 if (a.w, a.h) != (w, h) {
                     return Err(fail("its transparency has a different size from the drawing".into()));
                 }
@@ -1066,11 +1213,21 @@ fn read_layers(payload: &[u8], progress: &Progress) -> Result<StackData, String>
                     }
                 });
                 data_from_pixels(wi, hi, 4, &rgba)
+            } else {
+                data_from_pixels(wi, hi, c.channels, c.pixels.data()) // opaque: the colours are the layer
             }
         };
         layers.push(LayerData { name: rec.name.clone(), visible: rec.visible, locked: rec.locked, opacity: rec.opacity, pixels });
         progress.reach(share(i as f64 + 1.0));
     }
+    // The next save can reuse these blobs for every layer that is still unchanged (each is
+    // verified against the layer's pixels before it is used).
+    let blob_bytes: usize = records.iter().map(|r| r.colours.len() + r.alpha.len()).sum();
+    remember_blobs(w, h, if blob_bytes <= BLOB_CACHE_MAX_BYTES {
+        records.iter().map(|r| (None, std::sync::Arc::new(Blobs { colours: r.colours.to_vec(), alpha: r.alpha.to_vec() }))).collect()
+    } else {
+        Vec::new()
+    }, None);
     Ok(StackData { w: wi, h: hi, layers, active })
 }
 
@@ -1288,7 +1445,7 @@ mod tests {
     fn a_plain_jpeg_xl_image_opens_as_one_layer() {
         let (w, h) = (64u32, 48u32);
         let flat = over_white(&noise(w as usize, h as usize, 3));
-        let bytes = encode_jxl(&flat, w, h).unwrap();
+        let bytes = encode_jxl(&flat, w, h, false).unwrap();
         let path = std::env::temp_dir().join(format!("ink-test-plain-{}.jxl", std::process::id()));
         fs::write(&path, bytes).unwrap();
         let loaded = load_jxl(&path).expect("open");
@@ -1298,6 +1455,80 @@ mod tests {
         assert_eq!(snap.layers.len(), 1);
         let expected: Vec<u8> = flat.chunks_exact(3).flat_map(|c| [c[0], c[1], c[2], 255]).collect();
         assert_eq!(snap.composite.data(), expected);
+    }
+
+    fn assert_same_drawing(a: &Snapshot, b: &Snapshot) {
+        assert_eq!(a.layers.len(), b.layers.len());
+        for (x, y) in a.layers.iter().zip(&b.layers) {
+            assert_eq!((&x.name, x.visible, x.locked, x.opacity), (&y.name, y.visible, y.locked, y.opacity));
+            assert_eq!(x.rgba, y.rgba);
+        }
+        assert_eq!(a.composite, b.composite);
+    }
+
+    #[test]
+    fn saving_again_after_an_edit_and_after_an_open_round_trips() {
+        let (w, h) = (130, 90);
+        let layers = |edit: u32| vec![
+            ("Paper", true, Some(over_white(&noise(w as usize, h as usize, 11)).chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect())),
+            ("Ink", true, Some(noise(w as usize, h as usize, 12))),
+            ("Top", true, Some(noise(w as usize, h as usize, 13 + edit))),
+        ];
+        let first = stack_of(w, h, layers(0), 1).snapshot();
+        let edited = stack_of(w, h, layers(1), 1).snapshot();
+        let path = std::env::temp_dir().join(format!("ink-resave-test-{}.jxl", std::process::id()));
+        save_jxl(&path, &first).expect("first save");
+        save_jxl(&path, &edited).expect("save after an edit");
+        save_jxl(&path, &edited).expect("save with nothing changed");
+        let opened = load_jxl(&path).expect("open");
+        assert_same_drawing(&edited, &LayerStack::from_data(opened.data).snapshot());
+        save_jxl(&path, &first).expect("save right after an open");
+        let opened = load_jxl(&path).expect("open again");
+        let _ = fs::remove_file(&path);
+        assert_same_drawing(&first, &LayerStack::from_data(opened.data).snapshot());
+    }
+
+    #[test]
+    fn wrong_cached_blobs_are_never_written() {
+        let (w, h) = (70u32, 50u32);
+        let snap = stack_of(w as i32, h as i32, vec![("Ink", true, Some(noise(w as usize, h as usize, 21)))], 0).snapshot();
+        let other = stack_of(w as i32, h as i32, vec![("Ink", true, Some(noise(w as usize, h as usize, 22)))], 0).snapshot();
+        let rgba = snap.layers[0].rgba.as_ref().unwrap().data();
+        let (c, a) = split_layer(other.layers[0].rgba.as_ref().unwrap().data());
+        let wrong = Blobs { colours: encode_jxl(&c, w, h, false).unwrap(), alpha: encode_jxl(&a.unwrap(), w, h, true).unwrap() };
+        let wrong_picture = assemble(encode_jxl(&over_white(other.composite.data()), w, h, false).unwrap(), &[]).unwrap();
+        let wrong_picture = wrong_picture[..wrong_picture.len() - 8].to_vec();
+        let path = std::env::temp_dir().join(format!("ink-poison-test-{}.jxl", std::process::id()));
+        // Saves run in parallel in tests and share the cache: poison it right before this one.
+        let mut ok = false;
+        for _ in 0..20 {
+            remember_blobs(w, h, vec![(Some(fingerprint(rgba)), std::sync::Arc::new(Blobs { colours: wrong.colours.clone(), alpha: wrong.alpha.clone() }))],
+                Some((fingerprint(&over_white(snap.composite.data())), wrong_picture.clone())));
+            save_jxl(&path, &snap).expect("save");
+            let opened = load_jxl(&path).expect("open");
+            assert_same_drawing(&snap, &LayerStack::from_data(opened.data).snapshot());
+            ok = true;
+        }
+        let _ = fs::remove_file(&path);
+        assert!(ok);
+    }
+
+    #[test]
+    fn files_with_three_channel_alpha_still_open() {
+        // Before alpha was stored as 1-channel grey it was grey RGB.
+        let (w, h) = (60u32, 40u32);
+        let snap = stack_of(w as i32, h as i32, vec![("Ink", true, Some(noise(w as usize, h as usize, 31)))], 0).snapshot();
+        let (c, a) = split_layer(snap.layers[0].rgba.as_ref().unwrap().data());
+        let a3: Vec<u8> = a.unwrap().iter().flat_map(|&v| [v, v, v]).collect();
+        let blobs = [Blobs { colours: encode_jxl(&c, w, h, false).unwrap(), alpha: encode_jxl(&a3, w, h, false).unwrap() }];
+        let picture = encode_jxl(&over_white(snap.composite.data()), w, h, false).unwrap();
+        let bytes = assemble(picture, &write_layers(&snap, &blobs)).unwrap();
+        let path = std::env::temp_dir().join(format!("ink-old-alpha-test-{}.jxl", std::process::id()));
+        fs::write(&path, &bytes).unwrap();
+        let opened = load_jxl(&path).expect("open");
+        let _ = fs::remove_file(&path);
+        assert!(opened.warning.is_none());
+        assert_same_drawing(&snap, &LayerStack::from_data(opened.data).snapshot());
     }
 }
 
