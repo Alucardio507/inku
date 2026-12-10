@@ -1,56 +1,58 @@
 //! Random three-word drawing names ("quiet-amber-fox"), so a drawing is recognisable in a
 //! folder without anybody having to name it.
 //!
-//! The words come from `assets/words.txt` (one word per line, blank lines ignored), which is
-//! compiled into the binary: edit the .txt before building to change the vocabulary.
-//! Anything that is not a letter or digit is dropped from a word and it is lower-cased, so the
-//! name is always safe in a file name and `-` / `_` stay unambiguous separators.
+//! A name is always mood + colour + thing, in natural English order, so it reads as a phrase:
+//! one word each from `assets/adjectives.txt`, `assets/colors.txt` and `assets/nouns.txt`
+//! (one word per line, blank lines ignored), compiled into the binary: edit the .txt files
+//! before building to change the vocabulary. Anything that is not a letter or digit is dropped
+//! from a word and it is lower-cased, so the name is always safe in a file name and `-` / `_`
+//! stay unambiguous separators.
 //!
-//! The name travels in the saved file's name, `drawing_<three-word-name>_<date>_<time>.jxl`,
-//! and is read back from there when a file is opened.
+//! The name travels in the saved file's name, `art_<three-word-name>_<date>_<time>.jxl`, and is
+//! read back from there when a file is opened (older `drawing_` files are still recognised).
 
 use gtk4::glib;
 
-const WORDS: &str = include_str!("../assets/words.txt");
+const ADJECTIVES: &str = include_str!("../assets/adjectives.txt");
+const COLORS: &str = include_str!("../assets/colors.txt");
+const NOUNS: &str = include_str!("../assets/nouns.txt");
 
-/// What a drawing is called when the word list is unusable.
-const FALLBACK: [&str; 3] = ["blank", "paper", "sheet"];
+/// What a drawing is called when a word list is unusable.
+const FALLBACK: [&str; 3] = ["blank", "white", "paper"];
+
+/// The file-name prefix of a drawing with a word name; `drawing_` is the old one, still read.
+const PREFIX: &str = "art_";
+const OLD_PREFIX: &str = "drawing_";
 
 fn clean(w: &str) -> Option<String> {
     let w: String = w.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_lowercase()).collect();
     (!w.is_empty()).then_some(w)
 }
 
-fn vocabulary() -> Vec<String> {
-    let mut v: Vec<String> = WORDS.lines().filter_map(clean).collect();
+fn vocabulary(list: &str) -> Vec<String> {
+    let mut v: Vec<String> = list.lines().filter_map(clean).collect();
     v.sort();
     v.dedup();
     v
 }
 
-/// Three different words (repeats only if the list has fewer than three), joined with `-`.
-fn pick(words: &[String], mut rnd: impl FnMut(usize) -> usize) -> String {
-    if words.is_empty() {
+/// One word from each list (adjective, colour, noun), joined with `-`.
+fn pick(lists: [&[String]; 3], mut rnd: impl FnMut(usize) -> usize) -> String {
+    if lists.iter().any(|l| l.is_empty()) {
         return FALLBACK.join("-");
     }
-    let mut chosen: Vec<&str> = Vec::with_capacity(3);
-    while chosen.len() < 3 {
-        let w = words[rnd(words.len()) % words.len()].as_str();
-        if words.len() < 3 || !chosen.contains(&w) {
-            chosen.push(w);
-        }
-    }
-    chosen.join("-")
+    lists.map(|l| l[rnd(l.len()) % l.len()].as_str()).join("-")
 }
 
 pub fn random_name() -> String {
-    pick(&vocabulary(), |n| glib::random_int_range(0, n as i32) as usize)
+    let (a, c, n) = (vocabulary(ADJECTIVES), vocabulary(COLORS), vocabulary(NOUNS));
+    pick([&a, &c, &n], |n| glib::random_int_range(0, n as i32) as usize)
 }
 
 /// What a drawing is called.
 #[derive(Clone, Debug, PartialEq)]
 pub enum DrawingName {
-    /// Our own three-word name: saved as `drawing_<name>_<date>_<time>.jxl`.
+    /// Our own three-word name: saved as `art_<name>_<date>_<time>.jxl`.
     Words(String),
     /// A file that doesn't follow our naming (old style, renamed, from elsewhere) simply
     /// keeps the name it has: no guessing, no renaming.
@@ -80,18 +82,36 @@ impl DrawingName {
     }
 
     /// The suggested file name when saving. `stamp` is the date and time.
+    /// The file name for a save made at `stamp`. Every save gets a name of its own (older
+    /// copies are kept): a plain name gets the stamp too, in place of a stamp it already ends in.
     pub fn file_name(&self, stamp: &str) -> String {
         match self {
-            DrawingName::Words(w) => format!("drawing_{w}_{stamp}.jxl"),
-            DrawingName::Plain(p) => format!("{p}.jxl"),
+            DrawingName::Words(w) => format!("{PREFIX}{w}_{stamp}.jxl"),
+            DrawingName::Plain(p) => {
+                let base = without_stamp(p);
+                if base.is_empty() { format!("{PREFIX}{stamp}.jxl") } else { format!("{base}_{stamp}.jxl") }
+            }
         }
     }
 }
 
-/// `drawing_<three-word-name>_...` -> the three-word name. Each word needs a letter in it, so a
-/// date (`drawing_2026-11-01_...`) is never mistaken for a name.
+/// `holiday_2026-11-01_12-00-00` -> `holiday`: a trailing `_<date>_<time>` stamp (as
+/// `file_name` writes it) taken off, so saving again does not pile stamps up.
+fn without_stamp(stem: &str) -> &str {
+    const SHAPE: &[u8] = b"_dddd-dd-dd_dd-dd-dd";
+    let b = stem.as_bytes();
+    if b.len() < SHAPE.len() {
+        return stem;
+    }
+    let tail = &b[b.len() - SHAPE.len()..];
+    let fits = tail.iter().zip(SHAPE).all(|(&c, &want)| if want == b'd' { c.is_ascii_digit() } else { c == want });
+    if fits { &stem[..stem.len() - SHAPE.len()] } else { stem }
+}
+
+/// `art_<three-word-name>_...` (or the old `drawing_...`) -> the three-word name. Each word
+/// needs a letter in it, so a date (`art_2026-11-01_...`) is never mistaken for a name.
 fn words_in(stem: &str) -> Option<String> {
-    let name = stem.strip_prefix("drawing_")?.split('_').next()?;
+    let name = stem.strip_prefix(PREFIX).or_else(|| stem.strip_prefix(OLD_PREFIX))?.split('_').next()?;
     let parts: Vec<&str> = name.split('-').collect();
     let ok = parts.len() == 3
         && parts.iter().all(|p| {
@@ -105,30 +125,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn word_list_is_usable() {
-        assert!(vocabulary().len() >= 50);
+    fn word_lists_are_usable() {
+        for list in [ADJECTIVES, COLORS, NOUNS] {
+            assert!(vocabulary(list).len() >= 40);
+        }
     }
 
     #[test]
-    fn picks_three_distinct_words_and_survives_a_bad_rng() {
-        let words: Vec<String> = ["a", "b", "c", "d"].iter().map(|s| s.to_string()).collect();
-        let mut i = 0;
-        let n = pick(&words, |_| {
-            i += 1;
-            i / 4 // repeats a lot before moving on
-        });
-        let parts: Vec<&str> = n.split('-').collect();
-        assert_eq!(parts.len(), 3);
-        assert!(parts[0] != parts[1] && parts[0] != parts[2] && parts[1] != parts[2]);
-        assert_eq!(pick(&[], |_| 0), "blank-paper-sheet");
+    fn picks_adjective_colour_noun_and_survives_a_bad_rng() {
+        let l = |w: &[&str]| w.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let (a, c, n) = (l(&["quiet"]), l(&["amber", "teal"]), l(&["fox"]));
+        assert_eq!(pick([&a, &c, &n], |_| 7), "quiet-teal-fox");
+        assert_eq!(pick([&a, &[], &n], |_| 0), "blank-white-paper");
+        let real = random_name();
+        assert_eq!(real.split('-').count(), 3);
     }
 
     #[test]
     fn name_round_trips_through_the_file_name() {
         let n = DrawingName::Words("quiet-amber-fox".into());
         let f = n.file_name("2026-11-01_12-00-00");
-        assert_eq!(f, "drawing_quiet-amber-fox_2026-11-01_12-00-00.jxl");
+        assert_eq!(f, "art_quiet-amber-fox_2026-11-01_12-00-00.jxl");
         assert_eq!(DrawingName::from_file_name(&f), n);
+        assert_eq!(DrawingName::from_file_name("drawing_quiet-amber-fox_2026-11-01_12-00-00.jxl"), n);
         assert_eq!(n.title(), "quiet-amber-fox");
     }
 
@@ -137,7 +156,11 @@ mod tests {
         // an old-style dated name must not be taken for a word name
         let old = DrawingName::from_file_name("drawing_2026-11-01_12-00-00.jxl");
         assert_eq!(old, DrawingName::Plain("drawing_2026-11-01_12-00-00".into()));
-        assert_eq!(old.file_name("ignored"), "drawing_2026-11-01_12-00-00.jxl");
+        assert_eq!(old.file_name("2026-12-10_09-30-00"), "drawing_2026-12-10_09-30-00.jxl");
+        let holiday = DrawingName::from_file_name("holiday.jxl");
+        assert_eq!(holiday.file_name("2026-12-10_09-30-00"), "holiday_2026-12-10_09-30-00.jxl");
+        let again = DrawingName::from_file_name("holiday_2026-12-10_09-30-00.jxl");
+        assert_eq!(again.file_name("2026-12-11_10-00-00"), "holiday_2026-12-11_10-00-00.jxl");
         assert_eq!(DrawingName::from_file_name("holiday.jxl"), DrawingName::Plain("holiday".into()));
         assert_eq!(DrawingName::from_file_name("drawing_two-words_x.jxl"), DrawingName::Plain("drawing_two-words_x".into()));
         assert!(matches!(DrawingName::from_file_name(".jxl"), DrawingName::Words(_)));

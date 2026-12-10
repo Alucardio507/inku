@@ -261,6 +261,67 @@ pub fn set_last_save_folder(path: Option<&Path>) {
     );
 }
 
+/// The shapes (width:height) the window may open in (see `window_size`).
+pub const WINDOW_RATIOS: [(u32, u32); 8] = [(4, 3), (3, 2), (16, 10), (16, 9), (21, 9), (5, 4), (1, 1), (3, 4)];
+pub const DEFAULT_WINDOW_RATIO: (u32, u32) = (4, 3);
+
+/// The shape of the window at launch (one of `WINDOW_RATIOS`). 4:3 by default.
+pub fn window_ratio() -> (u32, u32) {
+    with_store(|s| {
+        s.get("app.window_ratio")
+            .and_then(|v| {
+                let (a, b) = v.split_once(':')?;
+                Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+            })
+            .filter(|r| WINDOW_RATIOS.contains(r))
+            .unwrap_or(DEFAULT_WINDOW_RATIO)
+    })
+}
+
+pub fn set_window_ratio(ratio: (u32, u32)) {
+    set_value("app.window_ratio".into(), (ratio != DEFAULT_WINDOW_RATIO).then(|| format!("{}:{}", ratio.0, ratio.1)));
+}
+
+/// The window's size at launch: `ratio`, as tall as the window always opened (800 px; narrower
+/// shapes keep that height, very wide ones stop at 1600 px across). Deliberately modest and
+/// independent of the screen: a window near the screen's size is placed as if maximised.
+pub fn window_size(ratio: (u32, u32)) -> (i32, i32) {
+    let r = ratio.0.max(1) as f64 / ratio.1.max(1) as f64;
+    let h = 800.0_f64.min(1600.0 / r);
+    ((h * r).round() as i32, h.round() as i32)
+}
+
+/// The size of a new canvas (Ctrl+N, the start-up canvas, and what Ctrl+Shift+N offers).
+pub const DEFAULT_CANVAS: (i32, i32) = (4096, 4096);
+
+pub fn canvas_size() -> (i32, i32) {
+    let max = crate::io::MAX_DIM as i32;
+    with_store(|s| {
+        s.get("app.canvas_size")
+            .and_then(|v| {
+                let (w, h) = v.split_once('x')?;
+                Some((w.trim().parse::<i32>().ok()?, h.trim().parse::<i32>().ok()?))
+            })
+            .filter(|&(w, h)| (1..=max).contains(&w) && (1..=max).contains(&h))
+            .unwrap_or(DEFAULT_CANVAS)
+    })
+}
+
+pub fn set_canvas_size(size: (i32, i32)) {
+    set_value("app.canvas_size".into(), (size != DEFAULT_CANVAS).then(|| format!("{}x{}", size.0, size.1)));
+}
+
+/// The colour of the paper layer a new drawing starts with. White by default.
+pub const DEFAULT_PAPER: (u8, u8, u8) = (255, 255, 255);
+
+pub fn paper_colour() -> (u8, u8, u8) {
+    with_store(|s| s.get("app.paper_colour").and_then(parse_hex_colour).unwrap_or(DEFAULT_PAPER))
+}
+
+pub fn set_paper_colour(c: (u8, u8, u8)) {
+    set_value("app.paper_colour".into(), (c != DEFAULT_PAPER).then(|| format!("{:02x}{:02x}{:02x}", c.0, c.1, c.2)));
+}
+
 /// The colour wheel's recent colours, newest first (at most `RECENT_COLOURS`).
 pub const RECENT_COLOURS: usize = 10;
 
@@ -476,5 +537,14 @@ mod tests {
     fn path_encoding_round_trips_utf8_and_special_paths() {
         let path = "/home/a user/ébauche=100%\n";
         assert_eq!(decode_path(&encode_path(path)).unwrap(), PathBuf::from(path));
+    }
+
+    #[test]
+    fn window_opens_in_its_ratio_at_a_modest_size() {
+        assert_eq!(window_size((4, 3)), (1067, 800));
+        assert_eq!(window_size((1, 1)), (800, 800));
+        assert_eq!(window_size((3, 4)), (600, 800));
+        let (w, h) = window_size((21, 9));
+        assert!(w <= 1600 && (w as f64 / h as f64 - 21.0 / 9.0).abs() < 0.01, "{w}x{h}");
     }
 }

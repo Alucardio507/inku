@@ -179,14 +179,10 @@ const CSS: &str = "
 .ink-fx colorbutton button:hover {
     background: alpha(white, 0.20);
 }
-.ink-fx colorbutton button {
-    padding: 2px 4px;
-}
-.ink-fx colorbutton colorswatch {
-    border-radius: 6px;
-    border: 1px solid alpha(white, 0.55);
-    min-width: 34px;
-    min-height: 16px;
+/* A colour setting: a swatch that opens the colour wheel (color.rs `ColourButton`). */
+.ink-fx button.ink-colour-button {
+    padding: 3px;
+    min-height: 0;
 }
 .ink-fx popover > contents {
     background-color: #1c1c1f;
@@ -323,7 +319,8 @@ enum Input {
     Slider(gtk::Scale),
     Choice(gtk::DropDown),
     Toggle(gtk::Switch),
-    Colour(gtk::ColorDialogButton),
+    /// A swatch that opens the app's colour wheel on the setting (not the desktop's colour dialog).
+    Colour(crate::color::ColourButton),
     /// A direction in degrees (0..=360, 360 = 0): a slider that sticks to the four cardinal directions.
     Angle(gtk::Scale),
 }
@@ -336,9 +333,8 @@ impl Input {
             Input::Toggle(t) => Value::Flag(t.is_active()),
             Input::Angle(s) => Value::Num(s.value().rem_euclid(360.0)),
             Input::Colour(b) => {
-                let c = b.rgba();
-                let byte = |v: f32| (v * 255.0).round().clamp(0.0, 255.0) as u8;
-                Value::Colour([byte(c.red()), byte(c.green()), byte(c.blue())])
+                let (r, g, b) = b.colour();
+                Value::Colour([r, g, b])
             }
         }
     }
@@ -349,9 +345,7 @@ impl Input {
             (Input::Choice(d), Value::Index(i)) => d.set_selected(i as u32),
             (Input::Toggle(t), Value::Flag(f)) => t.set_active(f),
             (Input::Angle(s), Value::Num(n)) => s.set_value(n.rem_euclid(360.0).round()),
-            (Input::Colour(b), Value::Colour(c)) => {
-                b.set_rgba(&gdk::RGBA::new(c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, 1.0))
-            }
+            (Input::Colour(b), Value::Colour(c)) => b.set_colour((c[0], c[1], c[2])),
             _ => {}
         }
     }
@@ -528,10 +522,9 @@ fn build_field(def: &'static ParamDef, start: Value, min_side: f64) -> Field {
             Field { def, row, input: Input::Angle(scale) }
         }
         Kind::Colour { .. } => {
-            let dialog = gtk::ColorDialog::new();
-            dialog.set_with_alpha(false);
-            let button = gtk::ColorDialogButton::new(Some(dialog));
-            let row = one_line(&name_label(def.label), &button);
+            // The wheel opens above it (the bar sits at the bottom of the window).
+            let button = crate::color::ColourButton::new((255, 255, 255), gtk::PositionType::Top);
+            let row = one_line(&name_label(def.label), button.widget());
             let field = Field { def, row, input: Input::Colour(button) };
             field.input.set(start);
             field
@@ -1329,7 +1322,8 @@ fn open_inner(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64,
         let canvas_widget: &gtk::Widget = canvas.upcast_ref();
         let mut child = dock.first_child();
         while let Some(w) = child {
-            if &w != canvas_widget {
+            // (Not the colour wheel: the bar's own colour settings open it.)
+            if &w != canvas_widget && !w.has_css_class("ink-wheel") {
                 w.set_sensitive(false);
                 locked.push(w.clone());
             }
@@ -1393,7 +1387,7 @@ fn open_inner(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64,
             }
             Input::Colour(button) => {
                 let c = on_change(&s);
-                button.connect_rgba_notify(move |_| c());
+                button.connect_changed(move |_| c());
             }
             Input::Angle(scale) => {
                 let c = on_change(&s);

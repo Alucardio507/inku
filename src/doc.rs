@@ -916,12 +916,18 @@ impl Doc {
         }
     }
 
-    /// A page of opaque white with no history: it is where a drawing starts, not an edit, so
-    /// undo must never be able to take it away.
+    /// A page of opaque white with no history (see `paper`).
+    #[cfg(test)]
     pub fn white(w: i32, h: i32) -> Self {
+        Doc::paper(w, h, (255, 255, 255))
+    }
+
+    /// A page of one opaque colour with no history: it is where a drawing starts, not an edit, so
+    /// undo must never be able to take it away.
+    pub fn paper(w: i32, h: i32, (r, g, b): (u8, u8, u8)) -> Self {
         let mut doc = Doc::new(w, h);
         doc.begin_stroke();
-        doc.fill_rect(IRect { x0: 0, y0: 0, x1: w, y1: h }, crate::tool::pixel(255, 255, 255, 255));
+        doc.fill_rect(IRect { x0: 0, y0: 0, x1: w, y1: h }, crate::tool::pixel(r, g, b, 255));
         doc.end_stroke();
         doc.undo.clear();
         doc.redo.clear();
@@ -2482,12 +2488,12 @@ impl LayerStack {
         }
     }
 
-    /// What a new drawing starts as: "Layer 1", filled white, with an empty "Layer 2" above it
-    /// selected, so the first strokes go on the drawing layer and not on the paper.
-    pub fn with_paper(w: i32, h: i32) -> Self {
+    /// What a new drawing starts as: "Layer 1", filled with the `paper` colour, with an empty
+    /// "Layer 2" above it selected, so the first strokes go on the drawing layer and not on the paper.
+    pub fn with_paper(w: i32, h: i32, paper: (u8, u8, u8)) -> Self {
         let layer = |id: u64, doc: Doc| Layer { id, name: format!("Layer {id}"), visible: true, opacity: 1.0, locked: false, doc };
         LayerStack {
-            layers: vec![layer(1, Doc::white(w, h)), layer(2, Doc::new(w, h))],
+            layers: vec![layer(1, Doc::paper(w, h, paper)), layer(2, Doc::new(w, h))],
             active: 1,
             next_id: 3,
             revision: 1,
@@ -3622,7 +3628,7 @@ mod tests {
 
     #[test]
     fn a_new_drawing_has_white_paper_and_a_drawing_layer() {
-        let mut stack = LayerStack::with_paper(48, 48);
+        let mut stack = LayerStack::with_paper(48, 48, (255, 255, 255));
         assert_eq!(stack.layer_count(), 2);
         let layers = stack.layers();
         assert_eq!((layers[0].name.as_str(), layers[1].name.as_str()), ("Layer 1", "Layer 2"));
@@ -3634,6 +3640,9 @@ mod tests {
         assert!(stack.undo());
         assert!(!stack.undo(), "the paper is not an undo step");
         assert_eq!(stack.pixel_at(10, 10), crate::tool::pixel(255, 255, 255, 255));
+        // Any paper colour, opaque.
+        let tinted = LayerStack::with_paper(48, 48, (240, 230, 200));
+        assert_eq!(tinted.pixel_at(47, 47), crate::tool::pixel(240, 230, 200, 255));
     }
 
     /// Undo and redo walk one history across all layers, whichever layer is selected.

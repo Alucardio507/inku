@@ -17,13 +17,20 @@
 //!                   Esc cancels; let go to apply, one undo step for every layer)
 //! Undo / redo ..... Ctrl+Z / Ctrl+Shift+Z or Ctrl+Y  (strokes, fills and selection changes)
 //!                   (a ripple leaves the changed pixels: gold-pink for undo, cyan-violet for redo; a message at either end)
-//! Save ............ Ctrl+S  (lossless JPEG XL with all layers, system file dialog)
+//! Save ............ Ctrl+S  (lossless JPEG XL with all layers). The first time for a drawing,
+//!                   the system file dialog; after that, a new copy with a fresh dated name in
+//!                   the same folder, written in the background while you keep drawing (no
+//!                   dialog; never over an existing file). Opening or starting a drawing makes
+//!                   the next Ctrl+S ask again. Ctrl+S during a save saves once more after it.
+//!                   Replacing a file only ever happens after a confirmation.
+//! Save as ......... Ctrl+Shift+S  (always the file dialog; Ctrl+S then saves to that folder)
 //! Open ............ Ctrl+E  (JPEG XL; a file saved here gets its layers back, any other
 //!                   JPEG XL image opens as one layer)
 //! New ............. Ctrl+N  (blank canvas; asks before discarding unsaved changes: Ctrl+S
 //!                   there saves first, Esc keeps the drawing)
 //! New, sized ...... Ctrl+Shift+N  (pick the canvas width and height; unsaved changes are
-//!                   asked about on a second page of the same card, Esc goes back)
+//!                   asked about on a second page of the same card, Esc goes back). New canvases
+//!                   get the size and paper colour set in Settings (the same card sets the size)
 //! Pen / eraser .... E  (mouse and pen; from Blend, E switches to eraser)
 //! Brush ........... C  (the pen, from the eraser, blend or lasso)
 //! Blend ........... B  (smudge: the brush carries the pixels under it along; opacity = strength)
@@ -106,7 +113,7 @@ use names::DrawingName;
 use gtk4 as gtk;
 use gtk::{gdk, gio, glib, prelude::*};
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -197,7 +204,7 @@ impl Badge {
         let (r, g, b) = self.rgb();
         let s = size / 32.0; // the glyphs are laid out on a 32 px grid
         cr.arc(size / 2.0, size / 2.0, size / 2.0, 0.0, std::f64::consts::TAU);
-        cr.set_source_rgba(r, g, b, if waiting { 0.10 } else { 0.18 });
+        cr.set_source_rgba(r, g, b, if waiting { 0.07 } else { 0.13 });
         let _ = cr.fill();
         cr.set_source_rgba(r, g, b, if waiting { 0.65 } else { 1.0 });
         cr.set_line_width(2.2 * s);
@@ -303,20 +310,21 @@ impl FileStatus {
     fn new() -> Rc<Self> {
         let widget = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
-            .spacing(10)
+            .spacing(8)
             .halign(gtk::Align::Center)
             .valign(gtk::Align::End)
             .build();
         widget.add_css_class("ink-file-status");
-        widget.set_margin_bottom(22);
+        widget.set_margin_bottom(18);
         widget.set_margin_start(12);
         widget.set_margin_end(12);
-        // A fixed width: the card does not jump about as the step text changes.
-        widget.set_size_request(400, -1);
+        // A fixed width: the card does not jump about as the step text changes, and the labels
+        // below cap their natural width so a long file name never widens it.
+        widget.set_size_request(300, -1);
         widget.set_visible(false);
         widget.set_can_target(false);
 
-        const BADGE: i32 = 34;
+        const BADGE: i32 = 22;
         let badge = gtk::DrawingArea::new();
         badge.set_content_width(BADGE);
         badge.set_content_height(BADGE);
@@ -327,6 +335,8 @@ impl FileStatus {
         title.set_xalign(0.0);
         title.set_hexpand(true);
         title.set_ellipsize(gtk::pango::EllipsizeMode::Middle); // keeps the start and the .jxl
+        title.set_width_chars(1);
+        title.set_max_width_chars(24);
         let percent = gtk::Label::new(None);
         percent.add_css_class("ink-status-percent");
         percent.set_xalign(1.0);
@@ -341,8 +351,11 @@ impl FileStatus {
         detail.set_hexpand(true);
         detail.set_wrap(true);
         detail.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-        detail.set_max_width_chars(52);
+        detail.set_max_width_chars(34);
         detail.set_width_chars(1);
+        // At most three lines; a long path or error ends in "…" (the log has it whole).
+        detail.set_lines(3);
+        detail.set_ellipsize(gtk::pango::EllipsizeMode::End);
         let elapsed = gtk::Label::new(None);
         elapsed.add_css_class("ink-status-elapsed");
         elapsed.set_xalign(1.0);
@@ -351,7 +364,7 @@ impl FileStatus {
         bottom.append(&detail);
         bottom.append(&elapsed);
 
-        let text = gtk::Box::new(gtk::Orientation::Vertical, 3);
+        let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
         text.set_valign(gtk::Align::Center);
         text.set_hexpand(true);
         text.append(&top);
@@ -364,7 +377,7 @@ impl FileStatus {
         close.set_focus_on_click(false);
         close.set_visible(false);
 
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         row.append(&badge);
         row.append(&text);
         row.append(&close);
@@ -711,48 +724,42 @@ fn layers_text(n: usize) -> String {
 fn install_file_status_style() {
     const CSS: &str = "
 .ink-file-status {
-    background-color: alpha(#1b1b20, 0.97);
+    background-color: alpha(#1b1b20, 0.92);
     color: #f0f0f2;
-    border: 1px solid alpha(white, 0.11);
-    border-radius: 14px;
-    padding: 12px 14px 12px 12px;
-    box-shadow: 0 8px 28px alpha(black, 0.45), 0 1px 3px alpha(black, 0.3);
+    border: 0;
+    border-radius: 10px;
+    padding: 9px 10px 9px 10px;
+    box-shadow: 0 4px 16px alpha(black, 0.35), 0 0 0 1px alpha(white, 0.06);
 }
 .ink-file-status label { color: #f0f0f2; }
-.ink-file-status .ink-status-title { font-size: 13px; font-weight: 600; }
-.ink-file-status .ink-status-detail { font-size: 12px; color: alpha(#f0f0f2, 0.66); }
-.ink-file-status .ink-status-percent { font-size: 13px; font-weight: 600; font-feature-settings: \"tnum\"; color: #8ab4ff; }
-.ink-file-status .ink-status-elapsed { font-size: 12px; font-feature-settings: \"tnum\"; color: alpha(#f0f0f2, 0.5); }
+.ink-file-status .ink-status-title { font-size: 12px; font-weight: 600; }
+.ink-file-status .ink-status-detail { font-size: 11px; color: alpha(#f0f0f2, 0.55); }
+.ink-file-status .ink-status-percent { font-size: 11px; font-feature-settings: \"tnum\"; color: alpha(#f0f0f2, 0.55); }
+.ink-file-status .ink-status-elapsed { font-size: 11px; font-feature-settings: \"tnum\"; color: alpha(#f0f0f2, 0.4); }
 .ink-file-status button.ink-status-close {
-    min-width: 26px; min-height: 26px; padding: 0; margin: 0;
-    border: 0; border-radius: 13px; box-shadow: none; background: none;
-    color: alpha(#f0f0f2, 0.6); font-size: 12px;
+    min-width: 22px; min-height: 22px; padding: 0; margin: 0;
+    border: 0; border-radius: 11px; box-shadow: none; background: none;
+    color: alpha(#f0f0f2, 0.5); font-size: 11px;
 }
 .ink-file-status button.ink-status-close label { color: inherit; }
 .ink-file-status button.ink-status-close:hover { background-color: alpha(white, 0.10); color: #ffffff; }
-.ink-file-status progressbar, .ink-file-status progressbar > trough { min-height: 6px; min-width: 0; }
+.ink-file-status progressbar, .ink-file-status progressbar > trough { min-height: 3px; min-width: 0; }
 .ink-file-status progressbar > trough {
-    border: 0; border-radius: 3px; padding: 0; background-color: alpha(white, 0.09); box-shadow: none;
+    border: 0; border-radius: 2px; padding: 0; background-color: alpha(white, 0.08); box-shadow: none;
 }
 .ink-file-status progressbar > trough > progress {
-    min-height: 6px; border: 0; border-radius: 3px; box-shadow: none; background-image: none; background-color: #8ab4ff;
+    min-height: 3px; border: 0; border-radius: 2px; box-shadow: none; background-image: none; background-color: alpha(#f0f0f2, 0.75);
 }
-.ink-file-status.done { border-color: alpha(#77c9a1, 0.55); }
-.ink-file-status.done progressbar > trough > progress { background-color: #77c9a1; }
-.ink-file-status.warning { border-color: alpha(#f2c46d, 0.6); }
-.ink-file-status.warning .ink-status-detail { color: alpha(#fbeacb, 0.92); }
-.ink-file-status.warning progressbar > trough > progress { background-color: #f2c46d; }
-.ink-file-status.failed { background-color: alpha(#2a171b, 0.98); border-color: alpha(#ff6575, 0.75); }
-.ink-file-status.failed .ink-status-detail { color: alpha(#ffe4e7, 0.9); }
-.ink-file-status.failed progressbar > trough > progress { background-color: #ff6575; }
-.ink-file-status.blocked { border-color: #ff6575; }
+.ink-file-status.done progressbar > trough > progress { background-color: alpha(#77c9a1, 0.85); }
+.ink-file-status.warning progressbar > trough > progress { background-color: alpha(#f2c46d, 0.85); }
+.ink-file-status.failed progressbar > trough > progress { background-color: alpha(#ff6575, 0.85); }
 .ink-file-status.blocked .ink-status-detail { color: #ffb8c0; }
 .ink-new-canvas .ink-new-info { font-size: 12px; opacity: 0.6; }
 .ink-new-canvas .ink-new-message { font-size: 12px; padding: 7px 10px; border-radius: 8px; }
-.ink-new-canvas .ink-new-message.error { color: #ff8a95; background-color: alpha(#ff6575, 0.12); }
-.ink-new-canvas .ink-new-message.warning { color: #e9b95a; background-color: alpha(#f2c46d, 0.12); }
-.ink-new-canvas spinbutton.error { outline: 2px solid alpha(#ff6575, 0.8); outline-offset: -2px; }
-.ink-new-canvas spinbutton.warning { outline: 2px solid alpha(#f2c46d, 0.7); outline-offset: -2px; }
+.ink-new-canvas .ink-new-message.error { color: #ff8a95; background-color: alpha(white, 0.04); }
+.ink-new-canvas .ink-new-message.warning { color: #e9b95a; background-color: alpha(white, 0.04); }
+.ink-new-canvas spinbutton.error { border-color: alpha(#ff6575, 0.55); }
+.ink-new-canvas spinbutton.warning { border-color: alpha(#f2c46d, 0.5); }
 ";
     if let Some(display) = gdk::Display::default() {
         let provider = gtk::CssProvider::new();
@@ -807,6 +814,14 @@ struct App {
     busy: Cell<bool>,
     force_close: Cell<bool>,
     last_dir: RefCell<Option<gio::File>>,
+    /// The folder the drawing on the canvas was saved to with the file chooser (this session
+    /// only; an open or a new canvas forgets it). Ctrl+S then saves a new, freshly named copy
+    /// there without asking (Ctrl+Shift+S always asks).
+    save_folder: RefCell<Option<PathBuf>>,
+    /// A save to `save_folder` without the file chooser is running in the background.
+    quick_saving: Cell<bool>,
+    /// Ctrl+S was pressed again during that save: save once more when it is done.
+    save_again: Cell<bool>,
     /// Name of the drawing on the canvas (three words, unless it came from an odd file name).
     name: RefCell<DrawingName>,
     /// The tool dock; kept here so it lives as long as the window.
@@ -829,6 +844,8 @@ struct App {
     title_label: gtk::Label,
     /// The togglable performance overlay (see perf_hud.rs).
     perf_hud: Rc<perf_hud::PerfHud>,
+    /// The window shape from Settings the window has now (picking another resizes it).
+    window_ratio: Cell<(u32, u32)>,
 }
 
 impl App {
@@ -876,6 +893,11 @@ impl App {
         if let Some(path) = self.last_dir.borrow().as_ref().and_then(|dir| dir.path()) {
             settings::set_last_save_folder(Some(&path));
         }
+    }
+
+    /// The folder Ctrl+S saves to without asking, if there is one (and it is still there).
+    fn quick_save_folder(&self) -> Option<PathBuf> {
+        self.save_folder.borrow().clone().filter(|d| d.is_dir())
     }
 
     fn dialog(&self, title: &str, initial_name: Option<&str>) -> gtk::FileDialog {
@@ -959,21 +981,18 @@ const ASK_CSS: &str = "
 window.ink-ask, window.ink-ask.background {
     background-color: #1c1c1f;
     color: #ececef;
-    border-radius: 16px;
+    border-radius: 12px;
 }
 window.ink-ask.csd {
-    box-shadow: 0 6px 22px alpha(black, 0.45), 0 0 0 1px alpha(white, 0.10);
+    box-shadow: 0 6px 22px alpha(black, 0.45), 0 0 0 1px alpha(white, 0.07);
 }
-window.ink-ask.danger.csd { box-shadow: 0 6px 22px alpha(black, 0.45), 0 0 0 1px alpha(#ff6575, 0.40); }
-window.ink-ask.caution.csd { box-shadow: 0 6px 22px alpha(black, 0.45), 0 0 0 1px alpha(#f2c46d, 0.40); }
-window.ink-ask.info.csd { box-shadow: 0 6px 22px alpha(black, 0.45), 0 0 0 1px alpha(#8ab4f8, 0.40); }
 window.ink-ask label { color: #ececef; }
-window.ink-ask.info .ink-ask-badge { background-color: alpha(#8ab4f8, 0.16); color: #8ab4f8; }
+window.ink-ask.info .ink-ask-badge { background-color: alpha(white, 0.07); color: alpha(#ececef, 0.8); }
 window.ink-ask spinbutton {
     background-color: alpha(white, 0.06); border: 1px solid alpha(white, 0.10); border-radius: 9px;
     box-shadow: none; color: #ececef; outline: none;
 }
-window.ink-ask spinbutton:focus-within { border-color: alpha(#8ab4f8, 0.7); }
+window.ink-ask spinbutton:focus-within { border-color: alpha(white, 0.28); }
 window.ink-ask spinbutton text { color: #ececef; font-feature-settings: \"tnum\"; }
 window.ink-ask spinbutton > button {
     min-height: 0; min-width: 0; padding: 0 9px; border: 0; border-radius: 0;
@@ -987,21 +1006,21 @@ window.ink-ask check {
 window.ink-ask check:checked { background-color: #8ab4f8; border-color: #8ab4f8; }
 window.ink-ask checkbutton label { color: alpha(#ececef, 0.85); font-size: 12px; }
 window.ink-ask .ink-ask-badge {
-    min-width: 34px; min-height: 34px; border-radius: 99px;
-    font-size: 16px; font-weight: 800;
+    min-width: 28px; min-height: 28px; border-radius: 99px;
+    font-size: 14px; font-weight: 700;
 }
-window.ink-ask.danger .ink-ask-badge { background-color: alpha(#ff6575, 0.16); color: #ff8a95; }
-window.ink-ask.caution .ink-ask-badge { background-color: alpha(#f2c46d, 0.16); color: #f2c46d; }
-window.ink-ask .ink-ask-title { font-size: 14px; font-weight: 700; }
+window.ink-ask.danger .ink-ask-badge { background-color: alpha(#ff6575, 0.12); color: #ff8a95; }
+window.ink-ask.caution .ink-ask-badge { background-color: alpha(#f2c46d, 0.12); color: #f2c46d; }
+window.ink-ask .ink-ask-title { font-size: 14px; font-weight: 600; }
 window.ink-ask .ink-ask-detail { font-size: 12px; color: alpha(#ececef, 0.68); }
-window.ink-ask .ink-ask-facts { background-color: alpha(white, 0.045); border-radius: 10px; padding: 8px 10px; }
+window.ink-ask .ink-ask-facts { background-color: alpha(white, 0.035); border-radius: 8px; padding: 8px 10px; }
 window.ink-ask .ink-ask-facts label { font-size: 11.5px; font-feature-settings: \"tnum\"; }
-window.ink-ask .ink-ask-facts .ink-ask-fact-glyph { color: #8ab4f8; }
+window.ink-ask .ink-ask-facts .ink-ask-fact-glyph { color: alpha(#ececef, 0.4); }
 window.ink-ask .ink-ask-facts .ink-ask-fact-what { color: alpha(#ececef, 0.55); }
 window.ink-ask .ink-ask-facts .ink-ask-fact { color: alpha(#ececef, 0.9); }
 window.ink-ask .ink-ask-facts .unsaved { color: #ff8a95; }
 window.ink-ask button {
-    min-height: 32px; padding: 0 11px; border-radius: 9px; border: 1px solid alpha(white, 0.10);
+    min-height: 30px; padding: 0 11px; border-radius: 8px; border: 0;
     background-image: none; background-color: alpha(white, 0.07); box-shadow: none; color: #ececef;
 }
 window.ink-ask button label { color: inherit; }
@@ -1009,14 +1028,14 @@ window.ink-ask button:hover { background-color: alpha(white, 0.13); }
 window.ink-ask button:focus-visible { outline: 2px solid alpha(#8ab4f8, 0.8); outline-offset: 1px; }
 window.ink-ask .ink-ask-key {
     font-size: 10px; padding: 0 4px; border-radius: 4px; margin-left: 2px;
-    border: 1px solid alpha(currentColor, 0.35); opacity: 0.75;
+    border: 1px solid alpha(currentColor, 0.25); opacity: 0.6;
 }
-window.ink-ask button.ink-ask-save { background-color: #8ab4f8; border-color: #8ab4f8; color: #14161a; font-weight: 600; }
+window.ink-ask button.ink-ask-save { background-color: #8ab4f8; color: #14161a; font-weight: 600; }
 window.ink-ask button.ink-ask-save:hover { background-color: #a5c5fa; }
-window.ink-ask.danger button.ink-ask-go { color: #ff8a95; border-color: alpha(#ff6575, 0.35); background-color: alpha(#ff6575, 0.08); }
-window.ink-ask.danger button.ink-ask-go:hover { background-color: #ff6575; border-color: #ff6575; color: #1c1c1f; }
-window.ink-ask.caution button.ink-ask-go { color: #f2c46d; border-color: alpha(#f2c46d, 0.35); background-color: alpha(#f2c46d, 0.08); }
-window.ink-ask.caution button.ink-ask-go:hover { background-color: #f2c46d; border-color: #f2c46d; color: #1c1c1f; }
+window.ink-ask.danger button.ink-ask-go { color: #ff8a95; background-color: alpha(white, 0.05); }
+window.ink-ask.danger button.ink-ask-go:hover { background-color: alpha(#ff6575, 0.18); }
+window.ink-ask.caution button.ink-ask-go { color: #f2c46d; background-color: alpha(white, 0.05); }
+window.ink-ask.caution button.ink-ask-go:hover { background-color: alpha(#f2c46d, 0.18); }
 ";
 
 /// A question card's content and its buttons: the body of `App::ask`'s window, and the
@@ -1214,7 +1233,7 @@ fn build_ask(app: &App, q: &Ask, answer: impl Fn(Answer) + 'static) -> gtk::Wind
 /// Save before the drawing is replaced or the window closes. `Ok(true)`: saved, go on;
 /// `Ok(false)`: the save was cancelled, so stop; `Err`: the save failed (nothing replaced).
 async fn save_first(app: &Rc<App>) -> Result<bool, String> {
-    match save_inner(app).await {
+    match save_inner(app, false).await {
         Ok(Some(_)) => Ok(true),
         Ok(None) => Ok(false),
         Err(msg) => {
@@ -1224,7 +1243,7 @@ async fn save_first(app: &Rc<App>) -> Result<bool, String> {
     }
 }
 
-/// The suggested file name for the drawing: `drawing_<word-name>_<date>_<time>.jxl`.
+/// The suggested file name for the drawing: `art_<word-name>_<date>_<time>.jxl`.
 fn default_name(name: &DrawingName) -> String {
     let stamp = glib::DateTime::now_local()
         .ok()
@@ -1241,8 +1260,16 @@ fn dismissed(e: &glib::Error) -> bool {
 
 // ---- save ------------------------------------------------------------------
 
-async fn save(app: Rc<App>) {
+/// Ctrl+S (`pick` false): the first time for a drawing, the file chooser; after that the same
+/// file again, written in the background without asking, while drawing goes on. Ctrl+S again
+/// during that save is not refused: it saves once more when the running save is done.
+/// Ctrl+Shift+S (`pick` true): always the file chooser.
+async fn save(app: Rc<App>, pick: bool) {
     if app.busy.get() {
+        if !pick && app.quick_saving.get() {
+            app.save_again.set(true);
+            return;
+        }
         app.file_status.blocked(FileAction::Save);
         return;
     }
@@ -1250,33 +1277,63 @@ async fn save(app: Rc<App>) {
         app.canvas.notice("Finish the transform first: Enter applies it, Esc cancels it");
         return;
     }
+    let quick = !pick && app.quick_save_folder().is_some();
+    if quick && !app.canvas.is_dirty() && !app.canvas.is_stroking() {
+        app.canvas.notice("Already saved"); // another copy would be the same picture
+        return;
+    }
     app.busy.set(true);
-    // Ctrl+S with the pen still down: the save is not refused (the shortcut would be lost), it
-    // waits for the stroke to end and then saves the drawing with that stroke in it.
+    app.quick_saving.set(quick);
+    app.save_again.set(false);
+    let mut pick = pick;
+    loop {
+        if !wait_for_pen_up(&app).await {
+            app.canvas.notice("Lift the pen to save");
+            break;
+        }
+        if !pick && app.quick_save_folder().is_some() {
+            app.file_status.begin(FileAction::Save, "Saving a new copy", "In the background — keep drawing");
+        } else {
+            app.file_status.begin(FileAction::Save, "Save drawing", "Choose where to save it in the file chooser…");
+        }
+        let result = save_inner(&app, pick).await;
+        let worked = matches!(result, Ok(Some(_)));
+        let outcome = match result {
+            Ok(Some(saved)) => Outcome::Done(format!("Saved “{}”", saved.file_name), saved.summary),
+            Ok(None) => Outcome::Cancelled("Save cancelled".into(), "Nothing was written.".into()),
+            Err(msg) => {
+                log::error(format!("The drawing was not saved: {msg}"));
+                Outcome::Failed(
+                    "The drawing was not saved".into(),
+                    format!("{} Your drawing is still here, and no existing file was changed.", sentence(&msg)),
+                )
+            }
+        };
+        app.file_status.finish(outcome);
+        // Ctrl+S pressed again meanwhile: the strokes since that snapshot go to the same file.
+        if !(worked && app.save_again.replace(false) && app.canvas.is_dirty() && app.quick_save_folder().is_some()) {
+            break;
+        }
+        pick = false;
+        app.quick_saving.set(true);
+    }
+    app.quick_saving.set(false);
+    app.save_again.set(false);
+    app.busy.set(false);
+}
+
+/// Ctrl+S with the pen still down is not refused (the shortcut would be lost): the save waits
+/// for the stroke to end and then saves the drawing with that stroke in it. False if the pen
+/// stayed down for a minute.
+async fn wait_for_pen_up(app: &Rc<App>) -> bool {
     let waited = Instant::now();
     while app.canvas.is_stroking() {
         if waited.elapsed() > Duration::from_secs(60) {
-            app.busy.set(false);
-            app.canvas.notice("Lift the pen to save");
-            return;
+            return false;
         }
         glib::timeout_future(Duration::from_millis(16)).await;
     }
-    app.file_status.begin(FileAction::Save, "Save drawing", "Choose where to save it in the file chooser…");
-    let result = save_inner(&app).await;
-    app.busy.set(false);
-    let outcome = match result {
-        Ok(Some(saved)) => Outcome::Done(format!("Saved “{}”", saved.file_name), saved.summary),
-        Ok(None) => Outcome::Cancelled("Save cancelled".into(), "Nothing was written.".into()),
-        Err(msg) => {
-            log::error(format!("The drawing was not saved: {msg}"));
-            Outcome::Failed(
-                "The drawing was not saved".into(),
-                format!("{} Your drawing is still here, and no existing file was changed.", sentence(&msg)),
-            )
-        }
-    };
-    app.file_status.finish(outcome);
+    true
 }
 
 /// What the card says after a save or an open worked.
@@ -1290,7 +1347,77 @@ fn file_summary(layers: usize, (w, h): (i64, i64), bytes: u64) -> String {
     format!("{} · {w} × {h} px · {}", layers_text(layers), io::human_bytes(bytes))
 }
 
-async fn save_inner(app: &Rc<App>) -> Result<Option<Finished>, String> {
+/// Save the drawing: as a new file (never over an old one) in the folder it was saved to this
+/// session, or (`pick`, or no such folder yet) where the file chooser says. `Ok(None)`: the
+/// user cancelled.
+async fn save_inner(app: &Rc<App>, pick: bool) -> Result<Option<Finished>, String> {
+    let folder = if pick { None } else { app.quick_save_folder() };
+    let quick = folder.is_some();
+    let path = match folder {
+        Some(dir) => fresh_path(&dir, &default_name(&app.name.borrow())),
+        None => match pick_save_path(app).await? {
+            Some(path) => path,
+            None => return Ok(None),
+        },
+    };
+    let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+
+    // Capture only shared tile references on the GTK thread. Full-resolution compositing,
+    // layer extraction, encoding and verification all happen in the worker.
+    let canvas::Export { image, state_id, document_id } = app.canvas.export();
+    // The time up to this snapshot is what the file saves; time spent while it is written is new
+    // unsaved work and stays on the clock.
+    let spent_at_export = app.spent_secs.get();
+    let (w, h) = image.dimensions();
+    let layers = image.layer_count();
+    let save_ticket = io::begin_save(&path);
+    let progress = Arc::new(io::Progress::default());
+    app.file_status.working(&format!("Saving “{file_name}”"), progress.clone());
+    // Low priority, on its own pool: the pen keeps the CPU while the file is written.
+    let written = gio::spawn_blocking(move || compute::background(|| io::save_jxl_shared_with_ticket(save_ticket, image, &progress)))
+        .await
+        .map_err(|_| "The save worker crashed; nothing was written".to_string())
+        .and_then(|r| r);
+    let bytes = match written {
+        Ok(bytes) => bytes,
+        Err(msg) if quick => {
+            // The next Ctrl+S asks where to save again.
+            *app.save_folder.borrow_mut() = None;
+            return Err(format!("{} Ctrl+S asks where to save next time", sentence(&msg)));
+        }
+        Err(msg) => return Err(msg),
+    };
+
+    if app.canvas.mark_saved(document_id, state_id) {
+        app.spent_secs.set(app.spent_secs.get().saturating_sub(spent_at_export));
+        if !quick {
+            // The drawing now carries the name of its file, and Ctrl+S saves its next copies
+            // in the same folder.
+            *app.name.borrow_mut() = DrawingName::from_file_name(&file_name);
+            app.remember_dir(&gio::File::for_path(&path));
+            *app.save_folder.borrow_mut() = path.parent().map(Path::to_path_buf);
+        }
+    }
+    app.update_title();
+    let summary = format!("{} · verified", file_summary(layers, (w as i64, h as i64), bytes));
+    Ok(Some(Finished { file_name, summary }))
+}
+
+/// `dir/name`, or, if a file of that name is already there, `dir/<stem>_2.jxl` and so on:
+/// a save without the file chooser never replaces a file.
+fn fresh_path(dir: &Path, name: &str) -> PathBuf {
+    let first = dir.join(name);
+    if !first.exists() {
+        return first;
+    }
+    let stem = name.strip_suffix(".jxl").unwrap_or(name);
+    (2..).map(|n| dir.join(format!("{stem}_{n}.jxl"))).find(|p| !p.exists()).expect("a free name")
+}
+
+/// The file chooser for a save, on a fresh name in the last folder used. Always ends in `.jxl`.
+/// Replacing a file is always confirmed in a modal: the chooser's own, or ours when `.jxl` had
+/// to be added (the chooser asked about another name). `Ok(None)`: cancelled.
+async fn pick_save_path(app: &Rc<App>) -> Result<Option<PathBuf>, String> {
     let suggested = default_name(&app.name.borrow());
     let file = match app.dialog("Save drawing", Some(&suggested)).save_future(Some(&app.window)).await {
         Ok(f) => f,
@@ -1323,32 +1450,7 @@ async fn save_inner(app: &Rc<App>) -> Result<Option<Finished>, String> {
             }
         }
     }
-    let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-
-    // Capture only shared tile references on the GTK thread. Full-resolution compositing,
-    // layer extraction, encoding and verification all happen in the worker.
-    let canvas::Export { image, state_id, document_id } = app.canvas.export();
-    // The time up to this snapshot is what the file saves; time spent while it is written is new
-    // unsaved work and stays on the clock.
-    let spent_at_export = app.spent_secs.get();
-    let (w, h) = image.dimensions();
-    let layers = image.layer_count();
-    let target = path.clone();
-    let save_ticket = io::begin_save(&target);
-    let progress = Arc::new(io::Progress::default());
-    app.file_status.working(&format!("Saving “{file_name}”"), progress.clone());
-    // Low priority, on its own pool: the pen keeps the CPU while the file is written.
-    let bytes = gio::spawn_blocking(move || compute::background(|| io::save_jxl_shared_with_ticket(save_ticket, image, &progress)))
-        .await
-        .map_err(|_| "The save worker crashed; nothing was written".to_string())??;
-
-    if app.canvas.mark_saved(document_id, state_id) {
-        app.spent_secs.set(app.spent_secs.get().saturating_sub(spent_at_export));
-    }
-    app.remember_dir(&file);
-    app.update_title();
-    let summary = format!("{} · verified", file_summary(layers, (w as i64, h as i64), bytes));
-    Ok(Some(Finished { file_name, summary }))
+    Ok(Some(path))
 }
 
 // ---- open ------------------------------------------------------------------
@@ -1432,6 +1534,7 @@ async fn open_inner(app: &Rc<App>) -> Result<Option<(Finished, Option<String>)>,
     app.canvas.open_document(loaded.data);
     app.spent_secs.set(0); // a different drawing: the clock starts again
     app.remember_dir(&file);
+    *app.save_folder.borrow_mut() = None; // Ctrl+S asks once where this drawing goes
     // The drawing takes the name its file carries (three words, or just the file's own name).
     let name = path.file_name().map(|n| DrawingName::from_file_name(&n.to_string_lossy()));
     *app.name.borrow_mut() = name.unwrap_or_else(DrawingName::random);
@@ -1453,7 +1556,7 @@ async fn new_file(app: Rc<App>, size: Option<(i32, i32)>, answered: Option<Answe
         return;
     }
     app.busy.set(true); // a second Ctrl+N while the dialog is open must not stack another
-    let (w, h) = size.unwrap_or((canvas::DEFAULT_W, canvas::DEFAULT_H));
+    let (w, h) = size.unwrap_or_else(settings::canvas_size);
     let go = if app.canvas.is_dirty() {
         app.file_status.begin(FileAction::New, "New canvas", "The drawing has unsaved changes — waiting for your answer…");
         let detail = format!("A blank {w} × {h} px canvas replaces the drawing, and its unsaved changes are lost.");
@@ -1489,6 +1592,7 @@ async fn new_file(app: Rc<App>, size: Option<(i32, i32)>, answered: Option<Answe
     if go {
         app.canvas.new_blank(w, h, true);
         app.spent_secs.set(0);
+        *app.save_folder.borrow_mut() = None;
         *app.name.borrow_mut() = DrawingName::random(); // a new canvas is a new drawing
         app.update_title();
         app.file_status.begin(FileAction::New, "", "");
@@ -1543,18 +1647,36 @@ fn check_size(what: &str, sb: &gtk::SpinButton) -> SizeCheck {
     }
 }
 
+/// What the size card is for: a new canvas now (Ctrl+Shift+N), or the size new canvases get
+/// (Settings > New canvas size). The same card either way.
+#[derive(Clone, Copy, PartialEq)]
+enum SizeCard {
+    New,
+    Default,
+}
+
 /// Ctrl+Shift+N: ask for the canvas size (width, height, the ratio shown for information).
 fn new_sized(app: Rc<App>) {
-    if app.busy.get() {
-        app.file_status.blocked(FileAction::New);
-        return;
+    size_card(app, SizeCard::New);
+}
+
+/// The size card. `SizeCard::New` makes the canvas (asking first about unsaved changes, on a
+/// second page); `SizeCard::Default` only stores the size for new canvases.
+fn size_card(app: Rc<App>, purpose: SizeCard) {
+    let new = purpose == SizeCard::New;
+    if new {
+        if app.busy.get() {
+            app.file_status.blocked(FileAction::New);
+            return;
+        }
+        if app.canvas.is_drawing() {
+            app.canvas.notice("Finish the current stroke before creating a new canvas");
+            return;
+        }
+        app.busy.set(true);
+        app.file_status.begin(FileAction::New, "New canvas", "Choose the size in the dialog…");
     }
-    if app.canvas.is_drawing() {
-        app.canvas.notice("Finish the current stroke before creating a new canvas");
-        return;
-    }
-    app.busy.set(true);
-    app.file_status.begin(FileAction::New, "New canvas", "Choose the size in the dialog…");
+    let (dw, dh) = settings::canvas_size();
 
     let spin = |v: i32| {
         let adj = gtk::Adjustment::new(v as f64, 1.0, io::MAX_DIM as f64, 1.0, 64.0, 0.0);
@@ -1570,8 +1692,8 @@ fn new_sized(app: Rc<App>) {
         s.set_hexpand(true);
         s
     };
-    let (w, h) = (spin(canvas::DEFAULT_W), spin(canvas::DEFAULT_H));
-    let ratio = gtk::Label::new(Some(&ratio_text(canvas::DEFAULT_W, canvas::DEFAULT_H)));
+    let (w, h) = (spin(dw), spin(dh));
+    let ratio = gtk::Label::new(Some(&ratio_text(dw, dh)));
     ratio.set_xalign(0.0);
     ratio.add_css_class("ink-new-info");
 
@@ -1584,7 +1706,7 @@ fn new_sized(app: Rc<App>) {
     message.set_visible(false);
 
     let cancel = ask_button("↩ Cancel", Some("Esc"));
-    let ok = ask_button("+ Create", Some("Enter"));
+    let ok = ask_button(if new { "+ Create" } else { "✓ Set default" }, Some("Enter"));
     ok.add_css_class("ink-ask-save");
 
     let validate = {
@@ -1633,7 +1755,7 @@ fn new_sized(app: Rc<App>) {
     // Keep proportions: editing one size moves the other so the ratio stays what it was when
     // the box was ticked. (A size counts once it is confirmed: Enter, Tab, or leaving the field.)
     let lock = gtk::CheckButton::with_label("Keep proportions");
-    let kept = Rc::new(Cell::new(canvas::DEFAULT_W as f64 / canvas::DEFAULT_H as f64));
+    let kept = Rc::new(Cell::new(dw as f64 / dh as f64));
     let moving = Rc::new(Cell::new(false)); // one field is moving the other: no echo
     {
         let (w, h, kept) = (w.clone(), h.clone(), kept.clone());
@@ -1660,11 +1782,15 @@ fn new_sized(app: Rc<App>) {
         });
     }
 
-    let head = ask_head(
-        "+",
-        "New canvas",
-        &format!("Up to {0} × {0} px. Fields take math: 1024*2, 4096/2, or *2 to double.", io::MAX_DIM),
-    );
+    let head = if new {
+        ask_head("+", "New canvas", &format!("Up to {0} × {0} px. Fields take math: 1024*2, 4096/2, or *2 to double.", io::MAX_DIM))
+    } else {
+        ask_head(
+            "⤢",
+            "Default canvas size",
+            &format!("New drawings (Ctrl+N, and at start) get this size. Up to {0} × {0} px; fields take math.", io::MAX_DIM),
+        )
+    };
 
     let name = |t: &str| {
         let l = gtk::Label::new(Some(t));
@@ -1686,6 +1812,12 @@ fn new_sized(app: Rc<App>) {
     grid.attach(&h, 1, 1, 1, 1);
     grid.attach(&unit(), 2, 1, 1, 1);
     grid.attach(&lock, 1, 2, 2, 1);
+    // Making a canvas of a size can also make it the size every new canvas gets.
+    let remember = gtk::CheckButton::with_label("Use for every new canvas");
+    remember.set_tooltip_text(Some("Ctrl+N and the canvas at start get this size too (also in Settings)"));
+    if new {
+        grid.attach(&remember, 1, 3, 2, 1);
+    }
 
     let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     buttons.set_margin_top(2);
@@ -1714,7 +1846,7 @@ fn new_sized(app: Rc<App>) {
         .build();
     stack.add_named(&size_page, Some("size"));
 
-    let win = ask_window(&app, "New canvas", "info", &stack);
+    let win = ask_window(&app, if new { "New canvas" } else { "Default canvas size" }, "info", &stack);
     win.set_default_widget(Some(&ok));
     validate();
 
@@ -1722,6 +1854,9 @@ fn new_sized(app: Rc<App>) {
     {
         let (app, accepted) = (app.clone(), accepted.clone());
         win.connect_close_request(move |_| {
+            if !new {
+                return glib::Propagation::Proceed;
+            }
             app.busy.set(false);
             if !accepted.get() {
                 app.file_status.finish(Outcome::Cancelled("New canvas cancelled".into(), "The drawing on the canvas is unchanged.".into()));
@@ -1735,9 +1870,13 @@ fn new_sized(app: Rc<App>) {
     }
     // Make the canvas (the window closes first: it holds `busy`).
     let create: Rc<dyn Fn((i32, i32), Option<Answer>)> = {
-        let (win, app, accepted) = (win.clone(), app.clone(), accepted.clone());
+        let (win, app, accepted, remember) = (win.clone(), app.clone(), accepted.clone(), remember.clone());
         Rc::new(move |size, answer| {
             accepted.set(true);
+            if remember.is_active() {
+                settings::set_canvas_size(size);
+                app.dock.sync_settings();
+            }
             win.close();
             glib::spawn_future_local(new_file(app.clone(), Some(size), answer));
         })
@@ -1765,6 +1904,12 @@ fn new_sized(app: Rc<App>) {
             w.update(); // take a value that was typed but not confirmed yet
             h.update();
             let size = (w.value_as_int(), h.value_as_int());
+            if !new {
+                settings::set_canvas_size(size);
+                app.dock.sync_settings();
+                win.close();
+                return;
+            }
             if !app.canvas.is_dirty() {
                 create(size, None);
                 return;
@@ -2025,11 +2170,14 @@ fn build_ui(gtk_app: &gtk::Application) {
     root.add_overlay(&perf_hud.widget);
     perf_hud.set_visible(settings::performance_overlay());
 
+    // The window opens in the shape set in Settings (4:3 unless changed), at a modest size.
+    // (A benchmark always runs in the same window.)
+    let (win_w, win_h) = if bench::requested().is_some() { (1280, 800) } else { settings::window_size(settings::window_ratio()) };
     let window = gtk::ApplicationWindow::builder()
         .application(gtk_app)
         .title("inku")
-        .default_width(1280)
-        .default_height(800)
+        .default_width(win_w)
+        .default_height(win_h)
         .child(&root)
         .build();
     if bench::requested().is_some() {
@@ -2051,6 +2199,9 @@ fn build_ui(gtk_app: &gtk::Application) {
         busy: Cell::new(false),
         force_close: Cell::new(false),
         last_dir: RefCell::new(settings::last_save_folder().filter(|path| path.is_dir()).map(|path| gio::File::for_path(path))),
+        save_folder: RefCell::new(None),
+        quick_saving: Cell::new(false),
+        save_again: Cell::new(false),
         name: RefCell::new(DrawingName::random()),
         dock,
         spent_secs: Cell::new(0),
@@ -2061,6 +2212,7 @@ fn build_ui(gtk_app: &gtk::Application) {
         last_title: RefCell::new(String::new()),
         title_label,
         perf_hud: perf_hud.clone(),
+        window_ratio: Cell::new(settings::window_ratio()),
     });
 
     {
@@ -2072,6 +2224,19 @@ fn build_ui(gtk_app: &gtk::Application) {
                 app.perf_hud.set_visible(settings::performance_overlay());
                 log::set_enabled(settings::diagnostic_log());
                 app.update_title();
+                // A new window shape shows at once, at the size it opens in at launch. A
+                // maximised or fullscreen window is left alone (it would fight the desktop).
+                let ratio = settings::window_ratio();
+                if app.window_ratio.replace(ratio) != ratio && !app.window.is_maximized() && !app.window.is_fullscreen() {
+                    let (w, h) = settings::window_size(ratio);
+                    app.window.set_default_size(w, h);
+                }
+            }
+        });
+        let weak = Rc::downgrade(&app);
+        app.dock.connect_canvas_size_request(move || {
+            if let Some(app) = weak.upgrade() {
+                size_card(app, SizeCard::Default);
             }
         });
     }
@@ -2319,7 +2484,7 @@ fn build_ui(gtk_app: &gtk::Application) {
                     gdk::Key::a => app.canvas.select_all(),
                     gdk::Key::d => app.canvas.deselect(),
                     gdk::Key::s => {
-                        glib::spawn_future_local(save(app.clone()));
+                        glib::spawn_future_local(save(app.clone(), shift)); // Shift: save as
                     }
                     gdk::Key::e => {
                         glib::spawn_future_local(open(app.clone()));
@@ -2471,7 +2636,8 @@ fn build_ui(gtk_app: &gtk::Application) {
                     Answer::Go => true,
                     Answer::Save => {
                         app.busy.set(true);
-                        app.file_status.begin(FileAction::Save, "Save drawing", "Choose where to save it in the file chooser…");
+                        let detail = if app.quick_save_folder().is_some() { "Writing a new copy…" } else { "Choose where to save it in the file chooser…" };
+                        app.file_status.begin(FileAction::Save, "Save drawing", detail);
                         let saved = save_first(&app).await;
                         app.busy.set(false);
                         match saved {

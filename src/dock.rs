@@ -210,6 +210,43 @@ window.csd {
        surface behind the clipped canvas with the canvas backdrop. */
     background-color: #212123;
 }
+/* Settings: section titles, buttons and the window-shape chips as in the brush editor. */
+.ink-settings label.ink-section {
+    font-size: 11px;
+    font-weight: 600;
+    opacity: 0.55;
+    margin-top: 4px;
+    margin-bottom: -4px;
+}
+.ink-settings button {
+    background: alpha(white, 0.10);
+    color: inherit;
+    border: none;
+    border-radius: 10px;
+    box-shadow: none;
+    min-height: 26px;
+    padding: 0 10px;
+}
+.ink-settings button:hover {
+    background: alpha(white, 0.18);
+}
+.ink-settings button.ink-mode {
+    padding: 0 4px;
+    font-size: 11px;
+    border-radius: 8px;
+    font-variant-numeric: tabular-nums;
+}
+.ink-settings button.ink-mode:checked {
+    background: #8ab4f8;
+    color: #14161a;
+}
+/* A colour setting's swatch button (Settings, the effect bar): the colour wheel opens from it. */
+button.ink-colour-button, .ink-settings button.ink-colour-button {
+    padding: 3px;
+    min-height: 0;
+    min-width: 0;
+    border-radius: 8px;
+}
 .ink-wheel {
     background-color: alpha(#1c1c1f, 0.96);
     border: 1px solid alpha(white, 0.12);
@@ -547,6 +584,8 @@ struct Inner {
     /// When a pen last moved over the window (monotonic us): a mouse is ignored meanwhile.
     pen_seen: Cell<i64>,
     settings_changed: RefCell<Option<Rc<dyn Fn()>>>,
+    /// Settings > New canvas size was clicked: the app shows the size card.
+    canvas_size_request: RefCell<Option<Rc<dyn Fn()>>>,
     /// One row per layer, kept for the layer's whole life and updated in place.
     layer_rows: Rc<RefCell<Vec<LayerRow>>>,
     /// The row being dragged, if any.
@@ -607,6 +646,13 @@ struct Widgets {
     version_title: gtk::Switch,
     diagnostic_log: gtk::Switch,
     focus_hover: gtk::Switch,
+    /// The window's shape at launch: one chip per `settings::WINDOW_RATIOS`.
+    window_ratio: Vec<gtk::ToggleButton>,
+    /// The size new canvases get (opens the size card), and the label on it.
+    canvas_size: gtk::Button,
+    canvas_size_label: gtk::Label,
+    /// The paper colour of new drawings (opens the colour wheel on it).
+    paper: color::ColourButton,
     layer_list: gtk::Fixed,
     layer_hint: gtk::Label,
     layer_add: gtk::Button,
@@ -674,6 +720,7 @@ impl Dock {
             settings_open: Cell::new(false),
             pen_seen: Cell::new(0),
             settings_changed: RefCell::new(None),
+            canvas_size_request: RefCell::new(None),
             layer_rows: Rc::new(RefCell::new(Vec::new())),
             layer_drag: Rc::new(RefCell::new(None)),
             layer_ticking: Rc::new(Cell::new(false)),
@@ -772,6 +819,17 @@ impl Dock {
     /// Notify the application when one of the user-facing settings switches changes.
     pub fn connect_settings_changed(&self, f: impl Fn() + 'static) {
         *self.inner.settings_changed.borrow_mut() = Some(Rc::new(f));
+    }
+
+    /// Settings > New canvas size: `f` shows the size card (it lives with the app's dialogs).
+    pub fn connect_canvas_size_request(&self, f: impl Fn() + 'static) {
+        *self.inner.canvas_size_request.borrow_mut() = Some(Rc::new(f));
+    }
+
+    /// A setting changed elsewhere (the size card): show it.
+    pub fn sync_settings(&self) {
+        let (w, h) = crate::settings::canvas_size();
+        self.inner.ui.canvas_size_label.set_text(&format!("{w} × {h} px"));
     }
 
     /// Move the dock to another window edge. (No setting uses this yet.)
@@ -1086,7 +1144,39 @@ fn build_panel(canvas: &InkCanvas) -> Widgets {
     living_backdrop.set_valign(gtk::Align::Center);
     living_backdrop.set_tooltip_text(Some("Soft, slowly drifting shapes in the drawing's colours behind the canvas (paused while you draw)"));
     living_backdrop.connect_active_notify(|s| crate::settings::set_living_backdrop(s.is_active()));
-    let settings_row = |label: &str, control: &gtk::Switch| {
+    // What new drawings and the window start as.
+    let ratio_grid = gtk::Grid::builder().row_spacing(4).column_spacing(4).column_homogeneous(true).build();
+    let current_ratio = crate::settings::window_ratio();
+    let mut window_ratio: Vec<gtk::ToggleButton> = Vec::new();
+    for (i, &(a, b)) in crate::settings::WINDOW_RATIOS.iter().enumerate() {
+        let chip = gtk::ToggleButton::with_label(&format!("{a}:{b}"));
+        chip.add_css_class("ink-mode");
+        chip.set_focusable(false);
+        chip.set_tooltip_text(Some(if a < b { "Portrait" } else if a == b { "Square" } else { "Landscape" }));
+        if let Some(first) = window_ratio.first() {
+            chip.set_group(Some(first));
+        }
+        chip.set_active((a, b) == current_ratio);
+        ratio_grid.attach(&chip, (i % 4) as i32, (i / 4) as i32, 1, 1);
+        window_ratio.push(chip);
+    }
+    let canvas_size_label = gtk::Label::new(None);
+    let (cw, ch) = crate::settings::canvas_size();
+    canvas_size_label.set_text(&format!("{cw} × {ch} px"));
+    let canvas_size = gtk::Button::new();
+    canvas_size.set_child(Some(&canvas_size_label));
+    canvas_size.set_focusable(false);
+    canvas_size.set_tooltip_text(Some("The size of a new canvas (Ctrl+N, and at start). Ctrl+Shift+N asks each time"));
+    let paper = color::ColourButton::new(crate::settings::paper_colour(), gtk::PositionType::Left);
+    paper.widget().set_tooltip_text(Some("The colour of the paper layer new drawings start with"));
+    paper.set_anchor(&settings_popover); // the wheel opens beside the panel, not over it
+    let section = |title: &str| {
+        let l = gtk::Label::new(Some(title));
+        l.set_xalign(0.0);
+        l.add_css_class("ink-section");
+        l
+    };
+    let settings_row = |label: &str, control: &gtk::Widget| {
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 16);
         let text = gtk::Label::new(Some(label));
         text.set_xalign(0.0);
@@ -1101,13 +1191,20 @@ fn build_panel(canvas: &InkCanvas) -> Widgets {
     settings_body.set_margin_start(14);
     settings_body.set_margin_end(14);
     settings_body.set_size_request(250, -1);
+    settings_body.add_css_class("ink-settings");
     settings_body.append(&settings_title);
-    settings_body.append(&settings_row("Performance in title", &performance_title));
-    settings_body.append(&settings_row("Performance overlay", &performance_overlay));
-    settings_body.append(&settings_row("App version in title", &version_title));
-    settings_body.append(&settings_row("Living background", &living_backdrop));
-    settings_body.append(&settings_row("Focus on hover", &focus_hover));
-    settings_body.append(&settings_row("Diagnostic log", &diagnostic_log));
+    settings_body.append(&section("New drawings"));
+    settings_body.append(&settings_row("Canvas size", canvas_size.upcast_ref()));
+    settings_body.append(&settings_row("Paper colour", paper.widget().upcast_ref()));
+    settings_body.append(&section("Window shape"));
+    settings_body.append(&ratio_grid);
+    settings_body.append(&section("App"));
+    settings_body.append(&settings_row("Performance in title", performance_title.upcast_ref()));
+    settings_body.append(&settings_row("Performance overlay", performance_overlay.upcast_ref()));
+    settings_body.append(&settings_row("App version in title", version_title.upcast_ref()));
+    settings_body.append(&settings_row("Living background", living_backdrop.upcast_ref()));
+    settings_body.append(&settings_row("Focus on hover", focus_hover.upcast_ref()));
+    settings_body.append(&settings_row("Diagnostic log", diagnostic_log.upcast_ref()));
     settings_popover.set_child(Some(&settings_body));
 
     panel.append(&opacity_stack);
@@ -1132,6 +1229,10 @@ fn build_panel(canvas: &InkCanvas) -> Widgets {
         version_title,
         diagnostic_log,
         focus_hover,
+        window_ratio,
+        canvas_size,
+        canvas_size_label,
+        paper,
         layer_list,
         layer_hint,
         layer_add,
@@ -1430,6 +1531,27 @@ impl Inner {
             crate::settings::set_focus_on_hover(s.is_active());
             if let Some(me) = weak.upgrade() {
                 me.notify_settings_changed();
+            }
+        });
+        for (chip, &ratio) in self.ui.window_ratio.iter().zip(crate::settings::WINDOW_RATIOS.iter()) {
+            let weak = Rc::downgrade(self);
+            chip.connect_toggled(move |b| {
+                if b.is_active() {
+                    crate::settings::set_window_ratio(ratio);
+                    if let Some(me) = weak.upgrade() {
+                        me.notify_settings_changed(); // (the window takes the new shape at once)
+                    }
+                }
+            });
+        }
+        self.ui.paper.connect_changed(crate::settings::set_paper_colour);
+        let weak = Rc::downgrade(self);
+        self.ui.canvas_size.connect_clicked(move |_| {
+            let Some(me) = weak.upgrade() else { return };
+            let request = me.canvas_size_request.borrow().clone();
+            me.dismiss_popovers(); // (the card is a window of its own: Settings would close anyway)
+            if let Some(f) = request {
+                f();
             }
         });
         let weak = Rc::downgrade(self);
@@ -2190,8 +2312,11 @@ impl Inner {
                     // layer_hover_count stale until the next focus change. Never let that stale
                     // counter veto an outside click: native popover surfaces are checked below,
                     // while the actual settings trigger keeps its own click-toggle behavior.
+                    // The colour wheel (open on the pen, or on a colour in Settings) is not
+                    // "outside" either: picking a colour must not close the panel it is for.
                     let on_popup = me.settings_hovered.get()
-                        || me.settings_btn_hovered.get();
+                        || me.settings_btn_hovered.get()
+                        || me.colors.contains_event(ev);
                     // Popovers are separate GDK surfaces. Do not interpret events originating
                     // inside the layer navigator or one of its child context menus as outside
                     // clicks, even if a motion leave/enter pair was missed by the window surface.

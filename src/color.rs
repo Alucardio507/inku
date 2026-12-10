@@ -614,6 +614,8 @@ pub struct Picker {
     pending: Cell<bool>,
     /// Prevent a colour set by this wheel from being mistaken for an external colour change.
     committing: Cell<bool>,
+    /// What the wheel edits: None = the pen (the canvas's colour and opacity).
+    target: RefCell<Option<Target>>,
 }
 
 /// The wheel's images, kept between frames: the ring for a display scale and size, the
@@ -708,6 +710,7 @@ impl Picker {
             syncing: Cell::new(false),
             pending: Cell::new(false),
             committing: Cell::new(false),
+            target: RefCell::new(None),
         });
         me.connect_drawing();
         me.connect_drag();
@@ -784,6 +787,43 @@ impl Picker {
 
     // ---- colour state ----
 
+    /// The colour being edited: the pen's, or the target's.
+    fn colour(&self) -> Rgb {
+        let target = self.target.borrow().clone();
+        match target {
+            Some(t) => (t.get)(),
+            None => self.canvas.tool_panel().color,
+        }
+    }
+
+    /// Set the colour being edited (the pen keeps its opacity).
+    fn put_colour(&self, c: Rgb) {
+        let target = self.target.borrow().clone();
+        match target {
+            Some(t) => (t.set)(c),
+            None => self.canvas.set_color(c),
+        }
+    }
+
+    /// Edit another colour than the pen's (None: the pen's again). A target has no opacity, so
+    /// that slider goes; its colour is taken as it is (it does not join the recent colours).
+    fn set_target(&self, target: Option<Target>) {
+        if self.target.borrow().as_ref().map(|t| t.id) == target.as_ref().map(|t| t.id) {
+            return;
+        }
+        self.end_change();
+        self.tracks[3].row.set_visible(target.is_none());
+        *self.target.borrow_mut() = target;
+        let rgb = self.colour();
+        let (l, c, h) = rgb_to_oklch(rgb);
+        if c > 1e-4 {
+            self.ok_h.set(h);
+        }
+        self.ok_l.set(l);
+        self.ok_c.set(c);
+        self.base.set(None);
+    }
+
     /// The chroma that shows: the one asked for, as far as sRGB can have it at this lightness and hue.
     fn eff_c(&self) -> f64 {
         self.ok_c.get().min(max_chroma(self.ok_l.get(), self.ok_h.get()))
@@ -797,7 +837,7 @@ impl Picker {
     /// Follow the canvas's colour (it may have changed by picking). The hue is kept when the
     /// colour is grey or black, which have none of their own.
     pub fn sync(&self) {
-        let rgb = self.canvas.tool_panel().color;
+        let rgb = self.colour();
         if self.current_rgb() != rgb {
             if !self.committing.get() && self.base.get().is_none() {
                 // A colour from elsewhere (the canvas picker, a shortcut) joins the recent colours.
@@ -810,7 +850,7 @@ impl Picker {
             self.ok_l.set(l);
             self.ok_c.set(c);
         }
-        if !self.pending.get() {
+        if !self.pending.get() && self.target.borrow().is_none() {
             // (A change of the wheel's own that has not reached the canvas yet must not be undone.)
             self.alpha.set(self.canvas.pen_opacity());
         }
@@ -824,7 +864,7 @@ impl Picker {
 
     /// Show the recent colours as they are now.
     fn refresh_swatches(&self) {
-        let now = self.canvas.tool_panel().color;
+        let now = self.colour();
         let recent = self.recent.borrow();
         self.recent_row.set_visible(!recent.is_empty());
         for (i, (button, area)) in self.recent_btns.iter().enumerate() {
@@ -856,12 +896,12 @@ impl Picker {
     /// Change to `c` at once (a recent swatch).
     fn jump_to(&self, c: Rgb) {
         self.end_change();
-        let now = self.canvas.tool_panel().color;
+        let now = self.colour();
         if c == now {
             return;
         }
         self.committing.set(true);
-        self.canvas.set_color(c);
+        self.put_colour(c);
         self.committing.set(false);
         // (`sync` takes the new colour into the wheel's own state.)
         self.sync();
@@ -872,7 +912,7 @@ impl Picker {
     /// started, if this is its first step.
     fn begin_change(&self) {
         if self.base.get().is_none() {
-            self.base.set(Some(self.canvas.tool_panel().color));
+            self.base.set(Some(self.colour()));
         }
     }
 
@@ -893,7 +933,7 @@ impl Picker {
     /// Close the current change: where it ended joins the recent colours.
     fn end_change(&self) {
         let Some(base) = self.base.take() else { return };
-        let now = self.canvas.tool_panel().color;
+        let now = self.colour();
         if now != base {
             self.push_recent(now);
         }
@@ -924,7 +964,7 @@ impl Picker {
     /// show keep their lightness and hue and lose the chroma that does not fit.
     fn apply_text(self: &Rc<Self>) {
         let text = self.entry.text();
-        let previous = self.canvas.tool_panel().color;
+        let previous = self.colour();
         let next = match parse_color(text.as_str()) {
             Some(Parsed::Rgb(rgb)) => Some(rgb),
             Some(Parsed::Oklch(l, c, h)) => {
@@ -940,7 +980,7 @@ impl Picker {
                 self.begin_change();
             }
             self.committing.set(true);
-            self.canvas.set_color(rgb);
+            self.put_colour(rgb);
             self.committing.set(false);
         }
         self.sync();
@@ -1410,13 +1450,17 @@ impl Picker {
 
     fn flush(self: &Rc<Self>) {
         self.pending.set(false);
-        let previous = self.canvas.tool_panel().color;
+        let previous = self.colour();
         let next = self.current_rgb();
         if next != previous {
             self.begin_change();
         }
         self.committing.set(true);
-        self.canvas.set_pen(Some(next), Some(self.alpha.get()));
+        let target = self.target.borrow().clone();
+        match target {
+            Some(t) => (t.set)(next),
+            None => self.canvas.set_pen(Some(next), Some(self.alpha.get())),
+        }
         self.committing.set(false);
         self.refresh_swatches();
         self.end_change_later();
@@ -1455,6 +1499,35 @@ const EDGE: i32 = 8;
 /// The panel fades in over this long (microseconds) when it opens.
 const FADE_IN_US: i64 = 110_000;
 
+thread_local! {
+    /// The window's one wheel panel, for colour buttons elsewhere (`ColourButton`).
+    static SHARED: RefCell<std::rc::Weak<ColorPopover>> = RefCell::new(std::rc::Weak::new());
+}
+
+/// The wheel panel of the window, once there is one.
+pub fn shared() -> Option<Rc<ColorPopover>> {
+    SHARED.with(|s| s.borrow().upgrade())
+}
+
+/// Where `widget` is, in `ov`'s coordinates (x, y, w, h), also when it sits in a popover (a
+/// surface of its own, placed relative to the window's).
+fn bounds_in(widget: &gtk::Widget, ov: &gtk::Overlay) -> Option<(i32, i32, i32, i32)> {
+    let (wn, on) = (widget.native()?, ov.native()?);
+    let r = if wn == on {
+        widget.compute_bounds(ov)?
+    } else {
+        let popup = wn.surface()?.downcast::<gdk::Popup>().ok()?;
+        let r = widget.compute_bounds(wn.upcast_ref::<gtk::Widget>())?;
+        let (wx, wy) = wn.surface_transform();
+        let (ox, oy) = on.surface_transform();
+        let x = popup.position_x() as f64 + wx + r.x() as f64 - ox;
+        let y = popup.position_y() as f64 + wy + r.y() as f64 - oy;
+        let p = on.upcast_ref::<gtk::Widget>().compute_point(ov, &gtk::graphene::Point::new(x as f32, y as f32))?;
+        gtk::graphene::Rect::new(p.x(), p.y(), r.width(), r.height())
+    };
+    Some((r.x() as i32, r.y() as i32, r.width() as i32, r.height() as i32))
+}
+
 impl ColorPopover {
     pub fn new(canvas: &InkCanvas, overlay: &gtk::Overlay) -> Rc<ColorPopover> {
         let picker = Picker::new(canvas);
@@ -1477,6 +1550,7 @@ impl ColorPopover {
             on_closed: RefCell::new(Vec::new()),
             fade_gen: Rc::new(Cell::new(0)),
         });
+        SHARED.with(|s| *s.borrow_mut() = Rc::downgrade(&me));
 
         // Placement. (The dock's own handler answers for the dock and returns None for this
         // child, and the other way round.)
@@ -1507,7 +1581,7 @@ impl ColorPopover {
                     E::ButtonPress | E::TouchBegin => {
                         // A right click closes the wheel wherever it lands, on the wheel too.
                         let secondary = ev.downcast_ref::<gdk::ButtonEvent>().is_some_and(|b| b.button() == gdk::BUTTON_SECONDARY);
-                        let inside = ev.position().is_some_and(|(sx, sy)| me.contains_surface_point(sx, sy));
+                        let inside = me.contains_event(ev);
                         if inside && !secondary {
                             glib::Propagation::Proceed
                         } else {
@@ -1559,9 +1633,8 @@ impl ColorPopover {
                 let above = py - GAP - h;
                 (px - w / 2, if below + h + EDGE > oh && above >= EDGE { above } else { below })
             }
-            Some(Anchor::Beside(widget, side)) => match widget.compute_bounds(ov) {
-                Some(r) => {
-                    let b = (r.x() as i32, r.y() as i32, r.width() as i32, r.height() as i32);
+            Some(Anchor::Beside(widget, side)) => match bounds_in(widget, ov) {
+                Some(b) => {
                     let cy = b.1 + b.3 / 2 - h / 2;
                     let cx = b.0 + b.2 / 2 - w / 2;
                     match side {
@@ -1595,9 +1668,37 @@ impl ColorPopover {
         })
     }
 
+    /// Did `ev` (a press) land on the panel? (Not if it came from another surface, a popover.)
+    pub fn contains_event(&self, ev: &gdk::Event) -> bool {
+        if !self.is_open() {
+            return false;
+        }
+        let window = self.overlay.native().and_then(|n| n.surface());
+        if ev.surface().is_none() || ev.surface() != window {
+            return false;
+        }
+        ev.position().is_some_and(|(sx, sy)| self.contains_surface_point(sx, sy))
+    }
+
     /// Open beside `anchor` on the `side` of it, or, with `point` (overlay coordinates), below
-    /// that point of the overlay. Opening it again while it is open moves it.
+    /// that point of the overlay. Opening it again while it is open moves it. It edits the pen.
     pub fn open(&self, anchor: &impl IsA<gtk::Widget>, side: gtk::PositionType, point: Option<P>) {
+        self.picker.set_target(None);
+        self.show(anchor, side, point);
+    }
+
+    /// Open beside `anchor`, editing `target`'s colour instead of the pen's.
+    pub fn open_for(&self, anchor: &impl IsA<gtk::Widget>, side: gtk::PositionType, target: Target) {
+        self.picker.set_target(Some(target));
+        self.show(anchor, side, None);
+    }
+
+    /// Is the panel open on the target with this id?
+    pub fn editing(&self, id: u64) -> bool {
+        self.is_open() && self.picker.target.borrow().as_ref().is_some_and(|t| t.id == id)
+    }
+
+    fn show(&self, anchor: &impl IsA<gtk::Widget>, side: gtk::PositionType, point: Option<P>) {
         *self.anchor.borrow_mut() = Some(match point {
             Some(p) => Anchor::Point(p),
             None => Anchor::Beside(anchor.upcast_ref::<gtk::Widget>().clone(), side),
@@ -1666,6 +1767,7 @@ impl ColorPopover {
         self.panel.set_opacity(1.0);
         *self.anchor.borrow_mut() = None;
         self.picker.reset_transient();
+        self.picker.set_target(None);
         self.picker.canvas.grab_focus();
         for f in self.on_closed.borrow().iter() {
             f();
@@ -1690,6 +1792,180 @@ impl ColorPopover {
     /// Run `f` whenever the panel closes (the dock may then leave).
     pub fn connect_closed<F: Fn() + 'static>(&self, f: F) {
         self.on_closed.borrow_mut().push(Box::new(f));
+    }
+}
+
+// ---- other colours than the pen's ------------------------------------------------------------
+
+/// A colour the wheel can edit instead of the pen's: whoever owns it reads and sets it.
+#[derive(Clone)]
+pub struct Target {
+    /// Tells targets apart (one per `ColourButton`).
+    id: u64,
+    get: Rc<dyn Fn() -> Rgb>,
+    set: Rc<dyn Fn(Rgb)>,
+}
+
+/// A colour setting's button (an effect's colour, the paper colour in Settings): a swatch of the
+/// colour that opens the app's own wheel (never the desktop's colour dialog) on it, and closes
+/// it again on a second click or when the button goes off screen.
+#[derive(Clone)]
+pub struct ColourButton {
+    button: gtk::Button,
+    area: gtk::DrawingArea,
+    colour: Rc<Cell<Rgb>>,
+    id: u64,
+    changed: Rc<RefCell<Vec<Box<dyn Fn(Rgb)>>>>,
+    /// The wheel hangs beside this widget (the button itself, or what holds it).
+    anchor: Rc<RefCell<gtk::Widget>>,
+    side: gtk::PositionType,
+}
+
+impl ColourButton {
+    /// A button showing `colour`; the wheel opens on the `side` of it.
+    pub fn new(colour: Rgb, side: gtk::PositionType) -> ColourButton {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let area = gtk::DrawingArea::new();
+        area.set_content_width(38);
+        area.set_content_height(18);
+        let button = gtk::Button::new();
+        button.set_child(Some(&area));
+        button.add_css_class("ink-colour-button");
+        button.set_focus_on_click(false);
+        button.set_valign(gtk::Align::Center);
+        let me = ColourButton {
+            area: area.clone(),
+            colour: Rc::new(Cell::new(colour)),
+            id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            changed: Rc::default(),
+            anchor: Rc::new(RefCell::new(button.clone().upcast())),
+            side,
+            button,
+        };
+        me.update_tip();
+        {
+            let colour = me.colour.clone();
+            area.set_draw_func(move |_, cr, w, h| swatch(cr, w as f64, h as f64, 5.0, colour.get()));
+        }
+        {
+            // (Weak: the button holds this closure.)
+            let weak = me.downgrade();
+            me.button.connect_clicked(move |_| {
+                let Some(me2) = weak.upgrade() else { return };
+                let Some(wheel) = shared() else { return };
+                if wheel.editing(me2.id) {
+                    wheel.close();
+                    return;
+                }
+                let target = Target {
+                    id: me2.id,
+                    get: Rc::new({
+                        let colour = me2.colour.clone();
+                        move || colour.get()
+                    }),
+                    set: Rc::new({
+                        let me3 = me2.downgrade();
+                        move |c| {
+                            if let Some(me3) = me3.upgrade() {
+                                me3.apply(c);
+                            }
+                        }
+                    }),
+                };
+                let anchor = me2.anchor.borrow().clone();
+                wheel.open_for(&anchor, me2.side, target);
+            });
+        }
+        {
+            // Gone from the screen (its popover closed, the effect bar went): so does the wheel.
+            let id = me.id;
+            me.button.connect_unmap(move |_| {
+                if let Some(wheel) = shared().filter(|w| w.editing(id)) {
+                    wheel.close();
+                }
+            });
+        }
+        me
+    }
+
+    pub fn widget(&self) -> &gtk::Button {
+        &self.button
+    }
+
+    /// Hang the wheel beside `widget` instead of the button (say, the panel the button is in).
+    pub fn set_anchor(&self, widget: &impl IsA<gtk::Widget>) {
+        *self.anchor.borrow_mut() = widget.clone().upcast();
+    }
+
+    pub fn colour(&self) -> Rgb {
+        self.colour.get()
+    }
+
+    /// Show `c` (and tell the listeners, if it is a change); an open wheel follows.
+    pub fn set_colour(&self, c: Rgb) {
+        if self.apply(c) {
+            if let Some(wheel) = shared().filter(|w| w.editing(self.id)) {
+                wheel.sync();
+            }
+        }
+    }
+
+    /// Run `f` with the new colour whenever it changes.
+    pub fn connect_changed(&self, f: impl Fn(Rgb) + 'static) {
+        self.changed.borrow_mut().push(Box::new(f));
+    }
+
+    fn apply(&self, c: Rgb) -> bool {
+        if self.colour.replace(c) == c {
+            return false;
+        }
+        self.area.queue_draw();
+        self.update_tip();
+        for f in self.changed.borrow().iter() {
+            f(c);
+        }
+        true
+    }
+
+    fn update_tip(&self) {
+        self.button.set_tooltip_text(Some(&format!("{}  ·  click for the colour wheel", hex(self.colour.get()))));
+    }
+
+    /// The same button, held weakly (for the closures the wheel keeps).
+    fn downgrade(&self) -> WeakColourButton {
+        WeakColourButton {
+            button: self.button.downgrade(),
+            area: self.area.clone(),
+            colour: Rc::downgrade(&self.colour),
+            id: self.id,
+            changed: Rc::downgrade(&self.changed),
+            anchor: Rc::downgrade(&self.anchor),
+            side: self.side,
+        }
+    }
+}
+
+struct WeakColourButton {
+    button: glib::WeakRef<gtk::Button>,
+    area: gtk::DrawingArea,
+    colour: std::rc::Weak<Cell<Rgb>>,
+    id: u64,
+    changed: std::rc::Weak<RefCell<Vec<Box<dyn Fn(Rgb)>>>>,
+    anchor: std::rc::Weak<RefCell<gtk::Widget>>,
+    side: gtk::PositionType,
+}
+
+impl WeakColourButton {
+    fn upgrade(&self) -> Option<ColourButton> {
+        Some(ColourButton {
+            button: self.button.upgrade()?,
+            area: self.area.clone(),
+            colour: self.colour.upgrade()?,
+            id: self.id,
+            changed: self.changed.upgrade()?,
+            anchor: self.anchor.upgrade()?,
+            side: self.side,
+        })
     }
 }
 

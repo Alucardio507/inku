@@ -45,8 +45,6 @@ const RESIZE_FADE_IN: f32 = 0.14; // seconds, the guide fades in
 /// Samples averaged per side for a rolled, zoomed-out view (the axis-aligned view uses GPU Lanczos3).
 const ROLL_MAX_SAMPLES: usize = 8;
 const FIT_MARGIN: f64 = 12.0; // screen px kept free around the canvas when fitting
-pub const DEFAULT_W: i32 = 4096;
-pub const DEFAULT_H: i32 = 4096;
 const BACKDROP: (f32, f32, f32) = (0.13, 0.13, 0.14);
 /// What transparent canvas looks like (just above the backdrop, so the canvas stays visible).
 pub(crate) const TRANSPARENT: (f32, f32, f32) = (0.20, 0.20, 0.215);
@@ -1164,13 +1162,15 @@ fn handle_shown(h: Handle, across: f64, down: f64) -> bool {
 
 impl State {
     fn new() -> Self {
-        let doc = LayerStack::with_paper(DEFAULT_W, DEFAULT_H);
+        // The start-up canvas is a new drawing as Settings make it (size and paper colour).
+        let (dw, dh) = crate::settings::canvas_size();
+        let doc = LayerStack::with_paper(dw, dh, crate::settings::paper_colour());
         let saved_id = doc.state_id();
         let settings = crate::tool::default_settings();
         State {
             doc,
             tile_cache: crate::render::TileTextureCache::default(),
-            view: View::new(DEFAULT_W as f64, DEFAULT_H as f64),
+            view: View::new(dw as f64, dh as f64),
             view_ready: false,
             fit: true,
             last_size: (0, 0),
@@ -5625,11 +5625,12 @@ impl InkCanvas {
         self.replace_doc(LayerStack::from_data(data), true);
     }
 
-    /// Ctrl+N / Ctrl+Shift+N: a clean, blank canvas. Brush sizes are kept. With `keep_view`
-    /// the camera carries over as in `open_document` (roll, mirrors, framing); without it the
-    /// new canvas is upright and fitted (the benchmark, so no scenario inherits the last view).
+    /// Ctrl+N / Ctrl+Shift+N: a clean, blank canvas, on paper of the colour set in Settings.
+    /// Brush sizes are kept. With `keep_view` the camera carries over as in `open_document`
+    /// (roll, mirrors, framing); without it the new canvas is upright and fitted (the
+    /// benchmark, so no scenario inherits the last view).
     pub fn new_blank(&self, w: i32, h: i32, keep_view: bool) {
-        self.replace_doc(LayerStack::with_paper(w, h), keep_view);
+        self.replace_doc(LayerStack::with_paper(w, h, crate::settings::paper_colour()), keep_view);
     }
 
     /// E: switch between the pen and eraser. From Blend, E selects the eraser. Not mid-stroke.
