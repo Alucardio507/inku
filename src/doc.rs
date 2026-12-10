@@ -2970,6 +2970,17 @@ impl LayerStack {
         self.active
     }
 
+    /// True if the selected layer exists and is hidden: it is not drawn on (what was painted
+    /// could not be seen).
+    pub fn active_hidden(&self) -> bool {
+        self.layer_hidden(self.active)
+    }
+
+    /// True if layer `index` exists and is hidden: nothing changes its pixels until it is shown.
+    pub fn layer_hidden(&self, index: usize) -> bool {
+        self.layers.get(index).is_some_and(|l| !l.visible)
+    }
+
     /// True if some visible layer lies above the selected one.
     pub fn has_visible_above_active(&self) -> bool {
         self.layers.iter().enumerate().any(|(i, l)| l.visible && i > self.active)
@@ -3479,7 +3490,7 @@ impl LayerStack {
     }
 
     /// A small cropped layer image (premultiplied RGBA8), containing only its non-transparent
-    /// bounds. Empty layers have no image; their row still keeps its normal placeholder.
+    /// bounds. Empty layers have no image (their row then shows no thumbnail).
     pub fn layer_thumbnail(&self, index: usize, max_w: u32, max_h: u32) -> Option<(u32, u32, Vec<u8>)> {
         self.layers.get(index)?.doc.thumbnail_rgba(max_w, max_h)
     }
@@ -3489,6 +3500,9 @@ impl LayerStack {
         let layer = self.layers.get(index).ok_or("That layer is gone")?;
         if layer.locked {
             return Err("That layer is locked");
+        }
+        if !layer.visible {
+            return Err("That layer is hidden: show it to change it");
         }
         Ok(layer.doc.read_pixels())
     }

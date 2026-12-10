@@ -335,10 +335,6 @@ button.ink-colour-button, .ink-settings button.ink-colour-button {
     background: alpha(white, 0.18);
     border-color: alpha(#8ab4f8, 0.65);
 }
-.ink-layer-preview {
-    background: alpha(black, 0.18);
-    border-radius: 5px;
-}
 .ink-layers-body {
     padding: 12px;
     color: #ececef;
@@ -1785,8 +1781,9 @@ impl Inner {
             if r.preview_stamp.get() != preview_stamp {
                 *r.preview_data.borrow_mut() = self
                     .canvas
-                    .layer_preview(info.index, 64, 36)
+                    .layer_preview(info.index, PREVIEW_W as u32 * 2, PREVIEW_H as u32 * 2)
                     .and_then(|(iw, ih, rgba)| crate::thumb::texture(iw, ih, &rgba).map(|t| (iw, ih, t)));
+                r.preview.set_visible(r.preview_data.borrow().is_some());
                 r.preview_stamp.set(preview_stamp);
                 r.preview.queue_draw();
             }
@@ -1850,30 +1847,23 @@ impl Inner {
 
         // This thumbnail is cropped to the pixels that actually exist in this layer. It does not
         // reserve empty space for the rest of the canvas, so small marks remain easy to recognize.
+        // It fills the row's whole inner height (no frame), and an empty layer has none at all
+        // (hidden), so an empty row reads as empty at a glance.
         // Drawn by GSK (thumb.rs): the picture is a texture made when the layer changes.
         let preview_data: Rc<RefCell<Option<(u32, u32, gdk::Texture)>>> = Rc::new(RefCell::new(None));
-        let preview = crate::thumb::Thumb::new(52, 32, {
+        let preview = crate::thumb::Thumb::new(PREVIEW_W, PREVIEW_H, {
             let data = preview_data.clone();
             move |thumb, snap, w, h| {
-                snap.append_color(&gdk::RGBA::new(0.12, 0.12, 0.13, 1.0), &graphene::Rect::new(0.0, 0.0, w, h));
                 if let Some((iw, ih, texture)) = data.borrow().as_ref() {
-                    let pad = 2.0;
-                    let (area_w, area_h) = ((w - pad * 2.0).max(1.0), (h - pad * 2.0).max(1.0));
-                    let scale = (area_w / *iw as f32).min(area_h / *ih as f32);
+                    let scale = (w / *iw as f32).min(h / *ih as f32);
                     let (dw, dh) = (*iw as f32 * scale, *ih as f32 * scale);
                     let rect = graphene::Rect::new((w - dw) * 0.5, (h - dh) * 0.5, dw, dh);
                     crate::thumb::append_checker(snap, &rect, 4, thumb.scale_factor(), thumb.checker_level());
                     crate::thumb::append_picture(snap, texture, &rect);
-                } else {
-                    // No pixels: a faint diagonal line.
-                    let path = gsk::PathBuilder::new();
-                    path.move_to(8.0, h - 8.0);
-                    path.line_to(w - 8.0, 8.0);
-                    snap.append_stroke(&path.to_path(), &gsk::Stroke::new(1.0), &gdk::RGBA::new(1.0, 1.0, 1.0, 0.18));
                 }
             }
         });
-        preview.add_css_class("ink-layer-preview");
+        preview.set_visible(false);
         preview.set_valign(gtk::Align::Center);
 
         let name_button = gtk::Button::new();
@@ -2695,6 +2685,9 @@ const ROW_H: f64 = 44.0;
 const ROW_GAP: f64 = 5.0;
 const ROW_PITCH: f64 = ROW_H + ROW_GAP;
 const ROW_W: i32 = 248;
+/// A layer row's thumbnail: as tall as the row inside its 3px padding.
+const PREVIEW_W: i32 = 56;
+const PREVIEW_H: i32 = ROW_H as i32 - 6;
 /// How much room the dock takes up beside the canvas (its width, its padding and its gap to the
 /// window's edge): other bars over the canvas stop this far from the window's sides.
 pub const DOCK_RESERVE: i32 = ROW_W + 56;

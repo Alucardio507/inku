@@ -46,6 +46,10 @@ const RESIZE_FADE_IN: f32 = 0.14; // seconds, the guide fades in
 const ROLL_MAX_SAMPLES: usize = 8;
 const FIT_MARGIN: f64 = 12.0; // screen px kept free around the canvas when fitting
 const BACKDROP: (f32, f32, f32) = (0.13, 0.13, 0.14);
+/// The notice when something would change a hidden layer: its pixels are never touched, since
+/// what was done to them could not be seen.
+const HIDDEN_LAYER: &str = "This layer is hidden: show it to change it";
+
 /// What transparent canvas looks like (just above the backdrop, so the canvas stays visible).
 pub(crate) const TRANSPARENT: (f32, f32, f32) = (0.20, 0.20, 0.215);
 /// How long (ms) the right button must be held before the temporary eyedropper arms. A plain
@@ -1660,6 +1664,8 @@ impl State {
                 self.mode = Mode::Lasso;
                 self.button = button;
             }
+            // A hidden layer is never drawn on: the marks could not be seen.
+            1 if !self.space && self.doc.active_hidden() => self.say(HIDDEN_LAYER),
             1 if !self.space => {
                 let tool = if eraser { Tool::Eraser } else { self.tool };
                 let style = self.style(tool);
@@ -2153,6 +2159,10 @@ impl State {
     /// Ctrl+T: pick up the selection (or, with none, everything drawn) and let it float.
     fn begin_transform(&mut self) {
         if self.transform.is_some() || self.mode != Mode::Idle {
+            return;
+        }
+        if self.doc.active_hidden() {
+            self.say(HIDDEN_LAYER);
             return;
         }
         match self.doc.lift() {
@@ -5552,6 +5562,12 @@ impl InkCanvas {
             if st.mode != Mode::Idle || st.transform.is_some() || !st.inside || st.space {
                 return;
             }
+            if st.doc.active_hidden() {
+                st.say(HIDDEN_LAYER);
+                drop(st);
+                self.queue_draw();
+                return;
+            }
             let (cx, cy) = st.view.to_canvas(st.pointer.0, st.pointer.1);
             // The brush's opacity applies to fills too. A colour is *set* at that opacity (the area
             // gets exactly the picked colour and opacity, whatever was there); the eraser still
@@ -5776,6 +5792,12 @@ impl InkCanvas {
                 st.say("Apply or cancel the transform first: Enter or Esc");
                 return;
             }
+            if cut && st.doc.active_hidden() {
+                st.say(HIDDEN_LAYER);
+                drop(st);
+                self.queue_draw();
+                return;
+            }
             match st.doc.lift() {
                 Ok(lifted) => {
                     let (w, h) = lifted.size();
@@ -5814,6 +5836,12 @@ impl InkCanvas {
         {
             let mut st = self.imp().state.borrow_mut();
             if st.mode != Mode::Idle {
+                return;
+            }
+            if st.doc.active_hidden() {
+                st.say(HIDDEN_LAYER);
+                drop(st);
+                self.queue_draw();
                 return;
             }
             let Some(clip) = st.clip.clone() else {
@@ -6210,6 +6238,9 @@ impl InkCanvas {
     }
 
     pub fn invert_layer(&self, index: usize) {
+        if self.refuse_hidden(index) {
+            return;
+        }
         if self.imp().state.borrow_mut().doc.invert_layer(index) {
             self.queue_draw();
             self.notify_changed();
@@ -6217,8 +6248,23 @@ impl InkCanvas {
         }
     }
 
+    /// True (with a notice) if layer `index` is hidden, so it must not be changed.
+    fn refuse_hidden(&self, index: usize) -> bool {
+        let mut st = self.imp().state.borrow_mut();
+        if !st.doc.layer_hidden(index) {
+            return false;
+        }
+        st.say(HIDDEN_LAYER);
+        drop(st);
+        self.queue_draw();
+        true
+    }
+
     /// Paint the whole layer in the current colour, each pixel keeping its own opacity.
     pub fn recolor_layer(&self, index: usize) {
+        if self.refuse_hidden(index) {
+            return;
+        }
         let changed = {
             let mut st = self.imp().state.borrow_mut();
             let rgb = st.color;
