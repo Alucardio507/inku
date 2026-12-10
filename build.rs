@@ -16,7 +16,9 @@ fn main() {
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-changed=build.rs");
     if let Some(dir) = git(&["rev-parse", "--git-dir"]) {
-        for f in ["HEAD", "index", "packed-refs", "refs/heads"] {
+        // Not `index`: git rewrites it on `add` and even `status`, which never changes the stamp
+        // (src/ already covers "-dirty") but would recompile the whole crate every time.
+        for f in ["HEAD", "packed-refs", "refs/heads"] {
             println!("cargo:rerun-if-changed={dir}/{f}");
         }
     }
