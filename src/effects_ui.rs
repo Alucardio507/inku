@@ -117,7 +117,7 @@ const CSS: &str = "
     background: alpha(white, 0.10);
 }
 .ink-fx button.ink-fx-item.current {
-    background: alpha(#8ab4f8, 0.28);
+    background: alpha(#4c9aff, 0.28);
 }
 .ink-fx button.ink-fx-item.current label {
     font-weight: 700;
@@ -134,13 +134,13 @@ const CSS: &str = "
     background: alpha(white, 0.10);
 }
 .ink-fx togglebutton.ink-fx-preview:checked {
-    background: #8ab4f8;
-    border-color: #8ab4f8;
+    background: #4c9aff;
+    border-color: #4c9aff;
     color: #14161a;
     font-weight: 700;
 }
 .ink-fx togglebutton.ink-fx-preview:checked:hover {
-    background: #a5c6fa;
+    background: #70afff;
 }
 .ink-fx button.ink-fx-round {
     min-width: 32px;
@@ -150,12 +150,12 @@ const CSS: &str = "
     font-size: 17px;
 }
 .ink-fx button.ink-fx-ok {
-    background: #8ab4f8;
+    background: #4c9aff;
     color: #14161a;
     font-weight: 700;
 }
 .ink-fx button.ink-fx-ok:hover {
-    background: #a5c6fa;
+    background: #70afff;
 }
 .ink-fx button.ink-fx-fold {
     min-width: 28px;
@@ -202,7 +202,7 @@ const CSS: &str = "
     background: alpha(white, 0.08);
 }
 .ink-fx popover listview row:selected {
-    background: alpha(#8ab4f8, 0.30);
+    background: alpha(#4c9aff, 0.30);
 }
 .ink-fx popover label {
     font-size: 13px;
@@ -213,19 +213,19 @@ const CSS: &str = "
 }
 .ink-fx scale trough {
     background: alpha(white, 0.16);
-    border: 1px solid alpha(white, 0.08);
+    border: none;
     border-radius: 99px;
     min-height: 6px;
     margin: 5px 0;
 }
 .ink-fx scale highlight {
-    background: #8ab4f8;
+    background: #4c9aff;
     border-radius: 99px;
 }
 .ink-fx scale slider,
 .ink-fx scale trough slider {
     background: #f4f4f6;
-    border: 1px solid alpha(black, 0.20);
+    border: none;
     border-radius: 99px;
     min-width: 18px;
     min-height: 18px;
@@ -272,7 +272,7 @@ const CSS: &str = "
     background: alpha(white, 0.17);
 }
 .ink-chips button.ink-chip.current {
-    background: alpha(#8ab4f8, 0.32);
+    background: alpha(#4c9aff, 0.32);
 }
 .ink-chips button.ink-chip.current label {
     font-weight: 700;

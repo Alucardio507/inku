@@ -129,8 +129,8 @@ popover.ink-brush > contents {
     outline: none;
 }
 .ink-fx switch:checked, .ink-brush switch:checked {
-    background: #8ab4f8;
-    border-color: #8ab4f8;
+    background: #4c9aff;
+    border-color: #4c9aff;
 }
 .ink-fx switch slider, .ink-brush switch slider {
     background: #f4f4f6;
@@ -157,7 +157,7 @@ popover.ink-brush > contents {
     border-radius: 0 10px 10px 0;
 }
 .ink-brush-body .ink-segmented button:checked {
-    background: #8ab4f8;
+    background: #4c9aff;
     color: #14161a;
 }
 /* The blend-mode button (opens the list) and the list: chips, the chosen one lit. */
@@ -174,7 +174,7 @@ popover.ink-brush > contents {
     border-radius: 8px;
 }
 .ink-mode-list button.ink-mode:checked {
-    background: #8ab4f8;
+    background: #4c9aff;
     color: #14161a;
 }
 .ink-brush-body scale trough {
@@ -183,7 +183,7 @@ popover.ink-brush > contents {
     min-height: 6px;
 }
 .ink-brush-body scale highlight {
-    background: #8ab4f8;
+    background: #4c9aff;
     border-radius: 99px;
 }
 .ink-brush-body scale slider {
@@ -203,6 +203,23 @@ popover.ink-brush > contents {
    it exactly 0, what GTK clamped it to anyway, so nothing moves. */
 scrollbar.vertical slider { min-width: 8px; }
 scrollbar.horizontal slider { min-height: 8px; }
+/* No theme (Breeze) accent borders on sliders: the fill, track and knob stay borderless in
+   every state, focused, hovered, dragged or backdrop. */
+scale, scale:focus, scale:focus-visible, scale:focus-within,
+scale trough, scale trough:backdrop, scale trough:disabled,
+scale highlight, scale highlight:backdrop, scale highlight:disabled,
+scale slider, scale slider:hover, scale slider:active, scale slider:focus,
+scale slider:backdrop, scale slider:hover:backdrop, scale slider:active:backdrop,
+scale slider:disabled, scale:focus-within slider, scale:focus-within slider:backdrop {
+    border: none;
+    outline: none;
+}
+/* Nor on switch knobs when hovered or focused. */
+switch slider, switch:hover slider, switch:focus slider, switch:disabled slider {
+    border: none;
+    outline: none;
+}
+switch:focus, switch:focus-visible { outline: none; }
 /* Keep thumb sizing local to each control below. Do not globally override GtkRange thumb
    margins: GTK uses its styled slider/trough geometry for pointer-to-value mapping. */
 window.csd {
@@ -237,7 +254,7 @@ window.csd {
     font-variant-numeric: tabular-nums;
 }
 .ink-settings button.ink-mode:checked {
-    background: #8ab4f8;
+    background: #4c9aff;
     color: #14161a;
 }
 /* A colour setting's swatch button (Settings, the effect bar): the colour wheel opens from it. */
@@ -289,19 +306,19 @@ button.ink-colour-button, .ink-settings button.ink-colour-button {
 }
 .ink-dock scale.ink-dock-slider trough {
     background: alpha(white, 0.14);
-    border: 1px solid alpha(white, 0.06);
+    border: none;
     border-radius: 99px;
     min-width: 12px;
     min-height: 8px;
     margin: 6px 0;
 }
 .ink-dock scale.ink-dock-slider highlight {
-    background: #8ab4f8;
+    background: #4c9aff;
     border-radius: 99px;
 }
 .ink-dock scale.ink-dock-slider slider {
     background: #f4f4f6;
-    border: 1px solid alpha(black, 0.20);
+    border: none;
     border-radius: 99px;
     min-width: 20px;
     min-height: 20px;
@@ -333,7 +350,7 @@ button.ink-colour-button, .ink-settings button.ink-colour-button {
 }
 .ink-dock button.ink-navigator:hover {
     background: alpha(white, 0.18);
-    border-color: alpha(#8ab4f8, 0.65);
+    border-color: alpha(#4c9aff, 0.65);
 }
 .ink-layers-body {
     padding: 12px;
@@ -364,8 +381,8 @@ button.ink-colour-button, .ink-settings button.ink-colour-button {
    outline, and its name in bold white; the other names are dimmed a little so the
    difference reads at a glance. */
 .ink-layer-row.selected {
-    background: alpha(#8ab4f8, 0.40);
-    box-shadow: inset 4px 0 0 #8ab4f8, inset 0 0 0 1px alpha(#8ab4f8, 0.85);
+    background: alpha(#4c9aff, 0.40);
+    box-shadow: inset 4px 0 0 #4c9aff, inset 0 0 0 1px alpha(#4c9aff, 0.85);
 }
 .ink-layer-row button.layer-name {
     background: transparent;
@@ -383,7 +400,7 @@ button.ink-colour-button, .ink-settings button.ink-colour-button {
     opacity: 0.8;
 }
 .ink-layer-row.dragging {
-    background: alpha(#8ab4f8, 0.32);
+    background: alpha(#4c9aff, 0.32);
     box-shadow: 0 4px 14px alpha(black, 0.55);
 }
 /* A big, forgiving hit area: the box is easy to land on and toggles on the first click. */
@@ -486,7 +503,7 @@ button.ink-colour-button, .ink-settings button.ink-colour-button {
     background: alpha(white, 0.14);
 }
 .ink-wheel button.ink-swatch.current {
-    box-shadow: inset 0 0 0 2px #8ab4f8;
+    box-shadow: inset 0 0 0 2px #4c9aff;
 }
 .ink-dock button.dock-color {
     background: alpha(white, 0.10);
@@ -504,7 +521,7 @@ button.ink-colour-button, .ink-settings button.ink-colour-button {
     background: alpha(white, 0.18);
 }
 .ink-dock button.dock-tool:active {
-    background: alpha(#8ab4f8, 0.28);
+    background: alpha(#4c9aff, 0.28);
 }
 ";
 

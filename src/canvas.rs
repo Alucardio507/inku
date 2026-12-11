@@ -348,8 +348,8 @@ pub(crate) struct State {
     /// The rolled view, resampled once and then only slid about while the view is panned
     /// (see `draw_rolled`).
     rot_cache: Option<RollBuf>,
-    /// The brush cursor's outline as a node, for (size, roundness, zoom) (see `draw_cursor_round`).
-    cursor_node: RefCell<Option<((i32, u64, u64), gsk::RenderNode)>>,
+    /// The brush cursor's outline as a node, for (size, roundness, zoom, drawing) (see `draw_cursor_round`).
+    cursor_node: RefCell<Option<((i32, u64, u64, bool), gsk::RenderNode)>>,
     /// The GPU canvas's last frame: what it showed (see `gpu_frame_key`) and its texture. A frame
     /// with the same key re-uses the texture without walking the tiles at all.
     gpu_frame: Option<(Vec<u64>, gdk::Texture)>,
@@ -1105,6 +1105,10 @@ fn build_sel_cache(sel: &Selection, cw: i32, ch: i32) -> SelCache {
 /// the two stands out on any colour. The halo is translucent: it separates without looking heavy.
 const CURSOR_LINE: gdk::RGBA = gdk::RGBA::new(1.0, 1.0, 1.0, 0.95);
 const CURSOR_HALO: gdk::RGBA = gdk::RGBA::new(0.0, 0.0, 0.0, 0.55);
+/// The same lines while a stroke is down: the accent, over a stronger halo, so every press shows
+/// it registered even when the stroke changes nothing visible (white on white, say).
+const CURSOR_LINE_DRAWING: gdk::RGBA = gdk::RGBA::new(ACCENT.0, ACCENT.1, ACCENT.2, 1.0);
+const CURSOR_HALO_DRAWING: gdk::RGBA = gdk::RGBA::new(0.0, 0.0, 0.0, 0.8);
 /// From this zoom (screen pixels per canvas pixel) the pixel under the pointer is drawn filled
 /// and outlined; below it, a dot stands in for it.
 const CURSOR_PIXEL_ZOOM: f64 = 4.0;
@@ -2699,6 +2703,16 @@ impl State {
         self.hover_tool()
     }
 
+    /// True while a stroke is down (the cursor shows it: see `cursor_lines`).
+    fn drawing(&self) -> bool {
+        self.mode == Mode::Draw && self.stroke.is_some()
+    }
+
+    /// The brush cursor's (line, halo) colours: white over a dark halo, the accent while drawing.
+    fn cursor_lines(&self) -> (gdk::RGBA, gdk::RGBA) {
+        if self.drawing() { (CURSOR_LINE_DRAWING, CURSOR_HALO_DRAWING) } else { (CURSOR_LINE, CURSOR_HALO) }
+    }
+
     /// A small card with the tool's name next to the brush cursor (like the colour picker's),
     /// beside the footprint and flipped to the other side near the window's edge.
     fn draw_tool_tag(&self, snap: &gtk::Snapshot, label: &gtk::pango::Layout, widget: (i32, i32), cur: (f64, f64, i32, f64), text: &str) {
@@ -4141,8 +4155,7 @@ impl State {
         let pixel = v.screen_rect(px, py, px + 1.0, py + 1.0);
 
         let t = (v.dpi.round().max(1.0) / v.dpi) as f32; // one line: whole device pixels, about one logical pixel
-        let white = CURSOR_LINE;
-        let black = CURSOR_HALO;
+        let (white, black) = self.cursor_lines();
         // A frame `t` thick whose inner edge lies `gap` outside rectangle `r`.
         let frame = |r: (f64, f64, f64, f64), gap: f32, c: &gdk::RGBA| {
             let (x0, y0) = (r.0 as f32 - gap - t, r.1 as f32 - gap - t);
@@ -4230,10 +4243,11 @@ impl State {
             snap.pop();
         };
         let r = (d * 0.5) as f32;
-        disc(r, &|q| snap.append_color(&CURSOR_HALO, q));
-        disc(r - 1.0, &|q| snap.append_color(&CURSOR_LINE, q));
+        let (line, halo) = self.cursor_lines();
+        disc(r, &|q| snap.append_color(&halo, q));
+        disc(r - 1.0, &|q| snap.append_color(&line, q));
         match self.cursor_fill() {
-            CursorFill::Empty => disc(((r - 1.0) * 0.3).max(0.75), &|q| snap.append_color(&CURSOR_HALO, q)),
+            CursorFill::Empty => disc(((r - 1.0) * 0.3).max(0.75), &|q| snap.append_color(&halo, q)),
             _ => disc((r - 2.0).max(0.75), &|q| self.fill_cursor_pixel(snap, q)),
         }
         snap.restore();
@@ -4247,14 +4261,13 @@ impl State {
         let (x, y, size, round) = cur;
         let (cx, cy) = v.to_canvas(x, y);
         let t = (1.0 / v.zoom) as f32; // one screen pixel, in canvas units
-        let white = CURSOR_LINE;
-        let black = CURSOR_HALO;
+        let (white, black) = self.cursor_lines();
         // The outline only depends on the brush size, its roundness and the zoom; where it is
         // is a translation. So it is built once (as a node at the footprint's own origin) and
         // moved: a big brush's outline has hundreds of points, and stroking a new path on every
         // frame of a stroke cost GTK about a millisecond of CPU per frame.
         let footprint = IRect::square(cx, cy, size);
-        let key = (size, round.to_bits(), v.zoom.to_bits());
+        let key = (size, round.to_bits(), v.zoom.to_bits(), self.drawing());
         let node = {
             let mut cache = self.cursor_node.borrow_mut();
             if cache.as_ref().is_none_or(|(k, _)| *k != key) {
@@ -4315,8 +4328,7 @@ impl State {
         let (rx, ry) = ((cx - s * 0.5).round(), (cy - s * 0.5).round());
         let (px, py) = (cx.floor(), cy.floor());
         let t = (1.0 / v.zoom) as f32; // one screen pixel, in canvas units
-        let white = CURSOR_LINE;
-        let black = CURSOR_HALO;
+        let (white, black) = self.cursor_lines();
         // A square outline `t` wide whose inner edge lies `gap` outside the square (x0, y0, side).
         let ring = |x0: f64, y0: f64, side: f64, gap: f32, c: &gdk::RGBA| {
             let grow = gap + t * 0.5; // the stroke is centred on its path

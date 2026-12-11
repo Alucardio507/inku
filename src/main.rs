@@ -1003,7 +1003,7 @@ window.ink-ask check {
     background-image: none; background-color: alpha(white, 0.08); border: 1px solid alpha(white, 0.2);
     border-radius: 5px; box-shadow: none; color: #14161a;
 }
-window.ink-ask check:checked { background-color: #8ab4f8; border-color: #8ab4f8; }
+window.ink-ask check:checked { background-color: #4c9aff; border-color: #4c9aff; }
 window.ink-ask checkbutton label { color: alpha(#ececef, 0.85); font-size: 12px; }
 window.ink-ask .ink-ask-badge {
     min-width: 28px; min-height: 28px; border-radius: 99px;
@@ -1025,12 +1025,12 @@ window.ink-ask button {
 }
 window.ink-ask button label { color: inherit; }
 window.ink-ask button:hover { background-color: alpha(white, 0.13); }
-window.ink-ask button:focus-visible { outline: 2px solid alpha(#8ab4f8, 0.8); outline-offset: 1px; }
+window.ink-ask button:focus-visible { outline: 2px solid alpha(#4c9aff, 0.8); outline-offset: 1px; }
 window.ink-ask .ink-ask-key {
     font-size: 10px; padding: 0 4px; border-radius: 4px; margin-left: 2px;
     border: 1px solid alpha(currentColor, 0.25); opacity: 0.6;
 }
-window.ink-ask button.ink-ask-save { background-color: #8ab4f8; color: #14161a; font-weight: 600; }
+window.ink-ask button.ink-ask-save { background-color: #4c9aff; color: #14161a; font-weight: 600; }
 window.ink-ask button.ink-ask-save:hover { background-color: #a5c5fa; }
 window.ink-ask.danger button.ink-ask-go { color: #ff8a95; background-color: alpha(white, 0.05); }
 window.ink-ask.danger button.ink-ask-go:hover { background-color: alpha(#ff6575, 0.18); }
