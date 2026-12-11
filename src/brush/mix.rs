@@ -37,10 +37,7 @@ fn table(t: &[f32], v: f32) -> f32 {
 fn srgb_to_linear(v: f32) -> f32 {
     let t = TO_LINEAR.get_or_init(|| {
         (0..=1024)
-            .map(|i| {
-                let c = i as f32 / 1024.0;
-                if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
-            })
+            .map(|i| crate::color_math::srgb_to_linear_f32(i as f32 / 1024.0))
             .collect()
     });
     table(t, v)
@@ -49,10 +46,7 @@ fn srgb_to_linear(v: f32) -> f32 {
 fn linear_to_srgb(v: f32) -> f32 {
     let t = TO_SRGB.get_or_init(|| {
         (0..=4096)
-            .map(|i| {
-                let c = i as f32 / 4096.0;
-                if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
-            })
+            .map(|i| crate::color_math::linear_to_srgb_f32(i as f32 / 4096.0))
             .collect()
     });
     table(t, v)

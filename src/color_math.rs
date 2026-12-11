@@ -22,6 +22,18 @@ fn linear_to_srgb(l: f64) -> f64 {
     if l <= 0.003_130_8 { l * 12.92 } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 }
 }
 
+/// The sRGB transfer curve in f32 for the pixel kernels: an encoded value (0..1) to linear light.
+#[inline]
+pub(crate) fn srgb_to_linear_f32(c: f32) -> f32 {
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+}
+
+/// The inverse of `srgb_to_linear_f32`: linear light (0..1) to the encoded value.
+#[inline]
+pub(crate) fn linear_to_srgb_f32(l: f32) -> f32 {
+    if l <= 0.003_130_8 { l * 12.92 } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 }
+}
+
 /// sRGB -> (lightness 0..1, chroma, hue in turns).
 pub fn rgb_to_oklch((r, g, b): Rgb) -> (f64, f64, f64) {
     let (r, g, b) = (srgb_to_linear(r as f64 / 255.0), srgb_to_linear(g as f64 / 255.0), srgb_to_linear(b as f64 / 255.0));

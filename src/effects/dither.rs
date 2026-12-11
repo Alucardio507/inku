@@ -130,9 +130,7 @@ pub(super) const DITHER: &[ParamDef] = &[
 
 /// sRGB (0..255) to linear light (0..255).
 pub(super) fn srgb_to_linear(v: f32) -> f32 {
-    let c = v / 255.0;
-    let l = if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
-    l * 255.0
+    crate::color_math::srgb_to_linear_f32(v / 255.0) * 255.0
 }
 
 /// What a pixel's channel is worth while dithering, per input byte: brightness and contrast
