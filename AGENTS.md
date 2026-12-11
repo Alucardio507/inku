@@ -97,8 +97,14 @@ doc/stack.rs 657L The layer stack: the layers of a drawing, the active one, and 
 doc/tests.rs 1139L Tests of the document: painting, undo, layers, lifting, snapshots
 doc/tile.rs 198L The tiles a layer is made of: their pixels, the render bookkeeping
 effects/ascii.rs 368L ASCII art: the layer redrawn as a grid of text characters, one per
+effects/blur.rs 201L Blur: Gaussian (three box passes), motion blur along an angle
+effects/dither.rs 665L Dithering: quantising to levels or a palette, error diffusion
+effects/erosion.rs 225L Erosion and dilation: each pass takes the darkest or lightest (or most
+effects/gravity.rs 164L Pixel gravity: pixels fall in a direction until they land on others
+effects/mod.rs 581L Layer effects: blur, dithering, pixel sorting, pixel gravity and erosion
 effects/more.rs 1171L The rest of the effects: colour adjustments, a palette, RGB shift
-effects.rs 2206L Layer effects: blur, dithering, pixel sorting, pixel gravity and erosion
+effects/sort.rs 212L Pixel sorting: runs of pixels along rows or columns, sorted
+effects/tests.rs 185L Tests of the effects: what each does to known pictures, and its edge
 effects_ui.rs 1281L gtk The effect bar: where an effect's settings are set, over the canvas
 geometry.rs 494L GTK-independent transform geometry and raster sampling rules
 gpu_canvas/atlas.rs 477L gtk The tile atlases: pages of texture array layers, one family per mip
