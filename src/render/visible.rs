@@ -420,26 +420,19 @@ impl TileTextureCache {
             || refresh.len() > REFRESH_SYNC_TILES;
         let shared = if need_async { self.worker.shared() } else { self.worker.shared.clone() };
         let mut sync_jobs: Vec<Job> = Vec::new();
-        // Edited tiles follow the pen right away, up to a budget: a brush touches a handful per
-        // frame. An edit of a whole layer (fill, invert, undo of a transform) touches every tile
-        // in view at once; building them all in one frame froze a 16k view for half a second.
-        // The rest go to the worker and keep their previous picture until theirs arrives.
-        self.mass_edit = refresh.len() > REFRESH_SYNC_TILES;
+        // Edited tiles follow the pen right away: a brush touches a handful per frame. An edit of
+        // a whole layer (fill, invert, undo of a transform, every preview of an effect) touches
+        // every tile in view at once: none of them are built here (64 a pass cost 8 ms of
+        // full-resolution uploads, and built all at once froze a 16k view for half a second).
+        // They go to the worker and keep their previous picture until theirs arrives.
+        let mass_edit = refresh.len() > REFRESH_SYNC_TILES;
         let mut deferred_refresh: Vec<Want> = Vec::new();
-        for (index, want) in refresh.iter().enumerate() {
-            if index >= REFRESH_SYNC_TILES {
+        for want in &refresh {
+            if mass_edit {
                 deferred_refresh.push(*want);
-                continue;
-            }
-            if let Some(job) = self.make_job(stack, want, true) {
+            } else if let Some(job) = self.make_job(stack, want, true) {
                 sync_jobs.push(job);
             }
-        }
-        for want in deferred_refresh {
-            wanted.insert(want.key, want.revision);
-            required_set.insert(want.key);
-            self.stale_ok.insert(want.key);
-            urgent_wants.push(want);
         }
         for (index, want) in cold.iter().enumerate() {
             if index < sync_cold || shared.is_none() {
@@ -451,6 +444,13 @@ impl TileTextureCache {
                 required_set.insert(want.key);
                 urgent_wants.push(*want);
             }
+        }
+        // (After the cold tiles: a stale picture can wait, a tile with nothing to show cannot.)
+        for want in deferred_refresh {
+            wanted.insert(want.key, want.revision);
+            required_set.insert(want.key);
+            self.stale_ok.insert(want.key);
+            urgent_wants.push(want);
         }
 
         match shared {

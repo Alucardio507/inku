@@ -230,9 +230,8 @@ impl TileTextureCache {
                 }
                 continue;
             }
-            // A zoomed-out tile seen for the first time, or edited by a mass edit without a
-            // resident copy yet: built into its level only.
-            if factor > 1 && (!job.edited || (self.mass_edit && old.is_none())) {
+            // A zoomed-out tile seen for the first time: built into its level only.
+            if factor > 1 && !job.edited {
                 from_cpu.push(job);
                 continue;
             }

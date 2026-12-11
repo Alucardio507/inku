@@ -210,9 +210,6 @@ pub(crate) struct TileTextureCache {
     /// Edited tiles whose rebuild was deferred (a mass edit): until their picture arrives they
     /// show the previous one, rather than nothing.
     stale_ok: HashSet<TileKey>,
-    /// This pass refreshes more tiles than `REFRESH_SYNC_TILES`: edited tiles get no resident
-    /// full-resolution copy (worth it for a brush, not for a whole layer).
-    mass_edit: bool,
     /// How many textures were cached right after the last trim (see `TRIM_EVERY`).
     trimmed_len: usize,
     /// The pass of the last frame that was drawn tile by tile (`tile_texture`), and of the one

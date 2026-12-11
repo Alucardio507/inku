@@ -332,6 +332,40 @@ fn open_create_and_strokes(smooth: bool, budget_tiles: u64, resident: bool) {
     }
 }
 
+/// An edit of a whole layer (an effect preview, a fill) while zoomed out: no tile is rebuilt on
+/// the spot, every tile keeps showing its previous picture (never a hole), and once the worker
+/// is done every tile shows the edit.
+#[test]
+fn a_whole_layer_edit_keeps_old_pictures_until_the_worker_rebuilds_them() {
+    for smooth in [false, true] {
+        let Some((mut cache, _gtk)) = gpu_cache() else { return };
+        // 9 x 9 tiles: more than `REFRESH_SYNC_TILES` change at once.
+        let side = 9 * doc::TILE;
+        let mut stack = LayerStack::new(side, side);
+        let fill = |stack: &mut LayerStack, rgba: [u8; 4]| {
+            stack.begin_stroke();
+            stack.fill_rect(IRect { x0: 0, y0: 0, x1: side, y1: side }, crate::tool::Ink::solid(u32::from_ne_bytes(rgba)));
+            stack.end_stroke();
+        };
+        fill(&mut stack, [30, 60, 90, 255]);
+        settle(&mut cache, &mut stack, 4, smooth);
+        check(&mut cache, &mut stack, 4, smooth, "before the edit");
+
+        fill(&mut stack, [200, 40, 90, 255]);
+        let (tw, th) = stack.tile_grid();
+        assert!((tw * th) as usize > REFRESH_SYNC_TILES);
+        cache.prepare_visible_tiles(&mut stack, 0, 0, tw - 1, th - 1, 4, smooth, 0, 0);
+        assert!(cache.pending_required(), "smooth {smooth}: the edited tiles were not left to the worker");
+        for ty in 0..th {
+            for tx in 0..tw {
+                assert!(cache.tile_texture(&stack, 0, tx, ty).is_some(), "smooth {smooth}: tile ({tx},{ty}) is a hole during the edit");
+            }
+        }
+        settle(&mut cache, &mut stack, 4, smooth);
+        check(&mut cache, &mut stack, 4, smooth, "after the edit");
+    }
+}
+
 /// The budget follows the device's video memory, leaves headroom, and does not flap.
 #[test]
 fn residency_budget_follows_device_memory() {
