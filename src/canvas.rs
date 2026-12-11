@@ -6688,6 +6688,11 @@ impl InkCanvas {
         self.queue_draw();
     }
 
+    /// What the Blend tool does in a benchmark (not saved).
+    pub fn bench_blend_kind(&self, kind: crate::brush::preset::SmudgeKind) {
+        self.imp().state.borrow_mut().settings[Tool::Blend.index()].brush.wet.kind = kind;
+    }
+
     /// Pen down at widget point (x, y).
     pub fn bench_press(&self, x: f64, y: f64, pressure: f64) {
         self.imp().state.borrow_mut().press(1, x, y, Some(pressure), Axes::default(), false);

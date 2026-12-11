@@ -64,7 +64,7 @@ fn cases() -> Vec<Case> {
     let wet = round.with(|o| {
         o.tip.hardness = 0.5;
         o.ink.wet = true;
-        o.wet = Wet { kind: SmudgeKind::Smear, length: 0.4, pickup: 0.6, mix_space: MixSpace::Light, colour: 0.35, charge: 1.0, run_out: 0.0 };
+        o.wet = Wet { kind: SmudgeKind::Smear, length: 0.4, pickup: 0.6, mix_space: MixSpace::Light, colour: 0.35, charge: 1.0, run_out: 0.0, ..Wet::default() };
     });
     vec![
         c("pen-square-s", Tool::Pen, pen, 8.0, 1.0),
@@ -118,6 +118,8 @@ fn cases() -> Vec<Case> {
         w("wet-pen-runs-out", wet.with(|o| o.wet.run_out = 5.0)),
         w("wet-pen-mix", wet.with(|o| { o.wet.kind = SmudgeKind::Mix; o.wet.colour = 0.2 })),
         b("blend-soften", blend.with(|o| o.wet.kind = SmudgeKind::Soften), 24.0),
+        b("blend-soften-wide", blend.with(|o| { o.wet.kind = SmudgeKind::Soften; o.wet.blur = 0.12 }), 24.0),
+        b("blend-motion-blur", blend.with(|o| { o.wet.kind = SmudgeKind::Soften; o.wet.blur = 0.15; o.wet.motion_blur = true }), 24.0),
     ]
 }
 

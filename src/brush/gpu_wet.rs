@@ -95,14 +95,15 @@ pub(crate) struct GpuStamp {
     pub misc: [u32; 4],
     /// Canvas width, height, first word of this stamp's gather output, scratch region size (engine fills).
     pub canvas: [u32; 4],
-    /// Mix: direction x, y of travel, mix share; Soften: blur radius.
+    /// Mix: direction x, y of travel, mix share; Soften: direction x, y, sigma, taps either side.
     pub extra: [f32; 4],
     /// The carried grid's top-left corner (canvas px, whole cells) at this stamp and at the
     /// previous one (where Smear takes fresh paint from).
     pub org: [f32; 4],
     /// The brush colour in the mixing space (premultiplied).
     pub ink: [f32; 4],
-    /// x: share of the brush colour loaded into the carried paint; y, z, w unused (padding).
+    /// x: share of the brush colour loaded into the carried paint; y: Soften along the direction
+    /// only (motion blur); z: Soften, 1 / the sum of the Gaussian's weights; w unused (padding).
     pub tex: [f32; 4],
 }
 
@@ -554,7 +555,33 @@ fn soften_load(@builtin(global_invocation_id) id: vec3<u32>) {
     scratch[SCRATCH_HEAD + id.y * d.x + id.x] = work_at(gx, gy, s.misc.x, s.grid.w);
 }
 
-// Box blur along the rows (region A to region B), clamped at the region's edges.
+// The soften Gaussian (extra.z = sigma, extra.w = taps either side, tex.z = 1 / the sum of its
+// weights): wet.rs `gauss`.
+fn gauss(k: f32, sigma: f32) -> f32 {
+    return exp(-(k * k) / (2.0 * sigma * sigma));
+}
+
+// Region A, bilinear at (x, y), clamped to it: wet.rs `bilinear`.
+fn soften_bilinear(x: f32, y: f32, d: vec2<u32>) -> vec4<f32> {
+    let cx = clamp(x, 0.0, f32(d.x - 1u));
+    let cy = clamp(y, 0.0, f32(d.y - 1u));
+    let x0 = u32(floor(cx));
+    let y0 = u32(floor(cy));
+    let x1 = min(x0 + 1u, d.x - 1u);
+    let y1 = min(y0 + 1u, d.y - 1u);
+    let tx = cx - f32(x0);
+    let ty = cy - f32(y0);
+    let a = scratch[SCRATCH_HEAD + y0 * d.x + x0];
+    let b = scratch[SCRATCH_HEAD + y0 * d.x + x1];
+    let c = scratch[SCRATCH_HEAD + y1 * d.x + x0];
+    let e = scratch[SCRATCH_HEAD + y1 * d.x + x1];
+    let top = a + (b - a) * tx;
+    let bottom = c + (e - c) * tx;
+    return top + (bottom - top) * ty;
+}
+
+// Gaussian blur along the rows (region A to region B), clamped at the region's edges. In motion
+// mode (tex.y) along the direction of travel (extra.xy) instead: wet.rs `gauss_pass` / `motion_pass`.
 @compute @workgroup_size(16, 16, 1)
 fn soften_h(@builtin(global_invocation_id) id: vec3<u32>) {
     if touch_all() == 0xFFFFFFFFu {
@@ -566,15 +593,22 @@ fn soften_h(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let r = i32(s.extra.w);
+    let sigma = s.extra.z;
+    let motion = s.tex.y > 0.0;
     var sum = vec4<f32>(0.0);
     for (var k = -r; k <= r; k = k + 1) {
-        let x = u32(clamp(i32(id.x) + k, 0, i32(d.x) - 1));
-        sum = sum + scratch[SCRATCH_HEAD + id.y * d.x + x];
+        let wk = gauss(f32(abs(k)), sigma);
+        if motion {
+            sum = sum + soften_bilinear(f32(id.x) + s.extra.x * f32(k), f32(id.y) + s.extra.y * f32(k), d) * wk;
+        } else {
+            let x = u32(clamp(i32(id.x) + k, 0, i32(d.x) - 1));
+            sum = sum + scratch[SCRATCH_HEAD + id.y * d.x + x] * wk;
+        }
     }
-    scratch[SCRATCH_HEAD + s.canvas.w + id.y * d.x + id.x] = sum / f32(2 * r + 1);
+    scratch[SCRATCH_HEAD + s.canvas.w + id.y * d.x + id.x] = sum * s.tex.z;
 }
 
-// Box blur down the columns (region B back to region A).
+// Gaussian blur down the columns (region B back to region A); in motion mode a plain copy back.
 @compute @workgroup_size(16, 16, 1)
 fn soften_v(@builtin(global_invocation_id) id: vec3<u32>) {
     if touch_all() == 0xFFFFFFFFu {
@@ -585,13 +619,18 @@ fn soften_v(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= d.x || id.y >= d.y {
         return;
     }
+    if s.tex.y > 0.0 {
+        scratch[SCRATCH_HEAD + id.y * d.x + id.x] = scratch[SCRATCH_HEAD + s.canvas.w + id.y * d.x + id.x];
+        return;
+    }
     let r = i32(s.extra.w);
+    let sigma = s.extra.z;
     var sum = vec4<f32>(0.0);
     for (var k = -r; k <= r; k = k + 1) {
         let y = u32(clamp(i32(id.y) + k, 0, i32(d.y) - 1));
-        sum = sum + scratch[SCRATCH_HEAD + s.canvas.w + y * d.x + id.x];
+        sum = sum + scratch[SCRATCH_HEAD + s.canvas.w + y * d.x + id.x] * gauss(f32(abs(k)), sigma);
     }
-    scratch[SCRATCH_HEAD + id.y * d.x + id.x] = sum / f32(2 * r + 1);
+    scratch[SCRATCH_HEAD + id.y * d.x + id.x] = sum * s.tex.z;
 }
 
 // ---- kernel: lay the paint down ---------------------------------------------------------------------

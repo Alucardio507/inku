@@ -236,6 +236,7 @@ const SCENARIOS: &[Scenario] = &[
     Scenario { name: "stroke-zoomed", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 4.0, action: Action::Stroke(Tool::Pen, 60.0) },
     Scenario { name: "eraser-large", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::Stroke(Tool::Eraser, 400.0) },
     Scenario { name: "blend", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::Stroke(Tool::Blend, 160.0) },
+    Scenario { name: "blend-soften", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::Stroke(Tool::Blend, 160.0) },
     Scenario { name: "stroke-long", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::StrokeLong(Tool::Pen, 320.0) },
     Scenario { name: "stroke-edge", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::StrokeEdge(Tool::Pen, 320.0) },
     Scenario { name: "ants", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::Ants },
@@ -713,6 +714,11 @@ impl Run {
             canvas.set_color((240, 170, 30));
         } else if let Action::Stroke(tool, size) | Action::StrokeLong(tool, size) | Action::StrokeEdge(tool, size) = sc.action {
             canvas.bench_tool(tool, size);
+            if tool == Tool::Blend {
+                // Scenarios named "blend-soften..." soften; the others smear.
+                use crate::brush::preset::SmudgeKind;
+                canvas.bench_blend_kind(if sc.name.starts_with("blend-soften") { SmudgeKind::Soften } else { SmudgeKind::Smear });
+            }
         } else {
             canvas.bench_tool(Tool::Pen, 24.0);
         }

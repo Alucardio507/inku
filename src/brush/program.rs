@@ -69,6 +69,9 @@ pub struct BrushProgram {
     /// `preset::Wet`).
     pub charge: f64,
     pub run_out: f64,
+    /// Soften's blur (sigma in brush sizes) and whether it is directional (see `preset::Wet`).
+    pub blur: f64,
+    pub motion_blur: bool,
 }
 
 impl Tool {
@@ -103,6 +106,8 @@ impl Tool {
             colour: 0.0,
             charge: 0.0,
             run_out: 0.0,
+            blur: 0.05,
+            motion_blur: false,
         };
         match self {
             Tool::Pen => pen,
@@ -165,6 +170,8 @@ impl BrushProgram {
             colour: p.wet.colour,
             charge: p.wet.charge,
             run_out: p.wet.run_out,
+            blur: p.wet.blur,
+            motion_blur: p.wet.motion_blur,
             ..self
         };
         if p.ink.wet && !s.erases() {

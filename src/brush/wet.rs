@@ -125,13 +125,21 @@ fn cell_for(size: i32, target: i32) -> i32 {
     ((size + target - 1) / target).max(1)
 }
 
-/// Soften blur radius (px) for a brush of `size` px: proportional to the brush, so a big soften
-/// brush blurs as much (relative to its size) as a small one, instead of stopping at a few pixels.
-fn soften_radius_for(size: i32) -> usize {
-    ((size as f64 * SOFTEN_RADIUS_PER_PX).round() as usize).clamp(1, SOFTEN_RADIUS_MAX)
+/// Soften's Gaussian for a brush of `size` px whose blur is `blur` brush sizes: its sigma (px)
+/// and how many pixels its taps reach either side (3 sigma). Proportional to the brush, so a big
+/// soften brush blurs as much (relative to its size) as a small one.
+fn soften_kernel(size: i32, blur: f64) -> (f32, usize) {
+    let sigma = (size as f64 * blur).clamp(SOFTEN_SIGMA_MIN, SOFTEN_SIGMA_MAX) as f32;
+    (sigma, (sigma * 3.0).ceil() as usize)
 }
-const SOFTEN_RADIUS_PER_PX: f64 = 0.07;
-const SOFTEN_RADIUS_MAX: usize = 64;
+const SOFTEN_SIGMA_MIN: f64 = 0.8;
+const SOFTEN_SIGMA_MAX: f64 = 24.0;
+
+/// The Gaussian's weight `k` px from the centre (not normalised; the GPU computes the same).
+#[inline]
+fn gauss(k: f32, sigma: f32) -> f32 {
+    (-(k * k) / (2.0 * sigma * sigma)).exp()
+}
 
 /// Cells across the carried paint (one spare so a brush between cells is still covered).
 fn grid_dim(size: i32, cell: i32) -> usize {
@@ -214,66 +222,101 @@ fn tap_avg(work: &[[f32; 4]], rw: usize, rh: usize, rg: IRect, cx: f64, cy: f64,
     sum
 }
 
-/// A box blur along the rows of a `w` x `h` picture (radius `r`, clamped at its edges), with a
-/// running sum: the cost does not depend on the radius.
-fn box_h(src: &[[f32; 4]], w: usize, h: usize, r: usize, dst: &mut Vec<[f32; 4]>) {
+/// Gaussian blur of a `w` x `h` picture along its rows (`horizontal`) or columns, `r` taps either
+/// side, clamped at the edges; the GPU's `soften_h` / `soften_v`.
+fn gauss_pass(src: &[[f32; 4]], w: usize, h: usize, sigma: f32, r: usize, horizontal: bool, dst: &mut Vec<[f32; 4]>) {
     dst.clear();
     dst.resize(w * h, [0.0; 4]);
-    let inv = 1.0 / (2 * r + 1) as f32;
-    let (last, ri) = (w as isize - 1, r as isize);
-    for y in 0..h {
-        let row = &src[y * w..(y + 1) * w];
-        let out = &mut dst[y * w..(y + 1) * w];
-        let mut sum = [0.0f32; 4];
-        for k in -ri..=ri {
-            let p = row[k.clamp(0, last) as usize];
-            for c in 0..4 {
-                sum[c] += p[c];
+    let taps = gauss_taps(sigma, r);
+    // Both directions run through memory in order (no per-tap clamping): rows are padded with
+    // their edge pixels, columns are summed a whole row at a time. Bands of rows run in parallel.
+    crate::compute::par_chunks(dst, blur_band(w), |band, out| {
+        let y0 = band * blur_band(w) / w;
+        let mut padded = if horizontal { vec![[0.0f32; 4]; w + 2 * r] } else { Vec::new() };
+        for (dy, out) in out.chunks_mut(w).enumerate() {
+            let y = y0 + dy;
+            if horizontal {
+                let row = &src[y * w..(y + 1) * w];
+                padded[..r].fill(row[0]);
+                padded[r..r + w].copy_from_slice(row);
+                padded[r + w..].fill(row[w - 1]);
+                for (x, o) in out.iter_mut().enumerate() {
+                    let mut sum = [0.0f32; 4];
+                    for (p, wk) in padded[x..x + 2 * r + 1].iter().zip(&taps) {
+                        for c in 0..4 {
+                            sum[c] += p[c] * wk;
+                        }
+                    }
+                    *o = sum;
+                }
+            } else {
+                for (i, wk) in taps.iter().enumerate() {
+                    let sy = (y as isize + i as isize - r as isize).clamp(0, h as isize - 1) as usize;
+                    for (o, p) in out.iter_mut().zip(&src[sy * w..(sy + 1) * w]) {
+                        for c in 0..4 {
+                            o[c] += p[c] * wk;
+                        }
+                    }
+                }
             }
         }
-        for x in 0..w {
-            for c in 0..4 {
-                out[x][c] = sum[c] * inv;
-            }
-            let add = row[(x as isize + ri + 1).clamp(0, last) as usize];
-            let sub = row[(x as isize - ri).clamp(0, last) as usize];
-            for c in 0..4 {
-                sum[c] += add[c] - sub[c];
-            }
-        }
-    }
+    });
 }
 
-/// `box_h` down the columns (one running sum per column, walking the rows in order so memory is
-/// read sequentially).
-fn box_v(src: &[[f32; 4]], w: usize, h: usize, r: usize, dst: &mut Vec<[f32; 4]>) {
+/// The soften Gaussian's `2r + 1` taps, normalised (the GPU normalises the same sum at the end).
+fn gauss_taps(sigma: f32, r: usize) -> Vec<f32> {
+    let inv = 1.0 / gauss_total(sigma, r);
+    (0..=2 * r).map(|i| gauss(i.abs_diff(r) as f32, sigma) * inv).collect()
+}
+
+/// The sum of the soften Gaussian's `2r + 1` weights.
+fn gauss_total(sigma: f32, r: usize) -> f32 {
+    gauss(0.0, sigma) + 2.0 * (1..=r).map(|k| gauss(k as f32, sigma)).sum::<f32>()
+}
+
+/// Pixels per parallel band of a blur pass: whole rows, about 16k pixels.
+fn blur_band(w: usize) -> usize {
+    w * (16_384 / w.max(1)).max(1)
+}
+
+/// Bilinear sample of a `w` x `h` picture at (x, y) (pixel centres at whole numbers), clamped to it.
+#[inline]
+fn bilinear(src: &[[f32; 4]], w: usize, h: usize, x: f32, y: f32) -> [f32; 4] {
+    let x = x.clamp(0.0, (w - 1) as f32);
+    let y = y.clamp(0.0, (h - 1) as f32);
+    let (x0, y0) = (x.floor() as usize, y.floor() as usize);
+    let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
+    let (tx, ty) = (x - x0 as f32, y - y0 as f32);
+    let mut v = [0.0f32; 4];
+    for c in 0..4 {
+        let top = src[y0 * w + x0][c] + (src[y0 * w + x1][c] - src[y0 * w + x0][c]) * tx;
+        let bottom = src[y1 * w + x0][c] + (src[y1 * w + x1][c] - src[y1 * w + x0][c]) * tx;
+        v[c] = top + (bottom - top) * ty;
+    }
+    v
+}
+
+/// Gaussian blur along the direction `dir` only (a unit vector: the way the brush moves): the
+/// directional smear of `motion_blur`; the GPU's `soften_h` in motion mode.
+fn motion_pass(src: &[[f32; 4]], w: usize, h: usize, sigma: f32, r: usize, dir: (f32, f32), dst: &mut Vec<[f32; 4]>) {
     dst.clear();
     dst.resize(w * h, [0.0; 4]);
-    let inv = 1.0 / (2 * r + 1) as f32;
-    let (last, ri) = (h as isize - 1, r as isize);
-    let mut sums = vec![[0.0f32; 4]; w];
-    for k in -ri..=ri {
-        let y = k.clamp(0, last) as usize;
-        for x in 0..w {
-            for c in 0..4 {
-                sums[x][c] += src[y * w + x][c];
+    let taps = gauss_taps(sigma, r);
+    let ri = r as isize;
+    crate::compute::par_chunks(dst, blur_band(w), |band, out| {
+        let y0 = band * blur_band(w) / w;
+        for (i, o) in out.iter_mut().enumerate() {
+            let (x, y) = (i % w, y0 + i / w);
+            let mut sum = [0.0f32; 4];
+            for (k, wk) in (-ri..=ri).zip(&taps) {
+                let p = bilinear(src, w, h, x as f32 + dir.0 * k as f32, y as f32 + dir.1 * k as f32);
+                for c in 0..4 {
+                    sum[c] += p[c] * wk;
+                }
             }
+            *o = sum;
         }
-    }
-    for y in 0..h {
-        for x in 0..w {
-            for c in 0..4 {
-                dst[y * w + x][c] = sums[x][c] * inv;
-            }
-        }
-        let add = (y as isize + ri + 1).clamp(0, last) as usize;
-        let sub = (y as isize - ri).clamp(0, last) as usize;
-        for x in 0..w {
-            for c in 0..4 {
-                sums[x][c] += src[add * w + x][c] - src[sub * w + x][c];
-            }
-        }
-    }
+    });
 }
 
 /// What the Blend tool remembers about a pixel it wrote: the byte pixel it stored, and how far
@@ -415,6 +458,9 @@ pub(super) struct Smudge {
     /// Brush-widths travelled since the last canvas colour sample. Large, long smears can sample
     /// less often while applying the accumulated exchange in one smooth update.
     pickup_travel: f64,
+    /// Soften: the blur's sigma in brush sizes, and whether it blurs only along the stroke.
+    blur: f64,
+    motion: bool,
     /// Brush-widths travelled since the stroke began (how much of its colour a brush that runs
     /// out has used up).
     travelled: f64,
@@ -489,6 +535,8 @@ impl Smudge {
             needs_pickup: false,
             pickup_travel: 0.0,
             travelled: 0.0,
+            blur: st.blur,
+            motion: st.motion_blur,
             canvas: (doc.width(), doc.height()),
             pos: (x, y),
             remain: (size as f64 * st.spacing).max(1.0),
@@ -540,6 +588,7 @@ impl Smudge {
     /// The brush changed (pressure resized it, or the editor changed something): keep what is
     /// carried where that still makes sense.
     pub(super) fn retune(&mut self, size: i32, st: &BrushProgram) {
+        (self.blur, self.motion) = (st.blur, st.motion_blur);
         if st.smudge != self.kind || st.mix_space != self.space {
             self.kind = st.smudge;
             self.space = st.mix_space;
@@ -606,7 +655,7 @@ impl Smudge {
     /// brush (and each cell averages taps half a cell either side), the blur reaches its radius.
     fn margin(&self) -> i32 {
         match self.kind {
-            SmudgeKind::Soften => self.soften_radius() as i32 + 1,
+            SmudgeKind::Soften => self.soften_kernel().1 as i32 + 1,
             _ => self.cell + 2,
         }
     }
@@ -618,9 +667,9 @@ impl Smudge {
         IRect { x0: (fp.x0 - m).max(0), y0: (fp.y0 - m).max(0), x1: (fp.x1 + m).min(w), y1: (fp.y1 + m).min(h) }
     }
 
-    /// Blur radius (px) of a soften stamp: bigger brushes blur wider.
-    fn soften_radius(&self) -> usize {
-        soften_radius_for(self.size)
+    /// The Gaussian of a soften stamp (sigma, taps either side): bigger brushes blur wider.
+    fn soften_kernel(&self) -> (f32, usize) {
+        soften_kernel(self.size, self.blur)
     }
 
     fn ensure_cell_mask(&mut self, st: &BrushProgram) {
@@ -816,7 +865,7 @@ impl Smudge {
     /// the blur) reach, clipped. Generous on purpose: a tile that is not resident would read as blank.
     fn gpu_read_region(&self, fp: IRect) -> IRect {
         let m = match self.kind {
-            SmudgeKind::Soften => self.soften_radius() as i32 + 1,
+            SmudgeKind::Soften => self.soften_kernel().1 as i32 + 1,
             _ => 2 * self.cell + 3,
         };
         let (w, h) = self.canvas;
@@ -952,10 +1001,13 @@ impl Smudge {
                 }
             }
             SmudgeKind::Soften => {
-                let r = self.soften_radius() as i32;
+                let (sigma, r) = self.soften_kernel();
+                let r = r as i32;
                 let (w, h) = self.canvas;
                 stamp.sb = [(fp.x0 - r).max(0), (fp.y0 - r).max(0), (fp.x1 + r).min(w), (fp.y1 + r).min(h)];
-                stamp.extra[3] = r as f32;
+                stamp.extra = [dir.0 as f32, dir.1 as f32, sigma, r as f32];
+                stamp.tex[1] = if self.motion { 1.0 } else { 0.0 };
+                stamp.tex[2] = 1.0 / gauss_total(sigma, r as usize);
                 ops |= OP_SOFTEN;
             }
         }
@@ -1173,7 +1225,7 @@ impl Smudge {
                 }
             }
             SmudgeKind::Soften => {
-                let r = self.soften_radius();
+                let (sigma, r) = self.soften_kernel();
                 let ri = r as i32;
                 sb = IRect { x0: (fp.x0 - ri).max(rg.x0), y0: (fp.y0 - ri).max(rg.y0), x1: (fp.x1 + ri).min(rg.x1), y1: (fp.y1 + ri).min(rg.y1) };
                 sw = (sb.x1 - sb.x0) as usize;
@@ -1183,8 +1235,13 @@ impl Smudge {
                     let s = ((yy - rg.y0) as usize) * rw + (sb.x0 - rg.x0) as usize;
                     self.tmp.extend_from_slice(&self.work[s..s + sw]);
                 }
-                box_h(&self.tmp, sw, sh, r, &mut self.tmp2);
-                box_v(&self.tmp2, sw, sh, r, &mut self.blurred);
+                if self.motion {
+                    // Along the stroke only: a directional smear (no movement, no blur).
+                    motion_pass(&self.tmp, sw, sh, sigma, r, (dir.0 as f32, dir.1 as f32), &mut self.blurred);
+                } else {
+                    gauss_pass(&self.tmp, sw, sh, sigma, r, true, &mut self.tmp2);
+                    gauss_pass(&self.tmp2, sw, sh, sigma, r, false, &mut self.blurred);
+                }
             }
         }
 
@@ -1505,6 +1562,35 @@ mod tests {
         assert!(dry < full / 4, "run dry after 3 widths, the far end is nearly white: {dry} vs {full}");
     }
 
+    #[test]
+    fn motion_blur_smears_only_along_the_stroke() {
+        // A thin horizontal line, softened by a stroke along it: the plain blur spreads it up
+        // and down, the motion blur keeps it a line.
+        let spread = |motion: bool| {
+            let mut d = white(200, 80);
+            d.fill_rect(IRect { x0: 0, y0: 39, x1: 200, y1: 41 }, crate::tool::pixel(0, 0, 0, 255));
+            let st = blend_style(BrushPreset::default().with(|o| {
+                o.wet.kind = SmudgeKind::Soften;
+                o.wet.blur = 0.15;
+                o.wet.motion_blur = motion;
+            }))
+            .scaled(2.0);
+            let mut s = Stroke::new(st);
+            d.begin_stroke();
+            for i in 0..=40 {
+                s.add(&mut d, 40.0 + i as f64 * 3.0, 40.0, 1.0);
+            }
+            s.finish(&mut d);
+            d.end_stroke();
+            // How dark the canvas is 4 px off the line.
+            let [r, _, _, _] = d.pixel_at(100, 44).to_ne_bytes();
+            255 - r as i32
+        };
+        let (plain, motion) = (spread(false), spread(true));
+        assert!(plain > 8, "the plain blur spreads the line: {plain}");
+        assert!(motion < plain / 4, "the motion blur keeps it: {motion} vs {plain}");
+    }
+
     fn red_and_blue(w: i32, edge: i32) -> Doc {
         let mut d = Doc::new(w, 80);
         d.fill_rect(IRect { x0: 0, y0: 0, x1: edge, y1: 80 }, crate::tool::pixel(240, 30, 20, 255));
@@ -1627,11 +1713,14 @@ mod tests {
     }
 
     #[test]
-    fn soften_radius_grows_with_the_brush() {
-        assert_eq!(soften_radius_for(10), 1);
-        assert!(soften_radius_for(400) >= 8);
-        assert!(soften_radius_for(1200) > soften_radius_for(400));
-        assert_eq!(soften_radius_for(100_000), SOFTEN_RADIUS_MAX);
+    fn the_soften_blur_grows_with_the_brush_and_its_setting() {
+        assert!((soften_kernel(10, 0.04).0 as f64 - SOFTEN_SIGMA_MIN).abs() < 1e-6);
+        assert!(soften_kernel(400, 0.04).0 > soften_kernel(200, 0.04).0);
+        assert!(soften_kernel(400, 0.08).0 > soften_kernel(400, 0.04).0);
+        assert_eq!(soften_kernel(100_000, 0.04), (SOFTEN_SIGMA_MAX as f32, 72));
+        // Three sigma either side: the taps reach where the weight has fallen to about 1%.
+        let (sigma, r) = soften_kernel(300, 0.04);
+        assert!(gauss(r as f32, sigma) < 0.012);
     }
 
     #[test]

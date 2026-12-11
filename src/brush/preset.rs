@@ -191,11 +191,15 @@ pub struct Wet {
     /// Brush-widths of travel until the brush has used up its colour (0 = never): from then on
     /// it only spreads what it carries and picks up, as a brush running dry.
     pub run_out: f64,
+    /// Soften: how far it blurs (the Gaussian's sigma, in brush sizes).
+    pub blur: f64,
+    /// Soften: blur only along the way the brush moves (a directional smear, like motion blur).
+    pub motion_blur: bool,
 }
 
 impl Default for Wet {
     fn default() -> Self {
-        Wet { kind: SmudgeKind::Smear, length: 0.5, pickup: 0.72, mix_space: MixSpace::Standard, colour: 0.0, charge: 0.0, run_out: 0.0 }
+        Wet { kind: SmudgeKind::Smear, length: 0.5, pickup: 0.72, mix_space: MixSpace::Standard, colour: 0.0, charge: 0.0, run_out: 0.0, blur: 0.05, motion_blur: false }
     }
 }
 
@@ -253,6 +257,7 @@ impl BrushPreset {
         self.wet.pickup = unit(self.wet.pickup, d.wet.pickup);
         self.wet.colour = unit(self.wet.colour, d.wet.colour);
         self.wet.charge = unit(self.wet.charge, 0.0);
+        self.wet.blur = if self.wet.blur.is_finite() { self.wet.blur.clamp(0.0, 0.5) } else { d.wet.blur };
         self.wet.run_out = if self.wet.run_out.is_finite() { self.wet.run_out.clamp(0.0, 10_000.0) } else { 0.0 };
         self.dynamics = self.dynamics.sanitized();
         self.stroke = self.stroke.sanitized();
