@@ -75,8 +75,20 @@ canvas/transform.rs 668L gtk The transform tool on the canvas: handles, hit test
 color_math.rs 96L UI-independent colour conversion routines shared by the document engine
 color.rs 2138L gtk Colour choice: an OKLCH wheel, a hue ring with a lightness/chroma
 compute.rs 208L The application's single bounded CPU execution pool
+doc/history.rs 444L A layer's undo history: patches (the pixels a step changed, before
 dock.rs 2895L gtk The tool dock: a small panel at one edge of the window that stays out
-doc.rs 5088L The document: a sparse grid of pixel tiles plus patch-based undo/redo
+doc/layer_file_tests.rs 299L Layer stacks built for the file tests (`crate::io`), and their own tests
+doc/lift.rs 265L Lifting pixels off a layer for the transform tool and the clipboard
+doc/mod.rs 283L The document: a sparse grid of pixel tiles plus patch-based undo/redo
+doc/paint.rs 356L Painting into a layer: rectangles, spans and hulls of ink (clipped
+doc/pixels.rs 265L A layer's pixels as a whole: reading them (a pixel, a row, all
+doc/preview.rs 244L Live previews over a layer (effects): the base the preview is computed
+doc/render_data.rs 245L What the canvas reads from the stack to draw it: per-tile render data
+doc/snapshot.rs 517L The document as data: snapshots for saving (taken without stopping
+doc/stack_history.rs 253L The stack's undo history: one timeline over every layer's own history
+doc/stack.rs 657L The layer stack: the layers of a drawing, the active one, and every
+doc/tests.rs 1139L Tests of the document: painting, undo, layers, lifting, snapshots
+doc/tile.rs 198L The tiles a layer is made of: their pixels, the render bookkeeping
 effects/ascii.rs 368L ASCII art: the layer redrawn as a grid of text characters, one per
 effects/more.rs 1171L The rest of the effects: colour adjustments, a palette, RGB shift
 effects.rs 2206L Layer effects: blur, dithering, pixel sorting, pixel gravity and erosion
