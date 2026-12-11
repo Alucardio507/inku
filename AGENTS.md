@@ -8,7 +8,7 @@ Keep the hand-written part under 20 lines. Only the map is auto-generated (`scri
 - Files over ~1500L: `grep -n "fn name"`, then read a line range. Never cat them.
 - `gtk` tag = needs GTK. Untagged = GTK-free (`gpu*` still need a GPU device). Tests are inline `#[cfg(test)]`, no tests/ dir.
 - CPU reference twins: gpu_fx↔effects, brush/gpu_ink↔brush/ink (dabs), brush/gpu_wet↔brush/wet. Change both.
-- WGSL lives in `.wgsl` files beside the module that loads it (`src/gpu_fx/*.wgsl` for `gpu_fx.rs`), via `include_str!`; fragments are concatenated, so each ends with a newline.
+- WGSL and CSS live in `.wgsl` / `.css` files beside the module that loads them (`src/gpu_fx/*.wgsl` for `gpu_fx.rs`), via `include_str!`; WGSL fragments are concatenated, so each ends with a newline.
 - Build/test: `cargo build`, `cargo test`, `cargo clippy --all-targets` (kept at 0 warnings; dev is opt-level 3). Needs GTK >= 4.16 + libjxl (Nix `flake.nix`).
 - Env: `INKU_GPU=0` CPU brush, `INKU_BLEND_CPU=1` CPU blend, `INKU_GPU_CANVAS=0` no GPU compositor, `INKU_GPU_FENCE=0` CPU waits for each frame (no dmabuf fence), `INKU_FULL_RESIDENCY=0` tiled residency only, `INKU_SHOW_BRUSH_EDITOR=pen:tip` opens the brush editor (tool:page) at start.
 - Perf/rendering changes: `scripts/bench.sh -b HEAD [scenarios]` (A/B vs HEAD: 3 interleaved pinned runs a side; `-U` capped+uncapped, `-B 'K=V'` A/B an env flag, `-p` plan, `-l` list, `-h` all). Prints only the verdict; the rest stays in its session dir (`results.tsv`, `compare.tsv`, `frames/`, shot diffs): grep it, never cat. Details: `head -70 src/bench.rs`.
@@ -16,12 +16,12 @@ Keep the hand-written part under 20 lines. Only the map is auto-generated (`scri
 
 ## Map (auto-generated, do not edit). Paths under src/: file, lines, desc
 <!-- map:start -->
-app/ask.rs 285L gtk The cards that ask before anything is lost (replace a file, discard
+app/ask.rs 226L gtk The cards that ask before anything is lost (replace a file, discard
 app/files.rs 372L gtk Save, open and new: the flows behind Ctrl+S, Ctrl+Shift+S, Ctrl+E
-app/file_status.rs 679L gtk The file status in the title bar: what the drawing is, what was last
+app/file_status.rs 641L gtk The file status in the title bar: what the drawing is, what was last
 app/mod.rs 740L gtk The application: its window and wiring (`build_ui`), the file status
 app/size_card.rs 415L gtk The size card: pick a new canvas's width and height (Ctrl+Shift+N
-app/window.rs 148L gtk Window helpers: fullscreen, refresh rate, the title bar's north arrow
+app/window.rs 143L gtk Window helpers: fullscreen, refresh rate, the title bar's north arrow
 backdrop.rs 954L gtk The living background behind the canvas: soft blobs in the drawing's
 bench.rs 2235L gtk Scripted benchmark: drives the real canvas on the real frame clock
 bench_stats.rs 1044L Benchmark results as data (GTK-free): the `results.tsv` the scripted
@@ -35,7 +35,7 @@ brush/ink.rs 1174L The ink engine: every brush but the Blend tool, on one raster
 brush/library.rs 325L The brush library: named presets to choose from in the brush editor
 brushmenu/curve.rs 262L gtk A response-curve editor: the curve a sensor goes through
 brushmenu/dynamics.rs 598L gtk The Dynamics page: what follows the pen (`brush::dynamics`)
-brushmenu/mod.rs 424L gtk The brush editor: right-click the brush button in the dock
+brushmenu/mod.rs 368L gtk The brush editor: right-click the brush button in the dock
 brushmenu/paint.rs 404L gtk The Paint page: how paint lands
 brushmenu/presets.rs 295L gtk The preset chooser in the editor's header: a button naming the current
 brushmenu/stroke.rs 79L gtk The Stroke page: how the stroke follows the pen (`brush::path`)
@@ -78,7 +78,7 @@ compute.rs 208L The application's single bounded CPU execution pool
 doc/history.rs 444L A layer's undo history: patches (the pixels a step changed, before
 dock/layers.rs 668L gtk The layers popover: a row per layer (preview, name, visibility, menu)
 dock/layout.rs 420L gtk Where the dock sits and how it shows: its rectangle at an edge, how far
-dock/mod.rs 916L gtk The tool dock: a small panel at one edge of the window that stays out
+dock/mod.rs 469L gtk The tool dock: a small panel at one edge of the window that stays out
 dock/panel.rs 924L gtk The dock's panel: its controls (tool, size, opacity, colour), wiring
 doc/layer_file_tests.rs 299L Layer stacks built for the file tests (`crate::io`), and their own tests
 doc/lift.rs 265L Lifting pixels off a layer for the transform tool and the clipboard
@@ -95,7 +95,7 @@ doc/tile.rs 198L The tiles a layer is made of: their pixels, the render bookkeep
 effects/ascii.rs 368L ASCII art: the layer redrawn as a grid of text characters, one per
 effects/more.rs 1171L The rest of the effects: colour adjustments, a palette, RGB shift
 effects.rs 2206L Layer effects: blur, dithering, pixel sorting, pixel gravity and erosion
-effects_ui.rs 1516L gtk The effect bar: where an effect's settings are set, over the canvas
+effects_ui.rs 1281L gtk The effect bar: where an effect's settings are set, over the canvas
 geometry.rs 494L GTK-independent transform geometry and raster sampling rules
 gpu_canvas.rs 2771L gtk The GPU canvas compositor: every visible tile of every layer is drawn
 gpu_canvas/selection.rs 556L gtk The selection overlay, drawn by a shader: the glint over what
@@ -108,7 +108,7 @@ io.rs 1574L JPEG XL (lossless) save / open, with layers, built to never leave a 
 log.rs 725L Opt-in diagnostic log, written for another AI (or a human) to read
 main.rs 130L gtk App entry and the list of every shortcut (the window and its wiring
 names.rs 168L Random three-word drawing names ("quiet-amber-fox"), so a drawing
-perf_hud.rs 268L gtk The performance overlay: a small translucent panel over the canvas
+perf_hud.rs 258L gtk The performance overlay: a small translucent panel over the canvas
 perf.rs 535L The performance readout for the title bar: raw per-frame numbers
 pixel_buffer.rs 155L Explicit metadata for tightly packed or row-padded 8-bit image buffers
 pointer_lock.rs 132L gtk Wayland pointer lock for the Ctrl+Alt brush resize: the mouse pointer

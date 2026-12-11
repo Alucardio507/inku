@@ -238,17 +238,7 @@ fn glib_now() -> i64 {
 }
 
 /// The panel's look. Installed once with the other app-wide styles.
-pub const CSS: &str = "
-.ink-perf-hud {
-    background-color: alpha(#14141a, 0.80);
-    color: #e8e8ee;
-    border: 1px solid alpha(white, 0.12);
-    border-radius: 10px;
-    padding: 8px 10px 8px 10px;
-    margin: 44px 0 0 12px;
-}
-.ink-perf-hud label { color: #e8e8ee; font-family: monospace; font-size: 11px; }
-";
+pub const CSS: &str = include_str!("perf_hud.css");
 
 #[cfg(test)]
 mod tests {

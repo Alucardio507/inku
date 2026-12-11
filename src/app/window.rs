@@ -8,12 +8,7 @@ use super::*;
 /// canvas edge to edge, so on those themes the bottom corners get the same radius as the top.
 /// Themes that already round every corner (GTK's own, Adwaita) are left alone.
 pub(super) fn round_bottom_corners(window: &gtk::ApplicationWindow) {
-    const CSS: &str = "
-window.csd.ink-round-bottom:not(.maximized):not(.fullscreen):not(.tiled):not(.tiled-top):not(.tiled-bottom):not(.tiled-left):not(.tiled-right) {
-    border-bottom-left-radius: 5px;
-    border-bottom-right-radius: 5px;
-}
-";
+    const CSS: &str = include_str!("window.css");
     if let Some(display) = gdk::Display::default() {
         let provider = gtk::CssProvider::new();
         provider.load_from_string(CSS);

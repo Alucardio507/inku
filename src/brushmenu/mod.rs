@@ -55,63 +55,7 @@ const CHROME: i32 = 230;
 const PAGES: [(&str, &str); 4] = [("tip", "Tip"), ("paint", "Paint"), ("dynamics", "Dynamics"), ("stroke", "Stroke")];
 
 /// Editor styles (loaded with the dock's, after them).
-pub const CSS: &str = "
-.ink-brush-body.ink-editor {
-    padding-left: 6px;
-    padding-right: 6px;
-}
-.ink-brush-body label.ink-section {
-    font-size: 11px;
-    font-weight: 600;
-    opacity: 0.55;
-    margin-top: 2px;
-}
-.ink-brush-body .ink-pages button {
-    font-size: 12px;
-    padding: 0 6px;
-}
-.ink-brush-body button.ink-shape {
-    padding: 4px 2px 2px 2px;
-    min-height: 0;
-    border-radius: 10px;
-}
-.ink-brush-body button.ink-shape label {
-    font-size: 10px;
-    font-weight: 500;
-}
-.ink-brush-body button.ink-shape:checked, .ink-brush-body button.ink-chip:checked {
-    background: alpha(#4c9aff, 0.85);
-    color: #14161a;
-}
-.ink-brush-body button.ink-chip.ink-on {
-    color: #7db6ff;
-    font-weight: 700;
-}
-.ink-brush-body button.ink-chip.ink-on:checked {
-    color: #14161a;
-}
-.ink-brush-body button.ink-chip {
-    padding: 0 8px;
-    font-size: 11px;
-    min-height: 24px;
-    border-radius: 8px;
-}
-.ink-brush-body button.ink-preset {
-    padding: 0 10px;
-}
-.ink-preset-list {
-    padding: 10px;
-}
-.ink-preset-list button {
-    min-height: 26px;
-    padding: 0 10px;
-    border-radius: 8px;
-}
-.ink-preset-list button:checked {
-    background: #4c9aff;
-    color: #14161a;
-}
-";
+pub const CSS: &str = include_str!("brushmenu.css");
 
 pub struct BrushMenu {
     popover: gtk::Popover,

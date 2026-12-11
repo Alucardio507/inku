@@ -31,66 +31,7 @@ pub(super) struct Ask<'a> {
     pub(super) facts: bool,
 }
 
-pub(super) const ASK_CSS: &str = "
-window.ink-ask, window.ink-ask.background {
-    background-color: #1c1c1f;
-    color: #ececef;
-    border-radius: 12px;
-}
-window.ink-ask.csd {
-    box-shadow: 0 6px 22px alpha(black, 0.45), 0 0 0 1px alpha(white, 0.07);
-}
-window.ink-ask label { color: #ececef; }
-window.ink-ask.info .ink-ask-badge { background-color: alpha(white, 0.07); color: alpha(#ececef, 0.8); }
-window.ink-ask spinbutton {
-    background-color: alpha(white, 0.06); border: 1px solid alpha(white, 0.10); border-radius: 9px;
-    box-shadow: none; color: #ececef; outline: none;
-}
-window.ink-ask spinbutton:focus-within { border-color: alpha(white, 0.28); }
-window.ink-ask spinbutton text { color: #ececef; font-feature-settings: \"tnum\"; }
-window.ink-ask spinbutton > button {
-    min-height: 0; min-width: 0; padding: 0 9px; border: 0; border-radius: 0;
-    background: none; color: alpha(#ececef, 0.7);
-}
-window.ink-ask spinbutton > button:hover { background-color: alpha(white, 0.08); color: #ffffff; }
-window.ink-ask check {
-    background-image: none; background-color: alpha(white, 0.08); border: 1px solid alpha(white, 0.2);
-    border-radius: 5px; box-shadow: none; color: #14161a;
-}
-window.ink-ask check:checked { background-color: #4c9aff; border-color: #4c9aff; }
-window.ink-ask checkbutton label { color: alpha(#ececef, 0.85); font-size: 12px; }
-window.ink-ask .ink-ask-badge {
-    min-width: 28px; min-height: 28px; border-radius: 99px;
-    font-size: 14px; font-weight: 700;
-}
-window.ink-ask.danger .ink-ask-badge { background-color: alpha(#ff6575, 0.12); color: #ff8a95; }
-window.ink-ask.caution .ink-ask-badge { background-color: alpha(#f2c46d, 0.12); color: #f2c46d; }
-window.ink-ask .ink-ask-title { font-size: 14px; font-weight: 600; }
-window.ink-ask .ink-ask-detail { font-size: 12px; color: alpha(#ececef, 0.68); }
-window.ink-ask .ink-ask-facts { background-color: alpha(white, 0.035); border-radius: 8px; padding: 8px 10px; }
-window.ink-ask .ink-ask-facts label { font-size: 11.5px; font-feature-settings: \"tnum\"; }
-window.ink-ask .ink-ask-facts .ink-ask-fact-glyph { color: alpha(#ececef, 0.4); }
-window.ink-ask .ink-ask-facts .ink-ask-fact-what { color: alpha(#ececef, 0.55); }
-window.ink-ask .ink-ask-facts .ink-ask-fact { color: alpha(#ececef, 0.9); }
-window.ink-ask .ink-ask-facts .unsaved { color: #ff8a95; }
-window.ink-ask button {
-    min-height: 30px; padding: 0 11px; border-radius: 8px; border: 0;
-    background-image: none; background-color: alpha(white, 0.07); box-shadow: none; color: #ececef;
-}
-window.ink-ask button label { color: inherit; }
-window.ink-ask button:hover { background-color: alpha(white, 0.13); }
-window.ink-ask button:focus-visible { outline: 2px solid alpha(#4c9aff, 0.8); outline-offset: 1px; }
-window.ink-ask .ink-ask-key {
-    font-size: 10px; padding: 0 4px; border-radius: 4px; margin-left: 2px;
-    border: 1px solid alpha(currentColor, 0.25); opacity: 0.6;
-}
-window.ink-ask button.ink-ask-save { background-color: #4c9aff; color: #14161a; font-weight: 600; }
-window.ink-ask button.ink-ask-save:hover { background-color: #a5c5fa; }
-window.ink-ask.danger button.ink-ask-go { color: #ff8a95; background-color: alpha(white, 0.05); }
-window.ink-ask.danger button.ink-ask-go:hover { background-color: alpha(#ff6575, 0.18); }
-window.ink-ask.caution button.ink-ask-go { color: #f2c46d; background-color: alpha(white, 0.05); }
-window.ink-ask.caution button.ink-ask-go:hover { background-color: alpha(#f2c46d, 0.18); }
-";
+pub(super) const ASK_CSS: &str = include_str!("ask.css");
 
 /// A question card's content and its buttons: the body of `App::ask`'s window, and the
 /// second page of the New canvas dialog.
