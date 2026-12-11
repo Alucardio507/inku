@@ -216,6 +216,12 @@ fn sample_img(img: &[[f32; 4]], w: usize, h: usize, u: f64, v: f64) -> [f32; 4] 
     out
 }
 
+/// How many taps across a cell of `cell` px averages when it reads the canvas (the GPU's
+/// `clamp(cell, 1, 3)`).
+fn cell_taps(cell: i32) -> usize {
+    cell.clamp(1, 3) as usize
+}
+
 /// The working picture under one grid cell: the mean of `n` x `n` bilinear taps spread over the
 /// cell (a cheap box filter, so a coarse grid is not aliased). `(cx, cy)` is the cell's centre in
 /// canvas pixels, `rg` the region `work` holds (`rw` x `rh`); taps beyond it clamp to its edge.
@@ -968,7 +974,7 @@ impl Smudge {
         let (gl, gt) = grid_origin(x, y, g, self.cell);
         // Two area samples keep coarse large-brush cells antialiased without the 3x3 sampling
         // cost on every stamp. The carried grid is denser at large sizes than the old engine.
-        let taps = (self.cell as usize).clamp(1, 2);
+        let taps = cell_taps(self.cell);
         let mut sum = [0.0f32; 4];
         let mut total = 0.0f32;
         for j in 0..g {
@@ -1021,7 +1027,7 @@ impl Smudge {
         let (g, cellf) = (self.g, self.cell as f64);
         let (rw, rh) = ((rg.x1 - rg.x0) as usize, (rg.y1 - rg.y0) as usize);
         let org = grid_origin(x, y, g, self.cell);
-        let taps = (self.cell as usize).clamp(1, 2);
+        let taps = cell_taps(self.cell);
         let turn = self.carry_angle.sin_cos();
         for j in 0..g {
             for i in 0..g {
@@ -1397,7 +1403,7 @@ impl Smudge {
         let g = self.g;
         let cellf = self.cell as f64;
         let (rw, rh) = ((rg.x1 - rg.x0) as usize, (rg.y1 - rg.y0) as usize);
-        let taps = (self.cell as usize).clamp(1, 2);
+        let taps = cell_taps(self.cell);
         let turn = self.prev_carry_angle.sin_cos();
         let img: &[[f32; 4]] = if self.source.is_some() { &self.seen } else { &self.work };
         let mask = &self.cell_mask;
@@ -1957,7 +1963,8 @@ mod tests {
 
     #[test]
     fn a_big_blend_matches_on_both_engines() {
-        // A brush far past the grid's size (cells of 2 px): both engines carry the same grid.
+        // A brush far past the grid's size (cells of 3 px): both engines carry the same grid and
+        // read the canvas with the same taps.
         crate::gpu::initialize_async();
         for _ in 0..100 {
             if crate::gpu::is_ready() {
@@ -1974,7 +1981,7 @@ mod tests {
             let mut d = red_and_blue(1400, 700);
             d.fill_rect(IRect { x0: 500, y0: 0, x1: 560, y1: 80 }, crate::tool::pixel(240, 220, 30, 255));
             let mut style = blend_style(BrushPreset::default().with(|o| o.wet.length = 0.6));
-            (style.default_width, style.min_width, style.max_width) = (520.0, 520.0, 520.0);
+            (style.default_width, style.min_width, style.max_width) = (1000.0, 1000.0, 1000.0);
             let mut s = Stroke::new(style);
             d.begin_stroke();
             s.add(&mut d, 400.0, 40.0, 1.0);
@@ -2002,8 +2009,8 @@ mod tests {
             }
         }
         let mean = total as f64 / n as f64;
-        // (With the CPU on its old, coarser grid: worst 12, mean 0.08.)
-        assert!(worst <= 3 && mean < 0.01, "worst {worst}, mean {mean:.4}");
+        // (Averaging 2 taps across a cell where the GPU takes 3: mean 0.011.)
+        assert!(worst <= 3 && mean < 0.005, "worst {worst}, mean {mean:.4}");
         let changed = (0..1400).filter(|&x| cpu.pixel_at(x, 40) != red_and_blue(1400, 700).pixel_at(x, 40)).count();
         assert!(changed > 300, "the stroke smeared the picture ({changed} pixels changed on its row)");
     }
