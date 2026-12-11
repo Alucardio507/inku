@@ -110,12 +110,11 @@ pub(super) const SMUDGE_MAX_GPU: i32 = 4096;
 const PARALLEL_MIN_AREA: usize = 24 * 1024;
 
 /// The carried paint is kept on a grid of at most about this many cells across, however big the
-/// brush: small brushes keep every pixel, big ones carry a coarser (and cheaper) picture. The GPU
-/// can afford a much finer grid, so big brushes keep their detail when smearing (like Krita's
-/// full-resolution smudge) instead of turning into a blurry, blocky copy.
-const GRID_TARGET_CPU: i32 = 160;
-const GRID_TARGET_GPU: i32 = 384;
-const _: () = assert!((GRID_TARGET_GPU + 2) as u32 <= crate::brush::gpu_wet::MAX_G);
+/// brush: small brushes keep every pixel, big ones carry a coarser picture, fine enough that they
+/// keep their detail when smearing (like Krita's full-resolution smudge) instead of turning into
+/// a blurry, blocky copy. The same on the CPU and the GPU, so they carry the same paint.
+const GRID_TARGET: i32 = 384;
+const _: () = assert!((GRID_TARGET + 2) as u32 <= crate::brush::gpu_wet::MAX_G);
 
 /// The stamps of one pointer movement are laid down together on one float working region (read
 /// from the canvas once, rounded and written back once). A batch ends before its region would
@@ -282,6 +281,71 @@ fn gauss_pass(src: &[[f32; 4]], w: usize, h: usize, sigma: f32, r: usize, horizo
     });
 }
 
+/// Beyond this many taps either side the CPU blurs recursively (`gauss_iir_pass`): the same
+/// Gaussian at a cost that does not grow with its width. (The GPU always takes the taps.)
+const IIR_MIN_TAPS: usize = 24;
+
+/// `gauss_pass` as a recursive filter (Young & van Vliet, 1995: three poles, forward then
+/// backward), edges clamped: a constant cost per pixel whatever the sigma, within 3 levels of the
+/// taps right beside a hard edge (its known error at a step) and far closer elsewhere. Rows run in parallel; the vertical pass walks down all columns at once.
+fn gauss_iir_pass(src: &[[f32; 4]], w: usize, h: usize, sigma: f32, horizontal: bool, dst: &mut Vec<[f32; 4]>) {
+    dst.clear();
+    dst.resize(w * h, [0.0; 4]);
+    let s = sigma as f64;
+    let q = if s >= 2.5 { 0.98711 * s - 0.96330 } else { 3.97156 - 4.14554 * (1.0 - 0.26891 * s).sqrt() };
+    let (q2, q3) = (q * q, q * q * q);
+    let b0 = 1.57825 + 2.44413 * q + 1.4281 * q2 + 0.422205 * q3;
+    let b = [(2.44413 * q + 2.85619 * q2 + 1.26661 * q3) / b0, -(1.4281 * q2 + 1.26661 * q3) / b0, 0.422205 * q3 / b0];
+    let big_b = (1.0 - (b[0] + b[1] + b[2])) as f32;
+    let b = b.map(|v| v as f32);
+    // One line of `n` pixels (`at(i)` its i-th) filtered into `out`.
+    let line = |n: usize, at: &dyn Fn(usize) -> [f32; 4], out: &mut dyn FnMut(usize, [f32; 4])| {
+        let mut fwd = vec![[0.0f32; 4]; n];
+        let first = at(0);
+        let (mut w1, mut w2, mut w3) = (first, first, first);
+        for i in 0..n {
+            let x = at(i);
+            let mut v = [0.0f32; 4];
+            for k in 0..4 {
+                v[k] = big_b * x[k] + b[0] * w1[k] + b[1] * w2[k] + b[2] * w3[k];
+            }
+            (w3, w2, w1) = (w2, w1, v);
+            fwd[i] = v;
+        }
+        let last = fwd[n - 1];
+        let (mut y1, mut y2, mut y3) = (last, last, last);
+        for i in (0..n).rev() {
+            let mut v = [0.0f32; 4];
+            for k in 0..4 {
+                v[k] = big_b * fwd[i][k] + b[0] * y1[k] + b[1] * y2[k] + b[2] * y3[k];
+            }
+            (y3, y2, y1) = (y2, y1, v);
+            out(i, v);
+        }
+    };
+    if horizontal {
+        par_chunks(dst, w, |y, row| line(w, &|i| src[y * w + i], &mut |i, v| row[i] = v));
+    } else {
+        // Columns in bands of 64, each walked down and back up.
+        let bands: Vec<usize> = (0..w).step_by(64).collect();
+        let done = crate::compute::par_map(&bands, |&x0| {
+            let x1 = (x0 + 64).min(w);
+            let mut out = vec![[0.0f32; 4]; (x1 - x0) * h];
+            for x in x0..x1 {
+                line(h, &|i| src[i * w + x], &mut |i, v| out[(x - x0) * h + i] = v);
+            }
+            (x0, x1, out)
+        });
+        for (x0, x1, out) in done {
+            for x in x0..x1 {
+                for y in 0..h {
+                    dst[y * w + x] = out[(x - x0) * h + y];
+                }
+            }
+        }
+    }
+}
+
 /// The soften Gaussian's `2r + 1` taps, normalised (the GPU normalises the same sum at the end).
 fn gauss_taps(sigma: f32, r: usize) -> Vec<f32> {
     let inv = 1.0 / gauss_total(sigma, r);
@@ -339,15 +403,18 @@ fn motion_pass(src: &[[f32; 4]], w: usize, h: usize, sigma: f32, r: usize, dir: 
 }
 
 /// What the Blend tool remembers about a pixel it wrote: the byte pixel it stored, and how far
-/// the exact value it meant to store was from it (in 1/127 of a level, per channel).
+/// the exact value it meant to store was from it (in 1/16384 of a level, per channel: the GPU
+/// engine's precision, so even the faintest smudge keeps building up on both).
 #[derive(Clone, Copy, Default)]
 struct Left {
     px: u32,
-    err: [i8; 4],
+    err: [i16; 4],
 }
 
-/// Scale of `Left::err`: +-127 is a whole level.
-const ERR_SCALE: f32 = 127.0;
+/// Scale of `Left::err`: 16384 is a whole level (the GPU's `ERR_SCALE`).
+const ERR_SCALE: f32 = 16384.0;
+/// The most `Left::err` holds (the GPU's clamp).
+const ERR_MAX: f32 = 32767.0;
 
 /// `Left` for every pixel a blend stroke has written, in tiles allocated where it goes.
 /// Rounding the result of every stamp to bytes would lose (or randomise) every change smaller
@@ -397,14 +464,14 @@ fn exact_pixel(p: u32, left: Left) -> [f32; 4] {
 fn quantize(v: [f32; 4]) -> Left {
     let a = (v[3] + 0.5).floor().clamp(0.0, 255.0);
     let mut px = [0u8; 4];
-    let mut err = [0i8; 4];
+    let mut err = [0i16; 4];
     for k in 0..3 {
         let c = (v[k] + 0.5).floor().clamp(0.0, a);
         px[k] = c as u8;
-        err[k] = ((v[k] - c) * ERR_SCALE).round().clamp(-ERR_SCALE, ERR_SCALE) as i8;
+        err[k] = ((v[k] - c) * ERR_SCALE).round().clamp(-ERR_MAX, ERR_MAX) as i16;
     }
     px[3] = a as u8;
-    err[3] = ((v[3] - a) * ERR_SCALE).round().clamp(-ERR_SCALE, ERR_SCALE) as i8;
+    err[3] = ((v[3] - a) * ERR_SCALE).round().clamp(-ERR_MAX, ERR_MAX) as i16;
     Left { px: u32::from_ne_bytes(px), err }
 }
 
@@ -464,8 +531,6 @@ pub(super) struct Smudge {
     kind: SmudgeKind,
     space: MixSpace,
     size: i32,
-    /// About how many cells across the carried paint may have (depends on the engine).
-    grid_target: i32,
     /// Canvas pixels per cell of the carried paint, and cells across it.
     cell: i32,
     g: usize,
@@ -524,7 +589,8 @@ pub(super) struct Smudge {
     tmp: Vec<[f32; 4]>,
     tmp2: Vec<[f32; 4]>,
     blurred: Vec<[f32; 4]>,
-    exact: Vec<[f32; 4]>,
+    /// What each written pixel left over, row by row (copied into `left` after the rounding).
+    lefts: Vec<Left>,
     out: Vec<u32>,
     /// The resident GPU engine (None = this stroke runs on the CPU).
     pub(super) gpu: Option<SmudgeGpu>,
@@ -560,14 +626,12 @@ impl Smudge {
     /// Pick up the picture under a brush centred on (x, y). Nothing is painted.
     pub(super) fn new(doc: &Doc, x: f64, y: f64, size: i32, st: &BrushProgram, source: Option<Arc<PickupSource>>) -> Smudge {
         let gpu = if gpu_blend_wanted(size) { SmudgeGpu::try_new(doc, source.clone(), st.shape) } else { None };
-        let (size, grid_target) =
-            if gpu.is_some() { (size.min(SMUDGE_MAX_GPU), GRID_TARGET_GPU) } else { (size.min(SMUDGE_MAX_CPU), GRID_TARGET_CPU) };
-        let cell = cell_for(size, grid_target);
+        let size = if gpu.is_some() { size.min(SMUDGE_MAX_GPU) } else { size.min(SMUDGE_MAX_CPU) };
+        let cell = cell_for(size, GRID_TARGET);
         let mut s = Smudge {
             kind: st.smudge,
             space: st.mix_space,
             size,
-            grid_target,
             cell,
             g: grid_dim(size, cell),
             carry: Vec::new(),
@@ -602,7 +666,7 @@ impl Smudge {
             tmp: Vec::new(),
             tmp2: Vec::new(),
             blurred: Vec::new(),
-            exact: Vec::new(),
+            lefts: Vec::new(),
             out: Vec::new(),
             gpu,
             gpu_init: None,
@@ -643,7 +707,7 @@ impl Smudge {
             self.kind = st.smudge;
             self.space = st.mix_space;
             self.size = size;
-            self.cell = cell_for(size, self.grid_target);
+            self.cell = cell_for(size, GRID_TARGET);
             self.g = grid_dim(size, self.cell);
             self.reset_carry();
             self.needs_pickup = true;
@@ -653,7 +717,7 @@ impl Smudge {
         if size == self.size {
             return;
         }
-        let new_cell = cell_for(size, self.grid_target);
+        let new_cell = cell_for(size, GRID_TARGET);
         let new_g = grid_dim(size, new_cell);
         if self.kind == SmudgeKind::Smear && !self.needs_pickup && self.gpu.is_some() {
             // The carried paint is on the device: remember what grid it has (the oldest one, if
@@ -665,13 +729,21 @@ impl Smudge {
             // Resample the carried paint onto the new grid, both centred on the brush.
             let (old_g, old_cell) = (self.g, self.cell as f64);
             let mut carry = vec![[0.0f32; 4]; new_g * new_g];
-            for j in 0..new_g {
+            let old = &self.carry;
+            let row = |j: usize, out: &mut [[f32; 4]]| {
                 let oy = (j as f64 + 0.5 - new_g as f64 * 0.5) * new_cell as f64;
                 let v = oy / old_cell + old_g as f64 * 0.5 - 0.5;
-                for i in 0..new_g {
+                for (i, c) in out.iter_mut().enumerate() {
                     let ox = (i as f64 + 0.5 - new_g as f64 * 0.5) * new_cell as f64;
                     let u = ox / old_cell + old_g as f64 * 0.5 - 0.5;
-                    carry[j * new_g + i] = sample_img(&self.carry, old_g, old_g, u, v);
+                    *c = sample_img(old, old_g, old_g, u, v);
+                }
+            };
+            if new_g * new_g >= PARALLEL_MIN_AREA {
+                par_chunks(&mut carry, new_g, row);
+            } else {
+                for (j, out) in carry.chunks_mut(new_g).enumerate() {
+                    row(j, out);
                 }
             }
             self.carry = carry;
@@ -1209,10 +1281,9 @@ impl Smudge {
             self.gpu_resample = None;
             self.needs_pickup = true;
             self.pickup_travel = 0.0;
-            // The CPU engine has a smaller size cap and a coarser grid.
-            self.grid_target = GRID_TARGET_CPU;
+            // The CPU engine has a smaller size cap.
             self.size = self.size.min(SMUDGE_MAX_CPU);
-            self.cell = cell_for(self.size, self.grid_target);
+            self.cell = cell_for(self.size, GRID_TARGET);
             self.g = grid_dim(self.size, self.cell);
             self.reset_carry();
         }
@@ -1328,17 +1399,19 @@ impl Smudge {
         let (rw, rh) = ((rg.x1 - rg.x0) as usize, (rg.y1 - rg.y0) as usize);
         let taps = (self.cell as usize).clamp(1, 2);
         let turn = self.prev_carry_angle.sin_cos();
-        for j in 0..g {
-            for i in 0..g {
-                let m = self.cell_mask[j * g + i];
+        let img: &[[f32; 4]] = if self.source.is_some() { &self.seen } else { &self.work };
+        let mask = &self.cell_mask;
+        // Every cell takes paint from the canvas and keeps its own: rows of cells run in parallel.
+        let update = |j: usize, row: &mut [[f32; 4]]| {
+            for (i, c) in row.iter_mut().enumerate() {
+                let m = mask[j * g + i];
                 if m <= 0.0 {
                     continue;
                 }
-                let c = &mut self.carry[j * g + i];
                 let a = grid_pickup_share(m, share);
                 if a > 0.0 {
                     let (cx, cy) = cell_at(prev, g, cellf, i, j, turn);
-                    let under = tap_avg(if self.source.is_some() { &self.seen } else { &self.work }, rw, rh, rg, cx, cy, cellf, taps);
+                    let under = tap_avg(img, rw, rh, rg, cx, cy, cellf, taps);
                     for k in 0..4 {
                         c[k] += (under[k] - c[k]) * a;
                     }
@@ -1349,6 +1422,13 @@ impl Smudge {
                         c[k] += (ink[k] - c[k]) * a;
                     }
                 }
+            }
+        };
+        if g * g >= PARALLEL_MIN_AREA {
+            par_chunks(&mut self.carry[..g * g], g, update);
+        } else {
+            for (j, row) in self.carry[..g * g].chunks_mut(g).enumerate() {
+                update(j, row);
             }
         }
     }
@@ -1416,6 +1496,9 @@ impl Smudge {
                 if self.motion {
                     // Along the stroke only: a directional smear (no movement, no blur).
                     motion_pass(&self.tmp, sw, sh, sigma, r, (dir.0 as f32, dir.1 as f32), &mut self.blurred);
+                } else if r > IIR_MIN_TAPS {
+                    gauss_iir_pass(&self.tmp, sw, sh, sigma, true, &mut self.tmp2);
+                    gauss_iir_pass(&self.tmp2, sw, sh, sigma, false, &mut self.blurred);
                 } else {
                     gauss_pass(&self.tmp, sw, sh, sigma, r, true, &mut self.tmp2);
                     gauss_pass(&self.tmp2, sw, sh, sigma, r, false, &mut self.blurred);
@@ -1513,30 +1596,28 @@ impl Smudge {
         let rw = (rg.x1 - rg.x0) as usize;
         let (fw, fh) = ((fp.x1 - fp.x0) as usize, (fp.y1 - fp.y0) as usize);
         let space = self.space;
-        self.exact.clear();
-        self.exact.resize(fw * fh, [0.0; 4]);
+        // The exact values back in pixel space, rounded to bytes (and what that left over): every
+        // row on its own, so rows run in parallel.
+        self.lefts.clear();
+        self.lefts.resize(fw * fh, Left::default());
         {
             let work = &self.work;
-            let conv = |ri: usize, row: &mut [[f32; 4]]| {
+            let round = |ri: usize, row: &mut [Left]| {
                 let base = ((fp.y0 - rg.y0) as usize + ri) * rw + (fp.x0 - rg.x0) as usize;
-                for i in 0..fw {
-                    row[i] = space.from_work(work[base + i]);
+                for (i, l) in row.iter_mut().enumerate() {
+                    *l = quantize(space.from_work(work[base + i]));
                 }
             };
             if fw * fh >= PARALLEL_MIN_AREA {
-                par_chunks(&mut self.exact, fw, &conv);
+                par_chunks(&mut self.lefts, fw, &round);
             } else {
-                for (ri, row) in self.exact.chunks_mut(fw).enumerate() {
-                    conv(ri, row);
+                for (ri, row) in self.lefts.chunks_mut(fw).enumerate() {
+                    round(ri, row);
                 }
             }
         }
         self.out.clear();
-        self.out.resize(fw * fh, 0);
-        for j in 0..fh {
-            let src = ((fp.y0 - rg.y0) as usize + j) * rw + (fp.x0 - rg.x0) as usize;
-            self.out[j * fw..(j + 1) * fw].copy_from_slice(&self.rows[src..src + fw]);
-        }
+        self.out.extend(self.lefts.iter().map(|l| l.px));
         for j in 0..fh {
             let py = fp.y0 + j as i32;
             let ty = py / TILE;
@@ -1546,12 +1627,9 @@ impl Smudge {
                 let tx = x / TILE;
                 let seg_end = fp.x1.min((tx + 1) * TILE);
                 let tile = self.left.tile_mut(tx, ty);
-                for xx in x..seg_end {
-                    let i = j * fw + (xx - fp.x0) as usize;
-                    let left = quantize(self.exact[i]);
-                    tile[row0 + (xx % TILE) as usize] = left;
-                    self.out[i] = left.px;
-                }
+                let (i0, i1) = (j * fw + (x - fp.x0) as usize, j * fw + (seg_end - fp.x0) as usize);
+                let t0 = row0 + (x % TILE) as usize;
+                tile[t0..t0 + (i1 - i0)].copy_from_slice(&self.lefts[i0..i1]);
                 x = seg_end;
             }
         }
@@ -1878,6 +1956,59 @@ mod tests {
     }
 
     #[test]
+    fn a_big_blend_matches_on_both_engines() {
+        // A brush far past the grid's size (cells of 2 px): both engines carry the same grid.
+        crate::gpu::initialize_async();
+        for _ in 0..100 {
+            if crate::gpu::is_ready() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        if !crate::gpu::is_ready() {
+            eprintln!("no compute device: skipping");
+            return;
+        }
+        let paint = |gpu: bool| {
+            force_gpu_for_tests(Some(gpu));
+            let mut d = red_and_blue(1400, 700);
+            d.fill_rect(IRect { x0: 500, y0: 0, x1: 560, y1: 80 }, crate::tool::pixel(240, 220, 30, 255));
+            let mut style = blend_style(BrushPreset::default().with(|o| o.wet.length = 0.6));
+            (style.default_width, style.min_width, style.max_width) = (520.0, 520.0, 520.0);
+            let mut s = Stroke::new(style);
+            d.begin_stroke();
+            s.add(&mut d, 400.0, 40.0, 1.0);
+            for i in 1..=40 {
+                s.begin_batch();
+                s.add(&mut d, 400.0 + 15.0 * i as f64, 40.0, 1.0);
+                s.end_batch(&mut d);
+            }
+            s.finish(&mut d);
+            d.end_stroke();
+            force_gpu_for_tests(None);
+            d
+        };
+        let (cpu, gpu) = (paint(false), paint(true));
+        let (mut worst, mut total, mut n) = (0i32, 0i64, 0i64);
+        for y in 0..80 {
+            for x in 0..1400 {
+                let (a, b) = (cpu.pixel_at(x, y).to_ne_bytes(), gpu.pixel_at(x, y).to_ne_bytes());
+                for k in 0..4 {
+                    let diff = (a[k] as i32 - b[k] as i32).abs();
+                    worst = worst.max(diff);
+                    total += diff as i64;
+                    n += 1;
+                }
+            }
+        }
+        let mean = total as f64 / n as f64;
+        // (With the CPU on its old, coarser grid: worst 12, mean 0.08.)
+        assert!(worst <= 3 && mean < 0.01, "worst {worst}, mean {mean:.4}");
+        let changed = (0..1400).filter(|&x| cpu.pixel_at(x, 40) != red_and_blue(1400, 700).pixel_at(x, 40)).count();
+        assert!(changed > 300, "the stroke smeared the picture ({changed} pixels changed on its row)");
+    }
+
+    #[test]
     fn gpu_pickup_from_other_layers_matches_the_cpu() {
         crate::gpu::initialize_async();
         for _ in 0..100 {
@@ -2084,6 +2215,41 @@ mod tests {
         assert!((one - ten).abs() < 1e-5, "{one} vs {ten}");
         assert!(carry_share(0.72, 0.6, 1.0) > 0.2, "a Mix brush picks up a useful amount per width");
         assert!(carry_share(0.72, 1.0, 1.0) < carry_share(0.72, 0.0, 1.0), "length holds the colour longer");
+    }
+
+    #[test]
+    fn the_recursive_blur_is_the_tapped_one() {
+        // A hard-edged, noisy picture: the two blurs agree within a few levels right beside the
+        // edge (the recursive filter's known error at a step), far less elsewhere.
+        let (w, h) = (400usize, 300usize);
+        let mut x = 0x1234_5678u32;
+        let img: Vec<[f32; 4]> = (0..w * h)
+            .map(|i| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                let v = if (i % w) < 200 { 0.9 } else { 0.1 } + (x % 100) as f32 * 0.001;
+                [v, 1.0 - v, v * 0.5, 1.0]
+            })
+            .collect();
+        for sigma in [4.5f32, 8.0, 16.0, 24.0] {
+            let r = (sigma * 3.0).ceil() as usize;
+            let (mut a, mut b, mut t) = (Vec::new(), Vec::new(), Vec::new());
+            gauss_pass(&img, w, h, sigma, r, true, &mut t);
+            gauss_pass(&t, w, h, sigma, r, false, &mut a);
+            gauss_iir_pass(&img, w, h, sigma, true, &mut t);
+            gauss_iir_pass(&t, w, h, sigma, false, &mut b);
+            // Away from the picture's edges (where the two clamp a little differently).
+            let mut worst = 0.0f32;
+            for y in r..h - r {
+                for x in r..w - r {
+                    for k in 0..4 {
+                        worst = worst.max((a[y * w + x][k] - b[y * w + x][k]).abs());
+                    }
+                }
+            }
+            assert!(worst * 255.0 < 3.0, "sigma {sigma}: {:.2} levels apart", worst * 255.0);
+        }
     }
 
     #[test]

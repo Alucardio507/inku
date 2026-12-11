@@ -52,7 +52,7 @@ const NO_SLOT: u32 = u32::MAX;
 const INITIAL_SLOTS: u32 = 8;
 
 /// Largest carried grid (cells across). `wet::cell_for` keeps GPU grids at
-/// `GRID_TARGET_GPU + 1` cells or fewer (checked at compile time there).
+/// `GRID_TARGET + 1` cells or fewer (checked at compile time there).
 pub(crate) const MAX_G: u32 = 388;
 /// Cells in one half of the carry buffer (the grid is double-buffered: slide reads one, writes the other).
 pub(crate) const CARRY_HALF: u32 = MAX_G * MAX_G;

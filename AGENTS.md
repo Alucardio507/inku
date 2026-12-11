@@ -35,7 +35,7 @@ brush/source.rs 161L What the wet engine picks paint up from when that is more t
 brush/stroke.rs 351L A stroke in progress: the one object the canvas talks to (`add_pen`
 brush/texture.rs 303L Brush textures: the built-in tip images (`TipShape`) and the paper grain
 brush/tip.rs 474L The brush footprint: which pixels one stamp covers and how much
-brush/wet.rs 2341L The wet engine (`Smudge`): the Blend tool's, and the pen's with wet ink
+brush/wet.rs 2507L The wet engine (`Smudge`): the Blend tool's, and the pen's with wet ink
 calc.rs 146L A tiny calculator for number fields (as in Krita): type `1024*2`
 canvas.rs 6857L gtk The canvas widget: GPU rendering + all pointer input
 color_math.rs 96L UI-independent colour conversion routines shared by the document engine
