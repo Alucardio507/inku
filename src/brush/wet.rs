@@ -28,7 +28,8 @@
 //!   * It mixes in a chosen colour space (`brush::mix::MixSpace`). The canvas only holds whole 8-bit
 //!     levels, so each pixel it writes remembers how far the exact value was from the byte
 //!     (`Leftovers`) and starts the next stamp from the exact value. A weak smudge therefore
-//!     builds up smoothly instead of rounding away to nothing, with no random noise at all.
+//!     builds up smoothly instead of rounding away to nothing, with no random noise at all; and
+//!     each stroke rounds at its own threshold (`blend::threshold`), so strokes add up too.
 //!   * With a ready GPU and a brush of at least `MIN_GPU_BRUSH_SIZE` px the whole engine runs on the
 //!     device instead (`gpu_wet.rs`): the touched tiles and the carried paint stay resident for
 //!     the stroke, every stamp of a pointer event is one compute pass, and only the changed rows
@@ -53,6 +54,7 @@ use super::source::{self, PickupSource};
 use super::preset::BrushDirection;
 use super::texture::grain_factor;
 use std::sync::Arc;
+use crate::blend::threshold;
 use super::dynamics::Sample;
 use super::engine::{gpu_allowed, gpu_forced, Engine, MAX_STAMPS_PER_SEGMENT};
 use super::tip::*;
@@ -465,15 +467,15 @@ fn exact_pixel(p: u32, left: Left) -> [f32; 4] {
     v
 }
 
-/// Round an exact premultiplied value to the nearest byte pixel (plain rounding, nothing random)
-/// and report what the rounding left over. Colour is never above alpha.
+/// Round an exact premultiplied value to a byte pixel at threshold `t` (`blend::pack_at`) and
+/// report what the rounding left over. Colour is never above alpha.
 #[inline]
-fn quantize(v: [f32; 4]) -> Left {
-    let a = (v[3] + 0.5).floor().clamp(0.0, 255.0);
+fn quantize(v: [f32; 4], t: f32) -> Left {
+    let a = (v[3] + t).floor().clamp(0.0, 255.0);
     let mut px = [0u8; 4];
     let mut err = [0i16; 4];
     for k in 0..3 {
-        let c = (v[k] + 0.5).floor().clamp(0.0, a);
+        let c = (v[k] + t).floor().clamp(0.0, a);
         px[k] = c as u8;
         err[k] = ((v[k] - c) * ERR_SCALE).round().clamp(-ERR_MAX, ERR_MAX) as i16;
     }
@@ -598,6 +600,8 @@ pub(super) struct Smudge {
     blurred: Vec<[f32; 4]>,
     /// What each written pixel left over, row by row (copied into `left` after the rounding).
     lefts: Vec<Left>,
+    /// The stroke's number, which moves where it rounds (`blend::threshold`).
+    seed: u32,
     out: Vec<u32>,
     /// The resident GPU engine (None = this stroke runs on the CPU).
     gpu: Option<SmudgeGpu>,
@@ -674,6 +678,7 @@ impl Smudge {
             tmp2: Vec::new(),
             blurred: Vec::new(),
             lefts: Vec::new(),
+            seed: doc.stroke_seed(),
             out: Vec::new(),
             gpu,
             gpu_init: None,
@@ -1118,7 +1123,7 @@ impl Smudge {
         s.grid = [self.cell as u32, self.g as u32, kind_code(self.kind), space_code(self.space)];
         let (sin, cos) = self.angle.sin_cos();
         s.tip = [cos as f32, sin as f32, st.aspect as f32, if st.shape.image().is_some() { 1.0 } else { 0.0 }];
-        s.grain = [st.grain.strength as f32, (1.0 / st.grain.scale) as f32, if st.contour_smoothing { 1.0 } else { 0.0 }, 0.0];
+        s.grain = [st.grain.strength as f32, (1.0 / st.grain.scale) as f32, if st.contour_smoothing { 1.0 } else { 0.0 }, f32::from_bits(self.seed)];
         if self.carry_angle != 0.0 || self.prev_carry_angle != 0.0 {
             let ((s0, c0), (s1, c1)) = (self.carry_angle.sin_cos(), self.prev_carry_angle.sin_cos());
             s.turn = [c0 as f32, s0 as f32, c1 as f32, s1 as f32];
@@ -1592,7 +1597,7 @@ impl Smudge {
     fn flush(&mut self, doc: &mut Doc, fp: IRect, rg: IRect) {
         let rw = (rg.x1 - rg.x0) as usize;
         let (fw, fh) = ((fp.x1 - fp.x0) as usize, (fp.y1 - fp.y0) as usize);
-        let space = self.space;
+        let (space, seed) = (self.space, self.seed);
         // The exact values back in pixel space, rounded to bytes (and what that left over): every
         // row on its own, so rows run in parallel.
         self.lefts.clear();
@@ -1601,8 +1606,9 @@ impl Smudge {
             let work = &self.work;
             let round = |ri: usize, row: &mut [Left]| {
                 let base = ((fp.y0 - rg.y0) as usize + ri) * rw + (fp.x0 - rg.x0) as usize;
+                let y = fp.y0 + ri as i32;
                 for (i, l) in row.iter_mut().enumerate() {
-                    *l = quantize(space.from_work(work[base + i]));
+                    *l = quantize(space.from_work(work[base + i]), threshold(fp.x0 + i as i32, y, seed));
                 }
             };
             if fw * fh >= PARALLEL_MIN_AREA {
@@ -2398,7 +2404,7 @@ mod tests {
     #[test]
     fn rounding_keeps_the_exact_value() {
         for v in [[10.4, 20.5, 30.6, 40.7], [0.0, 0.0, 0.0, 0.3], [255.0, 255.0, 255.0, 255.0], [12.3, 4.9, 0.2, 13.0]] {
-            let left = quantize(v);
+            let left = quantize(v, 0.5);
             let back = exact_pixel(left.px, left);
             for k in 0..4 {
                 assert!((back[k] - v[k]).abs() < 0.01, "{v:?} -> {back:?}");
@@ -2407,7 +2413,7 @@ mod tests {
             assert!(r <= a && g <= a && b <= a, "colour above alpha for {v:?}");
         }
         // The remembered error only counts while the canvas still holds the byte it belongs to.
-        let left = quantize([10.4, 10.4, 10.4, 255.0]);
+        let left = quantize([10.4, 10.4, 10.4, 255.0], 0.5);
         let other = crate::tool::pixel(11, 10, 10, 255);
         assert_eq!(exact_pixel(other, left), [11.0, 10.0, 10.0, 255.0]);
     }

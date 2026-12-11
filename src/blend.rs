@@ -11,11 +11,20 @@
 //!     brush blends with the *layer it paints on*.
 //!
 //! Quantising
-//!   * The dab engine's `pack` rounds every channel to nearest, with no dither: a static dither
-//!     threshold errs the same way at a pixel in every stroke, so overlapping translucent strokes
-//!     piled the errors up into a visible grain.
-//!   * The Blend tool keeps each pixel's rounding error and feeds it back into the next stamp
-//!     (see `brush::wet`), so weak smudges accumulate exactly.
+//!   * A stroke rounds each pixel to a byte once, at a threshold that moves from stroke to stroke
+//!     (`threshold`): rounding to nearest every time stalled a glaze of faint strokes up to
+//!     `0.5 / opacity` levels short of its colour (a 2% black glaze over white stopped at 25),
+//!     because a change under half a level was dropped by every stroke. With the threshold
+//!     moving, each stroke rounds up with the probability of its fraction, so strokes add up as
+//!     they would exactly. Within one stroke the threshold of a pixel stays put, so repainting
+//!     it gives the same byte; a stroke ending on a whole level is exact whatever the threshold.
+//!     The thresholds are an R2 low-discrepancy pattern (a fine, even, blue-noise-like grain, at
+//!     most one level) shifted by the golden ratio per stroke, so a pixel's thresholds over
+//!     successive strokes are spread as evenly as they can be. (A threshold fixed per pixel,
+//!     as an ordered dither is, errs the same way in every stroke, and overlapping translucent
+//!     strokes piled the errors up into visible grain.)
+//!   * The Blend tool also keeps each pixel's rounding error within a stroke and feeds it back
+//!     into the next stamp (see `brush::wet`), so weak smudges accumulate exactly.
 
 
 /// How a brush's ink combines with the pixels already on the layer.
@@ -372,19 +381,55 @@ impl Paint {
 
 // ---- quantising --------------------------------------------------------------------------------
 
-/// Quantise a premultiplied pixel (0..=255 floats) to bytes: every channel rounds to nearest,
-/// colour never above alpha. No dither: a threshold fixed per pixel errs the same way in every
-/// stroke, so where translucent strokes overlap the errors pile up into visible grain.
+/// Quantise a premultiplied pixel (0..=255 floats) to bytes, rounding up where the fraction is at
+/// least `1 - t` (`t` = 0.5 is rounding to nearest). The same `t` for all four channels: a grey
+/// stays grey and colour never goes above alpha.
 #[inline]
-pub fn pack(v: [f32; 4]) -> u32 {
-    let a = (v[3] + 0.5).floor().clamp(0.0, 255.0);
-    let q = |c: f32| (c + 0.5).floor().clamp(0.0, a);
+pub fn pack_at(v: [f32; 4], t: f32) -> u32 {
+    let a = (v[3] + t).floor().clamp(0.0, 255.0);
+    let q = |c: f32| (c + t).floor().clamp(0.0, a);
     u32::from_ne_bytes([q(v[0]) as u8, q(v[1]) as u8, q(v[2]) as u8, a as u8])
 }
+
+/// The rounding threshold of canvas pixel (`x`, `y`) in the stroke numbered `seed` (see the
+/// module notes): frac(x a1 + y a2 + seed / phi) in 32-bit fixed point, so the GPU computes the
+/// very same bits, spread over [1/64, 63/64]: a value a float error away from a whole level (a
+/// colour that went through linear light and back is up to a few thousandths off) still lands
+/// on it. Only a stroke changing a pixel by less than 1/64 of a level can still round away.
+#[inline]
+pub fn threshold(x: i32, y: i32, seed: u32) -> f32 {
+    let h = (x as u32)
+        .wrapping_mul(R2_X)
+        .wrapping_add((y as u32).wrapping_mul(R2_Y))
+        .wrapping_add(seed.wrapping_mul(GOLDEN));
+    THRESHOLD_MIN + (h >> 24) as f32 * THRESHOLD_STEP
+}
+
+const THRESHOLD_MIN: f32 = 1.0 / 64.0;
+/// 256 even steps from `THRESHOLD_MIN` to `1 - THRESHOLD_MIN`.
+const THRESHOLD_STEP: f32 = (1.0 - 2.0 * THRESHOLD_MIN) / 255.0;
+
+// 2^32 times the R2 sequence's two constants (1/g and 1/g^2, g the plastic number) and times
+// 1/phi. The WGSL in `THRESHOLD_WGSL` must use the same.
+const R2_X: u32 = 3_242_174_889;
+const R2_Y: u32 = 2_447_445_414;
+const GOLDEN: u32 = 2_654_435_769;
+
+/// `threshold` for the GPU kernels.
+pub const THRESHOLD_WGSL: &str = r#"
+fn round_threshold(x: u32, y: u32, seed: u32) -> f32 {
+    let h = x * 3242174889u + y * 2447445414u + seed * 2654435769u;
+    return 0.015625 + f32(h >> 24u) * (0.96875 / 255.0);
+}
+"#;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pack(v: [f32; 4]) -> u32 {
+        pack_at(v, 0.5)
+    }
 
     fn px(r: u8, g: u8, b: u8, a: u8) -> u32 {
         u32::from_ne_bytes([r, g, b, a])
@@ -510,5 +555,24 @@ mod tests {
             assert_eq!(mode.index(), i);
         }
         assert_eq!(BlendMode::from_key("nonsense"), None);
+    }
+
+    #[test]
+    fn thresholds_are_spread_evenly_over_strokes_and_space() {
+        // At one pixel, over successive strokes: every 16th of the range gets its share.
+        for (x, y) in [(0, 0), (17, 3), (1000, 777)] {
+            let mut bins = [0; 16];
+            for seed in 0..1600u32 {
+                let t = threshold(x, y, seed);
+                assert!((1.0 / 64.0..=63.0 / 64.0).contains(&t), "{t}");
+                bins[((t - 1.0 / 64.0) / (31.0 / 32.0) * 16.0).min(15.0) as usize] += 1;
+            }
+            assert!(bins.iter().all(|&n| (90..=110).contains(&n)), "({x}, {y}): {bins:?}");
+        }
+        // Over an area, in one stroke: the mean is a half, so a flat fraction rounds right.
+        let ts: Vec<f32> = (0..64).flat_map(|y| (0..64).map(move |x| threshold(x, y, 5))).collect();
+        let mean = ts.iter().sum::<f32>() / ts.len() as f32;
+        assert!((mean - 0.5).abs() < 0.01, "{mean}");
+        assert_eq!(pack_at([10.0, 20.0, 30.0, 255.0], 1.0 / 64.0), pack_at([10.0, 20.0, 30.0, 255.0], 63.0 / 64.0), "whole levels stay put");
     }
 }

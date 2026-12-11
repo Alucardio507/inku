@@ -124,7 +124,8 @@ pub(crate) struct GpuStamp {
     /// previous stamp (wet.rs `carry_angle`).
     pub turn: [f32; 4],
     /// Paper grain: strength, 1 / texel size (canvas px); z: contour smoothing (> 0: four
-    /// samples per pixel, else its centre, as `tip::coverage`); w unused (padding).
+    /// samples per pixel, else its centre, as `tip::coverage`); w: the stroke's rounding seed
+    /// (`blend::threshold`), its u32 bits.
     pub grain: [f32; 4],
 }
 
@@ -233,11 +234,11 @@ fn load_exact_at(b: u32) -> vec4<f32> {
     return v + err * (1.0 / ERR_SCALE);
 }
 
-// Round an exact value to the nearest byte pixel (plain rounding, nothing random), keep what the
-// rounding left over, and report whether the stored byte pixel changed. Colour is never above alpha.
-fn store_exact(b: u32, v: vec4<f32>) -> bool {
-    let a = clamp(floor(v.w + 0.5), 0.0, 255.0);
-    let c = clamp(floor(v.xyz + vec3<f32>(0.5)), vec3<f32>(0.0), vec3<f32>(a));
+// Round an exact value to a byte pixel at threshold `t` (blend::pack_at), keep what the rounding
+// left over, and report whether the stored byte pixel changed. Colour is never above alpha.
+fn store_exact(b: u32, v: vec4<f32>, t: f32) -> bool {
+    let a = clamp(floor(v.w + t), 0.0, 255.0);
+    let c = clamp(floor(v.xyz + vec3<f32>(t)), vec3<f32>(0.0), vec3<f32>(a));
     let px = u32(c.x) | (u32(c.y) << 8u) | (u32(c.z) << 16u) | (u32(a) << 24u);
     let e = clamp(round((vec4<f32>(v.xyz, v.w) - vec4<f32>(c, a)) * ERR_SCALE), vec4<f32>(-32767.0), vec4<f32>(32767.0));
     let ei = vec4<i32>(e);
@@ -811,7 +812,7 @@ fn lay(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_i
                 if s.grid.z != 2u {
                     now = mix_work(under, carried, share, space);
                 }
-                if store_exact(b, from_work(now, space)) {
+                if store_exact(b, from_work(now, space), round_threshold(gx, gy, bitcast<u32>(s.grain.w))) {
                     atomicMax(&wg_lo[lid.y], 0xFFFFFFFFu - gx);
                     atomicMax(&wg_hi[lid.y], gx + 1u);
                 }
@@ -863,7 +864,7 @@ fn gather_px(@builtin(global_invocation_id) id: vec3<u32>) {
 "#;
 
 fn shader_source() -> String {
-    [crate::brush::gpu_ink::COVERAGE_WGSL, crate::brush::gpu_ink::TIP_WGSL, &crate::brush::pigment::wgsl(), SMUDGE_WGSL].concat()
+    [crate::brush::gpu_ink::COVERAGE_WGSL, crate::brush::gpu_ink::TIP_WGSL, &crate::brush::pigment::wgsl(), crate::blend::THRESHOLD_WGSL, SMUDGE_WGSL].concat()
 }
 
 // ---- pipelines (built once, on the device-init thread) -----------------------------------------------------

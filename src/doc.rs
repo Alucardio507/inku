@@ -868,6 +868,8 @@ pub struct Doc {
     render: Vec<RenderMeta>,
     touched: Vec<usize>,
     in_stroke: bool,
+    /// Strokes begun so far: the number that moves a stroke's rounding (`blend::threshold`).
+    strokes: u32,
     undo: VecDeque<Entry>,
     redo: Vec<Entry>,
     undo_bytes: usize,
@@ -900,6 +902,7 @@ impl Doc {
             render: vec![RenderMeta::NONE; (tw * th) as usize],
             touched: Vec::new(),
             in_stroke: false,
+            strokes: 0,
             undo: VecDeque::new(),
             redo: Vec::new(),
             undo_bytes: 0,
@@ -1003,6 +1006,12 @@ impl Doc {
     pub fn begin_stroke(&mut self) {
         self.end_stroke();
         self.in_stroke = true;
+        self.strokes = self.strokes.wrapping_add(1);
+    }
+
+    /// The number of the stroke being drawn, which moves where it rounds (see `blend::threshold`).
+    pub fn stroke_seed(&self) -> u32 {
+        self.strokes
     }
 
     /// Fill a rectangle. Walks tile by tile (not row by row), and a big one is written by all

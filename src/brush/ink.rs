@@ -31,7 +31,7 @@ use super::engine::{gpu_allowed, Engine, MAX_STAMPS_PER_SEGMENT};
 use super::dynamics::Sample;
 use super::tip::*;
 use crate::{
-    blend::{pack, Paint},
+    blend::{pack_at, threshold, Paint},
     brush::preset::{BrushDirection, DEFAULT_SPACING},
     brush::program::BrushProgram,
     doc::{Doc, TILE},
@@ -498,10 +498,11 @@ impl Dabs {
         } else {
             // Queues the work. Whatever earlier submits have finished meanwhile is written back
             // too (oldest first); the rest arrives through `collect`.
+            let round_seed = doc.stroke_seed();
             let mut visit = |rect: &IRect, painted: &[u32], spans: &[u32]| {
                 write_back_spans(doc, rect, painted, spans);
             };
-            engine.run((ox, oy), &self.gpu_dabs, &self.gpu_rows, &self.gpu_chunks, st, &self.flow_lut, &mut visit)
+            engine.run((ox, oy), &self.gpu_dabs, &self.gpu_rows, &self.gpu_chunks, st, &self.flow_lut, round_seed, &mut visit)
         };
 
         match result {
@@ -608,6 +609,7 @@ impl Dabs {
         // Repaint what changed, from the pixels the stroke started on.
         let paint = Paint::new(st.paint_mode, st.pixel, st.direct);
         let opacity = st.alpha as f32 / 255.0;
+        let seed = doc.stroke_seed();
         let mut base = std::mem::take(&mut self.base);
         let mut out = std::mem::take(&mut self.out);
         for y in r.y0..r.y1 {
@@ -624,7 +626,8 @@ impl Dabs {
             out.clear();
             for i in 0..n {
                 let a = alpha[from + i] * opacity;
-                out.push(if a < 0.001 { base[i] } else { pack(paint.over(base[i], a)) });
+                let t = threshold(xa + i as i32, y, seed);
+                out.push(if a < 0.001 { base[i] } else { pack_at(paint.over(base[i], a), t) });
             }
             doc.write_row(y, xa, &out);
         }
@@ -695,6 +698,7 @@ impl Dabs {
         const FULL: u16 = 65535;
         let paint = Paint::new(st.paint_mode, st.pixel, st.direct);
         let opacity = st.alpha as f32 / 255.0;
+        let seed = doc.stroke_seed();
         let mut base = std::mem::take(&mut self.base);
         let mut out = std::mem::take(&mut self.out);
         for y in rect.y0..rect.y1 {
@@ -730,7 +734,9 @@ impl Dabs {
                 base.resize(n, 0);
                 doc.read_row(y, lo, &mut base, true);
                 out.clear();
-                out.extend(base.iter().map(|&p| if opacity < 0.001 { p } else { pack(paint.over(p, opacity)) }));
+                out.extend(base.iter().enumerate().map(|(i, &p)| {
+                    if opacity < 0.001 { p } else { pack_at(paint.over(p, opacity), threshold(lo + i as i32, y, seed)) }
+                }));
                 doc.write_row(y, lo, &out);
             }
         }
@@ -1122,6 +1128,46 @@ mod tests {
             for x in 0..640 {
                 assert_eq!(lagging.pixel_at(x, y), waited.pixel_at(x, y), "pixel ({x}, {y})");
             }
+        }
+    }
+
+    /// Black glazed over white `n` times at `opacity`, on the GPU or the CPU: the middle pixel.
+    fn glaze(opacity: f64, n: i32, gpu: bool) -> u8 {
+        force_gpu_for_tests(Some(gpu));
+        let mut d = Doc::white(160, 120);
+        let mut style = Tool::Pen.style().with_color((0, 0, 0)).with_opacity(opacity)
+            .with_preset(&BrushPreset::default().with(|o| { o.tip.roundness = 1.0; o.dynamics.size.enabled = false; o.dynamics.opacity.enabled = false }));
+        style.default_width = 96.0; // over the GPU threshold
+        for _ in 0..n {
+            d.begin_stroke();
+            let mut s = Stroke::new(style.clone());
+            for i in 0..20 {
+                s.add(&mut d, 70.0 + i as f64, 60.0, 1.0);
+            }
+            s.finish(&mut d);
+            d.end_stroke();
+        }
+        force_gpu_for_tests(None);
+        d.pixel_at(80, 60).to_ne_bytes()[0]
+    }
+
+    #[test]
+    fn a_faint_glaze_reaches_its_colour() {
+        // Rounding to nearest in every stroke stalled this at 25: a 2% step under half a level
+        // was dropped every time. The moving threshold makes the strokes add up as they would
+        // exactly (`blend::threshold`).
+        let exact = 255.0 * 0.98f64.powi(150);
+        let got = glaze(0.02, 150, false) as f64;
+        assert!((got - exact).abs() <= 2.0, "got {got}, exact {exact:.1}");
+        crate::gpu::initialize_async();
+        for _ in 0..100 {
+            if crate::gpu::is_ready() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        if crate::gpu::is_ready() {
+            assert_eq!(glaze(0.02, 150, true) as f64, got, "the GPU rounds where the CPU does");
         }
     }
 }
