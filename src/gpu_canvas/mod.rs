@@ -1,0 +1,369 @@
+//! The GPU canvas compositor: every visible tile of every layer is drawn by wgpu into ONE image,
+//! which GTK shows as a single zero-copy texture (a dmabuf shared between the two).
+//!
+//! Why: GTK's scene graph (GSK) re-walks and re-renders every node on every frame. A canvas drawn
+//! as one textured node per tile per layer costs GTK several milliseconds per frame on big
+//! canvases (thousands of nodes), and every tile edited by the brush became a brand-new GDK
+//! texture that GSK had to import again. At 240 Hz the whole frame has 4.2 ms. Here:
+//!
+//! * Tile pictures live in GPU texture atlases (2D array textures, one family per mip level),
+//!   uploaded once and then patched in place with only the rectangle a stroke changed.
+//! * One render pass composites the layers (premultiplied "over", with layer opacity) into a
+//!   window-sized image. GTK gets one `GdkDmabufTexture` node instead of thousands of nodes.
+//! * A frame whose picture did not change hands GTK the very same texture again, so GTK's
+//!   damage tracking sees nothing new and the compositor has nothing to do.
+//! * The canvas's own look is finished here too (`FINISH_WGSL`): the transparent-canvas fill,
+//!   the fading checker and the outline (`CanvasShape`, a signed distance in `SHAPE_WGSL`, so
+//!   any shape can be added), with one antialiased edge. The layers are composited into a kept
+//!   image only when they change; the finish is one cheap pass over it.
+//!
+//! The shared image is allocated by Vulkan itself (linear, exportable as a dmabuf) on the
+//! same device as the brush engine. If anything needed is missing (not Vulkan, no dmabuf export,
+//! GTK cannot import the format) the canvas keeps using the GSK tile path, unchanged.
+//! `INKU_GPU_CANVAS=0` switches the compositor off.
+//!
+//! ## The GPU side of the document
+//!
+//! Layers: `doc.rs` owns the pixels (authoritative, undoable, saved); `render.rs`
+//! (`TileTextureCache`) decides which pictures must exist and keeps their bookkeeping
+//! (revisions, damage serials); this module owns the GPU memory and the GPU work. It knows
+//! nothing about documents, only slots, frames and brush outputs.
+//!
+//! * Level 0 of the atlas holds *resident* full-resolution copies of the tiles being edited (of
+//!   every tile, under full residency: see `render.rs`), gutters included. Edits patch them with
+//!   only the changed rectangle; zoomed-out pictures are reduced from them GPU to GPU
+//!   (`reduce_resident`; Lanczos3 or the hard centre sample).
+//! * A GPU stroke's results are written straight into those copies (`scatter_brush`), so a dab
+//!   shows in the frame it was painted; the readback still writes the same pixels into the
+//!   document. While that is pending the tiles are *ahead* of the document, and the cache never
+//!   overwrites them from the document's older pixels (see `render::GpuAhead`).
+//!
+//! Invariants that keep it correct (each has a test or a verification mode):
+//!
+//! * An image GTK may still be reading is never drawn into (`acquire_target`: dmabuf fences
+//!   plus a rest period).
+//! * A slot with an upload on its way cannot be freed and reused (`StagedCopy` holds it).
+//! * Uploads land before any GPU work that reads them (`flush_uploads` runs first in
+//!   `render`, `reduce_*` and `scatter_brush`; big uploads flush the staged ones before going).
+//! * Ahead tiles match the document once their stroke's readbacks are in: `INKU_BENCH_VERIFY=1`
+//!   checks every one, gutters included, at the end of every GPU stroke, and the other resident
+//!   copies (a sample of up to 2048) at the end of every scenario.
+//!
+//! Files: the compositor and its setup here; `target` (the shared images and their fences),
+//! `atlas` (tile slots, uploads, readback), `frame` (compositing a frame), `reduce` (GPU-to-GPU
+//! work on resident tiles), `selection` (the selection overlay shader).
+
+use crate::gpu::GpuContext;
+use crate::gpu_util::{sampler_entry, storage_entry, texture_entry, uniform_entry};
+use ash::vk;
+use bytemuck::Zeroable;
+use gtk4::{gdk, glib};
+use gtk4::prelude::*;
+use std::cell::RefCell;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+mod target;
+mod atlas;
+mod reduce;
+mod frame;
+mod selection;
+#[cfg(test)]
+pub(crate) mod tests;
+
+pub(crate) use self::{atlas::*, frame::*, reduce::*, target::*};
+pub(crate) use self::selection::{Band, Coverage, Overlay, PulseDraw, SelectionOverlay};
+
+// ---- atlas slots ------------------------------------------------------------------------------
+
+// ---- shared output images ---------------------------------------------------------------------
+
+// ---- frame fences ------------------------------------------------------------------------------
+
+// ---- the compositor ---------------------------------------------------------------------------
+
+pub(crate) struct GpuCanvas {
+    context: Arc<GpuContext>,
+    display: gdk::Display,
+    pipeline: wgpu::RenderPipeline,
+    frame_layout: wgpu::BindGroupLayout,
+    atlas_layout: wgpu::BindGroupLayout,
+    linear: wgpu::Sampler,
+    uniform: wgpu::Buffer,
+    instances: Option<wgpu::Buffer>,
+    instance_capacity: u64,
+    /// Atlas pages per mip exponent (side = BUF >> exp).
+    pages: [Vec<Page>; 5],
+    lists: Rc<RefCell<FreeLists>>,
+    targets: Vec<Target>,
+    /// What the last frame drew, and the GTK texture it produced (reused while nothing changes).
+    last: Option<LastFrame>,
+    /// The finish pass (see `FINISH_WGSL`), its uniform, and the private image the layers are
+    /// composited into when a frame is finished (kept: the finish alone redoes only that pass).
+    finish_pipeline: wgpu::RenderPipeline,
+    finish_layout: wgpu::BindGroupLayout,
+    finish_uniform: wgpu::Buffer,
+    content: Option<(wgpu::Texture, wgpu::TextureView, u32, u32)>,
+    page_layers: u32,
+    /// Size of the device's largest device-local memory heap (video memory), 0 if unknown.
+    device_local: u64,
+    /// What one layer of a level-0 atlas page costs in video memory (see `level0_tile_bytes`).
+    level0_layer_bytes: u64,
+    tick: u64,
+    /// Uploads waiting for `flush_uploads`: their bytes (rows padded for the copy) and where
+    /// each goes.
+    staged: Vec<u8>,
+    /// Reused for `upload_window`: the part of a tile picture being built.
+    window_scratch: Vec<u32>,
+    copies: Vec<StagedCopy>,
+    staging: Option<wgpu::Buffer>,
+    /// Big tile pictures are put together straight in queued writes to this buffer (see
+    /// `upload_window`); `window_used` bytes of it are waiting for `flush_uploads`.
+    window_buf: Option<wgpu::Buffer>,
+    window_used: u64,
+    /// The floating transform picture: its identity and its bind group.
+    float: Option<(u64, wgpu::Texture, wgpu::BindGroup)>,
+    /// Writes brush results into resident tiles (None: unsupported on this device).
+    scatter: Option<wgpu::ComputePipeline>,
+    /// The shader-drawn selection overlay, made on first use (`overlay_failed`: it cannot be).
+    overlay: Option<SelectionOverlay>,
+    overlay_failed: bool,
+    /// Makes each frame's image safe for GTK to read (see `FrameFence`).
+    fence: FrameFence,
+}
+
+impl GpuCanvas {
+    /// The compositor, if the GPU, the driver and GTK can all do it (the reason goes to the log
+    /// otherwise).
+    pub(crate) fn new() -> Option<GpuCanvas> {
+        match Self::try_new() {
+            Ok(canvas) => {
+                crate::log::info(format!(
+                    "GPU canvas compositor on: tiles composited by wgpu, shown as one dmabuf texture ({})",
+                    if canvas.fence.on() { "frames fenced on the GPU" } else { "the CPU waits for each frame" }
+                ));
+                Some(canvas)
+            }
+            Err(reason) => {
+                crate::log::note(format!("GPU canvas off: {reason}; using the GSK tile path"));
+                None
+            }
+        }
+    }
+
+    fn try_new() -> Result<GpuCanvas, String> {
+        if matches!(std::env::var("INKU_GPU_CANVAS").as_deref(), Ok("0") | Ok("off") | Ok("false")) {
+            return Err("switched off by INKU_GPU_CANVAS".into());
+        }
+        let context = crate::gpu::shared_context().ok_or("no GPU device")?;
+        let display = gdk::Display::default().ok_or("no display")?;
+        if !display.dmabuf_formats().contains(DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR) {
+            return Err("GTK cannot import linear RGBA dmabufs on this display".into());
+        }
+        let device = &context.device;
+        // Probe: one small exportable image must work before anything is switched over.
+        let probe = create_target(device, 64, 64, SharedFormat::RGBA8).map_err(|e| format!("the Vulkan device cannot export a dmabuf image: {e}"))?;
+
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("inku canvas compositor"),
+            source: wgpu::ShaderSource::Wgsl(format!("{SHAPE_WGSL}{SHADER}").into()),
+        });
+        let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("inku canvas frame"),
+            entries: &[
+                uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
+                // (The fragment stage reads its instance too: clip mode and atlas layer.)
+                storage_entry(1, wgpu::ShaderStages::VERTEX_FRAGMENT, true),
+            ],
+        });
+        let atlas_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("inku canvas atlas"),
+            entries: &[
+                texture_entry(0, wgpu::ShaderStages::FRAGMENT, wgpu::TextureViewDimension::D2Array, true),
+                sampler_entry(1, wgpu::ShaderStages::FRAGMENT),
+            ],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("inku canvas compositor"),
+            bind_group_layouts: &[Some(&frame_layout), Some(&atlas_layout)],
+            immediate_size: 0,
+        });
+        let premultiplied_over = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+            operation: wgpu::BlendOperation::Add,
+        };
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("inku canvas compositor"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: Some(wgpu::BlendState { color: premultiplied_over, alpha: premultiplied_over }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let finish_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("inku canvas finish"),
+            source: wgpu::ShaderSource::Wgsl(format!("{SHAPE_WGSL}{FINISH_WGSL}").into()),
+        });
+        let finish_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("inku canvas finish"),
+            entries: &[
+                uniform_entry(0, wgpu::ShaderStages::FRAGMENT),
+                texture_entry(1, wgpu::ShaderStages::FRAGMENT, wgpu::TextureViewDimension::D2, false),
+            ],
+        });
+        let finish_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("inku canvas finish"),
+            bind_group_layouts: &[Some(&finish_layout)],
+            immediate_size: 0,
+        });
+        let finish_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("inku canvas finish"),
+            layout: Some(&finish_pipeline_layout),
+            vertex: wgpu::VertexState { module: &finish_module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+            fragment: Some(wgpu::FragmentState {
+                module: &finish_module,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                // (It writes every pixel: no blending.)
+                targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let finish_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("inku canvas finish uniform"),
+            size: std::mem::size_of::<FinishUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let sampler = |filter: wgpu::FilterMode, label: &str| {
+            device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some(label),
+                address_mode_u: wgpu::AddressMode::ClampToEdge,
+                address_mode_v: wgpu::AddressMode::ClampToEdge,
+                mag_filter: filter,
+                min_filter: filter,
+                mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+                ..Default::default()
+            })
+        };
+        let linear = sampler(wgpu::FilterMode::Linear, "inku canvas linear");
+        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("inku canvas frame uniform"),
+            size: std::mem::size_of::<FrameUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        if let Some(error) = pollster::block_on(scope.pop()) {
+            return Err(format!("compositor pipeline failed ({error})"));
+        }
+        // Optional: without it, brush results reach the screen through the readback only.
+        let scatter_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let scatter_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("inku brush scatter into resident tiles"),
+            source: wgpu::ShaderSource::Wgsl(SCATTER_SHADER.into()),
+        });
+        let scatter = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("inku brush scatter into resident tiles"),
+            layout: None,
+            module: &scatter_module,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let scatter = match pollster::block_on(scatter_scope.pop()) {
+            None => Some(scatter),
+            Some(error) => {
+                crate::log::warn(format!("GPU brush-to-canvas path unavailable ({error}); strokes show through the readback"));
+                None
+            }
+        };
+        let page_layers = PAGE_LAYERS.min(device.limits().max_texture_array_layers).max(1);
+        let device_local = device_local_bytes(device).unwrap_or(0);
+        let level0_layer_bytes = page_layer_bytes(device, page_layers).unwrap_or_else(level0_texel_bytes);
+        crate::log::fact(
+            "gpu_device_local_memory",
+            format!("{}; a full-resolution atlas tile takes {} KiB", crate::perf::format_bytes(device_local), level0_layer_bytes >> 10),
+        );
+        Ok(GpuCanvas {
+            fence: FrameFence::new(context.clone()),
+            context,
+            display,
+            pipeline,
+            frame_layout,
+            atlas_layout,
+            linear,
+            uniform,
+            instances: None,
+            instance_capacity: 0,
+            pages: Default::default(),
+            lists: Rc::new(RefCell::new(FreeLists::default())),
+            targets: vec![probe],
+            last: None,
+            finish_pipeline,
+            finish_layout,
+            finish_uniform,
+            content: None,
+            page_layers,
+            device_local,
+            level0_layer_bytes,
+            tick: 0,
+            staged: Vec::new(),
+            window_scratch: Vec::new(),
+            copies: Vec::new(),
+            staging: None,
+            window_buf: None,
+            window_used: 0,
+            float: None,
+            scatter,
+            overlay: None,
+            overlay_failed: false,
+        })
+    }
+
+    /// Bumped by every slot allocation, release and upload.
+    pub(crate) fn generation(&self) -> u64 {
+        self.lists.borrow().generation
+    }
+
+    /// GPU memory held by the atlases and output images, for the diagnostic log.
+    pub(crate) fn memory_bytes(&self) -> u64 {
+        let pages: u64 = (0..5)
+            .map(|exp| {
+                let side = (crate::doc::BUF as u64) >> exp;
+                self.pages[exp].len() as u64 * side * side * 4 * self.page_layers as u64
+            })
+            .sum();
+        let targets: u64 = self.targets.iter().map(|t| t.stride as u64 * t.height as u64).sum();
+        pages + targets
+    }
+
+}
+
+/// A plain glib handle type check (keeps `glib` used when tests are off).
+#[allow(dead_code)]
+fn _assert_types(_: glib::Bytes) {}

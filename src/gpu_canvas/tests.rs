@@ -1,0 +1,671 @@
+//! Tests of the GPU canvas, and the shared test canvas other modules' tests draw with.
+
+use super::*;
+
+#[test]
+fn upright_view_maps_the_quad_straight_onto_the_texture() {
+    let v = FrameView { size: (1.0, 1.0), scale: 1.0, turn: (1.0, 0.0), flip: (1.0, 1.0), linear: false };
+    assert_eq!(v.uv_basis(), ([0.0, 0.0], [1.0, 0.0], [0.0, 1.0]));
+}
+
+#[test]
+fn mirrored_and_turned_views_map_corners_like_gsk() {
+    // Mirrored left-right: the quad's left edge shows the texture's right edge.
+    let m = FrameView { size: (1.0, 1.0), scale: 1.0, turn: (1.0, 0.0), flip: (-1.0, 1.0), linear: false };
+    assert_eq!(m.uv_basis(), ([1.0, 0.0], [-1.0, 0.0], [0.0, 1.0]));
+    // A quarter turn clockwise (GSK rotate 90): the quad's top-left shows the texture's bottom-left.
+    let q = FrameView { size: (1.0, 1.0), scale: 1.0, turn: (0.0, 1.0), flip: (1.0, 1.0), linear: false };
+    assert_eq!(q.uv_basis(), ([0.0, 1.0], [0.0, -1.0], [1.0, 0.0]));
+}
+
+/// A GPU canvas on this machine, or None (no display / GPU / dmabuf export: the test skips).
+/// GTK may only be used from one thread, so the GTK-using tests run one at a time.
+pub(crate) fn test_canvas() -> Option<(GpuCanvas, std::sync::MutexGuard<'static, ()>)> {
+    static GTK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let guard = GTK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    crate::gpu::initialize_async();
+    let started = std::time::Instant::now();
+    while !crate::gpu::initialization_finished() && started.elapsed().as_secs() < 20 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    if !gtk4::is_initialized() && gtk4::init().is_err() {
+        eprintln!("no display: skipping");
+        return None;
+    }
+    match GpuCanvas::try_new() {
+        Ok(canvas) => Some((canvas, guard)),
+        // Skip only where the machine lacks what is needed; anything else is a real failure.
+        Err(reason)
+            if ["no GPU device", "no display", "cannot import", "cannot export"].iter().any(|r| reason.contains(r)) =>
+        {
+            eprintln!("no GPU canvas on this machine ({reason}): skipping");
+            None
+        }
+        Err(reason) => panic!("the GPU canvas failed to start: {reason}"),
+    }
+}
+
+/// A 64x64 window showing a 64x64 canvas 1:1, ants in two plain bands, nothing else drawn.
+fn test_overlay(coverage: Coverage) -> Overlay {
+    let band = Band { dir: (1.0, 0.0), period: 100.0, speed: 10.0, rgb: (1.0, 1.0, 1.0), peak: 0.0 };
+    Overlay {
+        size: (64.0, 64.0),
+        scale: 1.0,
+        to_canvas: Affine::IDENTITY,
+        canvas: (64.0, 64.0),
+        to_mask: Affine::IDENTITY,
+        mask_extent: (64.0, 64.0),
+        coverage,
+        time: 0.0,
+        fade: 1.0,
+        tint: (0.0, 0.0, 0.0, 0.0),
+        bands: [band, band],
+        origin: (0.0, 0.0),
+        accent: (0.2, 0.55, 1.0),
+        glow: (0.0, 0.0, 0.0, 0.0),
+        glow_colours: ([1.0; 3], [1.0; 3], 0.0, 0.3),
+        lasso: Vec::new(),
+        pulses: Vec::new(),
+    }
+}
+
+/// The selection overlay builds, draws a mask and a lasso, and puts the ants on the edge:
+/// opaque-ish right at the selection's border, nothing far outside it.
+#[test]
+fn selection_overlay_draws_ants_on_the_edge() {
+    let Some((mut canvas, _gtk)) = test_canvas() else { return };
+    let Some(overlay) = canvas.selection_overlay() else { panic!("the selection overlay failed to build") };
+    // A 64x64 canvas, its middle 32x32 selected, shown 1:1 in a 64x64 window.
+    let mut mask = vec![0u8; 64 * 64];
+    for y in 16..48 {
+        mask[y * 64 + 16..y * 64 + 48].fill(255);
+    }
+    overlay.set_mask(7, 64, 64, &mask);
+    let o = Overlay {
+        lasso: vec![(2.0, 60.0), (30.0, 60.0), (60.0, 60.0)],
+        ..test_overlay(Coverage::Mask(7))
+    };
+    let _texture = overlay.render(&o).expect("the overlay renders");
+    let bytes = overlay.read_newest();
+    let alpha = |x: usize, y: usize| bytes[(y * 64 + x) * 4 + 3];
+    assert!(alpha(16, 32) > 100, "ants on the left edge: {}", alpha(16, 32));
+    assert!(alpha(32, 16) > 100, "ants on the top edge: {}", alpha(32, 16));
+    assert!(alpha(32, 32) < 10, "nothing in the middle: {}", alpha(32, 32));
+    assert!(alpha(4, 4) < 10, "nothing far outside: {}", alpha(4, 4));
+    assert!(alpha(20, 60) > 100, "the lasso line: {}", alpha(20, 60));
+}
+
+/// A floating transform's selection: the mask has its own space, carried by the box. Here the
+/// box halves it (screen -> mask is x2), so the square 16..48 of the mask shows at 8..24.
+#[test]
+fn transform_mask_follows_its_box() {
+    let Some((mut canvas, _gtk)) = test_canvas() else { return };
+    let Some(overlay) = canvas.selection_overlay() else { panic!("the selection overlay failed to build") };
+    let mut mask = vec![0u8; 64 * 64];
+    for y in 16..48 {
+        mask[y * 64 + 16..y * 64 + 48].fill(255);
+    }
+    overlay.set_mask(9, 64, 64, &mask);
+    let o = Overlay {
+        to_mask: Affine { m: [2.0, 0.0, 0.0, 2.0], t: [0.0, 0.0] },
+        ..test_overlay(Coverage::Mask(9))
+    };
+    let _texture = overlay.render(&o).expect("the overlay renders");
+    let bytes = overlay.read_newest();
+    let alpha = |x: usize, y: usize| bytes[(y * 64 + x) * 4 + 3];
+    assert!(alpha(8, 16) > 100, "ants on the moved left edge: {}", alpha(8, 16));
+    assert!(alpha(16, 16) < 10, "nothing in the moved middle: {}", alpha(16, 16));
+    assert!(alpha(16, 24) > 100, "ants on the moved bottom edge: {}", alpha(16, 24));
+    assert!(alpha(32, 32) < 10, "nothing where the mask is unmoved: {}", alpha(32, 32));
+}
+
+/// An undo ripple just started: a flash on the changed square, nothing far from it.
+#[test]
+fn undo_ripple_flashes_what_changed() {
+    let Some((mut canvas, _gtk)) = test_canvas() else { return };
+    let Some(overlay) = canvas.selection_overlay() else { panic!("the selection overlay failed to build") };
+    // Distance to the square 16..48 (screen px = texels here), encoded as the shader reads it.
+    let mut field = vec![0u8; 64 * 64];
+    for y in 0..64 {
+        for x in 0..64 {
+            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+            let out = ((16.0 - fx).max(fx - 48.0).max(0.0)).hypot((16.0 - fy).max(fy - 48.0).max(0.0));
+            let inn = (fx - 16.0).min(48.0 - fx).min(fy - 16.0).min(48.0 - fy);
+            let d = if out > 0.0 { out } else { -inn };
+            field[y * 64 + x] = (((d + 12.0) / 52.0).clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+    }
+    let o = Overlay {
+        pulses: vec![PulseDraw {
+            id: 1,
+            field: std::sync::Arc::new(field),
+            size: (64, 64),
+            rect: (0.0, 0.0, 64.0, 64.0),
+            margin: 16.0,
+            span: 64.0,
+            t: 0.01,
+            fade: 1.0,
+            near: (1.0, 0.8, 0.3),
+            far: (1.0, 0.4, 0.5),
+        }],
+        ..test_overlay(Coverage::Nothing)
+    };
+    let _texture = overlay.render(&o).expect("the overlay renders");
+    let bytes = overlay.read_newest();
+    let alpha = |x: usize, y: usize| bytes[(y * 64 + x) * 4 + 3];
+    assert!(alpha(32, 32) > 60, "the flash on the changed square: {}", alpha(32, 32));
+    assert!(alpha(1, 1) < alpha(32, 32) / 2, "fainter far away: {} vs {}", alpha(1, 1), alpha(32, 32));
+}
+
+/// Mips reduced straight into the atlas are the very texels the read-back GPU path makes.
+#[test]
+fn atlas_mips_match_the_read_back_gpu_filter() {
+    let Some((mut canvas, _gtk)) = test_canvas() else { return };
+    if !canvas.can_reduce(true) {
+        eprintln!("no atlas mip pass: skipping");
+        return;
+    }
+    let side = crate::doc::BUF as usize;
+    // A busy, premultiplied test picture.
+    let tile: Vec<u32> = (0..side * side)
+        .map(|i| {
+            let (x, y) = ((i % side) as u32, (i / side) as u32);
+            let a = ((x * 7 + y * 3) % 256) as u8;
+            let c = |k: u32| (((x ^ y) * k) % 256) as u8;
+            u32::from_ne_bytes([c(5).min(a), c(11).min(a), c(17).min(a), a])
+        })
+        .collect();
+    for factor in [2u32, 4, 16] {
+        let expected = crate::gpu_mip::lanczos3_downsample_tiles(&[crate::gpu_mip::TileSource::Pixels(&tile[..])], factor)
+            .expect("read-back path")
+            .remove(0);
+        // From uploaded pixels, and from a resident full-resolution copy: the same texels.
+        let resident = canvas.alloc(0).unwrap();
+        canvas.upload(&resident, crate::doc::as_bytes(&tile), None);
+        let from_resident = canvas.alloc(factor.trailing_zeros() as u8).unwrap();
+        assert!(canvas.reduce_resident(std::slice::from_ref(&from_resident), std::slice::from_ref(&resident), factor, true));
+        let slot = canvas.alloc(factor.trailing_zeros() as u8).unwrap();
+        assert!(canvas.reduce_into(std::slice::from_ref(&slot), &[crate::gpu_mip::TileSource::Pixels(&tile[..])], factor, true));
+        let dst = side / factor as usize;
+        let edge = dst as f32;
+        let frame = Frame {
+            layers: vec![(1.0, vec![(slot.clone(), [0.0, 0.0, edge, edge], [0.0, 0.0, edge, edge])])],
+            space: None,
+            float: None,
+            finish: None,
+        };
+        let view = FrameView { size: (edge, edge), scale: 1.0, turn: (1.0, 0.0), flip: (1.0, 1.0), linear: false };
+        canvas.render(view, &frame).expect("composite");
+        let index = canvas.targets.iter().enumerate().max_by_key(|(_, t)| t.age).unwrap().0;
+        let got = canvas.read_target(index);
+        let want: Vec<u8> = expected.iter().flat_map(|p| p.to_ne_bytes()).collect();
+        assert_eq!(got.len(), want.len());
+        let differing = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+        assert_eq!(differing, 0, "factor {factor}: {differing} bytes differ");
+        let frame = Frame {
+            layers: vec![(1.0, vec![(from_resident.clone(), [0.0, 0.0, edge, edge], [0.0, 0.0, edge, edge])])],
+            space: None,
+            float: None,
+            finish: None,
+        };
+        canvas.render(view, &frame).expect("composite");
+        let index = canvas.targets.iter().enumerate().max_by_key(|(_, t)| t.age).unwrap().0;
+        let got = canvas.read_target(index);
+        let differing = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+        assert_eq!(differing, 0, "factor {factor}, from the resident copy: {differing} bytes differ");
+    }
+}
+
+/// A full-resolution atlas page must stay within 128 MiB: the allocator places pages in
+/// 256 MiB blocks, and a 144 MB page (256 layers) took a block of its own, 1 MiB of video
+/// memory per 576 KiB tile (measured on RADV through DRM fdinfo). Two pages of 227 layers
+/// share a block: 577 KiB per tile. Each coarser level's page is a quarter of the one above,
+/// so the same holds for them.
+#[test]
+fn atlas_pages_fit_two_to_an_allocator_block() {
+    assert!(PAGE_LAYERS as u64 * level0_texel_bytes() <= 128 << 20);
+    assert!((PAGE_LAYERS as u64 + 1) * level0_texel_bytes() > 128 << 20, "no layer of the block left unused");
+}
+
+/// Hard mips on the GPU (the centre sample, uploaded pictures, document windows and resident
+/// copies alike) are bit-identical to the CPU reference (`render::downsample_tile`).
+/// Tolerance: zero; nothing is filtered, every texel is a copy of one source texel.
+#[test]
+fn hard_atlas_mips_match_the_cpu_centre_sample() {
+    let Some((mut canvas, _gtk)) = test_canvas() else { return };
+    if !canvas.can_reduce(false) {
+        eprintln!("no nearest atlas mip pass: skipping");
+        return;
+    }
+    // Every texel different (a wrong offset shows), alpha over its whole range, premultiplied.
+    let (w, h) = (900, 700);
+    let rgba: Vec<u8> = (0..w * h)
+        .flat_map(|i| {
+            let (x, y) = ((i % w) as u32, (i / w) as u32);
+            let a = ((x * 13 + y * 7) % 256) as u8;
+            let c = |k: u32| (((x * k) ^ (y * (k + 2))) % 256) as u8;
+            [c(5).min(a), c(11).min(a), c(17).min(a), a]
+        })
+        .collect();
+    let stack = crate::doc::LayerStack::from_data(crate::doc::StackData {
+        w,
+        h,
+        layers: vec![crate::doc::LayerData {
+            name: "test".into(),
+            visible: true,
+            locked: false,
+            opacity: 1.0,
+            pixels: crate::doc::data_from_pixels(w, h, 4, &rgba),
+        }],
+        active: 0,
+    });
+    let side = crate::doc::BUF as usize;
+    let window = stack.tile_render_data(0, 1, 1).expect("a picture").pixels;
+    let picture = window.to_vec();
+    let resident = canvas.alloc(0).unwrap();
+    canvas.upload(&resident, crate::doc::as_bytes(&picture), None);
+    for factor in [2u32, 4, 8, 16] {
+        let want: Vec<u8> = crate::render::downsample_tile(&picture, side, factor as usize, false)
+            .iter()
+            .flat_map(|p| p.to_ne_bytes())
+            .collect();
+        let exp = factor.trailing_zeros() as u8;
+        let (a, b, c) = (canvas.alloc(exp).unwrap(), canvas.alloc(exp).unwrap(), canvas.alloc(exp).unwrap());
+        assert!(canvas.reduce_into(std::slice::from_ref(&a), &[crate::gpu_mip::TileSource::Pixels(&picture)], factor, false));
+        assert!(canvas.reduce_into(std::slice::from_ref(&b), &[crate::gpu_mip::TileSource::Window(&window)], factor, false));
+        assert!(canvas.reduce_resident(std::slice::from_ref(&c), std::slice::from_ref(&resident), factor, false));
+        for (name, slot) in [("uploaded picture", &a), ("document window", &b), ("resident copy", &c)] {
+            let got = canvas.read_slot(slot).expect("read back");
+            assert_eq!(got.len(), want.len());
+            let differing = got.iter().zip(&want).filter(|(g, w)| g != w).count();
+            assert_eq!(differing, 0, "1/{factor} from the {name}: {differing} bytes differ from the CPU");
+        }
+    }
+}
+
+/// A tile picture put together from the document's tiles (`upload_window`: whole, a big
+/// region straight in wgpu's upload memory, a small one through the staging batch; and the
+/// atlas mip pass fed from the window) gives exactly the texels of the ready-made picture.
+#[test]
+fn window_uploads_match_the_assembled_picture() {
+    let Some((mut canvas, _gtk)) = test_canvas() else { return };
+    // Busy pixels with gaps: some neighbours of the tiles below are missing.
+    let (w, h) = (900, 700);
+    let rgba: Vec<u8> = (0..w * h)
+        .flat_map(|i| {
+            let (x, y) = ((i % w) as u32, (i / w) as u32);
+            let gap = (300..560).contains(&x) && y < 250;
+            let a = if gap { 0 } else { ((x * 13 + y * 7) % 251) as u8 };
+            [(x * 5 % 256) as u8, (y * 3 % 256) as u8, ((x ^ y) % 256) as u8, a]
+        })
+        .collect();
+    let stack = crate::doc::LayerStack::from_data(crate::doc::StackData {
+        w,
+        h,
+        layers: vec![crate::doc::LayerData {
+            name: "test".into(),
+            visible: true,
+            locked: false,
+            opacity: 1.0,
+            pixels: crate::doc::data_from_pixels(w, h, 4, &rgba),
+        }],
+        active: 0,
+    });
+    for (tx, ty) in [(1, 1), (2, 0), (1, 0)] {
+        let window = stack.tile_render_data(0, tx, ty).expect("a picture").pixels;
+        let picture = window.to_vec();
+        let regions = [None, Some((10, 20, 300, 200)), Some((70, 3, 9, 5))];
+        let reference = canvas.alloc(0).unwrap();
+        canvas.upload(&reference, crate::doc::as_bytes(&picture), None);
+        let want = canvas.read_slot(&reference).expect("read back");
+        for region in regions {
+            let slot = canvas.alloc(0).unwrap();
+            // Start from the picture with one region wrong, then upload just that region.
+            let mut stale = picture.clone();
+            if let Some((x, y, rw, rh)) = region {
+                for yy in y..y + rh {
+                    for xx in x..x + rw {
+                        stale[(yy * crate::doc::BUF + xx) as usize] = 0xdead_beef;
+                    }
+                }
+                canvas.upload(&slot, crate::doc::as_bytes(&stale), None);
+            }
+            canvas.upload_window(&slot, &window, region);
+            let got = canvas.read_slot(&slot).expect("read back");
+            assert!(got == want, "tile {tx},{ty} region {region:?} differs");
+        }
+        if canvas.can_reduce(true) {
+            for factor in [2u32, 8] {
+                let exp = factor.trailing_zeros() as u8;
+                let (a, b) = (canvas.alloc(exp).unwrap(), canvas.alloc(exp).unwrap());
+                assert!(canvas.reduce_into(std::slice::from_ref(&a), &[crate::gpu_mip::TileSource::Pixels(&picture)], factor, true));
+                assert!(canvas.reduce_into(std::slice::from_ref(&b), &[crate::gpu_mip::TileSource::Window(&window)], factor, true));
+                assert!(canvas.read_slot(&a) == canvas.read_slot(&b), "tile {tx},{ty} mip 1/{factor} differs");
+            }
+            let read_back = crate::gpu_mip::lanczos3_downsample_tiles(&[crate::gpu_mip::TileSource::Window(&window)], 4);
+            let expected = crate::gpu_mip::lanczos3_downsample_tiles(&[crate::gpu_mip::TileSource::Pixels(&picture)], 4);
+            assert!(read_back == expected, "tile {tx},{ty}: read-back mips differ");
+        }
+    }
+}
+
+/// The floating picture is full strength inside the canvas and faded outside it; tiles in
+/// canvas space go through the frame's affine map (here: a quarter turn).
+#[test]
+fn floating_picture_and_rolled_tiles() {
+    let Some((mut canvas, _gtk)) = test_canvas() else { return };
+    let side = crate::doc::BUF as usize;
+    // A tile whose left half is red and right half blue (opaque).
+    let tile: Vec<u8> = (0..side * side)
+        .flat_map(|i| if i % side < side / 2 { [255, 0, 0, 255] } else { [0, 0, 255, 255] })
+        .collect();
+    let slot = canvas.alloc(0).unwrap();
+    canvas.upload(&slot, &tile, None);
+    let s = side as f32;
+    // Canvas space = the tile's own pixels; screen = turned a quarter clockwise, then moved
+    // right by the tile's height: canvas (x, y) -> screen (s - y, x).
+    let space = Affine { m: [0.0, 1.0, -1.0, 0.0], t: [s, 0.0] };
+    let frame = Frame { layers: vec![(1.0, vec![(slot.clone(), [0.0, 0.0, s, s], [0.0, 0.0, s, s])])], space: Some(space), float: None, finish: None };
+    let view = FrameView { size: (s, s), scale: 1.0, turn: (1.0, 0.0), flip: (1.0, 1.0), linear: false };
+    canvas.render(view, &frame).expect("composite");
+    let index = canvas.targets.iter().enumerate().max_by_key(|(_, t)| t.age).unwrap().0;
+    let px = canvas.read_target(index);
+    let at = |x: usize, y: usize| px[(y * side + x) * 4..(y * side + x) * 4 + 4].to_vec();
+    // The red left half of the tile is now the top half of the screen.
+    assert_eq!(at(side / 2, 10), vec![255, 0, 0, 255]);
+    assert_eq!(at(side / 2, side - 10), vec![0, 0, 255, 255]);
+
+    // A white 40 x 20 floating picture centred at screen (32, 24), canvas 32 x 48 wide.
+    let white = gdk::MemoryTexture::new(
+        40,
+        20,
+        gdk::MemoryFormat::R8g8b8a8Premultiplied,
+        &glib::Bytes::from_owned(vec![255u8; 40 * 20 * 4]),
+        160,
+    )
+    .upcast::<gdk::Texture>();
+    assert!(canvas.set_float(7, &white));
+    let place = Affine { m: [1.0, 0.0, 0.0, 1.0], t: [32.0, 24.0] };
+    let float = FloatDraw {
+        id: 7,
+        rect: [-20.0, -10.0, 20.0, 10.0],
+        to_screen: place,
+        to_canvas: place,
+        outside_opacity: 0.4,
+        canvas: [32.0, 48.0],
+        linear: false,
+    };
+    let frame = Frame { layers: Vec::new(), space: None, float: Some((0, float)), finish: None };
+    let view = FrameView { size: (64.0, 48.0), scale: 1.0, turn: (1.0, 0.0), flip: (1.0, 1.0), linear: false };
+    canvas.render(view, &frame).expect("composite");
+    let index = canvas.targets.iter().enumerate().max_by_key(|(_, t)| t.age).unwrap().0;
+    let px = canvas.read_target(index);
+    let at = |x: usize, y: usize| px[(y * 64 + x) * 4..(y * 64 + x) * 4 + 4].to_vec();
+    assert_eq!(at(20, 24), vec![255, 255, 255, 255]); // inside the canvas: full strength
+    let faded = at(40, 24);
+    assert!((faded[3] as i32 - 102).abs() <= 1, "{faded:?}"); // outside: 0.4
+    assert_eq!(at(2, 2), vec![0, 0, 0, 0]); // outside the picture
+}
+
+/// A slot with a staged (not yet sent) upload is not handed to another tile when its own
+/// tile lets go of it: the late copy must never land on someone else's picture.
+#[test]
+fn a_pending_upload_keeps_its_slot_from_being_reused() {
+    let Some((mut canvas, _gtk)) = test_canvas() else { return };
+    let side = crate::doc::BUF as usize;
+    let red: Vec<u8> = (0..side * side).flat_map(|_| [255u8, 0, 0, 255]).collect();
+    let blue: Vec<u8> = (0..side * side).flat_map(|_| [0u8, 0, 255, 255]).collect();
+    let a = canvas.alloc(0).unwrap();
+    // A small patch (staged), then tile A is evicted before anything is flushed.
+    canvas.upload(&a, &red, Some((10, 10, 8, 8)));
+    let a_place = (a.page, a.layer);
+    drop(a);
+    let b = canvas.alloc(0).unwrap();
+    assert_ne!((b.page, b.layer), a_place, "a slot with a staged copy was reused");
+    canvas.upload(&b, &blue, None);
+    let s = side as f32;
+    let frame = Frame { layers: vec![(1.0, vec![(b.clone(), [0.0, 0.0, s, s], [0.0, 0.0, s, s])])], space: None, float: None, finish: None };
+    let view = FrameView { size: (s, s), scale: 1.0, turn: (1.0, 0.0), flip: (1.0, 1.0), linear: false };
+    canvas.render(view, &frame).expect("composite");
+    let index = canvas.targets.iter().enumerate().max_by_key(|(_, t)| t.age).unwrap().0;
+    let px = canvas.read_target(index);
+    let at = |x: usize, y: usize| px[(y * side + x) * 4..(y * side + x) * 4 + 4].to_vec();
+    assert_eq!(at(12, 12), vec![0, 0, 255, 255]);
+}
+
+/// The composite matches premultiplied "over" with layer opacity, pixel for pixel.
+/// The finish: layers over the canvas's fill, cut to its shape (round corners gone, one
+/// antialiased edge), and a change of the checker alone does not composite the layers again.
+#[test]
+fn finish_cuts_the_shape_and_fills_under_the_layers() {
+    let Some((mut canvas, _gtk)) = test_canvas() else { return };
+    let side = crate::doc::BUF as usize;
+    let red = canvas.alloc(0).unwrap();
+    canvas.upload(&red, &(0..side * side).flat_map(|_| [200u8, 0, 0, 255]).collect::<Vec<u8>>(), None);
+    let quad = [0.0, 0.0, side as f32, side as f32];
+    let fill = [0.2, 0.2, 0.2];
+    let finish = |light: f32| Finish {
+        to_shape: Affine::IDENTITY,
+        px: 1.0,
+        shape: CanvasShape::RoundedRect { rect: [0.0, 0.0, 64.0, 48.0], radius: 12.0 },
+        snapped: true,
+        fill,
+        checker: (8.0, light, 0.0),
+    };
+    // Red on the left half; nothing on the right.
+    let frame = |light: f32| Frame {
+        layers: vec![(1.0, vec![(red.clone(), [0.0, 0.0, 32.0, 48.0], quad)])],
+        space: None,
+        float: None,
+        finish: Some(finish(light)),
+    };
+    let view = FrameView { size: (64.0, 48.0), scale: 1.0, turn: (1.0, 0.0), flip: (1.0, 1.0), linear: false };
+    canvas.render(view, &frame(0.0)).expect("finished frame");
+    let newest = |canvas: &GpuCanvas| canvas.targets.iter().enumerate().max_by_key(|(_, t)| t.age).unwrap().0;
+    let px = canvas.read_target(newest(&canvas));
+    let at = |px: &[u8], x: usize, y: usize| <[u8; 4]>::try_from(&px[(y * 64 + x) * 4..][..4]).unwrap();
+    assert_eq!(at(&px, 0, 0), [0, 0, 0, 0], "a round corner is cut away");
+    assert_eq!(at(&px, 63, 47), [0, 0, 0, 0], "every corner");
+    assert_eq!(at(&px, 10, 24), [200, 0, 0, 255], "the layers inside");
+    assert_eq!(at(&px, 50, 24), [51, 51, 51, 255], "the fill where no layer is");
+    assert_eq!(at(&px, 0, 24)[3], 255, "straight snapped edges are whole pixels");
+    let edge = at(&px, 3, 3)[3]; // (centre 3.5: right on the corner's arc, 12 px about (12, 12))
+    assert!(edge > 0 && edge < 255, "the arc is antialiased: {edge}");
+    // Only the checker changes: same layers, a new image, the composite kept.
+    let layers_before = canvas.read_last_frame().unwrap().0;
+    let before = canvas.last.as_ref().unwrap().texture.clone();
+    let after = canvas.render(view, &frame(0.5)).expect("finished again");
+    assert_ne!(before, after, "a new finish, a new image");
+    assert_eq!(canvas.read_last_frame().unwrap().0, layers_before);
+    let px = canvas.read_target(newest(&canvas));
+    assert!(at(&px, 52, 20)[0] > 51, "a light checker cell shows: {:?}", at(&px, 52, 20)); // (cell (6, 2))
+    // And the very same frame again is the very same image.
+    let again = canvas.render(view, &frame(0.5)).expect("same");
+    assert_eq!(after, again);
+}
+
+/// A half-float image's texels, as f32.
+fn read_image_f16(context: &GpuContext, texture: &wgpu::Texture, width: u32, height: u32) -> Vec<f32> {
+    let device = &context.device;
+    let row = (width * 8).next_multiple_of(256);
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: row as u64 * height as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None } },
+        wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+    );
+    context.queue.submit(Some(encoder.finish()));
+    buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    let data = buffer.slice(..).get_mapped_range().expect("mapped");
+    let half = |b: &[u8; 2]| {
+        let h = u16::from_le_bytes(*b) as u32;
+        let (exp, man) = ((h >> 10) & 0x1f, h & 0x3ff);
+        // (Normal numbers are all these hold.)
+        if exp == 0 { 0.0 } else { f32::from_bits(((h >> 15) << 31) | ((exp + 112) << 23) | (man << 13)) }
+    };
+    (0..height as usize).flat_map(|y| data[y * row as usize..][..width as usize * 8].as_chunks::<2>().0.iter().map(half).collect::<Vec<_>>()).collect()
+}
+
+/// A half-float shared image (the living background's) goes to GTK and comes back intact:
+/// with more than 8 bits of precision, in this very frame.
+#[test]
+fn half_float_images_reach_gtk() {
+    let Some((canvas, _gtk)) = test_canvas() else { return };
+    if !SharedFormat::RGBA16F.importable(&canvas.display) {
+        eprintln!("GTK cannot import half-float dmabufs here: skipping");
+        return;
+    }
+    let device = &canvas.context.device;
+    let mut targets = Vec::new();
+    let index = acquire_target(&mut targets, device, 8, 4, SharedFormat::RGBA16F, 4).expect("a half-float image");
+    // A value between two 8-bit steps: only a deeper format keeps it.
+    let v = 100.25 / 255.0;
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: None,
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: &targets[index].view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: v, g: 0.5, b: 0.0, a: 1.0 }), store: wgpu::StoreOp::Store },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    let submission = canvas.context.queue.submit(Some(encoder.finish()));
+    device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None }).unwrap();
+    // (Not downloaded through GDK: a dmabuf download is finished on GTK's main thread, which
+    // no test runs, and waits for it forever.)
+    let texture = targets[index].hand_to_gtk(&canvas.display, 1).expect("GTK takes the image");
+    assert_eq!((texture.width(), texture.height()), (8, 4));
+    let px = read_image_f16(&canvas.context, &targets[index].texture, 8, 4);
+    assert!((px[0] - v as f32).abs() < 1e-3, "red {} (wanted {v}): finer than 8 bits", px[0]);
+    assert!((px[1] - 0.5).abs() < 1e-3 && px[3] > 0.999, "{:?}", &px[..4]);
+}
+
+#[test]
+fn composite_matches_the_cpu_over_operator() {
+    let Some((mut canvas, _gtk)) = test_canvas() else { return };
+    let side = crate::doc::BUF as usize;
+    let solid = |rgba: [u8; 4]| -> Vec<u8> { (0..side * side).flat_map(|_| rgba).collect() };
+    let bottom = canvas.alloc(0).unwrap();
+    let top = canvas.alloc(0).unwrap();
+    canvas.upload(&bottom, &solid([200, 40, 20, 255]), None);
+    canvas.upload(&top, &solid([0, 60, 100, 128]), None); // premultiplied: half-transparent
+    let quad = [0.0, 0.0, side as f32, side as f32];
+    let clip = [10.0, 10.0, 50.0, 40.0];
+    let frame = Frame {
+        layers: vec![(1.0, vec![(bottom.clone(), clip, quad)]), (0.5, vec![(top.clone(), clip, quad)])],
+        space: None,
+        float: None,
+        finish: None,
+    };
+    let view = FrameView { size: (64.0, 48.0), scale: 1.0, turn: (1.0, 0.0), flip: (1.0, 1.0), linear: false };
+    let texture = canvas.render(view, &frame).expect("composite");
+    assert_eq!((texture.width(), texture.height()), (64, 48));
+    let index = canvas.targets.iter().position(|t| t.busy.load(Ordering::Acquire)).unwrap();
+    let pixels = canvas.read_target(index);
+    let at = |x: usize, y: usize| &pixels[(y * 64 + x) * 4..(y * 64 + x) * 4 + 4];
+    // Outside the clip: transparent. Inside: top (x0.5 opacity) over bottom.
+    assert_eq!(at(2, 2), &[0, 0, 0, 0]);
+    let expect = |b: f32, t: f32| (t * 0.5 + b * (1.0 - 128.0 / 255.0 * 0.5)).round();
+    let got = at(30, 20);
+    for (c, (&b, &t)) in [200u8, 40, 20].iter().zip(&[0u8, 60, 100]).enumerate() {
+        assert!((got[c] as f32 - expect(b as f32, t as f32)).abs() <= 1.0, "channel {c}: {got:?}");
+    }
+    assert_eq!(got[3], 255);
+    // Nothing changed: the same texture comes back without drawing again.
+    let again = canvas.render(view, &frame).unwrap();
+    assert_eq!(again, texture);
+}
+
+/// The frame's image carries a write fence (what GTK waits for before reading it) that
+/// fires only once the frame's GPU work is done, and the pixels are complete by then.
+#[test]
+fn frames_are_fenced_on_the_shared_image() {
+    let Some((mut canvas, _gtk)) = test_canvas() else { return };
+    if !canvas.fence.on() {
+        assert!(!canvas.context.sync_fd || std::env::var("INKU_GPU_FENCE").is_ok_and(|v| v == "0"), "the device can fence but the canvas does not");
+        eprintln!("no sync_file semaphores here: frames are waited for on the CPU; skipping");
+        return;
+    }
+    let side = crate::doc::BUF as usize;
+    let tile = canvas.alloc(0).unwrap();
+    canvas.upload(&tile, &(0..side * side).flat_map(|_| [10u8, 200, 30, 255]).collect::<Vec<u8>>(), None);
+    let quad = [0.0, 0.0, 2048.0, 2048.0];
+    let clip = [0.0, 0.0, 2048.0, 2048.0];
+    for round in 0..3 {
+        // Many layers over a big image: GPU work that takes a while.
+        let layers = (0..24).map(|_| (0.9, vec![(tile.clone(), clip, quad)])).collect();
+        let frame = Frame { layers, space: None, float: None, finish: None };
+        let size = 2048.0 + round as f32;
+        let view = FrameView { size: (size, size), scale: 1.0, turn: (1.0, 0.0), flip: (1.0, 1.0), linear: false };
+        let texture = canvas.render(view, &frame).expect("composite");
+        let done = Arc::new(AtomicBool::new(false));
+        let flag = done.clone();
+        canvas.context.queue.on_submitted_work_done(move || flag.store(true, Ordering::Release));
+        let index = canvas.targets.iter().position(|t| t.busy.load(Ordering::Acquire) && t.width == texture.width() as u32).unwrap();
+        // What a reader gets from the dmabuf: its write fences.
+        #[repr(C)]
+        struct ExportSyncFile {
+            flags: u32,
+            fd: i32,
+        }
+        let mut request = ExportSyncFile { flags: 1 /* DMA_BUF_SYNC_READ */, fd: -1 };
+        let result = unsafe { libc::ioctl(canvas.targets[index].fd.as_raw_fd(), 0xC008_6202 as libc::c_ulong as _, &mut request) };
+        assert!(result == 0 && request.fd >= 0, "no fence to export from the frame's dmabuf");
+        let sync = unsafe { OwnedFd::from_raw_fd(request.fd) };
+        let mut poll = libc::pollfd { fd: sync.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        assert!(unsafe { libc::poll(&mut poll, 1, 2000) } > 0, "the frame's fence never fired");
+        // Fired: the frame's submissions are complete (wgpu sees them done without waiting).
+        let _ = canvas.context.device.poll(wgpu::PollType::Poll);
+        assert!(done.load(Ordering::Acquire), "the fence fired before the frame's GPU work was done");
+        let pixels = canvas.read_target(index);
+        let at = |x: usize, y: usize| &pixels[(y * size as usize + x) * 4..(y * size as usize + x) * 4 + 4];
+        assert_eq!(at(1000, 1000), &[10, 200, 30, 255]);
+    }
+}
+
+/// Measurement, not a check (`cargo test error_scope_cost -- --ignored --nocapture`): what
+/// the per-frame validation scope costs the UI thread, alone and around a frame-sized encode.
+#[test]
+#[ignore]
+fn error_scope_cost() {
+    let Some((canvas, _gtk)) = test_canvas() else { return };
+    let device = &canvas.context.device;
+    let n = 200_000;
+    for round in 0..3 {
+        let t = std::time::Instant::now();
+        for _ in 0..n {
+            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            assert!(pollster::block_on(scope.pop()).is_none());
+        }
+        let scope_ns = t.elapsed().as_nanos() as f64 / n as f64;
+        // A frame-like encode (an encoder and an empty render-free pass), with and without the scope.
+        let m = 20_000;
+        let encode = |scoped: bool| {
+            let t = std::time::Instant::now();
+            for _ in 0..m {
+                let scope = scoped.then(|| device.push_error_scope(wgpu::ErrorFilter::Validation));
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+                drop(encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes: None }));
+                drop(encoder.finish());
+                if let Some(scope) = scope {
+                    assert!(pollster::block_on(scope.pop()).is_none());
+                }
+            }
+            t.elapsed().as_nanos() as f64 / m as f64
+        };
+        let (bare, scoped) = (encode(false), encode(true));
+        eprintln!("round {round}: push+pop {scope_ns:.0} ns; encode {bare:.0} ns bare, {scoped:.0} ns scoped (+{:.0} ns)", scoped - bare);
+    }
+}

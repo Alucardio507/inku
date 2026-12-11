@@ -97,8 +97,13 @@ effects/more.rs 1171L The rest of the effects: colour adjustments, a palette, RG
 effects.rs 2206L Layer effects: blur, dithering, pixel sorting, pixel gravity and erosion
 effects_ui.rs 1281L gtk The effect bar: where an effect's settings are set, over the canvas
 geometry.rs 494L GTK-independent transform geometry and raster sampling rules
-gpu_canvas.rs 2771L gtk The GPU canvas compositor: every visible tile of every layer is drawn
+gpu_canvas/atlas.rs 477L gtk The tile atlases: pages of texture array layers, one family per mip
+gpu_canvas/frame.rs 569L gtk A frame: the tiles, the floating transform and the canvas shape
+gpu_canvas/mod.rs 369L gtk The GPU canvas compositor: every visible tile of every layer is drawn
+gpu_canvas/reduce.rs 232L gtk Work on resident tiles GPU to GPU: reducing a zoom level
 gpu_canvas/selection.rs 556L gtk The selection overlay, drawn by a shader: the glint over what
+gpu_canvas/target.rs 499L gtk The images GTK shows: dmabuf-exportable Vulkan images allocated
+gpu_canvas/tests.rs 671L gtk Tests of the GPU canvas, and the shared test canvas other modules'
 gpu_fx.rs 1883L Layer effects on the GPU
 gpu_mip.rs 619L The canvas mip filters on the GPU: zoomed-out tiles reduced
 gpu_readback.rs 186L Results of GPU submits coming back to the CPU without stalling it: each
