@@ -52,7 +52,11 @@ brush/source.rs 161L What the wet engine picks paint up from when that is more t
 brush/stroke.rs 236L A stroke in progress: the one object the canvas talks to (`add_pen`
 brush/texture.rs 303L Brush textures: the built-in tip images (`TipShape`) and the paper grain
 brush/tip.rs 474L The brush footprint: which pixels one stamp covers and how much
-brush/wet.rs 2613L The wet engine (`Smudge`): the Blend tool's, and the pen's with wet ink
+brush/wet/gpu.rs 314L The wet engine on the GPU: when a stroke goes there, planning
+brush/wet/kernels.rs 233L The wet engine's CPU reference kernels: sampling, the Gaussian soften
+brush/wet/mod.rs 573L The wet engine (`Smudge`): the Blend tool's, and the pen's with wet ink
+brush/wet/paint.rs 659L The paint the brush carries on the CPU: picking it up, turning
+brush/wet/tests.rs 862L gtk Tests of the wet engine: the CPU kernels, paint carrying
 calc.rs 146L A tiny calculator for number fields (as in Krita): type `1024*2`
 canvas/bench_hooks.rs 214L gtk Hooks the scripted benchmark (`crate::bench`) drives the canvas through
 canvas/camera.rs 111L gtk Moving the view: zoom, roll, flip, reset and fit
