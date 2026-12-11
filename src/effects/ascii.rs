@@ -8,7 +8,7 @@
 //! `draw_pixel` are what the shaders mirror. The font is a built-in 5 x 7 bitmap in a 6 x 8 box.
 
 use super::*;
-use super::more::{choice, colour, shown_for, slider, slider_c, toggle};
+use super::params::{choice, colour, shown_for, slider, slider_c, toggle};
 
 pub const ASCII: &[ParamDef] = &[
     choice(

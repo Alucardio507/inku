@@ -57,7 +57,7 @@ pub(super) const NEIGH_WGSL: &str = include_str!("neigh.wgsl");
 /// Effects that move or mix pixels by bilinear samples: RGB Shift, Distort, and the angled
 /// Motion, Bokeh, Zoom and Spin blurs. Mirrors `effects::sample` / `pack` and the loops in
 /// `effects::motion_blur` and `effects::more` (same sample order, same sums); bokeh offsets and
-/// zoom/spin steps come from the CPU in `table` (`more::bokeh_offsets`, `more::radial_steps`).
+/// zoom/spin steps come from the CPU in `table` (`effects::bokeh_offsets`, `more::radial_steps`).
 pub(super) const GATHER_WGSL: &str = include_str!("gather.wgsl");
 
 /// The float-map effects (Normal Map, Line Art): a height or brightness map per pixel, blurred

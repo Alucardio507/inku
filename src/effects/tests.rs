@@ -147,9 +147,9 @@ fn any_angle_moves_every_pixel_exactly_once() {
     let (w, h) = (13, 9);
     let px: Vec<u32> = (0..w * h).map(|i| opaque((i % 250) as u8 + 1, (i / 250) as u8, 0)).collect();
     for angle in [0.0, 17.0, 45.0, 90.0, 123.0, 180.0, 270.0, 333.0] {
-        let same = more::run_along(&px, w, h, angle, |_, i, o| o.copy_from_slice(i));
+        let same = run_along(&px, w, h, angle, |_, i, o| o.copy_from_slice(i));
         assert_eq!(same, px, "angle {angle}");
-        let mut flipped = more::run_along(&px, w, h, angle, |_, i, o| {
+        let mut flipped = run_along(&px, w, h, angle, |_, i, o| {
             for (d, s) in o.iter_mut().zip(i.iter().rev()) {
                 *d = *s;
             }

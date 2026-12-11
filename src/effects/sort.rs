@@ -182,7 +182,7 @@ impl SortCfg {
 
 /// Pixel Sort for the GPU (`gpu_fx`): the same settings and lines `run_sort` uses.
 pub(crate) struct SortPlan {
-    pub layout: more::LineLayout,
+    pub layout: LineLayout,
     /// by, descending, mode, low, high, invert, edge, max length, seed, skip transparent.
     pub words: [u32; 10],
 }
@@ -190,7 +190,7 @@ pub(crate) struct SortPlan {
 pub(crate) fn sort_plan(p: &Params, w: usize, h: usize) -> SortPlan {
     let c = SortCfg::new(p);
     SortPlan {
-        layout: more::line_layout(w, h, p.num("direction")),
+        layout: line_layout(w, h, p.num("direction")),
         words: [
             c.by.min(6) as u32,
             u32::from(c.descending),
@@ -208,5 +208,5 @@ pub(crate) fn sort_plan(p: &Params, w: usize, h: usize) -> SortPlan {
 
 pub(super) fn run_sort(p: &Params, w: usize, h: usize, px: Vec<u32>) -> Vec<u32> {
     let cfg = SortCfg::new(p);
-    more::run_along(&px, w, h, p.num("direction"), |line, i, o| sort_line(line, i, o, &cfg))
+    run_along(&px, w, h, p.num("direction"), |line, i, o| sort_line(line, i, o, &cfg))
 }

@@ -128,7 +128,7 @@ pub(super) fn fall_line(line: usize, inp: &[u32], out: &mut [u32], toward_start:
 
 /// What the GPU needs for Gravity (`gpu_fx`), from the same `Fall` the CPU uses.
 pub(crate) struct GravityPlan {
-    pub layout: more::LineLayout,
+    pub layout: LineLayout,
     /// Per line, `Fall::share`.
     pub shares: Vec<f64>,
     /// 0 = only transparent pixels are empty; 1 = near the colour; 2 = lighter; 3 = darker.
@@ -143,7 +143,7 @@ pub(crate) struct GravityPlan {
 
 pub(crate) fn gravity_plan(p: &Params, w: usize, h: usize) -> GravityPlan {
     let f = Fall::new(p);
-    let layout = more::line_layout(w, h, p.num("direction"));
+    let layout = line_layout(w, h, p.num("direction"));
     let shares = (0..layout.lines.len()).map(|n| f.share(n)).collect();
     // (Squared distances are whole numbers up to 3 * 255^2; the float square root only grows.)
     let max = 3 * 255 * 255;
@@ -160,5 +160,5 @@ pub(crate) fn gravity_plan(p: &Params, w: usize, h: usize) -> GravityPlan {
 pub(super) fn run_gravity(p: &Params, w: usize, h: usize, px: Vec<u32>) -> Vec<u32> {
     let fall = Fall::new(p);
     // The pixels fall toward the end of every line, the lines running the way the wheel points.
-    more::run_along(&px, w, h, p.num("direction"), |line, i, o| fall_line(line, i, o, false, &fall))
+    run_along(&px, w, h, p.num("direction"), |line, i, o| fall_line(line, i, o, false, &fall))
 }

@@ -298,7 +298,7 @@ fn cpu_only() -> bool {
 }
 
 /// Decide what the GPU would do for this effect and its settings, mirroring the CPU code's own
-/// decisions (`effects::run_blur`, `effects::more::run_*`).
+/// decisions (`effects::run_blur`, `effects::run_*`).
 fn plan_for(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> Option<Plan> {
     let rgb = |c: [u8; 3]| [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, 0.0];
     match kind {
@@ -483,7 +483,7 @@ fn plan_for(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> Opt
             })
         }
         EffectKind::RgbShift => {
-            // (`more::run_rgbshift`; the radial centre needs the image size: see `run_gather`.)
+            // (`effects::run_rgbshift`; the radial centre needs the image size: see `run_gather`.)
             let amount = p.num("amount") as f32;
             let a = p.num("angle").to_radians();
             let ga = GatherParams {
@@ -495,7 +495,7 @@ fn plan_for(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> Opt
             Some(Plan::Gather { ga, table: Vec::new() })
         }
         EffectKind::Distort => {
-            // (`more::run_distort`; the centre needs the image size: see `run_gather`.)
+            // (`effects::run_distort`; the centre needs the image size: see `run_gather`.)
             let a = p.num("angle").to_radians();
             let ga = GatherParams {
                 head: [2, 0, 0, 0],
@@ -521,7 +521,7 @@ fn plan_for(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> Opt
         }
         EffectKind::Gravity => Some(Plan::Gravity(crate::effects::gravity_plan(p, w, h))),
         EffectKind::NormalMap => {
-            // (`more::run_normal`.)
+            // (`effects::run_normal`.)
             let smooth = p.num("smooth");
             let boxes_a = if smooth > 0.0 { gaussian_radii_raw(smooth) } else { Vec::new() };
             Some(Plan::Map(MapPlan {
@@ -540,7 +540,7 @@ fn plan_for(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> Opt
             }))
         }
         EffectKind::LineArt => {
-            // (`more::run_lineart`.)
+            // (`effects::run_lineart`.)
             let smooth = p.num("smooth");
             let sensitivity = (p.num("sensitivity") / 100.0) as f32;
             let (boxes_a, boxes_b) = if p.index("method") == 0 {

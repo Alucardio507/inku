@@ -14,7 +14,8 @@
 //! except error-diffusion dithering, which is sequential by nature.
 //!
 //! Files: the settings model, `EffectKind` and shared pixel helpers here; one file per effect
-//! family (`blur`, `dither`, `sort`, `gravity`, `erosion`, `ascii`), and `more` for the rest.
+//! family (`blur`, `lens_blur`, `dither`, `sort`, `gravity`, `erosion`, `ascii`, `colour`,
+//! `filters`); `params` (setting builders), `maps` (float maps), `walker` (lines at any angle).
 
 use crate::compute::par_chunks;
 
@@ -24,13 +25,21 @@ mod sort;
 mod gravity;
 mod erosion;
 mod ascii;
-mod more;
+mod colour;
+mod filters;
+mod lens_blur;
+mod maps;
+mod params;
+mod walker;
 #[cfg(test)]
 mod tests;
 
 pub(crate) use self::{blur::*, dither::*, erosion::*, gravity::*, sort::*};
 pub(crate) use ascii::{AsciiPlan, FONT_AT, ascii_plan};
-pub(crate) use more::{bokeh_boost, bokeh_offsets, palette_colours, radial_centre, radial_steps};
+pub(crate) use self::{colour::*, filters::*, lens_blur::*, params::*, walker::*};
+use self::maps::*;
+#[cfg(test)]
+pub(crate) use self::maps::tests_gauss_f32;
 
 // ---- settings ------------------------------------------------------------------------------
 
@@ -296,29 +305,29 @@ impl EffectKind {
     pub fn params(self) -> &'static [ParamDef] {
         match self {
             EffectKind::Blur => BLUR,
-            EffectKind::Sharpen => more::SHARPEN,
-            EffectKind::Pixelate => more::PIXELATE,
-            EffectKind::Noise => more::NOISE,
-            EffectKind::HueSat => more::HUESAT,
-            EffectKind::Brightness => more::BRIGHT,
-            EffectKind::Invert => more::INVERT,
-            EffectKind::Threshold => more::THRESHOLD,
-            EffectKind::Posterise => more::POSTER,
-            EffectKind::GradientMap => more::GRADIENT,
-            EffectKind::Palette => more::PALETTE,
+            EffectKind::Sharpen => SHARPEN,
+            EffectKind::Pixelate => PIXELATE,
+            EffectKind::Noise => NOISE,
+            EffectKind::HueSat => HUESAT,
+            EffectKind::Brightness => BRIGHT,
+            EffectKind::Invert => INVERT,
+            EffectKind::Threshold => THRESHOLD,
+            EffectKind::Posterise => POSTER,
+            EffectKind::GradientMap => GRADIENT,
+            EffectKind::Palette => PALETTE,
             EffectKind::Dither => DITHER,
-            EffectKind::LineArt => more::LINEART,
+            EffectKind::LineArt => LINEART,
             EffectKind::Ascii => ascii::ASCII,
-            EffectKind::NormalMap => more::NORMAL,
-            EffectKind::Emboss => more::EMBOSS,
-            EffectKind::Glow => more::GLOW,
-            EffectKind::Vignette => more::VIGNETTE,
+            EffectKind::NormalMap => NORMAL,
+            EffectKind::Emboss => EMBOSS,
+            EffectKind::Glow => GLOW,
+            EffectKind::Vignette => VIGNETTE,
             EffectKind::Erosion => EROSION,
             EffectKind::PixelSort => SORT,
             EffectKind::Gravity => GRAVITY,
-            EffectKind::RgbShift => more::RGBSHIFT,
-            EffectKind::Glitch => more::GLITCH,
-            EffectKind::Distort => more::DISTORT,
+            EffectKind::RgbShift => RGBSHIFT,
+            EffectKind::Glitch => GLITCH,
+            EffectKind::Distort => DISTORT,
         }
     }
 
@@ -375,29 +384,29 @@ impl EffectKind {
         }
         match self {
             EffectKind::Blur => run_blur(p, w, h, px),
-            EffectKind::Sharpen => more::run_sharpen(p, w, h, px),
-            EffectKind::Pixelate => more::run_pixelate(p, w, h, px),
-            EffectKind::Noise => more::run_noise(p, w, h, px),
-            EffectKind::HueSat => more::run_huesat(p, w, h, px),
-            EffectKind::Brightness => more::run_bright(p, w, h, px),
-            EffectKind::Invert => more::run_invert(p, w, h, px),
-            EffectKind::Threshold => more::run_threshold(p, w, h, px),
-            EffectKind::Posterise => more::run_poster(p, w, h, px),
-            EffectKind::GradientMap => more::run_gradient(p, w, h, px),
-            EffectKind::Palette => more::run_palette(p, w, h, px),
+            EffectKind::Sharpen => run_sharpen(p, w, h, px),
+            EffectKind::Pixelate => run_pixelate(p, w, h, px),
+            EffectKind::Noise => run_noise(p, w, h, px),
+            EffectKind::HueSat => run_huesat(p, w, h, px),
+            EffectKind::Brightness => run_bright(p, w, h, px),
+            EffectKind::Invert => run_invert(p, w, h, px),
+            EffectKind::Threshold => run_threshold(p, w, h, px),
+            EffectKind::Posterise => run_poster(p, w, h, px),
+            EffectKind::GradientMap => run_gradient(p, w, h, px),
+            EffectKind::Palette => run_palette(p, w, h, px),
             EffectKind::Dither => run_dither(p, w, h, px),
-            EffectKind::LineArt => more::run_lineart(p, w, h, px),
+            EffectKind::LineArt => run_lineart(p, w, h, px),
             EffectKind::Ascii => ascii::run_ascii(p, w, h, px),
-            EffectKind::NormalMap => more::run_normal(p, w, h, px),
-            EffectKind::Emboss => more::run_emboss(p, w, h, px),
-            EffectKind::Glow => more::run_glow(p, w, h, px),
-            EffectKind::Vignette => more::run_vignette(p, w, h, px),
+            EffectKind::NormalMap => run_normal(p, w, h, px),
+            EffectKind::Emboss => run_emboss(p, w, h, px),
+            EffectKind::Glow => run_glow(p, w, h, px),
+            EffectKind::Vignette => run_vignette(p, w, h, px),
             EffectKind::Erosion => run_erosion(p, w, h, px),
             EffectKind::PixelSort => run_sort(p, w, h, px),
             EffectKind::Gravity => run_gravity(p, w, h, px),
-            EffectKind::RgbShift => more::run_rgbshift(p, w, h, px),
-            EffectKind::Glitch => more::run_glitch(p, w, h, px),
-            EffectKind::Distort => more::run_distort(p, w, h, px),
+            EffectKind::RgbShift => run_rgbshift(p, w, h, px),
+            EffectKind::Glitch => run_glitch(p, w, h, px),
+            EffectKind::Distort => run_distort(p, w, h, px),
         }
     }
 }
@@ -450,12 +459,6 @@ fn hash32(mut x: u32) -> u32 {
     x ^= x >> 15;
     x = x.wrapping_mul(0x846c_a68b);
     x ^ (x >> 16)
-}
-
-/// `more::gauss_f32`, for the GPU map blur's test (`gpu_fx`).
-#[cfg(test)]
-pub(crate) fn tests_gauss_f32(src: &[f32], w: usize, h: usize, sigma: f64) -> Vec<f32> {
-    more::tests_gauss_f32(src, w, h, sigma)
 }
 
 /// A hash for test pictures elsewhere (`gpu_fx`).

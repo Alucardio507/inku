@@ -164,8 +164,8 @@ pub(super) fn run_blur(p: &Params, w: usize, h: usize, px: Vec<u32>) -> Vec<u32>
     let radius = p.num("radius").max(0.0);
     let technique = p.index("technique");
     match technique {
-        4 => return more::bokeh(&px, w, h, radius, p.index("shape"), p.num("boost")),
-        5 | 6 => return more::radial_blur(&px, w, h, radius, technique == 6, p.num("cx"), p.num("cy")),
+        4 => return bokeh(&px, w, h, radius, p.index("shape"), p.num("boost")),
+        5 | 6 => return radial_blur(&px, w, h, radius, technique == 6, p.num("cx"), p.num("cy")),
         _ => {}
     }
     if technique == 3 {
