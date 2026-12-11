@@ -164,7 +164,20 @@ impl BrushProgram {
     /// mode), has no per-stamp build-up and its stamps are close enough to merge anyway. Anything
     /// else needs real stamps, and so the dab engine.
     pub fn swept(&self) -> bool {
-        self.paint_mode == BlendMode::Normal && self.flow >= 1.0 && self.spacing <= SWEPT_SPACING
+        self.paint_mode == BlendMode::Normal && self.flow >= 1.0 && !self.dynamics.flow.enabled && self.spacing <= SWEPT_SPACING
+    }
+
+    /// Is every step of the stroke one exact swept shape (`raster`) instead of stamps? Decided by
+    /// what the brush is, never by its size or the device: a hard, plain, unturned brush.
+    pub fn sweeps(&self) -> bool {
+        self.is_plain_square() || self.is_hard_round()
+    }
+
+    /// This sample's flow (0.01..=1).
+    pub fn flow_at(&self, s: &Sample) -> f64 {
+        let b = &self.dynamics.flow;
+        let f = if b.enabled { self.flow * b.value(s, b.range.unwrap_or((0.1, 1.0)), 1.0) } else { self.flow };
+        f.clamp(0.01, 1.0)
     }
 
     /// Does this brush erase (its ink is blank)?

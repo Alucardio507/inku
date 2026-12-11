@@ -225,6 +225,34 @@ fn polygon_rows(poly: &[(f64, f64)], lo: &mut Vec<f64>, hi: &mut Vec<f64>, out: 
 
 /// The fast engine for hard round brushes (see the section comment above). Holds the outline
 /// templates and scratch buffers of one stroke, so a sample allocates nothing.
+/// The pixels a square brush adds moving from `prev` to `cur` (the whole of `cur` when the
+/// stroke starts), as `(row, x0, x1)` spans clipped to a `w` x `h` canvas, sorted by row, at most
+/// two per row. The square counterpart of `RoundBrush::sweep`.
+pub fn square_sweep(prev: Option<IRect>, cur: IRect, w: i32, h: i32, out: &mut Vec<(i32, i32, i32)>) {
+    let mut push = |y: i32, x0: i32, x1: i32| {
+        let (x0, x1) = (x0.max(0), x1.min(w));
+        if y >= 0 && y < h && x0 < x1 {
+            out.push((y, x0, x1));
+        }
+    };
+    match prev {
+        None => (cur.y0..cur.y1).for_each(|y| push(y, cur.x0, cur.x1)),
+        Some(a) => hull_rows(a, cur, |y, x0, x1| {
+            if y >= a.y0 && y < a.y1 {
+                // The sweep contains `a`: skip its span, keep what lies left and right of it.
+                if x0 < a.x0 {
+                    push(y, x0, a.x0);
+                }
+                if x1 > a.x1 {
+                    push(y, a.x1, x1);
+                }
+            } else {
+                push(y, x0, x1);
+            }
+        }),
+    }
+}
+
 pub struct RoundBrush {
     roundness: f64,
     units: [Option<Vec<(f64, f64)>>; 6],
@@ -237,6 +265,10 @@ pub struct RoundBrush {
 }
 
 impl RoundBrush {
+    pub fn roundness(&self) -> f64 {
+        self.roundness
+    }
+
     pub fn new(roundness: f64) -> Self {
         RoundBrush {
             roundness,

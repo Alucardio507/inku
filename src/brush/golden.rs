@@ -58,17 +58,14 @@ fn cases() -> Vec<Case> {
     // The GPU Blend engine rounds after every stamp and uses exact transcendentals where the CPU
     // uses tables (the Paint space's logarithm most of all): a few levels apart, never more.
     let b = |name, opts, width| Case { name, tool: Tool::Blend, opts, width, opacity: 0.7, gpu_worst: 20, gpu_mean: 0.05 };
-    // Known divergence, capped so it cannot grow: a hard brush whose pressure takes it past
-    // `crate::brush::gpu_ink::MIN_GPU_BRUSH_SIZE` is drawn by GPU dabs in the app but by the swept-shape engine on
-    // the CPU, and the two place edge pixels differently. Goes when one raster path is chosen by
-    // what the brush needs, not by its size.
-    let engine_switch = |case: Case, mean| Case { gpu_worst: 255, gpu_mean: mean, ..case };
     vec![
         c("pen-square-s", Tool::Pen, pen, 8.0, 1.0),
-        engine_switch(c("pen-square-l", Tool::Pen, pen, 24.0, 1.0), 0.65),
+        c("pen-square-l", Tool::Pen, pen, 24.0, 1.0),
+        c("pen-square-xl", Tool::Pen, pen, 80.0, 0.6),
         c("pen-square-smooth", Tool::Pen, pen.with(|o| o.tip.contour_smoothing = true), 16.0, 1.0),
         c("pen-round-hard-s", Tool::Pen, round, 8.0, 1.0),
-        engine_switch(c("pen-round-hard-l", Tool::Pen, round, 24.0, 1.0), 0.3),
+        c("pen-round-hard-l", Tool::Pen, round, 24.0, 1.0),
+        c("pen-round-hard-xl", Tool::Pen, round, 80.0, 1.0),
         c("pen-round-smooth", Tool::Pen, round.with(|o| o.tip.contour_smoothing = true), 16.0, 1.0),
         c("pen-rounded-soft", Tool::Pen, pen.with(|o| { o.tip.roundness = 0.5; o.tip.hardness = 0.4 }), 16.0, 1.0),
         c("pen-round-soft-flow", Tool::Pen, round.with(|o| { o.tip.hardness = 0.2; o.ink.flow = 0.25 }), 16.0, 1.0),
@@ -84,6 +81,7 @@ fn cases() -> Vec<Case> {
         c("pen-follow", Tool::Pen, pen.with(|o| { o.tip.direction = BrushDirection::Follow; o.tip.hardness = 0.8 }), 16.0, 1.0),
         c("pen-taper-in", Tool::Pen, round.with(|o| o.dynamics.size.inputs = taper), 16.0, 1.0),
         c("pen-curve-opacity", Tool::Pen, round.with(|o| { o.dynamics.opacity.enabled = true; o.dynamics.opacity.inputs = s_curve }), 16.0, 1.0),
+        c("pen-flow-pressure", Tool::Pen, round.with(|o| { o.tip.hardness = 0.5; o.ink.flow = 0.6; o.dynamics.flow.enabled = true }), 24.0, 1.0),
         c("pen-curve-path", Tool::Pen, round.with(|o| o.stroke.curve = true), 16.0, 1.0),
         c("pen-stabilised", Tool::Pen, round.with(|o| { o.stroke.stabilise = 30.0; o.stroke.curve = true }), 16.0, 1.0),
         c("pen-square-turning", Tool::Pen, pen.with(|o| { o.tip.hardness = 0.9; o.dynamics.angle.enabled = true; o.dynamics.angle.inputs = turning }), 20.0, 1.0),
@@ -272,4 +270,46 @@ fn gpu_matches_the_cpu_reference() {
     }
     eprintln!("GPU vs CPU brush reference:\n{}", report.join("\n"));
     assert!(bad.is_empty(), "GPU brush engines drifted from the CPU reference:\n{}", bad.join("\n"));
+}
+
+/// Hard brushes are swept shapes on the GPU too (not stamps, not a silent CPU fallback): the
+/// picture must be the CPU's to the pixel.
+#[test]
+fn hard_brushes_sweep_on_the_gpu() {
+    crate::gpu::initialize_async();
+    for _ in 0..100 {
+        if crate::gpu::initialization_finished() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    if !crate::gpu::is_ready() {
+        eprintln!("no compute device: skipping");
+        return;
+    }
+    for roundness in [0.0, 1.0] {
+        let style = Tool::Pen.style().scaled(4.0).with_preset(&BrushPreset::default().with(|o| o.tip.roundness = roundness));
+        assert!(style.sweeps());
+        let draw = |gpu: bool| {
+            force_gpu_for_tests(Some(gpu));
+            let mut d = backdrop();
+            d.begin_stroke();
+            let mut s = Stroke::new(style);
+            for i in 0..=20 {
+                let t = i as f64 / 20.0;
+                s.add(&mut d, 40.0 + 240.0 * t, 60.0 + 80.0 * (t * 5.0).sin(), 0.4 + 0.6 * t);
+            }
+            let on_gpu = s.on_gpu();
+            s.finish(&mut d);
+            d.end_stroke();
+            force_gpu_for_tests(None);
+            (pixels(&d), on_gpu)
+        };
+        let (cpu, was_gpu) = draw(false);
+        assert!(!was_gpu);
+        let (gpu, on_gpu) = draw(true);
+        assert!(on_gpu, "roundness {roundness}: the stroke stayed on the CPU");
+        let differing = cpu.iter().zip(&gpu).filter(|(a, b)| a != b).count();
+        assert_eq!(differing, 0, "roundness {roundness}: {differing} pixels differ");
+    }
 }

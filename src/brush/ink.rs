@@ -1,4 +1,13 @@
-//! The dab engine: every brush that is not a swept shape and not the Blend tool.
+//! The ink engine: every brush but the Blend tool, on one raster path.
+//!
+//! What a step of the stroke covers comes in two kinds of footprint (`Footprint`), chosen by what
+//! the brush is (`BrushProgram::sweeps`), never by its size or the device:
+//!   * Sweeps: a hard, plain brush covers exactly the shape swept between two samples (`raster`:
+//!     the convex hull of the two footprints), computed on the CPU as row spans of only the
+//!     pixels the step adds. Gap-free and the same however the stroke is sampled.
+//!   * Stamps: every other brush is stamped along the path (see "The stamps" below).
+//! Both raise the same stroke alpha and are repainted the same way, by the GPU kernel or by its
+//! CPU reference twin, so a stroke may move to the GPU mid-way without a seam.
 //!
 //! GPU strokes keep their stroke alpha and pre-stroke pixels resident on the device (see `gpu_ink.rs`):
 //! a pointer event's dabs are planned into compact chunks, tiles are uploaded once per stroke, and
@@ -7,7 +16,7 @@
 //! has finished (in `add`/`end_batch` of a later event, in `Stroke::poll` once per frame, or in
 //! `Stroke::finish`, which the owner must call before the stroke is committed to history).
 //!
-//! The dab engine
+//! The stamps
 //!   * Stamps are placed at an exact distance along the path (carried across pointer events), so
 //!     the line looks the same however fast the pen moves or however often it is sampled.
 //!   * Each stamp's coverage is computed analytically for circles (exact at any subpixel
@@ -26,8 +35,28 @@ use crate::{
     brush::preset::{BrushDirection, DEFAULT_SPACING},
     brush::program::BrushProgram,
     doc::{Doc, TILE},
-    raster::IRect,
+    raster::{square_sweep, IRect, RoundBrush},
 };
+
+/// What one queued step covers (see the module notes).
+#[derive(Clone, Copy)]
+pub(super) enum Footprint {
+    Stamp(Dab),
+    /// A swept step: rows `first..` of `Dabs::sweep_rows`, one per row of `rect` (the bounds of
+    /// its spans), fully covered in their spans. `size` is the brush's.
+    Sweep { rect: IRect, first: usize, size: i32 },
+}
+
+impl Footprint {
+    /// Big enough to be worth the GPU?
+    fn big(&self) -> bool {
+        let min = crate::brush::gpu_ink::min_gpu_brush_size();
+        match self {
+            Footprint::Stamp(d) => d.strength > 0.0 && brush_px(d.size) >= min,
+            Footprint::Sweep { size, .. } => *size >= min,
+        }
+    }
+}
 
 /// Something different every stroke, for the random direction (not cryptographic, not seeded by
 /// anything the user can see).
@@ -79,13 +108,19 @@ pub(super) struct Dabs {
     pub(super) gpu_capture: bool,
     /// Set after a GPU failure: the rest of the stroke stays on the CPU kernels.
     gpu_failed: bool,
-    /// Dabs generated so far and not yet stamped.
-    batch: Vec<Dab>,
+    /// Footprints generated so far and not yet stamped, and the rows of their sweeps.
+    batch: Vec<Footprint>,
+    sweep_rows: Vec<[i32; 4]>,
+    /// Sweeps: the last footprint square, the round shape's outline cache, scratch spans.
+    sweep_last: Option<IRect>,
+    round: Option<RoundBrush>,
+    sweep_spans: Vec<(i32, i32, i32)>,
     /// While true, `add` only queues dabs; `flush` stamps them (see `Stroke::begin_batch`).
     pub(super) defer: bool,
     /// Reused planning/upload scratch for the GPU path.
-    gpu_kept: Vec<(IRect, i32, Dab)>,
+    gpu_kept: Vec<(IRect, i32, Footprint)>,
     gpu_dabs: Vec<crate::brush::gpu_ink::GpuDab>,
+    gpu_rows: Vec<[i32; 4]>,
     gpu_chunks: Vec<crate::brush::gpu_ink::Chunk>,
     gpu_tile: Vec<u32>,
 }
@@ -122,9 +157,14 @@ impl Dabs {
             gpu_capture: false,
             gpu_failed: false,
             batch: Vec::new(),
+            sweep_rows: Vec::new(),
+            sweep_last: None,
+            round: None,
+            sweep_spans: Vec::new(),
             defer: false,
             gpu_kept: Vec::new(),
             gpu_dabs: Vec::new(),
+            gpu_rows: Vec::new(),
             gpu_chunks: Vec::new(),
             gpu_tile: Vec::new(),
         }
@@ -160,15 +200,19 @@ impl Dabs {
     }
 
     pub(super) fn add(&mut self, doc: &mut Doc, st: &BrushProgram, x: f64, y: f64, s: &Sample) {
+        if st.sweeps() {
+            self.sweep(doc, st, x, y, s);
+            return;
+        }
         let turns = st.turns();
         // What the pen turns the footprint by (its lean or barrel, through the dynamics).
         let offset = if turns { st.angle_at(s) } else { 0.0 };
-        let cur = Dab { x, y, size: st.width(s).max(1.0), strength: st.opacity_factor(s), angle: 0.0 };
+        let cur = Dab { x, y, size: st.width(s).max(1.0), strength: st.opacity_factor(s), angle: 0.0, flow: st.flow_at(s) };
         let Some(prev) = self.last else {
             // (The very first stamp has no direction to follow yet: it is upright, or random.)
             let angle = offset + if turns && st.direction == BrushDirection::Random { self.random_angle() } else { 0.0 };
             let cur = Dab { angle, ..cur };
-            self.batch.push(cur);
+            self.batch.push(Footprint::Stamp(cur));
             self.last = Some(cur);
             self.remain = spacing_px(st, cur.size);
             if !self.defer {
@@ -181,10 +225,10 @@ impl Dabs {
             // No movement. The brush may still have grown (more pressure, a resize mid-stroke):
             // stamp it again where it is, at once. A smaller or lighter brush changes nothing
             // (it lies inside what is already down); the next real move starts from `prev`.
-            let grew = brush_px(cur.size) > brush_px(prev.size) || cur.strength > prev.strength + 1e-3;
+            let grew = brush_px(cur.size) > brush_px(prev.size) || cur.strength > prev.strength + 1e-3 || cur.flow > prev.flow + 1e-3;
             if grew {
-                let dab = Dab { size: cur.size.max(prev.size), strength: cur.strength.max(prev.strength), ..prev };
-                self.batch.push(dab);
+                let dab = Dab { size: cur.size.max(prev.size), strength: cur.strength.max(prev.strength), flow: cur.flow.max(prev.flow), ..prev };
+                self.batch.push(Footprint::Stamp(dab));
                 self.last = Some(dab);
                 if !self.defer {
                     self.flush(doc, st);
@@ -209,8 +253,15 @@ impl Dabs {
                     (true, BrushDirection::Follow) => self.heading,
                     _ => 0.0,
                 };
-            let dab = Dab { x: lerp(prev.x, cur.x), y: lerp(prev.y, cur.y), size, strength: lerp(prev.strength, cur.strength), angle };
-            self.batch.push(dab);
+            let dab = Dab {
+                x: lerp(prev.x, cur.x),
+                y: lerp(prev.y, cur.y),
+                size,
+                strength: lerp(prev.strength, cur.strength),
+                angle,
+                flow: lerp(prev.flow, cur.flow),
+            };
+            self.batch.push(Footprint::Stamp(dab));
             at += spacing_px(st, size);
             count += 1;
         }
@@ -218,6 +269,74 @@ impl Dabs {
         self.last = Some(cur);
         if !self.defer {
             self.flush(doc, st);
+        }
+    }
+
+    /// A step of a brush that `sweeps`: the pixels the footprint adds moving here, exactly.
+    fn sweep(&mut self, doc: &mut Doc, st: &BrushProgram, x: f64, y: f64, s: &Sample) {
+        let r = IRect::square(x, y, brush_px(st.width(s)));
+        if self.sweep_last == Some(r) {
+            return; // would change nothing
+        }
+        let mut spans = std::mem::take(&mut self.sweep_spans);
+        spans.clear();
+        if st.roundness > 0.0 {
+            if self.round.as_ref().is_none_or(|b| b.roundness() != st.roundness) {
+                self.round = Some(RoundBrush::new(st.roundness));
+            }
+            if let Some(round) = self.round.as_mut() {
+                round.sweep(self.sweep_last, r, self.w, self.h, &mut spans);
+            }
+        } else {
+            square_sweep(self.sweep_last, r, self.w, self.h, &mut spans);
+        }
+        self.sweep_last = Some(r);
+        self.queue_sweep(&spans, r.x1 - r.x0);
+        self.sweep_spans = spans;
+        if !self.defer {
+            self.flush(doc, st);
+        }
+    }
+
+    /// Queue `spans` ((row, x0, x1), sorted by row, at most two per row) as sweeps: bands of
+    /// consecutive rows, cut where a band's bounds would grow much bigger than what it covers.
+    /// (A diagonal step adds an L of a right and a bottom edge: one box around both would be the
+    /// whole brush, for the GPU to evaluate and read back at every sample.)
+    fn queue_sweep(&mut self, spans: &[(i32, i32, i32)], size: i32) {
+        let mut i = 0;
+        while i < spans.len() {
+            let y0 = spans[i].0;
+            let first = self.sweep_rows.len();
+            let (mut x0, mut x1, mut y1, mut covered) = (i32::MAX, i32::MIN, y0, 0i64);
+            while i < spans.len() {
+                // The spans of the next row.
+                let y = spans[i].0;
+                let mut j = i;
+                let (mut rx0, mut rx1, mut len) = (i32::MAX, i32::MIN, 0i64);
+                while j < spans.len() && spans[j].0 == y {
+                    rx0 = rx0.min(spans[j].1);
+                    rx1 = rx1.max(spans[j].2);
+                    len += (spans[j].2 - spans[j].1) as i64;
+                    j += 1;
+                }
+                let (nx0, nx1) = (x0.min(rx0), x1.max(rx1));
+                let area = (nx1 - nx0) as i64 * (y + 1 - y0) as i64;
+                if y > y0 && (y != y1 || area > 2 * (covered + len) + 4096) {
+                    break; // (a gap in the rows, or the band would be mostly empty)
+                }
+                let mut row = [0; 4];
+                for (k, &(_, a, b)) in spans[i..j].iter().enumerate() {
+                    debug_assert!(k < 2, "a sweep has at most two spans a row");
+                    if k < 2 {
+                        row[2 * k] = a;
+                        row[2 * k + 1] = b;
+                    }
+                }
+                self.sweep_rows.push(row);
+                (x0, x1, y1, covered) = (nx0, nx1, y + 1, covered + len);
+                i = j;
+            }
+            self.batch.push(Footprint::Sweep { rect: IRect { x0, y0, x1, y1 }, first, size });
         }
     }
 
@@ -230,6 +349,7 @@ impl Dabs {
         self.stamp_batch(doc, st, &batch);
         batch.clear();
         self.batch = batch;
+        self.sweep_rows.clear();
     }
 
     /// Stamp a run of dabs: on the GPU when a device is ready and the brush is large, otherwise
@@ -238,15 +358,12 @@ impl Dabs {
     /// Once a stroke owns a GPU engine, every later dab goes to it whatever its size: the stroke
     /// alpha then lives on the GPU only, so mixing in CPU stamps would let the two diverge. A
     /// stroke that starts small and grows is seeded from the CPU alpha tile by tile.
-    fn stamp_batch(&mut self, doc: &mut Doc, st: &BrushProgram, dabs: &[Dab]) {
+    fn stamp_batch(&mut self, doc: &mut Doc, st: &BrushProgram, dabs: &[Footprint]) {
         if dabs.is_empty() {
             return;
         }
-        if self.gpu.is_none()
-            && !self.gpu_failed
-            && gpu_allowed()
-            && dabs.iter().any(|d| d.strength > 0.0 && brush_px(d.size) >= crate::brush::gpu_ink::min_gpu_brush_size())
-        {
+        self.ensure_flow_lut(st);
+        if self.gpu.is_none() && !self.gpu_failed && gpu_allowed() && dabs.iter().any(Footprint::big) {
             self.gpu = crate::brush::gpu_ink::GpuBrushEngine::try_new(self.tw as u32, self.th as u32);
             if let Some(engine) = self.gpu.as_mut() {
                 engine.set_capture(self.gpu_capture);
@@ -257,8 +374,22 @@ impl Dabs {
         }
         // Compatibility path (small brushes, no device, or a GPU failure): the reference kernel
         // with all existing shape, flow, blend and dithering behaviour.
-        for &dab in dabs {
-            self.stamp_cpu(doc, st, dab);
+        for &f in dabs {
+            match f {
+                Footprint::Stamp(dab) => self.stamp_cpu(doc, st, dab),
+                Footprint::Sweep { rect, first, .. } => self.sweep_cpu(doc, st, rect, first),
+            }
+        }
+    }
+
+    /// The per-stamp build-up table for this spacing (see `flow_lut`).
+    fn ensure_flow_lut(&mut self, st: &BrushProgram) {
+        if self.lut_key != st.spacing.to_bits() || self.flow_lut.is_empty() {
+            // Closer stamps overlap more, so each is scaled to keep the build-up per distance
+            // the same whatever the spacing.
+            let k = (st.spacing / DEFAULT_SPACING).clamp(0.25, 25.0);
+            self.flow_lut = (0..1024).map(|i| (1.0 - (1.0 - i as f64 / 1023.0).powf(k)) as f32).collect();
+            self.lut_key = st.spacing.to_bits();
         }
     }
 
@@ -309,43 +440,46 @@ impl Dabs {
     /// writes back only the spans of pixels whose alpha rose. No per-pixel CPU loop over the
     /// brush footprint remains, and no wait for the device: the pixels of a submit are written
     /// when its readback completes (a later call, `Stroke::poll`, or `Stroke::finish`).
-    fn stamp_gpu(&mut self, doc: &mut Doc, st: &BrushProgram, dabs: &[Dab]) -> bool {
+    fn stamp_gpu(&mut self, doc: &mut Doc, st: &BrushProgram, dabs: &[Footprint]) -> bool {
         let Some(mut engine) = self.gpu.take() else { return false };
-
-        // The flow response curve is shared by the whole batch.
-        let flow = st.flow.clamp(0.01, 1.0) as f32;
-        if flow < 1.0 && (self.lut_key != st.spacing.to_bits() || self.flow_lut.is_empty()) {
-            let k = (st.spacing / DEFAULT_SPACING).clamp(0.25, 25.0);
-            self.flow_lut = (0..1024).map(|i| (1.0 - (1.0 - i as f64 / 1023.0).powf(k)) as f32).collect();
-            self.lut_key = st.spacing.to_bits();
-        }
 
         // Footprints (clipped to the canvas) and the mask each dab needs. The GPU generates and
         // caches masks itself; only the bucket (resolution) matters here.
         let (w, h) = (self.w, self.h);
         self.gpu_kept.clear();
         let (mut ox, mut oy) = (i32::MAX, i32::MAX);
-        for d in dabs.iter().filter(|d| d.strength > 0.0) {
-            let size = brush_px(d.size);
-            let Some(rect) = dab_rect(d, size, w, h) else { continue };
-            let mask = if st.contour_smoothing && st.roundness < 1.0 && d.angle == 0.0 && size <= MASK_MAX { mask_dim(size) } else { 0 };
+        for f in dabs {
+            let (rect, mask) = match f {
+                Footprint::Stamp(d) if d.strength > 0.0 => {
+                    let size = brush_px(d.size);
+                    let Some(rect) = dab_rect(d, size, w, h) else { continue };
+                    (rect, if st.contour_smoothing && st.roundness < 1.0 && d.angle == 0.0 && size <= MASK_MAX { mask_dim(size) } else { 0 })
+                }
+                Footprint::Stamp(_) => continue,
+                Footprint::Sweep { rect, .. } => (*rect, 0),
+            };
             ox = ox.min(rect.x0);
             oy = oy.min(rect.y0);
-            self.gpu_kept.push((rect, mask, *d));
+            self.gpu_kept.push((rect, mask, *f));
         }
         if self.gpu_kept.is_empty() {
             self.gpu = Some(engine);
             return true;
         }
         self.gpu_dabs.clear();
-        for (_, _, d) in &self.gpu_kept {
-            self.gpu_dabs.push(crate::brush::gpu_ink::GpuDab::new(
-                d.x - ox as f64,
-                d.y - oy as f64,
-                brush_px(d.size),
-                d.angle,
-                d.strength,
-            ));
+        self.gpu_rows.clear();
+        for (_, _, f) in &self.gpu_kept {
+            self.gpu_dabs.push(match *f {
+                Footprint::Stamp(d) => {
+                    crate::brush::gpu_ink::GpuDab::new(d.x - ox as f64, d.y - oy as f64, brush_px(d.size), d.angle, d.strength, d.flow)
+                }
+                Footprint::Sweep { rect, first, .. } => {
+                    let rows = &self.sweep_rows[first..first + (rect.y1 - rect.y0) as usize];
+                    let at = self.gpu_rows.len();
+                    self.gpu_rows.extend(rows.iter().map(|r| [r[0] - ox, r[1] - ox, r[2] - ox, r[3] - ox]));
+                    crate::brush::gpu_ink::GpuDab::sweep(rect.y0 - oy, at, rows.len())
+                }
+            });
         }
 
         // Group consecutive dabs into compact chunks. A long pointer jump would otherwise be one
@@ -429,7 +563,7 @@ impl Dabs {
             let mut visit = |rect: &IRect, painted: &[u32], spans: &[u32]| {
                 write_back_spans(doc, rect, painted, spans);
             };
-            engine.run((ox, oy), &self.gpu_dabs, &self.gpu_chunks, st, &self.flow_lut, &mut visit)
+            engine.run((ox, oy), &self.gpu_dabs, &self.gpu_rows, &self.gpu_chunks, st, &self.flow_lut, &mut visit)
         };
 
         match result {
@@ -474,14 +608,7 @@ impl Dabs {
         coverage(st, &d, size, r, &mut self.mask, &mut cov);
 
         // Raise the stroke alpha under the stamp, remembering what changed on each row.
-        let flow = st.flow.clamp(0.01, 1.0) as f32;
-        if flow < 1.0 && (self.lut_key != st.spacing.to_bits() || self.flow_lut.is_empty()) {
-            // Closer stamps overlap more, so each is scaled to keep the build-up per distance
-            // the same whatever the spacing.
-            let k = (st.spacing / DEFAULT_SPACING).clamp(0.25, 25.0);
-            self.flow_lut = (0..1024).map(|i| (1.0 - (1.0 - i as f64 / 1023.0).powf(k)) as f32).collect();
-            self.lut_key = st.spacing.to_bits();
-        }
+        let flow = d.flow.clamp(0.01, 1.0) as f32;
         let mut alpha = std::mem::take(&mut self.alpha);
         alpha.clear();
         alpha.resize(bw * bh, 0.0);
@@ -556,6 +683,58 @@ impl Dabs {
         self.cov = cov;
         self.alpha = alpha;
         self.row_span = spans;
+        self.base = base;
+        self.out = out;
+    }
+}
+
+impl Dabs {
+    /// The CPU twin of a sweep on the GPU: raise the stroke alpha to full on its spans and
+    /// repaint the pixels that rose, from the pixels the stroke began on. Touches only the
+    /// pixels of the spans (the new ones), so a huge brush costs a thin strip per step.
+    fn sweep_cpu(&mut self, doc: &mut Doc, st: &BrushProgram, rect: IRect, first: usize) {
+        const FULL: u16 = 65535;
+        let paint = Paint::new(st.paint_mode, st.pixel, st.direct);
+        let opacity = st.alpha as f32 / 255.0;
+        let mut base = std::mem::take(&mut self.base);
+        let mut out = std::mem::take(&mut self.out);
+        for y in rect.y0..rect.y1 {
+            let row = self.sweep_rows[first + (y - rect.y0) as usize];
+            for (a, b) in [(row[0], row[1]), (row[2], row[3])] {
+                if a >= b {
+                    continue;
+                }
+                let (mut lo, mut hi) = (i32::MAX, i32::MIN);
+                let mut x = a;
+                while x < b {
+                    let tx = x / TILE;
+                    let seg_end = b.min((tx + 1) * TILE);
+                    let tile = self.acc[((y / TILE) * self.tw + tx) as usize]
+                        .get_or_insert_with(|| vec![0u16; (TILE * TILE) as usize].into_boxed_slice());
+                    let row0 = ((y % TILE) * TILE) as usize;
+                    for xx in x..seg_end {
+                        let slot = &mut tile[row0 + (xx % TILE) as usize];
+                        if *slot < FULL {
+                            *slot = FULL;
+                            lo = lo.min(xx);
+                            hi = hi.max(xx + 1);
+                        }
+                    }
+                    x = seg_end;
+                }
+                if lo >= hi {
+                    continue;
+                }
+                // Full stroke alpha: the same repaint as a stamp's (`stamp_cpu`).
+                let n = (hi - lo) as usize;
+                base.clear();
+                base.resize(n, 0);
+                doc.read_row(y, lo, &mut base, true);
+                out.clear();
+                out.extend(base.iter().map(|&p| if opacity < 0.001 { p } else { pack(paint.over(p, opacity)) }));
+                doc.write_row(y, lo, &out);
+            }
+        }
         self.base = base;
         self.out = out;
     }
@@ -648,7 +827,7 @@ mod tests {
 
     #[test]
     fn disabling_contour_smoothing_keeps_hard_edge_coverage_binary() {
-        let dab = Dab { x: 10.55, y: 10.5, size: 10.0, strength: 1.0, angle: 0.0 };
+        let dab = Dab { x: 10.55, y: 10.5, size: 10.0, strength: 1.0, angle: 0.0, flow: 1.0 };
         let rect = IRect { x0: 10, y0: 10, x1: 16, y1: 11 };
         for roundness in [0.5, 1.0] {
             let coverage_at_edge = |contour_smoothing| {

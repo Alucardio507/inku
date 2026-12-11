@@ -1,8 +1,7 @@
-//! A stroke in progress: the one object the canvas talks to (`add`, `begin_batch`/`end_batch`,
-//! `poll`, `finish`). It picks the engine and feeds it: small hard square and round brushes use
-//! swept integer shapes (`raster`), where the area between consecutive samples is filled exactly,
-//! with no gaps, and only newly swept pixels are written; everything else goes to the dab engine
-//! (`ink`), and the Blend tool to its own (`wet`).
+//! A stroke in progress: the one object the canvas talks to (`add_pen`, `begin_batch`/`end_batch`,
+//! `poll`, `finish`). The pen's samples go through the stroke's path (`path`), and what it hands
+//! on goes to the engine: the Blend tool's own (`wet`), or the ink engine (`ink`) for every
+//! other brush, which draws hard plain brushes as exact swept shapes and the rest as stamps.
 
 use super::gpu_wet::SmudgeGpu;
 use super::ink::Dabs;
@@ -11,20 +10,12 @@ use super::wet::{Smudge, SMUDGE_MAX_GPU};
 use super::wet::smear_step;
 use super::dynamics::Sample;
 use super::path::{Path, PenSample};
-use crate::{
-    doc::Doc,
-    raster::{IRect, RoundBrush},
-    brush::preset::SmudgeKind,
-    brush::program::BrushProgram,
-};
+use crate::{brush::preset::SmudgeKind, brush::program::BrushProgram, doc::Doc};
 
 pub struct Stroke {
     style: BrushProgram,
-    last: Option<IRect>,
+    /// The ink engine (None until the stroke draws something, and for the Blend tool).
     dabs: Option<Dabs>,
-    round: Option<RoundBrush>,
-    /// Scratch for the spans one sample paints (reused, so a sample allocates nothing).
-    spans: Vec<(i32, i32, i32)>,
     /// The blend tool's engine (None until the stroke has picked something up).
     smudge: Option<Smudge>,
     /// Inside `begin_batch`..`end_batch` GPU dabs are queued instead of stamped one by one.
@@ -50,10 +41,7 @@ impl Stroke {
     pub fn new(style: BrushProgram) -> Self {
         Self {
             style,
-            last: None,
             dabs: None,
-            round: None,
-            spans: Vec::new(),
             smudge: None,
             batching: false,
             gpu_capture: false,
@@ -166,6 +154,12 @@ impl Stroke {
         dabs.add(doc, st, x, y, s);
     }
 
+    /// Is the ink engine on the GPU (tests)?
+    #[cfg(test)]
+    pub fn on_gpu(&self) -> bool {
+        self.dabs.as_ref().is_some_and(|d| d.gpu.is_some())
+    }
+
     pub fn style(&self) -> BrushProgram {
         self.style
     }
@@ -174,9 +168,6 @@ impl Stroke {
     /// transition is swept continuously; call `restamp` to show a new size without waiting for
     /// the pointer to move.
     pub fn set_style(&mut self, style: BrushProgram) {
-        if self.style.roundness != style.roundness {
-            self.round = None;
-        }
         self.style = style;
     }
 
@@ -246,43 +237,7 @@ impl Stroke {
             self.add_blend(doc, x, y, &sample);
             return;
         }
-        // Select the GPU dab engine once at stroke start. Keeping the choice stable avoids
-        // switching raster semantics halfway through a pressure ramp.
-        let stamp_size = brush_px(st.width(&sample));
-        let gpu_stroke = self.dabs.is_some()
-            || (self.last.is_none()
-                && self.round.is_none()
-                && stamp_size >= crate::brush::gpu_ink::min_gpu_brush_size()
-                && gpu_allowed());
-        if gpu_stroke {
-            self.add_dab(doc, &st, x, y, &sample);
-            return;
-        }
-        if st.is_hard_round() {
-            let r = IRect::square(x, y, stamp_size);
-            if self.last == Some(r) {
-                return; // would change nothing
-            }
-            let (w, h) = (doc.width(), doc.height());
-            let brush = self.round.get_or_insert_with(|| RoundBrush::new(st.roundness));
-            self.spans.clear();
-            brush.sweep(self.last, r, w, h, &mut self.spans);
-            doc.paint_alpha(&self.spans, st.ink());
-            self.last = Some(r);
-            return;
-        }
-        if !st.is_plain_square() {
-            self.add_dab(doc, &st, x, y, &sample);
-            return;
-        }
-        let ink = st.ink();
-        let r = IRect::square(x, y, brush_px(st.width(&sample)));
-        match self.last {
-            None => doc.fill_rect(r, ink),
-            Some(prev) if prev == r => return, // would change nothing
-            Some(prev) => doc.extend_hull(prev, r, ink), // `prev` is already on the canvas
-        }
-        self.last = Some(r);
+        self.add_dab(doc, &st, x, y, &sample);
     }
 
     /// The Blend tool. On pointer-down the brush picks up the pixels under it (nothing is

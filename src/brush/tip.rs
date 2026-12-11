@@ -106,6 +106,8 @@ pub(super) struct Dab {
     pub(super) strength: f64,
     /// How far the footprint is turned (radians, clockwise on the canvas). 0 = upright.
     pub(super) angle: f64,
+    /// This stamp's flow (0.01..=1): how much it builds up the stroke alpha (see `ink`).
+    pub(super) flow: f64,
 }
 
 // ---- brush footprint --------------------------------------------------------------------------
@@ -375,7 +377,7 @@ mod tests {
 
     #[test]
     fn dab_rect_is_clipped_to_the_canvas_and_empty_when_off_canvas() {
-        let on_edge = Dab { x: 0.0, y: 0.0, size: 40.0, strength: 1.0, angle: 0.0 };
+        let on_edge = Dab { x: 0.0, y: 0.0, size: 40.0, strength: 1.0, angle: 0.0, flow: 1.0 };
         assert_eq!(dab_rect(&on_edge, 40, 100, 100), Some(IRect { x0: 0, y0: 0, x1: 20, y1: 20 }));
         let outside = Dab { x: -100.0, ..on_edge };
         assert_eq!(dab_rect(&outside, 40, 100, 100), None);

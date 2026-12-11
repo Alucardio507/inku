@@ -1,6 +1,6 @@
 //! Brush dynamics: what the pen does (sensors) shaping what the brush does (targets).
 //!
-//! Each target (size, opacity, angle, the Blend tool's pickup, length and colour load) has one `Binding`:
+//! Each target (size, opacity, flow, angle, the Blend tool's pickup, length and colour load) has one `Binding`:
 //! an on/off switch, an output range, and up to `MAX_INPUTS` inputs. An input is a sensor read
 //! through a response curve, giving 0..=1; several inputs multiply. The binding's value is then
 //! `lo + (hi - lo) * response`, with (lo, hi) its range. A binding that is off keeps its range and
@@ -363,6 +363,8 @@ pub struct Dynamics {
     pub size: Binding,
     /// A fraction of the opacity setting.
     pub opacity: Binding,
+    /// A fraction of the flow setting (how much each stamp builds up).
+    pub flow: Binding,
     /// The footprint's turn, in turns (0..=1 is a full circle), added to the brush's direction
     /// (upright, random or following the stroke). For a footprint that is not a circle.
     pub angle: Binding,
@@ -379,6 +381,7 @@ impl Default for Dynamics {
         Dynamics {
             size: Binding::pressure(true, None),
             opacity: Binding::pressure(false, Some((0.1, 1.0))),
+            flow: Binding::pressure(false, Some((0.1, 1.0))),
             // Switched on, the footprint turns with the way the pen leans.
             angle: Binding { enabled: false, range: Some((0.0, 1.0)), inputs: Inputs::new(&[Input { sensor: Sensor::Azimuth, curve: Curve::Linear }]) },
             pickup: Binding::pressure(false, Some((0.2, 1.0))),
@@ -393,6 +396,7 @@ impl Dynamics {
         Dynamics {
             size: self.size.sanitized(),
             opacity: self.opacity.sanitized(),
+            flow: self.flow.sanitized(),
             angle: self.angle.sanitized(),
             pickup: self.pickup.sanitized(),
             length: self.length.sanitized(),

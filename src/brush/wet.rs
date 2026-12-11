@@ -1109,7 +1109,7 @@ impl Smudge {
         let half = self.size as f64 * 0.5;
         let circle = st.roundness >= 1.0;
         if !circle {
-            let d = Dab { x, y, size: self.size as f64, strength: 1.0, angle: 0.0 };
+            let d = Dab { x, y, size: self.size as f64, strength: 1.0, angle: 0.0, flow: 1.0 };
             coverage(st, &d, self.size, fp, &mut self.mask, &mut self.cov);
         }
 

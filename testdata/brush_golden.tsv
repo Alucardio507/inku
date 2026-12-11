@@ -1,9 +1,11 @@
 # Brush reference pictures (see src/brush/golden.rs). Re-record: INKU_BLESS=1 cargo test brush::golden
 pen-square-s	65f0ba61c627c116	11369
 pen-square-l	b678485f70223ae3	31454
+pen-square-xl	6b7083d79af8e784	61121
 pen-square-smooth	fcbac507ccda47d5	21568
 pen-round-hard-s	8e78cf57662a44b4	8460
 pen-round-hard-l	b8d0c20967ecfd77	24284
+pen-round-hard-xl	fff8110935733af4	58465
 pen-round-smooth	6b6a4b67b9a5bde2	16323
 pen-rounded-soft	b3c3a6333f653153	17960
 pen-round-soft-flow	a4b0c1e0a89bec5c	15034
@@ -19,6 +21,7 @@ pen-direct	3f9d7009e363b014	15769
 pen-follow	a62d070e187e7b35	16913
 pen-taper-in	ee6e1ec925d80fa2	15205
 pen-curve-opacity	ab4d31b3160440ff	16246
+pen-flow-pressure	341277440a2f81ad	23167
 pen-curve-path	2b0d0f538d754e0b	16558
 pen-stabilised	34799c58f8f8036d	15923
 pen-square-turning	7fd1fa6cd2b651da	24463

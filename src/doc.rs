@@ -40,7 +40,9 @@
 //!     not darken where it crosses itself (the way Procreate, Krita and Photoshop behave).
 //!     Full opacity skips all of this and stays the plain fill it always was.
 
-use crate::raster::{hull_rows, IRect};
+use crate::raster::IRect;
+#[cfg(test)]
+use crate::raster::hull_rows;
 use crate::tool::{pixel, Ink};
 use crate::select::Selection;
 use crate::geometry::Xf;
@@ -883,8 +885,6 @@ pub struct Doc {
     pushes: u64,
     logged: u64,
     run_buf: Vec<(i32, i32)>,
-    /// Scratch for `extend_hull` / selection clipping (reused, so a stroke allocates nothing).
-    span_buf: Vec<Span>,
     clip_buf: Vec<Span>,
 }
 
@@ -911,7 +911,6 @@ impl Doc {
             pushes: 0,
             logged: 0,
             run_buf: Vec::new(),
-            span_buf: Vec::new(),
             clip_buf: Vec::new(),
         }
     }
@@ -1222,7 +1221,7 @@ impl Doc {
         }
     }
 
-    /// Fill everything swept between squares `a` and `b`. (Strokes use `extend_hull`; this is
+    /// Fill everything swept between squares `a` and `b`. (Strokes use `raster::square_sweep`; this is
     /// the plain version the tests compare it against.)
     #[cfg(test)]
     pub fn fill_hull(&mut self, a: IRect, b: IRect, ink: impl Into<Ink>) {
@@ -1231,46 +1230,13 @@ impl Doc {
     }
 
     /// Like `fill_hull`, for a stroke whose square `a` is already painted with `ink`: only the
-    /// pixels the move to `b` adds are written. With a huge brush this is the difference
-    /// between touching a thin strip and rewriting (and re-uploading) the whole canvas for
-    /// every single input sample.
-    /// Paints `pixel` at strength `alpha` on `spans` ((row, x0, x1), sorted by row, inside the
-    /// canvas), on selected pixels only if there is a selection. Like every stroke write, a
-    /// translucent one mixes from the pixels as they were before the stroke, so painting a pixel
-    /// again leaves it as painting it once at the new strength.
-    pub fn paint_alpha(&mut self, spans: &[(i32, i32, i32)], ink: Ink) {
-        self.paint_clipped(spans, ink);
-    }
-
+    /// pixels the move to `b` adds (`raster::square_sweep`, what strokes use) are written. The
+    /// tests check it paints the same picture as `fill_hull`.
+    #[cfg(test)]
     pub fn extend_hull(&mut self, a: IRect, b: IRect, ink: impl Into<Ink>) {
-        let ink: Ink = ink.into();
-        let (cw, ch) = (self.w, self.h);
-        let mut spans = std::mem::take(&mut self.span_buf);
-        spans.clear();
-        hull_rows(a, b, |y, x0, x1| {
-            if y < 0 || y >= ch {
-                return;
-            }
-            let mut push = |x0: i32, x1: i32| {
-                let (x0, x1) = (x0.max(0), x1.min(cw));
-                if x0 < x1 {
-                    spans.push((y, x0, x1));
-                }
-            };
-            if y >= a.y0 && y < a.y1 {
-                // The sweep contains `a`: skip its span, keep what lies left and right of it.
-                if x0 < a.x0 {
-                    push(x0, a.x0);
-                }
-                if x1 > a.x1 {
-                    push(a.x1, x1);
-                }
-            } else {
-                push(x0, x1);
-            }
-        });
-        self.paint_clipped(&spans, ink);
-        self.span_buf = spans;
+        let mut spans = Vec::new();
+        crate::raster::square_sweep(Some(a), b, self.w, self.h, &mut spans);
+        self.paint_clipped(&spans, ink.into());
     }
 
     /// Paints `ink` on pixels x in [xa, xb) of row `y`, but only the selected ones when there is
