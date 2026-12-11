@@ -610,9 +610,9 @@ fn frames_are_fenced_on_the_shared_image() {
         let size = 2048.0 + round as f32;
         let view = FrameView { size: (size, size), scale: 1.0, turn: (1.0, 0.0), flip: (1.0, 1.0), linear: false };
         let texture = canvas.render(view, &frame).expect("composite");
-        let done = Arc::new(AtomicBool::new(false));
-        let flag = done.clone();
-        canvas.context.queue.on_submitted_work_done(move || flag.store(true, Ordering::Release));
+        // This frame's own submission: other tests share the queue, so "all work submitted so far"
+        // (`on_submitted_work_done`) may include theirs, which the frame's fence rightly ignores.
+        let submission = canvas.fence.previous.clone().expect("a fenced frame keeps its submission");
         let index = canvas.targets.iter().position(|t| t.busy.load(Ordering::Acquire) && t.width == texture.width() as u32).unwrap();
         // What a reader gets from the dmabuf: its write fences.
         #[repr(C)]
@@ -626,9 +626,9 @@ fn frames_are_fenced_on_the_shared_image() {
         let sync = unsafe { OwnedFd::from_raw_fd(request.fd) };
         let mut poll = libc::pollfd { fd: sync.as_raw_fd(), events: libc::POLLIN, revents: 0 };
         assert!(unsafe { libc::poll(&mut poll, 1, 2000) } > 0, "the frame's fence never fired");
-        // Fired: the frame's submissions are complete (wgpu sees them done without waiting).
-        let _ = canvas.context.device.poll(wgpu::PollType::Poll);
-        assert!(done.load(Ordering::Acquire), "the fence fired before the frame's GPU work was done");
+        // Fired: the frame's submission is complete (wgpu sees it done without waiting).
+        let done = canvas.context.device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: Some(std::time::Duration::ZERO) });
+        assert!(done.is_ok(), "the fence fired before the frame's GPU work was done");
         let pixels = canvas.read_target(index);
         let at = |x: usize, y: usize| &pixels[(y * size as usize + x) * 4..(y * size as usize + x) * 4 + 4];
         assert_eq!(at(1000, 1000), &[10, 200, 30, 255]);
