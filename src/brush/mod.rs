@@ -1,0 +1,27 @@
+//! Brushes: everything between a pen sample and the pixels it changes.
+//!
+//!   * `stroke`  the stroke in progress (what the canvas talks to) and the choice of engine
+//!   * `tip`     the footprint: which pixels one stamp covers and how much (shape maths, masks)
+//!   * `ink`     the dab engine: stamps along the path, stroke alpha, repaint in the blend mode
+//!   * `wet`     the Blend tool: carried paint that is picked up, slid along and laid down
+//!   * `mix`     the colour spaces the Blend tool mixes in
+//!   * `gpu_ink`, `gpu_wet`  the GPU kernels of `ink` and `wet` (the CPU code is their reference)
+//!   * `golden`  reference pictures every engine change is checked against (tests only)
+//!
+//! The pixel maths shared with the rest of the app (blend modes, quantising) is in `blend.rs`;
+//! the exact swept shapes of small hard brushes in `raster.rs`.
+
+pub(crate) mod gpu_ink;
+pub(crate) mod gpu_wet;
+mod ink;
+pub(crate) mod mix;
+mod stroke;
+pub(crate) mod tip;
+mod wet;
+
+#[cfg(test)]
+mod golden;
+
+#[cfg(test)]
+pub(crate) use stroke::force_gpu_for_tests;
+pub(crate) use stroke::Stroke;

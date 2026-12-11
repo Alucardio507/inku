@@ -21,8 +21,9 @@ use crate::{
     doc::{self, Clip, LayerInfo, LayerStack, LiftError},
     raster::{round_outline, IRect},
     select::Selection,
-    stroke::Stroke,
-    tool::{brush_px, BrushOpts, Settings, Style, Tool, MIN_OPACITY},
+    brush::Stroke,
+    brush::tip::brush_px,
+    tool::{BrushOpts, Settings, Style, Tool, MIN_OPACITY},
     transform::{Drag, Handle, Hit, Transform, Xf},
     view::{View, MAX_ZOOM},
 };

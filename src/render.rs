@@ -446,15 +446,15 @@ fn build_tiles_inner(jobs: &[Job]) -> (Vec<Vec<u32>>, bool) {
         // Interior tiles' pictures are put together straight in the GPU's upload memory; only
         // canvas-edge tiles (their outside repeats the edge pixels) are built here first.
         let edges: Vec<Option<Vec<u32>>> = jobs.iter().map(|job| job.on_border().then(|| job.picture())).collect();
-        let inputs: Vec<crate::gpu::TileSource> = jobs
+        let inputs: Vec<crate::gpu_mip::TileSource> = jobs
             .iter()
             .zip(&edges)
             .map(|(job, edge)| match edge {
-                Some(p) => crate::gpu::TileSource::Pixels(p),
-                None => crate::gpu::TileSource::Window(&job.pixels),
+                Some(p) => crate::gpu_mip::TileSource::Pixels(p),
+                None => crate::gpu_mip::TileSource::Window(&job.pixels),
             })
             .collect();
-        if let Some(outputs) = crate::gpu::lanczos3_downsample_tiles(&inputs, factor as u32) {
+        if let Some(outputs) = crate::gpu_mip::lanczos3_downsample_tiles(&inputs, factor as u32) {
             if outputs.len() == jobs.len() {
                 return (outputs, true);
             }
@@ -701,7 +701,7 @@ impl TileTextureCache {
     /// readback (their gutters are clamped copies of the edge, which the CPU path rebuilds).
     /// `smooth`: the canvas's filter now. Tiles are keyed with it, as the next pass will look for
     /// them, even if the last pass still ran with the other filter (it just changed).
-    pub(crate) fn gpu_apply_brush(&mut self, stack: &mut LayerStack, layer_index: usize, outputs: Vec<crate::gpu::BrushOutput>, smooth: bool) {
+    pub(crate) fn gpu_apply_brush(&mut self, stack: &mut LayerStack, layer_index: usize, outputs: Vec<crate::brush::gpu_ink::BrushOutput>, smooth: bool) {
         let Some(layer_id) = stack.layer_id(layer_index) else { return };
         if outputs.is_empty() || self.gpu.as_ref().is_none_or(|g| !g.can_scatter()) {
             return;
@@ -1396,12 +1396,12 @@ impl TileTextureCache {
             // Interior tiles' pictures are put together in the GPU's upload memory; canvas-edge
             // tiles repeat their edge pixels into the gutter first (as on the CPU path).
             let edges: Vec<Option<Vec<u32>>> = group.iter().map(|job| job.on_border().then(|| job.picture())).collect();
-            let tiles: Vec<crate::gpu::TileSource> = group
+            let tiles: Vec<crate::gpu_mip::TileSource> = group
                 .iter()
                 .zip(&edges)
                 .map(|(job, edge)| match edge {
-                    Some(p) => crate::gpu::TileSource::Pixels(p),
-                    None => crate::gpu::TileSource::Window(&job.pixels),
+                    Some(p) => crate::gpu_mip::TileSource::Pixels(p),
+                    None => crate::gpu_mip::TileSource::Window(&job.pixels),
                 })
                 .collect();
             if !gpu.reduce_into(&slots, &tiles, factor as u32, smooth) {
@@ -1714,7 +1714,7 @@ impl TileTextureCache {
             0
         };
         let ring = ring.clamp(0, 8);
-        self.gpu_ok = smooth && crate::gpu::supports_lanczos3();
+        self.gpu_ok = smooth && crate::gpu_mip::supports_lanczos3();
         let gpu_mips = self.gpu_flag(smooth, mip_factor);
         self.update_residency(stack, smooth);
         let signature = VisibleSignature {
@@ -2606,7 +2606,7 @@ mod tests {
     }
 
     /// A GPU stroke's output: `colour` over every pixel of `rect` (one chunk, full spans).
-    fn brush_output(rect: IRect, colour: u32) -> crate::gpu::BrushOutput {
+    fn brush_output(rect: IRect, colour: u32) -> crate::brush::gpu_ink::BrushOutput {
         let context = crate::gpu::shared_context().expect("a GPU");
         let (w, h) = (rect.x1 - rect.x0, rect.y1 - rect.y0);
         let mut words = vec![colour; (w * h) as usize];
@@ -2621,9 +2621,9 @@ mod tests {
             mapped_at_creation: false,
         });
         context.queue.write_buffer(&buffer, 0, doc::as_bytes(&words));
-        crate::gpu::BrushOutput {
+        crate::brush::gpu_ink::BrushOutput {
             buffer,
-            chunks: vec![crate::gpu::OutputChunk { rect, painted_word: 0, span_word, span_x0: rect.x0 }],
+            chunks: vec![crate::brush::gpu_ink::OutputChunk { rect, painted_word: 0, span_word, span_x0: rect.x0 }],
         }
     }
 

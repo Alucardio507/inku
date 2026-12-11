@@ -8,8 +8,10 @@
 //! sessions; "Reset" brings the tool back to its defaults.
 
 use crate::canvas::InkCanvas;
-use crate::blend::{BlendMode, MixSpace};
-use crate::tool::{dab_coverage, BrushDirection, BrushOpts, SmudgeKind, Tool, MIN_SPACING};
+use crate::blend::BlendMode;
+use crate::brush::mix::MixSpace;
+use crate::brush::tip::dab_coverage;
+use crate::tool::{BrushDirection, BrushOpts, SmudgeKind, Tool, MIN_SPACING};
 use gtk4 as gtk;
 use gtk::{cairo, gdk, prelude::*};
 use std::cell::{Cell, RefCell};

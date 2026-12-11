@@ -3,7 +3,8 @@
 //! Tools are plain data. The dock (dock.rs) only picks a `Tool` and edits its `Settings`;
 //! nothing else in the app needs to change.
 
-use crate::blend::{BlendMode, MixSpace};
+use crate::blend::BlendMode;
+use crate::brush::mix::MixSpace;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
@@ -509,96 +510,6 @@ impl Style {
     }
 }
 
-/// Below this roundness the square's separable profile is blended towards the rounded
-/// superellipse's Euclidean-distance profile. This keeps the square's corners soft without
-/// introducing the diagonal creases that a radial fade over a max-norm produces.
-const SQUARE_FALLOFF_BLEND: f64 = 0.5;
-
-/// Approximate the Euclidean distance from an interior point to a superellipse boundary.
-/// The first-order signed-distance estimate `(1 - d) / |grad(d)|` is exact for circles and
-/// very accurate near the outline for intermediate superellipses. Unlike `1 - d` alone, it
-/// measures feather width in screen-space pixels rather than in the shape's non-Euclidean norm.
-#[inline]
-fn superellipse_edge_distance(au: f64, av: f64, roundness: f64, d: f64) -> f64 {
-    if d <= 1e-12 {
-        return 1.0;
-    }
-    let p = 2.0 / roundness.clamp(1e-6, 1.0);
-    // Divide by d before exponentiating; both ratios are in [0, 1], even for very square tips.
-    let q = 2.0 * p - 2.0;
-    let grad = ((au / d).powf(q) + (av / d).powf(q)).sqrt();
-    if grad <= 1e-12 { 1.0 } else { ((1.0 - d) / grad).clamp(0.0, 1.0) }
-}
-
-/// How much of a dab covers the point (u, v) of its footprint, where -1..=1 spans the footprint
-/// both ways. Roundness 0 is a square, 1 a circle, and intermediate values are superellipses.
-/// Hardness 1 is a hard edge; lower values fade over a constant *screen-space distance* from the
-/// outline. The square blends from a separable per-axis fade to the superellipse distance field;
-/// this avoids the star-shaped diagonal ridges that appear when a square-ish brush is feathered
-/// using only its implicit superellipse radius.
-pub fn dab_coverage(u: f64, v: f64, roundness: f64, hardness: f64) -> f64 {
-    let (au, av) = (u.abs(), v.abs());
-    let roundness = roundness.clamp(0.0, 1.0);
-
-    // Implicit radius of the actual footprint. Use a scaled evaluation to avoid underflow for
-    // roundness values close to zero (large superellipse exponents).
-    let d = if roundness <= 0.0 {
-        au.max(av)
-    } else if roundness >= 1.0 {
-        au.hypot(av)
-    } else {
-        let p = 2.0 / roundness;
-        let m = au.max(av);
-        if m <= 1e-12 {
-            0.0
-        } else {
-            m * ((au / m).powf(p) + (av / m).powf(p)).powf(1.0 / p)
-        }
-    };
-
-    if d > 1.0 {
-        return 0.0;
-    }
-    if hardness >= 1.0 {
-        return 1.0;
-    }
-
-    // Width of the feather in half-brush units (1 = it starts at the centre).
-    let w = 1.0 - hardness.clamp(0.0, 0.999);
-    let distance = if roundness <= 0.0 {
-        1.0
-    } else {
-        superellipse_edge_distance(au, av, roundness, d)
-    };
-    let rounded = soft_edge(distance / w);
-
-    if roundness >= SQUARE_FALLOFF_BLEND {
-        return rounded;
-    }
-
-    let separable = soft_edge((1.0 - au) / w) * soft_edge((1.0 - av) / w);
-    if roundness <= 0.0 {
-        return separable;
-    }
-    let t = (roundness / SQUARE_FALLOFF_BLEND).clamp(0.0, 1.0);
-    let blend = t * t * (3.0 - 2.0 * t);
-    separable + (rounded - separable) * blend
-}
-
-/// The soft brush's profile: 0 at the edge (`t` = 0) rising to 1 (`t` >= 1). A quintic
-/// "smootherstep", whose slope *and* curvature vanish at both ends, so the edge melts into the
-/// background and the core has no visible rim (smoothstep's kink at the edge reads as a halo).
-#[inline]
-pub fn soft_edge(t: f64) -> f64 {
-    let t = t.clamp(0.0, 1.0);
-    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
-}
-
-/// The brush is a whole-pixel square; strokes and cursor both use this.
-pub fn brush_px(width: f64) -> i32 {
-    (width.round() as i32).max(1)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -733,73 +644,6 @@ mod tests {
         }
         // the blend tool ignores it
         assert!(!Tool::Blend.style().with_brush(&BrushOpts { roundness: 0.0, direction: BrushDirection::Random, ..BrushOpts::default() }).turns());
-    }
-
-    #[test]
-    fn dab_shapes() {
-        // the square holds its corners, the circle does not
-        assert_eq!(dab_coverage(0.9, 0.9, 0.0, 1.0), 1.0);
-        assert_eq!(dab_coverage(0.9, 0.9, 1.0, 1.0), 0.0);
-        assert_eq!(dab_coverage(0.0, 0.0, 1.0, 1.0), 1.0);
-        assert_eq!(dab_coverage(1.1, 0.0, 0.5, 1.0), 0.0);
-        // a rounded square is in between
-        assert_eq!(dab_coverage(0.8, 0.8, 0.5, 1.0), 1.0);
-        assert_eq!(dab_coverage(0.95, 0.95, 0.5, 1.0), 0.0);
-        // soft: full in the middle, fading to nothing at the edge
-        let fade: Vec<f64> = [0.0, 0.25, 0.5, 0.75, 0.99].iter().map(|&u| dab_coverage(u, 0.0, 1.0, 0.0)).collect();
-        assert_eq!(fade[0], 1.0);
-        assert!(fade.windows(2).all(|w| w[0] > w[1]) && fade[4] < 0.01, "{fade:?}");
-        // a harder brush stays full for longer
-        assert_eq!(dab_coverage(0.5, 0.0, 1.0, 0.6), 1.0);
-        assert!(dab_coverage(0.8, 0.0, 1.0, 0.6) < 1.0);
-    }
-
-    #[test]
-    fn a_soft_square_is_a_square_not_a_star() {
-        // Fully soft square: full in the middle, a smooth fade, symmetric in both axes.
-        assert_eq!(dab_coverage(0.0, 0.0, 0.0, 0.0), 1.0);
-        assert!((dab_coverage(0.3, 0.7, 0.0, 0.0) - dab_coverage(0.7, 0.3, 0.0, 0.0)).abs() < 1e-12);
-        // The fade is the product of the two per-axis fades (this is what removes the diagonal
-        // creases of a fade by `max(|u|, |v|)`).
-        let f = |t: f64| soft_edge(1.0 - t);
-        for &(u, v) in &[(0.2, 0.2), (0.5, 0.5), (0.6, 0.3), (0.8, 0.8)] {
-            let got = dab_coverage(u, v, 0.0, 0.0);
-            assert!((got - f(u) * f(v)).abs() < 1e-12, "({u}, {v}): {got}");
-        }
-        // No crease: crossing the diagonal, the coverage has no kink (second difference small
-        // compared to the slope), where the old pyramid flipped its gradient direction.
-        let (a, h) = (0.5, 0.01);
-        let s = |du: f64| dab_coverage(a + du, a - du, 0.0, 0.0);
-        let kink = (s(h) - 2.0 * s(0.0) + s(-h)).abs();
-        assert!(kink < 0.01, "{kink}");
-        // Corners stay inside the square outline, and coverage is zero just outside it.
-        assert!(dab_coverage(0.95, 0.95, 0.0, 0.0) < dab_coverage(0.95, 0.0, 0.0, 0.0));
-        assert_eq!(dab_coverage(1.01, 0.0, 0.0, 0.0), 0.0);
-        // A nearly hard soft square still has the hard square's corners.
-        assert!(dab_coverage(0.9, 0.9, 0.0, 0.95) > 0.9);
-        // Every roundness is continuous: no jump between the separable and the radial fade.
-        let mut prev = dab_coverage(0.6, 0.6, 0.0, 0.3);
-        for i in 1..=100 {
-            let r = i as f64 / 100.0;
-            let c = dab_coverage(0.6, 0.6, r, 0.3);
-            assert!((c - prev).abs() < 0.1, "roundness {r}: {prev} -> {c}");
-            prev = c;
-        }
-    }
-
-    #[test]
-    fn rounded_square_soft_falloff_has_no_diagonal_star_ridges() {
-        for roundness in [0.1, 0.2, 0.35, 0.49, 0.5, 0.65, 0.8, 0.95] {
-            for hardness in [0.0, 0.25, 0.6] {
-                let (a, h) = (0.58, 0.005);
-                let along_diagonal = |offset: f64| {
-                    dab_coverage(a + offset, a - offset, roundness, hardness)
-                };
-                let centre = along_diagonal(0.0);
-                let kink = (along_diagonal(h) - 2.0 * centre + along_diagonal(-h)).abs();
-                assert!(kink < 0.025, "roundness {roundness}, hardness {hardness}: {kink}");
-            }
-        }
     }
 
     #[test]

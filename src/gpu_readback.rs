@@ -1,18 +1,47 @@
 //! Results of GPU submits coming back to the CPU without stalling it: each submit copies its
 //! results into a staging buffer of its own, which is mapped straight away; `collect` hands the
 //! finished ones over in submit order and recycles their buffers. Shared by the brush engine
-//! (`gpu`) and the Blend tool (`gpu_smudge`); `P` is what each keeps about a submit to read its
+//! (`brush::gpu_ink`) and the Blend tool (`brush::gpu_wet`); `P` is what each keeps about a submit to read its
 //! results.
 
 use std::{
     collections::VecDeque,
     sync::{
         Arc,
+        OnceLock,
         atomic::{AtomicU8, Ordering},
     },
 };
 
-use crate::gpu::{Collect, MAX_IN_FLIGHT};
+/// Brush submits whose readback may still be on its way before the CPU blocks on the GPU. The
+/// stroke alpha never leaves the device, so nothing a later submit computes depends on an
+/// earlier readback: the results are only the *output* path, and can lag behind safely.
+pub(crate) const MAX_IN_FLIGHT: usize = 3;
+
+/// Whether brush readbacks are pipelined (the default). `INKU_BRUSH_SYNC=1` makes every pointer
+/// event wait for its own results again, for comparing latency or debugging a driver.
+pub(crate) fn async_readback_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("INKU_BRUSH_SYNC").is_ok_and(|v| {
+            let v = v.trim();
+            !v.is_empty() && v != "0"
+        })
+    })
+}
+
+/// How hard [`GpuBrushEngine::collect`] works to bring finished brush results home.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Collect {
+    /// Apply what has already finished, in submit order. Never waits.
+    Ready,
+    /// Like `Ready`, but wait for the device if more than `MAX_IN_FLIGHT` submits are
+    /// outstanding (back-pressure, so a slow GPU cannot queue unbounded work and memory).
+    Throttle,
+    /// Wait for everything outstanding. The end of a stroke, and failure recovery.
+    All,
+}
+
 
 /// Give up on a readback that has not completed after this many 100 us sleeps (about 2 s).
 const STALL_LIMIT: u32 = 20_000;

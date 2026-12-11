@@ -73,6 +73,7 @@ mod backdrop;
 mod bench;
 mod bench_stats;
 mod blend;
+mod brush;
 mod brushmenu;
 mod calc;
 mod canvas;
@@ -87,9 +88,9 @@ mod geometry;
 mod gpu;
 mod gpu_canvas;
 mod gpu_fx;
+mod gpu_mip;
 mod gpu_readback;
 mod gpu_util;
-mod gpu_smudge;
 mod io;
 mod log;
 mod names;
@@ -101,7 +102,6 @@ mod raster;
 mod render;
 mod select;
 mod settings;
-mod stroke;
 mod thumb;
 mod tool;
 mod transform;
@@ -2249,7 +2249,7 @@ fn build_ui(gtk_app: &gtk::Application) {
         glib::timeout_add_local(Duration::from_millis(35), move || {
             let Some(app) = weak.upgrade() else { return glib::ControlFlow::Break };
             if crate::gpu::initialization_finished() {
-                if crate::gpu::supports_lanczos3() {
+                if crate::gpu_mip::supports_lanczos3() {
                     app.canvas.queue_draw();
                 }
                 glib::ControlFlow::Break

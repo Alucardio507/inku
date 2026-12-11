@@ -7,8 +7,8 @@ Keep the hand-written part under 20 lines. Only the map is auto-generated (`scri
 - Read the map first; open only the files the task needs. Every file starts with a `//!` header (`head -20`).
 - Files over ~1500L: `grep -n "fn name"`, then read a line range. Never cat them.
 - `gtk` tag = needs GTK. Untagged = GTK-free (`gpu*` still need a GPU device). Tests are inline `#[cfg(test)]`, no tests/ dir.
-- CPU reference twins: gpu_fx↔effects, gpu↔stroke (dabs), gpu_smudge↔stroke::Smudge. Change both.
-- WGSL shaders are inline `const ..._WGSL` strings in `gpu*.rs` (+ `gpu_canvas/selection.rs`).
+- CPU reference twins: gpu_fx↔effects, brush/gpu_ink↔brush/ink (dabs), brush/gpu_wet↔brush/wet. Change both.
+- WGSL shaders are inline `const ..._WGSL` strings in `gpu*.rs`, `brush/gpu_*.rs` (+ `gpu_canvas/selection.rs`).
 - Build/test: `cargo build`, `cargo test` (dev is opt-level 3). Needs GTK >= 4.16 + libjxl (Nix `flake.nix`).
 - Env: `INKU_GPU=0` CPU brush, `INKU_BLEND_CPU=1` CPU blend, `INKU_GPU_CANVAS=0` no GPU compositor, `INKU_GPU_FENCE=0` CPU waits for each frame (no dmabuf fence), `INKU_FULL_RESIDENCY=0` tiled residency only.
 - Perf/rendering changes: `scripts/bench.sh -b HEAD [scenarios]` (A/B vs HEAD: 3 interleaved pinned runs a side; `-U` capped+uncapped, `-B 'K=V'` A/B an env flag, `-p` plan, `-l` list, `-h` all). Prints only the verdict; the rest stays in its session dir (`results.tsv`, `compare.tsv`, `frames/`, shot diffs): grep it, never cat. Details: `head -70 src/bench.rs`.
@@ -19,15 +19,24 @@ Keep the hand-written part under 20 lines. Only the map is auto-generated (`scri
 backdrop.rs 1059L gtk The living background behind the canvas: soft blobs in the drawing's
 bench.rs 2230L gtk Scripted benchmark: drives the real canvas on the real frame clock
 bench_stats.rs 1044L Benchmark results as data (GTK-free): the `results.tsv` the scripted
-blend.rs 744L The pixel maths of the brush engines: blend modes, quantising
-brushmenu.rs 1006L gtk The brush editor: right-click the brush button in the dock
+blend.rs 514L The pixel maths of the brush engines: blend modes and quantising (the
+brush/golden.rs 255L gtk Brush reference pictures: the safety net for reworking the brush
+brush/gpu_ink.rs 1289L GPU brush rasterisation and compositing
+brush/gpu_wet.rs 1204L The Blend tool on the GPU
+brush/ink.rs 948L The dab engine: every brush that is not a swept shape and not the Blend
+brushmenu.rs 1008L gtk The brush editor: right-click the brush button in the dock
+brush/mix.rs 245L The colour spaces the Blend tool mixes in (`MixSpace`): a pixel
+brush/mod.rs 27L Brushes: everything between a pen sample and the pixels it changes
+brush/stroke.rs 282L A stroke in progress: the one object the canvas talks to (`add`
+brush/tip.rs 394L The brush footprint: which pixels one stamp covers and how much
+brush/wet.rs 1788L The Blend tool's engine (`Smudge`)
 calc.rs 146L A tiny calculator for number fields (as in Krita): type `1024*2`
-canvas.rs 6754L gtk The canvas widget: GPU rendering + all pointer input
+canvas.rs 6813L gtk The canvas widget: GPU rendering + all pointer input
 color_math.rs 96L UI-independent colour conversion routines shared by the document engine
 color.rs 2141L gtk Colour choice: an OKLCH wheel, a hue ring with a lightness/chroma
 compute.rs 208L The application's single bounded CPU execution pool
-dock.rs 2868L gtk The tool dock: a small panel at one edge of the window that stays out
-doc.rs 5036L The document: a sparse grid of pixel tiles plus patch-based undo/redo
+dock.rs 2878L gtk The tool dock: a small panel at one edge of the window that stays out
+doc.rs 5050L The document: a sparse grid of pixel tiles plus patch-based undo/redo
 effects/ascii.rs 368L ASCII art: the layer redrawn as a grid of text characters, one per
 effects/more.rs 1171L The rest of the effects: colour adjustments, a palette, RGB shift
 effects.rs 2206L Layer effects: blur, dithering, pixel sorting, pixel gravity and erosion
@@ -36,14 +45,14 @@ geometry.rs 494L GTK-independent transform geometry and raster sampling rules
 gpu_canvas.rs 3032L gtk The GPU canvas compositor: every visible tile of every layer is drawn
 gpu_canvas/selection.rs 872L gtk The selection overlay, drawn by a shader: the glint over what
 gpu_fx.rs 3333L Layer effects on the GPU
-gpu_readback.rs 157L Results of GPU submits coming back to the CPU without stalling it: each
-gpu.rs 2260L GPU brush rasterisation and compositing
-gpu_smudge.rs 1202L The Blend tool on the GPU
+gpu_mip.rs 781L The canvas mip filters on the GPU: zoomed-out tiles reduced
+gpu_readback.rs 186L Results of GPU submits coming back to the CPU without stalling it: each
+gpu.rs 218L The shared compute device: one wgpu device and queue for the whole app
 gpu_util.rs 56L Small wgpu builders shared by every GPU module: a compute pipeline
 io.rs 1575L JPEG XL (lossless) save / open, with layers, built to never leave a bad
 log.rs 725L Opt-in diagnostic log, written for another AI (or a human) to read
-main.rs 2624L gtk App entry: window, wiring, shortcuts (the header lists every shortcut)
-names.rs 145L Random three-word drawing names ("quiet-amber-fox"), so a drawing
+main.rs 2724L gtk App entry: window, wiring, shortcuts (the header lists every shortcut)
+names.rs 168L Random three-word drawing names ("quiet-amber-fox"), so a drawing
 perf_hud.rs 268L gtk The performance overlay: a small translucent panel over the canvas
 perf.rs 535L The performance readout for the title bar: raw per-frame numbers
 pixel_buffer.rs 155L Explicit metadata for tightly packed or row-padded 8-bit image buffers
@@ -51,10 +60,9 @@ pointer_lock.rs 132L gtk Wayland pointer lock for the Ctrl+Alt brush resize: the
 raster.rs 420L Exact, gap-free raster of a square swept between two places/sizes
 render.rs 2777L gtk GTK/GDK presentation resources for document tiles
 select.rs 756L Selection: which canvas pixels may be painted
-settings.rs 556L Small, versioned user preferences for inku
-stroke.rs 3194L Stroke engine: CPU swept shapes + dabs, GPU hand-off, Blend (`Smudge`)
+settings.rs 551L Small, versioned user preferences for inku
 thumb.rs 215L gtk Small thumbnails drawn by GSK on the GPU (the dock's navigator
-tool.rs 856L Tools and their settings as plain data (the dock picks and edits them)
+tool.rs 700L Tools and their settings as plain data (the dock picks and edits them)
 transform.rs 169L gtk The transform tool (Ctrl+T): move and scale the selection, or the whole
 view.rs 510L Camera: screen = offset + R(angle) * diag(fx, fy) * zoom * canvas
 <!-- map:end -->

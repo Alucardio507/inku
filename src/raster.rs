@@ -106,7 +106,7 @@ fn detail_for(half: f64) -> usize {
 }
 
 /// The outline of the unit shape (-1..=1 both ways): a circle at roundness 1, a rounded square
-/// below (the same family `tool::dab_coverage` uses: |u|^(2/roundness) + |v|^(2/roundness) = 1).
+/// below (the same family `brush::tip::dab_coverage` uses: |u|^(2/roundness) + |v|^(2/roundness) = 1).
 fn unit_outline(roundness: f64, n: usize) -> Vec<(f64, f64)> {
     let e = roundness.clamp(0.0, 1.0);
     let curve = |x: f64| if x.abs() < 1e-12 { 0.0 } else { x.signum() * x.abs().powf(e) };

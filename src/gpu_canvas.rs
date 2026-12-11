@@ -325,7 +325,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 }
 "#;
 
-/// Writes a brush submit's results (see `gpu::BrushOutput`) into the resident full-resolution
+/// Writes a brush submit's results (see `crate::brush::gpu_ink::BrushOutput`) into the resident full-resolution
 /// document tiles of the atlas: every changed pixel into its own tile and into the gutter of each
 /// neighbour whose picture's border shows it (the border `doc::TileWindow` builds on upload). One
 /// workgroup layer per chunk; tiles whose slot is on another page are left for that page's
@@ -1709,7 +1709,7 @@ impl GpuCanvas {
     /// sample) straight into `slots`, on the GPU, without reading anything back. All slots must be
     /// of the matching mip level. False if nothing was done (the caller then prepares the pixels
     /// itself).
-    pub(crate) fn reduce_into(&mut self, slots: &[Rc<GpuSlot>], tiles: &[crate::gpu::TileSource<'_>], factor: u32, smooth: bool) -> bool {
+    pub(crate) fn reduce_into(&mut self, slots: &[Rc<GpuSlot>], tiles: &[crate::gpu_mip::TileSource<'_>], factor: u32, smooth: bool) -> bool {
         if slots.is_empty() || slots.len() != tiles.len() {
             return false;
         }
@@ -1730,7 +1730,7 @@ impl GpuCanvas {
                 end += 1;
             }
             let Some(page) = self.pages[exp as usize].get(page_index as usize) else { return false };
-            let group_tiles: Vec<crate::gpu::TileSource<'_>> = order[start..end].iter().map(|&i| tiles[i]).collect();
+            let group_tiles: Vec<crate::gpu_mip::TileSource<'_>> = order[start..end].iter().map(|&i| tiles[i]).collect();
             let group_layers: Vec<u32> = order[start..end].iter().map(|&i| slots[i].layer as u32).collect();
             if !self.context.mip_into_atlas(&group_tiles, factor, &page.texture, &group_layers, smooth) {
                 return false;
@@ -1792,7 +1792,7 @@ impl GpuCanvas {
     /// the layer (`grid` = tiles across, down) to `slot_code` of its level-0 slot, or `NO_SLOT`
     /// (that tile is left alone). Queued after everything submitted so far, so a frame composited
     /// afterwards shows it. False if the device cannot do it (nothing was queued).
-    pub(crate) fn scatter_brush(&mut self, outputs: &[crate::gpu::BrushOutput], table: &[u32], grid: (u32, u32)) -> bool {
+    pub(crate) fn scatter_brush(&mut self, outputs: &[crate::brush::gpu_ink::BrushOutput], table: &[u32], grid: (u32, u32)) -> bool {
         if self.scatter.is_none() || table.len() != (grid.0 * grid.1) as usize {
             return false;
         }
@@ -2536,7 +2536,7 @@ pub(crate) mod tests {
             })
             .collect();
         for factor in [2u32, 4, 16] {
-            let expected = crate::gpu::lanczos3_downsample_tiles(&[crate::gpu::TileSource::Pixels(&tile[..])], factor)
+            let expected = crate::gpu_mip::lanczos3_downsample_tiles(&[crate::gpu_mip::TileSource::Pixels(&tile[..])], factor)
                 .expect("read-back path")
                 .remove(0);
             // From uploaded pixels, and from a resident full-resolution copy: the same texels.
@@ -2545,7 +2545,7 @@ pub(crate) mod tests {
             let from_resident = canvas.alloc(factor.trailing_zeros() as u8).unwrap();
             assert!(canvas.reduce_resident(&[from_resident.clone()], &[resident.clone()], factor, true));
             let slot = canvas.alloc(factor.trailing_zeros() as u8).unwrap();
-            assert!(canvas.reduce_into(&[slot.clone()], &[crate::gpu::TileSource::Pixels(&tile[..])], factor, true));
+            assert!(canvas.reduce_into(&[slot.clone()], &[crate::gpu_mip::TileSource::Pixels(&tile[..])], factor, true));
             let dst = side / factor as usize;
             let edge = dst as f32;
             let frame = Frame {
@@ -2631,8 +2631,8 @@ pub(crate) mod tests {
                 .collect();
             let exp = factor.trailing_zeros() as u8;
             let (a, b, c) = (canvas.alloc(exp).unwrap(), canvas.alloc(exp).unwrap(), canvas.alloc(exp).unwrap());
-            assert!(canvas.reduce_into(&[a.clone()], &[crate::gpu::TileSource::Pixels(&picture)], factor, false));
-            assert!(canvas.reduce_into(&[b.clone()], &[crate::gpu::TileSource::Window(&window)], factor, false));
+            assert!(canvas.reduce_into(&[a.clone()], &[crate::gpu_mip::TileSource::Pixels(&picture)], factor, false));
+            assert!(canvas.reduce_into(&[b.clone()], &[crate::gpu_mip::TileSource::Window(&window)], factor, false));
             assert!(canvas.reduce_resident(&[c.clone()], &[resident.clone()], factor, false));
             for (name, slot) in [("uploaded picture", &a), ("document window", &b), ("resident copy", &c)] {
                 let got = canvas.read_slot(slot).expect("read back");
@@ -2698,12 +2698,12 @@ pub(crate) mod tests {
                 for factor in [2u32, 8] {
                     let exp = factor.trailing_zeros() as u8;
                     let (a, b) = (canvas.alloc(exp).unwrap(), canvas.alloc(exp).unwrap());
-                    assert!(canvas.reduce_into(&[a.clone()], &[crate::gpu::TileSource::Pixels(&picture)], factor, true));
-                    assert!(canvas.reduce_into(&[b.clone()], &[crate::gpu::TileSource::Window(&window)], factor, true));
+                    assert!(canvas.reduce_into(&[a.clone()], &[crate::gpu_mip::TileSource::Pixels(&picture)], factor, true));
+                    assert!(canvas.reduce_into(&[b.clone()], &[crate::gpu_mip::TileSource::Window(&window)], factor, true));
                     assert!(canvas.read_slot(&a) == canvas.read_slot(&b), "tile {tx},{ty} mip 1/{factor} differs");
                 }
-                let read_back = crate::gpu::lanczos3_downsample_tiles(&[crate::gpu::TileSource::Window(&window)], 4);
-                let expected = crate::gpu::lanczos3_downsample_tiles(&[crate::gpu::TileSource::Pixels(&picture)], 4);
+                let read_back = crate::gpu_mip::lanczos3_downsample_tiles(&[crate::gpu_mip::TileSource::Window(&window)], 4);
+                let expected = crate::gpu_mip::lanczos3_downsample_tiles(&[crate::gpu_mip::TileSource::Pixels(&picture)], 4);
                 assert!(read_back == expected, "tile {tx},{ty}: read-back mips differ");
             }
         }

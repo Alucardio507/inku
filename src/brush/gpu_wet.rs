@@ -1,12 +1,12 @@
 //! The Blend tool on the GPU.
 //!
-//! The CPU engine (`stroke::Smudge`) reads a float working region from the document, stamps on it,
+//! The CPU engine (`wet::Smudge`) reads a float working region from the document, stamps on it,
 //! rounds it and writes it back, for every batch of every pointer event. This engine keeps the whole
 //! stroke on the device instead:
 //!
 //!   * The pixels the stroke touches live in sparse, GPU-resident tile slots (`state`, three words
 //!     per pixel: the stored byte pixel and the rounding error the Blend tool remembers for it, as
-//!     two packed 16-bit pairs; the same idea as `stroke::Leftovers`, but with 1/16384 of a level of
+//!     two packed 16-bit pairs; the same idea as `wet::Leftovers`, but with 1/16384 of a level of
 //!     precision so even the faintest smudge keeps building up). A tile is uploaded once per stroke,
 //!     the first time a stamp reads or writes it.
 //!   * The paint the brush carries (`carry`, the grid of cells) never leaves the device. Sliding it
@@ -30,7 +30,9 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::{
     doc::Doc,
-    gpu::{BrushOutput, Collect, GpuContext, OutputChunk},
+    brush::gpu_ink::{BrushOutput, OutputChunk},
+    gpu::GpuContext,
+    gpu_readback::Collect,
     gpu_readback::Readbacks,
     gpu_util::storage_entry,
     raster::IRect,
@@ -45,7 +47,7 @@ const SEL_SLOT_BYTES: u64 = (SEL_SLOT_WORDS * 4) as u64;
 const NO_SLOT: u32 = u32::MAX;
 const INITIAL_SLOTS: u32 = 8;
 
-/// Largest carried grid (cells across). `stroke::cell_for` keeps GPU grids at
+/// Largest carried grid (cells across). `wet::cell_for` keeps GPU grids at
 /// `GRID_TARGET_GPU + 1` cells or fewer (checked at compile time there).
 pub(crate) const MAX_G: u32 = 388;
 /// Cells in one half of the carry buffer (the grid is double-buffered: slide reads one, writes the other).
@@ -218,7 +220,7 @@ fn store_exact(b: u32, v: vec4<f32>) -> bool {
     return old != px;
 }
 
-// ---- mixing spaces (see blend::MixSpace) ----------------------------------------------------------------
+// ---- mixing spaces (see mix::MixSpace) ----------------------------------------------------------------
 
 fn srgb_to_linear(c: f32) -> f32 {
     if c <= 0.04045 {
@@ -369,7 +371,7 @@ fn grid_pickup_share(coverage: f32, pickup: f32) -> f32 {
 }
 
 // Centre of grid cell (i, j) on the canvas: the grid's corner is snapped to whole cells (see
-// stroke::grid_origin), at this stamp (org.xy) or at the previous one (org.zw).
+// wet::grid_origin), at this stamp (org.xy) or at the previous one (org.zw).
 fn cell_centre(i: u32, j: u32, s: Stamp) -> vec2<f32> {
     let cell = f32(s.grid.x);
     return s.org.xy + (vec2<f32>(f32(i), f32(j)) + 0.5) * cell;
@@ -615,7 +617,7 @@ fn brush_coverage(gx: u32, gy: u32, s: Stamp) -> f32 {
 
 // The share of the way to the carried colour that one stamp of spacing e goes where the brush
 // covers a pixel with x: 1 - (1 - x * DEPOSIT_MAX)^e.
-// x is scaled by DEPOSIT_MAX so the share has no jump at full coverage (see stroke::deposit).
+// x is scaled by DEPOSIT_MAX so the share has no jump at full coverage (see wet::deposit).
 const DEPOSIT_MAX: f32 = 0.985;
 fn deposit(x_in: f32, e: f32) -> f32 {
     let rem = 1.0 - clamp(x_in, 0.0, 1.0) * DEPOSIT_MAX;
@@ -714,7 +716,7 @@ fn gather_px(@builtin(global_invocation_id) id: vec3<u32>) {
 "#;
 
 fn shader_source() -> String {
-    [crate::gpu::COVERAGE_WGSL, SMUDGE_WGSL].concat()
+    [crate::brush::gpu_ink::COVERAGE_WGSL, SMUDGE_WGSL].concat()
 }
 
 // ---- pipelines (built once, on the device-init thread) -----------------------------------------------------
@@ -1176,7 +1178,7 @@ impl SmudgeGpu {
     /// submit whose readback has arrived, its pixels row-major and the per-row spans
     /// `[~min_x, max_x + 1]` (canvas x; `max_x + 1 == 0` = nothing changed on that row). Applying
     /// them in submit order gives the same document as waiting for each submit in turn. `mode`
-    /// says whether to wait for the device (see `gpu::Collect`). On error the remaining results
+    /// says whether to wait for the device (see `crate::gpu_readback::Collect`). On error the remaining results
     /// are dropped.
     pub(crate) fn collect(&mut self, mode: Collect, visit: &mut dyn FnMut(&IRect, &[u32], &[u32])) -> Result<(), ()> {
         self.readbacks.collect(&self.ctx.instance, mode, |view, rect| {

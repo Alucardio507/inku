@@ -5,7 +5,8 @@
 //! an older build erase settings it does not understand. Defaults are implicit: only values that
 //! differ from the code defaults are stored. Writes are debounced and atomic.
 
-use crate::blend::{BlendMode, MixSpace};
+use crate::blend::BlendMode;
+use crate::brush::mix::MixSpace;
 use crate::tool::{self, BrushDirection, Settings, SmudgeKind, Tool};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
