@@ -387,10 +387,6 @@ impl State {
         self.last_size = (w, h);
     }
 
-    // ---- input -------------------------------------------------------------
-
-    // ---- transform tool -----------------------------------------------------
-
     // ---- canvas frame (hold N) -------------------------------------------------
 
     /// Did the layer stack change shape since `stamp` (an undo / redo added or removed layers)?
@@ -403,8 +399,6 @@ impl State {
         }
         moved
     }
-
-    // ---- cursor ------------------------------------------------------------
 
     // ---- drawing -----------------------------------------------------------
 
@@ -607,10 +601,6 @@ impl InkCanvas {
         st.mode == Mode::Draw || st.transform.is_some()
     }
 
-    // ---- brush editor ---------------------------------------------------------
-
-    // ---- clipboard (Ctrl+C / Ctrl+X / Ctrl+V) ---------------------------------
-
     // ---- transform tool (Ctrl+T) ---------------------------------------------
 
     /// Canvas facts for the diagnostic log (size, layer count, zoom). Cheap; skipped while busy.
@@ -628,5 +618,4 @@ impl InkCanvas {
     //
     // These drive the same state the pointer handlers drive, so a benchmark measures the real
     // stroke engine, tile cache and scene building, on the real frame clock.
-
 }

@@ -258,10 +258,6 @@ impl Doc {
         self.undo.back().map_or(self.floor_id, |e| e.id)
     }
 
-    // ---- drawing -----------------------------------------------------------
-
-    // ---- transform ---------------------------------------------------------
-
     // ---- history -----------------------------------------------------------
 
     /// Use the alpha channel of `source` as the current selection. The selection belongs to
@@ -273,11 +269,7 @@ impl Doc {
         alpha.set_version_after(self.sel.version());
         self.edit_selection(|selection| *selection = alpha)
     }
-
 }
 
 impl LayerStack {
-
-    // ---- global history ----------------------------------------------------
-
 }

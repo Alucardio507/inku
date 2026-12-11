@@ -57,10 +57,6 @@ pub(crate) use self::pipelines::warm_up;
 // Shared WGSL helpers, each the GPU twin of the CPU helper it names. A shader lists the ones it
 // uses in `build_pipelines`; they are prepended to its source.
 
-// ---- uniforms ----------------------------------------------------------------------------------
-
-// ---- pipelines ---------------------------------------------------------------------------------
-
 // ---- entry point -------------------------------------------------------------------------------
 
 enum Plan {
@@ -610,7 +606,3 @@ fn guarded<T>(device: &wgpu::Device, f: impl FnOnce() -> Option<T>) -> Option<T>
     let invalid = pollster::block_on(validation.pop()).is_some();
     if out_of_memory || invalid { None } else { result }
 }
-
-// ---- helpers -----------------------------------------------------------------------------------
-
-// ---- kernels -----------------------------------------------------------------------------------

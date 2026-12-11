@@ -154,8 +154,6 @@ struct VisibleSignature {
     gpu_mips: bool,
 }
 
-// ---- the mip worker -------------------------------------------------------------------------
-
 // ---- the cache ------------------------------------------------------------------------------
 
 #[derive(Default)]
@@ -336,5 +334,4 @@ impl TileTextureCache {
     pub(crate) fn pending_required(&self) -> bool {
         !self.required_keys.is_empty() || self.standin_busy || self.residency_busy
     }
-
 }

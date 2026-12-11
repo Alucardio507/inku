@@ -76,12 +76,6 @@ pub(crate) mod tests;
 pub(crate) use self::{atlas::*, frame::*, reduce::*, target::*};
 pub(crate) use self::selection::{Band, Coverage, Overlay, PulseDraw, SelectionOverlay};
 
-// ---- atlas slots ------------------------------------------------------------------------------
-
-// ---- shared output images ---------------------------------------------------------------------
-
-// ---- frame fences ------------------------------------------------------------------------------
-
 // ---- the compositor ---------------------------------------------------------------------------
 
 pub(crate) struct GpuCanvas {
@@ -361,7 +355,6 @@ impl GpuCanvas {
         let targets: u64 = self.targets.iter().map(|t| t.stride as u64 * t.height as u64).sum();
         pages + targets
     }
-
 }
 
 /// A plain glib handle type check (keeps `glib` used when tests are off).

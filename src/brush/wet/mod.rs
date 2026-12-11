@@ -465,9 +465,6 @@ impl Smudge {
             i = end;
         }
     }
-
-    // ---- the GPU path --------------------------------------------------------------------------------
-
 }
 
 /// The size and strength of the wet brush at a sample, and its program there (pick-up, length

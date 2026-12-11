@@ -85,8 +85,6 @@ const RATE_OUT: f64 = 10.0;
 
 const CSS: &str = include_str!("dock.css");
 
-// ---- layout and slider maths (pure, tested) ----------------------------------------------
-
 // ---- the dock ------------------------------------------------------------------------------
 
 pub struct Dock {
@@ -460,10 +458,4 @@ fn append_outline(snap: &gtk::Snapshot, rect: &graphene::Rect, width: f32, color
 }
 
 impl Inner {
-    // ---- controls -> canvas ----
-
-    // ---- canvas -> controls ----
-
-    // ---- coming and going ----
-
 }
