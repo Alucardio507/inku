@@ -114,7 +114,10 @@ gpu_canvas/reduce.rs 232L gtk Work on resident tiles GPU to GPU: reducing a zoom
 gpu_canvas/selection.rs 556L gtk The selection overlay, drawn by a shader: the glint over what
 gpu_canvas/target.rs 499L gtk The images GTK shows: dmabuf-exportable Vulkan images allocated
 gpu_canvas/tests.rs 671L gtk Tests of the GPU canvas, and the shared test canvas other modules'
-gpu_fx.rs 1883L Layer effects on the GPU
+gpu_fx/mod.rs 616L Layer effects on the GPU
+gpu_fx/passes.rs 587L The GPU passes of each effect family (blur chains, pointwise
+gpu_fx/pipelines.rs 275L The effect shaders assembled from their WGSL fragments, their compute
+gpu_fx/tests.rs 423L Tests of the GPU effects: each against its CPU reference
 gpu_mip.rs 619L The canvas mip filters on the GPU: zoomed-out tiles reduced
 gpu_readback.rs 186L Results of GPU submits coming back to the CPU without stalling it: each
 gpu.rs 218L The shared compute device: one wgpu device and queue for the whole app
