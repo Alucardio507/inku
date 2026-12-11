@@ -20,21 +20,22 @@ backdrop.rs 1059L gtk The living background behind the canvas: soft blobs in the
 bench.rs 2230L gtk Scripted benchmark: drives the real canvas on the real frame clock
 bench_stats.rs 1044L Benchmark results as data (GTK-free): the `results.tsv` the scripted
 blend.rs 514L The pixel maths of the brush engines: blend modes and quantising (the
-brush/dynamics.rs 436L Brush dynamics: what the pen does (sensors) shaping what the brush does
-brush/golden.rs 269L gtk Brush reference pictures: the safety net for reworking the brush
+brush/dynamics.rs 512L Brush dynamics: what the pen does (sensors) shaping what the brush does
+brush/golden.rs 275L gtk Brush reference pictures: the safety net for reworking the brush
 brush/gpu_ink.rs 1290L GPU brush rasterisation and compositing
 brush/gpu_wet.rs 1204L The Blend tool on the GPU
-brush/ink.rs 945L The dab engine: every brush that is not a swept shape and not the Blend
+brush/ink.rs 948L The dab engine: every brush that is not a swept shape and not the Blend
 brushmenu.rs 1010L gtk The brush editor: right-click the brush button in the dock
 brush/mix.rs 245L The colour spaces the Blend tool mixes in (`MixSpace`): a pixel
-brush/mod.rs 33L Brushes: everything between a pen sample and the pixels it changes
-brush/preset.rs 339L Brush presets: everything the user can set about a brush, as data
-brush/program.rs 387L A brush compiled for a stroke: the tool, its preset, size, opacity
-brush/stroke.rs 298L A stroke in progress: the one object the canvas talks to (`add`
+brush/mod.rs 35L Brushes: everything between a pen sample and the pixels it changes
+brush/path.rs 351L The path a stroke follows: pen samples in, the samples to draw out
+brush/preset.rs 342L Brush presets: everything the user can set about a brush, as data
+brush/program.rs 397L A brush compiled for a stroke: the tool, its preset, size, opacity
+brush/stroke.rs 369L A stroke in progress: the one object the canvas talks to (`add`
 brush/tip.rs 395L The brush footprint: which pixels one stamp covers and how much
 brush/wet.rs 1790L The Blend tool's engine (`Smudge`)
 calc.rs 146L A tiny calculator for number fields (as in Krita): type `1024*2`
-canvas.rs 6814L gtk The canvas widget: GPU rendering + all pointer input
+canvas.rs 6848L gtk The canvas widget: GPU rendering + all pointer input
 color_math.rs 96L UI-independent colour conversion routines shared by the document engine
 color.rs 2141L gtk Colour choice: an OKLCH wheel, a hue ring with a lightness/chroma
 compute.rs 208L The application's single bounded CPU execution pool

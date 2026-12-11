@@ -52,6 +52,8 @@ fn cases() -> Vec<Case> {
         sensor: Sensor::Pressure,
         curve: Curve::Points(Points::new(&[(0.0, 0.0), (0.35, 0.1), (0.65, 0.9), (1.0, 1.0)])),
     }]);
+    // The footprint turning as the stroke goes: a quarter turn per 100 px, one full turn at most.
+    let turning = Inputs::new(&[Input { sensor: Sensor::Distance { span: 400.0 }, curve: Curve::Linear }]);
     let c = |name, tool, opts, width, opacity| Case { name, tool, opts, width, opacity, gpu_worst: 3, gpu_mean: 0.05 };
     // The GPU Blend engine rounds after every stamp and uses exact transcendentals where the CPU
     // uses tables (the Paint space's logarithm most of all): a few levels apart, never more.
@@ -82,6 +84,9 @@ fn cases() -> Vec<Case> {
         c("pen-follow", Tool::Pen, pen.with(|o| { o.tip.direction = BrushDirection::Follow; o.tip.hardness = 0.8 }), 16.0, 1.0),
         c("pen-taper-in", Tool::Pen, round.with(|o| o.dynamics.size.inputs = taper), 16.0, 1.0),
         c("pen-curve-opacity", Tool::Pen, round.with(|o| { o.dynamics.opacity.enabled = true; o.dynamics.opacity.inputs = s_curve }), 16.0, 1.0),
+        c("pen-curve-path", Tool::Pen, round.with(|o| o.stroke.curve = true), 16.0, 1.0),
+        c("pen-stabilised", Tool::Pen, round.with(|o| { o.stroke.stabilise = 30.0; o.stroke.curve = true }), 16.0, 1.0),
+        c("pen-square-turning", Tool::Pen, pen.with(|o| { o.tip.hardness = 0.9; o.dynamics.angle.enabled = true; o.dynamics.angle.inputs = turning }), 20.0, 1.0),
         c("eraser-default", Tool::Eraser, pen, 16.0, 1.0),
         c("eraser-soft", Tool::Eraser, round.with(|o| o.tip.hardness = 0.3), 16.0, 0.6),
         c("eraser-direct", Tool::Eraser, round.with(|o| { o.tip.hardness = 0.6; o.ink.direct = true }), 16.0, 0.5),
@@ -96,6 +101,7 @@ fn cases() -> Vec<Case> {
         b("blend-mix", blend.with(|o| o.wet.kind = SmudgeKind::Mix), 24.0),
         b("blend-mix-colour", blend.with(|o| { o.wet.kind = SmudgeKind::Mix; o.wet.colour = 0.3 }), 24.0),
         b("blend-pressure-pickup", blend.with(|o| { o.dynamics.pickup.enabled = true; o.dynamics.length.enabled = true }), 24.0),
+        b("blend-stabilised", blend.with(|o| o.stroke.stabilise = 30.0), 24.0),
         b("blend-soften", blend.with(|o| o.wet.kind = SmudgeKind::Soften), 24.0),
     ]
 }

@@ -34,6 +34,8 @@ pub struct BrushProgram {
     pub contour_smoothing: bool,
     /// What follows the pen: size, opacity, the Blend tool's rates.
     pub dynamics: Dynamics,
+    /// How the stroke follows the pen.
+    pub path: super::path::StrokeOpts,
     /// Blend/smudge the existing pixels instead of laying down a fixed ink colour.
     pub blend: bool,
     /// Opacity sets the pixels' opacity directly instead of building up (see `preset::InkOpts`).
@@ -73,6 +75,7 @@ impl Tool {
             hardness: 1.0,
             contour_smoothing: true,
             dynamics: Dynamics::default(),
+            path: super::path::StrokeOpts::default(),
             blend: false,
             direct: false,
             direction: BrushDirection::Fixed,
@@ -132,6 +135,7 @@ impl BrushProgram {
             direction: p.tip.direction,
             spacing: p.tip.spacing,
             dynamics: p.dynamics,
+            path: p.stroke,
             direct: p.ink.direct,
             paint_mode: p.ink.mode,
             flow: p.ink.flow,
@@ -168,11 +172,17 @@ impl BrushProgram {
         !self.blend && self.pixel.to_ne_bytes()[3] == 0
     }
 
-    /// Does the footprint get turned (random or along the stroke)? A perfect circle looks the
+    /// Does the footprint get turned (random, along the stroke, or by the pen)? A perfect circle looks the
     /// same whichever way it points, so it never needs to. The blend tool carries a bitmap
     /// instead of stamping a footprint and ignores the direction.
     pub fn turns(&self) -> bool {
-        !self.blend && self.direction != BrushDirection::Fixed && self.roundness < 1.0
+        !self.blend && (self.direction != BrushDirection::Fixed || self.dynamics.angle.enabled) && self.roundness < 1.0
+    }
+
+    /// How far this sample turns the footprint (radians, on top of the brush's direction).
+    pub fn angle_at(&self, s: &Sample) -> f64 {
+        let b = &self.dynamics.angle;
+        if b.enabled { b.value(s, b.range.unwrap_or((0.0, 1.0)), 1.0) * std::f64::consts::TAU } else { 0.0 }
     }
 
     /// A hard-edged round (or rounded-square) brush at a fixed opacity per stroke? Small instances
@@ -364,7 +374,7 @@ mod tests {
                 Input { sensor: Sensor::Distance { span: 100.0 }, curve: Curve::Linear },
             ])
         }));
-        let at = |distance| st.width(&Sample { pressure: 1.0, distance });
+        let at = |distance| st.width(&Sample { pressure: 1.0, distance, ..Sample::at(0.0) });
         assert_eq!(at(0.0), st.min_width);
         assert_eq!(at(50.0), st.min_width + (st.max_width - st.min_width) * 0.5);
         assert_eq!(at(100.0), st.max_width);

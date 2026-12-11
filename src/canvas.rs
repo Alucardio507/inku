@@ -425,7 +425,22 @@ pub(crate) struct State {
 }
 
 /// One input sample in widget coordinates; pressure None = no pressure info (mouse).
-type Sample = (f64, f64, Option<f64>);
+type Sample = (f64, f64, Option<f64>, Axes);
+
+/// What a sample says besides position and pressure: the pen's tilt and barrel rotation (GDK's
+/// axes, in degrees as Wayland's tablet protocol reports them; `None` when the device has none)
+/// and when it was taken (the event time, ms).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Axes {
+    tilt: Option<(f64, f64)>,
+    twist: Option<f64>,
+    time: Option<f64>,
+}
+
+/// A canvas-space pen sample for the stroke.
+fn pen_sample(x: f64, y: f64, pressure: f64, a: Axes) -> crate::brush::path::PenSample {
+    crate::brush::path::PenSample { x, y, pressure, tilt: a.tilt, twist: a.twist, time: a.time }
+}
 
 /// Where an event comes from: a mouse-like pointer, or one end of one pen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1622,7 +1637,7 @@ impl State {
         }
     }
 
-    fn press(&mut self, button: u32, x: f64, y: f64, pressure: Option<f64>, eraser: bool) {
+    fn press(&mut self, button: u32, x: f64, y: f64, pressure: Option<f64>, axes: Axes, eraser: bool) {
         self.pointer = (x, y);
         self.inside = true;
         if self.mode != Mode::Idle {
@@ -1678,7 +1693,7 @@ impl State {
                 // the results are written into the document, on the CPU.
                 s.set_gpu_capture(self.tile_cache.gpu_takes_strokes() && !self.doc.selection().is_active());
                 let (cx, cy) = self.view.to_canvas(x, y);
-                s.add(&mut self.doc, cx, cy, p);
+                s.add_pen(&mut self.doc, pen_sample(cx, cy, p, axes));
                 self.stroke = Some(s);
                 self.apply_gpu_stroke();
                 self.pressure = p;
@@ -1698,7 +1713,7 @@ impl State {
 
     /// `samples` are oldest -> newest; the last one is the event's own position.
     fn motion(&mut self, samples: &[Sample]) {
-        let Some(&(x, y, _)) = samples.last() else { return };
+        let Some(&(x, y, _, _)) = samples.last() else { return };
         if self.mode == Mode::Resize {
             // The brush stays where the gesture began (a pen carries it along); the knob follows. (A
             // locked pointer reports its movement as relative motion instead: see `pump_resize`.)
@@ -1724,10 +1739,10 @@ impl State {
                     // One pointer event can carry many coalesced samples: collect their dabs and
                     // evaluate them together (one GPU submit, whose results arrive asynchronously).
                     s.begin_batch();
-                    for &(sx, sy, p) in samples {
+                    for &(sx, sy, p, ax) in samples {
                         let p = p.unwrap_or(default_p);
                         let (cx, cy) = view.to_canvas(sx, sy);
-                        s.add(doc, cx, cy, p);
+                        s.add_pen(doc, pen_sample(cx, cy, p, ax));
                         *pressure = p;
                     }
                     s.end_batch(doc);
@@ -1738,7 +1753,7 @@ impl State {
             Mode::Lasso => {
                 // Keep a point only when it is at least 2 screen pixels from the last one.
                 let min = 2.0 / self.view.zoom;
-                for &(sx, sy, _) in samples {
+                for &(sx, sy, _, _) in samples {
                     let p = self.view.to_canvas(sx, sy);
                     let far = self.lasso.last().map_or(true, |l| (p.0 - l.0).powi(2) + (p.1 - l.1).powi(2) >= min * min);
                     if far {
@@ -1777,7 +1792,11 @@ impl State {
             return self.apply_frame();
         }
         // GPU brush results are read back asynchronously: write the last ones into the document
-        // before `end_stroke` turns what changed into a history step.
+        // before `end_stroke` turns what changed into a history step. (The path's last pieces
+        // first: a stabilised or curved stroke draws them only now.)
+        if let Some(s) = self.stroke.as_mut() {
+            s.end_path(&mut self.doc);
+        }
         self.apply_gpu_stroke();
         if let Some(mut stroke) = self.stroke.take() {
             stroke.finish(&mut self.doc);
@@ -4636,6 +4655,14 @@ mod imp {
                 (sx, sy, wx, wy)
             });
             let pressure_now = || if pen { Some(ev.axis(gdk::AxisUse::Pressure).unwrap_or(0.5)) } else { None };
+            let axes_now = || Axes {
+                tilt: match (ev.axis(gdk::AxisUse::Xtilt), ev.axis(gdk::AxisUse::Ytilt)) {
+                    (Some(tx), Some(ty)) if pen && tx.is_finite() && ty.is_finite() => Some((tx, ty)),
+                    _ => None,
+                },
+                twist: ev.axis(gdk::AxisUse::Rotation).filter(|r| pen && r.is_finite()),
+                time: Some(ev.time() as f64),
+            };
 
             let mut committed = false;
             let mut cursor_changed = false;
@@ -4776,7 +4803,7 @@ mod imp {
                             let gesture = matches!(st.mode, Mode::Draw | Mode::Lasso);
                             if gesture {
                                 // GDK's axis array is indexed by `AxisUse`: [1] = x, [2] = y,
-                                // [5] = pressure (surface coords). Only the axes named in `flags`
+                                // [5] = pressure, [6]/[7] = x/y tilt, [10] = rotation (surface coords). Only the axes named in `flags`
                                 // hold anything: the rest are 0, and reading them as a position
                                 // would put a sample in the canvas's corner (a jump there and back).
                                 let xy = gdk::AxisFlags::X | gdk::AxisFlags::Y;
@@ -4796,14 +4823,20 @@ mod imp {
                                             pressure_now().unwrap_or(0.5)
                                         }
                                     });
+                                    let tilt = (pen && flags.contains(gdk::AxisFlags::XTILT | gdk::AxisFlags::YTILT) && a[6].is_finite() && a[7].is_finite())
+                                        .then(|| (a[6], a[7]))
+                                        .or_else(|| axes_now().tilt);
+                                    let twist = (pen && flags.contains(gdk::AxisFlags::ROTATION) && a[10].is_finite())
+                                        .then(|| a[10])
+                                        .or_else(|| axes_now().twist);
                                     st.last_sample_ms = tc.time();
-                                    samples.push((a[1] + dx, a[2] + dy, p));
+                                    samples.push((a[1] + dx, a[2] + dy, p, Axes { tilt, twist, time: Some(tc.time() as f64) }));
                                 }
                             }
                             if gesture {
                                 st.last_sample_ms = st.last_sample_ms.max(ev.time());
                             }
-                            samples.push((wx, wy, pressure_now()));
+                            samples.push((wx, wy, pressure_now(), axes_now()));
                             let was_panning = st.mode == Mode::Pan;
                             let applying = std::time::Instant::now();
                             st.motion(&samples);
@@ -4831,7 +4864,7 @@ mod imp {
                                     st.pointer_lock = crate::pointer_lock::PointerLock::lock(&*self.obj(), wx, wy);
                                 }
                             } else {
-                                st.press(b.button(), wx, wy, pressure_now(), eraser);
+                                st.press(b.button(), wx, wy, pressure_now(), axes_now(), eraser);
                             }
                             if st.mode != Mode::Idle && st.owner.is_none() {
                                 st.owner = Some(source);
@@ -6657,14 +6690,15 @@ impl InkCanvas {
 
     /// Pen down at widget point (x, y).
     pub fn bench_press(&self, x: f64, y: f64, pressure: f64) {
-        self.imp().state.borrow_mut().press(1, x, y, Some(pressure), false);
+        self.imp().state.borrow_mut().press(1, x, y, Some(pressure), Axes::default(), false);
         self.queue_draw();
     }
 
     /// One pointer event carrying `samples` (oldest first). Returns the microseconds it took.
     pub fn bench_motion(&self, samples: &[(f64, f64, Option<f64>)]) -> u64 {
+        let samples: Vec<Sample> = samples.iter().map(|&(x, y, p)| (x, y, p, Axes::default())).collect();
         let started = std::time::Instant::now();
-        self.imp().state.borrow_mut().motion(samples);
+        self.imp().state.borrow_mut().motion(&samples);
         let us = started.elapsed().as_micros() as u64;
         crate::perf::input_event(us);
         self.queue_draw();

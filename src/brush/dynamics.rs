@@ -1,6 +1,6 @@
 //! Brush dynamics: what the pen does (sensors) shaping what the brush does (targets).
 //!
-//! Each target (size, opacity, the Blend tool's pickup, length and colour load) has one `Binding`:
+//! Each target (size, opacity, angle, the Blend tool's pickup, length and colour load) has one `Binding`:
 //! an on/off switch, an output range, and up to `MAX_INPUTS` inputs. An input is a sensor read
 //! through a response curve, giving 0..=1; several inputs multiply. The binding's value is then
 //! `lo + (hi - lo) * response`, with (lo, hi) its range. A binding that is off keeps its range and
@@ -9,8 +9,9 @@
 //! Everything here is plain `Copy` data (fixed capacities, no allocation), so a compiled brush can
 //! be copied per sample and evaluated on any thread. Presets store it as RON (`brush::preset`).
 //!
-//! Sensors read a `Sample` built by the stroke for every pen sample. Pressure and distance exist
-//! now; tilt, rotation and speed are sensors to come (they need what the canvas does not pass yet).
+//! Sensors read a `Sample` built by the stroke for every pen sample (`brush::path` fills in what the
+//! pen reports: pressure, tilt, barrel rotation, time; the stroke adds distance and speed). What a
+//! device does not report reads as a resting value: no tilt, no rotation.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -21,12 +22,31 @@ pub struct Sample {
     pub pressure: f64,
     /// Distance travelled along the stroke so far, in canvas pixels.
     pub distance: f64,
+    /// Pen tilt (degrees towards +x and +y, each -90..=90; `None`: the device has no tilt).
+    pub tilt: Option<(f64, f64)>,
+    /// Barrel rotation in degrees (`None`: the device has none).
+    pub twist: Option<f64>,
+    /// Time since the stroke began, in milliseconds.
+    pub time: f64,
+    /// How fast the pen moves, in canvas pixels per second (smoothed).
+    pub speed: f64,
 }
 
 impl Sample {
-    /// A sample at the very start of a stroke.
+    /// A sample at the very start of a stroke, with nothing but a pressure.
     pub fn at(pressure: f64) -> Sample {
-        Sample { pressure, distance: 0.0 }
+        Sample { pressure, distance: 0.0, tilt: None, twist: None, time: 0.0, speed: 0.0 }
+    }
+
+    /// How far the pen leans from upright, 0..=90 degrees, and which way (radians, canvas
+    /// convention: 0 = towards +x, a quarter turn = towards +y). Upright without tilt data.
+    pub fn lean(&self) -> (f64, f64) {
+        let Some((tx, ty)) = self.tilt else { return (0.0, 0.0) };
+        let (tx, ty) = (tx.clamp(-89.9, 89.9).to_radians(), ty.clamp(-89.9, 89.9).to_radians());
+        // The pen's direction is (tan tx, tan ty, 1): its angle from the vertical, and its heading.
+        let (ux, uy) = (tx.tan(), ty.tan());
+        let r = ux.hypot(uy);
+        (r.atan().to_degrees(), if r > 1e-9 { uy.atan2(ux) } else { 0.0 })
     }
 }
 
@@ -37,6 +57,16 @@ pub enum Sensor {
     /// Distance along the stroke: 0 where it starts, rising to 1 at `span` canvas pixels (a
     /// taper-in when it drives the size, a fade-in when it drives the opacity).
     Distance { span: f64 },
+    /// Time since the stroke began: 0 at the start, 1 from `span` milliseconds on.
+    Time { span: f64 },
+    /// Pen speed: 0 standing still, 1 from `max` canvas pixels per second on.
+    Speed { max: f64 },
+    /// How far the pen leans: 0 upright, 1 at `max` degrees from upright or more.
+    Tilt { max: f64 },
+    /// Which way the pen leans, as a fraction of a turn (0 = towards +x, 0.25 = towards +y).
+    Azimuth,
+    /// Barrel rotation, as a fraction of a turn.
+    Rotation,
 }
 
 impl Sensor {
@@ -44,15 +74,26 @@ impl Sensor {
     pub fn read(self, s: &Sample) -> f64 {
         match self {
             Sensor::Pressure => s.pressure.clamp(0.0, 1.0),
-            Sensor::Distance { span } => {
-                if span <= 0.0 {
-                    1.0
-                } else {
-                    (s.distance / span).clamp(0.0, 1.0)
-                }
-            }
+            Sensor::Distance { span } => ramp(s.distance, span),
+            Sensor::Time { span } => ramp(s.time, span),
+            Sensor::Speed { max } => ramp(s.speed, max),
+            Sensor::Tilt { max } => ramp(s.lean().0, max),
+            Sensor::Azimuth => turns(s.lean().1),
+            Sensor::Rotation => turns(s.twist.unwrap_or(0.0).to_radians()),
         }
     }
+}
+
+/// `v / span` clamped to 0..=1 (1 at once for a span of 0).
+#[inline]
+fn ramp(v: f64, span: f64) -> f64 {
+    if span <= 0.0 { 1.0 } else { (v / span).clamp(0.0, 1.0) }
+}
+
+/// An angle in radians as a fraction of a turn, 0..1.
+#[inline]
+fn turns(radians: f64) -> f64 {
+    radians.rem_euclid(std::f64::consts::TAU) / std::f64::consts::TAU
 }
 
 /// Most points a drawn response curve may have.
@@ -293,9 +334,15 @@ impl Binding {
             .as_slice()
             .iter()
             .map(|i| Input {
-                sensor: match i.sensor {
-                    Sensor::Distance { span } if !span.is_finite() || span < 0.0 => Sensor::Distance { span: 0.0 },
-                    other => other,
+                sensor: {
+                    let ok = |v: f64| if v.is_finite() && v >= 0.0 { v } else { 0.0 };
+                    match i.sensor {
+                        Sensor::Distance { span } => Sensor::Distance { span: ok(span) },
+                        Sensor::Time { span } => Sensor::Time { span: ok(span) },
+                        Sensor::Speed { max } => Sensor::Speed { max: ok(max) },
+                        Sensor::Tilt { max } => Sensor::Tilt { max: ok(max) },
+                        other => other,
+                    }
                 },
                 curve: match i.curve {
                     Curve::Power(g) if !g.is_finite() || g <= 0.0 => Curve::Linear,
@@ -316,6 +363,9 @@ pub struct Dynamics {
     pub size: Binding,
     /// A fraction of the opacity setting.
     pub opacity: Binding,
+    /// The footprint's turn, in turns (0..=1 is a full circle), added to the brush's direction
+    /// (upright, random or following the stroke). For a footprint that is not a circle.
+    pub angle: Binding,
     /// Blend tool: fractions of its pickup, length and colour-load settings.
     pub pickup: Binding,
     pub length: Binding,
@@ -329,6 +379,8 @@ impl Default for Dynamics {
         Dynamics {
             size: Binding::pressure(true, None),
             opacity: Binding::pressure(false, Some((0.1, 1.0))),
+            // Switched on, the footprint turns with the way the pen leans.
+            angle: Binding { enabled: false, range: Some((0.0, 1.0)), inputs: Inputs::new(&[Input { sensor: Sensor::Azimuth, curve: Curve::Linear }]) },
             pickup: Binding::pressure(false, Some((0.2, 1.0))),
             length: Binding::pressure(false, Some((0.2, 1.0))),
             colour: Binding::pressure(false, Some((0.0, 1.0))),
@@ -341,6 +393,7 @@ impl Dynamics {
         Dynamics {
             size: self.size.sanitized(),
             opacity: self.opacity.sanitized(),
+            angle: self.angle.sanitized(),
             pickup: self.pickup.sanitized(),
             length: self.length.sanitized(),
             colour: self.colour.sanitized(),
@@ -407,9 +460,9 @@ mod tests {
                 Input { sensor: Sensor::Distance { span: 100.0 }, curve: Curve::Linear },
             ]),
         };
-        assert_eq!(b.response(&Sample { pressure: 0.5, distance: 0.0 }, 1.0), 0.0);
-        assert_eq!(b.response(&Sample { pressure: 0.5, distance: 50.0 }, 1.0), 0.25);
-        assert_eq!(b.response(&Sample { pressure: 0.5, distance: 400.0 }, 1.0), 0.5);
+        assert_eq!(b.response(&Sample { pressure: 0.5, distance: 0.0, ..Sample::at(0.0) }, 1.0), 0.0);
+        assert_eq!(b.response(&Sample { pressure: 0.5, distance: 50.0, ..Sample::at(0.0) }, 1.0), 0.25);
+        assert_eq!(b.response(&Sample { pressure: 0.5, distance: 400.0, ..Sample::at(0.0) }, 1.0), 0.5);
         assert_eq!(b.pressure_for(0.25, 1.0), 0.25, "the mouse pressure comes from the pressure input");
     }
 
@@ -432,5 +485,28 @@ mod tests {
         .sanitized();
         assert_eq!(bad.range, Some((1.0, 1.0)));
         assert_eq!(bad.inputs.as_slice()[0], Input { sensor: Sensor::Distance { span: 0.0 }, curve: Curve::Linear });
+    }
+
+    #[test]
+    fn pen_sensors_read_what_the_pen_reports() {
+        let mut s = Sample::at(0.5);
+        assert_eq!(Sensor::Tilt { max: 60.0 }.read(&s), 0.0, "no tilt data: upright");
+        assert_eq!(Sensor::Rotation.read(&s), 0.0);
+        s.tilt = Some((30.0, 0.0));
+        assert!((Sensor::Tilt { max: 60.0 }.read(&s) - 0.5).abs() < 1e-9, "30 of 60 degrees");
+        assert!(Sensor::Azimuth.read(&s).abs() < 1e-9, "leaning towards +x");
+        s.tilt = Some((0.0, 45.0));
+        assert!((Sensor::Azimuth.read(&s) - 0.25).abs() < 1e-9, "leaning towards +y: a quarter turn");
+        s.tilt = Some((-45.0, 0.0));
+        assert!((Sensor::Azimuth.read(&s) - 0.5).abs() < 1e-9);
+        s.twist = Some(270.0);
+        assert!((Sensor::Rotation.read(&s) - 0.75).abs() < 1e-9);
+        s.speed = 300.0;
+        s.time = 50.0;
+        assert_eq!(Sensor::Speed { max: 600.0 }.read(&s), 0.5);
+        assert_eq!(Sensor::Time { span: 200.0 }.read(&s), 0.25);
+        // Leaning both ways adds up to more than either alone (the pen's true angle).
+        s.tilt = Some((40.0, 40.0));
+        assert!(s.lean().0 > 40.0 && s.lean().0 < 60.0);
     }
 }

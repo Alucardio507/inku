@@ -19,6 +19,9 @@ pen-direct	3f9d7009e363b014	15769
 pen-follow	a62d070e187e7b35	16913
 pen-taper-in	ee6e1ec925d80fa2	15205
 pen-curve-opacity	ab4d31b3160440ff	16246
+pen-curve-path	2b0d0f538d754e0b	16558
+pen-stabilised	34799c58f8f8036d	15923
+pen-square-turning	7fd1fa6cd2b651da	24463
 eraser-default	155202e73fe42d8d	22583
 eraser-soft	2de703d02edc5a0d	16332
 eraser-direct	ef9e80cc2cdd146d	15697
@@ -33,4 +36,5 @@ blend-smear-square	a2bbe7739b5dd091	31662
 blend-mix	dcd6bd22f762b96e	25931
 blend-mix-colour	7bbd59b080e390d8	26115
 blend-pressure-pickup	b4d05342b837dc55	25775
+blend-stabilised	03e367c4ca5d3a55	24594
 blend-soften	77964f68d3b4ca6a	11291

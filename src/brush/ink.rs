@@ -161,10 +161,12 @@ impl Dabs {
 
     pub(super) fn add(&mut self, doc: &mut Doc, st: &BrushProgram, x: f64, y: f64, s: &Sample) {
         let turns = st.turns();
+        // What the pen turns the footprint by (its lean or barrel, through the dynamics).
+        let offset = if turns { st.angle_at(s) } else { 0.0 };
         let cur = Dab { x, y, size: st.width(s).max(1.0), strength: st.opacity_factor(s), angle: 0.0 };
         let Some(prev) = self.last else {
             // (The very first stamp has no direction to follow yet: it is upright, or random.)
-            let angle = if turns && st.direction == BrushDirection::Random { self.random_angle() } else { 0.0 };
+            let angle = offset + if turns && st.direction == BrushDirection::Random { self.random_angle() } else { 0.0 };
             let cur = Dab { angle, ..cur };
             self.batch.push(cur);
             self.last = Some(cur);
@@ -201,11 +203,12 @@ impl Dabs {
             let t = at / dist;
             let lerp = |a: f64, b: f64| a + (b - a) * t;
             let size = lerp(prev.size, cur.size);
-            let angle = match (turns, st.direction) {
-                (true, BrushDirection::Random) => self.random_angle(),
-                (true, BrushDirection::Follow) => self.heading,
-                _ => 0.0,
-            };
+            let angle = offset
+                + match (turns, st.direction) {
+                    (true, BrushDirection::Random) => self.random_angle(),
+                    (true, BrushDirection::Follow) => self.heading,
+                    _ => 0.0,
+                };
             let dab = Dab { x: lerp(prev.x, cur.x), y: lerp(prev.y, cur.y), size, strength: lerp(prev.strength, cur.strength), angle };
             self.batch.push(dab);
             at += spacing_px(st, size);

@@ -10,6 +10,7 @@ use super::tip::brush_px;
 use super::wet::{Smudge, SMUDGE_MAX_GPU};
 use super::wet::smear_step;
 use super::dynamics::Sample;
+use super::path::{Path, PenSample};
 use crate::{
     doc::Doc,
     raster::{IRect, RoundBrush},
@@ -30,10 +31,17 @@ pub struct Stroke {
     batching: bool,
     /// See `set_gpu_capture`.
     gpu_capture: bool,
-    /// The last sample (canvas x, y, pressure), so a size change can be stamped at once.
-    sample: Option<(f64, f64, f64)>,
+    /// The last sample drawn, so a size change can be stamped at once.
+    sample: Option<PenSample>,
     /// Distance travelled along the stroke so far (canvas px), for the dynamics' distance sensor.
     distance: f64,
+    /// When the stroke began (the first sample's time, ms) and the smoothed pen speed (px/s).
+    t0: Option<f64>,
+    speed: f64,
+    /// The pen's samples become the samples drawn here (stabiliser, curves).
+    path: Path,
+    /// Scratch for what `path` hands on (reused).
+    drawn: Vec<PenSample>,
 }
 
 impl Stroke {
@@ -51,6 +59,10 @@ impl Stroke {
             gpu_capture: false,
             sample: None,
             distance: 0.0,
+            t0: None,
+            speed: 0.0,
+            path: Path::new(style.path),
+            drawn: Vec::new(),
         }
     }
 
@@ -117,12 +129,32 @@ impl Stroke {
     /// when the stroke ends, before the document commits it to history; a stroke that is dropped
     /// without it loses the pixels of its last few submits.
     pub fn finish(&mut self, doc: &mut Doc) {
+        self.end_path(doc);
         if let Some(d) = self.dabs.as_mut() {
             d.collect(doc, crate::gpu_readback::Collect::All);
         }
         if let Some(s) = self.smudge.as_mut() {
             s.collect_gpu(doc, crate::gpu_readback::Collect::All);
         }
+    }
+
+    /// The pen has lifted: draw what the path still owes (the stabiliser catching up, the last
+    /// curve piece). `finish` does it too; calling it first lets the caller take the GPU results
+    /// of those last pieces like any others. Calling it again draws nothing.
+    pub fn end_path(&mut self, doc: &mut Doc) {
+        let mut drawn = std::mem::take(&mut self.drawn);
+        drawn.clear();
+        self.path.end(&mut drawn);
+        if !drawn.is_empty() {
+            let batching = self.batching;
+            self.batching = true;
+            for s in &drawn {
+                self.draw(doc, s);
+            }
+            self.end_batch(doc);
+            self.batching = batching;
+        }
+        self.drawn = drawn;
     }
 
     fn add_dab(&mut self, doc: &mut Doc, st: &BrushProgram, x: f64, y: f64, s: &Sample) {
@@ -150,25 +182,65 @@ impl Stroke {
 
     /// The brush diameter at the last sample (what the cursor shows while drawing).
     pub fn width_now(&self) -> Option<f64> {
-        let (_, _, pressure) = self.sample?;
-        Some(self.style.width(&Sample { pressure, distance: self.distance }))
+        let s = self.sample?;
+        Some(self.style.width(&self.sensed(&s)))
     }
 
-    /// Feed the last sample again (after `set_style`), so a bigger brush is stamped where the
-    /// pointer is right away instead of on the next movement.
+    /// Feed the last sample drawn again (after `set_style`), so a bigger brush is stamped where
+    /// the pointer is right away instead of on the next movement.
     pub fn restamp(&mut self, doc: &mut Doc) {
-        if let Some((x, y, pressure)) = self.sample {
-            self.add(doc, x, y, pressure);
+        if let Some(s) = self.sample {
+            self.draw(doc, &s);
         }
     }
 
-    /// Add one sample (canvas-space position, raw pressure 0..1).
+    /// Add one sample with only a position (canvas space) and a raw pressure 0..1.
+    #[cfg(test)]
     pub fn add(&mut self, doc: &mut Doc, x: f64, y: f64, pressure: f64) {
-        if let Some((px, py, _)) = self.sample {
-            self.distance += (x - px).hypot(y - py);
+        self.add_pen(doc, PenSample::at(x, y, pressure));
+    }
+
+    /// Add one pen sample: it goes through the path (stabiliser, curves), and what that hands on
+    /// is drawn.
+    pub fn add_pen(&mut self, doc: &mut Doc, pen: PenSample) {
+        let mut drawn = std::mem::take(&mut self.drawn);
+        drawn.clear();
+        self.path.push(pen, &mut drawn);
+        for s in &drawn {
+            self.draw(doc, s);
         }
-        self.sample = Some((x, y, pressure));
-        let sample = Sample { pressure, distance: self.distance };
+        self.drawn = drawn;
+    }
+
+    /// What the sensors see at a drawn sample (with the stroke's distance, time and speed).
+    fn sensed(&self, s: &PenSample) -> Sample {
+        let time = match (self.t0, s.time) {
+            (Some(t0), Some(t)) => (t - t0).max(0.0),
+            _ => 0.0,
+        };
+        Sample { pressure: s.pressure, distance: self.distance, tilt: s.tilt, twist: s.twist, time, speed: self.speed }
+    }
+
+    /// Draw one sample of the path.
+    fn draw(&mut self, doc: &mut Doc, s: &PenSample) {
+        if self.t0.is_none() {
+            self.t0 = s.time;
+        }
+        if let Some(prev) = self.sample {
+            let step = (s.x - prev.x).hypot(s.y - prev.y);
+            self.distance += step;
+            if let (Some(a), Some(b)) = (prev.time, s.time) {
+                let dt = b - a;
+                if dt > 0.0 {
+                    // Smoothed over roughly 30 ms, so the sample rate does not show.
+                    let k = (dt / 30.0).min(1.0);
+                    self.speed += (step / dt * 1000.0 - self.speed) * k;
+                }
+            }
+        }
+        self.sample = Some(*s);
+        let (x, y) = (s.x, s.y);
+        let sample = self.sensed(s);
         let st = self.style;
         if st.blend {
             self.add_blend(doc, x, y, &sample);

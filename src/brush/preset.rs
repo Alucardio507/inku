@@ -161,6 +161,8 @@ pub struct BrushPreset {
     pub ink: InkOpts,
     pub wet: Wet,
     pub dynamics: Dynamics,
+    /// How the stroke follows the pen (stabiliser, curves).
+    pub stroke: super::path::StrokeOpts,
 }
 
 impl BrushPreset {
@@ -201,6 +203,7 @@ impl BrushPreset {
         self.wet.pickup = unit(self.wet.pickup, d.wet.pickup);
         self.wet.colour = unit(self.wet.colour, d.wet.colour);
         self.dynamics = self.dynamics.sanitized();
+        self.stroke = self.stroke.sanitized();
         self
     }
 
