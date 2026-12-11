@@ -120,6 +120,19 @@ thread_local! {
     static SAVE_GENERATION: Cell<u64> = const { Cell::new(0) };
 }
 
+/// Where the app keeps what the user made besides drawings (the brush library):
+/// `$XDG_DATA_HOME/inku`, else `~/.local/share/inku` (`%APPDATA%\inku` on Windows).
+pub(crate) fn data_dir() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("XDG_DATA_HOME").filter(|p| !p.is_empty()) {
+        return Some(PathBuf::from(path).join("inku"));
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(path) = std::env::var_os("APPDATA").filter(|p| !p.is_empty()) {
+        return Some(PathBuf::from(path).join("inku"));
+    }
+    std::env::var_os("HOME").filter(|p| !p.is_empty()).map(|home| PathBuf::from(home).join(".local").join("share").join("inku"))
+}
+
 fn config_path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("XDG_CONFIG_HOME").filter(|p| !p.is_empty()) {
         return Some(PathBuf::from(path).join("inku"));

@@ -932,7 +932,7 @@ impl Dock {
 fn install_css() {
     let Some(display) = gdk::Display::default() else { return };
     let css = gtk::CssProvider::new();
-    css.load_from_string(CSS);
+    css.load_from_string(&format!("{CSS}{}", crate::brushmenu::CSS));
     // Keep application thumb dimensions stable without overriding GtkRange's native margins,
     // which participate in the same geometry GTK uses to map pointer positions to values.
     gtk::style_context_add_provider_for_display(&display, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
@@ -1333,6 +1333,27 @@ impl Inner {
                 me.evaluate();
             });
             self.ui.tool.add_controller(right);
+            // Development: `INKU_SHOW_BRUSH_EDITOR=<pen|eraser|blend>[:<page>]` opens the brush
+            // editor on that tool and page once the window is up (screenshots of the editor).
+            if let Ok(spec) = std::env::var("INKU_SHOW_BRUSH_EDITOR") {
+                use crate::tool::Tool;
+                let (tool, page) = spec.split_once(':').unwrap_or((spec.as_str(), "tip"));
+                let tool = match tool {
+                    "eraser" => Tool::Eraser,
+                    "blend" => Tool::Blend,
+                    _ => Tool::Pen,
+                };
+                let (weak, page) = (Rc::downgrade(self), page.to_string());
+                glib::timeout_add_local_once(Duration::from_millis(1200), move || {
+                    let Some(me) = weak.upgrade() else { return };
+                    me.canvas.bench_tool(tool, tool.style().default_width);
+                    me.brush_open.set(true);
+                    me.brush_hover_count.set(1);
+                    me.brush_menu.show_page(&page);
+                    me.brush_menu.popup(me.beside_dock(me.ui.tool.upcast_ref()));
+                    me.evaluate();
+                });
+            }
             let weak = Rc::downgrade(self);
             self.brush_menu.connect_closed(move || {
                 if let Some(me) = weak.upgrade() {

@@ -10,7 +10,7 @@ Keep the hand-written part under 20 lines. Only the map is auto-generated (`scri
 - CPU reference twins: gpu_fx↔effects, brush/gpu_ink↔brush/ink (dabs), brush/gpu_wet↔brush/wet. Change both.
 - WGSL shaders are inline `const ..._WGSL` strings in `gpu*.rs`, `brush/gpu_*.rs` (+ `gpu_canvas/selection.rs`).
 - Build/test: `cargo build`, `cargo test` (dev is opt-level 3). Needs GTK >= 4.16 + libjxl (Nix `flake.nix`).
-- Env: `INKU_GPU=0` CPU brush, `INKU_BLEND_CPU=1` CPU blend, `INKU_GPU_CANVAS=0` no GPU compositor, `INKU_GPU_FENCE=0` CPU waits for each frame (no dmabuf fence), `INKU_FULL_RESIDENCY=0` tiled residency only.
+- Env: `INKU_GPU=0` CPU brush, `INKU_BLEND_CPU=1` CPU blend, `INKU_GPU_CANVAS=0` no GPU compositor, `INKU_GPU_FENCE=0` CPU waits for each frame (no dmabuf fence), `INKU_FULL_RESIDENCY=0` tiled residency only, `INKU_SHOW_BRUSH_EDITOR=pen:tip` opens the brush editor (tool:page) at start.
 - Perf/rendering changes: `scripts/bench.sh -b HEAD [scenarios]` (A/B vs HEAD: 3 interleaved pinned runs a side; `-U` capped+uncapped, `-B 'K=V'` A/B an env flag, `-p` plan, `-l` list, `-h` all). Prints only the verdict; the rest stays in its session dir (`results.tsv`, `compare.tsv`, `frames/`, shot diffs): grep it, never cat. Details: `head -70 src/bench.rs`.
 - Debug log: Settings > Diagnostic log → `~/.cache/inku/inku.log`.
 
@@ -21,17 +21,26 @@ bench.rs 2236L gtk Scripted benchmark: drives the real canvas on the real frame 
 bench_stats.rs 1044L Benchmark results as data (GTK-free): the `results.tsv` the scripted
 blend.rs 578L The pixel maths of the brush engines: blend modes and quantising (the
 brush/dynamics.rs 516L Brush dynamics: what the pen does (sensors) shaping what the brush does
-brush/engine.rs 92L The engines a stroke draws with, behind one interface (`Engine`)
+brush/engine.rs 101L The engines a stroke draws with, behind one interface (`Engine`)
 brush/golden.rs 344L gtk Brush reference pictures: the safety net for reworking the brush
 brush/gpu_ink.rs 1459L GPU brush rasterisation and compositing
 brush/gpu_wet.rs 1390L The Blend tool on the GPU
 brush/ink.rs 1173L The ink engine: every brush but the Blend tool, on one raster path
-brushmenu.rs 1167L gtk The brush editor: right-click the brush button in the dock
+brush/library.rs 325L The brush library: named presets to choose from in the brush editor
+brushmenu/curve.rs 263L gtk A response-curve editor: the curve a sensor goes through
+brushmenu/dynamics.rs 600L gtk The Dynamics page: what follows the pen (`brush::dynamics`)
+brushmenu/mod.rs 425L gtk The brush editor: right-click the brush button in the dock
+brushmenu/paint.rs 405L gtk The Paint page: how paint lands
+brushmenu/presets.rs 296L gtk The preset chooser in the editor's header: a button naming the current
+brushmenu/stroke.rs 79L gtk The Stroke page: how the stroke follows the pen (`brush::path`)
+brushmenu/tip.rs 310L gtk The Tip page: the footprint (the analytic shape or an image, each shown
+brushmenu/widgets.rs 358L gtk The brush editor's own widgets: a slider with two thumbs (`Range`)
 brush/mix.rs 225L The colour spaces the Blend tool mixes in (`MixSpace`): a pixel
-brush/mod.rs 42L Brushes: everything between a pen sample and the pixels it changes
+brush/mod.rs 46L Brushes: everything between a pen sample and the pixels it changes
 brush/path.rs 352L The path a stroke follows: pen samples in, the samples to draw out
 brush/pigment.rs 408L Mixing colours as paint (Kubelka-Munk): the Paint mix space of the wet
 brush/preset.rs 436L Brush presets: everything the user can set about a brush, as data
+brush/preview.rs 142L A short stroke drawn with a preset, for the brush editor: the real
 brush/program.rs 498L A brush compiled for a stroke: the tool, its preset, size, opacity
 brush/source.rs 161L What the wet engine picks paint up from when that is more than
 brush/stroke.rs 236L A stroke in progress: the one object the canvas talks to (`add_pen`
@@ -43,7 +52,7 @@ canvas.rs 6857L gtk The canvas widget: GPU rendering + all pointer input
 color_math.rs 96L UI-independent colour conversion routines shared by the document engine
 color.rs 2141L gtk Colour choice: an OKLCH wheel, a hue ring with a lightness/chroma
 compute.rs 208L The application's single bounded CPU execution pool
-dock.rs 2878L gtk The tool dock: a small panel at one edge of the window that stays out
+dock.rs 2899L gtk The tool dock: a small panel at one edge of the window that stays out
 doc.rs 5088L The document: a sparse grid of pixel tiles plus patch-based undo/redo
 effects/ascii.rs 368L ASCII art: the layer redrawn as a grid of text characters, one per
 effects/more.rs 1171L The rest of the effects: colour adjustments, a palette, RGB shift
@@ -68,7 +77,7 @@ pointer_lock.rs 132L gtk Wayland pointer lock for the Ctrl+Alt brush resize: the
 raster.rs 452L Exact, gap-free raster of a square swept between two places/sizes
 render.rs 2777L gtk GTK/GDK presentation resources for document tiles
 select.rs 756L Selection: which canvas pixels may be painted
-settings.rs 500L Small, versioned user preferences for inku
+settings.rs 513L Small, versioned user preferences for inku
 thumb.rs 215L gtk Small thumbnails drawn by GSK on the GPU (the dock's navigator
 tool.rs 214L Tools and their settings as plain data (the dock picks and edits them)
 transform.rs 169L gtk The transform tool (Ctrl+T): move and scale the selection, or the whole

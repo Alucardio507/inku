@@ -1,6 +1,7 @@
 //! Brushes: everything between a pen sample and the pixels it changes.
 //!
 //!   * `preset`  what the user sets about a brush, saved as RON (tip, ink, wet paint, dynamics)
+//!   * `library` named presets: the built-in brushes and the user's own (one RON file each)
 //!   * `dynamics` sensors (pressure, distance, ...) through curves driving size, opacity, ...
 //!   * `path`    how the stroke follows the pen: stabiliser, smooth curves between samples
 //!   * `program` a preset compiled with the tool's size, opacity and colour for one stroke
@@ -12,6 +13,7 @@
 //!   * `wet`     the wet engine (the Blend tool, wet ink): paint picked up, slid along, laid down
 //!   * `source`  what it picks up from besides the layer it paints on (the layers around it)
 //!   * `mix`     the colour spaces the Blend tool mixes in
+//!   * `preview` a short stroke drawn with a preset, for the brush editor
 //!   * `gpu_ink`, `gpu_wet`  the GPU kernels of `ink` and `wet` (the CPU code is their reference)
 //!   * `golden`  reference pictures every engine change is checked against (tests only)
 //!
@@ -22,10 +24,12 @@ pub(crate) mod dynamics;
 pub(crate) mod gpu_ink;
 pub(crate) mod gpu_wet;
 mod ink;
+pub(crate) mod library;
 pub(crate) mod mix;
 pub(crate) mod path;
 pub(crate) mod pigment;
 pub(crate) mod preset;
+pub(crate) mod preview;
 pub(crate) mod program;
 pub(crate) mod source;
 mod engine;
