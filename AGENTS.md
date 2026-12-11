@@ -133,7 +133,14 @@ gpu_mip.rs 619L The canvas mip filters on the GPU: zoomed-out tiles reduced
 gpu_readback.rs 186L Results of GPU submits coming back to the CPU without stalling it: each
 gpu.rs 218L The shared compute device: one wgpu device and queue for the whole app
 gpu_util.rs 56L Small wgpu builders shared by every GPU module: a compute pipeline
-io.rs 1574L JPEG XL (lossless) save / open, with layers, built to never leave a bad
+io/blobs.rs 88L The blob cache: layers whose pixels did not change since the last save
+io/codec.rs 215L Pixels through JPEG XL: encoding and decoding one image, splitting
+io/container.rs 197L The file's boxes: the JPEG XL container, the `inkl` box with the layers
+io/disk.rs 214L Writing to disk safely: a temporary file written and read back byte
+io/load.rs 144L Opening a drawing: a file saved here gets its layers back, any other
+io/mod.rs 134L JPEG XL (lossless) save / open, with layers, built to never leave a bad
+io/save.rs 327L Saving a drawing: what is saved (`SaveInput`), checking
+io/tests.rs 299L Tests of saving and opening: round trips, foreign files, damaged files
 log.rs 725L Opt-in diagnostic log, written for another AI (or a human) to read
 main.rs 130L gtk App entry and the list of every shortcut (the window and its wiring
 names.rs 168L Random three-word drawing names ("quiet-amber-fox"), so a drawing
