@@ -46,7 +46,7 @@
 use bytemuck::Zeroable;
 
 use super::gpu_wet::{
-    GpuStamp, Job, SmudgeGpu, CARRY_HALF, FLAG_INIT, OP_LAY, OP_MIX, OP_RESAMPLE, OP_SMEAR_UPDATE, OP_SOFTEN,
+    GpuStamp, Job, SmudgeGpu, CARRY_HALF, FLAG_INIT, FLAG_ROTATE, FLAG_TURNED, OP_LAY, OP_MIX, OP_RESAMPLE, OP_SMEAR_UPDATE, OP_SOFTEN,
 };
 use super::mix::MixSpace;
 use super::source::{self, PickupSource};
@@ -160,6 +160,21 @@ fn grid_origin(x: f64, y: f64, g: usize, cell: i32) -> (f64, f64) {
     let c = cell as f64;
     let half = g as f64 * c * 0.5;
     (((x - half) / c).round() * c, ((y - half) / c).round() * c)
+}
+
+/// Canvas position of the centre of carried cell (`i`, `j`), for a grid of `g` cells of `cell` px
+/// whose (snapped) corner is `org`, turned by `turn` = (sin, cos) about its centre. Unturned, the
+/// plain sum (bit for bit what it always was). The GPU's `cell_centre`.
+#[inline]
+fn cell_at(org: (f64, f64), g: usize, cell: f64, i: usize, j: usize, turn: (f64, f64)) -> (f64, f64) {
+    let (lx, ly) = ((i as f64 + 0.5) * cell, (j as f64 + 0.5) * cell);
+    if turn == (0.0, 1.0) {
+        return (org.0 + lx, org.1 + ly);
+    }
+    let h = g as f64 * cell * 0.5;
+    let (dx, dy) = (lx - h, ly - h);
+    let (s, c) = turn;
+    (org.0 + h + dx * c - dy * s, org.1 + h + dx * s + dy * c)
 }
 
 /// How far the carried paint moves towards fresh paint (Smear: what is under the brush where it
@@ -484,6 +499,14 @@ pub(super) struct Smudge {
     /// Which way the footprint points (`footprint_turns`), and the angle of the current stamp.
     turning: Turning,
     angle: f64,
+    /// The angle the carried grid is turned by (Smear following the stroke: the paint turns with
+    /// the brush; otherwise 0, the grid square to the canvas), and at the previous stamp.
+    carry_angle: f64,
+    prev_carry_angle: f64,
+    /// A GPU job that has to run just before the stamp being planned (turning the carried grid).
+    pre_job: Option<Job>,
+    /// Stamps are being planned for the GPU engine (taken out of `gpu` meanwhile).
+    planning_gpu: bool,
     // Scratch, reused so a pointer movement allocates (almost) nothing.
     pub(super) pts: Vec<(f64, f64)>,
     cov: Vec<f32>,
@@ -563,6 +586,10 @@ impl Smudge {
             cell_key: (0, 0, [0; 4], 0),
             turning: Turning::new(),
             angle: 0.0,
+            carry_angle: 0.0,
+            prev_carry_angle: 0.0,
+            pre_job: None,
+            planning_gpu: false,
             pts: Vec::new(),
             cov: Vec::new(),
             rows: Vec::new(),
@@ -698,13 +725,15 @@ impl Smudge {
     /// How much of each cell of the carried grid the footprint covers (as the stamp now turns):
     /// how much paint a cell exchanges. The GPU's `cell_coverage`.
     fn ensure_cell_mask(&mut self, st: &BrushProgram) {
-        let bits = [st.roundness.to_bits(), st.hardness.to_bits(), st.aspect.to_bits(), self.angle.to_bits()];
+        // (In the grid's own frame: turned with it, the footprint is turned by what is left.)
+        let angle = self.angle - self.carry_angle;
+        let bits = [st.roundness.to_bits(), st.hardness.to_bits(), st.aspect.to_bits(), angle.to_bits()];
         let key = (self.size, self.cell, bits, st.shape.index());
         if self.cell_key == key && self.cell_mask.len() == self.g * self.g {
             return;
         }
         let (g, cellf, half) = (self.g, self.cell as f64, self.size as f64 * 0.5);
-        let (sin, cos) = self.angle.sin_cos();
+        let (sin, cos) = angle.sin_cos();
         self.cell_mask.clear();
         for j in 0..g {
             let ry = ((j as f64 + 0.5) - g as f64 * 0.5) * cellf / half;
@@ -719,7 +748,13 @@ impl Smudge {
 
     /// The angle of the next stamp after the brush moved by (`mdx`, `mdy`): upright, following
     /// the stroke or random (`BrushDirection`), as the ink turns. Kept in `angle`.
+    ///
+    /// A smear that follows the stroke turns its carried paint with it (`carry_angle`): the grid
+    /// stays in the brush's own frame, so nothing is resampled as it turns. Its paint was picked
+    /// up before the stroke had a direction, so when the heading first appears the grid is turned
+    /// into it once (`turn_carry`), keeping the paint where it was on the canvas.
     fn turn(&mut self, st: &BrushProgram, mdx: f64, mdy: f64) -> f64 {
+        let had_heading = self.turning.has_heading();
         self.angle = if !st.footprint_turns() {
             0.0
         } else if st.direction == BrushDirection::Random {
@@ -728,7 +763,53 @@ impl Smudge {
             self.turning.follow(mdx, mdy);
             self.turning.heading()
         };
+        self.prev_carry_angle = self.carry_angle;
+        if self.kind == SmudgeKind::Smear && st.footprint_turns() && st.direction == BrushDirection::Follow {
+            if !had_heading && self.turning.has_heading() {
+                self.turn_carry(self.angle - self.carry_angle);
+                self.prev_carry_angle = self.angle;
+            }
+            self.carry_angle = self.angle;
+        } else {
+            (self.carry_angle, self.prev_carry_angle) = (0.0, 0.0);
+        }
         self.angle
+    }
+
+    /// Turn the carried grid's frame by `delta` keeping its paint where it is on the canvas (a
+    /// resample, done once per stroke: see `turn`). On the GPU, a job just before the stamp.
+    fn turn_carry(&mut self, delta: f64) {
+        if self.needs_pickup || delta == 0.0 {
+            return;
+        }
+        if self.planning_gpu {
+            let mut stamp = GpuStamp::zeroed();
+            stamp.grid = [self.cell as u32, self.g as u32, 0, 0];
+            stamp.fp = [self.cell, self.g as i32, 0, 0];
+            stamp.misc[1] = FLAG_ROTATE;
+            stamp.extra = [delta.cos() as f32, delta.sin() as f32, 0.0, 0.0];
+            stamp.misc[2] = self.gpu_half * CARRY_HALF;
+            self.gpu_half ^= 1;
+            stamp.misc[3] = self.gpu_half * CARRY_HALF;
+            self.pre_job = Some(Job { stamp, ops: OP_RESAMPLE, read: IRect::EMPTY });
+            return;
+        }
+        let (g, cell) = (self.g, self.cell as f64);
+        if self.carry.len() != g * g {
+            return;
+        }
+        let (s, c) = delta.sin_cos();
+        let h = g as f64 * 0.5;
+        let mut carry = vec![[0.0f32; 4]; g * g];
+        for j in 0..g {
+            let ly = (j as f64 + 0.5 - h) * cell;
+            for i in 0..g {
+                let lx = (i as f64 + 0.5 - h) * cell;
+                let (ox, oy) = (lx * c - ly * s, lx * s + ly * c);
+                carry[j * g + i] = sample_img(&self.carry, g, g, ox / cell + h - 0.5, oy / cell + h - 0.5);
+            }
+        }
+        self.carry = carry;
     }
 
     /// Read the region into `rows` (as stored) and `work` (the exact values, in the mixing space).
@@ -867,12 +948,12 @@ impl Smudge {
         }
         let (g, cellf) = (self.g, self.cell as f64);
         let (rw, rh) = ((rg.x1 - rg.x0) as usize, (rg.y1 - rg.y0) as usize);
-        let (gl, gt) = grid_origin(x, y, g, self.cell);
+        let org = grid_origin(x, y, g, self.cell);
         let taps = (self.cell as usize).clamp(1, 2);
+        let turn = self.carry_angle.sin_cos();
         for j in 0..g {
-            let cy = gt + (j as f64 + 0.5) * cellf;
             for i in 0..g {
-                let cx = gl + (i as f64 + 0.5) * cellf;
+                let (cx, cy) = cell_at(org, g, cellf, i, j, turn);
                 self.carry[j * g + i] = tap_avg(if self.source.is_some() { &self.seen } else { &self.work }, rw, rh, rg, cx, cy, cellf, taps);
             }
         }
@@ -961,6 +1042,13 @@ impl Smudge {
         let (sin, cos) = self.angle.sin_cos();
         s.tip = [cos as f32, sin as f32, st.aspect as f32, if st.shape.image().is_some() { 1.0 } else { 0.0 }];
         s.grain = [st.grain.strength as f32, (1.0 / st.grain.scale) as f32, if st.contour_smoothing { 1.0 } else { 0.0 }, 0.0];
+        if self.carry_angle != 0.0 || self.prev_carry_angle != 0.0 {
+            let ((s0, c0), (s1, c1)) = (self.carry_angle.sin_cos(), self.prev_carry_angle.sin_cos());
+            s.turn = [c0 as f32, s0 as f32, c1 as f32, s1 as f32];
+            s.misc[1] |= FLAG_TURNED;
+        } else {
+            s.turn = [1.0, 0.0, 1.0, 0.0];
+        }
         s
     }
 
@@ -979,7 +1067,7 @@ impl Smudge {
             return None;
         };
         let mut stamp = self.base_stamp(st, x, y, fp, strength, e);
-        stamp.misc[1] = FLAG_INIT;
+        stamp.misc[1] |= FLAG_INIT;
         // The touch-down charge (`charge`): loaded into every cell after the pick-up.
         stamp.ink = self.space.to_work(st.pixel);
         stamp.tex = [st.charge.clamp(0.0, 1.0) as f32, 0.0, 0.0, 0.0];
@@ -1102,7 +1190,10 @@ impl Smudge {
         let Some(mut gpu) = self.gpu.take() else { return };
         let mut jobs = std::mem::take(&mut self.jobs);
         jobs.clear();
+        self.planning_gpu = true;
         let ok = self.plan_and_run(&mut gpu, doc, st, pts, strength, e, &mut jobs);
+        self.planning_gpu = false;
+        self.pre_job = None;
         jobs.clear();
         self.jobs = jobs;
         if ok {
@@ -1171,6 +1262,9 @@ impl Smudge {
                 group = IRect::EMPTY;
             }
             group = group.union(fp);
+            if let Some(pre) = self.pre_job.take() {
+                jobs.push(pre); // (turning the carried grid, before the stamp that needs it)
+            }
             jobs.push(job);
         }
         self.flush_gpu(gpu, doc, jobs, group)
@@ -1233,8 +1327,8 @@ impl Smudge {
         let cellf = self.cell as f64;
         let (rw, rh) = ((rg.x1 - rg.x0) as usize, (rg.y1 - rg.y0) as usize);
         let taps = (self.cell as usize).clamp(1, 2);
+        let turn = self.prev_carry_angle.sin_cos();
         for j in 0..g {
-            let cy = prev.1 + (j as f64 + 0.5) * cellf;
             for i in 0..g {
                 let m = self.cell_mask[j * g + i];
                 if m <= 0.0 {
@@ -1243,7 +1337,7 @@ impl Smudge {
                 let c = &mut self.carry[j * g + i];
                 let a = grid_pickup_share(m, share);
                 if a > 0.0 {
-                    let cx = prev.0 + (i as f64 + 0.5) * cellf;
+                    let (cx, cy) = cell_at(prev, g, cellf, i, j, turn);
                     let under = tap_avg(if self.source.is_some() { &self.seen } else { &self.work }, rw, rh, rg, cx, cy, cellf, taps);
                     for k in 0..4 {
                         c[k] += (under[k] - c[k]) * a;
@@ -1334,6 +1428,10 @@ impl Smudge {
         let cellf = self.cell as f64;
         let (gl, gt) = grid_origin(x, y, g, self.cell);
         let inv_cell = 1.0 / cellf;
+        // A turned grid (see `turn`): pixels are found in it through its frame.
+        let turned = self.carry_angle != 0.0;
+        let (tsin, tcos) = self.carry_angle.sin_cos();
+        let gh = g as f64 * cellf * 0.5;
         let hard = st.hardness >= 0.999;
         let soft = 1.0 / (1.0 - st.hardness.clamp(0.0, 0.999));
         let inv_half = 1.0 / half;
@@ -1347,7 +1445,7 @@ impl Smudge {
             let py = fp.y0 + ri as i32;
             let dy = py as f64 + 0.5 - y;
             // The two rows of the carried grid this pixel row sits between.
-            let (r0, r1, ty) = if kind == SmudgeKind::Smear {
+            let (r0, r1, ty) = if kind == SmudgeKind::Smear && !turned {
                 let v = ((py as f64 + 0.5 - gt) * inv_cell - 0.5).clamp(0.0, (g - 1) as f64);
                 let y0 = (v as usize).min(g - 1);
                 let y1 = (y0 + 1).min(g - 1);
@@ -1370,6 +1468,11 @@ impl Smudge {
                 }
                 let under = row[xoff + i];
                 let carried = match kind {
+                    SmudgeKind::Smear if turned => {
+                        let (dx, dy) = (px as f64 + 0.5 - gl - gh, py as f64 + 0.5 - gt - gh);
+                        let (lx, ly) = (dx * tcos + dy * tsin, -dx * tsin + dy * tcos);
+                        sample_img(carry, g, g, (lx + gh) * inv_cell - 0.5, (ly + gh) * inv_cell - 0.5)
+                    }
                     SmudgeKind::Smear => {
                         let u = ((px as f64 + 0.5 - gl) * inv_cell - 0.5).clamp(0.0, (g - 1) as f64);
                         let x0 = (u as usize).min(g - 1);
@@ -1468,7 +1571,7 @@ impl Smudge {
 mod tests {
     use super::*;
     use crate::tool::Tool;
-    use crate::brush::preset::{BrushPreset, PickFrom, SmudgeKind};
+    use crate::brush::preset::{BrushDirection, BrushPreset, PickFrom, SmudgeKind};
     use super::super::stroke::{force_gpu_for_tests, Stroke};
 
     #[test]
@@ -1807,6 +1910,58 @@ mod tests {
                     assert!(worst <= 12 && mean < 1.0, "{from:?} {kind:?} in {space:?}: worst {worst}, mean {mean:.3}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_smear_that_turns_keeps_its_paint_where_it_was() {
+        // Touch down on a red/blue edge, then move a few pixels along it: the stroke now has a
+        // heading (down, a quarter turn), and its carried paint turns with it. It must turn into
+        // that frame once, keeping the paint where it was: else the edge it picked up would be
+        // laid across the stroke.
+        for gpu in [false, true] {
+            if gpu && !crate::gpu::is_ready() {
+                crate::gpu::initialize_async();
+                for _ in 0..100 {
+                    if crate::gpu::is_ready() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                if !crate::gpu::is_ready() {
+                    continue;
+                }
+            }
+            force_gpu_for_tests(Some(gpu));
+            let mut d = red_and_blue(200, 100);
+            let before: Vec<u32> = (0..200).map(|x| d.pixel_at(x, 44)).collect();
+            let mut st = blend_style(BrushPreset::default().with(|o| {
+                o.tip.roundness = 0.0;
+                o.tip.aspect = 0.5;
+                o.tip.direction = BrushDirection::Follow;
+                o.wet.pickup = 1.0;
+                o.wet.length = 0.9;
+            }));
+            st.default_width = 40.0;
+            let mut s = Stroke::new(st);
+            d.begin_stroke();
+            s.add(&mut d, 100.0, 40.0, 1.0);
+            for i in 1..=4 {
+                s.add(&mut d, 100.0, 40.0 + i as f64, 1.0);
+            }
+            s.finish(&mut d);
+            d.end_stroke();
+            force_gpu_for_tests(None);
+            let worst = (0..200)
+                .map(|x| {
+                    let (a, b) = (before[x as usize].to_ne_bytes(), d.pixel_at(x, 44).to_ne_bytes());
+                    (0..4).map(|k| (a[k] as i32 - b[k] as i32).abs()).max().unwrap()
+                })
+                .max()
+                .unwrap();
+            // (Smeared along itself, a straight edge stays as it is; turned the wrong way it
+            // changes by about 30 levels here.)
+            assert!(worst <= 2, "gpu {gpu}: the edge stays where it was (worst change {worst})");
         }
     }
 

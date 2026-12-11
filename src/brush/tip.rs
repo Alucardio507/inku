@@ -111,6 +111,11 @@ impl Turning {
         self.heading
     }
 
+    /// Has the stroke moved far enough yet to have a heading?
+    pub fn has_heading(&self) -> bool {
+        self.has_heading
+    }
+
     /// Turn the heading towards the way the pen just moved (smoothed, so pixel jitter does not
     /// make the footprint tremble). Moves under a pixel are ignored: they have no direction.
     pub fn follow(&mut self, dx: f64, dy: f64) {

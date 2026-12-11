@@ -23,7 +23,7 @@ blend.rs 514L The pixel maths of the brush engines: blend modes and quantising (
 brush/dynamics.rs 516L Brush dynamics: what the pen does (sensors) shaping what the brush does
 brush/golden.rs 340L gtk Brush reference pictures: the safety net for reworking the brush
 brush/gpu_ink.rs 1459L GPU brush rasterisation and compositing
-brush/gpu_wet.rs 1342L The Blend tool on the GPU
+brush/gpu_wet.rs 1383L The Blend tool on the GPU
 brush/ink.rs 1093L The ink engine: every brush but the Blend tool, on one raster path
 brushmenu.rs 1167L gtk The brush editor: right-click the brush button in the dock
 brush/mix.rs 245L The colour spaces the Blend tool mixes in (`MixSpace`): a pixel
@@ -34,8 +34,8 @@ brush/program.rs 498L A brush compiled for a stroke: the tool, its preset, size,
 brush/source.rs 161L What the wet engine picks paint up from when that is more than
 brush/stroke.rs 351L A stroke in progress: the one object the canvas talks to (`add_pen`
 brush/texture.rs 303L Brush textures: the built-in tip images (`TipShape`) and the paper grain
-brush/tip.rs 469L The brush footprint: which pixels one stamp covers and how much
-brush/wet.rs 2186L The wet engine (`Smudge`): the Blend tool's, and the pen's with wet ink
+brush/tip.rs 474L The brush footprint: which pixels one stamp covers and how much
+brush/wet.rs 2341L The wet engine (`Smudge`): the Blend tool's, and the pen's with wet ink
 calc.rs 146L A tiny calculator for number fields (as in Krita): type `1024*2`
 canvas.rs 6857L gtk The canvas widget: GPU rendering + all pointer input
 color_math.rs 96L UI-independent colour conversion routines shared by the document engine

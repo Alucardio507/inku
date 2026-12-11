@@ -81,6 +81,11 @@ pub(crate) const FLAG_INIT: u32 = 2;
 /// Pick-ups read what is seen through the layers around (`src_px`, `seen_at`); `tex.w` is the
 /// painted layer's opacity.
 pub(crate) const FLAG_SOURCE: u32 = 4;
+/// A resample turns the grid as well, by the angle whose cos and sin are `extra.xy`.
+pub(crate) const FLAG_ROTATE: u32 = 8;
+/// The carried grid is turned (`turn`: the stroke's smear follows it): cell centres and the
+/// lay-down go through its frame.
+pub(crate) const FLAG_TURNED: u32 = 16;
 
 /// One entry of the per-stamp parameter table. The WGSL `Stamp` struct has exactly this layout.
 #[repr(C, align(16))]
@@ -115,6 +120,9 @@ pub(crate) struct GpuStamp {
     pub tex: [f32; 4],
     /// The footprint: cos and sin of the angle it is turned by, its aspect, an image tip (> 0).
     pub tip: [f32; 4],
+    /// The carried grid's turn (with `FLAG_TURNED`): cos and sin of its angle now and at the
+    /// previous stamp (wet.rs `carry_angle`).
+    pub turn: [f32; 4],
     /// Paper grain: strength, 1 / texel size (canvas px); z: contour smoothing (> 0: four
     /// samples per pixel, else its centre, as `tip::coverage`); w unused (padding).
     pub grain: [f32; 4],
@@ -146,6 +154,7 @@ struct Stamp {
     ink: vec4<f32>,
     tex: vec4<f32>,
     tip: vec4<f32>,
+    turn: vec4<f32>,
     grain: vec4<f32>,
 };
 
@@ -414,7 +423,14 @@ fn cell_coverage(i: u32, j: u32, s: Stamp) -> f32 {
     let hs = s.shape.x * 0.5;
     let rx = ((f32(i) + 0.5) - g * 0.5) * cell / hs;
     let ry = ((f32(j) + 0.5) - g * 0.5) * cell / hs;
-    return stamp_tip(rx, ry, s);
+    // In the grid's frame: a turned grid leaves the footprint turned by the difference.
+    var cs = s.tip.xy;
+    if (s.misc.y & 16u) != 0u {
+        cs = vec2<f32>(s.tip.x * s.turn.x + s.tip.y * s.turn.y, s.tip.y * s.turn.x - s.tip.x * s.turn.y);
+    }
+    let u = rx * cs.x + ry * cs.y;
+    let v = -rx * cs.y + ry * cs.x;
+    return tip_shape_at(u, v, s.tip.z, s.tip.w, s.shape.y, s.shape.z);
 }
 
 fn grid_pickup_share(coverage: f32, pickup: f32) -> f32 {
@@ -425,14 +441,25 @@ fn grid_pickup_share(coverage: f32, pickup: f32) -> f32 {
 
 // Centre of grid cell (i, j) on the canvas: the grid's corner is snapped to whole cells (see
 // wet::grid_origin), at this stamp (org.xy) or at the previous one (org.zw).
-fn cell_centre(i: u32, j: u32, s: Stamp) -> vec2<f32> {
+// A cell's centre for a grid cornered at `org`, turned by (cos, sin) `cs` about its centre when
+// FLAG_TURNED: wet.rs `cell_at`.
+fn cell_at(i: u32, j: u32, org: vec2<f32>, cs: vec2<f32>, s: Stamp) -> vec2<f32> {
     let cell = f32(s.grid.x);
-    return s.org.xy + (vec2<f32>(f32(i), f32(j)) + 0.5) * cell;
+    let local = (vec2<f32>(f32(i), f32(j)) + 0.5) * cell;
+    if (s.misc.y & 16u) == 0u {
+        return org + local;
+    }
+    let h = f32(s.grid.y) * cell * 0.5;
+    let d = local - vec2<f32>(h, h);
+    return org + vec2<f32>(h, h) + vec2<f32>(d.x * cs.x - d.y * cs.y, d.x * cs.y + d.y * cs.x);
+}
+
+fn cell_centre(i: u32, j: u32, s: Stamp) -> vec2<f32> {
+    return cell_at(i, j, s.org.xy, s.turn.xy, s);
 }
 
 fn prev_cell_centre(i: u32, j: u32, s: Stamp) -> vec2<f32> {
-    let cell = f32(s.grid.x);
-    return s.org.zw + (vec2<f32>(f32(i), f32(j)) + 0.5) * cell;
+    return cell_at(i, j, s.org.zw, s.turn.zw, s);
 }
 
 // ---- kernels: the carried paint -----------------------------------------------------------------------
@@ -452,8 +479,14 @@ fn resample(@builtin(global_invocation_id) id: vec3<u32>) {
     let old_cell = f32(s.fp.x);
     let old_g = u32(s.fp.y);
     let new_cell = f32(s.grid.x);
-    let oy = ((f32(id.y) + 0.5) - f32(ng) * 0.5) * new_cell;
-    let ox = ((f32(id.x) + 0.5) - f32(ng) * 0.5) * new_cell;
+    var oy = ((f32(id.y) + 0.5) - f32(ng) * 0.5) * new_cell;
+    var ox = ((f32(id.x) + 0.5) - f32(ng) * 0.5) * new_cell;
+    if (s.misc.y & 8u) != 0u {
+        // Turned as well (wet.rs `turn_carry`): the new frame is the old one turned by extra.xy.
+        let rx = ox * s.extra.x - oy * s.extra.y;
+        oy = ox * s.extra.y + oy * s.extra.x;
+        ox = rx;
+    }
     let v = oy / old_cell + f32(old_g) * 0.5 - 0.5;
     let u = ox / old_cell + f32(old_g) * 0.5 - 0.5;
     carry[s.misc.w + id.y * ng + id.x] = sample_carry(s.misc.z, old_g, u, v);
@@ -754,8 +787,16 @@ fn lay(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_i
                 if s.grid.z == 0u {
                     let g = s.grid.y;
                     let cell = f32(s.grid.x);
-                    let u = (f32(gx) + 0.5 - s.org.x) / cell - 0.5;
-                    let v = (f32(gy) + 0.5 - s.org.y) / cell - 0.5;
+                    var u = (f32(gx) + 0.5 - s.org.x) / cell - 0.5;
+                    var v = (f32(gy) + 0.5 - s.org.y) / cell - 0.5;
+                    if (s.misc.y & 16u) != 0u {
+                        // Through the turned grid's frame (wet.rs, the turned lay-down).
+                        let h = f32(g) * cell * 0.5;
+                        let d = vec2<f32>(f32(gx) + 0.5, f32(gy) + 0.5) - s.org.xy - vec2<f32>(h, h);
+                        let l = vec2<f32>(d.x * s.turn.x + d.y * s.turn.y, -d.x * s.turn.y + d.y * s.turn.x);
+                        u = (l.x + h) / cell - 0.5;
+                        v = (l.y + h) / cell - 0.5;
+                    }
                     carried = sample_carry(s.misc.w, g, u, v);
                 } else if s.grid.z == 1u {
                     carried = carry[s.misc.w];
