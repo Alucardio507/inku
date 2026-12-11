@@ -163,6 +163,8 @@ struct Params {
     bases: vec4<u32>,
     // canvas position of the dab coordinate origin
     origin: vec4<i32>,
+    // aspect, image tip (> 0), grain strength, 1 / grain texel size
+    tip: vec4<f32>,
 };
 
 struct Dab {
@@ -190,6 +192,10 @@ struct Dab {
 @group(0) @binding(7) var<storage, read> sweep_rows: array<vec4<i32>>;
 @group(0) @binding(8) var<uniform> p: Params;
 @group(0) @binding(9) var<uniform> flow_table: array<vec4<f32>, 256>;
+// The tip image (`texture::TIP_RES`², R8, four texels per word) and the paper grain
+// (`texture::GRAIN_RES`², the same packing).
+@group(0) @binding(10) var<storage, read> tip_image: array<u32>;
+@group(0) @binding(11) var<storage, read> grain_tex: array<u32>;
 
 var<workgroup> wg_lo: array<atomic<u32>, 16>;
 var<workgroup> wg_hi: array<atomic<u32>, 16>;
@@ -224,10 +230,11 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
         let before = alpha_state[at];
         var current = before;
         let pixel = vec2<f32>(f32(i32(gx) - p.origin.x) + 0.5, f32(i32(gy) - p.origin.y) + 0.5);
+        let grain = grain_factor(gx, gy);
         // The alpha accumulator is quantised after each dab just like the CPU path.
         for (var k = 0u; k < p.batch.x; k = k + 1u) {
             let dab = dabs[p.batch.z + k];
-            let c = dab_coverage_at(pixel, dab);
+            let c = dab_coverage_at(pixel, dab) * grain;
             if c > 0.0 {
                 let flow = clamp(dab.more.x, 0.01, 1.0);
                 let old = f32(current) / 65535.0;
@@ -329,6 +336,65 @@ const SAMPLING_WGSL: &str = r#"fn sample_mask(pos: vec2<f32>, dim: i32) -> f32 {
     return floor(clamp(top + (bottom - top) * ty, 0.0, 1.0) * 255.0 + 0.5) / 255.0;
 }
 
+// texture::sample_tip
+fn tip_texel(x: i32, y: i32) -> f32 {
+    if x < 0 || y < 0 || x >= 256 || y >= 256 {
+        return 0.0;
+    }
+    let i = u32(y * 256 + x);
+    return f32((tip_image[i >> 2u] >> ((i & 3u) * 8u)) & 255u);
+}
+
+fn tip_image_at(u: f32, v: f32) -> f32 {
+    let x = (u + 1.0) * 0.5 * 256.0 - 0.5;
+    let y = (v + 1.0) * 0.5 * 256.0 - 0.5;
+    let x0 = floor(x);
+    let y0 = floor(y);
+    let tx = x - x0;
+    let ty = y - y0;
+    let ix = i32(x0);
+    let iy = i32(y0);
+    let top = tip_texel(ix, iy) + (tip_texel(ix + 1, iy) - tip_texel(ix, iy)) * tx;
+    let bottom = tip_texel(ix, iy + 1) + (tip_texel(ix + 1, iy + 1) - tip_texel(ix, iy + 1)) * tx;
+    return (top + (bottom - top) * ty) * (1.0 / 255.0);
+}
+
+// tip::tip_at: the footprint at (u, v), flattened by the aspect, then the shape or the image.
+fn tip_at(u: f32, v: f32) -> f32 {
+    let w = v / p.tip.x;
+    if p.tip.y > 0.0 {
+        return tip_image_at(u, w);
+    }
+    return dab_coverage(u, w, p.shape.x, p.shape.y);
+}
+
+// texture::grain_factor
+fn grain_texel(x: i32, y: i32) -> f32 {
+    let i = u32(y * 256 + x);
+    return f32((grain_tex[i >> 2u] >> ((i & 3u) * 8u)) & 255u);
+}
+
+fn grain_factor(gx: u32, gy: u32) -> f32 {
+    let strength = p.tip.z;
+    if strength <= 0.0 {
+        return 1.0;
+    }
+    let x = (f32(gx) + 0.5) * p.tip.w - 0.5;
+    let y = (f32(gy) + 0.5) * p.tip.w - 0.5;
+    let x0 = floor(x);
+    let y0 = floor(y);
+    let tx = x - x0;
+    let ty = y - y0;
+    let ix = ((i32(x0) % 256) + 256) % 256;
+    let iy = ((i32(y0) % 256) + 256) % 256;
+    let ix1 = (ix + 1) % 256;
+    let iy1 = (iy + 1) % 256;
+    let top = grain_texel(ix, iy) + (grain_texel(ix1, iy) - grain_texel(ix, iy)) * tx;
+    let bottom = grain_texel(ix, iy1) + (grain_texel(ix1, iy1) - grain_texel(ix, iy1)) * tx;
+    let g = (top + (bottom - top) * ty) * (1.0 / 255.0);
+    return 1.0 - strength * (1.0 - g);
+}
+
 fn dab_coverage_at(pixel: vec2<f32>, dab: Dab) -> f32 {
     if dab.centre.w == 2.0 {
         // A sweep: exactly the pixels of its spans (row `centre.y` is the first).
@@ -359,10 +425,10 @@ fn dab_coverage_at(pixel: vec2<f32>, dab: Dab) -> f32 {
         let delta = pixel - dab.centre.xy;
         let u = (delta.x * cs + delta.y * sn) / half_size;
         let v = (-delta.x * sn + delta.y * cs) / half_size;
-        return dab_coverage(u, v, roundness, hardness);
+        return tip_at(u, v);
     }
 
-    if roundness >= 1.0 {
+    if roundness >= 1.0 && p.tip.x >= 1.0 && p.tip.y == 0.0 {
         let distance = length(pixel - dab.centre.xy);
         if hardness >= 0.999 {
             return clamp(half_size - distance + 0.5, 0.0, 1.0);
@@ -380,7 +446,8 @@ fn dab_coverage_at(pixel: vec2<f32>, dab: Dab) -> f32 {
         return sample_mask(uv, dim);
     }
 
-    // Turned or very large brushes use four sub-pixel samples, matching the CPU reference path.
+    // Turned, very large, flattened or image brushes use four sub-pixel samples, matching the CPU
+    // reference path.
     let cs = dab.extra.y;
     let sn = dab.extra.z;
     var sum = 0.0;
@@ -391,7 +458,7 @@ fn dab_coverage_at(pixel: vec2<f32>, dab: Dab) -> f32 {
             let delta = pixel + offset - dab.centre.xy;
             let u = (delta.x * cs + delta.y * sn) / half_size;
             let v = (-delta.x * sn + delta.y * cs) / half_size;
-            sum = sum + dab_coverage(u, v, roundness, hardness) * 0.25;
+            sum = sum + tip_at(u, v) * 0.25;
         }
     }
     return sum;
@@ -576,6 +643,7 @@ struct Params {
     batch: [u32; 4],
     bases: [u32; 4],
     origin: [i32; 4],
+    tip: [f32; 4],
 }
 
 #[repr(C, align(16))]
@@ -692,6 +760,9 @@ pub(crate) struct Pipelines {
     mask_layout: wgpu::BindGroupLayout,
     /// Bound when a chunk needs no mask (the binding must still be valid).
     dummy_mask: Arc<wgpu::Buffer>,
+    /// The paper grain, and the tip images made so far (by `TipShape::index`).
+    grain: wgpu::Buffer,
+    tips: Mutex<Vec<(u32, Arc<wgpu::Buffer>)>>,
     masks: Mutex<MaskCache>,
     /// Resident tile buffers handed from one stroke to the next (already cleared).
     pool: Mutex<Option<Resident>>,
@@ -712,12 +783,22 @@ impl Pipelines {
         let layout = pipeline.get_bind_group_layout(0);
         let mask_layout = mask_pipeline.get_bind_group_layout(0);
         let dummy_mask = Arc::new(make_buffer(device, "inku empty brush mask", 16, wgpu::BufferUsages::STORAGE));
+        let grain = {
+            use wgpu::util::DeviceExt;
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("inku paper grain"),
+                contents: crate::brush::texture::grain(),
+                usage: wgpu::BufferUsages::STORAGE,
+            })
+        };
         Some(Self {
             pipeline,
             layout,
             mask_pipeline,
             mask_layout,
             dummy_mask,
+            grain,
+            tips: Mutex::new(Vec::new()),
             masks: Mutex::new(MaskCache::default()),
             pool: Mutex::new(None),
             max_slots,
@@ -726,6 +807,24 @@ impl Pipelines {
 }
 
 impl GpuContext {
+    /// The tip image of `shape` on the device (made once), or the empty buffer for the analytic
+    /// shape (the binding must still be valid).
+    fn tip_buffer(&self, shape: crate::brush::texture::TipShape) -> Arc<wgpu::Buffer> {
+        let Some(img) = shape.image() else { return self.brush.dummy_mask.clone() };
+        let mut tips = self.brush.tips.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, b)) = tips.iter().find(|(k, _)| *k == shape.index()) {
+            return b.clone();
+        }
+        use wgpu::util::DeviceExt;
+        let buffer = Arc::new(self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("inku brush tip image"),
+            contents: img,
+            usage: wgpu::BufferUsages::STORAGE,
+        }));
+        tips.push((shape.index(), buffer.clone()));
+        buffer
+    }
+
     /// The supersampled R8 mask for a shape, generated on the GPU the first time it is needed and
     /// cached across strokes. The generating dispatch is queued ahead of whatever uses the mask.
     fn mask_buffer(&self, dim: u32, roundness: f64, hardness: f64) -> Option<Arc<wgpu::Buffer>> {
@@ -1146,11 +1245,18 @@ impl GpuBrushEngine {
                 batch: [chunk.dabs.len() as u32, style.paint_mode.index() as u32, chunk.dabs.start as u32, self.tiles_w],
                 bases: [painted_words[k] as u32, span_words[k] as u32, 0, 0],
                 origin: [origin.0, origin.1, 0, 0],
+                tip: [
+                    style.aspect as f32,
+                    if style.shape.image().is_some() { 1.0 } else { 0.0 },
+                    style.grain.strength as f32,
+                    (1.0 / style.grain.scale) as f32,
+                ],
             };
             self.context.queue.write_buffer(&self.params[k], 0, bytemuck::bytes_of(&params));
         }
 
         let resident = self.resident.as_ref().ok_or(())?;
+        let tip = self.context.tip_buffer(style.shape);
         let mut bind_groups = Vec::with_capacity(group.len());
         for (k, chunk) in group.iter().enumerate() {
             let mask = if chunk.mask_dim > 0 {
@@ -1172,6 +1278,8 @@ impl GpuBrushEngine {
                     wgpu::BindGroupEntry { binding: 7, resource: self.rows_buffer.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 8, resource: self.params[k].as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 9, resource: self.flow_buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 10, resource: tip.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 11, resource: self.context.brush.grain.as_entire_binding() },
                 ],
             }));
         }

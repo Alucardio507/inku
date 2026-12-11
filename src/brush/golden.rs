@@ -21,7 +21,8 @@ use crate::doc::Doc;
 use crate::raster::IRect;
 use super::{force_gpu_for_tests, Stroke};
 use crate::tool::{default_settings, pixel, Tool};
-use super::preset::{BrushDirection, BrushPreset, SmudgeKind};
+use super::preset::{BrushDirection, BrushPreset, Grain, SmudgeKind};
+use super::texture::TipShape;
 
 const W: i32 = 320;
 const H: i32 = 200;
@@ -82,6 +83,12 @@ fn cases() -> Vec<Case> {
         c("pen-taper-in", Tool::Pen, round.with(|o| o.dynamics.size.inputs = taper), 16.0, 1.0),
         c("pen-curve-opacity", Tool::Pen, round.with(|o| { o.dynamics.opacity.enabled = true; o.dynamics.opacity.inputs = s_curve }), 16.0, 1.0),
         c("pen-flow-pressure", Tool::Pen, round.with(|o| { o.tip.hardness = 0.5; o.ink.flow = 0.6; o.dynamics.flow.enabled = true }), 24.0, 1.0),
+        c("pen-chalk", Tool::Pen, pen.with(|o| { o.tip.shape = TipShape::Chalk; o.tip.direction = BrushDirection::Random; o.tip.spacing = 0.25 }), 24.0, 1.0),
+        c("pen-bristles", Tool::Pen, pen.with(|o| { o.tip.shape = TipShape::Bristles; o.tip.direction = BrushDirection::Follow; o.tip.spacing = 0.04 }), 28.0, 0.9),
+        c("pen-spatter", Tool::Pen, pen.with(|o| { o.tip.shape = TipShape::Spatter; o.tip.direction = BrushDirection::Random; o.tip.spacing = 0.7 }), 32.0, 1.0),
+        c("pen-flat-nib", Tool::Pen, round.with(|o| { o.tip.aspect = 0.2; o.tip.hardness = 0.9 }), 24.0, 1.0),
+        c("pen-grain", Tool::Pen, round.with(|o| { o.tip.hardness = 0.8; o.tip.grain = Grain { strength: 0.85, scale: 1.0 } }), 24.0, 1.0),
+        c("pen-grain-coarse", Tool::Pen, round.with(|o| { o.tip.hardness = 0.6; o.ink.flow = 0.5; o.tip.grain = Grain { strength: 1.0, scale: 3.0 } }), 24.0, 1.0),
         c("pen-curve-path", Tool::Pen, round.with(|o| o.stroke.curve = true), 16.0, 1.0),
         c("pen-stabilised", Tool::Pen, round.with(|o| { o.stroke.stabilise = 30.0; o.stroke.curve = true }), 16.0, 1.0),
         c("pen-square-turning", Tool::Pen, pen.with(|o| { o.tip.hardness = 0.9; o.dynamics.angle.enabled = true; o.dynamics.angle.inputs = turning }), 20.0, 1.0),

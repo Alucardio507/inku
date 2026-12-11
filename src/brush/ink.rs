@@ -61,6 +61,9 @@ impl Footprint {
 /// Something different every stroke, for the random direction (not cryptographic, not seeded by
 /// anything the user can see).
 fn random_seed() -> u64 {
+    if cfg!(test) {
+        return 0x2545_F491_4F6C_DD1D; // tests: the same "random" turns every run
+    }
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
     let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
@@ -453,7 +456,7 @@ impl Dabs {
                 Footprint::Stamp(d) if d.strength > 0.0 => {
                     let size = brush_px(d.size);
                     let Some(rect) = dab_rect(d, size, w, h) else { continue };
-                    (rect, if st.contour_smoothing && st.roundness < 1.0 && d.angle == 0.0 && size <= MASK_MAX { mask_dim(size) } else { 0 })
+                    (rect, if st.contour_smoothing && st.roundness < 1.0 && st.plain_tip() && d.angle == 0.0 && size <= MASK_MAX { mask_dim(size) } else { 0 })
                 }
                 Footprint::Stamp(_) => continue,
                 Footprint::Sweep { rect, .. } => (*rect, 0),
@@ -606,6 +609,16 @@ impl Dabs {
 
         let mut cov = std::mem::take(&mut self.cov);
         coverage(st, &d, size, r, &mut self.mask, &mut cov);
+        if st.grain.strength > 0.0 {
+            // The paper's grain, fixed to the canvas (see `texture`).
+            let (strength, inv) = (st.grain.strength as f32, (1.0 / st.grain.scale) as f32);
+            for y in r.y0..r.y1 {
+                let row = &mut cov[(y - r.y0) as usize * bw..][..bw];
+                for (i, c) in row.iter_mut().enumerate() {
+                    *c *= crate::brush::texture::grain_factor(r.x0 + i as i32, y, strength, inv);
+                }
+            }
+        }
 
         // Raise the stroke alpha under the stamp, remembering what changed on each row.
         let flow = d.flow.clamp(0.01, 1.0) as f32;

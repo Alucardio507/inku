@@ -1,7 +1,7 @@
 //! The brush footprint: which pixels one stamp covers and how much. Circles are computed
 //! analytically (exact at any subpixel position); other shapes come from a cached supersampled
-//! mask, or (turned) from four samples per pixel. The shape maths itself (`dab_coverage`) is the
-//! one the GPU kernels mirror.
+//! mask, or (turned, flattened or an image) from four samples per pixel. The shape maths itself
+//! (`dab_coverage`, `tip_at`) is the one the GPU kernels mirror.
 
 use super::program::BrushProgram;
 use crate::raster::IRect;
@@ -80,6 +80,17 @@ pub fn dab_coverage(u: f64, v: f64, roundness: f64, hardness: f64) -> f64 {
     let t = (roundness / SQUARE_FALLOFF_BLEND).clamp(0.0, 1.0);
     let blend = t * t * (3.0 - 2.0 * t);
     separable + (rounded - separable) * blend
+}
+
+/// How much of the brush's footprint covers its point (u, v) (-1..=1 both ways, in the
+/// footprint's own axes): flattened by the aspect, then the analytic shape or the tip image.
+#[inline]
+pub(super) fn tip_at(st: &BrushProgram, u: f64, v: f64) -> f64 {
+    let v = v / st.aspect;
+    match st.shape.image() {
+        Some(img) => super::texture::sample_tip(img, u as f32, v as f32) as f64,
+        None => dab_coverage(u, v, st.roundness, st.hardness),
+    }
 }
 
 /// The soft brush's profile: 0 at the edge (`t` = 0) rising to 1 (`t` >= 1). A quintic
@@ -203,13 +214,13 @@ pub(super) fn coverage(st: &BrushProgram, d: &Dab, size: i32, r: IRect, mask: &m
                 } else {
                     (dx / half, dy / half)
                 };
-                out[start + i] = dab_coverage(u, v, st.roundness, st.hardness) as f32;
+                out[start + i] = tip_at(st, u, v) as f32;
             }
         }
         return;
     }
 
-    if st.roundness >= 1.0 {
+    if st.roundness >= 1.0 && st.plain_tip() {
         let hard = st.hardness >= 0.999;
         let inv = 1.0 / half;
         let soft = 1.0 / (1.0 - st.hardness.clamp(0.0, 0.999));
@@ -230,7 +241,7 @@ pub(super) fn coverage(st: &BrushProgram, d: &Dab, size: i32, r: IRect, mask: &m
         return;
     }
 
-    if d.angle == 0.0 && size <= MASK_MAX {
+    if d.angle == 0.0 && size <= MASK_MAX && st.plain_tip() {
         // The mask is stored in normalized brush coordinates, so nearby pressure sizes reuse it.
         // Size buckets keep the one-time build proportional to the brush actually being used.
         let dim = mask_dim(size);
@@ -260,7 +271,7 @@ pub(super) fn coverage(st: &BrushProgram, d: &Dab, size: i32, r: IRect, mask: &m
         }
     }
 
-    // Turned or very large: four subpixel samples per pixel.
+    // Turned, very large, flattened or an image: four subpixel samples per pixel.
     let (sin, cos) = d.angle.sin_cos();
     let turned = d.angle != 0.0;
     for y in r.y0..r.y1 {
@@ -276,7 +287,7 @@ pub(super) fn coverage(st: &BrushProgram, d: &Dab, size: i32, r: IRect, mask: &m
                     } else {
                         (dx / half, dy / half)
                     };
-                    sum += dab_coverage(u, v, st.roundness, st.hardness) * 0.25;
+                    sum += tip_at(st, u, v) * 0.25;
                 }
             }
             out[start + i] = sum as f32;

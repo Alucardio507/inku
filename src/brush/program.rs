@@ -5,7 +5,8 @@
 
 use super::dynamics::{Dynamics, Sample};
 use super::mix::MixSpace;
-use super::preset::{BrushDirection, BrushPreset, SmudgeKind, DEFAULT_SPACING, SWEPT_SPACING};
+use super::preset::{BrushDirection, BrushPreset, Grain, SmudgeKind, DEFAULT_SPACING, SWEPT_SPACING};
+use super::texture::TipShape;
 use crate::blend::BlendMode;
 use crate::tool::{pixel, Ink, Tool};
 
@@ -32,6 +33,12 @@ pub struct BrushProgram {
     pub hardness: f64,
     /// Whether the edge coverage is antialiased (see `preset::Tip::contour_smoothing`).
     pub contour_smoothing: bool,
+    /// The footprint: the shape above, or an image (see `preset::Tip`).
+    pub shape: TipShape,
+    /// Height to width of the footprint (1 = not flattened).
+    pub aspect: f64,
+    /// Paper grain showing through the stroke.
+    pub grain: Grain,
     /// What follows the pen: size, opacity, the Blend tool's rates.
     pub dynamics: Dynamics,
     /// How the stroke follows the pen.
@@ -74,6 +81,9 @@ impl Tool {
             roundness: 0.0,
             hardness: 1.0,
             contour_smoothing: true,
+            shape: TipShape::Shape,
+            aspect: 1.0,
+            grain: Grain::default(),
             dynamics: Dynamics::default(),
             path: super::path::StrokeOpts::default(),
             blend: false,
@@ -132,6 +142,9 @@ impl BrushProgram {
             roundness: p.tip.roundness,
             hardness: p.tip.hardness,
             contour_smoothing: p.tip.contour_smoothing,
+            shape: p.tip.shape,
+            aspect: p.tip.aspect,
+            grain: p.tip.grain,
             direction: p.tip.direction,
             spacing: p.tip.spacing,
             dynamics: p.dynamics,
@@ -146,6 +159,11 @@ impl BrushProgram {
             colour: p.wet.colour,
             ..self
         };
+        if s.blend {
+            // The Blend engine (CPU and GPU) knows only the analytic shape for now: image tips,
+            // aspect and grain reach it with its rebuild into a wet-paint engine.
+            (s.shape, s.aspect, s.grain) = (TipShape::Shape, 1.0, Grain::default());
+        }
         if let Some((lo, hi)) = p.dynamics.size.range {
             let big = self.max_width;
             s.min_width = big * lo;
@@ -164,7 +182,12 @@ impl BrushProgram {
     /// mode), has no per-stamp build-up and its stamps are close enough to merge anyway. Anything
     /// else needs real stamps, and so the dab engine.
     pub fn swept(&self) -> bool {
-        self.paint_mode == BlendMode::Normal && self.flow >= 1.0 && !self.dynamics.flow.enabled && self.spacing <= SWEPT_SPACING
+        self.paint_mode == BlendMode::Normal
+            && self.flow >= 1.0
+            && !self.dynamics.flow.enabled
+            && self.spacing <= SWEPT_SPACING
+            && self.plain_tip()
+            && self.grain.strength <= 0.0
     }
 
     /// Is every step of the stroke one exact swept shape (`raster`) instead of stamps? Decided by
@@ -189,7 +212,13 @@ impl BrushProgram {
     /// same whichever way it points, so it never needs to. The blend tool carries a bitmap
     /// instead of stamping a footprint and ignores the direction.
     pub fn turns(&self) -> bool {
-        !self.blend && (self.direction != BrushDirection::Fixed || self.dynamics.angle.enabled) && self.roundness < 1.0
+        !self.blend && (self.direction != BrushDirection::Fixed || self.dynamics.angle.enabled) && (self.roundness < 1.0 || !self.plain_tip())
+    }
+
+    /// Is the footprint the plain analytic shape (no image, not flattened)? Only those have the
+    /// exact circle, the cached masks and the swept shapes.
+    pub fn plain_tip(&self) -> bool {
+        self.shape == TipShape::Shape && self.aspect >= 1.0
     }
 
     /// How far this sample turns the footprint (radians, on top of the brush's direction).
@@ -406,5 +435,35 @@ mod tests {
         assert_eq!(st.wet_at(&Sample::at(1.0)).pickup, st.pickup);
         let off = Tool::Blend.style().with_preset(&BrushPreset::for_tool(Tool::Blend));
         assert_eq!(off.wet_at(&Sample::at(0.1)), off, "off: exactly the settings");
+    }
+
+    #[test]
+    fn image_tips_flattening_and_grain_are_stamped_not_swept() {
+        use crate::brush::preset::Grain;
+        use crate::brush::texture::TipShape;
+        let hard = |f: fn(&mut BrushPreset)| Tool::Pen.style().with_preset(&BrushPreset::default().with(f));
+        assert!(hard(|_| {}).sweeps(), "the plain hard square sweeps");
+        assert!(!hard(|o| o.tip.shape = TipShape::Chalk).sweeps());
+        assert!(!hard(|o| o.tip.aspect = 0.5).sweeps());
+        assert!(!hard(|o| o.tip.grain = Grain { strength: 0.3, scale: 1.0 }).sweeps());
+        // A round tip turns once it is flattened or an image (a plain circle has nothing to turn).
+        let round = |f: fn(&mut BrushPreset)| {
+            Tool::Pen.style().with_preset(&BrushPreset::default().with(|o| {
+                o.tip.roundness = 1.0;
+                o.tip.direction = BrushDirection::Follow;
+            }).with(f))
+        };
+        assert!(!round(|_| {}).turns());
+        assert!(round(|o| o.tip.aspect = 0.3).turns());
+        assert!(round(|o| o.tip.shape = TipShape::Bristles).turns());
+        // Out-of-range values from a hand-edited file are brought back in.
+        let p = BrushPreset::default().with(|o| {
+            o.tip.aspect = 0.0;
+            o.tip.grain = Grain { strength: 7.0, scale: f64::NAN };
+        }).sanitized();
+        assert_eq!((p.tip.aspect, p.tip.grain.strength, p.tip.grain.scale), (crate::brush::preset::MIN_ASPECT, 1.0, 1.0));
+        // The Blend tool keeps the analytic shape until its engine knows the others.
+        let blend = Tool::Blend.style().with_preset(&BrushPreset::for_tool(Tool::Blend).with(|o| o.tip.shape = TipShape::Chalk));
+        assert_eq!(blend.shape, TipShape::Shape);
     }
 }

@@ -10,6 +10,7 @@
 //! loads with the new fields at their defaults; `sanitized` makes any loaded numbers safe.
 
 use serde::{Deserialize, Serialize};
+use super::texture::TipShape;
 
 use super::dynamics::Dynamics;
 use super::mix::MixSpace;
@@ -82,6 +83,9 @@ impl SmudgeKind {
     }
 }
 
+/// Flattest footprint (height / width).
+pub const MIN_ASPECT: f64 = 0.05;
+
 /// The footprint and how stamps are placed.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 #[serde(default)]
@@ -97,11 +101,43 @@ pub struct Tip {
     pub direction: BrushDirection,
     /// Distance between stamps, as a fraction of the brush size.
     pub spacing: f64,
+    /// The footprint itself: the shape set by roundness and hardness, or an image.
+    pub shape: TipShape,
+    /// Height to width of the footprint (1 = as wide as high; less = flattened, as a chisel
+    /// nib or a flat brush). Turns with the footprint.
+    pub aspect: f64,
+    /// The paper's tooth showing through the stroke.
+    pub grain: Grain,
 }
 
 impl Default for Tip {
     fn default() -> Self {
-        Tip { roundness: 0.0, hardness: 1.0, contour_smoothing: false, direction: BrushDirection::Fixed, spacing: DEFAULT_SPACING }
+        Tip {
+            roundness: 0.0,
+            hardness: 1.0,
+            contour_smoothing: false,
+            direction: BrushDirection::Fixed,
+            spacing: DEFAULT_SPACING,
+            shape: TipShape::Shape,
+            aspect: 1.0,
+            grain: Grain::default(),
+        }
+    }
+}
+
+/// Paper grain (`texture::grain`): a canvas-fixed texture that thins the stroke in its hollows.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(default)]
+pub struct Grain {
+    /// 0 = none (the original), 1 = the hollows take no paint at all.
+    pub strength: f64,
+    /// Size of one grain texel in canvas pixels.
+    pub scale: f64,
+}
+
+impl Default for Grain {
+    fn default() -> Self {
+        Grain { strength: 0.0, scale: 1.0 }
     }
 }
 
@@ -197,6 +233,9 @@ impl BrushPreset {
         let d = BrushPreset::default();
         self.tip.roundness = unit(self.tip.roundness, d.tip.roundness);
         self.tip.hardness = unit(self.tip.hardness, d.tip.hardness);
+        self.tip.aspect = if self.tip.aspect.is_finite() { self.tip.aspect.clamp(MIN_ASPECT, 1.0) } else { 1.0 };
+        self.tip.grain.strength = unit(self.tip.grain.strength, 0.0);
+        self.tip.grain.scale = if self.tip.grain.scale.is_finite() { self.tip.grain.scale.clamp(0.25, 16.0) } else { 1.0 };
         self.tip.spacing = if self.tip.spacing.is_finite() { self.tip.spacing.clamp(MIN_SPACING, MAX_SPACING) } else { d.tip.spacing };
         self.ink.flow = if self.ink.flow.is_finite() { self.ink.flow.clamp(0.01, 1.0) } else { d.ink.flow };
         self.wet.length = unit(self.wet.length, d.wet.length);
