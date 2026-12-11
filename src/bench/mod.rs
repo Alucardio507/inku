@@ -213,6 +213,12 @@ static CURRENT: std::sync::Mutex<&'static str> = std::sync::Mutex::new("(startin
 /// window) from "the main thread is busy" (a big setup, a slow save).
 static LAST_TICK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static HEARTBEAT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Milliseconds uncapped runs spent waiting for effect previews: not charged to the timeout
+/// (it is the effects' time, not the frame loop's; a CPU blur of 4096 px takes 0.1 s, and
+/// an effect scenario waits for one preview per frame). Each wait has its own limit instead.
+static EFFECT_WAIT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// One effect preview not finished after this long: the effect hung.
+const EFFECT_HANG: std::time::Duration = std::time::Duration::from_secs(120);
 static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 /// No frame for this long while the main loop is idle: nothing will ever come.
 const NO_FRAMES_S: f64 = 5.0;
@@ -262,8 +268,8 @@ impl Run {
 }
 
 /// Ends a run that has hung (a stuck GPU, a lost window) instead of blocking whoever started
-/// it: after `INKU_BENCH_TIMEOUT` seconds (default: twice the plan plus a minute; 0 = never)
-/// it exits 3, leaving the results written so far.
+/// it: after `INKU_BENCH_TIMEOUT` seconds (default: twice the plan plus a minute; 0 = never;
+/// uncapped waits for effect previews not counted) it exits 3, leaving the results written so far.
 fn watchdog(scenarios: &[&'static Scenario]) {
     let limit = match std::env::var("INKU_BENCH_TIMEOUT").ok().and_then(|v| v.trim().parse::<f64>().ok()) {
         Some(s) if s <= 0.0 => return,
@@ -278,7 +284,8 @@ fn watchdog(scenarios: &[&'static Scenario]) {
     });
     std::thread::spawn(move || {
         let start = std::time::Instant::now();
-        while start.elapsed().as_secs_f64() < limit {
+        let charged = || start.elapsed().as_secs_f64() - EFFECT_WAIT_MS.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0;
+        while charged() < limit {
             if DONE.load(std::sync::atomic::Ordering::Relaxed) {
                 return;
             }
@@ -467,7 +474,16 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
                     // An effect preview being worked out is waited for here, untimed: at
                     // thousands of frames a second the script would otherwise outrun it.
                     if let Some(rx) = r.effect_job.take() {
-                        r.effect_ready = rx.recv().ok();
+                        let waited = std::time::Instant::now();
+                        r.effect_ready = match rx.recv_timeout(EFFECT_HANG) {
+                            Ok(out) => Some(out),
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                eprintln!("inku bench: TIMED OUT: an effect preview in scenario {} took over {} s", sc.name, EFFECT_HANG.as_secs());
+                                std::process::exit(3);
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
+                        };
+                        EFFECT_WAIT_MS.fetch_add(waited.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
                     }
                     let a = std::time::Instant::now();
                     r.step(canvas, sc, t);
