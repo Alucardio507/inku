@@ -14,203 +14,41 @@ use crate::{
 // Mip generation for zoomed-out canvas tiles. Every mip shader starts with `MIP_COMMON_WGSL`; the
 // Lanczos3 ones also with `LANCZOS_WGSL`, whose two separable passes keep the number of taps
 // linear in the source footprint instead of doing a large 2D convolution.
-const MIP_COMMON_WGSL: &str = r#"
-struct MipParams {
-    src_side: u32,
-    dst_side: u32,
-    factor: u32,
-    tile_count: u32,
-};
-
-fn texel(packed: u32) -> vec4<f32> {
-    return vec4<f32>(
-        f32(packed & 255u),
-        f32((packed >> 8u) & 255u),
-        f32((packed >> 16u) & 255u),
-        f32((packed >> 24u) & 255u)
-    );
-}
-"#;
+const MIP_COMMON_WGSL: &str = include_str!("gpu_mip/mip_common.wgsl");
 
 /// The Lanczos3 filter along one axis. Each shader using it defines `tap(tile, along, across)`:
 /// its source texel (0..255 floats) at `along` on the filtered axis (already clamped to the
 /// tile) and `across` on the other.
-const LANCZOS_WGSL: &str = r#"
-fn sinc(x: f32) -> f32 {
-    if abs(x) < 1.0e-6 { return 1.0; }
-    let p = 3.141592653589793 * x;
-    return sin(p) / p;
-}
-
-fn lanczos3(x: f32) -> f32 {
-    if abs(x) >= 3.0 { return 0.0; }
-    return sinc(x) * sinc(x / 3.0);
-}
-
-// The filtered value of reduced texel `along` (on the filtered axis), `across` the other.
-fn lanczos(tile: u32, along: u32, across: u32) -> vec4<f32> {
-    let scale = f32(mp.factor);
-    let centre = (f32(along) + 0.5) * scale - 0.5;
-    let radius = 3.0 * scale;
-    let first = i32(floor(centre - radius));
-    let last = i32(ceil(centre + radius));
-    var sum = vec4<f32>(0.0);
-    var total = 0.0;
-    for (var s = first; s <= last; s = s + 1) {
-        let weight = lanczos3((f32(s) - centre) / scale);
-        if weight == 0.0 { continue; }
-        let clamped = u32(clamp(s, 0, i32(mp.src_side) - 1));
-        sum += tap(tile, clamped, across) * weight;
-        total += weight;
-    }
-    return select(sum, sum / total, abs(total) > 1.0e-6);
-}
-"#;
+const LANCZOS_WGSL: &str = include_str!("gpu_mip/lanczos.wgsl");
 
 /// Horizontal pass: uploaded tile pictures to a float buffer of `dst_side x src_side` per tile.
-const MIP_HORIZONTAL_WGSL: &str = r#"
-@group(0) @binding(0) var<storage, read> source_pixels: array<u32>;
-@group(0) @binding(1) var<storage, read_write> horizontal_pixels: array<vec4<f32>>;
-@group(0) @binding(2) var<uniform> mp: MipParams;
-
-fn tap(tile: u32, x: u32, y: u32) -> vec4<f32> {
-    return texel(source_pixels[tile * mp.src_side * mp.src_side + y * mp.src_side + x]);
-}
-
-@compute @workgroup_size(8, 8, 1)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    let x = id.x;
-    let y = id.y;
-    let tile = id.z;
-    if x >= mp.dst_side || y >= mp.src_side || tile >= mp.tile_count { return; }
-    horizontal_pixels[tile * mp.src_side * mp.dst_side + y * mp.dst_side + x] = lanczos(tile, x, y);
-}
-"#;
+const MIP_HORIZONTAL_WGSL: &str = include_str!("gpu_mip/mip_horizontal.wgsl");
 
 /// Vertical pass: the horizontal pass's buffer to packed premultiplied pixels (read back).
-const MIP_VERTICAL_WGSL: &str = r#"
-@group(0) @binding(0) var<storage, read> horizontal_pixels: array<vec4<f32>>;
-@group(0) @binding(1) var<storage, read_write> reduced_pixels: array<u32>;
-@group(0) @binding(2) var<uniform> mp: MipParams;
-
-fn tap(tile: u32, y: u32, x: u32) -> vec4<f32> {
-    return horizontal_pixels[tile * mp.src_side * mp.dst_side + y * mp.dst_side + x];
-}
-
-fn pack_premultiplied(value: vec4<f32>) -> u32 {
-    let c = clamp(value, vec4<f32>(0.0), vec4<f32>(255.0));
-    let a = u32(round(c.a));
-    let r = min(u32(round(c.r)), a);
-    let g = min(u32(round(c.g)), a);
-    let b = min(u32(round(c.b)), a);
-    return r | (g << 8u) | (b << 16u) | (a << 24u);
-}
-
-@compute @workgroup_size(8, 8, 1)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    let x = id.x;
-    let y = id.y;
-    let tile = id.z;
-    if x >= mp.dst_side || y >= mp.dst_side || tile >= mp.tile_count { return; }
-    reduced_pixels[tile * mp.dst_side * mp.dst_side + y * mp.dst_side + x] = pack_premultiplied(lanczos(tile, y, x));
-}
-"#;
+const MIP_VERTICAL_WGSL: &str = include_str!("gpu_mip/mip_vertical.wgsl");
 
 /// The vertical Lanczos3 pass for the GPU canvas: the same filter, but the reduced tile is
 /// written straight into its slot of a canvas atlas page (a 2D array texture) instead of a
 /// buffer that would have to be read back. Same rounding as `pack_premultiplied`, so the stored
 /// texels are bit-identical to the read-back path.
-const MIP_VERTICAL_ATLAS_WGSL: &str = r#"
-@group(0) @binding(0) var<storage, read> horizontal_pixels: array<vec4<f32>>;
-@group(0) @binding(1) var atlas: texture_storage_2d_array<rgba8unorm, write>;
-@group(0) @binding(2) var<uniform> mp: MipParams;
-@group(0) @binding(3) var<storage, read> layers: array<u32>;
-
-fn tap(tile: u32, y: u32, x: u32) -> vec4<f32> {
-    return horizontal_pixels[tile * mp.src_side * mp.dst_side + y * mp.dst_side + x];
-}
-
-@compute @workgroup_size(8, 8, 1)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    let x = id.x;
-    let y = id.y;
-    let tile = id.z;
-    if x >= mp.dst_side || y >= mp.dst_side || tile >= mp.tile_count { return; }
-    let value = clamp(lanczos(tile, y, x), vec4<f32>(0.0), vec4<f32>(255.0));
-    let a = round(value.a);
-    let rgb = min(round(value.rgb), vec3<f32>(a));
-    textureStore(atlas, vec2<i32>(i32(x), i32(y)), i32(layers[tile]), vec4<f32>(rgb, a) / 255.0);
-}
-"#;
+const MIP_VERTICAL_ATLAS_WGSL: &str = include_str!("gpu_mip/mip_vertical_atlas.wgsl");
 
 /// The horizontal Lanczos3 pass reading a full-resolution tile straight from a GPU canvas atlas
 /// page (the resident document copy) instead of an uploaded buffer: zoomed-out pictures of an
 /// edited tile are rebuilt entirely on the GPU. Texels are turned back into the exact 0..255
 /// integers the buffer path reads, so both paths filter the same numbers.
-const MIP_HORIZONTAL_FROM_ATLAS_WGSL: &str = r#"
-@group(0) @binding(0) var source: texture_2d_array<f32>;
-@group(0) @binding(1) var<storage, read_write> horizontal_pixels: array<vec4<f32>>;
-@group(0) @binding(2) var<uniform> mp: MipParams;
-@group(0) @binding(3) var<storage, read> source_layers: array<u32>;
-
-fn tap(tile: u32, x: u32, y: u32) -> vec4<f32> {
-    return round(textureLoad(source, vec2<i32>(i32(x), i32(y)), i32(source_layers[tile]), 0) * 255.0);
-}
-
-@compute @workgroup_size(8, 8, 1)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    let x = id.x;
-    let y = id.y;
-    let tile = id.z;
-    if x >= mp.dst_side || y >= mp.src_side || tile >= mp.tile_count { return; }
-    horizontal_pixels[tile * mp.src_side * mp.dst_side + y * mp.dst_side + x] = lanczos(tile, x, y);
-}
-"#;
+const MIP_HORIZONTAL_FROM_ATLAS_WGSL: &str = include_str!("gpu_mip/mip_horizontal_from_atlas.wgsl");
 
 /// Hard (nearest) mips for the GPU canvas: each reduced texel is the source's centre sample,
 /// `(x * factor + factor / 2, y * factor + factor / 2)`, as `render::downsample_tile` does on the
 /// CPU. Nothing is filtered, so the stored texels are bit-identical to the CPU reference. This
 /// variant reads uploaded tile pictures (the same source buffer layout as the Lanczos3 passes).
-const NEAREST_INTO_ATLAS_WGSL: &str = r#"
-@group(0) @binding(0) var<storage, read> source_pixels: array<u32>;
-@group(0) @binding(1) var atlas: texture_storage_2d_array<rgba8unorm, write>;
-@group(0) @binding(2) var<uniform> mp: MipParams;
-@group(0) @binding(3) var<storage, read> layers: array<u32>;
-
-@compute @workgroup_size(8, 8, 1)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    let x = id.x;
-    let y = id.y;
-    let tile = id.z;
-    if x >= mp.dst_side || y >= mp.dst_side || tile >= mp.tile_count { return; }
-    let c = mp.factor / 2u;
-    let packed = source_pixels[tile * mp.src_side * mp.src_side + (y * mp.factor + c) * mp.src_side + x * mp.factor + c];
-    textureStore(atlas, vec2<i32>(i32(x), i32(y)), i32(layers[tile]), texel(packed) / 255.0);
-}
-"#;
+const NEAREST_INTO_ATLAS_WGSL: &str = include_str!("gpu_mip/nearest_into_atlas.wgsl");
 
 /// Hard mips reduced GPU to GPU: the centre sample of a resident full-resolution tile (an atlas
 /// level-0 page) stored into a slot of the reduced level. Texels go through the same exact
 /// 0..255 integers as `NEAREST_INTO_ATLAS_WGSL`.
-const NEAREST_ATLAS_TO_ATLAS_WGSL: &str = r#"
-@group(0) @binding(0) var source: texture_2d_array<f32>;
-@group(0) @binding(1) var atlas: texture_storage_2d_array<rgba8unorm, write>;
-@group(0) @binding(2) var<uniform> mp: MipParams;
-@group(0) @binding(3) var<storage, read> source_layers: array<u32>;
-@group(0) @binding(4) var<storage, read> layers: array<u32>;
-
-@compute @workgroup_size(8, 8, 1)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    let x = id.x;
-    let y = id.y;
-    let tile = id.z;
-    if x >= mp.dst_side || y >= mp.dst_side || tile >= mp.tile_count { return; }
-    let c = i32(mp.factor / 2u);
-    let f = i32(mp.factor);
-    let texel = textureLoad(source, vec2<i32>(i32(x) * f + c, i32(y) * f + c), i32(source_layers[tile]), 0);
-    textureStore(atlas, vec2<i32>(i32(x), i32(y)), i32(layers[tile]), round(texel * 255.0) / 255.0);
-}
-"#;
+const NEAREST_ATLAS_TO_ATLAS_WGSL: &str = include_str!("gpu_mip/nearest_atlas_to_atlas.wgsl");
 
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Pod, Zeroable)]

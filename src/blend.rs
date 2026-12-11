@@ -416,12 +416,7 @@ const R2_Y: u32 = 2_447_445_414;
 const GOLDEN: u32 = 2_654_435_769;
 
 /// `threshold` for the GPU kernels.
-pub const THRESHOLD_WGSL: &str = r#"
-fn round_threshold(x: u32, y: u32, seed: u32) -> f32 {
-    let h = x * 3242174889u + y * 2447445414u + seed * 2654435769u;
-    return 0.015625 + f32(h >> 24u) * (0.96875 / 255.0);
-}
-"#;
+pub const THRESHOLD_WGSL: &str = include_str!("blend/threshold.wgsl");
 
 #[cfg(test)]
 mod tests {
