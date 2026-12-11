@@ -11,7 +11,8 @@ use crate::canvas::InkCanvas;
 use crate::blend::BlendMode;
 use crate::brush::mix::MixSpace;
 use crate::brush::tip::dab_coverage;
-use crate::tool::{BrushDirection, BrushOpts, SmudgeKind, Tool, MIN_SPACING};
+use crate::brush::preset::{BrushDirection, BrushPreset, SmudgeKind, MIN_SPACING};
+use crate::tool::Tool;
 use gtk4 as gtk;
 use gtk::{cairo, gdk, prelude::*};
 use std::cell::{Cell, RefCell};
@@ -216,7 +217,7 @@ pub struct BrushMenu {
     canvas: InkCanvas,
     /// The tool being edited, its options, and the size range its own defaults have.
     tool: Cell<Tool>,
-    opts: Cell<BrushOpts>,
+    opts: Cell<BrushPreset>,
     default_range: Cell<(f64, f64)>,
     /// The widgets are being set from `opts` (their change handlers must not write back).
     syncing: Cell<bool>,
@@ -562,7 +563,7 @@ impl BrushMenu {
             popover,
             canvas: canvas.clone(),
             tool: Cell::new(Tool::Pen),
-            opts: Cell::new(BrushOpts::default()),
+            opts: Cell::new(BrushPreset::default()),
             default_range: Cell::new((0.05, 1.0)),
             syncing: Cell::new(false),
             title,
@@ -624,7 +625,7 @@ impl BrushMenu {
             let weak = weak.clone();
             move |s| {
                 if let Some(me) = weak.upgrade() {
-                    me.edit(|o| o.roundness = s.value() / 100.0);
+                    me.edit(|o| o.tip.roundness = s.value() / 100.0);
                 }
             }
         });
@@ -632,7 +633,7 @@ impl BrushMenu {
             let weak = weak.clone();
             move |s| {
                 if let Some(me) = weak.upgrade() {
-                    me.edit(|o| o.hardness = s.value() / 100.0);
+                    me.edit(|o| o.tip.hardness = s.value() / 100.0);
                 }
             }
         });
@@ -640,7 +641,7 @@ impl BrushMenu {
             let weak = weak.clone();
             move |s| {
                 if let Some(me) = weak.upgrade() {
-                    me.edit(|o| o.contour_smoothing = s.is_active());
+                    me.edit(|o| o.tip.contour_smoothing = s.is_active());
                 }
             }
         });
@@ -648,7 +649,7 @@ impl BrushMenu {
             let weak = weak.clone();
             move |s| {
                 if let Some(me) = weak.upgrade() {
-                    me.edit(|o| o.flow = (s.value() / 100.0).clamp(0.01, 1.0));
+                    me.edit(|o| o.ink.flow = (s.value() / 100.0).clamp(0.01, 1.0));
                 }
             }
         });
@@ -656,7 +657,7 @@ impl BrushMenu {
             let weak = weak.clone();
             move |s| {
                 if let Some(me) = weak.upgrade() {
-                    me.edit(|o| o.spacing = spacing_from_slider(s.value()));
+                    me.edit(|o| o.tip.spacing = spacing_from_slider(s.value()));
                 }
             }
         });
@@ -664,7 +665,7 @@ impl BrushMenu {
             let weak = weak.clone();
             move |s| {
                 if let Some(me) = weak.upgrade() {
-                    me.edit(|o| o.length = (s.value() / 100.0).clamp(0.0, 1.0));
+                    me.edit(|o| o.wet.length = (s.value() / 100.0).clamp(0.0, 1.0));
                 }
             }
         });
@@ -672,7 +673,7 @@ impl BrushMenu {
             let weak = weak.clone();
             move |s| {
                 if let Some(me) = weak.upgrade() {
-                    me.edit(|o| o.pickup = (s.value() / 100.0).clamp(0.0, 1.0));
+                    me.edit(|o| o.wet.pickup = (s.value() / 100.0).clamp(0.0, 1.0));
                 }
             }
         });
@@ -680,7 +681,7 @@ impl BrushMenu {
             let weak = weak.clone();
             move |s| {
                 if let Some(me) = weak.upgrade() {
-                    me.edit(|o| o.colour = (s.value() / 100.0).clamp(0.0, 1.0));
+                    me.edit(|o| o.wet.colour = (s.value() / 100.0).clamp(0.0, 1.0));
                 }
             }
         });
@@ -689,7 +690,7 @@ impl BrushMenu {
             button.connect_clicked(move |_| {
                 if let Some(me) = weak.upgrade() {
                     me.mode_menu.popdown();
-                    me.edit(|o| o.mode = mode);
+                    me.edit(|o| o.ink.mode = mode);
                 }
             });
         }
@@ -741,7 +742,7 @@ impl BrushMenu {
                     return;
                 }
                 if let Some(me) = weak.upgrade() {
-                    me.edit(|o| o.mix_space = space);
+                    me.edit(|o| o.wet.mix_space = space);
                 }
             });
         }
@@ -752,7 +753,7 @@ impl BrushMenu {
                     return;
                 }
                 if let Some(me) = weak.upgrade() {
-                    me.edit(|o| o.smudge = kind);
+                    me.edit(|o| o.wet.kind = kind);
                 }
             });
         }
@@ -764,7 +765,7 @@ impl BrushMenu {
                     return;
                 }
                 if let Some(me) = weak.upgrade() {
-                    me.edit(|o| o.direction = direction);
+                    me.edit(|o| o.tip.direction = direction);
                 }
             });
         }
@@ -772,7 +773,7 @@ impl BrushMenu {
             let weak = weak.clone();
             move |s| {
                 if let Some(me) = weak.upgrade() {
-                    me.edit(|o| o.size_pressure = s.is_active());
+                    me.edit(|o| o.dynamics.size.enabled = s.is_active());
                 }
             }
         });
@@ -780,7 +781,7 @@ impl BrushMenu {
             let weak = weak.clone();
             move |s| {
                 if let Some(me) = weak.upgrade() {
-                    me.edit(|o| o.opacity_pressure = s.is_active());
+                    me.edit(|o| o.dynamics.opacity.enabled = s.is_active());
                 }
             }
         });
@@ -788,7 +789,7 @@ impl BrushMenu {
             let weak = weak.clone();
             move |s| {
                 if let Some(me) = weak.upgrade() {
-                    me.edit(|o| o.direct = s.is_active());
+                    me.edit(|o| o.ink.direct = s.is_active());
                 }
             }
         });
@@ -796,7 +797,7 @@ impl BrushMenu {
             let weak = weak.clone();
             move |lo, hi| {
                 if let Some(me) = weak.upgrade() {
-                    me.edit(|o| o.size_range = Some((lo, hi)));
+                    me.edit(|o| o.dynamics.size.range = Some((lo, hi)));
                 }
             }
         });
@@ -804,7 +805,7 @@ impl BrushMenu {
             let weak = weak.clone();
             move |lo, hi| {
                 if let Some(me) = weak.upgrade() {
-                    me.edit(|o| o.opacity_range = (lo, hi));
+                    me.edit(|o| o.dynamics.opacity.range = Some((lo, hi)));
                 }
             }
         });
@@ -838,7 +839,7 @@ impl BrushMenu {
         self.popover.connect_closed(move |_| f());
     }
 
-    fn edit(&self, change: impl FnOnce(&mut BrushOpts)) {
+    fn edit(&self, change: impl FnOnce(&mut BrushPreset)) {
         if self.syncing.get() {
             return;
         }
@@ -854,13 +855,13 @@ impl BrushMenu {
         self.syncing.set(true);
         let o = self.opts.get();
         self.title.set_text(self.tool.get().label());
-        set_scale(&self.roundness, (o.roundness * 100.0).round());
-        self.roundness_val.set_text(&format!("{}%", (o.roundness * 100.0).round() as i64));
-        set_scale(&self.hardness, (o.hardness * 100.0).round());
-        self.hardness_val.set_text(&format!("{}%", (o.hardness * 100.0).round() as i64));
-        set_switch(&self.contour_on, o.contour_smoothing);
+        set_scale(&self.roundness, (o.tip.roundness * 100.0).round());
+        self.roundness_val.set_text(&format!("{}%", (o.tip.roundness * 100.0).round() as i64));
+        set_scale(&self.hardness, (o.tip.hardness * 100.0).round());
+        self.hardness_val.set_text(&format!("{}%", (o.tip.hardness * 100.0).round() as i64));
+        set_switch(&self.contour_on, o.tip.contour_smoothing);
         for (button, (direction, _, _)) in self.direction.iter().zip(DIRECTIONS) {
-            if o.direction == direction && !button.is_active() {
+            if o.tip.direction == direction && !button.is_active() {
                 button.set_active(true);
             }
         }
@@ -873,49 +874,50 @@ impl BrushMenu {
         self.kind_row.set_visible(blending);
         // Soften ignores these: dim them rather than hide them. Hiding resized the panel under the
         // pointer (it is centred on the brush button), which then counted as leaving it and closed it.
-        let carries = o.smudge != SmudgeKind::Soften;
+        let carries = o.wet.kind != SmudgeKind::Soften;
         for row in [&self.length_row, &self.pickup_row, &self.colour_row, &self.space_row] {
             row.set_visible(blending);
             row.set_sensitive(carries);
         }
         self.direction_row.set_visible(!blending);
-        set_scale(&self.flow, (o.flow * 100.0).round());
-        self.flow_val.set_text(&format!("{}%", (o.flow * 100.0).round() as i64));
-        set_scale(&self.spacing, slider_from_spacing(o.spacing).round());
-        self.spacing_val.set_text(&format!("{}%", (o.spacing * 100.0).round() as i64));
-        set_scale(&self.length, (o.length * 100.0).round());
-        self.length_val.set_text(&format!("{}%", (o.length * 100.0).round() as i64));
-        set_scale(&self.pickup, (o.pickup * 100.0).round());
-        self.pickup_val.set_text(&format!("{}%", (o.pickup * 100.0).round() as i64));
-        set_scale(&self.colour, (o.colour * 100.0).round());
-        self.colour_val.set_text(&format!("{}%", (o.colour * 100.0).round() as i64));
+        set_scale(&self.flow, (o.ink.flow * 100.0).round());
+        self.flow_val.set_text(&format!("{}%", (o.ink.flow * 100.0).round() as i64));
+        set_scale(&self.spacing, slider_from_spacing(o.tip.spacing).round());
+        self.spacing_val.set_text(&format!("{}%", (o.tip.spacing * 100.0).round() as i64));
+        set_scale(&self.length, (o.wet.length * 100.0).round());
+        self.length_val.set_text(&format!("{}%", (o.wet.length * 100.0).round() as i64));
+        set_scale(&self.pickup, (o.wet.pickup * 100.0).round());
+        self.pickup_val.set_text(&format!("{}%", (o.wet.pickup * 100.0).round() as i64));
+        set_scale(&self.colour, (o.wet.colour * 100.0).round());
+        self.colour_val.set_text(&format!("{}%", (o.wet.colour * 100.0).round() as i64));
         for (button, kind) in self.kind.iter().zip(SmudgeKind::ALL) {
-            if o.smudge == kind && !button.is_active() {
+            if o.wet.kind == kind && !button.is_active() {
                 button.set_active(true);
             }
         }
-        if let Some(b) = self.mode_items.get(o.mode.index()) {
+        if let Some(b) = self.mode_items.get(o.ink.mode.index()) {
             if !b.is_active() {
                 b.set_active(true);
             }
         }
-        self.mode_label.set_text(o.mode.label());
-        self.mode_btn.set_tooltip_text(Some(o.mode.tip()));
+        self.mode_label.set_text(o.ink.mode.label());
+        self.mode_btn.set_tooltip_text(Some(o.ink.mode.tip()));
         for (button, space) in self.space.iter().zip(MixSpace::ALL) {
-            if o.mix_space == space && !button.is_active() {
+            if o.wet.mix_space == space && !button.is_active() {
                 button.set_active(true);
             }
         }
         // A round footprint has no direction: say so by dimming the switch.
-        self.direction_row.set_sensitive(o.roundness < 1.0);
-        set_switch(&self.size_on, o.size_pressure);
-        let (lo, hi) = o.size_range.unwrap_or(self.default_range.get());
+        self.direction_row.set_sensitive(o.tip.roundness < 1.0);
+        set_switch(&self.size_on, o.dynamics.size.enabled);
+        let (lo, hi) = o.dynamics.size.range.unwrap_or(self.default_range.get());
         self.size_range.set(lo, hi);
-        self.size_range.row.set_sensitive(o.size_pressure);
-        set_switch(&self.opacity_on, o.opacity_pressure);
-        set_switch(&self.direct_on, o.direct);
-        self.opacity_range.set(o.opacity_range.0, o.opacity_range.1);
-        self.opacity_range.row.set_sensitive(o.opacity_pressure);
+        self.size_range.row.set_sensitive(o.dynamics.size.enabled);
+        set_switch(&self.opacity_on, o.dynamics.opacity.enabled);
+        set_switch(&self.direct_on, o.ink.direct);
+        let (lo, hi) = o.dynamics.opacity.range.unwrap_or((0.1, 1.0));
+        self.opacity_range.set(lo, hi);
+        self.opacity_range.row.set_sensitive(o.dynamics.opacity.enabled);
         self.preview.queue_draw();
         self.syncing.set(false);
     }
@@ -934,7 +936,7 @@ impl BrushMenu {
             let half = size as f64 * 0.5;
             for y in 0..size {
                 for x in 0..size {
-                    let shape = dab_coverage((x as f64 + 0.5 - half) / half, (y as f64 + 0.5 - half) / half, o.roundness, o.hardness);
+                    let shape = dab_coverage((x as f64 + 0.5 - half) / half, (y as f64 + 0.5 - half) / half, o.tip.roundness, o.tip.hardness);
                     let a = (shape * 255.0).round() as u32;
                     let ch = |v: u32| v * a / 255; // premultiplied
                     let px = a << 24 | ch(236) << 16 | ch(236) << 8 | ch(239);
@@ -967,7 +969,7 @@ mod range_tests {
             assert!((slider_from_spacing(spacing_from_slider(v)) - v).abs() < 1e-9, "{v}");
         }
         // The default spacing is somewhere the user can see, not jammed at an end.
-        let at = slider_from_spacing(crate::tool::DEFAULT_SPACING);
+        let at = slider_from_spacing(crate::brush::preset::DEFAULT_SPACING);
         assert!(at > 10.0 && at < 50.0, "{at}");
     }
 

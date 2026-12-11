@@ -14,12 +14,14 @@
 //!   * `INKU_GOLDEN_PNG=dir`: both tests also write each picture (`<case>.cpu.png`, `<case>.gpu.png`)
 //!     there, to look at.
 
+use super::dynamics::{Curve, Input, Inputs, Points, Sensor};
 use super::mix::MixSpace;
 use crate::blend::BlendMode;
 use crate::doc::Doc;
 use crate::raster::IRect;
 use super::{force_gpu_for_tests, Stroke};
-use crate::tool::{default_settings, pixel, BrushDirection, BrushOpts, SmudgeKind, Tool};
+use crate::tool::{default_settings, pixel, Tool};
+use super::preset::{BrushDirection, BrushPreset, SmudgeKind};
 
 const W: i32 = 320;
 const H: i32 = 200;
@@ -28,7 +30,7 @@ const GOLDEN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/brush_golden
 struct Case {
     name: &'static str,
     tool: Tool,
-    opts: BrushOpts,
+    opts: BrushPreset,
     /// The brush's default (mouse) width in px; pressure moves it over the tool's range around it.
     width: f64,
     opacity: f64,
@@ -38,9 +40,18 @@ struct Case {
 }
 
 fn cases() -> Vec<Case> {
-    let pen = BrushOpts::default();
-    let round = BrushOpts { roundness: 1.0, ..pen };
+    let pen = BrushPreset::default();
+    let round = pen.with(|o| o.tip.roundness = 1.0);
     let blend = default_settings()[Tool::Blend.index()].brush;
+    // Pressure times a 60 px taper-in, and a drawn S-curve.
+    let taper = Inputs::new(&[
+        Input { sensor: Sensor::Pressure, curve: Curve::Default },
+        Input { sensor: Sensor::Distance { span: 60.0 }, curve: Curve::Linear },
+    ]);
+    let s_curve = Inputs::new(&[Input {
+        sensor: Sensor::Pressure,
+        curve: Curve::Points(Points::new(&[(0.0, 0.0), (0.35, 0.1), (0.65, 0.9), (1.0, 1.0)])),
+    }]);
     let c = |name, tool, opts, width, opacity| Case { name, tool, opts, width, opacity, gpu_worst: 3, gpu_mean: 0.05 };
     // The GPU Blend engine rounds after every stamp and uses exact transcendentals where the CPU
     // uses tables (the Paint space's logarithm most of all): a few levels apart, never more.
@@ -53,36 +64,39 @@ fn cases() -> Vec<Case> {
     vec![
         c("pen-square-s", Tool::Pen, pen, 8.0, 1.0),
         engine_switch(c("pen-square-l", Tool::Pen, pen, 24.0, 1.0), 0.65),
-        c("pen-square-smooth", Tool::Pen, BrushOpts { contour_smoothing: true, ..pen }, 16.0, 1.0),
+        c("pen-square-smooth", Tool::Pen, pen.with(|o| o.tip.contour_smoothing = true), 16.0, 1.0),
         c("pen-round-hard-s", Tool::Pen, round, 8.0, 1.0),
         engine_switch(c("pen-round-hard-l", Tool::Pen, round, 24.0, 1.0), 0.3),
-        c("pen-round-smooth", Tool::Pen, BrushOpts { contour_smoothing: true, ..round }, 16.0, 1.0),
-        c("pen-rounded-soft", Tool::Pen, BrushOpts { roundness: 0.5, hardness: 0.4, ..pen }, 16.0, 1.0),
-        c("pen-round-soft-flow", Tool::Pen, BrushOpts { hardness: 0.2, flow: 0.25, ..round }, 16.0, 1.0),
-        c("pen-wide-spacing", Tool::Pen, BrushOpts { spacing: 0.6, ..round }, 14.0, 1.0),
-        c("pen-opacity-pressure", Tool::Pen, BrushOpts { hardness: 0.7, opacity_pressure: true, ..round }, 16.0, 0.8),
-        c("pen-size-range", Tool::Pen, BrushOpts { size_range: Some((0.2, 0.6)), ..round }, 16.0, 1.0),
-        c("pen-multiply", Tool::Pen, BrushOpts { hardness: 0.6, mode: BlendMode::Multiply, ..round }, 16.0, 0.8),
-        c("pen-overlay", Tool::Pen, BrushOpts { hardness: 0.6, mode: BlendMode::Overlay, ..round }, 16.0, 0.8),
-        c("pen-color-mode", Tool::Pen, BrushOpts { hardness: 0.6, mode: BlendMode::Color, ..round }, 16.0, 0.8),
-        c("pen-behind", Tool::Pen, BrushOpts { mode: BlendMode::Behind, ..round }, 16.0, 1.0),
-        c("pen-lock-alpha", Tool::Pen, BrushOpts { mode: BlendMode::LockAlpha, ..round }, 16.0, 1.0),
-        c("pen-direct", Tool::Pen, BrushOpts { hardness: 0.5, direct: true, ..round }, 16.0, 0.5),
-        c("pen-follow", Tool::Pen, BrushOpts { direction: BrushDirection::Follow, hardness: 0.8, ..pen }, 16.0, 1.0),
+        c("pen-round-smooth", Tool::Pen, round.with(|o| o.tip.contour_smoothing = true), 16.0, 1.0),
+        c("pen-rounded-soft", Tool::Pen, pen.with(|o| { o.tip.roundness = 0.5; o.tip.hardness = 0.4 }), 16.0, 1.0),
+        c("pen-round-soft-flow", Tool::Pen, round.with(|o| { o.tip.hardness = 0.2; o.ink.flow = 0.25 }), 16.0, 1.0),
+        c("pen-wide-spacing", Tool::Pen, round.with(|o| o.tip.spacing = 0.6), 14.0, 1.0),
+        c("pen-opacity-pressure", Tool::Pen, round.with(|o| { o.tip.hardness = 0.7; o.dynamics.opacity.enabled = true }), 16.0, 0.8),
+        c("pen-size-range", Tool::Pen, round.with(|o| o.dynamics.size.range = Some((0.2, 0.6))), 16.0, 1.0),
+        c("pen-multiply", Tool::Pen, round.with(|o| { o.tip.hardness = 0.6; o.ink.mode = BlendMode::Multiply }), 16.0, 0.8),
+        c("pen-overlay", Tool::Pen, round.with(|o| { o.tip.hardness = 0.6; o.ink.mode = BlendMode::Overlay }), 16.0, 0.8),
+        c("pen-color-mode", Tool::Pen, round.with(|o| { o.tip.hardness = 0.6; o.ink.mode = BlendMode::Color }), 16.0, 0.8),
+        c("pen-behind", Tool::Pen, round.with(|o| o.ink.mode = BlendMode::Behind), 16.0, 1.0),
+        c("pen-lock-alpha", Tool::Pen, round.with(|o| o.ink.mode = BlendMode::LockAlpha), 16.0, 1.0),
+        c("pen-direct", Tool::Pen, round.with(|o| { o.tip.hardness = 0.5; o.ink.direct = true }), 16.0, 0.5),
+        c("pen-follow", Tool::Pen, pen.with(|o| { o.tip.direction = BrushDirection::Follow; o.tip.hardness = 0.8 }), 16.0, 1.0),
+        c("pen-taper-in", Tool::Pen, round.with(|o| o.dynamics.size.inputs = taper), 16.0, 1.0),
+        c("pen-curve-opacity", Tool::Pen, round.with(|o| { o.dynamics.opacity.enabled = true; o.dynamics.opacity.inputs = s_curve }), 16.0, 1.0),
         c("eraser-default", Tool::Eraser, pen, 16.0, 1.0),
-        c("eraser-soft", Tool::Eraser, BrushOpts { hardness: 0.3, ..round }, 16.0, 0.6),
-        c("eraser-direct", Tool::Eraser, BrushOpts { hardness: 0.6, direct: true, ..round }, 16.0, 0.5),
-        b("blend-smear-standard", BrushOpts { mix_space: MixSpace::Standard, ..blend }, 24.0),
+        c("eraser-soft", Tool::Eraser, round.with(|o| o.tip.hardness = 0.3), 16.0, 0.6),
+        c("eraser-direct", Tool::Eraser, round.with(|o| { o.tip.hardness = 0.6; o.ink.direct = true }), 16.0, 0.5),
+        b("blend-smear-standard", blend.with(|o| o.wet.mix_space = MixSpace::Standard), 24.0),
         b("blend-smear-light", blend, 24.0),
-        b("blend-smear-paint", BrushOpts { mix_space: MixSpace::Paint, ..blend }, 24.0),
+        b("blend-smear-paint", blend.with(|o| o.wet.mix_space = MixSpace::Paint), 24.0),
         b("blend-smear-s", blend, 10.0),
-        b("blend-smear-finger", BrushOpts { length: 0.0, pickup: 1.0, ..blend }, 24.0),
-        b("blend-smear-long", BrushOpts { length: 0.9, pickup: 0.4, ..blend }, 24.0),
-        b("blend-smear-colour", BrushOpts { colour: 0.3, ..blend }, 24.0),
-        b("blend-smear-square", BrushOpts { roundness: 0.0, hardness: 0.5, ..blend }, 24.0),
-        b("blend-mix", BrushOpts { smudge: SmudgeKind::Mix, ..blend }, 24.0),
-        b("blend-mix-colour", BrushOpts { smudge: SmudgeKind::Mix, colour: 0.3, ..blend }, 24.0),
-        b("blend-soften", BrushOpts { smudge: SmudgeKind::Soften, ..blend }, 24.0),
+        b("blend-smear-finger", blend.with(|o| { o.wet.length = 0.0; o.wet.pickup = 1.0 }), 24.0),
+        b("blend-smear-long", blend.with(|o| { o.wet.length = 0.9; o.wet.pickup = 0.4 }), 24.0),
+        b("blend-smear-colour", blend.with(|o| o.wet.colour = 0.3), 24.0),
+        b("blend-smear-square", blend.with(|o| { o.tip.roundness = 0.0; o.tip.hardness = 0.5 }), 24.0),
+        b("blend-mix", blend.with(|o| o.wet.kind = SmudgeKind::Mix), 24.0),
+        b("blend-mix-colour", blend.with(|o| { o.wet.kind = SmudgeKind::Mix; o.wet.colour = 0.3 }), 24.0),
+        b("blend-pressure-pickup", blend.with(|o| { o.dynamics.pickup.enabled = true; o.dynamics.length.enabled = true }), 24.0),
+        b("blend-soften", blend.with(|o| o.wet.kind = SmudgeKind::Soften), 24.0),
     ]
 }
 
@@ -110,7 +124,7 @@ fn backdrop() -> Doc {
 fn paint(case: &Case, gpu: bool) -> Doc {
     force_gpu_for_tests(Some(gpu));
     let base = case.tool.style();
-    let mut style = base.scaled(case.width / base.default_width).with_opacity(case.opacity).with_brush(&case.opts);
+    let mut style = base.scaled(case.width / base.default_width).with_opacity(case.opacity).with_preset(&case.opts);
     if case.tool != Tool::Eraser {
         style = style.with_color((40, 30, 160));
     }

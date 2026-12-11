@@ -19,13 +19,14 @@
 //!     makes blend modes (multiply, overlay...) safe: a pixel is never multiplied twice.
 
 use super::stroke::{gpu_allowed, MAX_STAMPS_PER_SEGMENT};
+use super::dynamics::Sample;
 use super::tip::*;
 use crate::{
     blend::{pack, Paint},
-    tool::DEFAULT_SPACING,
+    brush::preset::{BrushDirection, DEFAULT_SPACING},
+    brush::program::BrushProgram,
     doc::{Doc, TILE},
     raster::IRect,
-    tool::{BrushDirection, Style},
 };
 
 /// Something different every stroke, for the random direction (not cryptographic, not seeded by
@@ -90,7 +91,7 @@ pub(super) struct Dabs {
 }
 
 /// Distance between stamps (px).
-fn spacing_px(st: &Style, size: f64) -> f64 {
+fn spacing_px(st: &BrushProgram, size: f64) -> f64 {
     (st.spacing * size).max(0.5)
 }
 
@@ -158,9 +159,9 @@ impl Dabs {
         self.heading += delta * 0.5;
     }
 
-    pub(super) fn add(&mut self, doc: &mut Doc, st: &Style, x: f64, y: f64, pressure: f64) {
+    pub(super) fn add(&mut self, doc: &mut Doc, st: &BrushProgram, x: f64, y: f64, s: &Sample) {
         let turns = st.turns();
-        let cur = Dab { x, y, size: st.width(pressure).max(1.0), strength: st.opacity_factor(pressure), angle: 0.0 };
+        let cur = Dab { x, y, size: st.width(s).max(1.0), strength: st.opacity_factor(s), angle: 0.0 };
         let Some(prev) = self.last else {
             // (The very first stamp has no direction to follow yet: it is upright, or random.)
             let angle = if turns && st.direction == BrushDirection::Random { self.random_angle() } else { 0.0 };
@@ -218,7 +219,7 @@ impl Dabs {
     }
 
     /// Stamp the queued dabs (nothing happens when none are queued).
-    pub(super) fn flush(&mut self, doc: &mut Doc, st: &Style) {
+    pub(super) fn flush(&mut self, doc: &mut Doc, st: &BrushProgram) {
         if self.batch.is_empty() {
             return;
         }
@@ -234,7 +235,7 @@ impl Dabs {
     /// Once a stroke owns a GPU engine, every later dab goes to it whatever its size: the stroke
     /// alpha then lives on the GPU only, so mixing in CPU stamps would let the two diverge. A
     /// stroke that starts small and grows is seeded from the CPU alpha tile by tile.
-    fn stamp_batch(&mut self, doc: &mut Doc, st: &Style, dabs: &[Dab]) {
+    fn stamp_batch(&mut self, doc: &mut Doc, st: &BrushProgram, dabs: &[Dab]) {
         if dabs.is_empty() {
             return;
         }
@@ -305,7 +306,7 @@ impl Dabs {
     /// writes back only the spans of pixels whose alpha rose. No per-pixel CPU loop over the
     /// brush footprint remains, and no wait for the device: the pixels of a submit are written
     /// when its readback completes (a later call, `Stroke::poll`, or `Stroke::finish`).
-    fn stamp_gpu(&mut self, doc: &mut Doc, st: &Style, dabs: &[Dab]) -> bool {
+    fn stamp_gpu(&mut self, doc: &mut Doc, st: &BrushProgram, dabs: &[Dab]) -> bool {
         let Some(mut engine) = self.gpu.take() else { return false };
 
         // The flow response curve is shared by the whole batch.
@@ -442,7 +443,7 @@ impl Dabs {
         }
     }
 
-    fn stamp_cpu(&mut self, doc: &mut Doc, st: &Style, d: Dab) {
+    fn stamp_cpu(&mut self, doc: &mut Doc, st: &BrushProgram, d: Dab) {
         let size = brush_px(d.size);
         let half = size as f64 * 0.5;
         let strength = d.strength.clamp(0.0, 1.0) as f32;
@@ -584,19 +585,21 @@ fn write_back_spans(doc: &mut Doc, rect: &IRect, painted: &[u32], spans: &[u32])
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::brush::dynamics::Sample;
     use crate::blend::BlendMode;
-    use crate::tool::{BrushDirection, BrushOpts, Tool};
+    use crate::tool::Tool;
+    use crate::brush::preset::{BrushDirection, BrushPreset};
     use super::super::stroke::{force_gpu_for_tests, Stroke};
 
-    fn stroke_of(opts: BrushOpts) -> (Doc, Stroke) {
+    fn stroke_of(opts: BrushPreset) -> (Doc, Stroke) {
         let mut d = Doc::new(200, 200);
         d.begin_stroke();
-        (d, Stroke::new(Tool::Pen.style().with_brush(&opts)))
+        (d, Stroke::new(Tool::Pen.style().with_preset(&opts)))
     }
 
     #[test]
     fn a_round_dab_leaves_the_corners_of_its_square_alone() {
-        let (mut d, mut s) = stroke_of(BrushOpts { roundness: 1.0, ..BrushOpts::default() });
+        let (mut d, mut s) = stroke_of(BrushPreset::default().with(|o| o.tip.roundness = 1.0));
         s.add(&mut d, 100.0, 100.0, 1.0); // full pressure: 20 px, from (90, 90) to (110, 110)
         let ink = s.style().pixel;
         assert_eq!(d.pixel_at(100, 100), ink);
@@ -607,7 +610,7 @@ mod tests {
 
     #[test]
     fn changing_brush_size_during_a_stroke_updates_the_next_segment() {
-        let (mut d, mut s) = stroke_of(BrushOpts::default());
+        let (mut d, mut s) = stroke_of(BrushPreset::default());
         s.add(&mut d, 40.0, 40.0, 1.0);
         let widened = s.style().scaled(2.0);
         s.set_style(widened);
@@ -621,7 +624,7 @@ mod tests {
 
     #[test]
     fn a_soft_dab_fades_towards_its_edge() {
-        let (mut d, mut s) = stroke_of(BrushOpts { roundness: 1.0, hardness: 0.0, ..BrushOpts::default() });
+        let (mut d, mut s) = stroke_of(BrushPreset::default().with(|o| { o.tip.roundness = 1.0; o.tip.hardness = 0.0 }));
         s.add(&mut d, 100.0, 100.0, 1.0);
         let a = |x: i32| d.pixel_at(x, 100).to_ne_bytes()[3];
         assert!(a(100) > a(104) && a(104) > a(107) && a(107) > a(109), "{} {} {} {}", a(100), a(104), a(107), a(109));
@@ -631,7 +634,7 @@ mod tests {
 
     #[test]
     fn a_soft_brush_keeps_fractional_position_at_its_edge() {
-        let opts = BrushOpts { roundness: 1.0, hardness: 0.0, ..BrushOpts::default() };
+        let opts = BrushPreset::default().with(|o| { o.tip.roundness = 1.0; o.tip.hardness = 0.0 });
         let (mut d, mut s) = stroke_of(opts);
         s.add(&mut d, 100.25, 100.5, 1.0);
         let alpha = |x: i32| d.pixel_at(x, 100).to_ne_bytes()[3];
@@ -646,13 +649,7 @@ mod tests {
         let rect = IRect { x0: 10, y0: 10, x1: 16, y1: 11 };
         for roundness in [0.5, 1.0] {
             let coverage_at_edge = |contour_smoothing| {
-                let style = Tool::Pen.style().with_brush(&BrushOpts {
-                    roundness,
-                    hardness: 1.0,
-                    contour_smoothing,
-                    size_pressure: false,
-                    ..BrushOpts::default()
-                });
+                let style = Tool::Pen.style().with_preset(&BrushPreset::default().with(|o| { o.tip.roundness = roundness; o.tip.hardness = 1.0; o.tip.contour_smoothing = contour_smoothing; o.dynamics.size.enabled = false }));
                 let mut mask = None;
                 let mut out = Vec::new();
                 coverage(&style, &dab, 10, rect, &mut mask, &mut out);
@@ -668,7 +665,7 @@ mod tests {
 
     #[test]
     fn opacity_follows_the_pressure() {
-        let opts = BrushOpts { opacity_pressure: true, opacity_range: (0.0, 1.0), ..BrushOpts::default() };
+        let opts = BrushPreset::default().with(|o| { o.dynamics.opacity.enabled = true; o.dynamics.opacity.range = Some((0.0, 1.0)) });
         let (mut d, mut s) = stroke_of(opts);
         s.add(&mut d, 50.0, 50.0, 0.5); // half the pressure: half the opacity
         // (Rounding is dithered, so 127.5 may land on either side.)
@@ -685,8 +682,8 @@ mod tests {
         // away, not on the next movement.
         let mut d = Doc::new(200, 200);
         d.begin_stroke();
-        let style = Tool::Pen.style().scaled(3.0).with_brush(&BrushOpts { hardness: 0.5, ..BrushOpts::default() });
-        let (small, big) = (style.width(0.1), style.width(1.0));
+        let style = Tool::Pen.style().scaled(3.0).with_preset(&BrushPreset::default().with(|o| o.tip.hardness = 0.5));
+        let (small, big) = (style.width(&Sample::at(0.1)), style.width(&Sample::at(1.0)));
         assert!(big > small + 8.0, "{small} {big}");
         let probe = (100.0 + (small + big) * 0.25) as i32; // between the two edges
         let mut s = Stroke::new(style);
@@ -697,8 +694,8 @@ mod tests {
         s.finish(&mut d);
         assert!(d.pixel_at(probe, 100).to_ne_bytes()[3] > 0);
         // A resize mid-stroke, with the pointer still: `restamp` shows it.
-        let bigger = Tool::Pen.style().scaled(5.0).with_brush(&BrushOpts { hardness: 0.5, ..BrushOpts::default() });
-        let far = (100.0 + (big + bigger.width(1.0)) * 0.25) as i32;
+        let bigger = Tool::Pen.style().scaled(5.0).with_preset(&BrushPreset::default().with(|o| o.tip.hardness = 0.5));
+        let far = (100.0 + (big + bigger.width(&Sample::at(1.0))) * 0.25) as i32;
         assert_eq!(d.pixel_at(far, 100).to_ne_bytes()[3], 0);
         s.set_style(bigger);
         s.restamp(&mut d);
@@ -711,7 +708,7 @@ mod tests {
         // A stroke at 50% opacity is 50% everywhere, however many dabs overlap.
         let mut d = Doc::new(200, 200);
         d.begin_stroke();
-        let mut s = Stroke::new(Tool::Pen.style().with_opacity(0.5).with_brush(&BrushOpts { roundness: 1.0, ..BrushOpts::default() }));
+        let mut s = Stroke::new(Tool::Pen.style().with_opacity(0.5).with_preset(&BrushPreset::default().with(|o| o.tip.roundness = 1.0)));
         for i in 0..40 {
             s.add(&mut d, 60.0 + i as f64, 100.0, 1.0);
         }
@@ -721,7 +718,7 @@ mod tests {
 
     #[test]
     fn a_square_that_follows_the_stroke_turns_with_it() {
-        let opts = BrushOpts { size_pressure: false, direction: BrushDirection::Follow, ..BrushOpts::default() };
+        let opts = BrushPreset::default().with(|o| { o.dynamics.size.enabled = false; o.tip.direction = BrushDirection::Follow });
         // Moving along a 45 degree diagonal, the 8 px square turns with it, so its sides run
         // along the line and the band it paints is 8 px wide instead of the upright square's
         // 8 * sqrt(2).
@@ -733,7 +730,7 @@ mod tests {
         let ink = s.style().pixel;
         assert_eq!(d.pixel_at(60, 60), ink, "the line itself is painted");
         // Upright, the same stroke paints a wider band along the diagonal.
-        let (mut u, mut us) = stroke_of(BrushOpts { size_pressure: false, ..BrushOpts::default() });
+        let (mut u, mut us) = stroke_of(BrushPreset::default().with(|o| o.dynamics.size.enabled = false));
         us.add(&mut u, 40.0, 40.0, 1.0);
         for i in 1..=40 {
             us.add(&mut u, 40.0 + i as f64, 40.0 + i as f64, 1.0);
@@ -744,7 +741,7 @@ mod tests {
 
     #[test]
     fn a_random_direction_still_paints_a_gapless_line() {
-        let (mut d, mut s) = stroke_of(BrushOpts { size_pressure: false, direction: BrushDirection::Random, ..BrushOpts::default() });
+        let (mut d, mut s) = stroke_of(BrushPreset::default().with(|o| { o.dynamics.size.enabled = false; o.tip.direction = BrushDirection::Random }));
         s.add(&mut d, 20.0, 100.0, 1.0);
         s.add(&mut d, 180.0, 100.0, 1.0);
         assert!((20..=180).all(|x| d.pixel_at(x, 100) != 0));
@@ -753,7 +750,7 @@ mod tests {
     #[test]
     fn a_round_brush_ignores_the_direction() {
         let paint = |direction| {
-            let (mut d, mut s) = stroke_of(BrushOpts { roundness: 1.0, direction, ..BrushOpts::default() });
+            let (mut d, mut s) = stroke_of(BrushPreset::default().with(|o| { o.tip.roundness = 1.0; o.tip.direction = direction }));
             s.add(&mut d, 30.0, 30.0, 1.0);
             s.add(&mut d, 90.0, 70.0, 1.0);
             (0..200).flat_map(|y| (0..200).map(move |x| (x, y))).map(|(x, y)| d.pixel_at(x, y)).collect::<Vec<_>>()
@@ -765,7 +762,7 @@ mod tests {
 
     #[test]
     fn a_line_has_no_gaps() {
-        let (mut d, mut s) = stroke_of(BrushOpts { roundness: 1.0, size_pressure: false, ..BrushOpts::default() });
+        let (mut d, mut s) = stroke_of(BrushPreset::default().with(|o| { o.tip.roundness = 1.0; o.dynamics.size.enabled = false }));
         s.add(&mut d, 20.0, 100.0, 1.0);
         s.add(&mut d, 180.0, 100.0, 1.0); // one long jump
         assert!((20..=180).all(|x| d.pixel_at(x, 100) != 0));
@@ -775,14 +772,14 @@ mod tests {
         d.pixel_at(x, y).to_ne_bytes()[3]
     }
 
-    fn round(opts: BrushOpts) -> BrushOpts {
-        BrushOpts { roundness: 1.0, size_pressure: false, ..opts }
+    fn round(opts: BrushPreset) -> BrushPreset {
+        opts.with(|o| { o.tip.roundness = 1.0; o.dynamics.size.enabled = false })
     }
 
     #[test]
     fn flow_below_one_builds_up_and_lower_flow_is_lighter() {
         let paint = |flow: f64| {
-            let (mut d, mut s) = stroke_of(round(BrushOpts { flow, ..BrushOpts::default() }));
+            let (mut d, mut s) = stroke_of(round(BrushPreset::default().with(|o| o.ink.flow = flow)));
             for i in 0..60 {
                 s.add(&mut d, 60.0 + i as f64, 100.0, 1.0);
             }
@@ -798,7 +795,7 @@ mod tests {
     fn opacity_caps_a_stroke_whatever_the_flow() {
         let mut d = Doc::new(200, 200);
         d.begin_stroke();
-        let style = Tool::Pen.style().with_opacity(0.4).with_brush(&round(BrushOpts { flow: 0.2, ..BrushOpts::default() }));
+        let style = Tool::Pen.style().with_opacity(0.4).with_preset(&round(BrushPreset::default().with(|o| o.ink.flow = 0.2)));
         let mut s = Stroke::new(style);
         for i in 0..200 {
             s.add(&mut d, 20.0 + i as f64 * 0.5, 100.0, 1.0);
@@ -813,7 +810,7 @@ mod tests {
     fn multiply_does_not_multiply_twice_where_a_stroke_overlaps_itself() {
         let mut d = Doc::white(200, 200);
         d.begin_stroke();
-        let style = Tool::Pen.style().with_color((128, 128, 128)).with_brush(&round(BrushOpts { mode: BlendMode::Multiply, ..BrushOpts::default() }));
+        let style = Tool::Pen.style().with_color((128, 128, 128)).with_preset(&round(BrushPreset::default().with(|o| o.ink.mode = BlendMode::Multiply)));
         let mut s = Stroke::new(style);
         for i in 0..80 {
             s.add(&mut d, 50.0 + i as f64 * 0.5, 100.0, 1.0);
@@ -833,7 +830,7 @@ mod tests {
             let mut d = Doc::new(200, 100);
             d.fill_rect(IRect { x0: 0, y0: 0, x1: 100, y1: 100 }, red);
             d.begin_stroke();
-            let mut s = Stroke::new(Tool::Pen.style().with_color(blue).with_brush(&round(BrushOpts { mode, ..BrushOpts::default() })));
+            let mut s = Stroke::new(Tool::Pen.style().with_color(blue).with_preset(&round(BrushPreset::default().with(|o| o.ink.mode = mode))));
             s.add(&mut d, 60.0, 50.0, 1.0);
             s.add(&mut d, 140.0, 50.0, 1.0);
             d
@@ -850,7 +847,7 @@ mod tests {
     #[test]
     fn a_wide_spacing_leaves_gaps_and_a_default_spacing_does_not() {
         let line = |spacing: f64| {
-            let (mut d, mut s) = stroke_of(round(BrushOpts { spacing, ..BrushOpts::default() }));
+            let (mut d, mut s) = stroke_of(round(BrushPreset::default().with(|o| o.tip.spacing = spacing)));
             s.add(&mut d, 20.0, 100.0, 1.0);
             s.add(&mut d, 180.0, 100.0, 1.0);
             d
@@ -865,7 +862,7 @@ mod tests {
 
     #[test]
     fn the_line_does_not_depend_on_how_often_the_pointer_was_sampled() {
-        let opts = round(BrushOpts { hardness: 0.3, flow: 0.5, ..BrushOpts::default() });
+        let opts = round(BrushPreset::default().with(|o| { o.tip.hardness = 0.3; o.ink.flow = 0.5 }));
         let (mut a, mut sa) = stroke_of(opts);
         sa.add(&mut a, 30.0, 100.0, 1.0);
         sa.add(&mut a, 130.0, 100.0, 1.0);
@@ -887,7 +884,7 @@ mod tests {
         // smooth, with neighbouring pixels never jumping by more than a couple of levels.
         let mut d = Doc::new(200, 200);
         d.begin_stroke();
-        let style = Tool::Pen.style().with_opacity(0.1).scaled(8.0).with_brush(&BrushOpts { roundness: 1.0, hardness: 0.0, size_pressure: false, ..BrushOpts::default() });
+        let style = Tool::Pen.style().with_opacity(0.1).scaled(8.0).with_preset(&BrushPreset::default().with(|o| { o.tip.roundness = 1.0; o.tip.hardness = 0.0; o.dynamics.size.enabled = false }));
         let mut s = Stroke::new(style);
         s.add(&mut d, 100.0, 100.0, 1.0);
         // (With a compute device ready, which another test may have started, this brush is on
@@ -915,8 +912,8 @@ mod tests {
             force_gpu_for_tests(Some(true));
             let mut d = Doc::new(640, 240);
             d.fill_rect(IRect { x0: 0, y0: 0, x1: 640, y1: 240 }, crate::tool::pixel(30, 160, 90, 255));
-            let mut style = Tool::Pen.style().with_brush(&BrushOpts::default());
-            style.size_pressure = false;
+            let mut style = Tool::Pen.style().with_preset(&BrushPreset::default());
+            style.dynamics.size.enabled = false;
             style.default_width = 96.0; // well over the GPU threshold
             let mut s = Stroke::new(style);
             d.begin_stroke();

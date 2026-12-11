@@ -20,18 +20,21 @@ backdrop.rs 1059L gtk The living background behind the canvas: soft blobs in the
 bench.rs 2230L gtk Scripted benchmark: drives the real canvas on the real frame clock
 bench_stats.rs 1044L Benchmark results as data (GTK-free): the `results.tsv` the scripted
 blend.rs 514L The pixel maths of the brush engines: blend modes and quantising (the
-brush/golden.rs 255L gtk Brush reference pictures: the safety net for reworking the brush
-brush/gpu_ink.rs 1289L GPU brush rasterisation and compositing
+brush/dynamics.rs 436L Brush dynamics: what the pen does (sensors) shaping what the brush does
+brush/golden.rs 269L gtk Brush reference pictures: the safety net for reworking the brush
+brush/gpu_ink.rs 1290L GPU brush rasterisation and compositing
 brush/gpu_wet.rs 1204L The Blend tool on the GPU
-brush/ink.rs 948L The dab engine: every brush that is not a swept shape and not the Blend
-brushmenu.rs 1008L gtk The brush editor: right-click the brush button in the dock
+brush/ink.rs 945L The dab engine: every brush that is not a swept shape and not the Blend
+brushmenu.rs 1010L gtk The brush editor: right-click the brush button in the dock
 brush/mix.rs 245L The colour spaces the Blend tool mixes in (`MixSpace`): a pixel
-brush/mod.rs 27L Brushes: everything between a pen sample and the pixels it changes
-brush/stroke.rs 282L A stroke in progress: the one object the canvas talks to (`add`
-brush/tip.rs 394L The brush footprint: which pixels one stamp covers and how much
-brush/wet.rs 1788L The Blend tool's engine (`Smudge`)
+brush/mod.rs 33L Brushes: everything between a pen sample and the pixels it changes
+brush/preset.rs 339L Brush presets: everything the user can set about a brush, as data
+brush/program.rs 387L A brush compiled for a stroke: the tool, its preset, size, opacity
+brush/stroke.rs 298L A stroke in progress: the one object the canvas talks to (`add`
+brush/tip.rs 395L The brush footprint: which pixels one stamp covers and how much
+brush/wet.rs 1790L The Blend tool's engine (`Smudge`)
 calc.rs 146L A tiny calculator for number fields (as in Krita): type `1024*2`
-canvas.rs 6813L gtk The canvas widget: GPU rendering + all pointer input
+canvas.rs 6814L gtk The canvas widget: GPU rendering + all pointer input
 color_math.rs 96L UI-independent colour conversion routines shared by the document engine
 color.rs 2141L gtk Colour choice: an OKLCH wheel, a hue ring with a lightness/chroma
 compute.rs 208L The application's single bounded CPU execution pool
@@ -60,9 +63,9 @@ pointer_lock.rs 132L gtk Wayland pointer lock for the Ctrl+Alt brush resize: the
 raster.rs 420L Exact, gap-free raster of a square swept between two places/sizes
 render.rs 2777L gtk GTK/GDK presentation resources for document tiles
 select.rs 756L Selection: which canvas pixels may be painted
-settings.rs 551L Small, versioned user preferences for inku
+settings.rs 500L Small, versioned user preferences for inku
 thumb.rs 215L gtk Small thumbnails drawn by GSK on the GPU (the dock's navigator
-tool.rs 700L Tools and their settings as plain data (the dock picks and edits them)
+tool.rs 214L Tools and their settings as plain data (the dock picks and edits them)
 transform.rs 169L gtk The transform tool (Ctrl+T): move and scale the selection, or the whole
 view.rs 510L Camera: screen = offset + R(angle) * diag(fx, fy) * zoom * canvas
 <!-- map:end -->

@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 ///     magenta; blends are brighter.
 ///   * `Paint`: the geometric mean (a mean of logarithms): colours *filter* each other, the way
 ///     pigments do. Blue + yellow gives green, not grey.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum MixSpace {
     #[default]
     Standard,

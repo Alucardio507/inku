@@ -50,7 +50,8 @@ use crate::compute::par_chunks;
 use crate::{
     doc::{Doc, TILE},
     raster::IRect,
-    tool::{SmudgeKind, Style},
+    brush::preset::SmudgeKind,
+    brush::program::BrushProgram,
 };
 
 // ---- the Blend tool ---------------------------------------------------------------------------
@@ -464,7 +465,7 @@ fn write_spans(doc: &mut Doc, rect: &IRect, px: &[u32], spans: &[u32]) {
 
 impl Smudge {
     /// Pick up the picture under a brush centred on (x, y). Nothing is painted.
-    pub(super) fn new(doc: &Doc, x: f64, y: f64, size: i32, st: &Style) -> Smudge {
+    pub(super) fn new(doc: &Doc, x: f64, y: f64, size: i32, st: &BrushProgram) -> Smudge {
         let gpu = if gpu_blend_wanted(size) { SmudgeGpu::try_new(doc) } else { None };
         let (size, grid_target) =
             if gpu.is_some() { (size.min(SMUDGE_MAX_GPU), GRID_TARGET_GPU) } else { (size.min(SMUDGE_MAX_CPU), GRID_TARGET_CPU) };
@@ -529,7 +530,7 @@ impl Smudge {
 
     /// The brush changed (pressure resized it, or the editor changed something): keep what is
     /// carried where that still makes sense.
-    pub(super) fn retune(&mut self, size: i32, st: &Style) {
+    pub(super) fn retune(&mut self, size: i32, st: &BrushProgram) {
         if st.smudge != self.kind || st.mix_space != self.space {
             self.kind = st.smudge;
             self.space = st.mix_space;
@@ -613,7 +614,7 @@ impl Smudge {
         soften_radius_for(self.size)
     }
 
-    fn ensure_cell_mask(&mut self, st: &Style) {
+    fn ensure_cell_mask(&mut self, st: &BrushProgram) {
         let key = (self.size, self.cell, st.roundness.to_bits(), st.hardness.to_bits());
         if self.cell_key == key && self.cell_mask.len() == self.g * self.g {
             return;
@@ -743,7 +744,7 @@ impl Smudge {
 
     /// Lay down the stamps `pts` (canvas positions, in order). `strength` is the opacity setting
     /// (0..=1) and `e` the stamp spacing in brush sizes.
-    pub(super) fn run(&mut self, doc: &mut Doc, st: &Style, pts: &[(f64, f64)], strength: f32, e: f64) {
+    pub(super) fn run(&mut self, doc: &mut Doc, st: &BrushProgram, pts: &[(f64, f64)], strength: f32, e: f64) {
         if self.gpu.is_some() {
             self.run_gpu(doc, st, pts, strength, e);
             return;
@@ -796,7 +797,7 @@ impl Smudge {
         IRect { x0: (fp.x0 - m).max(0), y0: (fp.y0 - m).max(0), x1: (fp.x1 + m).min(w), y1: (fp.y1 + m).min(h) }
     }
 
-    fn base_stamp(&self, st: &Style, x: f64, y: f64, fp: IRect, strength: f32, e: f64) -> GpuStamp {
+    fn base_stamp(&self, st: &BrushProgram, x: f64, y: f64, fp: IRect, strength: f32, e: f64) -> GpuStamp {
         let mut s = GpuStamp::zeroed();
         s.pos = [x as f32, y as f32, 0.0, 0.0];
         let (ox, oy) = grid_origin(x, y, self.g, self.cell);
@@ -810,7 +811,7 @@ impl Smudge {
 
     /// The GPU version of `pick_up`: the job that fills the carried paint from the canvas under a
     /// brush centred on (x, y). Nothing is painted.
-    fn gpu_pick_up(&mut self, st: &Style, x: f64, y: f64, strength: f32, e: f64) -> Option<Job> {
+    fn gpu_pick_up(&mut self, st: &BrushProgram, x: f64, y: f64, strength: f32, e: f64) -> Option<Job> {
         self.needs_pickup = false;
         self.pickup_travel = 0.0;
         self.last = (x, y);
@@ -856,7 +857,7 @@ impl Smudge {
     ///
     /// Sampling at every stamp is wasteful for a large brush: its footprint has barely moved. The
     /// skipped travel is accumulated and makes one equivalent colour exchange at the next sample.
-    fn exchange(&mut self, st: &Style, mdx: f64, mdy: f64, e: f64) -> ((f64, f64), f32, f32) {
+    fn exchange(&mut self, st: &BrushProgram, mdx: f64, mdy: f64, e: f64) -> ((f64, f64), f32, f32) {
         let travelled = mdx.hypot(mdy);
         let dir = if travelled > 1e-9 { (mdx / travelled, mdy / travelled) } else { (0.0, 0.0) };
         let pickup_travel = if self.kind == SmudgeKind::Soften {
@@ -881,7 +882,7 @@ impl Smudge {
 
     /// One stamp as a GPU job: the same bookkeeping as `stamp` (how far the brush has moved, how
     /// much paint is exchanged), none of the pixel work.
-    fn plan_stamp(&mut self, st: &Style, x: f64, y: f64, strength: f32, e: f64) -> Option<Job> {
+    fn plan_stamp(&mut self, st: &BrushProgram, x: f64, y: f64, strength: f32, e: f64) -> Option<Job> {
         let Some(fp) = self.footprint(x, y) else {
             self.last = (x, y);
             return None;
@@ -932,7 +933,7 @@ impl Smudge {
     /// Plan every stamp of a pointer movement and run them on the device, a few thousand pixels of
     /// readback at a time. If anything on the device fails the stroke carries on on the CPU
     /// (picking the paint up again from the canvas).
-    fn run_gpu(&mut self, doc: &mut Doc, st: &Style, pts: &[(f64, f64)], strength: f32, e: f64) {
+    fn run_gpu(&mut self, doc: &mut Doc, st: &BrushProgram, pts: &[(f64, f64)], strength: f32, e: f64) {
         let Some(mut gpu) = self.gpu.take() else { return };
         let mut jobs = std::mem::take(&mut self.jobs);
         jobs.clear();
@@ -966,7 +967,7 @@ impl Smudge {
         &mut self,
         gpu: &mut SmudgeGpu,
         doc: &mut Doc,
-        st: &Style,
+        st: &BrushProgram,
         pts: &[(f64, f64)],
         strength: f32,
         e: f64,
@@ -1042,7 +1043,7 @@ impl Smudge {
     }
 
     /// One batch: read the region once, stamp every position on the float copy, write back once.
-    fn batch(&mut self, doc: &mut Doc, st: &Style, pts: &[(f64, f64)], union: IRect, strength: f32, e: f64) {
+    fn batch(&mut self, doc: &mut Doc, st: &BrushProgram, pts: &[(f64, f64)], union: IRect, strength: f32, e: f64) {
         if union.x0 >= union.x1 || union.y0 >= union.y1 {
             if let Some(&p) = pts.last() {
                 self.last = p; // off the canvas: nothing to read or write
@@ -1095,7 +1096,7 @@ impl Smudge {
 
     /// One stamp centred on (x, y), on the working region `rg`: update what is carried from the
     /// canvas, then lay it down through the brush edge.
-    fn stamp(&mut self, st: &Style, rg: IRect, x: f64, y: f64, strength: f32, e: f64) {
+    fn stamp(&mut self, st: &BrushProgram, rg: IRect, x: f64, y: f64, strength: f32, e: f64) {
         let Some(fp) = self.footprint(x, y) else {
             self.last = (x, y);
             return;
@@ -1287,7 +1288,8 @@ impl Smudge {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tool::{BrushOpts, SmudgeKind, Tool};
+    use crate::tool::Tool;
+    use crate::brush::preset::{BrushPreset, SmudgeKind};
     use super::super::stroke::{force_gpu_for_tests, Stroke};
 
     #[test]
@@ -1422,15 +1424,15 @@ mod tests {
         d
     }
 
-    fn blend_style(opts: BrushOpts) -> Style {
-        Tool::Blend.style().with_brush(&BrushOpts { roundness: 1.0, hardness: 0.4, size_pressure: false, ..opts })
+    fn blend_style(opts: BrushPreset) -> BrushProgram {
+        Tool::Blend.style().with_preset(&opts.with(|o| { o.tip.roundness = 1.0; o.tip.hardness = 0.4; o.dynamics.size.enabled = false }))
     }
 
     #[test]
     fn a_smear_wears_off_into_what_it_passes() {
         // The old tool painted a tube of the colour it picked up, forever.
         let mut d = red_and_blue(300, 100);
-        let mut s = Stroke::new(blend_style(BrushOpts { length: 0.8, ..BrushOpts::default() }));
+        let mut s = Stroke::new(blend_style(BrushPreset::default().with(|o| o.wet.length = 0.8)));
         d.begin_stroke();
         s.add(&mut d, 60.0, 40.0, 1.0);
         for i in 1..=100 {
@@ -1446,7 +1448,7 @@ mod tests {
     #[test]
     fn mix_carries_one_smooth_colour() {
         let mut d = red_and_blue(300, 100);
-        let mut s = Stroke::new(blend_style(BrushOpts { smudge: SmudgeKind::Mix, length: 0.6, ..BrushOpts::default() }));
+        let mut s = Stroke::new(blend_style(BrushPreset::default().with(|o| { o.wet.kind = SmudgeKind::Mix; o.wet.length = 0.6 })));
         d.begin_stroke();
         s.add(&mut d, 60.0, 40.0, 1.0);
         for i in 1..=100 {
@@ -1462,7 +1464,7 @@ mod tests {
     fn a_weak_smudge_still_moves_paint() {
         // Per-stamp changes far below one 8-bit level used to round away to nothing.
         let mut d = red_and_blue(200, 100);
-        let mut s = Stroke::new(blend_style(BrushOpts::default()).with_opacity(MIN_OPACITY_FOR_TEST));
+        let mut s = Stroke::new(blend_style(BrushPreset::default()).with_opacity(MIN_OPACITY_FOR_TEST));
         d.begin_stroke();
         s.add(&mut d, 70.0, 40.0, 1.0);
         for i in 1..=120 {
@@ -1478,7 +1480,7 @@ mod tests {
         let mut d = Doc::new(200, 80);
         d.fill_rect(IRect { x0: 0, y0: 0, x1: 200, y1: 80 }, crate::tool::pixel(255, 255, 255, 255));
         d.fill_rect(IRect { x0: 0, y0: 0, x1: 100, y1: 80 }, crate::tool::pixel(0, 0, 0, 255));
-        let mut s = Stroke::new(blend_style(BrushOpts { smudge: SmudgeKind::Soften, ..BrushOpts::default() }));
+        let mut s = Stroke::new(blend_style(BrushPreset::default().with(|o| o.wet.kind = SmudgeKind::Soften)));
         d.begin_stroke();
         s.add(&mut d, 70.0, 40.0, 1.0);
         for i in 1..=60 {
@@ -1502,7 +1504,7 @@ mod tests {
             let mut d = Doc::new(w, h);
             d.fill_rect(IRect { x0: 0, y0: 0, x1: w, y1: h }, crate::tool::pixel(255, 255, 255, 255));
             d.fill_rect(IRect { x0: 0, y0: 0, x1: 300 * k, y1: h }, crate::tool::pixel(0, 0, 0, 255));
-            let mut style = blend_style(BrushOpts { smudge: kind, ..BrushOpts::default() });
+            let mut style = blend_style(BrushPreset::default().with(|o| o.wet.kind = kind));
             style.default_width = 100.0 * k as f64;
             style.min_width = style.default_width;
             style.max_width = style.default_width;
@@ -1548,7 +1550,7 @@ mod tests {
     fn mixing_space_changes_the_blend() {
         let run = |space: MixSpace| {
             let mut d = red_and_blue(300, 100);
-            let mut s = Stroke::new(blend_style(BrushOpts { smudge: SmudgeKind::Mix, mix_space: space, length: 0.3, ..BrushOpts::default() }));
+            let mut s = Stroke::new(blend_style(BrushPreset::default().with(|o| { o.wet.kind = SmudgeKind::Mix; o.wet.mix_space = space; o.wet.length = 0.3 })));
             d.begin_stroke();
             s.add(&mut d, 70.0, 40.0, 1.0);
             for i in 1..=60 {
@@ -1565,7 +1567,7 @@ mod tests {
     fn a_smudge_stays_inside_the_selection() {
         let mut d = red_and_blue(200, 100);
         assert!(d.add_lasso(&[(0.0, 0.0), (120.0, 0.0), (120.0, 80.0), (0.0, 80.0)]));
-        let mut s = Stroke::new(blend_style(BrushOpts { length: 0.9, ..BrushOpts::default() }));
+        let mut s = Stroke::new(blend_style(BrushPreset::default().with(|o| o.wet.length = 0.9)));
         d.begin_stroke();
         s.add(&mut d, 70.0, 40.0, 1.0);
         for i in 1..=100 {
@@ -1600,7 +1602,7 @@ mod tests {
                 let mut d = Doc::new(160, 80);
                 let c = crate::tool::pixel(100, 150, 200, 255);
                 d.fill_rect(IRect { x0: 0, y0: 0, x1: 160, y1: 80 }, c);
-                let mut s = Stroke::new(blend_style(BrushOpts { smudge: kind, mix_space: space, ..BrushOpts::default() }).with_opacity(0.3));
+                let mut s = Stroke::new(blend_style(BrushPreset::default().with(|o| { o.wet.kind = kind; o.wet.mix_space = space })).with_opacity(0.3));
                 d.begin_stroke();
                 s.add(&mut d, 40.0, 40.0, 1.0);
                 for i in 1..=60 {
@@ -1622,7 +1624,7 @@ mod tests {
         for (x0, x1, c) in bands {
             d.fill_rect(IRect { x0, y0: 0, x1, y1: 80 }, c);
         }
-        let mut s = Stroke::new(blend_style(BrushOpts::default()));
+        let mut s = Stroke::new(blend_style(BrushPreset::default()));
         d.begin_stroke();
         s.add(&mut d, 40.0, 40.0, 1.0);
         for i in 1..=130 {
@@ -1640,7 +1642,7 @@ mod tests {
     fn a_blend_does_not_depend_on_how_often_the_pointer_was_sampled() {
         let run = |steps: i32| {
             let mut d = red_and_blue(260, 100);
-            let mut s = Stroke::new(blend_style(BrushOpts::default()).with_opacity(0.7));
+            let mut s = Stroke::new(blend_style(BrushPreset::default()).with_opacity(0.7));
             d.begin_stroke();
             s.add(&mut d, 50.0, 40.0, 1.0);
             for i in 1..=steps {
@@ -1681,7 +1683,7 @@ mod tests {
         let paint = |gpu: bool, kind: SmudgeKind, space: MixSpace, colour: f64| {
             force_gpu_for_tests(Some(gpu));
             let mut d = picture();
-            let mut style = blend_style(BrushOpts { smudge: kind, mix_space: space, length: 0.6, colour, ..BrushOpts::default() })
+            let mut style = blend_style(BrushPreset::default().with(|o| { o.wet.kind = kind; o.wet.mix_space = space; o.wet.length = 0.6; o.wet.colour = colour }))
                 .with_color((250, 240, 40));
             style.default_width = 48.0;
             let mut s = Stroke::new(style);
@@ -1725,15 +1727,15 @@ mod tests {
         }
     }
 
-    fn showcase_rows() -> Vec<BrushOpts> {
+    fn showcase_rows() -> Vec<BrushPreset> {
         let b = crate::tool::default_settings()[Tool::Blend.index()].brush;
         vec![
             b,
-            BrushOpts { pickup: 1.0, length: 0.0, ..b },
-            BrushOpts { pickup: 0.5, length: 0.8, ..b },
-            BrushOpts { colour: 0.25, ..b },
-            BrushOpts { smudge: SmudgeKind::Mix, ..b },
-            BrushOpts { smudge: SmudgeKind::Mix, colour: 0.15, ..b },
+            b.with(|o| { o.wet.pickup = 1.0; o.wet.length = 0.0 }),
+            b.with(|o| { o.wet.pickup = 0.5; o.wet.length = 0.8 }),
+            b.with(|o| o.wet.colour = 0.25),
+            b.with(|o| o.wet.kind = SmudgeKind::Mix),
+            b.with(|o| { o.wet.kind = SmudgeKind::Mix; o.wet.colour = 0.15 }),
         ]
     }
 
@@ -1756,9 +1758,9 @@ mod tests {
         for k in 0..(h / 95) {
             d.fill_rect(IRect { x0: 0, y0: k * 95 + 20, x1: w, y1: k * 95 + 22 }, crate::tool::pixel(250, 250, 250, 255));
         }
-        let rows: Vec<BrushOpts> = showcase_rows();
+        let rows: Vec<BrushPreset> = showcase_rows();
         for (row, opts) in rows.iter().enumerate() {
-            let mut style = Tool::Blend.style().with_brush(&BrushOpts { roundness: 1.0, hardness: 0.5, size_pressure: false, ..*opts }).with_color((250, 250, 245)).with_opacity(0.7);
+            let mut style = Tool::Blend.style().with_preset(&(*opts).with(|o| { o.tip.roundness = 1.0; o.tip.hardness = 0.5; o.dynamics.size.enabled = false })).with_color((250, 250, 245)).with_opacity(0.7);
             style.default_width = 56.0;
             let mut s = Stroke::new(style);
             d.begin_stroke();

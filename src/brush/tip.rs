@@ -3,7 +3,8 @@
 //! mask, or (turned) from four samples per pixel. The shape maths itself (`dab_coverage`) is the
 //! one the GPU kernels mirror.
 
-use crate::{raster::IRect, tool::Style};
+use super::program::BrushProgram;
+use crate::raster::IRect;
 
 /// Below this roundness the square's separable profile is blended towards the rounded
 /// superellipse's Euclidean-distance profile. This keeps the square's corners soft without
@@ -174,7 +175,7 @@ pub(super) struct Mask {
 /// by row into `out`. A circle is computed exactly from the distance to its centre, with a
 /// one-pixel antialiased rim when hard, so it is right at any subpixel position and costs no
 /// mask. Other shapes come from the cached mask, or (turned) from four samples per pixel.
-pub(super) fn coverage(st: &Style, d: &Dab, size: i32, r: IRect, mask: &mut Option<Mask>, out: &mut Vec<f32>) {
+pub(super) fn coverage(st: &BrushProgram, d: &Dab, size: i32, r: IRect, mask: &mut Option<Mask>, out: &mut Vec<f32>) {
     let bw = (r.x1 - r.x0).max(0) as usize;
     let bh = (r.y1 - r.y0).max(0) as usize;
     out.clear();

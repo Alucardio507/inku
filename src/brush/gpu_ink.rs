@@ -39,8 +39,9 @@ use crate::{
     gpu_readback::{async_readback_enabled, Collect, Readbacks},
     gpu_util::compute_pipeline,
     raster::IRect,
-    tool::Style,
 };
+
+use super::program::BrushProgram;
 
 pub(crate) const MIN_GPU_BRUSH_SIZE: i32 = 32;
 /// Pixel budget of one submit (and of one chunk: taller chunks are cut into bands).
@@ -991,7 +992,7 @@ impl GpuBrushEngine {
         origin: (i32, i32),
         dabs: &[GpuDab],
         chunks: &[Chunk],
-        style: &Style,
+        style: &BrushProgram,
         flow_lut: &[f32],
         visit: &mut dyn FnMut(&IRect, &[u32], &[u32]),
     ) -> Result<(), ()> {
@@ -1058,7 +1059,7 @@ impl GpuBrushEngine {
         Ok(())
     }
 
-    fn submit_group(&mut self, group: &[Chunk], origin: (i32, i32), style: &Style) -> Result<(), ()> {
+    fn submit_group(&mut self, group: &[Chunk], origin: (i32, i32), style: &BrushProgram) -> Result<(), ()> {
         let mut painted_words = Vec::with_capacity(group.len());
         let mut span_words = Vec::with_capacity(group.len());
         let (mut px_total, mut rows_total) = (0usize, 0usize);

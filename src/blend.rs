@@ -19,7 +19,7 @@
 
 
 /// How a brush's ink combines with the pixels already on the layer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum BlendMode {
     #[default]
     Normal,

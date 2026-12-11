@@ -9,14 +9,16 @@ use super::ink::Dabs;
 use super::tip::brush_px;
 use super::wet::{Smudge, SMUDGE_MAX_GPU};
 use super::wet::smear_step;
+use super::dynamics::Sample;
 use crate::{
     doc::Doc,
     raster::{IRect, RoundBrush},
-    tool::{SmudgeKind, Style},
+    brush::preset::SmudgeKind,
+    brush::program::BrushProgram,
 };
 
 pub struct Stroke {
-    style: Style,
+    style: BrushProgram,
     last: Option<IRect>,
     dabs: Option<Dabs>,
     round: Option<RoundBrush>,
@@ -30,12 +32,14 @@ pub struct Stroke {
     gpu_capture: bool,
     /// The last sample (canvas x, y, pressure), so a size change can be stamped at once.
     sample: Option<(f64, f64, f64)>,
+    /// Distance travelled along the stroke so far (canvas px), for the dynamics' distance sensor.
+    distance: f64,
 }
 
 impl Stroke {
     /// `style` is the tool's style when the stroke begins; the dock/scroll wheel may update it
     /// while the pointer is down.
-    pub fn new(style: Style) -> Self {
+    pub fn new(style: BrushProgram) -> Self {
         Self {
             style,
             last: None,
@@ -46,6 +50,7 @@ impl Stroke {
             batching: false,
             gpu_capture: false,
             sample: None,
+            distance: 0.0,
         }
     }
 
@@ -120,27 +125,33 @@ impl Stroke {
         }
     }
 
-    fn add_dab(&mut self, doc: &mut Doc, st: &Style, x: f64, y: f64, pressure: f64) {
+    fn add_dab(&mut self, doc: &mut Doc, st: &BrushProgram, x: f64, y: f64, s: &Sample) {
         let defer = self.batching;
         let capture = self.gpu_capture;
         let dabs = self.dabs.get_or_insert_with(|| Dabs::new(doc.width(), doc.height()));
         dabs.defer = defer;
         dabs.gpu_capture = capture;
-        dabs.add(doc, st, x, y, pressure);
+        dabs.add(doc, st, x, y, s);
     }
 
-    pub fn style(&self) -> Style {
+    pub fn style(&self) -> BrushProgram {
         self.style
     }
 
     /// Update the active stroke's style. The existing last dab/square is retained so the
     /// transition is swept continuously; call `restamp` to show a new size without waiting for
     /// the pointer to move.
-    pub fn set_style(&mut self, style: Style) {
+    pub fn set_style(&mut self, style: BrushProgram) {
         if self.style.roundness != style.roundness {
             self.round = None;
         }
         self.style = style;
+    }
+
+    /// The brush diameter at the last sample (what the cursor shows while drawing).
+    pub fn width_now(&self) -> Option<f64> {
+        let (_, _, pressure) = self.sample?;
+        Some(self.style.width(&Sample { pressure, distance: self.distance }))
     }
 
     /// Feed the last sample again (after `set_style`), so a bigger brush is stamped where the
@@ -153,22 +164,26 @@ impl Stroke {
 
     /// Add one sample (canvas-space position, raw pressure 0..1).
     pub fn add(&mut self, doc: &mut Doc, x: f64, y: f64, pressure: f64) {
+        if let Some((px, py, _)) = self.sample {
+            self.distance += (x - px).hypot(y - py);
+        }
         self.sample = Some((x, y, pressure));
+        let sample = Sample { pressure, distance: self.distance };
         let st = self.style;
         if st.blend {
-            self.add_blend(doc, x, y, pressure);
+            self.add_blend(doc, x, y, &sample);
             return;
         }
         // Select the GPU dab engine once at stroke start. Keeping the choice stable avoids
         // switching raster semantics halfway through a pressure ramp.
-        let stamp_size = brush_px(st.width(pressure));
+        let stamp_size = brush_px(st.width(&sample));
         let gpu_stroke = self.dabs.is_some()
             || (self.last.is_none()
                 && self.round.is_none()
                 && stamp_size >= crate::brush::gpu_ink::min_gpu_brush_size()
                 && gpu_allowed());
         if gpu_stroke {
-            self.add_dab(doc, &st, x, y, pressure);
+            self.add_dab(doc, &st, x, y, &sample);
             return;
         }
         if st.is_hard_round() {
@@ -185,11 +200,11 @@ impl Stroke {
             return;
         }
         if !st.is_plain_square() {
-            self.add_dab(doc, &st, x, y, pressure);
+            self.add_dab(doc, &st, x, y, &sample);
             return;
         }
         let ink = st.ink();
-        let r = IRect::square(x, y, brush_px(st.width(pressure)));
+        let r = IRect::square(x, y, brush_px(st.width(&sample)));
         match self.last {
             None => doc.fill_rect(r, ink),
             Some(prev) if prev == r => return, // would change nothing
@@ -201,10 +216,11 @@ impl Stroke {
     /// The Blend tool. On pointer-down the brush picks up the pixels under it (nothing is
     /// painted, so a click changes nothing). Moving it then stamps along the path at an exact
     /// spacing; the stamps of one movement are laid down together (see `Smudge`).
-    fn add_blend(&mut self, doc: &mut Doc, x: f64, y: f64, pressure: f64) {
-        let st = self.style;
-        let size = brush_px(st.width(pressure)).clamp(1, SMUDGE_MAX_GPU);
-        let strength = (st.alpha as f64 * st.opacity_factor(pressure) / 255.0).clamp(0.0, 1.0);
+    fn add_blend(&mut self, doc: &mut Doc, x: f64, y: f64, sample: &Sample) {
+        // Pickup, length and colour load at this sample (they may follow the pen too).
+        let st = self.style.wet_at(sample);
+        let size = brush_px(st.width(sample)).clamp(1, SMUDGE_MAX_GPU);
+        let strength = (st.alpha as f64 * st.opacity_factor(sample) / 255.0).clamp(0.0, 1.0);
 
         let Some(mut smudge) = self.smudge.take() else {
             let mut smudge = Smudge::new(doc, x, y, size, &st);

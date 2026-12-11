@@ -21,9 +21,8 @@ use crate::{
     doc::{self, Clip, LayerInfo, LayerStack, LiftError},
     raster::{round_outline, IRect},
     select::Selection,
-    brush::Stroke,
-    brush::tip::brush_px,
-    tool::{BrushOpts, Settings, Style, Tool, MIN_OPACITY},
+    brush::{preset::BrushPreset, program::BrushProgram, tip::brush_px, Stroke},
+    tool::{Settings, Tool, MIN_OPACITY},
     transform::{Drag, Handle, Hit, Transform, Xf},
     view::{View, MAX_ZOOM},
 };
@@ -1257,11 +1256,11 @@ impl State {
     }
 
     /// The tool's style at its current brush size and opacity.
-    fn style(&self, tool: Tool) -> Style {
+    fn style(&self, tool: Tool) -> BrushProgram {
         let (lo, hi) = self.scale_range(tool); // a smaller canvas may have lowered the cap
         let s = self.settings[tool.index()];
-        let style = tool.style().scaled(s.scale.clamp(lo, hi)).with_opacity(s.opacity).with_brush(&s.brush);
-        // (The Blend tool can load the colour into its paint too: `BrushOpts::colour`.)
+        let style = tool.style().scaled(s.scale.clamp(lo, hi)).with_opacity(s.opacity).with_preset(&s.brush);
+        // (The Blend tool can load the colour into its paint too: `BrushPreset::colour`.)
         if matches!(tool, Tool::Pen | Tool::Blend) { style.with_color(self.color) } else { style }
     }
 
@@ -2657,7 +2656,9 @@ impl State {
             (self.style(self.hover_tool()), None)
         };
         // Hovering (no pressure) shows the default size; touching follows pressure.
-        let width = pressure.map_or(st.default_width, |p| st.width(p));
+        let width = pressure.map_or(st.default_width, |p| {
+            self.stroke.as_ref().and_then(Stroke::width_now).unwrap_or_else(|| st.width(&crate::brush::dynamics::Sample::at(p)))
+        });
         let (x, y) = self.resize.map_or(self.pointer, |r| r.anchor); // locked while resizing
         Some((x, y, brush_px(width), st.roundness))
     }
@@ -4938,7 +4939,7 @@ mod imp {
 /// What the brush editor shows (see `InkCanvas::brush_editor_state`).
 pub struct BrushEditorState {
     pub tool: Tool,
-    pub opts: BrushOpts,
+    pub opts: BrushPreset,
     /// The smallest and largest size the tool has by itself, as fractions of its biggest size.
     pub default_size_range: (f64, f64),
 }
@@ -5766,7 +5767,7 @@ impl InkCanvas {
     }
 
     /// Set the options of the tool the editor is showing. The strokes that follow use them.
-    pub fn set_brush_options(&self, tool: Tool, opts: BrushOpts) {
+    pub fn set_brush_options(&self, tool: Tool, opts: BrushPreset) {
         let settings = {
             let mut st = self.imp().state.borrow_mut();
             if st.settings[tool.index()].brush == opts {

@@ -33,6 +33,10 @@ rlog = { package = "log", version = "0.4" }
 gdk4-wayland = { version = "0.11", features = ["wayland_crate"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
+# Brush presets (`brush::preset`): serialised as RON, readable and hand-editable, and kept
+# compatible across versions by serde defaults.
+serde = { version = "1.0.230", features = ["derive"] }
+ron = "0.12.3"
 
 # Pixel loops are painfully slow unoptimised, and a drawing app you can't draw in is no use for
 # testing: optimise `cargo build` / `cargo run` too (it keeps debug info and overflow checks).

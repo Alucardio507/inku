@@ -5,9 +5,8 @@
 //! an older build erase settings it does not understand. Defaults are implicit: only values that
 //! differ from the code defaults are stored. Writes are debounced and atomic.
 
-use crate::blend::BlendMode;
-use crate::brush::mix::MixSpace;
-use crate::tool::{self, BrushDirection, Settings, SmudgeKind, Tool};
+use crate::brush::preset::BrushPreset;
+use crate::tool::{self, Settings, Tool};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -396,22 +395,6 @@ fn parse_float(value: Option<&str>, default: f64) -> f64 {
     value.and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(default)
 }
 
-fn parse_pair(value: &str) -> Option<(f64, f64)> {
-    let (a, b) = value.split_once(',')?;
-    match (a.trim().parse::<f64>(), b.trim().parse::<f64>()) {
-        (Ok(a), Ok(b)) if a.is_finite() && b.is_finite() => Some((a, b)),
-        _ => None,
-    }
-}
-
-fn pair(value: Option<&str>, default: (f64, f64)) -> (f64, f64) {
-    value.and_then(parse_pair).unwrap_or(default)
-}
-
-fn fmt_pair(pair: (f64, f64)) -> String {
-    format!("{},{}", pair.0, pair.1)
-}
-
 fn tool_name(tool: Tool) -> &'static str {
     match tool {
         Tool::Pen => "pen",
@@ -435,39 +418,14 @@ pub fn load_tool_settings() -> [Settings; 3] {
             settings.scale = parse_float(read("scale"), defaults.scale).clamp(0.0001, 1_000_000.0);
             settings.opacity = parse_float(read("opacity"), defaults.opacity).clamp(tool::MIN_OPACITY, 1.0);
 
-            let mut brush = defaults.brush;
-            brush.roundness = parse_float(read("brush.roundness"), brush.roundness).clamp(0.0, 1.0);
-            brush.hardness = parse_float(read("brush.hardness"), brush.hardness).clamp(0.0, 1.0);
-            brush.contour_smoothing = parse_bool(read("brush.contour_smoothing"), brush.contour_smoothing);
-            brush.size_pressure = parse_bool(read("brush.size_pressure"), brush.size_pressure);
-            brush.size_range = match read("brush.size_range") {
-                Some("none") | None => None,
-                Some(value) => parse_pair(value),
+            settings.brush = match read("brush") {
+                Some(text) => BrushPreset::from_ron(text).unwrap_or_else(|e| {
+                    crate::log::warn(format!("{} brush preset unreadable ({e}); using the defaults", tool_name(tool)));
+                    defaults.brush
+                }),
+                // Saved before presets existed: one key per option.
+                None => BrushPreset::from_legacy(defaults.brush, |k| read(&format!("brush.{k}")).map(str::to_owned)),
             };
-            if let Some((lo, hi)) = brush.size_range {
-                let lo = lo.clamp(0.0, 1.0);
-                brush.size_range = Some((lo, hi.clamp(lo, 1.0)));
-            }
-            brush.opacity_pressure = parse_bool(read("brush.opacity_pressure"), brush.opacity_pressure);
-            let (lo, hi) = pair(read("brush.opacity_range"), brush.opacity_range);
-            let lo = lo.clamp(0.0, 1.0);
-            brush.opacity_range = (lo, hi.clamp(lo, 1.0));
-            brush.direct = parse_bool(read("brush.direct"), brush.direct);
-            brush.direction = match read("brush.direction") {
-                Some("random") => BrushDirection::Random,
-                Some("follow") => BrushDirection::Follow,
-                Some("fixed") | None => defaults.brush.direction,
-                _ => defaults.brush.direction,
-            };
-            brush.mode = read("brush.mode").and_then(BlendMode::from_key).unwrap_or(defaults.brush.mode);
-            brush.flow = parse_float(read("brush.flow"), brush.flow).clamp(0.01, 1.0);
-            brush.spacing = parse_float(read("brush.spacing"), brush.spacing).clamp(tool::MIN_SPACING, tool::MAX_SPACING);
-            brush.smudge = read("brush.smudge").and_then(SmudgeKind::from_key).unwrap_or(defaults.brush.smudge);
-            brush.length = parse_float(read("brush.length"), brush.length).clamp(0.0, 1.0);
-            brush.pickup = parse_float(read("brush.pickup"), brush.pickup).clamp(0.0, 1.0);
-            brush.mix_space = read("brush.mix_space").and_then(MixSpace::from_key).unwrap_or(defaults.brush.mix_space);
-            brush.colour = parse_float(read("brush.colour"), brush.colour).clamp(0.0, 1.0);
-            settings.brush = brush;
             result[tool.index()] = settings;
         }
     });
@@ -487,34 +445,12 @@ pub fn save_tool_settings(settings: [Settings; 3]) {
             };
             set("scale", value.scale.to_string(), default.scale.to_string());
             set("opacity", value.opacity.to_string(), default.opacity.to_string());
-            let b = value.brush;
-            let d = default.brush;
-            set("brush.roundness", b.roundness.to_string(), d.roundness.to_string());
-            set("brush.hardness", b.hardness.to_string(), d.hardness.to_string());
-            set("brush.contour_smoothing", b.contour_smoothing.to_string(), d.contour_smoothing.to_string());
-            set("brush.size_pressure", b.size_pressure.to_string(), d.size_pressure.to_string());
-            set(
-                "brush.size_range",
-                b.size_range.map(fmt_pair).unwrap_or_else(|| "none".into()),
-                d.size_range.map(fmt_pair).unwrap_or_else(|| "none".into()),
-            );
-            set("brush.opacity_pressure", b.opacity_pressure.to_string(), d.opacity_pressure.to_string());
-            set("brush.opacity_range", fmt_pair(b.opacity_range), fmt_pair(d.opacity_range));
-            set("brush.direct", b.direct.to_string(), d.direct.to_string());
-            let direction = |v| match v {
-                BrushDirection::Fixed => "fixed",
-                BrushDirection::Random => "random",
-                BrushDirection::Follow => "follow",
-            };
-            set("brush.direction", direction(b.direction).into(), direction(d.direction).into());
-            set("brush.mode", b.mode.key().into(), d.mode.key().into());
-            set("brush.flow", b.flow.to_string(), d.flow.to_string());
-            set("brush.spacing", b.spacing.to_string(), d.spacing.to_string());
-            set("brush.smudge", b.smudge.key().into(), d.smudge.key().into());
-            set("brush.length", b.length.to_string(), d.length.to_string());
-            set("brush.pickup", b.pickup.to_string(), d.pickup.to_string());
-            set("brush.mix_space", b.mix_space.key().into(), d.mix_space.key().into());
-            set("brush.colour", b.colour.to_string(), d.colour.to_string());
+            let brush = (value.brush != default.brush).then(|| value.brush.to_ron());
+            changed |= store.set(tool_key(tool, "brush"), brush);
+            // The one-key-per-option form it replaced (read once by `load_tool_settings`).
+            for key in BrushPreset::LEGACY_KEYS {
+                changed |= store.set(tool_key(tool, &format!("brush.{key}")), None);
+            }
         }
         changed
     });
@@ -532,6 +468,19 @@ mod tests {
         let parsed = parse_file("# comment\nformat_version = 1\nfuture.setting = 12\ninvalid\n");
         assert_eq!(parsed.get("future.setting").map(String::as_str), Some("12"));
         assert_eq!(parsed.get("format_version"), None);
+    }
+
+    #[test]
+    fn a_brush_preset_survives_the_settings_file() {
+        let preset = crate::brush::preset::BrushPreset::for_tool(Tool::Blend).with(|p| {
+            p.dynamics.pickup.enabled = true;
+            p.tip.roundness = 0.25;
+        });
+        let mut store = Store { path: None, values: BTreeMap::new(), last_written: None, dirty: false };
+        store.set(tool_key(Tool::Blend, "brush"), Some(preset.to_ron()));
+        let parsed = parse_file(&store.serialize());
+        let text = parsed.get("tool.blend.brush").expect("stored");
+        assert_eq!(BrushPreset::from_ron(text).unwrap(), preset);
     }
 
     #[test]

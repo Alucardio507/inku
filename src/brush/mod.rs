@@ -1,5 +1,8 @@
 //! Brushes: everything between a pen sample and the pixels it changes.
 //!
+//!   * `preset`  what the user sets about a brush, saved as RON (tip, ink, wet paint, dynamics)
+//!   * `dynamics` sensors (pressure, distance, ...) through curves driving size, opacity, ...
+//!   * `program` a preset compiled with the tool's size, opacity and colour for one stroke
 //!   * `stroke`  the stroke in progress (what the canvas talks to) and the choice of engine
 //!   * `tip`     the footprint: which pixels one stamp covers and how much (shape maths, masks)
 //!   * `ink`     the dab engine: stamps along the path, stroke alpha, repaint in the blend mode
@@ -11,10 +14,13 @@
 //! The pixel maths shared with the rest of the app (blend modes, quantising) is in `blend.rs`;
 //! the exact swept shapes of small hard brushes in `raster.rs`.
 
+pub(crate) mod dynamics;
 pub(crate) mod gpu_ink;
 pub(crate) mod gpu_wet;
 mod ink;
 pub(crate) mod mix;
+pub(crate) mod preset;
+pub(crate) mod program;
 mod stroke;
 pub(crate) mod tip;
 mod wet;
