@@ -21,22 +21,23 @@ bench.rs 2236L gtk Scripted benchmark: drives the real canvas on the real frame 
 bench_stats.rs 1044L Benchmark results as data (GTK-free): the `results.tsv` the scripted
 blend.rs 514L The pixel maths of the brush engines: blend modes and quantising (the
 brush/dynamics.rs 516L Brush dynamics: what the pen does (sensors) shaping what the brush does
-brush/engine.rs 91L The engines a stroke draws with, behind one interface (`Engine`)
-brush/golden.rs 340L gtk Brush reference pictures: the safety net for reworking the brush
+brush/engine.rs 92L The engines a stroke draws with, behind one interface (`Engine`)
+brush/golden.rs 344L gtk Brush reference pictures: the safety net for reworking the brush
 brush/gpu_ink.rs 1459L GPU brush rasterisation and compositing
-brush/gpu_wet.rs 1383L The Blend tool on the GPU
-brush/ink.rs 1126L The ink engine: every brush but the Blend tool, on one raster path
+brush/gpu_wet.rs 1389L The Blend tool on the GPU
+brush/ink.rs 1127L The ink engine: every brush but the Blend tool, on one raster path
 brushmenu.rs 1167L gtk The brush editor: right-click the brush button in the dock
-brush/mix.rs 245L The colour spaces the Blend tool mixes in (`MixSpace`): a pixel
-brush/mod.rs 41L Brushes: everything between a pen sample and the pixels it changes
+brush/mix.rs 225L The colour spaces the Blend tool mixes in (`MixSpace`): a pixel
+brush/mod.rs 42L Brushes: everything between a pen sample and the pixels it changes
 brush/path.rs 352L The path a stroke follows: pen samples in, the samples to draw out
+brush/pigment.rs 408L Mixing colours as paint (Kubelka-Munk): the Paint mix space of the wet
 brush/preset.rs 436L Brush presets: everything the user can set about a brush, as data
 brush/program.rs 498L A brush compiled for a stroke: the tool, its preset, size, opacity
 brush/source.rs 161L What the wet engine picks paint up from when that is more than
 brush/stroke.rs 236L A stroke in progress: the one object the canvas talks to (`add_pen`
 brush/texture.rs 303L Brush textures: the built-in tip images (`TipShape`) and the paper grain
 brush/tip.rs 474L The brush footprint: which pixels one stamp covers and how much
-brush/wet.rs 2617L The wet engine (`Smudge`): the Blend tool's, and the pen's with wet ink
+brush/wet.rs 2608L The wet engine (`Smudge`): the Blend tool's, and the pen's with wet ink
 calc.rs 146L A tiny calculator for number fields (as in Krita): type `1024*2`
 canvas.rs 6857L gtk The canvas widget: GPU rendering + all pointer input
 color_math.rs 96L UI-independent colour conversion routines shared by the document engine

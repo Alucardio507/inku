@@ -175,7 +175,6 @@ struct Stamp {
 
 const NONE: u32 = 0xFFFFFFFFu;
 const ERR_SCALE: f32 = 16384.0;
-const PAINT_EPS: f32 = 0.02;
 const SCRATCH_HEAD: u32 = 32u;
 const SPAN0: u32 = 16u;
 const MIX_GROUPS: u32 = 16u;
@@ -268,18 +267,21 @@ fn linear_to_srgb(c_in: f32) -> f32 {
     return 1.055 * pow(c, 1.0 / 2.4) - 0.055;
 }
 
+// Light and Paint both work in linear light; they differ in how colours mix (mix_work).
 fn work_in(s: f32, space: u32) -> f32 {
-    if space == 1u {
-        return srgb_to_linear(s);
-    }
-    return log(s + PAINT_EPS);
+    return srgb_to_linear(s);
 }
 
 fn work_out(v: f32, space: u32) -> f32 {
-    if space == 1u {
-        return linear_to_srgb(v);
+    return linear_to_srgb(v);
+}
+
+// c + (x - c) * t as the space mixes (mix::MixSpace::mix): Paint mixes as paint (pigment.rs).
+fn mix_work(c: vec4<f32>, x: vec4<f32>, t: f32, space: u32) -> vec4<f32> {
+    if space == 2u {
+        return pigment_mix_premul(c, x, t);
     }
-    return clamp(exp(clamp(v, -4.0, 0.1)) - PAINT_EPS, 0.0, 1.0);
+    return c + (x - c) * t;
 }
 
 // A premultiplied pixel (0..255) as the premultiplied working colour (alpha 0..1).
@@ -514,7 +516,7 @@ fn smear_update(@builtin(global_invocation_id) id: vec3<u32>) {
         let ctr = cell_centre(id.x, id.y, s);
         c = tap_avg(ctr.x, ctr.y, cell, taps, s);
         if s.tex.x > 0.0 {
-            c = c + (s.ink - c) * s.tex.x;
+            c = mix_work(c, s.ink, s.tex.x, s.grid.w);
         }
     } else {
         let m = cell_coverage(id.x, id.y, s);
@@ -523,10 +525,10 @@ fn smear_update(@builtin(global_invocation_id) id: vec3<u32>) {
                 let a = grid_pickup_share(m, s.amounts.y);
                 let ctr = prev_cell_centre(id.x, id.y, s);
                 let under = tap_avg(ctr.x, ctr.y, cell, taps, s);
-                c = c + (under - c) * a;
+                c = mix_work(c, under, a, s.grid.w);
             }
             if s.tex.x > 0.0 {
-                c = c + (s.ink - c) * (s.tex.x * m);
+                c = mix_work(c, s.ink, s.tex.x * m, s.grid.w);
             }
         }
     }
@@ -610,11 +612,11 @@ fn mix_apply() {
         if init {
             m = 1.0;
         }
-        c = c + (tgt - c) * m;
+        c = mix_work(c, tgt, m, s.grid.w);
     }
     // The colour load; at the pick-up, the touch-down charge.
     if s.tex.x > 0.0 {
-        c = c + (s.ink - c) * s.tex.x;
+        c = mix_work(c, s.ink, s.tex.x, s.grid.w);
     }
     carry[s.misc.w] = c;
 }
@@ -804,7 +806,11 @@ fn lay(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_i
                     let d = soften_dims(s);
                     carried = scratch[SCRATCH_HEAD + (gy - u32(s.sb.y)) * d.x + (gx - u32(s.sb.x))];
                 }
-                let now = under + (carried - under) * share;
+                // Soften spreads the canvas's own paint (an average); the others lay paint on it.
+                var now = under + (carried - under) * share;
+                if s.grid.z != 2u {
+                    now = mix_work(under, carried, share, space);
+                }
                 if store_exact(b, from_work(now, space)) {
                     atomicMax(&wg_lo[lid.y], 0xFFFFFFFFu - gx);
                     atomicMax(&wg_hi[lid.y], gx + 1u);
@@ -857,7 +863,7 @@ fn gather_px(@builtin(global_invocation_id) id: vec3<u32>) {
 "#;
 
 fn shader_source() -> String {
-    [crate::brush::gpu_ink::COVERAGE_WGSL, crate::brush::gpu_ink::TIP_WGSL, SMUDGE_WGSL].concat()
+    [crate::brush::gpu_ink::COVERAGE_WGSL, crate::brush::gpu_ink::TIP_WGSL, &crate::brush::pigment::wgsl(), SMUDGE_WGSL].concat()
 }
 
 // ---- pipelines (built once, on the device-init thread) -----------------------------------------------------

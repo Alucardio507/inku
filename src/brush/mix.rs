@@ -1,17 +1,19 @@
 //! The colour spaces the Blend tool mixes in (`MixSpace`): a pixel converted to a premultiplied
-//! working colour in which a plain weighted average is the mix wanted, and back. Pure and
-//! GTK-free; the GPU kernels mirror the conversions (`gpu_wet`).
+//! working colour and back, and how two working colours mix (`MixSpace::mix`). Moving paint
+//! between brush and canvas is a mix; spreading it over neighbouring pixels (sampling, blurring)
+//! is a plain weighted average of working colours. Pure and GTK-free; the GPU kernels mirror it
+//! (`gpu_wet`).
 
 use std::sync::OnceLock;
 
-/// The space the Blend tool mixes colours in. Mixing is a weighted average, and an average of
-/// sRGB values is a different colour from an average of light or of pigment:
-///   * `Standard`: the stored values themselves, like most painting apps. Mid-tones come out a
-///     little dark and grey.
-///   * `Light`: linear light, as a camera would see two lights merge. Red + blue gives a vivid
-///     magenta; blends are brighter.
-///   * `Paint`: the geometric mean (a mean of logarithms): colours *filter* each other, the way
-///     pigments do. Blue + yellow gives green, not grey.
+/// The space the Blend tool mixes colours in. An average of sRGB values is a different colour
+/// from a mix of lights or of paints:
+///   * `Standard`: a weighted average of the stored values, like most painting apps. Mid-tones
+///     come out a little dark and grey.
+///   * `Light`: a weighted average in linear light, as a camera would see two lights merge. Red +
+///     blue gives a vivid magenta; blends are brighter.
+///   * `Paint`: as paint mixes (Kubelka-Munk, `pigment`): blue + yellow gives green, red + blue a
+///     dark purple, white makes pastels and dark paints tint strongly.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum MixSpace {
     #[default]
@@ -20,17 +22,8 @@ pub enum MixSpace {
     Paint,
 }
 
-/// Added before the logarithm so black does not go to minus infinity.
-const PAINT_EPS: f32 = 0.02;
-
 static TO_LINEAR: OnceLock<Vec<f32>> = OnceLock::new();
 static TO_SRGB: OnceLock<Vec<f32>> = OnceLock::new();
-static TO_LOG: OnceLock<Vec<f32>> = OnceLock::new();
-static FROM_LOG: OnceLock<Vec<f32>> = OnceLock::new();
-
-/// The range of `ln(v + PAINT_EPS)` for `v` in 0..=1, padded a little, which `paint_exp` tabulates.
-const LOG_LO: f64 = -4.0;
-const LOG_HI: f64 = 0.1;
 
 /// Linear interpolation in a table that samples 0..=1 evenly.
 #[inline]
@@ -65,23 +58,6 @@ fn linear_to_srgb(v: f32) -> f32 {
     table(t, v)
 }
 
-/// `ln(v + PAINT_EPS)` from a table (a logarithm per channel per pixel is what made mixing in the
-/// Paint space slow; the table is exact to about 1e-5 and the blend tool does millions of these).
-#[inline]
-fn paint_ln(v: f32) -> f32 {
-    let t = TO_LOG.get_or_init(|| (0..=4096).map(|i| (i as f64 / 4096.0 + PAINT_EPS as f64).ln() as f32).collect());
-    table(t, v)
-}
-
-/// `exp(v) - PAINT_EPS`, the inverse of `paint_ln`, from a table.
-#[inline]
-fn paint_exp(v: f32) -> f32 {
-    let t = FROM_LOG.get_or_init(|| {
-        (0..=4096).map(|i| (LOG_LO + (LOG_HI - LOG_LO) * i as f64 / 4096.0).exp() as f32).collect()
-    });
-    table(t, (v - LOG_LO as f32) * (1.0 / (LOG_HI - LOG_LO) as f32)) - PAINT_EPS
-}
-
 impl MixSpace {
     pub const ALL: [MixSpace; 3] = [MixSpace::Standard, MixSpace::Light, MixSpace::Paint];
 
@@ -97,7 +73,7 @@ impl MixSpace {
         match self {
             MixSpace::Standard => "Mixes the colours as stored, like most painting apps.",
             MixSpace::Light => "Mixes like light: vivid, bright blends (red + blue is a bright magenta).",
-            MixSpace::Paint => "Mixes like pigment: colours filter each other (blue + yellow is green).",
+            MixSpace::Paint => "Mixes like paint: blue + yellow is green, white makes pastels.",
         }
     }
 
@@ -142,10 +118,19 @@ impl MixSpace {
         let inv = 1.0 / a;
         let f = |c: f32| {
             let straight = (c * inv).clamp(0.0, 1.0);
-            let v = if self == MixSpace::Light { srgb_to_linear(straight) } else { paint_ln(straight) };
-            v * af
+            srgb_to_linear(straight) * af
         };
         [f(r), f(g), f(b), af]
+    }
+
+    /// `c + (x - c) * t` for working colours, as this space mixes: a plain lerp, or for `Paint`
+    /// a mix of paints (in linear light).
+    #[inline]
+    pub fn mix(self, c: [f32; 4], x: [f32; 4], t: f32) -> [f32; 4] {
+        match self {
+            MixSpace::Paint => super::pigment::mix_premul(c, x, t),
+            _ => std::array::from_fn(|k| c[k] + (x[k] - c[k]) * t),
+        }
     }
 
     /// The working colour back as a premultiplied pixel on the 0..=255 scale (not yet rounded).
@@ -163,8 +148,7 @@ impl MixSpace {
         let top = a * 255.0;
         let f = |c: f32| {
             let v = c * inv;
-            let straight = if self == MixSpace::Light { linear_to_srgb(v) } else { paint_exp(v).clamp(0.0, 1.0) };
-            straight * top
+            linear_to_srgb(v) * top
         };
         [f(w[0]), f(w[1]), f(w[2]), top]
     }
@@ -211,11 +195,7 @@ mod tests {
     fn mixing_spaces_give_their_different_greys_and_greens() {
         let blue = px(30, 70, 215, 255);
         let yellow = px(240, 205, 30, 255);
-        let mid = |space: MixSpace| {
-            let (a, b) = (space.to_work(blue), space.to_work(yellow));
-            let m = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, (a[2] + b[2]) / 2.0, (a[3] + b[3]) / 2.0];
-            space.from_work(m)
-        };
+        let mid = |space: MixSpace| space.from_work(space.mix(space.to_work(blue), space.to_work(yellow), 0.5));
         let standard = mid(MixSpace::Standard);
         let light = mid(MixSpace::Light);
         let paint = mid(MixSpace::Paint);
@@ -231,7 +211,7 @@ mod tests {
         let red = px(255, 0, 0, 255);
         for space in MixSpace::ALL {
             let (a, b) = (space.to_work(red), space.to_work(0));
-            let m = space.from_work([(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, (a[2] + b[2]) / 2.0, (a[3] + b[3]) / 2.0]);
+            let m = space.from_work(space.mix(a, b, 0.5));
             assert!((m[3] - 127.5).abs() < 0.5 && (m[0] - 127.5).abs() < 1.0, "{space:?}: {m:?}");
         }
     }

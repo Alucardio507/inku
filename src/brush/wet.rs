@@ -1046,11 +1046,9 @@ impl Smudge {
         if a <= 0.0 {
             return;
         }
-        let ink = self.space.to_work(st.pixel);
+        let (space, ink) = (self.space, self.space.to_work(st.pixel));
         for c in self.carry.iter_mut() {
-            for k in 0..4 {
-                c[k] += (ink[k] - c[k]) * a;
-            }
+            *c = space.mix(*c, ink, a);
         }
     }
 
@@ -1408,6 +1406,7 @@ impl Smudge {
         let turn = self.prev_carry_angle.sin_cos();
         let img: &[[f32; 4]] = if self.source.is_some() { &self.seen } else { &self.work };
         let mask = &self.cell_mask;
+        let space = self.space;
         // Every cell takes paint from the canvas and keeps its own: rows of cells run in parallel.
         let update = |j: usize, row: &mut [[f32; 4]]| {
             for (i, c) in row.iter_mut().enumerate() {
@@ -1419,15 +1418,10 @@ impl Smudge {
                 if a > 0.0 {
                     let (cx, cy) = cell_at(prev, g, cellf, i, j, turn);
                     let under = tap_avg(img, rw, rh, rg, cx, cy, cellf, taps);
-                    for k in 0..4 {
-                        c[k] += (under[k] - c[k]) * a;
-                    }
+                    *c = space.mix(*c, under, a);
                 }
                 if colour > 0.0 {
-                    let a = colour * m;
-                    for k in 0..4 {
-                        c[k] += (ink[k] - c[k]) * a;
-                    }
+                    *c = space.mix(*c, ink, colour * m);
                 }
             }
         };
@@ -1475,17 +1469,11 @@ impl Smudge {
             SmudgeKind::Mix => {
                 if share > 0.0 {
                     if let Some(target) = self.mix_target(rg, x, y, dir) {
-                        let c = &mut self.carry[0];
-                        for k in 0..4 {
-                            c[k] += (target[k] - c[k]) * share;
-                        }
+                        self.carry[0] = self.space.mix(self.carry[0], target, share);
                     }
                 }
                 if colour > 0.0 {
-                    let c = &mut self.carry[0];
-                    for k in 0..4 {
-                        c[k] += (ink[k] - c[k]) * colour;
-                    }
+                    self.carry[0] = self.space.mix(self.carry[0], ink, colour);
                 }
             }
             SmudgeKind::Soften => {
@@ -1528,6 +1516,7 @@ impl Smudge {
         let xoff = (fp.x0 - rg.x0) as usize;
         let rows_start = (fp.y0 - rg.y0) as usize;
         let (cov, carry, blurred) = (&self.cov, &self.carry, &self.blurred);
+        let space = self.space;
         let ef = e as f32;
         // Paper grain: the paint takes less in the grain's hollows (texture::grain_factor).
         let (grain, grain_inv) = (st.grain.strength as f32, (1.0 / st.grain.scale) as f32);
@@ -1579,11 +1568,12 @@ impl Smudge {
                     SmudgeKind::Mix => carry[0],
                     SmudgeKind::Soften => blurred[((py - sb.y0) as usize) * sw + (px - sb.x0) as usize],
                 };
-                let mut now = under;
-                for k in 0..4 {
-                    now[k] = under[k] + (carried[k] - under[k]) * share;
-                }
-                row[xoff + i] = now;
+                // Soften spreads the canvas's own paint (an average); the others lay paint on it.
+                row[xoff + i] = if kind == SmudgeKind::Soften {
+                    std::array::from_fn(|k| under[k] + (carried[k] - under[k]) * share)
+                } else {
+                    space.mix(under, carried, share)
+                };
             }
         };
         let rows = &mut self.work[rows_start * rw..(rows_start + fh) * rw];

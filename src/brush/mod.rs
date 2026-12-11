@@ -24,6 +24,7 @@ pub(crate) mod gpu_wet;
 mod ink;
 pub(crate) mod mix;
 pub(crate) mod path;
+pub(crate) mod pigment;
 pub(crate) mod preset;
 pub(crate) mod program;
 pub(crate) mod source;

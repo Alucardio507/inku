@@ -36,7 +36,7 @@ eraser-soft	2de703d02edc5a0d	16332
 eraser-direct	ef9e80cc2cdd146d	15697
 blend-smear-standard	bbf0f14dc47ac07b	25713
 blend-smear-light	7a12d01b2e1dcf5b	25754
-blend-smear-paint	a6225a202be0bacd	25956
+blend-smear-paint	60f0fa94e4e009d1	26353
 blend-smear-s	d75e8b2e1dc440db	10634
 blend-smear-finger	af35c915cf2faa05	16622
 blend-smear-long	7c01e03a2daee94e	25757
@@ -56,3 +56,5 @@ blend-flat-follow	2078415196ea57d4	7173
 blend-soften	2934849c1e77b9b5	13178
 blend-soften-wide	c3a9f155abfa4d06	20651
 blend-motion-blur	4d3c8a48df12b372	20907
+blend-mix-paint	41e6f6965d1da409	26008
+wet-pen-paint	59919f09d3f2c16f	23119

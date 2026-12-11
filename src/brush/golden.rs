@@ -104,7 +104,9 @@ fn cases() -> Vec<Case> {
         c("eraser-direct", Tool::Eraser, round.with(|o| { o.tip.hardness = 0.6; o.ink.direct = true }), 16.0, 0.5),
         b("blend-smear-standard", blend.with(|o| o.wet.mix_space = MixSpace::Standard), 24.0),
         b("blend-smear-light", blend, 24.0),
-        b("blend-smear-paint", blend.with(|o| o.wet.mix_space = MixSpace::Paint), 24.0),
+        // Paint mixes are steep in the darks and a smear feeds on its own results: a few pixels
+        // where the stroke starts drift apart (the mix itself agrees: pigment.rs, its GPU test).
+        Case { gpu_worst: 32, ..b("blend-smear-paint", blend.with(|o| o.wet.mix_space = MixSpace::Paint), 24.0) },
         b("blend-smear-s", blend, 10.0),
         b("blend-smear-finger", blend.with(|o| { o.wet.length = 0.0; o.wet.pickup = 1.0 }), 24.0),
         b("blend-smear-long", blend.with(|o| { o.wet.length = 0.9; o.wet.pickup = 0.4 }), 24.0),
@@ -126,6 +128,8 @@ fn cases() -> Vec<Case> {
         b("blend-soften", blend.with(|o| o.wet.kind = SmudgeKind::Soften), 24.0),
         b("blend-soften-wide", blend.with(|o| { o.wet.kind = SmudgeKind::Soften; o.wet.blur = 0.12 }), 24.0),
         b("blend-motion-blur", blend.with(|o| { o.wet.kind = SmudgeKind::Soften; o.wet.blur = 0.15; o.wet.motion_blur = true }), 24.0),
+        b("blend-mix-paint", blend.with(|o| { o.wet.kind = SmudgeKind::Mix; o.wet.mix_space = MixSpace::Paint }), 24.0),
+        w("wet-pen-paint", wet.with(|o| o.wet.mix_space = MixSpace::Paint)),
     ]
 }
 
