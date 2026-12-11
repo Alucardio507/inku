@@ -1,0 +1,392 @@
+//! Tests of the tile cache: mips, residency, the worker and the GPU path against the CPU.
+
+use super::*;
+
+#[test]
+fn outside_the_canvas_repeats_the_edge_pixels() {
+    let at = |x: i32, y: i32| (y * doc::BUF + x) as usize;
+    // Canvas 300 x 260 = 2 x 2 tiles; tile (1,1) holds canvas x 256..300 and y 256..260.
+    let (rx, ry) = (doc::GUTTER + 44, doc::GUTTER + 4);
+    let mut b = vec![0u32; (doc::BUF * doc::BUF) as usize];
+    for y in 0..ry {
+        for x in 0..rx {
+            b[at(x, y)] = 1 + (y * 1000 + x) as u32;
+        }
+    }
+    clamp_outside(&mut b, 1, 1, 2, 2, 300, 260);
+    assert_eq!(b[at(rx, 5)], b[at(rx - 1, 5)]);
+    assert_eq!(b[at(doc::BUF - 1, 5)], b[at(rx - 1, 5)]);
+    assert_eq!(b[at(7, ry)], b[at(7, ry - 1)]);
+    assert_eq!(b[at(7, doc::BUF - 1)], b[at(7, ry - 1)]);
+    assert_eq!(b[at(doc::BUF - 1, doc::BUF - 1)], b[at(rx - 1, ry - 1)]);
+    assert_eq!(b[at(0, 0)], 1);
+    assert_eq!(b[at(3, 3)], 1 + (3 * 1000 + 3) as u32);
+
+    let mut t = vec![0u32; (doc::BUF * doc::BUF) as usize];
+    for y in doc::GUTTER..doc::BUF {
+        for x in doc::GUTTER..doc::BUF {
+            t[at(x, y)] = 1 + (y * 1000 + x) as u32;
+        }
+    }
+    let keep = t[at(doc::BUF - 1, doc::BUF - 1)];
+    clamp_outside(&mut t, 0, 0, 2, 2, 300, 260);
+    assert_eq!(t[at(0, 40)], t[at(doc::GUTTER, 40)]);
+    assert_eq!(t[at(40, 0)], t[at(40, doc::GUTTER)]);
+    assert_eq!(t[at(0, 0)], t[at(doc::GUTTER, doc::GUTTER)]);
+    assert_eq!(t[at(doc::BUF - 1, doc::BUF - 1)], keep);
+}
+
+#[test]
+fn mip_factor_tracks_device_pixel_scale_in_power_of_two_steps() {
+    assert_eq!(texture_mip_factor(1.0, 1.0), 1);
+    assert_eq!(texture_mip_factor(0.5, 1.0), 2);
+    assert_eq!(texture_mip_factor(0.25, 1.0), 4);
+    assert_eq!(texture_mip_factor(0.125, 1.0), 8);
+    assert_eq!(texture_mip_factor(0.25, 2.0), 2);
+    assert_eq!(texture_mip_factor(0.01, 1.0), 16);
+}
+
+#[test]
+fn mip_damage_rounds_outward_to_cover_filter_footprints() {
+    let damage = IRect { x0: 3, y0: 5, x1: 9, y1: 10 };
+    assert_eq!(mip_region_bounds(damage, 4), Some((0, 0, 6, 6)));
+    assert_eq!(mip_region_bounds(IRect::EMPTY, 4), None);
+    assert_eq!(mip_region_bounds(IRect { x0: 383, y0: 383, x1: 384, y1: 384 }, 16), Some((20, 20, 4, 4)));
+}
+
+#[test]
+fn lanczos3_mip_preserves_constant_premultiplied_colours() {
+    let colour = u32::from_ne_bytes([48, 32, 16, 128]);
+    let source = vec![colour; 16 * 16];
+    let reduced = downsample_tile(&source, 16, 2, true);
+    assert!(reduced.iter().all(|&pixel| pixel == colour));
+    assert!(reduced.iter().all(|&pixel| {
+        let [r, g, b, a] = pixel.to_ne_bytes();
+        r <= a && g <= a && b <= a
+    }));
+}
+
+#[test]
+fn hard_mip_uses_the_centre_sample_without_blending() {
+    let source = vec![
+        u32::from_ne_bytes([1, 2, 3, 4]),
+        u32::from_ne_bytes([5, 6, 7, 8]),
+        u32::from_ne_bytes([9, 10, 11, 12]),
+        u32::from_ne_bytes([13, 14, 15, 16]),
+    ];
+    let reduced = downsample_tile(&source, 2, 2, false);
+    assert_eq!(reduced, vec![source[3]]);
+}
+
+#[test]
+fn prefetch_targets_the_level_the_zoom_is_heading_for() {
+    // Going out, late in the octave: the next coarser level.
+    assert_eq!(prefetch_mip_factor(0.55, 1.0), Some(2));
+    assert_eq!(prefetch_mip_factor(0.3, 1.0), Some(4));
+    // Going in, early in the octave: the next finer level.
+    assert_eq!(prefetch_mip_factor(0.45, 1.0), Some(1));
+    assert_eq!(prefetch_mip_factor(0.2, 1.0), Some(2));
+    // Mid-octave, at or above 1:1, and far beyond the coarsest level: nothing to cross.
+    assert_eq!(prefetch_mip_factor(0.7, 1.0), None);
+    assert_eq!(prefetch_mip_factor(1.5, 1.0), None);
+    assert_eq!(prefetch_mip_factor(0.01, 1.0), None);
+    // It never changes the level that is shown.
+    assert_eq!(texture_mip_factor(0.55, 1.0), 1);
+    assert_eq!(texture_mip_factor(0.3, 1.0), 2);
+}
+
+#[test]
+fn prefetch_ring_grows_as_tiles_shrink_on_screen() {
+    assert_eq!(prefetch_ring(1.0, 1.0), 1);
+    assert_eq!(prefetch_ring(0.25, 1.0), 4);
+    assert_eq!(prefetch_ring(0.01, 1.0), 4);
+}
+
+#[test]
+fn eviction_keeps_protected_and_recent_entries() {
+    let key = |i: usize| TileKey { document_id: 1, layer_id: 1, tile_index: i, mip_factor: 8, smooth: true, gpu_mips: false };
+    let standin = TileKey { mip_factor: STANDIN_FACTOR, ..key(99) };
+    let mut map: HashMap<TileKey, u64> = HashMap::default();
+    for i in 0..4 {
+        map.insert(key(i), i as u64); // used stamp = index: 0 is the oldest
+    }
+    map.insert(standin, 0); // the oldest of all, but a stand-in
+    let protected: HashSet<TileKey> = [key(0)].into_iter().collect();
+    // Room for two unprotected entries, trimmed with headroom (to 85%: 1.7 entries): of 1, 2
+    // and 3 the two oldest go and the newest stays; 0 is protected.
+    trim_lru(&mut map, &protected, key_bytes(&key(0)) * 2, |used| *used, |_| false);
+    assert!(map.contains_key(&key(0)));
+    assert!(!map.contains_key(&key(1)) && !map.contains_key(&key(2)));
+    assert!(map.contains_key(&key(3)));
+    assert!(map.contains_key(&standin));
+    // Under budget: nothing is touched.
+    let before = map.len();
+    trim_lru(&mut map, &protected, key_bytes(&key(0)) * 2, |used| *used, |_| false);
+    assert_eq!(map.len(), before);
+}
+
+// ---- the cache end to end, on the GPU canvas ------------------------------------------
+
+/// A tile cache drawing into a GPU canvas, or None where this machine has none (skips).
+fn gpu_cache() -> Option<(TileTextureCache, std::sync::MutexGuard<'static, ()>)> {
+    let (canvas, guard) = crate::gpu_canvas::tests::test_canvas()?;
+    let cache = TileTextureCache { gpu: Some(canvas), gpu_tried: true, ..Default::default() };
+    Some((cache, guard))
+}
+
+/// A busy document: every pixel different, alpha over its whole range, a second layer that
+/// covers only part of the canvas (so some tiles are missing).
+fn busy_stack(w: i32, h: i32, seed: u32) -> LayerStack {
+    let layer = |name: &str, part: bool| {
+        let rgba: Vec<u8> = (0..(w * h) as u32)
+            .flat_map(|i| {
+                let (x, y) = (i % w as u32, i / w as u32);
+                if part && (x > 500 || y > 400) {
+                    return [0, 0, 0, 0];
+                }
+                let a = ((x * 13 + y * 7 + seed) % 256) as u8;
+                let c = |k: u32| (((x * k) ^ (y * (k + 2)) ^ seed) % 256) as u8;
+                [c(5).min(a), c(11).min(a), c(17).min(a), a]
+            })
+            .collect();
+        doc::LayerData { name: name.into(), visible: true, locked: false, opacity: 1.0, pixels: doc::data_from_pixels(w, h, 4, &rgba) }
+    };
+    LayerStack::from_data(doc::StackData { w, h, layers: vec![layer("base", false), layer("part", true)], active: 0 })
+}
+
+/// Passes over the whole canvas at `factor` until nothing in view waits for its level.
+fn settle(cache: &mut TileTextureCache, stack: &mut LayerStack, factor: u8, smooth: bool) {
+    let (tw, th) = stack.tile_grid();
+    for _ in 0..4000 {
+        cache.prepare_visible_tiles(stack, 0, 0, tw - 1, th - 1, factor, smooth, 0, 0);
+        for layer in 0..stack.layer_count() {
+            for ty in 0..th {
+                for tx in 0..tw {
+                    let _ = cache.tile_texture(stack, layer, tx, ty);
+                }
+            }
+        }
+        if !cache.pending_required() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    panic!(
+        "tiles never settled at 1/{factor} (smooth {smooth}): resident {} (complete {}), busy {}, required {}, stand-ins busy {}, in flight {}",
+        cache.residency.on,
+        cache.residency.complete.is_some(),
+        cache.residency_busy,
+        cache.required_keys.len(),
+        cache.standin_busy,
+        cache.inflight.len()
+    );
+}
+
+/// Every tile the cache hands out is a slot of its own level whose texels are the CPU
+/// reference picture (`prepare_tile_pixels`). Hard mips and full resolution: exact. Smooth:
+/// the GPU and CPU Lanczos3 round apart by at most `SMOOTH_TOLERANCE` per channel.
+fn check(cache: &mut TileTextureCache, stack: &mut LayerStack, factor: u8, smooth: bool, what: &str) {
+    const SMOOTH_TOLERANCE: u32 = 2;
+    let tolerance = if smooth && factor > 1 { SMOOTH_TOLERANCE } else { 0 };
+    let (tw, th) = stack.tile_grid();
+    let mut tiles = 0;
+    for layer in 0..stack.layer_count() {
+        for ty in 0..th {
+            for tx in 0..tw {
+                let Some(data) = stack.tile_render_data(layer, tx, ty) else { continue };
+                let Some(TileTex::Gpu(slot)) = cache.tile_texture(stack, layer, tx, ty) else {
+                    panic!("{what}: layer {layer} tile ({tx},{ty}) has no GPU picture at 1/{factor}");
+                };
+                assert_eq!(1u8 << slot.exp(), factor, "{what}: layer {layer} tile ({tx},{ty}) shown from another level");
+                let mut picture = data.pixels.to_vec();
+                if tx == 0 || ty == 0 || tx == tw - 1 || ty == th - 1 {
+                    clamp_outside(&mut picture, tx, ty, data.tile_grid.0, data.tile_grid.1, data.canvas_size.0, data.canvas_size.1);
+                }
+                let want = prepare_tile_pixels(picture, factor as usize, smooth);
+                let got = cache.gpu.as_mut().unwrap().read_slot(&slot).expect("read back");
+                let worst = want
+                    .iter()
+                    .zip(got.as_chunks::<4>().0)
+                    .flat_map(|(w, g)| (0..4).map(move |c| (w.to_ne_bytes()[c] as i32 - g[c] as i32).unsigned_abs()))
+                    .max()
+                    .unwrap_or(0);
+                assert!(
+                    worst <= tolerance,
+                    "{what} (smooth {smooth}): layer {layer} tile ({tx},{ty}) at 1/{factor} differs from the CPU by {worst} (tolerance {tolerance})"
+                );
+                tiles += 1;
+            }
+        }
+    }
+    assert!(tiles > 0, "{what}: nothing was checked");
+}
+
+/// A GPU stroke's output: `colour` over every pixel of `rect` (one chunk, full spans).
+fn brush_output(rect: IRect, colour: u32) -> crate::brush::gpu_ink::BrushOutput {
+    let context = crate::gpu::shared_context().expect("a GPU");
+    let (w, h) = (rect.x1 - rect.x0, rect.y1 - rect.y0);
+    let mut words = vec![colour; (w * h) as usize];
+    let span_word = words.len() as u32;
+    for _ in 0..h {
+        words.extend([!0u32, w as u32]);
+    }
+    let buffer = context.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("test brush output"),
+        size: (words.len() * 4) as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    context.queue.write_buffer(&buffer, 0, doc::as_bytes(&words));
+    crate::brush::gpu_ink::BrushOutput {
+        buffer,
+        chunks: vec![crate::brush::gpu_ink::OutputChunk { rect, painted_word: 0, span_word, span_x0: rect.x0 }],
+    }
+}
+
+/// A GPU stroke as the canvas runs one: results into the resident tiles first, a pass at the
+/// view's level, then the readback lands in the document, the ahead tiles are verified, the
+/// stroke ends and the view settles.
+fn gpu_stroke(cache: &mut TileTextureCache, stack: &mut LayerStack, factor: u8, smooth: bool, rect: IRect, what: &str) {
+    let colour = u32::from_ne_bytes([200, 40, 90, 255]);
+    let (tw, th) = stack.tile_grid();
+    let active = stack.active_index();
+    cache.gpu_apply_brush(stack, active, vec![brush_output(rect, colour)], smooth);
+    cache.prepare_visible_tiles(stack, 0, 0, tw - 1, th - 1, factor, smooth, 0, 0);
+    stack.begin_stroke();
+    stack.fill_rect(rect, crate::tool::Ink::solid(colour));
+    stack.end_stroke();
+    cache.prepare_visible_tiles(stack, 0, 0, tw - 1, th - 1, factor, smooth, 0, 0);
+    let (compared, differing) = cache.gpu_verify_ahead(stack);
+    assert!(compared > 0, "{what}: the stroke made no tile resident");
+    assert_eq!(differing, 0, "{what}: resident tiles differ from the document");
+    // While the stroke runs, the view's picture of a painted tile is the one reduced from
+    // its resident copy: it must already be what the document now holds.
+    settle(cache, stack, factor, smooth);
+    check(cache, stack, factor, smooth, &format!("{what}, during the stroke"));
+    cache.gpu_stroke_ended();
+    settle(cache, stack, factor, smooth);
+    check(cache, stack, factor, smooth, &format!("{what}, after the stroke"));
+}
+
+/// Every level, in both filters, through the paths that pick tile keys: first view, zooming
+/// through every level, opening another drawing, creating a blank one and painting into it
+/// with a GPU stroke at once (before any pass: the path where a reset filter once filed
+/// strokes under the wrong key), and an edit while zoomed out.
+#[test]
+fn gpu_cache_matches_the_cpu_through_open_create_and_strokes() {
+    // A budget of plenty, and of 10 tiles (the busy drawings have ~40 tiles; the blank one
+    // with a stroke a handful, so it is resident in both).
+    for (budget_tiles, resident) in [(1u64 << 20, true), (10, false)] {
+        for smooth in [false, true] {
+            open_create_and_strokes(smooth, budget_tiles, resident);
+        }
+    }
+}
+
+/// Video memory that gives a residency budget of `tiles` tiles on this cache's device.
+fn vram_for(cache: &TileTextureCache, tiles: u64) -> u64 {
+    let tile_bytes = cache.gpu.as_ref().map_or(0, |g| g.level0_tile_bytes());
+    2 * (tiles * tile_bytes + RESIDENT_HEADROOM) + 2
+}
+
+fn open_create_and_strokes(smooth: bool, budget_tiles: u64, resident: bool) {
+    {
+        let Some((mut cache, _gtk)) = gpu_cache() else { return };
+        let vram = vram_for(&cache, budget_tiles);
+        cache.residency.device_local_override = Some(vram);
+        let mut stack = busy_stack(1000, 900, 0);
+        settle(&mut cache, &mut stack, 1, smooth);
+        assert_eq!(cache.residency.on, resident, "residency with {vram} bytes of video memory");
+        for factor in [1u8, 2, 4, 8, 16, 4, 1] {
+            settle(&mut cache, &mut stack, factor, smooth);
+            check(&mut cache, &mut stack, factor, smooth, "zooming");
+        }
+        // Opening another drawing.
+        cache.clear();
+        let mut stack = busy_stack(1100, 800, 77);
+        for factor in [4u8, 1, 8] {
+            settle(&mut cache, &mut stack, factor, smooth);
+            check(&mut cache, &mut stack, factor, smooth, "opened");
+        }
+        gpu_stroke(&mut cache, &mut stack, 8, smooth, IRect { x0: 300, y0: 280, x1: 620, y1: 330 }, "opened, stroke at 1/8");
+        // Creating a blank drawing and painting at once.
+        cache.clear();
+        let mut stack = LayerStack::new(1000, 900);
+        gpu_stroke(&mut cache, &mut stack, 4, smooth, IRect { x0: 260, y0: 300, x1: 700, y1: 340 }, "created, stroke at 1/4");
+        for factor in [2u8, 16, 1] {
+            settle(&mut cache, &mut stack, factor, smooth);
+            check(&mut cache, &mut stack, factor, smooth, "created, zooming");
+        }
+        // A CPU edit while zoomed out (the resident copy is patched and reduced again).
+        settle(&mut cache, &mut stack, 2, smooth);
+        stack.begin_stroke();
+        stack.fill_rect(IRect { x0: 400, y0: 500, x1: 450, y1: 700 }, crate::tool::Ink::solid(u32::from_ne_bytes([10, 20, 30, 255])));
+        stack.end_stroke();
+        settle(&mut cache, &mut stack, 2, smooth);
+        check(&mut cache, &mut stack, 2, smooth, "edited at 1/2");
+        // The filter switched, and a stroke begins before any pass has run with it, while
+        // full-resolution copies under both filters exist (the view was shown 1:1 in each).
+        settle(&mut cache, &mut stack, 1, !smooth);
+        settle(&mut cache, &mut stack, 1, smooth);
+        gpu_stroke(&mut cache, &mut stack, 4, !smooth, IRect { x0: 300, y0: 600, x1: 640, y1: 650 }, "filter switched, stroke at once");
+    }
+}
+
+/// The budget follows the device's video memory, leaves headroom, and does not flap.
+#[test]
+fn residency_budget_follows_device_memory() {
+    let gib = 1u64 << 30;
+    assert_eq!(resident_budget(16 * gib), 8 * gib - RESIDENT_HEADROOM);
+    assert_eq!(resident_budget(8 * gib), 4 * gib - RESIDENT_HEADROOM);
+    assert_eq!(resident_budget(2 * gib), 0, "small cards keep the tiled residency");
+    assert_eq!(resident_budget(0), 0, "unknown memory: never fully resident");
+    let tile = 1000u64;
+    assert!(resident_fits(100, tile, 100_000, false));
+    assert!(!resident_fits(101, tile, 100_000, false), "over budget: not entered");
+    assert!(resident_fits(104, tile, 100_000, true), "a little over: kept");
+    assert!(!resident_fits(106, tile, 100_000, true), "well over: left");
+    assert!(resident_fits(0, tile, 0, false), "an empty drawing fits anything");
+}
+
+/// Fully resident: once filled, every zoomed-out level of every tile is built in one pass on
+/// the GPU (no worker job) and is the CPU reference picture. Over budget: the tiled path,
+/// which builds them on the worker, still gives the same pictures.
+#[test]
+fn full_residency_builds_every_level_on_the_gpu_in_one_pass() {
+    for smooth in [false, true] {
+        for (budget_tiles, resident) in [(1u64 << 20, true), (10, false)] {
+            let Some((mut cache, _gtk)) = gpu_cache() else { return };
+            cache.residency.device_local_override = Some(vram_for(&cache, budget_tiles));
+            let mut stack = busy_stack(1000, 900, 5);
+            // A view of one corner only: the fill must make the rest resident by itself.
+            for _ in 0..4000 {
+                cache.prepare_visible_tiles(&mut stack, 0, 0, 0, 0, 1, smooth, 0, 0);
+                let _ = cache.tile_texture(&stack, 0, 0, 0);
+                if !cache.pending_required() {
+                    break;
+                }
+            }
+            assert_eq!(cache.residency.on, resident);
+            let tile_bytes = cache.gpu.as_ref().map_or(0, |g| g.level0_tile_bytes());
+            assert!(tile_bytes >= crate::gpu_canvas::level0_texel_bytes(), "a resident tile costs at least its texels");
+            let level0 = cache.textures.keys().filter(|key| key.mip_factor == 1).count();
+            if resident {
+                assert_eq!(level0, stack.tile_count(), "every tile resident");
+            } else {
+                assert!(level0 < stack.tile_count(), "over budget: not filled ({level0} of {})", stack.tile_count());
+            }
+            let (tw, th) = stack.tile_grid();
+            for factor in [2u8, 4, 8, 16] {
+                cache.prepare_visible_tiles(&mut stack, 0, 0, tw - 1, th - 1, factor, smooth, 0, 0);
+                if resident {
+                    // (Stand-ins asked for while the fill ran may still be on their way.)
+                    assert!(cache.inflight.keys().all(|key| key.mip_factor == STANDIN_FACTOR && factor != STANDIN_FACTOR), "1/{factor}: nothing for the worker");
+                    assert!(cache.required_keys.is_empty(), "1/{factor}: every tile at its own level at once");
+                } else {
+                    settle(&mut cache, &mut stack, factor, smooth);
+                }
+                check(&mut cache, &mut stack, factor, smooth, if resident { "resident" } else { "over budget" });
+            }
+        }
+    }
+}

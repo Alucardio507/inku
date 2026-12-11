@@ -113,7 +113,14 @@ perf.rs 535L The performance readout for the title bar: raw per-frame numbers
 pixel_buffer.rs 155L Explicit metadata for tightly packed or row-padded 8-bit image buffers
 pointer_lock.rs 132L gtk Wayland pointer lock for the Ctrl+Alt brush resize: the mouse pointer
 raster.rs 452L Exact, gap-free raster of a square swept between two places/sizes
-render.rs 2769L gtk GTK/GDK presentation resources for document tiles
+render/gpu.rs 357L gtk The cache on the GPU canvas: starting it, brush strokes applied
+render/mip.rs 205L gtk The mip maths on the CPU: which zoom level a view wants and prefetches
+render/mod.rs 340L gtk GTK/GDK presentation resources for document tiles
+render/residency.rs 292L gtk Full residency on the GPU canvas: when the whole document fits a share
+render/tests.rs 392L gtk Tests of the tile cache: mips, residency, the worker and the GPU path
+render/verify.rs 206L gtk Checks for the benchmark and tests: read the GPU's tiles and frames
+render/visible.rs 678L gtk Each frame's tiles: what the view wants, what is ready, what is built
+render/worker.rs 356L gtk The mip worker: a thread that builds a zoom level's tile pictures
 select.rs 753L Selection: which canvas pixels may be painted
 settings.rs 513L Small, versioned user preferences for inku
 thumb.rs 215L gtk Small thumbnails drawn by GSK on the GPU (the dock's navigator
