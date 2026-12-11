@@ -76,7 +76,10 @@ color_math.rs 96L UI-independent colour conversion routines shared by the docume
 color.rs 2138L gtk Colour choice: an OKLCH wheel, a hue ring with a lightness/chroma
 compute.rs 208L The application's single bounded CPU execution pool
 doc/history.rs 444L A layer's undo history: patches (the pixels a step changed, before
-dock.rs 2895L gtk The tool dock: a small panel at one edge of the window that stays out
+dock/layers.rs 668L gtk The layers popover: a row per layer (preview, name, visibility, menu)
+dock/layout.rs 420L gtk Where the dock sits and how it shows: its rectangle at an edge, how far
+dock/mod.rs 916L gtk The tool dock: a small panel at one edge of the window that stays out
+dock/panel.rs 924L gtk The dock's panel: its controls (tool, size, opacity, colour), wiring
 doc/layer_file_tests.rs 299L Layer stacks built for the file tests (`crate::io`), and their own tests
 doc/lift.rs 265L Lifting pixels off a layer for the transform tool and the clipboard
 doc/mod.rs 283L The document: a sparse grid of pixel tiles plus patch-based undo/redo
