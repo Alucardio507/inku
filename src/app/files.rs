@@ -1,0 +1,372 @@
+//! Save, open and new: the flows behind Ctrl+S, Ctrl+Shift+S, Ctrl+E and Ctrl+N, with the
+//! work on a background thread while drawing goes on.
+
+use super::*;
+
+/// Save before the drawing is replaced or the window closes. `Ok(true)`: saved, go on;
+/// `Ok(false)`: the save was cancelled, so stop; `Err`: the save failed (nothing replaced).
+pub(super) async fn save_first(app: &Rc<App>) -> Result<bool, String> {
+    match save_inner(app, false).await {
+        Ok(Some(_)) => Ok(true),
+        Ok(None) => Ok(false),
+        Err(msg) => {
+            log::error(format!("The drawing was not saved: {msg}"));
+            Err(format!("{} The drawing was not saved, so it was not replaced", sentence(&msg).trim_end_matches('.')))
+        }
+    }
+}
+
+/// The suggested file name for the drawing: `art_<word-name>_<date>_<time>.jxl`.
+pub(super) fn default_name(name: &DrawingName) -> String {
+    let stamp = glib::DateTime::now_local()
+        .ok()
+        .and_then(|d| d.format("%Y-%m-%d_%H-%M-%S").ok())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| "undated".into());
+    name.file_name(&stamp)
+}
+
+/// A cancelled dialog is not an error.
+pub(super) fn dismissed(e: &glib::Error) -> bool {
+    e.matches(gtk::DialogError::Dismissed) || e.matches(gtk::DialogError::Cancelled)
+}
+
+/// Ctrl+S (`pick` false): the first time for a drawing, the file chooser; after that the same
+/// file again, written in the background without asking, while drawing goes on. Ctrl+S again
+/// during that save is not refused: it saves once more when the running save is done.
+/// Ctrl+Shift+S (`pick` true): always the file chooser.
+pub(super) async fn save(app: Rc<App>, pick: bool) {
+    if app.busy.get() {
+        if !pick && app.quick_saving.get() {
+            app.save_again.set(true);
+            return;
+        }
+        app.file_status.blocked(FileAction::Save);
+        return;
+    }
+    if app.canvas.is_transforming() {
+        app.canvas.notice("Finish the transform first: Enter applies it, Esc cancels it");
+        return;
+    }
+    let quick = !pick && app.quick_save_folder().is_some();
+    if quick && !app.canvas.is_dirty() && !app.canvas.is_stroking() {
+        app.canvas.notice("Already saved"); // another copy would be the same picture
+        return;
+    }
+    app.busy.set(true);
+    app.quick_saving.set(quick);
+    app.save_again.set(false);
+    let mut pick = pick;
+    loop {
+        if !wait_for_pen_up(&app).await {
+            app.canvas.notice("Lift the pen to save");
+            break;
+        }
+        if !pick && app.quick_save_folder().is_some() {
+            app.file_status.begin(FileAction::Save, "Saving a new copy", "In the background — keep drawing");
+        } else {
+            app.file_status.begin(FileAction::Save, "Save drawing", "Choose where to save it in the file chooser…");
+        }
+        let result = save_inner(&app, pick).await;
+        let worked = matches!(result, Ok(Some(_)));
+        let outcome = match result {
+            Ok(Some(saved)) => Outcome::Done(format!("Saved “{}”", saved.file_name), saved.summary),
+            Ok(None) => Outcome::Cancelled("Save cancelled".into(), "Nothing was written.".into()),
+            Err(msg) => {
+                log::error(format!("The drawing was not saved: {msg}"));
+                Outcome::Failed(
+                    "The drawing was not saved".into(),
+                    format!("{} Your drawing is still here, and no existing file was changed.", sentence(&msg)),
+                )
+            }
+        };
+        app.file_status.finish(outcome);
+        // Ctrl+S pressed again meanwhile: the strokes since that snapshot go to the same file.
+        if !(worked && app.save_again.replace(false) && app.canvas.is_dirty() && app.quick_save_folder().is_some()) {
+            break;
+        }
+        pick = false;
+        app.quick_saving.set(true);
+    }
+    app.quick_saving.set(false);
+    app.save_again.set(false);
+    app.busy.set(false);
+}
+
+/// Ctrl+S with the pen still down is not refused (the shortcut would be lost): the save waits
+/// for the stroke to end and then saves the drawing with that stroke in it. False if the pen
+/// stayed down for a minute.
+pub(super) async fn wait_for_pen_up(app: &Rc<App>) -> bool {
+    let waited = Instant::now();
+    while app.canvas.is_stroking() {
+        if waited.elapsed() > Duration::from_secs(60) {
+            return false;
+        }
+        glib::timeout_future(Duration::from_millis(16)).await;
+    }
+    true
+}
+
+/// What the card says after a save or an open worked.
+pub(super) struct Finished {
+    pub(super) file_name: String,
+    pub(super) summary: String,
+}
+
+/// "3 layers · 4096 × 4096 px · 12.4 MB".
+pub(super) fn file_summary(layers: usize, (w, h): (i64, i64), bytes: u64) -> String {
+    format!("{} · {w} × {h} px · {}", layers_text(layers), io::human_bytes(bytes))
+}
+
+/// Save the drawing: as a new file (never over an old one) in the folder it was saved to this
+/// session, or (`pick`, or no such folder yet) where the file chooser says. `Ok(None)`: the
+/// user cancelled.
+pub(super) async fn save_inner(app: &Rc<App>, pick: bool) -> Result<Option<Finished>, String> {
+    let folder = if pick { None } else { app.quick_save_folder() };
+    let quick = folder.is_some();
+    let path = match folder {
+        Some(dir) => fresh_path(&dir, &default_name(&app.name.borrow())),
+        None => match pick_save_path(app).await? {
+            Some(path) => path,
+            None => return Ok(None),
+        },
+    };
+    let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+
+    // Capture only shared tile references on the GTK thread. Full-resolution compositing,
+    // layer extraction, encoding and verification all happen in the worker.
+    let canvas::Export { image, state_id, document_id } = app.canvas.export();
+    // The time up to this snapshot is what the file saves; time spent while it is written is new
+    // unsaved work and stays on the clock.
+    let spent_at_export = app.spent_secs.get();
+    let (w, h) = image.dimensions();
+    let layers = image.layer_count();
+    let save_ticket = io::begin_save(&path);
+    let progress = Arc::new(io::Progress::default());
+    app.file_status.working(&format!("Saving “{file_name}”"), progress.clone());
+    // Low priority, on its own pool: the pen keeps the CPU while the file is written.
+    let written = gio::spawn_blocking(move || compute::background(|| io::save_jxl_shared_with_ticket(save_ticket, image, &progress)))
+        .await
+        .map_err(|_| "The save worker crashed; nothing was written".to_string())
+        .and_then(|r| r);
+    let bytes = match written {
+        Ok(bytes) => bytes,
+        Err(msg) if quick => {
+            // The next Ctrl+S asks where to save again.
+            *app.save_folder.borrow_mut() = None;
+            return Err(format!("{} Ctrl+S asks where to save next time", sentence(&msg)));
+        }
+        Err(msg) => return Err(msg),
+    };
+
+    if app.canvas.mark_saved(document_id, state_id) {
+        app.spent_secs.set(app.spent_secs.get().saturating_sub(spent_at_export));
+        if !quick {
+            // The drawing now carries the name of its file, and Ctrl+S saves its next copies
+            // in the same folder.
+            *app.name.borrow_mut() = DrawingName::from_file_name(&file_name);
+            app.remember_dir(&gio::File::for_path(&path));
+            *app.save_folder.borrow_mut() = path.parent().map(Path::to_path_buf);
+        }
+    }
+    app.update_title();
+    let summary = format!("{} · verified", file_summary(layers, (w as i64, h as i64), bytes));
+    Ok(Some(Finished { file_name, summary }))
+}
+
+/// `dir/name`, or, if a file of that name is already there, `dir/<stem>_2.jxl` and so on:
+/// a save without the file chooser never replaces a file.
+pub(super) fn fresh_path(dir: &Path, name: &str) -> PathBuf {
+    let first = dir.join(name);
+    if !first.exists() {
+        return first;
+    }
+    let stem = name.strip_suffix(".jxl").unwrap_or(name);
+    (2..).map(|n| dir.join(format!("{stem}_{n}.jxl"))).find(|p| !p.exists()).expect("a free name")
+}
+
+/// The file chooser for a save, on a fresh name in the last folder used. Always ends in `.jxl`.
+/// Replacing a file is always confirmed in a modal: the chooser's own, or ours when `.jxl` had
+/// to be added (the chooser asked about another name). `Ok(None)`: cancelled.
+pub(super) async fn pick_save_path(app: &Rc<App>) -> Result<Option<PathBuf>, String> {
+    let suggested = default_name(&app.name.borrow());
+    let file = match app.dialog("Save drawing", Some(&suggested)).save_future(Some(&app.window)).await {
+        Ok(f) => f,
+        Err(e) if dismissed(&e) => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut path = file.path().ok_or("Please choose a folder on a local disk")?;
+
+    // Always end up with a .jxl file; if we had to add the extension, the file chooser's own
+    // "replace existing file?" question was about a different name, so ask again.
+    if path.extension().is_none_or(|e| !e.eq_ignore_ascii_case("jxl")) {
+        let mut s = path.into_os_string();
+        s.push(".jxl");
+        path = PathBuf::from(s);
+        if path.exists() {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            app.file_status.waiting(&format!("“{name}” already exists — waiting for your answer…"));
+            let title = format!("Replace “{name}”?");
+            let q = Ask {
+                danger: false,
+                title: &title,
+                detail: "A file with that name already exists; replacing overwrites it.",
+                keep: "Cancel",
+                go: ("⟳", "Replace"),
+                save: false,
+                facts: false,
+            };
+            if app.ask(q).await != Answer::Go {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(path))
+}
+
+pub(super) async fn open(app: Rc<App>) {
+    if app.busy.get() {
+        app.file_status.blocked(FileAction::Open);
+        return;
+    }
+    if app.canvas.is_drawing() {
+        app.canvas.notice("Finish the current stroke before opening a file");
+        return;
+    }
+    app.busy.set(true);
+    app.file_status.begin(FileAction::Open, "Open drawing", "Choose a JPEG XL file in the file chooser…");
+    let result = open_inner(&app).await;
+    app.busy.set(false);
+    let outcome = match result {
+        Ok(Some((done, None))) => Outcome::Done(format!("Opened “{}”", done.file_name), done.summary),
+        Ok(Some((done, Some(warning)))) => {
+            Outcome::Warning(format!("Opened “{}”, with a problem", done.file_name), format!("{} {}", done.summary, sentence(&warning)))
+        }
+        Ok(None) => Outcome::Cancelled("Open cancelled".into(), "The drawing on the canvas is unchanged.".into()),
+        Err(msg) => {
+            log::error(format!("The drawing could not be opened: {msg}"));
+            Outcome::Failed(
+                "The drawing could not be opened".into(),
+                format!("{} The drawing on the canvas is unchanged.", sentence(&msg)),
+            )
+        }
+    };
+    app.file_status.finish(outcome);
+}
+
+pub(super) async fn open_inner(app: &Rc<App>) -> Result<Option<(Finished, Option<String>)>, String> {
+    let file = match app.dialog("Open drawing", None).open_future(Some(&app.window)).await {
+        Ok(f) => f,
+        Err(e) if dismissed(&e) => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    let path = file.path().ok_or("Please choose a file on a local disk")?;
+    let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+
+    if app.canvas.is_dirty() {
+        app.file_status.waiting("The drawing has unsaved changes — waiting for your answer…");
+        let q = Ask {
+            danger: true,
+            title: "Discard unsaved changes?",
+            detail: &format!("Opening “{file_name}” replaces the drawing, and its unsaved changes are lost."),
+            keep: "Keep",
+            go: ("✕", "Discard"),
+            save: true,
+            facts: true,
+        };
+        match app.ask(q).await {
+            Answer::Keep => return Ok(None),
+            Answer::Save => {
+                if !save_first(app).await? {
+                    return Ok(None);
+                }
+            }
+            Answer::Go => {}
+        }
+    }
+
+    // Decode off the main thread; the current drawing is untouched unless this succeeds.
+    let progress = Arc::new(io::Progress::default());
+    app.file_status.working(&format!("Opening “{file_name}”"), progress.clone());
+    let bytes = std::fs::metadata(&path).map_or(0, |m| m.len());
+    let p = path.clone();
+    let worker = progress.clone();
+    let loaded = gio::spawn_blocking(move || compute::background(|| io::load_jxl_with(&p, &worker)))
+        .await
+        .map_err(|_| "The open worker crashed".to_string())??;
+
+    // Building the canvas happens here, on the GTK thread: say so, and let the card draw first.
+    let layers = loaded.data.layers.len();
+    let (w, h) = (loaded.data.w as i64, loaded.data.h as i64);
+    progress.step(1.0, format!("Placing {} on the canvas", layers_text(layers)));
+    glib::timeout_future(Duration::from_millis(40)).await;
+    app.canvas.open_document(loaded.data);
+    app.spent_secs.set(0); // a different drawing: the clock starts again
+    app.remember_dir(&file);
+    *app.save_folder.borrow_mut() = None; // Ctrl+S asks once where this drawing goes
+    // The drawing takes the name its file carries (three words, or just the file's own name).
+    let name = path.file_name().map(|n| DrawingName::from_file_name(&n.to_string_lossy()));
+    *app.name.borrow_mut() = name.unwrap_or_else(DrawingName::random);
+    app.update_title();
+    let summary = file_summary(layers, (w, h), bytes);
+    Ok(Some((Finished { file_name, summary }, loaded.warning)))
+}
+
+/// `answered`: the unsaved-changes question was already answered (in the New canvas dialog).
+pub(super) async fn new_file(app: Rc<App>, size: Option<(i32, i32)>, answered: Option<Answer>) {
+    if app.busy.get() {
+        app.file_status.blocked(FileAction::New);
+        return;
+    }
+    if app.canvas.is_drawing() {
+        app.canvas.notice("Finish the current stroke before creating a new canvas");
+        return;
+    }
+    app.busy.set(true); // a second Ctrl+N while the dialog is open must not stack another
+    let (w, h) = size.unwrap_or_else(settings::canvas_size);
+    let go = if app.canvas.is_dirty() {
+        app.file_status.begin(FileAction::New, "New canvas", "The drawing has unsaved changes — waiting for your answer…");
+        let detail = format!("A blank {w} × {h} px canvas replaces the drawing, and its unsaved changes are lost.");
+        let q = Ask {
+            danger: true,
+            title: "Discard unsaved changes?",
+            detail: &detail,
+            keep: "Keep",
+            go: ("✕", "Discard"),
+            save: true,
+            facts: true,
+        };
+        let answer = match answered {
+            Some(a) => a,
+            None => app.ask(q).await,
+        };
+        match answer {
+            Answer::Keep => Ok(false),
+            Answer::Save => save_first(&app).await,
+            Answer::Go => Ok(true),
+        }
+    } else {
+        Ok(true)
+    };
+    let go = match go {
+        Ok(go) => go,
+        Err(msg) => {
+            app.file_status.finish(Outcome::Failed("No new canvas".into(), format!("{msg}. The drawing is still here.")));
+            app.busy.set(false);
+            return;
+        }
+    };
+    if go {
+        app.canvas.new_blank(w, h, true);
+        app.spent_secs.set(0);
+        *app.save_folder.borrow_mut() = None;
+        *app.name.borrow_mut() = DrawingName::random(); // a new canvas is a new drawing
+        app.update_title();
+        app.file_status.begin(FileAction::New, "", "");
+        let name = app.name.borrow().title().to_string();
+        app.file_status.finish(Outcome::Done(format!("New canvas “{name}”"), format!("{w} × {h} px · blank, not saved yet")));
+    } else {
+        app.file_status.finish(Outcome::Cancelled("New canvas cancelled".into(), "The drawing on the canvas is unchanged.".into()));
+    }
+    app.busy.set(false);
+}

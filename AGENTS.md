@@ -16,6 +16,12 @@ Keep the hand-written part under 20 lines. Only the map is auto-generated (`scri
 
 ## Map (auto-generated, do not edit). Paths under src/: file, lines, desc
 <!-- map:start -->
+app/ask.rs 285L gtk The cards that ask before anything is lost (replace a file, discard
+app/files.rs 372L gtk Save, open and new: the flows behind Ctrl+S, Ctrl+Shift+S, Ctrl+E
+app/file_status.rs 679L gtk The file status in the title bar: what the drawing is, what was last
+app/mod.rs 740L gtk The application: its window and wiring (`build_ui`), the file status
+app/size_card.rs 415L gtk The size card: pick a new canvas's width and height (Ctrl+Shift+N
+app/window.rs 148L gtk Window helpers: fullscreen, refresh rate, the title bar's north arrow
 backdrop.rs 954L gtk The living background behind the canvas: soft blobs in the drawing's
 bench.rs 2235L gtk Scripted benchmark: drives the real canvas on the real frame clock
 bench_stats.rs 1044L Benchmark results as data (GTK-free): the `results.tsv` the scripted
@@ -85,7 +91,7 @@ gpu.rs 218L The shared compute device: one wgpu device and queue for the whole a
 gpu_util.rs 56L Small wgpu builders shared by every GPU module: a compute pipeline
 io.rs 1574L JPEG XL (lossless) save / open, with layers, built to never leave a bad
 log.rs 725L Opt-in diagnostic log, written for another AI (or a human) to read
-main.rs 2724L gtk App entry: window, wiring, shortcuts (the header lists every shortcut)
+main.rs 130L gtk App entry and the list of every shortcut (the window and its wiring
 names.rs 168L Random three-word drawing names ("quiet-amber-fox"), so a drawing
 perf_hud.rs 268L gtk The performance overlay: a small translucent panel over the canvas
 perf.rs 535L The performance readout for the title bar: raw per-frame numbers

@@ -2056,7 +2056,7 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
         };
         {
             let mut r = run.borrow_mut();
-            r.refresh_hz = crate::refresh_hz(&window).unwrap_or(60.0);
+            r.refresh_hz = crate::app::refresh_hz(&window).unwrap_or(60.0);
             let hz = r.refresh_hz;
             let (meta, warnings) = context(&window, &canvas, hz);
             for (k, v) in meta {
