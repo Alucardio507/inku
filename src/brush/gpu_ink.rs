@@ -314,28 +314,13 @@ fn gen_mask(@builtin(global_invocation_id) id: vec3<u32>) {
 "#;
 
 fn brush_shader_source() -> String {
-    [BRUSH_HEAD_WGSL, COVERAGE_WGSL, SAMPLING_WGSL, BLEND_WGSL, BRUSH_MAIN_WGSL].concat()
+    [BRUSH_HEAD_WGSL, COVERAGE_WGSL, TIP_WGSL, SAMPLING_WGSL, BLEND_WGSL, BRUSH_MAIN_WGSL].concat()
 }
 
-fn mask_shader_source() -> String {
-    [COVERAGE_WGSL, MASK_WGSL].concat()
-}
-
-const SAMPLING_WGSL: &str = r#"fn sample_mask(pos: vec2<f32>, dim: i32) -> f32 {
-    let x0 = i32(floor(pos.x));
-    let y0 = i32(floor(pos.y));
-    let tx = pos.x - f32(x0);
-    let ty = pos.y - f32(y0);
-    let a = mask_at(x0, y0, dim);
-    let b = mask_at(x0 + 1, y0, dim);
-    let c = mask_at(x0, y0 + 1, dim);
-    let d = mask_at(x0 + 1, y0 + 1, dim);
-    let top = a + (b - a) * tx;
-    let bottom = c + (d - c) * tx;
-    // Match the CPU mask sampler's final R8 quantisation.
-    return floor(clamp(top + (bottom - top) * ty, 0.0, 1.0) * 255.0 + 0.5) / 255.0;
-}
-
+/// The tip image and paper grain on the GPU (texture::sample_tip, tip::tip_at,
+/// texture::grain_factor), for every brush shader: each binds `tip_image` and `grain_tex`
+/// (`texture::TIP_RES`² and `GRAIN_RES`², R8, four texels per word) and passes its parameters.
+pub(crate) const TIP_WGSL: &str = r#"
 // texture::sample_tip
 fn tip_texel(x: i32, y: i32) -> f32 {
     if x < 0 || y < 0 || x >= 256 || y >= 256 {
@@ -359,13 +344,14 @@ fn tip_image_at(u: f32, v: f32) -> f32 {
     return (top + (bottom - top) * ty) * (1.0 / 255.0);
 }
 
-// tip::tip_at: the footprint at (u, v), flattened by the aspect, then the shape or the image.
-fn tip_at(u: f32, v: f32) -> f32 {
-    let w = v / p.tip.x;
-    if p.tip.y > 0.0 {
+// tip::tip_at: the footprint at (u, v), flattened by `aspect`, then the image (`image` > 0) or
+// the shape.
+fn tip_shape_at(u: f32, v: f32, aspect: f32, image: f32, roundness: f32, hardness: f32) -> f32 {
+    let w = v / aspect;
+    if image > 0.0 {
         return tip_image_at(u, w);
     }
-    return dab_coverage(u, w, p.shape.x, p.shape.y);
+    return dab_coverage(u, w, roundness, hardness);
 }
 
 // texture::grain_factor
@@ -374,13 +360,12 @@ fn grain_texel(x: i32, y: i32) -> f32 {
     return f32((grain_tex[i >> 2u] >> ((i & 3u) * 8u)) & 255u);
 }
 
-fn grain_factor(gx: u32, gy: u32) -> f32 {
-    let strength = p.tip.z;
+fn grain_at(gx: u32, gy: u32, strength: f32, inv_scale: f32) -> f32 {
     if strength <= 0.0 {
         return 1.0;
     }
-    let x = (f32(gx) + 0.5) * p.tip.w - 0.5;
-    let y = (f32(gy) + 0.5) * p.tip.w - 0.5;
+    let x = (f32(gx) + 0.5) * inv_scale - 0.5;
+    let y = (f32(gy) + 0.5) * inv_scale - 0.5;
     let x0 = floor(x);
     let y0 = floor(y);
     let tx = x - x0;
@@ -393,6 +378,35 @@ fn grain_factor(gx: u32, gy: u32) -> f32 {
     let bottom = grain_texel(ix, iy1) + (grain_texel(ix1, iy1) - grain_texel(ix, iy1)) * tx;
     let g = (top + (bottom - top) * ty) * (1.0 / 255.0);
     return 1.0 - strength * (1.0 - g);
+}
+"#;
+
+fn mask_shader_source() -> String {
+    [COVERAGE_WGSL, MASK_WGSL].concat()
+}
+
+const SAMPLING_WGSL: &str = r#"fn sample_mask(pos: vec2<f32>, dim: i32) -> f32 {
+    let x0 = i32(floor(pos.x));
+    let y0 = i32(floor(pos.y));
+    let tx = pos.x - f32(x0);
+    let ty = pos.y - f32(y0);
+    let a = mask_at(x0, y0, dim);
+    let b = mask_at(x0 + 1, y0, dim);
+    let c = mask_at(x0, y0 + 1, dim);
+    let d = mask_at(x0 + 1, y0 + 1, dim);
+    let top = a + (b - a) * tx;
+    let bottom = c + (d - c) * tx;
+    // Match the CPU mask sampler's final R8 quantisation.
+    return floor(clamp(top + (bottom - top) * ty, 0.0, 1.0) * 255.0 + 0.5) / 255.0;
+}
+
+// The ink's tip and grain (its parameters in `p.tip`): see TIP_WGSL.
+fn tip_at(u: f32, v: f32) -> f32 {
+    return tip_shape_at(u, v, p.tip.x, p.tip.y, p.shape.x, p.shape.y);
+}
+
+fn grain_factor(gx: u32, gy: u32) -> f32 {
+    return grain_at(gx, gy, p.tip.z, p.tip.w);
 }
 
 fn dab_coverage_at(pixel: vec2<f32>, dab: Dab) -> f32 {
@@ -807,9 +821,14 @@ impl Pipelines {
 }
 
 impl GpuContext {
+    /// The paper grain on the device (`texture::grain`, made with the pipelines).
+    pub(crate) fn grain_buffer(&self) -> &wgpu::Buffer {
+        &self.brush.grain
+    }
+
     /// The tip image of `shape` on the device (made once), or the empty buffer for the analytic
     /// shape (the binding must still be valid).
-    fn tip_buffer(&self, shape: crate::brush::texture::TipShape) -> Arc<wgpu::Buffer> {
+    pub(crate) fn tip_buffer(&self, shape: crate::brush::texture::TipShape) -> Arc<wgpu::Buffer> {
         let Some(img) = shape.image() else { return self.brush.dummy_mask.clone() };
         let mut tips = self.brush.tips.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, b)) = tips.iter().find(|(k, _)| *k == shape.index()) {

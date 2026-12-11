@@ -117,6 +117,12 @@ fn cases() -> Vec<Case> {
         w("wet-pen", wet),
         w("wet-pen-runs-out", wet.with(|o| o.wet.run_out = 5.0)),
         w("wet-pen-mix", wet.with(|o| { o.wet.kind = SmudgeKind::Mix; o.wet.colour = 0.2 })),
+        w("wet-pen-bristles", wet.with(|o| { o.tip.shape = TipShape::Bristles; o.tip.direction = BrushDirection::Follow })),
+        w("wet-pen-grain", wet.with(|o| o.tip.grain = Grain { strength: 0.85, scale: 1.0 })),
+        // (A smear carries small CPU/GPU differences along; the chalk's broken edge seeds more of
+        // them than a smooth one: a few pixels reach 27 levels, the mean stays tiny.)
+        Case { gpu_worst: 32, ..b("blend-chalk", blend.with(|o| o.tip.shape = TipShape::Chalk), 24.0) },
+        b("blend-flat-follow", blend.with(|o| { o.tip.aspect = 0.25; o.tip.direction = BrushDirection::Follow }), 24.0),
         b("blend-soften", blend.with(|o| o.wet.kind = SmudgeKind::Soften), 24.0),
         b("blend-soften-wide", blend.with(|o| { o.wet.kind = SmudgeKind::Soften; o.wet.blur = 0.12 }), 24.0),
         b("blend-motion-blur", blend.with(|o| { o.wet.kind = SmudgeKind::Soften; o.wet.blur = 0.15; o.wet.motion_blur = true }), 24.0),

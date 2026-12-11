@@ -1037,7 +1037,6 @@ impl BrushMenu {
                 button.set_active(true);
             }
         }
-        self.direction_row.set_visible(!blending);
         set_scale(&self.flow, (o.ink.flow * 100.0).round());
         self.flow_val.set_text(&format!("{}%", (o.ink.flow * 100.0).round() as i64));
         set_scale(&self.spacing, slider_from_spacing(o.tip.spacing).round());

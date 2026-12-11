@@ -113,6 +113,11 @@ pub(crate) struct GpuStamp {
     /// only (motion blur); z: Soften, 1 / the sum of the Gaussian's weights; w: the painted
     /// layer's opacity, with `FLAG_SOURCE` (engine fills).
     pub tex: [f32; 4],
+    /// The footprint: cos and sin of the angle it is turned by, its aspect, an image tip (> 0).
+    pub tip: [f32; 4],
+    /// Paper grain: strength, 1 / texel size (canvas px); z: contour smoothing (> 0: four
+    /// samples per pixel, else its centre, as `tip::coverage`); w unused (padding).
+    pub grain: [f32; 4],
 }
 
 /// One stamp (or pick-up, or resample) and the dispatches it needs.
@@ -140,6 +145,8 @@ struct Stamp {
     org: vec4<f32>,
     ink: vec4<f32>,
     tex: vec4<f32>,
+    tip: vec4<f32>,
+    grain: vec4<f32>,
 };
 
 @group(0) @binding(0) var<storage, read_write> state: array<u32>;
@@ -153,6 +160,9 @@ struct Stamp {
 // Per tile slot, per pixel: the flattened layers below and above the painted one (bytes,
 // premultiplied), when picking up from them (FLAG_SOURCE). See brush/source.rs.
 @group(0) @binding(8) var<storage, read> src_px: array<u32>;
+// The tip image and the paper grain (gpu_ink::TIP_WGSL).
+@group(0) @binding(9) var<storage, read> tip_image: array<u32>;
+@group(0) @binding(10) var<storage, read> grain_tex: array<u32>;
 
 const NONE: u32 = 0xFFFFFFFFu;
 const ERR_SCALE: f32 = 16384.0;
@@ -390,13 +400,21 @@ fn sample_carry(off: u32, g: u32, u_in: f32, v_in: f32) -> vec4<f32> {
 }
 
 // Coverage of the brush at the centre of grid cell (i, j) (the grid never moves relative to the brush).
+// The footprint at (rx, ry) (brush radii from its centre), turned and shaped: wet.rs `tip_at`
+// after the turn in `ensure_cell_mask` / `tip::coverage`.
+fn stamp_tip(rx: f32, ry: f32, s: Stamp) -> f32 {
+    let u = rx * s.tip.x + ry * s.tip.y;
+    let v = -rx * s.tip.y + ry * s.tip.x;
+    return tip_shape_at(u, v, s.tip.z, s.tip.w, s.shape.y, s.shape.z);
+}
+
 fn cell_coverage(i: u32, j: u32, s: Stamp) -> f32 {
     let g = f32(s.grid.y);
     let cell = f32(s.grid.x);
     let hs = s.shape.x * 0.5;
     let rx = ((f32(i) + 0.5) - g * 0.5) * cell / hs;
     let ry = ((f32(j) + 0.5) - g * 0.5) * cell / hs;
-    return dab_coverage(rx, ry, s.shape.y, s.shape.z);
+    return stamp_tip(rx, ry, s);
 }
 
 fn grid_pickup_share(coverage: f32, pickup: f32) -> f32 {
@@ -673,7 +691,7 @@ fn brush_coverage(gx: u32, gy: u32, s: Stamp) -> f32 {
     let centre = vec2<f32>(s.pos.x, s.pos.y);
     let pc = vec2<f32>(f32(gx) + 0.5, f32(gy) + 0.5);
     let hs = s.shape.x * 0.5;
-    if s.shape.y >= 1.0 {
+    if s.shape.y >= 1.0 && s.tip.z >= 1.0 && s.tip.w <= 0.0 {
         let d = length(pc - centre);
         if s.shape.z >= 0.999 {
             return clamp(hs - d + 0.5, 0.0, 1.0);
@@ -681,12 +699,17 @@ fn brush_coverage(gx: u32, gy: u32, s: Stamp) -> f32 {
         let soft = 1.0 / (1.0 - clamp(s.shape.z, 0.0, 0.999));
         return soft_edge((1.0 - d / hs) * soft);
     }
+    if s.grain.z <= 0.0 {
+        // No contour smoothing: the pixel's centre only (tip::coverage).
+        let dl = pc - centre;
+        return stamp_tip(dl.x / hs, dl.y / hs, s);
+    }
     var sum = 0.0;
     for (var j = 0u; j < 2u; j = j + 1u) {
         for (var i = 0u; i < 2u; i = i + 1u) {
             let off = vec2<f32>(select(-0.25, 0.25, i == 1u), select(-0.25, 0.25, j == 1u));
             let dl = pc + off - centre;
-            sum = sum + dab_coverage(dl.x / hs, dl.y / hs, s.shape.y, s.shape.z) * 0.25;
+            sum = sum + stamp_tip(dl.x / hs, dl.y / hs, s) * 0.25;
         }
     }
     return sum;
@@ -721,7 +744,7 @@ fn lay(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_i
             selected = is_selected(gx, gy, tw);
         }
         if selected {
-            let c = brush_coverage(gx, gy, s);
+            let c = brush_coverage(gx, gy, s) * grain_at(gx, gy, s.grain.x, s.grain.y);
             let share = deposit(s.shape.w * c, s.amounts.x);
             let b = state_base(gx, gy, tw);
             if share > 0.0 && b != NONE {
@@ -793,7 +816,7 @@ fn gather_px(@builtin(global_invocation_id) id: vec3<u32>) {
 "#;
 
 fn shader_source() -> String {
-    [crate::brush::gpu_ink::COVERAGE_WGSL, SMUDGE_WGSL].concat()
+    [crate::brush::gpu_ink::COVERAGE_WGSL, crate::brush::gpu_ink::TIP_WGSL, SMUDGE_WGSL].concat()
 }
 
 // ---- pipelines (built once, on the device-init thread) -----------------------------------------------------
@@ -840,6 +863,8 @@ impl Pipelines {
                 storage(6, false),
                 storage(7, false),
                 storage(8, true),
+                storage(9, true),
+                storage(10, true),
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -897,6 +922,8 @@ pub(crate) struct SmudgeGpu {
     state: wgpu::Buffer,
     sel: wgpu::Buffer,
     src: wgpu::Buffer,
+    /// The stroke's tip image (`GpuContext::tip_buffer`; a stand-in for the analytic shape).
+    tip: Arc<wgpu::Buffer>,
     table: wgpu::Buffer,
     carry: wgpu::Buffer,
     ctl: wgpu::Buffer,
@@ -921,7 +948,7 @@ pub(crate) struct SmudgeGpu {
 
 impl SmudgeGpu {
     /// A resident engine for this document, if the device and its Blend pipelines are ready.
-    pub(crate) fn try_new(doc: &Doc, source: Option<Arc<PickupSource>>) -> Option<Self> {
+    pub(crate) fn try_new(doc: &Doc, source: Option<Arc<PickupSource>>, shape: crate::brush::texture::TipShape) -> Option<Self> {
         let ctx = crate::gpu::shared_context()?;
         ctx.smudge.as_ref()?;
         let (w, h) = (doc.width(), doc.height());
@@ -947,6 +974,7 @@ impl SmudgeGpu {
         let carry = buf(d, "inku blend carry", 2 * CARRY_HALF as u64 * 16, STORAGE_RW);
         let ctl = buf(d, "inku blend control", (SPAN0 as u64 + 2 * h as u64) * 4, STORAGE_RW);
         let stamps = buf(d, "inku blend stamps", 4096, STORAGE_RW);
+        let tip = ctx.tip_buffer(shape);
         let scratch = buf(d, "inku blend scratch", (SCRATCH_HEAD as u64 + 2) * 16, STORAGE_RW);
         let out_px = buf(d, "inku blend gather", 4096, STORAGE_RW);
         Some(Self {
@@ -963,6 +991,7 @@ impl SmudgeGpu {
             state,
             sel,
             src,
+            tip,
             table,
             carry,
             ctl,
@@ -1140,6 +1169,8 @@ impl SmudgeGpu {
                     wgpu::BindGroupEntry { binding: 6, resource: self.scratch.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 7, resource: self.out_px.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 8, resource: self.src.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 9, resource: self.tip.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 10, resource: self.ctx.grain_buffer().as_entire_binding() },
                 ],
             }));
         }

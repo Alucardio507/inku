@@ -93,6 +93,67 @@ pub(super) fn tip_at(st: &BrushProgram, u: f64, v: f64) -> f64 {
     }
 }
 
+/// Which way a turning footprint points: the stroke's heading (smoothed) for
+/// `BrushDirection::Follow`, a generator for `Random`. Ink and wet paint turn the same way.
+pub(super) struct Turning {
+    heading: f64,
+    has_heading: bool,
+    rng: u64,
+}
+
+impl Turning {
+    pub fn new() -> Self {
+        Turning { heading: 0.0, has_heading: false, rng: random_seed() }
+    }
+
+    /// The angle the footprint has now when it follows the stroke.
+    pub fn heading(&self) -> f64 {
+        self.heading
+    }
+
+    /// Turn the heading towards the way the pen just moved (smoothed, so pixel jitter does not
+    /// make the footprint tremble). Moves under a pixel are ignored: they have no direction.
+    pub fn follow(&mut self, dx: f64, dy: f64) {
+        if dx.hypot(dy) < 1.0 {
+            return;
+        }
+        let target = dy.atan2(dx);
+        if !self.has_heading {
+            self.heading = target;
+            self.has_heading = true;
+            return;
+        }
+        let mut delta = target - self.heading;
+        while delta > std::f64::consts::PI { delta -= std::f64::consts::TAU; }
+        while delta < -std::f64::consts::PI { delta += std::f64::consts::TAU; }
+        self.heading += delta * 0.5;
+    }
+
+    /// A random angle in 0..TAU (xorshift64*: plenty for a brush, and nothing to depend on).
+    pub fn random(&mut self) -> f64 {
+        let mut x = self.rng;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.rng = x;
+        let r = x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11; // 53 random bits
+        r as f64 / (1u64 << 53) as f64 * std::f64::consts::TAU
+    }
+}
+
+/// Something different every stroke, for the random direction (not cryptographic, not seeded by
+/// anything the user can see).
+fn random_seed() -> u64 {
+    if cfg!(test) {
+        return 0x2545_F491_4F6C_DD1D; // tests: the same "random" turns every run
+    }
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+    let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
+    let c = COUNTER.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+    (n ^ c).max(1)
+}
+
 /// The soft brush's profile: 0 at the edge (`t` = 0) rising to 1 (`t` >= 1). A quintic
 /// "smootherstep", whose slope *and* curvature vanish at both ends, so the edge melts into the
 /// background and the core has no visible rim (smoothstep's kink at the edge reads as a halo).

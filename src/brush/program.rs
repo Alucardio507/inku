@@ -182,11 +182,6 @@ impl BrushProgram {
             // Wet ink: the pen is drawn by the wet engine, as the Blend tool is.
             s.blend = true;
         }
-        if s.blend {
-            // The Blend engine (CPU and GPU) knows only the analytic shape for now: image tips,
-            // aspect and grain reach it with its rebuild into a wet-paint engine.
-            (s.shape, s.aspect, s.grain) = (TipShape::Shape, 1.0, Grain::default());
-        }
         if let Some((lo, hi)) = p.dynamics.size.range {
             let big = self.max_width;
             s.min_width = big * lo;
@@ -236,6 +231,12 @@ impl BrushProgram {
     /// instead of stamping a footprint and ignores the direction.
     pub fn turns(&self) -> bool {
         !self.blend && (self.direction != BrushDirection::Fixed || self.dynamics.angle.enabled) && (self.roundness < 1.0 || !self.plain_tip())
+    }
+
+    /// Does the footprint point somewhere (direction Random or Follow) and look different when it
+    /// turns? The wet engine's rule (the ink's, `turns`, adds the pen's angle dynamics).
+    pub fn footprint_turns(&self) -> bool {
+        self.direction != BrushDirection::Fixed && (self.roundness < 1.0 || !self.plain_tip())
     }
 
     /// Is the footprint the plain analytic shape (no image, not flattened)? Only those have the
@@ -485,8 +486,13 @@ mod tests {
             o.tip.grain = Grain { strength: 7.0, scale: f64::NAN };
         }).sanitized();
         assert_eq!((p.tip.aspect, p.tip.grain.strength, p.tip.grain.scale), (crate::brush::preset::MIN_ASPECT, 1.0, 1.0));
-        // The Blend tool keeps the analytic shape until its engine knows the others.
-        let blend = Tool::Blend.style().with_preset(&BrushPreset::for_tool(Tool::Blend).with(|o| o.tip.shape = TipShape::Chalk));
-        assert_eq!(blend.shape, TipShape::Shape);
+        // The wet engine has its own turning (not the ink's), with the same rule for the footprint.
+        let blend = Tool::Blend.style().with_preset(&BrushPreset::for_tool(Tool::Blend).with(|o| {
+            o.tip.shape = TipShape::Chalk;
+            o.tip.direction = BrushDirection::Follow;
+        }));
+        assert_eq!(blend.shape, TipShape::Chalk);
+        assert!(!blend.turns() && blend.footprint_turns());
+        assert!(!Tool::Blend.style().with_preset(&BrushPreset::for_tool(Tool::Blend).with(|o| o.tip.direction = BrushDirection::Follow)).footprint_turns(), "a plain round tip looks the same any way");
     }
 }

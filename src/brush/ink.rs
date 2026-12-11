@@ -58,18 +58,6 @@ impl Footprint {
     }
 }
 
-/// Something different every stroke, for the random direction (not cryptographic, not seeded by
-/// anything the user can see).
-fn random_seed() -> u64 {
-    if cfg!(test) {
-        return 0x2545_F491_4F6C_DD1D; // tests: the same "random" turns every run
-    }
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
-    let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
-    let c = COUNTER.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
-    (n ^ c).max(1)
-}
 
 
 // ---- the dab engine ---------------------------------------------------------------------------
@@ -91,12 +79,8 @@ pub(super) struct Dabs {
     flow_lut: Vec<f32>,
     /// Bits of the spacing `flow_lut` was made for.
     lut_key: u64,
-    /// Follow-the-stroke direction: the angle the footprint has now, and whether the stroke has
-    /// moved far enough yet to have one.
-    heading: f64,
-    has_heading: bool,
-    /// State of the random direction's generator.
-    rng: u64,
+    /// Which way the footprint points (follow the stroke, or random).
+    turning: Turning,
     // Scratch, reused so a stamp allocates nothing.
     cov: Vec<f32>,
     alpha: Vec<f32>,
@@ -147,9 +131,7 @@ impl Dabs {
             mask: None,
             flow_lut: Vec::new(),
             lut_key: 0,
-            heading: 0.0,
-            has_heading: false,
-            rng: random_seed(),
+            turning: Turning::new(),
             cov: Vec::new(),
             alpha: Vec::new(),
             row_span: Vec::new(),
@@ -173,35 +155,6 @@ impl Dabs {
         }
     }
 
-    /// A random angle in 0..TAU (xorshift64*: plenty for a brush, and nothing to depend on).
-    fn random_angle(&mut self) -> f64 {
-        let mut x = self.rng;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.rng = x;
-        let r = x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11; // 53 random bits
-        r as f64 / (1u64 << 53) as f64 * std::f64::consts::TAU
-    }
-
-    /// Turn the heading towards the way the pen just moved (smoothed, so pixel jitter does not
-    /// make the footprint tremble). Moves under a pixel are ignored: they have no direction.
-    fn follow(&mut self, dx: f64, dy: f64) {
-        if dx.hypot(dy) < 1.0 {
-            return;
-        }
-        let target = dy.atan2(dx);
-        if !self.has_heading {
-            self.heading = target;
-            self.has_heading = true;
-            return;
-        }
-        let mut delta = target - self.heading;
-        while delta > std::f64::consts::PI { delta -= std::f64::consts::TAU; }
-        while delta < -std::f64::consts::PI { delta += std::f64::consts::TAU; }
-        self.heading += delta * 0.5;
-    }
-
     pub(super) fn add(&mut self, doc: &mut Doc, st: &BrushProgram, x: f64, y: f64, s: &Sample) {
         if st.sweeps() {
             self.sweep(doc, st, x, y, s);
@@ -213,7 +166,7 @@ impl Dabs {
         let cur = Dab { x, y, size: st.width(s).max(1.0), strength: st.opacity_factor(s), angle: 0.0, flow: st.flow_at(s) };
         let Some(prev) = self.last else {
             // (The very first stamp has no direction to follow yet: it is upright, or random.)
-            let angle = offset + if turns && st.direction == BrushDirection::Random { self.random_angle() } else { 0.0 };
+            let angle = offset + if turns && st.direction == BrushDirection::Random { self.turning.random() } else { 0.0 };
             let cur = Dab { angle, ..cur };
             self.batch.push(Footprint::Stamp(cur));
             self.last = Some(cur);
@@ -240,7 +193,7 @@ impl Dabs {
             return;
         }
         if turns && st.direction == BrushDirection::Follow {
-            self.follow(cur.x - prev.x, cur.y - prev.y);
+            self.turning.follow(cur.x - prev.x, cur.y - prev.y);
         }
         // Stamps go at exact distances along the path: `at` is how far along this segment the
         // next one is, and what is left over carries into the next segment.
@@ -252,8 +205,8 @@ impl Dabs {
             let size = lerp(prev.size, cur.size);
             let angle = offset
                 + match (turns, st.direction) {
-                    (true, BrushDirection::Random) => self.random_angle(),
-                    (true, BrushDirection::Follow) => self.heading,
+                    (true, BrushDirection::Random) => self.turning.random(),
+                    (true, BrushDirection::Follow) => self.turning.heading(),
                     _ => 0.0,
                 };
             let dab = Dab {

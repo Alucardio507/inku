@@ -50,6 +50,8 @@ use super::gpu_wet::{
 };
 use super::mix::MixSpace;
 use super::source::{self, PickupSource};
+use super::preset::BrushDirection;
+use super::texture::grain_factor;
 use std::sync::Arc;
 use super::stroke::{gpu_allowed, gpu_forced};
 use super::tip::*;
@@ -478,7 +480,10 @@ pub(super) struct Smudge {
     /// Coverage of the brush at the centre of every grid cell (the grid never moves relative to
     /// the brush), and what it was made for.
     cell_mask: Vec<f32>,
-    cell_key: (i32, i32, u64, u64),
+    cell_key: (i32, i32, [u64; 4], u32),
+    /// Which way the footprint points (`footprint_turns`), and the angle of the current stamp.
+    turning: Turning,
+    angle: f64,
     // Scratch, reused so a pointer movement allocates (almost) nothing.
     pub(super) pts: Vec<(f64, f64)>,
     cov: Vec<f32>,
@@ -531,7 +536,7 @@ fn write_spans(doc: &mut Doc, rect: &IRect, px: &[u32], spans: &[u32]) {
 impl Smudge {
     /// Pick up the picture under a brush centred on (x, y). Nothing is painted.
     pub(super) fn new(doc: &Doc, x: f64, y: f64, size: i32, st: &BrushProgram, source: Option<Arc<PickupSource>>) -> Smudge {
-        let gpu = if gpu_blend_wanted(size) { SmudgeGpu::try_new(doc, source.clone()) } else { None };
+        let gpu = if gpu_blend_wanted(size) { SmudgeGpu::try_new(doc, source.clone(), st.shape) } else { None };
         let (size, grid_target) =
             if gpu.is_some() { (size.min(SMUDGE_MAX_GPU), GRID_TARGET_GPU) } else { (size.min(SMUDGE_MAX_CPU), GRID_TARGET_CPU) };
         let cell = cell_for(size, grid_target);
@@ -555,7 +560,9 @@ impl Smudge {
             left: Leftovers::new(doc.width(), doc.height()),
             mask: None,
             cell_mask: Vec::new(),
-            cell_key: (0, 0, 0, 0),
+            cell_key: (0, 0, [0; 4], 0),
+            turning: Turning::new(),
+            angle: 0.0,
             pts: Vec::new(),
             cov: Vec::new(),
             rows: Vec::new(),
@@ -688,21 +695,40 @@ impl Smudge {
         soften_kernel(self.size, self.blur)
     }
 
+    /// How much of each cell of the carried grid the footprint covers (as the stamp now turns):
+    /// how much paint a cell exchanges. The GPU's `cell_coverage`.
     fn ensure_cell_mask(&mut self, st: &BrushProgram) {
-        let key = (self.size, self.cell, st.roundness.to_bits(), st.hardness.to_bits());
+        let bits = [st.roundness.to_bits(), st.hardness.to_bits(), st.aspect.to_bits(), self.angle.to_bits()];
+        let key = (self.size, self.cell, bits, st.shape.index());
         if self.cell_key == key && self.cell_mask.len() == self.g * self.g {
             return;
         }
         let (g, cellf, half) = (self.g, self.cell as f64, self.size as f64 * 0.5);
+        let (sin, cos) = self.angle.sin_cos();
         self.cell_mask.clear();
         for j in 0..g {
             let ry = ((j as f64 + 0.5) - g as f64 * 0.5) * cellf / half;
             for i in 0..g {
                 let rx = ((i as f64 + 0.5) - g as f64 * 0.5) * cellf / half;
-                self.cell_mask.push(dab_coverage(rx, ry, st.roundness, st.hardness) as f32);
+                let (u, v) = (rx * cos + ry * sin, -rx * sin + ry * cos);
+                self.cell_mask.push(tip_at(st, u, v) as f32);
             }
         }
         self.cell_key = key;
+    }
+
+    /// The angle of the next stamp after the brush moved by (`mdx`, `mdy`): upright, following
+    /// the stroke or random (`BrushDirection`), as the ink turns. Kept in `angle`.
+    fn turn(&mut self, st: &BrushProgram, mdx: f64, mdy: f64) -> f64 {
+        self.angle = if !st.footprint_turns() {
+            0.0
+        } else if st.direction == BrushDirection::Random {
+            self.turning.random()
+        } else {
+            self.turning.follow(mdx, mdy);
+            self.turning.heading()
+        };
+        self.angle
     }
 
     /// Read the region into `rows` (as stored) and `work` (the exact values, in the mixing space).
@@ -932,6 +958,9 @@ impl Smudge {
         s.shape = [self.size as f32, st.roundness as f32, st.hardness as f32, strength];
         s.amounts[0] = e as f32;
         s.grid = [self.cell as u32, self.g as u32, kind_code(self.kind), space_code(self.space)];
+        let (sin, cos) = self.angle.sin_cos();
+        s.tip = [cos as f32, sin as f32, st.aspect as f32, if st.shape.image().is_some() { 1.0 } else { 0.0 }];
+        s.grain = [st.grain.strength as f32, (1.0 / st.grain.scale) as f32, if st.contour_smoothing { 1.0 } else { 0.0 }, 0.0];
         s
     }
 
@@ -1022,6 +1051,7 @@ impl Smudge {
         let (mdx, mdy) = (x - self.last.0, y - self.last.1);
         let prev = grid_origin(self.last.0, self.last.1, self.g, self.cell);
         self.last = (x, y);
+        self.turn(st, mdx, mdy);
         let (dir, share, colour) = self.exchange(st, mdx, mdy, e);
         let mut stamp = self.base_stamp(st, x, y, fp, strength, e);
         stamp.pos[2] = mdx as f32;
@@ -1242,9 +1272,11 @@ impl Smudge {
         let rw = (rg.x1 - rg.x0) as usize;
         let (fw, fh) = ((fp.x1 - fp.x0) as usize, (fp.y1 - fp.y0) as usize);
         let half = self.size as f64 * 0.5;
-        let circle = st.roundness >= 1.0;
+        let angle = self.turn(st, mdx, mdy);
+        self.ensure_cell_mask(st);
+        let circle = st.roundness >= 1.0 && st.plain_tip();
         if !circle {
-            let d = Dab { x, y, size: self.size as f64, strength: 1.0, angle: 0.0, flow: 1.0 };
+            let d = Dab { x, y, size: self.size as f64, strength: 1.0, angle, flow: 1.0 };
             coverage(st, &d, self.size, fp, &mut self.mask, &mut self.cov);
         }
 
@@ -1309,6 +1341,8 @@ impl Smudge {
         let rows_start = (fp.y0 - rg.y0) as usize;
         let (cov, carry, blurred) = (&self.cov, &self.carry, &self.blurred);
         let ef = e as f32;
+        // Paper grain: the paint takes less in the grain's hollows (texture::grain_factor).
+        let (grain, grain_inv) = (st.grain.strength as f32, (1.0 / st.grain.scale) as f32);
         let lay = |ri: usize, row: &mut [[f32; 4]]| {
             let py = fp.y0 + ri as i32;
             let dy = py as f64 + 0.5 - y;
@@ -1323,9 +1357,12 @@ impl Smudge {
             };
             for i in 0..fw {
                 let px = fp.x0 + i as i32;
-                let c = if circle { circle_cov(px as f64 + 0.5 - x, dy, half, hard, soft, inv_half) } else { cov[ri * fw + i] };
+                let mut c = if circle { circle_cov(px as f64 + 0.5 - x, dy, half, hard, soft, inv_half) } else { cov[ri * fw + i] };
                 if c <= 0.0 {
                     continue;
+                }
+                if grain > 0.0 {
+                    c *= grain_factor(px, py, grain, grain_inv);
                 }
                 let share = deposit(strength * c, ef);
                 if share <= 0.0 {
