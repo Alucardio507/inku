@@ -10,6 +10,13 @@ map=$(cd src && find . -name '*.rs' | sed 's|^\./||' | sort | while read -r f; d
   d=$(printf '%s' "$d" | awk '{ if (length($0) > 72) { s = substr($0, 1, 72); sub(/ [^ ]*$/, "", s); print s } else print }' | sed -E ':a; s/[ ,:;(-]+$//; s/ (a|an|the|and|or|of|to|in|on|at|by|as|is|are|for|with|from|that|which|inside|over|its|it)$//; ta')
   # GTK = non-test, non-comment code naming gtk4 other than gtk4::glib (timers, random, log hooks)
   g=$(awk '/^#\[cfg\(test\)\]/{exit} !/^[ \t]*\/\//' "$f" | grep gtk4 | grep -v 'gtk4::glib' | head -1)
+  # a child module that glob-imports its parent (`use super::*;`) inherits the parent's GTK
+  p=$(dirname "$f"); [ "$(basename "$f")" = mod.rs ] && p=
+  if [ -z "$g" ] && [ -n "$p" ] && [ "$p" != . ] && grep -q '^use super::\*;' "$f"; then
+    for pf in "$p/mod.rs" "$p.rs"; do
+      [ -f "$pf" ] && g=$(awk '/^#\[cfg\(test\)\]/{exit} !/^[ \t]*\/\//' "$pf" | grep gtk4 | grep -v 'gtk4::glib' | head -1)
+    done
+  fi
   printf '%s %sL%s %s\n' "$f" "$(wc -l < "$f" | tr -d ' ')" "${g:+ gtk}" "$d"
 done)
 tmp=$(mktemp)

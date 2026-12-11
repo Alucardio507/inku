@@ -1,0 +1,393 @@
+//! Pointer input: press, motion and release of pen, mouse and middle-button pan, and the
+//! stroke they feed.
+
+use super::*;
+
+/// One input sample in widget coordinates; pressure None = no pressure info (mouse).
+pub(super) type Sample = (f64, f64, Option<f64>, Axes);
+
+/// What a sample says besides position and pressure: the pen's tilt and barrel rotation (GDK's
+/// axes, in degrees as Wayland's tablet protocol reports them; `None` when the device has none)
+/// and when it was taken (the event time, ms).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Axes {
+    pub(super) tilt: Option<(f64, f64)>,
+    pub(super) twist: Option<f64>,
+    pub(super) time: Option<f64>,
+}
+
+/// A canvas-space pen sample for the stroke.
+pub(super) fn pen_sample(x: f64, y: f64, pressure: f64, a: Axes) -> crate::brush::path::PenSample {
+    crate::brush::path::PenSample { x, y, pressure, tilt: a.tilt, twist: a.twist, time: a.time }
+}
+
+/// Where an event comes from: a mouse-like pointer, or one end of one pen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Source {
+    pub(super) pen: bool,
+    pub(super) serial: u64,
+    pub(super) eraser: bool,
+}
+
+impl State {
+    /// The brush changed size mid-stroke: the stroke takes the new style and shows it where
+    /// the pointer is now, without waiting for the next movement.
+    pub(super) fn restyle_stroke(&mut self, tool: Tool) {
+        let style = self.style(tool);
+        let State { doc, stroke, .. } = self;
+        if let Some(s) = stroke.as_mut() {
+            s.set_style(style);
+            s.restamp(doc);
+        }
+        self.apply_gpu_stroke();
+    }
+
+    /// Hand the GPU brush results of the running stroke to the canvas's resident tiles (stage 2 of
+    /// the GPU document: they show this frame; the readback still writes them into the document).
+    pub(super) fn apply_gpu_stroke(&mut self) {
+        // (The canvas's filter, not the one of the cache's last pass: a stroke begun right after
+        // the filter changed must key its tiles as the next pass will look for them.)
+        let smooth = self.filter == FilterMode::Smooth;
+        let State { doc, stroke, tile_cache, .. } = self;
+        let Some(s) = stroke.as_mut() else { return };
+        let outputs = s.take_gpu_outputs();
+        if !outputs.is_empty() {
+            let layer = doc.active_index();
+            tile_cache.gpu_apply_brush(doc, layer, outputs, smooth);
+        }
+    }
+
+    /// Bring home GPU brush results that finished since the last look, without waiting for the
+    /// device. True if the picture changed and needs a redraw. (Strokes read their pixels back
+    /// asynchronously, so the last dabs before a pause arrive here, not in a pointer event.)
+    pub(super) fn pump_stroke(&mut self) -> bool {
+        let State { doc, stroke, .. } = self;
+        match stroke.as_mut() {
+            Some(s) if s.has_pending() => s.poll(doc),
+            _ => false,
+        }
+    }
+
+    pub(super) fn press(&mut self, button: u32, x: f64, y: f64, pressure: Option<f64>, axes: Axes, eraser: bool) {
+        self.pointer = (x, y);
+        self.inside = true;
+        if self.mode != Mode::Idle {
+            return;
+        }
+        match button {
+            // An effect is being set up: the picture can be moved about, never drawn on.
+            // An effect with a centre: the left button (pen tip) puts the centre where it
+            // touches, and drags it from there.
+            1 if self.effect_active && self.effect_centre.is_some() && !self.space => {
+                self.mode = Mode::Centre;
+                self.button = button;
+                self.centre_drag(x, y);
+            }
+            1 | 2 if self.effect_active => {
+                self.view.settle(); // (a glide would fight the hand)
+                self.pan_anchor = self.view.to_canvas(x, y);
+                self.mode = Mode::Pan;
+                self.button = button;
+            }
+            1 if !self.space && self.transform.is_some() => self.begin_xform_drag(x, y),
+            1 if self.picking && !self.space => { self.pick_at(x, y); },
+            // N held: an edge or corner resizes the canvas; elsewhere a press does nothing (it is
+            // a way of looking, not of drawing).
+            1 if self.frame_view.held && !self.space => {
+                if let Some((hx, hy)) = self.frame_hit(x, y) {
+                    self.view.settle();
+                    let (w, h) = (self.doc.width(), self.doc.height());
+                    let born = glib::monotonic_time();
+                    self.frame = Some(Frame { hx, hy, grab: self.view.to_canvas(x, y), rect: (0, 0, w, h), snapped: None, born });
+                    self.mode = Mode::Frame;
+                    self.button = button;
+                    self.frame_drag(x, y);
+                }
+            }
+            1 if !self.space && self.selecting => {
+                self.lasso.clear();
+                self.lasso.push(self.view.to_canvas(x, y));
+                self.mode = Mode::Lasso;
+                self.button = button;
+            }
+            // A hidden layer is never drawn on: the marks could not be seen.
+            1 if !self.space && self.doc.active_hidden() => self.say(HIDDEN_LAYER),
+            1 if !self.space => {
+                let tool = if eraser { Tool::Eraser } else { self.tool };
+                let style = self.style(tool);
+                let p = pressure.unwrap_or_else(|| style.default_pressure());
+                self.doc.ensure_layer(); // painting with no layer makes one (the dock notices)
+                self.doc.begin_stroke();
+                let mut s = Stroke::new(style);
+                // GPU brush results also go straight into the canvas's resident tiles (shown
+                // this frame, not after the readback). Not with a selection: it is applied when
+                // the results are written into the document, on the CPU.
+                s.set_gpu_capture(self.tile_cache.gpu_takes_strokes() && !self.doc.selection().is_active());
+                if style.blend {
+                    // Picking paint up from the layers around the selected one (see `PickFrom`).
+                    s.set_pickup_source(crate::brush::source::PickupSource::for_stack(&self.doc, style.pick_from));
+                }
+                let (cx, cy) = self.view.to_canvas(x, y);
+                s.add_pen(&mut self.doc, pen_sample(cx, cy, p, axes));
+                self.stroke = Some(s);
+                self.apply_gpu_stroke();
+                self.pressure = p;
+                self.mode = Mode::Draw;
+                self.button = button;
+            }
+            // Space+left, middle button (also a pen barrel button mapped to middle click): pan.
+            1 | 2 => {
+                self.view.settle(); // (a glide would fight the hand)
+                self.pan_anchor = self.view.to_canvas(x, y);
+                self.mode = Mode::Pan;
+                self.button = button;
+            }
+            _ => {}
+        }
+    }
+
+    /// `samples` are oldest -> newest; the last one is the event's own position.
+    pub(super) fn motion(&mut self, samples: &[Sample]) {
+        let Some(&(x, y, _, _)) = samples.last() else { return };
+        if self.mode == Mode::Resize {
+            // The brush stays where the gesture began (a pen carries it along); the knob follows. (A
+            // locked pointer reports its movement as relative motion instead: see `pump_resize`.)
+            if self.pointer_lock.is_none() {
+                self.resize_drag(x, y);
+                if let Some(r) = self.resize.as_mut().filter(|r| r.ride) {
+                    r.anchor = (x, y); // (a pen: the dial rides under the tip)
+                    self.pointer = (x, y);
+                }
+            }
+            return;
+        }
+        self.pointer = (x, y);
+        self.inside = true;
+        match self.mode {
+            Mode::Idle | Mode::Resize => {}
+            Mode::Centre => self.centre_drag(x, y),
+            Mode::Frame => self.frame_drag(x, y),
+            Mode::Draw => {
+                let State { doc, view, stroke, pressure, .. } = self;
+                if let Some(s) = stroke.as_mut() {
+                    let default_p = s.style().default_pressure();
+                    // One pointer event can carry many coalesced samples: collect their dabs and
+                    // evaluate them together (one GPU submit, whose results arrive asynchronously).
+                    s.begin_batch();
+                    for &(sx, sy, p, ax) in samples {
+                        let p = p.unwrap_or(default_p);
+                        let (cx, cy) = view.to_canvas(sx, sy);
+                        s.add_pen(doc, pen_sample(cx, cy, p, ax));
+                        *pressure = p;
+                    }
+                    s.end_batch(doc);
+                }
+                self.apply_gpu_stroke();
+            }
+            Mode::Xform => self.xform_drag(x, y),
+            Mode::Lasso => {
+                // Keep a point only when it is at least 2 screen pixels from the last one.
+                let min = 2.0 / self.view.zoom;
+                for &(sx, sy, _, _) in samples {
+                    let p = self.view.to_canvas(sx, sy);
+                    let far = self.lasso.last().is_none_or(|l| (p.0 - l.0).powi(2) + (p.1 - l.1).powi(2) >= min * min);
+                    if far {
+                        self.lasso.push(p);
+                    }
+                }
+            }
+            Mode::Pan => {
+                // Keep the grabbed canvas point under the pointer. (Offsetting by the mouse
+                // delta instead would teleport the view if the wheel zoomed mid-pan.)
+                let (ax, ay) = self.pan_anchor;
+                let (lx, ly) = self.view.lin(ax, ay);
+                let (ox, oy) = (x - lx, y - ly);
+                if (ox.round(), oy.round()) != (self.view.ox, self.view.oy) {
+                    self.view.set_offset(ox, oy);
+                    self.fit = false;
+                }
+            }
+        }
+    }
+
+    /// Returns true if a stroke was committed to history.
+    pub(super) fn release(&mut self, button: u32) -> bool {
+        if self.mode == Mode::Idle || button != self.button {
+            return false;
+        }
+        let (was_draw, was_lasso, was_xform) = (self.mode == Mode::Draw, self.mode == Mode::Lasso, self.mode == Mode::Xform);
+        let was_resize = self.mode == Mode::Resize;
+        let was_centre = self.mode == Mode::Centre;
+        let was_frame = self.mode == Mode::Frame;
+        self.mode = Mode::Idle;
+        if was_centre {
+            return false; // (the handle stays where it was let go)
+        }
+        if was_frame {
+            return self.apply_frame();
+        }
+        // GPU brush results are read back asynchronously: write the last ones into the document
+        // before `end_stroke` turns what changed into a history step. (The path's last pieces
+        // first: a stabilised or curved stroke draws them only now.)
+        if let Some(s) = self.stroke.as_mut() {
+            s.end_path(&mut self.doc);
+        }
+        self.apply_gpu_stroke();
+        if let Some(mut stroke) = self.stroke.take() {
+            stroke.finish(&mut self.doc);
+        }
+        // Every readback is in the document now: it and the resident tiles agree again.
+        if VERIFY_GPU_STROKES.load(std::sync::atomic::Ordering::Relaxed) {
+            let (tiles, differing) = self.tile_cache.gpu_verify_ahead(&self.doc);
+            crate::perf::gpu_stroke_verified(tiles, differing);
+        }
+        self.tile_cache.gpu_stroke_ended();
+        if was_resize {
+            // The size stays; the brush goes back to following the pointer, which is let go
+            // right where the resize began (a locked pointer never left it).
+            if let Some(r) = self.resize.take()
+                && self.pointer_lock.take().is_some() {
+                    self.pointer = r.anchor;
+                }
+            return false;
+        }
+        if was_xform {
+            // The pen / mouse let go: this is a place worth coming back to (an undo step).
+            if let Some(t) = self.transform.as_mut() {
+                t.drag = None;
+                t.checkpoint();
+            }
+            self.update_hover();
+            return false; // the document itself is untouched until Enter
+        }
+        if was_lasso {
+            // Let go: everything inside the lasso joins the selection.
+            let pts: Vec<(f32, f32)> = self.lasso.drain(..).map(|(x, y)| (x as f32, y as f32)).collect();
+            self.doc.add_lasso(&pts); // one undo step (none if it selected nothing new)
+            return false;
+        }
+        was_draw && self.doc.end_stroke()
+    }
+
+    /// A press whose release never reached us (pen lifted or button let go outside the
+    /// window) must not leave the gesture running: returning to the window would keep
+    /// drawing/panning with nothing pressed. `pressure` is the current pen pressure (None for
+    /// a mouse); `held` is whether the gesture's button is still down according to the event.
+    /// Returns true if a stroke was committed.
+    pub(super) fn drop_stale_gesture(&mut self, pressure: Option<f64>, held: bool) -> bool {
+        let stale = match (self.mode, pressure) {
+            (Mode::Idle, _) => false,
+            // Pen: no pressure and no button = the tip is not touching. Pressure alone is not
+            // enough: a light stroke can read 0 for a sample or two while the tip is down, and
+            // ending the stroke there would cut it (the rest of the line never drawn). Some
+            // drivers never set the button mask for a pen: then pressure decides, as before.
+            (Mode::Draw | Mode::Lasso | Mode::Xform | Mode::Resize | Mode::Centre | Mode::Frame, Some(p)) => p <= 0.0 && !held,
+            (Mode::Pan, Some(_)) => false,     // pen barrel-button pan: pressure says nothing
+            (_, None) => !held,                // mouse: the button mask is reliable
+        };
+        if !stale {
+            return false;
+        }
+        let b = self.button;
+        self.release(b)
+    }
+}
+
+impl InkCanvas {
+    pub fn set_space(&self, held: bool) {
+        {
+            let mut st = self.imp().state.borrow_mut();
+            if st.space == held {
+                return;
+            }
+            st.space = held;
+        }
+        self.refresh_cursor();
+        self.queue_draw();
+    }
+
+    /// F: flood-fill the area under the pointer with the active brush's ink
+    /// (the eraser end / eraser tool fills with blank paper). One undo step.
+    pub fn fill(&self) {
+        let committed = {
+            let mut st = self.imp().state.borrow_mut();
+            if st.mode != Mode::Idle || st.transform.is_some() || !st.inside || st.space {
+                return;
+            }
+            if st.doc.active_hidden() {
+                st.say(HIDDEN_LAYER);
+                drop(st);
+                self.queue_draw();
+                return;
+            }
+            let (cx, cy) = st.view.to_canvas(st.pointer.0, st.pointer.1);
+            // The brush's opacity applies to fills too. A colour is *set* at that opacity (the area
+            // gets exactly the picked colour and opacity, whatever was there); the eraser still
+            // fades what it covers.
+            let mut ink = st.style(st.hover_tool()).ink();
+            if ink.pixel != 0 {
+                ink.set = true;
+            }
+            let made_layer = st.doc.ensure_layer();
+            let done = st.doc.flood_fill(cx.floor() as i32, cy.floor() as i32, ink);
+            (done, made_layer)
+        };
+        let (committed, made_layer) = committed;
+        self.queue_draw();
+        if committed || made_layer {
+            self.notify_changed();
+        }
+        if made_layer {
+            self.notify_tool_changed(); // the layer list gains the new layer
+        }
+    }
+
+    /// The window lost (or got back) the focus: whatever the pointer or pen was in the middle of
+    /// will never be finished, because the button release goes to another window. End any stroke,
+    /// pan, lasso or transform drag, and forget a right-button hold, so the canvas is idle and the
+    /// colour wheel can be opened again the moment the window is back.
+    pub fn reset_input(&self) {
+        if self.imp().scripted.get() {
+            return; // (a benchmark's scripted gesture does not depend on window focus)
+        }
+        let committed = {
+            let mut st = self.imp().state.borrow_mut();
+            st.right_down = false;
+            st.right_picking = false;
+            st.right_generation = st.right_generation.wrapping_add(1);
+            // Focus changes can happen while GTK is transferring a popover grab. Do not leave
+            // the custom brush preview painted at its old position when the pointer is elsewhere.
+            st.inside = false;
+            let button = st.button;
+            st.release(button) // (does nothing when idle)
+        };
+        self.refresh_cursor();
+        self.queue_draw();
+        if committed {
+            self.notify_changed();
+        }
+        self.notify_tool_changed();
+    }
+
+    /// Shift went down or up (free scaling). The scale in progress follows at once.
+    pub fn set_shift(&self, held: bool) {
+        {
+            let mut st = self.imp().state.borrow_mut();
+            if st.shift == held {
+                return;
+            }
+            st.shift = held;
+            if st.mode == Mode::Xform {
+                let (x, y) = st.pointer;
+                st.xform_drag(x, y);
+            }
+            if st.mode == Mode::Frame {
+                let (x, y) = st.pointer;
+                st.frame_drag(x, y); // Shift: no snapping
+            }
+        }
+        if self.is_transforming() || self.imp().state.borrow().mode == Mode::Frame {
+            self.queue_draw();
+        }
+    }
+}

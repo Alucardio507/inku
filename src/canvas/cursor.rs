@@ -1,0 +1,545 @@
+//! The brush cursor, the tool tag beside it, and the eyedropper (its loupe and the
+//! right-button hold that arms it).
+
+use super::*;
+
+/// How long (ms) the right button must be held before the temporary eyedropper arms. A plain
+/// right-click (which opens the colour wheel on release) is well under this.
+pub(super) const RIGHT_HOLD_MS: u64 = 300;
+
+/// The eyedropper's label and ring fade in over this long (seconds) once it arms.
+pub(super) const PICKER_FADE_IN: f32 = 0.14;
+
+/// Enter canvas coordinates: until the matching `snap.restore()`, (x, y) is canvas pixel (x, y)
+/// (rolled, mirrored and zoomed the way the view says).
+/// The brush cursor's lines: a white line with a dark halo just outside it, so at least one of
+/// the two stands out on any colour. The halo is translucent: it separates without looking heavy.
+pub(super) const CURSOR_LINE: gdk::RGBA = gdk::RGBA::new(1.0, 1.0, 1.0, 0.95);
+
+pub(super) const CURSOR_HALO: gdk::RGBA = gdk::RGBA::new(0.0, 0.0, 0.0, 0.55);
+
+/// The same lines while a stroke is down: the accent, over a stronger halo, so every press shows
+/// it registered even when the stroke changes nothing visible (white on white, say).
+pub(super) const CURSOR_LINE_DRAWING: gdk::RGBA = gdk::RGBA::new(ACCENT.0, ACCENT.1, ACCENT.2, 1.0);
+
+pub(super) const CURSOR_HALO_DRAWING: gdk::RGBA = gdk::RGBA::new(0.0, 0.0, 0.0, 0.8);
+
+/// From this zoom (screen pixels per canvas pixel) the pixel under the pointer is drawn filled
+/// and outlined; below it, a dot stands in for it.
+pub(super) const CURSOR_PIXEL_ZOOM: f64 = 4.0;
+
+/// The centre marker drawn below that zoom (see `draw_cursor_dot`): its size as a share of the
+/// footprint on screen, its largest size, and the size below which it is left out (logical px).
+pub(super) const CURSOR_MARK_SHARE: f64 = 0.3;
+
+pub(super) const CURSOR_MARK_MAX: f64 = 9.0;
+
+pub(super) const CURSOR_MARK_MIN: f64 = 6.0;
+
+/// How the brush cursor fills the pixel under the pointer (see `cursor_fill`).
+pub(super) enum CursorFill {
+    Color(gdk::RGBA),
+    Checker,
+    Empty,
+}
+
+impl State {
+    /// Colour picker: take the colour *and the opacity* under screen point (x, y). Picking means
+    /// "paint with this", so the pen comes back, with the picked colour and opacity. Off the
+    /// canvas it does nothing.
+    pub(super) fn pick_at(&mut self, x: f64, y: f64) -> bool {
+        let Some((rgb, alpha)) = self.rgba_at(x, y) else { return false };
+        self.color = rgb;
+        let opacity = (alpha as f64 / 255.0).clamp(MIN_OPACITY, 1.0);
+        if self.settings[Tool::Pen.index()].opacity != opacity {
+            self.settings[Tool::Pen.index()].opacity = opacity;
+            crate::settings::save_tool_settings(self.settings);
+        }
+        self.picking = false;
+        self.right_picking = false;
+        self.tool = Tool::Pen;
+        self.selecting = false;
+        true
+    }
+
+    /// The canvas pixel under screen point (x, y) as a straight (not premultiplied) colour and
+    /// its opacity 0..=255; None off the canvas. This is exactly what the picker would take. A
+    /// fully transparent pixel has no colour of its own: it picks as opaque white, which is
+    /// what it becomes when the drawing is saved.
+    pub(super) fn rgba_at(&self, x: f64, y: f64) -> Option<((u8, u8, u8), u8)> {
+        let (cx, cy) = self.view.to_canvas(x, y);
+        let (ix, iy) = (cx.floor() as i32, cy.floor() as i32);
+        if ix < 0 || iy < 0 || ix >= self.doc.width() || iy >= self.doc.height() {
+            return None;
+        }
+        let [r, g, b, a] = self.doc.pixel_at(ix, iy).to_ne_bytes(); // premultiplied layer composite
+        match a {
+            0 => Some(((255, 255, 255), 255)),
+            255 => Some(((r, g, b), 255)),
+            _ => {
+                let straight = |c: u8| ((c as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8;
+                Some(((straight(r), straight(g), straight(b)), a))
+            }
+        }
+    }
+
+    /// While the picker is armed: a small card next to the pointer with a swatch of the colour a
+    /// click would take and its hex code (just the name when off the canvas), and a ring round
+    /// the exact pixel.
+    pub(super) fn draw_picker_overlay(&self, snap: &gtk::Snapshot, label: &gtk::pango::Layout, widget: (i32, i32)) {
+        if !self.inside || self.space || self.mode == Mode::Pan {
+            return;
+        }
+        let (x, y) = (self.pointer.0.round() as f32, self.pointer.1.round() as f32);
+        let colour = self.rgba_at(self.pointer.0, self.pointer.1);
+        label.set_markup(&match colour {
+            Some(((r, g, b), a)) => {
+                let opacity = if a < 255 {
+                    format!(" <span size=\"small\" foreground=\"#9aa0a6\">{}%</span>", (a as f32 * 100.0 / 255.0).round() as u32)
+                } else {
+                    String::new()
+                };
+                format!("<span size=\"small\" foreground=\"#9aa0a6\">Picker</span>\n<tt><b>#{r:02X}{g:02X}{b:02X}</b></tt>{opacity}")
+            }
+            None => "<span foreground=\"#9aa0a6\">Picker</span>".to_string(),
+        });
+        let (tw, th) = label.pixel_size();
+        let (tw, th) = (tw as f32, th as f32);
+        let (swatch, pad, gap) = (30.0_f32, 8.0_f32, 10.0_f32);
+        let sw = if colour.is_some() { swatch + gap } else { 0.0 };
+        let (w, h) = (pad + sw + tw + pad + 2.0, 2.0 * pad + th.max(swatch));
+        // Below and to the right of the pointer; flipped to the other side near the window's edge.
+        let px = if x + 18.0 + w > widget.0 as f32 { x - 18.0 - w } else { x + 18.0 };
+        let py = if y + 18.0 + h > widget.1 as f32 { y - 18.0 - h } else { y + 18.0 };
+        card(snap, graphene::Rect::new(px, py, w, h), 12.0);
+        let mut tx = px + pad;
+        if let Some(((r, g, b), a)) = colour {
+            let sy = py + (h - swatch) * 0.5;
+            let sq = graphene::Rect::new(tx, sy, swatch, swatch);
+            let c = gdk::RGBA::new(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, a as f32 / 255.0);
+            if a < 255 {
+                // Translucent: show it over a little checkerboard, so the opacity can be seen.
+                snap.push_rounded_clip(&gsk::RoundedRect::from_rect(sq, 8.0));
+                snap.append_color(&gdk::RGBA::new(0.80, 0.80, 0.80, 1.0), &sq);
+                let cell = swatch / 4.0;
+                for i in 0..4 {
+                    for j in 0..4 {
+                        if (i + j) % 2 == 1 {
+                            let r = graphene::Rect::new(tx + i as f32 * cell, sy + j as f32 * cell, cell, cell);
+                            snap.append_color(&gdk::RGBA::new(0.55, 0.55, 0.55, 1.0), &r);
+                        }
+                    }
+                }
+                snap.append_color(&c, &sq);
+                snap.pop();
+            } else {
+                rounded(snap, sq, 8.0, &c);
+            }
+            let edge = || gdk::RGBA::new(1.0, 1.0, 1.0, 0.35);
+            snap.append_border(&gsk::RoundedRect::from_rect(sq, 8.0), &[1.0; 4], &[edge(), edge(), edge(), edge()]);
+            tx += swatch + gap;
+        }
+        snap.save();
+        snap.translate(&graphene::Point::new(tx, py + (h - th) * 0.5));
+        snap.append_layout(label, &gdk::RGBA::new(1.0, 1.0, 1.0, 1.0));
+        snap.restore();
+        // A ring (dark outside, light inside) around the pixel the click would take.
+        let ring = |r: f32, c: gdk::RGBA| {
+            let rr = gsk::RoundedRect::from_rect(graphene::Rect::new(x - r, y - r, 2.0 * r, 2.0 * r), r);
+            snap.append_border(&rr, &[1.5; 4], &[c, c, c, c]);
+        };
+        ring(6.0, gdk::RGBA::new(0.0, 0.0, 0.0, 0.75));
+        ring(4.5, gdk::RGBA::new(1.0, 1.0, 1.0, 0.95));
+    }
+
+    /// The tool the next touch would use: the pen's eraser end if it hovers, else the selected tool.
+    pub(super) fn hover_tool(&self) -> Tool {
+        if let Some(r) = self.resize.as_ref() {
+            return r.tool; // a resize keeps the tool it began with, whatever the pen does meanwhile
+        }
+        if self.hover_eraser { Tool::Eraser } else { self.tool }
+    }
+
+    /// Tool whose settings the dock currently edits: the one drawing now, otherwise the selected one.
+    pub(super) fn panel_tool(&self) -> Tool {
+        // (Hovering with the pen's eraser end counts: the sliders then edit the eraser.)
+        if self.mode == Mode::Draw { self.cursor_tool() } else { self.hover_tool() }
+    }
+
+    /// Brush cursor: (screen x, screen y, size in canvas pixels, roundness 0..=1). None = hidden.
+    pub(super) fn cursor_spec(&self) -> Option<(f64, f64, i32, f64)> {
+        if !self.inside || self.space || self.picking || self.mode == Mode::Pan || self.transform.is_some() {
+            return None;
+        }
+        if self.frame_view.held || self.mode == Mode::Frame {
+            return None; // (the system cursor shows what a press would grab)
+        }
+        if self.effect_active && self.effect_centre.is_some() {
+            return None; // (the system crosshair points at where the centre would go)
+        }
+        let (st, pressure) = if self.mode == Mode::Draw {
+            let st = self.stroke.as_ref().map_or_else(|| self.style(self.tool), |s| s.style());
+            (st, Some(self.pressure))
+        } else {
+            (self.style(self.hover_tool()), None)
+        };
+        // Hovering (no pressure) shows the default size; touching follows pressure.
+        let width = pressure.map_or(st.default_width, |p| {
+            self.stroke.as_ref().and_then(Stroke::width_now).unwrap_or_else(|| st.width(&crate::brush::dynamics::Sample::at(p)))
+        });
+        let (x, y) = self.resize.map_or(self.pointer, |r| r.anchor); // locked while resizing
+        Some((x, y, brush_px(width), st.roundness))
+    }
+
+    /// The tool the cursor is showing: the one drawing right now, else the one a touch would use.
+    pub(super) fn cursor_tool(&self) -> Tool {
+        if self.mode == Mode::Draw
+            && let Some(s) = self.stroke.as_ref() {
+                // Only the eraser writes the blank pixel.
+                return if s.style().blend {
+                    Tool::Blend
+                } else if s.style().pixel == 0 {
+                    Tool::Eraser
+                } else {
+                    Tool::Pen
+                };
+            }
+        self.hover_tool()
+    }
+
+    /// True while a stroke is down (the cursor shows it: see `cursor_lines`).
+    pub(super) fn drawing(&self) -> bool {
+        self.mode == Mode::Draw && self.stroke.is_some()
+    }
+
+    /// The brush cursor's (line, halo) colours: white over a dark halo, the accent while drawing.
+    pub(super) fn cursor_lines(&self) -> (gdk::RGBA, gdk::RGBA) {
+        if self.drawing() { (CURSOR_LINE_DRAWING, CURSOR_HALO_DRAWING) } else { (CURSOR_LINE, CURSOR_HALO) }
+    }
+
+    /// A small card with the tool's name next to the brush cursor (like the colour picker's),
+    /// beside the footprint and flipped to the other side near the window's edge.
+    pub(super) fn draw_tool_tag(&self, snap: &gtk::Snapshot, label: &gtk::pango::Layout, widget: (i32, i32), cur: (f64, f64, i32, f64), text: &str) {
+        label.set_markup(&format!("<span foreground=\"#e8eaed\">{text}</span>"));
+        let (tw, th) = label.pixel_size();
+        let pad = 8.0_f32;
+        let (w, h) = (tw as f32 + 2.0 * pad, th as f32 + 2.0 * pad);
+        let (x, y) = (self.pointer.0.round() as f32, self.pointer.1.round() as f32);
+        // Clear of the footprint, but never far away when the brush is huge.
+        let reach = (cur.2 as f64 * self.view.zoom * 0.5).min(120.0) as f32 + 12.0;
+        let px = if x + reach + w > widget.0 as f32 { x - reach - w } else { x + reach };
+        let py = if y + reach + h > widget.1 as f32 { y - reach - h } else { y + reach };
+        let (px, py) = (px.max(4.0), py.max(4.0));
+        card(snap, graphene::Rect::new(px, py, w, h), 10.0);
+        snap.save();
+        snap.translate(&graphene::Point::new(px + pad, py + pad));
+        snap.append_layout(label, &gdk::RGBA::new(1.0, 1.0, 1.0, 1.0));
+        snap.restore();
+    }
+
+    /// The cursor is the exact footprint of the next stamp, outlined just outside it, plus the
+    /// pixel under the pointer. Every line is a white line with a black line just outside it:
+    /// on any colour at least one of the two stands out. (An inverting "difference" cursor
+    /// disappears on mid-grey: the inverse of 50% grey is 50% grey.) Lines are one device
+    /// pixel wide or a little more, on whole device pixels, so they stay crisp at any screen scale.
+    pub(super) fn draw_cursor(&self, snap: &gtk::Snapshot, cur: (f64, f64, i32, f64)) {
+        let v = self.view;
+        if cur.3 > 0.0 {
+            self.draw_cursor_round(snap, cur); // a round brush: its footprint is round too
+            return;
+        }
+        if !v.is_axis_aligned() {
+            self.draw_cursor_rolled(snap, cur);
+            return;
+        }
+        let (x, y, size, _) = cur;
+        let (cx, cy) = v.to_canvas(x, y);
+        let s = size as f64;
+        let (rx, ry) = ((cx - s * 0.5).round(), (cy - s * 0.5).round());
+        let footprint = v.screen_rect(rx, ry, rx + s, ry + s);
+        let (px, py) = (cx.floor(), cy.floor());
+        let pixel = v.screen_rect(px, py, px + 1.0, py + 1.0);
+
+        let t = (v.dpi.round().max(1.0) / v.dpi) as f32; // one line: whole device pixels, about one logical pixel
+        let (white, black) = self.cursor_lines();
+        // A frame `t` thick whose inner edge lies `gap` outside rectangle `r`.
+        let frame = |r: (f64, f64, f64, f64), gap: f32, c: &gdk::RGBA| {
+            let (x0, y0) = (r.0 as f32 - gap - t, r.1 as f32 - gap - t);
+            let (w, h) = ((r.2 - r.0) as f32 + 2.0 * (gap + t), (r.3 - r.1) as f32 + 2.0 * (gap + t));
+            for rect in [
+                graphene::Rect::new(x0, y0, w, t),             // top
+                graphene::Rect::new(x0, y0 + h - t, w, t),     // bottom
+                graphene::Rect::new(x0, y0 + t, t, h - 2.0 * t), // left
+                graphene::Rect::new(x0 + w - t, y0 + t, t, h - 2.0 * t), // right
+            ] {
+                snap.append_color(c, &rect);
+            }
+        };
+        let outline = |r: (f64, f64, f64, f64)| {
+            frame(r, t, &black); // outer
+            frame(r, 0.0, &white); // inner, touching the footprint
+        };
+        outline(footprint);
+        if v.zoom >= CURSOR_PIXEL_ZOOM {
+            // Zoomed in: the pixel the stroke would start on, filled with what it would get.
+            let r = graphene::Rect::new(pixel.0 as f32, pixel.1 as f32, (pixel.2 - pixel.0) as f32, (pixel.3 - pixel.1) as f32);
+            self.fill_cursor_pixel(snap, &r);
+            outline(pixel);
+        } else {
+            self.draw_cursor_dot(snap, cur);
+        }
+    }
+
+    /// What the pixel under the pointer is filled with: the colour the pen would put there, a
+    /// checkerboard (transparency) for the eraser, nothing for Blend (it carries what is there).
+    pub(super) fn cursor_fill(&self) -> CursorFill {
+        match self.cursor_tool() {
+            Tool::Pen => {
+                let (r, g, b) = self.color;
+                CursorFill::Color(gdk::RGBA::new(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0))
+            }
+            Tool::Eraser => CursorFill::Checker,
+            _ => CursorFill::Empty,
+        }
+    }
+
+    /// Fills rectangle `r` (in the snapshot's current space: screen, or canvas for a rolled or
+    /// round cursor) as `cursor_fill` says. Plain colour nodes: GSK draws them on the GPU.
+    pub(super) fn fill_cursor_pixel(&self, snap: &gtk::Snapshot, r: &graphene::Rect) {
+        match self.cursor_fill() {
+            CursorFill::Color(c) => snap.append_color(&c, r),
+            CursorFill::Checker => {
+                let (w, h) = (r.width() * 0.5, r.height() * 0.5);
+                let light = gdk::RGBA::new(0.92, 0.92, 0.94, 1.0);
+                let dark = gdk::RGBA::new(0.62, 0.62, 0.66, 1.0);
+                for (i, (dx, dy)) in [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)].into_iter().enumerate() {
+                    let c = if i == 0 || i == 3 { &light } else { &dark };
+                    snap.append_color(c, &graphene::Rect::new(r.x() + dx, r.y() + dy, w, h));
+                }
+            }
+            CursorFill::Empty => {}
+        }
+    }
+
+    /// Zoomed out, the pixel under the pointer is smaller than its own outline: a small marker
+    /// (dark halo, white ring, the fill in the middle) sits at the footprint's centre instead.
+    /// It has the brush's shape (square, rounded or round, turned with the view) and scales with
+    /// the footprint on screen, never covering more than about a third of it; once the footprint
+    /// is too small for that, only the outline is drawn, so nothing hides what is being drawn
+    /// on. Rounded clips over colour nodes: anti-aliased by GSK's shaders, nothing rasterised
+    /// on the CPU.
+    pub(super) fn draw_cursor_dot(&self, snap: &gtk::Snapshot, cur: (f64, f64, i32, f64)) {
+        let v = self.view;
+        let (x, y, size, round) = cur;
+        let d = (size as f64 * v.zoom * CURSOR_MARK_SHARE).min(CURSOR_MARK_MAX);
+        if d < CURSOR_MARK_MIN {
+            return;
+        }
+        // Centred on the footprint (snapped to whole canvas pixels), so it sits in the outline.
+        let (cx, cy) = v.to_canvas(x, y);
+        let f = IRect::square(cx, cy, size);
+        let (a, b) = v.to_screen((f.x0 + f.x1) as f64 * 0.5, (f.y0 + f.y1) as f64 * 0.5);
+        snap.save();
+        snap.translate(&graphene::Point::new(a as f32, b as f32));
+        snap.rotate(v.angle as f32); // a square brush's marker turns with the canvas
+        let disc = |r: f32, fill: &dyn Fn(&graphene::Rect)| {
+            let rect = graphene::Rect::new(-r, -r, 2.0 * r, 2.0 * r);
+            snap.push_rounded_clip(&gsk::RoundedRect::from_rect(rect, r * round as f32));
+            fill(&rect);
+            snap.pop();
+        };
+        let r = (d * 0.5) as f32;
+        let (line, halo) = self.cursor_lines();
+        disc(r, &|q| snap.append_color(&halo, q));
+        disc(r - 1.0, &|q| snap.append_color(&line, q));
+        match self.cursor_fill() {
+            CursorFill::Empty => disc(((r - 1.0) * 0.3).max(0.75), &|q| snap.append_color(&halo, q)),
+            _ => disc((r - 2.0).max(0.75), &|q| self.fill_cursor_pixel(snap, q)),
+        }
+        snap.restore();
+    }
+
+    /// `draw_cursor` for a round (or rounded-square) brush: the outline of the very shape the
+    /// stroke paints (`raster::round_outline`), stroked in canvas space, white line with a black
+    /// one round it, plus the pixel under the pointer as in the other cursors.
+    pub(super) fn draw_cursor_round(&self, snap: &gtk::Snapshot, cur: (f64, f64, i32, f64)) {
+        let v = self.view;
+        let (x, y, size, round) = cur;
+        let (cx, cy) = v.to_canvas(x, y);
+        let t = (1.0 / v.zoom) as f32; // one screen pixel, in canvas units
+        let (white, black) = self.cursor_lines();
+        // The outline only depends on the brush size, its roundness and the zoom; where it is
+        // is a translation. So it is built once (as a node at the footprint's own origin) and
+        // moved: a big brush's outline has hundreds of points, and stroking a new path on every
+        // frame of a stroke cost GTK about a millisecond of CPU per frame.
+        let footprint = IRect::square(cx, cy, size);
+        let key = (size, round.to_bits(), v.zoom.to_bits(), self.drawing());
+        let node = {
+            let mut cache = self.cursor_node.borrow_mut();
+            if cache.as_ref().is_none_or(|(k, _)| *k != key) {
+                let pts = round_outline(round, IRect { x0: 0, y0: 0, x1: size, y1: size });
+                let path = gsk::PathBuilder::new();
+                for (i, p) in pts.iter().enumerate() {
+                    if i == 0 {
+                        path.move_to(p.0 as f32, p.1 as f32);
+                    } else {
+                        path.line_to(p.0 as f32, p.1 as f32);
+                    }
+                }
+                path.close();
+                let path = path.to_path();
+                let local = gtk::Snapshot::new();
+                local.append_stroke(&path, &gsk::Stroke::new(3.0 * t), &black);
+                local.append_stroke(&path, &gsk::Stroke::new(t), &white);
+                *cache = local.to_node().map(|node| (key, node));
+            }
+            cache.as_ref().map(|(_, node)| node.clone())
+        };
+        let (px, py) = (cx.floor() as f32, cy.floor() as f32);
+        let outline_pixel = v.zoom >= CURSOR_PIXEL_ZOOM;
+        enter_canvas_space(snap, &v);
+        if let Some(node) = node {
+            snap.save();
+            snap.translate(&graphene::Point::new(footprint.x0 as f32, footprint.y0 as f32));
+            snap.append_node(&node);
+            snap.restore();
+        }
+        if outline_pixel {
+            self.fill_cursor_pixel(snap, &graphene::Rect::new(px, py, 1.0, 1.0));
+            let square = gsk::PathBuilder::new();
+            square.move_to(px, py);
+            square.line_to(px + 1.0, py);
+            square.line_to(px + 1.0, py + 1.0);
+            square.line_to(px, py + 1.0);
+            square.close();
+            let square = square.to_path();
+            snap.append_stroke(&square, &gsk::Stroke::new(3.0 * t), &black);
+            snap.append_stroke(&square, &gsk::Stroke::new(t), &white);
+        }
+        snap.restore();
+        if !outline_pixel {
+            self.draw_cursor_dot(snap, cur);
+        }
+    }
+}
+
+impl InkCanvas {
+    /// Activate the temporary picker only if this is still the same right-button hold.
+    pub(super) fn arm_right_picker(&self, generation: u64) {
+        let activated = {
+            let mut st = self.imp().state.borrow_mut();
+            if st.right_down && st.right_generation == generation && st.mode == Mode::Idle && st.transform.is_none() && !st.picking {
+                st.picking = true;
+                st.right_picking = true;
+                true
+            } else {
+                false
+            }
+        };
+        if activated {
+            self.refresh_cursor();
+            self.queue_draw();
+            self.notify_tool_changed();
+        }
+    }
+
+    /// Finish a hold-to-pick gesture: take the colour currently under the pointer, then return
+    /// to the previous tool. If the pointer is outside the canvas, simply cancel the picker.
+    pub fn pick_on_release(&self) {
+        let (was_picking, picked) = {
+            let mut st = self.imp().state.borrow_mut();
+            if !st.picking { return; }
+            // Copy pointer state before the mutable `pick_at` call to avoid overlapping borrows.
+            let inside = st.inside;
+            let (px, py) = st.pointer;
+            let picked = if inside { st.pick_at(px, py) } else { false };
+            if !picked { st.picking = false; }
+            st.right_picking = false;
+            (true, picked)
+        };
+        if was_picking {
+            self.refresh_cursor();
+            self.queue_draw();
+            if picked { self.notify_changed(); }
+            self.notify_tool_changed();
+        }
+    }
+
+    /// The wheel's button arms a one-shot colour picker. While armed, clicking the canvas takes
+    /// the colour under it; on the canvas, holding right-click also temporarily arms the picker.
+    pub fn toggle_picking(&self) {
+        {
+            let mut st = self.imp().state.borrow_mut();
+            if st.mode != Mode::Idle || st.transform.is_some() {
+                return;
+            }
+            st.picking = !st.picking;
+            st.right_picking = false;
+        }
+        self.refresh_cursor();
+        self.queue_draw();
+        self.notify_tool_changed();
+    }
+
+    /// Arm the colour picker (the wheel's button); no effect if it already is.
+    pub fn start_picking(&self) {
+        if !self.imp().state.borrow().picking {
+            self.toggle_picking();
+        }
+    }
+
+    /// The pointer is over a panel floating on the canvas (the dock), at canvas widget point
+    /// (x, y): the brush cursor stays hidden, but its place follows, so it comes back exactly
+    /// under the pointer instead of flashing at where it was last seen on the canvas.
+    pub fn track_hidden_pointer(&self, x: f64, y: f64) {
+        let mut st = self.imp().state.borrow_mut();
+        if !st.inside && st.mode == Mode::Idle {
+            st.pointer = (x, y);
+        }
+    }
+
+    pub(super) fn refresh_cursor(&self) {
+        let name = {
+            let st = self.imp().state.borrow();
+            match (st.mode, st.space) {
+                (Mode::Pan, _) => "grabbing",
+                (_, true) => "grab",
+                _ if st.picking => "crosshair",
+                _ if st.effect_active && st.effect_centre.is_some() => "crosshair",
+                _ if st.transform.is_some() => st.transform_cursor(),
+                (Mode::Frame, _) => st.frame.map_or("default", |f| st.frame_cursor(f.hx, f.hy)),
+                _ if st.frame_view.held => st.frame_hover.map_or("default", |(hx, hy)| st.frame_cursor(hx, hy)),
+                _ => "none",
+            }
+        };
+        self.set_cursor_from_name(Some(name));
+    }
+
+    /// Esc (or window deactivation) cancels an armed picker and any right-button hold still
+    /// waiting for its safety delay. The tool that was in use is left unchanged.
+    pub fn cancel_picking(&self) -> bool {
+        let cancelled = {
+            let mut st = self.imp().state.borrow_mut();
+            let changed = st.picking || st.right_down;
+            st.picking = false;
+            st.right_down = false;
+            st.right_picking = false;
+            st.right_generation = st.right_generation.wrapping_add(1);
+            changed
+        };
+        if cancelled {
+            self.refresh_cursor();
+            self.queue_draw();
+            self.notify_tool_changed();
+        }
+        cancelled
+    }
+
+    /// Show a short message on the canvas.
+    /// A panel just opened under the pointer: hide the brush cursor until the pointer is back
+    /// on the canvas (its next movement there shows it again, right where it is).
+    pub fn cursor_covered(&self) {
+        self.imp().state.borrow_mut().inside = false;
+        self.queue_draw();
+    }
+}

@@ -48,7 +48,24 @@ brush/texture.rs 303L Brush textures: the built-in tip images (`TipShape`) and t
 brush/tip.rs 474L The brush footprint: which pixels one stamp covers and how much
 brush/wet.rs 2613L The wet engine (`Smudge`): the Blend tool's, and the pen's with wet ink
 calc.rs 146L A tiny calculator for number fields (as in Krita): type `1024*2`
-canvas.rs 6853L gtk The canvas widget: GPU rendering + all pointer input
+canvas/bench_hooks.rs 214L gtk Hooks the scripted benchmark (`crate::bench`) drives the canvas through
+canvas/camera.rs 111L gtk Moving the view: zoom, roll, flip, reset and fit
+canvas/cursor.rs 545L gtk The brush cursor, the tool tag beside it, and the eyedropper (its loupe
+canvas/document.rs 162L gtk The document as a whole: undo/redo, saving state, and replacing
+canvas/draw.rs 195L gtk Drawing helpers shared by the canvas overlays: lines, cards
+canvas/effect.rs 207L gtk A layer effect on the canvas: its live preview, the centre handle
+canvas/frame.rs 429L gtk The canvas frame (hold F): drag the canvas edges to crop or extend
+canvas/imp.rs 623L gtk The GObject side of the canvas widget: its callbacks, the snapshot
+canvas/input.rs 393L gtk Pointer input: press, motion and release of pen, mouse
+canvas/layers.rs 231L gtk Layer operations and the previews the dock shows (layer thumbnails
+canvas/mod.rs 632L gtk The canvas widget: GPU rendering + all pointer input
+canvas/notice.rs 254L gtk Short notices over the canvas and the step hints (undo/redo limits
+canvas/pulse.rs 348L gtk The undo/redo pulse: a glow that grows out of the pixels a history step
+canvas/resize.rs 392L gtk Brush resizing: the Ctrl+Alt drag with its guide, the wheel
+canvas/scene.rs 869L gtk Drawing the document: tiles on the GPU compositor or through GSK
+canvas/selection.rs 531L gtk The selection on the canvas: the glint over what is selected, marching
+canvas/tools.rs 233L gtk Tool choice and tool settings: colour, size, opacity, the brush presets
+canvas/transform.rs 668L gtk The transform tool on the canvas: handles, hit testing, dragging
 color_math.rs 96L UI-independent colour conversion routines shared by the document engine
 color.rs 2138L gtk Colour choice: an OKLCH wheel, a hue ring with a lightness/chroma
 compute.rs 208L The application's single bounded CPU execution pool
