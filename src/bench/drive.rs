@@ -1,0 +1,634 @@
+//! Driving a scenario frame by frame: the drawing it starts from, each step's input on the
+//! real canvas, effects and file round trips.
+
+use super::*;
+
+/// An effect's pixels, the tiles they give the layer (see `doc::PreviewBase::prepare`), and
+/// the worker's time for the effect itself (ms).
+pub(super) type EffectOut = (Vec<u32>, Option<crate::doc::PreparedPixels>, f32);
+
+/// Works out an effect on a worker thread, as the effect bar does (`effects_ui::run_preview`).
+pub(super) fn start_effect(
+    kind: crate::effects::EffectKind,
+    p: crate::effects::Params,
+    w: usize,
+    h: usize,
+    px: std::sync::Arc<Vec<u32>>,
+    base: Option<std::sync::Arc<crate::doc::PreviewBase>>,
+) -> std::sync::mpsc::Receiver<EffectOut> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let started = std::time::Instant::now();
+        let out = kind.run(&p, w, h, crate::effects::pooled_copy(&px));
+        let effect_ms = started.elapsed().as_secs_f32() * 1000.0;
+        let prepared = base.and_then(|b| b.prepare(&out));
+        let _ = tx.send((out, prepared, effect_ms));
+    });
+    rx
+}
+
+/// Draw a few big strokes on every layer (layer 0 is the white paper a new canvas starts
+/// with), so the scenarios have real, partly transparent content to show and mix.
+pub(super) fn seed_content(canvas: &InkCanvas, layers: usize) {
+    while canvas.layers().len() < layers {
+        canvas.add_layer();
+    }
+    let (w, h) = (canvas.width() as f64, canvas.height() as f64);
+    for layer in 0..layers {
+        canvas.select_layer(layer);
+        canvas.set_color([(220, 80, 60), (60, 120, 220), (80, 200, 120)][layer % 3]);
+        canvas.bench_tool(Tool::Pen, 220.0);
+        for k in 0..3 {
+            let y = h * (0.25 + 0.25 * k as f64) + layer as f64 * 30.0;
+            canvas.bench_press(w * 0.1, y, 0.8);
+            let samples: Vec<_> = (0..=40)
+                .map(|i| {
+                    let x = w * (0.1 + 0.8 * i as f64 / 40.0);
+                    (x, y + (i as f64 * 0.4 + layer as f64).sin() * h * 0.08, Some(0.4 + 0.5 * (i as f64 * 0.3).sin().abs()))
+                })
+                .collect();
+            canvas.bench_motion(&samples);
+            canvas.bench_release();
+        }
+    }
+    canvas.set_color((30, 30, 30));
+}
+
+/// `INKU_BENCH_STRETCH`: scenarios run this many times longer (for slow verification runs).
+pub(super) fn stretch() -> f64 {
+    std::env::var("INKU_BENCH_STRETCH").ok().and_then(|v| v.parse::<f64>().ok()).filter(|v| *v > 0.0).unwrap_or(1.0)
+}
+
+/// A synthetic drawing that compresses like real artwork: smooth gradients, hatching, some
+/// noise; the bottom layer opaque, the others partly transparent with soft edges.
+pub(super) fn synthetic_drawing(size: i32, layers: usize) -> crate::doc::StackData {
+    use rayon::prelude::*;
+    let n = size as usize;
+    let layers = (0..layers)
+        .map(|l| {
+            let mut px = vec![0u8; n * n * 4];
+            px.par_chunks_mut(n * 4).enumerate().for_each(|(y, row)| {
+                for x in 0..n {
+                    let (fx, fy) = (x as f32 / n as f32, y as f32 / n as f32);
+                    let k = l as f32 * 1.7;
+                    let wave = ((fx * 9.0 + k).sin() * (fy * 7.0 - k).cos()) * 0.5 + 0.5;
+                    let hatch = (((x + y * 3 + l * 11) / 7) % 5 == 0) as u8 as f32 * 0.15;
+                    let h = (x as u32).wrapping_mul(0x9E37_79B9) ^ (y as u32).wrapping_mul(0x85EB_CA6B) ^ (l as u32 * 0xC2B2_AE35);
+                    let grain = ((h >> 24) as f32 / 255.0 - 0.5) * 0.06;
+                    let v = (wave + hatch + grain).clamp(0.0, 1.0);
+                    let alpha = if l == 0 {
+                        255.0
+                    } else {
+                        // Soft blobs: about half of each upper layer is painted.
+                        let blob = ((fx * 5.0 + k).sin() + (fy * 4.0 + k * 0.5).cos()) * 0.5;
+                        ((blob * 2.0).clamp(0.0, 1.0) * 255.0).round()
+                    };
+                    let o = x * 4;
+                    row[o] = (v * 230.0) as u8;
+                    row[o + 1] = ((1.0 - v) * 180.0 + l as f32 * 10.0) as u8;
+                    row[o + 2] = (fx * 200.0 + l as f32 * 7.0) as u8;
+                    row[o + 3] = alpha as u8;
+                }
+            });
+            crate::doc::LayerData {
+                name: format!("Layer {}", l + 1),
+                visible: true,
+                locked: false,
+                opacity: 1.0,
+                pixels: crate::doc::data_from_pixels(size, size, 4, &px),
+            }
+        })
+        .collect();
+    crate::doc::StackData { w: size, h: size, layers, active: 0 }
+}
+
+/// Save the canvas's drawing (replaced by a synthetic one) and open it again, through the real
+/// file code; report time, file size and the peak memory of each step (text, result rows, and
+/// what failed if anything did).
+pub(super) fn file_io(canvas: &InkCanvas, size: i32, layers: usize) -> (String, Vec<(&'static str, f64)>, Option<String>) {
+    let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
+    let mut out = String::new();
+    let mut rows = Vec::new();
+    let mut failure = None;
+    canvas.replace(synthetic_drawing(size, layers));
+    let base = crate::perf::rss_bytes().unwrap_or(0);
+    let dir = std::env::var_os("XDG_CACHE_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")))
+        .unwrap_or_else(std::env::temp_dir)
+        .join("inku");
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join(format!("bench-io-{}.jxl", std::process::id()));
+
+    reset_peak();
+    let started = std::time::Instant::now();
+    let export = canvas.export();
+    let saved = crate::io::save_jxl_shared_with_ticket(crate::io::begin_save(&path), export.image, &crate::io::Progress::default());
+    let save_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let save_peak = peak_rss().unwrap_or(0);
+    let bytes = std::fs::metadata(&path).map_or(0, |m| m.len());
+    rows.extend([("save_ms", save_ms), ("file_mb", bytes as f64 / 1e6), ("save_peak_gb", gb(save_peak.saturating_sub(base)))]);
+    if let Err(e) = &saved {
+        failure = Some(format!("save: {e}"));
+    }
+    let _ = writeln!(
+        out,
+        "  save   {save_ms:8.0} ms   file {:.1} MB   peak memory +{:.2} GB{}",
+        bytes as f64 / 1e6,
+        gb(save_peak.saturating_sub(base)),
+        saved.err().map_or(String::new(), |e| format!("   FAILED: {e}"))
+    );
+
+    crate::perf::trim_memory();
+    let base = crate::perf::rss_bytes().unwrap_or(0);
+    reset_peak();
+    let started = std::time::Instant::now();
+    let loaded = crate::io::load_jxl(&path);
+    let open_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let open_peak = peak_rss().unwrap_or(0);
+    rows.extend([("open_ms", open_ms), ("open_peak_gb", gb(open_peak.saturating_sub(base)))]);
+    if let Err(e) = &loaded {
+        failure = Some(format!("open: {e}"));
+    }
+    let _ = writeln!(
+        out,
+        "  open   {open_ms:8.0} ms   peak memory +{:.2} GB{}",
+        gb(open_peak.saturating_sub(base)),
+        loaded.as_ref().err().map_or(String::new(), |e| format!("   FAILED: {e}"))
+    );
+    if let Ok(loaded) = loaded {
+        let started = std::time::Instant::now();
+        canvas.replace(loaded.data);
+        let replace_ms = started.elapsed().as_secs_f64() * 1000.0;
+        rows.push(("replace_ms", replace_ms));
+        let _ = writeln!(out, "  replace {replace_ms:7.0} ms (the opened drawing becomes the canvas)");
+    }
+    let _ = std::fs::remove_file(&path);
+    (out, rows, failure)
+}
+
+impl Run {
+    pub(super) fn begin(&mut self, canvas: &InkCanvas) {
+        let Some(sc) = self.scenario() else { return };
+        *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = sc.name;
+        if matches!(sc.action, Action::FileIo) {
+            let (text, rows, failure) = file_io(canvas, sc.canvas, sc.layers);
+            let _ = writeln!(self.report, "\n[{}] {}x{} px, {} layers, save + open\n{text}", sc.name, sc.canvas, sc.canvas, sc.layers);
+            // (Numbered like the frame rows `finish_scenario` adds for this run.)
+            let run = self.runs_done.get(sc.name).copied().unwrap_or(0) + 1;
+            for (metric, v) in rows {
+                self.res.add(sc.name, run, metric, v);
+            }
+            let line: Vec<String> = text.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).collect();
+            let _ = writeln!(self.brief, "{:<26} {}", sc.name, line.join("; "));
+            if let Some(e) = failure {
+                self.fail(sc.name, run, &e);
+            }
+            self.seeded = None; // (the canvas holds the synthetic drawing now)
+        }
+        // (The effect scenarios need a layer with both paint and empty pixels: an earlier
+        // scenario may have kept an effect that left none, so they always start from fresh content.)
+        let fresh = matches!(sc.action, Action::EffectZoom | Action::EffectLevels | Action::EffectPreview(..) | Action::ZoomLevels | Action::ZoomLevelsFull);
+        let need_new = fresh || self.seeded != Some((sc.canvas, sc.layers));
+        if need_new {
+            self.seeded = Some((sc.canvas, sc.layers));
+            canvas.new_blank(sc.canvas, sc.canvas, false);
+            canvas.bench_view(1.0, 0.5, 0.5);
+            if matches!(sc.action, Action::ZoomLevelsFull) {
+                while canvas.layers().len() < sc.layers {
+                    canvas.add_layer();
+                }
+                canvas.bench_fill_layers();
+            }
+            seed_content(canvas, sc.layers);
+            if matches!(sc.action, Action::ZoomLevelsFull) {
+                self.seeded = None; // (not the usual drawing: the next scenario starts afresh)
+            }
+        }
+        let shot = matches!(sc.action, Action::Shot(..) | Action::StrokeShot(..));
+        self.frame_no = 0;
+        self.ui_step = 0;
+        crate::canvas::FROZEN_CLOCK.store(shot, std::sync::atomic::Ordering::Relaxed);
+        match sc.action {
+            // (Off-centre, so mirroring and turning really move the picture.)
+            Action::Shot(angle, fx, fy) => {
+                canvas.bench_orient(angle, fx, fy);
+                canvas.bench_view(sc.zoom_rel, 0.37, 0.43);
+            }
+            Action::StrokeEdge(..) => {
+                canvas.bench_orient(0.0, false, false);
+                canvas.bench_view(sc.zoom_rel, 0.02, 0.5);
+            }
+            _ => {
+                canvas.bench_orient(0.0, false, false);
+                canvas.bench_view(sc.zoom_rel, 0.5, 0.5);
+            }
+        }
+        // (A selection blocks the GPU stroke path: only `Ants` has one.)
+        if matches!(sc.action, Action::Ants) {
+            canvas.select_all();
+            self.selected = true;
+        } else if matches!(sc.action, Action::Transform(true)) {
+            canvas.bench_select_blob();
+            self.selected = true;
+        } else if self.selected {
+            canvas.deselect();
+            self.selected = false;
+        }
+        if let Action::StrokeShot(size) = sc.action {
+            canvas.bench_tool(Tool::Pen, size);
+            canvas.set_color((240, 170, 30));
+        } else if let Action::Stroke(tool, size) | Action::StrokeLong(tool, size) | Action::StrokeEdge(tool, size) = sc.action {
+            canvas.bench_tool(tool, size);
+            if tool == Tool::Blend {
+                // Scenarios named "blend-soften..." soften; the others smear.
+                use crate::brush::preset::SmudgeKind;
+                canvas.bench_blend_kind(if sc.name.starts_with("blend-soften") { SmudgeKind::Soften } else { SmudgeKind::Smear });
+            }
+        } else {
+            canvas.bench_tool(Tool::Pen, 24.0);
+        }
+        // Scenarios named "...-hard..." show zoomed-out pictures with hard (centre-sample) mips.
+        canvas.bench_filter(!sc.name.contains("-hard"));
+        if matches!(sc.action, Action::PanFullscreen) {
+            self.window.fullscreen();
+        } else if self.window.is_fullscreen() {
+            self.window.unfullscreen();
+        }
+        if matches!(sc.action, Action::Transform(_)) {
+            canvas.begin_transform();
+        }
+        self.samples = Samples::default();
+        self.burst = uncapped() && sc.can_burst();
+        self.vframe = 0;
+        self.pen_down = false;
+        self.stroke_t = 0.0;
+        self.pending_input_ms = None;
+        self.totals_before = crate::perf::totals();
+    }
+
+    /// Advance the scripted action to time `t` seconds into the scenario.
+    pub(super) fn step(&mut self, canvas: &InkCanvas, sc: &Scenario, t: f64) {
+        if self.samples.steps.is_multiple_of(16)
+            && let Some(now) = crate::perf::process_vram_bytes() {
+                self.samples.vram_peak = Some(self.samples.vram_peak.unwrap_or(0).max(now));
+            }
+        self.samples.steps += 1;
+        let (w, h) = (canvas.width() as f64, canvas.height() as f64);
+        let (cx, cy) = (w * 0.5, h * 0.5);
+        match sc.action {
+            Action::Static | Action::Shot(..) | Action::FileIo | Action::Ants => canvas.queue_draw(),
+            Action::LayerMenu => {
+                canvas.queue_draw();
+                // (time, what to do, label of the screenshot taken just before the next step)
+                const SCRIPT: &[(f64, &str)] = &[
+                    (0.3, "open"),
+                    (1.2, "shot:1-open"),
+                    (1.6, "row-menu"),
+                    (2.5, "shot:2-row-menu"),
+                    (2.9, "close"),
+                    (3.6, "open"),
+                    (4.5, "shot:3-reopened-after-close-with-menu"),
+                    (4.9, "dismiss"),
+                    (5.4, "open"),
+                    (6.3, "shot:4-reopened-after-dismiss"),
+                    (6.6, "close"),
+                    (7.0, "open"),
+                    (7.9, "shot:5-reopened-again"),
+                    (8.3, "dismiss"),
+                ];
+                while let Some(&(at, what)) = SCRIPT.get(self.ui_step) {
+                    if t < at {
+                        break;
+                    }
+                    self.ui_step += 1;
+                    let ui = self.ui.clone();
+                    match what {
+                        "open" => (ui.open_layers)(),
+                        "row-menu" => {
+                            if !(ui.open_layer_menu)(0) {
+                                let _ = writeln!(self.report, "  (no layer row to open a menu on)");
+                            }
+                        }
+                        "close" => (ui.close_layers)(),
+                        "dismiss" => (ui.dismiss)(),
+                        shot => {
+                            let label = shot.trim_start_matches("shot:");
+                            let line = match screen_shot(&format!("{}-{label}", sc.name)) {
+                                Ok(path) => format!("  {label}: {}", path.display()),
+                                Err(e) => {
+                                    let run = self.runs_done.get(sc.name).copied().unwrap_or(0) + 1;
+                                    self.fail(sc.name, run, &format!("screenshot {label}: {e}"));
+                                    format!("  {label}: screenshot failed: {e}")
+                                }
+                            };
+                            let _ = writeln!(self.brief, "{:<26} {}", sc.name, line.trim());
+                            let _ = writeln!(self.report, "{line}");
+                        }
+                    }
+                }
+            }
+            Action::PanFullscreen => {
+                let a = t * 1.6;
+                canvas.bench_view(sc.zoom_rel, 0.5 + 0.18 * a.cos(), 0.5 + 0.18 * a.sin());
+            }
+            Action::Transform(_) => {
+                // Grab the middle of the box and carry it round a circle (one drag per second).
+                let a = t * 2.0;
+                let (x, y) = (cx + a.cos() * w * 0.15, cy + a.sin() * h * 0.15);
+                if t % 1.0 < 0.9 {
+                    if !self.pen_down {
+                        canvas.bench_press(x, y, 1.0);
+                        self.pen_down = true;
+                    } else {
+                        let us = canvas.bench_motion(&[(x, y, Some(1.0))]);
+                        self.pending_input_ms = Some(us as f32 / 1000.0);
+                    }
+                } else if self.pen_down {
+                    let us = canvas.bench_release();
+                    self.samples.release_ms.push(us as f32 / 1000.0);
+                    self.pen_down = false;
+                }
+            }
+            Action::StrokeShot(_) => {
+                // 4 strokes of 48 frames (3 samples each), then nothing: counted in frames.
+                let k = self.frame_no;
+                self.frame_no += 1;
+                let (stroke, at) = (k / 56, k % 56);
+                if stroke < 4 && at < 48 {
+                    let path = |u: f64| {
+                        let a = stroke as f64 * 1.3;
+                        (cx + (u * 3.0 + a).sin() * w * 0.3, cy + (u * 2.0 + a * 0.7).cos() * h * 0.3, 0.3 + 0.6 * (u * 4.0).sin().abs())
+                    };
+                    if at == 0 {
+                        let (x, y, p) = path(0.0);
+                        canvas.bench_press(x, y, p);
+                        self.pen_down = true;
+                    } else {
+                        let samples: Vec<_> = (1..=3)
+                            .map(|i| {
+                                let (x, y, p) = path((at as f64 - 1.0 + i as f64 / 3.0) / 48.0);
+                                (x, y, Some(p))
+                            })
+                            .collect();
+                        canvas.bench_motion(&samples);
+                    }
+                } else if self.pen_down {
+                    canvas.bench_release();
+                    self.pen_down = false;
+                } else {
+                    canvas.queue_draw();
+                }
+            }
+            Action::BigEdit => {
+                // Step k: invert, undo, redo, undo, redo...
+                let k = (t / 0.4) as u64;
+                if k != self.frame_no {
+                    self.frame_no = k;
+                    match k % 4 {
+                        0 => canvas.invert_layer(0),
+                        1 | 3 => canvas.undo(),
+                        _ => canvas.redo(),
+                    }
+                } else {
+                    canvas.queue_draw();
+                }
+            }
+            Action::EffectPreview(kind, settings) => {
+                if self.frame_no == 0 {
+                    self.frame_no = 1;
+                    self.effect_no = 0;
+                    self.effect = self.begin_effect_on_painted_layer(canvas);
+                }
+                self.show_finished_effect(canvas);
+                if let Some((id, (w, h, px))) = self.effect.as_ref()
+                    && self.effect_job.is_none()
+                    && self.effect_ready.is_none()
+                {
+                    // (Defaults, with the first slider nudged each time: a slider being dragged.)
+                    let mut p = crate::effects::Params::defaults(kind.params());
+                    for &(key, value) in settings {
+                        p.set(key, value);
+                    }
+                    if let Some(def) = kind.params().iter().find(|d| matches!(d.default_value(), crate::effects::Value::Num(_))) {
+                        let crate::effects::Value::Num(v) = def.default_value() else { unreachable!() };
+                        let step = [0.0, 0.1, 0.2, 0.1][self.effect_no as usize % 4];
+                        p.set(def.key, crate::effects::Value::Num(v * (1.0 + step)));
+                    }
+                    self.effect_no += 1;
+                    self.effect_job = Some(start_effect(kind, p, *w, *h, px.clone(), canvas.effect_base(*id)));
+                }
+                canvas.queue_draw();
+            }
+            Action::EffectLevels => {
+                let k = self.frame_no;
+                self.frame_no += 1;
+                if k == 0 {
+                    for id in canvas.layers().iter().map(|l| l.id) {
+                        match canvas.effect_begin(id) {
+                            Some(snap) if snap.2.iter().any(|&p| p != 0) && snap.2.contains(&0) => {
+                                self.effect = Some((id, (snap.0, snap.1, std::sync::Arc::new(snap.2))));
+                                break;
+                            }
+                            Some(_) => {
+                                canvas.effect_finish(id, false);
+                            }
+                            None => {}
+                        }
+                    }
+                }
+                // Every 60 frames: at "fit" for 20 frames, then close up (a new preview there),
+                // then back at "fit".
+                let phase = k % 60;
+                if phase == 0 {
+                    canvas.bench_view(1.0, 0.5, 0.5);
+                } else if phase == 20 {
+                    canvas.bench_view(4.0 + (k / 60 % 3) as f64, 0.3 + 0.2 * (k / 60 % 3) as f64, 0.5);
+                } else if phase == 30 {
+                    if let Some((id, (w, h, px))) = self.effect.as_ref() {
+                        let kind = crate::effects::EffectKind::Gravity;
+                        let mut p = crate::effects::Params::defaults(kind.params());
+                        let n = (k / 60) as f64;
+                        p.set("direction", crate::effects::Value::Num((n * 67.0) % 360.0));
+                        p.set("amount", crate::effects::Value::Num(30.0 + (n * 23.0) % 70.0));
+                        if self.effect_job.is_none() {
+                            self.effect_job = Some(start_effect(kind, p, *w, *h, px.clone(), canvas.effect_base(*id)));
+                        }
+                    }
+                } else {
+                    canvas.queue_draw();
+                }
+                self.show_finished_effect(canvas);
+            }
+            Action::EffectZoom => {
+                let k = self.frame_no;
+                self.frame_no += 1;
+                if k == 0 {
+                    // (On the first layer that has something drawn on it.)
+                    for id in canvas.layers().iter().map(|l| l.id) {
+                        match canvas.effect_begin(id) {
+                            Some(snap) if snap.2.iter().any(|&p| p != 0) && snap.2.contains(&0) => {
+                                self.effect = Some((id, (snap.0, snap.1, std::sync::Arc::new(snap.2))));
+                                break;
+                            }
+                            Some(_) => {
+                                canvas.effect_finish(id, false);
+                            }
+                            None => {}
+                        }
+                    }
+                }
+                // A new preview every 20 frames for the first 2/3 of the run (like a slider being
+                // dragged), then the result is kept.
+                let total = (sc.seconds * if self.burst { UNCAPPED_HZ } else { self.refresh_hz }) as u64;
+                if let Some((id, (w, h, px))) = self.effect.as_ref() {
+                    if k.is_multiple_of(20) && k < total * 2 / 3 {
+                        let kind = crate::effects::EffectKind::Gravity;
+                        let mut p = crate::effects::Params::defaults(kind.params());
+                        let n = (k / 20) as f64;
+                        p.set("direction", crate::effects::Value::Num((n * 67.0) % 360.0));
+                        p.set("amount", crate::effects::Value::Num(30.0 + (n * 23.0) % 70.0));
+                        // (Every third preview treats white as empty: the whole layer turns opaque.)
+                        if (k / 20) % 3 == 2 {
+                            p.set("empty", crate::effects::Value::Index(1));
+                        }
+                        if self.effect_job.is_none() {
+                            self.effect_job = Some(start_effect(kind, p, *w, *h, px.clone(), canvas.effect_base(*id)));
+                        }
+                    } else if k == total * 2 / 3 {
+                        self.effect_job = None;
+                        canvas.effect_finish(*id, true);
+                        self.effect = None;
+                    }
+                }
+                self.show_finished_effect(canvas);
+                // Wheel bursts out and back in at moving points, with pans in between.
+                let (vw, vh) = (canvas.width() as f64, canvas.height() as f64);
+                let phase = k % 150;
+                let at = ((k / 150) as f64 * 1.7).sin() * 0.35 + 0.5;
+                if phase < 60 && phase.is_multiple_of(3) {
+                    canvas.bench_wheel(1.0, vw * at, vh * (1.0 - at));
+                } else if (60..90).contains(&phase) {
+                    let a = k as f64 * 0.21 + (k / 150) as f64;
+                    canvas.bench_pan_by(a.cos() * 37.0, a.sin() * 23.0);
+                } else if (90..150).contains(&phase) && phase.is_multiple_of(3) {
+                    canvas.bench_wheel(-1.0, vw * (1.0 - at), vh * at);
+                } else {
+                    canvas.queue_draw();
+                }
+            }
+            Action::Roll => {
+                canvas.bench_orient(t * 23.0, false, false);
+                canvas.bench_view(sc.zoom_rel, 0.5 + 0.1 * (t * 0.9).cos(), 0.5 + 0.1 * (t * 0.9).sin());
+            }
+            Action::Hover => {
+                let a = t * 3.0;
+                canvas.bench_hover(cx + a.cos() * w * 0.3, cy + (a * 1.3).sin() * h * 0.3);
+            }
+            Action::Pan => {
+                let a = t * 1.6;
+                canvas.bench_view(sc.zoom_rel, 0.5 + 0.18 * a.cos(), 0.5 + 0.18 * a.sin());
+            }
+            Action::Wheel(_) => {
+                // Bursts of wheel notches, out then back in (down to a small canvas: the
+                // background dims), every 0.12 s, around points that wander.
+                let k = (t / 0.12) as u64;
+                if k + 1 != self.frame_no {
+                    self.frame_no = k + 1; // (0 = none yet)
+                    let (vw, vh) = (canvas.width() as f64, canvas.height() as f64);
+                    let at = (k as f64 * 0.9).sin() * 0.25 + 0.5;
+                    let notches = if (k / 4).is_multiple_of(2) { -1.5 } else { 1.5 };
+                    canvas.bench_wheel(notches, vw * at, vh * (1.0 - at));
+                } else {
+                    canvas.queue_draw();
+                }
+            }
+            Action::ZoomLevels | Action::ZoomLevelsFull | Action::ZoomLevelsWarm => {
+                // Device scale 2^0.6 .. 2^-4.6 and back (a triangle in octaves), every 3 s:
+                // about 3.5 octaves a second, every level crossed twice per cycle.
+                let phase = (t / 3.0).fract();
+                let tri = 1.0 - (2.0 * phase - 1.0).abs(); // 0 -> 1 -> 0
+                let octave = 0.6 - 5.2 * tri;
+                let dpi = canvas.scale_factor().max(1) as f64;
+                let zoom = 2f64.powf(octave) / dpi;
+                canvas.bench_view(zoom / canvas.bench_fit().max(1e-9), 0.5 + 0.15 * (t * 0.9).sin(), 0.5 + 0.1 * (t * 0.6).cos());
+            }
+            Action::Zoom => {
+                // 1/4 .. 6x of fit, exponentially, a full cycle every 2 s.
+                let phase = (t * std::f64::consts::PI).sin();
+                let zoom = (phase * 1.6).exp() * sc.zoom_rel;
+                canvas.bench_view(zoom, 0.5 + 0.05 * (t * 0.7).sin(), 0.5);
+            }
+            Action::Stroke(..) | Action::StrokeEdge(..) | Action::StrokeLong(..) => {
+                // Strokes of 0.8 s with a short lift between them (a long one: all but the end).
+                let long = matches!(sc.action, Action::StrokeLong(..));
+                let len = if long { (sc.seconds * stretch() - 0.15).max(0.2) } else { 0.8 };
+                let cycle = if long { t } else { t % (len + 0.1) };
+                let path = |s: f64| {
+                    let k = self.stroke_no as f64 * 0.7;
+                    (
+                        cx + (s * 2.1 + k).sin() * w * 0.35,
+                        cy + (s * 3.3 + k * 1.3).cos() * h * 0.3,
+                        0.35 + 0.6 * (s * 5.0).sin().abs(),
+                    )
+                };
+                if cycle < len {
+                    if !self.pen_down {
+                        let (x, y, p) = path(t);
+                        canvas.bench_press(x, y, p);
+                        self.pen_down = true;
+                    } else {
+                        // The samples a tablet would have delivered since the last frame.
+                        let from = self.stroke_t;
+                        let mut samples = Vec::with_capacity(SAMPLES_PER_EVENT);
+                        for i in 1..=SAMPLES_PER_EVENT {
+                            let (x, y, p) = path(from + (t - from) * i as f64 / SAMPLES_PER_EVENT as f64);
+                            samples.push((x, y, Some(p)));
+                        }
+                        let us = canvas.bench_motion(&samples);
+                        self.pending_input_ms = Some(us as f32 / 1000.0);
+                    }
+                    self.stroke_t = t;
+                } else if self.pen_down {
+                    let us = canvas.bench_release();
+                    self.samples.release_ms.push(us as f32 / 1000.0);
+                    self.pen_down = false;
+                    self.stroke_no += 1;
+                }
+            }
+        }
+    }
+
+    /// Begins an effect preview on the first layer with both paint and empty pixels.
+    pub(super) fn begin_effect_on_painted_layer(&self, canvas: &InkCanvas) -> Option<(u64, (usize, usize, std::sync::Arc<Vec<u32>>))> {
+        for id in canvas.layers().iter().map(|l| l.id) {
+            match canvas.effect_begin(id) {
+                Some(snap) if snap.2.iter().any(|&p| p != 0) && snap.2.contains(&0) => {
+                    return Some((id, (snap.0, snap.1, std::sync::Arc::new(snap.2))));
+                }
+                Some(_) => {
+                    canvas.effect_finish(id, false);
+                }
+                None => {}
+            }
+        }
+        None
+    }
+
+    /// Shows a preview the worker has finished; the UI thread's cost of that is the scenario's
+    /// "input event" time.
+    pub(super) fn show_finished_effect(&mut self, canvas: &InkCanvas) {
+        let ready = self.effect_ready.take().or_else(|| self.effect_job.as_ref().and_then(|rx| rx.try_recv().ok()));
+        let Some((out, prepared, effect_ms)) = ready else { return };
+        self.effect_job = None;
+        self.samples.effect_ms.push(effect_ms);
+        let Some((id, _)) = self.effect.as_ref() else { return };
+        let started = std::time::Instant::now();
+        match prepared {
+            Some(prep) => canvas.effect_show_prepared(*id, prep, &out),
+            None => canvas.effect_show(*id, &out),
+        }
+        crate::effects::recycle(out);
+        self.pending_input_ms = Some(started.elapsed().as_secs_f32() * 1000.0);
+    }
+}

@@ -23,7 +23,11 @@ app/mod.rs 734L gtk The application: its window and wiring (`build_ui`), the fil
 app/size_card.rs 415L gtk The size card: pick a new canvas's width and height (Ctrl+Shift+N
 app/window.rs 143L gtk Window helpers: fullscreen, refresh rate, the title bar's north arrow
 backdrop.rs 954L gtk The living background behind the canvas: soft blobs in the drawing's
-bench.rs 2235L gtk Scripted benchmark: drives the real canvas on the real frame clock
+bench/drive.rs 634L gtk Driving a scenario frame by frame: the drawing it starts from, each
+bench/env.rs 282L gtk The machine and its environment: the settings a run is pinned to, where
+bench/mod.rs 540L gtk Scripted benchmark: drives the real canvas on the real frame clock
+bench/report.rs 466L gtk Results: finishing a scenario (its numbers, checks and screenshots)
+bench/scenarios.rs 343L gtk The scenarios: what each one does (its actions over time), their
 bench_stats.rs 1044L Benchmark results as data (GTK-free): the `results.tsv` the scripted
 blend.rs 573L The pixel maths of the brush engines: blend modes and quantising (the
 brush/dynamics.rs 516L Brush dynamics: what the pen does (sensors) shaping what the brush does
