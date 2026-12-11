@@ -316,7 +316,7 @@ impl Gpu {
             return;
         }
         let device = &self.ctx.device;
-        if self.target.as_ref().map_or(true, |t| (t.1, t.2) != (w, h)) {
+        if self.target.as_ref().is_none_or(|t| (t.1, t.2) != (w, h)) {
             let texture = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("inku backdrop"),
                 size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
@@ -520,8 +520,8 @@ impl Backdrop {
         // Each look parameter wanders slowly inside its range, on its own pace (50-170 s).
         let wander = |k: f64, lo: f32, hi: f32| {
             let (a, b) = (unit(k * 1.37), unit(k * 2.71));
-            let v = ((sec * std::f64::consts::TAU / (50.0 + 60.0 * a) + unit(k * 3.1) * 6.283 + seed * 0.9).sin()
-                + (sec * std::f64::consts::TAU / (80.0 + 90.0 * b) + unit(k * 4.9) * 6.283 + seed * 1.3).sin())
+            let v = ((sec * std::f64::consts::TAU / (50.0 + 60.0 * a) + unit(k * 3.1) * std::f64::consts::TAU + seed * 0.9).sin()
+                + (sec * std::f64::consts::TAU / (80.0 + 90.0 * b) + unit(k * 4.9) * std::f64::consts::TAU + seed * 1.3).sin())
                 / 4.0
                 + 0.5;
             lo + (hi - lo) * v as f32
@@ -807,7 +807,7 @@ fn palette_of(doc: &LayerStack) -> Option<Palette> {
 /// A small k-means in OKLab over premultiplied RGBA8 pixels; near-duplicate clusters merged.
 fn palette_from_rgba(px: &[u8]) -> Option<Palette> {
     let points: Vec<[f32; 3]> = px
-        .chunks_exact(4)
+        .as_chunks::<4>().0.iter()
         .filter(|p| p[3] >= 64)
         .map(|p| {
             let un = |c: u8| ((c as u32 * 255 + p[3] as u32 / 2) / p[3] as u32).min(255) as u8;
@@ -997,7 +997,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(2));
         };
         let ch = |p: &[u8], c: usize| (f16_to_f32(u16::from_le_bytes([p[2 * c], p[2 * c + 1]])) * 255.0) as u64;
-        let (r, g) = px.chunks_exact(8).fold((0u64, 0u64), |(r, g), p| (r + ch(p, 0), g + ch(p, 1)));
+        let (r, g) = px.as_chunks::<8>().0.iter().fold((0u64, 0u64), |(r, g), p| (r + ch(p, 0), g + ch(p, 1)));
         assert!(r > g * 3 / 2, "a red palette paints red: r {r} g {g}");
     }
 

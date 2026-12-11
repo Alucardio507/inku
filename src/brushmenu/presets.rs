@@ -135,11 +135,10 @@ impl Presets {
             me.delete.connect_clicked(move |_| {
                 let Some(me) = weak.upgrade() else { return };
                 let Some(name) = me.user_name() else { return };
-                if let Some(lib) = Library::for_tool(me.tool.get()) {
-                    if let Err(e) = lib.remove(&name) {
+                if let Some(lib) = Library::for_tool(me.tool.get())
+                    && let Err(e) = lib.remove(&name) {
                         crate::log::warn(format!("could not delete brush preset {name}: {e}"));
                     }
-                }
                 me.reload();
             });
         }
@@ -247,7 +246,8 @@ impl Presets {
         buttons.append(&cancel);
         buttons.append(&save);
         let body = gtk::Box::new(gtk::Orientation::Vertical, 10);
-        for m in [&body] {
+        {
+            let m = &body;
             m.set_margin_top(16);
             m.set_margin_bottom(16);
             m.set_margin_start(16);
@@ -280,11 +280,10 @@ impl Presets {
                     Some(Err(e)) => crate::log::warn(format!("could not save brush preset {name}: {e}")),
                     None => crate::log::warn("no data folder to save brush presets in"),
                 }
-                if let Some(me) = weak.upgrade() {
-                    if me.tool.get() == tool {
+                if let Some(me) = weak.upgrade()
+                    && me.tool.get() == tool {
                         me.reload();
                     }
-                }
                 window.close();
             });
         }

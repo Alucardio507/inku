@@ -311,7 +311,7 @@ pub(super) fn coverage(st: &BrushProgram, d: &Dab, size: i32, r: IRect, mask: &m
         // The mask is stored in normalized brush coordinates, so nearby pressure sizes reuse it.
         // Size buckets keep the one-time build proportional to the brush actually being used.
         let dim = mask_dim(size);
-        let stale = mask.as_ref().map_or(true, |m| {
+        let stale = mask.as_ref().is_none_or(|m| {
             m.dim != dim || m.roundness != st.roundness || m.hardness != st.hardness
         });
         if stale {

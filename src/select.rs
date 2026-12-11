@@ -4,6 +4,7 @@
 //!   * `Empty`: nothing selected in this tile (no memory),
 //!   * `Full`: all of it (no memory: the inside of a big lasso costs nothing),
 //!   * `Bits`: one bit per pixel (8 KB), only for tiles the lasso edge passes through.
+//!
 //! Select-all is a single flag. No selection at all (nothing selected anywhere) means
 //! "no restriction": painting works everywhere, as in any drawing program.
 //!
@@ -186,9 +187,7 @@ impl Selection {
         if !self.active && self.shapes.is_empty() {
             return;
         }
-        for t in &mut self.tiles {
-            *t = TileMask::Empty;
-        }
+        self.tiles.fill(TileMask::Empty);
         self.all = false;
         self.shapes.clear();
         self.contour.clear();
@@ -201,9 +200,7 @@ impl Selection {
         }
         self.all = true;
         self.shapes.clear();
-        for t in &mut self.tiles {
-            *t = TileMask::Full;
-        }
+        self.tiles.fill(TileMask::Full);
         let (w, h) = (self.w as f32, self.h as f32);
         self.contour = vec![vec![(0.0, 0.0), (w, 0.0), (w, h), (0.0, h), (0.0, 0.0)]];
         self.changed();
@@ -293,7 +290,7 @@ impl Selection {
         let mut added = false;
         for (i, row) in xs.iter_mut().enumerate() {
             row.sort_by(|a, b| a.total_cmp(b));
-            for pair in row.chunks_exact(2) {
+            for pair in row.as_chunks::<2>().0 {
                 let xa = ((pair[0] - 0.5).ceil() as i32).max(0);
                 let xb = ((pair[1] - 0.5).ceil() as i32).min(self.w);
                 if xa < xb {

@@ -497,11 +497,10 @@ impl DynamicsPage {
         }
         self.wet_targets.set_visible(ctx.tool != Tool::Eraser);
         self.target.set(target);
-        if let Some(b) = self.targets.get(TARGETS.iter().position(|(t, _, _)| *t == target).unwrap_or(0)) {
-            if !b.is_active() {
+        if let Some(b) = self.targets.get(TARGETS.iter().position(|(t, _, _)| *t == target).unwrap_or(0))
+            && !b.is_active() {
                 b.set_active(true);
             }
-        }
         let (_, applies_now) = applies(target, ctx.tool, o);
         let b = binding(&o.dynamics, target);
         let name = TARGETS.iter().find(|(t, _, _)| *t == target).map_or("", |(_, l, _)| l);
@@ -539,11 +538,10 @@ impl DynamicsPage {
         self.hi_caption.set_text(ends.1);
         let Some(input) = input else { return };
         let k = sensor_index(input.sensor);
-        if let Some(b) = self.sensors.get(k) {
-            if !b.is_active() {
+        if let Some(b) = self.sensors.get(k)
+            && !b.is_active() {
                 b.set_active(true);
             }
-        }
         match param(input.sensor) {
             Some((p, v)) => {
                 self.param_row.set_sensitive(true);

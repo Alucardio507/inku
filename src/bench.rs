@@ -743,11 +743,10 @@ impl Run {
 
     /// Advance the scripted action to time `t` seconds into the scenario.
     fn step(&mut self, canvas: &InkCanvas, sc: &Scenario, t: f64) {
-        if self.samples.steps % 16 == 0 {
-            if let Some(now) = crate::perf::process_vram_bytes() {
+        if self.samples.steps.is_multiple_of(16)
+            && let Some(now) = crate::perf::process_vram_bytes() {
                 self.samples.vram_peak = Some(self.samples.vram_peak.unwrap_or(0).max(now));
             }
-        }
         self.samples.steps += 1;
         let (w, h) = (canvas.width() as f64, canvas.height() as f64);
         let (cx, cy) = (w * 0.5, h * 0.5);
@@ -901,7 +900,7 @@ impl Run {
                 if k == 0 {
                     for id in canvas.layers().iter().map(|l| l.id) {
                         match canvas.effect_begin(id) {
-                            Some(snap) if snap.2.iter().any(|&p| p != 0) && snap.2.iter().any(|&p| p == 0) => {
+                            Some(snap) if snap.2.iter().any(|&p| p != 0) && snap.2.contains(&0) => {
                                 self.effect = Some((id, (snap.0, snap.1, std::sync::Arc::new(snap.2))));
                                 break;
                             }
@@ -942,7 +941,7 @@ impl Run {
                     // (On the first layer that has something drawn on it.)
                     for id in canvas.layers().iter().map(|l| l.id) {
                         match canvas.effect_begin(id) {
-                            Some(snap) if snap.2.iter().any(|&p| p != 0) && snap.2.iter().any(|&p| p == 0) => {
+                            Some(snap) if snap.2.iter().any(|&p| p != 0) && snap.2.contains(&0) => {
                                 self.effect = Some((id, (snap.0, snap.1, std::sync::Arc::new(snap.2))));
                                 break;
                             }
@@ -957,7 +956,7 @@ impl Run {
                 // dragged), then the result is kept.
                 let total = (sc.seconds * if self.burst { UNCAPPED_HZ } else { self.refresh_hz }) as u64;
                 if let Some((id, (w, h, px))) = self.effect.as_ref() {
-                    if k % 20 == 0 && k < total * 2 / 3 {
+                    if k.is_multiple_of(20) && k < total * 2 / 3 {
                         let kind = crate::effects::EffectKind::Gravity;
                         let mut p = crate::effects::Params::defaults(kind.params());
                         let n = (k / 20) as f64;
@@ -981,12 +980,12 @@ impl Run {
                 let (vw, vh) = (canvas.width() as f64, canvas.height() as f64);
                 let phase = k % 150;
                 let at = ((k / 150) as f64 * 1.7).sin() * 0.35 + 0.5;
-                if phase < 60 && phase % 3 == 0 {
+                if phase < 60 && phase.is_multiple_of(3) {
                     canvas.bench_wheel(1.0, vw * at, vh * (1.0 - at));
                 } else if (60..90).contains(&phase) {
                     let a = k as f64 * 0.21 + (k / 150) as f64;
                     canvas.bench_pan_by(a.cos() * 37.0, a.sin() * 23.0);
-                } else if (90..150).contains(&phase) && phase % 3 == 0 {
+                } else if (90..150).contains(&phase) && phase.is_multiple_of(3) {
                     canvas.bench_wheel(-1.0, vw * (1.0 - at), vh * at);
                 } else {
                     canvas.queue_draw();
@@ -1012,7 +1011,7 @@ impl Run {
                     self.frame_no = k + 1; // (0 = none yet)
                     let (vw, vh) = (canvas.width() as f64, canvas.height() as f64);
                     let at = (k as f64 * 0.9).sin() * 0.25 + 0.5;
-                    let notches = if (k / 4) % 2 == 0 { -1.5 } else { 1.5 };
+                    let notches = if (k / 4).is_multiple_of(2) { -1.5 } else { 1.5 };
                     canvas.bench_wheel(notches, vw * at, vh * (1.0 - at));
                 } else {
                     canvas.queue_draw();
@@ -1092,7 +1091,7 @@ impl Run {
                 v.sort_by(|a, b| a.total_cmp(b));
                 // (An even count averages the middle two: never the better of two runs.)
                 let n = v.len();
-                let median = if n % 2 == 0 { (v[n / 2 - 1] + v[n / 2]) * 0.5 } else { v[n / 2] };
+                let median = if n.is_multiple_of(2) { (v[n / 2 - 1] + v[n / 2]) * 0.5 } else { v[n / 2] };
                 format!("{median:7.1} [{:6.1} ..{:6.1}]", v[0], v[n - 1])
             };
             let _ = writeln!(
@@ -1110,7 +1109,7 @@ impl Run {
     fn begin_effect_on_painted_layer(&self, canvas: &InkCanvas) -> Option<(u64, (usize, usize, std::sync::Arc<Vec<u32>>))> {
         for id in canvas.layers().iter().map(|l| l.id) {
             match canvas.effect_begin(id) {
-                Some(snap) if snap.2.iter().any(|&p| p != 0) && snap.2.iter().any(|&p| p == 0) => {
+                Some(snap) if snap.2.iter().any(|&p| p != 0) && snap.2.contains(&0) => {
                     return Some((id, (snap.0, snap.1, std::sync::Arc::new(snap.2))));
                 }
                 Some(_) => {

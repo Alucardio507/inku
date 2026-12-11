@@ -113,7 +113,7 @@ fn diff_patch(d: &Diff) -> Option<Patch> {
                 let a = (y * TILE + r.x0) as usize;
                 d.pix[a..a + w].iter().any(|&p| p != 0)
             });
-            changed.then(|| Patch { tile: d.idx, r, data: None })
+            changed.then_some(Patch { tile: d.idx, r, data: None })
         }
         Backup::Copy(before) => {
             let mut data = Vec::with_capacity(w * h);
@@ -727,7 +727,7 @@ fn zeroed_bytes(len: usize, purpose: &str) -> Result<Vec<u8>, String> {
 }
 
 fn snapshot_layer_is_blank(layer: &LayerSnapshot) -> bool {
-    layer.tiles.iter().all(|tile| tile.as_ref().map_or(true, |pixels| pixels.iter().all(|&p| p == 0)))
+    layer.tiles.iter().all(|tile| tile.as_ref().is_none_or(|pixels| pixels.iter().all(|&p| p == 0)))
 }
 
 fn snapshot_layer_rgba(w: u32, h: u32, layer: &LayerSnapshot) -> Result<Vec<u8>, String> {
@@ -771,7 +771,7 @@ fn composite_snapshot_rgba(w: u32, h: u32, layers: &[LayerSnapshot]) -> Result<V
         tiles: Vec<Option<&'a [u32]>>,
     }
     let visible: Vec<CompositeLayer<'_>> = layers.iter().filter(|layer| layer.visible).map(|layer| CompositeLayer {
-        opacity: layer.opacity as f64,
+        opacity: layer.opacity,
         tiles: layer.tiles.iter().map(|tile| tile.as_ref().map(|p| p.as_slice())).collect(),
     }).collect();
     let tw = w.div_ceil(TILE as usize) as i32;
@@ -1081,7 +1081,7 @@ impl Doc {
                     work.push((Arc::make_mut(pix).as_mut_slice(), backup, *local));
                 }
             }
-            par_each(&mut work, |(pix, backup, local)| write_rows(pix, *backup, *local, ink));
+            par_each(&mut work, |(pix, backup, local)| write_rows(pix, backup, *local, ink));
         } else {
             for (idx, local) in &jobs {
                 if let Some(t) = self.tiles[*idx].as_deref_mut() {
@@ -1545,7 +1545,7 @@ impl Doc {
         // The lifted bitmap, the history copy of the hole it leaves and the copy a clipboard or
         // preview makes: refuse before allocating if the machine cannot hold about three of them.
         if available_memory_bytes().is_some_and(|free| (bw * bh) as u64 * 4 * 3 > free) {
-            crate::log::note(format!("transform lift refused: {} MP needs about {} MB, not enough free memory", bw * bh / 1_000_000, bw * bh * 12 >> 20));
+            crate::log::note(format!("transform lift refused: {} MP needs about {} MB, not enough free memory", bw * bh / 1_000_000, (bw * bh * 12) >> 20));
             return Err(LiftError::TooLarge);
         }
         let (bw, bh) = (bw as usize, bh as usize);
@@ -2043,7 +2043,7 @@ impl Doc {
                     }
                 }
                 let dst = (py as usize * out_w as usize + px as usize) * 4;
-                let count = (SAMPLES * SAMPLES) as u32;
+                let count = SAMPLES * SAMPLES;
                 for k in 0..4 {
                     out[dst + k] = ((sum[k] + count / 2) / count) as u8;
                 }
@@ -3598,7 +3598,7 @@ pub fn data_from_pixels(w: i32, h: i32, ch: usize, px: &[u8]) -> DocData {
     assert!((1..=4).contains(&ch), "unsupported channel count");
     assert_eq!(px.len(), w as usize * h as usize * ch);
     let (tw, th) = ((w + TILE - 1) / TILE, (h + TILE - 1) / TILE);
-    let n = (tw * th) as i32;
+    let n = tw * th;
     let mut slots: Vec<(i32, Option<Vec<u32>>)> = (0..n).map(|i| (i, None)).collect();
     // Dynamic scheduling: all-paper tiles finish instantly, dense ones take a while.
     par_each(&mut slots, |(i, slot)| *slot = build_tile(*i % tw, *i / tw, w, h, ch, px));
@@ -4159,7 +4159,7 @@ mod tests {
     fn rgb_and_rgba_inputs_build_identical_tiles() {
         let (w, h) = (300usize, 260usize);
         let rgb: Vec<u8> = (0..w * h * 3).map(|i| (i * 7 % 251) as u8).collect();
-        let rgba: Vec<u8> = rgb.chunks_exact(3).flat_map(|c| [c[0], c[1], c[2], 255]).collect();
+        let rgba: Vec<u8> = rgb.as_chunks::<3>().0.iter().flat_map(|c| [c[0], c[1], c[2], 255]).collect();
         let a = data_from_pixels(w as i32, h as i32, 3, &rgb);
         let b = data_from_rgba(w as i32, h as i32, &rgba);
         assert_eq!(a.tiles, b.tiles);

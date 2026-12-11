@@ -413,8 +413,8 @@ mod tests {
     fn default_and_power_curves_are_the_plain_formulas() {
         // Bit for bit what the brush computed before dynamics existed.
         for p in [0.0, 0.13, 0.5, 0.77, 1.0, 1.4, -0.2] {
-            assert_eq!(Curve::Default.eval(p, 1.4), (p as f64).clamp(0.0, 1.0).powf(1.4));
-            assert_eq!(Curve::Linear.eval(p, 1.4), (p as f64).clamp(0.0, 1.0));
+            assert_eq!(Curve::Default.eval(p, 1.4), p.clamp(0.0, 1.0).powf(1.4));
+            assert_eq!(Curve::Linear.eval(p, 1.4), p.clamp(0.0, 1.0));
         }
         let b = Dynamics::default().opacity;
         let s = Sample::at(0.3);

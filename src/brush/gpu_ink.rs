@@ -846,7 +846,7 @@ impl GpuContext {
     /// The supersampled R8 mask for a shape, generated on the GPU the first time it is needed and
     /// cached across strokes. The generating dispatch is queued ahead of whatever uses the mask.
     fn mask_buffer(&self, dim: u32, roundness: f64, hardness: f64) -> Option<Arc<wgpu::Buffer>> {
-        if dim == 0 || dim > MAX_MASK_DIM || dim % 2 != 0 {
+        if dim == 0 || dim > MAX_MASK_DIM || !dim.is_multiple_of(2) {
             return None;
         }
         let key = (dim, roundness.to_bits(), hardness.to_bits());
@@ -893,11 +893,10 @@ impl GpuContext {
         }
         self.queue.submit([encoder.finish()]);
 
-        if cache.entries.len() >= MASK_CACHE_ENTRIES {
-            if let Some(oldest) = cache.entries.iter().enumerate().min_by_key(|(_, e)| e.used).map(|(i, _)| i) {
+        if cache.entries.len() >= MASK_CACHE_ENTRIES
+            && let Some(oldest) = cache.entries.iter().enumerate().min_by_key(|(_, e)| e.used).map(|(i, _)| i) {
                 cache.entries.swap_remove(oldest);
             }
-        }
         cache.entries.push(MaskEntry { key, used: tick, buffer: buffer.clone() });
         Some(buffer)
     }
@@ -1149,7 +1148,7 @@ impl GpuBrushEngine {
         if dabs.is_empty() {
             return Err(());
         }
-        let max_groups = self.context.device.limits().max_compute_workgroups_per_dimension as u32;
+        let max_groups = self.context.device.limits().max_compute_workgroups_per_dimension;
         for chunk in chunks {
             let (w, h) = chunk_size(chunk);
             if w == 0
@@ -1174,7 +1173,7 @@ impl GpuBrushEngine {
             }
         }
 
-        let dab_bytes = (dabs.len() * std::mem::size_of::<GpuDab>()) as u64;
+        let dab_bytes = std::mem::size_of_val(dabs) as u64;
         self.ensure_work(dab_bytes, 0, 0);
         let context = self.context.clone();
         context.queue.write_buffer(&self.dabs_buffer, 0, bytemuck::cast_slice(dabs));

@@ -1015,9 +1015,8 @@ fn run_preview(s: &Rc<Session>) {
             Ok(Err(message)) if message != "cancelled" => {
                 if !s.finishing.get() { s.canvas.notice("The effect failed; nothing was changed"); }
             }
-            Err(_) => {
-                if !s.finishing.get() { s.canvas.notice("The effect worker failed; nothing was changed"); }
-            }
+            Err(_)
+                if !s.finishing.get() => { s.canvas.notice("The effect worker failed; nothing was changed"); }
             _ => {}
         }
         run_preview(&s); // settings changed while it was working: go again
@@ -1437,7 +1436,7 @@ fn open_inner(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64,
             let Some(s) = weak.upgrade() else { return glib::Propagation::Proceed };
             // (While the effect list is open, its keys are its own.)
             let in_menu = gtk::prelude::GtkWindowExt::focus(&s.window)
-                .map_or(false, |f| f.ancestor(gtk::Popover::static_type()).is_some());
+                .is_some_and(|f| f.ancestor(gtk::Popover::static_type()).is_some());
             if in_menu {
                 return glib::Propagation::Proceed;
             }
@@ -1448,7 +1447,7 @@ fn open_inner(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64,
                 }
                 gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::ISO_Enter => {
                     // Enter in a number box confirms the number, not the effect.
-                    if gtk::prelude::GtkWindowExt::focus(&s.window).map_or(false, |f| f.is::<gtk::Text>()) {
+                    if gtk::prelude::GtkWindowExt::focus(&s.window).is_some_and(|f| f.is::<gtk::Text>()) {
                         return glib::Propagation::Proceed;
                     }
                     end(&s, true);

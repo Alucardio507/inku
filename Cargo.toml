@@ -53,3 +53,11 @@ lto = "fat"
 codegen-units = 1
 # No `panic = "abort"`: a panic in the save/load worker thread must be reported
 # as an error dialog, not take the whole app (and the unsaved drawing) down.
+
+# `cargo clippy --all-targets` is kept warning-free. These style lints are off on purpose: the pixel
+# kernels index several arrays in step (mirroring their WGSL twins), take buffers + sizes as
+# arguments, and keep one-off callback/cache types inline where they are used.
+[lints.clippy]
+needless_range_loop = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"

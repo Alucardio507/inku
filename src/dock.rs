@@ -2095,12 +2095,11 @@ impl Inner {
         menu.add_controller(menu_hover);
         let weak = Rc::downgrade(self);
         menu.connect_closed(move |_| {
-            if let Some(me) = weak.upgrade() {
-                if me.layer_hover_count.get() == 0 {
+            if let Some(me) = weak.upgrade()
+                && me.layer_hover_count.get() == 0 {
                     // The menu no longer protects the parent; resume the normal hover timeout.
                     me.layer_hover_leave();
                 }
-            }
         });
         // When the context menu closes under the pointer, it is now effectively over this row.
         // Tracking the row too cancels the pending close even on GTK versions that do not emit
@@ -2287,19 +2286,17 @@ impl Inner {
         motion.set_propagation_phase(gtk::PropagationPhase::Capture);
         let weak = Rc::downgrade(self);
         motion.connect_enter(move |c, x, y| {
-            if let Some(me) = weak.upgrade() {
-                if me.accept_pointer(c) {
+            if let Some(me) = weak.upgrade()
+                && me.accept_pointer(c) {
                     me.moved(x, y);
                 }
-            }
         });
         let weak = Rc::downgrade(self);
         motion.connect_motion(move |c, x, y| {
-            if let Some(me) = weak.upgrade() {
-                if me.accept_pointer(c) {
+            if let Some(me) = weak.upgrade()
+                && me.accept_pointer(c) {
                     me.moved(x, y);
                 }
-            }
         });
         let weak = Rc::downgrade(self);
         motion.connect_leave(move |c| {
@@ -2327,11 +2324,10 @@ impl Inner {
             let Some(me) = weak.upgrade() else { return glib::Propagation::Proceed };
             // Which end of the pen is near: over the dock the canvas never hears of it, but the
             // sliders must edit the eraser while the eraser end is the one in use.
-            if matches!(ev.event_type(), E::MotionNotify | E::EnterNotify | E::ProximityIn | E::ButtonPress) {
-                if let Some(tool) = ev.device_tool() {
+            if matches!(ev.event_type(), E::MotionNotify | E::EnterNotify | E::ProximityIn | E::ButtonPress)
+                && let Some(tool) = ev.device_tool() {
                     me.canvas.set_pen_eraser(tool.tool_type() == gdk::DeviceToolType::Eraser);
                 }
-            }
             match ev.event_type() {
                 E::ButtonPress | E::TouchBegin => {
                     let on_panel = me.pointer.get().is_some_and(|p| me.over_panel(p));

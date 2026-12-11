@@ -1428,7 +1428,7 @@ async fn pick_save_path(app: &Rc<App>) -> Result<Option<PathBuf>, String> {
 
     // Always end up with a .jxl file; if we had to add the extension, the file chooser's own
     // "replace existing file?" question was about a different name, so ask again.
-    if path.extension().map_or(true, |e| !e.eq_ignore_ascii_case("jxl")) {
+    if path.extension().is_none_or(|e| !e.eq_ignore_ascii_case("jxl")) {
         let mut s = path.into_os_string();
         s.push(".jxl");
         path = PathBuf::from(s);
@@ -2198,7 +2198,7 @@ fn build_ui(gtk_app: &gtk::Application) {
         file_status,
         busy: Cell::new(false),
         force_close: Cell::new(false),
-        last_dir: RefCell::new(settings::last_save_folder().filter(|path| path.is_dir()).map(|path| gio::File::for_path(path))),
+        last_dir: RefCell::new(settings::last_save_folder().filter(|path| path.is_dir()).map(gio::File::for_path)),
         save_folder: RefCell::new(None),
         quick_saving: Cell::new(false),
         save_again: Cell::new(false),

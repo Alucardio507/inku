@@ -117,13 +117,12 @@ impl CurveEditor {
                     return;
                 }
                 let pts = as_points(me.curve.get(), me.gamma.get());
-                if let Some(i) = me.nearest(&pts, x, y) {
-                    if pts.len() > 2 {
+                if let Some(i) = me.nearest(&pts, x, y)
+                    && pts.len() > 2 {
                         let mut v = pts;
                         v.remove(i);
                         me.change(&v);
                     }
-                }
             });
         }
         me.area.add_controller(click);

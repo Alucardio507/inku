@@ -13,6 +13,7 @@
 //!     drop of white in black still shows;
 //!   * whites scatter strongly (`WHITE_SCATTER`: S grows with the white in a colour), so white
 //!     lightens a colour as white paint does (red + white is pink) instead of barely tinting it.
+//!
 //! A colour mixed with itself is itself, and the ends of a mix are exactly its two colours (what
 //! the spectrum cannot hold of a colour is carried along beside it: `Pigment::rest`).
 //!
@@ -43,7 +44,7 @@ pub(crate) const BASIS: [[f32; 3]; BANDS] = [
 /// A reflectance spectrum to linear sRGB (rows: r, g, b; each sums to 1).
 pub(crate) const PROJ: [[f32; BANDS]; 3] = [
     [0.0008019, 0.0189984, 0.0416618, -0.0012773, -0.0452702, -0.0979798, -0.1399446, -0.0868482, 0.0666324, 0.2548549, 0.3797474, 0.3403374, 0.1872056, 0.0650687, 0.0141810, 0.0018306],
-    [-0.0012417, -0.0195612, -0.0473419, -0.0194145, 0.0388185, 0.1229159, 0.2487131, 0.2990283, 0.2514838, 0.1468220, 0.0328836, -0.0248942, -0.0220772, -0.0065463, -0.0000991, 0.0005110],
+    [-0.0012417, -0.0195612, -0.0473419, -0.0194145, 0.0388185, 0.1229159, 0.2487131, 0.2990283, 0.2514838, 0.146822, 0.0328836, -0.0248942, -0.0220772, -0.0065463, -0.0000991, 0.0005110],
     [0.0134123, 0.1444259, 0.3836528, 0.3674597, 0.1729767, 0.0457000, -0.0103733, -0.0326517, -0.0342110, -0.0261975, -0.0146530, -0.0059684, -0.0021774, -0.0009055, -0.0003725, -0.0001172],
 ];
 

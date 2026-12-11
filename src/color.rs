@@ -720,11 +720,10 @@ impl Picker {
         for (i, (button, area)) in me.recent_btns.iter().enumerate() {
             let weak = Rc::downgrade(&me);
             area.set_draw_func(move |_, cr, w, h| {
-                if let Some(me) = weak.upgrade() {
-                    if let Some(&c) = me.recent.borrow().get(i) {
+                if let Some(me) = weak.upgrade()
+                    && let Some(&c) = me.recent.borrow().get(i) {
                         swatch(cr, w as f64, h as f64, w.min(h) as f64 * 0.5, c);
                     }
-                }
             });
             let weak = Rc::downgrade(&me);
             button.connect_clicked(move |_| {
@@ -922,11 +921,10 @@ impl Picker {
         self.change_gen.set(generation);
         let weak = Rc::downgrade(self);
         glib::timeout_add_local_once(std::time::Duration::from_millis(CHANGE_SETTLE_MS), move || {
-            if let Some(me) = weak.upgrade() {
-                if me.change_gen.get() == generation && !me.held.get() && !me.pending.get() {
+            if let Some(me) = weak.upgrade()
+                && me.change_gen.get() == generation && !me.held.get() && !me.pending.get() {
                     me.end_change();
                 }
-            }
         });
     }
 
@@ -1126,7 +1124,7 @@ impl Picker {
         };
         let _ = cr.save();
         bar(cr);
-        let _ = cr.clip();
+        cr.clip();
         let start = x0 - r;
         let n = (((x1 + r) - start) / 2.0).ceil().max(1.0) as i32;
         let step = ((x1 + r) - start) / n as f64;
@@ -1501,7 +1499,7 @@ const FADE_IN_US: i64 = 110_000;
 
 thread_local! {
     /// The window's one wheel panel, for colour buttons elsewhere (`ColourButton`).
-    static SHARED: RefCell<std::rc::Weak<ColorPopover>> = RefCell::new(std::rc::Weak::new());
+    static SHARED: RefCell<std::rc::Weak<ColorPopover>> = const { RefCell::new(std::rc::Weak::new()) };
 }
 
 /// The wheel panel of the window, once there is one.
@@ -1903,11 +1901,10 @@ impl ColourButton {
 
     /// Show `c` (and tell the listeners, if it is a change); an open wheel follows.
     pub fn set_colour(&self, c: Rgb) {
-        if self.apply(c) {
-            if let Some(wheel) = shared().filter(|w| w.editing(self.id)) {
+        if self.apply(c)
+            && let Some(wheel) = shared().filter(|w| w.editing(self.id)) {
                 wheel.sync();
             }
-        }
     }
 
     /// Run `f` with the new colour whenever it changes.

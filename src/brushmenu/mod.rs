@@ -4,10 +4,10 @@
 //! brush on top (a short stroke drawn by the real engines, `brush::preview`), the preset library
 //! (`presets`), and the settings on four pages:
 //!   * `tip`       the footprint: shape or image, roundness, hardness, aspect, direction, spacing,
-//!                 paper grain
+//!     paper grain
 //!   * `paint`     how paint lands: blend mode, flow, wet ink and the wet paint's settings
 //!   * `dynamics`  what follows the pen: each target (size, opacity...) with its sensors and the
-//!                 curve each one goes through (`curve`)
+//!     curve each one goes through (`curve`)
 //!   * `stroke`    how the stroke follows the pen: smooth curves, the stabiliser
 //!
 //! Every control changes the preset through one `Edit` callback, which stores it, hands it to the
@@ -265,11 +265,10 @@ impl BrushMenu {
         for (button, (name, _)) in self.pages.iter().zip(PAGES) {
             let weak = weak.clone();
             button.connect_toggled(move |b| {
-                if b.is_active() {
-                    if let Some(me) = weak.upgrade() {
+                if b.is_active()
+                    && let Some(me) = weak.upgrade() {
                         me.stack.set_visible_child_name(name);
                     }
-                }
             });
         }
         self.pages[0].set_active(true);

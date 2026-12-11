@@ -302,8 +302,8 @@ impl BrushPreset {
     }
 
     /// The preset as one line of RON (what the settings file stores).
-    pub fn to_ron(&self) -> String {
-        ron::to_string(self).unwrap_or_default()
+    pub fn to_ron(self) -> String {
+        ron::to_string(&self).unwrap_or_default()
     }
 
     /// A preset from RON, made safe; an error says what is wrong with the text.

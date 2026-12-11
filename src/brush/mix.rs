@@ -135,6 +135,7 @@ impl MixSpace {
 
     /// The working colour back as a premultiplied pixel on the 0..=255 scale (not yet rounded).
     #[inline]
+    #[allow(clippy::wrong_self_convention)] // the inverse of `to_work`, on the mix space
     pub fn from_work(self, w: [f32; 4]) -> [f32; 4] {
         let a = w[3].clamp(0.0, 1.0);
         if self == MixSpace::Standard {

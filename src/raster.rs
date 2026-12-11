@@ -418,7 +418,7 @@ mod tests {
         let mut b = RoundBrush::new(1.0);
         let mut spans = Vec::new();
         b.sweep(None, IRect::square(2.0, 2.0, 30), 50, 50, &mut spans);
-        assert!(spans.iter().all(|&(y, x0, x1)| y >= 0 && y < 50 && x0 >= 0 && x1 <= 50 && x0 < x1));
+        assert!(spans.iter().all(|&(y, x0, x1)| (0..50).contains(&y) && x0 >= 0 && x1 <= 50 && x0 < x1));
         assert!(covered(&spans, 0, 0) || covered(&spans, 5, 5));
     }
 

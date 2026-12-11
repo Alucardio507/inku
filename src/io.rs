@@ -19,6 +19,7 @@
 //!   3. write to a temporary file next to the target, fsync it
 //!   4. read the temporary file back and compare it byte for byte
 //!   5. atomically rename it over the target (the old file stays intact until this instant)
+//!
 //! Any failure removes the temporary file and reports an error; the target is untouched.
 
 use crate::doc::{data_from_pixels, DocData, LayerData, Snapshot, SnapshotSource, StackData};
@@ -304,7 +305,7 @@ fn px_at(d: &Decoded, i: usize) -> ([u8; 3], u8) {
 /// Is the decoded image exactly `rgb` (opaque RGB8)?
 fn same_picture(rgb: &[u8], d: &Decoded) -> bool {
     let n = rgb.len() / 3;
-    if rgb.len() % 3 != 0 || d.pixels.data().len() != n * d.channels {
+    if !rgb.len().is_multiple_of(3) || d.pixels.data().len() != n * d.channels {
         return false;
     }
     if d.channels == 3 {
@@ -325,14 +326,14 @@ fn all_pixels(n: usize, check: impl Fn(usize) -> bool + Sync) -> bool {
     let ranges: Vec<(usize, usize)> = (0..n.div_ceil(PAR_PIXELS))
         .map(|c| (c * PAR_PIXELS, ((c + 1) * PAR_PIXELS).min(n)))
         .collect();
-    crate::compute::par_map(&ranges, |&(a, b)| (a..b).all(|i| check(i))).into_iter().all(|ok| ok)
+    crate::compute::par_map(&ranges, |&(a, b)| (a..b).all(&check)).into_iter().all(|ok| ok)
 }
 
 /// Do the decoded colours and alpha (`None` = opaque) make exactly `src` (straight RGBA8)?
 /// The colour under a fully transparent pixel does not count: nothing can see it.
 fn same_layer(src: &[u8], colours: &Decoded, alpha: Option<&Decoded>) -> bool {
     let n = src.len() / 4;
-    if src.len() % 4 != 0 || colours.pixels.data().len() != n * colours.channels {
+    if !src.len().is_multiple_of(4) || colours.pixels.data().len() != n * colours.channels {
         return false;
     }
     if alpha.is_some_and(|a| a.pixels.data().len() != n * a.channels) {
@@ -351,7 +352,7 @@ fn over_white(rgba: &[u8]) -> Vec<u8> {
     let mut out = vec![0u8; rgba.len() / 4 * 3];
     crate::compute::par_chunks(&mut out, PAR_PIXELS * 3, |chunk, dst| {
         let first = chunk * PAR_PIXELS;
-        for (k, o) in dst.chunks_exact_mut(3).enumerate() {
+        for (k, o) in dst.as_chunks_mut::<3>().0.iter_mut().enumerate() {
             let p = &rgba[(first + k) * 4..(first + k) * 4 + 4];
             match p[3] {
                 255 => o.copy_from_slice(&p[..3]),
@@ -377,7 +378,7 @@ fn split_layer(rgba: &[u8]) -> (Vec<u8>, Option<Vec<u8>>) {
     crate::compute::par_chunks(&mut rgb, PAR_PIXELS * 3, |chunk, dst| {
         let first = chunk * PAR_PIXELS;
         let mut opaque = true;
-        for (k, o) in dst.chunks_exact_mut(3).enumerate() {
+        for (k, o) in dst.as_chunks_mut::<3>().0.iter_mut().enumerate() {
             let p = &rgba[(first + k) * 4..(first + k) * 4 + 4];
             if p[3] != 0 {
                 o.copy_from_slice(&p[..3]); // (already zero where nothing shows)
@@ -554,10 +555,9 @@ fn fingerprint(px: &[u8]) -> u64 {
     let ranges: Vec<(usize, usize)> = (0..px.len().div_ceil(PART)).map(|c| (c * PART, ((c + 1) * PART).min(px.len()))).collect();
     let parts = crate::compute::par_map(&ranges, |&(a, b)| {
         let mut h = 0x9E37_79B9_7F4A_7C15u64 ^ a as u64;
-        let words = px[a..b].chunks_exact(8);
-        let rest = words.remainder();
+        let (words, rest) = px[a..b].as_chunks::<8>();
         for w in words {
-            h = (h ^ u64::from_le_bytes(w.try_into().unwrap())).wrapping_mul(0xFF51_AFD7_ED55_8CCD).rotate_left(31);
+            h = (h ^ u64::from_le_bytes(*w)).wrapping_mul(0xFF51_AFD7_ED55_8CCD).rotate_left(31);
         }
         for &byte in rest {
             h = (h ^ byte as u64).wrapping_mul(0xC4CE_B9FE_1A85_EC53);
@@ -572,7 +572,7 @@ fn blobs_match(blob: &Blobs, px: &[u8], w: u32, h: u32) -> Result<bool, String> 
     let (c, a) = decode_pair(&blob.colours, &blob.alpha);
     let c = c?;
     let a = a.transpose()?;
-    Ok((c.w, c.h) == (w, h) && a.as_ref().map_or(true, |a| (a.w, a.h) == (w, h)) && same_layer(px, &c, a.as_ref()))
+    Ok((c.w, c.h) == (w, h) && a.as_ref().is_none_or(|a| (a.w, a.h) == (w, h)) && same_layer(px, &c, a.as_ref()))
 }
 
 struct Reader<'a> {
@@ -838,11 +838,10 @@ fn replace_with_temp(target: &Path, tmp: &Path) -> Result<(), String> {
 /// Best-effort directory sync after the generation-checked rename. Keep this potentially slower
 /// filesystem operation outside the save-registry lock so a new UI request is not held up by it.
 fn sync_parent_directory(target: &Path) {
-    if let Some(dir) = target.parent() {
-        if let Ok(d) = fs::File::open(dir) {
+    if let Some(dir) = target.parent()
+        && let Ok(d) = fs::File::open(dir) {
             let _ = d.sync_all();
         }
-    }
 }
 
 /// Encode the drawing and its layers as lossless JPEG XL, verify the result, and write it to
@@ -1207,7 +1206,7 @@ fn read_layers(payload: &[u8], progress: &Progress) -> Result<StackData, String>
                 let mut rgba = vec![0u8; n * 4];
                 crate::compute::par_chunks(&mut rgba, PAR_PIXELS * 4, |chunk, dst| {
                     let first = chunk * PAR_PIXELS;
-                    for (k, o) in dst.chunks_exact_mut(4).enumerate() {
+                    for (k, o) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                         o[..3].copy_from_slice(&px_at(&c, first + k).0);
                         o[3] = px_at(&a, first + k).0[0];
                     }
@@ -1453,7 +1452,7 @@ mod tests {
         assert!(loaded.warning.is_none());
         let snap = LayerStack::from_data(loaded.data).snapshot();
         assert_eq!(snap.layers.len(), 1);
-        let expected: Vec<u8> = flat.chunks_exact(3).flat_map(|c| [c[0], c[1], c[2], 255]).collect();
+        let expected: Vec<u8> = flat.as_chunks::<3>().0.iter().flat_map(|c| [c[0], c[1], c[2], 255]).collect();
         assert_eq!(snap.composite.data(), expected);
     }
 
@@ -1470,7 +1469,7 @@ mod tests {
     fn saving_again_after_an_edit_and_after_an_open_round_trips() {
         let (w, h) = (130, 90);
         let layers = |edit: u32| vec![
-            ("Paper", true, Some(over_white(&noise(w as usize, h as usize, 11)).chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect())),
+            ("Paper", true, Some(over_white(&noise(w as usize, h as usize, 11)).as_chunks::<3>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect())),
             ("Ink", true, Some(noise(w as usize, h as usize, 12))),
             ("Top", true, Some(noise(w as usize, h as usize, 13 + edit))),
         ];

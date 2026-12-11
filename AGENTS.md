@@ -9,7 +9,7 @@ Keep the hand-written part under 20 lines. Only the map is auto-generated (`scri
 - `gtk` tag = needs GTK. Untagged = GTK-free (`gpu*` still need a GPU device). Tests are inline `#[cfg(test)]`, no tests/ dir.
 - CPU reference twins: gpu_fx↔effects, brush/gpu_ink↔brush/ink (dabs), brush/gpu_wet↔brush/wet. Change both.
 - WGSL shaders are inline `const ..._WGSL` strings in `gpu*.rs`, `brush/gpu_*.rs` (+ `gpu_canvas/selection.rs`).
-- Build/test: `cargo build`, `cargo test` (dev is opt-level 3). Needs GTK >= 4.16 + libjxl (Nix `flake.nix`).
+- Build/test: `cargo build`, `cargo test`, `cargo clippy --all-targets` (kept at 0 warnings; dev is opt-level 3). Needs GTK >= 4.16 + libjxl (Nix `flake.nix`).
 - Env: `INKU_GPU=0` CPU brush, `INKU_BLEND_CPU=1` CPU blend, `INKU_GPU_CANVAS=0` no GPU compositor, `INKU_GPU_FENCE=0` CPU waits for each frame (no dmabuf fence), `INKU_FULL_RESIDENCY=0` tiled residency only, `INKU_SHOW_BRUSH_EDITOR=pen:tip` opens the brush editor (tool:page) at start.
 - Perf/rendering changes: `scripts/bench.sh -b HEAD [scenarios]` (A/B vs HEAD: 3 interleaved pinned runs a side; `-U` capped+uncapped, `-B 'K=V'` A/B an env flag, `-p` plan, `-l` list, `-h` all). Prints only the verdict; the rest stays in its session dir (`results.tsv`, `compare.tsv`, `frames/`, shot diffs): grep it, never cat. Details: `head -70 src/bench.rs`.
 - Debug log: Settings > Diagnostic log → `~/.cache/inku/inku.log`.

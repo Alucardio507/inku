@@ -440,10 +440,10 @@ pub fn run_along(
         return map_columns(src, w, h, |x, i, o| f(x, i, o));
     }
     if a == 180.0 {
-        return map_rows(src, w, h, &reversed);
+        return map_rows(src, w, h, reversed);
     }
     if a == 90.0 {
-        return map_columns(src, w, h, &reversed);
+        return map_columns(src, w, h, reversed);
     }
     let lines = Lines::new(w, h, a);
     let mut results: Vec<Vec<u32>> = vec![Vec::new(); lines.count];
@@ -466,38 +466,6 @@ pub fn run_along(
         }
     }
     out
-}
-
-#[cfg(test)]
-mod layout_tests {
-    use super::*;
-
-    /// `line_layout` names the very pixels `Lines::cells` travels, in order, at any angle.
-    #[test]
-    fn line_layout_matches_the_lines() {
-        for &(w, h) in &[(37usize, 23usize), (64, 64), (5, 90)] {
-            for angle in [0.0, 12.0, 33.0, 45.0, 90.0, 133.0, 180.0, 211.0, 270.0, 300.5, 359.0] {
-                let lines = Lines::new(w, h, angle);
-                let layout = line_layout(w, h, angle);
-                assert_eq!(layout.lines.len(), lines.count);
-                let mut cells = Vec::new();
-                for n in 0..lines.count {
-                    lines.cells(n, &mut cells);
-                    let (start, len) = layout.lines[n];
-                    let mine: Vec<usize> = (0..len as usize)
-                        .map(|v| {
-                            let s = start as usize + v;
-                            let i = if layout.forward { s } else { layout.steps - 1 - s };
-                            let c = (layout.kmin + n as i32 - layout.offsets[i]) as usize;
-                            let (x, y) = if layout.along_x { (i, c) } else { (c, i) };
-                            y * w + x
-                        })
-                        .collect();
-                    assert_eq!(mine, cells, "{w}x{h} at {angle}: line {n}");
-                }
-            }
-        }
-    }
 }
 
 // ---- more blurs ---------------------------------------------------------------------------------------
@@ -1168,4 +1136,36 @@ pub fn run_distort(p: &Params, w: usize, h: usize, px: Vec<u32>) -> Vec<u32> {
         }
     });
     out
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    /// `line_layout` names the very pixels `Lines::cells` travels, in order, at any angle.
+    #[test]
+    fn line_layout_matches_the_lines() {
+        for &(w, h) in &[(37usize, 23usize), (64, 64), (5, 90)] {
+            for angle in [0.0, 12.0, 33.0, 45.0, 90.0, 133.0, 180.0, 211.0, 270.0, 300.5, 359.0] {
+                let lines = Lines::new(w, h, angle);
+                let layout = line_layout(w, h, angle);
+                assert_eq!(layout.lines.len(), lines.count);
+                let mut cells = Vec::new();
+                for n in 0..lines.count {
+                    lines.cells(n, &mut cells);
+                    let (start, len) = layout.lines[n];
+                    let mine: Vec<usize> = (0..len as usize)
+                        .map(|v| {
+                            let s = start as usize + v;
+                            let i = if layout.forward { s } else { layout.steps - 1 - s };
+                            let c = (layout.kmin + n as i32 - layout.offsets[i]) as usize;
+                            let (x, y) = if layout.along_x { (i, c) } else { (c, i) };
+                            y * w + x
+                        })
+                        .collect();
+                    assert_eq!(mine, cells, "{w}x{h} at {angle}: line {n}");
+                }
+            }
+        }
+    }
 }

@@ -17,8 +17,8 @@
 //!         brush-width of travel, independently of `length` and stamp spacing. Feather cells get
 //!         a small response boost without bypassing the pickup control, avoiding abrupt colour
 //!         resets at the edge.
-//!     The paint is then laid down through the soft brush edge. Because the carried paint is
-//!     smooth and moves, two crossing strokes blend into each other instead of leaving seams.
+//!         The paint is then laid down through the soft brush edge. Because the carried paint is
+//!         smooth and moves, two crossing strokes blend into each other instead of leaving seams.
 //!   * Mix carries one colour instead (a palette knife), picked mostly from the canvas ahead of the
 //!     brush; Soften blurs what is under it.
 //!   * Pickup rate and brush length are independent: pickup controls how quickly fresh canvas
@@ -927,7 +927,7 @@ impl Smudge {
             }
         };
         if rw * rh >= PARALLEL_MIN_AREA {
-            par_chunks(&mut self.work, rw, &conv);
+            par_chunks(&mut self.work, rw, conv);
         } else {
             for (j, out) in self.work.chunks_mut(rw).enumerate() {
                 conv(j, out);
@@ -1472,11 +1472,10 @@ impl Smudge {
                 }
             }
             SmudgeKind::Mix => {
-                if share > 0.0 {
-                    if let Some(target) = self.mix_target(rg, x, y, dir) {
+                if share > 0.0
+                    && let Some(target) = self.mix_target(rg, x, y, dir) {
                         self.carry[0] = self.space.mix(self.carry[0], target, share);
                     }
-                }
                 if colour > 0.0 {
                     self.carry[0] = self.space.mix(self.carry[0], ink, colour);
                 }
@@ -1583,7 +1582,7 @@ impl Smudge {
         };
         let rows = &mut self.work[rows_start * rw..(rows_start + fh) * rw];
         if fw * fh >= PARALLEL_MIN_AREA {
-            par_chunks(rows, rw, &lay);
+            par_chunks(rows, rw, lay);
         } else {
             for (ri, row) in rows.chunks_mut(rw).enumerate() {
                 lay(ri, row);
@@ -1612,7 +1611,7 @@ impl Smudge {
                 }
             };
             if fw * fh >= PARALLEL_MIN_AREA {
-                par_chunks(&mut self.lefts, fw, &round);
+                par_chunks(&mut self.lefts, fw, round);
             } else {
                 for (ri, row) in self.lefts.chunks_mut(fw).enumerate() {
                     round(ri, row);

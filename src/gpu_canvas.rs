@@ -2340,7 +2340,7 @@ fn read_image(context: &GpuContext, texture: &wgpu::Texture, width: u32, height:
             buffer: &buffer,
             layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None },
         },
-        wgpu::Extent3d { width: width, height: height, depth_or_array_layers: 1 },
+        wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
     );
     context.queue.submit(Some(encoder.finish()));
     buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
@@ -2543,9 +2543,9 @@ pub(crate) mod tests {
             let resident = canvas.alloc(0).unwrap();
             canvas.upload(&resident, crate::doc::as_bytes(&tile), None);
             let from_resident = canvas.alloc(factor.trailing_zeros() as u8).unwrap();
-            assert!(canvas.reduce_resident(&[from_resident.clone()], &[resident.clone()], factor, true));
+            assert!(canvas.reduce_resident(std::slice::from_ref(&from_resident), std::slice::from_ref(&resident), factor, true));
             let slot = canvas.alloc(factor.trailing_zeros() as u8).unwrap();
-            assert!(canvas.reduce_into(&[slot.clone()], &[crate::gpu_mip::TileSource::Pixels(&tile[..])], factor, true));
+            assert!(canvas.reduce_into(std::slice::from_ref(&slot), &[crate::gpu_mip::TileSource::Pixels(&tile[..])], factor, true));
             let dst = side / factor as usize;
             let edge = dst as f32;
             let frame = Frame {
@@ -2608,14 +2608,14 @@ pub(crate) mod tests {
             })
             .collect();
         let stack = crate::doc::LayerStack::from_data(crate::doc::StackData {
-            w: w as i32,
-            h: h as i32,
+            w,
+            h,
             layers: vec![crate::doc::LayerData {
                 name: "test".into(),
                 visible: true,
                 locked: false,
                 opacity: 1.0,
-                pixels: crate::doc::data_from_pixels(w as i32, h as i32, 4, &rgba),
+                pixels: crate::doc::data_from_pixels(w, h, 4, &rgba),
             }],
             active: 0,
         });
@@ -2631,9 +2631,9 @@ pub(crate) mod tests {
                 .collect();
             let exp = factor.trailing_zeros() as u8;
             let (a, b, c) = (canvas.alloc(exp).unwrap(), canvas.alloc(exp).unwrap(), canvas.alloc(exp).unwrap());
-            assert!(canvas.reduce_into(&[a.clone()], &[crate::gpu_mip::TileSource::Pixels(&picture)], factor, false));
-            assert!(canvas.reduce_into(&[b.clone()], &[crate::gpu_mip::TileSource::Window(&window)], factor, false));
-            assert!(canvas.reduce_resident(&[c.clone()], &[resident.clone()], factor, false));
+            assert!(canvas.reduce_into(std::slice::from_ref(&a), &[crate::gpu_mip::TileSource::Pixels(&picture)], factor, false));
+            assert!(canvas.reduce_into(std::slice::from_ref(&b), &[crate::gpu_mip::TileSource::Window(&window)], factor, false));
+            assert!(canvas.reduce_resident(std::slice::from_ref(&c), std::slice::from_ref(&resident), factor, false));
             for (name, slot) in [("uploaded picture", &a), ("document window", &b), ("resident copy", &c)] {
                 let got = canvas.read_slot(slot).expect("read back");
                 assert_eq!(got.len(), want.len());
@@ -2660,14 +2660,14 @@ pub(crate) mod tests {
             })
             .collect();
         let stack = crate::doc::LayerStack::from_data(crate::doc::StackData {
-            w: w as i32,
-            h: h as i32,
+            w,
+            h,
             layers: vec![crate::doc::LayerData {
                 name: "test".into(),
                 visible: true,
                 locked: false,
                 opacity: 1.0,
-                pixels: crate::doc::data_from_pixels(w as i32, h as i32, 4, &rgba),
+                pixels: crate::doc::data_from_pixels(w, h, 4, &rgba),
             }],
             active: 0,
         });
@@ -2698,8 +2698,8 @@ pub(crate) mod tests {
                 for factor in [2u32, 8] {
                     let exp = factor.trailing_zeros() as u8;
                     let (a, b) = (canvas.alloc(exp).unwrap(), canvas.alloc(exp).unwrap());
-                    assert!(canvas.reduce_into(&[a.clone()], &[crate::gpu_mip::TileSource::Pixels(&picture)], factor, true));
-                    assert!(canvas.reduce_into(&[b.clone()], &[crate::gpu_mip::TileSource::Window(&window)], factor, true));
+                    assert!(canvas.reduce_into(std::slice::from_ref(&a), &[crate::gpu_mip::TileSource::Pixels(&picture)], factor, true));
+                    assert!(canvas.reduce_into(std::slice::from_ref(&b), &[crate::gpu_mip::TileSource::Window(&window)], factor, true));
                     assert!(canvas.read_slot(&a) == canvas.read_slot(&b), "tile {tx},{ty} mip 1/{factor} differs");
                 }
                 let read_back = crate::gpu_mip::lanczos3_downsample_tiles(&[crate::gpu_mip::TileSource::Window(&window)], 4);
@@ -2864,13 +2864,13 @@ pub(crate) mod tests {
         buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
         let data = buffer.slice(..).get_mapped_range().expect("mapped");
-        let half = |b: &[u8]| {
-            let h = u16::from_le_bytes([b[0], b[1]]) as u32;
+        let half = |b: &[u8; 2]| {
+            let h = u16::from_le_bytes(*b) as u32;
             let (exp, man) = ((h >> 10) & 0x1f, h & 0x3ff);
             // (Normal numbers are all these hold.)
             if exp == 0 { 0.0 } else { f32::from_bits(((h >> 15) << 31) | ((exp + 112) << 23) | (man << 13)) }
         };
-        (0..height as usize).flat_map(|y| data[y * row as usize..][..width as usize * 8].chunks_exact(2).map(half).collect::<Vec<_>>()).collect()
+        (0..height as usize).flat_map(|y| data[y * row as usize..][..width as usize * 8].as_chunks::<2>().0.iter().map(half).collect::<Vec<_>>()).collect()
     }
 
     /// A half-float shared image (the living background's) goes to GTK and comes back intact:

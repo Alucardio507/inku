@@ -144,14 +144,12 @@ impl Path {
 
     /// The pen has lifted: draw what is still owed (the brush catching up, the last curve piece).
     pub fn end(&mut self, out: &mut Vec<PenSample>) {
-        if self.opts.stabilise > 0.0 {
-            if let (Some(b), Some(p)) = (self.brush, self.pen) {
-                if b.dist(&p) > 1e-6 {
+        if self.opts.stabilise > 0.0
+            && let (Some(b), Some(p)) = (self.brush, self.pen)
+                && b.dist(&p) > 1e-6 {
                     self.brush = Some(p);
                     self.add_point(p, out);
                 }
-            }
-        }
         if self.opts.curve && self.window.len() >= 2 {
             let n = self.window.len();
             let (p1, p2) = (self.window[n - 2], self.window[n - 1]);
@@ -169,8 +167,8 @@ impl Path {
             out.push(p);
             return;
         }
-        if let Some(last) = self.window.last_mut() {
-            if last.dist(&p) < 1e-6 {
+        if let Some(last) = self.window.last_mut()
+            && last.dist(&p) < 1e-6 {
                 // Not moved: the newest point takes the new touch. At the very start it is drawn at
                 // once, so a pen pressing down harder without moving grows the brush right away.
                 *last = p;
@@ -179,7 +177,6 @@ impl Path {
                 }
                 return;
             }
-        }
         self.window.push(p);
         match self.window.len() {
             1 => out.push(p), // the start of the stroke

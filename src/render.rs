@@ -454,11 +454,10 @@ fn build_tiles_inner(jobs: &[Job]) -> (Vec<Vec<u32>>, bool) {
                 None => crate::gpu_mip::TileSource::Window(&job.pixels),
             })
             .collect();
-        if let Some(outputs) = crate::gpu_mip::lanczos3_downsample_tiles(&inputs, factor as u32) {
-            if outputs.len() == jobs.len() {
+        if let Some(outputs) = crate::gpu_mip::lanczos3_downsample_tiles(&inputs, factor as u32)
+            && outputs.len() == jobs.len() {
                 return (outputs, true);
             }
-        }
         // The GPU declined or failed this batch (readback error, device busy / lost): CPU kernel.
         if crate::log::enabled() {
             crate::log::note(format!("GPU mip batch fell back to the CPU kernel (1/{factor} scale, {} tiles)", jobs.len()));
@@ -760,13 +759,12 @@ impl TileTextureCache {
                 }
                 self.ahead.tiles.insert((layer_id, tile_index));
             }
-            if let Some(CachedTexture { texture: TileTex::Gpu(slot), .. }) = self.textures.get_mut(&key0) {
-                if let Some(code) = crate::gpu_canvas::GpuCanvas::slot_code(slot) {
+            if let Some(CachedTexture { texture: TileTex::Gpu(slot), .. }) = self.textures.get_mut(&key0)
+                && let Some(code) = crate::gpu_canvas::GpuCanvas::slot_code(slot) {
                     table[tile_index] = code;
                     self.ahead.painted.insert((layer_id, tile_index));
                     self.ahead.reduced.remove(&(layer_id, tile_index));
                 }
-            }
             if let Some(entry) = self.textures.get_mut(&key0) {
                 entry.used = self.tick;
             }
@@ -820,11 +818,10 @@ impl TileTextureCache {
                     if self.is_ahead(&key0) {
                         continue;
                     }
-                    if let Some(CachedTexture { texture: TileTex::Gpu(slot), revision, .. }) = self.textures.get(&key0) {
-                        if *revision == meta.revision {
+                    if let Some(CachedTexture { texture: TileTex::Gpu(slot), revision, .. }) = self.textures.get(&key0)
+                        && *revision == meta.revision {
                             todo.push((layer_index, tx, ty, slot.clone()));
                         }
-                    }
                 }
             }
         }
@@ -2000,22 +1997,20 @@ impl TileTextureCache {
             Some(shared) => {
                 let mut urgent_jobs = Vec::new();
                 for want in &urgent_wants {
-                    if self.inflight.get(&want.key) != Some(&want.revision) {
-                        if let Some(job) = self.make_job(stack, want, false) {
+                    if self.inflight.get(&want.key) != Some(&want.revision)
+                        && let Some(job) = self.make_job(stack, want, false) {
                             urgent_jobs.push(job);
                         }
-                    }
                 }
                 let mut background_jobs = Vec::new();
                 for want in &background_wants {
                     if background_jobs.len() >= MAX_QUEUED_JOBS {
                         break;
                     }
-                    if self.inflight.get(&want.key) != Some(&want.revision) {
-                        if let Some(job) = self.make_job(stack, want, false) {
+                    if self.inflight.get(&want.key) != Some(&want.revision)
+                        && let Some(job) = self.make_job(stack, want, false) {
                             background_jobs.push(job);
                         }
-                    }
                 }
                 self.required_keys = required_set;
                 self.standin_busy = standins_busy;
@@ -2211,12 +2206,11 @@ impl TileTextureCache {
                 }
                 let factor = 1u8 << exp;
                 let other = TileKey { mip_factor: factor, gpu_mips: self.gpu_flag(key.smooth, factor), ..*key };
-                if let Some(entry) = self.textures.get_mut(&other) {
-                    if entry.revision == revision {
+                if let Some(entry) = self.textures.get_mut(&other)
+                    && entry.revision == revision {
                         entry.used = self.tick;
                         return Some(entry.texture.clone());
                     }
-                }
             }
         }
         None
@@ -2313,7 +2307,7 @@ fn pack_premultiplied(rgba: [f32; 4]) -> u32 {
 /// filter; the GPU compute path uses the same kernel by default. Nearest remains available for
 /// deliberately hard pixel previews and as a diagnostic fallback.
 pub(crate) fn downsample_tile(source: &[u32], side: usize, factor: usize, smooth: bool) -> Vec<u32> {
-    debug_assert!(factor > 1 && side % factor == 0);
+    debug_assert!(factor > 1 && side.is_multiple_of(factor));
     debug_assert_eq!(source.len(), side * side);
     let out_side = side / factor;
     let mut out = vec![0u32; out_side * out_side];
@@ -2512,9 +2506,7 @@ mod tests {
     /// A tile cache drawing into a GPU canvas, or None where this machine has none (skips).
     fn gpu_cache() -> Option<(TileTextureCache, std::sync::MutexGuard<'static, ()>)> {
         let (canvas, guard) = crate::gpu_canvas::tests::test_canvas()?;
-        let mut cache = TileTextureCache::default();
-        cache.gpu = Some(canvas);
-        cache.gpu_tried = true;
+        let cache = TileTextureCache { gpu: Some(canvas), gpu_tried: true, ..Default::default() };
         Some((cache, guard))
     }
 

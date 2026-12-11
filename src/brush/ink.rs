@@ -6,6 +6,7 @@
 //!     the convex hull of the two footprints), computed on the CPU as row spans of only the
 //!     pixels the step adds. Gap-free and the same however the stroke is sampled.
 //!   * Stamps: every other brush is stamped along the path (see "The stamps" below).
+//!
 //! Both raise the same stroke alpha and are repainted the same way, by the GPU kernel or by its
 //! CPU reference twin, so a stroke may move to the GPU mid-way without a seam.
 //!
@@ -1140,7 +1141,7 @@ mod tests {
         style.default_width = 96.0; // over the GPU threshold
         for _ in 0..n {
             d.begin_stroke();
-            let mut s = Stroke::new(style.clone());
+            let mut s = Stroke::new(style);
             for i in 0..20 {
                 s.add(&mut d, 70.0 + i as f64, 60.0, 1.0);
             }

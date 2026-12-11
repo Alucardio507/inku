@@ -879,7 +879,7 @@ fn snap_frame(rect: (i32, i32, i32, i32), hx: i32, hy: i32, old: (i32, i32), tol
         let mut consider = |nw: f64, nh: f64| {
             let (nw, nh) = (nw.round().max(1.0), nh.round().max(1.0));
             let d = (nw - w).abs() + (nh - h).abs();
-            if d <= tol && best.map_or(true, |b| d < b.0 - 1e-9) {
+            if d <= tol && best.is_none_or(|b| d < b.0 - 1e-9) {
                 best = Some((d, name, nw as i32, nh as i32));
             }
         };
@@ -1385,7 +1385,7 @@ impl State {
         // A ring (dark outside, light inside) around the pixel the click would take.
         let ring = |r: f32, c: gdk::RGBA| {
             let rr = gsk::RoundedRect::from_rect(graphene::Rect::new(x - r, y - r, 2.0 * r, 2.0 * r), r);
-            snap.append_border(&rr, &[1.5; 4], &[c.clone(), c.clone(), c.clone(), c]);
+            snap.append_border(&rr, &[1.5; 4], &[c, c, c, c]);
         };
         ring(6.0, gdk::RGBA::new(0.0, 0.0, 0.0, 0.75));
         ring(4.5, gdk::RGBA::new(1.0, 1.0, 1.0, 0.95));
@@ -1763,7 +1763,7 @@ impl State {
                 let min = 2.0 / self.view.zoom;
                 for &(sx, sy, _, _) in samples {
                     let p = self.view.to_canvas(sx, sy);
-                    let far = self.lasso.last().map_or(true, |l| (p.0 - l.0).powi(2) + (p.1 - l.1).powi(2) >= min * min);
+                    let far = self.lasso.last().is_none_or(|l| (p.0 - l.0).powi(2) + (p.1 - l.1).powi(2) >= min * min);
                     if far {
                         self.lasso.push(p);
                     }
@@ -1818,11 +1818,10 @@ impl State {
         if was_resize {
             // The size stays; the brush goes back to following the pointer, which is let go
             // right where the resize began (a locked pointer never left it).
-            if let Some(r) = self.resize.take() {
-                if self.pointer_lock.take().is_some() {
+            if let Some(r) = self.resize.take()
+                && self.pointer_lock.take().is_some() {
                     self.pointer = r.anchor;
                 }
-            }
             return false;
         }
         if was_xform {
@@ -2083,15 +2082,14 @@ impl State {
         let now = glib::monotonic_time();
         // The same message again while it is still up (holding Ctrl+Z at the end of the history):
         // it stays, and keeps its opacity, instead of starting its fade-in over every time.
-        if let Some((t, since, last, hop)) = self.notice.as_mut() {
-            if t.as_str() == text && now - *last <= NOTICE_US {
+        if let Some((t, since, last, hop)) = self.notice.as_mut()
+            && t.as_str() == text && now - *last <= NOTICE_US {
                 let shown = notice_alpha(now - *since, now - *last);
                 *since = now - (NOTICE_IN_US as f32 * unsmooth(shown)) as i64; // carry on from where it is
                 *last = now;
                 *hop = now;
                 return;
             }
-        }
         self.notice = Some((text.to_string(), now, now, i64::MIN / 2));
     }
 
@@ -2240,7 +2238,7 @@ impl State {
             let p = t.xf.handle_point(h);
             let (sx, sy) = v.to_screen(p.0, p.1);
             let d = ((sx - x).powi(2) + (sy - y).powi(2)).sqrt();
-            if d <= HANDLE_GRAB && best.map_or(true, |(b, _)| d < b) {
+            if d <= HANDLE_GRAB && best.is_none_or(|(b, _)| d < b) {
                 best = Some((d, h));
             }
         }
@@ -2353,7 +2351,7 @@ impl State {
         let (xf, from) = (t.xf, t.src.bounds);
         let key = (xf, shapes.as_ptr() as usize, shapes.len());
         let mut slot = self.xform_glint.borrow_mut();
-        if slot.as_ref().map_or(true, |(k, _)| *k != key) {
+        if slot.as_ref().is_none_or(|(k, _)| *k != key) {
             let contour = gsk::PathBuilder::new();
             let mut fills = Vec::new();
             let mut b = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
@@ -2692,8 +2690,8 @@ impl State {
 
     /// The tool the cursor is showing: the one drawing right now, else the one a touch would use.
     fn cursor_tool(&self) -> Tool {
-        if self.mode == Mode::Draw {
-            if let Some(s) = self.stroke.as_ref() {
+        if self.mode == Mode::Draw
+            && let Some(s) = self.stroke.as_ref() {
                 // Only the eraser writes the blank pixel.
                 return if s.style().blend {
                     Tool::Blend
@@ -2703,7 +2701,6 @@ impl State {
                     Tool::Pen
                 };
             }
-        }
         self.hover_tool()
     }
 
@@ -2951,8 +2948,8 @@ impl State {
                 }
                 let make = |old_part: Option<&RollPart>, part: &dyn Fn() -> doc::LayerPart| -> RollPart {
                     let mut out = vec![0u8; nbw * nbh * 4];
-                    if let (Some(old_part), Some((sx, sy, ow, _))) = (old_part, kept) {
-                        if has_kept {
+                    if let (Some(old_part), Some((sx, sy, ow, _))) = (old_part, kept)
+                        && has_kept {
                             let len = (kx1 - kx0) as usize * 4;
                             for j in ky0..ky1 {
                                 let src = (((j - sy) * ow + (kx0 - sx)) * 4) as usize;
@@ -2960,7 +2957,6 @@ impl State {
                                 out[dst..dst + len].copy_from_slice(&old_part.bytes[src..src + len]);
                             }
                         }
-                    }
                     for &(sx, sy, sw, sh) in &strips {
                         let (sxf, syf) = (sx as f64, sy as f64);
                         let bytes = self.doc.sample_area_part(sw, sh, n, part(), |i, j| {
@@ -3551,7 +3547,7 @@ impl State {
             // The floating transform belongs to the selected layer: it is drawn right after the last
             // visible layer at or below it (before everything if there is none), so layers above
             // it still cover it. (A hidden selected layer is skipped by `layer_order`, hence `<=`.)
-            let float_after = self.transform.is_some().then(|| layer_order.iter().copied().filter(|&i| i <= active_layer).last()).flatten();
+            let float_after = self.transform.is_some().then(|| layer_order.iter().copied().rfind(|&i| i <= active_layer)).flatten();
             if self.transform.is_some() && float_after.is_none() {
                 self.draw_floating(snap);
             }
@@ -3648,7 +3644,7 @@ impl State {
         }
         let sel = self.doc.selection();
         let age = sel.changed_age().as_secs_f32();
-        if self.sel_cache.as_ref().map_or(true, |c| c.version != sel.version()) {
+        if self.sel_cache.as_ref().is_none_or(|c| c.version != sel.version()) {
             self.sel_cache = Some(build_sel_cache(sel, self.doc.width(), self.doc.height()));
         }
         let Some(cache) = self.sel_cache.as_ref() else { return };
@@ -4479,7 +4475,7 @@ mod imp {
                     let active = w
                         .root()
                         .and_then(|r| r.dynamic_cast::<gtk::Window>().ok())
-                        .map_or(true, |win| win.is_active());
+                        .is_none_or(|win| win.is_active());
                     // (The living background animates at the display's rate; the checker when its
                     // level changes.)
                     if (active || inside) && (backdrop || level != checker_shown.get()) {
@@ -4662,7 +4658,7 @@ mod imp {
             // Which end of which device is this?
             let tool = ev.device_tool();
             let pen = tool.is_some();
-            let eraser = tool.as_ref().map_or(false, |t| t.tool_type() == gdk::DeviceToolType::Eraser);
+            let eraser = tool.as_ref().is_some_and(|t| t.tool_type() == gdk::DeviceToolType::Eraser);
             let source = Source { pen, serial: tool.as_ref().map_or(0, |t| t.serial()), eraser };
 
             // Surface -> widget offset, computed once per event and applied to the history too.

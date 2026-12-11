@@ -247,7 +247,7 @@ pub fn timed(label: &str, started: Instant, threshold_ms: f64) {
 /// Installed once at startup; costs one atomic load per message while logging is off.
 pub fn install_glib_capture() {
     use gtk4::glib::LogLevel;
-    let _ = gtk4::glib::log_set_default_handler(|domain, level, message| {
+    gtk4::glib::log_set_default_handler(|domain, level, message| {
         let (label, kind) = match level {
             LogLevel::Error => ("ERROR", Some(Level::Error)),
             LogLevel::Critical => ("CRITICAL", Some(Level::Error)),
@@ -353,7 +353,7 @@ fn short_backtrace() -> String {
 
 /// Strip what must never reach the log: line breaks, home directories, anything path-like.
 fn clean(text: &str, limit: usize) -> String {
-    let text = text.replace(|c: char| c == '\n' || c == '\r', " | ");
+    let text = text.replace(['\n', '\r'], " | ");
     let home = std::env::var("HOME").ok().filter(|h| h.len() > 1);
     let mut out = String::with_capacity(text.len());
     for (i, word) in text.split(' ').enumerate() {
@@ -617,7 +617,7 @@ impl Log {
         if self.dropped > 0 {
             let _ = writeln!(out, "note: {} further distinct entries were dropped (log full)", self.dropped);
         }
-        out.push_str("\n");
+        out.push('\n');
         for e in &self.entries {
             let _ = write!(out, "+{:.1}s {:<5} ", e.first_ms as f64 / 1000.0, e.level.label());
             match &e.stat {

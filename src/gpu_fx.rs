@@ -1892,7 +1892,7 @@ fn run_mapped(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> O
     let context = gpu::shared_context()?;
     let pl = pipelines(&context)?;
     let limits = context.device.limits();
-    let binding_limit = (limits.max_storage_buffer_binding_size as u64).min(limits.max_buffer_size);
+    let binding_limit = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
     match plan {
         Plan::Blur { radii, rows, columns } => {
             let float_bytes = (count as u64).checked_mul(16)?;
@@ -2603,7 +2603,7 @@ fn run_gather(
         // RGB shift: the lens centre, and the shift per pixel from it.
         1 => {
             let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
-            ga.f0[2] = ga.f0[2] / (cx * cx + cy * cy).sqrt().max(1.0);
+            ga.f0[2] /= (cx * cx + cy * cy).sqrt().max(1.0);
             ga.f1 = [cx, cy, 0.0, 0.0];
         }
         // Distort: the centre in pixels.

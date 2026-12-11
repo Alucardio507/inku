@@ -394,11 +394,10 @@ impl PaintPage {
                 b.set_active(true);
             }
         }
-        if let Some(b) = self.mode_items.get(o.ink.mode.index()) {
-            if !b.is_active() {
+        if let Some(b) = self.mode_items.get(o.ink.mode.index())
+            && !b.is_active() {
                 b.set_active(true);
             }
-        }
         self.mode_label.set_text(o.ink.mode.label());
         self.mode_btn.set_tooltip_text(Some(o.ink.mode.tip()));
     }

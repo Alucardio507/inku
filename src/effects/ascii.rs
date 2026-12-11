@@ -128,7 +128,7 @@ pub(crate) fn cell_stats(px: &[u32], w: usize, h: usize, plan: &AsciiPlan, cx: u
     }
     let n = ((x1 - x0) * (y1 - y0)) as u32;
     let a = (s[3] + n / 2) / n;
-    let c = |k: usize| if s[3] == 0 { 0 } else { ((s[k] * 255 + s[3] / 2) / s[3]).min(255) };
+    let c = |k: usize| (s[k] * 255 + s[3] / 2).checked_div(s[3]).map_or(0, |v| v.min(255));
     c(0) | c(1) << 8 | c(2) << 16 | a << 24
 }
 

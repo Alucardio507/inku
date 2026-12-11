@@ -1006,7 +1006,7 @@ impl SmudgeGpu {
         let tiles_w = (w as u32).div_ceil(TILE as u32);
         let tiles_h = (h as u32).div_ceil(TILE as u32);
         let limits = ctx.device.limits();
-        let max_bytes = (limits.max_storage_buffer_binding_size as u64).min(limits.max_buffer_size as u64);
+        let max_bytes = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
         let max_slots = (max_bytes / STATE_SLOT_BYTES).min(1 << 20) as u32;
         if max_slots < 4 {
             return None;
@@ -1175,7 +1175,7 @@ impl SmudgeGpu {
         let d = &self.ctx.device;
         if soften_area > self.scratch_cap as u64 {
             let cap = soften_area.next_power_of_two().min(u32::MAX as u64 / 4);
-            if (SCRATCH_HEAD as u64 + 2 * cap) * 16 > self.ctx.device.limits().max_storage_buffer_binding_size as u64 {
+            if (SCRATCH_HEAD as u64 + 2 * cap) * 16 > self.ctx.device.limits().max_storage_buffer_binding_size {
                 return Err(());
             }
             self.scratch = buf(d, "inku blend scratch", (SCRATCH_HEAD as u64 + 2 * cap) * 16, STORAGE_RW);
@@ -1322,11 +1322,10 @@ impl SmudgeGpu {
                     return Err(());
                 }
             }
-            if let Some(r) = gather {
-                if !run(&mut pass, K_GATHER, groups((r.x1 - r.x0) as u32), groups((r.y1 - r.y0) as u32)) {
+            if let Some(r) = gather
+                && !run(&mut pass, K_GATHER, groups((r.x1 - r.x0) as u32), groups((r.y1 - r.y0) as u32)) {
                     return Err(());
                 }
-            }
         }
         let Some(r) = gather else {
             ctx.queue.submit([enc.finish()]);

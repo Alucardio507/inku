@@ -383,7 +383,7 @@ impl GpuContext {
             return None;
         }
         let src_side = crate::doc::BUF as usize;
-        if src_side % factor as usize != 0 {
+        if !src_side.is_multiple_of(factor as usize) {
             return None;
         }
         let dst_side = src_side / factor as usize;
@@ -396,7 +396,7 @@ impl GpuContext {
         let horizontal_per_tile = src_side.checked_mul(dst_side)?.checked_mul(16)? as u64;
         let output_per_tile = output_pixels.checked_mul(4)? as u64;
         let limits = self.device.limits();
-        let binding_limit = (limits.max_storage_buffer_binding_size as u64).min(limits.max_buffer_size);
+        let binding_limit = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
         let largest_per_tile = input_per_tile.max(horizontal_per_tile).max(output_per_tile);
         // Larger batches reduce map/readback synchronisations during wide zoomed-out views;
         // the adapter's actual storage binding limit still caps memory on smaller GPUs.
@@ -642,7 +642,7 @@ impl GpuContext {
         let per_batch = if smooth { (INTERMEDIATE_TILES * factor as usize / 2).min(SLOT) } else { SLOT };
         let params_stride = (std::mem::size_of::<MipParams>() as u64).next_multiple_of(self.device.limits().min_uniform_buffer_offset_alignment as u64);
         let layer_stride = (SLOT * 4) as u64;
-        if layer_stride % self.device.limits().min_storage_buffer_offset_alignment as u64 != 0 {
+        if !layer_stride.is_multiple_of(self.device.limits().min_storage_buffer_offset_alignment as u64) {
             return false;
         }
         let mut guard = self.mips.atlas_to_atlas_scratch.lock().unwrap_or_else(|e| e.into_inner());

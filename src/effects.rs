@@ -752,7 +752,7 @@ const BAND: usize = 32;
 
 /// A new image, column by column: `f(x, source column, output column)`, each column `h` long.
 fn map_columns(src: &[u32], w: usize, h: usize, f: impl Fn(usize, &[u32], &mut [u32]) + Send + Sync) -> Vec<u32> {
-    let bands = (w + BAND - 1) / BAND;
+    let bands = w.div_ceil(BAND);
     let mut work: Vec<Vec<u32>> = (0..bands).map(|b| vec![0u32; BAND.min(w - b * BAND) * h]).collect();
     par_chunks(&mut work, 1, |b, slot| {
         let out = &mut slot[0];
@@ -1403,7 +1403,7 @@ impl Pattern {
             Pattern::Gradient => {
                 // Interleaved gradient noise.
                 let v = 0.067_110_56 * x as f32 + 0.005_837_15 * y as f32;
-                let f = (52.982_918_9 * (v - v.floor())).fract();
+                let f = (52.982_918 * (v - v.floor())).fract();
                 f.abs()
             }
         }
@@ -1444,7 +1444,7 @@ fn dither_core(src: &[u32], w: usize, h: usize, p: &Params, q: &Quantiser, lut: 
 
 /// Each `b` x `b` block of pixels averaged into one (premultiplied, so edges stay right).
 fn downscale(src: &[u32], w: usize, h: usize, b: usize) -> (Vec<u32>, usize, usize) {
-    let (sw, sh) = ((w + b - 1) / b, (h + b - 1) / b);
+    let (sw, sh) = (w.div_ceil(b), h.div_ceil(b));
     let mut out = vec![0u32; sw * sh];
     par_chunks(&mut out, sw, |sy, row| {
         let (y0, y1) = (sy * b, (sy * b + b).min(h));
@@ -1931,7 +1931,7 @@ const DOWN: &[Step] = &[Step::Ver];
 fn unit_steps(shape: usize, i: usize) -> &'static [Step] {
     match shape {
         // An octagon: a diamond step, then a square one, and so on (close to a disc).
-        0 => if i % 2 == 0 { CROSS } else { SQUARE },
+        0 => if i.is_multiple_of(2) { CROSS } else { SQUARE },
         1 => SQUARE,
         2 => CROSS,
         3 => ACROSS,

@@ -121,13 +121,13 @@ impl View {
         (c * x - s * y, s * x + c * y)
     }
 
-    pub fn to_canvas(&self, x: f64, y: f64) -> (f64, f64) {
+    pub fn to_canvas(self, x: f64, y: f64) -> (f64, f64) {
         let (c, s) = self.cos_sin();
         let (dx, dy) = (x - self.ox, y - self.oy);
         ((c * dx + s * dy) / self.sx(), (-s * dx + c * dy) / self.sy())
     }
 
-    pub fn to_screen(&self, cx: f64, cy: f64) -> (f64, f64) {
+    pub fn to_screen(self, cx: f64, cy: f64) -> (f64, f64) {
         let (lx, ly) = self.lin(cx, cy);
         (self.ox + lx, self.oy + ly)
     }
