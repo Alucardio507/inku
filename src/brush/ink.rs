@@ -27,7 +27,7 @@
 //!     on*, at that alpha and in the brush's blend mode. Repainting from a fixed start is what
 //!     makes blend modes (multiply, overlay...) safe: a pixel is never multiplied twice.
 
-use super::stroke::{gpu_allowed, MAX_STAMPS_PER_SEGMENT};
+use super::engine::{gpu_allowed, Engine, MAX_STAMPS_PER_SEGMENT};
 use super::dynamics::Sample;
 use super::tip::*;
 use crate::{
@@ -92,7 +92,7 @@ pub(super) struct Dabs {
     /// Per-stroke GPU engine (device and masks are shared process-wide; stroke alpha lives here).
     pub(super) gpu: Option<crate::brush::gpu_ink::GpuBrushEngine>,
     /// Hand GPU results to the canvas on the GPU too (see `Stroke::set_gpu_capture`).
-    pub(super) gpu_capture: bool,
+    gpu_capture: bool,
     /// Set after a GPU failure: the rest of the stroke stays on the CPU kernels.
     gpu_failed: bool,
     /// Footprints generated so far and not yet stamped, and the rows of their sweeps.
@@ -103,7 +103,7 @@ pub(super) struct Dabs {
     round: Option<RoundBrush>,
     sweep_spans: Vec<(i32, i32, i32)>,
     /// While true, `add` only queues dabs; `flush` stamps them (see `Stroke::begin_batch`).
-    pub(super) defer: bool,
+    defer: bool,
     /// Reused planning/upload scratch for the GPU path.
     gpu_kept: Vec<(IRect, i32, Footprint)>,
     gpu_dabs: Vec<crate::brush::gpu_ink::GpuDab>,
@@ -349,24 +349,6 @@ impl Dabs {
         }
     }
 
-    pub(super) fn has_pending(&self) -> bool {
-        self.gpu.as_ref().is_some_and(|g| g.in_flight() > 0)
-    }
-
-    /// Write finished GPU results into the document (see `crate::gpu_readback::Collect`). Returns true if any
-    /// pixel changed. If the device fails while collecting, the stroke carries on on the CPU.
-    pub(super) fn collect(&mut self, doc: &mut Doc, mode: crate::gpu_readback::Collect) -> bool {
-        let Some(mut engine) = self.gpu.take() else { return false };
-        let mut wrote = false;
-        let result = engine.collect(mode, &mut |rect: &IRect, painted: &[u32], spans: &[u32]| {
-            wrote |= write_back_spans(doc, rect, painted, spans);
-        });
-        match result {
-            Ok(()) => self.gpu = Some(engine),
-            Err(()) => self.abandon_gpu(doc, engine),
-        }
-        wrote
-    }
 
     /// The device failed: bring the stroke alpha home into the CPU accumulator and stay on the
     /// CPU kernels for the rest of the stroke.
@@ -654,6 +636,57 @@ impl Dabs {
     }
 }
 
+impl Engine for Dabs {
+    fn draw(&mut self, doc: &mut Doc, st: &BrushProgram, x: f64, y: f64, s: &Sample, batching: bool) {
+        self.defer = batching;
+        self.add(doc, st, x, y, s);
+    }
+
+    fn end_batch(&mut self, doc: &mut Doc, st: &BrushProgram) {
+        self.defer = false;
+        self.flush(doc, st);
+    }
+
+    /// Write finished GPU results into the document. If the device fails while collecting, the
+    /// stroke carries on on the CPU.
+    fn collect(&mut self, doc: &mut Doc, mode: crate::gpu_readback::Collect) -> bool {
+        let Some(mut engine) = self.gpu.take() else { return false };
+        let mut wrote = false;
+        let result = engine.collect(mode, &mut |rect: &IRect, painted: &[u32], spans: &[u32]| {
+            wrote |= write_back_spans(doc, rect, painted, spans);
+        });
+        match result {
+            Ok(()) => self.gpu = Some(engine),
+            Err(()) => self.abandon_gpu(doc, engine),
+        }
+        wrote
+    }
+
+    fn has_pending(&self) -> bool {
+        self.gpu.as_ref().is_some_and(|g| g.in_flight() > 0)
+    }
+
+    fn set_capture(&mut self, on: bool) {
+        self.gpu_capture = on;
+        if let Some(engine) = self.gpu.as_mut() {
+            engine.set_capture(on);
+        }
+    }
+
+    fn take_outputs(&mut self) -> Vec<crate::brush::gpu_ink::BrushOutput> {
+        self.gpu.as_mut().map_or_else(Vec::new, |g| g.take_outputs())
+    }
+
+    #[cfg(test)]
+    fn on_gpu(&self) -> bool {
+        self.gpu.is_some()
+    }
+
+    fn is_wet(&self) -> bool {
+        false
+    }
+}
+
 impl Dabs {
     /// The CPU twin of a sweep on the GPU: raise the stroke alpha to full on its spans and
     /// repaint the pixels that rose, from the pixels the stroke began on. Touches only the
@@ -737,7 +770,8 @@ mod tests {
     use crate::blend::BlendMode;
     use crate::tool::Tool;
     use crate::brush::preset::{BrushDirection, BrushPreset};
-    use super::super::stroke::{force_gpu_for_tests, Stroke};
+    use super::super::engine::force_gpu_for_tests;
+    use super::super::stroke::Stroke;
 
     fn stroke_of(opts: BrushPreset) -> (Doc, Stroke) {
         let mut d = Doc::new(200, 200);

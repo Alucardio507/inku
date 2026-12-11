@@ -4,7 +4,8 @@
 //!   * `dynamics` sensors (pressure, distance, ...) through curves driving size, opacity, ...
 //!   * `path`    how the stroke follows the pen: stabiliser, smooth curves between samples
 //!   * `program` a preset compiled with the tool's size, opacity and colour for one stroke
-//!   * `stroke`  the stroke in progress (what the canvas talks to) and the choice of engine
+//!   * `stroke`  the stroke in progress (what the canvas talks to)
+//!   * `engine`  what an engine is (`Engine`: ink and wet), which one a brush uses, on which device
 //!   * `texture` the built-in tip images and the paper grain
 //!   * `tip`     the footprint: which pixels one stamp covers and how much (shape maths, masks)
 //!   * `ink`     the ink engine: exact sweeps (hard brushes) or stamps, stroke alpha, repaint
@@ -26,6 +27,7 @@ pub(crate) mod path;
 pub(crate) mod preset;
 pub(crate) mod program;
 pub(crate) mod source;
+mod engine;
 mod stroke;
 pub(crate) mod texture;
 pub(crate) mod tip;
@@ -35,5 +37,5 @@ mod wet;
 mod golden;
 
 #[cfg(test)]
-pub(crate) use stroke::force_gpu_for_tests;
+pub(crate) use engine::force_gpu_for_tests;
 pub(crate) use stroke::Stroke;

@@ -53,7 +53,8 @@ use super::source::{self, PickupSource};
 use super::preset::BrushDirection;
 use super::texture::grain_factor;
 use std::sync::Arc;
-use super::stroke::{gpu_allowed, gpu_forced};
+use super::dynamics::Sample;
+use super::engine::{gpu_allowed, gpu_forced, Engine, MAX_STAMPS_PER_SEGMENT};
 use super::tip::*;
 use crate::compute::par_chunks;
 use crate::{
@@ -556,8 +557,8 @@ pub(super) struct Smudge {
     travelled: f64,
     canvas: (i32, i32),
     /// Where the last pointer sample was, and how far along the path the next stamp goes.
-    pub(super) pos: (f64, f64),
-    pub(super) remain: f64,
+    pos: (f64, f64),
+    remain: f64,
     /// Where the last stamp was: Smear takes fresh paint from there.
     last: (f64, f64),
     /// The rounding error of every pixel written so far (see `Leftovers`).
@@ -579,7 +580,7 @@ pub(super) struct Smudge {
     /// Stamps are being planned for the GPU engine (taken out of `gpu` meanwhile).
     planning_gpu: bool,
     // Scratch, reused so a pointer movement allocates (almost) nothing.
-    pub(super) pts: Vec<(f64, f64)>,
+    pts: Vec<(f64, f64)>,
     cov: Vec<f32>,
     rows: Vec<u32>,
     work: Vec<[f32; 4]>,
@@ -599,7 +600,7 @@ pub(super) struct Smudge {
     lefts: Vec<Left>,
     out: Vec<u32>,
     /// The resident GPU engine (None = this stroke runs on the CPU).
-    pub(super) gpu: Option<SmudgeGpu>,
+    gpu: Option<SmudgeGpu>,
     /// Where the stroke began, until the GPU has picked the paint up there.
     gpu_init: Option<(f64, f64)>,
     /// Which half of the GPU's double-buffered carried grid is current (0 or 1).
@@ -1365,7 +1366,7 @@ impl Smudge {
     /// Write the Blend results that have arrived into the document (`Ready`: without waiting;
     /// `All`: everything, at the end of the stroke). True if pixels were written. A readback that
     /// fails loses its pixels (logged); the stroke itself goes on.
-    pub(super) fn collect_gpu(&mut self, doc: &mut Doc, mode: crate::gpu_readback::Collect) -> bool {
+    fn collect_gpu(&mut self, doc: &mut Doc, mode: crate::gpu_readback::Collect) -> bool {
         let Some(gpu) = self.gpu.as_mut().filter(|g| g.has_pending()) else { return false };
         let mut wrote = false;
         let result = gpu.collect(mode, &mut |r, px, spans| {
@@ -1650,13 +1651,116 @@ impl Smudge {
     }
 }
 
+/// The size and strength of the wet brush at a sample, and its program there (pick-up, length
+/// and colour load may follow the pen too).
+fn wet_at(st: &BrushProgram, s: &Sample) -> (BrushProgram, i32, f64) {
+    let st = st.wet_at(s);
+    let size = brush_px(st.width(s)).clamp(1, SMUDGE_MAX_GPU);
+    let strength = (st.alpha as f64 * st.opacity_factor(s) / 255.0).clamp(0.0, 1.0);
+    (st, size, strength)
+}
+
+/// The wet engine's stamp step (px) for a brush of `size` px.
+fn wet_step(st: &BrushProgram, size: i32) -> f64 {
+    let step = (size as f64 * st.spacing).max(1.0);
+    if st.smudge == SmudgeKind::Smear {
+        // A smear moves the paint by one step per stamp: steps wider than a pixel or two leave a
+        // comb of copies of every edge it drags. (The per-stamp amounts scale with the step, so a
+        // finer step changes nothing else.)
+        step.min(smear_step(size))
+    } else {
+        step
+    }
+}
+
+impl Smudge {
+    /// The brush touches down: it picks up the pixels under it (nothing is painted, so a click
+    /// with the Blend tool changes nothing), and a brush dipped in paint (`charge`) leaves some
+    /// where it touched.
+    pub(super) fn start(doc: &mut Doc, st: &BrushProgram, x: f64, y: f64, s: &Sample, capture: bool, source: Option<Arc<PickupSource>>) -> Smudge {
+        let (st, size, strength) = wet_at(st, s);
+        let mut smudge = Smudge::new(doc, x, y, size, &st, source);
+        if let Some(engine) = smudge.gpu.as_mut() {
+            engine.set_capture(capture);
+        }
+        if st.charge > 0.0 && strength > 0.002 {
+            // The Blend tool's touch-down, carrying only what it picked up there, would change
+            // nothing; paint is laid as a tap should: one stamp of a whole brush-width's worth.
+            smudge.run(doc, &st, &[(x, y)], strength as f32, 1.0);
+        }
+        smudge
+    }
+}
+
+/// Moving the brush stamps along the path at an exact spacing; the stamps of one movement are
+/// laid down together (see `Smudge`).
+impl Engine for Smudge {
+    fn draw(&mut self, doc: &mut Doc, st: &BrushProgram, x: f64, y: f64, s: &Sample, _batching: bool) {
+        let (st, size, strength) = wet_at(st, s);
+        // The CPU engine has a lower cap than the GPU one (its working region is in host memory).
+        let size = size.min(self.max_size());
+        self.retune(size, &st);
+        let (last_x, last_y) = self.pos;
+        let dist = (x - last_x).hypot(y - last_y);
+        if dist < 1e-3 {
+            return;
+        }
+        if strength > 0.002 {
+            let step = wet_step(&st, size);
+            // Per-stamp amounts are scaled by the spacing, so the result does not depend on how
+            // finely the path happens to be sampled.
+            let e = (step / size as f64).max(0.01);
+            let mut pts = std::mem::take(&mut self.pts);
+            pts.clear();
+            let mut at = self.remain;
+            while at <= dist && pts.len() < MAX_STAMPS_PER_SEGMENT {
+                let t = at / dist;
+                pts.push((last_x + (x - last_x) * t, last_y + (y - last_y) * t));
+                at += step;
+            }
+            self.remain = if pts.len() >= MAX_STAMPS_PER_SEGMENT { step } else { at - dist };
+            self.run(doc, &st, &pts, strength as f32, e);
+            self.pts = pts;
+        }
+        self.pos = (x, y);
+    }
+
+    fn collect(&mut self, doc: &mut Doc, mode: crate::gpu_readback::Collect) -> bool {
+        self.collect_gpu(doc, mode)
+    }
+
+    fn has_pending(&self) -> bool {
+        self.gpu.as_ref().is_some_and(SmudgeGpu::has_pending)
+    }
+
+    fn set_capture(&mut self, on: bool) {
+        if let Some(engine) = self.gpu.as_mut() {
+            engine.set_capture(on);
+        }
+    }
+
+    fn take_outputs(&mut self) -> Vec<crate::brush::gpu_ink::BrushOutput> {
+        self.gpu.as_mut().map_or_else(Vec::new, |g| g.take_outputs())
+    }
+
+    #[cfg(test)]
+    fn on_gpu(&self) -> bool {
+        self.gpu.is_some()
+    }
+
+    fn is_wet(&self) -> bool {
+        true
+    }
+}
+
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tool::Tool;
     use crate::brush::preset::{BrushDirection, BrushPreset, PickFrom, SmudgeKind};
-    use super::super::stroke::{force_gpu_for_tests, Stroke};
+    use super::super::engine::force_gpu_for_tests;
+    use super::super::stroke::Stroke;
 
     #[test]
     fn pickup_rate_is_independent_of_stamp_spacing() {
