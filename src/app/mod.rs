@@ -270,8 +270,38 @@ pub(crate) fn build_ui(gtk_app: &gtk::Application) {
         window_ratio: Cell::new(settings::window_ratio()),
     });
 
+    follow_settings(&app);
+    wait_for_gpu(&app);
+    // ---- frame statistics (title bar) ----
+    if perf::enabled() {
+        // Count every frame GTK paints, on the frame clock's own time.
+        window.connect_realize(|w| {
+            if let Some(clock) = w.frame_clock() {
+                clock.connect_after_paint(|c| perf::frame(c.frame_time()));
+            }
+        });
+    }
+
+    count_time_spent(&app);
+    wire_keyboard(&app);
+    focus_on_hover(&app);
+    wire_closing(&app);
+    // (in this order: handlers of one signal run in the order they were connected)
+    window.present();
+    canvas.grab_focus();
+
+    // INKU_BENCH=quick|full|<names>: run the scripted benchmark, write its report, quit.
+    if let Some(scenarios) = bench::requested() {
+        app.force_close.set(true);
+        bench::start(gtk_app, &window, &canvas, scenarios, app.dock.bench_ui());
+    }
+}
+
+/// The dock's settings take effect at once (title, overlay, log, window shape), and its
+/// canvas size button opens the size card.
+fn follow_settings(app: &Rc<App>) {
     {
-        let weak = Rc::downgrade(&app);
+        let weak = Rc::downgrade(app);
         app.dock.connect_settings_changed(move || {
             if let Some(app) = weak.upgrade() {
                 app.performance_in_title.set(settings::performance_in_title());
@@ -288,19 +318,21 @@ pub(crate) fn build_ui(gtk_app: &gtk::Application) {
                 }
             }
         });
-        let weak = Rc::downgrade(&app);
+        let weak = Rc::downgrade(app);
         app.dock.connect_canvas_size_request(move || {
             if let Some(app) = weak.upgrade() {
                 size_card(app, SizeCard::Default);
             }
         });
     }
+}
 
-    // GPU initialisation is asynchronous so the window appears immediately. Once the device is
-    // ready, one redraw invalidates the mip cache's backend signature and moves zoomed-out tiles
-    // from the matching CPU fallback to GPU Lanczos3.
+/// GPU initialisation is asynchronous so the window appears immediately. Once the device is
+/// ready, one redraw invalidates the mip cache's backend signature and moves zoomed-out tiles
+/// from the matching CPU fallback to GPU Lanczos3.
+fn wait_for_gpu(app: &Rc<App>) {
     {
-        let weak = Rc::downgrade(&app);
+        let weak = Rc::downgrade(app);
         glib::timeout_add_local(Duration::from_millis(35), move || {
             let Some(app) = weak.upgrade() else { return glib::ControlFlow::Break };
             if crate::gpu::initialization_finished() {
@@ -313,23 +345,17 @@ pub(crate) fn build_ui(gtk_app: &gtk::Application) {
             }
         });
     }
+}
 
-    // ---- frame statistics (title bar) ----
-    if perf::enabled() {
-        // Count every frame GTK paints, on the frame clock's own time.
-        window.connect_realize(|w| {
-            if let Some(clock) = w.frame_clock() {
-                clock.connect_after_paint(|c| perf::frame(c.frame_time()));
-            }
-        });
-    }
-
-    // ---- unsaved work time on the drawing (shown in the title; zero again on save/open/new) ----
+/// Unsaved work time on the drawing, shown in the title (zero again on save, open and new).
+fn count_time_spent(app: &Rc<App>) {
+    let window = &app.window;
+    let canvas = &app.canvas;
     {
         // Any input in the window counts as activity (observed only: nothing is consumed).
         let activity = gtk::EventControllerLegacy::new();
         activity.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let weak = Rc::downgrade(&app);
+        let weak = Rc::downgrade(app);
         activity.connect_event(move |_, ev| {
             use gdk::EventType as E;
             if let (Some(app), true) = (
@@ -346,7 +372,7 @@ pub(crate) fn build_ui(gtk_app: &gtk::Application) {
         window.add_controller(activity);
 
         // One tick a second: the clock runs while the window is in front and was used recently.
-        let weak = Rc::downgrade(&app);
+        let weak = Rc::downgrade(app);
         glib::timeout_add_seconds_local(1, move || {
             let Some(app) = weak.upgrade() else { return glib::ControlFlow::Break };
             if app.window.is_active() && app.last_activity.get().elapsed() < IDLE_AFTER {
@@ -365,7 +391,7 @@ pub(crate) fn build_ui(gtk_app: &gtk::Application) {
 
         // The performance readout is refreshed ten times a second (raw per-frame numbers, see perf.rs).
         if perf::enabled() {
-            let weak = Rc::downgrade(&app);
+            let weak = Rc::downgrade(app);
             glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
                 let Some(app) = weak.upgrade() else { return glib::ControlFlow::Break };
                 let title_perf = app.performance_in_title.get();
@@ -393,8 +419,11 @@ pub(crate) fn build_ui(gtk_app: &gtk::Application) {
         canvas.connect_view_changed(move || app.update_title());
     }
     app.update_title();
+}
 
-    // ---- keyboard ----
+/// The keyboard: every shortcut (the list is at the top of main.rs).
+fn wire_keyboard(app: &Rc<App>) {
+    let window = &app.window;
     let keys = gtk::EventControllerKey::new();
     let h_held = Rc::new(Cell::new(false)); // ignore key auto-repeat for the mirror toggle
     let f_held = Rc::new(Cell::new(false)); // ...and for fill (one key press = one undo step)
@@ -609,8 +638,11 @@ pub(crate) fn build_ui(gtk_app: &gtk::Application) {
             app.dock.reset_transient();
         });
     }
+}
 
-    // ---- focus on hover ----
+/// Focus on hover.
+fn focus_on_hover(app: &Rc<App>) {
+    let window = &app.window;
     {
         // Pen or mouse over the window while another app has the focus: ask the desktop for it,
         // so shortcuts (undo, space-pan, tool keys...) work the moment the pen is back. Pointer
@@ -621,7 +653,7 @@ pub(crate) fn build_ui(gtk_app: &gtk::Application) {
         hover.set_propagation_phase(gtk::PropagationPhase::Capture);
         let asked = Rc::new(Cell::new(false));
         let ask = {
-            let (app, asked) = (Rc::downgrade(&app), asked.clone());
+            let (app, asked) = (Rc::downgrade(app), asked.clone());
             move || {
                 let Some(app) = app.upgrade() else { return };
                 if app.window.is_active() || asked.get() || app.busy.get() || !settings::focus_on_hover() {
@@ -655,8 +687,11 @@ pub(crate) fn build_ui(gtk_app: &gtk::Application) {
             }
         });
     }
+}
 
-    // ---- closing ----
+/// Closing the window: never while a save runs, and only after asking about unsaved work.
+fn wire_closing(app: &Rc<App>) {
+    let window = &app.window;
     {
         // The colour wheel panel is taken out of the overlay before the window goes.
         let app = app.clone();
@@ -722,13 +757,4 @@ pub(crate) fn build_ui(gtk_app: &gtk::Application) {
         log::shutdown();
         glib::Propagation::Proceed
     });
-
-    window.present();
-    canvas.grab_focus();
-
-    // INKU_BENCH=quick|full|<names>: run the scripted benchmark, write its report, quit.
-    if let Some(scenarios) = bench::requested() {
-        app.force_close.set(true);
-        bench::start(gtk_app, &window, &canvas, scenarios, app.dock.bench_ui());
-    }
 }
