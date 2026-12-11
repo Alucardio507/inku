@@ -19,7 +19,7 @@ Keep the hand-written part under 20 lines. Only the map is auto-generated (`scri
 app/ask.rs 226L gtk The cards that ask before anything is lost (replace a file, discard
 app/files.rs 372L gtk Save, open and new: the flows behind Ctrl+S, Ctrl+Shift+S, Ctrl+E
 app/file_status.rs 641L gtk The file status in the title bar: what the drawing is, what was last
-app/mod.rs 740L gtk The application: its window and wiring (`build_ui`), the file status
+app/mod.rs 734L gtk The application: its window and wiring (`build_ui`), the file status
 app/size_card.rs 415L gtk The size card: pick a new canvas's width and height (Ctrl+Shift+N
 app/window.rs 143L gtk Window helpers: fullscreen, refresh rate, the title bar's north arrow
 backdrop.rs 954L gtk The living background behind the canvas: soft blobs in the drawing's
@@ -54,7 +54,7 @@ brush/texture.rs 303L Brush textures: the built-in tip images (`TipShape`) and t
 brush/tip.rs 474L The brush footprint: which pixels one stamp covers and how much
 brush/wet/gpu.rs 314L The wet engine on the GPU: when a stroke goes there, planning
 brush/wet/kernels.rs 233L The wet engine's CPU reference kernels: sampling, the Gaussian soften
-brush/wet/mod.rs 573L The wet engine (`Smudge`): the Blend tool's, and the pen's with wet ink
+brush/wet/mod.rs 570L The wet engine (`Smudge`): the Blend tool's, and the pen's with wet ink
 brush/wet/paint.rs 659L The paint the brush carries on the CPU: picking it up, turning
 brush/wet/tests.rs 862L gtk Tests of the wet engine: the CPU kernels, paint carrying
 calc.rs 146L A tiny calculator for number fields (as in Krita): type `1024*2`
@@ -68,7 +68,7 @@ canvas/frame.rs 429L gtk The canvas frame (hold F): drag the canvas edges to cro
 canvas/imp.rs 623L gtk The GObject side of the canvas widget: its callbacks, the snapshot
 canvas/input.rs 393L gtk Pointer input: press, motion and release of pen, mouse
 canvas/layers.rs 231L gtk Layer operations and the previews the dock shows (layer thumbnails
-canvas/mod.rs 632L gtk The canvas widget: GPU rendering + all pointer input
+canvas/mod.rs 621L gtk The canvas widget: GPU rendering + all pointer input
 canvas/notice.rs 254L gtk Short notices over the canvas and the step hints (undo/redo limits
 canvas/pulse.rs 348L gtk The undo/redo pulse: a glow that grows out of the pixels a history step
 canvas/resize.rs 392L gtk Brush resizing: the Ctrl+Alt drag with its guide, the wheel
@@ -76,17 +76,24 @@ canvas/scene.rs 869L gtk Drawing the document: tiles on the GPU compositor or th
 canvas/selection.rs 531L gtk The selection on the canvas: the glint over what is selected, marching
 canvas/tools.rs 233L gtk Tool choice and tool settings: colour, size, opacity, the brush presets
 canvas/transform.rs 668L gtk The transform tool on the canvas: handles, hit testing, dragging
+color/button.rs 174L gtk The round colour button: shows a colour, opens the picker
+color/geometry.rs 171L gtk The wheel's geometry: where the hue ring and the lightness/chroma
 color_math.rs 96L UI-independent colour conversion routines shared by the document engine
-color.rs 2138L gtk Colour choice: an OKLCH wheel, a hue ring with a lightness/chroma
+color/mod.rs 65L gtk Colour choice: an OKLCH wheel, a hue ring with a lightness/chroma
+color/paint.rs 207L gtk Painting the wheel: the ring and the square into cairo surfaces pixel
+color/parse.rs 76L gtk Colours as text: parsing what is typed or pasted (`#RRGGBB`, `oklch(L C
+color/picker.rs 974L gtk The picker panel: the wheel, the L/C/H and opacity sliders with their
+color/popover.rs 332L gtk The panel the picker opens in: inside the window (not a popover
+color/tests.rs 169L gtk Tests of colour parsing, the wheel geometry and the gamut
 compute.rs 208L The application's single bounded CPU execution pool
 doc/history.rs 444L A layer's undo history: patches (the pixels a step changed, before
 dock/layers.rs 668L gtk The layers popover: a row per layer (preview, name, visibility, menu)
 dock/layout.rs 420L gtk Where the dock sits and how it shows: its rectangle at an edge, how far
-dock/mod.rs 469L gtk The tool dock: a small panel at one edge of the window that stays out
+dock/mod.rs 461L gtk The tool dock: a small panel at one edge of the window that stays out
 dock/panel.rs 924L gtk The dock's panel: its controls (tool, size, opacity, colour), wiring
 doc/layer_file_tests.rs 299L Layer stacks built for the file tests (`crate::io`), and their own tests
 doc/lift.rs 265L Lifting pixels off a layer for the transform tool and the clipboard
-doc/mod.rs 283L The document: a sparse grid of pixel tiles plus patch-based undo/redo
+doc/mod.rs 275L The document: a sparse grid of pixel tiles plus patch-based undo/redo
 doc/paint.rs 356L Painting into a layer: rectangles, spans and hulls of ink (clipped
 doc/pixels.rs 265L A layer's pixels as a whole: reading them (a pixel, a row, all
 doc/preview.rs 244L Live previews over a layer (effects): the base the preview is computed
@@ -101,7 +108,7 @@ effects/blur.rs 201L Blur: Gaussian (three box passes), motion blur along an ang
 effects/dither.rs 665L Dithering: quantising to levels or a palette, error diffusion
 effects/erosion.rs 225L Erosion and dilation: each pass takes the darkest or lightest (or most
 effects/gravity.rs 164L Pixel gravity: pixels fall in a direction until they land on others
-effects/mod.rs 581L Layer effects: blur, dithering, pixel sorting, pixel gravity and erosion
+effects/mod.rs 571L Layer effects: blur, dithering, pixel sorting, pixel gravity and erosion
 effects/more.rs 1171L The rest of the effects: colour adjustments, a palette, RGB shift
 effects/sort.rs 212L Pixel sorting: runs of pixels along rows or columns, sorted
 effects/tests.rs 185L Tests of the effects: what each does to known pictures, and its edge
@@ -109,12 +116,12 @@ effects_ui.rs 1281L gtk The effect bar: where an effect's settings are set, over
 geometry.rs 494L GTK-independent transform geometry and raster sampling rules
 gpu_canvas/atlas.rs 477L gtk The tile atlases: pages of texture array layers, one family per mip
 gpu_canvas/frame.rs 569L gtk A frame: the tiles, the floating transform and the canvas shape
-gpu_canvas/mod.rs 369L gtk The GPU canvas compositor: every visible tile of every layer is drawn
+gpu_canvas/mod.rs 362L gtk The GPU canvas compositor: every visible tile of every layer is drawn
 gpu_canvas/reduce.rs 232L gtk Work on resident tiles GPU to GPU: reducing a zoom level
 gpu_canvas/selection.rs 556L gtk The selection overlay, drawn by a shader: the glint over what
 gpu_canvas/target.rs 499L gtk The images GTK shows: dmabuf-exportable Vulkan images allocated
 gpu_canvas/tests.rs 671L gtk Tests of the GPU canvas, and the shared test canvas other modules'
-gpu_fx/mod.rs 616L Layer effects on the GPU
+gpu_fx/mod.rs 608L Layer effects on the GPU
 gpu_fx/passes.rs 587L The GPU passes of each effect family (blur chains, pointwise
 gpu_fx/pipelines.rs 275L The effect shaders assembled from their WGSL fragments, their compute
 gpu_fx/tests.rs 423L Tests of the GPU effects: each against its CPU reference
@@ -133,7 +140,7 @@ pointer_lock.rs 132L gtk Wayland pointer lock for the Ctrl+Alt brush resize: the
 raster.rs 452L Exact, gap-free raster of a square swept between two places/sizes
 render/gpu.rs 357L gtk The cache on the GPU canvas: starting it, brush strokes applied
 render/mip.rs 205L gtk The mip maths on the CPU: which zoom level a view wants and prefetches
-render/mod.rs 340L gtk GTK/GDK presentation resources for document tiles
+render/mod.rs 337L gtk GTK/GDK presentation resources for document tiles
 render/residency.rs 292L gtk Full residency on the GPU canvas: when the whole document fits a share
 render/tests.rs 392L gtk Tests of the tile cache: mips, residency, the worker and the GPU path
 render/verify.rs 206L gtk Checks for the benchmark and tests: read the GPU's tiles and frames
