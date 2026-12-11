@@ -4,14 +4,16 @@
 //! soft its edge, and whether pen pressure changes its size and / or its opacity, with a
 //! min-max slider to say how much (the left number is the lightest touch, the right one the
 //! hardest), and which way a square footprint points (upright, random, or along the stroke: a
-//! three-way switch, so it is plain that only one can be on). Options are remembered between
-//! sessions; "Reset" brings the tool back to its defaults.
+//! three-way switch, so it is plain that only one can be on). The Blend tool, and the pen with
+//! wet ink, show the wet paint's settings (what it does, how far paint travels, how much it picks
+//! up and from which layers, its colour, charge and running dry, Soften's blur). Options are
+//! remembered between sessions; "Reset" brings the tool back to its defaults.
 
 use crate::canvas::InkCanvas;
 use crate::blend::BlendMode;
 use crate::brush::mix::MixSpace;
 use crate::brush::tip::dab_coverage;
-use crate::brush::preset::{BrushDirection, BrushPreset, SmudgeKind, MIN_SPACING};
+use crate::brush::preset::{BrushDirection, BrushPreset, PickFrom, SmudgeKind, MIN_SPACING};
 use crate::tool::Tool;
 use gtk4 as gtk;
 use gtk::{cairo, gdk, prelude::*};
@@ -264,7 +266,38 @@ pub struct BrushMenu {
     colour_val: gtk::Label,
     space_row: gtk::Box,
     space: Vec<gtk::ToggleButton>,
+    /// The wet engine's other rows: the pen's switch to it, the touch-down charge, running dry,
+    /// Soften's blur, and what paint is picked up from.
+    wet_row: gtk::Box,
+    wet_on: gtk::Switch,
+    charge_row: gtk::Box,
+    charge: gtk::Scale,
+    charge_val: gtk::Label,
+    run_out_row: gtk::Box,
+    run_out: gtk::Scale,
+    run_out_val: gtk::Label,
+    blur_row: gtk::Box,
+    blur: gtk::Scale,
+    blur_val: gtk::Label,
+    motion_row: gtk::Box,
+    motion_on: gtk::Switch,
+    pick_row: gtk::Box,
+    pick: Vec<gtk::ToggleButton>,
 }
+
+/// The "runs dry" slider: 0 is never, then quadratic up to `RUN_OUT_MAX` brush-widths.
+const RUN_OUT_MAX: f64 = 100.0;
+fn run_out_from_slider(v: f64) -> f64 {
+    let t = (v / 100.0).clamp(0.0, 1.0);
+    RUN_OUT_MAX * t * t
+}
+
+fn slider_from_run_out(widths: f64) -> f64 {
+    (widths / RUN_OUT_MAX).clamp(0.0, 1.0).sqrt() * 100.0
+}
+
+/// The blur slider: 0..=100 is a sigma of 0..=`BLUR_MAX` brush sizes.
+const BLUR_MAX: f64 = 0.25;
 
 /// The spacing slider is quadratic, so the useful small spacings get most of its travel:
 /// 0 is the closest (2%), 100 is one brush size apart.
@@ -508,6 +541,25 @@ impl BrushMenu {
         colour_row.set_tooltip_text(Some("Loads the current colour into the paint on the brush as it travels, so it paints and blends at once (like a wet brush). None only moves what is already on the canvas."));
         let space_items: Vec<(&str, &str)> = MixSpace::ALL.iter().map(|m| (m.label(), m.tip())).collect();
         let (space_row, space) = segmented("Mixing", &space_items);
+        let (wet_row, wet_on) = switch_row("Wet ink");
+        wet_row.set_tooltip_text(Some("The pen paints with wet paint: its colour mixes with what is already on the canvas, as the Blend tool's settings below say."));
+        let (charge_row, charge, charge_val) = slider_row("Charge", "Dry", "Dipped");
+        charge_row.set_tooltip_text(Some("How loaded with the current colour the brush is when it touches down. A charged brush paints at once, so a tap leaves a mark."));
+        let (run_out_row, run_out, run_out_val) = slider_row("Runs dry", "Never", "Late");
+        run_out_row.set_tooltip_text(Some("After how many brush-widths the brush has used up its colour: from there it only spreads the paint it carries."));
+        let (blur_row, blur, blur_val) = slider_row("Blur", "Fine", "Wide");
+        blur_row.set_tooltip_text(Some("How far Soften blurs, as a share of the brush size."));
+        let (motion_row, motion_on) = switch_row("Blur along the stroke");
+        motion_row.set_tooltip_text(Some("Soften only along the way the brush moves, like motion blur, instead of in every direction."));
+        let pick_items: Vec<(&str, &str)> = [
+            (PickFrom::Layer, "Picks paint up from this layer only."),
+            (PickFrom::Below, "Picks paint up from this layer and every visible layer below it: blend on a layer of its own without touching the picture under it."),
+            (PickFrom::All, "Picks paint up from the picture as it is seen, every visible layer."),
+        ]
+        .iter()
+        .map(|(p, tip)| (p.label(), *tip))
+        .collect();
+        let (pick_row, pick) = segmented("Pick up from", &pick_items);
         let (direction_row, direction) = direction_switch();
         direction_row.set_tooltip_text(Some("Which way a square footprint points. A perfectly round brush looks the same either way."));
         let (size_head, size_on) = switch_row("Pressure changes size");
@@ -528,11 +580,17 @@ impl BrushMenu {
             hard_row.upcast_ref(),
             contour_row.upcast_ref(),
             mode_row.upcast_ref(),
+            wet_row.upcast_ref(),
             kind_row.upcast_ref(),
             length_row.upcast_ref(),
             pickup_row.upcast_ref(),
             colour_row.upcast_ref(),
+            charge_row.upcast_ref(),
+            run_out_row.upcast_ref(),
+            blur_row.upcast_ref(),
+            motion_row.upcast_ref(),
             space_row.upcast_ref(),
+            pick_row.upcast_ref(),
             flow_row.upcast_ref(),
             spacing_row.upcast_ref(),
             direction_row.upcast_ref(),
@@ -604,6 +662,21 @@ impl BrushMenu {
             colour_val,
             space_row,
             space,
+            wet_row,
+            wet_on,
+            charge_row,
+            charge,
+            charge_val,
+            run_out_row,
+            run_out,
+            run_out_val,
+            blur_row,
+            blur,
+            blur_val,
+            motion_row,
+            motion_on,
+            pick_row,
+            pick,
         });
         me.wire(&reset);
         me
@@ -677,6 +750,64 @@ impl BrushMenu {
                 }
             }
         });
+        self.charge.connect_value_changed({
+            let weak = weak.clone();
+            move |s| {
+                if let Some(me) = weak.upgrade() {
+                    me.edit(|o| o.wet.charge = (s.value() / 100.0).clamp(0.0, 1.0));
+                }
+            }
+        });
+        self.run_out.connect_value_changed({
+            let weak = weak.clone();
+            move |s| {
+                if let Some(me) = weak.upgrade() {
+                    me.edit(|o| o.wet.run_out = run_out_from_slider(s.value()));
+                }
+            }
+        });
+        self.blur.connect_value_changed({
+            let weak = weak.clone();
+            move |s| {
+                if let Some(me) = weak.upgrade() {
+                    me.edit(|o| o.wet.blur = (s.value() / 100.0).clamp(0.0, 1.0) * BLUR_MAX);
+                }
+            }
+        });
+        self.wet_on.connect_active_notify({
+            let weak = weak.clone();
+            move |s| {
+                if let Some(me) = weak.upgrade() {
+                    me.edit(|o| {
+                        o.ink.wet = s.is_active();
+                        if o.ink.wet && o.wet.charge <= 0.0 && o.wet.colour <= 0.0 {
+                            // A brush with no colour on it would paint nothing: load some.
+                            let d = BrushPreset::for_tool(Tool::Pen).wet;
+                            (o.wet.charge, o.wet.colour) = (d.charge, d.colour);
+                        }
+                    });
+                }
+            }
+        });
+        self.motion_on.connect_active_notify({
+            let weak = weak.clone();
+            move |s| {
+                if let Some(me) = weak.upgrade() {
+                    me.edit(|o| o.wet.motion_blur = s.is_active());
+                }
+            }
+        });
+        for (button, from) in self.pick.iter().zip(PickFrom::ALL) {
+            let weak = weak.clone();
+            button.connect_toggled(move |b| {
+                if !b.is_active() {
+                    return;
+                }
+                if let Some(me) = weak.upgrade() {
+                    me.edit(|o| o.wet.pick_from = from);
+                }
+            });
+        }
         self.colour.connect_value_changed({
             let weak = weak.clone();
             move |s| {
@@ -868,16 +999,43 @@ impl BrushMenu {
         // Each tool shows only the controls that mean something for it.
         let tool = self.tool.get();
         let blending = tool == Tool::Blend;
-        self.mode_row.set_visible(tool == Tool::Pen);
+        let pen = tool == Tool::Pen;
+        // The wet engine's rows: the Blend tool's, and the pen's (dimmed until wet ink is on).
+        let wet_rows = blending || pen;
+        let wet = blending || (pen && o.ink.wet);
+        self.mode_row.set_visible(pen);
+        self.mode_row.set_sensitive(!wet); // (wet paint mixes; it has no blend mode)
         self.contour_row.set_visible(!blending);
         self.flow_row.set_visible(!blending);
-        self.kind_row.set_visible(blending);
-        // Soften ignores these: dim them rather than hide them. Hiding resized the panel under the
+        self.wet_row.set_visible(pen);
+        set_switch(&self.wet_on, o.ink.wet);
+        self.kind_row.set_visible(wet_rows);
+        self.kind_row.set_sensitive(wet);
+        self.pick_row.set_visible(wet_rows);
+        self.pick_row.set_sensitive(wet);
+        // Rows that do not apply are dimmed, never hidden: hiding resized the panel under the
         // pointer (it is centred on the brush button), which then counted as leaving it and closed it.
+        // (So which rows show depends on the tool alone.)
         let carries = o.wet.kind != SmudgeKind::Soften;
-        for row in [&self.length_row, &self.pickup_row, &self.colour_row, &self.space_row] {
-            row.set_visible(blending);
-            row.set_sensitive(carries);
+        for row in [&self.length_row, &self.pickup_row, &self.colour_row, &self.space_row, &self.charge_row, &self.run_out_row] {
+            row.set_visible(wet_rows);
+            row.set_sensitive(wet && carries);
+        }
+        for row in [&self.blur_row, &self.motion_row] {
+            row.set_visible(wet_rows);
+            row.set_sensitive(wet && !carries);
+        }
+        set_scale(&self.charge, (o.wet.charge * 100.0).round());
+        self.charge_val.set_text(&format!("{}%", (o.wet.charge * 100.0).round() as i64));
+        set_scale(&self.run_out, slider_from_run_out(o.wet.run_out).round());
+        self.run_out_val.set_text(&if o.wet.run_out <= 0.0 { "Never".to_string() } else { format!("{:.0} widths", o.wet.run_out.max(1.0)) });
+        set_scale(&self.blur, (o.wet.blur / BLUR_MAX * 100.0).round());
+        self.blur_val.set_text(&format!("{:.0}%", o.wet.blur * 100.0));
+        set_switch(&self.motion_on, o.wet.motion_blur);
+        for (button, from) in self.pick.iter().zip(PickFrom::ALL) {
+            if o.wet.pick_from == from && !button.is_active() {
+                button.set_active(true);
+            }
         }
         self.direction_row.set_visible(!blending);
         set_scale(&self.flow, (o.ink.flow * 100.0).round());

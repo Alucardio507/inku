@@ -39,6 +39,32 @@ pub enum BrushDirection {
     Follow,
 }
 
+/// Where the wet engine picks paint up from. It always paints on the selected layer; picking up
+/// from other layers is how you blend on a layer of its own (Clip Studio's "refer to other
+/// layers", Krita's "sample merged").
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PickFrom {
+    /// The selected layer only (the original).
+    #[default]
+    Layer,
+    /// The selected layer over every visible layer below it.
+    Below,
+    /// Every visible layer: the picture as it is seen.
+    All,
+}
+
+impl PickFrom {
+    pub const ALL: [PickFrom; 3] = [PickFrom::Layer, PickFrom::Below, PickFrom::All];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PickFrom::Layer => "This layer",
+            PickFrom::Below => "Layers below",
+            PickFrom::All => "All layers",
+        }
+    }
+}
+
 /// What the Blend tool does with the colour under it.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum SmudgeKind {
@@ -195,11 +221,13 @@ pub struct Wet {
     pub blur: f64,
     /// Soften: blur only along the way the brush moves (a directional smear, like motion blur).
     pub motion_blur: bool,
+    /// Where paint is picked up from (it is always laid on the selected layer).
+    pub pick_from: PickFrom,
 }
 
 impl Default for Wet {
     fn default() -> Self {
-        Wet { kind: SmudgeKind::Smear, length: 0.5, pickup: 0.72, mix_space: MixSpace::Standard, colour: 0.0, charge: 0.0, run_out: 0.0, blur: 0.05, motion_blur: false }
+        Wet { kind: SmudgeKind::Smear, length: 0.5, pickup: 0.72, mix_space: MixSpace::Standard, colour: 0.0, charge: 0.0, run_out: 0.0, blur: 0.05, motion_blur: false, pick_from: PickFrom::Layer }
     }
 }
 
@@ -232,6 +260,15 @@ impl BrushPreset {
             p.wet.length = 0.35;
             p.wet.pickup = 0.85;
             p.wet.mix_space = MixSpace::Light;
+        }
+        if tool == Tool::Pen {
+            // Wet ink (off until switched on): dipped in the colour, which keeps flowing as it
+            // mixes with what it passes, in light so mixes stay bright.
+            p.wet.length = 0.4;
+            p.wet.pickup = 0.6;
+            p.wet.mix_space = MixSpace::Light;
+            p.wet.colour = 0.35;
+            p.wet.charge = 1.0;
         }
         p
     }

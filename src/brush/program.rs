@@ -72,6 +72,8 @@ pub struct BrushProgram {
     /// Soften's blur (sigma in brush sizes) and whether it is directional (see `preset::Wet`).
     pub blur: f64,
     pub motion_blur: bool,
+    /// Where the wet engine picks paint up from (see `preset::PickFrom`).
+    pub pick_from: super::preset::PickFrom,
 }
 
 impl Tool {
@@ -108,6 +110,7 @@ impl Tool {
             run_out: 0.0,
             blur: 0.05,
             motion_blur: false,
+            pick_from: super::preset::PickFrom::Layer,
         };
         match self {
             Tool::Pen => pen,
@@ -172,6 +175,7 @@ impl BrushProgram {
             run_out: p.wet.run_out,
             blur: p.wet.blur,
             motion_blur: p.wet.motion_blur,
+            pick_from: p.wet.pick_from,
             ..self
         };
         if p.ink.wet && !s.erases() {

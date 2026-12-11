@@ -3,6 +3,9 @@
 //! on goes to the engine: the Blend tool's own (`wet`), or the ink engine (`ink`) for every
 //! other brush, which draws hard plain brushes as exact swept shapes and the rest as stamps.
 
+use std::sync::Arc;
+
+use super::source::PickupSource;
 use super::gpu_wet::SmudgeGpu;
 use super::ink::Dabs;
 use super::tip::brush_px;
@@ -22,6 +25,8 @@ pub struct Stroke {
     batching: bool,
     /// See `set_gpu_capture`.
     gpu_capture: bool,
+    /// See `set_pickup_source`.
+    source: Option<Arc<PickupSource>>,
     /// The last sample drawn, so a size change can be stamped at once.
     sample: Option<PenSample>,
     /// Distance travelled along the stroke so far (canvas px), for the dynamics' distance sensor.
@@ -45,6 +50,7 @@ impl Stroke {
             smudge: None,
             batching: false,
             gpu_capture: false,
+            source: None,
             sample: None,
             distance: 0.0,
             t0: None,
@@ -81,6 +87,13 @@ impl Stroke {
         let brush = self.dabs.as_mut().is_some_and(|d| d.collect(doc, crate::gpu_readback::Collect::Ready));
         let blend = self.smudge.as_mut().is_some_and(|s| s.collect_gpu(doc, crate::gpu_readback::Collect::Ready));
         brush || blend
+    }
+
+    /// What the wet engine picks paint up from besides the layer it paints on: the layers around
+    /// it (see `PickFrom`; the canvas makes it when the brush asks for it, before the first
+    /// sample).
+    pub fn set_pickup_source(&mut self, source: Option<Arc<PickupSource>>) {
+        self.source = source;
     }
 
     /// Ask the GPU brush (now and for the rest of the stroke) to keep a GPU-side copy of its
@@ -250,7 +263,7 @@ impl Stroke {
         let strength = (st.alpha as f64 * st.opacity_factor(sample) / 255.0).clamp(0.0, 1.0);
 
         let Some(mut smudge) = self.smudge.take() else {
-            let mut smudge = Smudge::new(doc, x, y, size, &st);
+            let mut smudge = Smudge::new(doc, x, y, size, &st, self.source.clone());
             if let Some(engine) = smudge.gpu.as_mut() {
                 engine.set_capture(self.gpu_capture);
             }

@@ -2331,6 +2331,34 @@ pub struct LayerInfo {
     pub locked: bool,
 }
 
+/// Composite one layer's premultiplied pixel `px`, at `opacity`, over `out` (premultiplied
+/// levels): the byte maths every flattened picture of the stack uses (`LayerStack::sample_area`,
+/// and the Blend tool's pick-up from other layers, `brush::source`).
+#[inline]
+pub(crate) fn layer_over(out: &mut [u32; 4], px: u32, opacity: f64) {
+    let mut src = px.to_ne_bytes();
+    if opacity < 1.0 {
+        for channel in &mut src {
+            *channel = (*channel as f64 * opacity).round() as u8;
+        }
+    }
+    if src[3] == 0 {
+        return;
+    }
+    let inv = 255u32 - src[3] as u32;
+    for k in 0..4 {
+        out[k] = (src[k] as u32 + (out[k] * inv + 127) / 255).min(255);
+    }
+}
+
+/// The pixels of some layers as they are now, bottom to top: each visible layer's opacity and
+/// its tiles (shared, so taking it copies nothing; later edits copy on write). See
+/// `LayerStack::layers_around`.
+pub struct LayerTiles {
+    pub opacity: f64,
+    pub tiles: Vec<Option<Arc<Vec<u32>>>>,
+}
+
 /// Which layers of the stack to composite (see `LayerStack::sample_area_part`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum LayerPart {
@@ -2902,19 +2930,7 @@ impl LayerStack {
                         let mut out = [0u32; 4];
                         for layer in &layers {
                             let Some(pix) = layer.tiles[ti] else { continue };
-                            let mut src = pix[px].to_ne_bytes();
-                            if layer.opacity < 1.0 {
-                                for channel in &mut src {
-                                    *channel = (*channel as f64 * layer.opacity).round() as u8;
-                                }
-                            }
-                            if src[3] == 0 {
-                                continue;
-                            }
-                            let inv = 255u32 - src[3] as u32;
-                            for k in 0..4 {
-                                out[k] = (src[k] as u32 + (out[k] * inv + 127) / 255).min(255);
-                            }
+                            layer_over(&mut out, pix[px], layer.opacity);
                         }
                         for k in 0..4 {
                             sum[k] += out[k];
@@ -2929,6 +2945,26 @@ impl LayerStack {
             row
         });
         bands.concat()
+    }
+
+    /// The visible layers below the selected one and those above it (bottom to top), and the
+    /// selected layer's own opacity: what a brush that picks paint up from other layers sees
+    /// around the layer it paints on.
+    pub fn layers_around(&self) -> (Vec<LayerTiles>, Vec<LayerTiles>, f64) {
+        let take = |range: &mut dyn Iterator<Item = &Layer>| -> Vec<LayerTiles> {
+            range
+                .filter(|l| l.visible)
+                .map(|l| LayerTiles {
+                    opacity: if l.opacity.is_finite() { l.opacity.clamp(0.0, 1.0) } else { 1.0 },
+                    tiles: l.doc.tiles.iter().map(|t| t.as_ref().map(|t| t.pix.clone())).collect(),
+                })
+                .collect()
+        };
+        let n = self.layers.len();
+        let active = self.active.min(n);
+        let below = take(&mut self.layers[..active].iter());
+        let above = take(&mut self.layers[(active + 1).min(n)..].iter());
+        (below, above, self.layer_opacity(self.active))
     }
 
     /// Index of the selected layer (the one a transform lifts its pixels from).
@@ -4821,6 +4857,33 @@ pub(crate) mod layer_file_tests {
         stack.layers[0].opacity = f64::NAN;
         assert_eq!(stack.layer_opacity(0), 1.0);
         assert_eq!(stack.layer_opacity(1), 1.0);
+    }
+
+    #[test]
+    fn the_layers_around_a_brush_are_flattened_as_the_canvas_shows_them() {
+        let px = |r: u8, g: u8, b: u8, a: u8| u32::from_ne_bytes([r, g, b, a]);
+        // Bottom: opaque red. Middle (selected): blank. Top: half-transparent blue at 50% opacity.
+        let mut stack = LayerStack::new(300, 300);
+        stack.fill_rect(IRect { x0: 0, y0: 0, x1: 300, y1: 300 }, px(255, 0, 0, 255));
+        stack.add_layer();
+        stack.add_layer();
+        stack.fill_rect(IRect { x0: 0, y0: 0, x1: 300, y1: 300 }, px(0, 0, 128, 128));
+        stack.layers[2].opacity = 0.5;
+        stack.select_layer(1);
+        let (below, above, opacity) = stack.layers_around();
+        assert_eq!((below.len(), above.len(), opacity), (1, 1, 1.0));
+        let src = crate::brush::source::PickupSource::new(300, 300, below, above, opacity);
+        let (mut b, mut a) = (vec![0; 4], vec![0; 4]);
+        src.read_row(10, 298, &mut b, &mut a);
+        assert_eq!(b[0], px(255, 0, 0, 255));
+        assert_eq!(a[0], px(0, 0, 64, 64), "the top layer at half opacity");
+        assert_eq!((b[2], a[2]), (0, 0), "off the canvas is blank");
+        // The same as the stack's own flattening (only the selected layer, blank here, between).
+        let shown = stack.sample_area(1, 1, 1, |_, _| (5.0, 5.0));
+        let mut over = [0u32; 4];
+        layer_over(&mut over, b[0], 1.0);
+        layer_over(&mut over, a[0], 1.0);
+        assert_eq!(over.map(|c| c as u8).to_vec(), shown);
     }
 
     #[test]

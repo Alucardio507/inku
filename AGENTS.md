@@ -23,25 +23,26 @@ blend.rs 514L The pixel maths of the brush engines: blend modes and quantising (
 brush/dynamics.rs 516L Brush dynamics: what the pen does (sensors) shaping what the brush does
 brush/golden.rs 334L gtk Brush reference pictures: the safety net for reworking the brush
 brush/gpu_ink.rs 1440L GPU brush rasterisation and compositing
-brush/gpu_wet.rs 1247L The Blend tool on the GPU
+brush/gpu_wet.rs 1311L The Blend tool on the GPU
 brush/ink.rs 1140L The ink engine: every brush but the Blend tool, on one raster path
-brushmenu.rs 1010L gtk The brush editor: right-click the brush button in the dock
+brushmenu.rs 1168L gtk The brush editor: right-click the brush button in the dock
 brush/mix.rs 245L The colour spaces the Blend tool mixes in (`MixSpace`): a pixel
-brush/mod.rs 37L Brushes: everything between a pen sample and the pixels it changes
+brush/mod.rs 39L Brushes: everything between a pen sample and the pixels it changes
 brush/path.rs 352L The path a stroke follows: pen samples in, the samples to draw out
-brush/preset.rs 399L Brush presets: everything the user can set about a brush, as data
-brush/program.rs 488L A brush compiled for a stroke: the tool, its preset, size, opacity
-brush/stroke.rs 338L A stroke in progress: the one object the canvas talks to (`add_pen`
+brush/preset.rs 436L Brush presets: everything the user can set about a brush, as data
+brush/program.rs 492L A brush compiled for a stroke: the tool, its preset, size, opacity
+brush/source.rs 161L What the wet engine picks paint up from when that is more than
+brush/stroke.rs 351L A stroke in progress: the one object the canvas talks to (`add_pen`
 brush/texture.rs 303L Brush textures: the built-in tip images (`TipShape`) and the paper grain
 brush/tip.rs 408L The brush footprint: which pixels one stamp covers and how much
-brush/wet.rs 1967L The wet engine (`Smudge`): the Blend tool's, and the pen's with wet ink
+brush/wet.rs 2149L The wet engine (`Smudge`): the Blend tool's, and the pen's with wet ink
 calc.rs 146L A tiny calculator for number fields (as in Krita): type `1024*2`
-canvas.rs 6853L gtk The canvas widget: GPU rendering + all pointer input
+canvas.rs 6857L gtk The canvas widget: GPU rendering + all pointer input
 color_math.rs 96L UI-independent colour conversion routines shared by the document engine
 color.rs 2141L gtk Colour choice: an OKLCH wheel, a hue ring with a lightness/chroma
 compute.rs 208L The application's single bounded CPU execution pool
 dock.rs 2878L gtk The tool dock: a small panel at one edge of the window that stays out
-doc.rs 5016L The document: a sparse grid of pixel tiles plus patch-based undo/redo
+doc.rs 5079L The document: a sparse grid of pixel tiles plus patch-based undo/redo
 effects/ascii.rs 368L ASCII art: the layer redrawn as a grid of text characters, one per
 effects/more.rs 1171L The rest of the effects: colour adjustments, a palette, RGB shift
 effects.rs 2206L Layer effects: blur, dithering, pixel sorting, pixel gravity and erosion

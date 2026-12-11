@@ -8,7 +8,8 @@
 //!   * `texture` the built-in tip images and the paper grain
 //!   * `tip`     the footprint: which pixels one stamp covers and how much (shape maths, masks)
 //!   * `ink`     the ink engine: exact sweeps (hard brushes) or stamps, stroke alpha, repaint
-//!   * `wet`     the Blend tool: carried paint that is picked up, slid along and laid down
+//!   * `wet`     the wet engine (the Blend tool, wet ink): paint picked up, slid along, laid down
+//!   * `source`  what it picks up from besides the layer it paints on (the layers around it)
 //!   * `mix`     the colour spaces the Blend tool mixes in
 //!   * `gpu_ink`, `gpu_wet`  the GPU kernels of `ink` and `wet` (the CPU code is their reference)
 //!   * `golden`  reference pictures every engine change is checked against (tests only)
@@ -24,6 +25,7 @@ pub(crate) mod mix;
 pub(crate) mod path;
 pub(crate) mod preset;
 pub(crate) mod program;
+pub(crate) mod source;
 mod stroke;
 pub(crate) mod texture;
 pub(crate) mod tip;

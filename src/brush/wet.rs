@@ -49,6 +49,8 @@ use super::gpu_wet::{
     GpuStamp, Job, SmudgeGpu, CARRY_HALF, FLAG_INIT, OP_LAY, OP_MIX, OP_RESAMPLE, OP_SMEAR_UPDATE, OP_SOFTEN,
 };
 use super::mix::MixSpace;
+use super::source::{self, PickupSource};
+use std::sync::Arc;
 use super::stroke::{gpu_allowed, gpu_forced};
 use super::tip::*;
 use crate::compute::par_chunks;
@@ -482,6 +484,15 @@ pub(super) struct Smudge {
     cov: Vec<f32>,
     rows: Vec<u32>,
     work: Vec<[f32; 4]>,
+    /// Picking up from the layers around the one painted (`PickFrom::Below` / `All`): them,
+    /// flattened, and for the working region the flattened pictures below and above (in the
+    /// mixing space) and `seen`, what the brush sees: `source::seen` of the three. Every pick-up
+    /// reads `seen` then; paint is laid on `work` alone.
+    source: Option<Arc<PickupSource>>,
+    below: Vec<[f32; 4]>,
+    above: Vec<[f32; 4]>,
+    seen: Vec<[f32; 4]>,
+    src_rows: (Vec<u32>, Vec<u32>),
     tmp: Vec<[f32; 4]>,
     tmp2: Vec<[f32; 4]>,
     blurred: Vec<[f32; 4]>,
@@ -519,8 +530,8 @@ fn write_spans(doc: &mut Doc, rect: &IRect, px: &[u32], spans: &[u32]) {
 
 impl Smudge {
     /// Pick up the picture under a brush centred on (x, y). Nothing is painted.
-    pub(super) fn new(doc: &Doc, x: f64, y: f64, size: i32, st: &BrushProgram) -> Smudge {
-        let gpu = if gpu_blend_wanted(size) { SmudgeGpu::try_new(doc) } else { None };
+    pub(super) fn new(doc: &Doc, x: f64, y: f64, size: i32, st: &BrushProgram, source: Option<Arc<PickupSource>>) -> Smudge {
+        let gpu = if gpu_blend_wanted(size) { SmudgeGpu::try_new(doc, source.clone()) } else { None };
         let (size, grid_target) =
             if gpu.is_some() { (size.min(SMUDGE_MAX_GPU), GRID_TARGET_GPU) } else { (size.min(SMUDGE_MAX_CPU), GRID_TARGET_CPU) };
         let cell = cell_for(size, grid_target);
@@ -549,6 +560,11 @@ impl Smudge {
             cov: Vec::new(),
             rows: Vec::new(),
             work: Vec::new(),
+            source,
+            below: Vec::new(),
+            above: Vec::new(),
+            seen: Vec::new(),
+            src_rows: (Vec::new(), Vec::new()),
             tmp: Vec::new(),
             tmp2: Vec::new(),
             blurred: Vec::new(),
@@ -726,6 +742,41 @@ impl Smudge {
                 conv(j, out);
             }
         }
+        self.load_source(rg);
+    }
+
+    /// `load` for the layers around (when picking up from them): the two flattened pictures for
+    /// region `rg`, and `seen` over all of it.
+    fn load_source(&mut self, rg: IRect) {
+        let Some(src) = self.source.clone() else { return };
+        let (rw, rh) = ((rg.x1 - rg.x0) as usize, (rg.y1 - rg.y0) as usize);
+        let space = self.space;
+        self.below.clear();
+        self.above.clear();
+        let (b, a) = &mut self.src_rows;
+        b.resize(rw, 0);
+        a.resize(rw, 0);
+        for y in rg.y0..rg.y1 {
+            src.read_row(y, rg.x0, b, a);
+            self.below.extend(b.iter().map(|&p| space.to_work(p)));
+            self.above.extend(a.iter().map(|&p| space.to_work(p)));
+        }
+        self.seen.clear();
+        self.seen.resize(rw * rh, [0.0; 4]);
+        self.refresh_seen(rg, rg);
+    }
+
+    /// Recompute `seen` over `area` (inside the working region `rg`) after paint was laid there.
+    fn refresh_seen(&mut self, rg: IRect, area: IRect) {
+        let Some(src) = self.source.as_ref() else { return };
+        let rw = (rg.x1 - rg.x0) as usize;
+        let opacity = src.opacity;
+        for y in area.y0..area.y1 {
+            let row = (y - rg.y0) as usize * rw;
+            for i in row + (area.x0 - rg.x0) as usize..row + (area.x1 - rg.x0) as usize {
+                self.seen[i] = source::seen(self.work[i], opacity, self.below[i], self.above[i]);
+            }
+        }
     }
 
     /// The colour a Mix brush wants to carry: the mean of the canvas under the brush, weighted
@@ -752,7 +803,7 @@ impl Smudge {
                 let t = (((cx - x) * dir.0 + (cy - y) * dir.1) / half).clamp(-1.0, 1.0);
                 let lead = (0.5 + 0.5 * t) as f32;
                 let w = m * (lead * lead + 0.02);
-                let under = tap_avg(&self.work, rw, rh, rg, cx, cy, cellf, taps);
+                let under = tap_avg(if self.source.is_some() { &self.seen } else { &self.work }, rw, rh, rg, cx, cy, cellf, taps);
                 for k in 0..4 {
                     sum[k] += under[k] * w;
                 }
@@ -796,7 +847,7 @@ impl Smudge {
             let cy = gt + (j as f64 + 0.5) * cellf;
             for i in 0..g {
                 let cx = gl + (i as f64 + 0.5) * cellf;
-                self.carry[j * g + i] = tap_avg(&self.work, rw, rh, rg, cx, cy, cellf, taps);
+                self.carry[j * g + i] = tap_avg(if self.source.is_some() { &self.seen } else { &self.work }, rw, rh, rg, cx, cy, cellf, taps);
             }
         }
         self.charge(st);
@@ -1163,7 +1214,7 @@ impl Smudge {
                 let a = grid_pickup_share(m, share);
                 if a > 0.0 {
                     let cx = prev.0 + (i as f64 + 0.5) * cellf;
-                    let under = tap_avg(&self.work, rw, rh, rg, cx, cy, cellf, taps);
+                    let under = tap_avg(if self.source.is_some() { &self.seen } else { &self.work }, rw, rh, rg, cx, cy, cellf, taps);
                     for k in 0..4 {
                         c[k] += (under[k] - c[k]) * a;
                     }
@@ -1233,7 +1284,8 @@ impl Smudge {
                 self.tmp.clear();
                 for yy in sb.y0..sb.y1 {
                     let s = ((yy - rg.y0) as usize) * rw + (sb.x0 - rg.x0) as usize;
-                    self.tmp.extend_from_slice(&self.work[s..s + sw]);
+                    let img = if self.source.is_some() { &self.seen } else { &self.work };
+                    self.tmp.extend_from_slice(&img[s..s + sw]);
                 }
                 if self.motion {
                     // Along the stroke only: a directional smear (no movement, no blur).
@@ -1312,6 +1364,7 @@ impl Smudge {
                 lay(ri, row);
             }
         }
+        self.refresh_seen(rg, fp);
     }
 
     /// Round the working region's footprint to bytes (remembering what the rounding left over)
@@ -1378,7 +1431,7 @@ impl Smudge {
 mod tests {
     use super::*;
     use crate::tool::Tool;
-    use crate::brush::preset::{BrushPreset, SmudgeKind};
+    use crate::brush::preset::{BrushPreset, PickFrom, SmudgeKind};
     use super::super::stroke::{force_gpu_for_tests, Stroke};
 
     #[test]
@@ -1589,6 +1642,135 @@ mod tests {
         let (plain, motion) = (spread(false), spread(true));
         assert!(plain > 8, "the plain blur spreads the line: {plain}");
         assert!(motion < plain / 4, "the motion blur keeps it: {motion} vs {plain}");
+    }
+
+    /// A picture on the bottom layer, an empty layer over it (selected) and, with `top`, a
+    /// translucent green layer over that.
+    fn layered(top: bool) -> crate::doc::LayerStack {
+        let mut stack = crate::doc::LayerStack::new(400, 120);
+        stack.fill_rect(IRect { x0: 0, y0: 0, x1: 200, y1: 120 }, crate::tool::pixel(240, 30, 20, 255));
+        stack.fill_rect(IRect { x0: 200, y0: 0, x1: 400, y1: 120 }, crate::tool::pixel(20, 40, 240, 255));
+        stack.fill_rect(IRect { x0: 120, y0: 30, x1: 150, y1: 80 }, crate::tool::pixel(240, 220, 30, 255));
+        stack.add_layer();
+        if top {
+            stack.add_layer();
+            stack.fill_rect(IRect { x0: 0, y0: 0, x1: 400, y1: 60 }, u32::from_ne_bytes([0, 90, 0, 90]));
+            stack.select_layer(1);
+        }
+        stack
+    }
+
+    /// One wavy stroke across `layered(top)` with the brush picking up `from`; the stack after.
+    fn blend_layered(top: bool, from: PickFrom, kind: SmudgeKind, space: MixSpace, gpu: Option<bool>) -> crate::doc::LayerStack {
+        force_gpu_for_tests(gpu);
+        let mut stack = layered(top);
+        let mut style = blend_style(BrushPreset::default().with(|o| {
+            o.wet.kind = kind;
+            o.wet.mix_space = space;
+            o.wet.length = 0.6;
+            o.wet.pick_from = from;
+        }));
+        style.default_width = 48.0;
+        let mut s = Stroke::new(style);
+        s.set_pickup_source(PickupSource::for_stack(&stack, from));
+        let d: &mut Doc = &mut stack;
+        d.begin_stroke();
+        s.add(d, 60.0, 60.0, 1.0);
+        for i in 1..=90 {
+            let t = i as f64 / 90.0;
+            s.begin_batch();
+            s.add(d, 60.0 + 280.0 * t, 60.0 + 12.0 * (t * 6.0).sin(), 1.0);
+            s.end_batch(d);
+        }
+        s.finish(d);
+        d.end_stroke();
+        force_gpu_for_tests(None);
+        stack
+    }
+
+    #[test]
+    fn blending_on_an_empty_layer_picks_up_the_layers_below() {
+        // (`Doc::pixel_at`: the selected layer alone; the stack's own `pixel_at` is the picture.)
+        let alpha_at = |st: &crate::doc::LayerStack, x: i32| Doc::pixel_at(st, x, 60).to_ne_bytes()[3];
+        // Only this layer: there is nothing on it to blend.
+        let alone = blend_layered(false, PickFrom::Layer, SmudgeKind::Smear, MixSpace::Standard, Some(false));
+        assert!((0..400).all(|x| alpha_at(&alone, x) == 0), "an empty layer stays empty");
+        // From the layers below: the picture is smeared onto the empty layer.
+        let below = blend_layered(false, PickFrom::Below, SmudgeKind::Smear, MixSpace::Standard, Some(false));
+        assert!(alpha_at(&below, 150) > 150, "paint was laid on the selected layer: {}", alpha_at(&below, 150));
+        // What is seen is what blending the picture itself gives (in the Standard space, where
+        // laying paint on a layer above and mixing it in are the same sum).
+        let mut flat = layered(false);
+        flat.select_layer(0);
+        let mut style = blend_style(BrushPreset::default().with(|o| o.wet.length = 0.6));
+        style.default_width = 48.0;
+        let mut s = Stroke::new(style);
+        force_gpu_for_tests(Some(false));
+        let d: &mut Doc = &mut flat;
+        d.begin_stroke();
+        s.add(d, 60.0, 60.0, 1.0);
+        for i in 1..=90 {
+            let t = i as f64 / 90.0;
+            s.begin_batch();
+            s.add(d, 60.0 + 280.0 * t, 60.0 + 12.0 * (t * 6.0).sin(), 1.0);
+            s.end_batch(d);
+        }
+        s.finish(d);
+        d.end_stroke();
+        force_gpu_for_tests(None);
+        let mut worst = 0;
+        for y in 0..120 {
+            for x in 0..400 {
+                let (a, b) = (below.pixel_at(x, y).to_ne_bytes(), flat.pixel_at(x, y).to_ne_bytes());
+                worst = worst.max((0..4).map(|k| (a[k] as i32 - b[k] as i32).abs()).max().unwrap());
+            }
+        }
+        assert!(worst <= 3, "blending on a layer above looks like blending the picture: worst {worst}");
+        // ...and the layer below is as it was.
+        let mut untouched = below;
+        untouched.select_layer(0);
+        assert_eq!(Doc::pixel_at(&untouched, 215, 60), crate::tool::pixel(20, 40, 240, 255));
+        // Every kind picks up from below (Soften blurs what is seen).
+        for kind in [SmudgeKind::Mix, SmudgeKind::Soften] {
+            let st = blend_layered(false, PickFrom::Below, kind, MixSpace::Standard, Some(false));
+            assert!(alpha_at(&st, 150) > 100, "{kind:?}: {}", alpha_at(&st, 150));
+        }
+    }
+
+    #[test]
+    fn gpu_pickup_from_other_layers_matches_the_cpu() {
+        crate::gpu::initialize_async();
+        for _ in 0..100 {
+            if crate::gpu::is_ready() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        if !crate::gpu::is_ready() {
+            eprintln!("no compute device: skipping");
+            return;
+        }
+        for (from, top) in [(PickFrom::Below, false), (PickFrom::All, true)] {
+            for kind in SmudgeKind::ALL {
+                for space in MixSpace::ALL {
+                    let cpu = blend_layered(top, from, kind, space, Some(false));
+                    let gpu = blend_layered(top, from, kind, space, Some(true));
+                    let (mut worst, mut total) = (0i32, 0i64);
+                    for y in 0..120 {
+                        for x in 0..400 {
+                            let (a, b) = (Doc::pixel_at(&cpu, x, y).to_ne_bytes(), Doc::pixel_at(&gpu, x, y).to_ne_bytes());
+                            for k in 0..4 {
+                                let diff = (a[k] as i32 - b[k] as i32).abs();
+                                worst = worst.max(diff);
+                                total += diff as i64;
+                            }
+                        }
+                    }
+                    let mean = total as f64 / (400.0 * 120.0 * 4.0);
+                    assert!(worst <= 12 && mean < 1.0, "{from:?} {kind:?} in {space:?}: worst {worst}, mean {mean:.3}");
+                }
+            }
+        }
     }
 
     fn red_and_blue(w: i32, edge: i32) -> Doc {

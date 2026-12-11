@@ -37,6 +37,7 @@ use crate::{
     gpu_util::storage_entry,
     raster::IRect,
 };
+use super::source::PickupSource;
 
 /// Bytes of resident state per tile slot: 256 x 256 pixels x 3 words.
 const TILE: usize = 256;
@@ -44,6 +45,9 @@ const TILE_PIXELS: usize = TILE * TILE;
 const STATE_SLOT_BYTES: u64 = (TILE_PIXELS * 3 * 4) as u64;
 const SEL_SLOT_WORDS: usize = TILE_PIXELS / 32;
 const SEL_SLOT_BYTES: u64 = (SEL_SLOT_WORDS * 4) as u64;
+/// Bytes per tile slot of the layers around (`source::PickupSource`): two words per pixel, the
+/// flattened picture below and the one above.
+const SRC_SLOT_BYTES: u64 = (TILE_PIXELS * 2 * 4) as u64;
 const NO_SLOT: u32 = u32::MAX;
 const INITIAL_SLOTS: u32 = 8;
 
@@ -74,6 +78,9 @@ pub(crate) const OP_LAY: u32 = 16;
 /// `GpuStamp::misc[1]` bits.
 pub(crate) const FLAG_SELECTION: u32 = 1;
 pub(crate) const FLAG_INIT: u32 = 2;
+/// Pick-ups read what is seen through the layers around (`src_px`, `seen_at`); `tex.w` is the
+/// painted layer's opacity.
+pub(crate) const FLAG_SOURCE: u32 = 4;
 
 /// One entry of the per-stamp parameter table. The WGSL `Stamp` struct has exactly this layout.
 #[repr(C, align(16))]
@@ -103,7 +110,8 @@ pub(crate) struct GpuStamp {
     /// The brush colour in the mixing space (premultiplied).
     pub ink: [f32; 4],
     /// x: share of the brush colour loaded into the carried paint; y: Soften along the direction
-    /// only (motion blur); z: Soften, 1 / the sum of the Gaussian's weights; w unused (padding).
+    /// only (motion blur); z: Soften, 1 / the sum of the Gaussian's weights; w: the painted
+    /// layer's opacity, with `FLAG_SOURCE` (engine fills).
     pub tex: [f32; 4],
 }
 
@@ -142,6 +150,9 @@ struct Stamp {
 @group(0) @binding(5) var<storage, read_write> ctl: array<atomic<u32>>;
 @group(0) @binding(6) var<storage, read_write> scratch: array<vec4<f32>>;
 @group(0) @binding(7) var<storage, read_write> out_px: array<u32>;
+// Per tile slot, per pixel: the flattened layers below and above the painted one (bytes,
+// premultiplied), when picking up from them (FLAG_SOURCE). See brush/source.rs.
+@group(0) @binding(8) var<storage, read> src_px: array<u32>;
 
 const NONE: u32 = 0xFFFFFFFFu;
 const ERR_SCALE: f32 = 16384.0;
@@ -298,7 +309,32 @@ fn work_at(x: u32, y: u32, tiles_w: u32, space: u32) -> vec4<f32> {
     return to_work(load_exact_at(b), space);
 }
 
-// Bilinear sample at canvas coordinates (u, v), pixel centres at +0.5, clamped to the canvas.
+fn unpack_px(p: u32) -> vec4<f32> {
+    return vec4<f32>(f32(p & 255u), f32((p >> 8u) & 255u), f32((p >> 16u) & 255u), f32(p >> 24u));
+}
+
+// What a pick-up sees at a pixel: the layer, or with FLAG_SOURCE the layer (at its opacity, tex.w)
+// between the flattened layers below and above it: source.rs `seen`.
+fn seen_at(x: u32, y: u32, s: Stamp) -> vec4<f32> {
+    let tw = s.misc.x;
+    let space = s.grid.w;
+    let layer = work_at(x, y, tw, space);
+    if (s.misc.y & 4u) == 0u {
+        return layer;
+    }
+    let slot1 = tile_table[(y >> 8u) * tw + (x >> 8u)];
+    if slot1 == 0u {
+        return layer;
+    }
+    let i = (slot1 - 1u) * 131072u + (((y & 255u) << 8u) + (x & 255u)) * 2u;
+    let below = to_work(unpack_px(src_px[i]), space);
+    let above = to_work(unpack_px(src_px[i + 1u]), space);
+    let op = s.tex.w;
+    return above + (layer * op + below * (1.0 - layer.w * op)) * (1.0 - above.w);
+}
+
+// Bilinear sample of what a pick-up sees at canvas coordinates (u, v), pixel centres at +0.5,
+// clamped to the canvas.
 fn sample_work(u: f32, v: f32, s: Stamp) -> vec4<f32> {
     let mx = f32(s.canvas.x - 1u);
     let my = f32(s.canvas.y - 1u);
@@ -310,12 +346,10 @@ fn sample_work(u: f32, v: f32, s: Stamp) -> vec4<f32> {
     let y1 = min(y0 + 1u, s.canvas.y - 1u);
     let tx = fx - f32(x0);
     let ty = fy - f32(y0);
-    let tw = s.misc.x;
-    let sp = s.grid.w;
-    let a = work_at(x0, y0, tw, sp);
-    let b = work_at(x1, y0, tw, sp);
-    let c = work_at(x0, y1, tw, sp);
-    let d = work_at(x1, y1, tw, sp);
+    let a = seen_at(x0, y0, s);
+    let b = seen_at(x1, y0, s);
+    let c = seen_at(x0, y1, s);
+    let d = seen_at(x1, y1, s);
     let top = a + (b - a) * tx;
     let bottom = c + (d - c) * tx;
     return top + (bottom - top) * ty;
@@ -552,7 +586,7 @@ fn soften_load(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let gx = u32(s.sb.x) + id.x;
     let gy = u32(s.sb.y) + id.y;
-    scratch[SCRATCH_HEAD + id.y * d.x + id.x] = work_at(gx, gy, s.misc.x, s.grid.w);
+    scratch[SCRATCH_HEAD + id.y * d.x + id.x] = seen_at(gx, gy, s);
 }
 
 // The soften Gaussian (extra.z = sigma, extra.w = taps either side, tex.z = 1 / the sum of its
@@ -805,6 +839,7 @@ impl Pipelines {
                 storage(5, false),
                 storage(6, false),
                 storage(7, false),
+                storage(8, true),
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -852,6 +887,8 @@ pub(crate) struct SmudgeGpu {
     h: i32,
     tiles_w: u32,
     sel_active: bool,
+    /// The layers around the painted one, when picking up from them (`src`, one slot per tile).
+    source: Option<Arc<PickupSource>>,
     /// Canvas tile -> resident slot.
     slot_of: Vec<u32>,
     used: u32,
@@ -859,6 +896,7 @@ pub(crate) struct SmudgeGpu {
     max_slots: u32,
     state: wgpu::Buffer,
     sel: wgpu::Buffer,
+    src: wgpu::Buffer,
     table: wgpu::Buffer,
     carry: wgpu::Buffer,
     ctl: wgpu::Buffer,
@@ -883,7 +921,7 @@ pub(crate) struct SmudgeGpu {
 
 impl SmudgeGpu {
     /// A resident engine for this document, if the device and its Blend pipelines are ready.
-    pub(crate) fn try_new(doc: &Doc) -> Option<Self> {
+    pub(crate) fn try_new(doc: &Doc, source: Option<Arc<PickupSource>>) -> Option<Self> {
         let ctx = crate::gpu::shared_context()?;
         ctx.smudge.as_ref()?;
         let (w, h) = (doc.width(), doc.height());
@@ -903,6 +941,8 @@ impl SmudgeGpu {
         let d = &ctx.device;
         let state = buf(d, "inku blend tiles", cap as u64 * STATE_SLOT_BYTES, STORAGE_RW);
         let sel = buf(d, "inku blend selection", if sel_active { cap as u64 * SEL_SLOT_BYTES } else { 16 }, STORAGE_RW);
+        // (A slot of the layers around is smaller than one of `state`: `max_slots` holds for it.)
+        let src = buf(d, "inku blend layers around", if source.is_some() { cap as u64 * SRC_SLOT_BYTES } else { 16 }, STORAGE_RW);
         let table = buf(d, "inku blend tile table", tiles_w as u64 * tiles_h as u64 * 4, STORAGE_RW);
         let carry = buf(d, "inku blend carry", 2 * CARRY_HALF as u64 * 16, STORAGE_RW);
         let ctl = buf(d, "inku blend control", (SPAN0 as u64 + 2 * h as u64) * 4, STORAGE_RW);
@@ -915,12 +955,14 @@ impl SmudgeGpu {
             h,
             tiles_w,
             sel_active,
+            source,
             slot_of: vec![NO_SLOT; (tiles_w * tiles_h) as usize],
             used: 0,
             cap,
             max_slots,
             state,
             sel,
+            src,
             table,
             carry,
             ctl,
@@ -947,16 +989,21 @@ impl SmudgeGpu {
         let d = &self.ctx.device;
         let state = buf(d, "inku blend tiles", target as u64 * STATE_SLOT_BYTES, STORAGE_RW);
         let sel = if self.sel_active { buf(d, "inku blend selection", target as u64 * SEL_SLOT_BYTES, STORAGE_RW) } else { buf(d, "inku blend selection", 16, STORAGE_RW) };
+        let src = buf(d, "inku blend layers around", if self.source.is_some() { target as u64 * SRC_SLOT_BYTES } else { 16 }, STORAGE_RW);
         if self.used > 0 {
             let mut enc = d.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku blend tile growth") });
             enc.copy_buffer_to_buffer(&self.state, 0, &state, 0, self.used as u64 * STATE_SLOT_BYTES);
             if self.sel_active {
                 enc.copy_buffer_to_buffer(&self.sel, 0, &sel, 0, self.used as u64 * SEL_SLOT_BYTES);
             }
+            if self.source.is_some() {
+                enc.copy_buffer_to_buffer(&self.src, 0, &src, 0, self.used as u64 * SRC_SLOT_BYTES);
+            }
             self.ctx.queue.submit([enc.finish()]);
         }
         self.state = state;
         self.sel = sel;
+        self.src = src;
         self.cap = target;
         self.bind_groups.clear();
         Ok(())
@@ -1013,6 +1060,18 @@ impl SmudgeGpu {
                         });
                     }
                     self.ctx.queue.write_buffer(&self.sel, slot as u64 * SEL_SLOT_BYTES, bytemuck::cast_slice(&self.sel_words));
+                }
+                if let Some(src) = &self.source {
+                    // The layers around, for the pick-ups (`seen_at`): below and above, interleaved.
+                    if let (b, a) = src.tile(tx, ty) && (b.is_some() || a.is_some()) {
+                        self.tile_words.clear();
+                        self.tile_words.resize(TILE_PIXELS * 2, 0);
+                        for i in 0..TILE_PIXELS {
+                            self.tile_words[i * 2] = b.map_or(0, |t| t[i]);
+                            self.tile_words[i * 2 + 1] = a.map_or(0, |t| t[i]);
+                        }
+                        self.ctx.queue.write_buffer(&self.src, slot as u64 * SRC_SLOT_BYTES, bytemuck::cast_slice(&self.tile_words));
+                    }
                 }
                 self.ctx.queue.write_buffer(&self.table, tile as u64 * 4, bytemuck::bytes_of(&(slot + 1)));
                 self.slot_of[tile] = slot;
@@ -1080,6 +1139,7 @@ impl SmudgeGpu {
                     wgpu::BindGroupEntry { binding: 5, resource: self.ctl.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 6, resource: self.scratch.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 7, resource: self.out_px.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 8, resource: self.src.as_entire_binding() },
                 ],
             }));
         }
@@ -1107,6 +1167,10 @@ impl SmudgeGpu {
             s.misc[0] = this.tiles_w;
             if this.sel_active {
                 s.misc[1] |= FLAG_SELECTION;
+            }
+            if let Some(src) = &this.source {
+                s.misc[1] |= FLAG_SOURCE;
+                s.tex[3] = src.opacity;
             }
             s.canvas = [this.w as u32, this.h as u32, 0, this.scratch_cap];
             s

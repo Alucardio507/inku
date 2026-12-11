@@ -1696,6 +1696,10 @@ impl State {
                 // this frame, not after the readback). Not with a selection: it is applied when
                 // the results are written into the document, on the CPU.
                 s.set_gpu_capture(self.tile_cache.gpu_takes_strokes() && !self.doc.selection().is_active());
+                if style.blend {
+                    // Picking paint up from the layers around the selected one (see `PickFrom`).
+                    s.set_pickup_source(crate::brush::source::PickupSource::for_stack(&self.doc, style.pick_from));
+                }
                 let (cx, cy) = self.view.to_canvas(x, y);
                 s.add_pen(&mut self.doc, pen_sample(cx, cy, p, axes));
                 self.stroke = Some(s);
