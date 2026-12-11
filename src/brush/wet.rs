@@ -1,5 +1,10 @@
-//! The Blend tool's engine (`Smudge`).
+//! The wet engine (`Smudge`): the Blend tool's, and the pen's with wet ink.
 //!
+//!   * The Blend tool and a wet pen are the same engine: the Blend tool's brush starts with
+//!     nothing but what it picks up (`charge` 0) and loads no colour (`colour` 0); a wet pen is
+//!     charged with the current colour when it touches down, keeps loading it as it moves, and
+//!     can run dry after `run_out` brush-widths. All of that is decided here, per stamp, for the
+//!     CPU and the GPU engine alike.
 //!   * The brush carries paint, like a finger in wet paint: a small float picture of what is on
 //!     it (`carry`, in brush space, at a resolution that drops as the brush grows). Two things
 //!     happen to that paint at every stamp:
@@ -410,6 +415,9 @@ pub(super) struct Smudge {
     /// Brush-widths travelled since the last canvas colour sample. Large, long smears can sample
     /// less often while applying the accumulated exchange in one smooth update.
     pickup_travel: f64,
+    /// Brush-widths travelled since the stroke began (how much of its colour a brush that runs
+    /// out has used up).
+    travelled: f64,
     canvas: (i32, i32),
     /// Where the last pointer sample was, and how far along the path the next stamp goes.
     pub(super) pos: (f64, f64),
@@ -480,6 +488,7 @@ impl Smudge {
             carry: Vec::new(),
             needs_pickup: false,
             pickup_travel: 0.0,
+            travelled: 0.0,
             canvas: (doc.width(), doc.height()),
             pos: (x, y),
             remain: (size as f64 * st.spacing).max(1.0),
@@ -508,7 +517,7 @@ impl Smudge {
             s.gpu_init = Some((x, y)); // the GPU picks up with the first stamps it is given
         } else {
             s.ensure_cell_mask(st);
-            s.pick_up(doc, x, y);
+            s.pick_up(doc, st, x, y);
         }
         s
     }
@@ -712,7 +721,7 @@ impl Smudge {
 
     /// Fill the carried paint from the canvas under the brush (the start of a stroke, or after the
     /// settings it depends on changed). Nothing is painted.
-    fn pick_up(&mut self, doc: &Doc, x: f64, y: f64) {
+    fn pick_up(&mut self, doc: &Doc, st: &BrushProgram, x: f64, y: f64) {
         self.needs_pickup = false;
         self.pickup_travel = 0.0;
         self.last = (x, y);
@@ -727,6 +736,7 @@ impl Smudge {
         self.load(doc, rg);
         if self.kind == SmudgeKind::Mix {
             self.carry[0] = self.mix_target(rg, x, y, (0.0, 0.0)).unwrap_or([0.0; 4]);
+            self.charge(st);
             return;
         }
         let (g, cellf) = (self.g, self.cell as f64);
@@ -738,6 +748,22 @@ impl Smudge {
             for i in 0..g {
                 let cx = gl + (i as f64 + 0.5) * cellf;
                 self.carry[j * g + i] = tap_avg(&self.work, rw, rh, rg, cx, cy, cellf, taps);
+            }
+        }
+        self.charge(st);
+    }
+
+    /// Load the brush with the current colour as it touches down (`BrushProgram::charge`; the GPU
+    /// does the same in its pick-up).
+    fn charge(&mut self, st: &BrushProgram) {
+        let a = st.charge.clamp(0.0, 1.0) as f32;
+        if a <= 0.0 {
+            return;
+        }
+        let ink = self.space.to_work(st.pixel);
+        for c in self.carry.iter_mut() {
+            for k in 0..4 {
+                c[k] += (ink[k] - c[k]) * a;
             }
         }
     }
@@ -753,7 +779,7 @@ impl Smudge {
         if self.needs_pickup {
             let Some(&(x, y)) = pts.first() else { return };
             self.ensure_cell_mask(st);
-            self.pick_up(&*doc, x, y);
+            self.pick_up(&*doc, st, x, y);
             start = 1;
         }
         self.ensure_cell_mask(st);
@@ -825,6 +851,9 @@ impl Smudge {
         };
         let mut stamp = self.base_stamp(st, x, y, fp, strength, e);
         stamp.misc[1] = FLAG_INIT;
+        // The touch-down charge (`charge`): loaded into every cell after the pick-up.
+        stamp.ink = self.space.to_work(st.pixel);
+        stamp.tex = [st.charge.clamp(0.0, 1.0) as f32, 0.0, 0.0, 0.0];
         let off = self.gpu_half * CARRY_HALF;
         let ops = if self.kind == SmudgeKind::Smear {
             stamp.misc[2] = off;
@@ -875,8 +904,11 @@ impl Smudge {
                 0.0
             }
         };
+        // A brush that runs out loads less and less colour (none after `run_out` brush-widths).
+        self.travelled += travelled / self.size.max(1) as f64;
+        let left = if st.run_out > 0.0 { (1.0 - self.travelled / st.run_out).max(0.0) } else { 1.0 };
         let share = carry_share(st.pickup, st.length, pickup_travel);
-        let colour = colour_share(st.colour, pickup_travel);
+        let colour = colour_share(st.colour * left, pickup_travel);
         (dir, share, colour)
     }
 
@@ -1415,6 +1447,62 @@ mod tests {
             a > 0 && r > 20 && b < 240
         });
         assert!(mixed, "fractional blend movement should mix and carry colour");
+    }
+
+    /// The pen with wet ink, charged with green, on a white canvas.
+    fn wet_pen(f: impl Fn(&mut BrushPreset)) -> BrushProgram {
+        let preset = BrushPreset::default().with(|o| {
+            o.tip.roundness = 1.0;
+            o.tip.hardness = 0.6;
+            o.dynamics.size.enabled = false;
+            o.ink.wet = true;
+            o.wet.colour = 0.4;
+            o.wet.charge = 1.0;
+            f(o);
+        });
+        Tool::Pen.style().scaled(2.0).with_preset(&preset).with_color((10, 200, 30))
+    }
+
+    fn white(w: i32, h: i32) -> Doc {
+        let mut d = Doc::new(w, h);
+        d.fill_rect(IRect { x0: 0, y0: 0, x1: w, y1: h }, crate::tool::pixel(255, 255, 255, 255));
+        d
+    }
+
+    #[test]
+    fn a_wet_pen_paints_where_it_touches_down() {
+        let mut d = white(60, 60);
+        let mut s = Stroke::new(wet_pen(|_| {}));
+        d.begin_stroke();
+        s.add(&mut d, 30.0, 30.0, 1.0);
+        s.finish(&mut d);
+        assert!(d.end_stroke(), "a tap with a charged brush leaves paint");
+        let [r, g, _, _] = d.pixel_at(30, 30).to_ne_bytes();
+        assert!(g as i32 > r as i32 + 100, "green at the tap: {:?}", d.pixel_at(30, 30).to_ne_bytes());
+    }
+
+    #[test]
+    fn a_brush_that_runs_out_lays_less_and_less_colour() {
+        // Uncharged, so all its colour comes from loading as it moves.
+        let paint = |run_out: f64| {
+            let mut d = white(400, 40);
+            let mut s = Stroke::new(wet_pen(|o| {
+                o.wet.charge = 0.0;
+                o.wet.run_out = run_out;
+            }));
+            d.begin_stroke();
+            for i in 0..=60 {
+                s.add(&mut d, 10.0 + i as f64 * 6.0, 20.0, 1.0);
+            }
+            s.finish(&mut d);
+            d.end_stroke();
+            // How far from white the far end is (the brush is 16 px: 360 px is many widths).
+            let [r, g, b, _] = d.pixel_at(350, 20).to_ne_bytes();
+            (255 - r as i32) + (255 - g as i32) + (255 - b as i32)
+        };
+        let (full, dry) = (paint(0.0), paint(3.0));
+        assert!(full > 100, "never running out, the far end is painted: {full}");
+        assert!(dry < full / 4, "run dry after 3 widths, the far end is nearly white: {dry} vs {full}");
     }
 
     fn red_and_blue(w: i32, edge: i32) -> Doc {

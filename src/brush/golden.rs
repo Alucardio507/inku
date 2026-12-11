@@ -21,7 +21,7 @@ use crate::doc::Doc;
 use crate::raster::IRect;
 use super::{force_gpu_for_tests, Stroke};
 use crate::tool::{default_settings, pixel, Tool};
-use super::preset::{BrushDirection, BrushPreset, Grain, SmudgeKind};
+use super::preset::{BrushDirection, BrushPreset, Grain, SmudgeKind, Wet};
 use super::texture::TipShape;
 
 const W: i32 = 320;
@@ -59,6 +59,13 @@ fn cases() -> Vec<Case> {
     // The GPU Blend engine rounds after every stamp and uses exact transcendentals where the CPU
     // uses tables (the Paint space's logarithm most of all): a few levels apart, never more.
     let b = |name, opts, width| Case { name, tool: Tool::Blend, opts, width, opacity: 0.7, gpu_worst: 20, gpu_mean: 0.05 };
+    // The pen with wet ink is drawn by the same engine (and held to the same tolerance).
+    let w = |name, opts| Case { name, tool: Tool::Pen, opts, width: 24.0, opacity: 1.0, gpu_worst: 20, gpu_mean: 0.05 };
+    let wet = round.with(|o| {
+        o.tip.hardness = 0.5;
+        o.ink.wet = true;
+        o.wet = Wet { kind: SmudgeKind::Smear, length: 0.4, pickup: 0.6, mix_space: MixSpace::Light, colour: 0.35, charge: 1.0, run_out: 0.0 };
+    });
     vec![
         c("pen-square-s", Tool::Pen, pen, 8.0, 1.0),
         c("pen-square-l", Tool::Pen, pen, 24.0, 1.0),
@@ -107,6 +114,9 @@ fn cases() -> Vec<Case> {
         b("blend-mix-colour", blend.with(|o| { o.wet.kind = SmudgeKind::Mix; o.wet.colour = 0.3 }), 24.0),
         b("blend-pressure-pickup", blend.with(|o| { o.dynamics.pickup.enabled = true; o.dynamics.length.enabled = true }), 24.0),
         b("blend-stabilised", blend.with(|o| o.stroke.stabilise = 30.0), 24.0),
+        w("wet-pen", wet),
+        w("wet-pen-runs-out", wet.with(|o| o.wet.run_out = 5.0)),
+        w("wet-pen-mix", wet.with(|o| { o.wet.kind = SmudgeKind::Mix; o.wet.colour = 0.2 })),
         b("blend-soften", blend.with(|o| o.wet.kind = SmudgeKind::Soften), 24.0),
     ]
 }

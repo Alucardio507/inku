@@ -254,6 +254,12 @@ impl Stroke {
             if let Some(engine) = smudge.gpu.as_mut() {
                 engine.set_capture(self.gpu_capture);
             }
+            if st.charge > 0.0 && strength > 0.002 {
+                // A brush dipped in paint leaves it where it touches down (the Blend tool's,
+                // carrying only what it picked up there, would change nothing): one stamp that
+                // lays a whole brush-width's worth, as a tap should.
+                smudge.run(doc, &st, &[(x, y)], strength as f32, 1.0);
+            }
             self.smudge = Some(smudge);
             return;
         };
@@ -267,13 +273,7 @@ impl Stroke {
             return;
         }
         if strength > 0.002 {
-            let mut step = (size as f64 * st.spacing).max(1.0);
-            if st.smudge == SmudgeKind::Smear {
-                // A smear moves the paint by one step per stamp: steps wider than a pixel or two
-                // leave a comb of copies of every edge it drags. (The per-stamp amounts scale
-                // with the step, so a finer step changes nothing else.)
-                step = step.min(smear_step(size));
-            }
+            let step = wet_step(&st, size);
             // Per-stamp amounts are scaled by the spacing, so the result does not depend on how
             // finely the path happens to be sampled.
             let e = (step / size as f64).max(0.01);
@@ -291,6 +291,19 @@ impl Stroke {
         }
         smudge.pos = (x, y);
         self.smudge = Some(smudge);
+    }
+}
+
+/// The wet engine's stamp step (px) for a brush of `size` px.
+fn wet_step(st: &BrushProgram, size: i32) -> f64 {
+    let step = (size as f64 * st.spacing).max(1.0);
+    if st.smudge == SmudgeKind::Smear {
+        // A smear moves the paint by one step per stamp: steps wider than a pixel or two leave a
+        // comb of copies of every edge it drags. (The per-stamp amounts scale with the step, so a
+        // finer step changes nothing else.)
+        step.min(smear_step(size))
+    } else {
+        step
     }
 }
 

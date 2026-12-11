@@ -155,15 +155,19 @@ pub struct InkOpts {
     /// 1 = every stroke is even, however often it crosses itself (the original). Lower = each
     /// stamp is lighter and they build up where they overlap, like an airbrush.
     pub flow: f64,
+    /// Wet ink: the pen paints with the wet engine (the Blend tool's), so its colour mixes with
+    /// the paint already on the canvas, set by `Wet` (pickup, length, colour load, charge...).
+    /// Off (the original): the ink covers.
+    pub wet: bool,
 }
 
 impl Default for InkOpts {
     fn default() -> Self {
-        InkOpts { mode: BlendMode::Normal, direct: false, flow: 1.0 }
+        InkOpts { mode: BlendMode::Normal, direct: false, flow: 1.0, wet: false }
     }
 }
 
-/// The Blend tool's paint.
+/// The wet engine's paint: the Blend tool's, and the pen's with wet ink.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 #[serde(default)]
 pub struct Wet {
@@ -180,11 +184,18 @@ pub struct Wet {
     /// brush-width of travel (0 = only blends what is on the canvas; like Krita's "colour rate"
     /// or Clip Studio's "amount of paint").
     pub colour: f64,
+    /// How loaded with the current colour the brush is when it touches down (0 = it carries only
+    /// what it picks up there: the Blend tool; 1 = dipped in paint). A charged brush paints at
+    /// once, so a tap leaves a mark.
+    pub charge: f64,
+    /// Brush-widths of travel until the brush has used up its colour (0 = never): from then on
+    /// it only spreads what it carries and picks up, as a brush running dry.
+    pub run_out: f64,
 }
 
 impl Default for Wet {
     fn default() -> Self {
-        Wet { kind: SmudgeKind::Smear, length: 0.5, pickup: 0.72, mix_space: MixSpace::Standard, colour: 0.0 }
+        Wet { kind: SmudgeKind::Smear, length: 0.5, pickup: 0.72, mix_space: MixSpace::Standard, colour: 0.0, charge: 0.0, run_out: 0.0 }
     }
 }
 
@@ -241,6 +252,8 @@ impl BrushPreset {
         self.wet.length = unit(self.wet.length, d.wet.length);
         self.wet.pickup = unit(self.wet.pickup, d.wet.pickup);
         self.wet.colour = unit(self.wet.colour, d.wet.colour);
+        self.wet.charge = unit(self.wet.charge, 0.0);
+        self.wet.run_out = if self.wet.run_out.is_finite() { self.wet.run_out.clamp(0.0, 10_000.0) } else { 0.0 };
         self.dynamics = self.dynamics.sanitized();
         self.stroke = self.stroke.sanitized();
         self

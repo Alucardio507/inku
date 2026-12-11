@@ -407,8 +407,9 @@ fn resample(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 
 // Smear: the paint moves with the brush and takes fresh paint from the canvas where the brush has
-// just been (org.zw), then loads the brush colour (tex.x). With FLAG_INIT every cell is simply
-// filled from the canvas under the brush (the pick-up, nothing is painted).
+// just been (org.zw), then loads the brush colour (tex.x). With FLAG_INIT every cell is instead
+// filled from the canvas under the brush (the pick-up, nothing is painted), then charged with the
+// brush colour (tex.x: the touch-down charge).
 @compute @workgroup_size(16, 16, 1)
 fn smear_update(@builtin(global_invocation_id) id: vec3<u32>) {
     if touch_all() == 0xFFFFFFFFu {
@@ -426,6 +427,9 @@ fn smear_update(@builtin(global_invocation_id) id: vec3<u32>) {
     if init {
         let ctr = cell_centre(id.x, id.y, s);
         c = tap_avg(ctr.x, ctr.y, cell, taps, s);
+        if s.tex.x > 0.0 {
+            c = c + (s.ink - c) * s.tex.x;
+        }
     } else {
         let m = cell_coverage(id.x, id.y, s);
         if m > 0.0 {
@@ -512,8 +516,7 @@ fn mix_apply() {
     var c = carry[s.misc.w];
     if tot <= 0.0 {
         if init {
-            carry[s.misc.w] = vec4<f32>(0.0);
-            return;
+            c = vec4<f32>(0.0);
         }
     } else {
         let tgt = sum / tot;
@@ -523,7 +526,8 @@ fn mix_apply() {
         }
         c = c + (tgt - c) * m;
     }
-    if !init && s.tex.x > 0.0 {
+    // The colour load; at the pick-up, the touch-down charge.
+    if s.tex.x > 0.0 {
         c = c + (s.ink - c) * s.tex.x;
     }
     carry[s.misc.w] = c;

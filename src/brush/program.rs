@@ -43,7 +43,7 @@ pub struct BrushProgram {
     pub dynamics: Dynamics,
     /// How the stroke follows the pen.
     pub path: super::path::StrokeOpts,
-    /// Blend/smudge the existing pixels instead of laying down a fixed ink colour.
+    /// Drawn by the wet engine (`wet`): the Blend tool, and the pen with wet ink.
     pub blend: bool,
     /// Opacity sets the pixels' opacity directly instead of building up (see `preset::InkOpts`).
     pub direct: bool,
@@ -65,6 +65,10 @@ pub struct BrushProgram {
     pub mix_space: MixSpace,
     /// How much of `pixel` the Blend tool loads into its carried paint (see `preset::Wet`).
     pub colour: f64,
+    /// The wet engine: how loaded the brush starts, and brush-widths until it runs out (see
+    /// `preset::Wet`).
+    pub charge: f64,
+    pub run_out: f64,
 }
 
 impl Tool {
@@ -97,6 +101,8 @@ impl Tool {
             pickup: 0.72,
             mix_space: MixSpace::Standard,
             colour: 0.0,
+            charge: 0.0,
+            run_out: 0.0,
         };
         match self {
             Tool::Pen => pen,
@@ -157,8 +163,14 @@ impl BrushProgram {
             pickup: p.wet.pickup,
             mix_space: p.wet.mix_space,
             colour: p.wet.colour,
+            charge: p.wet.charge,
+            run_out: p.wet.run_out,
             ..self
         };
+        if p.ink.wet && !s.erases() {
+            // Wet ink: the pen is drawn by the wet engine, as the Blend tool is.
+            s.blend = true;
+        }
         if s.blend {
             // The Blend engine (CPU and GPU) knows only the analytic shape for now: image tips,
             // aspect and grain reach it with its rebuild into a wet-paint engine.
