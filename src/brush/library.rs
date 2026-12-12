@@ -106,6 +106,12 @@ pub fn builtins(tool: Tool) -> Vec<Named> {
                 round(p);
                 p.tip.hardness = 0.15;
             })),
+            named("Wet", own.with(|p| {
+                // A damp cloth: lifts paint, thins it and drags some of it along.
+                round(p);
+                p.tip.hardness = 0.4;
+                p.ink.wet = true;
+            })),
             named("Chalk", own.with(|p| {
                 p.tip.shape = TipShape::Chalk;
                 p.tip.grain.strength = 0.7;

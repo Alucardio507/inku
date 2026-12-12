@@ -261,9 +261,9 @@ impl BrushPreset {
             p.wet.pickup = 0.85;
             p.wet.mix_space = MixSpace::Light;
         }
-        if tool == Tool::Pen {
-            // Wet ink (off until switched on): dipped in the colour, which keeps flowing as it
-            // mixes with what it passes, in light so mixes stay bright.
+        if tool != Tool::Blend {
+            // Wet ink (off until switched on): dipped in the colour (the eraser's is blank), which
+            // keeps flowing as it mixes with what it passes, in light so mixes stay bright.
             p.wet.length = 0.4;
             p.wet.pickup = 0.6;
             p.wet.mix_space = MixSpace::Light;

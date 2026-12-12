@@ -37,7 +37,7 @@ fn resizing_the_canvas_moves_every_layer_and_undoes_in_one_step() {
     assert!(stack.select_layer(0));
     mark(&mut stack, 299, 199); // bottom layer, the last pixel
     // Grow 40 px to the left and 300 px up (across tile borders), cut 100 px on the right.
-    assert!(stack.resize_canvas(-40, -300, 240, 500));
+    assert!(stack.resize_canvas(-40, -300, 240, 500, true));
     assert_eq!(stack.take_canvas_shift(), Some((40, 300)));
     assert_eq!((stack.width(), stack.height()), (240, 500));
     assert_eq!(stack.pixel_at(50, 310), INK, "the top layer's pixel moved with the corner");
@@ -59,7 +59,37 @@ fn resizing_the_canvas_moves_every_layer_and_undoes_in_one_step() {
     assert_eq!(stack.take_canvas_shift(), Some((40, 300)));
     assert_eq!((stack.width(), stack.height()), (240, 500));
     assert!(stack.redo() && stack.pixel_at(0, 0) == INK, "the stroke made at the new size comes back");
-    assert!(!stack.resize_canvas(0, 0, 240, 500), "the same size is no step");
+    assert!(!stack.resize_canvas(0, 0, 240, 500, true), "the same size is no step");
+}
+
+/// Growing the canvas extends a solid edge (the paper) into the new room; an edge with drawing
+/// on it stays blank, and so does everything when edges are not to extend (Alt).
+#[test]
+fn resizing_extends_solid_edges() {
+    let paper = crate::tool::pixel(240, 230, 200, 255);
+    let mut stack = LayerStack::with_paper(300, 200, (240, 230, 200));
+    // A dark opaque mark on the paper's right edge: that edge no longer extends.
+    assert!(stack.select_layer(0));
+    stack.begin_stroke();
+    let dark = crate::tool::pixel(0, 0, 0, 255);
+    stack.fill_rect(IRect { x0: 299, y0: 50, x1: 300, y1: 60 }, dark);
+    assert!(stack.end_stroke());
+    assert!(stack.resize_extends_edges(-40, -300, 400, 600));
+    // Grow every side: 40 left, 300 up (across tiles), 60 right, 100 down.
+    assert!(stack.resize_canvas(-40, -300, 400, 600, true));
+    let p = |x, y| stack.layers[0].doc.pixel_at(x, y);
+    assert_eq!(p(0, 400), paper, "the left side extends");
+    assert_eq!(p(200, 0), paper, "the top extends");
+    assert_eq!(p(0, 0), paper, "a corner between two extended sides too");
+    assert_eq!(p(200, 599), paper, "the bottom extends");
+    assert_eq!(p(399, 400), 0, "the right edge had drawing on it: blank");
+    assert_eq!(p(399, 599), 0, "and so are its corners");
+    assert_eq!(p(339, 355), dark, "the mark moved with the picture");
+    assert_eq!(stack.layers[1].doc.pixel_at(0, 0), 0, "the empty drawing layer stays empty");
+    assert!(stack.undo());
+    assert!(stack.resize_canvas(-40, 0, 340, 200, false));
+    assert_eq!(stack.layers[0].doc.pixel_at(0, 100), 0, "Alt: the new room is blank");
+    assert!(!stack.resize_extends_edges(10, 10, 100, 100), "a crop extends nothing");
 }
 
 #[test]

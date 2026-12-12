@@ -103,7 +103,7 @@ impl ObjectImpl for InkCanvas {
                 st.expire_pulses(now);
                 // (the eyedropper's overlay fades in over its first moments)
                 let fading = st.picking && (st.picking_since == 0 || (now - st.picking_since) as f32 / 1_000_000.0 < PICKER_FADE_IN + 0.05);
-                let animate = st.doc.selection().is_active() || st.transform.is_some() || st.notice.is_some() || !st.pulses.is_empty() || fading || st.hint.live || st.value_view.moving() || st.frame_view.moving() || matches!(st.mode, Mode::Resize | Mode::Frame);
+                let animate = st.doc.selection().is_active() || st.transform.is_some() || st.notice.is_some() || !st.pulses.is_empty() || !st.edges.is_empty() || fading || st.hint.live || st.value_view.moving() || st.frame_view.moving() || matches!(st.mode, Mode::Resize | Mode::Frame);
                 (animate || gliding, pumped, resized, st.inside, st.backdrop.running())
             };
             if resized {
@@ -321,6 +321,7 @@ impl InkCanvas {
         let mut committed = false;
         let mut cursor_changed = false;
         let mut view_changed = false;
+        let mut title_changed = false;
         let mut tool_changed;
         let mut color_request = None;
         let mut right_hold_generation = None;
@@ -367,6 +368,8 @@ impl InkCanvas {
             }
             st.hover_eraser = eraser;
             st.shift = ev.modifier_state().contains(gdk::ModifierType::SHIFT_MASK);
+            st.alt = ev.modifier_state().contains(gdk::ModifierType::ALT_MASK);
+            st.ctrl = ev.modifier_state().contains(gdk::ModifierType::CONTROL_MASK);
             let resize_keys = ev.modifier_state().contains(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK);
             let was_resizing = st.mode == Mode::Resize;
             let before = (st.color, st.picking, st.tool, st.selecting, st.doc.layer_count(), st.hover_eraser);
@@ -498,6 +501,7 @@ impl InkCanvas {
                         // GPU wait included.
                         crate::perf::input_event(applying.elapsed().as_micros() as u64);
                         view_changed |= was_panning;
+                        title_changed = was_panning && st.view_drag != ViewDrag::Move; // (zoom and roll are in the title)
                     }
                 }
                 E::ButtonPress => {
@@ -598,6 +602,9 @@ impl InkCanvas {
         }
         if view_changed {
             obj.notify_view_changed();
+        }
+        if title_changed {
+            obj.notify_title_soon();
         }
         if tool_changed {
             obj.notify_changed(); // the title shows the tool

@@ -5,9 +5,12 @@
 //! Draw ............ pen tip / left mouse button (square brush, pressure = size)
 //! Erase ........... flip the pen
 //! Pan ............. middle mouse button drag, or hold Space + drag
-//! Zoom ............ scroll wheel (around the cursor)
+//! Zoom ............ scroll wheel (around the cursor), or hold Space+Ctrl + drag (pen friendly:
+//!                   right or up zooms in, left or down out, around the point pressed)
 //! Roll view ....... Ctrl+Shift + scroll wheel (turns around the middle of the window; sticks to
-//!                   0, 90, 180 and 270 degrees, where the picture is as crisp as unrolled)
+//!                   0, 90, 180 and 270 degrees, where the picture is as crisp as unrolled),
+//!                   or hold Space+Shift + drag left / right (around the point pressed).
+//!                   With the middle button, Ctrl / Shift + drag zoom / roll the same way
 //! Reset view ...... Home  (upright and fitted)
 //! Mirror view ..... H (horizontal)   Shift+H (vertical)
 //! Value view ...... hold M  (the canvas fades to brightness only while held; view only, never saved)

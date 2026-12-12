@@ -157,7 +157,7 @@ impl State {
         let lasso = self.mode == Mode::Lasso && self.lasso.len() >= 2;
         // The undo / redo ripples and the way-back light are drawn in the same GPU pass (see
         // `draw_pulses` and `draw_offscreen_hint` otherwise).
-        if !shown && !floating && !lasso && self.pulses.is_empty() && !self.hint.live {
+        if !shown && !floating && !lasso && self.pulses.is_empty() && self.edges.is_empty() && !self.hint.live {
             return;
         }
         if self.draw_selection_gpu(snap, shown, lasso) {
@@ -193,6 +193,7 @@ impl State {
         let sel = self.doc.selection();
         let glow = self.hint_glow();
         let glow_colours = self.hint_colours();
+        let edge = self.edge_draw();
         let Some(overlay) = self.tile_cache.gpu_selection_overlay() else { return false };
         // Coverage, one byte per pixel (halved until the device takes it), filled from a
         // selection's runs, rows on all cores.
@@ -337,6 +338,7 @@ impl State {
                     })
                     .collect()
             },
+            edge,
         };
         match overlay.render(&o) {
             Some(texture) => {

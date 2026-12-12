@@ -13,7 +13,7 @@
 //!   * Sharpen and Glow (that blur chain with a per-pixel step before and/or after) and Emboss
 //!     (3 x 3): one neighbourhood kernel. Its divisions by 255 come from a table the CPU worked
 //!     out, since the shader's own division rounds differently now and then.
-//!   * Invert, Brightness/Contrast/Gamma, Posterise, Threshold, Hue/Saturation/Lightness, Gradient
+//!   * Invert, Brightness/Contrast/Gamma, Posterise, Threshold, Alpha Threshold, Hue/Saturation/Lightness, Gradient
 //!     Map, Vignette, Palette (its colours are still chosen on the CPU) and Noise (the same integer
 //!     hash per pixel, so the grain is identical): one pointwise kernel that reproduces the CPU
 //!     rounding steps (straight/premultiplied conversion in integer maths). Its float maths may
@@ -407,6 +407,14 @@ fn plan_for(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> Opt
                     c0: rgb(p.colour("dark")),
                     c1: rgb(p.colour("light")),
                 },
+                lut: None,
+            })
+        }
+        EffectKind::AlphaThreshold => {
+            let (level, above) = crate::effects::alpha_threshold(p);
+            let solid = u32::from(p.flag("solid"));
+            Some(Plan::Point {
+                fx: PointParams { head: [10, 0, 0, u32::from(level) | (u32::from(above) << 8) | (solid << 9)], f0: [0.0; 4], f1: [0.0; 4], c0: [0.0; 4], c1: [0.0; 4] },
                 lut: None,
             })
         }

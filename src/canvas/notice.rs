@@ -67,7 +67,7 @@ impl Hint {
     pub(super) fn strength(&self, now: i64) -> f32 {
         // A very slow breath, like the glint's: it never quite holds still, never draws the eye.
         let breath = 0.92 + 0.08 * ((now as f64 / 1_000_000.0) * std::f64::consts::TAU / 3.5).sin() as f32;
-        0.26 * self.level * (0.65 + 0.35 * self.far) * breath
+        0.42 * self.level * (0.85 + 0.15 * self.far) * breath
     }
 
     /// How far into the window the light reaches (screen px): a little further when far away.

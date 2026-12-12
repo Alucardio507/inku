@@ -131,6 +131,7 @@ impl InkCanvas {
             st.transform = None; // (its lifted pixels belonged to the old drawing)
             st.notice = None;
             st.pulses.clear();
+            st.edges.clear();
             st.lasso.clear();
             st.sel_cache = None;
             let (cw, ch) = (st.doc.width() as f64, st.doc.height() as f64);

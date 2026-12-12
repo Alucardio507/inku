@@ -171,6 +171,7 @@ pub enum EffectKind {
     Brightness,
     Invert,
     Threshold,
+    AlphaThreshold,
     Posterise,
     GradientMap,
     Palette,
@@ -194,7 +195,7 @@ pub const GROUPS: [&str; 4] = ["Blur & detail", "Colour", "Stylise", "Distort & 
 
 impl EffectKind {
     /// In the order the menu shows them (grouped as `GROUPS`).
-    pub const ALL: [EffectKind; 24] = [
+    pub const ALL: [EffectKind; 25] = [
         EffectKind::Blur,
         EffectKind::Sharpen,
         EffectKind::Pixelate,
@@ -203,6 +204,7 @@ impl EffectKind {
         EffectKind::Brightness,
         EffectKind::Invert,
         EffectKind::Threshold,
+        EffectKind::AlphaThreshold,
         EffectKind::Posterise,
         EffectKind::GradientMap,
         EffectKind::Palette,
@@ -231,6 +233,7 @@ impl EffectKind {
             EffectKind::Brightness => "Brightness",
             EffectKind::Invert => "Invert",
             EffectKind::Threshold => "Threshold",
+            EffectKind::AlphaThreshold => "Alpha threshold",
             EffectKind::Posterise => "Posterise",
             EffectKind::GradientMap => "Gradient map",
             EffectKind::Palette => "Palettise",
@@ -258,6 +261,7 @@ impl EffectKind {
             | EffectKind::Brightness
             | EffectKind::Invert
             | EffectKind::Threshold
+            | EffectKind::AlphaThreshold
             | EffectKind::Posterise
             | EffectKind::GradientMap
             | EffectKind::Palette => GROUPS[1],
@@ -283,6 +287,7 @@ impl EffectKind {
             EffectKind::Brightness => "Brightness, contrast and gamma.",
             EffectKind::Invert => "Flip the colours, all of them or some channels.",
             EffectKind::Threshold => "Everything light or dark: two colours only.",
+            EffectKind::AlphaThreshold => "Clear the faint pixels (or the solid ones) by their opacity.",
             EffectKind::Posterise => "Fewer shades per channel, in flat bands.",
             EffectKind::GradientMap => "Recolour by brightness with a three-colour gradient.",
             EffectKind::Palette => "Redraw the layer with a palette: an adaptive one, or a retro machine's.",
@@ -312,6 +317,7 @@ impl EffectKind {
             EffectKind::Brightness => BRIGHT,
             EffectKind::Invert => INVERT,
             EffectKind::Threshold => THRESHOLD,
+            EffectKind::AlphaThreshold => ALPHA_THRESHOLD,
             EffectKind::Posterise => POSTER,
             EffectKind::GradientMap => GRADIENT,
             EffectKind::Palette => PALETTE,
@@ -338,7 +344,7 @@ impl EffectKind {
         use EffectExecutionClass as C;
         match self {
             Self::Noise | Self::HueSat | Self::Brightness | Self::Invert | Self::Threshold
-            | Self::Posterise | Self::GradientMap | Self::Vignette => C::Pointwise,
+            | Self::AlphaThreshold            | Self::Posterise | Self::GradientMap | Self::Vignette => C::Pointwise,
             Self::Palette | Self::Blur => C::Global,
             Self::Sharpen | Self::Pixelate | Self::LineArt | Self::Ascii | Self::NormalMap | Self::Emboss
             | Self::Glow | Self::Erosion | Self::RgbShift | Self::Glitch | Self::Distort => C::Neighbourhood,
@@ -391,6 +397,7 @@ impl EffectKind {
             EffectKind::Brightness => run_bright(p, w, h, px),
             EffectKind::Invert => run_invert(p, w, h, px),
             EffectKind::Threshold => run_threshold(p, w, h, px),
+            EffectKind::AlphaThreshold => run_alpha_threshold(p, w, h, px),
             EffectKind::Posterise => run_poster(p, w, h, px),
             EffectKind::GradientMap => run_gradient(p, w, h, px),
             EffectKind::Palette => run_palette(p, w, h, px),

@@ -66,6 +66,7 @@ fn test_overlay(coverage: Coverage) -> Overlay {
         glow_colours: ([1.0; 3], [1.0; 3], 0.0, 0.3),
         lasso: Vec::new(),
         pulses: Vec::new(),
+        edge: EdgeDraw::OFF,
     }
 }
 

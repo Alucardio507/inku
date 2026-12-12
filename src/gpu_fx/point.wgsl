@@ -186,6 +186,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
             }
             result = o.x | (o.y << 8u) | (o.z << 16u) | (pa << 24u);
         }
+    } else if (mode == 10u) {
+        // Alpha threshold: head.w = level byte | remove above (bit 8) | make solid (bit 9)
+        let level = fx.head.w & 255u;
+        var gone = s.w < level;
+        if ((fx.head.w & 256u) != 0u) { gone = s.w > level; }
+        if (gone) {
+            result = 0u;
+        } else if ((fx.head.w & 512u) != 0u && s.w != 0u) {
+            result = s.x | (s.y << 8u) | (s.z << 16u) | 0xff000000u;
+        }
     }
     px[i] = result;
 }

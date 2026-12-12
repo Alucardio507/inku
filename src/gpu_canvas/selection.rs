@@ -16,7 +16,9 @@
 //!   (made once, on the CPU, when the step is undone), drawn as one quad over its part of the
 //!   canvas. Every frame the shader turns the distance into the ring running out from the
 //!   outline, its echo, the flash and the sheen over what changed: a continuous animation at the
-//!   display's rate, not a few pre-drawn frames cross-faded.
+//!   display's rate, not a few pre-drawn frames cross-faded. What a step changed out of sight
+//!   lights the window's edges facing it instead (`EdgeDraw`: a strength per bin round the
+//!   window, worked out on the CPU each frame; GPU only, no GSK twin).
 //!
 //! The result is its own shared dmabuf image (a separate pool from the canvas composite, which
 //! stays cached while the overlay animates). Any failure turns the overlay off for good; the
@@ -56,6 +58,32 @@ struct SelUniform {
     mm: [f32; 4],
     mt: [f32; 2],
     mext: [f32; 2],
+    edge0: [f32; 4],
+    edge1: [f32; 4],
+    edge: [[f32; 4]; EDGE_BINS],
+}
+
+/// Bins along each side of the window for the off-screen undo light (`EdgeDraw`).
+pub(crate) const EDGE_BINS: usize = 32;
+
+/// Light at the window's edges where an undo / redo changed pixels out of sight: per bin, how
+/// strong it is now, round the window clockwise from the top-left corner (top, right, bottom,
+/// left, `EDGE_BINS` each); its colour at the edge and further in; how far in it reaches
+/// (screen px).
+#[derive(Clone, Copy)]
+pub(crate) struct EdgeDraw {
+    pub(crate) bins: [f32; 4 * EDGE_BINS],
+    pub(crate) near: [f32; 3],
+    pub(crate) far: [f32; 3],
+    pub(crate) spread: f32,
+}
+
+impl EdgeDraw {
+    pub(crate) const OFF: EdgeDraw = EdgeDraw { bins: [0.0; 4 * EDGE_BINS], near: [0.0; 3], far: [0.0; 3], spread: 0.0 };
+
+    pub(crate) fn on(&self) -> bool {
+        self.spread > 0.0 && self.bins.iter().any(|&b| b > 0.002)
+    }
 }
 
 #[repr(C)]
@@ -153,6 +181,8 @@ pub(crate) struct Overlay {
     pub(crate) lasso: Vec<(f32, f32)>,
     /// Undo / redo ripples still running, oldest first.
     pub(crate) pulses: Vec<PulseDraw>,
+    /// The light at the window's edges towards undo / redo changes out of sight.
+    pub(crate) edge: EdgeDraw,
 }
 
 pub(crate) struct SelectionOverlay {
@@ -393,6 +423,9 @@ impl SelectionOverlay {
             mm: o.to_mask.m,
             mt: o.to_mask.t,
             mext: [o.mask_extent.0.max(1e-3), o.mask_extent.1.max(1e-3)],
+            edge0: [o.edge.near[0], o.edge.near[1], o.edge.near[2], if o.edge.on() { 1.0 } else { 0.0 }],
+            edge1: [o.edge.far[0], o.edge.far[1], o.edge.far[2], o.edge.spread.max(1.0)],
+            edge: std::array::from_fn(|i| std::array::from_fn(|k| o.edge.bins[i * 4 + k])),
         };
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -428,7 +461,7 @@ impl SelectionOverlay {
             });
             pass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 1.0);
             pass.set_bind_group(0, &bind, &[]);
-            if mode > 0.0 || o.glow.0 > 0.0 {
+            if mode > 0.0 || o.glow.0 > 0.0 || o.edge.on() {
                 pass.set_pipeline(&self.full);
                 pass.draw(0..3, 0..1);
             }
@@ -549,7 +582,7 @@ mod tests {
 
     #[test]
     fn uniform_layout_matches_the_shader() {
-        assert_eq!(std::mem::size_of::<super::SelUniform>(), 256);
+        assert_eq!(std::mem::size_of::<super::SelUniform>(), 800);
         assert_eq!(std::mem::size_of::<super::GpuSeg>(), 32);
         assert_eq!(std::mem::size_of::<super::PulseUniform>(), 64);
     }

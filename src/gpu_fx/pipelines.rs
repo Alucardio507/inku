@@ -70,26 +70,15 @@ pub(super) const MAP_COMMON: &str = include_str!("map_common.wgsl");
 /// the premultiplied bytes); 5 = Line Art's brightness on white paper.
 pub(super) const MAP_FROM_PX_WGSL: &str = include_str!("map_from_px.wgsl");
 
-/// `more::box_row`, step 1: the running sum of every row (g.y = 0) or column (g.y = 1), one
-/// thread per line, added in the CPU's order (the CPU differences a float prefix sum, and its
-/// rounding is part of the result). `pre` at a pixel holds the sum up to and including it. The
-/// loads come sixteen at a time (`MAP_SCAN_BODY`, unrolled) so they do not wait on the sums.
+/// `more::box_row`, step 1: the running sum of every row (g.y = 0, a workgroup per 64 rows,
+/// read through a shared tile) or column (g.y = 1, a thread per column), one thread per line,
+/// added in the CPU's order (the CPU differences a float prefix sum, and its rounding is part of
+/// the result). `pre` at a pixel holds the sum up to and including it. Loads are written out
+/// sixteen at a time so they are in flight together.
 pub(super) const MAP_SCAN_WGSL: &str = include_str!("map_scan.wgsl");
 
 /// `more::box_row`, step 2: every pixel's window, radius g.x, from the running sums.
 pub(super) const MAP_WINDOW_WGSL: &str = include_str!("map_window.wgsl");
-
-/// `MAP_SCAN_WGSL` with its loop body unrolled: sixteen loads, then their sums.
-pub(super) fn map_scan_source() -> String {
-    let mut body = String::new();
-    for k in 0..16 {
-        body.push_str(&format!("        let v{k} = src[at + {k}u * step];\n"));
-    }
-    for k in 0..16 {
-        body.push_str(&format!("        acc = acc + v{k};\n        pre[at + {k}u * step] = acc;\n"));
-    }
-    format!("{DIV_WGSL}{MAP_COMMON}{}", MAP_SCAN_WGSL.replace("MAP_SCAN_BODY\n", &body))
-}
 
 /// `more::max_row` along every row (g.y = 0) or column (g.y = 1), radius g.x.
 pub(super) const MAP_MAX_WGSL: &str = include_str!("map_max.wgsl");
@@ -247,7 +236,7 @@ pub(super) fn build_pipelines(device: &wgpu::Device) -> Option<Pipelines> {
         dither: make("inku fx ordered dither", &[STRAIGHT_WGSL, HASH_WGSL, DIV_WGSL, DITHER_WGSL].concat()),
         sort: (device.limits().max_compute_workgroup_storage_size >= SORT_SHARED).then(|| make("inku fx pixel sort", &[STRAIGHT_WGSL, LUMA8_WGSL, HASH_WGSL, DIV_WGSL, SORT_WGSL].concat())),
         map_from_px: make("inku fx map from pixels", &format!("{DIV_WGSL}{MAP_COMMON}{MAP_FROM_PX_WGSL}")),
-        map_scan: make("inku fx map scan", &map_scan_source()),
+        map_scan: make("inku fx map scan", &format!("{DIV_WGSL}{MAP_COMMON}{MAP_SCAN_WGSL}")),
         map_window: make("inku fx map window", &format!("{DIV_WGSL}{MAP_COMMON}{MAP_WINDOW_WGSL}")),
         map_max: make("inku fx map max", &format!("{DIV_WGSL}{MAP_COMMON}{MAP_MAX_WGSL}")),
         map_edge: make("inku fx map edge", &format!("{DIV_WGSL}{MAP_COMMON}{MAP_EDGE_WGSL}")),

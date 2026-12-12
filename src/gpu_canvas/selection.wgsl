@@ -21,6 +21,9 @@ struct Sel {
     mm: vec4<f32>,      // screen (logical) -> mask space, linear part (the canvas, or a
     mt: vec2<f32>,      // ... and translation         transform's picked-up area)
     mext: vec2<f32>,    // the mask's extent in mask space
+    edge0: vec4<f32>,   // off-screen undo light: colour at the edge, on (1) / off (0)
+    edge1: vec4<f32>,   // ... colour further in, how far in it reaches (screen px)
+    edge: array<vec4<f32>, 32>, // ... strength per bin round the window (`EDGE_BINS` a side)
 };
 
 struct Seg {
@@ -74,6 +77,47 @@ fn way_back(pos: vec2<f32>, c: vec2<f32>, reach: f32) -> vec4<f32> {
     return vec4<f32>(rgb * a, a);
 }
 
+/// Strength of the off-screen undo light at bin position `b` round the window (bins clockwise
+/// from the top-left corner, interpolated, wrapping round).
+fn edge_bin(b: f32) -> f32 {
+    let x = b - 0.5;
+    let i0 = (i32(floor(x)) + 128) % 128;
+    let i1 = (i0 + 1) % 128;
+    let f = x - floor(x);
+    return mix(u.edge[i0 / 4][i0 % 4], u.edge[i1 / 4][i1 % 4], f);
+}
+
+/// Where an undo / redo changed pixels out of sight: light at the window's edges facing them
+/// (round the whole window if they surround it), so you know roughly where the edit was.
+fn edge_flash(pos: vec2<f32>, p: vec2<f32>) -> vec4<f32> {
+    if u.edge0.w < 0.5 {
+        return vec4<f32>(0.0);
+    }
+    let w = u.size.x;
+    let h = u.size.y;
+    let spread = u.edge1.w;
+    // Distance to each side and the bin position along it (clockwise: top, right, bottom, left).
+    let d = vec4<f32>(p.y, w - p.x, h - p.y, p.x);
+    let along = vec4<f32>(p.x / w, p.y / h, 1.0 - p.x / w, 1.0 - p.y / h) * 32.0 + vec4<f32>(0.0, 32.0, 64.0, 96.0);
+    var s = 0.0;
+    for (var i = 0; i < 4; i++) {
+        let x = d[i] / spread;
+        if x < 1.0 {
+            let k = 1.0 - x;
+            let fall = k * k * k + 0.5 * exp(-x * 10.0);
+            s = max(s, edge_bin(clamp(along[i], f32(i) * 32.0 + 0.5, f32(i) * 32.0 + 31.5)) * fall);
+        }
+    }
+    if s <= 0.0 {
+        return vec4<f32>(0.0);
+    }
+    let n = fract(sin(dot(pos, vec2<f32>(12.9898, 78.233))) * 43758.5453) - 0.5;
+    let a = clamp(0.62 * s + n / 255.0, 0.0, 1.0);
+    let m = clamp(min(min(d.x, d.y), min(d.z, d.w)) / spread, 0.0, 1.0);
+    let rgb = mix(mix(u.edge0.rgb, vec3<f32>(1.0), 0.25), u.edge1.rgb, m);
+    return vec4<f32>(rgb * a, a);
+}
+
 fn over(top: vec4<f32>, under: vec4<f32>) -> vec4<f32> {
     return top + under * (1.0 - top.a);
 }
@@ -100,7 +144,8 @@ fn fs_sel(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     // Canvas px per screen px: how far one screen pixel reaches on the canvas.
     let reach = length(u.m.xy);
     if u.mode < 0.5 {
-        return way_back(pos.xy, c, reach); // nothing selected: only the way back (if any)
+        // Nothing selected: only the edge lights (if any).
+        return over(edge_flash(pos.xy, p), way_back(pos.xy, c, reach));
     }
 
     // Signed distance to the selection's edge, in screen px (positive inside): the bilinear
@@ -171,7 +216,7 @@ fn fs_sel(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         let line = mix(vec3<f32>(1.0), vec3<f32>(0.06, 0.07, 0.09), dash);
         col = over(vec4<f32>(line * core, core), col);
     }
-    col = over(col, way_back(pos.xy, c, reach));
+    col = over(col, over(edge_flash(pos.xy, p), way_back(pos.xy, c, reach)));
     return col;
 }
 

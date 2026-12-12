@@ -540,8 +540,10 @@ impl LayerStack {
 
     /// Resize the canvas to `w` x `h` with its top-left corner at (`x0`, `y0`) of the current one
     /// (negative grows it to the left / top): every layer is cut or extended alike, the selection
-    /// is dropped. One undo step. False if nothing changed or a stroke is open.
-    pub fn resize_canvas(&mut self, x0: i32, y0: i32, w: i32, h: i32) -> bool {
+    /// is dropped. One undo step. False if nothing changed or a stroke is open. With
+    /// `extend_edges`, a layer whose old edge is one opaque colour (the paper) fills the new
+    /// room on that side with it (`Doc::solid_edges`); otherwise new room is blank.
+    pub fn resize_canvas(&mut self, x0: i32, y0: i32, w: i32, h: i32, extend_edges: bool) -> bool {
         let (ow, oh) = (self.active_doc().width(), self.active_doc().height());
         if w < 1 || h < 1 || (x0, y0, w, h) == (0, 0, ow, oh) || self.history_locked() {
             return false;
@@ -552,7 +554,8 @@ impl LayerStack {
             .layers
             .iter_mut()
             .map(|l| {
-                let fresh = l.doc.resized(x0, y0, w, h);
+                let edges = if extend_edges { l.doc.solid_edges(x0, y0, w, h) } else { [None; 4] };
+                let fresh = l.doc.resized(x0, y0, w, h, edges);
                 (l.id, std::mem::replace(&mut l.doc, fresh))
             })
             .collect();
@@ -566,6 +569,11 @@ impl LayerStack {
         self.revision = self.revision.wrapping_add(1);
         self.last_changed = None;
         true
+    }
+
+    /// Would a resize to this (see `resize_canvas`) extend any layer's solid edge?
+    pub fn resize_extends_edges(&self, x0: i32, y0: i32, w: i32, h: i32) -> bool {
+        self.layers.iter().any(|l| l.doc.solid_edges(x0, y0, w, h).iter().any(Option::is_some))
     }
 
     /// Where the old top-left corner went after the last resize / undo / redo that moved it.

@@ -1,5 +1,5 @@
-//! Colour adjustments: hue/saturation, brightness/contrast, invert, threshold, posterise,
-//! gradient map, and mapping to a palette (fixed or adaptive).
+//! Colour adjustments: hue/saturation, brightness/contrast, invert, threshold, alpha
+//! threshold, posterise, gradient map, and mapping to a palette (fixed or adaptive).
 
 use super::*;
 
@@ -27,6 +27,12 @@ pub const THRESHOLD: &[ParamDef] = &[
     slider("softness", "Softness", 0.0, 50.0, 1.0, 0.0, "%"),
     colour("dark", "Below", [0, 0, 0]),
     colour("light", "Above", [255, 255, 255]),
+];
+
+pub const ALPHA_THRESHOLD: &[ParamDef] = &[
+    slider("level", "Level", 0.0, 100.0, 1.0, 50.0, "%"),
+    choice("remove", "Remove", &["Below the level", "Above the level"], 0),
+    toggle("solid", "Make the rest solid", false),
 ];
 
 pub const POSTER: &[ParamDef] = &[slider("levels", "Levels", 2.0, 32.0, 1.0, 4.0, "")];
@@ -145,6 +151,31 @@ pub fn run_threshold(p: &Params, w: usize, _h: usize, px: Vec<u32>) -> Vec<u32> 
         let l = luma_f(c);
         let t = if soft <= 0.0 { if l >= level { 1.0 } else { 0.0 } } else { smoothstep(level - soft, level + soft, l) };
         from_f(mix3(dark, light, t), a)
+    })
+}
+
+/// The alpha byte an alpha threshold compares against, and whether pixels above it go (`true`)
+/// rather than those below. A pixel exactly at the level stays.
+pub(crate) fn alpha_threshold(p: &Params) -> (u8, bool) {
+    ((p.num("level") * 2.55).round().clamp(0.0, 255.0) as u8, p.index("remove") == 1)
+}
+
+/// Clears every pixel whose alpha is below (or above) the level; with `solid` the pixels kept
+/// become fully opaque in their own colour.
+pub fn run_alpha_threshold(p: &Params, w: usize, _h: usize, px: Vec<u32>) -> Vec<u32> {
+    let (level, above) = alpha_threshold(p);
+    let solid = p.flag("solid");
+    each_pixel(px, w, |v| {
+        let a = (v >> 24) as u8;
+        let gone = if above { a > level } else { a < level };
+        if gone {
+            0
+        } else if solid && a != 0 {
+            let s = straight(v);
+            u32::from_ne_bytes([s[0], s[1], s[2], 255])
+        } else {
+            v
+        }
     })
 }
 

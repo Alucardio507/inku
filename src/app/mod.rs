@@ -36,10 +36,6 @@ struct App {
     /// only; an open or a new canvas forgets it). Ctrl+S then saves a new, freshly named copy
     /// there without asking (Ctrl+Shift+S always asks).
     save_folder: RefCell<Option<PathBuf>>,
-    /// A save to `save_folder` without the file chooser is running in the background.
-    quick_saving: Cell<bool>,
-    /// Ctrl+S was pressed again during that save: save once more when it is done.
-    save_again: Cell<bool>,
     /// Name of the drawing on the canvas (three words, unless it came from an odd file name).
     name: RefCell<DrawingName>,
     /// The tool dock; kept here so it lives as long as the window.
@@ -255,8 +251,6 @@ pub(crate) fn build_ui(gtk_app: &gtk::Application) {
         force_close: Cell::new(false),
         last_dir: RefCell::new(settings::last_save_folder().filter(|path| path.is_dir()).map(gio::File::for_path)),
         save_folder: RefCell::new(None),
-        quick_saving: Cell::new(false),
-        save_again: Cell::new(false),
         name: RefCell::new(DrawingName::random()),
         dock,
         spent_secs: Cell::new(0),
@@ -446,8 +440,10 @@ fn wire_keyboard(app: &Rc<App>) {
                         toggle_fullscreen(&app.window);
                     }
                 }
-                _ if ctrl => return false,
+                // Space with any modifier: Ctrl+Space then a drag zooms, Shift+Space rolls,
+                // whichever key went down first.
                 gdk::Key::space => app.canvas.set_space(true),
+                _ if ctrl => return false,
                 gdk::Key::m => app.canvas.set_value_view(true), // key repeat is harmless
                 gdk::Key::n => app.canvas.set_frame_view(true), // (so is this one)
                 gdk::Key::Home => app.canvas.reset_view(),

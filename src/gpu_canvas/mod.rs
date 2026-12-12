@@ -74,7 +74,7 @@ mod selection;
 pub(crate) mod tests;
 
 pub(crate) use self::{atlas::*, frame::*, reduce::*, target::*};
-pub(crate) use self::selection::{Band, Coverage, Overlay, PulseDraw, SelectionOverlay};
+pub(crate) use self::selection::{Band, Coverage, EDGE_BINS, EdgeDraw, Overlay, PulseDraw, SelectionOverlay};
 
 // ---- the compositor ---------------------------------------------------------------------------
 

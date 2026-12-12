@@ -215,11 +215,55 @@ impl Doc {
         true
     }
 
-    /// A new document with a copy of this one's pixels: no undo history, no selection.
+    /// For a resize to `w` x `h` at (`x0`, `y0`): per side (left, top, right, bottom) that grows,
+    /// the colour of this layer's old edge on that side if it is one opaque colour all along
+    /// (the part of the edge the new canvas keeps), so the new room can be filled with it.
+    /// A paper layer extends; a layer with drawing on it, or nothing, at that edge does not.
+    pub fn solid_edges(&self, x0: i32, y0: i32, w: i32, h: i32) -> [Option<u32>; 4] {
+        let (ow, oh) = (self.w, self.h);
+        let (ys, ye) = (y0.max(0), (y0 + h).min(oh));
+        let (xs, xe) = (x0.max(0), (x0 + w).min(ow));
+        let uniform = |mut px: Box<dyn Iterator<Item = u32> + '_>| {
+            let first = px.next()?;
+            (first.to_ne_bytes()[3] == 255 && px.all(|p| p == first)).then_some(first)
+        };
+        let column = |x: i32| uniform(Box::new((ys..ye).map(move |y| self.pixel_at(x, y))));
+        let row = |y: i32| uniform(Box::new((xs..xe).map(move |x| self.pixel_at(x, y))));
+        [
+            if x0 < 0 { column(0) } else { None },
+            if y0 < 0 { row(0) } else { None },
+            if x0 + w > ow { column(ow - 1) } else { None },
+            if y0 + h > oh { row(oh - 1) } else { None },
+        ]
+    }
+
+    /// Fill `r` (canvas coordinates, clipped to the canvas) with `p`, with no history: for a
+    /// fresh page only.
+    fn fill_fresh(&mut self, r: IRect, p: u32) {
+        let r = IRect { x0: r.x0.max(0), y0: r.y0.max(0), x1: r.x1.min(self.w), y1: r.y1.min(self.h) };
+        if r.x0 >= r.x1 || r.y0 >= r.y1 {
+            return;
+        }
+        for ty in r.y0 / TILE..=(r.y1 - 1) / TILE {
+            for tx in r.x0 / TILE..=(r.x1 - 1) / TILE {
+                let (ox, oy) = (tx * TILE, ty * TILE);
+                let (lx0, lx1) = ((r.x0 - ox).max(0), (r.x1 - ox).min(TILE));
+                let (ly0, ly1) = ((r.y0 - oy).max(0), (r.y1 - oy).min(TILE));
+                let t = self.tiles[(ty * self.tw + tx) as usize].get_or_insert_with(|| Box::new(Tile::blank()));
+                let pix = Arc::make_mut(&mut t.pix);
+                for ly in ly0..ly1 {
+                    pix[(ly * TILE + lx0) as usize..(ly * TILE + lx1) as usize].fill(p);
+                }
+            }
+        }
+    }
+
     /// This layer's pixels on a canvas of `w` x `h` whose top-left corner is at (`x0`, `y0`) of
-    /// this one (negative = the canvas grows to the left / top). What falls outside is cut off,
-    /// new room is blank. No history and no selection: it is a fresh page.
-    pub(super) fn resized(&self, x0: i32, y0: i32, w: i32, h: i32) -> Doc {
+    /// this one (negative = the canvas grows to the left / top). What falls outside is cut off.
+    /// New room is blank, except on the sides `edges` gives a colour for (left, top, right,
+    /// bottom; see `solid_edges`): a corner is filled when both its sides are, alike.
+    /// No history and no selection: it is a fresh page.
+    pub(super) fn resized(&self, x0: i32, y0: i32, w: i32, h: i32, edges: [Option<u32>; 4]) -> Doc {
         let mut doc = Doc::new(w, h);
         let ntw = doc.tw;
         for (i, tile) in self.tiles.iter().enumerate() {
@@ -250,10 +294,30 @@ impl Doc {
                 }
             }
         }
+        // The new room around the old canvas (new coordinates), side bands then corners.
+        let (ox0, oy0, ox1, oy1) = (-x0, -y0, self.w - x0, self.h - y0);
+        let [l, t, r, b] = edges;
+        let corner = |a: Option<u32>, b: Option<u32>| a.filter(|_| a == b);
+        let room = [
+            (IRect { x0: 0, y0: oy0, x1: ox0, y1: oy1 }, l),
+            (IRect { x0: ox0, y0: 0, x1: ox1, y1: oy0 }, t),
+            (IRect { x0: ox1, y0: oy0, x1: w, y1: oy1 }, r),
+            (IRect { x0: ox0, y0: oy1, x1: ox1, y1: h }, b),
+            (IRect { x0: 0, y0: 0, x1: ox0, y1: oy0 }, corner(l, t)),
+            (IRect { x0: ox1, y0: 0, x1: w, y1: oy0 }, corner(t, r)),
+            (IRect { x0: ox1, y0: oy1, x1: w, y1: h }, corner(r, b)),
+            (IRect { x0: 0, y0: oy1, x1: ox0, y1: h }, corner(b, l)),
+        ];
+        for (rect, fill) in room {
+            if let Some(p) = fill {
+                doc.fill_fresh(rect, p);
+            }
+        }
         doc.render = fresh_render(&doc.tiles, doc.tw, doc.th);
         doc
     }
 
+    /// A new document with a copy of this one's pixels: no undo history, no selection.
     pub fn duplicate_pixels(&self) -> Doc {
         let mut doc = Doc::new(self.w, self.h);
         for (slot, tile) in doc.tiles.iter_mut().zip(&self.tiles) {

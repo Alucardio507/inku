@@ -1,6 +1,6 @@
 //! The Paint page: how paint lands. The pen's blend mode, flow and "opacity sets pixels
-//! directly"; the pen's wet ink; and the wet paint's settings, the Blend tool's and wet ink's
-//! (what it does, how far paint travels, how much it picks up and from which layers, its colour,
+//! directly"; wet ink (pen and eraser); and the wet paint's settings, the Blend tool's and wet
+//! ink's (what it does, how far paint travels, how much it picks up and from which layers, its colour,
 //! charge and running dry, Soften's blur).
 
 use super::widgets::*;
@@ -162,7 +162,7 @@ impl PaintPage {
         ));
         let wet_head = section("Wet paint");
         let (wet_row, wet_on) = switch_row("Wet ink");
-        wet_row.set_tooltip_text(Some("The pen paints with wet paint: its colour mixes with what is already on the canvas, as the settings below say."));
+        wet_row.set_tooltip_text(Some("The brush paints with wet paint: its colour (the eraser's is blank, so it thins and lifts paint) mixes with what is already on the canvas, as the settings below say."));
         let kinds: Vec<(&str, &str)> = SmudgeKind::ALL.iter().map(|k| (k.label(), k.tip())).collect();
         let (kind_row, kind) = segmented("Blend action", &kinds);
         let (length_row, length, length_val) = slider_row("Length", "Short", "Long");
@@ -170,7 +170,7 @@ impl PaintPage {
         let (pickup_row, pickup, pickup_val) = slider_row("Pickup", "Less", "More");
         pickup_row.set_tooltip_text(Some("How much fresh paint the brush takes from where it has just been, per brush-width. Full pickup with a short length is a finger tip: it pushes the picture along, sharp. Little pickup keeps carrying what it started with."));
         let (colour_row, colour, colour_val) = slider_row("Colour", "None", "All");
-        colour_row.set_tooltip_text(Some("Loads the current colour into the paint on the brush as it travels, so it paints and blends at once (like a wet brush). None only moves what is already on the canvas."));
+        colour_row.set_tooltip_text(Some("Loads the current colour (the eraser: blank) into the paint on the brush as it travels, so it paints and blends at once (like a wet brush). None only moves what is already on the canvas."));
         let spaces: Vec<(&str, &str)> = MixSpace::ALL.iter().map(|m| (m.label(), m.tip())).collect();
         let (space_row, space) = segmented("Mixing", &spaces);
         let (charge_row, charge, charge_val) = slider_row("Charge", "Dry", "Dipped");
@@ -339,27 +339,23 @@ impl PaintPage {
     pub(super) fn show(&self, o: &BrushPreset, ctx: &Ctx) {
         // Each tool shows the rows that mean something for it (the tool does not change while
         // the editor is open, so this never resizes it under the pointer).
+        // Every tool can carry wet paint: the Blend tool always, the pen and eraser when switched on.
         let (blending, pen) = (ctx.tool == Tool::Blend, ctx.tool == Tool::Pen);
-        let wet_rows = blending || pen;
-        let wet = blending || (pen && o.ink.wet);
+        let wet = blending || o.ink.wet;
         self.mode_row.set_visible(pen);
         self.mode_row.set_sensitive(!wet); // (wet paint mixes; it has no blend mode)
         self.flow_row.set_visible(!blending);
         self.direct_row.set_visible(!blending);
-        self.wet_head.set_visible(pen);
-        self.wet_row.set_visible(pen);
+        self.wet_head.set_visible(!blending);
+        self.wet_row.set_visible(!blending);
         set_switch(&self.wet_on, o.ink.wet);
-        self.kind_row.set_visible(wet_rows);
         self.kind_row.set_sensitive(wet);
-        self.pick_row.set_visible(wet_rows);
         self.pick_row.set_sensitive(wet);
         let carries = o.wet.kind != SmudgeKind::Soften;
         for row in [&self.length_row, &self.pickup_row, &self.colour_row, &self.space_row, &self.charge_row, &self.run_out_row] {
-            row.set_visible(wet_rows);
             row.set_sensitive(wet && carries);
         }
         for row in [&self.blur_row, &self.motion_row] {
-            row.set_visible(wet_rows);
             row.set_sensitive(wet && !carries);
         }
         let pct = |v: f64| format!("{}%", (v * 100.0).round() as i64);

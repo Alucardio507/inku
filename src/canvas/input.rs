@@ -83,12 +83,7 @@ impl State {
                 self.button = button;
                 self.centre_drag(x, y);
             }
-            1 | 2 if self.effect_active => {
-                self.view.settle(); // (a glide would fight the hand)
-                self.pan_anchor = self.view.to_canvas(x, y);
-                self.mode = Mode::Pan;
-                self.button = button;
-            }
+            1 | 2 if self.effect_active => self.begin_view_drag(button, x, y),
             1 if !self.space && self.transform.is_some() => self.begin_xform_drag(x, y),
             1 if self.picking && !self.space => { self.pick_at(x, y); },
             // N held: an edge or corner resizes the canvas; elsewhere a press does nothing (it is
@@ -135,15 +130,26 @@ impl State {
                 self.mode = Mode::Draw;
                 self.button = button;
             }
-            // Space+left, middle button (also a pen barrel button mapped to middle click): pan.
-            1 | 2 => {
-                self.view.settle(); // (a glide would fight the hand)
-                self.pan_anchor = self.view.to_canvas(x, y);
-                self.mode = Mode::Pan;
-                self.button = button;
-            }
+            // Space+left, middle button (also a pen barrel button mapped to middle click): pan,
+            // or with Ctrl zoom, with Shift roll.
+            1 | 2 => self.begin_view_drag(button, x, y),
             _ => {}
         }
+    }
+
+    /// A view drag (`Mode::Pan`) from (x, y): the modifiers held now say which (`ViewDrag`).
+    fn begin_view_drag(&mut self, button: u32, x: f64, y: f64) {
+        self.view.settle(); // (a glide would fight the hand)
+        self.pan_anchor = self.view.to_canvas(x, y);
+        self.view_drag = if self.ctrl {
+            ViewDrag::Zoom { start: (x, y), zoom: self.view.zoom }
+        } else if self.shift {
+            ViewDrag::Roll { start: (x, y), last: x }
+        } else {
+            ViewDrag::Move
+        };
+        self.mode = Mode::Pan;
+        self.button = button;
     }
 
     /// `samples` are oldest -> newest; the last one is the event's own position.
@@ -196,17 +202,38 @@ impl State {
                     }
                 }
             }
-            Mode::Pan => {
-                // Keep the grabbed canvas point under the pointer. (Offsetting by the mouse
-                // delta instead would teleport the view if the wheel zoomed mid-pan.)
-                let (ax, ay) = self.pan_anchor;
-                let (lx, ly) = self.view.lin(ax, ay);
-                let (ox, oy) = (x - lx, y - ly);
-                if (ox.round(), oy.round()) != (self.view.ox, self.view.oy) {
-                    self.view.set_offset(ox, oy);
-                    self.fit = false;
+            Mode::Pan => match self.view_drag {
+                ViewDrag::Zoom { start: (sx, sy), zoom } => {
+                    // Right or up zooms in. The canvas point pressed stays where it was pressed
+                    // (not under the pointer: the pen travels to drive the zoom).
+                    let travel = (x - sx) - (y - sy);
+                    let z = (zoom * (travel / DRAG_ZOOM_DOUBLING).exp2()).clamp(self.view.min_zoom, MAX_ZOOM);
+                    if z != self.view.zoom {
+                        self.view.zoom = z;
+                        let (ax, ay) = self.pan_anchor;
+                        self.view.pin(ax, ay, sx, sy);
+                        self.fit = false;
+                    }
                 }
-            }
+                ViewDrag::Roll { start, last } => {
+                    if x != last {
+                        self.view.roll_by((x - last) * DRAG_ROLL, start.0, start.1);
+                        self.view_drag = ViewDrag::Roll { start, last: x };
+                        self.fit = false;
+                    }
+                }
+                ViewDrag::Move => {
+                    // Keep the grabbed canvas point under the pointer. (Offsetting by the mouse
+                    // delta instead would teleport the view if the wheel zoomed mid-pan.)
+                    let (ax, ay) = self.pan_anchor;
+                    let (lx, ly) = self.view.lin(ax, ay);
+                    let (ox, oy) = (x - lx, y - ly);
+                    if (ox.round(), oy.round()) != (self.view.ox, self.view.oy) {
+                        self.view.set_offset(ox, oy);
+                        self.fit = false;
+                    }
+                }
+            },
         }
     }
 

@@ -137,11 +137,11 @@ fn default_range(t: Target, ctx: &Ctx) -> (f64, f64) {
 
 /// Does the target mean anything for this tool (shown), and for this preset (not dimmed)?
 fn applies(t: Target, tool: Tool, o: &BrushPreset) -> (bool, bool) {
-    let wet = tool == Tool::Blend || (tool == Tool::Pen && o.ink.wet);
+    let wet = tool == Tool::Blend || o.ink.wet;
     match t {
         Target::Size | Target::Opacity => (true, true),
         Target::Flow | Target::Angle => (tool != Tool::Blend, !wet),
-        Target::Pickup | Target::Length | Target::Colour => (tool != Tool::Eraser, wet),
+        Target::Pickup | Target::Length | Target::Colour => (true, wet),
     }
 }
 
@@ -166,7 +166,6 @@ pub(super) struct DynamicsPage {
     /// chosen, and a slider set to its rounded position would otherwise write that back.)
     syncing: Cell<bool>,
     targets: Vec<gtk::ToggleButton>,
-    wet_targets: gtk::Box,
     on_label: gtk::Label,
     on: gtk::Switch,
     detail: gtk::Box,
@@ -313,7 +312,6 @@ impl DynamicsPage {
             shown: Cell::new((BrushPreset::default(), Ctx { tool: Tool::Pen, default_range: (0.05, 1.0), gamma: 1.0 })),
             syncing: Cell::new(false),
             targets,
-            wet_targets,
             on_label,
             on,
             detail,
@@ -495,7 +493,6 @@ impl DynamicsPage {
                 target = Target::Size;
             }
         }
-        self.wet_targets.set_visible(ctx.tool != Tool::Eraser);
         self.target.set(target);
         if let Some(b) = self.targets.get(TARGETS.iter().position(|(t, _, _)| *t == target).unwrap_or(0))
             && !b.is_active() {
@@ -593,6 +590,8 @@ mod tests {
         let pen = BrushPreset::for_tool(Tool::Pen);
         assert_eq!(applies(Target::Pickup, Tool::Pen, &pen), (true, false), "dimmed until wet ink is on");
         assert_eq!(applies(Target::Pickup, Tool::Pen, &pen.with(|p| p.ink.wet = true)), (true, true));
+        let eraser = BrushPreset::for_tool(Tool::Eraser);
+        assert_eq!(applies(Target::Pickup, Tool::Eraser, &eraser.with(|p| p.ink.wet = true)), (true, true), "the eraser can be wet too");
         assert_eq!(applies(Target::Flow, Tool::Blend, &pen), (false, false));
     }
 }

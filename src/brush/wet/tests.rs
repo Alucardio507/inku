@@ -165,6 +165,33 @@ fn a_wet_pen_paints_where_it_touches_down() {
 }
 
 #[test]
+fn a_wet_eraser_thins_and_smears_paint() {
+    // Black on the left half of a white layer; a wet eraser dragged from black into white.
+    let mut d = white(200, 60);
+    d.fill_rect(IRect { x0: 0, y0: 0, x1: 100, y1: 60 }, crate::tool::pixel(0, 0, 0, 255));
+    let preset = BrushPreset::for_tool(Tool::Eraser).with(|o| {
+        o.tip.roundness = 1.0;
+        o.tip.hardness = 0.6;
+        o.dynamics.size.enabled = false;
+        o.ink.wet = true;
+    });
+    let st = Tool::Eraser.style().scaled(1.0).with_preset(&preset);
+    assert!(st.blend && !st.erases(), "drawn by the wet engine");
+    let mut s = Stroke::new(st);
+    d.begin_stroke();
+    for i in 0..=30 {
+        s.add(&mut d, 60.0 + i as f64 * 3.0, 30.0, 1.0);
+    }
+    s.finish(&mut d);
+    assert!(d.end_stroke());
+    let a = |x| d.pixel_at(x, 30).to_ne_bytes()[3];
+    assert!(a(60) < 200, "erased where it touched down: {:?}", d.pixel_at(60, 30).to_ne_bytes());
+    let [r, _, _, _] = d.pixel_at(120, 30).to_ne_bytes();
+    assert!(r < 250 || a(120) < 255, "black carried (or blank) into the white: {:?}", d.pixel_at(120, 30).to_ne_bytes());
+    assert_eq!(d.pixel_at(190, 30), crate::tool::pixel(255, 255, 255, 255), "untouched beyond the stroke");
+}
+
+#[test]
 fn a_brush_that_runs_out_lays_less_and_less_colour() {
     // Uncharged, so all its colour comes from loading as it moves.
     let paint = |run_out: f64| {

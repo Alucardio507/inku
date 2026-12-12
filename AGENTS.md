@@ -65,7 +65,7 @@ brush/wet/gpu.rs ~300L The wet engine on the GPU: when a stroke goes there, plan
 brush/wet/kernels.rs ~250L The wet engine's CPU reference kernels: sampling, the Gaussian soften
 brush/wet/mod.rs ~550L The wet engine (`Smudge`): the Blend tool's, and the pen's with wet ink
 brush/wet/paint.rs ~650L The paint the brush carries on the CPU: picking it up, turning
-brush/wet/tests.rs ~850L gtk Tests of the wet engine: the CPU kernels, paint carrying
+brush/wet/tests.rs ~900L gtk Tests of the wet engine: the CPU kernels, paint carrying
 calc.rs ~150L A tiny calculator for number fields (as in Krita): type `1024*2`
 canvas/bench_hooks.rs ~200L gtk Hooks the scripted benchmark (`crate::bench`) drives the canvas through
 canvas/camera.rs ~100L gtk Moving the view: zoom, roll, flip, reset and fit
@@ -74,12 +74,12 @@ canvas/document.rs ~150L gtk The document as a whole: undo/redo, saving state, a
 canvas/draw.rs ~200L gtk Drawing helpers shared by the canvas overlays: lines, cards
 canvas/effect.rs ~200L gtk A layer effect on the canvas: its live preview, the centre handle
 canvas/frame.rs ~450L gtk The canvas frame (hold F): drag the canvas edges to crop or extend
-canvas/imp.rs ~600L gtk The GObject side of the canvas widget: its callbacks, the snapshot
+canvas/imp.rs ~650L gtk The GObject side of the canvas widget: its callbacks, the snapshot
 canvas/input.rs ~400L gtk Pointer input: press, motion and release of pen, mouse
 canvas/layers.rs ~250L gtk Layer operations and the previews the dock shows (layer thumbnails
-canvas/mod.rs ~600L gtk The canvas widget: GPU rendering + all pointer input
+canvas/mod.rs ~650L gtk The canvas widget: GPU rendering + all pointer input
 canvas/notice.rs ~250L gtk Short notices over the canvas and the step hints (undo/redo limits
-canvas/pulse.rs ~350L gtk The undo/redo pulse: a glow that grows out of the pixels a history step
+canvas/pulse.rs ~450L gtk The undo/redo pulse: a glow that grows out of the pixels a history step
 canvas/resize.rs ~400L gtk Brush resizing: the Ctrl+Alt drag with its guide, the wheel
 canvas/scene.rs ~850L gtk Drawing the document: tiles on the GPU compositor or through GSK
 canvas/selection.rs ~550L gtk The selection on the canvas: the glint over what is selected, marching
@@ -104,7 +104,7 @@ doc/layer_file_tests.rs ~300L Layer stacks built for the file tests (`crate::io`
 doc/lift.rs ~250L Lifting pixels off a layer for the transform tool and the clipboard
 doc/mod.rs ~300L The document: a sparse grid of pixel tiles plus patch-based undo/redo
 doc/paint.rs ~350L Painting into a layer: rectangles, spans and hulls of ink (clipped
-doc/pixels.rs ~250L A layer's pixels as a whole: reading them (a pixel, a row, all
+doc/pixels.rs ~350L A layer's pixels as a whole: reading them (a pixel, a row, all
 doc/preview.rs ~250L Live previews over a layer (effects): the base the preview is computed
 doc/render_data.rs ~250L What the canvas reads from the stack to draw it: per-tile render data
 doc/snapshot.rs ~500L The document as data: snapshots for saving (taken without stopping
@@ -114,14 +114,14 @@ doc/tests.rs ~1150L Tests of the document: painting, undo, layers, lifting, snap
 doc/tile.rs ~200L The tiles a layer is made of: their pixels, the render bookkeeping
 effects/ascii.rs ~350L ASCII art: the layer redrawn as a grid of text characters, one per
 effects/blur.rs ~200L Blur: Gaussian (three box passes), motion blur along an angle
-effects/colour.rs ~250L Colour adjustments: hue/saturation, brightness/contrast, invert
+effects/colour.rs ~300L Colour adjustments: hue/saturation, brightness/contrast, invert
 effects/dither.rs ~650L Dithering: quantising to levels or a palette, error diffusion
 effects/erosion.rs ~250L Erosion and dilation: each pass takes the darkest or lightest (or most
 effects/filters.rs ~400L Filters: sharpen, pixelate, noise, vignette, emboss, glow, RGB shift
 effects/gravity.rs ~150L Pixel gravity: pixels fall in a direction until they land on others
 effects/lens_blur.rs ~100L Lens blurs: bokeh (a disc or polygon aperture with highlight boost)
 effects/maps.rs ~150L Float maps shared by the effects: pixels to and from floats, per-pixel
-effects/mod.rs ~550L Layer effects: blur, dithering, pixel sorting, pixel gravity and erosion
+effects/mod.rs ~600L Layer effects: blur, dithering, pixel sorting, pixel gravity and erosion
 effects/params.rs ~50L Short ways to write an effect's settings (`slider`, `choice`, `toggle`
 effects/sort.rs ~200L Pixel sorting: runs of pixels along rows or columns, sorted
 effects/tests.rs ~200L Tests of the effects: what each does to known pictures, and its edge
@@ -135,13 +135,13 @@ gpu_canvas/atlas.rs ~500L gtk The tile atlases: pages of texture array layers, o
 gpu_canvas/frame.rs ~550L gtk A frame: the tiles, the floating transform and the canvas shape
 gpu_canvas/mod.rs ~350L gtk The GPU canvas compositor: every visible tile of every layer is drawn
 gpu_canvas/reduce.rs ~250L gtk Work on resident tiles GPU to GPU: reducing a zoom level
-gpu_canvas/selection.rs ~550L gtk The selection overlay, drawn by a shader: the glint over what
+gpu_canvas/selection.rs ~600L gtk The selection overlay, drawn by a shader: the glint over what
 gpu_canvas/target.rs ~600L gtk The images GTK shows: dmabuf-exportable Vulkan images allocated
 gpu_canvas/tests.rs ~650L gtk Tests of the GPU canvas, and the shared test canvas other modules'
 gpu_fx/mod.rs ~600L Layer effects on the GPU
 gpu_fx/passes.rs ~600L The GPU passes of each effect family (blur chains, pointwise
-gpu_fx/pipelines.rs ~300L The effect shaders assembled from their WGSL fragments, their compute
-gpu_fx/tests.rs ~400L Tests of the GPU effects: each against its CPU reference
+gpu_fx/pipelines.rs ~250L The effect shaders assembled from their WGSL fragments, their compute
+gpu_fx/tests.rs ~450L Tests of the GPU effects: each against its CPU reference
 gpu_mip.rs ~600L The canvas mip filters on the GPU: zoomed-out tiles reduced
 gpu_readback.rs ~200L Results of GPU submits coming back to the CPU without stalling it: each
 gpu.rs ~200L The shared compute device: one wgpu device and queue for the whole app

@@ -498,6 +498,7 @@ impl InkCanvas {
         let name = {
             let st = self.imp().state.borrow();
             match (st.mode, st.space) {
+                (Mode::Pan, _) if matches!(st.view_drag, ViewDrag::Zoom { .. }) => "zoom-in",
                 (Mode::Pan, _) => "grabbing",
                 (_, true) => "grab",
                 _ if st.picking => "crosshair",

@@ -85,6 +85,8 @@ fn pointwise_colour_effects_match_the_cpu() {
     agree(EffectKind::Brightness, &params(EffectKind::Brightness, &[("brightness", Value::Num(12.0)), ("contrast", Value::Num(30.0)), ("gamma", Value::Num(1.4))]), 1, 0.001);
     agree(EffectKind::Posterise, &params(EffectKind::Posterise, &[("levels", Value::Num(5.0))]), 1, 0.001);
     agree(EffectKind::Threshold, &params(EffectKind::Threshold, &[("softness", Value::Num(20.0))]), 1, 0.001);
+    agree(EffectKind::AlphaThreshold, &params(EffectKind::AlphaThreshold, &[]), 0, 0.0);
+    agree(EffectKind::AlphaThreshold, &params(EffectKind::AlphaThreshold, &[("remove", Value::Index(1)), ("level", Value::Num(70.0)), ("solid", Value::Flag(true))]), 0, 0.0);
     agree(EffectKind::HueSat, &params(EffectKind::HueSat, &[("hue", Value::Num(40.0)), ("saturation", Value::Num(-30.0)), ("lightness", Value::Num(15.0))]), 1, 0.001);
 }
 

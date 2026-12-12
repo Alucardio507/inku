@@ -214,10 +214,11 @@ impl State {
     }
 
     /// The drag was let go: resize the canvas to it (one undo step). True if it changed.
+    /// Solid edges (the paper) extend into the new room, unless Alt is held.
     pub(super) fn apply_frame(&mut self) -> bool {
         let Some(f) = self.frame.take() else { return false };
         let (x0, y0, x1, y1) = f.rect;
-        if !self.doc.resize_canvas(x0, y0, x1 - x0, y1 - y0) {
+        if !self.doc.resize_canvas(x0, y0, x1 - x0, y1 - y0, !self.alt) {
             return false;
         }
         self.after_canvas_resize();
@@ -242,6 +243,7 @@ impl State {
         self.tile_cache.clear();
         self.sel_cache = None;
         self.pulses.clear();
+        self.edges.clear();
         self.lasso.clear();
         self.frame = None;
         self.canvas_resized = true;
@@ -323,8 +325,16 @@ impl State {
                     None => ratio_words(w, h),
                 };
                 let delta = |d: i32| if d == 0 { "±0".to_string() } else { format!("{d:+}") };
+                // What the new room gets: solid edges (the paper) extend unless Alt is held.
+                let room = if self.alt {
+                    " · new room blank"
+                } else if self.doc.resize_extends_edges(rect.0, rect.1, w, h) {
+                    " · paper extends · Alt: blank"
+                } else {
+                    ""
+                };
                 format!(
-                    "<b>{w} × {h}</b>   {ratio}\n<span size=\"small\" foreground=\"{dim}\">was {ow} × {oh} ({}, {}) · Shift: no snap · Esc: cancel</span>",
+                    "<b>{w} × {h}</b>   {ratio}\n<span size=\"small\" foreground=\"{dim}\">was {ow} × {oh} ({}, {}){room} · Shift: no snap · Esc: cancel</span>",
                     delta(w - ow),
                     delta(h - oh),
                 )

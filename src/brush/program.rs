@@ -178,8 +178,9 @@ impl BrushProgram {
             pick_from: p.wet.pick_from,
             ..self
         };
-        if p.ink.wet && !s.erases() {
-            // Wet ink: the pen is drawn by the wet engine, as the Blend tool is.
+        if p.ink.wet {
+            // Wet ink: the pen and eraser are drawn by the wet engine, as the Blend tool is (the
+            // eraser's paint is the blank pixel, so it thins what it smears towards paper).
             s.blend = true;
         }
         if let Some((lo, hi)) = p.dynamics.size.range {

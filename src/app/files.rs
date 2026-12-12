@@ -31,16 +31,12 @@ pub(super) fn dismissed(e: &glib::Error) -> bool {
     e.matches(gtk::DialogError::Dismissed) || e.matches(gtk::DialogError::Cancelled)
 }
 
-/// Ctrl+S (`pick` false): the first time for a drawing, the file chooser; after that the same
-/// file again, written in the background without asking, while drawing goes on. Ctrl+S again
-/// during that save is not refused: it saves once more when the running save is done.
-/// Ctrl+Shift+S (`pick` true): always the file chooser.
+/// Ctrl+S (`pick` false): the first time for a drawing, the file chooser; after that a new copy
+/// in the same folder, written in the background without asking, while drawing goes on.
+/// Ctrl+Shift+S (`pick` true): always the file chooser. One save at a time: Ctrl+S during a
+/// save is refused, and the file status says so.
 pub(super) async fn save(app: Rc<App>, pick: bool) {
     if app.busy.get() {
-        if !pick && app.quick_saving.get() {
-            app.save_again.set(true);
-            return;
-        }
         app.file_status.blocked(FileAction::Save);
         return;
     }
@@ -54,42 +50,28 @@ pub(super) async fn save(app: Rc<App>, pick: bool) {
         return;
     }
     app.busy.set(true);
-    app.quick_saving.set(quick);
-    app.save_again.set(false);
-    let mut pick = pick;
-    loop {
-        if !wait_for_pen_up(&app).await {
-            app.canvas.notice("Lift the pen to save");
-            break;
-        }
-        if !pick && app.quick_save_folder().is_some() {
-            app.file_status.begin(FileAction::Save, "Saving a new copy", "In the background — keep drawing");
-        } else {
-            app.file_status.begin(FileAction::Save, "Save drawing", "Choose where to save it in the file chooser…");
-        }
-        let result = save_inner(&app, pick).await;
-        let worked = matches!(result, Ok(Some(_)));
-        let outcome = match result {
-            Ok(Some(saved)) => Outcome::Done(format!("Saved “{}”", saved.file_name), saved.summary),
-            Ok(None) => Outcome::Cancelled("Save cancelled".into(), "Nothing was written.".into()),
-            Err(msg) => {
-                log::error(format!("The drawing was not saved: {msg}"));
-                Outcome::Failed(
-                    "The drawing was not saved".into(),
-                    format!("{} Your drawing is still here, and no existing file was changed.", sentence(&msg)),
-                )
-            }
-        };
-        app.file_status.finish(outcome);
-        // Ctrl+S pressed again meanwhile: the strokes since that snapshot go to the same file.
-        if !(worked && app.save_again.replace(false) && app.canvas.is_dirty() && app.quick_save_folder().is_some()) {
-            break;
-        }
-        pick = false;
-        app.quick_saving.set(true);
+    if !wait_for_pen_up(&app).await {
+        app.canvas.notice("Lift the pen to save");
+        app.busy.set(false);
+        return;
     }
-    app.quick_saving.set(false);
-    app.save_again.set(false);
+    if !pick && app.quick_save_folder().is_some() {
+        app.file_status.begin(FileAction::Save, "Saving a new copy", "In the background — keep drawing");
+    } else {
+        app.file_status.begin(FileAction::Save, "Save drawing", "Choose where to save it in the file chooser…");
+    }
+    let outcome = match save_inner(&app, pick).await {
+        Ok(Some(saved)) => Outcome::Done(format!("Saved “{}”", saved.file_name), saved.summary),
+        Ok(None) => Outcome::Cancelled("Save cancelled".into(), "Nothing was written.".into()),
+        Err(msg) => {
+            log::error(format!("The drawing was not saved: {msg}"));
+            Outcome::Failed(
+                "The drawing was not saved".into(),
+                format!("{} Your drawing is still here, and no existing file was changed.", sentence(&msg)),
+            )
+        }
+    };
+    app.file_status.finish(outcome);
     app.busy.set(false);
 }
 

@@ -63,6 +63,8 @@ pub(crate) const PEN_PRIORITY_US: i64 = 800_000;
 const ZOOM_SPEED: f64 = 0.2; // per wheel notch, exponential
 const BRUSH_SPEED: f64 = 0.1; // Ctrl+wheel, per notch, exponential
 const ROLL_STEP: f64 = 5.0; // Ctrl+Shift+wheel, degrees per notch
+const DRAG_ZOOM_DOUBLING: f64 = 160.0; // Space+Ctrl+drag: screen px of travel per doubling of the zoom
+const DRAG_ROLL: f64 = 0.4; // Space+Shift+drag: degrees per screen px of travel
 const FIT_MARGIN: f64 = 12.0; // screen px kept free around the canvas when fitting
 const BACKDROP: (f32, f32, f32) = (0.13, 0.13, 0.14);
 
@@ -115,6 +117,18 @@ pub(crate) enum Mode {
     Centre,
     /// N held + dragging a canvas edge or corner: resizing the canvas (see `Frame`).
     Frame,
+}
+
+/// What a view drag (`Mode::Pan`: Space+left or the middle button) does, chosen at the press:
+/// plain moves the picture, with Ctrl zooms it, with Shift rolls it. Zoom and roll stay
+/// anchored on the screen point pressed (`start`); `last` is the pointer at the previous event.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum ViewDrag {
+    Move,
+    /// Right or up zooms in, left or down out, exponentially from `zoom` (the zoom at the press).
+    Zoom { start: (f64, f64), zoom: f64 },
+    /// Right turns clockwise, left anticlockwise; sticks to the cardinal directions like the wheel.
+    Roll { start: (f64, f64), last: f64 },
 }
 
 /// Everything mutable lives here, behind one RefCell.
@@ -201,6 +215,10 @@ pub(crate) struct State {
     clip: Option<Clip>,
     /// Shift is held (free, non-uniform scaling).
     shift: bool,
+    /// Alt is held (a canvas resize leaves all new room blank, see `apply_frame`).
+    alt: bool,
+    /// Ctrl is held (a pan press becomes a zoom drag, see `ViewDrag`).
+    ctrl: bool,
     /// A press on one of the round buttons (`Hit::Apply` / `Hit::Cancel`), for the widget to carry out.
     xform_action: Option<Hit>,
     /// A short message for the user: its text, when it first appeared (drives the fade-in),
@@ -209,6 +227,8 @@ pub(crate) struct State {
     notice: Option<(String, i64, i64, i64)>,
     /// Undo / redo flashes still fading (see `Pulse`).
     pulses: Vec<Pulse>,
+    /// The edge light towards what recent undo / redo steps changed out of sight.
+    edges: Vec<EdgeFlash>,
     mode: Mode,
     /// The Ctrl+Alt+drag brush resize in progress (`Some` exactly while `mode` is `Resize`).
     resize: Option<Resize>,
@@ -217,6 +237,8 @@ pub(crate) struct State {
     button: u32, // button that started the current Draw/Pan
     space: bool,
     pan_anchor: (f64, f64), // canvas point that was under the pointer when the pan began
+    /// What a `Mode::Pan` drag does to the view: move it, zoom it or roll it.
+    view_drag: ViewDrag,
     pointer: (f64, f64),
     inside: bool,
     hover_eraser: bool,
@@ -286,15 +308,19 @@ impl State {
             centre_moved: None,
             clip: None,
             shift: false,
+            alt: false,
+            ctrl: false,
             xform_action: None,
             notice: None,
             pulses: Vec::new(),
+            edges: Vec::new(),
             mode: Mode::Idle,
             resize: None,
             pointer_lock: None,
             button: 0,
             space: false,
             pan_anchor: (0.0, 0.0),
+            view_drag: ViewDrag::Move,
             pointer: (0.0, 0.0),
             inside: false,
             hover_eraser: false,
