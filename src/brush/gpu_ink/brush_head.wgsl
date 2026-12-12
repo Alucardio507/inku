@@ -3,7 +3,7 @@ struct Params {
     rect: vec4<u32>,
     // straight ink RGB in byte units, brush opacity (0..1)
     ink: vec4<f32>,
-    // roundness, hardness, unused, unused (flow is per dab)
+    // roundness, hardness, alpha lock (AlphaLock index), unused (flow is per dab)
     shape: vec4<f32>,
     // mask dimension, contour smoothing (0 = pixel-centre coverage), direct mode, erase mode
     flags: vec4<u32>,

@@ -14,7 +14,7 @@ use super::texture::TipShape;
 
 use super::dynamics::Dynamics;
 use super::mix::MixSpace;
-use crate::blend::BlendMode;
+use crate::blend::{AlphaLock, BlendMode};
 use crate::tool::Tool;
 
 /// Distance between two stamps as a fraction of the brush size: the default, the smallest and the
@@ -173,6 +173,9 @@ impl Default for Grain {
 pub struct InkOpts {
     /// How the ink combines with the layer (the original: it covers).
     pub mode: BlendMode,
+    /// Where the ink may land: anywhere, only on the paint there (alpha lock) or only where the
+    /// layer is empty (reverse). (Alpha lock was once a blend mode: `from_ron` moves it here.)
+    pub alpha_lock: AlphaLock,
     /// Does the opacity set the pixels' opacity directly? Off (the original): paint mixes with
     /// what is under it, so strokes pile up. On: the brush's colour replaces what is under it at
     /// exactly the opacity (drawing again over it changes nothing), and the eraser leaves at most
@@ -189,7 +192,7 @@ pub struct InkOpts {
 
 impl Default for InkOpts {
     fn default() -> Self {
-        InkOpts { mode: BlendMode::Normal, direct: false, flow: 1.0, wet: false }
+        InkOpts { mode: BlendMode::Normal, alpha_lock: AlphaLock::Off, direct: false, flow: 1.0, wet: false }
     }
 }
 
@@ -214,6 +217,11 @@ pub struct Wet {
     /// what it picks up there: the Blend tool; 1 = dipped in paint). A charged brush paints at
     /// once, so a tap leaves a mark.
     pub charge: f64,
+    /// How much paint the touch-down dab lays, in brush-widths of travel (0 = none, 1 = a whole
+    /// brush-width's worth, the old default). A moving stroke already lays half a brush-width
+    /// over where it began, so 0.5 makes the start as dark as the rest; more leaves a blob there.
+    /// Scaled by the `tap` dynamics (pressure, by default).
+    pub tap: f64,
     /// Brush-widths of travel until the brush has used up its colour (0 = never): from then on
     /// it only spreads what it carries and picks up, as a brush running dry.
     pub run_out: f64,
@@ -227,7 +235,7 @@ pub struct Wet {
 
 impl Default for Wet {
     fn default() -> Self {
-        Wet { kind: SmudgeKind::Smear, length: 0.5, pickup: 0.72, mix_space: MixSpace::Standard, colour: 0.0, charge: 0.0, run_out: 0.0, blur: 0.05, motion_blur: false, pick_from: PickFrom::Layer }
+        Wet { kind: SmudgeKind::Smear, length: 0.5, pickup: 0.72, mix_space: MixSpace::Standard, colour: 0.0, charge: 0.0, tap: 0.5, run_out: 0.0, blur: 0.05, motion_blur: false, pick_from: PickFrom::Layer }
     }
 }
 
@@ -294,6 +302,7 @@ impl BrushPreset {
         self.wet.pickup = unit(self.wet.pickup, d.wet.pickup);
         self.wet.colour = unit(self.wet.colour, d.wet.colour);
         self.wet.charge = unit(self.wet.charge, 0.0);
+        self.wet.tap = unit(self.wet.tap, d.wet.tap);
         self.wet.blur = if self.wet.blur.is_finite() { self.wet.blur.clamp(0.0, 0.5) } else { d.wet.blur };
         self.wet.run_out = if self.wet.run_out.is_finite() { self.wet.run_out.clamp(0.0, 10_000.0) } else { 0.0 };
         self.dynamics = self.dynamics.sanitized();
@@ -308,7 +317,9 @@ impl BrushPreset {
 
     /// A preset from RON, made safe; an error says what is wrong with the text.
     pub fn from_ron(text: &str) -> Result<BrushPreset, String> {
-        ron::from_str::<BrushPreset>(text).map(BrushPreset::sanitized).map_err(|e| e.to_string())
+        // Alpha lock was a blend mode (written `mode:LockAlpha`, one line, by `to_ron`).
+        let text = text.replace("mode:LockAlpha", "mode:Normal,alpha_lock:On");
+        ron::from_str::<BrushPreset>(&text).map(BrushPreset::sanitized).map_err(|e| e.to_string())
     }
 
     /// The preset kept in the settings file's old one-key-per-option form (before presets), read
@@ -335,7 +346,10 @@ impl BrushPreset {
             _ => p.tip.direction,
         };
         p.tip.spacing = num("spacing", p.tip.spacing);
-        p.ink.mode = read("mode").as_deref().and_then(BlendMode::from_key).unwrap_or(p.ink.mode);
+        match read("mode").as_deref() {
+            Some("lock_alpha") => (p.ink.mode, p.ink.alpha_lock) = (BlendMode::Normal, AlphaLock::On),
+            mode => p.ink.mode = mode.and_then(BlendMode::from_key).unwrap_or(p.ink.mode),
+        }
         p.ink.direct = flag("direct", p.ink.direct);
         p.ink.flow = num("flow", p.ink.flow);
         p.wet.kind = read("smudge").as_deref().and_then(SmudgeKind::from_key).unwrap_or(p.wet.kind);
@@ -388,6 +402,7 @@ mod tests {
             let p = BrushPreset::for_tool(tool).with(|p| {
                 p.tip.direction = BrushDirection::Follow;
                 p.ink.mode = BlendMode::Multiply;
+                p.ink.alpha_lock = AlphaLock::Inverse;
                 p.dynamics.opacity.enabled = true;
             });
             let text = p.to_ron();
@@ -402,6 +417,8 @@ mod tests {
         assert_eq!(p, BrushPreset::default().with(|p| p.tip.roundness = 1.0));
         assert_eq!(BrushPreset::from_ron("()").unwrap(), BrushPreset::default());
         assert!(BrushPreset::from_ron("(tip: (roundness: \"round\"))").is_err());
+        let locked = BrushPreset::from_ron("(ink:(mode:LockAlpha,flow:0.5))").unwrap();
+        assert_eq!((locked.ink.mode, locked.ink.alpha_lock, locked.ink.flow), (BlendMode::Normal, AlphaLock::On, 0.5), "the old lock-alpha mode");
         let wild = BrushPreset::from_ron("(tip: (spacing: 99.0, hardness: -2.0), ink: (flow: 0.0))").unwrap();
         assert_eq!((wild.tip.spacing, wild.tip.hardness, wild.ink.flow), (MAX_SPACING, 0.0, 0.01));
     }

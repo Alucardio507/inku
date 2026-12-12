@@ -31,7 +31,7 @@ bench/mod.rs ~550L gtk Scripted benchmark: drives the real canvas on the real fr
 bench/report.rs ~450L gtk Results: finishing a scenario (its numbers, checks and screenshots)
 bench/scenarios.rs ~350L gtk The scenarios: what each one does (its actions over time), their
 bench_stats.rs ~1050L Benchmark results as data (GTK-free): the `results.tsv` the scripted
-blend.rs ~550L The pixel maths of the brush engines: blend modes and quantising (the
+blend.rs ~650L The pixel maths of the brush engines: blend modes, the alpha lock
 brush/dynamics.rs ~500L Brush dynamics: what the pen does (sensors) shaping what the brush does
 brush/engine.rs ~100L The engines a stroke draws with, behind one interface (`Engine`)
 brush/golden.rs ~350L gtk Brush reference pictures: the safety net for reworking the brush
@@ -45,7 +45,7 @@ brush/library.rs ~350L The brush library: named presets to choose from in the br
 brushmenu/curve.rs ~250L gtk A response-curve editor: the curve a sensor goes through
 brushmenu/dynamics.rs ~600L gtk The Dynamics page: what follows the pen (`brush::dynamics`)
 brushmenu/mod.rs ~350L gtk The brush editor: right-click the brush button in the dock
-brushmenu/paint.rs ~400L gtk The Paint page: how paint lands
+brushmenu/paint.rs ~450L gtk The Paint page: how paint lands
 brushmenu/presets.rs ~300L gtk The preset chooser in the editor's header: a button naming the current
 brushmenu/stroke.rs ~100L gtk The Stroke page: how the stroke follows the pen (`brush::path`)
 brushmenu/tip.rs ~300L gtk The Tip page: the footprint (the analytic shape or an image, each shown
@@ -108,9 +108,9 @@ doc/pixels.rs ~350L A layer's pixels as a whole: reading them (a pixel, a row, a
 doc/preview.rs ~250L Live previews over a layer (effects): the base the preview is computed
 doc/render_data.rs ~250L What the canvas reads from the stack to draw it: per-tile render data
 doc/snapshot.rs ~500L The document as data: snapshots for saving (taken without stopping
-doc/stack_history.rs ~250L The stack's undo history: one timeline over every layer's own history
-doc/stack.rs ~650L The layer stack: the layers of a drawing, the active one, and every
-doc/tests.rs ~1150L Tests of the document: painting, undo, layers, lifting, snapshots
+doc/stack_history.rs ~300L The stack's undo history: one timeline over every layer's own history
+doc/stack.rs ~700L The layer stack: the layers of a drawing, the active one, and every
+doc/tests.rs ~1200L Tests of the document: painting, undo, layers, lifting, snapshots
 doc/tile.rs ~200L The tiles a layer is made of: their pixels, the render bookkeeping
 effects/ascii.rs ~350L ASCII art: the layer redrawn as a grid of text characters, one per
 effects/blur.rs ~200L Blur: Gaussian (three box passes), motion blur along an angle
@@ -128,7 +128,7 @@ effects/tests.rs ~200L Tests of the effects: what each does to known pictures, a
 effects_ui/fields.rs ~400L gtk The effect bar's settings: one widget per setting (`Field`), built
 effects_ui/layout.rs ~150L gtk Where the settings sit in the bar: the spots they keep, the cell width
 effects_ui/mod.rs ~550L gtk The effect bar: where an effect's settings are set, over the canvas
-effects_ui/session.rs ~250L gtk One effect being set up (`Session`): the live preview on a worker
+effects_ui/session.rs ~300L gtk One effect being set up (`Session`): the live preview on a worker
 effects/walker.rs ~200L The line walker: runs a line-by-line effect (sorting, gravity) along
 geometry.rs ~500L GTK-independent transform geometry and raster sampling rules
 gpu_canvas/atlas.rs ~500L gtk The tile atlases: pages of texture array layers, one family per mip

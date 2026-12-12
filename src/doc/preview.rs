@@ -169,6 +169,21 @@ impl Doc {
         }
     }
 
+    /// The open preview as `show_prepared` takes it (its tiles shared, nothing copied), so it can
+    /// be put aside while the original shows (`abort_stroke`) and brought back unchanged.
+    /// `None` when no preview is open.
+    pub fn open_preview(&self) -> Option<PreparedPixels> {
+        if !self.in_stroke {
+            return None;
+        }
+        let cells = self
+            .tiles
+            .iter()
+            .map(|t| t.as_ref().filter(|t| !matches!(t.backup, Backup::None)).map(|t| (t.pix.clone(), t.touch)))
+            .collect();
+        Some(PreparedPixels { w: self.w, h: self.h, cells })
+    }
+
     /// Shows a preview worked out by `PreviewBase::prepare` as an OPEN stroke, exactly like
     /// `write_pixels_open` would (keep it with `end_stroke`, drop it with `abort_stroke`), but
     /// without touching a pixel: each changed tile gets the prepared tile, a tile the previous

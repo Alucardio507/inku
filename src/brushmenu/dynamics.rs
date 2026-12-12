@@ -1,5 +1,5 @@
 //! The Dynamics page: what follows the pen (`brush::dynamics`). One target at a time (size,
-//! opacity, flow, the footprint's turn, and the wet paint's pickup, length and colour): whether it
+//! opacity, flow, the footprint's turn, and the wet paint's pickup, length, colour and touch-down): whether it
 //! follows the pen at all, the values at the two ends of its response, the sensors it reads (up
 //! to `MAX_INPUTS`, multiplied together), and for the chosen sensor what it reads over and the
 //! curve it goes through (`curve::CurveEditor`).
@@ -25,10 +25,11 @@ enum Target {
     Pickup,
     Length,
     Colour,
+    Tap,
 }
 
 /// The targets in the chooser's order: name, tooltip.
-const TARGETS: [(Target, &str, &str); 7] = [
+const TARGETS: [(Target, &str, &str); 8] = [
     (Target::Size, "Size", "The brush's size, between the two values (fractions of its biggest size)."),
     (Target::Opacity, "Opacity", "The stroke's opacity, as a fraction of the opacity setting."),
     (Target::Flow, "Flow", "How much each stamp builds up, as a fraction of the flow setting."),
@@ -36,6 +37,7 @@ const TARGETS: [(Target, &str, &str); 7] = [
     (Target::Pickup, "Pickup", "Wet paint: how much fresh paint the brush takes, as a fraction of the setting."),
     (Target::Length, "Length", "Wet paint: how far its paint travels, as a fraction of the setting."),
     (Target::Colour, "Colour", "Wet paint: how much of the current colour it loads, as a fraction of the setting."),
+    (Target::Tap, "Touch-down", "Wet paint: how much the dab where the pen touches down lays, as a fraction of the setting (on: a light touch leaves a light mark)."),
 ];
 
 /// The sensors in the chooser's order: name, tooltip.
@@ -111,6 +113,7 @@ fn binding(d: &Dynamics, t: Target) -> Binding {
         Target::Pickup => d.pickup,
         Target::Length => d.length,
         Target::Colour => d.colour,
+        Target::Tap => d.tap,
     }
 }
 
@@ -123,6 +126,7 @@ fn binding_mut(d: &mut Dynamics, t: Target) -> &mut Binding {
         Target::Pickup => &mut d.pickup,
         Target::Length => &mut d.length,
         Target::Colour => &mut d.colour,
+        Target::Tap => &mut d.tap,
     }
 }
 
@@ -142,6 +146,7 @@ fn applies(t: Target, tool: Tool, o: &BrushPreset) -> (bool, bool) {
         Target::Size | Target::Opacity => (true, true),
         Target::Flow | Target::Angle => (tool != Tool::Blend, !wet),
         Target::Pickup | Target::Length | Target::Colour => (true, wet),
+        Target::Tap => (true, wet && o.wet.charge > 0.0),
     }
 }
 
@@ -205,7 +210,7 @@ impl DynamicsPage {
             if let Some(first) = targets.first() {
                 b.set_group(Some(first));
             }
-            if matches!(t, Target::Pickup | Target::Length | Target::Colour) { &wet_targets } else { &pen_targets }.append(&b);
+            if matches!(t, Target::Pickup | Target::Length | Target::Colour | Target::Tap) { &wet_targets } else { &pen_targets }.append(&b);
             targets.push(b);
         }
         // The wet row keeps the same chip width as the first.

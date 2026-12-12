@@ -8,7 +8,7 @@
 //! are drawn over colour bands, so what they do shows; plain ink over white paper. Always on the
 //! CPU (`engine::on_cpu`): a preview is small and must not queue work behind the canvas's.
 
-use crate::blend::BlendMode;
+use crate::blend::{AlphaLock, BlendMode};
 use crate::doc::Doc;
 use crate::raster::IRect;
 use crate::tool::{pixel, Tool};
@@ -28,14 +28,22 @@ const SAMPLES: usize = 90;
 pub fn over_colour(tool: Tool, p: &BrushPreset) -> bool {
     match tool {
         Tool::Blend | Tool::Eraser => true,
-        Tool::Pen => p.ink.wet || !matches!(p.ink.mode, BlendMode::Normal | BlendMode::Behind),
+        Tool::Pen => p.ink.wet || p.ink.alpha_lock != AlphaLock::Off || !matches!(p.ink.mode, BlendMode::Normal | BlendMode::Behind),
     }
 }
 
-/// The paper under the preview stroke: white, or (`over_colour`) diagonal bands of colour.
-fn paper(w: i32, h: i32, colour: bool) -> Doc {
-    let mut d = Doc::paper(w, h, (255, 255, 255));
-    if colour {
+/// Does the brush paint by what is already there and what is not (the alpha lock, Behind)? Its
+/// preview paper then has gaps.
+fn by_coverage(tool: Tool, p: &BrushPreset) -> bool {
+    tool == Tool::Pen && !p.ink.wet && (p.ink.alpha_lock != AlphaLock::Off || p.ink.mode == BlendMode::Behind)
+}
+
+/// The paper under the preview stroke: white, or (`over_colour`) diagonal bands of colour, every
+/// other band left empty for a brush that paints `by_coverage`.
+fn paper(w: i32, h: i32, tool: Tool, p: &BrushPreset) -> Doc {
+    let gaps = by_coverage(tool, p);
+    let mut d = if gaps { Doc::new(w, h) } else { Doc::paper(w, h, (255, 255, 255)) };
+    if gaps || over_colour(tool, p) {
         const BANDS: [(u8, u8, u8); 4] = [(226, 76, 62), (246, 196, 70), (58, 118, 206), (245, 242, 232)];
         d.begin_stroke();
         let band = (w / 7).max(4);
@@ -47,7 +55,7 @@ fn paper(w: i32, h: i32, colour: bool) -> Doc {
                 // Slanted: each row starts its bands a little further left.
                 let x0 = (x + (h - y) / 2).max(0);
                 let x1 = (x + band + (h - y) / 2).min(w);
-                if x0 < x1 {
+                if x0 < x1 && !(gaps && k % 2 == 1) {
                     d.fill_rect(IRect { x0, y0: y, x1, y1: y + 1 }, pixel(r, g, b, 255));
                 }
                 x += band;
@@ -63,7 +71,7 @@ fn paper(w: i32, h: i32, colour: bool) -> Doc {
 /// stores them (`tool::pixel`). The brush is `size` pixels wide at full pressure.
 pub fn render(tool: Tool, preset: &BrushPreset, w: i32, h: i32, size: f64) -> Vec<u32> {
     let (w, h) = (w.max(8), h.max(8));
-    let mut doc = paper(w, h, over_colour(tool, preset));
+    let mut doc = paper(w, h, tool, preset);
     let base = tool.style();
     let mut style = base.scaled(size / base.max_width.max(1e-6)).with_preset(preset);
     if tool == Tool::Pen {
@@ -116,7 +124,7 @@ mod tests {
         let (w, h) = (240, 60);
         for tool in [Tool::Pen, Tool::Eraser, Tool::Blend] {
             let preset = BrushPreset::for_tool(tool);
-            let blank = paper(w, h, over_colour(tool, &preset));
+            let blank = paper(w, h, tool, &preset);
             let before: Vec<u32> = (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).map(|(x, y)| blank.pixel_at(x, y)).collect();
             let after = render(tool, &preset, w, h, 20.0);
             let changed = before.iter().zip(&after).filter(|(a, b)| a != b).count();
@@ -138,5 +146,11 @@ mod tests {
         let chalk = render(Tool::Pen, &pen.with(|p| p.tip.shape = super::super::texture::TipShape::Chalk), w, h, 20.0);
         assert_ne!(chalk, plain);
         assert_eq!(render(Tool::Pen, &pen, w, h, 20.0), plain, "the same preset draws the same preview");
+        for lock in [AlphaLock::On, AlphaLock::Inverse] {
+            let p = pen.with(|p| p.ink.alpha_lock = lock);
+            let blank = paper(w, h, Tool::Pen, &p);
+            let changed = (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).zip(render(Tool::Pen, &p, w, h, 20.0)).filter(|&((x, y), px)| blank.pixel_at(x, y) != px).count();
+            assert!(changed > 500, "{lock:?}: only {changed} pixels changed");
+        }
     }
 }

@@ -716,7 +716,7 @@ impl GpuBrushEngine {
                 shape: [
                     style.roundness as f32,
                     style.hardness as f32,
-                    0.0,
+                    style.alpha_lock.index() as f32,
                     0.0,
                 ],
                 flags: [

@@ -7,7 +7,7 @@ use super::dynamics::{Dynamics, Sample};
 use super::mix::MixSpace;
 use super::preset::{BrushDirection, BrushPreset, Grain, SmudgeKind, DEFAULT_SPACING, SWEPT_SPACING};
 use super::texture::TipShape;
-use crate::blend::BlendMode;
+use crate::blend::{AlphaLock, BlendMode};
 use crate::tool::{pixel, Ink, Tool};
 
 /// The opacity range of an opacity binding without one of its own.
@@ -51,6 +51,8 @@ pub struct BrushProgram {
     pub direction: BrushDirection,
     /// How the ink combines with the layer.
     pub paint_mode: BlendMode,
+    /// Where the ink may land (see `AlphaLock`); the ink engine only, not the wet one.
+    pub alpha_lock: AlphaLock,
     /// Per-stamp strength / build-up (see `preset::InkOpts::flow`).
     pub flow: f64,
     /// Stamp distance as a fraction of the brush size.
@@ -68,6 +70,8 @@ pub struct BrushProgram {
     /// The wet engine: how loaded the brush starts, and brush-widths until it runs out (see
     /// `preset::Wet`).
     pub charge: f64,
+    /// The touch-down dab, in brush-widths (see `preset::Wet::tap`).
+    pub tap: f64,
     pub run_out: f64,
     /// Soften's blur (sigma in brush sizes) and whether it is directional (see `preset::Wet`).
     pub blur: f64,
@@ -99,6 +103,7 @@ impl Tool {
             direct: false,
             direction: BrushDirection::Fixed,
             paint_mode: BlendMode::Normal,
+            alpha_lock: AlphaLock::Off,
             flow: 1.0,
             spacing: DEFAULT_SPACING,
             smudge: SmudgeKind::Smear,
@@ -107,6 +112,7 @@ impl Tool {
             mix_space: MixSpace::Standard,
             colour: 0.0,
             charge: 0.0,
+            tap: 0.5,
             run_out: 0.0,
             blur: 0.05,
             motion_blur: false,
@@ -165,6 +171,7 @@ impl BrushProgram {
             path: p.stroke,
             direct: p.ink.direct,
             paint_mode: p.ink.mode,
+            alpha_lock: p.ink.alpha_lock,
             flow: p.ink.flow,
             smudge: p.wet.kind,
             length: p.wet.length,
@@ -172,6 +179,7 @@ impl BrushProgram {
             mix_space: p.wet.mix_space,
             colour: p.wet.colour,
             charge: p.wet.charge,
+            tap: p.wet.tap,
             run_out: p.wet.run_out,
             blur: p.wet.blur,
             motion_blur: p.wet.motion_blur,
@@ -202,6 +210,7 @@ impl BrushProgram {
     /// else needs real stamps, and so the dab engine.
     pub fn swept(&self) -> bool {
         self.paint_mode == BlendMode::Normal
+            && self.alpha_lock == AlphaLock::Off
             && self.flow >= 1.0
             && !self.dynamics.flow.enabled
             && self.spacing <= SWEPT_SPACING
@@ -288,7 +297,7 @@ impl BrushProgram {
         self.dynamics.size.pressure_for(t, self.gamma)
     }
 
-    /// The Blend tool's pickup, length and colour load for this sample (each its setting, scaled by
+    /// The Blend tool's pickup, length, colour load and touch-down dab for this sample (each its setting, scaled by
     /// its binding when that is on).
     pub fn wet_at(&self, s: &Sample) -> BrushProgram {
         let scale = |v: f64, b: &super::dynamics::Binding| {
@@ -298,6 +307,7 @@ impl BrushProgram {
             pickup: scale(self.pickup, &self.dynamics.pickup),
             length: scale(self.length, &self.dynamics.length),
             colour: scale(self.colour, &self.dynamics.colour),
+            tap: scale(self.tap, &self.dynamics.tap),
             ..*self
         }
     }
@@ -459,7 +469,9 @@ mod tests {
         assert_eq!(light.length, st.length, "only what is switched on follows the pen");
         assert_eq!(st.wet_at(&Sample::at(1.0)).pickup, st.pickup);
         let off = Tool::Blend.style().with_preset(&BrushPreset::for_tool(Tool::Blend));
-        assert_eq!(off.wet_at(&Sample::at(0.1)), off, "off: exactly the settings");
+        let light = off.wet_at(&Sample::at(0.1));
+        assert!((light.tap - off.tap * 0.1).abs() < 1e-12, "the touch-down dab follows the pen by default");
+        assert_eq!(BrushProgram { tap: off.tap, ..light }, off, "off: exactly the settings");
     }
 
     #[test]

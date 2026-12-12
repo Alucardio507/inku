@@ -20,6 +20,17 @@ pub(super) enum Step {
     /// swaps them with the stack's. `shift` is where the current top-left corner lands once the
     /// step is flipped (in the coordinates of the size it flips to).
     Canvas(Box<CanvasStep>),
+    /// The layer with this id was moved from `at`: flipping puts it back there.
+    Move { id: u64, at: usize },
+    /// The layer with this id was renamed from `name`: flipping gives it that name back.
+    Rename { id: u64, name: String },
+}
+
+/// A layer edit still growing its step (see `LayerStack::open_edit`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum OpenEdit {
+    Move(u64),
+    Rename(u64),
 }
 
 pub(super) struct CanvasStep {
@@ -120,8 +131,18 @@ impl LayerStack {
         self.end_redo_branch();
     }
 
+    /// The step on top of the history if it is the still open `edit` (nothing came after it).
+    pub(super) fn open_step(&mut self, edit: OpenEdit) -> Option<&mut Step> {
+        if self.open_edit != Some(edit) || !self.future.is_empty() {
+            return None;
+        }
+        self.history.last_mut().filter(|s| matches!((&**s, edit),
+            (Step::Move { id, .. }, OpenEdit::Move(e)) | (Step::Rename { id, .. }, OpenEdit::Rename(e)) if *id == e))
+    }
+
     /// Log a structural step made after `begin_structural`.
     pub(super) fn record(&mut self, step: Step) {
+        self.open_edit = None;
         self.history.push(step);
         if self.history.len() > MAX_GLOBAL_HISTORY {
             self.history.remove(0);
@@ -190,6 +211,24 @@ impl LayerStack {
                 self.last_changed = None;
                 Some(Step::Canvas(c))
             }
+            Step::Move { id, at } => {
+                let from = self.layers.iter().position(|l| l.id == id)?;
+                let active_id = self.active_id();
+                let layer = self.layers.remove(from);
+                let at = at.min(self.layers.len());
+                self.layers.insert(at, layer);
+                self.select_after_flip(active_id, at);
+                self.revision = self.revision.wrapping_add(1);
+                self.last_changed = None;
+                Some(Step::Move { id, at: from })
+            }
+            Step::Rename { id, name } => {
+                let layer = self.layers.iter_mut().find(|l| l.id == id)?;
+                let old = std::mem::replace(&mut layer.name, name);
+                self.revision = self.revision.wrapping_add(1);
+                self.last_changed = None;
+                Some(Step::Rename { id, name: old })
+            }
             Step::Group(steps) => {
                 // Applied last to first; the reverse group is then stored in that order, so
                 // flipping it again (also last to first) replays the original order.
@@ -209,6 +248,7 @@ impl LayerStack {
         if self.history_locked() {
             return false;
         }
+        self.open_edit = None;
         self.sync_history();
         while let Some(step) = self.history.pop() {
             // A step of a layer that is gone, or one its layer already dropped, is skipped.
@@ -225,6 +265,7 @@ impl LayerStack {
         if self.history_locked() {
             return false;
         }
+        self.open_edit = None;
         self.sync_history();
         while let Some(step) = self.future.pop() {
             if let Some(back) = self.flip(step, true) {

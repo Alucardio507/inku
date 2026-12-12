@@ -239,6 +239,44 @@ fn a_stack_without_layers_is_transparent_and_gets_one_on_demand() {
 }
 
 #[test]
+fn moving_and_renaming_layers_are_undone_one_edit_at_a_time() {
+    let mut stack = LayerStack::new(16, 16);
+    stack.add_layer();
+    stack.add_layer(); // Layer 1, Layer 2, Layer 3
+    let ids = |s: &LayerStack| s.layers().iter().map(|l| l.id).collect::<Vec<_>>();
+    let start = ids(&stack);
+    // A drag passing two rows is one step.
+    assert!(stack.move_layer(2, 1));
+    assert!(stack.move_layer(1, 0));
+    stack.seal_layer_edit();
+    let moved = ids(&stack);
+    assert_eq!(moved, vec![start[2], start[0], start[1]]);
+    // A name typed letter by letter is one step too.
+    assert!(stack.rename_layer(0, "P"));
+    assert!(stack.rename_layer(0, "Pa"));
+    assert!(stack.rename_layer(0, "Paper"));
+    stack.seal_layer_edit();
+    assert!(stack.undo());
+    assert_eq!(stack.layers()[0].name, "Layer 3");
+    assert_eq!(ids(&stack), moved);
+    assert!(stack.undo());
+    assert_eq!(ids(&stack), start);
+    assert!(stack.layers()[2].selected, "the selection follows the layer back");
+    assert!(stack.redo());
+    assert_eq!(ids(&stack), moved);
+    assert!(stack.redo());
+    assert_eq!(stack.layers()[0].name, "Paper");
+    // Two drags are two steps; a drag back to where it started leaves none.
+    assert!(stack.move_layer(0, 2));
+    stack.seal_layer_edit();
+    assert!(stack.move_layer(2, 1));
+    assert!(stack.move_layer(1, 2));
+    stack.seal_layer_edit();
+    assert!(stack.undo());
+    assert_eq!(ids(&stack), moved);
+}
+
+#[test]
 fn deleting_layers_keeps_the_selection_sensible() {
     let mut stack = LayerStack::new(16, 16);
     stack.add_layer();
@@ -1117,6 +1155,18 @@ fn prepared_previews_match_writing_the_pixels() {
             assert!(want.write_pixels_open(px));
             assert!(got.show_prepared(&base, base.prepare(px).unwrap()));
             assert_eq!(got.read_pixels().2, want.read_pixels().2, "preview (selection {selected})");
+        }
+        // Held (the effect bar's preview button): put aside, the original shows, and it comes
+        // back unchanged, whichever way it was shown.
+        let shown = got.read_pixels().2;
+        for doc in [&mut got, &mut want] {
+            let aside = doc.open_preview().unwrap();
+            doc.abort_stroke();
+            assert_eq!(doc.read_pixels().2, original);
+            assert!(doc.open_preview().is_none(), "nothing open while held");
+            let base = doc.preview_base();
+            assert!(doc.show_prepared(&base, aside));
+            assert_eq!(doc.read_pixels().2, shown, "back after the hold (selection {selected})");
         }
         // Cancel puts the layer back exactly.
         got.abort_stroke();

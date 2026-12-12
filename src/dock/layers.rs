@@ -446,6 +446,11 @@ impl Inner {
             let menu = menu.clone();
             rename_entry.connect_activate(move |_| menu.popdown());
         }
+        {
+            // The name typed while the menu was open is one undo step.
+            let canvas = self.canvas.clone();
+            menu.connect_closed(move |_| canvas.seal_layer_edit());
+        }
         // "Effects": straight to the effect bar (see effects_ui), on the effect last used (Blur
         // at first), with the settings it was last applied with this session; the bar's name button
         // swaps it for any other effect. No second menu page to go through.
@@ -659,6 +664,7 @@ impl Inner {
         if !d.moving {
             return;
         }
+        self.canvas.seal_layer_edit(); // the whole drag is one undo step
         if let Some(r) = self.layer_rows.borrow().iter().find(|r| r.id == d.id) {
             r.row.remove_css_class("dragging");
         }

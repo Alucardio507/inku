@@ -1,11 +1,11 @@
-//! The Paint page: how paint lands. The pen's blend mode, flow and "opacity sets pixels
+//! The Paint page: how paint lands. The pen's blend mode, alpha lock, flow and "opacity sets pixels
 //! directly"; wet ink (pen and eraser); and the wet paint's settings, the Blend tool's and wet
 //! ink's (what it does, how far paint travels, how much it picks up and from which layers, its colour,
-//! charge and running dry, Soften's blur).
+//! charge, touch-down and running dry, Soften's blur).
 
 use super::widgets::*;
 use super::{Ctx, Edit};
-use crate::blend::BlendMode;
+use crate::blend::{AlphaLock, BlendMode};
 use crate::brush::mix::MixSpace;
 use crate::brush::preset::{BrushPreset, PickFrom, SmudgeKind};
 use crate::tool::Tool;
@@ -29,7 +29,7 @@ const BLUR_MAX: f64 = 0.25;
 
 /// The blend modes as the chooser groups them: a heading and its modes.
 const MODE_GROUPS: [(&str, &[BlendMode]); 6] = [
-    ("Basic", &[BlendMode::Normal, BlendMode::Behind, BlendMode::LockAlpha]),
+    ("Basic", &[BlendMode::Normal, BlendMode::Behind]),
     ("Darken", &[BlendMode::Multiply, BlendMode::Darken, BlendMode::ColorBurn, BlendMode::LinearBurn]),
     ("Lighten", &[BlendMode::Screen, BlendMode::Lighten, BlendMode::ColorDodge, BlendMode::Add]),
     ("Contrast", &[BlendMode::Overlay, BlendMode::SoftLight, BlendMode::HardLight]),
@@ -115,6 +115,8 @@ pub(super) struct PaintPage {
     mode_label: gtk::Label,
     mode_menu: gtk::Popover,
     mode_items: Vec<gtk::ToggleButton>,
+    lock_row: gtk::Box,
+    lock: Vec<gtk::ToggleButton>,
     flow_row: gtk::Box,
     flow: gtk::Scale,
     flow_val: gtk::Label,
@@ -139,6 +141,9 @@ pub(super) struct PaintPage {
     charge_row: gtk::Box,
     charge: gtk::Scale,
     charge_val: gtk::Label,
+    tap_row: gtk::Box,
+    tap: gtk::Scale,
+    tap_val: gtk::Label,
     run_out_row: gtk::Box,
     run_out: gtk::Scale,
     run_out_val: gtk::Label,
@@ -154,6 +159,8 @@ pub(super) struct PaintPage {
 impl PaintPage {
     pub(super) fn new(edit: Edit) -> Rc<PaintPage> {
         let (mode_row, mode_btn, mode_label, mode_menu, mode_items) = mode_chooser();
+        let locks: Vec<(&str, &str)> = AlphaLock::ALL.iter().map(|l| (l.label(), l.tip())).collect();
+        let (lock_row, lock) = segmented("Alpha lock", &locks);
         let (flow_row, flow, flow_val) = slider_row("Flow", "Light", "Full");
         flow_row.set_tooltip_text(Some("Full: every stroke is even. Lower: each stamp is lighter and they build up where they overlap, like an airbrush."));
         let (direct_row, direct_on) = switch_row("Opacity sets pixels directly");
@@ -175,6 +182,8 @@ impl PaintPage {
         let (space_row, space) = segmented("Mixing", &spaces);
         let (charge_row, charge, charge_val) = slider_row("Charge", "Dry", "Dipped");
         charge_row.set_tooltip_text(Some("How loaded with the current colour the brush is when it touches down. A charged brush paints at once, so a tap leaves a mark."));
+        let (tap_row, tap, tap_val) = slider_row("Touch-down", "None", "Blob");
+        tap_row.set_tooltip_text(Some("How much paint the dab where the pen touches down lays. Half (the default) makes the start of a stroke as dark as the rest; more leaves a darker blob where it began. It follows the pen's pressure (Dynamics: Touch-down), so a light touch leaves a light mark."));
         let (run_out_row, run_out, run_out_val) = slider_row("Runs dry", "Never", "Late");
         run_out_row.set_tooltip_text(Some("After how many brush-widths the brush has used up its colour: from there it only spreads the paint it carries."));
         let (blur_row, blur, blur_val) = slider_row("Blur", "Fine", "Wide");
@@ -194,6 +203,7 @@ impl PaintPage {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 10);
         for w in [
             mode_row.upcast_ref::<gtk::Widget>(),
+            lock_row.upcast_ref(),
             flow_row.upcast_ref(),
             direct_row.upcast_ref(),
             wet_head.upcast_ref(),
@@ -204,6 +214,7 @@ impl PaintPage {
             colour_row.upcast_ref(),
             space_row.upcast_ref(),
             charge_row.upcast_ref(),
+            tap_row.upcast_ref(),
             run_out_row.upcast_ref(),
             blur_row.upcast_ref(),
             motion_row.upcast_ref(),
@@ -224,6 +235,7 @@ impl PaintPage {
         on_scale(&pickup, |o, v| o.wet.pickup = v / 100.0);
         on_scale(&colour, |o, v| o.wet.colour = v / 100.0);
         on_scale(&charge, |o, v| o.wet.charge = v / 100.0);
+        on_scale(&tap, |o, v| o.wet.tap = v / 100.0);
         on_scale(&run_out, |o, v| o.wet.run_out = run_out_from_slider(v));
         on_scale(&blur, |o, v| o.wet.blur = (v / 100.0).clamp(0.0, 1.0) * BLUR_MAX);
         let on_switch = |sw: &gtk::Switch, f: fn(&mut BrushPreset, bool)| {
@@ -267,6 +279,14 @@ impl PaintPage {
                 }
             });
         }
+        for (b, l) in lock.iter().zip(AlphaLock::ALL) {
+            let edit = edit.clone();
+            b.connect_toggled(move |b| {
+                if b.is_active() {
+                    edit(&|o| o.ink.alpha_lock = l);
+                }
+            });
+        }
         for (b, mode) in mode_items.iter().zip(BlendMode::ALL) {
             let (edit, menu) = (edit.clone(), mode_menu.clone());
             b.connect_clicked(move |_| {
@@ -286,6 +306,8 @@ impl PaintPage {
             mode_label,
             mode_menu,
             mode_items,
+            lock_row,
+            lock,
             flow_row,
             flow,
             flow_val,
@@ -310,6 +332,9 @@ impl PaintPage {
             charge_row,
             charge,
             charge_val,
+            tap_row,
+            tap,
+            tap_val,
             run_out_row,
             run_out,
             run_out_val,
@@ -344,6 +369,8 @@ impl PaintPage {
         let wet = blending || o.ink.wet;
         self.mode_row.set_visible(pen);
         self.mode_row.set_sensitive(!wet); // (wet paint mixes; it has no blend mode)
+        self.lock_row.set_visible(pen);
+        self.lock_row.set_sensitive(!wet); // (nor an alpha lock)
         self.flow_row.set_visible(!blending);
         self.direct_row.set_visible(!blending);
         self.wet_head.set_visible(!blending);
@@ -355,6 +382,7 @@ impl PaintPage {
         for row in [&self.length_row, &self.pickup_row, &self.colour_row, &self.space_row, &self.charge_row, &self.run_out_row] {
             row.set_sensitive(wet && carries);
         }
+        self.tap_row.set_sensitive(wet && carries && o.wet.charge > 0.0);
         for row in [&self.blur_row, &self.motion_row] {
             row.set_sensitive(wet && !carries);
         }
@@ -370,6 +398,8 @@ impl PaintPage {
         self.colour_val.set_text(&pct(o.wet.colour));
         set_scale(&self.charge, (o.wet.charge * 100.0).round());
         self.charge_val.set_text(&pct(o.wet.charge));
+        set_scale(&self.tap, (o.wet.tap * 100.0).round());
+        self.tap_val.set_text(&pct(o.wet.tap));
         set_scale(&self.run_out, slider_from_run_out(o.wet.run_out).round());
         self.run_out_val.set_text(&if o.wet.run_out <= 0.0 { "Never".to_string() } else { format!("{:.0} widths", o.wet.run_out.max(1.0)) });
         set_scale(&self.blur, (o.wet.blur / BLUR_MAX * 100.0).round());
@@ -382,6 +412,11 @@ impl PaintPage {
         }
         for (b, k) in self.kind.iter().zip(SmudgeKind::ALL) {
             if o.wet.kind == k && !b.is_active() {
+                b.set_active(true);
+            }
+        }
+        for (b, l) in self.lock.iter().zip(AlphaLock::ALL) {
+            if o.ink.alpha_lock == l && !b.is_active() {
                 b.set_active(true);
             }
         }

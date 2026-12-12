@@ -188,6 +188,11 @@ impl InkCanvas {
         }
     }
 
+    /// A layer drag or rename is over: the next one is its own undo step.
+    pub fn seal_layer_edit(&self) {
+        self.imp().state.borrow_mut().doc.seal_layer_edit();
+    }
+
     pub fn rename_layer(&self, index: usize, name: &str) {
         if self.imp().state.borrow_mut().doc.rename_layer(index, name) {
             self.queue_draw();

@@ -492,17 +492,18 @@ fn wet_step(st: &BrushProgram, size: i32) -> f64 {
 impl Smudge {
     /// The brush touches down: it picks up the pixels under it (nothing is painted, so a click
     /// with the Blend tool changes nothing), and a brush dipped in paint (`charge`) leaves some
-    /// where it touched.
+    /// where it touched (`tap`, following the pen's pressure by default).
     pub(super) fn start(doc: &mut Doc, st: &BrushProgram, x: f64, y: f64, s: &Sample, capture: bool, source: Option<Arc<PickupSource>>) -> Smudge {
         let (st, size, strength) = wet_at(st, s);
         let mut smudge = Smudge::new(doc, x, y, size, &st, source);
         if let Some(engine) = smudge.gpu.as_mut() {
             engine.set_capture(capture);
         }
-        if st.charge > 0.0 && strength > 0.002 {
+        if st.charge > 0.0 && st.tap > 0.0 && strength > 0.002 {
             // The Blend tool's touch-down, carrying only what it picked up there, would change
-            // nothing; paint is laid as a tap should: one stamp of a whole brush-width's worth.
-            smudge.run(doc, &st, &[(x, y)], strength as f32, 1.0);
+            // nothing; a charged brush lays one stamp of `tap` brush-widths' worth (the moving
+            // stamps that follow add their own half brush-width over the start).
+            smudge.run(doc, &st, &[(x, y)], strength as f32, st.tap.clamp(0.01, 1.0));
         }
         smudge
     }

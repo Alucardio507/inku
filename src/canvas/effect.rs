@@ -126,18 +126,21 @@ impl InkCanvas {
     }
 
     /// `effect_show` for a preview already put together against `effect_base`: the UI thread only
-    /// swaps tiles. Falls back to writing `pixels` if the layer is no longer what the base was.
-    pub fn effect_show_prepared(&self, layer_id: u64, prep: crate::doc::PreparedPixels, pixels: &[u32]) {
+    /// swaps tiles. If the layer is no longer what the base was, falls back to writing `pixels`
+    /// (with `None`, nothing is shown). True if it was shown.
+    pub fn effect_show_prepared(&self, layer_id: u64, prep: crate::doc::PreparedPixels, pixels: Option<&[u32]>) -> bool {
         let shown = {
             let mut st = self.imp().state.borrow_mut();
-            let Some(index) = st.doc.index_of(layer_id) else { return };
-            let Some(base) = st.effect_base.clone().filter(|_| st.effect_active) else { return };
-            st.doc.preview_layer_prepared(index, &base, prep) || st.doc.preview_layer_pixels(index, pixels)
+            let Some(index) = st.doc.index_of(layer_id) else { return false };
+            let Some(base) = st.effect_base.clone().filter(|_| st.effect_active) else { return false };
+            st.doc.preview_layer_prepared(index, &base, prep)
+                || pixels.is_some_and(|px| st.doc.preview_layer_pixels(index, px))
         };
         if shown {
             self.queue_draw();
             self.notify_preview_changed();
         }
+        shown
     }
 
     /// Shows the layer as it was before the effect.
@@ -149,6 +152,18 @@ impl InkCanvas {
         }
         self.queue_draw();
         self.notify_preview_changed();
+    }
+
+    /// Puts the preview aside and shows the layer as it was before the effect (the preview
+    /// button held). The preview comes back with `effect_show_prepared`; `None` if none was shown.
+    pub fn effect_hide(&self, layer_id: u64) -> Option<crate::doc::PreparedPixels> {
+        let prep = {
+            let st = self.imp().state.borrow();
+            let index = st.doc.index_of(layer_id)?;
+            st.doc.layer_open_preview(index)
+        };
+        self.effect_restore(layer_id);
+        prep
     }
 
     /// The effect is over. With `keep` what is shown becomes one undo step (true if the picture

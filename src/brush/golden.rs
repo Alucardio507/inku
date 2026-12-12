@@ -16,7 +16,7 @@
 
 use super::dynamics::{Curve, Input, Inputs, Points, Sensor};
 use super::mix::MixSpace;
-use crate::blend::BlendMode;
+use crate::blend::{AlphaLock, BlendMode};
 use crate::doc::Doc;
 use crate::raster::IRect;
 use super::{force_gpu_for_tests, Stroke};
@@ -84,7 +84,8 @@ fn cases() -> Vec<Case> {
         c("pen-overlay", Tool::Pen, round.with(|o| { o.tip.hardness = 0.6; o.ink.mode = BlendMode::Overlay }), 16.0, 0.8),
         c("pen-color-mode", Tool::Pen, round.with(|o| { o.tip.hardness = 0.6; o.ink.mode = BlendMode::Color }), 16.0, 0.8),
         c("pen-behind", Tool::Pen, round.with(|o| o.ink.mode = BlendMode::Behind), 16.0, 1.0),
-        c("pen-lock-alpha", Tool::Pen, round.with(|o| o.ink.mode = BlendMode::LockAlpha), 16.0, 1.0),
+        c("pen-lock-alpha", Tool::Pen, round.with(|o| o.ink.alpha_lock = AlphaLock::On), 16.0, 1.0),
+        c("pen-reverse-lock", Tool::Pen, round.with(|o| o.ink.alpha_lock = AlphaLock::Inverse), 16.0, 1.0),
         c("pen-direct", Tool::Pen, round.with(|o| { o.tip.hardness = 0.5; o.ink.direct = true }), 16.0, 0.5),
         c("pen-follow", Tool::Pen, pen.with(|o| { o.tip.direction = BrushDirection::Follow; o.tip.hardness = 0.8 }), 16.0, 1.0),
         c("pen-taper-in", Tool::Pen, round.with(|o| o.dynamics.size.inputs = taper), 16.0, 1.0),

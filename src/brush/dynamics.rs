@@ -1,6 +1,6 @@
 //! Brush dynamics: what the pen does (sensors) shaping what the brush does (targets).
 //!
-//! Each target (size, opacity, flow, angle, the Blend tool's pickup, length and colour load) has one `Binding`:
+//! Each target (size, opacity, flow, angle, the wet paint's pickup, length, colour load and touch-down) has one `Binding`:
 //! an on/off switch, an output range, and up to `MAX_INPUTS` inputs. An input is a sensor read
 //! through a response curve, giving 0..=1; several inputs multiply. The binding's value is then
 //! `lo + (hi - lo) * response`, with (lo, hi) its range. A binding that is off keeps its range and
@@ -372,6 +372,8 @@ pub struct Dynamics {
     pub pickup: Binding,
     pub length: Binding,
     pub colour: Binding,
+    /// Wet paint: a fraction of the touch-down dab (`preset::Wet::tap`), read at touch-down.
+    pub tap: Binding,
 }
 
 impl Default for Dynamics {
@@ -387,6 +389,8 @@ impl Default for Dynamics {
             pickup: Binding::pressure(false, Some((0.2, 1.0))),
             length: Binding::pressure(false, Some((0.2, 1.0))),
             colour: Binding::pressure(false, Some((0.0, 1.0))),
+            // On: a light touch leaves a light mark (off: every touch-down lays the whole dab).
+            tap: Binding::pressure(true, Some((0.0, 1.0))),
         }
     }
 }
@@ -401,6 +405,7 @@ impl Dynamics {
             pickup: self.pickup.sanitized(),
             length: self.length.sanitized(),
             colour: self.colour.sanitized(),
+            tap: self.tap.sanitized(),
         }
     }
 }

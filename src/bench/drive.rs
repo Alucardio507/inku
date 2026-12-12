@@ -625,7 +625,9 @@ impl Run {
         let Some((id, _)) = self.effect.as_ref() else { return };
         let started = std::time::Instant::now();
         match prepared {
-            Some(prep) => canvas.effect_show_prepared(*id, prep, &out),
+            Some(prep) => {
+                canvas.effect_show_prepared(*id, prep, Some(&out));
+            }
             None => canvas.effect_show(*id, &out),
         }
         crate::effects::recycle(out);

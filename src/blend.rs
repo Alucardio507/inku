@@ -1,4 +1,4 @@
-//! The pixel maths of the brush engines: blend modes and quantising (the colour spaces the Blend
+//! The pixel maths of the brush engines: blend modes, the alpha lock and quantising (the colour spaces the Blend
 //! tool mixes in are in `brush::mix`). Everything here is pure (no `Doc`, no GTK), so it is cheap
 //! to test exhaustively and the same kernels can later serve layer blend modes.
 //!
@@ -52,13 +52,11 @@ pub enum BlendMode {
     Luminosity,
     /// Paints only where the layer is still transparent (underneath what is there).
     Behind,
-    /// Paints only where the layer already has paint, and never changes its opacity ("alpha lock").
-    LockAlpha,
 }
 
 impl BlendMode {
     /// Every mode, in the order the brush editor lists them.
-    pub const ALL: [BlendMode; 20] = [
+    pub const ALL: [BlendMode; 19] = [
         BlendMode::Normal,
         BlendMode::Multiply,
         BlendMode::Screen,
@@ -78,7 +76,6 @@ impl BlendMode {
         BlendMode::Color,
         BlendMode::Luminosity,
         BlendMode::Behind,
-        BlendMode::LockAlpha,
     ];
 
     pub fn label(self) -> &'static str {
@@ -102,7 +99,6 @@ impl BlendMode {
             BlendMode::Color => "Colour",
             BlendMode::Luminosity => "Luminosity",
             BlendMode::Behind => "Behind",
-            BlendMode::LockAlpha => "Lock alpha",
         }
     }
 
@@ -128,7 +124,6 @@ impl BlendMode {
             BlendMode::Color => "Tints the layer with the brush's hue and saturation; keeps its lightness.",
             BlendMode::Luminosity => "Takes the brush's lightness; keeps the layer's colour.",
             BlendMode::Behind => "Paints only where the layer is still empty, behind what is there.",
-            BlendMode::LockAlpha => "Paints only on existing paint and never changes the layer's shape.",
         }
     }
 
@@ -154,7 +149,6 @@ impl BlendMode {
             BlendMode::Color => "color",
             BlendMode::Luminosity => "luminosity",
             BlendMode::Behind => "behind",
-            BlendMode::LockAlpha => "lock_alpha",
         }
     }
 
@@ -170,6 +164,47 @@ impl BlendMode {
     /// Does the mode work on the three channels independently?
     fn separable(self) -> bool {
         !matches!(self, BlendMode::Hue | BlendMode::Saturation | BlendMode::Color | BlendMode::Luminosity)
+    }
+}
+
+/// Where a brush may paint on the layer, whatever its blend mode: a three-way switch in the
+/// brush editor. It never applies to the eraser.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum AlphaLock {
+    /// Anywhere.
+    #[default]
+    Off,
+    /// Only on the paint already there, and the layer's opacity never changes ("alpha lock").
+    On,
+    /// Only where the layer is empty, by how empty it is (the reverse: paint stays out of what
+    /// is there). Unlike the Behind mode it paints with the blend mode, over translucent paint.
+    Inverse,
+}
+
+impl AlphaLock {
+    /// Every setting, in the order the brush editor shows them.
+    pub const ALL: [AlphaLock; 3] = [AlphaLock::Off, AlphaLock::On, AlphaLock::Inverse];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AlphaLock::Off => "Off",
+            AlphaLock::On => "On",
+            AlphaLock::Inverse => "Reverse",
+        }
+    }
+
+    /// What it does, for the editor's tooltip.
+    pub fn tip(self) -> &'static str {
+        match self {
+            AlphaLock::Off => "Paints anywhere.",
+            AlphaLock::On => "Paints only on the paint already on the layer and never changes its shape.",
+            AlphaLock::Inverse => "Paints only where the layer is empty (as far as it is), never over the paint there.",
+        }
+    }
+
+    /// Position in `ALL` (also the number the GPU brush gets).
+    pub fn index(self) -> usize {
+        AlphaLock::ALL.iter().position(|&l| l == self).unwrap_or(0)
     }
 }
 
@@ -292,11 +327,25 @@ fn blend_rgb(mode: BlendMode, cb: [f32; 3], cs: [f32; 3]) -> [f32; 3] {
 
 // ---- painting ---------------------------------------------------------------------------------
 
+/// The blended colour B(Cb, Cs) of a mode, both straight and in 0..=1. Behind adds nothing over
+/// paint, so its B is the backdrop.
+#[inline]
+fn blended(mode: BlendMode, cb: [f32; 3], cs: [f32; 3]) -> [f32; 3] {
+    match mode {
+        BlendMode::Normal => cs,
+        BlendMode::Behind => cb,
+        m if m.separable() => [blend_channel(m, cb[0], cs[0]), blend_channel(m, cb[1], cs[1]), blend_channel(m, cb[2], cs[2])],
+        m => blend_rgb(m, cb, cs),
+    }
+}
+
 /// What a brush paints with: the ink colour and how it combines with the layer. Built once per
 /// stroke; `over` is the per-pixel kernel.
 #[derive(Clone, Copy, Debug)]
 pub struct Paint {
     pub mode: BlendMode,
+    /// Where it may paint (see `AlphaLock`); the eraser ignores it.
+    pub lock: AlphaLock,
     /// Straight ink colour, 0..=255 (exact byte values, so a solid stroke is exactly the ink).
     pub ink: [f32; 3],
     /// The eraser: removes opacity instead of adding colour.
@@ -309,7 +358,11 @@ impl Paint {
     /// `pixel` is the tool's ink (premultiplied, opaque, or 0 for the eraser).
     pub fn new(mode: BlendMode, pixel: u32, direct: bool) -> Paint {
         let [r, g, b, a] = pixel.to_ne_bytes();
-        Paint { mode, ink: [r as f32, g as f32, b as f32], erase: a == 0, direct }
+        Paint { mode, lock: AlphaLock::Off, ink: [r as f32, g as f32, b as f32], erase: a == 0, direct }
+    }
+
+    pub fn with_lock(self, lock: AlphaLock) -> Paint {
+        Paint { lock, ..self }
     }
 
     /// Paint this ink at opacity `sa` (0..=1) over the layer pixel `base`. The result is
@@ -318,6 +371,33 @@ impl Paint {
     /// from the pixels it started on without ever piling up.
     #[inline]
     pub fn over(&self, base: u32, sa: f32) -> [f32; 4] {
+        if self.erase || self.lock == AlphaLock::Off {
+            return self.unlocked(base, sa);
+        }
+        let [r, g, b, a] = base.to_ne_bytes();
+        let pb = [r as f32, g as f32, b as f32];
+        let ab = a as f32;
+        if self.lock == AlphaLock::On {
+            // The straight colour moves towards the blend by `sa`; the opacity stays.
+            if ab <= 0.0 {
+                return [pb[0], pb[1], pb[2], ab];
+            }
+            let cb = [pb[0] / ab, pb[1] / ab, pb[2] / ab];
+            let cs = [self.ink[0] / 255.0, self.ink[1] / 255.0, self.ink[2] / 255.0];
+            let bl = blended(self.mode, cb, cs);
+            let k = 1.0 - sa;
+            return [(cb[0] * k + bl[0] * sa) * ab, (cb[1] * k + bl[1] * sa) * ab, (cb[2] * k + bl[2] * sa) * ab, ab];
+        }
+        // Reverse: the unlocked result, in as far as the layer is empty.
+        let o = self.unlocked(base, sa);
+        let e = 1.0 - ab / 255.0;
+        let f = 1.0 - e;
+        [pb[0] * f + o[0] * e, pb[1] * f + o[1] * e, pb[2] * f + o[2] * e, ab * f + o[3] * e]
+    }
+
+    /// `over` without the alpha lock.
+    #[inline]
+    fn unlocked(&self, base: u32, sa: f32) -> [f32; 4] {
         let [r, g, b, a] = base.to_ne_bytes();
         let pb = [r as f32, g as f32, b as f32];
         let ab = a as f32;
@@ -347,25 +427,12 @@ impl Paint {
                 let w = sa * (1.0 - ab / 255.0);
                 [pb[0] + ink[0] * w, pb[1] + ink[1] * w, pb[2] + ink[2] * w, ab + 255.0 * w]
             }
-            BlendMode::LockAlpha => {
-                let w = sa * ab / 255.0;
-                [pb[0] * k + ink[0] * w, pb[1] * k + ink[1] * w, pb[2] * k + ink[2] * w, ab]
-            }
             mode => {
                 // W3C: Co = (1 - ab) * as * Cs + (1 - as) * Cb' + as * ab * B(Cb, Cs), with Cb'
                 // the premultiplied backdrop and Cb, Cs straight.
                 let abn = ab / 255.0;
                 let cs = [ink[0] / 255.0, ink[1] / 255.0, ink[2] / 255.0];
-                let bl = if abn > 0.0 {
-                    let cb = [pb[0] / ab, pb[1] / ab, pb[2] / ab];
-                    if mode.separable() {
-                        [blend_channel(mode, cb[0], cs[0]), blend_channel(mode, cb[1], cs[1]), blend_channel(mode, cb[2], cs[2])]
-                    } else {
-                        blend_rgb(mode, cb, cs)
-                    }
-                } else {
-                    cs
-                };
+                let bl = if abn > 0.0 { blended(mode, [pb[0] / ab, pb[1] / ab, pb[2] / ab], cs) } else { cs };
                 let under = (1.0 - abn) * sa;
                 let both = sa * abn * 255.0;
                 [
@@ -495,10 +562,24 @@ mod tests {
         close(behind.over(opaque, 0.75), [200.0, 100.0, 50.0, 255.0], "behind opaque: nothing shows");
         close(behind.over(glass, 0.75), [75.882, 93.529, 177.353, 221.25], "behind translucent");
         close(behind.over(0, 0.75), [30.0, 120.0, 165.0, 191.25], "behind blank");
-        let lock = Paint::new(BlendMode::LockAlpha, ink, false);
+        let lock = Paint::new(BlendMode::Normal, ink, false).with_lock(AlphaLock::On);
         close(lock.over(opaque, 0.75), [80.0, 145.0, 177.5, 255.0], "lock alpha opaque");
         close(lock.over(glass, 0.75), [29.118, 63.971, 100.147, 120.0], "lock alpha translucent");
         close(lock.over(0, 0.75), [0.0; 4], "lock alpha never paints on blank");
+        let multiply = Paint::new(BlendMode::Multiply, ink, false);
+        let opaque_mul = multiply.over(opaque, 0.75);
+        close(multiply.with_lock(AlphaLock::On).over(opaque, 0.75), opaque_mul, "lock alpha keeps the mode on opaque paint");
+        close(Paint::new(BlendMode::Behind, ink, false).with_lock(AlphaLock::On).over(glass, 0.75), [60.0, 30.0, 90.0, 120.0], "behind under lock adds nothing");
+        let reverse = Paint::new(BlendMode::Normal, ink, false).with_lock(AlphaLock::Inverse);
+        close(reverse.over(opaque, 0.75), [200.0, 100.0, 50.0, 255.0], "reverse lock leaves paint alone");
+        close(reverse.over(0, 0.75), [30.0, 120.0, 165.0, 191.25], "reverse lock paints blank paper");
+        let e = 1.0 - 120.0 / 255.0;
+        let w = 0.75 * e;
+        close(reverse.over(glass, 0.75), [60.0 * (1.0 - w) + 40.0 * w, 30.0 * (1.0 - w) + 160.0 * w, 90.0 * (1.0 - w) + 220.0 * w, 120.0 * (1.0 - w) + 255.0 * w], "reverse lock: as far as it is empty");
+        let direct = Paint::new(BlendMode::Normal, ink, true).with_lock(AlphaLock::Inverse);
+        close(direct.over(opaque, 0.75), [200.0, 100.0, 50.0, 255.0], "direct reverse lock never wipes paint");
+        let rub = Paint::new(BlendMode::Normal, 0, false).with_lock(AlphaLock::On);
+        close(rub.over(opaque, 0.75), [50.0, 25.0, 12.5, 63.75], "the eraser ignores the lock");
         let erase = Paint::new(BlendMode::Normal, 0, false);
         close(erase.over(opaque, 0.75), [50.0, 25.0, 12.5, 63.75], "erase");
         close(erase.over(0, 0.75), [0.0; 4], "erase blank");
@@ -509,9 +590,11 @@ mod tests {
         let under = px(200, 100, 50, 255);
         let ink = px(18, 18, 20, 255);
         for mode in BlendMode::ALL {
-            let paint = Paint::new(mode, ink, false);
-            let none = paint.over(under, 0.0);
-            assert_eq!(pack(none), under, "{mode:?}: opacity 0 must be a no-op");
+            for lock in AlphaLock::ALL {
+                let paint = Paint::new(mode, ink, false).with_lock(lock);
+                let none = paint.over(under, 0.0);
+                assert_eq!(pack(none), under, "{mode:?} {lock:?}: opacity 0 must be a no-op");
+            }
         }
         let normal = Paint::new(BlendMode::Normal, ink, false);
         for t in [0.0, 0.3, 0.99998] {

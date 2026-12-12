@@ -68,6 +68,9 @@ pub struct LayerStack {
     /// went, in the new coordinates (the view moves along so the picture stays put on screen).
     /// Taken by `take_canvas_shift`.
     pub(super) canvas_shift: Option<(i32, i32)>,
+    /// The layer being dragged or renamed right now: its moves (or keystrokes) grow the step
+    /// on top of the history instead of making new ones, until `seal_layer_edit`.
+    pub(super) open_edit: Option<OpenEdit>,
 }
 
 impl Deref for LayerStack {
@@ -92,6 +95,7 @@ impl LayerStack {
             future: Vec::new(),
             last_changed: None,
             canvas_shift: None,
+            open_edit: None,
         }
     }
 
@@ -110,6 +114,7 @@ impl LayerStack {
             future: Vec::new(),
             last_changed: None,
             canvas_shift: None,
+            open_edit: None,
         }
     }
 
@@ -145,6 +150,7 @@ impl LayerStack {
             future: Vec::new(),
             last_changed: None,
             canvas_shift: None,
+            open_edit: None,
         }
     }
 
@@ -408,16 +414,31 @@ impl LayerStack {
         true
     }
 
+    /// Move the layer at `from` to `to`. One undo step per drag: further moves of the same layer
+    /// before `seal_layer_edit` grow it (and a drag back to where it started leaves none).
     pub fn move_layer(&mut self, from: usize, to: usize) -> bool {
         self.sync_history();
         if from >= self.layers.len() || to >= self.layers.len() || from == to {
             return false;
         }
+        let id = self.layers[from].id;
         let active_id = self.layers[self.active].id;
         let layer = self.layers.remove(from);
         self.layers.insert(to, layer);
         self.active = self.layers.iter().position(|l| l.id == active_id).unwrap_or(0);
         self.revision = self.revision.wrapping_add(1);
+        match self.open_step(OpenEdit::Move(id)) {
+            Some(Step::Move { at, .. }) if *at == to => {
+                self.history.pop(); // back where it started: nothing to undo
+                self.open_edit = None;
+            }
+            Some(_) => {}
+            None => {
+                self.begin_structural();
+                self.record(Step::Move { id, at: from });
+                self.open_edit = Some(OpenEdit::Move(id));
+            }
+        }
         true
     }
 
@@ -515,13 +536,35 @@ impl LayerStack {
         self.record(Step::Group(steps));
     }
 
+    /// Rename the layer at `index`. One undo step per edit: renames of the same layer before
+    /// `seal_layer_edit` (the name typed letter by letter) grow it.
     pub fn rename_layer(&mut self, index: usize, name: &str) -> bool {
-        let Some(layer) = self.layers.get_mut(index) else { return false };
+        self.sync_history();
+        let Some(layer) = self.layers.get(index) else { return false };
         let name = name.trim();
         if name.is_empty() || layer.name == name { return false; }
-        layer.name = name.chars().take(48).collect();
+        let id = layer.id;
+        let name: String = name.chars().take(48).collect();
+        let old = std::mem::replace(&mut self.layers[index].name, name.clone());
         self.revision = self.revision.wrapping_add(1);
+        match self.open_step(OpenEdit::Rename(id)) {
+            Some(Step::Rename { name: first, .. }) if *first == name => {
+                self.history.pop(); // typed back to the name it had: nothing to undo
+                self.open_edit = None;
+            }
+            Some(_) => {}
+            None => {
+                self.begin_structural();
+                self.record(Step::Rename { id, name: old });
+                self.open_edit = Some(OpenEdit::Rename(id));
+            }
+        }
         true
+    }
+
+    /// The drag or the rename is over: the next one makes a step of its own.
+    pub fn seal_layer_edit(&mut self) {
+        self.open_edit = None;
     }
 
     pub fn invert_layer(&mut self, index: usize) -> bool {
@@ -636,6 +679,11 @@ impl LayerStack {
             Some(layer) if !layer.locked => layer.doc.show_prepared(base, prep),
             _ => false,
         }
+    }
+
+    /// The open preview of the layer at `index` (see `Doc::open_preview`).
+    pub fn layer_open_preview(&self, index: usize) -> Option<PreparedPixels> {
+        self.layers.get(index)?.doc.open_preview()
     }
 
     /// Ends the open edit of `preview_layer_pixels`: `keep` makes it one undo step (true if the

@@ -7,10 +7,10 @@
 //! in those spots, and the bar never changes size nor moves the rest. Only when the window is too
 //! narrow for them all do they go onto a second row.
 //!
-//! A small notch sits on top of the settings: the effect's name, the preview switch, Reset, the
-//! round buttons (tick = keep it as ONE undo step, cross = put the layer back exactly as it was)
-//! and a fold button that slides the settings away so the picture can be looked at; the notch
-//! stays to bring them back (and to apply or cancel).
+//! A small notch sits on top of the settings: the effect's name, the preview button (hold it to
+//! see the original), Reset, the round buttons (tick = keep it as ONE undo step, cross = put
+//! the layer back exactly as it was) and a fold button that slides the settings away so the
+//! picture can be looked at; the notch stays to bring them back (and to apply or cancel).
 //!
 //! The effect is previewed live on the layer: the result is worked out on a worker thread a
 //! moment after the last change and shown as an open edit of the layer. While the bar is up the
@@ -235,11 +235,11 @@ fn open_inner(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64,
     spinner.set_size_request(14, 14);
     spinner.set_valign(gtk::Align::Center);
 
-    let preview = gtk::ToggleButton::with_label("●  Preview");
+    // Held to see the original (`session::hold`); the press is wired once the session exists.
+    let preview = gtk::Button::with_label("●  Preview");
     preview.add_css_class("ink-fx-preview");
-    preview.set_active(true);
     preview.set_focusable(false);
-    preview.set_tooltip_text(Some("Show the effect live (off: the original)"));
+    preview.set_tooltip_text(Some("Hold to see the original"));
     let reset = gtk::Button::with_label("Reset");
     reset.set_focusable(false);
     reset.set_tooltip_text(Some("Back to the default settings"));
@@ -356,6 +356,7 @@ fn open_inner(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64,
         revision: Cell::new(0),
         shown: Cell::new(u64::MAX),
         running: Cell::new(false),
+        held: RefCell::new(None),
         cancel_token: RefCell::new(None),
         pending_finish: Cell::new(false),
         pending_keep: Cell::new(false),
@@ -406,18 +407,27 @@ fn open_inner(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64,
         }
     }
     {
-        let weak: Weak<Session> = Rc::downgrade(&s);
-        preview.connect_toggled(move |sw| {
-            sw.set_label(if sw.is_active() { "●  Preview" } else { "○  Preview" });
-            let Some(s) = weak.upgrade() else { return };
-            if sw.is_active() {
-                run_preview(&s);
-            } else if !s.finishing.get() {
-                if let Some(token) = s.cancel_token.borrow().as_ref() { token.cancel(); }
-                s.shown.set(u64::MAX); // the original is back on the canvas
-                s.canvas.effect_restore(s.layer_id);
+        // Claimed in the capture phase: the button's own click handling never sees the press,
+        // and the release comes back here wherever the pointer went meanwhile.
+        let press = gtk::GestureClick::new();
+        press.set_button(gdk::BUTTON_PRIMARY);
+        press.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let held = |down: bool| {
+            let weak: Weak<Session> = Rc::downgrade(&s);
+            move || {
+                if let Some(s) = weak.upgrade() {
+                    hold(&s, down);
+                }
             }
+        };
+        let (down, up, cancel) = (held(true), held(false), held(false));
+        press.connect_pressed(move |g, _, _, _| {
+            g.set_state(gtk::EventSequenceState::Claimed);
+            down();
         });
+        press.connect_released(move |_, _, _, _| up());
+        press.connect_cancel(move |_, _| cancel());
+        preview.add_controller(press);
     }
     {
         let weak: Weak<Session> = Rc::downgrade(&s);

@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::brush::dynamics::Sample;
-use crate::blend::BlendMode;
+use crate::blend::{AlphaLock, BlendMode};
 use crate::tool::Tool;
 use crate::brush::preset::{BrushDirection, BrushPreset};
 use super::super::engine::force_gpu_for_tests;
@@ -244,20 +244,23 @@ fn multiply_does_not_multiply_twice_where_a_stroke_overlaps_itself() {
 fn lock_alpha_never_paints_on_blank_paper_and_behind_never_covers() {
     let red = crate::tool::pixel(220, 30, 30, 255);
     let blue = (20u8, 40u8, 220u8);
-    let run = |mode: BlendMode| {
+    let run = |mode: BlendMode, lock: AlphaLock| {
         let mut d = Doc::new(200, 100);
         d.fill_rect(IRect { x0: 0, y0: 0, x1: 100, y1: 100 }, red);
         d.begin_stroke();
-        let mut s = Stroke::new(Tool::Pen.style().with_color(blue).with_preset(&round(BrushPreset::default().with(|o| o.ink.mode = mode))));
+        let mut s = Stroke::new(Tool::Pen.style().with_color(blue).with_preset(&round(BrushPreset::default().with(|o| (o.ink.mode, o.ink.alpha_lock) = (mode, lock)))));
         s.add(&mut d, 60.0, 50.0, 1.0);
         s.add(&mut d, 140.0, 50.0, 1.0);
         d
     };
-    let lock = run(BlendMode::LockAlpha);
+    let lock = run(BlendMode::Normal, AlphaLock::On);
     assert_eq!(lock.pixel_at(80, 50).to_ne_bytes()[3], 255);
     assert_ne!(lock.pixel_at(80, 50), red, "paint went onto the paint");
     assert_eq!(lock.pixel_at(130, 50), 0, "and none onto the empty paper");
-    let behind = run(BlendMode::Behind);
+    let reverse = run(BlendMode::Normal, AlphaLock::Inverse);
+    assert_eq!(reverse.pixel_at(80, 50), red, "reverse lock leaves the paint alone");
+    assert_eq!(reverse.pixel_at(130, 50), crate::tool::pixel(20, 40, 220, 255), "and paints the empty paper");
+    let behind = run(BlendMode::Behind, AlphaLock::Off);
     assert_eq!(behind.pixel_at(80, 50), red, "behind leaves what is there");
     assert_eq!(behind.pixel_at(130, 50), crate::tool::pixel(20, 40, 220, 255), "and fills what is empty");
 }

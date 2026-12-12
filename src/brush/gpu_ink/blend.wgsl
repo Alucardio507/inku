@@ -104,7 +104,47 @@ fn blend_rgb(mode: u32, cb: vec3<f32>, cs: vec3<f32>) -> vec3<f32> {
     }
 }
 
+// B(Cb, Cs) of a mode, straight colours in 0..1 (`blended` in blend.rs): Behind's is the backdrop.
+fn blended_colour(mode: u32, cb: vec3<f32>, cs: vec3<f32>) -> vec3<f32> {
+    if mode == 0u {
+        return cs;
+    }
+    if mode == 18u {
+        return cb;
+    }
+    if mode == 14u || mode == 15u || mode == 16u || mode == 17u {
+        return blend_rgb(mode, cb, cs);
+    }
+    return vec3<f32>(
+        blend_channel(mode, cb.r, cs.r),
+        blend_channel(mode, cb.g, cs.g),
+        blend_channel(mode, cb.b, cs.b)
+    );
+}
+
+// `Paint::over` in blend.rs: the alpha lock (shape.z: 0 off, 1 on, 2 reverse) around `unlocked`.
 fn composite(base: u32, opacity: f32) -> vec4<f32> {
+    let lock = u32(p.shape.z);
+    if p.flags.w == 1u || lock == 0u {
+        return unlocked(base, opacity);
+    }
+    let pb = vec3<f32>(f32(base & 255u), f32((base >> 8u) & 255u), f32((base >> 16u) & 255u));
+    let a = f32((base >> 24u) & 255u);
+    if lock == 1u {
+        if a <= 0.0 {
+            return vec4<f32>(pb, a);
+        }
+        let cb = pb / a;
+        let bl = blended_colour(p.batch.y, cb, p.ink.xyz / 255.0);
+        return vec4<f32>((cb * (1.0 - opacity) + bl * opacity) * a, a);
+    }
+    let o = unlocked(base, opacity);
+    let e = 1.0 - a / 255.0;
+    let f = 1.0 - e;
+    return vec4<f32>(pb, a) * f + o * e;
+}
+
+fn unlocked(base: u32, opacity: f32) -> vec4<f32> {
     let r = f32(base & 255u);
     let g = f32((base >> 8u) & 255u);
     let b = f32((base >> 16u) & 255u);
@@ -134,10 +174,6 @@ fn composite(base: u32, opacity: f32) -> vec4<f32> {
         let w = opacity * (1.0 - a / 255.0);
         return vec4<f32>(pb + ink * w, a + 255.0 * w);
     }
-    if mode == 19u {
-        let w = opacity * a / 255.0;
-        return vec4<f32>(pb * k + ink * w, a);
-    }
 
     let ab = a / 255.0;
     let cs = ink / 255.0;
@@ -145,16 +181,7 @@ fn composite(base: u32, opacity: f32) -> vec4<f32> {
     if a > 0.0 {
         cb = pb / a;
     }
-    var blended: vec3<f32>;
-    if mode == 14u || mode == 15u || mode == 16u || mode == 17u {
-        blended = blend_rgb(mode, cb, cs);
-    } else {
-        blended = vec3<f32>(
-            blend_channel(mode, cb.r, cs.r),
-            blend_channel(mode, cb.g, cs.g),
-            blend_channel(mode, cb.b, cs.b)
-        );
-    }
+    let blended = blended_colour(mode, cb, cs);
     let under = (1.0 - ab) * opacity;
     let both = opacity * ab * 255.0;
     let out_rgb = ink * under + pb * k + blended * both;

@@ -77,24 +77,22 @@
     font-weight: 700;
     color: white;
 }
-/* Preview: lit blue when on, an empty outline when off, so the state reads at a glance. */
-.ink-fx togglebutton.ink-fx-preview {
-    background: transparent;
-    border: 1px solid alpha(white, 0.38);
-    color: alpha(#ececef, 0.75);
-    padding: 0 11px;
-}
-.ink-fx togglebutton.ink-fx-preview:hover {
-    background: alpha(white, 0.10);
-}
-.ink-fx togglebutton.ink-fx-preview:checked {
+/* Preview: lit blue while the effect shows, an empty outline while held (the original). */
+.ink-fx button.ink-fx-preview {
     background: #4c9aff;
-    border-color: #4c9aff;
+    border: 1px solid #4c9aff;
     color: #14161a;
     font-weight: 700;
+    padding: 0 11px;
 }
-.ink-fx togglebutton.ink-fx-preview:checked:hover {
+.ink-fx button.ink-fx-preview:hover {
     background: #70afff;
+}
+.ink-fx button.ink-fx-preview.held {
+    background: transparent;
+    border-color: alpha(white, 0.38);
+    color: alpha(#ececef, 0.75);
+    font-weight: normal;
 }
 .ink-fx button.ink-fx-round {
     min-width: 32px;

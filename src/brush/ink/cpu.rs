@@ -93,7 +93,7 @@ impl Dabs {
         }
 
         // Repaint what changed, from the pixels the stroke started on.
-        let paint = Paint::new(st.paint_mode, st.pixel, st.direct);
+        let paint = Paint::new(st.paint_mode, st.pixel, st.direct).with_lock(st.alpha_lock);
         let opacity = st.alpha as f32 / 255.0;
         let seed = doc.stroke_seed();
         let mut base = std::mem::take(&mut self.base);
@@ -129,7 +129,7 @@ impl Dabs {
     /// pixels of the spans (the new ones), so a huge brush costs a thin strip per step.
     pub(super) fn sweep_cpu(&mut self, doc: &mut Doc, st: &BrushProgram, rect: IRect, first: usize) {
         const FULL: u16 = 65535;
-        let paint = Paint::new(st.paint_mode, st.pixel, st.direct);
+        let paint = Paint::new(st.paint_mode, st.pixel, st.direct).with_lock(st.alpha_lock);
         let opacity = st.alpha as f32 / 255.0;
         let seed = doc.stroke_seed();
         let mut base = std::mem::take(&mut self.base);

@@ -23,7 +23,10 @@ pub(super) struct Session {
     pub(super) pending_finish: Cell<bool>,
     pub(super) pending_keep: Cell<bool>,
     pub(super) finishing: Cell<bool>,
-    pub(super) preview: gtk::ToggleButton,
+    /// The preview button, held to see the original (`hold`); `held` keeps the preview it
+    /// put aside, with the settings (`revision`) it is for, while the original shows.
+    pub(super) preview: gtk::Button,
+    pub(super) held: RefCell<Option<Option<(u64, crate::doc::PreparedPixels)>>>,
     pub(super) spinner: gtk::Spinner,
     // The window around it all.
     pub(super) overlay: gtk::Overlay,
@@ -104,7 +107,7 @@ pub(super) fn on_change(s: &Rc<Session>) -> impl Fn() + 'static {
 
 /// Works out the effect with the current settings on a worker thread and shows it on the layer.
 pub(super) fn run_preview(s: &Rc<Session>) {
-    if !s.preview.is_active() || s.finishing.get() || s.running.get() {
+    if s.finishing.get() || s.running.get() {
         return;
     }
     let g = s.revision.get();
@@ -138,9 +141,20 @@ pub(super) fn run_preview(s: &Rc<Session>) {
         match result {
             Ok(Ok(out)) => {
                 // A result for settings that have changed since is thrown away.
-                if !s.finishing.get() && s.preview.is_active() && s.revision.get() == g {
-                    show(&s, out);
-                    s.shown.set(g);
+                if !s.finishing.get() && s.revision.get() == g {
+                    let mut held = s.held.borrow_mut();
+                    match held.as_mut() {
+                        // Held: kept aside for the release (shown at once then).
+                        Some(aside) => {
+                            *aside = out.prepared.map(|prep| (g, prep));
+                            crate::effects::recycle(out.pixels);
+                        }
+                        None => {
+                            drop(held);
+                            show(&s, out);
+                            s.shown.set(g);
+                        }
+                    }
                 }
             }
             Ok(Err(message)) if message != "cancelled" => {
@@ -169,11 +183,39 @@ pub(super) fn prepare(base: Option<Arc<crate::doc::PreviewBase>>, pixels: Vec<u3
 
 pub(super) fn show(s: &Rc<Session>, out: Shown) {
     match out.prepared {
-        Some(prep) => s.canvas.effect_show_prepared(s.layer_id, prep, &out.pixels),
+        Some(prep) => {
+            s.canvas.effect_show_prepared(s.layer_id, prep, Some(&out.pixels));
+        }
         None => s.canvas.effect_show(s.layer_id, &out.pixels),
     }
     // (Not dropped here: unmapping 64 MB would cost the UI thread. The next preview reuses it.)
     crate::effects::recycle(out.pixels);
+}
+
+/// The preview button went down (`down`) or up. While it is held the layer shows as it was:
+/// the preview is put aside (its tiles, nothing is copied or worked out again) and comes back
+/// on release, or the newer one finished meanwhile does.
+pub(super) fn hold(s: &Rc<Session>, down: bool) {
+    if down == s.held.borrow().is_some() || s.finishing.get() {
+        return;
+    }
+    if down {
+        s.preview.add_css_class("held");
+        s.preview.set_label("○  Preview");
+        let shown = s.shown.replace(u64::MAX); // the original is back on the canvas
+        let aside = s.canvas.effect_hide(s.layer_id).filter(|_| shown != u64::MAX).map(|prep| (shown, prep));
+        *s.held.borrow_mut() = Some(aside);
+        return;
+    }
+    s.preview.remove_css_class("held");
+    s.preview.set_label("●  Preview");
+    if let Some(Some((g, prep))) = s.held.borrow_mut().take()
+        && g == s.revision.get()
+        && s.canvas.effect_show_prepared(s.layer_id, prep, None)
+    {
+        s.shown.set(g);
+    }
+    run_preview(s); // (nothing to do if that was the latest)
 }
 
 /// The tick (`keep`) or the cross.
@@ -181,6 +223,7 @@ pub(super) fn end(s: &Rc<Session>, keep: bool) {
     if s.finishing.get() {
         return;
     }
+    hold(s, false); // (Enter while the preview button is held: the preview is what is kept)
     if s.running.get() {
         s.pending_keep.set(keep);
         s.pending_finish.set(true);
