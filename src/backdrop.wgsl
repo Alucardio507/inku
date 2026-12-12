@@ -8,6 +8,8 @@ struct U {
     e: vec4<f32>,      // glow y offset, hue B a, sigma (screen px), hue B b
     base: vec4<f32>,   // OKLab
     pal: array<vec4<f32>, 8>, // OKLab
+    blob: array<vec4<f32>, 8>, // each blob's centre (x, y) and radius this frame
+    warp: array<vec4<f32>, 2>, // the warp's phases this frame: (x1, y1, x2, y2), (x3, y3, -, -)
 };
 @group(0) @binding(0) var<uniform> u: U;
 
@@ -16,8 +18,6 @@ fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
     let p = vec2<f32>(f32((vi << 1u) & 2u), f32(vi & 2u));
     return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
 }
-
-fn h(n: f32) -> f32 { return fract(sin(n * 127.1 + 31.7) * 43758.5453); }
 
 // Signed distance (screen px) from a screen point to the canvas's rounded rectangle.
 fn canvas_distance(s: vec2<f32>) -> f32 {
@@ -29,9 +29,12 @@ fn canvas_distance(s: vec2<f32>) -> f32 {
 
 // OKLab -> sRGB-encoded (linear channels clamped: the palette is already in gamut).
 fn srgb(lab: vec3<f32>) -> vec3<f32> {
-    let l = pow(lab.x + 0.3963377774 * lab.y + 0.2158037573 * lab.z, 3.0);
-    let m = pow(lab.x - 0.1055613458 * lab.y - 0.0638541728 * lab.z, 3.0);
-    let s = pow(lab.x - 0.0894841775 * lab.y - 1.2914855480 * lab.z, 3.0);
+    let l_ = lab.x + 0.3963377774 * lab.y + 0.2158037573 * lab.z;
+    let m_ = lab.x - 0.1055613458 * lab.y - 0.0638541728 * lab.z;
+    let s_ = lab.x - 0.0894841775 * lab.y - 1.2914855480 * lab.z;
+    let l = l_ * l_ * l_;
+    let m = m_ * m_ * m_;
+    let s = s_ * s_ * s_;
     let c = clamp(vec3<f32>(
         4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
         -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
@@ -41,30 +44,28 @@ fn srgb(lab: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let res = u.a.xy; let t = u.a.z; let seed = u.a.w;
-    let size = u.b.x; let warp = u.b.y; let rim_k = u.b.z; let depth = u.b.w;
+    let res = u.a.xy; let t = u.a.z;
+    let warp = u.b.y; let rim_k = u.b.z; let depth = u.b.w;
     let aspect = res.x / res.y;
     let p = (pos.xy / res - 0.5) * vec2<f32>(aspect, 1.0);
-    // Warp the space: every shape wobbles like wax in a lamp.
+    // Warp the space: every shape wobbles like wax in a lamp. (Each pass's phases are the same
+    // for every pixel: worked out once per frame, `paths` in backdrop.rs.)
+    let ph = array<vec2<f32>, 3>(u.warp[0].xy, u.warp[0].zw, u.warp[1].xy);
     var q = p;
     for (var i = 0; i < 3; i++) {
         let k = f32(i) + 1.0;
-        q += warp * 0.1 / k * vec2<f32>(
-            sin(q.y * 3.1 * k + t * 0.31 + h(k) * 6.28 + seed * 0.7),
-            sin(q.x * 2.7 * k - t * 0.27 + h(k + 9.0) * 6.28 + seed * 0.9));
+        q += warp * 0.1 / k * vec2<f32>(sin(q.y * 3.1 * k + ph[i].x), sin(q.x * 2.7 * k + ph[i].y));
     }
-    // Metaballs: big blobs whose slow sine paths span the whole window. The layout phase
-    // (`seed`) moves continuously, so a new drawing makes them travel, never jump.
+    // Metaballs: big blobs whose slow sine paths span the whole window (their places and sizes
+    // come per frame, `paths`). The layout phase moves continuously, so a new drawing makes them
+    // travel, never jump.
     // Colours are mixed in OKLab: two colours meet in a clean blend, never a muddy grey.
     var acc = vec3<f32>(0.0);
     var tot = 0.0;
     for (var i = 0; i < 8; i++) {
-        let f = f32(i);
-        let c = vec2<f32>(
-            sin(t * (0.11 + 0.08 * h(f)) + h(f + 1.0) * 6.28 + seed * (0.6 + h(f + 5.0))) * 0.48 * aspect,
-            sin(t * (0.09 + 0.07 * h(f + 2.0)) + h(f + 3.0) * 6.28 + seed * (0.6 + h(f + 6.0))) * 0.5);
-        let r = size * (0.6 + h(f + 4.0) * 0.5);
-        let w = pow(r / (length(q - c) + 0.02), 3.0);
+        let b = u.blob[i];
+        let x = b.z / (length(q - b.xy) + 0.02);
+        let w = x * x * x;
         acc += u.pal[i].xyz * w;
         tot += w;
     }
@@ -87,6 +88,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let x = max(canvas_distance(screen), 0.0) / u.e.z;
     let halo = pow(1.0 + x * x * 0.2, -1.5);
     // (and it breathes a little along the edge, so it is not one even ring)
+    let seed = u.a.w;
     let breathe = 0.88 + 0.12 * sin(dot(screen, vec2<f32>(0.0029, -0.0021)) - t * 1.3 + seed * 2.0);
     let g = (0.4 * exp(-1.1 * x * x) + 0.6 * halo) * breathe * u.glow.y;
     let k = u.glow.x;

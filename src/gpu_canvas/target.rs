@@ -306,8 +306,42 @@ format: SharedFormat,
 max: usize,
 ) -> Option<usize> {
     let now = glib::monotonic_time();
-    // Images of another size are dropped once GTK lets go of them (the window was resized).
+    prune_targets(targets, width, height, now);
+    pick_target(targets, device, width, height, format, max, now)
+}
+
+/// `n` different images for frames drawn in one go (see `acquire_target`); None if any fails.
+pub(crate) fn acquire_targets(
+    targets: &mut Vec<Target>,
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    format: SharedFormat,
+    max: usize,
+    n: usize,
+) -> Option<Vec<usize>> {
+    let now = glib::monotonic_time();
+    prune_targets(targets, width, height, now);
+    let mut picked = Vec::with_capacity(n);
+    for _ in 0..n {
+        let Some(index) = pick_target(targets, device, width, height, format, max, now) else { break };
+        // (Marked busy meanwhile, so the next pick passes it over; `hand_to_gtk` marks it again.)
+        targets[index].busy.store(true, Ordering::Release);
+        picked.push(index);
+    }
+    for &index in &picked {
+        targets[index].busy.store(false, Ordering::Release);
+    }
+    (picked.len() == n).then_some(picked)
+}
+
+/// Images of another size are dropped once GTK lets go of them (the window was resized). Only
+/// those go, so the indices of the images of this size stay as they were.
+fn prune_targets(targets: &mut Vec<Target>, width: u32, height: u32, now: i64) {
     targets.retain(|t| (t.width, t.height) == (width, height) || !t.reusable(now));
+}
+
+fn pick_target(targets: &mut Vec<Target>, device: &wgpu::Device, width: u32, height: u32, format: SharedFormat, max: usize, now: i64) -> Option<usize> {
     let mut candidates: Vec<usize> = (0..targets.len())
         .filter(|&i| {
             let t = &targets[i];
@@ -347,6 +381,11 @@ max: usize,
 /// effect) may submit in between. wgpu serialises submits, so whichever submit picks it up is
 /// ordered after the frame's commands, and the fence never fires before they are done.
 ///
+/// Riders (`ride_along`): commands for other shared images (the living background's) may wait
+/// for the next frame fenced on this thread and go with it, in the same submit and under the same
+/// fence: a submit and its fence cost far more CPU than a small pass. Whoever drew them sends
+/// them itself (`flush_rider`) before GTK draws, if no frame took them.
+///
 /// Safety net: the previous fenced submission is waited for (normally long finished) at the
 /// next frame, so a hung or lost GPU is still caught, one frame late, and the caller falls back
 /// as before. Without the extension, or once anything in the chain fails (logged once), the CPU
@@ -355,12 +394,20 @@ pub(crate) struct FrameFence {
     pub(super) context: Arc<GpuContext>,
     pub(super) semaphore: Option<(vk::Semaphore, ash::khr::external_semaphore_fd::Device)>,
     pub(super) previous: Option<wgpu::SubmissionIndex>,
+    /// Each frame counts as a canvas composite in the performance readouts (`perf`).
+    pub(super) counted: bool,
 }
 
 impl FrameFence {
     pub(crate) fn new(context: Arc<GpuContext>) -> Self {
         let semaphore = if context.sync_fd { Self::make_semaphore(&context.device) } else { None };
-        FrameFence { context, semaphore, previous: None }
+        FrameFence { context, semaphore, previous: None, counted: true }
+    }
+
+    /// Frames fenced here are not canvas composites (the living background's).
+    pub(crate) fn uncounted(mut self) -> Self {
+        self.counted = false;
+        self
     }
 
     /// Whether frames are fenced on the GPU (false: the CPU waits for each one).
@@ -397,21 +444,48 @@ impl FrameFence {
     }
 
     /// Submit `commands` (which draw into `target`) so that GTK may read the image as soon as
-    /// it is handed over. Err: the GPU path must be given up (as the CPU wait's timeout did).
+    /// it is handed over, with the riders waiting (`ride_along`). Err: the GPU path must be given
+    /// up (as the CPU wait's timeout did).
     pub(crate) fn submit(&mut self, commands: wgpu::CommandBuffer, target: &Target) -> Result<(), &'static str> {
+        self.send(vec![commands], &[target.fd.as_fd()])
+    }
+
+    /// `submit` for commands that draw into several images: one fence for all of them.
+    pub(crate) fn submit_all(&mut self, commands: wgpu::CommandBuffer, targets: &[&Target]) -> Result<(), &'static str> {
+        let dmabufs: Vec<BorrowedFd<'_>> = targets.iter().map(|t| t.fd.as_fd()).collect();
+        self.send(vec![commands], &dmabufs)
+    }
+
+    /// Send the riders waiting (`ride_along`), if no frame took them: on their own, under this
+    /// fence.
+    pub(crate) fn flush_rider(&mut self) -> Result<(), &'static str> {
+        self.send(Vec::new(), &[])
+    }
+
+    fn send(&mut self, mut commands: Vec<wgpu::CommandBuffer>, dmabufs: &[BorrowedFd<'_>]) -> Result<(), &'static str> {
         let context = self.context.clone();
         let (device, queue) = (&context.device, &context.queue);
+        if commands.is_empty() && RIDER.with_borrow(|r| r.is_none()) {
+            return Ok(());
+        }
         if let Some(previous) = self.previous.take()
             && device.poll(wgpu::PollType::Wait { submission_index: Some(previous), timeout: Some(WAIT_LIMIT) }).is_err()
         {
             return Err("an earlier frame did not finish in time");
         }
-        let submission = queue.submit(Some(commands));
+        // (Taken only now: had the wait above failed, the riders would go with a later frame.)
+        let rider = RIDER.with_borrow_mut(Option::take).unwrap_or_default();
+        let carried = !commands.is_empty();
+        commands.splice(0..0, rider.commands);
+        let dmabufs: Vec<BorrowedFd<'_>> = dmabufs.iter().copied().chain(rider.dmabufs.iter().map(|fd| fd.as_fd())).collect();
+        let submission = queue.submit(commands);
         if let Some((semaphore, fns)) = self.semaphore.as_ref() {
             let waited = std::time::Instant::now();
-            match Self::fence(queue, *semaphore, fns).filter(|sync| attach_write_fence(&target.fd, sync)) {
+            match Self::fence(queue, *semaphore, fns).filter(|sync| dmabufs.iter().all(|fd| attach_write_fence(*fd, sync))) {
                 Some(_) => {
-                    crate::perf::canvas_composite(waited.elapsed().as_micros() as u64);
+                    if self.counted && carried {
+                        crate::perf::canvas_composite(waited.elapsed().as_micros() as u64);
+                    }
                     self.previous = Some(submission);
                     return Ok(());
                 }
@@ -426,7 +500,9 @@ impl FrameFence {
         if device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: Some(WAIT_LIMIT) }).is_err() {
             return Err("did not finish in time");
         }
-        crate::perf::canvas_composite(waited.elapsed().as_micros() as u64);
+        if self.counted && carried {
+            crate::perf::canvas_composite(waited.elapsed().as_micros() as u64);
+        }
         Ok(())
     }
 
@@ -472,7 +548,32 @@ impl Drop for FrameFence {
 }
 
 /// Attach `sync` to the dmabuf as a write fence: readers that sync implicitly (GTK) wait for it.
-pub(super) fn attach_write_fence(dmabuf: &OwnedFd, sync: &OwnedFd) -> bool {
+/// Commands waiting to go with the next fenced frame (`FrameFence`), and the images they draw
+/// into (their dmabufs, kept open here).
+#[derive(Default)]
+struct Rider {
+    commands: Vec<wgpu::CommandBuffer>,
+    dmabufs: Vec<OwnedFd>,
+}
+
+thread_local! {
+    static RIDER: std::cell::RefCell<Option<Rider>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Let `commands`, which draw into `targets`, go with the next frame fenced on this thread
+/// (see `FrameFence`). The caller must call `FrameFence::flush_rider` before GTK draws the
+/// images. Err (nothing queued, the commands handed back): submit them yourself.
+pub(crate) fn ride_along(commands: wgpu::CommandBuffer, targets: &[&Target]) -> Result<(), wgpu::CommandBuffer> {
+    let Ok(dmabufs) = targets.iter().map(|t| t.fd.try_clone()).collect::<Result<Vec<_>, _>>() else { return Err(commands) };
+    RIDER.with_borrow_mut(|r| {
+        let rider = r.get_or_insert_with(Rider::default);
+        rider.commands.push(commands);
+        rider.dmabufs.extend(dmabufs);
+    });
+    Ok(())
+}
+
+pub(super) fn attach_write_fence(dmabuf: BorrowedFd<'_>, sync: &OwnedFd) -> bool {
     #[repr(C)]
     struct ImportSyncFile {
         flags: u32,

@@ -851,6 +851,8 @@ impl State {
         }
         self.draw_selection(snap);
         self.draw_transform_glint(snap);
+        // (Last: the background's pictures went with a fenced frame above, or go now.)
+        self.backdrop.flush();
     }
 }
 

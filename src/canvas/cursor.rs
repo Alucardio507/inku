@@ -44,17 +44,13 @@ pub(super) enum CursorFill {
 }
 
 impl State {
-    /// Colour picker: take the colour *and the opacity* under screen point (x, y). Picking means
-    /// "paint with this", so the pen comes back, with the picked colour and opacity. Off the
-    /// canvas it does nothing.
+    /// Colour picker: take the colour under screen point (x, y). Picking means "paint with this",
+    /// so the pen comes back with the picked colour. The opacity is only shown (in the loupe),
+    /// never taken: the brush's opacity changes only when the user sets it. Off the canvas it
+    /// does nothing.
     pub(super) fn pick_at(&mut self, x: f64, y: f64) -> bool {
-        let Some((rgb, alpha)) = self.rgba_at(x, y) else { return false };
+        let Some((rgb, _alpha)) = self.rgba_at(x, y) else { return false };
         self.color = rgb;
-        let opacity = (alpha as f64 / 255.0).clamp(MIN_OPACITY, 1.0);
-        if self.settings[Tool::Pen.index()].opacity != opacity {
-            self.settings[Tool::Pen.index()].opacity = opacity;
-            crate::settings::save_tool_settings(self.settings);
-        }
         self.picking = false;
         self.right_picking = false;
         self.tool = Tool::Pen;

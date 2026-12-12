@@ -5,8 +5,13 @@
 //! Kept cheap and out of the way on purpose:
 //! * Rendered by wgpu at 1/10 of the window (about 256 x 144 px), glow included (any view,
 //!   rolled ones too). GSK's linear upscale is the blur: there is no blur pass.
-//! * One render per displayed frame, into a half-float image shared with GTK (a dmabuf, as the
-//!   GPU canvas does): drawn for the very frame that shows it. Where GTK cannot import that,
+//! * One picture per displayed frame, made for that frame's time, in a half-float image shared
+//!   with GTK (a dmabuf, as the GPU canvas does). A submit and its fence cost far more CPU than
+//!   the drawing, so there are few: while the view holds still the next `AHEAD` frames are drawn
+//!   in one go, and the commands go with the canvas's own fenced frame when there is one
+//!   (`gpu_canvas::ride_along`; `flush` sends them otherwise). Whatever is the same for every
+//!   pixel (the blobs' paths, the warp's phases) is worked out once per frame here, not in the
+//!   shader. Where GTK cannot import that,
 //!   pictures are read back through a small ring of buffers instead (a frame or more late;
 //!   during a gesture at most one in flight). The drawing is not sampled during a gesture.
 //! * The palette is a coverage-weighted k-means over a 32 x 32 sample of the drawing, redone at
@@ -17,7 +22,7 @@
 
 use crate::doc::LayerStack;
 use crate::gpu::GpuContext;
-use crate::gpu_util::uniform_entry;
+use std::collections::VecDeque;
 use gtk4::prelude::*;
 use gtk4::{gdk, glib};
 use std::sync::Arc;
@@ -26,8 +31,18 @@ use std::sync::atomic::{AtomicU8, Ordering};
 /// Window pixels per background pixel.
 const DIV: f64 = 10.0;
 const MAX_SIDE: u32 = 400;
-/// Shared images kept (GTK holds a few recent frames; one is drawn per frame).
-const SHARED_IMAGES: usize = 16;
+/// Shared images kept (GTK holds a few recent frames, a released one rests a while before it is
+/// drawn into again, and up to `AHEAD` wait their turn).
+const SHARED_IMAGES: usize = 24;
+/// Frames drawn in one go while the view holds still (see `Backdrop::step`).
+const AHEAD: usize = 6;
+/// Frame gaps looked at for the display's rhythm (see `Backdrop::interval_us`).
+const GAPS: usize = 8;
+/// Frames the view must hold still before frames are drawn ahead.
+const STILL_FRAMES: u32 = 3;
+/// Bytes between two frames' uniforms in the uniform buffer (a multiple of every device's
+/// dynamic offset alignment, which is at most 256).
+const STRIDE: u64 = 512;
 /// Readbacks kept in flight at most (1 during a gesture).
 const RING: usize = 3;
 /// The palette is looked at again at most this often.
@@ -64,6 +79,8 @@ struct Uniforms {
     e: [f32; 4],
     base: [f32; 4],
     pal: [[f32; 4]; BLOBS],
+    blob: [[f32; 4]; BLOBS],
+    warp: [[f32; 4]; 2],
 }
 
 /// Where the canvas is on screen, for its glow.
@@ -118,7 +135,17 @@ impl Gpu {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("inku backdrop"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("inku backdrop"),
-            entries: &[uniform_entry(0, wgpu::ShaderStages::FRAGMENT)],
+            // (One frame's uniforms out of `AHEAD`, picked by a dynamic offset.)
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<Uniforms>() as u64),
+                },
+                count: None,
+            }],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("inku backdrop"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -139,14 +166,21 @@ impl Gpu {
         });
         let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("inku backdrop"),
-            size: std::mem::size_of::<Uniforms>() as u64,
+            size: STRIDE * AHEAD as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("inku backdrop"),
             layout: &layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniforms.as_entire_binding() }],
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &uniforms,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(std::mem::size_of::<Uniforms>() as u64),
+                }),
+            }],
         });
         if let Some(error) = pollster::block_on(scope.pop()) {
             crate::log::warn(format!("living background off: {error}"));
@@ -156,22 +190,38 @@ impl Gpu {
         Some(Gpu { ctx, pipeline, uniforms, bind, target: None, slots: Vec::new(), serial: 0, shared })
     }
 
-    /// Draw the picture into a free shared image and hand it to GTK once the GPU has finished it
-    /// (a few µs of GPU work: it only waits on what was queued before it). None on failure.
-    fn render_shared(&mut self, w: u32, h: u32, uniforms: &Uniforms) -> Option<gdk::Texture> {
-        use crate::gpu_canvas::{SharedFormat, acquire_target};
+    /// Draw one picture per entry of `frames` (at most `AHEAD`), each into its own free shared
+    /// image, and hand them to GTK. The commands go with the canvas's next fenced frame, or on
+    /// their own in `flush` (a few µs of GPU work: it only waits on what was queued before it).
+    /// None on failure.
+    fn render_shared(&mut self, w: u32, h: u32, frames: &[Uniforms]) -> Option<Vec<gdk::Texture>> {
+        use crate::gpu_canvas::{SharedFormat, acquire_targets};
+        debug_assert!((1..=AHEAD).contains(&frames.len()));
         let device = &self.ctx.device;
         let shared = self.shared.as_mut()?;
-        shared.tick += 1;
-        let index = acquire_target(&mut shared.targets, device, w, h, SharedFormat::RGBA16F, SHARED_IMAGES)?;
-        let target = &mut shared.targets[index];
-        self.ctx.queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(uniforms));
+        let indices = acquire_targets(&mut shared.targets, device, w, h, SharedFormat::RGBA16F, SHARED_IMAGES, frames.len())?;
+        let mut bytes = vec![0u8; STRIDE as usize * (frames.len() - 1) + std::mem::size_of::<Uniforms>()];
+        for (i, u) in frames.iter().enumerate() {
+            let at = i * STRIDE as usize;
+            bytes[at..at + std::mem::size_of::<Uniforms>()].copy_from_slice(bytemuck::bytes_of(u));
+        }
+        self.ctx.queue.write_buffer(&self.uniforms, 0, &bytes);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku backdrop") });
-        draw_pass(&mut encoder, &target.view, &self.pipeline, &self.bind);
-        // GTK reads the image as soon as it has the texture: it must be finished (fenced on the
-        // GPU, or waited for: `FrameFence`).
-        shared.fence.submit(encoder.finish(), target).ok()?;
-        target.hand_to_gtk(&shared.display, shared.tick).ok()
+        for (i, &index) in indices.iter().enumerate() {
+            draw_pass(&mut encoder, &shared.targets[index].view, &self.pipeline, &self.bind, i as u64 * STRIDE);
+        }
+        // GTK reads an image when it draws the frame: by then it must be finished (fenced on the
+        // GPU, or waited for: `FrameFence`), which `flush` makes sure of.
+        let targets: Vec<&crate::gpu_canvas::Target> = indices.iter().map(|&i| &shared.targets[i]).collect();
+        if let Err(commands) = crate::gpu_canvas::ride_along(encoder.finish(), &targets) {
+            shared.fence.submit_all(commands, &targets).ok()?;
+        }
+        let mut textures = Vec::with_capacity(indices.len());
+        for index in indices {
+            shared.tick += 1;
+            textures.push(shared.targets[index].hand_to_gtk(&shared.display, shared.tick).ok()?);
+        }
+        Some(textures)
     }
 
     /// The newest finished picture (tightly packed RGBA half floats), if a new one landed. Never waits;
@@ -243,7 +293,7 @@ impl Gpu {
         self.ctx.queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(uniforms));
         let view = texture.create_view(&Default::default());
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku backdrop") });
-        draw_pass(&mut encoder, &view, &self.pipeline, &self.bind);
+        draw_pass(&mut encoder, &view, &self.pipeline, &self.bind, 0);
         encoder.copy_texture_to_buffer(
             texture.as_image_copy(),
             wgpu::TexelCopyBufferInfo { buffer: &slot.buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(*row), rows_per_image: None } },
@@ -277,7 +327,8 @@ impl Shared {
             return None;
         }
         match create_target(device, 16, 16, SharedFormat::RGBA16F) {
-            Ok(probe) => Some(Shared { display, targets: vec![probe], fence: crate::gpu_canvas::FrameFence::new(ctx.clone()), tick: 0 }),
+            // (Not counted as a canvas composite in the performance readouts.)
+            Ok(probe) => Some(Shared { display, targets: vec![probe], fence: crate::gpu_canvas::FrameFence::new(ctx.clone()).uncounted(), tick: 0 }),
             Err(e) => {
                 crate::log::note(format!("living background: no shared images ({e}); reading pictures back"));
                 None
@@ -286,8 +337,8 @@ impl Shared {
     }
 }
 
-/// The background's one render pass into `view`.
-fn draw_pass(encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, pipeline: &wgpu::RenderPipeline, bind: &wgpu::BindGroup) {
+/// The background's one render pass into `view`, with the uniforms at `offset`.
+fn draw_pass(encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, pipeline: &wgpu::RenderPipeline, bind: &wgpu::BindGroup, offset: u64) {
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("inku backdrop"),
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -302,24 +353,22 @@ fn draw_pass(encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, pipel
         multiview_mask: None,
     });
     pass.set_pipeline(pipeline);
-    pass.set_bind_group(0, bind, &[]);
+    pass.set_bind_group(0, bind, &[offset as u32]);
     pass.draw(0..3, 0..1);
 }
 
-/// The background's state, owned by the canvas.
-pub(crate) struct Backdrop {
-    gpu: Option<Gpu>,
-    /// The GPU path failed for good: stay flat.
-    broken: bool,
-    shown: Option<gdk::Texture>,
+/// The way-back light's colours (see `Backdrop::hint_colours`).
+type Hint = ([f32; 3], [f32; 3], f32, f32);
+
+/// Everything about the background that moves, stepped frame by frame (`advance`). Cloned to
+/// work out frames ahead: with the view and the drawing unchanged, its future is known.
+#[derive(Clone)]
+struct Anim {
     /// Animation clock (seconds); it only runs while the background is drawn.
     clock: f64,
-    last_us: i64,
     /// Per-blob colours and the base colour: wanted (from the drawing) and shown, in OKLab.
     goal: [[f32; 3]; BLOBS + 1],
     cur: [[f32; 3]; BLOBS + 1],
-    stamp: u64,
-    palette_us: i64,
     /// The per-drawing layout phase: wanted and shown (it glides).
     seed_goal: f32,
     seed: f32,
@@ -333,11 +382,42 @@ pub(crate) struct Backdrop {
     dim: f32,
     /// How fast `dim` moves (per second): it follows the zoom as a damped spring.
     dim_speed: f32,
-    /// `dim` and the zoomed-out glow boost as the *picture* gets them, gliding slowly (see `step`).
+    /// `dim` and the zoomed-out glow boost as the *picture* gets them, gliding slowly (see `advance`).
     calm: f32,
     small: f32,
+}
+
+/// One frame of the background: what the shader gets, the picture's size, the way-back light.
+struct Look {
+    u: Uniforms,
+    w: u32,
+    h: u32,
+    hint: Hint,
+}
+
+/// The background's state, owned by the canvas.
+pub(crate) struct Backdrop {
+    gpu: Option<Gpu>,
+    /// The GPU path failed for good: stay flat.
+    broken: bool,
+    shown: Option<gdk::Texture>,
+    last_us: i64,
+    anim: Anim,
+    stamp: u64,
+    palette_us: i64,
     /// The way-back light's colours (see `hint_colours`).
-    hint: ([f32; 3], [f32; 3], f32, f32),
+    hint: Hint,
+    /// The display's frame interval (µs), learned from the frame clock: frames ahead are drawn
+    /// for the times it predicts. 0 = not steady (then nothing is drawn ahead).
+    interval_us: f64,
+    /// The last frame gaps (µs), for `interval_us`.
+    gaps: VecDeque<i64>,
+    /// What decides the picture besides time (the canvas's place, the colours wanted; see
+    /// `still_key`) as of the last frame, and for how many frames in a row it held.
+    key: Vec<u32>,
+    still: u32,
+    /// Frames drawn ahead for that key, each with the frame time it was drawn for, oldest first.
+    ahead: VecDeque<(i64, gdk::Texture)>,
 }
 
 impl Backdrop {
@@ -348,23 +428,30 @@ impl Backdrop {
             gpu: None,
             broken: false,
             shown: None,
-            clock: 0.0,
             last_us: 0,
-            goal,
-            cur: goal,
+            anim: Anim {
+                clock: 0.0,
+                goal,
+                cur: goal,
+                seed_goal: 0.0,
+                seed: 0.0,
+                light: 0.0,
+                light_goal: false,
+                colourless: 0.0,
+                colourless_goal: false,
+                dim: 0.0,
+                dim_speed: 0.0,
+                calm: 0.0,
+                small: 0.0,
+            },
             stamp: 0,
             palette_us: 0,
-            seed_goal: 0.0,
-            seed: 0.0,
-            light: 0.0,
-            light_goal: false,
-            colourless: 0.0,
-            colourless_goal: false,
-            dim: 0.0,
-            dim_speed: 0.0,
-            calm: 0.0,
-            small: 0.0,
             hint: ([0.86, 0.91, 1.0], [0.2, 0.55, 1.0], 0.0, 0.3),
+            interval_us: 0.0,
+            gaps: VecDeque::with_capacity(GAPS),
+            key: Vec::new(),
+            still: 0,
+            ahead: VecDeque::new(),
         }
     }
 
@@ -375,15 +462,36 @@ impl Backdrop {
 
     /// Called once per canvas frame, `now_us` being the frame clock's time. `busy`: a stroke or
     /// another gesture is running (the background then yields to it).
+    ///
+    /// Every displayed frame shows a picture made for its own time. While the view holds still
+    /// (no pan, zoom or resize, the same colours wanted), the next `AHEAD` frames are drawn in
+    /// one submit, each for the frame time the display's rhythm predicts, and shown one per frame:
+    /// a submit and its fence cost far more CPU than the drawing itself. Anything that changes
+    /// the picture other than time throws them away, and then each frame is drawn as it comes.
     pub(crate) fn step(&mut self, now_us: i64, place: &Placement, busy: bool, doc: &LayerStack) {
         if !self.running() {
             self.shown = None;
+            self.ahead.clear();
             return;
         }
         if now_us == self.last_us {
             return; // (another snapshot of the same frame)
         }
-        let dt = if self.last_us == 0 { 0.0 } else { ((now_us - self.last_us) as f64 / 1e6).clamp(0.0, 0.1) as f32 };
+        let gap_us = now_us - self.last_us;
+        let dt = if self.last_us == 0 { 0.0 } else { (gap_us as f64 / 1e6).clamp(0.0, 0.1) as f32 };
+        if self.last_us != 0 {
+            if self.gaps.len() == GAPS {
+                self.gaps.pop_front();
+            }
+            self.gaps.push_back(gap_us);
+            // The display's rhythm: the median of the last gaps, and only while every one of them
+            // is close to it (not while starting up, nor while frames come unevenly).
+            let mut sorted: Vec<i64> = self.gaps.iter().copied().collect();
+            sorted.sort_unstable();
+            let median = sorted[sorted.len() / 2] as f64;
+            let steady = self.gaps.len() == GAPS && self.gaps.iter().all(|&g| (g as f64 - median).abs() <= median * 0.1);
+            self.interval_us = if steady { median } else { 0.0 };
+        }
         self.last_us = now_us;
 
         if self.gpu.is_none() {
@@ -400,13 +508,136 @@ impl Backdrop {
             if stamp != self.stamp {
                 self.stamp = stamp;
                 if let Some(p) = palette_of(doc) {
-                    self.goal = blob_colours(&p);
-                    self.colourless_goal = accent_of(&p).is_none();
+                    self.anim.goal = blob_colours(&p);
+                    self.anim.colourless_goal = accent_of(&p).is_none();
                 }
-                self.seed_goal = (unit(doc.document_id() as f64 * 0.618) * 12.566) as f32;
+                self.anim.seed_goal = (unit(doc.document_id() as f64 * 0.618) * 12.566) as f32;
             }
         }
 
+        let lagging = self.gpu.as_ref().is_some_and(|g| g.shared.is_none());
+        let look = self.anim.advance(dt, place, lagging);
+        self.hint = look.hint;
+        let (w, h) = (look.w, look.h);
+        let gpu = self.gpu.as_mut().expect("made above");
+        if gpu.shared.is_some() {
+            // Drawn for this very frame, into an image GTK shows as it is: no readback, no lag.
+            let key = still_key(place, &self.anim);
+            self.still = if key == self.key { self.still + 1 } else { 0 };
+            if self.still > 0 {
+                // A frame drawn ahead for this time (within half a frame), if there is one.
+                let half = (self.interval_us * 0.5) as i64;
+                while self.ahead.front().is_some_and(|&(t, _)| t < now_us - half) {
+                    self.ahead.pop_front();
+                }
+                if self.ahead.front().is_some_and(|&(t, _)| t <= now_us + half) {
+                    self.shown = self.ahead.pop_front().map(|(_, tex)| tex);
+                    return;
+                }
+            } else {
+                self.key = key;
+            }
+            self.ahead.clear();
+            let mut frames = vec![look.u];
+            if self.still >= STILL_FRAMES && self.interval_us > 0.0 {
+                let mut future = self.anim.clone();
+                let step = (self.interval_us / 1e6) as f32;
+                frames.extend((1..AHEAD).map(|_| future.advance(step, place, false).u));
+            }
+            match gpu.render_shared(w, h, &frames) {
+                Some(textures) => {
+                    let mut textures = textures.into_iter();
+                    self.shown = textures.next();
+                    self.ahead.extend(textures.enumerate().map(|(i, tex)| (now_us + ((i + 1) as f64 * self.interval_us) as i64, tex)));
+                    return;
+                }
+                None => {
+                    crate::log::warn("living background: shared image failed; reading pictures back from now on");
+                    gpu.shared = None;
+                }
+            }
+        }
+        match gpu.collect() {
+            Ok(Some((w, h, px))) => {
+                let bytes = glib::Bytes::from(&px[..]);
+                let tex = gdk::MemoryTexture::new(w as i32, h as i32, gdk::MemoryFormat::R16g16b16a16Float, &bytes, (w * TEXEL) as usize);
+                self.shown = Some(tex.upcast());
+            }
+            Ok(None) => {}
+            Err(()) => {
+                crate::log::warn("living background readback failed; flat backdrop from now on");
+                self.broken = true;
+                self.gpu = None;
+                self.shown = None;
+                return;
+            }
+        }
+        gpu.submit(w, h, &look.u, busy);
+    }
+
+    /// Called once the canvas has drawn its frame, before GTK draws it: the pictures handed out in
+    /// `step` go to the GPU now if no canvas frame took them along.
+    pub(crate) fn flush(&mut self) {
+        let Some(shared) = self.gpu.as_mut().and_then(|g| g.shared.as_mut()) else { return };
+        if let Err(why) = shared.fence.flush_rider() {
+            crate::log::warn(format!("living background: {why}; flat backdrop from now on"));
+            self.broken = true;
+            self.gpu = None;
+            self.shown = None;
+            self.ahead.clear();
+        }
+    }
+
+    /// The way-back light's colours, themed on the background: (at the source, further out) as
+    /// sRGB 0..1, 0 = a light .. 1 = a shadow, and the background's mean lightness (OKLab).
+    /// None while the background is off.
+    pub(crate) fn hint_colours(&self) -> Option<([f32; 3], [f32; 3], f32, f32)> {
+        (self.running() && self.shown.is_some()).then_some(self.hint)
+    }
+
+    /// The picture to stretch over the whole widget (linear filter), if the background is on.
+    pub(crate) fn texture(&self) -> Option<&gdk::Texture> {
+        self.shown.as_ref()
+    }
+
+    /// Zoomed far out, the background dims and loses some colour: applied here, over the
+    /// picture, every frame, and not baked into it. The picture arrives a frame or two late and
+    /// not at an even pace while the GPU is busy (a zoom), so a fade baked into it stuttered.
+    /// It mirrors what was done in OKLab: L towards ~0 by 35%, chroma down 30% (sRGB-encoded
+    /// values go as about L^1.36). GSK's layout: row i says where input channel i goes.
+    fn dim_matrix(&self) -> [f32; 16] {
+        const W: [f32; 3] = [0.299, 0.587, 0.114];
+        let (f, k) = (dim_gain(self.anim.dim), 0.3 * self.anim.dim);
+        let mut m = [0.0f32; 16];
+        for i in 0..3 {
+            for j in 0..3 {
+                let identity = if i == j { 1.0 } else { 0.0 };
+                m[i * 4 + j] = f * (identity + (W[i] - identity) * k);
+            }
+        }
+        m[15] = 1.0;
+        m
+    }
+
+    /// Draws the background over `rect` (dimmed as the zoom asks); false if it is off.
+    pub(crate) fn append(&self, snap: &gtk4::Snapshot, rect: &gtk4::graphene::Rect) -> bool {
+        let Some(tex) = self.texture() else { return false };
+        let dimmed = self.anim.dim > 1e-4;
+        if dimmed {
+            snap.push_color_matrix(&gtk4::graphene::Matrix::from_float(self.dim_matrix()), &gtk4::graphene::Vec4::zero());
+        }
+        snap.append_scaled_texture(tex, gtk4::gsk::ScalingFilter::Linear, rect);
+        if dimmed {
+            snap.pop();
+        }
+        true
+    }
+}
+
+impl Anim {
+    /// Move on by `dt` seconds and say what the frame looks like. `lagging`: pictures are read
+    /// back (they arrive a frame or more late), so what the zoom changes in them goes in slowly.
+    fn advance(&mut self, dt: f32, place: &Placement, lagging: bool) -> Look {
         self.clock += dt as f64;
         let sec = self.clock;
         let glide = |tau: f32| 1.0 - (-dt / tau).exp();
@@ -468,7 +699,6 @@ impl Backdrop {
         // for this frame with shared images, it simply follows. Read back, the picture arrives a
         // frame or more late and unevenly while the GPU is busy, so a fast change in it shows as
         // steps in its brightness: then it goes in slowly.
-        let lagging = self.gpu.as_ref().is_some_and(|g| g.shared.is_none());
         let small_goal = 1.0 - smoothstep(0.06, 0.4, span);
         if lagging {
             self.calm += (self.dim - self.calm) * glide(1.2);
@@ -509,14 +739,16 @@ impl Backdrop {
             let lab = [light + (dark - light) * k, h[0] * (cl + (cd - cl) * k), h[1] * (cl + (cd - cl) * k)];
             srgb_of(lab)
         };
-        self.hint = (tone(0.93, 0.13, hue_a, 0.6, 0.7), tone(0.8, 0.22, hue_b, 1.2, 0.9), k, mean_l);
+        let hint = (tone(0.93, 0.13, hue_a, 0.6, 0.7), tone(0.8, 0.22, hue_b, 1.2, 0.9), k, mean_l);
         // Zoomed out, the canvas is a small thing to find: its glow grows wider and a bit
         // stronger as it shrinks on screen.
         let small = self.small;
+        let size = wander(1.0, 0.55, 0.85);
+        let (blob, warp) = paths(sec * 0.3, self.seed, size, w as f32 / h as f32);
         let mut u = Uniforms {
             a: [w as f32, h as f32, (sec * 0.3) as f32, self.seed],
             b: [
-                wander(1.0, 0.55, 0.85),
+                size,
                 wander(2.0, 0.5, 1.6) * (1.0 - 0.5 * calm),
                 wander(3.0, 0.15, 0.85) * (1.0 - 0.4 * calm),
                 wander(4.0, 0.2, 1.15) * (1.0 - 0.6 * calm),
@@ -529,86 +761,57 @@ impl Backdrop {
             e: [8.0 * k, hue_b[0], (28.0 + 4.0 * k) * (1.0 + 0.6 * small), hue_b[1]],
             base: lab(undimmed[BLOBS]),
             pal: [[0.0; 4]; BLOBS],
+            blob,
+            warp,
         };
         for (p, c) in u.pal.iter_mut().zip(&undimmed) {
             *p = lab(*c);
         }
-        let gpu = self.gpu.as_mut().expect("made above");
-        if gpu.shared.is_some() {
-            // Drawn for this very frame, into an image GTK shows as it is: no readback, no lag.
-            match gpu.render_shared(w, h, &u) {
-                Some(tex) => {
-                    self.shown = Some(tex);
-                    return;
-                }
-                None => {
-                    crate::log::warn("living background: shared image failed; reading pictures back from now on");
-                    gpu.shared = None;
-                }
-            }
-        }
-        match gpu.collect() {
-            Ok(Some((w, h, px))) => {
-                let bytes = glib::Bytes::from(&px[..]);
-                let tex = gdk::MemoryTexture::new(w as i32, h as i32, gdk::MemoryFormat::R16g16b16a16Float, &bytes, (w * TEXEL) as usize);
-                self.shown = Some(tex.upcast());
-            }
-            Ok(None) => {}
-            Err(()) => {
-                crate::log::warn("living background readback failed; flat backdrop from now on");
-                self.broken = true;
-                self.gpu = None;
-                self.shown = None;
-                return;
-            }
-        }
-        gpu.submit(w, h, &u, busy);
+        Look { u, w, h, hint }
     }
+}
 
-    /// The way-back light's colours, themed on the background: (at the source, further out) as
-    /// sRGB 0..1, 0 = a light .. 1 = a shadow, and the background's mean lightness (OKLab).
-    /// None while the background is off.
-    pub(crate) fn hint_colours(&self) -> Option<([f32; 3], [f32; 3], f32, f32)> {
-        (self.running() && self.shown.is_some()).then_some(self.hint)
+/// What the shader would otherwise work out again for every pixel, though it is the same for
+/// all of them: each blob's centre and radius, and the warp's phases (see backdrop.wgsl). `t`
+/// is the shader's time, `seed` the layout phase, `size` the blob size, `aspect` width / height.
+/// Angles are taken modulo a turn in f64, so they keep their precision however long it runs.
+fn paths(t: f64, seed: f32, size: f32, aspect: f32) -> ([[f32; 4]; BLOBS], [[f32; 4]; 2]) {
+    use std::f64::consts::TAU;
+    // A fixed pseudo-random number per `n` (the shader's old per-pixel hash, in f32 as there).
+    let h = |n: f32| {
+        let v = (n * 127.1 + 31.7).sin() * 43_758.547;
+        (v - v.floor()) as f64
+    };
+    let seed = seed as f64;
+    let wave = |phase: f64| phase.rem_euclid(TAU).sin() as f32;
+    let mut blob = [[0.0; 4]; BLOBS];
+    for (i, b) in blob.iter_mut().enumerate() {
+        let f = i as f32;
+        let x = wave(t * (0.11 + 0.08 * h(f)) + h(f + 1.0) * TAU + seed * (0.6 + h(f + 5.0))) * 0.48 * aspect;
+        let y = wave(t * (0.09 + 0.07 * h(f + 2.0)) + h(f + 3.0) * TAU + seed * (0.6 + h(f + 6.0))) * 0.5;
+        *b = [x, y, size * (0.6 + h(f + 4.0) as f32 * 0.5), 0.0];
     }
+    let phase = |k: f32| {
+        let x = (t * 0.31 + h(k) * TAU + seed * 0.7).rem_euclid(TAU) as f32;
+        let y = (-t * 0.27 + h(k + 9.0) * TAU + seed * 0.9).rem_euclid(TAU) as f32;
+        (x, y)
+    };
+    let ((x1, y1), (x2, y2), (x3, y3)) = (phase(1.0), phase(2.0), phase(3.0));
+    (blob, [[x1, y1, x2, y2], [x3, y3, 0.0, 0.0]])
+}
 
-    /// The picture to stretch over the whole widget (linear filter), if the background is on.
-    pub(crate) fn texture(&self) -> Option<&gdk::Texture> {
-        self.shown.as_ref()
-    }
-
-    /// Zoomed far out, the background dims and loses some colour: applied here, over the
-    /// picture, every frame, and not baked into it. The picture arrives a frame or two late and
-    /// not at an even pace while the GPU is busy (a zoom), so a fade baked into it stuttered.
-    /// It mirrors what was done in OKLab: L towards ~0 by 35%, chroma down 30% (sRGB-encoded
-    /// values go as about L^1.36). GSK's layout: row i says where input channel i goes.
-    fn dim_matrix(&self) -> [f32; 16] {
-        const W: [f32; 3] = [0.299, 0.587, 0.114];
-        let (f, k) = (dim_gain(self.dim), 0.3 * self.dim);
-        let mut m = [0.0f32; 16];
-        for i in 0..3 {
-            for j in 0..3 {
-                let identity = if i == j { 1.0 } else { 0.0 };
-                m[i * 4 + j] = f * (identity + (W[i] - identity) * k);
-            }
-        }
-        m[15] = 1.0;
-        m
-    }
-
-    /// Draws the background over `rect` (dimmed as the zoom asks); false if it is off.
-    pub(crate) fn append(&self, snap: &gtk4::Snapshot, rect: &gtk4::graphene::Rect) -> bool {
-        let Some(tex) = self.texture() else { return false };
-        let dimmed = self.dim > 1e-4;
-        if dimmed {
-            snap.push_color_matrix(&gtk4::graphene::Matrix::from_float(self.dim_matrix()), &gtk4::graphene::Vec4::zero());
-        }
-        snap.append_scaled_texture(tex, gtk4::gsk::ScalingFilter::Linear, rect);
-        if dimmed {
-            snap.pop();
-        }
-        true
-    }
+/// Everything besides time that decides the picture: where the canvas is and how big the window
+/// is, and the colours and layout wanted. Frames drawn ahead hold only while it stays the same.
+fn still_key(place: &Placement, anim: &Anim) -> Vec<u32> {
+    let mut key: Vec<u32> = [place.size.0, place.size.1, place.zoom, place.canvas.0, place.canvas.1, place.radius, anim.seed_goal]
+        .iter()
+        .chain(&place.to_canvas.0)
+        .chain(&place.to_canvas.1)
+        .chain(anim.goal.iter().flatten())
+        .map(|x| x.to_bits())
+        .collect();
+    key.push(anim.colourless_goal as u32);
+    key
 }
 
 /// What the zoomed-out dimming multiplies sRGB-encoded values by (see `dim_matrix`).
@@ -880,6 +1083,7 @@ mod tests {
         u.e = [0.0, 0.0, 1.0, 0.0];
         u.base = [red[0] * 0.6, red[1] * 0.6, red[2] * 0.6, 1.0];
         u.pal = [[red[0], red[1], red[2], 1.0]; BLOBS];
+        (u.blob, u.warp) = paths(3.0, 1.0, 0.55, 32.0 / 18.0);
         for _ in 0..RING + 1 {
             gpu.submit(32, 18, &u, false); // (the ring is full after RING: the last is skipped)
         }

@@ -24,7 +24,7 @@ app/file_status.rs ~650L gtk The file status in the title bar: what the drawing 
 app/mod.rs ~750L gtk The application: its window and wiring (`build_ui`), the file status
 app/size_card.rs ~400L gtk The size card: pick a new canvas's width and height (Ctrl+Shift+N
 app/window.rs ~150L gtk Window helpers: fullscreen, refresh rate, the title bar's north arrow
-backdrop.rs ~950L gtk The living background behind the canvas: soft blobs in the drawing's
+backdrop.rs ~1150L gtk The living background behind the canvas: soft blobs in the drawing's
 bench/drive.rs ~650L gtk Driving a scenario frame by frame: the drawing it starts from, each
 bench/env.rs ~300L gtk The machine and its environment: the settings a run is pinned to, where
 bench/mod.rs ~550L gtk Scripted benchmark: drives the real canvas on the real frame clock
@@ -136,7 +136,7 @@ gpu_canvas/frame.rs ~550L gtk A frame: the tiles, the floating transform and the
 gpu_canvas/mod.rs ~350L gtk The GPU canvas compositor: every visible tile of every layer is drawn
 gpu_canvas/reduce.rs ~250L gtk Work on resident tiles GPU to GPU: reducing a zoom level
 gpu_canvas/selection.rs ~550L gtk The selection overlay, drawn by a shader: the glint over what
-gpu_canvas/target.rs ~500L gtk The images GTK shows: dmabuf-exportable Vulkan images allocated
+gpu_canvas/target.rs ~600L gtk The images GTK shows: dmabuf-exportable Vulkan images allocated
 gpu_canvas/tests.rs ~650L gtk Tests of the GPU canvas, and the shared test canvas other modules'
 gpu_fx/mod.rs ~600L Layer effects on the GPU
 gpu_fx/passes.rs ~600L The GPU passes of each effect family (blur chains, pointwise
