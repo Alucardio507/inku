@@ -157,7 +157,7 @@ io/tests.rs ~300L Tests of saving and opening: round trips, foreign files, damag
 log.rs ~750L Opt-in diagnostic log, written for another AI (or a human) to read
 main.rs ~150L gtk App entry and the list of every shortcut (the window and its wiring
 names.rs ~150L Random three-word drawing names ("quiet-amber-fox"), so a drawing
-perf_hud.rs ~250L gtk The performance overlay: a small translucent panel over the canvas
+perf_hud.rs ~800L gtk The performance overlay: a small translucent panel over the canvas
 perf.rs ~550L The performance readout for the title bar: raw per-frame numbers
 pixel_buffer.rs ~150L Explicit metadata for tightly packed or row-padded 8-bit image buffers
 pointer_lock.rs ~150L gtk Wayland pointer lock for the Ctrl+Alt brush resize: the mouse pointer

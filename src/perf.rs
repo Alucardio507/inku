@@ -45,6 +45,10 @@ struct Stats {
     draw_peak_ms: f64,
     /// The last `HISTORY_LEN` frame intervals in milliseconds, oldest first (the graph).
     history: VecDeque<f32>,
+    /// Canvas CPU draw time of each frame in `history` (ms, the same frames; 0 = not redrawn).
+    draw_history: VecDeque<f32>,
+    /// Canvas draw time since the last painted frame, summed (ms).
+    draw_pending_ms: f32,
     /// When the canvas's last draw started and ended (wall clock).
     draw_span: Option<(Instant, Instant)>,
 }
@@ -72,14 +76,21 @@ pub fn frame(now_us: i64) {
                 }
                 s.gaps.push_back((now_us, gap));
                 s.history.push_back(gap as f32 / 1000.0);
+                let draw = s.draw_pending_ms;
+                s.draw_history.push_back(draw);
                 while s.history.len() > HISTORY_LEN {
                     s.history.pop_front();
+                }
+                while s.draw_history.len() > HISTORY_LEN {
+                    s.draw_history.pop_front();
                 }
             } else if gap >= REST_US {
                 // The app rested: the graph starts again instead of drawing a fake spike.
                 s.history.clear();
+                s.draw_history.clear();
             }
         }
+        s.draw_pending_ms = 0.0;
         s.last = Some(now_us);
         while s.gaps.front().is_some_and(|&(t, _)| t < now_us - HOLD_US) {
             s.gaps.pop_front();
@@ -106,6 +117,7 @@ impl Drop for DrawTimer {
         STATS.with(|s| {
             let mut s = s.borrow_mut();
             s.draw_ms = ms;
+            s.draw_pending_ms += ms as f32;
             s.draw_span = Some((self.0, end));
             if ms > s.draw_peak_ms {
                 s.draw_peak_ms = ms;
@@ -447,6 +459,11 @@ pub fn last_draw_ms() -> f64 {
 /// The recent frame intervals in milliseconds, oldest first (empty while the app rests).
 pub fn frame_history() -> Vec<f32> {
     STATS.with(|s| s.borrow().history.iter().copied().collect())
+}
+
+/// The canvas's CPU draw time of each frame in `frame_history` (ms, same length and order).
+pub fn frame_draw_history() -> Vec<f32> {
+    STATS.with(|s| s.borrow().draw_history.iter().copied().collect())
 }
 
 /// Frame-time statistics of a window of intervals (milliseconds).
