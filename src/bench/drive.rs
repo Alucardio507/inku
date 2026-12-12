@@ -7,7 +7,7 @@ use super::*;
 /// the worker's time for the effect itself (ms).
 pub(super) type EffectOut = (Vec<u32>, Option<crate::doc::PreparedPixels>, f32);
 
-/// Works out an effect on a worker thread, as the effect bar does (`effects_ui::run_preview`).
+/// Works out an effect on a worker thread, as the effect bar does (`effects_ui::session::run_preview`).
 pub(super) fn start_effect(
     kind: crate::effects::EffectKind,
     p: crate::effects::Params,

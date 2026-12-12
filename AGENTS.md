@@ -8,7 +8,7 @@ Every hand-written line must change what an agent does; keep each short. No note
 - Before editing, inspect `head -20` for the file's `//!` header; preserve/update it when the file's purpose changes.
 - Files over ~800L: `grep -n "fn name"`, then read a line range. Never cat them.
 - `gtk` tag = needs GTK. Untagged = GTK-free (`gpu*` still need a GPU device). Tests are inline `#[cfg(test)]`, no tests/ dir.
-- Direction: GPU only. New features get no CPU twin. Existing twins are legacy: keep them matching while they exist (tests compare them), and shrink each towards a test reference or remove it when the work allows. Twins: gpu_fx↔effects, brush/gpu_ink↔brush/ink (dabs), brush/gpu_wet↔brush/wet, gpu_mip↔render::downsample_tile (bit-exact), WGSL in `blend.rs` and `brush/pigment.rs`.
+- Direction: GPU only. New features get no CPU twin. Existing twins are legacy: keep them matching while they exist (tests compare them), and shrink each towards a test reference or remove it when the work allows. Twins: gpu_fx↔effects, brush/gpu_ink↔brush/ink/cpu (dabs), brush/gpu_wet↔brush/wet, gpu_mip↔render::downsample_tile (bit-exact), WGSL in `blend.rs` and `brush/pigment.rs`.
 - WGSL and CSS live in `.wgsl` / `.css` files beside the module that loads them (`src/gpu_fx/*.wgsl` for `gpu_fx/mod.rs`), via `include_str!`; WGSL fragments are concatenated, so each ends with a newline.
 - Build/test: `cargo build`, `cargo test`, `cargo clippy --all-targets` (kept at 0 warnings; dev is opt-level 3). Needs GTK >= 4.16 + libjxl (Nix `flake.nix`).
 - Brush golden failure after an intended pixel change: `INKU_GOLDEN_PNG=dir` writes the pictures to review, then `INKU_BLESS=1 cargo test brush::golden` re-records. Other test flags: `INKU_SHOWCASE=out.png` (ignored wet showcase test), `INKU_FX_TEST_VERBOSE`.
@@ -37,7 +37,10 @@ brush/engine.rs ~100L The engines a stroke draws with, behind one interface (`En
 brush/golden.rs ~350L gtk Brush reference pictures: the safety net for reworking the brush
 brush/gpu_ink.rs ~900L GPU brush rasterisation and compositing
 brush/gpu_wet.rs ~650L The Blend tool on the GPU
-brush/ink.rs ~1150L The ink engine: every brush but the Blend tool, on one raster path
+brush/ink/cpu.rs ~200L The ink engine's CPU reference kernels: a stamp and a sweep raised into
+brush/ink/gpu.rs ~200L The ink engine on the GPU: handing a stroke's stamps and sweeps
+brush/ink/mod.rs ~400L The ink engine: every brush but the Blend tool, on one raster path
+brush/ink/tests.rs ~400L Tests of the ink engine: coverage, flow and opacity, blend modes, gaps
 brush/library.rs ~350L The brush library: named presets to choose from in the brush editor
 brushmenu/curve.rs ~250L gtk A response-curve editor: the curve a sensor goes through
 brushmenu/dynamics.rs ~600L gtk The Dynamics page: what follows the pen (`brush::dynamics`)
@@ -122,7 +125,10 @@ effects/mod.rs ~550L Layer effects: blur, dithering, pixel sorting, pixel gravit
 effects/params.rs ~50L Short ways to write an effect's settings (`slider`, `choice`, `toggle`
 effects/sort.rs ~200L Pixel sorting: runs of pixels along rows or columns, sorted
 effects/tests.rs ~200L Tests of the effects: what each does to known pictures, and its edge
-effects_ui.rs ~1300L gtk The effect bar: where an effect's settings are set, over the canvas
+effects_ui/fields.rs ~400L gtk The effect bar's settings: one widget per setting (`Field`), built
+effects_ui/layout.rs ~150L gtk Where the settings sit in the bar: the spots they keep, the cell width
+effects_ui/mod.rs ~550L gtk The effect bar: where an effect's settings are set, over the canvas
+effects_ui/session.rs ~250L gtk One effect being set up (`Session`): the live preview on a worker
 effects/walker.rs ~200L The line walker: runs a line-by-line effect (sorting, gravity) along
 geometry.rs ~500L GTK-independent transform geometry and raster sampling rules
 gpu_canvas/atlas.rs ~500L gtk The tile atlases: pages of texture array layers, one family per mip
