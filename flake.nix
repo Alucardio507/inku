@@ -37,6 +37,7 @@
         CARGO_BUILD_RUSTFLAGS = "-C link-arg=-fuse-ld=mold";
         shellHook = ''
           export XDG_DATA_DIRS="$GSETTINGS_SCHEMAS_PATH:$XDG_DATA_DIRS"
+          [ -d .git ] && [ ! -e .git/hooks/pre-commit ] && ln -s ../../scripts/agents-map.sh .git/hooks/pre-commit || true
         '';
       };
     };
