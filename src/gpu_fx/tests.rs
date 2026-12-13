@@ -18,7 +18,7 @@ fn device_ready() -> bool {
 }
 
 /// A test picture: smooth colour ramps, hard edges, and every kind of alpha (0, 255 and in
-/// between), premultiplied. Big enough to take the GPU path (`MIN_PIXELS`).
+/// between), premultiplied.
 fn picture(w: usize, h: usize) -> Vec<u32> {
     let mut px = Vec::with_capacity(w * h);
     for y in 0..h {
@@ -41,7 +41,10 @@ fn picture(w: usize, h: usize) -> Vec<u32> {
 /// GPU and CPU results agree: no channel more than `step` apart, and at most `share` of the
 /// pixels differing at all (float maths may round a value at .5 the other way now and then).
 fn agree(kind: EffectKind, p: &Params, step: u8, share: f64) {
-    let (w, h) = (701, 503); // (odd sizes: rows that do not fill a workgroup)
+    agree_at(kind, p, step, share, 701, 503); // (odd sizes: rows that do not fill a workgroup)
+}
+
+fn agree_at(kind: EffectKind, p: &Params, step: u8, share: f64, w: usize, h: usize) {
     let px = picture(w, h);
     let Ok(gpu) = try_run(kind, p, w, h, px.clone()) else { panic!("{kind:?}: the GPU path declined") };
     let cpu = kind.run_cpu(p, w, h, px);
@@ -131,6 +134,21 @@ fn blur_matches_the_cpu() {
     // (Box 150: wider than the row tile, through the sliding-window kernel.)
     for (technique, radius) in [(0, 3.0), (0, 11.5), (1, 6.0), (2, 9.0), (1, 150.0)] {
         agree(EffectKind::Blur, &params(EffectKind::Blur, &[("technique", Value::Index(technique)), ("radius", Value::Num(radius))]), 1, 0.001);
+    }
+}
+
+#[test]
+fn tiny_and_thin_images_match_the_cpu() {
+    if !device_ready() {
+        return;
+    }
+    // Every size goes to the GPU: a side shorter than a row tile or a segment (once a panic).
+    for (w, h) in [(1, 1), (7, 3), (300, 20), (20, 300)] {
+        for (technique, radius) in [(0, 3.0), (1, 150.0)] {
+            let p = params(EffectKind::Blur, &[("technique", Value::Index(technique)), ("radius", Value::Num(radius))]);
+            agree_at(EffectKind::Blur, &p, 1, 0.001, w, h);
+        }
+        agree_at(EffectKind::Invert, &Params::defaults(EffectKind::Invert.params()), 1, 0.01, w, h);
     }
 }
 
@@ -423,3 +441,4 @@ fn cpu_timings_of_the_rest() {
         eprintln!("{name:<18} CPU {:7.1} ms", t[1]);
     }
 }
+

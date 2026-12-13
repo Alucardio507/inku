@@ -22,8 +22,8 @@
 //!   * ASCII art: a thread per cell averages it, then a thread per pixel picks the cell's glyph and
 //!     draws it, in the same integer maths as `effects::ascii` (so the bytes are identical).
 //!
-//! `try_run` returns `None` whenever the GPU cannot or should not do the job (not ready, small
-//! image, unsupported setting, buffer limits, out of memory, any validation problem); the caller
+//! `try_run` returns `None` whenever the GPU cannot or should not do the job (not ready,
+//! unsupported setting, buffer limits, out of memory, any validation problem); the caller
 //! then simply runs the CPU kernel. Nothing here ever panics on a device error: every submission
 //! sits inside error scopes.
 //!
@@ -39,8 +39,6 @@ use crate::{
     gpu::{self, GpuContext},
 };
 
-/// Below this many pixels the upload/readback round trip is not worth it.
-const MIN_PIXELS: usize = 1 << 18;
 /// Upper bound for everything one effect allocates on the device.
 const MAX_TOTAL_BYTES: u64 = 1 << 31;
 
@@ -169,7 +167,7 @@ fn upload(context: &GpuContext, st: &Staging, px: &[u32], encoder: &mut wgpu::Co
 /// errors before anything is copied out of it); `None`: use the CPU kernel.
 fn run_mapped(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> Option<(Staging, wgpu::Buffer)> {
     let count = w.checked_mul(h)?;
-    if count < MIN_PIXELS || px.len() != count || u32::try_from(w).is_err() || u32::try_from(h).is_err() {
+    if count == 0 || px.len() != count || u32::try_from(w).is_err() || u32::try_from(h).is_err() {
         return None;
     }
     if cpu_only() {

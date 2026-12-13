@@ -110,7 +110,7 @@ impl<'a> BlurChain<'a> {
         for &radius in radii {
             let (lines, n) = if vertical { (w, h) } else { (h, w) };
             // (Each segment first sums its window: segments a few windows long keep that small.)
-            let segment = (4 * (2 * radius as usize + 1)).clamp(128, n.max(1));
+            let segment = (4 * (2 * radius as usize + 1)).max(128).min(n.max(1));
             let dims = BoxDims { v: [w as u32, h as u32, radius, u32::from(vertical)], s: [segment as u32, 0, 0, 0] };
             let params = uniform(context, "inku fx box params", bytemuck::bytes_of(&dims));
             let (from, to) = if in_a { (&self.float_a, &self.float_b) } else { (&self.float_b, &self.float_a) };
