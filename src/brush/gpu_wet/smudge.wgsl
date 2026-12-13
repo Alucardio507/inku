@@ -618,7 +618,7 @@ fn deposit(x_in: f32, e: f32) -> f32 {
 }
 
 // Alpha lock (FLAG_ALPHA_LOCK): what the lay-down made, rescaled to the alpha that was there,
-// so the layer's shape never changes. Matches wet::kernels::lock_alpha.
+// so the layer's shape never changes.
 fn lock_alpha(under: vec4<f32>, now: vec4<f32>) -> vec4<f32> {
     if now.w <= 1e-6 {
         return under;

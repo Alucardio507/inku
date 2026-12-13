@@ -104,6 +104,10 @@ pub(crate) struct GpuContext {
     pub(crate) smudge: Option<crate::brush::gpu_wet::Pipelines>,
     /// The canvas mip filters (see `gpu_mip`).
     pub(crate) mips: crate::gpu_mip::Pipelines,
+    /// The adapter and its backend ("AMD Radeon ... (Vulkan)"): the brush tests' golden pictures
+    /// are exact on the device that recorded them.
+    #[cfg(test)]
+    pub(crate) adapter: String,
     /// The device was opened with timestamp queries: brush submits report their GPU time.
     pub(crate) timestamps: bool,
     /// The device was opened with `VK_KHR_external_semaphore_fd`: a submission's end can be
@@ -219,6 +223,17 @@ impl GpuContext {
             if timestamps { "on" } else { "unavailable" }
         ));
         crate::perf::set_gpu_info(format!("{} · {:?}", info.name, info.backend));
-        Some(Self { instance, device, queue, brush, smudge, mips, timestamps, sync_fd })
+        Some(Self {
+            instance,
+            device,
+            queue,
+            brush,
+            smudge,
+            mips,
+            #[cfg(test)]
+            adapter: format!("{} ({:?})", info.name, info.backend),
+            timestamps,
+            sync_fd,
+        })
     }
 }

@@ -41,6 +41,4 @@ mod wet;
 #[cfg(test)]
 mod golden;
 
-#[cfg(test)]
-pub(crate) use engine::force_gpu_for_tests;
 pub(crate) use stroke::Stroke;

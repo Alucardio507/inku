@@ -33,7 +33,7 @@ pub fn over_colour(tool: Tool, p: &BrushPreset) -> bool {
 
 /// Does the brush paint by what is already there and what is not (the alpha lock, Behind)? Its
 /// preview paper then has gaps.
-/// Wet paint (the Blend tool, wet ink) has only the alpha lock (`wet::kernels::locks_alpha`).
+/// Wet paint (the Blend tool, wet ink) has only the alpha lock (`wet::paint::locks_alpha`).
 fn by_coverage(tool: Tool, p: &BrushPreset) -> bool {
     match tool {
         Tool::Eraser => false,

@@ -1,6 +1,6 @@
 //! The paint the brush carries, the parts decided on the CPU for the GPU engine: how much is
 //! exchanged per stamp, turning it with the stroke, writing results back, and the sampling and
-//! Gaussian helpers the plans share with the CPU reference (`kernels`).
+//! Gaussian helpers the plans use.
 
 use super::*;
 

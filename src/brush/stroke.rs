@@ -183,10 +183,16 @@ impl Stroke {
         }
     }
 
-    /// Add one sample with only a position (canvas space) and a raw pressure 0..1.
+    /// Add one sample with only a position (canvas space) and a raw pressure 0..1, and (outside
+    /// a batch) wait for its GPU results, so a test reads the pixels it just drew.
     #[cfg(test)]
     pub fn add(&mut self, doc: &mut Doc, x: f64, y: f64, pressure: f64) {
         self.add_pen(doc, PenSample::at(x, y, pressure));
+        if !self.batching {
+            for e in &mut self.engines {
+                e.collect(doc, Collect::All);
+            }
+        }
     }
 
     /// Add one pen sample: it goes through the path (stabiliser, curves), and what that hands on

@@ -27,7 +27,7 @@
 //!     spacing does not change the total amount of colour exchanged.
 //!   * It mixes in a chosen colour space (`brush::mix::MixSpace`). The canvas only holds whole 8-bit
 //!     levels, so each pixel it writes remembers how far the exact value was from the byte
-//!     (`Leftovers`) and starts the next stamp from the exact value. A weak smudge therefore
+//!     (its leftovers, kept by `gpu_wet` beside the pixel) and starts the next stamp from the exact value. A weak smudge therefore
 //!     builds up smoothly instead of rounding away to nothing, with no random noise at all; and
 //!     each stroke rounds at its own threshold (`blend::threshold`), so strokes add up too.
 //!   * The engine runs on the GPU (`gpu_wet.rs`): the touched tiles and the carried paint stay
@@ -40,7 +40,7 @@
 //!     `SMUDGE_MAX_GPU` px, so a big blend brush looks like a small one scaled up.
 //!
 //! Files: the engine and its grid here; `paint` (the paint exchange and helpers the plans use),
-//! `gpu` (planning and batching for `gpu_wet`), `kernels` (the CPU reference, tests only).
+//! `gpu` (planning and batching for `gpu_wet`).
 
 use bytemuck::Zeroable;
 
@@ -63,22 +63,15 @@ use crate::{
     brush::program::BrushProgram,
 };
 
-#[cfg(test)]
-mod kernels;
 mod paint;
 mod gpu;
 #[cfg(test)]
 mod tests;
 
-#[cfg(test)]
-use self::kernels::*;
 use self::paint::*;
 
 // ---- the Blend tool ---------------------------------------------------------------------------
 
-/// Biggest blend brush (px) on the CPU reference. Its working region is a few floats per pixel
-/// (16 MB per megapixel), so this stays bounded.
-const SMUDGE_MAX_CPU: i32 = 1024;
 /// Biggest blend brush (px) on the GPU engine: everything stays resident on the device, so the
 /// blend tool scales with the brush like the other tools do.
 pub(super) const SMUDGE_MAX_GPU: i32 = 4096;
@@ -173,7 +166,7 @@ pub(super) struct Smudge {
     pts: Vec<(f64, f64)>,
     /// The stroke's number, which moves where it rounds (`blend::threshold`).
     seed: u32,
-    /// The resident GPU engine (None = no device: the CPU reference in tests, nothing in the app).
+    /// The resident GPU engine (None = no device: the stroke draws nothing).
     gpu: Option<SmudgeGpu>,
     /// Where the stroke began, until the GPU has picked the paint up there.
     gpu_init: Option<(f64, f64)>,
@@ -185,16 +178,13 @@ pub(super) struct Smudge {
     jobs: Vec<Job>,
     /// There is no GPU engine or it failed: the rest of the stroke draws nothing.
     failed: bool,
-    /// The CPU reference engine's state (tests that did not ask for the GPU).
-    #[cfg(test)]
-    cpu: Scratch,
 }
 
 impl Smudge {
     /// Pick up the picture under a brush centred on (x, y). Nothing is painted.
     pub(super) fn new(doc: &Doc, x: f64, y: f64, size: i32, st: &BrushProgram, source: Option<Arc<PickupSource>>) -> Smudge {
         let gpu = if gpu_allowed() { SmudgeGpu::try_new(doc, source.clone(), st.shape) } else { None };
-        let size = if gpu.is_some() { size.min(SMUDGE_MAX_GPU) } else { size.min(SMUDGE_MAX_CPU) };
+        let size = size.min(SMUDGE_MAX_GPU);
         let cell = cell_for(size, GRID_TARGET);
         let mut s = Smudge {
             kind: st.smudge,
@@ -226,35 +216,15 @@ impl Smudge {
             gpu_resample: None,
             jobs: Vec::new(),
             failed: false,
-            #[cfg(test)]
-            cpu: Scratch::new(doc, source),
         };
         s.reset_carry();
         if s.gpu.is_some() {
             s.gpu_init = Some((x, y)); // the GPU picks up with the first stamps it is given
         } else {
-            // Tests that did not ask for the GPU run the CPU reference; the app draws nothing.
-            #[cfg(test)]
-            {
-                s.ensure_cell_mask(st);
-                s.pick_up(doc, st, x, y);
-            }
-            #[cfg(not(test))]
-            {
-                crate::log::warn("no GPU blend engine; the stroke draws nothing");
-                s.failed = true;
-            }
+            crate::log::warn("no GPU blend engine; the stroke draws nothing");
+            s.failed = true;
         }
         s
-    }
-
-    /// The biggest brush the engine this stroke runs on can take.
-    pub(super) fn max_size(&self) -> i32 {
-        #[cfg(test)]
-        if self.gpu.is_none() {
-            return SMUDGE_MAX_CPU;
-        }
-        SMUDGE_MAX_GPU
     }
 
     fn reset_carry(&mut self) {
@@ -352,12 +322,7 @@ impl Smudge {
         if self.failed {
             return;
         }
-        if self.gpu.is_some() {
-            self.run_gpu(doc, st, pts, strength, e);
-        } else {
-            #[cfg(test)]
-            self.run_cpu(doc, st, pts, strength, e);
-        }
+        self.run_gpu(doc, st, pts, strength, e);
     }
 
 }
@@ -409,8 +374,7 @@ impl Smudge {
 impl Engine for Smudge {
     fn draw(&mut self, doc: &mut Doc, st: &BrushProgram, x: f64, y: f64, s: &Sample, _batching: bool) {
         let (st, size, strength) = wet_at(st, s);
-        // The CPU reference has a lower cap than the GPU engine (its working region is in host memory).
-        let size = size.min(self.max_size());
+        let size = size.min(SMUDGE_MAX_GPU);
         self.retune(size, &st);
         let (last_x, last_y) = self.pos;
         let dist = (x - last_x).hypot(y - last_y);

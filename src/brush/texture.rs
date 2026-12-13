@@ -1,8 +1,7 @@
 //! Brush textures: the built-in tip images (`TipShape`) and the paper grain.
 //!
-//! Both are 8-bit images made here, deterministically, once per process: the GPU kernels get the
-//! bytes (`gpu_ink`) and the CPU reference (tests) samples the same ones, so the two agree. The
-//! sampling below is written in f32 to match the shader's arithmetic.
+//! Both are 8-bit images made here, deterministically, once per process, for the GPU kernels
+//! (`gpu_ink`, `gpu_wet`) to sample.
 //!
 //!   * A tip image is the footprint of an image brush, over the footprint square (-1..=1 both
 //!     ways, as `tip::dab_coverage`), sampled bilinearly and transparent outside.
@@ -79,34 +78,6 @@ pub fn sample_tip(img: &[u8], u: f32, v: f32) -> f32 {
     };
     let top = at(x0, y0) + (at(x0 + 1, y0) - at(x0, y0)) * tx;
     let bottom = at(x0, y0 + 1) + (at(x0 + 1, y0 + 1) - at(x0, y0 + 1)) * tx;
-    (top + (bottom - top) * ty) * (1.0 / 255.0)
-}
-
-/// What the grain leaves of a stamp's coverage at canvas pixel (x, y): 1 where the paper's
-/// tooth stands up, down to `1 - strength` in its hollows. `inv_scale` is 1 / texel size (px).
-#[cfg(test)]
-#[inline]
-pub fn grain_factor(x: i32, y: i32, strength: f32, inv_scale: f32) -> f32 {
-    if strength <= 0.0 {
-        return 1.0;
-    }
-    let g = sample_grain((x as f32 + 0.5) * inv_scale - 0.5, (y as f32 + 0.5) * inv_scale - 0.5);
-    1.0 - strength * (1.0 - g)
-}
-
-/// The grain at texel position (x, y), bilinear, wrapping: 0..=1.
-#[cfg(test)]
-#[inline]
-fn sample_grain(x: f32, y: f32) -> f32 {
-    let g = grain();
-    let (x0, y0) = (x.floor(), y.floor());
-    let (tx, ty) = (x - x0, y - y0);
-    let n = GRAIN_RES as i32;
-    let (x0, y0) = ((x0 as i32).rem_euclid(n), (y0 as i32).rem_euclid(n));
-    let (x1, y1) = ((x0 + 1) % n, (y0 + 1) % n);
-    let at = |x: i32, y: i32| g[(y * n + x) as usize] as f32;
-    let top = at(x0, y0) + (at(x1, y0) - at(x0, y0)) * tx;
-    let bottom = at(x0, y1) + (at(x1, y1) - at(x0, y1)) * tx;
     (top + (bottom - top) * ty) * (1.0 / 255.0)
 }
 
@@ -290,16 +261,10 @@ mod tests {
         let g = grain();
         assert_eq!(*g.iter().min().unwrap(), 0);
         assert_eq!(*g.iter().max().unwrap(), 255);
-        // Wrapping: sampling one tile over is the same.
-        let n = GRAIN_RES as i32;
-        for (x, y) in [(3, 5), (100, 250), (255, 0)] {
-            assert_eq!(grain_factor(x, y, 1.0, 1.0), grain_factor(x + n, y - n, 1.0, 1.0));
-        }
         // The seam is as smooth as the inside: neighbours across it differ no more than usual.
         let step = |a: usize, b: usize| (g[a] as i32 - g[b] as i32).abs();
         let across: i32 = (0..GRAIN_RES).map(|y| step(y * GRAIN_RES + GRAIN_RES - 1, y * GRAIN_RES)).max().unwrap();
         let inside: i32 = (0..GRAIN_RES).map(|y| step(y * GRAIN_RES + 10, y * GRAIN_RES + 11)).max().unwrap();
         assert!(across <= inside * 2 + 8, "seam {across}, inside {inside}");
-        assert_eq!(grain_factor(7, 7, 0.0, 1.0), 1.0, "no grain: untouched");
     }
 }

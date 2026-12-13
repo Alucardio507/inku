@@ -7,8 +7,7 @@
 //!     pixels the step adds. Gap-free and the same however the stroke is sampled.
 //!   * Stamps: every other brush is stamped along the path (see "The stamps" below).
 //!
-//! Both raise the same stroke alpha and are repainted the same way by the GPU kernel (`cpu` is
-//! its reference twin, tests only).
+//! Both raise the same stroke alpha and are repainted the same way by the GPU kernel.
 //!
 //! GPU strokes keep their stroke alpha and pre-stroke pixels resident on the device (see `gpu_ink.rs`):
 //! a pointer event's dabs are planned into compact chunks, tiles are uploaded once per stroke, and
@@ -28,8 +27,7 @@
 //!     on*, at that alpha and in the brush's blend mode. Repainting from a fixed start is what
 //!     makes blend modes (multiply, overlay...) safe: a pixel is never multiplied twice.
 //!
-//! Here: the footprints, queueing and the `Engine`; `gpu` the GPU path and write-back, `cpu` the
-//! reference kernels, `tests`.
+//! Here: the footprints, queueing and the `Engine`; `gpu` the GPU path and write-back, `tests`.
 
 use super::engine::{gpu_allowed, Engine, MAX_STAMPS_PER_SEGMENT};
 use super::dynamics::Sample;
@@ -79,9 +77,6 @@ pub(super) struct Dabs {
     lut_key: u64,
     /// Which way the footprint points (follow the stroke, or random).
     turning: Turning,
-    /// The CPU reference kernels' state (tests that did not ask for the GPU).
-    #[cfg(test)]
-    cpu: cpu::Reference,
     /// Canvas height in tiles.
     th: i32,
     /// Per-stroke GPU engine (device and masks are shared process-wide; stroke alpha lives here).
@@ -125,8 +120,6 @@ impl Dabs {
             flow_lut: Vec::new(),
             lut_key: 0,
             turning: Turning::new(),
-            #[cfg(test)]
-            cpu: cpu::Reference::new(w, h),
             th,
             gpu: None,
             gpu_capture: false,
@@ -298,8 +291,7 @@ impl Dabs {
         self.sweep_rows.clear();
     }
 
-    /// Stamp a run of dabs on the GPU. Without a device (or after it failed) nothing is drawn;
-    /// tests that did not ask for the GPU stamp with the CPU reference kernels instead.
+    /// Stamp a run of dabs on the GPU. Without a device (or after it failed) nothing is drawn.
     fn stamp_batch(&mut self, doc: &mut Doc, st: &BrushProgram, dabs: &[Footprint]) {
         if dabs.is_empty() || self.gpu_failed {
             return;
@@ -311,24 +303,15 @@ impl Dabs {
             }
             match self.gpu.as_mut() {
                 Some(engine) => engine.set_capture(self.gpu_capture),
-                None if !cfg!(test) => {
+                None => {
                     crate::log::warn("no GPU brush engine; the stroke draws nothing");
                     self.gpu_failed = true;
                     return;
                 }
-                None => {}
             }
         }
         if self.gpu.is_some() {
             self.stamp_gpu(doc, st, dabs);
-        } else {
-            #[cfg(test)]
-            for &f in dabs {
-                match f {
-                    Footprint::Stamp(dab) => self.cpu.stamp(doc, st, dab, &self.flow_lut),
-                    Footprint::Sweep { rect, first, .. } => self.cpu.sweep(doc, st, rect, &self.sweep_rows[first..]),
-                }
-            }
         }
     }
 
@@ -395,8 +378,6 @@ impl Engine for Dabs {
     }
 }
 
-#[cfg(test)]
-mod cpu;
 mod gpu;
 #[cfg(test)]
 mod tests;

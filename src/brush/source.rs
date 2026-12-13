@@ -8,8 +8,8 @@
 //!   * Flattening uses the stack's own byte maths (`doc::layer_over`), so what is picked up is
 //!     what the canvas shows. The live selected layer is combined with the two flattened
 //!     pictures per read, in the brush's mixing space: `above + (layer * opacity + below *
-//!     (1 - its alpha)) * (1 - above's alpha)`. That is `seen` below (the CPU reference, tests only);
-//!     the GPU shader (`gpu_wet`, `seen_at`) computes the same.
+//!     (1 - its alpha)) * (1 - above's alpha)`. The GPU shader
+//!     (`gpu_wet`, `seen_at`) computes it.
 //!   * Paint is only ever laid on the selected layer: blending with `Below` on an empty layer
 //!     paints the picture under it there, smeared, and leaves the layers under it untouched.
 
@@ -23,8 +23,6 @@ const TILE_PIX: usize = (TILE * TILE) as usize;
 
 /// The layers around the one being painted, flattened on demand.
 pub struct PickupSource {
-    #[cfg(test)]
-    w: i32,
     h: i32,
     tiles_w: i32,
     below: Flat,
@@ -78,8 +76,6 @@ impl PickupSource {
         let tiles_w = (w + TILE - 1) / TILE;
         let n = (tiles_w * ((h + TILE - 1) / TILE)) as usize;
         PickupSource {
-            #[cfg(test)]
-            w,
             h,
             tiles_w,
             below: Flat::new(below, n),
@@ -113,60 +109,4 @@ impl PickupSource {
         (self.below.tile(ti), self.above.tile(ti))
     }
 
-    /// One row of both pictures, from canvas pixel (`x0`, `y`) on (`below.len()` pixels; off the
-    /// canvas reads as blank).
-    #[cfg(test)]
-    pub fn read_row(&self, y: i32, x0: i32, below: &mut [u32], above: &mut [u32]) {
-        debug_assert_eq!(below.len(), above.len());
-        below.fill(0);
-        above.fill(0);
-        if y < 0 || y >= self.h {
-            return;
-        }
-        let x1 = (x0 + below.len() as i32).min(self.w);
-        let mut x = x0.max(0);
-        while x < x1 {
-            let tx = x / TILE;
-            let end = x1.min((tx + 1) * TILE);
-            let (b, a) = self.tile(tx, y / TILE);
-            let from = ((y % TILE) * TILE + x % TILE) as usize;
-            let (i0, n) = ((x - x0) as usize, (end - x) as usize);
-            if let Some(b) = b {
-                below[i0..i0 + n].copy_from_slice(&b[from..from + n]);
-            }
-            if let Some(a) = a {
-                above[i0..i0 + n].copy_from_slice(&a[from..from + n]);
-            }
-            x = end;
-        }
-    }
-}
-
-/// What the brush sees at a pixel: the live layer value `layer`, at `opacity`, over `below`, under
-/// `above` (all premultiplied, in the mixing space, alpha 0..=1). `gpu_wet`'s `seen_at` matches.
-#[cfg(test)]
-#[inline]
-pub fn seen(layer: [f32; 4], opacity: f32, below: [f32; 4], above: [f32; 4]) -> [f32; 4] {
-    let keep_below = 1.0 - layer[3] * opacity;
-    let keep = 1.0 - above[3];
-    let mut out = [0.0f32; 4];
-    for k in 0..4 {
-        out[k] = above[k] + (layer[k] * opacity + below[k] * keep_below) * keep;
-    }
-    out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn seen_is_the_layer_between_the_two() {
-        let red = [1.0, 0.0, 0.0, 1.0];
-        let half_blue = [0.0, 0.0, 0.5, 0.5];
-        assert_eq!(seen([0.0; 4], 1.0, red, [0.0; 4]), red, "a blank layer shows what is below");
-        assert_eq!(seen(half_blue, 1.0, red, [0.0; 4]), [0.5, 0.0, 0.5, 1.0]);
-        assert_eq!(seen(half_blue, 0.0, red, [0.0; 4]), red, "at no opacity the layer is not seen");
-        assert_eq!(seen(red, 1.0, [0.0; 4], half_blue), [0.5, 0.0, 0.5, 1.0], "what is above covers it");
-    }
 }

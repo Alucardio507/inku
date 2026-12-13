@@ -1,12 +1,12 @@
-//! Tests of the ink engine: coverage, flow and opacity, blend modes, gaps, and the GPU path
-//! against the CPU.
+//! Tests of the ink engine (on the GPU: they need a compute device, a software adapter will
+//! do): coverage, flow and opacity, blend modes, gaps, and the asynchronous readback.
 
 use super::*;
 use crate::brush::dynamics::Sample;
 use crate::blend::{AlphaLock, BlendMode};
 use crate::tool::Tool;
 use crate::brush::preset::{BrushDirection, BrushPreset};
-use super::super::engine::force_gpu_for_tests;
+use super::super::path::PenSample;
 use super::super::stroke::Stroke;
 
 fn stroke_of(opts: BrushPreset) -> (Doc, Stroke) {
@@ -63,21 +63,24 @@ fn a_soft_brush_keeps_fractional_position_at_its_edge() {
 
 #[test]
 fn disabling_contour_smoothing_keeps_hard_edge_coverage_binary() {
-    let dab = Dab { x: 10.55, y: 10.5, size: 10.0, strength: 1.0, angle: 0.0, flow: 1.0 };
-    let rect = IRect { x0: 10, y0: 10, x1: 16, y1: 11 };
     for roundness in [0.5, 1.0] {
-        let coverage_at_edge = |contour_smoothing| {
-            let style = Tool::Pen.style().with_preset(&BrushPreset::default().with(|o| { o.tip.roundness = roundness; o.tip.hardness = 1.0; o.tip.contour_smoothing = contour_smoothing; o.dynamics.size.enabled = false }));
-            let mut mask = None;
-            let mut out = Vec::new();
-            coverage(&style, &dab, 10, rect, &mut mask, &mut out);
-            out[5]
+        let edge = |contour_smoothing| {
+            let opts = BrushPreset::default().with(|o| {
+                o.tip.roundness = roundness;
+                o.tip.hardness = 1.0;
+                o.tip.contour_smoothing = contour_smoothing;
+                o.tip.spacing = 0.5; // (stamped: a hard brush spaced this close would be swept)
+                o.dynamics.size.enabled = false;
+            });
+            let (mut d, mut s) = stroke_of(opts);
+            assert!(!s.style().sweeps());
+            s.add(&mut d, 100.55, 100.5, 1.0);
+            s.finish(&mut d);
+            (0..200).flat_map(|x| (0..200).map(move |y| (x, y))).map(|(x, y)| d.pixel_at(x, y).to_ne_bytes()[3]).collect::<Vec<u8>>()
         };
-
-        let smoothed = coverage_at_edge(true);
-        let crisp = coverage_at_edge(false);
-        assert!(smoothed > 0.0 && smoothed < 1.0, "roundness {roundness}: {smoothed}");
-        assert_eq!(crisp, 1.0, "roundness {roundness}: a covered pixel must remain fully opaque");
+        let smoothed = edge(true);
+        assert!(smoothed.iter().any(|&a| a > 0 && a < 255), "roundness {roundness}: a smoothed edge has partial pixels");
+        assert!(edge(false).iter().all(|&a| a == 0 || a == 255), "roundness {roundness}: a crisp edge stays binary");
     }
 }
 
@@ -318,33 +321,21 @@ fn a_soft_low_opacity_stroke_has_no_rings() {
 
 #[test]
 fn gpu_brush_readback_may_lag_without_changing_the_picture() {
-    crate::gpu::initialize_async();
-    for _ in 0..100 {
-        if crate::gpu::is_ready() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    if !crate::gpu::is_ready() {
-        eprintln!("no compute device: skipping the GPU brush readback comparison");
-        return;
-    }
     let paint = |wait_every_event: bool| {
-        force_gpu_for_tests(Some(true));
         let mut d = Doc::new(640, 240);
         d.fill_rect(IRect { x0: 0, y0: 0, x1: 640, y1: 240 }, crate::tool::pixel(30, 160, 90, 255));
         let mut style = Tool::Pen.style().with_preset(&BrushPreset::default());
         style.dynamics.size.enabled = false;
-        style.default_width = 96.0; // well over the GPU threshold
+        style.default_width = 96.0;
         let mut s = Stroke::new(style);
         d.begin_stroke();
-        s.add(&mut d, 60.0, 120.0, 0.4);
+        s.add_pen(&mut d, PenSample::at(60.0, 120.0, 0.4));
         // A weaving path that overlaps itself, so rows are repainted by several submits and
         // the order the results are applied in matters.
         for i in 1..=120 {
             let t = i as f64 / 120.0;
             s.begin_batch();
-            s.add(&mut d, 60.0 + 520.0 * t, 120.0 + 70.0 * (t * 9.0).sin(), 0.4 + 0.6 * t);
+            s.add_pen(&mut d, PenSample::at(60.0 + 520.0 * t, 120.0 + 70.0 * (t * 9.0).sin(), 0.4 + 0.6 * t));
             s.end_batch(&mut d);
             if wait_every_event {
                 s.finish(&mut d);
@@ -353,7 +344,6 @@ fn gpu_brush_readback_may_lag_without_changing_the_picture() {
         s.finish(&mut d);
         assert!(!s.has_pending(), "finish leaves nothing in flight");
         d.end_stroke();
-        force_gpu_for_tests(None);
         d
     };
     let (lagging, waited) = (paint(false), paint(true));
@@ -364,13 +354,12 @@ fn gpu_brush_readback_may_lag_without_changing_the_picture() {
     }
 }
 
-/// Black glazed over white `n` times at `opacity`, on the GPU or the CPU: the middle pixel.
-fn glaze(opacity: f64, n: i32, gpu: bool) -> u8 {
-    force_gpu_for_tests(Some(gpu));
+/// Black glazed over white `n` times at `opacity`: the middle pixel.
+fn glaze(opacity: f64, n: i32) -> u8 {
     let mut d = Doc::white(160, 120);
     let mut style = Tool::Pen.style().with_color((0, 0, 0)).with_opacity(opacity)
         .with_preset(&BrushPreset::default().with(|o| { o.tip.roundness = 1.0; o.dynamics.size.enabled = false; o.dynamics.opacity.enabled = false }));
-    style.default_width = 96.0; // over the GPU threshold
+    style.default_width = 96.0;
     for _ in 0..n {
         d.begin_stroke();
         let mut s = Stroke::new(style);
@@ -380,7 +369,6 @@ fn glaze(opacity: f64, n: i32, gpu: bool) -> u8 {
         s.finish(&mut d);
         d.end_stroke();
     }
-    force_gpu_for_tests(None);
     d.pixel_at(80, 60).to_ne_bytes()[0]
 }
 
@@ -390,16 +378,6 @@ fn a_faint_glaze_reaches_its_colour() {
     // was dropped every time. The moving threshold makes the strokes add up as they would
     // exactly (`blend::threshold`).
     let exact = 255.0 * 0.98f64.powi(150);
-    let got = glaze(0.02, 150, false) as f64;
+    let got = glaze(0.02, 150) as f64;
     assert!((got - exact).abs() <= 2.0, "got {got}, exact {exact:.1}");
-    crate::gpu::initialize_async();
-    for _ in 0..100 {
-        if crate::gpu::is_ready() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    if crate::gpu::is_ready() {
-        assert_eq!(glaze(0.02, 150, true) as f64, got, "the GPU rounds where the CPU does");
-    }
 }

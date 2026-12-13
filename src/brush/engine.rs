@@ -2,11 +2,10 @@
 //! (`ink::Dabs`: every brush but wet paint) and the wet engine (`wet::Smudge`: the Blend tool,
 //! and the pen with wet ink). The stroke turns pen samples into samples to draw (`path`) and
 //! what the sensors see at them (`dynamics`); an engine turns those into pixels on the GPU and
-//! brings the results home. Each engine's CPU twin is a test reference only (no device, no
-//! stroke: `gpu::wait_until_ready`).
+//! brings the results home (no device, no stroke: `gpu::wait_until_ready`).
 //!
 //! A new engine is one more `impl Engine` and one more arm in `start`: the stroke does not change.
-//! Also here: which device strokes run on (`gpu_allowed`, and the tests' `force_gpu_for_tests`).
+//! Also here: whether strokes can run (`gpu_allowed`).
 
 use std::sync::Arc;
 
@@ -65,25 +64,7 @@ pub(super) fn start(doc: &mut Doc, st: &BrushProgram, x: f64, y: f64, s: &Sample
 /// A pointer jump this long is cut short rather than stamped end to end (a runaway guard).
 pub(super) const MAX_STAMPS_PER_SEGMENT: usize = 4096;
 
-thread_local! {
-    /// Tests pick the engine explicitly (`Some(true)` = GPU if a device exists, `Some(false)` = CPU);
-    /// otherwise tests always run the CPU reference and the app uses the GPU when it can. Covers
-    /// both engines (dabs and Blend): another test starting the device must not move a test's
-    /// strokes onto the GPU behind its back.
-    static GPU_FORCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-}
-
-/// Choose the engine for this thread's strokes (tests only; `None` = the default, CPU in tests).
-#[cfg(test)]
-pub(crate) fn force_gpu_for_tests(gpu: Option<bool>) {
-    GPU_FORCED.with(|c| c.set(gpu));
-}
-
-/// May strokes use the GPU at all (a device is ready, waiting for it if it is still opening;
-/// tests only when they asked for it)?
+/// May strokes use the GPU (a device is ready, waiting for it if it is still opening)?
 pub(super) fn gpu_allowed() -> bool {
-    match GPU_FORCED.with(|c| c.get()) {
-        Some(forced) => forced && crate::gpu::is_ready(),
-        None => !cfg!(test) && crate::gpu::wait_until_ready(),
-    }
+    crate::gpu::wait_until_ready()
 }

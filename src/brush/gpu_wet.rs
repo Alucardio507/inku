@@ -1,11 +1,10 @@
 //! The Blend tool on the GPU.
 //!
-//! The whole stroke stays on the device (the CPU reference in `wet::kernels`, tests only, reads a
-//! float working region from the document for every batch instead):
+//! The whole stroke stays on the device:
 //!
 //!   * The pixels the stroke touches live in sparse, GPU-resident tile slots (`state`, three words
 //!     per pixel: the stored byte pixel and the rounding error the Blend tool remembers for it, as
-//!     two packed 16-bit pairs; the same idea as `wet::Leftovers`, but with 1/16384 of a level of
+//!     two packed 16-bit pairs; see "Leftovers" in `wet`, here with 1/16384 of a level of
 //!     precision so even the faintest smudge keeps building up). A tile is uploaded once per stroke,
 //!     the first time a stamp reads or writes it.
 //!   * The paint the brush carries (`carry`, the grid of cells) never leaves the device. Sliding it
@@ -85,7 +84,7 @@ pub(crate) const FLAG_ROTATE: u32 = 8;
 /// The carried grid is turned (`turn`: the stroke's smear follows it): cell centres and the
 /// lay-down go through its frame.
 pub(crate) const FLAG_TURNED: u32 = 16;
-/// Alpha lock: the lay-down keeps every pixel's alpha (`wet::kernels::lock_alpha`).
+/// Alpha lock: the lay-down keeps every pixel's alpha (`lock_alpha` in `gpu_wet/smudge.wgsl`).
 pub(crate) const FLAG_ALPHA_LOCK: u32 = 32;
 
 /// One entry of the per-stamp parameter table. The WGSL `Stamp` struct has exactly this layout.

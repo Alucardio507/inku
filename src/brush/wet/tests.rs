@@ -1,10 +1,9 @@
-//! Tests of the wet engine: the CPU kernels, paint carrying and its exactness, and the GPU
-//! against the CPU.
+//! Tests of the wet engine (on the GPU: they need a compute device, a software adapter will
+//! do): paint carrying, pick-up, the kinds and spaces, and their exactness.
 
 use super::*;
 use crate::tool::Tool;
 use crate::brush::preset::{BrushDirection, BrushPreset, PickFrom, SmudgeKind};
-use super::super::engine::force_gpu_for_tests;
 use super::super::stroke::Stroke;
 
 #[test]
@@ -18,18 +17,6 @@ fn pickup_rate_is_independent_of_stamp_spacing() {
     assert!(carry_share(0.8, 0.3, 0.08) > carry_share(0.3, 0.3, 0.08));
     assert_eq!(colour_share(0.0, 1.0), 0.0);
     assert!((colour_share(0.5, 1.0) - 0.5).abs() < 1e-6);
-}
-
-#[test]
-fn pickup_setting_limits_the_feathered_rim_too() {
-    assert_eq!(grid_pickup_share(0.0, 0.0), 0.0);
-    assert_eq!(grid_pickup_share(0.5, 0.0), 0.0);
-    assert_eq!(grid_pickup_share(1.0, 0.0), 0.0);
-    let pickup = 0.25;
-    assert_eq!(grid_pickup_share(0.0, pickup), 0.0);
-    assert!(grid_pickup_share(0.5, pickup) > pickup * 0.5);
-    assert!(grid_pickup_share(0.5, pickup) < grid_pickup_share(1.0, pickup));
-    assert!((grid_pickup_share(1.0, pickup) - pickup).abs() < f32::EPSILON);
 }
 
 #[test]
@@ -261,8 +248,7 @@ fn layered(top: bool) -> crate::doc::LayerStack {
 }
 
 /// One wavy stroke across `layered(top)` with the brush picking up `from`; the stack after.
-fn blend_layered(top: bool, from: PickFrom, kind: SmudgeKind, space: MixSpace, gpu: Option<bool>) -> crate::doc::LayerStack {
-    force_gpu_for_tests(gpu);
+fn blend_layered(top: bool, from: PickFrom, kind: SmudgeKind, space: MixSpace) -> crate::doc::LayerStack {
     let mut stack = layered(top);
     let mut style = blend_style(BrushPreset::default().with(|o| {
         o.wet.kind = kind;
@@ -284,7 +270,6 @@ fn blend_layered(top: bool, from: PickFrom, kind: SmudgeKind, space: MixSpace, g
     }
     s.finish(d);
     d.end_stroke();
-    force_gpu_for_tests(None);
     stack
 }
 
@@ -293,10 +278,10 @@ fn blending_on_an_empty_layer_picks_up_the_layers_below() {
     // (`Doc::pixel_at`: the selected layer alone; the stack's own `pixel_at` is the picture.)
     let alpha_at = |st: &crate::doc::LayerStack, x: i32| Doc::pixel_at(st, x, 60).to_ne_bytes()[3];
     // Only this layer: there is nothing on it to blend.
-    let alone = blend_layered(false, PickFrom::Layer, SmudgeKind::Smear, MixSpace::Standard, Some(false));
+    let alone = blend_layered(false, PickFrom::Layer, SmudgeKind::Smear, MixSpace::Standard);
     assert!((0..400).all(|x| alpha_at(&alone, x) == 0), "an empty layer stays empty");
     // From the layers below: the picture is smeared onto the empty layer.
-    let below = blend_layered(false, PickFrom::Below, SmudgeKind::Smear, MixSpace::Standard, Some(false));
+    let below = blend_layered(false, PickFrom::Below, SmudgeKind::Smear, MixSpace::Standard);
     assert!(alpha_at(&below, 150) > 150, "paint was laid on the selected layer: {}", alpha_at(&below, 150));
     // What is seen is what blending the picture itself gives (in the Standard space, where
     // laying paint on a layer above and mixing it in are the same sum).
@@ -305,7 +290,6 @@ fn blending_on_an_empty_layer_picks_up_the_layers_below() {
     let mut style = blend_style(BrushPreset::default().with(|o| o.wet.length = 0.6));
     style.default_width = 48.0;
     let mut s = Stroke::new(style);
-    force_gpu_for_tests(Some(false));
     let d: &mut Doc = &mut flat;
     d.begin_stroke();
     s.add(d, 60.0, 60.0, 1.0);
@@ -317,7 +301,6 @@ fn blending_on_an_empty_layer_picks_up_the_layers_below() {
     }
     s.finish(d);
     d.end_stroke();
-    force_gpu_for_tests(None);
     let mut worst = 0;
     for y in 0..120 {
         for x in 0..400 {
@@ -332,28 +315,15 @@ fn blending_on_an_empty_layer_picks_up_the_layers_below() {
     assert_eq!(Doc::pixel_at(&untouched, 215, 60), crate::tool::pixel(20, 40, 240, 255));
     // Every kind picks up from below (Soften blurs what is seen).
     for kind in [SmudgeKind::Mix, SmudgeKind::Soften] {
-        let st = blend_layered(false, PickFrom::Below, kind, MixSpace::Standard, Some(false));
+        let st = blend_layered(false, PickFrom::Below, kind, MixSpace::Standard);
         assert!(alpha_at(&st, 150) > 100, "{kind:?}: {}", alpha_at(&st, 150));
     }
 }
 
 #[test]
-fn a_big_blend_matches_on_both_engines() {
-    // A brush far past the grid's size (cells of 3 px): both engines carry the same grid and
-    // read the canvas with the same taps.
-    crate::gpu::initialize_async();
-    for _ in 0..100 {
-        if crate::gpu::is_ready() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    if !crate::gpu::is_ready() {
-        eprintln!("no compute device: skipping");
-        return;
-    }
-    let paint = |gpu: bool| {
-        force_gpu_for_tests(Some(gpu));
+fn a_big_blend_smears_the_picture() {
+    // A brush far past the grid's size (cells of 3 px).
+    let paint = || {
         let mut d = red_and_blue(1400, 700);
         d.fill_rect(IRect { x0: 500, y0: 0, x1: 560, y1: 80 }, crate::tool::pixel(240, 220, 30, 255));
         let mut style = blend_style(BrushPreset::default().with(|o| o.wet.length = 0.6));
@@ -368,63 +338,11 @@ fn a_big_blend_matches_on_both_engines() {
         }
         s.finish(&mut d);
         d.end_stroke();
-        force_gpu_for_tests(None);
         d
     };
-    let (cpu, gpu) = (paint(false), paint(true));
-    let (mut worst, mut total, mut n) = (0i32, 0i64, 0i64);
-    for y in 0..80 {
-        for x in 0..1400 {
-            let (a, b) = (cpu.pixel_at(x, y).to_ne_bytes(), gpu.pixel_at(x, y).to_ne_bytes());
-            for k in 0..4 {
-                let diff = (a[k] as i32 - b[k] as i32).abs();
-                worst = worst.max(diff);
-                total += diff as i64;
-                n += 1;
-            }
-        }
-    }
-    let mean = total as f64 / n as f64;
-    // (Averaging 2 taps across a cell where the GPU takes 3: mean 0.011.)
-    assert!(worst <= 3 && mean < 0.005, "worst {worst}, mean {mean:.4}");
-    let changed = (0..1400).filter(|&x| cpu.pixel_at(x, 40) != red_and_blue(1400, 700).pixel_at(x, 40)).count();
+    let d = paint();
+    let changed = (0..1400).filter(|&x| d.pixel_at(x, 40) != red_and_blue(1400, 700).pixel_at(x, 40)).count();
     assert!(changed > 300, "the stroke smeared the picture ({changed} pixels changed on its row)");
-}
-
-#[test]
-fn gpu_pickup_from_other_layers_matches_the_cpu() {
-    crate::gpu::initialize_async();
-    for _ in 0..100 {
-        if crate::gpu::is_ready() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    if !crate::gpu::is_ready() {
-        eprintln!("no compute device: skipping");
-        return;
-    }
-    for (from, top) in [(PickFrom::Below, false), (PickFrom::All, true)] {
-        for kind in SmudgeKind::ALL {
-            for space in MixSpace::ALL {
-                let cpu = blend_layered(top, from, kind, space, Some(false));
-                let gpu = blend_layered(top, from, kind, space, Some(true));
-                let (mut worst, mut total) = (0i32, 0i64);
-                for y in 0..120 {
-                    for x in 0..400 {
-                        let (a, b) = (Doc::pixel_at(&cpu, x, y).to_ne_bytes(), Doc::pixel_at(&gpu, x, y).to_ne_bytes());
-                        for k in 0..4 {
-                            let diff = (a[k] as i32 - b[k] as i32).abs();
-                            worst = worst.max(diff);
-                            total += diff as i64;
-                        }
-                    }
-                }
-                let mean = total as f64 / (400.0 * 120.0 * 4.0);
-                assert!(worst <= 12 && mean < 1.0, "{from:?} {kind:?} in {space:?}: worst {worst}, mean {mean:.3}");
-            }
-        }
-    }
 }
 
 #[test]
@@ -433,20 +351,7 @@ fn a_smear_that_turns_keeps_its_paint_where_it_was() {
     // heading (down, a quarter turn), and its carried paint turns with it. It must turn into
     // that frame once, keeping the paint where it was: else the edge it picked up would be
     // laid across the stroke.
-    for gpu in [false, true] {
-        if gpu && !crate::gpu::is_ready() {
-            crate::gpu::initialize_async();
-            for _ in 0..100 {
-                if crate::gpu::is_ready() {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-            if !crate::gpu::is_ready() {
-                continue;
-            }
-        }
-        force_gpu_for_tests(Some(gpu));
+    {
         let mut d = red_and_blue(200, 100);
         let before: Vec<u32> = (0..200).map(|x| d.pixel_at(x, 44)).collect();
         let mut st = blend_style(BrushPreset::default().with(|o| {
@@ -465,7 +370,6 @@ fn a_smear_that_turns_keeps_its_paint_where_it_was() {
         }
         s.finish(&mut d);
         d.end_stroke();
-        force_gpu_for_tests(None);
         let worst = (0..200)
             .map(|x| {
                 let (a, b) = (before[x as usize].to_ne_bytes(), d.pixel_at(x, 44).to_ne_bytes());
@@ -475,7 +379,7 @@ fn a_smear_that_turns_keeps_its_paint_where_it_was() {
             .unwrap();
         // (Smeared along itself, a straight edge stays as it is; turned the wrong way it
         // changes by about 30 levels here.)
-        assert!(worst <= 2, "gpu {gpu}: the edge stays where it was (worst change {worst})");
+        assert!(worst <= 2, "the edge stays where it was (worst change {worst})");
     }
 }
 
@@ -601,41 +505,6 @@ fn mix_rate_is_independent_of_stamp_spacing() {
 }
 
 #[test]
-fn the_recursive_blur_is_the_tapped_one() {
-    // A hard-edged, noisy picture: the two blurs agree within a few levels right beside the
-    // edge (the recursive filter's known error at a step), far less elsewhere.
-    let (w, h) = (400usize, 300usize);
-    let mut x = 0x1234_5678u32;
-    let img: Vec<[f32; 4]> = (0..w * h)
-        .map(|i| {
-            x ^= x << 13;
-            x ^= x >> 17;
-            x ^= x << 5;
-            let v = if (i % w) < 200 { 0.9 } else { 0.1 } + (x % 100) as f32 * 0.001;
-            [v, 1.0 - v, v * 0.5, 1.0]
-        })
-        .collect();
-    for sigma in [4.5f32, 8.0, 16.0, 24.0] {
-        let r = (sigma * 3.0).ceil() as usize;
-        let (mut a, mut b, mut t) = (Vec::new(), Vec::new(), Vec::new());
-        gauss_pass(&img, w, h, sigma, r, true, &mut t);
-        gauss_pass(&t, w, h, sigma, r, false, &mut a);
-        gauss_iir_pass(&img, w, h, sigma, true, &mut t);
-        gauss_iir_pass(&t, w, h, sigma, false, &mut b);
-        // Away from the picture's edges (where the two clamp a little differently).
-        let mut worst = 0.0f32;
-        for y in r..h - r {
-            for x in r..w - r {
-                for k in 0..4 {
-                    worst = worst.max((a[y * w + x][k] - b[y * w + x][k]).abs());
-                }
-            }
-        }
-        assert!(worst * 255.0 < 3.0, "sigma {sigma}: {:.2} levels apart", worst * 255.0);
-    }
-}
-
-#[test]
 fn the_soften_blur_grows_with_the_brush_and_its_setting() {
     assert!((soften_kernel(10, 0.04).0 as f64 - SOFTEN_SIGMA_MIN).abs() < 1e-6);
     assert!(soften_kernel(400, 0.04).0 > soften_kernel(200, 0.04).0);
@@ -675,23 +544,6 @@ fn a_smudge_stays_inside_the_selection() {
     }
     d.end_stroke();
     assert_eq!(d.pixel_at(150, 40), crate::tool::pixel(20, 40, 240, 255), "outside the selection nothing moved");
-}
-
-#[test]
-fn rounding_keeps_the_exact_value() {
-    for v in [[10.4, 20.5, 30.6, 40.7], [0.0, 0.0, 0.0, 0.3], [255.0, 255.0, 255.0, 255.0], [12.3, 4.9, 0.2, 13.0]] {
-        let left = quantize(v, 0.5);
-        let back = exact_pixel(left.px, left);
-        for k in 0..4 {
-            assert!((back[k] - v[k]).abs() < 0.01, "{v:?} -> {back:?}");
-        }
-        let [r, g, b, a] = left.px.to_ne_bytes();
-        assert!(r <= a && g <= a && b <= a, "colour above alpha for {v:?}");
-    }
-    // The remembered error only counts while the canvas still holds the byte it belongs to.
-    let left = quantize([10.4, 10.4, 10.4, 255.0], 0.5);
-    let other = crate::tool::pixel(11, 10, 10, 255);
-    assert_eq!(exact_pixel(other, left), [11.0, 10.0, 10.0, 255.0]);
 }
 
 #[test]
@@ -755,74 +607,6 @@ fn a_blend_does_not_depend_on_how_often_the_pointer_was_sampled() {
     for (x, (a, b)) in coarse.iter().zip(&fine).enumerate() {
         for k in 0..4 {
             assert!((a[k] as i32 - b[k] as i32).abs() <= 4, "x = {}: {a:?} vs {b:?}", x + 40);
-        }
-    }
-}
-
-#[test]
-fn gpu_blend_matches_the_cpu_reference() {
-    crate::gpu::initialize_async();
-    for _ in 0..100 {
-        if crate::gpu::is_ready() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    if !crate::gpu::is_ready() {
-        eprintln!("no compute device: skipping the GPU blend comparison");
-        return;
-    }
-    let picture = || {
-        let mut d = Doc::new(400, 120);
-        d.fill_rect(IRect { x0: 0, y0: 0, x1: 200, y1: 120 }, crate::tool::pixel(240, 30, 20, 255));
-        d.fill_rect(IRect { x0: 200, y0: 0, x1: 400, y1: 120 }, crate::tool::pixel(20, 40, 240, 255));
-        d.fill_rect(IRect { x0: 120, y0: 30, x1: 150, y1: 80 }, crate::tool::pixel(30, 200, 60, 255));
-        d.fill_rect(IRect { x0: 250, y0: 40, x1: 270, y1: 90 }, crate::tool::pixel(240, 220, 30, 255));
-        d
-    };
-    let paint = |gpu: bool, kind: SmudgeKind, space: MixSpace, colour: f64| {
-        force_gpu_for_tests(Some(gpu));
-        let mut d = picture();
-        let mut style = blend_style(BrushPreset::default().with(|o| { o.wet.kind = kind; o.wet.mix_space = space; o.wet.length = 0.6; o.wet.colour = colour }))
-            .with_color((250, 240, 40));
-        style.default_width = 48.0;
-        let mut s = Stroke::new(style);
-        d.begin_stroke();
-        s.add(&mut d, 60.0, 60.0, 1.0);
-        for i in 1..=90 {
-            let t = i as f64 / 90.0;
-            s.begin_batch();
-            s.add(&mut d, 60.0 + 280.0 * t, 60.0 + 12.0 * (t * 6.0).sin(), 1.0);
-            s.end_batch(&mut d);
-        }
-        s.finish(&mut d); // (GPU results arrive asynchronously)
-        d.end_stroke();
-        force_gpu_for_tests(None);
-        d
-    };
-    for (kind, extras) in [
-        (SmudgeKind::Smear, 0.0),
-        (SmudgeKind::Smear, 0.35),
-        (SmudgeKind::Mix, 0.0),
-        (SmudgeKind::Mix, 0.35),
-        (SmudgeKind::Soften, 0.0),
-    ] {
-        for space in MixSpace::ALL {
-            let (cpu, gpu) = (paint(false, kind, space, extras), paint(true, kind, space, extras));
-            let (mut worst, mut total, mut n) = (0i32, 0i64, 0i64);
-            for y in 0..120 {
-                for x in 0..400 {
-                    let (a, b) = (cpu.pixel_at(x, y).to_ne_bytes(), gpu.pixel_at(x, y).to_ne_bytes());
-                    for k in 0..4 {
-                        let diff = (a[k] as i32 - b[k] as i32).abs();
-                        worst = worst.max(diff);
-                        total += diff as i64;
-                        n += 1;
-                    }
-                }
-            }
-            let mean = total as f64 / n as f64;
-            assert!(worst <= 12 && mean < 1.0, "{kind:?} {extras:?} in {space:?}: worst {worst}, mean {mean:.3}");
         }
     }
 }
@@ -891,26 +675,17 @@ fn blend_showcase() {
 #[test]
 fn alpha_lock_keeps_the_layer_shape_wet() {
     // Opaque red, a half-transparent band and an empty part; a locked wet pen and a locked Blend
-    // stroke across all three change colours but never an alpha, on both engines.
-    crate::gpu::initialize_async();
-    for _ in 0..100 {
-        if crate::gpu::is_ready() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
+    // stroke across all three change colours but never an alpha.
     let start = || {
         let mut d = Doc::new(240, 60);
         d.fill_rect(IRect { x0: 0, y0: 0, x1: 100, y1: 60 }, crate::tool::pixel(240, 30, 20, 255));
-        d.fill_rect(IRect { x0: 100, y0: 0, x1: 160, y1: 60 }, crate::blend::pack_at([10.0, 20.0, 60.0, 128.0], 0.5));
+        d.fill_rect(IRect { x0: 100, y0: 0, x1: 160, y1: 60 }, crate::tool::pixel(10, 20, 60, 128));
         d
     };
     let lock = |o: &mut BrushPreset| o.ink.alpha_lock = crate::blend::AlphaLock::On;
     let styles = [wet_pen(lock), blend_style(BrushPreset::default().with(lock))];
-    let engines: &[bool] = if crate::gpu::is_ready() { &[false, true] } else { &[false] };
-    for &gpu in engines {
+    {
         for (which, style) in ["wet pen", "blend"].iter().zip(&styles) {
-            force_gpu_for_tests(Some(gpu));
             let mut d = start();
             let mut s = Stroke::new(*style);
             d.begin_stroke();
@@ -919,17 +694,16 @@ fn alpha_lock_keeps_the_layer_shape_wet() {
             }
             s.finish(&mut d);
             d.end_stroke();
-            force_gpu_for_tests(None);
             let before = start();
             let mut changed = 0;
             for y in 0..60 {
                 for x in 0..240 {
                     let (a, b) = (before.pixel_at(x, y).to_ne_bytes(), d.pixel_at(x, y).to_ne_bytes());
-                    assert_eq!(a[3], b[3], "alpha at ({x}, {y}) changed (gpu {gpu}, {which})");
+                    assert_eq!(a[3], b[3], "alpha at ({x}, {y}) changed ({which})");
                     changed += (a != b) as i32;
                 }
             }
-            assert!(changed > 500, "the stroke painted (gpu {gpu}, {which}): {changed} pixels");
+            assert!(changed > 500, "the stroke painted ({which}): {changed} pixels");
         }
     }
 }

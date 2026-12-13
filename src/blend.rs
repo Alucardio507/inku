@@ -1,11 +1,11 @@
 //! The pixel maths of the brush engines: blend modes, the alpha lock and quantising (the colour
-//! spaces the Blend tool mixes in are in `brush::mix`). The GPU kernels run them (the WGSL in
-//! `brush::gpu_ink` and `THRESHOLD_WGSL`); the CPU twins in `kernels` are their test reference.
+//! spaces the Blend tool mixes in are in `brush::mix`). They are written in WGSL (in
+//! `brush::gpu_ink` and `THRESHOLD_WGSL`); this module names them and describes the maths.
 //!
 //! Conventions
 //!   * Pixels are premultiplied RGBA bytes, packed in a native-endian `u32` (see `tool::pixel`).
 //!   * Kernels work in `f32` on the 0..=255 scale (so a byte round-trips exactly) and only
-//!     quantise once, at the very end, in `pack`.
+//!     quantise once, at the very end.
 //!   * Blend modes follow the W3C "Compositing and Blending" formulas, computed on the colours as
 //!     stored (sRGB-encoded), which is what Photoshop, Krita, Clip Studio and Procreate do. A
 //!     brush blends with the *layer it paints on*.
@@ -203,156 +203,12 @@ impl AlphaLock {
     }
 }
 
-// The CPU kernels (blend functions, `Paint`, quantising) are the reference the GPU's WGSL is
-// tested against: `kernels`, tests only.
-#[cfg(test)]
-mod kernels;
-#[cfg(test)]
-pub use kernels::*;
-
 /// `threshold` for the GPU kernels.
 pub const THRESHOLD_WGSL: &str = include_str!("blend/threshold.wgsl");
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn pack(v: [f32; 4]) -> u32 {
-        pack_at(v, 0.5)
-    }
-
-    fn px(r: u8, g: u8, b: u8, a: u8) -> u32 {
-        u32::from_ne_bytes([r, g, b, a])
-    }
-
-    fn close(got: [f32; 4], want: [f32; 4], what: &str) {
-        for i in 0..4 {
-            assert!((got[i] - want[i]).abs() < 0.02, "{what}: channel {i}: got {got:?}, want {want:?}");
-        }
-    }
-
-    /// Reference values from an independent implementation of the W3C formulas (ink = (40, 160, 220)
-    /// at 75% opacity, over an opaque, a translucent and a blank pixel).
-    #[test]
-    fn modes_match_the_w3c_formulas() {
-        let opaque = px(200, 100, 50, 255);
-        let glass = px(60, 30, 90, 120);
-        let ink = px(40, 160, 220, 255);
-        let cases: [(BlendMode, [f32; 4], [f32; 4]); 14] = [
-            (BlendMode::Normal, [80.0, 145.0, 177.5, 255.0], [45.0, 127.5, 187.5, 221.25]),
-            (BlendMode::Multiply, [73.529, 72.059, 44.853, 255.0], [37.941, 85.147, 168.088, 221.25]),
-            (BlendMode::Screen, [206.471, 172.941, 182.647, 255.0], [82.941, 135.882, 196.765, 221.25]),
-            (BlendMode::Overlay, [171.691, 119.118, 77.206, 255.0], [45.0, 99.265, 193.676, 221.25]),
-            (BlendMode::SoftLight, [177.797, 111.411, 84.339, 255.0], [60.441, 99.265, 184.929, 221.25]),
-            (BlendMode::HardLight, [97.059, 129.632, 161.544, 255.0], [45.0, 110.735, 193.676, 221.25]),
-            (BlendMode::Darken, [80.0, 100.0, 50.0, 255.0], [45.0, 93.529, 177.353, 221.25]),
-            (BlendMode::Lighten, [200.0, 145.0, 177.5, 255.0], [75.882, 127.5, 187.5, 221.25]),
-            (BlendMode::ColorDodge, [227.907, 216.25, 203.75, 255.0], [84.254, 131.424, 199.853, 221.25]),
-            (BlendMode::ColorBurn, [50.0, 30.977, 25.540, 255.0], [30.882, 71.029, 173.773, 221.25]),
-            (BlendMode::LinearBurn, [50.0, 28.75, 23.75, 255.0], [30.882, 71.029, 165.0, 221.25]),
-            (BlendMode::Add, [230.0, 216.25, 203.75, 255.0], [90.0, 150.0, 199.853, 221.25]),
-            (BlendMode::Difference, [170.0, 70.0, 140.0, 255.0], [61.765, 105.0, 120.0, 221.25]),
-            (BlendMode::Exclusion, [182.941, 125.882, 150.294, 255.0], [75.882, 121.765, 138.529, 221.25]),
-        ];
-        for (mode, on_opaque, on_glass) in cases {
-            let paint = Paint::new(mode, ink, false);
-            close(paint.over(opaque, 0.75), on_opaque, &format!("{mode:?} over opaque"));
-            close(paint.over(glass, 0.75), on_glass, &format!("{mode:?} over translucent"));
-            // Over nothing every mode is just the ink.
-            close(paint.over(0, 0.75), [30.0, 120.0, 165.0, 191.25], &format!("{mode:?} over blank"));
-        }
-    }
-
-    #[test]
-    fn non_separable_modes_match_the_w3c_formulas() {
-        let opaque = px(200, 100, 50, 255);
-        let glass = px(60, 30, 90, 120);
-        let ink = px(40, 160, 220, 255);
-        let cases: [(BlendMode, [f32; 4], [f32; 4]); 4] = [
-            (BlendMode::Hue, [86.750, 136.750, 161.750, 255.0], [42.432, 112.579, 166.403, 221.25]),
-            (BlendMode::Saturation, [211.325, 96.325, 38.825, 255.0], [80.329, 88.712, 191.065, 221.25]),
-            (BlendMode::Color, [75.425, 140.425, 172.925, 255.0], [33.106, 115.606, 175.606, 221.25]),
-            (BlendMode::Luminosity, [204.575, 104.575, 54.575, 255.0], [87.776, 105.424, 189.247, 221.25]),
-        ];
-        for (mode, on_opaque, on_glass) in cases {
-            let paint = Paint::new(mode, ink, false);
-            close(paint.over(opaque, 0.75), on_opaque, &format!("{mode:?} over opaque"));
-            close(paint.over(glass, 0.75), on_glass, &format!("{mode:?} over translucent"));
-        }
-    }
-
-    #[test]
-    fn behind_lock_alpha_and_erase() {
-        let opaque = px(200, 100, 50, 255);
-        let glass = px(60, 30, 90, 120);
-        let ink = px(40, 160, 220, 255);
-        let behind = Paint::new(BlendMode::Behind, ink, false);
-        close(behind.over(opaque, 0.75), [200.0, 100.0, 50.0, 255.0], "behind opaque: nothing shows");
-        close(behind.over(glass, 0.75), [75.882, 93.529, 177.353, 221.25], "behind translucent");
-        close(behind.over(0, 0.75), [30.0, 120.0, 165.0, 191.25], "behind blank");
-        let lock = Paint::new(BlendMode::Normal, ink, false).with_lock(AlphaLock::On);
-        close(lock.over(opaque, 0.75), [80.0, 145.0, 177.5, 255.0], "lock alpha opaque");
-        close(lock.over(glass, 0.75), [29.118, 63.971, 100.147, 120.0], "lock alpha translucent");
-        close(lock.over(0, 0.75), [0.0; 4], "lock alpha never paints on blank");
-        let multiply = Paint::new(BlendMode::Multiply, ink, false);
-        let opaque_mul = multiply.over(opaque, 0.75);
-        close(multiply.with_lock(AlphaLock::On).over(opaque, 0.75), opaque_mul, "lock alpha keeps the mode on opaque paint");
-        close(Paint::new(BlendMode::Behind, ink, false).with_lock(AlphaLock::On).over(glass, 0.75), [60.0, 30.0, 90.0, 120.0], "behind under lock adds nothing");
-        let reverse = Paint::new(BlendMode::Normal, ink, false).with_lock(AlphaLock::Inverse);
-        close(reverse.over(opaque, 0.75), [200.0, 100.0, 50.0, 255.0], "reverse lock leaves paint alone");
-        close(reverse.over(0, 0.75), [30.0, 120.0, 165.0, 191.25], "reverse lock paints blank paper");
-        let e = 1.0 - 120.0 / 255.0;
-        let w = 0.75 * e;
-        close(reverse.over(glass, 0.75), [60.0 * (1.0 - w) + 40.0 * w, 30.0 * (1.0 - w) + 160.0 * w, 90.0 * (1.0 - w) + 220.0 * w, 120.0 * (1.0 - w) + 255.0 * w], "reverse lock: as far as it is empty");
-        let direct = Paint::new(BlendMode::Normal, ink, true).with_lock(AlphaLock::Inverse);
-        close(direct.over(opaque, 0.75), [200.0, 100.0, 50.0, 255.0], "direct reverse lock never wipes paint");
-        let rub = Paint::new(BlendMode::Normal, 0, false).with_lock(AlphaLock::On);
-        close(rub.over(opaque, 0.75), [50.0, 25.0, 12.5, 63.75], "the eraser ignores the lock");
-        let erase = Paint::new(BlendMode::Normal, 0, false);
-        close(erase.over(opaque, 0.75), [50.0, 25.0, 12.5, 63.75], "erase");
-        close(erase.over(0, 0.75), [0.0; 4], "erase blank");
-    }
-
-    #[test]
-    fn full_opacity_is_exactly_the_ink_and_zero_opacity_changes_nothing() {
-        let under = px(200, 100, 50, 255);
-        let ink = px(18, 18, 20, 255);
-        for mode in BlendMode::ALL {
-            for lock in AlphaLock::ALL {
-                let paint = Paint::new(mode, ink, false).with_lock(lock);
-                let none = paint.over(under, 0.0);
-                assert_eq!(pack(none), under, "{mode:?} {lock:?}: opacity 0 must be a no-op");
-            }
-        }
-        let normal = Paint::new(BlendMode::Normal, ink, false);
-        for t in [0.0, 0.3, 0.99998] {
-            assert_eq!(pack(normal.over(under, 1.0)), ink, "solid ink, threshold {t}");
-            assert_eq!(pack(normal.over(0, 1.0)), ink);
-        }
-    }
-
-    #[test]
-    fn direct_opacity_sets_and_caps_like_the_old_engine() {
-        let ink = px(20, 40, 60, 255);
-        let pen = Paint::new(BlendMode::Normal, ink, true);
-        let once = pack(pen.over(0, 0.5));
-        assert_eq!(pack(pen.over(once, 0.5)), once, "painting again changes nothing");
-        assert_eq!(pack(pen.over(ink, 0.5)), once, "it sets, it does not mix");
-        let eraser = Paint::new(BlendMode::Normal, 0, true);
-        let erased = pack(eraser.over(ink, 0.5));
-        assert_eq!(erased.to_ne_bytes()[3], 128);
-        assert_eq!(pack(eraser.over(erased, 0.5)), erased, "erasing again takes no more");
-    }
-
-    #[test]
-    fn pack_rounds_to_nearest_and_keeps_colour_below_alpha() {
-        assert_eq!(pack([100.49, 0.0, 0.0, 255.0]).to_ne_bytes()[0], 100);
-        assert_eq!(pack([100.5, 0.0, 0.0, 255.0]).to_ne_bytes()[0], 101);
-        let [r, g, b, a] = pack([37.6, 37.6, 37.6, 37.6]).to_ne_bytes();
-        assert!(r <= a && g <= a && b <= a);
-        assert_eq!(pack([0.3, 0.3, 0.3, 0.3]), 0);
-        assert_eq!(pack([0.0, 0.0, 0.0, 0.7]).to_ne_bytes()[3], 1);
-    }
 
     #[test]
     fn mode_keys_are_unique_and_round_trip() {
@@ -361,24 +217,5 @@ mod tests {
             assert_eq!(mode.index(), i);
         }
         assert_eq!(BlendMode::from_key("nonsense"), None);
-    }
-
-    #[test]
-    fn thresholds_are_spread_evenly_over_strokes_and_space() {
-        // At one pixel, over successive strokes: every 16th of the range gets its share.
-        for (x, y) in [(0, 0), (17, 3), (1000, 777)] {
-            let mut bins = [0; 16];
-            for seed in 0..1600u32 {
-                let t = threshold(x, y, seed);
-                assert!((1.0 / 64.0..=63.0 / 64.0).contains(&t), "{t}");
-                bins[((t - 1.0 / 64.0) / (31.0 / 32.0) * 16.0).min(15.0) as usize] += 1;
-            }
-            assert!(bins.iter().all(|&n| (90..=110).contains(&n)), "({x}, {y}): {bins:?}");
-        }
-        // Over an area, in one stroke: the mean is a half, so a flat fraction rounds right.
-        let ts: Vec<f32> = (0..64).flat_map(|y| (0..64).map(move |x| threshold(x, y, 5))).collect();
-        let mean = ts.iter().sum::<f32>() / ts.len() as f32;
-        assert!((mean - 0.5).abs() < 0.01, "{mean}");
-        assert_eq!(pack_at([10.0, 20.0, 30.0, 255.0], 1.0 / 64.0), pack_at([10.0, 20.0, 30.0, 255.0], 63.0 / 64.0), "whole levels stay put");
     }
 }

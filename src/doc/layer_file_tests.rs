@@ -94,11 +94,13 @@ fn the_layers_around_a_brush_are_flattened_as_the_canvas_shows_them() {
     let (below, above, opacity) = stack.layers_around();
     assert_eq!((below.len(), above.len(), opacity), (1, 1, 1.0));
     let src = crate::brush::source::PickupSource::new(300, 300, below, above, opacity);
-    let (mut b, mut a) = (vec![0; 4], vec![0; 4]);
-    src.read_row(10, 298, &mut b, &mut a);
+    let tile = crate::doc::TILE;
+    let (Some(bt), Some(at)) = src.tile(298 / tile, 10 / tile) else { panic!("both pictures have the tile") };
+    let at_px = (10 % tile * tile + 298 % tile) as usize;
+    let (b, a) = ([bt[at_px]], [at[at_px]]);
     assert_eq!(b[0], px(255, 0, 0, 255));
     assert_eq!(a[0], px(0, 0, 64, 64), "the top layer at half opacity");
-    assert_eq!((b[2], a[2]), (0, 0), "off the canvas is blank");
+    assert_eq!(src.tile(300 / tile + 1, 0), (None, None), "off the canvas is blank");
     // The same as the stack's own flattening (only the selected layer, blank here, between).
     let shown = stack.sample_area(1, 1, 1, |_, _| (5.0, 5.0));
     let mut over = [0u32; 4];

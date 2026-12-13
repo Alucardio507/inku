@@ -15,8 +15,7 @@ gtk4 = { version = "0.11", features = ["v4_16"] }
 jpegxl-rs = "0.17"
 # One bounded process-wide pool shared by document kernels and effects.
 rayon = "1.10"
-# GPU brush compute (Vulkan / Metal / D3D12 / GLES where available). The brush engine
-# automatically falls back to its CPU kernels when no hardware adapter can be opened.
+# GPU compute (Vulkan / Metal / D3D12 / GLES where available; a software adapter without a GPU).
 wgpu = { version = "30.0.2", features = ["wgsl"] }
 bytemuck = { version = "1.25", features = ["derive"] }
 # Raw Vulkan, the same version wgpu-hal uses: the GPU canvas allocates its dmabuf-exportable output
