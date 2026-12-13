@@ -7,8 +7,8 @@
 //!     pixels the step adds. Gap-free and the same however the stroke is sampled.
 //!   * Stamps: every other brush is stamped along the path (see "The stamps" below).
 //!
-//! Both raise the same stroke alpha and are repainted the same way, by the GPU kernel or by its
-//! CPU reference twin, so a stroke may move to the GPU mid-way without a seam.
+//! Both raise the same stroke alpha and are repainted the same way by the GPU kernel (`cpu` is
+//! its reference twin, tests only).
 //!
 //! GPU strokes keep their stroke alpha and pre-stroke pixels resident on the device (see `gpu_ink.rs`):
 //! a pointer event's dabs are planned into compact chunks, tiles are uploaded once per stroke, and
@@ -35,7 +35,6 @@ use super::engine::{gpu_allowed, Engine, MAX_STAMPS_PER_SEGMENT};
 use super::dynamics::Sample;
 use super::tip::*;
 use crate::{
-    blend::{pack_at, threshold, Paint},
     brush::preset::{BrushDirection, DEFAULT_SPACING},
     brush::program::BrushProgram,
     doc::{Doc, TILE},
@@ -71,32 +70,25 @@ pub(super) struct Dabs {
     h: i32,
     /// Canvas size in tiles.
     tw: i32,
-    /// The stroke alpha (0..=65535) of every pixel, in tiles of `TILE` x `TILE`, allocated where
-    /// the stroke goes.
-    acc: Vec<Option<Box<[u16]>>>,
     last: Option<Dab>,
     /// Distance along the path from the last stamp to where the next one goes.
     remain: f64,
-    mask: Option<Mask>,
     /// Per-stamp build-up table: `1 - (1 - a)^k` for `a` in 0..=1 (1024 steps).
     flow_lut: Vec<f32>,
     /// Bits of the spacing `flow_lut` was made for.
     lut_key: u64,
     /// Which way the footprint points (follow the stroke, or random).
     turning: Turning,
-    // Scratch, reused so a stamp allocates nothing.
-    cov: Vec<f32>,
-    alpha: Vec<f32>,
-    row_span: Vec<(i32, i32)>,
-    base: Vec<u32>,
-    out: Vec<u32>,
+    /// The CPU reference kernels' state (tests that did not ask for the GPU).
+    #[cfg(test)]
+    cpu: cpu::Reference,
     /// Canvas height in tiles.
     th: i32,
     /// Per-stroke GPU engine (device and masks are shared process-wide; stroke alpha lives here).
     pub(super) gpu: Option<crate::brush::gpu_ink::GpuBrushEngine>,
     /// Hand GPU results to the canvas on the GPU too (see `Stroke::set_gpu_capture`).
     gpu_capture: bool,
-    /// Set after a GPU failure: the rest of the stroke stays on the CPU kernels.
+    /// Set when there is no GPU engine or it failed: the rest of the stroke draws nothing.
     gpu_failed: bool,
     /// Footprints generated so far and not yet stamped, and the rows of their sweeps.
     batch: Vec<Footprint>,
@@ -128,18 +120,13 @@ impl Dabs {
             w,
             h,
             tw,
-            acc: (0..(tw.max(0) * th.max(0))).map(|_| None).collect(),
             last: None,
             remain: 0.0,
-            mask: None,
             flow_lut: Vec::new(),
             lut_key: 0,
             turning: Turning::new(),
-            cov: Vec::new(),
-            alpha: Vec::new(),
-            row_span: Vec::new(),
-            base: Vec::new(),
-            out: Vec::new(),
+            #[cfg(test)]
+            cpu: cpu::Reference::new(w, h),
             th,
             gpu: None,
             gpu_capture: false,
@@ -311,32 +298,36 @@ impl Dabs {
         self.sweep_rows.clear();
     }
 
-    /// Stamp a run of dabs: on the GPU when a device is ready, otherwise (or if the device fails)
-    /// with the reference CPU kernel.
-    ///
-    /// Once a stroke owns a GPU engine, every later dab goes to it: the stroke alpha then lives on
-    /// the GPU only, so mixing in CPU stamps would let the two diverge. A stroke begun on the CPU
-    /// (the device was not ready yet) is seeded from the CPU alpha tile by tile.
+    /// Stamp a run of dabs on the GPU. Without a device (or after it failed) nothing is drawn;
+    /// tests that did not ask for the GPU stamp with the CPU reference kernels instead.
     fn stamp_batch(&mut self, doc: &mut Doc, st: &BrushProgram, dabs: &[Footprint]) {
-        if dabs.is_empty() {
+        if dabs.is_empty() || self.gpu_failed {
             return;
         }
         self.ensure_flow_lut(st);
-        if self.gpu.is_none() && !self.gpu_failed && gpu_allowed() && dabs.iter().any(Footprint::paints) {
-            self.gpu = crate::brush::gpu_ink::GpuBrushEngine::try_new(self.tw as u32, self.th as u32);
-            if let Some(engine) = self.gpu.as_mut() {
-                engine.set_capture(self.gpu_capture);
+        if self.gpu.is_none() && dabs.iter().any(Footprint::paints) {
+            if gpu_allowed() {
+                self.gpu = crate::brush::gpu_ink::GpuBrushEngine::try_new(self.tw as u32, self.th as u32);
+            }
+            match self.gpu.as_mut() {
+                Some(engine) => engine.set_capture(self.gpu_capture),
+                None if !cfg!(test) => {
+                    crate::log::warn("no GPU brush engine; the stroke draws nothing");
+                    self.gpu_failed = true;
+                    return;
+                }
+                None => {}
             }
         }
-        if self.gpu.is_some() && self.stamp_gpu(doc, st, dabs) {
-            return;
-        }
-        // Compatibility path (no device yet, or a GPU failure): the reference kernel
-        // with all existing shape, flow, blend and dithering behaviour.
-        for &f in dabs {
-            match f {
-                Footprint::Stamp(dab) => self.stamp_cpu(doc, st, dab),
-                Footprint::Sweep { rect, first, .. } => self.sweep_cpu(doc, st, rect, first),
+        if self.gpu.is_some() {
+            self.stamp_gpu(doc, st, dabs);
+        } else {
+            #[cfg(test)]
+            for &f in dabs {
+                match f {
+                    Footprint::Stamp(dab) => self.cpu.stamp(doc, st, dab, &self.flow_lut),
+                    Footprint::Sweep { rect, first, .. } => self.cpu.sweep(doc, st, rect, &self.sweep_rows[first..]),
+                }
             }
         }
     }
@@ -365,7 +356,7 @@ impl Engine for Dabs {
     }
 
     /// Write finished GPU results into the document. If the device fails while collecting, the
-    /// stroke carries on on the CPU.
+    /// stroke ends there.
     fn collect(&mut self, doc: &mut Doc, mode: crate::gpu_readback::Collect) -> bool {
         let Some(mut engine) = self.gpu.take() else { return false };
         let mut wrote = false;
@@ -404,6 +395,7 @@ impl Engine for Dabs {
     }
 }
 
+#[cfg(test)]
 mod cpu;
 mod gpu;
 #[cfg(test)]

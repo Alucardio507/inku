@@ -100,7 +100,7 @@ pub(crate) struct GpuContext {
     pub(crate) queue: wgpu::Queue,
     /// The brush kernels and what strokes share (see `brush::gpu_ink`).
     pub(crate) brush: crate::brush::gpu_ink::Pipelines,
-    /// The Blend tool's compute pipelines (None if they failed to build: the CPU engine is used).
+    /// The Blend tool's compute pipelines (None if they failed to build: Blend strokes draw nothing).
     pub(crate) smudge: Option<crate::brush::gpu_wet::Pipelines>,
     /// The canvas mip filters (see `gpu_mip`).
     pub(crate) mips: crate::gpu_mip::Pipelines,

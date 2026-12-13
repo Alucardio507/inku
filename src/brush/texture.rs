@@ -1,7 +1,7 @@
 //! Brush textures: the built-in tip images (`TipShape`) and the paper grain.
 //!
-//! Both are 8-bit images made here, deterministically, once per process: the CPU engine samples
-//! them directly and the GPU kernel gets the very same bytes (`gpu_ink`), so the two agree. The
+//! Both are 8-bit images made here, deterministically, once per process: the GPU kernels get the
+//! bytes (`gpu_ink`) and the CPU reference (tests) samples the same ones, so the two agree. The
 //! sampling below is written in f32 to match the shader's arithmetic.
 //!
 //!   * A tip image is the footprint of an image brush, over the footprint square (-1..=1 both
@@ -84,6 +84,7 @@ pub fn sample_tip(img: &[u8], u: f32, v: f32) -> f32 {
 
 /// What the grain leaves of a stamp's coverage at canvas pixel (x, y): 1 where the paper's
 /// tooth stands up, down to `1 - strength` in its hollows. `inv_scale` is 1 / texel size (px).
+#[cfg(test)]
 #[inline]
 pub fn grain_factor(x: i32, y: i32, strength: f32, inv_scale: f32) -> f32 {
     if strength <= 0.0 {
@@ -94,6 +95,7 @@ pub fn grain_factor(x: i32, y: i32, strength: f32, inv_scale: f32) -> f32 {
 }
 
 /// The grain at texel position (x, y), bilinear, wrapping: 0..=1.
+#[cfg(test)]
 #[inline]
 fn sample_grain(x: f32, y: f32) -> f32 {
     let g = grain();

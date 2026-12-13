@@ -8,7 +8,7 @@ Every hand-written line must change what an agent does; keep each short. No note
 - Before editing, inspect `head -20` for the file's `//!` header; preserve/update it when the file's purpose changes.
 - Files over ~800L: `grep -n "fn name"`, then read a line range. Never cat them.
 - `gtk` tag = needs GTK. Untagged = GTK-free (`gpu*` still need a GPU device). Tests are inline `#[cfg(test)]`, no tests/ dir.
-- Direction: GPU only. New features get no CPU twin. Existing twins are legacy: keep them matching while they exist (tests compare them), and shrink each towards a test reference or remove it when the work allows. Twins: gpu_fx↔effects, brush/gpu_ink↔brush/ink/cpu (dabs), brush/gpu_wet↔brush/wet, gpu_mip↔render::downsample_tile (bit-exact), WGSL in `blend.rs` and `brush/pigment.rs`.
+- Direction: GPU only. New features get no CPU twin. Existing twins are legacy: keep them matching while they exist (tests compare them), and shrink each towards a test reference or remove it when the work allows. Runtime twins: gpu_fx↔effects, gpu_mip↔render::downsample_tile (bit-exact). Test-only references (`#[cfg(test)]`, the app never runs them): brush/gpu_ink↔brush/ink/cpu, brush/gpu_wet↔brush/wet/kernels, WGSL↔`blend/kernels.rs`; also WGSL in `brush/pigment.rs`. No device = strokes draw nothing (a software adapter is accepted).
 - WGSL and CSS live in `.wgsl` / `.css` files beside the module that loads them (`src/gpu_fx/*.wgsl` for `gpu_fx/mod.rs`), via `include_str!`; WGSL fragments are concatenated, so each ends with a newline.
 - Build/test: `cargo build`, `cargo test`, `cargo clippy --all-targets` (kept at 0 warnings; dev is opt-level 3). Needs GTK >= 4.16 + libjxl (Nix `flake.nix`).
 - Brush golden failure after an intended pixel change: `INKU_GOLDEN_PNG=dir` writes the pictures to review, then `INKU_BLESS=1 cargo test brush::golden` re-records. Other test flags: `INKU_SHOWCASE=out.png` (ignored wet showcase test), `INKU_FX_TEST_VERBOSE`.
@@ -31,13 +31,14 @@ bench/mod.rs ~550L gtk Scripted benchmark: drives the real canvas on the real fr
 bench/report.rs ~450L gtk Results: finishing a scenario (its numbers, checks and screenshots)
 bench/scenarios.rs ~350L gtk The scenarios: what each one does (its actions over time), their
 bench_stats.rs ~1050L Benchmark results as data (GTK-free): the `results.tsv` the scripted
-blend.rs ~650L The pixel maths of the brush engines: blend modes, the alpha lock
+blend/kernels.rs ~300L The CPU reference of the brush pixel maths (tests only; see the parent
+blend.rs ~400L The pixel maths of the brush engines: blend modes, the alpha lock
 brush/dynamics.rs ~500L Brush dynamics: what the pen does (sensors) shaping what the brush does
 brush/engine.rs ~100L The engines a stroke draws with, behind one interface (`Engine`)
 brush/golden.rs ~350L gtk Brush reference pictures: the safety net for reworking the brush
-brush/gpu_ink.rs ~900L GPU brush rasterisation and compositing
+brush/gpu_ink.rs ~850L GPU brush rasterisation and compositing
 brush/gpu_wet.rs ~650L The Blend tool on the GPU
-brush/ink/cpu.rs ~200L The ink engine's CPU reference kernels: a stamp and a sweep raised into
+brush/ink/cpu.rs ~200L The ink engine's CPU reference kernels (tests only): a stamp
 brush/ink/gpu.rs ~200L The ink engine on the GPU: handing a stroke's stamps and sweeps
 brush/ink/mod.rs ~400L The ink engine: every brush but the Blend tool, on one raster path
 brush/ink/tests.rs ~400L Tests of the ink engine: coverage, flow and opacity, blend modes, gaps
@@ -60,11 +61,11 @@ brush/program.rs ~500L A brush compiled for a stroke: the tool, its preset, size
 brush/source.rs ~150L What the wet engine picks paint up from when that is more than
 brush/stroke.rs ~250L A stroke in progress: the one object the canvas talks to (`add_pen`
 brush/texture.rs ~300L Brush textures: the built-in tip images (`TipShape`) and the paper grain
-brush/tip.rs ~450L The brush footprint: which pixels one stamp covers and how much
-brush/wet/gpu.rs ~300L The wet engine on the GPU: when a stroke goes there, planning
-brush/wet/kernels.rs ~250L The wet engine's CPU reference kernels: sampling, the Gaussian soften
-brush/wet/mod.rs ~550L The wet engine (`Smudge`): the Blend tool's, and the pen's with wet ink
-brush/wet/paint.rs ~650L The paint the brush carries on the CPU: picking it up, turning
+brush/tip.rs ~500L The brush footprint: which pixels one stamp covers and how much
+brush/wet/gpu.rs ~250L The wet engine on the GPU: when a stroke goes there, planning
+brush/wet/kernels.rs ~900L The wet engine's CPU reference (tests only; the GPU engine must match
+brush/wet/mod.rs ~450L The wet engine (`Smudge`): the Blend tool's, and the pen's with wet ink
+brush/wet/paint.rs ~200L The paint the brush carries, the parts decided on the CPU for the GPU
 brush/wet/tests.rs ~950L gtk Tests of the wet engine: the CPU kernels, paint carrying
 calc.rs ~150L A tiny calculator for number fields (as in Krita): type `1024*2`
 canvas/bench_hooks.rs ~200L gtk Hooks the scripted benchmark (`crate::bench`) drives the canvas through

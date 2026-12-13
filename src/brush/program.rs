@@ -199,8 +199,7 @@ impl BrushProgram {
         s
     }
 
-    /// Is this the original brush (a hard square at a fixed opacity)? The CPU fallback can draw
-    /// it with the fast exact square engine; when available, large instances use GPU dabs first.
+    /// Is this the original brush (a hard square at a fixed opacity)?
     pub fn is_plain_square(&self) -> bool {
         !self.blend && self.roundness <= 0.0 && self.hardness >= 1.0 && !self.dynamics.opacity.enabled && !self.turns() && self.swept()
     }

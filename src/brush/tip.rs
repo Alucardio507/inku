@@ -207,6 +207,7 @@ pub(super) fn mask_dim(size: i32) -> i32 {
 }
 
 /// Coverage samples at the centres of a normalized, supersampled mask.
+#[cfg(test)]
 pub(super) fn build_mask(dim: i32, roundness: f64, hardness: f64) -> Vec<u8> {
     let half = dim as f64 * 0.5;
     let mut cov = vec![0u8; dim as usize * dim as usize];
@@ -223,6 +224,7 @@ pub(super) fn build_mask(dim: i32, roundness: f64, hardness: f64) -> Vec<u8> {
 
 /// Bilinear mask lookup. Samples beyond the mask are transparent, which antialiases the outer
 /// edge when the brush centre falls between canvas pixels.
+#[cfg(test)]
 pub(super) fn sample_mask(mask: &[u8], dim: i32, x: f64, y: f64) -> u8 {
     let (x0, y0) = (x.floor() as i32, y.floor() as i32);
     let (tx, ty) = ((x - x0 as f64) as f32, (y - y0 as f64) as f32);
@@ -243,6 +245,7 @@ pub(super) fn sample_mask(mask: &[u8], dim: i32, x: f64, y: f64) -> u8 {
 }
 
 /// A cached supersampled coverage mask for one unturned, non-circular shape.
+#[cfg(test)]
 pub(super) struct Mask {
     pub(super) dim: i32,
     pub(super) roundness: f64,
@@ -254,6 +257,7 @@ pub(super) struct Mask {
 /// by row into `out`. A circle is computed exactly from the distance to its centre, with a
 /// one-pixel antialiased rim when hard, so it is right at any subpixel position and costs no
 /// mask. Other shapes come from the cached mask, or (turned) from four samples per pixel.
+#[cfg(test)]
 pub(super) fn coverage(st: &BrushProgram, d: &Dab, size: i32, r: IRect, mask: &mut Option<Mask>, out: &mut Vec<f32>) {
     let bw = (r.x1 - r.x0).max(0) as usize;
     let bh = (r.y1 - r.y0).max(0) as usize;

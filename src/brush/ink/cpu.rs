@@ -1,11 +1,48 @@
-//! The ink engine's CPU reference kernels: a stamp and a sweep raised into the stroke alpha and
-//! repainted from the pixels the stroke began on. Legacy twins of `gpu_ink`, kept matching it
-//! (small brushes, no device, a GPU failure, and the tests compare them).
+//! The ink engine's CPU reference kernels (tests only): a stamp and a sweep raised into the
+//! stroke alpha and repainted from the pixels the stroke began on. Twins of `gpu_ink`, kept
+//! matching it: the tests compare them.
 
 use super::*;
+use crate::blend::{pack_at, threshold, Paint};
 
-impl Dabs {
-    pub(super) fn stamp_cpu(&mut self, doc: &mut Doc, st: &BrushProgram, d: Dab) {
+/// The CPU reference's state for one stroke.
+pub(super) struct Reference {
+    w: i32,
+    h: i32,
+    /// Canvas width in tiles.
+    tw: i32,
+    /// The stroke alpha (0..=65535) of every pixel, in tiles of `TILE` x `TILE`, allocated where
+    /// the stroke goes.
+    acc: Vec<Option<Box<[u16]>>>,
+    mask: Option<Mask>,
+    // Scratch, reused so a stamp allocates nothing.
+    cov: Vec<f32>,
+    alpha: Vec<f32>,
+    row_span: Vec<(i32, i32)>,
+    base: Vec<u32>,
+    out: Vec<u32>,
+}
+
+impl Reference {
+    pub(super) fn new(w: i32, h: i32) -> Self {
+        let tw = (w + TILE - 1) / TILE;
+        let th = (h + TILE - 1) / TILE;
+        Reference {
+            w,
+            h,
+            tw,
+            acc: (0..(tw.max(0) * th.max(0))).map(|_| None).collect(),
+            mask: None,
+            cov: Vec::new(),
+            alpha: Vec::new(),
+            row_span: Vec::new(),
+            base: Vec::new(),
+            out: Vec::new(),
+        }
+    }
+
+    /// A stamp; `flow_lut` is the stroke's build-up table (`Dabs::ensure_flow_lut`).
+    pub(super) fn stamp(&mut self, doc: &mut Doc, st: &BrushProgram, d: Dab, flow_lut: &[f32]) {
         let size = brush_px(d.size);
         let half = size as f64 * 0.5;
         let strength = d.strength.clamp(0.0, 1.0) as f32;
@@ -73,7 +110,7 @@ impl Dabs {
                         let raised = if flow >= 1.0 {
                             amax
                         } else {
-                            let ak = self.flow_lut[(af * 1023.0 + 0.5) as usize];
+                            let ak = flow_lut[(af * 1023.0 + 0.5) as usize];
                             let built = old + ak * (1.0 - old);
                             amax + (built - amax) * (1.0 - flow)
                         };
@@ -127,7 +164,8 @@ impl Dabs {
     /// The CPU twin of a sweep on the GPU: raise the stroke alpha to full on its spans and
     /// repaint the pixels that rose, from the pixels the stroke began on. Touches only the
     /// pixels of the spans (the new ones), so a huge brush costs a thin strip per step.
-    pub(super) fn sweep_cpu(&mut self, doc: &mut Doc, st: &BrushProgram, rect: IRect, first: usize) {
+    /// A sweep: `rows` holds its spans, one entry per row of `rect`.
+    pub(super) fn sweep(&mut self, doc: &mut Doc, st: &BrushProgram, rect: IRect, rows: &[[i32; 4]]) {
         const FULL: u16 = 65535;
         let paint = Paint::new(st.paint_mode, st.pixel, st.direct).with_lock(st.alpha_lock);
         let opacity = st.alpha as f32 / 255.0;
@@ -135,7 +173,7 @@ impl Dabs {
         let mut base = std::mem::take(&mut self.base);
         let mut out = std::mem::take(&mut self.out);
         for y in rect.y0..rect.y1 {
-            let row = self.sweep_rows[first + (y - rect.y0) as usize];
+            let row = rows[(y - rect.y0) as usize];
             for (a, b) in [(row[0], row[1]), (row[2], row[3])] {
                 if a >= b {
                     continue;
@@ -161,7 +199,7 @@ impl Dabs {
                 if lo >= hi {
                     continue;
                 }
-                // Full stroke alpha: the same repaint as a stamp's (`stamp_cpu`).
+                // Full stroke alpha: the same repaint as a stamp's (`stamp`).
                 let n = (hi - lo) as usize;
                 base.clear();
                 base.resize(n, 0);

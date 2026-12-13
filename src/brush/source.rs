@@ -8,8 +8,8 @@
 //!   * Flattening uses the stack's own byte maths (`doc::layer_over`), so what is picked up is
 //!     what the canvas shows. The live selected layer is combined with the two flattened
 //!     pictures per read, in the brush's mixing space: `above + (layer * opacity + below *
-//!     (1 - its alpha)) * (1 - above's alpha)`. That is `seen` below; the CPU engine (`wet`) and
-//!     the GPU shader (`gpu_wet`, `seen_at`) both compute it.
+//!     (1 - its alpha)) * (1 - above's alpha)`. That is `seen` below (the CPU reference, tests only);
+//!     the GPU shader (`gpu_wet`, `seen_at`) computes the same.
 //!   * Paint is only ever laid on the selected layer: blending with `Below` on an empty layer
 //!     paints the picture under it there, smeared, and leaves the layers under it untouched.
 
@@ -23,6 +23,7 @@ const TILE_PIX: usize = (TILE * TILE) as usize;
 
 /// The layers around the one being painted, flattened on demand.
 pub struct PickupSource {
+    #[cfg(test)]
     w: i32,
     h: i32,
     tiles_w: i32,
@@ -76,7 +77,15 @@ impl PickupSource {
     pub fn new(w: i32, h: i32, below: Vec<LayerTiles>, above: Vec<LayerTiles>, opacity: f64) -> Self {
         let tiles_w = (w + TILE - 1) / TILE;
         let n = (tiles_w * ((h + TILE - 1) / TILE)) as usize;
-        PickupSource { w, h, tiles_w, below: Flat::new(below, n), above: Flat::new(above, n), opacity: opacity.clamp(0.0, 1.0) as f32 }
+        PickupSource {
+            #[cfg(test)]
+            w,
+            h,
+            tiles_w,
+            below: Flat::new(below, n),
+            above: Flat::new(above, n),
+            opacity: opacity.clamp(0.0, 1.0) as f32,
+        }
     }
 
     /// What a brush that picks up `from` sees around the selected layer of `stack` (`None` for
@@ -106,6 +115,7 @@ impl PickupSource {
 
     /// One row of both pictures, from canvas pixel (`x0`, `y`) on (`below.len()` pixels; off the
     /// canvas reads as blank).
+    #[cfg(test)]
     pub fn read_row(&self, y: i32, x0: i32, below: &mut [u32], above: &mut [u32]) {
         debug_assert_eq!(below.len(), above.len());
         below.fill(0);
@@ -134,6 +144,7 @@ impl PickupSource {
 
 /// What the brush sees at a pixel: the live layer value `layer`, at `opacity`, over `below`, under
 /// `above` (all premultiplied, in the mixing space, alpha 0..=1). `gpu_wet`'s `seen_at` matches.
+#[cfg(test)]
 #[inline]
 pub fn seen(layer: [f32; 4], opacity: f32, below: [f32; 4], above: [f32; 4]) -> [f32; 4] {
     let keep_below = 1.0 - layer[3] * opacity;

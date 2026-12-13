@@ -1,8 +1,7 @@
 //! The Blend tool on the GPU.
 //!
-//! The CPU engine (`wet::Smudge`) reads a float working region from the document, stamps on it,
-//! rounds it and writes it back, for every batch of every pointer event. This engine keeps the whole
-//! stroke on the device instead:
+//! The whole stroke stays on the device (the CPU reference in `wet::kernels`, tests only, reads a
+//! float working region from the document for every batch instead):
 //!
 //!   * The pixels the stroke touches live in sparse, GPU-resident tile slots (`state`, three words
 //!     per pixel: the stored byte pixel and the rounding error the Blend tool remembers for it, as
@@ -20,9 +19,9 @@
 //!     linear buffer together with a per-row span of changed pixels, and only that comes back. The
 //!     document stays the authoritative, undoable store: spans are written with `Doc::write_row`.
 //!
-//! Everything the CPU engine decides from geometry alone (stamp positions, pickup shares, slide)
-//! is still decided on the CPU and uploaded as plain numbers; only what depends on pixels runs on
-//! the device. The CPU engine remains the reference and the fallback.
+//! Everything that depends on geometry alone (stamp positions, pickup shares, slide) is decided
+//! on the CPU (`wet`) and uploaded as plain numbers; only what depends on pixels runs on the
+//! device.
 
 use std::{borrow::Cow, sync::Arc};
 
@@ -171,8 +170,8 @@ pub(crate) struct Pipelines {
 }
 
 impl Pipelines {
-    /// None (with a note on stderr) if the shader or pipelines do not validate on this device; the
-    /// Blend tool then keeps using its CPU engine.
+    /// None (logged) if the shader or pipelines do not validate on this device; Blend strokes
+    /// then draw nothing.
     pub(crate) fn new(device: &wgpu::Device) -> Option<Self> {
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -215,7 +214,7 @@ impl Pipelines {
             })
             .collect();
         if let Some(error) = pollster::block_on(scope.pop()) {
-            crate::log::warn(format!("GPU blend shaders failed to validate ({error}); the Blend tool stays on the CPU"));
+            crate::log::warn(format!("GPU blend shaders failed to validate ({error}); Blend strokes draw nothing"));
             return None;
         }
         Some(Self { pipes, layout })

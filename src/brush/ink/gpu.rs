@@ -1,39 +1,28 @@
 //! The ink engine on the GPU: handing a stroke's stamps and sweeps to `gpu_ink`, writing the
-//! pixels that come back into the document, and falling back to the CPU when the device fails.
+//! pixels that come back into the document, and ending the stroke if the device fails.
 
 use super::*;
 
 impl Dabs {
-    /// The device failed: bring the stroke alpha home into the CPU accumulator and stay on the
-    /// CPU kernels for the rest of the stroke.
+    /// The device failed: write what did come back into the document and end the stroke there
+    /// (later dabs draw nothing).
     pub(super) fn abandon_gpu(&mut self, doc: &mut Doc, mut engine: crate::brush::gpu_ink::GpuBrushEngine) {
-        // Results that did come back are older than anything the CPU stamps from here on: put
-        // them in the picture first, so they can never overwrite newer rows afterwards.
         let _ = engine.collect(crate::gpu_readback::Collect::All, &mut |rect: &IRect, painted: &[u32], spans: &[u32]| {
             write_back_spans(doc, rect, painted, spans);
         });
-        let tile_px = (TILE * TILE) as usize;
-        if let Ok(tiles) = engine.download_alpha() {
-            for (tile, words) in tiles {
-                let acc = self.acc[tile].get_or_insert_with(|| vec![0u16; tile_px].into_boxed_slice());
-                for (slot, &v) in acc.iter_mut().zip(&words) {
-                    *slot = (*slot).max(v.min(65535) as u16);
-                }
-            }
-        }
+        crate::log::warn("GPU brush failed; the stroke ends here");
         self.gpu_failed = true;
     }
 
-    /// The GPU path. Returns false (with the engine dropped and the stroke alpha recovered into
-    /// the CPU accumulator) if anything on the device failed; the caller then stamps on the CPU.
+    /// The GPU path. If anything on the device fails the engine is dropped and the stroke ends.
     ///
     /// Per call the CPU does work proportional to what is new: it uploads the tiles this stroke
     /// has not touched yet (once each), plans compact chunks, queues them on the device and
     /// writes back only the spans of pixels whose alpha rose. No per-pixel CPU loop over the
     /// brush footprint remains, and no wait for the device: the pixels of a submit are written
     /// when its readback completes (a later call, `Stroke::poll`, or `Stroke::finish`).
-    pub(super) fn stamp_gpu(&mut self, doc: &mut Doc, st: &BrushProgram, dabs: &[Footprint]) -> bool {
-        let Some(mut engine) = self.gpu.take() else { return false };
+    pub(super) fn stamp_gpu(&mut self, doc: &mut Doc, st: &BrushProgram, dabs: &[Footprint]) {
+        let Some(mut engine) = self.gpu.take() else { return };
 
         // Footprints (clipped to the canvas) and the mask each dab needs. The GPU generates and
         // caches masks itself; only the bucket (resolution) matters here.
@@ -56,7 +45,7 @@ impl Dabs {
         }
         if self.gpu_kept.is_empty() {
             self.gpu = Some(engine);
-            return true;
+            return;
         }
         self.gpu_dabs.clear();
         self.gpu_rows.clear();
@@ -121,7 +110,7 @@ impl Dabs {
         }
 
         // Make every tile under the chunks resident. A tile is uploaded once per stroke: its
-        // pre-stroke pixels, and the stroke alpha if an earlier CPU stamp already built some.
+        // pre-stroke pixels.
         let tw = self.tw;
         let tile_px = (TILE * TILE) as usize;
         let mut failed = false;
@@ -138,8 +127,7 @@ impl Dabs {
                         let from = (ly * TILE) as usize;
                         doc.read_row(ty * TILE + ly, tx * TILE, &mut self.gpu_tile[from..from + TILE as usize], true);
                     }
-                    let seed = self.acc[tile].as_deref();
-                    if engine.upload_tile(tile, &self.gpu_tile, seed).is_err() {
+                    if engine.upload_tile(tile, &self.gpu_tile).is_err() {
                         failed = true;
                         break 'resident;
                     }
@@ -160,16 +148,8 @@ impl Dabs {
         };
 
         match result {
-            Ok(()) => {
-                self.gpu = Some(engine);
-                true
-            }
-            Err(()) => {
-                // Bring the stroke alpha home so the CPU kernels continue seamlessly, then give
-                // up on the device for the rest of this stroke.
-                self.abandon_gpu(doc, engine);
-                false
-            }
+            Ok(()) => self.gpu = Some(engine),
+            Err(()) => self.abandon_gpu(doc, engine),
         }
     }
 }

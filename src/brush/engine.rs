@@ -1,8 +1,9 @@
 //! The engines a stroke draws with, behind one interface (`Engine`): the ink engine
 //! (`ink::Dabs`: every brush but wet paint) and the wet engine (`wet::Smudge`: the Blend tool,
 //! and the pen with wet ink). The stroke turns pen samples into samples to draw (`path`) and
-//! what the sensors see at them (`dynamics`); an engine turns those into pixels, on the GPU when
-//! it can (CPU reference otherwise), and brings the GPU's results home.
+//! what the sensors see at them (`dynamics`); an engine turns those into pixels on the GPU and
+//! brings the results home. Each engine's CPU twin is a test reference only (no device, no
+//! stroke: `gpu::wait_until_ready`).
 //!
 //! A new engine is one more `impl Engine` and one more arm in `start`: the stroke does not change.
 //! Also here: which device strokes run on (`gpu_allowed`, and the tests' `force_gpu_for_tests`).

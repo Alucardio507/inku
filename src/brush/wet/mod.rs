@@ -30,20 +30,17 @@
 //!     (`Leftovers`) and starts the next stamp from the exact value. A weak smudge therefore
 //!     builds up smoothly instead of rounding away to nothing, with no random noise at all; and
 //!     each stroke rounds at its own threshold (`blend::threshold`), so strokes add up too.
-//!   * With a ready GPU the whole engine runs on the device instead (`gpu_wet.rs`): the touched
-//!     tiles and the carried paint stay resident for the stroke, every stamp of a pointer event is one compute pass, and only the changed rows
-//!     come back. This module still decides everything that depends on geometry alone (stamp
-//!     positions, pickup shares, slide) and keeps the CPU engine as reference and fallback.
+//!   * The engine runs on the GPU (`gpu_wet.rs`): the touched tiles and the carried paint stay
+//!     resident for the stroke, every stamp of a pointer event is one compute pass, and only the
+//!     changed rows come back. This module decides everything that depends on geometry alone
+//!     (stamp positions, pickup shares, slide); the CPU engine is the tests' reference.
 //!   * Everything scales with the brush: pickup and Mix exchange are rates per brush-width of
 //!     travel, the slide is relative to the brush, Soften's blur radius is a fraction of the brush,
 //!     and the GPU engine carries a fine (up to 384 cells) grid and takes brushes up to
 //!     `SMUDGE_MAX_GPU` px, so a big blend brush looks like a small one scaled up.
-//!   * Stamps are batched over a bounded region. Large brushes get a larger batch budget, so
-//!     overlapping stamps share one canvas read/convert and one byte write instead of repeatedly
-//!     loading and flushing nearly the same megapixel footprint.
 //!
-//! Files: the engine and its grid here; `paint` (carrying paint on the CPU), `kernels` (the
-//! CPU reference kernels), `gpu` (planning and batching for `gpu_wet`).
+//! Files: the engine and its grid here; `paint` (the paint exchange and helpers the plans use),
+//! `gpu` (planning and batching for `gpu_wet`), `kernels` (the CPU reference, tests only).
 
 use bytemuck::Zeroable;
 
@@ -51,33 +48,35 @@ use super::gpu_wet::{
     GpuStamp, Job, SmudgeGpu, CARRY_HALF, FLAG_ALPHA_LOCK, FLAG_INIT, FLAG_ROTATE, FLAG_TURNED, OP_LAY, OP_MIX, OP_RESAMPLE, OP_SMEAR_UPDATE, OP_SOFTEN,
 };
 use super::mix::MixSpace;
-use super::source::{self, PickupSource};
+use super::source::PickupSource;
 use super::preset::BrushDirection;
-use super::texture::grain_factor;
 use std::sync::Arc;
-use crate::blend::{threshold, AlphaLock};
+use crate::blend::AlphaLock;
 use super::dynamics::Sample;
 use super::engine::{gpu_allowed, Engine, MAX_STAMPS_PER_SEGMENT};
 use super::tip::*;
 use crate::compute::par_chunks;
 use crate::{
-    doc::{Doc, TILE},
+    doc::Doc,
     raster::IRect,
     brush::preset::SmudgeKind,
     brush::program::BrushProgram,
 };
 
+#[cfg(test)]
 mod kernels;
 mod paint;
 mod gpu;
 #[cfg(test)]
 mod tests;
 
-use self::{gpu::*, kernels::*, paint::*};
+#[cfg(test)]
+use self::kernels::*;
+use self::paint::*;
 
 // ---- the Blend tool ---------------------------------------------------------------------------
 
-/// Biggest blend brush (px) on the CPU engine. Its working region is a few floats per pixel
+/// Biggest blend brush (px) on the CPU reference. Its working region is a few floats per pixel
 /// (16 MB per megapixel), so this stays bounded.
 const SMUDGE_MAX_CPU: i32 = 1024;
 /// Biggest blend brush (px) on the GPU engine: everything stays resident on the device, so the
@@ -126,21 +125,6 @@ fn grid_origin(x: f64, y: f64, g: usize, cell: i32) -> (f64, f64) {
     (((x - half) / c).round() * c, ((y - half) / c).round() * c)
 }
 
-/// Canvas position of the centre of carried cell (`i`, `j`), for a grid of `g` cells of `cell` px
-/// whose (snapped) corner is `org`, turned by `turn` = (sin, cos) about its centre. Unturned, the
-/// plain sum (bit for bit what it always was). The GPU's `cell_centre`.
-#[inline]
-fn cell_at(org: (f64, f64), g: usize, cell: f64, i: usize, j: usize, turn: (f64, f64)) -> (f64, f64) {
-    let (lx, ly) = ((i as f64 + 0.5) * cell, (j as f64 + 0.5) * cell);
-    if turn == (0.0, 1.0) {
-        return (org.0 + lx, org.1 + ly);
-    }
-    let h = g as f64 * cell * 0.5;
-    let (dx, dy) = (lx - h, ly - h);
-    let (s, c) = turn;
-    (org.0 + h + dx * c - dy * s, org.1 + h + dx * s + dy * c)
-}
-
 /// Longest stamp step (px) of a Smear brush of `size` px (see `add_blend`).
 pub(super) fn smear_step(size: i32) -> f64 {
     (size as f64 * 0.035).max(1.0)
@@ -174,13 +158,6 @@ pub(super) struct Smudge {
     remain: f64,
     /// Where the last stamp was: Smear takes fresh paint from there.
     last: (f64, f64),
-    /// The rounding error of every pixel written so far (see `Leftovers`).
-    left: Leftovers,
-    mask: Option<Mask>,
-    /// Coverage of the brush at the centre of every grid cell (the grid never moves relative to
-    /// the brush), and what it was made for.
-    cell_mask: Vec<f32>,
-    cell_key: (i32, i32, [u64; 4], u32),
     /// Which way the footprint points (`footprint_turns`), and the angle of the current stamp.
     turning: Turning,
     angle: f64,
@@ -194,27 +171,9 @@ pub(super) struct Smudge {
     planning_gpu: bool,
     // Scratch, reused so a pointer movement allocates (almost) nothing.
     pts: Vec<(f64, f64)>,
-    cov: Vec<f32>,
-    rows: Vec<u32>,
-    work: Vec<[f32; 4]>,
-    /// Picking up from the layers around the one painted (`PickFrom::Below` / `All`): them,
-    /// flattened, and for the working region the flattened pictures below and above (in the
-    /// mixing space) and `seen`, what the brush sees: `source::seen` of the three. Every pick-up
-    /// reads `seen` then; paint is laid on `work` alone.
-    source: Option<Arc<PickupSource>>,
-    below: Vec<[f32; 4]>,
-    above: Vec<[f32; 4]>,
-    seen: Vec<[f32; 4]>,
-    src_rows: (Vec<u32>, Vec<u32>),
-    tmp: Vec<[f32; 4]>,
-    tmp2: Vec<[f32; 4]>,
-    blurred: Vec<[f32; 4]>,
-    /// What each written pixel left over, row by row (copied into `left` after the rounding).
-    lefts: Vec<Left>,
     /// The stroke's number, which moves where it rounds (`blend::threshold`).
     seed: u32,
-    out: Vec<u32>,
-    /// The resident GPU engine (None = this stroke runs on the CPU).
+    /// The resident GPU engine (None = no device: the CPU reference in tests, nothing in the app).
     gpu: Option<SmudgeGpu>,
     /// Where the stroke began, until the GPU has picked the paint up there.
     gpu_init: Option<(f64, f64)>,
@@ -224,6 +183,11 @@ pub(super) struct Smudge {
     gpu_resample: Option<(i32, usize)>,
     /// Scratch for the jobs of one pointer event.
     jobs: Vec<Job>,
+    /// There is no GPU engine or it failed: the rest of the stroke draws nothing.
+    failed: bool,
+    /// The CPU reference engine's state (tests that did not ask for the GPU).
+    #[cfg(test)]
+    cpu: Scratch,
 }
 
 impl Smudge {
@@ -248,10 +212,6 @@ impl Smudge {
             pos: (x, y),
             remain: (size as f64 * st.spacing).max(1.0),
             last: (x, y),
-            left: Leftovers::new(doc.width(), doc.height()),
-            mask: None,
-            cell_mask: Vec::new(),
-            cell_key: (0, 0, [0; 4], 0),
             turning: Turning::new(),
             angle: 0.0,
             carry_angle: 0.0,
@@ -259,39 +219,42 @@ impl Smudge {
             pre_job: None,
             planning_gpu: false,
             pts: Vec::new(),
-            cov: Vec::new(),
-            rows: Vec::new(),
-            work: Vec::new(),
-            source,
-            below: Vec::new(),
-            above: Vec::new(),
-            seen: Vec::new(),
-            src_rows: (Vec::new(), Vec::new()),
-            tmp: Vec::new(),
-            tmp2: Vec::new(),
-            blurred: Vec::new(),
-            lefts: Vec::new(),
             seed: doc.stroke_seed(),
-            out: Vec::new(),
             gpu,
             gpu_init: None,
             gpu_half: 0,
             gpu_resample: None,
             jobs: Vec::new(),
+            failed: false,
+            #[cfg(test)]
+            cpu: Scratch::new(doc, source),
         };
         s.reset_carry();
         if s.gpu.is_some() {
             s.gpu_init = Some((x, y)); // the GPU picks up with the first stamps it is given
         } else {
-            s.ensure_cell_mask(st);
-            s.pick_up(doc, st, x, y);
+            // Tests that did not ask for the GPU run the CPU reference; the app draws nothing.
+            #[cfg(test)]
+            {
+                s.ensure_cell_mask(st);
+                s.pick_up(doc, st, x, y);
+            }
+            #[cfg(not(test))]
+            {
+                crate::log::warn("no GPU blend engine; the stroke draws nothing");
+                s.failed = true;
+            }
         }
         s
     }
 
     /// The biggest brush the engine this stroke runs on can take.
     pub(super) fn max_size(&self) -> i32 {
-        if self.gpu.is_some() { SMUDGE_MAX_GPU } else { SMUDGE_MAX_CPU }
+        #[cfg(test)]
+        if self.gpu.is_none() {
+            return SMUDGE_MAX_CPU;
+        }
+        SMUDGE_MAX_GPU
     }
 
     fn reset_carry(&mut self) {
@@ -378,92 +341,25 @@ impl Smudge {
         }
     }
 
-    /// How far beyond the footprint the canvas is read: the carried grid reaches a cell past the
-    /// brush (and each cell averages taps half a cell either side), the blur reaches its radius.
-    fn margin(&self) -> i32 {
-        match self.kind {
-            SmudgeKind::Soften => self.soften_kernel().1 as i32 + 1,
-            _ => self.cell + 2,
-        }
-    }
-
-    /// The region read for a footprint (or the union of several).
-    fn region_for(&self, fp: IRect) -> IRect {
-        let m = self.margin();
-        let (w, h) = self.canvas;
-        IRect { x0: (fp.x0 - m).max(0), y0: (fp.y0 - m).max(0), x1: (fp.x1 + m).min(w), y1: (fp.y1 + m).min(h) }
-    }
-
     /// The Gaussian of a soften stamp (sigma, taps either side): bigger brushes blur wider.
     fn soften_kernel(&self) -> (f32, usize) {
         soften_kernel(self.size, self.blur)
     }
 
-    /// How much of each cell of the carried grid the footprint covers (as the stamp now turns):
-    /// how much paint a cell exchanges. The GPU's `cell_coverage`.
-    fn ensure_cell_mask(&mut self, st: &BrushProgram) {
-        // (In the grid's own frame: turned with it, the footprint is turned by what is left.)
-        let angle = self.angle - self.carry_angle;
-        let bits = [st.roundness.to_bits(), st.hardness.to_bits(), st.aspect.to_bits(), angle.to_bits()];
-        let key = (self.size, self.cell, bits, st.shape.index());
-        if self.cell_key == key && self.cell_mask.len() == self.g * self.g {
-            return;
-        }
-        let (g, cellf, half) = (self.g, self.cell as f64, self.size as f64 * 0.5);
-        let (sin, cos) = angle.sin_cos();
-        self.cell_mask.clear();
-        for j in 0..g {
-            let ry = ((j as f64 + 0.5) - g as f64 * 0.5) * cellf / half;
-            for i in 0..g {
-                let rx = ((i as f64 + 0.5) - g as f64 * 0.5) * cellf / half;
-                let (u, v) = (rx * cos + ry * sin, -rx * sin + ry * cos);
-                self.cell_mask.push(tip_at(st, u, v) as f32);
-            }
-        }
-        self.cell_key = key;
-    }
-
     /// Lay down the stamps `pts` (canvas positions, in order). `strength` is the opacity setting
     /// (0..=1) and `e` the stamp spacing in brush sizes.
     pub(super) fn run(&mut self, doc: &mut Doc, st: &BrushProgram, pts: &[(f64, f64)], strength: f32, e: f64) {
-        if self.gpu.is_some() {
-            self.run_gpu(doc, st, pts, strength, e);
+        if self.failed {
             return;
         }
-        let mut start = 0;
-        if self.needs_pickup {
-            let Some(&(x, y)) = pts.first() else { return };
-            self.ensure_cell_mask(st);
-            self.pick_up(&*doc, st, x, y);
-            start = 1;
-        }
-        self.ensure_cell_mask(st);
-        // Keep memory bounded, but let a large brush batch several overlapping stamps together.
-        // The work buffers are proportional to the union area; a size-scaled budget prevents a
-        // 1024px brush from forcing one full read/flush for every stamp.
-        let brush_area = (self.size as i64).saturating_mul(self.size as i64);
-        let batch_area_limit = (brush_area.saturating_mul(3) / 2)
-            .clamp(BATCH_MIN_AREA, BATCH_MAX_AREA);
-        let mut i = start;
-        while i < pts.len() {
-            // Grow a batch while its region stays a sensible size.
-            let mut end = i;
-            let mut union = IRect::EMPTY;
-            while end < pts.len() && end - i < BATCH_MAX_STAMPS {
-                if let Some(fp) = self.footprint(pts[end].0, pts[end].1) {
-                    let u = union.union(fp);
-                    let area = (u.x1 - u.x0) as i64 * (u.y1 - u.y0) as i64;
-                    if end > i && area > batch_area_limit {
-                        break;
-                    }
-                    union = u;
-                }
-                end += 1;
-            }
-            self.batch(doc, st, &pts[i..end], union, strength, e);
-            i = end;
+        if self.gpu.is_some() {
+            self.run_gpu(doc, st, pts, strength, e);
+        } else {
+            #[cfg(test)]
+            self.run_cpu(doc, st, pts, strength, e);
         }
     }
+
 }
 
 /// The size and strength of the wet brush at a sample, and its program there (pick-up, length
@@ -513,7 +409,7 @@ impl Smudge {
 impl Engine for Smudge {
     fn draw(&mut self, doc: &mut Doc, st: &BrushProgram, x: f64, y: f64, s: &Sample, _batching: bool) {
         let (st, size, strength) = wet_at(st, s);
-        // The CPU engine has a lower cap than the GPU one (its working region is in host memory).
+        // The CPU reference has a lower cap than the GPU engine (its working region is in host memory).
         let size = size.min(self.max_size());
         self.retune(size, &st);
         let (last_x, last_y) = self.pos;

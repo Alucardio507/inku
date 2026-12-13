@@ -23,15 +23,6 @@ pub(super) fn space_code(space: MixSpace) -> u32 {
     }
 }
 
-/// The stamps of one pointer movement are laid down together on one float working region (read
-/// from the canvas once, rounded and written back once). A batch ends before its region would
-/// cover more than this many pixels, or hold more than `BATCH_MAX_STAMPS` stamps.
-pub(super) const BATCH_MIN_AREA: i64 = 400_000;
-
-pub(super) const BATCH_MAX_AREA: i64 = 2_000_000;
-
-pub(super) const BATCH_MAX_STAMPS: usize = 48;
-
 impl Smudge {
     /// The canvas region a GPU stamp reads: the footprint plus how far the carried grid's taps (or
     /// the blur) reach, clipped. Generous on purpose: a tile that is not resident would read as blank.
@@ -169,8 +160,7 @@ impl Smudge {
     }
 
     /// Plan every stamp of a pointer movement and run them on the device, a few thousand pixels of
-    /// readback at a time. If anything on the device fails the stroke carries on on the CPU
-    /// (picking the paint up again from the canvas).
+    /// readback at a time. If anything on the device fails the stroke ends there.
     pub(super) fn run_gpu(&mut self, doc: &mut Doc, st: &BrushProgram, pts: &[(f64, f64)], strength: f32, e: f64) {
         let Some(mut gpu) = self.gpu.take() else { return };
         let mut jobs = std::mem::take(&mut self.jobs);
@@ -184,21 +174,13 @@ impl Smudge {
         if ok {
             self.gpu = Some(gpu);
         } else {
-            // What the device finished before the failure goes into the document first: the CPU
-            // engine picks its paint up from there.
+            // What the device finished before the failure goes into the document; the stroke
+            // ends there.
             if gpu.collect(crate::gpu_readback::Collect::All, &mut |r, px, spans| write_spans(doc, r, px, spans)).is_err() {
                 crate::log::warn("GPU blend results were lost; part of this stroke may be missing");
             }
-            crate::log::warn("GPU blend failed; the rest of this stroke runs on the CPU");
-            self.gpu_init = None;
-            self.gpu_resample = None;
-            self.needs_pickup = true;
-            self.pickup_travel = 0.0;
-            // The CPU engine has a smaller size cap.
-            self.size = self.size.min(SMUDGE_MAX_CPU);
-            self.cell = cell_for(self.size, GRID_TARGET);
-            self.g = grid_dim(self.size, self.cell);
-            self.reset_carry();
+            crate::log::warn("GPU blend failed; the stroke ends here");
+            self.failed = true;
         }
     }
 
@@ -285,19 +267,4 @@ impl Smudge {
         wrote
     }
 
-    /// One batch: read the region once, stamp every position on the float copy, write back once.
-    pub(super) fn batch(&mut self, doc: &mut Doc, st: &BrushProgram, pts: &[(f64, f64)], union: IRect, strength: f32, e: f64) {
-        if union.x0 >= union.x1 || union.y0 >= union.y1 {
-            if let Some(&p) = pts.last() {
-                self.last = p; // off the canvas: nothing to read or write
-            }
-            return;
-        }
-        let rg = self.region_for(union);
-        self.load(&*doc, rg);
-        for &(x, y) in pts {
-            self.stamp(st, rg, x, y, strength, e);
-        }
-        self.flush(doc, union, rg);
-    }
 }

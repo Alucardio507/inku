@@ -27,11 +27,11 @@
 //! The document stays the authoritative, undoable tiled pixel store: spans are written through
 //! `Doc::write_row`, so layers, selections, undo, save/load and partial texture updates behave
 //! exactly as before. The Blend/smudge tool has its own resident engine in `gpu_wet.rs`, which
-//! shares this module's device (its CPU engine stays as the fallback).
+//! shares this module's device.
 
 use std::{
     ops::Range,
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, Mutex},
 };
 
 use bytemuck::{Pod, Zeroable};
@@ -388,7 +388,6 @@ pub(crate) struct GpuBrushEngine {
     spans: wgpu::Buffer,
     /// Submits whose results have not been applied yet.
     readbacks: Readbacks<Submitted>,
-    tile_scratch: Vec<u32>,
     /// Two timestamps around each submit's compute pass, and where they are resolved to.
     query_set: Option<wgpu::QuerySet>,
     query_resolve: Option<wgpu::Buffer>,
@@ -476,7 +475,6 @@ impl GpuBrushEngine {
             painted,
             spans,
             readbacks: Readbacks::new("inku GPU brush readback"),
-            tile_scratch: Vec::new(),
             query_set,
             query_resolve,
             capture: false,
@@ -490,9 +488,9 @@ impl GpuBrushEngine {
     }
 
     /// Make a tile resident. `base` is the tile as it was before the stroke (`TILE * TILE`
-    /// pixels, tile-major rows); `seed` is the stroke alpha a CPU stamp already accumulated there.
-    pub(crate) fn upload_tile(&mut self, tile: usize, base: &[u32], seed: Option<&[u16]>) -> Result<(), ()> {
-        if tile >= self.slot_of.len() || base.len() != TILE_PIXELS || seed.is_some_and(|s| s.len() != TILE_PIXELS) {
+    /// pixels, tile-major rows); its stroke alpha starts at zero.
+    pub(crate) fn upload_tile(&mut self, tile: usize, base: &[u32]) -> Result<(), ()> {
+        if tile >= self.slot_of.len() || base.len() != TILE_PIXELS {
             return Err(());
         }
         if self.slot_of[tile] != NO_SLOT {
@@ -506,13 +504,8 @@ impl GpuBrushEngine {
         let queue = &self.context.queue;
         let resident = self.resident.as_ref().ok_or(())?;
         queue.write_buffer(&resident.base, offset, bytemuck::cast_slice(base));
-        if let Some(seed) = seed {
-            self.tile_scratch.clear();
-            self.tile_scratch.extend(seed.iter().map(|&v| v as u32));
-            queue.write_buffer(&resident.alpha, offset, bytemuck::cast_slice(&self.tile_scratch));
-        }
         queue.write_buffer(&self.table, tile as u64 * 4, bytemuck::bytes_of(&slot));
-        crate::perf::gpu_tile_upload(SLOT_BYTES * if seed.is_some() { 2 } else { 1 });
+        crate::perf::gpu_tile_upload(SLOT_BYTES);
         self.slot_of[tile] = slot;
         self.slot_tile.push(tile);
         Ok(())
@@ -826,8 +819,7 @@ impl GpuBrushEngine {
     ///
     /// Results are always applied oldest first, so the document ends up exactly as if each submit
     /// had been waited for in turn. `mode` says whether to wait for the device at all. On error
-    /// the remaining readbacks are dropped and the caller should recover the stroke alpha with
-    /// [`download_alpha`](Self::download_alpha).
+    /// the remaining readbacks are dropped and the caller ends the stroke there.
     pub(crate) fn collect(&mut self, mode: Collect, visit: &mut dyn FnMut(&IRect, &[u32], &[u32])) -> Result<(), ()> {
         let queue = &self.context.queue;
         self.readbacks.collect(&self.context.instance, mode, |view, entry| {
@@ -849,42 +841,6 @@ impl GpuBrushEngine {
             }
             Ok(())
         })
-    }
-
-    /// Bring the GPU-held stroke alpha back (failure recovery only): `(tile, TILE*TILE alpha words)`.
-    pub(crate) fn download_alpha(&mut self) -> Result<Vec<(usize, Vec<u32>)>, ()> {
-        if self.slot_tile.is_empty() {
-            return Ok(Vec::new());
-        }
-        let bytes = self.slot_tile.len() as u64 * SLOT_BYTES;
-        let resident = self.resident.as_ref().ok_or(())?;
-        let staging = make_buffer(
-            &self.context.device,
-            "inku GPU alpha recovery readback",
-            bytes,
-            wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        );
-        let mut encoder = self.context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("inku GPU alpha recovery encoder"),
-        });
-        encoder.copy_buffer_to_buffer(&resident.alpha, 0, &staging, 0, bytes);
-        self.context.queue.submit([encoder.finish()]);
-        let slice = staging.slice(..);
-        let (tx, rx) = mpsc::sync_channel(1);
-        slice.map_async(wgpu::MapMode::Read, move |result| { let _ = tx.send(result); });
-        self.context.instance.poll_all(true);
-        rx.recv().map_err(|_| ())?.map_err(|_| ())?;
-        let view = slice.get_mapped_range().map_err(|_| ())?;
-        let words: &[u32] = bytemuck::cast_slice(&view);
-        let tiles = self
-            .slot_tile
-            .iter()
-            .enumerate()
-            .map(|(slot, &tile)| (tile, words[slot * TILE_PIXELS..(slot + 1) * TILE_PIXELS].to_vec()))
-            .collect();
-        drop(view);
-        staging.unmap();
-        Ok(tiles)
     }
 }
 
