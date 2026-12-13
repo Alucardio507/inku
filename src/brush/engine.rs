@@ -78,10 +78,11 @@ pub(crate) fn force_gpu_for_tests(gpu: Option<bool>) {
     GPU_FORCED.with(|c| c.set(gpu));
 }
 
-/// May strokes use the GPU at all (a device is ready, and tests asked for it)?
+/// May strokes use the GPU at all (a device is ready, waiting for it if it is still opening;
+/// tests only when they asked for it)?
 pub(super) fn gpu_allowed() -> bool {
     match GPU_FORCED.with(|c| c.get()) {
         Some(forced) => forced && crate::gpu::is_ready(),
-        None => !cfg!(test) && crate::gpu::is_ready(),
+        None => !cfg!(test) && crate::gpu::wait_until_ready(),
     }
 }

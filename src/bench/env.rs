@@ -138,7 +138,6 @@ pub(super) const KNOWN_VARS: &[&str] = &[
     "INKU_FULL_RESIDENCY",
     "INKU_FX_CPU",
     "INKU_FX_TEST_VERBOSE",
-    "INKU_GPU",
     "INKU_GPU_CANVAS",
     "INKU_GPU_FENCE",
     "INKU_GPU_STROKES",

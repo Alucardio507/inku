@@ -74,6 +74,17 @@ pub(crate) fn is_ready() -> bool {
     *state().lock().unwrap_or_else(|e| e.into_inner()) == InitState::Ready
 }
 
+/// Wait (if it is still opening) for the device, then whether it is ready. The window shows
+/// before the device is open; the first stroke drawn that early waits for it here instead of
+/// running on a CPU engine.
+pub(crate) fn wait_until_ready() -> bool {
+    initialize_async();
+    while !initialization_finished() {
+        thread::sleep(std::time::Duration::from_millis(2));
+    }
+    is_ready()
+}
+
 /// Whether asynchronous GPU initialisation reached either a ready or failed terminal state.
 pub(crate) fn initialization_finished() -> bool {
     matches!(*state().lock().unwrap_or_else(|e| e.into_inner()), InitState::Ready | InitState::Failed)
@@ -137,11 +148,6 @@ impl GpuContext {
     fn create() -> Option<Self> {
         if !cfg!(target_endian = "little") {
             crate::log::warn("GPU brush disabled: packed document pixels require little-endian storage");
-            return None;
-        }
-
-        if matches!(std::env::var("INKU_GPU").as_deref(), Ok("0") | Ok("off") | Ok("false") | Ok("cpu")) {
-            crate::log::info("GPU compute disabled by INKU_GPU; using the CPU engines");
             return None;
         }
 

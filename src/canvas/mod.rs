@@ -516,9 +516,8 @@ pub struct Export {
 
 impl InkCanvas {
     pub fn new() -> Self {
-        // Enumerate and initialise the compute device away from GTK's event thread. The brush
-        // engine starts using it as soon as the adapter is ready; small brushes remain on the
-        // low-latency CPU path.
+        // Enumerate and initialise the compute device away from GTK's event thread (a stroke
+        // begun before it is ready waits for it: `gpu::wait_until_ready`).
         crate::gpu::initialize_async();
         glib::Object::new()
     }
