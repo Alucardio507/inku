@@ -31,7 +31,7 @@
 
 use std::{
     ops::Range,
-    sync::{Arc, Mutex, OnceLock, mpsc},
+    sync::{Arc, Mutex, mpsc},
 };
 
 use bytemuck::{Pod, Zeroable};
@@ -45,23 +45,10 @@ use crate::{
 
 use super::program::BrushProgram;
 
-pub(crate) const MIN_GPU_BRUSH_SIZE: i32 = 32;
 /// Pixel budget of one submit (and of one chunk: taller chunks are cut into bands).
 pub(crate) const MAX_GPU_PIXELS: usize = 4_000_000;
 /// Dabs evaluated per pixel by one dispatch. Longer batches are split into several chunks.
 pub(crate) const MAX_GPU_DABS: usize = 64;
-
-/// The brush diameter at which a stroke moves to the GPU. `INKU_GPU_MIN_BRUSH=<px>` overrides it
-/// (read once) so the crossover can be measured on a given machine with the performance overlay.
-pub(crate) fn min_gpu_brush_size() -> i32 {
-    static MIN: OnceLock<i32> = OnceLock::new();
-    *MIN.get_or_init(|| {
-        std::env::var("INKU_GPU_MIN_BRUSH")
-            .ok()
-            .and_then(|v| v.trim().parse::<i32>().ok())
-            .map_or(MIN_GPU_BRUSH_SIZE, |v| v.clamp(1, 4096))
-    })
-}
 
 const FLOW_LUT_SIZE: usize = 1024;
 

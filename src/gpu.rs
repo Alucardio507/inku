@@ -161,8 +161,8 @@ impl GpuContext {
         };
         let info = adapter.get_info();
         if info.device_type == wgpu::DeviceType::Cpu {
-            crate::log::warn(format!("GPU brush adapter is software-rendered ({}); using CPU brush engine", info.name));
-            return None;
+            // No GPU: a software adapter (lavapipe) runs the same kernels, slower.
+            crate::log::warn(format!("no hardware GPU; using the software adapter {}", info.name));
         }
         // Ask for everything the adapter offers: resident stroke tiles want big storage bindings.
         let adapter_limits = adapter.limits();

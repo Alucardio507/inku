@@ -78,20 +78,6 @@ pub(crate) fn force_gpu_for_tests(gpu: Option<bool>) {
     GPU_FORCED.with(|c| c.set(gpu));
 }
 
-/// Run `f` with this thread's strokes on the CPU engines (the brush editor's preview: small,
-/// synchronous, and never in the way of the canvas's GPU work), then go back to the choice before.
-pub(crate) fn on_cpu<R>(f: impl FnOnce() -> R) -> R {
-    let before = GPU_FORCED.with(|c| c.replace(Some(false)));
-    let r = f();
-    GPU_FORCED.with(|c| c.set(before));
-    r
-}
-
-/// Has this thread chosen its engine (tests only)?
-pub(super) fn gpu_forced() -> bool {
-    GPU_FORCED.with(|c| c.get()).is_some()
-}
-
 /// May strokes use the GPU at all (a device is ready, and tests asked for it)?
 pub(super) fn gpu_allowed() -> bool {
     match GPU_FORCED.with(|c| c.get()) {

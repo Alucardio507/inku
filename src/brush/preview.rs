@@ -5,15 +5,14 @@
 //! The stroke is an S across the strip, pressing from nothing to full and back, leaning the pen
 //! from one side to the other and taking a steady second, so every sensor moves along it. Brushes
 //! that change what is under them (wet paint, the eraser, blend modes other than the plain ones)
-//! are drawn over colour bands, so what they do shows; plain ink over white paper. Always on the
-//! CPU (`engine::on_cpu`): a preview is small and must not queue work behind the canvas's.
+//! are drawn over colour bands, so what they do shows; plain ink over white paper. Drawn by the
+//! same engines as the canvas (the GPU's when it is ready), the whole stroke as one batch.
 
 use crate::blend::{AlphaLock, BlendMode};
 use crate::doc::Doc;
 use crate::raster::IRect;
 use crate::tool::{pixel, Tool};
 
-use super::engine::on_cpu;
 use super::path::PenSample;
 use super::preset::BrushPreset;
 use super::stroke::Stroke;
@@ -83,31 +82,31 @@ pub fn render(tool: Tool, preset: &BrushPreset, w: i32, h: i32, size: f64) -> Ve
     if tool == Tool::Pen {
         style = style.with_color(INK);
     }
-    on_cpu(|| {
-        doc.begin_stroke();
-        let mut stroke = Stroke::new(style);
-        let margin = size * 0.6 + 4.0;
-        let (x0, x1) = (margin, w as f64 - margin);
-        let (mid, amp) = (h as f64 * 0.5, (h as f64 * 0.5 - size * 0.5 - 2.0).max(0.0) * 0.8);
-        for i in 0..SAMPLES {
-            let t = i as f64 / (SAMPLES - 1) as f64;
-            let lean = -40.0 + 80.0 * t;
-            stroke.add_pen(
-                &mut doc,
-                PenSample {
-                    x: x0 + (x1 - x0) * t,
-                    y: mid - amp * (std::f64::consts::TAU * t).sin(),
-                    pressure: (std::f64::consts::PI * t).sin().powf(0.8),
-                    tilt: Some((lean, 20.0)),
-                    twist: Some(360.0 * t),
-                    time: Some(1000.0 * t),
-                },
-            );
-        }
-        stroke.end_path(&mut doc);
-        stroke.finish(&mut doc);
-        doc.end_stroke();
-    });
+    doc.begin_stroke();
+    let mut stroke = Stroke::new(style);
+    stroke.begin_batch();
+    let margin = size * 0.6 + 4.0;
+    let (x0, x1) = (margin, w as f64 - margin);
+    let (mid, amp) = (h as f64 * 0.5, (h as f64 * 0.5 - size * 0.5 - 2.0).max(0.0) * 0.8);
+    for i in 0..SAMPLES {
+        let t = i as f64 / (SAMPLES - 1) as f64;
+        let lean = -40.0 + 80.0 * t;
+        stroke.add_pen(
+            &mut doc,
+            PenSample {
+                x: x0 + (x1 - x0) * t,
+                y: mid - amp * (std::f64::consts::TAU * t).sin(),
+                pressure: (std::f64::consts::PI * t).sin().powf(0.8),
+                tilt: Some((lean, 20.0)),
+                twist: Some(360.0 * t),
+                time: Some(1000.0 * t),
+            },
+        );
+    }
+    stroke.end_batch(&mut doc);
+    stroke.end_path(&mut doc);
+    stroke.finish(&mut doc);
+    doc.end_stroke();
     let mut out = Vec::with_capacity((w * h) as usize);
     for y in 0..h {
         for x in 0..w {
@@ -160,3 +159,4 @@ mod tests {
         }
     }
 }
+

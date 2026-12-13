@@ -134,7 +134,6 @@ pub(super) const KNOWN_VARS: &[&str] = &[
     "INKU_BENCH_UNCAPPED",
     "INKU_BENCH_VERIFY",
     "INKU_BENCH_VERIFY_FRAMES",
-    "INKU_BLEND_CPU",
     "INKU_BRUSH_SYNC",
     "INKU_FULL_RESIDENCY",
     "INKU_FX_CPU",
@@ -142,7 +141,6 @@ pub(super) const KNOWN_VARS: &[&str] = &[
     "INKU_GPU",
     "INKU_GPU_CANVAS",
     "INKU_GPU_FENCE",
-    "INKU_GPU_MIN_BRUSH",
     "INKU_GPU_STROKES",
     "INKU_SHOWCASE",
 ];

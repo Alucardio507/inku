@@ -47,17 +47,16 @@ use crate::{
 pub(super) enum Footprint {
     Stamp(Dab),
     /// A swept step: rows `first..` of `Dabs::sweep_rows`, one per row of `rect` (the bounds of
-    /// its spans), fully covered in their spans. `size` is the brush's.
-    Sweep { rect: IRect, first: usize, size: i32 },
+    /// its spans), fully covered in their spans.
+    Sweep { rect: IRect, first: usize },
 }
 
 impl Footprint {
-    /// Big enough to be worth the GPU?
-    fn big(&self) -> bool {
-        let min = crate::brush::gpu_ink::min_gpu_brush_size();
+    /// Does it paint anything (a stamp of no strength does not)?
+    fn paints(&self) -> bool {
         match self {
-            Footprint::Stamp(d) => d.strength > 0.0 && brush_px(d.size) >= min,
-            Footprint::Sweep { size, .. } => *size >= min,
+            Footprint::Stamp(d) => d.strength > 0.0,
+            Footprint::Sweep { .. } => true,
         }
     }
 }
@@ -251,7 +250,7 @@ impl Dabs {
             square_sweep(self.sweep_last, r, self.w, self.h, &mut spans);
         }
         self.sweep_last = Some(r);
-        self.queue_sweep(&spans, r.x1 - r.x0);
+        self.queue_sweep(&spans);
         self.sweep_spans = spans;
         if !self.defer {
             self.flush(doc, st);
@@ -262,7 +261,7 @@ impl Dabs {
     /// consecutive rows, cut where a band's bounds would grow much bigger than what it covers.
     /// (A diagonal step adds an L of a right and a bottom edge: one box around both would be the
     /// whole brush, for the GPU to evaluate and read back at every sample.)
-    fn queue_sweep(&mut self, spans: &[(i32, i32, i32)], size: i32) {
+    fn queue_sweep(&mut self, spans: &[(i32, i32, i32)]) {
         let mut i = 0;
         while i < spans.len() {
             let y0 = spans[i].0;
@@ -296,7 +295,7 @@ impl Dabs {
                 (x0, x1, y1, covered) = (nx0, nx1, y + 1, covered + len);
                 i = j;
             }
-            self.batch.push(Footprint::Sweep { rect: IRect { x0, y0, x1, y1 }, first, size });
+            self.batch.push(Footprint::Sweep { rect: IRect { x0, y0, x1, y1 }, first });
         }
     }
 
@@ -312,18 +311,18 @@ impl Dabs {
         self.sweep_rows.clear();
     }
 
-    /// Stamp a run of dabs: on the GPU when a device is ready and the brush is large, otherwise
-    /// (or if the device fails) with the reference CPU kernel.
+    /// Stamp a run of dabs: on the GPU when a device is ready, otherwise (or if the device fails)
+    /// with the reference CPU kernel.
     ///
-    /// Once a stroke owns a GPU engine, every later dab goes to it whatever its size: the stroke
-    /// alpha then lives on the GPU only, so mixing in CPU stamps would let the two diverge. A
-    /// stroke that starts small and grows is seeded from the CPU alpha tile by tile.
+    /// Once a stroke owns a GPU engine, every later dab goes to it: the stroke alpha then lives on
+    /// the GPU only, so mixing in CPU stamps would let the two diverge. A stroke begun on the CPU
+    /// (the device was not ready yet) is seeded from the CPU alpha tile by tile.
     fn stamp_batch(&mut self, doc: &mut Doc, st: &BrushProgram, dabs: &[Footprint]) {
         if dabs.is_empty() {
             return;
         }
         self.ensure_flow_lut(st);
-        if self.gpu.is_none() && !self.gpu_failed && gpu_allowed() && dabs.iter().any(Footprint::big) {
+        if self.gpu.is_none() && !self.gpu_failed && gpu_allowed() && dabs.iter().any(Footprint::paints) {
             self.gpu = crate::brush::gpu_ink::GpuBrushEngine::try_new(self.tw as u32, self.th as u32);
             if let Some(engine) = self.gpu.as_mut() {
                 engine.set_capture(self.gpu_capture);
@@ -332,7 +331,7 @@ impl Dabs {
         if self.gpu.is_some() && self.stamp_gpu(doc, st, dabs) {
             return;
         }
-        // Compatibility path (small brushes, no device, or a GPU failure): the reference kernel
+        // Compatibility path (no device yet, or a GPU failure): the reference kernel
         // with all existing shape, flow, blend and dithering behaviour.
         for &f in dabs {
             match f {

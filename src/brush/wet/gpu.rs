@@ -7,20 +7,6 @@ use super::*;
 /// (or a couple of brush areas, for brushes so big that one stamp is already over it).
 pub(super) const GPU_GROUP_AREA: i64 = 4_000_000;
 
-/// Should a Blend stroke with a brush of `size` px run on the GPU? Set `INKU_BLEND_CPU=1` to force
-/// the CPU engine (for comparing, or for debugging a driver).
-pub(super) fn gpu_blend_wanted(size: i32) -> bool {
-    if gpu_forced() {
-        return gpu_allowed();
-    }
-    if !gpu_allowed() {
-        return false;
-    }
-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let off = *OFF.get_or_init(|| std::env::var_os("INKU_BLEND_CPU").is_some_and(|v| v != "0"));
-    !off && size >= crate::brush::gpu_ink::min_gpu_brush_size() && crate::gpu::is_ready()
-}
-
 pub(super) fn kind_code(kind: SmudgeKind) -> u32 {
     match kind {
         SmudgeKind::Smear => 0,

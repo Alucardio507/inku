@@ -30,9 +30,8 @@
 //!     (`Leftovers`) and starts the next stamp from the exact value. A weak smudge therefore
 //!     builds up smoothly instead of rounding away to nothing, with no random noise at all; and
 //!     each stroke rounds at its own threshold (`blend::threshold`), so strokes add up too.
-//!   * With a ready GPU and a brush of at least `MIN_GPU_BRUSH_SIZE` px the whole engine runs on the
-//!     device instead (`gpu_wet.rs`): the touched tiles and the carried paint stay resident for
-//!     the stroke, every stamp of a pointer event is one compute pass, and only the changed rows
+//!   * With a ready GPU the whole engine runs on the device instead (`gpu_wet.rs`): the touched
+//!     tiles and the carried paint stay resident for the stroke, every stamp of a pointer event is one compute pass, and only the changed rows
 //!     come back. This module still decides everything that depends on geometry alone (stamp
 //!     positions, pickup shares, slide) and keeps the CPU engine as reference and fallback.
 //!   * Everything scales with the brush: pickup and Mix exchange are rates per brush-width of
@@ -58,7 +57,7 @@ use super::texture::grain_factor;
 use std::sync::Arc;
 use crate::blend::{threshold, AlphaLock};
 use super::dynamics::Sample;
-use super::engine::{gpu_allowed, gpu_forced, Engine, MAX_STAMPS_PER_SEGMENT};
+use super::engine::{gpu_allowed, Engine, MAX_STAMPS_PER_SEGMENT};
 use super::tip::*;
 use crate::compute::par_chunks;
 use crate::{
@@ -230,7 +229,7 @@ pub(super) struct Smudge {
 impl Smudge {
     /// Pick up the picture under a brush centred on (x, y). Nothing is painted.
     pub(super) fn new(doc: &Doc, x: f64, y: f64, size: i32, st: &BrushProgram, source: Option<Arc<PickupSource>>) -> Smudge {
-        let gpu = if gpu_blend_wanted(size) { SmudgeGpu::try_new(doc, source.clone(), st.shape) } else { None };
+        let gpu = if gpu_allowed() { SmudgeGpu::try_new(doc, source.clone(), st.shape) } else { None };
         let size = if gpu.is_some() { size.min(SMUDGE_MAX_GPU) } else { size.min(SMUDGE_MAX_CPU) };
         let cell = cell_for(size, GRID_TARGET);
         let mut s = Smudge {
