@@ -151,6 +151,7 @@ pub(super) fn build_field(def: &'static ParamDef, start: Value, min_side: f64) -
             // The number next to it shares the slider's adjustment: type a value, or drag.
             let digits: u32 = if step >= 1.0 { 0 } else if step >= 0.1 { 1 } else { 2 };
             let spin = gtk::SpinButton::new(Some(&scale.adjustment()), step, digits);
+            crate::no_wheel::ignore_wheel(&spin);
             spin.connect_output(move |s| {
                 s.set_text(&format_number(s.value(), step, unit));
                 glib::Propagation::Stop
@@ -199,6 +200,7 @@ pub(super) fn build_field(def: &'static ParamDef, start: Value, min_side: f64) -
             precise(&scale, 1.0, marks, ANGLE_SNAP);
             // The number shares the slider's adjustment: type a value, or drag.
             let spin = gtk::SpinButton::new(Some(&scale.adjustment()), 1.0, 0);
+            crate::no_wheel::ignore_wheel(&spin);
             spin.connect_output(|s| {
                 s.set_text(&format!("{}°", (s.value().round() as i32).rem_euclid(360)));
                 glib::Propagation::Stop
@@ -253,7 +255,7 @@ pub(super) fn track(scale: &gtk::Scale) -> Option<(f64, f64)> {
 ///   the track and the knob's middle goes to the pointer. Values always land on the step.
 /// * Hold Shift (at any time during the drag) and the knob moves ten times slower, from where it
 ///   is, for fine values; the sticky points (`points`, within `reach`) do not stick then.
-/// * The wheel moves 1% of the range per notch (at least one step); with Shift, exactly one step.
+/// * The wheel changes nothing (`no_wheel`).
 pub(super) fn precise(scale: &gtk::Scale, step: f64, points: Vec<f64>, reach: f64) {
     let adj = scale.adjustment();
     let quantise = {
@@ -338,31 +340,7 @@ pub(super) fn precise(scale: &gtk::Scale, step: f64, points: Vec<f64>, reach: f6
     }
     scale.add_controller(gesture);
 
-    let wheel = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::BOTH_AXES);
-    wheel.set_propagation_phase(gtk::PropagationPhase::Capture);
-    let pending = Rc::new(Cell::new(0.0f64));
-    {
-        let adj = adj.clone();
-        wheel.connect_scroll(move |c, dx, dy| {
-            // Up / right = more. Smooth (touchpad) deltas add up to whole notches.
-            let fine = c.current_event_state().contains(gdk::ModifierType::SHIFT_MASK);
-            let smooth = c.unit() == gdk::ScrollUnit::Surface;
-            let delta = if dy != 0.0 { -dy } else { dx };
-            let total = pending.get() + if smooth { delta / 20.0 } else { delta };
-            let notches = total.trunc();
-            pending.set(total - notches);
-            if notches != 0.0 {
-                let range = adj.upper() - adj.lower();
-                let unit = if fine { step } else { (range * 0.01 / step).round().max(1.0) * step };
-                let v = quantise(adj.value() + notches * unit);
-                if adj.value() != v {
-                    adj.set_value(v);
-                }
-            }
-            glib::Propagation::Stop
-        });
-    }
-    scale.add_controller(wheel);
+    crate::no_wheel::ignore_wheel(scale);
 }
 
 /// How close (degrees) an angle slider must be to a cardinal direction to stick to it.

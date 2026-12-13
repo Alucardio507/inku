@@ -522,8 +522,13 @@ impl InkCanvas {
         self.queue_draw();
     }
 
+    /// Select what is drawn on a layer, or on every picked layer if it is picked.
     pub fn layer_alpha_to_selection(&self, index: usize) {
-        let changed = self.imp().state.borrow_mut().doc.layer_alpha_to_selection(index);
+        let changed = {
+            let mut st = self.imp().state.borrow_mut();
+            let targets = st.doc.targets(index);
+            st.doc.layers_alpha_to_selection(&targets)
+        };
         if changed {
             self.imp().state.borrow_mut().sel_cache = None;
             self.queue_draw();

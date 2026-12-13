@@ -13,6 +13,9 @@
 //!   * Enter applies: the bitmap is resampled with nearest neighbour into the canvas (`doc.rs`),
 //!     and the selection outline is carried to the new place. The whole session is ONE step of
 //!     the document's history. Escape throws everything away and the canvas is exactly as it was.
+//!   * With several layers picked (Ctrl+click in the layer list), each is lifted in the same
+//!     rectangle (`LayerStack::lift_picked`): one box moves them all, the floating picture is
+//!     their composite, and Enter puts each back on its own layer, still one step.
 //!
 //! Everything in here is plain data and arithmetic (no drawing), so it is unit tested below.
 
@@ -34,7 +37,12 @@ impl AsRef<[u8]> for OwnedPixels {
 
 /// The tool's session: what floats, where it is, and the steps for undo / redo.
 pub struct Transform {
+    /// The selected layer's lift (it carries the selection's outline).
     pub src: Lifted,
+    /// With several layers picked, the other picked layers' lifts (by layer id; same rectangle,
+    /// same box) and the layer to select again afterwards (see `LayerStack::lift_picked`).
+    pub others: Vec<(u64, Lifted)>,
+    pub restore: Option<u64>,
     /// The picked-up pixels as one texture (made once; moving and scaling only change how it is drawn).
     pub tex: gdk::Texture,
     /// `glib::monotonic_time` when the session began (the info panel fades in from here).
@@ -81,20 +89,30 @@ fn box_reduce(pix: &[u32], w: usize, h: usize, f: usize) -> (Vec<u32>, usize, us
 
 impl Transform {
     pub fn new(src: Lifted) -> Self {
+        Self::with_layers(src, Vec::new(), None, None)
+    }
+
+    /// A transform of several layers' lifts at once, shown as `picture` (their composite; the
+    /// lifts are what is applied). See `LayerStack::lift_picked`.
+    pub fn with_layers(src: Lifted, others: Vec<(u64, Lifted)>, restore: Option<u64>, picture: Option<Vec<u32>>) -> Self {
         let (w, h) = src.size();
+        let shown: &[u32] = picture.as_deref().unwrap_or(&src.pix);
         let tex = if w.max(h) > PREVIEW_MAX_SIDE {
             let f = (w.max(h) as usize).div_ceil(PREVIEW_MAX_SIDE as usize);
-            let (small, ow, oh) = box_reduce(&src.pix, w as usize, h as usize, f);
+            let (small, ow, oh) = box_reduce(shown, w as usize, h as usize, f);
             let bytes = glib::Bytes::from_owned(OwnedPixels(small));
             gdk::MemoryTexture::new(ow as i32, oh as i32, gdk::MemoryFormat::R8g8b8a8Premultiplied, &bytes, ow * 4)
                 .upcast::<gdk::Texture>()
         } else {
-            let bytes = glib::Bytes::from(as_bytes(&src.pix));
+            let bytes = match picture {
+                Some(own) => glib::Bytes::from_owned(OwnedPixels(own)),
+                None => glib::Bytes::from(as_bytes(&src.pix)),
+            };
             gdk::MemoryTexture::new(w, h, gdk::MemoryFormat::R8g8b8a8Premultiplied, &bytes, (w * 4) as usize)
                 .upcast::<gdk::Texture>()
         };
         let xf = Xf::of_bounds(src.bounds);
-        Transform { src, tex, born: glib::monotonic_time(), xf, start: xf, steps: vec![xf], at: 0, drag: None, hover: Hit::Body }
+        Transform { src, others, restore, tex, born: glib::monotonic_time(), xf, start: xf, steps: vec![xf], at: 0, drag: None, hover: Hit::Body }
     }
 
     /// Nothing changed since the start, so applying would do nothing. (Never true for a paste:

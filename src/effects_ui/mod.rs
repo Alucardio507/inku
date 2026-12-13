@@ -146,7 +146,8 @@ pub fn open_last(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u
 fn open_inner(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64, kind: EffectKind, slide: bool) {
     let Some(window) = anchor.root().and_then(|r| r.dynamic_cast::<gtk::Window>().ok()) else { return };
     let Some(overlay) = window.child().and_then(|c| c.downcast::<gtk::Overlay>().ok()) else { return };
-    let Some((w, h, pixels)) = canvas.effect_begin(layer_id) else { return };
+    // (On every picked layer if this one is picked.)
+    let Some((w, h, layers)) = canvas.effect_begin_layers(layer_id, true) else { return };
     add_style();
     LAST.with(|l| l.set(Some(kind)));
 
@@ -351,7 +352,7 @@ fn open_inner(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64,
         kind,
         w,
         h,
-        source: Arc::new(pixels),
+        sources: layers.into_iter().map(|(id, px)| (id, Arc::new(px))).collect(),
         fields: fields.clone(),
         revision: Cell::new(0),
         shown: Cell::new(u64::MAX),

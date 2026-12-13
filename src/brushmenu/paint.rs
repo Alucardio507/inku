@@ -1,4 +1,4 @@
-//! The Paint page: how paint lands. The pen's blend mode, alpha lock, flow and "opacity sets pixels
+//! The Paint page: how paint lands. The pen's blend mode, alpha lock (also the Blend tool's), flow and "opacity sets pixels
 //! directly"; wet ink (pen and eraser); and the wet paint's settings, the Blend tool's and wet
 //! ink's (what it does, how far paint travels, how much it picks up and from which layers, its colour,
 //! charge, touch-down and running dry, Soften's blur).
@@ -369,8 +369,12 @@ impl PaintPage {
         let wet = blending || o.ink.wet;
         self.mode_row.set_visible(pen);
         self.mode_row.set_sensitive(!wet); // (wet paint mixes; it has no blend mode)
-        self.lock_row.set_visible(pen);
-        self.lock_row.set_sensitive(!wet); // (nor an alpha lock)
+        // Alpha lock works wet too (the Blend tool's included), but not Reverse: it would block
+        // the stroke's own wet paint after its first stamp.
+        self.lock_row.set_visible(pen || blending);
+        for (b, l) in self.lock.iter().zip(AlphaLock::ALL) {
+            b.set_sensitive(!(wet && l == AlphaLock::Inverse));
+        }
         self.flow_row.set_visible(!blending);
         self.direct_row.set_visible(!blending);
         self.wet_head.set_visible(!blending);

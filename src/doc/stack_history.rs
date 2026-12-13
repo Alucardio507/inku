@@ -24,6 +24,9 @@ pub(super) enum Step {
     Move { id: u64, at: usize },
     /// The layer with this id was renamed from `name`: flipping gives it that name back.
     Rename { id: u64, name: String },
+    /// Layers were reordered together (picked rows dragged as one): the order (ids, bottom to
+    /// top) they were in. Flipping puts them back in it.
+    Order(Vec<u64>),
 }
 
 /// A layer edit still growing its step (see `LayerStack::open_edit`).
@@ -31,6 +34,7 @@ pub(super) enum Step {
 pub(super) enum OpenEdit {
     Move(u64),
     Rename(u64),
+    Order,
 }
 
 pub(super) struct CanvasStep {
@@ -136,8 +140,11 @@ impl LayerStack {
         if self.open_edit != Some(edit) || !self.future.is_empty() {
             return None;
         }
-        self.history.last_mut().filter(|s| matches!((&**s, edit),
-            (Step::Move { id, .. }, OpenEdit::Move(e)) | (Step::Rename { id, .. }, OpenEdit::Rename(e)) if *id == e))
+        self.history.last_mut().filter(|s| match (&**s, edit) {
+            (Step::Order(_), OpenEdit::Order) => true,
+            (Step::Move { id, .. }, OpenEdit::Move(e)) | (Step::Rename { id, .. }, OpenEdit::Rename(e)) => *id == e,
+            _ => false,
+        })
     }
 
     /// Log a structural step made after `begin_structural`.
@@ -228,6 +235,15 @@ impl LayerStack {
                 self.revision = self.revision.wrapping_add(1);
                 self.last_changed = None;
                 Some(Step::Rename { id, name: old })
+            }
+            Step::Order(ids) => {
+                let now: Vec<u64> = self.layers.iter().map(|l| l.id).collect();
+                let active_id = self.active_id();
+                self.reorder(&ids);
+                self.select_after_flip(active_id, 0);
+                self.revision = self.revision.wrapping_add(1);
+                self.last_changed = None;
+                Some(Step::Order(now))
             }
             Step::Group(steps) => {
                 // Applied last to first; the reverse group is then stored in that order, so

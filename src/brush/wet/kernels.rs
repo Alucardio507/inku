@@ -1,7 +1,25 @@
 //! The wet engine's CPU reference kernels: sampling, the Gaussian soften (direct and IIR),
-//! motion blur along the stroke, and the round footprint's coverage.
+//! motion blur along the stroke, the round footprint's coverage, and the alpha lock.
 
 use super::*;
+
+/// Does the wet brush keep the layer's alpha (alpha lock On)? Reverse has no wet version: it
+/// would block the stroke's own wet paint after its first stamp. The eraser never locks.
+pub(super) fn locks_alpha(st: &BrushProgram) -> bool {
+    st.alpha_lock == AlphaLock::On && !st.erases()
+}
+
+/// Alpha lock for a working colour (premultiplied, alpha 0..=1): `now`, what the lay-down made
+/// of `under`, rescaled to `under`'s alpha, so the colour changes and the layer's shape never
+/// does. The WGSL `lock_alpha` in `gpu_wet/smudge.wgsl` must match.
+#[inline]
+pub(super) fn lock_alpha(under: [f32; 4], now: [f32; 4]) -> [f32; 4] {
+    if now[3] <= 1e-6 {
+        return under;
+    }
+    let k = under[3] / now[3];
+    [now[0] * k, now[1] * k, now[2] * k, under[3]]
+}
 
 /// The Gaussian's weight `k` px from the centre (not normalised; the GPU computes the same).
 #[inline]

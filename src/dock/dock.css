@@ -259,19 +259,18 @@ button.ink-colour-button, .ink-settings button.ink-colour-button {
     font-size: 12px;
     font-weight: 600;
 }
+/* No chrome: the navigator's rounded picture is the button (dock/panel.rs). */
 .ink-dock button.ink-navigator {
-    background: alpha(white, 0.10);
-    color: inherit;
-    border: 1px solid alpha(white, 0.12);
-    border-radius: 10px;
+    background: none;
+    border: none;
     box-shadow: none;
+    outline: none;
     min-width: 0;
-    min-height: 40px;
-    padding: 2px 4px;
+    min-height: 0;
+    padding: 0;
 }
 .ink-dock button.ink-navigator:hover {
-    background: alpha(white, 0.18);
-    border-color: alpha(#4c9aff, 0.65);
+    filter: brightness(1.15);
 }
 .ink-layers-body {
     padding: 12px;
@@ -298,12 +297,17 @@ button.ink-colour-button, .ink-settings button.ink-colour-button {
     border-radius: 9px;
     background: alpha(white, 0.035);
 }
-/* The selected layer: a clearly stronger fill, an accent bar down its left edge and a thin
-   outline, and its name in bold white; the other names are dimmed a little so the
-   difference reads at a glance. */
-.ink-layer-row.selected {
-    background: alpha(#4c9aff, 0.40);
-    box-shadow: inset 4px 0 0 #4c9aff, inset 0 0 0 1px alpha(#4c9aff, 0.85);
+/* The selected layer and the layers picked with it (Ctrl / Shift + click): a solid accent
+   fill, as every other chosen thing in the app. The selected one (the one
+   painted on) only has its name a little bolder. */
+.ink-layer-row.selected, .ink-layer-row.picked,
+.ink-layer-row.selected.dragging, .ink-layer-row.picked.dragging {
+    background: #4c9aff;
+}
+.ink-layer-row.selected checkbutton check:checked, .ink-layer-row.picked checkbutton check:checked {
+    background-color: #14161a;
+    border-color: #14161a;
+    color: white;
 }
 .ink-layer-row button.layer-name {
     background: transparent;
@@ -312,9 +316,11 @@ button.ink-colour-button, .ink-settings button.ink-colour-button {
 .ink-layer-row button.layer-name label {
     opacity: 0.70;
 }
-.ink-layer-row.selected button.layer-name label {
+.ink-layer-row.selected button.layer-name label, .ink-layer-row.picked button.layer-name label {
     opacity: 1;
     color: white;
+}
+.ink-layer-row.selected button.layer-name label {
     font-weight: 800;
 }
 .ink-layer-row button.layer-name:disabled {

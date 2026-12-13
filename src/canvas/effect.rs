@@ -59,12 +59,26 @@ impl State {
     }
 }
 
+impl State {
+    /// What the running effect's previews of the layer with this id are put together against.
+    fn base_of(&self, layer_id: u64) -> Option<std::sync::Arc<crate::doc::PreviewBase>> {
+        self.effect_bases.iter().find(|(id, _)| *id == layer_id).map(|(_, b)| b.clone())
+    }
+}
+
 impl InkCanvas {
     /// An effect starts on the layer with this id: returns a copy of its pixels (width, height,
     /// premultiplied) to work on elsewhere, and locks the canvas against drawing until
     /// `effect_finish`. `None`, with a short notice, while a stroke or transform is going on, or
     /// if the layer is gone or locked, or another effect is already running.
     pub fn effect_begin(&self, layer_id: u64) -> Option<(usize, usize, Vec<u32>)> {
+        self.effect_begin_layers(layer_id, false).map(|(w, h, mut layers)| (w, h, layers.remove(0).1))
+    }
+
+    /// `effect_begin`, and with `together` on every picked layer if this one is picked: a copy
+    /// of each one's pixels (by layer id, this one first). `None` if any of them cannot take it.
+    #[allow(clippy::type_complexity)]
+    pub fn effect_begin_layers(&self, layer_id: u64, together: bool) -> Option<(usize, usize, Vec<(u64, Vec<u32>)>)> {
         let mut st = self.imp().state.borrow_mut();
         if st.effect_active {
             return None;
@@ -77,23 +91,39 @@ impl InkCanvas {
             st.say("That layer is gone");
             return None;
         };
-        let snapshot = match st.doc.layer_pixels(index) {
-            Ok(snapshot) => snapshot,
-            Err(why) => {
-                st.say(why);
-                return None;
+        let mut targets = if together { st.doc.targets(index) } else { vec![index] };
+        targets.sort_by_key(|&i| i != index); // (this one first)
+        let mut layers = Vec::with_capacity(targets.len());
+        let mut size = (0, 0);
+        for &i in &targets {
+            match st.doc.layer_pixels(i) {
+                Ok((w, h, px)) => {
+                    size = (w, h);
+                    layers.push((st.doc.layers()[i].id, px));
+                }
+                Err(why) => {
+                    st.say(why);
+                    return None;
+                }
             }
-        };
-        if st.doc.select_layer(index) {
-            st.sel_cache = None; // selections are stored per layer
-            st.picking = false;
         }
+        if targets.len() > 1 {
+            st.doc.focus_layer(index);
+        } else {
+            st.doc.select_layer(index);
+        }
+        st.sel_cache = None; // selections are stored per layer
+        st.picking = false;
         st.effect_active = true;
-        st.effect_base = st.doc.layer_preview_base(index).map(std::sync::Arc::new);
+        st.effect_bases = targets
+            .iter()
+            .zip(&layers)
+            .filter_map(|(&i, (id, _))| st.doc.layer_preview_base(i).map(|b| (*id, std::sync::Arc::new(b))))
+            .collect();
         drop(st);
         self.notify_changed();
         self.notify_tool_changed();
-        Some(snapshot)
+        Some((size.0, size.1, layers))
     }
 
     /// Shows an effect's result on the layer (a preview: nothing is kept until `effect_finish`).
@@ -105,7 +135,7 @@ impl InkCanvas {
             if !st.effect_active {
                 return;
             }
-            let fast = match (prepared, st.effect_base.clone()) {
+            let fast = match (prepared, st.base_of(layer_id)) {
                 (Some(prep), Some(base)) => st.doc.preview_layer_prepared(index, &base, prep),
                 _ => false,
             };
@@ -122,7 +152,7 @@ impl InkCanvas {
     pub fn effect_base(&self, layer_id: u64) -> Option<std::sync::Arc<crate::doc::PreviewBase>> {
         let st = self.imp().state.borrow();
         st.doc.index_of(layer_id)?;
-        st.effect_base.clone()
+        st.base_of(layer_id)
     }
 
     /// `effect_show` for a preview already put together against `effect_base`: the UI thread only
@@ -132,7 +162,7 @@ impl InkCanvas {
         let shown = {
             let mut st = self.imp().state.borrow_mut();
             let Some(index) = st.doc.index_of(layer_id) else { return false };
-            let Some(base) = st.effect_base.clone().filter(|_| st.effect_active) else { return false };
+            let Some(base) = st.base_of(layer_id).filter(|_| st.effect_active) else { return false };
             st.doc.preview_layer_prepared(index, &base, prep)
                 || pixels.is_some_and(|px| st.doc.preview_layer_pixels(index, px))
         };
@@ -169,14 +199,18 @@ impl InkCanvas {
     /// The effect is over. With `keep` what is shown becomes one undo step (true if the picture
     /// changed); otherwise the layer goes back to how it was. The canvas can be drawn on again.
     pub fn effect_finish(&self, layer_id: u64, keep: bool) -> bool {
+        self.effect_finish_layers(&[layer_id], keep)
+    }
+
+    /// `effect_finish` for every layer of an effect begun with `effect_begin_layers`: kept, they
+    /// are one undo step together.
+    pub fn effect_finish_layers(&self, layer_ids: &[u64], keep: bool) -> bool {
         let changed = {
             let mut st = self.imp().state.borrow_mut();
-            let changed = match st.doc.index_of(layer_id) {
-                Some(index) => st.doc.finish_layer_preview(index, keep),
-                None => false,
-            };
+            let indices: Vec<usize> = layer_ids.iter().filter_map(|&id| st.doc.index_of(id)).collect();
+            let changed = st.doc.finish_layer_previews(&indices, keep);
             st.effect_active = false;
-            st.effect_base = None;
+            st.effect_bases.clear();
             st.effect_centre = None;
             if keep && !changed {
                 st.say("The effect changed nothing");

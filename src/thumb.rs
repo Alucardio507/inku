@@ -137,6 +137,13 @@ pub fn append_picture(snap: &gtk::Snapshot, texture: &gdk::Texture, rect: &graph
     snap.append_scaled_texture(texture, gsk::ScalingFilter::Linear, rect);
 }
 
+/// Clips what is drawn next to `rect` with rounded corners; `snap.pop()` ends it.
+pub fn push_rounded_clip(snap: &gtk::Snapshot, rect: &graphene::Rect, radius: f32) {
+    let r = radius.min(rect.width() * 0.5).min(rect.height() * 0.5).max(0.0);
+    let corner = graphene::Size::new(r, r);
+    snap.push_rounded_clip(&gsk::RoundedRect::new(*rect, corner, corner, corner, corner));
+}
+
 /// The canvas's transparent-paper tone with the breathing checker over `rect` (anchored at its
 /// top-left corner), squares `cell` logical pixels wide, at a fade `level`. `scale` is the
 /// widget's scale factor, so the tile's pixels are device pixels.

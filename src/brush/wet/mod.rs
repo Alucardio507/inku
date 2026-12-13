@@ -49,14 +49,14 @@
 use bytemuck::Zeroable;
 
 use super::gpu_wet::{
-    GpuStamp, Job, SmudgeGpu, CARRY_HALF, FLAG_INIT, FLAG_ROTATE, FLAG_TURNED, OP_LAY, OP_MIX, OP_RESAMPLE, OP_SMEAR_UPDATE, OP_SOFTEN,
+    GpuStamp, Job, SmudgeGpu, CARRY_HALF, FLAG_ALPHA_LOCK, FLAG_INIT, FLAG_ROTATE, FLAG_TURNED, OP_LAY, OP_MIX, OP_RESAMPLE, OP_SMEAR_UPDATE, OP_SOFTEN,
 };
 use super::mix::MixSpace;
 use super::source::{self, PickupSource};
 use super::preset::BrushDirection;
 use super::texture::grain_factor;
 use std::sync::Arc;
-use crate::blend::threshold;
+use crate::blend::{threshold, AlphaLock};
 use super::dynamics::Sample;
 use super::engine::{gpu_allowed, gpu_forced, Engine, MAX_STAMPS_PER_SEGMENT};
 use super::tip::*;

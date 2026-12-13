@@ -203,9 +203,10 @@ pub(crate) struct State {
     transform: Option<Transform>,
     /// An effect's pop-up is open (its preview is an open edit of one layer): nothing may draw.
     effect_active: bool,
-    /// The layer as the running effect found it: what its previews are put together against
-    /// (`doc::PreviewBase`), on the effect's worker thread.
-    effect_base: Option<std::sync::Arc<crate::doc::PreviewBase>>,
+    /// Each layer as the running effect found it (by layer id; several when picked layers take
+    /// it together): what its previews are put together against (`doc::PreviewBase`), on the
+    /// effect's worker thread.
+    effect_bases: Vec<(u64, std::sync::Arc<crate::doc::PreviewBase>)>,
     /// The centre of the effect being set up, as fractions (0..=1) of the canvas's width and
     /// height, for effects that have one: a handle shows there and the pen or mouse moves it.
     effect_centre: Option<(f64, f64)>,
@@ -303,7 +304,7 @@ impl State {
             cursor_node: RefCell::new(None),
             transform: None,
             effect_active: false,
-            effect_base: None,
+            effect_bases: Vec::new(),
             effect_centre: None,
             centre_moved: None,
             clip: None,

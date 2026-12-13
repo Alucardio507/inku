@@ -40,6 +40,9 @@
 //! Layers .......... dock button. Every layer is equal (no special background) and there may be
 //!                   none: the canvas is then transparent, and painting makes a layer. Drag a
 //!                   row to glide it through the stack; click the box to hide a layer.
+//!                   Ctrl+click picks more layers (Shift+click a run of them): dragging a picked
+//!                   row moves them as one block, and its menu, box and delete button act on
+//!                   them all; Ctrl+T and effects then work on every picked layer too.
 //! Selection ....... G  lasso tool (drag with mouse or pen, let go to select what is inside;
 //!                   each lasso adds to the selection). Ctrl+A select all, Ctrl+D select none,
 //!                   both with any tool. Drawing, erasing and fill only change the selection.
@@ -98,6 +101,7 @@ mod gpu_util;
 mod io;
 mod log;
 mod names;
+mod no_wheel;
 mod perf;
 mod perf_hud;
 mod pixel_buffer;

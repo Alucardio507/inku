@@ -77,6 +77,9 @@ impl Smudge {
         } else {
             s.turn = [1.0, 0.0, 1.0, 0.0];
         }
+        if locks_alpha(st) {
+            s.misc[1] |= FLAG_ALPHA_LOCK;
+        }
         s
     }
 

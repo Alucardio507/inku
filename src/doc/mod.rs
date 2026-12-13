@@ -64,6 +64,7 @@ mod pixels;
 mod lift;
 mod preview;
 mod snapshot;
+mod pick;
 mod stack;
 mod stack_history;
 mod render_data;

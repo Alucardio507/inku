@@ -4,7 +4,7 @@
 use super::*;
 
 /// A round marker: filled with `fill`, with a white ring and a dark outline so it shows on anything.
-/// A change of colour counts as finished this long after its last step (a scroll run, typing).
+/// A change of colour counts as finished this long after its last step (typing).
 pub(super) const CHANGE_SETTLE_MS: u64 = 450;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -45,22 +45,22 @@ impl Track {
         let (name, tip, entry_tip) = match axis {
             Axis::L => (
                 "L",
-                "Lightness. Drag, or scroll; hold Shift for fine control.",
+                "Lightness. Drag; hold Shift for fine control.",
                 "Lightness in % (0 black - 100 white). Math works (*0.5). Enter applies.",
             ),
             Axis::C => (
                 "C",
-                "Chroma (colourfulness). The tick marks the most sRGB can show at this lightness and hue.\nDrag, or scroll; hold Shift for fine control.",
+                "Chroma (colourfulness). The tick marks the most sRGB can show at this lightness and hue.\nDrag; hold Shift for fine control.",
                 "Chroma, 0 - 0.33 (a % means a share of 0.4, as in CSS). Math works. Enter applies.",
             ),
             Axis::H => (
                 "H",
-                "Hue. Drag, or scroll; hold Shift for fine control.",
+                "Hue. Drag; hold Shift for fine control.",
                 "Hue in degrees, 0 - 360. Math works (+30). Enter applies.",
             ),
             Axis::A => (
                 "A",
-                "Opacity of the pen (and of fills). Drag, or scroll; hold Shift for fine control.",
+                "Opacity of the pen (and of fills). Drag; hold Shift for fine control.",
                 "Opacity in % (1 - 100). Math works (-10). Enter applies.",
             ),
         };
@@ -94,7 +94,7 @@ pub struct Picker {
     pub(super) recent_row: gtk::Box,
     pub(super) recent_btns: Vec<(gtk::Button, gtk::DrawingArea)>,
     pub(super) recent: RefCell<Vec<Rgb>>,
-    /// The canvas colour when the current change began (a drag, a scroll run, typing), so that
+    /// The canvas colour when the current change began (a drag, typing), so that
     /// only where a gesture ends joins the recent colours, not every colour along the way.
     pub(super) base: Cell<Option<Rgb>>,
     /// A drag on the wheel or a slider is in progress: the change has not ended yet.
@@ -415,7 +415,7 @@ impl Picker {
         self.push_recent(c);
     }
 
-    /// A change of the wheel's own (drag, scroll, typing) reaches the canvas: remember where it
+    /// A change of the wheel's own (drag, typing) reaches the canvas: remember where it
     /// started, if this is its first step.
     pub(super) fn begin_change(&self) {
         if self.base.get().is_none() {
@@ -602,18 +602,6 @@ impl Picker {
         self.set_axis_t(axis, value);
     }
 
-    /// Step an axis (scroll wheel): `steps` notches, a tenth of a notch with `fine`.
-    pub(super) fn nudge(self: &Rc<Self>, axis: Axis, steps: f64, fine: bool) {
-        let k = if fine { FINE } else { 1.0 };
-        match axis {
-            Axis::L => self.ok_l.set((self.ok_l.get() + steps * 0.01 * k).clamp(0.0, 1.0)),
-            Axis::C => self.ok_c.set((self.eff_c() + steps * 0.005 * k).clamp(0.0, CMAX)),
-            Axis::H => self.ok_h.set((self.ok_h.get() + steps / 360.0 * k).rem_euclid(1.0)),
-            Axis::A => self.alpha.set((self.alpha.get() + steps * 0.01 * k).clamp(MIN_OPACITY, 1.0)),
-        }
-        self.commit();
-    }
-
     /// One slider: its colours are the colours the axis passes through with the other two held
     /// where they are; what sRGB cannot show is dimmed, and a tick marks the chroma limit.
     pub(super) fn draw_track(&self, axis: Axis, cr: &cairo::Context, w: f64, h: f64) {
@@ -734,15 +722,7 @@ impl Picker {
             });
             t.area.add_controller(drag);
 
-            let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
-            let weak = Rc::downgrade(self);
-            scroll.connect_scroll(move |sc, _, dy| {
-                if let Some(me) = weak.upgrade() {
-                    me.nudge(axis, -dy, sc.current_event_state().contains(gdk::ModifierType::SHIFT_MASK));
-                }
-                glib::Propagation::Stop
-            });
-            t.area.add_controller(scroll);
+            crate::no_wheel::ignore_wheel(&t.area);
 
             // The number: every edit that is a number applies at once; the text is tidied when
             // the field lets go of the keyboard.
@@ -898,20 +878,9 @@ impl Picker {
         self.area.add_controller(drag);
     }
 
-    /// Scroll over the wheel to turn the hue a degree at a time (Shift: a fifth of a degree).
+    /// The wheel ignores the scroll wheel (`no_wheel`).
     pub(super) fn connect_scroll(self: &Rc<Self>) {
-        let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
-        let weak = Rc::downgrade(self);
-        scroll.connect_scroll(move |sc, _, dy| {
-            if let Some(me) = weak.upgrade() {
-                let step = if sc.current_event_state().contains(gdk::ModifierType::SHIFT_MASK) { 0.2 } else { 1.0 };
-                let d = -dy * step / 360.0;
-                me.ok_h.set((me.ok_h.get() + d).rem_euclid(1.0));
-                me.commit();
-            }
-            glib::Propagation::Stop
-        });
-        self.area.add_controller(scroll);
+        crate::no_wheel::ignore_wheel(&self.area);
     }
 
     /// Follow the pointer to `p` (a point of the wheel).

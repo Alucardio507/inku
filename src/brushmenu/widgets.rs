@@ -253,6 +253,7 @@ pub(super) fn slider_row(title: &str, low: &str, high: &str) -> (gtk::Box, gtk::
     scale.set_round_digits(0);
     scale.add_css_class("ink-brush-slider");
     scale.set_focusable(false);
+    crate::no_wheel::ignore_wheel(&scale);
     scale.add_mark(0.0, gtk::PositionType::Bottom, Some(low));
     scale.add_mark(100.0, gtk::PositionType::Bottom, Some(high));
     let col = gtk::Box::new(gtk::Orientation::Vertical, 2);

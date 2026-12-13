@@ -44,7 +44,7 @@ brush/ink/tests.rs ~400L Tests of the ink engine: coverage, flow and opacity, bl
 brush/library.rs ~350L The brush library: named presets to choose from in the brush editor
 brushmenu/curve.rs ~250L gtk A response-curve editor: the curve a sensor goes through
 brushmenu/dynamics.rs ~600L gtk The Dynamics page: what follows the pen (`brush::dynamics`)
-brushmenu/mod.rs ~350L gtk The brush editor: right-click the brush button in the dock
+brushmenu/mod.rs ~400L gtk The brush editor: right-click the brush button in the dock
 brushmenu/paint.rs ~450L gtk The Paint page: how paint lands
 brushmenu/presets.rs ~300L gtk The preset chooser in the editor's header: a button naming the current
 brushmenu/stroke.rs ~100L gtk The Stroke page: how the stroke follows the pen (`brush::path`)
@@ -65,18 +65,18 @@ brush/wet/gpu.rs ~300L The wet engine on the GPU: when a stroke goes there, plan
 brush/wet/kernels.rs ~250L The wet engine's CPU reference kernels: sampling, the Gaussian soften
 brush/wet/mod.rs ~550L The wet engine (`Smudge`): the Blend tool's, and the pen's with wet ink
 brush/wet/paint.rs ~650L The paint the brush carries on the CPU: picking it up, turning
-brush/wet/tests.rs ~900L gtk Tests of the wet engine: the CPU kernels, paint carrying
+brush/wet/tests.rs ~950L gtk Tests of the wet engine: the CPU kernels, paint carrying
 calc.rs ~150L A tiny calculator for number fields (as in Krita): type `1024*2`
 canvas/bench_hooks.rs ~200L gtk Hooks the scripted benchmark (`crate::bench`) drives the canvas through
 canvas/camera.rs ~100L gtk Moving the view: zoom, roll, flip, reset and fit
 canvas/cursor.rs ~550L gtk The brush cursor, the tool tag beside it, and the eyedropper (its loupe
 canvas/document.rs ~150L gtk The document as a whole: undo/redo, saving state, and replacing
 canvas/draw.rs ~200L gtk Drawing helpers shared by the canvas overlays: lines, cards
-canvas/effect.rs ~200L gtk A layer effect on the canvas: its live preview, the centre handle
+canvas/effect.rs ~250L gtk A layer effect on the canvas: its live preview, the centre handle
 canvas/frame.rs ~450L gtk The canvas frame (hold F): drag the canvas edges to crop or extend
 canvas/imp.rs ~650L gtk The GObject side of the canvas widget: its callbacks, the snapshot
 canvas/input.rs ~400L gtk Pointer input: press, motion and release of pen, mouse
-canvas/layers.rs ~250L gtk Layer operations and the previews the dock shows (layer thumbnails
+canvas/layers.rs ~350L gtk Layer operations and the previews the dock shows (layer thumbnails
 canvas/mod.rs ~650L gtk The canvas widget: GPU rendering + all pointer input
 canvas/notice.rs ~250L gtk Short notices over the canvas and the step hints (undo/redo limits
 canvas/pulse.rs ~450L gtk The undo/redo pulse: a glow that grows out of the pixels a history step
@@ -84,7 +84,7 @@ canvas/resize.rs ~400L gtk Brush resizing: the Ctrl+Alt drag with its guide, the
 canvas/scene.rs ~850L gtk Drawing the document: tiles on the GPU compositor or through GSK
 canvas/selection.rs ~550L gtk The selection on the canvas: the glint over what is selected, marching
 canvas/tools.rs ~250L gtk Tool choice and tool settings: colour, size, opacity, the brush presets
-canvas/transform.rs ~650L gtk The transform tool on the canvas: handles, hit testing, dragging
+canvas/transform.rs ~700L gtk The transform tool on the canvas: handles, hit testing, dragging
 color/button.rs ~150L gtk The round colour button: shows a colour, opens the picker
 color/geometry.rs ~150L gtk The wheel's geometry: where the hue ring and the lightness/chroma
 color_math.rs ~100L UI-independent colour conversion routines shared by the document engine
@@ -96,20 +96,21 @@ color/popover.rs ~350L gtk The panel the picker opens in: inside the window (not
 color/tests.rs ~150L gtk Tests of colour parsing, the wheel geometry and the gamut
 compute.rs ~200L The application's single bounded CPU execution pool
 doc/history.rs ~450L A layer's undo history: patches (the pixels a step changed, before
-dock/layers.rs ~650L gtk The layers popover: a row per layer (preview, name, visibility, menu)
+dock/layers.rs ~800L gtk The layers popover: a row per layer (preview, name, visibility, menu)
 dock/layout.rs ~400L gtk Where the dock sits and how it shows: its rectangle at an edge, how far
 dock/mod.rs ~450L gtk The tool dock: a small panel at one edge of the window that stays out
-dock/panel.rs ~900L gtk The dock's panel: its controls (tool, size, opacity, colour), wiring
+dock/panel.rs ~950L gtk The dock's panel: its controls (tool, size, opacity, colour), wiring
 doc/layer_file_tests.rs ~300L Layer stacks built for the file tests (`crate::io`), and their own tests
 doc/lift.rs ~250L Lifting pixels off a layer for the transform tool and the clipboard
 doc/mod.rs ~300L The document: a sparse grid of pixel tiles plus patch-based undo/redo
 doc/paint.rs ~350L Painting into a layer: rectangles, spans and hulls of ink (clipped
+doc/pick.rs ~600L Several layers at once: Ctrl+click in the layer list picks layers
 doc/pixels.rs ~350L A layer's pixels as a whole: reading them (a pixel, a row, all
 doc/preview.rs ~250L Live previews over a layer (effects): the base the preview is computed
 doc/render_data.rs ~250L What the canvas reads from the stack to draw it: per-tile render data
 doc/snapshot.rs ~500L The document as data: snapshots for saving (taken without stopping
 doc/stack_history.rs ~300L The stack's undo history: one timeline over every layer's own history
-doc/stack.rs ~700L The layer stack: the layers of a drawing, the active one, and every
+doc/stack.rs ~750L The layer stack: the layers of a drawing, the active one, and every
 doc/tests.rs ~1200L Tests of the document: painting, undo, layers, lifting, snapshots
 doc/tile.rs ~200L The tiles a layer is made of: their pixels, the render bookkeeping
 effects/ascii.rs ~350L ASCII art: the layer redrawn as a grid of text characters, one per
@@ -125,7 +126,7 @@ effects/mod.rs ~600L Layer effects: blur, dithering, pixel sorting, pixel gravit
 effects/params.rs ~50L Short ways to write an effect's settings (`slider`, `choice`, `toggle`
 effects/sort.rs ~200L Pixel sorting: runs of pixels along rows or columns, sorted
 effects/tests.rs ~200L Tests of the effects: what each does to known pictures, and its edge
-effects_ui/fields.rs ~400L gtk The effect bar's settings: one widget per setting (`Field`), built
+effects_ui/fields.rs ~350L gtk The effect bar's settings: one widget per setting (`Field`), built
 effects_ui/layout.rs ~150L gtk Where the settings sit in the bar: the spots they keep, the cell width
 effects_ui/mod.rs ~550L gtk The effect bar: where an effect's settings are set, over the canvas
 effects_ui/session.rs ~300L gtk One effect being set up (`Session`): the live preview on a worker
@@ -157,6 +158,7 @@ io/tests.rs ~300L Tests of saving and opening: round trips, foreign files, damag
 log.rs ~750L Opt-in diagnostic log, written for another AI (or a human) to read
 main.rs ~150L gtk App entry and the list of every shortcut (the window and its wiring
 names.rs ~150L Random three-word drawing names ("quiet-amber-fox"), so a drawing
+no_wheel.rs ~50L gtk The scroll wheel never changes a value: sliders and number fields
 perf_hud.rs ~800L gtk The performance overlay: a small translucent panel over the canvas
 perf.rs ~550L The performance readout for the title bar: raw per-frame numbers
 pixel_buffer.rs ~150L Explicit metadata for tightly packed or row-padded 8-bit image buffers
@@ -174,6 +176,6 @@ select.rs ~750L Selection: which canvas pixels may be painted
 settings.rs ~500L Small, versioned user preferences for inku
 thumb.rs ~200L gtk Small thumbnails drawn by GSK on the GPU (the dock's navigator
 tool.rs ~200L Tools and their settings as plain data (the dock picks and edits them)
-transform.rs ~150L gtk The transform tool (Ctrl+T): move and scale the selection, or the whole
+transform.rs ~200L gtk The transform tool (Ctrl+T): move and scale the selection, or the whole
 view.rs ~500L Camera: screen = offset + R(angle) * diag(fx, fy) * zoom * canvas
 <!-- map:end -->

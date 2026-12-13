@@ -1,7 +1,7 @@
 //! Colour choice: an OKLCH wheel, a hue ring with a lightness/chroma square inside it (the
 //! square's chroma axis is stretched to the hue's own gamut, so it is filled with colour), and
 //! under it a slider and a number for each of L, C and H. The sliders are painted with the colours
-//! they pass through; Shift-drag (or Shift-scroll) on the square, the ring or a slider is the fine
+//! they pass through; Shift-drag on the square, the ring or a slider is the fine
 //! control. A field under it all shows the colour as `oklch(L C H)` and takes that or a hex
 //! colour, pasted or typed (Enter rewrites a hex as OKLCH). Under the sliders sits the pen's
 //! opacity: a slider painted as a ramp from clear to the colour, over a checkerboard, and a number

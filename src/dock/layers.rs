@@ -106,7 +106,7 @@ pub(super) fn glide_layers(
 }
 
 impl Inner {
-    /// Show the layer menu (from the layers button, by a click of either kind).
+    /// Show the layer list (a left click on the layers button).
     pub(super) fn open_layers(self: &Rc<Self>) {
         self.ui.settings_popover.popdown();
         self.settings_open.set(false);
@@ -118,6 +118,34 @@ impl Inner {
         self.ui.layers_popover.set_pointing_to(self.beside_dock(self.ui.layers_btn.upcast_ref()).as_ref());
         self.ui.layers_popover.popup();
         self.evaluate();
+    }
+
+    /// Right-click on the layers button: show the layer list with the selected layer's menu
+    /// open, as if that row had been right-clicked. With no layers, just the list.
+    pub(super) fn open_current_layer_menu(self: &Rc<Self>) {
+        self.open_layers();
+        let selected = self.canvas.layers().into_iter().find(|i| i.selected).map(|i| i.id);
+        let Some(id) = selected else { return };
+        // As a row's own right-click: keep the navigator alive and drop a pending hover-close.
+        self.layer_hover_count.set(self.layer_hover_count.get().max(1));
+        self.layer_hover_gen.set(self.layer_hover_gen.get().wrapping_add(1));
+        // The list has only just been asked to show: place the menu once its rows are laid out.
+        let weak = Rc::downgrade(self);
+        glib::idle_add_local_once(move || {
+            let Some(me) = weak.upgrade() else { return };
+            if !me.ui.layers_popover.is_visible() {
+                return;
+            }
+            for row in me.layer_rows.borrow().iter() {
+                if row.id == id {
+                    let point = gdk::Rectangle::new(0, (ROW_H / 2.0).round() as i32, 1, 1);
+                    row.menu.set_pointing_to(Some(&point));
+                    row.menu.popup();
+                } else if row.menu.is_visible() {
+                    row.menu.popdown();
+                }
+            }
+        });
     }
 
     /// Close every layer row's right-click menu.
@@ -171,6 +199,7 @@ impl Inner {
     pub(super) fn refresh_layers(self: &Rc<Self>) {
         let mut infos = self.canvas.layers();
         infos.reverse(); // frontmost layer first, as in common painting applications
+        let picked = infos.iter().filter(|i| i.picked).count();
         let mut rows = self.layer_rows.borrow_mut();
 
         // Layers that are gone lose their row.
@@ -237,7 +266,19 @@ impl Inner {
             } else {
                 r.row.remove_css_class("selected");
             }
-            r.name_button.set_tooltip_text(Some(if info.selected { "Selected layer" } else { "Select layer" }));
+            if info.picked && !info.selected {
+                r.row.add_css_class("picked");
+            } else {
+                r.row.remove_css_class("picked");
+            }
+            let tip = match (info.selected, info.picked) {
+                (true, _) => "Selected layer (Ctrl+click picks more layers, Shift+click a run of them)",
+                (false, true) => "Picked layer: click to select it alone, Ctrl+click to let it go",
+                _ => "Select layer (Ctrl+click to pick it too, Shift+click to pick the run up to it)",
+            };
+            r.name_button.set_tooltip_text(Some(tip));
+            let together = if info.picked { picked } else { 1 };
+            r.delete.set_tooltip_text(Some(&if together > 1 { format!("Delete {together} picked layers") } else { "Delete layer".into() }));
         }
         let height = (infos.len() as f64 * ROW_PITCH - ROW_GAP).max(0.0);
         self.ui.layer_list.set_size_request(ROW_W, height as i32);
@@ -274,7 +315,7 @@ impl Inner {
 
         // This thumbnail is cropped to the pixels that actually exist in this layer. It does not
         // reserve empty space for the rest of the canvas, so small marks remain easy to recognize.
-        // It fills the row's whole inner height (no frame), and an empty layer has none at all
+        // It fills the row's whole inner height (no frame, rounded corners), and an empty layer has none at all
         // (hidden), so an empty row reads as empty at a glance.
         // Drawn by GSK (thumb.rs): the picture is a texture made when the layer changes.
         let preview_data: Rc<RefCell<Option<(u32, u32, gdk::Texture)>>> = Rc::new(RefCell::new(None));
@@ -285,8 +326,10 @@ impl Inner {
                     let scale = (w / *iw as f32).min(h / *ih as f32);
                     let (dw, dh) = (*iw as f32 * scale, *ih as f32 * scale);
                     let rect = graphene::Rect::new((w - dw) * 0.5, (h - dh) * 0.5, dw, dh);
+                    crate::thumb::push_rounded_clip(snap, &rect, 6.0);
                     crate::thumb::append_checker(snap, &rect, 4, thumb.scale_factor(), thumb.checker_level());
                     crate::thumb::append_picture(snap, texture, &rect);
+                    snap.pop();
                 }
             }
         });
@@ -304,11 +347,7 @@ impl Inner {
         name_button.set_halign(gtk::Align::Fill);
         name_button.set_focusable(false);
         name_button.set_focus_on_click(false);
-        {
-            let canvas = self.canvas.clone();
-            let index = index.clone();
-            name_button.connect_clicked(move |_| canvas.select_layer(index.get()));
-        }
+        // (Pressing the row selects or picks its layer: see `layer_drag_begin`.)
 
         let delete = gtk::Button::with_label("×");
         delete.set_focusable(false);
@@ -340,6 +379,8 @@ impl Inner {
         menu.add_css_class("ink-brush");
         let menu_body = gtk::Box::new(gtk::Orientation::Vertical, 6);
         menu_body.add_css_class("ink-layer-menu");
+        // The menu acts on every picked layer when its row is one of them: it says how many
+        // (labels set as it opens, see `connect_show` below).
         let duplicate = gtk::Button::with_label("Duplicate layer");
         duplicate.set_focusable(false);
         {
@@ -401,6 +442,13 @@ impl Inner {
                 menu.connect_show(move |_| swatch.queue_draw());
             }
             let text = gtk::Label::new(Some("Recolour with current colour"));
+            {
+                let (canvas, index, text) = (self.canvas.clone(), index.clone(), text.clone());
+                menu.connect_show(move |_| {
+                    let n = canvas.layer_targets(index.get());
+                    text.set_text(&if n > 1 { format!("Recolour {n} layers") } else { "Recolour with current colour".into() });
+                });
+            }
             text.set_xalign(0.0);
             content.append(&swatch);
             content.append(&text);
@@ -429,6 +477,29 @@ impl Inner {
                 canvas.merge_layer_down(index.get(), all);
             });
             merge_row.append(&button);
+        }
+        let merge_picked = gtk::Button::with_label("Merge picked layers");
+        merge_picked.set_focusable(false);
+        merge_picked.set_tooltip_text(Some("Combine every picked layer into one, at the lowest one's place"));
+        {
+            let (canvas, menu) = (self.canvas.clone(), menu.clone());
+            merge_picked.connect_clicked(move |_| {
+                menu.popdown();
+                canvas.merge_picked_layers();
+            });
+        }
+        {
+            let (canvas, index) = (self.canvas.clone(), index.clone());
+            let (duplicate, invert, merge_row, merge_picked) = (duplicate.clone(), invert.clone(), merge_row.clone(), merge_picked.clone());
+            menu.connect_show(move |_| {
+                let n = canvas.layer_targets(index.get());
+                let many = n > 1;
+                duplicate.set_label(&if many { format!("Duplicate {n} layers") } else { "Duplicate layer".into() });
+                invert.set_label(&if many { format!("Invert colours of {n} layers") } else { "Invert layer colours".into() });
+                merge_row.set_visible(!many);
+                merge_picked.set_label(&format!("Merge {n} picked layers"));
+                merge_picked.set_visible(many);
+            });
         }
         // The name is changed as it is typed: no button to press.
         let rename_entry = gtk::Entry::new();
@@ -465,8 +536,17 @@ impl Inner {
             });
         }
 
+        {
+            let (canvas, index, effects_open, alpha) = (self.canvas.clone(), index.clone(), effects_open.clone(), alpha.clone());
+            menu.connect_show(move |_| {
+                let n = canvas.layer_targets(index.get());
+                effects_open.set_label(&if n > 1 { format!("Effects on {n} layers") } else { "Effects".into() });
+                alpha.set_label(&if n > 1 { format!("Use alpha of {n} layers as selection") } else { "Use alpha as selection".into() });
+            });
+        }
         menu_body.append(&duplicate);
         menu_body.append(&merge_row);
+        menu_body.append(&merge_picked);
         menu_body.append(&alpha);
         menu_body.append(&invert);
         menu_body.append(&recolor);
@@ -562,9 +642,9 @@ impl Inner {
         drag.set_button(gdk::BUTTON_PRIMARY);
         drag.set_propagation_phase(gtk::PropagationPhase::Capture);
         let weak = Rc::downgrade(self);
-        drag.connect_drag_begin(move |_, x, y| {
+        drag.connect_drag_begin(move |gesture, x, y| {
             if let Some(me) = weak.upgrade() {
-                me.layer_drag_begin(x, y);
+                me.layer_drag_begin(x, y, gesture.current_event_state());
             }
         });
         let weak = Rc::downgrade(self);
@@ -589,8 +669,9 @@ impl Inner {
     }
 
     /// The pointer went down on the list: remember which row, and select it right away (on
-    /// press, not on release, so choosing a layer feels instant).
-    pub(super) fn layer_drag_begin(&self, x: f64, y: f64) {
+    /// press, not on release, so choosing a layer feels instant). With Ctrl the row is picked
+    /// too (or let go), with Shift the run up to it is: no drag then.
+    pub(super) fn layer_drag_begin(&self, x: f64, y: f64, keys: gdk::ModifierType) {
         let hit = {
             let rows = self.layer_rows.borrow();
             rows.iter()
@@ -610,8 +691,22 @@ impl Inner {
             *self.layer_drag.borrow_mut() = None;
             return;
         }
+        let range = keys.contains(gdk::ModifierType::SHIFT_MASK);
+        if range || keys.contains(gdk::ModifierType::CONTROL_MASK) {
+            *self.layer_drag.borrow_mut() = None;
+            self.canvas.pick_layer(index, range);
+            return;
+        }
         *self.layer_drag.borrow_mut() = Some(LayerDrag { id, grab: y - row_y, start: y, moving: false });
-        self.canvas.select_layer(index);
+        // A picked row keeps the picks until it is let go without a drag (it might be the
+        // handle of a group drag); any other row is selected alone at once.
+        let layers = self.canvas.layers();
+        let in_group = layers.iter().filter(|l| l.picked).count() > 1 && layers.iter().any(|l| l.id == id && l.picked);
+        if in_group {
+            self.canvas.focus_layer(index);
+        } else {
+            self.canvas.select_layer(index);
+        }
     }
 
     pub(super) fn layer_drag_update(&self, gesture: &gtk::GestureDrag, dy: f64) {
@@ -637,6 +732,12 @@ impl Inner {
                 }
             }
             glide_layers(&self.ui.layer_list, &self.layer_rows, &self.layer_drag, &self.layer_ticking);
+            // A picked row takes the other picked layers along: they close up around it now and
+            // follow it as one block (the model moves them; their rows glide after it).
+            let index = self.layer_rows.borrow().iter().find(|r| r.id == id).map(|r| r.index.get());
+            if let Some(index) = index {
+                self.canvas.move_layer(index, index);
+            }
         }
         let (index, count) = {
             let rows = self.layer_rows.borrow();
@@ -662,6 +763,12 @@ impl Inner {
     pub(super) fn layer_drag_end(&self) {
         let Some(d) = self.layer_drag.borrow_mut().take() else { return };
         if !d.moving {
+            // A click (no drag) on a picked row: now it is selected alone.
+            // (The index is taken first: selecting refreshes the rows, which borrows them.)
+            let index = self.layer_rows.borrow().iter().find(|r| r.id == d.id).map(|r| r.index.get());
+            if let Some(index) = index {
+                self.canvas.select_layer(index);
+            }
             return;
         }
         self.canvas.seal_layer_edit(); // the whole drag is one undo step

@@ -43,11 +43,14 @@ impl State {
             self.say(HIDDEN_LAYER);
             return;
         }
-        match self.doc.lift() {
-            Ok(lifted) => {
+        // (Every picked layer is lifted along: see `LayerStack::lift_picked`.)
+        match self.doc.lift_picked() {
+            Ok((lifted, others, restore)) => {
                 self.picking = false; // (the lasso stays selected underneath: it is back after Enter / Esc)
                 self.notice = None;
-                self.transform = Some(Transform::new(lifted));
+                self.sel_cache = None; // (the topmost picked layer is selected meanwhile)
+                let picture = (!others.is_empty()).then(|| self.doc.floating_picture(&lifted, &others));
+                self.transform = Some(Transform::with_layers(lifted, others, restore, picture));
                 self.update_hover();
             }
             Err(LiftError::Empty) => self.say("Nothing to transform: nothing is drawn or selected"),
@@ -603,12 +606,14 @@ impl InkCanvas {
                 st.release(b); // finish the drag first
             }
             let Some(t) = st.transform.take() else { return false };
+            st.sel_cache = None;
+            let ids: Vec<u64> = t.others.iter().map(|(id, _)| *id).collect();
             if t.is_noop() {
-                st.doc.abort_stroke(); // nothing moved: nothing to apply, no history step
+                st.doc.end_lift_picked(None, &ids, t.restore); // nothing moved: nothing to apply, no history step
                 false
             } else {
-                let Transform { src, xf, .. } = t;
-                st.doc.commit_lifted(src, xf)
+                let Transform { src, others, restore, xf, .. } = t;
+                st.doc.end_lift_picked(Some((src, others, xf)), &ids, restore)
             }
         };
         self.after_transform(changed);
@@ -625,8 +630,11 @@ impl InkCanvas {
             if st.mode == Mode::Xform {
                 st.mode = Mode::Idle;
             }
-            st.transform = None;
-            st.doc.abort_stroke();
+            st.sel_cache = None;
+            if let Some(t) = st.transform.take() {
+                let ids: Vec<u64> = t.others.iter().map(|(id, _)| *id).collect();
+                st.doc.end_lift_picked(None, &ids, t.restore);
+            }
         }
         self.after_transform(false);
         true

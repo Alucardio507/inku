@@ -89,6 +89,7 @@ pub(super) fn size_card(app: Rc<App>, purpose: SizeCard) {
         s.set_tooltip_text(Some("Math works here: 1024*2, 4096/2, or *2 to double what is there"));
         s.set_width_chars(8);
         s.set_hexpand(true);
+        crate::no_wheel::ignore_wheel(&s);
         s
     };
     let (w, h) = (spin(dw), spin(dh));

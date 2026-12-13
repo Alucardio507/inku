@@ -887,3 +887,49 @@ fn blend_showcase() {
     use gtk4::prelude::TextureExt;
     tex.save_to_png(&out).unwrap();
 }
+
+#[test]
+fn alpha_lock_keeps_the_layer_shape_wet() {
+    // Opaque red, a half-transparent band and an empty part; a locked wet pen and a locked Blend
+    // stroke across all three change colours but never an alpha, on both engines.
+    crate::gpu::initialize_async();
+    for _ in 0..100 {
+        if crate::gpu::is_ready() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let start = || {
+        let mut d = Doc::new(240, 60);
+        d.fill_rect(IRect { x0: 0, y0: 0, x1: 100, y1: 60 }, crate::tool::pixel(240, 30, 20, 255));
+        d.fill_rect(IRect { x0: 100, y0: 0, x1: 160, y1: 60 }, crate::blend::pack_at([10.0, 20.0, 60.0, 128.0], 0.5));
+        d
+    };
+    let lock = |o: &mut BrushPreset| o.ink.alpha_lock = crate::blend::AlphaLock::On;
+    let styles = [wet_pen(lock), blend_style(BrushPreset::default().with(lock))];
+    let engines: &[bool] = if crate::gpu::is_ready() { &[false, true] } else { &[false] };
+    for &gpu in engines {
+        for (which, style) in ["wet pen", "blend"].iter().zip(&styles) {
+            force_gpu_for_tests(Some(gpu));
+            let mut d = start();
+            let mut s = Stroke::new(*style);
+            d.begin_stroke();
+            for i in 0..=44 {
+                s.add(&mut d, 10.0 + 5.0 * i as f64, 30.0, 1.0);
+            }
+            s.finish(&mut d);
+            d.end_stroke();
+            force_gpu_for_tests(None);
+            let before = start();
+            let mut changed = 0;
+            for y in 0..60 {
+                for x in 0..240 {
+                    let (a, b) = (before.pixel_at(x, y).to_ne_bytes(), d.pixel_at(x, y).to_ne_bytes());
+                    assert_eq!(a[3], b[3], "alpha at ({x}, {y}) changed (gpu {gpu}, {which})");
+                    changed += (a != b) as i32;
+                }
+            }
+            assert!(changed > 500, "the stroke painted (gpu {gpu}, {which}): {changed} pixels");
+        }
+    }
+}

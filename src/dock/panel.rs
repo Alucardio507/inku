@@ -24,6 +24,7 @@ pub(super) fn build_panel(canvas: &InkCanvas) -> Widgets {
         s.set_focusable(false);
         s.set_focus_on_click(false);
         s.set_tooltip_text(Some(tip));
+        crate::no_wheel::ignore_wheel(&s);
         s
     };
     // Size: position along the slider 0..1, shown on a logarithmic scale (see `size_to_t`).
@@ -78,15 +79,19 @@ pub(super) fn build_panel(canvas: &InkCanvas) -> Widgets {
     // thumbnail itself is a wide, shallow area and fits the canvas aspect ratio inside it.
     // As wide as the colour button and a little taller than the old 34px, so the navigator no
     // longer sets the dock's width (at 72px it made the dock ~20px wider than everything else).
+    // Like a layer row's thumbnail: the picture fills the whole thumbnail area (no backdrop, no
+    // inset, no frame), the checker only under it, made at twice its size. The button has no
+    // chrome of its own (dock.css): the rounded picture is the button.
     // Drawn by GSK (thumb.rs): the picture is a texture remade only when the drawing changed,
     // at most every `PREVIEW_REFRESH_US` (a stroke changes it every frame); the checker under
     // it breathes every displayed frame.
-    let navigator_preview = crate::thumb::Thumb::new(50, 38, {
+    const NAV_W: i32 = 50;
+    const NAV_H: i32 = 40;
+    let navigator_preview = crate::thumb::Thumb::new(NAV_W, NAV_H, {
         let canvas = canvas.clone();
         // (stamp, when made, size, picture)
         let cache: RefCell<Option<(u64, i64, u32, u32, gdk::Texture)>> = RefCell::new(None);
         move |thumb, snap, w, h| {
-            snap.append_color(&gdk::RGBA::new(0.10, 0.10, 0.11, 1.0), &graphene::Rect::new(0.0, 0.0, w, h));
             let stamp = canvas.navigator_preview_stamp();
             let now = glib::monotonic_time();
             let (changed, stale) = cache.borrow().as_ref().map_or((true, true), |c| (c.0 != stamp, c.0 != stamp && now - c.1 >= PREVIEW_REFRESH_US));
@@ -95,18 +100,17 @@ pub(super) fn build_panel(canvas: &InkCanvas) -> Widgets {
             }
             if stale {
                 *cache.borrow_mut() = canvas
-                    .navigator_preview(64, 64)
+                    .navigator_preview(NAV_W as u32 * 2, NAV_H as u32 * 2)
                     .and_then(|(stamp, iw, ih, rgba)| crate::thumb::texture(iw, ih, &rgba).map(|t| (stamp, now, iw, ih, t)));
             }
             let cache = cache.borrow();
             let Some((_, _, iw, ih, texture)) = cache.as_ref() else { return };
-            let pad = 3.0;
-            let (area_w, area_h) = ((w - pad * 2.0).max(1.0), (h - pad * 2.0).max(1.0));
-            let scale = (area_w / *iw as f32).min(area_h / *ih as f32);
+            let scale = (w / *iw as f32).min(h / *ih as f32);
             let (dw, dh) = (*iw as f32 * scale, *ih as f32 * scale);
             let (x, y) = ((w - dw) * 0.5, (h - dh) * 0.5);
             let rect = graphene::Rect::new(x, y, dw, dh);
-            crate::thumb::append_checker(snap, &rect, 5, thumb.scale_factor(), thumb.checker_level());
+            crate::thumb::push_rounded_clip(snap, &rect, 8.0);
+            crate::thumb::append_checker(snap, &rect, 4, thumb.scale_factor(), thumb.checker_level());
             crate::thumb::append_picture(snap, texture, &rect);
             if let Some((vx, vy, vw, vh)) = canvas.navigator_viewport() {
                 let view = graphene::Rect::new(x + vx as f32 * dw, y + vy as f32 * dh, (vw as f32 * dw).max(1.0), (vh as f32 * dh).max(1.0));
@@ -114,7 +118,7 @@ pub(super) fn build_panel(canvas: &InkCanvas) -> Widgets {
                 // A 1.5 px line centred on the rectangle's edge, as the cairo stroke was.
                 append_outline(snap, &view, 1.5, gdk::RGBA::new(0.55, 0.74, 1.0, 0.98));
             }
-            append_outline(snap, &graphene::Rect::new(x + 0.5, y + 0.5, (dw - 1.0).max(0.0), (dh - 1.0).max(0.0)), 1.0, gdk::RGBA::new(1.0, 1.0, 1.0, 0.24));
+            snap.pop();
         }
     });
     navigator_preview.set_hexpand(false);
@@ -389,7 +393,6 @@ impl Inner {
                 me.close_edits();
                 me.dismiss_popovers();
                 me.brush_open.set(true);
-                me.brush_hover_count.set(1); // the pointer is on the brush button
                 me.brush_hover_gen.set(me.brush_hover_gen.get().wrapping_add(1));
                 me.brush_menu.popup(me.beside_dock(me.ui.tool.upcast_ref()));
                 me.evaluate();
@@ -410,7 +413,6 @@ impl Inner {
                     let Some(me) = weak.upgrade() else { return };
                     me.canvas.bench_tool(tool, tool.style().default_width);
                     me.brush_open.set(true);
-                    me.brush_hover_count.set(1);
                     me.brush_menu.show_page(&page);
                     me.brush_menu.popup(me.beside_dock(me.ui.tool.upcast_ref()));
                     me.evaluate();
@@ -420,7 +422,6 @@ impl Inner {
             self.brush_menu.connect_closed(move || {
                 if let Some(me) = weak.upgrade() {
                     me.brush_open.set(false);
-                    me.brush_hover_count.set(0);
                     me.brush_hover_gen.set(me.brush_hover_gen.get().wrapping_add(1));
                     me.canvas.grab_focus(); // the shortcuts work again
                     me.evaluate();
@@ -433,19 +434,17 @@ impl Inner {
                 let weak = Rc::downgrade(self);
                 hover.connect_enter(move |_, _, _| {
                     if let Some(me) = weak.upgrade() {
-                        me.brush_hover_count.set(me.brush_hover_count.get().saturating_add(1));
                         me.brush_hover_gen.set(me.brush_hover_gen.get().wrapping_add(1));
                     }
                 });
+                // No enter/leave counting: the mouse and the pen cross separately (a mouse
+                // leaving said nothing about the pen over the editor, and closed it). Whether to
+                // close is decided later by asking the device that left where it is.
                 let weak = Rc::downgrade(self);
-                hover.connect_leave(move |_| {
+                hover.connect_leave(move |c| {
                     if let Some(me) = weak.upgrade() {
-                        let count = me.brush_hover_count.get().saturating_sub(1);
-                        me.brush_hover_count.set(count);
-                        if count == 0 {
-                            me.brush_hover_gen.set(me.brush_hover_gen.get().wrapping_add(1));
-                            me.close_brush_later(me.brush_hover_gen.get());
-                        }
+                        me.brush_hover_gen.set(me.brush_hover_gen.get().wrapping_add(1));
+                        me.close_brush_later(me.brush_hover_gen.get(), c.current_event_device());
                     }
                 });
                 widget.add_controller(hover);
@@ -521,7 +520,8 @@ impl Inner {
             }
         });
         self.ui.layers_popover.add_controller(close_child_menus);
-        // Right-click opens the layer menu as well, like the click does.
+        // Right-click opens the layer list with the selected layer's own menu open, as if
+        // that row had been right-clicked.
         let right = gtk::GestureClick::new();
         right.set_button(gdk::BUTTON_SECONDARY);
         right.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -529,7 +529,7 @@ impl Inner {
         right.connect_pressed(move |gesture, _, _, _| {
             gesture.set_state(gtk::EventSequenceState::Claimed);
             if let Some(me) = weak.upgrade() {
-                me.open_layers();
+                me.open_current_layer_menu();
             }
         });
         self.ui.layers_btn.add_controller(right);
@@ -706,29 +706,47 @@ impl Inner {
         was_open
     }
 
-    /// The brush editor closes `POPUP_CLOSE_MS` after the pointer left it and the brush
-    /// button, unless it came back meanwhile (`generation` moved on). A button still held (a
-    /// slider dragged out of the panel) or the pointer still over a popup postpones it.
-    pub(super) fn close_brush_later(self: &Rc<Self>, generation: u64) {
+    /// The brush editor closes `POPUP_CLOSE_MS` after `device` (the mouse or the pen) left it
+    /// and the brush button, unless the pointer came back meanwhile (`generation` moved on).
+    /// Postponed while that device still holds a button (a slider dragged out of the panel), is
+    /// over a popup (the editor, or a list it opened) or the brush button, or is a pen lifted out
+    /// of range: putting the pen down a moment must not close the editor (it closes once the pen
+    /// comes back elsewhere, or on a click outside).
+    pub(super) fn close_brush_later(self: &Rc<Self>, generation: u64, device: Option<gdk::Device>) {
         let weak = Rc::downgrade(self);
         glib::timeout_add_local_once(Duration::from_millis(POPUP_CLOSE_MS), move || {
             let Some(me) = weak.upgrade() else { return };
             if me.brush_hover_gen.get() != generation || !me.brush_menu.popover().is_visible() {
                 return;
             }
-            let pointer = me.overlay.display().default_seat().and_then(|seat| seat.pointer());
-            let held = pointer.as_ref().is_some_and(|p| {
-                p.modifier_state().intersects(gdk::ModifierType::BUTTON1_MASK | gdk::ModifierType::BUTTON3_MASK)
-            });
-            // Still over a popup (the editor itself, or a list one of its drop-downs opened):
-            // the leave was GTK handing the pointer between surfaces.
-            let over_popup = pointer.as_ref().and_then(|p| p.surface_at_position().0).is_some_and(|s| me.is_popup_surface(&s));
-            if held || over_popup {
-                me.close_brush_later(generation);
+            let Some(device) = device.or_else(|| me.overlay.display().default_seat().and_then(|seat| seat.pointer())) else {
+                me.brush_menu.popover().popdown();
+                return;
+            };
+            let held = device.modifier_state().intersects(
+                gdk::ModifierType::BUTTON1_MASK | gdk::ModifierType::BUTTON2_MASK | gdk::ModifierType::BUTTON3_MASK,
+            );
+            let pen = device.source() == gdk::InputSource::Pen;
+            let stay = held
+                || match device.surface_at_position() {
+                    (None, _, _) => pen, // a pen out of range: wait for it to come back
+                    (Some(surface), x, y) => me.is_popup_surface(&surface) || me.over_brush_button(x, y),
+                };
+            if stay {
+                me.close_brush_later(generation, Some(device));
                 return;
             }
             me.brush_menu.popover().popdown();
         });
+    }
+
+    /// Whether a point on the window's surface is over the brush button.
+    fn over_brush_button(&self, x: f64, y: f64) -> bool {
+        let tool = &self.ui.tool;
+        let Some(native) = tool.native() else { return false };
+        let (tx, ty) = native.surface_transform();
+        tool.compute_bounds(&native)
+            .is_some_and(|b| b.contains_point(&graphene::Point::new((x - tx) as f32, (y - ty) as f32)))
     }
 
     /// Where a popover from `anchor` (a widget in the dock) should point so that it opens fully

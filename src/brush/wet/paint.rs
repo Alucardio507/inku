@@ -536,6 +536,7 @@ impl Smudge {
         let ef = e as f32;
         // Paper grain: the paint takes less in the grain's hollows (texture::grain_factor).
         let (grain, grain_inv) = (st.grain.strength as f32, (1.0 / st.grain.scale) as f32);
+        let lock = locks_alpha(st);
         let lay = |ri: usize, row: &mut [[f32; 4]]| {
             let py = fp.y0 + ri as i32;
             let dy = py as f64 + 0.5 - y;
@@ -585,11 +586,12 @@ impl Smudge {
                     SmudgeKind::Soften => blurred[((py - sb.y0) as usize) * sw + (px - sb.x0) as usize],
                 };
                 // Soften spreads the canvas's own paint (an average); the others lay paint on it.
-                row[xoff + i] = if kind == SmudgeKind::Soften {
+                let now = if kind == SmudgeKind::Soften {
                     std::array::from_fn(|k| under[k] + (carried[k] - under[k]) * share)
                 } else {
                     space.mix(under, carried, share)
                 };
+                row[xoff + i] = if lock { lock_alpha(under, now) } else { now };
             }
         };
         let rows = &mut self.work[rows_start * rw..(rows_start + fh) * rw];

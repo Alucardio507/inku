@@ -13,8 +13,10 @@
 //! Every control changes the preset through one `Edit` callback, which stores it, hands it to the
 //! canvas and shows it on every page again. Rows that do not apply are dimmed, never hidden:
 //! hiding resized the panel under the pointer (it is centred on the brush button), which then
-//! counted as leaving it and closed it. The pages are equally tall for the same reason. Options
-//! are remembered between sessions; "Reset" brings the tool back to its defaults.
+//! counted as leaving it and closed it. For the same reason the pages sit in a box as tall as the
+//! tallest (or the window's room), while each scrolls only as far as its own last row. Each page
+//! keeps its own scroll position while the editor is open; opening it starts them at the top.
+//! Options are remembered between sessions; "Reset" brings the tool back to its defaults.
 
 mod curve;
 mod dynamics;
@@ -74,6 +76,11 @@ pub struct BrushMenu {
     stack: gtk::Stack,
     /// The pages scroll when the window is too short for them.
     scroller: gtk::ScrolledWindow,
+    /// Each page's scroll position (`PAGES` order), the page showing, and a position to restore
+    /// once the scroller has the new page's height (`switch_page`).
+    scroll_at: Cell<[f64; PAGES.len()]>,
+    page: Cell<usize>,
+    restore: Cell<Option<f64>>,
     tip: Rc<tip::TipPage>,
     paint: Rc<paint::PaintPage>,
     dynamics: Rc<dynamics::DynamicsPage>,
@@ -131,7 +138,7 @@ impl BrushMenu {
             let dynamics = dynamics::DynamicsPage::new(edit.clone());
             let stroke = stroke::StrokePage::new(edit.clone());
             let stack = gtk::Stack::new();
-            stack.set_vhomogeneous(true);
+            stack.set_vhomogeneous(false); // (the scroller keeps the size: see `popup`)
             stack.set_hhomogeneous(true);
             stack.set_transition_type(gtk::StackTransitionType::None);
             for ((name, _), page) in PAGES.iter().zip([&tip.root, &paint.root, &dynamics.root, &stroke.root]) {
@@ -186,6 +193,9 @@ impl BrushMenu {
                 pages,
                 stack,
                 scroller,
+                scroll_at: Cell::new([0.0; PAGES.len()]),
+                page: Cell::new(0),
+                restore: Cell::new(None),
                 tip,
                 paint,
                 dynamics,
@@ -206,15 +216,25 @@ impl BrushMenu {
                 }
             }
         });
-        for (button, (name, _)) in self.pages.iter().zip(PAGES) {
+        for (i, button) in self.pages.iter().enumerate() {
             let weak = weak.clone();
             button.connect_toggled(move |b| {
                 if b.is_active()
                     && let Some(me) = weak.upgrade() {
-                        me.stack.set_visible_child_name(name);
+                        me.switch_page(i);
                     }
             });
         }
+        // A page's position can only be restored once the scroller knows its height.
+        self.scroller.vadjustment().connect_changed({
+            let weak = weak.clone();
+            move |adj| {
+                if let Some(me) = weak.upgrade()
+                    && let Some(v) = me.restore.take() {
+                        adj.set_value(v);
+                    }
+            }
+        });
         self.pages[0].set_active(true);
         self.popover.connect_closed({
             let weak = weak.clone();
@@ -261,17 +281,46 @@ impl BrushMenu {
         self.presets.set_tool(st.tool);
         self.show_options();
         // The pages get what the window has left below the header, preview and switcher (they
-        // scroll beyond that; all pages are as tall as the tallest, so switching never resizes).
-        // A scrollbar only when they do not fit, and then one that keeps its own room: one that
-        // comes and goes with the pointer (or the size) would cover the values at the right or
-        // squeeze the rows sideways.
+        // scroll beyond that). The scroller is as tall as the tallest page (or that room), so
+        // switching never resizes; each page scrolls only as far as its own end.
+        // A scrollbar only when a page does not fit, and then one that keeps its own room: one
+        // that comes and goes with the pointer (or the size) would cover the values at the right
+        // or squeeze the rows sideways.
         let window = self.canvas.root().map_or(0, |r| r.height());
         let room = if window > 0 { (window - CHROME).max(200) } else { i32::MAX };
-        let (_, tall, _, _) = self.stack.measure(gtk::Orientation::Vertical, -1);
-        self.scroller.set_max_content_height(if room == i32::MAX { -1 } else { room });
+        let tall = [&self.tip.root, &self.paint.root, &self.dynamics.root, &self.stroke.root]
+            .iter()
+            .map(|p| p.measure(gtk::Orientation::Vertical, -1).1)
+            .max()
+            .unwrap_or(0);
+        let height = tall.min(room);
+        // (min before max: GTK refuses a max below the current min)
+        self.scroller.set_min_content_height(-1);
+        self.scroller.set_max_content_height(height);
+        self.scroller.set_min_content_height(height);
         self.scroller.set_vscrollbar_policy(if tall > room { gtk::PolicyType::Always } else { gtk::PolicyType::Never });
+        // Every page starts at the top.
+        self.scroll_at.set([0.0; PAGES.len()]);
+        self.restore.set(None);
+        self.scroller.vadjustment().set_value(0.0);
         self.popover.set_pointing_to(at.as_ref());
         self.popover.popup();
+    }
+
+    /// Show page `i` (`PAGES`), at the position it was left at.
+    fn switch_page(&self, i: usize) {
+        let adj = self.scroller.vadjustment();
+        let mut at = self.scroll_at.get();
+        at[self.page.get()] = adj.value();
+        self.scroll_at.set(at);
+        self.page.set(i);
+        self.stack.set_visible_child_name(PAGES[i].0);
+        // Now if the height is unchanged, else when the scroller has the new one (only then: a
+        // restore left waiting would jump on some later change).
+        let page = [&self.tip.root, &self.paint.root, &self.dynamics.root, &self.stroke.root][i];
+        let upper = f64::from(page.measure(gtk::Orientation::Vertical, -1).1).max(adj.page_size());
+        adj.set_value(at[i]);
+        self.restore.set(((upper - adj.upper()).abs() > 0.5).then_some(at[i]));
     }
 
     /// Show the page called `name` (`PAGES`).

@@ -98,10 +98,16 @@ impl Doc {
     /// floating bitmap. The stroke this opens stays open until `commit_lifted` (one history
     /// step for the whole session) or `abort_stroke` (nothing happened).
     pub fn lift(&mut self) -> Result<Lifted, LiftError> {
+        self.lift_within(None)
+    }
+
+    /// `lift`, but with no selection the rectangle `area` is picked up (when given) instead of
+    /// this layer's own drawn bounds: layers lifted together share one rectangle.
+    pub(super) fn lift_within(&mut self, area: Option<IRect>) -> Result<Lifted, LiftError> {
         let lift_started = std::time::Instant::now();
         self.end_stroke();
         let selected = self.sel.is_active();
-        let found = if selected { self.sel.bounds() } else { self.content_bounds() };
+        let found = if selected { self.sel.bounds() } else { area.or_else(|| self.content_bounds()) };
         let bounds = found.ok_or(LiftError::Empty)?;
         let (bw, bh) = ((bounds.x1 - bounds.x0) as i64, (bounds.y1 - bounds.y0) as i64);
         if bw * bh > MAX_LIFT_PIXELS {

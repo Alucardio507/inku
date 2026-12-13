@@ -86,6 +86,8 @@ pub(crate) const FLAG_ROTATE: u32 = 8;
 /// The carried grid is turned (`turn`: the stroke's smear follows it): cell centres and the
 /// lay-down go through its frame.
 pub(crate) const FLAG_TURNED: u32 = 16;
+/// Alpha lock: the lay-down keeps every pixel's alpha (`wet::kernels::lock_alpha`).
+pub(crate) const FLAG_ALPHA_LOCK: u32 = 32;
 
 /// One entry of the per-stamp parameter table. The WGSL `Stamp` struct has exactly this layout.
 #[repr(C, align(16))]

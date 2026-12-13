@@ -617,6 +617,16 @@ fn deposit(x_in: f32, e: f32) -> f32 {
     return 1.0 - pow(rem, e);
 }
 
+// Alpha lock (FLAG_ALPHA_LOCK): what the lay-down made, rescaled to the alpha that was there,
+// so the layer's shape never changes. Matches wet::kernels::lock_alpha.
+fn lock_alpha(under: vec4<f32>, now: vec4<f32>) -> vec4<f32> {
+    if now.w <= 1e-6 {
+        return under;
+    }
+    let k = under.w / now.w;
+    return vec4<f32>(now.xyz * k, under.w);
+}
+
 @compute @workgroup_size(16, 16, 1)
 fn lay(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     if lid.x == 0u {
@@ -668,6 +678,9 @@ fn lay(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_i
                 var now = under + (carried - under) * share;
                 if s.grid.z != 2u {
                     now = mix_work(under, carried, share, space);
+                }
+                if (s.misc.y & 32u) != 0u {
+                    now = lock_alpha(under, now);
                 }
                 if store_exact(b, from_work(now, space), round_threshold(gx, gy, bitcast<u32>(s.grain.w))) {
                     atomicMax(&wg_lo[lid.y], 0xFFFFFFFFu - gx);

@@ -14,6 +14,9 @@ pub struct LayerInfo {
     pub name: String,
     pub visible: bool,
     pub selected: bool,
+    /// One of the layers picked together (Ctrl / Shift + click; see `pick.rs`): true for the
+    /// selected layer too.
+    pub picked: bool,
     pub locked: bool,
 }
 
@@ -46,9 +49,25 @@ pub(super) struct Layer {
     pub(super) doc: Doc,
 }
 
+/// A premultiplied pixel at opacity `k`: the same scaling `LayerStack::pixel_at` applies to a
+/// translucent layer.
+pub(super) fn faded(p: u32, k: f64) -> u32 {
+    if k >= 1.0 {
+        return p;
+    }
+    let mut b = p.to_ne_bytes();
+    for c in &mut b {
+        *c = (*c as f64 * k.clamp(0.0, 1.0)).round() as u8;
+    }
+    u32::from_ne_bytes(b)
+}
+
 pub struct LayerStack {
     pub(super) layers: Vec<Layer>, // bottom -> top
     pub(super) active: usize,
+    /// Layers picked along with the selected one (by id, never the selected one's): the layer
+    /// list's operations act on all of them (see `pick.rs`). Ids of layers gone are ignored.
+    pub(super) picked: Vec<u64>,
     pub(super) next_id: u64,
     pub(super) revision: u64,
     /// Unique identity for this document lifetime; guards late worker results across document swaps.
@@ -87,6 +106,7 @@ impl LayerStack {
         LayerStack {
             layers: vec![Layer { id: 1, name: "Layer 1".into(), visible: true, opacity: 1.0, locked: false, doc: Doc::new(w, h) }],
             active: 0,
+            picked: Vec::new(),
             next_id: 2,
             revision: 1,
             document_id: next_document_id(),
@@ -106,6 +126,7 @@ impl LayerStack {
         LayerStack {
             layers: vec![layer(1, Doc::paper(w, h, paper)), layer(2, Doc::new(w, h))],
             active: 1,
+            picked: Vec::new(),
             next_id: 3,
             revision: 1,
             document_id: next_document_id(),
@@ -142,6 +163,7 @@ impl LayerStack {
         LayerStack {
             layers,
             active,
+            picked: Vec::new(),
             next_id,
             revision: 1,
             document_id: next_document_id(),
@@ -180,6 +202,7 @@ impl LayerStack {
             name: l.name.clone(),
             visible: l.visible,
             selected: index == self.active,
+            picked: index == self.active || self.picked.contains(&l.id),
             locked: l.locked,
         }).collect()
     }
@@ -318,13 +341,14 @@ impl LayerStack {
         out
     }
 
+    /// Select the layer at `index`, alone: other picked layers are let go. False if nothing changed.
     pub fn select_layer(&mut self, index: usize) -> bool {
         self.sync_history(); // the steps made on the layer being left are recorded in order
         let Some(layer) = self.layers.get(index) else { return false };
-        if layer.locked || self.active == index { return false; }
-        let sel = self.take_selection();
-        self.active = index;
-        self.put_selection(sel);
+        if layer.locked { return false; }
+        let unpicked = !std::mem::take(&mut self.picked).is_empty();
+        if self.active == index { return unpicked; }
+        self.activate(index);
         // Merely choosing the layer is view state, not a document edit: do not mark the
         // drawing unsaved until its pixels or the stack structure actually changes.
         true
@@ -353,6 +377,7 @@ impl LayerStack {
             doc: Doc::new(w, h),
         });
         self.active = at;
+        self.picked.clear();
         self.put_selection(sel);
         self.revision = self.revision.wrapping_add(1);
         self.record(Step::Exists { id, select: before });
@@ -365,6 +390,19 @@ impl LayerStack {
         if index >= self.layers.len() { return false; }
         self.begin_structural();
         let before = self.active_id();
+        let sel = self.take_selection();
+        let id = self.insert_copy(index);
+        self.active = index + 1;
+        self.picked.clear();
+        self.put_selection(sel);
+        self.revision = self.revision.wrapping_add(1);
+        self.record(Step::Exists { id, select: before });
+        true
+    }
+
+    /// Put a copy of the layer at `index` right above it (same pixels, name + "copy",
+    /// visibility and opacity) and return its id. The caller keeps `active` right and records the step.
+    pub(super) fn insert_copy(&mut self, index: usize) -> u64 {
         let src = &self.layers[index];
         let base: String = src.name.chars().take(40).collect();
         let mut name = format!("{base} copy");
@@ -376,13 +414,8 @@ impl LayerStack {
         let id = self.next_id;
         let copy = Layer { id, name, visible: src.visible, opacity: src.opacity, locked: false, doc: src.doc.duplicate_pixels() };
         self.next_id += 1;
-        let sel = self.take_selection();
         self.layers.insert(index + 1, copy);
-        self.active = index + 1;
-        self.put_selection(sel);
-        self.revision = self.revision.wrapping_add(1);
-        self.record(Step::Exists { id, select: before });
-        true
+        id
     }
 
     pub fn set_layer_visible(&mut self, index: usize, visible: bool) -> bool {
@@ -459,7 +492,7 @@ impl LayerStack {
         if !self.layers[index - 1].visible || !self.layers[index].visible {
             return Err("Show both layers to merge them");
         }
-        self.merge_range(index - 1, index);
+        self.merge_layers_at(&[index - 1, index]);
         Ok(())
     }
 
@@ -475,24 +508,16 @@ impl LayerStack {
         if self.layers[..=index].iter().any(|l| !l.visible) {
             return Err("Show every layer from this one down to merge them");
         }
-        self.merge_range(0, index);
+        self.merge_layers_at(&(0..=index).collect::<Vec<_>>());
         Ok(())
     }
 
-    /// Composite layers `lo..=hi` (bottom first, each at its own opacity) into one new layer
-    /// that takes their place with the bottom layer's name. Checks are the caller's.
-    pub(super) fn merge_range(&mut self, lo: usize, hi: usize) {
-        // The same scaling `LayerStack::pixel_at` applies to a translucent layer.
-        let faded = |p: u32, k: f64| -> u32 {
-            if k >= 1.0 {
-                return p;
-            }
-            let mut b = p.to_ne_bytes();
-            for c in &mut b {
-                *c = (*c as f64 * k.clamp(0.0, 1.0)).round() as u8;
-            }
-            u32::from_ne_bytes(b)
-        };
+    /// Composite the layers at `at` (ascending, at least two; bottom first, each at its own
+    /// opacity) into one new layer that takes the bottom one's place and name; the layers between
+    /// them stay where they are, above it. Checks are the caller's.
+    pub(super) fn merge_layers_at(&mut self, at: &[usize]) {
+        let (lo, hi) = (at[0], at[at.len() - 1]);
+        let faded = faded;
         let bottom = &self.layers[lo];
         let mut merged = bottom.doc.duplicate_pixels();
         if bottom.opacity < 1.0 {
@@ -502,7 +527,7 @@ impl LayerStack {
                 }
             }
         }
-        for above in &self.layers[lo + 1..=hi] {
+        for above in at[1..].iter().map(|&i| &self.layers[i]) {
             for (slot, up) in merged.tiles.iter_mut().zip(&above.doc.tiles) {
                 let Some(up) = up else { continue };
                 let tile = slot.get_or_insert_with(|| Box::new(Tile::blank()));
@@ -523,14 +548,15 @@ impl LayerStack {
         let joined = Layer { id, name, visible: true, opacity: 1.0, locked: false, doc: merged };
         // Undo flips a group last to first: the new layer goes, then the old ones come back
         // bottom first, the top one last (it restores the selection).
-        let mut steps = Vec::with_capacity(hi - lo + 2);
-        for at in (lo..=hi).rev() {
+        let mut steps = Vec::with_capacity(at.len() + 1);
+        for &at in at.iter().rev() {
             let layer = Box::new(self.layers.remove(at));
             steps.push(Step::Gone { layer, at, select: if at == hi { before } else { None } });
         }
         self.layers.insert(lo, joined);
         steps.push(Step::Exists { id, select: None });
         self.active = lo;
+        self.picked.clear();
         self.put_selection(sel);
         self.revision = self.revision.wrapping_add(1);
         self.record(Step::Group(steps));
@@ -565,20 +591,6 @@ impl LayerStack {
     /// The drag or the rename is over: the next one makes a step of its own.
     pub fn seal_layer_edit(&mut self) {
         self.open_edit = None;
-    }
-
-    pub fn invert_layer(&mut self, index: usize) -> bool {
-        self.sync_history();
-        let changed = self.layers.get_mut(index).is_some_and(|l| l.doc.invert_colors());
-        self.sync_history();
-        changed
-    }
-
-    pub fn recolor_layer(&mut self, index: usize, rgb: (u8, u8, u8)) -> bool {
-        self.sync_history();
-        let changed = self.layers.get_mut(index).is_some_and(|l| l.doc.recolor(rgb));
-        self.sync_history();
-        changed
     }
 
     /// Resize the canvas to `w` x `h` with its top-left corner at (`x0`, `y0`) of the current one
@@ -701,12 +713,20 @@ impl LayerStack {
         made
     }
 
-    pub fn layer_alpha_to_selection(&mut self, index: usize) -> bool {
+    /// Select what is drawn on the layers at `indices` (all of it, together).
+    pub fn layers_alpha_to_selection(&mut self, indices: &[usize]) -> bool {
         self.sync_history();
-        let Some(source) = self.layers.get(index) else { return false };
-        let (w, h) = (source.doc.width(), source.doc.height());
+        let sources: Vec<&Layer> = indices.iter().filter_map(|&i| self.layers.get(i)).collect();
+        let Some(first) = sources.first() else { return false };
+        let (w, h) = (first.doc.width(), first.doc.height());
         // Runs of opaque-ish pixels straight from the tiles: no per-pixel lookups, no w*h flags.
-        let rows = source.doc.alpha_runs();
+        // (Runs that overlap, from different layers, simply select the same pixels twice.)
+        let mut rows = first.doc.alpha_runs();
+        for more in &sources[1..] {
+            for (row, runs) in rows.iter_mut().zip(more.doc.alpha_runs()) {
+                row.extend(runs);
+            }
+        }
         let selection = crate::select::Selection::from_runs(w, h, &rows);
         self.active_doc_mut().set_selection_from_alpha(selection)
     }

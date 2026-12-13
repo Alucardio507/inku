@@ -121,9 +121,9 @@ struct Inner {
     /// The brush editor (right-click the brush button), and whether it is open: the dock stays out.
     brush_menu: Rc<BrushMenu>,
     brush_open: Cell<bool>,
-    /// Like `layer_hover_*`, for the brush editor and the brush button.
+    /// Moves on at every enter or leave of the brush editor or the brush button, so a pending
+    /// close can tell the pointer came back (`close_brush_later`).
     brush_hover_gen: Cell<u64>,
-    brush_hover_count: Cell<u32>,
     /// Counts the times a field was opened, so a timer from an earlier opening can tell it is stale.
     edit_gen: Cell<u64>,
     colors: Rc<ColorPopover>,
@@ -253,7 +253,6 @@ impl Dock {
             brush_menu,
             brush_open: Cell::new(false),
             brush_hover_gen: Cell::new(0),
-            brush_hover_count: Cell::new(0),
             colors: ColorPopover::new(canvas, &overlay),
             edge,
             anim,
@@ -293,7 +292,6 @@ impl Dock {
                 if let Some(me) = weak.upgrade() {
                     me.layer_hover_count.set(0);
                     me.layer_hover_gen.set(me.layer_hover_gen.get().wrapping_add(1));
-                    me.brush_hover_count.set(0);
                     me.brush_hover_gen.set(me.brush_hover_gen.get().wrapping_add(1));
                     me.settings_hovered.set(false);
                     me.settings_btn_hovered.set(false);

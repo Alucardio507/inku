@@ -1,17 +1,19 @@
 //! One effect being set up (`Session`): the live preview on a worker thread, applying or
-//! cancelling it, and swapping it for another effect.
+//! cancelling it, and swapping it for another effect. On picked layers it runs on each of them
+//! (the same settings), and applying them is one undo step.
 
 use super::*;
 
 /// One effect being set up.
 pub(super) struct Session {
     pub(super) canvas: InkCanvas,
+    /// The layer it was opened on (the first of `sources`).
     pub(super) layer_id: u64,
     pub(super) kind: EffectKind,
     pub(super) w: usize,
     pub(super) h: usize,
-    /// The layer as it was when the effect started.
-    pub(super) source: Arc<Vec<u32>>,
+    /// Each layer the effect works on (by id), as it was when the effect started.
+    pub(super) sources: Vec<(u64, Arc<Vec<u32>>)>,
     pub(super) fields: Rc<Vec<Field>>,
     /// Bumped by every change of the settings.
     pub(super) revision: Cell<u64>,
@@ -24,9 +26,9 @@ pub(super) struct Session {
     pub(super) pending_keep: Cell<bool>,
     pub(super) finishing: Cell<bool>,
     /// The preview button, held to see the original (`hold`); `held` keeps the preview it
-    /// put aside, with the settings (`revision`) it is for, while the original shows.
+    /// put aside (each layer's), with the settings (`revision`) it is for, while the original shows.
     pub(super) preview: gtk::Button,
-    pub(super) held: RefCell<Option<Option<(u64, crate::doc::PreparedPixels)>>>,
+    pub(super) held: RefCell<Option<Option<(u64, Vec<(u64, crate::doc::PreparedPixels)>)>>>,
     pub(super) spinner: gtk::Spinner,
     // The window around it all.
     pub(super) overlay: gtk::Overlay,
@@ -47,11 +49,33 @@ pub(super) struct Session {
     pub(super) keys: RefCell<Option<gtk::EventControllerKey>>,
 }
 
+/// One layer's part of a run: its id, its pixels as they were, what its preview is put together against.
+type Job = (u64, Arc<Vec<u32>>, Option<Arc<crate::doc::PreviewBase>>);
+
 impl Session {
     fn params(&self) -> Params {
         Params(self.fields.iter().map(|f| (f.def.key, f.input.value())).collect())
     }
 
+    fn ids(&self) -> Vec<u64> {
+        self.sources.iter().map(|(id, _)| *id).collect()
+    }
+
+    fn jobs(&self) -> Vec<Job> {
+        self.sources.iter().map(|(id, src)| (*id, src.clone(), self.canvas.effect_base(*id))).collect()
+    }
+}
+
+/// Works the effect out on each layer in turn (on a worker thread).
+fn compute(kind: EffectKind, params: &Params, w: usize, h: usize, jobs: Vec<Job>, token: &CancellationToken) -> Result<Vec<(u64, Shown)>, String> {
+    jobs.into_iter()
+        .map(|(id, source, base)| {
+            kind.run_cancellable(params, w, h, crate::effects::pooled_copy(&source), token).map(|out| (id, prepare(base, out)))
+        })
+        .collect()
+}
+
+impl Session {
     /// The bar goes away and the rest of the window wakes up.
     fn teardown(&self, slide: bool) {
         if let Some(token) = self.cancel_token.borrow_mut().take() {
@@ -117,16 +141,13 @@ pub(super) fn run_preview(s: &Rc<Session>) {
     s.running.set(true);
     s.spinner.start();
     let params = s.params();
-    let (source, kind, w, h) = (s.source.clone(), s.kind, s.w, s.h);
-    let base = s.canvas.effect_base(s.layer_id);
+    let (jobs, kind, w, h) = (s.jobs(), s.kind, s.w, s.h);
     let token = CancellationToken::new();
     *s.cancel_token.borrow_mut() = Some(token.clone());
     let s = s.clone();
     glib::spawn_future_local(async move {
         let worker_token = token.clone();
-        let result = gio::spawn_blocking(move || {
-            kind.run_cancellable(&params, w, h, crate::effects::pooled_copy(&source), &worker_token).map(|out| prepare(base, out))
-        }).await;
+        let result = gio::spawn_blocking(move || compute(kind, &params, w, h, jobs, &worker_token)).await;
         s.running.set(false);
         s.cancel_token.borrow_mut().take();
         s.spinner.stop();
@@ -146,8 +167,12 @@ pub(super) fn run_preview(s: &Rc<Session>) {
                     match held.as_mut() {
                         // Held: kept aside for the release (shown at once then).
                         Some(aside) => {
-                            *aside = out.prepared.map(|prep| (g, prep));
-                            crate::effects::recycle(out.pixels);
+                            let mut preps = Vec::with_capacity(out.len());
+                            for (id, shown) in out {
+                                preps.push(shown.prepared.map(|prep| (id, prep)));
+                                crate::effects::recycle(shown.pixels);
+                            }
+                            *aside = preps.into_iter().collect::<Option<Vec<_>>>().map(|preps| (g, preps));
                         }
                         None => {
                             drop(held);
@@ -181,15 +206,17 @@ pub(super) fn prepare(base: Option<Arc<crate::doc::PreviewBase>>, pixels: Vec<u3
     Shown { pixels, prepared }
 }
 
-pub(super) fn show(s: &Rc<Session>, out: Shown) {
-    match out.prepared {
-        Some(prep) => {
-            s.canvas.effect_show_prepared(s.layer_id, prep, Some(&out.pixels));
+pub(super) fn show(s: &Rc<Session>, outs: Vec<(u64, Shown)>) {
+    for (id, out) in outs {
+        match out.prepared {
+            Some(prep) => {
+                s.canvas.effect_show_prepared(id, prep, Some(&out.pixels));
+            }
+            None => s.canvas.effect_show(id, &out.pixels),
         }
-        None => s.canvas.effect_show(s.layer_id, &out.pixels),
+        // (Not dropped here: unmapping 64 MB would cost the UI thread. The next preview reuses it.)
+        crate::effects::recycle(out.pixels);
     }
-    // (Not dropped here: unmapping 64 MB would cost the UI thread. The next preview reuses it.)
-    crate::effects::recycle(out.pixels);
 }
 
 /// The preview button went down (`down`) or up. While it is held the layer shows as it was:
@@ -203,15 +230,17 @@ pub(super) fn hold(s: &Rc<Session>, down: bool) {
         s.preview.add_css_class("held");
         s.preview.set_label("○  Preview");
         let shown = s.shown.replace(u64::MAX); // the original is back on the canvas
-        let aside = s.canvas.effect_hide(s.layer_id).filter(|_| shown != u64::MAX).map(|prep| (shown, prep));
+        let preps: Option<Vec<_>> = s.ids().into_iter().map(|id| s.canvas.effect_hide(id).map(|prep| (id, prep))).collect();
+        let aside = preps.filter(|_| shown != u64::MAX).map(|preps| (shown, preps));
         *s.held.borrow_mut() = Some(aside);
         return;
     }
     s.preview.remove_css_class("held");
     s.preview.set_label("●  Preview");
-    if let Some(Some((g, prep))) = s.held.borrow_mut().take()
+    let held = s.held.borrow_mut().take();
+    if let Some(Some((g, preps))) = held
         && g == s.revision.get()
-        && s.canvas.effect_show_prepared(s.layer_id, prep, None)
+        && preps.into_iter().fold(true, |all, (id, prep)| s.canvas.effect_show_prepared(id, prep, None) && all)
     {
         s.shown.set(g);
     }
@@ -239,13 +268,13 @@ pub(super) fn end(s: &Rc<Session>, keep: bool) {
     // (Cancelled or not, the settings are what the effect starts with next time this session.)
     remember(s.kind, s.params());
     if !keep {
-        s.canvas.effect_finish(s.layer_id, false);
+        s.canvas.effect_finish_layers(&s.ids(), false);
         s.teardown(true);
         return;
     }
     if s.shown.get() == s.revision.get() {
         // The picture on the canvas already is this one.
-        s.canvas.effect_finish(s.layer_id, true);
+        s.canvas.effect_finish_layers(&s.ids(), true);
         s.teardown(true);
         return;
     }
@@ -253,16 +282,13 @@ pub(super) fn end(s: &Rc<Session>, keep: bool) {
     s.bar.set_sensitive(false);
     s.spinner.start();
     let params = s.params();
-    let (source, kind, w, h) = (s.source.clone(), s.kind, s.w, s.h);
-    let base = s.canvas.effect_base(s.layer_id);
+    let (jobs, kind, w, h) = (s.jobs(), s.kind, s.w, s.h);
     let token = CancellationToken::new();
     *s.cancel_token.borrow_mut() = Some(token.clone());
     let s = s.clone();
     glib::spawn_future_local(async move {
         let worker_token = token.clone();
-        let result = gio::spawn_blocking(move || {
-            kind.run_cancellable(&params, w, h, crate::effects::pooled_copy(&source), &worker_token).map(|out| prepare(base, out))
-        }).await;
+        let result = gio::spawn_blocking(move || compute(kind, &params, w, h, jobs, &worker_token)).await;
         s.cancel_token.borrow_mut().take();
         let keep = match result {
             Ok(Ok(out)) => {
@@ -275,7 +301,7 @@ pub(super) fn end(s: &Rc<Session>, keep: bool) {
                 false
             }
         };
-        s.canvas.effect_finish(s.layer_id, keep);
+        s.canvas.effect_finish_layers(&s.ids(), keep);
         s.teardown(true);
     });
 }
@@ -288,7 +314,7 @@ pub(super) fn swap(s: &Rc<Session>, kind: EffectKind) {
     }
     remember(s.kind, s.params());
     if let Some(token) = s.cancel_token.borrow().as_ref() { token.cancel(); }
-    s.canvas.effect_finish(s.layer_id, false);
+    s.canvas.effect_finish_layers(&s.ids(), false);
     s.teardown(false);
     open_inner(&s.window, &s.canvas, s.layer_id, kind, false);
 }
