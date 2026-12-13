@@ -61,13 +61,23 @@ pub(super) fn log_display(window: &gtk::ApplicationWindow) {
     }
 }
 
-/// An arrow pointing where the top of the canvas is on screen (↑ when upright), to the nearest
-/// eighth of a turn. `angle` is the view's roll in degrees, clockwise; a top-bottom mirror
-/// turns the canvas's top downwards first (a left-right one does not move it).
+/// An arrow pointing where the top of the canvas is on screen (↑ when upright). A straight
+/// arrow only when the canvas is exactly on a quarter turn; any other roll shows the diagonal
+/// of the quadrant it is in (1° is ↗, 359° is ↖), so a slight roll is never hidden.
+/// `angle` is the view's roll in degrees, clockwise; a top-bottom mirror turns the canvas's
+/// top downwards first (a left-right one does not move it).
 pub(super) fn north_arrow(angle: f64, (_, flip_y): (bool, bool)) -> char {
-    const ARROWS: [char; 8] = ['↑', '↗', '→', '↘', '↓', '↙', '←', '↖'];
-    let bearing = if flip_y { angle + 180.0 } else { angle };
-    ARROWS[((bearing / 45.0).round() as i64).rem_euclid(8) as usize]
+    const CARDINAL: [char; 4] = ['↑', '→', '↓', '←'];
+    const DIAGONAL: [char; 4] = ['↗', '↘', '↙', '↖'];
+    /// Float noise from rolling there and back, far below any visible roll.
+    const EXACT_DEG: f64 = 1e-3;
+    let bearing = (if flip_y { angle + 180.0 } else { angle }).rem_euclid(360.0);
+    let nearest = (bearing / 90.0).round();
+    if (bearing - nearest * 90.0).abs() < EXACT_DEG {
+        CARDINAL[(nearest as usize) % 4]
+    } else {
+        DIAGONAL[(bearing / 90.0).floor() as usize % 4]
+    }
 }
 
 /// The title bar stays faint until the pointer is over it. The fade is stepped on the frame
@@ -136,8 +146,13 @@ mod tests {
     fn north_arrow_follows_the_roll_and_the_vertical_mirror() {
         assert_eq!(north_arrow(0.0, (false, false)), '↑');
         assert_eq!(north_arrow(90.0, (false, false)), '→', "rolled clockwise, the top is on the right");
-        assert_eq!(north_arrow(359.0, (false, false)), '↑');
+        assert_eq!(north_arrow(359.0, (false, false)), '↖', "slightly off north shows the side it leans to");
+        assert_eq!(north_arrow(1.0, (false, false)), '↗');
+        assert_eq!(north_arrow(91.0, (false, false)), '↘');
+        assert_eq!(north_arrow(-90.0, (false, false)), '←');
+        assert_eq!(north_arrow(360.0 - 1e-9, (false, false)), '↑', "float noise is still exact");
         assert_eq!(north_arrow(30.0, (true, false)), '↗', "a left-right mirror leaves the top where it is");
         assert_eq!(north_arrow(0.0, (false, true)), '↓');
+        assert_eq!(north_arrow(5.0, (false, true)), '↙');
     }
 }
