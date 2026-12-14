@@ -23,6 +23,13 @@
 //!     stroke is drawn; it only waits when the stroke ends (`Collect::All`) or when the GPU is
 //!     more than `MAX_IN_FLIGHT` submits behind. `INKU_BRUSH_SYNC=1` restores the blocking
 //!     behaviour.
+//!   * The readback has a budget (`gpu_readback::Dirty`, `READBACK_BYTES_PER_SEC`). Within it a
+//!     submit's results come back with it (`Results::Direct`). Past it (a brush that repaints
+//!     much of the canvas at every event: huge, or zoomed far out) submits only compute and
+//!     mark their tiles (`Held`); a later `Resolve` re-runs the pass with no dabs over the
+//!     changed tiles (their pixels follow from the resident alpha and base) and brings each
+//!     tile home once for all the events since. The canvas shows every event at once anyway
+//!     (`BrushOutput`); the end of the stroke reads back everything left.
 //!
 //! The document stays the authoritative, undoable tiled pixel store: spans are written through
 //! `Doc::write_row`, so layers, selections, undo, save/load and partial texture updates behave
@@ -38,7 +45,7 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::{
     gpu::{make_buffer, GpuContext},
-    gpu_readback::{async_readback_enabled, Collect, Readbacks},
+    gpu_readback::{async_readback_enabled, Collect, Dirty, Readbacks},
     gpu_util::compute_pipeline,
     raster::IRect,
 };
@@ -54,6 +61,9 @@ const FLOW_LUT_SIZE: usize = 1024;
 
 const WORKGROUP: u32 = 16;
 const MAX_CHUNKS_PER_SUBMIT: usize = 16;
+/// The same limits for a readback's resolve passes (no dabs: one cheap pass per pixel).
+const MAX_RESOLVE_PIXELS: usize = 8_000_000;
+const MAX_RESOLVE_CHUNKS: usize = 32;
 const TILE_SIZE: usize = crate::doc::TILE as usize;
 const TILE_PIXELS: usize = TILE_SIZE * TILE_SIZE;
 pub(crate) const SLOT_BYTES: u64 = (TILE_PIXELS * 4) as u64;
@@ -356,6 +366,17 @@ impl GpuContext {
 
 // ---- per-stroke engine --------------------------------------------------------------------------
 
+/// What a submit does with its results (`GpuBrushEngine::submit_group`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Results {
+    /// They come back with it (a stroke within the readback budget, at every event).
+    Direct,
+    /// They stay on the device; the tiles are marked changed (`dirty`) for a later `Resolve`.
+    Held,
+    /// A readback of held tiles: no dabs, every pixel of each chunk comes back.
+    Resolve,
+}
+
 /// Where one submit's results lie in its readback: `painted | spans | timestamps`.
 struct Submitted {
     /// Per chunk: its rectangle and where its painted pixels / span words start in the readback.
@@ -366,6 +387,8 @@ struct Submitted {
     painted_bytes: u64,
     span_bytes: u64,
     stamps: bool,
+    /// A `Resolve`: no spans came back, every row is whole.
+    whole: bool,
 }
 
 pub(crate) struct GpuBrushEngine {
@@ -386,8 +409,14 @@ pub(crate) struct GpuBrushEngine {
     rows_buffer: wgpu::Buffer,
     painted: wgpu::Buffer,
     spans: wgpu::Buffer,
-    /// Submits whose results have not been applied yet.
+    /// Readback submits whose results have not been applied yet.
     readbacks: Readbacks<Submitted>,
+    /// What the stroke changed on the device that has not been read back yet. Pointer events
+    /// only compute (and show, through `BrushOutput`); a readback re-resolves the changed tiles
+    /// from the resident alpha and base pixels (`resolve`) when the budget allows.
+    dirty: Dirty,
+    /// The stroke's brush and rounding seed, for `resolve`.
+    last: Option<(BrushProgram, u32)>,
     /// Two timestamps around each submit's compute pass, and where they are resolved to.
     query_set: Option<wgpu::QuerySet>,
     query_resolve: Option<wgpu::Buffer>,
@@ -475,6 +504,8 @@ impl GpuBrushEngine {
             painted,
             spans,
             readbacks: Readbacks::new("inku GPU brush readback"),
+            dirty: Dirty::new(tiles_w as usize, tiles_h as usize),
+            last: None,
             query_set,
             query_resolve,
             capture: false,
@@ -561,21 +592,22 @@ impl GpuBrushEngine {
     }
 
     /// A readback buffer of at least `bytes`, recycled when one is free.
-    /// Submits in flight, i.e. results not yet applied to the document.
+    /// Results not yet applied to the document: readbacks in flight, plus one for changed
+    /// tiles not read back yet.
     pub(crate) fn in_flight(&self) -> usize {
-        self.readbacks.len()
+        self.readbacks.len() + usize::from(!self.dirty.is_empty())
     }
 
     /// Queue `chunks` for evaluation, in order. `origin` is the canvas position the `dabs`
     /// coordinates are relative to. Every tile the chunks cover must be resident.
     ///
-    /// This does **not** wait for the device. The painted pixels are copied into a staging buffer
-    /// and mapped asynchronously; `visit` is called for each chunk of each *finished* submit,
-    /// oldest first, with its rectangle, its painted pixels (row-major) and its per-row span table
-    /// (`[~min_x, max_x + 1]` pairs, relative to the rectangle; `max_x + 1 == 0` = no change).
-    /// That includes submits from earlier calls, so what `visit` receives can lag behind what was
-    /// queued: call [`collect`](Self::collect) (the stroke does, once per frame and at its end)
-    /// to bring the rest home. With `INKU_BRUSH_SYNC=1` this waits for its own results instead.
+    /// This does **not** wait for the device, nor read anything back by itself: the chunks' tiles
+    /// are marked changed (`dirty`) and come back through [`collect`](Self::collect) (the stroke
+    /// calls it once per frame and at its end), which reads them back when the bandwidth budget
+    /// allows and maps them asynchronously. `visit` is called for each rectangle of each
+    /// *finished* readback, oldest first, with its painted pixels (row-major) and its per-row
+    /// span table (`[~min_x, max_x + 1]` pairs, relative to the rectangle; `max_x + 1 == 0` = no
+    /// change). With `INKU_BRUSH_SYNC=1` every call reads back and waits for its own results.
     pub(crate) fn run(
         &mut self,
         origin: (i32, i32),
@@ -640,29 +672,32 @@ impl GpuBrushEngine {
             context.queue.write_buffer(&self.flow_buffer, 0, bytemuck::cast_slice(&[0.0f32; FLOW_LUT_SIZE]));
         }
 
-        let mut first = 0;
-        while first < chunks.len() {
-            let mut last = first;
-            let mut pixels = 0usize;
-            while last < chunks.len() && last - first < MAX_CHUNKS_PER_SUBMIT {
-                let (w, h) = chunk_size(&chunks[last]);
-                let area = w as usize * h as usize;
-                if last > first && pixels + area > MAX_GPU_PIXELS {
-                    break;
-                }
-                pixels += area;
-                last += 1;
-            }
-            self.submit_group(&chunks[first..last], origin, style, seed)?;
-            // Pick up whatever has finished meanwhile; only a full pipeline makes this wait.
-            let mode = if async_readback_enabled() { Collect::Throttle } else { Collect::All };
-            self.collect(mode, visit)?;
-            first = last;
+        self.last = Some((*style, seed));
+        let bytes: u64 = chunks.iter().map(chunk_size).map(|(w, h)| 4 * w as u64 * h as u64).sum();
+        let results = if !async_readback_enabled() || self.dirty.direct(bytes) { Results::Direct } else { Results::Held };
+        for group in groups(chunks, MAX_GPU_PIXELS, MAX_CHUNKS_PER_SUBMIT) {
+            self.submit_group(group, origin, style, seed, results)?;
+        }
+        // Read back if the budget allows and pick up whatever has finished meanwhile; only a
+        // full pipeline makes this wait.
+        let mode = if async_readback_enabled() { Collect::Throttle } else { Collect::All };
+        self.collect(mode, visit)
+    }
+
+    /// Read back every changed tile: the same pass with no dabs over them computes their
+    /// pixels from the resident alpha and base pixels (`painted` as the last event left it).
+    fn resolve(&mut self) -> Result<(), ()> {
+        let Some((style, seed)) = self.last else { return Ok(()) };
+        let chunks: Vec<Chunk> = self.dirty.take().into_iter().map(|rect| Chunk { rect, dabs: 0..0, mask_dim: 0 }).collect();
+        for group in groups(&chunks, MAX_RESOLVE_PIXELS, MAX_RESOLVE_CHUNKS) {
+            self.submit_group(group, (0, 0), &style, seed, Results::Resolve)?;
         }
         Ok(())
     }
 
-    fn submit_group(&mut self, group: &[Chunk], origin: (i32, i32), style: &BrushProgram, seed: u32) -> Result<(), ()> {
+    /// Encode and submit one group of chunks; what happens to the results: see `Results`. A
+    /// resolve's are not captured (the canvas already has those pixels).
+    fn submit_group(&mut self, group: &[Chunk], origin: (i32, i32), style: &BrushProgram, seed: u32, results: Results) -> Result<(), ()> {
         let mut painted_words = Vec::with_capacity(group.len());
         let mut span_words = Vec::with_capacity(group.len());
         let (mut px_total, mut rows_total) = (0usize, 0usize);
@@ -769,14 +804,12 @@ impl GpuBrushEngine {
                 pass.dispatch_workgroups(w.div_ceil(WORKGROUP), h.div_ceil(WORKGROUP), 1);
             }
         }
-        let stamps = self.query_set.is_some() && self.query_resolve.is_some();
-        let mapped_bytes = painted_bytes + span_bytes + if stamps { TIMESTAMP_BYTES } else { 0 };
-        // The next submit overwrites `painted` and `spans`, which is fine: queue order runs this
-        // copy first. Only the staging buffer must be this submit's own.
-        let staging = self.readbacks.staging(&self.context.device, mapped_bytes);
-        encoder.copy_buffer_to_buffer(&self.painted, 0, &staging, 0, painted_bytes);
-        encoder.copy_buffer_to_buffer(&self.spans, 0, &staging, painted_bytes, span_bytes);
-        if self.capture {
+        if results == Results::Held {
+            for chunk in group {
+                self.dirty.add(chunk.rect);
+            }
+        }
+        if self.capture && results != Results::Resolve {
             // The GPU-side copy for `take_outputs`: the same bytes the readback gets, in a buffer
             // the next submit does not overwrite.
             let buffer = make_buffer(
@@ -795,6 +828,22 @@ impl GpuBrushEngine {
                 .collect();
             self.outputs.push(BrushOutput { buffer, chunks });
         }
+        if results == Results::Held {
+            self.context.queue.submit([encoder.finish()]);
+            return Ok(());
+        }
+        // (GPU time is measured on the submits that read back only.)
+        let whole = results == Results::Resolve;
+        let span_bytes = if whole { 0 } else { span_bytes };
+        let stamps = self.query_set.is_some() && self.query_resolve.is_some();
+        let mapped_bytes = painted_bytes + span_bytes + if stamps { TIMESTAMP_BYTES } else { 0 };
+        // The next submit overwrites `painted` and `spans`, which is fine: queue order runs this
+        // copy first. Only the staging buffer must be this submit's own.
+        let staging = self.readbacks.staging(&self.context.device, mapped_bytes);
+        encoder.copy_buffer_to_buffer(&self.painted, 0, &staging, 0, painted_bytes);
+        if span_bytes > 0 {
+            encoder.copy_buffer_to_buffer(&self.spans, 0, &staging, painted_bytes, span_bytes);
+        }
         if let (Some(query_set), Some(resolve)) = (self.query_set.as_ref(), self.query_resolve.as_ref()) {
             encoder.resolve_query_set(query_set, 0..2, resolve, 0);
             encoder.copy_buffer_to_buffer(resolve, 0, &staging, painted_bytes + span_bytes, TIMESTAMP_BYTES);
@@ -809,6 +858,7 @@ impl GpuBrushEngine {
             painted_bytes,
             span_bytes,
             stamps,
+            whole,
         };
         self.readbacks.push(staging, mapped_bytes, submitted);
         Ok(())
@@ -821,6 +871,9 @@ impl GpuBrushEngine {
     /// had been waited for in turn. `mode` says whether to wait for the device at all. On error
     /// the remaining readbacks are dropped and the caller ends the stroke there.
     pub(crate) fn collect(&mut self, mode: Collect, visit: &mut dyn FnMut(&IRect, &[u32], &[u32])) -> Result<(), ()> {
+        if self.dirty.due(mode == Collect::All) {
+            self.resolve()?;
+        }
         let queue = &self.context.queue;
         self.readbacks.collect(&self.context.instance, mode, |view, entry| {
             if entry.stamps {
@@ -832,16 +885,49 @@ impl GpuBrushEngine {
                 }
             }
             let words: &[u32] = bytemuck::cast_slice(&view[..(entry.painted_bytes + entry.span_bytes) as usize]);
+            let mut whole = Vec::new();
             for (k, rect) in entry.rects.iter().enumerate() {
                 let (w, h) = ((rect.x1 - rect.x0).max(0) as usize, (rect.y1 - rect.y0).max(0) as usize);
                 let painted = &words[entry.painted_words[k]..entry.painted_words[k] + w * h];
-                let at = entry.px_total + entry.span_words[k];
-                let spans = &words[at..at + h * 2];
+                let spans = if entry.whole {
+                    // A resolve's rows are whole: every pixel of the rectangle is the stroke's now.
+                    whole.clear();
+                    whole.extend((0..h).flat_map(|_| [u32::MAX, w as u32]));
+                    &whole[..]
+                } else {
+                    let at = entry.px_total + entry.span_words[k];
+                    &words[at..at + h * 2]
+                };
                 visit(rect, painted, spans);
             }
             Ok(())
         })
     }
+}
+
+/// `chunks` in submit-sized groups: at most `max_chunks`, and at most `max_pixels` unless one
+/// chunk alone is bigger.
+fn groups(chunks: &[Chunk], max_pixels: usize, max_chunks: usize) -> impl Iterator<Item = &[Chunk]> {
+    let mut first = 0;
+    std::iter::from_fn(move || {
+        if first >= chunks.len() {
+            return None;
+        }
+        let mut last = first;
+        let mut pixels = 0usize;
+        while last < chunks.len() && last - first < max_chunks {
+            let (w, h) = chunk_size(&chunks[last]);
+            let area = w as usize * h as usize;
+            if last > first && pixels + area > max_pixels {
+                break;
+            }
+            pixels += area;
+            last += 1;
+        }
+        let group = &chunks[first..last];
+        first = last;
+        Some(group)
+    })
 }
 
 fn chunk_size(chunk: &Chunk) -> (u32, u32) {

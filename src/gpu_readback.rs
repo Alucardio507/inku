@@ -2,8 +2,9 @@
 //! results into a staging buffer of its own, which is mapped straight away; `collect` hands the
 //! finished ones over in submit order and recycles their buffers. Shared by the brush engine
 //! (`brush::gpu_ink`) and the Blend tool (`brush::gpu_wet`); `P` is what each keeps about a submit to read its
-//! results.
+//! results. `Dirty` decides when a stroke's changed tiles come back at all (a bandwidth budget).
 
+use crate::raster::IRect;
 use std::{
     collections::VecDeque,
     sync::{
@@ -182,5 +183,157 @@ impl<P> Readbacks<P> {
             self.free.push(entry.staging);
         }
         Ok(())
+    }
+}
+
+/// How many bytes a second a stroke's results may come back at while it is drawn (its end
+/// always brings everything home). Strokes under it are read back after every pointer event,
+/// as before; a brush that repaints much of the canvas at every event (a huge brush, zoomed
+/// out) is read back less often, each tile once for all the events since its last readback,
+/// instead of once per event.
+pub(crate) const READBACK_BYTES_PER_SEC: f64 = 512e6;
+/// What may come back at once before the budget applies.
+const READBACK_BURST: f64 = 32e6;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: no readback until one is forced (the end of a stroke), so a whole stroke comes
+    /// back at once, however small; or (false) the budget as usual.
+    pub(crate) static HOLD_READBACKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The pixels a GPU stroke changed that the document has not received yet, by canvas tile,
+/// and when to fetch them (a bandwidth budget, `READBACK_BYTES_PER_SEC`). The engines compute
+/// and show every event on the device at once; only the copy back into the document waits.
+pub(crate) struct Dirty {
+    tiles_w: usize,
+    /// Per tile: the changed rectangle (canvas coordinates), `IRect::EMPTY` when clean.
+    rects: Vec<IRect>,
+    /// The tiles with a rectangle, in no order.
+    list: Vec<usize>,
+    tokens: f64,
+    refilled: std::time::Instant,
+}
+
+
+impl Dirty {
+    pub(crate) fn new(tiles_w: usize, tiles_h: usize) -> Self {
+        Self {
+            tiles_w,
+            rects: vec![IRect::EMPTY; tiles_w * tiles_h],
+            list: Vec::new(),
+            tokens: READBACK_BURST,
+            refilled: std::time::Instant::now(),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
+
+    /// Mark `r` (canvas coordinates, clipped to the canvas) as changed on the device.
+    pub(crate) fn add(&mut self, r: IRect) {
+        if r.x0 >= r.x1 || r.y0 >= r.y1 || r.x0 < 0 || r.y0 < 0 {
+            return;
+        }
+        let t = crate::doc::TILE;
+        for ty in r.y0 / t..=(r.y1 - 1) / t {
+            for tx in r.x0 / t..=(r.x1 - 1) / t {
+                let i = ty as usize * self.tiles_w + tx as usize;
+                let Some(cur) = self.rects.get_mut(i) else { continue };
+                let part = IRect { x0: r.x0.max(tx * t), y0: r.y0.max(ty * t), x1: r.x1.min((tx + 1) * t), y1: r.y1.min((ty + 1) * t) };
+                if cur.x0 > cur.x1 {
+                    self.list.push(i);
+                }
+                *cur = cur.union(part);
+            }
+        }
+    }
+
+    /// Whether the budget allows a readback now (`force`: always, at the end of a stroke).
+    pub(crate) fn due(&mut self, force: bool) -> bool {
+        if self.list.is_empty() {
+            return false;
+        }
+        #[cfg(test)]
+        if !force && HOLD_READBACKS.get() {
+            return false;
+        }
+        self.refill();
+        force || self.tokens > 0.0
+    }
+
+    /// Whether a submit's own results (`bytes` of them) may come back with it, as a stroke
+    /// within the budget does at every event: nothing is held back and the budget has room
+    /// (it is spent). Otherwise the submit only marks what it changed (`add`).
+    pub(crate) fn direct(&mut self, bytes: u64) -> bool {
+        if !self.list.is_empty() {
+            return false;
+        }
+        #[cfg(test)]
+        if HOLD_READBACKS.get() {
+            return false;
+        }
+        self.refill();
+        if self.tokens <= 0.0 {
+            return false;
+        }
+        self.tokens -= bytes as f64;
+        true
+    }
+
+    fn refill(&mut self) {
+        let now = std::time::Instant::now();
+        let dt = now.duration_since(self.refilled).as_secs_f64();
+        self.refilled = now;
+        self.tokens = (self.tokens + dt * READBACK_BYTES_PER_SEC).min(READBACK_BURST);
+    }
+
+    /// Everything changed, as rectangles to read back, and the tracker emptied. Each rectangle
+    /// covers a run of side-by-side changed tiles of one tile row (so every pixel in it lies in
+    /// a tile the stroke made resident), from the first changed column to the last and the
+    /// first changed row to the last. The bytes count against the budget.
+    pub(crate) fn take(&mut self) -> Vec<IRect> {
+        let mut tiles = std::mem::take(&mut self.list);
+        tiles.sort_unstable();
+        let mut out: Vec<IRect> = Vec::new();
+        let mut prev: Option<usize> = None;
+        for &i in &tiles {
+            let r = std::mem::replace(&mut self.rects[i], IRect::EMPTY);
+            match (prev, out.last_mut()) {
+                (Some(p), Some(last)) if p + 1 == i && i % self.tiles_w != 0 => *last = last.union(r),
+                _ => out.push(r),
+            }
+            prev = Some(i);
+        }
+        let bytes: f64 = out.iter().map(|r| 4.0 * (r.x1 - r.x0) as f64 * (r.y1 - r.y0) as f64).sum();
+        self.tokens -= bytes;
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dirty_tiles_come_back_as_runs_of_one_tile_row() {
+        let t = crate::doc::TILE;
+        let mut d = Dirty::new(4, 2);
+        d.add(IRect { x0: 10, y0: 20, x1: 2 * t + 5, y1: 30 });
+        d.add(IRect { x0: 3 * t + 1, y0: t + 2, x1: 3 * t + 9, y1: t + 4 });
+        d.add(IRect { x0: 0, y0: t - 1, x1: 3, y1: t + 1 }); // crosses into the second tile row
+        assert!(d.due(true));
+        let mut runs = d.take();
+        runs.sort_by_key(|r| (r.y0, r.x0));
+        assert_eq!(
+            runs,
+            vec![
+                IRect { x0: 0, y0: 20, x1: 2 * t + 5, y1: t },
+                IRect { x0: 0, y0: t, x1: 3, y1: t + 1 },
+                IRect { x0: 3 * t + 1, y0: t + 2, x1: 3 * t + 9, y1: t + 4 },
+            ]
+        );
+        assert!(d.is_empty() && !d.due(true));
     }
 }

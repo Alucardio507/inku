@@ -5,6 +5,7 @@ use super::*;
 use crate::tool::Tool;
 use crate::brush::preset::{BrushDirection, BrushPreset, PickFrom, SmudgeKind};
 use super::super::stroke::Stroke;
+use super::super::path::PenSample;
 
 #[test]
 fn pickup_rate_is_independent_of_stamp_spacing() {
@@ -137,6 +138,55 @@ fn white(w: i32, h: i32) -> Doc {
     let mut d = Doc::new(w, h);
     d.fill_rect(IRect { x0: 0, y0: 0, x1: w, y1: h }, crate::tool::pixel(255, 255, 255, 255));
     d
+}
+
+#[test]
+fn wet_readback_may_lag_or_wait_without_changing_the_picture() {
+    // A U over three tile rows: its top row's changed tiles are not side by side (two runs
+    // sharing rows), and the readback comes back after every event, as it finishes, all at once
+    // at the end, or held for a while and let go in turns.
+    let paint = |back: u8| {
+        let mut d = Doc::new(768, 600);
+        d.fill_rect(IRect { x0: 0, y0: 0, x1: 300, y1: 600 }, crate::tool::pixel(240, 30, 20, 255));
+        d.fill_rect(IRect { x0: 300, y0: 0, x1: 768, y1: 600 }, crate::tool::pixel(20, 40, 240, 255));
+        d.fill_rect(IRect { x0: 0, y0: 500, x1: 768, y1: 520 }, crate::tool::pixel(250, 250, 250, 255));
+        let mut s = Stroke::new(wet_pen(|o| o.wet.length = 0.6));
+        d.begin_stroke();
+        crate::gpu_readback::HOLD_READBACKS.set(back == 2);
+        let path: Vec<(f64, f64)> = (0..=60)
+            .map(|i| (60.0, 60.0 + 8.0 * i as f64))
+            .chain((0..=80).map(|i| (60.0 + 8.0 * i as f64, 540.0)))
+            .chain((0..=60).map(|i| (700.0, 540.0 - 8.0 * i as f64)))
+            .collect();
+        for (i, &(x, y)) in path.iter().enumerate() {
+            // (`add_pen` in a batch: `add` would wait for every sample's results.)
+            s.begin_batch();
+            s.add_pen(&mut d, PenSample::at(x, y, 0.8));
+            s.end_batch(&mut d);
+            match back {
+                0 => s.finish(&mut d),
+                3 => {
+                    crate::gpu_readback::HOLD_READBACKS.set(i % 30 < 20);
+                    s.poll(&mut d);
+                }
+                _ => {}
+            }
+        }
+        s.finish(&mut d);
+        crate::gpu_readback::HOLD_READBACKS.set(false);
+        assert!(!s.has_pending(), "finish leaves nothing in flight");
+        assert!(d.end_stroke());
+        d
+    };
+    let waited = paint(0);
+    for back in [1, 2, 3] {
+        let d = paint(back);
+        for y in 0..600 {
+            for x in 0..768 {
+                assert_eq!(d.pixel_at(x, y), waited.pixel_at(x, y), "readback {back}: pixel ({x}, {y})");
+            }
+        }
+    }
 }
 
 #[test]
@@ -483,6 +533,7 @@ fn a_blend_scales_with_the_brush_size() {
             s.add(&mut d, (200.0 + 2.0 * i as f64) * kf, y, 1.0);
             s.end_batch(&mut d);
         }
+        s.finish(&mut d);
         d.end_stroke();
         let mid = (0..w).filter(|&x| (20..=235).contains(&d.pixel_at(x, y as i32).to_ne_bytes()[0])).count();
         mid as f64 / kf

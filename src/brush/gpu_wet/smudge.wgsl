@@ -694,9 +694,15 @@ fn lay(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_i
     if lid.x == 0u && id.y < fh {
         let hi = atomicLoad(&wg_hi[lid.y]);
         if hi != 0u {
+            let lo = atomicLoad(&wg_lo[lid.y]);
             let word = SPAN0 + 2u * (u32(s.fp.y) + id.y);
-            atomicMax(&ctl[word], atomicLoad(&wg_lo[lid.y]));
+            atomicMax(&ctl[word], lo);
             atomicMax(&ctl[word + 1u], hi);
+            // The same span again in the rows changed since the last readback (cleared only by
+            // the readback; the spans above are the shown event's, cleared at every gather).
+            let since = word + 2u * s.canvas.y;
+            atomicMax(&ctl[since], lo);
+            atomicMax(&ctl[since + 1u], hi);
         }
     }
 }

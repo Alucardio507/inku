@@ -18,9 +18,10 @@ impl Dabs {
     ///
     /// Per call the CPU does work proportional to what is new: it uploads the tiles this stroke
     /// has not touched yet (once each), plans compact chunks, queues them on the device and
-    /// writes back only the spans of pixels whose alpha rose. No per-pixel CPU loop over the
-    /// brush footprint remains, and no wait for the device: the pixels of a submit are written
-    /// when its readback completes (a later call, `Stroke::poll`, or `Stroke::finish`).
+    /// writes back only the spans of pixels whose alpha rose (or, past the readback budget, the
+    /// changed tiles once for many events: `gpu_ink`). No per-pixel CPU loop over the brush
+    /// footprint remains, and no wait for the device: the pixels are written when their
+    /// readback completes (a later call, `Stroke::poll`, or `Stroke::finish`).
     pub(super) fn stamp_gpu(&mut self, doc: &mut Doc, st: &BrushProgram, dabs: &[Footprint]) {
         let Some(mut engine) = self.gpu.take() else { return };
 
@@ -159,6 +160,11 @@ impl Dabs {
 /// any row was written.
 pub(super) fn write_back_spans(doc: &mut Doc, rect: &IRect, painted: &[u32], spans: &[u32]) -> bool {
     let bw = (rect.x1 - rect.x0) as usize;
+    // Whole rows (a readback of changed tiles, `GpuBrushEngine::resolve`): one write.
+    if bw > 0 && spans.as_chunks::<2>().0.iter().all(|&[lo, hi]| lo == u32::MAX && hi as usize == bw) {
+        doc.write_rect(*rect, painted);
+        return true;
+    }
     let mut wrote = false;
     for ry in 0..(rect.y1 - rect.y0) as usize {
         let (lo, hi) = (spans[ry * 2], spans[ry * 2 + 1]);

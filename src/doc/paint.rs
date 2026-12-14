@@ -327,6 +327,72 @@ impl Doc {
         self.run_buf = runs;
     }
 
+    /// `write_row` for every row of `rect` (clipped to the canvas): `px` holds its pixels
+    /// row-major. Without a selection each tile is prepared for writing once, not once per row,
+    /// and big rectangles are written on all cores (undo copies first, then the pixels), as
+    /// `paint_rect` does: a brush readback can be a whole canvas at once.
+    pub fn write_rect(&mut self, rect: IRect, px: &[u32]) {
+        let bw = (rect.x1 - rect.x0).max(0) as usize;
+        let bh = (rect.y1 - rect.y0).max(0) as usize;
+        if bw == 0 || px.len() < bw * bh {
+            return;
+        }
+        if self.sel.is_active() {
+            for (ry, row) in px.chunks_exact(bw).take(bh).enumerate() {
+                self.write_row(rect.y0 + ry as i32, rect.x0, row);
+            }
+            return;
+        }
+        let c = IRect { x0: rect.x0.max(0), y0: rect.y0.max(0), x1: rect.x1.min(self.w), y1: rect.y1.min(self.h) };
+        if c.x0 >= c.x1 || c.y0 >= c.y1 {
+            return;
+        }
+        // (tile index, the part of the tile written, in tile coordinates), in index order.
+        let mut jobs: Vec<(usize, IRect)> = Vec::new();
+        for ty in c.y0 / TILE..=(c.y1 - 1) / TILE {
+            for tx in c.x0 / TILE..=(c.x1 - 1) / TILE {
+                let (ox, oy) = (tx * TILE, ty * TILE);
+                let local = IRect { x0: c.x0.max(ox) - ox, y0: c.y0.max(oy) - oy, x1: c.x1.min(ox + TILE) - ox, y1: c.y1.min(oy + TILE) - oy };
+                jobs.push(((ty * self.tw + tx) as usize, local));
+            }
+        }
+        let idxs: Vec<usize> = jobs.iter().map(|j| j.0).collect();
+        self.prime_backups(&idxs);
+        for &(idx, local) in &jobs {
+            self.tile_for_write(idx, local);
+        }
+        let tw = self.tw as usize;
+        let copy = |pix: &mut [u32], idx: usize, local: IRect| {
+            let (ox, oy) = ((idx % tw) as i32 * TILE, (idx / tw) as i32 * TILE);
+            let w = (local.x1 - local.x0) as usize;
+            for ly in local.y0..local.y1 {
+                let from = (oy + ly - rect.y0) as usize * bw + (ox + local.x0 - rect.x0) as usize;
+                let to = (ly * TILE + local.x0) as usize;
+                pix[to..to + w].copy_from_slice(&px[from..from + w]);
+            }
+        };
+        let area = (c.x1 - c.x0) as usize * (c.y1 - c.y0) as usize;
+        if jobs.len() >= 4 && area >= PARALLEL_MIN_PIXELS {
+            // (`make_mut` in the workers too: a tile whose pixels the renderer still holds is
+            // copied before it is written, 256 KB each.)
+            let mut work: Vec<(&mut Arc<Vec<u32>>, usize, IRect)> = Vec::with_capacity(jobs.len());
+            let mut tiles = self.tiles.iter_mut().enumerate();
+            for &(idx, local) in &jobs {
+                let slot = tiles.by_ref().find(|(i, _)| *i == idx).map(|(_, s)| s);
+                if let Some(t) = slot.and_then(|s| s.as_deref_mut()) {
+                    work.push((&mut t.pix, idx, local));
+                }
+            }
+            par_each(&mut work, |(pix, idx, local)| copy(Arc::make_mut(pix).as_mut_slice(), *idx, *local));
+        } else {
+            for &(idx, local) in &jobs {
+                if let Some(t) = self.tiles[idx].as_deref_mut() {
+                    copy(Arc::make_mut(&mut t.pix).as_mut_slice(), idx, local);
+                }
+            }
+        }
+    }
+
     /// `blend_row` / `write_row` without the selection: source-over when `over_existing`,
     /// otherwise a plain copy, tile by tile.
     pub(super) fn put_row(&mut self, y: i32, xa: i32, row: &[u32], over_existing: bool) {

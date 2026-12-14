@@ -235,11 +235,26 @@ impl Run {
             canvas.deselect();
             self.selected = false;
         }
+        if let Some((tool, preset)) = self.restore_preset.take() {
+            canvas.bench_preset(tool, |o| *o = preset);
+        }
         if let Action::StrokeShot(size) = sc.action {
             canvas.bench_tool(Tool::Pen, size);
             canvas.set_color((240, 170, 30));
         } else if let Action::Stroke(tool, size) | Action::StrokeLong(tool, size) | Action::StrokeEdge(tool, size) = sc.action {
             canvas.bench_tool(tool, size);
+            // Far out with brushes that repaint much of the canvas at every event (the readback
+            // budget): a wet pen with dense stamps, a soft (stamped, not swept) eraser.
+            if sc.name == "stroke-farthest-wet" {
+                let before = canvas.bench_preset(Tool::Pen, |o| {
+                    o.ink.wet = true;
+                    o.wet.kind = crate::brush::preset::SmudgeKind::Mix;
+                    o.tip.spacing = 0.02;
+                });
+                self.restore_preset = Some((Tool::Pen, before));
+            } else if sc.name == "stroke-farthest-eraser" {
+                self.restore_preset = Some((Tool::Eraser, canvas.bench_preset(Tool::Eraser, |o| o.tip.hardness = 0.5)));
+            }
             if tool == Tool::Blend {
                 // Scenarios named "blend-soften..." soften; the others smear.
                 use crate::brush::preset::SmudgeKind;
@@ -564,11 +579,15 @@ impl Run {
                 let long = matches!(sc.action, Action::StrokeLong(..));
                 let len = if long { (sc.seconds * stretch() - 0.15).max(0.2) } else { 0.8 };
                 let cycle = if long { t } else { t % (len + 0.1) };
+                // Scenarios named "stroke-farthest..." keep the path on the (small) canvas, at the
+                // same speed on screen as a hand there (so much faster over the canvas).
+                let reach = if sc.name.starts_with("stroke-farthest") { sc.zoom_rel } else { 1.0 };
                 let path = |s: f64| {
+                    let s = s / reach;
                     let k = self.stroke_no as f64 * 0.7;
                     (
-                        cx + (s * 2.1 + k).sin() * w * 0.35,
-                        cy + (s * 3.3 + k * 1.3).cos() * h * 0.3,
+                        cx + (s * 2.1 + k).sin() * w * 0.35 * reach,
+                        cy + (s * 3.3 + k * 1.3).cos() * h * 0.3 * reach,
                         0.35 + 0.6 * (s * 5.0).sin().abs(),
                     )
                 };

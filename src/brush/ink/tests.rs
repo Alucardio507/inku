@@ -321,35 +321,56 @@ fn a_soft_low_opacity_stroke_has_no_rings() {
 
 #[test]
 fn gpu_brush_readback_may_lag_without_changing_the_picture() {
-    let paint = |wait_every_event: bool| {
-        let mut d = Doc::new(640, 240);
-        d.fill_rect(IRect { x0: 0, y0: 0, x1: 640, y1: 240 }, crate::tool::pixel(30, 160, 90, 255));
-        let mut style = Tool::Pen.style().with_preset(&BrushPreset::default());
+    // How the results come back: as they finish, waited for after every event, all at once at
+    // the end (one readback for the whole stroke), or held for a while and let go in turns.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Back {
+        Lagging,
+        Waited,
+        AtTheEnd,
+        InTurns,
+    }
+    let paint = |back: Back| {
+        let mut d = Doc::new(640, 600);
+        d.fill_rect(IRect { x0: 0, y0: 0, x1: 640, y1: 600 }, crate::tool::pixel(30, 160, 90, 255));
+        let mut style = Tool::Pen.style().with_preset(&BrushPreset::default().with(|o| o.tip.hardness = 0.5));
         style.dynamics.size.enabled = false;
         style.default_width = 96.0;
         let mut s = Stroke::new(style);
         d.begin_stroke();
+        crate::gpu_readback::HOLD_READBACKS.set(back == Back::AtTheEnd);
         s.add_pen(&mut d, PenSample::at(60.0, 120.0, 0.4));
         // A weaving path that overlaps itself, so rows are repainted by several submits and
-        // the order the results are applied in matters.
-        for i in 1..=120 {
+        // the order the results are applied in matters; then down and back up the canvas, so
+        // a tile row's changed tiles are not side by side.
+        for i in 1..=180 {
             let t = i as f64 / 120.0;
+            let (x, y) = if i <= 120 { (60.0 + 520.0 * t, 120.0 + 70.0 * (t * 9.0).sin()) } else { (580.0, 120.0 + 420.0 * (t - 1.0) * 2.0) };
             s.begin_batch();
-            s.add_pen(&mut d, PenSample::at(60.0 + 520.0 * t, 120.0 + 70.0 * (t * 9.0).sin(), 0.4 + 0.6 * t));
+            s.add_pen(&mut d, PenSample::at(x, y, 0.4 + 0.3 * t));
             s.end_batch(&mut d);
-            if wait_every_event {
-                s.finish(&mut d);
+            match back {
+                Back::Waited => s.finish(&mut d),
+                Back::InTurns => {
+                    crate::gpu_readback::HOLD_READBACKS.set(i % 40 < 25);
+                    s.poll(&mut d);
+                }
+                _ => {}
             }
         }
         s.finish(&mut d);
+        crate::gpu_readback::HOLD_READBACKS.set(false);
         assert!(!s.has_pending(), "finish leaves nothing in flight");
         d.end_stroke();
         d
     };
-    let (lagging, waited) = (paint(false), paint(true));
-    for y in 0..240 {
-        for x in 0..640 {
-            assert_eq!(lagging.pixel_at(x, y), waited.pixel_at(x, y), "pixel ({x}, {y})");
+    let waited = paint(Back::Waited);
+    for back in [Back::Lagging, Back::AtTheEnd, Back::InTurns] {
+        let d = paint(back);
+        for y in 0..600 {
+            for x in 0..640 {
+                assert_eq!(d.pixel_at(x, y), waited.pixel_at(x, y), "pixel ({x}, {y})");
+            }
         }
     }
 }

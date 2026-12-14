@@ -177,6 +177,14 @@ impl InkCanvas {
         self.imp().state.borrow_mut().settings[Tool::Blend.index()].brush.wet.kind = kind;
     }
 
+    /// Change `tool`'s brush preset for a benchmark (not saved). Returns the one it replaced.
+    pub fn bench_preset(&self, tool: Tool, f: impl FnOnce(&mut crate::brush::preset::BrushPreset)) -> crate::brush::preset::BrushPreset {
+        let brush = &mut self.imp().state.borrow_mut().settings[tool.index()].brush;
+        let before = *brush;
+        f(brush);
+        before
+    }
+
     /// Pen down at widget point (x, y).
     pub fn bench_press(&self, x: f64, y: f64, pressure: f64) {
         self.imp().state.borrow_mut().press(1, x, y, Some(pressure), Axes::default(), false);

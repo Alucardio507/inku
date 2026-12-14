@@ -77,8 +77,9 @@ pub(super) fn write_spans(doc: &mut Doc, rect: &IRect, px: &[u32], spans: &[u32]
         if lo == 0 || hi == 0 {
             continue;
         }
-        let (xa, xb) = ((u32::MAX - lo) as i32, hi as i32);
-        if xb <= xa || xa < rect.x0 || xb > rect.x1 {
+        // (Clipped: a readback's rows can have changed in other tiles of that row too.)
+        let (xa, xb) = (((u32::MAX - lo) as i32).max(rect.x0), (hi as i32).min(rect.x1));
+        if xb <= xa {
             continue;
         }
         let from = ry * bw + (xa - rect.x0) as usize;

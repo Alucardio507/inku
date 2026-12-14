@@ -159,8 +159,8 @@ impl Smudge {
         Some(Job { stamp, ops, read: self.gpu_read_region(fp) })
     }
 
-    /// Plan every stamp of a pointer movement and run them on the device, a few thousand pixels of
-    /// readback at a time. If anything on the device fails the stroke ends there.
+    /// Plan every stamp of a pointer movement and run them on the device, in groups of a few
+    /// million pixels. If anything on the device fails the stroke ends there.
     pub(super) fn run_gpu(&mut self, doc: &mut Doc, st: &BrushProgram, pts: &[(f64, f64)], strength: f32, e: f64) {
         let Some(mut gpu) = self.gpu.take() else { return };
         let mut jobs = std::mem::take(&mut self.jobs);
@@ -241,12 +241,13 @@ impl Smudge {
         if jobs.is_empty() {
             return true;
         }
-        let gather = if touched.x0 < touched.x1 && touched.y0 < touched.y1 { Some(touched) } else { None };
-        if gpu.prepare(&*doc, jobs, gather).is_err() || gpu.execute(jobs, gather).is_err() {
+        let touched = if touched.x0 < touched.x1 && touched.y0 < touched.y1 { Some(touched) } else { None };
+        if gpu.prepare(&*doc, jobs, touched).is_err() || gpu.execute(jobs, touched).is_err() {
             return false;
         }
-        // The pixels come back asynchronously (see `SmudgeGpu::execute`): take what has arrived,
-        // and wait only if the device is more than a few submits behind.
+        // The pixels come back asynchronously, when the readback budget allows (see
+        // `SmudgeGpu::collect`): take what has arrived, and wait only if the device is more than
+        // a few submits behind.
         let mode = if crate::gpu_readback::async_readback_enabled() { crate::gpu_readback::Collect::Throttle } else { crate::gpu_readback::Collect::All };
         gpu.collect(mode, &mut |r, px, spans| write_spans(doc, r, px, spans)).is_ok()
     }

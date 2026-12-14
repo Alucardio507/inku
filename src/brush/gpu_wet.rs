@@ -14,9 +14,12 @@
 //!     sequential by nature (each reads what the previous one wrote), so each is a few dispatches
 //!     that wgpu orders with barriers; a tiny `advance` kernel moves a cursor through the per-stamp
 //!     parameter table, so the CPU never talks to the GPU between two stamps.
-//!   * One synchronisation per submit: the union rectangle the stamps touched is gathered into a
-//!     linear buffer together with a per-row span of changed pixels, and only that comes back. The
-//!     document stays the authoritative, undoable store: spans are written with `Doc::write_row`.
+//!   * At most one synchronisation per submit: the union rectangle the stamps touched is gathered
+//!     into a linear buffer together with a per-row span of changed pixels, and only that comes
+//!     back. Past the readback budget (`gpu_readback::Dirty`) a submit only marks its tiles, and
+//!     `read_back` later gathers the changed tiles with the rows changed since the last readback
+//!     (a second span table the stamps keep), each once for all those events. The document
+//!     stays the authoritative, undoable store: spans are written with `Doc::write_row`.
 //!
 //! Everything that depends on geometry alone (stamp positions, pickup shares, slide) is decided
 //! on the CPU (`wet`) and uploaded as plain numbers; only what depends on pixels runs on the
@@ -31,6 +34,7 @@ use crate::{
     brush::gpu_ink::{BrushOutput, OutputChunk},
     gpu::GpuContext,
     gpu_readback::Collect,
+    gpu_readback::Dirty,
     gpu_readback::Readbacks,
     gpu_util::storage_entry,
     raster::IRect,
@@ -56,7 +60,8 @@ pub(crate) const MAX_G: u32 = 388;
 pub(crate) const CARRY_HALF: u32 = MAX_G * MAX_G;
 /// Scratch layout in `vec4`s: a small head for reduction partials, then two equal regions.
 const SCRATCH_HEAD: u32 = 32;
-/// First word of the per-row spans in `ctl` (word 0 is the stamp cursor).
+/// First word of the per-row spans in `ctl` (word 0 is the stamp cursor): the shown event's
+/// (`2 * h` words), then the rows changed since the last readback (`2 * h` more).
 const SPAN0: u32 = 16;
 
 // ---- operations of a job ------------------------------------------------------------------------
@@ -259,8 +264,11 @@ pub(crate) struct SmudgeGpu {
     /// Size of each of the two scratch regions, in `vec4`s.
     scratch_cap: u32,
     out_px: wgpu::Buffer,
-    /// Submits whose pixels are on their way back: each one's gathered rectangle (see `collect`).
-    readbacks: Readbacks<IRect>,
+    /// Readbacks on their way: each one's gathered rectangles (see `collect`).
+    readbacks: Readbacks<Vec<IRect>>,
+    /// What the stroke changed that has not been read back yet (`read_back`, when the budget
+    /// allows: pointer events only compute, and show through `outputs`).
+    dirty: Dirty,
     /// Keep a GPU-side copy of every submit's results for `take_outputs` (the GPU canvas writes
     /// them into its resident tiles, so a blend shows this frame, before the readback lands).
     capture: bool,
@@ -299,7 +307,7 @@ impl SmudgeGpu {
         let src = buf(d, "inku blend layers around", if source.is_some() { cap as u64 * SRC_SLOT_BYTES } else { 16 }, STORAGE_RW);
         let table = buf(d, "inku blend tile table", tiles_w as u64 * tiles_h as u64 * 4, STORAGE_RW);
         let carry = buf(d, "inku blend carry", 2 * CARRY_HALF as u64 * 16, STORAGE_RW);
-        let ctl = buf(d, "inku blend control", (SPAN0 as u64 + 2 * h as u64) * 4, STORAGE_RW);
+        let ctl = buf(d, "inku blend control", (SPAN0 as u64 + 4 * h as u64) * 4, STORAGE_RW);
         let stamps = buf(d, "inku blend stamps", 4096, STORAGE_RW);
         let tip = ctx.tip_buffer(shape);
         let scratch = buf(d, "inku blend scratch", (SCRATCH_HEAD as u64 + 2) * 16, STORAGE_RW);
@@ -327,6 +335,7 @@ impl SmudgeGpu {
             scratch_cap: 1,
             out_px,
             readbacks: Readbacks::new("inku blend readback"),
+            dirty: Dirty::new(tiles_w as usize, tiles_h as usize),
             capture: false,
             outputs: Vec::new(),
             bind_groups: Vec::new(),
@@ -505,14 +514,25 @@ impl SmudgeGpu {
         Ok(())
     }
 
-    /// Run `jobs` in order in one compute pass and one submit. With `gather`, the pixels of that
-    /// rectangle are copied back without waiting for them: `collect` hands them over once they
-    /// have arrived. `prepare` must have been called with the same arguments.
+    /// Run `jobs` in order in one compute pass and one submit. `touched` (what the jobs may
+    /// change) is marked for the next readback (`read_back`, from `collect` when the budget
+    /// allows); while capturing it is also gathered for the canvas to show at once. Nothing
+    /// waits for the device. `prepare` must have been called with the same arguments.
     ///
     /// Nothing a later submit computes depends on a readback (the stroke's pixels and the carried
     /// paint stay on the device, and a tile is made resident from the document before the
     /// device ever writes it), so the results only feed the document and can lag behind safely.
-    pub(crate) fn execute(&mut self, jobs: &[Job], gather: Option<IRect>) -> Result<(), ()> {
+    pub(crate) fn execute(&mut self, jobs: &[Job], touched: Option<IRect>) -> Result<(), ()> {
+        // Within the readback budget the results come back with this submit (`direct`); else
+        // they are marked for `read_back`, and gathered only to be shown (`outputs`).
+        let direct = touched.filter(|r| {
+            let bytes = 4 * (r.x1 - r.x0) as u64 * (r.y1 - r.y0) as u64;
+            !crate::gpu_readback::async_readback_enabled() || self.dirty.direct(bytes)
+        });
+        if let (Some(r), None) = (touched, direct) {
+            self.dirty.add(r);
+        }
+        let gather = touched.filter(|_| self.capture || direct.is_some());
         if jobs.is_empty() && gather.is_none() {
             return Ok(());
         }
@@ -606,49 +626,132 @@ impl SmudgeGpu {
                     return Err(());
                 }
         }
-        let Some(r) = gather else {
-            ctx.queue.submit([enc.finish()]);
-            return Ok(());
-        };
-        let (gw, gh) = ((r.x1 - r.x0) as u64, (r.y1 - r.y0) as u64);
-        let px_bytes = gw * gh * 4;
-        let span_bytes = gh * 8;
-        let span_at = (SPAN0 as u64 + 2 * r.y0 as u64) * 4;
-        // The next submit overwrites `out_px` and the spans, which is fine: queue order runs these
-        // copies first. Only the readback buffer must be this submit's own.
-        let staging = self.readbacks.staging(&self.ctx.device, px_bytes + span_bytes);
-        enc.copy_buffer_to_buffer(&self.out_px, 0, &staging, 0, px_bytes);
-        enc.copy_buffer_to_buffer(&self.ctl, span_at, &staging, px_bytes, span_bytes);
-        if self.capture {
-            // The GPU-side copy for `take_outputs`: the same bytes the readback gets.
+        if let Some(r) = gather.filter(|_| self.capture) {
+            // The GPU-side copy for `take_outputs`: the gathered pixels and the event's spans.
+            let (gw, gh) = ((r.x1 - r.x0) as u64, (r.y1 - r.y0) as u64);
+            let (px_bytes, span_bytes) = (gw * gh * 4, gh * 8);
+            let span_at = (SPAN0 as u64 + 2 * r.y0 as u64) * 4;
             let buffer = buf(&ctx.device, "inku captured blend results", px_bytes + span_bytes, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
             enc.copy_buffer_to_buffer(&self.out_px, 0, &buffer, 0, px_bytes);
             enc.copy_buffer_to_buffer(&self.ctl, span_at, &buffer, px_bytes, span_bytes);
             let chunk = OutputChunk { rect: r, painted_word: 0, span_word: (px_bytes / 4) as u32, span_x0: 0 };
             self.outputs.push(BrushOutput { buffer, chunks: vec![chunk] });
         }
+        let Some(r) = direct else {
+            ctx.queue.submit([enc.finish()]);
+            return Ok(());
+        };
+        // Back with this submit: the pixels and the event's spans. Nothing else was held back, so
+        // the rows changed since the last readback are this submit's own: they start again.
+        let (gw, gh) = ((r.x1 - r.x0) as u64, (r.y1 - r.y0) as u64);
+        let (px_bytes, span_bytes) = (gw * gh * 4, gh * 8);
+        let staging = self.readbacks.staging(&ctx.device, px_bytes + span_bytes);
+        enc.copy_buffer_to_buffer(&self.out_px, 0, &staging, 0, px_bytes);
+        enc.copy_buffer_to_buffer(&self.ctl, (SPAN0 as u64 + 2 * r.y0 as u64) * 4, &staging, px_bytes, span_bytes);
+        enc.clear_buffer(&self.ctl, (SPAN0 as u64 + 2 * self.h as u64 + 2 * r.y0 as u64) * 4, Some(span_bytes));
         ctx.queue.submit([enc.finish()]);
-
-        self.readbacks.push(staging, px_bytes + span_bytes, r);
+        self.readbacks.push(staging, px_bytes + span_bytes, vec![r]);
         Ok(())
     }
 
-    /// Whether results of earlier submits are still on their way.
-    pub(crate) fn has_pending(&self) -> bool {
-        !self.readbacks.is_empty()
+    /// Bring everything changed since the last readback home: one submit gathers the changed
+    /// tiles (runs of them, `Dirty::take`) and the rows changed since the last readback, and
+    /// clears those rows. Every tile in a run is resident (the stroke changed it).
+    fn read_back(&mut self) -> Result<(), ()> {
+        let rects = self.dirty.take();
+        if rects.is_empty() {
+            return Ok(());
+        }
+        let words: u64 = rects.iter().map(|r| (r.x1 - r.x0) as u64 * (r.y1 - r.y0) as u64).sum();
+        let rows: u64 = rects.iter().map(|r| (r.y1 - r.y0) as u64).sum();
+        let d = &self.ctx.device;
+        if self.out_px.size() < words * 4 {
+            self.out_px = buf(d, "inku blend gather", (words * 4).next_power_of_two(), STORAGE_RW);
+            self.bind_groups.clear();
+        }
+        let table_bytes = rects.len() as u64 * std::mem::size_of::<GpuStamp>() as u64;
+        if self.stamps.size() < table_bytes {
+            self.stamps = buf(d, "inku blend stamps", table_bytes.next_power_of_two(), STORAGE_RW);
+            self.bind_groups.clear();
+        }
+        self.ensure_bind_groups()?;
+        let ctx = self.ctx.clone();
+        let pipes = &ctx.smudge.as_ref().ok_or(())?.pipes;
+        let max_groups = ctx.device.limits().max_compute_workgroups_per_dimension;
+        self.stamp_buf.clear();
+        let mut at = 0u64;
+        for r in &rects {
+            let mut stamp = GpuStamp::zeroed();
+            stamp.fp = [r.x0, r.y0, r.x1, r.y1];
+            stamp.misc[0] = self.tiles_w;
+            stamp.canvas = [self.w as u32, self.h as u32, at as u32, self.scratch_cap];
+            self.stamp_buf.push(stamp);
+            at += (r.x1 - r.x0) as u64 * (r.y1 - r.y0) as u64;
+        }
+        ctx.queue.write_buffer(&self.stamps, 0, bytemuck::cast_slice(&self.stamp_buf));
+        let mut enc = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku blend readback encoder") });
+        enc.clear_buffer(&self.ctl, 0, Some(4));
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("inku blend readback gather"), timestamp_writes: None });
+            pass.set_bind_group(0, &self.bind_groups[0], &[]);
+            for r in &rects {
+                let (gx, gy) = (groups((r.x1 - r.x0) as u32), groups((r.y1 - r.y0) as u32));
+                if gx > max_groups || gy > max_groups {
+                    return Err(());
+                }
+                pass.set_pipeline(&pipes[K_GATHER]);
+                pass.dispatch_workgroups(gx, gy, 1);
+                pass.set_pipeline(&pipes[K_ADVANCE]);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
+        }
+        // `pixels of every rect | spans of every rect`, then the spans start again from nothing
+        // (after all the copies: runs of one tile row share rows).
+        let (px_bytes, span_bytes) = (words * 4, rows * 8);
+        let staging = self.readbacks.staging(&ctx.device, px_bytes + span_bytes);
+        enc.copy_buffer_to_buffer(&self.out_px, 0, &staging, 0, px_bytes);
+        let since = |y: i32| (SPAN0 as u64 + 2 * self.h as u64 + 2 * y as u64) * 4;
+        let mut to = px_bytes;
+        for r in &rects {
+            let bytes = (r.y1 - r.y0) as u64 * 8;
+            enc.copy_buffer_to_buffer(&self.ctl, since(r.y0), &staging, to, bytes);
+            to += bytes;
+        }
+        for r in &rects {
+            enc.clear_buffer(&self.ctl, since(r.y0), Some((r.y1 - r.y0) as u64 * 8));
+        }
+        ctx.queue.submit([enc.finish()]);
+        self.readbacks.push(staging, px_bytes + span_bytes, rects);
+        Ok(())
     }
 
-    /// Bring finished submits home: `visit` gets, oldest first, the gathered rectangle of every
-    /// submit whose readback has arrived, its pixels row-major and the per-row spans
+    /// Whether the stroke changed pixels the document has not received yet.
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.readbacks.is_empty() || !self.dirty.is_empty()
+    }
+
+    /// Read back what changed if the budget allows (`All`: always), then bring finished readbacks
+    /// home: `visit` gets, oldest first, every gathered rectangle, its pixels row-major and the
+    /// per-row spans of what changed since the readback before (may reach past the rectangle:
+    /// clip them to it)
     /// `[~min_x, max_x + 1]` (canvas x; `max_x + 1 == 0` = nothing changed on that row). Applying
     /// them in submit order gives the same document as waiting for each submit in turn. `mode`
     /// says whether to wait for the device (see `crate::gpu_readback::Collect`). On error the remaining results
     /// are dropped.
     pub(crate) fn collect(&mut self, mode: Collect, visit: &mut dyn FnMut(&IRect, &[u32], &[u32])) -> Result<(), ()> {
-        self.readbacks.collect(&self.ctx.instance, mode, |view, rect| {
+        if self.dirty.due(mode == Collect::All) {
+            self.read_back()?;
+        }
+        self.readbacks.collect(&self.ctx.instance, mode, |view, rects| {
             let words: &[u32] = bytemuck::cast_slice(view);
-            let (w, h) = ((rect.x1 - rect.x0) as usize, (rect.y1 - rect.y0) as usize);
-            visit(rect, &words[..w * h], &words[w * h..w * h + h * 2]);
+            let px_words: usize = rects.iter().map(|r| (r.x1 - r.x0) as usize * (r.y1 - r.y0) as usize).sum();
+            let (mut px_at, mut span_at) = (0, px_words);
+            for rect in rects {
+                let (w, h) = ((rect.x1 - rect.x0) as usize, (rect.y1 - rect.y0) as usize);
+                visit(rect, &words[px_at..px_at + w * h], &words[span_at..span_at + h * 2]);
+                px_at += w * h;
+                span_at += h * 2;
+            }
             Ok(())
         })
     }

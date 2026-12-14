@@ -164,6 +164,8 @@ struct Run {
     /// The canvas has the selection `Action::Ants` or `Action::Transform(true)` made (dropped
     /// before any other scenario).
     selected: bool,
+    /// A preset a scenario changed, to put back before the next one (`bench_preset`).
+    restore_preset: Option<(Tool, crate::brush::preset::BrushPreset)>,
     stroke_t: f64,
     stroke_no: u32,
     pending_input_ms: Option<f32>,
@@ -325,6 +327,7 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
         stroke_t: 0.0,
         stroke_no: 0,
         selected: false,
+        restore_preset: None,
         pending_input_ms: None,
         frame_begin: None,
         totals_before: crate::perf::totals(),

@@ -35,8 +35,8 @@ blend.rs ~200L The pixel maths of the brush engines: blend modes, the alpha lock
 brush/dynamics.rs ~500L Brush dynamics: what the pen does (sensors) shaping what the brush does
 brush/engine.rs ~50L The engines a stroke draws with, behind one interface (`Engine`)
 brush/golden.rs ~350L gtk Brush reference pictures: the safety net for reworking the brush
-brush/gpu_ink.rs ~850L GPU brush rasterisation and compositing
-brush/gpu_wet.rs ~650L The Blend tool on the GPU
+brush/gpu_ink.rs ~950L GPU brush rasterisation and compositing
+brush/gpu_wet.rs ~750L The Blend tool on the GPU
 brush/ink/gpu.rs ~200L The ink engine on the GPU: handing a stroke's stamps and sweeps
 brush/ink/mod.rs ~400L The ink engine: every brush but the Blend tool, on one raster path
 brush/ink/tests.rs ~400L Tests of the ink engine (on the GPU: they need a compute device
@@ -63,7 +63,7 @@ brush/tip.rs ~300L The brush footprint: which pixels one stamp covers and how mu
 brush/wet/gpu.rs ~250L The wet engine on the GPU: when a stroke goes there, planning
 brush/wet/mod.rs ~450L The wet engine (`Smudge`): the Blend tool's, and the pen's with wet ink
 brush/wet/paint.rs ~200L The paint the brush carries, the parts decided on the CPU for the GPU
-brush/wet/tests.rs ~700L gtk Tests of the wet engine (on the GPU: they need a compute device
+brush/wet/tests.rs ~750L gtk Tests of the wet engine (on the GPU: they need a compute device
 calc.rs ~150L A tiny calculator for number fields (as in Krita): type `1024*2`
 canvas/bench_hooks.rs ~200L gtk Hooks the scripted benchmark (`crate::bench`) drives the canvas through
 canvas/camera.rs ~100L gtk Moving the view: zoom, roll, flip, reset and fit
@@ -101,7 +101,7 @@ dock/panel.rs ~950L gtk The dock's panel: its controls (tool, size, opacity, col
 doc/layer_file_tests.rs ~300L Layer stacks built for the file tests (`crate::io`), and their own tests
 doc/lift.rs ~250L Lifting pixels off a layer for the transform tool and the clipboard
 doc/mod.rs ~300L The document: a sparse grid of pixel tiles plus patch-based undo/redo
-doc/paint.rs ~350L Painting into a layer: rectangles, spans and hulls of ink (clipped
+doc/paint.rs ~400L Painting into a layer: rectangles, spans and hulls of ink (clipped
 doc/pick.rs ~600L Several layers at once: Ctrl+click in the layer list picks layers
 doc/pixels.rs ~350L A layer's pixels as a whole: reading them (a pixel, a row, all
 doc/preview.rs ~250L Live previews over a layer (effects): the base the preview is computed
@@ -142,7 +142,7 @@ gpu_fx/passes.rs ~600L The GPU passes of each effect family (blur chains, pointw
 gpu_fx/pipelines.rs ~250L The effect shaders assembled from their WGSL fragments, their compute
 gpu_fx/tests.rs ~450L Tests of the GPU effects: each against its CPU reference
 gpu_mip.rs ~600L The canvas mip filters on the GPU: zoomed-out tiles reduced
-gpu_readback.rs ~200L Results of GPU submits coming back to the CPU without stalling it: each
+gpu_readback.rs ~350L Results of GPU submits coming back to the CPU without stalling it: each
 gpu.rs ~250L The shared compute device: one wgpu device and queue for the whole app
 gpu_util.rs ~50L Small wgpu builders shared by every GPU module: a compute pipeline
 io/blobs.rs ~100L The blob cache: layers whose pixels did not change since the last save
