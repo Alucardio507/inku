@@ -1,4 +1,4 @@
-//! Layer effects: blur, dithering, pixel sorting, pixel gravity and erosion.
+//! Layer effects: blur, dithering, pixel sorting, pixel gravity, erosion and JPEG XL compression.
 //!
 //! Every effect is a pure function of the layer's pixels: premultiplied RGBA, one `u32` per
 //! pixel (the tile format, read with `to_ne_bytes`), `w * h` of them in row order, in and out.
@@ -15,7 +15,7 @@
 //!
 //! Files: the settings model, `EffectKind` and shared pixel helpers here; one file per effect
 //! family (`blur`, `lens_blur`, `dither`, `sort`, `gravity`, `erosion`, `ascii`, `colour`,
-//! `filters`); `params` (setting builders), `maps` (float maps), `walker` (lines at any angle).
+//! `filters`, `jxl`); `params` (setting builders), `maps` (float maps), `walker` (lines at any angle).
 
 use crate::compute::par_chunks;
 
@@ -28,6 +28,7 @@ mod ascii;
 mod colour;
 mod filters;
 mod lens_blur;
+mod jxl;
 mod maps;
 mod params;
 mod walker;
@@ -36,7 +37,7 @@ mod tests;
 
 pub(crate) use self::{blur::*, dither::*, erosion::*, gravity::*, sort::*};
 pub(crate) use ascii::{AsciiPlan, FONT_AT, ascii_plan};
-pub(crate) use self::{colour::*, filters::*, lens_blur::*, params::*, walker::*};
+pub(crate) use self::{colour::*, filters::*, jxl::*, lens_blur::*, params::*, walker::*};
 use self::maps::*;
 #[cfg(test)]
 pub(crate) use self::maps::tests_gauss_f32;
@@ -187,6 +188,7 @@ pub enum EffectKind {
     Gravity,
     RgbShift,
     Glitch,
+    Jxl,
     Distort,
 }
 
@@ -195,7 +197,7 @@ pub const GROUPS: [&str; 4] = ["Blur & detail", "Colour", "Stylise", "Distort & 
 
 impl EffectKind {
     /// In the order the menu shows them (grouped as `GROUPS`).
-    pub const ALL: [EffectKind; 25] = [
+    pub const ALL: [EffectKind; 26] = [
         EffectKind::Blur,
         EffectKind::Sharpen,
         EffectKind::Pixelate,
@@ -220,6 +222,7 @@ impl EffectKind {
         EffectKind::Gravity,
         EffectKind::RgbShift,
         EffectKind::Glitch,
+        EffectKind::Jxl,
         EffectKind::Distort,
     ];
 
@@ -249,6 +252,7 @@ impl EffectKind {
             EffectKind::Gravity => "Gravity",
             EffectKind::RgbShift => "RGB shift",
             EffectKind::Glitch => "Glitch",
+            EffectKind::Jxl => "JPEG XL crunch",
             EffectKind::Distort => "Distort",
         }
     }
@@ -303,6 +307,7 @@ impl EffectKind {
             EffectKind::Gravity => "Let the layer's pixels fall in any direction and pile up.",
             EffectKind::RgbShift => "Split the colour channels apart, in a direction or like a lens.",
             EffectKind::Glitch => "Displaced slices with split colours.",
+            EffectKind::Jxl => "Put the layer through lossy JPEG XL: blocks, ringing and smears, as many generations as you like.",
             EffectKind::Distort => "Wave, ripple, twirl, bulge or pinch.",
         }
     }
@@ -333,6 +338,7 @@ impl EffectKind {
             EffectKind::Gravity => GRAVITY,
             EffectKind::RgbShift => RGBSHIFT,
             EffectKind::Glitch => GLITCH,
+            EffectKind::Jxl => JXL,
             EffectKind::Distort => DISTORT,
         }
     }
@@ -345,7 +351,7 @@ impl EffectKind {
         match self {
             Self::Noise | Self::HueSat | Self::Brightness | Self::Invert | Self::Threshold
             | Self::AlphaThreshold            | Self::Posterise | Self::GradientMap | Self::Vignette => C::Pointwise,
-            Self::Palette | Self::Blur => C::Global,
+            Self::Palette | Self::Blur | Self::Jxl => C::Global,
             Self::Sharpen | Self::Pixelate | Self::LineArt | Self::Ascii | Self::NormalMap | Self::Emboss
             | Self::Glow | Self::Erosion | Self::RgbShift | Self::Glitch | Self::Distort => C::Neighbourhood,
             Self::Dither | Self::PixelSort | Self::Gravity => C::Sequential,
@@ -413,6 +419,7 @@ impl EffectKind {
             EffectKind::Gravity => run_gravity(p, w, h, px),
             EffectKind::RgbShift => run_rgbshift(p, w, h, px),
             EffectKind::Glitch => run_glitch(p, w, h, px),
+            EffectKind::Jxl => run_jxl(p, w, h, px),
             EffectKind::Distort => run_distort(p, w, h, px),
         }
     }

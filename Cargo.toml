@@ -13,6 +13,8 @@ description = "inku - barebones pressure-sensitive drawing canvas"
 gtk4 = { version = "0.11", features = ["v4_16"] }
 # JPEG XL via libjxl (system library, see flake.nix). Add `features = ["vendored"]` to build it from source instead.
 jpegxl-rs = "0.17"
+# Its frame setting ids (resampling, smoothing filters) for the JPEG XL effect; same version jpegxl-rs uses.
+jpegxl-sys = { version = "0.14", default-features = false }
 # One bounded process-wide pool shared by document kernels and effects.
 rayon = "1.10"
 # GPU compute (Vulkan / Metal / D3D12 / GLES where available; a software adapter without a GPU).

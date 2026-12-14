@@ -47,6 +47,19 @@ pub(super) struct Field {
     pub(super) input: Input,
 }
 
+/// The number in a slider's box: what is typed may carry the unit, so the number is taken out
+/// of it. A decimal comma is a point: GTK writes the box's first text the locale's way ("6,0"
+/// under fr_FR) before `connect_output` formats it, and dropping the comma read that as 60
+/// (every slider with a fractional step opened at its top).
+pub(super) fn slider_number(text: &str) -> Option<f64> {
+    let t: String = text
+        .chars()
+        .map(|c| if c == ',' { '.' } else { c })
+        .filter(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
+        .collect();
+    t.parse().ok()
+}
+
 pub(super) fn format_number(v: f64, step: f64, unit: &str) -> String {
     let digits = if step >= 1.0 { 0 } else if step >= 0.1 { 1 } else { 2 };
     format!("{:.*}{}", digits, v, unit)
@@ -156,11 +169,7 @@ pub(super) fn build_field(def: &'static ParamDef, start: Value, min_side: f64) -
                 s.set_text(&format_number(s.value(), step, unit));
                 glib::Propagation::Stop
             });
-            // (What is typed may carry the unit: take the number out of it.)
-            spin.connect_input(|s| {
-                let t: String = s.text().chars().filter(|c| c.is_ascii_digit() || *c == '.' || *c == '-').collect();
-                Some(t.parse::<f64>().map_err(|_| ()))
-            });
+            spin.connect_input(|s| Some(slider_number(&s.text()).ok_or(())));
             let row = slider_cell(def.label, &scale, &spin);
             Field { def, row, input: Input::Slider(scale) }
         }
@@ -370,4 +379,18 @@ pub(super) fn centre_of(fields: &[Field]) -> Option<(f64, f64)> {
         })
     };
     Some((get("cx")?, get("cy")?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::slider_number;
+
+    #[test]
+    fn slider_numbers_read_a_decimal_comma_and_a_unit() {
+        assert_eq!(slider_number("6,0"), Some(6.0));
+        assert_eq!(slider_number("1,5 px"), Some(1.5));
+        assert_eq!(slider_number("12.5%"), Some(12.5));
+        assert_eq!(slider_number("-30°"), Some(-30.0));
+        assert_eq!(slider_number("px"), None);
+    }
 }

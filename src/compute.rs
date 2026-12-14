@@ -57,6 +57,12 @@ fn current_cancellation() -> Option<CancellationToken> {
     ACTIVE_CANCELLATION.with(|slot| slot.borrow().clone())
 }
 
+/// Has the kernel running on this thread been cancelled (`with_cancellation`)? For kernels
+/// made of long serial steps (a codec pass) to stop between them.
+pub(crate) fn is_cancelled() -> bool {
+    current_cancellation().is_some_and(|t| t.is_cancelled())
+}
+
 
 fn ensure_pool() {
     INIT.call_once(|| {

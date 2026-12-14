@@ -796,6 +796,7 @@ dependencies = [
  "gdk4-wayland",
  "gtk4",
  "jpegxl-rs",
+ "jpegxl-sys",
  "libc",
  "log",
  "pollster",

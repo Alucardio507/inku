@@ -118,13 +118,14 @@ effects/dither.rs ~650L Dithering: quantising to levels or a palette, error diff
 effects/erosion.rs ~250L Erosion and dilation: each pass takes the darkest or lightest (or most
 effects/filters.rs ~400L Filters: sharpen, pixelate, noise, vignette, emboss, glow, RGB shift
 effects/gravity.rs ~150L Pixel gravity: pixels fall in a direction until they land on others
+effects/jxl.rs ~150L JPEG XL compression as an effect: the layer really goes through lossy
 effects/lens_blur.rs ~100L Lens blurs: bokeh (a disc or polygon aperture with highlight boost)
 effects/maps.rs ~150L Float maps shared by the effects: pixels to and from floats, per-pixel
-effects/mod.rs ~600L Layer effects: blur, dithering, pixel sorting, pixel gravity and erosion
+effects/mod.rs ~600L Layer effects: blur, dithering, pixel sorting, pixel gravity, erosion
 effects/params.rs ~50L Short ways to write an effect's settings (`slider`, `choice`, `toggle`
 effects/sort.rs ~200L Pixel sorting: runs of pixels along rows or columns, sorted
-effects/tests.rs ~200L Tests of the effects: what each does to known pictures, and its edge
-effects_ui/fields.rs ~350L gtk The effect bar's settings: one widget per setting (`Field`), built
+effects/tests.rs ~250L Tests of the effects: what each does to known pictures, and its edge
+effects_ui/fields.rs ~400L gtk The effect bar's settings: one widget per setting (`Field`), built
 effects_ui/layout.rs ~150L gtk Where the settings sit in the bar: the spots they keep, the cell width
 effects_ui/mod.rs ~550L gtk The effect bar: where an effect's settings are set, over the canvas
 effects_ui/session.rs ~300L gtk One effect being set up (`Session`): the live preview on a worker

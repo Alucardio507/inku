@@ -168,7 +168,7 @@ fn execution_classes_are_conservative_and_cover_every_effect() {
     assert_eq!(EffectKind::Palette.execution_class(), EffectExecutionClass::Global);
     assert_eq!(EffectKind::Dither.execution_class(), EffectExecutionClass::Sequential);
     assert_eq!(EffectKind::Gravity.execution_class(), EffectExecutionClass::Sequential);
-    assert_eq!(EffectKind::ALL.len(), 25);
+    assert_eq!(EffectKind::ALL.len(), 26);
     for kind in EffectKind::ALL {
         let _ = kind.execution_class();
     }
@@ -201,4 +201,70 @@ fn alpha_threshold_clears_by_opacity() {
     // Level 0 removing below keeps everything.
     let none = params(EffectKind::AlphaThreshold, &[("level", Value::Num(0.0))]);
     assert_eq!(EffectKind::AlphaThreshold.run_cpu(&none, 3, 1, px.clone()), px);
+}
+
+/// A soft diagonal gradient with sharp-edged squares: something for a codec to get wrong.
+fn busy_picture(w: usize, h: usize) -> Vec<u32> {
+    (0..w * h)
+        .map(|i| {
+            let (x, y) = (i % w, i / w);
+            let square = (x / 6 + y / 6) % 2 == 0;
+            let v = ((x + y) * 255 / (w + h)) as u8;
+            if square { opaque(v, 255 - v, 40) } else { opaque(230, 30, v) }
+        })
+        .collect()
+}
+
+#[test]
+fn jxl_damage_grows_with_the_distance() {
+    let (w, h) = (64, 48);
+    let px = busy_picture(w, h);
+    let error = |out: &[u32]| -> u64 {
+        out.iter()
+            .zip(&px)
+            .map(|(a, b)| a.to_ne_bytes().iter().zip(b.to_ne_bytes()).map(|(&a, b)| a.abs_diff(b) as u64).sum::<u64>())
+            .sum()
+    };
+    let at = |d: f64| error(&EffectKind::Jxl.run(&params(EffectKind::Jxl, &[("distance", Value::Num(d))]), w, h, px.clone()));
+    let (light, heavy) = (at(0.5), at(20.0));
+    assert!(light > 0, "a lossy pass changes something");
+    assert!(heavy > light * 2, "light {light}, heavy {heavy}");
+}
+
+#[test]
+fn jxl_keeps_the_opacity_and_nothing_shows_through_it() {
+    let (w, h) = (40, 32);
+    let mut px = busy_picture(w, h);
+    for (i, v) in px.iter_mut().enumerate() {
+        let a = [0u8, 90, 255][i % 3];
+        let c = v.to_ne_bytes();
+        *v = u32::from_ne_bytes([c[0].min(a), c[1].min(a), c[2].min(a), a]);
+    }
+    for crush in [false, true] {
+        let p = params(
+            EffectKind::Jxl,
+            &[("distance", Value::Num(12.0)), ("passes", Value::Num(3.0)), ("alpha", Value::Flag(crush))],
+        );
+        let out = EffectKind::Jxl.run(&p, w, h, px.clone());
+        for (o, s) in out.iter().zip(&px) {
+            let (o, s) = (o.to_ne_bytes(), s.to_ne_bytes());
+            assert!(o[..3].iter().all(|&c| c <= o[3]), "premultiplied: {o:?}");
+            if !crush {
+                assert_eq!(o[3], s[3]);
+            }
+        }
+    }
+}
+
+#[test]
+fn jxl_generations_with_a_drifting_grid_add_up() {
+    let (w, h) = (48, 48);
+    let px = busy_picture(w, h);
+    let run = |passes: f64| {
+        let p = params(EffectKind::Jxl, &[("distance", Value::Num(4.0)), ("passes", Value::Num(passes)), ("drift", Value::Num(3.0))]);
+        EffectKind::Jxl.run(&p, w, h, px.clone())
+    };
+    assert_ne!(run(1.0), run(6.0));
+    let empty = vec![0u32; w * h];
+    assert_eq!(EffectKind::Jxl.run(&params(EffectKind::Jxl, &[]), w, h, empty.clone()), empty);
 }

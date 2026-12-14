@@ -562,6 +562,16 @@ impl Inner {
                 me.evaluate();
             }
         });
+        // Right-click does the same as a click.
+        let right = gtk::GestureClick::new();
+        right.set_button(gdk::BUTTON_SECONDARY);
+        right.connect_pressed(|gesture, _, _, _| {
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            if let Some(btn) = gesture.widget().and_downcast::<gtk::Button>() {
+                btn.emit_clicked();
+            }
+        });
+        self.ui.settings_btn.add_controller(right);
         let weak = Rc::downgrade(self);
         self.ui.settings_popover.connect_closed(move |_| {
             if let Some(me) = weak.upgrade() {
