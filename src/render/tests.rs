@@ -79,6 +79,35 @@ fn hard_mip_uses_the_centre_sample_without_blending() {
 }
 
 #[test]
+fn the_coarser_level_fades_in_before_the_switch_to_it() {
+    // Level 2 is shown from device scale 0.5 down to 0.25; its last 0.3 octave fades level 4 in.
+    assert_eq!(coarser_fade(0.45, 1.0, 2), None);
+    let (factor, t) = coarser_fade(0.25 * 2f64.powf(0.15), 1.0, 2).unwrap();
+    assert_eq!(factor, 4);
+    assert!((t - 0.5).abs() < 1e-9 && (coarser_share(t, 0.0) - 0.5).abs() < 1e-6, "{t}");
+    // All of it at the switch, and rising all the way (no step anywhere), also for a fade that
+    // could only start late.
+    for from in [0.0, 0.6] {
+        let mut last = 0.0;
+        for i in 0..=100 {
+            let scale = 0.25 * 2f64.powf(COARSER_FADE * (1.0 - i as f64 / 100.0)) + 1e-12;
+            let share = coarser_fade(scale, 1.0, 2).map_or(0.0, |(_, t)| coarser_share(t, from));
+            assert!(share >= last && share - last < 0.06, "{share} after {last}");
+            last = share;
+        }
+        assert!(last > 0.999);
+    }
+    assert_eq!(coarser_share(0.5, 0.6), 0.0);
+    // Never past the coarsest level, at or above full size, or over a level drawn coarser than
+    // the zoom picks (to fit video memory).
+    assert_eq!(coarser_fade(0.02, 1.0, 16), None);
+    assert_eq!(coarser_fade(1.0, 1.0, 1), None);
+    assert_eq!(coarser_fade(0.27, 1.0, 4), None);
+    // The device scale counts, not the zoom alone.
+    assert_eq!(coarser_fade(0.13, 2.0, 2).map(|(f, _)| f), Some(4));
+}
+
+#[test]
 fn prefetch_targets_the_level_the_zoom_is_heading_for() {
     // Going out, late in the octave: the next coarser level.
     assert_eq!(prefetch_mip_factor(0.55, 1.0), Some(2));
@@ -87,7 +116,9 @@ fn prefetch_targets_the_level_the_zoom_is_heading_for() {
     assert_eq!(prefetch_mip_factor(0.45, 1.0), Some(1));
     assert_eq!(prefetch_mip_factor(0.2, 1.0), Some(2));
     // Mid-octave, at or above 1:1, and far beyond the coarsest level: nothing to cross.
-    assert_eq!(prefetch_mip_factor(0.7, 1.0), None);
+    assert_eq!(prefetch_mip_factor(0.73, 1.0), None);
+    // (Going out, from half way: 0.7 is 0.51 octave in.)
+    assert_eq!(prefetch_mip_factor(0.7, 1.0), Some(2));
     assert_eq!(prefetch_mip_factor(1.5, 1.0), None);
     assert_eq!(prefetch_mip_factor(0.01, 1.0), None);
     // It never changes the level that is shown.
@@ -263,7 +294,7 @@ fn gpu_stroke(cache: &mut TileTextureCache, stack: &mut LayerStack, factor: u8, 
     // its resident copy: it must already be what the document now holds.
     settle(cache, stack, factor, smooth);
     check(cache, stack, factor, smooth, &format!("{what}, during the stroke"));
-    cache.gpu_stroke_ended();
+    cache.gpu_stroke_ended(stack);
     settle(cache, stack, factor, smooth);
     check(cache, stack, factor, smooth, &format!("{what}, after the stroke"));
 }

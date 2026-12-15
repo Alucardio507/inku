@@ -132,6 +132,16 @@ pub(super) const ASCII_CELLS_WGSL: &str = include_str!("ascii_cells.wgsl");
 /// (`ascii::draw_pixel`).
 pub(super) const ASCII_DRAW_WGSL: &str = include_str!("ascii_draw.wgsl");
 
+/// The GPU-only effects (`only`): their shared uniforms and bindings, then the mip sampling
+/// Depth of field and Frost read through, the pass that builds each mip level, and each
+/// effect's own pass.
+pub(super) const ONLY_COMMON_WGSL: &str = include_str!("only_common.wgsl");
+pub(super) const MIPS_WGSL: &str = include_str!("mips.wgsl");
+pub(super) const MIP_DOWN_WGSL: &str = include_str!("mip_down.wgsl");
+pub(super) const FRACTAL_WGSL: &str = include_str!("fractal.wgsl");
+pub(super) const DEPTH_WGSL: &str = include_str!("depth.wgsl");
+pub(super) const FROST_WGSL: &str = include_str!("frost.wgsl");
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(super) struct Dims {
@@ -216,6 +226,10 @@ pub(super) struct Pipelines {
     pub(super) map_to_px: wgpu::ComputePipeline,
     pub(super) ascii_cells: wgpu::ComputePipeline,
     pub(super) ascii_draw: wgpu::ComputePipeline,
+    pub(super) mip_down: wgpu::ComputePipeline,
+    pub(super) fractal: wgpu::ComputePipeline,
+    pub(super) depth: wgpu::ComputePipeline,
+    pub(super) frost: wgpu::ComputePipeline,
 }
 
 pub(super) static PIPELINES: OnceLock<Option<Pipelines>> = OnceLock::new();
@@ -243,9 +257,13 @@ pub(super) fn build_pipelines(device: &wgpu::Device) -> Option<Pipelines> {
         map_to_px: make("inku fx map to pixels", &format!("{DIV_WGSL}{MAP_COMMON}{MAP_TO_PX_WGSL}")),
         ascii_cells: make("inku fx ascii cells", &[ASCII_COMMON_WGSL, ASCII_CELLS_WGSL].concat()),
         ascii_draw: make("inku fx ascii draw", &[ASCII_COMMON_WGSL, ASCII_DRAW_WGSL].concat()),
+        mip_down: make("inku fx mip down", &[PACK_WGSL, MIP_DOWN_WGSL].concat()),
+        fractal: make("inku fx fractal", &[HASH_WGSL, UNIT_WGSL, PACK_WGSL, ONLY_COMMON_WGSL, FRACTAL_WGSL].concat()),
+        depth: make("inku fx depth of field", &[HASH_WGSL, UNIT_WGSL, PACK_WGSL, ONLY_COMMON_WGSL, MIPS_WGSL, DEPTH_WGSL].concat()),
+        frost: make("inku fx frost", &[HASH_WGSL, UNIT_WGSL, PACK_WGSL, ONLY_COMMON_WGSL, MIPS_WGSL, FROST_WGSL].concat()),
     };
-    if pollster::block_on(scope.pop()).is_some() {
-        crate::log::warn("GPU layer effects unavailable (shader validation failed); using the CPU effects");
+    if let Some(error) = pollster::block_on(scope.pop()) {
+        crate::log::warn(format!("GPU layer effects unavailable (shader validation failed: {error}); using the CPU effects"));
         return None;
     }
     Some(pipelines)

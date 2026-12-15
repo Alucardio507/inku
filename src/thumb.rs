@@ -132,6 +132,17 @@ pub fn texture(width: u32, height: u32, rgba: &[u8]) -> Option<gdk::Texture> {
     Some(gdk::MemoryTexture::new(width as i32, height as i32, gdk::MemoryFormat::R8g8b8a8Premultiplied, &bytes, width as usize * 4).upcast())
 }
 
+/// A finished cairo image surface as a texture (cairo's ARGB32: premultiplied, native-endian
+/// 32-bit pixels). For pictures drawn with cairo once and then shown many times: GSK rasterises
+/// a cairo or path node on the CPU again on every frame it draws it.
+pub fn cairo_texture(mut surface: gtk::cairo::ImageSurface) -> Option<gdk::Texture> {
+    surface.flush();
+    let (w, h, stride) = (surface.width(), surface.height(), surface.stride() as usize);
+    let data = surface.data().ok()?;
+    let format = if cfg!(target_endian = "little") { gdk::MemoryFormat::B8g8r8a8Premultiplied } else { gdk::MemoryFormat::A8r8g8b8Premultiplied };
+    Some(gdk::MemoryTexture::new(w, h, format, &glib::Bytes::from(&data[..]), stride).upcast())
+}
+
 /// The picture scaled into `rect` (linear filtering, like the cairo previews before).
 pub fn append_picture(snap: &gtk::Snapshot, texture: &gdk::Texture, rect: &graphene::Rect) {
     snap.append_scaled_texture(texture, gsk::ScalingFilter::Linear, rect);

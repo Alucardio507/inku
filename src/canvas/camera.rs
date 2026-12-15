@@ -91,10 +91,10 @@ impl InkCanvas {
     }
 
     /// The zoom as a percentage of the canvas just fitting the window (100 = it fits), for the
-    /// title bar. None while the window has no size yet.
+    /// title bar. None while the window has no size yet. Measured unrolled, so a roll does not change it.
     pub fn zoom_percent(&self) -> Option<f64> {
         let st = self.imp().state.borrow();
-        let fit = st.exact_fit(self.width(), self.height());
+        let fit = st.upright_fit(self.width(), self.height());
         (self.width() > 0 && self.height() > 0 && fit.is_finite() && fit > 0.0).then(|| st.view.target().zoom / fit * 100.0)
     }
 

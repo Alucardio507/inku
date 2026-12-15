@@ -26,6 +26,8 @@ pub const VIGNETTE: &[ParamDef] = &[
     slider("size", "Size", 10.0, 100.0, 1.0, 60.0, "%"),
     slider("softness", "Softness", 0.0, 100.0, 1.0, 50.0, "%"),
     colour("colour", "Colour", [0, 0, 0]),
+    slider("cx", "Centre X", 0.0, 100.0, 1.0, 50.0, "%"),
+    slider("cy", "Centre Y", 0.0, 100.0, 1.0, 50.0, "%"),
 ];
 
 pub const EMBOSS: &[ParamDef] = &[
@@ -44,6 +46,8 @@ pub const RGBSHIFT: &[ParamDef] = &[
     choice("mode", "Split", &["Linear", "Radial (lens)"], 0),
     slider_c("amount", "Amount", 0.0, 60.0, 0.5, 6.0, " px", 0.08),
     shown_for(angle("angle", "Direction", 0.0), "mode", &[0]),
+    shown_for(slider("cx", "Centre X", 0.0, 100.0, 1.0, 50.0, "%"), "mode", &[1]),
+    shown_for(slider("cy", "Centre Y", 0.0, 100.0, 1.0, 50.0, "%"), "mode", &[1]),
 ];
 
 pub const GLITCH: &[ParamDef] = &[
@@ -153,7 +157,7 @@ pub fn run_vignette(p: &Params, w: usize, h: usize, px: Vec<u32>) -> Vec<u32> {
     let inner = (p.num("size") / 100.0) as f32;
     let width = 0.05 + 0.5 * (p.num("softness") / 100.0) as f32;
     let colour = p.colour("colour");
-    let (cx, cy) = ((w as f32 - 1.0) / 2.0, (h as f32 - 1.0) / 2.0);
+    let (cx, cy, half_w, half_h) = vignette_centre(p, w, h);
     let mut out = px.clone();
     par_chunks(&mut out, w, |y, row| {
         for (x, o) in row.iter_mut().enumerate() {
@@ -162,13 +166,35 @@ pub fn run_vignette(p: &Params, w: usize, h: usize, px: Vec<u32>) -> Vec<u32> {
             if a == 0 {
                 continue;
             }
-            let (dx, dy) = ((x as f32 - cx) / cx.max(1.0), (y as f32 - cy) / cy.max(1.0));
+            let (dx, dy) = ((x as f32 - cx) / half_w, (y as f32 - cy) / half_h);
             let d = (dx * dx + dy * dy).sqrt() / std::f32::consts::SQRT_2;
             let t = smoothstep(inner - width, inner + width, d) * amount;
             *o = lerp_pixel(src, premultiply(colour, a), t);
         }
     });
     out
+}
+
+/// Vignette's centre in pixels (its "cx" / "cy", 50% when unset), and the half sizes its
+/// distances are measured in (shared with the GPU path).
+pub(crate) fn vignette_centre(p: &Params, w: usize, h: usize) -> (f32, f32, f32, f32) {
+    let (half_w, half_h) = ((w as f32 - 1.0) / 2.0, (h as f32 - 1.0) / 2.0);
+    let (u, v) = centre_share(p);
+    (u * (w as f32 - 1.0), v * (h as f32 - 1.0), half_w.max(1.0), half_h.max(1.0))
+}
+
+/// RGB shift's lens centre in pixels, and the shift per pixel from it at `amount` (shared with
+/// the GPU path): the same shift wherever the centre is.
+pub(crate) fn rgbshift_centre(p: &Params, w: usize, h: usize, amount: f32) -> (f32, f32, f32) {
+    let (half_w, half_h) = (w as f32 / 2.0, h as f32 / 2.0);
+    let (u, v) = centre_share(p);
+    (u * w as f32, v * h as f32, amount / (half_w * half_w + half_h * half_h).sqrt().max(1.0))
+}
+
+/// An effect's "cx" / "cy" as shares of the canvas (the middle when unset).
+fn centre_share(p: &Params) -> (f32, f32) {
+    let share = |key| p.get(key).map_or(0.5, |_| (p.num(key) / 100.0) as f32);
+    (share("cx"), share("cy"))
 }
 
 pub fn run_emboss(p: &Params, w: usize, h: usize, px: Vec<u32>) -> Vec<u32> {
@@ -231,8 +257,7 @@ pub fn run_rgbshift(p: &Params, w: usize, h: usize, px: Vec<u32>) -> Vec<u32> {
     let a = p.num("angle").to_radians();
     let (dx, dy) = (a.cos() as f32 * amount, -(a.sin() as f32) * amount);
     let radial = p.index("mode") == 1;
-    let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
-    let k = amount / (cx * cx + cy * cy).sqrt().max(1.0);
+    let (cx, cy, k) = rgbshift_centre(p, w, h, amount);
     let mut out = vec![0u32; w * h];
     par_chunks(&mut out, w, |y, row| {
         for (x, o) in row.iter_mut().enumerate() {

@@ -1,5 +1,6 @@
-//! The mip maths on the CPU: which zoom level a view wants and prefetches, the Lanczos3
-//! reduction of a tile picture, and filling its border outside the canvas.
+//! The mip maths on the CPU: which zoom level a view wants and prefetches, the fade into the
+//! next one close to a switch (`coarser_fade`), the Lanczos3 reduction of a tile picture, and
+//! filling its border outside the canvas.
 
 use super::*;
 
@@ -48,13 +49,46 @@ pub(crate) fn prefetch_mip_factor(zoom: f64, dpi: f64) -> Option<u8> {
     }
     let current = texture_mip_factor(zoom, dpi);
     let phase = octave - octave.floor();
-    if phase >= 0.6 && current < 16 {
+    // (Going out from half way: a coarser level is a quarter of the bytes, and the fade into it,
+    // `coarser_fade`, wants it whole well before the switch.)
+    if phase >= 0.5 && current < 16 {
         Some(current << 1)
     } else if phase <= 0.4 && current > 1 {
         Some(current >> 1)
     } else {
         None
     }
+}
+
+/// The last part of a level's octave going out (in octaves): there the next coarser level is
+/// faded in, all of it by the switch. Within the prefetch's lead (`prefetch_mip_factor`), so the
+/// level is usually built by the time the fade starts.
+pub(crate) const COARSER_FADE: f64 = 0.3;
+
+/// The next coarser level and how far into its fade the view is, when it is drawn at level
+/// `shown` close to the switch to that level: 0 at `COARSER_FADE` before the switch, 1 at it.
+/// None elsewhere, past the coarsest level, or when `shown` is not the level the zoom picks (a
+/// view drawn coarser to fit video memory).
+pub(crate) fn coarser_fade(zoom: f64, dpi: f64, shown: u8) -> Option<(u8, f64)> {
+    let device_scale = zoom * dpi;
+    if !device_scale.is_finite() || device_scale <= 0.0 || device_scale >= 1.0 || shown >= 16 {
+        return None;
+    }
+    // Octaves past the shown level: 0 at its start, 1 at the switch.
+    let past = -device_scale.log2() - (shown.max(1) as f64).log2();
+    if !(0.0..1.0).contains(&past) {
+        return None;
+    }
+    let t = (past - (1.0 - COARSER_FADE)) / COARSER_FADE;
+    (t > 0.0).then_some((shown * 2, t))
+}
+
+/// The coarser level's share of the picture at `t` into its fade (see `coarser_fade`), for a
+/// fade that could only start at `from` (its pictures were not all built before): 0 there, 1
+/// at the switch, eased (smoothstep) so neither end shows as a kink.
+pub(crate) fn coarser_share(t: f64, from: f64) -> f32 {
+    let x = ((t - from) / (1.0 - from).max(1e-6)).clamp(0.0, 1.0);
+    (x * x * (3.0 - 2.0 * x)) as f32
 }
 
 /// How many tiles around the window are built ahead for panning: about `RING_LOGICAL_PX` of

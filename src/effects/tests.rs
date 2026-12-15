@@ -168,7 +168,7 @@ fn execution_classes_are_conservative_and_cover_every_effect() {
     assert_eq!(EffectKind::Palette.execution_class(), EffectExecutionClass::Global);
     assert_eq!(EffectKind::Dither.execution_class(), EffectExecutionClass::Sequential);
     assert_eq!(EffectKind::Gravity.execution_class(), EffectExecutionClass::Sequential);
-    assert_eq!(EffectKind::ALL.len(), 26);
+    assert_eq!(EffectKind::ALL.len(), 29);
     for kind in EffectKind::ALL {
         let _ = kind.execution_class();
     }

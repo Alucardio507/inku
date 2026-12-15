@@ -135,6 +135,19 @@ impl LayerStack {
         Some(data)
     }
 
+    /// `take_tile_render_data` without the pixels: consume the damage, return the revision (for
+    /// a renderer whose copy of the tile already holds these pixels).
+    pub(crate) fn take_tile_damage(&mut self, layer_index: usize, tx: i32, ty: i32) -> Option<u64> {
+        let layer = self.layers.get_mut(layer_index)?;
+        let doc = &mut layer.doc;
+        if tx < 0 || ty < 0 || tx >= doc.tw || ty >= doc.th {
+            return None;
+        }
+        let meta = doc.render.get_mut((ty * doc.tw + tx) as usize)?;
+        meta.damage = IRect::EMPTY;
+        Some(meta.revision)
+    }
+
     /// Changes whenever what the visible layers add up to may have: any pixel of any layer, a
     /// layer shown, hidden, added, removed or moved.
     pub fn composite_stamp(&self) -> u64 {

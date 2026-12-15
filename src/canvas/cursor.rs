@@ -24,6 +24,26 @@ pub(super) const CURSOR_LINE_DRAWING: gdk::RGBA = gdk::RGBA::new(ACCENT.0, ACCEN
 
 pub(super) const CURSOR_HALO_DRAWING: gdk::RGBA = gdk::RGBA::new(0.0, 0.0, 0.0, 0.8);
 
+/// What a round cursor's outline picture was drawn for (`cursor_outline_texture`).
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct CursorKey {
+    size: i32,
+    round: u64,
+    /// Zoom, roll and screen scale (bits).
+    view: [u64; 3],
+    flips: (bool, bool),
+    drawing: bool,
+    /// The offset from whole device pixels, in quarters.
+    quarter: (u8, u8),
+}
+
+impl CursorKey {
+    /// The same brush and view, at whatever sub-pixel offset.
+    fn same_brush(&self, o: &CursorKey) -> bool {
+        CursorKey { quarter: o.quarter, ..*self } == *o
+    }
+}
+
 /// From this zoom (screen pixels per canvas pixel) the pixel under the pointer is drawn filled
 /// and outlined; below it, a dot stands in for it.
 pub(super) const CURSOR_PIXEL_ZOOM: f64 = 4.0;
@@ -356,7 +376,7 @@ impl State {
     }
 
     /// `draw_cursor` for a round (or rounded-square) brush: the outline of the very shape the
-    /// stroke paints (`raster::round_outline`), stroked in canvas space, white line with a black
+    /// stroke paints (`raster::round_outline`), white line with a black
     /// one round it, plus the pixel under the pointer as in the other cursors.
     pub(super) fn draw_cursor_round(&self, snap: &gtk::Snapshot, cur: (f64, f64, i32, f64)) {
         let v = self.view;
@@ -364,11 +384,127 @@ impl State {
         let (cx, cy) = v.to_canvas(x, y);
         let t = (1.0 / v.zoom) as f32; // one screen pixel, in canvas units
         let (white, black) = self.cursor_lines();
-        // The outline only depends on the brush size, its roundness and the zoom; where it is
-        // is a translation. So it is built once (as a node at the footprint's own origin) and
-        // moved: a big brush's outline has hundreds of points, and stroking a new path on every
-        // frame of a stroke cost GTK about a millisecond of CPU per frame.
         let footprint = IRect::square(cx, cy, size);
+        let (px, py) = (cx.floor() as f32, cy.floor() as f32);
+        let outline_pixel = v.zoom >= CURSOR_PIXEL_ZOOM;
+        let drawn = self.cursor_outline_texture(snap, footprint, round, (white, black));
+        enter_canvas_space(snap, &v);
+        if !drawn {
+            self.cursor_outline_node(snap, footprint, round, (white, black));
+        }
+        if outline_pixel {
+            self.fill_cursor_pixel(snap, &graphene::Rect::new(px, py, 1.0, 1.0));
+            let square = gsk::PathBuilder::new();
+            square.move_to(px, py);
+            square.line_to(px + 1.0, py);
+            square.line_to(px + 1.0, py + 1.0);
+            square.line_to(px, py + 1.0);
+            square.close();
+            let square = square.to_path();
+            snap.append_stroke(&square, &gsk::Stroke::new(3.0 * t), &black);
+            snap.append_stroke(&square, &gsk::Stroke::new(t), &white);
+        }
+        snap.restore();
+        if !outline_pixel {
+            self.draw_cursor_dot(snap, cur);
+        }
+    }
+
+    /// The round cursor's outline on screen. A circle is two GPU-drawn borders; a rounded square
+    /// is a picture on whole device pixels (screen space): drawn with cairo once per brush size, roundness, view (zoom, roll, mirrors, scale) and quarter-pixel
+    /// offset, then only shown. GTK rasterises a stroked path on the CPU on every frame it draws
+    /// it, moved or not: for a big brush over a millisecond of each frame of a stroke, which
+    /// cost frames at 240 Hz. False: too big for a picture (`cursor_outline_node` draws it).
+    fn cursor_outline_texture(&self, snap: &gtk::Snapshot, footprint: IRect, round: f64, (white, black): (gdk::RGBA, gdk::RGBA)) -> bool {
+        const MAX_SIDE: f64 = 2048.0;
+        let v = self.view;
+        let size = footprint.x1 - footprint.x0;
+        if round >= 1.0 {
+            // A circle: two round borders, drawn by GSK on the GPU at any size. (The size
+            // follows the pressure, so a picture per size would be drawn again almost every
+            // frame of a stroke.) The halo is 3 px wide on the outline, the line 1 px.
+            let (cx, cy) = v.to_screen((footprint.x0 + footprint.x1) as f64 * 0.5, (footprint.y0 + footprint.y1) as f64 * 0.5);
+            let r = size as f64 * 0.5 * v.zoom;
+            for (colour, outer, width) in [(black, r + 1.5, 3.0), (white, r + 0.5, 1.0)] {
+                let rect = graphene::Rect::new((cx - outer) as f32, (cy - outer) as f32, (2.0 * outer) as f32, (2.0 * outer) as f32);
+                let corner = graphene::Size::new(outer as f32, outer as f32);
+                snap.append_border(&gsk::RoundedRect::new(rect, corner, corner, corner, corner), &[width as f32; 4], &[colour; 4]);
+            }
+            return true;
+        }
+        let dpi = v.dpi.max(0.5);
+        // The footprint's corners in device pixels, relative to its origin's.
+        let corners = [(0.0, 0.0), (size as f64, 0.0), (0.0, size as f64), (size as f64, size as f64)].map(|(x, y)| {
+            let (lx, ly) = v.lin(x, y);
+            (lx * dpi, ly * dpi)
+        });
+        let min_x = corners.iter().map(|c| c.0).fold(f64::INFINITY, f64::min);
+        let min_y = corners.iter().map(|c| c.1).fold(f64::INFINITY, f64::min);
+        let max_x = corners.iter().map(|c| c.0).fold(f64::NEG_INFINITY, f64::max);
+        let max_y = corners.iter().map(|c| c.1).fold(f64::NEG_INFINITY, f64::max);
+        if max_x - min_x > MAX_SIDE || max_y - min_y > MAX_SIDE {
+            return false;
+        }
+        let (ox, oy) = v.to_screen(footprint.x0 as f64, footprint.y0 as f64);
+        let (bx, by) = (ox * dpi + min_x, oy * dpi + min_y);
+        // Whole device pixels for the picture; the rest of the offset is drawn into it, in
+        // quarters of a pixel (so a few pictures cover every position).
+        let (qx, qy) = (((bx - bx.floor()) * 4.0).round() as u8, ((by - by.floor()) * 4.0).round() as u8);
+        let pad = (2.0 * dpi).ceil() + 1.0;
+        let key = CursorKey {
+            size,
+            round: round.to_bits(),
+            view: [v.zoom.to_bits(), v.angle.to_bits(), dpi.to_bits()],
+            flips: (v.flip_x, v.flip_y),
+            drawing: self.drawing(),
+            quarter: (qx, qy),
+        };
+        let mut cache = self.cursor_textures.borrow_mut();
+        if cache.first().is_some_and(|(k, _)| !k.same_brush(&key)) {
+            cache.clear();
+        }
+        let tex = match cache.iter().find(|(k, _)| *k == key) {
+            Some((_, tex)) => tex.clone(),
+            None => {
+                let (w, h) = ((max_x - min_x + 2.0 * pad).ceil() as i32 + 1, (max_y - min_y + 2.0 * pad).ceil() as i32 + 1);
+                let Ok(surface) = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, w, h) else { return false };
+                {
+                    let Ok(cr) = gtk::cairo::Context::new(&surface) else { return false };
+                    let (sx, sy) = (pad - min_x + qx as f64 * 0.25, pad - min_y + qy as f64 * 0.25);
+                    for (i, p) in round_outline_scaled(round, IRect { x0: 0, y0: 0, x1: size, y1: size }, v.zoom * dpi).iter().enumerate() {
+                        let (lx, ly) = v.lin(p.0, p.1);
+                        let (x, y) = (sx + lx * dpi, sy + ly * dpi);
+                        if i == 0 { cr.move_to(x, y) } else { cr.line_to(x, y) }
+                    }
+                    cr.close_path();
+                    cr.set_line_join(gtk::cairo::LineJoin::Miter);
+                    for (colour, width) in [(black, 3.0 * dpi), (white, dpi)] {
+                        cr.set_source_rgba(colour.red() as f64, colour.green() as f64, colour.blue() as f64, colour.alpha() as f64);
+                        cr.set_line_width(width);
+                        let _ = cr.stroke_preserve();
+                    }
+                }
+                let Some(tex) = crate::thumb::cairo_texture(surface) else { return false };
+                if cache.len() >= 16 {
+                    cache.remove(0);
+                }
+                cache.push((key, tex.clone()));
+                tex
+            }
+        };
+        let (x0, y0) = (bx.floor() - pad, by.floor() - pad);
+        let rect = graphene::Rect::new((x0 / dpi) as f32, (y0 / dpi) as f32, (tex.width() as f64 / dpi) as f32, (tex.height() as f64 / dpi) as f32);
+        snap.append_texture(&tex, &rect);
+        true
+    }
+
+    /// The round cursor's outline as stroked paths in canvas space (inside `enter_canvas_space`):
+    /// for brushes too big on screen for `cursor_outline_texture`. Built once per brush and zoom
+    /// (a big brush's outline has hundreds of points), then moved.
+    fn cursor_outline_node(&self, snap: &gtk::Snapshot, footprint: IRect, round: f64, (white, black): (gdk::RGBA, gdk::RGBA)) {
+        let v = self.view;
+        let size = footprint.x1 - footprint.x0;
+        let t = (1.0 / v.zoom) as f32;
         let key = (size, round.to_bits(), v.zoom.to_bits(), self.drawing());
         let node = {
             let mut cache = self.cursor_node.borrow_mut();
@@ -391,30 +527,11 @@ impl State {
             }
             cache.as_ref().map(|(_, node)| node.clone())
         };
-        let (px, py) = (cx.floor() as f32, cy.floor() as f32);
-        let outline_pixel = v.zoom >= CURSOR_PIXEL_ZOOM;
-        enter_canvas_space(snap, &v);
         if let Some(node) = node {
             snap.save();
             snap.translate(&graphene::Point::new(footprint.x0 as f32, footprint.y0 as f32));
             snap.append_node(&node);
             snap.restore();
-        }
-        if outline_pixel {
-            self.fill_cursor_pixel(snap, &graphene::Rect::new(px, py, 1.0, 1.0));
-            let square = gsk::PathBuilder::new();
-            square.move_to(px, py);
-            square.line_to(px + 1.0, py);
-            square.line_to(px + 1.0, py + 1.0);
-            square.line_to(px, py + 1.0);
-            square.close();
-            let square = square.to_path();
-            snap.append_stroke(&square, &gsk::Stroke::new(3.0 * t), &black);
-            snap.append_stroke(&square, &gsk::Stroke::new(t), &white);
-        }
-        snap.restore();
-        if !outline_pixel {
-            self.draw_cursor_dot(snap, cur);
         }
     }
 }

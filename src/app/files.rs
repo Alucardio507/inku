@@ -26,13 +26,23 @@ pub(super) fn default_name(name: &DrawingName) -> String {
     name.file_name(&stamp)
 }
 
+/// Whether a save could go into `dir` now: it is a folder, still there, and writable.
+/// Asked of the file system each time (GIO's `access::can-write`, so ACLs and read-only mounts
+/// count), because a drive can be unplugged between two saves.
+pub(super) fn folder_writable(dir: &Path) -> bool {
+    let attrs = "standard::type,access::can-write";
+    gio::File::for_path(dir)
+        .query_info(attrs, gio::FileQueryInfoFlags::NONE, gio::Cancellable::NONE)
+        .is_ok_and(|info| info.file_type() == gio::FileType::Directory && info.boolean("access::can-write"))
+}
+
 /// A cancelled dialog is not an error.
 pub(super) fn dismissed(e: &glib::Error) -> bool {
     e.matches(gtk::DialogError::Dismissed) || e.matches(gtk::DialogError::Cancelled)
 }
 
-/// Ctrl+S (`pick` false): the first time for a drawing, the file chooser; after that a new copy
-/// in the same folder, written in the background without asking, while drawing goes on.
+/// Ctrl+S (`pick` false): the first time for a drawing, the file chooser; after that (or after
+/// opening it from a folder that can be written to) a new copy in the same folder, written in the background without asking, while drawing goes on.
 /// Ctrl+Shift+S (`pick` true): always the file chooser. One save at a time: Ctrl+S during a
 /// save is refused, and the file status says so.
 pub(super) async fn save(app: Rc<App>, pick: bool) {
@@ -43,6 +53,9 @@ pub(super) async fn save(app: Rc<App>, pick: bool) {
     if app.canvas.is_transforming() {
         app.canvas.notice("Finish the transform first: Enter applies it, Esc cancels it");
         return;
+    }
+    if !pick {
+        app.check_save_folder();
     }
     let quick = !pick && app.quick_save_folder().is_some();
     if quick && !app.canvas.is_dirty() && !app.canvas.is_stroking() {
@@ -100,10 +113,13 @@ pub(super) fn file_summary(layers: usize, (w, h): (i64, i64), bytes: u64) -> Str
     format!("{} · {w} × {h} px · {}", layers_text(layers), io::human_bytes(bytes))
 }
 
-/// Save the drawing: as a new file (never over an old one) in the folder it was saved to this
-/// session, or (`pick`, or no such folder yet) where the file chooser says. `Ok(None)`: the
+/// Save the drawing: as a new file (never over an old one) in the folder it was saved to or
+/// opened from this session, or (`pick`, or no such folder yet) where the file chooser says. `Ok(None)`: the
 /// user cancelled.
 pub(super) async fn save_inner(app: &Rc<App>, pick: bool) -> Result<Option<Finished>, String> {
+    if !pick {
+        app.check_save_folder();
+    }
     let folder = if pick { None } else { app.quick_save_folder() };
     let quick = folder.is_some();
     let path = match folder {
@@ -136,7 +152,9 @@ pub(super) async fn save_inner(app: &Rc<App>, pick: bool) -> Result<Option<Finis
         Err(msg) if quick => {
             // The next Ctrl+S asks where to save again.
             *app.save_folder.borrow_mut() = None;
-            return Err(format!("{} Ctrl+S asks where to save next time", sentence(&msg)));
+            let gone = path.parent().is_some_and(|d| !folder_writable(d));
+            let why = if gone { " The folder is gone or read-only now (a drive unplugged?)." } else { "" };
+            return Err(format!("{}{why} Ctrl+S asks where to save next time", sentence(&msg)));
         }
         Err(msg) => return Err(msg),
     };
@@ -285,7 +303,9 @@ pub(super) async fn open_inner(app: &Rc<App>) -> Result<Option<(Finished, Option
     app.canvas.open_document(loaded.data);
     app.spent_secs.set(0); // a different drawing: the clock starts again
     app.remember_dir(&file);
-    *app.save_folder.borrow_mut() = None; // Ctrl+S asks once where this drawing goes
+    // Ctrl+S saves new copies beside the opened file, if that folder can be written to (else
+    // it asks once where this drawing goes).
+    *app.save_folder.borrow_mut() = path.parent().filter(|d| folder_writable(d)).map(Path::to_path_buf);
     // The drawing takes the name its file carries (three words, or just the file's own name).
     let name = path.file_name().map(|n| DrawingName::from_file_name(&n.to_string_lossy()));
     *app.name.borrow_mut() = name.unwrap_or_else(DrawingName::random);

@@ -1,4 +1,5 @@
-//! Tests of the GPU effects: each against its CPU reference in `crate::effects`.
+//! Tests of the GPU effects: each against its CPU reference in `crate::effects`, and the
+//! GPU-only ones (`only`) by what they must do.
 
 use super::*;
 use crate::effects::Value;
@@ -102,6 +103,113 @@ fn gradient_map_and_vignette_match_the_cpu() {
     agree(EffectKind::GradientMap, &params(EffectKind::GradientMap, &[("amount", Value::Num(45.0))]), 1, 0.001);
     agree(EffectKind::Vignette, &params(EffectKind::Vignette, &[]), 1, 0.001);
     agree(EffectKind::Vignette, &params(EffectKind::Vignette, &[("colour", Value::Colour([200, 40, 90])), ("softness", Value::Num(0.0)), ("size", Value::Num(35.0))]), 1, 0.001);
+    agree(EffectKind::Vignette, &params(EffectKind::Vignette, &[("cx", Value::Num(15.0)), ("cy", Value::Num(80.0))]), 1, 0.001);
+}
+
+/// A GPU-only effect's result (it must not be declined).
+fn gpu_only(kind: EffectKind, p: &Params, w: usize, h: usize, px: Vec<u32>) -> Vec<u32> {
+    match try_run(kind, p, w, h, px) {
+        Ok(out) => out,
+        Err(_) => panic!("{kind:?}: the GPU path declined"),
+    }
+}
+
+fn alpha(v: u32) -> u8 {
+    v.to_ne_bytes()[3]
+}
+
+fn worst_difference(a: &[u32], b: &[u32]) -> u8 {
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| x.to_ne_bytes().iter().zip(y.to_ne_bytes()).map(|(p, q)| p.abs_diff(q)).max().unwrap_or(0))
+        .max()
+        .unwrap_or(0)
+}
+
+#[test]
+fn fractals_paint_over_the_layer_or_only_where_painted() {
+    if !device_ready() {
+        return;
+    }
+    let (w, h) = (97, 61);
+    let empty = vec![0u32; w * h];
+    let kind = EffectKind::Fractal;
+    for set in 0..4 {
+        let out = gpu_only(kind, &params(kind, &[("set", Value::Index(set))]), w, h, empty.clone());
+        assert!(out.iter().all(|&v| alpha(v) == 255), "set {set}: the default covers the canvas");
+        let first = out[0];
+        assert!(out.iter().any(|&v| v != first), "set {set}: the picture is not flat");
+    }
+    // Only where painted: the layer's opacity stays as it was.
+    let px = picture(w, h);
+    let clipped = gpu_only(kind, &params(kind, &[("clip", Value::Flag(true)), ("blend", Value::Index(3))]), w, h, px.clone());
+    assert!(clipped.iter().zip(&px).all(|(a, b)| alpha(*a) == alpha(*b)));
+    // No opacity: nothing changes.
+    let none = gpu_only(kind, &params(kind, &[("opacity", Value::Num(0.0))]), w, h, px.clone());
+    assert!(worst_difference(&none, &px) <= 1);
+    // Clear inside: the set (around the plane's origin at the centre) is cut out of the layer.
+    let solid = vec![u32::from_ne_bytes([200, 100, 50, 255]); w * h];
+    let cut = gpu_only(kind, &params(kind, &[("inside", Value::Index(2)), ("re", Value::Num(0.0))]), w, h, solid);
+    assert_eq!(alpha(cut[(h / 2) * w + w / 2]), 0);
+    // A Julia set of every power, rotated and zoomed, with the user's gradient, sharp.
+    let julia = params(kind, &[("set", Value::Index(1)), ("power", Value::Num(3.0)), ("zoom", Value::Num(1.5)), ("angle", Value::Num(30.0)), ("colours", Value::Index(5)), ("aa", Value::Index(0))]);
+    let out = gpu_only(kind, &julia, w, h, empty);
+    assert!(out.iter().all(|&v| alpha(v) == 255));
+}
+
+#[test]
+fn depth_of_field_keeps_the_focus_sharp_and_blurs_beyond() {
+    if !device_ready() {
+        return;
+    }
+    let (w, h) = (160, 120);
+    let px = picture(w, h);
+    let kind = EffectKind::DepthOfField;
+    let at = |x: usize, y: usize| y * w + x;
+    // The blur map: black at the focus, white far from it.
+    let map = gpu_only(kind, &params(kind, &[("map", Value::Flag(true)), ("cx", Value::Num(25.0)), ("cy", Value::Num(25.0))]), w, h, px.clone());
+    let grey = |v: u32| v.to_ne_bytes()[0];
+    assert_eq!(grey(map[at(w / 4, h / 4)]), 0);
+    assert_eq!(grey(map[at(w - 1, h - 1)]), 255);
+    for (focus, shape) in [(0, 0), (1, 1), (2, 0)] {
+        let p = params(kind, &[("focus", Value::Index(focus)), ("shape", Value::Index(shape)), ("fringe", Value::Num(40.0)), ("radius", Value::Num(10.0))]);
+        let out = gpu_only(kind, &p, w, h, px.clone());
+        assert_ne!(out, px, "focus {focus}");
+        if focus == 0 {
+            assert_eq!(out[at(w / 2, h / 2)], px[at(w / 2, h / 2)], "the focus stays sharp");
+            assert_ne!(out[at(3, 3)..at(3, 3) + 20], px[at(3, 3)..at(3, 3) + 20], "the corner is blurred");
+        }
+    }
+    // Blurring a flat colour changes it (almost) nowhere.
+    let flat = vec![u32::from_ne_bytes([30, 120, 90, 200]); w * h];
+    let out = gpu_only(kind, &params(kind, &[("radius", Value::Num(30.0))]), w, h, flat.clone());
+    assert!(worst_difference(&out, &flat) <= 2);
+}
+
+#[test]
+fn frost_scatters_and_keeps_its_spot() {
+    if !device_ready() {
+        return;
+    }
+    let (w, h) = (150, 110);
+    let px = picture(w, h);
+    let kind = EffectKind::Frost;
+    for pattern in 0..3 {
+        let p = params(kind, &[("pattern", Value::Index(pattern)), ("cell", Value::Num(6.0)), ("haze", Value::Num(3.0)), ("sparkle", Value::Num(50.0))]);
+        assert_ne!(gpu_only(kind, &p, w, h, px.clone()), px, "pattern {pattern}");
+    }
+    // Only in a spot: the corners stay as they were; around a clear spot: its middle does.
+    let spot = |area: usize| params(kind, &[("area", Value::Index(area)), ("spot", Value::Num(20.0)), ("edge", Value::Num(5.0)), ("amount", Value::Num(8.0))]);
+    let inside = gpu_only(kind, &spot(2), w, h, px.clone());
+    assert_eq!(inside[0], px[0]);
+    assert_eq!(inside[w * h - 1], px[w * h - 1]);
+    let around = gpu_only(kind, &spot(1), w, h, px.clone());
+    let middle = (h / 2) * w + w / 2;
+    assert_eq!(around[middle], px[middle]);
+    // A flat colour stays flat without frost or sparkle.
+    let flat = vec![u32::from_ne_bytes([60, 20, 90, 255]); w * h];
+    let out = gpu_only(kind, &params(kind, &[("frost", Value::Num(0.0)), ("haze", Value::Num(8.0))]), w, h, flat.clone());
+    assert!(worst_difference(&out, &flat) <= 1);
 }
 
 #[test]
@@ -178,6 +286,7 @@ fn sampling_effects_match_the_cpu() {
     agree(EffectKind::Blur, &blur(&[("technique", Value::Index(6)), ("radius", Value::Num(40.0)), ("cx", Value::Num(30.0))]), 1, 0.001);
     agree(EffectKind::RgbShift, &params(EffectKind::RgbShift, &[("angle", Value::Num(20.0))]), 1, 0.001);
     agree(EffectKind::RgbShift, &params(EffectKind::RgbShift, &[("mode", Value::Index(1)), ("amount", Value::Num(25.0))]), 1, 0.001);
+    agree(EffectKind::RgbShift, &params(EffectKind::RgbShift, &[("mode", Value::Index(1)), ("amount", Value::Num(25.0)), ("cx", Value::Num(20.0)), ("cy", Value::Num(75.0))]), 1, 0.001);
     for kind in 0..4 {
         agree(EffectKind::Distort, &params(EffectKind::Distort, &[("kind", Value::Index(kind)), ("angle", Value::Num(25.0))]), 1, 0.001);
     }

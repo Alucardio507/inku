@@ -7,6 +7,10 @@
 #     -r N          runs per side (default 3; 3+ a side is needed for a certain WORSE/better)
 #     -u            uncapped (offscreen, no vsync: the app's own cost)
 #     -U            both: capped and uncapped, compared separately
+#     -c HZ         capped runs at HZ: fullscreen on the slowest monitor refreshing at HZ or more
+#                   (e.g. -c 240), whichever screen the window would open on; none fast enough = error
+#     -i PATH       start scenarios from a picture, or each from the next picture of a folder
+#                   (INKU_BENCH_IMAGE; JPEG XL, PNG, JPEG): real artwork instead of the synthetic drawing
 #     -b REV        A/B: base = git REV (e.g. HEAD, main~3), built in a cached worktree;
 #                   new = the working tree (uncommitted changes included)
 #     -B 'K=V ..'   A/B of settings: env for the base side only (same binary unless -b)
@@ -25,12 +29,14 @@ set -uo pipefail
 cd "$(dirname "$0")/.."
 ROOT=$PWD
 
-runs=3 modes=capped base_rev="" base_env="" new_env="" both_env="" frames=0 out="" build=1 pin=1 wake=0
-while getopts "r:uUb:B:N:e:fo:nPwlph" opt; do
+runs=3 modes=capped base_rev="" base_env="" new_env="" both_env="" frames=0 out="" build=1 pin=1 wake=0 cap="" image=""
+while getopts "r:uUc:i:b:B:N:e:fo:nPwlph" opt; do
   case $opt in
     r) runs=$OPTARG ;;
     u) modes=uncapped ;;
     U) modes="capped uncapped" ;;
+    c) cap=$OPTARG ;;
+    i) image=$(realpath "$OPTARG") || exit 2 ;;
     b) base_rev=$OPTARG ;;
     B) base_env=$OPTARG ;;
     N) new_env=$OPTARG ;;
@@ -99,6 +105,10 @@ if [ -n "$base_rev" ]; then
     fi
     cp "$cache/target/release/inku" "$BASE_BIN"
   fi
+  # (An older base ignores options it does not know: its side would measure something else.)
+  for v in ${cap:+INKU_BENCH_HZ} ${image:+INKU_BENCH_IMAGE}; do
+    grep -qa "$v" "$BASE_BIN" || die "base ${base_rev} does not know $v (-c/-i): A/B against a commit that has it"
+  done
 fi
 
 # --- the machine ----------------------------------------------------------------------------
@@ -142,12 +152,12 @@ run_one() { # side mode index
   [ "$side" = base ] && bin=$BASE_BIN envs="$both_env $base_env"
   local dir=$session/$mode/$side/r$i
   mkdir -p "$dir"
-  local unc=""; [ "$mode" = uncapped ] && unc=1
+  local unc="" hz=$cap; [ "$mode" = uncapped ] && unc=1 hz=""
   local t0=$SECONDS
   # (INKU_BENCH_OUT/SHOTS too, so older base builds without INKU_BENCH_DIR write the same layout.)
   # shellcheck disable=SC2086
   env $envs INKU_BENCH="$scenarios" INKU_BENCH_DIR="$dir" INKU_BENCH_OUT="$dir/report.txt" INKU_BENCH_SHOTS="$dir/shots" \
-    INKU_BENCH_UNCAPPED=$unc INKU_BENCH_BRIEF=1 INKU_BENCH_FRAMES=$frames \
+    INKU_BENCH_UNCAPPED=$unc INKU_BENCH_HZ=$hz INKU_BENCH_IMAGE="$image" INKU_BENCH_BRIEF=1 INKU_BENCH_FRAMES=$frames \
     timeout $((per_run * 3 + 120)) "${pin_cmd[@]}" "$bin" >"$dir/stdout.txt" 2>"$dir/stderr.txt"
   local code=$?
   if [ $code = 0 ]; then

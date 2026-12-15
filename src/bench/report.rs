@@ -212,13 +212,14 @@ impl Run {
         let holes = (after.hole_frames - before.hole_frames, after.hole_tiles - before.hole_tiles, after.cpu_pictures - before.cpu_pictures);
         let _ = writeln!(
             self.report,
-            "\n[{}] {}x{} px, {} layers, zoom {:.2}x fit, {:?}",
+            "\n[{}] {}x{} px, {} layers, zoom {:.2}x fit, {:?}{}",
             sc.name,
-            sc.canvas,
-            sc.canvas,
+            canvas.canvas_size().0,
+            canvas.canvas_size().1,
             sc.layers,
             sc.zoom_rel,
-            ActionName(sc.action)
+            ActionName(sc.action),
+            self.image.as_ref().map_or(String::new(), |i| format!(", picture {i}"))
         );
         if self.burst {
             let _ = writeln!(

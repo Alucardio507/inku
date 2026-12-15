@@ -51,7 +51,7 @@ struct App {
     performance_in_title: Cell<bool>,
     /// User preference for adding the app version to the title.
     show_version_in_title: Cell<bool>,
-    /// The title as last set: it is only set again when it really changes.
+    /// The in-window title as last set: it is only set again when it really changes.
     last_title: RefCell<String>,
     /// The same information, small and translucent in the corner of the window (there is no
     /// title bar to show it in).
@@ -95,10 +95,16 @@ impl App {
         };
         let title = format!("{shown}{SEP}{app_name}");
         if *self.last_title.borrow() != title {
-            self.window.set_title(Some(&title)); // full text for the task bar and window switcher
             self.title_label.set_text(&title); // clipped in-window copy keeps WindowControls visible
             self.title_label.set_tooltip_text(Some(&title)); // full text remains available on hover
             *self.last_title.borrow_mut() = title;
+        }
+        // The task bar and window switcher get only what rarely changes: a new window title
+        // goes through the compositor (KWin redraws its task bar entry), and the readout, the
+        // zoom and the time spent would send one up to every frame, costing frames at 240 Hz.
+        let window_title = format!("{dirty}{name}{tool}{layer}{SEP}{cw}×{ch}{SEP}{app_name}");
+        if self.window.title().as_deref() != Some(window_title.as_str()) {
+            self.window.set_title(Some(&window_title));
         }
     }
 
@@ -109,9 +115,23 @@ impl App {
         }
     }
 
-    /// The folder Ctrl+S saves to without asking, if there is one (and it is still there).
+    /// The folder Ctrl+S saves to without asking, if there is one (and it is still there and
+    /// writable: a drive unplugged or a folder made read-only since sends Ctrl+S to the chooser).
     fn quick_save_folder(&self) -> Option<PathBuf> {
-        self.save_folder.borrow().clone().filter(|d| d.is_dir())
+        self.save_folder.borrow().clone().filter(|d| folder_writable(d))
+    }
+
+    /// Before a save: if the quick-save folder is no longer usable, forget it and say why, so
+    /// the file chooser that follows is not a surprise.
+    fn check_save_folder(&self) {
+        let lost = self.save_folder.borrow().clone().filter(|d| !folder_writable(d));
+        if let Some(dir) = lost {
+            *self.save_folder.borrow_mut() = None;
+            let name = dir.file_name().map_or_else(|| dir.to_string_lossy(), |n| n.to_string_lossy()).into_owned();
+            let why = if dir.is_dir() { "can no longer be written to" } else { "is gone (a drive unplugged?)" };
+            log::warn(format!("Quick-save folder {} {why}", dir.display()));
+            self.canvas.notice(&format!("The folder “{name}” {why}: choose where to save"));
+        }
     }
 
     fn dialog(&self, title: &str, initial_name: Option<&str>) -> gtk::FileDialog {

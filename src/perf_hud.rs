@@ -19,7 +19,8 @@
 //! shown it touches a widget only when what it shows changed, so an idle window stays idle.
 
 use crate::perf::{self, Totals};
-use gtk::glib;
+use gtk::subclass::prelude::*;
+use gtk::{gdk, glib, graphene};
 use gtk::prelude::*;
 use gtk4 as gtk;
 use std::cell::{Cell, RefCell};
@@ -33,7 +34,7 @@ const VRAM_EVERY_US: i64 = 2_000_000;
 const GRAPH_W: i32 = 296;
 const GRAPH_H: i32 = 72;
 
-// The three grades, shared by the text (CSS classes) and the graph and meters (cairo).
+// The three grades, shared by the text (CSS classes) and the graph and meters (cairo, `Raster`).
 const GOOD: (f64, f64, f64) = (0.47, 0.80, 0.63);
 const WARN: (f64, f64, f64) = (0.95, 0.80, 0.35);
 const BAD: (f64, f64, f64) = (0.94, 0.39, 0.45);
@@ -237,24 +238,95 @@ fn set_grade(w: &impl IsA<gtk::Widget>, cache: &Cell<Option<Grade>>, g: Option<G
     cache.set(g);
 }
 
+/// How a `Raster` draws itself: cairo, `w` x `h` logical pixels.
+type RasterDraw = Box<dyn Fn(&gtk::cairo::Context, f64, f64)>;
+
+mod raster_imp {
+    use super::*;
+
+    #[derive(Default)]
+    pub struct Raster {
+        pub size: Cell<(i32, i32)>,
+        pub draw: RefCell<Option<RasterDraw>>,
+        pub texture: RefCell<Option<gdk::Texture>>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for Raster {
+        const NAME: &'static str = "InkHudRaster";
+        type Type = super::Raster;
+        type ParentType = gtk::Widget;
+    }
+
+    impl ObjectImpl for Raster {}
+
+    impl WidgetImpl for Raster {
+        fn measure(&self, orientation: gtk::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {
+            let (w, h) = self.size.get();
+            let v = if orientation == gtk::Orientation::Horizontal { w } else { h };
+            (v, v, -1, -1)
+        }
+
+        fn snapshot(&self, snap: &gtk::Snapshot) {
+            if let Some(tex) = self.texture.borrow().as_ref() {
+                let (w, h) = self.size.get();
+                snap.append_texture(tex, &graphene::Rect::new(0.0, 0.0, w as f32, h as f32));
+            }
+        }
+    }
+}
+
+glib::wrapper! {
+    /// A small cairo drawing shown as a texture, rasterised again only by `redraw`. (A
+    /// `DrawingArea`'s cairo node is rasterised on the CPU by GSK on every frame the window
+    /// draws, and the canvas under the panel draws every frame: at 240 Hz the panel's graph and
+    /// meters cost more than the canvas they measure, and frames missed the refresh.)
+    pub struct Raster(ObjectSubclass<raster_imp::Raster>)
+        @extends gtk::Widget,
+        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
+}
+
+impl Raster {
+    fn new(w: i32, h: i32, draw: impl Fn(&gtk::cairo::Context, f64, f64) + 'static) -> Raster {
+        let r: Raster = glib::Object::new();
+        r.imp().size.set((w, h));
+        *r.imp().draw.borrow_mut() = Some(Box::new(draw));
+        r.set_can_target(false);
+        r.connect_scale_factor_notify(|r| r.redraw());
+        r.redraw();
+        r
+    }
+
+    /// Draw the picture again (at the widget's scale factor) and show it from the next frame.
+    fn redraw(&self) {
+        let (w, h) = self.imp().size.get();
+        let scale = self.scale_factor().max(1);
+        let (pw, ph) = (w * scale, h * scale);
+        let Ok(surface) = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, pw, ph) else { return };
+        if let Ok(cr) = gtk::cairo::Context::new(&surface) {
+            cr.scale(scale as f64, scale as f64);
+            if let Some(draw) = self.imp().draw.borrow().as_ref() {
+                draw(&cr, w as f64, h as f64);
+            }
+        }
+        let Some(tex) = crate::thumb::cairo_texture(surface) else { return };
+        *self.imp().texture.borrow_mut() = Some(tex);
+        self.queue_draw();
+    }
+}
+
 /// A thin bar: one cost as a share of the frame budget.
 struct Meter {
-    area: gtk::DrawingArea,
+    area: Raster,
     /// The share, quantised so a tiny change does not redraw.
     frac: Rc<Cell<f32>>,
 }
 
 impl Meter {
     fn new() -> Meter {
-        let area = gtk::DrawingArea::new();
-        area.set_content_width(44);
-        area.set_content_height(4);
-        area.set_valign(gtk::Align::Center);
-        area.set_can_target(false);
         let frac = Rc::new(Cell::new(0.0f32));
         let f = frac.clone();
-        area.set_draw_func(move |_, cr, w, h| {
-            let (w, h) = (w as f64, h as f64);
+        let area = Raster::new(44, 4, move |cr, w, h| {
             let r = h / 2.0;
             rounded(cr, 0.0, 0.0, w, h, r);
             cr.set_source_rgba(1.0, 1.0, 1.0, 0.10);
@@ -267,6 +339,7 @@ impl Meter {
                 let _ = cr.fill();
             }
         });
+        area.set_valign(gtk::Align::Center);
         Meter { area, frac }
     }
 
@@ -274,7 +347,7 @@ impl Meter {
         let q = ((frac.clamp(0.0, 1.0) * 64.0).round() / 64.0) as f32;
         if self.frac.get() != q {
             self.frac.set(q);
-            self.area.queue_draw();
+            self.area.redraw();
         }
     }
 }
@@ -409,7 +482,7 @@ pub struct PerfHud {
     pill: Text,
     pill_grade: Cell<Option<Grade>>,
     frame: Text,
-    graph: gtk::DrawingArea,
+    graph: Raster,
     graph_data: Rc<RefCell<GraphData>>,
     tiles: [Tile; 5],
     cpu_draw: Row,
@@ -469,14 +542,10 @@ impl PerfHud {
 
         // The frame-time graph and its legend.
         let graph_data = Rc::new(RefCell::new(GraphData { budget_ms: 1000.0 / 60.0, ..GraphData::default() }));
-        let graph = gtk::DrawingArea::new();
-        graph.set_content_height(GRAPH_H);
-        graph.set_content_width(GRAPH_W);
-        graph.set_can_target(false);
-        {
+        let graph = {
             let data = graph_data.clone();
-            graph.set_draw_func(move |_, cr, w, h| draw_graph(cr, w as f64, h as f64, &data.borrow()));
-        }
+            Raster::new(GRAPH_W, GRAPH_H, move |cr, w, h| draw_graph(cr, w, h, &data.borrow()))
+        };
         let legend = Text::new(&["hud-legend"]);
         let sw = |a: &str| format!("<span foreground=\"#78cca1\" alpha=\"{a}\">■</span>");
         legend.set(&format!("{} cpu draw   {} frame interval   {}", sw("95%"), sw("42%"), dim("per frame, newest right")));
@@ -628,7 +697,7 @@ impl PerfHud {
         let data = GraphData { draws: perf::frame_draw_history(), frames: history, budget_ms: budget as f32 };
         if *self.graph_data.borrow() != data {
             *self.graph_data.borrow_mut() = data;
-            self.graph.queue_draw();
+            self.graph.redraw();
         }
     }
 

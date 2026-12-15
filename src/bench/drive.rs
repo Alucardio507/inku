@@ -29,12 +29,12 @@ pub(super) fn start_effect(
 
 /// Draw a few big strokes on every layer (layer 0 is the white paper a new canvas starts
 /// with), so the scenarios have real, partly transparent content to show and mix.
-pub(super) fn seed_content(canvas: &InkCanvas, layers: usize) {
+pub(super) fn seed_content(canvas: &InkCanvas, layers: usize, first: usize) {
     while canvas.layers().len() < layers {
         canvas.add_layer();
     }
     let (w, h) = (canvas.width() as f64, canvas.height() as f64);
-    for layer in 0..layers {
+    for layer in first..layers {
         canvas.select_layer(layer);
         canvas.set_color([(220, 80, 60), (60, 120, 220), (80, 200, 120)][layer % 3]);
         canvas.bench_tool(Tool::Pen, 220.0);
@@ -52,6 +52,50 @@ pub(super) fn seed_content(canvas: &InkCanvas, layers: usize) {
         }
     }
     canvas.set_color((30, 30, 30));
+}
+
+/// `INKU_BENCH_IMAGE`: a picture (JPEG XL, PNG, JPEG...) or a folder of them. Scenarios that
+/// start from the usual seeded drawing start from the picture instead, at its own size, as the
+/// bottom layer (upper layers get the usual strokes). With a folder, each scenario takes the
+/// next picture in name order (the same one on both sides of an A/B).
+pub(super) fn bench_images() -> &'static [std::path::PathBuf] {
+    static LIST: std::sync::OnceLock<Vec<std::path::PathBuf>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| {
+        let Some(p) = std::env::var_os("INKU_BENCH_IMAGE").filter(|v| !v.is_empty()).map(std::path::PathBuf::from) else { return Vec::new() };
+        let mut list: Vec<_> = if p.is_dir() {
+            std::fs::read_dir(&p)
+                .map(|d| d.filter_map(|e| Some(e.ok()?.path())).filter(|f| f.extension().is_some_and(|x| ["jxl", "png", "jpg", "jpeg", "webp"].contains(&x.to_ascii_lowercase().to_str().unwrap_or("")))).collect())
+                .unwrap_or_default()
+        } else {
+            vec![p.clone()]
+        };
+        list.sort();
+        if list.is_empty() {
+            eprintln!("inku bench: INKU_BENCH_IMAGE={} holds no picture", p.display());
+            std::process::exit(2);
+        }
+        list
+    })
+}
+
+/// One picture as a drawing (JPEG XL through the app's own open, anything else through GDK).
+pub(super) fn image_drawing(path: &std::path::Path) -> Result<crate::doc::StackData, String> {
+    if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("jxl")) {
+        return crate::io::load_jxl(path).map(|l| l.data);
+    }
+    let tex = gdk::Texture::from_filename(path).map_err(|e| e.to_string())?;
+    let (w, h) = (tex.width(), tex.height());
+    let mut dl = gdk::TextureDownloader::new(&tex);
+    dl.set_format(gdk::MemoryFormat::R8g8b8a8);
+    let (bytes, stride) = dl.download_bytes();
+    let row = w as usize * 4;
+    let mut px = Vec::with_capacity(row * h as usize);
+    for y in 0..h as usize {
+        px.extend_from_slice(&bytes[y * stride..y * stride + row]);
+    }
+    let name = path.file_stem().map_or("Picture".into(), |s| s.to_string_lossy().into_owned());
+    let layer = crate::doc::LayerData { name, visible: true, locked: false, opacity: 1.0, pixels: crate::doc::data_from_pixels(w, h, 4, &px) };
+    Ok(crate::doc::StackData { w, h, layers: vec![layer], active: 0 })
 }
 
 /// `INKU_BENCH_STRETCH`: scenarios run this many times longer (for slow verification runs).
@@ -189,8 +233,25 @@ impl Run {
         // (The effect scenarios need a layer with both paint and empty pixels: an earlier
         // scenario may have kept an effect that left none, so they always start from fresh content.)
         let fresh = matches!(sc.action, Action::EffectZoom | Action::EffectLevels | Action::EffectPreview(..) | Action::ZoomLevels | Action::ZoomLevelsFull);
-        let need_new = fresh || self.seeded != Some((sc.canvas, sc.layers));
-        if need_new {
+        let images = bench_images();
+        let picture = !images.is_empty() && !matches!(sc.action, Action::ZoomLevelsFull | Action::FileIo);
+        let need_new = fresh || picture || self.seeded != Some((sc.canvas, sc.layers));
+        if need_new && picture {
+            self.seeded = None;
+            let path = &images[self.image_no % images.len()];
+            self.image_no += 1;
+            match image_drawing(path) {
+                Ok(data) => canvas.replace(data),
+                Err(e) => {
+                    eprintln!("inku bench: cannot open {}: {e}", path.display());
+                    std::process::exit(2);
+                }
+            }
+            self.image = Some(path.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned()));
+            canvas.bench_view(1.0, 0.5, 0.5);
+            seed_content(canvas, sc.layers, 1);
+        } else if need_new {
+            self.image = None;
             self.seeded = Some((sc.canvas, sc.layers));
             canvas.new_blank(sc.canvas, sc.canvas, false);
             canvas.bench_view(1.0, 0.5, 0.5);
@@ -200,7 +261,7 @@ impl Run {
                 }
                 canvas.bench_fill_layers();
             }
-            seed_content(canvas, sc.layers);
+            seed_content(canvas, sc.layers, 0);
             if matches!(sc.action, Action::ZoomLevelsFull) {
                 self.seeded = None; // (not the usual drawing: the next scenario starts afresh)
             }
@@ -265,13 +326,34 @@ impl Run {
         }
         // Scenarios named "...-hard..." show zoomed-out pictures with hard (centre-sample) mips.
         canvas.bench_filter(!sc.name.contains("-hard"));
-        if matches!(sc.action, Action::PanFullscreen) {
+        if cap_hz().is_some() {
+            // (Fullscreen on the chosen monitor the whole run: `INKU_BENCH_HZ`.)
+        } else if matches!(sc.action, Action::PanFullscreen) {
             self.window.fullscreen();
         } else if self.window.is_fullscreen() {
             self.window.unfullscreen();
         }
         if matches!(sc.action, Action::Transform(_)) {
             canvas.begin_transform();
+        }
+        self.opens.clear();
+        if matches!(sc.action, Action::OpenZoom) {
+            let n = (sc.seconds * stretch() / 2.0).ceil() as usize;
+            for _ in 0..n {
+                let images = bench_images();
+                let data = if images.is_empty() {
+                    synthetic_drawing(sc.canvas, sc.layers)
+                } else {
+                    let path = &images[self.image_no % images.len()];
+                    self.image_no += 1;
+                    image_drawing(path).unwrap_or_else(|e| {
+                        eprintln!("inku bench: cannot open {}: {e}", path.display());
+                        std::process::exit(2);
+                    })
+                };
+                self.opens.push(data);
+            }
+            self.opens.reverse(); // (popped from the end)
         }
         self.samples = Samples::default();
         self.burst = uncapped() && sc.can_burst();
@@ -394,6 +476,19 @@ impl Run {
                 } else {
                     canvas.queue_draw();
                 }
+            }
+            Action::OpenZoom => {
+                let due = ((t - WARMUP_S - 0.1) / 2.0).floor();
+                if due >= self.frame_no as f64
+                    && let Some(data) = self.opens.pop()
+                {
+                    self.frame_no += 1;
+                    let started = std::time::Instant::now();
+                    canvas.open_document(data);
+                    self.pending_input_ms = Some(started.elapsed().as_secs_f32() * 1000.0);
+                }
+                let phase = (t * std::f64::consts::PI).sin();
+                canvas.bench_view((phase * 1.6).exp() * sc.zoom_rel, 0.5 + 0.05 * (t * 0.7).sin(), 0.5);
             }
             Action::BigEdit => {
                 // Step k: invert, undo, redo, undo, redo...

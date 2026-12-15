@@ -182,7 +182,7 @@ impl GpuCanvas {
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("inku canvas compositor"),
-            bind_group_layouts: &[Some(&frame_layout), Some(&atlas_layout)],
+            bind_group_layouts: &[Some(&frame_layout), Some(&atlas_layout), Some(&atlas_layout)],
             immediate_size: 0,
         });
         let premultiplied_over = wgpu::BlendComponent {

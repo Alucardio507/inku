@@ -183,11 +183,6 @@ pub(super) fn run_point(
     let pixel_bytes = count as u64 * 4;
     fx.head[1] = w as u32;
     fx.head[2] = count as u32;
-    if fx.head[0] == 7 {
-        // Vignette: the image's centre, and the distances that reach its edges.
-        let (cx, cy) = ((w as f32 - 1.0) / 2.0, (h as f32 - 1.0) / 2.0);
-        fx.f1 = [cx, cy, cx.max(1.0), cy.max(1.0)];
-    }
 
     let device = &context.device;
     let pixels = buffer(
@@ -278,19 +273,10 @@ pub(super) fn run_gather(
     let count = w * h;
     let pixel_bytes = count as u64 * 4;
     ga.head[1..].copy_from_slice(&[w as u32, h as u32, count as u32]);
-    match ga.head[0] {
-        // RGB shift: the lens centre, and the shift per pixel from it.
-        1 => {
-            let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
-            ga.f0[2] /= (cx * cx + cy * cy).sqrt().max(1.0);
-            ga.f1 = [cx, cy, 0.0, 0.0];
-        }
+    if ga.head[0] == 2 {
         // Distort: the centre in pixels.
-        2 => {
-            ga.f0[2] = ga.f0[2] / 100.0 * w as f32;
-            ga.f0[3] = ga.f0[3] / 100.0 * h as f32;
-        }
-        _ => {}
+        ga.f0[2] = ga.f0[2] / 100.0 * w as f32;
+        ga.f0[3] = ga.f0[3] / 100.0 * h as f32;
     }
     let device = &context.device;
     let storage = wgpu::BufferUsages::STORAGE;

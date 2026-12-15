@@ -1,0 +1,45 @@
+# Every v* tag (scripts/release.sh pushes one): build inku with the flake's release settings,
+# publish it as a GitHub release, then point release.json on main at it so the flake installs it.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency: release
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: cachix/install-nix-action@v31
+
+      - name: Build
+        run: nix build .#unwrapped -L
+
+      - name: Pack
+        run: |
+          mkdir inku && cp result/bin/inku inku/
+          tar -czf inku-x86_64-linux.tar.gz inku
+          echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+          echo "HASH=$(nix hash file --sri inku-x86_64-linux.tar.gz)" >> "$GITHUB_ENV"
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" inku-x86_64-linux.tar.gz --title "inku $VERSION" --generate-notes
+
+      - name: Point the flake at it
+        run: |
+          git fetch origin main
+          git checkout -B main origin/main
+          printf '{\n  "version": "%s",\n  "hash": "%s"\n}\n' "$VERSION" "$HASH" > release.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "release.json: v$VERSION"
+          git push origin main

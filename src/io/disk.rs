@@ -80,6 +80,22 @@ pub(super) fn commit_latest_save_with(ticket: &SaveTicket, bytes: &[u8], steps: 
     result
 }
 
+/// `what` failed, said with the likely cause: a full disk, a read-only or vanished drive (a USB
+/// stick unplugged mid-save shows up as a missing folder or an I/O error) read better than errno.
+pub(super) fn io_failure(what: &str, error: &std::io::Error) -> String {
+    use std::io::ErrorKind as K;
+    let cause = match error.kind() {
+        K::StorageFull | K::QuotaExceeded => "the disk is full",
+        K::ReadOnlyFilesystem => "the drive is read-only",
+        K::PermissionDenied => "permission denied for that folder",
+        K::NotFound => "the folder is gone (a drive unplugged?)",
+        // EIO, ENODEV, ENXIO: the device stopped answering.
+        _ if matches!(error.raw_os_error(), Some(5 | 6 | 19)) => "the drive stopped responding (unplugged?)",
+        _ => return format!("{what}: {error}"),
+    };
+    format!("{what}: {cause} ({error})")
+}
+
 /// Create a unique temporary file beside the target without ever truncating an existing path.
 /// Keeping it in the same directory allows the final rename to remain atomic.
 pub(super) fn create_temp_file(target: &Path) -> Result<(PathBuf, fs::File), String> {
@@ -93,7 +109,7 @@ pub(super) fn create_temp_file(target: &Path) -> Result<(PathBuf, fs::File), Str
         match OpenOptions::new().write(true).create_new(true).open(&tmp) {
             Ok(file) => return Ok((tmp, file)),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(format!("cannot create a temporary file in that folder: {error}")),
+            Err(error) => return Err(io_failure("cannot create a temporary file in that folder", &error)),
         }
     }
     Err("could not reserve a unique temporary file in that folder".into())
@@ -110,7 +126,7 @@ pub(super) fn write_verified_temp(target: &Path, bytes: &[u8], steps: &mut Steps
     let write_result = (|| -> Result<(), String> {
         let mut off = 0usize;
         for piece in bytes.chunks(IO_CHUNK) {
-            file.write_all(piece).map_err(|e| format!("write failed: {e}"))?;
+            file.write_all(piece).map_err(|e| io_failure("writing the file failed", &e))?;
             off += piece.len();
             steps.partial(1.0, 0.9 * off as f64 / total);
         }
@@ -118,7 +134,7 @@ pub(super) fn write_verified_temp(target: &Path, bytes: &[u8], steps: &mut Steps
     })()
     .and_then(|_| {
         steps.begin(1.0, "Flushing to disk");
-        file.sync_all().map_err(|e| format!("could not flush the file to disk: {e}"))
+        file.sync_all().map_err(|e| io_failure("could not flush the file to disk", &e))
     });
     drop(file);
     if let Err(error) = write_result {
@@ -132,11 +148,11 @@ pub(super) fn write_verified_temp(target: &Path, bytes: &[u8], steps: &mut Steps
     // copy of a file that can be hundreds of MB).
     let result = (|| -> Result<(), String> {
         let mismatch = || "the file on disk does not match what was written (disk or filesystem problem)".to_string();
-        let mut back = fs::File::open(&tmp).map_err(|e| format!("could not read the file back: {e}"))?;
+        let mut back = fs::File::open(&tmp).map_err(|e| io_failure("could not read the file back", &e))?;
         let mut chunk = vec![0u8; IO_CHUNK];
         let mut off = 0usize;
         loop {
-            let n = back.read(&mut chunk).map_err(|e| format!("could not read the file back: {e}"))?;
+            let n = back.read(&mut chunk).map_err(|e| io_failure("could not read the file back", &e))?;
             if n == 0 {
                 break;
             }
@@ -160,7 +176,7 @@ pub(super) fn write_verified_temp(target: &Path, bytes: &[u8], steps: &mut Steps
 }
 
 pub(super) fn replace_with_temp(target: &Path, tmp: &Path) -> Result<(), String> {
-    fs::rename(tmp, target).map_err(|e| format!("could not move the file into place: {e}"))
+    fs::rename(tmp, target).map_err(|e| io_failure("could not move the file into place", &e))
 }
 
 /// Best-effort directory sync after the generation-checked rename. Keep this potentially slower
@@ -175,6 +191,24 @@ pub(super) fn sync_parent_directory(target: &Path) {
 #[cfg(test)]
 mod save_generation_tests {
     use super::*;
+
+    #[test]
+    fn io_failures_name_the_cause() {
+        use std::io::{Error, ErrorKind};
+        assert!(io_failure("w", &Error::from(ErrorKind::StorageFull)).contains("disk is full"));
+        assert!(io_failure("w", &Error::from_raw_os_error(5)).contains("stopped responding"));
+        assert!(io_failure("w", &Error::from(ErrorKind::NotFound)).contains("folder is gone"));
+        assert_eq!(io_failure("w", &Error::other("odd")), "w: odd");
+    }
+
+    #[test]
+    fn a_vanished_folder_fails_cleanly() {
+        let target = std::env::temp_dir().join(format!("ink-gone-{}/drawing.jxl", std::process::id()));
+        let ticket = begin_save(&target);
+        let err = commit_latest_save(&ticket, b"x").expect_err("no folder, no file");
+        assert!(err.contains("folder is gone"), "{err}");
+        assert!(!target.exists());
+    }
 
     #[test]
     fn older_save_request_cannot_replace_a_newer_generation() {

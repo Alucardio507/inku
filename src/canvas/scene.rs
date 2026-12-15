@@ -427,21 +427,58 @@ impl State {
             finish: Some(finish),
         };
         let verify = VERIFY_FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        // Close to the switch to the next coarser level, that level is cross-faded in: per layer,
+        // from the frame all its visible tiles have their coarser picture (tiles fading at
+        // different times would show the tile grid), squeezed into the rest of the fade.
+        let fade = crate::render::coarser_fade(v.zoom, v.dpi, self.tile_cache.mip_factor());
+        self.fade_from.retain(|&(_, factor, _)| fade.is_some_and(|(f, _)| f == factor));
         let mut drawn = Vec::new();
         for &layer_index in layer_order {
             let opacity = self.doc.layer_opacity(layer_index) as f32;
             let mut tiles = Vec::with_capacity(places.len());
+            let mut partners = Vec::new();
             for &(tx, ty, clip, quad) in &places {
                 match self.tile_cache.tile_texture(&self.doc, layer_index, tx, ty) {
                     Some(crate::render::TileTex::Gpu(slot)) => {
                         if verify {
                             drawn.push((layer_index, tx, ty, slot.clone()));
                         }
-                        tiles.push((slot, clip, quad))
+                        // (Only over the tile's own level: not over a stand-in from another.)
+                        if let Some((factor, _)) = fade
+                            && slot.exp() + 1 == factor.trailing_zeros() as u8
+                        {
+                            partners.push((tiles.len(), self.tile_cache.coarser_slot(&self.doc, layer_index, tx, ty, factor)));
+                        }
+                        tiles.push((slot, clip, quad, None))
                     }
                     // (No metadata = an empty tile: nothing to show, not a hole.)
                     _ if self.doc.tile_render_metadata(layer_index, tx, ty).is_some() => holes += 1,
                     _ => {}
+                }
+            }
+            if let Some((factor, t)) = fade {
+                let whole = partners.iter().all(|(_, p)| p.is_some());
+                let record = self.fade_from.iter().position(|&(layer, _, _)| layer == layer_index);
+                let from = match record.map(|i| &mut self.fade_from[i].2) {
+                    Some(from) => {
+                        if from.is_none() && whole {
+                            *from = Some(t);
+                        }
+                        *from
+                    }
+                    None => {
+                        let from = whole.then_some(0.0);
+                        self.fade_from.push((layer_index, factor, from));
+                        from
+                    }
+                };
+                // (Once started, a fade goes on; tiles that come into view without their coarser
+                // picture yet are drawn without it.)
+                let share = from.map_or(0.0, |from| crate::render::coarser_share(t, from));
+                if share > 0.0 {
+                    for (i, partner) in partners {
+                        tiles[i].3 = partner.map(|p| (p, share));
+                    }
                 }
             }
             frame.layers.push((opacity, tiles));

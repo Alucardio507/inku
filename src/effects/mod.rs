@@ -1,4 +1,5 @@
-//! Layer effects: blur, dithering, pixel sorting, pixel gravity, erosion and JPEG XL compression.
+//! Layer effects: blur, depth of field, frost, dithering, pixel sorting, pixel gravity, erosion,
+//! fractals and JPEG XL compression.
 //!
 //! Every effect is a pure function of the layer's pixels: premultiplied RGBA, one `u32` per
 //! pixel (the tile format, read with `to_ne_bytes`), `w * h` of them in row order, in and out.
@@ -13,9 +14,13 @@
 //! All the heavy loops run on every core (rows, or bands of columns, are handed out one by one),
 //! except error-diffusion dithering, which is sequential by nature.
 //!
+//! Some effects exist only on the GPU (`EffectKind::gpu_only`: Fractal, Depth of field, Frost
+//! blur): only their settings live here (`gpu_only`), their kernels in `gpu_fx::only`.
+//!
 //! Files: the settings model, `EffectKind` and shared pixel helpers here; one file per effect
 //! family (`blur`, `lens_blur`, `dither`, `sort`, `gravity`, `erosion`, `ascii`, `colour`,
-//! `filters`, `jxl`); `params` (setting builders), `maps` (float maps), `walker` (lines at any angle).
+//! `filters`, `jxl`, `gpu_only`); `params` (setting builders), `maps` (float maps), `walker`
+//! (lines at any angle).
 
 use crate::compute::par_chunks;
 
@@ -29,6 +34,7 @@ mod colour;
 mod filters;
 mod lens_blur;
 mod jxl;
+mod gpu_only;
 mod maps;
 mod params;
 mod walker;
@@ -37,7 +43,7 @@ mod tests;
 
 pub(crate) use self::{blur::*, dither::*, erosion::*, gravity::*, sort::*};
 pub(crate) use ascii::{AsciiPlan, FONT_AT, ascii_plan};
-pub(crate) use self::{colour::*, filters::*, jxl::*, lens_blur::*, params::*, walker::*};
+pub(crate) use self::{colour::*, filters::*, gpu_only::*, jxl::*, lens_blur::*, params::*, walker::*};
 use self::maps::*;
 #[cfg(test)]
 pub(crate) use self::maps::tests_gauss_f32;
@@ -165,6 +171,8 @@ pub enum EffectExecutionClass {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EffectKind {
     Blur,
+    DepthOfField,
+    Frost,
     Sharpen,
     Pixelate,
     Noise,
@@ -190,6 +198,7 @@ pub enum EffectKind {
     Glitch,
     Jxl,
     Distort,
+    Fractal,
 }
 
 /// The menu's headings, in order.
@@ -197,8 +206,10 @@ pub const GROUPS: [&str; 4] = ["Blur & detail", "Colour", "Stylise", "Distort & 
 
 impl EffectKind {
     /// In the order the menu shows them (grouped as `GROUPS`).
-    pub const ALL: [EffectKind; 26] = [
+    pub const ALL: [EffectKind; 29] = [
         EffectKind::Blur,
+        EffectKind::DepthOfField,
+        EffectKind::Frost,
         EffectKind::Sharpen,
         EffectKind::Pixelate,
         EffectKind::Noise,
@@ -218,6 +229,7 @@ impl EffectKind {
         EffectKind::Glow,
         EffectKind::Vignette,
         EffectKind::Erosion,
+        EffectKind::Fractal,
         EffectKind::PixelSort,
         EffectKind::Gravity,
         EffectKind::RgbShift,
@@ -229,6 +241,8 @@ impl EffectKind {
     pub fn name(self) -> &'static str {
         match self {
             EffectKind::Blur => "Blur",
+            EffectKind::DepthOfField => "Depth of field",
+            EffectKind::Frost => "Frost blur",
             EffectKind::Sharpen => "Sharpen",
             EffectKind::Pixelate => "Pixelate",
             EffectKind::Noise => "Noise",
@@ -254,13 +268,19 @@ impl EffectKind {
             EffectKind::Glitch => "Glitch",
             EffectKind::Jxl => "JPEG XL crunch",
             EffectKind::Distort => "Distort",
+            EffectKind::Fractal => "Fractal",
         }
     }
 
     /// Which heading of the menu it sits under (an entry of `GROUPS`).
     pub fn group(self) -> &'static str {
         match self {
-            EffectKind::Blur | EffectKind::Sharpen | EffectKind::Pixelate | EffectKind::Noise => GROUPS[0],
+            EffectKind::Blur
+            | EffectKind::DepthOfField
+            | EffectKind::Frost
+            | EffectKind::Sharpen
+            | EffectKind::Pixelate
+            | EffectKind::Noise => GROUPS[0],
             EffectKind::HueSat
             | EffectKind::Brightness
             | EffectKind::Invert
@@ -276,7 +296,8 @@ impl EffectKind {
             | EffectKind::Emboss
             | EffectKind::Glow
             | EffectKind::Vignette
-            | EffectKind::Erosion => GROUPS[2],
+            | EffectKind::Erosion
+            | EffectKind::Fractal => GROUPS[2],
             _ => GROUPS[3],
         }
     }
@@ -284,6 +305,8 @@ impl EffectKind {
     pub fn summary(self) -> &'static str {
         match self {
             EffectKind::Blur => "Soften the layer: gaussian, box, motion, bokeh, zoom or spin.",
+            EffectKind::DepthOfField => "A lens's focus: sharp around a point, a band or a brightness, with bokeh beyond.",
+            EffectKind::Frost => "Look through frosted glass: grain, crystals or flowing ripples, with an optional clear spot.",
             EffectKind::Sharpen => "Bring out fine detail (unsharp mask).",
             EffectKind::Pixelate => "Turn the layer into big square pixels.",
             EffectKind::Noise => "Add film grain, in grey or colour.",
@@ -309,12 +332,15 @@ impl EffectKind {
             EffectKind::Glitch => "Displaced slices with split colours.",
             EffectKind::Jxl => "Put the layer through lossy JPEG XL: blocks, ringing and smears, as many generations as you like.",
             EffectKind::Distort => "Wave, ripple, twirl, bulge or pinch.",
+            EffectKind::Fractal => "Paint a Mandelbrot, Julia, burning ship or tricorn fractal over the layer.",
         }
     }
 
     pub fn params(self) -> &'static [ParamDef] {
         match self {
             EffectKind::Blur => BLUR,
+            EffectKind::DepthOfField => DEPTH,
+            EffectKind::Frost => FROST,
             EffectKind::Sharpen => SHARPEN,
             EffectKind::Pixelate => PIXELATE,
             EffectKind::Noise => NOISE,
@@ -340,6 +366,7 @@ impl EffectKind {
             EffectKind::Glitch => GLITCH,
             EffectKind::Jxl => JXL,
             EffectKind::Distort => DISTORT,
+            EffectKind::Fractal => FRACTAL,
         }
     }
 
@@ -350,10 +377,11 @@ impl EffectKind {
         use EffectExecutionClass as C;
         match self {
             Self::Noise | Self::HueSat | Self::Brightness | Self::Invert | Self::Threshold
-            | Self::AlphaThreshold            | Self::Posterise | Self::GradientMap | Self::Vignette => C::Pointwise,
+            | Self::AlphaThreshold | Self::Posterise | Self::GradientMap | Self::Vignette | Self::Fractal => C::Pointwise,
             Self::Palette | Self::Blur | Self::Jxl => C::Global,
             Self::Sharpen | Self::Pixelate | Self::LineArt | Self::Ascii | Self::NormalMap | Self::Emboss
-            | Self::Glow | Self::Erosion | Self::RgbShift | Self::Glitch | Self::Distort => C::Neighbourhood,
+            | Self::Glow | Self::Erosion | Self::RgbShift | Self::Glitch | Self::Distort | Self::DepthOfField
+            | Self::Frost => C::Neighbourhood,
             Self::Dither | Self::PixelSort | Self::Gravity => C::Sequential,
         }
     }
@@ -377,24 +405,36 @@ impl EffectKind {
         }
     }
 
+    /// Effects with no CPU kernel: without a GPU device they change nothing.
+    pub fn gpu_only(self) -> bool {
+        matches!(self, EffectKind::Fractal | EffectKind::DepthOfField | EffectKind::Frost)
+    }
+
     /// Runs the effect on `w * h` premultiplied pixels and returns the new ones (same size).
     pub fn run(self, p: &Params, w: usize, h: usize, px: Vec<u32>) -> Vec<u32> {
         if w == 0 || h == 0 || px.len() != w * h {
             return px;
         }
-        // Optional GPU fast path (`gpu_fx`); `Err` hands the pixels back for the CPU kernel.
+        // GPU path (`gpu_fx`); `Err` hands the pixels back for the CPU kernel.
         match crate::gpu_fx::try_run(self, p, w, h, px) {
             Ok(out) => out,
-            Err(px) => self.run_cpu(p, w, h, px),
+            Err(px) => {
+                if self.gpu_only() {
+                    crate::log::warn(format!("{}: no GPU for this effect; the layer is unchanged", self.name()));
+                }
+                self.run_cpu(p, w, h, px)
+            }
         }
     }
 
-    /// The reference implementation on the CPU (`run` without the GPU fast path).
+    /// The reference implementation on the CPU (`run` without the GPU path). GPU-only effects
+    /// (`gpu_only`) hand the pixels back unchanged.
     pub(crate) fn run_cpu(self, p: &Params, w: usize, h: usize, px: Vec<u32>) -> Vec<u32> {
         if w == 0 || h == 0 || px.len() != w * h {
             return px;
         }
         match self {
+            EffectKind::Fractal | EffectKind::DepthOfField | EffectKind::Frost => px,
             EffectKind::Blur => run_blur(p, w, h, px),
             EffectKind::Sharpen => run_sharpen(p, w, h, px),
             EffectKind::Pixelate => run_pixelate(p, w, h, px),

@@ -190,7 +190,7 @@ fn atlas_mips_match_the_read_back_gpu_filter() {
         let dst = side / factor as usize;
         let edge = dst as f32;
         let frame = Frame {
-            layers: vec![(1.0, vec![(slot.clone(), [0.0, 0.0, edge, edge], [0.0, 0.0, edge, edge])])],
+            layers: vec![(1.0, vec![(slot.clone(), [0.0, 0.0, edge, edge], [0.0, 0.0, edge, edge], None)])],
             space: None,
             float: None,
             finish: None,
@@ -204,7 +204,7 @@ fn atlas_mips_match_the_read_back_gpu_filter() {
         let differing = got.iter().zip(&want).filter(|(a, b)| a != b).count();
         assert_eq!(differing, 0, "factor {factor}: {differing} bytes differ");
         let frame = Frame {
-            layers: vec![(1.0, vec![(from_resident.clone(), [0.0, 0.0, edge, edge], [0.0, 0.0, edge, edge])])],
+            layers: vec![(1.0, vec![(from_resident.clone(), [0.0, 0.0, edge, edge], [0.0, 0.0, edge, edge], None)])],
             space: None,
             float: None,
             finish: None,
@@ -366,7 +366,7 @@ fn floating_picture_and_rolled_tiles() {
     // Canvas space = the tile's own pixels; screen = turned a quarter clockwise, then moved
     // right by the tile's height: canvas (x, y) -> screen (s - y, x).
     let space = Affine { m: [0.0, 1.0, -1.0, 0.0], t: [s, 0.0] };
-    let frame = Frame { layers: vec![(1.0, vec![(slot.clone(), [0.0, 0.0, s, s], [0.0, 0.0, s, s])])], space: Some(space), float: None, finish: None };
+    let frame = Frame { layers: vec![(1.0, vec![(slot.clone(), [0.0, 0.0, s, s], [0.0, 0.0, s, s], None)])], space: Some(space), float: None, finish: None };
     let view = FrameView { size: (s, s), scale: 1.0, turn: (1.0, 0.0), flip: (1.0, 1.0), linear: false };
     canvas.render(view, &frame).expect("composite");
     let index = canvas.targets.iter().enumerate().max_by_key(|(_, t)| t.age).unwrap().0;
@@ -408,6 +408,96 @@ fn floating_picture_and_rolled_tiles() {
     assert_eq!(at(2, 2), vec![0, 0, 0, 0]); // outside the picture
 }
 
+/// Zoomed out, smooth tiles go through the footprint filter (Catmull-Rom stretched over the
+/// texels a pixel covers): checked against the same filter on the CPU, at two zooms between
+/// levels and at sub-pixel offsets (where one bilinear tap would blur differently each time).
+#[test]
+fn zoomed_out_tiles_follow_the_footprint_filter() {
+    let Some((mut canvas, _gtk)) = test_canvas() else { return };
+    let side = crate::doc::BUF as usize;
+    // Columns of grey: fine lines, edges and a ramp (opaque, so nothing is premultiplied away).
+    let column = |x: usize| -> u8 {
+        match x % 48 {
+            0..=1 => 255,
+            2..=15 => 30,
+            16..=31 => 200,
+            n => (n * 5) as u8,
+        }
+    };
+    let tile: Vec<u8> = (0..side * side).flat_map(|i| { let v = column(i % side); [v, v, v, 255] }).collect();
+    let slot = canvas.alloc(0).unwrap();
+    canvas.upload(&slot, &tile, None);
+    let catmull_rom = |v: f64| {
+        let x = v.abs();
+        if x < 1.0 { (1.5 * x - 2.5) * x * x + 1.0 } else if x < 2.0 { ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0 } else { 0.0 }
+    };
+    let (w, h) = (200usize, 8usize);
+    for (scale, offset) in [(0.7f32, 0.0f32), (0.7, 0.3), (0.55, 0.45), (0.95, 0.2)] {
+        // The tile's picture lies at screen x = offset - 40, `scale` screen pixels per texel.
+        let tex = [offset - 40.0, -40.0, side as f32 * scale, side as f32 * scale];
+        let frame = Frame { layers: vec![(1.0, vec![(slot.clone(), [0.0, 0.0, w as f32, h as f32], tex, None)])], space: None, float: None, finish: None };
+        let view = FrameView { size: (w as f32, h as f32), scale: 1.0, turn: (1.0, 0.0), flip: (1.0, 1.0), linear: true };
+        canvas.render(view, &frame).expect("composite");
+        let index = canvas.targets.iter().enumerate().max_by_key(|(_, t)| t.age).unwrap().0;
+        let px = canvas.read_target(index);
+        let k = (1.0 / scale as f64).clamp(1.0, 2.0);
+        for x in 0..w {
+            let t = (x as f64 + 0.5 - tex[0] as f64) / scale as f64; // texel coordinate
+            let (mut sum, mut total) = (0.0, 0.0);
+            for j in (t - 2.0 * k - 1.0).floor() as i64..=(t + 2.0 * k + 1.0).ceil() as i64 {
+                let weight = catmull_rom((j as f64 + 0.5 - t) / k);
+                sum += weight * column(j.clamp(0, side as i64 - 1) as usize) as f64;
+                total += weight;
+            }
+            let want = (sum / total).clamp(0.0, 255.0);
+            let got = px[(4 * w + x) * 4] as f64;
+            assert!((got - want).abs() <= 3.0, "scale {scale} offset {offset} x {x}: {got} != {want:.1}");
+        }
+    }
+}
+
+/// Faded all the way in, the coarser level is the whole picture: the switch to it (the next
+/// frame draws that level alone) changes nothing on screen.
+#[test]
+fn a_level_switch_after_the_fade_changes_nothing() {
+    let Some((mut canvas, _gtk)) = test_canvas() else { return };
+    let side = crate::doc::BUF as usize;
+    let tile: Vec<u32> = (0..side * side)
+        .map(|i| {
+            let (x, y) = (i % side, i / side);
+            let v = (((x * 7) ^ (y * 13)) % 251) as u8;
+            u32::from_ne_bytes([v, v / 2, 255 - v, 255])
+        })
+        .collect();
+    let mut level = |factor: u32| {
+        let slot = canvas.alloc(factor.trailing_zeros() as u8).unwrap();
+        assert!(canvas.reduce_into(std::slice::from_ref(&slot), &[crate::gpu_mip::TileSource::Pixels(&tile[..])], factor, true));
+        slot
+    };
+    let (fine, coarse) = (level(2), level(4));
+    // Just past the switch: 1.01 texels of the coarse level per pixel, 2.02 of the fine one.
+    let edge = side as f32 / 4.0 / 1.01;
+    let (w, h) = (120usize, 120usize);
+    let rect = [0.0, 0.0, w as f32, h as f32];
+    let tex = [-10.3, -20.6, edge, edge];
+    let view = FrameView { size: (w as f32, h as f32), scale: 1.0, turn: (1.0, 0.0), flip: (1.0, 1.0), linear: true };
+    let mut draw = |tiles| {
+        let frame = Frame { layers: vec![(1.0, tiles)], space: None, float: None, finish: None };
+        canvas.render(view, &frame).expect("composite");
+        let index = canvas.targets.iter().enumerate().max_by_key(|(_, t)| t.age).unwrap().0;
+        canvas.read_target(index)
+    };
+    let faded = draw(vec![(fine.clone(), rect, tex, Some((coarse.clone(), 1.0)))]);
+    let switched = draw(vec![(coarse.clone(), rect, tex, None)]);
+    let worst = faded.iter().zip(&switched).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap();
+    assert!(worst <= 1, "the switch changed a channel by {worst}");
+    // Half way: between the two (and not the fine level alone).
+    let half = draw(vec![(fine.clone(), rect, tex, Some((coarse.clone(), 0.5)))]);
+    let alone = draw(vec![(fine.clone(), rect, tex, None)]);
+    let between = half.iter().zip(alone.iter().zip(&switched)).all(|(m, (a, b))| *m as i32 >= (*a).min(*b) as i32 - 1 && *m as i32 <= (*a).max(*b) as i32 + 1);
+    assert!(between && half != alone);
+}
+
 /// A slot with a staged (not yet sent) upload is not handed to another tile when its own
 /// tile lets go of it: the late copy must never land on someone else's picture.
 #[test]
@@ -425,7 +515,7 @@ fn a_pending_upload_keeps_its_slot_from_being_reused() {
     assert_ne!((b.page, b.layer), a_place, "a slot with a staged copy was reused");
     canvas.upload(&b, &blue, None);
     let s = side as f32;
-    let frame = Frame { layers: vec![(1.0, vec![(b.clone(), [0.0, 0.0, s, s], [0.0, 0.0, s, s])])], space: None, float: None, finish: None };
+    let frame = Frame { layers: vec![(1.0, vec![(b.clone(), [0.0, 0.0, s, s], [0.0, 0.0, s, s], None)])], space: None, float: None, finish: None };
     let view = FrameView { size: (s, s), scale: 1.0, turn: (1.0, 0.0), flip: (1.0, 1.0), linear: false };
     canvas.render(view, &frame).expect("composite");
     let index = canvas.targets.iter().enumerate().max_by_key(|(_, t)| t.age).unwrap().0;
@@ -455,7 +545,7 @@ fn finish_cuts_the_shape_and_fills_under_the_layers() {
     };
     // Red on the left half; nothing on the right.
     let frame = |light: f32| Frame {
-        layers: vec![(1.0, vec![(red.clone(), [0.0, 0.0, 32.0, 48.0], quad)])],
+        layers: vec![(1.0, vec![(red.clone(), [0.0, 0.0, 32.0, 48.0], quad, None)])],
         space: None,
         float: None,
         finish: Some(finish(light)),
@@ -565,7 +655,7 @@ fn composite_matches_the_cpu_over_operator() {
     let quad = [0.0, 0.0, side as f32, side as f32];
     let clip = [10.0, 10.0, 50.0, 40.0];
     let frame = Frame {
-        layers: vec![(1.0, vec![(bottom.clone(), clip, quad)]), (0.5, vec![(top.clone(), clip, quad)])],
+        layers: vec![(1.0, vec![(bottom.clone(), clip, quad, None)]), (0.5, vec![(top.clone(), clip, quad, None)])],
         space: None,
         float: None,
         finish: None,
@@ -606,7 +696,7 @@ fn frames_are_fenced_on_the_shared_image() {
     let clip = [0.0, 0.0, 2048.0, 2048.0];
     for round in 0..3 {
         // Many layers over a big image: GPU work that takes a while.
-        let layers = (0..24).map(|_| (0.9, vec![(tile.clone(), clip, quad)])).collect();
+        let layers = (0..24).map(|_| (0.9, vec![(tile.clone(), clip, quad, None)])).collect();
         let frame = Frame { layers, space: None, float: None, finish: None };
         let size = 2048.0 + round as f32;
         let view = FrameView { size: (size, size), scale: 1.0, turn: (1.0, 0.0), flip: (1.0, 1.0), linear: false };

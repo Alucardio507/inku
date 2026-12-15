@@ -134,6 +134,15 @@ pub fn round_outline(roundness: f64, r: IRect) -> Vec<(f64, f64)> {
     out
 }
 
+/// `round_outline`, with as many points as it needs at `scale` device pixels per canvas pixel
+/// (for drawing it on screen: zoomed out, far fewer than on the canvas).
+pub fn round_outline_scaled(roundness: f64, r: IRect, scale: f64) -> Vec<(f64, f64)> {
+    let half = (r.x1 - r.x0) as f64 * 0.5;
+    let mut out = Vec::new();
+    outline_into(&unit_outline(roundness, OUTLINE_DETAIL[detail_for(half * scale)]), r, &mut out);
+    out
+}
+
 /// Convex hull (Andrew's monotone chain). `pts` is sorted in place; `out` is the hull in order.
 fn convex_hull(pts: &mut Vec<(f64, f64)>, out: &mut Vec<(f64, f64)>) {
     pts.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));

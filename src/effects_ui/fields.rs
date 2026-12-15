@@ -61,8 +61,12 @@ pub(super) fn slider_number(text: &str) -> Option<f64> {
 }
 
 pub(super) fn format_number(v: f64, step: f64, unit: &str) -> String {
-    let digits = if step >= 1.0 { 0 } else if step >= 0.1 { 1 } else { 2 };
-    format!("{:.*}{}", digits, v, unit)
+    format!("{:.*}{}", step_digits(step) as usize, v, unit)
+}
+
+/// How many decimals a slider with this step shows (0.25 shows 2, 0.0001 shows 4).
+fn step_digits(step: f64) -> u32 {
+    if step >= 1.0 { 0 } else { (-step.log10()).ceil().clamp(1.0, 6.0) as u32 }
 }
 
 pub(super) fn name_label(text: &str) -> gtk::Label {
@@ -145,7 +149,7 @@ pub(super) fn build_field(def: &'static ParamDef, start: Value, min_side: f64) -
             };
             let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, min, top, step);
             scale.set_draw_value(false);
-            scale.set_round_digits(if step >= 1.0 { 0 } else { 2 });
+            scale.set_round_digits(step_digits(step) as i32);
             scale.set_hexpand(true);
             scale.add_css_class("ink-brush-slider");
             if let Value::Num(v) = start {
@@ -162,8 +166,7 @@ pub(super) fn build_field(def: &'static ParamDef, start: Value, min_side: f64) -
             }
             precise(&scale, step, points, (top - min) * SLIDER_SNAP);
             // The number next to it shares the slider's adjustment: type a value, or drag.
-            let digits: u32 = if step >= 1.0 { 0 } else if step >= 0.1 { 1 } else { 2 };
-            let spin = gtk::SpinButton::new(Some(&scale.adjustment()), step, digits);
+            let spin = gtk::SpinButton::new(Some(&scale.adjustment()), step, step_digits(step));
             crate::no_wheel::ignore_wheel(&spin);
             spin.connect_output(move |s| {
                 s.set_text(&format_number(s.value(), step, unit));

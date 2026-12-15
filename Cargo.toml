@@ -52,6 +52,8 @@ incremental = false
 opt-level = 3
 lto = "fat"
 codegen-units = 1
+# Smaller binary: symbols stripped (release panics print no function names in backtraces).
+strip = true
 # No `panic = "abort"`: a panic in the save/load worker thread must be reported
 # as an error dialog, not take the whole app (and the unsaved drawing) down.
 

@@ -24,7 +24,7 @@
 
 use crate::{
     doc::{self, Clip, LayerInfo, LayerStack, LiftError},
-    raster::{round_outline, IRect},
+    raster::{round_outline, round_outline_scaled, IRect},
     select::Selection,
     brush::{preset::BrushPreset, program::BrushProgram, tip::brush_px, Stroke},
     tool::{Settings, Tool, MIN_OPACITY},
@@ -176,11 +176,19 @@ pub(crate) struct State {
     /// The rolled view, resampled once and then only slid about while the view is panned
     /// (see `draw_rolled`).
     rot_cache: Option<RollBuf>,
-    /// The brush cursor's outline as a node, for (size, roundness, zoom, drawing) (see `draw_cursor_round`).
+    /// The brush cursor's outline as a node, for (size, roundness, zoom, drawing), when too big for
+    /// a picture (see `cursor_outline_node`).
     cursor_node: RefCell<Option<((i32, u64, u64, bool), gsk::RenderNode)>>,
+    /// The round cursor's outline pictures for the current brush and view, one per sub-pixel
+    /// offset (see `cursor_outline_texture`).
+    cursor_textures: RefCell<Vec<(CursorKey, gdk::Texture)>>,
     /// The GPU canvas's last frame: what it showed (see `gpu_frame_key`) and its texture. A frame
     /// with the same key re-uses the texture without walking the tiles at all.
     gpu_frame: Option<(Vec<u64>, gdk::Texture)>,
+    /// The cross-fade into the next coarser level (`render::coarser_fade`), per visible layer:
+    /// the layer, that level, and where its fade started (None: not yet, its tiles are missing
+    /// coarser pictures).
+    fade_from: Vec<(usize, u8, Option<f64>)>,
     hint: Hint,
     /// Hold M: the canvas is shown as values only (brightness), see `draw_scene_valued`.
     value_view: ValueView,
@@ -301,7 +309,9 @@ impl State {
             xform_glint: RefCell::new(None),
             rot_cache: None,
             gpu_frame: None,
+            fade_from: Vec::new(),
             cursor_node: RefCell::new(None),
+            cursor_textures: RefCell::new(Vec::new()),
             transform: None,
             effect_active: false,
             effect_bases: Vec::new(),
@@ -368,10 +378,19 @@ impl State {
     /// Zoom and centre so the whole canvas is visible: exact fit for big drawings, the largest
     /// whole-number zoom (>= 1) for small ones. Not applied until the widget has a size.
     /// The zoom at which the whole canvas just fits a `w` x `h` window (with its margin), as the
-    /// window sees it now: a rolled canvas counts by its bounding box. This is "100%" in the title.
+    /// window sees it now: a rolled canvas counts by its bounding box.
     fn exact_fit(&self, w: i32, h: i32) -> f64 {
+        self.fit_at(w, h, self.view.target().cos_sin())
+    }
+
+    /// The same fit with the canvas unrolled: "100%" in the title, so rolling the view does
+    /// not change the zoom readout.
+    fn upright_fit(&self, w: i32, h: i32) -> f64 {
+        self.fit_at(w, h, (1.0, 0.0))
+    }
+
+    fn fit_at(&self, w: i32, h: i32, (c, sn): (f64, f64)) -> f64 {
         let (cw, ch) = (self.doc.width() as f64, self.doc.height() as f64);
-        let (c, sn) = self.view.target().cos_sin();
         let (ew, eh) = (cw * c.abs() + ch * sn.abs(), cw * sn.abs() + ch * c.abs());
         ((w as f64 - 2.0 * FIT_MARGIN) / ew).min((h as f64 - 2.0 * FIT_MARGIN) / eh)
     }

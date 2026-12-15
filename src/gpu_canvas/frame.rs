@@ -52,7 +52,7 @@ pub(super) struct FinishUniform {
     pub(super) checker: [f32; 4],
 }
 
-/// One drawn rectangle (48 bytes: a 16k view of six layers draws ~25 000 of them).
+/// One drawn rectangle (64 bytes: a 16k view of six layers draws ~25 000 of them).
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, PartialEq)]
 pub(super) struct GpuInst {
@@ -60,6 +60,8 @@ pub(super) struct GpuInst {
     pub(super) tex: [f32; 4],
     /// Atlas layer, opacity, transform index (`XFORM_*`), clip mode.
     pub(super) p: [f32; 4],
+    /// The next coarser level's atlas layer and how much of it is mixed in (see `FrameTile`).
+    pub(super) q: [f32; 4],
 }
 
 /// The transforms instances refer to (see the shader's `Xform`).
@@ -100,8 +102,10 @@ impl Affine {
 }
 
 /// One tile of a frame: its picture, the rectangle drawn (x0, y0, x1, y1) and where its whole
-/// texture lies (x, y, w, h), both in the frame's tile space (see `Frame::space`).
-pub(crate) type FrameTile = (Rc<GpuSlot>, [f32; 4], [f32; 4]);
+/// texture lies (x, y, w, h), both in the frame's tile space (see `Frame::space`), and the same
+/// tile's picture at the next coarser level with its share (0..1) of the mix: close to a level
+/// switch the two are cross-faded, so the switch never shows as a jump.
+pub(crate) type FrameTile = (Rc<GpuSlot>, [f32; 4], [f32; 4], Option<(Rc<GpuSlot>, f32)>);
 
 /// The floating picture of a running transform, drawn between the layers.
 #[derive(Clone, Copy, PartialEq)]
@@ -180,11 +184,12 @@ impl Finish {
     }
 }
 
-/// A draw call: what it samples (atlas page of a mip exponent, or the floating picture), whether
-/// with the linear sampler, first instance and instance count.
+/// A draw call: what it samples (atlas page of a mip exponent, and the page the coarser level
+/// mixed in comes from; or the floating picture), whether with the linear sampler, first
+/// instance and instance count.
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Source {
-    Atlas(u8, u16),
+    Atlas(u8, u16, Option<(u8, u16)>),
     Float,
 }
 
@@ -309,7 +314,7 @@ impl GpuCanvas {
                 }
                 let into = if mode > 1.5 && finished { &mut *outside } else { &mut *draws };
                 let mode = mode + if f.linear { 4.0 } else { 0.0 };
-                let inst = GpuInst { rect: f.rect, tex: [x0, y0, x1 - x0, y1 - y0], p: [0.0, opacity, XFORM_FLOAT, mode] };
+                let inst = GpuInst { rect: f.rect, tex: [x0, y0, x1 - x0, y1 - y0], p: [0.0, opacity, XFORM_FLOAT, mode], q: [0.0; 4] };
                 push(insts, into, inst, Source::Float, f.linear);
             }
         };
@@ -322,16 +327,21 @@ impl GpuCanvas {
             if tiles.is_empty() || *opacity <= 0.0 {
                 continue;
             }
-            let page_of = |i: usize| (tiles[i].0.exp, tiles[i].0.page);
+            let page_of = |i: usize| (tiles[i].0.exp, tiles[i].0.page, tiles[i].3.as_ref().map(|(c, _)| (c.exp, c.page)));
             let mut order: Vec<usize> = (0..tiles.len()).collect();
             // (Usually every tile of a layer is on one page: then there is nothing to sort.)
             if (1..tiles.len()).any(|i| page_of(i) != page_of(0)) {
                 order.sort_by_key(|&i| page_of(i));
             }
             for i in order {
-                let (slot, rect, tex) = &tiles[i];
-                let inst = GpuInst { rect: *rect, tex: *tex, p: [slot.layer as f32, *opacity, XFORM_TILES, smooth_flag] };
-                push(&mut insts, &mut draws, inst, Source::Atlas(slot.exp, slot.page), view.linear);
+                let (slot, rect, tex, coarser) = &tiles[i];
+                let q = match coarser {
+                    Some((c, share)) if view.linear && *share > 0.0 => [c.layer as f32, share.min(1.0), 0.0, 0.0],
+                    _ => [0.0; 4],
+                };
+                let partner = coarser.as_ref().filter(|_| q[1] > 0.0).map(|(c, _)| (c.exp, c.page));
+                let inst = GpuInst { rect: *rect, tex: *tex, p: [slot.layer as f32, *opacity, XFORM_TILES, smooth_flag], q };
+                push(&mut insts, &mut draws, inst, Source::Atlas(slot.exp, slot.page, partner), view.linear);
             }
         }
         if !float_done {
@@ -413,17 +423,25 @@ impl GpuCanvas {
             pass.set_bind_group(0, &frame_bind, &[]);
             // Always the linear sampler: the shader picks the filter itself (`fs`).
             for &(source, _, first, count) in list {
-                let bind = match source {
-                    Source::Atlas(exp, page) => {
+                let (bind, coarser) = match source {
+                    Source::Atlas(exp, page, partner) => {
                         let Some(page) = self.pages[exp as usize].get(page as usize) else { continue };
-                        &page.linear
+                        let coarser = match partner {
+                            Some((exp, page)) => {
+                                let Some(page) = self.pages[exp as usize].get(page as usize) else { continue };
+                                &page.linear
+                            }
+                            None => &page.linear, // (bound, never sampled)
+                        };
+                        (&page.linear, coarser)
                     }
                     Source::Float => {
                         let Some((_, _, linear_bind)) = self.float.as_ref() else { continue };
-                        linear_bind
+                        (linear_bind, linear_bind)
                     }
                 };
                 pass.set_bind_group(1, bind, &[]);
+                pass.set_bind_group(2, coarser, &[]);
                 pass.draw(0..6, first..first + count);
             }
         };

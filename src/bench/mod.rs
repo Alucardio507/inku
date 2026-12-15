@@ -41,6 +41,13 @@
 //! minute; 0 = off); 4 no frames for 5 s while idle (screens off / DPMS, locked, window hidden).
 //! The run holds an idle inhibitor so the screens do not blank while it runs.
 //!
+//! `INKU_BENCH_HZ=N` (bench.sh `-c N`): capped runs at a chosen refresh rate, not whichever
+//! monitor the window opens on: fullscreen on the slowest monitor refreshing at N Hz or more for
+//! the whole run (exit 2 if none does, or if the window did not get there).
+//! `INKU_BENCH_IMAGE=path` (bench.sh `-i`): a picture (JPEG XL, PNG, JPEG) or a folder of them;
+//! scenarios start from it (at its size, as the bottom layer) instead of the synthetic drawing,
+//! each the next picture of a folder in name order. `open-zoom` opens the next one mid-run.
+//!
 //! `INKU_BENCH_UNCAPPED=1`: no display refresh limit. Each frame is the scripted step plus a
 //! full render of the canvas (GPU composite included and finished), done back to back and never
 //! presented, so the numbers are the app's own cost per frame and the fps is what it could
@@ -175,6 +182,11 @@ struct Run {
     refresh_hz: f64,
     /// The canvas size and layer count the content was last seeded for.
     seeded: Option<(i32, usize)>,
+    /// `INKU_BENCH_IMAGE`: pictures opened so far (the next one to take), and the scenario's.
+    image_no: usize,
+    image: Option<String>,
+    /// `Action::OpenZoom`: the drawings still to open, decoded ahead.
+    opens: Vec<crate::doc::StackData>,
     window: gtk::ApplicationWindow,
     /// Frames stepped in this scenario (frame-counted scripts).
     frame_no: u64,
@@ -333,6 +345,9 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
         totals_before: crate::perf::totals(),
         refresh_hz: 60.0,
         seeded: None,
+        image_no: 0,
+        image: None,
+        opens: Vec::new(),
         window: window.clone(),
         frame_no: 0,
         results: Vec::new(),
@@ -362,8 +377,21 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
     if std::env::var("INKU_BENCH_VERIFY_FRAMES").is_ok_and(|v| v != "0") {
         crate::canvas::VERIFY_FRAMES.store(true, std::sync::atomic::Ordering::Relaxed);
     }
-    // Give the window a moment to reach its final size before measuring anything.
-    glib::timeout_add_local_once(std::time::Duration::from_millis(600), move || {
+    // A chosen refresh rate: fullscreen on a monitor that has it (`INKU_BENCH_HZ`).
+    let cap = cap_hz().map(|hz| match cap_monitor(&WidgetExt::display(&window), hz) {
+        Ok(m) => {
+            window.fullscreen_on_monitor(&m);
+            (hz, m)
+        }
+        Err(e) => {
+            eprintln!("inku bench: INKU_BENCH_HZ={hz}: {e}");
+            std::process::exit(2);
+        }
+    });
+    // Give the window a moment to reach its final size before measuring anything (longer when
+    // it goes fullscreen on another monitor).
+    let settle = if cap.is_some() { 1500 } else { 600 };
+    glib::timeout_add_local_once(std::time::Duration::from_millis(settle), move || {
         let Some(clock) = window.frame_clock() else {
             eprintln!("inku bench: the window has no frame clock");
             app.quit();
@@ -373,6 +401,14 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
             let mut r = run.borrow_mut();
             r.refresh_hz = crate::app::refresh_hz(&window).unwrap_or(60.0);
             let hz = r.refresh_hz;
+            if let Some((cap, m)) = &cap {
+                let want = m.refresh_rate() as f64 / 1000.0;
+                let on = window.surface().and_then(|s| s.display().monitor_at_surface(&s));
+                if on.as_ref() != Some(m) || (hz - want).abs() > 1.0 {
+                    eprintln!("inku bench: INKU_BENCH_HZ={cap}: the window did not go fullscreen on the {want:.0} Hz monitor (it is at {hz:.0} Hz)");
+                    std::process::exit(2);
+                }
+            }
             let (meta, warnings) = context(&window, &canvas, hz);
             for (k, v) in meta {
                 r.res.add_meta(k, v);

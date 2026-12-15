@@ -268,7 +268,7 @@ impl State {
             let (tiles, differing) = self.tile_cache.gpu_verify_ahead(&self.doc);
             crate::perf::gpu_stroke_verified(tiles, differing);
         }
-        self.tile_cache.gpu_stroke_ended();
+        self.tile_cache.gpu_stroke_ended(&mut self.doc);
         if was_resize {
             // The size stays; the brush goes back to following the pointer, which is let go
             // right where the resize began (a locked pointer never left it).

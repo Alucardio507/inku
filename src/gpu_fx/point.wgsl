@@ -136,7 +136,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
         }
         result = from_f(mix3(c, g, fx.f0.x), a);
     } else if (mode == 7u) {
-        // Vignette: f0 = (amount, inner, width), f1 = (centre x, y, max(cx, 1), max(cy, 1)),
+        // Vignette: f0 = (amount, inner, width), f1 = (centre x, y, half width, half height),
         // head.w = the colour (r, g, b bytes)
         if (s.w != 0u) {
             let dx = (f32(x) - fx.f1.x) / fx.f1.z;

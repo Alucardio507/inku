@@ -5,9 +5,90 @@
 
   outputs = { self, nixpkgs }:
     let
-      system = "x86_64-linux"; # change to aarch64-linux if needed
+      system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
+      lib = pkgs.lib;
+
+      # The GitHub release the default package installs. Written by .github/workflows/release.yml
+      # after it publishes a release; an empty hash (no release yet) means build from source.
+      release = lib.importJSON ./release.json;
+
+      # Libraries the binary links against.
+      libs = with pkgs; [ gtk4 glib cairo pango gdk-pixbuf graphene libjxl ];
+
+      # The bare binary compiled from this checkout ([profile.release] in Cargo.toml).
+      # The release workflow builds exactly this and attaches it to the GitHub release.
+      unwrapped = pkgs.rustPlatform.buildRustPackage {
+        pname = "inku-unwrapped";
+        version = (lib.importTOML ./Cargo.toml).package.version;
+        # Only what the build reads, so a release.json commit does not change the source.
+        src = lib.fileset.toSource {
+          root = ./.;
+          fileset = lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./build.rs ./src ./assets ];
+        };
+        cargoLock.lockFile = ./Cargo.lock;
+        nativeBuildInputs = [ pkgs.pkg-config ];
+        buildInputs = libs;
+        doCheck = false; # tests need a GPU device
+        # Any x86-64 CPU from ~2009 on (SSE4.2, POPCNT). x86-64-v3 (AVX2, 2013+) is faster on the
+        # CPU pixel loops but would not start at all on older CPUs.
+        env.RUSTFLAGS = "-C target-cpu=x86-64-v2";
+      };
+
+      # A binary (`bin` inside `src`) made into the app: its libraries found, the GTK wrapper,
+      # Vulkan / GL for wgpu, and a desktop entry so it shows in the launcher.
+      app = { version, src, bin }: pkgs.stdenv.mkDerivation {
+        pname = "inku";
+        inherit version src;
+        nativeBuildInputs = with pkgs; [ autoPatchelfHook wrapGAppsHook4 copyDesktopItems ];
+        buildInputs = libs ++ [ pkgs.adwaita-icon-theme pkgs.stdenv.cc.cc.lib ];
+        installPhase = ''
+          runHook preInstall
+          install -Dm755 ${bin} $out/bin/inku
+          runHook postInstall
+        '';
+        # wgpu dlopens Vulkan / GL at runtime.
+        preFixup = ''
+          gappsWrapperArgs+=(--prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath [ pkgs.vulkan-loader pkgs.libglvnd ]})
+        '';
+        desktopItems = [
+          (pkgs.makeDesktopItem {
+            name = "dev.barebones.inku";
+            desktopName = "inku";
+            genericName = "Drawing Canvas";
+            comment = "Pressure-sensitive drawing canvas";
+            exec = "inku";
+            icon = "applications-graphics";
+            startupWMClass = "dev.barebones.inku";
+            categories = [ "Graphics" "2DGraphics" "RasterGraphics" ];
+          })
+        ];
+        meta = {
+          description = "Pressure-sensitive drawing canvas";
+          homepage = "https://github.com/Alucardio507/ink";
+          mainProgram = "inku";
+          platforms = [ system ];
+        };
+      };
+
+      # The released binary, downloaded: nothing is compiled on the installing machine.
+      prebuilt = app {
+        inherit (release) version;
+        src = pkgs.fetchurl {
+          url = "https://github.com/Alucardio507/ink/releases/download/v${release.version}/inku-x86_64-linux.tar.gz";
+          inherit (release) hash;
+        };
+        bin = "inku";
+      };
+
+      # The same app compiled from this checkout.
+      source = app { inherit (unwrapped) version; src = unwrapped; bin = "bin/inku"; };
     in {
+      packages.${system} = {
+        default = if release.hash == "" then source else prebuilt;
+        inherit prebuilt source unwrapped;
+      };
+
       devShells.${system}.default = pkgs.mkShell {
         nativeBuildInputs = with pkgs; [
           pkg-config

@@ -56,6 +56,10 @@ pub(super) enum Action {
     /// Change a whole layer (invert it), then undo and redo it, over and over: what every tile
     /// of a big view refreshing at once costs (one step every 0.4 s).
     BigEdit,
+    /// Open a drawing (the next `INKU_BENCH_IMAGE` picture, else a synthetic one; decoded
+    /// beforehand, as the app's worker does) every 2 s from 0.1 s in, while zoom-sweeping: the
+    /// frames right after an open, while its tiles, pictures and levels are built.
+    OpenZoom,
     /// A layer effect (gravity) previewed and re-previewed with changing settings, then kept,
     /// while the view wheel-zooms out and in and pans: every tile refreshes while levels change.
     EffectZoom,
@@ -144,6 +148,7 @@ pub(super) const SCENARIOS: &[Scenario] = &[
     Scenario { name: "huge6-static", canvas: 16384, layers: 6, seconds: 3.0, zoom_rel: 1.0, action: Action::Static },
     Scenario { name: "huge6-zoom", canvas: 16384, layers: 6, seconds: 4.0, zoom_rel: 1.0, action: Action::Zoom },
     Scenario { name: "huge6-stroke", canvas: 16384, layers: 6, seconds: 3.0, zoom_rel: 1.0, action: Action::Stroke(Tool::Pen, 900.0) },
+    Scenario { name: "open-zoom", canvas: 4096, layers: 2, seconds: 4.0, zoom_rel: 1.0, action: Action::OpenZoom },
     Scenario { name: "big-edit", canvas: 4096, layers: 6, seconds: 3.0, zoom_rel: 1.0, action: Action::BigEdit },
     Scenario { name: "huge6-big-edit", canvas: 16384, layers: 6, seconds: 3.0, zoom_rel: 1.0, action: Action::BigEdit },
     Scenario { name: "huge-stroke", canvas: 16384, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::Stroke(Tool::Pen, 900.0) },
@@ -338,6 +343,7 @@ impl std::fmt::Debug for ActionName {
             Action::StrokeShot(size) => write!(f, "fixed strokes, {size:.0} px, then a screenshot"),
             Action::FileIo => write!(f, "frames right after the open"),
             Action::BigEdit => write!(f, "invert a whole layer, undo, redo"),
+            Action::OpenZoom => write!(f, "open a drawing every 2 s, zoom sweep"),
             Action::EffectZoom => write!(f, "gravity previews while wheel-zooming and panning"),
             Action::EffectLevels => write!(f, "gravity previews changed at another zoom level"),
             Action::EffectPreview(kind, settings) => write!(f, "{} previews back to back at fit {settings:?}", kind.name()),

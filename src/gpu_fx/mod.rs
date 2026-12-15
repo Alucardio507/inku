@@ -19,6 +19,9 @@
 //!     rounding steps (straight/premultiplied conversion in integer maths). Its float maths may
 //!     round a channel one step differently now and then; the tests bound that.
 //!
+//!   * Fractal, Depth of field and Frost blur exist only here, with no CPU twin (`only`): the
+//!     CPU path hands their pixels back unchanged.
+//!
 //!   * ASCII art: a thread per cell averages it, then a thread per pixel picks the cell's glyph and
 //!     draws it, in the same integer maths as `effects::ascii` (so the bytes are identical).
 //!
@@ -28,7 +31,7 @@
 //! sits inside error scopes.
 //!
 //! Files: planning and running an effect here (`try_run`, `plan_for`); `pipelines` (shaders and
-//! pipelines), `passes` (each family's GPU passes).
+//! pipelines), `passes` (each family's GPU passes), `only` (the GPU-only effects).
 
 use std::sync::{Mutex, OnceLock, mpsc};
 
@@ -44,10 +47,11 @@ const MAX_TOTAL_BYTES: u64 = 1 << 31;
 
 mod pipelines;
 mod passes;
+mod only;
 #[cfg(test)]
 mod tests;
 
-use self::{passes::*, pipelines::*};
+use self::{only::*, passes::*, pipelines::*};
 pub(crate) use self::pipelines::warm_up;
 
 // ---- shaders -----------------------------------------------------------------------------------
@@ -74,6 +78,8 @@ enum Plan {
     Ascii(crate::effects::AsciiPlan),
     /// Erosion: its passes (`effects::erosion_passes`), roughness, strength.
     Erosion(Vec<(u32, bool, u32, u32)>, f32, f32),
+    /// A GPU-only effect (`only`).
+    Only(OnlyPlan),
 }
 
 /// What `run_map` does: the map taken from the pixels, the Gaussians (box radii) applied to it,
@@ -170,7 +176,7 @@ fn run_mapped(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> O
     if count == 0 || px.len() != count || u32::try_from(w).is_err() || u32::try_from(h).is_err() {
         return None;
     }
-    if cpu_only() {
+    if cpu_only() && !kind.gpu_only() {
         return None;
     }
     let plan = plan_for(kind, p, w, h, px)?;
@@ -275,6 +281,16 @@ fn run_mapped(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> O
             }
             let st = staging(&context.device, bytes);
             let readback = guarded(&context.device, || run_ascii(&context, pl, w, h, px, &st, &plan))?;
+            Some((st, readback))
+        }
+        Plan::Only(plan) => {
+            let bytes = (count as u64).checked_mul(4)?;
+            let mips = bytes.checked_mul(2)?; // (all the mip levels: under 4/3 of the layer)
+            if mips > binding_limit || device_bytes(plan.pass, w, h) > MAX_TOTAL_BYTES {
+                return None;
+            }
+            let st = staging(&context.device, bytes);
+            let readback = guarded(&context.device, || run_only(&context, pl, w, h, px, &st, &plan))?;
             Some((st, readback))
         }
         Plan::Gather { ga, table } => {
@@ -436,9 +452,9 @@ fn plan_for(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> Opt
             },
             lut: None,
         }),
-        // (Its centre needs the image size: filled in by `try_run`.)
         EffectKind::Vignette => {
             let [r, g, b] = p.colour("colour");
+            let (cx, cy, half_w, half_h) = crate::effects::vignette_centre(p, w, h);
             Some(Plan::Point {
                 fx: PointParams {
                     head: [7, 0, 0, u32::from_le_bytes([r, g, b, 0])],
@@ -448,7 +464,7 @@ fn plan_for(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> Opt
                         0.05 + 0.5 * (p.num("softness") / 100.0) as f32,
                         0.0,
                     ],
-                    f1: [0.0; 4],
+                    f1: [cx, cy, half_w, half_h],
                     c0: [0.0; 4],
                     c1: [0.0; 4],
                 },
@@ -489,14 +505,15 @@ fn plan_for(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> Opt
             })
         }
         EffectKind::RgbShift => {
-            // (`effects::run_rgbshift`; the radial centre needs the image size: see `run_gather`.)
+            // (`effects::run_rgbshift`.)
             let amount = p.num("amount") as f32;
             let a = p.num("angle").to_radians();
+            let (cx, cy, k) = crate::effects::rgbshift_centre(p, w, h, amount);
             let ga = GatherParams {
                 head: [1, 0, 0, 0],
                 g: [0; 4],
-                f0: [a.cos() as f32 * amount, -(a.sin() as f32) * amount, amount, if p.index("mode") == 1 { 1.0 } else { 0.0 }],
-                f1: [0.0; 4],
+                f0: [a.cos() as f32 * amount, -(a.sin() as f32) * amount, k, if p.index("mode") == 1 { 1.0 } else { 0.0 }],
+                f1: [cx, cy, 0.0, 0.0],
             };
             Some(Plan::Gather { ga, table: Vec::new() })
         }
@@ -511,6 +528,7 @@ fn plan_for(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> Opt
             };
             Some(Plan::Gather { ga, table: Vec::new() })
         }
+        EffectKind::Fractal | EffectKind::DepthOfField | EffectKind::Frost => only::plan(kind, p, w, h).map(Plan::Only),
         EffectKind::Erosion => {
             let (passes, rough, strength) = crate::effects::erosion_passes(p);
             Some(Plan::Erosion(passes, rough, strength))

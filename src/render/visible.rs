@@ -568,6 +568,31 @@ impl TileTextureCache {
         None
     }
 
+    /// The tile's picture at `factor` (the level after the shown one, cross-faded in close to the
+    /// switch to it), if it is built and current. Never builds anything: the prefetch of the level
+    /// the zoom is heading for (`prefetch_mip_factor`) is what makes it ready in time.
+    pub(crate) fn coarser_slot(&mut self, stack: &LayerStack, layer_index: usize, tx: i32, ty: i32, factor: u8) -> Option<std::rc::Rc<crate::gpu_canvas::GpuSlot>> {
+        let meta = stack.tile_render_metadata(layer_index, tx, ty)?;
+        let key = TileKey {
+            document_id: meta.document_id,
+            layer_id: meta.layer_id,
+            tile_index: meta.tile_index,
+            mip_factor: factor,
+            smooth: self.smooth,
+            gpu_mips: self.gpu_flag(self.smooth, factor),
+        };
+        // (A tile a stroke is painting is ahead of the document: its coarser picture is older.)
+        if self.is_ahead(&key) {
+            return None;
+        }
+        let entry = self.textures.get_mut(&key).filter(|entry| entry.revision == meta.revision)?;
+        entry.used = self.tick;
+        match &entry.texture {
+            TileTex::Gpu(slot) => Some(slot.clone()),
+            TileTex::Gdk(_) => None,
+        }
+    }
+
     /// A tile a GPU stroke is painting (possibly one the document does not have yet): its
     /// picture at the shown level if reduced, else its resident full-resolution copy.
     pub(super) fn ahead_texture(&mut self, stack: &LayerStack, layer_index: usize, tx: i32, ty: i32) -> Option<TileTex> {

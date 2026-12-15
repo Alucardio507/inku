@@ -9,6 +9,39 @@ pub(super) fn uncapped() -> bool {
     *ON.get_or_init(|| std::env::var("INKU_BENCH_UNCAPPED").is_ok_and(|v| !v.trim().is_empty() && v.trim() != "0"))
 }
 
+/// `INKU_BENCH_HZ=N`: capped runs at a chosen refresh rate, whichever monitor the window opens
+/// on: it goes fullscreen on the slowest monitor refreshing at N Hz or more (None: unset).
+pub(super) fn cap_hz() -> Option<f64> {
+    let v = std::env::var("INKU_BENCH_HZ").ok()?;
+    let v = v.trim();
+    if v.is_empty() || uncapped() {
+        return None;
+    }
+    match v.parse::<f64>() {
+        Ok(hz) if hz > 0.0 => Some(hz),
+        _ => {
+            eprintln!("inku bench: INKU_BENCH_HZ={v} is not a refresh rate in Hz");
+            std::process::exit(2);
+        }
+    }
+}
+
+/// The monitor for `cap_hz`: the slowest at `hz` or more (a 1 Hz tolerance: 239.96 Hz counts
+/// as 240). Err: none is fast enough, with the monitors there are.
+pub(super) fn cap_monitor(display: &gdk::Display, hz: f64) -> Result<gdk::Monitor, String> {
+    let monitors = display.monitors();
+    let all: Vec<gdk::Monitor> = (0..monitors.n_items()).filter_map(|i| monitors.item(i)?.downcast().ok()).collect();
+    let rate = |m: &gdk::Monitor| m.refresh_rate() as f64 / 1000.0;
+    all.iter()
+        .filter(|m| rate(m) >= hz - 1.0)
+        .min_by(|a, b| rate(a).total_cmp(&rate(b)))
+        .cloned()
+        .ok_or_else(|| {
+            let list: Vec<String> = all.iter().map(|m| format!("{} {:.0} Hz", m.connector().map_or("?".into(), |c| c.to_string()), rate(m))).collect();
+            format!("no monitor refreshes at {hz:.0} Hz or more (monitors: {})", list.join(", "))
+        })
+}
+
 /// While a benchmark runs, the window ignores the person at the computer: pointer, pen, touch,
 /// scroll and keyboard input never reach a widget (the scripted run drives the canvas and the
 /// panels directly, not through events). Closing the window (the compositor's close) still quits.
@@ -124,6 +157,8 @@ pub(super) const KNOWN_VARS: &[&str] = &[
     "INKU_BENCH_COMPARE",
     "INKU_BENCH_DIR",
     "INKU_BENCH_FRAMES",
+    "INKU_BENCH_HZ",
+    "INKU_BENCH_IMAGE",
     "INKU_BENCH_OUT",
     "INKU_BENCH_PLAN",
     "INKU_BENCH_REPEAT",
@@ -249,7 +284,11 @@ pub(super) fn context(window: &gtk::ApplicationWindow, canvas: &InkCanvas, hz: f
         }
     }
     meta.push(("monitors", list.join(", ")));
+    if let Some(cap) = cap_hz() {
+        meta.push(("cap_hz", format!("{cap:.0}")));
+    }
     if !uncapped()
+        && cap_hz().is_none()
         && let Some((top, name)) = fastest
         && top > hz + 1.0
     {

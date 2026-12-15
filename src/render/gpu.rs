@@ -9,6 +9,11 @@ impl TileTextureCache {
         self.gpu.is_some()
     }
 
+    /// The level the visible tiles were last prepared at (see `prepare_visible_tiles`).
+    pub(crate) fn mip_factor(&self) -> u8 {
+        self.mip_factor.max(1)
+    }
+
     /// Start the GPU compositor once the device is ready. Cached GDK textures are dropped: from
     /// now on every tile picture lives in the GPU atlas.
     pub(super) fn try_start_gpu(&mut self) {
@@ -122,9 +127,28 @@ impl TileTextureCache {
     }
 
     /// The GPU stroke ended and all its readbacks are in the document: the resident copies and
-    /// the document agree again.
-    pub(crate) fn gpu_stroke_ended(&mut self) {
-        self.ahead.tiles.clear();
+    /// the document agree again. So they take the document's revision as they are, the way a
+    /// rebuild would (its damage consumed, the take serial moved on), without being built again
+    /// from the document and uploaded: that redid every painted tile in full (with its zoomed
+    /// levels) on the frame after each stroke, about 2 ms of CPU per stroke on a 4K picture.
+    pub(crate) fn gpu_stroke_ended(&mut self, stack: &mut LayerStack) {
+        let document_id = stack.document_id();
+        let (tw, _) = stack.tile_grid();
+        for (layer_id, tile_index) in self.ahead.tiles.drain().collect::<Vec<_>>() {
+            let Some(layer_index) = (0..stack.layer_count()).find(|&i| stack.layer_id(i) == Some(layer_id)) else { continue };
+            let key0 = TileKey { document_id, layer_id, tile_index, mip_factor: 1, smooth: self.smooth, gpu_mips: false };
+            let Some(entry) = self.textures.get_mut(&key0) else { continue };
+            if !matches!(entry.texture, TileTex::Gpu(_)) {
+                continue;
+            }
+            let (tx, ty) = ((tile_index as i32) % tw, (tile_index as i32) / tw);
+            let Some(revision) = stack.take_tile_damage(layer_index, tx, ty) else { continue };
+            let serial = self.take_serial.entry((layer_id, tile_index)).or_insert(0);
+            *serial += 1;
+            entry.revision = revision;
+            entry.serial = *serial;
+            self.prepared.remove(&key0);
+        }
         self.ahead.reduced.clear();
     }
 
