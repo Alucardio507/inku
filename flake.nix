@@ -20,11 +20,11 @@
       # The release workflow builds exactly this and attaches it to the GitHub release.
       unwrapped = pkgs.rustPlatform.buildRustPackage {
         pname = "inku-unwrapped";
-        version = (lib.importTOML ./Cargo.toml).package.version;
+        version = (lib.importTOML ./Cargo.toml).workspace.package.version;
         # Only what the build reads, so a release.json commit does not change the source.
         src = lib.fileset.toSource {
           root = ./.;
-          fileset = lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./build.rs ./src ./assets ];
+          fileset = lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./crates ];
         };
         cargoLock.lockFile = ./Cargo.lock;
         nativeBuildInputs = [ pkgs.pkg-config ];

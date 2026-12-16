@@ -1,12 +1,18 @@
-[package]
-name = "inku"
+[workspace]
+# The app (`crates/inku`) and the parts it is made of, each a crate of its own (see AGENTS.md).
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
 version = "0.3.6"
 edition = "2024"
 # Minimum compiler and rustup toolchain are pinned to Rust 1.92.0; the Nix input still needs flake.lock for exact reproduction.
 rust-version = "1.92"
-description = "inku - barebones pressure-sensitive drawing canvas"
+publish = false
 
-[dependencies]
+# Every external dependency is named here once; a crate takes what it needs with
+# `name.workspace = true`, so all of them use the same versions.
+[workspace.dependencies]
 # v4_16: GdkMemoryTextureBuilder (update-texture / update-region: GTK re-renders only the changed
 # part of a tile texture). Also covers v4_10 (Snapshot::append_scaled_texture, FileDialog, AlertDialog).
 # Needs GTK >= 4.16 installed; the newest bindings are used so we get their fixes and speedups.
@@ -60,7 +66,7 @@ strip = true
 # `cargo clippy --all-targets` is kept warning-free. These style lints are off on purpose: the pixel
 # kernels index several arrays in step (mirroring their WGSL twins), take buffers + sizes as
 # arguments, and keep one-off callback/cache types inline where they are used.
-[lints.clippy]
+[workspace.lints.clippy]
 needless_range_loop = "allow"
 too_many_arguments = "allow"
 type_complexity = "allow"
