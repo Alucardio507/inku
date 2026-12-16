@@ -3,7 +3,7 @@
 //! `brush::gpu_ink` and `THRESHOLD_WGSL`); this module names them and describes the maths.
 //!
 //! Conventions
-//!   * Pixels are premultiplied RGBA bytes, packed in a native-endian `u32` (see `tool::pixel`).
+//!   * Pixels are premultiplied RGBA bytes, packed in a native-endian `u32` (see `pixel::pixel`).
 //!   * Kernels work in `f32` on the 0..=255 scale (so a byte round-trips exactly) and only
 //!     quantise once, at the very end.
 //!   * Blend modes follow the W3C "Compositing and Blending" formulas, computed on the colours as

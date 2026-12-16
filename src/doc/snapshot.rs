@@ -134,57 +134,41 @@ impl SnapshotSource {
     }
 }
 
-/// The real save reads this directly: composite and layers are built one at a time on the worker.
-impl crate::io::SaveInput for SnapshotSource {
-    fn size(&self) -> (u32, u32) { (self.w, self.h) }
-    fn active(&self) -> usize { self.active }
-    fn layer_count(&self) -> usize { self.layers.len() }
-    fn layer_props(&self, i: usize) -> (String, bool, bool, f32) {
+/// What a save reads (see `io::SaveInput`): the composite and the layers are built one at a
+/// time, on the save worker, when asked.
+impl SnapshotSource {
+    pub fn active(&self) -> usize { self.active }
+    /// name, visible, locked, opacity
+    pub fn layer_props(&self, i: usize) -> (String, bool, bool, f32) {
         let l = &self.layers[i];
         (l.name.clone(), l.visible, l.locked, l.opacity as f32)
     }
-    fn check(&self) -> Result<(), String> {
-        if self.w == 0 || self.h == 0 || self.w > crate::io::MAX_DIM || self.h > crate::io::MAX_DIM {
-            return Err(format!("image size {}x{} is not supported (maximum {}x{})", self.w, self.h, crate::io::MAX_DIM, crate::io::MAX_DIM));
-        }
+    /// The snapshot's own consistency: the active layer exists, every opacity is in 0..=1.
+    pub fn validate(&self) -> Result<(), String> {
         if self.layers.is_empty() && self.active != 0 || !self.layers.is_empty() && self.active >= self.layers.len() {
             return Err("the selected layer index is outside the layer list".into());
         }
         if let Some(i) = self.layers.iter().position(|l| !l.opacity.is_finite() || !(0.0..=1.0).contains(&l.opacity)) {
             return Err(format!("layer {} has an invalid opacity", i + 1));
         }
-        let estimated = crate::io::save_peak_bytes_estimate(self.w, self.h);
-        const MIN_SNAPSHOT_PREP_BYTES: usize = 2 * 1024 * 1024 * 1024;
-        let avail = available_memory_bytes();
-        let budget = avail
-            .map(|a| (a / 8 * 5) as usize)
-            .unwrap_or(MIN_SNAPSHOT_PREP_BYTES)
-            .max(MIN_SNAPSHOT_PREP_BYTES);
-        if estimated > budget {
-            const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-            return Err(format!(
-                "saving this canvas needs about {:.1} GiB of working memory (one layer at a time); the safe budget is {:.1} GiB with {:.1} GiB free. Close other programs, or merge or delete layers, and try again",
-                estimated as f64 / GIB,
-                budget as f64 / GIB,
-                avail.unwrap_or(0) as f64 / GIB,
-            ));
-        }
         Ok(())
     }
-    fn composite(&self) -> Result<std::borrow::Cow<'_, [u8]>, String> {
-        composite_snapshot_rgba(self.w, self.h, &self.layers).map(std::borrow::Cow::Owned)
+    /// Straight-alpha RGBA8 composite, w*h*4 bytes.
+    pub fn composite_rgba(&self) -> Result<Vec<u8>, String> {
+        composite_snapshot_rgba(self.w, self.h, &self.layers)
     }
-    fn layer_rgba(&self, i: usize) -> Result<Option<std::borrow::Cow<'_, [u8]>>, String> {
+    /// Straight-alpha RGBA8 pixels of layer `i`, or `None` for an empty layer.
+    pub fn layer_rgba(&self, i: usize) -> Result<Option<Vec<u8>>, String> {
         let layer = &self.layers[i];
         if snapshot_layer_is_blank(layer) {
             return Ok(None);
         }
-        snapshot_layer_rgba(self.w, self.h, layer).map(|v| Some(std::borrow::Cow::Owned(v)))
+        snapshot_layer_rgba(self.w, self.h, layer).map(Some)
     }
 }
 
 /// Memory the OS says is available right now (Linux `MemAvailable`), in bytes.
-pub(super) fn available_memory_bytes() -> Option<u64> {
+pub fn available_memory_bytes() -> Option<u64> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     let kb: u64 = text.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?.split_whitespace().next()?.parse().ok()?;
     Some(kb * 1024)

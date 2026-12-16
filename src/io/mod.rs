@@ -25,7 +25,7 @@
 //! Files: progress here; `save` and `load` (the two flows), `codec` (pixels through JPEG XL),
 //! `container` (the file's boxes), `blobs` (reusing unchanged layers), `disk` (writing safely).
 
-use crate::doc::{data_from_pixels, DocData, LayerData, Snapshot, SnapshotSource, StackData};
+use crate::doc::{available_memory_bytes, data_from_pixels, DocData, LayerData, Snapshot, SnapshotSource, StackData};
 use crate::pixel_buffer::{AlphaMode, ColorSpace, PixelBuffer, PixelLayout};
 use jpegxl_rs::{encode::EncoderSpeed, ThreadsRunner};
 use std::{

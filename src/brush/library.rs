@@ -189,9 +189,9 @@ pub struct Library {
 }
 
 impl Library {
-    /// The library of `tool` in the app's data folder.
-    pub fn for_tool(tool: Tool) -> Option<Library> {
-        Some(Library::at(crate::settings::data_dir()?.join("brushes").join(tool_dir(tool))))
+    /// The library of `tool` in an app's data folder (inku's: `settings::data_dir`).
+    pub fn for_tool(data_dir: &std::path::Path, tool: Tool) -> Library {
+        Library::at(data_dir.join("brushes").join(tool_dir(tool)))
     }
 
     pub fn at(dir: impl Into<PathBuf>) -> Library {

@@ -32,12 +32,12 @@ bench/mod.rs ~600L gtk Scripted benchmark: drives the real canvas on the real fr
 bench/report.rs ~450L gtk Results: finishing a scenario (its numbers, checks and screenshots)
 bench/scenarios.rs ~350L gtk The scenarios: what each one does (its actions over time), their
 bench_stats.rs ~1050L Benchmark results as data (GTK-free): the `results.tsv` the scripted
-blend.rs ~200L The pixel maths of the brush engines: blend modes, the alpha lock
+brush/blend.rs ~200L The pixel maths of the brush engines: blend modes, the alpha lock
 brush/dynamics.rs ~500L Brush dynamics: what the pen does (sensors) shaping what the brush does
 brush/engine.rs ~50L The engines a stroke draws with, behind one interface (`Engine`)
 brush/golden.rs ~350L gtk Brush reference pictures: the safety net for reworking the brush
 brush/gpu_ink.rs ~950L GPU brush rasterisation and compositing
-brush/gpu_wet.rs ~750L The Blend tool on the GPU
+brush/gpu_wet.rs ~800L The Blend tool on the GPU
 brush/ink/gpu.rs ~200L The ink engine on the GPU: handing a stroke's stamps and sweeps
 brush/ink/mod.rs ~400L The ink engine: every brush but the Blend tool, on one raster path
 brush/ink/tests.rs ~400L Tests of the ink engine (on the GPU: they need a compute device
@@ -57,6 +57,7 @@ brush/pigment.rs ~400L Mixing colours as paint (Kubelka-Munk): the Paint mix spa
 brush/preset.rs ~450L Brush presets: everything the user can set about a brush, as data
 brush/preview.rs ~150L A short stroke drawn with a preset, for the brush editor: the real
 brush/program.rs ~500L A brush compiled for a stroke: the tool, its preset, size, opacity
+brush/readback.rs ~350L Results of GPU submits coming back to the CPU without stalling it: each
 brush/source.rs ~100L What the wet engine picks paint up from when that is more than
 brush/stroke.rs ~250L A stroke in progress: the one object the canvas talks to (`add_pen`
 brush/texture.rs ~250L Brush textures: the built-in tip images (`TipShape`) and the paper grain
@@ -147,8 +148,7 @@ gpu_fx/only.rs ~350L The effects that exist only on the GPU, with no CPU twin
 gpu_fx/passes.rs ~550L The GPU passes of each effect family (blur chains, pointwise
 gpu_fx/pipelines.rs ~300L The effect shaders assembled from their WGSL fragments, their compute
 gpu_fx/tests.rs ~550L Tests of the GPU effects: each against its CPU reference
-gpu_mip.rs ~600L The canvas mip filters on the GPU: zoomed-out tiles reduced
-gpu_readback.rs ~350L Results of GPU submits coming back to the CPU without stalling it: each
+gpu_mip.rs ~650L The canvas mip filters on the GPU: zoomed-out tiles reduced
 gpu.rs ~250L The shared compute device: one wgpu device and queue for the whole app
 gpu_util.rs ~50L Small wgpu builders shared by every GPU module: a compute pipeline
 io/blobs.rs ~100L The blob cache: layers whose pixels did not change since the last save
@@ -166,6 +166,7 @@ no_wheel.rs ~50L gtk The scroll wheel never changes a value: sliders and number 
 perf_hud.rs ~900L gtk The performance overlay: a small translucent panel over the canvas
 perf.rs ~550L The performance readout for the title bar: raw per-frame numbers
 pixel_buffer.rs ~150L Explicit metadata for tightly packed or row-padded 8-bit image buffers
+pixel.rs ~150L The pixel as the document stores it: premultiplied RGBA bytes packed
 pointer_lock.rs ~150L gtk Wayland pointer lock for the Ctrl+Alt brush resize: the mouse pointer
 raster.rs ~450L Exact, gap-free raster of a square swept between two places/sizes
 render/gpu.rs ~400L gtk The cache on the GPU canvas: starting it, brush strokes applied
@@ -179,7 +180,7 @@ render/worker.rs ~350L gtk The mip worker: a thread that builds a zoom level's t
 select.rs ~750L Selection: which canvas pixels may be painted
 settings.rs ~500L Small, versioned user preferences for inku
 thumb.rs ~250L gtk Small thumbnails drawn by GSK on the GPU (the dock's navigator
-tool.rs ~200L Tools and their settings as plain data (the dock picks and edits them)
+tool.rs ~100L Tools and their settings as plain data (the dock picks and edits them)
 transform.rs ~200L gtk The transform tool (Ctrl+T): move and scale the selection, or the whole
 view.rs ~500L Camera: screen = offset + R(angle) * diag(fx, fy) * zoom * canvas
 <!-- map:end -->

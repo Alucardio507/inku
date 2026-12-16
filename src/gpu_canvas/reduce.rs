@@ -42,7 +42,7 @@ impl GpuCanvas {
     /// Whether `reduce_into` and `reduce_resident` can be used for this filter (smooth =
     /// Lanczos3, otherwise the hard centre sample): the device has the atlas mip passes.
     pub(crate) fn can_reduce(&self, smooth: bool) -> bool {
-        self.context.supports_atlas_mips(smooth) && self.context.supports_atlas_to_atlas(smooth)
+        self.mips.supports_atlas_mips(smooth) && self.mips.supports_atlas_to_atlas(smooth)
     }
 
     /// Reduce full-resolution tile pixels by `factor` (Lanczos3 if `smooth`, else the centre
@@ -72,7 +72,7 @@ impl GpuCanvas {
             let Some(page) = self.pages[exp as usize].get(page_index as usize) else { return false };
             let group_tiles: Vec<crate::gpu_mip::TileSource<'_>> = order[start..end].iter().map(|&i| tiles[i]).collect();
             let group_layers: Vec<u32> = order[start..end].iter().map(|&i| slots[i].layer as u32).collect();
-            if !self.context.mip_into_atlas(&group_tiles, factor, &page.texture, &group_layers, smooth) {
+            if !self.mips.mip_into_atlas(&self.context, &group_tiles, factor, &page.texture, &group_layers, smooth) {
                 return false;
             }
             start = end;
@@ -109,7 +109,7 @@ impl GpuCanvas {
             };
             let src_layers: Vec<u32> = order[start..end].iter().map(|&i| sources[i].layer as u32).collect();
             let dst_layers: Vec<u32> = order[start..end].iter().map(|&i| targets[i].layer as u32).collect();
-            if !self.context.mip_atlas_to_atlas(&src.texture, &src_layers, factor, &dst.texture, &dst_layers, smooth) {
+            if !self.mips.mip_atlas_to_atlas(&self.context, &src.texture, &src_layers, factor, &dst.texture, &dst_layers, smooth) {
                 return false;
             }
             start = end;

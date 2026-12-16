@@ -176,7 +176,7 @@ impl Smudge {
         } else {
             // What the device finished before the failure goes into the document; the stroke
             // ends there.
-            if gpu.collect(crate::gpu_readback::Collect::All, &mut |r, px, spans| write_spans(doc, r, px, spans)).is_err() {
+            if gpu.collect(crate::brush::readback::Collect::All, &mut |r, px, spans| write_spans(doc, r, px, spans)).is_err() {
                 crate::log::warn("GPU blend results were lost; part of this stroke may be missing");
             }
             crate::log::warn("GPU blend failed; the stroke ends here");
@@ -248,14 +248,14 @@ impl Smudge {
         // The pixels come back asynchronously, when the readback budget allows (see
         // `SmudgeGpu::collect`): take what has arrived, and wait only if the device is more than
         // a few submits behind.
-        let mode = if crate::gpu_readback::async_readback_enabled() { crate::gpu_readback::Collect::Throttle } else { crate::gpu_readback::Collect::All };
+        let mode = if crate::brush::readback::async_readback_enabled() { crate::brush::readback::Collect::Throttle } else { crate::brush::readback::Collect::All };
         gpu.collect(mode, &mut |r, px, spans| write_spans(doc, r, px, spans)).is_ok()
     }
 
     /// Write the Blend results that have arrived into the document (`Ready`: without waiting;
     /// `All`: everything, at the end of the stroke). True if pixels were written. A readback that
     /// fails loses its pixels (logged); the stroke itself goes on.
-    pub(super) fn collect_gpu(&mut self, doc: &mut Doc, mode: crate::gpu_readback::Collect) -> bool {
+    pub(super) fn collect_gpu(&mut self, doc: &mut Doc, mode: crate::brush::readback::Collect) -> bool {
         let Some(gpu) = self.gpu.as_mut().filter(|g| g.has_pending()) else { return false };
         let mut wrote = false;
         let result = gpu.collect(mode, &mut |r, px, spans| {

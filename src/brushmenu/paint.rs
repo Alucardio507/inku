@@ -5,7 +5,7 @@
 
 use super::widgets::*;
 use super::{Ctx, Edit};
-use crate::blend::{AlphaLock, BlendMode};
+use crate::brush::blend::{AlphaLock, BlendMode};
 use crate::brush::mix::MixSpace;
 use crate::brush::preset::{BrushPreset, PickFrom, SmudgeKind};
 use crate::tool::Tool;

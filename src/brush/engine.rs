@@ -16,7 +16,7 @@ use super::program::BrushProgram;
 use super::source::PickupSource;
 use super::wet::Smudge;
 use crate::doc::Doc;
-use crate::gpu_readback::Collect;
+use crate::brush::readback::Collect;
 
 /// What turns the drawn samples of a stroke into pixels.
 pub(super) trait Engine {

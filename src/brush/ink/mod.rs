@@ -340,7 +340,7 @@ impl Engine for Dabs {
 
     /// Write finished GPU results into the document. If the device fails while collecting, the
     /// stroke ends there.
-    fn collect(&mut self, doc: &mut Doc, mode: crate::gpu_readback::Collect) -> bool {
+    fn collect(&mut self, doc: &mut Doc, mode: crate::brush::readback::Collect) -> bool {
         let Some(mut engine) = self.gpu.take() else { return false };
         let mut wrote = false;
         let result = engine.collect(mode, &mut |rect: &IRect, painted: &[u32], spans: &[u32]| {

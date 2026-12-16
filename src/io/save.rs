@@ -36,6 +36,42 @@ impl SaveInput for Snapshot {
     }
 }
 
+/// The real save reads this directly: composite and layers are built one at a time on the worker.
+impl SaveInput for SnapshotSource {
+    fn size(&self) -> (u32, u32) { self.dimensions() }
+    fn active(&self) -> usize { SnapshotSource::active(self) }
+    fn layer_count(&self) -> usize { SnapshotSource::layer_count(self) }
+    fn layer_props(&self, i: usize) -> (String, bool, bool, f32) { SnapshotSource::layer_props(self, i) }
+    fn check(&self) -> Result<(), String> {
+        let (w, h) = self.size();
+        if w == 0 || h == 0 || w > MAX_DIM || h > MAX_DIM {
+            return Err(format!("image size {w}x{h} is not supported (maximum {MAX_DIM}x{MAX_DIM})"));
+        }
+        self.validate()?;
+        let estimated = save_peak_bytes_estimate(w, h);
+        const MIN_SNAPSHOT_PREP_BYTES: usize = 2 * 1024 * 1024 * 1024;
+        let avail = available_memory_bytes();
+        let budget = avail
+            .map(|a| (a / 8 * 5) as usize)
+            .unwrap_or(MIN_SNAPSHOT_PREP_BYTES)
+            .max(MIN_SNAPSHOT_PREP_BYTES);
+        if estimated > budget {
+            const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+            return Err(format!(
+                "saving this canvas needs about {:.1} GiB of working memory (one layer at a time); the safe budget is {:.1} GiB with {:.1} GiB free. Close other programs, or merge or delete layers, and try again",
+                estimated as f64 / GIB,
+                budget as f64 / GIB,
+                avail.unwrap_or(0) as f64 / GIB,
+            ));
+        }
+        Ok(())
+    }
+    fn composite(&self) -> Result<Cow<'_, [u8]>, String> { self.composite_rgba().map(Cow::Owned) }
+    fn layer_rgba(&self, i: usize) -> Result<Option<Cow<'_, [u8]>>, String> {
+        SnapshotSource::layer_rgba(self, i).map(|v| v.map(Cow::Owned))
+    }
+}
+
 pub(super) fn validate_snapshot(snap: &Snapshot) -> Result<(), String> {
     let (w, h) = (snap.w, snap.h);
     if w == 0 || h == 0 || w > MAX_DIM || h > MAX_DIM {

@@ -14,7 +14,7 @@ use super::texture::TipShape;
 
 use super::dynamics::Dynamics;
 use super::mix::MixSpace;
-use crate::blend::{AlphaLock, BlendMode};
+use crate::brush::blend::{AlphaLock, BlendMode};
 use crate::tool::Tool;
 
 /// Distance between two stamps as a fraction of the brush size: the default, the smallest and the

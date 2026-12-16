@@ -49,7 +49,7 @@ use crate::pixel_buffer::{AlphaMode, ColorSpace, PixelBuffer, PixelLayout};
 use crate::raster::IRect;
 #[cfg(test)]
 use crate::raster::hull_rows;
-use crate::tool::{pixel, Ink};
+use crate::pixel::{pixel, Ink};
 use crate::select::Selection;
 use crate::geometry::Xf;
 use std::sync::Arc;
@@ -187,7 +187,7 @@ impl Doc {
     pub fn paper(w: i32, h: i32, (r, g, b): (u8, u8, u8)) -> Self {
         let mut doc = Doc::new(w, h);
         doc.begin_stroke();
-        doc.fill_rect(IRect { x0: 0, y0: 0, x1: w, y1: h }, crate::tool::pixel(r, g, b, 255));
+        doc.fill_rect(IRect { x0: 0, y0: 0, x1: w, y1: h }, crate::pixel::pixel(r, g, b, 255));
         doc.end_stroke();
         doc.undo.clear();
         doc.redo.clear();

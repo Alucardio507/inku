@@ -242,8 +242,6 @@ pub(super) struct Pipelines {
     pub(super) pixel_draw: wgpu::ComputePipeline,
 }
 
-pub(super) static PIPELINES: OnceLock<Option<Pipelines>> = OnceLock::new();
-
 pub(super) fn build_pipelines(device: &wgpu::Device) -> Option<Pipelines> {
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let make = |label: &str, source: &str| crate::gpu_util::compute_pipeline(device, label, source, "main");
@@ -282,14 +280,13 @@ pub(super) fn build_pipelines(device: &wgpu::Device) -> Option<Pipelines> {
     Some(pipelines)
 }
 
-pub(super) fn pipelines(context: &GpuContext) -> Option<&'static Pipelines> {
-    PIPELINES.get_or_init(|| build_pipelines(&context.device)).as_ref()
+/// This device's effect pipelines (built by the warm-up or on first use), None if they failed.
+pub(super) fn pipelines(context: &GpuContext) -> Option<std::sync::Arc<Pipelines>> {
+    context.part(|c| build_pipelines(&c.device))
 }
 
-/// Build the effect pipelines on the GPU init thread so the first effect never waits for a shader
-/// compile. Safe to call when the device is not ready (it does nothing).
-pub(crate) fn warm_up() {
-    if let Some(context) = gpu::shared_context() {
-        let _ = pipelines(&context);
-    }
+/// Build the effect pipelines on the GPU init thread (`gpu::on_ready`), so the first effect
+/// never waits for a shader compile.
+pub(crate) fn warm_up(context: &GpuContext) {
+    pipelines(context);
 }

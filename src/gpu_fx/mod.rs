@@ -184,7 +184,8 @@ fn run_mapped(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> O
     }
     let plan = plan_for(kind, p, w, h, px)?;
     let context = gpu::shared_context()?;
-    let pl = pipelines(&context)?;
+    let pipelines = pipelines(&context)?;
+    let pl = &*pipelines;
     let limits = context.device.limits();
     let binding_limit = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
     match plan {

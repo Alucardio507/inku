@@ -11,16 +11,16 @@ fn a_new_drawing_has_white_paper_and_a_drawing_layer() {
     let layers = stack.layers();
     assert_eq!((layers[0].name.as_str(), layers[1].name.as_str()), ("Layer 1", "Layer 2"));
     assert!(layers[1].selected, "drawing goes on the top layer");
-    assert_eq!(stack.pixel_at(10, 10), crate::tool::pixel(255, 255, 255, 255));
+    assert_eq!(stack.pixel_at(10, 10), crate::pixel::pixel(255, 255, 255, 255));
     stack.begin_stroke();
     stack.fill_rect(IRect { x0: 8, y0: 8, x1: 20, y1: 20 }, INK);
     assert!(stack.end_stroke());
     assert!(stack.undo());
     assert!(!stack.undo(), "the paper is not an undo step");
-    assert_eq!(stack.pixel_at(10, 10), crate::tool::pixel(255, 255, 255, 255));
+    assert_eq!(stack.pixel_at(10, 10), crate::pixel::pixel(255, 255, 255, 255));
     // Any paper colour, opaque.
     let tinted = LayerStack::with_paper(48, 48, (240, 230, 200));
-    assert_eq!(tinted.pixel_at(47, 47), crate::tool::pixel(240, 230, 200, 255));
+    assert_eq!(tinted.pixel_at(47, 47), crate::pixel::pixel(240, 230, 200, 255));
 }
 
 /// Undo and redo walk one history across all layers, whichever layer is selected.
@@ -66,12 +66,12 @@ fn resizing_the_canvas_moves_every_layer_and_undoes_in_one_step() {
 /// on it stays blank, and so does everything when edges are not to extend (Alt).
 #[test]
 fn resizing_extends_solid_edges() {
-    let paper = crate::tool::pixel(240, 230, 200, 255);
+    let paper = crate::pixel::pixel(240, 230, 200, 255);
     let mut stack = LayerStack::with_paper(300, 200, (240, 230, 200));
     // A dark opaque mark on the paper's right edge: that edge no longer extends.
     assert!(stack.select_layer(0));
     stack.begin_stroke();
-    let dark = crate::tool::pixel(0, 0, 0, 255);
+    let dark = crate::pixel::pixel(0, 0, 0, 255);
     stack.fill_rect(IRect { x0: 299, y0: 50, x1: 300, y1: 60 }, dark);
     assert!(stack.end_stroke());
     assert!(stack.resize_extends_edges(-40, -300, 400, 600));
@@ -204,7 +204,7 @@ fn the_bottom_layer_is_an_ordinary_layer() {
     let top = stack.add_layer();
     assert_eq!(top, 1);
     assert!(stack.select_layer(0), "the bottom layer must be selectable");
-    let mark = crate::tool::pixel(210, 40, 30, 255);
+    let mark = crate::pixel::pixel(210, 40, 30, 255);
     stack.begin_stroke();
     stack.fill_rect(IRect { x0: 8, y0: 8, x1: 20, y1: 20 }, mark);
     assert!(stack.end_stroke());
@@ -1128,7 +1128,7 @@ fn prepared_previews_match_writing_the_pixels() {
             let mut d = Doc::new(600, 520);
             d.begin_stroke();
             d.fill_rect(IRect { x0: 10, y0: 10, x1: 240, y1: 200 }, INK);
-            d.fill_rect(IRect { x0: 520, y0: 300, x1: 600, y1: 520 }, crate::tool::pixel(9, 80, 200, 255));
+            d.fill_rect(IRect { x0: 520, y0: 300, x1: 600, y1: 520 }, crate::pixel::pixel(9, 80, 200, 255));
             d.end_stroke();
             if selected {
                 assert!(d.add_lasso(&[(100.0, 50.0), (560.0, 80.0), (590.0, 500.0), (60.0, 400.0)]));

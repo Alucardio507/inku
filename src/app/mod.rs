@@ -193,6 +193,10 @@ pub(crate) fn build_ui(gtk_app: &gtk::Application) {
         settings::init();
     }
     log::set_enabled(settings::diagnostic_log()); // before the GPU thread starts, to catch its messages
+    // Every subsystem's GPU kernels compile on the device's init thread, before they are needed.
+    crate::gpu::on_ready(crate::brush::warm_up);
+    crate::gpu::on_ready(crate::gpu_mip::warm_up);
+    crate::gpu::on_ready(crate::gpu_fx::warm_up);
     crate::gpu::initialize_async();
     install_file_status_style();
     let canvas = InkCanvas::new();

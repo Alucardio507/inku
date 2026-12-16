@@ -9,7 +9,7 @@ use super::dynamics::Sample;
 use super::engine::{self, Engine};
 use super::path::{Path, PenSample};
 use super::source::PickupSource;
-use crate::{brush::program::BrushProgram, doc::Doc, gpu_readback::Collect};
+use crate::{brush::program::BrushProgram, doc::Doc, brush::readback::Collect};
 
 pub struct Stroke {
     style: BrushProgram,

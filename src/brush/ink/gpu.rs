@@ -7,7 +7,7 @@ impl Dabs {
     /// The device failed: write what did come back into the document and end the stroke there
     /// (later dabs draw nothing).
     pub(super) fn abandon_gpu(&mut self, doc: &mut Doc, mut engine: crate::brush::gpu_ink::GpuBrushEngine) {
-        let _ = engine.collect(crate::gpu_readback::Collect::All, &mut |rect: &IRect, painted: &[u32], spans: &[u32]| {
+        let _ = engine.collect(crate::brush::readback::Collect::All, &mut |rect: &IRect, painted: &[u32], spans: &[u32]| {
             write_back_spans(doc, rect, painted, spans);
         });
         crate::log::warn("GPU brush failed; the stroke ends here");

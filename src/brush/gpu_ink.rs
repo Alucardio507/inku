@@ -23,7 +23,7 @@
 //!     stroke is drawn; it only waits when the stroke ends (`Collect::All`) or when the GPU is
 //!     more than `MAX_IN_FLIGHT` submits behind. `INKU_BRUSH_SYNC=1` restores the blocking
 //!     behaviour.
-//!   * The readback has a budget (`gpu_readback::Dirty`, `READBACK_BYTES_PER_SEC`). Within it a
+//!   * The readback has a budget (`brush::readback::Dirty`, `READBACK_BYTES_PER_SEC`). Within it a
 //!     submit's results come back with it (`Results::Direct`). Past it (a brush that repaints
 //!     much of the canvas at every event: huge, or zoomed far out) submits only compute and
 //!     mark their tiles (`Held`); a later `Resolve` re-runs the pass with no dabs over the
@@ -45,7 +45,7 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::{
     gpu::{make_buffer, GpuContext},
-    gpu_readback::{async_readback_enabled, Collect, Dirty, Readbacks},
+    brush::readback::{async_readback_enabled, Collect, Dirty, Readbacks},
     gpu_util::compute_pipeline,
     raster::IRect,
 };
@@ -90,7 +90,7 @@ const BRUSH_MAIN_WGSL: &str = include_str!("gpu_ink/brush_main.wgsl");
 const MASK_WGSL: &str = include_str!("gpu_ink/mask.wgsl");
 
 fn brush_shader_source() -> String {
-    [BRUSH_HEAD_WGSL, COVERAGE_WGSL, TIP_WGSL, SAMPLING_WGSL, BLEND_WGSL, crate::blend::THRESHOLD_WGSL, BRUSH_MAIN_WGSL].concat()
+    [BRUSH_HEAD_WGSL, COVERAGE_WGSL, TIP_WGSL, SAMPLING_WGSL, BLEND_WGSL, crate::brush::blend::THRESHOLD_WGSL, BRUSH_MAIN_WGSL].concat()
 }
 
 /// The tip image and paper grain on the GPU (texture::sample_tip, tip::tip_at,
@@ -246,13 +246,22 @@ pub(crate) struct Pipelines {
 }
 
 impl Pipelines {
-    /// None if the brush shaders fail validation: the device is then not used at all.
-    pub(crate) fn new(device: &wgpu::Device, max_slots: u32) -> Option<Self> {
+    /// None if the brush shaders fail validation or the device's buffers are too small: strokes
+    /// then draw nothing.
+    fn new(ctx: &GpuContext) -> Option<Self> {
+        let device = &ctx.device;
+        let limits = device.limits();
+        let max_binding = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
+        let max_slots = (max_binding / SLOT_BYTES).min(1 << 20) as u32;
+        if max_slots < 4 {
+            crate::log::warn(format!("GPU brush storage limits too small ({max_binding} bytes): strokes draw nothing"));
+            return None;
+        }
         let validation_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let pipeline = compute_pipeline(device, "inku resident batched brush compute pipeline", &brush_shader_source(), "main");
         let mask_pipeline = compute_pipeline(device, "inku brush mask generator pipeline", &mask_shader_source(), "gen_mask");
         if pollster::block_on(validation_scope.pop()).is_some() {
-            crate::log::warn("GPU brush shader validation failed; using CPU brush engine");
+            crate::log::warn("GPU brush shader validation failed: strokes draw nothing");
             return None;
         }
         let layout = pipeline.get_bind_group_layout(0);
@@ -281,22 +290,27 @@ impl Pipelines {
     }
 }
 
-impl GpuContext {
+/// This device's brush kernels (built by the warm-up or on first use), None if they failed.
+pub(crate) fn kernels(ctx: &GpuContext) -> Option<Arc<Pipelines>> {
+    ctx.part(Pipelines::new)
+}
+
+impl Pipelines {
     /// The paper grain on the device (`texture::grain`, made with the pipelines).
     pub(crate) fn grain_buffer(&self) -> &wgpu::Buffer {
-        &self.brush.grain
+        &self.grain
     }
 
     /// The tip image of `shape` on the device (made once), or the empty buffer for the analytic
     /// shape (the binding must still be valid).
-    pub(crate) fn tip_buffer(&self, shape: crate::brush::texture::TipShape) -> Arc<wgpu::Buffer> {
-        let Some(img) = shape.image() else { return self.brush.dummy_mask.clone() };
-        let mut tips = self.brush.tips.lock().unwrap_or_else(|e| e.into_inner());
+    pub(crate) fn tip_buffer(&self, ctx: &GpuContext, shape: crate::brush::texture::TipShape) -> Arc<wgpu::Buffer> {
+        let Some(img) = shape.image() else { return self.dummy_mask.clone() };
+        let mut tips = self.tips.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, b)) = tips.iter().find(|(k, _)| *k == shape.index()) {
             return b.clone();
         }
         use wgpu::util::DeviceExt;
-        let buffer = Arc::new(self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let buffer = Arc::new(ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("inku brush tip image"),
             contents: img,
             usage: wgpu::BufferUsages::STORAGE,
@@ -307,12 +321,12 @@ impl GpuContext {
 
     /// The supersampled R8 mask for a shape, generated on the GPU the first time it is needed and
     /// cached across strokes. The generating dispatch is queued ahead of whatever uses the mask.
-    fn mask_buffer(&self, dim: u32, roundness: f64, hardness: f64) -> Option<Arc<wgpu::Buffer>> {
+    fn mask_buffer(&self, ctx: &GpuContext, dim: u32, roundness: f64, hardness: f64) -> Option<Arc<wgpu::Buffer>> {
         if dim == 0 || dim > MAX_MASK_DIM || !dim.is_multiple_of(2) {
             return None;
         }
         let key = (dim, roundness.to_bits(), hardness.to_bits());
-        let mut cache = self.brush.masks.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = self.masks.lock().unwrap_or_else(|e| e.into_inner());
         cache.tick += 1;
         let tick = cache.tick;
         if let Some(entry) = cache.entries.iter_mut().find(|e| e.key == key) {
@@ -321,27 +335,27 @@ impl GpuContext {
         }
 
         let texels = dim as u64 * dim as u64;
-        let buffer = Arc::new(make_buffer(&self.device, "inku GPU brush mask", texels, wgpu::BufferUsages::STORAGE));
+        let buffer = Arc::new(make_buffer(&ctx.device, "inku GPU brush mask", texels, wgpu::BufferUsages::STORAGE));
         let params = make_buffer(
-            &self.device,
+            &ctx.device,
             "inku GPU brush mask parameters",
             std::mem::size_of::<MaskParams>() as u64,
             wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         );
-        self.queue.write_buffer(
+        ctx.queue.write_buffer(
             &params,
             0,
             bytemuck::bytes_of(&MaskParams { info: [roundness as f32, hardness as f32, 0.0, 0.0], dims: [dim, 0, 0, 0] }),
         );
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let bind_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("inku brush mask generator bindings"),
-            layout: &self.brush.mask_layout,
+            layout: &self.mask_layout,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: params.as_entire_binding() },
             ],
         });
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        let mut encoder = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("inku brush mask generator encoder"),
         });
         {
@@ -349,11 +363,11 @@ impl GpuContext {
                 label: Some("inku brush mask generation"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&self.brush.mask_pipeline);
+            pass.set_pipeline(&self.mask_pipeline);
             pass.set_bind_group(0, &bind_group, &[]);
             pass.dispatch_workgroups(((texels / 4) as u32).div_ceil(64), 1, 1);
         }
-        self.queue.submit([encoder.finish()]);
+        ctx.queue.submit([encoder.finish()]);
 
         if cache.entries.len() >= MASK_CACHE_ENTRIES
             && let Some(oldest) = cache.entries.iter().enumerate().min_by_key(|(_, e)| e.used).map(|(i, _)| i) {
@@ -393,6 +407,8 @@ struct Submitted {
 
 pub(crate) struct GpuBrushEngine {
     context: Arc<GpuContext>,
+    /// The device's brush kernels (`kernels`).
+    kernels: Arc<Pipelines>,
     tiles_w: u32,
     /// Canvas tile -> resident slot (`NO_SLOT` when not uploaded yet).
     slot_of: Vec<u32>,
@@ -448,14 +464,14 @@ impl GpuBrushEngine {
         if count == 0 {
             return None;
         }
+        let kernels = kernels(&context)?;
         let device = &context.device;
-        let resident = context
-            .brush
+        let resident = kernels
             .pool
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take()
-            .unwrap_or_else(|| Resident::new(device, INITIAL_SLOTS.min(context.brush.max_slots)));
+            .unwrap_or_else(|| Resident::new(device, INITIAL_SLOTS.min(kernels.max_slots)));
         let table = make_buffer(
             device,
             "inku GPU tile table",
@@ -492,6 +508,7 @@ impl GpuBrushEngine {
         };
         Some(Self {
             context,
+            kernels,
             tiles_w,
             slot_of: vec![NO_SLOT; count],
             slot_tile: Vec::new(),
@@ -543,11 +560,11 @@ impl GpuBrushEngine {
     }
 
     fn grow(&mut self, needed: u32) -> Result<(), ()> {
-        if needed > self.context.brush.max_slots {
+        if needed > self.kernels.max_slots {
             return Err(());
         }
         let current = self.resident.as_ref().ok_or(())?.slots;
-        let target = current.saturating_mul(2).max(needed).min(self.context.brush.max_slots);
+        let target = current.saturating_mul(2).max(needed).min(self.kernels.max_slots);
         let fresh = Resident::new(&self.context.device, target);
         let used = self.slot_tile.len() as u64 * SLOT_BYTES;
         if used > 0 {
@@ -754,17 +771,17 @@ impl GpuBrushEngine {
         }
 
         let resident = self.resident.as_ref().ok_or(())?;
-        let tip = self.context.tip_buffer(style.shape);
+        let tip = self.kernels.tip_buffer(&self.context, style.shape);
         let mut bind_groups = Vec::with_capacity(group.len());
         for (k, chunk) in group.iter().enumerate() {
             let mask = if chunk.mask_dim > 0 {
-                self.context.mask_buffer(chunk.mask_dim as u32, style.roundness, style.hardness).ok_or(())?
+                self.kernels.mask_buffer(&self.context, chunk.mask_dim as u32, style.roundness, style.hardness).ok_or(())?
             } else {
-                self.context.brush.dummy_mask.clone()
+                self.kernels.dummy_mask.clone()
             };
             bind_groups.push(self.context.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("inku brush chunk bindings"),
-                layout: &self.context.brush.layout,
+                layout: &self.kernels.layout,
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: resident.alpha.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 1, resource: resident.base.as_entire_binding() },
@@ -777,7 +794,7 @@ impl GpuBrushEngine {
                     wgpu::BindGroupEntry { binding: 8, resource: self.params[k].as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 9, resource: self.flow_buffer.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 10, resource: tip.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 11, resource: self.context.brush.grain.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 11, resource: self.kernels.grain.as_entire_binding() },
                 ],
             }));
         }
@@ -797,7 +814,7 @@ impl GpuBrushEngine {
                 label: Some("inku resident batched brush raster and composite"),
                 timestamp_writes,
             });
-            pass.set_pipeline(&self.context.brush.pipeline);
+            pass.set_pipeline(&self.kernels.pipeline);
             for (k, chunk) in group.iter().enumerate() {
                 let (w, h) = chunk_size(chunk);
                 pass.set_bind_group(0, &bind_groups[k], &[]);
@@ -946,7 +963,7 @@ impl Drop for GpuBrushEngine {
             self.context.queue.submit([encoder.finish()]);
         }
         if resident.slots <= POOL_KEEP_SLOTS {
-            *self.context.brush.pool.lock().unwrap_or_else(|e| e.into_inner()) = Some(resident);
+            *self.kernels.pool.lock().unwrap_or_else(|e| e.into_inner()) = Some(resident);
         }
     }
 }

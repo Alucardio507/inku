@@ -1,11 +1,13 @@
 //! The shared compute device: one wgpu device and queue for the whole app, opened on a worker
-//! thread at start-up (`initialize_async`), with every subsystem's kernels built there too so no
-//! stroke or zoom ever waits for a shader compile: the brush (`brush::gpu_ink`), the Blend tool
-//! (`brush::gpu_wet`) and the canvas mip filters (`gpu_mip`). The GPU canvas and the layer effects
-//! use the same device.
+//! thread at start-up (`initialize_async`). It knows nothing of what runs on it: each subsystem
+//! keeps its kernels on the context (`GpuContext::part`, built on first use), and the app
+//! registers their warm-ups (`on_ready`) so they compile on the init thread, before any stroke or
+//! zoom needs them.
 
 use std::{
-    sync::{Arc, Mutex, OnceLock},
+    any::{Any, TypeId},
+    collections::HashMap,
+    sync::{Arc, Mutex, OnceLock, RwLock},
     thread,
 };
 
@@ -20,6 +22,8 @@ enum InitState {
 }
 
 static GPU_STATE: OnceLock<Mutex<InitState>> = OnceLock::new();
+/// Warm-ups waiting for the device (`on_ready`); `None` once it opened and they ran.
+static READY_HOOKS: Mutex<Option<Vec<fn(&GpuContext)>>> = Mutex::new(Some(Vec::new()));
 static GPU_CONTEXT: OnceLock<Mutex<Option<Arc<GpuContext>>>> = OnceLock::new();
 
 fn state() -> &'static Mutex<InitState> {
@@ -51,15 +55,37 @@ pub(crate) fn initialize_async() {
             let created = GpuContext::create().map(Arc::new);
             if let Some(context) = created {
                 *context_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(context);
+                // The warm-ups run before the device is announced ready: nothing waiting for it
+                // starts until its kernels are built (no shader compile under the first frames).
+                let hooks = READY_HOOKS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+                if let Some(context) = shared_context() {
+                    for hook in hooks {
+                        hook(&context);
+                    }
+                }
                 *state().lock().unwrap_or_else(|e| e.into_inner()) = InitState::Ready;
-                // Compile the layer-effect shaders now, off the UI thread.
-                crate::gpu_fx::warm_up();
             } else {
                 *state().lock().unwrap_or_else(|e| e.into_inner()) = InitState::Failed;
             }
         });
     if spawned.is_err() {
         *state().lock().unwrap_or_else(|e| e.into_inner()) = InitState::Failed;
+    }
+}
+
+/// Run `hook` with the device once it is open: on the init thread before the device counts as
+/// ready, or on this one if it already does. For warm-ups (building a subsystem's `part` early);
+/// never needed for correctness.
+pub(crate) fn on_ready(hook: fn(&GpuContext)) {
+    {
+        let mut hooks = READY_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(waiting) = hooks.as_mut() {
+            waiting.push(hook);
+            return;
+        }
+    }
+    if let Some(context) = shared_context() {
+        hook(&context);
     }
 }
 
@@ -98,12 +124,8 @@ pub(crate) struct GpuContext {
     pub(crate) instance: wgpu::Instance,
     pub(crate) device: wgpu::Device,
     pub(crate) queue: wgpu::Queue,
-    /// The brush kernels and what strokes share (see `brush::gpu_ink`).
-    pub(crate) brush: crate::brush::gpu_ink::Pipelines,
-    /// The Blend tool's compute pipelines (None if they failed to build: Blend strokes draw nothing).
-    pub(crate) smudge: Option<crate::brush::gpu_wet::Pipelines>,
-    /// The canvas mip filters (see `gpu_mip`).
-    pub(crate) mips: crate::gpu_mip::Pipelines,
+    /// Each subsystem's kernels on this device, by type (see `part`).
+    parts: RwLock<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
     /// The adapter and its backend ("AMD Radeon ... (Vulkan)"): the brush tests' golden pictures
     /// are exact on the device that recorded them.
     #[cfg(test)]
@@ -149,9 +171,22 @@ fn open_with_sync_fd(adapter: &wgpu::Adapter, descriptor: &wgpu::DeviceDescripto
 }
 
 impl GpuContext {
+    /// A subsystem's state on this device (its pipelines and caches), one per type `T`: made by
+    /// `make` on first use (other threads asking meanwhile wait for it), then shared. `None` if
+    /// `make` gave none (shaders that failed to validate): asked again, it stays `None`.
+    pub(crate) fn part<T: Send + Sync + 'static>(&self, make: impl FnOnce(&GpuContext) -> Option<T>) -> Option<Arc<T>> {
+        let known = self.parts.read().unwrap_or_else(|e| e.into_inner()).get(&TypeId::of::<T>()).cloned();
+        let slot = known.unwrap_or_else(|| {
+            let mut parts = self.parts.write().unwrap_or_else(|e| e.into_inner());
+            parts.entry(TypeId::of::<T>()).or_insert_with(|| Arc::new(OnceLock::<Option<Arc<T>>>::new())).clone()
+        });
+        let slot = slot.downcast::<OnceLock<Option<Arc<T>>>>().expect("a part slot holds its own type");
+        slot.get_or_init(|| make(self).map(Arc::new)).clone()
+    }
+
     fn create() -> Option<Self> {
         if !cfg!(target_endian = "little") {
-            crate::log::warn("GPU brush disabled: packed document pixels require little-endian storage");
+            crate::log::warn("GPU disabled: packed document pixels require little-endian storage (strokes draw nothing)");
             return None;
         }
 
@@ -165,7 +200,7 @@ impl GpuContext {
         })) {
             Ok(adapter) => adapter,
             Err(error) => {
-                crate::log::warn(format!("GPU brush unavailable ({error}); using CPU brush engine"));
+                crate::log::warn(format!("no GPU adapter ({error}): strokes draw nothing"));
                 return None;
             }
         };
@@ -176,16 +211,11 @@ impl GpuContext {
         }
         // Ask for everything the adapter offers: resident stroke tiles want big storage bindings.
         let adapter_limits = adapter.limits();
-        let max_binding = (adapter_limits.max_storage_buffer_binding_size as u64).min(adapter_limits.max_buffer_size as u64);
-        let max_slots = (max_binding / crate::brush::gpu_ink::SLOT_BYTES).min(1 << 20) as u32;
-        if max_slots < 4 {
-            crate::log::warn(format!("GPU brush storage limits too small ({max_binding} bytes); using CPU brush engine"));
-            return None;
-        }
+        let max_binding = adapter_limits.max_storage_buffer_binding_size.min(adapter_limits.max_buffer_size);
         // Timestamp queries are optional: they only feed the performance overlay's "exec" figure.
         let timestamps = adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
         let descriptor = wgpu::DeviceDescriptor {
-            label: Some("inku brush compute device"),
+            label: Some("inku compute device"),
             required_features: if timestamps { wgpu::Features::TIMESTAMP_QUERY } else { wgpu::Features::empty() },
             required_limits: adapter_limits,
             ..Default::default()
@@ -197,7 +227,7 @@ impl GpuContext {
         let ((device, queue), sync_fd) = match opened {
             Ok(opened) => opened,
             Err(error) => {
-                crate::log::warn(format!("GPU brush device request failed ({error}); using CPU brush engine"));
+                crate::log::warn(format!("GPU device request failed ({error}): strokes draw nothing"));
                 return None;
             }
         };
@@ -208,18 +238,13 @@ impl GpuContext {
         device.on_uncaptured_error(Arc::new(|error: wgpu::Error| {
             crate::log::error(format!("GPU error outside any check (the app carries on): {error}"));
         }));
-        let brush = crate::brush::gpu_ink::Pipelines::new(&device, max_slots)?;
-        let mips = crate::gpu_mip::Pipelines::new(&device);
-        // Built here, on the init thread, so the first Blend stroke never waits for a shader compile.
-        let smudge = crate::brush::gpu_wet::Pipelines::new(&device);
-        crate::log::info(format!("GPU brush compute ready: {} ({:?}, {:?}), driver {} {}, max storage binding {} MB, up to {} resident tiles, GPU timing {}",
+        crate::log::info(format!("GPU compute ready: {} ({:?}, {:?}), driver {} {}, max storage binding {} MB, GPU timing {}",
             info.name,
             info.device_type,
             info.backend,
             info.driver,
             info.driver_info,
             max_binding >> 20,
-            max_slots,
             if timestamps { "on" } else { "unavailable" }
         ));
         crate::perf::set_gpu_info(format!("{} · {:?}", info.name, info.backend));
@@ -227,9 +252,7 @@ impl GpuContext {
             instance,
             device,
             queue,
-            brush,
-            smudge,
-            mips,
+            parts: RwLock::new(HashMap::new()),
             #[cfg(test)]
             adapter: format!("{} ({:?})", info.name, info.backend),
             timestamps,

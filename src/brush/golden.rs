@@ -19,11 +19,12 @@
 
 use super::dynamics::{Curve, Input, Inputs, Points, Sensor};
 use super::mix::MixSpace;
-use crate::blend::{AlphaLock, BlendMode};
+use crate::brush::blend::{AlphaLock, BlendMode};
 use crate::doc::Doc;
 use crate::raster::IRect;
 use super::Stroke;
-use crate::tool::{default_settings, pixel, Tool};
+use crate::pixel::pixel;
+use crate::tool::{default_settings, Tool};
 use super::preset::{BrushDirection, BrushPreset, Grain, SmudgeKind, Wet};
 use super::texture::TipShape;
 

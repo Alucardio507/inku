@@ -34,9 +34,9 @@ fn large_long_brushes_sample_canvas_less_often() {
 #[test]
 fn blend_tool_smears_colour_from_the_active_layer() {
     let mut d = Doc::new(120, 80);
-    let red = crate::tool::pixel(240, 30, 20, 255);
-    let blue = crate::tool::pixel(20, 40, 240, 255);
-    let green = crate::tool::pixel(20, 220, 50, 255);
+    let red = crate::pixel::pixel(240, 30, 20, 255);
+    let blue = crate::pixel::pixel(20, 40, 240, 255);
+    let green = crate::pixel::pixel(20, 220, 50, 255);
     d.fill_rect(IRect { x0: 10, y0: 10, x1: 48, y1: 70 }, red);
     d.fill_rect(IRect { x0: 48, y0: 10, x1: 110, y1: 70 }, blue);
     // Preserve detail inside the first brush footprint: picking up colour must not itself
@@ -58,7 +58,7 @@ fn blend_tool_smears_colour_from_the_active_layer() {
 #[test]
 fn blend_drags_the_picked_up_picture_along() {
     let mut d = Doc::new(200, 80);
-    let red = crate::tool::pixel(240, 30, 20, 255);
+    let red = crate::pixel::pixel(240, 30, 20, 255);
     d.fill_rect(IRect { x0: 20, y0: 10, x1: 70, y1: 70 }, red);
     let mut s = Stroke::new(Tool::Blend.style());
     d.begin_stroke();
@@ -76,7 +76,7 @@ fn blend_drags_the_picked_up_picture_along() {
 fn a_weaker_blend_moves_less_paint() {
     let alpha_at_100 = |strength: f64| {
         let mut d = Doc::new(200, 80);
-        d.fill_rect(IRect { x0: 20, y0: 10, x1: 70, y1: 70 }, crate::tool::pixel(240, 30, 20, 255));
+        d.fill_rect(IRect { x0: 20, y0: 10, x1: 70, y1: 70 }, crate::pixel::pixel(240, 30, 20, 255));
         let mut s = Stroke::new(Tool::Blend.style().with_opacity(strength));
         d.begin_stroke();
         s.add(&mut d, 45.0, 40.0, 1.0);
@@ -90,7 +90,7 @@ fn a_weaker_blend_moves_less_paint() {
 #[test]
 fn a_blend_click_without_moving_changes_nothing() {
     let mut d = Doc::new(100, 60);
-    d.fill_rect(IRect { x0: 10, y0: 10, x1: 50, y1: 50 }, crate::tool::pixel(10, 200, 30, 255));
+    d.fill_rect(IRect { x0: 10, y0: 10, x1: 50, y1: 50 }, crate::pixel::pixel(10, 200, 30, 255));
     let before: Vec<u32> = (0..100).map(|x| d.pixel_at(x, 30)).collect();
     let mut s = Stroke::new(Tool::Blend.style());
     d.begin_stroke();
@@ -104,8 +104,8 @@ fn a_blend_click_without_moving_changes_nothing() {
 #[test]
 fn blend_moves_its_carried_picture_at_fractional_positions() {
     let mut d = Doc::new(200, 80);
-    let red = crate::tool::pixel(240, 30, 20, 255);
-    let blue = crate::tool::pixel(20, 40, 240, 255);
+    let red = crate::pixel::pixel(240, 30, 20, 255);
+    let blue = crate::pixel::pixel(20, 40, 240, 255);
     d.fill_rect(IRect { x0: 20, y0: 10, x1: 70, y1: 70 }, red);
     d.fill_rect(IRect { x0: 70, y0: 10, x1: 180, y1: 70 }, blue);
     let mut s = Stroke::new(Tool::Blend.style());
@@ -136,7 +136,7 @@ fn wet_pen(f: impl Fn(&mut BrushPreset)) -> BrushProgram {
 
 fn white(w: i32, h: i32) -> Doc {
     let mut d = Doc::new(w, h);
-    d.fill_rect(IRect { x0: 0, y0: 0, x1: w, y1: h }, crate::tool::pixel(255, 255, 255, 255));
+    d.fill_rect(IRect { x0: 0, y0: 0, x1: w, y1: h }, crate::pixel::pixel(255, 255, 255, 255));
     d
 }
 
@@ -147,12 +147,12 @@ fn wet_readback_may_lag_or_wait_without_changing_the_picture() {
     // at the end, or held for a while and let go in turns.
     let paint = |back: u8| {
         let mut d = Doc::new(768, 600);
-        d.fill_rect(IRect { x0: 0, y0: 0, x1: 300, y1: 600 }, crate::tool::pixel(240, 30, 20, 255));
-        d.fill_rect(IRect { x0: 300, y0: 0, x1: 768, y1: 600 }, crate::tool::pixel(20, 40, 240, 255));
-        d.fill_rect(IRect { x0: 0, y0: 500, x1: 768, y1: 520 }, crate::tool::pixel(250, 250, 250, 255));
+        d.fill_rect(IRect { x0: 0, y0: 0, x1: 300, y1: 600 }, crate::pixel::pixel(240, 30, 20, 255));
+        d.fill_rect(IRect { x0: 300, y0: 0, x1: 768, y1: 600 }, crate::pixel::pixel(20, 40, 240, 255));
+        d.fill_rect(IRect { x0: 0, y0: 500, x1: 768, y1: 520 }, crate::pixel::pixel(250, 250, 250, 255));
         let mut s = Stroke::new(wet_pen(|o| o.wet.length = 0.6));
         d.begin_stroke();
-        crate::gpu_readback::HOLD_READBACKS.set(back == 2);
+        crate::brush::readback::HOLD_READBACKS.set(back == 2);
         let path: Vec<(f64, f64)> = (0..=60)
             .map(|i| (60.0, 60.0 + 8.0 * i as f64))
             .chain((0..=80).map(|i| (60.0 + 8.0 * i as f64, 540.0)))
@@ -166,14 +166,14 @@ fn wet_readback_may_lag_or_wait_without_changing_the_picture() {
             match back {
                 0 => s.finish(&mut d),
                 3 => {
-                    crate::gpu_readback::HOLD_READBACKS.set(i % 30 < 20);
+                    crate::brush::readback::HOLD_READBACKS.set(i % 30 < 20);
                     s.poll(&mut d);
                 }
                 _ => {}
             }
         }
         s.finish(&mut d);
-        crate::gpu_readback::HOLD_READBACKS.set(false);
+        crate::brush::readback::HOLD_READBACKS.set(false);
         assert!(!s.has_pending(), "finish leaves nothing in flight");
         assert!(d.end_stroke());
         d
@@ -205,7 +205,7 @@ fn a_wet_pen_paints_where_it_touches_down() {
 fn a_wet_eraser_thins_and_smears_paint() {
     // Black on the left half of a white layer; a wet eraser dragged from black into white.
     let mut d = white(200, 60);
-    d.fill_rect(IRect { x0: 0, y0: 0, x1: 100, y1: 60 }, crate::tool::pixel(0, 0, 0, 255));
+    d.fill_rect(IRect { x0: 0, y0: 0, x1: 100, y1: 60 }, crate::pixel::pixel(0, 0, 0, 255));
     let preset = BrushPreset::for_tool(Tool::Eraser).with(|o| {
         o.tip.roundness = 1.0;
         o.tip.hardness = 0.6;
@@ -225,7 +225,7 @@ fn a_wet_eraser_thins_and_smears_paint() {
     assert!(a(60) < 200, "erased where it touched down: {:?}", d.pixel_at(60, 30).to_ne_bytes());
     let [r, _, _, _] = d.pixel_at(120, 30).to_ne_bytes();
     assert!(r < 250 || a(120) < 255, "black carried (or blank) into the white: {:?}", d.pixel_at(120, 30).to_ne_bytes());
-    assert_eq!(d.pixel_at(190, 30), crate::tool::pixel(255, 255, 255, 255), "untouched beyond the stroke");
+    assert_eq!(d.pixel_at(190, 30), crate::pixel::pixel(255, 255, 255, 255), "untouched beyond the stroke");
 }
 
 #[test]
@@ -258,7 +258,7 @@ fn motion_blur_smears_only_along_the_stroke() {
     // and down, the motion blur keeps it a line.
     let spread = |motion: bool| {
         let mut d = white(200, 80);
-        d.fill_rect(IRect { x0: 0, y0: 39, x1: 200, y1: 41 }, crate::tool::pixel(0, 0, 0, 255));
+        d.fill_rect(IRect { x0: 0, y0: 39, x1: 200, y1: 41 }, crate::pixel::pixel(0, 0, 0, 255));
         let st = blend_style(BrushPreset::default().with(|o| {
             o.wet.kind = SmudgeKind::Soften;
             o.wet.blur = 0.15;
@@ -285,9 +285,9 @@ fn motion_blur_smears_only_along_the_stroke() {
 /// translucent green layer over that.
 fn layered(top: bool) -> crate::doc::LayerStack {
     let mut stack = crate::doc::LayerStack::new(400, 120);
-    stack.fill_rect(IRect { x0: 0, y0: 0, x1: 200, y1: 120 }, crate::tool::pixel(240, 30, 20, 255));
-    stack.fill_rect(IRect { x0: 200, y0: 0, x1: 400, y1: 120 }, crate::tool::pixel(20, 40, 240, 255));
-    stack.fill_rect(IRect { x0: 120, y0: 30, x1: 150, y1: 80 }, crate::tool::pixel(240, 220, 30, 255));
+    stack.fill_rect(IRect { x0: 0, y0: 0, x1: 200, y1: 120 }, crate::pixel::pixel(240, 30, 20, 255));
+    stack.fill_rect(IRect { x0: 200, y0: 0, x1: 400, y1: 120 }, crate::pixel::pixel(20, 40, 240, 255));
+    stack.fill_rect(IRect { x0: 120, y0: 30, x1: 150, y1: 80 }, crate::pixel::pixel(240, 220, 30, 255));
     stack.add_layer();
     if top {
         stack.add_layer();
@@ -362,7 +362,7 @@ fn blending_on_an_empty_layer_picks_up_the_layers_below() {
     // ...and the layer below is as it was.
     let mut untouched = below;
     untouched.select_layer(0);
-    assert_eq!(Doc::pixel_at(&untouched, 215, 60), crate::tool::pixel(20, 40, 240, 255));
+    assert_eq!(Doc::pixel_at(&untouched, 215, 60), crate::pixel::pixel(20, 40, 240, 255));
     // Every kind picks up from below (Soften blurs what is seen).
     for kind in [SmudgeKind::Mix, SmudgeKind::Soften] {
         let st = blend_layered(false, PickFrom::Below, kind, MixSpace::Standard);
@@ -375,7 +375,7 @@ fn a_big_blend_smears_the_picture() {
     // A brush far past the grid's size (cells of 3 px).
     let paint = || {
         let mut d = red_and_blue(1400, 700);
-        d.fill_rect(IRect { x0: 500, y0: 0, x1: 560, y1: 80 }, crate::tool::pixel(240, 220, 30, 255));
+        d.fill_rect(IRect { x0: 500, y0: 0, x1: 560, y1: 80 }, crate::pixel::pixel(240, 220, 30, 255));
         let mut style = blend_style(BrushPreset::default().with(|o| o.wet.length = 0.6));
         (style.default_width, style.min_width, style.max_width) = (1000.0, 1000.0, 1000.0);
         let mut s = Stroke::new(style);
@@ -435,8 +435,8 @@ fn a_smear_that_turns_keeps_its_paint_where_it_was() {
 
 fn red_and_blue(w: i32, edge: i32) -> Doc {
     let mut d = Doc::new(w, 80);
-    d.fill_rect(IRect { x0: 0, y0: 0, x1: edge, y1: 80 }, crate::tool::pixel(240, 30, 20, 255));
-    d.fill_rect(IRect { x0: edge, y0: 0, x1: w, y1: 80 }, crate::tool::pixel(20, 40, 240, 255));
+    d.fill_rect(IRect { x0: 0, y0: 0, x1: edge, y1: 80 }, crate::pixel::pixel(240, 30, 20, 255));
+    d.fill_rect(IRect { x0: edge, y0: 0, x1: w, y1: 80 }, crate::pixel::pixel(20, 40, 240, 255));
     d
 }
 
@@ -494,8 +494,8 @@ const MIN_OPACITY_FOR_TEST: f64 = 0.05;
 #[test]
 fn soften_blurs_a_hard_edge() {
     let mut d = Doc::new(200, 80);
-    d.fill_rect(IRect { x0: 0, y0: 0, x1: 200, y1: 80 }, crate::tool::pixel(255, 255, 255, 255));
-    d.fill_rect(IRect { x0: 0, y0: 0, x1: 100, y1: 80 }, crate::tool::pixel(0, 0, 0, 255));
+    d.fill_rect(IRect { x0: 0, y0: 0, x1: 200, y1: 80 }, crate::pixel::pixel(255, 255, 255, 255));
+    d.fill_rect(IRect { x0: 0, y0: 0, x1: 100, y1: 80 }, crate::pixel::pixel(0, 0, 0, 255));
     let mut s = Stroke::new(blend_style(BrushPreset::default().with(|o| o.wet.kind = SmudgeKind::Soften)));
     d.begin_stroke();
     s.add(&mut d, 70.0, 40.0, 1.0);
@@ -518,8 +518,8 @@ fn a_blend_scales_with_the_brush_size() {
     let blended_width = |kind: SmudgeKind, k: i32| -> f64 {
         let (w, h) = (600 * k, 160 * k);
         let mut d = Doc::new(w, h);
-        d.fill_rect(IRect { x0: 0, y0: 0, x1: w, y1: h }, crate::tool::pixel(255, 255, 255, 255));
-        d.fill_rect(IRect { x0: 0, y0: 0, x1: 300 * k, y1: h }, crate::tool::pixel(0, 0, 0, 255));
+        d.fill_rect(IRect { x0: 0, y0: 0, x1: w, y1: h }, crate::pixel::pixel(255, 255, 255, 255));
+        d.fill_rect(IRect { x0: 0, y0: 0, x1: 300 * k, y1: h }, crate::pixel::pixel(0, 0, 0, 255));
         let mut style = blend_style(BrushPreset::default().with(|o| o.wet.kind = kind));
         style.default_width = 100.0 * k as f64;
         style.min_width = style.default_width;
@@ -594,7 +594,7 @@ fn a_smudge_stays_inside_the_selection() {
         s.add(&mut d, 70.0 + i as f64, 40.0, 1.0);
     }
     d.end_stroke();
-    assert_eq!(d.pixel_at(150, 40), crate::tool::pixel(20, 40, 240, 255), "outside the selection nothing moved");
+    assert_eq!(d.pixel_at(150, 40), crate::pixel::pixel(20, 40, 240, 255), "outside the selection nothing moved");
 }
 
 #[test]
@@ -603,7 +603,7 @@ fn blending_a_flat_colour_changes_nothing() {
     for kind in [SmudgeKind::Smear, SmudgeKind::Mix, SmudgeKind::Soften] {
         for space in MixSpace::ALL {
             let mut d = Doc::new(160, 80);
-            let c = crate::tool::pixel(100, 150, 200, 255);
+            let c = crate::pixel::pixel(100, 150, 200, 255);
             d.fill_rect(IRect { x0: 0, y0: 0, x1: 160, y1: 80 }, c);
             let mut s = Stroke::new(blend_style(BrushPreset::default().with(|o| { o.wet.kind = kind; o.wet.mix_space = space })).with_opacity(0.3));
             d.begin_stroke();
@@ -623,7 +623,7 @@ fn a_smear_follows_what_it_passes_not_only_where_it_started() {
     // Three bands. A brush that keeps the colour it started on would still be painting red at
     // the far end; this one has long since picked up the green it has been moving through.
     let mut d = Doc::new(320, 80);
-    let bands = [(0, 100, crate::tool::pixel(240, 30, 20, 255)), (100, 200, crate::tool::pixel(20, 40, 240, 255)), (200, 320, crate::tool::pixel(20, 220, 50, 255))];
+    let bands = [(0, 100, crate::pixel::pixel(240, 30, 20, 255)), (100, 200, crate::pixel::pixel(20, 40, 240, 255)), (200, 320, crate::pixel::pixel(20, 220, 50, 255))];
     for (x0, x1, c) in bands {
         d.fill_rect(IRect { x0, y0: 0, x1, y1: 80 }, c);
     }
@@ -684,14 +684,14 @@ fn blend_showcase() {
     let bands = [(230, 40, 40), (245, 150, 30), (250, 225, 50), (60, 180, 80), (40, 90, 220), (140, 60, 190), (245, 245, 240), (25, 25, 30)];
     let bw = w / bands.len() as i32;
     for (i, &(r, g, b)) in bands.iter().enumerate() {
-        d.fill_rect(IRect { x0: i as i32 * bw, y0: 0, x1: (i as i32 + 1) * bw, y1: h }, crate::tool::pixel(r, g, b, 255));
+        d.fill_rect(IRect { x0: i as i32 * bw, y0: 0, x1: (i as i32 + 1) * bw, y1: h }, crate::pixel::pixel(r, g, b, 255));
     }
     // Fine detail: thin dark lines and small light dots.
     for k in 0..(w / 62) {
-        d.fill_rect(IRect { x0: k * 62 + 30, y0: 0, x1: k * 62 + 33, y1: h }, crate::tool::pixel(15, 15, 20, 255));
+        d.fill_rect(IRect { x0: k * 62 + 30, y0: 0, x1: k * 62 + 33, y1: h }, crate::pixel::pixel(15, 15, 20, 255));
     }
     for k in 0..(h / 95) {
-        d.fill_rect(IRect { x0: 0, y0: k * 95 + 20, x1: w, y1: k * 95 + 22 }, crate::tool::pixel(250, 250, 250, 255));
+        d.fill_rect(IRect { x0: 0, y0: k * 95 + 20, x1: w, y1: k * 95 + 22 }, crate::pixel::pixel(250, 250, 250, 255));
     }
     let rows: Vec<BrushPreset> = showcase_rows();
     for (row, opts) in rows.iter().enumerate() {
@@ -729,11 +729,11 @@ fn alpha_lock_keeps_the_layer_shape_wet() {
     // stroke across all three change colours but never an alpha.
     let start = || {
         let mut d = Doc::new(240, 60);
-        d.fill_rect(IRect { x0: 0, y0: 0, x1: 100, y1: 60 }, crate::tool::pixel(240, 30, 20, 255));
-        d.fill_rect(IRect { x0: 100, y0: 0, x1: 160, y1: 60 }, crate::tool::pixel(10, 20, 60, 128));
+        d.fill_rect(IRect { x0: 0, y0: 0, x1: 100, y1: 60 }, crate::pixel::pixel(240, 30, 20, 255));
+        d.fill_rect(IRect { x0: 100, y0: 0, x1: 160, y1: 60 }, crate::pixel::pixel(10, 20, 60, 128));
         d
     };
-    let lock = |o: &mut BrushPreset| o.ink.alpha_lock = crate::blend::AlphaLock::On;
+    let lock = |o: &mut BrushPreset| o.ink.alpha_lock = crate::brush::blend::AlphaLock::On;
     let styles = [wet_pen(lock), blend_style(BrushPreset::default().with(lock))];
     {
         for (which, style) in ["wet pen", "blend"].iter().zip(&styles) {

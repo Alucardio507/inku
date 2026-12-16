@@ -135,7 +135,7 @@ impl Presets {
             me.delete.connect_clicked(move |_| {
                 let Some(me) = weak.upgrade() else { return };
                 let Some(name) = me.user_name() else { return };
-                if let Some(lib) = Library::for_tool(me.tool.get())
+                if let Some(lib) = user_library(me.tool.get())
                     && let Err(e) = lib.remove(&name) {
                         crate::log::warn(format!("could not delete brush preset {name}: {e}"));
                     }
@@ -154,7 +154,7 @@ impl Presets {
 
     /// Read the user's presets again and rebuild the list.
     fn reload(&self) {
-        *self.user.borrow_mut() = Library::for_tool(self.tool.get()).map(|l| l.list()).unwrap_or_default();
+        *self.user.borrow_mut() = user_library(self.tool.get()).map(|l| l.list()).unwrap_or_default();
         let mut items = Vec::new();
         for (grid, list) in [(&self.builtin_grid, &self.builtins), (&self.user_grid, &self.user)] {
             while let Some(child) = grid.first_child() {
@@ -275,7 +275,7 @@ impl Presets {
                 if name.is_empty() {
                     return;
                 }
-                match Library::for_tool(tool).map(|l| l.save(&name, &preset)) {
+                match user_library(tool).map(|l| l.save(&name, &preset)) {
                     Some(Ok(())) => {}
                     Some(Err(e)) => crate::log::warn(format!("could not save brush preset {name}: {e}")),
                     None => crate::log::warn("no data folder to save brush presets in"),
@@ -292,4 +292,9 @@ impl Presets {
             entry.grab_focus();
         });
     }
+}
+
+/// The user's presets of `tool`, in inku's data folder.
+fn user_library(tool: Tool) -> Option<Library> {
+    crate::settings::data_dir().map(|dir| Library::for_tool(&dir, tool))
 }

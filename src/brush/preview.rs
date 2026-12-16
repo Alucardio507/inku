@@ -8,10 +8,11 @@
 //! are drawn over colour bands, so what they do shows; plain ink over white paper. Drawn by the
 //! same engines as the canvas (the GPU's when it is ready), the whole stroke as one batch.
 
-use crate::blend::{AlphaLock, BlendMode};
+use crate::brush::blend::{AlphaLock, BlendMode};
 use crate::doc::Doc;
 use crate::raster::IRect;
-use crate::tool::{pixel, Tool};
+use crate::pixel::pixel;
+use crate::tool::Tool;
 
 use super::path::PenSample;
 use super::preset::BrushPreset;
@@ -73,7 +74,7 @@ fn paper(w: i32, h: i32, tool: Tool, p: &BrushPreset) -> Doc {
 }
 
 /// The preview of `preset` on `tool`, `w` x `h` pixels, premultiplied RGBA words as the document
-/// stores them (`tool::pixel`). The brush is `size` pixels wide at full pressure.
+/// stores them (`pixel::pixel`). The brush is `size` pixels wide at full pressure.
 pub fn render(tool: Tool, preset: &BrushPreset, w: i32, h: i32, size: f64) -> Vec<u32> {
     let (w, h) = (w.max(8), h.max(8));
     let mut doc = paper(w, h, tool, preset);

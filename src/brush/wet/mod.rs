@@ -51,7 +51,7 @@ use super::mix::MixSpace;
 use super::source::PickupSource;
 use super::preset::BrushDirection;
 use std::sync::Arc;
-use crate::blend::AlphaLock;
+use crate::brush::blend::AlphaLock;
 use super::dynamics::Sample;
 use super::engine::{gpu_allowed, Engine, MAX_STAMPS_PER_SEGMENT};
 use super::tip::*;
@@ -401,7 +401,7 @@ impl Engine for Smudge {
         self.pos = (x, y);
     }
 
-    fn collect(&mut self, doc: &mut Doc, mode: crate::gpu_readback::Collect) -> bool {
+    fn collect(&mut self, doc: &mut Doc, mode: crate::brush::readback::Collect) -> bool {
         self.collect_gpu(doc, mode)
     }
 

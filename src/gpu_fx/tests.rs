@@ -417,7 +417,8 @@ fn map_blur_is_the_cpus_to_the_bit() {
     assert_eq!(crate::effects::gaussian_boxes(1.0), [0, 0, 1]);
     let cpu = crate::effects::tests_gauss_f32(&map, w, h, 1.0);
     let context = gpu::shared_context().unwrap();
-    let pl = pipelines(&context).unwrap();
+    let pipelines = pipelines(&context).unwrap();
+    let pl = &*pipelines;
     let device = &context.device;
     let bytes = (w * h * 4) as u64;
     let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;

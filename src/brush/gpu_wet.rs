@@ -16,7 +16,7 @@
 //!     parameter table, so the CPU never talks to the GPU between two stamps.
 //!   * At most one synchronisation per submit: the union rectangle the stamps touched is gathered
 //!     into a linear buffer together with a per-row span of changed pixels, and only that comes
-//!     back. Past the readback budget (`gpu_readback::Dirty`) a submit only marks its tiles, and
+//!     back. Past the readback budget (`brush::readback::Dirty`) a submit only marks its tiles, and
 //!     `read_back` later gathers the changed tiles with the rows changed since the last readback
 //!     (a second span table the stamps keep), each once for all those events. The document
 //!     stays the authoritative, undoable store: spans are written with `Doc::write_row`.
@@ -33,9 +33,9 @@ use crate::{
     doc::Doc,
     brush::gpu_ink::{BrushOutput, OutputChunk},
     gpu::GpuContext,
-    gpu_readback::Collect,
-    gpu_readback::Dirty,
-    gpu_readback::Readbacks,
+    brush::readback::Collect,
+    brush::readback::Dirty,
+    brush::readback::Readbacks,
     gpu_util::storage_entry,
     raster::IRect,
 };
@@ -148,7 +148,7 @@ pub(crate) struct Job {
 const SMUDGE_WGSL: &str = include_str!("gpu_wet/smudge.wgsl");
 
 fn shader_source() -> String {
-    [crate::brush::gpu_ink::COVERAGE_WGSL, crate::brush::gpu_ink::TIP_WGSL, &crate::brush::pigment::wgsl(), crate::blend::THRESHOLD_WGSL, SMUDGE_WGSL].concat()
+    [crate::brush::gpu_ink::COVERAGE_WGSL, crate::brush::gpu_ink::TIP_WGSL, &crate::brush::pigment::wgsl(), crate::brush::blend::THRESHOLD_WGSL, SMUDGE_WGSL].concat()
 }
 
 // ---- pipelines (built once, on the device-init thread) -----------------------------------------------------
@@ -176,7 +176,8 @@ pub(crate) struct Pipelines {
 impl Pipelines {
     /// None (logged) if the shader or pipelines do not validate on this device; Blend strokes
     /// then draw nothing.
-    pub(crate) fn new(device: &wgpu::Device) -> Option<Self> {
+    fn new(ctx: &GpuContext) -> Option<Self> {
+        let device = &ctx.device;
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("inku blend tool WGSL"),
@@ -240,6 +241,9 @@ fn groups(n: u32) -> u32 {
 
 pub(crate) struct SmudgeGpu {
     ctx: Arc<GpuContext>,
+    /// The device's Blend kernels, and the brush's (for the tip images and the paper grain).
+    wet: Arc<Pipelines>,
+    ink: Arc<crate::brush::gpu_ink::Pipelines>,
     w: i32,
     h: i32,
     tiles_w: u32,
@@ -281,11 +285,17 @@ pub(crate) struct SmudgeGpu {
     stamp_buf: Vec<GpuStamp>,
 }
 
+/// This device's Blend tool kernels (built by the warm-up or on first use), None if they failed.
+pub(crate) fn kernels(ctx: &GpuContext) -> Option<Arc<Pipelines>> {
+    ctx.part(Pipelines::new)
+}
+
 impl SmudgeGpu {
     /// A resident engine for this document, if the device and its Blend pipelines are ready.
     pub(crate) fn try_new(doc: &Doc, source: Option<Arc<PickupSource>>, shape: crate::brush::texture::TipShape) -> Option<Self> {
         let ctx = crate::gpu::shared_context()?;
-        ctx.smudge.as_ref()?;
+        let wet = kernels(&ctx)?;
+        let ink = crate::brush::gpu_ink::kernels(&ctx)?;
         let (w, h) = (doc.width(), doc.height());
         if w <= 0 || h <= 0 {
             return None;
@@ -309,11 +319,13 @@ impl SmudgeGpu {
         let carry = buf(d, "inku blend carry", 2 * CARRY_HALF as u64 * 16, STORAGE_RW);
         let ctl = buf(d, "inku blend control", (SPAN0 as u64 + 4 * h as u64) * 4, STORAGE_RW);
         let stamps = buf(d, "inku blend stamps", 4096, STORAGE_RW);
-        let tip = ctx.tip_buffer(shape);
+        let tip = ink.tip_buffer(&ctx, shape);
         let scratch = buf(d, "inku blend scratch", (SCRATCH_HEAD as u64 + 2) * 16, STORAGE_RW);
         let out_px = buf(d, "inku blend gather", 4096, STORAGE_RW);
         Some(Self {
             ctx,
+            wet,
+            ink,
             w,
             h,
             tiles_w,
@@ -489,7 +501,7 @@ impl SmudgeGpu {
         if !self.bind_groups.is_empty() {
             return Ok(());
         }
-        let layout = &self.ctx.smudge.as_ref().ok_or(())?.layout;
+        let layout = &self.wet.layout;
         let mut made = Vec::with_capacity(1);
         {
             made.push(self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -506,7 +518,7 @@ impl SmudgeGpu {
                     wgpu::BindGroupEntry { binding: 7, resource: self.out_px.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 8, resource: self.src.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 9, resource: self.tip.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 10, resource: self.ctx.grain_buffer().as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 10, resource: self.ink.grain_buffer().as_entire_binding() },
                 ],
             }));
         }
@@ -527,7 +539,7 @@ impl SmudgeGpu {
         // they are marked for `read_back`, and gathered only to be shown (`outputs`).
         let direct = touched.filter(|r| {
             let bytes = 4 * (r.x1 - r.x0) as u64 * (r.y1 - r.y0) as u64;
-            !crate::gpu_readback::async_readback_enabled() || self.dirty.direct(bytes)
+            !crate::brush::readback::async_readback_enabled() || self.dirty.direct(bytes)
         });
         if let (Some(r), None) = (touched, direct) {
             self.dirty.add(r);
@@ -537,7 +549,8 @@ impl SmudgeGpu {
             return Ok(());
         }
         let ctx = self.ctx.clone();
-        let pipes = &ctx.smudge.as_ref().ok_or(())?.pipes;
+        let wet = self.wet.clone();
+        let pipes = &wet.pipes;
         if self.bind_groups.len() != 1 {
             return Err(());
         }
@@ -676,7 +689,8 @@ impl SmudgeGpu {
         }
         self.ensure_bind_groups()?;
         let ctx = self.ctx.clone();
-        let pipes = &ctx.smudge.as_ref().ok_or(())?.pipes;
+        let wet = self.wet.clone();
+        let pipes = &wet.pipes;
         let max_groups = ctx.device.limits().max_compute_workgroups_per_dimension;
         self.stamp_buf.clear();
         let mut at = 0u64;
@@ -736,7 +750,7 @@ impl SmudgeGpu {
     /// clip them to it)
     /// `[~min_x, max_x + 1]` (canvas x; `max_x + 1 == 0` = nothing changed on that row). Applying
     /// them in submit order gives the same document as waiting for each submit in turn. `mode`
-    /// says whether to wait for the device (see `crate::gpu_readback::Collect`). On error the remaining results
+    /// says whether to wait for the device (see `crate::brush::readback::Collect`). On error the remaining results
     /// are dropped.
     pub(crate) fn collect(&mut self, mode: Collect, visit: &mut dyn FnMut(&IRect, &[u32], &[u32])) -> Result<(), ()> {
         if self.dirty.due(mode == Collect::All) {
