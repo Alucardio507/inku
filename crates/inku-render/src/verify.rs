@@ -7,7 +7,7 @@ impl TileTextureCache {
     /// Verification: compare every ahead tile's resident copy (read back from the GPU) with the
     /// picture built from the document's pixels, border included. Returns (tiles compared, pixels that differ). Call
     /// after the stroke's readbacks are in the document and before `gpu_stroke_ended`.
-    pub(crate) fn gpu_verify_ahead(&mut self, stack: &LayerStack) -> (u64, u64) {
+    pub fn gpu_verify_ahead(&mut self, stack: &LayerStack) -> (u64, u64) {
         let (mut tiles, mut differing) = (0u64, 0u64);
         let ahead: Vec<(u64, usize)> = self.ahead.tiles.iter().copied().collect();
         let (tw, _) = stack.tile_grid();
@@ -35,7 +35,7 @@ impl TileTextureCache {
     /// pictures built from the document's pixels, gutters included: every copy whose revision is
     /// the document's (ahead tiles are `gpu_verify_ahead`'s), at most `limit` of them spread over
     /// the document. Returns (tiles compared, pixels that differ).
-    pub(crate) fn gpu_verify_resident(&mut self, stack: &LayerStack, limit: usize) -> (u64, u64) {
+    pub fn gpu_verify_resident(&mut self, stack: &LayerStack, limit: usize) -> (u64, u64) {
         let (tw, th) = stack.tile_grid();
         let mut todo: Vec<(usize, i32, i32, Rc<inku_compositor::GpuSlot>)> = Vec::new();
         for layer_index in 0..stack.layer_count() {
@@ -79,7 +79,7 @@ impl TileTextureCache {
     /// that legitimately show something else (a deferred refresh's previous picture, a GPU
     /// stroke's resident copy) are skipped. Returns (tiles compared, tiles that differ), and logs
     /// the first few that differ, with the tile whose picture the slot holds instead if found.
-    pub(crate) fn gpu_verify_frame(&mut self, stack: &LayerStack, drawn: &[(usize, i32, i32, Rc<inku_compositor::GpuSlot>)]) -> (u64, u64) {
+    pub fn gpu_verify_frame(&mut self, stack: &LayerStack, drawn: &[(usize, i32, i32, Rc<inku_compositor::GpuSlot>)]) -> (u64, u64) {
         let (tw, th) = stack.tile_grid();
         let smooth = self.smooth;
         let differs = |want: &[u32], got: &[u8]| -> (usize, u32) {
@@ -200,7 +200,7 @@ impl TileTextureCache {
     }
 
     /// Verification: the last composited frame (see `GpuCanvas::read_last_frame`).
-    pub(crate) fn gpu_read_last_frame(&self) -> Option<(Vec<u8>, u32, u32)> {
+    pub fn gpu_read_last_frame(&self) -> Option<(Vec<u8>, u32, u32)> {
         self.gpu.as_ref()?.read_last_frame()
     }
 }

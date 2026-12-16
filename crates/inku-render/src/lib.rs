@@ -48,7 +48,7 @@ mod visible;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use self::mip::*;
+pub use self::mip::*;
 use self::{residency::*, visible::*, worker::*};
 
 /// Keep the upload cache at its original budget (about 316 MiB for 1,024 288 × 288 RGBA8 tiles).
@@ -104,7 +104,7 @@ struct TileKey {
 /// A tile picture ready to draw: a GDK texture (GSK tile path) or a slot in the GPU canvas
 /// atlas (see gpu_canvas.rs). Cheap to clone.
 #[derive(Clone)]
-pub(crate) enum TileTex {
+pub enum TileTex {
     Gdk(gdk::Texture),
     Gpu(std::rc::Rc<inku_compositor::GpuSlot>),
 }
@@ -157,7 +157,7 @@ struct VisibleSignature {
 // ---- the cache ------------------------------------------------------------------------------
 
 #[derive(Default)]
-pub(crate) struct TileTextureCache {
+pub struct TileTextureCache {
     // Revision is stored in each value instead of the hash key. A tile edit therefore replaces
     // one slot in O(1), rather than scanning every cached texture to find its old revision.
     textures: HashMap<TileKey, CachedTexture>,
@@ -223,10 +223,10 @@ pub(crate) struct TileTextureCache {
     verify_cache_smooth: Option<bool>,
     verify_bad: u64,
     verify_stale: HashMap<TileKey, u64>,
-    pub(crate) verify_frame_stale: usize,
+    pub verify_frame_stale: usize,
     verify_last_rev: HashMap<(usize, i32, i32), u64>,
-    pub(crate) verify_ancient: u64,
-    pub(crate) verify_stale_max: u64,
+    pub verify_ancient: u64,
+    pub verify_stale_max: u64,
     pub(crate) verify_stale_shown: u64,
 }
 
@@ -257,7 +257,7 @@ const NO_REVISION: u64 = u64::MAX;
 
 impl TileTextureCache {
     /// Cached GPU textures and prepared (mip / upload) tiles, for the diagnostic log.
-    pub(crate) fn memory_split(&self) -> String {
+    pub fn memory_split(&self) -> String {
         let textures: usize = self.textures.keys().map(key_bytes).sum();
         let prepared: usize = self.prepared.keys().map(key_bytes).sum();
         let gpu = self
@@ -287,11 +287,11 @@ impl TileTextureCache {
     /// Changes whenever what `tile_texture` would hand out may have changed: a picture was
     /// prepared, uploaded, allocated or evicted. With an unchanged document and view, an equal
     /// stamp means the last frame's picture is still exact.
-    pub(crate) fn content_stamp(&self) -> (u64, u64, usize) {
+    pub fn content_stamp(&self) -> (u64, u64, usize) {
         (self.prepared_inserts, self.gpu.as_ref().map_or(0, |g| g.generation()), self.textures.len())
     }
 
-    pub(crate) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.ahead = GpuAhead::default();
         self.stale_ok.clear();
         self.trimmed_len = 0;
@@ -328,7 +328,7 @@ impl TileTextureCache {
     }
 
     /// True while a tile in view waits for its own mip level: the canvas should draw again soon.
-    pub(crate) fn pending_required(&self) -> bool {
+    pub fn pending_required(&self) -> bool {
         !self.required_keys.is_empty() || self.standin_busy || self.residency_busy
     }
 }

@@ -1,0 +1,25 @@
+[package]
+name = "inku-render"
+description = "The tile cache between the document and the screen: which tiles and zoom levels each frame wants, built off the main thread, kept on the GPU canvas or as GDK textures"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+inku-core = { path = "../inku-core" }
+inku-diag = { path = "../inku-diag" }
+inku-doc = { path = "../inku-doc" }
+inku-gpu = { path = "../inku-gpu" }
+inku-mip = { path = "../inku-mip" }
+inku-brush = { path = "../inku-brush" }
+inku-compositor = { path = "../inku-compositor" }
+gtk4.workspace = true
+rustc-hash.workspace = true
+wgpu.workspace = true
+
+[dev-dependencies]
+inku-compositor = { path = "../inku-compositor", features = ["testing"] }
+
+[lints]
+workspace = true

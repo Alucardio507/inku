@@ -133,7 +133,7 @@ pub(crate) enum ViewDrag {
 pub(crate) struct State {
     doc: LayerStack,
     /// Disposable GTK textures derived from the document's renderer-neutral tile storage.
-    tile_cache: crate::render::TileTextureCache,
+    tile_cache: inku_render::TileTextureCache,
     view: View,
     view_ready: bool,
     /// The view is still the automatic "fit the window" one (until the user zooms or pans).
@@ -282,7 +282,7 @@ impl State {
         let settings = inku_brush::tool::default_settings();
         State {
             doc,
-            tile_cache: crate::render::TileTextureCache::default(),
+            tile_cache: inku_render::TileTextureCache::default(),
             view: View::new(dw as f64, dh as f64),
             view_ready: false,
             fit: true,

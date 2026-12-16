@@ -430,7 +430,7 @@ impl State {
         // Close to the switch to the next coarser level, that level is cross-faded in: per layer,
         // from the frame all its visible tiles have their coarser picture (tiles fading at
         // different times would show the tile grid), squeezed into the rest of the fade.
-        let fade = crate::render::coarser_fade(v.zoom, v.dpi, self.tile_cache.mip_factor());
+        let fade = inku_render::coarser_fade(v.zoom, v.dpi, self.tile_cache.mip_factor());
         self.fade_from.retain(|&(_, factor, _)| fade.is_some_and(|(f, _)| f == factor));
         let mut drawn = Vec::new();
         for &layer_index in layer_order {
@@ -439,7 +439,7 @@ impl State {
             let mut partners = Vec::new();
             for &(tx, ty, clip, quad) in &places {
                 match self.tile_cache.tile_texture(&self.doc, layer_index, tx, ty) {
-                    Some(crate::render::TileTex::Gpu(slot)) => {
+                    Some(inku_render::TileTex::Gpu(slot)) => {
                         if verify {
                             drawn.push((layer_index, tx, ty, slot.clone()));
                         }
@@ -474,7 +474,7 @@ impl State {
                 };
                 // (Once started, a fade goes on; tiles that come into view without their coarser
                 // picture yet are drawn without it.)
-                let share = from.map_or(0.0, |from| crate::render::coarser_share(t, from));
+                let share = from.map_or(0.0, |from| inku_render::coarser_share(t, from));
                 if share > 0.0 {
                     for (i, partner) in partners {
                         tiles[i].3 = partner.map(|p| (p, share));
@@ -547,7 +547,7 @@ impl State {
             let n = VERIFY_BAD_COMPOSITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             eprintln!(
                 "composite verify: {bad} of {} blocks differ (first at {first:?}); zoom {:.4} off ({:.1},{:.1}) gliding {} angle {} mip {}; stale tiles this frame {} (longest run {}, old pictures so far {})",
-                bw * bh, v.zoom, v.ox, v.oy, v.gliding(), v.angle, crate::render::texture_mip_factor(v.zoom, v.dpi),
+                bw * bh, v.zoom, v.ox, v.oy, v.gliding(), v.angle, inku_render::texture_mip_factor(v.zoom, v.dpi),
                 self.tile_cache.verify_frame_stale, self.tile_cache.verify_stale_max, self.tile_cache.verify_ancient
             );
             if n < 4 {
@@ -724,19 +724,19 @@ impl State {
         let active_layer = self.doc.active_index();
         // Mip textures keep zoomed-out views within the bounded per-tile byte budget. Only if the
         // visible set still exceeds that budget do we use the cached viewport compositor.
-        let tile_mip = crate::render::texture_mip_factor(v.zoom, v.dpi);
+        let tile_mip = inku_render::texture_mip_factor(v.zoom, v.dpi);
         let tile_smooth = self.filter == FilterMode::Smooth;
         // Build ahead, off the UI thread: the mip level the zoom is heading for, and a ring of
         // tiles around the window for panning. (Only ever extra work for the worker: what is
         // shown is still decided by `tile_mip`, so the picture is the same as without it.)
-        let tile_ring = crate::render::prefetch_ring(v.zoom, v.dpi);
-        let tile_ahead = crate::render::prefetch_mip_factor(v.zoom, v.dpi).unwrap_or(0);
+        let tile_ring = inku_render::prefetch_ring(v.zoom, v.dpi);
+        let tile_ahead = inku_render::prefetch_mip_factor(v.zoom, v.dpi).unwrap_or(0);
         // The GPU canvas draws any view (rolled ones too), and its texture budget is video
         // memory: when even that is short, the view is drawn from a coarser level, never dropped.
         let gpu = self.tile_cache.gpu_active();
         let tile_mip = if gpu {
             let positions = ((tx1 - tx0 + 1).max(0) * (ty1 - ty0 + 1).max(0)) as usize;
-            crate::render::gpu_fit_mip(tile_mip, positions * layer_order.len())
+            inku_render::gpu_fit_mip(tile_mip, positions * layer_order.len())
         } else {
             tile_mip
         };
@@ -838,7 +838,7 @@ impl State {
                     for tx in tx0..=tx1 {
                         layers_here.clear();
                         for (slot, &layer_index) in layer_order.iter().enumerate() {
-                            if let Some(crate::render::TileTex::Gdk(tex)) = self.tile_cache.tile_texture(&self.doc, layer_index, tx, ty) {
+                            if let Some(inku_render::TileTex::Gdk(tex)) = self.tile_cache.tile_texture(&self.doc, layer_index, tx, ty) {
                                 layers_here.push((opacities[slot], tex));
                             }
                         }
@@ -859,7 +859,7 @@ impl State {
                 }
                 for ty in ty0..=ty1 {
                     for tx in tx0..=tx1 {
-                        let Some(crate::render::TileTex::Gdk(tex)) = self.tile_cache.tile_texture(&self.doc, layer_index, tx, ty) else { continue };
+                        let Some(inku_render::TileTex::Gdk(tex)) = self.tile_cache.tile_texture(&self.doc, layer_index, tx, ty) else { continue };
                         // The tile's canvas rect, and where it lands on screen (snapped to whole
                         // *device* pixels, which on a 125% screen are not whole logical ones;
                         // neighbours share the exact same snapped edge: no gaps, no overlap, no seam).

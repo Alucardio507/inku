@@ -5,12 +5,12 @@ use super::*;
 
 impl TileTextureCache {
     /// Tiles are pictures in the GPU canvas atlas: the canvas must draw them with `gpu_render`.
-    pub(crate) fn gpu_active(&self) -> bool {
+    pub fn gpu_active(&self) -> bool {
         self.gpu.is_some()
     }
 
     /// The level the visible tiles were last prepared at (see `prepare_visible_tiles`).
-    pub(crate) fn mip_factor(&self) -> u8 {
+    pub fn mip_factor(&self) -> u8 {
         self.mip_factor.max(1)
     }
 
@@ -33,7 +33,7 @@ impl TileTextureCache {
     /// Whether a GPU stroke's results can go straight into the resident tiles
     /// (`gpu_apply_brush`); if not, strokes show through the readback as before.
     /// `INKU_GPU_STROKES=0` switches the direct path off (strokes then show after the readback).
-    pub(crate) fn gpu_takes_strokes(&self) -> bool {
+    pub fn gpu_takes_strokes(&self) -> bool {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let enabled = *ENABLED.get_or_init(|| !matches!(std::env::var("INKU_GPU_STROKES").as_deref(), Ok("0") | Ok("off") | Ok("false")));
         enabled && self.gpu.as_ref().is_some_and(|g| g.can_scatter())
@@ -50,7 +50,7 @@ impl TileTextureCache {
     /// readback (their gutters are clamped copies of the edge, which the CPU path rebuilds).
     /// `smooth`: the canvas's filter now. Tiles are keyed with it, as the next pass will look for
     /// them, even if the last pass still ran with the other filter (it just changed).
-    pub(crate) fn gpu_apply_brush(&mut self, stack: &mut LayerStack, layer_index: usize, outputs: Vec<inku_brush::gpu_ink::BrushOutput>, smooth: bool) {
+    pub fn gpu_apply_brush(&mut self, stack: &mut LayerStack, layer_index: usize, outputs: Vec<inku_brush::gpu_ink::BrushOutput>, smooth: bool) {
         let Some(layer_id) = stack.layer_id(layer_index) else { return };
         if outputs.is_empty() || self.gpu.as_ref().is_none_or(|g| !g.can_scatter()) {
             return;
@@ -131,7 +131,7 @@ impl TileTextureCache {
     /// rebuild would (its damage consumed, the take serial moved on), without being built again
     /// from the document and uploaded: that redid every painted tile in full (with its zoomed
     /// levels) on the frame after each stroke, about 2 ms of CPU per stroke on a 4K picture.
-    pub(crate) fn gpu_stroke_ended(&mut self, stack: &mut LayerStack) {
+    pub fn gpu_stroke_ended(&mut self, stack: &mut LayerStack) {
         let document_id = stack.document_id();
         let (tw, _) = stack.tile_grid();
         for (layer_id, tile_index) in self.ahead.tiles.drain().collect::<Vec<_>>() {
@@ -153,23 +153,23 @@ impl TileTextureCache {
     }
 
     /// The floating transform picture for the GPU canvas (uploaded once per `id`).
-    pub(crate) fn gpu_set_float(&mut self, id: u64, texture: &gdk::Texture) -> bool {
+    pub fn gpu_set_float(&mut self, id: u64, texture: &gdk::Texture) -> bool {
         self.gpu.as_mut().is_some_and(|g| g.set_float(id, texture))
     }
 
     /// The GPU selection overlay, while the GPU canvas is on and the overlay works.
-    pub(crate) fn gpu_selection_overlay(&mut self) -> Option<&mut inku_compositor::SelectionOverlay> {
+    pub fn gpu_selection_overlay(&mut self) -> Option<&mut inku_compositor::SelectionOverlay> {
         self.gpu.as_mut()?.selection_overlay()
     }
 
-    pub(crate) fn gpu_drop_selection_overlay(&mut self) {
+    pub fn gpu_drop_selection_overlay(&mut self) {
         if let Some(g) = self.gpu.as_mut() {
             g.drop_selection_overlay();
         }
     }
 
     /// No transform floats any more: let its picture go.
-    pub(crate) fn gpu_clear_float(&mut self) {
+    pub fn gpu_clear_float(&mut self) {
         if let Some(g) = self.gpu.as_mut() {
             g.clear_float();
         }
@@ -177,7 +177,7 @@ impl TileTextureCache {
 
     /// Composite a frame on the GPU. On failure the compositor is switched off for good and the
     /// cache is emptied, so the next frame is drawn by the GSK tile path.
-    pub(crate) fn gpu_render(
+    pub fn gpu_render(
         &mut self,
         view: inku_compositor::FrameView,
         frame: &inku_compositor::Frame,

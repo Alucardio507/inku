@@ -20,7 +20,7 @@ Every hand-written line must change what an agent does; keep each short. No note
 
 ## Map (auto-generated, do not edit). Per crate: `### name (folder): description. Uses ...`, then file (under the crate's src/), ~lines, desc
 <!-- map:start -->
-### inku (crates/inku/src/) gtk: The app: the GTK window, canvas widget, dock, pickers and every flow (save, open, effects, benchmark). Uses inku-brush, inku-compositor, inku-core, inku-diag, inku-doc, inku-file, inku-fx, inku-gpu, inku-mip
+### inku (crates/inku/src/) gtk: The app: the GTK window, canvas widget, dock, pickers and every flow (save, open, effects, benchmark). Uses inku-brush, inku-compositor, inku-core, inku-diag, inku-doc, inku-file, inku-fx, inku-gpu, inku-mip, inku-render
 app/ask.rs ~250L The cards that ask before anything is lost (replace a file, discard
 app/files.rs ~350L Save, open and new: the flows behind Ctrl+S, Ctrl+Shift+S, Ctrl+E
 app/file_status.rs ~650L The file status in the title bar: what the drawing is, what was last
@@ -81,14 +81,6 @@ names.rs ~150L Random three-word drawing names ("quiet-amber-fox"), so a drawing
 no_wheel.rs ~50L The scroll wheel never changes a value: sliders and number fields
 perf_hud.rs ~900L The performance overlay: a small translucent panel over the canvas
 pointer_lock.rs ~150L Wayland pointer lock for the Ctrl+Alt brush resize: the mouse pointer
-render/gpu.rs ~400L The cache on the GPU canvas: starting it, brush strokes applied
-render/mip.rs ~150L The mip maths on the CPU: which zoom level a view wants and prefetches
-render/mod.rs ~350L GTK/GDK presentation resources for document tiles
-render/residency.rs ~300L Full residency on the GPU canvas: when the whole document fits a share
-render/tests.rs ~450L Tests of the tile cache: mips, residency, the worker and the GPU path
-render/verify.rs ~200L Checks for the benchmark and tests: read the GPU's tiles and frames
-render/visible.rs ~700L Each frame's tiles: what the view wants, what is ready, what is built
-render/worker.rs ~350L The mip worker: a thread that builds a zoom level's tile pictures
 settings.rs ~500L Small, versioned user preferences for inku
 thumb.rs ~250L Small thumbnails drawn by GSK on the GPU (the dock's navigator
 transform.rs ~200L The transform tool (Ctrl+T): move and scale the selection, or the whole
@@ -199,4 +191,13 @@ util.rs ~50L Small wgpu builders shared by every GPU module: a compute pipeline
 ### inku-mip (crates/inku-mip/src/): Zoomed-out tile pictures: the Lanczos3 and nearest mip filters on the GPU, and their exact CPU reference. Uses inku-core, inku-diag, inku-doc, inku-gpu
 cpu.rs ~150L The mip filters on the CPU: the exact reference of the GPU's
 lib.rs ~650L The canvas mip filters: zoomed-out tiles reduced by a separable
+### inku-render (crates/inku-render/src/) gtk: The tile cache between the document and the screen: which tiles and zoom levels each frame wants, built off the main thread, kept on the GPU canvas or as GDK textures. Uses inku-brush, inku-compositor, inku-core, inku-diag, inku-doc, inku-gpu, inku-mip
+gpu.rs ~400L The cache on the GPU canvas: starting it, brush strokes applied
+lib.rs ~350L GTK/GDK presentation resources for document tiles
+mip.rs ~150L The mip maths on the CPU: which zoom level a view wants and prefetches
+residency.rs ~300L Full residency on the GPU canvas: when the whole document fits a share
+tests.rs ~450L Tests of the tile cache: mips, residency, the worker and the GPU path
+verify.rs ~200L Checks for the benchmark and tests: read the GPU's tiles and frames
+visible.rs ~700L Each frame's tiles: what the view wants, what is ready, what is built
+worker.rs ~350L The mip worker: a thread that builds a zoom level's tile pictures
 <!-- map:end -->

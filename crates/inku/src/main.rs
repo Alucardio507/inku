@@ -88,7 +88,6 @@ mod names;
 mod no_wheel;
 mod perf_hud;
 mod pointer_lock;
-mod render;
 mod settings;
 mod thumb;
 mod transform;
