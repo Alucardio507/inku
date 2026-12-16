@@ -43,6 +43,8 @@ mod wet;
 
 #[cfg(test)]
 mod golden;
+#[cfg(test)]
+mod png;
 
 pub(crate) use stroke::Stroke;
 

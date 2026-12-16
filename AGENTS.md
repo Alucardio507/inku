@@ -55,6 +55,7 @@ brush/mix.rs ~200L The colour spaces the Blend tool mixes in (`MixSpace`): a pix
 brush/mod.rs ~50L Brushes: everything between a pen sample and the pixels it changes
 brush/path.rs ~350L The path a stroke follows: pen samples in, the samples to draw out
 brush/pigment.rs ~400L Mixing colours as paint (Kubelka-Munk): the Paint mix space of the wet
+brush/png.rs ~50L Pictures written for a person to look at (the tests' `INKU_GOLDEN_PNG`
 brush/preset.rs ~450L Brush presets: everything the user can set about a brush, as data
 brush/preview.rs ~150L A short stroke drawn with a preset, for the brush editor: the real
 brush/program.rs ~500L A brush compiled for a stroke: the tool, its preset, size, opacity

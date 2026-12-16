@@ -717,10 +717,7 @@ fn blend_showcase() {
             px[i..i + 4].copy_from_slice(&d.pixel_at(x, y).to_ne_bytes());
         }
     }
-    let bytes = gtk4::glib::Bytes::from(&px);
-    let tex = gtk4::gdk::MemoryTexture::new(w, h, gtk4::gdk::MemoryFormat::R8g8b8a8Premultiplied, &bytes, w as usize * 4);
-    use gtk4::prelude::TextureExt;
-    tex.save_to_png(&out).unwrap();
+    crate::brush::png::write(&out, w as u32, h as u32, &px).unwrap();
 }
 
 #[test]

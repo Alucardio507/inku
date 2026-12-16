@@ -217,10 +217,7 @@ fn save_png(px: &[u32], name: &str) {
     let Ok(dir) = std::env::var("INKU_GOLDEN_PNG") else { return };
     let _ = std::fs::create_dir_all(&dir);
     let bytes: Vec<u8> = px.iter().flat_map(|p| p.to_ne_bytes()).collect();
-    let bytes = gtk4::glib::Bytes::from(&bytes);
-    let tex = gtk4::gdk::MemoryTexture::new(W, H, gtk4::gdk::MemoryFormat::R8g8b8a8Premultiplied, &bytes, W as usize * 4);
-    use gtk4::prelude::TextureExt;
-    tex.save_to_png(format!("{dir}/{name}.png")).expect("write golden PNG");
+    super::png::write(format!("{dir}/{name}.png"), W as u32, H as u32, &bytes).expect("write golden PNG");
 }
 
 /// One line of the golden file: case, hash, and (to help read a failure) how many pixels the
