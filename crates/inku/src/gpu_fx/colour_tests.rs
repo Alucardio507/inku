@@ -18,9 +18,9 @@ fn rgb(v: u32) -> [u8; 3] {
 fn swatches() -> Vec<u32> {
     let mut px = Vec::new();
     for h in 0..24 {
-        let c = crate::color_math::oklch_to_rgb(0.65, 0.12, h as f64 / 24.0);
+        let c = inku_core::color_math::oklch_to_rgb(0.65, 0.12, h as f64 / 24.0);
         px.push(opaque(c.0, c.1, c.2));
-        let c = crate::color_math::oklch_to_rgb(0.45, 0.05, h as f64 / 24.0);
+        let c = inku_core::color_math::oklch_to_rgb(0.45, 0.05, h as f64 / 24.0);
         px.push(opaque(c.0, c.1, c.2));
     }
     for g in [0u8, 40, 128, 200, 255] {
@@ -241,7 +241,7 @@ fn pixelate_averages_cells_in_linear_light() {
     let (w, h) = (64, 48);
     let px: Vec<u32> = (0..w * h).map(|i| if (i % w + i / w) % 2 == 0 { opaque(0, 0, 0) } else { opaque(255, 255, 255) }).collect();
     let out = gpu_only(EffectKind::Pixelate, &params(EffectKind::Pixelate, &[("size", Value::Num(4.0))]), w, h, px.clone());
-    let grey = (crate::color_math::linear_to_srgb_f32(0.5) * 255.0).round() as u8;
+    let grey = (inku_core::color_math::linear_to_srgb_f32(0.5) * 255.0).round() as u8;
     for v in &out {
         let [r, g, b] = rgb(*v);
         assert!(r.abs_diff(grey) <= 1 && r == g && g == b, "{:?}, wanted {grey}", [r, g, b]);

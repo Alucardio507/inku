@@ -24,13 +24,13 @@ fn linear_to_srgb(l: f64) -> f64 {
 
 /// The sRGB transfer curve in f32 for the pixel kernels: an encoded value (0..1) to linear light.
 #[inline]
-pub(crate) fn srgb_to_linear_f32(c: f32) -> f32 {
+pub fn srgb_to_linear_f32(c: f32) -> f32 {
     if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
 }
 
 /// The inverse of `srgb_to_linear_f32`: linear light (0..1) to the encoded value.
 #[inline]
-pub(crate) fn linear_to_srgb_f32(l: f32) -> f32 {
+pub fn linear_to_srgb_f32(l: f32) -> f32 {
     if l <= 0.003_130_8 { l * 12.92 } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 }
 }
 
@@ -47,12 +47,12 @@ pub fn rgb_to_oklch((r, g, b): Rgb) -> (f64, f64, f64) {
 }
 
 /// OKLCH -> linear sRGB, not clamped (a channel outside 0..1 means the colour is out of gamut).
-pub(crate) fn oklch_to_linear(l: f64, c: f64, h: f64) -> (f64, f64, f64) {
+pub fn oklch_to_linear(l: f64, c: f64, h: f64) -> (f64, f64, f64) {
     oklab_to_linear(l, c * (h * 2.0 * PI).cos(), c * (h * 2.0 * PI).sin())
 }
 
 /// OKLab -> linear sRGB, not clamped.
-pub(crate) fn oklab_to_linear(l: f64, a: f64, b: f64) -> (f64, f64, f64) {
+pub fn oklab_to_linear(l: f64, a: f64, b: f64) -> (f64, f64, f64) {
     let l_ = l + 0.396_337_777_4 * a + 0.215_803_757_3 * b;
     let m_ = l - 0.105_561_345_8 * a - 0.063_854_172_8 * b;
     let s_ = l - 0.089_484_177_5 * a - 1.291_485_548_0 * b;
@@ -65,12 +65,12 @@ pub(crate) fn oklab_to_linear(l: f64, a: f64, b: f64) -> (f64, f64, f64) {
 }
 
 /// Is a linear colour inside the sRGB cube (give or take rounding)?
-pub(crate) fn in_gamut((r, g, b): (f64, f64, f64)) -> bool {
+pub fn in_gamut((r, g, b): (f64, f64, f64)) -> bool {
     const EPS: f64 = 2e-4;
     [r, g, b].iter().all(|v| (-EPS..=1.0 + EPS).contains(v))
 }
 
-pub(crate) fn linear_to_rgb8((r, g, b): (f64, f64, f64)) -> Rgb {
+pub fn linear_to_rgb8((r, g, b): (f64, f64, f64)) -> Rgb {
     let enc = |v: f64| to8(linear_to_srgb(v.clamp(0.0, 1.0)));
     (enc(r), enc(g), enc(b))
 }

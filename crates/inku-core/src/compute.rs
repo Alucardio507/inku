@@ -14,19 +14,19 @@ static INIT: Once = Once::new();
 
 /// Cooperative cancellation for an application-level CPU job. Kernels check this between
 /// independent chunks; callers still validate the document revision before applying results.
-#[derive(Clone, Debug)]
-pub(crate) struct CancellationToken(Arc<AtomicBool>);
+#[derive(Clone, Debug, Default)]
+pub struct CancellationToken(Arc<AtomicBool>);
 
 impl CancellationToken {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self(Arc::new(AtomicBool::new(false)))
     }
 
-    pub(crate) fn cancel(&self) {
+    pub fn cancel(&self) {
         self.0.store(true, Ordering::Release);
     }
 
-    pub(crate) fn is_cancelled(&self) -> bool {
+    pub fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::Acquire)
     }
 }
@@ -47,7 +47,7 @@ impl Drop for RestoreCancellation {
 
 /// Bind a cancellation token to a synchronous kernel invocation. Parallel helpers capture it
 /// before dispatch, so worker threads cooperatively stop taking new chunks after cancellation.
-pub(crate) fn with_cancellation<R>(token: &CancellationToken, f: impl FnOnce() -> R) -> R {
+pub fn with_cancellation<R>(token: &CancellationToken, f: impl FnOnce() -> R) -> R {
     let previous = ACTIVE_CANCELLATION.with(|slot| slot.replace(Some(token.clone())));
     let _restore = RestoreCancellation(previous);
     f()
@@ -59,7 +59,7 @@ fn current_cancellation() -> Option<CancellationToken> {
 
 /// Has the kernel running on this thread been cancelled (`with_cancellation`)? For kernels
 /// made of long serial steps (a codec pass) to stop between them.
-pub(crate) fn is_cancelled() -> bool {
+pub fn is_cancelled() -> bool {
     current_cancellation().is_some_and(|t| t.is_cancelled())
 }
 
@@ -99,7 +99,7 @@ fn lower_thread_priority() {
 /// at the drawing's own priority, and the pen's events and the brush's kernels queued behind
 /// it: strokes stuttered and samples were lost for as long as the save ran. The work still
 /// gets every idle core.
-pub(crate) fn background<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+pub fn background<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     let pool = BACKGROUND.get_or_init(|| {
         let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, MAX_WORKERS);
         rayon::ThreadPoolBuilder::new()
@@ -116,7 +116,7 @@ pub(crate) fn background<R: Send>(f: impl FnOnce() -> R + Send) -> R {
 }
 
 /// Apply an independent mutable operation to each item, in place.
-pub(crate) fn par_each<T: Send>(items: &mut [T], f: impl Fn(&mut T) + Send + Sync) {
+pub fn par_each<T: Send>(items: &mut [T], f: impl Fn(&mut T) + Send + Sync) {
     let cancel = current_cancellation();
     let run = |item: &mut T| {
         if !cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
@@ -135,7 +135,7 @@ pub(crate) fn par_each<T: Send>(items: &mut [T], f: impl Fn(&mut T) + Send + Syn
 }
 
 /// Map an indexed slice in parallel while preserving input order in the result.
-pub(crate) fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Send + Sync) -> Vec<R> {
+pub fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Send + Sync) -> Vec<R> {
     if items.len() < 4 {
         return items.iter().map(f).collect();
     }
@@ -144,7 +144,7 @@ pub(crate) fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Send 
 }
 
 /// Process mutable chunks in parallel. The callback receives the stable chunk index.
-pub(crate) fn par_chunks<T: Send>(
+pub fn par_chunks<T: Send>(
     data: &mut [T],
     chunk_len: usize,
     f: impl Fn(usize, &mut [T]) + Send + Sync,

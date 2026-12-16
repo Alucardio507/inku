@@ -514,14 +514,14 @@ mod tests {
         for i in [0, 2] {
             stack.select_layer(i);
             stack.begin_stroke();
-            stack.fill_rect(IRect { x0: 0, y0: 0, x1: 4, y1: 4 }, crate::pixel::pixel(255, 0, 0, 255));
+            stack.fill_rect(IRect { x0: 0, y0: 0, x1: 4, y1: 4 }, inku_core::pixel::pixel(255, 0, 0, 255));
             stack.end_stroke();
         }
         assert!(stack.invert_layers(&[0, 2]));
-        let cyan = crate::pixel::pixel(0, 255, 255, 255);
+        let cyan = inku_core::pixel::pixel(0, 255, 255, 255);
         assert_eq!((stack.layers[0].doc.pixel_at(1, 1), stack.layers[2].doc.pixel_at(1, 1)), (cyan, cyan));
         assert!(stack.undo());
-        let red = crate::pixel::pixel(255, 0, 0, 255);
+        let red = inku_core::pixel::pixel(255, 0, 0, 255);
         assert_eq!((stack.layers[0].doc.pixel_at(1, 1), stack.layers[2].doc.pixel_at(1, 1)), (red, red));
         assert!(stack.redo());
         assert_eq!(stack.layers[0].doc.pixel_at(1, 1), cyan);

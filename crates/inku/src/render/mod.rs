@@ -27,7 +27,7 @@
 //! (GPU-vs-CPU checks).
 
 use crate::doc::{self, LayerStack, TileRenderMetadata};
-use crate::raster::IRect;
+use inku_core::raster::IRect;
 use gtk4::{cairo, gdk, glib};
 use gtk4::glib::object::Cast;
 // FxHash: the keys are the renderer's own integers (tile ids, revisions), so a DoS-resistant
@@ -37,7 +37,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
-use crate::compute::par_map;
+use inku_core::compute::par_map;
 
 mod mip;
 mod worker;

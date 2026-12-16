@@ -99,13 +99,13 @@ pub fn run_jxl(p: &Params, w: usize, h: usize, px: Vec<u32>) -> Vec<u32> {
     let mut cur = px;
     for pass in 0..passes {
         // (Checked here, on the thread the effect's cancellation token is bound to.)
-        if crate::compute::is_cancelled() {
+        if inku_core::compute::is_cancelled() {
             break;
         }
         // Each generation sees the block grid moved again, so the damage keeps adding up
         // instead of settling after the first pass.
         let pad = (pass * drift) % DRIFT_PERIOD;
-        match crate::compute::background(|| generation(&codec, crush, &cur, w, h, pad)) {
+        match inku_core::compute::background(|| generation(&codec, crush, &cur, w, h, pad)) {
             Some(next) => cur = next,
             None => break, // libjxl refused: keep what is there
         }
@@ -120,14 +120,14 @@ fn generation(codec: &Codec, crush: bool, px: &[u32], w: usize, h: usize, pad: u
     let (Ok(pw32), Ok(ph32)) = (u32::try_from(pw), u32::try_from(ph)) else { return None };
     let at = |x: usize, y: usize| px[y.saturating_sub(pad) * w + x.saturating_sub(pad)].to_ne_bytes();
     let mut rgb = vec![0u8; pw * ph * 3];
-    crate::compute::par_chunks(&mut rgb, pw * 3, |y, row| {
+    inku_core::compute::par_chunks(&mut rgb, pw * 3, |y, row| {
         for (x, o) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
             o.copy_from_slice(&at(x, y)[..3]);
         }
     });
     let alpha = crush.then(|| {
         let mut a = vec![0u8; pw * ph];
-        crate::compute::par_chunks(&mut a, pw, |y, row| {
+        inku_core::compute::par_chunks(&mut a, pw, |y, row| {
             for (x, o) in row.iter_mut().enumerate() {
                 *o = at(x, y)[3];
             }

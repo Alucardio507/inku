@@ -138,7 +138,7 @@ pub(super) fn all_pixels(n: usize, check: impl Fn(usize) -> bool + Sync) -> bool
     let ranges: Vec<(usize, usize)> = (0..n.div_ceil(PAR_PIXELS))
         .map(|c| (c * PAR_PIXELS, ((c + 1) * PAR_PIXELS).min(n)))
         .collect();
-    crate::compute::par_map(&ranges, |&(a, b)| (a..b).all(&check)).into_iter().all(|ok| ok)
+    inku_core::compute::par_map(&ranges, |&(a, b)| (a..b).all(&check)).into_iter().all(|ok| ok)
 }
 
 /// Do the decoded colours and alpha (`None` = opaque) make exactly `src` (straight RGBA8)?
@@ -162,7 +162,7 @@ pub(super) fn same_layer(src: &[u8], colours: &Decoded, alpha: Option<&Decoded>)
 /// The drawing over white paper, as RGB8 (what other JPEG XL viewers will show).
 pub(super) fn over_white(rgba: &[u8]) -> Vec<u8> {
     let mut out = vec![0u8; rgba.len() / 4 * 3];
-    crate::compute::par_chunks(&mut out, PAR_PIXELS * 3, |chunk, dst| {
+    inku_core::compute::par_chunks(&mut out, PAR_PIXELS * 3, |chunk, dst| {
         let first = chunk * PAR_PIXELS;
         for (k, o) in dst.as_chunks_mut::<3>().0.iter_mut().enumerate() {
             let p = &rgba[(first + k) * 4..(first + k) * 4 + 4];
@@ -187,7 +187,7 @@ pub(super) fn split_layer(rgba: &[u8]) -> (Vec<u8>, Option<Vec<u8>>) {
     use std::sync::atomic::{AtomicBool, Ordering};
     let mut rgb = vec![0u8; rgba.len() / 4 * 3];
     let all_opaque = AtomicBool::new(true);
-    crate::compute::par_chunks(&mut rgb, PAR_PIXELS * 3, |chunk, dst| {
+    inku_core::compute::par_chunks(&mut rgb, PAR_PIXELS * 3, |chunk, dst| {
         let first = chunk * PAR_PIXELS;
         let mut opaque = true;
         for (k, o) in dst.as_chunks_mut::<3>().0.iter_mut().enumerate() {
@@ -205,7 +205,7 @@ pub(super) fn split_layer(rgba: &[u8]) -> (Vec<u8>, Option<Vec<u8>>) {
         return (rgb, None);
     }
     let mut alpha = vec![0u8; rgba.len() / 4];
-    crate::compute::par_chunks(&mut alpha, PAR_PIXELS, |chunk, dst| {
+    inku_core::compute::par_chunks(&mut alpha, PAR_PIXELS, |chunk, dst| {
         let first = chunk * PAR_PIXELS;
         for (k, o) in dst.iter_mut().enumerate() {
             *o = rgba[(first + k) * 4 + 3];

@@ -40,7 +40,7 @@ where
     // bounded Rayon pool; this Cairo cache no longer starts a fresh scoped-thread group per draw.
     let band_rows = n.div_ceil(16).max(1);
     let band_bytes = stride.saturating_mul(band_rows).max(stride);
-    crate::compute::par_chunks(region, band_bytes, |band, chunk| {
+    inku_core::compute::par_chunks(region, band_bytes, |band, chunk| {
         for (i, row) in chunk.chunks_mut(stride).enumerate() {
             f(start + band * band_rows + i, row);
         }

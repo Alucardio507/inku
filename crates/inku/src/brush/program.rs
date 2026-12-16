@@ -8,7 +8,7 @@ use super::mix::MixSpace;
 use super::preset::{BrushDirection, BrushPreset, Grain, SmudgeKind, DEFAULT_SPACING, SWEPT_SPACING};
 use super::texture::TipShape;
 use crate::brush::blend::{AlphaLock, BlendMode};
-use crate::pixel::{pixel, Ink};
+use inku_core::pixel::{pixel, Ink};
 use crate::tool::Tool;
 
 /// The opacity range of an opacity binding without one of its own.

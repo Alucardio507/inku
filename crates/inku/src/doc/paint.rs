@@ -206,7 +206,7 @@ impl Doc {
     #[cfg(test)]
     pub fn extend_hull(&mut self, a: IRect, b: IRect, ink: impl Into<Ink>) {
         let mut spans = Vec::new();
-        crate::raster::square_sweep(Some(a), b, self.w, self.h, &mut spans);
+        inku_core::raster::square_sweep(Some(a), b, self.w, self.h, &mut spans);
         self.paint_clipped(&spans, ink.into());
     }
 

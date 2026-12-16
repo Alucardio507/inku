@@ -13,7 +13,7 @@
 //! nothing to keep up to date compared with tracing the mask).
 
 use crate::doc::TILE;
-use crate::raster::IRect;
+use inku_core::raster::IRect;
 use std::time::{Duration, Instant};
 
 const WORDS_PER_ROW: usize = TILE as usize / 64;

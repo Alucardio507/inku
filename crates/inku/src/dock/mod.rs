@@ -24,7 +24,7 @@
 //!   * Which edge is `Edge`; only the layout and the slide direction depend on it.
 
 use crate::brushmenu::BrushMenu;
-use crate::calc;
+use inku_core::calc;
 use crate::canvas::InkCanvas;
 use crate::color::{self, ColorPopover};
 use crate::doc::LayerInfo;

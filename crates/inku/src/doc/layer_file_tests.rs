@@ -6,7 +6,7 @@ const INK: u32 = 0x0101_0101;
 
 #[test]
 fn merging_down_composites_the_upper_layer_and_removes_it() {
-    let (red, blue) = (crate::pixel::pixel(255, 0, 0, 255), crate::pixel::pixel(0, 0, 255, 255));
+    let (red, blue) = (inku_core::pixel::pixel(255, 0, 0, 255), inku_core::pixel::pixel(0, 0, 255, 255));
     let mut stack = LayerStack::new(100, 80);
     stack.layers[0].doc.fill_rect(IRect { x0: 0, y0: 0, x1: 20, y1: 20 }, red);
     stack.add_layer(); // above the first one, selected
@@ -35,7 +35,7 @@ fn merging_down_refuses_hidden_or_locked_layers() {
 
 #[test]
 fn merging_all_down_joins_every_layer_below_in_one_step() {
-    let (red, blue) = (crate::pixel::pixel(255, 0, 0, 255), crate::pixel::pixel(0, 0, 255, 255));
+    let (red, blue) = (inku_core::pixel::pixel(255, 0, 0, 255), inku_core::pixel::pixel(0, 0, 255, 255));
     let mut stack = LayerStack::new(100, 80);
     stack.layers[0].doc.fill_rect(IRect { x0: 0, y0: 0, x1: 20, y1: 20 }, red);
     stack.add_layer();

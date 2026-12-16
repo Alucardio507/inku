@@ -44,14 +44,14 @@
 //! `preview` work on one layer, `history` is its undo. `stack` is the layer stack, `stack_history`
 //! its one timeline, `render_data` what the canvas reads, `snapshot` the document as data.
 
-use crate::compute::{par_chunks, par_each, par_map};
-use crate::pixel_buffer::{AlphaMode, ColorSpace, PixelBuffer, PixelLayout};
-use crate::raster::IRect;
+use inku_core::compute::{par_chunks, par_each, par_map};
+use inku_core::pixel_buffer::{AlphaMode, ColorSpace, PixelBuffer, PixelLayout};
+use inku_core::raster::IRect;
 #[cfg(test)]
-use crate::raster::hull_rows;
-use crate::pixel::{pixel, Ink};
+use inku_core::raster::hull_rows;
+use inku_core::pixel::{pixel, Ink};
 use crate::select::Selection;
-use crate::geometry::Xf;
+use inku_core::geometry::Xf;
 use std::sync::Arc;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
@@ -187,7 +187,7 @@ impl Doc {
     pub fn paper(w: i32, h: i32, (r, g, b): (u8, u8, u8)) -> Self {
         let mut doc = Doc::new(w, h);
         doc.begin_stroke();
-        doc.fill_rect(IRect { x0: 0, y0: 0, x1: w, y1: h }, crate::pixel::pixel(r, g, b, 255));
+        doc.fill_rect(IRect { x0: 0, y0: 0, x1: w, y1: h }, inku_core::pixel::pixel(r, g, b, 255));
         doc.end_stroke();
         doc.undo.clear();
         doc.redo.clear();

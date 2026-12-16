@@ -24,7 +24,7 @@ use crate::{
 };
 use gtk4::{gdk, glib, prelude::*};
 
-pub use crate::geometry::{Drag, Handle, Hit, Xf};
+pub use inku_core::geometry::{Drag, Handle, Hit, Xf};
 
 /// Owns the reduced preview pixels so the texture can take them without another copy.
 struct OwnedPixels(Vec<u32>);
@@ -66,7 +66,7 @@ const PREVIEW_MAX_SIDE: i32 = 8192;
 fn box_reduce(pix: &[u32], w: usize, h: usize, f: usize) -> (Vec<u32>, usize, usize) {
     let (ow, oh) = (w.div_ceil(f), h.div_ceil(f));
     let mut out = vec![0u32; ow * oh];
-    crate::compute::par_chunks(&mut out, ow, |oy, row| {
+    inku_core::compute::par_chunks(&mut out, ow, |oy, row| {
         let (y0, y1) = (oy * f, (oy * f + f).min(h));
         for (ox, o) in row.iter_mut().enumerate() {
             let (x0, x1) = (ox * f, (ox * f + f).min(w));

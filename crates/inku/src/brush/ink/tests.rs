@@ -240,12 +240,12 @@ fn multiply_does_not_multiply_twice_where_a_stroke_overlaps_itself() {
     let [r, g, b, a] = d.pixel_at(70, 100).to_ne_bytes();
     // White times grey is the grey, once: not 64.
     assert!(a == 255 && (r as i32 - 128).abs() <= 1 && (g as i32 - 128).abs() <= 1 && (b as i32 - 128).abs() <= 1, "{r} {g} {b} {a}");
-    assert_eq!(d.pixel_at(5, 5), crate::pixel::pixel(255, 255, 255, 255), "elsewhere is untouched");
+    assert_eq!(d.pixel_at(5, 5), inku_core::pixel::pixel(255, 255, 255, 255), "elsewhere is untouched");
 }
 
 #[test]
 fn lock_alpha_never_paints_on_blank_paper_and_behind_never_covers() {
-    let red = crate::pixel::pixel(220, 30, 30, 255);
+    let red = inku_core::pixel::pixel(220, 30, 30, 255);
     let blue = (20u8, 40u8, 220u8);
     let run = |mode: BlendMode, lock: AlphaLock| {
         let mut d = Doc::new(200, 100);
@@ -262,10 +262,10 @@ fn lock_alpha_never_paints_on_blank_paper_and_behind_never_covers() {
     assert_eq!(lock.pixel_at(130, 50), 0, "and none onto the empty paper");
     let reverse = run(BlendMode::Normal, AlphaLock::Inverse);
     assert_eq!(reverse.pixel_at(80, 50), red, "reverse lock leaves the paint alone");
-    assert_eq!(reverse.pixel_at(130, 50), crate::pixel::pixel(20, 40, 220, 255), "and paints the empty paper");
+    assert_eq!(reverse.pixel_at(130, 50), inku_core::pixel::pixel(20, 40, 220, 255), "and paints the empty paper");
     let behind = run(BlendMode::Behind, AlphaLock::Off);
     assert_eq!(behind.pixel_at(80, 50), red, "behind leaves what is there");
-    assert_eq!(behind.pixel_at(130, 50), crate::pixel::pixel(20, 40, 220, 255), "and fills what is empty");
+    assert_eq!(behind.pixel_at(130, 50), inku_core::pixel::pixel(20, 40, 220, 255), "and fills what is empty");
 }
 
 #[test]
@@ -332,7 +332,7 @@ fn gpu_brush_readback_may_lag_without_changing_the_picture() {
     }
     let paint = |back: Back| {
         let mut d = Doc::new(640, 600);
-        d.fill_rect(IRect { x0: 0, y0: 0, x1: 640, y1: 600 }, crate::pixel::pixel(30, 160, 90, 255));
+        d.fill_rect(IRect { x0: 0, y0: 0, x1: 640, y1: 600 }, inku_core::pixel::pixel(30, 160, 90, 255));
         let mut style = Tool::Pen.style().with_preset(&BrushPreset::default().with(|o| o.tip.hardness = 0.5));
         style.dynamics.size.enabled = false;
         style.default_width = 96.0;

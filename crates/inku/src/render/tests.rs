@@ -284,7 +284,7 @@ fn gpu_stroke(cache: &mut TileTextureCache, stack: &mut LayerStack, factor: u8, 
     cache.gpu_apply_brush(stack, active, vec![brush_output(rect, colour)], smooth);
     cache.prepare_visible_tiles(stack, 0, 0, tw - 1, th - 1, factor, smooth, 0, 0);
     stack.begin_stroke();
-    stack.fill_rect(rect, crate::pixel::Ink::solid(colour));
+    stack.fill_rect(rect, inku_core::pixel::Ink::solid(colour));
     stack.end_stroke();
     cache.prepare_visible_tiles(stack, 0, 0, tw - 1, th - 1, factor, smooth, 0, 0);
     let (compared, differing) = cache.gpu_verify_ahead(stack);
@@ -351,7 +351,7 @@ fn open_create_and_strokes(smooth: bool, budget_tiles: u64, resident: bool) {
         // A CPU edit while zoomed out (the resident copy is patched and reduced again).
         settle(&mut cache, &mut stack, 2, smooth);
         stack.begin_stroke();
-        stack.fill_rect(IRect { x0: 400, y0: 500, x1: 450, y1: 700 }, crate::pixel::Ink::solid(u32::from_ne_bytes([10, 20, 30, 255])));
+        stack.fill_rect(IRect { x0: 400, y0: 500, x1: 450, y1: 700 }, inku_core::pixel::Ink::solid(u32::from_ne_bytes([10, 20, 30, 255])));
         stack.end_stroke();
         settle(&mut cache, &mut stack, 2, smooth);
         check(&mut cache, &mut stack, 2, smooth, "edited at 1/2");
@@ -375,7 +375,7 @@ fn a_whole_layer_edit_keeps_old_pictures_until_the_worker_rebuilds_them() {
         let mut stack = LayerStack::new(side, side);
         let fill = |stack: &mut LayerStack, rgba: [u8; 4]| {
             stack.begin_stroke();
-            stack.fill_rect(IRect { x0: 0, y0: 0, x1: side, y1: side }, crate::pixel::Ink::solid(u32::from_ne_bytes(rgba)));
+            stack.fill_rect(IRect { x0: 0, y0: 0, x1: side, y1: side }, inku_core::pixel::Ink::solid(u32::from_ne_bytes(rgba)));
             stack.end_stroke();
         };
         fill(&mut stack, [30, 60, 90, 255]);

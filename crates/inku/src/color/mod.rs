@@ -26,7 +26,7 @@
 //! Files: `parse` (colours as text), `geometry` (the wheel's maths), `paint` (painting it),
 //! `picker` (the panel), `popover` (where it opens), `button` (the round colour button).
 
-use crate::calc;
+use inku_core::calc;
 use crate::canvas::InkCanvas;
 use crate::tool::MIN_OPACITY;
 use gtk4 as gtk;
@@ -48,7 +48,7 @@ mod tests;
 
 pub use self::{button::*, geometry::*, paint::*, parse::*, picker::*, popover::*};
 
-pub(crate) use crate::color_math::{
+pub(crate) use inku_core::color_math::{
     in_gamut, linear_to_rgb8, max_chroma, oklab_to_linear, oklch_to_linear, oklch_to_rgb,
     rgb_to_oklch, Rgb, CMAX,
 };

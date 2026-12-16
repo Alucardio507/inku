@@ -55,13 +55,13 @@ use crate::brush::blend::AlphaLock;
 use super::dynamics::Sample;
 use super::engine::{gpu_allowed, Engine, MAX_STAMPS_PER_SEGMENT};
 use super::tip::*;
-use crate::compute::par_chunks;
+use inku_core::compute::par_chunks;
 use crate::{
     doc::Doc,
-    raster::IRect,
     brush::preset::SmudgeKind,
     brush::program::BrushProgram,
 };
+use inku_core::raster::IRect;
 
 mod paint;
 mod gpu;

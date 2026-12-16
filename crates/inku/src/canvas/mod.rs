@@ -24,13 +24,13 @@
 
 use crate::{
     doc::{self, Clip, LayerInfo, LayerStack, LiftError},
-    raster::{round_outline, round_outline_scaled, IRect},
     select::Selection,
     brush::{preset::BrushPreset, program::BrushProgram, tip::brush_px, Stroke},
     tool::{Settings, Tool, MIN_OPACITY},
     transform::{Drag, Handle, Hit, Transform, Xf},
-    view::{View, MAX_ZOOM},
 };
+use inku_core::raster::{round_outline, round_outline_scaled, IRect};
+use inku_core::view::{View, MAX_ZOOM};
 use gtk4 as gtk;
 use gtk::{gdk, glib, graphene, gsk, prelude::*, subclass::prelude::*};
 use std::cell::RefCell;

@@ -65,7 +65,7 @@ pub(super) fn cached_blobs(w: u32, h: u32, index: usize, fp: u64) -> Option<std:
 pub(super) fn fingerprint(px: &[u8]) -> u64 {
     const PART: usize = 1 << 20;
     let ranges: Vec<(usize, usize)> = (0..px.len().div_ceil(PART)).map(|c| (c * PART, ((c + 1) * PART).min(px.len()))).collect();
-    let parts = crate::compute::par_map(&ranges, |&(a, b)| {
+    let parts = inku_core::compute::par_map(&ranges, |&(a, b)| {
         let mut h = 0x9E37_79B9_7F4A_7C15u64 ^ a as u64;
         let (words, rest) = px[a..b].as_chunks::<8>();
         for w in words {

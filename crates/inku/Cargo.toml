@@ -7,6 +7,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+inku-core = { path = "../inku-core" }
 inku-diag = { path = "../inku-diag" }
 gtk4.workspace = true
 jpegxl-rs.workspace = true

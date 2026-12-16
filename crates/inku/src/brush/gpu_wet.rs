@@ -37,8 +37,8 @@ use crate::{
     brush::readback::Dirty,
     brush::readback::Readbacks,
     gpu_util::storage_entry,
-    raster::IRect,
 };
+use inku_core::raster::IRect;
 use super::source::PickupSource;
 
 /// Bytes of resident state per tile slot: 256 x 256 pixels x 3 words.

@@ -19,7 +19,7 @@ Every hand-written line must change what an agent does; keep each short. No note
 
 ## Map (auto-generated, do not edit). Per crate: `### name (folder): description. Uses ...`, then file (under the crate's src/), ~lines, desc
 <!-- map:start -->
-### inku (crates/inku/src/) gtk: The app: the GTK window, canvas widget, dock, pickers and every flow (save, open, effects, benchmark). Uses inku-diag
+### inku (crates/inku/src/) gtk: The app: the GTK window, canvas widget, dock, pickers and every flow (save, open, effects, benchmark). Uses inku-core, inku-diag
 app/ask.rs ~250L The cards that ask before anything is lost (replace a file, discard
 app/files.rs ~350L Save, open and new: the flows behind Ctrl+S, Ctrl+Shift+S, Ctrl+E
 app/file_status.rs ~650L The file status in the title bar: what the drawing is, what was last
@@ -67,7 +67,6 @@ brush/wet/gpu.rs ~250L The wet engine on the GPU: when a stroke goes there, plan
 brush/wet/mod.rs ~450L The wet engine (`Smudge`): the Blend tool's, and the pen's with wet ink
 brush/wet/paint.rs ~200L The paint the brush carries, the parts decided on the CPU for the GPU
 brush/wet/tests.rs ~750L Tests of the wet engine (on the GPU: they need a compute device
-calc.rs ~150L A tiny calculator for number fields (as in Krita): type `1024*2`
 canvas/bench_hooks.rs ~200L Hooks the scripted benchmark (`crate::bench`) drives the canvas through
 canvas/camera.rs ~100L Moving the view: zoom, roll, flip, reset and fit
 canvas/cursor.rs ~700L The brush cursor, the tool tag beside it, and the eyedropper (its loupe
@@ -88,14 +87,12 @@ canvas/tools.rs ~250L Tool choice and tool settings: colour, size, opacity, the 
 canvas/transform.rs ~700L The transform tool on the canvas: handles, hit testing, dragging
 color/button.rs ~200L The round colour button: shows a colour, opens the picker
 color/geometry.rs ~150L The wheel's geometry: where the hue ring and the lightness/chroma
-color_math.rs ~100L UI-independent colour conversion routines shared by the document engine
 color/mod.rs ~50L Colour choice: an OKLCH wheel, a hue ring with a lightness/chroma
 color/paint.rs ~200L Painting the wheel: the ring and the square into cairo surfaces pixel
 color/parse.rs ~100L Colours as text: parsing what is typed or pasted (`#RRGGBB`, `oklch(L C
 color/picker.rs ~1050L The picker panel: the wheel, the L/C/H and opacity sliders with their
 color/popover.rs ~400L The panel the picker opens in: inside the window (not a popover
 color/tests.rs ~150L Tests of colour parsing, the wheel geometry and the gamut
-compute.rs ~200L The application's single bounded CPU execution pool
 doc/history.rs ~450L A layer's undo history: patches (the pixels a step changed, before
 dock/layers.rs ~800L The layers popover: a row per layer (preview, name, visibility, menu)
 dock/layout.rs ~400L Where the dock sits and how it shows: its rectangle at an edge, how far
@@ -134,7 +131,6 @@ effects_ui/layout.rs ~150L Where the settings sit in the bar: the spots they kee
 effects_ui/mod.rs ~550L The effect bar: where an effect's settings are set, over the canvas
 effects_ui/session.rs ~300L One effect being set up (`Session`): the live preview on a worker
 effects/walker.rs ~200L The line walker: runs a line-by-line effect (sorting, gravity) along
-geometry.rs ~500L GTK-independent transform geometry and raster sampling rules
 gpu_canvas/atlas.rs ~500L The tile atlases: pages of texture array layers, one family per mip
 gpu_canvas/frame.rs ~600L A frame: the tiles, the floating transform and the canvas shape
 gpu_canvas/mod.rs ~350L The GPU canvas compositor: every visible tile of every layer is drawn
@@ -164,10 +160,7 @@ main.rs ~150L App entry and the list of every shortcut (the window and its wirin
 names.rs ~150L Random three-word drawing names ("quiet-amber-fox"), so a drawing
 no_wheel.rs ~50L The scroll wheel never changes a value: sliders and number fields
 perf_hud.rs ~900L The performance overlay: a small translucent panel over the canvas
-pixel_buffer.rs ~150L Explicit metadata for tightly packed or row-padded 8-bit image buffers
-pixel.rs ~150L The pixel as the document stores it: premultiplied RGBA bytes packed
 pointer_lock.rs ~150L Wayland pointer lock for the Ctrl+Alt brush resize: the mouse pointer
-raster.rs ~450L Exact, gap-free raster of a square swept between two places/sizes
 render/gpu.rs ~400L The cache on the GPU canvas: starting it, brush strokes applied
 render/mip.rs ~250L The mip maths on the CPU: which zoom level a view wants and prefetches
 render/mod.rs ~350L GTK/GDK presentation resources for document tiles
@@ -181,6 +174,15 @@ settings.rs ~500L Small, versioned user preferences for inku
 thumb.rs ~250L Small thumbnails drawn by GSK on the GPU (the dock's navigator
 tool.rs ~100L Tools and their settings as plain data (the dock picks and edits them)
 transform.rs ~200L The transform tool (Ctrl+T): move and scale the selection, or the whole
+### inku-core (crates/inku-core/src/): The plain maths everything stands on: pixels, rectangles and rasters, transforms, the view, colour conversions, the CPU pool
+calc.rs ~150L A tiny calculator for number fields (as in Krita): type `1024*2`
+color_math.rs ~100L UI-independent colour conversion routines shared by the document engine
+compute.rs ~200L The application's single bounded CPU execution pool
+geometry.rs ~500L GTK-independent transform geometry and raster sampling rules
+lib.rs ~50L The plain maths everything stands on, with no GTK, no GPU and no
+pixel_buffer.rs ~150L Explicit metadata for tightly packed or row-padded 8-bit image buffers
+pixel.rs ~150L The pixel as the document stores it: premultiplied RGBA bytes packed
+raster.rs ~450L Exact, gap-free raster of a square swept between two places/sizes
 view.rs ~500L Camera: screen = offset + R(angle) * diag(fx, fy) * zoom * canvas
 ### inku-diag (crates/inku-diag/src/): Diagnostics every crate reports to: the opt-in diagnostic log and the performance counters
 lib.rs ~50L Diagnostics every crate reports to: the opt-in diagnostic log (`log`

@@ -176,7 +176,7 @@ fn execution_classes_are_conservative_and_cover_every_effect() {
 
 #[test]
 fn cancelled_effect_does_not_return_a_partial_output() {
-    let token = crate::compute::CancellationToken::new();
+    let token = inku_core::compute::CancellationToken::new();
     token.cancel();
     let source = vec![0x0101_0101; 16 * 16];
     let result = EffectKind::Invert.run_cancellable(&Params::default(), 16, 16, source, &token);

@@ -86,7 +86,7 @@ impl TileSource<'_> {
         match self {
             TileSource::Pixels(p) => view.copy_from_slice(bytemuck::cast_slice(p)),
             TileSource::Window(w) => {
-                let all = crate::raster::IRect { x0: 0, y0: 0, x1: crate::doc::BUF, y1: crate::doc::BUF };
+                let all = inku_core::raster::IRect { x0: 0, y0: 0, x1: crate::doc::BUF, y1: crate::doc::BUF };
                 w.runs(all, |at, run| match run {
                     Ok(px) => view.slice(at * 4..(at + px.len()) * 4).copy_from_slice(bytemuck::cast_slice(px)),
                     Err(n) => view.slice(at * 4..(at + n) * 4).fill(0),

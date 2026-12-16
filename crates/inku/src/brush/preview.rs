@@ -10,8 +10,8 @@
 
 use crate::brush::blend::{AlphaLock, BlendMode};
 use crate::doc::Doc;
-use crate::raster::IRect;
-use crate::pixel::pixel;
+use inku_core::raster::IRect;
+use inku_core::pixel::pixel;
 use crate::tool::Tool;
 
 use super::path::PenSample;

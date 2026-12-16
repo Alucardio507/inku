@@ -4,7 +4,7 @@
 //! (`dab_coverage`, `tip_at`) is the one the GPU kernels mirror.
 
 use super::program::BrushProgram;
-use crate::raster::IRect;
+use inku_core::raster::IRect;
 
 /// Below this roundness the square's separable profile is blended towards the rounded
 /// superellipse's Euclidean-distance profile. This keeps the square's corners soft without

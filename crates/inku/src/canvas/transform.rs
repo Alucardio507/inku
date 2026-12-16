@@ -59,7 +59,7 @@ impl State {
     }
 
     /// How long a horizontal and a vertical edge of the box look on screen.
-    pub(super) fn edge_lengths(&self, xf: &crate::geometry::Xf) -> (f64, f64) {
+    pub(super) fn edge_lengths(&self, xf: &inku_core::geometry::Xf) -> (f64, f64) {
         let v = self.view;
         let len = |a: (f64, f64), b: (f64, f64)| ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt();
         let corners = xf.corners().map(|p| v.to_screen(p.0, p.1));

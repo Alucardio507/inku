@@ -47,8 +47,8 @@ use crate::{
     gpu::{make_buffer, GpuContext},
     brush::readback::{async_readback_enabled, Collect, Dirty, Readbacks},
     gpu_util::compute_pipeline,
-    raster::IRect,
 };
+use inku_core::raster::IRect;
 
 use super::program::BrushProgram;
 

@@ -36,8 +36,8 @@ use crate::{
     brush::preset::{BrushDirection, DEFAULT_SPACING},
     brush::program::BrushProgram,
     doc::{Doc, TILE},
-    raster::{square_sweep, IRect, RoundBrush},
 };
+use inku_core::raster::{square_sweep, IRect, RoundBrush};
 
 /// What one queued step covers (see the module notes).
 #[derive(Clone, Copy)]

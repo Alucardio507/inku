@@ -243,7 +243,7 @@ impl GpuCanvas {
         if w == 0 || h == 0 {
             return;
         }
-        let r = crate::raster::IRect { x0: x as i32, y0: y as i32, x1: (x + w) as i32, y1: (y + h) as i32 };
+        let r = inku_core::raster::IRect { x0: x as i32, y0: y as i32, x1: (x + w) as i32, y1: (y + h) as i32 };
         if w * h * 4 >= DIRECT_UPLOAD_BYTES {
             let row = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
             let bytes = row as u64 * h as u64;

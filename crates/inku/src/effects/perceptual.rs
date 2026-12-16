@@ -7,7 +7,7 @@
 //! white balance gains, the auto levels range).
 
 use super::*;
-use crate::color_math::{linear_to_srgb_f32, srgb_to_linear_f32};
+use inku_core::color_math::{linear_to_srgb_f32, srgb_to_linear_f32};
 
 const GREY: [u8; 3] = [128, 128, 128];
 

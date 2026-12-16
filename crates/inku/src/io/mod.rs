@@ -26,7 +26,7 @@
 //! `container` (the file's boxes), `blobs` (reusing unchanged layers), `disk` (writing safely).
 
 use crate::doc::{available_memory_bytes, data_from_pixels, DocData, LayerData, Snapshot, SnapshotSource, StackData};
-use crate::pixel_buffer::{AlphaMode, ColorSpace, PixelBuffer, PixelLayout};
+use inku_core::pixel_buffer::{AlphaMode, ColorSpace, PixelBuffer, PixelLayout};
 use jpegxl_rs::{encode::EncoderSpeed, ThreadsRunner};
 use std::{
     borrow::Cow,

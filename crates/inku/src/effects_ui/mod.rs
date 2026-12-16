@@ -18,7 +18,7 @@
 //! The last settings of each effect (applied, cancelled or swapped away from) are remembered for the session.
 
 use crate::canvas::InkCanvas;
-use crate::compute::CancellationToken;
+use inku_core::compute::CancellationToken;
 use crate::effects::{EffectKind, Kind, ParamDef, Params, Value};
 use crate::dock::DOCK_RESERVE;
 use gtk4 as gtk;

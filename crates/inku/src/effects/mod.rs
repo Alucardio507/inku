@@ -21,7 +21,7 @@
 //! `perceptual`, `filters`, `jxl`, `gpu_only`); `params` (setting builders), `walker` (lines at
 //! any angle).
 
-use crate::compute::par_chunks;
+use inku_core::compute::par_chunks;
 
 mod blur;
 mod dither;
@@ -402,9 +402,9 @@ impl EffectKind {
         w: usize,
         h: usize,
         px: Vec<u32>,
-        token: &crate::compute::CancellationToken,
+        token: &inku_core::compute::CancellationToken,
     ) -> Result<Vec<u32>, String> {
-        let output = crate::compute::with_cancellation(token, || self.run(p, w, h, px));
+        let output = inku_core::compute::with_cancellation(token, || self.run(p, w, h, px));
         if token.is_cancelled() {
             Err("cancelled".into())
         } else {

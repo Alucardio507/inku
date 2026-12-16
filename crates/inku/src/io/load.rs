@@ -117,7 +117,7 @@ pub(super) fn read_layers(payload: &[u8], progress: &Progress) -> Result<StackDa
                 // Merge colours + alpha over all cores (a serial per-pixel loop was a large part
                 // of the open time on a 16-megapixel two-layer file).
                 let mut rgba = vec![0u8; n * 4];
-                crate::compute::par_chunks(&mut rgba, PAR_PIXELS * 4, |chunk, dst| {
+                inku_core::compute::par_chunks(&mut rgba, PAR_PIXELS * 4, |chunk, dst| {
                     let first = chunk * PAR_PIXELS;
                     for (k, o) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                         o[..3].copy_from_slice(&px_at(&c, first + k).0);

@@ -73,7 +73,7 @@ impl Xf {
 
     /// Exact sine/cosine at quarter turns. Avoid tiny floating-point residuals moving a
     /// pixel-centre sample across an integer boundary during a lossless 90°/180°/270° turn.
-    pub(crate) fn rotation_sin_cos(&self) -> (f64, f64) {
+    pub fn rotation_sin_cos(&self) -> (f64, f64) {
         match self.rotation_mdeg.rem_euclid(360_000) {
             0 => (0.0, 1.0),
             90_000 => (1.0, 0.0),

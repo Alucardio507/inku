@@ -84,7 +84,7 @@ impl InkCanvas {
                 let shade = 40 + (layer as u32 * 37) % 160;
                 let colour = u32::from_ne_bytes([shade as u8, (255 - shade) as u8, 128, 255]);
                 st.doc.begin_stroke();
-                st.doc.fill_rect(crate::raster::IRect { x0: 0, y0: 0, x1: w, y1: h }, crate::pixel::Ink::solid(colour));
+                st.doc.fill_rect(inku_core::raster::IRect { x0: 0, y0: 0, x1: w, y1: h }, inku_core::pixel::Ink::solid(colour));
                 st.doc.end_stroke();
             }
             st.doc.select_layer(active);

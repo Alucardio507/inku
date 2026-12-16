@@ -4,7 +4,7 @@
 //! (`brush::gpu_ink`) and the Blend tool (`brush::gpu_wet`); `P` is what each keeps about a submit to read its
 //! results. `Dirty` decides when a stroke's changed tiles come back at all (a bandwidth budget).
 
-use crate::raster::IRect;
+use inku_core::raster::IRect;
 use std::{
     collections::VecDeque,
     sync::{
