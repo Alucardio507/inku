@@ -778,3 +778,28 @@ fn wire_closing(app: &Rc<App>) {
         glib::Propagation::Proceed
     });
 }
+
+/// Send GTK / GDK / GSK / GLib warnings and criticals (the `Gsk-WARNING: Clipping is broken`
+/// kind, which otherwise only appear on the terminal) into the log. Still echoed to stderr.
+/// Installed once at startup; costs one atomic load per message while logging is off.
+pub(crate) fn install_glib_capture() {
+    use crate::log::{self, Level};
+    use gtk4::glib::LogLevel;
+    gtk4::glib::log_set_default_handler(|domain, level, message| {
+        let (label, kind) = match level {
+            LogLevel::Error => ("ERROR", Some(Level::Error)),
+            LogLevel::Critical => ("CRITICAL", Some(Level::Error)),
+            LogLevel::Warning => ("WARNING", Some(Level::Warn)),
+            LogLevel::Message => ("Message", None),
+            LogLevel::Info => ("Info", None),
+            _ => ("Debug", None),
+        };
+        let domain = domain.unwrap_or("GLib");
+        if kind.is_some() || std::env::var_os("G_MESSAGES_DEBUG").is_some() {
+            eprintln!("{domain}-{label}: {message}");
+        }
+        if let Some(kind) = kind {
+            log::record(kind, format!("{domain}: {message}"));
+        }
+    });
+}

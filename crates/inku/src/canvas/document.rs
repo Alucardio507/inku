@@ -88,7 +88,7 @@ impl InkCanvas {
         st.saved_id = state_id;
         drop(st);
         self.notify_changed();
-        crate::perf::trim_memory_soon(); // the flattened copy used for saving is gone now
+        trim_memory_soon(); // the flattened copy used for saving is gone now
         true
     }
 
@@ -158,6 +158,15 @@ impl InkCanvas {
         self.queue_draw();
         self.notify_changed();
         self.notify_tool_changed(); // the largest brush follows the canvas size
-        crate::perf::trim_memory_soon(); // give the old drawing's memory back to the OS
+        trim_memory_soon(); // give the old drawing's memory back to the OS
     }
+}
+
+/// Trim now, and again shortly after: GTK releases the old textures (and the render node that
+/// still shows them) only once it has painted a frame without them.
+fn trim_memory_soon() {
+    use std::time::Duration;
+    crate::perf::trim_memory();
+    gtk4::glib::timeout_add_local_once(Duration::from_millis(400), crate::perf::trim_memory);
+    gtk4::glib::timeout_add_local_once(Duration::from_millis(2500), crate::perf::trim_memory);
 }

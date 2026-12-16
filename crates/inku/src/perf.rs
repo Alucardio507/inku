@@ -157,15 +157,6 @@ pub fn trim_memory() {
     }
 }
 
-/// Trim now, and again shortly after: GTK releases the old textures (and the render node that
-/// still shows them) only once it has painted a frame without them.
-pub fn trim_memory_soon() {
-    use std::time::Duration;
-    trim_memory();
-    gtk4::glib::timeout_add_local_once(Duration::from_millis(400), trim_memory);
-    gtk4::glib::timeout_add_local_once(Duration::from_millis(2500), trim_memory);
-}
-
 /// Resident memory of this process, in bytes (Linux).
 pub fn rss_bytes() -> Option<u64> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;

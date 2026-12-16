@@ -119,7 +119,7 @@ use gtk::{gio, glib, prelude::*};
 
 fn main() -> glib::ExitCode {
     log::install_panic_hook();
-    log::install_glib_capture(); // GTK / GDK / GSK / GLib warnings and criticals
+    app::install_glib_capture(); // GTK / GDK / GSK / GLib warnings and criticals
     log::install_rust_log_capture(); // wgpu / naga / Vulkan driver warnings and errors
     // INKU_BENCH_COMPARE=[base,]new: compare benchmark results and quit (no window).
     if let Some(code) = bench::compare_from_env() {

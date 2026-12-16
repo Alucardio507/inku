@@ -46,7 +46,7 @@ pub const BUSY_SAVE: u8 = 1;
 pub const BUSY_OPEN: u8 = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Level {
+pub enum Level {
     Info,
     Warn,
     Error,
@@ -242,28 +242,12 @@ pub fn timed(label: &str, started: Instant, threshold_ms: f64) {
     }
 }
 
-/// Send GTK / GDK / GSK / GLib warnings and criticals (the `Gsk-WARNING: Clipping is broken`
-/// kind, which otherwise only appear on the terminal) into the log. Still echoed to stderr.
-/// Installed once at startup; costs one atomic load per message while logging is off.
-pub fn install_glib_capture() {
-    use gtk4::glib::LogLevel;
-    gtk4::glib::log_set_default_handler(|domain, level, message| {
-        let (label, kind) = match level {
-            LogLevel::Error => ("ERROR", Some(Level::Error)),
-            LogLevel::Critical => ("CRITICAL", Some(Level::Error)),
-            LogLevel::Warning => ("WARNING", Some(Level::Warn)),
-            LogLevel::Message => ("Message", None),
-            LogLevel::Info => ("Info", None),
-            _ => ("Debug", None),
-        };
-        let domain = domain.unwrap_or("GLib");
-        if kind.is_some() || std::env::var_os("G_MESSAGES_DEBUG").is_some() {
-            eprintln!("{domain}-{label}: {message}");
-        }
-        if let (Some(kind), true) = (kind, enabled()) {
-            with(|l| l.record(kind, format!("{domain}: {message}"), MAX_CHARS));
-        }
-    });
+/// Record a message another library reported (GLib, for one) without echoing it: the caller has
+/// printed it already. Nothing happens while logging is off.
+pub fn record(level: Level, text: impl Display) {
+    if enabled() {
+        with(|l| l.record(level, text.to_string(), MAX_CHARS));
+    }
 }
 
 /// Forward warnings and errors that wgpu, naga and the graphics driver layers report through

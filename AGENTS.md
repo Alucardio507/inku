@@ -160,7 +160,7 @@ io/load.rs ~150L Opening a drawing: a file saved here gets its layers back, any 
 io/mod.rs ~150L JPEG XL (lossless) save / open, with layers, built to never leave a bad
 io/save.rs ~350L Saving a drawing: what is saved (`SaveInput`), checking
 io/tests.rs ~300L Tests of saving and opening: round trips, foreign files, damaged files
-log.rs ~750L Opt-in diagnostic log, written for another AI (or a human) to read
+log.rs ~700L Opt-in diagnostic log, written for another AI (or a human) to read
 main.rs ~150L App entry and the list of every shortcut (the window and its wiring
 names.rs ~150L Random three-word drawing names ("quiet-amber-fox"), so a drawing
 no_wheel.rs ~50L The scroll wheel never changes a value: sliders and number fields
