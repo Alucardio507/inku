@@ -88,7 +88,6 @@ mod effects;
 mod effects_ui;
 mod gpu_canvas;
 mod gpu_fx;
-mod gpu_mip;
 mod names;
 mod no_wheel;
 mod perf_hud;

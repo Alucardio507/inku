@@ -177,7 +177,7 @@ fn atlas_mips_match_the_read_back_gpu_filter() {
         })
         .collect();
     for factor in [2u32, 4, 16] {
-        let expected = crate::gpu_mip::lanczos3_downsample_tiles(&[crate::gpu_mip::TileSource::Pixels(&tile[..])], factor)
+        let expected = inku_mip::lanczos3_downsample_tiles(&[inku_mip::TileSource::Pixels(&tile[..])], factor)
             .expect("read-back path")
             .remove(0);
         // From uploaded pixels, and from a resident full-resolution copy: the same texels.
@@ -186,7 +186,7 @@ fn atlas_mips_match_the_read_back_gpu_filter() {
         let from_resident = canvas.alloc(factor.trailing_zeros() as u8).unwrap();
         assert!(canvas.reduce_resident(std::slice::from_ref(&from_resident), std::slice::from_ref(&resident), factor, true));
         let slot = canvas.alloc(factor.trailing_zeros() as u8).unwrap();
-        assert!(canvas.reduce_into(std::slice::from_ref(&slot), &[crate::gpu_mip::TileSource::Pixels(&tile[..])], factor, true));
+        assert!(canvas.reduce_into(std::slice::from_ref(&slot), &[inku_mip::TileSource::Pixels(&tile[..])], factor, true));
         let dst = side / factor as usize;
         let edge = dst as f32;
         let frame = Frame {
@@ -229,7 +229,7 @@ fn atlas_pages_fit_two_to_an_allocator_block() {
 }
 
 /// Hard mips on the GPU (the centre sample, uploaded pictures, document windows and resident
-/// copies alike) are bit-identical to the CPU reference (`render::downsample_tile`).
+/// copies alike) are bit-identical to the CPU reference (`inku_mip::cpu::downsample_tile`).
 /// Tolerance: zero; nothing is filtered, every texel is a copy of one source texel.
 #[test]
 fn hard_atlas_mips_match_the_cpu_centre_sample() {
@@ -266,14 +266,14 @@ fn hard_atlas_mips_match_the_cpu_centre_sample() {
     let resident = canvas.alloc(0).unwrap();
     canvas.upload(&resident, inku_doc::as_bytes(&picture), None);
     for factor in [2u32, 4, 8, 16] {
-        let want: Vec<u8> = crate::render::downsample_tile(&picture, side, factor as usize, false)
+        let want: Vec<u8> = inku_mip::cpu::downsample_tile(&picture, side, factor as usize, false)
             .iter()
             .flat_map(|p| p.to_ne_bytes())
             .collect();
         let exp = factor.trailing_zeros() as u8;
         let (a, b, c) = (canvas.alloc(exp).unwrap(), canvas.alloc(exp).unwrap(), canvas.alloc(exp).unwrap());
-        assert!(canvas.reduce_into(std::slice::from_ref(&a), &[crate::gpu_mip::TileSource::Pixels(&picture)], factor, false));
-        assert!(canvas.reduce_into(std::slice::from_ref(&b), &[crate::gpu_mip::TileSource::Window(&window)], factor, false));
+        assert!(canvas.reduce_into(std::slice::from_ref(&a), &[inku_mip::TileSource::Pixels(&picture)], factor, false));
+        assert!(canvas.reduce_into(std::slice::from_ref(&b), &[inku_mip::TileSource::Window(&window)], factor, false));
         assert!(canvas.reduce_resident(std::slice::from_ref(&c), std::slice::from_ref(&resident), factor, false));
         for (name, slot) in [("uploaded picture", &a), ("document window", &b), ("resident copy", &c)] {
             let got = canvas.read_slot(slot).expect("read back");
@@ -339,12 +339,12 @@ fn window_uploads_match_the_assembled_picture() {
             for factor in [2u32, 8] {
                 let exp = factor.trailing_zeros() as u8;
                 let (a, b) = (canvas.alloc(exp).unwrap(), canvas.alloc(exp).unwrap());
-                assert!(canvas.reduce_into(std::slice::from_ref(&a), &[crate::gpu_mip::TileSource::Pixels(&picture)], factor, true));
-                assert!(canvas.reduce_into(std::slice::from_ref(&b), &[crate::gpu_mip::TileSource::Window(&window)], factor, true));
+                assert!(canvas.reduce_into(std::slice::from_ref(&a), &[inku_mip::TileSource::Pixels(&picture)], factor, true));
+                assert!(canvas.reduce_into(std::slice::from_ref(&b), &[inku_mip::TileSource::Window(&window)], factor, true));
                 assert!(canvas.read_slot(&a) == canvas.read_slot(&b), "tile {tx},{ty} mip 1/{factor} differs");
             }
-            let read_back = crate::gpu_mip::lanczos3_downsample_tiles(&[crate::gpu_mip::TileSource::Window(&window)], 4);
-            let expected = crate::gpu_mip::lanczos3_downsample_tiles(&[crate::gpu_mip::TileSource::Pixels(&picture)], 4);
+            let read_back = inku_mip::lanczos3_downsample_tiles(&[inku_mip::TileSource::Window(&window)], 4);
+            let expected = inku_mip::lanczos3_downsample_tiles(&[inku_mip::TileSource::Pixels(&picture)], 4);
             assert!(read_back == expected, "tile {tx},{ty}: read-back mips differ");
         }
     }
@@ -471,7 +471,7 @@ fn a_level_switch_after_the_fade_changes_nothing() {
         .collect();
     let mut level = |factor: u32| {
         let slot = canvas.alloc(factor.trailing_zeros() as u8).unwrap();
-        assert!(canvas.reduce_into(std::slice::from_ref(&slot), &[crate::gpu_mip::TileSource::Pixels(&tile[..])], factor, true));
+        assert!(canvas.reduce_into(std::slice::from_ref(&slot), &[inku_mip::TileSource::Pixels(&tile[..])], factor, true));
         slot
     };
     let (fine, coarse) = (level(2), level(4));

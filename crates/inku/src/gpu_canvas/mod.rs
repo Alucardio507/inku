@@ -81,7 +81,7 @@ pub(crate) use self::selection::{Band, Coverage, EDGE_BINS, EdgeDraw, Overlay, P
 pub(crate) struct GpuCanvas {
     context: Arc<GpuContext>,
     /// The device's mip filters (`gpu_mip::kernels`), kept: the reductions ask on every call.
-    mips: Arc<crate::gpu_mip::Pipelines>,
+    mips: Arc<inku_mip::Pipelines>,
     display: gdk::Display,
     pipeline: wgpu::RenderPipeline,
     frame_layout: wgpu::BindGroupLayout,
@@ -307,7 +307,7 @@ impl GpuCanvas {
         );
         Ok(GpuCanvas {
             fence: FrameFence::new(context.clone()),
-            mips: crate::gpu_mip::kernels(&context),
+            mips: inku_mip::kernels(&context),
             context,
             display,
             pipeline,

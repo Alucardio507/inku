@@ -49,7 +49,7 @@ impl GpuCanvas {
     /// sample) straight into `slots`, on the GPU, without reading anything back. All slots must be
     /// of the matching mip level. False if nothing was done (the caller then prepares the pixels
     /// itself).
-    pub(crate) fn reduce_into(&mut self, slots: &[Rc<GpuSlot>], tiles: &[crate::gpu_mip::TileSource<'_>], factor: u32, smooth: bool) -> bool {
+    pub(crate) fn reduce_into(&mut self, slots: &[Rc<GpuSlot>], tiles: &[inku_mip::TileSource<'_>], factor: u32, smooth: bool) -> bool {
         if slots.is_empty() || slots.len() != tiles.len() {
             return false;
         }
@@ -70,7 +70,7 @@ impl GpuCanvas {
                 end += 1;
             }
             let Some(page) = self.pages[exp as usize].get(page_index as usize) else { return false };
-            let group_tiles: Vec<crate::gpu_mip::TileSource<'_>> = order[start..end].iter().map(|&i| tiles[i]).collect();
+            let group_tiles: Vec<inku_mip::TileSource<'_>> = order[start..end].iter().map(|&i| tiles[i]).collect();
             let group_layers: Vec<u32> = order[start..end].iter().map(|&i| slots[i].layer as u32).collect();
             if !self.mips.mip_into_atlas(&self.context, &group_tiles, factor, &page.texture, &group_layers, smooth) {
                 return false;

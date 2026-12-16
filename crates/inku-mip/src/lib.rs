@@ -1,6 +1,9 @@
-//! The canvas mip filters on the GPU: zoomed-out tiles reduced by a separable Lanczos3 filter
-//! (smooth) or by centre samples (hard), into plain buffers or straight into the GPU canvas's
-//! atlas pages. The kernels live on the shared device (`kernels`: a `gpu::GpuContext::part`).
+//! The canvas mip filters: zoomed-out tiles reduced by a separable Lanczos3 filter (smooth) or by
+//! centre samples (hard). Here on the GPU, into plain buffers or straight into the GPU canvas's
+//! atlas pages; the kernels live on the shared device (`kernels`: an `inku_gpu::GpuContext::part`).
+//! `cpu` is the same filter on the CPU, their exact reference.
+
+pub mod cpu;
 
 use std::sync::{mpsc, Mutex};
 
@@ -12,41 +15,41 @@ use inku_gpu::util::compute_pipeline;
 // Mip generation for zoomed-out canvas tiles. Every mip shader starts with `MIP_COMMON_WGSL`; the
 // Lanczos3 ones also with `LANCZOS_WGSL`, whose two separable passes keep the number of taps
 // linear in the source footprint instead of doing a large 2D convolution.
-const MIP_COMMON_WGSL: &str = include_str!("gpu_mip/mip_common.wgsl");
+const MIP_COMMON_WGSL: &str = include_str!("mip_common.wgsl");
 
 /// The Lanczos3 filter along one axis. Each shader using it defines `tap(tile, along, across)`:
 /// its source texel (0..255 floats) at `along` on the filtered axis (already clamped to the
 /// tile) and `across` on the other.
-const LANCZOS_WGSL: &str = include_str!("gpu_mip/lanczos.wgsl");
+const LANCZOS_WGSL: &str = include_str!("lanczos.wgsl");
 
 /// Horizontal pass: uploaded tile pictures to a float buffer of `dst_side x src_side` per tile.
-const MIP_HORIZONTAL_WGSL: &str = include_str!("gpu_mip/mip_horizontal.wgsl");
+const MIP_HORIZONTAL_WGSL: &str = include_str!("mip_horizontal.wgsl");
 
 /// Vertical pass: the horizontal pass's buffer to packed premultiplied pixels (read back).
-const MIP_VERTICAL_WGSL: &str = include_str!("gpu_mip/mip_vertical.wgsl");
+const MIP_VERTICAL_WGSL: &str = include_str!("mip_vertical.wgsl");
 
 /// The vertical Lanczos3 pass for the GPU canvas: the same filter, but the reduced tile is
 /// written straight into its slot of a canvas atlas page (a 2D array texture) instead of a
-/// buffer that would have to be read back. Same rounding as `pack_premultiplied`, so the stored
+/// buffer that would have to be read back. Same rounding as `cpu::pack_premultiplied`, so the stored
 /// texels are bit-identical to the read-back path.
-const MIP_VERTICAL_ATLAS_WGSL: &str = include_str!("gpu_mip/mip_vertical_atlas.wgsl");
+const MIP_VERTICAL_ATLAS_WGSL: &str = include_str!("mip_vertical_atlas.wgsl");
 
 /// The horizontal Lanczos3 pass reading a full-resolution tile straight from a GPU canvas atlas
 /// page (the resident document copy) instead of an uploaded buffer: zoomed-out pictures of an
 /// edited tile are rebuilt entirely on the GPU. Texels are turned back into the exact 0..255
 /// integers the buffer path reads, so both paths filter the same numbers.
-const MIP_HORIZONTAL_FROM_ATLAS_WGSL: &str = include_str!("gpu_mip/mip_horizontal_from_atlas.wgsl");
+const MIP_HORIZONTAL_FROM_ATLAS_WGSL: &str = include_str!("mip_horizontal_from_atlas.wgsl");
 
 /// Hard (nearest) mips for the GPU canvas: each reduced texel is the source's centre sample,
-/// `(x * factor + factor / 2, y * factor + factor / 2)`, as `render::downsample_tile` does on the
+/// `(x * factor + factor / 2, y * factor + factor / 2)`, as `cpu::downsample_tile` does on the
 /// CPU. Nothing is filtered, so the stored texels are bit-identical to the CPU reference. This
 /// variant reads uploaded tile pictures (the same source buffer layout as the Lanczos3 passes).
-const NEAREST_INTO_ATLAS_WGSL: &str = include_str!("gpu_mip/nearest_into_atlas.wgsl");
+const NEAREST_INTO_ATLAS_WGSL: &str = include_str!("nearest_into_atlas.wgsl");
 
 /// Hard mips reduced GPU to GPU: the centre sample of a resident full-resolution tile (an atlas
 /// level-0 page) stored into a slot of the reduced level. Texels go through the same exact
 /// 0..255 integers as `NEAREST_INTO_ATLAS_WGSL`.
-const NEAREST_ATLAS_TO_ATLAS_WGSL: &str = include_str!("gpu_mip/nearest_atlas_to_atlas.wgsl");
+const NEAREST_ATLAS_TO_ATLAS_WGSL: &str = include_str!("nearest_atlas_to_atlas.wgsl");
 
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -58,7 +61,7 @@ struct MipParams {
 }
 
 /// The view filter runs on the shared high-performance compute adapter whenever its pipelines exist.
-pub(crate) fn supports_lanczos3() -> bool {
+pub fn supports_lanczos3() -> bool {
     shared_context().is_some_and(|context| kernels(&context).supports_lanczos3())
 }
 
@@ -66,7 +69,7 @@ pub(crate) fn supports_lanczos3() -> bool {
 /// pixels, or a document tile window, whose bordered picture is then put together straight in
 /// the upload memory (the document keeps no bordered copy; see `doc::TileWindow`).
 #[derive(Clone, Copy)]
-pub(crate) enum TileSource<'a> {
+pub enum TileSource<'a> {
     Pixels(&'a [u32]),
     Window(&'a inku_doc::TileWindow),
 }
@@ -95,7 +98,7 @@ impl TileSource<'_> {
 }
 
 /// Prepare mip tiles with the GPU Lanczos3 compute path, if the device and pipelines are ready.
-pub(crate) fn lanczos3_downsample_tiles(tiles: &[TileSource<'_>], factor: u32) -> Option<Vec<Vec<u32>>> {
+pub fn lanczos3_downsample_tiles(tiles: &[TileSource<'_>], factor: u32) -> Option<Vec<Vec<u32>>> {
     let context = shared_context()?;
     kernels(&context).lanczos3_downsample_tiles(&context, tiles, factor)
 }
@@ -138,7 +141,7 @@ struct AtlasScratch {
 
 /// The mip filter kernels (each optional: a missing one sends that filter back to the CPU)
 /// and the scratch buffers kept between calls.
-pub(crate) struct Pipelines {
+pub struct Pipelines {
     /// Separable GPU Lanczos3 downsampler used by the canvas mip cache when available.
     horizontal: Option<wgpu::ComputePipeline>,
     vertical: Option<wgpu::ComputePipeline>,
@@ -207,25 +210,25 @@ impl Pipelines {
 
 /// Build the mip filters on the GPU init thread (`gpu::on_ready`), so the first zoom out never
 /// waits for a shader compile.
-pub(crate) fn warm_up(ctx: &GpuContext) {
+pub fn warm_up(ctx: &GpuContext) {
     kernels(ctx);
 }
 
 /// This device's mip filters (built by the warm-up or on first use; a filter that failed to
 /// validate is `None` inside, and `supports_*` says so).
-pub(crate) fn kernels(ctx: &GpuContext) -> std::sync::Arc<Pipelines> {
+pub fn kernels(ctx: &GpuContext) -> std::sync::Arc<Pipelines> {
     ctx.part(|c| Some(Pipelines::new(&c.device))).expect("the mip filters always build")
 }
 
 impl Pipelines {
     /// Whether both passes of the canvas Lanczos3 filter were validated on this device.
-    pub(crate) fn supports_lanczos3(&self) -> bool {
+    pub fn supports_lanczos3(&self) -> bool {
         self.horizontal.is_some() && self.vertical.is_some()
     }
 
     /// Downsample a batch of equally-sized tile buffers on the GPU. The two compute passes are
     /// submitted together and copied back once per bounded batch; GDK then owns the resulting bytes.
-    pub(crate) fn lanczos3_downsample_tiles(&self, ctx: &GpuContext, tiles: &[TileSource<'_>], factor: u32) -> Option<Vec<Vec<u32>>> {
+    pub fn lanczos3_downsample_tiles(&self, ctx: &GpuContext, tiles: &[TileSource<'_>], factor: u32) -> Option<Vec<Vec<u32>>> {
         let horizontal = self.horizontal.as_ref()?;
         let vertical = self.vertical.as_ref()?;
         if tiles.is_empty() || factor <= 1 || factor > 16 || !factor.is_power_of_two() {
@@ -327,7 +330,7 @@ impl Pipelines {
 
     /// Whether `mip_into_atlas` can run on this device for this filter (smooth = Lanczos3,
     /// otherwise the hard centre sample).
-    pub(crate) fn supports_atlas_mips(&self, smooth: bool) -> bool {
+    pub fn supports_atlas_mips(&self, smooth: bool) -> bool {
         if smooth {
             self.horizontal.is_some() && self.vertical_atlas.is_some()
         } else {
@@ -336,7 +339,7 @@ impl Pipelines {
     }
 
     /// Whether `mip_atlas_to_atlas` can run on this device for this filter.
-    pub(crate) fn supports_atlas_to_atlas(&self, smooth: bool) -> bool {
+    pub fn supports_atlas_to_atlas(&self, smooth: bool) -> bool {
         if smooth {
             self.horizontal_atlas.is_some() && self.vertical_atlas.is_some()
         } else {
@@ -349,7 +352,7 @@ impl Pipelines {
     /// texture with storage binding, side BUF / factor). Only queues the work: nothing is read
     /// back and nothing waits, so a canvas frame submitted afterwards sees the new texels. False
     /// if the device cannot do it (nothing was queued).
-    pub(crate) fn mip_into_atlas(&self, ctx: &GpuContext, tiles: &[TileSource<'_>], factor: u32, atlas: &wgpu::Texture, layers: &[u32], smooth: bool) -> bool {
+    pub fn mip_into_atlas(&self, ctx: &GpuContext, tiles: &[TileSource<'_>], factor: u32, atlas: &wgpu::Texture, layers: &[u32], smooth: bool) -> bool {
         if !self.supports_atlas_mips(smooth) {
             return false;
         }
@@ -464,7 +467,7 @@ impl Pipelines {
     /// work, as ONE submission whatever the tile count (the canvas asks for hundreds of tiles in
     /// a frame when every level is reduced from resident tiles; a submit per small batch cost
     /// the UI thread more than the GPU work). False if the device cannot do it.
-    pub(crate) fn mip_atlas_to_atlas(
+    pub fn mip_atlas_to_atlas(
         &self,
         ctx: &GpuContext,
         src: &wgpu::Texture,

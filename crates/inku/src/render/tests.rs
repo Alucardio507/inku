@@ -55,30 +55,6 @@ fn mip_damage_rounds_outward_to_cover_filter_footprints() {
 }
 
 #[test]
-fn lanczos3_mip_preserves_constant_premultiplied_colours() {
-    let colour = u32::from_ne_bytes([48, 32, 16, 128]);
-    let source = vec![colour; 16 * 16];
-    let reduced = downsample_tile(&source, 16, 2, true);
-    assert!(reduced.iter().all(|&pixel| pixel == colour));
-    assert!(reduced.iter().all(|&pixel| {
-        let [r, g, b, a] = pixel.to_ne_bytes();
-        r <= a && g <= a && b <= a
-    }));
-}
-
-#[test]
-fn hard_mip_uses_the_centre_sample_without_blending() {
-    let source = vec![
-        u32::from_ne_bytes([1, 2, 3, 4]),
-        u32::from_ne_bytes([5, 6, 7, 8]),
-        u32::from_ne_bytes([9, 10, 11, 12]),
-        u32::from_ne_bytes([13, 14, 15, 16]),
-    ];
-    let reduced = downsample_tile(&source, 2, 2, false);
-    assert_eq!(reduced, vec![source[3]]);
-}
-
-#[test]
 fn the_coarser_level_fades_in_before_the_switch_to_it() {
     // Level 2 is shown from device scale 0.5 down to 0.25; its last 0.3 octave fades level 4 in.
     assert_eq!(coarser_fade(0.45, 1.0, 2), None);

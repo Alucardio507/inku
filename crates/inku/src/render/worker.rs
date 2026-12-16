@@ -175,15 +175,15 @@ pub(super) fn build_tiles_inner(jobs: &[Job]) -> (Vec<Vec<u32>>, bool) {
         // Interior tiles' pictures are put together straight in the GPU's upload memory; only
         // canvas-edge tiles (their outside repeats the edge pixels) are built here first.
         let edges: Vec<Option<Vec<u32>>> = jobs.iter().map(|job| job.on_border().then(|| job.picture())).collect();
-        let inputs: Vec<crate::gpu_mip::TileSource> = jobs
+        let inputs: Vec<inku_mip::TileSource> = jobs
             .iter()
             .zip(&edges)
             .map(|(job, edge)| match edge {
-                Some(p) => crate::gpu_mip::TileSource::Pixels(p),
-                None => crate::gpu_mip::TileSource::Window(&job.pixels),
+                Some(p) => inku_mip::TileSource::Pixels(p),
+                None => inku_mip::TileSource::Window(&job.pixels),
             })
             .collect();
-        if let Some(outputs) = crate::gpu_mip::lanczos3_downsample_tiles(&inputs, factor as u32)
+        if let Some(outputs) = inku_mip::lanczos3_downsample_tiles(&inputs, factor as u32)
             && outputs.len() == jobs.len() {
                 return (outputs, true);
             }

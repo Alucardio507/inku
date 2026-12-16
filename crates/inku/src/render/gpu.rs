@@ -355,12 +355,12 @@ impl TileTextureCache {
             // Interior tiles' pictures are put together in the GPU's upload memory; canvas-edge
             // tiles repeat their edge pixels into the gutter first (as on the CPU path).
             let edges: Vec<Option<Vec<u32>>> = group.iter().map(|job| job.on_border().then(|| job.picture())).collect();
-            let tiles: Vec<crate::gpu_mip::TileSource> = group
+            let tiles: Vec<inku_mip::TileSource> = group
                 .iter()
                 .zip(&edges)
                 .map(|(job, edge)| match edge {
-                    Some(p) => crate::gpu_mip::TileSource::Pixels(p),
-                    None => crate::gpu_mip::TileSource::Window(&job.pixels),
+                    Some(p) => inku_mip::TileSource::Pixels(p),
+                    None => inku_mip::TileSource::Window(&job.pixels),
                 })
                 .collect();
             if !gpu.reduce_into(&slots, &tiles, factor as u32, smooth) {

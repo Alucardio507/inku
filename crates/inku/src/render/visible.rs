@@ -171,7 +171,7 @@ impl TileTextureCache {
             0
         };
         let ring = ring.clamp(0, 8);
-        self.gpu_ok = smooth && crate::gpu_mip::supports_lanczos3();
+        self.gpu_ok = smooth && inku_mip::supports_lanczos3();
         let gpu_mips = self.gpu_flag(smooth, mip_factor);
         self.update_residency(stack, smooth);
         let signature = VisibleSignature {

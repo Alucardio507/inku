@@ -1,6 +1,6 @@
 //! The mip maths on the CPU: which zoom level a view wants and prefetches, the fade into the
-//! next one close to a switch (`coarser_fade`), the Lanczos3 reduction of a tile picture, and
-//! filling its border outside the canvas.
+//! next one close to a switch (`coarser_fade`), a tile picture reduced for GDK (with
+//! `inku_mip::cpu`), and filling its border outside the canvas.
 
 use super::*;
 
@@ -120,100 +120,7 @@ pub(super) fn prepare_tile_pixels(picture: Vec<u32>, factor: usize, smooth: bool
     if factor == 1 {
         return picture;
     }
-    downsample_tile(&picture, doc::BUF as usize, factor, smooth)
-}
-
-/// Lanczos3 reconstruction weights for one reduced texel. The picture's border of neighbour
-/// pixels supplies the complete support on every visible tile edge; clamping here only affects
-/// hidden gutter texels.
-pub(super) fn lanczos_weights(dst: usize, source_side: usize, factor: usize) -> Vec<(usize, f32)> {
-    let scale = factor as f32;
-    let centre = (dst as f32 + 0.5) * scale - 0.5;
-    let radius = 3.0 * scale;
-    let first = (centre - radius).floor() as isize;
-    let last = (centre + radius).ceil() as isize;
-    let mut weights = Vec::with_capacity((factor * 6 + 2).min(source_side + 1));
-    let mut total = 0.0f32;
-    for sample in first..=last {
-        let x = (sample as f32 - centre) / scale;
-        if x.abs() >= 3.0 {
-            continue;
-        }
-        let sinc = |v: f32| {
-            if v.abs() < 1e-6 { 1.0 } else {
-                let p = std::f32::consts::PI * v;
-                p.sin() / p
-            }
-        };
-        let weight = sinc(x) * sinc(x / 3.0);
-        let source = sample.clamp(0, source_side as isize - 1) as usize;
-        weights.push((source, weight));
-        total += weight;
-    }
-    if total.abs() > 1e-6 {
-        for (_, weight) in &mut weights {
-            *weight /= total;
-        }
-    }
-    weights
-}
-
-pub(super) fn pack_premultiplied(rgba: [f32; 4]) -> u32 {
-    let channel = |value: f32| value.round().clamp(0.0, 255.0) as u8;
-    let a = channel(rgba[3]);
-    let r = channel(rgba[0]).min(a);
-    let g = channel(rgba[1]).min(a);
-    let b = channel(rgba[2]).min(a);
-    u32::from_ne_bytes([r, g, b, a])
-}
-
-/// Downsample premultiplied RGBA words. Smooth mode uses a separable Lanczos3 windowed-sinc
-/// filter; the GPU compute path uses the same kernel by default. Nearest remains available for
-/// deliberately hard pixel previews and as a diagnostic fallback.
-pub(crate) fn downsample_tile(source: &[u32], side: usize, factor: usize, smooth: bool) -> Vec<u32> {
-    debug_assert!(factor > 1 && side.is_multiple_of(factor));
-    debug_assert_eq!(source.len(), side * side);
-    let out_side = side / factor;
-    let mut out = vec![0u32; out_side * out_side];
-    if !smooth {
-        let centre = factor / 2;
-        for y in 0..out_side {
-            for x in 0..out_side {
-                out[y * out_side + x] = source[(y * factor + centre) * side + x * factor + centre];
-            }
-        }
-        return out;
-    }
-
-    let weights: Vec<Vec<(usize, f32)>> = (0..out_side)
-        .map(|i| lanczos_weights(i, side, factor))
-        .collect();
-    let mut horizontal = vec![[0.0f32; 4]; side * out_side];
-    for y in 0..side {
-        for x in 0..out_side {
-            let mut sum = [0.0f32; 4];
-            for &(sx, weight) in &weights[x] {
-                let rgba = source[y * side + sx].to_ne_bytes();
-                for c in 0..4 {
-                    sum[c] += rgba[c] as f32 * weight;
-                }
-            }
-            horizontal[y * out_side + x] = sum;
-        }
-    }
-    for y in 0..out_side {
-        for x in 0..out_side {
-            let mut sum = [0.0f32; 4];
-            for &(sy, weight) in &weights[y] {
-                let rgba = horizontal[sy * out_side + x];
-                for c in 0..4 {
-                    sum[c] += rgba[c] * weight;
-                }
-            }
-            out[y * out_side + x] = pack_premultiplied(sum);
-        }
-    }
-    out
+    inku_mip::cpu::downsample_tile(&picture, doc::BUF as usize, factor, smooth)
 }
 
 /// Outside-canvas storage is transparent, but the texture repeats the nearest real edge pixel
