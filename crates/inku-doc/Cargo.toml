@@ -1,0 +1,14 @@
+[package]
+name = "inku-doc"
+description = "The document: layers of sparse pixel tiles, their undo history, painting, lifting, snapshots, and the selection that clips them"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+inku-core = { path = "../inku-core" }
+inku-diag = { path = "../inku-diag" }
+
+[lints]
+workspace = true

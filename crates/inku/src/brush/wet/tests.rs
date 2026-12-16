@@ -283,8 +283,8 @@ fn motion_blur_smears_only_along_the_stroke() {
 
 /// A picture on the bottom layer, an empty layer over it (selected) and, with `top`, a
 /// translucent green layer over that.
-fn layered(top: bool) -> crate::doc::LayerStack {
-    let mut stack = crate::doc::LayerStack::new(400, 120);
+fn layered(top: bool) -> inku_doc::LayerStack {
+    let mut stack = inku_doc::LayerStack::new(400, 120);
     stack.fill_rect(IRect { x0: 0, y0: 0, x1: 200, y1: 120 }, inku_core::pixel::pixel(240, 30, 20, 255));
     stack.fill_rect(IRect { x0: 200, y0: 0, x1: 400, y1: 120 }, inku_core::pixel::pixel(20, 40, 240, 255));
     stack.fill_rect(IRect { x0: 120, y0: 30, x1: 150, y1: 80 }, inku_core::pixel::pixel(240, 220, 30, 255));
@@ -298,7 +298,7 @@ fn layered(top: bool) -> crate::doc::LayerStack {
 }
 
 /// One wavy stroke across `layered(top)` with the brush picking up `from`; the stack after.
-fn blend_layered(top: bool, from: PickFrom, kind: SmudgeKind, space: MixSpace) -> crate::doc::LayerStack {
+fn blend_layered(top: bool, from: PickFrom, kind: SmudgeKind, space: MixSpace) -> inku_doc::LayerStack {
     let mut stack = layered(top);
     let mut style = blend_style(BrushPreset::default().with(|o| {
         o.wet.kind = kind;
@@ -326,7 +326,7 @@ fn blend_layered(top: bool, from: PickFrom, kind: SmudgeKind, space: MixSpace) -
 #[test]
 fn blending_on_an_empty_layer_picks_up_the_layers_below() {
     // (`Doc::pixel_at`: the selected layer alone; the stack's own `pixel_at` is the picture.)
-    let alpha_at = |st: &crate::doc::LayerStack, x: i32| Doc::pixel_at(st, x, 60).to_ne_bytes()[3];
+    let alpha_at = |st: &inku_doc::LayerStack, x: i32| Doc::pixel_at(st, x, 60).to_ne_bytes()[3];
     // Only this layer: there is nothing on it to blend.
     let alone = blend_layered(false, PickFrom::Layer, SmudgeKind::Smear, MixSpace::Standard);
     assert!((0..400).all(|x| alpha_at(&alone, x) == 0), "an empty layer stays empty");

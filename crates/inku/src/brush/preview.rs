@@ -9,7 +9,7 @@
 //! same engines as the canvas (the GPU's when it is ready), the whole stroke as one batch.
 
 use crate::brush::blend::{AlphaLock, BlendMode};
-use crate::doc::Doc;
+use inku_doc::Doc;
 use inku_core::raster::IRect;
 use inku_core::pixel::pixel;
 use crate::tool::Tool;

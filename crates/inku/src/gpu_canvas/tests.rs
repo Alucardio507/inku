@@ -166,7 +166,7 @@ fn atlas_mips_match_the_read_back_gpu_filter() {
         eprintln!("no atlas mip pass: skipping");
         return;
     }
-    let side = crate::doc::BUF as usize;
+    let side = inku_doc::BUF as usize;
     // A busy, premultiplied test picture.
     let tile: Vec<u32> = (0..side * side)
         .map(|i| {
@@ -182,7 +182,7 @@ fn atlas_mips_match_the_read_back_gpu_filter() {
             .remove(0);
         // From uploaded pixels, and from a resident full-resolution copy: the same texels.
         let resident = canvas.alloc(0).unwrap();
-        canvas.upload(&resident, crate::doc::as_bytes(&tile), None);
+        canvas.upload(&resident, inku_doc::as_bytes(&tile), None);
         let from_resident = canvas.alloc(factor.trailing_zeros() as u8).unwrap();
         assert!(canvas.reduce_resident(std::slice::from_ref(&from_resident), std::slice::from_ref(&resident), factor, true));
         let slot = canvas.alloc(factor.trailing_zeros() as u8).unwrap();
@@ -248,23 +248,23 @@ fn hard_atlas_mips_match_the_cpu_centre_sample() {
             [c(5).min(a), c(11).min(a), c(17).min(a), a]
         })
         .collect();
-    let stack = crate::doc::LayerStack::from_data(crate::doc::StackData {
+    let stack = inku_doc::LayerStack::from_data(inku_doc::StackData {
         w,
         h,
-        layers: vec![crate::doc::LayerData {
+        layers: vec![inku_doc::LayerData {
             name: "test".into(),
             visible: true,
             locked: false,
             opacity: 1.0,
-            pixels: crate::doc::data_from_pixels(w, h, 4, &rgba),
+            pixels: inku_doc::data_from_pixels(w, h, 4, &rgba),
         }],
         active: 0,
     });
-    let side = crate::doc::BUF as usize;
+    let side = inku_doc::BUF as usize;
     let window = stack.tile_render_data(0, 1, 1).expect("a picture").pixels;
     let picture = window.to_vec();
     let resident = canvas.alloc(0).unwrap();
-    canvas.upload(&resident, crate::doc::as_bytes(&picture), None);
+    canvas.upload(&resident, inku_doc::as_bytes(&picture), None);
     for factor in [2u32, 4, 8, 16] {
         let want: Vec<u8> = crate::render::downsample_tile(&picture, side, factor as usize, false)
             .iter()
@@ -300,15 +300,15 @@ fn window_uploads_match_the_assembled_picture() {
             [(x * 5 % 256) as u8, (y * 3 % 256) as u8, ((x ^ y) % 256) as u8, a]
         })
         .collect();
-    let stack = crate::doc::LayerStack::from_data(crate::doc::StackData {
+    let stack = inku_doc::LayerStack::from_data(inku_doc::StackData {
         w,
         h,
-        layers: vec![crate::doc::LayerData {
+        layers: vec![inku_doc::LayerData {
             name: "test".into(),
             visible: true,
             locked: false,
             opacity: 1.0,
-            pixels: crate::doc::data_from_pixels(w, h, 4, &rgba),
+            pixels: inku_doc::data_from_pixels(w, h, 4, &rgba),
         }],
         active: 0,
     });
@@ -317,7 +317,7 @@ fn window_uploads_match_the_assembled_picture() {
         let picture = window.to_vec();
         let regions = [None, Some((10, 20, 300, 200)), Some((70, 3, 9, 5))];
         let reference = canvas.alloc(0).unwrap();
-        canvas.upload(&reference, crate::doc::as_bytes(&picture), None);
+        canvas.upload(&reference, inku_doc::as_bytes(&picture), None);
         let want = canvas.read_slot(&reference).expect("read back");
         for region in regions {
             let slot = canvas.alloc(0).unwrap();
@@ -326,10 +326,10 @@ fn window_uploads_match_the_assembled_picture() {
             if let Some((x, y, rw, rh)) = region {
                 for yy in y..y + rh {
                     for xx in x..x + rw {
-                        stale[(yy * crate::doc::BUF + xx) as usize] = 0xdead_beef;
+                        stale[(yy * inku_doc::BUF + xx) as usize] = 0xdead_beef;
                     }
                 }
-                canvas.upload(&slot, crate::doc::as_bytes(&stale), None);
+                canvas.upload(&slot, inku_doc::as_bytes(&stale), None);
             }
             canvas.upload_window(&slot, &window, region);
             let got = canvas.read_slot(&slot).expect("read back");
@@ -355,7 +355,7 @@ fn window_uploads_match_the_assembled_picture() {
 #[test]
 fn floating_picture_and_rolled_tiles() {
     let Some((mut canvas, _gtk)) = test_canvas() else { return };
-    let side = crate::doc::BUF as usize;
+    let side = inku_doc::BUF as usize;
     // A tile whose left half is red and right half blue (opaque).
     let tile: Vec<u8> = (0..side * side)
         .flat_map(|i| if i % side < side / 2 { [255, 0, 0, 255] } else { [0, 0, 255, 255] })
@@ -414,7 +414,7 @@ fn floating_picture_and_rolled_tiles() {
 #[test]
 fn zoomed_out_tiles_follow_the_footprint_filter() {
     let Some((mut canvas, _gtk)) = test_canvas() else { return };
-    let side = crate::doc::BUF as usize;
+    let side = inku_doc::BUF as usize;
     // Columns of grey: fine lines, edges and a ramp (opaque, so nothing is premultiplied away).
     let column = |x: usize| -> u8 {
         match x % 48 {
@@ -461,7 +461,7 @@ fn zoomed_out_tiles_follow_the_footprint_filter() {
 #[test]
 fn a_level_switch_after_the_fade_changes_nothing() {
     let Some((mut canvas, _gtk)) = test_canvas() else { return };
-    let side = crate::doc::BUF as usize;
+    let side = inku_doc::BUF as usize;
     let tile: Vec<u32> = (0..side * side)
         .map(|i| {
             let (x, y) = (i % side, i / side);
@@ -503,7 +503,7 @@ fn a_level_switch_after_the_fade_changes_nothing() {
 #[test]
 fn a_pending_upload_keeps_its_slot_from_being_reused() {
     let Some((mut canvas, _gtk)) = test_canvas() else { return };
-    let side = crate::doc::BUF as usize;
+    let side = inku_doc::BUF as usize;
     let red: Vec<u8> = (0..side * side).flat_map(|_| [255u8, 0, 0, 255]).collect();
     let blue: Vec<u8> = (0..side * side).flat_map(|_| [0u8, 0, 255, 255]).collect();
     let a = canvas.alloc(0).unwrap();
@@ -530,7 +530,7 @@ fn a_pending_upload_keeps_its_slot_from_being_reused() {
 #[test]
 fn finish_cuts_the_shape_and_fills_under_the_layers() {
     let Some((mut canvas, _gtk)) = test_canvas() else { return };
-    let side = crate::doc::BUF as usize;
+    let side = inku_doc::BUF as usize;
     let red = canvas.alloc(0).unwrap();
     canvas.upload(&red, &(0..side * side).flat_map(|_| [200u8, 0, 0, 255]).collect::<Vec<u8>>(), None);
     let quad = [0.0, 0.0, side as f32, side as f32];
@@ -646,7 +646,7 @@ fn half_float_images_reach_gtk() {
 #[test]
 fn composite_matches_the_cpu_over_operator() {
     let Some((mut canvas, _gtk)) = test_canvas() else { return };
-    let side = crate::doc::BUF as usize;
+    let side = inku_doc::BUF as usize;
     let solid = |rgba: [u8; 4]| -> Vec<u8> { (0..side * side).flat_map(|_| rgba).collect() };
     let bottom = canvas.alloc(0).unwrap();
     let top = canvas.alloc(0).unwrap();
@@ -689,7 +689,7 @@ fn frames_are_fenced_on_the_shared_image() {
         eprintln!("no sync_file semaphores here: frames are waited for on the CPU; skipping");
         return;
     }
-    let side = crate::doc::BUF as usize;
+    let side = inku_doc::BUF as usize;
     let tile = canvas.alloc(0).unwrap();
     canvas.upload(&tile, &(0..side * side).flat_map(|_| [10u8, 200, 30, 255]).collect::<Vec<u8>>(), None);
     let quad = [0.0, 0.0, 2048.0, 2048.0];

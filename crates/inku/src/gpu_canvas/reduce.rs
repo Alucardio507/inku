@@ -170,9 +170,9 @@ impl GpuCanvas {
                 tiles_w: grid.0,
                 tiles_h: grid.1,
                 page: page_index,
-                tile: crate::doc::TILE,
-                gutter: crate::doc::GUTTER,
-                buf: crate::doc::BUF,
+                tile: inku_doc::TILE,
+                gutter: inku_doc::GUTTER,
+                buf: inku_doc::BUF,
                 pad: [0; 2],
             };
             let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {

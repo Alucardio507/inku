@@ -27,7 +27,7 @@ use crate::brushmenu::BrushMenu;
 use inku_core::calc;
 use crate::canvas::InkCanvas;
 use crate::color::{self, ColorPopover};
-use crate::doc::LayerInfo;
+use inku_doc::LayerInfo;
 use gtk4 as gtk;
 use gtk::{gdk, glib, graphene, gsk, prelude::*};
 use std::cell::{Cell, RefCell};

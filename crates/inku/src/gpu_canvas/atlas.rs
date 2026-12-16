@@ -71,7 +71,7 @@ pub(super) fn device_local_bytes(device: &wgpu::Device) -> Option<u64> {
 
 /// Texels of one full-resolution tile picture, gutters included (4 bytes each).
 pub(crate) fn level0_texel_bytes() -> u64 {
-    let side = crate::doc::BUF as u64;
+    let side = inku_doc::BUF as u64;
     side * side * 4
 }
 
@@ -85,7 +85,7 @@ pub(super) fn page_layer_bytes(device: &wgpu::Device, layers: u32) -> Option<u64
     unsafe {
         let hal_device = device.as_hal::<Vulkan>()?;
         let raw = hal_device.raw_device();
-        let side = crate::doc::BUF as u32;
+        let side = inku_doc::BUF as u32;
         let info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
             .format(vk::Format::R8G8B8A8_UNORM)
@@ -164,7 +164,7 @@ impl GpuCanvas {
             Some(slot) => slot,
             None => {
                 // A new page: its first layer is handed out, the rest go to the free list.
-                let side = (crate::doc::BUF as u32) >> exp;
+                let side = (inku_doc::BUF as u32) >> exp;
                 let device = &self.context.device;
                 let texture = device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("inku canvas tile atlas"),
@@ -210,7 +210,7 @@ impl GpuCanvas {
 
     /// The part of a slot `region` (x, y, w, h in texels; None = all) covers, clipped to it.
     pub(super) fn clip_region(slot: &GpuSlot, region: Option<(i32, i32, i32, i32)>) -> (u32, u32, u32, u32) {
-        let side = (crate::doc::BUF as u32) >> slot.exp;
+        let side = (inku_doc::BUF as u32) >> slot.exp;
         let (x, y, w, h) = match region {
             Some((x, y, w, h)) => (x.max(0) as u32, y.max(0) as u32, w.max(0) as u32, h.max(0) as u32),
             None => (0, 0, side, side),
@@ -221,7 +221,7 @@ impl GpuCanvas {
 
     /// Write `region` (x, y, w, h in texels; None = all) of a tile picture into its slot.
     pub(crate) fn upload(&mut self, slot: &Rc<GpuSlot>, pixels: &[u8], region: Option<(i32, i32, i32, i32)>) {
-        let side = (crate::doc::BUF as u32) >> slot.exp;
+        let side = (inku_doc::BUF as u32) >> slot.exp;
         let (x, y, w, h) = Self::clip_region(slot, region);
         if w == 0 || h == 0 || pixels.len() < (side * side * 4) as usize {
             return;
@@ -235,7 +235,7 @@ impl GpuCanvas {
     /// the document keeps no bordered copy, so this is the one place its border is put together.
     /// A big region is put together straight in wgpu's upload memory (one pass over its bytes,
     /// as many as uploading a ready picture costs); a small one goes through the staging batch.
-    pub(crate) fn upload_window(&mut self, slot: &Rc<GpuSlot>, window: &crate::doc::TileWindow, region: Option<(i32, i32, i32, i32)>) {
+    pub(crate) fn upload_window(&mut self, slot: &Rc<GpuSlot>, window: &inku_doc::TileWindow, region: Option<(i32, i32, i32, i32)>) {
         if slot.exp != 0 {
             return;
         }
@@ -247,7 +247,7 @@ impl GpuCanvas {
         if w * h * 4 >= DIRECT_UPLOAD_BYTES {
             let row = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
             let bytes = row as u64 * h as u64;
-            let capacity = WINDOW_BATCH_TILES * (crate::doc::BUF * crate::doc::BUF * 4) as u64;
+            let capacity = WINDOW_BATCH_TILES * (inku_doc::BUF * inku_doc::BUF * 4) as u64;
             if self.window_used + bytes > capacity {
                 self.flush_uploads();
             }
@@ -263,7 +263,7 @@ impl GpuCanvas {
             if let Some(mut view) = wgpu::BufferSize::new(bytes).and_then(|size| self.context.queue.write_buffer_with(buffer, offset, size)) {
                 let at = |i: usize| (i / w as usize) * row as usize + (i % w as usize) * 4;
                 window.runs(r, |i, run| match run {
-                    Ok(px) => view.slice(at(i)..at(i) + px.len() * 4).copy_from_slice(crate::doc::as_bytes(px)),
+                    Ok(px) => view.slice(at(i)..at(i) + px.len() * 4).copy_from_slice(inku_doc::as_bytes(px)),
                     Err(n) => view.slice(at(i)..at(i) + n * 4).fill(0),
                 });
                 drop(view);
@@ -277,7 +277,7 @@ impl GpuCanvas {
         let mut block = std::mem::take(&mut self.window_scratch);
         block.resize((w * h) as usize, 0);
         window.write_rect(r, &mut block);
-        self.upload_block(slot, (x, y, w, h), crate::doc::as_bytes(&block), w * 4);
+        self.upload_block(slot, (x, y, w, h), inku_doc::as_bytes(&block), w * 4);
         self.window_scratch = block;
     }
 
@@ -388,7 +388,7 @@ impl GpuCanvas {
     /// The texels of a slot, read back from the GPU (waits for the device: verification only).
     pub(crate) fn read_slot(&mut self, slot: &GpuSlot) -> Option<Vec<u8>> {
         self.flush_uploads();
-        let side = (crate::doc::BUF as u32) >> slot.exp;
+        let side = (inku_doc::BUF as u32) >> slot.exp;
         let page = self.pages[slot.exp as usize].get(slot.page as usize)?;
         let device = &self.context.device;
         let row = (side * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
@@ -431,7 +431,7 @@ impl GpuCanvas {
         let mut layout = Vec::with_capacity(slots.len());
         let mut size = 0u64;
         for slot in slots {
-            let side = (crate::doc::BUF as u32) >> slot.exp;
+            let side = (inku_doc::BUF as u32) >> slot.exp;
             let row = (side * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
             layout.push((size, side, row));
             size += (row as u64 * side as u64).next_multiple_of(256);

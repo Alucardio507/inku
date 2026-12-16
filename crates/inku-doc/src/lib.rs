@@ -42,7 +42,10 @@
 //!
 //! Files: this one holds a layer (`Doc`) and its core; `tile`, `paint`, `pixels`, `lift` and
 //! `preview` work on one layer, `history` is its undo. `stack` is the layer stack, `stack_history`
-//! its one timeline, `render_data` what the canvas reads, `snapshot` the document as data.
+//! its one timeline, `render_data` what the canvas reads, `snapshot` the document as data,
+//! `select` the selection that clips painting (`pick` is several layers at once).
+
+pub mod select;
 
 use inku_core::compute::{par_chunks, par_each, par_map};
 use inku_core::pixel_buffer::{AlphaMode, ColorSpace, PixelBuffer, PixelLayout};
@@ -111,7 +114,7 @@ fn fdiv(a: i32, b: i32) -> i32 {
 const PARALLEL_MIN_PIXELS: usize = 1 << 20;
 const PARALLEL_MIN_ITEMS: usize = 8;
 
-pub(crate) fn as_bytes(p: &[u32]) -> &[u8] {
+pub fn as_bytes(p: &[u32]) -> &[u8] {
     // SAFETY: u32 -> u8 never violates alignment or validity; length is scaled by 4.
     unsafe { std::slice::from_raw_parts(p.as_ptr() as *const u8, p.len() * 4) }
 }
@@ -177,7 +180,6 @@ impl Doc {
     }
 
     /// A page of opaque white with no history (see `paper`).
-    #[cfg(test)]
     pub fn white(w: i32, h: i32) -> Self {
         Doc::paper(w, h, (255, 255, 255))
     }

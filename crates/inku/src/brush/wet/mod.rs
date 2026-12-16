@@ -57,10 +57,10 @@ use super::engine::{gpu_allowed, Engine, MAX_STAMPS_PER_SEGMENT};
 use super::tip::*;
 use inku_core::compute::par_chunks;
 use crate::{
-    doc::Doc,
     brush::preset::SmudgeKind,
     brush::program::BrushProgram,
 };
+use inku_doc::Doc;
 use inku_core::raster::IRect;
 
 mod paint;

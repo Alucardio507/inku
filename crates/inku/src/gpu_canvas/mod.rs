@@ -351,7 +351,7 @@ impl GpuCanvas {
     pub(crate) fn memory_bytes(&self) -> u64 {
         let pages: u64 = (0..5)
             .map(|exp| {
-                let side = (crate::doc::BUF as u64) >> exp;
+                let side = (inku_doc::BUF as u64) >> exp;
                 self.pages[exp].len() as u64 * side * side * 4 * self.page_layers as u64
             })
             .sum();

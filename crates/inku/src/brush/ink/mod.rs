@@ -35,8 +35,8 @@ use super::tip::*;
 use crate::{
     brush::preset::{BrushDirection, DEFAULT_SPACING},
     brush::program::BrushProgram,
-    doc::{Doc, TILE},
 };
+use inku_doc::{Doc, TILE};
 use inku_core::raster::{square_sweep, IRect, RoundBrush};
 
 /// What one queued step covers (see the module notes).

@@ -24,7 +24,7 @@ pub struct LayerInfo {
 /// levels): the byte maths every flattened picture of the stack uses (`LayerStack::sample_area`,
 /// and the Blend tool's pick-up from other layers, `brush::source`).
 #[inline]
-pub(crate) fn layer_over(out: &mut [u32; 4], px: u32, opacity: f64) {
+pub fn layer_over(out: &mut [u32; 4], px: u32, opacity: f64) {
     let mut src = px.to_ne_bytes();
     if opacity < 1.0 {
         for channel in &mut src {
@@ -213,7 +213,7 @@ impl LayerStack {
 
     /// Tiles the renderer pictures, over all visible layers: those `tile_render_metadata` gives
     /// (painted ones, and blank ones a neighbour's pixels show in the border of).
-    pub(crate) fn tile_count(&self) -> usize {
+    pub fn tile_count(&self) -> usize {
         self.layers
             .iter()
             .filter(|layer| layer.visible)
@@ -257,7 +257,7 @@ impl LayerStack {
     }
 
     /// The stable id of the layer at `index` (it survives reordering; renderer caches key on it).
-    pub(crate) fn layer_id(&self, index: usize) -> Option<u64> {
+    pub fn layer_id(&self, index: usize) -> Option<u64> {
         self.layers.get(index).map(|layer| layer.id)
     }
 

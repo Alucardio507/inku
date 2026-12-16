@@ -61,7 +61,7 @@ impl State {
 
 impl State {
     /// What the running effect's previews of the layer with this id are put together against.
-    fn base_of(&self, layer_id: u64) -> Option<std::sync::Arc<crate::doc::PreviewBase>> {
+    fn base_of(&self, layer_id: u64) -> Option<std::sync::Arc<inku_doc::PreviewBase>> {
         self.effect_bases.iter().find(|(id, _)| *id == layer_id).map(|(_, b)| b.clone())
     }
 }
@@ -149,7 +149,7 @@ impl InkCanvas {
 
     /// What the running effect's previews of this layer are put together against, so a worker
     /// thread can do it (`PreviewBase::prepare`, then `effect_show_prepared`).
-    pub fn effect_base(&self, layer_id: u64) -> Option<std::sync::Arc<crate::doc::PreviewBase>> {
+    pub fn effect_base(&self, layer_id: u64) -> Option<std::sync::Arc<inku_doc::PreviewBase>> {
         let st = self.imp().state.borrow();
         st.doc.index_of(layer_id)?;
         st.base_of(layer_id)
@@ -158,7 +158,7 @@ impl InkCanvas {
     /// `effect_show` for a preview already put together against `effect_base`: the UI thread only
     /// swaps tiles. If the layer is no longer what the base was, falls back to writing `pixels`
     /// (with `None`, nothing is shown). True if it was shown.
-    pub fn effect_show_prepared(&self, layer_id: u64, prep: crate::doc::PreparedPixels, pixels: Option<&[u32]>) -> bool {
+    pub fn effect_show_prepared(&self, layer_id: u64, prep: inku_doc::PreparedPixels, pixels: Option<&[u32]>) -> bool {
         let shown = {
             let mut st = self.imp().state.borrow_mut();
             let Some(index) = st.doc.index_of(layer_id) else { return false };
@@ -186,7 +186,7 @@ impl InkCanvas {
 
     /// Puts the preview aside and shows the layer as it was before the effect (the preview
     /// button held). The preview comes back with `effect_show_prepared`; `None` if none was shown.
-    pub fn effect_hide(&self, layer_id: u64) -> Option<crate::doc::PreparedPixels> {
+    pub fn effect_hide(&self, layer_id: u64) -> Option<inku_doc::PreparedPixels> {
         let prep = {
             let st = self.imp().state.borrow();
             let index = st.doc.index_of(layer_id)?;

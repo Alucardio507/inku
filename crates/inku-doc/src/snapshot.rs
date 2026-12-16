@@ -322,9 +322,8 @@ pub(super) fn unpremultiply(r: u8, g: u8, b: u8, a: u8) -> [u8; 4] {
     }
 }
 
-/// Build tile data from decoded RGBA8 pixels. See `data_from_pixels`. (Only the tests decode
-/// to RGBA now: the loaders hand their pixels to `data_from_pixels` as they are.)
-#[cfg(test)]
+/// Build tile data from decoded RGBA8 pixels. See `data_from_pixels`. (The loaders hand their
+/// pixels to `data_from_pixels` as they are; tests build pictures from RGBA here.)
 pub fn data_from_rgba(w: i32, h: i32, rgba: &[u8]) -> DocData {
     data_from_pixels(w, h, 4, rgba)
 }

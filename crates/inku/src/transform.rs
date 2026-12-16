@@ -19,9 +19,7 @@
 //!
 //! Everything in here is plain data and arithmetic (no drawing), so it is unit tested below.
 
-use crate::{
-    doc::{as_bytes, Lifted, Source},
-};
+use inku_doc::{as_bytes, Lifted, Source};
 use gtk4::{gdk, glib, prelude::*};
 
 pub use inku_core::geometry::{Drag, Handle, Hit, Xf};

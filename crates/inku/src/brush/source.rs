@@ -16,9 +16,9 @@
 use std::sync::{Arc, OnceLock};
 
 use super::preset::PickFrom;
-use crate::doc::{LayerStack, LayerTiles, layer_over};
+use inku_doc::{LayerStack, LayerTiles, layer_over};
 
-const TILE: i32 = crate::doc::TILE;
+const TILE: i32 = inku_doc::TILE;
 const TILE_PIX: usize = (TILE * TILE) as usize;
 
 /// The layers around the one being painted, flattened on demand.
@@ -114,7 +114,7 @@ impl PickupSource {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::doc::{DocData, LayerData, StackData, TILE, data_from_rgba, layer_over};
+    use inku_doc::{DocData, LayerData, StackData, TILE, data_from_rgba, layer_over};
 
     #[test]
     fn the_layers_around_a_brush_are_flattened_as_the_canvas_shows_them() {

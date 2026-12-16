@@ -197,7 +197,7 @@ impl State {
         let Some(overlay) = self.tile_cache.gpu_selection_overlay() else { return false };
         // Coverage, one byte per pixel (halved until the device takes it), filled from a
         // selection's runs, rows on all cores.
-        let upload = |overlay: &mut crate::gpu_canvas::SelectionOverlay, key: u64, sel: &crate::select::Selection, w: i32, h: i32| {
+        let upload = |overlay: &mut crate::gpu_canvas::SelectionOverlay, key: u64, sel: &inku_doc::select::Selection, w: i32, h: i32| {
             let max = overlay.max_side().max(1) as i32;
             let mut k = 1i32;
             while (w + k - 1) / k > max || (h + k - 1) / k > max {
@@ -236,7 +236,7 @@ impl State {
             let (sw, sh) = t.src.size();
             let key = hash(&[0x7f_0a7, t.born as u64, shapes.as_ptr() as usize as u64, shapes.len() as u64]);
             if overlay.mask_version() != Some(key) && sw > 0 && sh > 0 {
-                let mut local = crate::select::Selection::new(sw, sh);
+                let mut local = inku_doc::select::Selection::new(sw, sh);
                 let (ox, oy) = (from.x0 as f32, from.y0 as f32);
                 for poly in shapes {
                     let moved: Vec<(f32, f32)> = poly.iter().map(|&(x, y)| (x - ox, y - oy)).collect();

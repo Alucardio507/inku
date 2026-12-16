@@ -70,13 +70,13 @@ pub(crate) fn supports_lanczos3() -> bool {
 #[derive(Clone, Copy)]
 pub(crate) enum TileSource<'a> {
     Pixels(&'a [u32]),
-    Window(&'a crate::doc::TileWindow),
+    Window(&'a inku_doc::TileWindow),
 }
 
 impl TileSource<'_> {
     fn is_complete(&self) -> bool {
         match self {
-            TileSource::Pixels(p) => p.len() == (crate::doc::BUF * crate::doc::BUF) as usize,
+            TileSource::Pixels(p) => p.len() == (inku_doc::BUF * inku_doc::BUF) as usize,
             TileSource::Window(_) => true,
         }
     }
@@ -86,7 +86,7 @@ impl TileSource<'_> {
         match self {
             TileSource::Pixels(p) => view.copy_from_slice(bytemuck::cast_slice(p)),
             TileSource::Window(w) => {
-                let all = inku_core::raster::IRect { x0: 0, y0: 0, x1: crate::doc::BUF, y1: crate::doc::BUF };
+                let all = inku_core::raster::IRect { x0: 0, y0: 0, x1: inku_doc::BUF, y1: inku_doc::BUF };
                 w.runs(all, |at, run| match run {
                     Ok(px) => view.slice(at * 4..(at + px.len()) * 4).copy_from_slice(bytemuck::cast_slice(px)),
                     Err(n) => view.slice(at * 4..(at + n) * 4).fill(0),
@@ -233,14 +233,14 @@ impl Pipelines {
         if tiles.is_empty() || factor <= 1 || factor > 16 || !factor.is_power_of_two() {
             return None;
         }
-        let src_side = crate::doc::BUF as usize;
+        let src_side = inku_doc::BUF as usize;
         if !src_side.is_multiple_of(factor as usize) {
             return None;
         }
         let dst_side = src_side / factor as usize;
         let source_pixels = src_side.checked_mul(src_side)?;
         let output_pixels = dst_side.checked_mul(dst_side)?;
-        if source_pixels != (crate::doc::BUF * crate::doc::BUF) as usize || tiles.iter().any(|tile| !tile.is_complete()) {
+        if source_pixels != (inku_doc::BUF * inku_doc::BUF) as usize || tiles.iter().any(|tile| !tile.is_complete()) {
             return None;
         }
         let input_per_tile = source_pixels.checked_mul(4)? as u64;
@@ -355,7 +355,7 @@ impl Pipelines {
         if !self.supports_atlas_mips(smooth) {
             return false;
         }
-        let src_side = crate::doc::BUF as usize;
+        let src_side = inku_doc::BUF as usize;
         if tiles.is_empty() || tiles.len() != layers.len() || factor <= 1 || factor > 16 || !factor.is_power_of_two() {
             return false;
         }
@@ -482,7 +482,7 @@ impl Pipelines {
         if src_layers.is_empty() || src_layers.len() != dst_layers.len() || factor <= 1 || factor > 16 || !factor.is_power_of_two() {
             return false;
         }
-        let src_side = crate::doc::BUF as usize;
+        let src_side = inku_doc::BUF as usize;
         let dst_side = src_side / factor as usize;
         // Tiles per batch: the Lanczos3 horizontal intermediate holds 16 tiles at 1/2, more at
         // coarser levels (it shrinks with the factor); hard mips need none. A batch's layer

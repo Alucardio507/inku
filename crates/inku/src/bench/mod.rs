@@ -186,7 +186,7 @@ struct Run {
     image_no: usize,
     image: Option<String>,
     /// `Action::OpenZoom`: the drawings still to open, decoded ahead.
-    opens: Vec<crate::doc::StackData>,
+    opens: Vec<inku_doc::StackData>,
     window: gtk::ApplicationWindow,
     /// Frames stepped in this scenario (frame-counted scripts).
     frame_no: u64,

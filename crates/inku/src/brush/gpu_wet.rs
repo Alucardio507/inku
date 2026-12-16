@@ -30,7 +30,6 @@ use std::{borrow::Cow, sync::Arc};
 use bytemuck::{Pod, Zeroable};
 
 use crate::{
-    doc::Doc,
     brush::gpu_ink::{BrushOutput, OutputChunk},
     gpu::GpuContext,
     brush::readback::Collect,
@@ -38,6 +37,7 @@ use crate::{
     brush::readback::Readbacks,
     gpu_util::storage_entry,
 };
+use inku_doc::Doc;
 use inku_core::raster::IRect;
 use super::source::PickupSource;
 

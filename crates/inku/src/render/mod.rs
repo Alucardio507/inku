@@ -26,7 +26,7 @@
 //! thread), `mip` (CPU mip maths), `gpu` and `residency` (the GPU canvas path), `verify`
 //! (GPU-vs-CPU checks).
 
-use crate::doc::{self, LayerStack, TileRenderMetadata};
+use inku_doc::{self as doc, LayerStack, TileRenderMetadata};
 use inku_core::raster::IRect;
 use gtk4::{cairo, gdk, glib};
 use gtk4::glib::object::Cast;

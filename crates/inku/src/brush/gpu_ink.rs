@@ -64,7 +64,7 @@ const MAX_CHUNKS_PER_SUBMIT: usize = 16;
 /// The same limits for a readback's resolve passes (no dabs: one cheap pass per pixel).
 const MAX_RESOLVE_PIXELS: usize = 8_000_000;
 const MAX_RESOLVE_CHUNKS: usize = 32;
-const TILE_SIZE: usize = crate::doc::TILE as usize;
+const TILE_SIZE: usize = inku_doc::TILE as usize;
 const TILE_PIXELS: usize = TILE_SIZE * TILE_SIZE;
 pub(crate) const SLOT_BYTES: u64 = (TILE_PIXELS * 4) as u64;
 const NO_SLOT: u32 = u32::MAX;

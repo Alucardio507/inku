@@ -1,7 +1,7 @@
 //! Tests of saving and opening: round trips, foreign files, damaged files, limits.
 
 use super::*;
-use crate::doc::{LayerExport, LayerStack};
+use inku_doc::{LayerExport, LayerStack};
 
 fn rgba_buffer(w: u32, h: u32, data: Vec<u8>) -> PixelBuffer {
     PixelBuffer::from_u8(
@@ -163,7 +163,7 @@ fn a_layered_drawing_survives_save_and_open() {
         ],
         2,
     );
-    let snap = stack.snapshot();
+    let snap = stack.snapshot_shared().prepare().unwrap();
     let path = std::env::temp_dir().join(format!("ink-test-{}.jxl", std::process::id()));
     save_jxl(&path, &snap).expect("save");
 
@@ -171,7 +171,7 @@ fn a_layered_drawing_survives_save_and_open() {
     let _ = fs::remove_file(&path);
     assert!(loaded.warning.is_none());
     let back = LayerStack::from_data(loaded.data);
-    let again = back.snapshot();
+    let again = back.snapshot_shared().prepare().unwrap();
     assert_eq!(again.layers.len(), 3);
     assert_eq!(again.active, 2);
     for (a, b) in snap.layers.iter().zip(&again.layers) {
@@ -190,7 +190,7 @@ fn progress_runs_to_the_end_of_a_save_and_an_open() {
         vec![("Paper", true, Some(noise(w as usize, h as usize, 3))), ("Empty", true, None)],
         0,
     );
-    let snap = stack.snapshot();
+    let snap = stack.snapshot_shared().prepare().unwrap();
     let path = std::env::temp_dir().join(format!("ink-progress-test-{}.jxl", std::process::id()));
     let ticket = begin_save(&path);
     let saving = Progress::default();
@@ -218,7 +218,7 @@ fn a_plain_jpeg_xl_image_opens_as_one_layer() {
     let loaded = load_jxl(&path).expect("open");
     let _ = fs::remove_file(&path);
     assert!(loaded.warning.is_none());
-    let snap = LayerStack::from_data(loaded.data).snapshot();
+    let snap = LayerStack::from_data(loaded.data).snapshot_shared().prepare().unwrap();
     assert_eq!(snap.layers.len(), 1);
     let expected: Vec<u8> = flat.as_chunks::<3>().0.iter().flat_map(|c| [c[0], c[1], c[2], 255]).collect();
     assert_eq!(snap.composite.data(), expected);
@@ -241,25 +241,25 @@ fn saving_again_after_an_edit_and_after_an_open_round_trips() {
         ("Ink", true, Some(noise(w as usize, h as usize, 12))),
         ("Top", true, Some(noise(w as usize, h as usize, 13 + edit))),
     ];
-    let first = stack_of(w, h, layers(0), 1).snapshot();
-    let edited = stack_of(w, h, layers(1), 1).snapshot();
+    let first = stack_of(w, h, layers(0), 1).snapshot_shared().prepare().unwrap();
+    let edited = stack_of(w, h, layers(1), 1).snapshot_shared().prepare().unwrap();
     let path = std::env::temp_dir().join(format!("ink-resave-test-{}.jxl", std::process::id()));
     save_jxl(&path, &first).expect("first save");
     save_jxl(&path, &edited).expect("save after an edit");
     save_jxl(&path, &edited).expect("save with nothing changed");
     let opened = load_jxl(&path).expect("open");
-    assert_same_drawing(&edited, &LayerStack::from_data(opened.data).snapshot());
+    assert_same_drawing(&edited, &LayerStack::from_data(opened.data).snapshot_shared().prepare().unwrap());
     save_jxl(&path, &first).expect("save right after an open");
     let opened = load_jxl(&path).expect("open again");
     let _ = fs::remove_file(&path);
-    assert_same_drawing(&first, &LayerStack::from_data(opened.data).snapshot());
+    assert_same_drawing(&first, &LayerStack::from_data(opened.data).snapshot_shared().prepare().unwrap());
 }
 
 #[test]
 fn wrong_cached_blobs_are_never_written() {
     let (w, h) = (70u32, 50u32);
-    let snap = stack_of(w as i32, h as i32, vec![("Ink", true, Some(noise(w as usize, h as usize, 21)))], 0).snapshot();
-    let other = stack_of(w as i32, h as i32, vec![("Ink", true, Some(noise(w as usize, h as usize, 22)))], 0).snapshot();
+    let snap = stack_of(w as i32, h as i32, vec![("Ink", true, Some(noise(w as usize, h as usize, 21)))], 0).snapshot_shared().prepare().unwrap();
+    let other = stack_of(w as i32, h as i32, vec![("Ink", true, Some(noise(w as usize, h as usize, 22)))], 0).snapshot_shared().prepare().unwrap();
     let rgba = snap.layers[0].rgba.as_ref().unwrap().data();
     let (c, a) = split_layer(other.layers[0].rgba.as_ref().unwrap().data());
     let wrong = Blobs { colours: encode_jxl(&c, w, h, false).unwrap(), alpha: encode_jxl(&a.unwrap(), w, h, true).unwrap() };
@@ -273,7 +273,7 @@ fn wrong_cached_blobs_are_never_written() {
             Some((fingerprint(&over_white(snap.composite.data())), wrong_picture.clone())));
         save_jxl(&path, &snap).expect("save");
         let opened = load_jxl(&path).expect("open");
-        assert_same_drawing(&snap, &LayerStack::from_data(opened.data).snapshot());
+        assert_same_drawing(&snap, &LayerStack::from_data(opened.data).snapshot_shared().prepare().unwrap());
         ok = true;
     }
     let _ = fs::remove_file(&path);
@@ -284,7 +284,7 @@ fn wrong_cached_blobs_are_never_written() {
 fn files_with_three_channel_alpha_still_open() {
     // Before alpha was stored as 1-channel grey it was grey RGB.
     let (w, h) = (60u32, 40u32);
-    let snap = stack_of(w as i32, h as i32, vec![("Ink", true, Some(noise(w as usize, h as usize, 31)))], 0).snapshot();
+    let snap = stack_of(w as i32, h as i32, vec![("Ink", true, Some(noise(w as usize, h as usize, 31)))], 0).snapshot_shared().prepare().unwrap();
     let (c, a) = split_layer(snap.layers[0].rgba.as_ref().unwrap().data());
     let a3: Vec<u8> = a.unwrap().iter().flat_map(|&v| [v, v, v]).collect();
     let blobs = [Blobs { colours: encode_jxl(&c, w, h, false).unwrap(), alpha: encode_jxl(&a3, w, h, false).unwrap() }];
@@ -295,7 +295,7 @@ fn files_with_three_channel_alpha_still_open() {
     let opened = load_jxl(&path).expect("open");
     let _ = fs::remove_file(&path);
     assert!(opened.warning.is_none());
-    assert_same_drawing(&snap, &LayerStack::from_data(opened.data).snapshot());
+    assert_same_drawing(&snap, &LayerStack::from_data(opened.data).snapshot_shared().prepare().unwrap());
 }
 
 /// Straight-alpha pixels of every kind: transparent, opaque and in between.

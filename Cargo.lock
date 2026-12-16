@@ -797,6 +797,7 @@ dependencies = [
  "gtk4",
  "inku-core",
  "inku-diag",
+ "inku-doc",
  "jpegxl-rs",
  "jpegxl-sys",
  "libc",
@@ -824,6 +825,14 @@ name = "inku-diag"
 version = "0.3.6"
 dependencies = [
  "log",
+]
+
+[[package]]
+name = "inku-doc"
+version = "0.3.6"
+dependencies = [
+ "inku-core",
+ "inku-diag",
 ]
 
 [[package]]

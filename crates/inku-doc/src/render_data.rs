@@ -36,7 +36,7 @@ impl LayerPart {
 /// Renderer-neutral view of a tile. Pixel storage is shared while preparing an upload; the
 /// renderer owns its GBytes allocation so a displayed texture cannot force document copy-on-write.
 #[derive(Clone, Copy)]
-pub(crate) struct TileRenderMetadata {
+pub struct TileRenderMetadata {
     pub document_id: u64,
     pub layer_id: u64,
     pub tile_index: usize,
@@ -58,13 +58,13 @@ pub struct TileRenderData {
 impl LayerStack {
     /// Changes only when layer membership/order/visibility metadata changes, not when pixels are
     /// painted. The renderer uses it to decide when the visible cache membership needs pruning.
-    pub(crate) fn render_structure_stamp(&self) -> u64 {
+    pub fn render_structure_stamp(&self) -> u64 {
         self.revision
     }
 
     /// Cheap revision metadata for renderer cache hits. This avoids cloning an `Arc` for every
     /// visible tile on frames where only a small subset has changed.
-    pub(crate) fn tile_render_metadata(
+    pub fn tile_render_metadata(
         &self,
         layer_index: usize,
         tx: i32,
@@ -123,7 +123,7 @@ impl LayerStack {
     /// Return renderer data and consume the accumulated damage rectangle. Damage is metadata
     /// only: keeping it here preserves the document/renderer boundary while allowing GTK to
     /// submit partial texture updates for small brush edits.
-    pub(crate) fn take_tile_render_data(
+    pub fn take_tile_render_data(
         &mut self,
         layer_index: usize,
         tx: i32,
@@ -137,7 +137,7 @@ impl LayerStack {
 
     /// `take_tile_render_data` without the pixels: consume the damage, return the revision (for
     /// a renderer whose copy of the tile already holds these pixels).
-    pub(crate) fn take_tile_damage(&mut self, layer_index: usize, tx: i32, ty: i32) -> Option<u64> {
+    pub fn take_tile_damage(&mut self, layer_index: usize, tx: i32, ty: i32) -> Option<u64> {
         let layer = self.layers.get_mut(layer_index)?;
         let doc = &mut layer.doc;
         if tx < 0 || ty < 0 || tx >= doc.tw || ty >= doc.th {

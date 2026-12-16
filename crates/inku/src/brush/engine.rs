@@ -15,7 +15,7 @@ use super::ink::Dabs;
 use super::program::BrushProgram;
 use super::source::PickupSource;
 use super::wet::Smudge;
-use crate::doc::Doc;
+use inku_doc::Doc;
 use crate::brush::readback::Collect;
 
 /// What turns the drawn samples of a stroke into pixels.

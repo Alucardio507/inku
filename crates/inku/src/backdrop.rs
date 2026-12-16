@@ -20,7 +20,7 @@
 //! * No GPU, a failed pipeline or the setting off: `texture()` is None and the canvas draws its
 //!   old flat backdrop. Removing this feature = deleting this file and its few call sites.
 
-use crate::doc::LayerStack;
+use inku_doc::LayerStack;
 use crate::gpu::GpuContext;
 use std::collections::VecDeque;
 use gtk4::prelude::*;

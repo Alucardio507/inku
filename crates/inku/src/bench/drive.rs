@@ -5,7 +5,7 @@ use super::*;
 
 /// An effect's pixels, the tiles they give the layer (see `doc::PreviewBase::prepare`), and
 /// the worker's time for the effect itself (ms).
-pub(super) type EffectOut = (Vec<u32>, Option<crate::doc::PreparedPixels>, f32);
+pub(super) type EffectOut = (Vec<u32>, Option<inku_doc::PreparedPixels>, f32);
 
 /// Works out an effect on a worker thread, as the effect bar does (`effects_ui::session::run_preview`).
 pub(super) fn start_effect(
@@ -14,7 +14,7 @@ pub(super) fn start_effect(
     w: usize,
     h: usize,
     px: std::sync::Arc<Vec<u32>>,
-    base: Option<std::sync::Arc<crate::doc::PreviewBase>>,
+    base: Option<std::sync::Arc<inku_doc::PreviewBase>>,
 ) -> std::sync::mpsc::Receiver<EffectOut> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -79,7 +79,7 @@ pub(super) fn bench_images() -> &'static [std::path::PathBuf] {
 }
 
 /// One picture as a drawing (JPEG XL through the app's own open, anything else through GDK).
-pub(super) fn image_drawing(path: &std::path::Path) -> Result<crate::doc::StackData, String> {
+pub(super) fn image_drawing(path: &std::path::Path) -> Result<inku_doc::StackData, String> {
     if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("jxl")) {
         return crate::io::load_jxl(path).map(|l| l.data);
     }
@@ -94,8 +94,8 @@ pub(super) fn image_drawing(path: &std::path::Path) -> Result<crate::doc::StackD
         px.extend_from_slice(&bytes[y * stride..y * stride + row]);
     }
     let name = path.file_stem().map_or("Picture".into(), |s| s.to_string_lossy().into_owned());
-    let layer = crate::doc::LayerData { name, visible: true, locked: false, opacity: 1.0, pixels: crate::doc::data_from_pixels(w, h, 4, &px) };
-    Ok(crate::doc::StackData { w, h, layers: vec![layer], active: 0 })
+    let layer = inku_doc::LayerData { name, visible: true, locked: false, opacity: 1.0, pixels: inku_doc::data_from_pixels(w, h, 4, &px) };
+    Ok(inku_doc::StackData { w, h, layers: vec![layer], active: 0 })
 }
 
 /// `INKU_BENCH_STRETCH`: scenarios run this many times longer (for slow verification runs).
@@ -105,7 +105,7 @@ pub(super) fn stretch() -> f64 {
 
 /// A synthetic drawing that compresses like real artwork: smooth gradients, hatching, some
 /// noise; the bottom layer opaque, the others partly transparent with soft edges.
-pub(super) fn synthetic_drawing(size: i32, layers: usize) -> crate::doc::StackData {
+pub(super) fn synthetic_drawing(size: i32, layers: usize) -> inku_doc::StackData {
     use rayon::prelude::*;
     let n = size as usize;
     let layers = (0..layers)
@@ -134,16 +134,16 @@ pub(super) fn synthetic_drawing(size: i32, layers: usize) -> crate::doc::StackDa
                     row[o + 3] = alpha as u8;
                 }
             });
-            crate::doc::LayerData {
+            inku_doc::LayerData {
                 name: format!("Layer {}", l + 1),
                 visible: true,
                 locked: false,
                 opacity: 1.0,
-                pixels: crate::doc::data_from_pixels(size, size, 4, &px),
+                pixels: inku_doc::data_from_pixels(size, size, 4, &px),
             }
         })
         .collect();
-    crate::doc::StackData { w: size, h: size, layers, active: 0 }
+    inku_doc::StackData { w: size, h: size, layers, active: 0 }
 }
 
 /// Save the canvas's drawing (replaced by a synthetic one) and open it again, through the real

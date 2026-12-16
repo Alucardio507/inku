@@ -28,7 +28,7 @@ pub(super) struct Session {
     /// The preview button, held to see the original (`hold`); `held` keeps the preview it
     /// put aside (each layer's), with the settings (`revision`) it is for, while the original shows.
     pub(super) preview: gtk::Button,
-    pub(super) held: RefCell<Option<Option<(u64, Vec<(u64, crate::doc::PreparedPixels)>)>>>,
+    pub(super) held: RefCell<Option<Option<(u64, Vec<(u64, inku_doc::PreparedPixels)>)>>>,
     pub(super) spinner: gtk::Spinner,
     // The window around it all.
     pub(super) overlay: gtk::Overlay,
@@ -50,7 +50,7 @@ pub(super) struct Session {
 }
 
 /// One layer's part of a run: its id, its pixels as they were, what its preview is put together against.
-type Job = (u64, Arc<Vec<u32>>, Option<Arc<crate::doc::PreviewBase>>);
+type Job = (u64, Arc<Vec<u32>>, Option<Arc<inku_doc::PreviewBase>>);
 
 impl Session {
     fn params(&self) -> Params {
@@ -197,11 +197,11 @@ pub(super) fn run_preview(s: &Rc<Session>) {
 /// worker thread (then the UI thread only swaps tiles in).
 pub(super) struct Shown {
     pub(super) pixels: Vec<u32>,
-    pub(super) prepared: Option<crate::doc::PreparedPixels>,
+    pub(super) prepared: Option<inku_doc::PreparedPixels>,
 }
 
 /// Runs on the worker, after the effect.
-pub(super) fn prepare(base: Option<Arc<crate::doc::PreviewBase>>, pixels: Vec<u32>) -> Shown {
+pub(super) fn prepare(base: Option<Arc<inku_doc::PreviewBase>>, pixels: Vec<u32>) -> Shown {
     let prepared = base.and_then(|b| b.prepare(&pixels));
     Shown { pixels, prepared }
 }

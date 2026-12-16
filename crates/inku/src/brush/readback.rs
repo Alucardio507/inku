@@ -236,7 +236,7 @@ impl Dirty {
         if r.x0 >= r.x1 || r.y0 >= r.y1 || r.x0 < 0 || r.y0 < 0 {
             return;
         }
-        let t = crate::doc::TILE;
+        let t = inku_doc::TILE;
         for ty in r.y0 / t..=(r.y1 - 1) / t {
             for tx in r.x0 / t..=(r.x1 - 1) / t {
                 let i = ty as usize * self.tiles_w + tx as usize;
@@ -318,7 +318,7 @@ mod tests {
 
     #[test]
     fn dirty_tiles_come_back_as_runs_of_one_tile_row() {
-        let t = crate::doc::TILE;
+        let t = inku_doc::TILE;
         let mut d = Dirty::new(4, 2);
         d.add(IRect { x0: 10, y0: 20, x1: 2 * t + 5, y1: 30 });
         d.add(IRect { x0: 3 * t + 1, y0: t + 2, x1: 3 * t + 9, y1: t + 4 });

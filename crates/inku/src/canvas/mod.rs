@@ -23,12 +23,12 @@
 //! `layers`, `document`, `camera`, `tools`, `draw` (shared drawing helpers), `bench_hooks`.
 
 use crate::{
-    doc::{self, Clip, LayerInfo, LayerStack, LiftError},
-    select::Selection,
     brush::{preset::BrushPreset, program::BrushProgram, tip::brush_px, Stroke},
     tool::{Settings, Tool, MIN_OPACITY},
     transform::{Drag, Handle, Hit, Transform, Xf},
 };
+use inku_doc::{self as doc, Clip, LayerInfo, LayerStack, LiftError};
+use inku_doc::select::Selection;
 use inku_core::raster::{round_outline, round_outline_scaled, IRect};
 use inku_core::view::{View, MAX_ZOOM};
 use gtk4 as gtk;
@@ -220,7 +220,7 @@ pub(crate) struct State {
     /// Each layer as the running effect found it (by layer id; several when picked layers take
     /// it together): what its previews are put together against (`doc::PreviewBase`), on the
     /// effect's worker thread.
-    effect_bases: Vec<(u64, std::sync::Arc<crate::doc::PreviewBase>)>,
+    effect_bases: Vec<(u64, std::sync::Arc<inku_doc::PreviewBase>)>,
     /// The centre of the effect being set up, as fractions (0..=1) of the canvas's width and
     /// height, for effects that have one: a handle shows there and the pen or mouse moves it.
     effect_centre: Option<(f64, f64)>,

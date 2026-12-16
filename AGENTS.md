@@ -19,7 +19,7 @@ Every hand-written line must change what an agent does; keep each short. No note
 
 ## Map (auto-generated, do not edit). Per crate: `### name (folder): description. Uses ...`, then file (under the crate's src/), ~lines, desc
 <!-- map:start -->
-### inku (crates/inku/src/) gtk: The app: the GTK window, canvas widget, dock, pickers and every flow (save, open, effects, benchmark). Uses inku-core, inku-diag
+### inku (crates/inku/src/) gtk: The app: the GTK window, canvas widget, dock, pickers and every flow (save, open, effects, benchmark). Uses inku-core, inku-diag, inku-doc
 app/ask.rs ~250L The cards that ask before anything is lost (replace a file, discard
 app/files.rs ~350L Save, open and new: the flows behind Ctrl+S, Ctrl+Shift+S, Ctrl+E
 app/file_status.rs ~650L The file status in the title bar: what the drawing is, what was last
@@ -93,24 +93,10 @@ color/parse.rs ~100L Colours as text: parsing what is typed or pasted (`#RRGGBB`
 color/picker.rs ~1050L The picker panel: the wheel, the L/C/H and opacity sliders with their
 color/popover.rs ~400L The panel the picker opens in: inside the window (not a popover
 color/tests.rs ~150L Tests of colour parsing, the wheel geometry and the gamut
-doc/history.rs ~450L A layer's undo history: patches (the pixels a step changed, before
 dock/layers.rs ~800L The layers popover: a row per layer (preview, name, visibility, menu)
 dock/layout.rs ~400L Where the dock sits and how it shows: its rectangle at an edge, how far
 dock/mod.rs ~450L The tool dock: a small panel at one edge of the window that stays out
 dock/panel.rs ~950L The dock's panel: its controls (tool, size, opacity, colour), wiring
-doc/lift.rs ~250L Lifting pixels off a layer for the transform tool and the clipboard
-doc/mod.rs ~300L The document: a sparse grid of pixel tiles plus patch-based undo/redo
-doc/paint.rs ~400L Painting into a layer: rectangles, spans and hulls of ink (clipped
-doc/pick.rs ~600L Several layers at once: Ctrl+click in the layer list picks layers
-doc/pixels.rs ~350L A layer's pixels as a whole: reading them (a pixel, a row, all
-doc/preview.rs ~250L Live previews over a layer (effects): the base the preview is computed
-doc/render_data.rs ~250L What the canvas reads from the stack to draw it: per-tile render data
-doc/snapshot.rs ~500L The document as data: snapshots for saving (taken without stopping
-doc/stack_history.rs ~300L The stack's undo history: one timeline over every layer's own history
-doc/stack.rs ~750L The layer stack: the layers of a drawing, the active one, and every
-doc/stack_tests.rs ~250L Tests of whole layer stacks: merging, opacity, compositing, damage
-doc/tests.rs ~1200L Tests of the document: painting, undo, layers, lifting, snapshots
-doc/tile.rs ~200L The tiles a layer is made of: their pixels, the render bookkeeping
 effects/ascii.rs ~250L ASCII art: the layer redrawn as a grid of text characters, one per
 effects/blur.rs ~100L Blur: Gaussian (three box passes), motion blur along an angle
 effects/colour.rs ~100L The settings of the colour adjustments: brightness/contrast, invert
@@ -169,7 +155,6 @@ render/tests.rs ~450L Tests of the tile cache: mips, residency, the worker and t
 render/verify.rs ~200L Checks for the benchmark and tests: read the GPU's tiles and frames
 render/visible.rs ~700L Each frame's tiles: what the view wants, what is ready, what is built
 render/worker.rs ~350L The mip worker: a thread that builds a zoom level's tile pictures
-select.rs ~750L Selection: which canvas pixels may be painted
 settings.rs ~500L Small, versioned user preferences for inku
 thumb.rs ~250L Small thumbnails drawn by GSK on the GPU (the dock's navigator
 tool.rs ~100L Tools and their settings as plain data (the dock picks and edits them)
@@ -188,4 +173,20 @@ view.rs ~500L Camera: screen = offset + R(angle) * diag(fx, fy) * zoom * canvas
 lib.rs ~50L Diagnostics every crate reports to: the opt-in diagnostic log (`log`
 log.rs ~700L Opt-in diagnostic log, written for another AI (or a human) to read
 perf.rs ~550L The performance readout for the title bar: raw per-frame numbers
+### inku-doc (crates/inku-doc/src/): The document: layers of sparse pixel tiles, their undo history, painting, lifting, snapshots, and the selection that clips them. Uses inku-core, inku-diag
+history.rs ~450L A layer's undo history: patches (the pixels a step changed, before
+lib.rs ~300L The document: a sparse grid of pixel tiles plus patch-based undo/redo
+lift.rs ~250L Lifting pixels off a layer for the transform tool and the clipboard
+paint.rs ~400L Painting into a layer: rectangles, spans and hulls of ink (clipped
+pick.rs ~600L Several layers at once: Ctrl+click in the layer list picks layers
+pixels.rs ~350L A layer's pixels as a whole: reading them (a pixel, a row, all
+preview.rs ~250L Live previews over a layer (effects): the base the preview is computed
+render_data.rs ~250L What the canvas reads from the stack to draw it: per-tile render data
+select.rs ~750L Selection: which canvas pixels may be painted
+snapshot.rs ~500L The document as data: snapshots for saving (taken without stopping
+stack_history.rs ~300L The stack's undo history: one timeline over every layer's own history
+stack.rs ~750L The layer stack: the layers of a drawing, the active one, and every
+stack_tests.rs ~250L Tests of whole layer stacks: merging, opacity, compositing, damage
+tests.rs ~1200L Tests of the document: painting, undo, layers, lifting, snapshots
+tile.rs ~200L The tiles a layer is made of: their pixels, the render bookkeeping
 <!-- map:end -->
