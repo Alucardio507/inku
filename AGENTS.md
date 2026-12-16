@@ -59,7 +59,7 @@ brush/preset.rs ~450L Brush presets: everything the user can set about a brush, 
 brush/preview.rs ~150L A short stroke drawn with a preset, for the brush editor: the real
 brush/program.rs ~500L A brush compiled for a stroke: the tool, its preset, size, opacity
 brush/readback.rs ~350L Results of GPU submits coming back to the CPU without stalling it: each
-brush/source.rs ~100L What the wet engine picks paint up from when that is more than
+brush/source.rs ~150L What the wet engine picks paint up from when that is more than
 brush/stroke.rs ~250L A stroke in progress: the one object the canvas talks to (`add_pen`
 brush/texture.rs ~250L Brush textures: the built-in tip images (`TipShape`) and the paper grain
 brush/tip.rs ~300L The brush footprint: which pixels one stamp covers and how much
@@ -98,7 +98,6 @@ dock/layers.rs ~800L The layers popover: a row per layer (preview, name, visibil
 dock/layout.rs ~400L Where the dock sits and how it shows: its rectangle at an edge, how far
 dock/mod.rs ~450L The tool dock: a small panel at one edge of the window that stays out
 dock/panel.rs ~950L The dock's panel: its controls (tool, size, opacity, colour), wiring
-doc/layer_file_tests.rs ~300L Layer stacks built for the file tests (`crate::io`), and their own tests
 doc/lift.rs ~250L Lifting pixels off a layer for the transform tool and the clipboard
 doc/mod.rs ~300L The document: a sparse grid of pixel tiles plus patch-based undo/redo
 doc/paint.rs ~400L Painting into a layer: rectangles, spans and hulls of ink (clipped
@@ -109,6 +108,7 @@ doc/render_data.rs ~250L What the canvas reads from the stack to draw it: per-ti
 doc/snapshot.rs ~500L The document as data: snapshots for saving (taken without stopping
 doc/stack_history.rs ~300L The stack's undo history: one timeline over every layer's own history
 doc/stack.rs ~750L The layer stack: the layers of a drawing, the active one, and every
+doc/stack_tests.rs ~250L Tests of whole layer stacks: merging, opacity, compositing, damage
 doc/tests.rs ~1200L Tests of the document: painting, undo, layers, lifting, snapshots
 doc/tile.rs ~200L The tiles a layer is made of: their pixels, the render bookkeeping
 effects/ascii.rs ~250L ASCII art: the layer redrawn as a grid of text characters, one per

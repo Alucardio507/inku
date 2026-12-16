@@ -1,4 +1,5 @@
-//! Layer stacks built for the file tests (`crate::io`), and their own tests.
+//! Tests of whole layer stacks: merging, opacity, compositing, damage, snapshots and the round
+//! trip through the data a file holds.
 
 use super::*;
 
@@ -54,8 +55,8 @@ fn merging_all_down_joins_every_layer_below_in_one_step() {
     assert!(stack.redo() && stack.layers().len() == 2);
 }
 
-/// Straight-alpha pixels of every kind: transparent, opaque and in between (also `io`'s tests).
-pub(crate) fn noise(w: usize, h: usize, mut seed: u32) -> Vec<u8> {
+/// Straight-alpha pixels of every kind: transparent, opaque and in between.
+fn noise(w: usize, h: usize, mut seed: u32) -> Vec<u8> {
     let mut rgba = Vec::with_capacity(w * h * 4);
     for _ in 0..w * h {
         seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -78,35 +79,6 @@ fn layer_opacity_accessor_sanitizes_invalid_values() {
     stack.layers[0].opacity = f64::NAN;
     assert_eq!(stack.layer_opacity(0), 1.0);
     assert_eq!(stack.layer_opacity(1), 1.0);
-}
-
-#[test]
-fn the_layers_around_a_brush_are_flattened_as_the_canvas_shows_them() {
-    let px = |r: u8, g: u8, b: u8, a: u8| u32::from_ne_bytes([r, g, b, a]);
-    // Bottom: opaque red. Middle (selected): blank. Top: half-transparent blue at 50% opacity.
-    let mut stack = LayerStack::new(300, 300);
-    stack.fill_rect(IRect { x0: 0, y0: 0, x1: 300, y1: 300 }, px(255, 0, 0, 255));
-    stack.add_layer();
-    stack.add_layer();
-    stack.fill_rect(IRect { x0: 0, y0: 0, x1: 300, y1: 300 }, px(0, 0, 128, 128));
-    stack.layers[2].opacity = 0.5;
-    stack.select_layer(1);
-    let (below, above, opacity) = stack.layers_around();
-    assert_eq!((below.len(), above.len(), opacity), (1, 1, 1.0));
-    let src = crate::brush::source::PickupSource::new(300, 300, below, above, opacity);
-    let tile = crate::doc::TILE;
-    let (Some(bt), Some(at)) = src.tile(298 / tile, 10 / tile) else { panic!("both pictures have the tile") };
-    let at_px = (10 % tile * tile + 298 % tile) as usize;
-    let (b, a) = ([bt[at_px]], [at[at_px]]);
-    assert_eq!(b[0], px(255, 0, 0, 255));
-    assert_eq!(a[0], px(0, 0, 64, 64), "the top layer at half opacity");
-    assert_eq!(src.tile(300 / tile + 1, 0), (None, None), "off the canvas is blank");
-    // The same as the stack's own flattening (only the selected layer, blank here, between).
-    let shown = stack.sample_area(1, 1, 1, |_, _| (5.0, 5.0));
-    let mut over = [0u32; 4];
-    layer_over(&mut over, b[0], 1.0);
-    layer_over(&mut over, a[0], 1.0);
-    assert_eq!(over.map(|c| c as u8).to_vec(), shown);
 }
 
 #[test]

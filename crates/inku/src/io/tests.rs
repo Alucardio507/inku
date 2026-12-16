@@ -1,7 +1,7 @@
 //! Tests of saving and opening: round trips, foreign files, damaged files, limits.
 
 use super::*;
-use crate::doc::{LayerExport, LayerStack, layer_file_tests::noise};
+use crate::doc::{LayerExport, LayerStack};
 
 fn rgba_buffer(w: u32, h: u32, data: Vec<u8>) -> PixelBuffer {
     PixelBuffer::from_u8(
@@ -296,4 +296,20 @@ fn files_with_three_channel_alpha_still_open() {
     let _ = fs::remove_file(&path);
     assert!(opened.warning.is_none());
     assert_same_drawing(&snap, &LayerStack::from_data(opened.data).snapshot());
+}
+
+/// Straight-alpha pixels of every kind: transparent, opaque and in between.
+fn noise(w: usize, h: usize, mut seed: u32) -> Vec<u8> {
+    let mut rgba = Vec::with_capacity(w * h * 4);
+    for _ in 0..w * h {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let v = seed.to_be_bytes();
+        let a = match v[3] % 4 {
+            0 => 0,
+            1 => 255,
+            _ => v[3],
+        };
+        rgba.extend([v[0], v[1], v[2], a]);
+    }
+    rgba
 }

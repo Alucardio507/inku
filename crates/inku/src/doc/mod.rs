@@ -71,7 +71,7 @@ mod render_data;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-pub(crate) mod layer_file_tests;
+mod stack_tests;
 
 pub use self::{history::*, lift::*, preview::*, render_data::*, snapshot::*, stack::*, tile::*};
 use self::{paint::*, stack_history::*};

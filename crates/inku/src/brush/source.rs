@@ -110,3 +110,49 @@ impl PickupSource {
     }
 
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::doc::{DocData, LayerData, StackData, TILE, data_from_rgba, layer_over};
+
+    #[test]
+    fn the_layers_around_a_brush_are_flattened_as_the_canvas_shows_them() {
+        let px = |r: u8, g: u8, b: u8, a: u8| u32::from_ne_bytes([r, g, b, a]);
+        // Bottom: opaque red. Middle (selected): blank. Top: half-transparent blue at 50% opacity.
+        // (Built as a file load builds it: layer opacity is set no other way from outside.)
+        let layer = |rgba: Option<[u8; 4]>, opacity: f32| LayerData {
+            name: String::new(),
+            visible: true,
+            locked: false,
+            opacity,
+            pixels: match rgba {
+                Some(c) => data_from_rgba(300, 300, &c.repeat(300 * 300)),
+                None => DocData::blank(300, 300),
+            },
+        };
+        let stack = LayerStack::from_data(StackData {
+            w: 300,
+            h: 300,
+            // straight alpha: premultiplied (0, 0, 128, 128) as the file gives it
+            layers: vec![layer(Some([255, 0, 0, 255]), 1.0), layer(None, 1.0), layer(Some([0, 0, 255, 128]), 0.5)],
+            active: 1,
+        });
+        let (below, above, opacity) = stack.layers_around();
+        assert_eq!((below.len(), above.len(), opacity), (1, 1, 1.0));
+        let src = PickupSource::new(300, 300, below, above, opacity);
+        let tile = TILE;
+        let (Some(bt), Some(at)) = src.tile(298 / tile, 10 / tile) else { panic!("both pictures have the tile") };
+        let at_px = (10 % tile * tile + 298 % tile) as usize;
+        let (b, a) = ([bt[at_px]], [at[at_px]]);
+        assert_eq!(b[0], px(255, 0, 0, 255));
+        assert_eq!(a[0], px(0, 0, 64, 64), "the top layer at half opacity");
+        assert_eq!(src.tile(300 / tile + 1, 0), (None, None), "off the canvas is blank");
+        // The same as the stack's own flattening (only the selected layer, blank here, between).
+        let shown = stack.sample_area(1, 1, 1, |_, _| (5.0, 5.0));
+        let mut over = [0u32; 4];
+        layer_over(&mut over, b[0], 1.0);
+        layer_over(&mut over, a[0], 1.0);
+        assert_eq!(over.map(|c| c as u8).to_vec(), shown);
+    }
+}
