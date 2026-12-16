@@ -106,7 +106,7 @@ struct TileKey {
 #[derive(Clone)]
 pub(crate) enum TileTex {
     Gdk(gdk::Texture),
-    Gpu(std::rc::Rc<crate::gpu_canvas::GpuSlot>),
+    Gpu(std::rc::Rc<inku_compositor::GpuSlot>),
 }
 
 struct CachedTexture {
@@ -196,7 +196,7 @@ pub(crate) struct TileTextureCache {
     /// Stand-ins are still being built: the canvas keeps drawing so the scan carries on.
     standin_busy: bool,
     /// The GPU compositor, once the device is ready (None: GSK tile path).
-    gpu: Option<crate::gpu_canvas::GpuCanvas>,
+    gpu: Option<inku_compositor::GpuCanvas>,
     /// The compositor was tried (once per run; a failure at draw time also ends it).
     gpu_tried: bool,
     /// Counts pictures put into `prepared` (they become textures when next drawn).

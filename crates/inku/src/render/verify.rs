@@ -37,7 +37,7 @@ impl TileTextureCache {
     /// the document. Returns (tiles compared, pixels that differ).
     pub(crate) fn gpu_verify_resident(&mut self, stack: &LayerStack, limit: usize) -> (u64, u64) {
         let (tw, th) = stack.tile_grid();
-        let mut todo: Vec<(usize, i32, i32, Rc<crate::gpu_canvas::GpuSlot>)> = Vec::new();
+        let mut todo: Vec<(usize, i32, i32, Rc<inku_compositor::GpuSlot>)> = Vec::new();
         for layer_index in 0..stack.layer_count() {
             for ty in 0..th {
                 for tx in 0..tw {
@@ -57,7 +57,7 @@ impl TileTextureCache {
         let todo: Vec<_> = todo.into_iter().step_by(step).collect();
         let (mut tiles, mut differing) = (0u64, 0u64);
         for chunk in todo.chunks(64) {
-            let slots: Vec<&crate::gpu_canvas::GpuSlot> = chunk.iter().map(|t| &*t.3).collect();
+            let slots: Vec<&inku_compositor::GpuSlot> = chunk.iter().map(|t| &*t.3).collect();
             let Some(got) = self.gpu.as_mut().and_then(|gpu| gpu.read_slots(&slots)) else { break };
             for ((layer_index, tx, ty, _), got) in chunk.iter().zip(&got) {
                 let Some(data) = stack.tile_render_data(*layer_index, *tx, *ty) else { continue };
@@ -79,7 +79,7 @@ impl TileTextureCache {
     /// that legitimately show something else (a deferred refresh's previous picture, a GPU
     /// stroke's resident copy) are skipped. Returns (tiles compared, tiles that differ), and logs
     /// the first few that differ, with the tile whose picture the slot holds instead if found.
-    pub(crate) fn gpu_verify_frame(&mut self, stack: &LayerStack, drawn: &[(usize, i32, i32, Rc<crate::gpu_canvas::GpuSlot>)]) -> (u64, u64) {
+    pub(crate) fn gpu_verify_frame(&mut self, stack: &LayerStack, drawn: &[(usize, i32, i32, Rc<inku_compositor::GpuSlot>)]) -> (u64, u64) {
         let (tw, th) = stack.tile_grid();
         let smooth = self.smooth;
         let differs = |want: &[u32], got: &[u8]| -> (usize, u32) {
@@ -97,7 +97,7 @@ impl TileTextureCache {
             (n, worst)
         };
         // Which tiles to compare (and what they should hold).
-        let mut todo: Vec<(usize, i32, i32, &Rc<crate::gpu_canvas::GpuSlot>, u64)> = Vec::new();
+        let mut todo: Vec<(usize, i32, i32, &Rc<inku_compositor::GpuSlot>, u64)> = Vec::new();
         for (layer_index, tx, ty, slot) in drawn {
             let Some(meta) = stack.tile_render_metadata(*layer_index, *tx, *ty) else { continue };
             let key = TileKey {
@@ -163,7 +163,7 @@ impl TileTextureCache {
                 cache.insert((m.0, m.1, m.2, m.3), (m.4, b));
             }
         }
-        let slots: Vec<&crate::gpu_canvas::GpuSlot> = todo.iter().map(|t| &**t.3).collect();
+        let slots: Vec<&inku_compositor::GpuSlot> = todo.iter().map(|t| &**t.3).collect();
         let Some(got) = self.gpu.as_mut().and_then(|gpu| gpu.read_slots(&slots)) else {
             self.verify_cache = cache;
             return (0, 0);

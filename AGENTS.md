@@ -7,7 +7,7 @@ Every hand-written line must change what an agent does; keep each short. No note
 - Use the map below to identify relevant files; open only what the task needs.
 - Before editing, inspect `head -20` for the file's `//!` header; preserve/update it when the file's purpose changes.
 - Files over ~800L: `grep -n "fn name"`, then read a line range. Never cat them.
-- Crates: each map heading lists the inku crates it uses; keep it a one-way graph (never make a lower crate use a higher one). New code goes in the lowest crate that has what it needs; GTK only in `inku` (tagged `gtk`). A crate gets an external dependency as `name.workspace = true`, versions in the root `Cargo.toml`.
+- Crates: each map heading lists the inku crates it uses; keep it a one-way graph (never make a lower crate use a higher one). New code goes in the lowest crate that has what it needs; GTK only in crates that show something (tagged `gtk`). A crate's test helpers for crates above it go behind its `testing` feature (as `inku_compositor::testing`). A crate gets an external dependency as `name.workspace = true`, versions in the root `Cargo.toml`.
 - Across crates: `pub(crate)` items and `#[cfg(test)]` helpers are invisible; make an item `pub` only when another crate needs it. Tests are inline `#[cfg(test)]`, no tests/ dir; a test needing the GPU starts with `inku_gpu::wait_until_ready()` (a software adapter will do).
 - Direction: GPU only. New features get no CPU twin; no device = strokes draw nothing and effects leave the layer as it was. Remaining twin: `inku_mip`'s GPU filters ↔ `inku_mip::cpu` (bit-exact, tests compare them); shrink it towards a test reference when the work allows. Effects keep CPU kernels only for what the GPU does not do (`EffectKind::run_cpu`); ordered dither and angled pixel sort exist on both and are compared.
 - WGSL and CSS live in `.wgsl` / `.css` files beside the module that loads them (`gpu_fx/*.wgsl` for `gpu_fx/mod.rs`), via `include_str!`; WGSL fragments are concatenated, so each ends with a newline.
@@ -20,7 +20,7 @@ Every hand-written line must change what an agent does; keep each short. No note
 
 ## Map (auto-generated, do not edit). Per crate: `### name (folder): description. Uses ...`, then file (under the crate's src/), ~lines, desc
 <!-- map:start -->
-### inku (crates/inku/src/) gtk: The app: the GTK window, canvas widget, dock, pickers and every flow (save, open, effects, benchmark). Uses inku-brush, inku-core, inku-diag, inku-doc, inku-file, inku-fx, inku-gpu, inku-mip
+### inku (crates/inku/src/) gtk: The app: the GTK window, canvas widget, dock, pickers and every flow (save, open, effects, benchmark). Uses inku-brush, inku-compositor, inku-core, inku-diag, inku-doc, inku-file, inku-fx, inku-gpu, inku-mip
 app/ask.rs ~250L The cards that ask before anything is lost (replace a file, discard
 app/files.rs ~350L Save, open and new: the flows behind Ctrl+S, Ctrl+Shift+S, Ctrl+E
 app/file_status.rs ~650L The file status in the title bar: what the drawing is, what was last
@@ -76,13 +76,6 @@ effects_ui/fields.rs ~400L The effect bar's settings: one widget per setting (`F
 effects_ui/layout.rs ~150L Where the settings sit in the bar: the spots they keep, the cell width
 effects_ui/mod.rs ~550L The effect bar: where an effect's settings are set, over the canvas
 effects_ui/session.rs ~300L One effect being set up (`Session`): the live preview on a worker
-gpu_canvas/atlas.rs ~500L The tile atlases: pages of texture array layers, one family per mip
-gpu_canvas/frame.rs ~600L A frame: the tiles, the floating transform and the canvas shape
-gpu_canvas/mod.rs ~350L The GPU canvas compositor: every visible tile of every layer is drawn
-gpu_canvas/reduce.rs ~250L Work on resident tiles GPU to GPU: reducing a zoom level
-gpu_canvas/selection.rs ~600L The selection overlay, drawn by a shader: the glint over what
-gpu_canvas/target.rs ~600L The images GTK shows: dmabuf-exportable Vulkan images allocated
-gpu_canvas/tests.rs ~750L Tests of the GPU canvas, and the shared test canvas other modules'
 main.rs ~100L App entry and the list of every shortcut (the window and its wiring
 names.rs ~150L Random three-word drawing names ("quiet-amber-fox"), so a drawing
 no_wheel.rs ~50L The scroll wheel never changes a value: sliders and number fields
@@ -128,6 +121,15 @@ wet/gpu.rs ~250L The wet engine on the GPU: when a stroke goes there, planning
 wet/mod.rs ~450L The wet engine (`Smudge`): the Blend tool's, and the pen's with wet ink
 wet/paint.rs ~200L The paint the brush carries, the parts decided on the CPU for the GPU
 wet/tests.rs ~750L Tests of the wet engine (on the GPU: they need a compute device
+### inku-compositor (crates/inku-compositor/src/) gtk: The GPU canvas compositor: every visible tile of every layer drawn into dmabuf images GTK shows, with the floating transform, the canvas shape and the selection overlay. Uses inku-brush, inku-core, inku-diag, inku-doc, inku-gpu, inku-mip
+atlas.rs ~500L The tile atlases: pages of texture array layers, one family per mip
+frame.rs ~600L A frame: the tiles, the floating transform and the canvas shape
+lib.rs ~350L The GPU canvas compositor: every visible tile of every layer is drawn
+reduce.rs ~250L Work on resident tiles GPU to GPU: reducing a zoom level
+selection.rs ~600L The selection overlay, drawn by a shader: the glint over what
+target.rs ~600L The images GTK shows: dmabuf-exportable Vulkan images allocated
+testing.rs ~50L For tests, here and in the crates above (the `testing` feature): a GPU
+tests.rs ~750L Tests of the GPU canvas, and the shared test canvas other modules'
 ### inku-core (crates/inku-core/src/): The plain maths everything stands on: pixels, rectangles and rasters, transforms, the view, colour conversions, the CPU pool
 calc.rs ~150L A tiny calculator for number fields (as in Krita): type `1024*2`
 color_math.rs ~100L UI-independent colour conversion routines shared by the document engine

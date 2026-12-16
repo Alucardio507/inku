@@ -7,6 +7,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+inku-compositor = { path = "../inku-compositor" }
 inku-fx = { path = "../inku-fx" }
 inku-brush = { path = "../inku-brush" }
 inku-mip = { path = "../inku-mip" }
@@ -19,13 +20,14 @@ gtk4.workspace = true
 rayon.workspace = true
 wgpu.workspace = true
 bytemuck.workspace = true
-ash.workspace = true
 rustc-hash.workspace = true
-libc.workspace = true
 pollster.workspace = true
 gdk4-wayland.workspace = true
 wayland-client.workspace = true
 wayland-protocols.workspace = true
+
+[dev-dependencies]
+inku-compositor = { path = "../inku-compositor", features = ["testing"] }
 
 [lints]
 workspace = true

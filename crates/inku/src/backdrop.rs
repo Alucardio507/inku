@@ -123,8 +123,8 @@ struct Gpu {
 
 struct Shared {
     display: gdk::Display,
-    targets: Vec<crate::gpu_canvas::Target>,
-    fence: crate::gpu_canvas::FrameFence,
+    targets: Vec<inku_compositor::Target>,
+    fence: inku_compositor::FrameFence,
     tick: u64,
 }
 
@@ -195,7 +195,7 @@ impl Gpu {
     /// their own in `flush` (a few µs of GPU work: it only waits on what was queued before it).
     /// None on failure.
     fn render_shared(&mut self, w: u32, h: u32, frames: &[Uniforms]) -> Option<Vec<gdk::Texture>> {
-        use crate::gpu_canvas::{SharedFormat, acquire_targets};
+        use inku_compositor::{SharedFormat, acquire_targets};
         debug_assert!((1..=AHEAD).contains(&frames.len()));
         let device = &self.ctx.device;
         let shared = self.shared.as_mut()?;
@@ -212,8 +212,8 @@ impl Gpu {
         }
         // GTK reads an image when it draws the frame: by then it must be finished (fenced on the
         // GPU, or waited for: `FrameFence`), which `flush` makes sure of.
-        let targets: Vec<&crate::gpu_canvas::Target> = indices.iter().map(|&i| &shared.targets[i]).collect();
-        if let Err(commands) = crate::gpu_canvas::ride_along(encoder.finish(), &targets) {
+        let targets: Vec<&inku_compositor::Target> = indices.iter().map(|&i| &shared.targets[i]).collect();
+        if let Err(commands) = inku_compositor::ride_along(encoder.finish(), &targets) {
             shared.fence.submit_all(commands, &targets).ok()?;
         }
         let mut textures = Vec::with_capacity(indices.len());
@@ -312,7 +312,7 @@ impl Shared {
     /// Shared images, if GTK can import linear half-float dmabufs and the device can make them.
     fn new(ctx: &Arc<GpuContext>) -> Option<Shared> {
         let device = &ctx.device;
-        use crate::gpu_canvas::{SharedFormat, create_target};
+        use inku_compositor::{SharedFormat, create_target};
         if std::env::var_os("INKU_GPU_CANVAS").is_some_and(|v| v == "0") {
             return None;
         }
@@ -328,7 +328,7 @@ impl Shared {
         }
         match create_target(device, 16, 16, SharedFormat::RGBA16F) {
             // (Not counted as a canvas composite in the performance readouts.)
-            Ok(probe) => Some(Shared { display, targets: vec![probe], fence: crate::gpu_canvas::FrameFence::new(ctx.clone()).uncounted(), tick: 0 }),
+            Ok(probe) => Some(Shared { display, targets: vec![probe], fence: inku_compositor::FrameFence::new(ctx.clone()).uncounted(), tick: 0 }),
             Err(e) => {
                 inku_diag::log::note(format!("living background: no shared images ({e}); reading pictures back"));
                 None

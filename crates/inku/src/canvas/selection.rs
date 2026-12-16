@@ -183,7 +183,7 @@ impl State {
     /// window: see `gpu_canvas/selection.rs`. False if the GPU overlay is not available (the GSK
     /// overlay is drawn instead).
     pub(super) fn draw_selection_gpu(&mut self, snap: &gtk::Snapshot, shown: bool, lasso: bool) -> bool {
-        use crate::gpu_canvas::{Affine, Band, Coverage, Overlay};
+        use inku_compositor::{Affine, Band, Coverage, Overlay};
         let v = self.view;
         let (cw, ch) = (self.doc.width(), self.doc.height());
         let (ww, wh) = (self.last_size.0 as f32, self.last_size.1 as f32);
@@ -197,7 +197,7 @@ impl State {
         let Some(overlay) = self.tile_cache.gpu_selection_overlay() else { return false };
         // Coverage, one byte per pixel (halved until the device takes it), filled from a
         // selection's runs, rows on all cores.
-        let upload = |overlay: &mut crate::gpu_canvas::SelectionOverlay, key: u64, sel: &inku_doc::select::Selection, w: i32, h: i32| {
+        let upload = |overlay: &mut inku_compositor::SelectionOverlay, key: u64, sel: &inku_doc::select::Selection, w: i32, h: i32| {
             let max = overlay.max_side().max(1) as i32;
             let mut k = 1i32;
             while (w + k - 1) / k > max || (h + k - 1) / k > max {
@@ -323,7 +323,7 @@ impl State {
                     .iter()
                     .map(|p| {
                         let (t, fade) = p.moment(now);
-                        crate::gpu_canvas::PulseDraw {
+                        inku_compositor::PulseDraw {
                             id: p.id,
                             field: p.field.clone(),
                             size: (p.size.0 as u32, p.size.1 as u32),

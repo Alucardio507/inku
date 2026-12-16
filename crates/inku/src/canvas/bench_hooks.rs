@@ -22,11 +22,11 @@ impl InkCanvas {
             st.view.step(glib::monotonic_time(), reach);
         }
         self.imp().state.borrow_mut().apply_gpu_stroke();
-        crate::gpu_canvas::OFFSCREEN_FRAMES.store(true, std::sync::atomic::Ordering::Relaxed);
+        inku_compositor::OFFSCREEN_FRAMES.store(true, std::sync::atomic::Ordering::Relaxed);
         let snapshot = gtk::Snapshot::new();
         self.imp().snapshot(&snapshot);
         drop(snapshot.to_node());
-        crate::gpu_canvas::OFFSCREEN_FRAMES.store(false, std::sync::atomic::Ordering::Relaxed);
+        inku_compositor::OFFSCREEN_FRAMES.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Zoom (relative to "fit") centred on canvas point (fx, fy), given as fractions of the canvas.

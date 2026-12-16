@@ -64,22 +64,22 @@ struct SelUniform {
 }
 
 /// Bins along each side of the window for the off-screen undo light (`EdgeDraw`).
-pub(crate) const EDGE_BINS: usize = 32;
+pub const EDGE_BINS: usize = 32;
 
 /// Light at the window's edges where an undo / redo changed pixels out of sight: per bin, how
 /// strong it is now, round the window clockwise from the top-left corner (top, right, bottom,
 /// left, `EDGE_BINS` each); its colour at the edge and further in; how far in it reaches
 /// (screen px).
 #[derive(Clone, Copy)]
-pub(crate) struct EdgeDraw {
-    pub(crate) bins: [f32; 4 * EDGE_BINS],
-    pub(crate) near: [f32; 3],
-    pub(crate) far: [f32; 3],
-    pub(crate) spread: f32,
+pub struct EdgeDraw {
+    pub bins: [f32; 4 * EDGE_BINS],
+    pub near: [f32; 3],
+    pub far: [f32; 3],
+    pub spread: f32,
 }
 
 impl EdgeDraw {
-    pub(crate) const OFF: EdgeDraw = EdgeDraw { bins: [0.0; 4 * EDGE_BINS], near: [0.0; 3], far: [0.0; 3], spread: 0.0 };
+    pub const OFF: EdgeDraw = EdgeDraw { bins: [0.0; 4 * EDGE_BINS], near: [0.0; 3], far: [0.0; 3], spread: 0.0 };
 
     pub(crate) fn on(&self) -> bool {
         self.spread > 0.0 && self.bins.iter().any(|&b| b > 0.002)
@@ -107,33 +107,33 @@ struct GpuSeg {
 
 /// One band of the glint (see `canvas::GlintLayer`), already in screen terms.
 #[derive(Clone, Copy)]
-pub(crate) struct Band {
+pub struct Band {
     /// Unit direction of travel on screen.
-    pub(crate) dir: (f32, f32),
-    pub(crate) period: f32,
-    pub(crate) speed: f32,
-    pub(crate) rgb: (f32, f32, f32),
-    pub(crate) peak: f32,
+    pub dir: (f32, f32),
+    pub period: f32,
+    pub speed: f32,
+    pub rgb: (f32, f32, f32),
+    pub peak: f32,
 }
 
 /// One undo / redo ripple, as the canvas made it (see `canvas::Pulse`).
 #[derive(Clone)]
-pub(crate) struct PulseDraw {
+pub struct PulseDraw {
     /// Names the field: it is uploaded once, the first time this id is drawn.
-    pub(crate) id: u64,
+    pub id: u64,
     /// The signed-distance field (`size` bytes, see the shader's `PULSE_IN` / `PULSE_OUT`).
-    pub(crate) field: Arc<Vec<u8>>,
-    pub(crate) size: (u32, u32),
+    pub field: Arc<Vec<u8>>,
+    pub size: (u32, u32),
     /// Its place on the canvas: x, y, width, height.
-    pub(crate) rect: (f32, f32, f32, f32),
+    pub rect: (f32, f32, f32, f32),
     /// The margin round the changed area and the area's span, in texels.
-    pub(crate) margin: f32,
-    pub(crate) span: f32,
+    pub margin: f32,
+    pub span: f32,
     /// 0..1 through the ripple, and its fade-in.
-    pub(crate) t: f32,
-    pub(crate) fade: f32,
-    pub(crate) near: (f32, f32, f32),
-    pub(crate) far: (f32, f32, f32),
+    pub t: f32,
+    pub fade: f32,
+    pub near: (f32, f32, f32),
+    pub far: (f32, f32, f32),
 }
 
 /// A ripple's field on the GPU.
@@ -144,7 +144,7 @@ struct PulseGpu {
 }
 
 /// What is selected.
-pub(crate) enum Coverage {
+pub enum Coverage {
     Nothing,
     All,
     /// The mask uploaded with `SelectionOverlay::set_mask` (its version).
@@ -152,40 +152,40 @@ pub(crate) enum Coverage {
 }
 
 /// One frame of the overlay.
-pub(crate) struct Overlay {
+pub struct Overlay {
     /// The window (logical px) and device px per logical px.
-    pub(crate) size: (f32, f32),
-    pub(crate) scale: f32,
+    pub size: (f32, f32),
+    pub scale: f32,
     /// Screen (logical px) -> canvas.
-    pub(crate) to_canvas: Affine,
-    pub(crate) canvas: (f32, f32),
+    pub to_canvas: Affine,
+    pub canvas: (f32, f32),
     /// Screen (logical px) -> the mask's space, and the mask's extent there: the canvas itself
     /// (= `to_canvas`, `canvas`), or while a transform floats, the picked-up area, carried
     /// along by the box. (`Coverage::All` is this whole extent.)
-    pub(crate) to_mask: Affine,
-    pub(crate) mask_extent: (f32, f32),
-    pub(crate) coverage: Coverage,
-    pub(crate) time: f32,
-    pub(crate) fade: f32,
-    pub(crate) tint: (f32, f32, f32, f32),
-    pub(crate) bands: [Band; 2],
-    pub(crate) origin: (f32, f32),
-    pub(crate) accent: (f32, f32, f32),
+    pub to_mask: Affine,
+    pub mask_extent: (f32, f32),
+    pub coverage: Coverage,
+    pub time: f32,
+    pub fade: f32,
+    pub tint: (f32, f32, f32, f32),
+    pub bands: [Band; 2],
+    pub origin: (f32, f32),
+    pub accent: (f32, f32, f32),
     /// The light from under an out-of-sight canvas: strength (0 = none), the canvas's gap to the
     /// window and how far the light reaches into it (screen px), the canvas corners' radius.
-    pub(crate) glow: (f32, f32, f32, f32),
+    pub glow: (f32, f32, f32, f32),
     /// Its colours: (at the source, further out) as sRGB, 0 = a light .. 1 = a shadow, and the
     /// background's mean lightness (OKLab).
-    pub(crate) glow_colours: ([f32; 3], [f32; 3], f32, f32),
+    pub glow_colours: ([f32; 3], [f32; 3], f32, f32),
     /// The lasso being dragged, in screen coordinates (empty: none).
-    pub(crate) lasso: Vec<(f32, f32)>,
+    pub lasso: Vec<(f32, f32)>,
     /// Undo / redo ripples still running, oldest first.
-    pub(crate) pulses: Vec<PulseDraw>,
+    pub pulses: Vec<PulseDraw>,
     /// The light at the window's edges towards undo / redo changes out of sight.
-    pub(crate) edge: EdgeDraw,
+    pub edge: EdgeDraw,
 }
 
-pub(crate) struct SelectionOverlay {
+pub struct SelectionOverlay {
     context: Arc<GpuContext>,
     display: gdk::Display,
     full: wgpu::RenderPipeline,
@@ -207,7 +207,7 @@ pub(crate) struct SelectionOverlay {
 }
 
 impl SelectionOverlay {
-    pub(crate) fn new(context: Arc<GpuContext>, display: gdk::Display) -> Result<Self, String> {
+    pub fn new(context: Arc<GpuContext>, display: gdk::Display) -> Result<Self, String> {
         let device = &context.device;
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -344,23 +344,23 @@ impl SelectionOverlay {
     }
 
     /// The largest mask side the device takes: a bigger canvas is sampled at 1/2, 1/4...
-    pub(crate) fn max_side(&self) -> u32 {
+    pub fn max_side(&self) -> u32 {
         self.context.device.limits().max_texture_dimension_2d
     }
 
     /// The version of the mask on the GPU, if any.
-    pub(crate) fn mask_version(&self) -> Option<u64> {
+    pub fn mask_version(&self) -> Option<u64> {
         self.mask.0
     }
 
     /// Upload the selection's coverage (`w` x `h` bytes, 255 = selected).
-    pub(crate) fn set_mask(&mut self, version: u64, w: u32, h: u32, bytes: &[u8]) {
+    pub fn set_mask(&mut self, version: u64, w: u32, h: u32, bytes: &[u8]) {
         let view = Self::mask_texture(&self.context, w.max(1), h.max(1), bytes);
         self.mask = (Some(version), view);
     }
 
     /// Draw one frame. None: the GPU refused (the caller turns the overlay off).
-    pub(crate) fn render(&mut self, o: &Overlay) -> Option<gdk::Texture> {
+    pub fn render(&mut self, o: &Overlay) -> Option<gdk::Texture> {
         self.tick += 1;
         let (lw, lh) = o.size;
         let width = (lw * o.scale).ceil().max(1.0) as u32;

@@ -136,7 +136,7 @@ fn eviction_keeps_protected_and_recent_entries() {
 
 /// A tile cache drawing into a GPU canvas, or None where this machine has none (skips).
 fn gpu_cache() -> Option<(TileTextureCache, std::sync::MutexGuard<'static, ()>)> {
-    let (canvas, guard) = crate::gpu_canvas::tests::test_canvas()?;
+    let (canvas, guard) = inku_compositor::testing::test_canvas()?;
     let cache = TileTextureCache { gpu: Some(canvas), gpu_tried: true, ..Default::default() };
     Some((cache, guard))
 }
@@ -409,7 +409,7 @@ fn full_residency_builds_every_level_on_the_gpu_in_one_pass() {
             }
             assert_eq!(cache.residency.on, resident);
             let tile_bytes = cache.gpu.as_ref().map_or(0, |g| g.level0_tile_bytes());
-            assert!(tile_bytes >= crate::gpu_canvas::level0_texel_bytes(), "a resident tile costs at least its texels");
+            assert!(tile_bytes >= inku_compositor::level0_texel_bytes(), "a resident tile costs at least its texels");
             let level0 = cache.textures.keys().filter(|key| key.mip_factor == 1).count();
             if resident {
                 assert_eq!(level0, stack.tile_count(), "every tile resident");

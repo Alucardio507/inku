@@ -84,7 +84,6 @@ mod canvas;
 mod color;
 mod dock;
 mod effects_ui;
-mod gpu_canvas;
 mod names;
 mod no_wheel;
 mod perf_hud;

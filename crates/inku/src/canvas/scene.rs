@@ -266,7 +266,7 @@ impl State {
         active_layer: usize,
         rolled: bool,
     ) -> bool {
-        use crate::gpu_canvas::{Affine, CanvasShape, Finish, FloatDraw, Frame, FrameView};
+        use inku_compositor::{Affine, CanvasShape, Finish, FloatDraw, Frame, FrameView};
         let v = self.view;
         let (cw, ch) = (self.doc.width(), self.doc.height());
         let (buf, gut) = (doc::BUF as f64, doc::GUTTER as f64);

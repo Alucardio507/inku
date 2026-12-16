@@ -21,7 +21,7 @@ impl TileTextureCache {
             return;
         }
         self.gpu_tried = true;
-        if let Some(gpu) = crate::gpu_canvas::GpuCanvas::new() {
+        if let Some(gpu) = inku_compositor::GpuCanvas::new() {
             self.clear();
             self.gpu = Some(gpu);
             inku_diag::log::fact("canvas_renderer", "GPU compositor (wgpu, one dmabuf texture per frame)".into());
@@ -73,7 +73,7 @@ impl TileTextureCache {
         touched.sort_unstable();
         touched.dedup();
         let document_id = stack.document_id();
-        let mut table = vec![crate::gpu_canvas::NO_SLOT; (tw * th).max(0) as usize];
+        let mut table = vec![inku_compositor::NO_SLOT; (tw * th).max(0) as usize];
         for (tx, ty) in touched {
             let tile_index = (ty * tw + tx) as usize;
             let key0 = TileKey { document_id, layer_id, tile_index, mip_factor: 1, smooth: self.smooth, gpu_mips: false };
@@ -110,7 +110,7 @@ impl TileTextureCache {
                 self.ahead.tiles.insert((layer_id, tile_index));
             }
             if let Some(CachedTexture { texture: TileTex::Gpu(slot), .. }) = self.textures.get_mut(&key0)
-                && let Some(code) = crate::gpu_canvas::GpuCanvas::slot_code(slot) {
+                && let Some(code) = inku_compositor::GpuCanvas::slot_code(slot) {
                     table[tile_index] = code;
                     self.ahead.painted.insert((layer_id, tile_index));
                     self.ahead.reduced.remove(&(layer_id, tile_index));
@@ -158,7 +158,7 @@ impl TileTextureCache {
     }
 
     /// The GPU selection overlay, while the GPU canvas is on and the overlay works.
-    pub(crate) fn gpu_selection_overlay(&mut self) -> Option<&mut crate::gpu_canvas::SelectionOverlay> {
+    pub(crate) fn gpu_selection_overlay(&mut self) -> Option<&mut inku_compositor::SelectionOverlay> {
         self.gpu.as_mut()?.selection_overlay()
     }
 
@@ -179,8 +179,8 @@ impl TileTextureCache {
     /// cache is emptied, so the next frame is drawn by the GSK tile path.
     pub(crate) fn gpu_render(
         &mut self,
-        view: crate::gpu_canvas::FrameView,
-        frame: &crate::gpu_canvas::Frame,
+        view: inku_compositor::FrameView,
+        frame: &inku_compositor::Frame,
     ) -> Option<gdk::Texture> {
         let result = self.gpu.as_mut()?.render(view, frame);
         if result.is_none() {
@@ -216,7 +216,7 @@ impl TileTextureCache {
         let mut rest = Vec::new();
         let mut from_cpu: Vec<Job> = Vec::new();
         // (job, its resident full-resolution slot) to reduce GPU to GPU.
-        let mut from_resident: Vec<(Job, Rc<crate::gpu_canvas::GpuSlot>)> = Vec::new();
+        let mut from_resident: Vec<(Job, Rc<inku_compositor::GpuSlot>)> = Vec::new();
         for job in jobs {
             let factor = job.key.mip_factor;
             let on_gpu = if job.key.smooth { job.key.gpu_mips && gpu_smooth } else { gpu_hard };
@@ -299,7 +299,7 @@ impl TileTextureCache {
         factors.sort_unstable();
         factors.dedup();
         for (factor, smooth) in factors {
-            let group: Vec<&(Job, Rc<crate::gpu_canvas::GpuSlot>)> =
+            let group: Vec<&(Job, Rc<inku_compositor::GpuSlot>)> =
                 from_resident.iter().filter(|(job, _)| (job.key.mip_factor, job.key.smooth) == (factor, smooth)).collect();
             let exp = factor.trailing_zeros() as u8;
             let mut targets = Vec::with_capacity(group.len());

@@ -1,0 +1,28 @@
+[package]
+name = "inku-compositor"
+description = "The GPU canvas compositor: every visible tile of every layer drawn into dmabuf images GTK shows, with the floating transform, the canvas shape and the selection overlay"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+inku-core = { path = "../inku-core" }
+inku-diag = { path = "../inku-diag" }
+inku-doc = { path = "../inku-doc" }
+inku-gpu = { path = "../inku-gpu" }
+inku-mip = { path = "../inku-mip" }
+inku-brush = { path = "../inku-brush" }
+gtk4.workspace = true
+wgpu.workspace = true
+ash.workspace = true
+bytemuck.workspace = true
+pollster.workspace = true
+libc.workspace = true
+
+[features]
+# The shared test canvas (`testing`), for the tests of the crates that use this one.
+testing = []
+
+[lints]
+workspace = true

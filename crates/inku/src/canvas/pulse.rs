@@ -353,8 +353,8 @@ impl State {
     /// The edge light for the GPU overlay: for every change still lit that reaches out of the
     /// window, the stretch of the window's edge it lies beyond (its projection onto the edge:
     /// a corner, for a change off past one), widened a little and softened round the window.
-    pub(super) fn edge_draw(&self) -> crate::gpu_canvas::EdgeDraw {
-        use crate::gpu_canvas::{EDGE_BINS, EdgeDraw};
+    pub(super) fn edge_draw(&self) -> inku_compositor::EdgeDraw {
+        use inku_compositor::{EDGE_BINS, EdgeDraw};
         if self.edges.is_empty() {
             return EdgeDraw::OFF;
         }

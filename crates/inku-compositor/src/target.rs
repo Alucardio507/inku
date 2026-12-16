@@ -13,7 +13,7 @@ pub(super) const DRM_FORMAT_ABGR16161616F: u32 = u32::from_le_bytes(*b"AB4H");
 
 /// The pixel format of a shared output image (see `create_target`).
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub(crate) struct SharedFormat {
+pub struct SharedFormat {
     pub(super) vk: vk::Format,
     pub(super) wgpu: wgpu::TextureFormat,
     pub(super) fourcc: u32,
@@ -24,14 +24,14 @@ impl SharedFormat {
     pub(crate) const RGBA8: SharedFormat =
         SharedFormat { vk: vk::Format::R8G8B8A8_UNORM, wgpu: wgpu::TextureFormat::Rgba8Unorm, fourcc: DRM_FORMAT_ABGR8888 };
     /// Half-float RGBA: smooth gradients that never band (the living background).
-    pub(crate) const RGBA16F: SharedFormat = SharedFormat {
+    pub const RGBA16F: SharedFormat = SharedFormat {
         vk: vk::Format::R16G16B16A16_SFLOAT,
         wgpu: wgpu::TextureFormat::Rgba16Float,
         fourcc: DRM_FORMAT_ABGR16161616F,
     };
 
     /// Can GTK import linear images of this format on `display`?
-    pub(crate) fn importable(self, display: &gdk::Display) -> bool {
+    pub fn importable(self, display: &gdk::Display) -> bool {
         display.dmabuf_formats().contains(self.fourcc, DRM_FORMAT_MOD_LINEAR)
     }
 }
@@ -46,15 +46,15 @@ pub(super) const REUSE_AFTER_US: i64 = 40_000;
 /// Set while the uncapped benchmark renders frames that are never shown (`InkCanvas::
 /// bench_frame_offscreen`): images handed out meanwhile skip `REUSE_AFTER_US`, which only
 /// protects GTK's reads, so a burst of thousands of frames does not pile up images.
-pub(crate) static OFFSCREEN_FRAMES: AtomicBool = AtomicBool::new(false);
+pub static OFFSCREEN_FRAMES: AtomicBool = AtomicBool::new(false);
 
 /// How long a frame may wait for its own composite before giving up on the GPU path.
 pub(super) const WAIT_LIMIT: std::time::Duration = std::time::Duration::from_millis(250);
 
-pub(crate) struct Target {
+pub struct Target {
     /// Kept alive with the view; read back directly only by the tests (and the background).
     pub(crate) texture: wgpu::Texture,
-    pub(crate) view: wgpu::TextureView,
+    pub view: wgpu::TextureView,
     pub(super) format: SharedFormat,
     pub(super) fd: OwnedFd,
     pub(super) stride: u32,
@@ -73,7 +73,7 @@ pub(crate) struct Target {
 
 impl Target {
     /// Wrap the (finished) image as a GDK texture, marked busy until GTK lets go of it.
-    pub(crate) fn hand_to_gtk(&mut self, display: &gdk::Display, age: u64) -> Result<gdk::Texture, glib::Error> {
+    pub fn hand_to_gtk(&mut self, display: &gdk::Display, age: u64) -> Result<gdk::Texture, glib::Error> {
         self.busy.store(true, Ordering::Release);
         self.unshown.store(OFFSCREEN_FRAMES.load(Ordering::Relaxed), Ordering::Release);
         self.age = age;
@@ -141,7 +141,7 @@ pub(super) fn wait_dmabuf_idle(fd: &OwnedFd, timeout_ms: i32) -> bool {
 
 /// Allocate a linear, dmabuf-exportable RGBA8 image on wgpu's own Vulkan device and wrap it as a
 /// wgpu texture. Returns None if the driver cannot do it.
-pub(crate) fn create_target(device: &wgpu::Device, width: u32, height: u32, format: SharedFormat) -> Result<Target, &'static str> {
+pub fn create_target(device: &wgpu::Device, width: u32, height: u32, format: SharedFormat) -> Result<Target, &'static str> {
     use wgpu::hal::api::Vulkan;
     // SAFETY: everything below uses the raw Vulkan device wgpu created, following the Vulkan
     // spec; the image and memory are handed to wgpu-hal, which owns and frees them.
@@ -311,7 +311,7 @@ max: usize,
 }
 
 /// `n` different images for frames drawn in one go (see `acquire_target`); None if any fails.
-pub(crate) fn acquire_targets(
+pub fn acquire_targets(
     targets: &mut Vec<Target>,
     device: &wgpu::Device,
     width: u32,
@@ -390,7 +390,7 @@ fn pick_target(targets: &mut Vec<Target>, device: &wgpu::Device, width: u32, hei
 /// next frame, so a hung or lost GPU is still caught, one frame late, and the caller falls back
 /// as before. Without the extension, or once anything in the chain fails (logged once), the CPU
 /// waits for each frame as it used to. `INKU_GPU_FENCE=0` forces that.
-pub(crate) struct FrameFence {
+pub struct FrameFence {
     pub(super) context: Arc<GpuContext>,
     pub(super) semaphore: Option<(vk::Semaphore, ash::khr::external_semaphore_fd::Device)>,
     pub(super) previous: Option<wgpu::SubmissionIndex>,
@@ -399,13 +399,13 @@ pub(crate) struct FrameFence {
 }
 
 impl FrameFence {
-    pub(crate) fn new(context: Arc<GpuContext>) -> Self {
+    pub fn new(context: Arc<GpuContext>) -> Self {
         let semaphore = if context.sync_fd { Self::make_semaphore(&context.device) } else { None };
         FrameFence { context, semaphore, previous: None, counted: true }
     }
 
     /// Frames fenced here are not canvas composites (the living background's).
-    pub(crate) fn uncounted(mut self) -> Self {
+    pub fn uncounted(mut self) -> Self {
         self.counted = false;
         self
     }
@@ -451,14 +451,14 @@ impl FrameFence {
     }
 
     /// `submit` for commands that draw into several images: one fence for all of them.
-    pub(crate) fn submit_all(&mut self, commands: wgpu::CommandBuffer, targets: &[&Target]) -> Result<(), &'static str> {
+    pub fn submit_all(&mut self, commands: wgpu::CommandBuffer, targets: &[&Target]) -> Result<(), &'static str> {
         let dmabufs: Vec<BorrowedFd<'_>> = targets.iter().map(|t| t.fd.as_fd()).collect();
         self.send(vec![commands], &dmabufs)
     }
 
     /// Send the riders waiting (`ride_along`), if no frame took them: on their own, under this
     /// fence.
-    pub(crate) fn flush_rider(&mut self) -> Result<(), &'static str> {
+    pub fn flush_rider(&mut self) -> Result<(), &'static str> {
         self.send(Vec::new(), &[])
     }
 
@@ -563,7 +563,7 @@ thread_local! {
 /// Let `commands`, which draw into `targets`, go with the next frame fenced on this thread
 /// (see `FrameFence`). The caller must call `FrameFence::flush_rider` before GTK draws the
 /// images. Err (nothing queued, the commands handed back): submit them yourself.
-pub(crate) fn ride_along(commands: wgpu::CommandBuffer, targets: &[&Target]) -> Result<(), wgpu::CommandBuffer> {
+pub fn ride_along(commands: wgpu::CommandBuffer, targets: &[&Target]) -> Result<(), wgpu::CommandBuffer> {
     let Ok(dmabufs) = targets.iter().map(|t| t.fd.try_clone()).collect::<Result<Vec<_>, _>>() else { return Err(commands) };
     RIDER.with_borrow_mut(|r| {
         let rider = r.get_or_insert_with(Rider::default);

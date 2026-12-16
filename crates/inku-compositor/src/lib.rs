@@ -71,14 +71,16 @@ mod reduce;
 mod frame;
 mod selection;
 #[cfg(test)]
-pub(crate) mod tests;
+mod tests;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 
-pub(crate) use self::{atlas::*, frame::*, reduce::*, target::*};
-pub(crate) use self::selection::{Band, Coverage, EDGE_BINS, EdgeDraw, Overlay, PulseDraw, SelectionOverlay};
+pub use self::{atlas::*, frame::*, reduce::*, target::*};
+pub use self::selection::{Band, Coverage, EDGE_BINS, EdgeDraw, Overlay, PulseDraw, SelectionOverlay};
 
 // ---- the compositor ---------------------------------------------------------------------------
 
-pub(crate) struct GpuCanvas {
+pub struct GpuCanvas {
     context: Arc<GpuContext>,
     /// The device's mip filters (`gpu_mip::kernels`), kept: the reductions ask on every call.
     mips: Arc<inku_mip::Pipelines>,
@@ -133,7 +135,7 @@ pub(crate) struct GpuCanvas {
 impl GpuCanvas {
     /// The compositor, if the GPU, the driver and GTK can all do it (the reason goes to the log
     /// otherwise).
-    pub(crate) fn new() -> Option<GpuCanvas> {
+    pub fn new() -> Option<GpuCanvas> {
         match Self::try_new() {
             Ok(canvas) => {
                 inku_diag::log::info(format!(
@@ -343,12 +345,12 @@ impl GpuCanvas {
     }
 
     /// Bumped by every slot allocation, release and upload.
-    pub(crate) fn generation(&self) -> u64 {
+    pub fn generation(&self) -> u64 {
         self.lists.borrow().generation
     }
 
     /// GPU memory held by the atlases and output images, for the diagnostic log.
-    pub(crate) fn memory_bytes(&self) -> u64 {
+    pub fn memory_bytes(&self) -> u64 {
         let pages: u64 = (0..5)
             .map(|exp| {
                 let side = (inku_doc::BUF as u64) >> exp;

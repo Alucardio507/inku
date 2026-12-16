@@ -791,11 +791,11 @@ dependencies = [
 name = "inku"
 version = "0.3.6"
 dependencies = [
- "ash",
  "bytemuck",
  "gdk4-wayland",
  "gtk4",
  "inku-brush",
+ "inku-compositor",
  "inku-core",
  "inku-diag",
  "inku-doc",
@@ -803,7 +803,6 @@ dependencies = [
  "inku-fx",
  "inku-gpu",
  "inku-mip",
- "libc",
  "pollster",
  "rayon",
  "rustc-hash 2.1.3",
@@ -825,6 +824,24 @@ dependencies = [
  "pollster",
  "ron",
  "serde",
+ "wgpu",
+]
+
+[[package]]
+name = "inku-compositor"
+version = "0.3.6"
+dependencies = [
+ "ash",
+ "bytemuck",
+ "gtk4",
+ "inku-brush",
+ "inku-core",
+ "inku-diag",
+ "inku-doc",
+ "inku-gpu",
+ "inku-mip",
+ "libc",
+ "pollster",
  "wgpu",
 ]
 

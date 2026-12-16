@@ -1,6 +1,7 @@
 //! Tests of the GPU canvas, and the shared test canvas other modules' tests draw with.
 
 use super::*;
+use crate::testing::test_canvas;
 
 #[test]
 fn upright_view_maps_the_quad_straight_onto_the_texture() {
@@ -16,33 +17,6 @@ fn mirrored_and_turned_views_map_corners_like_gsk() {
     // A quarter turn clockwise (GSK rotate 90): the quad's top-left shows the texture's bottom-left.
     let q = FrameView { size: (1.0, 1.0), scale: 1.0, turn: (0.0, 1.0), flip: (1.0, 1.0), linear: false };
     assert_eq!(q.uv_basis(), ([0.0, 1.0], [0.0, -1.0], [1.0, 0.0]));
-}
-
-/// A GPU canvas on this machine, or None (no display / GPU / dmabuf export: the test skips).
-/// GTK may only be used from one thread, so the GTK-using tests run one at a time.
-pub(crate) fn test_canvas() -> Option<(GpuCanvas, std::sync::MutexGuard<'static, ()>)> {
-    static GTK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let guard = GTK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    inku_gpu::initialize_async();
-    let started = std::time::Instant::now();
-    while !inku_gpu::initialization_finished() && started.elapsed().as_secs() < 20 {
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    if !gtk4::is_initialized() && gtk4::init().is_err() {
-        eprintln!("no display: skipping");
-        return None;
-    }
-    match GpuCanvas::try_new() {
-        Ok(canvas) => Some((canvas, guard)),
-        // Skip only where the machine lacks what is needed; anything else is a real failure.
-        Err(reason)
-            if ["no GPU device", "no display", "cannot import", "cannot export"].iter().any(|r| reason.contains(r)) =>
-        {
-            eprintln!("no GPU canvas on this machine ({reason}): skipping");
-            None
-        }
-        Err(reason) => panic!("the GPU canvas failed to start: {reason}"),
-    }
 }
 
 /// A 64x64 window showing a 64x64 canvas 1:1, ants in two plain bands, nothing else drawn.

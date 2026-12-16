@@ -36,12 +36,12 @@ pub(super) struct ScatterChunk {
 }
 
 /// No resident slot for this tile in a scatter table.
-pub(crate) const NO_SLOT: u32 = u32::MAX;
+pub const NO_SLOT: u32 = u32::MAX;
 
 impl GpuCanvas {
     /// Whether `reduce_into` and `reduce_resident` can be used for this filter (smooth =
     /// Lanczos3, otherwise the hard centre sample): the device has the atlas mip passes.
-    pub(crate) fn can_reduce(&self, smooth: bool) -> bool {
+    pub fn can_reduce(&self, smooth: bool) -> bool {
         self.mips.supports_atlas_mips(smooth) && self.mips.supports_atlas_to_atlas(smooth)
     }
 
@@ -49,7 +49,7 @@ impl GpuCanvas {
     /// sample) straight into `slots`, on the GPU, without reading anything back. All slots must be
     /// of the matching mip level. False if nothing was done (the caller then prepares the pixels
     /// itself).
-    pub(crate) fn reduce_into(&mut self, slots: &[Rc<GpuSlot>], tiles: &[inku_mip::TileSource<'_>], factor: u32, smooth: bool) -> bool {
+    pub fn reduce_into(&mut self, slots: &[Rc<GpuSlot>], tiles: &[inku_mip::TileSource<'_>], factor: u32, smooth: bool) -> bool {
         if slots.is_empty() || slots.len() != tiles.len() {
             return false;
         }
@@ -84,7 +84,7 @@ impl GpuCanvas {
     /// Reduce full-resolution tiles already in the atlas (`sources`, level 0) by `factor` into
     /// `targets` (of that level), GPU to GPU, with the filter `smooth` picks (see `reduce_into`).
     /// False if nothing was done.
-    pub(crate) fn reduce_resident(&mut self, targets: &[Rc<GpuSlot>], sources: &[Rc<GpuSlot>], factor: u32, smooth: bool) -> bool {
+    pub fn reduce_resident(&mut self, targets: &[Rc<GpuSlot>], sources: &[Rc<GpuSlot>], factor: u32, smooth: bool) -> bool {
         let exp = factor.trailing_zeros() as u8;
         if targets.is_empty()
             || targets.len() != sources.len()
@@ -119,12 +119,12 @@ impl GpuCanvas {
     }
 
     /// Whether brush results can be written straight into resident tiles (`scatter_brush`).
-    pub(crate) fn can_scatter(&self) -> bool {
+    pub fn can_scatter(&self) -> bool {
         self.scatter.is_some()
     }
 
     /// The scatter-table code of a level-0 slot (see `scatter_brush`).
-    pub(crate) fn slot_code(slot: &GpuSlot) -> Option<u32> {
+    pub fn slot_code(slot: &GpuSlot) -> Option<u32> {
         (slot.exp == 0).then_some(((slot.page as u32) << 16) | slot.layer as u32)
     }
 
@@ -132,7 +132,7 @@ impl GpuCanvas {
     /// the layer (`grid` = tiles across, down) to `slot_code` of its level-0 slot, or `NO_SLOT`
     /// (that tile is left alone). Queued after everything submitted so far, so a frame composited
     /// afterwards shows it. False if the device cannot do it (nothing was queued).
-    pub(crate) fn scatter_brush(&mut self, outputs: &[inku_brush::gpu_ink::BrushOutput], table: &[u32], grid: (u32, u32)) -> bool {
+    pub fn scatter_brush(&mut self, outputs: &[inku_brush::gpu_ink::BrushOutput], table: &[u32], grid: (u32, u32)) -> bool {
         if self.scatter.is_none() || table.len() != (grid.0 * grid.1) as usize {
             return false;
         }

@@ -18,24 +18,24 @@ pub(super) const FINISH_WGSL: &str = include_str!("finish.wgsl");
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub(super) struct FrameUniform {
-    pub(super) size: [f32; 2],
-    pub(super) scale: f32,
+    pub size: [f32; 2],
+    pub scale: f32,
     pub(super) pad0: f32,
     pub(super) uv0: [f32; 2],
     pub(super) uvdx: [f32; 2],
     pub(super) uvdy: [f32; 2],
     pub(super) pad1: [f32; 2],
     pub(super) xf: [XformUniform; 2],
-    pub(super) shape: ShapeUniform,
+    pub shape: ShapeUniform,
 }
 
 /// `Shape` in `SHAPE_WGSL`.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, PartialEq, Debug)]
 pub(super) struct ShapeUniform {
-    pub(super) m: [f32; 4],
-    pub(super) t: [f32; 4],
-    pub(super) rect: [f32; 4],
+    pub m: [f32; 4],
+    pub t: [f32; 4],
+    pub rect: [f32; 4],
     pub(super) kind: [f32; 4],
 }
 
@@ -47,16 +47,16 @@ impl ShapeUniform {
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, PartialEq, Debug)]
 pub(super) struct FinishUniform {
-    pub(super) shape: ShapeUniform,
-    pub(super) fill: [f32; 4],
-    pub(super) checker: [f32; 4],
+    pub shape: ShapeUniform,
+    pub fill: [f32; 4],
+    pub checker: [f32; 4],
 }
 
 /// One drawn rectangle (64 bytes: a 16k view of six layers draws ~25 000 of them).
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, PartialEq)]
 pub(super) struct GpuInst {
-    pub(super) rect: [f32; 4],
+    pub rect: [f32; 4],
     pub(super) tex: [f32; 4],
     /// Atlas layer, opacity, transform index (`XFORM_*`), clip mode.
     pub(super) p: [f32; 4],
@@ -68,7 +68,7 @@ pub(super) struct GpuInst {
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, PartialEq)]
 pub(super) struct XformUniform {
-    pub(super) m: [f32; 4],
+    pub m: [f32; 4],
     pub(super) t_uv: [f32; 4],
     pub(super) cm: [f32; 4],
     pub(super) ct: [f32; 4],
@@ -81,16 +81,16 @@ pub(super) const XFORM_FLOAT: f32 = 1.0;
 
 /// An affine map: `p' = (m[0], m[1]) * p.x + (m[2], m[3]) * p.y + t`.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub(crate) struct Affine {
-    pub(crate) m: [f32; 4],
-    pub(crate) t: [f32; 2],
+pub struct Affine {
+    pub m: [f32; 4],
+    pub t: [f32; 2],
 }
 
 impl Affine {
-    pub(crate) const IDENTITY: Affine = Affine { m: [1.0, 0.0, 0.0, 1.0], t: [0.0, 0.0] };
+    pub const IDENTITY: Affine = Affine { m: [1.0, 0.0, 0.0, 1.0], t: [0.0, 0.0] };
 
     /// The map that sends (0,0), (1,0) and (0,1) where `f` does (exact for any affine `f`).
-    pub(crate) fn from_fn(f: impl Fn(f64, f64) -> (f64, f64)) -> Affine {
+    pub fn from_fn(f: impl Fn(f64, f64) -> (f64, f64)) -> Affine {
         let o = f(0.0, 0.0);
         let x = f(1.0, 0.0);
         let y = f(0.0, 1.0);
@@ -109,59 +109,59 @@ pub(crate) type FrameTile = (Rc<GpuSlot>, [f32; 4], [f32; 4], Option<(Rc<GpuSlot
 
 /// The floating picture of a running transform, drawn between the layers.
 #[derive(Clone, Copy, PartialEq)]
-pub(crate) struct FloatDraw {
+pub struct FloatDraw {
     /// Identity of the picture's texture (see `GpuCanvas::set_float`).
-    pub(crate) id: u64,
+    pub id: u64,
     /// Its rectangle in its own space (x0, y0, x1, y1): the texture covers exactly this.
-    pub(crate) rect: [f32; 4],
+    pub rect: [f32; 4],
     /// Own space -> screen, and own space -> canvas.
-    pub(crate) to_screen: Affine,
-    pub(crate) to_canvas: Affine,
+    pub to_screen: Affine,
+    pub to_canvas: Affine,
     /// Inside the canvas it is drawn at full strength, outside at this opacity.
-    pub(crate) outside_opacity: f32,
-    pub(crate) canvas: [f32; 2],
-    pub(crate) linear: bool,
+    pub outside_opacity: f32,
+    pub canvas: [f32; 2],
+    pub linear: bool,
 }
 
 /// What one frame asks for.
-pub(crate) struct Frame {
+pub struct Frame {
     /// Per layer (bottom first), its opacity and its tiles.
-    pub(crate) layers: Vec<(f32, Vec<FrameTile>)>,
+    pub layers: Vec<(f32, Vec<FrameTile>)>,
     /// None: tile rectangles are screen pixels, the textures oriented by the view's quarter turn
     /// and mirror (`FrameView::uv_basis`). Some: they are canvas pixels, mapped to the screen by
     /// this (a freely rolled view).
-    pub(crate) space: Option<Affine>,
+    pub space: Option<Affine>,
     /// The floating transform, drawn after the first `float_after` layers.
-    pub(crate) float: Option<(usize, FloatDraw)>,
+    pub float: Option<(usize, FloatDraw)>,
     /// The canvas's own look and outline. None: only the layers, on transparent (the tests).
-    pub(crate) finish: Option<Finish>,
+    pub finish: Option<Finish>,
 }
 
 /// The canvas's outline. Distances are worked out in the shader (`SHAPE_WGSL`), so any shape
 /// with a signed distance function can join: add a variant here and a `kind` there.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub(crate) enum CanvasShape {
+pub enum CanvasShape {
     /// x0, y0, x1, y1 and the corners' radius (shape space).
     RoundedRect { rect: [f32; 4], radius: f32 },
 }
 
 /// How the composited layers are finished into the canvas seen on screen.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub(crate) struct Finish {
+pub struct Finish {
     /// The frame's points (logical px from its top left) -> the shape's space (screen px for an
     /// upright snapped view, canvas px otherwise: the shape then turns and scales with it).
-    pub(crate) to_shape: Affine,
+    pub to_shape: Affine,
     /// Device px per shape unit.
-    pub(crate) px: f32,
-    pub(crate) shape: CanvasShape,
+    pub px: f32,
+    pub shape: CanvasShape,
     /// True: the outline sits on whole pixels (snapped view), antialiased about its line. False:
     /// it moves freely, antialiased just inside it, so every pixel it touches has its layers drawn
     /// (tiles are drawn where pixel centres are inside the canvas).
-    pub(crate) snapped: bool,
+    pub snapped: bool,
     /// The transparent canvas's colour (sRGB-encoded).
-    pub(crate) fill: [f32; 3],
+    pub fill: [f32; 3],
     /// The checker over it: cell size (shape units), white alpha on even cells, black on odd ones.
-    pub(crate) checker: (f32, f32, f32),
+    pub checker: (f32, f32, f32),
 }
 
 impl Finish {
@@ -197,13 +197,13 @@ pub(super) type Draw = (Source, bool, u32, u32);
 
 /// What the last composite drew, and the texture GTK got for it.
 pub(super) struct LastFrame {
-    pub(super) view: FrameView,
+    pub view: FrameView,
     pub(super) xf: [XformUniform; 2],
     pub(super) insts: Vec<GpuInst>,
     pub(super) draws: Vec<Draw>,
     pub(super) generation: u64,
     /// The finish it got (None: the layers went straight into the shared image).
-    pub(super) finish: Option<FinishUniform>,
+    pub finish: Option<FinishUniform>,
     pub(super) texture: gdk::Texture,
     /// The image's `Target::unshown` (cleared when a shown frame hands this texture out again).
     pub(super) unshown: Arc<AtomicBool>,
@@ -211,14 +211,14 @@ pub(super) struct LastFrame {
 
 /// The view parameters a frame is drawn with (all tiles share them).
 #[derive(Clone, Copy, PartialEq)]
-pub(crate) struct FrameView {
+pub struct FrameView {
     /// Widget size in logical pixels, and device pixels per logical pixel.
-    pub(crate) size: (f32, f32),
-    pub(crate) scale: f32,
+    pub size: (f32, f32),
+    pub scale: f32,
     /// Quarter turns (cos, sin, each -1, 0 or 1) and mirror signs of the view.
-    pub(crate) turn: (f32, f32),
-    pub(crate) flip: (f32, f32),
-    pub(crate) linear: bool,
+    pub turn: (f32, f32),
+    pub flip: (f32, f32),
+    pub linear: bool,
 }
 
 impl FrameView {
@@ -238,7 +238,7 @@ impl FrameView {
 
 impl GpuCanvas {
     /// The selection overlay renderer (see `selection.rs`), made on first use.
-    pub(crate) fn selection_overlay(&mut self) -> Option<&mut SelectionOverlay> {
+    pub fn selection_overlay(&mut self) -> Option<&mut SelectionOverlay> {
         if self.overlay.is_none() && !self.overlay_failed {
             match SelectionOverlay::new(self.context.clone(), self.display.clone()) {
                 Ok(overlay) => self.overlay = Some(overlay),
@@ -252,14 +252,14 @@ impl GpuCanvas {
     }
 
     /// The overlay failed: off for good (the GSK overlay draws the selection from now on).
-    pub(crate) fn drop_selection_overlay(&mut self) {
+    pub fn drop_selection_overlay(&mut self) {
         self.overlay = None;
         self.overlay_failed = true;
     }
 
     /// Composite `frame` and hand it to GTK as one texture. None if the GPU path failed (the
     /// caller then switches back to the GSK tile path).
-    pub(crate) fn render(&mut self, view: FrameView, frame: &Frame) -> Option<gdk::Texture> {
+    pub fn render(&mut self, view: FrameView, frame: &Frame) -> Option<gdk::Texture> {
         self.tick += 1;
         self.flush_uploads();
         let (lw, lh) = view.size;
@@ -518,7 +518,7 @@ impl GpuCanvas {
 
     /// Show `texture` as the floating transform picture from now on (uploaded once per picture:
     /// `id` names it, and the same id again does nothing).
-    pub(crate) fn set_float(&mut self, id: u64, texture: &gdk::Texture) -> bool {
+    pub fn set_float(&mut self, id: u64, texture: &gdk::Texture) -> bool {
         if self.float.as_ref().is_some_and(|f| f.0 == id) {
             return true;
         }
@@ -568,13 +568,13 @@ impl GpuCanvas {
     }
 
     /// Forget the floating picture (the transform ended).
-    pub(crate) fn clear_float(&mut self) {
+    pub fn clear_float(&mut self) {
         self.float = None;
     }
 
     /// The image the last composite drew (RGBA, width, height): verification only.
     /// The layers as last composited (before any finish: what the document should look like).
-    pub(crate) fn read_last_frame(&self) -> Option<(Vec<u8>, u32, u32)> {
+    pub fn read_last_frame(&self) -> Option<(Vec<u8>, u32, u32)> {
         if self.last.as_ref().is_some_and(|l| l.finish.is_some())
             && let Some((texture, _, w, h)) = &self.content
         {

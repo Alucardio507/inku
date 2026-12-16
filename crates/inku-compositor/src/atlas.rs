@@ -23,7 +23,7 @@ pub(super) struct FreeLists {
 }
 
 /// One tile picture's home in an atlas. Dropping it returns the slot.
-pub(crate) struct GpuSlot {
+pub struct GpuSlot {
     pub(super) exp: u8,
     pub(super) page: u16,
     pub(super) layer: u16,
@@ -32,7 +32,7 @@ pub(crate) struct GpuSlot {
 
 impl GpuSlot {
     /// The mip exponent of the slot's level (side = BUF >> exp).
-    pub(crate) fn exp(&self) -> u8 {
+    pub fn exp(&self) -> u8 {
         self.exp
     }
 }
@@ -49,12 +49,12 @@ impl Drop for GpuSlot {
 pub(super) struct Page {
     pub(super) texture: wgpu::Texture,
     /// Bind group with the linear sampler (the shader does its own filtering).
-    pub(super) linear: wgpu::BindGroup,
+    pub linear: wgpu::BindGroup,
 }
 
 /// The size of the device's largest device-local memory heap (its video memory; on an
 /// integrated GPU the share of system memory the driver gives it). None if not Vulkan.
-pub(super) fn device_local_bytes(device: &wgpu::Device) -> Option<u64> {
+pub fn device_local_bytes(device: &wgpu::Device) -> Option<u64> {
     use wgpu::hal::api::Vulkan;
     // SAFETY: a read-only query of the physical device wgpu opened.
     unsafe {
@@ -70,7 +70,7 @@ pub(super) fn device_local_bytes(device: &wgpu::Device) -> Option<u64> {
 }
 
 /// Texels of one full-resolution tile picture, gutters included (4 bytes each).
-pub(crate) fn level0_texel_bytes() -> u64 {
+pub fn level0_texel_bytes() -> u64 {
     let side = inku_doc::BUF as u64;
     side * side * 4
 }
@@ -157,7 +157,7 @@ pub(super) fn read_image(context: &GpuContext, texture: &wgpu::Texture, width: u
 
 impl GpuCanvas {
     /// A free slot for a tile picture of `side` x `side` texels (side = BUF >> exp).
-    pub(crate) fn alloc(&mut self, exp: u8) -> Option<Rc<GpuSlot>> {
+    pub fn alloc(&mut self, exp: u8) -> Option<Rc<GpuSlot>> {
         let exp = exp.min(4);
         let free = self.lists.borrow_mut().free[exp as usize].pop();
         let (page, layer) = match free {
@@ -220,7 +220,7 @@ impl GpuCanvas {
     }
 
     /// Write `region` (x, y, w, h in texels; None = all) of a tile picture into its slot.
-    pub(crate) fn upload(&mut self, slot: &Rc<GpuSlot>, pixels: &[u8], region: Option<(i32, i32, i32, i32)>) {
+    pub fn upload(&mut self, slot: &Rc<GpuSlot>, pixels: &[u8], region: Option<(i32, i32, i32, i32)>) {
         let side = (inku_doc::BUF as u32) >> slot.exp;
         let (x, y, w, h) = Self::clip_region(slot, region);
         if w == 0 || h == 0 || pixels.len() < (side * side * 4) as usize {
@@ -235,7 +235,7 @@ impl GpuCanvas {
     /// the document keeps no bordered copy, so this is the one place its border is put together.
     /// A big region is put together straight in wgpu's upload memory (one pass over its bytes,
     /// as many as uploading a ready picture costs); a small one goes through the staging batch.
-    pub(crate) fn upload_window(&mut self, slot: &Rc<GpuSlot>, window: &inku_doc::TileWindow, region: Option<(i32, i32, i32, i32)>) {
+    pub fn upload_window(&mut self, slot: &Rc<GpuSlot>, window: &inku_doc::TileWindow, region: Option<(i32, i32, i32, i32)>) {
         if slot.exp != 0 {
             return;
         }
@@ -374,19 +374,19 @@ impl GpuCanvas {
     }
 
     /// Size of the device's video memory (its largest device-local heap), 0 if unknown.
-    pub(crate) fn device_local_bytes(&self) -> u64 {
+    pub fn device_local_bytes(&self) -> u64 {
         self.device_local
     }
 
     /// Video memory one full-resolution (level 0) tile picture really takes in the atlas: what
     /// the driver asks for a page, per layer. More than its texels on GPUs that pad each layer
     /// to their tiling (RDNA: a 384 x 384 layer is laid out as 512 x 512, 1 MiB, not 576 KiB).
-    pub(crate) fn level0_tile_bytes(&self) -> u64 {
+    pub fn level0_tile_bytes(&self) -> u64 {
         self.level0_layer_bytes.max(level0_texel_bytes())
     }
 
     /// The texels of a slot, read back from the GPU (waits for the device: verification only).
-    pub(crate) fn read_slot(&mut self, slot: &GpuSlot) -> Option<Vec<u8>> {
+    pub fn read_slot(&mut self, slot: &GpuSlot) -> Option<Vec<u8>> {
         self.flush_uploads();
         let side = (inku_doc::BUF as u32) >> slot.exp;
         let page = self.pages[slot.exp as usize].get(slot.page as usize)?;
@@ -425,7 +425,7 @@ impl GpuCanvas {
     }
 
     /// `read_slot` for many slots with one submit and one wait (verification).
-    pub(crate) fn read_slots(&mut self, slots: &[&GpuSlot]) -> Option<Vec<Vec<u8>>> {
+    pub fn read_slots(&mut self, slots: &[&GpuSlot]) -> Option<Vec<Vec<u8>>> {
         self.flush_uploads();
         let device = &self.context.device;
         let mut layout = Vec::with_capacity(slots.len());
