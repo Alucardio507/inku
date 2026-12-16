@@ -91,7 +91,6 @@ mod gpu_canvas;
 mod gpu_fx;
 mod gpu_mip;
 mod gpu_util;
-mod io;
 mod names;
 mod no_wheel;
 mod perf_hud;

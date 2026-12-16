@@ -81,7 +81,7 @@ pub(super) fn bench_images() -> &'static [std::path::PathBuf] {
 /// One picture as a drawing (JPEG XL through the app's own open, anything else through GDK).
 pub(super) fn image_drawing(path: &std::path::Path) -> Result<inku_doc::StackData, String> {
     if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("jxl")) {
-        return crate::io::load_jxl(path).map(|l| l.data);
+        return inku_file::load_jxl(path).map(|l| l.data);
     }
     let tex = gdk::Texture::from_filename(path).map_err(|e| e.to_string())?;
     let (w, h) = (tex.width(), tex.height());
@@ -167,7 +167,7 @@ pub(super) fn file_io(canvas: &InkCanvas, size: i32, layers: usize) -> (String, 
     reset_peak();
     let started = std::time::Instant::now();
     let export = canvas.export();
-    let saved = crate::io::save_jxl_shared_with_ticket(crate::io::begin_save(&path), export.image, &crate::io::Progress::default());
+    let saved = inku_file::save_jxl_shared_with_ticket(inku_file::begin_save(&path), export.image, &inku_file::Progress::default());
     let save_ms = started.elapsed().as_secs_f64() * 1000.0;
     let save_peak = peak_rss().unwrap_or(0);
     let bytes = std::fs::metadata(&path).map_or(0, |m| m.len());
@@ -187,7 +187,7 @@ pub(super) fn file_io(canvas: &InkCanvas, size: i32, layers: usize) -> (String, 
     let base = inku_diag::perf::rss_bytes().unwrap_or(0);
     reset_peak();
     let started = std::time::Instant::now();
-    let loaded = crate::io::load_jxl(&path);
+    let loaded = inku_file::load_jxl(&path);
     let open_ms = started.elapsed().as_secs_f64() * 1000.0;
     let open_peak = peak_rss().unwrap_or(0);
     rows.extend([("open_ms", open_ms), ("open_peak_gb", gb(open_peak.saturating_sub(base)))]);

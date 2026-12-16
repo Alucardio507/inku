@@ -1,7 +1,8 @@
 //! The application: its window and wiring (`build_ui`), the file status in the title bar, the
 //! save / open / new flows and the cards that ask before anything is lost.
 
-use crate::{bench, io, perf_hud, settings};
+use crate::{bench, perf_hud, settings};
+use inku_file as io;
 use inku_core::calc;
 use inku_core::compute;
 use inku_diag::log;

@@ -798,6 +798,7 @@ dependencies = [
  "inku-core",
  "inku-diag",
  "inku-doc",
+ "inku-file",
  "jpegxl-rs",
  "jpegxl-sys",
  "libc",
@@ -833,6 +834,16 @@ version = "0.3.6"
 dependencies = [
  "inku-core",
  "inku-diag",
+]
+
+[[package]]
+name = "inku-file"
+version = "0.3.6"
+dependencies = [
+ "inku-core",
+ "inku-diag",
+ "inku-doc",
+ "jpegxl-rs",
 ]
 
 [[package]]

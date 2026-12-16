@@ -126,7 +126,7 @@ pub fn save_jxl(path: &Path, snap: &Snapshot) -> Result<(), String> {
 /// The ticket should be created before dispatching the worker so generation order follows the
 /// user's requests, not nondeterministic worker start order.
 /// Returns the size of the file written, in bytes. `progress` follows the work as it goes.
-pub(crate) fn save_jxl_shared_with_ticket(ticket: SaveTicket, source: SnapshotSource, progress: &Progress) -> Result<u64, String> {
+pub fn save_jxl_shared_with_ticket(ticket: SaveTicket, source: SnapshotSource, progress: &Progress) -> Result<u64, String> {
     inku_diag::log::busy(inku_diag::log::BUSY_SAVE, true);
     let result = if save_is_current(&ticket) {
         let encoding = std::time::Instant::now();

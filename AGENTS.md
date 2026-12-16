@@ -19,7 +19,7 @@ Every hand-written line must change what an agent does; keep each short. No note
 
 ## Map (auto-generated, do not edit). Per crate: `### name (folder): description. Uses ...`, then file (under the crate's src/), ~lines, desc
 <!-- map:start -->
-### inku (crates/inku/src/) gtk: The app: the GTK window, canvas widget, dock, pickers and every flow (save, open, effects, benchmark). Uses inku-core, inku-diag, inku-doc
+### inku (crates/inku/src/) gtk: The app: the GTK window, canvas widget, dock, pickers and every flow (save, open, effects, benchmark). Uses inku-core, inku-diag, inku-doc, inku-file
 app/ask.rs ~250L The cards that ask before anything is lost (replace a file, discard
 app/files.rs ~350L Save, open and new: the flows behind Ctrl+S, Ctrl+Shift+S, Ctrl+E
 app/file_status.rs ~650L The file status in the title bar: what the drawing is, what was last
@@ -134,15 +134,7 @@ gpu_fx/tests.rs ~300L Tests of the GPU effects beyond their reference hashes (`g
 gpu_mip.rs ~650L The canvas mip filters on the GPU: zoomed-out tiles reduced
 gpu.rs ~250L The shared compute device: one wgpu device and queue for the whole app
 gpu_util.rs ~50L Small wgpu builders shared by every GPU module: a compute pipeline
-io/blobs.rs ~100L The blob cache: layers whose pixels did not change since the last save
-io/codec.rs ~200L Pixels through JPEG XL: encoding and decoding one image, splitting
-io/container.rs ~200L The file's boxes: the JPEG XL container, the `inkl` box with the layers
-io/disk.rs ~250L Writing to disk safely: a temporary file written and read back byte
-io/load.rs ~150L Opening a drawing: a file saved here gets its layers back, any other
-io/mod.rs ~150L JPEG XL (lossless) save / open, with layers, built to never leave a bad
-io/save.rs ~350L Saving a drawing: what is saved (`SaveInput`), checking
-io/tests.rs ~300L Tests of saving and opening: round trips, foreign files, damaged files
-main.rs ~150L App entry and the list of every shortcut (the window and its wiring
+main.rs ~100L App entry and the list of every shortcut (the window and its wiring
 names.rs ~150L Random three-word drawing names ("quiet-amber-fox"), so a drawing
 no_wheel.rs ~50L The scroll wheel never changes a value: sliders and number fields
 perf_hud.rs ~900L The performance overlay: a small translucent panel over the canvas
@@ -189,4 +181,13 @@ stack.rs ~750L The layer stack: the layers of a drawing, the active one, and eve
 stack_tests.rs ~250L Tests of whole layer stacks: merging, opacity, compositing, damage
 tests.rs ~1200L Tests of the document: painting, undo, layers, lifting, snapshots
 tile.rs ~200L The tiles a layer is made of: their pixels, the render bookkeeping
+### inku-file (crates/inku-file/src/): The drawing as a file: lossless JPEG XL with its layers, saved so a crash or a full disk never leaves a bad file. Uses inku-core, inku-diag, inku-doc
+blobs.rs ~100L The blob cache: layers whose pixels did not change since the last save
+codec.rs ~200L Pixels through JPEG XL: encoding and decoding one image, splitting
+container.rs ~200L The file's boxes: the JPEG XL container, the `inkl` box with the layers
+disk.rs ~250L Writing to disk safely: a temporary file written and read back byte
+lib.rs ~150L JPEG XL (lossless) save / open, with layers, built to never leave a bad
+load.rs ~150L Opening a drawing: a file saved here gets its layers back, any other
+save.rs ~350L Saving a drawing: what is saved (`SaveInput`), checking
+tests.rs ~300L Tests of saving and opening: round trips, foreign files, damaged files
 <!-- map:end -->

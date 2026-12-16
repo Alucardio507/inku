@@ -54,7 +54,7 @@ mod load;
 mod tests;
 
 pub use self::{disk::*, load::*};
-pub(crate) use self::save::*;
+pub use self::save::*;
 use self::{blobs::*, codec::*, container::*};
 
 /// How far a save or an open has got, written by the worker and read by the UI (which polls it

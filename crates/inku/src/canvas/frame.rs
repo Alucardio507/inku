@@ -97,7 +97,7 @@ pub(super) fn snap_frame(rect: (i32, i32, i32, i32), hx: i32, hy: i32, old: (i32
 
 /// Keep the moving edges of `rect` so the canvas is 1 to `io::MAX_DIM` pixels each way.
 pub(super) fn clamp_frame(rect: (i32, i32, i32, i32), hx: i32, hy: i32) -> (i32, i32, i32, i32) {
-    let max = crate::io::MAX_DIM as i32;
+    let max = inku_file::MAX_DIM as i32;
     let (mut x0, mut y0, mut x1, mut y1) = rect;
     match hx {
         -1 => x0 = x0.clamp(x1 - max, x1 - 1),

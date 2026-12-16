@@ -308,7 +308,7 @@ pub fn window_size(ratio: (u32, u32)) -> (i32, i32) {
 pub const DEFAULT_CANVAS: (i32, i32) = (4096, 4096);
 
 pub fn canvas_size() -> (i32, i32) {
-    let max = crate::io::MAX_DIM as i32;
+    let max = inku_file::MAX_DIM as i32;
     with_store(|s| {
         s.get("app.canvas_size")
             .and_then(|v| {
