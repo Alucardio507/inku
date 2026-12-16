@@ -52,7 +52,7 @@ while getopts "r:uUc:i:b:B:N:e:fo:nPwlph" opt; do
   esac
 done
 shift $((OPTIND - 1))
-scenarios=${1:-quick}
+scenarios=$(IFS=,; echo "${*:-quick}") # several arguments = one comma-separated list
 ab=0; [ -n "$base_rev$base_env$new_env" ] && ab=1
 
 die() { echo "bench: $*" >&2; exit 2; }
