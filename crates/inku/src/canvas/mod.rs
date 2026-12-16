@@ -671,11 +671,11 @@ impl InkCanvas {
     /// Canvas facts for the diagnostic log (size, layer count, zoom). Cheap; skipped while busy.
     pub fn log_snapshot(&self) {
         if let Ok(st) = self.imp().state.try_borrow() {
-            crate::log::fact(
+            inku_diag::log::fact(
                 "canvas",
                 format!("{}x{} px, {} layers, zoom {:.2}", st.doc.width(), st.doc.height(), st.doc.layer_count(), st.view.zoom),
             );
-            crate::log::fact("memory_split", format!("{}; {}", st.doc.memory_split(), st.tile_cache.memory_split()));
+            inku_diag::log::fact("memory_split", format!("{}; {}", st.doc.memory_split(), st.tile_cache.memory_split()));
         }
     }
 

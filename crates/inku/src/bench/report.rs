@@ -206,7 +206,7 @@ impl Run {
         let missed = s.frame_ms.iter().filter(|&&f| f > refresh_ms * 2.0 + 0.5).count();
         let total_s = s.frame_ms.iter().sum::<f32>() / 1000.0;
         let fps = if total_s > 0.0 { s.frame_ms.len() as f32 / total_s } else { 0.0 };
-        let after = crate::perf::totals();
+        let after = inku_diag::perf::totals();
         let before = self.totals_before;
         let mb = |b: u64| b as f64 / (1024.0 * 1024.0);
         let holes = (after.hole_frames - before.hole_frames, after.hole_tiles - before.hole_tiles, after.cpu_pictures - before.cpu_pictures);
@@ -311,13 +311,13 @@ impl Run {
             let _ = writeln!(self.report, "  resident tiles verified: {tiles} tiles, {differing} pixels differ from the document");
             resident = Some((tiles, differing));
         }
-        let (rss, vram_now) = (crate::perf::rss_bytes(), crate::perf::process_vram_bytes());
+        let (rss, vram_now) = (inku_diag::perf::rss_bytes(), inku_diag::perf::process_vram_bytes());
         let _ = writeln!(
             self.report,
             "  memory: process {}; VRAM peak {} (now {}); {}",
-            rss.map_or("?".into(), crate::perf::format_bytes),
-            s.vram_peak.map_or("?".into(), crate::perf::format_bytes),
-            vram_now.map_or("?".into(), crate::perf::format_bytes),
+            rss.map_or("?".into(), inku_diag::perf::format_bytes),
+            s.vram_peak.map_or("?".into(), inku_diag::perf::format_bytes),
+            vram_now.map_or("?".into(), inku_diag::perf::format_bytes),
             canvas.bench_memory()
         );
 

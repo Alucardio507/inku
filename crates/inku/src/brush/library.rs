@@ -211,7 +211,7 @@ impl Library {
                     Ok(n) if !n.name.trim().is_empty() => Some((path, Named { name: n.name.trim().to_string(), preset: n.preset.sanitized() })),
                     Ok(_) => None,
                     Err(e) => {
-                        crate::log::warn(format!("brush preset {} unreadable: {e}", path.display()));
+                        inku_diag::log::warn(format!("brush preset {} unreadable: {e}", path.display()));
                         None
                     }
                 }

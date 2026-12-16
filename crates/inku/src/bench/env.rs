@@ -260,7 +260,7 @@ pub(super) fn context(window: &gtk::ApplicationWindow, canvas: &InkCanvas, hz: f
             warn.push(format!("busy machine at the start (load {load:.1}): other work skews the numbers"));
         }
     }
-    meta.push(("gpu", crate::perf::gpu_info()));
+    meta.push(("gpu", inku_diag::perf::gpu_info()));
 
     // Display.
     meta.push(("display_hz", format!("{hz:.0}")));

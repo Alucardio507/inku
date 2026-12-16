@@ -191,7 +191,7 @@ impl TileTextureCache {
                         self.mip_factor,
                     );
                     eprintln!("{msg}");
-                    crate::log::warn(msg);
+                    inku_diag::log::warn(msg);
                 }
             }
         }

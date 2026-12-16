@@ -479,11 +479,11 @@ impl SelectionOverlay {
         }
         let commands = encoder.finish();
         if let Some(error) = pollster::block_on(scope.pop()) {
-            crate::log::warn(format!("GPU selection overlay failed ({error}); back to the GSK overlay"));
+            inku_diag::log::warn(format!("GPU selection overlay failed ({error}); back to the GSK overlay"));
             return None;
         }
         if let Err(why) = self.fence.submit(commands, &self.targets[index]) {
-            crate::log::warn(format!("GPU selection overlay {why}; back to the GSK overlay"));
+            inku_diag::log::warn(format!("GPU selection overlay {why}; back to the GSK overlay"));
             return None;
         }
 
@@ -492,7 +492,7 @@ impl SelectionOverlay {
         match target.hand_to_gtk(&self.display, self.tick) {
             Ok(texture) => Some(texture),
             Err(error) => {
-                crate::log::warn(format!("GTK refused the selection overlay image ({error}); back to the GSK overlay"));
+                inku_diag::log::warn(format!("GTK refused the selection overlay image ({error}); back to the GSK overlay"));
                 None
             }
         }

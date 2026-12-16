@@ -166,7 +166,7 @@ impl InkCanvas {
 /// still shows them) only once it has painted a frame without them.
 fn trim_memory_soon() {
     use std::time::Duration;
-    crate::perf::trim_memory();
-    gtk4::glib::timeout_add_local_once(Duration::from_millis(400), crate::perf::trim_memory);
-    gtk4::glib::timeout_add_local_once(Duration::from_millis(2500), crate::perf::trim_memory);
+    inku_diag::perf::trim_memory();
+    gtk4::glib::timeout_add_local_once(Duration::from_millis(400), inku_diag::perf::trim_memory);
+    gtk4::glib::timeout_add_local_once(Duration::from_millis(2500), inku_diag::perf::trim_memory);
 }

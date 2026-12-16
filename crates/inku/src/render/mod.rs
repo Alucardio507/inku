@@ -263,7 +263,7 @@ impl TileTextureCache {
         let gpu = self
             .gpu
             .as_ref()
-            .map_or(String::new(), |g| format!(", GPU canvas {}", crate::perf::format_bytes(g.memory_bytes())));
+            .map_or(String::new(), |g| format!(", GPU canvas {}", inku_diag::perf::format_bytes(g.memory_bytes())));
         let residency = if self.gpu.is_none() {
             String::new()
         } else {
@@ -271,16 +271,16 @@ impl TileTextureCache {
                 ", full residency {} ({} tiles = {} of a {} budget)",
                 if self.residency.on { "on" } else { "off" },
                 self.residency.tiles,
-                crate::perf::format_bytes(self.residency.tiles as u64 * self.residency.tile_bytes),
-                crate::perf::format_bytes(self.residency.budget),
+                inku_diag::perf::format_bytes(self.residency.tiles as u64 * self.residency.tile_bytes),
+                inku_diag::perf::format_bytes(self.residency.budget),
             )
         };
         format!(
             "texture cache {} tiles ({}), prepared {} tiles ({}){gpu}{residency}",
             self.textures.len(),
-            crate::perf::format_bytes(textures as u64),
+            inku_diag::perf::format_bytes(textures as u64),
             self.prepared.len(),
-            crate::perf::format_bytes(prepared as u64),
+            inku_diag::perf::format_bytes(prepared as u64),
         )
     }
 

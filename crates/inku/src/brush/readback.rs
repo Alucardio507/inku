@@ -178,7 +178,7 @@ impl<P> Readbacks<P> {
         entry.staging.unmap();
         // `blocked_us` is how long the CPU really stood still for this result: ~0 when the
         // pipeline works, which the overlay's "wait" figure shows.
-        crate::perf::gpu_submit(blocked_us, entry.bytes);
+        inku_diag::perf::gpu_submit(blocked_us, entry.bytes);
         if self.free.len() <= MAX_IN_FLIGHT {
             self.free.push(entry.staging);
         }

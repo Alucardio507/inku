@@ -254,14 +254,14 @@ impl Pipelines {
         let max_binding = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
         let max_slots = (max_binding / SLOT_BYTES).min(1 << 20) as u32;
         if max_slots < 4 {
-            crate::log::warn(format!("GPU brush storage limits too small ({max_binding} bytes): strokes draw nothing"));
+            inku_diag::log::warn(format!("GPU brush storage limits too small ({max_binding} bytes): strokes draw nothing"));
             return None;
         }
         let validation_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let pipeline = compute_pipeline(device, "inku resident batched brush compute pipeline", &brush_shader_source(), "main");
         let mask_pipeline = compute_pipeline(device, "inku brush mask generator pipeline", &mask_shader_source(), "gen_mask");
         if pollster::block_on(validation_scope.pop()).is_some() {
-            crate::log::warn("GPU brush shader validation failed: strokes draw nothing");
+            inku_diag::log::warn("GPU brush shader validation failed: strokes draw nothing");
             return None;
         }
         let layout = pipeline.get_bind_group_layout(0);
@@ -553,7 +553,7 @@ impl GpuBrushEngine {
         let resident = self.resident.as_ref().ok_or(())?;
         queue.write_buffer(&resident.base, offset, bytemuck::cast_slice(base));
         queue.write_buffer(&self.table, tile as u64 * 4, bytemuck::bytes_of(&slot));
-        crate::perf::gpu_tile_upload(SLOT_BYTES);
+        inku_diag::perf::gpu_tile_upload(SLOT_BYTES);
         self.slot_of[tile] = slot;
         self.slot_tile.push(tile);
         Ok(())
@@ -898,7 +898,7 @@ impl GpuBrushEngine {
                 let stamp = |offset: usize| u64::from_le_bytes(view[at + offset..at + offset + 8].try_into().unwrap_or([0u8; 8]));
                 let (begin, end) = (stamp(0), stamp(8));
                 if end > begin {
-                    crate::perf::gpu_exec_ns(((end - begin) as f64 * queue.get_timestamp_period() as f64) as u64);
+                    inku_diag::perf::gpu_exec_ns(((end - begin) as f64 * queue.get_timestamp_period() as f64) as u64);
                 }
             }
             let words: &[u32] = bytemuck::cast_slice(&view[..(entry.painted_bytes + entry.span_bytes) as usize]);

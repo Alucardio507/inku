@@ -269,7 +269,7 @@ impl GpuCanvas {
                 drop(view);
                 self.window_used += bytes;
                 self.copies.push(StagedCopy { slot: slot.clone(), x, y, w, h, offset, row, window: true });
-                crate::perf::texture_upload(w as u64 * h as u64 * 4);
+                inku_diag::perf::texture_upload(w as u64 * h as u64 * 4);
                 self.lists.borrow_mut().generation += 1;
                 return;
             }
@@ -307,7 +307,7 @@ impl GpuCanvas {
                 wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(stride), rows_per_image: Some(h) },
                 wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
             );
-            crate::perf::texture_upload(w as u64 * h as u64 * 4);
+            inku_diag::perf::texture_upload(w as u64 * h as u64 * 4);
             self.lists.borrow_mut().generation += 1;
             return;
         }
@@ -320,7 +320,7 @@ impl GpuCanvas {
             self.staged[dst..dst + (w * 4) as usize].copy_from_slice(&pixels[src..src + (w * 4) as usize]);
         }
         self.copies.push(StagedCopy { slot: slot.clone(), x, y, w, h, offset, row, window: false });
-        crate::perf::texture_upload(w as u64 * h as u64 * 4);
+        inku_diag::perf::texture_upload(w as u64 * h as u64 * 4);
         self.lists.borrow_mut().generation += 1;
     }
 

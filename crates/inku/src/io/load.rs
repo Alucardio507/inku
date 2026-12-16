@@ -19,10 +19,10 @@ pub fn load_jxl(path: &Path) -> Result<Loaded, String> {
 /// layers most of the rest; the last 5% are left for the caller to put the layers in place.
 pub fn load_jxl_with(path: &Path, progress: &Progress) -> Result<Loaded, String> {
     let started = std::time::Instant::now();
-    crate::log::busy(crate::log::BUSY_OPEN, true);
+    inku_diag::log::busy(inku_diag::log::BUSY_OPEN, true);
     let result = load_jxl_inner(path, progress);
-    crate::log::busy(crate::log::BUSY_OPEN, false);
-    crate::log::timed("open: read + decode > 2 s", started, 2000.0);
+    inku_diag::log::busy(inku_diag::log::BUSY_OPEN, false);
+    inku_diag::log::timed("open: read + decode > 2 s", started, 2000.0);
     result
 }
 
@@ -61,9 +61,9 @@ pub(super) fn load_jxl_inner(path: &Path, progress: &Progress) -> Result<Loaded,
         return Err("the file is too large".into());
     }
 
-    if crate::log::enabled() {
+    if inku_diag::log::enabled() {
         // Size class of the compressed file: tells a heavy open from a light one without a name.
-        crate::log::note(format!("open: file read, about {} MB compressed (rounded up to a power of two)", (len >> 20).max(1).next_power_of_two()));
+        inku_diag::log::note(format!("open: file read, about {} MB compressed (rounded up to a power of two)", (len >> 20).max(1).next_power_of_two()));
     }
     let mut warning = None;
     if let Some(payload) = find_box(&bytes, LAYERS_BOX) {

@@ -137,7 +137,7 @@ impl Presets {
                 let Some(name) = me.user_name() else { return };
                 if let Some(lib) = user_library(me.tool.get())
                     && let Err(e) = lib.remove(&name) {
-                        crate::log::warn(format!("could not delete brush preset {name}: {e}"));
+                        inku_diag::log::warn(format!("could not delete brush preset {name}: {e}"));
                     }
                 me.reload();
             });
@@ -277,8 +277,8 @@ impl Presets {
                 }
                 match user_library(tool).map(|l| l.save(&name, &preset)) {
                     Some(Ok(())) => {}
-                    Some(Err(e)) => crate::log::warn(format!("could not save brush preset {name}: {e}")),
-                    None => crate::log::warn("no data folder to save brush presets in"),
+                    Some(Err(e)) => inku_diag::log::warn(format!("could not save brush preset {name}: {e}")),
+                    None => inku_diag::log::warn("no data folder to save brush presets in"),
                 }
                 if let Some(me) = weak.upgrade()
                     && me.tool.get() == tool {

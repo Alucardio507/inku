@@ -304,7 +304,7 @@ impl Dabs {
             match self.gpu.as_mut() {
                 Some(engine) => engine.set_capture(self.gpu_capture),
                 None => {
-                    crate::log::warn("no GPU brush engine; the stroke draws nothing");
+                    inku_diag::log::warn("no GPU brush engine; the stroke draws nothing");
                     self.gpu_failed = true;
                     return;
                 }

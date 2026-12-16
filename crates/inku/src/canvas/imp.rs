@@ -163,7 +163,7 @@ impl ObjectImpl for InkCanvas {
 
 impl WidgetImpl for InkCanvas {
     fn snapshot(&self, snapshot: &gtk::Snapshot) {
-        let _timer = crate::perf::DrawTimer::start(); // for the title bar's "draw" time
+        let _timer = inku_diag::perf::DrawTimer::start(); // for the title bar's "draw" time
         let obj = self.obj();
         let (w, h) = (obj.width(), obj.height());
         if w <= 0 || h <= 0 {
@@ -502,7 +502,7 @@ impl InkCanvas {
                         st.motion(&samples);
                         // Stroke latency as the overlay shows it: the whole pen batch,
                         // GPU wait included.
-                        crate::perf::input_event(applying.elapsed().as_micros() as u64);
+                        inku_diag::perf::input_event(applying.elapsed().as_micros() as u64);
                         view_changed |= was_panning;
                         title_changed = was_panning && st.view_drag != ViewDrag::Move; // (zoom and roll are in the title)
                     }

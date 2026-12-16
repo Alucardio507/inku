@@ -197,7 +197,7 @@ impl InkCanvas {
         let started = std::time::Instant::now();
         self.imp().state.borrow_mut().motion(&samples);
         let us = started.elapsed().as_micros() as u64;
-        crate::perf::input_event(us);
+        inku_diag::perf::input_event(us);
         self.queue_draw();
         us
     }

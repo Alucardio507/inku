@@ -279,7 +279,7 @@ impl State {
         // Every readback is in the document now: it and the resident tiles agree again.
         if VERIFY_GPU_STROKES.load(std::sync::atomic::Ordering::Relaxed) {
             let (tiles, differing) = self.tile_cache.gpu_verify_ahead(&self.doc);
-            crate::perf::gpu_stroke_verified(tiles, differing);
+            inku_diag::perf::gpu_stroke_verified(tiles, differing);
         }
         self.tile_cache.gpu_stroke_ended(&mut self.doc);
         if was_resize {

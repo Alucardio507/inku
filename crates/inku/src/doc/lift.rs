@@ -116,7 +116,7 @@ impl Doc {
         // The lifted bitmap, the history copy of the hole it leaves and the copy a clipboard or
         // preview makes: refuse before allocating if the machine cannot hold about three of them.
         if available_memory_bytes().is_some_and(|free| (bw * bh) as u64 * 4 * 3 > free) {
-            crate::log::note(format!("transform lift refused: {} MP needs about {} MB, not enough free memory", bw * bh / 1_000_000, (bw * bh * 12) >> 20));
+            inku_diag::log::note(format!("transform lift refused: {} MP needs about {} MB, not enough free memory", bw * bh / 1_000_000, (bw * bh * 12) >> 20));
             return Err(LiftError::TooLarge);
         }
         let (bw, bh) = (bw as usize, bh as usize);
@@ -182,7 +182,7 @@ impl Doc {
         } else {
             (Source::Layer, None, None)
         };
-        crate::log::timed("transform: lift (pick up pixels) > 500 ms", lift_started, 500.0);
+        inku_diag::log::timed("transform: lift (pick up pixels) > 500 ms", lift_started, 500.0);
         Ok(Lifted { bounds, pix, what, shapes, before })
     }
 
@@ -265,7 +265,7 @@ impl Doc {
             }
         }
         let made_step = self.finish_stroke(lifted.before);
-        crate::log::timed("transform: apply (resample + history step) > 500 ms", commit_started, 500.0);
+        inku_diag::log::timed("transform: apply (resample + history step) > 500 ms", commit_started, 500.0);
         made_step
     }
 }

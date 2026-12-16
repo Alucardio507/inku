@@ -160,7 +160,7 @@ pub(super) fn build_tiles(jobs: &[Job]) -> Vec<Vec<u32>> {
     let (tiles, on_gpu) = build_tiles_inner(jobs);
     // (Full-resolution jobs are plain copies: only real reductions count as "mip" work.)
     if jobs.first().is_some_and(|job| job.key.mip_factor > 1) {
-        crate::perf::mip_batch(tiles.len() as u64, started.elapsed().as_micros() as u64, on_gpu);
+        inku_diag::perf::mip_batch(tiles.len() as u64, started.elapsed().as_micros() as u64, on_gpu);
     }
     tiles
 }
@@ -188,8 +188,8 @@ pub(super) fn build_tiles_inner(jobs: &[Job]) -> (Vec<Vec<u32>>, bool) {
                 return (outputs, true);
             }
         // The GPU declined or failed this batch (readback error, device busy / lost): CPU kernel.
-        if crate::log::enabled() {
-            crate::log::note(format!("GPU mip batch fell back to the CPU kernel (1/{factor} scale, {} tiles)", jobs.len()));
+        if inku_diag::log::enabled() {
+            inku_diag::log::note(format!("GPU mip batch fell back to the CPU kernel (1/{factor} scale, {} tiles)", jobs.len()));
         }
     }
     let outputs = par_map(jobs, |job| prepare_tile_pixels(job.picture(), factor, smooth));

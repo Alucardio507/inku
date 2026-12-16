@@ -178,7 +178,7 @@ struct Run {
     pending_input_ms: Option<f32>,
     /// Wall-clock mark of the frame being processed: before-paint.
     frame_begin: Option<std::time::Instant>,
-    totals_before: crate::perf::Totals,
+    totals_before: inku_diag::perf::Totals,
     refresh_hz: f64,
     /// The canvas size and layer count the content was last seeded for.
     seeded: Option<(i32, usize)>,
@@ -342,7 +342,7 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
         restore_preset: None,
         pending_input_ms: None,
         frame_begin: None,
-        totals_before: crate::perf::totals(),
+        totals_before: inku_diag::perf::totals(),
         refresh_hz: 60.0,
         seeded: None,
         image_no: 0,
@@ -428,7 +428,7 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
                 hz,
                 canvas.width(),
                 canvas.height(),
-                crate::perf::gpu_info(),
+                inku_diag::perf::gpu_info(),
                 if user_settings() { "yours (INKU_BENCH_SETTINGS=user)" } else { "defaults (yours ignored, nothing saved)" },
                 if uncapped() { "uncapped (INKU_BENCH_UNCAPPED=1: offscreen, never presented)" } else { "at the display refresh" },
             );
@@ -461,11 +461,11 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
                         r.samples.warmup_worst_ms = r.samples.warmup_worst_ms.max(ms);
                     } else {
                         r.samples.frame_ms.push(ms);
-                        let snapshot = crate::perf::last_draw_ms() as f32;
+                        let snapshot = inku_diag::perf::last_draw_ms() as f32;
                         r.samples.snapshot_ms.push(snapshot);
                         let end = std::time::Instant::now();
                         let mut rec = FrameRec { t: ((now - started) as f64 / 1e6) as f32, frame: ms, cpu: f32::NAN, before: f32::NAN, canvas: snapshot, after: f32::NAN, input: f32::NAN };
-                        if let (Some(begin), Some((draw_start, draw_end))) = (r.frame_begin, crate::perf::last_draw_span()) {
+                        if let (Some(begin), Some((draw_start, draw_end))) = (r.frame_begin, inku_diag::perf::last_draw_span()) {
                             let ms = |d: std::time::Duration| d.as_secs_f32() * 1000.0;
                             rec.cpu = ms(end - begin);
                             r.samples.cpu_ms.push(rec.cpu);

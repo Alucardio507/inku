@@ -24,9 +24,9 @@ impl TileTextureCache {
         if let Some(gpu) = crate::gpu_canvas::GpuCanvas::new() {
             self.clear();
             self.gpu = Some(gpu);
-            crate::log::fact("canvas_renderer", "GPU compositor (wgpu, one dmabuf texture per frame)".into());
+            inku_diag::log::fact("canvas_renderer", "GPU compositor (wgpu, one dmabuf texture per frame)".into());
         } else {
-            crate::log::fact("canvas_renderer", "GSK tiles (one texture node per tile and layer)".into());
+            inku_diag::log::fact("canvas_renderer", "GSK tiles (one texture node per tile and layer)".into());
         }
     }
 
@@ -186,7 +186,7 @@ impl TileTextureCache {
         if result.is_none() {
             self.clear();
             self.gpu = None;
-            crate::log::fact("canvas_renderer", "GSK tiles (the GPU compositor failed and switched itself off)".into());
+            inku_diag::log::fact("canvas_renderer", "GSK tiles (the GPU compositor failed and switched itself off)".into());
         }
         result
     }

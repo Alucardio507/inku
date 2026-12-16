@@ -183,7 +183,7 @@ impl Gpu {
             }],
         });
         if let Some(error) = pollster::block_on(scope.pop()) {
-            crate::log::warn(format!("living background off: {error}"));
+            inku_diag::log::warn(format!("living background off: {error}"));
             return None;
         }
         let shared = Shared::new(&ctx);
@@ -323,14 +323,14 @@ impl Shared {
         }
         let display = gdk::Display::default()?;
         if !SharedFormat::RGBA16F.importable(&display) {
-            crate::log::note("living background: GTK cannot import half-float dmabufs; reading pictures back");
+            inku_diag::log::note("living background: GTK cannot import half-float dmabufs; reading pictures back");
             return None;
         }
         match create_target(device, 16, 16, SharedFormat::RGBA16F) {
             // (Not counted as a canvas composite in the performance readouts.)
             Ok(probe) => Some(Shared { display, targets: vec![probe], fence: crate::gpu_canvas::FrameFence::new(ctx.clone()).uncounted(), tick: 0 }),
             Err(e) => {
-                crate::log::note(format!("living background: no shared images ({e}); reading pictures back"));
+                inku_diag::log::note(format!("living background: no shared images ({e}); reading pictures back"));
                 None
             }
         }
@@ -552,7 +552,7 @@ impl Backdrop {
                     return;
                 }
                 None => {
-                    crate::log::warn("living background: shared image failed; reading pictures back from now on");
+                    inku_diag::log::warn("living background: shared image failed; reading pictures back from now on");
                     gpu.shared = None;
                 }
             }
@@ -565,7 +565,7 @@ impl Backdrop {
             }
             Ok(None) => {}
             Err(()) => {
-                crate::log::warn("living background readback failed; flat backdrop from now on");
+                inku_diag::log::warn("living background readback failed; flat backdrop from now on");
                 self.broken = true;
                 self.gpu = None;
                 self.shown = None;
@@ -580,7 +580,7 @@ impl Backdrop {
     pub(crate) fn flush(&mut self) {
         let Some(shared) = self.gpu.as_mut().and_then(|g| g.shared.as_mut()) else { return };
         if let Err(why) = shared.fence.flush_rider() {
-            crate::log::warn(format!("living background: {why}; flat backdrop from now on"));
+            inku_diag::log::warn(format!("living background: {why}; flat backdrop from now on"));
             self.broken = true;
             self.gpu = None;
             self.shown = None;

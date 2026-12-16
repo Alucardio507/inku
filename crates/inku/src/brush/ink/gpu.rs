@@ -10,7 +10,7 @@ impl Dabs {
         let _ = engine.collect(crate::brush::readback::Collect::All, &mut |rect: &IRect, painted: &[u32], spans: &[u32]| {
             write_back_spans(doc, rect, painted, spans);
         });
-        crate::log::warn("GPU brush failed; the stroke ends here");
+        inku_diag::log::warn("GPU brush failed; the stroke ends here");
         self.gpu_failed = true;
     }
 

@@ -19,7 +19,7 @@ Every hand-written line must change what an agent does; keep each short. No note
 
 ## Map (auto-generated, do not edit). Per crate: `### name (folder): description. Uses ...`, then file (under the crate's src/), ~lines, desc
 <!-- map:start -->
-### inku (crates/inku/src/) gtk: The app: the GTK window, canvas widget, dock, pickers and every flow (save, open, effects, benchmark)
+### inku (crates/inku/src/) gtk: The app: the GTK window, canvas widget, dock, pickers and every flow (save, open, effects, benchmark). Uses inku-diag
 app/ask.rs ~250L The cards that ask before anything is lost (replace a file, discard
 app/files.rs ~350L Save, open and new: the flows behind Ctrl+S, Ctrl+Shift+S, Ctrl+E
 app/file_status.rs ~650L The file status in the title bar: what the drawing is, what was last
@@ -160,12 +160,10 @@ io/load.rs ~150L Opening a drawing: a file saved here gets its layers back, any 
 io/mod.rs ~150L JPEG XL (lossless) save / open, with layers, built to never leave a bad
 io/save.rs ~350L Saving a drawing: what is saved (`SaveInput`), checking
 io/tests.rs ~300L Tests of saving and opening: round trips, foreign files, damaged files
-log.rs ~700L Opt-in diagnostic log, written for another AI (or a human) to read
 main.rs ~150L App entry and the list of every shortcut (the window and its wiring
 names.rs ~150L Random three-word drawing names ("quiet-amber-fox"), so a drawing
 no_wheel.rs ~50L The scroll wheel never changes a value: sliders and number fields
 perf_hud.rs ~900L The performance overlay: a small translucent panel over the canvas
-perf.rs ~550L The performance readout for the title bar: raw per-frame numbers
 pixel_buffer.rs ~150L Explicit metadata for tightly packed or row-padded 8-bit image buffers
 pixel.rs ~150L The pixel as the document stores it: premultiplied RGBA bytes packed
 pointer_lock.rs ~150L Wayland pointer lock for the Ctrl+Alt brush resize: the mouse pointer
@@ -184,4 +182,8 @@ thumb.rs ~250L Small thumbnails drawn by GSK on the GPU (the dock's navigator
 tool.rs ~100L Tools and their settings as plain data (the dock picks and edits them)
 transform.rs ~200L The transform tool (Ctrl+T): move and scale the selection, or the whole
 view.rs ~500L Camera: screen = offset + R(angle) * diag(fx, fy) * zoom * canvas
+### inku-diag (crates/inku-diag/src/): Diagnostics every crate reports to: the opt-in diagnostic log and the performance counters
+lib.rs ~50L Diagnostics every crate reports to: the opt-in diagnostic log (`log`
+log.rs ~700L Opt-in diagnostic log, written for another AI (or a human) to read
+perf.rs ~550L The performance readout for the title bar: raw per-frame numbers
 <!-- map:end -->

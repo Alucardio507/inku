@@ -243,7 +243,7 @@ impl GpuCanvas {
             match SelectionOverlay::new(self.context.clone(), self.display.clone()) {
                 Ok(overlay) => self.overlay = Some(overlay),
                 Err(reason) => {
-                    crate::log::warn(format!("GPU selection overlay off: {reason}; using the GSK overlay"));
+                    inku_diag::log::warn(format!("GPU selection overlay off: {reason}; using the GSK overlay"));
                     self.overlay_failed = true;
                 }
             }
@@ -492,13 +492,13 @@ impl GpuCanvas {
         }
         let commands = encoder.finish();
         if let Some(error) = pollster::block_on(scope.pop()) {
-            crate::log::warn(format!("GPU canvas frame failed ({error}); back to the GSK tile path"));
+            inku_diag::log::warn(format!("GPU canvas frame failed ({error}); back to the GSK tile path"));
             return None;
         }
         // GTK reads the image as soon as it has the texture: the composite must be finished
         // first (fenced on the GPU, or waited for here: `FrameFence`).
         if let Err(why) = self.fence.submit(commands, &self.targets[target_index]) {
-            crate::log::warn(format!("GPU canvas frame {why}; back to the GSK tile path"));
+            inku_diag::log::warn(format!("GPU canvas frame {why}; back to the GSK tile path"));
             return None;
         }
 
@@ -510,7 +510,7 @@ impl GpuCanvas {
                 Some(texture)
             }
             Err(error) => {
-                crate::log::warn(format!("GTK refused the GPU canvas image ({error}); back to the GSK tile path"));
+                inku_diag::log::warn(format!("GTK refused the GPU canvas image ({error}); back to the GSK tile path"));
                 None
             }
         }

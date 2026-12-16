@@ -169,7 +169,7 @@ impl Pipelines {
         let mip_vertical = mip("inku Lanczos3 mip vertical pass", MIP_VERTICAL_WGSL);
         let mip_error = pollster::block_on(mip_scope.pop()).is_some();
         let (mip_horizontal, mip_vertical) = if mip_error {
-            crate::log::warn("GPU Lanczos3 view filter unavailable; using the matching CPU filter");
+            inku_diag::log::warn("GPU Lanczos3 view filter unavailable; using the matching CPU filter");
             (None, None)
         } else {
             (Some(mip_horizontal), Some(mip_vertical))
@@ -189,7 +189,7 @@ impl Pipelines {
         let nearest_atlas_to_atlas = nearest("inku nearest mip atlas-to-atlas", NEAREST_ATLAS_TO_ATLAS_WGSL);
         let nearest_ok = pollster::block_on(nearest_scope.pop()).is_none();
         if !nearest_ok {
-            crate::log::warn("GPU nearest mip passes unavailable; hard mips stay on the CPU");
+            inku_diag::log::warn("GPU nearest mip passes unavailable; hard mips stay on the CPU");
         }
         let nearest_into_atlas = nearest_ok.then_some(nearest_into_atlas);
         let nearest_atlas_to_atlas = nearest_ok.then_some(nearest_atlas_to_atlas);
@@ -456,7 +456,7 @@ impl Pipelines {
             // writes land before the submit that follows them.
             ctx.queue.submit([encoder.finish()]);
         }
-        crate::perf::mip_batch(tiles.len() as u64, started.elapsed().as_micros() as u64, true);
+        inku_diag::perf::mip_batch(tiles.len() as u64, started.elapsed().as_micros() as u64, true);
         true
     }
 
@@ -587,7 +587,7 @@ impl Pipelines {
             }
             ctx.queue.submit([encoder.finish()]);
         }
-        crate::perf::mip_batch(src_layers.len() as u64, started.elapsed().as_micros() as u64, true);
+        inku_diag::perf::mip_batch(src_layers.len() as u64, started.elapsed().as_micros() as u64, true);
         true
     }
 

@@ -127,16 +127,16 @@ pub fn save_jxl(path: &Path, snap: &Snapshot) -> Result<(), String> {
 /// user's requests, not nondeterministic worker start order.
 /// Returns the size of the file written, in bytes. `progress` follows the work as it goes.
 pub(crate) fn save_jxl_shared_with_ticket(ticket: SaveTicket, source: SnapshotSource, progress: &Progress) -> Result<u64, String> {
-    crate::log::busy(crate::log::BUSY_SAVE, true);
+    inku_diag::log::busy(inku_diag::log::BUSY_SAVE, true);
     let result = if save_is_current(&ticket) {
         let encoding = std::time::Instant::now();
         let result = save_jxl_generation(&ticket, &source, progress);
-        crate::log::timed("save: encode + write > 2 s", encoding, 2000.0);
+        inku_diag::log::timed("save: encode + write > 2 s", encoding, 2000.0);
         result
     } else {
         Err("this save was superseded before preparation began".into())
     };
-    crate::log::busy(crate::log::BUSY_SAVE, false);
+    inku_diag::log::busy(inku_diag::log::BUSY_SAVE, false);
     if result.is_err() {
         abandon_save(&ticket);
     }
@@ -189,7 +189,7 @@ pub(super) fn save_jxl_generation<S: SaveInput>(ticket: &SaveTicket, input: &S, 
         over_white(&composite)
         // the 4-byte composite is dropped here; only the 3-byte flat picture stays
     };
-    crate::log::timed("save stage: composite + flatten > 1 s", stage, 1000.0);
+    inku_diag::log::timed("save stage: composite + flatten > 1 s", stage, 1000.0);
     steps.end(W_FLATTEN);
     let bad = |what: &str| format!("verification failed: {what} does not match the drawing, nothing was written");
     let picture_ok = |probe: &[u8]| decode_jxl(probe).is_ok_and(|back| (back.w, back.h) == (w, h) && same_picture(&flat, &back));
@@ -215,7 +215,7 @@ pub(super) fn save_jxl_generation<S: SaveInput>(ticket: &SaveTicket, input: &S, 
             steps.begin(W_ENCODE, "Compressing the preview image (lossless)");
             let stage = std::time::Instant::now();
             let picture = encode_jxl(&flat, w, h, false)?;
-            crate::log::timed("save stage: picture encode > 1 s", stage, 1000.0);
+            inku_diag::log::timed("save stage: picture encode > 1 s", stage, 1000.0);
             steps.end(W_ENCODE);
             if !save_is_current(ticket) {
                 return Err(superseded());
@@ -226,7 +226,7 @@ pub(super) fn save_jxl_generation<S: SaveInput>(ticket: &SaveTicket, input: &S, 
             if !picture_ok(&probe) {
                 return Err(bad("the encoded picture"));
             }
-            crate::log::timed("save stage: picture verify decode > 1 s", stage, 1000.0);
+            inku_diag::log::timed("save stage: picture verify decode > 1 s", stage, 1000.0);
             steps.end(W_VERIFY);
             probe
         }
@@ -304,10 +304,10 @@ pub(super) fn save_jxl_generation<S: SaveInput>(ticket: &SaveTicket, input: &S, 
         }
     }
     if encode_ms >= 1000.0 {
-        crate::log::metric("save stage: layer encodes > 1 s", encode_ms, "ms");
+        inku_diag::log::metric("save stage: layer encodes > 1 s", encode_ms, "ms");
     }
     if verify_ms >= 1000.0 {
-        crate::log::metric("save stage: layer verify decodes > 1 s", verify_ms, "ms");
+        inku_diag::log::metric("save stage: layer verify decodes > 1 s", verify_ms, "ms");
     }
 
     // The container: layer box built from the encoded blobs, then checked as an opener would.
@@ -347,14 +347,14 @@ pub(super) fn save_jxl_generation<S: SaveInput>(ticket: &SaveTicket, input: &S, 
     if !save_is_current(ticket) {
         return Err(superseded());
     }
-    crate::log::timed("save stage: container verify decode > 1 s", stage, 1000.0);
+    inku_diag::log::timed("save stage: container verify decode > 1 s", stage, 1000.0);
     steps.end(W_CONTAINER);
     let stage = std::time::Instant::now();
     // Keep the blobs for the next save only if they are small enough to cache at all.
     let blob_bytes: usize = lens.iter().map(|(c, a)| c + a).sum();
     let keep = (blob_bytes <= BLOB_CACHE_MAX_BYTES).then_some(blobs);
     let result = commit_latest_save_with(ticket, &bytes, &mut steps);
-    crate::log::timed("save stage: write + read-back + rename > 1 s", stage, 1000.0);
+    inku_diag::log::timed("save stage: write + read-back + rename > 1 s", stage, 1000.0);
     if result.is_ok() {
         let picture = (picture_len + blob_bytes <= BLOB_CACHE_MAX_BYTES).then(|| (flat_fp, bytes[..picture_len].to_vec()));
         remember_blobs(w, h, keep.unwrap_or_default(), picture);

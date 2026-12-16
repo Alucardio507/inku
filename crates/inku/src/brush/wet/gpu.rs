@@ -177,9 +177,9 @@ impl Smudge {
             // What the device finished before the failure goes into the document; the stroke
             // ends there.
             if gpu.collect(crate::brush::readback::Collect::All, &mut |r, px, spans| write_spans(doc, r, px, spans)).is_err() {
-                crate::log::warn("GPU blend results were lost; part of this stroke may be missing");
+                inku_diag::log::warn("GPU blend results were lost; part of this stroke may be missing");
             }
-            crate::log::warn("GPU blend failed; the stroke ends here");
+            inku_diag::log::warn("GPU blend failed; the stroke ends here");
             self.failed = true;
         }
     }
@@ -263,7 +263,7 @@ impl Smudge {
             wrote = true;
         });
         if result.is_err() {
-            crate::log::warn("GPU blend results were lost; part of this stroke may be missing");
+            inku_diag::log::warn("GPU blend results were lost; part of this stroke may be missing");
         }
         wrote
     }

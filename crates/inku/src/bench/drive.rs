@@ -155,7 +155,7 @@ pub(super) fn file_io(canvas: &InkCanvas, size: i32, layers: usize) -> (String, 
     let mut rows = Vec::new();
     let mut failure = None;
     canvas.replace(synthetic_drawing(size, layers));
-    let base = crate::perf::rss_bytes().unwrap_or(0);
+    let base = inku_diag::perf::rss_bytes().unwrap_or(0);
     let dir = std::env::var_os("XDG_CACHE_HOME")
         .map(std::path::PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")))
@@ -183,8 +183,8 @@ pub(super) fn file_io(canvas: &InkCanvas, size: i32, layers: usize) -> (String, 
         saved.err().map_or(String::new(), |e| format!("   FAILED: {e}"))
     );
 
-    crate::perf::trim_memory();
-    let base = crate::perf::rss_bytes().unwrap_or(0);
+    inku_diag::perf::trim_memory();
+    let base = inku_diag::perf::rss_bytes().unwrap_or(0);
     reset_peak();
     let started = std::time::Instant::now();
     let loaded = crate::io::load_jxl(&path);
@@ -361,13 +361,13 @@ impl Run {
         self.pen_down = false;
         self.stroke_t = 0.0;
         self.pending_input_ms = None;
-        self.totals_before = crate::perf::totals();
+        self.totals_before = inku_diag::perf::totals();
     }
 
     /// Advance the scripted action to time `t` seconds into the scenario.
     pub(super) fn step(&mut self, canvas: &InkCanvas, sc: &Scenario, t: f64) {
         if self.samples.steps.is_multiple_of(16)
-            && let Some(now) = crate::perf::process_vram_bytes() {
+            && let Some(now) = inku_diag::perf::process_vram_bytes() {
                 self.samples.vram_peak = Some(self.samples.vram_peak.unwrap_or(0).max(now));
             }
         self.samples.steps += 1;

@@ -1,7 +1,9 @@
 //! The application: its window and wiring (`build_ui`), the file status in the title bar, the
 //! save / open / new flows and the cards that ask before anything is lost.
 
-use crate::{bench, calc, compute, io, log, perf, perf_hud, settings};
+use crate::{bench, calc, compute, io, perf_hud, settings};
+use inku_diag::log;
+use inku_diag::perf;
 use crate::canvas::{self, InkCanvas};
 use crate::dock::Dock;
 use crate::names::DrawingName;
@@ -783,7 +785,7 @@ fn wire_closing(app: &Rc<App>) {
 /// kind, which otherwise only appear on the terminal) into the log. Still echoed to stderr.
 /// Installed once at startup; costs one atomic load per message while logging is off.
 pub(crate) fn install_glib_capture() {
-    use crate::log::{self, Level};
+    use inku_diag::log::{self, Level};
     use gtk4::glib::LogLevel;
     gtk4::glib::log_set_default_handler(|domain, level, message| {
         let (label, kind) = match level {

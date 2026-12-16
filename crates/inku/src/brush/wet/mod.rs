@@ -221,7 +221,7 @@ impl Smudge {
         if s.gpu.is_some() {
             s.gpu_init = Some((x, y)); // the GPU picks up with the first stamps it is given
         } else {
-            crate::log::warn("no GPU blend engine; the stroke draws nothing");
+            inku_diag::log::warn("no GPU blend engine; the stroke draws nothing");
             s.failed = true;
         }
         s

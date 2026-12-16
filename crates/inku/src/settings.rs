@@ -76,7 +76,7 @@ impl Store {
                 Ok(()) => self.last_written = None,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
-                    crate::log::warn(format!("could not clear default settings: {error}"));
+                    inku_diag::log::warn(format!("could not clear default settings: {error}"));
                     return;
                 }
             }
@@ -90,7 +90,7 @@ impl Store {
         }
         let Some(parent) = path.parent() else { return };
         if let Err(error) = fs::create_dir_all(parent) {
-            crate::log::warn(format!("could not create the settings folder: {error}"));
+            inku_diag::log::warn(format!("could not create the settings folder: {error}"));
             return;
         }
         let file_name = path.file_name().unwrap_or_else(|| std::ffi::OsStr::new("inku")).to_string_lossy();
@@ -109,7 +109,7 @@ impl Store {
             }
             Err(error) => {
                 let _ = fs::remove_file(&temp);
-                crate::log::warn(format!("could not save settings: {error}"));
+                inku_diag::log::warn(format!("could not save settings: {error}"));
             }
         }
     }
@@ -433,7 +433,7 @@ pub fn load_tool_settings() -> [Settings; 3] {
 
             settings.brush = match read("brush") {
                 Some(text) => BrushPreset::from_ron(text).unwrap_or_else(|e| {
-                    crate::log::warn(format!("{} brush preset unreadable ({e}); using the defaults", tool_name(tool)));
+                    inku_diag::log::warn(format!("{} brush preset unreadable ({e}); using the defaults", tool_name(tool)));
                     defaults.brush
                 }),
                 // Saved before presets existed: one key per option.

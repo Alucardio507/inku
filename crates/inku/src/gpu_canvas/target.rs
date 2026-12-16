@@ -176,7 +176,7 @@ pub(crate) fn create_target(device: &wgpu::Device, width: u32, height: u32, form
         let extent = {
             let mut props = vk::ImageFormatProperties2::default().push_next(&mut external_props);
             if let Err(e) = instance.get_physical_device_image_format_properties2(physical, &query, &mut props) {
-                crate::log::note(format!("GPU canvas: linear {:?} exportable image unsupported ({e:?})", format.vk));
+                inku_diag::log::note(format!("GPU canvas: linear {:?} exportable image unsupported ({e:?})", format.vk));
                 return Err("linear exportable images of this format are not supported");
             }
             props.image_format_properties.max_extent
@@ -484,13 +484,13 @@ impl FrameFence {
             match Self::fence(queue, *semaphore, fns).filter(|sync| dmabufs.iter().all(|fd| attach_write_fence(*fd, sync))) {
                 Some(_) => {
                     if self.counted && carried {
-                        crate::perf::canvas_composite(waited.elapsed().as_micros() as u64);
+                        inku_diag::perf::canvas_composite(waited.elapsed().as_micros() as u64);
                     }
                     self.previous = Some(submission);
                     return Ok(());
                 }
                 None => {
-                    crate::log::warn("GPU frame fences failed (sync_file export or dmabuf import); the CPU waits for each frame from now on");
+                    inku_diag::log::warn("GPU frame fences failed (sync_file export or dmabuf import); the CPU waits for each frame from now on");
                     let _ = device.poll(wgpu::PollType::wait_indefinitely());
                     self.drop_semaphore();
                 }
@@ -501,7 +501,7 @@ impl FrameFence {
             return Err("did not finish in time");
         }
         if self.counted && carried {
-            crate::perf::canvas_composite(waited.elapsed().as_micros() as u64);
+            inku_diag::perf::canvas_composite(waited.elapsed().as_micros() as u64);
         }
         Ok(())
     }

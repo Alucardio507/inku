@@ -219,7 +219,7 @@ impl Pipelines {
             })
             .collect();
         if let Some(error) = pollster::block_on(scope.pop()) {
-            crate::log::warn(format!("GPU blend shaders failed to validate ({error}); Blend strokes draw nothing"));
+            inku_diag::log::warn(format!("GPU blend shaders failed to validate ({error}); Blend strokes draw nothing"));
             return None;
         }
         Some(Self { pipes, layout })

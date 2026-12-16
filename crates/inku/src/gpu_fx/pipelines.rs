@@ -274,7 +274,7 @@ pub(super) fn build_pipelines(device: &wgpu::Device) -> Option<Pipelines> {
         pixel_draw: make("inku fx pixelate draw", &[PACK_WGSL, OKLAB_WGSL, PIXEL_COMMON_WGSL, PIXEL_DRAW_WGSL].concat()),
     };
     if let Some(error) = pollster::block_on(scope.pop()) {
-        crate::log::warn(format!("GPU layer effects unavailable (shader validation failed: {error}); using the CPU effects"));
+        inku_diag::log::warn(format!("GPU layer effects unavailable (shader validation failed: {error}); using the CPU effects"));
         return None;
     }
     Some(pipelines)

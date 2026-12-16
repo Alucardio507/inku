@@ -238,8 +238,8 @@ impl LayerStack {
         }
         format!(
             "doc tiles {tiles} ({}, {shared} shared), undo {undo_steps} steps / {}, redo {redo_steps}",
-            crate::perf::format_bytes((tiles * TILE_PIX * 4) as u64),
-            crate::perf::format_bytes(undo_bytes as u64),
+            inku_diag::perf::format_bytes((tiles * TILE_PIX * 4) as u64),
+            inku_diag::perf::format_bytes(undo_bytes as u64),
         )
     }
 

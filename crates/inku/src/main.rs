@@ -97,10 +97,8 @@ mod gpu_fx;
 mod gpu_mip;
 mod gpu_util;
 mod io;
-mod log;
 mod names;
 mod no_wheel;
-mod perf;
 mod perf_hud;
 mod pixel;
 mod pixel_buffer;
@@ -115,6 +113,7 @@ mod transform;
 mod view;
 
 use gtk4 as gtk;
+use inku_diag::log;
 use gtk::{gio, glib, prelude::*};
 
 fn main() -> glib::ExitCode {

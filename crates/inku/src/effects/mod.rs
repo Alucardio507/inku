@@ -445,7 +445,7 @@ impl EffectKind {
         match self.run_cpu(p, w, h, px) {
             Ok(out) => out,
             Err(px) => {
-                crate::log::warn(format!("{}: no GPU for this effect; the layer is unchanged", self.name()));
+                inku_diag::log::warn(format!("{}: no GPU for this effect; the layer is unchanged", self.name()));
                 px
             }
         }

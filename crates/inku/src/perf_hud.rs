@@ -18,7 +18,7 @@
 //! and are always on, so switching the panel on does not change what is being measured. While
 //! shown it touches a widget only when what it shows changed, so an idle window stays idle.
 
-use crate::perf::{self, Totals};
+use inku_diag::perf::{self, Totals};
 use gtk::subclass::prelude::*;
 use gtk::{gdk, glib, graphene};
 use gtk::prelude::*;

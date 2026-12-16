@@ -255,11 +255,11 @@ impl TileTextureCache {
                         visible_count += 1;
                         if visible_count > max_visible_tiles {
                             // The cause of "canvas draw on CPU" hitches on huge canvases: logged once.
-                            if crate::log::enabled() {
+                            if inku_diag::log::enabled() {
                                 let needed = stack.layer_count()
                                     * (tx1 - tx0 + 1).max(0) as usize
                                     * (ty1 - ty0 + 1).max(0) as usize;
-                                crate::log::note(format!(
+                                inku_diag::log::note(format!(
                                     "tile view over its node limit (needs {needed}, limit {max_visible_tiles} tiles at 1/{mip_factor} scale, {} layers): canvas drawing falls back to the slower path",
                                     stack.layer_count()
                                 ));
@@ -667,7 +667,7 @@ impl TileTextureCache {
                 let region = cairo::Region::create_rectangle(&cairo::RectangleInt::new(x, y, width, height));
                 builder = builder.set_update_texture(Some(old_texture)).set_update_region(Some(&region));
             }
-            crate::perf::texture_upload(side as u64 * side as u64 * 4);
+            inku_diag::perf::texture_upload(side as u64 * side as u64 * 4);
             TileTex::Gdk(builder.build().upcast::<gdk::Texture>())
         };
         // The revision was checked against the document's before this was called, and prepared

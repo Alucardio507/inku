@@ -296,10 +296,10 @@ impl Doc {
     pub(super) fn push_entry(&mut self, id: u64, patches: Vec<Patch>, sel: Option<Box<Selection>>) {
         let bytes: usize = patches.iter().map(|p| p.data.as_ref().map_or(0, |d| d.len() * 4)).sum::<usize>()
             + sel.as_ref().map_or(0, |s| s.approx_bytes());
-        if bytes > MAX_UNDO_BYTES && crate::log::enabled() {
+        if bytes > MAX_UNDO_BYTES && inku_diag::log::enabled() {
             // One step is always kept so undo works, even when it alone is over the budget.
             // Rounded up to a power of two so repeats merge into one log line.
-            crate::log::note(format!(
+            inku_diag::log::note(format!(
                 "one undo step is over the history budget ({} MB > {} MB per layer); it is kept anyway",
                 bytes.next_power_of_two() >> 20,
                 MAX_UNDO_BYTES >> 20

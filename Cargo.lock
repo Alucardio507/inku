@@ -795,6 +795,7 @@ dependencies = [
  "bytemuck",
  "gdk4-wayland",
  "gtk4",
+ "inku-diag",
  "jpegxl-rs",
  "jpegxl-sys",
  "libc",
@@ -807,6 +808,13 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "wgpu",
+]
+
+[[package]]
+name = "inku-diag"
+version = "0.3.6"
+dependencies = [
+ "log",
 ]
 
 [[package]]

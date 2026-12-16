@@ -186,7 +186,7 @@ impl GpuContext {
 
     fn create() -> Option<Self> {
         if !cfg!(target_endian = "little") {
-            crate::log::warn("GPU disabled: packed document pixels require little-endian storage (strokes draw nothing)");
+            inku_diag::log::warn("GPU disabled: packed document pixels require little-endian storage (strokes draw nothing)");
             return None;
         }
 
@@ -200,14 +200,14 @@ impl GpuContext {
         })) {
             Ok(adapter) => adapter,
             Err(error) => {
-                crate::log::warn(format!("no GPU adapter ({error}): strokes draw nothing"));
+                inku_diag::log::warn(format!("no GPU adapter ({error}): strokes draw nothing"));
                 return None;
             }
         };
         let info = adapter.get_info();
         if info.device_type == wgpu::DeviceType::Cpu {
             // No GPU: a software adapter (lavapipe) runs the same kernels, slower.
-            crate::log::warn(format!("no hardware GPU; using the software adapter {}", info.name));
+            inku_diag::log::warn(format!("no hardware GPU; using the software adapter {}", info.name));
         }
         // Ask for everything the adapter offers: resident stroke tiles want big storage bindings.
         let adapter_limits = adapter.limits();
@@ -227,7 +227,7 @@ impl GpuContext {
         let ((device, queue), sync_fd) = match opened {
             Ok(opened) => opened,
             Err(error) => {
-                crate::log::warn(format!("GPU device request failed ({error}): strokes draw nothing"));
+                inku_diag::log::warn(format!("GPU device request failed ({error}): strokes draw nothing"));
                 return None;
             }
         };
@@ -236,9 +236,9 @@ impl GpuContext {
         // app and the unsaved drawing down for a GPU-side bug. Log it instead: the affected path
         // fails its own checks (scopes, readbacks) and falls back.
         device.on_uncaptured_error(Arc::new(|error: wgpu::Error| {
-            crate::log::error(format!("GPU error outside any check (the app carries on): {error}"));
+            inku_diag::log::error(format!("GPU error outside any check (the app carries on): {error}"));
         }));
-        crate::log::info(format!("GPU compute ready: {} ({:?}, {:?}), driver {} {}, max storage binding {} MB, GPU timing {}",
+        inku_diag::log::info(format!("GPU compute ready: {} ({:?}, {:?}), driver {} {}, max storage binding {} MB, GPU timing {}",
             info.name,
             info.device_type,
             info.backend,
@@ -247,7 +247,7 @@ impl GpuContext {
             max_binding >> 20,
             if timestamps { "on" } else { "unavailable" }
         ));
-        crate::perf::set_gpu_info(format!("{} · {:?}", info.name, info.backend));
+        inku_diag::perf::set_gpu_info(format!("{} · {:?}", info.name, info.backend));
         Some(Self {
             instance,
             device,

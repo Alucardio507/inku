@@ -98,7 +98,7 @@ impl State {
     /// pixels); zoomed out it averages a few points per screen pixel instead of skipping most
     /// canvas pixels.
     pub(super) fn draw_rolled(&mut self, snap: &gtk::Snapshot, region: (f32, f32, f32, f32)) {
-        crate::perf::cpu_picture();
+        inku_diag::perf::cpu_picture();
         let (rx0, ry0, rx1, ry1) = (region.0 as f64, region.1 as f64, region.2 as f64, region.3 as f64);
         let v = self.view;
         let dpi = v.dpi.max(1.0);
@@ -484,11 +484,11 @@ impl State {
             frame.layers.push((opacity, tiles));
         }
         if holes > 0 {
-            crate::perf::tile_holes(holes);
+            inku_diag::perf::tile_holes(holes);
         }
         if verify && !drawn.is_empty() {
             let (checked, bad) = self.tile_cache.gpu_verify_frame(&self.doc, &drawn);
-            crate::perf::frame_tiles_verified(checked, bad);
+            inku_diag::perf::frame_tiles_verified(checked, bad);
         }
         let (c, s) = v.cos_sin();
         let view = FrameView {

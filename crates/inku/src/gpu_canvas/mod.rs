@@ -136,14 +136,14 @@ impl GpuCanvas {
     pub(crate) fn new() -> Option<GpuCanvas> {
         match Self::try_new() {
             Ok(canvas) => {
-                crate::log::info(format!(
+                inku_diag::log::info(format!(
                     "GPU canvas compositor on: tiles composited by wgpu, shown as one dmabuf texture ({})",
                     if canvas.fence.on() { "frames fenced on the GPU" } else { "the CPU waits for each frame" }
                 ));
                 Some(canvas)
             }
             Err(reason) => {
-                crate::log::note(format!("GPU canvas off: {reason}; using the GSK tile path"));
+                inku_diag::log::note(format!("GPU canvas off: {reason}; using the GSK tile path"));
                 None
             }
         }
@@ -294,16 +294,16 @@ impl GpuCanvas {
         let scatter = match pollster::block_on(scatter_scope.pop()) {
             None => Some(scatter),
             Some(error) => {
-                crate::log::warn(format!("GPU brush-to-canvas path unavailable ({error}); strokes show through the readback"));
+                inku_diag::log::warn(format!("GPU brush-to-canvas path unavailable ({error}); strokes show through the readback"));
                 None
             }
         };
         let page_layers = PAGE_LAYERS.min(device.limits().max_texture_array_layers).max(1);
         let device_local = device_local_bytes(device).unwrap_or(0);
         let level0_layer_bytes = page_layer_bytes(device, page_layers).unwrap_or_else(level0_texel_bytes);
-        crate::log::fact(
+        inku_diag::log::fact(
             "gpu_device_local_memory",
-            format!("{}; a full-resolution atlas tile takes {} KiB", crate::perf::format_bytes(device_local), level0_layer_bytes >> 10),
+            format!("{}; a full-resolution atlas tile takes {} KiB", inku_diag::perf::format_bytes(device_local), level0_layer_bytes >> 10),
         );
         Ok(GpuCanvas {
             fence: FrameFence::new(context.clone()),

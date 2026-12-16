@@ -138,14 +138,14 @@ impl TileTextureCache {
             self.residency.complete = None;
             self.residency.scan_stamp = None;
             self.signature = None;
-            crate::log::fact(
+            inku_diag::log::fact(
                 "full_residency",
                 format!(
                     "{} ({} tiles, {} of a {} budget)",
                     if on { "on" } else { "off" },
                     self.residency.tiles,
-                    crate::perf::format_bytes(self.residency.tiles as u64 * tile_bytes),
-                    crate::perf::format_bytes(self.residency.budget),
+                    inku_diag::perf::format_bytes(self.residency.tiles as u64 * tile_bytes),
+                    inku_diag::perf::format_bytes(self.residency.budget),
                 ),
             );
         }
@@ -213,7 +213,7 @@ impl TileTextureCache {
                         self.residency.clean_run += 1;
                         if self.residency.clean_run >= total {
                             self.residency.complete = Some(stamp);
-                            crate::log::note(format!("full residency complete: {} tiles", self.residency.tiles));
+                            inku_diag::log::note(format!("full residency complete: {} tiles", self.residency.tiles));
                             return true;
                         }
                     }
