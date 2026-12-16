@@ -9,53 +9,6 @@ struct Fx {
 @group(0) @binding(1) var<uniform> fx: Fx;
 @group(0) @binding(2) var<storage, read> lut: array<f32>;
 
-fn rgb_to_hsl(c: vec3<f32>) -> vec3<f32> {
-    let mx = max(c.x, max(c.y, c.z));
-    let mn = min(c.x, min(c.y, c.z));
-    let l = (mx + mn) * 0.5;
-    let d = mx - mn;
-    if (d <= 1e-6) {
-        return vec3<f32>(0.0, 0.0, l);
-    }
-    let s = min(d / max(1.0 - abs(2.0 * l - 1.0), 1e-6), 1.0);
-    var h = 0.0;
-    if (mx == c.x) {
-        let t = (c.y - c.z) / d;
-        h = t - 6.0 * floor(t / 6.0);
-    } else if (mx == c.y) {
-        h = (c.z - c.x) / d + 2.0;
-    } else {
-        h = (c.x - c.y) / d + 4.0;
-    }
-    return vec3<f32>(h * 60.0, s, l);
-}
-
-fn hsl_to_rgb(h: f32, s: f32, l: f32) -> vec3<f32> {
-    let c = (1.0 - abs(2.0 * l - 1.0)) * s;
-    let hh = h - 360.0 * floor(h / 360.0);
-    let hp = hh / 60.0;
-    let x = c * (1.0 - abs((hp - 2.0 * floor(hp / 2.0)) - 1.0));
-    var rgb = vec3<f32>(c, 0.0, x);
-    let k = u32(hp);
-    if (k == 0u) {
-        rgb = vec3<f32>(c, x, 0.0);
-    } else if (k == 1u) {
-        rgb = vec3<f32>(x, c, 0.0);
-    } else if (k == 2u) {
-        rgb = vec3<f32>(0.0, c, x);
-    } else if (k == 3u) {
-        rgb = vec3<f32>(0.0, x, c);
-    } else if (k == 4u) {
-        rgb = vec3<f32>(x, 0.0, c);
-    }
-    let m = l - c * 0.5;
-    return rgb + vec3<f32>(m);
-}
-
-fn mix3(a: vec3<f32>, b: vec3<f32>, t: f32) -> vec3<f32> {
-    return a + (b - a) * t;
-}
-
 fn smooth01(e0: f32, e1: f32, x: f32) -> f32 {
     let t = clamp((x - e0) / (e1 - e0), 0.0, 1.0);
     return t * t * (3.0 - 2.0 * t);
@@ -116,25 +69,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
         let dark = fx.c0.xyz;
         let light = fx.c1.xyz;
         result = from_f(dark + (light - dark) * t, a);
-    } else if (mode == 5u) {
-        // Hue / saturation / lightness: f0 = (hue degrees, saturation, lightness)
-        if (s.w != 0u) {
-            let hsl = rgb_to_hsl(c);
-            let s1 = clamp(hsl.y * (1.0 + fx.f0.y), 0.0, 1.0);
-            var l1 = hsl.z * (1.0 + fx.f0.z);
-            if (fx.f0.z >= 0.0) {
-                l1 = hsl.z + (1.0 - hsl.z) * fx.f0.z;
-            }
-            result = from_f(hsl_to_rgb(hsl.x + fx.f0.x, s1, l1), a);
-        }
-    } else if (mode == 6u) {
-        // Gradient map: c0 = shadows, c1 = midtones, f1 = highlights, f0.x = amount
-        let l = 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z;
-        var g = mix3(fx.c1.xyz, fx.f1.xyz, (l - 0.5) * 2.0);
-        if (l < 0.5) {
-            g = mix3(fx.c0.xyz, fx.c1.xyz, l * 2.0);
-        }
-        result = from_f(mix3(c, g, fx.f0.x), a);
     } else if (mode == 7u) {
         // Vignette: f0 = (amount, inner, width), f1 = (centre x, y, half width, half height),
         // head.w = the colour (r, g, b bytes)

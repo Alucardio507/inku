@@ -20,6 +20,8 @@ pub struct InkCanvas {
     pub(crate) on_color: RefCell<Option<Rc<dyn Fn(f64, f64)>>>,
     /// Called with the new centre (fractions of the canvas) when the effect handle is dragged.
     pub(crate) on_effect_centre: RefCell<Option<Rc<dyn Fn(f64, f64)>>>,
+    /// The one-shot picker's listeners (`InkCanvas::pick_once`): the colour taken, then the end.
+    pub(crate) on_pick_once: RefCell<Option<(Rc<dyn Fn((u8, u8, u8))>, Rc<dyn Fn()>)>>,
     /// A coalesced title refresh is already scheduled (see `notify_title_soon`).
     pub(crate) title_pending: std::cell::Cell<bool>,
     /// A scripted benchmark drives the canvas: real pointer events are ignored.
@@ -28,7 +30,7 @@ pub struct InkCanvas {
 
 impl Default for InkCanvas {
     fn default() -> Self {
-        Self { state: RefCell::new(State::new()), on_change: RefCell::new(None), on_tool: RefCell::new(Vec::new()), on_view: RefCell::new(Vec::new()), on_preview: RefCell::new(Vec::new()), on_resize: RefCell::new(Vec::new()), resize_pending: std::cell::Cell::new(false), on_color: RefCell::new(None), on_effect_centre: RefCell::new(None), title_pending: std::cell::Cell::new(false), scripted: std::cell::Cell::new(false) }
+        Self { state: RefCell::new(State::new()), on_change: RefCell::new(None), on_tool: RefCell::new(Vec::new()), on_view: RefCell::new(Vec::new()), on_preview: RefCell::new(Vec::new()), on_resize: RefCell::new(Vec::new()), resize_pending: std::cell::Cell::new(false), on_color: RefCell::new(None), on_effect_centre: RefCell::new(None), on_pick_once: RefCell::new(None), title_pending: std::cell::Cell::new(false), scripted: std::cell::Cell::new(false) }
     }
 }
 
@@ -328,6 +330,7 @@ impl InkCanvas {
         let mut finish_right_pick = false;
         let resized;
         let centre_moved;
+        let picked_once;
         {
             let mut st = self.state.borrow_mut();
             let now = glib::monotonic_time();
@@ -531,8 +534,9 @@ impl InkCanvas {
                         }
                         cursor_changed = true;
                         // A short right-click opens the colour wheel on release. Holding it
-                        // for the safety delay arms the temporary eyedropper instead.
-                        if b.button() == 3 && st.mode == Mode::Idle && st.transform.is_none() {
+                        // for the safety delay arms the temporary eyedropper instead. (Not when
+                        // it just cancelled a one-shot pick.)
+                        if b.button() == 3 && st.mode == Mode::Idle && st.transform.is_none() && st.picked_once.is_none() {
                             st.right_down = true;
                             st.right_generation = st.right_generation.wrapping_add(1);
                             right_hold_generation = Some(st.right_generation);
@@ -574,6 +578,7 @@ impl InkCanvas {
             }
             resized = was_resizing || st.mode == Mode::Resize; // the size may have changed
             centre_moved = st.centre_moved.take();
+            picked_once = st.picked_once.take();
         }
         let obj = self.obj();
         if let Some((u, v)) = centre_moved {
@@ -581,6 +586,9 @@ impl InkCanvas {
             if let Some(f) = f {
                 f(u, v);
             }
+        }
+        if let Some(picked) = picked_once {
+            obj.end_pick_once(picked);
         }
         if let Some(generation) = right_hold_generation {
             let weak = obj.downgrade();

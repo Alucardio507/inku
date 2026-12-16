@@ -68,15 +68,15 @@ brush/wet/tests.rs ~750L gtk Tests of the wet engine (on the GPU: they need a co
 calc.rs ~150L A tiny calculator for number fields (as in Krita): type `1024*2`
 canvas/bench_hooks.rs ~200L gtk Hooks the scripted benchmark (`crate::bench`) drives the canvas through
 canvas/camera.rs ~100L gtk Moving the view: zoom, roll, flip, reset and fit
-canvas/cursor.rs ~650L gtk The brush cursor, the tool tag beside it, and the eyedropper (its loupe
+canvas/cursor.rs ~700L gtk The brush cursor, the tool tag beside it, and the eyedropper (its loupe
 canvas/document.rs ~150L gtk The document as a whole: undo/redo, saving state, and replacing
 canvas/draw.rs ~200L gtk Drawing helpers shared by the canvas overlays: lines, cards
 canvas/effect.rs ~250L gtk A layer effect on the canvas: its live preview, the centre handle
 canvas/frame.rs ~450L gtk The canvas frame (hold F): drag the canvas edges to crop or extend
 canvas/imp.rs ~650L gtk The GObject side of the canvas widget: its callbacks, the snapshot
-canvas/input.rs ~400L gtk Pointer input: press, motion and release of pen, mouse
+canvas/input.rs ~450L gtk Pointer input: press, motion and release of pen, mouse
 canvas/layers.rs ~350L gtk Layer operations and the previews the dock shows (layer thumbnails
-canvas/mod.rs ~650L gtk The canvas widget: GPU rendering + all pointer input
+canvas/mod.rs ~700L gtk The canvas widget: GPU rendering + all pointer input
 canvas/notice.rs ~250L gtk Short notices over the canvas and the step hints (undo/redo limits
 canvas/pulse.rs ~450L gtk The undo/redo pulse: a glow that grows out of the pixels a history step
 canvas/resize.rs ~400L gtk Brush resizing: the Ctrl+Alt drag with its guide, the wheel
@@ -84,14 +84,14 @@ canvas/scene.rs ~900L gtk Drawing the document: tiles on the GPU compositor or t
 canvas/selection.rs ~550L gtk The selection on the canvas: the glint over what is selected, marching
 canvas/tools.rs ~250L gtk Tool choice and tool settings: colour, size, opacity, the brush presets
 canvas/transform.rs ~700L gtk The transform tool on the canvas: handles, hit testing, dragging
-color/button.rs ~150L gtk The round colour button: shows a colour, opens the picker
+color/button.rs ~200L gtk The round colour button: shows a colour, opens the picker
 color/geometry.rs ~150L gtk The wheel's geometry: where the hue ring and the lightness/chroma
 color_math.rs ~100L UI-independent colour conversion routines shared by the document engine
 color/mod.rs ~50L gtk Colour choice: an OKLCH wheel, a hue ring with a lightness/chroma
 color/paint.rs ~200L gtk Painting the wheel: the ring and the square into cairo surfaces pixel
 color/parse.rs ~100L gtk Colours as text: parsing what is typed or pasted (`#RRGGBB`, `oklch(L C
-color/picker.rs ~950L gtk The picker panel: the wheel, the L/C/H and opacity sliders with their
-color/popover.rs ~350L gtk The panel the picker opens in: inside the window (not a popover
+color/picker.rs ~1050L gtk The picker panel: the wheel, the L/C/H and opacity sliders with their
+color/popover.rs ~400L gtk The panel the picker opens in: inside the window (not a popover
 color/tests.rs ~150L gtk Tests of colour parsing, the wheel geometry and the gamut
 compute.rs ~200L The application's single bounded CPU execution pool
 doc/history.rs ~450L A layer's undo history: patches (the pixels a step changed, before
@@ -114,17 +114,18 @@ doc/tests.rs ~1200L Tests of the document: painting, undo, layers, lifting, snap
 doc/tile.rs ~200L The tiles a layer is made of: their pixels, the render bookkeeping
 effects/ascii.rs ~350L ASCII art: the layer redrawn as a grid of text characters, one per
 effects/blur.rs ~200L Blur: Gaussian (three box passes), motion blur along an angle
-effects/colour.rs ~300L Colour adjustments: hue/saturation, brightness/contrast, invert
+effects/colour.rs ~250L Colour adjustments with a CPU twin: brightness/contrast, invert
 effects/dither.rs ~650L Dithering: quantising to levels or a palette, error diffusion
 effects/erosion.rs ~250L Erosion and dilation: each pass takes the darkest or lightest (or most
-effects/filters.rs ~450L Filters: sharpen, pixelate, noise, vignette, emboss, glow, RGB shift
+effects/filters.rs ~400L Filters: sharpen, noise, vignette, emboss, glow, RGB shift, glitch
 effects/gpu_only.rs ~100L The settings of the effects that exist only on the GPU
 effects/gravity.rs ~150L Pixel gravity: pixels fall in a direction until they land on others
 effects/jxl.rs ~150L JPEG XL compression as an effect: the layer really goes through lossy
 effects/lens_blur.rs ~100L Lens blurs: bokeh (a disc or polygon aperture with highlight boost)
 effects/maps.rs ~150L Float maps shared by the effects: pixels to and from floats, per-pixel
-effects/mod.rs ~650L Layer effects: blur, depth of field, frost, dithering, pixel sorting
+effects/mod.rs ~650L Layer effects: blurs, colour adjustments (perceptual, in OKLCH), tone
 effects/params.rs ~50L Short ways to write an effect's settings (`slider`, `choice`, `toggle`
+effects/perceptual.rs ~200L The colour effects worked in OKLab / OKLCH, on the GPU only
 effects/sort.rs ~200L Pixel sorting: runs of pixels along rows or columns, sorted
 effects/tests.rs ~250L Tests of the effects: what each does to known pictures, and its edge
 effects_ui/fields.rs ~400L gtk The effect bar's settings: one widget per setting (`Field`), built
@@ -140,8 +141,9 @@ gpu_canvas/reduce.rs ~250L gtk Work on resident tiles GPU to GPU: reducing a zoo
 gpu_canvas/selection.rs ~600L gtk The selection overlay, drawn by a shader: the glint over what
 gpu_canvas/target.rs ~600L gtk The images GTK shows: dmabuf-exportable Vulkan images allocated
 gpu_canvas/tests.rs ~750L gtk Tests of the GPU canvas, and the shared test canvas other modules'
-gpu_fx/mod.rs ~650L Layer effects on the GPU
-gpu_fx/only.rs ~200L The effects that exist only on the GPU, with no CPU twin
+gpu_fx/colour_tests.rs ~300L Tests of the GPU-only colour effects (`colour.wgsl`) and Pixelate
+gpu_fx/mod.rs ~600L Layer effects on the GPU
+gpu_fx/only.rs ~350L The effects that exist only on the GPU, with no CPU twin
 gpu_fx/passes.rs ~550L The GPU passes of each effect family (blur chains, pointwise
 gpu_fx/pipelines.rs ~300L The effect shaders assembled from their WGSL fragments, their compute
 gpu_fx/tests.rs ~550L Tests of the GPU effects: each against its CPU reference

@@ -1,4 +1,4 @@
-//! Filters: sharpen, pixelate, noise, vignette, emboss, glow, RGB shift, glitch, normal map,
+//! Filters: sharpen, noise, vignette, emboss, glow, RGB shift, glitch, normal map,
 //! line art and distortions.
 
 use super::*;
@@ -7,11 +7,6 @@ use std::f32::consts::TAU;
 pub const SHARPEN: &[ParamDef] = &[
     slider("amount", "Amount", 0.0, 300.0, 1.0, 100.0, "%"),
     slider("radius", "Radius", 0.5, 20.0, 0.5, 1.5, " px"),
-];
-
-pub const PIXELATE: &[ParamDef] = &[
-    slider_c("size", "Pixel size", 2.0, 128.0, 1.0, 8.0, " px", 0.25),
-    choice("mode", "Take the", &["Average", "Centre pixel"], 0),
 ];
 
 pub const NOISE: &[ParamDef] = &[
@@ -103,23 +98,6 @@ pub fn run_sharpen(p: &Params, w: usize, h: usize, px: Vec<u32>) -> Vec<u32> {
                 v[c] = d.round().clamp(0.0, a[3] as f32) as u8;
             }
             *o = u32::from_ne_bytes(v);
-        }
-    });
-    out
-}
-
-pub fn run_pixelate(p: &Params, w: usize, h: usize, px: Vec<u32>) -> Vec<u32> {
-    let b = p.num("size").round().max(1.0) as usize;
-    if p.index("mode") == 0 {
-        let (small, sw, _) = downscale(&px, w, h, b);
-        return upscale(&small, sw, w, h, b);
-    }
-    let mut out = vec![0u32; w * h];
-    par_chunks(&mut out, w, |y, row| {
-        let cy = ((y / b) * b + b / 2).min(h - 1);
-        for (x, o) in row.iter_mut().enumerate() {
-            let cx = ((x / b) * b + b / 2).min(w - 1);
-            *o = px[cy * w + cx];
         }
     });
     out

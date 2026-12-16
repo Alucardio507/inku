@@ -30,9 +30,7 @@
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = libs;
         doCheck = false; # tests need a GPU device
-        # Any x86-64 CPU from ~2009 on (SSE4.2, POPCNT). x86-64-v3 (AVX2, 2013+) is faster on the
-        # CPU pixel loops but would not start at all on older CPUs.
-        env.RUSTFLAGS = "-C target-cpu=x86-64-v2";
+        env.RUSTFLAGS = "-C target-cpu=x86-64-v3";
       };
 
       # A binary (`bin` inside `src`) made into the app: its libraries found, the GTK wrapper,

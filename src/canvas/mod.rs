@@ -153,6 +153,12 @@ pub(crate) struct State {
     right_down: bool,
     /// True only when the temporary picker was armed by a right-button hold (not the wheel button).
     right_picking: bool,
+    /// The picker is armed for someone else's colour (`pick_once`: an effect's colour from the
+    /// wheel): a click takes the colour for them, not the pen, even while an effect is set up.
+    pick_once: bool,
+    /// What that click found, for the widget to hand over once the state is let go (`Some(None)`:
+    /// the pick ended with no colour).
+    picked_once: Option<Option<(u8, u8, u8)>>,
     /// When the eyedropper's overlay first drew (`glib::monotonic_time`), 0 while it is not up:
     /// the overlay fades in from here.
     picking_since: i64,
@@ -289,6 +295,8 @@ impl State {
             picking: false,
             right_down: false,
             right_picking: false,
+            pick_once: false,
+            picked_once: None,
             right_generation: 0,
             picking_since: 0,
             filter: FilterMode::Smooth,
@@ -573,6 +581,18 @@ impl InkCanvas {
     }
 
     fn notify_tool_changed(&self) {
+        // (Whatever switched the picker off also ended a one-shot pick: tell its owner.)
+        let stale = {
+            let mut st = self.imp().state.borrow_mut();
+            let stale = st.pick_once && !st.picking;
+            if stale {
+                st.pick_once = false;
+            }
+            stale
+        };
+        if stale {
+            self.end_pick_once(None);
+        }
         let listeners = self.imp().on_tool.borrow().clone(); // no borrow held while they run
         for f in listeners {
             f();

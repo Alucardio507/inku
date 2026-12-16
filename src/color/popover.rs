@@ -4,11 +4,16 @@
 use super::*;
 
 /// Where the wheel panel hangs: at a point of the overlay (right click) or beside a widget
-/// (the dock's colour button).
+/// (the dock's colour button), optionally clear of a bigger one (the effect bar a colour button
+/// sits in): then it lines up with the widget but stands off the bigger one's edge.
 pub(super) enum Anchor {
     Point(P),
-    Beside(gtk::Widget, gtk::PositionType),
+    Beside(gtk::Widget, gtk::PositionType, Option<gtk::Widget>),
 }
+
+/// The least room (px, on the side it opens on) worth fitting the panel into beside the widget
+/// it keeps clear of: a smaller wheel than this is worse than covering part of that widget.
+const CLEAR_MIN: f64 = BELOW + 200.0;
 
 /// The picker in a panel drawn *inside* the main window (an overlay child), shown either beside
 /// a widget (the dock's colour button) or at a point (right click).
@@ -118,6 +123,11 @@ impl ColorPopover {
                         // A right click closes the wheel wherever it lands, on the wheel too.
                         let secondary = ev.downcast_ref::<gdk::ButtonEvent>().is_some_and(|b| b.button() == gdk::BUTTON_SECONDARY);
                         let inside = me.contains_event(ev);
+                        // Its eyedropper is waiting for a click on the canvas: let it through
+                        // (and a right click there only gives up the picking), the wheel stays.
+                        if me.picker.canvas.picking_once() && !inside {
+                            return glib::Propagation::Proceed;
+                        }
                         if inside && !secondary {
                             glib::Propagation::Proceed
                         } else {
@@ -147,7 +157,7 @@ impl ColorPopover {
             canvas.connect_resized(move || {
                 let Some(me) = weak.upgrade() else { return };
                 if me.is_open() {
-                    me.picker.set_available(me.overlay.width() as f64, me.overlay.height() as f64);
+                    me.fit_room();
                     me.overlay.queue_resize();
                 }
             });
@@ -169,15 +179,17 @@ impl ColorPopover {
                 let above = py - GAP - h;
                 (px - w / 2, if below + h + EDGE > oh && above >= EDGE { above } else { below })
             }
-            Some(Anchor::Beside(widget, side)) => match bounds_in(widget, ov) {
+            Some(Anchor::Beside(widget, side, clear)) => match bounds_in(widget, ov) {
                 Some(b) => {
                     let cy = b.1 + b.3 / 2 - h / 2;
                     let cx = b.0 + b.2 / 2 - w / 2;
+                    // (The edge it stands off: the bigger widget's when there is one.)
+                    let e = clear.as_ref().and_then(|c| bounds_in(c, ov)).unwrap_or(b);
                     match side {
-                        gtk::PositionType::Left => (b.0 - GAP - w, cy),
-                        gtk::PositionType::Right => (b.0 + b.2 + GAP, cy),
-                        gtk::PositionType::Top => (cx, b.1 - GAP - h),
-                        _ => (cx, b.1 + b.3 + GAP),
+                        gtk::PositionType::Left => (e.0 - GAP - w, cy),
+                        gtk::PositionType::Right => (e.0 + e.2 + GAP, cy),
+                        gtk::PositionType::Top => (cx, e.1 - GAP - h),
+                        _ => (cx, e.1 + e.3 + GAP),
                     }
                 }
                 // The widget it hangs on cannot be located (not on screen any more): the middle
@@ -206,7 +218,7 @@ impl ColorPopover {
 
     /// Did `ev` (a press) land on the panel? (Not if it came from another surface, a popover.)
     pub fn contains_event(&self, ev: &gdk::Event) -> bool {
-        if !self.is_open() {
+        if !self.is_open() || !self.panel.is_child_visible() {
             return false;
         }
         let window = self.overlay.native().and_then(|n| n.surface());
@@ -223,10 +235,11 @@ impl ColorPopover {
         self.show(anchor, side, point);
     }
 
-    /// Open beside `anchor`, editing `target`'s colour instead of the pen's.
-    pub fn open_for(&self, anchor: &impl IsA<gtk::Widget>, side: gtk::PositionType, target: Target) {
+    /// Open beside `anchor` (and clear of `clear`, when there is room), editing `target`'s
+    /// colour instead of the pen's.
+    pub fn open_for(&self, anchor: &impl IsA<gtk::Widget>, side: gtk::PositionType, target: Target, clear: Option<gtk::Widget>) {
         self.picker.set_target(Some(target));
-        self.show(anchor, side, None);
+        self.show_clear(anchor, side, None, clear);
     }
 
     /// Is the panel open on the target with this id?
@@ -235,17 +248,26 @@ impl ColorPopover {
     }
 
     pub(super) fn show(&self, anchor: &impl IsA<gtk::Widget>, side: gtk::PositionType, point: Option<P>) {
+        self.show_clear(anchor, side, point, None);
+    }
+
+    fn show_clear(&self, anchor: &impl IsA<gtk::Widget>, side: gtk::PositionType, point: Option<P>, clear: Option<gtk::Widget>) {
         *self.anchor.borrow_mut() = Some(match point {
             Some(p) => Anchor::Point(p),
-            None => Anchor::Beside(anchor.upcast_ref::<gtk::Widget>().clone(), side),
+            None => Anchor::Beside(anchor.upcast_ref::<gtk::Widget>().clone(), side, clear),
         });
         if point.is_some() {
             self.picker.canvas.cursor_covered(); // (opened at the pointer: it is over the wheel)
         }
         self.picker.reset_transient();
-        self.picker.set_available(self.overlay.width() as f64, self.overlay.height() as f64);
+        self.fit_room();
         self.picker.sync();
         let was_open = self.panel.is_visible();
+        // Over everything else floating on the canvas (the effect bar came after it): if the
+        // two must overlap, the wheel being used is the one on top.
+        if self.overlay.last_child().as_ref() != Some(self.panel.upcast_ref()) {
+            self.panel.insert_before(&self.overlay, None::<&gtk::Widget>);
+        }
         self.panel.set_visible(true);
         self.overlay.queue_resize(); // (resize, not just allocate: the panel's size may have changed)
         self.overlay.queue_allocate();
@@ -254,6 +276,26 @@ impl ColorPopover {
         } else {
             self.fade_in();
         }
+    }
+
+    /// Size the wheel for the room it has: the window, or, when it keeps clear of a widget, the
+    /// room on that side of it if that is enough (otherwise it takes the window and overlaps).
+    pub(super) fn fit_room(&self) {
+        let (ow, oh) = (self.overlay.width() as f64, self.overlay.height() as f64);
+        let mut room = (ow, oh);
+        if let Some(Anchor::Beside(_, side, Some(clear))) = &*self.anchor.borrow()
+            && let Some(b) = bounds_in(clear, &self.overlay)
+        {
+            let space = match side {
+                gtk::PositionType::Top => Some(b.1 - GAP),
+                gtk::PositionType::Bottom => Some(oh as i32 - (b.1 + b.3) - GAP),
+                _ => None,
+            };
+            if let Some(space) = space.map(f64::from).filter(|&s| s >= CLEAR_MIN) {
+                room = (ow, space + EDGE as f64);
+            }
+        }
+        self.picker.set_available(room.0, room.1);
     }
 
     /// Fade the panel in, so the wheel eases into view instead of popping up. Whatever happens
@@ -289,6 +331,15 @@ impl ColorPopover {
         });
     }
 
+    /// While its eyedropper waits for a click, the wheel steps aside (unseen and letting the
+    /// pointer through) without closing: it comes back as it was, with the colour taken.
+    pub(super) fn step_aside(&self, aside: bool) {
+        self.panel.set_child_visible(!aside);
+        if !aside && self.is_open() {
+            self.overlay.queue_allocate();
+        }
+    }
+
     pub fn is_open(&self) -> bool {
         self.panel.is_visible()
     }
@@ -299,9 +350,11 @@ impl ColorPopover {
             return;
         }
         self.panel.set_visible(false);
+        self.panel.set_child_visible(true); // (stepped aside for the eyedropper: back for next time)
         self.fade_gen.set(self.fade_gen.get().wrapping_add(1)); // ends a fade-in still running
         self.panel.set_opacity(1.0);
         *self.anchor.borrow_mut() = None;
+        self.picker.canvas.cancel_pick_once(); // (its eyedropper was waiting for a click)
         self.picker.reset_transient();
         self.picker.set_target(None);
         self.picker.canvas.grab_focus();

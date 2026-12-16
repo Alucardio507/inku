@@ -75,6 +75,19 @@ impl State {
             return;
         }
         match button {
+            // Picking a colour for someone else (an effect's colour, from the wheel): the left
+            // button takes it, the right one gives up. (Before the effect's own presses: picking
+            // is what an effect's colour button asked for.)
+            1 if self.pick_once && self.picking && !self.space => {
+                self.pick_once = false;
+                self.picking = false;
+                self.picked_once = Some(self.rgba_at(x, y).map(|(c, _)| c));
+            }
+            3 if self.pick_once && self.picking => {
+                self.pick_once = false;
+                self.picking = false;
+                self.picked_once = Some(None);
+            }
             // An effect is being set up: the picture can be moved about, never drawn on.
             // An effect with a centre: the left button (pen tip) puts the centre where it
             // touches, and drags it from there.

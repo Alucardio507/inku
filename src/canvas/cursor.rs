@@ -578,6 +578,64 @@ impl InkCanvas {
         }
     }
 
+    /// Arm the picker for someone else's colour (an effect's colour, from the wheel): the next
+    /// left click on the canvas takes the colour under it and hands it to `on_pick` (the pen's
+    /// colour stays), even while an effect is being set up. `on_end` runs once it is over:
+    /// picked, given up (a right click, `cancel_pick_once`) or taken over by another pick.
+    pub fn pick_once(&self, on_pick: Rc<dyn Fn((u8, u8, u8))>, on_end: Rc<dyn Fn()>) {
+        self.cancel_pick_once();
+        {
+            let mut st = self.imp().state.borrow_mut();
+            if st.mode != Mode::Idle || st.transform.is_some() {
+                drop(st);
+                on_end();
+                return;
+            }
+            st.pick_once = true;
+            st.picking = true;
+            st.right_picking = false;
+        }
+        *self.imp().on_pick_once.borrow_mut() = Some((on_pick, on_end));
+        self.refresh_cursor();
+        self.queue_draw();
+    }
+
+    /// Is a `pick_once` waiting for its click?
+    pub fn picking_once(&self) -> bool {
+        let st = self.imp().state.borrow();
+        st.pick_once && st.picking
+    }
+
+    /// Give up a `pick_once` that is waiting (its `on_end` runs); nothing if none is.
+    pub fn cancel_pick_once(&self) {
+        let armed = {
+            let mut st = self.imp().state.borrow_mut();
+            let armed = st.pick_once;
+            if armed {
+                // (Armed, or switched off by something else and not told yet: it ends either way.)
+                st.pick_once = false;
+                st.picking = false;
+            }
+            armed
+        };
+        if armed {
+            self.end_pick_once(None);
+        }
+    }
+
+    /// A `pick_once` is over: hand its colour over (if any), then tell it it ended.
+    pub(super) fn end_pick_once(&self, picked: Option<(u8, u8, u8)>) {
+        let listeners = self.imp().on_pick_once.borrow_mut().take();
+        self.refresh_cursor();
+        self.queue_draw();
+        if let Some((on_pick, on_end)) = listeners {
+            if let Some(c) = picked {
+                on_pick(c);
+            }
+            on_end();
+        }
+    }
+
     /// The wheel's button arms a one-shot colour picker. While armed, clicking the canvas takes
     /// the colour under it; on the canvas, holding right-click also temporarily arms the picker.
     pub fn toggle_picking(&self) {

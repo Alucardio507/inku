@@ -134,6 +134,8 @@ pub struct Picker {
     pub(super) committing: Cell<bool>,
     /// What the wheel edits: None = the pen (the canvas's colour and opacity).
     pub(super) target: RefCell<Option<Target>>,
+    /// Beside the colour field: arms the eyedropper, lit while it waits for the click.
+    pub(super) dropper: gtk::Button,
 }
 
 impl Picker {
@@ -188,7 +190,19 @@ impl Picker {
         root.append(&controls);
         root.append(&tracks[3].row); // opacity: part of the colour
         root.append(&recent_row);
-        root.append(&entry);
+        let dropper_icon = gtk::DrawingArea::new();
+        dropper_icon.set_content_width(18);
+        dropper_icon.set_content_height(18);
+        dropper_icon.set_draw_func(|area, cr, w, h| dropper_glyph(cr, w as f64, h as f64, area.color()));
+        let dropper = gtk::Button::new();
+        dropper.set_child(Some(&dropper_icon));
+        dropper.add_css_class("ink-dropper");
+        dropper.set_focusable(false);
+        dropper.set_tooltip_text(Some("Pick the colour from the picture: click it on the canvas (right click gives up)"));
+        let entry_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        entry_row.append(&entry);
+        entry_row.append(&dropper);
+        root.append(&entry_row);
 
         let rgb = canvas.tool_panel().color;
         let (ok_l, ok_c, ok_h) = rgb_to_oklch(rgb);
@@ -219,7 +233,16 @@ impl Picker {
             pending: Cell::new(false),
             committing: Cell::new(false),
             target: RefCell::new(None),
+            dropper,
         });
+        {
+            let weak = Rc::downgrade(&me);
+            me.dropper.connect_clicked(move |_| {
+                if let Some(me) = weak.upgrade() {
+                    me.toggle_canvas_pick();
+                }
+            });
+        }
         me.connect_drawing();
         me.connect_drag();
         me.connect_scroll();
@@ -319,6 +342,7 @@ impl Picker {
             return;
         }
         self.end_change();
+        self.canvas.cancel_pick_once(); // (the eyedropper was picking for the old target)
         self.tracks[3].row.set_visible(target.is_none());
         *self.target.borrow_mut() = target;
         let rgb = self.colour();
@@ -329,6 +353,48 @@ impl Picker {
         self.ok_l.set(l);
         self.ok_c.set(c);
         self.base.set(None);
+    }
+
+    /// The eyedropper: arm the canvas to take the colour being edited (the pen's, or the
+    /// target's) from the picture with the next click; again, give up. The wheel steps aside
+    /// meanwhile so the whole picture can be reached, and comes back with the colour taken. A
+    /// target's owner may show the picture as it was meanwhile (an effect hides its preview).
+    pub(super) fn toggle_canvas_pick(self: &Rc<Self>) {
+        if self.canvas.picking_once() {
+            self.canvas.cancel_pick_once();
+            return;
+        }
+        let target = self.target.borrow().clone();
+        let id = target.as_ref().map(|t| t.id);
+        let hooks = target.as_ref().and_then(|t| t.pick.clone());
+        if let Some(h) = &hooks {
+            (h.start)();
+        }
+        self.dropper.add_css_class("armed");
+        if let Some(wheel) = shared() {
+            wheel.step_aside(true);
+        }
+        let weak = Rc::downgrade(self);
+        let on_pick: Rc<dyn Fn(Rgb)> = Rc::new(move |c| {
+            if let Some(me) = weak.upgrade()
+                && me.target.borrow().as_ref().map(|t| t.id) == id
+            {
+                me.jump_to(c);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        let on_end: Rc<dyn Fn()> = Rc::new(move || {
+            if let Some(me) = weak.upgrade() {
+                me.dropper.remove_css_class("armed");
+            }
+            if let Some(wheel) = shared() {
+                wheel.step_aside(false);
+            }
+            if let Some(h) = &hooks {
+                (h.end)();
+            }
+        });
+        self.canvas.pick_once(on_pick, on_end);
     }
 
     /// The chroma that shows: the one asked for, as far as sRGB can have it at this lightness and hue.
@@ -940,4 +1006,27 @@ impl Picker {
         self.refresh_swatches();
         self.end_change_later();
     }
+}
+
+/// The eyedropper's glyph: a pipette lying from the bottom-left (its tip) to the top-right (its
+/// bulb), in the button's text colour.
+fn dropper_glyph(cr: &cairo::Context, w: f64, h: f64, colour: gdk::RGBA) {
+    let s = w.min(h);
+    cr.translate(w / 2.0, h / 2.0);
+    cr.rotate(-std::f64::consts::FRAC_PI_4);
+    cr.set_source_rgba(colour.red() as f64, colour.green() as f64, colour.blue() as f64, colour.alpha() as f64);
+    // Bulb, collar, then the glass down to the tip (all along +x before the turn).
+    let u = s / 18.0;
+    cr.arc(5.0 * u, 0.0, 2.6 * u, 0.0, 2.0 * PI);
+    let _ = cr.fill();
+    cr.rectangle(1.6 * u, -2.4 * u, 1.4 * u, 4.8 * u);
+    let _ = cr.fill();
+    cr.set_line_width(1.6 * u);
+    cr.set_line_join(cairo::LineJoin::Round);
+    cr.move_to(1.6 * u, -1.2 * u);
+    cr.line_to(-5.0 * u, -1.2 * u);
+    cr.line_to(-7.4 * u, 0.0);
+    cr.line_to(-5.0 * u, 1.2 * u);
+    cr.line_to(1.6 * u, 1.2 * u);
+    let _ = cr.stroke();
 }

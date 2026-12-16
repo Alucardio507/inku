@@ -400,6 +400,19 @@ fn open_inner(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64,
             Input::Colour(button) => {
                 let c = on_change(&s);
                 button.connect_changed(move |_| c());
+                // The wheel opens above the whole bar (not over its other settings), and its
+                // eyedropper picks from the picture as it was: the original shows meanwhile,
+                // as while the preview button is held.
+                button.set_keep_clear(&bar);
+                let held = |down: bool| -> Rc<dyn Fn()> {
+                    let weak: Weak<Session> = Rc::downgrade(&s);
+                    Rc::new(move || {
+                        if let Some(s) = weak.upgrade() {
+                            hold(&s, down);
+                        }
+                    })
+                };
+                button.set_canvas_pick(crate::color::PickHooks { start: held(true), end: held(false) });
             }
             Input::Angle(scale) => {
                 let c = on_change(&s);

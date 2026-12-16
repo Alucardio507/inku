@@ -1,5 +1,5 @@
-//! Layer effects: blur, depth of field, frost, dithering, pixel sorting, pixel gravity, erosion,
-//! fractals and JPEG XL compression.
+//! Layer effects: blurs, colour adjustments (perceptual, in OKLCH), tone maps and palettes,
+//! dithering, pixel sorting, pixel gravity, erosion, fractals and JPEG XL compression.
 //!
 //! Every effect is a pure function of the layer's pixels: premultiplied RGBA, one `u32` per
 //! pixel (the tile format, read with `to_ne_bytes`), `w * h` of them in row order, in and out.
@@ -15,12 +15,13 @@
 //! except error-diffusion dithering, which is sequential by nature.
 //!
 //! Some effects exist only on the GPU (`EffectKind::gpu_only`: Fractal, Depth of field, Frost
-//! blur): only their settings live here (`gpu_only`), their kernels in `gpu_fx::only`.
+//! blur, Pixelate and the perceptual colour effects): only their settings live here (`gpu_only`,
+//! `perceptual`), their kernels in `gpu_fx::only`.
 //!
 //! Files: the settings model, `EffectKind` and shared pixel helpers here; one file per effect
 //! family (`blur`, `lens_blur`, `dither`, `sort`, `gravity`, `erosion`, `ascii`, `colour`,
-//! `filters`, `jxl`, `gpu_only`); `params` (setting builders), `maps` (float maps), `walker`
-//! (lines at any angle).
+//! `perceptual`, `filters`, `jxl`, `gpu_only`); `params` (setting builders), `maps` (float maps),
+//! `walker` (lines at any angle).
 
 use crate::compute::par_chunks;
 
@@ -31,6 +32,7 @@ mod gravity;
 mod erosion;
 mod ascii;
 mod colour;
+mod perceptual;
 mod filters;
 mod lens_blur;
 mod jxl;
@@ -43,7 +45,7 @@ mod tests;
 
 pub(crate) use self::{blur::*, dither::*, erosion::*, gravity::*, sort::*};
 pub(crate) use ascii::{AsciiPlan, FONT_AT, ascii_plan};
-pub(crate) use self::{colour::*, filters::*, gpu_only::*, jxl::*, lens_blur::*, params::*, walker::*};
+pub(crate) use self::{colour::*, filters::*, gpu_only::*, jxl::*, lens_blur::*, params::*, perceptual::*, walker::*};
 use self::maps::*;
 #[cfg(test)]
 pub(crate) use self::maps::tests_gauss_f32;
@@ -177,7 +179,11 @@ pub enum EffectKind {
     Pixelate,
     Noise,
     HueSat,
+    Selective,
+    Balance,
+    Levels,
     Brightness,
+    Mono,
     Invert,
     Threshold,
     AlphaThreshold,
@@ -202,26 +208,30 @@ pub enum EffectKind {
 }
 
 /// The menu's headings, in order.
-pub const GROUPS: [&str; 4] = ["Blur & detail", "Colour", "Stylise", "Distort & glitch"];
+pub const GROUPS: [&str; 5] = ["Blur & detail", "Adjust colour", "Tone & palette", "Stylise", "Distort & glitch"];
 
 impl EffectKind {
     /// In the order the menu shows them (grouped as `GROUPS`).
-    pub const ALL: [EffectKind; 29] = [
+    pub const ALL: [EffectKind; 33] = [
         EffectKind::Blur,
         EffectKind::DepthOfField,
         EffectKind::Frost,
         EffectKind::Sharpen,
-        EffectKind::Pixelate,
         EffectKind::Noise,
         EffectKind::HueSat,
+        EffectKind::Selective,
+        EffectKind::Balance,
+        EffectKind::Levels,
         EffectKind::Brightness,
+        EffectKind::Mono,
         EffectKind::Invert,
+        EffectKind::GradientMap,
         EffectKind::Threshold,
         EffectKind::AlphaThreshold,
         EffectKind::Posterise,
-        EffectKind::GradientMap,
         EffectKind::Palette,
         EffectKind::Dither,
+        EffectKind::Pixelate,
         EffectKind::LineArt,
         EffectKind::Ascii,
         EffectKind::NormalMap,
@@ -247,7 +257,11 @@ impl EffectKind {
             EffectKind::Pixelate => "Pixelate",
             EffectKind::Noise => "Noise",
             EffectKind::HueSat => "Hue / saturation",
+            EffectKind::Selective => "Selective colour",
+            EffectKind::Balance => "Colour balance",
+            EffectKind::Levels => "Levels",
             EffectKind::Brightness => "Brightness",
+            EffectKind::Mono => "Black & white",
             EffectKind::Invert => "Invert",
             EffectKind::Threshold => "Threshold",
             EffectKind::AlphaThreshold => "Alpha threshold",
@@ -274,31 +288,21 @@ impl EffectKind {
 
     /// Which heading of the menu it sits under (an entry of `GROUPS`).
     pub fn group(self) -> &'static str {
+        use EffectKind as E;
         match self {
-            EffectKind::Blur
-            | EffectKind::DepthOfField
-            | EffectKind::Frost
-            | EffectKind::Sharpen
-            | EffectKind::Pixelate
-            | EffectKind::Noise => GROUPS[0],
-            EffectKind::HueSat
-            | EffectKind::Brightness
-            | EffectKind::Invert
-            | EffectKind::Threshold
-            | EffectKind::AlphaThreshold
-            | EffectKind::Posterise
-            | EffectKind::GradientMap
-            | EffectKind::Palette => GROUPS[1],
-            EffectKind::Dither
-            | EffectKind::LineArt
-            | EffectKind::Ascii
-            | EffectKind::NormalMap
-            | EffectKind::Emboss
-            | EffectKind::Glow
-            | EffectKind::Vignette
-            | EffectKind::Erosion
-            | EffectKind::Fractal => GROUPS[2],
-            _ => GROUPS[3],
+            E::Blur | E::DepthOfField | E::Frost | E::Sharpen | E::Noise => GROUPS[0],
+            E::HueSat | E::Selective | E::Balance | E::Levels | E::Brightness | E::Mono | E::Invert => GROUPS[1],
+            E::GradientMap | E::Threshold | E::AlphaThreshold | E::Posterise | E::Palette | E::Dither => GROUPS[2],
+            E::Pixelate
+            | E::LineArt
+            | E::Ascii
+            | E::NormalMap
+            | E::Emboss
+            | E::Glow
+            | E::Vignette
+            | E::Erosion
+            | E::Fractal => GROUPS[3],
+            E::PixelSort | E::Gravity | E::RgbShift | E::Glitch | E::Jxl | E::Distort => GROUPS[4],
         }
     }
 
@@ -308,15 +312,19 @@ impl EffectKind {
             EffectKind::DepthOfField => "A lens's focus: sharp around a point, a band or a brightness, with bokeh beyond.",
             EffectKind::Frost => "Look through frosted glass: grain, crystals or flowing ripples, with an optional clear spot.",
             EffectKind::Sharpen => "Bring out fine detail (unsharp mask).",
-            EffectKind::Pixelate => "Turn the layer into big square pixels.",
+            EffectKind::Pixelate => "Big pixels: squares, hexagons, diamonds, bricks or dots, at any angle, with gaps if you like.",
             EffectKind::Noise => "Add film grain, in grey or colour.",
-            EffectKind::HueSat => "Shift the hues, and change saturation and lightness.",
+            EffectKind::HueSat => "Turn the hues, and change saturation, vibrance and lightness (perceptual, so brightness holds), or colourise.",
+            EffectKind::Selective => "Change one colour only (its hue, saturation, lightness), or turn everything else grey.",
+            EffectKind::Balance => "Warm or cool the picture, and tint its shadows, midtones and highlights.",
+            EffectKind::Levels => "Set the black point, white point and midtones, by lightness or per channel, or stretch automatically.",
             EffectKind::Brightness => "Brightness, contrast and gamma.",
+            EffectKind::Mono => "Black and white by how bright each hue turns out, with optional toning.",
             EffectKind::Invert => "Flip the colours, all of them or some channels.",
             EffectKind::Threshold => "Everything light or dark: two colours only.",
             EffectKind::AlphaThreshold => "Clear the faint pixels (or the solid ones) by their opacity.",
             EffectKind::Posterise => "Fewer shades per channel, in flat bands.",
-            EffectKind::GradientMap => "Recolour by brightness with a three-colour gradient.",
+            EffectKind::GradientMap => "Recolour by lightness with a gradient of two to five colours, blended evenly.",
             EffectKind::Palette => "Redraw the layer with a palette: an adaptive one, or a retro machine's.",
             EffectKind::Dither => "Reduce the layer to a few colours, with a dither pattern to hide the steps.",
             EffectKind::LineArt => "Extract the lines of the picture as ink on paper.",
@@ -345,7 +353,11 @@ impl EffectKind {
             EffectKind::Pixelate => PIXELATE,
             EffectKind::Noise => NOISE,
             EffectKind::HueSat => HUESAT,
+            EffectKind::Selective => SELECTIVE,
+            EffectKind::Balance => BALANCE,
+            EffectKind::Levels => LEVELS,
             EffectKind::Brightness => BRIGHT,
+            EffectKind::Mono => MONO,
             EffectKind::Invert => INVERT,
             EffectKind::Threshold => THRESHOLD,
             EffectKind::AlphaThreshold => ALPHA_THRESHOLD,
@@ -376,9 +388,10 @@ impl EffectKind {
     pub fn execution_class(self) -> EffectExecutionClass {
         use EffectExecutionClass as C;
         match self {
-            Self::Noise | Self::HueSat | Self::Brightness | Self::Invert | Self::Threshold
-            | Self::AlphaThreshold | Self::Posterise | Self::GradientMap | Self::Vignette | Self::Fractal => C::Pointwise,
-            Self::Palette | Self::Blur | Self::Jxl => C::Global,
+            Self::Noise | Self::HueSat | Self::Selective | Self::Balance | Self::Brightness | Self::Mono
+            | Self::Invert | Self::Threshold | Self::AlphaThreshold | Self::Posterise | Self::GradientMap
+            | Self::Vignette | Self::Fractal => C::Pointwise,
+            Self::Palette | Self::Blur | Self::Jxl | Self::Levels => C::Global,
             Self::Sharpen | Self::Pixelate | Self::LineArt | Self::Ascii | Self::NormalMap | Self::Emboss
             | Self::Glow | Self::Erosion | Self::RgbShift | Self::Glitch | Self::Distort | Self::DepthOfField
             | Self::Frost => C::Neighbourhood,
@@ -407,7 +420,20 @@ impl EffectKind {
 
     /// Effects with no CPU kernel: without a GPU device they change nothing.
     pub fn gpu_only(self) -> bool {
-        matches!(self, EffectKind::Fractal | EffectKind::DepthOfField | EffectKind::Frost)
+        use EffectKind as E;
+        matches!(
+            self,
+            E::Fractal
+                | E::DepthOfField
+                | E::Frost
+                | E::Pixelate
+                | E::HueSat
+                | E::Selective
+                | E::Balance
+                | E::Levels
+                | E::Mono
+                | E::GradientMap
+        )
     }
 
     /// Runs the effect on `w * h` premultiplied pixels and returns the new ones (same size).
@@ -434,18 +460,24 @@ impl EffectKind {
             return px;
         }
         match self {
-            EffectKind::Fractal | EffectKind::DepthOfField | EffectKind::Frost => px,
+            EffectKind::Fractal
+            | EffectKind::DepthOfField
+            | EffectKind::Frost
+            | EffectKind::Pixelate
+            | EffectKind::HueSat
+            | EffectKind::Selective
+            | EffectKind::Balance
+            | EffectKind::Levels
+            | EffectKind::Mono
+            | EffectKind::GradientMap => px,
             EffectKind::Blur => run_blur(p, w, h, px),
             EffectKind::Sharpen => run_sharpen(p, w, h, px),
-            EffectKind::Pixelate => run_pixelate(p, w, h, px),
             EffectKind::Noise => run_noise(p, w, h, px),
-            EffectKind::HueSat => run_huesat(p, w, h, px),
             EffectKind::Brightness => run_bright(p, w, h, px),
             EffectKind::Invert => run_invert(p, w, h, px),
             EffectKind::Threshold => run_threshold(p, w, h, px),
             EffectKind::AlphaThreshold => run_alpha_threshold(p, w, h, px),
             EffectKind::Posterise => run_poster(p, w, h, px),
-            EffectKind::GradientMap => run_gradient(p, w, h, px),
             EffectKind::Palette => run_palette(p, w, h, px),
             EffectKind::Dither => run_dither(p, w, h, px),
             EffectKind::LineArt => run_lineart(p, w, h, px),

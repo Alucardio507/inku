@@ -13,14 +13,15 @@
 //!   * Sharpen and Glow (that blur chain with a per-pixel step before and/or after) and Emboss
 //!     (3 x 3): one neighbourhood kernel. Its divisions by 255 come from a table the CPU worked
 //!     out, since the shader's own division rounds differently now and then.
-//!   * Invert, Brightness/Contrast/Gamma, Posterise, Threshold, Alpha Threshold, Hue/Saturation/Lightness, Gradient
-//!     Map, Vignette, Palette (its colours are still chosen on the CPU) and Noise (the same integer
-//!     hash per pixel, so the grain is identical): one pointwise kernel that reproduces the CPU
-//!     rounding steps (straight/premultiplied conversion in integer maths). Its float maths may
-//!     round a channel one step differently now and then; the tests bound that.
+//!   * Invert, Brightness/Contrast/Gamma, Posterise, Threshold, Alpha Threshold, Vignette,
+//!     Palette (its colours are still chosen on the CPU) and Noise (the same integer hash per
+//!     pixel, so the grain is identical): one pointwise kernel that reproduces the CPU rounding
+//!     steps (straight/premultiplied conversion in integer maths). Its float maths may round a
+//!     channel one step differently now and then; the tests bound that.
 //!
-//!   * Fractal, Depth of field and Frost blur exist only here, with no CPU twin (`only`): the
-//!     CPU path hands their pixels back unchanged.
+//!   * Fractal, Depth of field, Frost blur, Pixelate and the perceptual colour effects (Hue /
+//!     saturation, Selective colour, Colour balance, Levels, Gradient map, Black & white) exist
+//!     only here, with no CPU twin (`only`): the CPU path hands their pixels back unchanged.
 //!
 //!   * ASCII art: a thread per cell averages it, then a thread per pixel picks the cell's glyph and
 //!     draws it, in the same integer maths as `effects::ascii` (so the bytes are identical).
@@ -50,6 +51,8 @@ mod passes;
 mod only;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod colour_tests;
 
 use self::{only::*, passes::*, pipelines::*};
 pub(crate) use self::pipelines::warm_up;
@@ -286,7 +289,8 @@ fn run_mapped(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> O
         Plan::Only(plan) => {
             let bytes = (count as u64).checked_mul(4)?;
             let mips = bytes.checked_mul(2)?; // (all the mip levels: under 4/3 of the layer)
-            if mips > binding_limit || device_bytes(plan.pass, w, h) > MAX_TOTAL_BYTES {
+            let cells = if let Pass::Pixelate(n) = plan.pass { u64::from(n) * 4 } else { 0 };
+            if mips > binding_limit || cells > binding_limit || device_bytes(plan.pass, w, h) > MAX_TOTAL_BYTES {
                 return None;
             }
             let st = staging(&context.device, bytes);
@@ -432,26 +436,6 @@ fn plan_for(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> Opt
                 lut: None,
             })
         }
-        EffectKind::HueSat => Some(Plan::Point {
-            fx: PointParams {
-                head: [5, 0, 0, 0],
-                f0: [p.num("hue") as f32, (p.num("saturation") / 100.0) as f32, (p.num("lightness") / 100.0) as f32, 0.0],
-                f1: [0.0; 4],
-                c0: [0.0; 4],
-                c1: [0.0; 4],
-            },
-            lut: None,
-        }),
-        EffectKind::GradientMap => Some(Plan::Point {
-            fx: PointParams {
-                head: [6, 0, 0, 0],
-                f0: [(p.num("amount") / 100.0) as f32, 0.0, 0.0, 0.0],
-                f1: rgb(p.colour("lights")),
-                c0: rgb(p.colour("shadows")),
-                c1: rgb(p.colour("mids")),
-            },
-            lut: None,
-        }),
         EffectKind::Vignette => {
             let [r, g, b] = p.colour("colour");
             let (cx, cy, half_w, half_h) = crate::effects::vignette_centre(p, w, h);
@@ -528,7 +512,7 @@ fn plan_for(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> Opt
             };
             Some(Plan::Gather { ga, table: Vec::new() })
         }
-        EffectKind::Fractal | EffectKind::DepthOfField | EffectKind::Frost => only::plan(kind, p, w, h).map(Plan::Only),
+        _ if kind.gpu_only() => only::plan(kind, p, w, h, px).map(Plan::Only),
         EffectKind::Erosion => {
             let (passes, rough, strength) = crate::effects::erosion_passes(p);
             Some(Plan::Erosion(passes, rough, strength))

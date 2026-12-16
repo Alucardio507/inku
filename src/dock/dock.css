@@ -407,6 +407,15 @@ button.ink-colour-button, .ink-settings button.ink-colour-button {
 .ink-wheel entry.ink-hex.error, .ink-wheel entry.ink-num.error {
     background: alpha(#e5484d, 0.35);
 }
+.ink-wheel button.ink-dropper {
+    min-width: 32px;
+    min-height: 32px;
+    padding: 0;
+    border-radius: 10px;
+}
+.ink-wheel button.ink-dropper.armed {
+    background: alpha(#4c9aff, 0.45);
+}
 .ink-wheel label.ink-axis {
     font-size: 12px;
     font-weight: 700;

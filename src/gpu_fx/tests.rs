@@ -5,7 +5,7 @@ use super::*;
 use crate::effects::Value;
 
 /// The shared GPU device, or None (no GPU on this machine: the tests skip).
-fn device_ready() -> bool {
+pub(super) fn device_ready() -> bool {
     gpu::initialize_async();
     let started = std::time::Instant::now();
     while !gpu::initialization_finished() && started.elapsed().as_secs() < 20 {
@@ -20,7 +20,7 @@ fn device_ready() -> bool {
 
 /// A test picture: smooth colour ramps, hard edges, and every kind of alpha (0, 255 and in
 /// between), premultiplied.
-fn picture(w: usize, h: usize) -> Vec<u32> {
+pub(super) fn picture(w: usize, h: usize) -> Vec<u32> {
     let mut px = Vec::with_capacity(w * h);
     for y in 0..h {
         for x in 0..w {
@@ -72,7 +72,7 @@ fn agree_at(kind: EffectKind, p: &Params, step: u8, share: f64, w: usize, h: usi
     assert!(differing <= allowed, "{kind:?}: {differing} pixels differ (allowed {allowed})");
 }
 
-fn params(kind: EffectKind, set: &[(&'static str, Value)]) -> Params {
+pub(super) fn params(kind: EffectKind, set: &[(&'static str, Value)]) -> Params {
     let mut p = Params::defaults(kind.params());
     for &(key, value) in set {
         p.set(key, value);
@@ -91,34 +91,31 @@ fn pointwise_colour_effects_match_the_cpu() {
     agree(EffectKind::Threshold, &params(EffectKind::Threshold, &[("softness", Value::Num(20.0))]), 1, 0.001);
     agree(EffectKind::AlphaThreshold, &params(EffectKind::AlphaThreshold, &[]), 0, 0.0);
     agree(EffectKind::AlphaThreshold, &params(EffectKind::AlphaThreshold, &[("remove", Value::Index(1)), ("level", Value::Num(70.0)), ("solid", Value::Flag(true))]), 0, 0.0);
-    agree(EffectKind::HueSat, &params(EffectKind::HueSat, &[("hue", Value::Num(40.0)), ("saturation", Value::Num(-30.0)), ("lightness", Value::Num(15.0))]), 1, 0.001);
 }
 
 #[test]
-fn gradient_map_and_vignette_match_the_cpu() {
+fn vignette_matches_the_cpu() {
     if !device_ready() {
         return;
     }
-    agree(EffectKind::GradientMap, &params(EffectKind::GradientMap, &[]), 1, 0.001);
-    agree(EffectKind::GradientMap, &params(EffectKind::GradientMap, &[("amount", Value::Num(45.0))]), 1, 0.001);
     agree(EffectKind::Vignette, &params(EffectKind::Vignette, &[]), 1, 0.001);
     agree(EffectKind::Vignette, &params(EffectKind::Vignette, &[("colour", Value::Colour([200, 40, 90])), ("softness", Value::Num(0.0)), ("size", Value::Num(35.0))]), 1, 0.001);
     agree(EffectKind::Vignette, &params(EffectKind::Vignette, &[("cx", Value::Num(15.0)), ("cy", Value::Num(80.0))]), 1, 0.001);
 }
 
 /// A GPU-only effect's result (it must not be declined).
-fn gpu_only(kind: EffectKind, p: &Params, w: usize, h: usize, px: Vec<u32>) -> Vec<u32> {
+pub(super) fn gpu_only(kind: EffectKind, p: &Params, w: usize, h: usize, px: Vec<u32>) -> Vec<u32> {
     match try_run(kind, p, w, h, px) {
         Ok(out) => out,
         Err(_) => panic!("{kind:?}: the GPU path declined"),
     }
 }
 
-fn alpha(v: u32) -> u8 {
+pub(super) fn alpha(v: u32) -> u8 {
     v.to_ne_bytes()[3]
 }
 
-fn worst_difference(a: &[u32], b: &[u32]) -> u8 {
+pub(super) fn worst_difference(a: &[u32], b: &[u32]) -> u8 {
     a.iter()
         .zip(b)
         .map(|(x, y)| x.to_ne_bytes().iter().zip(y.to_ne_bytes()).map(|(p, q)| p.abs_diff(q)).max().unwrap_or(0))
@@ -493,6 +490,22 @@ fn effect_timings() {
         (EffectKind::LineArt, params(EffectKind::LineArt, &[])),
         (EffectKind::LineArt, params(EffectKind::LineArt, &[("method", Value::Index(1))])),
     ];
+    // (GPU-only: their time alone.)
+    let only: Vec<(EffectKind, Params)> = vec![
+        (EffectKind::HueSat, params(EffectKind::HueSat, &[("hue", Value::Num(90.0)), ("saturation", Value::Num(30.0))])),
+        (EffectKind::Selective, params(EffectKind::Selective, &[("rest", Value::Index(1))])),
+        (EffectKind::Balance, params(EffectKind::Balance, &[("temperature", Value::Num(40.0))])),
+        (EffectKind::Levels, params(EffectKind::Levels, &[("range", Value::Index(1))])),
+        (EffectKind::GradientMap, params(EffectKind::GradientMap, &[("space", Value::Index(1))])),
+        (EffectKind::Mono, params(EffectKind::Mono, &[])),
+        (EffectKind::Pixelate, params(EffectKind::Pixelate, &[])),
+        (EffectKind::Pixelate, params(EffectKind::Pixelate, &[("shape", Value::Index(1)), ("size", Value::Num(64.0)), ("angle", Value::Num(20.0))])),
+        (EffectKind::Pixelate, params(EffectKind::Pixelate, &[("size", Value::Num(2.0)), ("angle", Value::Num(45.0))])),
+    ];
+    for (kind, p) in only {
+        let gpu = median(&mut || crate::effects::recycle(try_run(kind, &p, w, h, crate::effects::pooled_copy(&px)).expect("GPU path")));
+        eprintln!("{kind:?} {:?}: GPU {gpu:6.1} ms (GPU only)", p.get(kind.params()[0].key));
+    }
     for (kind, p) in cases {
         // (Both get a copy of the input from the pool and hand the output back, as the effect
         // bar does.)
@@ -520,8 +533,6 @@ fn cpu_timings_of_the_rest() {
         ("pixel sort 33deg", EffectKind::PixelSort, params(EffectKind::PixelSort, &[("direction", Value::Num(33.0))])),
         ("pixel sort hue", EffectKind::PixelSort, params(EffectKind::PixelSort, &[("by", Value::Index(1))])),
         ("erosion", EffectKind::Erosion, params(EffectKind::Erosion, &[])),
-        ("pixelate avg", EffectKind::Pixelate, params(EffectKind::Pixelate, &[])),
-        ("pixelate centre", EffectKind::Pixelate, params(EffectKind::Pixelate, &[("mode", Value::Index(1))])),
         ("rgb shift", EffectKind::RgbShift, params(EffectKind::RgbShift, &[])),
         ("rgb shift radial", EffectKind::RgbShift, params(EffectKind::RgbShift, &[("mode", Value::Index(1))])),
         ("distort wave", EffectKind::Distort, params(EffectKind::Distort, &[])),

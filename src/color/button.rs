@@ -9,6 +9,18 @@ pub struct Target {
     pub(super) id: u64,
     pub(super) get: Rc<dyn Fn() -> Rgb>,
     pub(super) set: Rc<dyn Fn(Rgb)>,
+    /// What its owner does around picking it off the canvas with the wheel's eyedropper, if
+    /// anything (an effect shows the original picture meanwhile).
+    pub(super) pick: Option<PickHooks>,
+}
+
+/// What a colour button's owner does around picking its colour off the canvas: `start` before
+/// the click is waited for (an effect shows the original picture, so the colour is the
+/// picture's, not the preview's), `end` once it is over.
+#[derive(Clone)]
+pub struct PickHooks {
+    pub start: Rc<dyn Fn()>,
+    pub end: Rc<dyn Fn()>,
 }
 
 /// A colour setting's button (an effect's colour, the paper colour in Settings): a swatch of the
@@ -24,6 +36,9 @@ pub struct ColourButton {
     /// The wheel hangs beside this widget (the button itself, or what holds it).
     pub(super) anchor: Rc<RefCell<gtk::Widget>>,
     pub(super) side: gtk::PositionType,
+    /// The wheel stays clear of this widget (say, the bar the button is in) when there is room.
+    pub(super) clear: Rc<RefCell<Option<glib::WeakRef<gtk::Widget>>>>,
+    pub(super) pick: Rc<RefCell<Option<PickHooks>>>,
 }
 
 impl ColourButton {
@@ -45,6 +60,8 @@ impl ColourButton {
             changed: Rc::default(),
             anchor: Rc::new(RefCell::new(button.clone().upcast())),
             side,
+            clear: Rc::default(),
+            pick: Rc::default(),
             button,
         };
         me.update_tip();
@@ -76,9 +93,11 @@ impl ColourButton {
                             }
                         }
                     }),
+                    pick: me2.pick.borrow().clone(),
                 };
                 let anchor = me2.anchor.borrow().clone();
-                wheel.open_for(&anchor, me2.side, target);
+                let clear = me2.clear.borrow().as_ref().and_then(|w| w.upgrade());
+                wheel.open_for(&anchor, me2.side, target, clear);
             });
         }
         {
@@ -100,6 +119,17 @@ impl ColourButton {
     /// Hang the wheel beside `widget` instead of the button (say, the panel the button is in).
     pub fn set_anchor(&self, widget: &impl IsA<gtk::Widget>) {
         *self.anchor.borrow_mut() = widget.clone().upcast();
+    }
+
+    /// Keep the wheel clear of `widget` (the panel or bar the button sits in) when it opens, if
+    /// the window has the room.
+    pub fn set_keep_clear(&self, widget: &impl IsA<gtk::Widget>) {
+        *self.clear.borrow_mut() = Some(widget.upcast_ref::<gtk::Widget>().downgrade());
+    }
+
+    /// Run the owner's `hooks` around the wheel's eyedropper picking this colour off the canvas.
+    pub fn set_canvas_pick(&self, hooks: PickHooks) {
+        *self.pick.borrow_mut() = Some(hooks);
     }
 
     pub fn colour(&self) -> Rgb {
@@ -145,6 +175,8 @@ impl ColourButton {
             changed: Rc::downgrade(&self.changed),
             anchor: Rc::downgrade(&self.anchor),
             side: self.side,
+            clear: Rc::downgrade(&self.clear),
+            pick: Rc::downgrade(&self.pick),
         }
     }
 }
@@ -157,6 +189,8 @@ pub(super) struct WeakColourButton {
     pub(super) changed: std::rc::Weak<RefCell<Vec<Box<dyn Fn(Rgb)>>>>,
     pub(super) anchor: std::rc::Weak<RefCell<gtk::Widget>>,
     pub(super) side: gtk::PositionType,
+    pub(super) clear: std::rc::Weak<RefCell<Option<glib::WeakRef<gtk::Widget>>>>,
+    pub(super) pick: std::rc::Weak<RefCell<Option<PickHooks>>>,
 }
 
 impl WeakColourButton {
@@ -169,6 +203,8 @@ impl WeakColourButton {
             changed: self.changed.upgrade()?,
             anchor: self.anchor.upgrade()?,
             side: self.side,
+            clear: self.clear.upgrade()?,
+            pick: self.pick.upgrade()?,
         })
     }
 }

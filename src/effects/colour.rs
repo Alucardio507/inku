@@ -1,13 +1,8 @@
-//! Colour adjustments: hue/saturation, brightness/contrast, invert, threshold, alpha
-//! threshold, posterise, gradient map, and mapping to a palette (fixed or adaptive).
+//! Colour adjustments with a CPU twin: brightness/contrast, invert, threshold, alpha threshold,
+//! posterise, and mapping to a palette (fixed, or adaptive: picked in OKLab). The perceptual
+//! ones (hue/saturation, gradient map and the rest) are GPU-only: `perceptual`.
 
 use super::*;
-
-pub const HUESAT: &[ParamDef] = &[
-    slider("hue", "Hue shift", -180.0, 180.0, 1.0, 0.0, "°"),
-    slider("saturation", "Saturation", -100.0, 100.0, 1.0, 0.0, "%"),
-    slider("lightness", "Lightness", -100.0, 100.0, 1.0, 0.0, "%"),
-];
 
 pub const BRIGHT: &[ParamDef] = &[
     slider("brightness", "Brightness", -100.0, 100.0, 1.0, 0.0, "%"),
@@ -37,13 +32,6 @@ pub const ALPHA_THRESHOLD: &[ParamDef] = &[
 
 pub const POSTER: &[ParamDef] = &[slider("levels", "Levels", 2.0, 32.0, 1.0, 4.0, "")];
 
-pub const GRADIENT: &[ParamDef] = &[
-    colour("shadows", "Shadows", [26, 16, 51]),
-    colour("mids", "Midtones", [214, 69, 107]),
-    colour("lights", "Highlights", [255, 230, 168]),
-    slider("amount", "Amount", 0.0, 100.0, 1.0, 100.0, "%"),
-];
-
 pub(super) const PALETTES: &[&str] =
     &["Adaptive", "Game Boy", "CGA", "PICO-8", "EGA", "Commodore 64", "Sweetie 16", "Black & white"];
 
@@ -52,58 +40,6 @@ pub const PALETTE: &[ParamDef] = &[
     shown_for(slider("count", "Colours", 2.0, 32.0, 1.0, 8.0, ""), "palette", &[0]),
     slider("dither", "Dithering", 0.0, 100.0, 1.0, 0.0, "%"),
 ];
-
-pub(super) fn rgb_to_hsl(c: [f32; 3]) -> (f32, f32, f32) {
-    let (r, g, b) = (c[0], c[1], c[2]);
-    let mx = r.max(g).max(b);
-    let mn = r.min(g).min(b);
-    let l = (mx + mn) / 2.0;
-    let d = mx - mn;
-    if d <= 1e-6 {
-        return (0.0, 0.0, l);
-    }
-    let s = (d / (1.0 - (2.0 * l - 1.0).abs()).max(1e-6)).min(1.0);
-    let h = if mx == r {
-        ((g - b) / d).rem_euclid(6.0)
-    } else if mx == g {
-        (b - r) / d + 2.0
-    } else {
-        (r - g) / d + 4.0
-    };
-    (h * 60.0, s, l)
-}
-
-pub(super) fn hsl_to_rgb(h: f32, s: f32, l: f32) -> [f32; 3] {
-    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
-    let hp = h.rem_euclid(360.0) / 60.0;
-    let x = c * (1.0 - (hp % 2.0 - 1.0).abs());
-    let (r, g, b) = match hp as u32 {
-        0 => (c, x, 0.0),
-        1 => (x, c, 0.0),
-        2 => (0.0, c, x),
-        3 => (0.0, x, c),
-        4 => (x, 0.0, c),
-        _ => (c, 0.0, x),
-    };
-    let m = l - c / 2.0;
-    [r + m, g + m, b + m]
-}
-
-pub fn run_huesat(p: &Params, w: usize, _h: usize, px: Vec<u32>) -> Vec<u32> {
-    let hue = p.num("hue") as f32;
-    let sat = (p.num("saturation") / 100.0) as f32;
-    let light = (p.num("lightness") / 100.0) as f32;
-    each_pixel(px, w, |v| {
-        let (c, a) = to_f(v);
-        if a == 0.0 {
-            return v;
-        }
-        let (h0, s0, l0) = rgb_to_hsl(c);
-        let s1 = (s0 * (1.0 + sat)).clamp(0.0, 1.0);
-        let l1 = if light >= 0.0 { l0 + (1.0 - l0) * light } else { l0 * (1.0 + light) };
-        from_f(hsl_to_rgb(h0 + hue, s1, l1), a)
-    })
-}
 
 pub fn run_bright(p: &Params, w: usize, _h: usize, px: Vec<u32>) -> Vec<u32> {
     let b = (p.num("brightness") / 100.0) as f32;
@@ -187,17 +123,6 @@ pub fn run_poster(p: &Params, w: usize, _h: usize, px: Vec<u32>) -> Vec<u32> {
     })
 }
 
-pub fn run_gradient(p: &Params, w: usize, _h: usize, px: Vec<u32>) -> Vec<u32> {
-    let (sh, mid, hi) = (rgb_f(p.colour("shadows")), rgb_f(p.colour("mids")), rgb_f(p.colour("lights")));
-    let amount = (p.num("amount") / 100.0) as f32;
-    each_pixel(px, w, |v| {
-        let (c, a) = to_f(v);
-        let l = luma_f(c);
-        let g = if l < 0.5 { mix3(sh, mid, l * 2.0) } else { mix3(mid, hi, (l - 0.5) * 2.0) };
-        from_f(mix3(c, g, amount), a)
-    })
-}
-
 pub(super) const EGA: &[[u8; 3]] = &[
     [0, 0, 0], [0, 0, 170], [0, 170, 0], [0, 170, 170], [170, 0, 0], [170, 0, 170], [170, 85, 0], [170, 170, 170],
     [85, 85, 85], [85, 85, 255], [85, 255, 85], [85, 255, 255], [255, 85, 85], [255, 85, 255], [255, 255, 85], [255, 255, 255],
@@ -215,27 +140,29 @@ pub(super) const SWEETIE: &[[u8; 3]] = &[
 
 pub(super) const BLACK_WHITE: &[[u8; 3]] = &[[0, 0, 0], [255, 255, 255]];
 
-/// `k` colours that stand for the image: k-means over a sample of its colours, starting from
-/// colours spread evenly by brightness.
+/// `k` colours that stand for the image: k-means over a sample of its colours in OKLab (so the
+/// colours are spread as the eye tells them apart, not crowded into the greens and darks),
+/// starting from colours spread evenly by lightness.
 pub(super) fn adaptive_palette(px: &[u32], k: usize) -> Vec<[f32; 3]> {
     let stride = (px.len() / 16_384).max(1);
     let mut samples: Vec<[f32; 3]> = Vec::new();
     for &p in px.iter().step_by(stride) {
         let s = straight(p);
         if s[3] > 0 {
-            samples.push([s[0] as f32, s[1] as f32, s[2] as f32]);
+            samples.push(oklab_u8([s[0], s[1], s[2]]));
         }
     }
     if samples.is_empty() {
         return vec![[0.0; 3]; k.max(1)];
     }
-    samples.sort_by(|a, b| (0.3 * a[0] + 0.59 * a[1] + 0.11 * a[2]).total_cmp(&(0.3 * b[0] + 0.59 * b[1] + 0.11 * b[2])));
+    samples.sort_by(|a, b| a[0].total_cmp(&b[0]));
     let k = k.min(samples.len()).max(1);
     let mut centres: Vec<[f32; 3]> = (0..k).map(|i| samples[(i * 2 + 1) * samples.len() / (2 * k)]).collect();
-    for _ in 0..8 {
+    let distance = |a: &[f32; 3], b: &[f32; 3]| (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2);
+    for _ in 0..10 {
         let mut sums = vec![[0f32; 4]; k];
         for s in &samples {
-            let c = nearest(&centres, *s);
+            let c = (0..k).min_by(|&i, &j| distance(&centres[i], s).total_cmp(&distance(&centres[j], s))).unwrap_or(0);
             for i in 0..3 {
                 sums[c][i] += s[i];
             }
@@ -247,7 +174,7 @@ pub(super) fn adaptive_palette(px: &[u32], k: usize) -> Vec<[f32; 3]> {
             }
         }
     }
-    centres
+    centres.iter().map(|&c| oklab_to_u8(c).map(f32::from)).collect()
 }
 
 /// The palette colour nearest to `c` (weighted, as the eye sees differences).

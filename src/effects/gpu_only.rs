@@ -1,5 +1,6 @@
 //! The settings of the effects that exist only on the GPU (`gpu_fx::only`): Fractal, Depth of
-//! field and Frost blur. They have no CPU kernel: without a GPU device they change nothing.
+//! field, Frost blur and Pixelate (the colour ones are in `perceptual`). They have no CPU kernel:
+//! without a GPU device they change nothing.
 
 use super::*;
 
@@ -77,4 +78,15 @@ pub const FROST: &[ParamDef] = &[
     shown_for(slider("spot", "Spot size", 0.0, 100.0, 1.0, 30.0, "%"), "area", &[1, 2]),
     shown_for(slider("edge", "Spot edge", 1.0, 100.0, 1.0, 20.0, "%"), "area", &[1, 2]),
     slider("seed", "Seed", 0.0, 999.0, 1.0, 1.0, ""),
+];
+
+pub const PIXELATE: &[ParamDef] = &[
+    choice("shape", "Shape", &["Squares", "Hexagons", "Diamonds", "Bricks", "Dots"], 0),
+    slider_c("size", "Cell size", 2.0, 256.0, 1.0, 8.0, " px", 0.25),
+    angle("angle", "Grid angle", 0.0),
+    choice("mode", "Colour from", &["The average", "The centre pixel"], 0),
+    shown_for(slider("gap", "Gaps", 0.0, 60.0, 1.0, 0.0, "%"), "shape", &[0, 1, 2, 3]),
+    shown_for(slider("dot", "Dot size", 10.0, 150.0, 1.0, 90.0, "%"), "shape", &[4]),
+    choice("behind", "Between the cells", &["Clear", "The layer", "A colour"], 0),
+    shown_for(colour("gap_colour", "Gap colour", [24, 22, 28]), "behind", &[2]),
 ];
