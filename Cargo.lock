@@ -789,7 +789,7 @@ dependencies = [
 
 [[package]]
 name = "inku"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "bytemuck",
  "gdk4-wayland",
@@ -813,7 +813,7 @@ dependencies = [
 
 [[package]]
 name = "inku-brush"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "bytemuck",
  "inku-core",
@@ -829,7 +829,7 @@ dependencies = [
 
 [[package]]
 name = "inku-compositor"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "ash",
  "bytemuck",
@@ -847,7 +847,7 @@ dependencies = [
 
 [[package]]
 name = "inku-core"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "libc",
  "rayon",
@@ -855,14 +855,14 @@ dependencies = [
 
 [[package]]
 name = "inku-diag"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "log",
 ]
 
 [[package]]
 name = "inku-doc"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "inku-core",
  "inku-diag",
@@ -870,7 +870,7 @@ dependencies = [
 
 [[package]]
 name = "inku-file"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "inku-core",
  "inku-diag",
@@ -880,7 +880,7 @@ dependencies = [
 
 [[package]]
 name = "inku-fx"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "bytemuck",
  "inku-core",
@@ -894,7 +894,7 @@ dependencies = [
 
 [[package]]
 name = "inku-gpu"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "ash",
  "inku-diag",
@@ -904,7 +904,7 @@ dependencies = [
 
 [[package]]
 name = "inku-mip"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "bytemuck",
  "inku-core",
@@ -917,7 +917,7 @@ dependencies = [
 
 [[package]]
 name = "inku-render"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "gtk4",
  "inku-brush",
