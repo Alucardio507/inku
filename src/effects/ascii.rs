@@ -112,127 +112,6 @@ pub(crate) fn ascii_plan(p: &Params) -> AsciiPlan {
     }
 }
 
-/// A cell's average: straight colour and average alpha, packed as `r | g << 8 | b << 16 | a << 24`.
-pub(crate) fn cell_stats(px: &[u32], w: usize, h: usize, plan: &AsciiPlan, cx: usize, cy: usize) -> u32 {
-    let (cw, ch) = (plan.cw as usize, plan.ch as usize);
-    let (x0, y0) = (cx * cw, cy * ch);
-    let (x1, y1) = ((x0 + cw).min(w), (y0 + ch).min(h));
-    let mut s = [0u32; 4];
-    for y in y0..y1 {
-        for &v in &px[y * w + x0..y * w + x1] {
-            let b = v.to_ne_bytes();
-            for k in 0..4 {
-                s[k] += b[k] as u32;
-            }
-        }
-    }
-    let n = ((x1 - x0) * (y1 - y0)) as u32;
-    let a = (s[3] + n / 2) / n;
-    let c = |k: usize| (s[k] * 255 + s[3] / 2).checked_div(s[3]).map_or(0, |v| v.min(255));
-    c(0) | c(1) << 8 | c(2) << 16 | a << 24
-}
-
-/// `luma8` of a packed straight cell.
-fn cell_luma(c: u32) -> u32 {
-    (54 * (c & 255) + 183 * ((c >> 8) & 255) + 18 * ((c >> 16) & 255)) / 255
-}
-
-/// The glyph of cell (`cx`, `cy`) of a `cols` x `rows` grid of `cells`; `None`: an empty cell.
-pub(crate) fn cell_glyph(cells: &[u32], cols: usize, rows: usize, plan: &AsciiPlan, cx: usize, cy: usize) -> Option<u32> {
-    let c = cells[cy * cols + cx];
-    if c >> 24 == 0 {
-        return None;
-    }
-    let mut g = plan.table[cell_luma(c) as usize];
-    if plan.edge2 != u32::MAX {
-        // Sobel over the cells' brightness times their alpha (so outlines against nothing count).
-        let l = |dx: i32, dy: i32| {
-            let x = (cx as i32 + dx).clamp(0, cols as i32 - 1) as usize;
-            let y = (cy as i32 + dy).clamp(0, rows as i32 - 1) as usize;
-            let c = cells[y * cols + x];
-            (cell_luma(c) * (c >> 24) / 255) as i32
-        };
-        let gx = l(1, -1) + 2 * l(1, 0) + l(1, 1) - l(-1, -1) - 2 * l(-1, 0) - l(-1, 1);
-        let gy = l(-1, 1) + 2 * l(0, 1) + l(1, 1) - l(-1, -1) - 2 * l(0, -1) - l(1, -1);
-        if (gx * gx + gy * gy) as u32 >= plan.edge2 {
-            let (ax, ay) = (gx.abs(), gy.abs());
-            let dir = if 5 * ay <= 2 * ax {
-                0
-            } else if 5 * ax <= 2 * ay {
-                1
-            } else if (gx > 0) == (gy > 0) {
-                2
-            } else {
-                3
-            };
-            g = plan.table[256 + dir];
-        }
-    }
-    Some(g)
-}
-
-/// Whether glyph `g` covers column `gx` (0..6), row `gy` (0..8).
-fn ink_at(table: &[u32], g: u32, gx: u32, gy: u32) -> bool {
-    let word = table[FONT_AT + 2 * g as usize + (gy / 4) as usize];
-    (word >> ((gy % 4) * 8 + gx)) & 1 == 1
-}
-
-/// The output pixel at (`x`, `y`) of a cell with average `cell` and glyph `glyph`; `src` is
-/// the original pixel there.
-pub(crate) fn draw_pixel(plan: &AsciiPlan, x: u32, y: u32, cell: u32, glyph: u32, src: u32) -> u32 {
-    let (lx, ly) = (x % plan.cw, y % plan.ch);
-    let (gx, gy) = (lx * 6 / plan.cw, ly * 8 / plan.ch);
-    let on = ink_at(&plan.table, glyph, gx, gy) || (plan.bold && gx > 0 && ink_at(&plan.table, glyph, gx - 1, gy));
-    let a = (cell >> 24) as u8;
-    let rgb = |c: u32| [c as u8, (c >> 8) as u8, (c >> 16) as u8];
-    if on {
-        match plan.ink_mode {
-            0 => premultiply(rgb(cell), a),
-            1 => src,
-            _ => premultiply(plan.ink, a),
-        }
-    } else {
-        match plan.bg_mode {
-            0 => 0,
-            1 => premultiply(plan.paper, a),
-            _ => {
-                let [r, g, b, sa] = src.to_ne_bytes();
-                let d = |v: u8| ((v as u32 * plan.dim + 127) / 255) as u8;
-                u32::from_ne_bytes([d(r), d(g), d(b), sa])
-            }
-        }
-    }
-}
-
-pub fn run_ascii(p: &Params, w: usize, h: usize, px: Vec<u32>) -> Vec<u32> {
-    let plan = ascii_plan(p);
-    let (cols, rows) = (w.div_ceil(plan.cw as usize), h.div_ceil(plan.ch as usize));
-    let mut cells = vec![0u32; cols * rows];
-    par_chunks(&mut cells, cols, |cy, row| {
-        for (cx, c) in row.iter_mut().enumerate() {
-            *c = cell_stats(&px, w, h, &plan, cx, cy);
-        }
-    });
-    let mut glyphs = vec![u32::MAX; cols * rows];
-    par_chunks(&mut glyphs, cols, |cy, row| {
-        for (cx, g) in row.iter_mut().enumerate() {
-            *g = cell_glyph(&cells, cols, rows, &plan, cx, cy).unwrap_or(u32::MAX);
-        }
-    });
-    let mut out = vec![0u32; w * h];
-    let ch = plan.ch as usize;
-    par_chunks(&mut out, w, |y, row| {
-        let cy = y / ch;
-        for (x, o) in row.iter_mut().enumerate() {
-            let cx = x / plan.cw as usize;
-            let g = glyphs[cy * cols + cx];
-            *o = if g == u32::MAX { 0 } else { draw_pixel(&plan, x as u32, y as u32, cells[cy * cols + cx], g, px[y * w + x]) };
-        }
-    });
-    recycle(px);
-    out
-}
-
 // ---- the font --------------------------------------------------------------------------------
 
 /// Glyph `c` as 8 rows of 6 bits (bit = column). Text glyphs are 5 x 7 with a free column and
@@ -300,6 +179,12 @@ fn glyph_rows(c: char) -> [u8; 8] {
 mod tests {
     use super::*;
 
+    /// Whether glyph `g` of a plan's font has ink at (`gx`, `gy`) (as `gpu_fx/ascii_common.wgsl` reads it).
+    fn ink_at(table: &[u32], g: u32, gx: u32, gy: u32) -> bool {
+        let word = table[FONT_AT + 2 * g as usize + (gy / 4) as usize];
+        (word >> ((gy % 4) * 8 + gx)) & 1 == 1
+    }
+
     fn params(set: &[(&'static str, Value)]) -> Params {
         let mut p = Params::defaults(ASCII);
         for &(k, v) in set {
@@ -331,7 +216,7 @@ mod tests {
             }
         }
         let p = params(&[("ink", Value::Index(2)), ("inkc", Value::Colour([255, 0, 0]))]);
-        let out = run_ascii(&p, w, h, px);
+        let out = EffectKind::Ascii.run(&p, w, h, px);
         for y in 0..h {
             for x in 20..w {
                 assert_eq!(out[y * w + x], 0);
@@ -352,17 +237,5 @@ mod tests {
         assert!(!(0..8).any(|y| (0..6).any(|x| ink_at(&plan.table, space, x, y))), "white is blank");
         let flipped = ascii_plan(&params(&[("dense", Value::Index(1))]));
         assert!(!(0..8).any(|y| (0..6).any(|x| ink_at(&flipped.table, flipped.table[0], x, y))), "black is blank");
-    }
-
-    #[test]
-    fn a_vertical_outline_gets_a_bar() {
-        let (w, h) = (60usize, 42usize);
-        let px: Vec<u32> = (0..w * h).map(|i| if i % w < 30 { 0xff00_0000 } else { 0xffff_ffff }).collect();
-        let p = params(&[("edges", Value::Index(2)), ("size", Value::Num(6.0)), ("height", Value::Num(100.0 * 8.0 / 6.0))]);
-        let plan = ascii_plan(&p);
-        let (cols, rows) = (w.div_ceil(6), h.div_ceil(8));
-        let cells: Vec<u32> = (0..cols * rows).map(|i| cell_stats(&px, w, h, &plan, i % cols, i / cols)).collect();
-        assert_eq!(cell_glyph(&cells, cols, rows, &plan, 5, 2), Some(plan.table[256]));
-        assert_eq!(cell_glyph(&cells, cols, rows, &plan, 1, 2), Some(plan.table[0]), "flat areas stay blank");
     }
 }

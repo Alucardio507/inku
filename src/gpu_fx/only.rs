@@ -1,4 +1,4 @@
-//! The effects that exist only on the GPU, with no CPU twin (`EffectKind::gpu_only`; their
+//! The effects written for the GPU alone (`EffectKind::gpu_only`; their
 //! settings are in `effects::gpu_only` and `effects::perceptual`): Fractal, Depth of field,
 //! Frost blur, Pixelate and the perceptual colour effects (`colour.wgsl`: Hue / saturation,
 //! Selective colour, Colour balance, Levels, Gradient map, Black & white). Each is one compute

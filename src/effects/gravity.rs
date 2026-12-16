@@ -89,41 +89,6 @@ impl Fall {
         (self.amount * (1.0 - self.variation * rand)).clamp(0.0, 1.0)
     }
 
-    pub(super) fn is_empty(&self, p: u32) -> bool {
-        let s = straight(p);
-        if s[3] == 0 {
-            return true;
-        }
-        match self.mode {
-            0 => false,
-            1 => {
-                let d = ((s[0] as f32 - self.colour[0] as f32).powi(2)
-                    + (s[1] as f32 - self.colour[1] as f32).powi(2)
-                    + (s[2] as f32 - self.colour[2] as f32).powi(2))
-                .sqrt();
-                d <= self.tolerance
-            }
-            2 => luma8(s) >= self.threshold,
-            _ => luma8(s) <= self.threshold,
-        }
-    }
-}
-
-/// One line of falling pixels. The solid pixels keep their order and settle at the end of the
-/// line (or its start, `toward_start`); how far each goes is its full fall times `amount`. A
-/// pixel further from the ground never falls less than one nearer to it, so none overlap.
-pub(super) fn fall_line(line: usize, inp: &[u32], out: &mut [u32], toward_start: bool, f: &Fall) {
-    let n = inp.len();
-    let k = f.share(line);
-    out.fill(f.fill);
-    let at = |v: usize| if toward_start { n - 1 - v } else { v };
-    let solid: Vec<usize> = (0..n).filter(|&v| !f.is_empty(inp[at(v)])).collect();
-    let m = solid.len();
-    for (j, &v) in solid.iter().enumerate() {
-        let rest = n - m + j; // where it would end up if it fell all the way
-        let fall = (k * (rest - v) as f64).round() as usize;
-        out[at(v + fall)] = inp[at(v)];
-    }
 }
 
 /// What the GPU needs for Gravity (`gpu_fx`), from the same `Fall` the CPU uses.
@@ -155,10 +120,4 @@ pub(crate) fn gravity_plan(p: &Params, w: usize, h: usize) -> GravityPlan {
     // (A tolerance is never negative, so a distance of 0 always counts: `lo` is at least 1.)
     let near = lo.saturating_sub(1);
     GravityPlan { layout, shares, mode: f.mode.min(3) as u32, colour: f.colour, near, threshold: f.threshold, fill: f.fill }
-}
-
-pub(super) fn run_gravity(p: &Params, w: usize, h: usize, px: Vec<u32>) -> Vec<u32> {
-    let fall = Fall::new(p);
-    // The pixels fall toward the end of every line, the lines running the way the wheel points.
-    run_along(&px, w, h, p.num("direction"), |line, i, o| fall_line(line, i, o, false, &fall))
 }

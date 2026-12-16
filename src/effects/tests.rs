@@ -192,15 +192,15 @@ fn alpha_threshold_clears_by_opacity() {
         u32::from_ne_bytes([200, 100, 50, 255]),
     ];
     let below = params(EffectKind::AlphaThreshold, &[("level", Value::Num(50.0))]);
-    assert_eq!(EffectKind::AlphaThreshold.run_cpu(&below, 3, 1, px.clone()), vec![0, px[1], px[2]]);
+    assert_eq!(EffectKind::AlphaThreshold.run(&below, 3, 1, px.clone()), vec![0, px[1], px[2]]);
     let above = params(EffectKind::AlphaThreshold, &[("level", Value::Num(50.0)), ("remove", Value::Index(1))]);
-    assert_eq!(EffectKind::AlphaThreshold.run_cpu(&above, 3, 1, px.clone()), vec![px[0], 0, 0]);
+    assert_eq!(EffectKind::AlphaThreshold.run(&above, 3, 1, px.clone()), vec![px[0], 0, 0]);
     let solid = params(EffectKind::AlphaThreshold, &[("level", Value::Num(50.0)), ("solid", Value::Flag(true))]);
-    let out = EffectKind::AlphaThreshold.run_cpu(&solid, 3, 1, px.clone());
+    let out = EffectKind::AlphaThreshold.run(&solid, 3, 1, px.clone());
     assert_eq!(out, vec![0, u32::from_ne_bytes([128, 64, 0, 255]), px[2]]);
     // Level 0 removing below keeps everything.
     let none = params(EffectKind::AlphaThreshold, &[("level", Value::Num(0.0))]);
-    assert_eq!(EffectKind::AlphaThreshold.run_cpu(&none, 3, 1, px.clone()), px);
+    assert_eq!(EffectKind::AlphaThreshold.run(&none, 3, 1, px.clone()), px);
 }
 
 /// A soft diagonal gradient with sharp-edged squares: something for a codec to get wrong.

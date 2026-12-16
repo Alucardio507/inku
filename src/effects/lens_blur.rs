@@ -1,33 +1,6 @@
 //! Lens blurs: bokeh (a disc or polygon aperture with highlight boost), zoom and spin.
 
-use super::*;
 use std::f32::consts::{PI, TAU};
-
-/// Bokeh: every pixel is the average of a shape (a disc, or a polygon) of samples around it, the
-/// bright ones counting for more, so highlights bloom into the shape.
-pub fn bokeh(src: &[u32], w: usize, h: usize, radius: f64, shape: usize, boost: f64) -> Vec<u32> {
-    let offsets = bokeh_offsets(radius, shape);
-    let boost = bokeh_boost(boost);
-    let mut out = vec![0u32; w * h];
-    par_chunks(&mut out, w, |y, row| {
-        for (x, o) in row.iter_mut().enumerate() {
-            let mut sum = [0f32; 4];
-            let mut total = 0f32;
-            for &(ox, oy) in &offsets {
-                let s = sample(src, w, h, x as f32 + ox, y as f32 + oy);
-                let lum = (0.3 * s[0] + 0.59 * s[1] + 0.11 * s[2]) / 255.0;
-                let wt = 1.0 + boost * lum.powi(4);
-                for c in 0..4 {
-                    sum[c] += s[c] * wt;
-                }
-                total += wt;
-            }
-            let k = 1.0 / total;
-            *o = pack([sum[0] * k, sum[1] * k, sum[2] * k, sum[3] * k]);
-        }
-    });
-    out
-}
 
 /// How much brighter samples count in `bokeh` (shared with the GPU path).
 pub(crate) fn bokeh_boost(boost: f64) -> f32 {
@@ -58,29 +31,6 @@ pub(crate) fn bokeh_offsets(radius: f64, shape: usize) -> Vec<(f32, f32)> {
             (r2 * a.cos() * radius, r2 * a.sin() * radius)
         })
         .collect()
-}
-
-/// Zoom blur (`spin` false: streaks toward the centre) or spin blur (`spin` true: streaks around it).
-pub fn radial_blur(src: &[u32], w: usize, h: usize, amount: f64, spin: bool, cx: f64, cy: f64) -> Vec<u32> {
-    let (cx, cy) = radial_centre(w, h, cx, cy);
-    let steps = radial_steps(w, h, amount, spin);
-    let norm = 1.0 / steps.len() as f32;
-    let mut out = vec![0u32; w * h];
-    par_chunks(&mut out, w, |y, row| {
-        for (x, o) in row.iter_mut().enumerate() {
-            let (vx, vy) = (x as f32 - cx, y as f32 - cy);
-            let mut sum = [0f32; 4];
-            for &(s, c) in &steps {
-                let (sx, sy) = if spin { (cx + vx * c - vy * s, cy + vx * s + vy * c) } else { (cx + vx * s, cy + vy * s) };
-                let s = sample(src, w, h, sx, sy);
-                for c in 0..4 {
-                    sum[c] += s[c];
-                }
-            }
-            *o = pack([sum[0] * norm, sum[1] * norm, sum[2] * norm, sum[3] * norm]);
-        }
-    });
-    out
 }
 
 /// The centre of `radial_blur` in pixels (shared with the GPU path).

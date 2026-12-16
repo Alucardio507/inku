@@ -1,6 +1,5 @@
-//! The settings of the effects that exist only on the GPU (`gpu_fx::only`): Fractal, Depth of
-//! field, Frost blur and Pixelate (the colour ones are in `perceptual`). They have no CPU kernel:
-//! without a GPU device they change nothing.
+//! The settings of the effects written for the GPU alone (`gpu_fx::only`): Fractal, Depth of
+//! field, Frost blur and Pixelate (the colour ones are in `perceptual`).
 
 use super::*;
 

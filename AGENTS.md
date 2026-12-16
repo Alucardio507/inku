@@ -8,11 +8,11 @@ Every hand-written line must change what an agent does; keep each short. No note
 - Before editing, inspect `head -20` for the file's `//!` header; preserve/update it when the file's purpose changes.
 - Files over ~800L: `grep -n "fn name"`, then read a line range. Never cat them.
 - `gtk` tag = needs GTK. Untagged = GTK-free (`gpu*` still need a GPU device). Tests are inline `#[cfg(test)]`, no tests/ dir.
-- Direction: GPU only. New features get no CPU twin. Existing twins are legacy: keep them matching while they exist (tests compare them), and shrink each towards a test reference or remove it when the work allows. Runtime twins: gpu_fx↔effects, gpu_mip↔render::downsample_tile (bit-exact). Brushes have no CPU twin: tests run them on the GPU (software adapter will do). No device = strokes draw nothing.
+- Direction: GPU only. New features get no CPU twin; no device = strokes draw nothing and effects leave the layer as it was. Remaining twin: gpu_mip↔render::downsample_tile (bit-exact, tests compare them); shrink it towards a test reference when the work allows. Effects keep CPU kernels only for what the GPU does not do (`EffectKind::run_cpu`); ordered dither and angled pixel sort exist on both and are compared.
 - WGSL and CSS live in `.wgsl` / `.css` files beside the module that loads them (`src/gpu_fx/*.wgsl` for `gpu_fx/mod.rs`), via `include_str!`; WGSL fragments are concatenated, so each ends with a newline.
 - Build/test: `cargo build`, `cargo test`, `cargo clippy --all-targets` (kept at 0 warnings; dev is opt-level 3). Needs GTK >= 4.16 + libjxl (Nix `flake.nix`).
-- Brush golden failure after an intended pixel change: `INKU_GOLDEN_PNG=dir` writes the pictures to review, then `INKU_BLESS=1 cargo test brush::golden` re-records (exact on the recording GPU, ±3 levels elsewhere). Other test flags: `INKU_SHOWCASE=out.png` (ignored wet showcase test), `INKU_FX_TEST_VERBOSE`.
-- Runtime env (0 = off): `INKU_FX_CPU=1` CPU effects, `INKU_GPU_CANVAS=0` no GPU compositor, `INKU_GPU_STROKES=0` strokes shown via readback, `INKU_GPU_FENCE=0` no dmabuf fence, `INKU_BRUSH_SYNC=1` blocking brush readback, `INKU_FULL_RESIDENCY=0` tiled residency only, `INKU_SHOW_BRUSH_EDITOR=pen:tip` opens the brush editor (tool:page).
+- GPU references, after an intended pixel change: brushes: `INKU_GOLDEN_PNG=dir` writes the pictures to review, then `INKU_BLESS=1 cargo test brush::golden` re-records (exact on the recording GPU, ±3 levels elsewhere). Effects: `INKU_BLESS=1 cargo test gpu_fx::golden` (hashes only; float cases unchecked on other GPUs). Other test flags: `INKU_SHOWCASE=out.png` (ignored wet showcase test).
+- Runtime env (0 = off): `INKU_GPU_CANVAS=0` no GPU compositor, `INKU_GPU_STROKES=0` strokes shown via readback, `INKU_GPU_FENCE=0` no dmabuf fence, `INKU_BRUSH_SYNC=1` blocking brush readback, `INKU_FULL_RESIDENCY=0` tiled residency only, `INKU_SHOW_BRUSH_EDITOR=pen:tip` opens the brush editor (tool:page).
 - Perf/rendering changes: `scripts/bench.sh -b HEAD [scenarios]` (A/B vs HEAD: 3 interleaved pinned runs a side; `-U` capped+uncapped, `-B 'K=V'` A/B an env flag, `-p` plan, `-l` list, `-h` all). Capped runs: always `-c 240` (fullscreen on a 240 Hz monitor; else the window's monitor decides). Real artwork: `-i ~/Wallpapers` (`-c`/`-i` need a base that has them). Prints only the verdict; the rest stays in its session dir (`results.tsv`, `compare.tsv`, `frames/`, shot diffs): grep it, never cat. Details: `head -80 src/bench/mod.rs`.
 - Release: `scripts/release.sh [patch|minor|major|X.Y.Z]` bumps, tags, pushes; CI (`.github/workflows/release.yml`) builds `.#unwrapped`, publishes, writes `release.json`. Never edit `release.json` by hand. Flake builds see only git-tracked files: `git add` new ones.
 - Debug log: Settings > Diagnostic log → `~/.cache/inku/inku.log`.
@@ -113,18 +113,17 @@ doc/stack_history.rs ~300L The stack's undo history: one timeline over every lay
 doc/stack.rs ~750L The layer stack: the layers of a drawing, the active one, and every
 doc/tests.rs ~1200L Tests of the document: painting, undo, layers, lifting, snapshots
 doc/tile.rs ~200L The tiles a layer is made of: their pixels, the render bookkeeping
-effects/ascii.rs ~350L ASCII art: the layer redrawn as a grid of text characters, one per
-effects/blur.rs ~200L Blur: Gaussian (three box passes), motion blur along an angle
-effects/colour.rs ~250L Colour adjustments with a CPU twin: brightness/contrast, invert
+effects/ascii.rs ~250L ASCII art: the layer redrawn as a grid of text characters, one per
+effects/blur.rs ~100L Blur: Gaussian (three box passes), motion blur along an angle
+effects/colour.rs ~100L The settings of the colour adjustments: brightness/contrast, invert
 effects/dither.rs ~650L Dithering: quantising to levels or a palette, error diffusion
-effects/erosion.rs ~250L Erosion and dilation: each pass takes the darkest or lightest (or most
-effects/filters.rs ~400L Filters: sharpen, noise, vignette, emboss, glow, RGB shift, glitch
-effects/gpu_only.rs ~100L The settings of the effects that exist only on the GPU
-effects/gravity.rs ~150L Pixel gravity: pixels fall in a direction until they land on others
+effects/erosion.rs ~100L Erosion and dilation: each pass takes the darkest or lightest (or most
+effects/filters.rs ~150L Filters: sharpen, noise, vignette, emboss, glow, RGB shift, glitch
+effects/gpu_only.rs ~100L The settings of the effects written for the GPU alone (`gpu_fx::only`)
+effects/gravity.rs ~100L Pixel gravity: pixels fall in a direction until they land on others
 effects/jxl.rs ~150L JPEG XL compression as an effect: the layer really goes through lossy
-effects/lens_blur.rs ~100L Lens blurs: bokeh (a disc or polygon aperture with highlight boost)
-effects/maps.rs ~150L Float maps shared by the effects: pixels to and from floats, per-pixel
-effects/mod.rs ~650L Layer effects: blurs, colour adjustments (perceptual, in OKLCH), tone
+effects/lens_blur.rs ~50L Lens blurs: bokeh (a disc or polygon aperture with highlight boost)
+effects/mod.rs ~600L Layer effects: blurs, colour adjustments (perceptual, in OKLCH), tone
 effects/params.rs ~50L Short ways to write an effect's settings (`slider`, `choice`, `toggle`
 effects/perceptual.rs ~200L The colour effects worked in OKLab / OKLCH, on the GPU only
 effects/sort.rs ~200L Pixel sorting: runs of pixels along rows or columns, sorted
@@ -142,12 +141,13 @@ gpu_canvas/reduce.rs ~250L gtk Work on resident tiles GPU to GPU: reducing a zoo
 gpu_canvas/selection.rs ~600L gtk The selection overlay, drawn by a shader: the glint over what
 gpu_canvas/target.rs ~600L gtk The images GTK shows: dmabuf-exportable Vulkan images allocated
 gpu_canvas/tests.rs ~750L gtk Tests of the GPU canvas, and the shared test canvas other modules'
-gpu_fx/colour_tests.rs ~300L Tests of the GPU-only colour effects (`colour.wgsl`) and Pixelate
-gpu_fx/mod.rs ~600L Layer effects on the GPU
-gpu_fx/only.rs ~350L The effects that exist only on the GPU, with no CPU twin
+gpu_fx/colour_tests.rs ~300L Tests of the perceptual colour effects (`colour.wgsl`) and Pixelate
+gpu_fx/golden.rs ~200L The layer effects' reference: what the GPU drew, kept as one hash per
+gpu_fx/mod.rs ~600L Layer effects on the GPU: where every effect runs, except the few
+gpu_fx/only.rs ~350L The effects written for the GPU alone (`EffectKind::gpu_only`; their
 gpu_fx/passes.rs ~550L The GPU passes of each effect family (blur chains, pointwise
 gpu_fx/pipelines.rs ~300L The effect shaders assembled from their WGSL fragments, their compute
-gpu_fx/tests.rs ~550L Tests of the GPU effects: each against its CPU reference
+gpu_fx/tests.rs ~300L Tests of the GPU effects beyond their reference hashes (`golden`)
 gpu_mip.rs ~650L The canvas mip filters on the GPU: zoomed-out tiles reduced
 gpu.rs ~250L The shared compute device: one wgpu device and queue for the whole app
 gpu_util.rs ~50L Small wgpu builders shared by every GPU module: a compute pipeline

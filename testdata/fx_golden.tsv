@@ -1,0 +1,94 @@
+# Layer effect hashes (see src/gpu_fx/golden.rs), recorded on: AMD Radeon RX 9070 XT (RADV GFX1201) (Vulkan)
+# Re-record: INKU_BLESS=1 cargo test gpu_fx::golden
+Invert amount=63	d7e344dd04a24a1e	float
+Brightness brightness=12 contrast=30 gamma=1.4	b3f1af5db2d74dd4	float
+Posterise levels=5	e5fe60f80ea56d08	float
+Threshold softness=20	a03dbabac61dcab1	float
+AlphaThreshold	71a320d9b4065f86	exact
+AlphaThreshold remove=#1 level=70 solid=true	09832154097b409d	exact
+Vignette	b1f6dfc64d3d0aa8	float
+Vignette colour=c8285a softness=0 size=35	2e06e005ff165fcd	float
+Vignette cx=15 cy=80	b02d4daeff71be1c	float
+Noise	d47a972cd929a7f2	float
+Noise mono=false size=3 seed=417 amount=80	7c15a53c9f99c4cd	float
+Palette count=12 dither=30	ce82224021758fea	float
+Sharpen	52ba5b41b7a48de5	float
+Sharpen amount=250 radius=6	81eced3ffbae0849	float
+Glow	30a466f020ae5f97	float
+Glow radius=40 threshold=20 intensity=180	ab8a42e5b0a56c94	float
+Emboss	4206b3bbad10af18	float
+Emboss light=20 depth=13 colours=#1	a47a32823cde9095	float
+NormalMap	fc384516eacb669b	float
+NormalMap smooth=4 source=#4 invert=true flip=true	9d0411a6007acc05	float
+LineArt	620b5767ec71bf2c	float
+LineArt smooth=0 thickness=3 clear=true	3c0efcab1d28304c	float
+LineArt method=#1 ink=1428a0	d9e81cf504bca3a5	float
+Blur technique=#3 angle=33 radius=9	e7a2a49622be595b	float
+Blur technique=#4	4f1f4a3f32c6d202	float
+Blur technique=#4 shape=#1 boost=80	89b049efb343cf42	float
+Blur technique=#5 radius=40	67c14957146e13ac	float
+Blur technique=#6 radius=40 cx=30	0eafc2a310ce19e1	float
+RgbShift angle=20	e4c403ae18e65e7a	float
+RgbShift mode=#1 amount=25	0223d54969ff4c1a	float
+RgbShift mode=#1 amount=25 cx=20 cy=75	c97eb03e9dcaf2a9	float
+Erosion strength=45	8ab1e8b1ffa34420	float
+Ascii edges=#1 ink=#1 background=#2 size=7 bold=true	d6e4b0698839338a	exact
+Ascii edges=#2 ink=#2 background=#1 dense=#1 height=235	57cd86d4340c7f62	exact
+Ascii size=64 contrast=250 brightness=-30	eb6e00b304f070ca	exact
+Gravity empty=#1 tolerance=35 direction=201	67c51ff6ac7dc44a	exact
+Gravity empty=#2 threshold=40	b4a908217d091ce7	exact
+Gravity empty=#3 threshold=60 direction=45	dc57e59a81a44a9f	exact
+Blur technique=#0 radius=3	b3c9b3d79ffea2e3	float
+Blur technique=#0 radius=11.5	6baf63082b09f78b	float
+Blur technique=#1 radius=6	9cd24d40c04ac5aa	float
+Blur technique=#2 radius=9	92fb3e1e24de4749	float
+Blur technique=#1 radius=150	76eb087d13eae4ab	float
+Blur technique=#0 radius=3 1x1	4acb077f9bcd78b1	float
+Blur technique=#1 radius=150 1x1	4acb077f9bcd78b1	float
+Invert 1x1	984176653d4388f8	float
+Blur technique=#0 radius=3 7x3	5ac1f8cf5d24a58e	float
+Blur technique=#1 radius=150 7x3	0536ae23fcbcad87	float
+Invert 7x3	66cd8e56f24c431f	float
+Blur technique=#0 radius=3 300x20	e08d538c3c16a1f3	float
+Blur technique=#1 radius=150 300x20	a3af7f730fd38173	float
+Invert 300x20	a4b832e48d55614f	float
+Blur technique=#0 radius=3 20x300	cb35c6be9b48c40d	float
+Blur technique=#1 radius=150 20x300	350dd6e9eb042688	float
+Invert 20x300	5726e4c48c243b9a	float
+Distort kind=#0 angle=25	b2c12b9618834489	float
+Distort kind=#1 angle=25	64706a6070f4d84c	float
+Distort kind=#2 angle=25	cc8dc2666a779d7f	float
+Distort kind=#3 angle=25	b5be0f0f5312f72c	float
+Palette palette=#1 dither=0	025ab17afffef17d	exact
+Palette palette=#3 dither=40	6816717df88e39d3	exact
+Palette palette=#6 dither=100	83dc5faf65fe8aab	exact
+Palette palette=#7 dither=0	d095e881a6214665	exact
+Ascii charset=#0	1294c025953fb9b5	exact
+Ascii charset=#1	97f2f01cab9284d5	exact
+Ascii charset=#2	0b84a32f257de83f	exact
+Ascii charset=#3	a394eaefc78cf759	exact
+Ascii charset=#4	e1d879e706e6db5c	exact
+Erosion object=#0 operation=#0	ebb25c346cb1bada	exact
+Erosion object=#0 operation=#1	5cef9a558ff61f83	exact
+Erosion object=#0 operation=#2	0b1fc0bfc293e1cb	exact
+Erosion object=#0 operation=#3	af31d15a6eed0ebc	exact
+Erosion object=#1 operation=#0	5cef9a558ff61f83	exact
+Erosion object=#1 operation=#1	ebb25c346cb1bada	exact
+Erosion object=#1 operation=#2	af31d15a6eed0ebc	exact
+Erosion object=#1 operation=#3	0b1fc0bfc293e1cb	exact
+Erosion object=#2 operation=#0	883b0a60997eea89	exact
+Erosion object=#2 operation=#1	0f45c5896cc7973a	exact
+Erosion object=#2 operation=#2	5a27091ef8ff9b48	exact
+Erosion object=#2 operation=#3	2eb791e002303b65	exact
+Erosion shape=#0 radius=4 roughness=30	8d0228d78d7dd0be	exact
+Erosion shape=#1 radius=4 roughness=30	7d60eff5b45c67ae	exact
+Erosion shape=#2 radius=4 roughness=30	c351e151a67fca23	exact
+Erosion shape=#3 radius=4 roughness=30	627b00114b5f80c2	exact
+Erosion shape=#4 radius=4 roughness=30	b4346c5656884714	exact
+Gravity direction=270 amount=53 variation=40	73f6aa0f1c787584	exact
+Gravity direction=0 amount=53 variation=40	3cb1f0b4dc29a724	exact
+Gravity direction=90 amount=53 variation=40	305c5bf2d206a3bc	exact
+Gravity direction=180 amount=53 variation=40	3ee7042d0c94ae24	exact
+Gravity direction=67 amount=53 variation=40	6ed7bc79a61a3c90	exact
+Gravity direction=134 amount=53 variation=40	5ccdc8d55dfbc804	exact
+Gravity direction=333 amount=53 variation=40	601ecb087646c674	exact

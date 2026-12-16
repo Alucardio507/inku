@@ -1,6 +1,6 @@
-//! Colour adjustments with a CPU twin: brightness/contrast, invert, threshold, alpha threshold,
-//! posterise, and mapping to a palette (fixed, or adaptive: picked in OKLab). The perceptual
-//! ones (hue/saturation, gradient map and the rest) are GPU-only: `perceptual`.
+//! The settings of the colour adjustments: brightness/contrast, invert, threshold, alpha
+//! threshold, posterise, and mapping to a palette (fixed, or adaptive: its colours picked here,
+//! in OKLab). The perceptual ones (hue/saturation, gradient map and the rest): `perceptual`.
 
 use super::*;
 
@@ -41,86 +41,10 @@ pub const PALETTE: &[ParamDef] = &[
     slider("dither", "Dithering", 0.0, 100.0, 1.0, 0.0, "%"),
 ];
 
-pub fn run_bright(p: &Params, w: usize, _h: usize, px: Vec<u32>) -> Vec<u32> {
-    let b = (p.num("brightness") / 100.0) as f32;
-    let c = ((p.num("contrast") / 100.0) as f32).clamp(-0.99, 0.99);
-    let inv_gamma = 1.0 / (p.num("gamma") as f32).max(0.05);
-    let factor = ((c + 1.0) * std::f32::consts::FRAC_PI_4).tan();
-    let mut lut = [0f32; 256];
-    for (i, v) in lut.iter_mut().enumerate() {
-        let x = (i as f32 / 255.0).powf(inv_gamma);
-        *v = ((x - 0.5) * factor + 0.5 + b).clamp(0.0, 1.0);
-    }
-    each_pixel(px, w, |v| {
-        let s = straight(v);
-        if s[3] == 0 {
-            return v;
-        }
-        premultiply([(lut[s[0] as usize] * 255.0).round() as u8, (lut[s[1] as usize] * 255.0).round() as u8, (lut[s[2] as usize] * 255.0).round() as u8], s[3])
-    })
-}
-
-pub fn run_invert(p: &Params, w: usize, _h: usize, px: Vec<u32>) -> Vec<u32> {
-    let amount = (p.num("amount") / 100.0) as f32;
-    let on = [p.flag("red"), p.flag("green"), p.flag("blue")];
-    // Straight "255 - c" is `alpha - c` on premultiplied bytes: exact, and its own inverse, so
-    // inverting twice at 100% restores the picture bit for bit. (GPU twin: `gpu_fx` mode 1.)
-    each_pixel(px, w, |v| {
-        let mut bytes = v.to_ne_bytes();
-        let a = bytes[3] as f32;
-        for i in 0..3 {
-            if on[i] {
-                let c = bytes[i] as f32;
-                bytes[i] = (c + (a - 2.0 * c) * amount).round().clamp(0.0, a) as u8;
-            }
-        }
-        u32::from_ne_bytes(bytes)
-    })
-}
-
-pub fn run_threshold(p: &Params, w: usize, _h: usize, px: Vec<u32>) -> Vec<u32> {
-    let level = (p.num("level") / 100.0) as f32;
-    let soft = (p.num("softness") / 100.0) as f32 * 0.5;
-    let (dark, light) = (rgb_f(p.colour("dark")), rgb_f(p.colour("light")));
-    each_pixel(px, w, |v| {
-        let (c, a) = to_f(v);
-        let l = luma_f(c);
-        let t = if soft <= 0.0 { if l >= level { 1.0 } else { 0.0 } } else { smoothstep(level - soft, level + soft, l) };
-        from_f(mix3(dark, light, t), a)
-    })
-}
-
 /// The alpha byte an alpha threshold compares against, and whether pixels above it go (`true`)
 /// rather than those below. A pixel exactly at the level stays.
 pub(crate) fn alpha_threshold(p: &Params) -> (u8, bool) {
     ((p.num("level") * 2.55).round().clamp(0.0, 255.0) as u8, p.index("remove") == 1)
-}
-
-/// Clears every pixel whose alpha is below (or above) the level; with `solid` the pixels kept
-/// become fully opaque in their own colour.
-pub fn run_alpha_threshold(p: &Params, w: usize, _h: usize, px: Vec<u32>) -> Vec<u32> {
-    let (level, above) = alpha_threshold(p);
-    let solid = p.flag("solid");
-    each_pixel(px, w, |v| {
-        let a = (v >> 24) as u8;
-        let gone = if above { a > level } else { a < level };
-        if gone {
-            0
-        } else if solid && a != 0 {
-            let s = straight(v);
-            u32::from_ne_bytes([s[0], s[1], s[2], 255])
-        } else {
-            v
-        }
-    })
-}
-
-pub fn run_poster(p: &Params, w: usize, _h: usize, px: Vec<u32>) -> Vec<u32> {
-    let n = (p.num("levels").round() as f32).max(2.0) - 1.0;
-    each_pixel(px, w, |v| {
-        let (c, a) = to_f(v);
-        from_f([(c[0] * n).round() / n, (c[1] * n).round() / n, (c[2] * n).round() / n], a)
-    })
 }
 
 pub(super) const EGA: &[[u8; 3]] = &[
@@ -177,18 +101,6 @@ pub(super) fn adaptive_palette(px: &[u32], k: usize) -> Vec<[f32; 3]> {
     centres.iter().map(|&c| oklab_to_u8(c).map(f32::from)).collect()
 }
 
-/// The palette colour nearest to `c` (weighted, as the eye sees differences).
-pub(super) fn nearest(palette: &[[f32; 3]], c: [f32; 3]) -> usize {
-    let mut best = (0usize, f32::MAX);
-    for (i, q) in palette.iter().enumerate() {
-        let d = 2.0 * (q[0] - c[0]).powi(2) + 4.0 * (q[1] - c[1]).powi(2) + 3.0 * (q[2] - c[2]).powi(2);
-        if d < best.1 {
-            best = (i, d);
-        }
-    }
-    best.0
-}
-
 /// The colours the Palette effect maps to (0..255 each): a fixed palette, or `count` colours
 /// picked from the image. (Shared with the GPU path, which only does the per-pixel part.)
 pub(crate) fn palette_colours(p: &Params, px: &[u32]) -> Vec<[f32; 3]> {
@@ -203,24 +115,4 @@ pub(crate) fn palette_colours(p: &Params, px: &[u32]) -> Vec<[f32; 3]> {
         7 => fixed(BLACK_WHITE),
         _ => adaptive_palette(px, p.num("count").round().max(2.0) as usize),
     }
-}
-
-pub fn run_palette(p: &Params, w: usize, _h: usize, px: Vec<u32>) -> Vec<u32> {
-    let palette = palette_colours(p, &px);
-    let spread = (p.num("dither") / 100.0) as f32 * 64.0;
-    let bayer = bayer_matrix(4);
-    let mut out = px.clone();
-    par_chunks(&mut out, w, |y, row| {
-        for (x, o) in row.iter_mut().enumerate() {
-            let s = straight(px[y * w + x]);
-            if s[3] == 0 {
-                continue;
-            }
-            let bias = (bayer[(y % 4) * 4 + x % 4] - 0.5) * spread;
-            let c = [s[0] as f32 + bias, s[1] as f32 + bias, s[2] as f32 + bias];
-            let q = palette[nearest(&palette, c)];
-            *o = premultiply([q[0].round() as u8, q[1].round() as u8, q[2].round() as u8], s[3]);
-        }
-    });
-    out
 }

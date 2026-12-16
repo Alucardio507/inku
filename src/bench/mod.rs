@@ -12,8 +12,8 @@
 //!   INKU_BENCH_COMPARE=[base,]new            (compare result dirs, no window; see bench_stats.rs)
 //! An unknown scenario name exits 2 with a suggestion (never a silent normal start).
 //!
-//! Groups: `quick`, `full`, `io` (file save/open), `fx` (one effect's preview per scenario;
-//! `INKU_FX_CPU=1` runs the effects on the CPU, for a before/after), `shots` (canvas pixels to `INKU_BENCH_SHOTS`
+//! Groups: `quick`, `full`, `io` (file save/open), `fx` (one effect's preview per scenario),
+//! `shots` (canvas pixels to `INKU_BENCH_SHOTS`
 //! to compare renderers), `ui` (popovers opened/closed by script; each step is captured from the
 //! real compositor with `spectacle` into `INKU_BENCH_SHOTS`, default `~/.cache/inku/shots`, so
 //! surface/compositing bugs a widget snapshot cannot see show up; the report lists the files).

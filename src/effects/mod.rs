@@ -8,20 +8,18 @@
 //!
 //! Each effect describes its settings declaratively (`ParamDef`: sliders, choices, switches and
 //! colours). `effects_ui` builds the same standard pop-up from that description for every
-//! effect, so a new effect is: a list of `ParamDef`s, a `run_*` function and one line in
-//! `EffectKind`. A setting can be shown only while a choice has certain values (`when`).
+//! effect, so a new effect is: a list of `ParamDef`s, one line in `EffectKind` and its GPU
+//! kernel (`gpu_fx`). A setting can be shown only while a choice has certain values (`when`).
 //!
-//! All the heavy loops run on every core (rows, or bands of columns, are handed out one by one),
-//! except error-diffusion dithering, which is sequential by nature.
-//!
-//! Some effects exist only on the GPU (`EffectKind::gpu_only`: Fractal, Depth of field, Frost
-//! blur, Pixelate and the perceptual colour effects): only their settings live here (`gpu_only`,
-//! `perceptual`), their kernels in `gpu_fx::only`.
+//! Effects run on the GPU (`gpu_fx`). This module holds their settings and what the GPU is
+//! handed besides the pixels (plans, tables, font, palettes), plus the few CPU kernels the GPU
+//! does not replace (`EffectKind::run_cpu`: JPEG XL, Glitch, error-diffusion and other CPU-only
+//! dithering, pixel sorting along rows or columns), which run on every core.
 //!
 //! Files: the settings model, `EffectKind` and shared pixel helpers here; one file per effect
 //! family (`blur`, `lens_blur`, `dither`, `sort`, `gravity`, `erosion`, `ascii`, `colour`,
-//! `perceptual`, `filters`, `jxl`, `gpu_only`); `params` (setting builders), `maps` (float maps),
-//! `walker` (lines at any angle).
+//! `perceptual`, `filters`, `jxl`, `gpu_only`); `params` (setting builders), `walker` (lines at
+//! any angle).
 
 use crate::compute::par_chunks;
 
@@ -37,7 +35,6 @@ mod filters;
 mod lens_blur;
 mod jxl;
 mod gpu_only;
-mod maps;
 mod params;
 mod walker;
 #[cfg(test)]
@@ -46,9 +43,6 @@ mod tests;
 pub(crate) use self::{blur::*, dither::*, erosion::*, gravity::*, sort::*};
 pub(crate) use ascii::{AsciiPlan, FONT_AT, ascii_plan};
 pub(crate) use self::{colour::*, filters::*, gpu_only::*, jxl::*, lens_blur::*, params::*, perceptual::*, walker::*};
-use self::maps::*;
-#[cfg(test)]
-pub(crate) use self::maps::tests_gauss_f32;
 
 // ---- settings ------------------------------------------------------------------------------
 
@@ -418,7 +412,8 @@ impl EffectKind {
         }
     }
 
-    /// Effects with no CPU kernel: without a GPU device they change nothing.
+    /// The effects whose kernels were written for the GPU alone (`gpu_fx::only`), with settings
+    /// of their own here (`gpu_only`, `perceptual`).
     pub fn gpu_only(self) -> bool {
         use EffectKind as E;
         matches!(
@@ -436,63 +431,37 @@ impl EffectKind {
         )
     }
 
-    /// Runs the effect on `w * h` premultiplied pixels and returns the new ones (same size).
+    /// Runs the effect on `w * h` premultiplied pixels and returns the new ones (same size): on
+    /// the GPU (`gpu_fx`), except what only the CPU does (`run_cpu`). Without a device, or if it
+    /// fails, every other effect leaves the layer unchanged (as strokes draw nothing).
     pub fn run(self, p: &Params, w: usize, h: usize, px: Vec<u32>) -> Vec<u32> {
         if w == 0 || h == 0 || px.len() != w * h {
             return px;
         }
-        // GPU path (`gpu_fx`); `Err` hands the pixels back for the CPU kernel.
-        match crate::gpu_fx::try_run(self, p, w, h, px) {
+        let px = match crate::gpu_fx::try_run(self, p, w, h, px) {
+            Ok(out) => return out,
+            Err(px) => px,
+        };
+        match self.run_cpu(p, w, h, px) {
             Ok(out) => out,
             Err(px) => {
-                if self.gpu_only() {
-                    crate::log::warn(format!("{}: no GPU for this effect; the layer is unchanged", self.name()));
-                }
-                self.run_cpu(p, w, h, px)
+                crate::log::warn(format!("{}: no GPU for this effect; the layer is unchanged", self.name()));
+                px
             }
         }
     }
 
-    /// The reference implementation on the CPU (`run` without the GPU path). GPU-only effects
-    /// (`gpu_only`) hand the pixels back unchanged.
-    pub(crate) fn run_cpu(self, p: &Params, w: usize, h: usize, px: Vec<u32>) -> Vec<u32> {
-        if w == 0 || h == 0 || px.len() != w * h {
-            return px;
-        }
+    /// The effects and settings the GPU does not do: JPEG XL (libjxl), Glitch, dithering (error
+    /// diffusion, halftone, big pixels and dithered transparency; the ordered patterns run on the
+    /// GPU) and pixel sorting straight along rows or columns (faster here). Any other effect
+    /// hands the pixels back (`Err`).
+    pub(crate) fn run_cpu(self, p: &Params, w: usize, h: usize, px: Vec<u32>) -> Result<Vec<u32>, Vec<u32>> {
         match self {
-            EffectKind::Fractal
-            | EffectKind::DepthOfField
-            | EffectKind::Frost
-            | EffectKind::Pixelate
-            | EffectKind::HueSat
-            | EffectKind::Selective
-            | EffectKind::Balance
-            | EffectKind::Levels
-            | EffectKind::Mono
-            | EffectKind::GradientMap => px,
-            EffectKind::Blur => run_blur(p, w, h, px),
-            EffectKind::Sharpen => run_sharpen(p, w, h, px),
-            EffectKind::Noise => run_noise(p, w, h, px),
-            EffectKind::Brightness => run_bright(p, w, h, px),
-            EffectKind::Invert => run_invert(p, w, h, px),
-            EffectKind::Threshold => run_threshold(p, w, h, px),
-            EffectKind::AlphaThreshold => run_alpha_threshold(p, w, h, px),
-            EffectKind::Posterise => run_poster(p, w, h, px),
-            EffectKind::Palette => run_palette(p, w, h, px),
-            EffectKind::Dither => run_dither(p, w, h, px),
-            EffectKind::LineArt => run_lineart(p, w, h, px),
-            EffectKind::Ascii => ascii::run_ascii(p, w, h, px),
-            EffectKind::NormalMap => run_normal(p, w, h, px),
-            EffectKind::Emboss => run_emboss(p, w, h, px),
-            EffectKind::Glow => run_glow(p, w, h, px),
-            EffectKind::Vignette => run_vignette(p, w, h, px),
-            EffectKind::Erosion => run_erosion(p, w, h, px),
-            EffectKind::PixelSort => run_sort(p, w, h, px),
-            EffectKind::Gravity => run_gravity(p, w, h, px),
-            EffectKind::RgbShift => run_rgbshift(p, w, h, px),
-            EffectKind::Glitch => run_glitch(p, w, h, px),
-            EffectKind::Jxl => run_jxl(p, w, h, px),
-            EffectKind::Distort => run_distort(p, w, h, px),
+            EffectKind::Jxl => Ok(run_jxl(p, w, h, px)),
+            EffectKind::Glitch => Ok(run_glitch(p, w, h, px)),
+            EffectKind::Dither => Ok(run_dither(p, w, h, px)),
+            EffectKind::PixelSort => Ok(run_sort(p, w, h, px)),
+            _ => Err(px),
         }
     }
 }
@@ -587,17 +556,6 @@ fn premultiply(c: [u8; 3], a: u8) -> u32 {
     u32::from_ne_bytes([m(c[0]), m(c[1]), m(c[2]), a])
 }
 
-fn lerp_pixel(a: u32, b: u32, t: f32) -> u32 {
-    let (x, y) = (a.to_ne_bytes(), b.to_ne_bytes());
-    let mut o = [0u8; 4];
-    for i in 0..4 {
-        o[i] = (x[i] as f32 + (y[i] as f32 - x[i] as f32) * t).round().clamp(0.0, 255.0) as u8;
-    }
-    // (A mix of two valid premultiplied pixels is one; this only guards the rounding.)
-    let a = o[3];
-    u32::from_ne_bytes([o[0].min(a), o[1].min(a), o[2].min(a), a])
-}
-
 // ---- pixel buffer pool ---------------------------------------------------------------------------
 
 /// Whole-layer pixel buffers handed back after a preview was shown, for the next preview's copy
@@ -647,14 +605,3 @@ pub(crate) fn clear_pool() {
 }
 
 // ---- blur ----------------------------------------------------------------------------------------
-
-fn unpack(p: u32) -> [f32; 4] {
-    let [r, g, b, a] = p.to_ne_bytes();
-    [r as f32, g as f32, b as f32, a as f32]
-}
-
-fn pack(v: [f32; 4]) -> u32 {
-    let q = |x: f32| x.round().clamp(0.0, 255.0) as u8;
-    let a = q(v[3]);
-    u32::from_ne_bytes([q(v[0]).min(a), q(v[1]).min(a), q(v[2]).min(a), a])
-}

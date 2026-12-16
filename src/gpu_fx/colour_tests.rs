@@ -1,5 +1,5 @@
-//! Tests of the GPU-only colour effects (`colour.wgsl`) and Pixelate (`pixel_*.wgsl`), by what
-//! they must do: they have no CPU twin to compare with.
+//! Tests of the perceptual colour effects (`colour.wgsl`) and Pixelate (`pixel_*.wgsl`), by what
+//! they must do.
 
 use super::tests::{device_ready, gpu_only, params, picture, worst_difference};
 use super::*;

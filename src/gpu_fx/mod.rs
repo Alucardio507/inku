@@ -1,40 +1,33 @@
-//! Layer effects on the GPU.
+//! Layer effects on the GPU: where every effect runs, except the few that only the CPU does
+//! (`effects::EffectKind::run_cpu`). Pixels are premultiplied RGBA, one `u32` each.
 //!
-//! `effects::EffectKind::run` is the reference implementation of every effect (premultiplied RGBA,
-//! one `u32` per pixel). This module is an optional fast path in front of it for the effects that
-//! map well onto a GPU:
-//!
-//!   * Blur (Gaussian, Box, Triangle, and straight horizontal/vertical Motion): the same chain of
-//!     box blurs as the CPU code. Rows: a workgroup per 256 pixels, its window in shared memory;
-//!     columns (and very wide rows): a thread per column segment with a sliding window. Between
-//!     boxes the pixels stay on the device as 32-bit floats (16 bytes per pixel) and are rounded
-//!     back to bytes after each axis, exactly where `blur_line` rounds, so a chain of three boxes
-//!     per axis costs one upload and one readback in total.
+//!   * Blur (Gaussian, Box, Triangle, and straight horizontal/vertical Motion): a chain of box
+//!     blurs. Rows: a workgroup per 256 pixels, its window in shared memory; columns (and very
+//!     wide rows): a thread per column segment with a sliding window. Between boxes the pixels
+//!     stay on the device as 32-bit floats (16 bytes per pixel) and are rounded back to bytes
+//!     after each axis, so a chain of three boxes per axis costs one upload and one readback.
 //!   * Sharpen and Glow (that blur chain with a per-pixel step before and/or after) and Emboss
-//!     (3 x 3): one neighbourhood kernel. Its divisions by 255 come from a table the CPU worked
-//!     out, since the shader's own division rounds differently now and then.
+//!     (3 x 3): one neighbourhood kernel. Its divisions by 255 come from a table worked out on
+//!     the CPU, since the shader's own division rounds differently now and then.
 //!   * Invert, Brightness/Contrast/Gamma, Posterise, Threshold, Alpha Threshold, Vignette,
-//!     Palette (its colours are still chosen on the CPU) and Noise (the same integer hash per
-//!     pixel, so the grain is identical): one pointwise kernel that reproduces the CPU rounding
-//!     steps (straight/premultiplied conversion in integer maths). Its float maths may round a
-//!     channel one step differently now and then; the tests bound that.
-//!
+//!     Palette (its colours are chosen on the CPU) and Noise (an integer hash per pixel): one
+//!     pointwise kernel, straight/premultiplied conversion in integer maths.
 //!   * Fractal, Depth of field, Frost blur, Pixelate and the perceptual colour effects (Hue /
-//!     saturation, Selective colour, Colour balance, Levels, Gradient map, Black & white) exist
-//!     only here, with no CPU twin (`only`): the CPU path hands their pixels back unchanged.
+//!     saturation, Selective colour, Colour balance, Levels, Gradient map, Black & white): `only`.
+//!   * ASCII art: a thread per cell averages it, then a thread per pixel picks the cell's glyph
+//!     and draws it, in integer maths.
+//!   * Ordered dither and pixel sort at an angle: the same pixels as their CPU kernels, which do
+//!     the settings the GPU does not (the tests compare the two).
 //!
-//!   * ASCII art: a thread per cell averages it, then a thread per pixel picks the cell's glyph and
-//!     draws it, in the same integer maths as `effects::ascii` (so the bytes are identical).
-//!
-//! `try_run` returns `None` whenever the GPU cannot or should not do the job (not ready,
-//! unsupported setting, buffer limits, out of memory, any validation problem); the caller
-//! then simply runs the CPU kernel. Nothing here ever panics on a device error: every submission
-//! sits inside error scopes.
+//! `try_run` hands the pixels back (`Err`) whenever the GPU cannot or should not do the job (not
+//! ready, a setting only the CPU does, buffer limits, out of memory, any validation problem).
+//! Nothing here ever panics on a device error: every submission sits inside error scopes. The
+//! reference for what each effect draws is `golden` (hashes of the GPU's pictures).
 //!
 //! Files: planning and running an effect here (`try_run`, `plan_for`); `pipelines` (shaders and
-//! pipelines), `passes` (each family's GPU passes), `only` (the GPU-only effects).
+//! pipelines), `passes` (each family's GPU passes), `only` (the effects written for the GPU alone).
 
-use std::sync::{Mutex, OnceLock, mpsc};
+use std::sync::{Mutex, mpsc};
 
 use bytemuck::{Pod, Zeroable};
 
@@ -51,6 +44,8 @@ mod passes;
 mod only;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod golden;
 #[cfg(test)]
 mod colour_tests;
 
@@ -103,7 +98,7 @@ struct MapPlan {
     out: MapParams,
 }
 
-/// Run `kind` on the GPU if it is supported and worthwhile; `None` means "use the CPU kernel".
+/// Run `kind` on the GPU if it is supported and worthwhile; `Err` hands the pixels back.
 ///
 /// The result is written over `px` itself (its pages are already in memory: a fresh 64 MB
 /// vector cost more page faults than the whole GPU run). `Err` hands `px` back unchanged.
@@ -173,13 +168,10 @@ fn upload(context: &GpuContext, st: &Staging, px: &[u32], encoder: &mut wgpu::Co
 }
 
 /// Run the GPU path up to a mapped readback buffer holding the result (checked for device
-/// errors before anything is copied out of it); `None`: use the CPU kernel.
+/// errors before anything is copied out of it); `None`: the GPU does not do it.
 fn run_mapped(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> Option<(Staging, wgpu::Buffer)> {
     let count = w.checked_mul(h)?;
     if count == 0 || px.len() != count || u32::try_from(w).is_err() || u32::try_from(h).is_err() {
-        return None;
-    }
-    if cpu_only() && !kind.gpu_only() {
         return None;
     }
     let plan = plan_for(kind, p, w, h, px)?;
@@ -310,14 +302,7 @@ fn run_mapped(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> O
     }
 }
 
-/// `INKU_FX_CPU=1`: every effect on the CPU (for before/after measurements).
-fn cpu_only() -> bool {
-    static CPU: OnceLock<bool> = OnceLock::new();
-    *CPU.get_or_init(|| std::env::var("INKU_FX_CPU").is_ok_and(|v| v == "1"))
-}
-
-/// Decide what the GPU would do for this effect and its settings, mirroring the CPU code's own
-/// decisions (`effects::run_blur`, `effects::run_*`).
+/// Decide what the GPU does for this effect and its settings (`None`: not this, see `try_run`).
 fn plan_for(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> Option<Plan> {
     let rgb = |c: [u8; 3]| [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, 0.0];
     match kind {
@@ -606,7 +591,7 @@ fn plan_for(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> Opt
 }
 
 /// Run `f` with validation and out-of-memory error scopes open, so a device problem becomes a
-/// `None` (CPU fallback) instead of an uncaptured-error panic.
+/// `None` (the layer is left as it was) instead of an uncaptured-error panic.
 fn guarded<T>(device: &wgpu::Device, f: impl FnOnce() -> Option<T>) -> Option<T> {
     let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
