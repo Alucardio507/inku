@@ -3,7 +3,7 @@
 //! do (ordered dither, pixel sort) against it, so changing a setting never changes the look.
 
 use super::*;
-use crate::effects::Value;
+use crate::Value;
 
 /// The shared GPU device, or None (no GPU on this machine: the tests skip).
 pub(crate) fn device_ready() -> bool {
@@ -25,7 +25,7 @@ pub(super) fn picture(w: usize, h: usize) -> Vec<u32> {
     let mut px = Vec::with_capacity(w * h);
     for y in 0..h {
         for x in 0..w {
-            let n = crate::effects::tests_hash(x as u32, y as u32);
+            let n = crate::tests_hash(x as u32, y as u32);
             let a = match (x / 37 + y / 23) % 4 {
                 0 => 255,
                 1 => 0,
@@ -276,7 +276,7 @@ fn effect_timings() {
     ];
     for (kind, p) in cases.into_iter().chain(only) {
         // (A copy of the input from the pool, the output handed back, as the effect bar does.)
-        let gpu = median(&mut || crate::effects::recycle(try_run(kind, &p, w, h, crate::effects::pooled_copy(&px)).expect("GPU path")));
+        let gpu = median(&mut || crate::recycle(try_run(kind, &p, w, h, crate::pooled_copy(&px)).expect("GPU path")));
         eprintln!("{kind:?} {:?}: GPU {gpu:6.1} ms", p.get(kind.params()[0].key));
     }
 }
@@ -299,11 +299,11 @@ fn cpu_kernel_timings() {
     for (name, kind, p) in cases {
         let mut t: Vec<f64> = (0..3)
             .map(|_| {
-                let input = crate::effects::pooled_copy(&px);
+                let input = crate::pooled_copy(&px);
                 let s = std::time::Instant::now();
                 let out = kind.run_cpu(&p, w, h, input).expect("a CPU kernel");
                 let ms = s.elapsed().as_secs_f64() * 1000.0;
-                crate::effects::recycle(out);
+                crate::recycle(out);
                 ms
             })
             .collect();

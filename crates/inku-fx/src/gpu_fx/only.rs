@@ -60,7 +60,7 @@ fn centre(p: &Params, w: usize, h: usize) -> (f32, f32) {
 
 /// An sRGB colour as OKLab, for the colour shader.
 fn lab(c: [u8; 3]) -> [f32; 4] {
-    let [l, a, b] = crate::effects::oklab_u8(c);
+    let [l, a, b] = crate::oklab_u8(c);
     [l, a, b, 0.0]
 }
 
@@ -79,7 +79,7 @@ pub(super) fn plan(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32])
             let step = 3.0 / w.min(h).max(1) as f64 / 2f64.powf(p.num("zoom").clamp(0.0, 30.0));
             let a = p.num("angle").to_radians();
             let scheme = p.index("colours");
-            let colours: Vec<[u8; 3]> = match crate::effects::FRACTAL_SCHEMES.get(scheme) {
+            let colours: Vec<[u8; 3]> = match crate::FRACTAL_SCHEMES.get(scheme) {
                 Some(list) => list.to_vec(),
                 None => vec![p.colour("low"), p.colour("mid"), p.colour("high"), p.colour("mid")],
             };
@@ -114,7 +114,7 @@ pub(super) fn plan(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32])
             op.f[1] = [unit, sharp as f32, falloff, p.num("radius").max(0.0) as f32];
             op.f[2] = [
                 (p.num("level") / 100.0) as f32,
-                crate::effects::bokeh_boost(p.num("boost")),
+                crate::bokeh_boost(p.num("boost")),
                 (p.num("fringe") / 100.0 * 0.3) as f32,
                 -(p.num("rotation").to_radians() as f32),
             ];
@@ -152,7 +152,7 @@ pub(super) fn plan(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32])
             op.g[1] = u32::from(p.flag("mask"));
             op.g[2] = u32::from(p.index("rest") == 1);
             let half = (p.num("range") as f32).to_radians() * 0.5;
-            op.f[0] = [crate::effects::hue_of(p.colour("target")), half, (p.num("softness") as f32).to_radians(), share(p, "grey")];
+            op.f[0] = [crate::hue_of(p.colour("target")), half, (p.num("softness") as f32).to_radians(), share(p, "grey")];
             op.f[1] = [(p.num("hue") as f32).to_radians(), share(p, "saturation"), share(p, "lightness"), 0.0];
             Some(OnlyPlan { pass: Pass::Colour, op })
         }
@@ -163,7 +163,7 @@ pub(super) fn plan(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32])
             op.c[0] = lab(p.colour("shadows"));
             op.c[1] = lab(p.colour("mids"));
             op.c[2] = lab(p.colour("lights"));
-            let [r, g, b] = crate::effects::white_balance(p.num("temperature"), p.num("tint"));
+            let [r, g, b] = crate::white_balance(p.num("temperature"), p.num("tint"));
             op.c[3] = [r, g, b, 0.0];
             Some(OnlyPlan { pass: Pass::Colour, op })
         }
@@ -172,7 +172,7 @@ pub(super) fn plan(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32])
             let channel = p.index("channel").min(4);
             op.g[1] = channel as u32;
             let (lo, hi) = if p.index("range") == 1 {
-                crate::effects::auto_levels(px, channel == 0, p.num("clip"))
+                crate::auto_levels(px, channel == 0, p.num("clip"))
             } else {
                 let (lo, hi) = (share(p, "black"), share(p, "white"));
                 ([lo; 3], [hi.max(lo + 1.0 / 255.0); 3])

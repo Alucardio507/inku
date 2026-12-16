@@ -6,13 +6,13 @@ use super::*;
 /// The box radii of `effects::gaussian_boxes`, without the empty ones (a radius 0 box changes
 /// nothing).
 pub(super) fn gaussian_radii(sigma: f64) -> Vec<u32> {
-    crate::effects::gaussian_boxes(sigma).into_iter().filter(|&r| r > 0).map(|r| r.min(1 << 20) as u32).collect()
+    crate::gaussian_boxes(sigma).into_iter().filter(|&r| r > 0).map(|r| r.min(1 << 20) as u32).collect()
 }
 
 /// The box radii of `more::gauss_f32` (zero ones included: it skips them itself, and so does
 /// `run_map`).
 pub(super) fn gaussian_radii_raw(sigma: f64) -> Vec<u32> {
-    crate::effects::gaussian_boxes(sigma).into_iter().map(|r| r.min(1 << 20) as u32).collect()
+    crate::gaussian_boxes(sigma).into_iter().map(|r| r.min(1 << 20) as u32).collect()
 }
 
 pub(super) fn buffer(device: &wgpu::Device, label: &str, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
@@ -295,7 +295,7 @@ pub(super) fn run_gather(
     read_back(context, encoder, &result, pixel_bytes, st.readback.clone())
 }
 
-pub(super) fn run_sort(context: &GpuContext, pl: &Pipelines, w: usize, h: usize, px: &[u32], st: &Staging, plan: &crate::effects::SortPlan) -> Option<wgpu::Buffer> {
+pub(super) fn run_sort(context: &GpuContext, pl: &Pipelines, w: usize, h: usize, px: &[u32], st: &Staging, plan: &crate::SortPlan) -> Option<wgpu::Buffer> {
     let bytes = (w * h) as u64 * 4;
     let layout = &plan.layout;
     let c = plan.words;
@@ -333,7 +333,7 @@ pub(super) fn run_sort(context: &GpuContext, pl: &Pipelines, w: usize, h: usize,
     read_back(context, encoder, &result, bytes, st.readback.clone())
 }
 
-pub(super) fn run_dither(context: &GpuContext, pl: &Pipelines, w: usize, h: usize, px: &[u32], st: &Staging, plan: &crate::effects::OrderedPlan) -> Option<wgpu::Buffer> {
+pub(super) fn run_dither(context: &GpuContext, pl: &Pipelines, w: usize, h: usize, px: &[u32], st: &Staging, plan: &crate::OrderedPlan) -> Option<wgpu::Buffer> {
     let count = w * h;
     let bytes = count as u64 * 4;
     let mut tab: Vec<u32> = plan.lut.iter().map(|v| v.to_bits()).collect();
@@ -370,7 +370,7 @@ pub(super) fn run_dither(context: &GpuContext, pl: &Pipelines, w: usize, h: usiz
     read_back(context, encoder, &result, bytes, st.readback.clone())
 }
 
-pub(super) fn run_ascii(context: &GpuContext, pl: &Pipelines, w: usize, h: usize, px: &[u32], st: &Staging, plan: &crate::effects::AsciiPlan) -> Option<wgpu::Buffer> {
+pub(super) fn run_ascii(context: &GpuContext, pl: &Pipelines, w: usize, h: usize, px: &[u32], st: &Staging, plan: &crate::AsciiPlan) -> Option<wgpu::Buffer> {
     let count = w * h;
     let bytes = count as u64 * 4;
     let (cols, rows) = (w.div_ceil(plan.cw as usize), h.div_ceil(plan.ch as usize));
@@ -379,7 +379,7 @@ pub(super) fn run_ascii(context: &GpuContext, pl: &Pipelines, w: usize, h: usize
         [w as u32, h as u32, plan.cw, plan.ch],
         [cols as u32, rows as u32, plan.edge2, plan.bold as u32],
         [plan.ink_mode, rgb(plan.ink), plan.bg_mode, rgb(plan.paper)],
-        [plan.dim, crate::effects::FONT_AT as u32, count as u32, 0],
+        [plan.dim, crate::FONT_AT as u32, count as u32, 0],
     ];
     let device = &context.device;
     let storage = wgpu::BufferUsages::STORAGE;
@@ -450,7 +450,7 @@ pub(super) fn run_erosion(
     read_back(context, encoder, current, bytes, st.readback.clone())
 }
 
-pub(super) fn run_gravity(context: &GpuContext, pl: &Pipelines, w: usize, h: usize, px: &[u32], st: &Staging, plan: &crate::effects::GravityPlan) -> Option<wgpu::Buffer> {
+pub(super) fn run_gravity(context: &GpuContext, pl: &Pipelines, w: usize, h: usize, px: &[u32], st: &Staging, plan: &crate::GravityPlan) -> Option<wgpu::Buffer> {
     let bytes = (w * h) as u64 * 4;
     let layout = &plan.layout;
     let [r, g, b] = plan.colour;

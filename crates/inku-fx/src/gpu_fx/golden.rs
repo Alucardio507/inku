@@ -13,7 +13,7 @@
 
 use super::tests::{device_ready, params, picture};
 use super::*;
-use crate::effects::Value;
+use crate::Value;
 
 const SIZE: (usize, usize) = (701, 503);
 const GOLDEN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/fx_golden.tsv");

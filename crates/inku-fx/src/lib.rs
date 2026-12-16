@@ -21,6 +21,8 @@
 //! `perceptual`, `filters`, `jxl`, `gpu_only`); `params` (setting builders), `walker` (lines at
 //! any angle).
 
+pub mod gpu_fx;
+
 use inku_core::compute::par_chunks;
 
 mod blur;
@@ -396,7 +398,7 @@ impl EffectKind {
     /// Runs an effect with cooperative cancellation between independent compute chunks. A
     /// cancelled output is never returned to the caller, even if cancellation arrives after the
     /// last chunk was scheduled.
-    pub(crate) fn run_cancellable(
+    pub fn run_cancellable(
         self,
         p: &Params,
         w: usize,
@@ -568,7 +570,7 @@ const POOL_MIN: usize = 1 << 20;
 const POOL_KEEP: usize = 2;
 
 /// A copy of `source`, in a pooled buffer of the same length when there is one.
-pub(crate) fn pooled_copy(source: &[u32]) -> Vec<u32> {
+pub fn pooled_copy(source: &[u32]) -> Vec<u32> {
     let reused = {
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
         pool.iter().position(|v| v.len() == source.len()).map(|i| pool.swap_remove(i))
@@ -583,7 +585,7 @@ pub(crate) fn pooled_copy(source: &[u32]) -> Vec<u32> {
 }
 
 /// Hands a buffer back for `pooled_copy` (a few are kept; the oldest goes).
-pub(crate) fn recycle(v: Vec<u32>) {
+pub fn recycle(v: Vec<u32>) {
     if v.len() < POOL_MIN {
         return;
     }
@@ -597,7 +599,7 @@ pub(crate) fn recycle(v: Vec<u32>) {
 }
 
 /// Empties the pool (an effect session ended). The buffers are freed on a worker thread.
-pub(crate) fn clear_pool() {
+pub fn clear_pool() {
     let kept = std::mem::take(&mut *POOL.lock().unwrap_or_else(|e| e.into_inner()));
     if !kept.is_empty() {
         std::thread::spawn(move || drop(kept));

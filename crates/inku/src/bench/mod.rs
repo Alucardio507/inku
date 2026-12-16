@@ -111,7 +111,7 @@ const BURST: std::time::Duration = std::time::Duration::from_millis(150);
 /// window is on, so their numbers compare across machines and monitors.
 const UNCAPPED_HZ: f64 = 240.0;
 
-use crate::effects::{EffectKind, Value};
+use inku_fx::{EffectKind, Value};
 
 #[derive(Default)]
 struct Samples {

@@ -9,8 +9,8 @@ pub(super) type EffectOut = (Vec<u32>, Option<inku_doc::PreparedPixels>, f32);
 
 /// Works out an effect on a worker thread, as the effect bar does (`effects_ui::session::run_preview`).
 pub(super) fn start_effect(
-    kind: crate::effects::EffectKind,
-    p: crate::effects::Params,
+    kind: inku_fx::EffectKind,
+    p: inku_fx::Params,
     w: usize,
     h: usize,
     px: std::sync::Arc<Vec<u32>>,
@@ -19,7 +19,7 @@ pub(super) fn start_effect(
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let started = std::time::Instant::now();
-        let out = kind.run(&p, w, h, crate::effects::pooled_copy(&px));
+        let out = kind.run(&p, w, h, inku_fx::pooled_copy(&px));
         let effect_ms = started.elapsed().as_secs_f32() * 1000.0;
         let prepared = base.and_then(|b| b.prepare(&out));
         let _ = tx.send((out, prepared, effect_ms));
@@ -516,14 +516,14 @@ impl Run {
                     && self.effect_ready.is_none()
                 {
                     // (Defaults, with the first slider nudged each time: a slider being dragged.)
-                    let mut p = crate::effects::Params::defaults(kind.params());
+                    let mut p = inku_fx::Params::defaults(kind.params());
                     for &(key, value) in settings {
                         p.set(key, value);
                     }
-                    if let Some(def) = kind.params().iter().find(|d| matches!(d.default_value(), crate::effects::Value::Num(_))) {
-                        let crate::effects::Value::Num(v) = def.default_value() else { unreachable!() };
+                    if let Some(def) = kind.params().iter().find(|d| matches!(d.default_value(), inku_fx::Value::Num(_))) {
+                        let inku_fx::Value::Num(v) = def.default_value() else { unreachable!() };
                         let step = [0.0, 0.1, 0.2, 0.1][self.effect_no as usize % 4];
-                        p.set(def.key, crate::effects::Value::Num(v * (1.0 + step)));
+                        p.set(def.key, inku_fx::Value::Num(v * (1.0 + step)));
                     }
                     self.effect_no += 1;
                     self.effect_job = Some(start_effect(kind, p, *w, *h, px.clone(), canvas.effect_base(*id)));
@@ -556,11 +556,11 @@ impl Run {
                     canvas.bench_view(4.0 + (k / 60 % 3) as f64, 0.3 + 0.2 * (k / 60 % 3) as f64, 0.5);
                 } else if phase == 30 {
                     if let Some((id, (w, h, px))) = self.effect.as_ref() {
-                        let kind = crate::effects::EffectKind::Gravity;
-                        let mut p = crate::effects::Params::defaults(kind.params());
+                        let kind = inku_fx::EffectKind::Gravity;
+                        let mut p = inku_fx::Params::defaults(kind.params());
                         let n = (k / 60) as f64;
-                        p.set("direction", crate::effects::Value::Num((n * 67.0) % 360.0));
-                        p.set("amount", crate::effects::Value::Num(30.0 + (n * 23.0) % 70.0));
+                        p.set("direction", inku_fx::Value::Num((n * 67.0) % 360.0));
+                        p.set("amount", inku_fx::Value::Num(30.0 + (n * 23.0) % 70.0));
                         if self.effect_job.is_none() {
                             self.effect_job = Some(start_effect(kind, p, *w, *h, px.clone(), canvas.effect_base(*id)));
                         }
@@ -593,14 +593,14 @@ impl Run {
                 let total = (sc.seconds * if self.burst { UNCAPPED_HZ } else { self.refresh_hz }) as u64;
                 if let Some((id, (w, h, px))) = self.effect.as_ref() {
                     if k.is_multiple_of(20) && k < total * 2 / 3 {
-                        let kind = crate::effects::EffectKind::Gravity;
-                        let mut p = crate::effects::Params::defaults(kind.params());
+                        let kind = inku_fx::EffectKind::Gravity;
+                        let mut p = inku_fx::Params::defaults(kind.params());
                         let n = (k / 20) as f64;
-                        p.set("direction", crate::effects::Value::Num((n * 67.0) % 360.0));
-                        p.set("amount", crate::effects::Value::Num(30.0 + (n * 23.0) % 70.0));
+                        p.set("direction", inku_fx::Value::Num((n * 67.0) % 360.0));
+                        p.set("amount", inku_fx::Value::Num(30.0 + (n * 23.0) % 70.0));
                         // (Every third preview treats white as empty: the whole layer turns opaque.)
                         if (k / 20) % 3 == 2 {
-                            p.set("empty", crate::effects::Value::Index(1));
+                            p.set("empty", inku_fx::Value::Index(1));
                         }
                         if self.effect_job.is_none() {
                             self.effect_job = Some(start_effect(kind, p, *w, *h, px.clone(), canvas.effect_base(*id)));
@@ -744,7 +744,7 @@ impl Run {
             }
             None => canvas.effect_show(*id, &out),
         }
-        crate::effects::recycle(out);
+        inku_fx::recycle(out);
         self.pending_input_ms = Some(started.elapsed().as_secs_f32() * 1000.0);
     }
 }

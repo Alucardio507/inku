@@ -19,7 +19,7 @@
 
 use crate::canvas::InkCanvas;
 use inku_core::compute::CancellationToken;
-use crate::effects::{EffectKind, Kind, ParamDef, Params, Value};
+use inku_fx::{EffectKind, Kind, ParamDef, Params, Value};
 use crate::dock::DOCK_RESERVE;
 use gtk4 as gtk;
 use gtk::{gdk, gio, glib, prelude::*};
@@ -98,7 +98,7 @@ pub fn picker(
     add_style();
     let root = gtk::Box::new(gtk::Orientation::Vertical, 2);
     root.add_css_class("ink-chips");
-    for group in crate::effects::GROUPS {
+    for group in inku_fx::GROUPS {
         let heading = gtk::Label::new(Some(group));
         heading.set_xalign(0.0);
         heading.add_css_class("ink-chip-group");

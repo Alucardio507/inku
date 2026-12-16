@@ -31,7 +31,7 @@ use std::sync::{Mutex, mpsc};
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::effects::{EffectKind, Params};
+use crate::{EffectKind, Params};
 use inku_gpu::{self as gpu, GpuContext};
 
 /// Upper bound for everything one effect allocates on the device.
@@ -50,7 +50,7 @@ mod golden;
 mod colour_tests;
 
 use self::{only::*, passes::*, pipelines::*};
-pub(crate) use self::pipelines::warm_up;
+pub use self::pipelines::warm_up;
 
 // ---- shaders -----------------------------------------------------------------------------------
 
@@ -70,10 +70,10 @@ enum Plan {
     Gather { ga: GatherParams, table: Vec<(f32, f32)> },
     /// Normal Map or Line Art on float maps (`MAP_*_WGSL`).
     Map(MapPlan),
-    Gravity(crate::effects::GravityPlan),
-    Dither(crate::effects::OrderedPlan),
-    Sort(crate::effects::SortPlan),
-    Ascii(crate::effects::AsciiPlan),
+    Gravity(crate::GravityPlan),
+    Dither(crate::OrderedPlan),
+    Sort(crate::SortPlan),
+    Ascii(crate::AsciiPlan),
     /// Erosion: its passes (`effects::erosion_passes`), roughness, strength.
     Erosion(Vec<(u32, bool, u32, u32)>, f32, f32),
     /// A GPU-only effect (`only`).
@@ -147,7 +147,7 @@ fn keep_staging(s: Staging) {
 }
 
 /// Let go of the kept transfer buffers (the effect bar closed).
-pub(crate) fn release_staging() {
+pub fn release_staging() {
     STAGING.lock().unwrap_or_else(|e| e.into_inner()).take();
 }
 
@@ -311,7 +311,7 @@ fn plan_for(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> Opt
             let technique = p.index("technique");
             let axis = p.index("axis");
             let (radii, rows, columns): (Vec<usize>, bool, bool) = match technique {
-                0 => (crate::effects::gaussian_boxes(radius).to_vec(), axis != 2, axis != 1),
+                0 => (crate::gaussian_boxes(radius).to_vec(), axis != 2, axis != 1),
                 1 => (vec![radius.round() as usize], axis != 2, axis != 1),
                 2 => {
                     let half = (radius / 2.0).ceil() as usize;
@@ -340,15 +340,15 @@ fn plan_for(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> Opt
                     }
                 }
                 4 => {
-                    let table = crate::effects::bokeh_offsets(radius, p.index("shape"));
-                    let boost = crate::effects::bokeh_boost(p.num("boost"));
+                    let table = crate::bokeh_offsets(radius, p.index("shape"));
+                    let boost = crate::bokeh_boost(p.num("boost"));
                     let ga = GatherParams { head: [4, 0, 0, 0], g: [table.len() as u32, 0, 0, 0], f0: [boost, 0.0, 0.0, 0.0], f1: [0.0; 4] };
                     return Some(Plan::Gather { ga, table });
                 }
                 5 | 6 => {
                     let spin = technique == 6;
-                    let (cx, cy) = crate::effects::radial_centre(w, h, p.num("cx"), p.num("cy"));
-                    let table = crate::effects::radial_steps(w, h, radius, spin);
+                    let (cx, cy) = crate::radial_centre(w, h, p.num("cx"), p.num("cy"));
+                    let table = crate::radial_steps(w, h, radius, spin);
                     let ga = GatherParams {
                         head: [5, 0, 0, 0],
                         g: [table.len() as u32, u32::from(spin), 0, 0],
@@ -415,7 +415,7 @@ fn plan_for(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> Opt
             })
         }
         EffectKind::AlphaThreshold => {
-            let (level, above) = crate::effects::alpha_threshold(p);
+            let (level, above) = crate::alpha_threshold(p);
             let solid = u32::from(p.flag("solid"));
             Some(Plan::Point {
                 fx: PointParams { head: [10, 0, 0, u32::from(level) | (u32::from(above) << 8) | (solid << 9)], f0: [0.0; 4], f1: [0.0; 4], c0: [0.0; 4], c1: [0.0; 4] },
@@ -424,7 +424,7 @@ fn plan_for(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> Opt
         }
         EffectKind::Vignette => {
             let [r, g, b] = p.colour("colour");
-            let (cx, cy, half_w, half_h) = crate::effects::vignette_centre(p, w, h);
+            let (cx, cy, half_w, half_h) = crate::vignette_centre(p, w, h);
             Some(Plan::Point {
                 fx: PointParams {
                     head: [7, 0, 0, u32::from_le_bytes([r, g, b, 0])],
@@ -442,8 +442,8 @@ fn plan_for(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> Opt
             })
         }
         EffectKind::Palette => {
-            let colours = crate::effects::palette_colours(p, px);
-            let mut lut = crate::effects::bayer_matrix(4);
+            let colours = crate::palette_colours(p, px);
+            let mut lut = crate::bayer_matrix(4);
             lut.extend(colours.iter().flatten());
             Some(Plan::Point {
                 fx: PointParams {
@@ -478,7 +478,7 @@ fn plan_for(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> Opt
             // (`effects::run_rgbshift`.)
             let amount = p.num("amount") as f32;
             let a = p.num("angle").to_radians();
-            let (cx, cy, k) = crate::effects::rgbshift_centre(p, w, h, amount);
+            let (cx, cy, k) = crate::rgbshift_centre(p, w, h, amount);
             let ga = GatherParams {
                 head: [1, 0, 0, 0],
                 g: [0; 4],
@@ -500,20 +500,20 @@ fn plan_for(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> Opt
         }
         _ if kind.gpu_only() => only::plan(kind, p, w, h, px).map(Plan::Only),
         EffectKind::Erosion => {
-            let (passes, rough, strength) = crate::effects::erosion_passes(p);
+            let (passes, rough, strength) = crate::erosion_passes(p);
             Some(Plan::Erosion(passes, rough, strength))
         }
-        EffectKind::Dither => crate::effects::ordered_plan(p).map(Plan::Dither),
-        EffectKind::Ascii => Some(Plan::Ascii(crate::effects::ascii_plan(p))),
+        EffectKind::Dither => crate::ordered_plan(p).map(Plan::Dither),
+        EffectKind::Ascii => Some(Plan::Ascii(crate::ascii_plan(p))),
         EffectKind::PixelSort => {
             // (Straight along rows or columns the CPU sorts contiguous lines faster than this
             // does: 37 against 53 ms at 4096 px. At any other angle the GPU is ~3x faster.)
             if p.num("direction").rem_euclid(90.0) == 0.0 {
                 return None;
             }
-            Some(Plan::Sort(crate::effects::sort_plan(p, w, h)))
+            Some(Plan::Sort(crate::sort_plan(p, w, h)))
         }
-        EffectKind::Gravity => Some(Plan::Gravity(crate::effects::gravity_plan(p, w, h))),
+        EffectKind::Gravity => Some(Plan::Gravity(crate::gravity_plan(p, w, h))),
         EffectKind::NormalMap => {
             // (`effects::run_normal`.)
             let smooth = p.num("smooth");

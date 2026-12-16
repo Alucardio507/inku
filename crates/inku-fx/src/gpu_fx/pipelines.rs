@@ -287,6 +287,6 @@ pub(super) fn pipelines(context: &GpuContext) -> Option<std::sync::Arc<Pipelines
 
 /// Build the effect pipelines on the GPU init thread (`gpu::on_ready`), so the first effect
 /// never waits for a shader compile.
-pub(crate) fn warm_up(context: &GpuContext) {
+pub fn warm_up(context: &GpuContext) {
     pipelines(context);
 }

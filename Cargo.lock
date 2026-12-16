@@ -800,17 +800,13 @@ dependencies = [
  "inku-diag",
  "inku-doc",
  "inku-file",
+ "inku-fx",
  "inku-gpu",
  "inku-mip",
- "jpegxl-rs",
- "jpegxl-sys",
  "libc",
- "log",
  "pollster",
  "rayon",
- "ron",
  "rustc-hash 2.1.3",
- "serde",
  "wayland-client",
  "wayland-protocols",
  "wgpu",
@@ -863,6 +859,20 @@ dependencies = [
  "inku-diag",
  "inku-doc",
  "jpegxl-rs",
+]
+
+[[package]]
+name = "inku-fx"
+version = "0.3.6"
+dependencies = [
+ "bytemuck",
+ "inku-core",
+ "inku-diag",
+ "inku-gpu",
+ "jpegxl-rs",
+ "jpegxl-sys",
+ "pollster",
+ "wgpu",
 ]
 
 [[package]]

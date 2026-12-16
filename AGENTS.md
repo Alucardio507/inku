@@ -19,7 +19,7 @@ Every hand-written line must change what an agent does; keep each short. No note
 
 ## Map (auto-generated, do not edit). Per crate: `### name (folder): description. Uses ...`, then file (under the crate's src/), ~lines, desc
 <!-- map:start -->
-### inku (crates/inku/src/) gtk: The app: the GTK window, canvas widget, dock, pickers and every flow (save, open, effects, benchmark). Uses inku-brush, inku-core, inku-diag, inku-doc, inku-file, inku-gpu, inku-mip
+### inku (crates/inku/src/) gtk: The app: the GTK window, canvas widget, dock, pickers and every flow (save, open, effects, benchmark). Uses inku-brush, inku-core, inku-diag, inku-doc, inku-file, inku-fx, inku-gpu, inku-mip
 app/ask.rs ~250L The cards that ask before anything is lost (replace a file, discard
 app/files.rs ~350L Save, open and new: the flows behind Ctrl+S, Ctrl+Shift+S, Ctrl+E
 app/file_status.rs ~650L The file status in the title bar: what the drawing is, what was last
@@ -71,26 +71,10 @@ dock/layers.rs ~800L The layers popover: a row per layer (preview, name, visibil
 dock/layout.rs ~400L Where the dock sits and how it shows: its rectangle at an edge, how far
 dock/mod.rs ~450L The tool dock: a small panel at one edge of the window that stays out
 dock/panel.rs ~950L The dock's panel: its controls (tool, size, opacity, colour), wiring
-effects/ascii.rs ~250L ASCII art: the layer redrawn as a grid of text characters, one per
-effects/blur.rs ~100L Blur: Gaussian (three box passes), motion blur along an angle
-effects/colour.rs ~100L The settings of the colour adjustments: brightness/contrast, invert
-effects/dither.rs ~650L Dithering: quantising to levels or a palette, error diffusion
-effects/erosion.rs ~100L Erosion and dilation: each pass takes the darkest or lightest (or most
-effects/filters.rs ~150L Filters: sharpen, noise, vignette, emboss, glow, RGB shift, glitch
-effects/gpu_only.rs ~100L The settings of the effects written for the GPU alone (`gpu_fx::only`)
-effects/gravity.rs ~100L Pixel gravity: pixels fall in a direction until they land on others
-effects/jxl.rs ~150L JPEG XL compression as an effect: the layer really goes through lossy
-effects/lens_blur.rs ~50L Lens blurs: bokeh (a disc or polygon aperture with highlight boost)
-effects/mod.rs ~600L Layer effects: blurs, colour adjustments (perceptual, in OKLCH), tone
-effects/params.rs ~50L Short ways to write an effect's settings (`slider`, `choice`, `toggle`
-effects/perceptual.rs ~200L The colour effects worked in OKLab / OKLCH, on the GPU only
-effects/sort.rs ~200L Pixel sorting: runs of pixels along rows or columns, sorted
-effects/tests.rs ~300L Tests of the effects: what each does to known pictures, and its edge
 effects_ui/fields.rs ~400L The effect bar's settings: one widget per setting (`Field`), built
 effects_ui/layout.rs ~150L Where the settings sit in the bar: the spots they keep, the cell width
 effects_ui/mod.rs ~550L The effect bar: where an effect's settings are set, over the canvas
 effects_ui/session.rs ~300L One effect being set up (`Session`): the live preview on a worker
-effects/walker.rs ~200L The line walker: runs a line-by-line effect (sorting, gravity) along
 gpu_canvas/atlas.rs ~500L The tile atlases: pages of texture array layers, one family per mip
 gpu_canvas/frame.rs ~600L A frame: the tiles, the floating transform and the canvas shape
 gpu_canvas/mod.rs ~350L The GPU canvas compositor: every visible tile of every layer is drawn
@@ -98,13 +82,6 @@ gpu_canvas/reduce.rs ~250L Work on resident tiles GPU to GPU: reducing a zoom le
 gpu_canvas/selection.rs ~600L The selection overlay, drawn by a shader: the glint over what
 gpu_canvas/target.rs ~600L The images GTK shows: dmabuf-exportable Vulkan images allocated
 gpu_canvas/tests.rs ~750L Tests of the GPU canvas, and the shared test canvas other modules'
-gpu_fx/colour_tests.rs ~300L Tests of the perceptual colour effects (`colour.wgsl`) and Pixelate
-gpu_fx/golden.rs ~200L The layer effects' reference: what the GPU drew, kept as one hash per
-gpu_fx/mod.rs ~600L Layer effects on the GPU: where every effect runs, except the few
-gpu_fx/only.rs ~350L The effects written for the GPU alone (`EffectKind::gpu_only`; their
-gpu_fx/passes.rs ~550L The GPU passes of each effect family (blur chains, pointwise
-gpu_fx/pipelines.rs ~300L The effect shaders assembled from their WGSL fragments, their compute
-gpu_fx/tests.rs ~300L Tests of the GPU effects beyond their reference hashes (`golden`)
 main.rs ~100L App entry and the list of every shortcut (the window and its wiring
 names.rs ~150L Random three-word drawing names ("quiet-amber-fox"), so a drawing
 no_wheel.rs ~50L The scroll wheel never changes a value: sliders and number fields
@@ -189,6 +166,30 @@ lib.rs ~150L JPEG XL (lossless) save / open, with layers, built to never leave a
 load.rs ~150L Opening a drawing: a file saved here gets its layers back, any other
 save.rs ~350L Saving a drawing: what is saved (`SaveInput`), checking
 tests.rs ~300L Tests of saving and opening: round trips, foreign files, damaged files
+### inku-fx (crates/inku-fx/src/): Layer effects: blurs, colour adjustments, tone, dithering, sorting, distortions and more, run on the GPU (CPU kernels only for what the GPU does not do). Uses inku-core, inku-diag, inku-gpu
+ascii.rs ~250L ASCII art: the layer redrawn as a grid of text characters, one per
+blur.rs ~100L Blur: Gaussian (three box passes), motion blur along an angle
+colour.rs ~100L The settings of the colour adjustments: brightness/contrast, invert
+dither.rs ~650L Dithering: quantising to levels or a palette, error diffusion
+erosion.rs ~100L Erosion and dilation: each pass takes the darkest or lightest (or most
+filters.rs ~150L Filters: sharpen, noise, vignette, emboss, glow, RGB shift, glitch
+gpu_fx/colour_tests.rs ~300L Tests of the perceptual colour effects (`colour.wgsl`) and Pixelate
+gpu_fx/golden.rs ~200L The layer effects' reference: what the GPU drew, kept as one hash per
+gpu_fx/mod.rs ~600L Layer effects on the GPU: where every effect runs, except the few
+gpu_fx/only.rs ~350L The effects written for the GPU alone (`EffectKind::gpu_only`; their
+gpu_fx/passes.rs ~550L The GPU passes of each effect family (blur chains, pointwise
+gpu_fx/pipelines.rs ~300L The effect shaders assembled from their WGSL fragments, their compute
+gpu_fx/tests.rs ~300L Tests of the GPU effects beyond their reference hashes (`golden`)
+gpu_only.rs ~100L The settings of the effects written for the GPU alone (`gpu_fx::only`)
+gravity.rs ~100L Pixel gravity: pixels fall in a direction until they land on others
+jxl.rs ~150L JPEG XL compression as an effect: the layer really goes through lossy
+lens_blur.rs ~50L Lens blurs: bokeh (a disc or polygon aperture with highlight boost)
+lib.rs ~600L Layer effects: blurs, colour adjustments (perceptual, in OKLCH), tone
+params.rs ~50L Short ways to write an effect's settings (`slider`, `choice`, `toggle`
+perceptual.rs ~200L The colour effects worked in OKLab / OKLCH, on the GPU only
+sort.rs ~200L Pixel sorting: runs of pixels along rows or columns, sorted
+tests.rs ~300L Tests of the effects: what each does to known pictures, and its edge
+walker.rs ~200L The line walker: runs a line-by-line effect (sorting, gravity) along
 ### inku-gpu (crates/inku-gpu/src/): The shared compute device (one wgpu device and queue, opened off the main thread) and the small builders every GPU module uses. Uses inku-diag
 lib.rs ~250L The shared compute device: one wgpu device and queue for the whole app
 util.rs ~50L Small wgpu builders shared by every GPU module: a compute pipeline

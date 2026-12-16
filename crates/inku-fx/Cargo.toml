@@ -1,0 +1,20 @@
+[package]
+name = "inku-fx"
+description = "Layer effects: blurs, colour adjustments, tone, dithering, sorting, distortions and more, run on the GPU (CPU kernels only for what the GPU does not do)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+inku-core = { path = "../inku-core" }
+inku-diag = { path = "../inku-diag" }
+inku-gpu = { path = "../inku-gpu" }
+wgpu.workspace = true
+bytemuck.workspace = true
+pollster.workspace = true
+jpegxl-rs.workspace = true
+jpegxl-sys.workspace = true
+
+[lints]
+workspace = true

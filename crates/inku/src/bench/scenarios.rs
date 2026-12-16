@@ -70,7 +70,7 @@ pub(super) enum Action {
     /// soon as the last is shown (a slider being dragged): what the effect itself costs on its
     /// worker ("effect compute") and what showing it costs the UI thread.
     /// (With these settings over the defaults.)
-    EffectPreview(crate::effects::EffectKind, &'static [(&'static str, crate::effects::Value)]),
+    EffectPreview(inku_fx::EffectKind, &'static [(&'static str, inku_fx::Value)]),
     /// UI probe: open and close the layer panel (and a row's right-click menu) in the ways a
     /// user does, screenshotting the whole monitor after each step (see the header).
     LayerMenu,

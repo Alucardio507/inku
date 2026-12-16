@@ -148,8 +148,8 @@ impl Run {
             canvas.effect_finish(id, false);
         }
         // (As the effect bar's teardown does.)
-        crate::gpu_fx::release_staging();
-        crate::effects::clear_pool();
+        inku_fx::gpu_fx::release_staging();
+        inku_fx::clear_pool();
         // Presentation feedback: intervals between consecutive presented frames.
         let mut last_presented: Option<i64> = None;
         for &counter in &self.samples.counters {

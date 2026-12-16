@@ -70,7 +70,7 @@ impl Session {
 fn compute(kind: EffectKind, params: &Params, w: usize, h: usize, jobs: Vec<Job>, token: &CancellationToken) -> Result<Vec<(u64, Shown)>, String> {
     jobs.into_iter()
         .map(|(id, source, base)| {
-            kind.run_cancellable(params, w, h, crate::effects::pooled_copy(&source), token).map(|out| (id, prepare(base, out)))
+            kind.run_cancellable(params, w, h, inku_fx::pooled_copy(&source), token).map(|out| (id, prepare(base, out)))
         })
         .collect()
 }
@@ -82,8 +82,8 @@ impl Session {
             token.cancel();
         }
         // (The GPU effects keep their transfer buffers between previews; not past the session.)
-        crate::gpu_fx::release_staging();
-        crate::effects::clear_pool();
+        inku_fx::gpu_fx::release_staging();
+        inku_fx::clear_pool();
         self.canvas.connect_effect_centre(None);
         self.canvas.set_effect_centre(None);
         // The bar slides away (and is taken out once it has), while everything else wakes at once.
@@ -170,7 +170,7 @@ pub(super) fn run_preview(s: &Rc<Session>) {
                             let mut preps = Vec::with_capacity(out.len());
                             for (id, shown) in out {
                                 preps.push(shown.prepared.map(|prep| (id, prep)));
-                                crate::effects::recycle(shown.pixels);
+                                inku_fx::recycle(shown.pixels);
                             }
                             *aside = preps.into_iter().collect::<Option<Vec<_>>>().map(|preps| (g, preps));
                         }
@@ -215,7 +215,7 @@ pub(super) fn show(s: &Rc<Session>, outs: Vec<(u64, Shown)>) {
             None => s.canvas.effect_show(id, &out.pixels),
         }
         // (Not dropped here: unmapping 64 MB would cost the UI thread. The next preview reuses it.)
-        crate::effects::recycle(out.pixels);
+        inku_fx::recycle(out.pixels);
     }
 }
 

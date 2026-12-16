@@ -3,7 +3,7 @@
 
 use super::tests::{device_ready, gpu_only, params, picture, worst_difference};
 use super::*;
-use crate::effects::{Value, oklab_u8};
+use crate::{Value, oklab_u8};
 
 fn opaque(r: u8, g: u8, b: u8) -> u32 {
     u32::from_ne_bytes([r, g, b, 255])
@@ -117,7 +117,7 @@ fn colourise_gives_every_pixel_one_hue() {
     let px = swatches();
     let n = px.len();
     let out = gpu_only(EffectKind::HueSat, &params(EffectKind::HueSat, &[("model", Value::Index(2)), ("tint", Value::Colour([40, 90, 220]))]), n, 1, px.clone());
-    let target = crate::effects::hue_of([40, 90, 220]);
+    let target = crate::hue_of([40, 90, 220]);
     for v in out.iter().take(48) {
         let q = oklab_u8(rgb(*v));
         if q[1].hypot(q[2]) > 0.03 {
