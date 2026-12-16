@@ -85,7 +85,7 @@ pub fn dab_coverage(u: f64, v: f64, roundness: f64, hardness: f64) -> f64 {
 /// How much of the brush's footprint covers its point (u, v) (-1..=1 both ways, in the
 /// footprint's own axes): flattened by the aspect, then the analytic shape or the tip image.
 #[inline]
-pub(crate) fn tip_at(st: &BrushProgram, u: f64, v: f64) -> f64 {
+pub fn tip_at(st: &BrushProgram, u: f64, v: f64) -> f64 {
     let v = v / st.aspect;
     match st.shape.image() {
         Some(img) => super::texture::sample_tip(img, u as f32, v as f32) as f64,

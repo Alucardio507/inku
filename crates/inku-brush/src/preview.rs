@@ -8,7 +8,7 @@
 //! are drawn over colour bands, so what they do shows; plain ink over white paper. Drawn by the
 //! same engines as the canvas (the GPU's when it is ready), the whole stroke as one batch.
 
-use crate::brush::blend::{AlphaLock, BlendMode};
+use crate::blend::{AlphaLock, BlendMode};
 use inku_doc::Doc;
 use inku_core::raster::IRect;
 use inku_core::pixel::pixel;

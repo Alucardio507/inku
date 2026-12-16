@@ -28,6 +28,9 @@ fn every_when_names_a_real_choice() {
 
 #[test]
 fn blurring_flat_colour_changes_nothing() {
+    if !crate::gpu_fx::device_ready() {
+        return; // no GPU: effects leave the layer as it was
+    }
     let px = vec![opaque(200, 100, 50); 40 * 30];
     for technique in 0..4 {
         let p = params(
@@ -40,6 +43,9 @@ fn blurring_flat_colour_changes_nothing() {
 
 #[test]
 fn a_blur_spreads_a_dot_and_keeps_its_total() {
+    if !crate::gpu_fx::device_ready() {
+        return; // no GPU: effects leave the layer as it was
+    }
     let (w, h) = (31, 31);
     let mut px = vec![0u32; w * h];
     px[15 * w + 15] = opaque(255, 255, 255);
@@ -58,6 +64,9 @@ fn gaussian_boxes_are_odd_widths_near_the_deviation() {
 
 #[test]
 fn black_and_white_dithering_only_makes_black_and_white() {
+    if !crate::gpu_fx::device_ready() {
+        return; // no GPU: effects leave the layer as it was
+    }
     let (w, h) = (32, 32);
     let px: Vec<u32> = (0..w * h).map(|i| { let v = (i % w * 255 / (w - 1)) as u8; opaque(v, v, v) }).collect();
     for method in 0..12 {
@@ -69,6 +78,9 @@ fn black_and_white_dithering_only_makes_black_and_white() {
 
 #[test]
 fn dithering_leaves_transparent_pixels_transparent() {
+    if !crate::gpu_fx::device_ready() {
+        return; // no GPU: effects leave the layer as it was
+    }
     let px = vec![0u32; 16 * 16];
     let p = params(EffectKind::Dither, &[]);
     assert_eq!(EffectKind::Dither.run(&p, 16, 16, px.clone()), px);
@@ -76,6 +88,9 @@ fn dithering_leaves_transparent_pixels_transparent() {
 
 #[test]
 fn sorting_a_whole_row_orders_it() {
+    if !crate::gpu_fx::device_ready() {
+        return; // no GPU: effects leave the layer as it was
+    }
     let px: Vec<u32> = [90u8, 10, 200, 50].iter().map(|&v| opaque(v, v, v)).collect();
     let p = params(EffectKind::PixelSort, &[("mode", Value::Index(0))]);
     let out = EffectKind::PixelSort.run(&p, 4, 1, px);
@@ -85,6 +100,9 @@ fn sorting_a_whole_row_orders_it() {
 
 #[test]
 fn gravity_piles_pixels_at_the_bottom_in_order() {
+    if !crate::gpu_fx::device_ready() {
+        return; // no GPU: effects leave the layer as it was
+    }
     let (w, h) = (1, 6);
     let mut px = vec![0u32; h];
     px[0] = opaque(1, 1, 1);
@@ -100,6 +118,9 @@ fn gravity_piles_pixels_at_the_bottom_in_order() {
 
 #[test]
 fn partial_gravity_never_overlaps_pixels() {
+    if !crate::gpu_fx::device_ready() {
+        return; // no GPU: effects leave the layer as it was
+    }
     let h = 40;
     let px: Vec<u32> = (0..h).map(|i| if i % 3 == 0 { opaque(i as u8 + 1, 0, 0) } else { 0 }).collect();
     let count = px.iter().filter(|&&v| v != 0).count();
@@ -112,6 +133,9 @@ fn partial_gravity_never_overlaps_pixels() {
 
 #[test]
 fn erosion_shrinks_an_opaque_block_and_dilation_grows_it() {
+    if !crate::gpu_fx::device_ready() {
+        return; // no GPU: effects leave the layer as it was
+    }
     let (w, h) = (11, 11);
     let mut px = vec![0u32; w * h];
     for y in 3..8 {
@@ -132,6 +156,9 @@ fn erosion_shrinks_an_opaque_block_and_dilation_grows_it() {
 
 #[test]
 fn every_effect_runs_with_its_defaults() {
+    if !crate::gpu_fx::device_ready() {
+        return; // no GPU: effects leave the layer as it was
+    }
     let (w, h) = (23, 17);
     let px: Vec<u32> = (0..w * h)
         .map(|i| if i % 7 == 0 { 0 } else { opaque((i * 5 % 256) as u8, (i * 11 % 256) as u8, (i * 3 % 256) as u8) })
@@ -186,6 +213,9 @@ fn cancelled_effect_does_not_return_a_partial_output() {
 
 #[test]
 fn alpha_threshold_clears_by_opacity() {
+    if !crate::gpu_fx::device_ready() {
+        return; // no GPU: effects leave the layer as it was
+    }
     let px = vec![
         u32::from_ne_bytes([10, 20, 30, 40]),
         u32::from_ne_bytes([64, 32, 0, 128]),
@@ -217,6 +247,9 @@ fn busy_picture(w: usize, h: usize) -> Vec<u32> {
 
 #[test]
 fn jxl_damage_grows_with_the_distance() {
+    if !crate::gpu_fx::device_ready() {
+        return; // no GPU: effects leave the layer as it was
+    }
     let (w, h) = (64, 48);
     let px = busy_picture(w, h);
     let error = |out: &[u32]| -> u64 {
@@ -233,6 +266,9 @@ fn jxl_damage_grows_with_the_distance() {
 
 #[test]
 fn jxl_keeps_the_opacity_and_nothing_shows_through_it() {
+    if !crate::gpu_fx::device_ready() {
+        return; // no GPU: effects leave the layer as it was
+    }
     let (w, h) = (40, 32);
     let mut px = busy_picture(w, h);
     for (i, v) in px.iter_mut().enumerate() {
@@ -258,6 +294,9 @@ fn jxl_keeps_the_opacity_and_nothing_shows_through_it() {
 
 #[test]
 fn jxl_generations_with_a_drifting_grid_add_up() {
+    if !crate::gpu_fx::device_ready() {
+        return; // no GPU: effects leave the layer as it was
+    }
     let (w, h) = (48, 48);
     let px = busy_picture(w, h);
     let run = |passes: f64| {

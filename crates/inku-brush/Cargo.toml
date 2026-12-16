@@ -1,0 +1,24 @@
+[package]
+name = "inku-brush"
+description = "Brushes: everything between a pen sample and the pixels it changes (dynamics, the path, tips, presets, the ink and wet engines on the GPU), and the tools as data"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+inku-core = { path = "../inku-core" }
+inku-diag = { path = "../inku-diag" }
+inku-doc = { path = "../inku-doc" }
+inku-gpu = { path = "../inku-gpu" }
+wgpu.workspace = true
+bytemuck.workspace = true
+pollster.workspace = true
+serde.workspace = true
+ron.workspace = true
+
+[dev-dependencies]
+jpegxl-rs.workspace = true
+
+[lints]
+workspace = true

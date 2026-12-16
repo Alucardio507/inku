@@ -795,6 +795,7 @@ dependencies = [
  "bytemuck",
  "gdk4-wayland",
  "gtk4",
+ "inku-brush",
  "inku-core",
  "inku-diag",
  "inku-doc",
@@ -812,6 +813,22 @@ dependencies = [
  "serde",
  "wayland-client",
  "wayland-protocols",
+ "wgpu",
+]
+
+[[package]]
+name = "inku-brush"
+version = "0.3.6"
+dependencies = [
+ "bytemuck",
+ "inku-core",
+ "inku-diag",
+ "inku-doc",
+ "inku-gpu",
+ "jpegxl-rs",
+ "pollster",
+ "ron",
+ "serde",
  "wgpu",
 ]
 

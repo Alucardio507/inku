@@ -85,7 +85,7 @@
 
 use crate::bench_stats as stats;
 use crate::canvas::InkCanvas;
-use crate::tool::Tool;
+use inku_brush::tool::Tool;
 use gtk4 as gtk;
 use gtk::{gdk, glib, prelude::*};
 use std::cell::RefCell;
@@ -172,7 +172,7 @@ struct Run {
     /// before any other scenario).
     selected: bool,
     /// A preset a scenario changed, to put back before the next one (`bench_preset`).
-    restore_preset: Option<(Tool, crate::brush::preset::BrushPreset)>,
+    restore_preset: Option<(Tool, inku_brush::preset::BrushPreset)>,
     stroke_t: f64,
     stroke_no: u32,
     pending_input_ms: Option<f32>,

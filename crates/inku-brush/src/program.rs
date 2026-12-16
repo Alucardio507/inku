@@ -7,7 +7,7 @@ use super::dynamics::{Dynamics, Sample};
 use super::mix::MixSpace;
 use super::preset::{BrushDirection, BrushPreset, Grain, SmudgeKind, DEFAULT_SPACING, SWEPT_SPACING};
 use super::texture::TipShape;
-use crate::brush::blend::{AlphaLock, BlendMode};
+use crate::blend::{AlphaLock, BlendMode};
 use inku_core::pixel::{pixel, Ink};
 use crate::tool::Tool;
 
@@ -316,8 +316,8 @@ impl BrushProgram {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::brush::dynamics::Sample;
-    use crate::brush::preset::MIN_SPACING;
+    use crate::dynamics::Sample;
+    use crate::preset::MIN_SPACING;
     use crate::tool::MIN_OPACITY;
 
     #[test]
@@ -444,7 +444,7 @@ mod tests {
 
     #[test]
     fn a_distance_input_tapers_the_size_in() {
-        use crate::brush::dynamics::{Curve, Input, Inputs, Sensor};
+        use crate::dynamics::{Curve, Input, Inputs, Sensor};
         let st = Tool::Pen.style().with_preset(&BrushPreset::default().with(|o| {
             o.dynamics.size.inputs = Inputs::new(&[
                 Input { sensor: Sensor::Pressure, curve: Curve::Linear },
@@ -476,8 +476,8 @@ mod tests {
 
     #[test]
     fn image_tips_flattening_and_grain_are_stamped_not_swept() {
-        use crate::brush::preset::Grain;
-        use crate::brush::texture::TipShape;
+        use crate::preset::Grain;
+        use crate::texture::TipShape;
         let hard = |f: fn(&mut BrushPreset)| Tool::Pen.style().with_preset(&BrushPreset::default().with(f));
         assert!(hard(|_| {}).sweeps(), "the plain hard square sweeps");
         assert!(!hard(|o| o.tip.shape = TipShape::Chalk).sweeps());
@@ -498,7 +498,7 @@ mod tests {
             o.tip.aspect = 0.0;
             o.tip.grain = Grain { strength: 7.0, scale: f64::NAN };
         }).sanitized();
-        assert_eq!((p.tip.aspect, p.tip.grain.strength, p.tip.grain.scale), (crate::brush::preset::MIN_ASPECT, 1.0, 1.0));
+        assert_eq!((p.tip.aspect, p.tip.grain.strength, p.tip.grain.scale), (crate::preset::MIN_ASPECT, 1.0, 1.0));
         // The wet engine has its own turning (not the ink's), with the same rule for the footprint.
         let blend = Tool::Blend.style().with_preset(&BrushPreset::for_tool(Tool::Blend).with(|o| {
             o.tip.shape = TipShape::Chalk;

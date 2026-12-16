@@ -401,7 +401,7 @@ impl Inner {
             // Development: `INKU_SHOW_BRUSH_EDITOR=<pen|eraser|blend>[:<page>]` opens the brush
             // editor on that tool and page once the window is up (screenshots of the editor).
             if let Ok(spec) = std::env::var("INKU_SHOW_BRUSH_EDITOR") {
-                use crate::tool::Tool;
+                use inku_brush::tool::Tool;
                 let (tool, page) = spec.split_once(':').unwrap_or((spec.as_str(), "tip"));
                 let tool = match tool {
                     "eraser" => Tool::Eraser,

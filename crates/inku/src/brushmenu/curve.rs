@@ -4,7 +4,7 @@
 //! on a point removes it (two always stay), and a point is dragged no further than its
 //! neighbours, so the curve keeps rising left to right.
 
-use crate::brush::dynamics::{Curve, Points, MAX_POINTS};
+use inku_brush::dynamics::{Curve, Points, MAX_POINTS};
 use gtk4 as gtk;
 use gtk::{cairo, gdk, prelude::*};
 use std::cell::{Cell, RefCell};

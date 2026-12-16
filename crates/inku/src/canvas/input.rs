@@ -17,8 +17,8 @@ pub(super) struct Axes {
 }
 
 /// A canvas-space pen sample for the stroke.
-pub(super) fn pen_sample(x: f64, y: f64, pressure: f64, a: Axes) -> crate::brush::path::PenSample {
-    crate::brush::path::PenSample { x, y, pressure, tilt: a.tilt, twist: a.twist, time: a.time }
+pub(super) fn pen_sample(x: f64, y: f64, pressure: f64, a: Axes) -> inku_brush::path::PenSample {
+    inku_brush::path::PenSample { x, y, pressure, tilt: a.tilt, twist: a.twist, time: a.time }
 }
 
 /// Where an event comes from: a mouse-like pointer, or one end of one pen.
@@ -133,7 +133,7 @@ impl State {
                 s.set_gpu_capture(self.tile_cache.gpu_takes_strokes() && !self.doc.selection().is_active());
                 if style.blend {
                     // Picking paint up from the layers around the selected one (see `PickFrom`).
-                    s.set_pickup_source(crate::brush::source::PickupSource::for_stack(&self.doc, style.pick_from));
+                    s.set_pickup_source(inku_brush::source::PickupSource::for_stack(&self.doc, style.pick_from));
                 }
                 let (cx, cy) = self.view.to_canvas(x, y);
                 s.add_pen(&mut self.doc, pen_sample(cx, cy, p, axes));

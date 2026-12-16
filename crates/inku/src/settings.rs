@@ -5,8 +5,8 @@
 //! an older build erase settings it does not understand. Defaults are implicit: only values that
 //! differ from the code defaults are stored. Writes are debounced and atomic.
 
-use crate::brush::preset::BrushPreset;
-use crate::tool::{self, Settings, Tool};
+use inku_brush::preset::BrushPreset;
+use inku_brush::tool::{self, Settings, Tool};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -485,7 +485,7 @@ mod tests {
 
     #[test]
     fn a_brush_preset_survives_the_settings_file() {
-        let preset = crate::brush::preset::BrushPreset::for_tool(Tool::Blend).with(|p| {
+        let preset = inku_brush::preset::BrushPreset::for_tool(Tool::Blend).with(|p| {
             p.dynamics.pickup.enabled = true;
             p.tip.roundness = 0.25;
         });

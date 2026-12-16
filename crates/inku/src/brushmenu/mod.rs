@@ -26,9 +26,9 @@ mod stroke;
 mod tip;
 mod widgets;
 
-use crate::brush::preset::BrushPreset;
+use inku_brush::preset::BrushPreset;
 use crate::canvas::InkCanvas;
-use crate::tool::Tool;
+use inku_brush::tool::Tool;
 use gtk4 as gtk;
 use gtk::{cairo, gdk, prelude::*};
 use std::cell::{Cell, RefCell};
@@ -264,7 +264,7 @@ impl BrushMenu {
         }
         reset.connect_clicked(move |_| {
             if let Some(me) = weak.upgrade() {
-                let defaults = crate::tool::default_settings();
+                let defaults = inku_brush::tool::default_settings();
                 let brush = defaults[me.tool.get().index()].brush;
                 me.edit(&|o| *o = brush);
             }
@@ -375,7 +375,7 @@ impl BrushMenu {
         let key = (self.tool.get(), self.opts.get(), w, h);
         let mut cache = self.preview_cache.borrow_mut();
         if cache.as_ref().is_none_or(|(k, _)| *k != key) {
-            let px = crate::brush::preview::render(key.0, &key.1, w, h, (h as f64 * 0.42).round());
+            let px = inku_brush::preview::render(key.0, &key.1, w, h, (h as f64 * 0.42).round());
             let Ok(mut surface) = cairo::ImageSurface::create(cairo::Format::ARgb32, w, h) else { return };
             let stride = surface.stride() as usize;
             if let Ok(mut data) = surface.data() {

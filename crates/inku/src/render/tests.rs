@@ -229,7 +229,7 @@ fn check(cache: &mut TileTextureCache, stack: &mut LayerStack, factor: u8, smoot
 }
 
 /// A GPU stroke's output: `colour` over every pixel of `rect` (one chunk, full spans).
-fn brush_output(rect: IRect, colour: u32) -> crate::brush::gpu_ink::BrushOutput {
+fn brush_output(rect: IRect, colour: u32) -> inku_brush::gpu_ink::BrushOutput {
     let context = inku_gpu::shared_context().expect("a GPU");
     let (w, h) = (rect.x1 - rect.x0, rect.y1 - rect.y0);
     let mut words = vec![colour; (w * h) as usize];
@@ -244,9 +244,9 @@ fn brush_output(rect: IRect, colour: u32) -> crate::brush::gpu_ink::BrushOutput 
         mapped_at_creation: false,
     });
     context.queue.write_buffer(&buffer, 0, doc::as_bytes(&words));
-    crate::brush::gpu_ink::BrushOutput {
+    inku_brush::gpu_ink::BrushOutput {
         buffer,
-        chunks: vec![crate::brush::gpu_ink::OutputChunk { rect, painted_word: 0, span_word, span_x0: rect.x0 }],
+        chunks: vec![inku_brush::gpu_ink::OutputChunk { rect, painted_word: 0, span_word, span_x0: rect.x0 }],
     }
 }
 

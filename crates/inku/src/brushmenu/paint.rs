@@ -5,10 +5,10 @@
 
 use super::widgets::*;
 use super::{Ctx, Edit};
-use crate::brush::blend::{AlphaLock, BlendMode};
-use crate::brush::mix::MixSpace;
-use crate::brush::preset::{BrushPreset, PickFrom, SmudgeKind};
-use crate::tool::Tool;
+use inku_brush::blend::{AlphaLock, BlendMode};
+use inku_brush::mix::MixSpace;
+use inku_brush::preset::{BrushPreset, PickFrom, SmudgeKind};
+use inku_brush::tool::Tool;
 use gtk4 as gtk;
 use gtk::prelude::*;
 use std::rc::Rc;

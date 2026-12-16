@@ -173,12 +173,12 @@ impl InkCanvas {
     }
 
     /// What the Blend tool does in a benchmark (not saved).
-    pub fn bench_blend_kind(&self, kind: crate::brush::preset::SmudgeKind) {
+    pub fn bench_blend_kind(&self, kind: inku_brush::preset::SmudgeKind) {
         self.imp().state.borrow_mut().settings[Tool::Blend.index()].brush.wet.kind = kind;
     }
 
     /// Change `tool`'s brush preset for a benchmark (not saved). Returns the one it replaced.
-    pub fn bench_preset(&self, tool: Tool, f: impl FnOnce(&mut crate::brush::preset::BrushPreset)) -> crate::brush::preset::BrushPreset {
+    pub fn bench_preset(&self, tool: Tool, f: impl FnOnce(&mut inku_brush::preset::BrushPreset)) -> inku_brush::preset::BrushPreset {
         let brush = &mut self.imp().state.borrow_mut().settings[tool.index()].brush;
         let before = *brush;
         f(brush);

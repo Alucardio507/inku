@@ -21,24 +21,26 @@
 //! The pixel maths shared with the rest of the app (blend modes, quantising) is in `blend`;
 //! the exact swept shapes of hard brushes in `raster.rs`.
 
-pub(crate) mod blend;
-pub(crate) mod dynamics;
-pub(crate) mod gpu_ink;
-pub(crate) mod gpu_wet;
+pub mod tool;
+
+pub mod blend;
+pub mod dynamics;
+pub mod gpu_ink;
+pub mod gpu_wet;
 mod ink;
-pub(crate) mod library;
-pub(crate) mod mix;
-pub(crate) mod path;
-pub(crate) mod pigment;
-pub(crate) mod preset;
-pub(crate) mod preview;
-pub(crate) mod program;
-pub(crate) mod readback;
-pub(crate) mod source;
+pub mod library;
+pub mod mix;
+pub mod path;
+pub mod pigment;
+pub mod preset;
+pub mod preview;
+pub mod program;
+pub mod readback;
+pub mod source;
 mod engine;
 mod stroke;
-pub(crate) mod texture;
-pub(crate) mod tip;
+pub mod texture;
+pub mod tip;
 mod wet;
 
 #[cfg(test)]
@@ -46,11 +48,11 @@ mod golden;
 #[cfg(test)]
 mod png;
 
-pub(crate) use stroke::Stroke;
+pub use stroke::Stroke;
 
 /// Build the brush and Blend kernels on the GPU init thread (`gpu::on_ready`), so the first
 /// stroke never waits for a shader compile.
-pub(crate) fn warm_up(ctx: &inku_gpu::GpuContext) {
+pub fn warm_up(ctx: &inku_gpu::GpuContext) {
     gpu_ink::kernels(ctx);
     gpu_wet::kernels(ctx);
 }

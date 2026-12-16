@@ -22,11 +22,9 @@
 //! `transform`, `selection`, `scene` (the document's pixels), `effect`, `notice`, `pulse`,
 //! `layers`, `document`, `camera`, `tools`, `draw` (shared drawing helpers), `bench_hooks`.
 
-use crate::{
-    brush::{preset::BrushPreset, program::BrushProgram, tip::brush_px, Stroke},
-    tool::{Settings, Tool, MIN_OPACITY},
-    transform::{Drag, Handle, Hit, Transform, Xf},
-};
+use crate::transform::{Drag, Handle, Hit, Transform, Xf};
+use inku_brush::{preset::BrushPreset, program::BrushProgram, tip::brush_px, Stroke};
+use inku_brush::tool::{Settings, Tool, MIN_OPACITY};
 use inku_doc::{self as doc, Clip, LayerInfo, LayerStack, LiftError};
 use inku_doc::select::Selection;
 use inku_core::raster::{round_outline, round_outline_scaled, IRect};
@@ -281,7 +279,7 @@ impl State {
         let (dw, dh) = crate::settings::canvas_size();
         let doc = LayerStack::with_paper(dw, dh, crate::settings::paper_colour());
         let saved_id = doc.state_id();
-        let settings = crate::tool::default_settings();
+        let settings = inku_brush::tool::default_settings();
         State {
             doc,
             tile_cache: crate::render::TileTextureCache::default(),

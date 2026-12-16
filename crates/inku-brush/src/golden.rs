@@ -19,7 +19,7 @@
 
 use super::dynamics::{Curve, Input, Inputs, Points, Sensor};
 use super::mix::MixSpace;
-use crate::brush::blend::{AlphaLock, BlendMode};
+use crate::blend::{AlphaLock, BlendMode};
 use inku_doc::Doc;
 use inku_core::raster::IRect;
 use super::Stroke;

@@ -50,7 +50,7 @@ impl TileTextureCache {
     /// readback (their gutters are clamped copies of the edge, which the CPU path rebuilds).
     /// `smooth`: the canvas's filter now. Tiles are keyed with it, as the next pass will look for
     /// them, even if the last pass still ran with the other filter (it just changed).
-    pub(crate) fn gpu_apply_brush(&mut self, stack: &mut LayerStack, layer_index: usize, outputs: Vec<crate::brush::gpu_ink::BrushOutput>, smooth: bool) {
+    pub(crate) fn gpu_apply_brush(&mut self, stack: &mut LayerStack, layer_index: usize, outputs: Vec<inku_brush::gpu_ink::BrushOutput>, smooth: bool) {
         let Some(layer_id) = stack.layer_id(layer_index) else { return };
         if outputs.is_empty() || self.gpu.as_ref().is_none_or(|g| !g.can_scatter()) {
             return;

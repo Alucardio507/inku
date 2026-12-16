@@ -2,10 +2,10 @@
 //! do): coverage, flow and opacity, blend modes, gaps, and the asynchronous readback.
 
 use super::*;
-use crate::brush::dynamics::Sample;
-use crate::brush::blend::{AlphaLock, BlendMode};
+use crate::dynamics::Sample;
+use crate::blend::{AlphaLock, BlendMode};
 use crate::tool::Tool;
-use crate::brush::preset::{BrushDirection, BrushPreset};
+use crate::preset::{BrushDirection, BrushPreset};
 use super::super::path::PenSample;
 use super::super::stroke::Stroke;
 
@@ -338,7 +338,7 @@ fn gpu_brush_readback_may_lag_without_changing_the_picture() {
         style.default_width = 96.0;
         let mut s = Stroke::new(style);
         d.begin_stroke();
-        crate::brush::readback::HOLD_READBACKS.set(back == Back::AtTheEnd);
+        crate::readback::HOLD_READBACKS.set(back == Back::AtTheEnd);
         s.add_pen(&mut d, PenSample::at(60.0, 120.0, 0.4));
         // A weaving path that overlaps itself, so rows are repainted by several submits and
         // the order the results are applied in matters; then down and back up the canvas, so
@@ -352,14 +352,14 @@ fn gpu_brush_readback_may_lag_without_changing_the_picture() {
             match back {
                 Back::Waited => s.finish(&mut d),
                 Back::InTurns => {
-                    crate::brush::readback::HOLD_READBACKS.set(i % 40 < 25);
+                    crate::readback::HOLD_READBACKS.set(i % 40 < 25);
                     s.poll(&mut d);
                 }
                 _ => {}
             }
         }
         s.finish(&mut d);
-        crate::brush::readback::HOLD_READBACKS.set(false);
+        crate::readback::HOLD_READBACKS.set(false);
         assert!(!s.has_pending(), "finish leaves nothing in flight");
         d.end_stroke();
         d

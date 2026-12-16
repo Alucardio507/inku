@@ -43,6 +43,8 @@ mod only;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+pub(crate) use tests::device_ready;
+#[cfg(test)]
 mod golden;
 #[cfg(test)]
 mod colour_tests;

@@ -3,7 +3,7 @@
 //! Tools are plain data. The dock (dock.rs) only picks a `Tool` and edits its `Settings`;
 //! nothing else in the app needs to change.
 
-use crate::brush::preset::BrushPreset;
+use crate::preset::BrushPreset;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
@@ -77,7 +77,7 @@ mod tests {
     fn the_blend_tool_defaults_to_a_firm_but_not_total_push() {
         let d = default_settings()[Tool::Blend.index()];
         assert_eq!(d.opacity, 0.7);
-        assert_eq!(d.brush.wet.kind, crate::brush::preset::SmudgeKind::Smear);
+        assert_eq!(d.brush.wet.kind, crate::preset::SmudgeKind::Smear);
         assert_eq!(default_settings()[Tool::Pen.index()].opacity, 1.0);
     }
 }

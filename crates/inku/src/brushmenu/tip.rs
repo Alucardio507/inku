@@ -4,10 +4,10 @@
 
 use super::widgets::*;
 use super::{Ctx, Edit};
-use crate::brush::preset::{BrushDirection, BrushPreset, MIN_ASPECT, MIN_SPACING};
-use crate::brush::texture::TipShape;
-use crate::brush::tip::tip_at;
-use crate::tool::Tool;
+use inku_brush::preset::{BrushDirection, BrushPreset, MIN_ASPECT, MIN_SPACING};
+use inku_brush::texture::TipShape;
+use inku_brush::tip::tip_at;
+use inku_brush::tool::Tool;
 use gtk4 as gtk;
 use gtk::{cairo, prelude::*};
 use std::cell::Cell;
@@ -290,7 +290,7 @@ mod tests {
             assert!((slider_from_spacing(spacing_from_slider(v)) - v).abs() < 1e-9, "{v}");
         }
         // The default spacing is somewhere the user can see, not jammed at an end.
-        let at = slider_from_spacing(crate::brush::preset::DEFAULT_SPACING);
+        let at = slider_from_spacing(inku_brush::preset::DEFAULT_SPACING);
         assert!(at > 10.0 && at < 50.0, "{at}");
     }
 

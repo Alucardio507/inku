@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::tool::Tool;
-use crate::brush::preset::{BrushDirection, BrushPreset, PickFrom, SmudgeKind};
+use crate::preset::{BrushDirection, BrushPreset, PickFrom, SmudgeKind};
 use super::super::stroke::Stroke;
 use super::super::path::PenSample;
 
@@ -152,7 +152,7 @@ fn wet_readback_may_lag_or_wait_without_changing_the_picture() {
         d.fill_rect(IRect { x0: 0, y0: 500, x1: 768, y1: 520 }, inku_core::pixel::pixel(250, 250, 250, 255));
         let mut s = Stroke::new(wet_pen(|o| o.wet.length = 0.6));
         d.begin_stroke();
-        crate::brush::readback::HOLD_READBACKS.set(back == 2);
+        crate::readback::HOLD_READBACKS.set(back == 2);
         let path: Vec<(f64, f64)> = (0..=60)
             .map(|i| (60.0, 60.0 + 8.0 * i as f64))
             .chain((0..=80).map(|i| (60.0 + 8.0 * i as f64, 540.0)))
@@ -166,14 +166,14 @@ fn wet_readback_may_lag_or_wait_without_changing_the_picture() {
             match back {
                 0 => s.finish(&mut d),
                 3 => {
-                    crate::brush::readback::HOLD_READBACKS.set(i % 30 < 20);
+                    crate::readback::HOLD_READBACKS.set(i % 30 < 20);
                     s.poll(&mut d);
                 }
                 _ => {}
             }
         }
         s.finish(&mut d);
-        crate::brush::readback::HOLD_READBACKS.set(false);
+        crate::readback::HOLD_READBACKS.set(false);
         assert!(!s.has_pending(), "finish leaves nothing in flight");
         assert!(d.end_stroke());
         d
@@ -717,7 +717,7 @@ fn blend_showcase() {
             px[i..i + 4].copy_from_slice(&d.pixel_at(x, y).to_ne_bytes());
         }
     }
-    crate::brush::png::write(&out, w as u32, h as u32, &px).unwrap();
+    crate::png::write(&out, w as u32, h as u32, &px).unwrap();
 }
 
 #[test]
@@ -730,7 +730,7 @@ fn alpha_lock_keeps_the_layer_shape_wet() {
         d.fill_rect(IRect { x0: 100, y0: 0, x1: 160, y1: 60 }, inku_core::pixel::pixel(10, 20, 60, 128));
         d
     };
-    let lock = |o: &mut BrushPreset| o.ink.alpha_lock = crate::brush::blend::AlphaLock::On;
+    let lock = |o: &mut BrushPreset| o.ink.alpha_lock = crate::blend::AlphaLock::On;
     let styles = [wet_pen(lock), blend_style(BrushPreset::default().with(lock))];
     {
         for (which, style) in ["wet pen", "blend"].iter().zip(&styles) {

@@ -7,9 +7,9 @@
 use super::curve::CurveEditor;
 use super::widgets::*;
 use super::{Ctx, Edit};
-use crate::brush::dynamics::{Binding, Curve, Dynamics, Input, Inputs, Sensor, MAX_INPUTS};
-use crate::brush::preset::BrushPreset;
-use crate::tool::Tool;
+use inku_brush::dynamics::{Binding, Curve, Dynamics, Input, Inputs, Sensor, MAX_INPUTS};
+use inku_brush::preset::BrushPreset;
+use inku_brush::tool::Tool;
 use gtk4 as gtk;
 use gtk::prelude::*;
 use std::cell::Cell;

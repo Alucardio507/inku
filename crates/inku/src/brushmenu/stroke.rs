@@ -4,7 +4,7 @@
 
 use super::widgets::*;
 use super::{Ctx, Edit};
-use crate::brush::preset::BrushPreset;
+use inku_brush::preset::BrushPreset;
 use gtk4 as gtk;
 use gtk::prelude::*;
 use std::rc::Rc;

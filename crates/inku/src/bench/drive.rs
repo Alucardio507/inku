@@ -309,7 +309,7 @@ impl Run {
             if sc.name == "stroke-farthest-wet" {
                 let before = canvas.bench_preset(Tool::Pen, |o| {
                     o.ink.wet = true;
-                    o.wet.kind = crate::brush::preset::SmudgeKind::Mix;
+                    o.wet.kind = inku_brush::preset::SmudgeKind::Mix;
                     o.tip.spacing = 0.02;
                 });
                 self.restore_preset = Some((Tool::Pen, before));
@@ -318,7 +318,7 @@ impl Run {
             }
             if tool == Tool::Blend {
                 // Scenarios named "blend-soften..." soften; the others smear.
-                use crate::brush::preset::SmudgeKind;
+                use inku_brush::preset::SmudgeKind;
                 canvas.bench_blend_kind(if sc.name.starts_with("blend-soften") { SmudgeKind::Soften } else { SmudgeKind::Smear });
             }
         } else {

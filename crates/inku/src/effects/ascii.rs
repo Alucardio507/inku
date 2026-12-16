@@ -207,6 +207,9 @@ mod tests {
 
     #[test]
     fn transparent_stays_transparent_and_alpha_is_kept() {
+        if !crate::gpu_fx::device_ready() {
+            return; // no GPU: effects leave the layer as it was
+        }
         let (w, h) = (40, 28);
         let mut px = vec![0u32; w * h];
         // Left half: half-transparent black (premultiplied).

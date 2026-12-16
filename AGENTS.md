@@ -19,7 +19,7 @@ Every hand-written line must change what an agent does; keep each short. No note
 
 ## Map (auto-generated, do not edit). Per crate: `### name (folder): description. Uses ...`, then file (under the crate's src/), ~lines, desc
 <!-- map:start -->
-### inku (crates/inku/src/) gtk: The app: the GTK window, canvas widget, dock, pickers and every flow (save, open, effects, benchmark). Uses inku-core, inku-diag, inku-doc, inku-file, inku-gpu, inku-mip
+### inku (crates/inku/src/) gtk: The app: the GTK window, canvas widget, dock, pickers and every flow (save, open, effects, benchmark). Uses inku-brush, inku-core, inku-diag, inku-doc, inku-file, inku-gpu, inku-mip
 app/ask.rs ~250L The cards that ask before anything is lost (replace a file, discard
 app/files.rs ~350L Save, open and new: the flows behind Ctrl+S, Ctrl+Shift+S, Ctrl+E
 app/file_status.rs ~650L The file status in the title bar: what the drawing is, what was last
@@ -33,16 +33,6 @@ bench/mod.rs ~600L Scripted benchmark: drives the real canvas on the real frame 
 bench/report.rs ~450L Results: finishing a scenario (its numbers, checks and screenshots)
 bench/scenarios.rs ~350L The scenarios: what each one does (its actions over time), their
 bench_stats.rs ~1050L Benchmark results as data (GTK-free): the `results.tsv` the scripted
-brush/blend.rs ~200L The pixel maths of the brush engines: blend modes, the alpha lock
-brush/dynamics.rs ~500L Brush dynamics: what the pen does (sensors) shaping what the brush does
-brush/engine.rs ~50L The engines a stroke draws with, behind one interface (`Engine`)
-brush/golden.rs ~350L Brush reference pictures: the safety net for reworking the brush
-brush/gpu_ink.rs ~950L GPU brush rasterisation and compositing
-brush/gpu_wet.rs ~800L The Blend tool on the GPU
-brush/ink/gpu.rs ~200L The ink engine on the GPU: handing a stroke's stamps and sweeps
-brush/ink/mod.rs ~400L The ink engine: every brush but the Blend tool, on one raster path
-brush/ink/tests.rs ~400L Tests of the ink engine (on the GPU: they need a compute device
-brush/library.rs ~350L The brush library: named presets to choose from in the brush editor
 brushmenu/curve.rs ~250L A response-curve editor: the curve a sensor goes through
 brushmenu/dynamics.rs ~600L The Dynamics page: what follows the pen (`brush::dynamics`)
 brushmenu/mod.rs ~400L The brush editor: right-click the brush button in the dock
@@ -51,23 +41,6 @@ brushmenu/presets.rs ~300L The preset chooser in the editor's header: a button n
 brushmenu/stroke.rs ~100L The Stroke page: how the stroke follows the pen (`brush::path`)
 brushmenu/tip.rs ~300L The Tip page: the footprint (the analytic shape or an image, each shown
 brushmenu/widgets.rs ~350L The brush editor's own widgets: a slider with two thumbs (`Range`)
-brush/mix.rs ~200L The colour spaces the Blend tool mixes in (`MixSpace`): a pixel
-brush/mod.rs ~50L Brushes: everything between a pen sample and the pixels it changes
-brush/path.rs ~350L The path a stroke follows: pen samples in, the samples to draw out
-brush/pigment.rs ~400L Mixing colours as paint (Kubelka-Munk): the Paint mix space of the wet
-brush/png.rs ~50L Pictures written for a person to look at (the tests' `INKU_GOLDEN_PNG`
-brush/preset.rs ~450L Brush presets: everything the user can set about a brush, as data
-brush/preview.rs ~150L A short stroke drawn with a preset, for the brush editor: the real
-brush/program.rs ~500L A brush compiled for a stroke: the tool, its preset, size, opacity
-brush/readback.rs ~350L Results of GPU submits coming back to the CPU without stalling it: each
-brush/source.rs ~150L What the wet engine picks paint up from when that is more than
-brush/stroke.rs ~250L A stroke in progress: the one object the canvas talks to (`add_pen`
-brush/texture.rs ~250L Brush textures: the built-in tip images (`TipShape`) and the paper grain
-brush/tip.rs ~300L The brush footprint: which pixels one stamp covers and how much
-brush/wet/gpu.rs ~250L The wet engine on the GPU: when a stroke goes there, planning
-brush/wet/mod.rs ~450L The wet engine (`Smudge`): the Blend tool's, and the pen's with wet ink
-brush/wet/paint.rs ~200L The paint the brush carries, the parts decided on the CPU for the GPU
-brush/wet/tests.rs ~750L Tests of the wet engine (on the GPU: they need a compute device
 canvas/bench_hooks.rs ~200L Hooks the scripted benchmark (`crate::bench`) drives the canvas through
 canvas/camera.rs ~100L Moving the view: zoom, roll, flip, reset and fit
 canvas/cursor.rs ~700L The brush cursor, the tool tag beside it, and the eyedropper (its loupe
@@ -112,7 +85,7 @@ effects/mod.rs ~600L Layer effects: blurs, colour adjustments (perceptual, in OK
 effects/params.rs ~50L Short ways to write an effect's settings (`slider`, `choice`, `toggle`
 effects/perceptual.rs ~200L The colour effects worked in OKLab / OKLCH, on the GPU only
 effects/sort.rs ~200L Pixel sorting: runs of pixels along rows or columns, sorted
-effects/tests.rs ~250L Tests of the effects: what each does to known pictures, and its edge
+effects/tests.rs ~300L Tests of the effects: what each does to known pictures, and its edge
 effects_ui/fields.rs ~400L The effect bar's settings: one widget per setting (`Field`), built
 effects_ui/layout.rs ~150L Where the settings sit in the bar: the spots they keep, the cell width
 effects_ui/mod.rs ~550L The effect bar: where an effect's settings are set, over the canvas
@@ -147,8 +120,36 @@ render/visible.rs ~700L Each frame's tiles: what the view wants, what is ready, 
 render/worker.rs ~350L The mip worker: a thread that builds a zoom level's tile pictures
 settings.rs ~500L Small, versioned user preferences for inku
 thumb.rs ~250L Small thumbnails drawn by GSK on the GPU (the dock's navigator
-tool.rs ~100L Tools and their settings as plain data (the dock picks and edits them)
 transform.rs ~200L The transform tool (Ctrl+T): move and scale the selection, or the whole
+### inku-brush (crates/inku-brush/src/): Brushes: everything between a pen sample and the pixels it changes (dynamics, the path, tips, presets, the ink and wet engines on the GPU), and the tools as data. Uses inku-core, inku-diag, inku-doc, inku-gpu
+blend.rs ~200L The pixel maths of the brush engines: blend modes, the alpha lock
+dynamics.rs ~500L Brush dynamics: what the pen does (sensors) shaping what the brush does
+engine.rs ~50L The engines a stroke draws with, behind one interface (`Engine`)
+golden.rs ~350L Brush reference pictures: the safety net for reworking the brush
+gpu_ink.rs ~950L GPU brush rasterisation and compositing
+gpu_wet.rs ~800L The Blend tool on the GPU
+ink/gpu.rs ~200L The ink engine on the GPU: handing a stroke's stamps and sweeps
+ink/mod.rs ~400L The ink engine: every brush but the Blend tool, on one raster path
+ink/tests.rs ~400L Tests of the ink engine (on the GPU: they need a compute device
+library.rs ~350L The brush library: named presets to choose from in the brush editor
+lib.rs ~50L Brushes: everything between a pen sample and the pixels it changes
+mix.rs ~200L The colour spaces the Blend tool mixes in (`MixSpace`): a pixel
+path.rs ~350L The path a stroke follows: pen samples in, the samples to draw out
+pigment.rs ~400L Mixing colours as paint (Kubelka-Munk): the Paint mix space of the wet
+png.rs ~50L Pictures written for a person to look at (the tests' `INKU_GOLDEN_PNG`
+preset.rs ~450L Brush presets: everything the user can set about a brush, as data
+preview.rs ~150L A short stroke drawn with a preset, for the brush editor: the real
+program.rs ~500L A brush compiled for a stroke: the tool, its preset, size, opacity
+readback.rs ~350L Results of GPU submits coming back to the CPU without stalling it: each
+source.rs ~150L What the wet engine picks paint up from when that is more than
+stroke.rs ~250L A stroke in progress: the one object the canvas talks to (`add_pen`
+texture.rs ~250L Brush textures: the built-in tip images (`TipShape`) and the paper grain
+tip.rs ~300L The brush footprint: which pixels one stamp covers and how much
+tool.rs ~100L Tools and their settings as plain data (the dock picks and edits them)
+wet/gpu.rs ~250L The wet engine on the GPU: when a stroke goes there, planning
+wet/mod.rs ~450L The wet engine (`Smudge`): the Blend tool's, and the pen's with wet ink
+wet/paint.rs ~200L The paint the brush carries, the parts decided on the CPU for the GPU
+wet/tests.rs ~750L Tests of the wet engine (on the GPU: they need a compute device
 ### inku-core (crates/inku-core/src/): The plain maths everything stands on: pixels, rectangles and rasters, transforms, the view, colour conversions, the CPU pool
 calc.rs ~150L A tiny calculator for number fields (as in Krita): type `1024*2`
 color_math.rs ~100L UI-independent colour conversion routines shared by the document engine

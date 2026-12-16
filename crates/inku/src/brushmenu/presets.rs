@@ -5,9 +5,9 @@
 //! while it is open), so it asks in a small window of its own.
 
 use super::Edit;
-use crate::brush::library::{builtins, name_of, Library, Named};
-use crate::brush::preset::BrushPreset;
-use crate::tool::Tool;
+use inku_brush::library::{builtins, name_of, Library, Named};
+use inku_brush::preset::BrushPreset;
+use inku_brush::tool::Tool;
 use gtk4 as gtk;
 use gtk::{glib, prelude::*};
 use std::cell::{Cell, RefCell};

@@ -51,14 +51,14 @@ use super::mix::MixSpace;
 use super::source::PickupSource;
 use super::preset::BrushDirection;
 use std::sync::Arc;
-use crate::brush::blend::AlphaLock;
+use crate::blend::AlphaLock;
 use super::dynamics::Sample;
 use super::engine::{gpu_allowed, Engine, MAX_STAMPS_PER_SEGMENT};
 use super::tip::*;
 use inku_core::compute::par_chunks;
 use crate::{
-    brush::preset::SmudgeKind,
-    brush::program::BrushProgram,
+    preset::SmudgeKind,
+    program::BrushProgram,
 };
 use inku_doc::Doc;
 use inku_core::raster::IRect;
@@ -84,7 +84,7 @@ const PARALLEL_MIN_AREA: usize = 24 * 1024;
 /// keep their detail when smearing (like Krita's full-resolution smudge) instead of turning into
 /// a blurry, blocky copy. The same on the CPU and the GPU, so they carry the same paint.
 const GRID_TARGET: i32 = 384;
-const _: () = assert!((GRID_TARGET + 2) as u32 <= crate::brush::gpu_wet::MAX_G);
+const _: () = assert!((GRID_TARGET + 2) as u32 <= crate::gpu_wet::MAX_G);
 
 /// Canvas pixels per cell of the carried paint.
 fn cell_for(size: i32, target: i32) -> i32 {
@@ -401,7 +401,7 @@ impl Engine for Smudge {
         self.pos = (x, y);
     }
 
-    fn collect(&mut self, doc: &mut Doc, mode: crate::brush::readback::Collect) -> bool {
+    fn collect(&mut self, doc: &mut Doc, mode: crate::readback::Collect) -> bool {
         self.collect_gpu(doc, mode)
     }
 
@@ -415,7 +415,7 @@ impl Engine for Smudge {
         }
     }
 
-    fn take_outputs(&mut self) -> Vec<crate::brush::gpu_ink::BrushOutput> {
+    fn take_outputs(&mut self) -> Vec<crate::gpu_ink::BrushOutput> {
         self.gpu.as_mut().map_or_else(Vec::new, |g| g.take_outputs())
     }
 

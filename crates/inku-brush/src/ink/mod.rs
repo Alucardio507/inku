@@ -33,8 +33,8 @@ use super::engine::{gpu_allowed, Engine, MAX_STAMPS_PER_SEGMENT};
 use super::dynamics::Sample;
 use super::tip::*;
 use crate::{
-    brush::preset::{BrushDirection, DEFAULT_SPACING},
-    brush::program::BrushProgram,
+    preset::{BrushDirection, DEFAULT_SPACING},
+    program::BrushProgram,
 };
 use inku_doc::{Doc, TILE};
 use inku_core::raster::{square_sweep, IRect, RoundBrush};
@@ -80,7 +80,7 @@ pub(super) struct Dabs {
     /// Canvas height in tiles.
     th: i32,
     /// Per-stroke GPU engine (device and masks are shared process-wide; stroke alpha lives here).
-    pub(super) gpu: Option<crate::brush::gpu_ink::GpuBrushEngine>,
+    pub(super) gpu: Option<crate::gpu_ink::GpuBrushEngine>,
     /// Hand GPU results to the canvas on the GPU too (see `Stroke::set_gpu_capture`).
     gpu_capture: bool,
     /// Set when there is no GPU engine or it failed: the rest of the stroke draws nothing.
@@ -96,9 +96,9 @@ pub(super) struct Dabs {
     defer: bool,
     /// Reused planning/upload scratch for the GPU path.
     gpu_kept: Vec<(IRect, i32, Footprint)>,
-    gpu_dabs: Vec<crate::brush::gpu_ink::GpuDab>,
+    gpu_dabs: Vec<crate::gpu_ink::GpuDab>,
     gpu_rows: Vec<[i32; 4]>,
-    gpu_chunks: Vec<crate::brush::gpu_ink::Chunk>,
+    gpu_chunks: Vec<crate::gpu_ink::Chunk>,
     gpu_tile: Vec<u32>,
 }
 
@@ -299,7 +299,7 @@ impl Dabs {
         self.ensure_flow_lut(st);
         if self.gpu.is_none() && dabs.iter().any(Footprint::paints) {
             if gpu_allowed() {
-                self.gpu = crate::brush::gpu_ink::GpuBrushEngine::try_new(self.tw as u32, self.th as u32);
+                self.gpu = crate::gpu_ink::GpuBrushEngine::try_new(self.tw as u32, self.th as u32);
             }
             match self.gpu.as_mut() {
                 Some(engine) => engine.set_capture(self.gpu_capture),
@@ -340,7 +340,7 @@ impl Engine for Dabs {
 
     /// Write finished GPU results into the document. If the device fails while collecting, the
     /// stroke ends there.
-    fn collect(&mut self, doc: &mut Doc, mode: crate::brush::readback::Collect) -> bool {
+    fn collect(&mut self, doc: &mut Doc, mode: crate::readback::Collect) -> bool {
         let Some(mut engine) = self.gpu.take() else { return false };
         let mut wrote = false;
         let result = engine.collect(mode, &mut |rect: &IRect, painted: &[u32], spans: &[u32]| {
@@ -364,7 +364,7 @@ impl Engine for Dabs {
         }
     }
 
-    fn take_outputs(&mut self) -> Vec<crate::brush::gpu_ink::BrushOutput> {
+    fn take_outputs(&mut self) -> Vec<crate::gpu_ink::BrushOutput> {
         self.gpu.as_mut().map_or_else(Vec::new, |g| g.take_outputs())
     }
 

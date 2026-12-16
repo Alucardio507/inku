@@ -30,10 +30,10 @@ use std::{borrow::Cow, sync::Arc};
 use bytemuck::{Pod, Zeroable};
 
 use crate::{
-    brush::gpu_ink::{BrushOutput, OutputChunk},
-    brush::readback::Collect,
-    brush::readback::Dirty,
-    brush::readback::Readbacks,
+    gpu_ink::{BrushOutput, OutputChunk},
+    readback::Collect,
+    readback::Dirty,
+    readback::Readbacks,
 };
 use inku_gpu::GpuContext;
 use inku_gpu::util::storage_entry;
@@ -148,7 +148,7 @@ pub(crate) struct Job {
 const SMUDGE_WGSL: &str = include_str!("gpu_wet/smudge.wgsl");
 
 fn shader_source() -> String {
-    [crate::brush::gpu_ink::COVERAGE_WGSL, crate::brush::gpu_ink::TIP_WGSL, &crate::brush::pigment::wgsl(), crate::brush::blend::THRESHOLD_WGSL, SMUDGE_WGSL].concat()
+    [crate::gpu_ink::COVERAGE_WGSL, crate::gpu_ink::TIP_WGSL, &crate::pigment::wgsl(), crate::blend::THRESHOLD_WGSL, SMUDGE_WGSL].concat()
 }
 
 // ---- pipelines (built once, on the device-init thread) -----------------------------------------------------
@@ -243,7 +243,7 @@ pub(crate) struct SmudgeGpu {
     ctx: Arc<GpuContext>,
     /// The device's Blend kernels, and the brush's (for the tip images and the paper grain).
     wet: Arc<Pipelines>,
-    ink: Arc<crate::brush::gpu_ink::Pipelines>,
+    ink: Arc<crate::gpu_ink::Pipelines>,
     w: i32,
     h: i32,
     tiles_w: u32,
@@ -292,10 +292,10 @@ pub(crate) fn kernels(ctx: &GpuContext) -> Option<Arc<Pipelines>> {
 
 impl SmudgeGpu {
     /// A resident engine for this document, if the device and its Blend pipelines are ready.
-    pub(crate) fn try_new(doc: &Doc, source: Option<Arc<PickupSource>>, shape: crate::brush::texture::TipShape) -> Option<Self> {
+    pub(crate) fn try_new(doc: &Doc, source: Option<Arc<PickupSource>>, shape: crate::texture::TipShape) -> Option<Self> {
         let ctx = inku_gpu::shared_context()?;
         let wet = kernels(&ctx)?;
-        let ink = crate::brush::gpu_ink::kernels(&ctx)?;
+        let ink = crate::gpu_ink::kernels(&ctx)?;
         let (w, h) = (doc.width(), doc.height());
         if w <= 0 || h <= 0 {
             return None;
@@ -539,7 +539,7 @@ impl SmudgeGpu {
         // they are marked for `read_back`, and gathered only to be shown (`outputs`).
         let direct = touched.filter(|r| {
             let bytes = 4 * (r.x1 - r.x0) as u64 * (r.y1 - r.y0) as u64;
-            !crate::brush::readback::async_readback_enabled() || self.dirty.direct(bytes)
+            !crate::readback::async_readback_enabled() || self.dirty.direct(bytes)
         });
         if let (Some(r), None) = (touched, direct) {
             self.dirty.add(r);
@@ -750,7 +750,7 @@ impl SmudgeGpu {
     /// clip them to it)
     /// `[~min_x, max_x + 1]` (canvas x; `max_x + 1 == 0` = nothing changed on that row). Applying
     /// them in submit order gives the same document as waiting for each submit in turn. `mode`
-    /// says whether to wait for the device (see `crate::brush::readback::Collect`). On error the remaining results
+    /// says whether to wait for the device (see `crate::readback::Collect`). On error the remaining results
     /// are dropped.
     pub(crate) fn collect(&mut self, mode: Collect, visit: &mut dyn FnMut(&IRect, &[u32], &[u32])) -> Result<(), ()> {
         if self.dirty.due(mode == Collect::All) {

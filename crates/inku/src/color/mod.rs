@@ -28,7 +28,7 @@
 
 use inku_core::calc;
 use crate::canvas::InkCanvas;
-use crate::tool::MIN_OPACITY;
+use inku_brush::tool::MIN_OPACITY;
 use gtk4 as gtk;
 use gtk::{gdk, glib, prelude::*};
 use gdk::cairo;

@@ -201,7 +201,7 @@ impl State {
         };
         // Hovering (no pressure) shows the default size; touching follows pressure.
         let width = pressure.map_or(st.default_width, |p| {
-            self.stroke.as_ref().and_then(Stroke::width_now).unwrap_or_else(|| st.width(&crate::brush::dynamics::Sample::at(p)))
+            self.stroke.as_ref().and_then(Stroke::width_now).unwrap_or_else(|| st.width(&inku_brush::dynamics::Sample::at(p)))
         });
         let (x, y) = self.resize.map_or(self.pointer, |r| r.anchor); // locked while resizing
         Some((x, y, brush_px(width), st.roundness))

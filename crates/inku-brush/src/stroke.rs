@@ -9,7 +9,7 @@ use super::dynamics::Sample;
 use super::engine::{self, Engine};
 use super::path::{Path, PenSample};
 use super::source::PickupSource;
-use crate::{brush::program::BrushProgram, brush::readback::Collect};
+use crate::{program::BrushProgram, readback::Collect};
 use inku_doc::Doc;
 
 pub struct Stroke {
@@ -94,7 +94,7 @@ impl Stroke {
     }
 
     /// Ask the GPU brush (now and for the rest of the stroke) to keep a GPU-side copy of its
-    /// results for `take_gpu_outputs` (see `crate::brush::gpu_ink::BrushOutput`).
+    /// results for `take_gpu_outputs` (see `crate::gpu_ink::BrushOutput`).
     pub fn set_gpu_capture(&mut self, on: bool) {
         self.gpu_capture = on;
         for e in &mut self.engines {
@@ -103,7 +103,7 @@ impl Stroke {
     }
 
     /// The GPU brush results captured since the last call (empty unless `set_gpu_capture`).
-    pub fn take_gpu_outputs(&mut self) -> Vec<crate::brush::gpu_ink::BrushOutput> {
+    pub fn take_gpu_outputs(&mut self) -> Vec<crate::gpu_ink::BrushOutput> {
         self.engines.iter_mut().flat_map(|e| e.take_outputs()).collect()
     }
 

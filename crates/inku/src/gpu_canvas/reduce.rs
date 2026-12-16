@@ -3,7 +3,7 @@
 
 use super::*;
 
-/// Writes a brush submit's results (see `crate::brush::gpu_ink::BrushOutput`) into the resident full-resolution
+/// Writes a brush submit's results (see `inku_brush::gpu_ink::BrushOutput`) into the resident full-resolution
 /// document tiles of the atlas: every changed pixel into its own tile and into the gutter of each
 /// neighbour whose picture's border shows it (the border `doc::TileWindow` builds on upload). One
 /// workgroup layer per chunk; tiles whose slot is on another page are left for that page's
@@ -132,7 +132,7 @@ impl GpuCanvas {
     /// the layer (`grid` = tiles across, down) to `slot_code` of its level-0 slot, or `NO_SLOT`
     /// (that tile is left alone). Queued after everything submitted so far, so a frame composited
     /// afterwards shows it. False if the device cannot do it (nothing was queued).
-    pub(crate) fn scatter_brush(&mut self, outputs: &[crate::brush::gpu_ink::BrushOutput], table: &[u32], grid: (u32, u32)) -> bool {
+    pub(crate) fn scatter_brush(&mut self, outputs: &[inku_brush::gpu_ink::BrushOutput], table: &[u32], grid: (u32, u32)) -> bool {
         if self.scatter.is_none() || table.len() != (grid.0 * grid.1) as usize {
             return false;
         }

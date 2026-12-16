@@ -116,6 +116,9 @@
         CARGO_BUILD_RUSTFLAGS = "-C link-arg=-fuse-ld=mold";
         shellHook = ''
           export XDG_DATA_DIRS="$GSETTINGS_SCHEMAS_PATH:$XDG_DATA_DIRS"
+          # wgpu opens the Vulkan / GL loaders at run time: the test binaries of the crates without
+          # GTK (which would bring them along) find them here, as the app's wrapper does.
+          export LD_LIBRARY_PATH="${lib.makeLibraryPath [ pkgs.vulkan-loader pkgs.libglvnd ]}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           [ -d .git ] && [ ! -e .git/hooks/pre-commit ] && ln -s ../../scripts/agents-map.sh .git/hooks/pre-commit || true
         '';
       };

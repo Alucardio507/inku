@@ -43,7 +43,7 @@ use std::{
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::brush::readback::{async_readback_enabled, Collect, Dirty, Readbacks};
+use crate::readback::{async_readback_enabled, Collect, Dirty, Readbacks};
 use inku_gpu::{make_buffer, GpuContext};
 use inku_gpu::util::compute_pipeline;
 use inku_core::raster::IRect;
@@ -88,7 +88,7 @@ const BRUSH_MAIN_WGSL: &str = include_str!("gpu_ink/brush_main.wgsl");
 const MASK_WGSL: &str = include_str!("gpu_ink/mask.wgsl");
 
 fn brush_shader_source() -> String {
-    [BRUSH_HEAD_WGSL, COVERAGE_WGSL, TIP_WGSL, SAMPLING_WGSL, BLEND_WGSL, crate::brush::blend::THRESHOLD_WGSL, BRUSH_MAIN_WGSL].concat()
+    [BRUSH_HEAD_WGSL, COVERAGE_WGSL, TIP_WGSL, SAMPLING_WGSL, BLEND_WGSL, crate::blend::THRESHOLD_WGSL, BRUSH_MAIN_WGSL].concat()
 }
 
 /// The tip image and paper grain on the GPU (texture::sample_tip, tip::tip_at,
@@ -164,29 +164,29 @@ impl GpuDab {
 /// canvas writes them into its resident document tiles, so a dab shows on screen without waiting
 /// for the readback; see `GpuBrushEngine::set_capture`). The readback into the document happens
 /// as always: this is a second, GPU-side copy of the same results.
-pub(crate) struct BrushOutput {
+pub struct BrushOutput {
     /// The painted pixels of every chunk (packed premultiplied RGBA words), then their span
     /// tables (per row `[!min_x, max_x + 1]`, relative to the chunk; 0 = row unchanged).
-    pub(crate) buffer: wgpu::Buffer,
-    pub(crate) chunks: Vec<OutputChunk>,
+    pub buffer: wgpu::Buffer,
+    pub chunks: Vec<OutputChunk>,
 }
 
 /// Where one chunk's results lie in `BrushOutput::buffer` (offsets in 32-bit words).
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct OutputChunk {
-    pub(crate) rect: IRect,
-    pub(crate) painted_word: u32,
-    pub(crate) span_word: u32,
+pub struct OutputChunk {
+    pub rect: IRect,
+    pub painted_word: u32,
+    pub span_word: u32,
     /// The canvas x that span x 0 stands for: the chunk's left edge for the brush (its spans
     /// are relative to the chunk), 0 for the Blend tool (its spans are canvas x).
-    pub(crate) span_x0: i32,
+    pub span_x0: i32,
 }
 
 /// A rectangle of the canvas evaluated by one dispatch, with the dabs that cover it.
 #[derive(Clone, Debug)]
 pub(crate) struct Chunk {
     /// Canvas rectangle (already clipped to the canvas). Every tile it touches must be resident.
-    pub(crate) rect: IRect,
+    pub rect: IRect,
     /// Dabs of the `run` call's dab list, in paint order.
     pub(crate) dabs: Range<usize>,
     /// Dimension of the cached supersampled mask this chunk's unturned dabs use (0 = analytic).
@@ -269,7 +269,7 @@ impl Pipelines {
             use wgpu::util::DeviceExt;
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("inku paper grain"),
-                contents: crate::brush::texture::grain(),
+                contents: crate::texture::grain(),
                 usage: wgpu::BufferUsages::STORAGE,
             })
         };
@@ -301,7 +301,7 @@ impl Pipelines {
 
     /// The tip image of `shape` on the device (made once), or the empty buffer for the analytic
     /// shape (the binding must still be valid).
-    pub(crate) fn tip_buffer(&self, ctx: &GpuContext, shape: crate::brush::texture::TipShape) -> Arc<wgpu::Buffer> {
+    pub(crate) fn tip_buffer(&self, ctx: &GpuContext, shape: crate::texture::TipShape) -> Arc<wgpu::Buffer> {
         let Some(img) = shape.image() else { return self.dummy_mask.clone() };
         let mut tips = self.tips.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, b)) = tips.iter().find(|(k, _)| *k == shape.index()) {

@@ -6,8 +6,8 @@ use super::*;
 impl Dabs {
     /// The device failed: write what did come back into the document and end the stroke there
     /// (later dabs draw nothing).
-    pub(super) fn abandon_gpu(&mut self, doc: &mut Doc, mut engine: crate::brush::gpu_ink::GpuBrushEngine) {
-        let _ = engine.collect(crate::brush::readback::Collect::All, &mut |rect: &IRect, painted: &[u32], spans: &[u32]| {
+    pub(super) fn abandon_gpu(&mut self, doc: &mut Doc, mut engine: crate::gpu_ink::GpuBrushEngine) {
+        let _ = engine.collect(crate::readback::Collect::All, &mut |rect: &IRect, painted: &[u32], spans: &[u32]| {
             write_back_spans(doc, rect, painted, spans);
         });
         inku_diag::log::warn("GPU brush failed; the stroke ends here");
@@ -53,13 +53,13 @@ impl Dabs {
         for (_, _, f) in &self.gpu_kept {
             self.gpu_dabs.push(match *f {
                 Footprint::Stamp(d) => {
-                    crate::brush::gpu_ink::GpuDab::new(d.x - ox as f64, d.y - oy as f64, brush_px(d.size), d.angle, d.strength, d.flow)
+                    crate::gpu_ink::GpuDab::new(d.x - ox as f64, d.y - oy as f64, brush_px(d.size), d.angle, d.strength, d.flow)
                 }
                 Footprint::Sweep { rect, first, .. } => {
                     let rows = &self.sweep_rows[first..first + (rect.y1 - rect.y0) as usize];
                     let at = self.gpu_rows.len();
                     self.gpu_rows.extend(rows.iter().map(|r| [r[0] - ox, r[1] - ox, r[2] - ox, r[3] - ox]));
-                    crate::brush::gpu_ink::GpuDab::sweep(rect.y0 - oy, at, rows.len())
+                    crate::gpu_ink::GpuDab::sweep(rect.y0 - oy, at, rows.len())
                 }
             });
         }
@@ -73,7 +73,7 @@ impl Dabs {
             let (mut rect, mut mask, _) = self.gpu_kept[start];
             let mut biggest = rect_area(&rect);
             let mut end = start + 1;
-            while end < self.gpu_kept.len() && end - start < crate::brush::gpu_ink::MAX_GPU_DABS {
+            while end < self.gpu_kept.len() && end - start < crate::gpu_ink::MAX_GPU_DABS {
                 let (next, next_mask, _) = self.gpu_kept[end];
                 if mask != 0 && next_mask != 0 && mask != next_mask {
                     break;
@@ -96,11 +96,11 @@ impl Dabs {
                 end += 1;
             }
             let width = (rect.x1 - rect.x0).max(1) as usize;
-            let rows = (crate::brush::gpu_ink::MAX_GPU_PIXELS / width).max(1) as i32;
+            let rows = (crate::gpu_ink::MAX_GPU_PIXELS / width).max(1) as i32;
             let mut y = rect.y0;
             while y < rect.y1 {
                 let y1 = y.saturating_add(rows).min(rect.y1);
-                self.gpu_chunks.push(crate::brush::gpu_ink::Chunk {
+                self.gpu_chunks.push(crate::gpu_ink::Chunk {
                     rect: IRect { x0: rect.x0, y0: y, x1: rect.x1, y1 },
                     dabs: start..end,
                     mask_dim: mask,

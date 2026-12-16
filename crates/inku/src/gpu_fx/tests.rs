@@ -6,7 +6,7 @@ use super::*;
 use crate::effects::Value;
 
 /// The shared GPU device, or None (no GPU on this machine: the tests skip).
-pub(super) fn device_ready() -> bool {
+pub(crate) fn device_ready() -> bool {
     gpu::initialize_async();
     let started = std::time::Instant::now();
     while !gpu::initialization_finished() && started.elapsed().as_secs() < 20 {

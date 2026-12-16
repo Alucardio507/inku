@@ -79,7 +79,6 @@ mod app;
 mod backdrop;
 mod bench;
 mod bench_stats;
-mod brush;
 mod brushmenu;
 mod canvas;
 mod color;
@@ -95,7 +94,6 @@ mod pointer_lock;
 mod render;
 mod settings;
 mod thumb;
-mod tool;
 mod transform;
 
 use gtk4 as gtk;
