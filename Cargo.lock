@@ -799,6 +799,7 @@ dependencies = [
  "inku-diag",
  "inku-doc",
  "inku-file",
+ "inku-gpu",
  "jpegxl-rs",
  "jpegxl-sys",
  "libc",
@@ -844,6 +845,16 @@ dependencies = [
  "inku-diag",
  "inku-doc",
  "jpegxl-rs",
+]
+
+[[package]]
+name = "inku-gpu"
+version = "0.3.6"
+dependencies = [
+ "ash",
+ "inku-diag",
+ "pollster",
+ "wgpu",
 ]
 
 [[package]]

@@ -6,10 +6,8 @@ use std::sync::{mpsc, Mutex};
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::{
-    gpu::{make_buffer, shared_context, GpuContext},
-    gpu_util::compute_pipeline,
-};
+use inku_gpu::{make_buffer, shared_context, GpuContext};
+use inku_gpu::util::compute_pipeline;
 
 // Mip generation for zoomed-out canvas tiles. Every mip shader starts with `MIP_COMMON_WGSL`; the
 // Lanczos3 ones also with `LANCZOS_WGSL`, whose two separable passes keep the number of taps

@@ -199,10 +199,10 @@ pub(crate) fn build_ui(gtk_app: &gtk::Application) {
     }
     log::set_enabled(settings::diagnostic_log()); // before the GPU thread starts, to catch its messages
     // Every subsystem's GPU kernels compile on the device's init thread, before they are needed.
-    crate::gpu::on_ready(crate::brush::warm_up);
-    crate::gpu::on_ready(crate::gpu_mip::warm_up);
-    crate::gpu::on_ready(crate::gpu_fx::warm_up);
-    crate::gpu::initialize_async();
+    inku_gpu::on_ready(crate::brush::warm_up);
+    inku_gpu::on_ready(crate::gpu_mip::warm_up);
+    inku_gpu::on_ready(crate::gpu_fx::warm_up);
+    inku_gpu::initialize_async();
     install_file_status_style();
     let canvas = InkCanvas::new();
     canvas.set_tool_settings(settings::load_tool_settings());
@@ -358,7 +358,7 @@ fn wait_for_gpu(app: &Rc<App>) {
         let weak = Rc::downgrade(app);
         glib::timeout_add_local(Duration::from_millis(35), move || {
             let Some(app) = weak.upgrade() else { return glib::ControlFlow::Break };
-            if crate::gpu::initialization_finished() {
+            if inku_gpu::initialization_finished() {
                 if crate::gpu_mip::supports_lanczos3() {
                     app.canvas.queue_draw();
                 }

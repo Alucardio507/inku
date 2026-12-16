@@ -53,8 +53,8 @@
 //! `atlas` (tile slots, uploads, readback), `frame` (compositing a frame), `reduce` (GPU-to-GPU
 //! work on resident tiles), `selection` (the selection overlay shader).
 
-use crate::gpu::GpuContext;
-use crate::gpu_util::{sampler_entry, storage_entry, texture_entry, uniform_entry};
+use inku_gpu::GpuContext;
+use inku_gpu::util::{sampler_entry, storage_entry, texture_entry, uniform_entry};
 use ash::vk;
 use bytemuck::Zeroable;
 use gtk4::{gdk, glib};
@@ -153,7 +153,7 @@ impl GpuCanvas {
         if matches!(std::env::var("INKU_GPU_CANVAS").as_deref(), Ok("0") | Ok("off") | Ok("false")) {
             return Err("switched off by INKU_GPU_CANVAS".into());
         }
-        let context = crate::gpu::shared_context().ok_or("no GPU device")?;
+        let context = inku_gpu::shared_context().ok_or("no GPU device")?;
         let display = gdk::Display::default().ok_or("no display")?;
         if !display.dmabuf_formats().contains(DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR) {
             return Err("GTK cannot import linear RGBA dmabufs on this display".into());

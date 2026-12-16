@@ -17,7 +17,7 @@ impl TileTextureCache {
     /// Start the GPU compositor once the device is ready. Cached GDK textures are dropped: from
     /// now on every tile picture lives in the GPU atlas.
     pub(super) fn try_start_gpu(&mut self) {
-        if self.gpu_tried || !crate::gpu::initialization_finished() {
+        if self.gpu_tried || !inku_gpu::initialization_finished() {
             return;
         }
         self.gpu_tried = true;

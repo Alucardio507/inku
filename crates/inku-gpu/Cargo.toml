@@ -1,0 +1,16 @@
+[package]
+name = "inku-gpu"
+description = "The shared compute device (one wgpu device and queue, opened off the main thread) and the small builders every GPU module uses"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+inku-diag = { path = "../inku-diag" }
+wgpu.workspace = true
+ash.workspace = true
+pollster.workspace = true
+
+[lints]
+workspace = true

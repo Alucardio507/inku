@@ -545,7 +545,7 @@ impl InkCanvas {
     pub fn new() -> Self {
         // Enumerate and initialise the compute device away from GTK's event thread (a stroke
         // begun before it is ready waits for it: `gpu::wait_until_ready`).
-        crate::gpu::initialize_async();
+        inku_gpu::initialize_async();
         glib::Object::new()
     }
 

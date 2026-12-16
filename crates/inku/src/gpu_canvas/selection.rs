@@ -25,8 +25,8 @@
 //! canvas then draws the selection the GSK way again.
 
 use super::{Affine, MAX_TARGETS, SharedFormat, Target};
-use crate::gpu::GpuContext;
-use crate::gpu_util::{sampler_entry, storage_entry, texture_entry, uniform_entry};
+use inku_gpu::GpuContext;
+use inku_gpu::util::{sampler_entry, storage_entry, texture_entry, uniform_entry};
 use gtk4::gdk;
 use std::sync::Arc;
 
@@ -565,12 +565,12 @@ mod tests {
     /// a failure would only show at run time, as the GSK overlay quietly coming back.
     #[test]
     fn the_overlay_shader_validates() {
-        crate::gpu::initialize_async();
+        inku_gpu::initialize_async();
         let started = std::time::Instant::now();
-        while !crate::gpu::initialization_finished() && started.elapsed().as_secs() < 20 {
+        while !inku_gpu::initialization_finished() && started.elapsed().as_secs() < 20 {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        let Some(context) = crate::gpu::shared_context() else { return }; // (no GPU here)
+        let Some(context) = inku_gpu::shared_context() else { return }; // (no GPU here)
         let device = &context.device;
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let _module = device.create_shader_module(wgpu::ShaderModuleDescriptor {

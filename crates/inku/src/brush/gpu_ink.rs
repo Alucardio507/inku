@@ -43,11 +43,9 @@ use std::{
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::{
-    gpu::{make_buffer, GpuContext},
-    brush::readback::{async_readback_enabled, Collect, Dirty, Readbacks},
-    gpu_util::compute_pipeline,
-};
+use crate::brush::readback::{async_readback_enabled, Collect, Dirty, Readbacks};
+use inku_gpu::{make_buffer, GpuContext};
+use inku_gpu::util::compute_pipeline;
 use inku_core::raster::IRect;
 
 use super::program::BrushProgram;
@@ -458,8 +456,8 @@ impl GpuBrushEngine {
     /// A fresh per-stroke engine for a canvas of `tiles_w` x `tiles_h` tiles, if the asynchronous
     /// device initialiser has completed.
     pub(crate) fn try_new(tiles_w: u32, tiles_h: u32) -> Option<Self> {
-        crate::gpu::initialize_async();
-        let context = crate::gpu::shared_context()?;
+        inku_gpu::initialize_async();
+        let context = inku_gpu::shared_context()?;
         let count = (tiles_w as usize).checked_mul(tiles_h as usize)?;
         if count == 0 {
             return None;

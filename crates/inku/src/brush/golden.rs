@@ -159,7 +159,7 @@ fn backdrop() -> Doc {
 
 /// One case's picture.
 fn paint(case: &Case) -> Doc {
-    assert!(crate::gpu::wait_until_ready(), "the brush tests need a compute device (a software adapter will do)");
+    assert!(inku_gpu::wait_until_ready(), "the brush tests need a compute device (a software adapter will do)");
     let base = case.tool.style();
     let mut style = base.scaled(case.width / base.default_width).with_opacity(case.opacity).with_preset(&case.opts);
     if case.tool != Tool::Eraser {
@@ -252,7 +252,7 @@ fn golden_pictures_are_unchanged() {
         save_png(px, case.name);
     }
     let lines: Vec<String> = cases.iter().zip(&pictures).map(|(case, px)| record(case, px, &back)).collect();
-    let device = crate::gpu::shared_context().map(|c| c.adapter.clone()).unwrap_or_default();
+    let device = inku_gpu::shared_context().map(|c| c.adapter.clone()).unwrap_or_default();
     if std::env::var_os("INKU_BLESS").is_some_and(|v| v != "0") {
         let header = format!(
             "# Brush reference pictures (see src/brush/golden.rs), recorded on: {device}\n# Re-record: INKU_BLESS=1 cargo test brush::golden\n"
@@ -309,7 +309,7 @@ fn golden_pictures_are_unchanged() {
 /// Hard brushes are swept shapes on the GPU (not stamps): the stroke runs there and paints.
 #[test]
 fn hard_brushes_sweep_on_the_gpu() {
-    assert!(crate::gpu::wait_until_ready(), "the brush tests need a compute device");
+    assert!(inku_gpu::wait_until_ready(), "the brush tests need a compute device");
     for roundness in [0.0, 1.0] {
         let style = Tool::Pen.style().scaled(4.0).with_preset(&BrushPreset::default().with(|o| o.tip.roundness = roundness));
         assert!(style.sweeps());

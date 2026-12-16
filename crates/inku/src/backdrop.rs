@@ -21,7 +21,7 @@
 //!   old flat backdrop. Removing this feature = deleting this file and its few call sites.
 
 use inku_doc::LayerStack;
-use crate::gpu::GpuContext;
+use inku_gpu::GpuContext;
 use std::collections::VecDeque;
 use gtk4::prelude::*;
 use gtk4::{gdk, glib};
@@ -495,7 +495,7 @@ impl Backdrop {
         self.last_us = now_us;
 
         if self.gpu.is_none() {
-            let Some(ctx) = crate::gpu::shared_context() else { return }; // (not ready yet)
+            let Some(ctx) = inku_gpu::shared_context() else { return }; // (not ready yet)
             self.gpu = Gpu::new(ctx);
             if self.gpu.is_none() {
                 self.broken = true;
@@ -1064,12 +1064,12 @@ mod tests {
     /// The shader builds and renders come back through the async readback, in colour.
     #[test]
     fn renders_and_reads_back() {
-        crate::gpu::initialize_async();
+        inku_gpu::initialize_async();
         let started = std::time::Instant::now();
-        while !crate::gpu::initialization_finished() && started.elapsed().as_secs() < 20 {
+        while !inku_gpu::initialization_finished() && started.elapsed().as_secs() < 20 {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        let Some(ctx) = crate::gpu::shared_context() else {
+        let Some(ctx) = inku_gpu::shared_context() else {
             eprintln!("no GPU: skipping");
             return;
         };

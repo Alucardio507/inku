@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use wgpu::{BindGroupLayoutEntry, BindingType, BufferBindingType, ShaderStages, TextureViewDimension};
 
 /// A compute pipeline (with the layout the shader implies) straight from WGSL source.
-pub(crate) fn compute_pipeline(device: &wgpu::Device, label: &str, source: &str, entry: &str) -> wgpu::ComputePipeline {
+pub fn compute_pipeline(device: &wgpu::Device, label: &str, source: &str, entry: &str) -> wgpu::ComputePipeline {
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(label),
         source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(source)),
@@ -31,17 +31,17 @@ fn buffer_entry(binding: u32, visibility: ShaderStages, ty: BufferBindingType) -
 }
 
 /// A uniform buffer.
-pub(crate) fn uniform_entry(binding: u32, visibility: ShaderStages) -> BindGroupLayoutEntry {
+pub fn uniform_entry(binding: u32, visibility: ShaderStages) -> BindGroupLayoutEntry {
     buffer_entry(binding, visibility, BufferBindingType::Uniform)
 }
 
 /// A storage buffer.
-pub(crate) fn storage_entry(binding: u32, visibility: ShaderStages, read_only: bool) -> BindGroupLayoutEntry {
+pub fn storage_entry(binding: u32, visibility: ShaderStages, read_only: bool) -> BindGroupLayoutEntry {
     buffer_entry(binding, visibility, BufferBindingType::Storage { read_only })
 }
 
 /// A sampled float texture (not multisampled).
-pub(crate) fn texture_entry(binding: u32, visibility: ShaderStages, view_dimension: TextureViewDimension, filterable: bool) -> BindGroupLayoutEntry {
+pub fn texture_entry(binding: u32, visibility: ShaderStages, view_dimension: TextureViewDimension, filterable: bool) -> BindGroupLayoutEntry {
     BindGroupLayoutEntry {
         binding,
         visibility,
@@ -51,6 +51,6 @@ pub(crate) fn texture_entry(binding: u32, visibility: ShaderStages, view_dimensi
 }
 
 /// A filtering sampler.
-pub(crate) fn sampler_entry(binding: u32, visibility: ShaderStages) -> BindGroupLayoutEntry {
+pub fn sampler_entry(binding: u32, visibility: ShaderStages) -> BindGroupLayoutEntry {
     BindGroupLayoutEntry { binding, visibility, ty: BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None }
 }

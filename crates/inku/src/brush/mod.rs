@@ -48,7 +48,7 @@ pub(crate) use stroke::Stroke;
 
 /// Build the brush and Blend kernels on the GPU init thread (`gpu::on_ready`), so the first
 /// stroke never waits for a shader compile.
-pub(crate) fn warm_up(ctx: &crate::gpu::GpuContext) {
+pub(crate) fn warm_up(ctx: &inku_gpu::GpuContext) {
     gpu_ink::kernels(ctx);
     gpu_wet::kernels(ctx);
 }

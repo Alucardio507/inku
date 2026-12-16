@@ -23,9 +23,9 @@ fn mirrored_and_turned_views_map_corners_like_gsk() {
 pub(crate) fn test_canvas() -> Option<(GpuCanvas, std::sync::MutexGuard<'static, ()>)> {
     static GTK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let guard = GTK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    crate::gpu::initialize_async();
+    inku_gpu::initialize_async();
     let started = std::time::Instant::now();
-    while !crate::gpu::initialization_finished() && started.elapsed().as_secs() < 20 {
+    while !inku_gpu::initialization_finished() && started.elapsed().as_secs() < 20 {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     if !gtk4::is_initialized() && gtk4::init().is_err() {

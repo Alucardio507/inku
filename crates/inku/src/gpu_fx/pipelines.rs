@@ -244,7 +244,7 @@ pub(super) struct Pipelines {
 
 pub(super) fn build_pipelines(device: &wgpu::Device) -> Option<Pipelines> {
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let make = |label: &str, source: &str| crate::gpu_util::compute_pipeline(device, label, source, "main");
+    let make = |label: &str, source: &str| inku_gpu::util::compute_pipeline(device, label, source, "main");
     let pipelines = Pipelines {
         to_f: make("inku fx to-float", TO_F_WGSL),
         from_f: make("inku fx from-float", FROM_F_WGSL),

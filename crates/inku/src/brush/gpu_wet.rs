@@ -31,12 +31,12 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::{
     brush::gpu_ink::{BrushOutput, OutputChunk},
-    gpu::GpuContext,
     brush::readback::Collect,
     brush::readback::Dirty,
     brush::readback::Readbacks,
-    gpu_util::storage_entry,
 };
+use inku_gpu::GpuContext;
+use inku_gpu::util::storage_entry;
 use inku_doc::Doc;
 use inku_core::raster::IRect;
 use super::source::PickupSource;
@@ -293,7 +293,7 @@ pub(crate) fn kernels(ctx: &GpuContext) -> Option<Arc<Pipelines>> {
 impl SmudgeGpu {
     /// A resident engine for this document, if the device and its Blend pipelines are ready.
     pub(crate) fn try_new(doc: &Doc, source: Option<Arc<PickupSource>>, shape: crate::brush::texture::TipShape) -> Option<Self> {
-        let ctx = crate::gpu::shared_context()?;
+        let ctx = inku_gpu::shared_context()?;
         let wet = kernels(&ctx)?;
         let ink = crate::brush::gpu_ink::kernels(&ctx)?;
         let (w, h) = (doc.width(), doc.height());

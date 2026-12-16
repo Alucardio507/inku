@@ -4,6 +4,8 @@
 //! registers their warm-ups (`on_ready`) so they compile on the init thread, before any stroke or
 //! zoom needs them.
 
+pub mod util;
+
 use std::{
     any::{Any, TypeId},
     collections::HashMap,
@@ -35,7 +37,7 @@ fn context_slot() -> &'static Mutex<Option<Arc<GpuContext>>> {
 }
 
 /// Start adapter/device creation on a worker thread. Safe to call more than once.
-pub(crate) fn initialize_async() {
+pub fn initialize_async() {
     let should_start = {
         let mut current = state().lock().unwrap_or_else(|e| e.into_inner());
         if *current == InitState::NotStarted {
@@ -76,7 +78,7 @@ pub(crate) fn initialize_async() {
 /// Run `hook` with the device once it is open: on the init thread before the device counts as
 /// ready, or on this one if it already does. For warm-ups (building a subsystem's `part` early);
 /// never needed for correctness.
-pub(crate) fn on_ready(hook: fn(&GpuContext)) {
+pub fn on_ready(hook: fn(&GpuContext)) {
     {
         let mut hooks = READY_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(waiting) = hooks.as_mut() {
@@ -90,7 +92,7 @@ pub(crate) fn on_ready(hook: fn(&GpuContext)) {
 }
 
 /// The shared compute device, once it has finished initialising.
-pub(crate) fn shared_context() -> Option<Arc<GpuContext>> {
+pub fn shared_context() -> Option<Arc<GpuContext>> {
     context_slot().lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
@@ -103,7 +105,7 @@ pub(crate) fn is_ready() -> bool {
 /// Wait (if it is still opening) for the device, then whether it is ready. The window shows
 /// before the device is open; the first stroke drawn that early waits for it here instead of
 /// running on a CPU engine.
-pub(crate) fn wait_until_ready() -> bool {
+pub fn wait_until_ready() -> bool {
     initialize_async();
     while !initialization_finished() {
         thread::sleep(std::time::Duration::from_millis(2));
@@ -112,29 +114,28 @@ pub(crate) fn wait_until_ready() -> bool {
 }
 
 /// Whether asynchronous GPU initialisation reached either a ready or failed terminal state.
-pub(crate) fn initialization_finished() -> bool {
+pub fn initialization_finished() -> bool {
     matches!(*state().lock().unwrap_or_else(|e| e.into_inner()), InitState::Ready | InitState::Failed)
 }
 
-pub(crate) fn make_buffer(device: &wgpu::Device, label: &str, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
+pub fn make_buffer(device: &wgpu::Device, label: &str, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false })
 }
 
-pub(crate) struct GpuContext {
-    pub(crate) instance: wgpu::Instance,
-    pub(crate) device: wgpu::Device,
-    pub(crate) queue: wgpu::Queue,
+pub struct GpuContext {
+    pub instance: wgpu::Instance,
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
     /// Each subsystem's kernels on this device, by type (see `part`).
     parts: RwLock<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
-    /// The adapter and its backend ("AMD Radeon ... (Vulkan)"): the brush tests' golden pictures
-    /// are exact on the device that recorded them.
-    #[cfg(test)]
-    pub(crate) adapter: String,
+    /// The adapter and its backend ("AMD Radeon ... (Vulkan)"): the GPU references (brush and
+    /// effect tests) are exact on the device that recorded them.
+    pub adapter: String,
     /// The device was opened with timestamp queries: brush submits report their GPU time.
-    pub(crate) timestamps: bool,
+    pub timestamps: bool,
     /// The device was opened with `VK_KHR_external_semaphore_fd`: a submission's end can be
     /// exported as a sync_file (the GPU canvas fences its shared images with it).
-    pub(crate) sync_fd: bool,
+    pub sync_fd: bool,
 }
 
 /// Open the device on Vulkan with `VK_KHR_external_semaphore_fd` added to what wgpu enables
@@ -174,7 +175,7 @@ impl GpuContext {
     /// A subsystem's state on this device (its pipelines and caches), one per type `T`: made by
     /// `make` on first use (other threads asking meanwhile wait for it), then shared. `None` if
     /// `make` gave none (shaders that failed to validate): asked again, it stays `None`.
-    pub(crate) fn part<T: Send + Sync + 'static>(&self, make: impl FnOnce(&GpuContext) -> Option<T>) -> Option<Arc<T>> {
+    pub fn part<T: Send + Sync + 'static>(&self, make: impl FnOnce(&GpuContext) -> Option<T>) -> Option<Arc<T>> {
         let known = self.parts.read().unwrap_or_else(|e| e.into_inner()).get(&TypeId::of::<T>()).cloned();
         let slot = known.unwrap_or_else(|| {
             let mut parts = self.parts.write().unwrap_or_else(|e| e.into_inner());
@@ -253,7 +254,6 @@ impl GpuContext {
             device,
             queue,
             parts: RwLock::new(HashMap::new()),
-            #[cfg(test)]
             adapter: format!("{} ({:?})", info.name, info.backend),
             timestamps,
             sync_fd,

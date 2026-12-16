@@ -289,14 +289,14 @@ mod tests {
 
     #[test]
     fn the_gpu_mixes_paint_as_the_cpu_does() {
-        crate::gpu::initialize_async();
+        inku_gpu::initialize_async();
         for _ in 0..100 {
-            if crate::gpu::initialization_finished() {
+            if inku_gpu::initialization_finished() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        let Some(ctx) = crate::gpu::shared_context() else {
+        let Some(ctx) = inku_gpu::shared_context() else {
             eprintln!("no compute device: skipping");
             return;
         };
@@ -332,7 +332,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 ";
         let (device, queue) = (&ctx.device, &ctx.queue);
-        let pipe = crate::gpu_util::compute_pipeline(device, "pigment test", &src, "main");
+        let pipe = inku_gpu::util::compute_pipeline(device, "pigment test", &src, "main");
         use wgpu::util::DeviceExt;
         let inp = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: None,
@@ -341,8 +341,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         });
         let bytes = (n * 16) as u64;
         let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
-        let outp = crate::gpu::make_buffer(device, "pigment out", bytes, usage);
-        let read = crate::gpu::make_buffer(device, "pigment read", bytes, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+        let outp = inku_gpu::make_buffer(device, "pigment out", bytes, usage);
+        let read = inku_gpu::make_buffer(device, "pigment read", bytes, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &pipe.get_bind_group_layout(0),

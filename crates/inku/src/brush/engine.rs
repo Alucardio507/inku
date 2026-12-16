@@ -66,5 +66,5 @@ pub(super) const MAX_STAMPS_PER_SEGMENT: usize = 4096;
 
 /// May strokes use the GPU (a device is ready, waiting for it if it is still opening)?
 pub(super) fn gpu_allowed() -> bool {
-    crate::gpu::wait_until_ready()
+    inku_gpu::wait_until_ready()
 }
