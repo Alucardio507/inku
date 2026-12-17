@@ -56,6 +56,12 @@ pub(super) const CURSOR_MARK_MAX: f64 = 9.0;
 
 pub(super) const CURSOR_MARK_MIN: f64 = 6.0;
 
+/// The exact pointer mark (see `draw_pointer_mark`): the radius of its dot and of the halo
+/// round it (logical px).
+pub(super) const POINTER_DOT: f32 = 1.0;
+
+pub(super) const POINTER_HALO: f32 = 2.0;
+
 /// How the brush cursor fills the pixel under the pointer (see `cursor_fill`).
 pub(super) enum CursorFill {
     Color(gdk::RGBA),
@@ -258,7 +264,27 @@ impl State {
     /// on any colour at least one of the two stands out. (An inverting "difference" cursor
     /// disappears on mid-grey: the inverse of 50% grey is 50% grey.) Lines are one device
     /// pixel wide or a little more, on whole device pixels, so they stay crisp at any screen scale.
+    /// Over it all, a small dot where the pointer really is (`draw_pointer_mark`): the footprint
+    /// says where the pixels will land, the dot where the pen is.
     pub(super) fn draw_cursor(&self, snap: &gtk::Snapshot, cur: (f64, f64, i32, f64)) {
+        self.draw_cursor_shape(snap, cur);
+        self.draw_pointer_mark(snap, (cur.0, cur.1));
+    }
+
+    /// The exact pointer position (screen space, unsnapped): a tiny dot in the cursor's line
+    /// colour over a halo, so it reads on any colour and inside a filled pixel. Two rounded
+    /// clips over colour nodes, drawn by GSK on the GPU.
+    pub(super) fn draw_pointer_mark(&self, snap: &gtk::Snapshot, (x, y): (f64, f64)) {
+        let (line, halo) = self.cursor_lines();
+        for (c, r) in [(halo, POINTER_HALO), (line, POINTER_DOT)] {
+            let rect = graphene::Rect::new(x as f32 - r, y as f32 - r, 2.0 * r, 2.0 * r);
+            snap.push_rounded_clip(&gsk::RoundedRect::from_rect(rect, r));
+            snap.append_color(&c, &rect);
+            snap.pop();
+        }
+    }
+
+    fn draw_cursor_shape(&self, snap: &gtk::Snapshot, cur: (f64, f64, i32, f64)) {
         let v = self.view;
         if cur.3 > 0.0 {
             self.draw_cursor_round(snap, cur); // a round brush: its footprint is round too

@@ -509,8 +509,12 @@ fn wire_keyboard(app: &Rc<App>) {
             gdk::Key::m => app.canvas.set_value_view(false),
             gdk::Key::n => app.canvas.set_frame_view(false),
             gdk::Key::Shift_L | gdk::Key::Shift_R => app.canvas.set_shift(false),
-            // Ctrl or Alt up ends a Ctrl+Alt+drag brush resize.
-            gdk::Key::Control_L | gdk::Key::Control_R | gdk::Key::Alt_L | gdk::Key::Alt_R => app.canvas.end_resize(),
+            // Ctrl up turns a zooming view drag back into a pan.
+            gdk::Key::Control_L | gdk::Key::Control_R => {
+                app.canvas.set_ctrl(false);
+                app.canvas.end_resize(); // (Ctrl or Alt up ends a Ctrl+Alt+drag brush resize)
+            }
+            gdk::Key::Alt_L | gdk::Key::Alt_R => app.canvas.end_resize(),
             gdk::Key::h => h_held.set(false),
             gdk::Key::f => f_held.set(false),
             gdk::Key::e => e_held.set(false),
@@ -561,6 +565,9 @@ fn wire_keyboard(app: &Rc<App>) {
                 return glib::Propagation::Stop;
             }
 
+            if matches!(k, gdk::Key::Control_L | gdk::Key::Control_R) {
+                app.canvas.set_ctrl(true); // a pan in progress becomes a zoom drag, at once
+            }
             // The keys that touch no pixels (view, brush size, tool choice) work everywhere.
             if harmless(k, shift, ctrl) {
                 return glib::Propagation::Stop;
@@ -642,6 +649,7 @@ fn wire_keyboard(app: &Rc<App>) {
             // Keys: both ways. A key let go in another window never reaches us.
             app.canvas.set_space(false);
             app.canvas.set_shift(false);
+            app.canvas.set_ctrl(false);
             app.canvas.set_value_view(false);
             for held in [&h_held, &f_held, &e_held, &g_held, &f11_held] {
                 held.set(false);

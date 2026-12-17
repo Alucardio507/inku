@@ -373,6 +373,7 @@ impl InkCanvas {
             st.shift = ev.modifier_state().contains(gdk::ModifierType::SHIFT_MASK);
             st.alt = ev.modifier_state().contains(gdk::ModifierType::ALT_MASK);
             st.ctrl = ev.modifier_state().contains(gdk::ModifierType::CONTROL_MASK);
+            cursor_changed |= st.view_drag_keys_changed(); // (Ctrl or Shift changed mid-drag: zoom, roll or move)
             let resize_keys = ev.modifier_state().contains(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK);
             let was_resizing = st.mode == Mode::Resize;
             let before = (st.color, st.picking, st.tool, st.selecting, st.doc.layer_count(), st.hover_eraser);

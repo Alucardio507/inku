@@ -152,6 +152,33 @@ impl State {
 
     /// A view drag (`Mode::Pan`) from (x, y): the modifiers held now say which (`ViewDrag`).
     fn begin_view_drag(&mut self, button: u32, x: f64, y: f64) {
+        self.choose_view_drag(x, y);
+        self.mode = Mode::Pan;
+        self.button = button;
+    }
+
+    /// Ctrl or Shift went down or up: a view drag in progress switches to what they now say,
+    /// from where the pointer is (zoom and roll anchor there, a move grabs the point under it).
+    /// True if the drag switched (its cursor changes with it).
+    pub(super) fn view_drag_keys_changed(&mut self) -> bool {
+        if self.mode != Mode::Pan {
+            return false;
+        }
+        let want = if self.ctrl { 1 } else if self.shift { 2 } else { 0 };
+        let have = match self.view_drag {
+            ViewDrag::Zoom { .. } => 1,
+            ViewDrag::Roll { .. } => 2,
+            ViewDrag::Move => 0,
+        };
+        if want != have {
+            let (x, y) = self.pointer;
+            self.choose_view_drag(x, y);
+        }
+        want != have
+    }
+
+    /// The view drag the modifiers held now say, starting at (x, y).
+    fn choose_view_drag(&mut self, x: f64, y: f64) {
         self.view.settle(); // (a glide would fight the hand)
         self.pan_anchor = self.view.to_canvas(x, y);
         self.view_drag = if self.ctrl {
@@ -161,8 +188,6 @@ impl State {
         } else {
             ViewDrag::Move
         };
-        self.mode = Mode::Pan;
-        self.button = button;
     }
 
     /// `samples` are oldest -> newest; the last one is the event's own position.
@@ -409,6 +434,20 @@ impl InkCanvas {
         self.notify_tool_changed();
     }
 
+    /// Ctrl went down or up: a view drag in progress switches between moving and zooming at once.
+    pub fn set_ctrl(&self, held: bool) {
+        let switched = {
+            let mut st = self.imp().state.borrow_mut();
+            st.ctrl != held && {
+                st.ctrl = held;
+                st.view_drag_keys_changed()
+            }
+        };
+        if switched {
+            self.refresh_cursor();
+        }
+    }
+
     /// Shift went down or up (free scaling). The scale in progress follows at once.
     pub fn set_shift(&self, held: bool) {
         {
@@ -417,6 +456,11 @@ impl InkCanvas {
                 return;
             }
             st.shift = held;
+            if st.view_drag_keys_changed() {
+                drop(st);
+                self.refresh_cursor();
+                st = self.imp().state.borrow_mut();
+            }
             if st.mode == Mode::Xform {
                 let (x, y) = st.pointer;
                 st.xform_drag(x, y);

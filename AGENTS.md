@@ -44,13 +44,13 @@ brushmenu/tip.rs ~300L The Tip page: the footprint (the analytic shape or an ima
 brushmenu/widgets.rs ~350L The brush editor's own widgets: a slider with two thumbs (`Range`)
 canvas/bench_hooks.rs ~200L Hooks the scripted benchmark (`crate::bench`) drives the canvas through
 canvas/camera.rs ~100L Moving the view: zoom, roll, flip, reset and fit
-canvas/cursor.rs ~700L The brush cursor, the tool tag beside it, and the eyedropper (its loupe
+canvas/cursor.rs ~750L The brush cursor, the tool tag beside it, and the eyedropper (its loupe
 canvas/document.rs ~150L The document as a whole: undo/redo, saving state, and replacing
 canvas/draw.rs ~200L Drawing helpers shared by the canvas overlays: lines, cards
 canvas/effect.rs ~250L A layer effect on the canvas: its live preview, the centre handle
 canvas/frame.rs ~450L The canvas frame (hold F): drag the canvas edges to crop or extend
 canvas/imp.rs ~650L The GObject side of the canvas widget: its callbacks, the snapshot
-canvas/input.rs ~450L Pointer input: press, motion and release of pen, mouse
+canvas/input.rs ~500L Pointer input: press, motion and release of pen, mouse
 canvas/layers.rs ~350L Layer operations and the previews the dock shows (layer thumbnails
 canvas/mod.rs ~700L The canvas widget: GPU rendering + all pointer input
 canvas/notice.rs ~250L Short notices over the canvas and the step hints (undo/redo limits

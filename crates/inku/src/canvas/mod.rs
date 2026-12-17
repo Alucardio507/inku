@@ -117,7 +117,8 @@ pub(crate) enum Mode {
     Frame,
 }
 
-/// What a view drag (`Mode::Pan`: Space+left or the middle button) does, chosen at the press:
+/// What a view drag (`Mode::Pan`: Space+left or the middle button) does, chosen by the keys held
+/// (at the press, and again whenever Ctrl or Shift changes mid-drag):
 /// plain moves the picture, with Ctrl zooms it, with Shift rolls it. Zoom and roll stay
 /// anchored on the screen point pressed (`start`); `last` is the pointer at the previous event.
 #[derive(Clone, Copy, PartialEq)]
