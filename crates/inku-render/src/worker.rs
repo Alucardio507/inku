@@ -24,7 +24,7 @@ pub(super) struct Job {
     pub(super) damage: IRect,
     /// The document's damage was consumed for this job: the tile was edited (see `make_job`).
     pub(super) edited: bool,
-    pub(super) pixels: doc::TileWindow,
+    pub(super) pixels: JobPixels,
     pub(super) tx: i32,
     pub(super) ty: i32,
     pub(super) tw: i32,
@@ -33,7 +33,22 @@ pub(super) struct Job {
     pub(super) ch: i32,
 }
 
+/// What a job's picture is made of: one layer's tile and its neighbours, or every visible
+/// layer's (bottom to top, with its opacity) for a projection tile.
+pub(super) enum JobPixels {
+    Layer(doc::TileWindow),
+    Stack(Vec<(f64, doc::TileWindow)>),
+}
+
 impl Job {
+    /// The layer's tile window (None for a projection job).
+    pub(super) fn window(&self) -> Option<&doc::TileWindow> {
+        match &self.pixels {
+            JobPixels::Layer(window) => Some(window),
+            JobPixels::Stack(_) => None,
+        }
+    }
+
     pub(super) fn on_border(&self) -> bool {
         self.tx == 0 || self.ty == 0 || self.tx == self.tw - 1 || self.ty == self.th - 1
     }
@@ -41,7 +56,10 @@ impl Job {
     /// The tile's full-resolution picture (BUF x BUF): the tile, the border its neighbours
     /// show, and on the canvas edge the edge pixels repeated outward.
     pub(super) fn picture(&self) -> Vec<u32> {
-        let mut pixels = self.pixels.to_vec();
+        let mut pixels = match &self.pixels {
+            JobPixels::Layer(window) => window.to_vec(),
+            JobPixels::Stack(layers) => merged_picture(layers),
+        };
         if self.on_border() {
             clamp_outside(&mut pixels, self.tx, self.ty, self.tw, self.th, self.cw, self.ch);
         }
@@ -174,13 +192,15 @@ pub(super) fn build_tiles_inner(jobs: &[Job]) -> (Vec<Vec<u32>>, bool) {
     if smooth && first.key.gpu_mips && factor > 1 {
         // Interior tiles' pictures are put together straight in the GPU's upload memory; only
         // canvas-edge tiles (their outside repeats the edge pixels) are built here first.
-        let edges: Vec<Option<Vec<u32>>> = jobs.iter().map(|job| job.on_border().then(|| job.picture())).collect();
+        let edges: Vec<Option<Vec<u32>>> =
+            jobs.iter().map(|job| (job.on_border() || job.window().is_none()).then(|| job.picture())).collect();
         let inputs: Vec<inku_mip::TileSource> = jobs
             .iter()
             .zip(&edges)
-            .map(|(job, edge)| match edge {
-                Some(p) => inku_mip::TileSource::Pixels(p),
-                None => inku_mip::TileSource::Window(&job.pixels),
+            .map(|(job, edge)| match (edge, job.window()) {
+                (Some(p), _) => inku_mip::TileSource::Pixels(p),
+                (None, Some(window)) => inku_mip::TileSource::Window(window),
+                (None, None) => unreachable!("a projection job's picture is built"),
             })
             .collect();
         if let Some(outputs) = inku_mip::lanczos3_downsample_tiles(&inputs, factor as u32)
@@ -297,7 +317,7 @@ impl TileTextureCache {
             serial,
             damage: if take { data.damage } else { IRect::EMPTY },
             edited: take,
-            pixels: data.pixels,
+            pixels: JobPixels::Layer(data.pixels),
             tx: want.tx,
             ty: want.ty,
             tw: data.tile_grid.0,

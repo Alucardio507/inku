@@ -364,6 +364,7 @@ impl State {
                 ((tx0 as u64) << 48) ^ ((ty0 as u64) << 32) ^ ((tx1 as u64) << 16) ^ ty1 as u64,
                 (self.scaling_filter() == gsk::ScalingFilter::Linear) as u64,
                 rolled as u64,
+                self.tile_cache.projection_shown() as u64,
             ];
             key.extend(
                 [v.zoom, v.ox, v.oy, v.angle, v.dpi, v.sx(), v.sy(), rx0 as f64, ry0 as f64, rx1 as f64, ry1 as f64]
@@ -433,8 +434,13 @@ impl State {
         let fade = inku_render::coarser_fade(v.zoom, v.dpi, self.tile_cache.mip_factor());
         self.fade_from.retain(|&(_, factor, _)| fade.is_some_and(|(f, _)| f == factor));
         let mut drawn = Vec::new();
-        for &layer_index in layer_order {
-            let opacity = self.doc.layer_opacity(layer_index) as f32;
+        // The merged layers (one picture per position), or each layer (see `inku_render::projection`).
+        let shown: Vec<(usize, f32)> = if self.tile_cache.projection_shown() {
+            vec![(inku_render::PROJECTION, 1.0)]
+        } else {
+            layer_order.iter().map(|&i| (i, self.doc.layer_opacity(i) as f32)).collect()
+        };
+        for &(layer_index, opacity) in &shown {
             let mut tiles = Vec::with_capacity(places.len());
             let mut partners = Vec::new();
             for &(tx, ty, clip, quad) in &places {
@@ -452,7 +458,7 @@ impl State {
                         tiles.push((slot, clip, quad, None))
                     }
                     // (No metadata = an empty tile: nothing to show, not a hole.)
-                    _ if self.doc.tile_render_metadata(layer_index, tx, ty).is_some() => holes += 1,
+                    _ if self.tile_cache.has_picture(&self.doc, layer_index, tx, ty) => holes += 1,
                     _ => {}
                 }
             }
@@ -734,6 +740,8 @@ impl State {
         // The GPU canvas draws any view (rolled ones too), and its texture budget is video
         // memory: when even that is short, the view is drawn from a coarser level, never dropped.
         let gpu = self.tile_cache.gpu_active();
+        // The layers merged first (exact at every zoom), unless something floats between them.
+        self.tile_cache.set_projection(self.transform.is_none());
         let tile_mip = if gpu {
             let positions = ((tx1 - tx0 + 1).max(0) * (ty1 - ty0 + 1).max(0)) as usize;
             inku_render::gpu_fit_mip(tile_mip, positions * layer_order.len())

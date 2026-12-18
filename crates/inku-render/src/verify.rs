@@ -80,7 +80,6 @@ impl TileTextureCache {
     /// stroke's resident copy) are skipped. Returns (tiles compared, tiles that differ), and logs
     /// the first few that differ, with the tile whose picture the slot holds instead if found.
     pub fn gpu_verify_frame(&mut self, stack: &LayerStack, drawn: &[(usize, i32, i32, Rc<inku_compositor::GpuSlot>)]) -> (u64, u64) {
-        let (tw, th) = stack.tile_grid();
         let smooth = self.smooth;
         let differs = |want: &[u32], got: &[u8]| -> (usize, u32) {
             let (got, _) = got.as_chunks::<4>();
@@ -99,7 +98,7 @@ impl TileTextureCache {
         // Which tiles to compare (and what they should hold).
         let mut todo: Vec<(usize, i32, i32, &Rc<inku_compositor::GpuSlot>, u64)> = Vec::new();
         for (layer_index, tx, ty, slot) in drawn {
-            let Some(meta) = stack.tile_render_metadata(*layer_index, *tx, *ty) else { continue };
+            let Some(meta) = render_meta(stack, *layer_index, *tx, *ty) else { continue };
             let key = TileKey {
                 document_id: meta.document_id,
                 layer_id: meta.layer_id,
@@ -150,12 +149,7 @@ impl TileTextureCache {
             m
         };
         let build = |&(l, x, y, e, _): &(usize, i32, i32, u8, u64)| -> Option<Vec<u32>> {
-            let data = stack.tile_render_data(l, x, y)?;
-            let mut pixels = data.pixels.to_vec();
-            if x == 0 || y == 0 || x == tw - 1 || y == th - 1 {
-                clamp_outside(&mut pixels, x, y, data.tile_grid.0, data.tile_grid.1, data.canvas_size.0, data.canvas_size.1);
-            }
-            Some(prepare_tile_pixels(pixels, 1usize << e, smooth))
+            Some(prepare_tile_pixels(cpu_picture(stack, l, x, y)?, 1usize << e, smooth))
         };
         let built = par_map(&missing, build);
         for (m, b) in missing.iter().zip(built) {

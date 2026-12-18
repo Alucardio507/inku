@@ -40,6 +40,9 @@ impl TileTextureCache {
     }
 
     pub(super) fn is_ahead(&self, key: &TileKey) -> bool {
+        if key.layer_id == PROJECTION_LAYER {
+            return !self.ahead.positions.is_empty() && self.ahead.positions.contains(&key.tile_index);
+        }
         !self.ahead.tiles.is_empty() && self.ahead.tiles.contains(&(key.layer_id, key.tile_index))
     }
 
@@ -66,6 +69,11 @@ impl TileTextureCache {
                 for ty in fdiv(r.y0 - g, t).max(1)..=fdiv(r.y1 - 1 + g, t).min(th - 2) {
                     for tx in fdiv(r.x0 - g, t).max(1)..=fdiv(r.x1 - 1 + g, t).min(tw - 2) {
                         touched.push((tx, ty));
+                        // (In the picture of (tx, ty), gutter included.)
+                        let (ox, oy) = (tx * t - g, ty * t - g);
+                        let local = IRect { x0: (r.x0 - ox).max(0), y0: (r.y0 - oy).max(0), x1: (r.x1 - ox).min(doc::BUF), y1: (r.y1 - oy).min(doc::BUF) };
+                        let region = self.ahead.painted_region.entry((ty * tw + tx) as usize).or_insert(IRect::EMPTY);
+                        *region = if region.x1 <= region.x0 { local } else { region.union(local) };
                     }
                 }
             }
@@ -112,6 +120,7 @@ impl TileTextureCache {
             if let Some(CachedTexture { texture: TileTex::Gpu(slot), .. }) = self.textures.get_mut(&key0)
                 && let Some(code) = inku_compositor::GpuCanvas::slot_code(slot) {
                     table[tile_index] = code;
+                    self.ahead.positions.insert(tile_index);
                     self.ahead.painted.insert((layer_id, tile_index));
                     self.ahead.reduced.remove(&(layer_id, tile_index));
                 }
@@ -150,6 +159,7 @@ impl TileTextureCache {
             self.prepared.remove(&key0);
         }
         self.ahead.reduced.clear();
+        self.projection_stroke_ended(stack);
     }
 
     /// The floating transform picture for the GPU canvas (uploaded once per `id`).
@@ -218,6 +228,11 @@ impl TileTextureCache {
         // (job, its resident full-resolution slot) to reduce GPU to GPU.
         let mut from_resident: Vec<(Job, Rc<inku_compositor::GpuSlot>)> = Vec::new();
         for job in jobs {
+            // (A projection tile from the document's pixels: merged on the CPU, see `projection`.)
+            let Some(window) = job.window() else {
+                rest.push(job);
+                continue;
+            };
             let factor = job.key.mip_factor;
             let on_gpu = if job.key.smooth { job.key.gpu_mips && gpu_smooth } else { gpu_hard };
             if factor > 1 && !on_gpu {
@@ -282,7 +297,7 @@ impl TileTextureCache {
             if job.on_border() {
                 gpu.upload(&slot, doc::as_bytes(&job.picture()), None);
             } else {
-                gpu.upload_window(&slot, &job.pixels, patch);
+                gpu.upload_window(&slot, window, patch);
             }
             self.prepared.remove(&key0);
             self.textures.insert(
@@ -358,9 +373,10 @@ impl TileTextureCache {
             let tiles: Vec<inku_mip::TileSource> = group
                 .iter()
                 .zip(&edges)
-                .map(|(job, edge)| match edge {
-                    Some(p) => inku_mip::TileSource::Pixels(p),
-                    None => inku_mip::TileSource::Window(&job.pixels),
+                .map(|(job, edge)| match (edge, job.window()) {
+                    (Some(p), _) => inku_mip::TileSource::Pixels(p),
+                    (None, Some(window)) => inku_mip::TileSource::Window(window),
+                    (None, None) => unreachable!("projection jobs are left to the CPU"),
                 })
                 .collect();
             if !gpu.reduce_into(&slots, &tiles, factor as u32, smooth) {

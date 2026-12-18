@@ -99,10 +99,12 @@ impl TileTextureCache {
         let gpu_mips = self.gpu_flag(smooth, STANDIN_FACTOR);
         let mut waiting = false;
         let mut truncated = false;
-        'scan: for layer_index in 0..stack.layer_count() {
+        // (The projection's stand-ins when it is shown, else every layer's.)
+        let layers: Vec<usize> = if self.projection_on { vec![PROJECTION] } else { (0..stack.layer_count()).collect() };
+        'scan: for &layer_index in &layers {
             for ty in 0..grid_h {
                 for tx in 0..grid_w {
-                    let Some(meta) = stack.tile_render_metadata(layer_index, tx, ty) else { continue };
+                    let Some(meta) = render_meta(stack, layer_index, tx, ty) else { continue };
                     let key = TileKey {
                         document_id: meta.document_id,
                         layer_id: meta.layer_id,
@@ -159,10 +161,17 @@ impl TileTextureCache {
         self.tick = self.tick.wrapping_add(1);
         self.try_start_gpu();
         self.drain_finished();
+        self.update_projection();
+        // (Before the stroke's pictures below are keyed with it.)
+        self.gpu_ok = smooth && inku_mip::supports_lanczos3();
         // (Before the early return below: a GPU stroke changes pixels the document's stamps do
         // not know about yet.)
         if mip_factor.is_power_of_two() && mip_factor <= 16 {
-            self.reduce_painted(stack.document_id(), mip_factor, smooth);
+            if self.projection_on {
+                self.merge_painted(stack, mip_factor, smooth);
+            } else {
+                self.reduce_painted(stack.document_id(), mip_factor, smooth);
+            }
         }
         let mip_factor = if mip_factor.is_power_of_two() && mip_factor <= 16 { mip_factor } else { 1 };
         let prefetch_mip = if prefetch_mip != mip_factor && prefetch_mip.is_power_of_two() && prefetch_mip <= 16 {
@@ -171,7 +180,6 @@ impl TileTextureCache {
             0
         };
         let ring = ring.clamp(0, 8);
-        self.gpu_ok = smooth && inku_mip::supports_lanczos3();
         let gpu_mips = self.gpu_flag(smooth, mip_factor);
         self.update_residency(stack, smooth);
         let signature = VisibleSignature {
@@ -186,6 +194,7 @@ impl TileTextureCache {
             mip_factor,
             smooth,
             gpu_mips,
+            projection: self.projection_on,
         };
         let view_signature = ViewSignature {
             document_id: stack.document_id(),
@@ -197,7 +206,11 @@ impl TileTextureCache {
             mip_factor,
             smooth,
             gpu_mips,
+            projection: self.projection_on,
         };
+        if self.projection_on {
+            return self.prepare_projection(stack, (tx0, ty0, tx1, ty1), mip_factor, smooth, ring, prefetch_mip, signature, view_signature);
+        }
         // Trim when the view changes, and also when many pictures were added since the last
         // trim (painting a lot without moving the view used to let them pile up for good).
         let view_moved = self.view_signature != Some(view_signature);
@@ -518,7 +531,7 @@ impl TileTextureCache {
         // Check the cheap identity/revision metadata before asking the document for its Arc.
         // A cache hit is the common case during pointer motion and repeated draws; cloning the
         // pixel Arc here would add refcount traffic for every visible tile on every frame.
-        let Some(meta) = stack.tile_render_metadata(layer_index, tx, ty) else {
+        let Some(meta) = render_meta(stack, layer_index, tx, ty) else {
             return self.ahead_texture(stack, layer_index, tx, ty);
         };
         let key = TileKey {
@@ -572,7 +585,7 @@ impl TileTextureCache {
     /// switch to it), if it is built and current. Never builds anything: the prefetch of the level
     /// the zoom is heading for (`prefetch_mip_factor`) is what makes it ready in time.
     pub fn coarser_slot(&mut self, stack: &LayerStack, layer_index: usize, tx: i32, ty: i32, factor: u8) -> Option<std::rc::Rc<inku_compositor::GpuSlot>> {
-        let meta = stack.tile_render_metadata(layer_index, tx, ty)?;
+        let meta = render_meta(stack, layer_index, tx, ty)?;
         let key = TileKey {
             document_id: meta.document_id,
             layer_id: meta.layer_id,
@@ -599,12 +612,12 @@ impl TileTextureCache {
         if self.ahead.tiles.is_empty() {
             return None;
         }
-        let layer_id = stack.layer_id(layer_index)?;
-        let (tw, _) = stack.tile_grid();
-        let tile_index = (ty * tw + tx) as usize;
-        if !self.ahead.tiles.contains(&(layer_id, tile_index)) {
+        let layer_id = if layer_index == PROJECTION { PROJECTION_LAYER } else { stack.layer_id(layer_index)? };
+        let (tw, th) = stack.tile_grid();
+        if tx < 0 || ty < 0 || tx >= tw || ty >= th {
             return None;
         }
+        let tile_index = (ty * tw + tx) as usize;
         let key = TileKey {
             document_id: stack.document_id(),
             layer_id,
@@ -613,6 +626,9 @@ impl TileTextureCache {
             smooth: self.smooth,
             gpu_mips: self.gpu_mips,
         };
+        if !self.is_ahead(&key) {
+            return None;
+        }
         let key0 = TileKey { mip_factor: 1, gpu_mips: false, ..key };
         for key in [key, key0] {
             if let Some(entry) = self.textures.get_mut(&key) {

@@ -16,15 +16,21 @@
 //!   that holds the *same pixels* (same revision): never a stale picture, never a hole.
 //! * Only what must follow the pen (a tile edited in view) or has nothing at all to show
 //!   (a handful of cold tiles) is still built right away.
+//! * GPU canvas: what is shown is the *projection*, the visible layers merged per tile position
+//!   at full resolution and only then reduced (`projection`): zoomed out, translucent copies of
+//!   reduced layers would stack where the merged canvas has one line. The layers' own pictures
+//!   are kept at full resolution only, as what the merge reads. The per-layer pictures of every
+//!   level stay for the GSK tile path and for views that draw between layers (a floating
+//!   transform).
 //! * GPU canvas, full residency: when the whole document fits a share of video memory
 //!   (`resident_budget`), every tile's full-resolution picture is kept in the atlas (filled in
 //!   idle passes), and every zoom level of every tile is reduced from it GPU to GPU in the pass
 //!   that wants it, smooth or hard: nothing waits for the CPU. Bigger documents keep the tiled
 //!   residency above (`INKU_FULL_RESIDENCY=0` forces it).
 //!
-//! Files: the cache and its core here; `visible` (each frame's tiles), `worker` (the mip
-//! thread), `mip` (CPU mip maths), `gpu` and `residency` (the GPU canvas path), `verify`
-//! (GPU-vs-CPU checks).
+//! Files: the cache and its core here; `visible` (each frame's tiles, layer by layer),
+//! `projection` (each frame's tiles, merged), `worker` (the mip thread), `mip` (CPU mip maths),
+//! `gpu` and `residency` (the GPU canvas path), `verify` (GPU-vs-CPU checks).
 
 use inku_doc::{self as doc, LayerStack, TileRenderMetadata};
 use inku_core::raster::IRect;
@@ -45,11 +51,13 @@ mod residency;
 mod gpu;
 mod verify;
 mod visible;
+mod projection;
 #[cfg(test)]
 mod tests;
 
 pub use self::mip::*;
-use self::{residency::*, visible::*, worker::*};
+pub use self::projection::PROJECTION;
+use self::{projection::*, residency::*, visible::*, worker::*};
 
 /// Keep the upload cache at its original budget (about 316 MiB for 1,024 288 × 288 RGBA8 tiles).
 /// Wider source gutters reduce the full-resolution tile count slightly; zoomed-out mip textures
@@ -137,6 +145,7 @@ struct ViewSignature {
     mip_factor: u8,
     smooth: bool,
     gpu_mips: bool,
+    projection: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -152,6 +161,7 @@ struct VisibleSignature {
     mip_factor: u8,
     smooth: bool,
     gpu_mips: bool,
+    projection: bool,
 }
 
 // ---- the cache ------------------------------------------------------------------------------
@@ -203,6 +213,10 @@ pub struct TileTextureCache {
     prepared_inserts: u64,
     /// A GPU stroke's direct path into the resident tiles (see `gpu_apply_brush`).
     ahead: GpuAhead,
+    /// The canvas would show the projection (see `set_projection`), and whether it does: the
+    /// GPU canvas is on and can merge (`INKU_PROJECTION=0` keeps the layers apart).
+    projection_wanted: bool,
+    projection_on: bool,
     /// Full residency of the document on the GPU (see `RESIDENT_SHARE`).
     residency: Residency,
     /// Residency is still being filled, or resident pictures wait for a pass: draw again.
@@ -249,6 +263,17 @@ struct GpuAhead {
     /// cost a large brush up to a millisecond of the UI thread per frame.
     /// (The mip factor and filter, smooth or hard, it was reduced with.)
     reduced: HashMap<(u64, usize), (u8, bool)>,
+    /// Tile positions with an ahead tile: their projection is merged from the resident copies
+    /// after each paint (`merge_painted`), so it is ahead of the document too.
+    positions: HashSet<usize>,
+    /// Ahead positions whose projection was reduced at this level and filter after their last
+    /// paint (as `reduced`).
+    projection_reduced: HashMap<usize, (u8, bool)>,
+    /// What the stroke painted at each position since the last pass (picture coordinates): only
+    /// that is merged again, where the projection was current before (`projection_merged`).
+    painted_region: HashMap<usize, IRect>,
+    /// Ahead positions whose projection was merged during the stroke.
+    projection_merged: HashSet<usize>,
 }
 
 /// Revision recorded for a resident copy of a tile the document does not have yet (a GPU stroke

@@ -161,12 +161,17 @@ fn busy_stack(w: i32, h: i32, seed: u32) -> LayerStack {
     LayerStack::from_data(doc::StackData { w, h, layers: vec![layer("base", false), layer("part", true)], active: 0 })
 }
 
+/// What the canvas draws: the projection, or every layer.
+fn shown_layers(cache: &TileTextureCache, stack: &LayerStack) -> Vec<usize> {
+    if cache.projection_shown() { vec![PROJECTION] } else { (0..stack.layer_count()).collect() }
+}
+
 /// Passes over the whole canvas at `factor` until nothing in view waits for its level.
 fn settle(cache: &mut TileTextureCache, stack: &mut LayerStack, factor: u8, smooth: bool) {
     let (tw, th) = stack.tile_grid();
     for _ in 0..4000 {
         cache.prepare_visible_tiles(stack, 0, 0, tw - 1, th - 1, factor, smooth, 0, 0);
-        for layer in 0..stack.layer_count() {
+        for layer in shown_layers(cache, stack) {
             for ty in 0..th {
                 for tx in 0..tw {
                     let _ = cache.tile_texture(stack, layer, tx, ty);
@@ -197,18 +202,14 @@ fn check(cache: &mut TileTextureCache, stack: &mut LayerStack, factor: u8, smoot
     let tolerance = if smooth && factor > 1 { SMOOTH_TOLERANCE } else { 0 };
     let (tw, th) = stack.tile_grid();
     let mut tiles = 0;
-    for layer in 0..stack.layer_count() {
+    for layer in shown_layers(cache, stack) {
         for ty in 0..th {
             for tx in 0..tw {
-                let Some(data) = stack.tile_render_data(layer, tx, ty) else { continue };
+                let Some(picture) = cpu_picture(stack, layer, tx, ty) else { continue };
                 let Some(TileTex::Gpu(slot)) = cache.tile_texture(stack, layer, tx, ty) else {
                     panic!("{what}: layer {layer} tile ({tx},{ty}) has no GPU picture at 1/{factor}");
                 };
                 assert_eq!(1u8 << slot.exp(), factor, "{what}: layer {layer} tile ({tx},{ty}) shown from another level");
-                let mut picture = data.pixels.to_vec();
-                if tx == 0 || ty == 0 || tx == tw - 1 || ty == th - 1 {
-                    clamp_outside(&mut picture, tx, ty, data.tile_grid.0, data.tile_grid.1, data.canvas_size.0, data.canvas_size.1);
-                }
                 let want = prepare_tile_pixels(picture, factor as usize, smooth);
                 let got = cache.gpu.as_mut().unwrap().read_slot(&slot).expect("read back");
                 let worst = want
@@ -283,9 +284,11 @@ fn gpu_stroke(cache: &mut TileTextureCache, stack: &mut LayerStack, factor: u8, 
 fn gpu_cache_matches_the_cpu_through_open_create_and_strokes() {
     // A budget of plenty, and of 10 tiles (the busy drawings have ~40 tiles; the blank one
     // with a stroke a handful, so it is resident in both).
-    for (budget_tiles, resident) in [(1u64 << 20, true), (10, false)] {
-        for smooth in [false, true] {
-            open_create_and_strokes(smooth, budget_tiles, resident);
+    for projection in [false, true] {
+        for (budget_tiles, resident) in [(1u64 << 20, true), (10, false)] {
+            for smooth in [false, true] {
+                open_create_and_strokes(smooth, budget_tiles, resident, projection);
+            }
         }
     }
 }
@@ -296,14 +299,16 @@ fn vram_for(cache: &TileTextureCache, tiles: u64) -> u64 {
     2 * (tiles * tile_bytes + RESIDENT_HEADROOM) + 2
 }
 
-fn open_create_and_strokes(smooth: bool, budget_tiles: u64, resident: bool) {
+fn open_create_and_strokes(smooth: bool, budget_tiles: u64, resident: bool, projection: bool) {
     {
         let Some((mut cache, _gtk)) = gpu_cache() else { return };
+        cache.set_projection(projection);
         let vram = vram_for(&cache, budget_tiles);
         cache.residency.device_local_override = Some(vram);
         let mut stack = busy_stack(1000, 900, 0);
         settle(&mut cache, &mut stack, 1, smooth);
-        assert_eq!(cache.residency.on, resident, "residency with {vram} bytes of video memory");
+        assert_eq!(cache.projection_shown(), projection);
+        assert_eq!(cache.residency.on, resident, "residency with {vram} bytes of video memory (projection {projection})");
         for factor in [1u8, 2, 4, 8, 16, 4, 1] {
             settle(&mut cache, &mut stack, factor, smooth);
             check(&mut cache, &mut stack, factor, smooth, "zooming");
@@ -344,8 +349,9 @@ fn open_create_and_strokes(smooth: bool, budget_tiles: u64, resident: bool) {
 /// is done every tile shows the edit.
 #[test]
 fn a_whole_layer_edit_keeps_old_pictures_until_the_worker_rebuilds_them() {
-    for smooth in [false, true] {
+    for (smooth, projection) in [(false, false), (true, false), (false, true), (true, true)] {
         let Some((mut cache, _gtk)) = gpu_cache() else { return };
+        cache.set_projection(projection);
         // 9 x 9 tiles: more than `REFRESH_SYNC_TILES` change at once.
         let side = 9 * doc::TILE;
         let mut stack = LayerStack::new(side, side);
@@ -362,10 +368,13 @@ fn a_whole_layer_edit_keeps_old_pictures_until_the_worker_rebuilds_them() {
         let (tw, th) = stack.tile_grid();
         assert!((tw * th) as usize > REFRESH_SYNC_TILES);
         cache.prepare_visible_tiles(&mut stack, 0, 0, tw - 1, th - 1, 4, smooth, 0, 0);
-        assert!(cache.pending_required(), "smooth {smooth}: the edited tiles were not left to the worker");
+        // (The projection of one layer is merged on the GPU, as many as fit a pass: what does not
+        // waits there.)
+        assert!(projection || cache.pending_required(), "smooth {smooth}: the edited tiles were not left to the worker");
+        let layer = if projection { PROJECTION } else { 0 };
         for ty in 0..th {
             for tx in 0..tw {
-                assert!(cache.tile_texture(&stack, 0, tx, ty).is_some(), "smooth {smooth}: tile ({tx},{ty}) is a hole during the edit");
+                assert!(cache.tile_texture(&stack, layer, tx, ty).is_some(), "smooth {smooth}, projection {projection}: tile ({tx},{ty}) is a hole during the edit");
             }
         }
         settle(&mut cache, &mut stack, 4, smooth);
@@ -428,6 +437,64 @@ fn full_residency_builds_every_level_on_the_gpu_in_one_pass() {
                 }
                 check(&mut cache, &mut stack, factor, smooth, if resident { "resident" } else { "over budget" });
             }
+        }
+    }
+}
+
+/// The bug the projection exists for: a layer duplicated over itself (opaque thin lines, the
+/// rest transparent) looks exactly like the layer alone at every zoom, where reduced layer by
+/// layer the copies stacked darker. Also: the projection follows a layer hidden, its opacity,
+/// and a stroke on the GPU.
+#[test]
+fn a_duplicated_layer_looks_the_same_at_every_zoom() {
+    let (w, h) = (900, 700);
+    let lines = |opacity: f32| {
+        let rgba: Vec<u8> = (0..(w * h) as u32)
+            .flat_map(|i| {
+                let (x, y) = (i % w as u32, i / w as u32);
+                if x % 7 == 0 || (x + y) % 11 == 0 { [20, 20, 30, 255] } else { [0, 0, 0, 0] }
+            })
+            .collect();
+        doc::LayerData { name: "sketch".into(), visible: true, locked: false, opacity, pixels: doc::data_from_pixels(w, h, 4, &rgba) }
+    };
+    for smooth in [false, true] {
+        let Some((mut cache, _gtk)) = gpu_cache() else { return };
+        cache.set_projection(true);
+        let one = LayerStack::from_data(doc::StackData { w, h, layers: vec![lines(1.0)], active: 0 });
+        let mut two = LayerStack::from_data(doc::StackData { w, h, layers: vec![lines(1.0), lines(1.0)], active: 1 });
+        let (tw, th) = two.tile_grid();
+        for factor in [1u8, 2, 4, 16] {
+            settle(&mut cache, &mut two, factor, smooth);
+            assert!(cache.projection_shown());
+            check(&mut cache, &mut two, factor, smooth, "duplicated");
+            let mut differing = 0usize;
+            for ty in 0..th {
+                for tx in 0..tw {
+                    let Some(TileTex::Gpu(slot)) = cache.tile_texture(&two, PROJECTION, tx, ty) else { panic!("no picture at ({tx},{ty})") };
+                    let got = cache.gpu.as_mut().unwrap().read_slot(&slot).unwrap();
+                    let alone = prepare_tile_pixels(cpu_picture(&one, 0, tx, ty).unwrap(), factor as usize, smooth);
+                    let tolerance = if smooth && factor > 1 { 2 } else { 0 };
+                    differing += alone
+                        .iter()
+                        .zip(got.as_chunks::<4>().0)
+                        .filter(|(a, g)| (0..4).any(|c| (a.to_ne_bytes()[c] as i32 - g[c] as i32).abs() > tolerance))
+                        .count();
+                }
+            }
+            assert_eq!(differing, 0, "smooth {smooth}, 1/{factor}: the duplicate changed the picture");
+        }
+        // Hidden, at half opacity, shown again: the projection follows.
+        two.set_layer_visible(1, false);
+        settle(&mut cache, &mut two, 4, smooth);
+        check(&mut cache, &mut two, 4, smooth, "the copy hidden");
+        two.set_layer_visible(1, true);
+        settle(&mut cache, &mut two, 4, smooth);
+        check(&mut cache, &mut two, 4, smooth, "the copy shown again");
+        gpu_stroke(&mut cache, &mut two, 2, smooth, IRect { x0: 100, y0: 200, x1: 600, y1: 260 }, "a stroke on the copy");
+        let mut half = LayerStack::from_data(doc::StackData { w, h, layers: vec![lines(0.5), lines(1.0)], active: 1 });
+        for factor in [1u8, 4] {
+            settle(&mut cache, &mut half, factor, smooth);
+            check(&mut cache, &mut half, factor, smooth, "half opacity below");
         }
     }
 }

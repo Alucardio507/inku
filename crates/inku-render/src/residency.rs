@@ -82,6 +82,7 @@ impl TileTextureCache {
             return;
         }
         let painted: Vec<(u64, usize)> = self.ahead.painted.drain().collect();
+        self.ahead.painted_region.clear(); // (only the projection merges by region)
         let gpu_mips = self.gpu_flag(smooth, mip_factor);
         let Some(gpu) = self.gpu.as_mut() else { return };
         if mip_factor <= 1 || !gpu.can_reduce(smooth) {
@@ -128,11 +129,14 @@ impl TileTextureCache {
             self.residency.counted = Some(stamp);
             self.residency.tiles = stack.tile_count();
         }
+        // (The projection's full-resolution pictures take their share too: one per position.)
+        let (tw, th) = stack.tile_grid();
+        let positions = if self.projection_on { ((tw.max(0) * th.max(0)) as usize).min(self.residency.tiles) } else { 0 };
         let device_local = self.residency.device_local_override.unwrap_or_else(|| gpu.device_local_bytes());
         self.residency.budget = resident_budget(device_local);
         let tile_bytes = gpu.level0_tile_bytes();
         self.residency.tile_bytes = tile_bytes;
-        let on = gpu.can_reduce(smooth) && resident_fits(self.residency.tiles, tile_bytes, self.residency.budget, self.residency.on);
+        let on = gpu.can_reduce(smooth) && resident_fits(self.residency.tiles + positions, tile_bytes, self.residency.budget, self.residency.on);
         if on != self.residency.on {
             self.residency.on = on;
             self.residency.complete = None;
