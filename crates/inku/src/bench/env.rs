@@ -325,3 +325,20 @@ pub(super) fn process_cpu_ms() -> Option<f64> {
     let ticks = fields.get(11)?.parse::<f64>().ok()? + fields.get(12)?.parse::<f64>().ok()?;
     Some(ticks * 10.0) // (USER_HZ is 100 on Linux)
 }
+
+/// The monitor paced runs go to for a canvas of `size` device pixels: one of exactly that size
+/// (true: fullscreen there), else the smallest bigger one, else the biggest (false).
+pub(super) fn bench_monitor(display: &gdk::Display, size: (i32, i32)) -> Option<(gdk::Monitor, bool)> {
+    let monitors = display.monitors();
+    let all: Vec<gdk::Monitor> = (0..monitors.n_items()).filter_map(|i| monitors.item(i)?.downcast().ok()).collect();
+    let px = |m: &gdk::Monitor| {
+        let g = m.geometry();
+        (g.width() * m.scale_factor(), g.height() * m.scale_factor())
+    };
+    if let Some(m) = all.iter().find(|m| px(m) == size) {
+        return Some((m.clone(), true));
+    }
+    let area = |m: &gdk::Monitor| px(m).0 as i64 * px(m).1 as i64;
+    let bigger = all.iter().filter(|m| px(m).0 >= size.0 && px(m).1 >= size.1).min_by_key(|m| area(m));
+    bigger.or_else(|| all.iter().max_by_key(|m| area(m))).map(|m| (m.clone(), false))
+}

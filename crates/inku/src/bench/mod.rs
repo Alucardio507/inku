@@ -46,8 +46,9 @@
 //! the canvas (GPU composite included and finished), never presented, started at the next tick
 //! of an N Hz clock once the previous one is done: the frame interval is a whole number of ticks
 //! as under vsync, and between frames the app idles as it would waiting for the display (worker
-//! threads and the GPU get that time). The window has a fixed size (`INKU_BENCH_SIZE=WxH` device
-//! pixels, default 2560x1440; a warning when the desktop would not give it). GTK's own
+//! threads and the GPU get that time). The canvas has a fixed size (`INKU_BENCH_SIZE=WxH` device
+//! pixels, default 2560x1440): fullscreen on a monitor of exactly that size, else a window of
+//! it on a monitor big enough (a warning when the desktop would not give it). GTK's own
 //! compositing and presentation are not in it. Screenshots, UI probes and file I/O run on the
 //! display clock. Unset: frames come at the display refresh (the monitor decides).
 //! `INKU_BENCH_IMAGE=path` (bench.sh `-i`): a picture (JPEG XL, PNG, JPEG) or a folder of them;
@@ -398,17 +399,33 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
     if std::env::var("INKU_BENCH_VERIFY_FRAMES").is_ok_and(|v| v != "0") {
         crate::canvas::VERIFY_FRAMES.store(true, std::sync::atomic::Ordering::Relaxed);
     }
-    // Paced runs (`INKU_BENCH_HZ`): a window of the same size on every screen.
+    // Paced runs (`INKU_BENCH_HZ`): the same size on every screen. Fullscreen on a monitor of
+    // exactly that size; else a window of it, on a monitor big enough (put there by going
+    // fullscreen on it first: the desktop places a new window where it likes).
     let size = cap_hz().map(|_| {
         let (w, h) = bench_size();
-        let scale = window.scale_factor().max(1);
-        window.unfullscreen();
         window.unmaximize();
-        window.set_default_size(w / scale, h / scale);
+        match bench_monitor(&WidgetExt::display(&window), (w, h)) {
+            Some((m, true)) => window.fullscreen_on_monitor(&m),
+            found => {
+                if let Some((m, _)) = found {
+                    window.fullscreen_on_monitor(&m);
+                }
+                let window = window.clone();
+                glib::timeout_add_local_once(std::time::Duration::from_millis(400), move || {
+                    window.unfullscreen();
+                    // (Once it has left fullscreen: a size set before that is not kept.)
+                    glib::timeout_add_local_once(std::time::Duration::from_millis(300), move || {
+                        let scale = window.scale_factor().max(1);
+                        window.set_default_size(w / scale, h / scale);
+                    });
+                });
+            }
+        }
         (w, h)
     });
     // Give the window a moment to reach its final size before measuring anything.
-    let settle = if size.is_some() { 1000 } else { 600 };
+    let settle = if size.is_some() { 1800 } else { 600 };
     glib::timeout_add_local_once(std::time::Duration::from_millis(settle), move || {
         let Some(clock) = window.frame_clock() else {
             eprintln!("inku bench: the window has no frame clock");

@@ -30,7 +30,7 @@ app/window.rs ~150L Window helpers: fullscreen, refresh rate, the title bar's no
 backdrop.rs ~1150L The living background behind the canvas: soft blobs in the drawing's
 bench/drive.rs ~800L Driving a scenario frame by frame: the drawing it starts from, each
 bench/env.rs ~350L The machine and its environment: the settings a run is pinned to, where
-bench/mod.rs ~600L Scripted benchmark: drives the real canvas on the real frame clock
+bench/mod.rs ~650L Scripted benchmark: drives the real canvas on the real frame clock
 bench/report.rs ~500L Results: finishing a scenario (its numbers, checks and screenshots)
 bench/scenarios.rs ~350L The scenarios: what each one does (its actions over time), their
 bench_stats.rs ~1050L Benchmark results as data (GTK-free): the `results.tsv` the scripted
