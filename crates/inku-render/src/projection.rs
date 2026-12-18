@@ -479,7 +479,8 @@ impl TileTextureCache {
         let mut merged = Vec::with_capacity(done.len());
         for ((tx, ty), slot, _, _) in done {
             let tile_index = (ty * tw + tx) as usize;
-            if painted.is_some() {
+            // (Only what the running stroke paints: anything else was merged from the document.)
+            if painted.is_some() && self.ahead.positions.contains(&(group_id, tile_index)) {
                 self.ahead.projection_merged.insert((group_id, tile_index));
             }
             let key0 = TileKey { document_id, layer_id: group_id, tile_index, mip_factor: 1, smooth: self.smooth, gpu_mips: false };
@@ -634,7 +635,7 @@ impl TileTextureCache {
         let reduced: Vec<(u64, usize)> = wants.iter().map(|want| (want.key.layer_id, want.key.tile_index)).collect();
         let left: HashSet<(u64, usize)> = self.reduce_from_resident(wants, usize::MAX).into_iter().map(|want| (want.key.layer_id, want.key.tile_index)).collect();
         for at in reduced {
-            if !left.contains(&at) {
+            if !left.contains(&at) && self.ahead.positions.contains(&at) {
                 self.ahead.projection_reduced.insert(at, (mip_factor, smooth));
             }
         }
@@ -646,6 +647,10 @@ impl TileTextureCache {
         let document_id = stack.document_id();
         let (tw, _) = stack.tile_grid();
         for (group_id, tile_index) in self.ahead.positions.drain().collect::<Vec<_>>() {
+            // (Paint not merged there, no atlas room: left out of date, so rebuilt.)
+            if self.ahead.painted_region.contains_key(&tile_index) {
+                continue;
+            }
             let (tx, ty) = (tile_index as i32 % tw, tile_index as i32 / tw);
             let k = (u64::MAX - group_id) as usize;
             let Some(meta) = self.group_layers(k).and_then(|layers| group_meta(stack, k, layers, tx, ty)) else { continue };

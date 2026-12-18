@@ -541,6 +541,45 @@ impl Run {
                 let phase = (t * std::f64::consts::PI).sin();
                 canvas.bench_view((phase * 1.6).exp() * sc.zoom_rel, 0.5 + 0.05 * (t * 0.7).sin(), 0.5);
             }
+            Action::UndoZoom => {
+                // The zoom of `ZoomLevels`, slower (every 4 s); each 1.5 s: a stroke of 0.5 s, then
+                // undo, undo, redo, redo, undo every 0.2 s (the history moving under the levels).
+                let phase = (t / 4.0).fract();
+                let tri = 1.0 - (2.0 * phase - 1.0).abs();
+                let dpi = canvas.scale_factor().max(1) as f64;
+                let zoom = 2f64.powf(0.6 - 5.2 * tri) / dpi;
+                canvas.bench_view(zoom / canvas.bench_fit().max(1e-9), 0.5 + 0.1 * (t * 0.9).sin(), 0.5 + 0.1 * (t * 0.6).cos());
+                let cycle = t % 1.5;
+                let n = (t / 1.5) as u64;
+                let (w, h) = (canvas.width() as f64, canvas.height() as f64);
+                let path = |s: f64| {
+                    let k = n as f64 * 1.3;
+                    (w * (0.5 + 0.3 * (s * 4.0 + k).sin()), h * (0.5 + 0.3 * (s * 5.5 + k * 0.7).cos()), 0.8)
+                };
+                if cycle < 0.5 {
+                    let (x, y, p) = path(cycle);
+                    if !self.pen_down {
+                        canvas.bench_press(x, y, p);
+                        self.pen_down = true;
+                    } else {
+                        canvas.bench_motion(&[(x, y, Some(p))]);
+                    }
+                } else {
+                    if self.pen_down {
+                        canvas.bench_release();
+                        self.pen_down = false;
+                    }
+                    let k = n * 8 + ((cycle - 0.5) / 0.2) as u64;
+                    if k != self.frame_no && cycle >= 0.6 {
+                        self.frame_no = k;
+                        match ((cycle - 0.6) / 0.2) as u64 {
+                            0 | 1 | 4 => canvas.undo(),
+                            _ => canvas.redo(),
+                        }
+                    }
+                    canvas.queue_draw();
+                }
+            }
             Action::BigEdit => {
                 // Step k: invert, undo, redo, undo, redo...
                 let k = (t / 0.4) as u64;

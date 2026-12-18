@@ -609,3 +609,151 @@ fn switching_live_layers_never_shows_holes() {
     }
     assert!(held > 0, "every switch was built in one pass: the test shows nothing");
 }
+
+/// Strokes as the canvas ends them (the last dabs applied, then the stroke ended, with no pass
+/// between), undone and redone, while zooming in and out: every level stays the document's.
+#[test]
+fn strokes_undo_and_redo_while_zooming_stay_exact() {
+    for smooth in [false, true] {
+        let Some((mut cache, _gtk)) = gpu_cache() else { return };
+        let mut stack = busy_stack(1100, 900, 3);
+        let (tw, th) = stack.tile_grid();
+        settle(&mut cache, &mut stack, 2, smooth);
+        let colour = u32::from_ne_bytes([30, 160, 90, 255]);
+        let strokes = [
+            (2u8, IRect { x0: 100, y0: 120, x1: 700, y1: 160 }),
+            (4, IRect { x0: 300, y0: 50, x1: 340, y1: 850 }),
+            (1, IRect { x0: 600, y0: 400, x1: 1100, y1: 430 }),
+            (8, IRect { x0: 0, y0: 700, x1: 900, y1: 760 }),
+        ];
+        for (n, &(factor, rect)) in strokes.iter().enumerate() {
+            settle(&mut cache, &mut stack, factor, smooth);
+            // The stroke's first dabs, a pass, then its last dabs and its end at once.
+            let first = IRect { x1: (rect.x0 + rect.x1) / 2, ..rect };
+            cache.gpu_apply_brush(&mut stack, 0, vec![brush_output(first, colour)], smooth);
+            cache.prepare_visible_tiles(&mut stack, 0, 0, tw - 1, th - 1, factor, smooth, 0, 0);
+            cache.gpu_apply_brush(&mut stack, 0, vec![brush_output(rect, colour)], smooth);
+            stack.begin_stroke();
+            stack.fill_rect(rect, inku_core::pixel::Ink::solid(colour));
+            stack.end_stroke();
+            cache.gpu_stroke_ended(&mut stack);
+            for f in [factor, 1, 16, 2, factor] {
+                settle(&mut cache, &mut stack, f, smooth);
+                check(&mut cache, &mut stack, f, smooth, &format!("smooth {smooth}: stroke {n}, then 1/{f}"));
+            }
+        }
+        for step in 0..6 {
+            let undo = step % 3 != 2;
+            assert!(if undo { stack.undo() } else { stack.redo() });
+            for f in [4u8, 1, 8] {
+                settle(&mut cache, &mut stack, f, smooth);
+                check(&mut cache, &mut stack, f, smooth, &format!("smooth {smooth}: {} {step}, then 1/{f}", if undo { "undo" } else { "redo" }));
+            }
+        }
+    }
+}
+
+/// A stroke where its layer had no tiles yet (over another layer's), seen at several levels
+/// while it runs, then undone: the pictures made while it ran were the stack's old revision
+/// with the stroke in them, and the undo brings that revision back. Never shown again.
+#[test]
+fn a_stroke_into_empty_tiles_undone_leaves_nothing_behind() {
+    for smooth in [false, true] {
+        let Some((mut cache, _gtk)) = gpu_cache() else { return };
+        // (Layer 1, "part", is empty right of x = 500 and below y = 400.)
+        let mut stack = busy_stack(1100, 900, 4);
+        stack.select_layer(1);
+        let (tw, th) = stack.tile_grid();
+        for f in [1u8, 2, 4, 8] {
+            settle(&mut cache, &mut stack, f, smooth);
+        }
+        let colour = u32::from_ne_bytes([20, 40, 200, 255]);
+        let rect = IRect { x0: 560, y0: 450, x1: 1000, y1: 520 };
+        assert!(stack.tile_render_metadata(1, 3, 2).is_none(), "layer 1 has a tile at (3, 2)");
+        // Painted while the view goes through the levels (each reduced from what it holds).
+        for (i, f) in [4u8, 2, 8, 1].into_iter().enumerate() {
+            let part = IRect { x1: rect.x0 + (rect.x1 - rect.x0) * (i as i32 + 1) / 4, ..rect };
+            cache.gpu_apply_brush(&mut stack, 1, vec![brush_output(part, colour)], smooth);
+            cache.prepare_visible_tiles(&mut stack, 0, 0, tw - 1, th - 1, f, smooth, 0, 0);
+            for layer in shown_layers(&cache, &stack) {
+                for ty in 0..th {
+                    for tx in 0..tw {
+                        let _ = cache.tile_texture(&stack, layer, tx, ty);
+                    }
+                }
+            }
+        }
+        stack.begin_stroke();
+        stack.fill_rect(rect, inku_core::pixel::Ink::solid(colour));
+        stack.end_stroke();
+        cache.gpu_stroke_ended(&mut stack);
+        settle(&mut cache, &mut stack, 1, smooth);
+        assert!(stack.undo());
+        for f in [1u8, 4, 2, 8, 16, 1] {
+            settle(&mut cache, &mut stack, f, smooth);
+            check(&mut cache, &mut stack, f, smooth, &format!("smooth {smooth}: undone, then 1/{f}"));
+        }
+        assert!(stack.redo());
+        for f in [8u8, 2, 1] {
+            settle(&mut cache, &mut stack, f, smooth);
+            check(&mut cache, &mut stack, f, smooth, &format!("smooth {smooth}: redone, then 1/{f}"));
+        }
+    }
+}
+
+/// A stroke ended as the canvas ends it (its last dabs merged by the next pass), undone while
+/// out of view, then a stroke through the same tiles: its merge must not start from the
+/// pictures of before the undo (they still hold the undone stroke).
+#[test]
+fn a_stroke_over_an_undone_one_out_of_view_shows_no_remains() {
+    for smooth in [false, true] {
+        let Some((mut cache, _gtk)) = gpu_cache() else { return };
+        let mut stack = busy_stack(1100, 900, 6);
+        let (tw, th) = stack.tile_grid();
+        let pass = |cache: &mut TileTextureCache, stack: &mut LayerStack, view: (i32, i32, i32, i32), f: u8| {
+            for _ in 0..50 {
+                cache.prepare_visible_tiles(stack, view.0, view.1, view.2, view.3, f, smooth, 0, 0);
+                for layer in shown_layers(cache, stack) {
+                    for ty in view.1..=view.3 {
+                        for tx in view.0..=view.2 {
+                            let _ = cache.tile_texture(stack, layer, tx, ty);
+                        }
+                    }
+                }
+                if !cache.pending_required() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        let whole = (0, 0, tw - 1, th - 1);
+        settle(&mut cache, &mut stack, 1, smooth);
+        let stroke = |cache: &mut TileTextureCache, stack: &mut LayerStack, rect: IRect, colour: u32| {
+            cache.gpu_apply_brush(stack, 0, vec![brush_output(rect, colour)], smooth);
+            stack.begin_stroke();
+            stack.fill_rect(rect, inku_core::pixel::Ink::solid(colour));
+            stack.end_stroke();
+            cache.gpu_stroke_ended(stack);
+        };
+        // Stroke 1 over tiles (1..=2, 1), ended with no pass between.
+        stroke(&mut cache, &mut stack, IRect { x0: 300, y0: 300, x1: 700, y1: 340 }, u32::from_ne_bytes([200, 0, 0, 255]));
+        pass(&mut cache, &mut stack, whole, 1);
+        // (Nothing of the stroke's bookkeeping outlives it: it would vouch for pictures later.)
+        assert!(cache.ahead.projection_merged.is_empty() && cache.ahead.projection_reduced.is_empty(), "smooth {smooth}: the ended stroke left merges marked current");
+        assert!(cache.ahead.painted.is_empty() && cache.ahead.painted_region.is_empty(), "smooth {smooth}: the ended stroke left paint to merge");
+        // Undone while the view is elsewhere (the bottom-right corner only).
+        assert!(stack.undo());
+        pass(&mut cache, &mut stack, (3, 3, tw - 1, th - 1), 1);
+        // Stroke 2 crossing the same tiles, a pass during it, then the whole view.
+        cache.gpu_apply_brush(&mut stack, 0, vec![brush_output(IRect { x0: 600, y0: 100, x1: 640, y1: 600 }, u32::from_ne_bytes([0, 0, 200, 255]))], smooth);
+        pass(&mut cache, &mut stack, (3, 3, tw - 1, th - 1), 1);
+        stack.begin_stroke();
+        stack.fill_rect(IRect { x0: 600, y0: 100, x1: 640, y1: 600 }, inku_core::pixel::Ink::solid(u32::from_ne_bytes([0, 0, 200, 255])));
+        stack.end_stroke();
+        cache.gpu_stroke_ended(&mut stack);
+        for f in [1u8, 4, 2, 1] {
+            settle(&mut cache, &mut stack, f, smooth);
+            check(&mut cache, &mut stack, f, smooth, &format!("smooth {smooth}: after the second stroke, 1/{f}"));
+        }
+    }
+}

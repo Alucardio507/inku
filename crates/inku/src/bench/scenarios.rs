@@ -53,6 +53,10 @@ pub(super) enum Action {
     /// Paint a fixed set of strokes of this size, one sample batch per frame (so the result does
     /// not depend on the frame rate), then save a screenshot like `Shot`.
     StrokeShot(f64),
+    /// Draw a stroke, then undo and redo the last strokes, over and over, while the view keeps
+    /// zooming in and out through the levels (with `INKU_BENCH_VERIFY_FRAMES=1`: every frame's
+    /// tiles against the document).
+    UndoZoom,
     /// Change a whole layer (invert it), then undo and redo it, over and over: what every tile
     /// of a big view refreshing at once costs (one step every 0.4 s).
     BigEdit,
@@ -150,6 +154,7 @@ pub(super) const SCENARIOS: &[Scenario] = &[
     Scenario { name: "huge6-stroke", canvas: 16384, layers: 6, seconds: 3.0, zoom_rel: 1.0, action: Action::Stroke(Tool::Pen, 900.0) },
     Scenario { name: "open-zoom", canvas: 4096, layers: 2, seconds: 4.0, zoom_rel: 1.0, action: Action::OpenZoom },
     Scenario { name: "big-edit", canvas: 4096, layers: 6, seconds: 3.0, zoom_rel: 1.0, action: Action::BigEdit },
+    Scenario { name: "undo-zoom", canvas: 4096, layers: 3, seconds: 6.0, zoom_rel: 1.0, action: Action::UndoZoom },
     Scenario { name: "huge6-big-edit", canvas: 16384, layers: 6, seconds: 3.0, zoom_rel: 1.0, action: Action::BigEdit },
     Scenario { name: "huge-stroke", canvas: 16384, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::Stroke(Tool::Pen, 900.0) },
     Scenario { name: "fx-blur", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::EffectPreview(EffectKind::Blur, &[]) },
@@ -343,6 +348,7 @@ impl std::fmt::Debug for ActionName {
             Action::StrokeShot(size) => write!(f, "fixed strokes, {size:.0} px, then a screenshot"),
             Action::FileIo => write!(f, "frames right after the open"),
             Action::BigEdit => write!(f, "invert a whole layer, undo, redo"),
+            Action::UndoZoom => write!(f, "strokes, undo and redo, while zooming through the levels"),
             Action::OpenZoom => write!(f, "open a drawing every 2 s, zoom sweep"),
             Action::EffectZoom => write!(f, "gravity previews while wheel-zooming and panning"),
             Action::EffectLevels => write!(f, "gravity previews changed at another zoom level"),

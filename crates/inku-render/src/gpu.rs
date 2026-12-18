@@ -170,6 +170,14 @@ impl TileTextureCache {
     /// from the document and uploaded: that redid every painted tile in full (with its zoomed
     /// levels) on the frame after each stroke, about 2 ms of CPU per stroke on a 4K picture.
     pub fn gpu_stroke_ended(&mut self, stack: &mut LayerStack) {
+        // The last dabs were applied with no pass since (the canvas ends the stroke at once):
+        // merged now, before what is merged takes the document's revision. (Left for the next
+        // pass, they were merged with the stroke's bookkeeping gone, which a later stroke then
+        // took for current: it merged only its own dabs over pictures from before an undo.)
+        if self.projection_on {
+            let (factor, smooth) = (self.mip_factor.max(1), self.smooth);
+            self.merge_painted(stack, factor, smooth);
+        }
         let document_id = stack.document_id();
         let (tw, _) = stack.tile_grid();
         for (layer_id, tile_index) in self.ahead.tiles.drain().collect::<Vec<_>>() {
