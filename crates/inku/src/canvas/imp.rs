@@ -26,11 +26,13 @@ pub struct InkCanvas {
     pub(crate) title_pending: std::cell::Cell<bool>,
     /// A scripted benchmark drives the canvas: real pointer events are ignored.
     pub(crate) scripted: std::cell::Cell<bool>,
+    /// This window's frames (the title bar's readout, the overlay, the benchmark).
+    pub(crate) frames: inku_diag::perf::Frames,
 }
 
 impl Default for InkCanvas {
     fn default() -> Self {
-        Self { state: RefCell::new(State::new()), on_change: RefCell::new(None), on_tool: RefCell::new(Vec::new()), on_view: RefCell::new(Vec::new()), on_preview: RefCell::new(Vec::new()), on_resize: RefCell::new(Vec::new()), resize_pending: std::cell::Cell::new(false), on_color: RefCell::new(None), on_effect_centre: RefCell::new(None), on_pick_once: RefCell::new(None), title_pending: std::cell::Cell::new(false), scripted: std::cell::Cell::new(false) }
+        Self { state: RefCell::new(State::new()), on_change: RefCell::new(None), on_tool: RefCell::new(Vec::new()), on_view: RefCell::new(Vec::new()), on_preview: RefCell::new(Vec::new()), on_resize: RefCell::new(Vec::new()), resize_pending: std::cell::Cell::new(false), on_color: RefCell::new(None), on_effect_centre: RefCell::new(None), on_pick_once: RefCell::new(None), title_pending: std::cell::Cell::new(false), scripted: std::cell::Cell::new(false), frames: Default::default() }
     }
 }
 
@@ -164,7 +166,7 @@ impl ObjectImpl for InkCanvas {
 
 impl WidgetImpl for InkCanvas {
     fn snapshot(&self, snapshot: &gtk::Snapshot) {
-        let _timer = inku_diag::perf::DrawTimer::start(); // for the title bar's "draw" time
+        let _timer = self.frames.draw_timer(); // for the title bar's "draw" time
         let obj = self.obj();
         let (w, h) = (obj.width(), obj.height());
         if w <= 0 || h <= 0 {

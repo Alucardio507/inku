@@ -10,6 +10,8 @@
 //!   * Frames are counted when GTK has actually painted one (`FrameClock::after-paint`). An idle
 //!     window paints nothing, so the readout says "idle" rather than pretending.
 //!   * Memory is the resident set of the process (`VmRSS`).
+//!   * Frames are counted per window (`Frames`, one per canvas): a second window (a second launch
+//!     opens one in the same process) must not interleave its frames with the first's.
 //!
 //! Nothing here is written to a file by itself. Switched on by default; `INK_PERF=0` turns it off.
 //! When the diagnostic log (log.rs) is on, anything slower than the SLOW_* limits below is also
@@ -17,6 +19,7 @@
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::rc::Rc;
 use std::time::Instant;
 
 /// A pause between two frames longer than this is the app resting, not a slow frame.
@@ -53,18 +56,19 @@ struct Stats {
     draw_span: Option<(Instant, Instant)>,
 }
 
-thread_local! {
-    static STATS: RefCell<Stats> = RefCell::new(Stats::default());
-}
+/// One window's frames: the title bar readout, the overlay's graph and the benchmark read it.
+/// Cheap to clone (shared); main thread only.
+#[derive(Clone, Default)]
+pub struct Frames(Rc<RefCell<Stats>>);
 
 pub fn enabled() -> bool {
     !matches!(std::env::var("INK_PERF").as_deref(), Ok("0") | Ok("off") | Ok("false"))
 }
 
-/// A frame was painted at `now_us` (the frame clock's time).
-pub fn frame(now_us: i64) {
-    STATS.with(|s| {
-        let mut s = s.borrow_mut();
+impl Frames {
+    /// A frame of this window was painted at `now_us` (its frame clock's time).
+    pub fn frame(&self, now_us: i64) {
+        let mut s = self.0.borrow_mut();
         if let Some(prev) = s.last {
             let gap = now_us - prev;
             if gap > 0 && gap < REST_US {
@@ -85,7 +89,7 @@ pub fn frame(now_us: i64) {
                     s.draw_history.pop_front();
                 }
             } else if gap >= REST_US {
-                // The app rested: the graph starts again instead of drawing a fake spike.
+                // The window rested: the graph starts again instead of drawing a fake spike.
                 s.history.clear();
                 s.draw_history.clear();
             }
@@ -95,17 +99,65 @@ pub fn frame(now_us: i64) {
         while s.gaps.front().is_some_and(|&(t, _)| t < now_us - HOLD_US) {
             s.gaps.pop_front();
         }
-    });
-}
+    }
 
-/// Times a stretch of canvas drawing: create one at the top of the draw, let it drop at the end.
-pub struct DrawTimer(Instant);
+    /// Times a stretch of this window's canvas drawing: hold it for the draw, let it drop at
+    /// the end.
+    pub fn draw_timer(&self) -> DrawTimer {
+        DrawTimer(Instant::now(), self.clone())
+    }
 
-impl DrawTimer {
-    pub fn start() -> DrawTimer {
-        DrawTimer(Instant::now())
+    /// The text for the title bar. `now_us` is the frame clock's present time and `refresh_hz`
+    /// the refresh rate of the screen the window is on, if known.
+    pub fn summary(&self, now_us: i64, refresh_hz: Option<f64>) -> String {
+        let (last, gaps, draw_ms) = {
+            let s = self.0.borrow();
+            (s.last, s.gaps.iter().copied().collect::<Vec<_>>(), s.draw_ms)
+        };
+        let mut parts = Vec::new();
+        match readout(last, &gaps, now_us) {
+            Some((fps, worst_ms)) => {
+                let hz = refresh_hz.map_or(String::new(), |hz| format!("/{hz:.0}"));
+                parts.push(format!("{fps:.0}{hz} fps"));
+                parts.push(format!("worst {worst_ms:.1} ms"));
+                parts.push(format!("draw {draw_ms:.1} ms"));
+            }
+            None => parts.push("idle".to_string()),
+        }
+        if let Some(rss) = rss_bytes() {
+            parts.push(format_bytes(rss));
+        }
+        parts.join(" · ")
+    }
+
+    /// The longest canvas draw since the last call, in milliseconds (peak hold, then reset).
+    pub fn take_draw_peak_ms(&self) -> f64 {
+        std::mem::take(&mut self.0.borrow_mut().draw_peak_ms)
+    }
+
+    /// When the canvas's last draw started and ended.
+    pub fn last_draw_span(&self) -> Option<(Instant, Instant)> {
+        self.0.borrow().draw_span
+    }
+
+    /// CPU time of the canvas's last frame, in milliseconds.
+    pub fn last_draw_ms(&self) -> f64 {
+        self.0.borrow().draw_ms
+    }
+
+    /// The recent frame intervals in milliseconds, oldest first (empty while the window rests).
+    pub fn history(&self) -> Vec<f32> {
+        self.0.borrow().history.iter().copied().collect()
+    }
+
+    /// The canvas's CPU draw time of each frame in `history` (ms, same length and order).
+    pub fn draw_history(&self) -> Vec<f32> {
+        self.0.borrow().draw_history.iter().copied().collect()
     }
 }
+
+/// Times a stretch of canvas drawing (`Frames::draw_timer`).
+pub struct DrawTimer(Instant, Frames);
 
 impl Drop for DrawTimer {
     fn drop(&mut self) {
@@ -114,15 +166,13 @@ impl Drop for DrawTimer {
         if ms >= SLOW_DRAW_MS {
             crate::log::metric("canvas draw on CPU > 33 ms", ms, "ms");
         }
-        STATS.with(|s| {
-            let mut s = s.borrow_mut();
-            s.draw_ms = ms;
-            s.draw_pending_ms += ms as f32;
-            s.draw_span = Some((self.0, end));
-            if ms > s.draw_peak_ms {
-                s.draw_peak_ms = ms;
-            }
-        });
+        let mut s = self.1.0.borrow_mut();
+        s.draw_ms = ms;
+        s.draw_pending_ms += ms as f32;
+        s.draw_span = Some((self.0, end));
+        if ms > s.draw_peak_ms {
+            s.draw_peak_ms = ms;
+        }
     }
 }
 
@@ -168,29 +218,6 @@ pub fn format_bytes(b: u64) -> String {
     const MB: f64 = 1024.0 * 1024.0;
     let mb = b as f64 / MB;
     if mb >= 1024.0 { format!("{:.1} GB", mb / 1024.0) } else { format!("{mb:.0} MB") }
-}
-
-/// The text for the title bar. `now_us` is the frame clock's present time and `refresh_hz` the
-/// refresh rate of the screen the window is on, if known.
-pub fn summary(now_us: i64, refresh_hz: Option<f64>) -> String {
-    let (last, gaps, draw_ms) = STATS.with(|s| {
-        let s = s.borrow();
-        (s.last, s.gaps.iter().copied().collect::<Vec<_>>(), s.draw_ms)
-    });
-    let mut parts = Vec::new();
-    match readout(last, &gaps, now_us) {
-        Some((fps, worst_ms)) => {
-            let hz = refresh_hz.map_or(String::new(), |hz| format!("/{hz:.0}"));
-            parts.push(format!("{fps:.0}{hz} fps"));
-            parts.push(format!("worst {worst_ms:.1} ms"));
-            parts.push(format!("draw {draw_ms:.1} ms"));
-        }
-        None => parts.push("idle".to_string()),
-    }
-    if let Some(rss) = rss_bytes() {
-        parts.push(format_bytes(rss));
-    }
-    parts.join(" · ")
 }
 
 
@@ -430,31 +457,6 @@ pub fn totals() -> Totals {
 /// The longest pointer batch since the last call, in microseconds (peak hold, then reset).
 pub fn take_input_peak_us() -> u64 {
     INPUT_PEAK_US.swap(0, Relaxed)
-}
-
-/// The longest canvas draw since the last call, in milliseconds (peak hold, then reset).
-pub fn take_draw_peak_ms() -> f64 {
-    STATS.with(|s| std::mem::take(&mut s.borrow_mut().draw_peak_ms))
-}
-
-/// When the canvas's last draw started and ended.
-pub fn last_draw_span() -> Option<(Instant, Instant)> {
-    STATS.with(|s| s.borrow().draw_span)
-}
-
-/// CPU time of the canvas's last frame, in milliseconds.
-pub fn last_draw_ms() -> f64 {
-    STATS.with(|s| s.borrow().draw_ms)
-}
-
-/// The recent frame intervals in milliseconds, oldest first (empty while the app rests).
-pub fn frame_history() -> Vec<f32> {
-    STATS.with(|s| s.borrow().history.iter().copied().collect())
-}
-
-/// The canvas's CPU draw time of each frame in `frame_history` (ms, same length and order).
-pub fn frame_draw_history() -> Vec<f32> {
-    STATS.with(|s| s.borrow().draw_history.iter().copied().collect())
 }
 
 /// Frame-time statistics of a window of intervals (milliseconds).

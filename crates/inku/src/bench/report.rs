@@ -170,14 +170,14 @@ impl Run {
         // When inku paces the frames, GTK's timings have few presentations: ours has them all.
         if crate::app::pacing::free() {
             let from = self.started.unwrap_or(0) + (WARMUP_S * 1e6) as i64;
-            let shown: Vec<(i64, u64)> = crate::app::pacing::take_presentations().into_iter().filter(|&(at, _)| at >= from).collect();
+            let shown: Vec<(i64, u64)> = crate::app::pacing::take_presentations(&self.window).into_iter().filter(|&(at, _)| at >= from).collect();
             self.samples.presented_ms = shown.windows(2).map(|w| (w[1].0 - w[0].0) as f32 / 1000.0).collect();
             if let (Some(first), Some(last)) = (shown.first(), shown.last())
                 && last.0 > first.0
             {
                 self.samples.shown_fps = Some((shown.len() - 1) as f32 * 1e6 / (last.0 - first.0) as f32);
             }
-            self.samples.discarded = crate::app::pacing::take_discarded();
+            self.samples.discarded = crate::app::pacing::take_discarded(&self.window);
         }
 
         let run = {

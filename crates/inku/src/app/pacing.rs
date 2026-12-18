@@ -24,6 +24,10 @@
 //! the compositor would have stopped it. The feedback is kept for the benchmark
 //! (`take_presentations`, `take_discarded`).
 //!
+//! Each window is paced on its own (a second launch opens a second window in this process): its
+//! own feedback, surface and frame callbacks. A window whose frame ends while another waits
+//! waits inside that wait (the main loop runs there); both follow the same refresh grid.
+//!
 //! `INKU_FREE_FRAMES=0`: the compositor paces frames, as GTK does by default. The capped and
 //! uncapped benchmarks keep that too (they pace their own frames, see `bench`).
 
@@ -219,31 +223,49 @@ fn next_on_grid(anchor: i64, period: f64, t: i64) -> i64 {
     anchor + (passed * period).round() as i64
 }
 
+/// A window's feedback: `None` until its first frame; `Some(None)`: tried and not available
+/// (not Wayland, or no `wp_presentation`).
+type Slot = Rc<RefCell<Option<Option<Feedback>>>>;
+
 thread_local! {
-    /// `None` inside: tried and not available (not Wayland, or no `wp_presentation`).
-    static FEEDBACK: RefCell<Option<Option<Feedback>>> = const { RefCell::new(None) };
+    /// Each paced window's feedback.
+    static FEEDBACK: RefCell<Vec<(glib::WeakRef<gtk::ApplicationWindow>, Slot)>> = const { RefCell::new(Vec::new()) };
     /// How long the last frame waited after painting (the benchmark leaves it out of the
     /// frame's CPU time).
     static LAST_WAIT: Cell<Duration> = const { Cell::new(Duration::ZERO) };
 }
 
-/// Run `f` on the feedback, if there is any.
-fn with_feedback<R>(f: impl FnOnce(&mut Feedback) -> R) -> Option<R> {
-    FEEDBACK.with(|fb| fb.borrow_mut().as_mut().and_then(Option::as_mut).map(f))
+/// `window`'s feedback slot, made on first use (closed windows' are dropped then).
+fn slot(window: &gtk::ApplicationWindow) -> Slot {
+    FEEDBACK.with(|all| {
+        let mut all = all.borrow_mut();
+        all.retain(|(w, _)| w.upgrade().is_some());
+        if let Some((_, slot)) = all.iter().find(|(w, _)| w.upgrade().as_ref() == Some(window)) {
+            return slot.clone();
+        }
+        let slot = Slot::default();
+        all.push((window.downgrade(), slot.clone()));
+        slot
+    })
 }
 
-/// The presentations since the last call: when (µs, monotonic) and the refresh counter.
-pub(crate) fn take_presentations() -> Vec<(i64, u64)> {
-    with_feedback(|f| {
+/// Run `f` on the feedback in `slot`, if there is any.
+fn with_feedback<R>(slot: &Slot, f: impl FnOnce(&mut Feedback) -> R) -> Option<R> {
+    slot.borrow_mut().as_mut().and_then(Option::as_mut).map(f)
+}
+
+/// `window`'s presentations since the last call: when (µs, monotonic) and the refresh counter.
+pub(crate) fn take_presentations(window: &gtk::ApplicationWindow) -> Vec<(i64, u64)> {
+    with_feedback(&slot(window), |f| {
         f.update();
         f.seen.log.drain(..).collect()
     })
     .unwrap_or_default()
 }
 
-/// Frames replaced before they reached the screen, since the last call.
-pub(crate) fn take_discarded() -> u64 {
-    with_feedback(|f| {
+/// `window`'s frames replaced before they reached the screen, since the last call.
+pub(crate) fn take_discarded(window: &gtk::ApplicationWindow) -> u64 {
+    with_feedback(&slot(window), |f| {
         f.update();
         std::mem::take(&mut f.seen.discarded)
     })
@@ -262,24 +284,24 @@ pub(crate) fn attach(window: &gtk::ApplicationWindow) {
     }
     window.connect_realize(|w| {
         let Some(clock) = w.frame_clock() else { return };
+        let feedback = slot(w);
         // Ask before GSK commits the frame (in the paint phase). (Set up on the first frame: by
         // then the window has its Wayland surface.)
         let weak = w.downgrade();
+        let slot = feedback.clone();
         clock.connect_before_paint(move |clock| {
-            FEEDBACK.with(|f| {
-                let mut f = f.borrow_mut();
-                if f.is_none() {
-                    let Some(window) = weak.upgrade() else { return };
-                    let feedback = Feedback::new(&window);
-                    if feedback.is_none() {
-                        inku_diag::log::warn("no presentation feedback (wp_presentation): frames are paced by the monitor's rate alone");
-                    }
-                    *f = Some(feedback);
+            let mut f = slot.borrow_mut();
+            if f.is_none() {
+                let Some(window) = weak.upgrade() else { return };
+                let feedback = Feedback::new(&window);
+                if feedback.is_none() {
+                    inku_diag::log::warn("no presentation feedback (wp_presentation): frames are paced by the monitor's rate alone");
                 }
-                if let Some(Some(f)) = f.as_mut() {
-                    f.ask(clock.frame_counter() as u64);
-                }
-            })
+                *f = Some(feedback);
+            }
+            if let Some(Some(f)) = f.as_mut() {
+                f.ask(clock.frame_counter() as u64);
+            }
         });
         // When the current cycle began (µs, monotonic): the frame that is ending now started then.
         let began = Rc::new(Cell::new(glib::monotonic_time()));
@@ -293,7 +315,7 @@ pub(crate) fn attach(window: &gtk::ApplicationWindow) {
             let Some(window) = weak.upgrade() else { return };
             let t = std::time::Instant::now();
             waiting.set(true);
-            pace(&window, clock.frame_counter() as u64, began.get());
+            pace(&window, &feedback, clock.frame_counter() as u64, began.get());
             waiting.set(false);
             LAST_WAIT.with(|w| w.set(t.elapsed()));
             began.set(glib::monotonic_time());
@@ -303,15 +325,15 @@ pub(crate) fn attach(window: &gtk::ApplicationWindow) {
 
 /// Hold frame `frame`, which began at `start` (µs, monotonic) and has just painted, until the
 /// next one should begin (see the header).
-fn pace(window: &gtk::ApplicationWindow, frame: u64, start: i64) {
+fn pace(window: &gtk::ApplicationWindow, slot: &Slot, frame: u64, start: i64) {
     let now = glib::monotonic_time();
     let monitor_us = crate::app::refresh_hz(window).filter(|hz| *hz > 1.0).map(|hz| 1e6 / hz);
     if window.is_suspended() {
-        wait_for(None, start + (1e6 / HIDDEN_HZ) as i64);
+        wait_for(slot, None, start + (1e6 / HIDDEN_HZ) as i64);
         return;
     }
     // (Callbacks that came while the frame was being made are not timed.)
-    let state = with_feedback(|f| {
+    let state = with_feedback(slot, |f| {
         f.update();
         (f.grid(now), f.lead(), f.fd())
     });
@@ -329,9 +351,9 @@ fn pace(window: &gtk::ApplicationWindow, frame: u64, start: i64) {
     }
     // In time: wait for the frame's callback, or the deadline (nothing committed, so no
     // callback; or the estimate was early).
-    with_feedback(|f| f.seen.watching = true);
-    let came = wait_for(fd.map(|fd| (fd, frame)), deadline);
-    with_feedback(|f| {
+    with_feedback(slot, |f| f.seen.watching = true);
+    let came = wait_for(slot, fd.map(|fd| (fd, frame)), deadline);
+    with_feedback(slot, |f| {
         f.seen.watching = false;
         // Learn the lead: how long before its refresh the callback came.
         if let (Some(at), Some((anchor, period))) = (came, f.grid(now)) {
@@ -350,12 +372,12 @@ fn pace(window: &gtk::ApplicationWindow, frame: u64, start: i64) {
 /// clock's cycle is over, as it would be) until `deadline` (µs, monotonic) or, with `watch`
 /// (the Wayland socket and a frame), until that frame's callback comes: then when it was seen,
 /// if it was seen as it came.
-fn wait_for(watch: Option<(i32, u64)>, deadline: i64) -> Option<i64> {
+fn wait_for(slot: &Slot, watch: Option<(i32, u64)>, deadline: i64) -> Option<i64> {
     let context = glib::MainContext::default();
     // Some(when) once the frame's callback came.
     let came = || {
         let (_, frame) = watch?;
-        with_feedback(|f| {
+        with_feedback(slot, |f| {
             f.update();
             f.seen.done.filter(|&(done, _)| done >= frame).map(|(_, at)| at)
         })

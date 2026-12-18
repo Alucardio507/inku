@@ -514,6 +514,7 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
         // Paint side: frame intervals and the snapshot's CPU time.
         {
             let run = run.clone();
+            let frames = canvas.frames();
             clock.connect_after_paint(move |clock| {
                 let mut r = run.borrow_mut();
                 if r.burst || r.paced {
@@ -530,13 +531,13 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
                         r.samples.warmup_worst_ms = r.samples.warmup_worst_ms.max(ms);
                     } else {
                         r.samples.frame_ms.push(ms);
-                        let snapshot = inku_diag::perf::last_draw_ms() as f32;
+                        let snapshot = frames.last_draw_ms() as f32;
                         r.samples.snapshot_ms.push(snapshot);
                         // (Not the wait for the next refresh: `app::pacing` ran first.)
                         let end = std::time::Instant::now();
                         let end = end.checked_sub(crate::app::pacing::last_wait()).unwrap_or(end);
                         let mut rec = FrameRec { t: ((now - started) as f64 / 1e6) as f32, frame: ms, cpu: f32::NAN, before: f32::NAN, canvas: snapshot, after: f32::NAN, input: f32::NAN };
-                        if let (Some(begin), Some((draw_start, draw_end))) = (r.frame_begin, inku_diag::perf::last_draw_span()) {
+                        if let (Some(begin), Some((draw_start, draw_end))) = (r.frame_begin, frames.last_draw_span()) {
                             let ms = |d: std::time::Duration| d.as_secs_f32() * 1000.0;
                             rec.cpu = ms(end - begin);
                             r.samples.cpu_ms.push(rec.cpu);
@@ -570,7 +571,7 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
             let mut r = run.borrow_mut();
             let Some(sc) = r.scenario() else { return glib::ControlFlow::Break };
             if r.started.is_none() {
-                let _ = crate::app::pacing::take_discarded(); // (counted per scenario)
+                let _ = crate::app::pacing::take_discarded(&r.window); // (counted per scenario)
             }
             let started = *r.started.get_or_insert(now);
             let mut t = (now - started) as f64 / 1e6;

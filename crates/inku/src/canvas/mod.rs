@@ -549,6 +549,11 @@ impl InkCanvas {
         glib::Object::new()
     }
 
+    /// This window's frame log (each window counts its own frames: `perf::Frames`).
+    pub fn frames(&self) -> inku_diag::perf::Frames {
+        self.imp().frames.clone()
+    }
+
     /// Called whenever the document content changes (stroke, undo, redo, open, save).
     pub fn connect_changed<F: Fn() + 'static>(&self, f: F) {
         *self.imp().on_change.borrow_mut() = Some(Rc::new(f));

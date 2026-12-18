@@ -501,10 +501,12 @@ pub struct PerfHud {
     input_peak: Cell<u64>,
     /// When video memory was last read, and what it was.
     vram: Cell<(Option<i64>, Option<u64>)>,
+    /// This window's frames (the GPU and I/O counters below are the whole process's).
+    frames: perf::Frames,
 }
 
 impl PerfHud {
-    pub fn new() -> Rc<Self> {
+    pub fn new(frames: perf::Frames) -> Rc<Self> {
         let widget = gtk::Box::new(gtk::Orientation::Vertical, 8);
         widget.add_css_class("ink-perf-hud");
         widget.set_halign(gtk::Align::Start);
@@ -649,6 +651,7 @@ impl PerfHud {
             draw_peak: Cell::new(0.0),
             input_peak: Cell::new(0),
             vram: Cell::new((None, None)),
+            frames,
         })
     }
 
@@ -678,11 +681,11 @@ impl PerfHud {
             self.rates.set(rates_between(&old, &totals, (now_us - t0) as f64 / 1e6));
             self.base.set((now_us, totals));
             // Peaks are held for one window, then replaced by the next window's peak.
-            self.draw_peak.set(perf::take_draw_peak_ms());
+            self.draw_peak.set(self.frames.take_draw_peak_ms());
             self.input_peak.set(perf::take_input_peak_us());
         }
         let r = self.rates.get();
-        let history = perf::frame_history();
+        let history = self.frames.history();
 
         self.update_frames(&history, budget, refresh_hz);
         self.update_sections(&totals, &r, budget, now_us);
@@ -694,7 +697,7 @@ impl PerfHud {
         }
 
         // The graph redraws only when its frames moved on.
-        let data = GraphData { draws: perf::frame_draw_history(), frames: history, budget_ms: budget as f32 };
+        let data = GraphData { draws: self.frames.draw_history(), frames: history, budget_ms: budget as f32 };
         if *self.graph_data.borrow() != data {
             *self.graph_data.borrow_mut() = data;
             self.graph.redraw();
@@ -751,7 +754,7 @@ impl PerfHud {
 
     /// CPU, GPU, I/O, mip and memory.
     fn update_sections(&self, totals: &Totals, r: &Rates, budget: f64, now_us: i64) {
-        let draw = perf::last_draw_ms();
+        let draw = self.frames.last_draw_ms();
         let draw_peak = self.draw_peak.get().max(draw);
         self.cpu_draw.text.set(&format!("{} {}  {}", dim("draw"), num(&ms(draw), "ms"), dim(&format!("peak {}", ms(draw_peak)))));
         if let Some(m) = &self.cpu_draw.meter {

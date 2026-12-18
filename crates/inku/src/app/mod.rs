@@ -257,7 +257,7 @@ pub(crate) fn build_ui(gtk_app: &gtk::Application) {
     let file_status = FileStatus::new();
     root.add_overlay(&file_status.widget);
     // Over the canvas, under nothing: it takes no input, so the pen goes straight through it.
-    let perf_hud = perf_hud::PerfHud::new();
+    let perf_hud = perf_hud::PerfHud::new(canvas.frames());
     root.add_overlay(&perf_hud.widget);
     perf_hud.set_visible(settings::performance_overlay());
 
@@ -310,9 +310,11 @@ pub(crate) fn build_ui(gtk_app: &gtk::Application) {
     // ---- frame statistics (title bar) ----
     if perf::enabled() {
         // Count every frame GTK paints, on the frame clock's own time.
-        window.connect_realize(|w| {
+        let frames = canvas.frames();
+        window.connect_realize(move |w| {
             if let Some(clock) = w.frame_clock() {
-                clock.connect_after_paint(|c| perf::frame(c.frame_time()));
+                let frames = frames.clone();
+                clock.connect_after_paint(move |c| frames.frame(c.frame_time()));
             }
         });
     }
@@ -435,7 +437,7 @@ fn count_time_spent(app: &Rc<App>) {
                 if title_perf || hud_on {
                     let (now, hz) = (glib::monotonic_time(), refresh_hz(&app.window));
                     if title_perf {
-                        *app.perf_text.borrow_mut() = perf::summary(now, hz);
+                        *app.perf_text.borrow_mut() = app.canvas.frames().summary(now, hz);
                         app.update_title();
                     }
                     app.perf_hud.update(now, hz);
