@@ -115,6 +115,12 @@ pub fn background<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     }
 }
 
+/// Start `f` on the low-priority file pool (see `background`) and return at once: work nobody
+/// waits for (packing old undo steps), which must never take the CPU from drawing.
+pub fn spawn_background(f: impl FnOnce() + Send + 'static) {
+    background(|| rayon::spawn(f));
+}
+
 /// Apply an independent mutable operation to each item, in place.
 pub fn par_each<T: Send>(items: &mut [T], f: impl Fn(&mut T) + Send + Sync) {
     let cancel = current_cancellation();

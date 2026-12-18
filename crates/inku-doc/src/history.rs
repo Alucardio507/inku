@@ -1,5 +1,6 @@
 //! A layer's undo history: patches (the pixels a step changed, before and after), the
-//! backups a stroke takes as it first touches a tile, and stepping back and forth.
+//! backups a stroke takes as it first touches a tile, and stepping back and forth. Each step's
+//! patches are packed (zstd) in the background once it is made.
 
 use super::*;
 
@@ -42,7 +43,7 @@ pub(super) fn diff_patch(d: &Diff) -> Option<Patch> {
             } else {
                 // Painting over paper is the common case: its undo data is all blank.
                 let blank = data.iter().all(|&p| p == 0);
-                Some(Patch { tile: d.idx, r, data: if blank { None } else { Some(data) } })
+                Some(Patch { tile: d.idx, r, data: if blank { None } else { Some(PatchPixels::Raw(Arc::new(data))) } })
             }
         }
         Backup::None => None,
@@ -85,28 +86,70 @@ pub(super) fn write_rows(pix: &mut [u32], backup: &Backup, l: IRect, ink: Ink) {
 pub(super) fn swap_patch(pix: &mut [u32], p: &mut Patch) {
     let w = (p.r.x1 - p.r.x0) as usize;
     let h = (p.r.y1 - p.r.y0) as usize;
-    match p.data.as_mut() {
-        Some(data) => {
-            for (i, y) in (p.r.y0..p.r.y1).enumerate() {
-                let a = (y * TILE + p.r.x0) as usize;
-                pix[a..a + w].swap_with_slice(&mut data[i * w..(i + 1) * w]);
-            }
-        }
-        None => {
-            // The patch is blank: keep what is there now, put blank pixels in.
-            let mut now = Vec::with_capacity(w * h);
-            for y in p.r.y0..p.r.y1 {
-                let a = (y * TILE + p.r.x0) as usize;
-                now.extend_from_slice(&pix[a..a + w]);
-                pix[a..a + w].fill(0);
-            }
-            p.data = Some(now);
-        }
+    p.unpack();
+    let mut data = match p.data.take() {
+        Some(PatchPixels::Raw(data)) => Arc::unwrap_or_clone(data),
+        Some(PatchPixels::Packed(_)) => unreachable!("unpacked above"),
+        // The patch is blank: what is there now goes into it, blank pixels into the tile.
+        None => vec![0; w * h],
+    };
+    for (i, y) in (p.r.y0..p.r.y1).enumerate() {
+        let a = (y * TILE + p.r.x0) as usize;
+        pix[a..a + w].swap_with_slice(&mut data[i * w..(i + 1) * w]);
     }
-    if p.data.as_ref().is_some_and(|d| d.iter().all(|&v| v == 0)) {
-        p.data = None; // what we swapped out is blank: store nothing
+    // What was swapped out is blank: store nothing.
+    if data.iter().any(|&v| v != 0) {
+        p.data = Some(PatchPixels::Raw(Arc::new(data)));
     }
 }
+
+/// A patch's pixels: as they were taken, or packed (zstd) by a background job once the step is
+/// in the history (`Doc::pack_patches`). Undo / redo unpacks them where it swaps them.
+pub(super) enum PatchPixels {
+    /// Shared with the packing job while it runs.
+    Raw(Arc<Vec<u32>>),
+    Packed(Box<[u8]>),
+}
+
+/// A packed patch's pixels come back as compressed (level 1: the fastest that still finds
+/// the long runs of drawing layers; 2-150x on drawing tiles in measurements).
+const PACK_LEVEL: i32 = 1;
+
+/// A patch is kept packed only if that saves at least this share of its bytes.
+const PACK_MIN_SAVING: usize = 8; // (1/8)
+
+impl Patch {
+    /// The bytes its pixels take now.
+    pub(super) fn bytes(&self) -> usize {
+        match &self.data {
+            None => 0,
+            Some(PatchPixels::Raw(d)) => d.len() * 4,
+            Some(PatchPixels::Packed(b)) => b.len(),
+        }
+    }
+
+    /// Its pixels as they were taken (no-op unless packed).
+    pub(super) fn unpack(&mut self) {
+        if let Some(PatchPixels::Packed(bytes)) = &self.data {
+            let n = ((self.r.x1 - self.r.x0) * (self.r.y1 - self.r.y0)) as usize;
+            let mut px = vec![0u32; n];
+            // SAFETY: u32 -> u8 never violates alignment or validity; length is scaled by 4.
+            let out = unsafe { std::slice::from_raw_parts_mut(px.as_mut_ptr() as *mut u8, n * 4) };
+            let done = zstd::bulk::decompress_to_buffer(bytes, out).expect("an undo patch packed here unpacks");
+            assert_eq!(done, n * 4, "an undo patch unpacks to its own size");
+            self.data = Some(PatchPixels::Raw(Arc::new(px)));
+        }
+    }
+}
+
+/// Packed patches handed back by background jobs: (entry id, tile, the raw pixels the job
+/// packed, the packed bytes). Taken in by `Doc::take_packed`. (The raw pixels are kept, not
+/// their address: while they are alive no other patch can have their address.)
+/// One-colour tiles found in the background (see `Doc::share_uniform_later`): (tile, its pixels
+/// as seen, its render revision then, the colour).
+pub(super) type UniformQueue = Arc<std::sync::Mutex<Vec<(usize, std::sync::Weak<Vec<u32>>, u64, u32)>>>;
+
+pub(super) type PackedQueue = Arc<std::sync::Mutex<Vec<(u64, usize, Arc<Vec<u32>>, Box<[u8]>)>>>;
 
 /// The state of a tile before the current stroke.
 pub(super) enum Backup {
@@ -123,7 +166,7 @@ pub(super) struct Patch {
     pub(super) tile: usize,
     pub(super) r: IRect, // buffer coordinates
     /// The pixels of `r` to swap in; `None` = all blank (costs no memory).
-    pub(super) data: Option<Vec<u32>>,
+    pub(super) data: Option<PatchPixels>,
 }
 
 /// The pixels one tile changed in an undo / redo: the canvas rectangle that holds them and a
@@ -264,9 +307,11 @@ impl Doc {
         }
         // Sorted by tile: `swap` can then hand every patch its tile in one walk over the grid.
         patches.sort_unstable_by_key(|p| p.tile);
+        let changed: Vec<(usize, IRect)> = patches.iter().map(|p| (p.tile, p.r)).collect();
         let id = self.next_id;
         self.next_id += 1;
         self.push_entry(id, patches, sel);
+        self.share_uniform_later(&changed);
         true
     }
 
@@ -294,7 +339,9 @@ impl Doc {
     /// Appends a history entry (a new action invalidates the redo branch) and trims the oldest
     /// ones if the history got too long or too big.
     pub(super) fn push_entry(&mut self, id: u64, patches: Vec<Patch>, sel: Option<Box<Selection>>) {
-        let bytes: usize = patches.iter().map(|p| p.data.as_ref().map_or(0, |d| d.len() * 4)).sum::<usize>()
+        self.take_packed();
+        self.take_uniform();
+        let bytes: usize = patches.iter().map(Patch::bytes).sum::<usize>()
             + sel.as_ref().map_or(0, |s| s.approx_bytes());
         if bytes > MAX_UNDO_BYTES && inku_diag::log::enabled() {
             // One step is always kept so undo works, even when it alone is over the budget.
@@ -305,10 +352,12 @@ impl Doc {
                 MAX_UNDO_BYTES >> 20
             ));
         }
-        self.redo.clear();
+        // (What is given up is freed off this thread: see `drop_later`.)
+        let mut dropped: Vec<Entry> = std::mem::take(&mut self.redo);
         self.pushes += 1;
         self.undo.push_back(Entry { id, patches, sel, bytes });
         self.undo_bytes += bytes;
+        self.pack_patches(id);
         while self.undo.len() > MAX_UNDO_STEPS
             || (self.undo_bytes > MAX_UNDO_BYTES && self.undo.len() > 1)
         {
@@ -316,18 +365,24 @@ impl Doc {
                 self.undo_bytes -= old.bytes;
                 self.floor_id = old.id;
                 self.trimmed = true;
+                dropped.push(old);
             }
         }
+        drop_later(dropped);
     }
 
     pub fn undo(&mut self) -> bool {
         if self.in_stroke {
             return false;
         }
+        self.take_packed();
+        self.take_uniform();
         let Some(mut e) = self.undo.pop_back() else { return false };
         self.undo_bytes -= e.bytes;
         self.swap(&mut e);
+        let id = e.id;
         self.redo.push(e);
+        self.pack_patches(id);
         true
     }
 
@@ -335,10 +390,14 @@ impl Doc {
         if self.in_stroke {
             return false;
         }
+        self.take_packed();
+        self.take_uniform();
         let Some(mut e) = self.redo.pop() else { return false };
         self.swap(&mut e);
         self.undo_bytes += e.bytes;
+        let id = e.id;
         self.undo.push_back(e);
+        self.pack_patches(id);
         true
     }
 
@@ -351,7 +410,7 @@ impl Doc {
         let mut budget: i64 = 16_000_000; // pixels compared
         self.changed.clear();
         for p in patches {
-            let Some(tile) = self.tiles[p.tile].as_deref() else { continue };
+            let tile = self.tiles[p.tile].as_deref().map(|t| t.pix.as_slice());
             let (tx, ty) = (p.tile as i32 % self.tw, p.tile as i32 / self.tw);
             let (ox, oy) = (tx * TILE, ty * TILE); // tile -> canvas
             // The patch, cut to the canvas (tile coordinates).
@@ -370,11 +429,15 @@ impl Doc {
                 budget -= (w * h) as i64;
                 let pw = (p.r.x1 - p.r.x0) as usize;
                 for (j, y) in (y0..y1).enumerate() {
-                    let row = &tile.pix[(y * TILE + x0) as usize..(y * TILE + x1) as usize];
                     let out = &mut mask[j * w..(j + 1) * w];
                     let base = (y - p.r.y0) as usize * pw + (x0 - p.r.x0) as usize;
-                    for (i, (&now, m)) in row.iter().zip(out.iter_mut()).enumerate() {
-                        let other = p.data.as_ref().map_or(0, |d| d[base + i]);
+                    for (i, m) in out.iter_mut().enumerate() {
+                        // (A dropped tile is blank.)
+                        let now = tile.map_or(0, |pix| pix[(y * TILE + x0) as usize + i]);
+                        let other = match &p.data {
+                            Some(PatchPixels::Raw(d)) => d[base + i],
+                            _ => 0, // (unpacked before: `swap`)
+                        };
                         if now != other {
                             *m = 1;
                             any = true;
@@ -408,6 +471,11 @@ impl Doc {
     /// current one (before <-> after).
     pub(super) fn swap(&mut self, e: &mut Entry) {
         let marks: Vec<(usize, IRect)> = e.patches.iter().map(|p| (p.tile, p.r)).collect();
+        if e.patches.len() >= PARALLEL_MIN_ITEMS {
+            par_each(&mut e.patches, Patch::unpack);
+        } else {
+            e.patches.iter_mut().for_each(Patch::unpack);
+        }
         self.record_changed(&e.patches); // (needs the pixels as they are before the swap)
         {
             // `end_stroke` sorts patches by tile, so one walk over the grid finds every tile.
@@ -417,7 +485,8 @@ impl Doc {
             let mut tiles = self.tiles.iter_mut().enumerate();
             for p in e.patches.iter_mut() {
                 let slot = tiles.by_ref().find(|(i, _)| *i == p.tile).map(|(_, s)| s);
-                let tile = slot.and_then(|s| s.as_deref_mut()).expect("patched tile exists");
+                // (A tile left blank by its last step was dropped: it comes back blank.)
+                let tile = slot.expect("patched tile is on the grid").get_or_insert_with(|| Box::new(Tile::blank()));
                 work.push((Arc::make_mut(&mut tile.pix), p));
             }
             if work.len() >= PARALLEL_MIN_ITEMS {
@@ -430,15 +499,76 @@ impl Doc {
         }
         let mut bytes = 0;
         for p in &e.patches {
-            bytes += p.data.as_ref().map_or(0, |d| d.len() * 4);
+            bytes += p.bytes();
         }
-        for (idx, r) in marks {
+        for &(idx, r) in &marks {
             mark_render(&mut self.render, self.tw, self.th, idx, r);
         }
+        self.share_uniform_later(&marks);
         if let Some(s) = e.sel.as_mut() {
             self.sel.swap_content(s);
             bytes += s.approx_bytes();
         }
         e.bytes = bytes; // undo/redo can change how much a patch (or snapshot) needs
+    }
+}
+
+impl Doc {
+    /// Packs the raw patches of history entry `id` on the low-priority pool (see
+    /// `compute::spawn_background`): the drawing never waits for it, and until the packed bytes
+    /// are taken in (`take_packed`, at the next history step) the raw pixels stay in use.
+    pub(super) fn pack_patches(&mut self, id: u64) {
+        let Some(e) = self.undo.iter().rev().chain(self.redo.iter().rev()).find(|e| e.id == id && !e.patches.is_empty()) else { return };
+        let raw: Vec<(usize, Arc<Vec<u32>>)> = e
+            .patches
+            .iter()
+            .filter_map(|p| match &p.data {
+                Some(PatchPixels::Raw(d)) => Some((p.tile, d.clone())),
+                _ => None,
+            })
+            .collect();
+        if raw.is_empty() {
+            return;
+        }
+        let queue = self.packed.clone();
+        inku_core::compute::spawn_background(move || {
+            for (tile, px) in raw {
+                let bytes = as_bytes(&px);
+                let Ok(packed) = zstd::bulk::compress(bytes, PACK_LEVEL) else { continue };
+                if packed.len() <= bytes.len() - bytes.len() / PACK_MIN_SAVING {
+                    queue.lock().unwrap_or_else(|e| e.into_inner()).push((id, tile, px, packed.into_boxed_slice()));
+                }
+            }
+        });
+    }
+
+    /// Takes in the patches background jobs packed: each replaces its raw pixels if the patch
+    /// still holds exactly those (an undo or redo since then swapped others in).
+    pub(super) fn take_packed(&mut self) {
+        let done = std::mem::take(&mut *self.packed.lock().unwrap_or_else(|e| e.into_inner()));
+        // (The raw pixels given up are freed off this thread: see `drop_later`.)
+        let mut garbage: Vec<Arc<Vec<u32>>> = Vec::with_capacity(done.len() * 2);
+        for (id, tile, px, packed) in done {
+            garbage.push(px.clone());
+            let in_undo = self.undo.iter().any(|e| e.id == id && !e.patches.is_empty());
+            let entry = self.undo.iter_mut().rev().chain(self.redo.iter_mut().rev()).find(|e| e.id == id && !e.patches.is_empty());
+            let Some(entry) = entry else { continue };
+            let Ok(k) = entry.patches.binary_search_by_key(&tile, |p| p.tile) else { continue };
+            let patch = &mut entry.patches[k];
+            let same = matches!(&patch.data, Some(PatchPixels::Raw(d)) if Arc::ptr_eq(d, &px));
+            if !same {
+                continue;
+            }
+            let before = patch.bytes();
+            if let Some(PatchPixels::Raw(raw)) = patch.data.replace(PatchPixels::Packed(packed)) {
+                garbage.push(raw);
+            }
+            let saved = before - patch.bytes();
+            entry.bytes -= saved;
+            if in_undo {
+                self.undo_bytes -= saved;
+            }
+        }
+        drop_later(garbage);
     }
 }

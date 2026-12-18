@@ -149,6 +149,10 @@ pub struct Doc {
     logged: u64,
     run_buf: Vec<(i32, i32)>,
     clip_buf: Vec<Span>,
+    /// Patches packed in the background, waiting to be taken in (see `Doc::pack_patches`).
+    packed: PackedQueue,
+    /// One-colour tiles found in the background, waiting to be shared (see `take_uniform`).
+    uniform: UniformQueue,
 }
 
 impl Doc {
@@ -176,6 +180,8 @@ impl Doc {
             logged: 0,
             run_buf: Vec::new(),
             clip_buf: Vec::new(),
+            packed: PackedQueue::default(),
+            uniform: UniformQueue::default(),
         }
     }
 
@@ -188,9 +194,21 @@ impl Doc {
     /// undo must never be able to take it away.
     pub fn paper(w: i32, h: i32, (r, g, b): (u8, u8, u8)) -> Self {
         let mut doc = Doc::new(w, h);
+        let colour = inku_core::pixel::pixel(r, g, b, 255);
+        // Whole tiles share one allocation (`shared_uniform`); only the canvas's right and
+        // bottom edge tiles, part paper and part outside, get pixels of their own.
+        let (fw, fh) = (w / TILE, h / TILE);
+        let shared = shared_uniform(colour);
+        for ty in 0..fh {
+            for tx in 0..fw {
+                doc.tiles[(ty * doc.tw + tx) as usize] = Some(Box::new(Tile { pix: shared.clone(), backup: Backup::None, touch: IRect::EMPTY }));
+            }
+        }
         doc.begin_stroke();
-        doc.fill_rect(IRect { x0: 0, y0: 0, x1: w, y1: h }, inku_core::pixel::pixel(r, g, b, 255));
+        doc.fill_rect(IRect { x0: fw * TILE, y0: 0, x1: w, y1: h }, colour);
+        doc.fill_rect(IRect { x0: 0, y0: fh * TILE, x1: fw * TILE, y1: h }, colour);
         doc.end_stroke();
+        doc.render = fresh_render(&doc.tiles, doc.tw, doc.th);
         doc.undo.clear();
         doc.redo.clear();
         doc.undo_bytes = 0;
@@ -205,6 +223,8 @@ impl Doc {
         for (slot, px) in doc.tiles.iter_mut().zip(d.tiles) {
             *slot = px.map(|p| Box::new(Tile::from_pixels(p)));
         }
+        let all: Vec<(usize, IRect)> = (0..doc.tiles.len()).map(|i| (i, IRect::EMPTY)).collect();
+        doc.share_uniform(&all);
         doc.render = fresh_render(&doc.tiles, doc.tw, doc.th);
         doc
     }

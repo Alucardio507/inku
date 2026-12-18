@@ -1217,3 +1217,104 @@ fn kept_preview_after_a_tile_went_back_to_the_base() {
     assert!(got.redo());
     assert_eq!(got.read_pixels().2, b);
 }
+
+/// Tiles of one colour share one allocation, and a tile left blank is dropped; neither
+/// changes a pixel, and undo / redo bring back exactly what was there.
+#[test]
+fn one_colour_tiles_share_their_pixels_and_blank_ones_are_dropped() {
+    let white = inku_core::pixel::pixel(255, 255, 255, 255);
+    // 600 px: 2 x 2 whole tiles share, the edge tiles (part outside) have their own.
+    let paper = Doc::white(600, 600);
+    let whole = |d: &Doc, i: usize| d.tiles[i].as_ref().map(|t| t.pix.clone());
+    let (a, b) = (whole(&paper, 0).unwrap(), whole(&paper, 4).unwrap());
+    assert!(Arc::ptr_eq(&a, &b), "whole paper tiles share one allocation");
+    assert!(!Arc::ptr_eq(&a, &whole(&paper, 2).unwrap()), "an edge tile has its own");
+    assert_eq!(paper.pixel_at(599, 599), white);
+
+    // Painting copies the shared tile first: the others keep the paper.
+    let mut doc = Doc::white(600, 600);
+    doc.begin_stroke();
+    doc.fill_rect(IRect { x0: 10, y0: 10, x1: 20, y1: 20 }, INK);
+    assert!(doc.end_stroke());
+    assert_eq!(doc.pixel_at(10, 10), INK);
+    assert_eq!(doc.pixel_at(300, 300), white);
+    assert!(!Arc::ptr_eq(&whole(&doc, 0).unwrap(), &whole(&doc, 4).unwrap()));
+
+    // A flat fill over a whole tile shares again (found in the background, taken in between
+    // strokes); erasing it all drops it.
+    let settle = |doc: &mut Doc, done: &dyn Fn(&Doc) -> bool| {
+        let started = std::time::Instant::now();
+        while !done(doc) {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10), "the background check never came back");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            doc.take_uniform();
+        }
+    };
+    let mut doc = Doc::new(512, 512);
+    doc.begin_stroke();
+    doc.fill_rect(IRect { x0: 0, y0: 0, x1: 512, y1: 512 }, INK);
+    assert!(doc.end_stroke());
+    settle(&mut doc, &|d| Arc::ptr_eq(&whole(d, 0).unwrap(), &whole(d, 3).unwrap()));
+    doc.begin_stroke();
+    doc.fill_rect(IRect { x0: 0, y0: 0, x1: 256, y1: 256 }, 0u32);
+    assert!(doc.end_stroke());
+    settle(&mut doc, &|d| d.tiles[0].is_none());
+    assert_eq!(doc.pixel_at(5, 5), 0);
+    assert!(doc.undo());
+    assert_eq!(doc.pixel_at(5, 5), INK, "undo brings the dropped tile back");
+    assert!(!doc.changes().is_empty(), "and reports what it changed");
+    assert!(doc.redo());
+    settle(&mut doc, &|d| d.tiles[0].is_none());
+    assert!(doc.undo() && doc.undo());
+    settle(&mut doc, &|d| (0..4).all(|i| d.tiles[i].is_none()));
+
+    // A tile painted again before the check comes back keeps its new pixels.
+    let mut doc = Doc::new(256, 256);
+    doc.begin_stroke();
+    doc.fill_rect(IRect { x0: 0, y0: 0, x1: 256, y1: 256 }, INK);
+    assert!(doc.end_stroke());
+    doc.begin_stroke();
+    doc.fill_rect(IRect { x0: 0, y0: 0, x1: 4, y1: 4 }, 0u32);
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(doc.end_stroke());
+    doc.take_uniform();
+    assert_eq!(doc.pixel_at(1, 1), 0);
+    assert_eq!(doc.pixel_at(100, 100), INK);
+}
+
+/// Undo steps are packed in the background; undo and redo give back exactly the same pixels,
+/// and the history then counts the packed size.
+#[test]
+fn undo_steps_are_packed_and_unpack_exactly() {
+    // A drawn tile with a pattern (packs well), then a stroke over it.
+    let mut doc = Doc::new(512, 512);
+    doc.begin_stroke();
+    for y in 0..512 {
+        let row: Vec<u32> = (0..512).map(|x| inku_core::pixel::pixel((x / 7) as u8, (y / 5) as u8, 90, 255)).collect();
+        doc.write_row(y, 0, &row);
+    }
+    assert!(doc.end_stroke());
+    let before = doc.read_pixels();
+    doc.begin_stroke();
+    doc.fill_rect(IRect { x0: 0, y0: 0, x1: 400, y1: 400 }, INK);
+    assert!(doc.end_stroke());
+    let after = doc.read_pixels();
+    let raw = doc.undo_bytes;
+    // Wait for the background job (the first step painted blank tiles: nothing to pack).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while doc.packed.lock().unwrap().len() < 4 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    doc.take_packed();
+    assert!(doc.undo_bytes * 4 < raw, "packed history {} vs raw {raw}", doc.undo_bytes);
+    assert!(doc.undo.iter().flat_map(|e| &e.patches).any(|p| matches!(p.data, Some(PatchPixels::Packed(_)))));
+    assert!(doc.undo());
+    assert_eq!(doc.read_pixels(), before, "undo unpacks exactly");
+    assert!(!doc.changes().is_empty());
+    assert!(doc.redo());
+    assert_eq!(doc.read_pixels(), after, "redo too");
+    assert!(doc.undo() && doc.undo());
+    assert!(doc.read_pixels().2.iter().all(|&p| p == 0));
+    assert!(doc.redo() && doc.redo());
+    assert_eq!(doc.read_pixels(), after);
+}

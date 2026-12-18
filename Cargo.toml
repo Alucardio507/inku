@@ -23,6 +23,8 @@ jpegxl-rs = "0.17"
 jpegxl-sys = { version = "0.14", default-features = false }
 # One bounded process-wide pool shared by document kernels and effects.
 rayon = "1.10"
+# Old undo steps are kept packed (zstd level 1: 2-150x on drawing tiles, ~0.5-7 GB/s a core).
+zstd = { version = "0.14", default-features = false }
 # GPU compute (Vulkan / Metal / D3D12 / GLES where available; a software adapter without a GPU).
 wgpu = { version = "30.0.2", features = ["wgsl"] }
 bytemuck = { version = "1.25", features = ["derive"] }

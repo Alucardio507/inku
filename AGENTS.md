@@ -142,7 +142,7 @@ lib.rs ~50L Diagnostics every crate reports to: the opt-in diagnostic log (`log`
 log.rs ~700L Opt-in diagnostic log, written for another AI (or a human) to read
 perf.rs ~550L The performance readout for the title bar: raw per-frame numbers
 ### inku-doc (crates/inku-doc/src/): The document: layers of sparse pixel tiles, their undo history, painting, lifting, snapshots, and the selection that clips them. Uses inku-core, inku-diag
-history.rs ~450L A layer's undo history: patches (the pixels a step changed, before
+history.rs ~550L A layer's undo history: patches (the pixels a step changed, before
 lib.rs ~300L The document: a sparse grid of pixel tiles plus patch-based undo/redo
 lift.rs ~250L Lifting pixels off a layer for the transform tool and the clipboard
 paint.rs ~400L Painting into a layer: rectangles, spans and hulls of ink (clipped
@@ -155,8 +155,8 @@ snapshot.rs ~500L The document as data: snapshots for saving (taken without stop
 stack_history.rs ~300L The stack's undo history: one timeline over every layer's own history
 stack.rs ~750L The layer stack: the layers of a drawing, the active one, and every
 stack_tests.rs ~250L Tests of whole layer stacks: merging, opacity, compositing, damage
-tests.rs ~1200L Tests of the document: painting, undo, layers, lifting, snapshots
-tile.rs ~200L The tiles a layer is made of: their pixels, the render bookkeeping
+tests.rs ~1300L Tests of the document: painting, undo, layers, lifting, snapshots
+tile.rs ~400L The tiles a layer is made of: their pixels, the render bookkeeping
 ### inku-file (crates/inku-file/src/): The drawing as a file: lossless JPEG XL with its layers, saved so a crash or a full disk never leaves a bad file. Uses inku-core, inku-diag, inku-doc
 blobs.rs ~100L The blob cache: layers whose pixels did not change since the last save
 codec.rs ~200L Pixels through JPEG XL: encoding and decoding one image, splitting

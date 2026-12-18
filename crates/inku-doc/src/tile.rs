@@ -1,5 +1,6 @@
 //! The tiles a layer is made of: their pixels, the render bookkeeping the canvas reads, and
-//! the padded window (with its neighbours' borders) a tile is uploaded through.
+//! the padded window (with its neighbours' borders) a tile is uploaded through, and one-colour
+//! tiles sharing one allocation (blank ones dropped).
 
 use super::*;
 
@@ -20,6 +21,174 @@ impl Tile {
     }
     pub(super) fn blank() -> Self {
         Self::from_pixels(vec![0; TILE_PIX])
+    }
+}
+
+/// The colour of a tile that holds one colour everywhere (`None` if it holds several).
+/// `changed`: where it was just painted (tile coordinates; `IRect::EMPTY` if unknown), looked at
+/// first: a stroke's own box nearly always holds several colours, so it is rejected there in
+/// a row or two instead of a scan of the whole tile.
+pub(super) fn uniform_colour(pix: &[u32], changed: IRect) -> Option<u32> {
+    let first = *pix.first()?;
+    if pix.len() == TILE_PIX && changed.x1 > changed.x0 && changed.y1 > changed.y0 {
+        let (x0, x1) = (changed.x0.clamp(0, TILE) as usize, changed.x1.clamp(0, TILE) as usize);
+        for y in changed.y0.clamp(0, TILE)..changed.y1.clamp(0, TILE) {
+            let row = y as usize * TILE as usize;
+            if pix[row + x0..row + x1].iter().fold(0, |acc, &p| acc | (p ^ first)) != 0 {
+                return None;
+            }
+        }
+    }
+    // A grid of 16 x 16 pixels first: a tile with anything drawn on it differs there nearly
+    // always, so the whole scan below runs almost only for tiles that are uniform.
+    if pix.len() == TILE_PIX {
+        let t = TILE as usize;
+        let grid = (8..t).step_by(16).flat_map(|y| (8..t).step_by(16).map(move |x| y * t + x));
+        if grid.into_iter().any(|i| pix[i] != first) {
+            return None;
+        }
+    }
+    // Whole 16-pixel blocks compared at once vectorise well and stop at the first difference.
+    let (blocks, rest) = pix.as_chunks::<16>();
+    for block in blocks {
+        if block.iter().fold(0, |acc, &p| acc | (p ^ first)) != 0 {
+            return None;
+        }
+    }
+    rest.iter().all(|&p| p == first).then_some(first)
+}
+
+/// The one allocation every tile of a single colour shares (paper, flat fills): a 16384 px
+/// white page then costs 256 KiB instead of 1 GiB. Writing to such a tile copies it first
+/// (`Arc::make_mut`), as for any shared tile. Kept while some tile holds it.
+pub(super) fn shared_uniform(colour: u32) -> Arc<Vec<u32>> {
+    use std::sync::{Mutex, Weak};
+    static SHARED: Mutex<Vec<(u32, Weak<Vec<u32>>)>> = Mutex::new(Vec::new());
+    let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pix) = shared.iter().find(|(c, _)| *c == colour).and_then(|(_, w)| w.upgrade()) {
+        return pix;
+    }
+    shared.retain(|(c, w)| *c != colour && w.strong_count() > 0);
+    let pix = Arc::new(vec![colour; TILE_PIX]);
+    shared.push((colour, Arc::downgrade(&pix)));
+    pix
+}
+
+impl Doc {
+    /// Tiles that hold one colour everywhere, of `idxs` (each with where it was just changed,
+    /// `IRect::EMPTY` if unknown; see `uniform_colour`): a blank one is dropped (a missing tile is
+    /// blank), any other shares one allocation per colour (`shared_uniform`). Their pixels do
+    /// not change. Only between strokes (a tile with an undo copy is left alone). The memory
+    /// given up is freed off this thread.
+    pub(super) fn share_uniform(&mut self, idxs: &[(usize, IRect)]) {
+        let colours: Vec<Option<u32>> = {
+            let tiles = &self.tiles;
+            let check = |&(i, changed): &(usize, IRect)| {
+                let tile = tiles[i].as_deref()?;
+                if !matches!(tile.backup, history::Backup::None) {
+                    return None;
+                }
+                uniform_colour(&tile.pix, changed)
+            };
+            if idxs.len() >= PARALLEL_MIN_ITEMS { par_map(idxs, check) } else { idxs.iter().map(check).collect() }
+        };
+        let mut garbage: Vec<Arc<Vec<u32>>> = Vec::new();
+        for (&(i, _), colour) in idxs.iter().zip(colours) {
+            match colour {
+                None => {}
+                Some(0) => {
+                    if let Some(tile) = self.tiles[i].take() {
+                        garbage.push(tile.pix);
+                    }
+                }
+                Some(c) => {
+                    let tile = self.tiles[i].as_mut().expect("a uniform tile exists");
+                    let shared = shared_uniform(c);
+                    if !Arc::ptr_eq(&tile.pix, &shared) {
+                        garbage.push(std::mem::replace(&mut tile.pix, shared));
+                    }
+                }
+            }
+        }
+        drop_later(garbage);
+    }
+    /// `share_uniform` off this thread, for tiles just changed (a whole tile under a big brush is
+    /// one colour, and finding out reads all of it: ~4 µs a tile, too much for pen-up). The job
+    /// holds the pixels only weakly, so a stroke starting meanwhile never copies a tile for it;
+    /// its findings are taken in by `take_uniform` if the tile has not changed since.
+    pub(super) fn share_uniform_later(&self, idxs: &[(usize, IRect)]) {
+        let jobs: Vec<(usize, std::sync::Weak<Vec<u32>>, u64, IRect)> = idxs
+            .iter()
+            .filter_map(|&(i, changed)| {
+                let tile = self.tiles.get(i)?.as_deref()?;
+                matches!(tile.backup, history::Backup::None)
+                    .then(|| (i, Arc::downgrade(&tile.pix), self.render[i].revision, changed))
+            })
+            .collect();
+        if jobs.is_empty() {
+            return;
+        }
+        let queue = self.uniform.clone();
+        inku_core::compute::spawn_background(move || {
+            let found: Vec<(usize, std::sync::Weak<Vec<u32>>, u64, u32)> = jobs
+                .into_iter()
+                .filter_map(|(i, weak, revision, changed)| {
+                    let colour = uniform_colour(&weak.upgrade()?, changed)?;
+                    Some((i, weak, revision, colour))
+                })
+                .collect();
+            if !found.is_empty() {
+                queue.lock().unwrap_or_else(|e| e.into_inner()).extend(found);
+            }
+        });
+    }
+
+    /// Takes in what `share_uniform_later` found, for tiles still exactly as it saw them (the
+    /// same pixels, the same render revision). Only between strokes, and only where a history
+    /// step is made (stroke end, undo, redo): a tile's allocation is its identity to a preview
+    /// base taken since (`preview`), so it must not change under one.
+    pub(super) fn take_uniform(&mut self) {
+        if self.in_stroke {
+            return;
+        }
+        let found = std::mem::take(&mut *self.uniform.lock().unwrap_or_else(|e| e.into_inner()));
+        if found.is_empty() {
+            return;
+        }
+        // (Runs of one colour: the shared allocation looked up once.)
+        let mut last: Option<(u32, Arc<Vec<u32>>)> = None;
+        let mut garbage: Vec<Arc<Vec<u32>>> = Vec::new();
+        for (i, weak, revision, colour) in found {
+            let same = self.render.get(i).is_some_and(|m| m.revision == revision)
+                && self.tiles[i].as_deref().is_some_and(|t| {
+                    matches!(t.backup, history::Backup::None) && std::ptr::eq(Arc::as_ptr(&t.pix), weak.as_ptr())
+                });
+            if !same {
+                continue;
+            }
+            if colour == 0 {
+                if let Some(tile) = self.tiles[i].take() {
+                    garbage.push(tile.pix);
+                }
+            } else if let Some(tile) = self.tiles[i].as_mut() {
+                let shared = match last.as_ref().filter(|(c, _)| *c == colour) {
+                    Some((_, shared)) => shared.clone(),
+                    None => last.insert((colour, shared_uniform(colour))).1.clone(),
+                };
+                if !Arc::ptr_eq(&tile.pix, &shared) {
+                    garbage.push(std::mem::replace(&mut tile.pix, shared));
+                }
+            }
+        }
+        drop_later(garbage);
+    }
+}
+
+/// Drops `garbage` on a background thread: freeing many tile-sized buffers (each its own
+/// mapping) costs the UI thread tens of microseconds apiece.
+pub(super) fn drop_later<T: Send + 'static>(garbage: Vec<T>) {
+    if !garbage.is_empty() {
+        inku_core::compute::spawn_background(move || drop(garbage));
     }
 }
 

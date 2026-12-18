@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 inku-core = { path = "../inku-core" }
 inku-diag = { path = "../inku-diag" }
+zstd.workspace = true
 
 [lints]
 workspace = true
