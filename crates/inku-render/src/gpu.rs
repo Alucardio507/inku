@@ -49,8 +49,8 @@ impl TileTextureCache {
     /// Write a GPU stroke's results (layer `layer_index`) straight into the resident tiles, so
     /// they show this frame instead of after the readback. Tiles touched for the first time are
     /// made resident from the document first (they hold everything before this stroke: earlier
-    /// dabs of it are already in tiles that are ahead). Canvas-border tiles are left to the
-    /// readback (their gutters are clamped copies of the edge, which the CPU path rebuilds).
+    /// dabs of it are already in tiles that are ahead). On the canvas's border the scatter also
+    /// writes the edge repeated outward, as the pictures there have it (`doc::picture_clamp`).
     /// `smooth`: the canvas's filter now. Tiles are keyed with it, as the next pass will look for
     /// them, even if the last pass still ran with the other filter (it just changed).
     pub fn gpu_apply_brush(&mut self, stack: &mut LayerStack, layer_index: usize, outputs: Vec<inku_brush::gpu_ink::BrushOutput>, smooth: bool) {
@@ -60,18 +60,33 @@ impl TileTextureCache {
         }
         self.smooth = smooth;
         let (tw, th) = stack.tile_grid();
+        let canvas = (stack.width(), stack.height());
         let (t, g) = (doc::TILE, doc::GUTTER);
         let fdiv = |a: i32, b: i32| a.div_euclid(b);
         let mut touched: Vec<(i32, i32)> = Vec::new();
         for output in &outputs {
             for chunk in &output.chunks {
                 let r = chunk.rect;
-                for ty in fdiv(r.y0 - g, t).max(1)..=fdiv(r.y1 - 1 + g, t).min(th - 2) {
-                    for tx in fdiv(r.x0 - g, t).max(1)..=fdiv(r.x1 - 1 + g, t).min(tw - 2) {
+                for ty in fdiv(r.y0 - g, t).max(0)..=fdiv(r.y1 - 1 + g, t).min(th - 1) {
+                    for tx in fdiv(r.x0 - g, t).max(0)..=fdiv(r.x1 - 1 + g, t).min(tw - 1) {
                         touched.push((tx, ty));
-                        // (In the picture of (tx, ty), gutter included.)
+                        // (In the picture of (tx, ty), gutter included; on the canvas edge also
+                        // where the picture repeats it, as the scatter writes it.)
                         let (ox, oy) = (tx * t - g, ty * t - g);
-                        let local = IRect { x0: (r.x0 - ox).max(0), y0: (r.y0 - oy).max(0), x1: (r.x1 - ox).min(doc::BUF), y1: (r.y1 - oy).min(doc::BUF) };
+                        let mut local = IRect { x0: (r.x0 - ox).max(0), y0: (r.y0 - oy).max(0), x1: (r.x1 - ox).min(doc::BUF), y1: (r.y1 - oy).min(doc::BUF) };
+                        let clamp = doc::picture_clamp(tx, ty, (tw, th), canvas);
+                        if local.x0 <= clamp.x0 {
+                            local.x0 = 0;
+                        }
+                        if local.y0 <= clamp.y0 {
+                            local.y0 = 0;
+                        }
+                        if local.x1 >= clamp.x1 {
+                            local.x1 = doc::BUF;
+                        }
+                        if local.y1 >= clamp.y1 {
+                            local.y1 = doc::BUF;
+                        }
                         let region = self.ahead.painted_region.entry((ty * tw + tx) as usize).or_insert(IRect::EMPTY);
                         *region = if region.x1 <= region.x0 { local } else { region.union(local) };
                     }
@@ -104,7 +119,14 @@ impl TileTextureCache {
                     let serial = *self.take_serial.entry((layer_id, tile_index)).or_insert(0);
                     let revision = match stack.tile_render_data(layer_index, tx, ty) {
                         Some(data) => {
-                            gpu.upload_window(&slot, &data.pixels, None);
+                            if tx == 0 || ty == 0 || tx == tw - 1 || ty == th - 1 {
+                                // (The edge repeated outward: put together here, as the CPU does.)
+                                let mut pixels = data.pixels.to_vec();
+                                clamp_outside(&mut pixels, tx, ty, tw, th, canvas.0, canvas.1);
+                                gpu.upload(&slot, doc::as_bytes(&pixels), None);
+                            } else {
+                                gpu.upload_window(&slot, &data.pixels, None);
+                            }
                             data.revision
                         }
                         None => {
@@ -129,7 +151,7 @@ impl TileTextureCache {
             }
         }
         if let Some(gpu) = self.gpu.as_mut() {
-            gpu.scatter_brush(&outputs, &table, (tw as u32, th as u32));
+            gpu.scatter_brush(&outputs, &table, (tw as u32, th as u32), (canvas.0 as u32, canvas.1 as u32));
         }
         // Draw again: what changed is on the GPU only, the document's stamps do not show it.
         self.signature = None;

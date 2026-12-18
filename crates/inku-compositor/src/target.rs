@@ -450,6 +450,12 @@ impl FrameFence {
         self.send(vec![commands], &[target.fd.as_fd()])
     }
 
+    /// `submit` with `before` going first in the same submit.
+    pub(crate) fn submit_after(&mut self, mut before: Vec<wgpu::CommandBuffer>, commands: wgpu::CommandBuffer, target: &Target) -> Result<(), &'static str> {
+        before.push(commands);
+        self.send(before, &[target.fd.as_fd()])
+    }
+
     /// `submit` for commands that draw into several images: one fence for all of them.
     pub fn submit_all(&mut self, commands: wgpu::CommandBuffer, targets: &[&Target]) -> Result<(), &'static str> {
         let dmabufs: Vec<BorrowedFd<'_>> = targets.iter().map(|t| t.fd.as_fd()).collect();

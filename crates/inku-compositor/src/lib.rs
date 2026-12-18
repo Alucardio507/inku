@@ -134,11 +134,40 @@ pub struct GpuCanvas {
     /// The layer merge (see `merge`), made on first use (`merge_failed`: it cannot be).
     merge: Option<merge::Merge>,
     merge_failed: bool,
+    /// Commands recorded but not sent yet (the layer merge's, `merge_pending`): they go first in
+    /// the canvas's next submit (`submit`, the reduce's, the frame's), so a merge costs no submit
+    /// of its own (each is about 0.1 ms of the UI thread). A queue write (`write_texture`,
+    /// `write_buffer`) lands before every command buffer of the submit it goes with, so writing
+    /// into atlas pages directly, or into the merge's buffers again, sends them first
+    /// (`flush_pending`).
+    pending: Vec<wgpu::CommandBuffer>,
+    merge_pending: bool,
     /// Makes each frame's image safe for GTK to read (see `FrameFence`).
     fence: FrameFence,
 }
 
 impl GpuCanvas {
+    /// The commands waiting to be sent (see `pending`), taken to go first in a submit.
+    pub(crate) fn take_pending(&mut self) -> Vec<wgpu::CommandBuffer> {
+        self.merge_pending = false;
+        std::mem::take(&mut self.pending)
+    }
+
+    /// Submit `commands` after the ones waiting (see `pending`).
+    pub(crate) fn submit(&mut self, commands: wgpu::CommandBuffer) -> wgpu::SubmissionIndex {
+        let mut all = self.take_pending();
+        all.push(commands);
+        self.context.queue.submit(all)
+    }
+
+    /// Send the commands waiting (see `pending`), if any.
+    pub(crate) fn flush_pending(&mut self) {
+        if !self.pending.is_empty() {
+            let all = self.take_pending();
+            self.context.queue.submit(all);
+        }
+    }
+
     /// The compositor, if the GPU, the driver and GTK can all do it (the reason goes to the log
     /// otherwise).
     pub fn new() -> Option<GpuCanvas> {
@@ -349,6 +378,8 @@ impl GpuCanvas {
             overlay_failed: false,
             merge: None,
             merge_failed: false,
+            pending: Vec::new(),
+            merge_pending: false,
         })
     }
 

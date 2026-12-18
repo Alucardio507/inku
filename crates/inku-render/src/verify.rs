@@ -10,7 +10,7 @@ impl TileTextureCache {
     pub fn gpu_verify_ahead(&mut self, stack: &LayerStack) -> (u64, u64) {
         let (mut tiles, mut differing) = (0u64, 0u64);
         let ahead: Vec<(u64, usize)> = self.ahead.tiles.iter().copied().collect();
-        let (tw, _) = stack.tile_grid();
+        let (tw, th) = stack.tile_grid();
         for (layer_id, tile_index) in ahead {
             let Some(layer_index) = (0..stack.layer_count()).find(|&i| stack.layer_id(i) == Some(layer_id)) else { continue };
             let (tx, ty) = ((tile_index as i32) % tw, (tile_index as i32) / tw);
@@ -20,7 +20,13 @@ impl TileTextureCache {
             let Some(gpu) = self.gpu.as_mut() else { break };
             let Some(resident) = gpu.read_slot(&slot) else { continue };
             let expected: Vec<u32> = match stack.tile_render_data(layer_index, tx, ty) {
-                Some(data) => data.pixels.to_vec(),
+                Some(data) => {
+                    let mut want = data.pixels.to_vec();
+                    if tx == 0 || ty == 0 || tx == tw - 1 || ty == th - 1 {
+                        clamp_outside(&mut want, tx, ty, tw, th, data.canvas_size.0, data.canvas_size.1);
+                    }
+                    want
+                }
                 None => vec![0; (doc::BUF * doc::BUF) as usize],
             };
             tiles += 1;

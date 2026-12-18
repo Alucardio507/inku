@@ -292,9 +292,10 @@ impl GpuCanvas {
         // and one submit (`flush_uploads`); hundreds of small `write_texture` calls cost far more,
         // and copying big ones twice costs more than the call.
         if w * h * 4 >= DIRECT_UPLOAD_BYTES {
-            // Staged copies were queued first: they must land first (a queue write runs before
-            // the command buffers of the submit it rides with).
+            // Staged copies and merges were queued first: they must land first (a queue write
+            // runs before the command buffers of the submit it rides with).
             self.flush_uploads();
+            self.flush_pending();
             let Some(page) = self.pages[slot.exp as usize].get(slot.page as usize) else { return };
             self.context.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
@@ -367,7 +368,7 @@ impl GpuCanvas {
                 wgpu::Extent3d { width: copy.w, height: copy.h, depth_or_array_layers: 1 },
             );
         }
-        self.context.queue.submit(Some(encoder.finish()));
+        self.submit(encoder.finish());
         self.staged.clear();
         self.copies.clear();
         self.window_used = 0;
@@ -388,6 +389,7 @@ impl GpuCanvas {
     /// The texels of a slot, read back from the GPU (waits for the device: verification only).
     pub fn read_slot(&mut self, slot: &GpuSlot) -> Option<Vec<u8>> {
         self.flush_uploads();
+        self.flush_pending();
         let side = (inku_doc::BUF as u32) >> slot.exp;
         let page = self.pages[slot.exp as usize].get(slot.page as usize)?;
         let device = &self.context.device;
@@ -427,6 +429,7 @@ impl GpuCanvas {
     /// `read_slot` for many slots with one submit and one wait (verification).
     pub fn read_slots(&mut self, slots: &[&GpuSlot]) -> Option<Vec<Vec<u8>>> {
         self.flush_uploads();
+        self.flush_pending();
         let device = &self.context.device;
         let mut layout = Vec::with_capacity(slots.len());
         let mut size = 0u64;

@@ -19,7 +19,8 @@ pub(super) struct ScatterUniform {
     pub(super) tile: i32,
     pub(super) gutter: i32,
     pub(super) buf: i32,
-    pub(super) pad: [u32; 2],
+    pub(super) canvas_w: i32,
+    pub(super) canvas_h: i32,
 }
 
 #[repr(C)]
@@ -95,6 +96,9 @@ impl GpuCanvas {
         }
         // Pending uploads into the sources (the patch of this very edit) must land first.
         self.flush_uploads();
+        // (And the merges waiting go with the first reduce's submit: see `pending`.)
+        let mut before = self.take_pending();
+        let mut ok = true;
         let mut order: Vec<usize> = (0..targets.len()).collect();
         order.sort_by_key(|&i| (sources[i].page, targets[i].page));
         let mut start = 0;
@@ -105,14 +109,23 @@ impl GpuCanvas {
                 end += 1;
             }
             let (Some(src), Some(dst)) = (self.pages[0].get(sp as usize), self.pages[exp as usize].get(tp as usize)) else {
-                return false;
+                ok = false;
+                break;
             };
             let src_layers: Vec<u32> = order[start..end].iter().map(|&i| sources[i].layer as u32).collect();
             let dst_layers: Vec<u32> = order[start..end].iter().map(|&i| targets[i].layer as u32).collect();
-            if !self.mips.mip_atlas_to_atlas(&self.context, &src.texture, &src_layers, factor, &dst.texture, &dst_layers, smooth) {
-                return false;
+            if !self.mips.mip_atlas_to_atlas(&self.context, &mut before, &src.texture, &src_layers, factor, &dst.texture, &dst_layers, smooth) {
+                ok = false;
+                break;
             }
             start = end;
+        }
+        if !before.is_empty() {
+            self.pending = before; // (not sent: still waiting)
+            self.merge_pending = true;
+        }
+        if !ok {
+            return false;
         }
         self.lists.borrow_mut().generation += 1;
         true
@@ -130,9 +143,11 @@ impl GpuCanvas {
 
     /// Write brush results into the resident full-resolution tiles: `table` maps every tile of
     /// the layer (`grid` = tiles across, down) to `slot_code` of its level-0 slot, or `NO_SLOT`
-    /// (that tile is left alone). Queued after everything submitted so far, so a frame composited
-    /// afterwards shows it. False if the device cannot do it (nothing was queued).
-    pub fn scatter_brush(&mut self, outputs: &[inku_brush::gpu_ink::BrushOutput], table: &[u32], grid: (u32, u32)) -> bool {
+    /// (that tile is left alone). On a canvas of `canvas` pixels: a painted pixel on its edge
+    /// also lands where the edge tiles' pictures repeat it (`inku_doc::picture_clamp`). Queued
+    /// after everything submitted so far, so a frame composited afterwards shows it. False if
+    /// the device cannot do it (nothing was queued).
+    pub fn scatter_brush(&mut self, outputs: &[inku_brush::gpu_ink::BrushOutput], table: &[u32], grid: (u32, u32), canvas: (u32, u32)) -> bool {
         if self.scatter.is_none() || table.len() != (grid.0 * grid.1) as usize {
             return false;
         }
@@ -173,7 +188,8 @@ impl GpuCanvas {
                 tile: inku_doc::TILE,
                 gutter: inku_doc::GUTTER,
                 buf: inku_doc::BUF,
-                pad: [0; 2],
+                canvas_w: canvas.0 as i32,
+                canvas_h: canvas.1 as i32,
             };
             let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("inku scatter parameters"),
@@ -225,7 +241,7 @@ impl GpuCanvas {
                 pass.dispatch_workgroups((max_w.max(1) as u32).div_ceil(16), (max_h.max(1) as u32).div_ceil(16), chunks.len() as u32);
             }
         }
-        self.context.queue.submit(Some(encoder.finish()));
+        self.submit(encoder.finish());
         self.lists.borrow_mut().generation += 1;
         true
     }

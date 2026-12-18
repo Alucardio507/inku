@@ -497,7 +497,9 @@ impl GpuCanvas {
         }
         // GTK reads the image as soon as it has the texture: the composite must be finished
         // first (fenced on the GPU, or waited for here: `FrameFence`).
-        if let Err(why) = self.fence.submit(commands, &self.targets[target_index]) {
+        // (The merges waiting go first: see `pending`.)
+        let before = self.take_pending();
+        if let Err(why) = self.fence.submit_after(before, commands, &self.targets[target_index]) {
             inku_diag::log::warn(format!("GPU canvas frame {why}; back to the GSK tile path"));
             return None;
         }

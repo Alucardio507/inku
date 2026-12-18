@@ -6,12 +6,12 @@ use super::*;
 
 /// Full residency (GPU canvas): the whole document's full-resolution tiles are kept in the atlas,
 /// so every zoom level of every tile is reduced GPU to GPU, never built on the CPU. It takes this
-/// share of the device's video memory at most...
-pub(super) const RESIDENT_SHARE: f64 = 0.5;
+/// share of the device's video memory at most (most of the card: a drawing app is what the
+/// card is for while it runs; the rest is the desktop's and other programs')...
+pub(super) const RESIDENT_SHARE: f64 = 0.85;
 
 /// ...less this, always left for the rest: the brush engine's resident tiles, effect previews,
-/// the visible zoomed-out pictures and the compositor's images. (The other half of video memory
-/// is the desktop's and other programs'.)
+/// the visible zoomed-out pictures and the compositor's images.
 pub(super) const RESIDENT_HEADROOM: u64 = 1536 << 20;
 
 /// Once on, full residency is left only when the document outgrows the budget by this factor,

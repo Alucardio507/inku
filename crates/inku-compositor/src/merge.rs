@@ -266,6 +266,10 @@ impl GpuCanvas {
         if self.merge.is_none() {
             return;
         }
+        // (The buffers are written below: a merge still waiting to be sent must go first.)
+        if self.merge_pending {
+            self.flush_pending();
+        }
         let code = |slot: &GpuSlot| ((slot.page as u32) << 16) | slot.layer as u32;
         // The jobs, their layer entries, and one opacity table per distinct opacity.
         let mut uniforms = Vec::with_capacity(jobs.len());
@@ -371,6 +375,8 @@ impl GpuCanvas {
                 pass.dispatch_workgroups(groups.0, groups.1, groups.2);
             }
         }
-        self.context.queue.submit(Some(encoder.finish()));
+        // (Sent with the canvas's next submit: see `GpuCanvas::pending`.)
+        self.pending.push(encoder.finish());
+        self.merge_pending = true;
     }
 }

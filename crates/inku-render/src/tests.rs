@@ -296,7 +296,7 @@ fn gpu_cache_matches_the_cpu_through_open_create_and_strokes() {
 /// Video memory that gives a residency budget of `tiles` tiles on this cache's device.
 fn vram_for(cache: &TileTextureCache, tiles: u64) -> u64 {
     let tile_bytes = cache.gpu.as_ref().map_or(0, |g| g.level0_tile_bytes());
-    2 * (tiles * tile_bytes + RESIDENT_HEADROOM) + 2
+    ((tiles * tile_bytes + RESIDENT_HEADROOM) as f64 / RESIDENT_SHARE).ceil() as u64 + 2
 }
 
 fn open_create_and_strokes(smooth: bool, budget_tiles: u64, resident: bool, projection: bool) {
@@ -321,6 +321,12 @@ fn open_create_and_strokes(smooth: bool, budget_tiles: u64, resident: bool, proj
             check(&mut cache, &mut stack, factor, smooth, "opened");
         }
         gpu_stroke(&mut cache, &mut stack, 8, smooth, IRect { x0: 300, y0: 280, x1: 620, y1: 330 }, "opened, stroke at 1/8");
+        // On the canvas's edges and corners (1100 x 800: the last tiles are partly off the
+        // canvas): the scatter writes the edge repeated outward, as the CPU pictures have it.
+        gpu_stroke(&mut cache, &mut stack, 2, smooth, IRect { x0: 1000, y0: 700, x1: 1100, y1: 800 }, "stroke into the bottom-right corner");
+        gpu_stroke(&mut cache, &mut stack, 4, smooth, IRect { x0: 0, y0: 0, x1: 90, y1: 40 }, "stroke into the top-left corner");
+        gpu_stroke(&mut cache, &mut stack, 1, smooth, IRect { x0: 1080, y0: 300, x1: 1100, y1: 520 }, "stroke along the right edge");
+        gpu_stroke(&mut cache, &mut stack, 16, smooth, IRect { x0: 400, y0: 790, x1: 700, y1: 800 }, "stroke along the bottom edge");
         // Creating a blank drawing and painting at once.
         cache.clear();
         let mut stack = LayerStack::new(1000, 900);
@@ -386,9 +392,11 @@ fn a_whole_layer_edit_keeps_old_pictures_until_the_worker_rebuilds_them() {
 #[test]
 fn residency_budget_follows_device_memory() {
     let gib = 1u64 << 30;
-    assert_eq!(resident_budget(16 * gib), 8 * gib - RESIDENT_HEADROOM);
-    assert_eq!(resident_budget(8 * gib), 4 * gib - RESIDENT_HEADROOM);
-    assert_eq!(resident_budget(2 * gib), 0, "small cards keep the tiled residency");
+    let share = |bytes: u64| (bytes as f64 * RESIDENT_SHARE) as u64;
+    assert_eq!(resident_budget(16 * gib), share(16 * gib) - RESIDENT_HEADROOM);
+    assert_eq!(resident_budget(8 * gib), share(8 * gib) - RESIDENT_HEADROOM);
+    assert!(resident_budget(16 * gib) >= 12 * gib, "most of a big card");
+    assert_eq!(resident_budget(gib), 0, "small cards keep the tiled residency");
     assert_eq!(resident_budget(0), 0, "unknown memory: never fully resident");
     let tile = 1000u64;
     assert!(resident_fits(100, tile, 100_000, false));

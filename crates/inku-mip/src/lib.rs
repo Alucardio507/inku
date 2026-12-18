@@ -466,10 +466,12 @@ impl Pipelines {
     /// `dst_layers` of page `dst`. Nothing crosses the bus but the layer numbers. Only queues the
     /// work, as ONE submission whatever the tile count (the canvas asks for hundreds of tiles in
     /// a frame when every level is reduced from resident tiles; a submit per small batch cost
-    /// the UI thread more than the GPU work). False if the device cannot do it.
+    /// the UI thread more than the GPU work). `before`: commands to go first in that submit
+    /// (taken once sent; left there when nothing is). False if the device cannot do it.
     pub fn mip_atlas_to_atlas(
         &self,
         ctx: &GpuContext,
+        before: &mut Vec<wgpu::CommandBuffer>,
         src: &wgpu::Texture,
         src_layers: &[u32],
         factor: u32,
@@ -586,7 +588,7 @@ impl Pipelines {
                     pass.dispatch_workgroups((dst_side as u32).div_ceil(8), (dst_side as u32).div_ceil(8), count);
                 }
             }
-            ctx.queue.submit([encoder.finish()]);
+            ctx.queue.submit(before.drain(..).chain([encoder.finish()]));
         }
         inku_diag::perf::mip_batch(src_layers.len() as u64, started.elapsed().as_micros() as u64, true);
         true
