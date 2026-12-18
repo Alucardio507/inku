@@ -9,7 +9,7 @@ fn a_new_drawing_has_white_paper_and_a_drawing_layer() {
     let mut stack = LayerStack::with_paper(48, 48, (255, 255, 255));
     assert_eq!(stack.layer_count(), 2);
     let layers = stack.layers();
-    assert_eq!((layers[0].name.as_str(), layers[1].name.as_str()), ("Layer 1", "Layer 2"));
+    assert_eq!((layers[0].name.as_str(), layers[1].name.as_str()), ("Background", "Layer 1"));
     assert!(layers[1].selected, "drawing goes on the top layer");
     assert_eq!(stack.pixel_at(10, 10), inku_core::pixel::pixel(255, 255, 255, 255));
     stack.begin_stroke();

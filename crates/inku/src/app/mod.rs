@@ -163,9 +163,19 @@ impl App {
 
     /// Ask before something replaces or throws away work (see `Ask`). Resolves once the card
     /// is answered; closing it any other way (Esc, the compositor) counts as `Answer::Keep`.
+    /// `ask`, for a question a file action asks before it does anything (New's and Open's
+    /// "Discard unsaved changes?"): while the card waits, `busy` is let go, so a card stacked on
+    /// it (Quit) can still offer Save. (The keys behind the card are blocked meanwhile anyway.)
+    async fn ask_waiting(&self, q: Ask<'_>) -> Answer {
+        let was = self.busy.replace(false);
+        let answer = self.ask(q).await;
+        self.busy.set(was);
+        answer
+    }
+
     async fn ask(&self, q: Ask<'_>) -> Answer {
         let slot: Rc<(Cell<Option<Answer>>, RefCell<Option<std::task::Waker>>)> = Rc::default();
-        let win = build_ask(self, &q, {
+        show_ask(self, &q, {
             let slot = slot.clone();
             move |a| {
                 if slot.0.get().is_none() {
@@ -176,7 +186,6 @@ impl App {
                 }
             }
         });
-        win.present();
         std::future::poll_fn(|cx| match slot.0.get() {
             Some(a) => std::task::Poll::Ready(a),
             None => {
@@ -593,7 +602,7 @@ fn wire_keyboard(app: &Rc<App>) {
                     gdk::Key::t => app.canvas.begin_transform(),
                     gdk::Key::c => app.canvas.copy_selection(false),
                     gdk::Key::x => app.canvas.copy_selection(true),
-                    gdk::Key::v => app.canvas.paste(),
+                    gdk::Key::v => app.canvas.paste(shift), // Shift: onto a new layer
                     gdk::Key::z if shift => app.canvas.redo(),
                     gdk::Key::z => app.canvas.undo(),
                     gdk::Key::y => app.canvas.redo(),
@@ -607,7 +616,7 @@ fn wire_keyboard(app: &Rc<App>) {
                     }
                     gdk::Key::n if shift => new_sized(app.clone()),
                     gdk::Key::n => {
-                        glib::spawn_future_local(new_file(app.clone(), None, None));
+                        glib::spawn_future_local(new_file(app.clone(), None, None, None));
                     }
                     _ => return glib::Propagation::Proceed,
                 }

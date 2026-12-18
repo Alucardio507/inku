@@ -253,7 +253,7 @@ impl Run {
         } else if need_new {
             self.image = None;
             self.seeded = Some((sc.canvas, sc.layers));
-            canvas.new_blank(sc.canvas, sc.canvas, false);
+            canvas.new_blank(sc.canvas, sc.canvas, None, false);
             canvas.bench_view(1.0, 0.5, 0.5);
             if matches!(sc.action, Action::ZoomLevelsFull) {
                 while canvas.layers().len() < sc.layers {

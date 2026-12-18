@@ -60,6 +60,7 @@ impl ObjectImpl for InkCanvas {
             None => glib::Propagation::Proceed,
         });
         obj.add_controller(legacy);
+        obj.accept_drops(); // pictures and image files dropped from other apps
 
         // The dock, the colour wheel and the other panels float over the canvas, and the
         // pointer's events go to them while it is over one: the canvas hears nothing more,

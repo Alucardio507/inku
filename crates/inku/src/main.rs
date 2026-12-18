@@ -47,7 +47,11 @@
 //!                   each lasso adds to the selection). Ctrl+A select all, Ctrl+D select none,
 //!                   both with any tool. Drawing, erasing and fill only change the selection.
 //! Copy / paste ..... Ctrl+C copies the selection (or everything drawn), Ctrl+X cuts it, Ctrl+V pastes it
-//!                   as a transform in the middle of the view: copy, paste, move = duplicate.
+//!                   as a transform where it was copied from: copy, paste, move = duplicate. A copy
+//!                   also goes to the system clipboard; a picture (or image file) copied in another
+//!                   app pastes centred on the cursor (over the canvas; else on its middle), fitted
+//!                   into it. Ctrl+Shift+V pastes onto a new layer. A picture dropped on the canvas
+//!                   lands on a new layer.
 //! Colour picker ... hold right-click for 0.3s, then release over the canvas to sample;
 //!                   a short right-click opens the colour wheel; Esc cancels.
 //! Transform ....... Ctrl+T  moves / scales the selection, or the whole drawing if nothing is selected.

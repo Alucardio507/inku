@@ -119,12 +119,12 @@ impl LayerStack {
         }
     }
 
-    /// What a new drawing starts as: "Layer 1", filled with the `paper` colour, with an empty
-    /// "Layer 2" above it selected, so the first strokes go on the drawing layer and not on the paper.
+    /// What a new drawing starts as: "Background", filled with the `paper` colour, with an empty
+    /// "Layer 1" above it selected, so the first strokes go on the drawing layer and not on the paper.
     pub fn with_paper(w: i32, h: i32, paper: (u8, u8, u8)) -> Self {
-        let layer = |id: u64, doc: Doc| Layer { id, name: format!("Layer {id}"), visible: true, opacity: 1.0, locked: false, doc };
+        let layer = |id: u64, name: &str, doc: Doc| Layer { id, name: name.into(), visible: true, opacity: 1.0, locked: false, doc };
         LayerStack {
-            layers: vec![layer(1, Doc::paper(w, h, paper)), layer(2, Doc::new(w, h))],
+            layers: vec![layer(1, "Background", Doc::paper(w, h, paper)), layer(2, "Layer 1", Doc::new(w, h))],
             active: 1,
             picked: Vec::new(),
             next_id: 3,

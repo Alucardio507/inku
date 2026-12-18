@@ -105,12 +105,13 @@ impl InkCanvas {
         self.replace_doc(LayerStack::from_data(data), true);
     }
 
-    /// Ctrl+N / Ctrl+Shift+N: a clean, blank canvas, on paper of the colour set in Settings.
+    /// Ctrl+N / Ctrl+Shift+N: a clean, blank canvas, on `paper` (None: the colour set in Settings).
     /// Brush sizes are kept. With `keep_view` the camera carries over as in `open_document`
     /// (roll, mirrors, framing); without it the new canvas is upright and fitted (the
     /// benchmark, so no scenario inherits the last view).
-    pub fn new_blank(&self, w: i32, h: i32, keep_view: bool) {
-        self.replace_doc(LayerStack::with_paper(w, h, crate::settings::paper_colour()), keep_view);
+    pub fn new_blank(&self, w: i32, h: i32, paper: Option<(u8, u8, u8)>, keep_view: bool) {
+        let paper = paper.unwrap_or_else(crate::settings::paper_colour);
+        self.replace_doc(LayerStack::with_paper(w, h, paper), keep_view);
     }
 
     pub(super) fn replace_doc(&self, doc: LayerStack, keep_view: bool) {

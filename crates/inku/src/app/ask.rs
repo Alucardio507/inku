@@ -1,5 +1,6 @@
-//! The cards that ask before anything is lost (replace a file, discard changes): a small
-//! window with a badge, a question, the facts and keyboard-labelled answers.
+//! The cards that ask before anything is lost (replace a file, discard changes): a card
+//! inside the main window (`Sheet`) with a badge, a question, the facts and keyboard-labelled
+//! answers. (The size card is one too.)
 
 use super::*;
 
@@ -33,8 +34,8 @@ pub(super) struct Ask<'a> {
 
 pub(super) const ASK_CSS: &str = include_str!("ask.css");
 
-/// A question card's content and its buttons: the body of `App::ask`'s window, and the
-/// second page of the New canvas dialog.
+/// A question card's content and its buttons: the body of `App::ask`'s card, and the
+/// second page of the size card.
 pub(super) struct AskCard {
     pub(super) card: gtk::Box,
     pub(super) keep: gtk::Button,
@@ -91,20 +92,148 @@ pub(super) fn ask_button(label: &str, key: Option<&str>) -> gtk::Button {
     b
 }
 
-/// A card window: a real (client-side decorated) window with an empty title bar, so GTK draws
-/// the rounded corners and the shadow itself. `tone`: "danger", "caution" or "info".
-pub(super) fn ask_window(app: &App, title: &str, tone: &str, child: &impl IsA<gtk::Widget>) -> gtk::Window {
-    let win = gtk::Window::builder()
-        .title(title)
-        .transient_for(&app.window)
-        .modal(true)
-        .resizable(false)
-        .child(child)
-        .build();
-    win.set_titlebar(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0))); // no title bar, keep CSD
-    win.add_css_class("ink-ask");
-    win.add_css_class(tone);
-    win
+/// A card inside the main window, over the canvas and the dock (the title bar stays above):
+/// a scrim takes the clicks meant for what is under it, and the window's colour wheel (and
+/// its eyedropper, on the canvas) works with it, which a separate window would shut out.
+///
+/// Cards stack: a new one goes on top of any already up (its scrim dims the one below), and
+/// only the top one is live: it has the keyboard, Tab stays in it, and no key acts behind it.
+/// Closing it gives the one below its keyboard back. The stack is the overlay's own order.
+pub(super) struct Sheet {
+    overlay: gtk::Overlay,
+    scrim: gtk::Box,
+    pub(super) card: gtk::Box,
+    window: gtk::ApplicationWindow,
+    guard: gtk::EventControllerKey,
+    /// What had the keyboard when the card opened: it gets it back when the card closes.
+    refocus: Option<glib::WeakRef<gtk::Widget>>,
+}
+
+/// The card on top of the stack, if any.
+fn top_card(overlay: &gtk::Overlay) -> Option<gtk::Widget> {
+    let mut c = overlay.last_child();
+    while let Some(w) = c {
+        if w.has_css_class("ink-ask-sheet") {
+            return Some(w);
+        }
+        c = w.prev_sibling();
+    }
+    None
+}
+
+impl Sheet {
+    /// Show `child` as a card, on top of any already up. `tone`: "danger", "caution" or "info".
+    pub(super) fn open(app: &App, tone: &str, child: &impl IsA<gtk::Widget>) -> Sheet {
+        let overlay = app.dock.widget().clone();
+        // The wheel belongs to what is under the new card (it gives its keyboard back first).
+        if let Some(wheel) = crate::color::shared() {
+            wheel.close();
+        }
+        let refocus = gtk::prelude::GtkWindowExt::focus(&app.window).map(|f| f.downgrade());
+        if let Some(below) = top_card(&overlay) {
+            below.set_can_focus(false); // (no Tab into it, nor anything in it)
+        }
+        let scrim = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        scrim.add_css_class("ink-ask-scrim");
+        let card = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        card.add_css_class("ink-ask");
+        card.add_css_class("ink-ask-sheet");
+        card.add_css_class(tone);
+        card.set_halign(gtk::Align::Center);
+        card.set_valign(gtk::Align::Center);
+        card.append(child);
+        // Keys the card's widgets left unused stop at it: no shortcut acts behind it. (Bubble:
+        // the widgets had their turn. Arrows go on, for the window's focus moves.)
+        let keys = gtk::EventControllerKey::new();
+        keys.connect_key_pressed(|_, key, _, _| {
+            use gdk::Key as K;
+            if matches!(key, K::Up | K::Down | K::Left | K::Right) { glib::Propagation::Proceed } else { glib::Propagation::Stop }
+        });
+        card.add_controller(keys);
+        // Before anything else gets a key: Tab goes round the top card only, and a key with
+        // the keyboard elsewhere (the canvas, after the eyedropper's click) brings it back to
+        // the card instead of reaching a shortcut. The wheel keeps its keys (Esc closes it).
+        let guard = gtk::EventControllerKey::new();
+        guard.set_propagation_phase(gtk::PropagationPhase::Capture);
+        {
+            let (card, window) = (card.downgrade(), app.window.clone());
+            guard.connect_key_pressed(move |_, key, _, mods| {
+                use gdk::Key as K;
+                let Some(card) = card.upgrade() else { return glib::Propagation::Proceed };
+                let Some(overlay) = card.parent().and_downcast::<gtk::Overlay>() else { return glib::Propagation::Proceed };
+                if top_card(&overlay).as_ref() != Some(card.upcast_ref()) {
+                    return glib::Propagation::Proceed; // (the top card's guard decides)
+                }
+                if crate::color::shared().is_some_and(|w| w.has_focus_within() || (w.is_open() && key == K::Escape)) {
+                    return glib::Propagation::Proceed;
+                }
+                if !card.state_flags().contains(gtk::StateFlags::FOCUS_WITHIN) {
+                    card.child_focus(gtk::DirectionType::TabForward);
+                    return glib::Propagation::Stop;
+                }
+                if matches!(key, K::Tab | K::ISO_Left_Tab | K::KP_Tab) {
+                    let back = key == K::ISO_Left_Tab || mods.contains(gdk::ModifierType::SHIFT_MASK);
+                    let dir = if back { gtk::DirectionType::TabBackward } else { gtk::DirectionType::TabForward };
+                    if !card.child_focus(dir) {
+                        gtk::prelude::GtkWindowExt::set_focus(&window, None::<&gtk::Widget>); // (round again from the other end)
+                        card.child_focus(dir);
+                    }
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
+            });
+        }
+        app.window.add_controller(guard.clone());
+        overlay.add_overlay(&scrim);
+        overlay.add_overlay(&card);
+        Sheet { overlay, scrim, card, window: app.window.clone(), guard, refocus }
+    }
+
+    pub(super) fn set_tone(&self, tone: &str) {
+        for t in ["danger", "caution", "info"] {
+            self.card.remove_css_class(t);
+        }
+        self.card.add_css_class(tone);
+    }
+
+    /// Out of the way while the eyedropper waits for a click on the canvas, and back.
+    pub(super) fn step_aside(&self, aside: bool) {
+        self.scrim.set_child_visible(!aside);
+        self.card.set_child_visible(!aside);
+    }
+
+    /// Take the card away; the one below (if any) is live again, with its keyboard back.
+    pub(super) fn close(&self) {
+        if self.card.parent().is_none() {
+            return;
+        }
+        let was_top = top_card(&self.overlay).as_ref() == Some(self.card.upcast_ref());
+        self.overlay.remove_overlay(&self.card);
+        self.overlay.remove_overlay(&self.scrim);
+        self.window.remove_controller(&self.guard);
+        if !was_top {
+            return; // (closed from under another card: the keyboard stays where it is)
+        }
+        if let Some(below) = top_card(&self.overlay) {
+            below.set_can_focus(true);
+        }
+        let back = self.refocus.as_ref().and_then(|w| w.upgrade()).filter(|w| w.is_mapped() && w.is_sensitive() && w.is_focusable());
+        match back {
+            Some(w) => {
+                w.grab_focus();
+            }
+            None => match top_card(&self.overlay) {
+                Some(below) => {
+                    below.child_focus(gtk::DirectionType::TabForward);
+                }
+                None => {
+                    if let Some(canvas) = self.overlay.child() {
+                        canvas.grab_focus();
+                    }
+                }
+            },
+        }
+    }
 }
 
 pub(super) fn ask_card(app: &App, q: &Ask) -> AskCard {
@@ -179,28 +308,22 @@ pub(super) fn ask_card(app: &App, q: &Ask) -> AskCard {
     AskCard { card, keep, save, go }
 }
 
-/// Builds (not shows) the card for `q`; `answer` is called once, with what was chosen.
-pub(super) fn build_ask(app: &App, q: &Ask, answer: impl Fn(Answer) + 'static) -> gtk::Window {
-    let answer = Rc::new(answer);
+/// Shows the card for `q` in the window (on top of any card already up); `answer` is called
+/// once, with what was chosen.
+pub(super) fn show_ask(app: &App, q: &Ask, answer: impl Fn(Answer) + 'static) {
     let AskCard { card, keep, save, go } = ask_card(app, q);
-    let win = ask_window(app, q.title, if q.danger { "danger" } else { "caution" }, &card);
-    win.set_default_widget(Some(&keep));
-    gtk::prelude::GtkWindowExt::set_focus(&win, Some(&keep));
-
+    let sheet = Rc::new(Sheet::open(app, if q.danger { "danger" } else { "caution" }, &card));
     let choose = {
-        let (win, answer) = (win.clone(), answer.clone());
-        move |a: Answer| {
+        let sheet = sheet.clone();
+        let answered = Cell::new(false);
+        Rc::new(move |a: Answer| {
+            if answered.replace(true) {
+                return;
+            }
+            sheet.close();
             answer(a);
-            win.close();
-        }
+        })
     };
-    {
-        let answer = answer.clone();
-        win.connect_close_request(move |_| {
-            answer(Answer::Keep); // ignored if a button already answered
-            glib::Propagation::Proceed
-        });
-    }
     for (b, a) in [(Some(&keep), Answer::Keep), (save.as_ref(), Answer::Save), (Some(&go), Answer::Go)] {
         if let Some(b) = b {
             let choose = choose.clone();
@@ -221,6 +344,6 @@ pub(super) fn build_ask(app: &App, q: &Ask, answer: impl Fn(Answer) + 'static) -
             glib::Propagation::Proceed
         }
     });
-    win.add_controller(keys);
-    win
+    sheet.card.add_controller(keys);
+    keep.grab_focus();
 }

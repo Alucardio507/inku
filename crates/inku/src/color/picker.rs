@@ -1003,6 +1003,9 @@ impl Picker {
             None => self.canvas.set_pen(Some(next), Some(self.alpha.get())),
         }
         self.committing.set(false);
+        if !self.editing.get() {
+            self.show_text(); // (a target has no canvas to tell the wheel it changed)
+        }
         self.refresh_swatches();
         self.end_change_later();
     }

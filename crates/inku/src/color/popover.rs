@@ -30,6 +30,8 @@ pub struct ColorPopover {
     pub(super) on_closed: RefCell<Vec<Box<dyn Fn()>>>,
     /// Counts the openings: a fade-in that belongs to an earlier opening stops when it sees a newer number.
     pub(super) fade_gen: Rc<Cell<u32>>,
+    /// What had the keyboard when the panel opened: it gets it back when the panel closes.
+    pub(super) refocus: RefCell<Option<glib::WeakRef<gtk::Widget>>>,
 }
 
 /// Gap between the panel and what it hangs on, and least distance from the window's edge.
@@ -90,6 +92,7 @@ impl ColorPopover {
             anchor: RefCell::new(None),
             on_closed: RefCell::new(Vec::new()),
             fade_gen: Rc::new(Cell::new(0)),
+            refocus: RefCell::default(),
         });
         SHARED.with(|s| *s.borrow_mut() = Rc::downgrade(&me));
 
@@ -252,6 +255,14 @@ impl ColorPopover {
     }
 
     fn show_clear(&self, anchor: &impl IsA<gtk::Widget>, side: gtk::PositionType, point: Option<P>, clear: Option<gtk::Widget>) {
+        // Over whatever was added to the overlay since (a card inside the window).
+        if self.overlay.last_child().as_ref() != Some(self.panel.upcast_ref()) {
+            self.panel.insert_before(&self.overlay, None::<&gtk::Widget>);
+        }
+        if !self.is_open() {
+            let focus = self.overlay.root().and_then(|r| r.focus()).filter(|f| !f.is_ancestor(&self.panel));
+            *self.refocus.borrow_mut() = focus.map(|f| f.downgrade());
+        }
         *self.anchor.borrow_mut() = Some(match point {
             Some(p) => Anchor::Point(p),
             None => Anchor::Beside(anchor.upcast_ref::<gtk::Widget>().clone(), side, clear),
@@ -267,6 +278,10 @@ impl ColorPopover {
         // two must overlap, the wheel being used is the one on top.
         if self.overlay.last_child().as_ref() != Some(self.panel.upcast_ref()) {
             self.panel.insert_before(&self.overlay, None::<&gtk::Widget>);
+        }
+        if !self.is_open() {
+            let focus = self.overlay.root().and_then(|r| r.focus()).filter(|f| !f.is_ancestor(&self.panel));
+            *self.refocus.borrow_mut() = focus.map(|f| f.downgrade());
         }
         self.panel.set_visible(true);
         self.overlay.queue_resize(); // (resize, not just allocate: the panel's size may have changed)
@@ -340,6 +355,11 @@ impl ColorPopover {
         }
     }
 
+    /// Does the keyboard sit in the panel (its colour field, a slider)?
+    pub fn has_focus_within(&self) -> bool {
+        self.is_open() && self.panel.state_flags().contains(gtk::StateFlags::FOCUS_WITHIN)
+    }
+
     pub fn is_open(&self) -> bool {
         self.panel.is_visible()
     }
@@ -357,7 +377,15 @@ impl ColorPopover {
         self.picker.canvas.cancel_pick_once(); // (its eyedropper was waiting for a click)
         self.picker.reset_transient();
         self.picker.set_target(None);
-        self.picker.canvas.grab_focus();
+        let back = self.refocus.take().and_then(|w| w.upgrade()).filter(|w| w.is_mapped() && w.is_sensitive());
+        match back {
+            Some(w) => {
+                w.grab_focus();
+            }
+            None => {
+                self.picker.canvas.grab_focus();
+            }
+        }
         for f in self.on_closed.borrow().iter() {
             f();
         }

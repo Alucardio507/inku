@@ -19,7 +19,7 @@
 //!
 //! Files: this one holds the widget's `State` and its small core; `imp` is the GObject side
 //! (snapshot, events). The rest is one concern each: `input`, `cursor`, `resize`, `frame`,
-//! `transform`, `selection`, `scene` (the document's pixels), `effect`, `notice`, `pulse`,
+//! `transform`, `clipboard` (paste and dropped pictures), `selection`, `scene` (the document's pixels), `effect`, `notice`, `pulse`,
 //! `layers`, `document`, `camera`, `tools`, `draw` (shared drawing helpers), `bench_hooks`.
 
 use crate::transform::{Drag, Handle, Hit, Transform, Xf};
@@ -43,6 +43,7 @@ mod frame;
 mod notice;
 mod pulse;
 mod transform;
+mod clipboard;
 mod selection;
 mod scene;
 mod effect;
@@ -53,7 +54,7 @@ mod tools;
 mod bench_hooks;
 mod imp;
 
-use self::{cursor::*, draw::*, frame::*, input::*, notice::*, pulse::*, resize::*, scene::*, selection::*, transform::*};
+use self::{cursor::*, draw::*, clipboard::*, frame::*, input::*, notice::*, pulse::*, resize::*, scene::*, selection::*, transform::*};
 pub(crate) use self::draw::{checker_level, level_fade, CHECKER_DARK, CHECKER_LEVELS, CHECKER_LIGHT};
 
 /// A mouse is ignored (while idle) for this long after the pen last moved or hovered.

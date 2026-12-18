@@ -274,7 +274,7 @@ pub(super) async fn open_inner(app: &Rc<App>) -> Result<Option<(Finished, Option
             save: true,
             facts: true,
         };
-        match app.ask(q).await {
+        match app.ask_waiting(q).await {
             Answer::Keep => return Ok(None),
             Answer::Save => {
                 if !save_first(app).await? {
@@ -315,7 +315,8 @@ pub(super) async fn open_inner(app: &Rc<App>) -> Result<Option<(Finished, Option
 }
 
 /// `answered`: the unsaved-changes question was already answered (in the New canvas dialog).
-pub(super) async fn new_file(app: Rc<App>, size: Option<(i32, i32)>, answered: Option<Answer>) {
+/// `paper`: the paper colour chosen there (None: the one set in Settings).
+pub(super) async fn new_file(app: Rc<App>, size: Option<(i32, i32)>, paper: Option<(u8, u8, u8)>, answered: Option<Answer>) {
     if app.busy.get() {
         app.file_status.blocked(FileAction::New);
         return;
@@ -324,7 +325,7 @@ pub(super) async fn new_file(app: Rc<App>, size: Option<(i32, i32)>, answered: O
         app.canvas.notice("Finish the current stroke before creating a new canvas");
         return;
     }
-    app.busy.set(true); // a second Ctrl+N while the dialog is open must not stack another
+    app.busy.set(true);
     let (w, h) = size.unwrap_or_else(settings::canvas_size);
     let go = if app.canvas.is_dirty() {
         app.file_status.begin(FileAction::New, "New canvas", "The drawing has unsaved changes — waiting for your answer…");
@@ -340,7 +341,7 @@ pub(super) async fn new_file(app: Rc<App>, size: Option<(i32, i32)>, answered: O
         };
         let answer = match answered {
             Some(a) => a,
-            None => app.ask(q).await,
+            None => app.ask_waiting(q).await,
         };
         match answer {
             Answer::Keep => Ok(false),
@@ -359,7 +360,7 @@ pub(super) async fn new_file(app: Rc<App>, size: Option<(i32, i32)>, answered: O
         }
     };
     if go {
-        app.canvas.new_blank(w, h, true);
+        app.canvas.new_blank(w, h, paper, true);
         app.spent_secs.set(0);
         *app.save_folder.borrow_mut() = None;
         *app.name.borrow_mut() = DrawingName::random(); // a new canvas is a new drawing

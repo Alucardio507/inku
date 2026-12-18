@@ -41,6 +41,8 @@ pub struct Transform {
     /// same box) and the layer to select again afterwards (see `LayerStack::lift_picked`).
     pub others: Vec<(u64, Lifted)>,
     pub restore: Option<u64>,
+    /// A paste made a new layer for itself: cancelling takes that layer away again.
+    pub made_layer: bool,
     /// The picked-up pixels as one texture (made once; moving and scaling only change how it is drawn).
     pub tex: gdk::Texture,
     /// `glib::monotonic_time` when the session began (the info panel fades in from here).
@@ -90,6 +92,17 @@ impl Transform {
         Self::with_layers(src, Vec::new(), None, None)
     }
 
+    /// A transform that starts with the picture at `xf` instead of where it was lifted from
+    /// (a picture from outside, fitted into the canvas). That place is the start: undo goes
+    /// back to it, not to the picture's own size.
+    pub fn placed(src: Lifted, xf: Xf) -> Self {
+        let mut t = Self::new(src);
+        t.xf = xf;
+        t.start = xf;
+        t.steps = vec![xf];
+        t
+    }
+
     /// A transform of several layers' lifts at once, shown as `picture` (their composite; the
     /// lifts are what is applied). See `LayerStack::lift_picked`.
     pub fn with_layers(src: Lifted, others: Vec<(u64, Lifted)>, restore: Option<u64>, picture: Option<Vec<u32>>) -> Self {
@@ -110,7 +123,12 @@ impl Transform {
                 .upcast::<gdk::Texture>()
         };
         let xf = Xf::of_bounds(src.bounds);
-        Transform { src, others, restore, tex, born: glib::monotonic_time(), xf, start: xf, steps: vec![xf], at: 0, drag: None, hover: Hit::Body }
+        Transform { src, others, restore, made_layer: false, tex, born: glib::monotonic_time(), xf, start: xf, steps: vec![xf], at: 0, drag: None, hover: Hit::Body }
+    }
+
+    /// Where the picture was when the session began.
+    pub fn start(&self) -> Xf {
+        self.start
     }
 
     /// Nothing changed since the start, so applying would do nothing. (Never true for a paste:

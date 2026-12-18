@@ -14,6 +14,23 @@ pub struct Target {
     pub(super) pick: Option<PickHooks>,
 }
 
+impl Target {
+    /// A colour of the caller's own for the wheel (`ColorPopover::open_for`).
+    pub fn new(get: impl Fn() -> Rgb + 'static, set: impl Fn(Rgb) + 'static, pick: Option<PickHooks>) -> Target {
+        Target { id: next_target_id(), get: Rc::new(get), set: Rc::new(set), pick }
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+}
+
+/// A new id for a `Target`.
+pub(super) fn next_target_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// What a colour button's owner does around picking its colour off the canvas: `start` before
 /// the click is waited for (an effect shows the original picture, so the colour is the
 /// picture's, not the preview's), `end` once it is over.
@@ -44,7 +61,6 @@ pub struct ColourButton {
 impl ColourButton {
     /// A button showing `colour`; the wheel opens on the `side` of it.
     pub fn new(colour: Rgb, side: gtk::PositionType) -> ColourButton {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let area = gtk::DrawingArea::new();
         area.set_content_width(38);
         area.set_content_height(18);
@@ -56,7 +72,7 @@ impl ColourButton {
         let me = ColourButton {
             area: area.clone(),
             colour: Rc::new(Cell::new(colour)),
-            id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            id: next_target_id(),
             changed: Rc::default(),
             anchor: Rc::new(RefCell::new(button.clone().upcast())),
             side,

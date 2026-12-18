@@ -21,11 +21,11 @@ Every hand-written line must change what an agent does; keep each short. No note
 ## Map (auto-generated, do not edit). Per crate: `### name (folder): description. Uses ...`, then file (under the crate's src/), ~lines, desc
 <!-- map:start -->
 ### inku (crates/inku/src/) gtk: The app: the GTK window, canvas widget, dock, pickers and every flow (save, open, effects, benchmark). Uses inku-brush, inku-compositor, inku-core, inku-diag, inku-doc, inku-file, inku-fx, inku-gpu, inku-mip, inku-render
-app/ask.rs ~250L The cards that ask before anything is lost (replace a file, discard
-app/files.rs ~350L Save, open and new: the flows behind Ctrl+S, Ctrl+Shift+S, Ctrl+E
+app/ask.rs ~350L The cards that ask before anything is lost (replace a file, discard
+app/files.rs ~400L Save, open and new: the flows behind Ctrl+S, Ctrl+Shift+S, Ctrl+E
 app/file_status.rs ~650L The file status in the title bar: what the drawing is, what was last
-app/mod.rs ~800L The application: its window and wiring (`build_ui`), the file status
-app/size_card.rs ~400L The size card: pick a new canvas's width and height (Ctrl+Shift+N
+app/mod.rs ~850L The application: its window and wiring (`build_ui`), the file status
+app/size_card.rs ~700L The size card, inside the window: pick a new canvas's width, height
 app/window.rs ~150L Window helpers: fullscreen, refresh rate, the title bar's north arrow
 backdrop.rs ~1150L The living background behind the canvas: soft blobs in the drawing's
 bench/drive.rs ~750L Driving a scenario frame by frame: the drawing it starts from, each
@@ -44,6 +44,7 @@ brushmenu/tip.rs ~300L The Tip page: the footprint (the analytic shape or an ima
 brushmenu/widgets.rs ~350L The brush editor's own widgets: a slider with two thumbs (`Range`)
 canvas/bench_hooks.rs ~200L Hooks the scripted benchmark (`crate::bench`) drives the canvas through
 canvas/camera.rs ~100L Moving the view: zoom, roll, flip, reset and fit
+canvas/clipboard.rs ~250L Paste and pictures from outside: Ctrl+V pastes inku's own copy, or what
 canvas/cursor.rs ~750L The brush cursor, the tool tag beside it, and the eyedropper (its loupe
 canvas/document.rs ~150L The document as a whole: undo/redo, saving state, and replacing
 canvas/draw.rs ~200L Drawing helpers shared by the canvas overlays: lines, cards
@@ -59,8 +60,8 @@ canvas/resize.rs ~400L Brush resizing: the Ctrl+Alt drag with its guide, the whe
 canvas/scene.rs ~900L Drawing the document: tiles on the GPU compositor or through GSK
 canvas/selection.rs ~550L The selection on the canvas: the glint over what is selected, marching
 canvas/tools.rs ~250L Tool choice and tool settings: colour, size, opacity, the brush presets
-canvas/transform.rs ~700L The transform tool on the canvas: handles, hit testing, dragging
-color/button.rs ~200L The round colour button: shows a colour, opens the picker
+canvas/transform.rs ~650L The transform tool on the canvas: handles, hit testing, dragging
+color/button.rs ~250L The round colour button: shows a colour, opens the picker
 color/geometry.rs ~150L The wheel's geometry: where the hue ring and the lightness/chroma
 color/mod.rs ~50L Colour choice: an OKLCH wheel, a hue ring with a lightness/chroma
 color/paint.rs ~200L Painting the wheel: the ring and the square into cairo surfaces pixel

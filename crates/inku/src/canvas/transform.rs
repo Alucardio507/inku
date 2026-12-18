@@ -1,5 +1,5 @@
 //! The transform tool on the canvas: handles, hit testing, dragging, the floating pixels
-//! and their buttons; copy and paste.
+//! and their buttons; copy (paste is in `clipboard`).
 
 use super::*;
 
@@ -290,15 +290,13 @@ impl State {
     pub(super) fn draw_transform(&self, snap: &gtk::Snapshot, hud: &gtk::pango::Layout, widget: (i32, i32)) {
         let Some(t) = self.transform.as_ref() else { return };
         let (v, xf) = (self.view, t.xf);
-        let from = t.src.bounds;
         let rgba = |(r, g, b): (f32, f32, f32), a: f32| gdk::RGBA::new(r, g, b, a);
         let (black, white, accent) = ((0.0, 0.0, 0.0), (1.0, 1.0, 1.0), ACCENT);
         // Long outlines are drawn as thin turned rectangles, not stroked paths: GTK rasterises a
         // stroke over its whole bounding box on the CPU, and these span the screen and change on
         // every frame of a drag (that alone held a transform drag to about 100 fps).
         let screen = |(x, y): (f64, f64)| v.to_screen(x, y);
-        let (fx0, fy0, fx1, fy1) = (from.x0 as f64, from.y0 as f64, from.x1 as f64, from.y1 as f64);
-        let origin = [(fx0, fy0), (fx1, fy0), (fx1, fy1), (fx0, fy1)].map(screen);
+        let origin = t.start().corners().map(screen); // (a fitted paste starts smaller than its picture)
 
         // Where it came from: a faint dashed outline, so a move can be judged against the start.
         line_loop(snap, &origin, 1.0, None, &rgba(white, 0.55));
@@ -503,6 +501,7 @@ impl InkCanvas {
     /// Ctrl+C (or Ctrl+X with `cut`): keep the selection, or with none everything drawn.
     /// A cut also takes it off the canvas (one undo step).
     pub fn copy_selection(&self, cut: bool) {
+        let mut shared = None; // the picture for the system clipboard (set outside the borrow)
         let changed = {
             let mut st = self.imp().state.borrow_mut();
             if st.mode != Mode::Idle {
@@ -521,7 +520,9 @@ impl InkCanvas {
             match st.doc.lift() {
                 Ok(lifted) => {
                     let (w, h) = lifted.size();
-                    st.clip = Some(lifted.to_clip());
+                    let clip = lifted.to_clip();
+                    shared = Some(clip_texture(&clip));
+                    st.clip = Some(clip);
                     let verb = if cut { "Cut" } else { "Copied" };
                     st.say(&format!("{verb} {w} × {h} px  ·  Ctrl+V pastes it"));
                     if cut {
@@ -541,44 +542,13 @@ impl InkCanvas {
                 }
             }
         };
+        if let Some(tex) = shared {
+            self.clipboard().set_texture(&tex); // other apps can paste it too
+        }
         self.queue_draw();
         if changed {
             self.notify_changed();
         }
-    }
-
-    /// Ctrl+V: the clipboard's picture appears where it was copied from, as a transform, to be
-    /// moved and scaled, then applied (Enter) or dropped (Esc).
-    pub fn paste(&self) {
-        if self.is_transforming() {
-            self.commit_transform(); // finish the one in hand first
-        }
-        {
-            let mut st = self.imp().state.borrow_mut();
-            if st.mode != Mode::Idle {
-                return;
-            }
-            if st.doc.active_hidden() {
-                st.say(HIDDEN_LAYER);
-                drop(st);
-                self.queue_draw();
-                return;
-            }
-            let Some(clip) = st.clip.clone() else {
-                st.say("Nothing to paste yet: copy (Ctrl+C) or cut (Ctrl+X) something first");
-                drop(st);
-                self.queue_draw();
-                return;
-            };
-            st.doc.ensure_layer();
-            st.sel_cache = None;
-            let lifted = st.doc.paste(&clip, clip.x, clip.y); // right where it was copied from
-            st.picking = false;
-            st.notice = None;
-            st.transform = Some(Transform::new(lifted));
-            st.update_hover();
-        }
-        self.after_transform(false);
     }
 
     /// Ctrl+T: pick up the selection, or with none everything drawn, and start transforming it.
@@ -634,6 +604,9 @@ impl InkCanvas {
             if let Some(t) = st.transform.take() {
                 let ids: Vec<u64> = t.others.iter().map(|(id, _)| *id).collect();
                 st.doc.end_lift_picked(None, &ids, t.restore);
+                if t.made_layer {
+                    st.doc.undo(); // the layer the paste made for itself goes too
+                }
             }
         }
         self.after_transform(false);

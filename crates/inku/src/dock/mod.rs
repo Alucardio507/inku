@@ -352,6 +352,7 @@ impl Dock {
     pub fn sync_settings(&self) {
         let (w, h) = crate::settings::canvas_size();
         self.inner.ui.canvas_size_label.set_text(&format!("{w} × {h} px"));
+        self.inner.ui.paper.set_colour(crate::settings::paper_colour());
     }
 
     /// Move the dock to another window edge. (No setting uses this yet.)
