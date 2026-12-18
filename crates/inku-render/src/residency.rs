@@ -75,8 +75,9 @@ pub(super) struct Residency {
 }
 
 impl TileTextureCache {
-    /// Reduce the zoomed-out pictures of tiles a GPU stroke painted since the last pass, from
-    /// their resident copies (GPU to GPU), at the level the view shows.
+    /// Reduce the zoomed-out pictures of live layers' tiles a GPU stroke painted since the last
+    /// pass (see `merge_painted`), from their resident copies (GPU to GPU), at the level the
+    /// view shows.
     pub(super) fn reduce_painted(&mut self, document_id: u64, mip_factor: u8, smooth: bool) {
         if self.ahead.painted.is_empty() {
             return;

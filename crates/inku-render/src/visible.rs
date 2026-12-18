@@ -173,12 +173,8 @@ impl TileTextureCache {
         self.gpu_ok = smooth && inku_mip::supports_lanczos3();
         // (Before the early return below: a GPU stroke changes pixels the document's stamps do
         // not know about yet.)
-        if mip_factor.is_power_of_two() && mip_factor <= 16 {
-            if self.projection_on {
-                self.merge_painted(stack, mip_factor, smooth);
-            } else {
-                self.reduce_painted(stack.document_id(), mip_factor, smooth);
-            }
+        if self.projection_on && mip_factor.is_power_of_two() && mip_factor <= 16 {
+            self.merge_painted(stack, mip_factor, smooth);
         }
         let mip_factor = if mip_factor.is_power_of_two() && mip_factor <= 16 { mip_factor } else { 1 };
         let prefetch_mip = if prefetch_mip != mip_factor && prefetch_mip.is_power_of_two() && prefetch_mip <= 16 {
@@ -231,12 +227,7 @@ impl TileTextureCache {
 
         let side = doc::BUF as usize / mip_factor as usize;
         let bytes_per_tile = side.saturating_mul(side).saturating_mul(4);
-        // (The node limit is GSK's: the GPU compositor draws any number of tiles in a few calls.)
-        let max_visible_tiles = if self.gpu.is_some() {
-            GPU_VISIBLE_BYTES / bytes_per_tile.max(1)
-        } else {
-            (MAX_TILE_CACHE_BYTES / bytes_per_tile.max(1)).min(MAX_VISIBLE_TILE_NODES)
-        };
+        let max_visible_tiles = (MAX_TILE_CACHE_BYTES / bytes_per_tile.max(1)).min(MAX_VISIBLE_TILE_NODES);
 
         let (grid_w, grid_h) = stack.tile_grid();
         let has_view = tx0 <= tx1 && ty0 <= ty1;
@@ -350,11 +341,7 @@ impl TileTextureCache {
                 protected.insert(TileKey { document_id: stack.document_id(), layer_id, tile_index, mip_factor: 1, smooth, gpu_mips: false });
             }
             // (The stand-ins are never evicted: `trim_lru` exempts their level.)
-            // Under full residency the document's full-resolution copies are never evicted either.
-            let retained = if self.gpu.is_some() { GPU_RETAINED_BYTES } else { RETAINED_TEXTURE_BYTES };
-            let (resident, document_id) = (self.residency.on, stack.document_id());
-            let keep = |key: &TileKey| resident && key.mip_factor == 1 && key.smooth == smooth && key.document_id == document_id;
-            trim_lru(&mut self.textures, &protected, retained, |entry| entry.used, keep);
+            trim_lru(&mut self.textures, &protected, RETAINED_TEXTURE_BYTES, |entry| entry.used, |_| false);
             trim_lru(&mut self.prepared, &protected, RETAINED_PREPARED_BYTES, |entry| entry.used, |_| false);
         }
         self.view_signature = Some(view_signature);
@@ -385,55 +372,9 @@ impl TileTextureCache {
             background_wants = standin_wants;
         }
 
-        // Full residency: a zoomed-out picture wanted of a tile whose full-resolution copy is
-        // resident and current is reduced from it on the GPU right now (up to a cap per pass),
-        // never by the worker. Quiet passes fill in the rest of the residency.
-        let mut resident_waiting: Vec<TileKey> = Vec::new();
-        let mut resident_busy = false;
-        if self.residency.on {
-            // The fill only uses idle passes: content settled, the view holding still and nothing
-            // else built this pass or waited for from the worker. (Filling during a zoom right after opening, or between the
-            // previews of an effect, cost those frames more than it later saved them.)
-            self.residency.still = if quiet { self.residency.still.saturating_add(1) } else { 0 };
-            let idle = !view_moved && refresh.is_empty() && cold.is_empty() && urgent_wants.is_empty() && self.required_keys.is_empty();
-            if self.residency.still >= RESIDENT_SETTLE_PASSES && idle {
-                resident_busy |= !self.fill_residency(stack, smooth, (tx0, ty0, tx1, ty1), RESIDENT_FILL_US);
-            } else {
-                // (Not filled for this content yet: look again next pass, once it is idle.)
-                let stamp = (stack.document_id(), signature.composite_stamp, stack.render_structure_stamp(), smooth);
-                resident_busy |= self.residency.complete != Some(stamp);
-            }
-            let (mut in_view, rest) = self.split_resident(std::mem::take(&mut cold));
-            cold = rest;
-            let (urgent_now, rest) = self.split_resident(std::mem::take(&mut urgent_wants));
-            urgent_wants = rest;
-            in_view.extend(urgent_now);
-            // Ahead work for tiles not resident yet is left to the fill, which reaches them soon
-            // (the worker would build pictures the GPU is about to make anyway), except stand-ins
-            // until the fill is complete: zooming out before then must find them, or tiles show
-            // nothing. (Sending all of it to the worker meanwhile cost a zoom right after opening
-            // a big drawing 5% of its frames on time.)
-            let (ahead_now, rest) = self.split_resident(std::mem::take(&mut background_wants));
-            let filled = self.residency.complete
-                == Some((stack.document_id(), signature.composite_stamp, stack.render_structure_stamp(), smooth));
-            if !filled {
-                background_wants = rest.into_iter().filter(|want| want.key.mip_factor == STANDIN_FACTOR).collect();
-            }
-            let (view_cap, ahead_cap) = if smooth { RESIDENT_REDUCE_SMOOTH } else { RESIDENT_REDUCE_HARD };
-            resident_waiting = self.reduce_from_resident(in_view, view_cap).into_iter().map(|want| want.key).collect();
-            resident_busy |= !resident_waiting.is_empty();
-            resident_busy |= !self.reduce_from_resident(ahead_now, ahead_cap).is_empty();
-            // (Stand-ins made here never come back from the worker, which is what would drop the
-            // signature for the next scan: drop it now, while any remain.)
-            resident_busy |= standins_busy;
-        }
-
         // Work that cannot wait: tiles edited in view, and tiles with nothing to show (up to a
         // few; a big cold set is left to the worker and fills in as it lands).
-        // The GPU canvas builds a missing tile with one upload (and a GPU reduction): it can
-        // afford more of them per frame than the GSK path, and every one built now is a hole
-        // (a layer showing what is under it) that never appears.
-        let sync_cold = if self.gpu.is_some() { GPU_SYNC_COLD_TILES } else { SYNC_COLD_TILES };
+        let sync_cold = SYNC_COLD_TILES;
         let need_async = !urgent_wants.is_empty()
             || cold.len() > sync_cold
             || !background_wants.is_empty()
@@ -511,11 +452,9 @@ impl TileTextureCache {
             }
         }
         self.build_sync(sync_jobs);
-        // (Resident tiles over this pass's cap: drawn from another level until the next pass.)
-        self.required_keys.extend(resident_waiting);
-        self.residency_busy = resident_busy;
+        self.residency_busy = false;
 
-        self.signature = if deferred || resident_busy { None } else { Some(signature) };
+        self.signature = if deferred { None } else { Some(signature) };
         self.tile_mode = true;
         true
     }

@@ -21,7 +21,8 @@ impl TileTextureCache {
             return;
         }
         self.gpu_tried = true;
-        if let Some(gpu) = inku_compositor::GpuCanvas::new() {
+        // (It shows the layers merged: no merge, no GPU canvas.)
+        if let Some(gpu) = inku_compositor::GpuCanvas::new().and_then(|mut gpu| gpu.can_merge().then_some(gpu)) {
             self.clear();
             self.gpu = Some(gpu);
             inku_diag::log::fact("canvas_renderer", "GPU compositor (wgpu, one dmabuf texture per frame)".into());

@@ -291,10 +291,11 @@ fn gpu_stroke(cache: &mut TileTextureCache, stack: &mut LayerStack, factor: u8, 
 fn gpu_cache_matches_the_cpu_through_open_create_and_strokes() {
     // A budget of plenty, and of 10 tiles (the busy drawings have ~40 tiles; the blank one
     // with a stroke a handful, so it is resident in both).
-    for projection in [false, true] {
+    // (Live: the stroked layer shown on its own, reduced as a layer, as under a preview.)
+    for live in [false, true] {
         for (budget_tiles, resident) in [(1u64 << 20, true), (10, false)] {
             for smooth in [false, true] {
-                open_create_and_strokes(smooth, budget_tiles, resident, projection);
+                open_create_and_strokes(smooth, budget_tiles, resident, live);
             }
         }
     }
@@ -306,16 +307,16 @@ fn vram_for(cache: &TileTextureCache, tiles: u64) -> u64 {
     ((tiles * tile_bytes + RESIDENT_HEADROOM) as f64 / RESIDENT_SHARE).ceil() as u64 + 2
 }
 
-fn open_create_and_strokes(smooth: bool, budget_tiles: u64, resident: bool, projection: bool) {
+fn open_create_and_strokes(smooth: bool, budget_tiles: u64, resident: bool, live: bool) {
     {
         let Some((mut cache, _gtk)) = gpu_cache() else { return };
-        cache.set_projection(projection.then_some(&[][..]));
+        cache.set_live_layers(if live { &[0] } else { &[] });
         let vram = vram_for(&cache, budget_tiles);
         cache.residency.device_local_override = Some(vram);
         let mut stack = busy_stack(1000, 900, 0);
         settle(&mut cache, &mut stack, 1, smooth);
-        assert_eq!(cache.projection_shown(), projection);
-        assert_eq!(cache.residency.on, resident, "residency with {vram} bytes of video memory (projection {projection})");
+        assert!(cache.projection_shown());
+        assert_eq!(cache.residency.on, resident, "residency with {vram} bytes of video memory (live {live})");
         for factor in [1u8, 2, 4, 8, 16, 4, 1] {
             settle(&mut cache, &mut stack, factor, smooth);
             check(&mut cache, &mut stack, factor, smooth, "zooming");
@@ -362,9 +363,10 @@ fn open_create_and_strokes(smooth: bool, budget_tiles: u64, resident: bool, proj
 /// is done every tile shows the edit.
 #[test]
 fn a_whole_layer_edit_keeps_old_pictures_until_the_worker_rebuilds_them() {
-    for (smooth, projection) in [(false, false), (true, false), (false, true), (true, true)] {
+    // (Live: the edited layer shown on its own, as under an effect's preview.)
+    for (smooth, live) in [(false, false), (true, false), (false, true), (true, true)] {
         let Some((mut cache, _gtk)) = gpu_cache() else { return };
-        cache.set_projection(projection.then_some(&[][..]));
+        cache.set_live_layers(if live { &[0] } else { &[] });
         // 9 x 9 tiles: more than `REFRESH_SYNC_TILES` change at once.
         let side = 9 * doc::TILE;
         let mut stack = LayerStack::new(side, side);
@@ -383,11 +385,11 @@ fn a_whole_layer_edit_keeps_old_pictures_until_the_worker_rebuilds_them() {
         cache.prepare_visible_tiles(&mut stack, 0, 0, tw - 1, th - 1, 4, smooth, 0, 0);
         // (The projection of one layer is merged on the GPU, as many as fit a pass: what does not
         // waits there.)
-        assert!(projection || cache.pending_required(), "smooth {smooth}: the edited tiles were not left to the worker");
-        let layer = if projection { PROJECTION } else { 0 };
+        assert!(!live || cache.pending_required(), "smooth {smooth}: the edited tiles were not left to the worker");
+        let layer = if live { 0 } else { PROJECTION };
         for ty in 0..th {
             for tx in 0..tw {
-                assert!(cache.tile_texture(&stack, layer, tx, ty).is_some(), "smooth {smooth}, projection {projection}: tile ({tx},{ty}) is a hole during the edit");
+                assert!(cache.tile_texture(&stack, layer, tx, ty).is_some(), "smooth {smooth}, live {live}: tile ({tx},{ty}) is a hole during the edit");
             }
         }
         settle(&mut cache, &mut stack, 4, smooth);
@@ -426,7 +428,7 @@ fn full_residency_builds_every_level_on_the_gpu_in_one_pass() {
             // A view of one corner only: the fill must make the rest resident by itself.
             for _ in 0..4000 {
                 cache.prepare_visible_tiles(&mut stack, 0, 0, 0, 0, 1, smooth, 0, 0);
-                let _ = cache.tile_texture(&stack, 0, 0, 0);
+                let _ = cache.tile_texture(&stack, PROJECTION, 0, 0);
                 if !cache.pending_required() {
                     break;
                 }
@@ -434,7 +436,7 @@ fn full_residency_builds_every_level_on_the_gpu_in_one_pass() {
             assert_eq!(cache.residency.on, resident);
             let tile_bytes = cache.gpu.as_ref().map_or(0, |g| g.level0_tile_bytes());
             assert!(tile_bytes >= inku_compositor::level0_texel_bytes(), "a resident tile costs at least its texels");
-            let level0 = cache.textures.keys().filter(|key| key.mip_factor == 1).count();
+            let level0 = cache.textures.keys().filter(|key| key.mip_factor == 1 && !is_group_layer(key.layer_id)).count();
             if resident {
                 assert_eq!(level0, stack.tile_count(), "every tile resident");
             } else {
@@ -474,7 +476,7 @@ fn a_duplicated_layer_looks_the_same_at_every_zoom() {
     };
     for smooth in [false, true] {
         let Some((mut cache, _gtk)) = gpu_cache() else { return };
-        cache.set_projection(Some(&[]));
+        cache.set_live_layers(&[]);
         let one = LayerStack::from_data(doc::StackData { w, h, layers: vec![lines(1.0)], active: 0 });
         let mut two = LayerStack::from_data(doc::StackData { w, h, layers: vec![lines(1.0), lines(1.0)], active: 1 });
         let (tw, th) = two.tile_grid();
@@ -535,7 +537,7 @@ fn live_layers_show_apart_between_merged_groups() {
         let mut stack = LayerStack::from_data(doc::StackData { w, h, layers, active: 1 });
         settle(&mut cache, &mut stack, 4, smooth);
         for live in [&[1usize][..], &[0], &[3], &[1, 2], &[]] {
-            cache.set_projection(Some(live));
+            cache.set_live_layers(live);
             // Switching: no hole on the first pass, the last segments held meanwhile.
             let (tw, th) = stack.tile_grid();
             cache.prepare_visible_tiles(&mut stack, 0, 0, tw - 1, th - 1, 4, smooth, 0, 0);
@@ -553,14 +555,14 @@ fn live_layers_show_apart_between_merged_groups() {
                 check(&mut cache, &mut stack, factor, smooth, &format!("live {live:?}"));
             }
         }
-        cache.set_projection(Some(&[1]));
+        cache.set_live_layers(&[1]);
         settle(&mut cache, &mut stack, 2, smooth);
         let shown = cache.shown_layers().expect("the projection");
         assert_eq!(shown, vec![(PROJECTION - 1, 0..1), (1, 1..2), (PROJECTION - 2, 2..4)], "below, the live layer, above");
         gpu_stroke(&mut cache, &mut stack, 2, smooth, IRect { x0: 150, y0: 100, x1: 640, y1: 170 }, "a stroke on the live layer");
         stack.select_layer(2);
         gpu_stroke(&mut cache, &mut stack, 4, smooth, IRect { x0: 0, y0: 300, x1: 500, y1: 360 }, "a stroke on a merged layer");
-        cache.set_projection(Some(&[]));
+        cache.set_live_layers(&[]);
         for factor in [2u8, 1] {
             settle(&mut cache, &mut stack, factor, smooth);
             check(&mut cache, &mut stack, factor, smooth, "released");
@@ -584,11 +586,11 @@ fn switching_live_layers_never_shows_holes() {
     };
     let mut stack = LayerStack::from_data(doc::StackData { w, h, layers: (0..10).map(|i| layer(i * 25)).collect(), active: 1 });
     let (tw, th) = stack.tile_grid();
-    cache.set_projection(Some(&[]));
+    cache.set_live_layers(&[]);
     settle(&mut cache, &mut stack, 4, true);
     let mut held = 0;
     for live in [&[5usize][..], &[], &[0]] {
-        cache.set_projection(Some(live));
+        cache.set_live_layers(live);
         for _ in 0..3 {
             cache.prepare_visible_tiles(&mut stack, 0, 0, tw - 1, th - 1, 4, true, 0, 0);
             held += (cache.shown != cache.segments) as usize;

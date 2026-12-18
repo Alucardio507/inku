@@ -19,9 +19,9 @@
 //! * GPU canvas: what is shown is the *projection*, the visible layers merged per tile position
 //!   at full resolution and only then reduced (`projection`): zoomed out, translucent copies of
 //!   reduced layers would stack where the merged canvas has one line. The layers' own pictures
-//!   are kept at full resolution only, as what the merge reads. The per-layer pictures of every
-//!   level stay for the GSK tile path and for views that draw between layers (a floating
-//!   transform).
+//!   are kept at full resolution only, as what the merge reads; only a live layer (under a
+//!   floating transform, an effect's preview) has its own levels meanwhile. Every level of each
+//!   layer is left to the GSK tile path.
 //! * GPU canvas, full residency: when the whole document fits a share of video memory
 //!   (`resident_budget`), every tile's full-resolution picture is kept in the atlas (filled in
 //!   idle passes), and every zoom level of every tile is reduced from it GPU to GPU in the pass
@@ -213,10 +213,9 @@ pub struct TileTextureCache {
     prepared_inserts: u64,
     /// A GPU stroke's direct path into the resident tiles (see `gpu_apply_brush`).
     ahead: GpuAhead,
-    /// The canvas would show the projection, with these live layers (see `set_projection`), and
-    /// whether it does (the GPU canvas is on and can merge; `INKU_PROJECTION=0` keeps the layers
-    /// apart), in these segments.
-    projection_wanted: Option<Vec<usize>>,
+    /// The live layers (see `set_live_layers`), whether the projection is shown (the GPU canvas
+    /// is on), in these segments.
+    live_layers: Vec<usize>,
     projection_on: bool,
     segments: Vec<Segment>,
     /// The segments drawn: the last ones until every picture in view of `segments` is built

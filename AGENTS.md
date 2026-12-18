@@ -13,7 +13,7 @@ Every hand-written line must change what an agent does; keep each short. No note
 - WGSL and CSS live in `.wgsl` / `.css` files beside the module that loads them (`gpu_fx/*.wgsl` for `gpu_fx/mod.rs`), via `include_str!`; WGSL fragments are concatenated, so each ends with a newline.
 - Build/test: `cargo build`, `cargo test`, `cargo clippy --all-targets` (kept at 0 warnings; dev is opt-level 3). While working in one crate: `cargo test -p inku-brush` (faster). Needs GTK >= 4.16 + libjxl and the Nix dev shell (`flake.nix`; it puts the Vulkan loader on the library path for the GPU tests).
 - GPU references, after an intended pixel change: brushes: `INKU_GOLDEN_PNG=dir` writes the pictures to review, then `INKU_BLESS=1 cargo test -p inku-brush golden` re-records (exact on the recording GPU, ±3 levels elsewhere). Effects: `INKU_BLESS=1 cargo test -p inku-fx golden` (hashes only; float cases unchecked on other GPUs). Other test flags: `INKU_SHOWCASE=out.png` (ignored wet showcase test).
-- Runtime env (0 = off): `INKU_GPU_CANVAS=0` no GPU compositor, `INKU_GPU_STROKES=0` strokes shown via readback, `INKU_GPU_FENCE=0` no dmabuf fence, `INKU_BRUSH_SYNC=1` blocking brush readback, `INKU_FULL_RESIDENCY=0` tiled residency only, `INKU_PROJECTION=0` layers composited apart (no merged projection), `INKU_SHOW_BRUSH_EDITOR=pen:tip` opens the brush editor (tool:page).
+- Runtime env (0 = off): `INKU_GPU_CANVAS=0` no GPU compositor, `INKU_GPU_STROKES=0` strokes shown via readback, `INKU_GPU_FENCE=0` no dmabuf fence, `INKU_BRUSH_SYNC=1` blocking brush readback, `INKU_FULL_RESIDENCY=0` tiled residency only, `INKU_SHOW_BRUSH_EDITOR=pen:tip` opens the brush editor (tool:page).
 - Perf/rendering changes: `scripts/bench.sh -b HEAD [scenarios]` (A/B vs HEAD: 3 interleaved pinned runs a side; `-U` capped+uncapped, `-B 'K=V'` A/B an env flag, `-p` plan, `-l` list, `-h` all). Capped runs are paced by the app at `-c HZ` (default 240), offscreen at a fixed window size, so any screen gives the same numbers. Real artwork: `-i ~/Wallpapers` (capped A/Bs and `-i` need a base that has them). Prints only the verdict; the rest stays in its session dir (`results.tsv`, `compare.tsv`, `frames/`, shot diffs): grep it, never cat. Details: `head -80 crates/inku/src/bench/mod.rs`.
 - Release: `scripts/release.sh [patch|minor|major|X.Y.Z]` bumps, tags, pushes; CI (`.github/workflows/release.yml`) builds `.#unwrapped`, publishes, writes `release.json`. Never edit `release.json` by hand. Flake builds see only git-tracked files: `git add` new ones.
 - Debug log: Settings > Diagnostic log → `~/.cache/inku/inku.log`.
@@ -194,13 +194,13 @@ util.rs ~50L Small wgpu builders shared by every GPU module: a compute pipeline
 cpu.rs ~150L The mip filters on the CPU: the exact reference of the GPU's
 lib.rs ~650L The canvas mip filters: zoomed-out tiles reduced by a separable
 ### inku-render (crates/inku-render/src/) gtk: The tile cache between the document and the screen: which tiles and zoom levels each frame wants, built off the main thread, kept on the GPU canvas or as GDK textures. Uses inku-brush, inku-compositor, inku-core, inku-diag, inku-doc, inku-gpu, inku-mip
-gpu.rs ~400L The cache on the GPU canvas: starting it, brush strokes applied
+gpu.rs ~450L The cache on the GPU canvas: starting it, brush strokes applied
 lib.rs ~350L GTK/GDK presentation resources for document tiles
 mip.rs ~150L The mip maths on the CPU: which zoom level a view wants and prefetches
-projection.rs ~950L The projection on the GPU canvas: the visible layers merged per tile
+projection.rs ~950L The projection, what the GPU canvas shows: the visible layers merged
 residency.rs ~300L Full residency on the GPU canvas: when the whole document fits a share
 tests.rs ~600L Tests of the tile cache: mips, residency, the worker and the GPU path
 verify.rs ~200L Checks for the benchmark and tests: read the GPU's tiles and frames
-visible.rs ~750L Each frame's tiles: what the view wants, what is ready, what is built
+visible.rs ~650L Each frame's tiles: what the view wants, what is ready, what is built
 worker.rs ~400L The mip worker: a thread that builds a zoom level's tile pictures
 <!-- map:end -->

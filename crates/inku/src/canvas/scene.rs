@@ -771,7 +771,7 @@ impl State {
         } else {
             Vec::new()
         };
-        self.tile_cache.set_projection(Some(&live));
+        self.tile_cache.set_live_layers(&live);
         let tile_mip = if gpu {
             let positions = ((tx1 - tx0 + 1).max(0) * (ty1 - ty0 + 1).max(0)) as usize;
             inku_render::gpu_fit_mip(tile_mip, positions * layer_order.len())

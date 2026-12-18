@@ -1,6 +1,7 @@
-//! The projection on the GPU canvas: the visible layers merged per tile position, at full
-//! resolution, and only then reduced to the zoom level shown. One picture per position instead
-//! of one per layer, so a frame costs the same whatever the layer count.
+//! The projection, what the GPU canvas shows: the visible layers merged per tile position, at
+//! full resolution, and only then reduced to the zoom level shown. One picture per position
+//! instead of one per layer, so a frame costs the same whatever the layer count. (Only the GSK
+//! path, without the GPU canvas, still draws each layer's own levels.)
 //!
 //! Why merged first: a zoomed-out picture of a single layer turns the share of a screen pixel a
 //! line covers into translucency, and translucent layers stack. Two copies of an opaque 1 px
@@ -10,8 +11,9 @@
 //!
 //! The projection is one more layer to the cache (`group_layer_id` in its keys), so the rules of
 //! `visible` hold for it unchanged: levels built ahead, stand-ins, the nearest level of the same
-//! picture while one is built, never a stale picture, never a hole. Its revision at a position (`group_meta`) changes with any of its visible
-//! layers' picture there, a layer shown, hidden, moved or given another opacity.
+//! picture while one is built, never a stale picture, never a hole. Its revision at a position
+//! (`group_meta`) changes with any of its visible layers' picture there, a layer shown, hidden,
+//! moved or given another opacity.
 //!
 //! How a projection picture is made:
 //!
@@ -26,7 +28,7 @@
 //! * A GPU stroke paints the layers' resident pictures (ahead of the document); the projection
 //!   of each position it touched is merged again from them right away (`merge_painted`).
 //!
-//! Live layers (`set_projection`): while a layer changes as a whole every frame (a floating
+//! Live layers (`set_live_layers`): while a layer changes as a whole every frame (a floating
 //! transform, an effect preview), merging the stack again each frame would cost the layer count;
 //! the stack is then shown in segments (`Segment`): each live layer on its own, as layer by layer,
 //! and the layers between them merged into groups, which do not change meanwhile. Zoomed out, a
@@ -35,7 +37,8 @@
 
 use super::*;
 
-/// Merged groups at most (one more than the live layers): more live layers keep the layers apart.
+/// Merged groups at most (one more than the live layers): with more live layers, every layer is
+/// shown on its own.
 const MAX_GROUPS: usize = 64;
 
 /// Group numbers: those shown and those being built never share one.
@@ -88,18 +91,18 @@ impl Segment {
     }
 }
 
-/// The segments of a stack of `count` layers with `live` ones (None: more than `MAX_GROUPS`).
-/// Its groups are numbered 1 and up (0: the whole stack, nothing live); `number_groups` gives
-/// them the numbers they keep.
-pub(super) fn segments(count: usize, live: &[usize]) -> Option<Vec<Segment>> {
+/// The segments of a stack of `count` layers with `live` ones (as many live as `MAX_GROUPS` or
+/// more: every layer on its own). Its groups are numbered 1 and up (0: the whole stack, nothing
+/// live); `number_groups` gives them the numbers they keep.
+pub(super) fn segments(count: usize, live: &[usize]) -> Vec<Segment> {
     let mut live: Vec<usize> = live.iter().copied().filter(|&i| i < count).collect();
     live.sort_unstable();
     live.dedup();
     if live.is_empty() {
-        return Some(vec![Segment::Group { k: 0, layers: 0..count }]);
+        return vec![Segment::Group { k: 0, layers: 0..count }];
     }
     if live.len() >= MAX_GROUPS {
-        return None;
+        return (0..count).map(Segment::Layer).collect();
     }
     let mut out = Vec::new();
     let mut start = 0;
@@ -113,7 +116,7 @@ pub(super) fn segments(count: usize, live: &[usize]) -> Option<Vec<Segment>> {
     if start < count {
         out.push(Segment::Group { k: out.iter().filter(|s| matches!(s, Segment::Group { .. })).count() + 1, layers: start..count });
     }
-    Some(out)
+    out
 }
 
 /// Layer pictures merged on the GPU per pass, at most (a position costs its layer count): about
@@ -183,13 +186,15 @@ pub(super) fn merged_picture(layers: &[(f64, doc::TileWindow)]) -> Vec<u32> {
 }
 
 impl TileTextureCache {
-    /// What the canvas would show: the projection (`Some`), with `live` layers on their own (see
-    /// the module notes), or the layers apart (`None`: something is drawn between them).
-    pub fn set_projection(&mut self, live: Option<&[usize]>) {
-        self.projection_wanted = live.map(<[usize]>::to_vec);
+    /// The layers that change as a whole every frame (under a floating transform, an effect's
+    /// preview): shown on their own between the merged groups (see the module notes).
+    pub fn set_live_layers(&mut self, live: &[usize]) {
+        self.live_layers.clear();
+        self.live_layers.extend_from_slice(live);
     }
 
-    /// Whether the last pass prepared the projection (draw `shown_layers`), or the layers.
+    /// Whether the last pass prepared the projection (draw `shown_layers`): always on the GPU
+    /// canvas; the GSK path draws the layers apart.
     pub fn projection_shown(&self) -> bool {
         self.projection_on
     }
@@ -313,14 +318,11 @@ impl TileTextureCache {
         self.render_meta(stack, layer_index, tx, ty).is_some()
     }
 
-    /// Decide for this pass whether the projection is shown, and its segments (see
-    /// `set_projection`).
+    /// Decide for this pass whether the projection is shown (the GPU canvas is on), and its
+    /// segments (see `set_live_layers`).
     pub(super) fn update_projection(&mut self, layer_count: usize) {
-        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let enabled = *ENABLED.get_or_init(|| !matches!(std::env::var("INKU_PROJECTION").as_deref(), Ok("0") | Ok("off") | Ok("false")));
-        let segments = self.projection_wanted.as_deref().and_then(|live| segments(layer_count, live));
-        let on = enabled && segments.is_some() && self.gpu.as_mut().is_some_and(|gpu| gpu.can_merge());
-        let mut segments = if on { segments.unwrap_or_default() } else { Vec::new() };
+        let on = self.gpu.is_some();
+        let mut segments = if on { segments(layer_count, &self.live_layers) } else { Vec::new() };
         self.number_groups(&mut segments);
         let indices = |list: &[Segment]| list.iter().map(Segment::index).collect::<Vec<_>>();
         if on == self.projection_on && indices(&segments) == indices(&self.segments) {
