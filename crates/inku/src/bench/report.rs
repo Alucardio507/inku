@@ -373,6 +373,10 @@ impl Run {
         for (metric, v) in counters {
             res.add(name, run, metric, v);
         }
+        // Every thread's CPU over the scenario (the workers' too, which the frame times miss).
+        if let (Some(before), Some(now)) = (self.cpu_before, process_cpu_ms()) {
+            res.add(name, run, "proc_cpu_ms", now - before);
+        }
         for (metric, bytes) in [("rss_mb", rss), ("vram_peak_mb", s.vram_peak), ("vram_mb", vram_now)] {
             if let Some(b) = bytes {
                 res.add(name, run, metric, mb(b));

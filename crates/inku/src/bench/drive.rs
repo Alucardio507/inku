@@ -412,6 +412,7 @@ impl Run {
         self.stroke_t = 0.0;
         self.pending_input_ms = None;
         self.totals_before = inku_diag::perf::totals();
+        self.cpu_before = process_cpu_ms();
     }
 
     /// Advance the scripted action to time `t` seconds into the scenario.

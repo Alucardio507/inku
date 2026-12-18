@@ -185,6 +185,8 @@ struct Run {
     /// Wall-clock mark of the frame being processed: before-paint.
     frame_begin: Option<std::time::Instant>,
     totals_before: inku_diag::perf::Totals,
+    /// The process's CPU time when the scenario began (`process_cpu_ms`).
+    cpu_before: Option<f64>,
     /// The refresh rate this scenario is measured against: the pace (`INKU_BENCH_HZ`) or the
     /// display's (`display_hz`).
     refresh_hz: f64,
@@ -357,6 +359,7 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
         pending_input_ms: None,
         frame_begin: None,
         totals_before: inku_diag::perf::totals(),
+        cpu_before: None,
         refresh_hz: 60.0,
         display_hz: 60.0,
         paced: false,

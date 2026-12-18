@@ -314,3 +314,14 @@ pub(super) fn context(window: &gtk::ApplicationWindow, canvas: &InkCanvas, hz: f
     }
     (meta, warn)
 }
+
+/// CPU time the whole process has used so far (every thread: the UI, the workers, the
+/// drivers'), in ms, from `/proc/self/stat` (10 ms steps). None off Linux.
+pub(super) fn process_cpu_ms() -> Option<f64> {
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    // (After the command name, which may hold spaces: state is field 3, utime 14, stime 15.)
+    let rest = stat.rsplit_once(')')?.1;
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    let ticks = fields.get(11)?.parse::<f64>().ok()? + fields.get(12)?.parse::<f64>().ok()?;
+    Some(ticks * 10.0) // (USER_HZ is 100 on Linux)
+}
