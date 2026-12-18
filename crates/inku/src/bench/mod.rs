@@ -41,9 +41,15 @@
 //! minute; 0 = off); 4 no frames for 5 s while idle (screens off / DPMS, locked, window hidden).
 //! The run holds an idle inhibitor so the screens do not blank while it runs.
 //!
-//! `INKU_BENCH_HZ=N` (bench.sh `-c N`): capped runs at a chosen refresh rate, not whichever
-//! monitor the window opens on: fullscreen on the slowest monitor refreshing at N Hz or more for
-//! the whole run (exit 2 if none does, or if the window did not get there).
+//! `INKU_BENCH_HZ=N` (bench.sh `-c N`, which always sets it): capped runs paced by the app at N
+//! Hz, whatever monitor the window is on. Each frame is the scripted step plus a full render of
+//! the canvas (GPU composite included and finished), never presented, started at the next tick
+//! of an N Hz clock once the previous one is done: the frame interval is a whole number of ticks
+//! as under vsync, and between frames the app idles as it would waiting for the display (worker
+//! threads and the GPU get that time). The window has a fixed size (`INKU_BENCH_SIZE=WxH` device
+//! pixels, default 2560x1440; a warning when the desktop would not give it). GTK's own
+//! compositing and presentation are not in it. Screenshots, UI probes and file I/O run on the
+//! display clock. Unset: frames come at the display refresh (the monitor decides).
 //! `INKU_BENCH_IMAGE=path` (bench.sh `-i`): a picture (JPEG XL, PNG, JPEG) or a folder of them;
 //! scenarios start from it (at its size, as the bottom layer) instead of the synthetic drawing,
 //! each the next picture of a folder in name order. `open-zoom` opens the next one mid-run.
@@ -179,7 +185,15 @@ struct Run {
     /// Wall-clock mark of the frame being processed: before-paint.
     frame_begin: Option<std::time::Instant>,
     totals_before: inku_diag::perf::Totals,
+    /// The refresh rate this scenario is measured against: the pace (`INKU_BENCH_HZ`) or the
+    /// display's (`display_hz`).
     refresh_hz: f64,
+    display_hz: f64,
+    /// This scenario is paced (`INKU_BENCH_HZ`): when its clock started (moved on by the time
+    /// GTK had between bursts) and when the last burst ended.
+    paced: bool,
+    pace_start: Option<std::time::Instant>,
+    pace_away: Option<std::time::Instant>,
     /// The canvas size and layer count the content was last seeded for.
     seeded: Option<(i32, usize)>,
     /// `INKU_BENCH_IMAGE`: pictures opened so far (the next one to take), and the scenario's.
@@ -344,6 +358,10 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
         frame_begin: None,
         totals_before: inku_diag::perf::totals(),
         refresh_hz: 60.0,
+        display_hz: 60.0,
+        paced: false,
+        pace_start: None,
+        pace_away: None,
         seeded: None,
         image_no: 0,
         image: None,
@@ -377,20 +395,17 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
     if std::env::var("INKU_BENCH_VERIFY_FRAMES").is_ok_and(|v| v != "0") {
         crate::canvas::VERIFY_FRAMES.store(true, std::sync::atomic::Ordering::Relaxed);
     }
-    // A chosen refresh rate: fullscreen on a monitor that has it (`INKU_BENCH_HZ`).
-    let cap = cap_hz().map(|hz| match cap_monitor(&WidgetExt::display(&window), hz) {
-        Ok(m) => {
-            window.fullscreen_on_monitor(&m);
-            (hz, m)
-        }
-        Err(e) => {
-            eprintln!("inku bench: INKU_BENCH_HZ={hz}: {e}");
-            std::process::exit(2);
-        }
+    // Paced runs (`INKU_BENCH_HZ`): a window of the same size on every screen.
+    let size = cap_hz().map(|_| {
+        let (w, h) = bench_size();
+        let scale = window.scale_factor().max(1);
+        window.unfullscreen();
+        window.unmaximize();
+        window.set_default_size(w / scale, h / scale);
+        (w, h)
     });
-    // Give the window a moment to reach its final size before measuring anything (longer when
-    // it goes fullscreen on another monitor).
-    let settle = if cap.is_some() { 1500 } else { 600 };
+    // Give the window a moment to reach its final size before measuring anything.
+    let settle = if size.is_some() { 1000 } else { 600 };
     glib::timeout_add_local_once(std::time::Duration::from_millis(settle), move || {
         let Some(clock) = window.frame_clock() else {
             eprintln!("inku bench: the window has no frame clock");
@@ -399,17 +414,17 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
         };
         {
             let mut r = run.borrow_mut();
-            r.refresh_hz = crate::app::refresh_hz(&window).unwrap_or(60.0);
-            let hz = r.refresh_hz;
-            if let Some((cap, m)) = &cap {
-                let want = m.refresh_rate() as f64 / 1000.0;
-                let on = window.surface().and_then(|s| s.display().monitor_at_surface(&s));
-                if on.as_ref() != Some(m) || (hz - want).abs() > 1.0 {
-                    eprintln!("inku bench: INKU_BENCH_HZ={cap}: the window did not go fullscreen on the {want:.0} Hz monitor (it is at {hz:.0} Hz)");
-                    std::process::exit(2);
+            r.display_hz = crate::app::refresh_hz(&window).unwrap_or(60.0);
+            r.refresh_hz = r.display_hz;
+            let hz = r.display_hz;
+            let (meta, mut warnings) = context(&window, &canvas, hz);
+            if let Some((w, h)) = size {
+                let scale = window.scale_factor().max(1);
+                let (ww, wh) = (window.width() * scale, window.height() * scale);
+                if (ww, wh) != (w, h) {
+                    warnings.push(format!("the window is {ww}x{wh} px, not the {w}x{h} asked (INKU_BENCH_SIZE): numbers only compare with runs at that size"));
                 }
             }
-            let (meta, warnings) = context(&window, &canvas, hz);
             for (k, v) in meta {
                 r.res.add_meta(k, v);
             }
@@ -430,7 +445,13 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
                 canvas.height(),
                 inku_diag::perf::gpu_info(),
                 if user_settings() { "yours (INKU_BENCH_SETTINGS=user)" } else { "defaults (yours ignored, nothing saved)" },
-                if uncapped() { "uncapped (INKU_BENCH_UNCAPPED=1: offscreen, never presented)" } else { "at the display refresh" },
+                if uncapped() {
+                    "uncapped (INKU_BENCH_UNCAPPED=1: offscreen, never presented)".to_string()
+                } else if let Some(hz) = cap_hz() {
+                    format!("paced at {hz:.0} Hz (INKU_BENCH_HZ: offscreen, never presented; screenshots, UI and file I/O at the display refresh)")
+                } else {
+                    "at the display refresh".to_string()
+                },
             );
             let cpus = r.res.meta("cpus_allowed").unwrap_or("?").to_string();
             let _ = writeln!(&mut r.report, "commit {}; cpus {cpus}", env!("INKU_GIT"));
@@ -450,8 +471,8 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
             let run = run.clone();
             clock.connect_after_paint(move |clock| {
                 let mut r = run.borrow_mut();
-                if r.burst {
-                    return; // (uncapped: the bursts record their own frames)
+                if r.burst || r.paced {
+                    return; // (uncapped or paced: the bursts record their own frames)
                 }
                 let Some(started) = r.started else { return };
                 let now = clock.frame_time();
@@ -500,7 +521,12 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
             let Some(sc) = r.scenario() else { return glib::ControlFlow::Break };
             let started = *r.started.get_or_insert(now);
             let mut t = (now - started) as f64 / 1e6;
-            if r.burst {
+            if r.paced {
+                t = r.paced_burst(canvas, sc);
+                if t < sc.seconds * stretch() + WARMUP_S {
+                    return glib::ControlFlow::Continue;
+                }
+            } else if r.burst {
                 // Uncapped: frames back to back on a virtual clock, for up to `BURST` of wall
                 // time, then GTK gets a turn.
                 let burst = std::time::Instant::now();
@@ -586,7 +612,7 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
                 canvas.queue_draw();
                 return glib::ControlFlow::Continue;
             }
-            if !r.burst {
+            if !r.burst && !r.paced {
                 r.step(canvas, sc, t);
             }
             glib::ControlFlow::Continue

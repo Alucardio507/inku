@@ -9,8 +9,8 @@ pub(super) fn uncapped() -> bool {
     *ON.get_or_init(|| std::env::var("INKU_BENCH_UNCAPPED").is_ok_and(|v| !v.trim().is_empty() && v.trim() != "0"))
 }
 
-/// `INKU_BENCH_HZ=N`: capped runs at a chosen refresh rate, whichever monitor the window opens
-/// on: it goes fullscreen on the slowest monitor refreshing at N Hz or more (None: unset).
+/// `INKU_BENCH_HZ=N`: capped runs paced by the app at N Hz, whatever monitor the window is on
+/// (see the header; None: unset, or uncapped).
 pub(super) fn cap_hz() -> Option<f64> {
     let v = std::env::var("INKU_BENCH_HZ").ok()?;
     let v = v.trim();
@@ -26,20 +26,17 @@ pub(super) fn cap_hz() -> Option<f64> {
     }
 }
 
-/// The monitor for `cap_hz`: the slowest at `hz` or more (a 1 Hz tolerance: 239.96 Hz counts
-/// as 240). Err: none is fast enough, with the monitors there are.
-pub(super) fn cap_monitor(display: &gdk::Display, hz: f64) -> Result<gdk::Monitor, String> {
-    let monitors = display.monitors();
-    let all: Vec<gdk::Monitor> = (0..monitors.n_items()).filter_map(|i| monitors.item(i)?.downcast().ok()).collect();
-    let rate = |m: &gdk::Monitor| m.refresh_rate() as f64 / 1000.0;
-    all.iter()
-        .filter(|m| rate(m) >= hz - 1.0)
-        .min_by(|a, b| rate(a).total_cmp(&rate(b)))
-        .cloned()
-        .ok_or_else(|| {
-            let list: Vec<String> = all.iter().map(|m| format!("{} {:.0} Hz", m.connector().map_or("?".into(), |c| c.to_string()), rate(m))).collect();
-            format!("no monitor refreshes at {hz:.0} Hz or more (monitors: {})", list.join(", "))
-        })
+/// `INKU_BENCH_SIZE=WxH`: the window size of paced runs, in device pixels (default 2560x1440).
+pub(super) fn bench_size() -> (i32, i32) {
+    let Ok(v) = std::env::var("INKU_BENCH_SIZE") else { return (2560, 1440) };
+    let parsed = v.trim().split_once('x').and_then(|(w, h)| Some((w.trim().parse::<i32>().ok()?, h.trim().parse::<i32>().ok()?)));
+    match parsed {
+        Some((w, h)) if w >= 320 && h >= 240 => (w, h),
+        _ => {
+            eprintln!("inku bench: INKU_BENCH_SIZE={v} is not a size like 2560x1440");
+            std::process::exit(2);
+        }
+    }
 }
 
 /// While a benchmark runs, the window ignores the person at the computer: pointer, pen, touch,
@@ -164,6 +161,7 @@ pub(super) const KNOWN_VARS: &[&str] = &[
     "INKU_BENCH_REPEAT",
     "INKU_BENCH_SETTINGS",
     "INKU_BENCH_SHOTS",
+    "INKU_BENCH_SIZE",
     "INKU_BENCH_STRETCH",
     "INKU_BENCH_TIMEOUT",
     "INKU_BENCH_UNCAPPED",
@@ -284,6 +282,8 @@ pub(super) fn context(window: &gtk::ApplicationWindow, canvas: &InkCanvas, hz: f
     meta.push(("monitors", list.join(", ")));
     if let Some(cap) = cap_hz() {
         meta.push(("cap_hz", format!("{cap:.0}")));
+        let (w, h) = bench_size();
+        meta.push(("bench_size", format!("{w}x{h}")));
     }
     if !uncapped()
         && cap_hz().is_none()

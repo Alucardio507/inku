@@ -271,7 +271,7 @@ pub fn better(metric: &str) -> Better {
         return Better::Higher;
     }
     // (Maxima are one sample each: too noisy to judge, kept as information.)
-    if m.starts_with("worst") || m.ends_with("_max_ms") || m == "warmup_worst_ms" || m.ends_with("_n") || m.ends_with("_s") || m == "uncapped" {
+    if m.starts_with("worst") || m.ends_with("_max_ms") || m == "warmup_worst_ms" || m.ends_with("_n") || m.ends_with("_s") || m == "uncapped" || m == "paced" {
         return Better::Neither;
     }
     if m.ends_with("_ms") || m.ends_with("_mb") || m.ends_with("_gb") {

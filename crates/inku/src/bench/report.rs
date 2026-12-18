@@ -230,8 +230,10 @@ impl Run {
         } else {
             let _ = writeln!(
                 self.report,
-                "  fps {fps:6.1} / {:.0} Hz   on time {on_time:5.1}%   missed vblank {missed}   warm-up worst {:.1} ms",
-                self.refresh_hz, s.warmup_worst_ms
+                "  fps {fps:6.1} / {:.0} Hz{}   on time {on_time:5.1}%   missed vblank {missed}   warm-up worst {:.1} ms",
+                self.refresh_hz,
+                if self.paced { " PACED (offscreen at a fixed rate: script + canvas render, never presented)" } else { "" },
+                s.warmup_worst_ms
             );
         }
         let p99 = |v: &[f32]| stats::dist(v).map_or(0.0, |d| d.p99);
@@ -343,7 +345,7 @@ impl Run {
             res.add(name, run, &format!("worst{}_ms", i + 1), f.frame as f64);
             res.add(name, run, &format!("worst{}_at_s", i + 1), f.t as f64);
         }
-        let counters: [(&str, f64); 22] = [
+        let counters: [(&str, f64); 23] = [
             ("holes_frames", holes.0 as f64),
             ("holes_tiles", holes.1 as f64),
             ("cpu_pictures", holes.2 as f64),
@@ -366,6 +368,7 @@ impl Run {
             ("composites", (after.composites - before.composites) as f64),
             ("composite_wait_avg_ms", (after.composite_wait_us - before.composite_wait_us) as f64 / 1000.0 / (after.composites - before.composites).max(1) as f64),
             ("uncapped", self.burst as u8 as f64),
+            ("paced", self.paced as u8 as f64),
         ];
         for (metric, v) in counters {
             res.add(name, run, metric, v);
@@ -414,6 +417,7 @@ impl Run {
         // A capped run that gets far fewer frames than the display rate while the frames cost
         // little was held back by the compositor, not by the app: its numbers mean nothing.
         if !self.burst
+            && !self.paced
             && let (Some(fr), Some(cpu)) = (d(&s.frame_ms), d(&s.cpu_ms))
             && fr.p50 > refresh_ms * 1.9
             && cpu.p50 < refresh_ms * 0.5

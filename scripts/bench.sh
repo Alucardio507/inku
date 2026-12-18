@@ -7,8 +7,9 @@
 #     -r N          runs per side (default 3; 3+ a side is needed for a certain WORSE/better)
 #     -u            uncapped (offscreen, no vsync: the app's own cost)
 #     -U            both: capped and uncapped, compared separately
-#     -c HZ         capped runs at HZ: fullscreen on the slowest monitor refreshing at HZ or more
-#                   (e.g. -c 240), whichever screen the window would open on; none fast enough = error
+#     -c HZ         the rate capped runs are paced at (default 240): the app paces its own frames,
+#                   offscreen at a fixed window size (INKU_BENCH_SIZE, default 2560x1440), so any
+#                   screen gives the same numbers
 #     -i PATH       start scenarios from a picture, or each from the next picture of a folder
 #                   (INKU_BENCH_IMAGE; JPEG XL, PNG, JPEG): real artwork instead of the synthetic drawing
 #     -b REV        A/B: base = git REV (e.g. HEAD, main~3), built in a cached worktree;
@@ -29,7 +30,7 @@ set -uo pipefail
 cd "$(dirname "$0")/.."
 ROOT=$PWD
 
-runs=3 modes=capped base_rev="" base_env="" new_env="" both_env="" frames=0 out="" build=1 pin=1 wake=0 cap="" image=""
+runs=3 modes=capped base_rev="" base_env="" new_env="" both_env="" frames=0 out="" build=1 pin=1 wake=0 cap=240 image=""
 while getopts "r:uUc:i:b:B:N:e:fo:nPwlph" opt; do
   case $opt in
     r) runs=$OPTARG ;;
@@ -106,8 +107,10 @@ if [ -n "$base_rev" ]; then
     cp "$cache/target/release/inku" "$BASE_BIN"
   fi
   # (An older base ignores options it does not know: its side would measure something else.)
-  for v in ${cap:+INKU_BENCH_HZ} ${image:+INKU_BENCH_IMAGE}; do
-    grep -qa "$v" "$BASE_BIN" || die "base ${base_rev} does not know $v (-c/-i): A/B against a commit that has it"
+  # (Paced capped runs: a base from before them would measure at the display refresh.)
+  case " $modes " in *" capped "*) grep -qa "INKU_BENCH_SIZE" "$BASE_BIN" || die "base ${base_rev} has no paced capped runs: A/B against a commit that has them, or -u" ;; esac
+  for v in ${image:+INKU_BENCH_IMAGE}; do
+    grep -qa "$v" "$BASE_BIN" || die "base ${base_rev} does not know $v (-i): A/B against a commit that has it"
   done
 fi
 

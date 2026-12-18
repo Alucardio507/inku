@@ -212,6 +212,52 @@ pub(super) fn file_io(canvas: &InkCanvas, size: i32, layers: usize) -> (String, 
 }
 
 impl Run {
+    /// Paced runs: frames at the ticks of the `refresh_hz` clock (see the header), for up to
+    /// `BURST` of wall time, then GTK gets a turn (not on the clock). Returns the scenario time
+    /// reached.
+    pub(super) fn paced_burst(&mut self, canvas: &InkCanvas, sc: &'static Scenario) -> f64 {
+        use std::time::{Duration, Instant};
+        let hz = self.refresh_hz;
+        let end = sc.seconds * stretch() + WARMUP_S;
+        let now = Instant::now();
+        let start = match (self.pace_start, self.pace_away.take()) {
+            (Some(start), Some(away)) => start + (now - away),
+            (Some(start), None) => start,
+            (None, _) => now,
+        };
+        self.pace_start = Some(start);
+        let tick = |k: u64| start + Duration::from_secs_f64(k as f64 / hz);
+        let ms = |d: Duration| d.as_secs_f32() * 1000.0;
+        let mut t = self.vframe as f64 / hz;
+        while t < end && now.elapsed() < BURST {
+            wait_until(tick(self.vframe));
+            let a = Instant::now();
+            self.step(canvas, sc, t);
+            let b = Instant::now();
+            canvas.bench_frame_offscreen();
+            let c = Instant::now();
+            // The next frame starts at the first tick after this one is done (as under vsync).
+            let next = (((c - start).as_secs_f64() * hz).ceil() as u64).max(self.vframe + 1);
+            let interval = (next - self.vframe) as f32 * 1000.0 / hz as f32;
+            let input = self.pending_input_ms.take();
+            if t < WARMUP_S {
+                self.samples.warmup_worst_ms = self.samples.warmup_worst_ms.max(interval);
+            } else {
+                let s = &mut self.samples;
+                s.frame_ms.push(interval);
+                s.cpu_ms.push(ms(c - a));
+                s.before_ms.push(ms(b - a));
+                s.snapshot_ms.push(ms(c - b));
+                s.input_ms.extend(input);
+                s.frames.push(FrameRec { t: t as f32, frame: interval, cpu: ms(c - a), before: ms(b - a), canvas: ms(c - b), after: f32::NAN, input: input.unwrap_or(f32::NAN) });
+            }
+            self.vframe = next;
+            t = next as f64 / hz;
+        }
+        self.pace_away = Some(Instant::now());
+        t
+    }
+
     pub(super) fn begin(&mut self, canvas: &InkCanvas) {
         let Some(sc) = self.scenario() else { return };
         *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = sc.name;
@@ -327,7 +373,7 @@ impl Run {
         // Scenarios named "...-hard..." show zoomed-out pictures with hard (centre-sample) mips.
         canvas.bench_filter(!sc.name.contains("-hard"));
         if cap_hz().is_some() {
-            // (Fullscreen on the chosen monitor the whole run: `INKU_BENCH_HZ`.)
+            // (A fixed window size the whole run: `INKU_BENCH_SIZE`.)
         } else if matches!(sc.action, Action::PanFullscreen) {
             self.window.fullscreen();
         } else if self.window.is_fullscreen() {
@@ -357,6 +403,10 @@ impl Run {
         }
         self.samples = Samples::default();
         self.burst = uncapped() && sc.can_burst();
+        self.paced = !uncapped() && sc.can_burst() && cap_hz().is_some();
+        self.refresh_hz = if self.paced { cap_hz().unwrap_or(self.display_hz) } else { self.display_hz };
+        self.pace_start = None;
+        self.pace_away = None;
         self.vframe = 0;
         self.pen_down = false;
         self.stroke_t = 0.0;
@@ -746,5 +796,18 @@ impl Run {
         }
         inku_fx::recycle(out);
         self.pending_input_ms = Some(started.elapsed().as_secs_f32() * 1000.0);
+    }
+}
+
+/// Sleep until `deadline`, the last stretch spun so the frame starts on time (a sleep can
+/// overshoot by a good part of a millisecond).
+fn wait_until(deadline: std::time::Instant) {
+    const SPIN: std::time::Duration = std::time::Duration::from_micros(400);
+    let now = std::time::Instant::now();
+    if deadline > now + SPIN {
+        std::thread::sleep(deadline - now - SPIN);
+    }
+    while std::time::Instant::now() < deadline {
+        std::hint::spin_loop();
     }
 }

@@ -14,7 +14,7 @@ Every hand-written line must change what an agent does; keep each short. No note
 - Build/test: `cargo build`, `cargo test`, `cargo clippy --all-targets` (kept at 0 warnings; dev is opt-level 3). While working in one crate: `cargo test -p inku-brush` (faster). Needs GTK >= 4.16 + libjxl and the Nix dev shell (`flake.nix`; it puts the Vulkan loader on the library path for the GPU tests).
 - GPU references, after an intended pixel change: brushes: `INKU_GOLDEN_PNG=dir` writes the pictures to review, then `INKU_BLESS=1 cargo test -p inku-brush golden` re-records (exact on the recording GPU, ±3 levels elsewhere). Effects: `INKU_BLESS=1 cargo test -p inku-fx golden` (hashes only; float cases unchecked on other GPUs). Other test flags: `INKU_SHOWCASE=out.png` (ignored wet showcase test).
 - Runtime env (0 = off): `INKU_GPU_CANVAS=0` no GPU compositor, `INKU_GPU_STROKES=0` strokes shown via readback, `INKU_GPU_FENCE=0` no dmabuf fence, `INKU_BRUSH_SYNC=1` blocking brush readback, `INKU_FULL_RESIDENCY=0` tiled residency only, `INKU_PROJECTION=0` layers composited apart (no merged projection), `INKU_SHOW_BRUSH_EDITOR=pen:tip` opens the brush editor (tool:page).
-- Perf/rendering changes: `scripts/bench.sh -b HEAD [scenarios]` (A/B vs HEAD: 3 interleaved pinned runs a side; `-U` capped+uncapped, `-B 'K=V'` A/B an env flag, `-p` plan, `-l` list, `-h` all). Capped runs: always `-c 240` (fullscreen on a 240 Hz monitor; else the window's monitor decides). Real artwork: `-i ~/Wallpapers` (`-c`/`-i` need a base that has them). Prints only the verdict; the rest stays in its session dir (`results.tsv`, `compare.tsv`, `frames/`, shot diffs): grep it, never cat. Details: `head -80 crates/inku/src/bench/mod.rs`.
+- Perf/rendering changes: `scripts/bench.sh -b HEAD [scenarios]` (A/B vs HEAD: 3 interleaved pinned runs a side; `-U` capped+uncapped, `-B 'K=V'` A/B an env flag, `-p` plan, `-l` list, `-h` all). Capped runs are paced by the app at `-c HZ` (default 240), offscreen at a fixed window size, so any screen gives the same numbers. Real artwork: `-i ~/Wallpapers` (capped A/Bs and `-i` need a base that has them). Prints only the verdict; the rest stays in its session dir (`results.tsv`, `compare.tsv`, `frames/`, shot diffs): grep it, never cat. Details: `head -80 crates/inku/src/bench/mod.rs`.
 - Release: `scripts/release.sh [patch|minor|major|X.Y.Z]` bumps, tags, pushes; CI (`.github/workflows/release.yml`) builds `.#unwrapped`, publishes, writes `release.json`. Never edit `release.json` by hand. Flake builds see only git-tracked files: `git add` new ones.
 - Debug log: Settings > Diagnostic log → `~/.cache/inku/inku.log`.
 
@@ -28,7 +28,7 @@ app/mod.rs ~850L The application: its window and wiring (`build_ui`), the file s
 app/size_card.rs ~700L The size card, inside the window: pick a new canvas's width, height
 app/window.rs ~150L Window helpers: fullscreen, refresh rate, the title bar's north arrow
 backdrop.rs ~1150L The living background behind the canvas: soft blobs in the drawing's
-bench/drive.rs ~750L Driving a scenario frame by frame: the drawing it starts from, each
+bench/drive.rs ~800L Driving a scenario frame by frame: the drawing it starts from, each
 bench/env.rs ~300L The machine and its environment: the settings a run is pinned to, where
 bench/mod.rs ~600L Scripted benchmark: drives the real canvas on the real frame clock
 bench/report.rs ~450L Results: finishing a scenario (its numbers, checks and screenshots)
