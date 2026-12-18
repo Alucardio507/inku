@@ -978,3 +978,76 @@ fn scatter_pieces_cover_each_page_exactly_once() {
         }
     }
 }
+
+/// A layer gathered into a flat picture is its tiles' pixels inside the picture, and put back
+/// into slots gives the tiles again (blank past the picture's edge).
+#[test]
+fn a_layer_goes_flat_and_back() {
+    use inku_doc::TILE;
+    let Some((mut canvas, _gtk)) = test_canvas() else { return };
+    let (gw, gh) = (3u32, 2u32);
+    let (w, h) = (2 * TILE as u32 + 90, TILE as u32 + 30);
+    let n = (TILE * TILE) as usize;
+    let pixel = |t: u32, i: usize| {
+        let a = ((i * 7 + t as usize * 31) % 256) as u32;
+        let c = |k: u32| ((i as u32).wrapping_mul(2_654_435_761) >> (8 * k) & 255) * a / 255;
+        c(0) | c(1) << 8 | c(2) << 16 | a << 24
+    };
+    // Tile 1 blank, tile 4 one colour, the rest pixels.
+    let tiles: Vec<Option<Vec<u32>>> = (0..gw * gh).map(|t| (t != 1 && t != 4).then(|| (0..n).map(|i| pixel(t, i)).collect())).collect();
+    let colour = 0x8040_2010u32;
+    let slots: Vec<Option<Rc<GpuSlot>>> = tiles
+        .iter()
+        .map(|t| {
+            t.as_ref().map(|p| {
+                let slot = canvas.alloc_source().unwrap();
+                canvas.upload(&slot, inku_doc::as_bytes(p), None);
+                slot
+            })
+        })
+        .collect();
+    let sources: Vec<MergeSource<'_>> = (0..(gw * gh) as usize)
+        .map(|t| match (&slots[t], t) {
+            (Some(slot), _) => MergeSource::Slot(slot),
+            (None, 4) => MergeSource::Colour(colour),
+            _ => MergeSource::Blank,
+        })
+        .collect();
+    let flat = canvas.gather_flat(&sources, (gw, gh), (w, h)).expect("gather");
+    let expect = |x: u32, y: u32| -> u32 {
+        let (t, lx, ly) = ((y / TILE as u32) * gw + x / TILE as u32, x % TILE as u32, y % TILE as u32);
+        match (&tiles[t as usize], t) {
+            (Some(p), _) => p[(ly * TILE as u32 + lx) as usize],
+            (None, 4) => colour,
+            _ => 0,
+        }
+    };
+    let context = inku_gpu::shared_context().unwrap();
+    let bytes = u64::from(w * h * 4);
+    let readback = context.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: bytes, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+    let mut encoder = context.device.create_command_encoder(&Default::default());
+    encoder.copy_buffer_to_buffer(&flat, 0, &readback, 0, bytes);
+    context.submit("test", [encoder.finish()]);
+    readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+    assert!(context.wait(None, None));
+    let got: Vec<u32> = bytemuck::cast_slice(&readback.slice(..).get_mapped_range().unwrap()).to_vec();
+    for y in 0..h {
+        for x in 0..w {
+            assert_eq!(got[(y * w + x) as usize], expect(x, y), "gathered pixel ({x}, {y})");
+        }
+    }
+    let back: Vec<Rc<GpuSlot>> = (0..gw * gh).map(|_| canvas.alloc_source().unwrap()).collect();
+    let refs: Vec<&GpuSlot> = back.iter().map(|s| &**s).collect();
+    assert!(canvas.put_flat(&flat, &refs, (gw, gh), (w, h)));
+    let read = canvas.read_slots(&refs).expect("read back");
+    for (t, tile) in read.iter().enumerate() {
+        let px: &[u32] = bytemuck::cast_slice(tile);
+        for ly in 0..TILE as u32 {
+            for lx in 0..TILE as u32 {
+                let (x, y) = ((t as u32 % gw) * TILE as u32 + lx, (t as u32 / gw) * TILE as u32 + ly);
+                let want = if x < w && y < h { expect(x, y) } else { 0 };
+                assert_eq!(px[(ly * TILE as u32 + lx) as usize], want, "put pixel ({x}, {y})");
+            }
+        }
+    }
+}

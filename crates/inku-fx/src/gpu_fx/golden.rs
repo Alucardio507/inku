@@ -195,3 +195,50 @@ fn golden_hashes_are_unchanged() {
     }
     assert!(bad.is_empty(), "layer effect pictures changed (to accept: INKU_BLESS=1 cargo test gpu_fx::golden):\n{}", bad.join("\n"));
 }
+
+/// Every case run from a device buffer (`run_on_device`, the canvas's previews) gives the very
+/// pixels the run from the CPU does (on the same device: the same passes). Only the effects
+/// planned from the pixels on the CPU decline (an adaptive palette; auto levels, not a case).
+#[test]
+fn a_device_input_gives_the_same_pixels() {
+    if !device_ready() {
+        return;
+    }
+    let Some(context) = gpu::shared_context() else { return };
+    let device = &context.device;
+    let mut declined = Vec::new();
+    for s in specs() {
+        let (w, h) = s.size.unwrap_or(SIZE);
+        let name = name(&s, (w, h));
+        let p = params(s.kind, &s.set);
+        let px = picture(w, h);
+        let bytes = (w * h * 4) as u64;
+        let input = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test input"),
+            size: bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        context.queue.write_buffer(&input, 0, bytemuck::cast_slice(&px));
+        let Some(result) = run_on_device(s.kind, &p, w, h, &input) else {
+            declined.push(name);
+            continue;
+        };
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test readback"),
+            size: bytes,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        encoder.copy_buffer_to_buffer(&result, 0, &readback, 0, bytes);
+        context.submit("test", [encoder.finish()]);
+        readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        assert!(context.wait(None, None));
+        let on_device: Vec<u32> = bytemuck::cast_slice(&readback.slice(..).get_mapped_range().unwrap()).to_vec();
+        // (The input is left as it was.)
+        let Ok(from_cpu) = try_run(s.kind, &p, w, h, px) else { panic!("{name}: the GPU path declined") };
+        assert!(on_device == from_cpu, "{name}: the device input gives other pixels");
+    }
+    assert_eq!(declined, ["Palette count=12 dither=30"], "only the adaptive palette is planned from the pixels");
+}

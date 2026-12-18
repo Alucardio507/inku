@@ -172,6 +172,9 @@ pub(super) fn plan(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32])
             let channel = p.index("channel").min(4);
             op.g[1] = channel as u32;
             let (lo, hi) = if p.index("range") == 1 {
+                if px.is_empty() {
+                    return None; // (the range is measured on the pixels, on the CPU)
+                }
                 crate::auto_levels(px, channel == 0, p.num("clip"))
             } else {
                 let (lo, hi) = (share(p, "black"), share(p, "white"));
@@ -291,7 +294,7 @@ pub(super) fn device_bytes(pass: Pass, w: usize, h: usize) -> u64 {
     mips + pixels * 3 + cells
 }
 
-pub(super) fn run_only(context: &GpuContext, pl: &Pipelines, w: usize, h: usize, px: &[u32], st: &Staging, plan: &OnlyPlan) -> Option<wgpu::Buffer> {
+pub(super) fn run_only(context: &GpuContext, pl: &Pipelines, w: usize, h: usize, io: &Io<'_>, plan: &OnlyPlan) -> Option<wgpu::Buffer> {
     let count = w * h;
     let pixel_bytes = count as u64 * 4;
     let device = &context.device;
@@ -301,7 +304,7 @@ pub(super) fn run_only(context: &GpuContext, pl: &Pipelines, w: usize, h: usize,
     let mips = buffer(device, "inku fx mips", mip_bytes, storage | wgpu::BufferUsages::COPY_DST);
     let result = buffer(device, "inku fx result", pixel_bytes, storage | wgpu::BufferUsages::COPY_SRC);
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku fx gpu-only encoder") });
-    upload(context, st, px, &mut encoder, &mips)?;
+    io.load(context, &mut encoder, &mips)?;
     let mut keep: Vec<(wgpu::Buffer, wgpu::BindGroup)> = Vec::new();
     for pair in levels.windows(2) {
         let (a, b) = (pair[0], pair[1]);
@@ -364,7 +367,7 @@ pub(super) fn run_only(context: &GpuContext, pl: &Pipelines, w: usize, h: usize,
             held = Some(table);
         }
     }
-    let out = read_back(context, encoder, &result, pixel_bytes, st.readback.clone());
+    let out = io.finish(context, encoder, &result, pixel_bytes);
     drop((keep, held));
     out
 }

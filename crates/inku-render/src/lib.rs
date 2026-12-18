@@ -31,7 +31,8 @@
 //!
 //! Files: the cache and its core here; `visible` (each frame's tiles, layer by layer),
 //! `projection` (each frame's tiles, merged), `worker` (the mip thread), `mip` (CPU mip maths),
-//! `gpu`, `sources` and `residency` (the GPU canvas path), `verify` (GPU-vs-CPU checks).
+//! `gpu`, `sources` and `residency` (the GPU canvas path), `preview` (effect previews made on
+//! the GPU), `verify` (GPU-vs-CPU checks).
 
 use inku_doc::{self as doc, LayerStack, TileRenderMetadata};
 use inku_core::raster::IRect;
@@ -47,6 +48,7 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use inku_core::compute::par_map;
 
 
+
 mod mip;
 mod worker;
 mod residency;
@@ -55,6 +57,7 @@ mod verify;
 mod visible;
 mod projection;
 mod sources;
+mod preview;
 #[cfg(test)]
 mod tests;
 
@@ -218,6 +221,10 @@ pub struct TileTextureCache {
     ahead: GpuAhead,
     /// The layers' sources on the GPU canvas, by (layer id, tile index) (see `sources`).
     sources: HashMap<(u64, usize), Source>,
+    /// Effect previews made on the GPU, by layer id, and the newest's number (see `preview`).
+    previews: HashMap<u64, preview::GpuPreview>,
+    hidden_previews: HashMap<u64, preview::GpuPreview>,
+    preview_epoch: u64,
     /// The live layers (see `set_live_layers`), whether the projection is shown (the GPU canvas
     /// is on), in these segments.
     live_layers: Vec<usize>,
@@ -335,6 +342,8 @@ impl TileTextureCache {
     pub fn clear(&mut self) {
         self.ahead = GpuAhead::default();
         self.sources.clear();
+        self.previews.clear();
+        self.hidden_previews.clear();
         self.stale_ok.clear();
         self.trimmed_len = 0;
         self.textures.clear();

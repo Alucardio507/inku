@@ -298,6 +298,9 @@ impl TileTextureCache {
     /// A job for the tile. `take` consumes the document's damage for it (only for a refresh of a
     /// texture that already exists: it can then be patched instead of re-uploaded).
     pub(super) fn make_job(&mut self, stack: &mut LayerStack, want: &Want, take: bool) -> Option<Job> {
+        if self.previews.contains_key(&want.key.layer_id) {
+            return None; // (shown from its effect preview: the document's pixels are not it)
+        }
         let data = if take {
             stack.take_tile_render_data(want.layer_index, want.tx, want.ty)?
         } else {

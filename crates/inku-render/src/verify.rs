@@ -90,8 +90,9 @@ impl TileTextureCache {
         // Which tiles to compare (and what they should hold).
         let mut todo: Vec<(usize, i32, i32, &Rc<inku_compositor::GpuSlot>, u64)> = Vec::new();
         for (layer_index, tx, ty, slot) in drawn {
-            // (A segment held while the next ones are built shows its last pictures.)
-            if self.is_held(*layer_index) {
+            // (A segment held while the next ones are built shows its last pictures; a layer
+            // showing an effect preview, what the document does not hold.)
+            if self.is_held(*layer_index) || self.previewed(stack, *layer_index) {
                 continue;
             }
             let Some(meta) = self.render_meta(stack, *layer_index, *tx, *ty) else { continue };

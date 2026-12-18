@@ -224,6 +224,11 @@ struct Run {
     /// The preview being worked out on a worker thread, as the effect bar does it: the UI thread
     /// only pays for showing the result (timed as the scenario's input event).
     effect_job: Option<std::sync::mpsc::Receiver<EffectOut>>,
+    /// The running effect's layer on the device (`InkCanvas::effect_gpu_input`), once its first
+    /// preview asked (`None` inside: worked out on the pixels).
+    effect_input: Option<Option<wgpu::Buffer>>,
+    /// No preview starts before this (previews on the device are paced as the effect bar's).
+    effect_next_at: Option<std::time::Instant>,
     /// This scenario runs uncapped (`INKU_BENCH_UNCAPPED`), and the frames it has stepped.
     burst: bool,
     vframe: u64,
@@ -392,6 +397,8 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
         results: Vec::new(),
         effect: None,
         effect_job: None,
+        effect_input: None,
+        effect_next_at: None,
         burst: false,
         vframe: 0,
         effect_ready: None,

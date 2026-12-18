@@ -28,7 +28,14 @@ pub(super) struct Session {
     /// The preview button, held to see the original (`hold`); `held` keeps the preview it
     /// put aside (each layer's), with the settings (`revision`) it is for, while the original shows.
     pub(super) preview: gtk::Button,
-    pub(super) held: RefCell<Option<Option<(u64, Vec<(u64, inku_doc::PreparedPixels)>)>>>,
+    pub(super) held: RefCell<Option<Option<(u64, Vec<(u64, crate::canvas::EffectAside)>)>>>,
+    /// Each layer on the device (`InkCanvas::effect_gpu_input`), gathered for the first preview:
+    /// previews are then worked out and shown without leaving the GPU. `Some(empty)`: none.
+    pub(super) inputs: RefCell<Option<Vec<(u64, wgpu::Buffer)>>>,
+    /// Previews worked out on the device are paced (see `GPU_PREVIEW_IDLE`): none starts before
+    /// this, and `waiting` says one is due then.
+    pub(super) next_at: Cell<Option<std::time::Instant>>,
+    pub(super) waiting: Cell<bool>,
     pub(super) spinner: gtk::Spinner,
     // The window around it all.
     pub(super) overlay: gtk::Overlay,
@@ -50,7 +57,9 @@ pub(super) struct Session {
 }
 
 /// One layer's part of a run: its id, its pixels as they were, what its preview is put together against.
-type Job = (u64, Arc<Vec<u32>>, Option<Arc<inku_doc::PreviewBase>>);
+/// A layer to work the effect out on: its id, its pixels, what a preview of it is put together
+/// against, and the layer on the device (previews on the GPU canvas: see `Session::inputs`).
+type Job = (u64, Arc<Vec<u32>>, Option<Arc<inku_doc::PreviewBase>>, Option<wgpu::Buffer>);
 
 impl Session {
     fn params(&self) -> Params {
@@ -61,15 +70,35 @@ impl Session {
         self.sources.iter().map(|(id, _)| *id).collect()
     }
 
-    fn jobs(&self) -> Vec<Job> {
-        self.sources.iter().map(|(id, src)| (*id, src.clone(), self.canvas.effect_base(*id))).collect()
+    /// The layers to work on; `device`: from the device where they are there (a preview).
+    fn jobs(&self, device: bool) -> Vec<Job> {
+        let inputs = if device { self.device_inputs() } else { Vec::new() };
+        self.sources
+            .iter()
+            .map(|(id, src)| (*id, src.clone(), self.canvas.effect_base(*id), inputs.iter().find(|(i, _)| i == id).map(|(_, b)| b.clone())))
+            .collect()
+    }
+
+    fn device_inputs(&self) -> Vec<(u64, wgpu::Buffer)> {
+        self.inputs
+            .borrow_mut()
+            .get_or_insert_with(|| self.sources.iter().filter_map(|(id, _)| self.canvas.effect_gpu_input(*id).map(|b| (*id, b))).collect())
+            .clone()
     }
 }
 
 /// Works the effect out on each layer in turn (on a worker thread).
 fn compute(kind: EffectKind, params: &Params, w: usize, h: usize, jobs: Vec<Job>, token: &CancellationToken) -> Result<Vec<(u64, Shown)>, String> {
     jobs.into_iter()
-        .map(|(id, source, base)| {
+        .map(|(id, source, base, device)| {
+            if let Some(input) = device {
+                if token.is_cancelled() {
+                    return Err("cancelled".to_string());
+                }
+                if let Some(result) = inku_fx::gpu_fx::run_on_device(kind, params, w, h, &input) {
+                    return Ok((id, Shown { pixels: Vec::new(), prepared: None, device: Some(result) }));
+                }
+            }
             kind.run_cancellable(params, w, h, inku_fx::pooled_copy(&source), token).map(|out| (id, prepare(base, out)))
         })
         .collect()
@@ -129,6 +158,14 @@ pub(super) fn on_change(s: &Rc<Session>) -> impl Fn() + 'static {
     }
 }
 
+/// After a preview worked out on the device, the GPU is left to the canvas's frames for this
+/// many times the time the preview took before the next one starts: back to back (a slider
+/// dragged), previews took the whole GPU and frames waited behind them (a blur: a third late).
+/// (At 1x, previews of the heavier effects (zoom and spin blurs, bokeh: ~8 ms each) still left
+/// a quarter of the frames late; at 2.5x the canvas kept 99% on time and they came as often
+/// as before, each 3.5x sooner.)
+pub(crate) const GPU_PREVIEW_IDLE: f64 = 2.5;
+
 /// Works out the effect with the current settings on a worker thread and shows it on the layer.
 pub(super) fn run_preview(s: &Rc<Session>) {
     if s.finishing.get() || s.running.get() {
@@ -138,10 +175,24 @@ pub(super) fn run_preview(s: &Rc<Session>) {
     if s.shown.get() == g {
         return;
     }
+    if let Some(at) = s.next_at.get() {
+        let now = std::time::Instant::now();
+        if now < at {
+            if !s.waiting.replace(true) {
+                let s = s.clone();
+                glib::timeout_add_local_once(at - now, move || {
+                    s.waiting.set(false);
+                    run_preview(&s);
+                });
+            }
+            return;
+        }
+    }
+    let started = std::time::Instant::now();
     s.running.set(true);
     s.spinner.start();
     let params = s.params();
-    let (jobs, kind, w, h) = (s.jobs(), s.kind, s.w, s.h);
+    let (jobs, kind, w, h) = (s.jobs(true), s.kind, s.w, s.h);
     let token = CancellationToken::new();
     *s.cancel_token.borrow_mut() = Some(token.clone());
     let s = s.clone();
@@ -161,6 +212,9 @@ pub(super) fn run_preview(s: &Rc<Session>) {
         }
         match result {
             Ok(Ok(out)) => {
+                if out.iter().any(|(_, shown)| shown.device.is_some()) {
+                    s.next_at.set(Some(std::time::Instant::now() + started.elapsed().mul_f64(GPU_PREVIEW_IDLE)));
+                }
                 // A result for settings that have changed since is thrown away.
                 if !s.finishing.get() && s.revision.get() == g {
                     let mut held = s.held.borrow_mut();
@@ -169,15 +223,22 @@ pub(super) fn run_preview(s: &Rc<Session>) {
                         Some(aside) => {
                             let mut preps = Vec::with_capacity(out.len());
                             for (id, shown) in out {
-                                preps.push(shown.prepared.map(|prep| (id, prep)));
+                                if let Some(result) = shown.device {
+                                    // (Shown and put aside again at once: the canvas keeps it.)
+                                    let kept = s.canvas.effect_show_gpu(id, result) && s.canvas.effect_hide(id).is_some();
+                                    preps.push(kept.then_some((id, crate::canvas::EffectAside::Gpu)));
+                                    continue;
+                                }
+                                preps.push(shown.prepared.map(|prep| (id, crate::canvas::EffectAside::Prepared(prep))));
                                 inku_fx::recycle(shown.pixels);
                             }
                             *aside = preps.into_iter().collect::<Option<Vec<_>>>().map(|preps| (g, preps));
                         }
                         None => {
                             drop(held);
-                            show(&s, out);
-                            s.shown.set(g);
+                            if show(&s, out) {
+                                s.shown.set(g);
+                            }
                         }
                     }
                 }
@@ -198,16 +259,28 @@ pub(super) fn run_preview(s: &Rc<Session>) {
 pub(super) struct Shown {
     pub(super) pixels: Vec<u32>,
     pub(super) prepared: Option<inku_doc::PreparedPixels>,
+    /// Worked out on the device (`pixels` is then empty): shown from there.
+    pub(super) device: Option<wgpu::Buffer>,
 }
 
 /// Runs on the worker, after the effect.
 pub(super) fn prepare(base: Option<Arc<inku_doc::PreviewBase>>, pixels: Vec<u32>) -> Shown {
     let prepared = base.and_then(|b| b.prepare(&pixels));
-    Shown { pixels, prepared }
+    Shown { pixels, prepared, device: None }
 }
 
-pub(super) fn show(s: &Rc<Session>, outs: Vec<(u64, Shown)>) {
+/// Shows each layer's result. False if one made on the device could not be shown: the GPU is
+/// then not used for this effect's previews any more (the next is worked out on the pixels).
+pub(super) fn show(s: &Rc<Session>, outs: Vec<(u64, Shown)>) -> bool {
+    let mut all = true;
     for (id, out) in outs {
+        if let Some(result) = out.device {
+            if !s.canvas.effect_show_gpu(id, result) {
+                s.inputs.replace(Some(Vec::new()));
+                all = false;
+            }
+            continue;
+        }
         match out.prepared {
             Some(prep) => {
                 s.canvas.effect_show_prepared(id, prep, Some(&out.pixels));
@@ -217,6 +290,7 @@ pub(super) fn show(s: &Rc<Session>, outs: Vec<(u64, Shown)>) {
         // (Not dropped here: unmapping 64 MB would cost the UI thread. The next preview reuses it.)
         inku_fx::recycle(out.pixels);
     }
+    all
 }
 
 /// The preview button went down (`down`) or up. While it is held the layer shows as it was:
@@ -230,7 +304,7 @@ pub(super) fn hold(s: &Rc<Session>, down: bool) {
         s.preview.add_css_class("held");
         s.preview.set_label("○  Preview");
         let shown = s.shown.replace(u64::MAX); // the original is back on the canvas
-        let preps: Option<Vec<_>> = s.ids().into_iter().map(|id| s.canvas.effect_hide(id).map(|prep| (id, prep))).collect();
+        let preps: Option<Vec<_>> = s.ids().into_iter().map(|id| s.canvas.effect_hide(id).map(|aside| (id, aside))).collect();
         let aside = preps.filter(|_| shown != u64::MAX).map(|preps| (shown, preps));
         *s.held.borrow_mut() = Some(aside);
         return;
@@ -240,7 +314,7 @@ pub(super) fn hold(s: &Rc<Session>, down: bool) {
     let held = s.held.borrow_mut().take();
     if let Some(Some((g, preps))) = held
         && g == s.revision.get()
-        && preps.into_iter().fold(true, |all, (id, prep)| s.canvas.effect_show_prepared(id, prep, None) && all)
+        && preps.into_iter().fold(true, |all, (id, aside)| s.canvas.effect_show_aside(id, aside) && all)
     {
         s.shown.set(g);
     }
@@ -278,11 +352,12 @@ pub(super) fn end(s: &Rc<Session>, keep: bool) {
         s.teardown(true);
         return;
     }
-    // Settings changed since the last preview (or there was none): work it out now.
+    // Settings changed since the last preview (or there was none): work it out now (on the
+    // pixels: the document takes them).
     s.bar.set_sensitive(false);
     s.spinner.start();
     let params = s.params();
-    let (jobs, kind, w, h) = (s.jobs(), s.kind, s.w, s.h);
+    let (jobs, kind, w, h) = (s.jobs(false), s.kind, s.w, s.h);
     let token = CancellationToken::new();
     *s.cancel_token.borrow_mut() = Some(token.clone());
     let s = s.clone();

@@ -192,8 +192,7 @@ pub(super) fn run_blur(
     pl: &Pipelines,
     w: usize,
     h: usize,
-    px: &[u32],
-    st: &Staging,
+    io: &Io<'_>,
     radii: &[u32],
     rows: bool,
     columns: bool,
@@ -211,7 +210,7 @@ pub(super) fn run_blur(
         wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
     );
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku fx blur encoder") });
-    upload(context, st, px, &mut encoder, &pixels)?;
+    io.load(context, &mut encoder, &pixels)?;
     let mut chain = BlurChain::new(context, pl, w, h);
     if rows {
         chain.axis(&mut encoder, &pixels, &pixels, radii, false);
@@ -219,7 +218,7 @@ pub(super) fn run_blur(
     if columns {
         chain.axis(&mut encoder, &pixels, &pixels, radii, true);
     }
-    read_back(context, encoder, &pixels, pixel_bytes, st.readback.clone())
+    io.finish(context, encoder, &pixels, pixel_bytes)
 }
 
 pub(super) fn run_point(
@@ -227,8 +226,7 @@ pub(super) fn run_point(
     pl: &Pipelines,
     w: usize,
     h: usize,
-    px: &[u32],
-    st: &Staging,
+    io: &Io<'_>,
     mut fx: PointParams,
     lut: Option<&[f32]>,
 ) -> Option<wgpu::Buffer> {
@@ -253,9 +251,9 @@ pub(super) fn run_point(
     let group = bind(context, &pl.point, &[&pixels, &params, &table]);
 
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku fx point encoder") });
-    upload(context, st, px, &mut encoder, &pixels)?;
+    io.load(context, &mut encoder, &pixels)?;
     dispatch(&mut encoder, "inku fx pointwise", &pl.point, &group, grid(count, 256));
-    read_back(context, encoder, &pixels, pixel_bytes, st.readback.clone())
+    io.finish(context, encoder, &pixels, pixel_bytes)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -264,8 +262,7 @@ pub(super) fn run_neigh(
     pl: &Pipelines,
     w: usize,
     h: usize,
-    px: &[u32],
-    st: &Staging,
+    io: &Io<'_>,
     pre: Option<u32>,
     pre_f: [f32; 4],
     radii: Option<&[u32]>,
@@ -286,7 +283,7 @@ pub(super) fn run_neigh(
     let work = buffer(device, "inku fx work", pixel_bytes, storage | wgpu::BufferUsages::COPY_SRC);
     let soft = buffer(device, "inku fx blurred", if radii.is_some() { pixel_bytes } else { 4 }, storage);
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku fx neighbourhood encoder") });
-    upload(context, st, px, &mut encoder, &original)?;
+    io.load(context, &mut encoder, &original)?;
     let mut keep: Vec<(wgpu::Buffer, wgpu::BindGroup)> = Vec::new();
     let groups = grid(count, 256);
 
@@ -310,7 +307,7 @@ pub(super) fn run_neigh(
     let params = uniform(context, "inku fx neighbourhood params", bytemuck::bytes_of(&post));
     let group = bind(context, &pl.neigh, &[&original, &soft, &work, &params]);
     dispatch(&mut encoder, "inku fx neighbourhood", &pl.neigh, &group, groups);
-    read_back(context, encoder, &work, pixel_bytes, st.readback.clone())
+    io.finish(context, encoder, &work, pixel_bytes)
 }
 
 pub(super) fn run_gather(
@@ -318,8 +315,7 @@ pub(super) fn run_gather(
     pl: &Pipelines,
     w: usize,
     h: usize,
-    px: &[u32],
-    st: &Staging,
+    io: &Io<'_>,
     mut ga: GatherParams,
     table: &[(f32, f32)],
 ) -> Option<wgpu::Buffer> {
@@ -343,12 +339,12 @@ pub(super) fn run_gather(
     let params = uniform(context, "inku fx gather params", bytemuck::bytes_of(&ga));
     let group = bind(context, &pl.gather, &[&source, &result, &params, &table_buf]);
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku fx gather encoder") });
-    upload(context, st, px, &mut encoder, &source)?;
+    io.load(context, &mut encoder, &source)?;
     dispatch(&mut encoder, "inku fx gather", &pl.gather, &group, grid(count, 256));
-    read_back(context, encoder, &result, pixel_bytes, st.readback.clone())
+    io.finish(context, encoder, &result, pixel_bytes)
 }
 
-pub(super) fn run_sort(context: &GpuContext, pl: &Pipelines, w: usize, h: usize, px: &[u32], st: &Staging, plan: &crate::SortPlan) -> Option<wgpu::Buffer> {
+pub(super) fn run_sort(context: &GpuContext, pl: &Pipelines, w: usize, h: usize, io: &Io<'_>, plan: &crate::SortPlan) -> Option<wgpu::Buffer> {
     let bytes = (w * h) as u64 * 4;
     let layout = &plan.layout;
     let c = plan.words;
@@ -381,12 +377,12 @@ pub(super) fn run_sort(context: &GpuContext, pl: &Pipelines, w: usize, h: usize,
     let params = uniform(context, "inku fx sort params", bytemuck::bytes_of(&so));
     let group = bind(context, pipeline, &[&source, &result, &params, &offsets, &line_buf]);
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku fx sort encoder") });
-    upload(context, st, px, &mut encoder, &source)?;
+    io.load(context, &mut encoder, &source)?;
     dispatch(&mut encoder, "inku fx pixel sort", pipeline, &group, (lines.len() as u32, 1));
-    read_back(context, encoder, &result, bytes, st.readback.clone())
+    io.finish(context, encoder, &result, bytes)
 }
 
-pub(super) fn run_dither(context: &GpuContext, pl: &Pipelines, w: usize, h: usize, px: &[u32], st: &Staging, plan: &crate::OrderedPlan) -> Option<wgpu::Buffer> {
+pub(super) fn run_dither(context: &GpuContext, pl: &Pipelines, w: usize, h: usize, io: &Io<'_>, plan: &crate::OrderedPlan) -> Option<wgpu::Buffer> {
     let count = w * h;
     let bytes = count as u64 * 4;
     let mut tab: Vec<u32> = plan.lut.iter().map(|v| v.to_bits()).collect();
@@ -418,12 +414,12 @@ pub(super) fn run_dither(context: &GpuContext, pl: &Pipelines, w: usize, h: usiz
     let params = uniform(context, "inku fx dither params", bytemuck::bytes_of(&dt));
     let group = bind(context, &pl.dither, &[&source, &result, &params, &table]);
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku fx dither encoder") });
-    upload(context, st, px, &mut encoder, &source)?;
+    io.load(context, &mut encoder, &source)?;
     dispatch(&mut encoder, "inku fx ordered dither", &pl.dither, &group, grid(count, 256));
-    read_back(context, encoder, &result, bytes, st.readback.clone())
+    io.finish(context, encoder, &result, bytes)
 }
 
-pub(super) fn run_ascii(context: &GpuContext, pl: &Pipelines, w: usize, h: usize, px: &[u32], st: &Staging, plan: &crate::AsciiPlan) -> Option<wgpu::Buffer> {
+pub(super) fn run_ascii(context: &GpuContext, pl: &Pipelines, w: usize, h: usize, io: &Io<'_>, plan: &crate::AsciiPlan) -> Option<wgpu::Buffer> {
     let count = w * h;
     let bytes = count as u64 * 4;
     let (cols, rows) = (w.div_ceil(plan.cw as usize), h.div_ceil(plan.ch as usize));
@@ -445,10 +441,10 @@ pub(super) fn run_ascii(context: &GpuContext, pl: &Pipelines, w: usize, h: usize
     let first = bind(context, &pl.ascii_cells, &[&source, &cells, &params]);
     let second = bind(context, &pl.ascii_draw, &[&source, &result, &cells, &params, &table]);
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku fx ascii encoder") });
-    upload(context, st, px, &mut encoder, &source)?;
+    io.load(context, &mut encoder, &source)?;
     dispatch(&mut encoder, "inku fx ascii cells", &pl.ascii_cells, &first, grid(cols * rows, 64));
     dispatch(&mut encoder, "inku fx ascii draw", &pl.ascii_draw, &second, grid(count, 256));
-    read_back(context, encoder, &result, bytes, st.readback.clone())
+    io.finish(context, encoder, &result, bytes)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -457,8 +453,7 @@ pub(super) fn run_erosion(
     pl: &Pipelines,
     w: usize,
     h: usize,
-    px: &[u32],
-    st: &Staging,
+    io: &Io<'_>,
     passes: &[(u32, bool, u32, u32)],
     rough: f32,
     strength: f32,
@@ -478,7 +473,7 @@ pub(super) fn run_erosion(
     let ping = buffer(device, "inku fx erosion A", bytes, usage);
     let pong = buffer(device, "inku fx erosion B", bytes, usage);
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku fx erosion encoder") });
-    upload(context, st, px, &mut encoder, &original)?;
+    io.load(context, &mut encoder, &original)?;
     let groups = grid(count, 256);
     let mut keep = Vec::new();
     let mut current = &original;
@@ -500,10 +495,10 @@ pub(super) fn run_erosion(
         current = to;
     }
     drop(pass);
-    read_back(context, encoder, current, bytes, st.readback.clone())
+    io.finish(context, encoder, current, bytes)
 }
 
-pub(super) fn run_gravity(context: &GpuContext, pl: &Pipelines, w: usize, h: usize, px: &[u32], st: &Staging, plan: &crate::GravityPlan) -> Option<wgpu::Buffer> {
+pub(super) fn run_gravity(context: &GpuContext, pl: &Pipelines, w: usize, h: usize, io: &Io<'_>, plan: &crate::GravityPlan) -> Option<wgpu::Buffer> {
     let bytes = (w * h) as u64 * 4;
     let layout = &plan.layout;
     let [r, g, b] = plan.colour;
@@ -540,13 +535,13 @@ pub(super) fn run_gravity(context: &GpuContext, pl: &Pipelines, w: usize, h: usi
     let params = uniform(context, "inku fx gravity params", bytemuck::bytes_of(&gv));
     let group = bind(context, &pl.gravity, &[&source, &result, &params, &offsets, &line_buf]);
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku fx gravity encoder") });
-    upload(context, st, px, &mut encoder, &source)?;
+    io.load(context, &mut encoder, &source)?;
     dispatch(&mut encoder, "inku fx gravity", &pl.gravity, &group, (lines.len() as u32, 1));
-    read_back(context, encoder, &result, bytes, st.readback.clone())
+    io.finish(context, encoder, &result, bytes)
 }
 
 /// Normal Map / Line Art: see `MapPlan`.
-pub(super) fn run_map(context: &GpuContext, pl: &Pipelines, w: usize, h: usize, px: &[u32], st: &Staging, plan: &MapPlan) -> Option<wgpu::Buffer> {
+pub(super) fn run_map(context: &GpuContext, pl: &Pipelines, w: usize, h: usize, io: &Io<'_>, plan: &MapPlan) -> Option<wgpu::Buffer> {
     let count = w * h;
     let bytes = count as u64 * 4;
     let device = &context.device;
@@ -557,7 +552,7 @@ pub(super) fn run_map(context: &GpuContext, pl: &Pipelines, w: usize, h: usize, 
     let (a, b, c, tmp) = (map("inku fx map A"), map("inku fx map B"), map("inku fx map C"), map("inku fx map tmp"));
     let mut keep: Vec<(wgpu::Buffer, wgpu::BindGroup)> = Vec::new();
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku fx map encoder") });
-    upload(context, st, px, &mut encoder, &source)?;
+    io.load(context, &mut encoder, &source)?;
     let groups = grid(count, 256);
     let head = |mode: u32| [w as u32, h as u32, count as u32, mode];
     let over255: Vec<f32> = (0..=510).map(|i| i as f32 / 255.0).collect();
@@ -622,5 +617,5 @@ pub(super) fn run_map(context: &GpuContext, pl: &Pipelines, w: usize, h: usize, 
     out.head = head(out.head[3]);
     stage(&mut encoder, &pl.map_to_px, &[finished, &result], out, groups);
     drop(stage);
-    read_back(context, encoder, &result, bytes, st.readback.clone())
+    io.finish(context, encoder, &result, bytes)
 }

@@ -23,6 +23,11 @@ pub struct PreparedPixels {
 }
 
 impl PreviewBase {
+    /// Whether a preview may change every pixel (no selection limits it).
+    pub fn selects_all(&self) -> bool {
+        !self.sel.is_active() || self.sel.is_all()
+    }
+
     /// The tiles `px` (premultiplied, `w * h`, row order) gives this layer: the same picture
     /// `Doc::write_pixels_open` makes (only selected pixels change when there is a selection),
     /// built on all cores. A tile that does not change is not copied. `None` if `px` is the

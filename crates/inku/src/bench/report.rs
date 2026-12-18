@@ -144,6 +144,8 @@ impl Run {
         }
         self.effect_job = None;
         self.effect_ready = None;
+        self.effect_input = None;
+        self.effect_next_at = None;
         if let Some((id, _)) = self.effect.take() {
             canvas.effect_finish(id, false);
         }

@@ -805,3 +805,83 @@ fn measured_budget_leaves_room_for_a_stroke_and_the_levels() {
     assert_eq!(measured_budget(4 * gib, 3 * gib, 4096), 0, "a busy small card: tiled residency");
 }
 
+
+/// A device buffer of `px` (as `effect_input` makes them), and one read back.
+fn device_pixels(px: &[u32]) -> wgpu::Buffer {
+    let context = inku_gpu::shared_context().unwrap();
+    let buffer = context.device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: (px.len() * 4) as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    context.queue.write_buffer(&buffer, 0, doc::as_bytes(px));
+    buffer
+}
+
+fn read_device(buffer: &wgpu::Buffer) -> Vec<u32> {
+    let context = inku_gpu::shared_context().unwrap();
+    let readback = context.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: buffer.size(), usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+    let mut encoder = context.device.create_command_encoder(&Default::default());
+    encoder.copy_buffer_to_buffer(buffer, 0, &readback, 0, buffer.size());
+    context.submit("test", [encoder.finish()]);
+    readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+    assert!(context.wait(None, None));
+    readback.slice(..).get_mapped_range().unwrap().as_chunks::<4>().0.iter().map(|b| u32::from_ne_bytes(*b)).collect()
+}
+
+/// An effect previewed on the GPU: the layer gathered into one picture is its pixels; a result
+/// shown in its place is drawn at every zoom as a document whose layer is that result would be,
+/// tiles the layer had nothing in included, and the layer is itself again once it is cleared.
+#[test]
+fn an_effect_preview_on_the_gpu_shows_like_its_result() {
+    let (w, h) = (900, 700);
+    for smooth in [false, true] {
+        let Some((mut cache, _gtk)) = gpu_cache() else { return };
+        let mut stack = busy_stack(w, h, 5);
+        settle(&mut cache, &mut stack, 1, smooth);
+        cache.set_live_layers(&[1]);
+        settle(&mut cache, &mut stack, 1, smooth);
+        let input = cache.effect_input(&stack, 1).expect("the layer gathered");
+        let (_, _, own) = stack.layer_pixels(1).unwrap();
+        assert!(read_device(&input) == own, "the gathered layer is its pixels");
+        // A result over the whole canvas (the layer covers its top-left corner only).
+        let result = busy_layer(w, h, 77, "result", false);
+        let reference = LayerStack::from_data(doc::StackData { w, h, layers: vec![busy_layer(w, h, 5, "base", false), result], active: 0 });
+        let (_, _, px) = reference.layer_pixels(1).unwrap();
+        assert!(cache.show_effect(&stack, 1, &device_pixels(&px)));
+        assert!(cache.shows_effect(stack.layer_id(1).unwrap()));
+        let (tw, th) = stack.tile_grid();
+        let mut reference_cache = TileTextureCache::default();
+        reference_cache.set_live_layers(&[1]);
+        for factor in [1u8, 4, 2] {
+            settle(&mut cache, &mut stack, factor, smooth);
+            let tolerance = if smooth && factor > 1 { 2 } else { 0 };
+            for ty in 0..th {
+                for tx in 0..tw {
+                    let want = reference_cache.cpu_picture(&reference, 1, tx, ty).expect("the result has every tile");
+                    let want = prepare_tile_pixels(want, factor as usize, smooth);
+                    let Some(TileTex::Gpu(slot)) = cache.tile_texture(&stack, 1, tx, ty) else { panic!("no preview picture at ({tx},{ty}) 1/{factor}") };
+                    assert_eq!(1u8 << slot.exp(), factor, "({tx},{ty}) shown from another level");
+                    let got = cache.gpu.as_mut().unwrap().read_slot(&slot).unwrap();
+                    let worst = want.iter().zip(got.as_chunks::<4>().0).flat_map(|(w, g)| (0..4).map(move |c| (w.to_ne_bytes()[c] as i32 - g[c] as i32).unsigned_abs())).max().unwrap_or(0);
+                    assert!(worst <= tolerance, "preview ({tx},{ty}) 1/{factor} smooth {smooth}: off by {worst}");
+                }
+            }
+        }
+        // A second preview replaces the first.
+        let (_, _, again) = busy_stack(w, h, 3).layer_pixels(0).unwrap();
+        assert!(cache.show_effect(&stack, 1, &device_pixels(&again)));
+        settle(&mut cache, &mut stack, 1, smooth);
+        let Some(TileTex::Gpu(slot)) = cache.tile_texture(&stack, 1, 1, 1) else { panic!("no second preview") };
+        let got = cache.gpu.as_mut().unwrap().read_slot(&slot).unwrap();
+        let second = LayerStack::from_data(doc::StackData { w, h, layers: vec![busy_layer(w, h, 5, "base", false), busy_layer(w, h, 3, "base", false)], active: 0 });
+        let want = reference_cache.cpu_picture(&second, 1, 1, 1).unwrap();
+        assert!(inku_doc::as_bytes(&want) == &got[..], "the second preview is shown");
+        cache.clear_effect(stack.layer_id(1).unwrap());
+        for factor in [1u8, 4] {
+            settle(&mut cache, &mut stack, factor, smooth);
+            check(&mut cache, &mut stack, factor, smooth, "the preview cleared");
+        }
+    }
+}

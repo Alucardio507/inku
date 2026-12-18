@@ -53,7 +53,7 @@ impl TileTextureCache {
     pub(super) fn source_current(&self, stack: &LayerStack, layer_index: usize, tx: i32, ty: i32) -> bool {
         let (Some(layer_id), Some(own)) = (stack.layer_id(layer_index), stack.tile_source_revision(layer_index, tx, ty)) else { return true };
         let tile_index = (ty * stack.tile_grid().0 + tx) as usize;
-        if self.ahead.sources.contains(&(layer_id, tile_index)) {
+        if self.ahead.sources.contains(&(layer_id, tile_index)) || self.previews.contains_key(&layer_id) {
             return true;
         }
         match self.sources.get(&(layer_id, tile_index)) {
@@ -62,8 +62,12 @@ impl TileTextureCache {
         }
     }
 
-    /// A current source as the merge reads it (blank if none is kept); marks it used.
+    /// A current source as the merge reads it (blank if none is kept; a layer's effect preview
+    /// in place of its own); marks it used.
     pub(super) fn source_for_merge(&mut self, layer_id: u64, tile_index: usize) -> SourceRef {
+        if let Some(preview) = self.preview_source(layer_id, tile_index) {
+            return preview;
+        }
         let tick = self.tick;
         match self.sources.get_mut(&(layer_id, tile_index)) {
             Some(source) => {

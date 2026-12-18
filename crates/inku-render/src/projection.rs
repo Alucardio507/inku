@@ -302,7 +302,7 @@ impl TileTextureCache {
     pub(super) fn render_meta(&self, stack: &LayerStack, layer_index: usize, tx: i32, ty: i32) -> Option<TileRenderMetadata> {
         match group_of_index(layer_index) {
             Some(k) => group_meta(stack, k, self.group_layers(k)?, tx, ty),
-            None => stack.tile_render_metadata(layer_index, tx, ty),
+            None => self.layer_meta(stack, layer_index, tx, ty),
         }
     }
 
@@ -554,7 +554,7 @@ impl TileTextureCache {
         for ((tx, ty), slot, _) in jobs {
             let tile_index = (ty * tw + tx) as usize;
             let key0 = TileKey { document_id, layer_id, tile_index, mip_factor: 1, smooth: self.smooth, gpu_mips: false };
-            let meta = stack.tile_render_metadata(layer_index, tx, ty).map_or(NO_REVISION, |m| m.revision);
+            let meta = self.layer_meta(stack, layer_index, tx, ty).map_or(NO_REVISION, |m| m.revision);
             let (revision, serial) = match (painted, self.textures.get(&key0)) {
                 (true, Some(entry)) => (entry.revision, entry.serial),
                 (true, None) => (meta, 0),
@@ -579,6 +579,7 @@ impl TileTextureCache {
         if wants.is_empty() {
             return wants;
         }
+
         let key0_of = |want: &Want| TileKey { mip_factor: 1, gpu_mips: false, ..want.key };
         let current = |this: &Self, want: &Want| {
             let key0 = key0_of(want);
@@ -601,6 +602,7 @@ impl TileTextureCache {
             let merged = self.merge_live(stack, chunk[0].0, &positions, false);
             *budget = budget.saturating_sub(merged.len());
         }
+
         // Otherwise a live layer is built as layer by layer (on the worker, from its pixels: an
         // edit of a whole layer, as every preview of an effect, is not held back by the uploads a
         // pass allows); only its levels reduced from a current resident picture are built here.

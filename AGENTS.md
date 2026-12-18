@@ -13,7 +13,7 @@ Every hand-written line must change what an agent does; keep each short. No note
 - WGSL and CSS live in `.wgsl` / `.css` files beside the module that loads them (`gpu_fx/*.wgsl` for `gpu_fx/mod.rs`), via `include_str!`; WGSL fragments are concatenated, so each ends with a newline.
 - Build/test: `cargo build`, `cargo test`, `cargo clippy --all-targets` (kept at 0 warnings; dev is opt-level 3). While working in one crate: `cargo test -p inku-brush` (faster). Needs GTK >= 4.16 + libjxl and the Nix dev shell (`flake.nix`; it puts the Vulkan loader on the library path for the GPU tests).
 - GPU references, after an intended pixel change: brushes: `INKU_GOLDEN_PNG=dir` writes the pictures to review, then `INKU_BLESS=1 cargo test -p inku-brush golden` re-records (exact on the recording GPU, ±3 levels elsewhere). Effects: `INKU_BLESS=1 cargo test -p inku-fx golden` (hashes only; float cases unchecked on other GPUs). Other test flags: `INKU_SHOWCASE=out.png` (ignored wet showcase test).
-- Runtime env (0 = off): `INKU_GPU_CANVAS=0` no GPU compositor, `INKU_GPU_STROKES=0` strokes shown via readback, `INKU_GPU_FENCE=0` no dmabuf fence, `INKU_BRUSH_SYNC=1` blocking brush readback, `INKU_FULL_RESIDENCY=0` tiled residency only, `INKU_SHOW_BRUSH_EDITOR=pen:tip` opens the brush editor (tool:page). `INKU_GPU_LOSE=secs` destroys the GPU device then (tries the device-loss recovery). `INKU_FREE_FRAMES=0` frames paced by the compositor (GTK vsync) instead of `app/pacing.rs`.
+- Runtime env (0 = off): `INKU_GPU_CANVAS=0` no GPU compositor, `INKU_GPU_STROKES=0` strokes shown via readback, `INKU_GPU_FENCE=0` no dmabuf fence, `INKU_BRUSH_SYNC=1` blocking brush readback, `INKU_FULL_RESIDENCY=0` tiled residency only, `INKU_SHOW_BRUSH_EDITOR=pen:tip` opens the brush editor (tool:page). `INKU_GPU_LOSE=secs` destroys the GPU device then (tries the device-loss recovery). `INKU_FREE_FRAMES=0` frames paced by the compositor (GTK vsync) instead of `app/pacing.rs`. `INKU_GPU_EFFECTS=0` effect previews worked out on the CPU's pixels (not from the GPU canvas's tiles).
 - Perf/rendering changes: `scripts/bench.sh -b HEAD [scenarios]` (A/B vs HEAD: 3 interleaved pinned runs a side; `-U` capped+uncapped, `-B 'K=V'` A/B an env flag, `-p` plan, `-l` list, `-h` all). Capped runs are paced by the app at `-c HZ` (default 240), offscreen at a fixed window size, so any screen gives the same numbers (capped A/Bs and `-i` need a base that has them). Prints only the verdict; the rest stays in its session dir (`results.tsv`, `compare.tsv`, `frames/`, shot diffs): grep it, never cat. Details: `head -80 crates/inku/src/bench/mod.rs`.
 - Release: `scripts/release.sh [patch|minor|major|X.Y.Z]` bumps, tags, pushes; CI (`.github/workflows/release.yml`) builds `.#unwrapped`, publishes, writes `release.json`. Never edit `release.json` by hand. Flake builds see only git-tracked files: `git add` new ones.
 - GPU submits go through `GpuContext::submit(label, …)` / `submit_with` (never `queue.submit`): the flight recorder names what hung.
@@ -31,7 +31,7 @@ app/pacing.rs ~400L Frame pacing: as many frames as the work allows, up to the d
 app/size_card.rs ~700L The size card, inside the window: pick a new canvas's width, height
 app/window.rs ~150L Window helpers: fullscreen, refresh rate, the title bar's north arrow
 backdrop.rs ~1150L The living background behind the canvas: soft blobs in the drawing's
-bench/drive.rs ~850L Driving a scenario frame by frame: the drawing it starts from, each
+bench/drive.rs ~900L Driving a scenario frame by frame: the drawing it starts from, each
 bench/env.rs ~350L The machine and its environment: the settings a run is pinned to, where
 bench/mod.rs ~700L Scripted benchmark: drives the real canvas on the real frame clock
 bench/report.rs ~500L Results: finishing a scenario (its numbers, checks and screenshots)
@@ -51,7 +51,7 @@ canvas/clipboard.rs ~250L Paste and pictures from outside: Ctrl+V pastes inku's 
 canvas/cursor.rs ~750L The brush cursor, the tool tag beside it, and the eyedropper (its loupe
 canvas/document.rs ~150L The document as a whole: undo/redo, saving state, and replacing
 canvas/draw.rs ~200L Drawing helpers shared by the canvas overlays: lines, cards
-canvas/effect.rs ~250L A layer effect on the canvas: its live preview, the centre handle
+canvas/effect.rs ~350L A layer effect on the canvas: its live preview, the centre handle
 canvas/frame.rs ~450L The canvas frame (hold F): drag the canvas edges to crop or extend
 canvas/imp.rs ~650L The GObject side of the canvas widget: its callbacks, the snapshot
 canvas/input.rs ~500L Pointer input: press, motion and release of pen, mouse
@@ -79,7 +79,7 @@ dock/panel.rs ~950L The dock's panel: its controls (tool, size, opacity, colour)
 effects_ui/fields.rs ~400L The effect bar's settings: one widget per setting (`Field`), built
 effects_ui/layout.rs ~150L Where the settings sit in the bar: the spots they keep, the cell width
 effects_ui/mod.rs ~550L The effect bar: where an effect's settings are set, over the canvas
-effects_ui/session.rs ~300L One effect being set up (`Session`): the live preview on a worker
+effects_ui/session.rs ~400L One effect being set up (`Session`): the live preview on a worker
 main.rs ~100L App entry and the list of every shortcut (the window and its wiring
 names.rs ~150L Random three-word drawing names ("quiet-amber-fox"), so a drawing
 no_wheel.rs ~50L The scroll wheel never changes a value: sliders and number fields
@@ -119,6 +119,7 @@ wet/paint.rs ~200L The paint the brush carries, the parts decided on the CPU for
 wet/tests.rs ~750L Tests of the wet engine (on the GPU: they need a compute device
 ### inku-compositor (crates/inku-compositor/src/) gtk: The GPU canvas compositor: every visible tile of every layer drawn into dmabuf images GTK shows, with the floating transform, the canvas shape and the selection overlay. Uses inku-brush, inku-core, inku-diag, inku-doc, inku-gpu, inku-mip
 atlas.rs ~550L The tile atlases: pages of texture array layers, one family per mip
+flat.rs ~250L A layer as one flat picture on the device, for the effects
 frame.rs ~600L A frame: the tiles, the floating transform and the canvas shape
 lib.rs ~400L The GPU canvas compositor: every visible tile of every layer is drawn
 merge.rs ~500L The layer merge: the visible layers of a tile position stacked into one
@@ -126,7 +127,7 @@ reduce.rs ~250L Work on resident tiles GPU to GPU: reducing a zoom level
 selection.rs ~600L The selection overlay, drawn by a shader: the glint over what
 target.rs ~600L The images GTK shows: dmabuf-exportable Vulkan images allocated
 testing.rs ~50L For tests, here and in the crates above (the `testing` feature): a GPU
-tests.rs ~1000L Tests of the GPU canvas, and the shared test canvas other modules'
+tests.rs ~1050L Tests of the GPU canvas, and the shared test canvas other modules'
 ### inku-core (crates/inku-core/src/): The plain maths everything stands on: pixels, rectangles and rasters, transforms, the view, colour conversions, the CPU pool
 calc.rs ~150L A tiny calculator for number fields (as in Krita): type `1024*2`
 color_math.rs ~100L UI-independent colour conversion routines shared by the document engine
@@ -174,10 +175,10 @@ dither.rs ~650L Dithering: quantising to levels or a palette, error diffusion
 erosion.rs ~100L Erosion and dilation: each pass takes the darkest or lightest (or most
 filters.rs ~150L Filters: sharpen, noise, vignette, emboss, glow, RGB shift, glitch
 gpu_fx/colour_tests.rs ~300L Tests of the perceptual colour effects (`colour.wgsl`) and Pixelate
-gpu_fx/golden.rs ~200L The layer effects' reference: what the GPU drew, kept as one hash per
-gpu_fx/mod.rs ~600L Layer effects on the GPU: where every effect runs, except the few
+gpu_fx/golden.rs ~250L The layer effects' reference: what the GPU drew, kept as one hash per
+gpu_fx/mod.rs ~700L Layer effects on the GPU: where every effect runs, except the few
 gpu_fx/only.rs ~350L The effects written for the GPU alone (`EffectKind::gpu_only`; their
-gpu_fx/passes.rs ~650L The GPU passes of each effect family (blur chains, pointwise
+gpu_fx/passes.rs ~600L The GPU passes of each effect family (blur chains, pointwise
 gpu_fx/pipelines.rs ~300L The effect shaders assembled from their WGSL fragments, their compute
 gpu_fx/tests.rs ~300L Tests of the GPU effects beyond their reference hashes (`golden`)
 gpu_only.rs ~100L The settings of the effects written for the GPU alone (`gpu_fx::only`)
@@ -194,7 +195,7 @@ walker.rs ~200L The line walker: runs a line-by-line effect (sorting, gravity) a
 flight.rs ~450L The GPU flight recorder: every submit to the shared queue goes through
 lib.rs ~250L The shared compute device: one wgpu device and queue for the whole app
 lost.rs ~150L A lost device, and waiting on the GPU without hanging
-util.rs ~50L Small wgpu builders shared by every GPU module: a compute pipeline
+util.rs ~100L Small wgpu builders shared by every GPU module: a compute pipeline
 ### inku-mip (crates/inku-mip/src/): Zoomed-out tile pictures: the Lanczos3 and nearest mip filters on the GPU, and their exact CPU reference. Uses inku-core, inku-diag, inku-doc, inku-gpu
 cpu.rs ~150L The mip filters on the CPU: the exact reference of the GPU's
 lib.rs ~650L The canvas mip filters: zoomed-out tiles reduced by a separable
@@ -202,10 +203,11 @@ lib.rs ~650L The canvas mip filters: zoomed-out tiles reduced by a separable
 gpu.rs ~450L The cache on the GPU canvas: starting it, brush strokes applied
 lib.rs ~400L GTK/GDK presentation resources for document tiles
 mip.rs ~150L The mip maths on the CPU: which zoom level a view wants and prefetches
+preview.rs ~150L Effect previews on the GPU canvas: an effect worked out on the device
 projection.rs ~1100L The projection, what the GPU canvas shows: the visible layers merged
 residency.rs ~400L Full residency on the GPU canvas: when the whole document fits a share
-sources.rs ~150L The layers' sources on the GPU canvas: each layer's own tiles, without
-tests.rs ~800L Tests of the tile cache: mips, residency, the worker and the GPU path
+sources.rs ~200L The layers' sources on the GPU canvas: each layer's own tiles, without
+tests.rs ~900L Tests of the tile cache: mips, residency, the worker and the GPU path
 verify.rs ~200L Checks for the benchmark and tests: read the GPU's sources, tiles
 visible.rs ~650L Each frame's tiles: what the view wants, what is ready, what is built
 worker.rs ~400L The mip worker: a thread that builds a zoom level's tile pictures

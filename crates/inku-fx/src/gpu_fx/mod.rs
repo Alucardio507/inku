@@ -21,6 +21,8 @@
 //!
 //! `try_run` hands the pixels back (`Err`) whenever the GPU cannot or should not do the job (not
 //! ready, a setting only the CPU does, buffer limits, out of memory, any validation problem).
+//! `run_on_device` runs the same passes on pixels already on the device (the GPU canvas's
+//! previews) and leaves the result there; the few effects planned from the pixels decline.
 //! Nothing here ever panics on a device error: every submission sits inside error scopes. The
 //! reference for what each effect draws is `golden` (hashes of the GPU's pictures).
 //!
@@ -103,7 +105,7 @@ struct MapPlan {
 /// The result is written over `px` itself (its pages are already in memory: a fresh 64 MB
 /// vector cost more page faults than the whole GPU run). `Err` hands `px` back unchanged.
 pub(crate) fn try_run(kind: EffectKind, p: &Params, w: usize, h: usize, mut px: Vec<u32>) -> Result<Vec<u32>, Vec<u32>> {
-    let Some((staging, readback)) = run_mapped(kind, p, w, h, &px) else { return Err(px) };
+    let Some((Io::Cpu { st: staging, .. }, readback)) = run_mapped(kind, p, w, h, Src::Pixels(&px)) else { return Err(px) };
     let copied = match readback.slice(..staging.bytes).get_mapped_range() {
         Ok(view) => {
             px.copy_from_slice(bytemuck::cast_slice(&view));
@@ -122,7 +124,7 @@ pub(crate) fn try_run(kind: EffectKind, p: &Params, w: usize, h: usize, mut px: 
 
 /// The host-visible buffers a run moves the pixels through, kept for the next run of the same
 /// size (a slider being dragged): new ones cost page faults on every run, a few ms per 64 MB.
-struct Staging {
+pub(super) struct Staging {
     upload: wgpu::Buffer,
     readback: wgpu::Buffer,
     bytes: u64,
@@ -151,6 +153,67 @@ pub fn release_staging() {
     STAGING.lock().unwrap_or_else(|e| e.into_inner()).take();
 }
 
+/// Where an effect's pixels come from: the CPU (uploaded through staging buffers, the result
+/// read back) or a device buffer of `w * h` pixels (left as it is; the result stays on the
+/// device: `run_on_device`).
+#[derive(Clone, Copy)]
+enum Src<'a> {
+    Pixels(&'a [u32]),
+    Device(&'a wgpu::Buffer),
+}
+
+impl<'a> Src<'a> {
+    fn io(self, device: &wgpu::Device, bytes: u64) -> Io<'a> {
+        match self {
+            Src::Pixels(px) => Io::Cpu { px, st: staging(device, bytes) },
+            Src::Device(input) => Io::Device { input },
+        }
+    }
+}
+
+/// A run's input and output (see `Src`): each family's runner loads its first buffer with
+/// `load` and ends with `finish`.
+pub(super) enum Io<'a> {
+    Cpu { px: &'a [u32], st: Staging },
+    Device { input: &'a wgpu::Buffer },
+}
+
+impl Io<'_> {
+    /// Encode the input's copy into `target` (from offset 0, the layer's bytes).
+    pub(super) fn load(&self, context: &GpuContext, encoder: &mut wgpu::CommandEncoder, target: &wgpu::Buffer) -> Option<()> {
+        match self {
+            Io::Cpu { px, st } => upload(context, st, px, encoder, target),
+            Io::Device { input } => {
+                copy_in_pieces(encoder, input, target, input.size().min(target.size()));
+                Some(())
+            }
+        }
+    }
+
+    /// Submit the run, the result in `source` (`bytes` of it): read back into the mapped
+    /// staging buffer, or (a device input) left where it is and returned.
+    pub(super) fn finish(&self, context: &GpuContext, encoder: wgpu::CommandEncoder, source: &wgpu::Buffer, bytes: u64) -> Option<wgpu::Buffer> {
+        match self {
+            Io::Cpu { st, .. } => read_back(context, encoder, source, bytes, st.readback.clone()),
+            Io::Device { .. } => {
+                context.submit("fx on device", [encoder.finish()]);
+                Some(source.clone())
+            }
+        }
+    }
+}
+
+/// Run `kind` on the `w * h` premultiplied pixels in `input` (a device buffer of the shared
+/// context, `STORAGE | COPY_SRC`, left unchanged) and return the buffer holding the result, on
+/// the device: nothing goes through the CPU. Waits until the GPU has finished it (call it off
+/// the UI thread). `None` when the GPU does not do it here (a setting only the CPU does, one
+/// planned from the pixels, limits, a device error): run it on pixels instead.
+pub fn run_on_device(kind: EffectKind, p: &Params, w: usize, h: usize, input: &wgpu::Buffer) -> Option<wgpu::Buffer> {
+    let (_, result) = run_mapped(kind, p, w, h, Src::Device(input))?;
+    let context = gpu::shared_context()?;
+    context.wait(None, None).then_some(result)
+}
+
 /// Copy `px` into the staging upload buffer (mapping it waits for nothing: the run that used it
 /// last has finished) and encode its copy into `target`.
 fn upload(context: &GpuContext, st: &Staging, px: &[u32], encoder: &mut wgpu::CommandEncoder, target: &wgpu::Buffer) -> Option<()> {
@@ -169,13 +232,20 @@ fn upload(context: &GpuContext, st: &Staging, px: &[u32], encoder: &mut wgpu::Co
     Some(())
 }
 
-/// Run the GPU path up to a mapped readback buffer holding the result (checked for device
-/// errors before anything is copied out of it); `None`: the GPU does not do it.
-fn run_mapped(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> Option<(Staging, wgpu::Buffer)> {
+/// Run the GPU path from `src` up to the buffer holding the result (checked for device errors
+/// before anything is read from it): a mapped readback buffer for pixels from the CPU, a device
+/// buffer for a device input. `None`: the GPU does not do it.
+fn run_mapped<'a>(kind: EffectKind, p: &Params, w: usize, h: usize, src: Src<'a>) -> Option<(Io<'a>, wgpu::Buffer)> {
     let count = w.checked_mul(h)?;
-    if count == 0 || px.len() != count || u32::try_from(w).is_err() || u32::try_from(h).is_err() {
+    if count == 0 || u32::try_from(w).is_err() || u32::try_from(h).is_err() {
         return None;
     }
+    let px = match src {
+        Src::Pixels(px) if px.len() == count => px,
+        Src::Pixels(_) => return None,
+        Src::Device(input) if input.size() >= count as u64 * 4 => &[],
+        Src::Device(_) => return None,
+    };
     let plan = plan_for(kind, p, w, h, px)?;
     let context = gpu::shared_context()?;
     let pipelines = pipelines(&context)?;
@@ -190,9 +260,9 @@ fn run_mapped(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> O
                 return None;
             }
             {
-                let st = staging(&context.device, (count * 4) as u64);
-                let readback = guarded(&context.device, || run_blur(&context, pl, w, h, px, &st, &radii, rows, columns))?;
-                Some((st, readback))
+                let io = src.io(&context.device, (count * 4) as u64);
+                let readback = guarded(&context.device, || run_blur(&context, pl, w, h, &io, &radii, rows, columns))?;
+                Some((io, readback))
             }
         }
         Plan::Point { fx, lut } => {
@@ -201,9 +271,9 @@ fn run_mapped(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> O
                 return None;
             }
             {
-                let st = staging(&context.device, (count * 4) as u64);
-                let readback = guarded(&context.device, || run_point(&context, pl, w, h, px, &st, fx, lut.as_deref()))?;
-                Some((st, readback))
+                let io = src.io(&context.device, (count * 4) as u64);
+                let readback = guarded(&context.device, || run_point(&context, pl, w, h, &io, fx, lut.as_deref()))?;
+                Some((io, readback))
             }
         }
         Plan::Neigh { pre, pre_f, radii, post } => {
@@ -213,9 +283,9 @@ fn run_mapped(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> O
                 return None;
             }
             {
-                let st = staging(&context.device, (count * 4) as u64);
-                let readback = guarded(&context.device, || run_neigh(&context, pl, w, h, px, &st, pre, pre_f, radii.as_deref(), post))?;
-                Some((st, readback))
+                let io = src.io(&context.device, (count * 4) as u64);
+                let readback = guarded(&context.device, || run_neigh(&context, pl, w, h, &io, pre, pre_f, radii.as_deref(), post))?;
+                Some((io, readback))
             }
         }
         Plan::Erosion(passes, rough, strength) => {
@@ -223,9 +293,9 @@ fn run_mapped(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> O
             if bytes > binding_limit || bytes.checked_mul(4)? > MAX_TOTAL_BYTES || passes.len() > 4096 {
                 return None;
             }
-            let st = staging(&context.device, bytes);
-            let readback = guarded(&context.device, || run_erosion(&context, pl, w, h, px, &st, &passes, rough, strength))?;
-            Some((st, readback))
+            let io = src.io(&context.device, bytes);
+            let readback = guarded(&context.device, || run_erosion(&context, pl, w, h, &io, &passes, rough, strength))?;
+            Some((io, readback))
         }
         Plan::Sort(plan) => {
             let bytes = (count as u64).checked_mul(4)?;
@@ -238,27 +308,27 @@ fn run_mapped(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> O
             {
                 return None;
             }
-            let st = staging(&context.device, bytes);
-            let readback = guarded(&context.device, || run_sort(&context, pl, w, h, px, &st, &plan))?;
-            Some((st, readback))
+            let io = src.io(&context.device, bytes);
+            let readback = guarded(&context.device, || run_sort(&context, pl, w, h, &io, &plan))?;
+            Some((io, readback))
         }
         Plan::Dither(plan) => {
             let bytes = (count as u64).checked_mul(4)?;
             if bytes > binding_limit || bytes.checked_mul(4)? > MAX_TOTAL_BYTES {
                 return None;
             }
-            let st = staging(&context.device, bytes);
-            let readback = guarded(&context.device, || run_dither(&context, pl, w, h, px, &st, &plan))?;
-            Some((st, readback))
+            let io = src.io(&context.device, bytes);
+            let readback = guarded(&context.device, || run_dither(&context, pl, w, h, &io, &plan))?;
+            Some((io, readback))
         }
         Plan::Gravity(plan) => {
             let bytes = (count as u64).checked_mul(4)?;
             if plan.layout.lines.len() > 65_535 || bytes > binding_limit || bytes.checked_mul(4)? > MAX_TOTAL_BYTES {
                 return None;
             }
-            let st = staging(&context.device, bytes);
-            let readback = guarded(&context.device, || run_gravity(&context, pl, w, h, px, &st, &plan))?;
-            Some((st, readback))
+            let io = src.io(&context.device, bytes);
+            let readback = guarded(&context.device, || run_gravity(&context, pl, w, h, &io, &plan))?;
+            Some((io, readback))
         }
         Plan::Map(plan) => {
             let bytes = (count as u64).checked_mul(4)?;
@@ -268,18 +338,18 @@ fn run_mapped(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> O
             {
                 return None;
             }
-            let st = staging(&context.device, bytes);
-            let readback = guarded(&context.device, || run_map(&context, pl, w, h, px, &st, &plan))?;
-            Some((st, readback))
+            let io = src.io(&context.device, bytes);
+            let readback = guarded(&context.device, || run_map(&context, pl, w, h, &io, &plan))?;
+            Some((io, readback))
         }
         Plan::Ascii(plan) => {
             let bytes = (count as u64).checked_mul(4)?;
             if bytes > binding_limit || bytes.checked_mul(3)? > MAX_TOTAL_BYTES {
                 return None;
             }
-            let st = staging(&context.device, bytes);
-            let readback = guarded(&context.device, || run_ascii(&context, pl, w, h, px, &st, &plan))?;
-            Some((st, readback))
+            let io = src.io(&context.device, bytes);
+            let readback = guarded(&context.device, || run_ascii(&context, pl, w, h, &io, &plan))?;
+            Some((io, readback))
         }
         Plan::Only(plan) => {
             let bytes = (count as u64).checked_mul(4)?;
@@ -288,18 +358,18 @@ fn run_mapped(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> O
             if mips > binding_limit || cells > binding_limit || device_bytes(plan.pass, w, h) > MAX_TOTAL_BYTES {
                 return None;
             }
-            let st = staging(&context.device, bytes);
-            let readback = guarded(&context.device, || run_only(&context, pl, w, h, px, &st, &plan))?;
-            Some((st, readback))
+            let io = src.io(&context.device, bytes);
+            let readback = guarded(&context.device, || run_only(&context, pl, w, h, &io, &plan))?;
+            Some((io, readback))
         }
         Plan::Gather { ga, table } => {
             let bytes = (count as u64).checked_mul(4)?;
             if bytes > binding_limit || bytes.checked_mul(4)? > MAX_TOTAL_BYTES {
                 return None;
             }
-            let st = staging(&context.device, bytes);
-            let readback = guarded(&context.device, || run_gather(&context, pl, w, h, px, &st, ga, &table))?;
-            Some((st, readback))
+            let io = src.io(&context.device, bytes);
+            let readback = guarded(&context.device, || run_gather(&context, pl, w, h, &io, ga, &table))?;
+            Some((io, readback))
         }
     }
 }
@@ -444,6 +514,9 @@ fn plan_for(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> Opt
             })
         }
         EffectKind::Palette => {
+            if px.is_empty() && !(1..=7).contains(&p.index("palette")) {
+                return None; // (an adaptive palette's colours are picked from the pixels, on the CPU)
+            }
             let colours = crate::palette_colours(p, px);
             let mut lut = crate::bayer_matrix(4);
             lut.extend(colours.iter().flatten());

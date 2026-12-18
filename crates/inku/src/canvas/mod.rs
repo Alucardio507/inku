@@ -47,6 +47,7 @@ mod clipboard;
 mod selection;
 mod scene;
 mod effect;
+pub use self::effect::EffectAside;
 mod layers;
 mod document;
 mod camera;
@@ -221,6 +222,9 @@ pub(crate) struct State {
     /// it together): what its previews are put together against (`doc::PreviewBase`), on the
     /// effect's worker thread.
     effect_bases: Vec<(u64, std::sync::Arc<inku_doc::PreviewBase>)>,
+    /// The newest effect result shown from the GPU per layer (see `effect_show_gpu`): read back
+    /// if it is kept without a result on the CPU.
+    effect_gpu: Vec<(u64, wgpu::Buffer)>,
     /// The centre of the effect being set up, as fractions (0..=1) of the canvas's width and
     /// height, for effects that have one: a handle shows there and the pen or mouse moves it.
     effect_centre: Option<(f64, f64)>,
@@ -323,6 +327,7 @@ impl State {
             transform: None,
             effect_active: false,
             effect_bases: Vec::new(),
+            effect_gpu: Vec::new(),
             effect_centre: None,
             centre_moved: None,
             clip: None,

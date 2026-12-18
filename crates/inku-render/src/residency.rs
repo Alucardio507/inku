@@ -245,7 +245,9 @@ impl TileTextureCache {
         // uploaded, so its levels are reduced GPU to GPU like the projection's. (Ahead ones are
         // newer than the document.)
         let need = |this: &Self, stack: &LayerStack, layer_index: usize, tx: i32, ty: i32| -> Option<Fill> {
-            if stack.layer_hidden(layer_index) {
+            // (A layer showing an effect preview is built from it as it is shown, never filled
+            // from the document.)
+            if stack.layer_hidden(layer_index) || this.previewed(stack, layer_index) {
                 return None;
             }
             if !this.segments.contains(&Segment::Layer(layer_index)) {

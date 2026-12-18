@@ -52,7 +52,8 @@
 //! Files: the compositor and its setup here; `target` (the shared images and their fences),
 //! `atlas` (tile slots, uploads, readback), `frame` (compositing a frame), `reduce` (GPU-to-GPU
 //! work on resident tiles), `merge` (the layers of a tile position stacked into one picture),
-//! `selection` (the selection overlay shader).
+//! `flat` (a layer as one flat picture, for the effects), `selection` (the selection overlay
+//! shader).
 
 use inku_gpu::GpuContext;
 use inku_gpu::util::{sampler_entry, storage_entry, texture_entry, uniform_entry};
@@ -70,6 +71,7 @@ mod target;
 mod atlas;
 mod reduce;
 mod merge;
+mod flat;
 mod frame;
 mod selection;
 #[cfg(test)]
@@ -136,6 +138,9 @@ pub struct GpuCanvas {
     /// The layer merge (see `merge`), made on first use (`merge_failed`: it cannot be).
     merge: Option<merge::Merge>,
     merge_failed: bool,
+    /// Layers as flat pictures for the effects (see `flat`), made on first use.
+    flat: Option<flat::Flat>,
+    flat_failed: bool,
     /// Commands recorded but not sent yet (the layer merge's, `merge_pending`): they go first in
     /// the canvas's next submit (`submit`, the reduce's, the frame's), so a merge costs no submit
     /// of its own (each is about 0.1 ms of the UI thread). A queue write (`write_texture`,
@@ -383,6 +388,8 @@ impl GpuCanvas {
             overlay_failed: false,
             merge: None,
             merge_failed: false,
+            flat: None,
+            flat_failed: false,
             pending: Vec::new(),
             merge_pending: false,
         })

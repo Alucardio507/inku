@@ -253,7 +253,7 @@ impl TileTextureCache {
             for ty in ry0..=ry1 {
                 for tx in rx0..=rx1 {
                     let in_view = (tx0..=tx1).contains(&tx) && (ty0..=ty1).contains(&ty);
-                    let Some(meta) = stack.tile_render_metadata(layer_index, tx, ty) else { continue };
+                    let Some(meta) = self.layer_meta(stack, layer_index, tx, ty) else { continue };
                     let key = TileKey {
                         document_id: meta.document_id,
                         layer_id: meta.layer_id,

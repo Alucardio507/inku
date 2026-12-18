@@ -82,6 +82,7 @@ fn add_style() {
 mod fields;
 mod layout;
 mod session;
+pub(crate) use self::session::GPU_PREVIEW_IDLE;
 
 use fields::*;
 use layout::*;
@@ -358,6 +359,9 @@ fn open_inner(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64,
         shown: Cell::new(u64::MAX),
         running: Cell::new(false),
         held: RefCell::new(None),
+        inputs: RefCell::new(None),
+        next_at: Cell::new(None),
+        waiting: Cell::new(false),
         cancel_token: RefCell::new(None),
         pending_finish: Cell::new(false),
         pending_keep: Cell::new(false),
