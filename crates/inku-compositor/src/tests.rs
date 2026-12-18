@@ -735,13 +735,14 @@ fn error_scope_cost() {
     }
 }
 
-/// The layer merge is the CPU's flattening, byte for byte: translucent layers at several
-/// opacities and a layer with no picture at a position, over whole pictures and over part of
-/// one (the rest left as it was).
+/// The layer merge is the CPU's flattening, byte for byte, read from the layers' sources: tiles
+/// in slots, one-colour tiles and blank ones, translucent layers at several opacities, the
+/// canvas's edge repeated outward (a canvas that ends inside its last tiles), over whole
+/// pictures and over part of one (the rest left as it was).
 #[test]
 fn layer_merge_matches_the_cpu_flattening() {
     use inku_core::raster::IRect;
-    use inku_doc::BUF;
+    use inku_doc::{BUF, GUTTER, TILE};
     let Some((mut canvas, _gtk)) = test_canvas() else { return };
     assert!(canvas.can_merge(), "the layer merge's pipelines failed (see the log)");
     let mut seed = 0x9E37_79B9_7F4A_7C15u64;
@@ -757,35 +758,66 @@ fn layer_merge_matches_the_cpu_flattening() {
         let c = |k: u32| ((r >> (8 + 8 * k)) & 255) as u32 * a / 255;
         c(0) | c(1) << 8 | c(2) << 16 | a << 24
     };
-    let n = (BUF * BUF) as usize;
-    // Per position (three of them), bottom to top: the layer's opacity and picture (None: none).
-    let mut stacks: Vec<Vec<(f64, Option<Vec<u32>>)>> = Vec::new();
-    for missing in [None, Some(1usize), Some(0)] {
-        let stack = [(1.0, true), (0.6, false), (1.0, false), (0.37, false)]
-            .iter()
-            .enumerate()
-            .map(|(i, &(opacity, opaque))| (opacity, (Some(i) != missing).then(|| (0..n).map(|_| pixel(opaque)).collect::<Vec<u32>>())))
-            .collect();
-        stacks.push(stack);
+    // A 3 x 2 grid, the canvas ending inside its last column and row.
+    let (gw, gh) = (3i32, 2i32);
+    let size = (2 * TILE + 90, TILE + 30);
+    let n = (TILE * TILE) as usize;
+    // Per layer (bottom to top): its opacity, and per tile what it holds.
+    enum Held {
+        Blank,
+        Colour(u32),
+        Pixels(Vec<u32>),
     }
-    let slots: Vec<Vec<Option<Rc<GpuSlot>>>> = stacks
+    let kinds = [(1.0, true), (0.6, false), (1.0, false), (0.37, false)];
+    let layers: Vec<(f64, Vec<Held>)> = kinds
         .iter()
-        .map(|stack| {
-            stack
+        .enumerate()
+        .map(|(l, &(opacity, opaque))| {
+            let tiles = (0..gw * gh)
+                .map(|t| match (l + t as usize) % 4 {
+                    0 if l > 0 => Held::Blank,
+                    1 => Held::Colour(pixel(opaque)),
+                    _ => Held::Pixels((0..n).map(|_| pixel(opaque)).collect()),
+                })
+                .collect();
+            (opacity, tiles)
+        })
+        .collect();
+    let slots: Vec<Vec<Option<Rc<GpuSlot>>>> = layers
+        .iter()
+        .map(|(_, tiles)| {
+            tiles
                 .iter()
-                .map(|(_, picture)| {
-                    let picture = picture.as_ref()?;
-                    let slot = canvas.alloc(0).unwrap();
-                    canvas.upload(&slot, inku_doc::as_bytes(picture), None);
-                    Some(slot)
+                .map(|held| match held {
+                    Held::Pixels(p) => {
+                        let slot = canvas.alloc_source().unwrap();
+                        canvas.upload(&slot, inku_doc::as_bytes(p), None);
+                        Some(slot)
+                    }
+                    _ => None,
                 })
                 .collect()
         })
         .collect();
+    // The pixel of a layer the picture of tile (tx, ty) shows at canvas (x, y): an edge tile's
+    // picture repeats the canvas's edge outward (`doc::picture_clamp`), the others show what
+    // is there.
+    let at = |held: &[Held], (tx, ty): (i32, i32), x: i32, y: i32| {
+        let x = if tx == 0 { x.max(0) } else { x };
+        let y = if ty == 0 { y.max(0) } else { y };
+        let x = if tx == gw - 1 { x.min(size.0 - 1) } else { x };
+        let y = if ty == gh - 1 { y.min(size.1 - 1) } else { y };
+        match &held[((y / TILE) * gw + x / TILE) as usize] {
+            Held::Blank => 0,
+            Held::Colour(c) => *c,
+            Held::Pixels(p) => p[((y % TILE) * TILE + x % TILE) as usize],
+        }
+    };
     let whole = IRect { x0: 0, y0: 0, x1: BUF, y1: BUF };
     let part = IRect { x0: 40, y0: 100, x1: 230, y1: 300 };
-    let cases = [(0, whole), (1, whole), (2, part)];
-    let junk: Vec<u32> = vec![0x8040_2010; n];
+    let mut cases: Vec<((i32, i32), IRect)> = (0..gh).flat_map(|ty| (0..gw).map(move |tx| ((tx, ty), whole))).collect();
+    cases.push(((1, 1), part));
+    let junk: Vec<u32> = vec![0x8040_2010; (BUF * BUF) as usize];
     let targets: Vec<Rc<GpuSlot>> = cases
         .iter()
         .map(|_| {
@@ -797,18 +829,33 @@ fn layer_merge_matches_the_cpu_flattening() {
     let jobs: Vec<MergeJob<'_>> = cases
         .iter()
         .zip(&targets)
-        .map(|(&(at, region), target)| MergeJob {
+        .map(|(&((tx, ty), region), target)| MergeJob {
             target,
+            tile: (tx, ty),
             region,
-            layers: stacks[at]
+            layers: layers
                 .iter()
-                .zip(&slots[at])
-                .filter_map(|((opacity, _), slot)| Some(MergeLayer { opacity: *opacity, picture: slot.as_deref()? }))
+                .zip(&slots)
+                .map(|((opacity, held), slots)| MergeLayer {
+                    opacity: *opacity,
+                    sources: std::array::from_fn(|k| {
+                        let (nx, ny) = (tx + k as i32 % 3 - 1, ty + k as i32 / 3 - 1);
+                        if nx < 0 || ny < 0 || nx >= gw || ny >= gh {
+                            return MergeSource::Blank;
+                        }
+                        let i = (ny * gw + nx) as usize;
+                        match (&held[i], &slots[i]) {
+                            (Held::Colour(c), _) => MergeSource::Colour(*c),
+                            (_, Some(slot)) => MergeSource::Slot(slot),
+                            _ => MergeSource::Blank,
+                        }
+                    }),
+                })
                 .collect(),
         })
         .collect();
-    assert!(canvas.merge_layers(&jobs));
-    for (&(at, region), target) in cases.iter().zip(&targets) {
+    assert!(canvas.merge_layers(&jobs, size));
+    for (&((tx, ty), region), target) in cases.iter().zip(&targets) {
         let got = canvas.read_slot(target).unwrap();
         let mut bad = 0;
         let mut first = None;
@@ -818,10 +865,8 @@ fn layer_merge_matches_the_cpu_flattening() {
                 let inside = x >= region.x0 && x < region.x1 && y >= region.y0 && y < region.y1;
                 let expect = if inside {
                     let mut sum = [0u32; 4];
-                    for (opacity, picture) in &stacks[at] {
-                        if let Some(picture) = picture {
-                            inku_doc::layer_over(&mut sum, picture[i], *opacity);
-                        }
+                    for (opacity, held) in &layers {
+                        inku_doc::layer_over(&mut sum, at(held, (tx, ty), tx * TILE - GUTTER + x, ty * TILE - GUTTER + y), *opacity);
                     }
                     u32::from_ne_bytes(sum.map(|c| c as u8))
                 } else {
@@ -834,7 +879,7 @@ fn layer_merge_matches_the_cpu_flattening() {
                 }
             }
         }
-        assert_eq!(bad, 0, "position {at}: {bad} texels differ, first {first:?}");
+        assert_eq!(bad, 0, "position {tx},{ty} {region:?}: {bad} texels differ, first {first:?}");
     }
 }
 
@@ -848,11 +893,11 @@ fn layer_merge_cost() {
     use inku_doc::BUF;
     let Some((mut canvas, _gtk)) = test_canvas() else { return };
     assert!(canvas.can_merge());
-    let picture: Vec<u32> = (0..(BUF * BUF) as u32).map(|i| (i.wrapping_mul(2654435761) & 0x7F7F_7F7F) | 0x8000_0000).collect();
+    let picture: Vec<u32> = (0..(inku_doc::TILE * inku_doc::TILE) as u32).map(|i| (i.wrapping_mul(2654435761) & 0x7F7F_7F7F) | 0x8000_0000).collect();
     let tiles = 64;
     let sources: Vec<Rc<GpuSlot>> = (0..32)
         .map(|_| {
-            let slot = canvas.alloc(0).unwrap();
+            let slot = canvas.alloc_source().unwrap();
             canvas.upload(&slot, inku_doc::as_bytes(&picture), None);
             slot
         })
@@ -870,24 +915,25 @@ fn layer_merge_cost() {
                 .iter()
                 .map(|target| MergeJob {
                     target,
+                    tile: (1, 1),
                     region,
                     layers: (0..layers)
-                        .map(|l| MergeLayer { opacity: if l % 3 == 1 { 0.5 } else { 1.0 }, picture: &sources[l] })
+                        .map(|l| MergeLayer { opacity: if l % 3 == 1 { 0.5 } else { 1.0 }, sources: [MergeSource::Slot(&sources[l]); 9] })
                         .collect(),
                 })
                 .collect();
-            canvas.merge_layers(&jobs);
+            canvas.merge_layers(&jobs, (4096, 4096));
             wait(&canvas);
             let runs = 10;
             let t = std::time::Instant::now();
             for _ in 0..runs {
-                canvas.merge_layers(&jobs);
+                canvas.merge_layers(&jobs, (4096, 4096));
             }
             wait(&canvas);
             let merge_ms = t.elapsed().as_secs_f64() * 1e3 / runs as f64;
             let t = std::time::Instant::now();
             for _ in 0..runs {
-                canvas.merge_layers(&jobs);
+                canvas.merge_layers(&jobs, (4096, 4096));
                 canvas.reduce_resident(&reduced[..count], &targets[..count], 4, true);
             }
             wait(&canvas);
@@ -897,7 +943,7 @@ fn layer_merge_cost() {
     }
 }
 
-/// Brush scatter: each page gets every pixel near its tiles once, and nothing else, with the
+/// Brush scatter: each page gets every pixel of its tiles once, and nothing else, with the
 /// piece's offsets into its chunk's buffer.
 #[test]
 fn scatter_pieces_cover_each_page_exactly_once() {
@@ -925,16 +971,9 @@ fn scatter_pieces_cover_each_page_exactly_once() {
         }
         for y in rect.y0..rect.y1 {
             for x in rect.x0..rect.x1 {
-                let (tx, ty) = (x / TILE, y / TILE);
-                let near = (ty - 1..=ty + 1).any(|ny| {
-                    (tx - 1..=tx + 1).any(|nx| {
-                        (0..5).contains(&ny) && (0..6).contains(&nx) && {
-                            let code = table[(ny * 6 + nx) as usize];
-                            code != NO_SLOT && code >> 16 == page
-                        }
-                    })
-                });
-                assert_eq!(covered[(y - rect.y0) as usize * w + (x - rect.x0) as usize], u8::from(near), "page {page} at {x},{y}");
+                let code = table[((y / TILE) * 6 + x / TILE) as usize];
+                let mine = code != NO_SLOT && code >> 16 == page;
+                assert_eq!(covered[(y - rect.y0) as usize * w + (x - rect.x0) as usize], u8::from(mine), "page {page} at {x},{y}");
             }
         }
     }

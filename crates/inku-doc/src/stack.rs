@@ -230,6 +230,17 @@ impl LayerStack {
             .sum()
     }
 
+    /// The tiles of visible layers the GPU canvas keeps in a slot as sources (see
+    /// `LayerSource`): those with pixels, less shared one-colour ones (kept as their colour).
+    pub fn source_tile_count(&self) -> usize {
+        let shared = shared_addresses();
+        self.layers
+            .iter()
+            .filter(|layer| layer.visible)
+            .map(|layer| layer.doc.tiles.iter().flatten().filter(|t| !shared.contains(&Arc::as_ptr(&t.pix))).count())
+            .sum()
+    }
+
     /// Where the document's memory is, for the diagnostic log: allocated tiles, how many are
     /// also held by a snapshot or copy-on-write, and the undo history.
     pub fn memory_split(&self) -> String {

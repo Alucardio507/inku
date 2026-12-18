@@ -55,6 +55,14 @@ pub struct TileRenderData {
     pub canvas_size: (i32, i32),
 }
 
+/// A layer's own tile as the GPU canvas keeps it (a layer *source*, no border): nothing, one
+/// colour everywhere (a shared one-colour tile: nothing to upload), or its pixels.
+pub enum LayerSource {
+    Blank,
+    Colour(u32),
+    Pixels(Arc<Vec<u32>>),
+}
+
 impl LayerStack {
     /// Changes only when layer membership/order/visibility metadata changes, not when pixels are
     /// painted. The renderer uses it to decide when the visible cache membership needs pruning.
@@ -118,6 +126,35 @@ impl LayerStack {
             tile_grid: (doc.tw, doc.th),
             canvas_size: (doc.w, doc.h),
         })
+    }
+
+    /// The source revision of a layer's tile (see `LayerSource`): changes whenever a pixel of
+    /// the tile itself does; 0 if it never had any. Hidden layers too; None outside the grid.
+    pub fn tile_source_revision(&self, layer_index: usize, tx: i32, ty: i32) -> Option<u64> {
+        let doc = &self.layers.get(layer_index)?.doc;
+        if tx < 0 || ty < 0 || tx >= doc.tw || ty >= doc.th {
+            return None;
+        }
+        Some(doc.render.get((ty * doc.tw + tx) as usize)?.own)
+    }
+
+    /// A layer's tile as a source, with its source revision (`tile_source_revision`).
+    pub fn tile_source(&self, layer_index: usize, tx: i32, ty: i32) -> Option<(u64, LayerSource)> {
+        let doc = &self.layers.get(layer_index)?.doc;
+        if tx < 0 || ty < 0 || tx >= doc.tw || ty >= doc.th {
+            return None;
+        }
+        let i = (ty * doc.tw + tx) as usize;
+        let own = doc.render.get(i)?.own;
+        let source = match doc.tiles[i].as_deref() {
+            None => LayerSource::Blank,
+            Some(tile) => match shared_colour(&tile.pix) {
+                Some(0) => LayerSource::Blank,
+                Some(colour) => LayerSource::Colour(colour),
+                None => LayerSource::Pixels(tile.pix.clone()),
+            },
+        };
+        Some((own, source))
     }
 
     /// Return renderer data and consume the accumulated damage rectangle. Damage is metadata

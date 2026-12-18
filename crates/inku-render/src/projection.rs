@@ -17,16 +17,17 @@
 //!
 //! How a projection picture is made:
 //!
-//! * On the GPU (`merge_projection`): from the layers' full-resolution pictures in the atlas,
-//!   uploaded first where they are not resident (they then stay, like any edited tile's), with
+//! * On the GPU (`merge_projection`): from the layers' sources in the atlas (each layer's own
+//!   tiles, no border; see `sources`), uploaded first where they are not current, with
 //!   `GpuCanvas::merge_layers`; zoomed out, the merged picture is reduced like a resident tile.
 //!   Everything in view goes this way, up to a budget per pass.
 //! * On the CPU (the worker; `JobPixels::Stack`): merged with `doc::layer_over` and reduced, for
 //!   what is built ahead (ring, the next level, stand-ins) when the document is not all
 //!   resident, and what is over the pass's budget. The two are byte for byte the same merge
 //!   (the compositor's tests compare them).
-//! * A GPU stroke paints the layers' resident pictures (ahead of the document); the projection
-//!   of each position it touched is merged again from them right away (`merge_painted`).
+//! * A GPU stroke paints the layers' sources (ahead of the document); the projection of each
+//!   position it touched is merged again from them right away (`merge_painted`), and a live
+//!   layer's own pictures there too.
 //!
 //! Live layers (`set_live_layers`): while a layer changes as a whole every frame (a floating
 //! transform, an effect preview), merging the stack again each frame would cost the layer count;
@@ -124,8 +125,11 @@ pub(super) fn segments(count: usize, live: &[usize]) -> Vec<Segment> {
 /// More waits for the next pass, shown meanwhile from another level.
 pub(super) const MERGE_LAYERS_PER_PASS: usize = 512;
 
-/// Layer pictures uploaded per pass for the merge, at most (as `GPU_SYNC_COLD_TILES`).
-pub(super) const INPUT_UPLOADS_PER_PASS: usize = GPU_SYNC_COLD_TILES;
+/// Layer sources uploaded per pass for the merge, at most: the bytes of `GPU_SYNC_COLD_TILES`
+/// full-resolution pictures (a source is a tile, a picture a tile and its border: 2.25 times
+/// that). Fewer, and a layer changed as a whole (an effect applied) was merged on the CPU
+/// meanwhile, its sources waiting for their uploads.
+pub(super) const INPUT_UPLOADS_PER_PASS: usize = GPU_SYNC_COLD_TILES * (doc::BUF * doc::BUF) as usize / (doc::TILE * doc::TILE) as usize;
 
 /// Group `k`'s metadata at a tile position (it merges `layers`): None where none of its visible
 /// layers shows anything.
@@ -352,13 +356,12 @@ impl TileTextureCache {
         }
     }
 
-    /// The layer pictures a group of `layers` is merged from at a position: (layer index,
-    /// opacity, its full-resolution key, its revision; None for a tile only a GPU stroke has
-    /// painted yet).
-    fn projection_inputs(&self, stack: &LayerStack, layers: std::ops::Range<usize>, tx: i32, ty: i32) -> Vec<(usize, f64, TileKey, Option<u64>)> {
+    /// The layers a group of `layers` is merged from at a position: (layer index, opacity,
+    /// layer id), those with anything to show there (by the document, or a GPU stroke painting
+    /// it).
+    fn projection_inputs(&self, stack: &LayerStack, layers: std::ops::Range<usize>, tx: i32, ty: i32) -> Vec<(usize, f64, u64)> {
         let (tw, _) = stack.tile_grid();
         let tile_index = (ty * tw + tx) as usize;
-        let document_id = stack.document_id();
         let mut inputs = Vec::new();
         for i in layers.start..layers.end.min(stack.layer_count()) {
             let opacity = stack.layer_opacity(i);
@@ -366,31 +369,52 @@ impl TileTextureCache {
                 continue;
             }
             let Some(layer_id) = stack.layer_id(i) else { continue };
-            let key0 = TileKey { document_id, layer_id, tile_index, mip_factor: 1, smooth: self.smooth, gpu_mips: false };
-            let meta = stack.tile_render_metadata(i, tx, ty);
-            if meta.is_none() && !self.is_ahead(&key0) {
+            if stack.tile_render_metadata(i, tx, ty).is_none() && !self.ahead.tiles.contains(&(layer_id, tile_index)) {
                 continue;
             }
-            inputs.push((i, opacity, key0, meta.map(|m| m.revision)));
+            inputs.push((i, opacity, layer_id));
         }
         inputs
     }
 
-    /// The resident slot of a layer picture if it is current (or ahead of the document).
-    fn current_input(&self, key0: &TileKey, revision: Option<u64>) -> Option<Rc<inku_compositor::GpuSlot>> {
-        match self.textures.get(key0) {
-            Some(CachedTexture { texture: TileTex::Gpu(slot), revision: have, .. }) if self.is_ahead(key0) || Some(*have) == revision => {
-                Some(slot.clone())
+    /// The sources around (tx, ty) of each layer in `layers` (index, opacity), in the grid: what
+    /// a merge of them there reads.
+    fn sources_around(stack: &LayerStack, layers: &[usize], tx: i32, ty: i32) -> Vec<(usize, i32, i32)> {
+        let (tw, th) = stack.tile_grid();
+        let mut at = Vec::with_capacity(layers.len() * 9);
+        for &i in layers {
+            for ny in (ty - 1).max(0)..=(ty + 1).min(th - 1) {
+                for nx in (tx - 1).max(0)..=(tx + 1).min(tw - 1) {
+                    at.push((i, nx, ny));
+                }
             }
-            _ => None,
         }
+        at
     }
 
-    /// Merge group `k` at `positions` at full resolution on the GPU, uploading the layer
-    /// pictures that are not resident first. Stops once `budget` (layer pictures merged) or
-    /// `uploads` runs out, after at least one position. Returns the positions merged; their
-    /// full-resolution picture is then current. `painted`: a GPU stroke's positions with what it
-    /// painted there; only that part is merged where the picture was current before.
+    /// Merge jobs' layers at (tx, ty): each layer's 3 x 3 sources (current ones), held.
+    fn merge_layers_at(&mut self, stack: &LayerStack, inputs: &[(usize, f64, u64)], tx: i32, ty: i32) -> Vec<(f64, [SourceRef; 9])> {
+        let (tw, th) = stack.tile_grid();
+        inputs
+            .iter()
+            .map(|&(_, opacity, layer_id)| {
+                let sources = std::array::from_fn(|k| {
+                    let (nx, ny) = (tx + k as i32 % 3 - 1, ty + k as i32 / 3 - 1);
+                    if nx < 0 || ny < 0 || nx >= tw || ny >= th {
+                        return SourceRef::Blank;
+                    }
+                    self.source_for_merge(layer_id, (ny * tw + nx) as usize)
+                });
+                (opacity, sources)
+            })
+            .collect()
+    }
+
+    /// Merge group `k` at `positions` at full resolution on the GPU, bringing the layers'
+    /// sources there up to date first. Stops once `budget` (layer pictures merged) or `uploads`
+    /// (sources uploaded) runs out, after at least one position. Returns the positions merged;
+    /// their full-resolution picture is then current. `painted`: a GPU stroke's positions with
+    /// what it painted there; only that part is merged where the picture was current before.
     pub(super) fn merge_projection(
         &mut self,
         stack: &mut LayerStack,
@@ -404,38 +428,22 @@ impl TileTextureCache {
         let group_id = group_layer_id(k);
         let document_id = stack.document_id();
         let (tw, _) = stack.tile_grid();
-        // Each position's inputs, and the uploads they need.
-        let mut planned: Vec<((i32, i32), Vec<(usize, f64, TileKey, Option<u64>)>)> = Vec::new();
-        let mut jobs: Vec<Job> = Vec::new();
+        let full = IRect { x0: 0, y0: 0, x1: doc::BUF, y1: doc::BUF };
+        type Layers = Vec<(f64, [SourceRef; 9])>;
+        let mut ready: Vec<((i32, i32), Option<Rc<inku_compositor::GpuSlot>>, IRect, Layers)> = Vec::new();
         for &(tx, ty) in positions {
             let inputs = self.projection_inputs(stack, group.clone(), tx, ty);
-            let missing: Vec<&(usize, f64, TileKey, Option<u64>)> =
-                inputs.iter().filter(|(_, _, key0, revision)| self.current_input(key0, *revision).is_none()).collect();
+            let around = Self::sources_around(stack, &inputs.iter().map(|i| i.0).collect::<Vec<_>>(), tx, ty);
+            let missing: Vec<(usize, i32, i32)> = around.into_iter().filter(|&(i, nx, ny)| !self.source_current(stack, i, nx, ny)).collect();
             let cost = inputs.len().max(1);
-            if !planned.is_empty() && (cost > *budget || missing.len() > *uploads) {
+            if !ready.is_empty() && (cost > *budget || missing.len() > *uploads) {
                 break;
             }
             *budget = budget.saturating_sub(cost);
-            *uploads = uploads.saturating_sub(missing.len());
-            let missing: Vec<(usize, TileKey, u64)> = missing.iter().filter_map(|&&(i, _, key0, revision)| Some((i, key0, revision?))).collect();
-            for (layer_index, key0, revision) in missing {
-                // (An existing copy is patched with just what changed; see `take_serial`.)
-                let take = self.textures.contains_key(&key0);
-                let want = Want { layer_index, tx, ty, key: key0, revision };
-                if let Some(job) = self.make_job(stack, &want, take) {
-                    jobs.push(job);
-                }
+            if !self.update_sources(stack, &missing, uploads) {
+                continue;
             }
-            planned.push(((tx, ty), inputs));
-        }
-        let _ = self.build_sync_on_gpu(jobs);
-        // The merge, for every position whose inputs are all current now.
-        let full = IRect { x0: 0, y0: 0, x1: doc::BUF, y1: doc::BUF };
-        type Layers = Vec<(f64, Rc<inku_compositor::GpuSlot>)>;
-        let mut ready: Vec<((i32, i32), Option<Rc<inku_compositor::GpuSlot>>, IRect, Layers)> = Vec::new();
-        for ((tx, ty), inputs) in planned {
-            let layers: Option<Layers> = inputs.iter().map(|(_, opacity, key0, revision)| Some((*opacity, self.current_input(key0, *revision)?))).collect();
-            let Some(layers) = layers else { continue };
+            let layers = self.merge_layers_at(stack, &inputs, tx, ty);
             let tile_index = (ty * tw + tx) as usize;
             let key0 = TileKey { document_id, layer_id: group_id, tile_index, mip_factor: 1, smooth: self.smooth, gpu_mips: false };
             let (target, was_current) = match self.textures.get(&key0) {
@@ -466,13 +474,17 @@ impl TileTextureCache {
         }
         let merges: Vec<inku_compositor::MergeJob<'_>> = done
             .iter()
-            .map(|(_, target, region, layers)| inku_compositor::MergeJob {
+            .map(|((tx, ty), target, region, layers)| inku_compositor::MergeJob {
                 target,
+                tile: (*tx, *ty),
                 region: *region,
-                layers: layers.iter().map(|(opacity, slot)| inku_compositor::MergeLayer { opacity: *opacity, picture: slot }).collect(),
+                layers: layers
+                    .iter()
+                    .map(|(opacity, sources)| inku_compositor::MergeLayer { opacity: *opacity, sources: std::array::from_fn(|k| sources[k].merge()) })
+                    .collect(),
             })
             .collect();
-        if merges.is_empty() || !gpu.merge_layers(&merges) {
+        if merges.is_empty() || !gpu.merge_layers(&merges, (stack.width(), stack.height())) {
             return Vec::new();
         }
         drop(merges);
@@ -492,6 +504,73 @@ impl TileTextureCache {
         merged
     }
 
+    /// A live layer's full-resolution pictures at `positions` merged from its sources (alone,
+    /// as it is shown: its opacity is applied when drawn). `painted`: a GPU stroke painted
+    /// them, so they are ahead of the document like the sources (brought up to date first);
+    /// otherwise only positions whose sources are all current are merged (nothing uploaded:
+    /// a layer that goes live is shown at once), and they take the document's revision.
+    /// Returns the positions merged.
+    fn merge_live(&mut self, stack: &LayerStack, layer_index: usize, positions: &[usize], painted: bool) -> Vec<usize> {
+        let Some(layer_id) = stack.layer_id(layer_index) else { return Vec::new() };
+        let document_id = stack.document_id();
+        let (tw, _) = stack.tile_grid();
+        let full = IRect { x0: 0, y0: 0, x1: doc::BUF, y1: doc::BUF };
+        let mut jobs: Vec<((i32, i32), Rc<inku_compositor::GpuSlot>, [SourceRef; 9])> = Vec::new();
+        for &tile_index in positions {
+            let (tx, ty) = (tile_index as i32 % tw, tile_index as i32 / tw);
+            let around = Self::sources_around(stack, &[layer_index], tx, ty);
+            if painted {
+                let mut uploads = usize::MAX;
+                if !self.update_sources(stack, &around, &mut uploads) {
+                    continue;
+                }
+            } else if !around.iter().all(|&(i, nx, ny)| self.source_current(stack, i, nx, ny)) {
+                continue;
+            }
+            let key0 = TileKey { document_id, layer_id, tile_index, mip_factor: 1, smooth: self.smooth, gpu_mips: false };
+            let target = match self.textures.get(&key0).map(|entry| &entry.texture) {
+                Some(TileTex::Gpu(slot)) => Some(slot.clone()),
+                _ => self.gpu.as_mut().and_then(|gpu| gpu.alloc(0)),
+            };
+            let Some(target) = target else { continue };
+            let Some((_, sources)) = self.merge_layers_at(stack, &[(layer_index, 1.0, layer_id)], tx, ty).pop() else { continue };
+            jobs.push(((tx, ty), target, sources));
+        }
+        let merges: Vec<inku_compositor::MergeJob<'_>> = jobs
+            .iter()
+            .map(|(tile, target, sources)| inku_compositor::MergeJob {
+                target,
+                tile: *tile,
+                region: full,
+                layers: vec![inku_compositor::MergeLayer { opacity: 1.0, sources: std::array::from_fn(|k| sources[k].merge()) }],
+            })
+            .collect();
+        let Some(gpu) = self.gpu.as_mut() else { return Vec::new() };
+        if merges.is_empty() || !gpu.merge_layers(&merges, (stack.width(), stack.height())) {
+            return Vec::new();
+        }
+        drop(merges);
+        let mut merged = Vec::with_capacity(jobs.len());
+        for ((tx, ty), slot, _) in jobs {
+            let tile_index = (ty * tw + tx) as usize;
+            let key0 = TileKey { document_id, layer_id, tile_index, mip_factor: 1, smooth: self.smooth, gpu_mips: false };
+            let meta = stack.tile_render_metadata(layer_index, tx, ty).map_or(NO_REVISION, |m| m.revision);
+            let (revision, serial) = match (painted, self.textures.get(&key0)) {
+                (true, Some(entry)) => (entry.revision, entry.serial),
+                (true, None) => (meta, 0),
+                // (Built from the document's pixels as they are: the damage so far is in it.)
+                (false, _) => (meta, *self.take_serial.get(&(layer_id, tile_index)).unwrap_or(&0)),
+            };
+            if painted {
+                self.ahead.live.insert((layer_id, tile_index));
+            }
+            self.prepared.remove(&key0);
+            self.textures.insert(key0, CachedTexture { revision, serial, used: self.tick, texture: TileTex::Gpu(slot) });
+            merged.push(tile_index);
+        }
+        merged
+    }
+
     /// Build the pictures of shown segments (`wants`: groups, live layers) on the GPU: merged (a
     /// live layer: uploaded) where their full-resolution picture is not current, then reduced to
     /// their level. Returns those not built (over the budgets, no atlas room, or a filter the GPU
@@ -505,9 +584,26 @@ impl TileTextureCache {
             let key0 = key0_of(want);
             this.is_ahead(&key0) || this.textures.get(&key0).is_some_and(|entry| entry.revision == want.revision && matches!(entry.texture, TileTex::Gpu(_)))
         };
-        // A live layer is built as layer by layer (on the worker, from its pixels: an edit of a
-        // whole layer, as every preview of an effect, is not held back by the uploads a pass
-        // allows); only its levels reduced from a current resident picture are built here.
+        // A live layer whose sources are current (it just went live: a transform picked it up)
+        // is merged alone from them on the GPU, nothing uploaded, within the pass's budget.
+        let mut live: Vec<(usize, usize)> = wants
+            .iter()
+            .filter(|want| group_of_index(want.layer_index).is_none() && !current(self, want))
+            .map(|want| (want.layer_index, want.key.tile_index))
+            .collect();
+        live.sort_unstable();
+        live.dedup();
+        for chunk in live.chunk_by(|a, b| a.0 == b.0) {
+            let positions: Vec<usize> = chunk.iter().map(|&(_, tile_index)| tile_index).take(*budget).collect();
+            if positions.is_empty() {
+                break;
+            }
+            let merged = self.merge_live(stack, chunk[0].0, &positions, false);
+            *budget = budget.saturating_sub(merged.len());
+        }
+        // Otherwise a live layer is built as layer by layer (on the worker, from its pixels: an
+        // edit of a whole layer, as every preview of an effect, is not held back by the uploads a
+        // pass allows); only its levels reduced from a current resident picture are built here.
         let (wants, mut left): (Vec<Want>, Vec<Want>) =
             wants.into_iter().partition(|want| group_of_index(want.layer_index).is_some() || current(self, want));
         let mut seen = HashSet::default();
@@ -585,6 +681,13 @@ impl TileTextureCache {
             .filter_map(|&(i, tile_index)| Some((stack.layer_id(i)?, tile_index)))
             .collect();
         if !live.is_empty() {
+            let mut by_layer: Vec<(usize, usize)> =
+                painted.iter().filter(|(i, _)| self.segments.contains(&Segment::Layer(*i))).copied().collect();
+            by_layer.sort_unstable();
+            for chunk in by_layer.chunk_by(|a, b| a.0 == b.0) {
+                let positions: Vec<usize> = chunk.iter().map(|&(_, tile_index)| tile_index).collect();
+                self.merge_live(stack, chunk[0].0, &positions, true);
+            }
             let regions = std::mem::take(&mut self.ahead.painted_region);
             self.ahead.painted.extend(live);
             self.reduce_painted(stack.document_id(), mip_factor, smooth);
@@ -771,7 +874,7 @@ impl TileTextureCache {
         }
 
         if let Some(mut protected) = visible {
-            for &(layer_id, tile_index) in &self.ahead.tiles {
+            for &(layer_id, tile_index) in &self.ahead.live {
                 protected.insert(TileKey { document_id, layer_id, tile_index, mip_factor: 1, smooth, gpu_mips: false });
             }
             for &(layer_id, tile_index) in &self.ahead.positions {
@@ -797,6 +900,7 @@ impl TileTextureCache {
                 (resident && key.mip_factor == 1 && key.smooth == smooth && key.document_id == document_id) || held.contains(&key.layer_id)
             };
             trim_lru(&mut self.textures, &protected, GPU_RETAINED_BYTES, |entry| entry.used, keep);
+            self.trim_sources(stack);
             trim_lru(&mut self.prepared, &protected, RETAINED_PREPARED_BYTES, |entry| entry.used, |_| false);
         }
         self.view_signature = Some(view_signature);

@@ -1,5 +1,6 @@
-//! The tile atlases: pages of texture array layers, one family per mip level; allocating a
-//! slot, uploading pixels into it (whole or a changed rectangle) and reading it back.
+//! The tile atlases: pages of texture array layers, one family per mip level of bordered
+//! pictures and one of layer sources (a tile, no border: `SOURCE`); allocating a slot,
+//! uploading pixels into it (whole or a changed rectangle) and reading it back.
 
 use super::*;
 
@@ -14,10 +15,25 @@ pub(super) const WINDOW_BATCH_TILES: u64 = 16;
 /// own: 1 MiB of video memory per 576 KiB tile). See `atlas_pages_fit_two_to_an_allocator_block`.
 pub(super) const PAGE_LAYERS: u32 = 227;
 
-/// Free slots per (mip exponent): (page, layer).
+/// The atlas family of layer *sources*: a layer's own tile, TILE x TILE, no border (the merge
+/// reads its neighbours for that). Slots of the other families (exponents 0..=4) hold pictures
+/// of BUF >> exp texels a side, border included, that are drawn or reduced.
+pub const SOURCE: u8 = 5;
+
+/// Atlas families: the five mip levels of bordered pictures, and the sources.
+pub(super) const FAMILIES: usize = 6;
+
+/// The side of a slot of family `exp` (see `SOURCE`), in texels.
+pub fn slot_side(exp: u8) -> u32 {
+    if exp == SOURCE { inku_doc::TILE as u32 } else { (inku_doc::BUF as u32) >> exp.min(4) }
+}
+
+/// Free slots per family (mip exponent, or `SOURCE`): (page, layer), the lowest handed out
+/// first. (Last freed first spread a small drawing opened after a big one over every page the
+/// big one had filled, and the merge and the brush scatter dispatch once per page.)
 #[derive(Default)]
 pub(super) struct FreeLists {
-    pub(super) free: [Vec<(u16, u16)>; 5],
+    pub(super) free: [std::collections::BinaryHeap<std::cmp::Reverse<(u16, u16)>>; FAMILIES],
     /// Slots handed out or returned since the last composite: the picture may have changed.
     pub(super) generation: u64,
 }
@@ -31,7 +47,7 @@ pub struct GpuSlot {
 }
 
 impl GpuSlot {
-    /// The mip exponent of the slot's level (side = BUF >> exp).
+    /// The slot's family: the mip exponent of its level (side = BUF >> exp), or `SOURCE`.
     pub fn exp(&self) -> u8 {
         self.exp
     }
@@ -40,7 +56,7 @@ impl GpuSlot {
 impl Drop for GpuSlot {
     fn drop(&mut self) {
         if let Ok(mut lists) = self.lists.try_borrow_mut() {
-            lists.free[self.exp as usize].push((self.page, self.layer));
+            lists.free[self.exp as usize].push(std::cmp::Reverse((self.page, self.layer)));
             lists.generation = lists.generation.wrapping_add(1);
         }
     }
@@ -75,17 +91,22 @@ pub fn level0_texel_bytes() -> u64 {
     side * side * 4
 }
 
-/// What the driver asks for one layer of a level-0 atlas page (`layers` layers of BUF x BUF
+/// Texels of one layer source (a tile, no border; 4 bytes each).
+pub fn source_texel_bytes() -> u64 {
+    let side = inku_doc::TILE as u64;
+    side * side * 4
+}
+
+/// What the driver asks for one layer of an atlas page of `side` texels (`layers` layers of
 /// RGBA8, optimal tiling, the atlas's usages), from the memory requirements of such an image;
 /// nothing is allocated. None if not Vulkan or the image cannot be made.
-pub(super) fn page_layer_bytes(device: &wgpu::Device, layers: u32) -> Option<u64> {
+pub(super) fn page_layer_bytes(device: &wgpu::Device, side: u32, layers: u32) -> Option<u64> {
     use wgpu::hal::api::Vulkan;
     // SAFETY: an image is created and destroyed on the raw device wgpu opened; it is never bound
     // to memory or used.
     unsafe {
         let hal_device = device.as_hal::<Vulkan>()?;
         let raw = hal_device.raw_device();
-        let side = inku_doc::BUF as u32;
         let info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
             .format(vk::Format::R8G8B8A8_UNORM)
@@ -159,15 +180,16 @@ pub(super) fn read_image(context: &GpuContext, texture: &wgpu::Texture, width: u
 }
 
 impl GpuCanvas {
-    /// A free slot for a tile picture of `side` x `side` texels (side = BUF >> exp).
+    /// A free slot of family `exp`: a tile picture of `side` x `side` texels (side = BUF >> exp),
+    /// or a layer source (`SOURCE`, see `alloc_source`).
     pub fn alloc(&mut self, exp: u8) -> Option<Rc<GpuSlot>> {
-        let exp = exp.min(4);
-        let free = self.lists.borrow_mut().free[exp as usize].pop();
+        let exp = if exp == SOURCE { SOURCE } else { exp.min(4) };
+        let free = self.lists.borrow_mut().free[exp as usize].pop().map(|std::cmp::Reverse(slot)| slot);
         let (page, layer) = match free {
             Some(slot) => slot,
             None => {
                 // A new page: its first layer is handed out, the rest go to the free list.
-                let side = (inku_doc::BUF as u32) >> exp;
+                let side = slot_side(exp);
                 let device = &self.context.device;
                 let texture = device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("inku canvas tile atlas"),
@@ -202,8 +224,7 @@ impl GpuCanvas {
                 let page = u16::try_from(pages.len()).ok()?;
                 pages.push(Page { texture, linear });
                 let mut lists = self.lists.borrow_mut();
-                // Hand out low layers first (pop takes from the back).
-                lists.free[exp as usize].extend((1..self.page_layers as u16).rev().map(|l| (page, l)));
+                lists.free[exp as usize].extend((1..self.page_layers as u16).map(|l| std::cmp::Reverse((page, l))));
                 (page, 0)
             }
         };
@@ -211,9 +232,14 @@ impl GpuCanvas {
         Some(Rc::new(GpuSlot { exp, page, layer, lists: self.lists.clone() }))
     }
 
+    /// A free slot for a layer source (a tile, no border: see `SOURCE`).
+    pub fn alloc_source(&mut self) -> Option<Rc<GpuSlot>> {
+        self.alloc(SOURCE)
+    }
+
     /// The part of a slot `region` (x, y, w, h in texels; None = all) covers, clipped to it.
     pub(super) fn clip_region(slot: &GpuSlot, region: Option<(i32, i32, i32, i32)>) -> (u32, u32, u32, u32) {
-        let side = (inku_doc::BUF as u32) >> slot.exp;
+        let side = slot_side(slot.exp);
         let (x, y, w, h) = match region {
             Some((x, y, w, h)) => (x.max(0) as u32, y.max(0) as u32, w.max(0) as u32, h.max(0) as u32),
             None => (0, 0, side, side),
@@ -224,9 +250,16 @@ impl GpuCanvas {
 
     /// Write `region` (x, y, w, h in texels; None = all) of a tile picture into its slot.
     pub fn upload(&mut self, slot: &Rc<GpuSlot>, pixels: &[u8], region: Option<(i32, i32, i32, i32)>) {
-        let side = (inku_doc::BUF as u32) >> slot.exp;
+        let side = slot_side(slot.exp);
         let (x, y, w, h) = Self::clip_region(slot, region);
         if w == 0 || h == 0 || pixels.len() < (side * side * 4) as usize {
+            return;
+        }
+        // A whole layer source (many at once when the residency fill or the merge brings a
+        // layer up) goes through the window upload buffer: its rows are already as the copy
+        // wants them, and a burst of `write_texture` calls took a staging allocation (and a
+        // flush) each. (Not pictures: the worker's come a few a frame, and straight is cheaper.)
+        if slot.exp == SOURCE && (x, y, w, h) == (0, 0, side, side) && (side * 4).is_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) && self.stage_window(slot, &pixels[..(side * side * 4) as usize], side) {
             return;
         }
         let start = ((y * side + x) * 4) as usize;
@@ -282,6 +315,34 @@ impl GpuCanvas {
         window.write_rect(r, &mut block);
         self.upload_block(slot, (x, y, w, h), inku_doc::as_bytes(&block), w * 4);
         self.window_scratch = block;
+    }
+
+    /// Queue a whole slot's texels (`side` x `side`, rows tightly packed and already aligned for
+    /// the copy) through the window upload buffer (see `upload_window`). False if it cannot.
+    fn stage_window(&mut self, slot: &Rc<GpuSlot>, bytes: &[u8], side: u32) -> bool {
+        let size = bytes.len() as u64;
+        let capacity = WINDOW_BATCH_TILES * (inku_doc::BUF * inku_doc::BUF * 4) as u64;
+        if size > capacity {
+            return false;
+        }
+        if self.window_used + size > capacity {
+            self.flush_uploads();
+        }
+        let buffer = self.window_buf.get_or_insert_with(|| {
+            self.context.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("inku canvas window uploads"),
+                size: capacity,
+                usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+        let offset = self.window_used;
+        self.context.queue.write_buffer(buffer, offset, bytes);
+        self.window_used += size;
+        self.copies.push(StagedCopy { slot: slot.clone(), x: 0, y: 0, w: side, h: side, offset, row: side * 4, window: true });
+        inku_diag::perf::texture_upload(size);
+        self.lists.borrow_mut().generation += 1;
+        true
     }
 
     /// Write the texels (x, y, w, h) of a slot from `pixels`, which starts at the block's first
@@ -389,11 +450,16 @@ impl GpuCanvas {
         self.level0_layer_bytes.max(level0_texel_bytes())
     }
 
+    /// Video memory one layer source (`SOURCE`) really takes in its atlas (as `level0_tile_bytes`).
+    pub fn source_tile_bytes(&self) -> u64 {
+        self.source_layer_bytes.max(source_texel_bytes())
+    }
+
     /// The texels of a slot, read back from the GPU (waits for the device: verification only).
     pub fn read_slot(&mut self, slot: &GpuSlot) -> Option<Vec<u8>> {
         self.flush_uploads();
         self.flush_pending();
-        let side = (inku_doc::BUF as u32) >> slot.exp;
+        let side = slot_side(slot.exp);
         let page = self.pages[slot.exp as usize].get(slot.page as usize)?;
         let device = &self.context.device;
         let row = (side * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
@@ -439,7 +505,7 @@ impl GpuCanvas {
         let mut layout = Vec::with_capacity(slots.len());
         let mut size = 0u64;
         for slot in slots {
-            let side = (inku_doc::BUF as u32) >> slot.exp;
+            let side = slot_side(slot.exp);
             let row = (side * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
             layout.push((size, side, row));
             size += (row as u64 * side as u64).next_multiple_of(256);

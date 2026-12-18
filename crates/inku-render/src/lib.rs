@@ -18,19 +18,20 @@
 //!   (a handful of cold tiles) is still built right away.
 //! * GPU canvas: what is shown is the *projection*, the visible layers merged per tile position
 //!   at full resolution and only then reduced (`projection`): zoomed out, translucent copies of
-//!   reduced layers would stack where the merged canvas has one line. The layers' own pictures
-//!   are kept at full resolution only, as what the merge reads; only a live layer (under a
-//!   floating transform, an effect's preview) has its own levels meanwhile. Every level of each
-//!   layer is left to the GSK tile path.
+//!   reduced layers would stack where the merged canvas has one line. What the merge reads are
+//!   the layers' *sources* (`sources`): their own tiles without a border, a one-colour tile as
+//!   just its colour; only a live layer (under a floating transform, an effect's preview) has
+//!   its own pictures and levels meanwhile. Every level of each layer is left to the GSK tile
+//!   path.
 //! * GPU canvas, full residency: when the whole document fits a share of video memory
-//!   (`resident_budget`), every tile's full-resolution picture is kept in the atlas (filled in
-//!   idle passes), and every zoom level of every tile is reduced from it GPU to GPU in the pass
+//!   (`resident_budget`), every layer's sources are kept in the atlas (filled in idle passes),
+//!   and every zoom level of every tile is merged and reduced GPU to GPU in the pass
 //!   that wants it, smooth or hard: nothing waits for the CPU. Bigger documents keep the tiled
 //!   residency above (`INKU_FULL_RESIDENCY=0` forces it).
 //!
 //! Files: the cache and its core here; `visible` (each frame's tiles, layer by layer),
 //! `projection` (each frame's tiles, merged), `worker` (the mip thread), `mip` (CPU mip maths),
-//! `gpu` and `residency` (the GPU canvas path), `verify` (GPU-vs-CPU checks).
+//! `gpu`, `sources` and `residency` (the GPU canvas path), `verify` (GPU-vs-CPU checks).
 
 use inku_doc::{self as doc, LayerStack, TileRenderMetadata};
 use inku_core::raster::IRect;
@@ -45,6 +46,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use inku_core::compute::par_map;
 
+
 mod mip;
 mod worker;
 mod residency;
@@ -52,12 +54,13 @@ mod gpu;
 mod verify;
 mod visible;
 mod projection;
+mod sources;
 #[cfg(test)]
 mod tests;
 
 pub use self::mip::*;
 pub use self::projection::PROJECTION;
-use self::{projection::*, residency::*, visible::*, worker::*};
+use self::{projection::*, residency::*, sources::*, visible::*, worker::*};
 
 /// Keep the upload cache at its original budget (about 316 MiB for 1,024 288 × 288 RGBA8 tiles).
 /// Wider source gutters reduce the full-resolution tile count slightly; zoomed-out mip textures
@@ -213,6 +216,8 @@ pub struct TileTextureCache {
     prepared_inserts: u64,
     /// A GPU stroke's direct path into the resident tiles (see `gpu_apply_brush`).
     ahead: GpuAhead,
+    /// The layers' sources on the GPU canvas, by (layer id, tile index) (see `sources`).
+    sources: HashMap<(u64, usize), Source>,
     /// The live layers (see `set_live_layers`), whether the projection is shown (the GPU canvas
     /// is on), in these segments.
     live_layers: Vec<usize>,
@@ -258,8 +263,14 @@ pub struct TileTextureCache {
 /// and the GPU agree again, and the set is cleared.
 #[derive(Default)]
 struct GpuAhead {
-    /// (layer id, tile index) of the tiles a running stroke paints on the GPU.
+    /// (layer id, tile index) of the sources a running stroke paints on the GPU.
+    sources: HashSet<(u64, usize)>,
+    /// (layer id, tile index) of the positions whose pictures show what it paints (its sources'
+    /// and their neighbours', by the gutter).
     tiles: HashSet<(u64, usize)>,
+    /// Live layers' full-resolution pictures merged again from the painted sources (they are
+    /// shown on their own, see `projection`): ahead of the document too.
+    live: HashSet<(u64, usize)>,
     /// Ahead tiles painted since the last pass: their zoomed-out pictures need reducing again.
     painted: HashSet<(u64, usize)>,
     /// Ahead tiles whose zoomed-out picture at this mip factor was reduced from the resident
@@ -323,6 +334,7 @@ impl TileTextureCache {
 
     pub fn clear(&mut self) {
         self.ahead = GpuAhead::default();
+        self.sources.clear();
         self.stale_ok.clear();
         self.trimmed_len = 0;
         self.textures.clear();

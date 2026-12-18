@@ -1,76 +1,62 @@
-//! Checks for the benchmark and tests: read the GPU's tiles and frames back and compare
-//! them with what the CPU builds from the document (slow, testing only).
+//! Checks for the benchmark and tests: read the GPU's sources, tiles and frames back and
+//! compare them with the document and what the CPU builds from it (slow, testing only).
 
 use super::*;
 
 impl TileTextureCache {
-    /// Verification: compare every ahead tile's resident copy (read back from the GPU) with the
-    /// picture built from the document's pixels, border included. Returns (tiles compared, pixels that differ). Call
-    /// after the stroke's readbacks are in the document and before `gpu_stroke_ended`.
+    /// Verification: compare every source a GPU stroke painted (read back from the GPU) with the
+    /// document's tile. Returns (tiles compared, pixels that differ). Call after the stroke's
+    /// readbacks are in the document and before `gpu_stroke_ended`.
     pub fn gpu_verify_ahead(&mut self, stack: &LayerStack) -> (u64, u64) {
-        let (mut tiles, mut differing) = (0u64, 0u64);
-        let ahead: Vec<(u64, usize)> = self.ahead.tiles.iter().copied().collect();
-        let (tw, th) = stack.tile_grid();
+        let ahead: Vec<(u64, usize)> = self.ahead.sources.iter().copied().collect();
+        let tw = stack.tile_grid().0;
+        let mut todo: Vec<(usize, i32, i32, Rc<inku_compositor::GpuSlot>)> = Vec::new();
         for (layer_id, tile_index) in ahead {
             let Some(layer_index) = (0..stack.layer_count()).find(|&i| stack.layer_id(i) == Some(layer_id)) else { continue };
-            let (tx, ty) = ((tile_index as i32) % tw, (tile_index as i32) / tw);
-            let key0 = TileKey { document_id: stack.document_id(), layer_id, tile_index, mip_factor: 1, smooth: self.smooth, gpu_mips: false };
-            let Some(CachedTexture { texture: TileTex::Gpu(slot), .. }) = self.textures.get(&key0) else { continue };
-            let slot = slot.clone();
-            let Some(gpu) = self.gpu.as_mut() else { break };
-            let Some(resident) = gpu.read_slot(&slot) else { continue };
-            let expected: Vec<u32> = match stack.tile_render_data(layer_index, tx, ty) {
-                Some(data) => {
-                    let mut want = data.pixels.to_vec();
-                    if tx == 0 || ty == 0 || tx == tw - 1 || ty == th - 1 {
-                        clamp_outside(&mut want, tx, ty, tw, th, data.canvas_size.0, data.canvas_size.1);
-                    }
-                    want
-                }
-                None => vec![0; (doc::BUF * doc::BUF) as usize],
-            };
-            tiles += 1;
-            let (want, _) = doc::as_bytes(&expected).as_chunks::<4>();
-            let (got, _) = resident.as_chunks::<4>();
-            differing += want.iter().zip(got).filter(|(a, b)| a != b).count() as u64;
+            let Some(slot) = self.source_slot(layer_id, tile_index) else { continue };
+            todo.push((layer_index, (tile_index as i32) % tw, (tile_index as i32) / tw, slot));
         }
-        (tiles, differing)
+        self.compare_sources(stack, &todo)
     }
 
-    /// Verification: compare resident full-resolution copies (read back from the GPU) with the
-    /// pictures built from the document's pixels, gutters included: every copy whose revision is
-    /// the document's (ahead tiles are `gpu_verify_ahead`'s), at most `limit` of them spread over
-    /// the document. Returns (tiles compared, pixels that differ).
+    /// Verification: compare the sources kept in slots (read back from the GPU) with the
+    /// document's tiles: every current one (ahead ones are `gpu_verify_ahead`'s), at most
+    /// `limit` of them spread over the document. Returns (tiles compared, pixels that differ).
     pub fn gpu_verify_resident(&mut self, stack: &LayerStack, limit: usize) -> (u64, u64) {
         let (tw, th) = stack.tile_grid();
         let mut todo: Vec<(usize, i32, i32, Rc<inku_compositor::GpuSlot>)> = Vec::new();
         for layer_index in 0..stack.layer_count() {
+            let Some(layer_id) = stack.layer_id(layer_index) else { continue };
             for ty in 0..th {
                 for tx in 0..tw {
-                    let Some(meta) = stack.tile_render_metadata(layer_index, tx, ty) else { continue };
-                    let key0 = TileKey { document_id: meta.document_id, layer_id: meta.layer_id, tile_index: meta.tile_index, mip_factor: 1, smooth: self.smooth, gpu_mips: false };
-                    if self.is_ahead(&key0) {
+                    let tile_index = (ty * tw + tx) as usize;
+                    if self.ahead.sources.contains(&(layer_id, tile_index)) || !self.source_current(stack, layer_index, tx, ty) {
                         continue;
                     }
-                    if let Some(CachedTexture { texture: TileTex::Gpu(slot), revision, .. }) = self.textures.get(&key0)
-                        && *revision == meta.revision {
-                            todo.push((layer_index, tx, ty, slot.clone()));
-                        }
+                    if let Some(slot) = self.source_slot(layer_id, tile_index) {
+                        todo.push((layer_index, tx, ty, slot));
+                    }
                 }
             }
         }
         let step = todo.len().div_ceil(limit.max(1)).max(1);
         let todo: Vec<_> = todo.into_iter().step_by(step).collect();
+        self.compare_sources(stack, &todo)
+    }
+
+    /// Read back the source slots of `todo` (layer index, tx, ty, slot) and count the pixels
+    /// that differ from the document's tiles.
+    fn compare_sources(&mut self, stack: &LayerStack, todo: &[(usize, i32, i32, Rc<inku_compositor::GpuSlot>)]) -> (u64, u64) {
         let (mut tiles, mut differing) = (0u64, 0u64);
         for chunk in todo.chunks(64) {
             let slots: Vec<&inku_compositor::GpuSlot> = chunk.iter().map(|t| &*t.3).collect();
             let Some(got) = self.gpu.as_mut().and_then(|gpu| gpu.read_slots(&slots)) else { break };
             for ((layer_index, tx, ty, _), got) in chunk.iter().zip(&got) {
-                let Some(data) = stack.tile_render_data(*layer_index, *tx, *ty) else { continue };
-                let mut want = data.pixels.to_vec();
-                if *tx == 0 || *ty == 0 || *tx == tw - 1 || *ty == th - 1 {
-                    clamp_outside(&mut want, *tx, *ty, data.tile_grid.0, data.tile_grid.1, data.canvas_size.0, data.canvas_size.1);
-                }
+                let want: Vec<u32> = match stack.tile_source(*layer_index, *tx, *ty) {
+                    Some((_, doc::LayerSource::Pixels(pix))) => pix.to_vec(),
+                    Some((_, doc::LayerSource::Colour(colour))) => vec![colour; (doc::TILE * doc::TILE) as usize],
+                    _ => vec![0; (doc::TILE * doc::TILE) as usize],
+                };
                 tiles += 1;
                 let (want, _) = doc::as_bytes(&want).as_chunks::<4>();
                 let (got, _) = got.as_chunks::<4>();

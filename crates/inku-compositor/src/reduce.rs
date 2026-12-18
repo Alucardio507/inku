@@ -3,11 +3,10 @@
 
 use super::*;
 
-/// Writes a brush submit's results (see `inku_brush::gpu_ink::BrushOutput`) into the resident full-resolution
-/// document tiles of the atlas: every changed pixel into its own tile and into the gutter of each
-/// neighbour whose picture's border shows it (the border `doc::TileWindow` builds on upload). One
-/// workgroup layer per piece (a chunk cut at tile cells, `scatter_pieces`); tiles whose slot is on
-/// another page are left for that page's dispatch, which gets only the pieces near its tiles.
+/// Writes a brush submit's results (see `inku_brush::gpu_ink::BrushOutput`) into the resident
+/// layer sources (`SOURCE`) of the atlas: every changed pixel into its own tile (sources have no
+/// border; the merge reads the neighbours). One workgroup layer per piece (a chunk cut at tile
+/// cells, `scatter_pieces`), dispatched for its tile's page only.
 pub(super) const SCATTER_SHADER: &str = include_str!("scatter.wgsl");
 
 #[repr(C)]
@@ -17,10 +16,6 @@ pub(super) struct ScatterUniform {
     pub(super) tiles_h: u32,
     pub(super) page: u32,
     pub(super) tile: i32,
-    pub(super) gutter: i32,
-    pub(super) buf: i32,
-    pub(super) canvas_w: i32,
-    pub(super) canvas_h: i32,
 }
 
 #[repr(C)]
@@ -37,16 +32,14 @@ pub(super) struct ScatterChunk {
     pub(super) stride: u32,
 }
 
-/// Cut a brush output's chunks at tile cells and give each piece to every page holding a tile
-/// whose picture shows it (its cell's tile or a neighbour, by the gutter): `(page, pieces)`.
-/// Every pixel is dispatched once per such page, instead of once per page holding any tile of
-/// the layer (all of them, on a big resident drawing: that took seconds and the kernel reset
-/// the GPU).
+/// Cut a brush output's chunks at tile cells and give each piece to the page holding its tile's
+/// source: `(page, pieces)`. Every pixel is dispatched once, by its own page (dispatching every
+/// chunk for every page holding a tile of the layer, all of them on a big resident drawing,
+/// took seconds and the kernel reset the GPU). Cells without a slot are left out.
 pub(super) fn scatter_pieces(chunks: &[inku_brush::gpu_ink::OutputChunk], table: &[u32], grid: (u32, u32)) -> Vec<(u32, Vec<ScatterChunk>)> {
     use inku_doc::TILE;
     let (gw, gh) = (grid.0 as i32, grid.1 as i32);
     let mut by_page: std::collections::BTreeMap<u32, Vec<ScatterChunk>> = Default::default();
-    let mut pages: Vec<u32> = Vec::with_capacity(9);
     for c in chunks {
         let r = c.rect;
         if r.x1 <= r.x0 || r.y1 <= r.y0 {
@@ -55,23 +48,14 @@ pub(super) fn scatter_pieces(chunks: &[inku_brush::gpu_ink::OutputChunk], table:
         let stride = (r.x1 - r.x0) as u32;
         for ty in (r.y0.div_euclid(TILE)).max(0)..=((r.y1 - 1).div_euclid(TILE)).min(gh - 1) {
             for tx in (r.x0.div_euclid(TILE)).max(0)..=((r.x1 - 1).div_euclid(TILE)).min(gw - 1) {
-                // (GUTTER < TILE: a pixel of this cell shows in this tile and its 8 neighbours at most.)
-                pages.clear();
-                for ny in (ty - 1).max(0)..=(ty + 1).min(gh - 1) {
-                    for nx in (tx - 1).max(0)..=(tx + 1).min(gw - 1) {
-                        let code = table[(ny * gw + nx) as usize];
-                        if code != NO_SLOT && !pages.contains(&(code >> 16)) {
-                            pages.push(code >> 16);
-                        }
-                    }
-                }
-                if pages.is_empty() {
+                let code = table[(ty * gw + tx) as usize];
+                if code == NO_SLOT {
                     continue;
                 }
                 let (x0, y0) = (r.x0.max(tx * TILE), r.y0.max(ty * TILE));
                 let (x1, y1) = (r.x1.min((tx + 1) * TILE), r.y1.min((ty + 1) * TILE));
                 let (dx, dy) = ((x0 - r.x0) as u32, (y0 - r.y0) as u32);
-                let piece = ScatterChunk {
+                by_page.entry(code >> 16).or_default().push(ScatterChunk {
                     x0,
                     y0,
                     w: x1 - x0,
@@ -80,10 +64,7 @@ pub(super) fn scatter_pieces(chunks: &[inku_brush::gpu_ink::OutputChunk], table:
                     spans: c.span_word + dy * 2,
                     span_shift: x0 - c.span_x0,
                     stride,
-                };
-                for &page in &pages {
-                    by_page.entry(page).or_default().push(piece);
-                }
+                });
             }
         }
     }
@@ -190,18 +171,16 @@ impl GpuCanvas {
         self.scatter.is_some()
     }
 
-    /// The scatter-table code of a level-0 slot (see `scatter_brush`).
+    /// The scatter-table code of a layer source slot (see `scatter_brush`).
     pub fn slot_code(slot: &GpuSlot) -> Option<u32> {
-        (slot.exp == 0).then_some(((slot.page as u32) << 16) | slot.layer as u32)
+        (slot.exp == SOURCE).then_some(((slot.page as u32) << 16) | slot.layer as u32)
     }
 
-    /// Write brush results into the resident full-resolution tiles: `table` maps every tile of
-    /// the layer (`grid` = tiles across, down) to `slot_code` of its level-0 slot, or `NO_SLOT`
-    /// (that tile is left alone). On a canvas of `canvas` pixels: a painted pixel on its edge
-    /// also lands where the edge tiles' pictures repeat it (`inku_doc::picture_clamp`). Queued
-    /// after everything submitted so far, so a frame composited afterwards shows it. False if
-    /// the device cannot do it (nothing was queued).
-    pub fn scatter_brush(&mut self, outputs: &[inku_brush::gpu_ink::BrushOutput], table: &[u32], grid: (u32, u32), canvas: (u32, u32)) -> bool {
+    /// Write brush results into the resident layer sources: `table` maps every tile of the
+    /// layer (`grid` = tiles across, down) to `slot_code` of its source slot, or `NO_SLOT` (that
+    /// tile is left alone). Queued after everything submitted so far, so a merge or frame that
+    /// follows sees it. False if the device cannot do it (nothing was queued).
+    pub fn scatter_brush(&mut self, outputs: &[inku_brush::gpu_ink::BrushOutput], table: &[u32], grid: (u32, u32)) -> bool {
         if self.scatter.is_none() || table.len() != (grid.0 * grid.1) as usize {
             return false;
         }
@@ -236,7 +215,7 @@ impl GpuCanvas {
                 if !pages.contains(&page_index) {
                     continue;
                 }
-                let Some(page) = self.pages[0].get(page_index as usize) else { continue };
+                let Some(page) = self.pages[SOURCE as usize].get(page_index as usize) else { continue };
                 let view = page.texture.create_view(&wgpu::TextureViewDescriptor {
                     dimension: Some(wgpu::TextureViewDimension::D2Array),
                     ..Default::default()
@@ -247,10 +226,6 @@ impl GpuCanvas {
                         tiles_h: grid.1,
                         page: page_index,
                         tile: inku_doc::TILE,
-                        gutter: inku_doc::GUTTER,
-                        buf: inku_doc::BUF,
-                        canvas_w: canvas.0 as i32,
-                        canvas_h: canvas.1 as i32,
                     };
                     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                         label: Some("inku scatter parameters"),

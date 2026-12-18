@@ -62,16 +62,37 @@ pub(super) fn uniform_colour(pix: &[u32], changed: IRect) -> Option<u32> {
 /// white page then costs 256 KiB instead of 1 GiB. Writing to such a tile copies it first
 /// (`Arc::make_mut`), as for any shared tile. Kept while some tile holds it.
 pub(super) fn shared_uniform(colour: u32) -> Arc<Vec<u32>> {
+    shared_registry(|shared| {
+        if let Some(pix) = shared.iter().find(|(c, _)| *c == colour).and_then(|(_, w)| w.upgrade()) {
+            return pix;
+        }
+        shared.retain(|(c, w)| *c != colour && w.strong_count() > 0);
+        let pix = Arc::new(vec![colour; TILE_PIX]);
+        shared.push((colour, Arc::downgrade(&pix)));
+        pix
+    })
+}
+
+/// The addresses of every shared one-colour allocation alive (see `shared_uniform`).
+pub(super) fn shared_addresses() -> Vec<*const Vec<u32>> {
+    shared_registry(|shared| shared.iter().filter(|(_, w)| w.strong_count() > 0).map(|(_, w)| w.as_ptr()).collect())
+}
+
+/// The shared one-colour allocations (colour, a weak handle), locked for `f`.
+fn shared_registry<R>(f: impl FnOnce(&mut Vec<(u32, std::sync::Weak<Vec<u32>>)>) -> R) -> R {
     use std::sync::{Mutex, Weak};
     static SHARED: Mutex<Vec<(u32, Weak<Vec<u32>>)>> = Mutex::new(Vec::new());
-    let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(pix) = shared.iter().find(|(c, _)| *c == colour).and_then(|(_, w)| w.upgrade()) {
-        return pix;
+    f(&mut SHARED.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// The colour of `pix` if it is the one shared allocation of a one-colour tile (see
+/// `shared_uniform`); a tile that merely holds one colour in its own allocation is not found.
+pub(super) fn shared_colour(pix: &Arc<Vec<u32>>) -> Option<u32> {
+    let colour = *pix.first()?;
+    if pix.len() != TILE_PIX {
+        return None;
     }
-    shared.retain(|(c, w)| *c != colour && w.strong_count() > 0);
-    let pix = Arc::new(vec![colour; TILE_PIX]);
-    shared.push((colour, Arc::downgrade(&pix)));
-    pix
+    shared_registry(|shared| shared.iter().any(|(c, w)| *c == colour && std::ptr::eq(w.as_ptr(), Arc::as_ptr(pix)))).then_some(colour)
 }
 
 impl Doc {
@@ -203,10 +224,13 @@ pub(super) struct RenderMeta {
     /// Union of picture coordinates (0..BUF) changed since the renderer last took it.
     /// EMPTY means the region is unknown or a whole-picture update is required.
     pub(super) damage: IRect,
+    /// Changes whenever a pixel of the tile itself does (not its border: a neighbour's edit
+    /// leaves it): the revision of the tile as a layer source. 0 = never had any pixels.
+    pub(super) own: u64,
 }
 
 impl RenderMeta {
-    pub(super) const NONE: RenderMeta = RenderMeta { revision: 0, damage: IRect::EMPTY };
+    pub(super) const NONE: RenderMeta = RenderMeta { revision: 0, damage: IRect::EMPTY, own: 0 };
 }
 
 /// Record that tile `idx` changed inside `local` (tile coordinates): its own picture and every
@@ -230,6 +254,9 @@ pub(super) fn mark_render(render: &mut [RenderMeta], tw: i32, th: i32, idx: usiz
             let m = &mut render[(ny * tw + nx) as usize];
             m.revision = revision;
             m.damage = m.damage.union(r);
+            if (nx, ny) == (tx, ty) {
+                m.own = revision;
+            }
         }
     }
 }
@@ -260,7 +287,12 @@ pub(super) fn fresh_render(tiles: &[Option<Box<Tile>>], tw: i32, th: i32) -> Vec
             }
             any
         };
-        if shows { RenderMeta { revision: bump_pixel_gen(), damage: IRect::EMPTY } } else { RenderMeta::NONE }
+        if shows {
+            let revision = bump_pixel_gen();
+            RenderMeta { revision, damage: IRect::EMPTY, own: if tiles[i].is_some() { revision } else { 0 } }
+        } else {
+            RenderMeta::NONE
+        }
     })
 }
 

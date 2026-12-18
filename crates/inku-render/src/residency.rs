@@ -1,6 +1,6 @@
 //! Full residency on the GPU canvas: when the whole document fits a share of video memory,
-//! every tile's full-resolution picture lives in the atlas and every zoom level is reduced from
-//! it GPU to GPU.
+//! every layer's sources (see `sources`) live in the atlas (a live layer's pictures too), the
+//! projection is merged from them and every zoom level is reduced GPU to GPU.
 
 use super::*;
 
@@ -77,14 +77,22 @@ pub(crate) fn resident_fits(tiles: usize, tile_bytes: u64, budget: u64, on: bool
     if on { need as f64 <= budget as f64 * RESIDENT_LEAVE } else { need <= budget }
 }
 
+/// What `fill_residency` brings up to date: a layer source (layer index, tx, ty), or a live
+/// layer's full-resolution picture.
+pub(super) enum Fill {
+    Source((usize, i32, i32)),
+    Picture(Want),
+}
+
 /// The state of full residency (see `RESIDENT_SHARE`).
 #[derive(Default)]
 pub(super) struct Residency {
     pub(super) on: bool,
     pub(super) budget: u64,
-    /// What one resident tile takes in video memory (see `GpuCanvas::level0_tile_bytes`).
+    /// What one resident source takes in video memory (see `GpuCanvas::source_tile_bytes`).
     pub(super) tile_bytes: u64,
-    /// The document's tile count, and for which (document, content, structure) it was counted.
+    /// The document's sources kept in slots (`LayerStack::source_tile_count`), and for which
+    /// (document, content, structure) they were counted.
     pub(super) tiles: usize,
     pub(super) counted: Option<(u64, u64, u64)>,
     /// Video memory to assume instead of the device's (tests).
@@ -157,7 +165,7 @@ impl TileTextureCache {
         let stamp = (stack.document_id(), stack.composite_stamp(), stack.render_structure_stamp());
         if self.residency.counted != Some(stamp) {
             self.residency.counted = Some(stamp);
-            self.residency.tiles = stack.tile_count();
+            self.residency.tiles = stack.source_tile_count();
         }
         // (The projection's full-resolution pictures take their share too: one per position and
         // shown group.)
@@ -176,9 +184,15 @@ impl TileTextureCache {
             }
         }
         self.residency.budget = budget;
-        let tile_bytes = gpu.level0_tile_bytes();
+        // (Sources are a tile each, the projection's pictures a bordered one: counted in sources.)
+        let (source_bytes, picture_bytes) = (gpu.source_tile_bytes(), gpu.level0_tile_bytes());
+        let tile_bytes = source_bytes;
         self.residency.tile_bytes = tile_bytes;
-        let on = gpu.can_reduce(smooth) && resident_fits(self.residency.tiles + positions, tile_bytes, self.residency.budget, self.residency.on);
+        // (A live layer's own full-resolution pictures too: one per position at most.)
+        let live = self.segments.iter().filter(|s| matches!(s, Segment::Layer(_))).count();
+        let pictures = positions + live * ((tw.max(0) * th.max(0)) as usize).min(self.residency.tiles);
+        let units = self.residency.tiles + (pictures as u64 * picture_bytes).div_ceil(source_bytes.max(1)) as usize;
+        let on = gpu.can_reduce(smooth) && resident_fits(units, tile_bytes, self.residency.budget, self.residency.on);
         if on != self.residency.on {
             self.residency.on = on;
             self.residency.complete = None;
@@ -206,8 +220,8 @@ impl TileTextureCache {
         }
     }
 
-    /// Make the document's tiles resident (their full-resolution pictures uploaded and current),
-    /// the view first, for at most `budget_us` of this pass. True once every tile is.
+    /// Make the document's tiles resident (their sources current), the view first, for at most
+    /// `budget_us` of this pass. True once every tile is.
     pub(super) fn fill_residency(&mut self, stack: &mut LayerStack, smooth: bool, view: (i32, i32, i32, i32), budget_us: u128) -> bool {
         let stamp = (stack.document_id(), stack.composite_stamp(), stack.render_structure_stamp(), smooth);
         if self.residency.complete == Some(stamp) {
@@ -225,19 +239,29 @@ impl TileTextureCache {
             self.residency.complete = Some(stamp);
             return true;
         }
-        // Does this tile need uploading? (Ahead tiles are newer on the GPU than the document.)
-        let need = |this: &Self, stack: &LayerStack, layer_index: usize, tx: i32, ty: i32| -> Option<Want> {
+        // Does this tile's source need updating? (Ahead sources are newer than the document.)
+        // What a tile needs: its source updated, or, of a live layer (shown from its own
+        // pictures, its sources wait until it is merged again), its full-resolution picture
+        // uploaded, so its levels are reduced GPU to GPU like the projection's. (Ahead ones are
+        // newer than the document.)
+        let need = |this: &Self, stack: &LayerStack, layer_index: usize, tx: i32, ty: i32| -> Option<Fill> {
+            if stack.layer_hidden(layer_index) {
+                return None;
+            }
+            if !this.segments.contains(&Segment::Layer(layer_index)) {
+                return (!this.source_current(stack, layer_index, tx, ty)).then_some(Fill::Source((layer_index, tx, ty)));
+            }
             let meta = stack.tile_render_metadata(layer_index, tx, ty)?;
             let key = TileKey { document_id: meta.document_id, layer_id: meta.layer_id, tile_index: meta.tile_index, mip_factor: 1, smooth, gpu_mips: false };
             let current = this.is_ahead(&key)
                 || this.textures.get(&key).is_some_and(|entry| entry.revision == meta.revision && matches!(entry.texture, TileTex::Gpu(_)));
-            (!current).then_some(Want { layer_index, tx, ty, key, revision: meta.revision })
+            (!current).then_some(Fill::Picture(Want { layer_index, tx, ty, key, revision: meta.revision }))
         };
         let mut view_done = false;
         let mut scanned = 0usize;
         loop {
             // A small batch: the view's tiles first, then the next ones of the whole document.
-            let mut batch: Vec<Want> = Vec::new();
+            let mut batch: Vec<Fill> = Vec::new();
             if !view_done {
                 let (tx0, ty0, tx1, ty1) = view;
                 'view: for layer_index in 0..stack.layer_count() {
@@ -277,8 +301,16 @@ impl TileTextureCache {
             if batch.is_empty() {
                 return false; // (scan budget used up: carry on next pass)
             }
-            let jobs: Vec<Job> = batch.iter().filter_map(|want| self.make_job(stack, want, false)).collect();
-            if !self.build_sync_on_gpu(jobs).is_empty() {
+            let (mut sources, mut pictures) = (Vec::new(), Vec::new());
+            for fill in batch {
+                match fill {
+                    Fill::Source(at) => sources.push(at),
+                    Fill::Picture(want) => pictures.push(want),
+                }
+            }
+            let mut uploads = usize::MAX;
+            let jobs: Vec<Job> = pictures.iter().filter_map(|want| self.make_job(stack, want, false)).collect();
+            if !self.update_sources(stack, &sources, &mut uploads) || !self.build_sync_on_gpu(jobs).is_empty() {
                 return false; // (no atlas room: try again next pass)
             }
             if started.elapsed().as_micros() >= budget_us {

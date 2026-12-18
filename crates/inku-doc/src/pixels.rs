@@ -323,7 +323,7 @@ impl Doc {
         for (slot, tile) in doc.tiles.iter_mut().zip(&self.tiles) {
             *slot = tile.as_ref().map(|t| Box::new(Tile { pix: t.pix.clone(), backup: Backup::None, touch: IRect::EMPTY }));
         }
-        doc.render = self.render.iter().map(|m| RenderMeta { revision: m.revision, damage: IRect::EMPTY }).collect();
+        doc.render = self.render.iter().map(|m| RenderMeta { revision: m.revision, damage: IRect::EMPTY, own: m.own }).collect();
         doc
     }
 }

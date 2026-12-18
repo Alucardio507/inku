@@ -1,4 +1,4 @@
-//! The cache on the GPU canvas: starting it, brush strokes applied to resident tiles, the
+//! The cache on the GPU canvas: starting it, brush strokes applied to the layers' sources, the
 //! floating transform and selection overlay, rendering, and building tiles on the GPU.
 
 use super::*;
@@ -51,16 +51,15 @@ impl TileTextureCache {
         if is_group_layer(key.layer_id) {
             return !self.ahead.positions.is_empty() && self.ahead.positions.contains(&(key.layer_id, key.tile_index));
         }
-        !self.ahead.tiles.is_empty() && self.ahead.tiles.contains(&(key.layer_id, key.tile_index))
+        !self.ahead.live.is_empty() && self.ahead.live.contains(&(key.layer_id, key.tile_index))
     }
 
-    /// Write a GPU stroke's results (layer `layer_index`) straight into the resident tiles, so
-    /// they show this frame instead of after the readback. Tiles touched for the first time are
-    /// made resident from the document first (they hold everything before this stroke: earlier
-    /// dabs of it are already in tiles that are ahead). On the canvas's border the scatter also
-    /// writes the edge repeated outward, as the pictures there have it (`doc::picture_clamp`).
-    /// `smooth`: the canvas's filter now. Tiles are keyed with it, as the next pass will look for
-    /// them, even if the last pass still ran with the other filter (it just changed).
+    /// Write a GPU stroke's results (layer `layer_index`) straight into the layer's sources on
+    /// the GPU, so they show this frame instead of after the readback. Sources touched for the
+    /// first time are brought up to date from the document first (they hold everything before
+    /// this stroke: earlier dabs of it are already in sources that are ahead). The positions
+    /// whose pictures show what was painted (by the gutter, its neighbours too) are merged again
+    /// in the next pass (`merge_painted`). `smooth`: the canvas's filter now (see `clear`).
     pub fn gpu_apply_brush(&mut self, stack: &mut LayerStack, layer_index: usize, outputs: Vec<inku_brush::gpu_ink::BrushOutput>, smooth: bool) {
         let Some(layer_id) = stack.layer_id(layer_index) else { return };
         if outputs.is_empty() || self.gpu.as_ref().is_none_or(|g| !g.can_scatter()) {
@@ -71,15 +70,22 @@ impl TileTextureCache {
         let canvas = (stack.width(), stack.height());
         let (t, g) = (doc::TILE, doc::GUTTER);
         let fdiv = |a: i32, b: i32| a.div_euclid(b);
-        let mut touched: Vec<(i32, i32)> = Vec::new();
+        let mut owners: Vec<(i32, i32)> = Vec::new();
         for output in &outputs {
             for chunk in &output.chunks {
                 let r = chunk.rect;
+                if r.x1 <= r.x0 || r.y1 <= r.y0 {
+                    continue;
+                }
+                for ty in fdiv(r.y0, t).max(0)..=fdiv(r.y1 - 1, t).min(th - 1) {
+                    for tx in fdiv(r.x0, t).max(0)..=fdiv(r.x1 - 1, t).min(tw - 1) {
+                        owners.push((tx, ty));
+                    }
+                }
                 for ty in fdiv(r.y0 - g, t).max(0)..=fdiv(r.y1 - 1 + g, t).min(th - 1) {
                     for tx in fdiv(r.x0 - g, t).max(0)..=fdiv(r.x1 - 1 + g, t).min(tw - 1) {
-                        touched.push((tx, ty));
                         // (In the picture of (tx, ty), gutter included; on the canvas edge also
-                        // where the picture repeats it, as the scatter writes it.)
+                        // where the picture repeats it.)
                         let (ox, oy) = (tx * t - g, ty * t - g);
                         let mut local = IRect { x0: (r.x0 - ox).max(0), y0: (r.y0 - oy).max(0), x1: (r.x1 - ox).min(doc::BUF), y1: (r.y1 - oy).min(doc::BUF) };
                         let clamp = doc::picture_clamp(tx, ty, (tw, th), canvas);
@@ -95,77 +101,48 @@ impl TileTextureCache {
                         if local.y1 >= clamp.y1 {
                             local.y1 = doc::BUF;
                         }
-                        let region = self.ahead.painted_region.entry((ty * tw + tx) as usize).or_insert(IRect::EMPTY);
+                        let tile_index = (ty * tw + tx) as usize;
+                        let region = self.ahead.painted_region.entry(tile_index).or_insert(IRect::EMPTY);
                         *region = if region.x1 <= region.x0 { local } else { region.union(local) };
+                        if self.ahead.tiles.insert((layer_id, tile_index)) {
+                            // (The shown groups with this layer are merged from it: ahead too.)
+                            for segment in &self.segments {
+                                if let Segment::Group { k, layers } = segment
+                                    && layers.contains(&layer_index) {
+                                        self.ahead.positions.insert((group_layer_id(*k), tile_index));
+                                    }
+                            }
+                        }
+                        self.ahead.painted.insert((layer_id, tile_index));
+                        self.ahead.reduced.remove(&(layer_id, tile_index));
                     }
                 }
             }
         }
-        touched.sort_unstable();
-        touched.dedup();
-        let document_id = stack.document_id();
+        owners.sort_unstable();
+        owners.dedup();
         let mut table = vec![inku_compositor::NO_SLOT; (tw * th).max(0) as usize];
-        for (tx, ty) in touched {
+        for (tx, ty) in owners {
             let tile_index = (ty * tw + tx) as usize;
-            let key0 = TileKey { document_id, layer_id, tile_index, mip_factor: 1, smooth: self.smooth, gpu_mips: false };
-            if !self.ahead.tiles.contains(&(layer_id, tile_index)) {
-                // First touch: the resident copy must hold the document's picture of the tile.
-                let meta = stack.tile_render_metadata(layer_index, tx, ty);
-                let current = match (&meta, self.textures.get(&key0)) {
-                    (Some(meta), Some(entry)) => entry.revision == meta.revision && matches!(entry.texture, TileTex::Gpu(_)),
-                    _ => false,
-                };
-                if !current {
-                    let Some(gpu) = self.gpu.as_mut() else { return };
-                    let slot = match self.textures.get(&key0).map(|entry| &entry.texture) {
-                        Some(TileTex::Gpu(slot)) => slot.clone(),
-                        _ => match gpu.alloc(0) {
-                            Some(slot) => slot,
-                            None => continue,
-                        },
-                    };
-                    let serial = *self.take_serial.entry((layer_id, tile_index)).or_insert(0);
-                    let revision = match stack.tile_render_data(layer_index, tx, ty) {
-                        Some(data) => {
-                            if tx == 0 || ty == 0 || tx == tw - 1 || ty == th - 1 {
-                                // (The edge repeated outward: put together here, as the CPU does.)
-                                let mut pixels = data.pixels.to_vec();
-                                clamp_outside(&mut pixels, tx, ty, tw, th, canvas.0, canvas.1);
-                                gpu.upload(&slot, doc::as_bytes(&pixels), None);
-                            } else {
-                                gpu.upload_window(&slot, &data.pixels, None);
-                            }
-                            data.revision
-                        }
-                        None => {
-                            gpu.upload(&slot, doc::as_bytes(&vec![0u32; (doc::BUF * doc::BUF) as usize]), None);
-                            NO_REVISION
-                        }
-                    };
-                    self.prepared.remove(&key0);
-                    self.textures.insert(key0, CachedTexture { revision, serial, used: self.tick, texture: TileTex::Gpu(slot) });
+            if !self.ahead.sources.contains(&(layer_id, tile_index)) {
+                // First touch: the source must hold the document's tile.
+                let mut uploads = usize::MAX;
+                self.update_sources(stack, &[(layer_index, tx, ty)], &mut uploads);
+                if !self.source_current(stack, layer_index, tx, ty) {
+                    continue; // (no atlas room: the readback brings it)
                 }
-                self.ahead.tiles.insert((layer_id, tile_index));
             }
-            if let Some(CachedTexture { texture: TileTex::Gpu(slot), .. }) = self.textures.get_mut(&key0)
-                && let Some(code) = inku_compositor::GpuCanvas::slot_code(slot) {
-                    table[tile_index] = code;
-                    // (The shown groups with this layer are merged from it: ahead too.)
-                    for segment in &self.segments {
-                        if let Segment::Group { k, layers } = segment
-                            && layers.contains(&layer_index) {
-                                self.ahead.positions.insert((group_layer_id(*k), tile_index));
-                            }
-                    }
-                    self.ahead.painted.insert((layer_id, tile_index));
-                    self.ahead.reduced.remove(&(layer_id, tile_index));
-                }
-            if let Some(entry) = self.textures.get_mut(&key0) {
-                entry.used = self.tick;
+            let Some(slot) = self.paintable_source(stack, layer_index, tx, ty) else { continue };
+            self.ahead.sources.insert((layer_id, tile_index));
+            if let Some(source) = self.sources.get_mut(&(layer_id, tile_index)) {
+                source.used = self.tick;
+            }
+            if let Some(code) = inku_compositor::GpuCanvas::slot_code(&slot) {
+                table[tile_index] = code;
             }
         }
         if let Some(gpu) = self.gpu.as_mut() {
-            gpu.scatter_brush(&outputs, &table, (tw as u32, th as u32), (canvas.0 as u32, canvas.1 as u32));
+            gpu.scatter_brush(&outputs, &table, (tw as u32, th as u32));
         }
         // Draw again: what changed is on the GPU only, the document's stamps do not show it.
         self.signature = None;
@@ -187,8 +164,20 @@ impl TileTextureCache {
         }
         let document_id = stack.document_id();
         let (tw, _) = stack.tile_grid();
-        for (layer_id, tile_index) in self.ahead.tiles.drain().collect::<Vec<_>>() {
-            let Some(layer_index) = (0..stack.layer_count()).find(|&i| stack.layer_id(i) == Some(layer_id)) else { continue };
+        let ids: Vec<Option<u64>> = (0..stack.layer_count()).map(|i| stack.layer_id(i)).collect();
+        let index_of = |layer_id: u64| ids.iter().position(|&id| id == Some(layer_id));
+        // The sources it painted hold the document's tiles now.
+        for (layer_id, tile_index) in std::mem::take(&mut self.ahead.sources) {
+            let Some(layer_index) = index_of(layer_id) else { continue };
+            let (tx, ty) = ((tile_index as i32) % tw, (tile_index as i32) / tw);
+            let Some(own) = stack.tile_source_revision(layer_index, tx, ty) else { continue };
+            if let Some(source) = self.sources.get_mut(&(layer_id, tile_index)) {
+                source.revision = own;
+            }
+        }
+        // So do the live layers' pictures merged from them.
+        for (layer_id, tile_index) in std::mem::take(&mut self.ahead.live) {
+            let Some(layer_index) = index_of(layer_id) else { continue };
             let key0 = TileKey { document_id, layer_id, tile_index, mip_factor: 1, smooth: self.smooth, gpu_mips: false };
             let Some(entry) = self.textures.get_mut(&key0) else { continue };
             if !matches!(entry.texture, TileTex::Gpu(_)) {
@@ -202,6 +191,7 @@ impl TileTextureCache {
             entry.serial = *serial;
             self.prepared.remove(&key0);
         }
+        self.ahead.tiles.clear();
         self.ahead.reduced.clear();
         self.projection_stroke_ended(stack);
     }
@@ -290,7 +280,7 @@ impl TileTextureCache {
             };
             // A tile a GPU stroke paints into: its resident copy is newer than the document's
             // pixels. Only the bookkeeping follows the document; nothing is uploaded.
-            if let (true, Some((slot, _))) = (self.ahead.tiles.contains(&(key0.layer_id, key0.tile_index)), old.as_ref()) {
+            if let (true, Some((slot, _))) = (self.ahead.live.contains(&(key0.layer_id, key0.tile_index)), old.as_ref()) {
                 let slot = slot.clone();
                 self.prepared.remove(&key0);
                 self.textures.insert(

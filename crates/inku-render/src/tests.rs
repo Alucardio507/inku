@@ -283,6 +283,38 @@ fn gpu_stroke(cache: &mut TileTextureCache, stack: &mut LayerStack, factor: u8, 
     check(cache, stack, factor, smooth, &format!("{what}, after the stroke"));
 }
 
+/// Paper (one colour everywhere: its whole tiles are kept as that colour, no slot) under a
+/// translucent layer: merged like any source, a stroke on the paper gives the tiles it touches
+/// a slot holding the paper first, and an undo of the stroke brings the paper back. Live or
+/// not, resident or not.
+#[test]
+fn paper_is_kept_as_its_colour_and_painted_like_any_tile() {
+    for live in [false, true] {
+        for (budget_tiles, resident) in [(1u64 << 20, true), (10, false)] {
+            let Some((mut cache, _gtk)) = gpu_cache() else { return };
+            cache.set_live_layers(if live { &[0] } else { &[] });
+            cache.residency.device_local_override = Some(vram_for(&cache, budget_tiles));
+            let mut stack = LayerStack::with_paper(1100, 800, (240, 236, 228));
+            stack.begin_stroke();
+            stack.fill_rect(IRect { x0: 100, y0: 100, x1: 700, y1: 500 }, inku_core::pixel::Ink::solid(u32::from_ne_bytes([20, 40, 60, 128])));
+            stack.end_stroke();
+            stack.select_layer(0);
+            settle(&mut cache, &mut stack, 1, false);
+            assert_eq!(cache.residency.on, resident);
+            check(&mut cache, &mut stack, 1, false, "paper");
+            let colours = cache.sources.values().filter(|s| matches!(s.pixels, SourcePixels::Colour(_))).count();
+            // (A live paper is shown from its own pictures: its sources wait until it is merged.)
+            if resident && !live {
+                assert!(colours >= 6, "whole paper tiles kept as their colour ({colours})");
+            }
+            gpu_stroke(&mut cache, &mut stack, 2, false, IRect { x0: 200, y0: 240, x1: 900, y1: 300 }, "stroke over the paper");
+            stack.undo();
+            settle(&mut cache, &mut stack, 1, false);
+            check(&mut cache, &mut stack, 1, false, "paper, the stroke undone");
+        }
+    }
+}
+
 /// Every level, in both filters, through the paths that pick tile keys: first view, zooming
 /// through every level, opening another drawing, creating a blank one and painting into it
 /// with a GPU stroke at once (before any pass: the path where a reset filter once filed
@@ -434,13 +466,14 @@ fn full_residency_builds_every_level_on_the_gpu_in_one_pass() {
                 }
             }
             assert_eq!(cache.residency.on, resident);
-            let tile_bytes = cache.gpu.as_ref().map_or(0, |g| g.level0_tile_bytes());
-            assert!(tile_bytes >= inku_compositor::level0_texel_bytes(), "a resident tile costs at least its texels");
-            let level0 = cache.textures.keys().filter(|key| key.mip_factor == 1 && !is_group_layer(key.layer_id)).count();
+            let tile_bytes = cache.gpu.as_ref().map_or(0, |g| g.source_tile_bytes());
+            assert!(tile_bytes >= inku_compositor::source_texel_bytes(), "a resident source costs at least its texels");
+            // (Every tile of the busy drawing has pixels of several colours: each in a slot.)
+            let held = cache.sources.values().filter(|s| matches!(s.pixels, SourcePixels::Slot(_))).count();
             if resident {
-                assert_eq!(level0, stack.tile_count(), "every tile resident");
+                assert_eq!(held, stack.source_tile_count(), "every tile resident");
             } else {
-                assert!(level0 < stack.tile_count(), "over budget: not filled ({level0} of {})", stack.tile_count());
+                assert!(held < stack.source_tile_count(), "over budget: not filled ({held} of {})", stack.source_tile_count());
             }
             let (tw, th) = stack.tile_grid();
             for factor in [2u8, 4, 8, 16] {
@@ -771,3 +804,4 @@ fn measured_budget_leaves_room_for_a_stroke_and_the_levels() {
     assert!(budget < 9 * gib && budget > 7 * gib);
     assert_eq!(measured_budget(4 * gib, 3 * gib, 4096), 0, "a busy small card: tiled residency");
 }
+

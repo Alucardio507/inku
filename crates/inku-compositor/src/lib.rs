@@ -78,7 +78,7 @@ mod tests;
 pub mod testing;
 
 pub use self::{atlas::*, frame::*, reduce::*, target::*};
-pub use self::merge::{MergeJob, MergeLayer};
+pub use self::merge::{MergeJob, MergeLayer, MergeSource};
 pub use self::selection::{Band, Coverage, EDGE_BINS, EdgeDraw, Overlay, PulseDraw, SelectionOverlay};
 
 // ---- the compositor ---------------------------------------------------------------------------
@@ -95,8 +95,8 @@ pub struct GpuCanvas {
     uniform: wgpu::Buffer,
     instances: Option<wgpu::Buffer>,
     instance_capacity: u64,
-    /// Atlas pages per mip exponent (side = BUF >> exp).
-    pages: [Vec<Page>; 5],
+    /// Atlas pages per family (mip exponent, side = BUF >> exp; or `SOURCE`).
+    pages: [Vec<Page>; FAMILIES],
     lists: Rc<RefCell<FreeLists>>,
     targets: Vec<Target>,
     /// What the last frame drew, and the GTK texture it produced (reused while nothing changes).
@@ -112,6 +112,8 @@ pub struct GpuCanvas {
     device_local: u64,
     /// What one layer of a level-0 atlas page costs in video memory (see `level0_tile_bytes`).
     level0_layer_bytes: u64,
+    /// The same for a layer source (see `source_tile_bytes`).
+    source_layer_bytes: u64,
     tick: u64,
     /// Uploads waiting for `flush_uploads`: their bytes (rows padded for the copy) and where
     /// each goes.
@@ -338,7 +340,8 @@ impl GpuCanvas {
         };
         let page_layers = PAGE_LAYERS.min(device.limits().max_texture_array_layers).max(1);
         let device_local = device_local_bytes(device).unwrap_or(0);
-        let level0_layer_bytes = page_layer_bytes(device, page_layers).unwrap_or_else(level0_texel_bytes);
+        let level0_layer_bytes = page_layer_bytes(device, inku_doc::BUF as u32, page_layers).unwrap_or_else(level0_texel_bytes);
+        let source_layer_bytes = page_layer_bytes(device, inku_doc::TILE as u32, page_layers).unwrap_or_else(source_texel_bytes);
         inku_diag::log::fact(
             "gpu_device_local_memory",
             format!("{}; a full-resolution atlas tile takes {} KiB", inku_diag::perf::format_bytes(device_local), level0_layer_bytes >> 10),
@@ -366,6 +369,7 @@ impl GpuCanvas {
             page_layers,
             device_local,
             level0_layer_bytes,
+            source_layer_bytes,
             tick: 0,
             staged: Vec::new(),
             window_scratch: Vec::new(),
@@ -391,9 +395,9 @@ impl GpuCanvas {
 
     /// GPU memory held by the atlases and output images, for the diagnostic log.
     pub fn memory_bytes(&self) -> u64 {
-        let pages: u64 = (0..5)
+        let pages: u64 = (0..FAMILIES)
             .map(|exp| {
-                let side = (inku_doc::BUF as u64) >> exp;
+                let side = slot_side(exp as u8) as u64;
                 self.pages[exp].len() as u64 * side * side * 4 * self.page_layers as u64
             })
             .sum();

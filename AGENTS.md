@@ -118,15 +118,15 @@ wet/mod.rs ~450L The wet engine (`Smudge`): the Blend tool's, and the pen's with
 wet/paint.rs ~200L The paint the brush carries, the parts decided on the CPU for the GPU
 wet/tests.rs ~750L Tests of the wet engine (on the GPU: they need a compute device
 ### inku-compositor (crates/inku-compositor/src/) gtk: The GPU canvas compositor: every visible tile of every layer drawn into dmabuf images GTK shows, with the floating transform, the canvas shape and the selection overlay. Uses inku-brush, inku-core, inku-diag, inku-doc, inku-gpu, inku-mip
-atlas.rs ~500L The tile atlases: pages of texture array layers, one family per mip
+atlas.rs ~550L The tile atlases: pages of texture array layers, one family per mip
 frame.rs ~600L A frame: the tiles, the floating transform and the canvas shape
 lib.rs ~400L The GPU canvas compositor: every visible tile of every layer is drawn
-merge.rs ~400L The layer merge: the visible layers of a tile position stacked into one
-reduce.rs ~300L Work on resident tiles GPU to GPU: reducing a zoom level
+merge.rs ~500L The layer merge: the visible layers of a tile position stacked into one
+reduce.rs ~250L Work on resident tiles GPU to GPU: reducing a zoom level
 selection.rs ~600L The selection overlay, drawn by a shader: the glint over what
 target.rs ~600L The images GTK shows: dmabuf-exportable Vulkan images allocated
 testing.rs ~50L For tests, here and in the crates above (the `testing` feature): a GPU
-tests.rs ~950L Tests of the GPU canvas, and the shared test canvas other modules'
+tests.rs ~1000L Tests of the GPU canvas, and the shared test canvas other modules'
 ### inku-core (crates/inku-core/src/): The plain maths everything stands on: pixels, rectangles and rasters, transforms, the view, colour conversions, the CPU pool
 calc.rs ~150L A tiny calculator for number fields (as in Krita): type `1024*2`
 color_math.rs ~100L UI-independent colour conversion routines shared by the document engine
@@ -149,7 +149,7 @@ paint.rs ~400L Painting into a layer: rectangles, spans and hulls of ink (clippe
 pick.rs ~600L Several layers at once: Ctrl+click in the layer list picks layers
 pixels.rs ~350L A layer's pixels as a whole: reading them (a pixel, a row, all
 preview.rs ~250L Live previews over a layer (effects): the base the preview is computed
-render_data.rs ~250L What the canvas reads from the stack to draw it: per-tile render data
+render_data.rs ~300L What the canvas reads from the stack to draw it: per-tile render data
 select.rs ~750L Selection: which canvas pixels may be painted
 snapshot.rs ~500L The document as data: snapshots for saving (taken without stopping
 stack_history.rs ~300L The stack's undo history: one timeline over every layer's own history
@@ -200,12 +200,13 @@ cpu.rs ~150L The mip filters on the CPU: the exact reference of the GPU's
 lib.rs ~650L The canvas mip filters: zoomed-out tiles reduced by a separable
 ### inku-render (crates/inku-render/src/) gtk: The tile cache between the document and the screen: which tiles and zoom levels each frame wants, built off the main thread, kept on the GPU canvas or as GDK textures. Uses inku-brush, inku-compositor, inku-core, inku-diag, inku-doc, inku-gpu, inku-mip
 gpu.rs ~450L The cache on the GPU canvas: starting it, brush strokes applied
-lib.rs ~350L GTK/GDK presentation resources for document tiles
+lib.rs ~400L GTK/GDK presentation resources for document tiles
 mip.rs ~150L The mip maths on the CPU: which zoom level a view wants and prefetches
-projection.rs ~1000L The projection, what the GPU canvas shows: the visible layers merged
-residency.rs ~350L Full residency on the GPU canvas: when the whole document fits a share
-tests.rs ~750L Tests of the tile cache: mips, residency, the worker and the GPU path
-verify.rs ~200L Checks for the benchmark and tests: read the GPU's tiles and frames
+projection.rs ~1100L The projection, what the GPU canvas shows: the visible layers merged
+residency.rs ~400L Full residency on the GPU canvas: when the whole document fits a share
+sources.rs ~150L The layers' sources on the GPU canvas: each layer's own tiles, without
+tests.rs ~800L Tests of the tile cache: mips, residency, the worker and the GPU path
+verify.rs ~200L Checks for the benchmark and tests: read the GPU's sources, tiles
 visible.rs ~650L Each frame's tiles: what the view wants, what is ready, what is built
 worker.rs ~400L The mip worker: a thread that builds a zoom level's tile pictures
 <!-- map:end -->

@@ -337,7 +337,7 @@ impl TileTextureCache {
         if let Some(mut protected) = visible {
             // The resident copies a GPU stroke paints into are the only up-to-date picture of
             // those tiles until its readbacks land: never evicted meanwhile.
-            for &(layer_id, tile_index) in &self.ahead.tiles {
+            for &(layer_id, tile_index) in &self.ahead.live {
                 protected.insert(TileKey { document_id: stack.document_id(), layer_id, tile_index, mip_factor: 1, smooth, gpu_mips: false });
             }
             // (The stand-ins are never evicted: `trim_lru` exempts their level.)
