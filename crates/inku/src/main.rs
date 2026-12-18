@@ -101,6 +101,8 @@ use inku_diag::log;
 use gtk::{gio, glib, prelude::*};
 
 fn main() -> glib::ExitCode {
+    // First: it sets GDK_DEBUG, before any thread or GTK exists.
+    app::pacing::prepare(bench::paces_itself());
     log::install_panic_hook();
     app::install_glib_capture(); // GTK / GDK / GSK / GLib warnings and criticals
     log::install_rust_log_capture(); // wgpu / naga / Vulkan driver warnings and errors

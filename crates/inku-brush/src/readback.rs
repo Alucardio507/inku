@@ -118,7 +118,7 @@ impl<P> Readbacks<P> {
     /// whether to wait for the device at all. On any error the remaining results are dropped.
     pub(crate) fn collect(
         &mut self,
-        instance: &wgpu::Instance,
+        context: &inku_gpu::GpuContext,
         mode: Collect,
         mut apply: impl FnMut(&[u8], &P) -> Result<(), ()>,
     ) -> Result<(), ()> {
@@ -131,7 +131,10 @@ impl<P> Readbacks<P> {
             Collect::All => 0,
         };
         // Cheap and non-blocking: runs the callbacks of everything that has finished.
-        instance.poll_all(false);
+        if !context.poll() {
+            self.pending.clear();
+            return Err(());
+        }
         let (mut blocked_us, mut stalls, mut waited) = (0u64, 0u32, false);
         loop {
             let mut applied = 0usize;
@@ -160,7 +163,10 @@ impl<P> Readbacks<P> {
                 std::thread::sleep(std::time::Duration::from_micros(100));
             }
             let waiting = std::time::Instant::now();
-            instance.poll_all(true);
+            if !context.wait(None, None) {
+                self.pending.clear();
+                return Err(());
+            }
             blocked_us += waiting.elapsed().as_micros() as u64;
             waited = true;
         }

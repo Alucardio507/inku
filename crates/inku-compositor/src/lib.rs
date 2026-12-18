@@ -154,17 +154,18 @@ impl GpuCanvas {
     }
 
     /// Submit `commands` after the ones waiting (see `pending`).
-    pub(crate) fn submit(&mut self, commands: wgpu::CommandBuffer) -> wgpu::SubmissionIndex {
+    pub(crate) fn submit(&mut self, label: &'static str, detail: String, commands: wgpu::CommandBuffer) -> wgpu::SubmissionIndex {
         let mut all = self.take_pending();
+        let detail = if all.is_empty() { detail } else { format!("{detail}, with {} queued commands (merges) first", all.len()) };
         all.push(commands);
-        self.context.queue.submit(all)
+        self.context.submit_with(label, detail, all)
     }
 
     /// Send the commands waiting (see `pending`), if any.
     pub(crate) fn flush_pending(&mut self) {
         if !self.pending.is_empty() {
             let all = self.take_pending();
-            self.context.queue.submit(all);
+            self.context.submit("canvas queued merges", all);
         }
     }
 

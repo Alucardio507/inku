@@ -804,6 +804,7 @@ dependencies = [
  "inku-gpu",
  "inku-mip",
  "inku-render",
+ "libc",
  "pollster",
  "rayon",
  "wayland-client",

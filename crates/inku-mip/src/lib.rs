@@ -305,13 +305,15 @@ impl Pipelines {
                 pass.dispatch_workgroups((dst_side as u32).div_ceil(8), (dst_side as u32).div_ceil(8), count as u32);
             }
             encoder.copy_buffer_to_buffer(&scratch.reduced, 0, &scratch.readback, 0, output_bytes);
-            ctx.queue.submit([encoder.finish()]);
+            ctx.submit_with("mip reduce (read back)", format!("{count} tiles, 1/{factor}"), [encoder.finish()]);
 
             let slice = scratch.readback.slice(..output_bytes);
             let (tx, rx) = mpsc::sync_channel(1);
             slice.map_async(wgpu::MapMode::Read, move |result| { let _ = tx.send(result); });
-            ctx.instance.poll_all(true);
-            rx.recv().ok()?.ok()?;
+            if !ctx.wait(None, None) {
+                return None;
+            }
+            rx.recv_timeout(std::time::Duration::from_secs(1)).ok()?.ok()?;
             let view = slice.get_mapped_range().ok()?;
             let words: &[u32] = bytemuck::cast_slice(&view);
             for tile in words.chunks_exact(output_pixels) {
@@ -455,7 +457,7 @@ impl Pipelines {
             }
             // Submitted per batch: the next batch rewrites the same scratch buffers, and queue
             // writes land before the submit that follows them.
-            ctx.queue.submit([encoder.finish()]);
+            ctx.submit_with("mip reduce into atlas", format!("{count} tiles, 1/{factor}"), [encoder.finish()]);
         }
         inku_diag::perf::mip_batch(tiles.len() as u64, started.elapsed().as_micros() as u64, true);
         true
@@ -588,7 +590,13 @@ impl Pipelines {
                     pass.dispatch_workgroups((dst_side as u32).div_ceil(8), (dst_side as u32).div_ceil(8), count);
                 }
             }
-            ctx.queue.submit(before.drain(..).chain([encoder.finish()]));
+            let detail = format!(
+                "{} tiles in {} batches, 1/{factor}, smooth {smooth}, with {} commands queued before (merges)",
+                submission.iter().map(|(s, _)| s.len()).sum::<usize>(),
+                submission.len(),
+                before.len()
+            );
+            ctx.submit_with("mip reduce atlas to atlas", detail, before.drain(..).chain([encoder.finish()]));
         }
         inku_diag::perf::mip_batch(src_layers.len() as u64, started.elapsed().as_micros() as u64, true);
         true

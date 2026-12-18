@@ -167,6 +167,18 @@ impl Run {
             }
             last_presented = Some(presented);
         }
+        // When inku paces the frames, GTK's timings have few presentations: ours has them all.
+        if crate::app::pacing::free() {
+            let from = self.started.unwrap_or(0) + (WARMUP_S * 1e6) as i64;
+            let shown: Vec<(i64, u64)> = crate::app::pacing::take_presentations().into_iter().filter(|&(at, _)| at >= from).collect();
+            self.samples.presented_ms = shown.windows(2).map(|w| (w[1].0 - w[0].0) as f32 / 1000.0).collect();
+            if let (Some(first), Some(last)) = (shown.first(), shown.last())
+                && last.0 > first.0
+            {
+                self.samples.shown_fps = Some((shown.len() - 1) as f32 * 1e6 / (last.0 - first.0) as f32);
+            }
+            self.samples.discarded = crate::app::pacing::take_discarded();
+        }
 
         let run = {
             let n = self.runs_done.entry(sc.name).or_insert(0);
@@ -245,6 +257,9 @@ impl Run {
         } else {
             self.report.push_str(&describe("frame interval", &s.frame_ms));
             self.report.push_str(&describe("presented", &s.presented_ms));
+            if let Some(shown) = s.shown_fps {
+                let _ = writeln!(self.report, "  shown            {shown:6.1} fps (refreshes with a new frame); {} frames replaced before shown", s.discarded);
+            }
             self.report.push_str(&describe("frame CPU", &s.cpu_ms));
             self.report.push_str(&describe("  before canvas", &s.before_ms));
             self.report.push_str(&describe("  canvas snapshot", &s.snapshot_ms));
@@ -333,6 +348,10 @@ impl Run {
         add_dist(res, name, run, "frame", &s.frame_ms);
         if !self.burst {
             add_dist(res, name, run, "presented", &s.presented_ms);
+            if let Some(shown) = s.shown_fps {
+                res.add(name, run, "shown_fps", shown as f64);
+                res.add(name, run, "discarded", s.discarded as f64);
+            }
             add_dist(res, name, run, "cpu", &s.cpu_ms);
             add_dist(res, name, run, "after", &s.after_ms);
         }

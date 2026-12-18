@@ -21,10 +21,12 @@ use std::time::{Duration, Instant};
 mod file_status;
 mod ask;
 mod files;
+mod gpu_lost;
 mod size_card;
 mod window;
+pub(crate) mod pacing;
 
-use self::{ask::*, file_status::*, files::*, size_card::*, window::*};
+use self::{ask::*, file_status::*, files::*, gpu_lost::*, size_card::*, window::*};
 pub(crate) use self::window::refresh_hz;
 
 /// No input for this long and the clock stops: thinking counts, walking away does not.
@@ -304,6 +306,7 @@ pub(crate) fn build_ui(gtk_app: &gtk::Application) {
 
     follow_settings(&app);
     wait_for_gpu(&app);
+    watch_gpu(&app);
     // ---- frame statistics (title bar) ----
     if perf::enabled() {
         // Count every frame GTK paints, on the frame clock's own time.
@@ -318,6 +321,7 @@ pub(crate) fn build_ui(gtk_app: &gtk::Application) {
     wire_keyboard(&app);
     focus_on_hover(&app);
     wire_closing(&app);
+    pacing::attach(&window);
     // (in this order: handlers of one signal run in the order they were connected)
     window.present();
     canvas.grab_focus();

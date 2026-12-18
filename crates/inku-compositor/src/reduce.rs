@@ -6,8 +6,8 @@ use super::*;
 /// Writes a brush submit's results (see `inku_brush::gpu_ink::BrushOutput`) into the resident full-resolution
 /// document tiles of the atlas: every changed pixel into its own tile and into the gutter of each
 /// neighbour whose picture's border shows it (the border `doc::TileWindow` builds on upload). One
-/// workgroup layer per chunk; tiles whose slot is on another page are left for that page's
-/// dispatch.
+/// workgroup layer per piece (a chunk cut at tile cells, `scatter_pieces`); tiles whose slot is on
+/// another page are left for that page's dispatch, which gets only the pieces near its tiles.
 pub(super) const SCATTER_SHADER: &str = include_str!("scatter.wgsl");
 
 #[repr(C)]
@@ -33,7 +33,61 @@ pub(super) struct ScatterChunk {
     pub(super) painted: u32,
     pub(super) spans: u32,
     pub(super) span_shift: i32,
-    pub(super) pad: u32,
+    /// Pixels per row of `painted` (the whole chunk's width: a piece reads its rows).
+    pub(super) stride: u32,
+}
+
+/// Cut a brush output's chunks at tile cells and give each piece to every page holding a tile
+/// whose picture shows it (its cell's tile or a neighbour, by the gutter): `(page, pieces)`.
+/// Every pixel is dispatched once per such page, instead of once per page holding any tile of
+/// the layer (all of them, on a big resident drawing: that took seconds and the kernel reset
+/// the GPU).
+pub(super) fn scatter_pieces(chunks: &[inku_brush::gpu_ink::OutputChunk], table: &[u32], grid: (u32, u32)) -> Vec<(u32, Vec<ScatterChunk>)> {
+    use inku_doc::TILE;
+    let (gw, gh) = (grid.0 as i32, grid.1 as i32);
+    let mut by_page: std::collections::BTreeMap<u32, Vec<ScatterChunk>> = Default::default();
+    let mut pages: Vec<u32> = Vec::with_capacity(9);
+    for c in chunks {
+        let r = c.rect;
+        if r.x1 <= r.x0 || r.y1 <= r.y0 {
+            continue;
+        }
+        let stride = (r.x1 - r.x0) as u32;
+        for ty in (r.y0.div_euclid(TILE)).max(0)..=((r.y1 - 1).div_euclid(TILE)).min(gh - 1) {
+            for tx in (r.x0.div_euclid(TILE)).max(0)..=((r.x1 - 1).div_euclid(TILE)).min(gw - 1) {
+                // (GUTTER < TILE: a pixel of this cell shows in this tile and its 8 neighbours at most.)
+                pages.clear();
+                for ny in (ty - 1).max(0)..=(ty + 1).min(gh - 1) {
+                    for nx in (tx - 1).max(0)..=(tx + 1).min(gw - 1) {
+                        let code = table[(ny * gw + nx) as usize];
+                        if code != NO_SLOT && !pages.contains(&(code >> 16)) {
+                            pages.push(code >> 16);
+                        }
+                    }
+                }
+                if pages.is_empty() {
+                    continue;
+                }
+                let (x0, y0) = (r.x0.max(tx * TILE), r.y0.max(ty * TILE));
+                let (x1, y1) = (r.x1.min((tx + 1) * TILE), r.y1.min((ty + 1) * TILE));
+                let (dx, dy) = ((x0 - r.x0) as u32, (y0 - r.y0) as u32);
+                let piece = ScatterChunk {
+                    x0,
+                    y0,
+                    w: x1 - x0,
+                    h: y1 - y0,
+                    painted: c.painted_word + dy * stride + dx,
+                    spans: c.span_word + dy * 2,
+                    span_shift: x0 - c.span_x0,
+                    stride,
+                };
+                for &page in &pages {
+                    by_page.entry(page).or_default().push(piece);
+                }
+            }
+        }
+    }
+    by_page.into_iter().collect()
 }
 
 /// No resident slot for this tile in a scatter table.
@@ -175,73 +229,68 @@ impl GpuCanvas {
         };
         let layout = pipeline.get_bind_group_layout(0);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku brush scatter") });
-        for &page_index in &pages {
-            let Some(page) = self.pages[0].get(page_index as usize) else { continue };
-            let view = page.texture.create_view(&wgpu::TextureViewDescriptor {
-                dimension: Some(wgpu::TextureViewDimension::D2Array),
-                ..Default::default()
-            });
-            let uniform = ScatterUniform {
-                tiles_w: grid.0,
-                tiles_h: grid.1,
-                page: page_index,
-                tile: inku_doc::TILE,
-                gutter: inku_doc::GUTTER,
-                buf: inku_doc::BUF,
-                canvas_w: canvas.0 as i32,
-                canvas_h: canvas.1 as i32,
-            };
-            let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("inku scatter parameters"),
-                size: std::mem::size_of::<ScatterUniform>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            self.context.queue.write_buffer(&uniform_buffer, 0, bytemuck::bytes_of(&uniform));
-            for output in outputs {
-                if output.chunks.is_empty() {
+        let mut uniforms: std::collections::HashMap<u32, wgpu::Buffer> = Default::default();
+        let mut dispatched = 0usize;
+        for output in outputs {
+            for (page_index, pieces) in scatter_pieces(&output.chunks, table, grid) {
+                if !pages.contains(&page_index) {
                     continue;
                 }
-                let chunks: Vec<ScatterChunk> = output
-                    .chunks
-                    .iter()
-                    .map(|c| ScatterChunk {
-                        x0: c.rect.x0,
-                        y0: c.rect.y0,
-                        w: c.rect.x1 - c.rect.x0,
-                        h: c.rect.y1 - c.rect.y0,
-                        painted: c.painted_word,
-                        spans: c.span_word,
-                        span_shift: c.rect.x0 - c.span_x0,
-                        pad: 0,
-                    })
-                    .collect();
-                let (max_w, max_h) = chunks.iter().fold((0, 0), |(w, h), c| (w.max(c.w), h.max(c.h)));
-                let chunk_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("inku scatter chunks"),
-                    size: (chunks.len() * std::mem::size_of::<ScatterChunk>()) as u64,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
+                let Some(page) = self.pages[0].get(page_index as usize) else { continue };
+                let view = page.texture.create_view(&wgpu::TextureViewDescriptor {
+                    dimension: Some(wgpu::TextureViewDimension::D2Array),
+                    ..Default::default()
                 });
-                self.context.queue.write_buffer(&chunk_buffer, 0, bytemuck::cast_slice(&chunks));
-                let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("inku scatter bindings"),
-                    layout: &layout,
-                    entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: output.buffer.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 1, resource: chunk_buffer.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 2, resource: table_buffer.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 3, resource: uniform_buffer.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&view) },
-                    ],
+                let uniform_buffer = uniforms.entry(page_index).or_insert_with(|| {
+                    let uniform = ScatterUniform {
+                        tiles_w: grid.0,
+                        tiles_h: grid.1,
+                        page: page_index,
+                        tile: inku_doc::TILE,
+                        gutter: inku_doc::GUTTER,
+                        buf: inku_doc::BUF,
+                        canvas_w: canvas.0 as i32,
+                        canvas_h: canvas.1 as i32,
+                    };
+                    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("inku scatter parameters"),
+                        size: std::mem::size_of::<ScatterUniform>() as u64,
+                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    self.context.queue.write_buffer(&buffer, 0, bytemuck::bytes_of(&uniform));
+                    buffer
                 });
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("inku brush scatter"), timestamp_writes: None });
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &bind, &[]);
-                pass.dispatch_workgroups((max_w.max(1) as u32).div_ceil(16), (max_h.max(1) as u32).div_ceil(16), chunks.len() as u32);
+                // (A piece is at most a tile cell; the workgroup grid's third axis is capped.)
+                for part in pieces.chunks(65_535) {
+                    let chunk_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("inku scatter chunks"),
+                        size: std::mem::size_of_val(part) as u64,
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    self.context.queue.write_buffer(&chunk_buffer, 0, bytemuck::cast_slice(part));
+                    let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("inku scatter bindings"),
+                        layout: &layout,
+                        entries: &[
+                            wgpu::BindGroupEntry { binding: 0, resource: output.buffer.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 1, resource: chunk_buffer.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 2, resource: table_buffer.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 3, resource: uniform_buffer.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&view) },
+                        ],
+                    });
+                    let (max_w, max_h) = part.iter().fold((1, 1), |(w, h), c| (w.max(c.w), h.max(c.h)));
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("inku brush scatter"), timestamp_writes: None });
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(0, &bind, &[]);
+                    pass.dispatch_workgroups((max_w as u32).div_ceil(16), (max_h as u32).div_ceil(16), part.len() as u32);
+                    dispatched += part.iter().map(|c| (c.w * c.h) as usize).sum::<usize>();
+                }
             }
         }
-        self.submit(encoder.finish());
+        self.submit("brush scatter into canvas tiles", format!("{} outputs, {:.1} Mpx dispatched", outputs.len(), dispatched as f64 / 1e6), encoder.finish());
         self.lists.borrow_mut().generation += 1;
         true
     }

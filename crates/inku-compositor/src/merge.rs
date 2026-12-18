@@ -376,6 +376,12 @@ impl GpuCanvas {
             }
         }
         // (Sent with the canvas's next submit: see `GpuCanvas::pending`.)
+        inku_gpu::note_next_submit(format!(
+            "layer merge: {} tiles, {} layer reads, {} MB",
+            jobs.len(),
+            entries.len() / 2,
+            jobs.iter().map(|j| ((j.region.x1 - j.region.x0).max(0) as u64) * ((j.region.y1 - j.region.y0).max(0) as u64) * 4).sum::<u64>() >> 20
+        ));
         self.pending.push(encoder.finish());
         self.merge_pending = true;
     }

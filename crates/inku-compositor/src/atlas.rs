@@ -143,10 +143,13 @@ pub(super) fn read_image(context: &GpuContext, texture: &wgpu::Texture, width: u
         },
         wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
     );
-    context.queue.submit(Some(encoder.finish()));
+    context.submit("canvas read image", Some(encoder.finish()));
     buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-    let _ = device.poll(wgpu::PollType::wait_indefinitely());
-    let data = buffer.slice(..).get_mapped_range().expect("mapped");
+    // (Nothing to read on a lost device: an empty picture.)
+    if !context.wait(None, None) {
+        return Vec::new();
+    }
+    let Ok(data) = buffer.slice(..).get_mapped_range() else { return Vec::new() };
     let mut out = Vec::with_capacity((width * height * 4) as usize);
     for y in 0..height {
         let start = (y * row) as usize;
@@ -368,7 +371,7 @@ impl GpuCanvas {
                 wgpu::Extent3d { width: copy.w, height: copy.h, depth_or_array_layers: 1 },
             );
         }
-        self.submit(encoder.finish());
+        self.submit("canvas uploads", format!("{} staged copies", self.staged.len()), encoder.finish());
         self.staged.clear();
         self.copies.clear();
         self.window_used = 0;
@@ -414,9 +417,11 @@ impl GpuCanvas {
             },
             wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
         );
-        self.context.queue.submit(Some(encoder.finish()));
+        self.context.submit("canvas read tile", Some(encoder.finish()));
         buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-        device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
+        if !self.context.wait(None, None) {
+            return None;
+        }
         let data = buffer.slice(..).get_mapped_range().ok()?;
         let mut out = Vec::with_capacity((side * side * 4) as usize);
         for y in 0..side {
@@ -462,9 +467,11 @@ impl GpuCanvas {
                 wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
             );
         }
-        self.context.queue.submit(Some(encoder.finish()));
+        self.context.submit_with("canvas read tiles", format!("{} tiles", slots.len()), Some(encoder.finish()));
         buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-        device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
+        if !self.context.wait(None, None) {
+            return None;
+        }
         let data = buffer.slice(..).get_mapped_range().ok()?;
         let mut all = Vec::with_capacity(slots.len());
         for &(offset, side, row) in &layout {

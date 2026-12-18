@@ -376,7 +376,7 @@ impl SmudgeGpu {
             if self.source.is_some() {
                 enc.copy_buffer_to_buffer(&self.src, 0, &src, 0, self.used as u64 * SRC_SLOT_BYTES);
             }
-            self.ctx.queue.submit([enc.finish()]);
+            self.ctx.submit("wet resident grow", [enc.finish()]);
         }
         self.state = state;
         self.sel = sel;
@@ -651,7 +651,7 @@ impl SmudgeGpu {
             self.outputs.push(BrushOutput { buffer, chunks: vec![chunk] });
         }
         let Some(r) = direct else {
-            ctx.queue.submit([enc.finish()]);
+            ctx.submit_with("wet jobs", format!("{} jobs", jobs.len()), [enc.finish()]);
             return Ok(());
         };
         // Back with this submit: the pixels and the event's spans. Nothing else was held back, so
@@ -662,7 +662,7 @@ impl SmudgeGpu {
         enc.copy_buffer_to_buffer(&self.out_px, 0, &staging, 0, px_bytes);
         enc.copy_buffer_to_buffer(&self.ctl, (SPAN0 as u64 + 2 * r.y0 as u64) * 4, &staging, px_bytes, span_bytes);
         enc.clear_buffer(&self.ctl, (SPAN0 as u64 + 2 * self.h as u64 + 2 * r.y0 as u64) * 4, Some(span_bytes));
-        ctx.queue.submit([enc.finish()]);
+        ctx.submit_with("wet jobs (read back)", format!("{} jobs", jobs.len()), [enc.finish()]);
         self.readbacks.push(staging, px_bytes + span_bytes, vec![r]);
         Ok(())
     }
@@ -734,7 +734,7 @@ impl SmudgeGpu {
         for r in &rects {
             enc.clear_buffer(&self.ctl, since(r.y0), Some((r.y1 - r.y0) as u64 * 8));
         }
-        ctx.queue.submit([enc.finish()]);
+        ctx.submit_with("wet read back", format!("{} rects", rects.len()), [enc.finish()]);
         self.readbacks.push(staging, px_bytes + span_bytes, rects);
         Ok(())
     }
@@ -756,7 +756,7 @@ impl SmudgeGpu {
         if self.dirty.due(mode == Collect::All) {
             self.read_back()?;
         }
-        self.readbacks.collect(&self.ctx.instance, mode, |view, rects| {
+        self.readbacks.collect(&self.ctx, mode, |view, rects| {
             let words: &[u32] = bytemuck::cast_slice(view);
             let px_words: usize = rects.iter().map(|r| (r.x1 - r.x0) as usize * (r.y1 - r.y0) as usize).sum();
             let (mut px_at, mut span_at) = (0, px_words);

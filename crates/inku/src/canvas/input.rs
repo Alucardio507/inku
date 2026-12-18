@@ -120,6 +120,8 @@ impl State {
             }
             // A hidden layer is never drawn on: the marks could not be seen.
             1 if !self.space && self.doc.active_hidden() => self.say(HIDDEN_LAYER),
+            // Strokes draw on the GPU only: after it was lost they would draw nothing.
+            1 if !self.space && inku_gpu::device_lost() => self.say(GPU_LOST),
             1 if !self.space => {
                 let tool = if eraser { Tool::Eraser } else { self.tool };
                 let style = self.style(tool);

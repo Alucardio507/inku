@@ -228,7 +228,7 @@ impl Gpu {
     /// older finished ones are dropped.
     fn collect(&mut self) -> Result<Option<(u32, u32, Vec<u8>)>, ()> {
         if self.slots.iter().any(|s| s.state.load(Ordering::Acquire) == WAITING) {
-            let _ = self.ctx.device.poll(wgpu::PollType::Poll);
+            self.ctx.poll();
         }
         if self.slots.iter().any(|s| s.state.load(Ordering::Acquire) == FAILED) {
             return Err(());
@@ -299,7 +299,7 @@ impl Gpu {
             wgpu::TexelCopyBufferInfo { buffer: &slot.buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(*row), rows_per_image: None } },
             wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         );
-        self.ctx.queue.submit(Some(encoder.finish()));
+        self.ctx.submit("backdrop", Some(encoder.finish()));
         self.serial += 1;
         slot.serial = self.serial;
         slot.state.store(WAITING, Ordering::Release);

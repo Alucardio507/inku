@@ -5,6 +5,7 @@ use super::*;
 /// The notice when something would change a hidden layer: its pixels are never touched, since
 /// what was done to them could not be seen.
 pub(super) const HIDDEN_LAYER: &str = "This layer is hidden: show it to change it";
+pub(super) const GPU_LOST: &str = "The GPU was reset: save, then restart inku to draw again";
 
 /// How long a short message stays on screen, in microseconds.
 pub(super) const NOTICE_US: i64 = 2_200_000;

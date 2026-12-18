@@ -4,7 +4,12 @@
 //! registers their warm-ups (`on_ready`) so they compile on the init thread, before any stroke or
 //! zoom needs them.
 
+mod flight;
+mod lost;
 pub mod util;
+
+pub use flight::{memory_line, note_next_submit, vram_used_by_others};
+pub use lost::{declare_lost, device_lost};
 
 use std::{
     any::{Any, TypeId},
@@ -56,6 +61,8 @@ pub fn initialize_async() {
         .spawn(|| {
             let created = GpuContext::create().map(Arc::new);
             if let Some(context) = created {
+                flight::install(&context);
+                lost::lose_later_if_asked(&context);
                 *context_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(context);
                 // The warm-ups run before the device is announced ready: nothing waiting for it
                 // starts until its kernels are built (no shader compile under the first frames).
@@ -91,8 +98,12 @@ pub fn on_ready(hook: fn(&GpuContext)) {
     }
 }
 
-/// The shared compute device, once it has finished initialising.
+/// The shared compute device, once it has finished initialising; none once it is lost
+/// (`device_lost`: new work takes the no-device path).
 pub fn shared_context() -> Option<Arc<GpuContext>> {
+    if device_lost() {
+        return None;
+    }
     context_slot().lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
@@ -249,6 +260,7 @@ impl GpuContext {
             if timestamps { "on" } else { "unavailable" }
         ));
         inku_diag::perf::set_gpu_info(format!("{} · {:?}", info.name, info.backend));
+        inku_diag::log::info(format!("GPU memory at start: {}", flight::memory_line()));
         Some(Self {
             instance,
             device,

@@ -130,25 +130,9 @@ pub(super) async fn save_inner(app: &Rc<App>, pick: bool) -> Result<Option<Finis
         },
     };
     let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-
-    // Capture only shared tile references on the GTK thread. Full-resolution compositing,
-    // layer extraction, encoding and verification all happen in the worker.
-    let canvas::Export { image, state_id, document_id } = app.canvas.export();
-    // The time up to this snapshot is what the file saves; time spent while it is written is new
-    // unsaved work and stays on the clock.
-    let spent_at_export = app.spent_secs.get();
-    let (w, h) = image.dimensions();
-    let layers = image.layer_count();
-    let save_ticket = io::begin_save(&path);
-    let progress = Arc::new(io::Progress::default());
-    app.file_status.working(&format!("Saving “{file_name}”"), progress.clone());
-    // Low priority, on its own pool: the pen keeps the CPU while the file is written.
-    let written = gio::spawn_blocking(move || compute::background(|| io::save_jxl_shared_with_ticket(save_ticket, image, &progress)))
-        .await
-        .map_err(|_| "The save worker crashed; nothing was written".to_string())
-        .and_then(|r| r);
-    let bytes = match written {
-        Ok(bytes) => bytes,
+    let written = write_copy(app, &path).await;
+    let Written { state_id, document_id, spent_at_export, layers, size: (w, h), bytes } = match written {
+        Ok(written) => written,
         Err(msg) if quick => {
             // The next Ctrl+S asks where to save again.
             *app.save_folder.borrow_mut() = None;
@@ -172,6 +156,36 @@ pub(super) async fn save_inner(app: &Rc<App>, pick: bool) -> Result<Option<Finis
     app.update_title();
     let summary = format!("{} · verified", file_summary(layers, (w as i64, h as i64), bytes));
     Ok(Some(Finished { file_name, summary }))
+}
+
+/// A copy written by `write_copy`: what it holds, and the drawing's state it was taken at.
+pub(super) struct Written {
+    pub(super) state_id: u64,
+    pub(super) document_id: u64,
+    /// The unsaved-time clock at the snapshot (time spent while writing stays unsaved work).
+    pub(super) spent_at_export: u64,
+    pub(super) layers: usize,
+    pub(super) size: (u32, u32),
+    pub(super) bytes: u64,
+}
+
+/// Write the drawing as it is now to `path`, the file status showing the progress. Only the
+/// snapshot (shared tile references) is taken on the GTK thread; compositing, encoding and
+/// verifying happen on a low-priority worker, so the pen keeps the CPU.
+pub(super) async fn write_copy(app: &Rc<App>, path: &Path) -> Result<Written, String> {
+    let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let canvas::Export { image, state_id, document_id } = app.canvas.export();
+    let spent_at_export = app.spent_secs.get();
+    let size = image.dimensions();
+    let layers = image.layer_count();
+    let save_ticket = io::begin_save(path);
+    let progress = Arc::new(io::Progress::default());
+    app.file_status.working(&format!("Saving “{file_name}”"), progress.clone());
+    let bytes = gio::spawn_blocking(move || compute::background(|| io::save_jxl_shared_with_ticket(save_ticket, image, &progress)))
+        .await
+        .map_err(|_| "The save worker crashed; nothing was written".to_string())
+        .and_then(|r| r)?;
+    Ok(Written { state_id, document_id, spent_at_export, layers, size, bytes })
 }
 
 /// `dir/name`, or, if a file of that name is already there, `dir/<stem>_2.jxl` and so on:

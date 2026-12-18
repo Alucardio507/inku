@@ -159,8 +159,10 @@ fn upload(context: &GpuContext, st: &Staging, px: &[u32], encoder: &mut wgpu::Co
     slice.map_async(wgpu::MapMode::Write, move |result| {
         let _ = tx.send(result);
     });
-    context.instance.poll_all(true);
-    rx.recv().ok()?.ok()?;
+    if !context.wait(None, None) {
+        return None;
+    }
+    rx.recv_timeout(std::time::Duration::from_secs(1)).ok()?.ok()?;
     slice.get_mapped_range_mut().ok()?.copy_from_slice(bytemuck::cast_slice(px));
     st.upload.unmap();
     copy_in_pieces(encoder, &st.upload, target, st.bytes);

@@ -11,7 +11,8 @@ use super::*;
 pub(super) const RESIDENT_SHARE: f64 = 0.85;
 
 /// ...less this, always left for the rest: the brush engine's resident tiles, effect previews,
-/// the visible zoomed-out pictures and the compositor's images.
+/// the visible zoomed-out pictures and the compositor's images. (Where the kernel reports video
+/// memory, `measured_budget` caps this by what is really there.)
 pub(super) const RESIDENT_HEADROOM: u64 = 1536 << 20;
 
 /// Once on, full residency is left only when the document outgrows the budget by this factor,
@@ -45,6 +46,30 @@ pub(crate) fn resident_budget(device_local: u64) -> u64 {
     ((device_local as f64 * RESIDENT_SHARE) as u64).saturating_sub(RESIDENT_HEADROOM)
 }
 
+/// Measured (`measured_budget`): video memory left free, for whatever the rest of the system
+/// grows into meanwhile.
+pub(super) const MEASURED_HEADROOM: u64 = 1 << 30;
+
+/// How often the measurement is taken again (it reads the kernel's figures).
+pub(super) const MEASURE_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// What one stroke may take on top of the canvas: the brush engine's stroke alpha and
+/// pre-stroke copy of every tile of a layer of `grid_tiles` (a stroke over all of it), half again
+/// while its buffers grow (the old ones live until copied).
+pub(crate) fn stroke_reserve(grid_tiles: u64) -> u64 {
+    grid_tiles * inku_brush::gpu_ink::STROKE_TILE_BYTES * 3 / 2
+}
+
+/// The full-resolution tiles' budget from the video memory really there: the card's, less what
+/// the rest of the system uses (`others`), `MEASURED_HEADROOM` and a stroke (`stroke_reserve`);
+/// a quarter of what is left goes to the zoomed-out levels reduced from them (1/4 + 1/16 + ...
+/// = 1/3 of the full-resolution tiles). (The 12 GB of the share alone on a 16 GB card left a
+/// 16384 px drawing and a stroke over it 3-5 GB short: spilled to system memory, every pass
+/// touching those pages took seconds.)
+pub(crate) fn measured_budget(total: u64, others: u64, grid_tiles: u64) -> u64 {
+    total.saturating_sub(others).saturating_sub(MEASURED_HEADROOM).saturating_sub(stroke_reserve(grid_tiles)) / 4 * 3
+}
+
 /// Whether a document of `tiles` tiles (`tile_bytes` each at full resolution) is kept fully
 /// resident with `budget` bytes; `on`: it is now (it then stays so up to `RESIDENT_LEAVE`).
 pub(crate) fn resident_fits(tiles: usize, tile_bytes: u64, budget: u64, on: bool) -> bool {
@@ -64,6 +89,10 @@ pub(super) struct Residency {
     pub(super) counted: Option<(u64, u64, u64)>,
     /// Video memory to assume instead of the device's (tests).
     pub(super) device_local_override: Option<u64>,
+    /// The kernel's figures (`inku_gpu::vram_used_by_others`: the card's video memory, what the
+    /// rest of the system uses) and when they were read.
+    pub(super) vram: Option<(u64, u64)>,
+    pub(super) measured_at: Option<std::time::Instant>,
     /// The fill's scan: next position in (layer, tile) order, positions found current in a row,
     /// the stamp they were found for, and the stamp for which every tile was found resident.
     pub(super) cursor: usize,
@@ -136,7 +165,17 @@ impl TileTextureCache {
         let groups = self.segments.iter().filter(|s| matches!(s, Segment::Group { .. })).count();
         let positions = if self.projection_on { ((tw.max(0) * th.max(0)) as usize).min(self.residency.tiles) * groups } else { 0 };
         let device_local = self.residency.device_local_override.unwrap_or_else(|| gpu.device_local_bytes());
-        self.residency.budget = resident_budget(device_local);
+        let mut budget = resident_budget(device_local);
+        if self.residency.device_local_override.is_none() {
+            if self.residency.measured_at.is_none_or(|t| t.elapsed() >= MEASURE_EVERY) {
+                self.residency.measured_at = Some(std::time::Instant::now());
+                self.residency.vram = inku_gpu::vram_used_by_others();
+            }
+            if let Some((total, others)) = self.residency.vram {
+                budget = budget.min(measured_budget(total, others, (tw.max(0) * th.max(0)) as u64));
+            }
+        }
+        self.residency.budget = budget;
         let tile_bytes = gpu.level0_tile_bytes();
         self.residency.tile_bytes = tile_bytes;
         let on = gpu.can_reduce(smooth) && resident_fits(self.residency.tiles + positions, tile_bytes, self.residency.budget, self.residency.on);
@@ -148,11 +187,20 @@ impl TileTextureCache {
             inku_diag::log::fact(
                 "full_residency",
                 format!(
-                    "{} ({} tiles, {} of a {} budget)",
+                    "{} ({} tiles, {} of a {} budget{})",
                     if on { "on" } else { "off" },
                     self.residency.tiles,
                     inku_diag::perf::format_bytes(self.residency.tiles as u64 * tile_bytes),
                     inku_diag::perf::format_bytes(self.residency.budget),
+                    match self.residency.vram {
+                        Some((total, others)) => format!(
+                            "; card {}, others use {}, a stroke over a layer may take {}",
+                            inku_diag::perf::format_bytes(total),
+                            inku_diag::perf::format_bytes(others),
+                            inku_diag::perf::format_bytes(stroke_reserve((tw.max(0) * th.max(0)) as u64))
+                        ),
+                        None => String::new(),
+                    },
                 ),
             );
         }

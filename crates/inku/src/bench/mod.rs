@@ -74,7 +74,10 @@
 //!     perfect run is 4.17 ms every frame; "on time" counts frames under 1.5 refresh intervals,
 //!     "missed" frames over 2 (at least one vblank skipped).
 //!   * presented interval: the same from the compositor's presentation feedback, when GDK has it
-//!     (what actually reached the screen).
+//!     (what actually reached the screen). When inku paces the frames (`app::pacing`, the
+//!     default; `INKU_FREE_FRAMES=0` leaves it to the compositor), frame intervals are on the
+//!     monotonic clock, presentations come from inku's own feedback, and a `shown` line adds the
+//!     refreshes a second with a new frame and the frames replaced before they were shown.
 //!   * snapshot: CPU time of the canvas's scene build (`perf::DrawTimer`).
 //!   * input: CPU time of the scripted pointer event (stroke engine, GPU submit and readback), or
 //!     of showing an effect preview (the effect itself runs on a worker thread, as in the app).
@@ -129,6 +132,10 @@ struct Samples {
     /// Worker time of each effect preview (the effect alone, not showing it).
     effect_ms: Vec<f32>,
     presented_ms: Vec<f32>,
+    /// When inku paces the frames (`app::pacing`): refreshes a second that showed a new frame,
+    /// and the frames replaced before they were shown.
+    shown_fps: Option<f32>,
+    discarded: u64,
     /// Main-thread time of the whole frame (before-paint to after-paint).
     cpu_ms: Vec<f32>,
     /// From the start of the frame to the canvas snapshot: tick callbacks (scripted input,
@@ -185,6 +192,9 @@ struct Run {
     pending_input_ms: Option<f32>,
     /// Wall-clock mark of the frame being processed: before-paint.
     frame_begin: Option<std::time::Instant>,
+    /// The same on the monotonic clock (µs): frame intervals when inku paces the frames, as
+    /// GTK's frame time is then only snapped to the refresh grid.
+    frame_begin_us: Option<i64>,
     totals_before: inku_diag::perf::Totals,
     /// The process's CPU time when the scenario began (`process_cpu_ms`).
     cpu_before: Option<f64>,
@@ -259,6 +269,12 @@ fn now_ms() -> u64 {
 }
 
 /// Whether a benchmark check failed (main exits 1).
+/// Whether this run paces its own frames (capped or uncapped): the display's pacing stays
+/// GTK's (`app::pacing`).
+pub fn paces_itself() -> bool {
+    requested().is_some() && (env::uncapped() || env::cap_hz().is_some())
+}
+
 pub fn failed() -> bool {
     FAILED.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -359,6 +375,7 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
         restore_preset: None,
         pending_input_ms: None,
         frame_begin: None,
+        frame_begin_us: None,
         totals_before: inku_diag::perf::totals(),
         cpu_before: None,
         refresh_hz: 60.0,
@@ -470,7 +487,11 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
                 } else if let Some(hz) = cap_hz() {
                     format!("paced at {hz:.0} Hz (INKU_BENCH_HZ: offscreen, never presented; screenshots, UI and file I/O at the display refresh)")
                 } else {
-                    "at the display refresh".to_string()
+                    if crate::app::pacing::free() {
+                    "at the display refresh, paced by inku (GDK no-vsync)".to_string()
+                } else {
+                    "at the display refresh, paced by the compositor".to_string()
+                }
                 },
             );
             let cpus = r.res.meta("cpus_allowed").unwrap_or("?").to_string();
@@ -484,7 +505,11 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
         // Phase marks for the main thread's share of each frame.
         {
             let run = run.clone();
-            clock.connect_before_paint(move |_| run.borrow_mut().frame_begin = Some(std::time::Instant::now()));
+            clock.connect_before_paint(move |_| {
+                let mut r = run.borrow_mut();
+                r.frame_begin = Some(std::time::Instant::now());
+                r.frame_begin_us = Some(glib::monotonic_time());
+            });
         }
         // Paint side: frame intervals and the snapshot's CPU time.
         {
@@ -495,7 +520,10 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
                     return; // (uncapped or paced: the bursts record their own frames)
                 }
                 let Some(started) = r.started else { return };
-                let now = clock.frame_time();
+                let now = match r.frame_begin_us {
+                    Some(us) if crate::app::pacing::free() => us,
+                    _ => clock.frame_time(),
+                };
                 if let Some(prev) = r.last_paint {
                     let ms = (now - prev) as f32 / 1000.0;
                     if (now - started) as f64 / 1e6 < WARMUP_S {
@@ -504,7 +532,9 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
                         r.samples.frame_ms.push(ms);
                         let snapshot = inku_diag::perf::last_draw_ms() as f32;
                         r.samples.snapshot_ms.push(snapshot);
+                        // (Not the wait for the next refresh: `app::pacing` ran first.)
                         let end = std::time::Instant::now();
+                        let end = end.checked_sub(crate::app::pacing::last_wait()).unwrap_or(end);
                         let mut rec = FrameRec { t: ((now - started) as f64 / 1e6) as f32, frame: ms, cpu: f32::NAN, before: f32::NAN, canvas: snapshot, after: f32::NAN, input: f32::NAN };
                         if let (Some(begin), Some((draw_start, draw_end))) = (r.frame_begin, inku_diag::perf::last_draw_span()) {
                             let ms = |d: std::time::Duration| d.as_secs_f32() * 1000.0;
@@ -539,6 +569,9 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
             let now = clock.frame_time();
             let mut r = run.borrow_mut();
             let Some(sc) = r.scenario() else { return glib::ControlFlow::Break };
+            if r.started.is_none() {
+                let _ = crate::app::pacing::take_discarded(); // (counted per scenario)
+            }
             let started = *r.started.get_or_insert(now);
             let mut t = (now - started) as f64 / 1e6;
             if r.paced {

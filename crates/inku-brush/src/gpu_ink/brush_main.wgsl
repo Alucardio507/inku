@@ -10,7 +10,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
         let gx = p.rect.z + id.x;
         let gy = p.rect.w + id.y;
         let at = slot_index(gx, gy);
-        let before = alpha_state[at];
+        let before = alpha_at(at);
         var current = before;
         let pixel = vec2<f32>(f32(i32(gx) - p.origin.x) + 0.5, f32(i32(gy) - p.origin.y) + 0.5);
         let grain = grain_factor(gx, gy);
@@ -36,7 +36,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
         }
 
         if current != before {
-            alpha_state[at] = current;
+            alpha_raise(at, before, current);
             atomicMax(&wg_lo[lid.y], 0xFFFFFFFFu - id.x);
             atomicMax(&wg_hi[lid.y], id.x + 1u);
         }

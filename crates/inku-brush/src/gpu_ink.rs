@@ -64,12 +64,16 @@ const MAX_RESOLVE_PIXELS: usize = 8_000_000;
 const MAX_RESOLVE_CHUNKS: usize = 32;
 const TILE_SIZE: usize = inku_doc::TILE as usize;
 const TILE_PIXELS: usize = TILE_SIZE * TILE_SIZE;
-pub(crate) const SLOT_BYTES: u64 = (TILE_PIXELS * 4) as u64;
+pub const SLOT_BYTES: u64 = (TILE_PIXELS * 4) as u64;
 const NO_SLOT: u32 = u32::MAX;
 /// Two u64 timestamps travel at the end of each submit's readback.
 const TIMESTAMP_BYTES: u64 = 16;
 const _: () = assert!(TILE_SIZE == 256, "the brush shader addresses tiles with 8-bit shifts");
-/// Slots in a fresh resident pool (2 buffers x 16 x 256 KiB).
+/// Bytes of one tile's stroke alpha: 16 bits a pixel, two to a word (the shader's `alpha_at`).
+pub const ALPHA_SLOT_BYTES: u64 = (TILE_PIXELS * 2) as u64;
+/// What one tile of a stroke takes on the GPU: its pre-stroke pixels and its alpha.
+pub const STROKE_TILE_BYTES: u64 = SLOT_BYTES + ALPHA_SLOT_BYTES;
+/// Slots in a fresh resident pool (16 tiles of `STROKE_TILE_BYTES`).
 const INITIAL_SLOTS: u32 = 16;
 /// Resident buffers up to this many slots are kept for the next stroke instead of freed.
 const POOL_KEEP_SLOTS: u32 = 128;
@@ -193,6 +197,13 @@ pub(crate) struct Chunk {
     pub(crate) mask_dim: i32,
 }
 
+/// A submit's size for the GPU flight recorder: chunks, dabs, pixels.
+fn chunk_note(group: &[Chunk]) -> String {
+    let dabs: usize = group.iter().map(|c| c.dabs.len()).sum();
+    let pixels: i64 = group.iter().map(|c| i64::from((c.rect.x1 - c.rect.x0).max(0)) * i64::from((c.rect.y1 - c.rect.y0).max(0))).sum();
+    format!("{} chunks, {dabs} dabs, {:.1} Mpx", group.len(), pixels as f64 / 1e6)
+}
+
 /// GPU-resident stroke tiles: stroke alpha and pre-stroke pixels, `slots` tiles each.
 struct Resident {
     alpha: wgpu::Buffer,
@@ -202,11 +213,10 @@ struct Resident {
 
 impl Resident {
     fn new(device: &wgpu::Device, slots: u32) -> Self {
-        let size = slots as u64 * SLOT_BYTES;
         let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
         Self {
-            alpha: make_buffer(device, "inku GPU stroke alpha tiles", size, usage),
-            base: make_buffer(device, "inku GPU stroke base tiles", size, usage),
+            alpha: make_buffer(device, "inku GPU stroke alpha tiles", slots as u64 * ALPHA_SLOT_BYTES, usage),
+            base: make_buffer(device, "inku GPU stroke base tiles", slots as u64 * SLOT_BYTES, usage),
             slots,
         }
     }
@@ -365,7 +375,7 @@ impl Pipelines {
             pass.set_bind_group(0, &bind_group, &[]);
             pass.dispatch_workgroups(((texels / 4) as u32).div_ceil(64), 1, 1);
         }
-        ctx.queue.submit([encoder.finish()]);
+        ctx.submit_with("brush mask", format!("{dim}px"), [encoder.finish()]);
 
         if cache.entries.len() >= MASK_CACHE_ENTRIES
             && let Some(oldest) = cache.entries.iter().enumerate().min_by_key(|(_, e)| e.used).map(|(i, _)| i) {
@@ -564,15 +574,15 @@ impl GpuBrushEngine {
         let current = self.resident.as_ref().ok_or(())?.slots;
         let target = current.saturating_mul(2).max(needed).min(self.kernels.max_slots);
         let fresh = Resident::new(&self.context.device, target);
-        let used = self.slot_tile.len() as u64 * SLOT_BYTES;
+        let used = self.slot_tile.len() as u64;
         if used > 0 {
             let old = self.resident.as_ref().ok_or(())?;
             let mut encoder = self.context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("inku GPU resident tile growth"),
             });
-            encoder.copy_buffer_to_buffer(&old.alpha, 0, &fresh.alpha, 0, used);
-            encoder.copy_buffer_to_buffer(&old.base, 0, &fresh.base, 0, used);
-            self.context.queue.submit([encoder.finish()]);
+            encoder.copy_buffer_to_buffer(&old.alpha, 0, &fresh.alpha, 0, used * ALPHA_SLOT_BYTES);
+            encoder.copy_buffer_to_buffer(&old.base, 0, &fresh.base, 0, used * SLOT_BYTES);
+            self.context.submit_with("brush resident tiles grow", format!("{} MB copied", (used * STROKE_TILE_BYTES) >> 20), [encoder.finish()]);
         }
         self.resident = Some(fresh);
         Ok(())
@@ -844,7 +854,7 @@ impl GpuBrushEngine {
             self.outputs.push(BrushOutput { buffer, chunks });
         }
         if results == Results::Held {
-            self.context.queue.submit([encoder.finish()]);
+            self.context.submit_with("brush chunks (held)", chunk_note(group), [encoder.finish()]);
             return Ok(());
         }
         // (GPU time is measured on the submits that read back only.)
@@ -863,7 +873,7 @@ impl GpuBrushEngine {
             encoder.resolve_query_set(query_set, 0..2, resolve, 0);
             encoder.copy_buffer_to_buffer(resolve, 0, &staging, painted_bytes + span_bytes, TIMESTAMP_BYTES);
         }
-        self.context.queue.submit([encoder.finish()]);
+        self.context.submit_with("brush chunks", chunk_note(group), [encoder.finish()]);
 
         let submitted = Submitted {
             rects: group.iter().map(|chunk| chunk.rect).collect(),
@@ -890,7 +900,7 @@ impl GpuBrushEngine {
             self.resolve()?;
         }
         let queue = &self.context.queue;
-        self.readbacks.collect(&self.context.instance, mode, |view, entry| {
+        self.readbacks.collect(&self.context, mode, |view, entry| {
             if entry.stamps {
                 let at = (entry.painted_bytes + entry.span_bytes) as usize;
                 let stamp = |offset: usize| u64::from_le_bytes(view[at + offset..at + offset + 8].try_into().unwrap_or([0u8; 8]));
@@ -957,8 +967,8 @@ impl Drop for GpuBrushEngine {
             let mut encoder = self.context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("inku GPU stroke release"),
             });
-            encoder.clear_buffer(&resident.alpha, 0, Some(self.slot_tile.len() as u64 * SLOT_BYTES));
-            self.context.queue.submit([encoder.finish()]);
+            encoder.clear_buffer(&resident.alpha, 0, Some(self.slot_tile.len() as u64 * ALPHA_SLOT_BYTES));
+            self.context.submit_with("brush stroke release", format!("{} tiles", self.slot_tile.len()), [encoder.finish()]);
         }
         if resident.slots <= POOL_KEEP_SLOTS {
             *self.kernels.pool.lock().unwrap_or_else(|e| e.into_inner()) = Some(resident);

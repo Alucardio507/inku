@@ -97,24 +97,26 @@ pub(super) fn yield_to_frames(encoder: &mut wgpu::CommandEncoder) {
     let commands = std::mem::replace(encoder, next).finish();
     let oldest = IN_FLIGHT.with_borrow_mut(|q| if q.len() >= CHUNKS_AHEAD { q.pop_front() } else { None });
     if let Some(oldest) = oldest {
-        let _ = context.device.poll(wgpu::PollType::Wait { submission_index: Some(oldest), timeout: None });
+        context.wait(Some(oldest), None);
     }
-    let index = context.queue.submit([commands]);
+    let index = context.submit("fx pass", [commands]);
     IN_FLIGHT.with_borrow_mut(|q| q.push_back(index));
 }
 
 /// Copy `source` into the mappable `readback`, wait for the GPU, and return `readback` mapped.
 pub(super) fn read_back(context: &GpuContext, mut encoder: wgpu::CommandEncoder, source: &wgpu::Buffer, bytes: u64, readback: wgpu::Buffer) -> Option<wgpu::Buffer> {
     copy_in_pieces(&mut encoder, source, &readback, bytes);
-    context.queue.submit([encoder.finish()]);
+    context.submit_with("fx read back", format!("{} MB", bytes >> 20), [encoder.finish()]);
     IN_FLIGHT.with_borrow_mut(std::collections::VecDeque::clear); // (all finished, below)
     let slice = readback.slice(..bytes);
     let (tx, rx) = mpsc::sync_channel(1);
     slice.map_async(wgpu::MapMode::Read, move |result| {
         let _ = tx.send(result);
     });
-    context.instance.poll_all(true);
-    rx.recv().ok()?.ok()?;
+    if !context.wait(None, None) {
+        return None;
+    }
+    rx.recv_timeout(std::time::Duration::from_secs(1)).ok()?.ok()?;
     Some(readback)
 }
 

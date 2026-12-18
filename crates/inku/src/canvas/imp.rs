@@ -183,7 +183,13 @@ impl WidgetImpl for InkCanvas {
         }
         st.step_hint((w, h));
         st.frame_us = obj.frame_clock().map_or_else(glib::monotonic_time, |c| c.frame_time());
-        st.draw_scene_valued(snapshot, (0.0, 0.0, w as f32, h as f32));
+        // A panic must not leave this callback (GTK calls it from C: the process would abort, the
+        // drawing with it). The GPU is where the scene can fail (wgpu panics on a lost device):
+        // it is given up, and the canvas goes on drawn by GSK, with a recovery copy saved.
+        let scene = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| st.draw_scene_valued(snapshot, (0.0, 0.0, w as f32, h as f32))));
+        if scene.is_err() {
+            inku_gpu::declare_lost("a panic while drawing the canvas (see the PANIC line)");
+        }
         st.draw_pulses(snapshot);
         st.draw_offscreen_hint(snapshot, (w, h));
         st.draw_effect_centre(snapshot);

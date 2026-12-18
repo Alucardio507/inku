@@ -470,24 +470,25 @@ impl FrameFence {
 
     fn send(&mut self, mut commands: Vec<wgpu::CommandBuffer>, dmabufs: &[BorrowedFd<'_>]) -> Result<(), &'static str> {
         let context = self.context.clone();
-        let (device, queue) = (&context.device, &context.queue);
         if commands.is_empty() && RIDER.with_borrow(|r| r.is_none()) {
             return Ok(());
         }
         if let Some(previous) = self.previous.take()
-            && device.poll(wgpu::PollType::Wait { submission_index: Some(previous), timeout: Some(WAIT_LIMIT) }).is_err()
+            && !context.wait(Some(previous), Some(WAIT_LIMIT))
         {
             return Err("an earlier frame did not finish in time");
         }
         // (Taken only now: had the wait above failed, the riders would go with a later frame.)
         let rider = RIDER.with_borrow_mut(Option::take).unwrap_or_default();
         let carried = !commands.is_empty();
+        let rider_count = rider.commands.len();
         commands.splice(0..0, rider.commands);
         let dmabufs: Vec<BorrowedFd<'_>> = dmabufs.iter().copied().chain(rider.dmabufs.iter().map(|fd| fd.as_fd())).collect();
-        let submission = queue.submit(commands);
+        let detail = format!("{} commands, {} riders", commands.len(), rider_count);
+        let submission = context.submit_with("canvas frame", detail, commands);
         if let Some((semaphore, fns)) = self.semaphore.as_ref() {
             let waited = std::time::Instant::now();
-            match Self::fence(queue, *semaphore, fns).filter(|sync| dmabufs.iter().all(|fd| attach_write_fence(*fd, sync))) {
+            match Self::fence(&context, *semaphore, fns).filter(|sync| dmabufs.iter().all(|fd| attach_write_fence(*fd, sync))) {
                 Some(_) => {
                     if self.counted && carried {
                         inku_diag::perf::canvas_composite(waited.elapsed().as_micros() as u64);
@@ -497,13 +498,13 @@ impl FrameFence {
                 }
                 None => {
                     inku_diag::log::warn("GPU frame fences failed (sync_file export or dmabuf import); the CPU waits for each frame from now on");
-                    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                    context.wait(None, None);
                     self.drop_semaphore();
                 }
             }
         }
         let waited = std::time::Instant::now();
-        if device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: Some(WAIT_LIMIT) }).is_err() {
+        if !context.wait(Some(submission), Some(WAIT_LIMIT)) {
             return Err("did not finish in time");
         }
         if self.counted && carried {
@@ -513,15 +514,15 @@ impl FrameFence {
     }
 
     /// Arm the semaphore, carry it with an empty submit, export it as a sync_file.
-    pub(super) fn fence(queue: &wgpu::Queue, semaphore: vk::Semaphore, fns: &ash::khr::external_semaphore_fd::Device) -> Option<OwnedFd> {
+    pub(super) fn fence(context: &GpuContext, semaphore: vk::Semaphore, fns: &ash::khr::external_semaphore_fd::Device) -> Option<OwnedFd> {
         use wgpu::hal::api::Vulkan;
         // SAFETY: the semaphore belongs to this device, has no pending signal (each one is
         // exported, which with SYNC_FD's copy transference resets it), and is signalled by the
-        // very next submit on the queue, which `queue.submit` below guarantees.
+        // very next submit on the queue, which the submit below guarantees.
         unsafe {
-            queue.as_hal::<Vulkan>()?.add_signal_semaphore(semaphore, None);
+            context.queue.as_hal::<Vulkan>()?.add_signal_semaphore(semaphore, None);
         }
-        queue.submit(std::iter::empty());
+        context.submit("canvas frame fence", std::iter::empty());
         let info = vk::SemaphoreGetFdInfoKHR::default().semaphore(semaphore).handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
         // SAFETY: the semaphore has a submitted signal operation (the submit above returned).
         let fd = unsafe { fns.get_semaphore_fd(&info) }.ok()?;
@@ -548,7 +549,7 @@ impl FrameFence {
 
 impl Drop for FrameFence {
     fn drop(&mut self) {
-        let _ = self.context.device.poll(wgpu::PollType::wait_indefinitely());
+        self.context.wait(None, None);
         self.drop_semaphore();
     }
 }

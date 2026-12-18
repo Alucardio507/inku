@@ -26,8 +26,9 @@ struct Dab {
     more: vec4<f32>,
 };
 
-// Stroke alpha and pre-stroke pixels, tile-major: slot * 65536 + local_y * 256 + local_x.
-@group(0) @binding(0) var<storage, read_write> alpha_state: array<u32>;
+// Stroke alpha and pre-stroke pixels, tile-major: slot * 65536 + local_y * 256 + local_x. The
+// alpha is 16 bits (0..65535), two pixels to a word (`alpha_at`, `alpha_raise`).
+@group(0) @binding(0) var<storage, read_write> alpha_state: array<atomic<u32>>;
 @group(0) @binding(1) var<storage, read> base_pixels: array<u32>;
 // Composited result of this chunk's rectangle, row-major.
 @group(0) @binding(2) var<storage, read_write> painted_pixels: array<u32>;
@@ -56,6 +57,18 @@ fn mask_at(x: i32, y: i32, dim: i32) -> f32 {
     }
     let i = u32(y) * u32(dim) + u32(x);
     return f32((mask_words[i >> 2u] >> ((i & 3u) * 8u)) & 255u) / 255.0;
+}
+
+// The stroke alpha of pixel `at` (see `slot_index`).
+fn alpha_at(at: u32) -> u32 {
+    return (atomicLoad(&alpha_state[at >> 1u]) >> ((at & 1u) * 16u)) & 0xFFFFu;
+}
+
+// Raise pixel `at`'s alpha from `before` to `after`. The other pixel of its word may be raised by
+// another thread meanwhile: each adds only its own increase into its own half (alpha only rises
+// within a stroke and stays <= 65535, so nothing carries into the other half).
+fn alpha_raise(at: u32, before: u32, after: u32) {
+    atomicAdd(&alpha_state[at >> 1u], (after - before) << ((at & 1u) * 16u));
 }
 
 fn slot_index(gx: u32, gy: u32) -> u32 {

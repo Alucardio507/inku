@@ -330,7 +330,7 @@ pub(super) fn run_only(context: &GpuContext, pl: &Pipelines, w: usize, h: usize,
                     break;
                 }
                 let next = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku fx fractal encoder") });
-                context.queue.submit([std::mem::replace(&mut encoder, next).finish()]);
+                context.submit("fx fractal band", [std::mem::replace(&mut encoder, next).finish()]);
             }
         }
         Pass::Colour => {

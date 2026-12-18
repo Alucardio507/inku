@@ -757,3 +757,17 @@ fn a_stroke_over_an_undone_one_out_of_view_shows_no_remains() {
         }
     }
 }
+
+/// The measured budget leaves the rest of the system, the headroom, a stroke over a whole layer
+/// and the zoomed-out levels their room: a 16384 px drawing (4096 tile positions) on a 16 GB
+/// card with 1.2 GB used elsewhere gets about 8 GB of full-resolution tiles, not 12.
+#[test]
+fn measured_budget_leaves_room_for_a_stroke_and_the_levels() {
+    let gib = 1u64 << 30;
+    let reserve = stroke_reserve(4096);
+    assert_eq!(reserve, 2304 << 20, "alpha (128 KiB) and pre-stroke copy (256 KiB) of 4096 tiles, half again while growing");
+    let budget = measured_budget(16 * gib, gib + gib / 5, 4096);
+    assert_eq!(budget, (16 * gib - (gib + gib / 5) - MEASURED_HEADROOM - reserve) / 4 * 3);
+    assert!(budget < 9 * gib && budget > 7 * gib);
+    assert_eq!(measured_budget(4 * gib, 3 * gib, 4096), 0, "a busy small card: tiled residency");
+}

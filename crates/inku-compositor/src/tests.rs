@@ -896,3 +896,46 @@ fn layer_merge_cost() {
         }
     }
 }
+
+/// Brush scatter: each page gets every pixel near its tiles once, and nothing else, with the
+/// piece's offsets into its chunk's buffer.
+#[test]
+fn scatter_pieces_cover_each_page_exactly_once() {
+    use crate::reduce::{NO_SLOT, scatter_pieces};
+    use inku_doc::TILE;
+    let grid = (6u32, 5u32);
+    let mut table: Vec<u32> = (0..30u32).map(|i| (((i % 6 + i / 6) % 3) << 16) | i).collect();
+    table[8] = NO_SLOT;
+    let rect = inku_core::raster::IRect { x0: 100, y0: 50, x1: 1100, y1: 900 };
+    let chunk = inku_brush::gpu_ink::OutputChunk { rect, painted_word: 7, span_word: 1000, span_x0: 100 };
+    let pieces = scatter_pieces(&[chunk], &table, grid);
+    let (w, h) = ((rect.x1 - rect.x0) as usize, (rect.y1 - rect.y0) as usize);
+    for page in 0..3u32 {
+        let mut covered = vec![0u8; w * h];
+        for p in pieces.iter().filter(|(pg, _)| *pg == page).flat_map(|(_, list)| list) {
+            assert_eq!(p.stride, w as u32);
+            assert_eq!(p.painted, 7 + (p.y0 - rect.y0) as u32 * w as u32 + (p.x0 - rect.x0) as u32);
+            assert_eq!(p.spans, 1000 + (p.y0 - rect.y0) as u32 * 2);
+            assert_eq!(p.span_shift, p.x0 - 100);
+            for y in p.y0..p.y0 + p.h {
+                for x in p.x0..p.x0 + p.w {
+                    covered[(y - rect.y0) as usize * w + (x - rect.x0) as usize] += 1;
+                }
+            }
+        }
+        for y in rect.y0..rect.y1 {
+            for x in rect.x0..rect.x1 {
+                let (tx, ty) = (x / TILE, y / TILE);
+                let near = (ty - 1..=ty + 1).any(|ny| {
+                    (tx - 1..=tx + 1).any(|nx| {
+                        (0..5).contains(&ny) && (0..6).contains(&nx) && {
+                            let code = table[(ny * 6 + nx) as usize];
+                            code != NO_SLOT && code >> 16 == page
+                        }
+                    })
+                });
+                assert_eq!(covered[(y - rect.y0) as usize * w + (x - rect.x0) as usize], u8::from(near), "page {page} at {x},{y}");
+            }
+        }
+    }
+}

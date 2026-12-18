@@ -6,7 +6,7 @@ use super::*;
 impl TileTextureCache {
     /// Tiles are pictures in the GPU canvas atlas: the canvas must draw them with `gpu_render`.
     pub fn gpu_active(&self) -> bool {
-        self.gpu.is_some()
+        self.gpu.is_some() && !inku_gpu::device_lost()
     }
 
     /// The level the visible tiles were last prepared at (see `prepare_visible_tiles`).
@@ -17,6 +17,13 @@ impl TileTextureCache {
     /// Start the GPU compositor once the device is ready. Cached GDK textures are dropped: from
     /// now on every tile picture lives in the GPU atlas.
     pub(super) fn try_start_gpu(&mut self) {
+        // A lost device: the compositor goes, its pictures with it, and the GSK tile path draws
+        // from the document from now on.
+        if self.gpu.is_some() && inku_gpu::device_lost() {
+            self.clear();
+            self.gpu = None;
+            inku_diag::log::fact("canvas_renderer", "GSK tiles (the GPU device was lost)".into());
+        }
         if self.gpu_tried || !inku_gpu::initialization_finished() {
             return;
         }
