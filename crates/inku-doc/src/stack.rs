@@ -20,15 +20,24 @@ pub struct LayerInfo {
     pub locked: bool,
 }
 
+/// One premultiplied channel of a layer at `opacity` (below 1): the scaling every flattened
+/// picture of the stack applies to a translucent layer (`layer_over`, the saved composite, the
+/// GPU canvas's projection).
+#[inline]
+pub fn at_opacity(channel: u8, opacity: f64) -> u8 {
+    (channel as f64 * opacity).round() as u8
+}
+
 /// Composite one layer's premultiplied pixel `px`, at `opacity`, over `out` (premultiplied
 /// levels): the byte maths every flattened picture of the stack uses (`LayerStack::sample_area`,
-/// and the Blend tool's pick-up from other layers, `brush::source`).
+/// the saved composite, the GPU canvas's projection, and the Blend tool's pick-up from other
+/// layers, `brush::source`).
 #[inline]
 pub fn layer_over(out: &mut [u32; 4], px: u32, opacity: f64) {
     let mut src = px.to_ne_bytes();
     if opacity < 1.0 {
         for channel in &mut src {
-            *channel = (*channel as f64 * opacity).round() as u8;
+            *channel = at_opacity(*channel, opacity);
         }
     }
     if src[3] == 0 {
@@ -57,7 +66,7 @@ pub(super) fn faded(p: u32, k: f64) -> u32 {
     }
     let mut b = p.to_ne_bytes();
     for c in &mut b {
-        *c = (*c as f64 * k.clamp(0.0, 1.0)).round() as u8;
+        *c = at_opacity(*c, k.clamp(0.0, 1.0));
     }
     u32::from_ne_bytes(b)
 }

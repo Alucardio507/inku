@@ -1,0 +1,360 @@
+//! The layer merge: the visible layers of a tile position stacked into one full-resolution
+//! picture (the canvas's *projection*), GPU to GPU, with the CPU's own byte maths
+//! (`doc::layer_over`): the projection is the very picture a save flattens.
+//!
+//! Why a projection: a zoomed-out picture of each layer turns the share of a screen pixel a
+//! line covers into translucency, and translucent copies stack (two copies of an opaque 1 px
+//! line at 1/2 show at 75% instead of 50%). Merged first and then reduced, two copies are one
+//! line at every zoom, and any future way of stacking layers (blend modes, groups, masks) is
+//! right at every zoom by being written once, here.
+//!
+//! A layer is read as a canvas, not as its own picture: each texel comes from the interior of
+//! whichever of the 3 x 3 tiles around the job's position holds it (a layer may lack the tile
+//! itself and still show in its gutter), and texels past the canvas edge repeat the edge
+//! (`doc::picture_clamp`), exactly as a single layer's picture is built.
+//!
+//! The atlas pages are separate textures, so layers are laid on one depth at a time: for each
+//! depth one dispatch per page that depth reads from, over a per-job accumulator (premultiplied
+//! RGBA8 in a word), then one store per target page.
+
+use super::*;
+
+const MERGE_WGSL: &str = include_str!("merge.wgsl");
+
+/// Accumulator bytes per submit: about 200 whole tiles (bigger batches are split).
+const MERGE_BATCH_BYTES: u64 = 64 << 20;
+
+/// One layer of a merge, bottom to top.
+pub struct MergeLayer<'a> {
+    /// The layer's opacity (0..=1; at 1 its pixels are taken as they are).
+    pub opacity: f64,
+    /// Its full-resolution slots of the 3 x 3 tiles around the merged one (row by row, the
+    /// merged tile in the middle): None where the layer has no tile. Every tile the layer has
+    /// there must be given, current: the merge reads the gutter from the neighbours.
+    pub around: [Option<&'a GpuSlot>; 9],
+}
+
+/// One tile position to merge.
+pub struct MergeJob<'a> {
+    /// Its full-resolution projection slot.
+    pub target: &'a GpuSlot,
+    /// The part of the picture to merge (picture coordinates, inside 0..BUF): the rest of the
+    /// target is left as it is.
+    pub region: inku_core::raster::IRect,
+    /// `doc::picture_clamp` of the tile.
+    pub clamp: inku_core::raster::IRect,
+    pub layers: Vec<MergeLayer<'a>>,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct JobUniform {
+    target: u32,
+    x0: i32,
+    y0: i32,
+    w: i32,
+    h: i32,
+    cx0: i32,
+    cy0: i32,
+    cx1: i32,
+    cy1: i32,
+    acc: u32,
+    layers: u32,
+    count: u32,
+}
+
+/// The merge's pipelines and layouts, made on first use.
+pub(super) struct Merge {
+    merge: wgpu::ComputePipeline,
+    store: wgpu::ComputePipeline,
+    data_layout: wgpu::BindGroupLayout,
+    source_layout: wgpu::BindGroupLayout,
+    target_layout: wgpu::BindGroupLayout,
+}
+
+impl Merge {
+    fn new(device: &wgpu::Device) -> Result<Merge, String> {
+        use inku_gpu::util::storage_entry;
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let source = format!("const TILE: i32 = {};\nconst GUTTER: i32 = {};\n{MERGE_WGSL}", inku_doc::TILE, inku_doc::GUTTER);
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("inku layer merge"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let compute = wgpu::ShaderStages::COMPUTE;
+        let data_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("inku layer merge data"),
+            entries: &[
+                storage_entry(0, compute, true),
+                storage_entry(1, compute, true),
+                storage_entry(2, compute, true),
+                storage_entry(3, compute, false),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: compute,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: wgpu::BufferSize::new(8),
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let source_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("inku layer merge source page"),
+            entries: &[inku_gpu::util::texture_entry(0, compute, wgpu::TextureViewDimension::D2Array, false)],
+        });
+        let target_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("inku layer merge target page"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: compute,
+                ty: wgpu::BindingType::StorageTexture {
+                    access: wgpu::StorageTextureAccess::WriteOnly,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    view_dimension: wgpu::TextureViewDimension::D2Array,
+                },
+                count: None,
+            }],
+        });
+        let pipeline = |entry: &str, page_layout: &wgpu::BindGroupLayout| {
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("inku layer merge"),
+                bind_group_layouts: &[Some(&data_layout), Some(page_layout)],
+                immediate_size: 0,
+            });
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("inku layer merge"),
+                layout: Some(&layout),
+                module: &module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let merge = pipeline("merge", &source_layout);
+        let store = pipeline("store", &target_layout);
+        if let Some(error) = pollster::block_on(scope.pop()) {
+            return Err(error.to_string());
+        }
+        Ok(Merge { merge, store, data_layout, source_layout, target_layout })
+    }
+}
+
+/// The opacity table of `opacity` (see `merge.wgsl`): `doc::at_opacity` of every channel value.
+fn opacity_table(opacity: f64) -> [u32; 64] {
+    let mut words = [0u32; 64];
+    for c in 0..256usize {
+        words[c / 4] |= (inku_doc::at_opacity(c as u8, opacity) as u32) << ((c % 4) * 8);
+    }
+    words
+}
+
+impl GpuCanvas {
+    /// Whether `merge_layers` can be used (its pipelines are made on the first call).
+    pub fn can_merge(&mut self) -> bool {
+        if self.merge.is_none() && !self.merge_failed {
+            match Merge::new(&self.context.device) {
+                Ok(merge) => self.merge = Some(merge),
+                Err(error) => {
+                    inku_diag::log::warn(format!("GPU layer merge unavailable ({error})"));
+                    self.merge_failed = true;
+                }
+            }
+        }
+        self.merge.is_some()
+    }
+
+    /// Merge each job's layers into its target (see the module notes), GPU to GPU: queued after
+    /// everything submitted so far, so a reduction or a frame that follows sees it. Every slot
+    /// must be of level 0. False if nothing was done.
+    pub fn merge_layers(&mut self, jobs: &[MergeJob<'_>]) -> bool {
+        let level0 = |slot: &GpuSlot| slot.exp == 0;
+        if jobs.iter().any(|job| !level0(job.target) || job.layers.iter().any(|l| l.around.iter().flatten().any(|s| !level0(s)))) {
+            return false;
+        }
+        if !self.can_merge() {
+            return false;
+        }
+        // The sources and the targets' untouched parts must be complete.
+        self.flush_uploads();
+        let mut start = 0;
+        while start < jobs.len() {
+            let mut end = start;
+            let mut bytes = 0u64;
+            while end < jobs.len() {
+                let r = jobs[end].region;
+                let area = ((r.x1 - r.x0).max(0) as u64) * ((r.y1 - r.y0).max(0) as u64) * 4;
+                if end > start && bytes + area > MERGE_BATCH_BYTES {
+                    break;
+                }
+                bytes += area;
+                end += 1;
+            }
+            self.merge_batch(&jobs[start..end]);
+            start = end;
+        }
+        self.lists.borrow_mut().generation += 1;
+        true
+    }
+
+    fn merge_batch(&mut self, jobs: &[MergeJob<'_>]) {
+        let Some(merge) = self.merge.as_ref() else { return };
+        let device = &self.context.device;
+        let code = |slot: &GpuSlot| ((slot.page as u32) << 16) | slot.layer as u32;
+        // The jobs, their layer entries, and one opacity table per distinct opacity.
+        let mut uniforms = Vec::with_capacity(jobs.len());
+        let mut entries: Vec<u32> = Vec::new();
+        let mut tables: Vec<(u64, u32)> = Vec::new();
+        let mut luts: Vec<u32> = Vec::new();
+        // (Pages each depth reads from, and the pages written.)
+        let mut depth_pages: Vec<std::collections::BTreeSet<u16>> = Vec::new();
+        let mut target_pages = std::collections::BTreeSet::new();
+        let mut acc_words = 0u32;
+        let mut max = (1i32, 1i32);
+        for job in jobs {
+            let r = job.region;
+            let (w, h) = ((r.x1 - r.x0).max(0), (r.y1 - r.y0).max(0));
+            max = (max.0.max(w), max.1.max(h));
+            let layers = entries.len() as u32;
+            let mut count = 0u32;
+            for layer in &job.layers {
+                let opacity = if layer.opacity.is_finite() { layer.opacity.clamp(0.0, 1.0) } else { 1.0 };
+                if opacity <= 0.0 || layer.around.iter().all(Option::is_none) {
+                    continue;
+                }
+                if depth_pages.len() <= count as usize {
+                    depth_pages.push(Default::default());
+                }
+                for slot in layer.around.iter() {
+                    match slot {
+                        Some(slot) => {
+                            entries.push(code(slot));
+                            depth_pages[count as usize].insert(slot.page);
+                        }
+                        None => entries.push(NO_SLOT),
+                    }
+                }
+                entries.push(if opacity >= 1.0 {
+                    NO_SLOT
+                } else {
+                    let bits = opacity.to_bits();
+                    match tables.iter().find(|(b, _)| *b == bits) {
+                        Some(&(_, at)) => at,
+                        None => {
+                            let at = luts.len() as u32;
+                            luts.extend_from_slice(&opacity_table(opacity));
+                            tables.push((bits, at));
+                            at
+                        }
+                    }
+                });
+                count += 1;
+            }
+            target_pages.insert(job.target.page);
+            let c = job.clamp;
+            uniforms.push(JobUniform {
+                target: code(job.target),
+                x0: r.x0,
+                y0: r.y0,
+                w,
+                h,
+                cx0: c.x0,
+                cy0: c.y0,
+                cx1: c.x1.max(c.x0 + 1),
+                cy1: c.y1.max(c.y0 + 1),
+                acc: acc_words,
+                layers,
+                count,
+            });
+            acc_words += (w * h) as u32;
+        }
+        if acc_words == 0 {
+            return;
+        }
+        let storage = |label: &str, words: &[u32], extra: wgpu::BufferUsages| {
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: (words.len().max(1) * 4) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | extra,
+                mapped_at_creation: false,
+            });
+            if !words.is_empty() {
+                self.context.queue.write_buffer(&buffer, 0, bytemuck::cast_slice(words));
+            }
+            buffer
+        };
+        let job_buffer = storage("inku layer merge jobs", bytemuck::cast_slice(&uniforms), wgpu::BufferUsages::empty());
+        let entry_buffer = storage("inku layer merge entries", &entries, wgpu::BufferUsages::empty());
+        let lut_buffer = storage("inku layer merge opacity tables", &luts, wgpu::BufferUsages::empty());
+        let acc = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("inku layer merge accumulators"),
+            size: acc_words as u64 * 4,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        // One step per (depth, page) merged and per page stored, at the uniform offset alignment.
+        let align = device.limits().min_uniform_buffer_offset_alignment.max(8) as usize;
+        let mut steps: Vec<(Option<u32>, u16)> = Vec::new();
+        for (depth, pages) in depth_pages.iter().enumerate() {
+            steps.extend(pages.iter().map(|&page| (Some(depth as u32), page)));
+        }
+        steps.extend(target_pages.iter().map(|&page| (None, page)));
+        let mut step_bytes = vec![0u8; steps.len() * align];
+        for (i, (depth, page)) in steps.iter().enumerate() {
+            let words = [depth.unwrap_or(0), *page as u32];
+            step_bytes[i * align..i * align + 8].copy_from_slice(bytemuck::cast_slice(&words));
+        }
+        let step_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("inku layer merge steps"),
+            size: step_bytes.len() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.context.queue.write_buffer(&step_buffer, 0, &step_bytes);
+        let data = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("inku layer merge data"),
+            layout: &merge.data_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: job_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: entry_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: lut_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: acc.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &step_buffer, offset: 0, size: wgpu::BufferSize::new(8) }),
+                },
+            ],
+        });
+        let page_view = |page: u16| {
+            self.pages[0][page as usize].texture.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            })
+        };
+        let groups = ((max.0 as u32).div_ceil(16), (max.1 as u32).div_ceil(16), jobs.len() as u32);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku layer merge") });
+        encoder.clear_buffer(&acc, 0, None);
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("inku layer merge"), timestamp_writes: None });
+            for (i, &(depth, page)) in steps.iter().enumerate() {
+                let view = page_view(page);
+                let (pipeline, layout, binding) = match depth {
+                    Some(_) => (&merge.merge, &merge.source_layout, 0),
+                    None => (&merge.store, &merge.target_layout, 1),
+                };
+                let page_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("inku layer merge page"),
+                    layout,
+                    entries: &[wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::TextureView(&view) }],
+                });
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &data, &[(i * align) as u32]);
+                pass.set_bind_group(1, &page_group, &[]);
+                pass.dispatch_workgroups(groups.0, groups.1, groups.2);
+            }
+        }
+        self.context.queue.submit(Some(encoder.finish()));
+    }
+}

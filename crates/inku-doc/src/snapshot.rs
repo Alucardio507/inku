@@ -263,7 +263,7 @@ pub(super) fn composite_snapshot_rgba(w: u32, h: u32, layers: &[LayerSnapshot]) 
                         let mut src = tile[src_row + lx].to_ne_bytes();
                         if adjust_opacity {
                             for channel in &mut src {
-                                *channel = (*channel as f64 * opacity).round() as u8;
+                                *channel = at_opacity(*channel, opacity);
                             }
                         }
                         let offset = dst_row + lx * 4;
@@ -468,7 +468,7 @@ impl LayerStack {
                             let mut src = pix[src_row + lx].to_ne_bytes();
                             if adjust_opacity {
                                 for channel in &mut src {
-                                    *channel = (*channel as f64 * opacity).round() as u8;
+                                    *channel = at_opacity(*channel, opacity);
                                 }
                             }
 

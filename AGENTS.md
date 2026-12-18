@@ -117,12 +117,13 @@ wet/tests.rs ~750L Tests of the wet engine (on the GPU: they need a compute devi
 ### inku-compositor (crates/inku-compositor/src/) gtk: The GPU canvas compositor: every visible tile of every layer drawn into dmabuf images GTK shows, with the floating transform, the canvas shape and the selection overlay. Uses inku-brush, inku-core, inku-diag, inku-doc, inku-gpu, inku-mip
 atlas.rs ~500L The tile atlases: pages of texture array layers, one family per mip
 frame.rs ~600L A frame: the tiles, the floating transform and the canvas shape
-lib.rs ~350L The GPU canvas compositor: every visible tile of every layer is drawn
+lib.rs ~400L The GPU canvas compositor: every visible tile of every layer is drawn
+merge.rs ~350L The layer merge: the visible layers of a tile position stacked into one
 reduce.rs ~250L Work on resident tiles GPU to GPU: reducing a zoom level
 selection.rs ~600L The selection overlay, drawn by a shader: the glint over what
 target.rs ~600L The images GTK shows: dmabuf-exportable Vulkan images allocated
 testing.rs ~50L For tests, here and in the crates above (the `testing` feature): a GPU
-tests.rs ~750L Tests of the GPU canvas, and the shared test canvas other modules'
+tests.rs ~950L Tests of the GPU canvas, and the shared test canvas other modules'
 ### inku-core (crates/inku-core/src/): The plain maths everything stands on: pixels, rectangles and rasters, transforms, the view, colour conversions, the CPU pool
 calc.rs ~150L A tiny calculator for number fields (as in Krita): type `1024*2`
 color_math.rs ~100L UI-independent colour conversion routines shared by the document engine

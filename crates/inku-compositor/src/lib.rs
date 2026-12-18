@@ -51,7 +51,8 @@
 //!
 //! Files: the compositor and its setup here; `target` (the shared images and their fences),
 //! `atlas` (tile slots, uploads, readback), `frame` (compositing a frame), `reduce` (GPU-to-GPU
-//! work on resident tiles), `selection` (the selection overlay shader).
+//! work on resident tiles), `merge` (the layers of a tile position stacked into one picture),
+//! `selection` (the selection overlay shader).
 
 use inku_gpu::GpuContext;
 use inku_gpu::util::{sampler_entry, storage_entry, texture_entry, uniform_entry};
@@ -68,6 +69,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 mod target;
 mod atlas;
 mod reduce;
+mod merge;
 mod frame;
 mod selection;
 #[cfg(test)]
@@ -76,6 +78,7 @@ mod tests;
 pub mod testing;
 
 pub use self::{atlas::*, frame::*, reduce::*, target::*};
+pub use self::merge::{MergeJob, MergeLayer};
 pub use self::selection::{Band, Coverage, EDGE_BINS, EdgeDraw, Overlay, PulseDraw, SelectionOverlay};
 
 // ---- the compositor ---------------------------------------------------------------------------
@@ -128,6 +131,9 @@ pub struct GpuCanvas {
     /// The shader-drawn selection overlay, made on first use (`overlay_failed`: it cannot be).
     overlay: Option<SelectionOverlay>,
     overlay_failed: bool,
+    /// The layer merge (see `merge`), made on first use (`merge_failed`: it cannot be).
+    merge: Option<merge::Merge>,
+    merge_failed: bool,
     /// Makes each frame's image safe for GTK to read (see `FrameFence`).
     fence: FrameFence,
 }
@@ -341,6 +347,8 @@ impl GpuCanvas {
             scatter,
             overlay: None,
             overlay_failed: false,
+            merge: None,
+            merge_failed: false,
         })
     }
 

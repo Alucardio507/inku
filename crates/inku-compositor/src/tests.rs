@@ -734,3 +734,194 @@ fn error_scope_cost() {
         eprintln!("round {round}: push+pop {scope_ns:.0} ns; encode {bare:.0} ns bare, {scoped:.0} ns scoped (+{:.0} ns)", scoped - bare);
     }
 }
+
+/// The layer merge is the CPU's flattening, byte for byte: translucent layers at several
+/// opacities, a layer missing the merged tile but showing in its gutter, the canvas edge
+/// repeated outward, and a merge of only part of a picture leaving the rest alone. The
+/// slots' own gutters hold junk: a layer is read from its tiles' interiors only.
+#[test]
+fn layer_merge_matches_the_cpu_flattening() {
+    use inku_core::raster::IRect;
+    use inku_doc::{BUF, GUTTER, TILE};
+    let Some((mut canvas, _gtk)) = test_canvas() else { return };
+    assert!(canvas.can_merge(), "the layer merge's pipelines failed (see the log)");
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let (grid, size) = ((3, 3), (3 * TILE - 100, 3 * TILE - 30));
+    // Layers of 3 x 3 tiles (None: no tile there), bottom to top, with their opacities.
+    let mut pixel = |opaque: bool| {
+        let r = next();
+        let a = if opaque { 255 } else { (r & 255) as u32 };
+        let c = |k: u32| ((r >> (8 + 8 * k)) & 255) as u32 * a / 255;
+        c(0) | c(1) << 8 | c(2) << 16 | a << 24
+    };
+    let tile_px = (TILE * TILE) as usize;
+    let mut layers: Vec<(f64, Vec<Option<Vec<u32>>>)> = Vec::new();
+    for (opacity, opaque, missing) in [(1.0, true, None), (0.6, false, Some(4usize)), (1.0, false, Some(0)), (0.37, false, None)] {
+        let tiles = (0..9)
+            .map(|i| (Some(i) != missing).then(|| (0..tile_px).map(|_| pixel(opaque)).collect::<Vec<u32>>()))
+            .collect();
+        layers.push((opacity, tiles));
+    }
+    // Their slots: the interior where the document has it, junk in the gutter.
+    let slots: Vec<Vec<Option<Rc<GpuSlot>>>> = layers
+        .iter()
+        .map(|(_, tiles)| {
+            tiles
+                .iter()
+                .map(|tile| {
+                    let tile = tile.as_ref()?;
+                    let mut picture: Vec<u32> = (0..(BUF * BUF) as usize).map(|_| 0xFF00_FFFF).collect();
+                    for y in 0..TILE as usize {
+                        let row = (y + GUTTER as usize) * BUF as usize + GUTTER as usize;
+                        picture[row..row + TILE as usize].copy_from_slice(&tile[y * TILE as usize..(y + 1) * TILE as usize]);
+                    }
+                    let slot = canvas.alloc(0).unwrap();
+                    canvas.upload(&slot, inku_doc::as_bytes(&picture), None);
+                    Some(slot)
+                })
+                .collect()
+        })
+        .collect();
+    // The CPU's picture of tile (tx, ty): every texel the flattened canvas pixel it shows.
+    let flattened = |tx: i32, ty: i32| -> Vec<u32> {
+        let clamp = inku_doc::picture_clamp(tx, ty, grid, size);
+        let mut out = vec![0u32; (BUF * BUF) as usize];
+        for y in 0..BUF {
+            for x in 0..BUF {
+                let (px, py) = (x.clamp(clamp.x0, clamp.x1 - 1), y.clamp(clamp.y0, clamp.y1 - 1));
+                let (cx, cy) = (tx * TILE + px - GUTTER, ty * TILE + py - GUTTER);
+                let mut sum = [0u32; 4];
+                let (ux, uy) = (cx.div_euclid(TILE), cy.div_euclid(TILE));
+                if (0..3).contains(&ux) && (0..3).contains(&uy) {
+                    for (opacity, tiles) in &layers {
+                        if let Some(tile) = &tiles[(uy * 3 + ux) as usize] {
+                            inku_doc::layer_over(&mut sum, tile[(cy.rem_euclid(TILE) * TILE + cx.rem_euclid(TILE)) as usize], *opacity);
+                        }
+                    }
+                }
+                out[(y * BUF + x) as usize] = u32::from_ne_bytes(sum.map(|c| c as u8));
+            }
+        }
+        out
+    };
+    let around = |layer: usize, tx: i32, ty: i32| -> [Option<&GpuSlot>; 9] {
+        std::array::from_fn(|k| {
+            let (ux, uy) = (tx + k as i32 % 3 - 1, ty + k as i32 / 3 - 1);
+            if !(0..3).contains(&ux) || !(0..3).contains(&uy) {
+                return None;
+            }
+            slots[layer][(uy * 3 + ux) as usize].as_deref()
+        })
+    };
+    let whole = IRect { x0: 0, y0: 0, x1: BUF, y1: BUF };
+    let part = IRect { x0: 40, y0: 100, x1: 230, y1: 300 };
+    let cases = [(1, 1, whole), (0, 0, whole), (2, 2, part), (1, 0, part)];
+    let junk: Vec<u32> = vec![0x8040_2010; (BUF * BUF) as usize];
+    let targets: Vec<Rc<GpuSlot>> = cases
+        .iter()
+        .map(|_| {
+            let slot = canvas.alloc(0).unwrap();
+            canvas.upload(&slot, inku_doc::as_bytes(&junk), None);
+            slot
+        })
+        .collect();
+    let jobs: Vec<MergeJob<'_>> = cases
+        .iter()
+        .zip(&targets)
+        .map(|(&(tx, ty, region), target)| MergeJob {
+            target,
+            region,
+            clamp: inku_doc::picture_clamp(tx, ty, grid, size),
+            layers: (0..layers.len()).map(|l| MergeLayer { opacity: layers[l].0, around: around(l, tx, ty) }).collect(),
+        })
+        .collect();
+    assert!(canvas.merge_layers(&jobs));
+    for (&(tx, ty, region), target) in cases.iter().zip(&targets) {
+        let want = flattened(tx, ty);
+        let got = canvas.read_slot(target).unwrap();
+        let mut bad = 0;
+        let mut first = None;
+        for y in 0..BUF {
+            for x in 0..BUF {
+                let i = (y * BUF + x) as usize;
+                let inside = x >= region.x0 && x < region.x1 && y >= region.y0 && y < region.y1;
+                let expect = if inside { want[i] } else { junk[i] };
+                let have = u32::from_ne_bytes(got[i * 4..i * 4 + 4].try_into().unwrap());
+                if have != expect {
+                    bad += 1;
+                    first.get_or_insert((x, y, have.to_ne_bytes(), expect.to_ne_bytes()));
+                }
+            }
+        }
+        assert_eq!(bad, 0, "tile ({tx}, {ty}): {bad} texels differ, first {first:?}");
+    }
+}
+
+/// Measurement, not a check (`cargo test layer_merge_cost -- --ignored --nocapture`): what
+/// merging whole tiles costs, by layer count, with and without a smooth reduction after it
+/// (GPU time, the submit waited for), and a stroke-sized region.
+#[test]
+#[ignore]
+fn layer_merge_cost() {
+    use inku_core::raster::IRect;
+    use inku_doc::BUF;
+    let Some((mut canvas, _gtk)) = test_canvas() else { return };
+    assert!(canvas.can_merge());
+    let picture: Vec<u32> = (0..(BUF * BUF) as u32).map(|i| (i.wrapping_mul(2654435761) & 0x7F7F_7F7F) | 0x8000_0000).collect();
+    let tiles = 64;
+    let sources: Vec<Rc<GpuSlot>> = (0..9 * 32)
+        .map(|_| {
+            let slot = canvas.alloc(0).unwrap();
+            canvas.upload(&slot, inku_doc::as_bytes(&picture), None);
+            slot
+        })
+        .collect();
+    let targets: Vec<Rc<GpuSlot>> = (0..tiles).map(|_| canvas.alloc(0).unwrap()).collect();
+    let reduced: Vec<Rc<GpuSlot>> = (0..tiles).map(|_| canvas.alloc(2).unwrap()).collect();
+    let wait = |canvas: &GpuCanvas| {
+        canvas.context.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    };
+    let whole = IRect { x0: 0, y0: 0, x1: BUF, y1: BUF };
+    let stroke = IRect { x0: 100, y0: 100, x1: 220, y1: 220 };
+    for (label, region, count) in [("whole tiles", whole, tiles), ("120 px region", stroke, 8)] {
+        for layers in [1usize, 4, 16, 32] {
+            let jobs: Vec<MergeJob<'_>> = targets[..count]
+                .iter()
+                .map(|target| MergeJob {
+                    target,
+                    region,
+                    clamp: whole,
+                    layers: (0..layers)
+                        .map(|l| MergeLayer {
+                            opacity: if l % 3 == 1 { 0.5 } else { 1.0 },
+                            around: std::array::from_fn(|k| Some(&*sources[l * 9 + k])),
+                        })
+                        .collect(),
+                })
+                .collect();
+            canvas.merge_layers(&jobs);
+            wait(&canvas);
+            let runs = 10;
+            let t = std::time::Instant::now();
+            for _ in 0..runs {
+                canvas.merge_layers(&jobs);
+            }
+            wait(&canvas);
+            let merge_ms = t.elapsed().as_secs_f64() * 1e3 / runs as f64;
+            let t = std::time::Instant::now();
+            for _ in 0..runs {
+                canvas.merge_layers(&jobs);
+                canvas.reduce_resident(&reduced[..count], &targets[..count], 4, true);
+            }
+            wait(&canvas);
+            let both_ms = t.elapsed().as_secs_f64() * 1e3 / runs as f64;
+            eprintln!("{count} x {label}, {layers:>2} layers: merge {merge_ms:.3} ms, merge + 1/4 Lanczos {both_ms:.3} ms");
+        }
+    }
+}

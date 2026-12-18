@@ -95,6 +95,22 @@ pub(super) fn fresh_render(tiles: &[Option<Box<Tile>>], tw: i32, th: i32) -> Vec
     })
 }
 
+/// Where the picture of tile (`tx`, `ty`) of a `grid` of tiles on a canvas of `canvas` pixels
+/// repeats the canvas's edge outward (picture coordinates, 0..BUF): every texel outside the
+/// returned rectangle shows the nearest one inside it. Only the canvas's own edges count, so
+/// the rectangle is the whole picture for a tile inside the grid. Outside-canvas storage is
+/// transparent; the repeated edge keeps a filter from pulling a fringe in at the canvas border.
+pub fn picture_clamp(tx: i32, ty: i32, grid: (i32, i32), canvas: (i32, i32)) -> IRect {
+    let (tw, th) = grid;
+    let (cw, ch) = canvas;
+    IRect {
+        x0: if tx == 0 { GUTTER } else { 0 },
+        y0: if ty == 0 { GUTTER } else { 0 },
+        x1: if tx == tw - 1 { GUTTER + (cw - tx * TILE).clamp(1, TILE) } else { BUF },
+        y1: if ty == th - 1 { GUTTER + (ch - ty * TILE).clamp(1, TILE) } else { BUF },
+    }
+}
+
 /// One tile's picture as the renderer draws it: the tile and its eight neighbours (shared
 /// storage, nothing copied), from which `write_into` builds the BUF x BUF picture with the
 /// GUTTER-wide border of neighbour pixels. Missing tiles (and what is off the grid) are blank.

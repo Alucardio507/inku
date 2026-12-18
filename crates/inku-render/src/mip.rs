@@ -124,13 +124,12 @@ pub(super) fn prepare_tile_pixels(picture: Vec<u32>, factor: usize, smooth: bool
 }
 
 /// Outside-canvas storage is transparent, but the texture repeats the nearest real edge pixel
-/// so fractional sampling cannot expose a bright/dark fringe around the canvas boundary.
+/// so fractional sampling cannot expose a bright/dark fringe around the canvas boundary
+/// (`doc::picture_clamp` says where).
 pub(super) fn clamp_outside(buf: &mut [u32], tx: i32, ty: i32, tw: i32, th: i32, cw: i32, ch: i32) {
-    let (b, g) = (doc::BUF as usize, doc::GUTTER as usize);
-    let x_lo = if tx == 0 { g } else { 0 };
-    let x_hi = if tx == tw - 1 { g + (cw - tx * doc::TILE).clamp(1, doc::TILE) as usize } else { b };
-    let y_lo = if ty == 0 { g } else { 0 };
-    let y_hi = if ty == th - 1 { g + (ch - ty * doc::TILE).clamp(1, doc::TILE) as usize } else { b };
+    let b = doc::BUF as usize;
+    let r = doc::picture_clamp(tx, ty, (tw, th), (cw, ch));
+    let (x_lo, x_hi, y_lo, y_hi) = (r.x0 as usize, r.x1 as usize, r.y0 as usize, r.y1 as usize);
     for y in 0..b {
         let row = &mut buf[y * b..(y + 1) * b];
         let (first, last) = (row[x_lo], row[x_hi - 1]);
