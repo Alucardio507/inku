@@ -174,7 +174,7 @@ gpu_fx/colour_tests.rs ~300L Tests of the perceptual colour effects (`colour.wgs
 gpu_fx/golden.rs ~200L The layer effects' reference: what the GPU drew, kept as one hash per
 gpu_fx/mod.rs ~600L Layer effects on the GPU: where every effect runs, except the few
 gpu_fx/only.rs ~350L The effects written for the GPU alone (`EffectKind::gpu_only`; their
-gpu_fx/passes.rs ~550L The GPU passes of each effect family (blur chains, pointwise
+gpu_fx/passes.rs ~600L The GPU passes of each effect family (blur chains, pointwise
 gpu_fx/pipelines.rs ~300L The effect shaders assembled from their WGSL fragments, their compute
 gpu_fx/tests.rs ~300L Tests of the GPU effects beyond their reference hashes (`golden`)
 gpu_only.rs ~100L The settings of the effects written for the GPU alone (`gpu_fx::only`)

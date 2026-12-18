@@ -163,7 +163,7 @@ fn upload(context: &GpuContext, st: &Staging, px: &[u32], encoder: &mut wgpu::Co
     rx.recv().ok()?.ok()?;
     slice.get_mapped_range_mut().ok()?.copy_from_slice(bytemuck::cast_slice(px));
     st.upload.unmap();
-    encoder.copy_buffer_to_buffer(&st.upload, 0, target, 0, st.bytes);
+    copy_in_pieces(encoder, &st.upload, target, st.bytes);
     Some(())
 }
 

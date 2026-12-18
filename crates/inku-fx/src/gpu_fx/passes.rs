@@ -47,16 +47,67 @@ pub(super) fn grid(count: usize, group: usize) -> (u32, u32) {
 }
 
 pub(super) fn dispatch(encoder: &mut wgpu::CommandEncoder, label: &str, pipeline: &wgpu::ComputePipeline, bind_group: &wgpu::BindGroup, groups: (u32, u32)) {
-    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(label), timestamp_writes: None });
-    pass.set_pipeline(pipeline);
-    pass.set_bind_group(0, bind_group, &[]);
-    pass.dispatch_workgroups(groups.0, groups.1, 1);
+    {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(label), timestamp_writes: None });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, bind_group, &[]);
+        pass.dispatch_workgroups(groups.0, groups.1, 1);
+    }
+    if u64::from(groups.0) * u64::from(groups.1) >= YIELD_GROUPS {
+        yield_to_frames(encoder);
+    }
+}
+
+/// Workgroups from which a pass is submitted on its own (`yield_to_frames`): about 4 million
+/// items, a millisecond or more of a big picture's pass.
+const YIELD_GROUPS: u64 = 1 << 14;
+
+thread_local! {
+    /// The chunks of an effect submitted by `yield_to_frames` on this thread, oldest first.
+    static IN_FLIGHT: std::cell::RefCell<std::collections::VecDeque<wgpu::SubmissionIndex>> = const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+/// Chunks of an effect in the queue at once: two keep the GPU busy while the next is encoded;
+/// a canvas frame waits behind two at most.
+const CHUNKS_AHEAD: usize = 2;
+
+/// Copy `bytes` of `from` into `to` (both from offset 0) a piece at a time, each submitted on
+/// its own (`yield_to_frames`): a whole picture's copy (64 MB for a 4096 px layer) held the
+/// canvas's frames behind it for milliseconds.
+pub(super) fn copy_in_pieces(encoder: &mut wgpu::CommandEncoder, from: &wgpu::Buffer, to: &wgpu::Buffer, bytes: u64) {
+    const PIECE: u64 = 8 << 20;
+    let mut at = 0;
+    while at < bytes {
+        let n = PIECE.min(bytes - at);
+        encoder.copy_buffer_to_buffer(from, at, to, at, n);
+        at += n;
+        if at < bytes {
+            yield_to_frames(encoder);
+        }
+    }
+}
+
+/// Submit what `encoder` holds so far, with at most `CHUNKS_AHEAD` chunks in the queue. The
+/// canvas shares the queue: an effect sent in one submit held every frame behind all of it (a
+/// blur of a big layer: ~10 ms of the UI thread, waiting for its last frame, at each preview);
+/// sent a big pass at a time, a frame waits for a pass or two at most.
+pub(super) fn yield_to_frames(encoder: &mut wgpu::CommandEncoder) {
+    let Some(context) = gpu::shared_context() else { return };
+    let next = context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku fx encoder") });
+    let commands = std::mem::replace(encoder, next).finish();
+    let oldest = IN_FLIGHT.with_borrow_mut(|q| if q.len() >= CHUNKS_AHEAD { q.pop_front() } else { None });
+    if let Some(oldest) = oldest {
+        let _ = context.device.poll(wgpu::PollType::Wait { submission_index: Some(oldest), timeout: None });
+    }
+    let index = context.queue.submit([commands]);
+    IN_FLIGHT.with_borrow_mut(|q| q.push_back(index));
 }
 
 /// Copy `source` into the mappable `readback`, wait for the GPU, and return `readback` mapped.
 pub(super) fn read_back(context: &GpuContext, mut encoder: wgpu::CommandEncoder, source: &wgpu::Buffer, bytes: u64, readback: wgpu::Buffer) -> Option<wgpu::Buffer> {
-    encoder.copy_buffer_to_buffer(source, 0, &readback, 0, bytes);
+    copy_in_pieces(&mut encoder, source, &readback, bytes);
     context.queue.submit([encoder.finish()]);
+    IN_FLIGHT.with_borrow_mut(std::collections::VecDeque::clear); // (all finished, below)
     let slice = readback.slice(..bytes);
     let (tx, rx) = mpsc::sync_channel(1);
     slice.map_async(wgpu::MapMode::Read, move |result| {

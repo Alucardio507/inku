@@ -837,16 +837,20 @@ impl TileTextureCache {
         let (view_cap, ahead_cap) = if smooth { RESIDENT_REDUCE_SMOOTH } else { RESIDENT_REDUCE_HARD };
         let mut budget = MERGE_LAYERS_PER_PASS;
         let mut uploads = INPUT_UPLOADS_PER_PASS;
-        // Live layers as layer by layer: a few edited tiles and tiles with nothing to show are
-        // built here (an edit of the whole layer waits for the worker, its pictures shown meanwhile).
+        // Live layers: tiles with nothing to show are built here (a few; not while switching to
+        // them: what was shown stays until they are built). Edited ones too at full resolution
+        // (the worker's picture would be uploaded here all the same, frames later); zoomed out
+        // they keep their picture until the worker brings the new one: a preview lands in bands
+        // of tiles, each built here cost its frame 7-10 ms (full pictures uploaded and reduced),
+        // the worker's arrive reduced. (What follows the pen goes into the resident pictures.)
         let live = |want: &&Want| group_of_index(want.layer_index).is_none();
         let mut sync_jobs = Vec::new();
-        if refresh.iter().filter(live).count() <= REFRESH_SYNC_TILES {
+        if mip_factor == 1 && refresh.iter().filter(live).count() <= REFRESH_SYNC_TILES {
             for want in refresh.iter().filter(live) {
                 sync_jobs.extend(self.make_job(stack, want, true));
             }
         }
-        for want in cold.iter().filter(live).take(GPU_SYNC_COLD_TILES) {
+        for want in cold.iter().filter(live).take(if switching { 0 } else { GPU_SYNC_COLD_TILES }) {
             sync_jobs.extend(self.make_job(stack, want, false));
         }
         if !sync_jobs.is_empty() {
