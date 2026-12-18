@@ -104,7 +104,11 @@ impl TileTextureCache {
         // Which tiles to compare (and what they should hold).
         let mut todo: Vec<(usize, i32, i32, &Rc<inku_compositor::GpuSlot>, u64)> = Vec::new();
         for (layer_index, tx, ty, slot) in drawn {
-            let Some(meta) = render_meta(stack, *layer_index, *tx, *ty) else { continue };
+            // (A segment held while the next ones are built shows its last pictures.)
+            if self.is_held(*layer_index) {
+                continue;
+            }
+            let Some(meta) = self.render_meta(stack, *layer_index, *tx, *ty) else { continue };
             let key = TileKey {
                 document_id: meta.document_id,
                 layer_id: meta.layer_id,
@@ -154,8 +158,15 @@ impl TileTextureCache {
             m.dedup();
             m
         };
+        // (The layers each group merges, worked out here: the closure runs on other threads.)
+        let groups: HashMap<usize, std::ops::Range<usize>> =
+            missing.iter().filter_map(|m| Some((m.0, self.group_layers(group_of_index(m.0)?)?))).collect();
         let build = |&(l, x, y, e, _): &(usize, i32, i32, u8, u64)| -> Option<Vec<u32>> {
-            Some(prepare_tile_pixels(cpu_picture(stack, l, x, y)?, 1usize << e, smooth))
+            let merged = match group_of_index(l) {
+                Some(_) => Some(groups.get(&l)?.clone()),
+                None => None,
+            };
+            Some(prepare_tile_pixels(cpu_picture_of(stack, l, merged, x, y)?, 1usize << e, smooth))
         };
         let built = par_map(&missing, build);
         for (m, b) in missing.iter().zip(built) {

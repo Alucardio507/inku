@@ -57,7 +57,7 @@ canvas/mod.rs ~700L The canvas widget: GPU rendering + all pointer input
 canvas/notice.rs ~250L Short notices over the canvas and the step hints (undo/redo limits
 canvas/pulse.rs ~450L The undo/redo pulse: a glow that grows out of the pixels a history step
 canvas/resize.rs ~400L Brush resizing: the Ctrl+Alt drag with its guide, the wheel
-canvas/scene.rs ~900L Drawing the document: tiles on the GPU compositor or through GSK
+canvas/scene.rs ~950L Drawing the document: tiles on the GPU compositor or through GSK
 canvas/selection.rs ~550L The selection on the canvas: the glint over what is selected, marching
 canvas/tools.rs ~250L Tool choice and tool settings: colour, size, opacity, the brush presets
 canvas/transform.rs ~650L The transform tool on the canvas: handles, hit testing, dragging
@@ -197,10 +197,10 @@ lib.rs ~650L The canvas mip filters: zoomed-out tiles reduced by a separable
 gpu.rs ~400L The cache on the GPU canvas: starting it, brush strokes applied
 lib.rs ~350L GTK/GDK presentation resources for document tiles
 mip.rs ~150L The mip maths on the CPU: which zoom level a view wants and prefetches
-projection.rs ~600L The projection on the GPU canvas: the visible layers merged per tile
+projection.rs ~950L The projection on the GPU canvas: the visible layers merged per tile
 residency.rs ~300L Full residency on the GPU canvas: when the whole document fits a share
-tests.rs ~500L Tests of the tile cache: mips, residency, the worker and the GPU path
+tests.rs ~600L Tests of the tile cache: mips, residency, the worker and the GPU path
 verify.rs ~200L Checks for the benchmark and tests: read the GPU's tiles and frames
-visible.rs ~700L Each frame's tiles: what the view wants, what is ready, what is built
+visible.rs ~750L Each frame's tiles: what the view wants, what is ready, what is built
 worker.rs ~400L The mip worker: a thread that builds a zoom level's tile pictures
 <!-- map:end -->

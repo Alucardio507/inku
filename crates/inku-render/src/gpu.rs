@@ -40,8 +40,8 @@ impl TileTextureCache {
     }
 
     pub(super) fn is_ahead(&self, key: &TileKey) -> bool {
-        if key.layer_id == PROJECTION_LAYER {
-            return !self.ahead.positions.is_empty() && self.ahead.positions.contains(&key.tile_index);
+        if is_group_layer(key.layer_id) {
+            return !self.ahead.positions.is_empty() && self.ahead.positions.contains(&(key.layer_id, key.tile_index));
         }
         !self.ahead.tiles.is_empty() && self.ahead.tiles.contains(&(key.layer_id, key.tile_index))
     }
@@ -142,7 +142,13 @@ impl TileTextureCache {
             if let Some(CachedTexture { texture: TileTex::Gpu(slot), .. }) = self.textures.get_mut(&key0)
                 && let Some(code) = inku_compositor::GpuCanvas::slot_code(slot) {
                     table[tile_index] = code;
-                    self.ahead.positions.insert(tile_index);
+                    // (The shown groups with this layer are merged from it: ahead too.)
+                    for segment in &self.segments {
+                        if let Segment::Group { k, layers } = segment
+                            && layers.contains(&layer_index) {
+                                self.ahead.positions.insert((group_layer_id(*k), tile_index));
+                            }
+                    }
                     self.ahead.painted.insert((layer_id, tile_index));
                     self.ahead.reduced.remove(&(layer_id, tile_index));
                 }

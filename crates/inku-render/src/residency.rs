@@ -129,9 +129,11 @@ impl TileTextureCache {
             self.residency.counted = Some(stamp);
             self.residency.tiles = stack.tile_count();
         }
-        // (The projection's full-resolution pictures take their share too: one per position.)
+        // (The projection's full-resolution pictures take their share too: one per position and
+        // shown group.)
         let (tw, th) = stack.tile_grid();
-        let positions = if self.projection_on { ((tw.max(0) * th.max(0)) as usize).min(self.residency.tiles) } else { 0 };
+        let groups = self.segments.iter().filter(|s| matches!(s, Segment::Group { .. })).count();
+        let positions = if self.projection_on { ((tw.max(0) * th.max(0)) as usize).min(self.residency.tiles) * groups } else { 0 };
         let device_local = self.residency.device_local_override.unwrap_or_else(|| gpu.device_local_bytes());
         self.residency.budget = resident_budget(device_local);
         let tile_bytes = gpu.level0_tile_bytes();

@@ -99,12 +99,19 @@ impl TileTextureCache {
         let gpu_mips = self.gpu_flag(smooth, STANDIN_FACTOR);
         let mut waiting = false;
         let mut truncated = false;
-        // (The projection's stand-ins when it is shown, else every layer's.)
-        let layers: Vec<usize> = if self.projection_on { vec![PROJECTION] } else { (0..stack.layer_count()).collect() };
+        // (The projection's stand-ins when it is shown, else every layer's. Split around live
+        // layers, the live layers' only: the groups between them are there only meanwhile, and
+        // merging their stand-ins would cost the worker every layer of every position, for
+        // pictures shown from their other levels meanwhile.)
+        let layers: Vec<usize> = if self.projection_on {
+            self.segments.iter().map(Segment::index).filter(|&i| group_of_index(i).is_none_or(|k| k == 0)).collect()
+        } else {
+            (0..stack.layer_count()).collect()
+        };
         'scan: for &layer_index in &layers {
             for ty in 0..grid_h {
                 for tx in 0..grid_w {
-                    let Some(meta) = render_meta(stack, layer_index, tx, ty) else { continue };
+                    let Some(meta) = self.render_meta(stack, layer_index, tx, ty) else { continue };
                     let key = TileKey {
                         document_id: meta.document_id,
                         layer_id: meta.layer_id,
@@ -161,7 +168,7 @@ impl TileTextureCache {
         self.tick = self.tick.wrapping_add(1);
         self.try_start_gpu();
         self.drain_finished();
-        self.update_projection();
+        self.update_projection(stack.layer_count());
         // (Before the stroke's pictures below are keyed with it.)
         self.gpu_ok = smooth && inku_mip::supports_lanczos3();
         // (Before the early return below: a GPU stroke changes pixels the document's stamps do
@@ -531,7 +538,10 @@ impl TileTextureCache {
         // Check the cheap identity/revision metadata before asking the document for its Arc.
         // A cache hit is the common case during pointer motion and repeated draws; cloning the
         // pixel Arc here would add refcount traffic for every visible tile on every frame.
-        let Some(meta) = render_meta(stack, layer_index, tx, ty) else {
+        if self.projection_on && self.is_held(layer_index) {
+            return self.held_texture(stack, layer_index, tx, ty);
+        }
+        let Some(meta) = self.render_meta(stack, layer_index, tx, ty) else {
             return self.ahead_texture(stack, layer_index, tx, ty);
         };
         let key = TileKey {
@@ -585,7 +595,7 @@ impl TileTextureCache {
     /// switch to it), if it is built and current. Never builds anything: the prefetch of the level
     /// the zoom is heading for (`prefetch_mip_factor`) is what makes it ready in time.
     pub fn coarser_slot(&mut self, stack: &LayerStack, layer_index: usize, tx: i32, ty: i32, factor: u8) -> Option<std::rc::Rc<inku_compositor::GpuSlot>> {
-        let meta = render_meta(stack, layer_index, tx, ty)?;
+        let meta = self.render_meta(stack, layer_index, tx, ty)?;
         let key = TileKey {
             document_id: meta.document_id,
             layer_id: meta.layer_id,
@@ -612,7 +622,10 @@ impl TileTextureCache {
         if self.ahead.tiles.is_empty() {
             return None;
         }
-        let layer_id = if layer_index == PROJECTION { PROJECTION_LAYER } else { stack.layer_id(layer_index)? };
+        let layer_id = match group_of_index(layer_index) {
+            Some(k) => group_layer_id(k),
+            None => stack.layer_id(layer_index)?,
+        };
         let (tw, th) = stack.tile_grid();
         if tx < 0 || ty < 0 || tx >= tw || ty >= th {
             return None;

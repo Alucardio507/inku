@@ -8,11 +8,10 @@
 //! the merged picture, the copies are one line at every zoom (and any future way of stacking
 //! layers is right at every zoom by being written once, in the merge).
 //!
-//! The projection is one more layer to the cache (`PROJECTION_LAYER` in its keys), so the rules
-//! of `visible` hold for it unchanged: levels built ahead, stand-ins, the nearest level of the
-//! same picture while one is built, never a stale picture, never a hole. Its revision at a
-//! position (`projection_meta`) changes with any visible layer's picture there, a layer shown,
-//! hidden, moved or given another opacity.
+//! The projection is one more layer to the cache (`group_layer_id` in its keys), so the rules of
+//! `visible` hold for it unchanged: levels built ahead, stand-ins, the nearest level of the same
+//! picture while one is built, never a stale picture, never a hole. Its revision at a position (`group_meta`) changes with any of its visible
+//! layers' picture there, a layer shown, hidden, moved or given another opacity.
 //!
 //! How a projection picture is made:
 //!
@@ -26,14 +25,96 @@
 //!   (the compositor's tests compare them).
 //! * A GPU stroke paints the layers' resident pictures (ahead of the document); the projection
 //!   of each position it touched is merged again from them right away (`merge_painted`).
+//!
+//! Live layers (`set_projection`): while a layer changes as a whole every frame (a floating
+//! transform, an effect preview), merging the stack again each frame would cost the layer count;
+//! the stack is then shown in segments (`Segment`): each live layer on its own, as layer by layer,
+//! and the layers between them merged into groups, which do not change meanwhile. Zoomed out, a
+//! live layer is reduced alone (its coverage turns to translucency again) until it is released
+//! and the whole projection is shown again.
 
 use super::*;
 
-/// The projection's layer id in the cache's keys (no layer has it).
-pub(super) const PROJECTION_LAYER: u64 = u64::MAX;
+/// Merged groups at most (one more than the live layers): more live layers keep the layers apart.
+const MAX_GROUPS: usize = 64;
 
-/// The projection as a layer index, for `tile_texture` and `coarser_slot`.
+/// Group numbers: those shown and those being built never share one.
+const GROUP_IDS: usize = 2 * MAX_GROUPS;
+
+/// Group `k`'s layer id in the cache's keys (no layer has one). Group 0 is the whole stack (the
+/// projection when nothing is live); the groups between live layers are 1 and up.
+pub(super) fn group_layer_id(k: usize) -> u64 {
+    u64::MAX - k as u64
+}
+
+/// Whether a key's layer id is a group's.
+pub(super) fn is_group_layer(layer_id: u64) -> bool {
+    layer_id > u64::MAX - GROUP_IDS as u64
+}
+
+/// The projection as a layer index, for `tile_texture` and `coarser_slot` (group 0; group `k` is
+/// `PROJECTION - k`, as `shown_layers` gives them).
 pub const PROJECTION: usize = usize::MAX;
+
+/// The group a layer index stands for, if it is one (see `PROJECTION`).
+pub(super) fn group_of_index(index: usize) -> Option<usize> {
+    (index > usize::MAX - GROUP_IDS).then(|| usize::MAX - index)
+}
+
+/// A part of the stack as the projection shows it, bottom to top.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Segment {
+    /// Layers merged (indices `layers`), as group `k`.
+    Group { k: usize, layers: std::ops::Range<usize> },
+    /// A live layer, on its own.
+    Layer(usize),
+}
+
+impl Segment {
+    /// The layer index the segment is drawn and keyed as.
+    pub(super) fn index(&self) -> usize {
+        match self {
+            Segment::Group { k, .. } => PROJECTION - k,
+            Segment::Layer(i) => *i,
+        }
+    }
+
+    /// The layers it shows.
+    pub(super) fn layers(&self) -> std::ops::Range<usize> {
+        match self {
+            Segment::Group { layers, .. } => layers.clone(),
+            Segment::Layer(i) => *i..*i + 1,
+        }
+    }
+}
+
+/// The segments of a stack of `count` layers with `live` ones (None: more than `MAX_GROUPS`).
+/// Its groups are numbered 1 and up (0: the whole stack, nothing live); `number_groups` gives
+/// them the numbers they keep.
+pub(super) fn segments(count: usize, live: &[usize]) -> Option<Vec<Segment>> {
+    let mut live: Vec<usize> = live.iter().copied().filter(|&i| i < count).collect();
+    live.sort_unstable();
+    live.dedup();
+    if live.is_empty() {
+        return Some(vec![Segment::Group { k: 0, layers: 0..count }]);
+    }
+    if live.len() >= MAX_GROUPS {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut start = 0;
+    for &i in &live {
+        if start < i {
+            out.push(Segment::Group { k: out.iter().filter(|s| matches!(s, Segment::Group { .. })).count() + 1, layers: start..i });
+        }
+        out.push(Segment::Layer(i));
+        start = i + 1;
+    }
+    if start < count {
+        out.push(Segment::Group { k: out.iter().filter(|s| matches!(s, Segment::Group { .. })).count() + 1, layers: start..count });
+    }
+    Some(out)
+}
 
 /// Layer pictures merged on the GPU per pass, at most (a position costs its layer count): about
 /// a millisecond of GPU time on an RX 9070 XT (64 whole tiles of 16 layers measured 2.4 ms).
@@ -43,11 +124,12 @@ pub(super) const MERGE_LAYERS_PER_PASS: usize = 512;
 /// Layer pictures uploaded per pass for the merge, at most (as `GPU_SYNC_COLD_TILES`).
 pub(super) const INPUT_UPLOADS_PER_PASS: usize = GPU_SYNC_COLD_TILES;
 
-/// The projection's metadata at a tile position: None where no visible layer shows anything.
-pub(super) fn projection_meta(stack: &LayerStack, tx: i32, ty: i32) -> Option<TileRenderMetadata> {
+/// Group `k`'s metadata at a tile position (it merges `layers`): None where none of its visible
+/// layers shows anything.
+pub(super) fn group_meta(stack: &LayerStack, k: usize, layers: std::ops::Range<usize>, tx: i32, ty: i32) -> Option<TileRenderMetadata> {
     let mut found: Option<TileRenderMetadata> = None;
     let mut h = 0xCBF2_9CE4_8422_2325u64;
-    for i in 0..stack.layer_count() {
+    for i in layers.start..layers.end.min(stack.layer_count()) {
         let Some(meta) = stack.tile_render_metadata(i, tx, ty) else { continue };
         for v in [meta.layer_id, meta.revision, stack.layer_opacity(i).to_bits()] {
             h = (h ^ v).wrapping_mul(0x0000_0100_0000_01B3);
@@ -58,19 +140,14 @@ pub(super) fn projection_meta(stack: &LayerStack, tx: i32, ty: i32) -> Option<Ti
     let meta = found?;
     // (Never 0, never `NO_REVISION`: both mean something else.)
     let revision = h.clamp(1, NO_REVISION - 1);
-    Some(TileRenderMetadata { layer_id: PROJECTION_LAYER, revision, ..meta })
+    Some(TileRenderMetadata { layer_id: group_layer_id(k), revision, ..meta })
 }
 
-/// A layer's metadata, or the projection's (`PROJECTION`).
-pub(super) fn render_meta(stack: &LayerStack, layer_index: usize, tx: i32, ty: i32) -> Option<TileRenderMetadata> {
-    if layer_index == PROJECTION { projection_meta(stack, tx, ty) } else { stack.tile_render_metadata(layer_index, tx, ty) }
-}
-
-/// The full-resolution picture the CPU makes of a tile position (a layer's, or the projection),
-/// the canvas edge repeated outward (verification).
-pub(super) fn cpu_picture(stack: &LayerStack, layer_index: usize, tx: i32, ty: i32) -> Option<Vec<u32>> {
-    let (mut pixels, grid, canvas) = if layer_index == PROJECTION {
-        let layers: Vec<(f64, doc::TileRenderData)> = (0..stack.layer_count())
+/// The full-resolution picture the CPU makes of a tile position: a layer's, or of the merged
+/// `layers` (`merged`), the canvas edge repeated outward (verification).
+pub(super) fn cpu_picture_of(stack: &LayerStack, layer_index: usize, merged: Option<std::ops::Range<usize>>, tx: i32, ty: i32) -> Option<Vec<u32>> {
+    let (mut pixels, grid, canvas) = if let Some(range) = merged {
+        let layers: Vec<(f64, doc::TileRenderData)> = (range.start..range.end.min(stack.layer_count()))
             .filter_map(|i| Some((stack.layer_opacity(i), stack.tile_render_data(i, tx, ty)?)))
             .collect();
         let (grid, canvas) = (layers.first()?.1.tile_grid, layers.first()?.1.canvas_size);
@@ -106,30 +183,165 @@ pub(super) fn merged_picture(layers: &[(f64, doc::TileWindow)]) -> Vec<u32> {
 }
 
 impl TileTextureCache {
-    /// Whether the canvas would show the projection: not while something is drawn between the
-    /// layers (a floating transform), which needs them apart.
-    pub fn set_projection(&mut self, wanted: bool) {
-        self.projection_wanted = wanted;
+    /// What the canvas would show: the projection (`Some`), with `live` layers on their own (see
+    /// the module notes), or the layers apart (`None`: something is drawn between them).
+    pub fn set_projection(&mut self, live: Option<&[usize]>) {
+        self.projection_wanted = live.map(<[usize]>::to_vec);
     }
 
-    /// Whether the last pass prepared the projection (draw `PROJECTION` alone), or the layers.
+    /// Whether the last pass prepared the projection (draw `shown_layers`), or the layers.
     pub fn projection_shown(&self) -> bool {
         self.projection_on
     }
 
-    /// Whether a tile position of a layer (or of the projection) has a picture: false means
-    /// nothing is there, not a hole.
-    pub fn has_picture(&self, stack: &LayerStack, layer_index: usize, tx: i32, ty: i32) -> bool {
-        render_meta(stack, layer_index, tx, ty).is_some()
+    /// What the last pass prepared to show, bottom to top, if the projection: each as the layer
+    /// index to draw (a group's or a live layer's) and the layers it shows.
+    pub fn shown_layers(&self) -> Option<Vec<(usize, std::ops::Range<usize>)>> {
+        self.projection_on.then(|| self.shown.iter().map(|s| (s.index(), s.layers())).collect())
     }
 
-    /// Decide for this pass whether the projection is shown (see `set_projection`).
-    pub(super) fn update_projection(&mut self) {
+    /// The layers group `k` merges, if it is built or shown.
+    pub(super) fn group_layers(&self, k: usize) -> Option<std::ops::Range<usize>> {
+        self.segments.iter().chain(&self.shown).find_map(|s| match s {
+            Segment::Group { k: g, layers } if *g == k => Some(layers.clone()),
+            _ => None,
+        })
+    }
+
+    /// Whether a layer index is a segment still shown while the next ones are built: its last
+    /// pictures are drawn as they are (`held_texture`).
+    pub(super) fn is_held(&self, layer_index: usize) -> bool {
+        self.shown != self.segments && self.shown.iter().any(|s| s.index() == layer_index) && !self.segments.iter().any(|s| s.index() == layer_index)
+    }
+
+    /// A held segment's last picture at a position (see `is_held`): at the shown level if it has
+    /// one, else from another level.
+    pub(super) fn held_texture(&mut self, stack: &LayerStack, layer_index: usize, tx: i32, ty: i32) -> Option<TileTex> {
+        let layer_id = match group_of_index(layer_index) {
+            Some(k) => group_layer_id(k),
+            None => stack.layer_id(layer_index)?,
+        };
+        let (tw, th) = stack.tile_grid();
+        if tx < 0 || ty < 0 || tx >= tw || ty >= th {
+            return None;
+        }
+        let key = TileKey {
+            document_id: stack.document_id(),
+            layer_id,
+            tile_index: (ty * tw + tx) as usize,
+            mip_factor: self.mip_factor.max(1),
+            smooth: self.smooth,
+            gpu_mips: self.gpu_mips,
+        };
+        let others = [STANDIN_FACTOR, 1, 2, 4, 8, 16].map(|f| TileKey { mip_factor: f, gpu_mips: self.gpu_flag(self.smooth, f), ..key });
+        let tick = self.tick;
+        for key in std::iter::once(key).chain(others) {
+            if let Some(entry) = self.textures.get_mut(&key) {
+                entry.used = tick;
+                return Some(entry.texture.clone());
+            }
+        }
+        None
+    }
+
+    /// Give `next`'s groups their numbers: a group of the same layers keeps its number (and its
+    /// pictures); a new one takes a number no shown group has (their pictures stay meanwhile).
+    fn number_groups(&self, next: &mut [Segment]) {
+        let mut taken: Vec<usize> = Vec::new();
+        let old: Vec<(usize, std::ops::Range<usize>)> = self
+            .shown
+            .iter()
+            .chain(&self.segments)
+            .filter_map(|s| match s {
+                Segment::Group { k, layers } => Some((*k, layers.clone())),
+                Segment::Layer(_) => None,
+            })
+            .collect();
+        let shown_ks: Vec<usize> = self
+            .shown
+            .iter()
+            .filter_map(|s| match s {
+                Segment::Group { k, .. } => Some(*k),
+                Segment::Layer(_) => None,
+            })
+            .collect();
+        let mut fresh = Vec::new();
+        for (at, segment) in next.iter_mut().enumerate() {
+            if let Segment::Group { k, layers } = segment {
+                if *k == 0 {
+                    continue; // (the whole stack)
+                }
+                match old.iter().find(|(g, range)| range == layers && *g != 0 && !taken.contains(g)) {
+                    Some((g, _)) => {
+                        *k = *g;
+                        taken.push(*g);
+                    }
+                    None => fresh.push(at),
+                }
+            }
+        }
+        for at in fresh {
+            let k = (1..GROUP_IDS).find(|g| !taken.contains(g) && !shown_ks.contains(g)).unwrap_or(1);
+            taken.push(k);
+            if let Segment::Group { k: g, .. } = &mut next[at] {
+                *g = k;
+            }
+        }
+    }
+
+    /// A layer's metadata, or a group's (see `PROJECTION`).
+    pub(super) fn render_meta(&self, stack: &LayerStack, layer_index: usize, tx: i32, ty: i32) -> Option<TileRenderMetadata> {
+        match group_of_index(layer_index) {
+            Some(k) => group_meta(stack, k, self.group_layers(k)?, tx, ty),
+            None => stack.tile_render_metadata(layer_index, tx, ty),
+        }
+    }
+
+    /// `cpu_picture_of` for a layer or a group.
+    #[cfg(test)]
+    pub(super) fn cpu_picture(&self, stack: &LayerStack, layer_index: usize, tx: i32, ty: i32) -> Option<Vec<u32>> {
+        let merged = match group_of_index(layer_index) {
+            Some(k) => Some(self.group_layers(k)?),
+            None => None,
+        };
+        cpu_picture_of(stack, layer_index, merged, tx, ty)
+    }
+
+    /// Whether a tile position of a layer (or of a group) has a picture: false means nothing is
+    /// there, not a hole.
+    pub fn has_picture(&self, stack: &LayerStack, layer_index: usize, tx: i32, ty: i32) -> bool {
+        self.render_meta(stack, layer_index, tx, ty).is_some()
+    }
+
+    /// Decide for this pass whether the projection is shown, and its segments (see
+    /// `set_projection`).
+    pub(super) fn update_projection(&mut self, layer_count: usize) {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let enabled = *ENABLED.get_or_init(|| !matches!(std::env::var("INKU_PROJECTION").as_deref(), Ok("0") | Ok("off") | Ok("false")));
-        let on = enabled && self.projection_wanted && self.gpu.as_mut().is_some_and(|gpu| gpu.can_merge());
-        if on != self.projection_on {
+        let segments = self.projection_wanted.as_deref().and_then(|live| segments(layer_count, live));
+        let on = enabled && segments.is_some() && self.gpu.as_mut().is_some_and(|gpu| gpu.can_merge());
+        let mut segments = if on { segments.unwrap_or_default() } else { Vec::new() };
+        self.number_groups(&mut segments);
+        let indices = |list: &[Segment]| list.iter().map(Segment::index).collect::<Vec<_>>();
+        if on == self.projection_on && indices(&segments) == indices(&self.segments) {
+            // (The same pictures: the layers a group merges changed, which its revisions follow.)
+            let same_shown = indices(&self.shown) == indices(&self.segments);
+            self.segments = segments;
+            if same_shown {
+                self.shown = self.segments.clone();
+            }
+            return;
+        }
+        {
+            // Switching from what is shown: held until the new segments are built in view,
+            // unless nothing was shown or it does not matter (the projection off).
+            let hold = on && self.projection_on && !self.shown.is_empty();
             self.projection_on = on;
+            self.segments = segments;
+            if !hold {
+                self.shown = self.segments.clone();
+            }
+            self.switch_from = self.tick;
             self.signature = None;
             self.view_signature = None;
             self.required_keys.clear();
@@ -138,14 +350,15 @@ impl TileTextureCache {
         }
     }
 
-    /// The layer pictures the projection of a position is merged from: (layer index, opacity,
-    /// its full-resolution key, its revision; None for a tile only a GPU stroke has painted yet).
-    fn projection_inputs(&self, stack: &LayerStack, tx: i32, ty: i32) -> Vec<(usize, f64, TileKey, Option<u64>)> {
+    /// The layer pictures a group of `layers` is merged from at a position: (layer index,
+    /// opacity, its full-resolution key, its revision; None for a tile only a GPU stroke has
+    /// painted yet).
+    fn projection_inputs(&self, stack: &LayerStack, layers: std::ops::Range<usize>, tx: i32, ty: i32) -> Vec<(usize, f64, TileKey, Option<u64>)> {
         let (tw, _) = stack.tile_grid();
         let tile_index = (ty * tw + tx) as usize;
         let document_id = stack.document_id();
         let mut inputs = Vec::new();
-        for i in 0..stack.layer_count() {
+        for i in layers.start..layers.end.min(stack.layer_count()) {
             let opacity = stack.layer_opacity(i);
             if stack.layer_hidden(i) || opacity <= 0.0 {
                 continue;
@@ -171,26 +384,29 @@ impl TileTextureCache {
         }
     }
 
-    /// Merge the projection of `positions` at full resolution on the GPU, uploading the layer
+    /// Merge group `k` at `positions` at full resolution on the GPU, uploading the layer
     /// pictures that are not resident first. Stops once `budget` (layer pictures merged) or
     /// `uploads` runs out, after at least one position. Returns the positions merged; their
-    /// full-resolution projection is then current. `painted`: a GPU stroke's positions with
-    /// what it painted there; only that part is merged where the projection was current before.
+    /// full-resolution picture is then current. `painted`: a GPU stroke's positions with what it
+    /// painted there; only that part is merged where the picture was current before.
     pub(super) fn merge_projection(
         &mut self,
         stack: &mut LayerStack,
+        k: usize,
         positions: &[(i32, i32)],
         budget: &mut usize,
         uploads: &mut usize,
         painted: Option<&HashMap<usize, IRect>>,
     ) -> Vec<(i32, i32)> {
+        let Some(group) = self.group_layers(k) else { return Vec::new() };
+        let group_id = group_layer_id(k);
         let document_id = stack.document_id();
         let (tw, _) = stack.tile_grid();
         // Each position's inputs, and the uploads they need.
         let mut planned: Vec<((i32, i32), Vec<(usize, f64, TileKey, Option<u64>)>)> = Vec::new();
         let mut jobs: Vec<Job> = Vec::new();
         for &(tx, ty) in positions {
-            let inputs = self.projection_inputs(stack, tx, ty);
+            let inputs = self.projection_inputs(stack, group.clone(), tx, ty);
             let missing: Vec<&(usize, f64, TileKey, Option<u64>)> =
                 inputs.iter().filter(|(_, _, key0, revision)| self.current_input(key0, *revision).is_none()).collect();
             let cost = inputs.len().max(1);
@@ -219,11 +435,12 @@ impl TileTextureCache {
             let layers: Option<Layers> = inputs.iter().map(|(_, opacity, key0, revision)| Some((*opacity, self.current_input(key0, *revision)?))).collect();
             let Some(layers) = layers else { continue };
             let tile_index = (ty * tw + tx) as usize;
-            let key0 = TileKey { document_id, layer_id: PROJECTION_LAYER, tile_index, mip_factor: 1, smooth: self.smooth, gpu_mips: false };
+            let key0 = TileKey { document_id, layer_id: group_id, tile_index, mip_factor: 1, smooth: self.smooth, gpu_mips: false };
             let (target, was_current) = match self.textures.get(&key0) {
                 Some(CachedTexture { texture: TileTex::Gpu(slot), revision, .. }) => (
                     Some(slot.clone()),
-                    self.ahead.projection_merged.contains(&tile_index) || projection_meta(stack, tx, ty).is_some_and(|m| m.revision == *revision),
+                    self.ahead.projection_merged.contains(&(group_id, tile_index))
+                        || group_meta(stack, k, group.clone(), tx, ty).is_some_and(|m| m.revision == *revision),
                 ),
                 _ => (None, false),
             };
@@ -261,10 +478,10 @@ impl TileTextureCache {
         for ((tx, ty), slot, _, _) in done {
             let tile_index = (ty * tw + tx) as usize;
             if painted.is_some() {
-                self.ahead.projection_merged.insert(tile_index);
+                self.ahead.projection_merged.insert((group_id, tile_index));
             }
-            let key0 = TileKey { document_id, layer_id: PROJECTION_LAYER, tile_index, mip_factor: 1, smooth: self.smooth, gpu_mips: false };
-            let revision = projection_meta(stack, tx, ty).map_or(NO_REVISION, |meta| meta.revision);
+            let key0 = TileKey { document_id, layer_id: group_id, tile_index, mip_factor: 1, smooth: self.smooth, gpu_mips: false };
+            let revision = group_meta(stack, k, group.clone(), tx, ty).map_or(NO_REVISION, |meta| meta.revision);
             self.prepared.remove(&key0);
             self.textures.insert(key0, CachedTexture { revision, serial: 0, used: self.tick, texture: TileTex::Gpu(slot) });
             merged.push((tx, ty));
@@ -272,9 +489,10 @@ impl TileTextureCache {
         merged
     }
 
-    /// Build projection pictures (`wants`, all `PROJECTION`) on the GPU: merged where their
-    /// full-resolution projection is not current, then reduced to their level. Returns those
-    /// not built (over the budgets, no atlas room, or a filter the GPU does not reduce with).
+    /// Build the pictures of shown segments (`wants`: groups, live layers) on the GPU: merged (a
+    /// live layer: uploaded) where their full-resolution picture is not current, then reduced to
+    /// their level. Returns those not built (over the budgets, no atlas room, or a filter the GPU
+    /// does not reduce with).
     pub(super) fn build_projection(&mut self, stack: &mut LayerStack, wants: Vec<Want>, budget: &mut usize, uploads: &mut usize, reduce_cap: usize) -> Vec<Want> {
         if wants.is_empty() {
             return wants;
@@ -284,13 +502,21 @@ impl TileTextureCache {
             let key0 = key0_of(want);
             this.is_ahead(&key0) || this.textures.get(&key0).is_some_and(|entry| entry.revision == want.revision && matches!(entry.texture, TileTex::Gpu(_)))
         };
+        // A live layer is built as layer by layer (on the worker, from its pixels: an edit of a
+        // whole layer, as every preview of an effect, is not held back by the uploads a pass
+        // allows); only its levels reduced from a current resident picture are built here.
+        let (wants, mut left): (Vec<Want>, Vec<Want>) =
+            wants.into_iter().partition(|want| group_of_index(want.layer_index).is_some() || current(self, want));
         let mut seen = HashSet::default();
-        let positions: Vec<(i32, i32)> =
-            wants.iter().filter(|want| !current(self, want)).map(|want| (want.tx, want.ty)).filter(|at| seen.insert(*at)).collect();
-        if !positions.is_empty() {
-            self.merge_projection(stack, &positions, budget, uploads, None);
+        let mut stale: Vec<(usize, (i32, i32))> =
+            wants.iter().filter(|want| !current(self, want)).map(|want| (want.layer_index, (want.tx, want.ty))).filter(|at| seen.insert(*at)).collect();
+        stale.sort_by_key(|&(index, _)| index);
+        for chunk in stale.chunk_by(|a, b| a.0 == b.0) {
+            let positions: Vec<(i32, i32)> = chunk.iter().map(|&(_, at)| at).collect();
+            if let Some(k) = group_of_index(chunk[0].0) {
+                self.merge_projection(stack, k, &positions, budget, uploads, None);
+            }
         }
-        let mut left = Vec::new();
         let mut reduce = Vec::new();
         for want in wants {
             if !current(self, &want) {
@@ -308,9 +534,15 @@ impl TileTextureCache {
         left
     }
 
-    /// A worker job for a projection tile: every visible layer's window at the position.
-    pub(super) fn make_projection_job(&self, stack: &LayerStack, want: &Want) -> Option<Job> {
-        let layers: Vec<(f64, doc::TileRenderData)> = (0..stack.layer_count())
+    /// A worker job for a segment's tile: a group's layers' windows at the position, or the live
+    /// layer's own.
+    pub(super) fn make_projection_job(&mut self, stack: &mut LayerStack, want: &Want) -> Option<Job> {
+        let Some(k) = group_of_index(want.layer_index) else {
+            let take = self.textures.contains_key(&want.key);
+            return self.make_job(stack, want, take);
+        };
+        let range = self.group_layers(k)?;
+        let layers: Vec<(f64, doc::TileRenderData)> = (range.start..range.end.min(stack.layer_count()))
             .filter_map(|i| Some((stack.layer_opacity(i), stack.tile_render_data(i, want.tx, want.ty)?)))
             .collect();
         let (grid, canvas) = (layers.first()?.1.tile_grid, layers.first()?.1.canvas_size);
@@ -331,46 +563,77 @@ impl TileTextureCache {
         })
     }
 
-    /// A GPU stroke painted resident layer pictures since the last pass: merge the projection of
-    /// every position it touched again, and reduce it to the level shown. It is then ahead of the
-    /// document, like the pictures it was merged from.
+    /// A GPU stroke painted resident layer pictures since the last pass: merge again every shown
+    /// group with a painted layer at each position it touched, reduce live layers' as layer by
+    /// layer, both to the level shown. They are then ahead of the document, like the pictures
+    /// they are made from.
     pub(super) fn merge_painted(&mut self, stack: &mut LayerStack, mip_factor: u8, smooth: bool) {
         if self.ahead.painted.is_empty() {
             return;
         }
         let (tw, _) = stack.tile_grid();
-        let mut positions: Vec<usize> = self.ahead.painted.drain().map(|(_, tile_index)| tile_index).collect();
-        positions.sort_unstable();
-        positions.dedup();
-        let positions: Vec<(i32, i32)> = positions.into_iter().map(|i| (i as i32 % tw, i as i32 / tw)).collect();
-        // (What follows the pen is never held back by the budgets.)
-        let (mut budget, mut uploads) = (usize::MAX, usize::MAX);
-        let mut painted = std::mem::take(&mut self.ahead.painted_region);
-        let merged = self.merge_projection(stack, &positions, &mut budget, &mut uploads, Some(&painted));
-        // What was not merged now still needs it, with whatever is painted there next.
-        for &(tx, ty) in &merged {
-            painted.remove(&((ty * tw + tx) as usize));
+        let painted: Vec<(u64, usize)> = self.ahead.painted.drain().collect();
+        let index_of = |layer_id: u64| (0..stack.layer_count()).find(|&i| stack.layer_id(i) == Some(layer_id));
+        let painted: Vec<(usize, usize)> = painted.into_iter().filter_map(|(layer_id, tile_index)| Some((index_of(layer_id)?, tile_index))).collect();
+        // Live layers: as layer by layer (that keeps the regions for the groups).
+        let live: Vec<(u64, usize)> = painted
+            .iter()
+            .filter(|(i, _)| self.segments.contains(&Segment::Layer(*i)))
+            .filter_map(|&(i, tile_index)| Some((stack.layer_id(i)?, tile_index)))
+            .collect();
+        if !live.is_empty() {
+            let regions = std::mem::take(&mut self.ahead.painted_region);
+            self.ahead.painted.extend(live);
+            self.reduce_painted(stack.document_id(), mip_factor, smooth);
+            self.ahead.painted_region = regions;
         }
-        self.ahead.painted_region = painted;
-        let gpu_mips = self.gpu_flag(smooth, mip_factor);
-        if mip_factor <= 1 || self.gpu.as_ref().is_none_or(|gpu| !gpu.can_reduce(smooth)) {
-            return;
-        }
-        let document_id = stack.document_id();
-        let wants: Vec<Want> = merged
-            .into_iter()
-            .filter_map(|(tx, ty)| {
-                let tile_index = (ty * tw + tx) as usize;
-                let key0 = TileKey { document_id, layer_id: PROJECTION_LAYER, tile_index, mip_factor: 1, smooth, gpu_mips: false };
-                let revision = self.textures.get(&key0)?.revision;
-                Some(Want { layer_index: PROJECTION, tx, ty, key: TileKey { mip_factor, gpu_mips, ..key0 }, revision })
+        let groups: Vec<(usize, std::ops::Range<usize>)> = self
+            .segments
+            .iter()
+            .filter_map(|s| match s {
+                Segment::Group { k, layers } => Some((*k, layers.clone())),
+                Segment::Layer(_) => None,
             })
             .collect();
-        let reduced: Vec<usize> = wants.iter().map(|want| want.key.tile_index).collect();
-        let left: HashSet<usize> = self.reduce_from_resident(wants, usize::MAX).into_iter().map(|want| want.key.tile_index).collect();
-        for tile_index in reduced {
-            if !left.contains(&tile_index) {
-                self.ahead.projection_reduced.insert(tile_index, (mip_factor, smooth));
+        let mut painted_regions = std::mem::take(&mut self.ahead.painted_region);
+        let mut merged_all: HashSet<usize> = HashSet::default();
+        let mut unmerged: HashSet<usize> = HashSet::default();
+        let mut wants: Vec<Want> = Vec::new();
+        let document_id = stack.document_id();
+        let gpu_mips = self.gpu_flag(smooth, mip_factor);
+        for (k, layers) in groups {
+            let mut positions: Vec<usize> = painted.iter().filter(|(i, _)| layers.contains(i)).map(|&(_, tile_index)| tile_index).collect();
+            positions.sort_unstable();
+            positions.dedup();
+            if positions.is_empty() {
+                continue;
+            }
+            let at: Vec<(i32, i32)> = positions.iter().map(|&i| (i as i32 % tw, i as i32 / tw)).collect();
+            // (What follows the pen is never held back by the budgets.)
+            let (mut budget, mut uploads) = (usize::MAX, usize::MAX);
+            let merged = self.merge_projection(stack, k, &at, &mut budget, &mut uploads, Some(&painted_regions));
+            let merged_set: HashSet<usize> = merged.iter().map(|&(tx, ty)| (ty * tw + tx) as usize).collect();
+            unmerged.extend(positions.iter().filter(|i| !merged_set.contains(i)));
+            merged_all.extend(merged_set);
+            for (tx, ty) in merged {
+                let tile_index = (ty * tw + tx) as usize;
+                let key0 = TileKey { document_id, layer_id: group_layer_id(k), tile_index, mip_factor: 1, smooth, gpu_mips: false };
+                if let Some(entry) = self.textures.get(&key0) {
+                    wants.push(Want { layer_index: PROJECTION - k, tx, ty, key: TileKey { mip_factor, gpu_mips, ..key0 }, revision: entry.revision });
+                }
+            }
+        }
+        // What was not merged now still needs it, with whatever is painted there next.
+        painted_regions.retain(|tile_index, _| unmerged.contains(tile_index) || !merged_all.contains(tile_index));
+        self.ahead.painted_region = painted_regions;
+        if mip_factor <= 1 || wants.is_empty() || self.gpu.as_ref().is_none_or(|gpu| !gpu.can_reduce(smooth)) {
+            return;
+        }
+        let reduced: Vec<(u64, usize)> = wants.iter().map(|want| (want.key.layer_id, want.key.tile_index)).collect();
+        let left: HashSet<(u64, usize)> = self.reduce_from_resident(wants, usize::MAX).into_iter().map(|want| (want.key.layer_id, want.key.tile_index)).collect();
+        for at in reduced {
+            if !left.contains(&at) {
+                self.ahead.projection_reduced.insert(at, (mip_factor, smooth));
             }
         }
     }
@@ -380,12 +643,13 @@ impl TileTextureCache {
     pub(super) fn projection_stroke_ended(&mut self, stack: &LayerStack) {
         let document_id = stack.document_id();
         let (tw, _) = stack.tile_grid();
-        for tile_index in self.ahead.positions.drain().collect::<Vec<_>>() {
+        for (group_id, tile_index) in self.ahead.positions.drain().collect::<Vec<_>>() {
             let (tx, ty) = (tile_index as i32 % tw, tile_index as i32 / tw);
-            let Some(meta) = projection_meta(stack, tx, ty) else { continue };
-            let key0 = TileKey { document_id, layer_id: PROJECTION_LAYER, tile_index, mip_factor: 1, smooth: self.smooth, gpu_mips: false };
+            let k = (u64::MAX - group_id) as usize;
+            let Some(meta) = self.group_layers(k).and_then(|layers| group_meta(stack, k, layers, tx, ty)) else { continue };
+            let key0 = TileKey { document_id, layer_id: group_id, tile_index, mip_factor: 1, smooth: self.smooth, gpu_mips: false };
             let mut keys = vec![key0];
-            if let Some(&(factor, smooth)) = self.ahead.projection_reduced.get(&tile_index) {
+            if let Some(&(factor, smooth)) = self.ahead.projection_reduced.get(&(group_id, tile_index)) {
                 keys.push(TileKey { mip_factor: factor, smooth, gpu_mips: self.gpu_flag(smooth, factor), ..key0 });
             }
             for key in keys {
@@ -400,8 +664,8 @@ impl TileTextureCache {
         self.ahead.painted_region.clear();
     }
 
-    /// `prepare_visible_tiles` while the projection is shown: the same rules, for the one
-    /// picture per position (see the module notes).
+    /// `prepare_visible_tiles` while the projection is shown: the same rules, for each shown
+    /// segment's picture per position (see the module notes).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare_projection(
         &mut self,
@@ -437,11 +701,15 @@ impl TileTextureCache {
         let mut cold: Vec<Want> = Vec::new();
         let mut urgent_wants: Vec<Want> = Vec::new();
         let mut background_wants: Vec<Want> = Vec::new();
+        let shown: Vec<usize> = self.segments.iter().map(Segment::index).collect();
+        let switching = self.shown != self.segments;
+        let mut switch_checks: Vec<(TileKey, u64)> = Vec::new();
         for ty in ry0..=ry1 {
             for tx in rx0..=rx1 {
+              for &layer_index in &shown {
                 let in_view = (tx0..=tx1).contains(&tx) && (ty0..=ty1).contains(&ty);
-                let Some(meta) = projection_meta(stack, tx, ty) else { continue };
-                let key = TileKey { document_id, layer_id: PROJECTION_LAYER, tile_index: meta.tile_index, mip_factor, smooth, gpu_mips };
+                let Some(meta) = self.render_meta(stack, layer_index, tx, ty) else { continue };
+                let key = TileKey { document_id, layer_id: meta.layer_id, tile_index: meta.tile_index, mip_factor, smooth, gpu_mips };
                 if let Some(keys) = visible.as_mut() {
                     keys.insert(key);
                     // At full resolution, what it is merged from too. (Zoomed out, the
@@ -455,13 +723,16 @@ impl TileTextureCache {
                         }
                     }
                 }
-                let want = Want { layer_index: PROJECTION, tx, ty, key, revision: meta.revision };
+                let want = Want { layer_index, tx, ty, key, revision: meta.revision };
                 let ahead = self.is_ahead(&key);
                 let texture_revision = self.textures.get(&key).map(|entry| entry.revision);
                 let on_screen = self.textures.get(&key).is_some_and(|entry| entry.used >= self.walk_tick);
                 let ready = ahead
                     || texture_revision == Some(meta.revision)
                     || self.prepared.get(&key).is_some_and(|entry| entry.revision == meta.revision);
+                if !ready && in_view && switching {
+                    switch_checks.push((key, meta.revision));
+                }
                 if !ready {
                     if !in_view {
                         wanted.insert(key, meta.revision);
@@ -488,6 +759,7 @@ impl TileTextureCache {
                         background_wants.push(Want { key: next, ..want });
                     }
                 }
+              }
             }
         }
 
@@ -495,13 +767,28 @@ impl TileTextureCache {
             for &(layer_id, tile_index) in &self.ahead.tiles {
                 protected.insert(TileKey { document_id, layer_id, tile_index, mip_factor: 1, smooth, gpu_mips: false });
             }
-            for &tile_index in &self.ahead.positions {
-                let key0 = TileKey { document_id, layer_id: PROJECTION_LAYER, tile_index, mip_factor: 1, smooth, gpu_mips: false };
+            for &(layer_id, tile_index) in &self.ahead.positions {
+                let key0 = TileKey { document_id, layer_id, tile_index, mip_factor: 1, smooth, gpu_mips: false };
                 protected.insert(key0);
                 protected.insert(TileKey { mip_factor, gpu_mips, ..key0 });
             }
             let resident = self.residency.on;
-            let keep = |key: &TileKey| resident && key.mip_factor == 1 && key.smooth == smooth && key.document_id == document_id;
+            // (Held segments' pictures too: they are on screen.)
+            let held: Vec<u64> = if switching {
+                self.shown
+                    .iter()
+                    .filter(|s| !self.segments.contains(s))
+                    .filter_map(|s| match s {
+                        Segment::Group { k, .. } => Some(group_layer_id(*k)),
+                        Segment::Layer(i) => stack.layer_id(*i),
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let keep = |key: &TileKey| {
+                (resident && key.mip_factor == 1 && key.smooth == smooth && key.document_id == document_id) || held.contains(&key.layer_id)
+            };
             trim_lru(&mut self.textures, &protected, GPU_RETAINED_BYTES, |entry| entry.used, keep);
             trim_lru(&mut self.prepared, &protected, RETAINED_PREPARED_BYTES, |entry| entry.used, |_| false);
         }
@@ -548,6 +835,27 @@ impl TileTextureCache {
         let (view_cap, ahead_cap) = if smooth { RESIDENT_REDUCE_SMOOTH } else { RESIDENT_REDUCE_HARD };
         let mut budget = MERGE_LAYERS_PER_PASS;
         let mut uploads = INPUT_UPLOADS_PER_PASS;
+        // Live layers as layer by layer: a few edited tiles and tiles with nothing to show are
+        // built here (an edit of the whole layer waits for the worker, its pictures shown meanwhile).
+        let live = |want: &&Want| group_of_index(want.layer_index).is_none();
+        let mut sync_jobs = Vec::new();
+        if refresh.iter().filter(live).count() <= REFRESH_SYNC_TILES {
+            for want in refresh.iter().filter(live) {
+                sync_jobs.extend(self.make_job(stack, want, true));
+            }
+        }
+        for want in cold.iter().filter(live).take(GPU_SYNC_COLD_TILES) {
+            sync_jobs.extend(self.make_job(stack, want, false));
+        }
+        if !sync_jobs.is_empty() {
+            self.build_sync(sync_jobs);
+            let built = |this: &Self, want: &Want| {
+                this.textures.get(&want.key).is_some_and(|entry| entry.revision == want.revision)
+                    || this.prepared.get(&want.key).is_some_and(|entry| entry.revision == want.revision)
+            };
+            refresh.retain(|want| !built(self, want));
+            cold.retain(|want| !built(self, want));
+        }
         let in_view: Vec<Want> = refresh.iter().chain(&cold).chain(&urgent_wants).copied().collect();
         let refreshed: HashSet<TileKey> = refresh.iter().map(|want| want.key).collect();
         let left = self.build_projection(stack, in_view, &mut budget, &mut uploads, view_cap);
@@ -565,17 +873,21 @@ impl TileTextureCache {
         // reads), else the worker builds it from the document.
         if self.residency.on && !background_wants.is_empty() {
             background_wants = self.build_projection(stack, std::mem::take(&mut background_wants), &mut budget, &mut uploads, ahead_cap);
-            busy |= !background_wants.is_empty();
-            // (Left for the next passes rather than the worker: the GPU reaches them soon.)
-            let standins: Vec<Want> = background_wants.drain(..).filter(|want| want.key.mip_factor == STANDIN_FACTOR).collect();
-            background_wants = standins;
+            // (Left for the next passes rather than the worker: the GPU reaches them soon. Live
+            // layers' and stand-ins go to the worker.)
+            let (worker, gpu): (Vec<Want>, Vec<Want>) = std::mem::take(&mut background_wants)
+                .into_iter()
+                .partition(|want| want.key.mip_factor == STANDIN_FACTOR || group_of_index(want.layer_index).is_none());
+            busy |= !gpu.is_empty();
+            background_wants = worker;
         }
         // Under full residency what is in view waits for the GPU (the next pass), unless the GPU
         // cannot reduce it with this filter; otherwise the worker merges it on the CPU meanwhile.
         let to_worker_urgent: Vec<Want> = if self.residency.on {
             let (smooth_ok, hard_ok) = self.gpu.as_ref().map_or((false, false), |gpu| (gpu.can_reduce(true), gpu.can_reduce(false)));
             let (wait, worker): (Vec<Want>, Vec<Want>) = later_urgent.into_iter().partition(|want| {
-                want.key.mip_factor == 1 || if want.key.smooth { want.key.gpu_mips && smooth_ok } else { hard_ok }
+                group_of_index(want.layer_index).is_some()
+                    && (want.key.mip_factor == 1 || if want.key.smooth { want.key.gpu_mips && smooth_ok } else { hard_ok })
             });
             busy |= !wait.is_empty();
             worker
@@ -588,12 +900,18 @@ impl TileTextureCache {
                 let urgent_jobs: Vec<Job> = to_worker_urgent
                     .iter()
                     .filter(|want| self.inflight.get(&want.key) != Some(&want.revision))
+                    .copied()
+                    .collect::<Vec<Want>>()
+                    .iter()
                     .filter_map(|want| self.make_projection_job(stack, want))
                     .collect();
                 let background_jobs: Vec<Job> = background_wants
                     .iter()
                     .filter(|want| self.inflight.get(&want.key) != Some(&want.revision))
                     .take(MAX_QUEUED_JOBS)
+                    .copied()
+                    .collect::<Vec<Want>>()
+                    .iter()
                     .filter_map(|want| self.make_projection_job(stack, want))
                     .collect();
                 self.submit(&shared, urgent_jobs, background_jobs, &wanted);
@@ -610,6 +928,32 @@ impl TileTextureCache {
             let built = textures.get(key).is_some_and(|entry| wanted.get(key) == Some(&entry.revision));
             !built && (resident || inflight.contains_key(key))
         });
+        // Switching: once every picture in view of the new segments is built (current, or built
+        // since the switch began), they are shown. Those since outdated are pictures that were
+        // on screen now: shown until their refresh arrives, as any other.
+        if switching {
+            let since = self.switch_from;
+            let showable = |this: &Self, key: &TileKey, revision: u64| {
+                this.is_ahead(key)
+                    || this.textures.get(key).is_some_and(|entry| entry.revision == revision || entry.used >= since)
+                    || this.prepared.get(key).is_some_and(|entry| entry.revision == revision)
+                    || this.has_fallback(key, revision)
+            };
+            if switch_checks.iter().all(|(key, revision)| showable(self, key, *revision)) {
+                let tick = self.tick;
+                for (key, revision) in &switch_checks {
+                    if let Some(entry) = self.textures.get_mut(key) {
+                        entry.used = tick;
+                        if entry.revision != *revision {
+                            self.stale_ok.insert(*key);
+                        }
+                    }
+                }
+                self.shown = self.segments.clone();
+            } else {
+                busy = true;
+            }
+        }
         self.standin_busy = standins_busy;
         self.residency_busy = busy;
         self.signature = if deferred || busy { None } else { Some(signature) };

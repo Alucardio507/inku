@@ -298,7 +298,15 @@ impl State {
                     let (sx, sy) = v.to_screen(px, py);
                     (sx - rx0 as f64, sy - ry0 as f64)
                 };
-                let after = layer_order.iter().filter(|&&i| i <= active_layer).count();
+                // (After the selected layer: in the projection, after its segment.)
+                let after = match self.tile_cache.shown_layers() {
+                    // (A hidden live layer is not drawn: not counted.)
+                    Some(shown) => shown
+                        .iter()
+                        .filter(|(index, layers)| layers.end <= active_layer + 1 && (*index != layers.start || layer_order.contains(index)))
+                        .count(),
+                    None => layer_order.iter().filter(|&&i| i <= active_layer).count(),
+                };
                 Some((
                     after,
                     FloatDraw {
@@ -366,6 +374,9 @@ impl State {
                 rolled as u64,
                 self.tile_cache.projection_shown() as u64,
             ];
+            for (index, layers) in self.tile_cache.shown_layers().unwrap_or_default() {
+                key.extend([index as u64, layers.start as u64, layers.end as u64]);
+            }
             key.extend(
                 [v.zoom, v.ox, v.oy, v.angle, v.dpi, v.sx(), v.sy(), rx0 as f64, ry0 as f64, rx1 as f64, ry1 as f64]
                     .map(f64::to_bits),
@@ -434,11 +445,20 @@ impl State {
         let fade = inku_render::coarser_fade(v.zoom, v.dpi, self.tile_cache.mip_factor());
         self.fade_from.retain(|&(_, factor, _)| fade.is_some_and(|(f, _)| f == factor));
         let mut drawn = Vec::new();
-        // The merged layers (one picture per position), or each layer (see `inku_render::projection`).
-        let shown: Vec<(usize, f32)> = if self.tile_cache.projection_shown() {
-            vec![(inku_render::PROJECTION, 1.0)]
-        } else {
-            layer_order.iter().map(|&i| (i, self.doc.layer_opacity(i) as f32)).collect()
+        // The merged layers (one picture per position; a live layer on its own, at its opacity),
+        // or each layer (see `inku_render::projection`).
+        let shown: Vec<(usize, f32)> = match self.tile_cache.shown_layers() {
+            Some(shown) => shown
+                .into_iter()
+                .filter_map(|(index, layers)| {
+                    if index != layers.start {
+                        Some((index, 1.0)) // (a group)
+                    } else {
+                        layer_order.contains(&index).then(|| (index, self.doc.layer_opacity(index) as f32))
+                    }
+                })
+                .collect(),
+            None => layer_order.iter().map(|&i| (i, self.doc.layer_opacity(i) as f32)).collect(),
         };
         for &(layer_index, opacity) in &shown {
             let mut tiles = Vec::with_capacity(places.len());
@@ -740,8 +760,18 @@ impl State {
         // The GPU canvas draws any view (rolled ones too), and its texture budget is video
         // memory: when even that is short, the view is drawn from a coarser level, never dropped.
         let gpu = self.tile_cache.gpu_active();
-        // The layers merged first (exact at every zoom), unless something floats between them.
-        self.tile_cache.set_projection(self.transform.is_none());
+        // The layers merged first (exact at every zoom). A layer changing as a whole every frame
+        // (under a floating transform, an effect's preview) shows on its own meanwhile, between
+        // the merged layers below and above it.
+        let live: Vec<usize> = if self.transform.is_some() {
+            vec![active_layer]
+        } else if self.effect_active {
+            let ids: Vec<u64> = self.effect_bases.iter().map(|(id, _)| *id).collect();
+            (0..self.doc.layer_count()).filter(|&i| self.doc.layer_id(i).is_some_and(|id| ids.contains(&id))).collect()
+        } else {
+            Vec::new()
+        };
+        self.tile_cache.set_projection(Some(&live));
         let tile_mip = if gpu {
             let positions = ((tx1 - tx0 + 1).max(0) * (ty1 - ty0 + 1).max(0)) as usize;
             inku_render::gpu_fit_mip(tile_mip, positions * layer_order.len())
