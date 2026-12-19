@@ -182,6 +182,16 @@ pub(super) fn make_pulse(changes: &[doc::Change], zoom: f64, vis: (f64, f64, f64
             continue;
         }
         let cw = (ch.r.x1 - ch.r.x0) as usize;
+        let Some(mask) = ch.mask.as_deref() else {
+            // All of it changed: every texel it covers.
+            let gx0 = (((cx0 - x0) as f32 / c) as usize).min(gw - 1) + reach;
+            let gx1 = ((((cx1 - 1 - x0) as f32 / c) as usize).min(gw - 1)) + reach + 1;
+            for gy in (((cy0 - y0) as f32 / c) as usize).min(gh - 1)..=(((cy1 - 1 - y0) as f32 / c) as usize).min(gh - 1) {
+                inside[(gy + reach) * tw + gx0..(gy + reach) * tw + gx1].fill(true);
+            }
+            any = true;
+            continue;
+        };
         if c <= 1.0 {
             // Finer than pixels: each texel looks at the pixel under its middle.
             let gx0 = (((cx0 - x0) as f32 / c).floor() as usize).min(gw);
@@ -196,7 +206,7 @@ pub(super) fn make_pulse(changes: &[doc::Change], zoom: f64, vis: (f64, f64, f64
                 let row = (py - ch.r.y0) as usize * cw;
                 for gx in gx0..gx1 {
                     let px = x0 + ((gx as f32 + 0.5) * c) as i32;
-                    if px >= cx0 && px < cx1 && ch.mask[row + (px - ch.r.x0) as usize] != 0 {
+                    if px >= cx0 && px < cx1 && mask[row + (px - ch.r.x0) as usize] != 0 {
                         inside[(gy + reach) * tw + gx + reach] = true;
                         any = true;
                     }
@@ -208,7 +218,7 @@ pub(super) fn make_pulse(changes: &[doc::Change], zoom: f64, vis: (f64, f64, f64
                 let gy = (((y - y0) as f32 / c) as usize).min(gh - 1) + reach;
                 let row = (y - ch.r.y0) as usize * cw;
                 for x in cx0..cx1 {
-                    if ch.mask[row + (x - ch.r.x0) as usize] != 0 {
+                    if mask[row + (x - ch.r.x0) as usize] != 0 {
                         inside[gy * tw + (((x - x0) as f32 / c) as usize).min(gw - 1) + reach] = true;
                         any = true;
                     }

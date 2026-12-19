@@ -369,8 +369,8 @@ impl Doc {
                 jobs.push(((ty * self.tw + tx) as usize, local));
             }
         }
-        let idxs: Vec<usize> = jobs.iter().map(|j| j.0).collect();
-        self.prime_backups(&idxs);
+        // (No undo copies first: the undo keeps each tile's own pixels, and the copy made
+        // before writing, `make_mut` in `writable`, runs on all cores below.)
         for &(idx, local) in &jobs {
             self.tile_for_write(idx, local);
         }
@@ -456,8 +456,8 @@ impl Doc {
         }
         let whole: std::collections::HashSet<usize> = parts.iter().filter(|(_, (_, n))| *n == TILE).map(|(&idx, _)| idx).collect();
         let jobs: Vec<(usize, IRect)> = parts.into_iter().map(|(idx, (r, _))| (idx, r)).collect();
-        let idxs: Vec<usize> = jobs.iter().map(|j| j.0).collect();
-        self.prime_backups(&idxs);
+        // (As `write_rect`: the copies before writing run on all cores below; a whole tile
+        // written needs none.)
         for &(idx, local) in &jobs {
             self.tile_for_write_unmarked(idx, local);
         }

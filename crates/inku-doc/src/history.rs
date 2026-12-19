@@ -30,6 +30,14 @@ pub(super) fn diff_patch(d: &Diff) -> Option<Patch> {
             });
             changed.then_some(Patch { tile: d.idx, r, data: None })
         }
+        // A whole tile: the patch keeps the pixels from before as they are (no copy).
+        Backup::Copy(before) if (r.x0, r.y0, r.x1, r.y1) == (0, 0, TILE, TILE) => {
+            if before.as_slice() == d.pix {
+                return None;
+            }
+            let blank = before.iter().all(|&p| p == 0);
+            Some(Patch { tile: d.idx, r, data: (!blank).then(|| PatchPixels::Raw(before.clone())) })
+        }
         Backup::Copy(before) => {
             let mut data = Vec::with_capacity(w * h);
             let mut same = true;
@@ -79,6 +87,26 @@ pub(super) fn write_rows(pix: &mut [u32], backup: &Backup, l: IRect, ink: Ink) {
     for y in l.y0..l.y1 {
         let b = (y * TILE) as usize;
         paint_run(pix, backup, b + l.x0 as usize..b + l.x1 as usize, ink);
+    }
+}
+
+/// `swap_patch` on a tile's own pixels: a whole-tile patch trades places with them (no pixel
+/// moves; an undo over a whole huge layer copied a gigabyte here), a smaller one is swapped in.
+pub(super) fn swap_tile(pix: &mut Arc<Vec<u32>>, p: &mut Patch) {
+    if (p.r.x0, p.r.y0, p.r.x1, p.r.y1) != (0, 0, TILE, TILE) {
+        swap_patch(Arc::make_mut(pix).as_mut_slice(), p);
+        return;
+    }
+    p.unpack();
+    let mut data = match p.data.take() {
+        Some(PatchPixels::Raw(data)) => data,
+        Some(PatchPixels::Packed(_)) => unreachable!("unpacked above"),
+        None => Arc::new(vec![0; (TILE * TILE) as usize]),
+    };
+    std::mem::swap(pix, &mut data);
+    // What was swapped out is blank: store nothing.
+    if data.iter().any(|&v| v != 0) {
+        p.data = Some(PatchPixels::Raw(data));
     }
 }
 
@@ -171,10 +199,11 @@ pub(super) struct Patch {
 }
 
 /// The pixels one tile changed in an undo / redo: the canvas rectangle that holds them and a
-/// one-byte-per-pixel mask over it (1 = this pixel differs from before).
+/// one-byte-per-pixel mask over it (1 = this pixel differs from before); None = all of them
+/// (past the comparison's budget, a step over a huge area is not compared).
 pub struct Change {
     pub r: IRect,
-    pub mask: Vec<u8>,
+    pub mask: Option<Vec<u8>>,
 }
 
 pub(super) struct Entry {
@@ -434,12 +463,14 @@ impl Doc {
                 continue;
             }
             let (w, h) = ((x1 - x0) as usize, (y1 - y0) as usize);
+            let r = IRect { x0: x0 + ox, y0: y0 + oy, x1: x1 + ox, y1: y1 + oy };
+            if budget <= 0 {
+                self.changed.push(Change { r, mask: None });
+                continue;
+            }
             let mut mask = vec![0u8; w * h];
             let mut any = false;
-            if budget <= 0 {
-                mask.fill(1);
-                any = true;
-            } else {
+            {
                 budget -= (w * h) as i64;
                 let pw = (p.r.x1 - p.r.x0) as usize;
                 for (j, y) in (y0..y1).enumerate() {
@@ -460,8 +491,7 @@ impl Doc {
                 }
             }
             if any {
-                let r = IRect { x0: x0 + ox, y0: y0 + oy, x1: x1 + ox, y1: y1 + oy };
-                self.changed.push(Change { r, mask });
+                self.changed.push(Change { r, mask: Some(mask) });
             }
         }
     }
@@ -495,19 +525,21 @@ impl Doc {
             // `end_stroke` sorts patches by tile, so one walk over the grid finds every tile.
             // The patches are independent, so a big undo (a stroke over thousands of tiles)
             // swaps them on all cores.
-            let mut work: Vec<(&mut Vec<u32>, &mut Patch)> = Vec::with_capacity(e.patches.len());
+            // (A shared tile is copied before it is written: in the parallel part too, a step
+            // over the whole of a huge layer copies a gigabyte.)
+            let mut work: Vec<(&mut Arc<Vec<u32>>, &mut Patch)> = Vec::with_capacity(e.patches.len());
             let mut tiles = self.tiles.iter_mut().enumerate();
             for p in e.patches.iter_mut() {
                 let slot = tiles.by_ref().find(|(i, _)| *i == p.tile).map(|(_, s)| s);
                 // (A tile left blank by its last step was dropped: it comes back blank.)
                 let tile = slot.expect("patched tile is on the grid").get_or_insert_with(|| Box::new(Tile::blank()));
-                work.push((Arc::make_mut(&mut tile.pix), p));
+                work.push((&mut tile.pix, p));
             }
             if work.len() >= PARALLEL_MIN_ITEMS {
-                par_each(&mut work, |(pix, p)| swap_patch(pix, p));
+                par_each(&mut work, |(pix, p)| swap_tile(pix, p));
             } else {
                 for (pix, p) in work.iter_mut() {
-                    swap_patch(pix, p);
+                    swap_tile(pix, p);
                 }
             }
         }

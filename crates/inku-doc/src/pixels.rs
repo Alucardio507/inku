@@ -113,22 +113,21 @@ impl Doc {
         self.end_stroke();
         self.begin_stroke();
         let ids: Vec<usize> = self.tiles.iter().enumerate().filter_map(|(i, t)| t.as_ref().map(|_| i)).collect();
-        // The undo copies on all cores first; then `tile_for_write` only does the bookkeeping
-        // (damage, revision, history), and the pixels are inverted on all cores, a tile each.
-        // (Serially, a 16k layer took over a second on the UI thread.)
-        self.prime_backups(&ids);
+        // `tile_for_write` only does the bookkeeping (damage, revision, history; the undo keeps
+        // the tile's own pixels), and the pixels are inverted on all cores, a tile each, each
+        // copied there first (`make_mut`). (Serially, a 16k layer took over a second.)
         for &idx in &ids {
             self.tile_for_write(idx, IRect { x0: 0, y0: 0, x1: TILE, y1: TILE });
         }
         par_each(&mut self.tiles, |slot| {
             let Some(tile) = slot.as_mut() else { return };
-            for value in Arc::make_mut(&mut tile.pix).iter_mut() {
+            map_pixels(&mut tile.pix, |value| {
                 let [r, g, b, a] = value.to_ne_bytes();
                 if a == 0 {
-                    continue;
+                    return value;
                 }
-                *value = u32::from_ne_bytes([a.saturating_sub(r), a.saturating_sub(g), a.saturating_sub(b), a]);
-            }
+                u32::from_ne_bytes([a.saturating_sub(r), a.saturating_sub(g), a.saturating_sub(b), a])
+            });
         });
         self.end_stroke()
     }
@@ -139,22 +138,21 @@ impl Doc {
         self.end_stroke();
         self.begin_stroke();
         let ids: Vec<usize> = self.tiles.iter().enumerate().filter_map(|(i, t)| t.as_ref().map(|_| i)).collect();
-        // (As `invert_colors`: undo copies on all cores, then the pixels on all cores.)
-        self.prime_backups(&ids);
+        // (As `invert_colors`: the bookkeeping here, the copies and the pixels on all cores.)
         for &idx in &ids {
             self.tile_for_write(idx, IRect { x0: 0, y0: 0, x1: TILE, y1: TILE });
         }
         let (r, g, b) = rgb;
         par_each(&mut self.tiles, |slot| {
             let Some(tile) = slot.as_mut() else { return };
-            for value in Arc::make_mut(&mut tile.pix).iter_mut() {
-                let a = (*value >> 24) as u8;
+            map_pixels(&mut tile.pix, |value| {
+                let a = (value >> 24) as u8;
                 if a == 0 {
-                    continue;
+                    return value;
                 }
                 let m = |c: u8| ((c as u32 * a as u32 + 127) / 255) as u8;
-                *value = u32::from_ne_bytes([m(r), m(g), m(b), a]);
-            }
+                u32::from_ne_bytes([m(r), m(g), m(b), a])
+            });
         });
         self.end_stroke()
     }
@@ -325,5 +323,14 @@ impl Doc {
         }
         doc.render = self.render.iter().map(|m| RenderMeta { revision: m.revision, damage: IRect::EMPTY, own: m.own }).collect();
         doc
+    }
+}
+
+/// Every pixel of a tile through `f`. A tile shared (with its undo backup, say) gets a new buffer
+/// written straight from the old one: one pass, not a copy and then the change.
+fn map_pixels(pix: &mut Arc<Vec<u32>>, f: impl Fn(u32) -> u32) {
+    match Arc::get_mut(pix) {
+        Some(own) => own.iter_mut().for_each(|v| *v = f(*v)),
+        None => *pix = Arc::new(pix.iter().map(|&v| f(v)).collect()),
     }
 }

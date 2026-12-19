@@ -1444,3 +1444,40 @@ fn writes_made_elsewhere_end_the_stroke_like_writes_here() {
         assert_eq!(elsewhere.read_pixels(), here.read_pixels());
     }
 }
+
+/// A whole-layer edit makes whole-tile patches: they keep the tiles' own pixels (no copy) and
+/// trade places with them on undo and redo. Back and forth, packed or not, every state comes
+/// back exactly; a tile that is there but blank too.
+#[test]
+fn whole_tile_steps_undo_and_redo_exactly() {
+    let mut d = Doc::new(4 * TILE, 2 * TILE);
+    d.begin_stroke();
+    d.fill_rect(IRect { x0: 0, y0: 0, x1: 3 * TILE, y1: 2 * TILE }, INK);
+    d.fill_rect(IRect { x0: 10, y0: 20, x1: 300, y1: 200 }, Ink::solid(u32::from_ne_bytes([10, 200, 30, 255])));
+    assert!(d.end_stroke());
+    // (A tile that exists but holds nothing: written, then cleared.)
+    d.begin_stroke();
+    d.fill_rect(IRect { x0: 3 * TILE, y0: 0, x1: 4 * TILE, y1: TILE }, INK);
+    assert!(d.end_stroke());
+    d.begin_stroke();
+    d.fill_rect(IRect { x0: 3 * TILE, y0: 0, x1: 4 * TILE, y1: TILE }, Ink::solid(0));
+    d.end_stroke();
+    let before = d.read_pixels();
+    assert!(d.invert_colors());
+    let inverted = d.read_pixels();
+    assert_ne!(before, inverted);
+    for round in 0..2 {
+        assert!(d.undo());
+        assert_eq!(d.read_pixels(), before, "undo, round {round}");
+        assert!(d.redo());
+        assert_eq!(d.read_pixels(), inverted, "redo, round {round}");
+        // Let the background packing finish and take it in before the next round.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while d.packed.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        d.take_packed();
+    }
+    assert!(d.undo());
+    assert_eq!(d.read_pixels(), before);
+}
