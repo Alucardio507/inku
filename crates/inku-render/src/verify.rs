@@ -71,7 +71,9 @@ impl TileTextureCache {
     /// that legitimately show something else (a deferred refresh's previous picture, a GPU
     /// stroke's resident copy) are skipped. Returns (tiles compared, tiles that differ), and logs
     /// the first few that differ, with the tile whose picture the slot holds instead if found.
-    pub fn gpu_verify_frame(&mut self, stack: &LayerStack, drawn: &[(usize, i32, i32, Rc<inku_compositor::GpuSlot>)]) -> (u64, u64) {
+    /// `strict`: the view has held still (a check at rest): a deferred refresh's previous
+    /// picture is wrong too by then.
+    pub fn gpu_verify_frame(&mut self, stack: &LayerStack, drawn: &[(usize, i32, i32, Rc<inku_compositor::GpuSlot>)], strict: bool) -> (u64, u64) {
         let smooth = self.smooth;
         let differs = |want: &[u32], got: &[u8]| -> (usize, u32) {
             let (got, _) = got.as_chunks::<4>();
@@ -108,7 +110,7 @@ impl TileTextureCache {
                 continue;
             }
             let shown_rev = self.textures.get(&key).map(|e| e.revision);
-            if self.stale_ok.contains(&key) && shown_rev.is_some_and(|r| r != meta.revision) {
+            if !strict && self.stale_ok.contains(&key) && shown_rev.is_some_and(|r| r != meta.revision) {
                 // A deferred refresh showing an older picture: how long does it last, and is it
                 // the picture that was on screen before (not one many edits old)?
                 let frames = self.verify_stale.entry(key).or_insert(0);
@@ -173,8 +175,10 @@ impl TileTextureCache {
             let Some((_, want)) = cache.get(&(layer_index, tx, ty, exp)) else { continue };
             checked += 1;
             let (n, worst) = differs(want, got);
-            // (GPU and CPU Lanczos3 round differently by a step or two; a wrong picture differs a lot.)
-            if n * 200 > want.len() {
+            // (GPU and CPU Lanczos3 round differently by a step or two; a wrong picture differs a
+            // lot: in many pixels, or in a few by far, as a thin line missing from a zoomed-out
+            // tile.)
+            if n * 200 > want.len() || worst > 48 {
                 bad += 1;
                 self.verify_bad += 1;
                 if self.verify_bad <= 12 {

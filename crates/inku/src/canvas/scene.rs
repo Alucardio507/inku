@@ -396,8 +396,10 @@ impl State {
             }
             key
         };
+        // (A check at rest needs the frame drawn, not the last one again.)
         if let Some((last_key, texture)) = self.gpu_frame.as_ref()
             && *last_key == key
+            && !VERIFY_REST.load(std::sync::atomic::Ordering::Relaxed)
         {
             snap.append_texture(texture, &rect);
             return true;
@@ -438,7 +440,10 @@ impl State {
             float,
             finish: Some(finish),
         };
-        let verify = VERIFY_FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        let rest = VERIFY_REST.swap(false, std::sync::atomic::Ordering::Relaxed);
+        let verify = rest || VERIFY_FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        let level_exp = self.tile_cache.mip_factor().max(1).trailing_zeros() as u8;
+        let mut other_level = 0u64;
         // Close to the switch to the next coarser level, that level is cross-faded in: per layer,
         // from the frame all its visible tiles have their coarser picture (tiles fading at
         // different times would show the tile grid), squeezed into the rest of the fade.
@@ -468,6 +473,7 @@ impl State {
                     Some(inku_render::TileTex::Gpu(slot)) => {
                         if verify {
                             drawn.push((layer_index, tx, ty, slot.clone()));
+                            other_level += u64::from(slot.exp() != level_exp);
                         }
                         // (Only over the tile's own level: not over a stand-in from another.)
                         if let Some((factor, _)) = fade
@@ -513,8 +519,11 @@ impl State {
             inku_diag::perf::tile_holes(holes);
         }
         if verify && !drawn.is_empty() {
-            let (checked, bad) = self.tile_cache.gpu_verify_frame(&self.doc, &drawn);
+            let (checked, bad) = self.tile_cache.gpu_verify_frame(&self.doc, &drawn, rest);
             inku_diag::perf::frame_tiles_verified(checked, bad);
+            if rest {
+                *REST_FINDINGS.lock().unwrap() = Some(RestFindings { checked, wrong: bad, holes, other_level });
+            }
         }
         let (c, s) = v.cos_sin();
         let view = FrameView {

@@ -79,6 +79,23 @@ pub(crate) static VERIFY_GPU_STROKES: std::sync::atomic::AtomicBool = std::sync:
 /// slow, testing only).
 pub(crate) static VERIFY_FRAMES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The benchmark's check at rest (`bench::drive`, `huge6-push`): the next frame is verified
+/// strictly (see `State::check_at_rest`) and what it found left in `REST_FINDINGS`.
+pub(crate) static VERIFY_REST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) static REST_FINDINGS: std::sync::Mutex<Option<RestFindings>> = std::sync::Mutex::new(None);
+
+/// What a check at rest found in a frame drawn after the view and the drawing held still.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct RestFindings {
+    /// Tiles compared, and wrong (another picture than the document's at their level).
+    pub checked: u64,
+    pub wrong: u64,
+    /// Tiles with something to show that showed nothing.
+    pub holes: u64,
+    /// Tiles shown from another zoom level than the view's.
+    pub other_level: u64,
+}
+
 pub(crate) static VERIFY_COMPOSITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static VERIFY_BAD_COMPOSITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 

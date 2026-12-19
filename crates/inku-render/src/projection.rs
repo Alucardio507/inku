@@ -1006,9 +1006,13 @@ impl TileTextureCache {
             busy |= !gpu.is_empty();
             background_wants = worker;
         }
-        // Under full residency what is in view waits for the GPU (the next pass), unless the GPU
-        // cannot reduce it with this filter; otherwise the worker merges it on the CPU meanwhile.
-        let to_worker_urgent: Vec<Want> = if self.residency.on {
+        // What is in view waits for the GPU (the next pass: it uploads what the merge needs),
+        // unless the GPU cannot reduce it with this filter; only that goes to the worker. (Not
+        // resident, it went to the worker too: marked in flight there, the passes left it alone,
+        // and a zoomed-out view of a big drawing showed its coarse stand-ins for a second or two
+        // while the CPU merged it.)
+        let gpu_waits = self.gpu.is_some();
+        let to_worker_urgent: Vec<Want> = if gpu_waits {
             let (smooth_ok, hard_ok) = self.gpu.as_ref().map_or((false, false), |gpu| (gpu.can_reduce(true), gpu.can_reduce(false)));
             let (wait, worker): (Vec<Want>, Vec<Want>) = later_urgent.into_iter().partition(|want| {
                 group_of_index(want.layer_index).is_some()
@@ -1048,10 +1052,10 @@ impl TileTextureCache {
         }
         // (Built this pass after all: not waited for. Waiting on the worker: only what it still
         // has to bring.)
-        let (textures, inflight, resident) = (&self.textures, &self.inflight, self.residency.on);
+        let (textures, inflight) = (&self.textures, &self.inflight);
         self.required_keys.retain(|key| {
             let built = textures.get(key).is_some_and(|entry| wanted.get(key) == Some(&entry.revision));
-            !built && (resident || inflight.contains_key(key))
+            !built && (gpu_waits || inflight.contains_key(key))
         });
         // Switching: once every picture in view of the new segments is built (current, or built
         // since the switch began), they are shown. Those since outdated are pictures that were

@@ -31,11 +31,11 @@ app/pacing.rs ~400L Frame pacing: as many frames as the work allows, up to the d
 app/size_card.rs ~700L The size card, inside the window: pick a new canvas's width, height
 app/window.rs ~150L Window helpers: fullscreen, refresh rate, the title bar's north arrow
 backdrop.rs ~1150L The living background behind the canvas: soft blobs in the drawing's
-bench/drive.rs ~950L Driving a scenario frame by frame: the drawing it starts from, each
+bench/drive.rs ~1000L Driving a scenario frame by frame: the drawing it starts from, each
 bench/env.rs ~350L The machine and its environment: the settings a run is pinned to, where
 bench/mod.rs ~700L Scripted benchmark: drives the real canvas on the real frame clock
 bench/report.rs ~500L Results: finishing a scenario (its numbers, checks and screenshots)
-bench/scenarios.rs ~350L The scenarios: what each one does (its actions over time), their
+bench/scenarios.rs ~400L The scenarios: what each one does (its actions over time), their
 bench_stats.rs ~1050L Benchmark results as data (GTK-free): the `results.tsv` the scripted
 brushmenu/curve.rs ~250L A response-curve editor: the curve a sensor goes through
 brushmenu/dynamics.rs ~600L The Dynamics page: what follows the pen (`brush::dynamics`)

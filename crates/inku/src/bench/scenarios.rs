@@ -63,6 +63,14 @@ pub(super) enum Action {
     /// 16 GB card; with the card's memory taken by other programs the levels build slower and the
     /// check can fail for that.)
     StrokeUnzoom,
+    /// Pushing the app: strokes while zooming and panning fast through the levels, the pen lifted
+    /// and pressed mid-zoom, then a short rest at a level picked per cycle; at the end of each
+    /// rest one frame is checked strictly (`canvas::VERIFY_REST`: wrong tiles, holes, tiles from
+    /// another level). Fails if any rest shows one. (Without full residency, as when other
+    /// programs hold most of the card's memory, a zoomed-out view of a big painted drawing takes
+    /// about half a second to build: a rest can fail for that.)
+    /// (true: every layer painted edge to edge with varied pixels first.)
+    Push(bool),
     /// Change a whole layer (invert it), then undo and redo it, over and over: what every tile
     /// of a big view refreshing at once costs (one step every 0.4 s).
     BigEdit,
@@ -162,6 +170,10 @@ pub(super) const SCENARIOS: &[Scenario] = &[
     Scenario { name: "open-zoom", canvas: 4096, layers: 2, seconds: 4.0, zoom_rel: 1.0, action: Action::OpenZoom },
     Scenario { name: "big-edit", canvas: 4096, layers: 6, seconds: 3.0, zoom_rel: 1.0, action: Action::BigEdit },
     Scenario { name: "undo-zoom", canvas: 4096, layers: 3, seconds: 6.0, zoom_rel: 1.0, action: Action::UndoZoom },
+    Scenario { name: "huge6-push", canvas: 16384, layers: 6, seconds: 12.0, zoom_rel: 1.0, action: Action::Push(false) },
+    Scenario { name: "push", canvas: 4096, layers: 3, seconds: 8.0, zoom_rel: 1.0, action: Action::Push(false) },
+    Scenario { name: "huge3-push-painted", canvas: 16384, layers: 3, seconds: 14.0, zoom_rel: 1.0, action: Action::Push(true) },
+    Scenario { name: "huge6-undo-zoom", canvas: 16384, layers: 6, seconds: 9.0, zoom_rel: 1.0, action: Action::UndoZoom },
     Scenario { name: "huge6-big-edit", canvas: 16384, layers: 6, seconds: 3.0, zoom_rel: 1.0, action: Action::BigEdit },
     Scenario { name: "huge-stroke", canvas: 16384, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::Stroke(Tool::Pen, 900.0) },
     Scenario { name: "fx-blur", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::EffectPreview(EffectKind::Blur, &[]) },
@@ -355,6 +367,7 @@ impl std::fmt::Debug for ActionName {
             Action::StrokeShot(size) => write!(f, "fixed strokes, {size:.0} px, then a screenshot"),
             Action::FileIo => write!(f, "frames right after the open"),
             Action::BigEdit => write!(f, "invert a whole layer, undo, redo"),
+            Action::Push(_) => write!(f, "strokes while zooming/panning fast; strict checks at rest"),
             Action::UndoZoom => write!(f, "strokes, undo and redo, while zooming through the levels"),
             Action::OpenZoom => write!(f, "open a drawing every 2 s, zoom sweep"),
             Action::EffectZoom => write!(f, "gravity previews while wheel-zooming and panning"),

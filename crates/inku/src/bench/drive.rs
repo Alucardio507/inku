@@ -291,9 +291,9 @@ impl Run {
         }
         // (The effect scenarios need a layer with both paint and empty pixels: an earlier
         // scenario may have kept an effect that left none, so they always start from fresh content.)
-        let fresh = matches!(sc.action, Action::EffectZoom | Action::EffectLevels | Action::EffectPreview(..) | Action::ZoomLevels | Action::ZoomLevelsFull | Action::StrokeUnzoom);
+        let fresh = matches!(sc.action, Action::EffectZoom | Action::EffectLevels | Action::EffectPreview(..) | Action::ZoomLevels | Action::ZoomLevelsFull | Action::StrokeUnzoom | Action::Push(true));
         let images = bench_images();
-        let picture = !images.is_empty() && !matches!(sc.action, Action::ZoomLevelsFull | Action::FileIo | Action::StrokeUnzoom);
+        let picture = !images.is_empty() && !matches!(sc.action, Action::ZoomLevelsFull | Action::FileIo | Action::StrokeUnzoom | Action::Push(true));
         let need_new = fresh || picture || self.seeded != Some((sc.canvas, sc.layers));
         if need_new && picture {
             self.seeded = None;
@@ -320,8 +320,14 @@ impl Run {
                 }
                 canvas.bench_fill_layers();
             }
+            if matches!(sc.action, Action::Push(true)) {
+                while canvas.layers().len() < sc.layers {
+                    canvas.add_layer();
+                }
+                canvas.bench_texture_layers();
+            }
             seed_content(canvas, sc.layers, 0);
-            if matches!(sc.action, Action::ZoomLevelsFull | Action::StrokeUnzoom) {
+            if matches!(sc.action, Action::ZoomLevelsFull | Action::StrokeUnzoom | Action::Push(true)) {
                 self.seeded = None; // (not the usual drawing: the next scenario starts afresh)
             }
         }
@@ -538,6 +544,88 @@ impl Run {
                     canvas.bench_release();
                     self.pen_down = false;
                 } else {
+                    canvas.queue_draw();
+                }
+            }
+            Action::Push(_) => {
+                // Cycles of 1.2 s: 0.85 s of strokes (two per cycle, lifted mid-zoom) while the
+                // zoom swings through several levels and the view pans; then a rest at a level
+                // picked per cycle, its last frame checked strictly.
+                let cycle = 1.2;
+                let n = (t / cycle) as u64;
+                let p = t % cycle;
+                let hash = |k: u64| ((k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 33) % 10_000) as f64 / 10_000.0;
+                let dpi = canvas.scale_factor().max(1) as f64;
+                let fit = canvas.bench_fit().max(1e-9);
+                // (The findings of the check asked for on the previous frame.)
+                if self.frame_no == 1 {
+                    self.frame_no = 0;
+                    let found = crate::canvas::REST_FINDINGS.lock().unwrap().take();
+                    let line = match found {
+                        Some(f) => format!(
+                            "  rest {n}: {} tiles checked, {} wrong, {} holes, {} from another level",
+                            f.checked, f.wrong, f.holes, f.other_level
+                        ),
+                        None => format!("  rest {n}: no frame checked"),
+                    };
+                    let _ = writeln!(self.report, "{line}");
+                    if found.is_none_or(|f| f.wrong + f.holes + f.other_level > 0) {
+                        let _ = writeln!(self.brief, "{:<26} {}", sc.name, line.trim());
+                        let run = self.runs_done.get(sc.name).copied().unwrap_or(0) + 1;
+                        self.fail(sc.name, run, line.trim());
+                    }
+                }
+                if p < 0.85 {
+                    // Zoom: 2^(1 .. -6) swung fast, off a per-cycle centre; the view drifts.
+                    let swing = (p * 9.0 + hash(n) * 6.0).sin();
+                    let zoom = 2f64.powf(-2.5 + 3.5 * swing - 1.0 * hash(n + 7));
+                    let (fx, fy) = (0.5 + 0.3 * (t * 1.3 + hash(n + 3) * 6.0).sin(), 0.5 + 0.3 * (t * 1.1 + hash(n + 5) * 6.0).cos());
+                    canvas.bench_view(zoom / dpi / fit, fx, fy);
+                    let down = p < 0.38 || (0.45..0.82).contains(&p);
+                    // Each cycle another tool (pen, eraser, blend, pen), and between the two
+                    // strokes an undo, a redo or both.
+                    if !self.pen_down && down {
+                        let tool = [Tool::Pen, Tool::Eraser, Tool::Blend, Tool::Pen][(n % 4) as usize];
+                        canvas.bench_tool(tool, 30.0 + 90.0 * hash(n + 19));
+                    }
+                    if (0.40..0.45).contains(&p) && self.frame_no != 2 {
+                        self.frame_no = 2;
+                        match n % 3 {
+                            0 => canvas.undo(),
+                            1 => {
+                                canvas.undo();
+                                canvas.redo();
+                            }
+                            _ => {}
+                        }
+                    }
+                    if p >= 0.45 && self.frame_no == 2 {
+                        self.frame_no = 0;
+                    }
+                    let (w, h) = (canvas.width() as f64, canvas.height() as f64);
+                    let (x, y) = (w * (0.5 + 0.4 * (p * 11.0 + n as f64).sin()), h * (0.5 + 0.4 * (p * 7.0 + n as f64 * 1.7).cos()));
+                    if down && !self.pen_down {
+                        canvas.bench_press(x, y, 0.8);
+                        self.pen_down = true;
+                    } else if down {
+                        canvas.bench_motion(&[(x, y, Some(0.8))]);
+                    } else if self.pen_down {
+                        canvas.bench_release();
+                        self.pen_down = false;
+                    }
+                } else {
+                    if self.pen_down {
+                        canvas.bench_release();
+                        self.pen_down = false;
+                    }
+                    // Rest at 2^(0.5 .. -5.5), a place of its own; checked on its last frames.
+                    let zoom = 2f64.powf(0.5 - 6.0 * hash(n + 11));
+                    canvas.bench_view(zoom / dpi / fit, 0.3 + 0.4 * hash(n + 13), 0.3 + 0.4 * hash(n + 17));
+                    if p >= cycle - 0.05 && self.ui_step as u64 <= n && t > WARMUP_S {
+                        self.ui_step = n as usize + 1;
+                        crate::canvas::VERIFY_REST.store(true, std::sync::atomic::Ordering::Relaxed);
+                        self.frame_no = 1;
+                    }
                     canvas.queue_draw();
                 }
             }

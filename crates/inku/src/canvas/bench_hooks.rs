@@ -108,6 +108,41 @@ impl InkCanvas {
         self.queue_draw();
     }
 
+    /// Every layer painted edge to edge with a picture that differs from pixel to pixel (soft
+    /// waves and fine stripes, see-through above the bottom layer): no tile is one colour, so
+    /// every zoomed-out picture is real work, as in a painted drawing.
+    pub fn bench_texture_layers(&self) {
+        {
+            let mut st = self.state();
+            let (w, h) = (st.doc.width(), st.doc.height());
+            let active = st.doc.active_index();
+            for layer in 0..st.doc.layer_count() {
+                st.doc.select_layer(layer);
+                st.doc.begin_stroke();
+                let band = 256;
+                let mut px = vec![0u32; (w * band) as usize];
+                for y0 in (0..h).step_by(band as usize) {
+                    let rows = band.min(h - y0);
+                    let k = layer as f32 * 1.7;
+                    for (i, p) in px[..(w * rows) as usize].iter_mut().enumerate() {
+                        let (x, y) = ((i as i32 % w) as f32, (y0 + i as i32 / w) as f32);
+                        let a = if layer == 0 { 255.0 } else { 90.0 + 80.0 * ((x * 0.0021 + k).sin() * (y * 0.0017).cos()) };
+                        let r = 128.0 + 100.0 * (x * 0.013 + y * 0.004 + k).sin();
+                        let g = 128.0 + 100.0 * (y * 0.011 - x * 0.003 + k).cos();
+                        let b = 128.0 + 90.0 * ((x + y) * 0.21).sin();
+                        let a = a.clamp(0.0, 255.0);
+                        let m = |c: f32| (c.clamp(0.0, 255.0) * a / 255.0) as u8;
+                        *p = u32::from_ne_bytes([m(r), m(g), m(b), a as u8]);
+                    }
+                    st.doc.write_rect(inku_core::raster::IRect { x0: 0, y0, x1: w, y1: y0 + rows }, &px[..(w * rows) as usize]);
+                }
+                st.doc.end_stroke();
+            }
+            st.doc.select_layer(active);
+        }
+        self.queue_draw();
+    }
+
     /// Select a big wobbly lasso round the middle of the canvas (2000 points), as one undo step.
     pub fn bench_select_blob(&self) {
         {
