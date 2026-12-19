@@ -41,6 +41,11 @@ pub(super) const RESIDENT_REDUCE_SMOOTH: (usize, usize) = (64, 16);
 
 pub(super) const RESIDENT_REDUCE_HARD: (usize, usize) = (512, 128);
 
+/// Stand-ins (the whole drawing at its coarsest level) merged and reduced on the GPU per pass,
+/// smooth and hard: after what is in view, about a millisecond of GPU time (each reads its
+/// position's full-resolution picture, as a level in view does).
+pub(super) const STANDINS_PER_PASS: (usize, usize) = (64, 256);
+
 /// The video memory full residency may use on a device with `device_local` bytes of it.
 pub(crate) fn resident_budget(device_local: u64) -> u64 {
     ((device_local as f64 * RESIDENT_SHARE) as u64).saturating_sub(RESIDENT_HEADROOM)

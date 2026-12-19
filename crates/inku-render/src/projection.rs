@@ -994,6 +994,27 @@ impl TileTextureCache {
             }
             later_urgent.push(want);
         }
+        // Stand-ins: the whole drawing at its coarsest level, what shows where nothing else is
+        // built yet (a big drawing just opened, zoomed out fast). Merged and reduced on the GPU,
+        // as any level: the worker merging every layer on the CPU took seconds on a painted 16k
+        // drawing, holes meanwhile. A pass's worth at a time; the rest are found again by the
+        // next pass's scan. Only where the GPU cannot reduce with this filter, the worker.
+        let gpu_standins = self.gpu.as_ref().is_some_and(|gpu| gpu.can_reduce(smooth)) && (!smooth || self.gpu_flag(smooth, STANDIN_FACTOR));
+        if gpu_standins {
+            let (mut standins, rest): (Vec<Want>, Vec<Want>) = std::mem::take(&mut background_wants)
+                .into_iter()
+                .partition(|want| want.key.mip_factor == STANDIN_FACTOR && group_of_index(want.layer_index).is_some());
+            background_wants = rest;
+            if !standins.is_empty() {
+                let cap = if smooth { STANDINS_PER_PASS.0 } else { STANDINS_PER_PASS.1 };
+                standins.truncate(cap);
+                let left = self.build_projection(stack, standins, &mut budget, &mut uploads, cap);
+                for want in &left {
+                    wanted.remove(&want.key);
+                }
+                busy = true;
+            }
+        }
         // Ahead of the view: on the GPU too when the document is all resident (the merge only
         // reads), else the worker builds it from the document.
         if self.residency.on && !background_wants.is_empty() {
