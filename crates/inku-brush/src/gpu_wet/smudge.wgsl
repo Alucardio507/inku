@@ -33,9 +33,15 @@ struct Stamp {
 
 const NONE: u32 = 0xFFFFFFFFu;
 const ERR_SCALE: f32 = 16384.0;
-const SCRATCH_HEAD: u32 = 32u;
+const SCRATCH_HEAD: u32 = 512u;
 const SPAN0: u32 = 16u;
-const MIX_GROUPS: u32 = 16u;
+// The mix's stage one runs as `mix_groups` workgroups (`gpu_wet::mix_groups` dispatches as many).
+const MIX_GROUPS_MIN: u32 = 16u;
+const MIX_GROUPS_MAX: u32 = 256u;
+
+fn mix_groups(n: u32) -> u32 {
+    return clamp((n + 511u) / 512u, MIX_GROUPS_MIN, MIX_GROUPS_MAX);
+}
 
 var<workgroup> wg_lo: array<atomic<u32>, 16>;
 var<workgroup> wg_hi: array<atomic<u32>, 16>;
@@ -394,7 +400,10 @@ fn smear_update(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 
 // Mix, stage one: a weighted mean of the canvas under the brush, weighted by coverage and by how far
-// ahead (along the direction of travel) each cell is. Sixteen workgroups each reduce a stripe.
+// ahead (along the direction of travel) each cell is. Each workgroup reduces a stripe: sixteen of
+// them up to 8k cells (the order of the sums, so the pixels, as they always were), more for big
+// grids (a brush a thousand pixels wide has 120k cells: sixteen workgroups kept most of the GPU
+// idle, ~300 us a stamp).
 @compute @workgroup_size(256, 1, 1)
 fn mix_partial(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let s = cur();
@@ -422,7 +431,7 @@ fn mix_partial(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_
             sum = sum + tap_avg(ctr.x, ctr.y, cell, taps, s) * w;
             tot = tot + w;
         }
-        idx = idx + MIX_GROUPS * 256u;
+        idx = idx + mix_groups(n) * 256u;
     }
     red[lid.x] = sum;
     redw[lid.x] = tot;
@@ -454,7 +463,8 @@ fn mix_apply() {
     let s = cur();
     var sum = vec4<f32>(0.0);
     var tot = 0.0;
-    for (var k = 0u; k < MIX_GROUPS; k = k + 1u) {
+    let groups = mix_groups(s.grid.y * s.grid.y);
+    for (var k = 0u; k < groups; k = k + 1u) {
         sum = sum + scratch[k * 2u];
         tot = tot + scratch[k * 2u + 1u].x;
     }

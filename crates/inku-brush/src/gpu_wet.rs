@@ -58,8 +58,14 @@ const INITIAL_SLOTS: u32 = 8;
 pub(crate) const MAX_G: u32 = 388;
 /// Cells in one half of the carry buffer (the grid is double-buffered: slide reads one, writes the other).
 pub(crate) const CARRY_HALF: u32 = MAX_G * MAX_G;
-/// Scratch layout in `vec4`s: a small head for reduction partials, then two equal regions.
-const SCRATCH_HEAD: u32 = 32;
+/// Scratch layout in `vec4`s: a head for reduction partials (two per mix workgroup), then two
+/// equal regions.
+const SCRATCH_HEAD: u32 = 512;
+
+/// Workgroups of the mix's stage one for a grid of `n` cells (the shader's `mix_groups`).
+fn mix_groups(n: u32) -> u32 {
+    n.div_ceil(512).clamp(16, 256)
+}
 /// First word of the per-row spans in `ctl` (word 0 is the stamp cursor): the shown event's
 /// (`2 * h` words), then the rows changed since the last readback (`2 * h` more).
 const SPAN0: u32 = 16;
@@ -616,7 +622,7 @@ impl SmudgeGpu {
                     ok &= run(&mut pass, K_SMEAR, groups(s.grid[1]), groups(s.grid[1]));
                 }
                 if job.ops & OP_MIX != 0 {
-                    ok &= run(&mut pass, K_MIX_PARTIAL, 16, 1);
+                    ok &= run(&mut pass, K_MIX_PARTIAL, mix_groups(s.grid[1] * s.grid[1]), 1);
                     ok &= run(&mut pass, K_MIX_APPLY, 1, 1);
                 }
                 if job.ops & OP_SOFTEN != 0 {
