@@ -275,6 +275,12 @@ pub(crate) struct State {
     /// out of order (it happens with coalesced history) never sends the stroke back in time.
     last_sample_ms: u32,
     stroke: Option<Stroke>,
+    /// A stroke whose end is being written on another thread (see `input::Finishing`): the
+    /// document is settled (`settle`) before anything else touches it.
+    finishing: Option<input::Finishing>,
+    /// A stroke ended outside a pointer event (`pump_finishing`, `settle`): the change is
+    /// announced on the next frame.
+    announce: bool,
     pressure: f64,
     saved_id: u64,
 }
@@ -353,6 +359,8 @@ impl State {
             owner_seen: 0,
             last_sample_ms: 0,
             stroke: None,
+            finishing: None,
+            announce: false,
             pressure: 0.0,
             saved_id,
         }
@@ -547,6 +555,25 @@ pub struct Export {
 }
 
 impl InkCanvas {
+    /// The canvas's state, the document settled first (`State::settle`: a stroke whose end is
+    /// still being written is taken in). Everything but a frame (its tick and its drawing) and
+    /// the pointer's own events goes through here.
+    #[track_caller]
+    fn state(&self) -> std::cell::RefMut<'_, State> {
+        let mut st = self.imp().state.borrow_mut();
+        st.settle_for(std::panic::Location::caller());
+        st
+    }
+
+    /// `state` for reading.
+    #[track_caller]
+    fn state_ref(&self) -> std::cell::Ref<'_, State> {
+        if self.imp().state.borrow().finishing.is_some() {
+            self.imp().state.borrow_mut().settle_for(std::panic::Location::caller());
+        }
+        self.imp().state.borrow()
+    }
+
     pub fn new() -> Self {
         // Enumerate and initialise the compute device away from GTK's event thread (a stroke
         // begun before it is ready waits for it: `gpu::wait_until_ready`).
@@ -593,7 +620,7 @@ impl InkCanvas {
     fn notify_tool_changed(&self) {
         // (Whatever switched the picker off also ended a one-shot pick: tell its owner.)
         let stale = {
-            let mut st = self.imp().state.borrow_mut();
+            let mut st = self.state();
             let stale = st.pick_once && !st.picking;
             if stale {
                 st.pick_once = false;
@@ -641,7 +668,7 @@ impl InkCanvas {
 
     /// A press, drag or lasso is under way (the dock keeps out of the way meanwhile).
     pub fn is_busy(&self) -> bool {
-        self.imp().state.borrow().mode != Mode::Idle
+        self.state_ref().mode != Mode::Idle
     }
 
     /// Refresh the window title shortly, at most about 30 times a second. A wheel burst can
@@ -668,11 +695,11 @@ impl InkCanvas {
     /// not a moment to save, open or replace the drawing.
     /// The pen (or mouse) is down painting a stroke right now.
     pub fn is_stroking(&self) -> bool {
-        self.imp().state.borrow().mode == Mode::Draw
+        self.state_ref().mode == Mode::Draw
     }
 
     pub fn is_drawing(&self) -> bool {
-        let st = self.imp().state.borrow();
+        let st = self.state_ref();
         st.mode == Mode::Draw || st.transform.is_some()
     }
 

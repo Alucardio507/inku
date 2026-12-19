@@ -152,6 +152,7 @@ pub(super) type UniformQueue = Arc<std::sync::Mutex<Vec<(usize, std::sync::Weak<
 pub(super) type PackedQueue = Arc<std::sync::Mutex<Vec<(u64, usize, Arc<Vec<u32>>, Box<[u8]>)>>>;
 
 /// The state of a tile before the current stroke.
+#[derive(Clone)]
 pub(super) enum Backup {
     /// Not touched by this stroke (yet).
     None,
@@ -215,6 +216,11 @@ impl Doc {
     /// neighbours' whose border shows `local`) marked for a new texture.
     pub(super) fn tile_for_write(&mut self, idx: usize, local: IRect) -> &mut Tile {
         mark_render(&mut self.render, self.tw, self.th, idx, local);
+        self.tile_for_write_unmarked(idx, local)
+    }
+
+    /// `tile_for_write` without marking the render bookkeeping (the caller does, exactly).
+    pub(super) fn tile_for_write_unmarked(&mut self, idx: usize, local: IRect) -> &mut Tile {
         let is_new = self.tiles[idx].is_none();
         let tile = self.tiles[idx].get_or_insert_with(|| Box::new(Tile::blank()));
         if self.in_stroke {
@@ -268,6 +274,12 @@ impl Doc {
     /// `end_stroke`, and the same history entry also swaps the selection with `sel` (the
     /// selection as it was before the stroke). Even a stroke that changed no pixel is a step then.
     pub(super) fn finish_stroke(&mut self, sel: Option<Box<Selection>>) -> bool {
+        self.finish_stroke_with(sel, None)
+    }
+
+    /// `finish_stroke`, with the stroke's patches already worked out (`TileWrites::end_stroke`,
+    /// off this thread) when `given` is some.
+    pub(super) fn finish_stroke_with(&mut self, sel: Option<Box<Selection>>, given: Option<Vec<Patch>>) -> bool {
         if !self.in_stroke {
             return false;
         }
@@ -283,7 +295,9 @@ impl Doc {
             }
         }
         // ...and find out, on all cores, what each stroke really changed.
-        let mut patches: Vec<Patch> = {
+        let mut patches: Vec<Patch> = if let Some(given) = given {
+            given
+        } else {
             let diffs: Vec<Diff> = saved
                 .iter()
                 .map(|(idx, backup, r)| Diff {

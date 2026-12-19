@@ -158,27 +158,23 @@ impl Dabs {
 /// Write the rows one GPU chunk changed back into the document. `spans` holds, per row of `rect`,
 /// `[~min_x, max_x + 1]` relative to the rectangle (0 = nothing changed there). Returns true if
 /// any row was written.
-pub(super) fn write_back_spans(doc: &mut Doc, rect: &IRect, painted: &[u32], spans: &[u32]) -> bool {
+pub(super) fn write_back_spans(doc: &mut dyn inku_doc::PixelSink, rect: &IRect, painted: &[u32], spans: &[u32]) -> bool {
     let bw = (rect.x1 - rect.x0) as usize;
     // Whole rows (a readback of changed tiles, `GpuBrushEngine::resolve`): one write.
     if bw > 0 && spans.as_chunks::<2>().0.iter().all(|&[lo, hi]| lo == u32::MAX && hi as usize == bw) {
         doc.write_rect(*rect, painted);
         return true;
     }
-    let mut wrote = false;
-    for ry in 0..(rect.y1 - rect.y0) as usize {
-        let (lo, hi) = (spans[ry * 2], spans[ry * 2 + 1]);
-        if lo == 0 || hi == 0 {
-            continue;
-        }
-        let xa = rect.x0 + (u32::MAX - lo) as i32;
-        let xb = rect.x0 + hi as i32;
-        if xb <= xa {
-            continue;
-        }
-        let from = ry * bw + (xa - rect.x0) as usize;
-        doc.write_row(rect.y0 + ry as i32, xa, &painted[from..from + (xb - xa) as usize]);
-        wrote = true;
+    let rows: Vec<(i32, i32)> = spans
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .take((rect.y1 - rect.y0).max(0) as usize)
+        .map(|&[lo, hi]| if lo == 0 || hi == 0 { (0, 0) } else { (rect.x0 + (u32::MAX - lo) as i32, rect.x0 + hi as i32) })
+        .collect();
+    let wrote = rows.iter().any(|&(xa, xb)| xa < xb);
+    if wrote {
+        doc.write_spans(*rect, painted, &rows);
     }
     wrote
 }

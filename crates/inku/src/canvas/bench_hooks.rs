@@ -14,14 +14,21 @@ impl InkCanvas {
     /// real elapsed time) and a full render of the canvas, GPU composite finished, into a
     /// snapshot that is thrown away: nothing is presented, so no display refresh limits it.
     pub fn bench_frame_offscreen(&self) {
-        {
+        // (As the tick callback: a stroke's end being written is taken in once it is there,
+        // never waited for.)
+        let announce = {
             let mut st = self.imp().state.borrow_mut();
             st.pump_stroke();
+            st.pump_finishing();
             st.pump_resize();
             let reach = (self.width() as f64).hypot(self.height() as f64);
             st.view.step(glib::monotonic_time(), reach);
+            st.apply_gpu_stroke();
+            std::mem::take(&mut st.announce)
+        };
+        if announce {
+            self.notify_changed();
         }
-        self.imp().state.borrow_mut().apply_gpu_stroke();
         inku_compositor::OFFSCREEN_FRAMES.store(true, std::sync::atomic::Ordering::Relaxed);
         let snapshot = gtk::Snapshot::new();
         self.imp().snapshot(&snapshot);
@@ -32,6 +39,7 @@ impl InkCanvas {
     /// Zoom (relative to "fit") centred on canvas point (fx, fy), given as fractions of the canvas.
     pub fn bench_view(&self, zoom_rel: f64, fx: f64, fy: f64) {
         {
+            // (The view only: a stroke's end being written is left alone, as the camera does.)
             let mut st = self.imp().state.borrow_mut();
             let (w, h) = (self.width(), self.height());
             if w <= 0 || h <= 0 {
@@ -53,21 +61,21 @@ impl InkCanvas {
     /// Verification: resident full-resolution tiles against the document (see
     /// `TileTextureCache::gpu_verify_resident`). (tiles compared, pixels that differ).
     pub fn bench_verify_resident(&self, limit: usize) -> (u64, u64) {
-        let mut st = self.imp().state.borrow_mut();
+        let mut st = self.state();
         let State { doc, tile_cache, .. } = &mut *st;
         tile_cache.gpu_verify_resident(doc, limit)
     }
 
     /// The zoom that fits the canvas in the window (what `bench_view`'s zoom is relative to).
     pub fn bench_fit(&self) -> f64 {
-        let st = self.imp().state.borrow();
+        let st = self.state_ref();
         st.exact_fit(self.width(), self.height())
     }
 
     /// The canvas's four corners on screen (widget pixels): where a screenshot shows the drawing
     /// (the living background around it moves on its own and differs from run to run).
     pub fn bench_canvas_corners(&self) -> [(f64, f64); 4] {
-        let st = self.imp().state.borrow();
+        let st = self.state_ref();
         let (w, h) = (st.doc.width() as f64, st.doc.height() as f64);
         [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)].map(|(x, y)| st.view.to_screen(x, y))
     }
@@ -76,7 +84,7 @@ impl InkCanvas {
     /// the drawing exists: its size in video memory is then known exactly.
     pub fn bench_fill_layers(&self) {
         {
-            let mut st = self.imp().state.borrow_mut();
+            let mut st = self.state();
             let (w, h) = (st.doc.width(), st.doc.height());
             let active = st.doc.active_index();
             for layer in 0..st.doc.layer_count() {
@@ -95,7 +103,7 @@ impl InkCanvas {
     /// Select a big wobbly lasso round the middle of the canvas (2000 points), as one undo step.
     pub fn bench_select_blob(&self) {
         {
-            let mut st = self.imp().state.borrow_mut();
+            let mut st = self.state();
             if st.mode != Mode::Idle || st.transform.is_some() {
                 return;
             }
@@ -115,7 +123,7 @@ impl InkCanvas {
 
     /// Zoomed-out pictures smoothed (Lanczos3 mips, the default) or hard (centre sample).
     pub fn bench_filter(&self, smooth: bool) {
-        self.imp().state.borrow_mut().filter = if smooth { FilterMode::Smooth } else { FilterMode::Nearest };
+        self.state().filter = if smooth { FilterMode::Smooth } else { FilterMode::Nearest };
         self.queue_draw();
     }
 
@@ -127,7 +135,7 @@ impl InkCanvas {
     /// Drag the view by (dx, dy) screen pixels (a pan: any glide settles first).
     pub fn bench_pan_by(&self, dx: f64, dy: f64) {
         {
-            let mut st = self.imp().state.borrow_mut();
+            let mut st = self.state();
             st.view.settle();
             let (ox, oy) = (st.view.ox + dx, st.view.oy + dy);
             st.view.set_offset(ox, oy);
@@ -140,7 +148,7 @@ impl InkCanvas {
     /// the canvas so no brush cursor is drawn.
     pub fn bench_orient(&self, angle: f64, flip_x: bool, flip_y: bool) {
         {
-            let mut st = self.imp().state.borrow_mut();
+            let mut st = self.state();
             st.view.set_angle(angle);
             st.view.flip_x = flip_x;
             st.view.flip_y = flip_y;
@@ -152,7 +160,7 @@ impl InkCanvas {
     /// The pointer hovers at widget point (x, y) (the brush cursor follows it).
     pub fn bench_hover(&self, x: f64, y: f64) {
         {
-            let mut st = self.imp().state.borrow_mut();
+            let mut st = self.state();
             st.pointer = (x, y);
             st.inside = true;
         }
@@ -162,7 +170,7 @@ impl InkCanvas {
     /// Select a drawing tool and its size in canvas pixels.
     pub fn bench_tool(&self, tool: Tool, size_px: f64) {
         {
-            let mut st = self.imp().state.borrow_mut();
+            let mut st = self.state();
             st.tool = tool;
             st.selecting = false;
             st.picking = false;
@@ -174,12 +182,12 @@ impl InkCanvas {
 
     /// What the Blend tool does in a benchmark (not saved).
     pub fn bench_blend_kind(&self, kind: inku_brush::preset::SmudgeKind) {
-        self.imp().state.borrow_mut().settings[Tool::Blend.index()].brush.wet.kind = kind;
+        self.state().settings[Tool::Blend.index()].brush.wet.kind = kind;
     }
 
     /// Change `tool`'s brush preset for a benchmark (not saved). Returns the one it replaced.
     pub fn bench_preset(&self, tool: Tool, f: impl FnOnce(&mut inku_brush::preset::BrushPreset)) -> inku_brush::preset::BrushPreset {
-        let brush = &mut self.imp().state.borrow_mut().settings[tool.index()].brush;
+        let brush = &mut self.state().settings[tool.index()].brush;
         let before = *brush;
         f(brush);
         before
@@ -187,7 +195,7 @@ impl InkCanvas {
 
     /// Pen down at widget point (x, y).
     pub fn bench_press(&self, x: f64, y: f64, pressure: f64) {
-        self.imp().state.borrow_mut().press(1, x, y, Some(pressure), Axes::default(), false);
+        self.state().press(1, x, y, Some(pressure), Axes::default(), false);
         self.queue_draw();
     }
 
@@ -195,7 +203,7 @@ impl InkCanvas {
     pub fn bench_motion(&self, samples: &[(f64, f64, Option<f64>)]) -> u64 {
         let samples: Vec<Sample> = samples.iter().map(|&(x, y, p)| (x, y, p, Axes::default())).collect();
         let started = std::time::Instant::now();
-        self.imp().state.borrow_mut().motion(&samples);
+        self.state().motion(&samples);
         let us = started.elapsed().as_micros() as u64;
         inku_diag::perf::input_event(us);
         self.queue_draw();
@@ -205,7 +213,7 @@ impl InkCanvas {
     /// Pen up. Returns the microseconds the release (final readback + history step) took.
     pub fn bench_release(&self) -> u64 {
         let started = std::time::Instant::now();
-        let committed = self.imp().state.borrow_mut().release(1);
+        let committed = self.state().release(1);
         let us = started.elapsed().as_micros() as u64;
         self.queue_draw();
         if committed {
@@ -216,7 +224,7 @@ impl InkCanvas {
 
     /// One-line summary of document and cache memory, for the benchmark report.
     pub fn bench_memory(&self) -> String {
-        let st = self.imp().state.borrow();
+        let st = self.state_ref();
         format!("{}; {}", st.doc.memory_split(), st.tile_cache.memory_split())
     }
 }

@@ -75,6 +75,9 @@ impl State {
     /// never taken: the brush's opacity changes only when the user sets it. Off the canvas it
     /// does nothing.
     pub(super) fn pick_at(&mut self, x: f64, y: f64) -> bool {
+        // (The pixels it reads: a stroke's end being written goes in first. Elsewhere here the
+        // cursor never waits for it, as `refresh_cursor` right after the pen lifts.)
+        self.settle();
         let Some((rgb, _alpha)) = self.rgba_at(x, y) else { return false };
         self.color = rgb;
         self.picking = false;

@@ -71,12 +71,13 @@ mod pick;
 mod stack;
 mod stack_history;
 mod render_data;
+mod writes;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod stack_tests;
 
-pub use self::{history::*, lift::*, preview::*, render_data::*, snapshot::*, stack::*, tile::*};
+pub use self::{history::*, lift::*, preview::*, render_data::*, snapshot::*, stack::*, tile::*, writes::*};
 use self::{paint::*, stack_history::*};
 
 /// Counts every change to any tile's pixels (writes, undo and redo, aborted strokes, new tiles).

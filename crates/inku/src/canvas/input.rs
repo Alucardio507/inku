@@ -29,6 +29,49 @@ pub(super) struct Source {
     pub(super) eraser: bool,
 }
 
+/// A stroke's end being written on another thread (`State::release`): the layer's tiles with
+/// its last readbacks and its undo step, to be put back (`inku_doc::Doc::put_writes`).
+pub(super) struct Finishing {
+    pub(super) rx: std::sync::mpsc::Receiver<inku_doc::TileWrites>,
+}
+
+/// Run `job` on the one thread that writes strokes' ends. (One thread kept for the app's life,
+/// not one per stroke: each new thread got its own allocator arena, which kept ~80 MB more.)
+/// Without it (it could not start) the job runs here.
+fn pen_up_thread(job: Box<dyn FnOnce() + Send>) {
+    type Job = Box<dyn FnOnce() + Send>;
+    static THREAD: std::sync::OnceLock<Option<std::sync::Mutex<std::sync::mpsc::Sender<Job>>>> = std::sync::OnceLock::new();
+    let sender = THREAD.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        let started = std::thread::Builder::new().name("inku-pen-up".into()).spawn(move || {
+            for job in rx {
+                job();
+            }
+        });
+        match started {
+            Ok(_) => Some(std::sync::Mutex::new(tx)),
+            Err(e) => {
+                inku_diag::log::warn(format!("no thread for strokes' ends ({e}): written at pen-up"));
+                None
+            }
+        }
+    });
+    match sender.as_ref().and_then(|s| s.lock().ok()) {
+        Some(tx) => {
+            if let Err(std::sync::mpsc::SendError(job)) = tx.send(job) {
+                job();
+            }
+        }
+        None => job(),
+    }
+}
+
+/// Whether a stroke's end is written off the UI thread (`INKU_ASYNC_PEN_UP=0`: here, waiting).
+fn pen_up_elsewhere() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !matches!(std::env::var("INKU_ASYNC_PEN_UP").as_deref(), Ok("0") | Ok("off") | Ok("false")))
+}
+
 impl State {
     /// The brush changed size mid-stroke: the stroke takes the new style and shows it where
     /// the pointer is now, without waiting for the next movement.
@@ -68,7 +111,63 @@ impl State {
         }
     }
 
+    /// A stroke whose end is being written: take it in if it is there (never waits). True if it
+    /// was (the picture and the history changed).
+    pub(super) fn pump_finishing(&mut self) -> bool {
+        let Some(f) = self.finishing.as_ref() else { return false };
+        match f.rx.try_recv() {
+            Ok(writes) => {
+                self.finishing = None;
+                self.end_finished(Some(writes));
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.finishing = None;
+                self.end_finished(None);
+                true
+            }
+        }
+    }
+
+    /// Before anything else reads or changes the document: a stroke whose end is still being
+    /// written is waited for and taken in (a few ms at most, right after the pen lifted).
+    #[track_caller]
+    pub(super) fn settle(&mut self) {
+        self.settle_for(std::panic::Location::caller());
+    }
+
+    /// `settle`, for `by` (named in the diagnostic log when it had to wait).
+    pub(super) fn settle_for(&mut self, by: &std::panic::Location) {
+        let Some(f) = self.finishing.take() else { return };
+        let started = std::time::Instant::now();
+        let writes = f.rx.recv().ok();
+        let waited = started.elapsed();
+        if waited.as_micros() > 2000 && inku_diag::log::enabled() {
+            inku_diag::log::note(format!("waited {} ms for a stroke's end (at {}:{})", waited.as_millis(), by.file().rsplit('/').next().unwrap_or(""), by.line()));
+        }
+        self.end_finished(writes);
+    }
+
+    /// The end of a stroke written elsewhere is in (or lost, None: the stroke ends with what the
+    /// document has): it joins the document, and the stroke ends as `release` ends it.
+    fn end_finished(&mut self, writes: Option<inku_doc::TileWrites>) {
+        let committed = match writes {
+            Some(writes) => self.doc.put_writes(writes),
+            None => self.doc.end_stroke(),
+        };
+        // (After the writes, as at the end of `release`: the resident tiles and the document
+        // agree again.)
+        if VERIFY_GPU_STROKES.load(std::sync::atomic::Ordering::Relaxed) {
+            let (tiles, differing) = self.tile_cache.gpu_verify_ahead(&self.doc);
+            inku_diag::perf::gpu_stroke_verified(tiles, differing);
+        }
+        self.tile_cache.gpu_stroke_ended(&mut self.doc);
+        self.announce |= committed;
+    }
+
     pub(super) fn press(&mut self, button: u32, x: f64, y: f64, pressure: Option<f64>, axes: Axes, eraser: bool) {
+        self.settle();
         self.pointer = (x, y);
         self.inside = true;
         if self.mode != Mode::Idle {
@@ -301,7 +400,29 @@ impl State {
         }
         self.apply_gpu_stroke();
         if let Some(mut stroke) = self.stroke.take() {
-            stroke.finish(&mut self.doc);
+            if was_draw && pen_up_elsewhere() {
+                // What is still on its way is written on another thread, the stroke's undo step
+                // worked out there too; the canvas shows it from the GPU meanwhile, and takes the
+                // document in on a later frame (`pump_finishing`) or when anything needs it
+                // (`settle`). Lifting the pen after a canvas-wide stroke took ~9 ms here.
+                match (stroke.detach(&mut self.doc), self.doc.take_writes()) {
+                    (Some(job), Some(mut writes)) => {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        pen_up_thread(Box::new(move || {
+                            job(&mut writes);
+                            writes.end_stroke();
+                            let _ = tx.send(writes);
+                        }));
+                        self.finishing = Some(Finishing { rx });
+                        return false;
+                    }
+                    // (A selection clips the writes: here, as before.)
+                    (Some(job), None) => job(&mut *self.doc),
+                    (None, _) => {}
+                }
+            } else {
+                stroke.finish(&mut self.doc);
+            }
         }
         // Every readback is in the document now: it and the resident tiles agree again.
         if VERIFY_GPU_STROKES.load(std::sync::atomic::Ordering::Relaxed) {
@@ -363,7 +484,7 @@ impl State {
 impl InkCanvas {
     pub fn set_space(&self, held: bool) {
         {
-            let mut st = self.imp().state.borrow_mut();
+            let mut st = self.state();
             if st.space == held {
                 return;
             }
@@ -377,7 +498,7 @@ impl InkCanvas {
     /// (the eraser end / eraser tool fills with blank paper). One undo step.
     pub fn fill(&self) {
         let committed = {
-            let mut st = self.imp().state.borrow_mut();
+            let mut st = self.state();
             if st.mode != Mode::Idle || st.transform.is_some() || !st.inside || st.space {
                 return;
             }
@@ -418,7 +539,7 @@ impl InkCanvas {
             return; // (a benchmark's scripted gesture does not depend on window focus)
         }
         let committed = {
-            let mut st = self.imp().state.borrow_mut();
+            let mut st = self.state();
             st.right_down = false;
             st.right_picking = false;
             st.right_generation = st.right_generation.wrapping_add(1);
@@ -439,7 +560,7 @@ impl InkCanvas {
     /// Ctrl went down or up: a view drag in progress switches between moving and zooming at once.
     pub fn set_ctrl(&self, held: bool) {
         let switched = {
-            let mut st = self.imp().state.borrow_mut();
+            let mut st = self.state();
             st.ctrl != held && {
                 st.ctrl = held;
                 st.view_drag_keys_changed()
@@ -453,7 +574,7 @@ impl InkCanvas {
     /// Shift went down or up (free scaling). The scale in progress follows at once.
     pub fn set_shift(&self, held: bool) {
         {
-            let mut st = self.imp().state.borrow_mut();
+            let mut st = self.state();
             if st.shift == held {
                 return;
             }
@@ -461,7 +582,7 @@ impl InkCanvas {
             if st.view_drag_keys_changed() {
                 drop(st);
                 self.refresh_cursor();
-                st = self.imp().state.borrow_mut();
+                st = self.state();
             }
             if st.mode == Mode::Xform {
                 let (x, y) = st.pointer;
@@ -472,7 +593,7 @@ impl InkCanvas {
                 st.frame_drag(x, y); // Shift: no snapping
             }
         }
-        if self.is_transforming() || self.imp().state.borrow().mode == Mode::Frame {
+        if self.is_transforming() || self.state_ref().mode == Mode::Frame {
             self.queue_draw();
         }
     }

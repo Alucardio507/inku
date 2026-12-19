@@ -31,6 +31,14 @@ pub(crate) fn async_readback_enabled() -> bool {
     })
 }
 
+/// A stroke's results still on their way, taken from its engine when the pen lifts
+/// (`Stroke::detach`): run on any thread, it waits for them and writes them into the sink.
+pub type Detached = Box<dyn FnOnce(&mut dyn inku_doc::PixelSink) + Send>;
+
+/// An engine's readbacks taken out of it, with what decodes them: waits for each and hands its
+/// rectangles to `visit` in submit order (`collect(All)`).
+pub(crate) type Visits = Box<dyn FnOnce(&mut dyn FnMut(&IRect, &[u32], &[u32])) + Send>;
+
 /// How hard [`GpuBrushEngine::collect`] works to bring finished brush results home.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Collect {

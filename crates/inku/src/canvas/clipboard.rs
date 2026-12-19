@@ -103,7 +103,7 @@ impl InkCanvas {
             None
         };
         let Some(files) = outside else {
-            let clip = self.imp().state.borrow().clip.clone();
+            let clip = self.state_ref().clip.clone();
             match clip {
                 Some(clip) => self.start_paste(&clip, Place::AsCopied, new_layer), // right where it was copied from
                 None => self.notice("Nothing to paste yet: copy (Ctrl+C) or cut (Ctrl+X) something first"),
@@ -168,7 +168,7 @@ impl InkCanvas {
             self.commit_transform(); // finish the one in hand first
         }
         {
-            let mut st = self.imp().state.borrow_mut();
+            let mut st = self.state();
             if st.mode != Mode::Idle {
                 return;
             }

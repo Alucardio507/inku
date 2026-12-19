@@ -122,6 +122,39 @@ impl Stroke {
         }
     }
 
+    /// `finish` elsewhere: the path's last pieces are drawn, and what is still on its way from
+    /// the GPU is taken out of the engines, to be waited for and written into a sink on another
+    /// thread (`inku_doc::TileWrites`) instead of here. None if an engine could not (the device
+    /// failed): everything was written here then, as `finish` does.
+    pub fn detach(&mut self, doc: &mut Doc) -> Option<crate::readback::Detached> {
+        self.end_path(doc);
+        let mut parts: Vec<crate::readback::Detached> = Vec::with_capacity(self.engines.len());
+        let mut here = false;
+        for e in &mut self.engines {
+            match e.detach() {
+                Some(part) if !here => parts.push(part),
+                Some(part) => part(doc),
+                None => {
+                    // (In order: what earlier engines handed over goes in first, as `finish`
+                    // would write it, and the rest of the stroke here too.)
+                    for part in parts.drain(..) {
+                        part(doc);
+                    }
+                    e.collect(doc, Collect::All);
+                    here = true;
+                }
+            }
+        }
+        if here {
+            return None;
+        }
+        Some(Box::new(move |sink: &mut dyn inku_doc::PixelSink| {
+            for part in parts {
+                part(sink);
+            }
+        }))
+    }
+
     /// The pen has lifted: draw what the path still owes (the stabiliser catching up, the last
     /// curve piece). `finish` does it too; calling it first lets the caller take the GPU results
     /// of those last pieces like any others. Calling it again draws nothing.

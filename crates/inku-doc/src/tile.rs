@@ -239,7 +239,27 @@ pub(super) fn mark_render(render: &mut [RenderMeta], tw: i32, th: i32, idx: usiz
     if local.x1 <= local.x0 || local.y1 <= local.y0 {
         return;
     }
-    let revision = bump_pixel_gen();
+    mark_render_as(render, tw, th, idx, local, bump_pixel_gen());
+}
+
+/// `mark_render` with a given revision (one for many marks at once).
+pub(super) fn mark_render_as(render: &mut [RenderMeta], tw: i32, th: i32, idx: usize, local: IRect, revision: u64) {
+    render_marks(tw, th, idx, local, |picture, r, own| {
+        let m = &mut render[picture];
+        m.revision = revision;
+        m.damage = m.damage.union(r);
+        if own {
+            m.own = revision;
+        }
+    });
+}
+
+/// The pictures a change of tile `idx` inside `local` shows in: `mark(picture, the damage in
+/// it, whether it is the tile's own)`, its own and every neighbour's whose border shows it.
+pub(super) fn render_marks(tw: i32, th: i32, idx: usize, local: IRect, mut mark: impl FnMut(usize, IRect, bool)) {
+    if local.x1 <= local.x0 || local.y1 <= local.y0 {
+        return;
+    }
     let (tx, ty) = (idx as i32 % tw, idx as i32 / tw);
     let (cx0, cy0) = (tx * TILE + local.x0, ty * TILE + local.y0);
     let (cx1, cy1) = (tx * TILE + local.x1, ty * TILE + local.y1);
@@ -251,12 +271,7 @@ pub(super) fn mark_render(render: &mut [RenderMeta], tw: i32, th: i32, idx: usiz
             if r.x1 <= r.x0 || r.y1 <= r.y0 {
                 continue;
             }
-            let m = &mut render[(ny * tw + nx) as usize];
-            m.revision = revision;
-            m.damage = m.damage.union(r);
-            if (nx, ny) == (tx, ty) {
-                m.own = revision;
-            }
+            mark((ny * tw + nx) as usize, r, (nx, ny) == (tx, ty));
         }
     }
 }

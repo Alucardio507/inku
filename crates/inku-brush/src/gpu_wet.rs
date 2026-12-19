@@ -762,18 +762,22 @@ impl SmudgeGpu {
         if self.dirty.due(mode == Collect::All) {
             self.read_back()?;
         }
-        self.readbacks.collect(&self.ctx, mode, |view, rects| {
-            let words: &[u32] = bytemuck::cast_slice(view);
-            let px_words: usize = rects.iter().map(|r| (r.x1 - r.x0) as usize * (r.y1 - r.y0) as usize).sum();
-            let (mut px_at, mut span_at) = (0, px_words);
-            for rect in rects {
-                let (w, h) = ((rect.x1 - rect.x0) as usize, (rect.y1 - rect.y0) as usize);
-                visit(rect, &words[px_at..px_at + w * h], &words[span_at..span_at + h * 2]);
-                px_at += w * h;
-                span_at += h * 2;
+        self.readbacks.collect(&self.ctx, mode, |view, rects| visit_gathered(view, rects, visit))
+    }
+
+    /// The stroke ended: what changed since the last readback is gathered (`read_back`) and the
+    /// readbacks are taken out, to be waited for and written elsewhere (`collect(All)` there).
+    pub(crate) fn detach(&mut self) -> Result<crate::readback::Visits, ()> {
+        if self.dirty.due(true) {
+            self.read_back()?;
+        }
+        let ctx = self.ctx.clone();
+        let mut readbacks = std::mem::replace(&mut self.readbacks, Readbacks::new("inku blend readback"));
+        Ok(Box::new(move |visit| {
+            if readbacks.collect(&ctx, Collect::All, |view, rects| visit_gathered(view, rects, visit)).is_err() {
+                inku_diag::log::warn("GPU blend results were lost; part of this stroke may be missing");
             }
-            Ok(())
-        })
+        }))
     }
 
     /// Keep (or stop keeping) a GPU-side copy of each submit's results (see `capture`).
@@ -788,4 +792,18 @@ impl SmudgeGpu {
     pub(crate) fn take_outputs(&mut self) -> Vec<BrushOutput> {
         std::mem::take(&mut self.outputs)
     }
+}
+
+/// One finished readback to `visit`: each gathered rectangle, its pixels and its spans.
+fn visit_gathered(view: &[u8], rects: &[IRect], visit: &mut dyn FnMut(&IRect, &[u32], &[u32])) -> Result<(), ()> {
+    let words: &[u32] = bytemuck::cast_slice(view);
+    let px_words: usize = rects.iter().map(|r| (r.x1 - r.x0) as usize * (r.y1 - r.y0) as usize).sum();
+    let (mut px_at, mut span_at) = (0, px_words);
+    for rect in rects {
+        let (w, h) = ((rect.x1 - rect.x0) as usize, (rect.y1 - rect.y0) as usize);
+        visit(rect, &words[px_at..px_at + w * h], &words[span_at..span_at + h * 2]);
+        px_at += w * h;
+        span_at += h * 2;
+    }
+    Ok(())
 }

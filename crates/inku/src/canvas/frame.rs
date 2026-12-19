@@ -382,7 +382,7 @@ impl InkCanvas {
     /// dragged to resize it. A resize being dragged carries on until it is let go.
     pub fn set_frame_view(&self, held: bool) {
         {
-            let mut st = self.imp().state.borrow_mut();
+            let mut st = self.state();
             if st.frame_view.held == held {
                 return;
             }
@@ -396,7 +396,7 @@ impl InkCanvas {
     /// Esc during a canvas resize drag: the canvas stays as it was. False if none is running.
     pub fn cancel_frame(&self) -> bool {
         {
-            let mut st = self.imp().state.borrow_mut();
+            let mut st = self.state();
             if st.mode != Mode::Frame {
                 return false;
             }

@@ -357,6 +357,16 @@ impl Engine for Dabs {
         self.gpu.as_ref().is_some_and(|g| g.in_flight() > 0)
     }
 
+    fn detach(&mut self) -> Option<crate::readback::Detached> {
+        let Some(engine) = self.gpu.as_mut() else { return Some(Box::new(|_| {})) };
+        let visits = engine.detach().ok()?;
+        Some(Box::new(move |sink: &mut dyn inku_doc::PixelSink| {
+            visits(&mut |rect, painted, spans| {
+                gpu::write_back_spans(sink, rect, painted, spans);
+            })
+        }))
+    }
+
     fn set_capture(&mut self, on: bool) {
         self.gpu_capture = on;
         if let Some(engine) = self.gpu.as_mut() {
@@ -380,4 +390,4 @@ impl Engine for Dabs {
 
 mod gpu;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -503,7 +503,7 @@ impl InkCanvas {
     pub fn copy_selection(&self, cut: bool) {
         let mut shared = None; // the picture for the system clipboard (set outside the borrow)
         let changed = {
-            let mut st = self.imp().state.borrow_mut();
+            let mut st = self.state();
             if st.mode != Mode::Idle {
                 return;
             }
@@ -554,7 +554,7 @@ impl InkCanvas {
     /// Ctrl+T: pick up the selection, or with none everything drawn, and start transforming it.
     pub fn begin_transform(&self) {
         {
-            let mut st = self.imp().state.borrow_mut();
+            let mut st = self.state();
             if st.mode != Mode::Idle || st.transform.is_some() {
                 return;
             }
@@ -567,7 +567,7 @@ impl InkCanvas {
     /// running, so the key is not ours.
     pub fn commit_transform(&self) -> bool {
         let changed = {
-            let mut st = self.imp().state.borrow_mut();
+            let mut st = self.state();
             if st.transform.is_none() {
                 return false;
             }
@@ -593,7 +593,7 @@ impl InkCanvas {
     /// Escape: throw the transform away; the drawing is exactly as it was before Ctrl+T.
     pub fn cancel_transform(&self) -> bool {
         {
-            let mut st = self.imp().state.borrow_mut();
+            let mut st = self.state();
             if st.transform.is_none() {
                 return false;
             }
@@ -614,14 +614,14 @@ impl InkCanvas {
     }
 
     pub fn is_transforming(&self) -> bool {
-        self.imp().state.borrow().transform.is_some()
+        self.state_ref().transform.is_some()
     }
 
     /// Undo / redo while transforming walk the saved positions. True if the tool is running
     /// (then the document's own history is not touched).
     pub(super) fn step_transform(&self, forward: bool) -> bool {
         {
-            let mut guard = self.imp().state.borrow_mut();
+            let mut guard = self.state();
             let st: &mut State = &mut guard;
             let Some(t) = st.transform.as_mut() else { return false };
             if st.mode == Mode::Xform {

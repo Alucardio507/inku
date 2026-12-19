@@ -5,22 +5,22 @@ use super::*;
 impl InkCanvas {
     /// Current layer stack, in bottom-to-top order.
     pub fn layers(&self) -> Vec<LayerInfo> {
-        self.imp().state.borrow().doc.layers()
+        self.state_ref().doc.layers()
     }
 
     /// Cheap revision token for an individual cropped layer preview.
     pub fn layer_preview_stamp(&self, index: usize) -> Option<u64> {
-        self.imp().state.borrow().doc.layer_preview_stamp(index)
+        self.state_ref().doc.layer_preview_stamp(index)
     }
 
     /// Premultiplied RGBA thumbnail cropped to the non-transparent bounds of one layer.
     pub fn layer_preview(&self, index: usize, max_w: u32, max_h: u32) -> Option<(u32, u32, Vec<u8>)> {
-        self.imp().state.borrow().doc.layer_thumbnail(index, max_w, max_h)
+        self.state_ref().doc.layer_thumbnail(index, max_w, max_h)
     }
 
     /// Revision token for the whole-canvas navigator thumbnail.
     pub fn navigator_preview_stamp(&self) -> u64 {
-        self.imp().state.borrow().doc.composite_stamp()
+        self.state_ref().doc.composite_stamp()
     }
 
     /// The visible composite, sampled into a small image while preserving the document's aspect ratio.
@@ -29,7 +29,7 @@ impl InkCanvas {
         if max_w == 0 || max_h == 0 {
             return None;
         }
-        let st = self.imp().state.borrow();
+        let st = self.state_ref();
         let (cw, ch) = (st.doc.width().max(1) as f64, st.doc.height().max(1) as f64);
         let scale = (max_w as f64 / cw).min(max_h as f64 / ch);
         let out_w = ((cw * scale).round() as u32).clamp(1, max_w);
@@ -44,7 +44,7 @@ impl InkCanvas {
     /// mirrored view is represented by its clipped axis-aligned bounds, which is enough to show
     /// where the viewport sits in the navigator.
     pub fn navigator_viewport(&self) -> Option<(f64, f64, f64, f64)> {
-        let st = self.imp().state.borrow();
+        let st = self.state_ref();
         let (cw, ch) = (st.doc.width() as f64, st.doc.height() as f64);
         if cw <= 0.0 || ch <= 0.0 {
             return None;
@@ -73,7 +73,7 @@ impl InkCanvas {
 
     pub fn add_layer(&self) {
         {
-            let mut st = self.imp().state.borrow_mut();
+            let mut st = self.state();
             if st.mode != Mode::Idle || st.transform.is_some() {
                 return; // the layer being drawn on must not change under a stroke or a transform
             }
@@ -89,7 +89,7 @@ impl InkCanvas {
     /// A copy of a layer, right above it, selected; of every picked layer if it is picked.
     pub fn duplicate_layer(&self, index: usize) {
         {
-            let mut st = self.imp().state.borrow_mut();
+            let mut st = self.state();
             if st.mode != Mode::Idle || st.transform.is_some() {
                 return; // the layer being drawn on must not change under a stroke or a transform
             }
@@ -107,7 +107,7 @@ impl InkCanvas {
 
     pub fn select_layer(&self, index: usize) {
         let changed = {
-            let mut st = self.imp().state.borrow_mut();
+            let mut st = self.state();
             if st.mode != Mode::Idle || st.transform.is_some() {
                 false
             } else if st.doc.select_layer(index) {
@@ -128,14 +128,14 @@ impl InkCanvas {
 
     /// How many layers the layer list's operations on the row at `index` act on (see `LayerStack::targets`).
     pub fn layer_targets(&self, index: usize) -> usize {
-        self.imp().state.borrow().doc.targets(index).len()
+        self.state_ref().doc.targets(index).len()
     }
 
     /// Ctrl+click on a layer row: pick it too, or let it go (`range`, Shift+click: pick the run
     /// from the selected layer to it). See `LayerStack::pick_layer`.
     pub fn pick_layer(&self, index: usize, range: bool) {
         let changed = {
-            let mut st = self.imp().state.borrow_mut();
+            let mut st = self.state();
             if st.mode != Mode::Idle || st.transform.is_some() {
                 false
             } else if if range { st.doc.pick_range(index) } else { st.doc.pick_layer(index) } {
@@ -157,7 +157,7 @@ impl InkCanvas {
     /// Select a layer without letting the other picked layers go (`LayerStack::focus_layer`).
     pub fn focus_layer(&self, index: usize) {
         let changed = {
-            let mut st = self.imp().state.borrow_mut();
+            let mut st = self.state();
             if st.mode != Mode::Idle || st.transform.is_some() {
                 false
             } else if st.doc.focus_layer(index) {
@@ -179,7 +179,7 @@ impl InkCanvas {
     /// Show or hide a layer, or every picked layer if it is picked.
     pub fn set_layer_visible(&self, index: usize, visible: bool) {
         let changed = {
-            let mut st = self.imp().state.borrow_mut();
+            let mut st = self.state();
             let targets = st.doc.targets(index);
             st.doc.set_layers_visible(&targets, visible)
         };
@@ -192,7 +192,7 @@ impl InkCanvas {
 
     /// Drag a layer row to `to`; a picked row takes every picked layer along (`LayerStack::move_picked`).
     pub fn move_layer(&self, from: usize, to: usize) {
-        if self.imp().state.borrow_mut().doc.move_picked(from, to) {
+        if self.state().doc.move_picked(from, to) {
             self.queue_draw();
             self.notify_changed();
             self.notify_tool_changed();
@@ -201,7 +201,7 @@ impl InkCanvas {
 
     pub fn delete_layer(&self, index: usize) {
         let deleted = {
-            let mut st = self.imp().state.borrow_mut();
+            let mut st = self.state();
             if st.mode != Mode::Idle || st.transform.is_some() {
                 false
             } else if let targets = st.doc.targets(index)
@@ -223,7 +223,7 @@ impl InkCanvas {
     /// and every layer below it into one (`LayerStack::merge_all_down`).
     pub fn merge_layer_down(&self, index: usize, all: bool) {
         let merged = {
-            let mut st = self.imp().state.borrow_mut();
+            let mut st = self.state();
             if st.mode != Mode::Idle || st.transform.is_some() {
                 return; // the layer being drawn on must not change under a stroke or a transform
             }
@@ -250,7 +250,7 @@ impl InkCanvas {
     /// Merge every picked layer into one (see `LayerStack::merge_layers`).
     pub fn merge_picked_layers(&self) {
         let merged = {
-            let mut st = self.imp().state.borrow_mut();
+            let mut st = self.state();
             if st.mode != Mode::Idle || st.transform.is_some() {
                 return; // the layer being drawn on must not change under a stroke or a transform
             }
@@ -276,11 +276,11 @@ impl InkCanvas {
 
     /// A layer drag or rename is over: the next one is its own undo step.
     pub fn seal_layer_edit(&self) {
-        self.imp().state.borrow_mut().doc.seal_layer_edit();
+        self.state().doc.seal_layer_edit();
     }
 
     pub fn rename_layer(&self, index: usize, name: &str) {
-        if self.imp().state.borrow_mut().doc.rename_layer(index, name) {
+        if self.state().doc.rename_layer(index, name) {
             self.queue_draw();
             self.notify_changed();
             self.notify_tool_changed();
@@ -289,11 +289,11 @@ impl InkCanvas {
 
     /// Invert a layer's colours, or every picked layer's if it is picked.
     pub fn invert_layer(&self, index: usize) {
-        let targets = self.imp().state.borrow().doc.targets(index);
+        let targets = self.state_ref().doc.targets(index);
         if targets.iter().any(|&i| self.refuse_hidden(i)) {
             return;
         }
-        if self.imp().state.borrow_mut().doc.invert_layers(&targets) {
+        if self.state().doc.invert_layers(&targets) {
             self.queue_draw();
             self.notify_changed();
             self.notify_tool_changed();
@@ -303,12 +303,12 @@ impl InkCanvas {
     /// Paint the whole layer in the current colour, each pixel keeping its own opacity.
     /// (Every picked layer if it is picked.)
     pub fn recolor_layer(&self, index: usize) {
-        let targets = self.imp().state.borrow().doc.targets(index);
+        let targets = self.state_ref().doc.targets(index);
         if targets.iter().any(|&i| self.refuse_hidden(i)) {
             return;
         }
         let changed = {
-            let mut st = self.imp().state.borrow_mut();
+            let mut st = self.state();
             let rgb = st.color;
             st.doc.recolor_layers(&targets, rgb)
         };

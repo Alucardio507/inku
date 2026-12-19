@@ -70,21 +70,17 @@ pub(super) fn pickup_interval(size: i32, length: f64, spacing: f64) -> f64 {
 
 /// Write the GPU Blend results of one gathered rectangle into the document: per row, the span
 /// `[~min_x, max_x + 1]` (canvas x; 0 = nothing changed) of the row-major pixels `px`.
-pub(super) fn write_spans(doc: &mut Doc, rect: &IRect, px: &[u32], spans: &[u32]) {
-    let bw = (rect.x1 - rect.x0) as usize;
-    for ry in 0..(rect.y1 - rect.y0) as usize {
-        let (lo, hi) = (spans[ry * 2], spans[ry * 2 + 1]);
-        if lo == 0 || hi == 0 {
-            continue;
-        }
-        // (Clipped: a readback's rows can have changed in other tiles of that row too.)
-        let (xa, xb) = (((u32::MAX - lo) as i32).max(rect.x0), (hi as i32).min(rect.x1));
-        if xb <= xa {
-            continue;
-        }
-        let from = ry * bw + (xa - rect.x0) as usize;
-        doc.write_row(rect.y0 + ry as i32, xa, &px[from..from + (xb - xa) as usize]);
-    }
+pub(super) fn write_spans(doc: &mut dyn inku_doc::PixelSink, rect: &IRect, px: &[u32], spans: &[u32]) {
+    // (Clipped to the rectangle by `write_spans`: a readback's rows can have changed in other
+    // tiles of that row too.)
+    let rows: Vec<(i32, i32)> = spans
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .take((rect.y1 - rect.y0).max(0) as usize)
+        .map(|&[lo, hi]| if lo == 0 || hi == 0 { (0, 0) } else { ((u32::MAX - lo) as i32, hi as i32) })
+        .collect();
+    doc.write_spans(*rect, px, &rows);
 }
 
 impl Smudge {

@@ -1318,3 +1318,129 @@ fn undo_steps_are_packed_and_unpack_exactly() {
     assert!(doc.redo() && doc.redo());
     assert_eq!(doc.read_pixels(), after);
 }
+
+/// `write_spans` (a brush readback, tile by tile) leaves the same pixels, the same undo step and
+/// the same render damage as writing its rows one by one.
+#[test]
+fn spans_write_like_rows_one_by_one() {
+    let (w, h) = (700, 600);
+    let rect = IRect { x0: 37, y0: 20, x1: 650, y1: 590 };
+    let bw = (rect.x1 - rect.x0) as usize;
+    let px: Vec<u32> = (0..bw * (rect.y1 - rect.y0) as usize).map(|i| inku_core::pixel::pixel((i % 251) as u8, (i / 997) as u8, 40, 255)).collect();
+    // Spans of every shape: empty rows, single pixels, across tile borders, past the rectangle.
+    let spans: Vec<(i32, i32)> = (0..(rect.y1 - rect.y0))
+        .map(|ry| match ry % 7 {
+            0 => (0, 0),
+            1 => (rect.x0 + ry, rect.x0 + ry + 1),
+            2 => (rect.x0, rect.x1),
+            3 => (250, 270),
+            4 => (rect.x0 - 30, 300),
+            5 => (600, rect.x1 + 40),
+            _ => (rect.x0 + (ry * 13) % 500, rect.x0 + (ry * 13) % 500 + 90),
+        })
+        .collect();
+    let base = |doc: &mut Doc| {
+        doc.begin_stroke();
+        doc.fill_rect(IRect { x0: 0, y0: 0, x1: 300, y1: 300 }, INK);
+        assert!(doc.end_stroke());
+    };
+    let (mut by_rows, mut by_spans) = (Doc::new(w, h), Doc::new(w, h));
+    base(&mut by_rows);
+    base(&mut by_spans);
+    by_rows.begin_stroke();
+    for (ry, &(xa, xb)) in spans.iter().enumerate() {
+        let (xa, xb) = (xa.max(rect.x0), xb.min(rect.x1));
+        if xa < xb {
+            let from = ry * bw + (xa - rect.x0) as usize;
+            by_rows.write_row(rect.y0 + ry as i32, xa, &px[from..from + (xb - xa) as usize]);
+        }
+    }
+    by_spans.begin_stroke();
+    by_spans.write_spans(rect, &px, &spans);
+    let damage = |doc: &Doc| doc.render.iter().map(|m| m.damage).collect::<Vec<_>>();
+    assert_eq!(damage(&by_rows), damage(&by_spans));
+    assert!(by_rows.end_stroke() && by_spans.end_stroke());
+    assert_eq!(by_rows.read_pixels(), by_spans.read_pixels());
+    assert!(by_rows.undo() && by_spans.undo());
+    assert_eq!(by_rows.read_pixels(), by_spans.read_pixels());
+    assert!(by_rows.redo() && by_spans.redo());
+    assert_eq!(by_rows.read_pixels(), by_spans.read_pixels());
+}
+
+/// A readback that covers whole tiles (written into fresh buffers, not copies) undoes and redoes
+/// exactly, through `write_rect` and `write_spans` alike.
+#[test]
+fn whole_tile_writes_undo_exactly() {
+    let rect = IRect { x0: 0, y0: 0, x1: 768, y1: 512 };
+    let px: Vec<u32> = (0..768 * 512).map(|i| inku_core::pixel::pixel((i % 253) as u8, 7, (i / 3001) as u8, 255)).collect();
+    for spans in [false, true] {
+        let mut doc = Doc::new(900, 600);
+        doc.begin_stroke();
+        doc.fill_rect(IRect { x0: 100, y0: 100, x1: 850, y1: 500 }, INK);
+        assert!(doc.end_stroke());
+        let before = doc.read_pixels();
+        doc.begin_stroke();
+        if spans {
+            doc.write_spans(rect, &px, &vec![(rect.x0, rect.x1); 512]);
+        } else {
+            doc.write_rect(rect, &px);
+        }
+        assert!(doc.end_stroke());
+        let after = doc.read_pixels();
+        assert_eq!(doc.pixel_at(300, 300), px[300 * 768 + 300]);
+        assert_eq!(doc.pixel_at(800, 300), INK, "outside the write");
+        assert!(doc.undo());
+        assert_eq!(doc.read_pixels(), before);
+        assert!(doc.redo());
+        assert_eq!(doc.read_pixels(), after);
+    }
+}
+
+/// The end of a stroke written elsewhere (`TileWrites`, on another thread, with its undo patches
+/// worked out there) and put back gives the document, the damage and the undo step that writing
+/// it here does: over tiles the stroke touched before, untouched ones, blank ones, whole tiles.
+#[test]
+fn writes_made_elsewhere_end_the_stroke_like_writes_here() {
+    let (w, h) = (900, 700);
+    let rect = IRect { x0: 0, y0: 0, x1: 768, y1: 512 };
+    let px: Vec<u32> = (0..768 * 512).map(|i| inku_core::pixel::pixel((i % 253) as u8, (i / 4099) as u8, 3, 255)).collect();
+    let spans: Vec<(i32, i32)> = (0..512).map(|y| if y % 5 == 0 { (0, 0) } else { (y / 2, 768 - y / 3) }).collect();
+    let start = |doc: &mut Doc| {
+        doc.begin_stroke();
+        doc.fill_rect(IRect { x0: 100, y0: 100, x1: 850, y1: 650 }, INK);
+        assert!(doc.end_stroke());
+        doc.begin_stroke();
+        // Earlier in the stroke (written here, as mid-stroke readbacks are).
+        doc.fill_rect(IRect { x0: 200, y0: 300, x1: 600, y1: 690 }, 0x8040_2010);
+    };
+    let (mut here, mut elsewhere) = (Doc::new(w, h), Doc::new(w, h));
+    start(&mut here);
+    start(&mut elsewhere);
+    here.write_rect(IRect { x0: 0, y0: 0, x1: 256, y1: 256 }, &px[..256 * 256]);
+    here.write_spans(rect, &px, &spans);
+    let damage = |doc: &Doc| doc.render.iter().map(|m| m.damage).collect::<Vec<_>>();
+    let mut writes = elsewhere.take_writes().expect("in a stroke, no selection");
+    let mut writes = std::thread::spawn(move || {
+        writes.write_rect(IRect { x0: 0, y0: 0, x1: 256, y1: 256 }, &px[..256 * 256]);
+        writes.write_spans(rect, &px, &spans);
+        writes.end_stroke();
+        writes
+    })
+    .join()
+    .unwrap();
+    let _ = &mut writes;
+    let here_damage = damage(&here);
+    assert!(here.end_stroke());
+    assert!(elsewhere.put_writes(writes));
+    assert_eq!(damage(&elsewhere), here_damage);
+    assert_eq!(elsewhere.read_pixels(), here.read_pixels());
+    assert_eq!(elsewhere.undo_bytes, here.undo_bytes);
+    for _ in 0..2 {
+        assert!(here.undo() && elsewhere.undo());
+        assert_eq!(elsewhere.read_pixels(), here.read_pixels());
+    }
+    for _ in 0..2 {
+        assert!(here.redo() && elsewhere.redo());
+        assert_eq!(elsewhere.read_pixels(), here.read_pixels());
+    }
+}

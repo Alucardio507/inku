@@ -332,7 +332,7 @@ impl InkCanvas {
     /// Ctrl or Alt went up: a brush resize in progress ends (the button may still be down).
     pub fn end_resize(&self) {
         let ended = {
-            let mut st = self.imp().state.borrow_mut();
+            let mut st = self.state();
             if st.mode != Mode::Resize {
                 false
             } else {
@@ -353,7 +353,7 @@ impl InkCanvas {
     /// is no gap or discontinuity at the point where the wheel was used.
     pub(super) fn resize_brush(&self, notches: f64) {
         {
-            let mut st = self.imp().state.borrow_mut();
+            let mut st = self.state();
             if st.transform.is_some() || !matches!(st.mode, Mode::Idle | Mode::Draw) {
                 return;
             }
@@ -371,7 +371,7 @@ impl InkCanvas {
     /// `[` / `]` (hold to keep going): one step smaller / bigger, at least one pixel.
     pub fn nudge_brush(&self, bigger: bool) {
         {
-            let mut st = self.imp().state.borrow_mut();
+            let mut st = self.state();
             if st.mode == Mode::Draw {
                 return;
             }

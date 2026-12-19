@@ -485,7 +485,7 @@ impl InkCanvas {
     /// G: switch to the selection (lasso) tool, or back to drawing.
     pub fn toggle_lasso(&self) {
         {
-            let mut st = self.imp().state.borrow_mut();
+            let mut st = self.state();
             if st.mode != Mode::Idle || st.transform.is_some() {
                 return;
             }
@@ -501,7 +501,7 @@ impl InkCanvas {
     /// Ctrl+A (any tool): select the whole canvas.
     pub fn select_all(&self) {
         {
-            let mut st = self.imp().state.borrow_mut();
+            let mut st = self.state();
             if st.mode != Mode::Idle || st.transform.is_some() {
                 return;
             }
@@ -513,7 +513,7 @@ impl InkCanvas {
     /// Ctrl+D (any tool): drop the selection; painting works everywhere again.
     pub fn deselect(&self) {
         {
-            let mut st = self.imp().state.borrow_mut();
+            let mut st = self.state();
             if st.mode != Mode::Idle || st.transform.is_some() {
                 return;
             }
@@ -525,12 +525,12 @@ impl InkCanvas {
     /// Select what is drawn on a layer, or on every picked layer if it is picked.
     pub fn layer_alpha_to_selection(&self, index: usize) {
         let changed = {
-            let mut st = self.imp().state.borrow_mut();
+            let mut st = self.state();
             let targets = st.doc.targets(index);
             st.doc.layers_alpha_to_selection(&targets)
         };
         if changed {
-            self.imp().state.borrow_mut().sel_cache = None;
+            self.state().sel_cache = None;
             self.queue_draw();
             self.notify_tool_changed();
         }

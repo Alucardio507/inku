@@ -899,14 +899,37 @@ impl GpuBrushEngine {
         if self.dirty.due(mode == Collect::All) {
             self.resolve()?;
         }
-        let queue = &self.context.queue;
-        self.readbacks.collect(&self.context, mode, |view, entry| {
+        let period = self.context.queue.get_timestamp_period();
+        self.readbacks.collect(&self.context, mode, |view, entry| visit_submitted(view, entry, period, visit))
+    }
+
+    /// The stroke ended: what is still on the device is read back (`resolve`) and the readbacks
+    /// are taken out, to be waited for and written elsewhere (`collect(All)` there).
+    pub(crate) fn detach(&mut self) -> Result<crate::readback::Visits, ()> {
+        if self.dirty.due(true) {
+            self.resolve()?;
+        }
+        let context = self.context.clone();
+        let period = context.queue.get_timestamp_period();
+        let mut readbacks = std::mem::replace(&mut self.readbacks, Readbacks::new("inku GPU brush readback"));
+        Ok(Box::new(move |visit| {
+            if readbacks.collect(&context, Collect::All, |view, entry| visit_submitted(view, entry, period, visit)).is_err() {
+                inku_diag::log::warn("GPU brush results were lost; part of this stroke may be missing");
+            }
+        }))
+    }
+}
+
+/// One finished submit's results to `visit`: each chunk's rectangle, painted pixels and spans.
+fn visit_submitted(view: &[u8], entry: &Submitted, period: f32, visit: &mut dyn FnMut(&IRect, &[u32], &[u32])) -> Result<(), ()> {
+    {
+        {
             if entry.stamps {
                 let at = (entry.painted_bytes + entry.span_bytes) as usize;
                 let stamp = |offset: usize| u64::from_le_bytes(view[at + offset..at + offset + 8].try_into().unwrap_or([0u8; 8]));
                 let (begin, end) = (stamp(0), stamp(8));
                 if end > begin {
-                    inku_diag::perf::gpu_exec_ns(((end - begin) as f64 * queue.get_timestamp_period() as f64) as u64);
+                    inku_diag::perf::gpu_exec_ns(((end - begin) as f64 * period as f64) as u64);
                 }
             }
             let words: &[u32] = bytemuck::cast_slice(&view[..(entry.painted_bytes + entry.span_bytes) as usize]);
@@ -926,7 +949,7 @@ impl GpuBrushEngine {
                 visit(rect, painted, spans);
             }
             Ok(())
-        })
+        }
     }
 }
 

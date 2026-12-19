@@ -13,7 +13,7 @@ Every hand-written line must change what an agent does; keep each short. No note
 - WGSL and CSS live in `.wgsl` / `.css` files beside the module that loads them (`gpu_fx/*.wgsl` for `gpu_fx/mod.rs`), via `include_str!`; WGSL fragments are concatenated, so each ends with a newline.
 - Build/test: `cargo build`, `cargo test`, `cargo clippy --all-targets` (kept at 0 warnings; dev is opt-level 3). While working in one crate: `cargo test -p inku-brush` (faster). Needs GTK >= 4.16 + libjxl and the Nix dev shell (`flake.nix`; it puts the Vulkan loader on the library path for the GPU tests).
 - GPU references, after an intended pixel change: brushes: `INKU_GOLDEN_PNG=dir` writes the pictures to review, then `INKU_BLESS=1 cargo test -p inku-brush golden` re-records (exact on the recording GPU, ±3 levels elsewhere). Effects: `INKU_BLESS=1 cargo test -p inku-fx golden` (hashes only; float cases unchecked on other GPUs). Other test flags: `INKU_SHOWCASE=out.png` (ignored wet showcase test).
-- Runtime env (0 = off): `INKU_GPU_CANVAS=0` no GPU compositor, `INKU_GPU_STROKES=0` strokes shown via readback, `INKU_GPU_FENCE=0` no dmabuf fence, `INKU_BRUSH_SYNC=1` blocking brush readback, `INKU_FULL_RESIDENCY=0` tiled residency only, `INKU_SHOW_BRUSH_EDITOR=pen:tip` opens the brush editor (tool:page). `INKU_GPU_LOSE=secs` destroys the GPU device then (tries the device-loss recovery). `INKU_FREE_FRAMES=0` frames paced by the compositor (GTK vsync) instead of `app/pacing.rs`. `INKU_GPU_EFFECTS=0` effect previews worked out on the CPU's pixels (not from the GPU canvas's tiles).
+- Runtime env (0 = off): `INKU_GPU_CANVAS=0` no GPU compositor, `INKU_GPU_STROKES=0` strokes shown via readback, `INKU_GPU_FENCE=0` no dmabuf fence, `INKU_BRUSH_SYNC=1` blocking brush readback, `INKU_FULL_RESIDENCY=0` tiled residency only, `INKU_SHOW_BRUSH_EDITOR=pen:tip` opens the brush editor (tool:page). `INKU_GPU_LOSE=secs` destroys the GPU device then (tries the device-loss recovery). `INKU_FREE_FRAMES=0` frames paced by the compositor (GTK vsync) instead of `app/pacing.rs`. `INKU_GPU_EFFECTS=0` effect previews worked out on the CPU's pixels (not from the GPU canvas's tiles). `INKU_ASYNC_PEN_UP=0` a stroke's end written into the document at pen-up (not on a thread, taken in a frame later).
 - Perf/rendering changes: `scripts/bench.sh -b HEAD [scenarios]` (A/B vs HEAD: 3 interleaved pinned runs a side; `-U` capped+uncapped, `-B 'K=V'` A/B an env flag, `-p` plan, `-l` list, `-h` all). Capped runs are paced by the app at `-c HZ` (default 240), offscreen at a fixed window size, so any screen gives the same numbers (capped A/Bs and `-i` need a base that has them). Prints only the verdict; the rest stays in its session dir (`results.tsv`, `compare.tsv`, `frames/`, shot diffs): grep it, never cat. Details: `head -80 crates/inku/src/bench/mod.rs`.
 - Release: `scripts/release.sh [patch|minor|major|X.Y.Z]` bumps, tags, pushes; CI (`.github/workflows/release.yml`) builds `.#unwrapped`, publishes, writes `release.json`. Never edit `release.json` by hand. Flake builds see only git-tracked files: `git add` new ones.
 - GPU submits go through `GpuContext::submit(label, …)` / `submit_with` (never `queue.submit`): the flight recorder names what hung.
@@ -45,7 +45,7 @@ brushmenu/presets.rs ~300L The preset chooser in the editor's header: a button n
 brushmenu/stroke.rs ~100L The Stroke page: how the stroke follows the pen (`brush::path`)
 brushmenu/tip.rs ~300L The Tip page: the footprint (the analytic shape or an image, each shown
 brushmenu/widgets.rs ~350L The brush editor's own widgets: a slider with two thumbs (`Range`)
-canvas/bench_hooks.rs ~200L Hooks the scripted benchmark (`crate::bench`) drives the canvas through
+canvas/bench_hooks.rs ~250L Hooks the scripted benchmark (`crate::bench`) drives the canvas through
 canvas/camera.rs ~100L Moving the view: zoom, roll, flip, reset and fit
 canvas/clipboard.rs ~250L Paste and pictures from outside: Ctrl+V pastes inku's own copy, or what
 canvas/cursor.rs ~750L The brush cursor, the tool tag beside it, and the eyedropper (its loupe
@@ -54,7 +54,7 @@ canvas/draw.rs ~200L Drawing helpers shared by the canvas overlays: lines, cards
 canvas/effect.rs ~350L A layer effect on the canvas: its live preview, the centre handle
 canvas/frame.rs ~450L The canvas frame (hold F): drag the canvas edges to crop or extend
 canvas/imp.rs ~650L The GObject side of the canvas widget: its callbacks, the snapshot
-canvas/input.rs ~500L Pointer input: press, motion and release of pen, mouse
+canvas/input.rs ~600L Pointer input: press, motion and release of pen, mouse
 canvas/layers.rs ~350L Layer operations and the previews the dock shows (layer thumbnails
 canvas/mod.rs ~700L The canvas widget: GPU rendering + all pointer input
 canvas/notice.rs ~250L Short notices over the canvas and the step hints (undo/redo limits
@@ -97,7 +97,7 @@ gpu_ink.rs ~1000L GPU brush rasterisation and compositing
 gpu_wet.rs ~800L The Blend tool on the GPU
 ink/gpu.rs ~200L The ink engine on the GPU: handing a stroke's stamps and sweeps
 ink/mod.rs ~400L The ink engine: every brush but the Blend tool, on one raster path
-ink/tests.rs ~400L Tests of the ink engine (on the GPU: they need a compute device
+ink/tests.rs ~450L Tests of the ink engine (on the GPU: they need a compute device
 library.rs ~350L The brush library: named presets to choose from in the brush editor
 lib.rs ~50L Brushes: everything between a pen sample and the pixels it changes
 mix.rs ~200L The colour spaces the Blend tool mixes in (`MixSpace`): a pixel
@@ -109,7 +109,7 @@ preview.rs ~150L A short stroke drawn with a preset, for the brush editor: the r
 program.rs ~500L A brush compiled for a stroke: the tool, its preset, size, opacity
 readback.rs ~350L Results of GPU submits coming back to the CPU without stalling it: each
 source.rs ~150L What the wet engine picks paint up from when that is more than
-stroke.rs ~250L A stroke in progress: the one object the canvas talks to (`add_pen`
+stroke.rs ~300L A stroke in progress: the one object the canvas talks to (`add_pen`
 texture.rs ~250L Brush textures: the built-in tip images (`TipShape`) and the paper grain
 tip.rs ~300L The brush footprint: which pixels one stamp covers and how much
 tool.rs ~100L Tools and their settings as plain data (the dock picks and edits them)
@@ -143,10 +143,10 @@ lib.rs ~50L Diagnostics every crate reports to: the opt-in diagnostic log (`log`
 log.rs ~700L Opt-in diagnostic log, written for another AI (or a human) to read
 perf.rs ~550L The performance readout for the title bar: raw per-frame numbers
 ### inku-doc (crates/inku-doc/src/): The document: layers of sparse pixel tiles, their undo history, painting, lifting, snapshots, and the selection that clips them. Uses inku-core, inku-diag
-history.rs ~550L A layer's undo history: patches (the pixels a step changed, before
+history.rs ~600L A layer's undo history: patches (the pixels a step changed, before
 lib.rs ~300L The document: a sparse grid of pixel tiles plus patch-based undo/redo
 lift.rs ~250L Lifting pixels off a layer for the transform tool and the clipboard
-paint.rs ~400L Painting into a layer: rectangles, spans and hulls of ink (clipped
+paint.rs ~550L Painting into a layer: rectangles, spans and hulls of ink (clipped
 pick.rs ~600L Several layers at once: Ctrl+click in the layer list picks layers
 pixels.rs ~350L A layer's pixels as a whole: reading them (a pixel, a row, all
 preview.rs ~250L Live previews over a layer (effects): the base the preview is computed
@@ -156,8 +156,9 @@ snapshot.rs ~500L The document as data: snapshots for saving (taken without stop
 stack_history.rs ~300L The stack's undo history: one timeline over every layer's own history
 stack.rs ~750L The layer stack: the layers of a drawing, the active one, and every
 stack_tests.rs ~250L Tests of whole layer stacks: merging, opacity, compositing, damage
-tests.rs ~1300L Tests of the document: painting, undo, layers, lifting, snapshots
-tile.rs ~400L The tiles a layer is made of: their pixels, the render bookkeeping
+tests.rs ~1450L Tests of the document: painting, undo, layers, lifting, snapshots
+tile.rs ~450L The tiles a layer is made of: their pixels, the render bookkeeping
+writes.rs ~250L Writes made off the UI thread: the end of a brush stroke written into
 ### inku-file (crates/inku-file/src/): The drawing as a file: lossless JPEG XL with its layers, saved so a crash or a full disk never leaves a bad file. Uses inku-core, inku-diag, inku-doc
 blobs.rs ~100L The blob cache: layers whose pixels did not change since the last save
 codec.rs ~200L Pixels through JPEG XL: encoding and decoding one image, splitting

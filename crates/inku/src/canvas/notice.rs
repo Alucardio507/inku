@@ -237,13 +237,13 @@ impl State {
 
 impl InkCanvas {
     pub fn notice(&self, text: &str) {
-        self.imp().state.borrow_mut().say(text);
+        self.state().say(text);
         self.queue_draw();
     }
 
     /// True (with a notice) if layer `index` is hidden, so it must not be changed.
     pub(super) fn refuse_hidden(&self, index: usize) -> bool {
-        let mut st = self.imp().state.borrow_mut();
+        let mut st = self.state();
         if !st.doc.layer_hidden(index) {
             return false;
         }

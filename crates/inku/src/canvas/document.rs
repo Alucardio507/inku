@@ -8,7 +8,7 @@ impl InkCanvas {
             return;
         }
         let (changed, restacked) = {
-            let mut st = self.imp().state.borrow_mut();
+            let mut st = self.state();
             let idle = st.mode == Mode::Idle; // (mid-stroke the history is locked: not "the end")
             let stamp = st.doc.render_structure_stamp();
             let changed = st.doc.undo();
@@ -33,7 +33,7 @@ impl InkCanvas {
         if restacked {
             self.refresh_cursor();
         }
-        if std::mem::take(&mut self.imp().state.borrow_mut().canvas_resized) {
+        if std::mem::take(&mut self.state().canvas_resized) {
             self.notify_view_changed();
         }
         self.queue_draw();
@@ -50,7 +50,7 @@ impl InkCanvas {
             return;
         }
         let (changed, restacked) = {
-            let mut st = self.imp().state.borrow_mut();
+            let mut st = self.state();
             let idle = st.mode == Mode::Idle;
             let stamp = st.doc.render_structure_stamp();
             let changed = st.doc.redo();
@@ -67,13 +67,13 @@ impl InkCanvas {
     }
 
     pub fn is_dirty(&self) -> bool {
-        let st = self.imp().state.borrow();
+        let st = self.state_ref();
         st.doc.state_id() != st.saved_id
     }
 
     /// Flatten the drawing onto white paper (for saving).
     pub fn export(&self) -> Export {
-        let st = self.imp().state.borrow();
+        let st = self.state_ref();
         let image = st.doc.snapshot_shared();
         let state_id = image.state_id();
         let document_id = image.document_id();
@@ -81,7 +81,7 @@ impl InkCanvas {
     }
 
     pub fn mark_saved(&self, document_id: u64, state_id: u64) -> bool {
-        let mut st = self.imp().state.borrow_mut();
+        let mut st = self.state();
         if st.doc.document_id() != document_id {
             return false; // a late save from a document that has since been replaced
         }
@@ -116,7 +116,7 @@ impl InkCanvas {
 
     pub(super) fn replace_doc(&self, doc: LayerStack, keep_view: bool) {
         {
-            let mut st = self.imp().state.borrow_mut();
+            let mut st = self.state();
             let (w, h) = (self.width(), self.height());
             // How the old drawing was framed, as fractions of the canvas and of "fit", so the new
             // one can be framed alike whatever its size (`None`: fitted, or nothing to keep).

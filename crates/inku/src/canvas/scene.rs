@@ -935,7 +935,7 @@ impl InkCanvas {
     /// M held (or let go): show the canvas as values only, fading in (or out). A way of looking only.
     pub fn set_value_view(&self, held: bool) {
         {
-            let mut st = self.imp().state.borrow_mut();
+            let mut st = self.state();
             if st.value_view.held == held {
                 return;
             }

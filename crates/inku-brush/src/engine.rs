@@ -30,6 +30,9 @@ pub(super) trait Engine {
     fn collect(&mut self, doc: &mut Doc, mode: Collect) -> bool;
     /// Are GPU results still on their way to the document?
     fn has_pending(&self) -> bool;
+    /// The stroke ended: take the GPU results still on their way, to be waited for and written
+    /// elsewhere (`Stroke::detach`). None if the device failed meanwhile (`collect(All)` then).
+    fn detach(&mut self) -> Option<crate::readback::Detached>;
     /// Keep a GPU-side copy of the results from now on (`take_outputs`).
     fn set_capture(&mut self, on: bool);
     /// The results captured since the last call.

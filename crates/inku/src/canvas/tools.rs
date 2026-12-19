@@ -5,7 +5,7 @@ use super::*;
 impl InkCanvas {
     /// Everything the dock displays, in one snapshot.
     pub fn tool_panel(&self) -> ToolPanel {
-        let st = self.imp().state.borrow();
+        let st = self.state_ref();
         let tool = st.panel_tool();
         let base = tool.style().default_width;
         let (lo, hi) = st.scale_range(tool);
@@ -29,19 +29,19 @@ impl InkCanvas {
 
     /// The pen's opacity (0..=1), whichever tool is selected now: it belongs to the colour.
     pub fn pen_opacity(&self) -> f64 {
-        self.imp().state.borrow().settings[Tool::Pen.index()].opacity
+        self.state_ref().settings[Tool::Pen.index()].opacity
     }
 
     /// Restore the persisted tool settings before the first frame is drawn.
     pub fn set_tool_settings(&self, settings: [Settings; 3]) {
-        self.imp().state.borrow_mut().settings = settings;
+        self.state().settings = settings;
         self.queue_draw();
         self.notify_tool_changed();
     }
 
     /// A snapshot of the current brush, eraser and blend settings for persistence.
     pub fn tool_settings(&self) -> [Settings; 3] {
-        self.imp().state.borrow().settings
+        self.state_ref().settings
     }
 
     /// Choose the pen's colour and / or opacity (the wheel). Like choosing a colour, choosing an
@@ -50,7 +50,7 @@ impl InkCanvas {
         let tool_switched;
         let settings_changed;
         {
-            let mut st = self.imp().state.borrow_mut();
+            let mut st = self.state();
             if st.mode != Mode::Idle || st.transform.is_some() {
                 return;
             }
@@ -85,7 +85,7 @@ impl InkCanvas {
     /// dock, say: the dock's sliders follow it all the same.
     pub fn set_pen_eraser(&self, eraser: bool) {
         {
-            let mut st = self.imp().state.borrow_mut();
+            let mut st = self.state();
             if st.mode != Mode::Idle || st.hover_eraser == eraser {
                 return;
             }
@@ -99,7 +99,7 @@ impl InkCanvas {
     /// Dock: set the brush size (pixels) of the active tool.
     pub fn set_brush_size(&self, px: f64) {
         {
-            let mut st = self.imp().state.borrow_mut();
+            let mut st = self.state();
             let tool = st.panel_tool();
             let base = tool.style().default_width;
             st.set_scale(tool, px / base);
@@ -113,7 +113,7 @@ impl InkCanvas {
 
     /// Dock: set the opacity (0..=1) of the active tool. Applies to the next stroke.
     pub fn set_opacity(&self, opacity: f64) {
-        let mut st = self.imp().state.borrow_mut();
+        let mut st = self.state();
         let tool = st.panel_tool();
         let next = opacity.clamp(MIN_OPACITY, 1.0);
         let changed = st.settings[tool.index()].opacity != next;
@@ -129,7 +129,7 @@ impl InkCanvas {
     /// E: switch between the pen and eraser. From Blend, E selects the eraser. Not mid-stroke.
     pub fn toggle_tool(&self) {
         {
-            let mut st = self.imp().state.borrow_mut();
+            let mut st = self.state();
             if st.mode != Mode::Idle || st.transform.is_some() {
                 return;
             }
@@ -153,7 +153,7 @@ impl InkCanvas {
     /// C: return to the pen brush, whatever tool was active (eraser, blend and lasso included).
     pub fn select_pen(&self) {
         {
-            let mut st = self.imp().state.borrow_mut();
+            let mut st = self.state();
             if st.mode != Mode::Idle || st.transform.is_some() || (st.tool == Tool::Pen && !st.selecting && !st.picking) {
                 return;
             }
@@ -170,7 +170,7 @@ impl InkCanvas {
     /// B: activate the smudge/blend brush, which carries colour along the active layer.
     pub fn select_blend(&self) {
         {
-            let mut st = self.imp().state.borrow_mut();
+            let mut st = self.state();
             if st.mode != Mode::Idle || st.transform.is_some()
                 || (st.tool == Tool::Blend && !st.selecting && !st.picking)
             {
@@ -189,7 +189,7 @@ impl InkCanvas {
     /// What the brush editor shows: the tool in hand (brush, eraser or blend), its options, and the size
     /// range its own defaults have (as fractions of its biggest size).
     pub fn brush_editor_state(&self) -> BrushEditorState {
-        let st = self.imp().state.borrow();
+        let st = self.state_ref();
         let tool = st.panel_tool();
         let style = tool.style();
         BrushEditorState {
@@ -202,7 +202,7 @@ impl InkCanvas {
     /// Set the options of the tool the editor is showing. The strokes that follow use them.
     pub fn set_brush_options(&self, tool: Tool, opts: BrushPreset) {
         let settings = {
-            let mut st = self.imp().state.borrow_mut();
+            let mut st = self.state();
             if st.settings[tool.index()].brush == opts {
                 return;
             }
@@ -215,7 +215,7 @@ impl InkCanvas {
 
     /// Name of the active tool when it isn't the plain pen (for the title bar).
     pub fn tool_label(&self) -> Option<&'static str> {
-        let st = self.imp().state.borrow();
+        let st = self.state_ref();
         if st.transform.is_some() {
             Some("transform")
         } else if st.picking {

@@ -9,6 +9,22 @@ use crate::preset::{BrushDirection, BrushPreset};
 use super::super::path::PenSample;
 use super::super::stroke::Stroke;
 
+/// End `s` the way the canvas does when the pen lifts: what is still on its way is written into
+/// the layer's tiles on another thread (`Stroke::detach`, `inku_doc::TileWrites`), with the undo
+/// step, then put back. True if a history entry was made.
+pub(crate) fn end_elsewhere(s: &mut crate::stroke::Stroke, d: &mut Doc) -> bool {
+    let job = s.detach(d).expect("the stroke ran on the GPU");
+    let mut writes = d.take_writes().expect("in a stroke, no selection");
+    let writes = std::thread::spawn(move || {
+        job(&mut writes);
+        writes.end_stroke();
+        writes
+    })
+    .join()
+    .expect("the writes thread");
+    d.put_writes(writes)
+}
+
 fn stroke_of(opts: BrushPreset) -> (Doc, Stroke) {
     let mut d = Doc::new(200, 200);
     d.begin_stroke();
@@ -329,6 +345,8 @@ fn gpu_brush_readback_may_lag_without_changing_the_picture() {
         Waited,
         AtTheEnd,
         InTurns,
+        /// Held to the end, and the end written on another thread.
+        Elsewhere,
     }
     let paint = |back: Back| {
         let mut d = Doc::new(640, 600);
@@ -338,7 +356,7 @@ fn gpu_brush_readback_may_lag_without_changing_the_picture() {
         style.default_width = 96.0;
         let mut s = Stroke::new(style);
         d.begin_stroke();
-        crate::readback::HOLD_READBACKS.set(back == Back::AtTheEnd);
+        crate::readback::HOLD_READBACKS.set(matches!(back, Back::AtTheEnd | Back::Elsewhere));
         s.add_pen(&mut d, PenSample::at(60.0, 120.0, 0.4));
         // A weaving path that overlaps itself, so rows are repainted by several submits and
         // the order the results are applied in matters; then down and back up the canvas, so
@@ -358,6 +376,11 @@ fn gpu_brush_readback_may_lag_without_changing_the_picture() {
                 _ => {}
             }
         }
+        if back == Back::Elsewhere {
+            assert!(end_elsewhere(&mut s, &mut d));
+            crate::readback::HOLD_READBACKS.set(false);
+            return d;
+        }
         s.finish(&mut d);
         crate::readback::HOLD_READBACKS.set(false);
         assert!(!s.has_pending(), "finish leaves nothing in flight");
@@ -365,7 +388,7 @@ fn gpu_brush_readback_may_lag_without_changing_the_picture() {
         d
     };
     let waited = paint(Back::Waited);
-    for back in [Back::Lagging, Back::AtTheEnd, Back::InTurns] {
+    for back in [Back::Lagging, Back::AtTheEnd, Back::InTurns, Back::Elsewhere] {
         let d = paint(back);
         for y in 0..600 {
             for x in 0..640 {

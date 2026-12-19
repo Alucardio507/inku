@@ -152,7 +152,7 @@ fn wet_readback_may_lag_or_wait_without_changing_the_picture() {
         d.fill_rect(IRect { x0: 0, y0: 500, x1: 768, y1: 520 }, inku_core::pixel::pixel(250, 250, 250, 255));
         let mut s = Stroke::new(wet_pen(|o| o.wet.length = 0.6));
         d.begin_stroke();
-        crate::readback::HOLD_READBACKS.set(back == 2);
+        crate::readback::HOLD_READBACKS.set(back == 2 || back == 4);
         let path: Vec<(f64, f64)> = (0..=60)
             .map(|i| (60.0, 60.0 + 8.0 * i as f64))
             .chain((0..=80).map(|i| (60.0 + 8.0 * i as f64, 540.0)))
@@ -172,6 +172,12 @@ fn wet_readback_may_lag_or_wait_without_changing_the_picture() {
                 _ => {}
             }
         }
+        if back == 4 {
+            // (Held to the end, and the end written on another thread, as the canvas does.)
+            assert!(crate::ink::tests::end_elsewhere(&mut s, &mut d));
+            crate::readback::HOLD_READBACKS.set(false);
+            return d;
+        }
         s.finish(&mut d);
         crate::readback::HOLD_READBACKS.set(false);
         assert!(!s.has_pending(), "finish leaves nothing in flight");
@@ -179,7 +185,7 @@ fn wet_readback_may_lag_or_wait_without_changing_the_picture() {
         d
     };
     let waited = paint(0);
-    for back in [1, 2, 3] {
+    for back in [1, 2, 3, 4] {
         let d = paint(back);
         for y in 0..600 {
             for x in 0..768 {
