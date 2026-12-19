@@ -239,6 +239,8 @@ struct Run {
     ui: Rc<Ui>,
     /// UI probe: the script step reached (each step runs once).
     ui_step: usize,
+    /// `StrokeUnzoom`: the canvas drawn with the pen still down.
+    held_pixels: Option<Vec<u8>>,
     /// Everything measured, as data (`results.tsv`), with the run's context in its meta.
     res: stats::Results,
     /// One line per scenario (`INKU_BENCH_BRIEF`), and the run's warnings.
@@ -405,6 +407,7 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
         effect_no: 0,
         ui: Rc::new(ui),
         ui_step: 0,
+        held_pixels: None,
         res: stats::Results::default(),
         brief: String::new(),
         warnings: Vec::new(),

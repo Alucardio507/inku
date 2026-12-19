@@ -120,7 +120,9 @@ impl TileTextureCache {
                         smooth,
                         gpu_mips,
                     };
-                    if self.textures.get(&key).is_some_and(|entry| entry.revision == meta.revision) {
+                    // (Where a stroke paints: the document is behind the GPU there, and the stroke's
+                    // end changes it again; built once then, not every frame meanwhile.)
+                    if self.textures.get(&key).is_some_and(|entry| entry.revision == meta.revision) || self.is_ahead(&key) {
                         continue;
                     }
                     if self.inflight.get(&key) == Some(&meta.revision) {
@@ -492,9 +494,11 @@ impl TileTextureCache {
             gpu_mips: self.gpu_mips,
         };
         let ahead = self.is_ahead(&key);
+        let ahead_current = ahead && self.ahead_current(&key);
         if let Some(entry) = self.textures.get_mut(&key) {
-            // (An ahead tile's picture is newer than the document's revision says.)
-            if entry.revision == meta.revision || ahead {
+            // (An ahead tile's picture is newer than the document's revision says, when it was
+            // made after the last paint there.)
+            if entry.revision == meta.revision || ahead_current {
                 entry.used = self.tick;
                 let texture = entry.texture.clone();
                 if !self.stale_ok.is_empty() {
@@ -582,7 +586,9 @@ impl TileTextureCache {
             return None;
         }
         let key0 = TileKey { mip_factor: 1, gpu_mips: false, ..key };
-        for key in [key, key0] {
+        // (The level's picture if it has everything painted, else the painted copy itself.)
+        let keys = if self.ahead_current(&key) { vec![key, key0] } else { vec![key0] };
+        for key in keys {
             if let Some(entry) = self.textures.get_mut(&key) {
                 entry.used = self.tick;
                 return Some(entry.texture.clone());

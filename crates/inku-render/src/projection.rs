@@ -725,6 +725,8 @@ impl TileTextureCache {
             merged_all.extend(merged_set);
             for (tx, ty) in merged {
                 let tile_index = (ty * tw + tx) as usize;
+                // (Its zoomed-out pictures are older than this paint until reduced again.)
+                self.ahead.projection_reduced.remove(&(group_layer_id(k), tile_index));
                 let key0 = TileKey { document_id, layer_id: group_layer_id(k), tile_index, mip_factor: 1, smooth, gpu_mips: false };
                 if let Some(entry) = self.textures.get(&key0) {
                     wants.push(Want { layer_index: PROJECTION - k, tx, ty, key: TileKey { mip_factor, gpu_mips, ..key0 }, revision: entry.revision });
@@ -839,7 +841,9 @@ impl TileTextureCache {
                 let ahead = self.is_ahead(&key);
                 let texture_revision = self.textures.get(&key).map(|entry| entry.revision);
                 let on_screen = self.textures.get(&key).is_some_and(|entry| entry.used >= self.walk_tick);
-                let ready = ahead
+                // (Painted where the level's picture is older: reduced again from the painted
+                // full-resolution picture, which is current.)
+                let ready = (ahead && self.ahead_current(&key))
                     || texture_revision == Some(meta.revision)
                     || self.prepared.get(&key).is_some_and(|entry| entry.revision == meta.revision);
                 if !ready && in_view && switching {
@@ -847,8 +851,12 @@ impl TileTextureCache {
                 }
                 if !ready {
                     if !in_view {
-                        wanted.insert(key, meta.revision);
-                        background_wants.push(want);
+                        // (Painted, out of view: the stroke's end brings it up to date; built
+                        // now, from the document behind the GPU, it would be built again then.)
+                        if !ahead {
+                            wanted.insert(key, meta.revision);
+                            background_wants.push(want);
+                        }
                     } else if texture_revision.is_some() && on_screen {
                         refresh.push(want);
                     } else if self.has_fallback(&key, meta.revision) {

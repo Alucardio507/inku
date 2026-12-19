@@ -1481,3 +1481,52 @@ fn whole_tile_steps_undo_and_redo_exactly() {
     assert!(d.undo());
     assert_eq!(d.read_pixels(), before);
 }
+
+/// Writes made elsewhere shown in the document while the stroke goes on (`show_writes`): the
+/// document has them as they were when shown (later writes copy the tile first, never change
+/// what it shows), and the stroke ends with the same pixels, damage and undo step as written
+/// here.
+#[test]
+fn writes_shown_mid_stroke_end_like_writes_here() {
+    let (w, h) = (900, 700);
+    let px: Vec<u32> = (0..768 * 512).map(|i| inku_core::pixel::pixel((i % 253) as u8, (i / 4099) as u8, 3, 255)).collect();
+    let first = IRect { x0: 0, y0: 0, x1: 300, y1: 256 };
+    let second = IRect { x0: 0, y0: 0, x1: 768, y1: 512 };
+    let start = |doc: &mut Doc| {
+        doc.begin_stroke();
+        doc.fill_rect(IRect { x0: 100, y0: 100, x1: 850, y1: 650 }, INK);
+        assert!(doc.end_stroke());
+        doc.begin_stroke();
+    };
+    let (mut here, mut elsewhere) = (Doc::new(w, h), Doc::new(w, h));
+    start(&mut here);
+    start(&mut elsewhere);
+    let damage = |doc: &Doc| doc.render.iter().map(|m| m.damage).collect::<Vec<_>>();
+    let mut writes = elsewhere.take_writes().unwrap();
+    here.write_rect(first, &px[..300 * 256]);
+    writes.write_rect(first, &px[..300 * 256]);
+    assert!(elsewhere.show_writes(&mut writes));
+    assert!(!elsewhere.show_writes(&mut writes), "nothing new");
+    let shown = here.read_pixels();
+    assert_eq!(elsewhere.read_pixels(), shown);
+    assert_eq!(damage(&elsewhere), damage(&here));
+    here.write_rect(second, &px);
+    writes.write_rect(second, &px);
+    assert_eq!(elsewhere.read_pixels(), shown, "not shown yet: the document keeps what it had");
+    let mut writes = std::thread::spawn(move || {
+        writes.end_stroke();
+        writes
+    })
+    .join()
+    .unwrap();
+    let _ = &mut writes;
+    assert!(here.end_stroke());
+    assert!(elsewhere.put_writes(writes));
+    assert_eq!(elsewhere.read_pixels(), here.read_pixels());
+    assert_eq!(damage(&elsewhere), damage(&here));
+    assert_eq!(elsewhere.undo_bytes, here.undo_bytes);
+    assert!(here.undo() && elsewhere.undo());
+    assert_eq!(elsewhere.read_pixels(), here.read_pixels());
+    assert!(here.redo() && elsewhere.redo());
+    assert_eq!(elsewhere.read_pixels(), here.read_pixels());
+}

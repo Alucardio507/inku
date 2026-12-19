@@ -57,6 +57,12 @@ pub(super) enum Action {
     /// zooming in and out through the levels (with `INKU_BENCH_VERIFY_FRAMES=1`: every frame's
     /// tiles against the document).
     UndoZoom,
+    /// A stroke goes on while the view zooms far out, then the pen rests: the canvas drawn then
+    /// (pen still down) must be the one drawn after the pen is lifted (the zoomed-out pictures
+    /// built meanwhile have the stroke). Fails otherwise. (5 full 12288 px layers: resident on a
+    /// 16 GB card; with the card's memory taken by other programs the levels build slower and the
+    /// check can fail for that.)
+    StrokeUnzoom,
     /// Change a whole layer (invert it), then undo and redo it, over and over: what every tile
     /// of a big view refreshing at once costs (one step every 0.4 s).
     BigEdit,
@@ -125,6 +131,7 @@ pub(super) const SCENARIOS: &[Scenario] = &[
     Scenario { name: "effect-zoom", canvas: 4096, layers: 2, seconds: 6.0, zoom_rel: 6.0, action: Action::EffectZoom },
     Scenario { name: "effect-levels", canvas: 4096, layers: 2, seconds: 6.0, zoom_rel: 1.0, action: Action::EffectLevels },
     Scenario { name: "huge-effect-zoom", canvas: 16384, layers: 2, seconds: 8.0, zoom_rel: 1.0, action: Action::EffectZoom },
+    Scenario { name: "stroke-unzoom", canvas: 12288, layers: 5, seconds: 3.6, zoom_rel: 1.0, action: Action::StrokeUnzoom },
     Scenario { name: "ui-layer-menu", canvas: 4096, layers: 4, seconds: 9.0, zoom_rel: 1.0, action: Action::LayerMenu },
     Scenario { name: "file-io", canvas: 4096, layers: 6, seconds: 2.0, zoom_rel: 1.0, action: Action::FileIo },
     Scenario { name: "file-io-huge", canvas: 16384, layers: 3, seconds: 2.5, zoom_rel: 1.0, action: Action::FileIo },
@@ -183,7 +190,7 @@ pub(super) const SCENARIOS: &[Scenario] = &[
 
 impl Scenario {
     pub(super) fn is_shot(&self) -> bool {
-        matches!(self.action, Action::Shot(..) | Action::StrokeShot(..) | Action::Wheel(true))
+        matches!(self.action, Action::Shot(..) | Action::StrokeShot(..) | Action::Wheel(true) | Action::StrokeUnzoom)
     }
     pub(super) fn is_ui(&self) -> bool {
         matches!(self.action, Action::LayerMenu)
@@ -217,7 +224,7 @@ pub(super) fn group(name: &str) -> Option<Vec<&'static Scenario>> {
         "quick" => all.filter(|s| s.canvas <= 4096 && !s.is_shot() && !s.is_ui() && !s.is_fx()).collect(),
         "fx" => all.filter(|s| s.is_fx()).collect(),
         "io" => all.filter(|s| matches!(s.action, Action::FileIo)).collect(),
-        "shots" => all.filter(|s| matches!(s.action, Action::Shot(..) | Action::StrokeShot(..))).collect(),
+        "shots" => all.filter(|s| matches!(s.action, Action::Shot(..) | Action::StrokeShot(..) | Action::StrokeUnzoom)).collect(),
         "ui" => all.filter(|s| s.is_ui()).collect(),
         _ => return None,
     })
@@ -353,6 +360,7 @@ impl std::fmt::Debug for ActionName {
             Action::EffectZoom => write!(f, "gravity previews while wheel-zooming and panning"),
             Action::EffectLevels => write!(f, "gravity previews changed at another zoom level"),
             Action::EffectPreview(kind, settings) => write!(f, "{} previews back to back at fit {settings:?}", kind.name()),
+            Action::StrokeUnzoom => write!(f, "a stroke while zooming far out: the canvas pen down = pen up"),
             Action::LayerMenu => write!(f, "UI: layer panel + row menu opened/closed, monitor screenshots"),
         }
     }

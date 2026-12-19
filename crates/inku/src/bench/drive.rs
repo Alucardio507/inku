@@ -291,9 +291,9 @@ impl Run {
         }
         // (The effect scenarios need a layer with both paint and empty pixels: an earlier
         // scenario may have kept an effect that left none, so they always start from fresh content.)
-        let fresh = matches!(sc.action, Action::EffectZoom | Action::EffectLevels | Action::EffectPreview(..) | Action::ZoomLevels | Action::ZoomLevelsFull);
+        let fresh = matches!(sc.action, Action::EffectZoom | Action::EffectLevels | Action::EffectPreview(..) | Action::ZoomLevels | Action::ZoomLevelsFull | Action::StrokeUnzoom);
         let images = bench_images();
-        let picture = !images.is_empty() && !matches!(sc.action, Action::ZoomLevelsFull | Action::FileIo);
+        let picture = !images.is_empty() && !matches!(sc.action, Action::ZoomLevelsFull | Action::FileIo | Action::StrokeUnzoom);
         let need_new = fresh || picture || self.seeded != Some((sc.canvas, sc.layers));
         if need_new && picture {
             self.seeded = None;
@@ -314,14 +314,14 @@ impl Run {
             self.seeded = Some((sc.canvas, sc.layers));
             canvas.new_blank(sc.canvas, sc.canvas, None, false);
             canvas.bench_view(1.0, 0.5, 0.5);
-            if matches!(sc.action, Action::ZoomLevelsFull) {
+            if matches!(sc.action, Action::ZoomLevelsFull | Action::StrokeUnzoom) {
                 while canvas.layers().len() < sc.layers {
                     canvas.add_layer();
                 }
                 canvas.bench_fill_layers();
             }
             seed_content(canvas, sc.layers, 0);
-            if matches!(sc.action, Action::ZoomLevelsFull) {
+            if matches!(sc.action, Action::ZoomLevelsFull | Action::StrokeUnzoom) {
                 self.seeded = None; // (not the usual drawing: the next scenario starts afresh)
             }
         }
@@ -537,6 +537,60 @@ impl Run {
                 } else if self.pen_down {
                     canvas.bench_release();
                     self.pen_down = false;
+                } else {
+                    canvas.queue_draw();
+                }
+            }
+            Action::StrokeUnzoom => {
+                // Draw at 100 % for 1 s, keep drawing while zooming out to 1/32 over 0.6 s, rest
+                // (pen down) for 0.8 s; the canvas then, the pen lifted, the canvas again.
+                let fit = canvas.bench_fit().max(1e-9);
+                let dpi = canvas.scale_factor().max(1) as f64;
+                let out = ((t - 1.0) / 0.6).clamp(0.0, 1.0);
+                canvas.bench_view(2f64.powf(-5.0 * out) / dpi / fit, 0.5, 0.5);
+                let path = |u: f64| (cx + (u * 5.0).sin() * w * 0.35, cy + (u * 3.7).cos() * h * 0.35, 0.9);
+                if t < 1.6 {
+                    let (x, y, p) = path(t);
+                    if !self.pen_down {
+                        canvas.bench_press(x, y, p);
+                        self.pen_down = true;
+                    } else {
+                        canvas.bench_motion(&[(x, y, Some(p))]);
+                    }
+                } else if t >= 2.4 && self.ui_step == 0 {
+                    self.ui_step = 1;
+                    self.held_pixels = super::report::canvas_pixels(canvas).ok();
+                    canvas.bench_release();
+                    self.pen_down = false;
+                } else if t >= 3.4 && self.ui_step == 1 {
+                    self.ui_step = 2;
+                    let after = super::report::canvas_pixels(canvas);
+                    // (Inside the canvas only: the living background moves on its own.)
+                    let corners = canvas.bench_canvas_corners();
+                    let fx = |f: fn(f64, f64) -> f64, i: usize| corners.iter().map(|c| if i == 0 { c.0 } else { c.1 }).fold(if f(0.0, 1.0) == 0.0 { f64::MAX } else { f64::MIN }, f);
+                    // (Inset past the canvas's rounded corners.)
+                    let (x0, x1, y0, y1) = (fx(f64::min, 0) + 12.0, fx(f64::max, 0) - 12.0, fx(f64::min, 1) + 12.0, fx(f64::max, 1) - 12.0);
+                    let cw = canvas.width() as usize;
+                    let differ = match (self.held_pixels.take(), &after) {
+                        (Some(a), Ok(b)) if a.len() == b.len() => (0..b.len() / 4)
+                            .filter(|&i| {
+                                let (x, y) = ((i % cw) as f64, (i / cw) as f64);
+                                x >= x0 && x <= x1 && y >= y0 && y <= y1 && (0..4).any(|c| a[i * 4 + c].abs_diff(b[i * 4 + c]) > 2)
+                            })
+                            .count(),
+                        (_, Err(e)) => {
+                            let _ = writeln!(self.brief, "{:<26} capture failed: {e}", sc.name);
+                            usize::MAX
+                        }
+                        _ => usize::MAX,
+                    };
+                    let line = format!("  pen down vs up: {differ} pixels differ");
+                    let _ = writeln!(self.brief, "{:<26} {}", sc.name, line.trim());
+                    let _ = writeln!(self.report, "{line}");
+                    if differ > 0 {
+                        let run = self.runs_done.get(sc.name).copied().unwrap_or(0) + 1;
+                        self.fail(sc.name, run, &format!("the canvas with the pen down differs from it lifted in {differ} pixels"));
+                    }
                 } else {
                     canvas.queue_draw();
                 }

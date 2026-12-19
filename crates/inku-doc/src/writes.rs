@@ -3,6 +3,8 @@
 //! `Doc::take_writes` when it begins), and swapped in at once with its undo step
 //! (`Doc::put_writes`), so neither drawing nor lifting the pen waits for readbacks to be copied
 //! (a canvas-wide eraser stroke brought back 64 MB at its end: ~9 ms of the UI thread).
+//! While the stroke goes on, the tiles finished there are shown in the document each frame
+//! (`Doc::show_writes`, shared, not copied), so what is built from it has the stroke.
 //!
 //! What writes pixels is a `PixelSink`: the document itself, or `TileWrites`. Until it is put
 //! back, the layer must not change in any other way (its owner waits for it first): its tiles
@@ -38,7 +40,11 @@ pub struct TileWrites {
     /// The tiles the stroke touched before: what they were before it, and where it wrote.
     before: Vec<(usize, Backup, IRect)>,
     /// The tiles written here: their new pixels and where they were written.
-    written: HashMap<usize, (Vec<u32>, IRect)>,
+    written: HashMap<usize, (Arc<Vec<u32>>, IRect)>,
+    /// Written since the last `Doc::show_writes`.
+    fresh: HashSet<usize>,
+    /// The pixels the document was given for a tile (`show_writes`): what it should still hold.
+    shown: HashMap<usize, Arc<Vec<u32>>>,
     /// Per picture, the damage; and the tiles whose own picture changed.
     damage: HashMap<usize, IRect>,
     own: HashSet<usize>,
@@ -68,6 +74,8 @@ impl Doc {
             base: self.tiles.iter().map(|t| t.as_ref().map(|t| t.pix.clone())).collect(),
             before,
             written: HashMap::new(),
+            fresh: HashSet::new(),
+            shown: HashMap::new(),
             damage: HashMap::new(),
             own: HashSet::new(),
             patches: None,
@@ -92,16 +100,12 @@ impl Doc {
     /// The tiles and damage of `writes` into the layer. (Whether a tile had changed meanwhile,
     /// the patches if worked out.)
     fn apply_writes(&mut self, writes: TileWrites) -> (bool, Option<Vec<Patch>>) {
-        let TileWrites { base, written, damage, own, patches, .. } = writes;
+        let TileWrites { base, written, shown, damage, own, patches, .. } = writes;
         let mut stale = false;
-        let mut written: Vec<(usize, (Vec<u32>, IRect))> = written.into_iter().collect();
+        let mut written: Vec<(usize, (Arc<Vec<u32>>, IRect))> = written.into_iter().collect();
         written.sort_unstable_by_key(|w| w.0);
         for (idx, (pix, touch)) in written {
-            let same = match (&self.tiles[idx], &base[idx]) {
-                (Some(tile), Some(was)) => Arc::ptr_eq(&tile.pix, was),
-                (None, None) => true,
-                _ => false,
-            };
+            let same = holds(&self.tiles[idx], shown.get(&idx).or(base[idx].as_ref()));
             if !same {
                 // (Changed meanwhile: what is there now stays. The patches no longer describe
                 // it, so the stroke is diffed here instead.)
@@ -109,7 +113,44 @@ impl Doc {
                 continue;
             }
             let tile = self.tile_for_write_unmarked(idx, touch);
-            tile.pix = Arc::new(pix);
+            tile.pix = pix;
+        }
+        self.apply_damage(damage, &own);
+        drop(base);
+        (stale, patches)
+    }
+
+    /// While the stroke goes on: the tiles `writes` finished since the last call go into the
+    /// layer as they are (shared, nothing copied here; the next write there copies it on the
+    /// writing thread), with their damage. So the document has the stroke a frame or two
+    /// behind the GPU, as when it was written here, and everything built from the document
+    /// meanwhile (zoomed-out pictures, the levels of a zoom) shows it. True if anything came.
+    pub fn show_writes(&mut self, writes: &mut TileWrites) -> bool {
+        if writes.fresh.is_empty() {
+            return false;
+        }
+        let mut fresh: Vec<usize> = writes.fresh.drain().collect();
+        fresh.sort_unstable();
+        for idx in fresh {
+            let Some((pix, touch)) = writes.written.get(&idx) else { continue };
+            if !holds(&self.tiles[idx], writes.shown.get(&idx).or(writes.base[idx].as_ref())) {
+                continue; // (changed meanwhile: `put_writes` sorts it out)
+            }
+            let (pix, touch) = (pix.clone(), *touch);
+            let tile = self.tile_for_write_unmarked(idx, touch);
+            tile.pix = pix.clone();
+            writes.shown.insert(idx, pix);
+        }
+        let damage = std::mem::take(&mut writes.damage);
+        let own = std::mem::take(&mut writes.own);
+        self.apply_damage(damage, &own);
+        true
+    }
+
+    /// Render damage gathered elsewhere, under one new revision.
+    fn apply_damage(&mut self, damage: HashMap<usize, IRect>, own: &HashSet<usize>) {
+        if damage.is_empty() {
+            return;
         }
         let revision = bump_pixel_gen();
         for (picture, r) in damage {
@@ -120,8 +161,15 @@ impl Doc {
                 m.own = revision;
             }
         }
-        drop(base);
-        (stale, patches)
+    }
+}
+
+/// Whether a tile slot holds exactly `pixels` (None: no tile).
+fn holds(tile: &Option<Box<Tile>>, pixels: Option<&Arc<Vec<u32>>>) -> bool {
+    match (tile, pixels) {
+        (Some(tile), Some(was)) => Arc::ptr_eq(&tile.pix, was),
+        (None, None) => true,
+        _ => false,
     }
 }
 
@@ -203,9 +251,16 @@ impl PixelSink for TileWrites {
                     Some(pix) if full != TILE => pix.as_ref().clone(),
                     _ => vec![0; TILE_PIX],
                 };
-                (pix, IRect::EMPTY)
+                (Arc::new(pix), IRect::EMPTY)
             });
             *touch = touch.union(bbox);
+            // Shared with the document since `show_writes`: copied before writing, unless every
+            // pixel is about to be written.
+            if full == TILE && Arc::strong_count(pix) > 1 {
+                *pix = Arc::new(vec![0; TILE_PIX]);
+            }
+            let pix = Arc::make_mut(pix);
+            self.fresh.insert(idx);
             // Damage row by row, as `write_row` marks it (the box would spill into the
             // neighbours' borders where no row reached them), gathered per neighbour here.
             let mut near = [IRect::EMPTY; 9];

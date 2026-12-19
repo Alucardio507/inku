@@ -371,6 +371,11 @@ impl TileTextureCache {
                 let serial = self.take_serial.get(&(want.key.layer_id, want.key.tile_index)).copied().unwrap_or(0);
                 self.prepared.remove(&want.key);
                 self.textures.insert(want.key, CachedTexture { revision: want.revision, serial, used: self.tick, texture: TileTex::Gpu(slot) });
+                // (Reduced from a painted copy: current until it is painted again.)
+                if self.is_ahead(&want.key) {
+                    let reduced = if is_group_layer(want.key.layer_id) { &mut self.ahead.projection_reduced } else { &mut self.ahead.reduced };
+                    reduced.insert((want.key.layer_id, want.key.tile_index), (factor, smooth));
+                }
                 if factor == STANDIN_FACTOR {
                     self.standins.insert(want.key);
                 }

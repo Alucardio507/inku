@@ -31,7 +31,7 @@ app/pacing.rs ~400L Frame pacing: as many frames as the work allows, up to the d
 app/size_card.rs ~700L The size card, inside the window: pick a new canvas's width, height
 app/window.rs ~150L Window helpers: fullscreen, refresh rate, the title bar's north arrow
 backdrop.rs ~1150L The living background behind the canvas: soft blobs in the drawing's
-bench/drive.rs ~900L Driving a scenario frame by frame: the drawing it starts from, each
+bench/drive.rs ~950L Driving a scenario frame by frame: the drawing it starts from, each
 bench/env.rs ~350L The machine and its environment: the settings a run is pinned to, where
 bench/mod.rs ~700L Scripted benchmark: drives the real canvas on the real frame clock
 bench/report.rs ~500L Results: finishing a scenario (its numbers, checks and screenshots)
@@ -156,9 +156,9 @@ snapshot.rs ~500L The document as data: snapshots for saving (taken without stop
 stack_history.rs ~300L The stack's undo history: one timeline over every layer's own history
 stack.rs ~750L The layer stack: the layers of a drawing, the active one, and every
 stack_tests.rs ~250L Tests of whole layer stacks: merging, opacity, compositing, damage
-tests.rs ~1450L Tests of the document: painting, undo, layers, lifting, snapshots
+tests.rs ~1550L Tests of the document: painting, undo, layers, lifting, snapshots
 tile.rs ~450L The tiles a layer is made of: their pixels, the render bookkeeping
-writes.rs ~250L Writes made off the UI thread: a brush stroke's readbacks written into
+writes.rs ~300L Writes made off the UI thread: a brush stroke's readbacks written into
 ### inku-file (crates/inku-file/src/): The drawing as a file: lossless JPEG XL with its layers, saved so a crash or a full disk never leaves a bad file. Uses inku-core, inku-diag, inku-doc
 blobs.rs ~100L The blob cache: layers whose pixels did not change since the last save
 codec.rs ~200L Pixels through JPEG XL: encoding and decoding one image, splitting
@@ -201,7 +201,7 @@ util.rs ~100L Small wgpu builders shared by every GPU module: a compute pipeline
 cpu.rs ~150L The mip filters on the CPU: the exact reference of the GPU's
 lib.rs ~650L The canvas mip filters: zoomed-out tiles reduced by a separable
 ### inku-render (crates/inku-render/src/) gtk: The tile cache between the document and the screen: which tiles and zoom levels each frame wants, built off the main thread, kept on the GPU canvas or as GDK textures. Uses inku-brush, inku-compositor, inku-core, inku-diag, inku-doc, inku-gpu, inku-mip
-gpu.rs ~450L The cache on the GPU canvas: starting it, brush strokes applied
+gpu.rs ~500L The cache on the GPU canvas: starting it, brush strokes applied
 lib.rs ~400L GTK/GDK presentation resources for document tiles
 mip.rs ~150L The mip maths on the CPU: which zoom level a view wants and prefetches
 preview.rs ~150L Effect previews on the GPU canvas: an effect worked out on the device
@@ -210,6 +210,6 @@ residency.rs ~400L Full residency on the GPU canvas: when the whole document fit
 sources.rs ~200L The layers' sources on the GPU canvas: each layer's own tiles, without
 tests.rs ~900L Tests of the tile cache: mips, residency, the worker and the GPU path
 verify.rs ~200L Checks for the benchmark and tests: read the GPU's sources, tiles
-visible.rs ~650L Each frame's tiles: what the view wants, what is ready, what is built
+visible.rs ~700L Each frame's tiles: what the view wants, what is ready, what is built
 worker.rs ~400L The mip worker: a thread that builds a zoom level's tile pictures
 <!-- map:end -->

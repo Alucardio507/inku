@@ -70,17 +70,35 @@ pub(super) fn save_png(path: &std::path::Path, shot: &stats::Shot) -> Result<(),
 /// Render the canvas widget exactly as it is on screen (with the window's own renderer) and
 /// save it as a PNG.
 pub(super) fn screenshot(canvas: &InkCanvas, path: &std::path::Path) -> Result<(), String> {
+    let texture = canvas_texture(canvas)?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    texture.save_to_png(path).map_err(|e| e.to_string())
+}
+
+/// The canvas as it draws now, rendered into a texture.
+pub(super) fn canvas_texture(canvas: &InkCanvas) -> Result<gdk::Texture, String> {
     let (w, h) = (canvas.width() as f64, canvas.height() as f64);
     let paintable = gtk::WidgetPaintable::new(Some(canvas));
     let snapshot = gtk::Snapshot::new();
     paintable.snapshot(&snapshot, w, h);
     let node = snapshot.to_node().ok_or("the canvas drew nothing")?;
     let renderer = canvas.native().and_then(|n| n.renderer()).ok_or("no renderer")?;
-    let texture = renderer.render_texture(&node, Some(&gtk::graphene::Rect::new(0.0, 0.0, w as f32, h as f32)));
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    texture.save_to_png(path).map_err(|e| e.to_string())
+    Ok(renderer.render_texture(&node, Some(&gtk::graphene::Rect::new(0.0, 0.0, w as f32, h as f32))))
+}
+
+/// The canvas as it draws now, mid-run: RGBA bytes.
+pub(super) fn canvas_pixels(canvas: &InkCanvas) -> Result<Vec<u8>, String> {
+    let (w, h) = (canvas.width() as f32, canvas.height() as f32);
+    let node = canvas.bench_node().ok_or("the canvas drew nothing")?;
+    let renderer = canvas.native().and_then(|n| n.renderer()).ok_or("no renderer")?;
+    let texture = renderer.render_texture(&node, Some(&gtk::graphene::Rect::new(0.0, 0.0, w, h)));
+    let mut d = gdk::TextureDownloader::new(&texture);
+    d.set_format(gdk::MemoryFormat::R8g8b8a8);
+    let (bytes, stride) = d.download_bytes();
+    let w = texture.width() as usize * 4;
+    Ok(bytes.chunks(stride).flat_map(|row| &row[..w]).copied().collect())
 }
 
 /// Capture the whole current monitor as the compositor shows it (popups included) with KDE's

@@ -36,6 +36,14 @@ impl InkCanvas {
         inku_compositor::OFFSCREEN_FRAMES.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// The canvas drawn now, as a render node (what its snapshot gives; mid-run, where the
+    /// window's own frames may be offscreen).
+    pub fn bench_node(&self) -> Option<gtk::gsk::RenderNode> {
+        let snapshot = gtk::Snapshot::new();
+        self.imp().snapshot(&snapshot);
+        snapshot.to_node()
+    }
+
     /// Zoom (relative to "fit") centred on canvas point (fx, fy), given as fractions of the canvas.
     pub fn bench_view(&self, zoom_rel: f64, fx: f64, fy: f64) {
         {

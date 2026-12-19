@@ -129,9 +129,23 @@ impl State {
     /// asynchronously, so the last dabs before a pause arrive here, not in a pointer event.)
     pub(super) fn pump_stroke(&mut self) -> bool {
         let State { doc, stroke, .. } = self;
-        match stroke.as_mut() {
+        let polled = match stroke.as_mut() {
             Some(s) if s.has_pending() => s.poll(doc),
             _ => false,
+        };
+        self.show_stroke_writes();
+        polled
+    }
+
+    /// The tiles the running stroke wrote elsewhere since the last look go into the document
+    /// (shared, no copy), so what is built from it meanwhile (zoomed-out pictures when zooming
+    /// out mid-stroke, the levels ahead) has the stroke instead of the layer before it. Never
+    /// waits: the writer busy means the next frame.
+    fn show_stroke_writes(&mut self) {
+        let Some(shared) = self.stroke_writes.as_ref() else { return };
+        let Ok(mut guard) = shared.try_lock() else { return };
+        if let Some(writes) = guard.as_mut() {
+            self.doc.show_writes(writes);
         }
     }
 

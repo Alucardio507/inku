@@ -56,6 +56,19 @@ impl TileTextureCache {
         self.ahead.tiles.contains(&(id, key.tile_index)) && self.group_layers(k).is_some_and(|layers| layers.contains(&index))
     }
 
+    /// Whether an ahead picture (`is_ahead`) shows everything painted there: at full resolution
+    /// it is the painted copy itself; zoomed out only if it was reduced at its level and filter
+    /// after the last paint (a picture of another level is older: from before the stroke, built
+    /// ahead of the zoom, or reduced before the paint since). Zooming out while drawing showed
+    /// those, the stroke in pieces until the pen was lifted.
+    pub(super) fn ahead_current(&self, key: &TileKey) -> bool {
+        if key.mip_factor <= 1 {
+            return true;
+        }
+        let reduced = if is_group_layer(key.layer_id) { &self.ahead.projection_reduced } else { &self.ahead.reduced };
+        reduced.get(&(key.layer_id, key.tile_index)) == Some(&(key.mip_factor, key.smooth))
+    }
+
     pub(super) fn is_ahead(&self, key: &TileKey) -> bool {
         if is_group_layer(key.layer_id) {
             return !self.ahead.positions.is_empty() && self.ahead.positions.contains(&(key.layer_id, key.tile_index));
