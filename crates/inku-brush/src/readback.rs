@@ -3,6 +3,8 @@
 //! finished ones over in submit order and recycles their buffers. Shared by the brush engine
 //! (`brush::gpu_ink`) and the Blend tool (`brush::gpu_wet`); `P` is what each keeps about a submit to read its
 //! results. `Dirty` decides when a stroke's changed tiles come back at all (a bandwidth budget).
+//! Held (`set_hold`), the finished ones are kept instead, to be handed over on another thread
+//! (`take_held`, `Held::apply`), which sends their buffers back.
 
 use inku_core::raster::IRect;
 use std::{
@@ -78,11 +80,54 @@ pub(crate) struct Readbacks<P> {
     free: Vec<wgpu::Buffer>,
     /// Submits whose results have not been handed over yet, oldest first.
     pending: VecDeque<Mapping<P>>,
+    /// Held (`set_hold`): the finished submits not handed over, oldest first, for `take_held`.
+    held: Option<Vec<Mapping<P>>>,
+    /// Staging buffers coming back from `Held::apply` on other threads.
+    back: (std::sync::mpsc::Sender<wgpu::Buffer>, std::sync::mpsc::Receiver<wgpu::Buffer>),
+}
+
+/// Finished submits taken out of `Readbacks` (`take_held`), to be read on any thread.
+pub(crate) struct Held<P> {
+    entries: Vec<Mapping<P>>,
+    back: std::sync::mpsc::Sender<wgpu::Buffer>,
+}
+
+impl<P> Held<P> {
+    /// Hand each submit's mapped bytes and its `P` to `apply`, oldest first, then send its
+    /// buffer back for reuse. On error the rest is dropped.
+    pub(crate) fn apply(self, mut apply: impl FnMut(&[u8], &P) -> Result<(), ()>) -> Result<(), ()> {
+        for entry in self.entries {
+            {
+                let view = entry.staging.slice(..entry.bytes).get_mapped_range().map_err(|_| ())?;
+                apply(&view, &entry.info)?;
+            }
+            entry.staging.unmap();
+            let _ = self.back.send(entry.staging);
+        }
+        Ok(())
+    }
 }
 
 impl<P> Readbacks<P> {
     pub(crate) fn new(label: &'static str) -> Self {
-        Self { label, free: Vec::new(), pending: VecDeque::new() }
+        Self { label, free: Vec::new(), pending: VecDeque::new(), held: None, back: std::sync::mpsc::channel() }
+    }
+
+    /// Hold the finished submits (`take_held` takes them) instead of handing them to `collect`'s
+    /// `apply`; or (false) hand them over again, what is held first.
+    pub(crate) fn set_hold(&mut self, on: bool) {
+        if on && self.held.is_none() {
+            self.held = Some(Vec::new());
+        } else if !on {
+            debug_assert!(self.held.as_ref().is_none_or(Vec::is_empty), "held readbacks dropped: take_held first");
+            self.held = None;
+        }
+    }
+
+    /// The finished submits held since the last call (None: none, or not holding).
+    pub(crate) fn take_held(&mut self) -> Option<Held<P>> {
+        let held = self.held.as_mut().filter(|h| !h.is_empty())?;
+        Some(Held { entries: std::mem::take(held), back: self.back.0.clone() })
     }
 
     /// Submits in flight, i.e. results not handed over yet.
@@ -96,6 +141,11 @@ impl<P> Readbacks<P> {
 
     /// A staging buffer of at least `bytes` for the next submit, recycled when one is free.
     pub(crate) fn staging(&mut self, device: &wgpu::Device, bytes: u64) -> wgpu::Buffer {
+        while let Ok(buffer) = self.back.1.try_recv() {
+            if self.free.len() <= MAX_IN_FLIGHT {
+                self.free.push(buffer);
+            }
+        }
         if let Some(i) = self.free.iter().position(|b| b.size() >= bytes) {
             return self.free.swap_remove(i);
         }
@@ -184,6 +234,11 @@ impl<P> Readbacks<P> {
     fn hand_over(&mut self, entry: Mapping<P>, blocked_us: u64, apply: &mut impl FnMut(&[u8], &P) -> Result<(), ()>) -> Result<(), ()> {
         if entry.state.load(Ordering::Acquire) != MAP_OK {
             return Err(());
+        }
+        if let Some(held) = self.held.as_mut() {
+            inku_diag::perf::gpu_submit(blocked_us, entry.bytes);
+            held.push(entry);
+            return Ok(());
         }
         {
             let view = entry.staging.slice(..entry.bytes).get_mapped_range().map_err(|_| ())?;

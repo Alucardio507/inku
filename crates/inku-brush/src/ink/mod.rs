@@ -83,6 +83,8 @@ pub(super) struct Dabs {
     pub(super) gpu: Option<crate::gpu_ink::GpuBrushEngine>,
     /// Hand GPU results to the canvas on the GPU too (see `Stroke::set_gpu_capture`).
     gpu_capture: bool,
+    /// Keep the results that come back for `take_held` (see `Engine::hold`).
+    hold: bool,
     /// Set when there is no GPU engine or it failed: the rest of the stroke draws nothing.
     gpu_failed: bool,
     /// Footprints generated so far and not yet stamped, and the rows of their sweeps.
@@ -122,6 +124,7 @@ impl Dabs {
             turning: Turning::new(),
             th,
             gpu: None,
+            hold: false,
             gpu_capture: false,
             gpu_failed: false,
             batch: Vec::new(),
@@ -302,7 +305,10 @@ impl Dabs {
                 self.gpu = crate::gpu_ink::GpuBrushEngine::try_new(self.tw as u32, self.th as u32);
             }
             match self.gpu.as_mut() {
-                Some(engine) => engine.set_capture(self.gpu_capture),
+                Some(engine) => {
+                    engine.set_capture(self.gpu_capture);
+                    engine.hold(self.hold);
+                }
                 None => {
                     inku_diag::log::warn("no GPU brush engine; the stroke draws nothing");
                     self.gpu_failed = true;
@@ -360,6 +366,22 @@ impl Engine for Dabs {
     fn detach(&mut self) -> Option<crate::readback::Detached> {
         let Some(engine) = self.gpu.as_mut() else { return Some(Box::new(|_| {})) };
         let visits = engine.detach().ok()?;
+        Some(Box::new(move |sink: &mut dyn inku_doc::PixelSink| {
+            visits(&mut |rect, painted, spans| {
+                gpu::write_back_spans(sink, rect, painted, spans);
+            })
+        }))
+    }
+
+    fn hold(&mut self, on: bool) {
+        self.hold = on;
+        if let Some(engine) = self.gpu.as_mut() {
+            engine.hold(on);
+        }
+    }
+
+    fn take_held(&mut self) -> Option<crate::readback::Detached> {
+        let visits = self.gpu.as_mut()?.take_held()?;
         Some(Box::new(move |sink: &mut dyn inku_doc::PixelSink| {
             visits(&mut |rect, painted, spans| {
                 gpu::write_back_spans(sink, rect, painted, spans);

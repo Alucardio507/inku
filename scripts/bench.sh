@@ -21,7 +21,9 @@
 #     -o DIR        session directory (default ~/.cache/inku/bench/<time>; `latest` links to it)
 #     -n            no build (use target/release/inku as it is)
 #     -P            no CPU pinning (default: pinned to the fastest cores on hybrid CPUs)
-#     -w            wake the screens first if they are off (KDE); without it a dark screen is an error
+#     -D            on the desktop: the app's window on your screen (default: headless, in a sway of
+#                   its own on the GPU's render node, nothing shown; needs sway or nix)
+#     -w            with -D: wake the screens first if they are off (KDE); else a dark screen is an error
 #     -l            list scenarios and groups, then quit
 #     -p            plan only: what would run and roughly how long, then quit
 # Exit: 0 ok; 1 a run failed, or the comparison found FAIL / WORSE / differing screenshots;
@@ -30,8 +32,8 @@ set -uo pipefail
 cd "$(dirname "$0")/.."
 ROOT=$PWD
 
-runs=3 modes=capped base_rev="" base_env="" new_env="" both_env="" frames=0 out="" build=1 pin=1 wake=0 cap=240 image=""
-while getopts "r:uUc:i:b:B:N:e:fo:nPwlph" opt; do
+runs=3 modes=capped base_rev="" base_env="" new_env="" both_env="" frames=0 out="" build=1 pin=1 wake=0 cap=240 image="" headless=1
+while getopts "r:uUc:i:b:B:N:e:fo:nPDwlph" opt; do
   case $opt in
     r) runs=$OPTARG ;;
     u) modes=uncapped ;;
@@ -46,6 +48,7 @@ while getopts "r:uUc:i:b:B:N:e:fo:nPwlph" opt; do
     o) out=$OPTARG ;;
     n) build=0 ;;
     P) pin=0 ;;
+    D) headless=0 ;;
     w) wake=1 ;;
     l) list=1 ;;
     p) plan=1 ;;
@@ -125,7 +128,26 @@ if [ $pin = 1 ] && command -v taskset >/dev/null; then
   nfast=$(for f in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/cpuinfo_max_freq; do cat "$f"; done 2>/dev/null | sort -n | uniq -c | tail -1 | awk '{print $1}')
   [ -n "$fast" ] && [ "${nfast:-$all}" -lt "$all" ] && pin_cmd=(taskset -c "$fast")
 fi
-if command -v kscreen-doctor >/dev/null; then
+# Headless: a sway of its own (the headless backend, rendering on the GPU's render node, so the
+# GPU canvas runs as on a screen), the runs' windows in it: nothing shows on the user's screens.
+display_env=()
+if [ $headless = 1 ]; then
+  sway_bin=$(command -v sway || true)
+  [ -n "$sway_bin" ] || sway_bin=$(nix build --no-link --print-out-paths nixpkgs#sway 2>/dev/null | tail -1)/bin/sway
+  [ -x "$sway_bin" ] || die "no sway for headless runs (install it, or -D to run on the desktop)"
+  render=$(ls /dev/dri/renderD* 2>/dev/null | head -1)
+  [ -n "$render" ] || die "no GPU render node for headless runs (-D to run on the desktop)"
+  hl=$(mktemp -d); chmod 700 "$hl"
+  printf 'output * mode 2560x1440@%sHz\n' "$cap" >"$hl/config"
+  # (In a session of its own: nixpkgs' sway is a wrapper, and the whole group must go at the end.)
+  setsid env -i HOME="$HOME" PATH="$PATH" XDG_RUNTIME_DIR="$hl" WLR_BACKENDS=headless WLR_RENDERER=vulkan \
+    WLR_RENDER_DRM_DEVICE="$render" WLR_LIBINPUT_NO_DEVICES=1 "$sway_bin" -c "$hl/config" >"$hl/sway.log" 2>&1 &
+  sway_pid=$!
+  trap 'kill -- -$sway_pid 2>/dev/null; wait $sway_pid 2>/dev/null; rm -rf "$hl"' EXIT
+  for _ in $(seq 50); do [ -S "$hl/wayland-1" ] && break; sleep 0.1; done
+  [ -S "$hl/wayland-1" ] || die "headless sway did not start ($(tail -3 "$hl/sway.log")); -D to run on the desktop"
+  display_env=(XDG_RUNTIME_DIR="$hl" WAYLAND_DISPLAY=wayland-1)
+elif command -v kscreen-doctor >/dev/null; then
   if timeout 5 kscreen-doctor --dpms show 2>/dev/null | grep -q ': off'; then
     if [ $wake = 1 ]; then
       timeout 5 kscreen-doctor --dpms on >/dev/null 2>&1; sleep 2
@@ -144,6 +166,7 @@ mkdir -p "$session" || die "cannot create $session"
 [ -z "$out" ] && ln -sfn "$session" "$(dirname "$session")/latest"
 {
   echo "scenarios: $scenarios"; echo "runs a side: $runs; modes: $modes"; echo "pin: ${pin_cmd[*]:-none}"
+  echo "display: $([ $headless = 1 ] && echo "headless sway on $render" || echo desktop)"
   echo "new: $NEW_BIN ($(git describe --always --dirty --abbrev=10 --exclude='*' 2>/dev/null)) env: $both_env $new_env"
   [ $ab = 1 ] && echo "base: $BASE_BIN (${base_rev:-same binary}) env: $both_env $base_env"
 } >"$session/session.txt"
@@ -159,7 +182,7 @@ run_one() { # side mode index
   local t0=$SECONDS
   # (INKU_BENCH_OUT/SHOTS too, so older base builds without INKU_BENCH_DIR write the same layout.)
   # shellcheck disable=SC2086
-  env $envs INKU_BENCH="$scenarios" INKU_BENCH_DIR="$dir" INKU_BENCH_OUT="$dir/report.txt" INKU_BENCH_SHOTS="$dir/shots" \
+  env "${display_env[@]}" $envs INKU_BENCH="$scenarios" INKU_BENCH_DIR="$dir" INKU_BENCH_OUT="$dir/report.txt" INKU_BENCH_SHOTS="$dir/shots" \
     INKU_BENCH_UNCAPPED=$unc INKU_BENCH_HZ=$hz INKU_BENCH_IMAGE="$image" INKU_BENCH_BRIEF=1 INKU_BENCH_FRAMES=$frames \
     timeout $((per_run * 3 + 120)) "${pin_cmd[@]}" "$bin" >"$dir/stdout.txt" 2>"$dir/stderr.txt"
   local code=$?

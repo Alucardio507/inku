@@ -911,9 +911,28 @@ impl GpuBrushEngine {
         }
         let context = self.context.clone();
         let period = context.queue.get_timestamp_period();
+        let held = self.readbacks.take_held();
         let mut readbacks = std::mem::replace(&mut self.readbacks, Readbacks::new("inku GPU brush readback"));
+        readbacks.set_hold(false);
         Ok(Box::new(move |visit| {
-            if readbacks.collect(&context, Collect::All, |view, entry| visit_submitted(view, entry, period, visit)).is_err() {
+            let held_ok = held.is_none_or(|h| h.apply(|view, entry| visit_submitted(view, entry, period, visit)).is_ok());
+            if !held_ok || readbacks.collect(&context, Collect::All, |view, entry| visit_submitted(view, entry, period, visit)).is_err() {
+                inku_diag::log::warn("GPU brush results were lost; part of this stroke may be missing");
+            }
+        }))
+    }
+
+    /// Keep finished results (`take_held`) instead of handing them to `collect`'s `visit`.
+    pub(crate) fn hold(&mut self, on: bool) {
+        self.readbacks.set_hold(on);
+    }
+
+    /// The results held since the last call, to be visited on any thread (as `detach`'s).
+    pub(crate) fn take_held(&mut self) -> Option<crate::readback::Visits> {
+        let held = self.readbacks.take_held()?;
+        let period = self.context.queue.get_timestamp_period();
+        Some(Box::new(move |visit| {
+            if held.apply(|view, entry| visit_submitted(view, entry, period, visit)).is_err() {
                 inku_diag::log::warn("GPU brush results were lost; part of this stroke may be missing");
             }
         }))

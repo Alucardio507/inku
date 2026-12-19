@@ -35,7 +35,13 @@ pub struct Stroke {
     path: Path,
     /// Scratch for what `path` hands on (reused).
     drawn: Vec<PenSample>,
+    /// Where the GPU results go instead of the document (`write_elsewhere`).
+    elsewhere: Option<Elsewhere>,
 }
+
+/// Takes a stroke's GPU results, in order, to write them into a sink elsewhere (another
+/// thread's `inku_doc::TileWrites`): see `Stroke::write_elsewhere`.
+pub type Elsewhere = Box<dyn FnMut(crate::readback::Detached)>;
 
 impl Stroke {
     /// `style` is the tool's style when the stroke begins; the dock/scroll wheel may update it
@@ -53,6 +59,7 @@ impl Stroke {
             speed: 0.0,
             path: Path::new(style.path),
             drawn: Vec::new(),
+            elsewhere: None,
         }
     }
 
@@ -70,6 +77,7 @@ impl Stroke {
         for e in &mut self.engines {
             e.end_batch(doc, &st);
         }
+        self.ship();
     }
 
     /// Bring home the GPU brush results that have finished since the last call, without waiting
@@ -83,7 +91,72 @@ impl Stroke {
         for e in &mut self.engines {
             wrote |= e.collect(doc, Collect::Ready);
         }
-        wrote
+        wrote | self.ship()
+    }
+
+    /// From now on (before the first sample, so the document is never written meanwhile), the
+    /// GPU results go to `to`, in order, instead of into the document: the canvas writes them
+    /// into the layer's tiles on another thread while the stroke is drawn, and the stroke ends
+    /// with `end_elsewhere`. The engines still read the document where the stroke first touches
+    /// it, which must therefore stay as it was before the stroke.
+    pub fn write_elsewhere(&mut self, to: Elsewhere) {
+        debug_assert!(self.engines.is_empty(), "write_elsewhere after the first sample");
+        for e in &mut self.engines {
+            e.hold(true);
+        }
+        self.elsewhere = Some(to);
+    }
+
+    /// The results go into the document again from now on (what was kept goes elsewhere
+    /// first).
+    pub fn stop_elsewhere(&mut self) {
+        self.ship();
+        for e in &mut self.engines {
+            e.hold(false);
+        }
+        self.elsewhere = None;
+    }
+
+    /// Whether the results go elsewhere (`write_elsewhere`).
+    pub fn writes_elsewhere(&self) -> bool {
+        self.elsewhere.is_some()
+    }
+
+    /// Hand what the engines kept to `elsewhere`, in order. True if anything went.
+    fn ship(&mut self) -> bool {
+        let Some(to) = self.elsewhere.as_mut() else { return false };
+        let mut shipped = false;
+        for e in &mut self.engines {
+            if let Some(job) = e.take_held() {
+                to(job);
+                shipped = true;
+            }
+        }
+        shipped
+    }
+
+    /// `detach` for a stroke that writes elsewhere: the path's last pieces are drawn and
+    /// everything still on its way goes to `elsewhere` as well (waited for there). The document
+    /// is not written. `elsewhere` is let go of: nothing more goes there.
+    pub fn end_elsewhere(&mut self, doc: &mut Doc) {
+        self.end_path(doc);
+        let Some(mut to) = self.elsewhere.take() else { return };
+        for e in &mut self.engines {
+            if let Some(job) = e.take_held() {
+                to(job);
+            }
+            match e.detach() {
+                Some(part) => to(part),
+                None => {
+                    // (The device failed: what came back is kept and goes too.)
+                    e.collect(doc, Collect::All);
+                    if let Some(job) = e.take_held() {
+                        to(job);
+                    }
+                }
+            }
+            e.hold(false);
+        }
     }
 
     /// What the wet engine picks paint up from besides the layer it paints on: the layers around
@@ -172,6 +245,7 @@ impl Stroke {
             self.batching = batching;
         }
         self.drawn = drawn;
+        self.ship();
     }
 
     /// Draw at a sample with the engine for the brush, starting it if it has none yet.
@@ -179,7 +253,7 @@ impl Stroke {
         match self.engines.iter_mut().find(|e| e.is_wet() == st.blend) {
             Some(e) => e.draw(doc, st, x, y, s, self.batching),
             None => {
-                let how = engine::Start { capture: self.gpu_capture, batching: self.batching, source: &self.source };
+                let how = engine::Start { capture: self.gpu_capture, batching: self.batching, source: &self.source, hold: self.elsewhere.is_some() };
                 let e = engine::start(doc, st, x, y, s, how);
                 self.engines.push(e);
             }
@@ -215,6 +289,7 @@ impl Stroke {
         if let Some(s) = self.sample {
             self.draw(doc, &s);
         }
+        self.ship();
     }
 
     /// Add one sample with only a position (canvas space) and a raw pressure 0..1, and (outside
@@ -239,6 +314,7 @@ impl Stroke {
             self.draw(doc, s);
         }
         self.drawn = drawn;
+        self.ship();
     }
 
     /// What the sensors see at a drawn sample (with the stroke's distance, time and speed).

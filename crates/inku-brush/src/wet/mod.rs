@@ -353,11 +353,13 @@ impl Smudge {
     /// The brush touches down: it picks up the pixels under it (nothing is painted, so a click
     /// with the Blend tool changes nothing), and a brush dipped in paint (`charge`) leaves some
     /// where it touched (`tap`, following the pen's pressure by default).
-    pub(super) fn start(doc: &mut Doc, st: &BrushProgram, x: f64, y: f64, s: &Sample, capture: bool, source: Option<Arc<PickupSource>>) -> Smudge {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn start(doc: &mut Doc, st: &BrushProgram, x: f64, y: f64, s: &Sample, capture: bool, hold: bool, source: Option<Arc<PickupSource>>) -> Smudge {
         let (st, size, strength) = wet_at(st, s);
         let mut smudge = Smudge::new(doc, x, y, size, &st, source);
         if let Some(engine) = smudge.gpu.as_mut() {
             engine.set_capture(capture);
+            engine.hold(hold);
         }
         if st.charge > 0.0 && st.tap > 0.0 && strength > 0.002 {
             // The Blend tool's touch-down, carrying only what it picked up there, would change
@@ -412,6 +414,19 @@ impl Engine for Smudge {
     fn detach(&mut self) -> Option<crate::readback::Detached> {
         let Some(gpu) = self.gpu.as_mut() else { return Some(Box::new(|_| {})) };
         let visits = gpu.detach().ok()?;
+        Some(Box::new(move |sink: &mut dyn inku_doc::PixelSink| {
+            visits(&mut |r, px, spans| paint::write_spans(sink, r, px, spans))
+        }))
+    }
+
+    fn hold(&mut self, on: bool) {
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.hold(on);
+        }
+    }
+
+    fn take_held(&mut self) -> Option<crate::readback::Detached> {
+        let visits = self.gpu.as_mut()?.take_held()?;
         Some(Box::new(move |sink: &mut dyn inku_doc::PixelSink| {
             visits(&mut |r, px, spans| paint::write_spans(sink, r, px, spans))
         }))

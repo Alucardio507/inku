@@ -1,8 +1,8 @@
-//! Writes made off the UI thread: the end of a brush stroke written into copies of the layer's
-//! tiles on another thread (`TileWrites`, taken with `Doc::take_writes`), and swapped in at once
-//! with its undo step (`Doc::put_writes`), so lifting the pen does not wait for the last
-//! readback to be copied (a canvas-wide eraser stroke brought back 64 MB there: ~9 ms of the
-//! UI thread, a frame or two).
+//! Writes made off the UI thread: a brush stroke's readbacks written into copies of the layer's
+//! tiles on another thread while it is drawn and at its end (`TileWrites`, taken with
+//! `Doc::take_writes` when it begins), and swapped in at once with its undo step
+//! (`Doc::put_writes`), so neither drawing nor lifting the pen waits for readbacks to be copied
+//! (a canvas-wide eraser stroke brought back 64 MB at its end: ~9 ms of the UI thread).
 //!
 //! What writes pixels is a `PixelSink`: the document itself, or `TileWrites`. Until it is put
 //! back, the layer must not change in any other way (its owner waits for it first): its tiles
@@ -78,6 +78,20 @@ impl Doc {
     /// new pixels, the pictures their damage, and the stroke ends (`end_stroke`, with the patches
     /// worked out by `TileWrites::end_stroke` if it ran). True if a history entry was made.
     pub fn put_writes(&mut self, writes: TileWrites) -> bool {
+        let (stale, patches) = self.apply_writes(writes);
+        self.finish_stroke_with(None, if stale { None } else { patches })
+    }
+
+    /// Put `writes` back while the stroke goes on (it is written here from now on): the tiles
+    /// and the damage as `put_writes`, the stroke not ended (its undo step is worked out here at
+    /// its end).
+    pub fn merge_writes(&mut self, writes: TileWrites) {
+        self.apply_writes(writes);
+    }
+
+    /// The tiles and damage of `writes` into the layer. (Whether a tile had changed meanwhile,
+    /// the patches if worked out.)
+    fn apply_writes(&mut self, writes: TileWrites) -> (bool, Option<Vec<Patch>>) {
         let TileWrites { base, written, damage, own, patches, .. } = writes;
         let mut stale = false;
         let mut written: Vec<(usize, (Vec<u32>, IRect))> = written.into_iter().collect();
@@ -107,7 +121,7 @@ impl Doc {
             }
         }
         drop(base);
-        self.finish_stroke_with(None, if stale { None } else { patches })
+        (stale, patches)
     }
 }
 

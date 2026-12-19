@@ -104,7 +104,7 @@ impl TileTextureCache {
                 smooth: self.smooth,
                 gpu_mips: self.gpu_mips,
             };
-            if self.is_ahead(&key) {
+            if self.is_ahead(&key) || self.group_painted(&key) {
                 continue;
             }
             let shown_rev = self.textures.get(&key).map(|e| e.revision);

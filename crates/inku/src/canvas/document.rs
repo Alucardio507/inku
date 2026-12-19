@@ -143,6 +143,7 @@ impl InkCanvas {
             st.saved_id = st.doc.state_id();
             st.mode = Mode::Idle;
             st.stroke = None;
+            st.stroke_writes = None;
             match framing {
                 Some((u, v, rel)) => {
                     let fit = st.exact_fit(w, h);

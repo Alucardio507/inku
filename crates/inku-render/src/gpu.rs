@@ -47,6 +47,15 @@ impl TileTextureCache {
         enabled && self.gpu.as_ref().is_some_and(|g| g.can_scatter())
     }
 
+    /// Whether a group's picture at `key` merges the running stroke's layer where the stroke
+    /// painted: it may show paint the document does not have yet, even when the group was
+    /// formed after the stroke began (so not in `ahead.positions`). For checks only.
+    pub(super) fn group_painted(&self, key: &TileKey) -> bool {
+        let Some((index, id)) = self.ahead.layer.filter(|_| is_group_layer(key.layer_id)) else { return false };
+        let k = (u64::MAX - key.layer_id) as usize;
+        self.ahead.tiles.contains(&(id, key.tile_index)) && self.group_layers(k).is_some_and(|layers| layers.contains(&index))
+    }
+
     pub(super) fn is_ahead(&self, key: &TileKey) -> bool {
         if is_group_layer(key.layer_id) {
             return !self.ahead.positions.is_empty() && self.ahead.positions.contains(&(key.layer_id, key.tile_index));
@@ -66,6 +75,7 @@ impl TileTextureCache {
             return;
         }
         self.smooth = smooth;
+        self.ahead.layer = Some((layer_index, layer_id));
         let (tw, th) = stack.tile_grid();
         let canvas = (stack.width(), stack.height());
         let (t, g) = (doc::TILE, doc::GUTTER);
@@ -129,10 +139,14 @@ impl TileTextureCache {
                 let mut uploads = usize::MAX;
                 self.update_sources(stack, &[(layer_index, tx, ty)], &mut uploads);
                 if !self.source_current(stack, layer_index, tx, ty) {
+                    self.ahead.missed = true;
                     continue; // (no atlas room: the readback brings it)
                 }
             }
-            let Some(slot) = self.paintable_source(stack, layer_index, tx, ty) else { continue };
+            let Some(slot) = self.paintable_source(stack, layer_index, tx, ty) else {
+                self.ahead.missed = true;
+                continue;
+            };
             self.ahead.sources.insert((layer_id, tile_index));
             if let Some(source) = self.sources.get_mut(&(layer_id, tile_index)) {
                 source.used = self.tick;
@@ -187,13 +201,34 @@ impl TileTextureCache {
             let Some(revision) = stack.take_tile_damage(layer_index, tx, ty) else { continue };
             let serial = self.take_serial.entry((layer_id, tile_index)).or_insert(0);
             *serial += 1;
+            let serial = *serial;
             entry.revision = revision;
-            entry.serial = *serial;
+            entry.serial = serial;
             self.prepared.remove(&key0);
+            // Its zoomed-out picture, reduced from the resident copy since the last paint, is
+            // current too. (A stroke's readbacks all land at its end now: without this, every
+            // tile it painted was reduced again on the frame after.)
+            if let Some(&(factor, smooth)) = self.ahead.reduced.get(&(layer_id, tile_index)) {
+                let key = TileKey { mip_factor: factor, smooth, gpu_mips: self.gpu_flag(smooth, factor), ..key0 };
+                if let Some(entry) = self.textures.get_mut(&key).filter(|e| matches!(e.texture, TileTex::Gpu(_))) {
+                    entry.revision = revision;
+                    entry.serial = serial;
+                    self.prepared.remove(&key);
+                }
+            }
         }
         self.ahead.tiles.clear();
         self.ahead.reduced.clear();
+        self.ahead.missed = false;
+        self.ahead.layer = None;
         self.projection_stroke_ended(stack);
+    }
+
+    /// Whether the running stroke painted a tile the GPU canvas could not take (no atlas room):
+    /// it shows only through the document, which must then get the stroke's pixels as they come
+    /// back, not at its end.
+    pub fn gpu_stroke_missed(&self) -> bool {
+        self.ahead.missed
     }
 
     /// The floating transform picture for the GPU canvas (uploaded once per `id`).

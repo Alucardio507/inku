@@ -33,6 +33,11 @@ pub(super) trait Engine {
     /// The stroke ended: take the GPU results still on their way, to be waited for and written
     /// elsewhere (`Stroke::detach`). None if the device failed meanwhile (`collect(All)` then).
     fn detach(&mut self) -> Option<crate::readback::Detached>;
+    /// Keep the GPU results that come back (`take_held`) instead of writing them into the
+    /// document (`Stroke::write_elsewhere`).
+    fn hold(&mut self, on: bool);
+    /// The results kept since the last call, to be written into a sink on another thread.
+    fn take_held(&mut self) -> Option<crate::readback::Detached>;
     /// Keep a GPU-side copy of the results from now on (`take_outputs`).
     fn set_capture(&mut self, on: bool);
     /// The results captured since the last call.
@@ -50,15 +55,18 @@ pub(super) struct Start<'a> {
     pub batching: bool,
     /// The layers around, for the wet engine's pick-up (`PickFrom`).
     pub source: &'a Option<Arc<PickupSource>>,
+    /// Keep the results from the first sample on (`Engine::hold`).
+    pub hold: bool,
 }
 
 /// The engine for `st`, started by its first sample (drawn).
 pub(super) fn start(doc: &mut Doc, st: &BrushProgram, x: f64, y: f64, s: &Sample, how: Start) -> Box<dyn Engine> {
     if st.blend {
-        Box::new(Smudge::start(doc, st, x, y, s, how.capture, how.source.clone()))
+        Box::new(Smudge::start(doc, st, x, y, s, how.capture, how.hold, how.source.clone()))
     } else {
         let mut dabs = Dabs::new(doc.width(), doc.height());
         dabs.set_capture(how.capture);
+        dabs.hold(how.hold);
         dabs.draw(doc, st, x, y, s, how.batching);
         Box::new(dabs)
     }

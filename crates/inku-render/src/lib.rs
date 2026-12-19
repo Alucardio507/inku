@@ -297,6 +297,12 @@ struct GpuAhead {
     painted_region: HashMap<usize, IRect>,
     /// Ahead group pictures merged during the stroke.
     projection_merged: HashSet<(u64, usize)>,
+    /// A tile the stroke painted could not be painted here (no atlas room): it shows only once
+    /// the document has the stroke's pixels (`gpu_stroke_missed`).
+    missed: bool,
+    /// The layer the stroke paints (index, id): the groups that merge it show its paint where
+    /// it painted, ahead of the document (`group_painted`).
+    layer: Option<(usize, u64)>,
 }
 
 /// Revision recorded for a resident copy of a tile the document does not have yet (a GPU stroke

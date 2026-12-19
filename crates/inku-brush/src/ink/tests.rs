@@ -25,6 +25,39 @@ pub(crate) fn end_elsewhere(s: &mut crate::stroke::Stroke, d: &mut Doc) -> bool 
     d.put_writes(writes)
 }
 
+/// A stroke written elsewhere from its start (`Stroke::write_elsewhere`): its results go to a
+/// thread that writes them into the layer's tiles while it is drawn.
+pub(crate) struct Throughout {
+    jobs: std::sync::mpsc::Sender<crate::readback::Detached>,
+    done: std::thread::JoinHandle<inku_doc::TileWrites>,
+}
+
+/// Before the first sample: the stroke's results go to a thread from now on.
+pub(crate) fn write_throughout(s: &mut crate::stroke::Stroke, d: &Doc) -> Throughout {
+    let mut writes = d.take_writes().expect("in a stroke, no selection");
+    let (jobs, rx) = std::sync::mpsc::channel::<crate::readback::Detached>();
+    let done = std::thread::spawn(move || {
+        for job in rx {
+            job(&mut writes);
+        }
+        writes.end_stroke();
+        writes
+    });
+    let tx = jobs.clone();
+    s.write_elsewhere(Box::new(move |job| tx.send(job).expect("the writes thread")));
+    Throughout { jobs, done }
+}
+
+/// The end of a stroke written throughout: the rest goes there too, then everything is put
+/// back with the undo step. True if a history entry was made.
+pub(crate) fn end_throughout(s: &mut crate::stroke::Stroke, d: &mut Doc, t: Throughout) -> bool {
+    s.end_elsewhere(d);
+    let Throughout { jobs, done } = t;
+    drop(jobs); // (the stroke let go of its own in `end_elsewhere`)
+    let writes = done.join().expect("the writes thread");
+    d.put_writes(writes)
+}
+
 fn stroke_of(opts: BrushPreset) -> (Doc, Stroke) {
     let mut d = Doc::new(200, 200);
     d.begin_stroke();
@@ -347,6 +380,8 @@ fn gpu_brush_readback_may_lag_without_changing_the_picture() {
         InTurns,
         /// Held to the end, and the end written on another thread.
         Elsewhere,
+        /// Every result written on another thread, as it comes.
+        Throughout,
     }
     let paint = |back: Back| {
         let mut d = Doc::new(640, 600);
@@ -357,6 +392,7 @@ fn gpu_brush_readback_may_lag_without_changing_the_picture() {
         let mut s = Stroke::new(style);
         d.begin_stroke();
         crate::readback::HOLD_READBACKS.set(matches!(back, Back::AtTheEnd | Back::Elsewhere));
+        let throughout = (back == Back::Throughout).then(|| write_throughout(&mut s, &d));
         s.add_pen(&mut d, PenSample::at(60.0, 120.0, 0.4));
         // A weaving path that overlaps itself, so rows are repainted by several submits and
         // the order the results are applied in matters; then down and back up the canvas, so
@@ -373,8 +409,17 @@ fn gpu_brush_readback_may_lag_without_changing_the_picture() {
                     crate::readback::HOLD_READBACKS.set(i % 40 < 25);
                     s.poll(&mut d);
                 }
+                Back::Throughout => {
+                    s.poll(&mut d);
+                }
                 _ => {}
             }
+        }
+        if let Some(t) = throughout {
+            // (The document was not written while the stroke was drawn.)
+            assert_eq!(d.pixel_at(300, 120), inku_core::pixel::pixel(30, 160, 90, 255));
+            assert!(end_throughout(&mut s, &mut d, t));
+            return d;
         }
         if back == Back::Elsewhere {
             assert!(end_elsewhere(&mut s, &mut d));
@@ -388,7 +433,7 @@ fn gpu_brush_readback_may_lag_without_changing_the_picture() {
         d
     };
     let waited = paint(Back::Waited);
-    for back in [Back::Lagging, Back::AtTheEnd, Back::InTurns, Back::Elsewhere] {
+    for back in [Back::Lagging, Back::AtTheEnd, Back::InTurns, Back::Elsewhere, Back::Throughout] {
         let d = paint(back);
         for y in 0..600 {
             for x in 0..640 {

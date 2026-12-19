@@ -144,7 +144,8 @@ fn white(w: i32, h: i32) -> Doc {
 fn wet_readback_may_lag_or_wait_without_changing_the_picture() {
     // A U over three tile rows: its top row's changed tiles are not side by side (two runs
     // sharing rows), and the readback comes back after every event, as it finishes, all at once
-    // at the end, or held for a while and let go in turns.
+    // at the end, held for a while and let go in turns, or written on another thread as it
+    // comes (5).
     let paint = |back: u8| {
         let mut d = Doc::new(768, 600);
         d.fill_rect(IRect { x0: 0, y0: 0, x1: 300, y1: 600 }, inku_core::pixel::pixel(240, 30, 20, 255));
@@ -153,6 +154,7 @@ fn wet_readback_may_lag_or_wait_without_changing_the_picture() {
         let mut s = Stroke::new(wet_pen(|o| o.wet.length = 0.6));
         d.begin_stroke();
         crate::readback::HOLD_READBACKS.set(back == 2 || back == 4);
+        let throughout = (back == 5).then(|| crate::ink::tests::write_throughout(&mut s, &d));
         let path: Vec<(f64, f64)> = (0..=60)
             .map(|i| (60.0, 60.0 + 8.0 * i as f64))
             .chain((0..=80).map(|i| (60.0 + 8.0 * i as f64, 540.0)))
@@ -169,8 +171,16 @@ fn wet_readback_may_lag_or_wait_without_changing_the_picture() {
                     crate::readback::HOLD_READBACKS.set(i % 30 < 20);
                     s.poll(&mut d);
                 }
+                5 => {
+                    s.poll(&mut d);
+                }
                 _ => {}
             }
+        }
+        if let Some(t) = throughout {
+            // (Every result written on another thread as it came, the end too.)
+            assert!(crate::ink::tests::end_throughout(&mut s, &mut d, t));
+            return d;
         }
         if back == 4 {
             // (Held to the end, and the end written on another thread, as the canvas does.)
@@ -185,7 +195,7 @@ fn wet_readback_may_lag_or_wait_without_changing_the_picture() {
         d
     };
     let waited = paint(0);
-    for back in [1, 2, 3, 4] {
+    for back in [1, 2, 3, 4, 5] {
         let d = paint(back);
         for y in 0..600 {
             for x in 0..768 {

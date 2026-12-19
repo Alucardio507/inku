@@ -278,6 +278,9 @@ pub(crate) struct State {
     /// A stroke whose end is being written on another thread (see `input::Finishing`): the
     /// document is settled (`settle`) before anything else touches it.
     finishing: Option<input::Finishing>,
+    /// The layer's tiles the running stroke's results are written into on another thread
+    /// (`Stroke::write_elsewhere`); None when they go into the document.
+    stroke_writes: Option<input::SharedWrites>,
     /// A stroke ended outside a pointer event (`pump_finishing`, `settle`): the change is
     /// announced on the next frame.
     announce: bool,
@@ -360,6 +363,7 @@ impl State {
             last_sample_ms: 0,
             stroke: None,
             finishing: None,
+            stroke_writes: None,
             announce: false,
             pressure: 0.0,
             saved_id,
