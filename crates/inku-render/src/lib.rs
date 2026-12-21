@@ -221,6 +221,8 @@ pub struct TileTextureCache {
     ahead: GpuAhead,
     /// The layers' sources on the GPU canvas, by (layer id, tile index) (see `sources`).
     sources: HashMap<(u64, usize), Source>,
+    /// By layer id, the whole-layer maps its sources have followed (see `map_sources`).
+    mapped: HashMap<u64, u64>,
     /// Effect previews made on the GPU, by layer id, and the newest's number (see `preview`).
     previews: HashMap<u64, preview::GpuPreview>,
     hidden_previews: HashMap<u64, preview::GpuPreview>,

@@ -90,6 +90,56 @@ impl TileTextureCache {
         }
     }
 
+    /// A whole layer was inverted or recoloured (or that undone or redone): do the same on the GPU
+    /// to every source kept that holds what the document's tile was made from, all at once,
+    /// instead of uploading each again. The rest (a source further behind, no GPU pass) is left
+    /// to `update_sources`.
+    pub(super) fn map_sources(&mut self, stack: &LayerStack) {
+        if self.gpu.is_none() {
+            return;
+        }
+        let count = (stack.tile_grid().0 * stack.tile_grid().1) as usize;
+        for layer_index in 0..stack.layer_count() {
+            let Some(layer_id) = stack.layer_id(layer_index) else { continue };
+            let maps = stack.layer_maps(layer_index);
+            if self.mapped.insert(layer_id, maps).unwrap_or(0) == maps {
+                continue;
+            }
+            // (One step made them all: one map, but for tiles an older step left behind.)
+            let mut by_map: Vec<(doc::PixelMap, Vec<(usize, u64)>)> = Vec::new();
+            for tile_index in 0..count {
+                let Some((own, was, map)) = stack.tile_map(layer_index, tile_index) else { continue };
+                if self.ahead.sources.contains(&(layer_id, tile_index)) {
+                    continue;
+                }
+                let Some(source) = self.sources.get_mut(&(layer_id, tile_index)).filter(|s| s.revision == was) else { continue };
+                match &mut source.pixels {
+                    SourcePixels::Blank => source.revision = own,
+                    SourcePixels::Colour(colour) => {
+                        *colour = map.apply(*colour);
+                        source.revision = own;
+                    }
+                    SourcePixels::Slot(_) => match by_map.iter_mut().find(|(m, _)| *m == map) {
+                        Some((_, tiles)) => tiles.push((tile_index, own)),
+                        None => by_map.push((map, vec![(tile_index, own)])),
+                    },
+                }
+            }
+            for (map, tiles) in by_map {
+                let slots: Vec<Rc<inku_compositor::GpuSlot>> = tiles.iter().filter_map(|&(i, _)| self.source_slot(layer_id, i)).collect();
+                let refs: Vec<&inku_compositor::GpuSlot> = slots.iter().map(|s| &**s).collect();
+                if !self.gpu.as_mut().is_some_and(|gpu| gpu.map_sources(&refs, map)) {
+                    continue;
+                }
+                for (tile_index, own) in tiles {
+                    if let Some(source) = self.sources.get_mut(&(layer_id, tile_index)) {
+                        source.revision = own;
+                    }
+                }
+            }
+        }
+    }
+
     /// Bring the sources `at` (layer index, tx, ty) up to date from the document, uploading at
     /// most `uploads` of them (counted down). False if one could not be (over the uploads, or no
     /// atlas room).
@@ -156,6 +206,7 @@ impl TileTextureCache {
     pub(super) fn trim_sources(&mut self, stack: &LayerStack) {
         let layers: HashSet<u64> = (0..stack.layer_count()).filter_map(|i| stack.layer_id(i)).collect();
         self.sources.retain(|(layer_id, _), _| layers.contains(layer_id));
+        self.mapped.retain(|layer_id, _| layers.contains(layer_id));
         if self.residency.on {
             return;
         }

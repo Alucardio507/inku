@@ -3,6 +3,50 @@
 
 use super::*;
 
+/// An edit of a whole layer that makes every pixel from itself alone. The GPU canvas does the
+/// same to the tiles it holds instead of getting them all again (`flat.wgsl`, the same integer
+/// maths).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PixelMap {
+    /// White becomes black, black white, every colour its opposite (blue becomes yellow, red
+    /// cyan), and every pixel keeps its alpha. The tiles are premultiplied, where "255 - c" is
+    /// `alpha - c`, so it is exact integer maths: inverting twice gives back precisely the same
+    /// picture, semi-transparent pixels included (if no colour is over its alpha).
+    Invert,
+    /// This colour at the pixel's own opacity.
+    Colour((u8, u8, u8)),
+}
+
+impl PixelMap {
+    pub fn apply(self, value: u32) -> u32 {
+        match self {
+            PixelMap::Invert => invert(value),
+            PixelMap::Colour((r, g, b)) => {
+                let a = value.to_ne_bytes()[3];
+                if a == 0 {
+                    return value;
+                }
+                let m = |c: u8| ((c as u32 * a as u32 + 127) / 255) as u8;
+                u32::from_ne_bytes([m(r), m(g), m(b), a])
+            }
+        }
+    }
+}
+
+fn invert(value: u32) -> u32 {
+    let [r, g, b, a] = value.to_ne_bytes();
+    if a == 0 {
+        return value;
+    }
+    u32::from_ne_bytes([a.saturating_sub(r), a.saturating_sub(g), a.saturating_sub(b), a])
+}
+
+/// Whether inverting the pixel twice gives it back: no colour over its alpha (or no alpha).
+fn premultiplied(value: u32) -> bool {
+    let [r, g, b, a] = value.to_ne_bytes();
+    (a == 0) | ((r <= a) & (g <= a) & (b <= a))
+}
+
 impl Doc {
     /// The pixel value at canvas (x, y); 0 (blank paper) for empty tiles.
     pub fn pixel_at(&self, x: i32, y: i32) -> u32 {
@@ -104,53 +148,52 @@ impl Doc {
         })
     }
 
-    /// Invert the layer's colours: white becomes black, black white, every colour its opposite
-    /// (blue becomes yellow, red cyan), and every pixel keeps its alpha. The tiles are
-    /// premultiplied, where "255 - c" is `alpha - c`, so the inversion is exact integer maths:
-    /// inverting twice gives back precisely the same picture, semi-transparent pixels included.
-    /// One ordinary, undoable document edit.
+    /// Invert the layer's colours (`PixelMap::Invert`). One ordinary, undoable document edit.
     pub fn invert_colors(&mut self) -> bool {
-        self.map_every_pixel(|value| {
-            let [r, g, b, a] = value.to_ne_bytes();
-            if a == 0 {
-                return value;
-            }
-            u32::from_ne_bytes([a.saturating_sub(r), a.saturating_sub(g), a.saturating_sub(b), a])
-        })
-    }
-
-    /// Every pixel drawn becomes `f` of it, as one undoable edit. Returns whether anything
-    /// changed. `tile_for_write` only does the bookkeeping (damage, revision, history; the undo
-    /// keeps the tile's own pixels), and the pixels are worked out on all cores, a tile each,
-    /// each copied there first (`make_mut`). (Serially, a 16k layer took over a second.)
-    fn map_every_pixel(&mut self, f: impl Fn(u32) -> u32 + Send + Sync) -> bool {
-        self.end_stroke();
-        self.begin_stroke();
-        for idx in 0..self.tiles.len() {
-            if self.tiles[idx].is_some() {
-                self.tile_for_write(idx, WHOLE_TILE);
-            }
-        }
-        par_each(&mut self.tiles, |slot| {
-            if let Some(tile) = slot {
-                map_pixels(&mut tile.pix, &f);
-            }
-        });
-        self.end_stroke()
+        self.map_every_pixel(PixelMap::Invert)
     }
 
     /// Every pixel becomes `rgb` at its own opacity (a black line turns exactly `rgb`, not a
     /// darkened one). Returns whether anything changed.
     pub fn recolor(&mut self, rgb: (u8, u8, u8)) -> bool {
-        let (r, g, b) = rgb;
-        self.map_every_pixel(|value| {
-            let a = (value >> 24) as u8;
-            if a == 0 {
-                return value;
+        self.map_every_pixel(PixelMap::Colour(rgb))
+    }
+
+    /// Every pixel drawn becomes `map` of it, as one undoable edit. Returns whether anything
+    /// changed. `tile_for_write` only does the bookkeeping (damage, revision, history; the undo
+    /// keeps the tile's own pixels), and the pixels are worked out on all cores, a tile each,
+    /// each copied there first (`make_mut`). (Serially, a 16k layer took over a second.) The
+    /// tiles' new revisions say they are a map of the old ones (`RenderMeta::from`).
+    fn map_every_pixel(&mut self, map: PixelMap) -> bool {
+        self.end_stroke();
+        self.begin_stroke();
+        for idx in 0..self.tiles.len() {
+            if self.tiles[idx].is_some() {
+                let was = self.render[idx].own;
+                self.tile_for_write(idx, WHOLE_TILE);
+                self.render[idx].from = Some((was, map));
             }
-            let m = |c: u8| ((c as u32 * a as u32 + 127) / 255) as u8;
-            u32::from_ne_bytes([m(r), m(g), m(b), a])
-        })
+        }
+        self.maps += 1;
+        let undoes = std::sync::atomic::AtomicBool::new(map == PixelMap::Invert);
+        par_each(&mut self.tiles, |slot| {
+            let Some(tile) = slot else { return };
+            match map {
+                PixelMap::Invert => {
+                    if !tile.pix.iter().fold(true, |ok, &v| ok & premultiplied(v)) {
+                        undoes.store(false, AtomicOrdering::Relaxed);
+                    }
+                    map_pixels(&mut tile.pix, invert);
+                }
+                PixelMap::Colour(_) => map_pixels(&mut tile.pix, |v| map.apply(v)),
+            }
+        });
+        let changed = self.end_stroke();
+        if changed && let Some(entry) = self.undo.back_mut() {
+            let back = undoes.into_inner().then_some(PixelMap::Invert);
+            entry.map = Some(MapStep { forth: map, back });
+        }
+        changed
     }
 
     /// Every pixel of the layer, premultiplied, `w * h` of them in row order (what an effect
@@ -317,7 +360,7 @@ impl Doc {
         for (slot, tile) in doc.tiles.iter_mut().zip(&self.tiles) {
             *slot = tile.as_ref().map(|t| Box::new(Tile { pix: t.pix.clone(), backup: Backup::None, touch: IRect::EMPTY }));
         }
-        doc.render = self.render.iter().map(|m| RenderMeta { revision: m.revision, damage: IRect::EMPTY, own: m.own }).collect();
+        doc.render = self.render.iter().map(|m| RenderMeta { revision: m.revision, damage: IRect::EMPTY, own: m.own, from: m.from }).collect();
         doc
     }
 }

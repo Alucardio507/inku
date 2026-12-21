@@ -885,3 +885,41 @@ fn an_effect_preview_on_the_gpu_shows_like_its_result() {
         }
     }
 }
+
+/// Inverting or recolouring a whole layer, and undoing an invert, is done on the GPU to the
+/// sources kept there: every one is current with nothing uploaded, and what is shown is the
+/// document's. Several edits between two passes, and one that can only be uploaded, end right too.
+#[test]
+fn a_whole_layer_map_is_done_on_the_gpu() {
+    let Some((mut cache, _gtk)) = gpu_cache() else { return };
+    let mut stack = busy_stack(900, 700, 5);
+    // A tile kept as its colour, too.
+    stack.begin_stroke();
+    stack.fill_rect(IRect { x0: 0, y0: 0, x1: 256, y1: 256 }, inku_core::pixel::Ink::solid(u32::from_ne_bytes([20, 90, 200, 255])));
+    stack.end_stroke();
+    let (tw, th) = stack.tile_grid();
+    settle(&mut cache, &mut stack, 1, true);
+    type Edit = fn(&mut LayerStack) -> bool;
+    let steps: [(&str, Edit, bool); 8] = [
+        ("invert", |s| s.invert_layers(&[0, 1]), true),
+        ("undo", |s| s.undo(), true),
+        ("redo", |s| s.redo(), true),
+        ("invert and undo at once", |s| s.invert_layers(&[0]) && s.undo(), false),
+        ("recolour", |s| s.recolor_layers(&[0], (9, 180, 60)), true),
+        ("undo of the recolour", |s| s.undo(), false),
+        ("redo of the recolour", |s| s.redo(), true),
+        ("invert of the recolour", |s| s.invert_layers(&[0]), true),
+    ];
+    for (what, edit, mapped) in steps {
+        assert!(edit(&mut stack), "{what}");
+        cache.map_sources(&stack);
+        let current = (0..stack.layer_count()).all(|i| (0..th).all(|ty| (0..tw).all(|tx| cache.source_current(&stack, i, tx, ty))));
+        assert_eq!(current, mapped, "{what}: the sources followed on the GPU");
+        for factor in [1, 4] {
+            settle(&mut cache, &mut stack, factor, true);
+            check(&mut cache, &mut stack, factor, true, what);
+        }
+        let (tiles, differing) = cache.gpu_verify_resident(&stack, usize::MAX);
+        assert!(tiles > 0 && differing == 0, "{what}: {differing} pixels of {tiles} sources differ from the document");
+    }
+}

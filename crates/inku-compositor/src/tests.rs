@@ -1051,3 +1051,35 @@ fn a_layer_goes_flat_and_back() {
         }
     }
 }
+
+/// `map_sources` does to slots exactly what the document's `PixelMap` does to its tiles, over
+/// several pages and more tiles than its scratch buffer takes at once.
+#[test]
+fn sources_are_mapped_in_place_like_the_document() {
+    use inku_doc::{PixelMap, TILE};
+    let Some((mut canvas, _gtk)) = test_canvas() else { return };
+    let n = (TILE * TILE) as usize;
+    // (Any bits: colours over their alpha too.)
+    let tile = |t: usize| -> Vec<u32> { (0..n).map(|i| ((i + t * n) as u32).wrapping_mul(2_654_435_761).rotate_left(t as u32 % 32)).collect() };
+    let mut want: Vec<Vec<u32>> = (0..258).map(tile).collect();
+    let slots: Vec<Rc<GpuSlot>> = want
+        .iter()
+        .map(|px| {
+            let slot = canvas.alloc_source().unwrap();
+            canvas.upload(&slot, inku_doc::as_bytes(px), None);
+            slot
+        })
+        .collect();
+    // (The last one is left alone.)
+    let refs: Vec<&GpuSlot> = slots.iter().map(|s| &**s).collect();
+    for map in [PixelMap::Invert, PixelMap::Colour((200, 3, 91)), PixelMap::Invert] {
+        assert!(canvas.map_sources(&refs[..257], map));
+        for px in &mut want[..257] {
+            px.iter_mut().for_each(|v| *v = map.apply(*v));
+        }
+        for t in [0, 1, 100, 255, 256, 257] {
+            let got = canvas.read_slot(refs[t]).expect("read back");
+            assert!(bytemuck::cast_slice::<u8, u32>(&got) == want[t].as_slice(), "{map:?}: tile {t} differs from the document's");
+        }
+    }
+}

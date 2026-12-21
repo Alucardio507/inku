@@ -78,7 +78,7 @@ mod tests;
 #[cfg(test)]
 mod stack_tests;
 
-pub use self::{history::*, lift::*, preview::*, render_data::*, snapshot::*, stack::*, tile::*, writes::*};
+pub use self::{history::*, lift::*, pixels::PixelMap, preview::*, render_data::*, snapshot::*, stack::*, tile::*, writes::*};
 use self::{paint::*, stack_history::*};
 
 /// Counts every change to any tile's pixels (writes, undo and redo, aborted strokes, new tiles).
@@ -129,6 +129,8 @@ pub struct Doc {
     tiles: Vec<Option<Box<Tile>>>,
     /// Per grid cell: the renderer's view of its picture (see `RenderMeta`).
     render: Vec<RenderMeta>,
+    /// Whole-layer maps made so far (undo and redo of them too): moves when `RenderMeta::from` is set.
+    maps: u64,
     touched: Vec<usize>,
     in_stroke: bool,
     /// Strokes begun so far: the number that moves a stroke's rounding (`blend::threshold`).
@@ -167,6 +169,7 @@ impl Doc {
             th,
             tiles: (0..tw * th).map(|_| None).collect(),
             render: vec![RenderMeta::NONE; (tw * th) as usize],
+            maps: 0,
             touched: Vec::new(),
             in_stroke: false,
             strokes: 0,

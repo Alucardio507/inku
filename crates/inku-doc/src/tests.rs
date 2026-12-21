@@ -1572,3 +1572,49 @@ fn a_big_transform_matches_its_pixels_one_by_one() {
         assert!(d.read_pixels().2 == before, "undo");
     }
 }
+
+/// Every tile that says it is a map of what it was (`LayerStack::tile_map`) is exactly that:
+/// after an invert or recolour, its undo and its redo. A stroke since takes the claim back.
+#[test]
+fn tiles_know_the_map_that_made_them() {
+    let tiles = |s: &LayerStack| -> Vec<(u64, Option<Vec<u32>>)> {
+        s.layers[0].doc.tiles.iter().zip(&s.layers[0].doc.render).map(|(t, m)| (m.own, t.as_ref().map(|t| t.pix.to_vec()))).collect()
+    };
+    // Whether every tile changed since `before` is claimed, each claim checked.
+    let claimed = |s: &LayerStack, before: &[(u64, Option<Vec<u32>>)]| -> bool {
+        let mut all = true;
+        for (i, ((was_own, was), (own, now))) in before.iter().zip(tiles(s)).enumerate() {
+            match s.tile_map(0, i) {
+                Some((at, from, map)) if from == *was_own => {
+                    assert_eq!(at, own);
+                    let want: Vec<u32> = was.as_ref().unwrap().iter().map(|&v| map.apply(v)).collect();
+                    assert!(now.as_ref() == Some(&want), "tile {i} is not {map:?} of what it was");
+                }
+                _ => all &= *was_own == own,
+            }
+        }
+        all
+    };
+    for (odd, colour) in [(false, false), (false, true), (true, false)] {
+        let mut s = LayerStack::new(1000, 700);
+        s.begin_stroke();
+        s.fill_rect(IRect { x0: 100, y0: 50, x1: 900, y1: 400 }, Ink::solid(u32::from_ne_bytes([90, 20, 0, 90])));
+        // (`odd`: a colour over its alpha. Inverting it twice does not give it back.)
+        s.fill_rect(IRect { x0: 300, y0: 100, x1: 500, y1: 390 }, Ink::solid(u32::from_ne_bytes([if odd { 255 } else { 7 }, 0, 5, 40])));
+        s.end_stroke();
+        let edit = |s: &mut LayerStack| if colour { s.recolor_layers(&[0], (10, 200, 77)) } else { s.invert_layers(&[0]) };
+        let (first, maps) = (tiles(&s), s.layer_maps(0));
+        assert!(edit(&mut s));
+        assert!(claimed(&s, &first) && s.layer_maps(0) != maps);
+        let edited = tiles(&s);
+        assert!(s.undo());
+        assert_eq!(claimed(&s, &edited), !colour && !odd, "undo (colour {colour}, odd {odd})");
+        let undone = tiles(&s);
+        assert!(s.redo());
+        assert!(claimed(&s, &undone));
+        s.begin_stroke();
+        s.fill_rect(IRect { x0: 0, y0: 0, x1: 1000, y1: 700 }, Ink::solid(INK));
+        s.end_stroke();
+        assert!((0..s.layers[0].doc.tiles.len()).all(|i| s.tile_map(0, i).is_none()));
+    }
+}

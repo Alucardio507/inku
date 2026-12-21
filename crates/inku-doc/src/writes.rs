@@ -159,6 +159,7 @@ impl Doc {
             m.damage = m.damage.union(r);
             if own.contains(&picture) {
                 m.own = revision;
+                m.from = None;
             }
         }
     }

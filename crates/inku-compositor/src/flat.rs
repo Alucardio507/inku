@@ -2,13 +2,19 @@
 //! sources gathered into a buffer of `w * h` premultiplied pixels in row order, and such a
 //! buffer put back into source slots. The pixels never leave the GPU (an effect's preview went
 //! to the CPU and back twice: most of its time was moving 64 MB a way for a 4096 px layer).
+//! The same two passes change source slots in place (`map_sources`): an invert or recolour of a
+//! whole layer, without its tiles being uploaded again.
 
 use super::*;
+use inku_doc::PixelMap;
 
 const FLAT_WGSL: &str = include_str!("flat.wgsl");
 
 /// Tiles per dispatch at most (the workgroup grid's third axis is capped).
 const MAX_DISPATCH_TILES: usize = 65_535;
+
+/// Source tiles changed at a time (`map_sources`): its scratch buffer holds this many (64 MB).
+const MAP_TILES: usize = 256;
 
 pub(super) struct Flat {
     gather: wgpu::ComputePipeline,
@@ -23,7 +29,8 @@ struct FlatUniform {
     w: u32,
     h: u32,
     tile: u32,
-    pad: u32,
+    map: u32,
+    rgb: [u32; 4],
 }
 
 #[repr(C)]
@@ -110,6 +117,22 @@ impl GpuCanvas {
         self.flush_uploads(); // (the sources must be complete)
         let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
         let pixels = self.storage("inku flat layer", bytes, usage);
+        let mut encoder = self.context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku flat gather") });
+        self.encode_gather(&mut encoder, &pixels, tiles, grid, size, None)?;
+        self.submit("flat gather", format!("{w}x{h}"), encoder.finish());
+        Some(pixels)
+    }
+
+    /// The commands of `gather_flat` into `pixels`, each pixel through `map`.
+    fn encode_gather(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        pixels: &wgpu::Buffer,
+        tiles: &[MergeSource<'_>],
+        grid: (u32, u32),
+        size: (u32, u32),
+        map: Option<PixelMap>,
+    ) -> Option<()> {
         // Per page the tiles it holds; one-colour and blank tiles under `None`.
         let mut by_page: std::collections::BTreeMap<Option<u16>, Vec<FlatEntry>> = Default::default();
         for (i, tile) in tiles.iter().enumerate() {
@@ -133,10 +156,9 @@ impl GpuCanvas {
         if views.iter().any(|(page, view)| page.is_some() && view.is_none()) {
             return None;
         }
-        let uniform = self.uniform_flat(w, h);
+        let uniform = self.uniform_flat(size, map);
         let flat = self.flat.as_ref()?;
         let layout = flat.gather.get_bind_group_layout(0);
-        let mut encoder = self.context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku flat gather") });
         for (page, view) in &views {
             let view = view.as_ref().unwrap_or(&flat.empty);
             for part in by_page[page].chunks(MAX_DISPATCH_TILES) {
@@ -159,8 +181,7 @@ impl GpuCanvas {
                 pass.dispatch_workgroups(side, side, part.len() as u32);
             }
         }
-        self.submit("flat gather", format!("{w}x{h}"), encoder.finish());
-        Some(pixels)
+        Some(())
     }
 
     /// Put the `size` (w, h) picture in `pixels` (as `gather_flat` makes them) into `slots`, one
@@ -176,18 +197,28 @@ impl GpuCanvas {
             return false;
         }
         self.flush_uploads();
+        let mut encoder = self.context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku flat put") });
+        if self.encode_put(&mut encoder, pixels, slots, grid, size).is_none() {
+            return false;
+        }
+        self.submit("flat put", format!("{w}x{h}"), encoder.finish());
+        self.lists.borrow_mut().generation += 1;
+        true
+    }
+
+    /// The commands of `put_flat`.
+    fn encode_put(&self, encoder: &mut wgpu::CommandEncoder, pixels: &wgpu::Buffer, slots: &[&GpuSlot], grid: (u32, u32), size: (u32, u32)) -> Option<()> {
         let mut by_page: std::collections::BTreeMap<u16, Vec<FlatEntry>> = Default::default();
         for (i, slot) in slots.iter().enumerate() {
             let (tx, ty) = (i as u32 % grid.0, i as u32 / grid.0);
             by_page.entry(slot.page).or_default().push(FlatEntry { tx, ty, layer: u32::from(slot.layer), colour: 0 });
         }
         if by_page.keys().any(|&p| self.pages[SOURCE as usize].get(p as usize).is_none()) {
-            return false;
+            return None;
         }
-        let uniform = self.uniform_flat(w, h);
-        let Some(flat) = self.flat.as_ref() else { return false };
+        let uniform = self.uniform_flat(size, None);
+        let flat = self.flat.as_ref()?;
         let layout = flat.put.get_bind_group_layout(0);
-        let mut encoder = self.context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku flat put") });
         for (page, list) in &by_page {
             let Some(page) = self.pages[SOURCE as usize].get(*page as usize) else { continue };
             let view = page.texture.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
@@ -211,13 +242,49 @@ impl GpuCanvas {
                 pass.dispatch_workgroups(side, side, part.len() as u32);
             }
         }
-        self.submit("flat put", format!("{w}x{h}"), encoder.finish());
+        Some(())
+    }
+
+    /// Every pixel of the `SOURCE` slots `slots` becomes `map` of it, in place. Queued after
+    /// everything submitted so far (merges waiting read them as they were), so a merge that
+    /// follows sees it. False if it cannot be done (nothing was changed).
+    pub fn map_sources(&mut self, slots: &[&GpuSlot], map: PixelMap) -> bool {
+        if slots.is_empty() {
+            return true;
+        }
+        let fits = slots.iter().all(|s| s.exp == SOURCE && self.pages[SOURCE as usize].get(s.page as usize).is_some());
+        if !fits || !self.can_flat() {
+            return false;
+        }
+        self.flush_uploads();
+        let tile = inku_doc::TILE as u32;
+        // (One tile after another: a picture one tile wide.)
+        let room = slots.len().min(MAP_TILES) as u64 * u64::from(tile * tile) * 4;
+        let scratch = self.storage("inku source map", room, wgpu::BufferUsages::STORAGE);
+        let mut encoder = self.context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku source map") });
+        for part in slots.chunks(MAP_TILES) {
+            let n = part.len() as u32;
+            let tiles: Vec<MergeSource<'_>> = part.iter().map(|&s| MergeSource::Slot(s)).collect();
+            let (grid, size) = ((1, n), (tile, n * tile));
+            let done = self
+                .encode_gather(&mut encoder, &scratch, &tiles, grid, size, Some(map))
+                .and_then(|()| self.encode_put(&mut encoder, &scratch, part, grid, size));
+            if done.is_none() {
+                return false;
+            }
+        }
+        self.submit("source map", format!("{} tiles", slots.len()), encoder.finish());
         self.lists.borrow_mut().generation += 1;
         true
     }
 
-    fn uniform_flat(&self, w: u32, h: u32) -> wgpu::Buffer {
-        let uniform = FlatUniform { w, h, tile: inku_doc::TILE as u32, pad: 0 };
+    fn uniform_flat(&self, (w, h): (u32, u32), map: Option<PixelMap>) -> wgpu::Buffer {
+        let (map, rgb) = match map {
+            None => (0, [0; 4]),
+            Some(PixelMap::Invert) => (1, [0; 4]),
+            Some(PixelMap::Colour((r, g, b))) => (2, [r.into(), g.into(), b.into(), 0]),
+        };
+        let uniform = FlatUniform { w, h, tile: inku_doc::TILE as u32, map, rgb };
         let buffer = self.storage("inku flat parameters", std::mem::size_of::<FlatUniform>() as u64, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
         self.context.queue.write_buffer(&buffer, 0, bytemuck::bytes_of(&uniform));
         buffer

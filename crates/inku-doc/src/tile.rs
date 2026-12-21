@@ -227,10 +227,13 @@ pub(super) struct RenderMeta {
     /// Changes whenever a pixel of the tile itself does (not its border: a neighbour's edit
     /// leaves it): the revision of the tile as a layer source. 0 = never had any pixels.
     pub(super) own: u64,
+    /// The tile at `own` is this map of what it was at that source revision (a whole-layer
+    /// invert or recolour, its undo): who holds that one can work this one out (`LayerStack::tile_map`).
+    pub(super) from: Option<(u64, PixelMap)>,
 }
 
 impl RenderMeta {
-    pub(super) const NONE: RenderMeta = RenderMeta { revision: 0, damage: IRect::EMPTY, own: 0 };
+    pub(super) const NONE: RenderMeta = RenderMeta { revision: 0, damage: IRect::EMPTY, own: 0, from: None };
 }
 
 /// Record that tile `idx` changed inside `local` (tile coordinates): its own picture and every
@@ -250,6 +253,7 @@ pub(super) fn mark_render_as(render: &mut [RenderMeta], tw: i32, th: i32, idx: u
         m.damage = m.damage.union(r);
         if own {
             m.own = revision;
+            m.from = None;
         }
     });
 }
@@ -304,7 +308,7 @@ pub(super) fn fresh_render(tiles: &[Option<Box<Tile>>], tw: i32, th: i32) -> Vec
         };
         if shows {
             let revision = bump_pixel_gen();
-            RenderMeta { revision, damage: IRect::EMPTY, own: if tiles[i].is_some() { revision } else { 0 } }
+            RenderMeta { revision, damage: IRect::EMPTY, own: if tiles[i].is_some() { revision } else { 0 }, from: None }
         } else {
             RenderMeta::NONE
         }

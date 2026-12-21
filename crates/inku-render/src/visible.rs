@@ -284,6 +284,7 @@ impl TileTextureCache {
         self.try_start_gpu();
         self.drain_finished();
         self.update_projection(stack.layer_count());
+        self.map_sources(stack);
         // (Before the stroke's pictures below are keyed with it.)
         self.gpu_ok = smooth && inku_mip::supports_lanczos3();
         // (Before the early return below: a GPU stroke changes pixels the document's stamps do

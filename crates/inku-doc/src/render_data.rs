@@ -138,6 +138,19 @@ impl LayerStack {
         Some(doc.render.get((ty * doc.tw + tx) as usize)?.own)
     }
 
+    /// How many whole-layer maps the layer has had (undo and redo of them too): when it moves,
+    /// tiles may have a `tile_map`.
+    pub fn layer_maps(&self, layer_index: usize) -> u64 {
+        self.layers.get(layer_index).map_or(0, |layer| layer.doc.maps)
+    }
+
+    /// The tile `tile_index` of a layer, when its pixels are a map of what they were at an
+    /// earlier source revision: (its source revision, that earlier one, the map).
+    pub fn tile_map(&self, layer_index: usize, tile_index: usize) -> Option<(u64, u64, PixelMap)> {
+        let meta = self.layers.get(layer_index)?.doc.render.get(tile_index)?;
+        meta.from.map(|(was, map)| (meta.own, was, map))
+    }
+
     /// A layer's tile as a source, with its source revision (`tile_source_revision`).
     pub fn tile_source(&self, layer_index: usize, tx: i32, ty: i32) -> Option<(u64, LayerSource)> {
         let doc = &self.layers.get(layer_index)?.doc;

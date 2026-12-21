@@ -213,6 +213,17 @@ pub(super) struct Entry {
     /// The selection this entry swaps in (`None` = the entry doesn't touch the selection).
     pub(super) sel: Option<Box<Selection>>,
     pub(super) bytes: usize,
+    /// The step is this map of every pixel it changed, and swapping it the next time (undo or
+    /// redo) is this other one; None: known only by its pixels.
+    pub(super) map: Option<MapStep>,
+}
+
+/// A step that is a `PixelMap` (see `Entry::map`).
+#[derive(Clone, Copy)]
+pub(super) struct MapStep {
+    /// Doing it (redo), and undoing it when that is a map too.
+    pub(super) forth: PixelMap,
+    pub(super) back: Option<PixelMap>,
 }
 
 /// What a transform session was started on (shown in its information panel).
@@ -367,7 +378,7 @@ impl Doc {
         // (What is given up is freed off this thread: see `drop_later`.)
         let mut dropped: Vec<Entry> = std::mem::take(&mut self.redo);
         self.pushes += 1;
-        self.undo.push_back(Entry { id, patches, sel, bytes });
+        self.undo.push_back(Entry { id, patches, sel, bytes, map: None });
         self.undo_bytes += bytes;
         self.pack_patches(id);
         while self.undo.len() > MAX_UNDO_STEPS
@@ -391,7 +402,8 @@ impl Doc {
         self.take_uniform();
         let Some(mut e) = self.undo.pop_back() else { return false };
         self.undo_bytes -= e.bytes;
-        self.swap(&mut e);
+        let map = e.map.and_then(|m| m.back);
+        self.swap(&mut e, map);
         let id = e.id;
         self.redo.push(e);
         self.pack_patches(id);
@@ -405,7 +417,8 @@ impl Doc {
         self.take_packed();
         self.take_uniform();
         let Some(mut e) = self.redo.pop() else { return false };
-        self.swap(&mut e);
+        let map = e.map.map(|m| m.forth);
+        self.swap(&mut e, map);
         self.undo_bytes += e.bytes;
         let id = e.id;
         self.undo.push_back(e);
@@ -416,53 +429,55 @@ impl Doc {
     /// Remember which pixels the step being undone / redone really changes (canvas coordinates),
     /// by comparing each patch with the tile it is about to be swapped into, so the canvas can
     /// glow on exactly those pixels and not on the whole bounding box of a stroke. (Only the part
-    /// on the canvas is compared: an edge tile reaches past it.) The comparison has a budget: a step over a huge area reports its remaining tiles as fully
-    /// changed instead of reading every pixel.
+    /// on the canvas is compared: an edge tile reaches past it.) The comparison has a budget: a
+    /// step over a huge area reports its remaining tiles as fully changed instead of reading
+    /// every pixel. The patches are compared on all cores.
     pub(super) fn record_changed(&mut self, patches: &[Patch]) {
         let mut budget: i64 = 16_000_000; // pixels compared
-        self.changed.clear();
+        // Each patch cut to the canvas (tile coordinates), and whether the budget compares it.
+        let mut jobs: Vec<(&Patch, IRect, bool)> = Vec::with_capacity(patches.len());
         for p in patches {
+            let (ox, oy) = self.tile_origin(p.tile);
+            let r = IRect { x0: p.r.x0, y0: p.r.y0, x1: p.r.x1.min(self.w - ox), y1: p.r.y1.min(self.h - oy) };
+            if r.x1 <= r.x0 || r.y1 <= r.y0 {
+                continue;
+            }
+            jobs.push((p, r, budget > 0));
+            budget -= (r.x1 - r.x0) as i64 * (r.y1 - r.y0) as i64;
+        }
+        let compare = |&(p, r, compared): &(&Patch, IRect, bool)| -> Option<Change> {
+            let (ox, oy) = self.tile_origin(p.tile);
+            let on_canvas = IRect { x0: r.x0 + ox, y0: r.y0 + oy, x1: r.x1 + ox, y1: r.y1 + oy };
+            if !compared {
+                return Some(Change { r: on_canvas, mask: None });
+            }
+            // (A dropped tile is blank; a patch with no pixels too. It was unpacked: `swap`.)
             let tile = self.tiles[p.tile].as_deref().map(|t| t.pix.as_slice());
-            let (tx, ty) = (p.tile as i32 % self.tw, p.tile as i32 / self.tw);
-            let (ox, oy) = (tx * TILE, ty * TILE); // tile -> canvas
-            // The patch, cut to the canvas (tile coordinates).
-            let (x0, x1) = (p.r.x0, p.r.x1.min(self.w - ox));
-            let (y0, y1) = (p.r.y0, p.r.y1.min(self.h - oy));
-            if x1 <= x0 || y1 <= y0 {
-                continue;
-            }
-            let (w, h) = ((x1 - x0) as usize, (y1 - y0) as usize);
-            let r = IRect { x0: x0 + ox, y0: y0 + oy, x1: x1 + ox, y1: y1 + oy };
-            if budget <= 0 {
-                self.changed.push(Change { r, mask: None });
-                continue;
-            }
-            let mut mask = vec![0u8; w * h];
-            let mut any = false;
-            {
-                budget -= (w * h) as i64;
-                let pw = (p.r.x1 - p.r.x0) as usize;
-                for (j, y) in (y0..y1).enumerate() {
-                    let out = &mut mask[j * w..(j + 1) * w];
-                    let base = (y - p.r.y0) as usize * pw + (x0 - p.r.x0) as usize;
-                    for (i, m) in out.iter_mut().enumerate() {
-                        // (A dropped tile is blank.)
-                        let now = tile.map_or(0, |pix| pix[(y * TILE + x0) as usize + i]);
-                        let other = match &p.data {
-                            Some(PatchPixels::Raw(d)) => d[base + i],
-                            _ => 0, // (unpacked before: `swap`)
-                        };
-                        if now != other {
-                            *m = 1;
-                            any = true;
-                        }
-                    }
+            let other = match &p.data {
+                Some(PatchPixels::Raw(d)) => Some(d.as_slice()),
+                _ => None,
+            };
+            let (w, pw) = ((r.x1 - r.x0) as usize, (p.r.x1 - p.r.x0) as usize);
+            let mut mask = Vec::with_capacity(w * (r.y1 - r.y0) as usize);
+            for y in r.y0..r.y1 {
+                let at = (y * TILE + r.x0) as usize;
+                let base = (y - p.r.y0) as usize * pw;
+                match (tile.map(|t| &t[at..at + w]), other.map(|o| &o[base..base + w])) {
+                    (Some(now), Some(then)) => mask.extend(now.iter().zip(then).map(|(a, b)| u8::from(a != b))),
+                    (Some(one), None) | (None, Some(one)) => mask.extend(one.iter().map(|&v| u8::from(v != 0))),
+                    (None, None) => return None,
                 }
             }
-            if any {
-                self.changed.push(Change { r, mask: Some(mask) });
-            }
-        }
+            mask.contains(&1).then_some(Change { r: on_canvas, mask: Some(mask) })
+        };
+        let changed: Vec<Option<Change>> =
+            if jobs.len() >= PARALLEL_MIN_ITEMS { par_map(&jobs, compare) } else { jobs.iter().map(compare).collect() };
+        self.changed = changed.into_iter().flatten().collect();
+    }
+
+    /// Where tile `idx` starts on the canvas.
+    fn tile_origin(&self, idx: usize) -> (i32, i32) {
+        (idx as i32 % self.tw * TILE, idx as i32 / self.tw * TILE)
     }
 
     /// What the last `undo` / `redo` changed (empty after a selection-only step).
@@ -481,8 +496,8 @@ impl Doc {
     }
 
     /// Exchange each patch with the tile pixels it covers, and the entry's selection with the
-    /// current one (before <-> after).
-    pub(super) fn swap(&mut self, e: &mut Entry) {
+    /// current one (before <-> after). `map`: what that does to every pixel, if it is a map.
+    pub(super) fn swap(&mut self, e: &mut Entry, map: Option<PixelMap>) {
         let marks: Vec<(usize, IRect)> = e.patches.iter().map(|p| (p.tile, p.r)).collect();
         if e.patches.len() >= PARALLEL_MIN_ITEMS {
             par_each(&mut e.patches, Patch::unpack);
@@ -517,8 +532,11 @@ impl Doc {
             bytes += p.bytes();
         }
         for &(idx, r) in &marks {
+            let was = self.render[idx].own;
             mark_render(&mut self.render, self.tw, self.th, idx, r);
+            self.render[idx].from = map.map(|map| (was, map));
         }
+        self.maps += u64::from(map.is_some());
         self.share_uniform_later(&marks);
         if let Some(s) = e.sel.as_mut() {
             self.sel.swap_content(s);
