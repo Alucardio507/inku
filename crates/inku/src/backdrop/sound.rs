@@ -4,7 +4,11 @@
 //! * Blobs follow a pitch range each, the biggest the lowest; music makes time run faster.
 //! * The canvas gives off what is heard: rings that bend the picture (bass), colour it (low mids),
 //!   sway it (voice) and light fine lines (treble), as long as the sound lasted.
-//! * Tongues of light on its border, one per pitch range; a snare twists it all; a kick parts red
+//! * Notes fall as drops around it, low ones below and high ones above; the melody is a thread that
+//!   rises and falls around it; hats are sparks; noise frays the rings that pure notes leave smooth.
+//! * Waiting for the bass draws everything in, and its return lets go of a wave across the window.
+//! * Hard hits, loud passages and bright sound do more of all this than soft, quiet and dark ones.
+//! * Tongues of light on its border, one per pitch range, each side its own; a snare twists it all; a kick parts red
 //!   from blue; the harmony turns the colours; a quiet passage is calmer than a loud one.
 //!
 //! Silence is exactly the plain background. Removing this feature = deleting this file,
@@ -77,8 +81,29 @@ pub(super) struct Heard {
     look: [f32; 4],
     middle: [f32; 4],
     now: [f32; 4],
+    more: [f32; 4],
+    wave: [f32; 4],
     bands: [[f32; 4]; BANDS / 4],
+    pan: [[f32; 4]; BANDS / 4],
+    drops: [[f32; 4]; DROPS],
     past: [[f32; 4]; PAST],
+    line: [[f32; 4]; PAST],
+}
+
+/// Notes shown as drops at once, and how long one lasts (s).
+const DROPS: usize = 8;
+const DROP_LIFE: f32 = 1.1;
+/// How long the wave a drop in the music lets go of lasts (s).
+const WAVE_LIFE: f32 = 1.6;
+
+/// A note's drop: which way from the canvas's middle (radians from straight down, - = left), how
+/// far off its border (0..1 of the room there), its age (s) and how strong it fell.
+#[derive(Clone, Copy, Default)]
+struct Drop {
+    way: f32,
+    off: f32,
+    age: f32,
+    force: f32,
 }
 
 /// What was heard, kept this many times `PAST_HZ` a second: it travels away from the canvas.
@@ -119,6 +144,19 @@ pub(super) struct Pulse {
     now: [f32; 4],
     past: [[f32; 4]; PAST],
     since: f32,
+    /// The melody and the noise beside them: pitch, how clear it is, roughness, sparks.
+    line_now: [f32; 4],
+    line: [[f32; 4]; PAST],
+    ticks: u32,
+    spark: f32,
+    notes: u32,
+    drops: [Drop; DROPS],
+    bright: f32,
+    tension: f32,
+    /// The big wave: how many there were, its age (s).
+    waves: u32,
+    wave_age: f32,
+    pan: [f32; BANDS],
 }
 
 impl Default for Pulse {
@@ -143,6 +181,17 @@ impl Default for Pulse {
             now: [0.0; 4],
             past: [[0.0; 4]; PAST],
             since: 0.0,
+            line_now: [0.0; 4],
+            line: [[0.0; 4]; PAST],
+            ticks: 0,
+            spark: 0.0,
+            notes: 0,
+            drops: [Drop { age: DROP_LIFE, ..Drop::default() }; DROPS],
+            bright: 0.0,
+            tension: 0.0,
+            waves: 0,
+            wave_age: WAVE_LIFE,
+            pan: [0.0; BANDS],
         }
     }
 }
@@ -158,12 +207,18 @@ impl Pulse {
             let tau = if heard > *shown { 0.02 } else { 0.12 };
             ease(shown, heard, tau);
         }
+        // A verse is quieter than a chorus here too, and by more than it sounds.
+        let tau = if sound.level > self.level { 0.04 } else { 0.4 };
+        ease(&mut self.level, sound.level, tau);
+        let loud = 0.25 + 0.9 * self.level * self.level;
+        // (Hard hits do more than soft ones.)
         if sound.beats > self.beats {
-            self.struck = 1.0;
+            self.struck = self.struck.max((0.25 + 0.85 * sound.beat_force) * loud);
         }
         self.beats = sound.beats;
         if sound.snaps > self.snaps {
-            self.snapped = if sound.snaps.is_multiple_of(2) { 1.0 } else { -1.0 };
+            let force = (0.3 + 0.8 * sound.snap_force) * loud;
+            self.snapped = if sound.snaps.is_multiple_of(2) { force } else { -force };
         }
         self.snaps = sound.snaps;
         ease(&mut self.struck, 0.0, 0.16);
@@ -173,12 +228,44 @@ impl Pulse {
         let snapped = self.snapped;
         ease(&mut self.twist, snapped, 0.05);
         ease(&mut self.energy, sound.bands.iter().sum::<f32>() / BANDS as f32, 0.6);
-        ease(&mut self.level, sound.level, 0.3);
         ease(&mut self.balance, sound.balance, 0.3);
         ease(&mut self.tone[0], sound.tone[0], 0.4);
         ease(&mut self.tone[1], sound.tone[1], 0.4);
-        // A verse is quieter than a chorus here too.
-        let loud = 0.4 + 0.6 * self.level;
+        ease(&mut self.bright, sound.bright, 0.2);
+        let tau = if sound.tension > self.tension { 0.4 } else { 0.12 };
+        ease(&mut self.tension, sound.tension, tau);
+        for (shown, &heard) in self.pan.iter_mut().zip(&sound.pan) {
+            ease(shown, heard, 0.12);
+        }
+        if sound.ticks > self.ticks {
+            self.spark = 1.0;
+        }
+        self.ticks = sound.ticks;
+        ease(&mut self.spark, 0.0, 0.11);
+        for d in &mut self.drops {
+            d.age = (d.age + dt).min(DROP_LIFE);
+        }
+        if sound.notes > self.notes {
+            // The oldest makes room. Low notes fall below the canvas, high ones above, on the side
+            // they sound from (in the middle: on both by turns).
+            let n = sound.notes as f64;
+            let oldest = (0..DROPS).max_by(|&a, &b| self.drops[a].age.total_cmp(&self.drops[b].age)).expect("some");
+            let side = sound.pan[(sound.note * (BANDS - 1) as f32).round() as usize % BANDS];
+            let left = if side.abs() > 0.15 { side < 0.0 } else { sound.notes.is_multiple_of(2) };
+            let way = std::f32::consts::PI * ((sound.note - 0.27) / 0.47).clamp(0.05, 0.95) + 0.3 * (super::unit(n * 0.37) as f32 - 0.5);
+            self.drops[oldest] = Drop { way: if left { -way } else { way }, off: 0.2 + 0.65 * super::unit(n * 0.618) as f32, age: 0.0, force: loud };
+        }
+        self.notes = sound.notes;
+        self.wave_age = (self.wave_age + dt).min(WAVE_LIFE);
+        if sound.drops > self.waves {
+            self.wave_age = 0.0;
+        }
+        self.waves = sound.drops;
+        let line_before = self.line_now;
+        let glide = |now: f32, goal: f32, tau: f32| now + (goal - now) * (1.0 - (-dt / tau).exp());
+        // (A thread that was not there starts where the melody is, not where it last was.)
+        let from = if self.line_now[1] < 0.02 { sound.pitch } else { self.line_now[0] };
+        self.line_now = [glide(from, sound.pitch, 0.05), glide(self.line_now[1], sound.clear * loud.min(1.0), 0.06), glide(self.line_now[2], sound.rough, 0.04), self.spark * loud];
         let before = self.now;
         self.now = GROUPS.map(|g| {
             let bands = &self.bands[g];
@@ -186,14 +273,14 @@ impl Pulse {
         });
         // (The hit itself comes sooner and sharper than the bass that follows it.)
         self.now[0] = (0.85 * self.now[0] + 0.5 * loud * self.kick).min(1.1);
-        self.keep(dt, before);
-        self.flow += (dt * self.share() * (2.5 * self.energy + 4.0 * self.kick)) as f64;
-        self.shimmer = (self.shimmer + (dt * (0.5 + 2.5 * self.now[3] + 1.5 * self.kick)) as f64) % LAP;
+        self.keep(dt, before, line_before);
+        self.flow += (dt * self.share() * (2.5 * self.energy + 4.0 * self.kick + 2.0 * self.tension)) as f64;
+        self.shimmer = (self.shimmer + (dt * (0.5 + 2.5 * self.now[3] + 1.5 * self.kick + 3.0 * self.tension)) as f64) % LAP;
         self.rays = (self.rays + (dt * (0.3 + 1.5 * self.now[2])) as f64) % LAP;
     }
 
     /// Keep what was heard on the way from `before` to now, at its own steady rate.
-    fn keep(&mut self, dt: f32, before: [f32; 4]) {
+    fn keep(&mut self, dt: f32, before: [f32; 4], line_before: [f32; 4]) {
         let steps = dt * PAST_HZ;
         let mut at = 1.0 - self.since; // the next one, in steps from the last frame
         self.since += steps;
@@ -202,7 +289,10 @@ impl Pulse {
             let t = (at / steps).clamp(0.0, 1.0);
             at += 1.0;
             self.past.copy_within(..PAST - 1, 1);
-            self.past[0] = std::array::from_fn(|i| before[i] + (self.now[i] - before[i]) * t);
+            self.line.copy_within(..PAST - 1, 1);
+            let between = |a: [f32; 4], b: [f32; 4]| std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t);
+            self.past[0] = between(before, self.now);
+            self.line[0] = between(line_before, self.line_now);
         }
     }
 
@@ -210,7 +300,10 @@ impl Pulse {
     /// knows what will be heard.)
     pub(super) fn live(&self) -> bool {
         let (now, past) = (self.now.iter(), self.past.iter().flatten());
-        self.kick.max(self.struck).max(self.twist.abs()).max(self.energy) > STILL || self.bands.iter().chain(now).chain(past).any(|&b| b > STILL)
+        // (The melody's pitch stays where it was: how clear it is tells whether it shows.)
+        let line = self.line.iter().chain([&self.line_now]).any(|l| l[1] > STILL || l[3] > STILL);
+        let running = self.wave_age < WAVE_LIFE || self.drops.iter().any(|d| d.age < DROP_LIFE);
+        line || running || self.kick.max(self.struck).max(self.twist.abs()).max(self.energy).max(self.tension) > STILL || self.bands.iter().chain(now).chain(past).any(|&b| b > STILL)
     }
 
     pub(super) fn flow(&self) -> f64 {
@@ -254,6 +347,12 @@ impl Pulse {
         u.b[1] *= 1.0 + 0.35 * self.energy * share + 0.3 * kick; // the warp
         u.b[2] += 0.5 * self.now[3] * share; // the seams where blobs meet
         u.glow[1] *= 1.0 + 0.35 * kick; // the canvas's glow
+        // Waiting for the bass, the colours drain.
+        let drained = 1.0 - 0.45 * self.tension * share.min(1.0);
+        for c in u.pal.iter_mut().chain([&mut u.base]) {
+            c[1] *= drained;
+            c[2] *= drained;
+        }
         u.sound = self.heard(u, share);
     }
 
@@ -270,15 +369,33 @@ impl Pulse {
         let ([a, b, c, d], [x, y]) = (u.m, [u.d[2] - u.d[0], u.d[3] - u.d[1]]);
         let det = a * d - b * c;
         let det = if det.abs() < 1e-12 { 1.0 } else { det };
+        let middle = [(d * x - c * y) / det, (a * y - b * x) / det];
+        // The drops' places: on a ray from the canvas's middle, between its border and the window's.
+        let (half, window) = ([u.d[2] * u.c[2], u.d[3] * u.c[2]], [u.a[0] * u.c[0], u.a[1] * u.c[1]]);
+        let drops = self.drops.map(|drop| {
+            let (sin, cos) = drop.way.sin_cos();
+            let exit = |w: f32, h: f32| (w / sin.abs().max(1e-3)).min(h / cos.abs().max(1e-3));
+            let near = exit(half[0], half[1]);
+            let far = exit(if sin < 0.0 { middle[0] } else { window[0] - middle[0] }, if cos < 0.0 { middle[1] } else { window[1] - middle[1] });
+            let r = near + (far - near).max(0.0) * drop.off;
+            let t = drop.age / DROP_LIFE;
+            [middle[0] + sin * r, middle[1] + cos * r, drop.age, drop.force * (1.0 - t) * (1.0 - t)]
+        });
+        let left = 1.0 - self.wave_age / WAVE_LIFE;
         Heard {
             how: [share, PAST_HZ / speed, self.since, 0.5 * size],
             push: [self.now[0], self.kick, self.twist, self.now[3]],
             hue: [0.11 * hue.cos(), 0.11 * hue.sin(), 0.12 * voice.cos(), 0.12 * voice.sin()],
             look: [self.shimmer as f32, 0.016 * size, super::smoothstep(0.5, 0.8, light), self.rays as f32],
-            middle: [(d * x - c * y) / det, (a * y - b * x) / det, size, 0.0],
+            middle: [middle[0], middle[1], size, (self.ticks % 1024) as f32],
             now: self.now,
             bands: std::array::from_fn(|i| std::array::from_fn(|j| self.bands[i * 4 + j])),
+            more: [self.tension, self.bright, self.line_now[2], self.line_now[3]],
+            wave: [self.wave_age * 0.95 * size, left * left, 0.0, 0.0],
+            pan: std::array::from_fn(|i| std::array::from_fn(|j| self.pan[i * 4 + j])),
+            drops,
             past: self.past,
+            line: self.line,
         }
     }
 }
@@ -298,7 +415,26 @@ mod tests {
         u
     }
 
-    const LOUD: Sound = Sound { bands: [1.0; BANDS], beats: 1, snaps: 1, level: 1.0, tone: [0.5, 0.5], balance: 0.0 };
+    const LOUD: Sound = Sound {
+        bands: [1.0; BANDS],
+        beats: 1,
+        beat_force: 1.0,
+        snaps: 1,
+        snap_force: 1.0,
+        ticks: 1,
+        notes: 1,
+        note: 0.5,
+        pitch: 0.5,
+        clear: 1.0,
+        rough: 0.3,
+        bright: 0.5,
+        tension: 0.0,
+        drops: 1,
+        level: 1.0,
+        tone: [0.5, 0.5],
+        pan: [0.0; BANDS],
+        balance: 0.0,
+    };
 
     #[test]
     fn silence_is_the_plain_background_and_comes_back() {
@@ -352,6 +488,18 @@ mod tests {
         };
         let (short, long) = (wide(24), wide(168));
         assert!((long - short - 0.6).abs() < 0.06, "0.6 s apart: {short} {long}");
+    }
+
+    #[test]
+    fn a_hard_hit_in_a_loud_passage_does_more() {
+        let kick = |beat_force, level| {
+            let mut pulse = Pulse::default();
+            for i in 0..104 {
+                pulse.advance(0.01, &Sound { level, beat_force, beats: (i >= 100) as u32, ..Sound::default() }, 1.0, false);
+            }
+            pulse.kick
+        };
+        assert!(kick(1.0, 1.0) > 1.8 * kick(0.3, 1.0) && kick(1.0, 1.0) > 2.0 * kick(1.0, 0.4));
     }
 
     /// The same at any display rate.

@@ -48,7 +48,7 @@ const GAPS: usize = 8;
 const STILL_FRAMES: u32 = 3;
 /// Bytes between two frames' uniforms in the uniform buffer (a multiple of every device's
 /// dynamic offset alignment, which is at most 256).
-const STRIDE: u64 = 3072;
+const STRIDE: u64 = 5632;
 const _: () = assert!(std::mem::size_of::<Uniforms>() as u64 <= STRIDE);
 /// Readbacks kept in flight at most (1 during a gesture).
 const RING: usize = 3;

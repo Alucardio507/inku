@@ -23,8 +23,12 @@ const NOTES: (f32, f32) = (130.0, 2000.0);
 const LONG_EVERY: u32 = 4;
 /// Quieter than this (amplitude) is silence, whatever came before.
 const FLOOR: f32 = 1e-4;
-/// The least time between two beats (s).
+/// The least time between two beats or snaps, two ticks, two notes (s).
 const BEAT_GAP: f32 = 0.2;
+const TICK_GAP: f32 = 0.07;
+const NOTE_GAP: f32 = 0.09;
+/// The bass has to be gone this long for its return to be a drop (s).
+const WAIT: f32 = 2.5;
 
 /// How much of a value is left after one hop when it fades over `tau` seconds.
 fn fade(tau: f32) -> f32 {
@@ -82,17 +86,18 @@ struct Onset {
 impl Onset {
     const NEW: Onset = Onset { mean: 0.0, last: 0.0, top: 0.0, since: BEAT_GAP };
 
-    /// `above` its average, and `of` the strongest one lately (as energies).
-    fn look(&mut self, now: f32, above: f32, of: f32) -> bool {
+    /// `above` its average, and `of` the strongest one lately (as energies), `gap` seconds after
+    /// the one before. How hard it was, 0..1.
+    fn look(&mut self, now: f32, above: f32, of: f32, gap: f32) -> Option<f32> {
         self.since += HOP as f32 / RATE as f32;
-        let struck = now > FLOOR * FLOOR && now > self.mean * above && now > self.last * 1.3 && now > self.top * of && self.since >= BEAT_GAP;
+        let struck = now > FLOOR * FLOOR && now > self.mean * above && now > self.last * 1.3 && now > self.top * of && self.since >= gap;
         self.top = (self.top * fade(2.0)).max(now);
         if struck {
             self.since = 0.0;
         }
         self.last = now;
         self.mean += (now - self.mean) * (1.0 - fade(0.7));
-        struck
+        struck.then(|| (now / self.top).sqrt())
     }
 }
 
@@ -122,6 +127,16 @@ pub(crate) struct Analyser {
     all_now: f32,
     beat: Onset,
     snap: Onset,
+    tick: Onset,
+    /// Each range's level at the last two looks, and how long ago the last note was.
+    before: [[f32; BANDS]; 2],
+    since_note: f32,
+    /// The bass's energy, eased, its loudest lately, and for how long it has been gone (s).
+    bass: f32,
+    bass_peak: f32,
+    /// The strongest low hop of the last seconds, the beat striking now left out.
+    low_top: f32,
+    gone: f32,
     sound: Sound,
 }
 
@@ -149,6 +164,13 @@ impl Analyser {
             all_now: 0.0,
             beat: Onset::NEW,
             snap: Onset::NEW,
+            tick: Onset::NEW,
+            before: [[0.0; BANDS]; 2],
+            since_note: NOTE_GAP,
+            bass: 0.0,
+            bass_peak: 0.0,
+            low_top: 0.0,
+            gone: 0.0,
             sound: Sound::default(),
         }
     }
@@ -188,11 +210,35 @@ impl Analyser {
 
     fn beat_and_level(&mut self) {
         let low = std::mem::take(&mut self.low_now) / HOP as f32;
-        self.sound.beats += self.beat.look(low, 1.7, 0.1) as u32;
+        let beat = self.beat.look(low, 1.7, 0.1, BEAT_GAP);
+        if let Some(force) = beat {
+            self.sound.beats += 1;
+            self.sound.beat_force = force;
+        }
         let all = std::mem::take(&mut self.all_now) / HOP as f32;
         self.passage += (all - self.passage) * (1.0 - fade(0.4));
         self.passage_peak = (self.passage_peak * fade(30.0)).max(self.passage);
         self.sound.level = if self.passage < FLOOR * FLOOR { 0.0 } else { (self.passage / self.passage_peak).sqrt() };
+        // Waiting for the bass: next to nothing of it, against before and against the rest, while
+        // the rest plays on. A beat far above anything low of the last seconds is the drop.
+        // (Music that has no bass at all is not waiting for it: the tension passes.)
+        let step = HOP as f32 / RATE as f32;
+        self.bass += (low - self.bass) * (1.0 - fade(0.3));
+        self.bass_peak = (self.bass_peak * fade(30.0)).max(self.bass);
+        let struck = self.beat.since < 0.06; // (a beat is noticed before it is at its height)
+        if struck && self.gone > WAIT && low > 3.0 * self.low_top {
+            self.sound.drops += 1;
+            self.gone = 0.0;
+        } else if self.sound.level < 0.1 || self.bass > (0.09 * self.bass_peak).max(0.12 * self.passage) {
+            self.gone = (self.gone - 8.0 * step).max(0.0);
+        } else {
+            self.gone += step;
+        }
+        self.low_top *= fade(3.0);
+        if !struck {
+            self.low_top = self.low_top.max(low);
+        }
+        self.sound.tension = (self.gone / 6.0).min(1.0).powi(2) * (1.0 - ((self.gone - 14.0) / 8.0).clamp(0.0, 1.0));
     }
 
     /// The notes sounding now, as a point on the circle of fifths.
@@ -205,6 +251,7 @@ impl Analyser {
         let per_bin = RATE as f32 / LONG as f32;
         let size = |i: usize| self.long_work[i].0.hypot(self.long_work[i].1) / (LONG as f32 * 0.25);
         let (mut x, mut y, mut all) = (0.0, 0.0, 0.0);
+        let (mut most, mut top) = (0.0, 0.0);
         for i in (NOTES.0 / per_bin) as usize..(NOTES.1 / per_bin) as usize {
             let (before, here, after) = (size(i - 1), size(i), size(i + 1));
             if here < FLOOR || here <= before || here < after {
@@ -219,6 +266,18 @@ impl Analyser {
             x += turn.cos() * sure;
             y += turn.sin() * sure;
             all += here;
+            // (The melody: a little in favour of the lower of two, or overtones would win.)
+            let own = here * (440.0 / (i as f32 * per_bin)).powf(0.3);
+            if own > most {
+                (most, top) = (own, ((i as f32 + off) * per_bin / NOTES.0).log2() / (NOTES.1 / NOTES.0).log2());
+            }
+        }
+        let clear = if all > FLOOR { (most / all).min(1.0) * self.sound.level.sqrt() } else { 0.0 };
+        self.sound.clear += (clear - self.sound.clear) * 0.5;
+        if clear > 0.0 {
+            self.sound.pitch = top.clamp(0.0, 1.0);
+        } else if self.sound.clear < 1e-3 {
+            self.sound.clear = 0.0;
         }
         let goal = if all > FLOOR { [x / all, y / all] } else { [0.0; 2] };
         let k = 1.0 - fade(0.25).powi(LONG_EVERY as i32);
@@ -228,6 +287,22 @@ impl Analyser {
                 *now = 0.0;
             }
         }
+    }
+
+    /// A note struck: one of the middle ranges suddenly louder than two looks ago.
+    fn note(&mut self, loud: &[f32; BANDS]) {
+        self.since_note += HOP as f32 / RATE as f32;
+        let now = self.sound.bands;
+        let rise = |b: usize| now[b] - self.before[1][b];
+        let b = (4..12).max_by(|&a, &b| rise(a).total_cmp(&rise(b))).expect("eight ranges");
+        // (Not what spills into a quiet range as a note beside it ends.)
+        let main = loud[4..12].iter().fold(0.0f32, |a, &b| a.max(b));
+        if rise(b) > 0.3 && loud[b] > 0.3 * main && self.since_note >= NOTE_GAP {
+            self.since_note = 0.0;
+            self.sound.notes += 1;
+            self.sound.note = b as f32 / (BANDS - 1) as f32;
+        }
+        self.before = [now, self.before[0]];
     }
 
     fn spectrum(&mut self) {
@@ -241,19 +316,31 @@ impl Analyser {
         let bin = |hz: f32| (hz * WINDOW as f32 / RATE as f32).round() as usize;
         let (mut left, mut right) = (0.0, 0.0);
         let mut loud = [0.0f32; BANDS];
+        let mut pan = [0.0f32; BANDS];
+        // (How even the spectrum is: the geometric mean of the powers against the plain one.)
+        let (mut logs, mut powers, mut bins) = (0.0, 0.0, 0.0);
         for (out, low) in loud.iter_mut().zip(&mut self.lows) {
             *out = low.look();
         }
         for (b, out) in loud.iter_mut().enumerate().skip(LOWS) {
             let mut power = 0.0;
+            let (mut on_left, mut on_right) = (0.0, 0.0);
             for i in bin(LIMITS[b])..bin(LIMITS[b + 1]) {
                 let (p, q) = (self.work[i], self.work[WINDOW - i]);
                 let l = ((p.0 + q.0).powi(2) + (p.1 - q.1).powi(2)) * 0.25;
                 let r = ((p.1 + q.1).powi(2) + (q.0 - p.0).powi(2)) * 0.25;
-                left += l;
-                right += r;
+                on_left += l;
+                on_right += r;
                 power += (l + r) * 0.5;
+                if (6..14).contains(&b) {
+                    logs += (l + r + 1e-12).ln();
+                    powers += l + r + 1e-12;
+                    bins += 1.0;
+                }
             }
+            left += on_left;
+            right += on_right;
+            pan[b] = (on_right.sqrt() - on_left.sqrt()) / (on_right.sqrt() + on_left.sqrt()).max(1e-9);
             // (A full-scale sine comes out near 1.)
             *out = power.sqrt() / (WINDOW as f32 * 0.25 * 1.23);
         }
@@ -263,7 +350,22 @@ impl Analyser {
         // (A snare or clap: 1.1 to 7 kHz all at once, so their geometric mean: a note is loud in
         // one of these ranges only. Hats sit above.)
         let bright = loud[9..14].iter().map(|l| l * l).product::<f32>().powf(0.2);
-        self.sound.snaps += self.snap.look(bright, 2.2, 0.35) as u32;
+        if let Some(force) = self.snap.look(bright, 2.2, 0.35, BEAT_GAP) {
+            self.sound.snaps += 1;
+            self.sound.snap_force = force;
+        }
+        let high = loud[13..].iter().map(|l| l * l).sum::<f32>();
+        self.sound.ticks += self.tick.look(high, 1.5, 0.05, TICK_GAP).is_some() as u32;
+        let sum = loud.iter().sum::<f32>();
+        let heard = sum > FLOOR * BANDS as f32;
+        // (White noise comes out near 0.56.)
+        let rough = if heard { ((logs / bins).exp() / (powers / bins) / 0.5).min(1.0) } else { 0.0 };
+        self.sound.rough += (rough - self.sound.rough) * (1.0 - fade(0.04));
+        let centre = if heard { loud.iter().enumerate().map(|(b, l)| b as f32 * l).sum::<f32>() / sum / (BANDS - 1) as f32 } else { 0.0 };
+        self.sound.bright += ((centre / 0.7).min(1.0) - self.sound.bright) * (1.0 - fade(0.15));
+        for (shown, now) in self.sound.pan.iter_mut().zip(pan) {
+            *shown += (if heard { now } else { 0.0 } - *shown) * (1.0 - fade(0.1));
+        }
         // Each range against its own loudest, yet one that is only noise next to the others, or
         // what leaks over from its neighbours, stays low.
         let loudest = self.peaks.iter().fold(0.0f32, |a, &b| a.max(b));
@@ -282,6 +384,7 @@ impl Analyser {
                 *shown = 0.0;
             }
         }
+        self.note(&loud);
         let both = left.sqrt() + right.sqrt();
         let balance = if loud.iter().any(|&l| l >= FLOOR) { (right.sqrt() - left.sqrt()) / both.max(1e-9) } else { 0.0 };
         self.sound.balance += (balance - self.sound.balance) * (1.0 - fade(0.1));
@@ -346,6 +449,60 @@ mod tests {
         let before = a.push(beat.by_ref().take(RATE as usize * 2)).unwrap().snaps;
         let snaps = a.push(beat.take(RATE as usize * 10)).unwrap().snaps - before;
         assert!((9..=11).contains(&snaps), "one a second for 10 s: {snaps}");
+    }
+
+    #[test]
+    fn noise_is_rough_and_bright_and_a_note_is_not() {
+        let mut seed = 1u32;
+        let noise: Vec<f32> = (0..RATE).map(|_| { seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); seed as i32 as f32 / i32::MAX as f32 * 0.3 }).collect();
+        let n = Analyser::new().push(noise.iter().map(|&v| (v, v))).unwrap();
+        let s = Analyser::new().push(sine(300.0, 0.5, 1.0)).unwrap();
+        assert!(n.rough > 0.8 && s.rough < 0.1, "{} {}", n.rough, s.rough);
+        assert!(n.bright > 0.8 && s.bright < 0.6, "{} {}", n.bright, s.bright);
+        assert!(s.clear > 0.7 && n.clear < 0.2, "{} {}", s.clear, n.clear);
+    }
+
+    #[test]
+    fn the_melody_goes_up_with_the_notes() {
+        let pitch = |hz: f32| Analyser::new().push(sine(hz, 0.5, 1.0)).unwrap().pitch;
+        assert!((pitch(260.0) - 0.254).abs() < 0.01 && (pitch(1040.0) - 0.761).abs() < 0.01, "{} {}", pitch(260.0), pitch(1040.0));
+    }
+
+    #[test]
+    fn every_struck_note_counts_and_a_soft_beat_is_softer() {
+        let mut a = Analyser::new();
+        let mut notes = 0;
+        for i in 0..8 {
+            notes = a.push(sine(440.0, 0.4, 0.15).chain(sine(440.0, 0.0, 0.25))).unwrap().notes;
+            assert_eq!(notes, i + 1);
+        }
+        assert_eq!(notes, 8);
+        a.push(sine(55.0, 0.8, 0.1).chain(sine(55.0, 0.0, 0.6)));
+        let hard = a.push(sine(55.0, 0.8, 0.1).chain(sine(55.0, 0.0, 0.6))).unwrap();
+        let soft = a.push(sine(55.0, 0.35, 0.1).chain(sine(55.0, 0.0, 0.6))).unwrap();
+        assert!(soft.beats == hard.beats + 1 && soft.beat_force < 0.7 * hard.beat_force, "{} {}", hard.beat_force, soft.beat_force);
+    }
+
+    #[test]
+    fn the_bass_coming_back_is_a_drop_and_steady_music_has_none() {
+        assert_eq!(Analyser::new().push(crate::demo::beat().take(RATE as usize * 10)).unwrap().drops, 0);
+        let mut a = Analyser::new();
+        a.push(crate::demo::beat().take(RATE as usize * 4));
+        let waiting = a.push(sine(500.0, 0.3, 5.0)).unwrap();
+        assert!(waiting.tension > 0.4 && waiting.drops == 0, "{waiting:?}");
+        let back = a.push(crate::demo::beat().take(RATE as usize)).unwrap();
+        assert!(back.drops == 1 && back.tension < 0.1, "{back:?}");
+        // The same for a song whose beat has yet to start.
+        let mut a = Analyser::new();
+        assert!(a.push(sine(300.0, 0.05, 6.0)).unwrap().tension > 0.4);
+        // (Noise rising towards it, as producers like it, has a little of everything: no bass yet.)
+        let mut seed = 1u32;
+        a.push((0..2 * RATE).map(|i| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let v = seed as i32 as f32 / i32::MAX as f32 * 0.2 * i as f32 / (2 * RATE) as f32;
+            (v, v)
+        }));
+        assert_eq!(a.push(crate::demo::beat().take(RATE as usize * 6)).unwrap().drops, 1);
     }
 
     #[test]

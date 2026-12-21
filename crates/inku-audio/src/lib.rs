@@ -38,6 +38,27 @@ pub struct Sound {
     pub beats: u32,
     /// Snaps (sudden bright sounds: a snare, a clap), counted the same way.
     pub snaps: u32,
+    /// How hard the last beat and the last snap were, 0..1 next to the hardest lately.
+    pub beat_force: f32,
+    pub snap_force: f32,
+    /// Ticks (hi-hats, shakers), counted the same way.
+    pub ticks: u32,
+    /// Notes struck (plucked, sung or played), counted the same way, and where the last one
+    /// was: 0 = the lowest pitch range .. 1 = the highest.
+    pub notes: u32,
+    pub note: f32,
+    /// The melody: the clearest note now, 0 = 130 Hz .. 1 = 2 kHz by octaves, and how much it
+    /// stands out, 0..1.
+    pub pitch: f32,
+    pub clear: f32,
+    /// 0 = pure notes .. 1 = noise (cymbals, distortion, breath, wind).
+    pub rough: f32,
+    /// 0 = dark (all of it low) .. 1 = bright.
+    pub bright: f32,
+    /// The bass is gone and something is coming: 0..1, growing over seconds.
+    pub tension: f32,
+    /// Drops (the bass back with a beat after such a wait), counted like the beats.
+    pub drops: u32,
     /// How loud this passage is next to the loudest of the last half minute, 0..1: a verse is
     /// low, a chorus high.
     pub level: f32,
@@ -45,6 +66,8 @@ pub struct Sound {
     /// notes that go together point the same way, so a change of chord turns it. Near the middle:
     /// no clear notes.
     pub tone: [f32; 2],
+    /// The same as `balance` for each pitch range (0 for the lowest: they have no side to speak of).
+    pub pan: [f32; BANDS],
     /// -1 = all of it on the left .. 1 = all of it on the right.
     pub balance: f32,
 }
