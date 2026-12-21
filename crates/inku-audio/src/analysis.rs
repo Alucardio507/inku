@@ -2,6 +2,7 @@
 //! and snaps as sudden rises, the loudness of the passage, the harmony and the stereo balance.
 
 use crate::fft::Fft;
+use crate::memory::{Memory, Tempo};
 use crate::{BANDS, Sound};
 
 pub(crate) const RATE: u32 = 48_000;
@@ -22,7 +23,7 @@ const NOTES: (f32, f32) = (130.0, 2000.0);
 /// Hops between two looks at the harmony.
 const LONG_EVERY: u32 = 4;
 /// Quieter than this (amplitude) is silence, whatever came before.
-const FLOOR: f32 = 1e-4;
+pub(crate) const FLOOR: f32 = 1e-4;
 /// The least time between two beats or snaps, two ticks, two notes (s).
 const BEAT_GAP: f32 = 0.2;
 const TICK_GAP: f32 = 0.07;
@@ -137,6 +138,11 @@ pub(crate) struct Analyser {
     /// The strongest low hop of the last seconds, the beat striking now left out.
     low_top: f32,
     gone: f32,
+    memory: Memory,
+    tempo: Tempo,
+    /// The note held (semitones from the lowest of `NOTES`), and looks in a row that were off it.
+    on_note: f32,
+    off_note: u32,
     sound: Sound,
 }
 
@@ -171,6 +177,10 @@ impl Analyser {
             bass_peak: 0.0,
             low_top: 0.0,
             gone: 0.0,
+            memory: Memory::new(),
+            tempo: Tempo::new(),
+            on_note: 0.0,
+            off_note: 0,
             sound: Sound::default(),
         }
     }
@@ -211,6 +221,8 @@ impl Analyser {
     fn beat_and_level(&mut self) {
         let low = std::mem::take(&mut self.low_now) / HOP as f32;
         let beat = self.beat.look(low, 1.7, 0.1, BEAT_GAP);
+        self.tempo.advance(HOP as f32 / RATE as f32, beat.is_some());
+        (self.sound.period, self.sound.steady) = (self.tempo.period, self.tempo.steady);
         if let Some(force) = beat {
             self.sound.beats += 1;
             self.sound.beat_force = force;
@@ -274,6 +286,19 @@ impl Analyser {
         }
         let clear = if all > FLOOR { (most / all).min(1.0) * self.sound.level.sqrt() } else { 0.0 };
         self.sound.clear += (clear - self.sound.clear) * 0.5;
+        // Held: on the same note, give or take a vibrato, for one look off it now and then.
+        let note = top * 12.0 * (NOTES.1 / NOTES.0).log2();
+        if clear > 0.12 && (note - self.on_note).abs() < 0.8 {
+            self.on_note += (note - self.on_note) * 0.2;
+            self.off_note = 0;
+        } else {
+            self.off_note += 1;
+        }
+        if self.off_note > 2 {
+            (self.on_note, self.sound.held) = (note, 0.0);
+        } else {
+            self.sound.held += (LONG_EVERY as usize * HOP) as f32 / RATE as f32;
+        }
         if clear > 0.0 {
             self.sound.pitch = top.clamp(0.0, 1.0);
         } else if self.sound.clear < 1e-3 {
@@ -385,6 +410,12 @@ impl Analyser {
             }
         }
         self.note(&loud);
+        let step = HOP as f32 / RATE as f32;
+        // (Against its own loudest: a kick alone has died away before this counts for much.)
+        let low = loud[..LOWS].iter().zip(&self.peaks).map(|(l, p)| if *l > FLOOR { l / p } else { 0.0 }).fold(0.0f32, f32::max);
+        self.sound.bass_held = if low > 0.45 { self.sound.bass_held + step } else { 0.0 };
+        self.sound.part = self.memory.part(step, &loud);
+        self.sound.rare = self.memory.rare(step, &self.sound.bands);
         let both = left.sqrt() + right.sqrt();
         let balance = if loud.iter().any(|&l| l >= FLOOR) { (right.sqrt() - left.sqrt()) / both.max(1e-9) } else { 0.0 };
         self.sound.balance += (balance - self.sound.balance) * (1.0 - fade(0.1));
@@ -466,6 +497,18 @@ mod tests {
     fn the_melody_goes_up_with_the_notes() {
         let pitch = |hz: f32| Analyser::new().push(sine(hz, 0.5, 1.0)).unwrap().pitch;
         assert!((pitch(260.0) - 0.254).abs() < 0.01 && (pitch(1040.0) - 0.761).abs() < 0.01, "{} {}", pitch(260.0), pitch(1040.0));
+    }
+
+    #[test]
+    fn a_held_note_is_held_and_a_tune_is_not() {
+        let mut a = Analyser::new();
+        let s = a.push(sine(440.0, 0.4, 3.0)).unwrap();
+        assert!((2.5..3.1).contains(&s.held), "{}", s.held);
+        let s = a.push([330.0, 440.0, 294.0, 392.0].into_iter().flat_map(|hz| sine(hz, 0.4, 0.3))).unwrap();
+        assert!(s.held < 0.4, "{}", s.held);
+        let s = Analyser::new().push(sine(50.0, 0.4, 2.0)).unwrap();
+        assert!(s.bass_held > 1.8, "{}", s.bass_held);
+        assert!(Analyser::new().push(crate::demo::beat().take(RATE as usize)).unwrap().bass_held < 0.5);
     }
 
     #[test]

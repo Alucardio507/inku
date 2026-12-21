@@ -31,7 +31,8 @@ app/pacing.rs ~400L Frame pacing: as many frames as the work allows, up to the d
 app/size_card.rs ~700L The size card, inside the window: pick a new canvas's width, height
 app/window.rs ~150L Window helpers: fullscreen, refresh rate, the title bar's north arrow
 backdrop/mod.rs ~1300L The living background behind the canvas: soft blobs in the drawing's
-backdrop/sound.rs ~500L The background moving to what the computer plays (Settings > "React
+backdrop/sound/marks.rs ~300L The shapes the sound leaves around the canvas, each with a life
+backdrop/sound/mod.rs ~550L The background moving to what the computer plays (Settings > "React
 bench/drive.rs ~1000L Driving a scenario frame by frame: the drawing it starts from, each
 bench/env.rs ~350L The machine and its environment: the settings a run is pinned to, where
 bench/mod.rs ~700L Scripted benchmark: drives the real canvas on the real frame clock
@@ -91,11 +92,12 @@ settings.rs ~550L Small, versioned user preferences for inku
 thumb.rs ~250L Small thumbnails drawn by GSK on the GPU (the dock's navigator
 transform.rs ~200L The transform tool (Ctrl+T): move and scale the selection, or the whole
 ### inku-audio (crates/inku-audio/src/): What the computer is playing, as numbers a picture can follow: listening to an audio output (PipeWire) and its loudness by pitch, beats and stereo balance. Uses inku-diag
-analysis.rs ~550L From samples to `Sound`: loudness by pitch range against how loud
+analysis.rs ~600L From samples to `Sound`: loudness by pitch range against how loud
 capture.rs ~200L Listening: PipeWire's own `pw-record`, run as a child whose samples
 demo.rs ~50L A made-up beat (120 a minute: kick, snare, bass with a long low note
 fft.rs ~50L A small radix-2 FFT: one size, its tables made once
-lib.rs ~50L What the computer is playing, as numbers a picture can follow
+lib.rs ~100L What the computer is playing, as numbers a picture can follow
+memory.rs ~200L What came before: the parts of a song (recognised when they come back)
 outputs.rs ~50L The audio outputs there are to choose from, as PipeWire lists them
 testing.rs ~50L For tests in the crates above (the `testing` feature): sound worked out
 ### inku-brush (crates/inku-brush/src/): Brushes: everything between a pen sample and the pixels it changes (dynamics, the path, tips, presets, the ink and wet engines on the GPU), and the tools as data. Uses inku-core, inku-diag, inku-doc, inku-gpu

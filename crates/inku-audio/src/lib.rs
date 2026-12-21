@@ -6,6 +6,7 @@ mod analysis;
 mod capture;
 mod demo;
 mod fft;
+mod memory;
 mod outputs;
 
 #[cfg(feature = "testing")]
@@ -51,6 +52,16 @@ pub struct Sound {
     /// stands out, 0..1.
     pub pitch: f32,
     pub clear: f32,
+    /// For how long the melody has stayed on this note (s), and the bass has sounded without a break.
+    pub held: f32,
+    pub bass_held: f32,
+    /// The part of the song playing: a number that is the same again when that part comes back.
+    pub part: u32,
+    /// How unusual what is heard is in each pitch range, 0..1, next to the last half minute.
+    pub rare: [f32; BANDS],
+    /// The time from beat to beat (s), and how sure that is, 0..1.
+    pub period: f32,
+    pub steady: f32,
     /// 0 = pure notes .. 1 = noise (cymbals, distortion, breath, wind).
     pub rough: f32,
     /// 0 = dark (all of it low) .. 1 = bright.

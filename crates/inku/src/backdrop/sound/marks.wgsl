@@ -1,0 +1,80 @@
+// The shapes the sound leaves around the canvas (marks.rs).
+
+// A pitch range's height in contour line `k`, `x` = 0..15 along the ranges, rounded between them.
+fn height(k: i32, x: f32) -> f32 {
+    let i = i32(clamp(x, 0.0, 14.999));
+    let f = smoothstep(0.0, 1.0, x - f32(i));
+    let a = u.sound.heights[k * 4 + i / 4][i % 4];
+    let j = i + 1;
+    let b = u.sound.heights[k * 4 + j / 4][j % 4];
+    // (Lying flat at both ends, where the ranges turn round.)
+    return mix(a, b, f) * smoothstep(0.0, 1.5, x) * smoothstep(15.0, 13.5, x);
+}
+
+// The contour lines at a place, each colour `part` px from the next: every line is all of the
+// pitch ranges at one moment, standing up from it as mountains do from a horizon.
+fn contours(away: f32, turn: f32, part: f32) -> vec3<f32> {
+    let gap = u.sound.flow.x;
+    let wide = u.sound.flow.y;
+    let first = i32(floor(away / gap - u.sound.flow.z));
+    var light = vec3<f32>(0.0);
+    for (var k = max(first - 3, 0); k <= min(first + 1, 11); k++) {
+        let style = u.sound.ridges[k];
+        if style.z <= 0.0 {
+            continue;
+        }
+        // Lowest straight down, up both sides to the highest; in some scenes several times over.
+        let round = abs(turn) / 3.14159265 * style.x;
+        let x = (1.0 - abs(1.0 - (round - 2.0 * floor(round * 0.5)))) * 15.0;
+        let h = height(k, x);
+        let at_ = (f32(k) + u.sound.flow.z) * gap + h * h * 2.6 * gap;
+        let v = (vec3<f32>(away) - at_ - vec3<f32>(part, 0.0, -part)) / wide;
+        // Cut lines: a segment per range, brighter the louder.
+        let seg = abs(fract(x + 0.5) - 0.5) * 2.0;
+        let whole = mix(1.0, smoothstep(0.12, 0.3, 1.0 - seg), style.y);
+        // Old ones thin out; what is loud in a line shines, the rest is a hair.
+        let old = 1.0 - (f32(k) + u.sound.flow.z) / 12.0;
+        light += exp(-v * v) * (style.z * whole * old * old * (0.3 + 1.1 * h));
+    }
+    return light;
+}
+
+// Lights running along the canvas's contour, a tail behind each.
+fn running(away: f32, turn: f32) -> f32 {
+    let size = u.sound.middle.z;
+    var light = 0.0;
+    for (var i = 0; i < 5; i++) {
+        let r = u.sound.runners[i];
+        if r.z <= 0.0 {
+            continue;
+        }
+        let off = (away - size * (0.018 + 0.016 * r.w)) / (0.0022 * size);
+        // How far behind the head this is, the way it runs.
+        let back = fract((r.x - turn) * r.y / 6.2831853 + 1.0) * 6.2831853;
+        let tail = exp(-back * 2.6) * smoothstep(0.0, 0.02, back);
+        light += r.z * tail * (exp(-off * off) + 0.12 * exp(-abs(off) * 0.35));
+    }
+    return min(light, 1.2);
+}
+
+// Long notes as figures on a sounding plate: light gathers where the plate stands still.
+// (x: the light; y: how far it swings there, which bends the picture.)
+fn figure(away: f32, turn: f32) -> vec2<f32> {
+    let size = u.sound.middle.z;
+    var out = vec2<f32>(0.0);
+    for (var i = 0; i < 3; i++) {
+        let f = u.sound.figures[i];
+        if f.w <= 0.004 {
+            continue;
+        }
+        let r = away / (0.32 * size) * f.y * 3.14159265;
+        let t = turn * f.x;
+        let spin = u.sound.flow.w * select(1.0, -1.0, i == 2);
+        let z = sin(t + spin) * sin(r + 0.6) + 0.55 * cos(2.0 * t - spin) * cos(r * 0.62);
+        // It gathers slowly: a haze at first, then ever finer lines.
+        let fine = mix(10.0, 90.0, f.z);
+        let reach = exp(-away / ((0.1 + 0.2 * f.z) * size));
+        out += vec2<f32>(exp(-z * z * fine) * (0.3 + 0.7 * f.z), z) * f.w * reach;
+    }
+    return out;
+}

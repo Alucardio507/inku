@@ -36,7 +36,10 @@ use inku_audio::Sound;
 
 /// Window pixels per background pixel (coarser, and the border's shadow shows its pixels).
 const DIV: f64 = 4.0;
+/// The same while it moves to sound: that has fine lines.
+const FINE_DIV: f64 = 2.0;
 const MAX_SIDE: u32 = 960;
+const FINE_MAX_SIDE: u32 = 1600;
 /// Shared images kept (GTK holds a few recent frames, a released one rests a while before it is
 /// drawn into again, and up to `AHEAD` wait their turn).
 const SHARED_IMAGES: usize = 24;
@@ -48,7 +51,7 @@ const GAPS: usize = 8;
 const STILL_FRAMES: u32 = 3;
 /// Bytes between two frames' uniforms in the uniform buffer (a multiple of every device's
 /// dynamic offset alignment, which is at most 256).
-const STRIDE: u64 = 5632;
+const STRIDE: u64 = 6656;
 const _: () = assert!(std::mem::size_of::<Uniforms>() as u64 <= STRIDE);
 /// Readbacks kept in flight at most (1 during a gesture).
 const RING: usize = 3;
@@ -72,7 +75,7 @@ const L_CAP: f32 = 0.96;
 /// Shown while the drawing has no colour yet (the lab's "Dark ink").
 const DEFAULT_PALETTE: [u32; 5] = [0x1a1a2e, 0x16213e, 0x0f3460, 0x2b2d42, 0x3d1e6d];
 
-const SHADER: &str = concat!(include_str!("backdrop.wgsl"), include_str!("sound.wgsl"));
+const SHADER: &str = concat!(include_str!("backdrop.wgsl"), include_str!("sound/sound.wgsl"), include_str!("sound/marks.wgsl"));
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -713,7 +716,9 @@ impl Anim {
         self.light_goal = if self.light_goal { mean_l > 0.6 } else { mean_l > 0.7 };
         self.light += ((self.light_goal as u8 as f32) - self.light) * glide(0.4);
 
-        let (w, h) = (((place.size.0 as f64 / DIV).ceil() as u32).clamp(2, MAX_SIDE), ((place.size.1 as f64 / DIV).ceil() as u32).clamp(2, MAX_SIDE));
+        let (div, most) = if self.pulse.fine() { (FINE_DIV, FINE_MAX_SIDE) } else { (DIV, MAX_SIDE) };
+        let side = |px: f32| ((px as f64 / div).ceil() as u32).clamp(2, most);
+        let (w, h) = (side(place.size.0), side(place.size.1));
         let lab = |c: [f32; 3]| [c[0], c[1], c[2], 1.0];
         // Two theme hues for the lights, sliding slowly through the blobs' colours.
         let hue_at = |phase: f64| {
@@ -1155,7 +1160,7 @@ mod tests {
     }
 
     /// Not a test: the background moving to a sound, as raw RGB frames to look at or make a video
-    /// of (320 x 200, a quarter of the window they stand for, 60 a second).
+    /// of (640 x 400, half the window they stand for, 60 a second).
     /// `INKU_SOUND_SHOW="out.rgb in.f32 rrggbb,rrggbb 560x380"`, all but the first optional: the
     /// sound (stereo 48 kHz 32-bit floats; `-` = 12 s of the made-up beat), the drawing's colours
     /// (upright bands) and its size.
@@ -1203,7 +1208,9 @@ mod tests {
                 }
                 std::thread::yield_now();
             };
-            assert_eq!((w, h), (320, 200));
+            // (Every frame the same size, whatever was drawn.)
+            let (w, step) = (w as usize, h as usize / 200);
+            let px: Vec<u8> = (0..400).flat_map(|y| (0..640).flat_map(move |x| [y * step / 2 * w + x * step / 2])).flat_map(|i| px[i * 8..i * 8 + 8].to_vec()).collect();
             let halves = px.as_chunks::<2>().0.iter().enumerate().filter(|(i, _)| i % 4 < 3);
             let bytes: Vec<u8> = halves.map(|(_, v)| (f16_to_f32(u16::from_le_bytes(*v)) * 255.0 + 0.5) as u8).collect();
             file.write_all(&bytes).expect("written");
