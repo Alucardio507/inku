@@ -265,6 +265,24 @@ pub fn set_living_backdrop(enabled: bool) {
     set_value("app.living_backdrop".into(), (!enabled).then(|| "false".to_string()));
 }
 
+/// The living background moves to what the computer plays (see backdrop/sound.rs). Off by default.
+pub fn react_to_sound() -> bool {
+    with_store(|s| parse_bool(s.get("app.react_to_sound"), false))
+}
+
+pub fn set_react_to_sound(enabled: bool) {
+    set_value("app.react_to_sound".into(), enabled.then(|| "true".to_string()));
+}
+
+/// The audio output it listens to, by its PipeWire name; None = the one the desktop plays on.
+pub fn sound_source() -> Option<String> {
+    with_store(|s| s.get("app.sound_source").map(str::to_string))
+}
+
+pub fn set_sound_source(output: Option<&str>) {
+    set_value("app.sound_source".into(), output.filter(|o| !o.is_empty() && !o.contains(['\n', '\r'])).map(str::to_string));
+}
+
 pub fn show_version_in_title() -> bool {
     with_store(|s| parse_bool(s.get("app.show_version_in_title"), false))
 }

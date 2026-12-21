@@ -277,6 +277,7 @@ pub(super) fn build_panel(canvas: &InkCanvas) -> Widgets {
     settings_body.append(&settings_row("Performance overlay", performance_overlay.upcast_ref()));
     settings_body.append(&settings_row("App version in title", version_title.upcast_ref()));
     settings_body.append(&settings_row("Living background", living_backdrop.upcast_ref()));
+    settings_body.append(&sound::rows(&living_backdrop));
     settings_body.append(&settings_row("Focus on hover", focus_hover.upcast_ref()));
     settings_body.append(&settings_row("Diagnostic log", diagnostic_log.upcast_ref()));
     settings_popover.set_child(Some(&settings_body));

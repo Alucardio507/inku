@@ -19,7 +19,10 @@
 //!   most once a second while idle and only when the picture changed. Everything glides (colours
 //!   in OKLab, the per-drawing layout as a continuous phase), so switching files never jumps.
 //! * No GPU, a failed pipeline or the setting off: `texture()` is None and the canvas draws its
-//!   old flat backdrop. Removing this feature = deleting this file and its few call sites.
+//!   old flat backdrop. Removing this feature = deleting this folder and its few call sites.
+//! * It can move to what the computer plays (`sound`). Then nothing can be drawn ahead.
+
+mod sound;
 
 use inku_doc::LayerStack;
 use inku_gpu::GpuContext;
@@ -28,6 +31,8 @@ use gtk4::prelude::*;
 use gtk4::{gdk, glib};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
+use self::sound::{Ear, Pulse};
+use inku_audio::Sound;
 
 /// Window pixels per background pixel (coarser, and the border's shadow shows its pixels).
 const DIV: f64 = 4.0;
@@ -386,6 +391,8 @@ struct Anim {
     /// 0 = the canvas fills the window .. 1 = zoomed far out: the background's light evens out and
     /// the border's shadow and glow fit the small canvas.
     small: f32,
+    /// What the sound does to it.
+    pulse: Pulse,
 }
 
 /// One frame of the background: what the shader gets, the picture's size, the way-back light.
@@ -404,6 +411,7 @@ pub(crate) struct Backdrop {
     shown: Option<gdk::Texture>,
     last_us: i64,
     anim: Anim,
+    ear: Ear,
     stamp: u64,
     palette_us: i64,
     /// The way-back light's colours (see `hint_colours`).
@@ -443,7 +451,9 @@ impl Backdrop {
                 colourless: 0.0,
                 colourless_goal: false,
                 small: 0.0,
+                pulse: Pulse::default(),
             },
+            ear: Ear::new(),
             stamp: 0,
             palette_us: 0,
             hint: ([0.86, 0.91, 1.0], [0.2, 0.55, 1.0], 0.0, 0.3),
@@ -472,6 +482,7 @@ impl Backdrop {
         if !self.running() {
             self.shown = None;
             self.ahead.clear();
+            self.ear.stop();
             return;
         }
         if now_us == self.last_us {
@@ -513,14 +524,15 @@ impl Backdrop {
         }
 
         let lagging = self.gpu.as_ref().is_some_and(|g| g.shared.is_none());
-        let look = self.anim.advance(dt, place, lagging);
+        let sound = self.ear.hear(now_us);
+        let look = self.anim.advance(dt, place, lagging, &sound, busy);
         self.hint = look.hint;
         let (w, h) = (look.w, look.h);
         let gpu = self.gpu.as_mut().expect("made above");
         if gpu.shared.is_some() {
             // Drawn for this very frame, into an image GTK shows as it is: no readback, no lag.
             let key = still_key(place, &self.anim);
-            self.still = if key == self.key { self.still + 1 } else { 0 };
+            self.still = if key == self.key && !self.anim.pulse.live() { self.still + 1 } else { 0 };
             if self.still > 0 {
                 // A frame drawn ahead for this time (within half a frame), if there is one.
                 let half = (self.interval_us * 0.5) as i64;
@@ -539,7 +551,7 @@ impl Backdrop {
             if self.still >= STILL_FRAMES && self.interval_us > 0.0 {
                 let mut future = self.anim.clone();
                 let step = (self.interval_us / 1e6) as f32;
-                frames.extend((1..AHEAD).map(|_| future.advance(step, place, false).u));
+                frames.extend((1..AHEAD).map(|_| future.advance(step, place, false, &Sound::default(), busy).u));
             }
             match gpu.render_shared(w, h, &frames) {
                 Some(textures) => {
@@ -570,6 +582,16 @@ impl Backdrop {
             }
         }
         gpu.submit(w, h, &look.u, busy);
+    }
+
+    /// Called every frame of the display, drawn or not: lets go of what only a background being
+    /// drawn needs.
+    pub(crate) fn rest(&mut self, now_us: i64) {
+        if self.running() {
+            self.ear.rest(now_us);
+        } else {
+            self.ear.stop();
+        }
     }
 
     /// Called once the canvas has drawn its frame, before GTK draws it: the pictures handed out in
@@ -617,8 +639,10 @@ impl Anim {
 
     /// Move on by `dt` seconds and say what the frame looks like. `lagging`: pictures are read
     /// back (they arrive a frame or more late), so what the zoom changes in them goes in slowly.
-    fn advance(&mut self, dt: f32, place: &Placement, lagging: bool) -> Look {
+    /// `sound`: what is heard now; `busy`: a gesture is running.
+    fn advance(&mut self, dt: f32, place: &Placement, lagging: bool, sound: &Sound, busy: bool) -> Look {
         self.clock += dt as f64;
+        self.pulse.advance(dt, sound, busy);
         let sec = self.clock;
         let glide = |tau: f32| 1.0 - (-dt / tau).exp();
         self.seed += (self.seed_goal - self.seed) * glide(1.5);
@@ -710,10 +734,11 @@ impl Anim {
         // Zoomed out, the canvas is a small thing to find: its glow grows wider and a bit
         // stronger as it shrinks on screen, and its shadow draws in with it.
         let size = wander(1.0, 0.55, 0.85);
-        let (blob, mut warp) = paths(sec * 0.3, self.seed, size, w as f32 / h as f32);
+        let t = sec * 0.3 + self.pulse.flow();
+        let (blob, mut warp) = paths(t, self.seed, size, w as f32 / h as f32);
         warp[1][2] = small;
         let mut u = Uniforms {
-            a: [w as f32, h as f32, (sec * 0.3) as f32, self.seed],
+            a: [w as f32, h as f32, t as f32, self.seed],
             b: [
                 size,
                 wander(2.0, 0.5, 1.6) * (1.0 - 0.4 * small),
@@ -734,6 +759,7 @@ impl Anim {
         for (p, c) in u.pal.iter_mut().zip(&shown) {
             *p = lab(*c);
         }
+        self.pulse.apply(&mut u);
         Look { u, w, h, hint }
     }
 }

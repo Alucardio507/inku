@@ -29,7 +29,7 @@ use crate::canvas::InkCanvas;
 use crate::color::{self, ColorPopover};
 use inku_doc::LayerInfo;
 use gtk4 as gtk;
-use gtk::{gdk, glib, graphene, gsk, prelude::*};
+use gtk::{gdk, gio, glib, graphene, gsk, prelude::*};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
@@ -37,6 +37,7 @@ use std::time::Duration;
 mod layout;
 mod panel;
 mod layers;
+mod sound;
 
 use self::{layers::*, layout::*, panel::*};
 pub(crate) use self::layers::DOCK_RESERVE;

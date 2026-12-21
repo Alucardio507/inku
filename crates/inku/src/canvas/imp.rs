@@ -108,6 +108,7 @@ impl ObjectImpl for InkCanvas {
                 let gliding = st.view.step(clock.frame_time(), reach);
                 st.expire_notice();
                 st.expire_pulses(now);
+                st.backdrop.rest(clock.frame_time());
                 // (the eyedropper's overlay fades in over its first moments)
                 let fading = st.picking && (st.picking_since == 0 || (now - st.picking_since) as f32 / 1_000_000.0 < PICKER_FADE_IN + 0.05);
                 let animate = st.doc.selection().is_active() || st.transform.is_some() || st.notice.is_some() || !st.pulses.is_empty() || !st.edges.is_empty() || fading || st.hint.live || st.value_view.moving() || st.frame_view.moving() || matches!(st.mode, Mode::Resize | Mode::Frame);

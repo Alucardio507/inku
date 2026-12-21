@@ -807,6 +807,7 @@ dependencies = [
  "bytemuck",
  "gdk4-wayland",
  "gtk4",
+ "inku-audio",
  "inku-brush",
  "inku-compositor",
  "inku-core",
@@ -823,6 +824,14 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "wgpu",
+]
+
+[[package]]
+name = "inku-audio"
+version = "0.3.11"
+dependencies = [
+ "inku-diag",
+ "libc",
 ]
 
 [[package]]

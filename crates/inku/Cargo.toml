@@ -16,6 +16,7 @@ inku-gpu = { path = "../inku-gpu" }
 inku-file = { path = "../inku-file" }
 inku-doc = { path = "../inku-doc" }
 inku-core = { path = "../inku-core" }
+inku-audio = { path = "../inku-audio" }
 inku-diag = { path = "../inku-diag" }
 gtk4.workspace = true
 rayon.workspace = true
