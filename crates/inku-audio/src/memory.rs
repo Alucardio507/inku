@@ -1,4 +1,5 @@
-//! What came before: the parts of a song (recognised when they come back), which pitch ranges
+//! What came before: the parts of a song (recognised when they come back, each with how intense
+//! it is next to the others), which pitch ranges
 //! have been rare lately, and the tempo.
 
 use crate::BANDS;
@@ -17,6 +18,19 @@ struct Part {
     sound: [f32; BANDS],
     number: u32,
     left_at: f32,
+    /// How loud it is, as it has been heard so far.
+    level: f32,
+}
+
+/// The part playing, as `Memory::part` tells it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Place {
+    pub(crate) number: u32,
+    /// How intense it is next to the most intense part heard, 0..1.
+    pub(crate) lift: f32,
+    /// Changes of part so far, and whether this one was heard before.
+    pub(crate) changes: u32,
+    pub(crate) known: bool,
 }
 
 pub(crate) struct Memory {
@@ -32,6 +46,8 @@ pub(crate) struct Memory {
     apart: f32,
     /// How much of each range there usually is.
     usual: [f32; BANDS],
+    changes: u32,
+    known: bool,
 }
 
 fn distance(a: &[f32; BANDS], b: &[f32; BANDS]) -> f32 {
@@ -40,12 +56,25 @@ fn distance(a: &[f32; BANDS], b: &[f32; BANDS]) -> f32 {
 
 impl Memory {
     pub(crate) fn new() -> Memory {
-        Memory { clock: 0.0, peaks: [0.0; BANDS], now: [0.0; BANDS], parts: Vec::new(), here: 0, next_number: 0, since_change: 0.0, apart: 0.0, usual: [0.0; BANDS] }
+        Memory { clock: 0.0, peaks: [0.0; BANDS], now: [0.0; BANDS], parts: Vec::new(), here: 0, next_number: 0, since_change: 0.0, apart: 0.0, usual: [0.0; BANDS], changes: 0, known: false }
     }
 
-    /// `dt` seconds on, with this loudness per range. The number of the part playing now: the
-    /// same again whenever that part comes back.
-    pub(crate) fn part(&mut self, dt: f32, loud: &[f32; BANDS]) -> u32 {
+    /// `dt` seconds on, with this loudness per range and over all (0..1). The part playing now:
+    /// its number is the same again whenever it comes back.
+    pub(crate) fn part(&mut self, dt: f32, loud: &[f32; BANDS], level: f32) -> Place {
+        let number = self.which(dt, loud);
+        let Some(here) = self.parts.get_mut(self.here) else {
+            return Place { number, lift: 1.0, changes: 0, known: false };
+        };
+        // (Not while it seems to be changing: that is the next part's.)
+        if self.apart == 0.0 {
+            here.level += (level - here.level) * (1.0 - (-dt / 4.0).exp());
+        }
+        let most = self.parts.iter().fold(0.05f32, |a, p| a.max(p.level));
+        Place { number, lift: (self.parts[self.here].level / most).min(1.0), changes: self.changes, known: self.known }
+    }
+
+    fn which(&mut self, dt: f32, loud: &[f32; BANDS]) -> u32 {
         let k = |tau: f32| 1.0 - (-dt / tau).exp();
         self.clock += dt;
         self.since_change += dt;
@@ -58,7 +87,7 @@ impl Memory {
         }
         if self.parts.is_empty() {
             if self.since_change > 3.0 && self.now.iter().any(|&n| n > 0.1) {
-                self.parts.push(Part { sound: self.now, number: self.next_number, left_at: 0.0 });
+                self.parts.push(Part { sound: self.now, number: self.next_number, left_at: 0.0, level: 0.0 });
                 self.next_number += 1;
                 self.since_change = 0.0;
             }
@@ -78,10 +107,12 @@ impl Memory {
         if self.apart > SETTLE && self.since_change > LEAST {
             here.left_at = self.clock;
             let known = (0..self.parts.len()).filter(|&i| i != self.here).map(|i| (i, distance(&self.parts[i].sound, &self.now))).min_by(|a, b| a.1.total_cmp(&b.1));
+            self.changes += 1;
+            self.known = matches!(known, Some((_, d)) if d < SAME);
             self.here = match known {
                 Some((i, d)) if d < SAME => i,
                 _ => {
-                    let part = Part { sound: self.now, number: self.next_number, left_at: self.clock };
+                    let part = Part { sound: self.now, number: self.next_number, left_at: self.clock, level: 0.0 };
                     self.next_number += 1;
                     if self.parts.len() < PARTS {
                         self.parts.push(part);
@@ -162,12 +193,15 @@ mod tests {
         let verse: [f32; BANDS] = std::array::from_fn(|b| if (4..9).contains(&b) { 0.2 } else { 0.01 });
         let chorus = [0.5; BANDS];
         let mut m = Memory::new();
-        let mut play = |sound: &[f32; BANDS]| (0..1200).map(|_| m.part(0.01, sound)).last().expect("some");
+        let mut play = |sound: &[f32; BANDS]| (0..1200).map(|_| m.part(0.01, sound, sound[6])).last().expect("some");
         play(&chorus); // (how loud it gets, first)
         let first = play(&verse);
         let loud = play(&chorus);
-        assert_ne!(first, loud);
-        assert_eq!((play(&verse), play(&chorus), play(&verse)), (first, loud, first));
+        assert_ne!(first.number, loud.number);
+        assert!(!first.known && loud.changes == first.changes + 1);
+        let again = play(&verse);
+        assert_eq!((again.number, play(&chorus).number, play(&verse).number), (first.number, loud.number, first.number));
+        assert!(again.known && again.lift < 0.5 && loud.lift > 0.95, "{again:?} {loud:?}");
     }
 
     #[test]

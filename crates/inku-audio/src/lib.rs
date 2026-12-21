@@ -57,6 +57,11 @@ pub struct Sound {
     pub bass_held: f32,
     /// The part of the song playing: a number that is the same again when that part comes back.
     pub part: u32,
+    /// How intense that part is next to the most intense one heard, 0..1; how many times the part
+    /// changed, and whether the one playing was heard before.
+    pub lift: f32,
+    pub changes: u32,
+    pub known: bool,
     /// How unusual what is heard is in each pitch range, 0..1, next to the last half minute.
     pub rare: [f32; BANDS],
     /// The time from beat to beat (s), and how sure that is, 0..1.

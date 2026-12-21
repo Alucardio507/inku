@@ -11,14 +11,15 @@ fn height(k: i32, x: f32) -> f32 {
     return mix(a, b, f) * smoothstep(0.0, 1.5, x) * smoothstep(15.0, 13.5, x);
 }
 
-// The contour lines at a place, each colour `part` px from the next: every line is all of the
-// pitch ranges at one moment, standing up from it as mountains do from a horizon.
-fn contours(away: f32, turn: f32, part: f32) -> vec3<f32> {
+// The contour lines at a place, as ridges in liquid glass: every line is all of the pitch ranges at
+// one moment, standing up from it as mountains do from a horizon. (x: how much glass is there;
+// y: its slope outwards, which bends what is seen through it.)
+fn contours(away: f32, turn: f32) -> vec2<f32> {
     let gap = u.sound.flow.x;
     let wide = u.sound.flow.y;
     let first = i32(floor(away / gap - u.sound.flow.z));
-    var light = vec3<f32>(0.0);
-    for (var k = max(first - 3, 0); k <= min(first + 1, 11); k++) {
+    var glass = vec2<f32>(0.0);
+    for (var k = max(first - 3, 0); k <= min(first + 2, 11); k++) {
         let style = u.sound.ridges[k];
         if style.z <= 0.0 {
             continue;
@@ -28,15 +29,15 @@ fn contours(away: f32, turn: f32, part: f32) -> vec3<f32> {
         let x = (1.0 - abs(1.0 - (round - 2.0 * floor(round * 0.5)))) * 15.0;
         let h = height(k, x);
         let at_ = (f32(k) + u.sound.flow.z) * gap + h * h * 2.6 * gap;
-        let v = (vec3<f32>(away) - at_ - vec3<f32>(part, 0.0, -part)) / wide;
-        // Cut lines: a segment per range, brighter the louder.
-        let seg = abs(fract(x + 0.5) - 0.5) * 2.0;
-        let whole = mix(1.0, smoothstep(0.12, 0.3, 1.0 - seg), style.y);
-        // Old ones thin out; what is loud in a line shines, the rest is a hair.
+        // (Louder, the thicker the glass.)
+        let v = (away - at_) / (wide * (0.7 + 0.8 * h));
+        // (Beaded in some scenes: glass gathered into drops along the line, a few per side.)
+        let whole = 1.0 - 0.45 * style.y * (0.5 + 0.5 * cos(x * 0.8));
         let old = 1.0 - (f32(k) + u.sound.flow.z) / 12.0;
-        light += exp(-v * v) * (style.z * whole * old * old * (0.3 + 1.1 * h));
+        let e = exp(-v * v) * style.z * whole * old * (0.3 + 0.8 * h);
+        glass += vec2<f32>(e, -2.0 * v * e);
     }
-    return light;
+    return glass;
 }
 
 // Lights running along the canvas's contour, a tail behind each.

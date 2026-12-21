@@ -7,7 +7,7 @@ use inku_audio::{BANDS, Sound};
 use std::f32::consts::{PI, TAU};
 
 /// A repeatable 0..1 value.
-fn chance(n: u32, k: f64) -> f32 {
+pub(super) fn chance(n: u32, k: f64) -> f32 {
     super::super::unit(n as f64 * k) as f32
 }
 
@@ -15,33 +15,37 @@ fn ease(now: &mut f32, goal: f32, dt: f32, tau: f32) {
     *now += (goal - *now) * (1.0 - (-dt / tau).exp());
 }
 
-/// What the marks look like in one part of a song.
+/// What the marks look like in one part of a song. (Its colours are turned by `Pulse`.)
 #[derive(Clone, Copy)]
 pub(super) struct Scene {
     /// How many times the pitch ranges go round each side of the canvas in the contour lines.
     turns: f32,
-    /// 0 = whole contour lines .. 1 = cut into segments.
+    /// 0 = even contour lines .. 1 = beaded.
     cut: f32,
     /// How far the rings come loose from the canvas's shape, in 3, 5 and 8 lobes.
     pub(super) lobes: [f32; 3],
-    /// How far the colours are turned (radians).
-    pub(super) hue: f32,
     /// How far apart the contour lines are, 1 = usual.
     pub(super) apart: f32,
 }
 
 const SCENES: [Scene; 6] = [
-    Scene { turns: 1.0, cut: 0.0, lobes: [0.13, 0.08, 0.05], hue: 0.0, apart: 1.0 },
-    Scene { turns: 2.0, cut: 0.0, lobes: [0.0, 0.17, 0.0], hue: 0.45, apart: 1.2 },
-    Scene { turns: 1.0, cut: 1.0, lobes: [0.03, 0.0, 0.03], hue: -0.4, apart: 0.85 },
-    Scene { turns: 3.0, cut: 0.0, lobes: [0.2, 0.0, 0.06], hue: 0.7, apart: 1.1 },
-    Scene { turns: 2.0, cut: 1.0, lobes: [0.0, 0.06, 0.1], hue: -0.7, apart: 1.3 },
-    Scene { turns: 4.0, cut: 0.0, lobes: [0.08, 0.0, 0.0], hue: 0.25, apart: 0.9 },
+    Scene { turns: 1.0, cut: 0.0, lobes: [0.13, 0.08, 0.05], apart: 1.5 },
+    Scene { turns: 2.0, cut: 0.0, lobes: [0.0, 0.17, 0.0], apart: 1.7 },
+    Scene { turns: 1.0, cut: 1.0, lobes: [0.03, 0.0, 0.03], apart: 1.3 },
+    Scene { turns: 3.0, cut: 0.0, lobes: [0.2, 0.0, 0.06], apart: 1.5 },
+    Scene { turns: 2.0, cut: 1.0, lobes: [0.0, 0.06, 0.1], apart: 1.6 },
+    Scene { turns: 4.0, cut: 0.0, lobes: [0.08, 0.0, 0.0], apart: 1.4 },
 ];
 
 impl Scene {
-    pub(super) fn of(part: u32) -> Scene {
-        SCENES[part as usize % SCENES.len()]
+    /// The style of a part, by how intense it is (0..1, `Sound::lift`): the quiet parts get the
+    /// calmer styles, wilder the more intense.
+    pub(super) fn of(part: u32, lift: f32) -> Scene {
+        let calm = part as usize % 2;
+        let mut s = SCENES[if lift < 0.6 { calm } else { 2 + (part as usize) % (SCENES.len() - 2) }];
+        let more = 0.4 + 1.1 * lift;
+        s.lobes = s.lobes.map(|l| l * more);
+        s
     }
 
     /// Glide towards another part's style. (The lines' own style changes with each new line: the
@@ -50,7 +54,6 @@ impl Scene {
         for (l, g) in self.lobes.iter_mut().zip(to.lobes) {
             ease(l, g, dt, 1.2);
         }
-        ease(&mut self.hue, to.hue, dt, 1.5);
         ease(&mut self.apart, to.apart, dt, 2.0);
         (self.turns, self.cut) = (to.turns, to.cut);
     }

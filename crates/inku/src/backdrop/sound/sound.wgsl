@@ -6,10 +6,10 @@ struct Heard {
     push: vec4<f32>,   // held bass, kick, snap's twist (signed), treble
     hue: vec4<f32>,    // the bass's colour (OKLab a, b), the voice's
     look: vec4<f32>,   // time of the filaments, colours apart (px), light or dark (1 = background is light), rays' phase
-    middle: vec4<f32>, // the canvas's middle and the window's longer side (screen px), room for fine things
+    middle: vec4<f32>, // the canvas's middle and the window's longer side (screen px), a huge sound's surge
     now: vec4<f32>,    // the newest: bass, low mids, voice, treble
     more: vec4<f32>,   // tension, bright, rough, hush
-    wave: vec4<f32>,   // the big wave's reach (px), strength; is anything playing (0..1)
+    wave: vec4<f32>,   // the big wave's reach (px), strength; is anything playing (0..1); a huge sound's swirl
     bands: array<vec4<f32>, 4>,  // loudness per pitch range now, lowest first
     pan: array<vec4<f32>, 4>,    // each one's side, -1 (left) .. 1
     drops: array<vec4<f32>, 8>,  // notes: where (screen px), age (s), strength
@@ -134,23 +134,38 @@ fn sounding(at: vec2<f32>) -> vec3<f32> {
     let tense = u.sound.more.x;
     let drawn = tense * (0.22 * min(away, 0.4 * size) + 3.0 * sin(turn * 29.0 + clock * 7.0));
     let plate = figure(gone, turn);
+    // The glass the contour lines are, rippled where notes fell in.
+    let glass = contours(gone + 0.02 * size * crest, turn);
+    // Each part of the sound has a part of the glass: the lowest heave it as a liquid, the highest
+    // frost it.
+    let sub = max(u.sound.bands[0].x, u.sound.bands[0].y);
+    let frost = 0.25 * (u.sound.bands[3].x + u.sound.bands[3].y + u.sound.bands[3].z + u.sound.bands[3].w);
+    let p = screen / size;
+    let heave = vec2<f32>(sin(p.y * 4.0 + clock * 0.7 + 1.5 * sin(p.x * 3.0 - clock * 0.4)), cos(p.x * 3.5 - clock * 0.6 + 1.5 * sin(p.y * 2.5 + clock * 0.5)));
+    let grain = vec2<f32>(sin(p.x * 61.0 + 2.0 * sin(p.y * 47.0) + clock * 2.0), sin(p.y * 57.0 + 2.0 * sin(p.x * 43.0) - clock * 1.7));
+    // A huge sound: everything swirls round the canvas and swells.
+    let surge = u.sound.middle.w;
+    let swirl = u.sound.wave.w;
     // Bass bends the picture as a lens travelling out, and pushes all of it away while it is held;
     // a snap twists it around the canvas; the voice sways it.
     let bend = u.sound.how.x * (out * (steep * 85.0 - (u.sound.push.x * 0.10 + u.sound.push.y * 0.07) * min(away, 0.4 * size) + drawn - 110.0 * behind * front)
         + dent * 0.012 * size
         + out * plate.y * 0.004 * size
+        + out * glass.y * 0.011 * size
+        + heave * sub * 0.022 * size + grain * frost * 0.0035 * size
+        + along * swirl * 0.07 * size * exp(-away / (0.6 * size)) + out * surge * 0.035 * size * sin(away * 0.006 - clock * 4.0)
         + along * (u.sound.push.z * 70.0 * exp(-away / (0.35 * size)) + w.z * 26.0 * sin(away * 0.011 - clock * 1.7)));
     // How far red and blue part here: the kick everywhere, more where a wave passes.
-    let apart = u.sound.how.x * u.sound.look.y * (0.35 * u.sound.push.y + w.x + 1.2 * abs(steep) + 0.6 * tense + 2.5 * front);
+    let apart = u.sound.how.x * u.sound.look.y * (0.35 * u.sound.push.y + w.x + 1.2 * abs(steep) + 0.6 * tense + 2.5 * front + 3.0 * surge + 1.5 * frost * glass.x);
     // The light of tongues standing on the border, as high as their pitch range is loud, in rays.
     let sheet = turn + 0.0011 * away * sin(turn * 4.0 + u.sound.look.w);
     let rays = 0.8 + 0.2 * sin(sheet * 17.0 + u.sound.look.w) * sin(sheet * 26.0 - u.sound.look.w * 0.7);
     let tall = (0.03 + 0.2 * level) * size * (0.75 + 0.25 * rays);
-    // The fine things give way to each other: the busier, the fainter.
-    let room = u.sound.middle.w;
     let hush = u.sound.more.w;
-    let lines_of_light = contours(gone, turn, 0.12 * apart) * (0.75 + 0.5 * u.sound.shape.w) * (0.45 + 0.55 * room);
     let run = running(away, turn);
+    // Light gathers where the glass is crossed by what travels: the rings, notes, hats, the wave.
+    let caustic = glass.x * (2.5 * abs(steep) + crest + run + 1.5 * front + surge);
+    let sheen = (0.2 * glass.x + 0.3 * max(-glass.y, 0.0)) * (0.8 + 0.4 * u.sound.shape.w) + 0.5 * caustic;
     let net = filaments((at / u.a.xy - 0.5) * vec2<f32>(u.a.x / u.a.y, 1.0));
     let light = u.sound.look.z;
     // (Their light changes slowly outwards: cut short they would be scratches.)
@@ -170,10 +185,10 @@ fn sounding(at: vec2<f32>) -> vec3<f32> {
         let reach = max(away - part * 1.6, 0.0) / tall;
         let tongue = level * rays * exp(-reach * reach * 1.6);
         let song = thread(away - part * 0.5, turn);
-        let hair = lines_of_light[c];
+        let hair = sheen;
         let fine = 1.25 * hair + 0.6 * run + 0.55 * plate.x;
         let shine = 0.8 * song + 0.55 * crest + 0.95 * front;
-        let lines = net * veil * (0.35 + 0.9 * room) * (0.35 + 0.65 * smoothstep(0.0, 120.0, away));
+        let lines = net * veil * (0.35 + 0.65 * smoothstep(0.0, 120.0, away));
         // Light on a dark background; on a light one, which has none to give, colour and depth.
         let lit = 0.17 * ring + 0.13 * tongue + 0.2 * lines + 0.05 * v.z + 0.26 * shine;
         let deep = 0.05 * ring + 0.03 * tongue - 0.06 * lines + 0.05 * (0.8 * song + 0.5 * crest + 1.1 * front);
@@ -185,7 +200,10 @@ fn sounding(at: vec2<f32>) -> vec3<f32> {
         // (Olive and khaki are what makes a picture look dirty: yellow without red goes gold, and
         // on white paper a cool pearl.)
         let olive = u.sound.wave.z * min(u.sound.how.x, 1.0) * smoothstep(0.05, -0.02, more.x) * smoothstep(0.0, 0.06, more.y);
-        more = mix(more, mix(vec2<f32>(0.055, more.y), vec2<f32>(0.022, -0.014), light * light), 0.85 * olive);
+        // (Greener ones go mint instead.)
+        let mint = smoothstep(-0.01, -0.045, more.x);
+        let clean = mix(vec2<f32>(0.055, more.y), vec2<f32>(1.3 * more.x, 0.2 * more.y), mint);
+        more = mix(more, mix(clean, vec2<f32>(0.022, -0.014), light * light), 0.85 * olive);
         // (Paper that yellows looks old: it keeps to pearl.)
         more *= 1.0 - 0.45 * light * light * u.sound.wave.z * min(u.sound.how.x, 1.0) * smoothstep(0.0, 0.03, more.y);
         // (Held to what a screen can show, or bright parts would turn flat.)

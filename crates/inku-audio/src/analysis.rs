@@ -414,7 +414,8 @@ impl Analyser {
         // (Against its own loudest: a kick alone has died away before this counts for much.)
         let low = loud[..LOWS].iter().zip(&self.peaks).map(|(l, p)| if *l > FLOOR { l / p } else { 0.0 }).fold(0.0f32, f32::max);
         self.sound.bass_held = if low > 0.45 { self.sound.bass_held + step } else { 0.0 };
-        self.sound.part = self.memory.part(step, &loud);
+        let place = self.memory.part(step, &loud, self.sound.level);
+        (self.sound.part, self.sound.lift, self.sound.changes, self.sound.known) = (place.number, place.lift, place.changes, place.known);
         self.sound.rare = self.memory.rare(step, &self.sound.bands);
         let both = left.sqrt() + right.sqrt();
         let balance = if loud.iter().any(|&l| l >= FLOOR) { (right.sqrt() - left.sqrt()) / both.max(1e-9) } else { 0.0 };
