@@ -93,11 +93,11 @@ blend.rs ~200L The pixel maths of the brush engines: blend modes, the alpha lock
 dynamics.rs ~500L Brush dynamics: what the pen does (sensors) shaping what the brush does
 engine.rs ~100L The engines a stroke draws with, behind one interface (`Engine`)
 golden.rs ~350L Brush reference pictures: the safety net for reworking the brush
-gpu_ink.rs ~1000L GPU brush rasterisation and compositing
+gpu_ink.rs ~1050L GPU brush rasterisation and compositing
 gpu_wet.rs ~800L The Blend tool on the GPU
 ink/gpu.rs ~200L The ink engine on the GPU: handing a stroke's stamps and sweeps
-ink/mod.rs ~400L The ink engine: every brush but the Blend tool, on one raster path
-ink/tests.rs ~450L Tests of the ink engine (on the GPU: they need a compute device
+ink/mod.rs ~450L The ink engine: every brush but the Blend tool, on one raster path
+ink/tests.rs ~500L Tests of the ink engine (on the GPU: they need a compute device
 library.rs ~350L The brush library: named presets to choose from in the brush editor
 lib.rs ~50L Brushes: everything between a pen sample and the pixels it changes
 mix.rs ~200L The colour spaces the Blend tool mixes in (`MixSpace`): a pixel

@@ -127,6 +127,8 @@ pub(super) const SCENARIOS: &[Scenario] = &[
     Scenario { name: "blend", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::Stroke(Tool::Blend, 160.0) },
     Scenario { name: "blend-soften", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::Stroke(Tool::Blend, 160.0) },
     Scenario { name: "stroke-long", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::StrokeLong(Tool::Pen, 320.0) },
+    Scenario { name: "stroke-round", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::Stroke(Tool::Pen, 320.0) },
+    Scenario { name: "huge-stroke-round", canvas: 16384, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::Stroke(Tool::Pen, 4000.0) },
     Scenario { name: "stroke-edge", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::StrokeEdge(Tool::Pen, 320.0) },
     Scenario { name: "ants", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::Ants },
     Scenario { name: "fullscreen-6", canvas: 4096, layers: 6, seconds: 3.0, zoom_rel: 2.6, action: Action::PanFullscreen },

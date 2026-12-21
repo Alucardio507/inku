@@ -470,3 +470,51 @@ fn a_faint_glaze_reaches_its_colour() {
     let got = glaze(0.02, 150) as f64;
     assert!((got - exact).abs() <= 2.0, "got {got}, exact {exact:.1}");
 }
+
+/// What a pointer event's steps add with a big round brush is a thin shape along its edge:
+/// queued as a few sweeps that cover exactly its pixels, not as a sliver every few rows (each is
+/// a dispatch), nor as boxes as big as the brush.
+#[test]
+fn big_round_steps_are_a_few_tight_sweeps() {
+    use std::collections::BTreeMap;
+    let (w, h) = (6000, 6000);
+    let mut brush = RoundBrush::new(1.0);
+    let mut e = Dabs::new(w, h);
+    let mut last = IRect::square(2500.0, 2500.0, 4000);
+    brush.sweep(None, last, w, h, &mut Vec::new());
+    for (x, y) in [(2540.0, 2525.0), (2570.0, 2560.0), (2560.0, 2600.0), (2520.0, 2590.0)] {
+        let next = IRect::square(x, y, 4000);
+        brush.sweep(Some(last), next, w, h, &mut e.sweep_spans);
+        last = next;
+    }
+    // Per row, the pixels a list of spans covers (as disjoint, joined runs).
+    let joined = |mut spans: Vec<(i32, i32, i32)>| {
+        spans.sort_unstable();
+        let mut rows: BTreeMap<i32, Vec<(i32, i32)>> = BTreeMap::new();
+        for (y, a, b) in spans {
+            let row = rows.entry(y).or_default();
+            match row.last_mut() {
+                Some(l) if a <= l.1 => l.1 = l.1.max(b),
+                _ => row.push((a, b)),
+            }
+        }
+        rows
+    };
+    let want = joined(e.sweep_spans.clone());
+    e.queue_sweeps();
+    let mut got = Vec::new();
+    let mut area = 0;
+    for f in &e.batch {
+        let Footprint::Sweep { rect, first } = *f else { panic!("a stamp") };
+        area += rect_area(&rect);
+        for (y, row) in (rect.y0..rect.y1).zip(&e.sweep_rows[first..]) {
+            for (x0, x1) in [(row[0], row[1]), (row[2], row[3])].into_iter().filter(|(x0, x1)| x0 < x1) {
+                assert!(x0 >= rect.x0 && x1 <= rect.x1, "row {y} leaves its bounds");
+                got.push((y, x0, x1));
+            }
+        }
+    }
+    assert_eq!(joined(got), want);
+    assert!(e.batch.len() <= 100, "{} sweeps", e.batch.len());
+    assert!(area < rect_area(&last) / 12, "{area} px in the sweeps' bounds");
+}

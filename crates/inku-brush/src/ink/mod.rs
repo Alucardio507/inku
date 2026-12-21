@@ -43,7 +43,7 @@ use inku_core::raster::{square_sweep, IRect, RoundBrush};
 #[derive(Clone, Copy)]
 pub(super) enum Footprint {
     Stamp(Dab),
-    /// A swept step: rows `first..` of `Dabs::sweep_rows`, one per row of `rect` (the bounds of
+    /// What swept steps add: rows `first..` of `Dabs::sweep_rows`, one per row of `rect` (the bounds of
     /// its spans), fully covered in their spans.
     Sweep { rect: IRect, first: usize },
 }
@@ -59,6 +59,48 @@ impl Footprint {
 }
 
 
+
+/// What one more chunk costs the device and the CPU (bindings, parameters, a dispatch), in pixels
+/// evaluated and copied: a sweep is cut in two where that saves more than this.
+const CHUNK_COST: i64 = 8_192;
+
+/// A sweep being put together by `Dabs::queue_sweeps`.
+struct Band {
+    rect: IRect,
+    /// Pixels its spans cover.
+    covered: i64,
+    /// One per row of `rect`: up to two spans.
+    rows: Vec<[i32; 4]>,
+}
+
+impl Band {
+    /// How far span `a..b` of row `y` is from its last row (0 = it overlaps or touches). None if
+    /// the span cannot be added: a row was skipped, or this one has its two spans already.
+    fn distance(&self, y: i32, a: i32, b: i32) -> Option<i64> {
+        let last = self.rows.last()?;
+        let two = last[2] < last[3];
+        if y != self.rect.y1 && (y + 1 != self.rect.y1 || two) {
+            return None;
+        }
+        let to = |x0: i32, x1: i32| (a - x1).max(x0 - b).max(0) as i64;
+        Some(if two { to(last[0], last[1]).min(to(last[2], last[3])) } else { to(last[0], last[1]) })
+    }
+
+    /// The pixels of its bounds it would leave uncovered with that span added.
+    fn waste_with(&self, y: i32, a: i32, b: i32) -> i64 {
+        let bounds = self.rect.union(IRect { x0: a, y0: y, x1: b, y1: y + 1 });
+        rect_area(&bounds) - self.covered - (b - a) as i64
+    }
+
+    fn push(&mut self, y: i32, a: i32, b: i32) {
+        match self.rows.last_mut() {
+            Some(row) if y + 1 == self.rect.y1 => (row[2], row[3]) = (a, b),
+            _ => self.rows.push([a, b, 0, 0]),
+        }
+        self.rect = self.rect.union(IRect { x0: a, y0: y, x1: b, y1: y + 1 });
+        self.covered += (b - a) as i64;
+    }
+}
 
 // ---- the dab engine ---------------------------------------------------------------------------
 
@@ -90,10 +132,14 @@ pub(super) struct Dabs {
     /// Footprints generated so far and not yet stamped, and the rows of their sweeps.
     batch: Vec<Footprint>,
     sweep_rows: Vec<[i32; 4]>,
-    /// Sweeps: the last footprint square, the round shape's outline cache, scratch spans.
+    /// Sweeps: the last footprint square, the round shape's outline cache, and the spans
+    /// (row, x0, x1) added since the last flush.
     sweep_last: Option<IRect>,
     round: Option<RoundBrush>,
     sweep_spans: Vec<(i32, i32, i32)>,
+    /// The bands being put together (`queue_sweeps`), and row lists of finished ones, for reuse.
+    bands: Vec<Band>,
+    spare_rows: Vec<Vec<[i32; 4]>>,
     /// While true, `add` only queues dabs; `flush` stamps them (see `Stroke::begin_batch`).
     defer: bool,
     /// Reused planning/upload scratch for the GPU path.
@@ -132,6 +178,8 @@ impl Dabs {
             sweep_last: None,
             round: None,
             sweep_spans: Vec::new(),
+            bands: Vec::new(),
+            spare_rows: Vec::new(),
             defer: false,
             gpu_kept: Vec::new(),
             gpu_dabs: Vec::new(),
@@ -220,70 +268,81 @@ impl Dabs {
         if self.sweep_last == Some(r) {
             return; // would change nothing
         }
-        let mut spans = std::mem::take(&mut self.sweep_spans);
-        spans.clear();
+        let spans = &mut self.sweep_spans;
         if st.roundness > 0.0 {
             if self.round.as_ref().is_none_or(|b| b.roundness() != st.roundness) {
                 self.round = Some(RoundBrush::new(st.roundness));
             }
             if let Some(round) = self.round.as_mut() {
-                round.sweep(self.sweep_last, r, self.w, self.h, &mut spans);
+                round.sweep(self.sweep_last, r, self.w, self.h, spans);
             }
         } else {
-            square_sweep(self.sweep_last, r, self.w, self.h, &mut spans);
+            square_sweep(self.sweep_last, r, self.w, self.h, spans);
         }
         self.sweep_last = Some(r);
-        self.queue_sweep(&spans);
-        self.sweep_spans = spans;
         if !self.defer {
             self.flush(doc, st);
         }
     }
 
-    /// Queue `spans` ((row, x0, x1), sorted by row, at most two per row) as sweeps: bands of
-    /// consecutive rows, cut where a band's bounds would grow much bigger than what it covers.
-    /// (A diagonal step adds an L of a right and a bottom edge: one box around both would be the
-    /// whole brush, for the GPU to evaluate and read back at every sample.)
-    fn queue_sweep(&mut self, spans: &[(i32, i32, i32)]) {
-        let mut i = 0;
-        while i < spans.len() {
-            let y0 = spans[i].0;
-            let first = self.sweep_rows.len();
-            let (mut x0, mut x1, mut y1, mut covered) = (i32::MAX, i32::MIN, y0, 0i64);
-            while i < spans.len() {
-                // The spans of the next row.
-                let y = spans[i].0;
-                let mut j = i;
-                let (mut rx0, mut rx1, mut len) = (i32::MAX, i32::MIN, 0i64);
-                while j < spans.len() && spans[j].0 == y {
-                    rx0 = rx0.min(spans[j].1);
-                    rx1 = rx1.max(spans[j].2);
-                    len += (spans[j].2 - spans[j].1) as i64;
-                    j += 1;
-                }
-                let (nx0, nx1) = (x0.min(rx0), x1.max(rx1));
-                let area = (nx1 - nx0) as i64 * (y + 1 - y0) as i64;
-                if y > y0 && (y != y1 || area > 2 * (covered + len) + 4096) {
-                    break; // (a gap in the rows, or the band would be mostly empty)
-                }
-                let mut row = [0; 4];
-                for (k, &(_, a, b)) in spans[i..j].iter().enumerate() {
-                    debug_assert!(k < 2, "a sweep has at most two spans a row");
-                    if k < 2 {
-                        row[2 * k] = a;
-                        row[2 * k + 1] = b;
-                    }
-                }
-                self.sweep_rows.push(row);
-                (x0, x1, y1, covered) = (nx0, nx1, y + 1, covered + len);
-                i = j;
+    /// Queue what the steps since the last flush add (`sweep_spans`) as sweeps, as few and as
+    /// tight as pays off. The steps are first joined row by row: they cover fully, so neither
+    /// their order nor their overlaps matter, and together they are one thin shape along the
+    /// brush's edge. That is then cut into bands of consecutive rows, each ending once its bounds
+    /// hold `CHUNK_COST` pixels it does not cover. A band follows one edge of the brush: a round
+    /// step adds a crescent on both sides, and one box around the two would be the whole brush,
+    /// for the GPU to evaluate and read back.
+    fn queue_sweeps(&mut self) {
+        let mut spans = std::mem::take(&mut self.sweep_spans);
+        spans.sort(); // (stable: made for runs already in order, one per step)
+        spans.dedup_by(|next, last| {
+            let joins = next.0 == last.0 && next.1 <= last.2;
+            if joins {
+                last.2 = last.2.max(next.2);
             }
-            self.batch.push(Footprint::Sweep { rect: IRect { x0, y0, x1, y1 }, first });
+            joins
+        });
+        // The two sides of the brush share a box only if the gap between them, all the way down,
+        // costs less than a second box.
+        let rows = spans.last().map_or(0, |l| l.0) - spans.first().map_or(0, |f| f.0) + 1;
+        let max_gap = CHUNK_COST / rows as i64;
+        let mut open = std::mem::take(&mut self.bands);
+        for &(y, a, b) in &spans {
+            // (Bands that ended rows ago take nothing more.)
+            while let Some(k) = open.iter().position(|band| band.rect.y1 < y) {
+                self.close_band(open.swap_remove(k));
+            }
+            // The band whose last row it continues, or a new one; also once that one is full.
+            let near = (0..open.len()).filter_map(|k| Some((open[k].distance(y, a, b)?, k))).filter(|&(d, _)| d <= max_gap).min();
+            let k = near.map_or(open.len(), |(_, k)| k);
+            if k == open.len() || open[k].waste_with(y, a, b) > CHUNK_COST {
+                let fresh = Band { rect: IRect::EMPTY, covered: 0, rows: self.spare_rows.pop().unwrap_or_default() };
+                if k == open.len() {
+                    open.push(fresh);
+                } else {
+                    self.close_band(std::mem::replace(&mut open[k], fresh));
+                }
+            }
+            open[k].push(y, a, b);
         }
+        open.drain(..).for_each(|band| self.close_band(band));
+        self.bands = open;
+        spans.clear();
+        self.sweep_spans = spans;
+    }
+
+    /// Queue `band` as a sweep.
+    fn close_band(&mut self, mut band: Band) {
+        self.batch.push(Footprint::Sweep { rect: band.rect, first: self.sweep_rows.len() });
+        self.sweep_rows.append(&mut band.rows);
+        self.spare_rows.push(band.rows);
     }
 
     /// Stamp the queued dabs (nothing happens when none are queued).
     pub(super) fn flush(&mut self, doc: &mut Doc, st: &BrushProgram) {
+        if !self.sweep_spans.is_empty() {
+            self.queue_sweeps();
+        }
         if self.batch.is_empty() {
             return;
         }

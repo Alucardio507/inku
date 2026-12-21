@@ -45,7 +45,7 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::readback::{async_readback_enabled, Collect, Dirty, Readbacks};
 use inku_gpu::{make_buffer, GpuContext};
-use inku_gpu::util::compute_pipeline;
+use inku_gpu::util::{compute_pipeline, storage_entry, uniform_entry};
 use inku_core::raster::IRect;
 
 use super::program::BrushProgram;
@@ -58,7 +58,7 @@ pub(crate) const MAX_GPU_DABS: usize = 64;
 const FLOW_LUT_SIZE: usize = 1024;
 
 const WORKGROUP: u32 = 16;
-const MAX_CHUNKS_PER_SUBMIT: usize = 16;
+const MAX_CHUNKS_PER_SUBMIT: usize = 32;
 /// The same limits for a readback's resolve passes (no dabs: one cheap pass per pixel).
 const MAX_RESOLVE_PIXELS: usize = 8_000_000;
 const MAX_RESOLVE_CHUNKS: usize = 32;
@@ -68,6 +68,7 @@ pub const SLOT_BYTES: u64 = (TILE_PIXELS * 4) as u64;
 const NO_SLOT: u32 = u32::MAX;
 /// Two u64 timestamps travel at the end of each submit's readback.
 const TIMESTAMP_BYTES: u64 = 16;
+const PARAMS_BYTES: u64 = std::mem::size_of::<Params>() as u64;
 const _: () = assert!(TILE_SIZE == 256, "the brush shader addresses tiles with 8-bit shifts");
 /// Bytes of one tile's stroke alpha: 16 bits a pixel, two to a word (the shader's `alpha_at`).
 pub const ALPHA_SLOT_BYTES: u64 = (TILE_PIXELS * 2) as u64;
@@ -266,13 +267,12 @@ impl Pipelines {
             return None;
         }
         let validation_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let pipeline = compute_pipeline(device, "inku resident batched brush compute pipeline", &brush_shader_source(), "main");
+        let (pipeline, layout) = brush_pipeline(device);
         let mask_pipeline = compute_pipeline(device, "inku brush mask generator pipeline", &mask_shader_source(), "gen_mask");
         if pollster::block_on(validation_scope.pop()).is_some() {
             inku_diag::log::warn("GPU brush shader validation failed: strokes draw nothing");
             return None;
         }
-        let layout = pipeline.get_bind_group_layout(0);
         let mask_layout = mask_pipeline.get_bind_group_layout(0);
         let dummy_mask = Arc::new(make_buffer(device, "inku empty brush mask", 16, wgpu::BufferUsages::STORAGE));
         let grain = {
@@ -296,6 +296,52 @@ impl Pipelines {
             max_slots,
         })
     }
+}
+
+/// The brush kernel. Its layout is written out for the chunk parameters' dynamic offset: the
+/// chunks of a submit share their bindings (`GpuBrushEngine::submit_group`).
+fn brush_pipeline(device: &wgpu::Device) -> (wgpu::ComputePipeline, wgpu::BindGroupLayout) {
+    const CS: wgpu::ShaderStages = wgpu::ShaderStages::COMPUTE;
+    let label = Some("inku resident batched brush compute pipeline");
+    let mut params = uniform_entry(8, CS);
+    params.ty = wgpu::BindingType::Buffer {
+        ty: wgpu::BufferBindingType::Uniform,
+        has_dynamic_offset: true,
+        min_binding_size: std::num::NonZeroU64::new(PARAMS_BYTES),
+    };
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label,
+        entries: &[
+            storage_entry(0, CS, false),
+            storage_entry(1, CS, true),
+            storage_entry(2, CS, false),
+            storage_entry(3, CS, false),
+            storage_entry(4, CS, true),
+            storage_entry(5, CS, true),
+            storage_entry(6, CS, true),
+            storage_entry(7, CS, true),
+            params,
+            uniform_entry(9, CS),
+            storage_entry(10, CS, true),
+            storage_entry(11, CS, true),
+        ],
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label,
+        layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label,
+            bind_group_layouts: &[Some(&layout)],
+            ..Default::default()
+        })),
+        module: &device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label,
+            source: wgpu::ShaderSource::Wgsl(brush_shader_source().into()),
+        }),
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    (pipeline, layout)
 }
 
 /// This device's brush kernels (built by the warm-up or on first use), None if they failed.
@@ -426,8 +472,11 @@ pub(crate) struct GpuBrushEngine {
     table: wgpu::Buffer,
     resident: Option<Resident>,
     flow_buffer: wgpu::Buffer,
-    /// One uniform buffer per chunk of a submit (chunks of one submit must not share parameters).
-    params: Vec<wgpu::Buffer>,
+    /// The parameters of a submit's chunks, `params_stride` bytes apart, and where they are put
+    /// together.
+    params: wgpu::Buffer,
+    params_stride: usize,
+    params_bytes: Vec<u8>,
     dabs_buffer: wgpu::Buffer,
     /// `GpuDab::sweep` rows (see `sweep_rows` in the shader).
     rows_buffer: wgpu::Buffer,
@@ -492,6 +541,13 @@ impl GpuBrushEngine {
             (FLOW_LUT_SIZE * std::mem::size_of::<f32>()) as u64,
             wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         );
+        let params_stride = (PARAMS_BYTES as usize).next_multiple_of(device.limits().min_uniform_buffer_offset_alignment as usize);
+        let params = make_buffer(
+            device,
+            "inku brush chunk parameters",
+            (params_stride * MAX_CHUNKS_PER_SUBMIT.max(MAX_RESOLVE_CHUNKS)) as u64,
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        );
         let dabs_buffer = make_buffer(device, "inku GPU dab list", 4096, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
         let rows_buffer = make_buffer(device, "inku GPU sweep rows", 4096, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
         let painted = make_buffer(device, "inku GPU painted pixels", 4096, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
@@ -523,7 +579,9 @@ impl GpuBrushEngine {
             table,
             resident: Some(resident),
             flow_buffer,
-            params: Vec::new(),
+            params,
+            params_stride,
+            params_bytes: Vec::new(),
             dabs_buffer,
             rows_buffer,
             painted,
@@ -736,14 +794,7 @@ impl GpuBrushEngine {
         let painted_bytes = (px_total * 4) as u64;
         let span_bytes = (rows_total * 8) as u64;
         self.ensure_work(0, painted_bytes, span_bytes);
-        while self.params.len() < group.len() {
-            self.params.push(make_buffer(
-                &self.context.device,
-                "inku brush chunk parameters",
-                std::mem::size_of::<Params>() as u64,
-                wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            ));
-        }
+        self.params_bytes.clear();
 
         let paint_pixel = style.pixel.to_ne_bytes();
         let erase = paint_pixel[3] == 0;
@@ -775,19 +826,26 @@ impl GpuBrushEngine {
                     (1.0 / style.grain.scale) as f32,
                 ],
             };
-            self.context.queue.write_buffer(&self.params[k], 0, bytemuck::bytes_of(&params));
+            self.params_bytes.resize(k * self.params_stride, 0);
+            self.params_bytes.extend_from_slice(bytemuck::bytes_of(&params));
         }
+        self.context.queue.write_buffer(&self.params, 0, &self.params_bytes);
 
         let resident = self.resident.as_ref().ok_or(())?;
         let tip = self.kernels.tip_buffer(&self.context, style.shape);
-        let mut bind_groups = Vec::with_capacity(group.len());
-        for (k, chunk) in group.iter().enumerate() {
+        // The chunks differ only in their parameters (an offset) and, for a brush that changes
+        // size, their mask: one bind group per mask.
+        let mut bind_groups: Vec<(i32, wgpu::BindGroup)> = Vec::new();
+        for chunk in group {
+            if bind_groups.iter().any(|(dim, _)| *dim == chunk.mask_dim) {
+                continue;
+            }
             let mask = if chunk.mask_dim > 0 {
                 self.kernels.mask_buffer(&self.context, chunk.mask_dim as u32, style.roundness, style.hardness).ok_or(())?
             } else {
                 self.kernels.dummy_mask.clone()
             };
-            bind_groups.push(self.context.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            let bindings = self.context.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("inku brush chunk bindings"),
                 layout: &self.kernels.layout,
                 entries: &[
@@ -799,12 +857,13 @@ impl GpuBrushEngine {
                     wgpu::BindGroupEntry { binding: 5, resource: self.dabs_buffer.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 6, resource: self.table.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 7, resource: self.rows_buffer.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 8, resource: self.params[k].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &self.params, offset: 0, size: std::num::NonZeroU64::new(PARAMS_BYTES) }) },
                     wgpu::BindGroupEntry { binding: 9, resource: self.flow_buffer.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 10, resource: tip.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 11, resource: self.kernels.grain.as_entire_binding() },
                 ],
-            }));
+            });
+            bind_groups.push((chunk.mask_dim, bindings));
         }
 
         let mut encoder = self.context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -825,7 +884,8 @@ impl GpuBrushEngine {
             pass.set_pipeline(&self.kernels.pipeline);
             for (k, chunk) in group.iter().enumerate() {
                 let (w, h) = chunk_size(chunk);
-                pass.set_bind_group(0, &bind_groups[k], &[]);
+                let (_, bindings) = bind_groups.iter().find(|(dim, _)| *dim == chunk.mask_dim).ok_or(())?;
+                pass.set_bind_group(0, bindings, &[(k * self.params_stride) as u32]);
                 pass.dispatch_workgroups(w.div_ceil(WORKGROUP), h.div_ceil(WORKGROUP), 1);
             }
         }

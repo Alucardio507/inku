@@ -381,6 +381,10 @@ impl Run {
             } else if sc.name == "stroke-farthest-eraser" {
                 self.restore_preset = Some((Tool::Eraser, canvas.bench_preset(Tool::Eraser, |o| o.tip.hardness = 0.5)));
             }
+            // Hard round brushes (the default pen is a square).
+            if sc.name.ends_with("stroke-round") {
+                self.restore_preset = Some((Tool::Pen, canvas.bench_preset(Tool::Pen, |o| o.tip.roundness = 1.0)));
+            }
             if tool == Tool::Blend {
                 // Scenarios named "blend-soften..." soften; the others smear.
                 use inku_brush::preset::SmudgeKind;

@@ -64,17 +64,22 @@ impl Dabs {
             });
         }
 
-        // Group consecutive dabs into compact chunks. A long pointer jump would otherwise be one
+        // Group consecutive stamps into compact chunks. A long pointer jump would otherwise be one
         // huge, mostly empty bounding box; a chunk may not mix mask resolutions; a chunk holds at
         // most MAX_GPU_DABS dabs; and a chunk taller than the pixel budget is cut into bands.
+        // (Sweeps are cut to size already, `queue_sweeps`: a chunk each.)
         self.gpu_chunks.clear();
         let mut start = 0;
         while start < self.gpu_kept.len() {
-            let (mut rect, mut mask, _) = self.gpu_kept[start];
+            let (mut rect, mut mask, first) = self.gpu_kept[start];
+            let stamp = matches!(first, Footprint::Stamp(_));
             let mut biggest = rect_area(&rect);
             let mut end = start + 1;
-            while end < self.gpu_kept.len() && end - start < crate::gpu_ink::MAX_GPU_DABS {
-                let (next, next_mask, _) = self.gpu_kept[end];
+            while stamp && end < self.gpu_kept.len() && end - start < crate::gpu_ink::MAX_GPU_DABS {
+                let (next, next_mask, footprint) = self.gpu_kept[end];
+                if matches!(footprint, Footprint::Sweep { .. }) {
+                    break;
+                }
                 if mask != 0 && next_mask != 0 && mask != next_mask {
                     break;
                 }
