@@ -1,0 +1,118 @@
+// The sound in the background (sound.rs). The canvas gives off what is heard: at a distance from it
+// shows what was heard that long ago, so a hit is a thin ring travelling out and a held note a wide
+// one, as long as it lasts. Red, green and blue travel a little apart, as through a prism.
+struct Heard {
+    how: vec4<f32>,    // strength (0 = none), px -> history samples, samples since the newest one, how far waves carry (px)
+    push: vec4<f32>,   // held bass, kick, snap's twist (signed), treble
+    hue: vec4<f32>,    // the bass's colour (OKLab a, b), the voice's
+    look: vec4<f32>,   // time of the filaments, colours apart (px), light or dark (1 = background is light), rays' phase
+    middle: vec4<f32>, // the canvas's middle and the window's longer side (screen px)
+    now: vec4<f32>,    // the newest: bass, low mids, voice, treble
+    bands: array<vec4<f32>, 4>,  // loudness per pitch range now, lowest first
+    past: array<vec4<f32>, 128>, // the same four as `now` over the last two seconds, newest first
+};
+
+fn past(i: i32) -> vec4<f32> {
+    if i < 0 {
+        return u.sound.now;
+    }
+    if i > 127 {
+        return vec4<f32>(0.0);
+    }
+    return u.sound.past[i];
+}
+
+// What is passing at `away` px from the canvas (smooth: its slope bends the picture).
+fn passing(away: f32) -> vec4<f32> {
+    let x = max(away, 0.0) * u.sound.how.y - u.sound.how.z;
+    let i = i32(floor(x + 0.5));
+    let f = x + 0.5 - floor(x + 0.5);
+    let v = past(i - 1) * (0.5 * (1.0 - f) * (1.0 - f)) + past(i) * (0.5 + f * (1.0 - f)) + past(i + 1) * (0.5 * f * f);
+    return v * exp(-max(away, 0.0) / u.sound.how.w);
+}
+
+// How loud the pitch range that belongs to a direction from the canvas is: the lowest straight
+// down, rising up both sides to the highest at the top.
+fn towards(on: vec2<f32>) -> f32 {
+    let x = clamp(atan2(abs(on.x), on.y) / 3.14159265 * 16.0 - 0.5, 0.0, 15.0);
+    let i = i32(x);
+    let j = min(i + 1, 15);
+    let a = u.sound.bands[i / 4][i % 4];
+    let b = u.sound.bands[j / 4][j % 4];
+    return mix(a, b, smoothstep(0.0, 1.0, fract(x)));
+}
+
+// Fine lines of light, as on the floor of a pool: where a wavering field crosses zero.
+fn filaments(p: vec2<f32>) -> f32 {
+    let t = u.sound.look.x;
+    let q = p + 0.09 * vec2<f32>(sin(p.y * 7.0 + t * 0.9), sin(p.x * 6.0 - t * 0.7));
+    let a = sin(q.x * 11.0 + t) + sin(q.y * 13.0 - t * 1.2) + sin((q.x + q.y) * 9.0 + t * 0.6);
+    let b = sin(q.x * 8.0 - t * 0.8) + sin(q.y * 9.0 + t * 1.1) + sin((q.x - q.y) * 12.0 - t * 0.5);
+    return exp(-a * a * 14.0) + exp(-b * b * 14.0);
+}
+
+fn sounding(at: vec2<f32>) -> vec3<f32> {
+    let screen = at * u.c.xy;
+    let d = canvas_distance(screen);
+    if d < -8.0 {
+        return srgb(look(at)); // (under the canvas)
+    }
+    let away = max(d, 0.0);
+    let clock = u.sound.look.x;
+    // Straight away from the canvas, and along it.
+    let e = 6.0;
+    let slope = vec2<f32>(
+        canvas_distance(screen + vec2<f32>(e, 0.0)) - canvas_distance(screen - vec2<f32>(e, 0.0)),
+        canvas_distance(screen + vec2<f32>(0.0, e)) - canvas_distance(screen - vec2<f32>(0.0, e)));
+    let out = slope / max(length(slope), 1e-3);
+    let along = vec2<f32>(-out.y, out.x);
+    // The direction from the canvas's middle, upright on screen however the canvas is rolled.
+    let on = screen - u.sound.middle.xy;
+    let size = u.sound.middle.z;
+    let turn = atan2(on.x, on.y);
+    let level = towards(on);
+    // (Nothing bends right at the border: the canvas's shadow stays put.)
+    let free = smoothstep(0.0, 70.0, away);
+    // Rings are the canvas's shape where they start and come loose from it further out, as in water.
+    let loose = 1.0 + smoothstep(0.0, 0.4 * size, away)
+        * (0.13 * sin(turn * 3.0 + clock * 0.4) + 0.08 * sin(turn * 5.0 - clock * 0.6) + 0.05 * sin(turn * 8.0 + clock * 0.9));
+    let gone = away * loose;
+    let w = passing(gone);
+    let steep = passing(gone + 18.0).x - passing(gone - 18.0).x;
+    // Bass bends the picture as a lens travelling out, and pushes all of it away while it is held;
+    // a snap twists it around the canvas; the voice sways it.
+    let bend = u.sound.how.x * (out * (steep * 85.0 - (u.sound.push.x * 0.10 + u.sound.push.y * 0.07) * min(away, 0.4 * size))
+        + along * (u.sound.push.z * 70.0 * exp(-away / (0.35 * size)) + w.z * 26.0 * sin(away * 0.011 - clock * 1.7)));
+    // How far red and blue part here: the kick everywhere, more where a wave passes.
+    let apart = u.sound.how.x * u.sound.look.y * (0.35 * u.sound.push.y + w.x + 0.4 * abs(steep) * 3.0);
+    // The light of tongues standing on the border, as high as their pitch range is loud, in rays.
+    let sheet = turn + 0.0011 * away * sin(turn * 4.0 + u.sound.look.w);
+    let rays = 0.8 + 0.2 * sin(sheet * 17.0 + u.sound.look.w) * sin(sheet * 26.0 - u.sound.look.w * 0.7);
+    let tall = (0.03 + 0.2 * level) * size * (0.75 + 0.25 * rays);
+    let net = filaments((at / u.a.xy - 0.5) * vec2<f32>(u.a.x / u.a.y, 1.0));
+    let light = u.sound.look.z;
+    // The rings' colour runs through neighbouring hues, as on a soap film.
+    let film = 4.2 * away / size + 0.7 * sin(turn * 2.0 + clock * 0.3);
+    let bass_hue = mat2x2<f32>(cos(film), sin(film), -sin(film), cos(film)) * u.sound.hue.xy;
+    var colour = vec3<f32>(0.0);
+    for (var c = 0; c < 3; c++) {
+        let part = f32(1 - c) * apart; // red ahead, blue behind
+        var lab = look(at + free * (bend + out * part) / u.c.xy);
+        let v = passing(gone - part * 1.6);
+        let ring = v.x * v.x;
+        let reach = max(away - part * 1.6, 0.0) / tall;
+        let tongue = level * rays * exp(-reach * reach * 1.6);
+        let lines = net * v.w * (0.35 + 0.65 * smoothstep(0.0, 120.0, away));
+        // Light on a dark background; on a light one, which has none to give, colour and depth.
+        let lit = 0.17 * ring + 0.13 * tongue + 0.2 * lines + 0.05 * v.z;
+        let deep = 0.05 * ring + 0.03 * tongue - 0.06 * lines;
+        lab.x += u.sound.how.x * mix(lit * (1.0 - lab.x), -deep, light);
+        let dye = u.sound.how.x * (bass_hue * (0.85 * ring + 0.45 * v.y) + u.sound.hue.zw * (0.6 * tongue + 0.4 * v.z + 0.5 * lines * (1.0 - light)));
+        // (White paper takes only a pearl's worth of it, and its own tint makes room.)
+        let more = lab.yz * (1.0 + 0.45 * u.sound.how.x * (ring + v.y) * (1.0 - 2.0 * light)) + dye * (1.0 - 0.45 * light);
+        // (Held to what a screen can show, or bright parts would turn flat.)
+        lab = vec3<f32>(clamp(lab.x, 0.0, 1.0), more * min(1.0, 0.24 / max(length(more), 1e-4)));
+        colour[c] = srgb(lab)[c];
+    }
+    return colour;
+}

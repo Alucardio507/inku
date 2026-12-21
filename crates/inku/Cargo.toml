@@ -28,5 +28,8 @@ wayland-client.workspace = true
 libc.workspace = true
 wayland-protocols.workspace = true
 
+[dev-dependencies]
+inku-audio = { path = "../inku-audio", features = ["testing"] }
+
 [lints]
 workspace = true

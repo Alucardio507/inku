@@ -98,16 +98,16 @@ popover.ink-brush > contents {
     background: #4c9aff;
     color: #14161a;
 }
-.ink-brush-body scale trough {
+.ink-brush-body scale trough, .ink-settings scale trough {
     background: alpha(white, 0.16);
     border-radius: 99px;
     min-height: 6px;
 }
-.ink-brush-body scale highlight {
+.ink-brush-body scale highlight, .ink-settings scale highlight {
     background: #4c9aff;
     border-radius: 99px;
 }
-.ink-brush-body scale slider {
+.ink-brush-body scale slider, .ink-settings scale slider {
     background: #f4f4f6;
     border: none;
     border-radius: 99px;

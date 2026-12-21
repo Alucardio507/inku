@@ -283,6 +283,15 @@ pub fn set_sound_source(output: Option<&str>) {
     set_value("app.sound_source".into(), output.filter(|o| !o.is_empty() && !o.contains(['\n', '\r'])).map(str::to_string));
 }
 
+/// How strongly the background moves to the sound: 0 = not at all, 1 = as designed, 2 = twice that.
+pub fn sound_strength() -> f32 {
+    with_store(|s| s.get("app.sound_strength").and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite()).map_or(1.0, |v| v.clamp(0.0, 2.0)))
+}
+
+pub fn set_sound_strength(strength: f32) {
+    set_value("app.sound_strength".into(), ((strength - 1.0).abs() > 1e-3).then(|| format!("{strength:.2}")));
+}
+
 pub fn show_version_in_title() -> bool {
     with_store(|s| parse_bool(s.get("app.show_version_in_title"), false))
 }

@@ -48,7 +48,8 @@ const GAPS: usize = 8;
 const STILL_FRAMES: u32 = 3;
 /// Bytes between two frames' uniforms in the uniform buffer (a multiple of every device's
 /// dynamic offset alignment, which is at most 256).
-const STRIDE: u64 = 1024;
+const STRIDE: u64 = 3072;
+const _: () = assert!(std::mem::size_of::<Uniforms>() as u64 <= STRIDE);
 /// Readbacks kept in flight at most (1 during a gesture).
 const RING: usize = 3;
 /// The palette is looked at again at most this often.
@@ -71,7 +72,7 @@ const L_CAP: f32 = 0.96;
 /// Shown while the drawing has no colour yet (the lab's "Dark ink").
 const DEFAULT_PALETTE: [u32; 5] = [0x1a1a2e, 0x16213e, 0x0f3460, 0x2b2d42, 0x3d1e6d];
 
-const SHADER: &str = include_str!("backdrop.wgsl");
+const SHADER: &str = concat!(include_str!("backdrop.wgsl"), include_str!("sound.wgsl"));
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -88,6 +89,7 @@ struct Uniforms {
     blob: [[f32; 4]; BLOBS],
     warp: [[f32; 4]; 2],
     edge: [[f32; 4]; EDGES],
+    sound: sound::Heard,
 }
 
 /// Where the canvas is on screen, for its glow.
@@ -642,7 +644,7 @@ impl Anim {
     /// `sound`: what is heard now; `busy`: a gesture is running.
     fn advance(&mut self, dt: f32, place: &Placement, lagging: bool, sound: &Sound, busy: bool) -> Look {
         self.clock += dt as f64;
-        self.pulse.advance(dt, sound, busy);
+        self.pulse.advance(dt, sound, crate::settings::sound_strength(), busy);
         let sec = self.clock;
         let glide = |tau: f32| 1.0 - (-dt / tau).exp();
         self.seed += (self.seed_goal - self.seed) * glide(1.5);
@@ -755,6 +757,7 @@ impl Anim {
             blob,
             warp,
             edge: self.edge,
+            sound: bytemuck::Zeroable::zeroed(),
         };
         for (p, c) in u.pal.iter_mut().zip(&shown) {
             *p = lab(*c);
@@ -1149,6 +1152,62 @@ mod tests {
         let ch = |p: &[u8], c: usize| (f16_to_f32(u16::from_le_bytes([p[2 * c], p[2 * c + 1]])) * 255.0) as u64;
         let (r, g) = px.as_chunks::<8>().0.iter().fold((0u64, 0u64), |(r, g), p| (r + ch(p, 0), g + ch(p, 1)));
         assert!(r > g * 3 / 2, "a red palette paints red: r {r} g {g}");
+    }
+
+    /// Not a test: the background moving to a sound, as raw RGB frames to look at or make a video
+    /// of (320 x 200, a quarter of the window they stand for, 60 a second).
+    /// `INKU_SOUND_SHOW="out.rgb in.f32 rrggbb,rrggbb 560x380"`, all but the first optional: the
+    /// sound (stereo 48 kHz 32-bit floats; `-` = 12 s of the made-up beat), the drawing's colours
+    /// (upright bands) and its size.
+    #[test]
+    #[ignore = "writes a video"]
+    fn sound_show() {
+        use std::io::Write;
+        let how = std::env::var("INKU_SOUND_SHOW").expect("INKU_SOUND_SHOW=out.rgb");
+        let mut how = how.split_whitespace();
+        let out = how.next().expect("INKU_SOUND_SHOW=out.rgb");
+        let heard = match how.next().filter(|&path| path != "-") {
+            Some(path) => {
+                let bytes = std::fs::read(path).expect("the sound");
+                let f = |b: &[u8]| f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                inku_audio::testing::heard(bytes.as_chunks::<8>().0.iter().map(|b| (f(&b[..4]), f(&b[4..]))))
+            }
+            None => inku_audio::testing::heard(inku_audio::testing::demo(12.0)),
+        };
+        let papers: Vec<[u8; 3]> = how
+            .next()
+            .unwrap_or("ffffff")
+            .split(',')
+            .map(|c| u32::from_str_radix(c, 16).expect("rrggbb"))
+            .map(|c| [(c >> 16) as u8, (c >> 8) as u8, c as u8])
+            .collect();
+        let canvas = how.next().and_then(|s| s.split_once('x').map(|(w, h)| (w.parse().unwrap(), h.parse().unwrap()))).unwrap_or((560.0f32, 380.0f32));
+        assert!(inku_gpu::wait_until_ready());
+        let mut gpu = Gpu::new(inku_gpu::shared_context().expect("a GPU")).expect("pipeline builds");
+        let mut anim = Backdrop::new().anim;
+        let paper_at = |x: usize| papers[x * papers.len() / SAMPLE];
+        let px: Vec<u8> = (0..SAMPLE * SAMPLE).flat_map(|i| { let [r, g, b] = paper_at(i % SAMPLE); [r, g, b, 255] }).collect();
+        anim.take_colours(&px);
+        (anim.cur, anim.edge) = (anim.goal, anim.edge_goal);
+        let size = (1280.0f32, 800.0f32);
+        let corner = ((size.0 - canvas.0) * 0.5, (size.1 - canvas.1) * 0.5);
+        let place = Placement { size, to_canvas: ([1.0, 0.0, 0.0, 1.0], [-corner.0, -corner.1]), zoom: 1.0, canvas, radius: 8.0 };
+        let mut file = std::io::BufWriter::new(std::fs::File::create(out).expect("the output"));
+        for frame in 0..(heard.len() as f64 * inku_audio::testing::EVERY * 60.0) as usize {
+            let now = (frame as f64 / 60.0 / inku_audio::testing::EVERY) as usize;
+            let look = anim.advance(1.0 / 60.0, &place, false, &heard[now.min(heard.len() - 1)], false);
+            gpu.submit(look.w, look.h, &look.u, false);
+            let (w, h, px) = loop {
+                if let Some(done) = gpu.collect().expect("no readback failure") {
+                    break done;
+                }
+                std::thread::yield_now();
+            };
+            assert_eq!((w, h), (320, 200));
+            let halves = px.as_chunks::<2>().0.iter().enumerate().filter(|(i, _)| i % 4 < 3);
+            let bytes: Vec<u8> = halves.map(|(_, v)| (f16_to_f32(u16::from_le_bytes(*v)) * 255.0 + 0.5) as u8).collect();
+            file.write_all(&bytes).expect("written");
+        }
     }
 
     fn paper_with_red(red_every: usize) -> Vec<u8> {

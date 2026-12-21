@@ -8,9 +8,10 @@ struct U {
     e: vec4<f32>,      // how strongly the border's colours go on, hue B a, glow sigma (screen px), hue B b
     base: vec4<f32>,   // OKLab
     pal: array<vec4<f32>, 8>, // OKLab
-    blob: array<vec4<f32>, 8>, // each blob's centre (x, y) and radius this frame
+    blob: array<vec4<f32>, 8>, // each blob's centre (x, y), radius and how soft its middle is this frame
     warp: array<vec4<f32>, 2>, // the warp's phases this frame: (x1, y1, x2, y2), (x3, y3, how far zoomed out 0..1, -)
     edge: array<vec4<f32>, 16>, // the drawing's colours around its border (OKLab, opacity), see `EDGES`
+    sound: Heard,              // what the sound does (sound.wgsl); all 0 = nothing
 };
 @group(0) @binding(0) var<uniform> u: U;
 
@@ -75,12 +76,12 @@ fn srgb(lab: vec3<f32>) -> vec3<f32> {
     return select(1.055 * pow(c, vec3<f32>(1.0 / 2.4)) - 0.055, c * 12.92, c <= vec3<f32>(0.0031308));
 }
 
-@fragment
-fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+// The background at a place (background px), in OKLab.
+fn look(at: vec2<f32>) -> vec3<f32> {
     let res = u.a.xy; let t = u.a.z;
     let warp = u.b.y; let rim_k = u.b.z; let depth = u.b.w;
     let aspect = res.x / res.y;
-    let p = (pos.xy / res - 0.5) * vec2<f32>(aspect, 1.0);
+    let p = (at / res - 0.5) * vec2<f32>(aspect, 1.0);
     // Warp the space: every shape wobbles like wax in a lamp. (Each pass's phases are the same
     // for every pixel: worked out once per frame, `paths` in backdrop.rs.)
     let ph = array<vec2<f32>, 3>(u.warp[0].xy, u.warp[0].zw, u.warp[1].xy);
@@ -98,7 +99,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     var chroma = 0.0;
     for (var i = 0; i < 8; i++) {
         let b = u.blob[i];
-        let x = b.z / (length(q - b.xy) + 0.02);
+        let x = b.z / (length(q - b.xy) + 0.02 + b.w);
         let w = x * x * x;
         acc += u.pal[i].xyz * w;
         chroma += length(u.pal[i].yz) * w;
@@ -107,7 +108,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     var lab = mix(u.base.xyz, vec3<f32>(acc.x, clean(acc.yz, chroma, 1.8)) / tot, smoothstep(0.3, 2.0, tot));
     // The canvas is one more blob, in the colours of the drawing's border beside it: the others
     // run into it and pull it along, so what is around the canvas is part of the same fluid.
-    let screen = pos.xy * u.c.xy;
+    let screen = at * u.c.xy;
     let away = max(canvas_distance(screen), 0.0);
     let zoomed_out = u.warp[1].z;
     // (It reaches about as far as the canvas is big: zoomed out it would be a patch around a dot.)
@@ -169,8 +170,15 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     // Its colour is not uniform: two theme hues slide along it, slowly.
     let wob = 0.5 + 0.5 * sin(dot(screen, vec2<f32>(0.0042, 0.0031)) + t * 1.7 + seed);
     let hue = mix(u.glow.zw, u.e.yw, wob);
-    lab = vec3<f32>(lab.x, mix(lab.yz, hue, min(g, 1.0) * 0.45));
+    return vec3<f32>(lab.x, mix(lab.yz, hue, min(g, 1.0) * 0.45));
+}
+
+@fragment
+fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     // (No dither noise: the picture is half floats, so GSK's upscale interpolates exact values
     // and only the screen's own last rounding is left. Noise at this scale would be blotches.)
-    return vec4<f32>(srgb(lab), 1.0);
+    if u.sound.how.x > 0.0 {
+        return vec4<f32>(sounding(pos.xy), 1.0);
+    }
+    return vec4<f32>(srgb(look(pos.xy)), 1.0);
 }
