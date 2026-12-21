@@ -125,13 +125,13 @@ impl ObjectImpl for InkCanvas {
                 checker_shown.set(level);
                 w.queue_draw();
             } else {
-                let active = w
-                    .root()
-                    .and_then(|r| r.dynamic_cast::<gtk::Window>().ok())
-                    .is_none_or(|win| win.is_active());
+                let window = w.root().and_then(|r| r.dynamic_cast::<gtk::Window>().ok());
+                let active = window.as_ref().is_none_or(|win| win.is_active());
+                // (Asked to go on without the focus: not where nobody sees it, minimised or hidden.)
+                let going_on = backdrop && crate::settings::animate_unfocused() && window.is_some_and(|win| !win.is_suspended());
                 // (The living background animates at the display's rate; the checker when its
                 // level changes.)
-                if (active || inside) && (backdrop || level != checker_shown.get()) {
+                if (active || inside || going_on) && (backdrop || level != checker_shown.get()) {
                     checker_shown.set(level);
                     w.queue_draw();
                 }

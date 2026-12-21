@@ -265,6 +265,16 @@ pub fn set_living_backdrop(enabled: bool) {
     set_value("app.living_backdrop".into(), (!enabled).then(|| "false".to_string()));
 }
 
+/// The living background goes on moving while another window has the focus. Off by default (it
+/// costs some GPU and CPU time all the while).
+pub fn animate_unfocused() -> bool {
+    with_store(|s| parse_bool(s.get("app.animate_unfocused"), false))
+}
+
+pub fn set_animate_unfocused(enabled: bool) {
+    set_value("app.animate_unfocused".into(), enabled.then(|| "true".to_string()));
+}
+
 /// The living background moves to what the computer plays (see backdrop/sound.rs). Off by default.
 pub fn react_to_sound() -> bool {
     with_store(|s| parse_bool(s.get("app.react_to_sound"), false))
