@@ -17,7 +17,7 @@ Every hand-written line must change what an agent does; keep each short. No note
 - Perf/rendering changes: `scripts/bench.sh -b HEAD [scenarios]` (A/B vs HEAD: 3 interleaved pinned runs a side; `-U` capped+uncapped, `-B 'K=V'` A/B an env flag, `-p` plan, `-l` list, `-h` all). Runs are headless by default (a sway of their own on the GPU, nothing on the user's screens); never pass `-D` (desktop) or `-w` unless asked, and run single scenarios by hand the same way (`WAYLAND_DISPLAY`/`XDG_RUNTIME_DIR` of a headless sway). Capped runs are paced by the app at `-c HZ` (default 240), offscreen at a fixed window size, so any screen gives the same numbers (capped A/Bs and `-i` need a base that has them). Prints only the verdict; the rest stays in its session dir (`results.tsv`, `compare.tsv`, `frames/`, shot diffs): grep it, never cat. Details: `head -80 crates/inku/src/bench/mod.rs`.
 - Release: `scripts/release.sh [patch|minor|major|X.Y.Z]` bumps, tags, pushes; CI (`.github/workflows/release.yml`) builds `.#unwrapped`, publishes, writes `release.json`. Never edit `release.json` by hand. Flake builds see only git-tracked files: `git add` new ones.
 - GPU submits go through `GpuContext::submit(label, …)` / `submit_with` (never `queue.submit`): the flight recorder names what hung.
-- Debug log: Settings > Diagnostic log → `~/.cache/inku/inku.log`; GPU hangs and device loss also write `~/.cache/inku/gpu-report-*.txt`.
+- Debug log: Settings > Diagnostic log → one per run, `~/.cache/inku/inku-<launch time>-<pid>.log` (last 20 kept); GPU hangs and device loss also write `~/.cache/inku/gpu-report-*.txt`.
 
 ## Map (auto-generated, do not edit). Per crate: `### name (folder): description. Uses ...`, then file (under the crate's src/), ~lines, desc
 <!-- map:start -->
@@ -30,7 +30,7 @@ app/mod.rs ~850L The application: its window and wiring (`build_ui`), the file s
 app/pacing.rs ~400L Frame pacing: as many frames as the work allows, up to the display's
 app/size_card.rs ~700L The size card, inside the window: pick a new canvas's width, height
 app/window.rs ~150L Window helpers: fullscreen, refresh rate, the title bar's north arrow
-backdrop.rs ~1150L The living background behind the canvas: soft blobs in the drawing's
+backdrop.rs ~1200L The living background behind the canvas: soft blobs in the drawing's
 bench/drive.rs ~1000L Driving a scenario frame by frame: the drawing it starts from, each
 bench/env.rs ~350L The machine and its environment: the settings a run is pinned to, where
 bench/mod.rs ~700L Scripted benchmark: drives the real canvas on the real frame clock
@@ -80,12 +80,12 @@ effects_ui/fields.rs ~400L The effect bar's settings: one widget per setting (`F
 effects_ui/layout.rs ~150L Where the settings sit in the bar: the spots they keep, the cell width
 effects_ui/mod.rs ~550L The effect bar: where an effect's settings are set, over the canvas
 effects_ui/session.rs ~400L One effect being set up (`Session`): the live preview on a worker
-main.rs ~100L App entry and the list of every shortcut (the window and its wiring
+main.rs ~150L App entry and the list of every shortcut (the window and its wiring
 names.rs ~150L Random three-word drawing names ("quiet-amber-fox"), so a drawing
 no_wheel.rs ~50L The scroll wheel never changes a value: sliders and number fields
 perf_hud.rs ~900L The performance overlay: a small translucent panel over the canvas
 pointer_lock.rs ~150L Wayland pointer lock for the Ctrl+Alt brush resize: the mouse pointer
-settings.rs ~500L Small, versioned user preferences for inku
+settings.rs ~550L Small, versioned user preferences for inku
 thumb.rs ~250L Small thumbnails drawn by GSK on the GPU (the dock's navigator
 transform.rs ~200L The transform tool (Ctrl+T): move and scale the selection, or the whole
 ### inku-brush (crates/inku-brush/src/): Brushes: everything between a pen sample and the pixels it changes (dynamics, the path, tips, presets, the ink and wet engines on the GPU), and the tools as data. Uses inku-core, inku-diag, inku-doc, inku-gpu
@@ -140,7 +140,7 @@ raster.rs ~450L Exact, gap-free raster of a square swept between two places/size
 view.rs ~500L Camera: screen = offset + R(angle) * diag(fx, fy) * zoom * canvas
 ### inku-diag (crates/inku-diag/src/): Diagnostics every crate reports to: the opt-in diagnostic log and the performance counters
 lib.rs ~50L Diagnostics every crate reports to: the opt-in diagnostic log (`log`
-log.rs ~700L Opt-in diagnostic log, written for another AI (or a human) to read
+log.rs ~800L Opt-in diagnostic log, written for another AI (or a human) to read
 perf.rs ~550L The performance readout for the title bar: raw per-frame numbers
 ### inku-doc (crates/inku-doc/src/): The document: layers of sparse pixel tiles, their undo history, painting, lifting, snapshots, and the selection that clips them. Uses inku-core, inku-diag
 history.rs ~600L A layer's undo history: patches (the pixels a step changed, before

@@ -4,11 +4,15 @@
 //! `~/.config/inku`). Unknown keys are kept when writing it, so adding a setting does not make
 //! an older build erase settings it does not understand. Defaults are implicit: only values that
 //! differ from the code defaults are stored. Writes are debounced and atomic.
+//!
+//! Several inkus can be open at once: each reads the file when it starts and keeps its own values
+//! from then on. A write changes only the settings changed in this one, on top of the file as it
+//! is then, so it never undoes what another one stored.
 
 use inku_brush::preset::BrushPreset;
 use inku_brush::tool::{self, Settings, Tool};
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -17,9 +21,8 @@ use std::time::Duration;
 struct Store {
     path: Option<PathBuf>,
     values: BTreeMap<String, String>,
-    last_written: Option<String>,
-    /// A write is scheduled only after a value actually changed.
-    dirty: bool,
+    /// The settings changed here since the last write: the only ones a write touches.
+    changed: BTreeSet<String>,
 }
 
 impl Store {
@@ -27,7 +30,7 @@ impl Store {
         let path = config_path();
         let contents = path.as_ref().and_then(|p| fs::read_to_string(p).ok());
         let values: BTreeMap<String, String> = contents.as_deref().map(parse_file).unwrap_or_default();
-        Store { path, values, last_written: contents, dirty: false }
+        Store { path, values, changed: BTreeSet::new() }
     }
 
     fn get(&self, key: &str) -> Option<&str> {
@@ -36,24 +39,32 @@ impl Store {
 
     /// Add/change a value, or remove it when `None`. Returns true only for a real change.
     fn set(&mut self, key: String, value: Option<String>) -> bool {
-        let changed = match value {
-            Some(value) => {
-                if self.values.get(&key) == Some(&value) {
-                    false
-                } else {
-                    self.values.insert(key, value);
-                    true
-                }
-            }
-            None => self.values.remove(&key).is_some(),
+        if self.values.get(&key) == value.as_ref() {
+            return false;
+        }
+        match value {
+            Some(value) => self.values.insert(key.clone(), value),
+            None => self.values.remove(&key),
         };
-        self.dirty |= changed;
-        changed
+        self.changed.insert(key);
+        true
     }
 
-    fn serialize(&self) -> String {
+    /// The settings to store: those in the file now, with the ones changed here put in.
+    fn merged(&self, on_disk: &str) -> BTreeMap<String, String> {
+        let mut merged = parse_file(on_disk);
+        for key in &self.changed {
+            match self.values.get(key) {
+                Some(value) => merged.insert(key.clone(), value.clone()),
+                None => merged.remove(key),
+            };
+        }
+        merged
+    }
+
+    fn serialize(values: &BTreeMap<String, String>) -> String {
         let mut out = String::from("# inku user settings; defaults are not stored\nformat_version = 1\n");
-        for (key, value) in &self.values {
+        for (key, value) in values {
             // Values are deliberately restricted to single-line scalars by this module.
             out.push_str(key);
             out.push_str(" = ");
@@ -64,28 +75,37 @@ impl Store {
     }
 
     fn save_now(&mut self) {
-        if !self.dirty {
+        if self.changed.is_empty() {
             return;
         }
         let Some(path) = self.path.as_ref() else { return };
+        let on_disk = match fs::read_to_string(path) {
+            Ok(text) => Some(text),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                inku_diag::log::warn(format!("could not read the settings before saving them: {error}"));
+                return;
+            }
+        };
+        let merged = self.merged(on_disk.as_deref().unwrap_or_default());
         // If every preference has returned to its code default, there is nothing to store.
         // Avoid creating a header-only file on a first run, and remove an old file when its
         // last non-default setting is reset.
-        if self.values.is_empty() {
+        if merged.is_empty() {
             match fs::remove_file(path) {
-                Ok(()) => self.last_written = None,
+                Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
                     inku_diag::log::warn(format!("could not clear default settings: {error}"));
                     return;
                 }
             }
-            self.dirty = false;
+            self.changed.clear();
             return;
         }
-        let contents = self.serialize();
-        if self.last_written.as_deref() == Some(contents.as_str()) {
-            self.dirty = false;
+        let contents = Self::serialize(&merged);
+        if on_disk.as_deref() == Some(contents.as_str()) {
+            self.changed.clear();
             return;
         }
         let Some(parent) = path.parent() else { return };
@@ -103,10 +123,7 @@ impl Store {
             Ok(())
         })();
         match result {
-            Ok(()) => {
-                self.last_written = Some(contents);
-                self.dirty = false;
-            }
+            Ok(()) => self.changed.clear(),
             Err(error) => {
                 let _ = fs::remove_file(&temp);
                 inku_diag::log::warn(format!("could not save settings: {error}"));
@@ -200,7 +217,7 @@ pub fn init() {
 /// written to the user's file. For the benchmark, so the user's settings neither bias it nor
 /// get changed by it.
 pub fn init_defaults() {
-    STORE.with(|slot| *slot.borrow_mut() = Some(Store { path: None, values: BTreeMap::new(), last_written: None, dirty: false }));
+    STORE.with(|slot| *slot.borrow_mut() = Some(Store { path: None, values: BTreeMap::new(), changed: BTreeSet::new() }));
     SAVE_GENERATION.with(|g| g.set(g.get().wrapping_add(1)));
 }
 
@@ -489,11 +506,23 @@ mod tests {
             p.dynamics.pickup.enabled = true;
             p.tip.roundness = 0.25;
         });
-        let mut store = Store { path: None, values: BTreeMap::new(), last_written: None, dirty: false };
+        let mut store = Store { path: None, values: BTreeMap::new(), changed: BTreeSet::new() };
         store.set(tool_key(Tool::Blend, "brush"), Some(preset.to_ron()));
-        let parsed = parse_file(&store.serialize());
+        let parsed = parse_file(&Store::serialize(&store.values));
         let text = parsed.get("tool.blend.brush").expect("stored");
         assert_eq!(BrushPreset::from_ron(text).unwrap(), preset);
+    }
+
+    #[test]
+    fn a_write_keeps_what_another_inku_stored() {
+        let started_with = "a = 1\nb = 1\nc = 1\n";
+        let mut store = Store { path: None, values: parse_file(started_with), changed: BTreeSet::new() };
+        assert!(store.set("a".into(), Some("2".into())));
+        assert!(store.set("c".into(), None));
+        assert!(!store.set("b".into(), Some("1".into())));
+        // Meanwhile another one changed b and added d.
+        let merged = store.merged("a = 1\nb = 5\nc = 1\nd = 7\n");
+        assert_eq!(merged, parse_file("a = 2\nb = 5\nd = 7\n"));
     }
 
     #[test]

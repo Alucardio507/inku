@@ -296,11 +296,13 @@ pub(crate) fn write_report(headline: &str) -> Option<PathBuf> {
             let _ = writeln!(out, "{} {line}", at(*t));
         }
     });
-    let dir = inku_diag::log::log_path()?.parent()?.to_path_buf();
+    let dir = inku_diag::log::log_dir()?;
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let path = dir.join(format!("gpu-report-{stamp}.txt"));
+    // (The process too: a driver reset hits every open inku in the same second.)
+    let path = dir.join(format!("gpu-report-{stamp}-{}.txt", std::process::id()));
     std::fs::create_dir_all(&dir).ok()?;
     std::fs::write(&path, out).ok()?;
+    inku_diag::log::keep_newest(&dir, "gpu-report-", ".txt");
     eprintln!("[inku] GPU report written: {}", path.display());
     Some(path)
 }

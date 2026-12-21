@@ -205,7 +205,7 @@ pub(super) fn build_panel(canvas: &InkCanvas) -> Widgets {
     diagnostic_log.set_active(crate::settings::diagnostic_log());
     diagnostic_log.set_valign(gtk::Align::Center);
     diagnostic_log.set_tooltip_text(Some(
-        "Writes errors, warnings and performance trouble (sizes, counts, timings, hardware; no file or layer names) to one small file, replaced at every launch: ~/.cache/inku/inku.log",
+        "Writes errors, warnings and performance trouble (sizes, counts, timings, hardware; no file or layer names) to one small file per launch in ~/.cache/inku, named by its time and process id. The last 20 are kept",
     ));
     let focus_hover = gtk::Switch::new();
     focus_hover.set_active(crate::settings::focus_on_hover());

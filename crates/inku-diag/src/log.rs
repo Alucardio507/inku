@@ -4,10 +4,12 @@
 //! relaxed atomic load: no file, no folder, no allocation.
 //!
 //! Design (keep it simple):
-//!   * ONE file, `$XDG_CACHE_HOME/inku/inku.log` (default `~/.cache/inku/inku.log`). The cache
-//!     dir is the right home for disposable diagnostics; it survives a crash (unlike a tmpfs),
-//!     and nothing reads it except you. It is truncated every time logging starts, so only
-//!     the latest run is ever on disk.
+//!   * One file per run, `inku-<launch time>-<process id>.log` in `$XDG_CACHE_HOME/inku` (default
+//!     `~/.cache/inku`). The cache dir is the right home for disposable diagnostics; it survives
+//!     a crash (unlike a tmpfs), and nothing reads it except you.
+//!   * Starting a log deletes the oldest beyond `KEEP_FILES`, but never one in use: an inku holds
+//!     a lock on its log while it logs (the system drops it when the process ends, however it
+//!     ends). GPU reports, in the same folder, are kept to the same number.
 //!   * Identical messages are merged: the second occurrence only bumps a counter (`x12`).
 //!     Performance hitches are merged per kind into count / average / worst, together with
 //!     the context of the worst one (canvas size, layers, memory) so the cause is visible.
@@ -21,11 +23,15 @@
 
 use std::collections::HashMap;
 use std::fmt::{Display, Write as _};
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::{Seek, Write as _};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
-use std::sync::{Mutex, TryLockError};
+use std::sync::{Mutex, OnceLock, TryLockError};
 use std::time::{Duration, Instant};
 
+/// Logs kept, and GPU reports kept (well under 100 kB each).
+const KEEP_FILES: usize = 20;
 /// Distinct entries kept; further new kinds are only counted (`dropped`). Bounds the file size.
 const MAX_ENTRIES: usize = 250;
 const MAX_CHARS: usize = 300;
@@ -38,6 +44,7 @@ const GB: u64 = 1024 * 1024 * 1024;
 
 static ON: AtomicBool = AtomicBool::new(false);
 static LOG: Mutex<Option<Log>> = Mutex::new(None);
+static LAUNCHED: OnceLock<String> = OnceLock::new();
 /// Long background operations running right now (bit flags). Printed with every slow-frame /
 /// slow-draw "worst at" line, so a hitch can be told apart from a save or an open running
 /// alongside it. One relaxed atomic: free whether or not logging is on.
@@ -83,7 +90,8 @@ struct Entry {
 }
 
 struct Log {
-    path: Option<PathBuf>,
+    /// The log file, locked while it is open so no other inku tidies it away.
+    file: Option<File>,
     start: Instant,
     /// Hardware / session / document facts, in insertion order. Updating one never writes.
     facts: Vec<(&'static str, String)>,
@@ -118,15 +126,58 @@ pub fn busy(flag: u8, on: bool) {
     }
 }
 
-/// Where the log goes (for the settings tooltip).
-pub fn log_path() -> Option<PathBuf> {
+/// The folder of the logs and the GPU reports.
+pub fn log_dir() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| {
             std::env::var_os("HOME").filter(|h| !h.is_empty()).map(|h| PathBuf::from(h).join(".cache"))
         })?;
-    Some(base.join("inku").join("inku.log"))
+    Some(base.join("inku"))
+}
+
+/// Set once at launch: its time, as this run's log is to be named by it (`2026-12-21_14-05-09`).
+pub fn set_launch_time(stamp: String) {
+    let _ = LAUNCHED.set(stamp);
+}
+
+/// This run's log in `dir`, locked until it is closed; then tidies the older ones.
+fn open_log(dir: &Path) -> std::io::Result<File> {
+    std::fs::create_dir_all(dir)?;
+    let launched = LAUNCHED.get().map_or("unknown-time", String::as_str);
+    let path = dir.join(format!("inku-{launched}-{}.log", std::process::id()));
+    let file = File::options().create(true).truncate(false).write(true).open(path)?;
+    match file.try_lock() {
+        Err(std::fs::TryLockError::Error(e)) if e.kind() == std::io::ErrorKind::Unsupported => {}
+        locked => locked?,
+    }
+    keep_newest(dir, "inku-", ".log");
+    Ok(file)
+}
+
+/// Delete the files of `dir` named `prefix`...`suffix` beyond the `KEEP_FILES` last written,
+/// except those another inku has locked (its log, in use).
+pub fn keep_newest(dir: &Path, prefix: &str, suffix: &str) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut files: Vec<_> = entries
+        .flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with(prefix) && n.ends_with(suffix)))
+        .filter_map(|e| {
+            let meta = e.metadata().ok().filter(|m| m.is_file())?;
+            Some((meta.modified().ok()?, e.path()))
+        })
+        .collect();
+    files.sort();
+    let extra = files.len().saturating_sub(KEEP_FILES);
+    for (_, path) in &files[..extra] {
+        // (Opened for writing: some systems lock only those.)
+        if let Ok(file) = File::options().write(true).open(path)
+            && file.try_lock().is_ok()
+        {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 /// Switch logging on (starts a fresh file with the hardware header) or off.
@@ -135,7 +186,13 @@ pub fn set_enabled(on: bool) {
         return;
     }
     if on {
-        let mut log = Log::new(log_path());
+        let file = log_dir().and_then(|dir| {
+            open_log(&dir).inspect_err(|e| eprintln!("[inku] no diagnostic log, cannot open it: {e}")).ok()
+        });
+        if file.is_none() {
+            return;
+        }
+        let mut log = Log::new(file);
         log.collect_system_facts();
         log.add(Level::Info, "logging started".to_string());
         log.write();
@@ -377,9 +434,9 @@ fn read_meminfo_kb(field: &str) -> Option<u64> {
 }
 
 impl Log {
-    fn new(path: Option<PathBuf>) -> Self {
+    fn new(file: Option<File>) -> Self {
         Log {
-            path,
+            file,
             start: Instant::now(),
             facts: Vec::new(),
             entries: Vec::new(),
@@ -631,16 +688,16 @@ impl Log {
     fn write(&mut self) {
         self.dirty = false;
         self.last_write = Some(Instant::now());
-        let Some(path) = self.path.as_ref() else { return };
+        let text = self.render();
+        let Some(file) = self.file.as_mut() else { return };
         let result = (|| -> std::io::Result<()> {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(path, self.render())
+            file.set_len(0)?;
+            file.rewind()?;
+            file.write_all(text.as_bytes())
         })();
         if let Err(error) = result {
             eprintln!("[inku] diagnostic log disabled, cannot write it: {error}");
-            self.path = None;
+            self.file = None;
             ON.store(false, Relaxed);
         }
     }
@@ -652,6 +709,42 @@ mod tests {
 
     fn log() -> Log {
         Log::new(None)
+    }
+
+    #[test]
+    fn old_logs_go_but_never_one_in_use() {
+        let dir = std::env::temp_dir().join(format!("inku-log-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let day = |n: usize| std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(86_400 * n as u64);
+        let old = |n: usize| {
+            let file = File::create(dir.join(format!("inku-day{n:02}-1.log"))).unwrap();
+            file.set_modified(day(n)).unwrap();
+            file
+        };
+        let in_use = old(1); // the oldest, still open in another inku
+        in_use.lock().unwrap();
+        for n in 2..=KEEP_FILES + 3 {
+            old(n);
+        }
+        std::fs::write(dir.join("else.txt"), "").unwrap();
+
+        let mut l = Log::new(Some(open_log(&dir).unwrap()));
+        l.add(Level::Info, "this run".into());
+        l.write();
+
+        let left = |n: usize| dir.join(format!("inku-day{n:02}-1.log")).exists();
+        assert!(left(1), "in use");
+        assert!(!left(2) && !left(3) && !left(4), "the oldest go");
+        assert!((5..=KEEP_FILES + 3).all(left), "the newest stay");
+        assert!(dir.join("else.txt").exists());
+        let own = dir.join(format!("inku-unknown-time-{}.log", std::process::id()));
+        assert!(std::fs::read_to_string(own).unwrap().contains("this run"));
+
+        // Closed, it goes like any other.
+        drop(in_use);
+        keep_newest(&dir, "inku-", ".log");
+        assert!(!left(1));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

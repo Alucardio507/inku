@@ -103,6 +103,9 @@ use gtk::{gio, glib, prelude::*};
 fn main() -> glib::ExitCode {
     // First: it sets GDK_DEBUG, before any thread or GTK exists.
     app::pacing::prepare(bench::paces_itself());
+    if let Some(now) = glib::DateTime::now_local().ok().and_then(|d| d.format("%Y-%m-%d_%H-%M-%S").ok()) {
+        log::set_launch_time(now.to_string()); // names this run's log
+    }
     log::install_panic_hook();
     app::install_glib_capture(); // GTK / GDK / GSK / GLib warnings and criticals
     log::install_rust_log_capture(); // wgpu / naga / Vulkan driver warnings and errors
@@ -110,10 +113,12 @@ fn main() -> glib::ExitCode {
     if let Some(code) = bench::compare_from_env() {
         return code;
     }
-    // A benchmark run is its own process even while inku is already open (otherwise GApplication
-    // hands it to the running instance and nothing is measured). `list` just prints and quits.
-    let flags = if bench::requested().is_some() { gio::ApplicationFlags::NON_UNIQUE } else { gio::ApplicationFlags::empty() };
-    let app = gtk::Application::builder().application_id("dev.barebones.inku").flags(flags).build();
+    // Every launch is its own process, whatever else is open: without NON_UNIQUE, GApplication
+    // hands the launch to the running inku (even another build), which opens a second window.
+    let app = gtk::Application::builder()
+        .application_id("dev.barebones.inku")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
     app.connect_activate(app::build_ui);
     let code = app.run();
     // A benchmark whose checks failed (screenshot, file, wrong pixels) says so in its exit code.
