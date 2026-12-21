@@ -79,6 +79,7 @@ fn cases() -> Vec<Case> {
         c("pen-round-hard-xl", Tool::Pen, round, 80.0, 1.0),
         c("pen-round-smooth", Tool::Pen, round.with(|o| o.tip.contour_smoothing = true), 16.0, 1.0),
         c("pen-rounded-soft", Tool::Pen, pen.with(|o| { o.tip.roundness = 0.5; o.tip.hardness = 0.4 }), 16.0, 1.0),
+        c("pen-squarish-soft", Tool::Pen, pen.with(|o| { o.tip.roundness = 0.3; o.tip.hardness = 0.0 }), 60.0, 1.0),
         c("pen-round-soft-flow", Tool::Pen, round.with(|o| { o.tip.hardness = 0.2; o.ink.flow = 0.25 }), 16.0, 1.0),
         c("pen-wide-spacing", Tool::Pen, round.with(|o| o.tip.spacing = 0.6), 14.0, 1.0),
         c("pen-opacity-pressure", Tool::Pen, round.with(|o| { o.tip.hardness = 0.7; o.dynamics.opacity.enabled = true }), 16.0, 0.8),

@@ -6,33 +6,14 @@
 use super::program::BrushProgram;
 use inku_core::raster::IRect;
 
-/// Below this roundness the square's separable profile is blended towards the rounded
-/// superellipse's Euclidean-distance profile. This keeps the square's corners soft without
-/// introducing the diagonal creases that a radial fade over a max-norm produces.
-pub(super) const SQUARE_FALLOFF_BLEND: f64 = 0.5;
-
-/// Approximate the Euclidean distance from an interior point to a superellipse boundary.
-/// The first-order signed-distance estimate `(1 - d) / |grad(d)|` is exact for circles and
-/// very accurate near the outline for intermediate superellipses. Unlike `1 - d` alone, it
-/// measures feather width in screen-space pixels rather than in the shape's non-Euclidean norm.
-#[inline]
-pub(super) fn superellipse_edge_distance(au: f64, av: f64, roundness: f64, d: f64) -> f64 {
-    if d <= 1e-12 {
-        return 1.0;
-    }
-    let p = 2.0 / roundness.clamp(1e-6, 1.0);
-    // Divide by d before exponentiating; both ratios are in [0, 1], even for very square tips.
-    let q = 2.0 * p - 2.0;
-    let grad = ((au / d).powf(q) + (av / d).powf(q)).sqrt();
-    if grad <= 1e-12 { 1.0 } else { ((1.0 - d) / grad).clamp(0.0, 1.0) }
-}
-
 /// How much of a dab covers the point (u, v) of its footprint, where -1..=1 spans the footprint
 /// both ways. Roundness 0 is a square, 1 a circle, and intermediate values are superellipses.
-/// Hardness 1 is a hard edge; lower values fade over a constant *screen-space distance* from the
-/// outline. The square blends from a separable per-axis fade to the superellipse distance field;
-/// this avoids the star-shaped diagonal ridges that appear when a square-ish brush is feathered
-/// using only its implicit superellipse radius.
+/// Hardness 1 is a hard edge; lower values fade inwards from the outline. The fade is a product of
+/// two: one by the footprint's own radius `d`, one by what is left of the Euclidean radius,
+/// `sqrt(r² - d²)`. For a square that is the per-axis product (`d` is the larger axis, the rest the
+/// smaller), for a circle the plain radial fade (nothing is left), and in between the level lines
+/// go smoothly from round in the middle to the outline. A fade by `d` or by the distance to the
+/// outline alone creases along the diagonals: a star.
 pub fn dab_coverage(u: f64, v: f64, roundness: f64, hardness: f64) -> f64 {
     let (au, av) = (u.abs(), v.abs());
     let roundness = roundness.clamp(0.0, 1.0);
@@ -62,24 +43,8 @@ pub fn dab_coverage(u: f64, v: f64, roundness: f64, hardness: f64) -> f64 {
 
     // Width of the feather in half-brush units (1 = it starts at the centre).
     let w = 1.0 - hardness.clamp(0.0, 0.999);
-    let distance = if roundness <= 0.0 {
-        1.0
-    } else {
-        superellipse_edge_distance(au, av, roundness, d)
-    };
-    let rounded = soft_edge(distance / w);
-
-    if roundness >= SQUARE_FALLOFF_BLEND {
-        return rounded;
-    }
-
-    let separable = soft_edge((1.0 - au) / w) * soft_edge((1.0 - av) / w);
-    if roundness <= 0.0 {
-        return separable;
-    }
-    let t = (roundness / SQUARE_FALLOFF_BLEND).clamp(0.0, 1.0);
-    let blend = t * t * (3.0 - 2.0 * t);
-    separable + (rounded - separable) * blend
+    let rest = (au * au + av * av - d * d).max(0.0).sqrt();
+    soft_edge((1.0 - d) / w) * soft_edge((1.0 - rest) / w)
 }
 
 /// How much of the brush's footprint covers its point (u, v) (-1..=1 both ways, in the
@@ -283,16 +248,21 @@ mod tests {
     }
 
     #[test]
-    fn rounded_square_soft_falloff_has_no_diagonal_star_ridges() {
-        for roundness in [0.1, 0.2, 0.35, 0.49, 0.5, 0.65, 0.8, 0.95] {
-            for hardness in [0.0, 0.25, 0.6] {
-                let (a, h) = (0.58, 0.005);
-                let along_diagonal = |offset: f64| {
-                    dab_coverage(a + offset, a - offset, roundness, hardness)
+    fn a_soft_rounded_square_has_no_spikes_along_the_diagonals() {
+        for hardness in [0.0, 0.25, 0.5] {
+            for radius in [0.2, 0.4, 0.6, 0.8] {
+                // At one distance from the centre, the diagonal may be fuller than the axis (the
+                // shape reaches further there), but never more than on the square itself.
+                let bulge = |roundness: f64| {
+                    let c = radius * std::f64::consts::FRAC_1_SQRT_2;
+                    dab_coverage(c, c, roundness, hardness) - dab_coverage(radius, 0.0, roundness, hardness)
                 };
-                let centre = along_diagonal(0.0);
-                let kink = (along_diagonal(h) - 2.0 * centre + along_diagonal(-h)).abs();
-                assert!(kink < 0.025, "roundness {roundness}, hardness {hardness}: {kink}");
+                let square = bulge(0.0);
+                for i in 1..=100 {
+                    let roundness = i as f64 / 100.0;
+                    let b = bulge(roundness);
+                    assert!(b > -1e-9 && b < square + 0.01, "roundness {roundness}, hardness {hardness}, radius {radius}: {b} (square {square})");
+                }
             }
         }
     }
