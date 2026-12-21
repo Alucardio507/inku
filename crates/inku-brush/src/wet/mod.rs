@@ -353,7 +353,6 @@ impl Smudge {
     /// The brush touches down: it picks up the pixels under it (nothing is painted, so a click
     /// with the Blend tool changes nothing), and a brush dipped in paint (`charge`) leaves some
     /// where it touched (`tap`, following the pen's pressure by default).
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn start(doc: &mut Doc, st: &BrushProgram, x: f64, y: f64, s: &Sample, capture: bool, hold: bool, source: Option<Arc<PickupSource>>) -> Smudge {
         let (st, size, strength) = wet_at(st, s);
         let mut smudge = Smudge::new(doc, x, y, size, &st, source);

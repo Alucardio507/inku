@@ -255,7 +255,8 @@ impl ColorPopover {
     }
 
     fn show_clear(&self, anchor: &impl IsA<gtk::Widget>, side: gtk::PositionType, point: Option<P>, clear: Option<gtk::Widget>) {
-        // Over whatever was added to the overlay since (a card inside the window).
+        // Over everything else floating on the canvas (the effect bar, a card inside the window):
+        // if two must overlap, the wheel being used is the one on top.
         if self.overlay.last_child().as_ref() != Some(self.panel.upcast_ref()) {
             self.panel.insert_before(&self.overlay, None::<&gtk::Widget>);
         }
@@ -274,15 +275,6 @@ impl ColorPopover {
         self.fit_room();
         self.picker.sync();
         let was_open = self.panel.is_visible();
-        // Over everything else floating on the canvas (the effect bar came after it): if the
-        // two must overlap, the wheel being used is the one on top.
-        if self.overlay.last_child().as_ref() != Some(self.panel.upcast_ref()) {
-            self.panel.insert_before(&self.overlay, None::<&gtk::Widget>);
-        }
-        if !self.is_open() {
-            let focus = self.overlay.root().and_then(|r| r.focus()).filter(|f| !f.is_ancestor(&self.panel));
-            *self.refocus.borrow_mut() = focus.map(|f| f.downgrade());
-        }
         self.panel.set_visible(true);
         self.overlay.queue_resize(); // (resize, not just allocate: the panel's size may have changed)
         self.overlay.queue_allocate();

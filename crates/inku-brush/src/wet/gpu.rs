@@ -184,7 +184,6 @@ impl Smudge {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn plan_and_run(
         &mut self,
         gpu: &mut SmudgeGpu,

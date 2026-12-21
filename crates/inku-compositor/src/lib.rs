@@ -412,7 +412,3 @@ impl GpuCanvas {
         pages + targets
     }
 }
-
-/// A plain glib handle type check (keeps `glib` used when tests are off).
-#[allow(dead_code)]
-fn _assert_types(_: glib::Bytes) {}

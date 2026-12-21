@@ -194,14 +194,17 @@ impl State {
             Some(writes) => self.doc.put_writes(writes),
             None => self.doc.end_stroke(),
         };
-        // (After the writes, as at the end of `release`: the resident tiles and the document
-        // agree again.)
+        self.stroke_home();
+        self.announce |= committed;
+    }
+
+    /// A stroke's last results are in the document: it and the resident tiles agree again.
+    fn stroke_home(&mut self) {
         if VERIFY_GPU_STROKES.load(std::sync::atomic::Ordering::Relaxed) {
             let (tiles, differing) = self.tile_cache.gpu_verify_ahead(&self.doc);
             inku_diag::perf::gpu_stroke_verified(tiles, differing);
         }
         self.tile_cache.gpu_stroke_ended(&mut self.doc);
-        self.announce |= committed;
     }
 
     pub(super) fn press(&mut self, button: u32, x: f64, y: f64, pressure: Option<f64>, axes: Axes, eraser: bool) {
@@ -495,12 +498,7 @@ impl State {
                 stroke.finish(&mut self.doc);
             }
         }
-        // Every readback is in the document now: it and the resident tiles agree again.
-        if VERIFY_GPU_STROKES.load(std::sync::atomic::Ordering::Relaxed) {
-            let (tiles, differing) = self.tile_cache.gpu_verify_ahead(&self.doc);
-            inku_diag::perf::gpu_stroke_verified(tiles, differing);
-        }
-        self.tile_cache.gpu_stroke_ended(&mut self.doc);
+        self.stroke_home();
         if was_resize {
             // The size stays; the brush goes back to following the pointer, which is let go
             // right where the resize began (a locked pointer never left it).

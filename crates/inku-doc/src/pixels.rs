@@ -14,7 +14,7 @@ impl Doc {
     }
 
     /// This document alone, as RGB8 over white (premultiplied pixels, so a transparent pixel is
-    /// white). The application exports through `LayerStack::flatten_rgb`; this is for unit tests.
+    /// white), for unit tests.
     #[cfg(test)]
     pub fn flatten_rgb(&self) -> Vec<u8> {
         let (w, h) = (self.w, self.h);
@@ -110,24 +110,31 @@ impl Doc {
     /// inverting twice gives back precisely the same picture, semi-transparent pixels included.
     /// One ordinary, undoable document edit.
     pub fn invert_colors(&mut self) -> bool {
+        self.map_every_pixel(|value| {
+            let [r, g, b, a] = value.to_ne_bytes();
+            if a == 0 {
+                return value;
+            }
+            u32::from_ne_bytes([a.saturating_sub(r), a.saturating_sub(g), a.saturating_sub(b), a])
+        })
+    }
+
+    /// Every pixel drawn becomes `f` of it, as one undoable edit. Returns whether anything
+    /// changed. `tile_for_write` only does the bookkeeping (damage, revision, history; the undo
+    /// keeps the tile's own pixels), and the pixels are worked out on all cores, a tile each,
+    /// each copied there first (`make_mut`). (Serially, a 16k layer took over a second.)
+    fn map_every_pixel(&mut self, f: impl Fn(u32) -> u32 + Send + Sync) -> bool {
         self.end_stroke();
         self.begin_stroke();
-        let ids: Vec<usize> = self.tiles.iter().enumerate().filter_map(|(i, t)| t.as_ref().map(|_| i)).collect();
-        // `tile_for_write` only does the bookkeeping (damage, revision, history; the undo keeps
-        // the tile's own pixels), and the pixels are inverted on all cores, a tile each, each
-        // copied there first (`make_mut`). (Serially, a 16k layer took over a second.)
-        for &idx in &ids {
-            self.tile_for_write(idx, IRect { x0: 0, y0: 0, x1: TILE, y1: TILE });
+        for idx in 0..self.tiles.len() {
+            if self.tiles[idx].is_some() {
+                self.tile_for_write(idx, WHOLE_TILE);
+            }
         }
         par_each(&mut self.tiles, |slot| {
-            let Some(tile) = slot.as_mut() else { return };
-            map_pixels(&mut tile.pix, |value| {
-                let [r, g, b, a] = value.to_ne_bytes();
-                if a == 0 {
-                    return value;
-                }
-                u32::from_ne_bytes([a.saturating_sub(r), a.saturating_sub(g), a.saturating_sub(b), a])
-            });
+            if let Some(tile) = slot {
+                map_pixels(&mut tile.pix, &f);
+            }
         });
         self.end_stroke()
     }
@@ -135,26 +142,15 @@ impl Doc {
     /// Every pixel becomes `rgb` at its own opacity (a black line turns exactly `rgb`, not a
     /// darkened one). Returns whether anything changed.
     pub fn recolor(&mut self, rgb: (u8, u8, u8)) -> bool {
-        self.end_stroke();
-        self.begin_stroke();
-        let ids: Vec<usize> = self.tiles.iter().enumerate().filter_map(|(i, t)| t.as_ref().map(|_| i)).collect();
-        // (As `invert_colors`: the bookkeeping here, the copies and the pixels on all cores.)
-        for &idx in &ids {
-            self.tile_for_write(idx, IRect { x0: 0, y0: 0, x1: TILE, y1: TILE });
-        }
         let (r, g, b) = rgb;
-        par_each(&mut self.tiles, |slot| {
-            let Some(tile) = slot.as_mut() else { return };
-            map_pixels(&mut tile.pix, |value| {
-                let a = (value >> 24) as u8;
-                if a == 0 {
-                    return value;
-                }
-                let m = |c: u8| ((c as u32 * a as u32 + 127) / 255) as u8;
-                u32::from_ne_bytes([m(r), m(g), m(b), a])
-            });
-        });
-        self.end_stroke()
+        self.map_every_pixel(|value| {
+            let a = (value >> 24) as u8;
+            if a == 0 {
+                return value;
+            }
+            let m = |c: u8| ((c as u32 * a as u32 + 127) / 255) as u8;
+            u32::from_ne_bytes([m(r), m(g), m(b), a])
+        })
     }
 
     /// Every pixel of the layer, premultiplied, `w * h` of them in row order (what an effect

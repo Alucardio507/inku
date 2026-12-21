@@ -140,27 +140,20 @@ thread_local! {
 /// Where the app keeps what the user made besides drawings (the brush library):
 /// `$XDG_DATA_HOME/inku`, else `~/.local/share/inku` (`%APPDATA%\inku` on Windows).
 pub(crate) fn data_dir() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("XDG_DATA_HOME").filter(|p| !p.is_empty()) {
-        return Some(PathBuf::from(path).join("inku"));
-    }
-    #[cfg(target_os = "windows")]
-    if let Some(path) = std::env::var_os("APPDATA").filter(|p| !p.is_empty()) {
-        return Some(PathBuf::from(path).join("inku"));
-    }
-    std::env::var_os("HOME").filter(|p| !p.is_empty()).map(|home| PathBuf::from(home).join(".local").join("share").join("inku"))
+    user_dir("XDG_DATA_HOME", ".local/share")
 }
 
 fn config_path() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("XDG_CONFIG_HOME").filter(|p| !p.is_empty()) {
-        return Some(PathBuf::from(path).join("inku"));
-    }
-    #[cfg(target_os = "windows")]
-    if let Some(path) = std::env::var_os("APPDATA").filter(|p| !p.is_empty()) {
-        return Some(PathBuf::from(path).join("inku"));
-    }
-    std::env::var_os("HOME")
-        .filter(|p| !p.is_empty())
-        .map(|home| PathBuf::from(home).join(".config").join("inku"))
+    user_dir("XDG_CONFIG_HOME", ".config")
+}
+
+/// `inku` in the folder `variable` names, else in `%APPDATA%` on Windows, else in `~/fallback`.
+fn user_dir(variable: &str, fallback: &str) -> Option<PathBuf> {
+    let var = |name: &str| std::env::var_os(name).filter(|p| !p.is_empty()).map(PathBuf::from);
+    var(variable)
+        .or_else(|| if cfg!(target_os = "windows") { var("APPDATA") } else { None })
+        .or_else(|| var("HOME").map(|home| home.join(fallback)))
+        .map(|dir| dir.join("inku"))
 }
 
 fn parse_file(contents: &str) -> BTreeMap<String, String> {

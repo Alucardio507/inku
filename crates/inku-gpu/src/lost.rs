@@ -92,6 +92,18 @@ impl GpuContext {
         }
     }
 
+    /// Map `slice` for the CPU, waiting for the GPU to be done with it. None on a device problem.
+    pub fn map(&self, slice: wgpu::BufferSlice<'_>, mode: wgpu::MapMode) -> Option<()> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        slice.map_async(mode, move |result| {
+            let _ = tx.send(result);
+        });
+        if !self.wait(None, None) {
+            return None;
+        }
+        rx.recv_timeout(Duration::from_secs(1)).ok()?.ok()
+    }
+
     /// Run the callbacks of finished work, without waiting. False if the device is lost.
     pub fn poll(&self) -> bool {
         if device_lost() {

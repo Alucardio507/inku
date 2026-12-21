@@ -781,19 +781,8 @@ impl Run {
                 let k = self.frame_no;
                 self.frame_no += 1;
                 if k == 0 {
-                    for id in canvas.layers().iter().map(|l| l.id) {
-                        match canvas.effect_begin(id) {
-                            Some(snap) if snap.2.iter().any(|&p| p != 0) && snap.2.contains(&0) => {
-                                self.effect = Some((id, (snap.0, snap.1, std::sync::Arc::new(snap.2))));
-                                self.effect_input = None;
-                                break;
-                            }
-                            Some(_) => {
-                                canvas.effect_finish(id, false);
-                            }
-                            None => {}
-                        }
-                    }
+                    self.effect = self.begin_effect_on_painted_layer(canvas);
+                    self.effect_input = None;
                 }
                 // Every 60 frames: at "fit" for 20 frames, then close up (a new preview there),
                 // then back at "fit".
@@ -822,20 +811,8 @@ impl Run {
                 let k = self.frame_no;
                 self.frame_no += 1;
                 if k == 0 {
-                    // (On the first layer that has something drawn on it.)
-                    for id in canvas.layers().iter().map(|l| l.id) {
-                        match canvas.effect_begin(id) {
-                            Some(snap) if snap.2.iter().any(|&p| p != 0) && snap.2.contains(&0) => {
-                                self.effect = Some((id, (snap.0, snap.1, std::sync::Arc::new(snap.2))));
-                                self.effect_input = None;
-                                break;
-                            }
-                            Some(_) => {
-                                canvas.effect_finish(id, false);
-                            }
-                            None => {}
-                        }
-                    }
+                    self.effect = self.begin_effect_on_painted_layer(canvas);
+                    self.effect_input = None;
                 }
                 // A new preview every 20 frames for the first 2/3 of the run (like a slider being
                 // dragged), then the result is kept.

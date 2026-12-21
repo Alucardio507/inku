@@ -34,6 +34,15 @@ pub(super) fn copy_row_from_tiles(tiles: &[Option<Box<Tile>>], tw: i32, y: i32, 
     }
 }
 
+/// Calls `f(row, a, b)` for every run of selected pixels in the part `local` of tile `idx` (all
+/// in tile coordinates).
+fn selected_rows(sel: &Selection, tw: i32, idx: usize, local: IRect, mut f: impl FnMut(i32, i32, i32)) {
+    let (ox, oy) = (idx as i32 % tw * TILE, idx as i32 / tw * TILE);
+    for ly in local.y0..local.y1 {
+        sel.runs(oy + ly, ox + local.x0, ox + local.x1, &mut |a, b| f(ly, a - ox, b - ox));
+    }
+}
+
 /// The pixels a transform picked up. The canvas no longer holds them: they come back through
 /// `Doc::commit_lifted` (or `Doc::abort_stroke`).
 pub struct Lifted {
@@ -121,53 +130,29 @@ impl Doc {
         }
         let (bw, bh) = (bw as usize, bh as usize);
         let mut pix = vec![0u32; bw * bh];
-        let at = |x: i32, y: i32| (y - bounds.y0) as usize * bw + (x - bounds.x0) as usize;
 
         self.begin_stroke();
-        let mut runs: Vec<(i32, i32)> = Vec::new();
-        // Everything inside the rectangle (no selection, or Select All): copy whole tile rows on
-        // all cores and blank only the tiles that exist, instead of a lookup per pixel.
+        // Copied by whole tile rows on all cores, and only what is there is blanked (a tile that
+        // is not there needs nothing).
         let whole = !selected || self.sel.is_all();
-        if whole {
-            let tiles = &self.tiles;
-            let tw = self.tw;
-            const ROWS: usize = 16;
-            par_chunks(&mut pix, bw * ROWS, |chunk, rows| {
-                for (r, row) in rows.chunks_mut(bw).enumerate() {
-                    let y = bounds.y0 + (chunk * ROWS + r) as i32;
+        const ROWS: usize = 16;
+        let (tiles, sel, tw) = (&self.tiles, &self.sel, self.tw);
+        par_chunks(&mut pix, bw * ROWS, |chunk, rows| {
+            for (r, row) in rows.chunks_mut(bw).enumerate() {
+                let y = bounds.y0 + (chunk * ROWS + r) as i32;
+                if whole {
                     copy_row_from_tiles(tiles, tw, y, bounds.x0, row);
+                } else {
+                    sel.runs(y, bounds.x0, bounds.x1, &mut |a, b| {
+                        copy_row_from_tiles(tiles, tw, y, a, &mut row[(a - bounds.x0) as usize..(b - bounds.x0) as usize]);
+                    });
                 }
-            });
+            }
+        });
+        if whole {
             self.clear_existing_rect(bounds);
-        }
-        for y in bounds.y0..bounds.y1 {
-            if whole {
-                break;
-            }
-            runs.clear();
-            if selected {
-                self.sel.runs(y, bounds.x0, bounds.x1, &mut |a, b| runs.push((a, b)));
-            } else {
-                runs.push((bounds.x0, bounds.x1));
-            }
-            for &(a, b) in &runs {
-                // Copy, one tile's worth of the run at a time, and blank those pixels where
-                // there was anything to blank (a tile that is not there needs nothing).
-                let mut x = a;
-                while x < b {
-                    let end = ((x / TILE + 1) * TILE).min(b);
-                    let mut any = false;
-                    for xx in x..end {
-                        let v = self.pixel_at(xx, y);
-                        pix[at(xx, y)] = v;
-                        any |= v != 0;
-                    }
-                    if any {
-                        self.fill_span_raw(y, x, end, Ink::solid(0));
-                    }
-                    x = end;
-                }
-            }
+        } else {
+            self.clear_selected(bounds);
         }
 
         let (what, shapes, before) = if selected {
@@ -184,6 +169,93 @@ impl Doc {
         };
         inku_diag::log::timed("transform: lift (pick up pixels) > 500 ms", lift_started, 500.0);
         Ok(Lifted { bounds, pix, what, shapes, before })
+    }
+
+    /// Blanks the selected pixels inside `r`, on all cores; only in tiles that exist.
+    fn clear_selected(&mut self, r: IRect) {
+        // Per tile: where there is something to blank.
+        let sel = &self.sel;
+        let jobs: Vec<(usize, IRect)> = par_map(&self.tiles_in(r), |&(idx, local)| {
+            let tile = self.tiles[idx].as_deref()?;
+            let mut hit = IRect::EMPTY;
+            selected_rows(sel, self.tw, idx, local, |ly, a, b| {
+                if tile.pix[(ly * TILE + a) as usize..(ly * TILE + b) as usize].iter().any(|&p| p != 0) {
+                    hit = hit.union(IRect { x0: a, y0: ly, x1: b, y1: ly + 1 });
+                }
+            });
+            (hit.x0 < hit.x1).then_some((idx, hit))
+        })
+        .into_iter()
+        .flatten()
+        .collect();
+        for &(idx, local) in &jobs {
+            self.tile_for_write(idx, local);
+        }
+        let sel = std::mem::replace(&mut self.sel, Selection::new(1, 1));
+        let tw = self.tw;
+        self.write_tiles(&jobs, |pix, _, idx, local| {
+            let pix = Arc::make_mut(pix);
+            selected_rows(&sel, tw, idx, local, |ly, a, b| pix[(ly * TILE + a) as usize..(ly * TILE + b) as usize].fill(0));
+        });
+        self.sel = sel;
+    }
+
+    /// The tiles `r` covers, in index order, each with the part covered (tile coordinates).
+    pub(super) fn tiles_in(&self, r: IRect) -> Vec<(usize, IRect)> {
+        let mut out = Vec::new();
+        if r.x0 >= r.x1 || r.y0 >= r.y1 {
+            return out;
+        }
+        for ty in r.y0 / TILE..=(r.y1 - 1) / TILE {
+            for tx in r.x0 / TILE..=(r.x1 - 1) / TILE {
+                let (ox, oy) = (tx * TILE, ty * TILE);
+                let local = IRect { x0: r.x0.max(ox) - ox, y0: r.y0.max(oy) - oy, x1: r.x1.min(ox + TILE) - ox, y1: r.y1.min(oy + TILE) - oy };
+                out.push(((ty * self.tw + tx) as usize, local));
+            }
+        }
+        out
+    }
+
+    /// Blends a picture (premultiplied source-over) onto `area` of the canvas, on all cores:
+    /// `sample(y, x0, row)` gives its pixels of canvas row `y` from `x0` on. Only tiles where the
+    /// picture has something are touched. (Sampled twice at most, never kept: a canvas-wide
+    /// picture would be another gigabyte.)
+    fn blend_sampled(&mut self, area: IRect, sample: impl Fn(i32, i32, &mut [u32]) + Send + Sync) {
+        let tw = self.tw;
+        let row_of = |idx: usize, local: IRect, ly: i32, buf: &mut [u32; TILE as usize]| {
+            let (ox, oy) = (idx as i32 % tw * TILE, idx as i32 / tw * TILE);
+            let n = (local.x1 - local.x0) as usize;
+            sample(oy + ly, ox + local.x0, &mut buf[..n]);
+            n
+        };
+        // Per tile: its first to its last row with something on it.
+        let jobs: Vec<(usize, IRect)> = par_map(&self.tiles_in(area), |&(idx, local)| {
+            let mut buf = [0; TILE as usize];
+            let mut any = |ly: &i32| {
+                let n = row_of(idx, local, *ly, &mut buf);
+                buf[..n].iter().any(|&p| p != 0)
+            };
+            let y0 = (local.y0..local.y1).find(&mut any)?;
+            let y1 = (y0..local.y1).rev().find(&mut any)? + 1;
+            Some((idx, IRect { y0, y1, ..local }))
+        })
+        .into_iter()
+        .flatten()
+        .collect();
+        for &(idx, local) in &jobs {
+            self.tile_for_write(idx, local);
+        }
+        self.write_tiles(&jobs, |pix, _, idx, local| {
+            let pix = Arc::make_mut(pix);
+            let mut buf = [0; TILE as usize];
+            for ly in local.y0..local.y1 {
+                let n = row_of(idx, local, ly, &mut buf);
+                let at = (ly * TILE + local.x0) as usize;
+                for (d, &s) in pix[at..at + n].iter_mut().zip(&buf) {
+                    *d = over(s, *d);
+                }
+            }
+        });
     }
 
     /// Starts a paste: the clipboard's picture floats with its top-left corner at (x, y), like a
@@ -214,47 +286,28 @@ impl Doc {
         let commit_started = std::time::Instant::now();
         let (sw, sh) = lifted.size();
         if xf.rotation_mdeg == 0 {
-            // Keep the original fast path for the overwhelmingly common move / scale operation.
-            let (xa, xb, ya, yb) = (xf.l.max(0), xf.r.min(self.w), xf.t.max(0), xf.b.min(self.h));
-            if xa < xb && ya < yb {
-                let cols = xf.src_cols(sw, xa, xb);
-                let mut row = vec![0u32; (xb - xa) as usize];
-                for y in ya..yb {
-                    let v = xf.src_row(sh, y) as usize;
-                    let src = &lifted.pix[v * sw as usize..(v + 1) * sw as usize];
-                    let mut any = false;
-                    for (o, &u) in row.iter_mut().zip(&cols) {
-                        *o = src[u as usize];
-                        any |= *o != 0;
-                    }
-                    if any {
-                        self.blend_row(y, xa, &row);
-                    }
+            let area = IRect { x0: xf.l.max(0), y0: xf.t.max(0), x1: xf.r.min(self.w), y1: xf.b.min(self.h) };
+            let cols = if area.x0 < area.x1 { xf.src_cols(sw, area.x0, area.x1) } else { Vec::new() };
+            self.blend_sampled(area, |y, x0, row| {
+                let from = xf.src_row(sh, y) as usize * sw as usize;
+                let src = &lifted.pix[from..from + sw as usize];
+                for (o, &u) in row.iter_mut().zip(&cols[(x0 - area.x0) as usize..]) {
+                    *o = src[u as usize];
                 }
-            }
+            });
         } else {
             // A rotated box is no longer axis-aligned. Sample each destination pixel centre by
             // applying the inverse transform and looking up the nearest source pixel.
-            let bounds = xf.bounds();
-            let (xa, xb, ya, yb) = (bounds.x0.max(0), bounds.x1.min(self.w), bounds.y0.max(0), bounds.y1.min(self.h));
-            if xa < xb && ya < yb {
-                let mut row = vec![0u32; (xb - xa) as usize];
-                let (sin, cos) = xf.rotation_sin_cos();
-                for y in ya..yb {
-                    row.fill(0);
-                    let mut any = false;
-                    for (offset, x) in (xa..xb).enumerate() {
-                        if let Some((sx, sy)) = xf.source_pixel_with_trig(sw, sh, x, y, sin, cos) {
-                            let pixel = lifted.pix[sy as usize * sw as usize + sx as usize];
-                            row[offset] = pixel;
-                            any |= pixel != 0;
-                        }
-                    }
-                    if any {
-                        self.blend_row(y, xa, &row);
-                    }
+            let b = xf.bounds();
+            let area = IRect { x0: b.x0.max(0), y0: b.y0.max(0), x1: b.x1.min(self.w), y1: b.y1.min(self.h) };
+            let (sin, cos) = xf.rotation_sin_cos();
+            self.blend_sampled(area, |y, x0, row| {
+                for (o, x) in row.iter_mut().zip(x0..) {
+                    *o = xf
+                        .source_pixel_with_trig(sw, sh, x, y, sin, cos)
+                        .map_or(0, |(sx, sy)| lifted.pix[sy as usize * sw as usize + sx as usize]);
                 }
-            }
+            });
         }
         // The selection goes where the picture went (edit in place, so its version keeps counting up).
         if let Some(shapes) = &lifted.shapes {

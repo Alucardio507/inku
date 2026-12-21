@@ -7,7 +7,7 @@ use super::*;
 pub(super) type Span = (i32, i32, i32);
 
 /// A whole tile, in tile coordinates.
-const WHOLE_TILE: IRect = IRect { x0: 0, y0: 0, x1: TILE, y1: TILE };
+pub(super) const WHOLE_TILE: IRect = IRect { x0: 0, y0: 0, x1: TILE, y1: TILE };
 
 /// A tile's pixels to write. Shared ones (the undo copy, the renderer) are copied first, as
 /// `make_mut` does, unless every pixel is about to be written (`all_new`): then a fresh buffer,
@@ -17,6 +17,41 @@ fn writable(pix: &mut Arc<Vec<u32>>, all_new: bool) -> &mut [u32] {
         *pix = Arc::new(vec![0; TILE_PIX]);
     }
     Arc::make_mut(pix).as_mut_slice()
+}
+
+/// Canvas rows of pixels to write, one per row of a rectangle: (y, x0, x1), or none.
+pub(super) type Rows = Vec<Option<(i32, i32, i32)>>;
+
+/// The first `rows` of `spans` (canvas x, one per row of `rect`) clipped to `rect` and to a
+/// canvas of size `canvas`.
+pub(super) fn clip_spans(rect: IRect, spans: &[(i32, i32)], rows: usize, canvas: (i32, i32)) -> Rows {
+    (rect.y0..)
+        .zip(&spans[..rows.min(spans.len())])
+        .map(|(y, &(xa, xb))| {
+            let (xa, xb) = (xa.max(rect.x0).max(0), xb.min(rect.x1).min(canvas.0));
+            (y >= 0 && y < canvas.1 && xa < xb).then_some((y, xa, xb))
+        })
+        .collect()
+}
+
+/// What `rows` cover of each tile (by index, in order): the box in tile coordinates, and how many
+/// rows cover the tile's whole width (`TILE` of them: all its pixels are new). `each` is called
+/// for every row's part of every tile.
+pub(super) fn tile_parts(rows: &Rows, tw: i32, mut each: impl FnMut(usize, IRect)) -> std::collections::BTreeMap<usize, (IRect, i32)> {
+    let mut parts = std::collections::BTreeMap::new();
+    for &(y, xa, xb) in rows.iter().flatten() {
+        let (ty, ly) = (y / TILE, y % TILE);
+        for tx in xa / TILE..=(xb - 1) / TILE {
+            let ox = tx * TILE;
+            let local = IRect { x0: xa.max(ox) - ox, y0: ly, x1: xb.min(ox + TILE) - ox, y1: ly + 1 };
+            let idx = (ty * tw + tx) as usize;
+            each(idx, local);
+            let (bounds, full) = parts.entry(idx).or_insert((IRect::EMPTY, 0));
+            *bounds = bounds.union(local);
+            *full += i32::from(local.x0 == 0 && local.x1 == TILE);
+        }
+    }
+    parts
 }
 
 /// Premultiplied "source over destination" for one pixel.
@@ -62,58 +97,38 @@ impl Doc {
             self.paint_clipped(&spans, ink);
             return;
         }
-        let (tx0, tx1) = (xa / TILE, (xb - 1) / TILE);
-        let (ty0, ty1) = (ya / TILE, (yb - 1) / TILE);
-
         // Bookkeeping (creating tiles, undo copies) first, one tile at a time...
-        let mut jobs: Vec<(usize, IRect)> = Vec::new();
-        let mut area = 0usize;
-        for ty in ty0..=ty1 {
-            let oy = ty * TILE;
-            let (ly0, ly1) = (ya.max(oy) - oy, yb.min(oy + TILE) - oy);
-            for tx in tx0..=tx1 {
-                let ox = tx * TILE;
-                let (lx0, lx1) = (xa.max(ox) - ox, xb.min(ox + TILE) - ox);
-                if lx0 >= lx1 || ly0 >= ly1 {
-                    continue;
-                }
-                let local = IRect { x0: lx0, y0: ly0, x1: lx1, y1: ly1 };
-                let idx = (ty * self.tw + tx) as usize;
-                if existing_only && self.tiles[idx].is_none() {
-                    continue;
-                }
-                area += ((lx1 - lx0) * (ly1 - ly0)) as usize;
-                jobs.push((idx, local));
-            }
-        }
-        // Undo copies of existing tiles are made on all cores first (a huge dab over a drawn
-        // canvas would otherwise memcpy thousands of 256 KB tiles one after another)...
-        let idxs: Vec<usize> = jobs.iter().map(|j| j.0).collect();
-        self.prime_backups(&idxs);
+        let mut jobs = self.tiles_in(IRect { x0: xa, y0: ya, x1: xb, y1: yb });
+        jobs.retain(|&(idx, _)| !existing_only || self.tiles[idx].is_some());
         for &(idx, local) in &jobs {
             self.tile_for_write(idx, local);
         }
+        // ...then the pixels.
+        self.write_tiles(&jobs, |pix, backup, _, local| write_rows(Arc::make_mut(pix).as_mut_slice(), backup, local, ink));
+    }
 
-        // ...then the pixels. Each tile buffer is independent, so big fills run in parallel.
-        if jobs.len() >= 4 && area >= PARALLEL_MIN_PIXELS {
-            let mut work: Vec<(&mut [u32], &Backup, IRect)> = Vec::with_capacity(jobs.len());
-            let mut tiles = self.tiles.iter_mut().enumerate();
-            for (idx, local) in &jobs {
-                let slot = tiles.by_ref().find(|(i, _)| i == idx).map(|(_, s)| s);
-                if let Some(t) = slot.and_then(|s| s.as_deref_mut()) {
-                    let Tile { pix, backup, .. } = t;
-                    let backup: &Backup = backup;
-                    work.push((Arc::make_mut(pix).as_mut_slice(), backup, *local));
+    /// Runs `write` (its pixels, undo copy, index, part) on every tile of `jobs`: tile indices in
+    /// ascending order with the part written, each made ready by `tile_for_write`. On all cores
+    /// when there is much to write; a tile whose pixels are shared (with the undo, the renderer)
+    /// is best copied in there too (`make_mut`), 256 KB each.
+    pub(super) fn write_tiles(&mut self, jobs: &[(usize, IRect)], write: impl Fn(&mut Arc<Vec<u32>>, &Backup, usize, IRect) + Send + Sync) {
+        let area: usize = jobs.iter().map(|(_, r)| (r.x1 - r.x0) as usize * (r.y1 - r.y0) as usize).sum();
+        if jobs.len() < 4 || area < PARALLEL_MIN_PIXELS {
+            for &(idx, local) in jobs {
+                if let Some(t) = self.tiles[idx].as_deref_mut() {
+                    write(&mut t.pix, &t.backup, idx, local);
                 }
             }
-            par_each(&mut work, |(pix, backup, local)| write_rows(pix, backup, *local, ink));
-        } else {
-            for (idx, local) in &jobs {
-                if let Some(t) = self.tiles[*idx].as_deref_mut() {
-                    write_rows(Arc::make_mut(&mut t.pix).as_mut_slice(), &t.backup, *local, ink);
-                }
+            return;
+        }
+        let mut work: Vec<(&mut Tile, usize, IRect)> = Vec::with_capacity(jobs.len());
+        let mut tiles = self.tiles.iter_mut().enumerate();
+        for &(idx, local) in jobs {
+            if let Some(tile) = tiles.by_ref().find(|(i, _)| *i == idx).and_then(|(_, slot)| slot.as_deref_mut()) {
+                work.push((tile, idx, local));
             }
         }
+        par_each(&mut work, |(tile, idx, local)| write(&mut tile.pix, &tile.backup, *idx, *local));
     }
 
     /// Paints `ink` on `spans` (sorted by row), but only on selected pixels when there is a
@@ -179,29 +194,24 @@ impl Doc {
                 }
             }
             // 2. Bookkeeping, once per tile.
-            let hit: Vec<usize> = (0..local.len()).filter(|&k| local[k].x1 > local[k].x0).collect();
-            let tw = self.tw; // (a copy: the closure must not borrow `self` across the &mut calls below)
-            let idx_of = |k: usize| (ty * tw + tx0 + k as i32) as usize;
-            let idxs: Vec<usize> = hit.iter().map(|&k| idx_of(k)).collect();
-            self.prime_backups(&idxs);
-            for &k in &hit {
-                self.tile_for_write(idx_of(k), local[k]);
+            let jobs: Vec<(usize, IRect)> =
+                (0..).zip(&local).filter(|(_, r)| r.x1 > r.x0).map(|(k, r)| ((ty * self.tw + tx0 + k) as usize, *r)).collect();
+            for &(idx, local) in &jobs {
+                self.tile_for_write(idx, local);
             }
             // 3. The pixels.
-            for &(y, a, b) in band {
-                let base = ((y - oy) * TILE) as usize;
-                for tx in fdiv(a, TILE).max(tx0)..=fdiv(b - 1, TILE).min(tx1) {
-                    let ox = tx * TILE;
+            let tw = self.tw;
+            self.write_tiles(&jobs, |pix, backup, idx, _| {
+                let ox = idx as i32 % tw * TILE;
+                let pix = Arc::make_mut(pix).as_mut_slice();
+                for &(y, a, b) in band {
                     let (lx0, lx1) = (a.max(ox) - ox, b.min(ox + TILE) - ox);
-                    if lx0 >= lx1 {
-                        continue;
-                    }
-                    let idx = (ty * self.tw + tx) as usize;
-                    if let Some(tile) = self.tiles[idx].as_deref_mut() {
-                        paint_run(Arc::make_mut(&mut tile.pix).as_mut_slice(), &tile.backup, base + lx0 as usize..base + lx1 as usize, ink);
+                    if lx0 < lx1 {
+                        let base = (y - oy) * TILE;
+                        paint_run(pix, backup, (base + lx0) as usize..(base + lx1) as usize, ink);
                     }
                 }
-            }
+            });
         }
     }
 
@@ -224,8 +234,8 @@ impl Doc {
     }
 
     /// Paints `ink` on pixels x in [xa, xb) of row `y`, but only the selected ones when there is
-    /// a selection. Every drawing operation goes through here, so nothing can touch what is
-    /// outside the selection.
+    /// a selection: the plain version the tests compare the others against.
+    #[cfg(test)]
     pub(super) fn fill_span(&mut self, y: i32, xa: i32, xb: i32, ink: impl Into<Ink>) {
         let ink: Ink = ink.into();
         if !self.sel.is_active() {
@@ -242,6 +252,7 @@ impl Doc {
     }
 
     /// Paints `ink` on pixels x in [xa, xb) of row `y`, tile by tile.
+    #[cfg(test)]
     pub(super) fn fill_span_raw(&mut self, y: i32, xa: i32, xb: i32, ink: Ink) {
         let (xa, xb) = (xa.max(0), xb.min(self.w));
         if y < 0 || y >= self.h || xa >= xb {
@@ -259,73 +270,13 @@ impl Doc {
         }
     }
 
-    /// Can the flood fill spread to (x, y)? Same colour as where it started, and inside the
-    /// selection if there is one (what is outside is a wall).
-    pub(super) fn fillable(&self, x: i32, y: i32, target: u32) -> bool {
-        self.pixel_at(x, y) == target && (!self.sel.is_active() || self.sel.contains(x, y))
-    }
-
-    /// Flood fill (4-connected, exact colour match) from (x, y) with `ink`, as one undo step.
-    /// The brush has no anti-aliasing, so an exact match is the right test.
-    /// Returns true if anything changed (a history entry was made).
-    pub fn flood_fill(&mut self, x: i32, y: i32, ink: impl Into<Ink>) -> bool {
-        let ink: Ink = ink.into();
-        if self.in_stroke || x < 0 || y < 0 || x >= self.w || y >= self.h {
-            return false;
-        }
-        let target = self.pixel_at(x, y);
-        // Everything the fill reaches is `target`, so a translucent ink gives all of it the
-        // same new colour: work that out once and fill with it as a plain colour.
-        let v = ink.over(target);
-        if target == v || (self.sel.is_active() && !self.sel.contains(x, y)) {
-            return false;
-        }
-        self.begin_stroke();
-        let mut stack = vec![(x, y)];
-        while let Some((sx, sy)) = stack.pop() {
-            if !self.fillable(sx, sy, target) {
-                continue; // already filled through another seed
-            }
-            let mut x0 = sx;
-            while x0 > 0 && self.fillable(x0 - 1, sy, target) {
-                x0 -= 1;
-            }
-            let mut x1 = sx + 1;
-            while x1 < self.w && self.fillable(x1, sy, target) {
-                x1 += 1;
-            }
-            self.fill_span(sy, x0, x1, v);
-            // One seed per run of matching pixels in the rows above and below.
-            for ny in [sy - 1, sy + 1] {
-                if ny < 0 || ny >= self.h {
-                    continue;
-                }
-                let mut in_run = false;
-                for xx in x0..x1 {
-                    let m = self.fillable(xx, ny, target);
-                    if m && !in_run {
-                        stack.push((xx, ny));
-                    }
-                    in_run = m;
-                }
-            }
-        }
-        self.end_stroke()
-    }
-
-    /// Writes the pixels of one row, starting at x = `xa`, over what the canvas holds there
-    /// (premultiplied source-over).
-    pub(super) fn blend_row(&mut self, y: i32, xa: i32, row: &[u32]) {
-        self.put_row(y, xa, row, true);
-    }
-
     /// Replaces the pixels of one row, starting at x = `xa`, with `row` (premultiplied, no
     /// blending), but only the selected ones when there is a selection. This is how the blend
     /// tool writes its smear: every pixel gets its own value, and it can be undone like any
     /// other stroke.
     pub fn write_row(&mut self, y: i32, xa: i32, row: &[u32]) {
         if !self.sel.is_active() {
-            self.put_row(y, xa, row, false);
+            self.put_row(y, xa, row);
             return;
         }
         let xb = xa + row.len() as i32;
@@ -334,7 +285,7 @@ impl Doc {
         self.sel.runs(y, xa, xb, &mut |a, b| runs.push((a, b)));
         for &(a, b) in &runs {
             if a >= xa && b <= xb && a < b {
-                self.put_row(y, a, &row[(a - xa) as usize..(b - xa) as usize], false);
+                self.put_row(y, a, &row[(a - xa) as usize..(b - xa) as usize]);
             }
         }
         self.run_buf = runs;
@@ -360,15 +311,7 @@ impl Doc {
         if c.x0 >= c.x1 || c.y0 >= c.y1 {
             return;
         }
-        // (tile index, the part of the tile written, in tile coordinates), in index order.
-        let mut jobs: Vec<(usize, IRect)> = Vec::new();
-        for ty in c.y0 / TILE..=(c.y1 - 1) / TILE {
-            for tx in c.x0 / TILE..=(c.x1 - 1) / TILE {
-                let (ox, oy) = (tx * TILE, ty * TILE);
-                let local = IRect { x0: c.x0.max(ox) - ox, y0: c.y0.max(oy) - oy, x1: c.x1.min(ox + TILE) - ox, y1: c.y1.min(oy + TILE) - oy };
-                jobs.push(((ty * self.tw + tx) as usize, local));
-            }
-        }
+        let jobs = self.tiles_in(c);
         // (No undo copies first: the undo keeps each tile's own pixels, and the copy made
         // before writing, `make_mut` in `writable`, runs on all cores below.)
         for &(idx, local) in &jobs {
@@ -384,26 +327,7 @@ impl Doc {
                 pix[to..to + w].copy_from_slice(&px[from..from + w]);
             }
         };
-        let area = (c.x1 - c.x0) as usize * (c.y1 - c.y0) as usize;
-        if jobs.len() >= 4 && area >= PARALLEL_MIN_PIXELS {
-            // (`make_mut` in the workers too: a tile whose pixels the renderer still holds is
-            // copied before it is written, 256 KB each.)
-            let mut work: Vec<(&mut Arc<Vec<u32>>, usize, IRect)> = Vec::with_capacity(jobs.len());
-            let mut tiles = self.tiles.iter_mut().enumerate();
-            for &(idx, local) in &jobs {
-                let slot = tiles.by_ref().find(|(i, _)| *i == idx).map(|(_, s)| s);
-                if let Some(t) = slot.and_then(|s| s.as_deref_mut()) {
-                    work.push((&mut t.pix, idx, local));
-                }
-            }
-            par_each(&mut work, |(pix, idx, local)| copy(writable(pix, *local == WHOLE_TILE), *idx, *local));
-        } else {
-            for &(idx, local) in &jobs {
-                if let Some(t) = self.tiles[idx].as_deref_mut() {
-                    copy(writable(&mut t.pix, local == WHOLE_TILE), idx, local);
-                }
-            }
-        }
+        self.write_tiles(&jobs, |pix, _, idx, local| copy(writable(pix, local == WHOLE_TILE), idx, local));
     }
 
     /// `write_row` for one span per row of `rect`: row `ry` (from `rect.y0`) writes canvas x
@@ -416,14 +340,7 @@ impl Doc {
         if bw == 0 || px.len() < bw * bh {
             return;
         }
-        let (w, h) = (self.w, self.h);
-        let clip = |ry: usize| {
-            let y = rect.y0 + ry as i32;
-            let (xa, xb) = spans[ry];
-            let (xa, xb) = (xa.max(rect.x0).max(0), xb.min(rect.x1).min(w));
-            (y >= 0 && y < h && xa < xb).then_some((y, xa, xb))
-        };
-        let rows: Vec<Option<(i32, i32, i32)>> = (0..bh).map(clip).collect();
+        let rows = clip_spans(rect, spans, bh, (self.w, self.h));
         if self.sel.is_active() {
             for (ry, row) in rows.iter().enumerate() {
                 if let Some((y, xa, xb)) = *row {
@@ -439,21 +356,8 @@ impl Doc {
         // revision for the whole call.
         // (With the rows that cover the tile's whole width: all of them, and the tile's pixels
         // are all new.)
-        let mut parts: std::collections::BTreeMap<usize, (IRect, i32)> = std::collections::BTreeMap::new();
-        let mut area = 0usize;
         let revision = bump_pixel_gen();
-        for &(y, xa, xb) in rows.iter().flatten() {
-            let (ty, ly) = (y / TILE, y % TILE);
-            area += (xb - xa) as usize;
-            for tx in xa / TILE..=(xb - 1) / TILE {
-                let ox = tx * TILE;
-                let local = IRect { x0: xa.max(ox) - ox, y0: ly, x1: xb.min(ox + TILE) - ox, y1: ly + 1 };
-                let idx = (ty * self.tw + tx) as usize;
-                mark_render_as(&mut self.render, self.tw, self.th, idx, local, revision);
-                let full = i32::from(local.x0 == 0 && local.x1 == TILE);
-                parts.entry(idx).and_modify(|(r, n)| (*r, *n) = (r.union(local), *n + full)).or_insert((local, full));
-            }
-        }
+        let parts = tile_parts(&rows, self.tw, |idx, local| mark_render_as(&mut self.render, self.tw, self.th, idx, local, revision));
         let whole: std::collections::HashSet<usize> = parts.iter().filter(|(_, (_, n))| *n == TILE).map(|(&idx, _)| idx).collect();
         let jobs: Vec<(usize, IRect)> = parts.into_iter().map(|(idx, (r, _))| (idx, r)).collect();
         // (As `write_rect`: the copies before writing run on all cores below; a whole tile
@@ -477,28 +381,11 @@ impl Doc {
                 pix[to..to + w].copy_from_slice(&px[from..from + w]);
             }
         };
-        if jobs.len() >= 4 && area >= PARALLEL_MIN_PIXELS {
-            let mut work: Vec<(&mut Arc<Vec<u32>>, usize, IRect)> = Vec::with_capacity(jobs.len());
-            let mut tiles = self.tiles.iter_mut().enumerate();
-            for &(idx, local) in &jobs {
-                let slot = tiles.by_ref().find(|(i, _)| *i == idx).map(|(_, s)| s);
-                if let Some(t) = slot.and_then(|s| s.as_deref_mut()) {
-                    work.push((&mut t.pix, idx, local));
-                }
-            }
-            par_each(&mut work, |(pix, idx, local)| copy(writable(pix, whole.contains(idx)), *idx, *local));
-        } else {
-            for &(idx, local) in &jobs {
-                if let Some(t) = self.tiles[idx].as_deref_mut() {
-                    copy(writable(&mut t.pix, whole.contains(&idx)), idx, local);
-                }
-            }
-        }
+        self.write_tiles(&jobs, |pix, _, idx, local| copy(writable(pix, whole.contains(&idx)), idx, local));
     }
 
-    /// `blend_row` / `write_row` without the selection: source-over when `over_existing`,
-    /// otherwise a plain copy, tile by tile.
-    pub(super) fn put_row(&mut self, y: i32, xa: i32, row: &[u32], over_existing: bool) {
+    /// `write_row` without the selection, tile by tile.
+    pub(super) fn put_row(&mut self, y: i32, xa: i32, row: &[u32]) {
         let xb = xa + row.len() as i32;
         if row.is_empty() || y < 0 || y >= self.h || xa < 0 || xb > self.w {
             return;
@@ -512,14 +399,7 @@ impl Doc {
             let idx = (ty * self.tw + tx) as usize;
             let tile = self.tile_for_write(idx, IRect { x0: lx0, y0: ly, x1: lx1, y1: ly + 1 });
             let base = (ly * TILE) as usize;
-            let dst = &mut Arc::make_mut(&mut tile.pix)[base + lx0 as usize..base + lx1 as usize];
-            if over_existing {
-                for (d, &s) in dst.iter_mut().zip(src) {
-                    *d = over(s, *d);
-                }
-            } else {
-                dst.copy_from_slice(src);
-            }
+            Arc::make_mut(&mut tile.pix)[base + lx0 as usize..base + lx1 as usize].copy_from_slice(src);
         }
     }
 }

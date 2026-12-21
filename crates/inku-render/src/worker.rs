@@ -183,6 +183,24 @@ pub(super) fn build_tiles(jobs: &[Job]) -> Vec<Vec<u32>> {
     tiles
 }
 
+/// The pictures of the jobs that need one built here: canvas-edge tiles (their outside repeats the
+/// edge pixels) and merged ones. Interior tiles' go together straight in the GPU's upload memory.
+pub(super) fn edge_pictures(jobs: &[Job]) -> Vec<Option<Vec<u32>>> {
+    jobs.iter().map(|job| (job.on_border() || job.window().is_none()).then(|| job.picture())).collect()
+}
+
+/// What the GPU reduces for each job: its `edge_pictures` picture, else its window.
+pub(super) fn tile_sources<'a>(jobs: &'a [Job], edges: &'a [Option<Vec<u32>>]) -> Vec<inku_mip::TileSource<'a>> {
+    jobs.iter()
+        .zip(edges)
+        .map(|(job, edge)| match (edge, job.window()) {
+            (Some(p), _) => inku_mip::TileSource::Pixels(p),
+            (None, Some(window)) => inku_mip::TileSource::Window(window),
+            (None, None) => unreachable!("a job without a window has its picture built"),
+        })
+        .collect()
+}
+
 /// The reduced tiles, and whether the GPU produced them (false = CPU kernel, either because the
 /// GPU path is off for this view or because it declined/failed this batch).
 pub(super) fn build_tiles_inner(jobs: &[Job]) -> (Vec<Vec<u32>>, bool) {
@@ -190,19 +208,8 @@ pub(super) fn build_tiles_inner(jobs: &[Job]) -> (Vec<Vec<u32>>, bool) {
     let factor = first.key.mip_factor.max(1) as usize;
     let smooth = first.key.smooth;
     if smooth && first.key.gpu_mips && factor > 1 {
-        // Interior tiles' pictures are put together straight in the GPU's upload memory; only
-        // canvas-edge tiles (their outside repeats the edge pixels) are built here first.
-        let edges: Vec<Option<Vec<u32>>> =
-            jobs.iter().map(|job| (job.on_border() || job.window().is_none()).then(|| job.picture())).collect();
-        let inputs: Vec<inku_mip::TileSource> = jobs
-            .iter()
-            .zip(&edges)
-            .map(|(job, edge)| match (edge, job.window()) {
-                (Some(p), _) => inku_mip::TileSource::Pixels(p),
-                (None, Some(window)) => inku_mip::TileSource::Window(window),
-                (None, None) => unreachable!("a projection job's picture is built"),
-            })
-            .collect();
+        let edges = edge_pictures(jobs);
+        let inputs = tile_sources(jobs, &edges);
         if let Some(outputs) = inku_mip::lanczos3_downsample_tiles(&inputs, factor as u32)
             && outputs.len() == jobs.len() {
                 return (outputs, true);

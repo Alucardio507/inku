@@ -41,6 +41,13 @@ pub type Detached = Box<dyn FnOnce(&mut dyn inku_doc::PixelSink) + Send>;
 /// rectangles to `visit` in submit order (`collect(All)`).
 pub(crate) type Visits = Box<dyn FnOnce(&mut dyn FnMut(&IRect, &[u32], &[u32])) + Send>;
 
+/// What decodes one submit's mapped bytes and hands its rectangles to a `Visits`' `visit`.
+pub(crate) type Home<P> = Box<dyn Fn(&[u8], &P, &mut dyn FnMut(&IRect, &[u32], &[u32])) -> Result<(), ()> + Send>;
+
+fn lost(what: &str) {
+    inku_diag::log::warn(format!("GPU {what} results were lost; part of this stroke may be missing"));
+}
+
 /// How hard [`GpuBrushEngine::collect`] works to bring finished brush results home.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Collect {
@@ -128,6 +135,37 @@ impl<P> Readbacks<P> {
     pub(crate) fn take_held(&mut self) -> Option<Held<P>> {
         let held = self.held.as_mut().filter(|h| !h.is_empty())?;
         Some(Held { entries: std::mem::take(held), back: self.back.0.clone() })
+    }
+
+    /// The stroke ended: everything held and in flight is taken out, to be waited for and visited
+    /// elsewhere, each submit through `home`. `what` names the results in the log if they are lost.
+    pub(crate) fn detach(&mut self, context: &std::sync::Arc<inku_gpu::GpuContext>, what: &'static str, home: Home<P>) -> Visits
+    where
+        P: Send + 'static,
+    {
+        let context = context.clone();
+        let held = self.take_held();
+        let mut readbacks = std::mem::replace(self, Readbacks::new(self.label));
+        readbacks.set_hold(false);
+        Box::new(move |visit| {
+            let held_ok = held.is_none_or(|h| h.apply(|view, info| home(view, info, visit)).is_ok());
+            if !held_ok || readbacks.collect(&context, Collect::All, |view, info| home(view, info, visit)).is_err() {
+                lost(what);
+            }
+        })
+    }
+
+    /// The results held since the last call, to be visited on any thread (as `detach`'s).
+    pub(crate) fn held_visits(&mut self, what: &'static str, home: Home<P>) -> Option<Visits>
+    where
+        P: Send + 'static,
+    {
+        let held = self.take_held()?;
+        Some(Box::new(move |visit| {
+            if held.apply(|view, info| home(view, info, visit)).is_err() {
+                lost(what);
+            }
+        }))
     }
 
     /// Submits in flight, i.e. results not handed over yet.

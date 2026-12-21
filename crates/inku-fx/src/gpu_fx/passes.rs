@@ -109,15 +109,25 @@ pub(super) fn read_back(context: &GpuContext, mut encoder: wgpu::CommandEncoder,
     context.submit_with("fx read back", format!("{} MB", bytes >> 20), [encoder.finish()]);
     IN_FLIGHT.with_borrow_mut(std::collections::VecDeque::clear); // (all finished, below)
     let slice = readback.slice(..bytes);
-    let (tx, rx) = mpsc::sync_channel(1);
-    slice.map_async(wgpu::MapMode::Read, move |result| {
-        let _ = tx.send(result);
-    });
-    if !context.wait(None, None) {
-        return None;
-    }
-    rx.recv_timeout(std::time::Duration::from_secs(1)).ok()?.ok()?;
+    context.map(slice, wgpu::MapMode::Read)?;
     Some(readback)
+}
+
+/// A pass's input picture (`Io::load` fills it) and its result (`Io::finish` takes it).
+pub(super) fn pictures(device: &wgpu::Device, bytes: u64) -> (wgpu::Buffer, wgpu::Buffer) {
+    let storage = wgpu::BufferUsages::STORAGE;
+    (
+        buffer(device, "inku fx source", bytes, storage | wgpu::BufferUsages::COPY_DST),
+        buffer(device, "inku fx result", bytes, storage | wgpu::BufferUsages::COPY_SRC),
+    )
+}
+
+/// `data` in a storage buffer (never an empty one: a binding needs a size).
+pub(super) fn table<T: Pod>(context: &GpuContext, label: &str, data: &[T]) -> wgpu::Buffer {
+    let size = (data.len().max(1) * std::mem::size_of::<T>()) as u64;
+    let out = buffer(&context.device, label, size, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
+    context.queue.write_buffer(&out, 0, bytemuck::cast_slice(data));
+    out
 }
 
 /// Everything a blur chain needs on the device: two float pictures (16 bytes per pixel each).
@@ -186,7 +196,6 @@ impl<'a> BlurChain<'a> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn run_blur(
     context: &GpuContext,
     pl: &Pipelines,
@@ -256,7 +265,6 @@ pub(super) fn run_point(
     io.finish(context, encoder, &pixels, pixel_bytes)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn run_neigh(
     context: &GpuContext,
     pl: &Pipelines,
@@ -329,8 +337,7 @@ pub(super) fn run_gather(
     }
     let device = &context.device;
     let storage = wgpu::BufferUsages::STORAGE;
-    let source = buffer(device, "inku fx source", pixel_bytes, storage | wgpu::BufferUsages::COPY_DST);
-    let result = buffer(device, "inku fx result", pixel_bytes, storage | wgpu::BufferUsages::COPY_SRC);
+    let (source, result) = pictures(device, pixel_bytes);
     let flat: Vec<f32> = table.iter().flat_map(|&(a, b)| [a, b]).collect();
     let table_buf = buffer(device, "inku fx gather table", (flat.len().max(2) * 4) as u64, storage | wgpu::BufferUsages::COPY_DST);
     if !flat.is_empty() {
@@ -366,13 +373,8 @@ pub(super) fn run_sort(context: &GpuContext, pl: &Pipelines, w: usize, h: usize,
     };
     let lines: Vec<[u32; 4]> = layout.lines.iter().map(|&(start, len)| [start, len, 0, 0]).collect();
     let device = &context.device;
-    let storage = wgpu::BufferUsages::STORAGE;
-    let source = buffer(device, "inku fx source", bytes, storage | wgpu::BufferUsages::COPY_DST);
-    let result = buffer(device, "inku fx result", bytes, storage | wgpu::BufferUsages::COPY_SRC);
-    let offsets = buffer(device, "inku fx line offsets", (layout.offsets.len().max(1) * 4) as u64, storage | wgpu::BufferUsages::COPY_DST);
-    let line_buf = buffer(device, "inku fx lines", (lines.len().max(1) * 16) as u64, storage | wgpu::BufferUsages::COPY_DST);
-    context.queue.write_buffer(&offsets, 0, bytemuck::cast_slice(&layout.offsets));
-    context.queue.write_buffer(&line_buf, 0, bytemuck::cast_slice(&lines));
+    let (source, result) = pictures(device, bytes);
+    let (offsets, line_buf) = (table(context, "inku fx line offsets", &layout.offsets), table(context, "inku fx lines", &lines));
     let pipeline = pl.sort.as_ref()?;
     let params = uniform(context, "inku fx sort params", bytemuck::bytes_of(&so));
     let group = bind(context, pipeline, &[&source, &result, &params, &offsets, &line_buf]);
@@ -406,11 +408,8 @@ pub(super) fn run_dither(context: &GpuContext, pl: &Pipelines, w: usize, h: usiz
         f: [plan.strength, plan.spread, 0.0, 0.0],
     };
     let device = &context.device;
-    let storage = wgpu::BufferUsages::STORAGE;
-    let source = buffer(device, "inku fx source", bytes, storage | wgpu::BufferUsages::COPY_DST);
-    let result = buffer(device, "inku fx result", bytes, storage | wgpu::BufferUsages::COPY_SRC);
-    let table = buffer(device, "inku fx dither tables", tab.len() as u64 * 4, storage | wgpu::BufferUsages::COPY_DST);
-    context.queue.write_buffer(&table, 0, bytemuck::cast_slice(&tab));
+    let (source, result) = pictures(device, bytes);
+    let table = table(context, "inku fx dither tables", &tab);
     let params = uniform(context, "inku fx dither params", bytemuck::bytes_of(&dt));
     let group = bind(context, &pl.dither, &[&source, &result, &params, &table]);
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku fx dither encoder") });
@@ -432,11 +431,9 @@ pub(super) fn run_ascii(context: &GpuContext, pl: &Pipelines, w: usize, h: usize
     ];
     let device = &context.device;
     let storage = wgpu::BufferUsages::STORAGE;
-    let source = buffer(device, "inku fx source", bytes, storage | wgpu::BufferUsages::COPY_DST);
-    let result = buffer(device, "inku fx result", bytes, storage | wgpu::BufferUsages::COPY_SRC);
+    let (source, result) = pictures(device, bytes);
     let cells = buffer(device, "inku fx ascii cells", (cols * rows) as u64 * 4, storage);
-    let table = buffer(device, "inku fx ascii tables", plan.table.len() as u64 * 4, storage | wgpu::BufferUsages::COPY_DST);
-    context.queue.write_buffer(&table, 0, bytemuck::cast_slice(&plan.table));
+    let table = table(context, "inku fx ascii tables", &plan.table);
     let params = uniform(context, "inku fx ascii params", bytemuck::cast_slice(&us));
     let first = bind(context, &pl.ascii_cells, &[&source, &cells, &params]);
     let second = bind(context, &pl.ascii_draw, &[&source, &result, &cells, &params, &table]);
@@ -447,7 +444,6 @@ pub(super) fn run_ascii(context: &GpuContext, pl: &Pipelines, w: usize, h: usize
     io.finish(context, encoder, &result, bytes)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn run_erosion(
     context: &GpuContext,
     pl: &Pipelines,
@@ -525,13 +521,8 @@ pub(super) fn run_gravity(context: &GpuContext, pl: &Pipelines, w: usize, h: usi
         })
         .collect();
     let device = &context.device;
-    let storage = wgpu::BufferUsages::STORAGE;
-    let source = buffer(device, "inku fx source", bytes, storage | wgpu::BufferUsages::COPY_DST);
-    let result = buffer(device, "inku fx result", bytes, storage | wgpu::BufferUsages::COPY_SRC);
-    let offsets = buffer(device, "inku fx line offsets", (layout.offsets.len().max(1) * 4) as u64, storage | wgpu::BufferUsages::COPY_DST);
-    let line_buf = buffer(device, "inku fx lines", (lines.len().max(1) * 16) as u64, storage | wgpu::BufferUsages::COPY_DST);
-    context.queue.write_buffer(&offsets, 0, bytemuck::cast_slice(&layout.offsets));
-    context.queue.write_buffer(&line_buf, 0, bytemuck::cast_slice(&lines));
+    let (source, result) = pictures(device, bytes);
+    let (offsets, line_buf) = (table(context, "inku fx line offsets", &layout.offsets), table(context, "inku fx lines", &lines));
     let params = uniform(context, "inku fx gravity params", bytemuck::bytes_of(&gv));
     let group = bind(context, &pl.gravity, &[&source, &result, &params, &offsets, &line_buf]);
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku fx gravity encoder") });
@@ -546,8 +537,7 @@ pub(super) fn run_map(context: &GpuContext, pl: &Pipelines, w: usize, h: usize, 
     let bytes = count as u64 * 4;
     let device = &context.device;
     let storage = wgpu::BufferUsages::STORAGE;
-    let source = buffer(device, "inku fx source", bytes, storage | wgpu::BufferUsages::COPY_DST);
-    let result = buffer(device, "inku fx result", bytes, storage | wgpu::BufferUsages::COPY_SRC);
+    let (source, result) = pictures(device, bytes);
     let map = |label: &str| buffer(device, label, bytes, storage | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST);
     let (a, b, c, tmp) = (map("inku fx map A"), map("inku fx map B"), map("inku fx map C"), map("inku fx map tmp"));
     let mut keep: Vec<(wgpu::Buffer, wgpu::BindGroup)> = Vec::new();
@@ -556,8 +546,7 @@ pub(super) fn run_map(context: &GpuContext, pl: &Pipelines, w: usize, h: usize, 
     let groups = grid(count, 256);
     let head = |mode: u32| [w as u32, h as u32, count as u32, mode];
     let over255: Vec<f32> = (0..=510).map(|i| i as f32 / 255.0).collect();
-    let table = buffer(device, "inku fx map table", over255.len() as u64 * 4, storage | wgpu::BufferUsages::COPY_DST);
-    context.queue.write_buffer(&table, 0, bytemuck::cast_slice(&over255));
+    let table = table(context, "inku fx map table", &over255);
     {
         let params = uniform(context, "inku fx map params", bytemuck::bytes_of(&MapParams { head: head(plan.source), g: [0; 4], f0: [0.0; 4], f1: [0.0; 4], f2: [0.0; 4] }));
         let group = bind(context, &pl.map_from_px, &[&source, &a, &params, &table]);

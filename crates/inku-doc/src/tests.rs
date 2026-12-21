@@ -1530,3 +1530,45 @@ fn writes_shown_mid_stroke_end_like_writes_here() {
     assert!(here.redo() && elsewhere.redo());
     assert_eq!(elsewhere.read_pixels(), here.read_pixels());
 }
+
+/// A lasso lifted and put down again, moved and rotated, on a canvas big enough for every core:
+/// each pixel is what the transform says, blended over what stayed.
+#[test]
+fn a_big_transform_matches_its_pixels_one_by_one() {
+    let (w, h) = (1500, 1400);
+    let at = |x: i32, y: i32| pixel((x % 251) as u8, (y % 241) as u8, 40, if (x / 40 + y / 60) % 3 == 0 { 0 } else { 255 });
+    for turn in [0.0, 0.4] {
+        let mut d = Doc::new(w, h);
+        d.begin_stroke();
+        for y in 0..h {
+            let row: Vec<u32> = (0..w).map(|x| if at(x, y).to_ne_bytes()[3] == 0 { 0 } else { at(x, y) }).collect();
+            d.write_row(y, 0, &row);
+        }
+        d.end_stroke();
+        let before = d.read_pixels().2;
+        assert!(d.add_lasso(&[(30.0, 20.0), (1450.0, 90.0), (1300.0, 1380.0), (700.0, 600.0), (60.0, 1300.0)]));
+        let sel = d.sel.clone();
+        let lifted = d.lift().ok().unwrap();
+        let (b, (sw, sh)) = (lifted.bounds, lifted.size());
+        let hole = d.read_pixels().2;
+        for (i, (&was, &is)) in before.iter().zip(&hole).enumerate() {
+            let (x, y) = (i as i32 % w, i as i32 / w);
+            let inside = sel.contains(x, y);
+            assert_eq!(is, if inside { 0 } else { was }, "hole at {x},{y}");
+            if x >= b.x0 && x < b.x1 && y >= b.y0 && y < b.y1 {
+                assert_eq!(lifted.pix[((y - b.y0) * sw + x - b.x0) as usize], if inside { was } else { 0 }, "lifted at {x},{y}");
+            }
+        }
+        let xf = Xf::of_bounds(b).moved(37, -11).rotated_by(turn);
+        let pix = lifted.pix.clone();
+        let (sin, cos) = xf.rotation_sin_cos();
+        assert!(d.commit_lifted(lifted, xf));
+        for (i, (&under, &is)) in hole.iter().zip(&d.read_pixels().2).enumerate() {
+            let (x, y) = (i as i32 % w, i as i32 / w);
+            let from = xf.source_pixel_with_trig(sw, sh, x, y, sin, cos).map_or(0, |(sx, sy)| pix[(sy * sw + sx) as usize]);
+            assert_eq!(is, crate::paint::over(from, under), "turned {turn}, at {x},{y}");
+        }
+        assert!(d.undo());
+        assert!(d.read_pixels().2 == before, "undo");
+    }
+}

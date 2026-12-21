@@ -92,7 +92,6 @@ impl InkCanvas {
 
     /// `effect_begin`, and with `together` on every picked layer if this one is picked: a copy
     /// of each one's pixels (by layer id, this one first). `None` if any of them cannot take it.
-    #[allow(clippy::type_complexity)]
     pub fn effect_begin_layers(&self, layer_id: u64, together: bool) -> Option<(usize, usize, Vec<(u64, Vec<u32>)>)> {
         let mut st = self.state();
         if st.effect_active {

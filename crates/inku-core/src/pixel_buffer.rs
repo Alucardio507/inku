@@ -41,11 +41,6 @@ pub enum ColorSpace {
     Srgb,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StorageType {
-    U8,
-}
-
 /// Owned 8-bit pixel data with an explicit row stride and interpretation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PixelBuffer {
@@ -55,7 +50,6 @@ pub struct PixelBuffer {
     layout: PixelLayout,
     alpha: AlphaMode,
     color_space: ColorSpace,
-    storage: StorageType,
     data: Vec<u8>,
 }
 
@@ -90,7 +84,7 @@ impl PixelBuffer {
         if has_alpha == (alpha == AlphaMode::Opaque) {
             return Err("pixel buffer alpha mode does not match its channel layout".into());
         }
-        Ok(Self { width, height, stride, layout, alpha, color_space, storage: StorageType::U8, data })
+        Ok(Self { width, height, stride, layout, alpha, color_space, data })
     }
 
     pub const fn width(&self) -> u32 { self.width }
@@ -99,9 +93,7 @@ impl PixelBuffer {
     pub const fn layout(&self) -> PixelLayout { self.layout }
     pub const fn alpha_mode(&self) -> AlphaMode { self.alpha }
     pub const fn color_space(&self) -> ColorSpace { self.color_space }
-    pub const fn storage_type(&self) -> StorageType { self.storage }
     pub fn data(&self) -> &[u8] { &self.data }
-    pub fn data_mut(&mut self) -> &mut [u8] { &mut self.data }
 
     /// Full row including padding bytes.
     pub fn row(&self, y: u32) -> Option<&[u8]> {
@@ -114,11 +106,6 @@ impl PixelBuffer {
     pub fn pixel_row(&self, y: u32) -> Option<&[u8]> {
         let row = self.row(y)?;
         Some(&row[..self.width as usize * self.layout.channels()])
-    }
-
-    /// Checked number of bytes needed for the same dimensions/layout at `stride`.
-    pub fn required_bytes(height: u32, stride: usize) -> Option<usize> {
-        stride.checked_mul(usize::try_from(height).ok()?)
     }
 }
 
@@ -136,7 +123,6 @@ mod tests {
         assert_eq!(buffer.stride(), 12);
         assert_eq!(buffer.pixel_row(1).unwrap(), &[9, 10, 11, 12, 13, 14, 15, 16]);
         assert_eq!(buffer.row(1).unwrap().len(), 12);
-        assert_eq!(buffer.storage_type(), StorageType::U8);
     }
 
     #[test]
@@ -145,11 +131,5 @@ mod tests {
         assert!(PixelBuffer::from_u8(2, 2, 8, PixelLayout::Rgba8, AlphaMode::Straight, ColorSpace::Unspecified, vec![0; 15]).is_err());
         assert!(PixelBuffer::from_u8(2, 1, 8, PixelLayout::Rgba8, AlphaMode::Opaque, ColorSpace::Unspecified, vec![0; 8]).is_err());
         assert!(PixelBuffer::from_u8(2, 1, 6, PixelLayout::Rgb8, AlphaMode::Straight, ColorSpace::Unspecified, vec![0; 6]).is_err());
-    }
-
-    #[test]
-    fn size_arithmetic_is_checked() {
-        assert_eq!(PixelBuffer::required_bytes(3, 12), Some(36));
-        assert_eq!(PixelBuffer::required_bytes(u32::MAX, usize::MAX), None);
     }
 }

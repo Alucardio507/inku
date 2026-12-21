@@ -25,6 +25,71 @@ pub(super) struct Want {
     pub(super) revision: u64,
 }
 
+/// What a pass over the view found missing or out of date.
+#[derive(Default)]
+pub(super) struct Wants {
+    /// Everything in or next to the view, kept by the trim (`None`: no trim this pass).
+    pub(super) visible: Option<HashSet<TileKey>>,
+    /// Everything that should exist eventually (so queued work that is still wanted stays).
+    pub(super) wanted: HashMap<TileKey, u64>,
+    /// In-view tiles that are drawn from another level (or not at all) until theirs is built.
+    pub(super) required: HashSet<TileKey>,
+    /// Edited, in view: must follow the pen.
+    pub(super) refresh: Vec<Want>,
+    /// In view, nothing at all to show.
+    pub(super) cold: Vec<Want>,
+    /// In view, shown from another level meanwhile.
+    pub(super) urgent: Vec<Want>,
+    /// The ring around the view, the neighbouring level and the stand-ins.
+    pub(super) background: Vec<Want>,
+}
+
+impl Wants {
+    /// `want`'s picture is not there: how soon it has to be.
+    pub(super) fn build(&mut self, cache: &TileTextureCache, want: Want, in_view: bool) {
+        // Was this level's picture of the tile on screen a moment ago? Only then is it
+        // "the previous picture" a deferred refresh may keep showing. A picture this
+        // level kept from an earlier visit can be many edits old (from before an
+        // effect, or an earlier preview of it): shown next to current tiles it put
+        // old content back on the canvas, as if the picture repeated.
+        let on_screen = cache.textures.get(&want.key).is_some_and(|entry| entry.used >= cache.walk_tick);
+        if !in_view {
+            // Built (or brought up to date) in the background, so a pan or zoom finds current
+            // pictures instead of old ones.
+            self.wanted.insert(want.key, want.revision);
+            self.background.push(want);
+        } else if on_screen {
+            self.refresh.push(want);
+        } else if cache.has_fallback(&want.key, want.revision) {
+            self.wanted.insert(want.key, want.revision);
+            self.required.insert(want.key);
+            self.urgent.push(want);
+        } else {
+            self.cold.push(want);
+        }
+    }
+
+    /// The tile of `want` at the level the zoom is heading for (`key`), built ahead.
+    pub(super) fn prefetch(&mut self, cache: &TileTextureCache, want: Want, key: TileKey) {
+        if let Some(keys) = self.visible.as_mut() {
+            keys.insert(key);
+        }
+        if !cache.is_current(&key, want.revision) {
+            self.wanted.insert(key, want.revision);
+            self.background.push(Want { key, ..want });
+        }
+    }
+}
+
+/// The tiles `view` (x0, y0, x1, y1, inclusive) with `ring` more around them, on the grid.
+pub(super) fn with_ring(view: (i32, i32, i32, i32), ring: i32, grid: (i32, i32)) -> (i32, i32, i32, i32) {
+    let (x0, y0, x1, y1) = view;
+    if x0 > x1 || y0 > y1 {
+        return view; // (nothing in view)
+    }
+    ((x0 - ring).max(0), (y0 - ring).max(0), (x1 + ring).min(grid.0 - 1), (y1 + ring).min(grid.1 - 1))
+}
+
 pub(super) fn key_bytes(key: &TileKey) -> usize {
     let side = doc::BUF as usize / key.mip_factor.max(1) as usize;
     side * side * 4
@@ -147,6 +212,54 @@ impl TileTextureCache {
         busy
     }
 
+    /// Is this revision of the tile's picture at this level there (shown or about to be)?
+    pub(super) fn is_current(&self, key: &TileKey, revision: u64) -> bool {
+        self.textures.get(key).is_some_and(|entry| entry.revision == revision)
+            || self.prepared.get(key).is_some_and(|entry| entry.revision == revision)
+    }
+
+    /// The tile (`tx`, `ty`) of a layer (or group) at the shown level; None off the grid.
+    pub(super) fn shown_key(&self, stack: &LayerStack, layer_index: usize, tx: i32, ty: i32) -> Option<TileKey> {
+        let layer_id = match group_of_index(layer_index) {
+            Some(k) => group_layer_id(k),
+            None => stack.layer_id(layer_index)?,
+        };
+        let (tw, th) = stack.tile_grid();
+        if tx < 0 || ty < 0 || tx >= tw || ty >= th {
+            return None;
+        }
+        Some(TileKey {
+            document_id: stack.document_id(),
+            layer_id,
+            tile_index: (ty * tw + tx) as usize,
+            mip_factor: self.mip_factor.max(1),
+            smooth: self.smooth,
+            gpu_mips: self.gpu_mips,
+        })
+    }
+
+    /// Prefetching only runs once the content has held still for a pass; if it was held back,
+    /// look again on the next draw (`deferred`: the signature is dropped at the end of the pass).
+    /// The stand-ins of the whole document (not only the view and its ring) are found in the same
+    /// quiet moments, and go first (cheap and valuable): they are what a tile falls back on when
+    /// the zoom outruns its level. Returns (quiet, deferred, stand-ins still missing).
+    pub(super) fn hold_background(&mut self, stack: &LayerStack, signature: &VisibleSignature, wants: &mut Wants) -> (bool, bool, bool) {
+        let quiet = self.last_stamp == Some(signature.composite_stamp);
+        self.last_stamp = Some(signature.composite_stamp);
+        let scan_stamp = (signature.composite_stamp, stack.render_structure_stamp(), signature.smooth);
+        let standins_stale = !self.worker.failed && self.standin_scan != Some(scan_stamp);
+        let deferred = !quiet && (!wants.background.is_empty() || standins_stale);
+        let mut standins = Vec::new();
+        let mut busy = false;
+        if !quiet {
+            wants.background.clear();
+        } else if standins_stale {
+            busy = self.collect_standins(stack, signature.smooth, scan_stamp, &mut wants.wanted, &mut standins);
+        }
+        wants.background.splice(0..0, standins);
+        (quiet, deferred, busy)
+    }
+
     /// Prepare all visible tiles for the upcoming draw. Returns false only if the visible set
     /// exceeds the byte budget even after mip selection; the caller then uses its cached viewport
     /// compositor. Texture bytes stay within a 1,024-full-tile payload budget and the scene keeps
@@ -231,24 +344,10 @@ impl TileTextureCache {
         let bytes_per_tile = side.saturating_mul(side).saturating_mul(4);
         let max_visible_tiles = (MAX_TILE_CACHE_BYTES / bytes_per_tile.max(1)).min(MAX_VISIBLE_TILE_NODES);
 
-        let (grid_w, grid_h) = stack.tile_grid();
-        let has_view = tx0 <= tx1 && ty0 <= ty1;
-        let (rx0, ry0, rx1, ry1) = if has_view {
-            ((tx0 - ring).max(0), (ty0 - ring).max(0), (tx1 + ring).min(grid_w - 1), (ty1 + ring).min(grid_h - 1))
-        } else {
-            (tx0, ty0, tx1, ty1)
-        };
+        let (rx0, ry0, rx1, ry1) = with_ring((tx0, ty0, tx1, ty1), ring, stack.tile_grid());
         let ahead_gpu = prefetch_mip != 0 && self.gpu_flag(smooth, prefetch_mip);
 
-        let mut visible = prune_view_cache.then(HashSet::default);
-        // Everything that should exist eventually (so queued work that is still wanted stays).
-        let mut wanted: HashMap<TileKey, u64> = HashMap::default();
-        // In-view tiles that are drawn from another level (or not at all) until theirs is built.
-        let mut required_set: HashSet<TileKey> = HashSet::default();
-        let mut refresh: Vec<Want> = Vec::new(); // edited, in view: must follow the pen
-        let mut cold: Vec<Want> = Vec::new(); // in view, nothing at all to show
-        let mut urgent_wants: Vec<Want> = Vec::new(); // in view, shown from another level meanwhile
-        let mut background_wants: Vec<Want> = Vec::new(); // ring and neighbouring level
+        let mut wants = Wants { visible: prune_view_cache.then(HashSet::default), ..Wants::default() };
         let mut visible_count = 0usize;
 
         for layer_index in 0..stack.layer_count() {
@@ -289,54 +388,22 @@ impl TileTextureCache {
                             return false;
                         }
                     }
-                    if let Some(keys) = visible.as_mut() {
+                    if let Some(keys) = wants.visible.as_mut() {
                         keys.insert(key); // the ring is kept too: it is about to scroll in
                     }
                     let want = Want { layer_index, tx, ty, key, revision: meta.revision };
-                    let texture_revision = self.textures.get(&key).map(|entry| entry.revision);
-                    // Was this level's picture of the tile on screen a moment ago? Only then is it
-                    // "the previous picture" a deferred refresh may keep showing. A picture this
-                    // level kept from an earlier visit can be many edits old (from before an
-                    // effect, or an earlier preview of it): shown next to current tiles it put
-                    // old content back on the canvas, as if the picture repeated.
-                    let on_screen = self.textures.get(&key).is_some_and(|entry| entry.used >= self.walk_tick);
-                    let ready = texture_revision == Some(meta.revision)
-                        || self.prepared.get(&key).is_some_and(|entry| entry.revision == meta.revision);
-                    if !ready {
-                        if !in_view {
-                            // Out of view: built (or brought up to date) in the background, so
-                            // a pan or zoom finds current pictures instead of old ones.
-                            wanted.insert(key, meta.revision);
-                            background_wants.push(want);
-                        } else if texture_revision.is_some() && on_screen {
-                            refresh.push(want);
-                        } else if self.has_fallback(&key, meta.revision) {
-                            wanted.insert(key, meta.revision);
-                            required_set.insert(key);
-                            urgent_wants.push(want);
-                        } else {
-                            cold.push(want);
-                        }
+                    if !self.is_current(&key, meta.revision) {
+                        wants.build(self, want, in_view);
                     }
-
                     if in_view && prefetch_mip != 0 {
-                        let ahead = TileKey { mip_factor: prefetch_mip, gpu_mips: ahead_gpu, ..key };
-                        let have = self.textures.get(&ahead).is_some_and(|entry| entry.revision == meta.revision)
-                            || self.prepared.get(&ahead).is_some_and(|entry| entry.revision == meta.revision);
-                        if let Some(keys) = visible.as_mut() {
-                            keys.insert(ahead);
-                        }
-                        if !have {
-                            wanted.insert(ahead, meta.revision);
-                            background_wants.push(Want { key: ahead, ..want });
-                        }
+                        wants.prefetch(self, want, TileKey { mip_factor: prefetch_mip, gpu_mips: ahead_gpu, ..key });
                     }
                 }
             }
         }
 
         // Keep what is in or next to the view; trim everything else to the retained budgets.
-        if let Some(mut protected) = visible {
+        if let Some(mut protected) = wants.visible.take() {
             // The resident copies a GPU stroke paints into are the only up-to-date picture of
             // those tiles until its readbacks land: never evicted meanwhile.
             for &(layer_id, tile_index) in &self.ahead.live {
@@ -351,28 +418,8 @@ impl TileTextureCache {
             self.trimmed_len = self.textures.len();
         }
 
-        // Prefetching only runs once the content has held still for a pass. If it was held back,
-        // look again on the next draw (the signature is dropped at the end of this pass).
-        let quiet = self.last_stamp == Some(signature.composite_stamp);
-        self.last_stamp = Some(signature.composite_stamp);
-        // The stand-ins of the whole document (not only the view and its ring) are built in the
-        // same quiet moments: they are what a tile falls back on when the zoom outruns its level.
-        let scan_stamp = (signature.composite_stamp, stack.render_structure_stamp(), smooth);
-        let standins_stale = !self.worker.failed && self.standin_scan != Some(scan_stamp);
-        let mut standin_wants: Vec<Want> = Vec::new();
-        let mut standins_busy = false;
-        if quiet && standins_stale {
-            standins_busy = self.collect_standins(stack, smooth, scan_stamp, &mut wanted, &mut standin_wants);
-        }
-        let deferred = !quiet && (!background_wants.is_empty() || standins_stale);
-        if !quiet {
-            background_wants.clear();
-        }
-        if !standin_wants.is_empty() {
-            // Cheap and valuable: ahead of the ring and the neighbouring level.
-            standin_wants.append(&mut background_wants);
-            background_wants = standin_wants;
-        }
+        let (_, deferred, standins_busy) = self.hold_background(stack, &signature, &mut wants);
+        let Wants { mut wanted, required: mut required_set, refresh, cold, urgent: mut urgent_wants, background: background_wants, .. } = wants;
 
         // Work that cannot wait: tiles edited in view, and tiles with nothing to show (up to a
         // few; a big cold set is left to the worker and fills in as it lands).
@@ -565,23 +612,7 @@ impl TileTextureCache {
         if self.ahead.tiles.is_empty() {
             return None;
         }
-        let layer_id = match group_of_index(layer_index) {
-            Some(k) => group_layer_id(k),
-            None => stack.layer_id(layer_index)?,
-        };
-        let (tw, th) = stack.tile_grid();
-        if tx < 0 || ty < 0 || tx >= tw || ty >= th {
-            return None;
-        }
-        let tile_index = (ty * tw + tx) as usize;
-        let key = TileKey {
-            document_id: stack.document_id(),
-            layer_id,
-            tile_index,
-            mip_factor: self.mip_factor.max(1),
-            smooth: self.smooth,
-            gpu_mips: self.gpu_mips,
-        };
+        let key = self.shown_key(stack, layer_index, tx, ty)?;
         if !self.is_ahead(&key) {
             return None;
         }

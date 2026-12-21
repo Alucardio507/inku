@@ -203,17 +203,6 @@ impl TileWrites {
         self.patches = Some(par_map(&diffs, diff_patch).into_iter().flatten().collect());
     }
 
-    /// The rows of `spans` clipped to `rect` and the canvas: (y, x0, x1) per row, or none.
-    fn clip(&self, rect: IRect, spans: &[(i32, i32)], rows: usize) -> Vec<Option<(i32, i32, i32)>> {
-        (0..rows.min(spans.len()))
-            .map(|ry| {
-                let y = rect.y0 + ry as i32;
-                let (xa, xb) = spans[ry];
-                let (xa, xb) = (xa.max(rect.x0).max(0), xb.min(rect.x1).min(self.w));
-                (y >= 0 && y < self.h && xa < xb).then_some((y, xa, xb))
-            })
-            .collect()
-    }
 }
 
 impl PixelSink for TileWrites {
@@ -228,18 +217,9 @@ impl PixelSink for TileWrites {
         if bw == 0 || px.len() < bw * bh {
             return;
         }
-        let rows = self.clip(rect, spans, bh);
+        let rows = clip_spans(rect, spans, bh, (self.w, self.h));
         // Per tile: its rows (a tile all of whose rows are written whole is new pixels only).
-        let mut parts: std::collections::BTreeMap<usize, (IRect, i32)> = std::collections::BTreeMap::new();
-        for &(y, xa, xb) in rows.iter().flatten() {
-            let (ty, ly) = (y / TILE, y % TILE);
-            for tx in xa / TILE..=(xb - 1) / TILE {
-                let ox = tx * TILE;
-                let local = IRect { x0: xa.max(ox) - ox, y0: ly, x1: xb.min(ox + TILE) - ox, y1: ly + 1 };
-                let full = i32::from(local.x0 == 0 && local.x1 == TILE);
-                parts.entry((ty * self.tw + tx) as usize).and_modify(|(r, n)| (*r, *n) = (r.union(local), *n + full)).or_insert((local, full));
-            }
-        }
+        let parts = tile_parts(&rows, self.tw, |_, _| {});
         let (tw, th) = (self.tw, self.th);
         for (idx, (bbox, full)) in parts {
             let (tx, ty) = (idx as i32 % tw, idx as i32 / tw);

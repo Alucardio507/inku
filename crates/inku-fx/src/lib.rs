@@ -151,21 +151,6 @@ impl Params {
 
 // ---- the list of effects ---------------------------------------------------------------------
 
-/// Conservative execution scope for an effect. This describes the mathematical dependency of
-/// a kernel, not merely how its current implementation happens to parallelise it.
-#[allow(dead_code)] // Consumed by the next-stage application job coordinator; retained as effect metadata.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EffectExecutionClass {
-    /// Each output pixel depends only on the matching source pixel.
-    Pointwise,
-    /// Output pixels depend on a bounded neighbourhood or sampling footprint.
-    Neighbourhood,
-    /// The algorithm needs document-wide information (for example an adaptive palette).
-    Global,
-    /// Output depends on an ordered scan or mutable simulation state.
-    Sequential,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EffectKind {
     Blur,
@@ -378,23 +363,6 @@ impl EffectKind {
         }
     }
 
-    /// Classifies the effect for tile scheduling and resource planning. Mixed-technique effects
-    /// use the most conservative class until a specific parameter combination is described.
-    #[allow(dead_code)] // See EffectExecutionClass: the UI coordinator is not wired to scheduling yet.
-    pub fn execution_class(self) -> EffectExecutionClass {
-        use EffectExecutionClass as C;
-        match self {
-            Self::Noise | Self::HueSat | Self::Selective | Self::Balance | Self::Brightness | Self::Mono
-            | Self::Invert | Self::Threshold | Self::AlphaThreshold | Self::Posterise | Self::GradientMap
-            | Self::Vignette | Self::Fractal => C::Pointwise,
-            Self::Palette | Self::Blur | Self::Jxl | Self::Levels => C::Global,
-            Self::Sharpen | Self::Pixelate | Self::LineArt | Self::Ascii | Self::NormalMap | Self::Emboss
-            | Self::Glow | Self::Erosion | Self::RgbShift | Self::Glitch | Self::Distort | Self::DepthOfField
-            | Self::Frost => C::Neighbourhood,
-            Self::Dither | Self::PixelSort | Self::Gravity => C::Sequential,
-        }
-    }
-
     /// Runs an effect with cooperative cancellation between independent compute chunks. A
     /// cancelled output is never returned to the caller, even if cancellation arrives after the
     /// last chunk was scheduled.
@@ -598,11 +566,11 @@ pub fn recycle(v: Vec<u32>) {
     }
 }
 
-/// Empties the pool (an effect session ended). The buffers are freed on a worker thread.
+/// Empties the pool (an effect session ended). The buffers are freed off this thread.
 pub fn clear_pool() {
     let kept = std::mem::take(&mut *POOL.lock().unwrap_or_else(|e| e.into_inner()));
     if !kept.is_empty() {
-        std::thread::spawn(move || drop(kept));
+        inku_core::compute::spawn_background(move || drop(kept));
     }
 }
 

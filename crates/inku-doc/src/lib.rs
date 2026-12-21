@@ -40,7 +40,7 @@
 //!     not darken where it crosses itself (the way Procreate, Krita and Photoshop behave).
 //!     Full opacity skips all of this and stays the plain fill it always was.
 //!
-//! Files: this one holds a layer (`Doc`) and its core; `tile`, `paint`, `pixels`, `lift` and
+//! Files: this one holds a layer (`Doc`) and its core; `tile`, `paint`, `fill`, `pixels`, `lift` and
 //! `preview` work on one layer, `history` is its undo. `stack` is the layer stack, `stack_history`
 //! its one timeline, `render_data` what the canvas reads, `snapshot` the document as data,
 //! `select` the selection that clips painting (`pick` is several layers at once).
@@ -63,6 +63,7 @@ use std::ops::{Deref, DerefMut};
 mod tile;
 mod history;
 mod paint;
+mod fill;
 mod pixels;
 mod lift;
 mod preview;

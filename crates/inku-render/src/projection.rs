@@ -226,22 +226,7 @@ impl TileTextureCache {
     /// A held segment's last picture at a position (see `is_held`): at the shown level if it has
     /// one, else from another level.
     pub(super) fn held_texture(&mut self, stack: &LayerStack, layer_index: usize, tx: i32, ty: i32) -> Option<TileTex> {
-        let layer_id = match group_of_index(layer_index) {
-            Some(k) => group_layer_id(k),
-            None => stack.layer_id(layer_index)?,
-        };
-        let (tw, th) = stack.tile_grid();
-        if tx < 0 || ty < 0 || tx >= tw || ty >= th {
-            return None;
-        }
-        let key = TileKey {
-            document_id: stack.document_id(),
-            layer_id,
-            tile_index: (ty * tw + tx) as usize,
-            mip_factor: self.mip_factor.max(1),
-            smooth: self.smooth,
-            gpu_mips: self.gpu_mips,
-        };
+        let key = self.shown_key(stack, layer_index, tx, ty)?;
         let others = [STANDIN_FACTOR, 1, 2, 4, 8, 16].map(|f| TileKey { mip_factor: f, gpu_mips: self.gpu_flag(self.smooth, f), ..key });
         let tick = self.tick;
         for key in std::iter::once(key).chain(others) {
@@ -780,7 +765,6 @@ impl TileTextureCache {
 
     /// `prepare_visible_tiles` while the projection is shown: the same rules, for each shown
     /// segment's picture per position (see the module notes).
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare_projection(
         &mut self,
         stack: &mut LayerStack,
@@ -799,22 +783,10 @@ impl TileTextureCache {
         self.smooth = smooth;
         self.gpu_mips = gpu_mips;
         let document_id = stack.document_id();
-        let (grid_w, grid_h) = stack.tile_grid();
-        let has_view = tx0 <= tx1 && ty0 <= ty1;
-        let (rx0, ry0, rx1, ry1) = if has_view {
-            ((tx0 - ring).max(0), (ty0 - ring).max(0), (tx1 + ring).min(grid_w - 1), (ty1 + ring).min(grid_h - 1))
-        } else {
-            (tx0, ty0, tx1, ty1)
-        };
+        let (rx0, ry0, rx1, ry1) = with_ring((tx0, ty0, tx1, ty1), ring, stack.tile_grid());
         let ahead_gpu = prefetch_mip != 0 && self.gpu_flag(smooth, prefetch_mip);
 
-        let mut visible = prune_view_cache.then(HashSet::default);
-        let mut wanted: HashMap<TileKey, u64> = HashMap::default();
-        let mut required_set: HashSet<TileKey> = HashSet::default();
-        let mut refresh: Vec<Want> = Vec::new();
-        let mut cold: Vec<Want> = Vec::new();
-        let mut urgent_wants: Vec<Want> = Vec::new();
-        let mut background_wants: Vec<Want> = Vec::new();
+        let mut wants = Wants { visible: prune_view_cache.then(HashSet::default), ..Wants::default() };
         let shown: Vec<usize> = self.segments.iter().map(Segment::index).collect();
         let switching = self.shown != self.segments;
         let mut switch_checks: Vec<(TileKey, u64)> = Vec::new();
@@ -824,7 +796,7 @@ impl TileTextureCache {
                 let in_view = (tx0..=tx1).contains(&tx) && (ty0..=ty1).contains(&ty);
                 let Some(meta) = self.render_meta(stack, layer_index, tx, ty) else { continue };
                 let key = TileKey { document_id, layer_id: meta.layer_id, tile_index: meta.tile_index, mip_factor, smooth, gpu_mips };
-                if let Some(keys) = visible.as_mut() {
+                if let Some(keys) = wants.visible.as_mut() {
                     keys.insert(key);
                     // At full resolution, what it is merged from too. (Zoomed out, the
                     // full-resolution pictures of a whole view could be gigabytes: kept only as
@@ -839,51 +811,25 @@ impl TileTextureCache {
                 }
                 let want = Want { layer_index, tx, ty, key, revision: meta.revision };
                 let ahead = self.is_ahead(&key);
-                let texture_revision = self.textures.get(&key).map(|entry| entry.revision);
-                let on_screen = self.textures.get(&key).is_some_and(|entry| entry.used >= self.walk_tick);
                 // (Painted where the level's picture is older: reduced again from the painted
                 // full-resolution picture, which is current.)
-                let ready = (ahead && self.ahead_current(&key))
-                    || texture_revision == Some(meta.revision)
-                    || self.prepared.get(&key).is_some_and(|entry| entry.revision == meta.revision);
+                let ready = (ahead && self.ahead_current(&key)) || self.is_current(&key, meta.revision);
                 if !ready && in_view && switching {
                     switch_checks.push((key, meta.revision));
                 }
-                if !ready {
-                    if !in_view {
-                        // (Painted, out of view: the stroke's end brings it up to date; built
-                        // now, from the document behind the GPU, it would be built again then.)
-                        if !ahead {
-                            wanted.insert(key, meta.revision);
-                            background_wants.push(want);
-                        }
-                    } else if texture_revision.is_some() && on_screen {
-                        refresh.push(want);
-                    } else if self.has_fallback(&key, meta.revision) {
-                        wanted.insert(key, meta.revision);
-                        required_set.insert(key);
-                        urgent_wants.push(want);
-                    } else {
-                        cold.push(want);
-                    }
+                // (Painted, out of view: the stroke's end brings it up to date; built now, from
+                // the document behind the GPU, it would be built again then.)
+                if !ready && (in_view || !ahead) {
+                    wants.build(self, want, in_view);
                 }
                 if in_view && prefetch_mip != 0 && !ahead {
-                    let next = TileKey { mip_factor: prefetch_mip, gpu_mips: ahead_gpu, ..key };
-                    let have = self.textures.get(&next).is_some_and(|entry| entry.revision == meta.revision)
-                        || self.prepared.get(&next).is_some_and(|entry| entry.revision == meta.revision);
-                    if let Some(keys) = visible.as_mut() {
-                        keys.insert(next);
-                    }
-                    if !have {
-                        wanted.insert(next, meta.revision);
-                        background_wants.push(Want { key: next, ..want });
-                    }
+                    wants.prefetch(self, want, TileKey { mip_factor: prefetch_mip, gpu_mips: ahead_gpu, ..key });
                 }
               }
             }
         }
 
-        if let Some(mut protected) = visible {
+        if let Some(mut protected) = wants.visible.take() {
             for &(layer_id, tile_index) in &self.ahead.live {
                 protected.insert(TileKey { document_id, layer_id, tile_index, mip_factor: 1, smooth, gpu_mips: false });
             }
@@ -918,24 +864,8 @@ impl TileTextureCache {
             self.trimmed_len = self.textures.len();
         }
 
-        // Prefetching and stand-ins wait until the content holds still for a pass (as layer by layer).
-        let quiet = self.last_stamp == Some(signature.composite_stamp);
-        self.last_stamp = Some(signature.composite_stamp);
-        let scan_stamp = (signature.composite_stamp, stack.render_structure_stamp(), smooth);
-        let standins_stale = !self.worker.failed && self.standin_scan != Some(scan_stamp);
-        let mut standin_wants: Vec<Want> = Vec::new();
-        let mut standins_busy = false;
-        if quiet && standins_stale {
-            standins_busy = self.collect_standins(stack, smooth, scan_stamp, &mut wanted, &mut standin_wants);
-        }
-        let deferred = !quiet && (!background_wants.is_empty() || standins_stale);
-        if !quiet {
-            background_wants.clear();
-        }
-        if !standin_wants.is_empty() {
-            standin_wants.append(&mut background_wants);
-            background_wants = standin_wants;
-        }
+        let (quiet, deferred, standins_busy) = self.hold_background(stack, &signature, &mut wants);
+        let Wants { mut wanted, required: mut required_set, mut refresh, mut cold, urgent: urgent_wants, background: mut background_wants, .. } = wants;
 
         // Full residency: the layers' pictures are filled in idle passes (they are what the merge
         // reads), as layer by layer.
@@ -974,12 +904,8 @@ impl TileTextureCache {
         }
         if !sync_jobs.is_empty() {
             self.build_sync(sync_jobs);
-            let built = |this: &Self, want: &Want| {
-                this.textures.get(&want.key).is_some_and(|entry| entry.revision == want.revision)
-                    || this.prepared.get(&want.key).is_some_and(|entry| entry.revision == want.revision)
-            };
-            refresh.retain(|want| !built(self, want));
-            cold.retain(|want| !built(self, want));
+            refresh.retain(|want| !self.is_current(&want.key, want.revision));
+            cold.retain(|want| !self.is_current(&want.key, want.revision));
         }
         let in_view: Vec<Want> = refresh.iter().chain(&cold).chain(&urgent_wants).copied().collect();
         let refreshed: HashSet<TileKey> = refresh.iter().map(|want| want.key).collect();
@@ -1085,8 +1011,8 @@ impl TileTextureCache {
             let since = self.switch_from;
             let showable = |this: &Self, key: &TileKey, revision: u64| {
                 this.is_ahead(key)
-                    || this.textures.get(key).is_some_and(|entry| entry.revision == revision || entry.used >= since)
-                    || this.prepared.get(key).is_some_and(|entry| entry.revision == revision)
+                    || this.is_current(key, revision)
+                    || this.textures.get(key).is_some_and(|entry| entry.used >= since)
                     || this.has_fallback(key, revision)
             };
             if switch_checks.iter().all(|(key, revision)| showable(self, key, *revision)) {

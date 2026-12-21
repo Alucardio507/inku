@@ -256,7 +256,6 @@ impl State {
     /// pixels like the GSK path; a freely rolled view draws them in canvas space through the
     /// view's matrix (shared tile edges, gutters under the filter: no seams). False if the
     /// compositor failed (it has switched itself off).
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn draw_tiles_gpu(
         &mut self,
         snap: &gtk::Snapshot,

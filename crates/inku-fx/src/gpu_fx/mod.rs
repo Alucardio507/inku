@@ -29,7 +29,7 @@
 //! Files: planning and running an effect here (`try_run`, `plan_for`); `pipelines` (shaders and
 //! pipelines), `passes` (each family's GPU passes), `only` (the effects written for the GPU alone).
 
-use std::sync::{Mutex, mpsc};
+use std::sync::Mutex;
 
 use bytemuck::{Pod, Zeroable};
 
@@ -218,14 +218,7 @@ pub fn run_on_device(kind: EffectKind, p: &Params, w: usize, h: usize, input: &w
 /// last has finished) and encode its copy into `target`.
 fn upload(context: &GpuContext, st: &Staging, px: &[u32], encoder: &mut wgpu::CommandEncoder, target: &wgpu::Buffer) -> Option<()> {
     let slice = st.upload.slice(..st.bytes);
-    let (tx, rx) = mpsc::sync_channel(1);
-    slice.map_async(wgpu::MapMode::Write, move |result| {
-        let _ = tx.send(result);
-    });
-    if !context.wait(None, None) {
-        return None;
-    }
-    rx.recv_timeout(std::time::Duration::from_secs(1)).ok()?.ok()?;
+    context.map(slice, wgpu::MapMode::Write)?;
     slice.get_mapped_range_mut().ok()?.copy_from_slice(bytemuck::cast_slice(px));
     st.upload.unmap();
     copy_in_pieces(encoder, &st.upload, target, st.bytes);
@@ -252,126 +245,49 @@ fn run_mapped<'a>(kind: EffectKind, p: &Params, w: usize, h: usize, src: Src<'a>
     let pl = &*pipelines;
     let limits = context.device.limits();
     let binding_limit = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
-    match plan {
-        Plan::Blur { radii, rows, columns } => {
-            let float_bytes = (count as u64).checked_mul(16)?;
-            let total = (count as u64).checked_mul(40)?;
-            if float_bytes > binding_limit || total > MAX_TOTAL_BYTES {
-                return None;
-            }
-            {
-                let io = src.io(&context.device, (count * 4) as u64);
-                let readback = guarded(&context.device, || run_blur(&context, pl, w, h, &io, &radii, rows, columns))?;
-                Some((io, readback))
-            }
-        }
-        Plan::Point { fx, lut } => {
-            let bytes = (count as u64).checked_mul(4)?;
-            if bytes > binding_limit || bytes.checked_mul(2)? > MAX_TOTAL_BYTES {
-                return None;
-            }
-            {
-                let io = src.io(&context.device, (count * 4) as u64);
-                let readback = guarded(&context.device, || run_point(&context, pl, w, h, &io, fx, lut.as_deref()))?;
-                Some((io, readback))
-            }
-        }
-        Plan::Neigh { pre, pre_f, radii, post } => {
-            let float_bytes = (count as u64).checked_mul(16)?;
-            let total = (count as u64).checked_mul(48)?;
-            if float_bytes > binding_limit || total > MAX_TOTAL_BYTES {
-                return None;
-            }
-            {
-                let io = src.io(&context.device, (count * 4) as u64);
-                let readback = guarded(&context.device, || run_neigh(&context, pl, w, h, &io, pre, pre_f, radii.as_deref(), post))?;
-                Some((io, readback))
-            }
-        }
-        Plan::Erosion(passes, rough, strength) => {
-            let bytes = (count as u64).checked_mul(4)?;
-            if bytes > binding_limit || bytes.checked_mul(4)? > MAX_TOTAL_BYTES || passes.len() > 4096 {
-                return None;
-            }
-            let io = src.io(&context.device, bytes);
-            let readback = guarded(&context.device, || run_erosion(&context, pl, w, h, &io, &passes, rough, strength))?;
-            Some((io, readback))
-        }
+    let bytes = (count as u64).checked_mul(4)?;
+    // The biggest buffer a plan binds and what it allocates in all (from its bytes a pixel),
+    // and what it asks of the device besides.
+    let fits = |largest: u64, total: u64, also: bool| also && largest <= binding_limit && total <= MAX_TOTAL_BYTES;
+    let plain = |pictures: u64, also: bool| Some(fits(bytes, bytes.checked_mul(pictures)?, also));
+    let float = |per_pixel: u64| Some(fits((count as u64).checked_mul(16)?, (count as u64).checked_mul(per_pixel)?, true));
+    let ok = match &plan {
+        Plan::Blur { .. } => float(40)?,
+        Plan::Neigh { .. } => float(48)?,
+        Plan::Point { .. } => plain(2, true)?,
+        Plan::Ascii(_) => plain(3, true)?,
+        Plan::Dither(_) | Plan::Gather { .. } => plain(4, true)?,
+        Plan::Erosion(passes, ..) => plain(4, passes.len() <= 4096)?,
+        Plan::Gravity(plan) => plain(4, plan.layout.lines.len() <= 65_535)?,
         Plan::Sort(plan) => {
-            let bytes = (count as u64).checked_mul(4)?;
             let longest = plan.layout.lines.iter().map(|l| l.1 as usize).max().unwrap_or(0);
-            if pl.sort.is_none()
-                || longest > SORT_MAX
-                || plan.layout.lines.len() > 65_535
-                || bytes > binding_limit
-                || bytes.checked_mul(4)? > MAX_TOTAL_BYTES
-            {
-                return None;
-            }
-            let io = src.io(&context.device, bytes);
-            let readback = guarded(&context.device, || run_sort(&context, pl, w, h, &io, &plan))?;
-            Some((io, readback))
+            plain(4, pl.sort.is_some() && longest <= SORT_MAX && plan.layout.lines.len() <= 65_535)?
         }
-        Plan::Dither(plan) => {
-            let bytes = (count as u64).checked_mul(4)?;
-            if bytes > binding_limit || bytes.checked_mul(4)? > MAX_TOTAL_BYTES {
-                return None;
-            }
-            let io = src.io(&context.device, bytes);
-            let readback = guarded(&context.device, || run_dither(&context, pl, w, h, &io, &plan))?;
-            Some((io, readback))
-        }
-        Plan::Gravity(plan) => {
-            let bytes = (count as u64).checked_mul(4)?;
-            if plan.layout.lines.len() > 65_535 || bytes > binding_limit || bytes.checked_mul(4)? > MAX_TOTAL_BYTES {
-                return None;
-            }
-            let io = src.io(&context.device, bytes);
-            let readback = guarded(&context.device, || run_gravity(&context, pl, w, h, &io, &plan))?;
-            Some((io, readback))
-        }
-        Plan::Map(plan) => {
-            let bytes = (count as u64).checked_mul(4)?;
-            let longest = w.max(h);
-            if longest.div_ceil(64) > 65_535 || bytes > binding_limit
-                || bytes.checked_mul(8)? > MAX_TOTAL_BYTES
-            {
-                return None;
-            }
-            let io = src.io(&context.device, bytes);
-            let readback = guarded(&context.device, || run_map(&context, pl, w, h, &io, &plan))?;
-            Some((io, readback))
-        }
-        Plan::Ascii(plan) => {
-            let bytes = (count as u64).checked_mul(4)?;
-            if bytes > binding_limit || bytes.checked_mul(3)? > MAX_TOTAL_BYTES {
-                return None;
-            }
-            let io = src.io(&context.device, bytes);
-            let readback = guarded(&context.device, || run_ascii(&context, pl, w, h, &io, &plan))?;
-            Some((io, readback))
-        }
+        Plan::Map(_) => plain(8, w.max(h).div_ceil(64) <= 65_535)?,
         Plan::Only(plan) => {
-            let bytes = (count as u64).checked_mul(4)?;
             let mips = bytes.checked_mul(2)?; // (all the mip levels: under 4/3 of the layer)
             let cells = if let Pass::Pixelate(n) = plan.pass { u64::from(n) * 4 } else { 0 };
-            if mips > binding_limit || cells > binding_limit || device_bytes(plan.pass, w, h) > MAX_TOTAL_BYTES {
-                return None;
-            }
-            let io = src.io(&context.device, bytes);
-            let readback = guarded(&context.device, || run_only(&context, pl, w, h, &io, &plan))?;
-            Some((io, readback))
+            fits(mips.max(cells), device_bytes(plan.pass, w, h), true)
         }
-        Plan::Gather { ga, table } => {
-            let bytes = (count as u64).checked_mul(4)?;
-            if bytes > binding_limit || bytes.checked_mul(4)? > MAX_TOTAL_BYTES {
-                return None;
-            }
-            let io = src.io(&context.device, bytes);
-            let readback = guarded(&context.device, || run_gather(&context, pl, w, h, &io, ga, &table))?;
-            Some((io, readback))
-        }
+    };
+    if !ok {
+        return None;
     }
+    let io = src.io(&context.device, bytes);
+    let result = guarded(&context.device, || match &plan {
+        Plan::Blur { radii, rows, columns } => run_blur(&context, pl, w, h, &io, radii, *rows, *columns),
+        Plan::Point { fx, lut } => run_point(&context, pl, w, h, &io, *fx, lut.as_deref()),
+        Plan::Neigh { pre, pre_f, radii, post } => run_neigh(&context, pl, w, h, &io, *pre, *pre_f, radii.as_deref(), *post),
+        Plan::Erosion(passes, rough, strength) => run_erosion(&context, pl, w, h, &io, passes, *rough, *strength),
+        Plan::Sort(plan) => run_sort(&context, pl, w, h, &io, plan),
+        Plan::Dither(plan) => run_dither(&context, pl, w, h, &io, plan),
+        Plan::Gravity(plan) => run_gravity(&context, pl, w, h, &io, plan),
+        Plan::Map(plan) => run_map(&context, pl, w, h, &io, plan),
+        Plan::Ascii(plan) => run_ascii(&context, pl, w, h, &io, plan),
+        Plan::Only(plan) => run_only(&context, pl, w, h, &io, plan),
+        Plan::Gather { ga, table } => run_gather(&context, pl, w, h, &io, *ga, table),
+    })?;
+    Some((io, result))
 }
 
 /// Decide what the GPU does for this effect and its settings (`None`: not this, see `try_run`).

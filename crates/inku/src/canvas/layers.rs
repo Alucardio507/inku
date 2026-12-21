@@ -222,40 +222,24 @@ impl InkCanvas {
     /// Merge a layer into the one below it (see `LayerStack::merge_down`), or with `all`, it
     /// and every layer below it into one (`LayerStack::merge_all_down`).
     pub fn merge_layer_down(&self, index: usize, all: bool) {
-        let merged = {
-            let mut st = self.state();
-            if st.mode != Mode::Idle || st.transform.is_some() {
-                return; // the layer being drawn on must not change under a stroke or a transform
-            }
-            let result = if all { st.doc.merge_all_down(index) } else { st.doc.merge_down(index) };
-            match result {
-                Ok(()) => {
-                    st.sel_cache = None; // selections are stored per layer
-                    st.picking = false;
-                    true
-                }
-                Err(why) => {
-                    st.say(why);
-                    false
-                }
-            }
-        };
-        self.queue_draw();
-        if merged {
-            self.notify_changed();
-            self.notify_tool_changed();
-        }
+        self.merge(|doc| if all { doc.merge_all_down(index) } else { doc.merge_down(index) });
     }
 
     /// Merge every picked layer into one (see `LayerStack::merge_layers`).
     pub fn merge_picked_layers(&self) {
+        self.merge(|doc| {
+            let picked = doc.picked_indices();
+            doc.merge_layers(&picked)
+        });
+    }
+
+    fn merge(&self, merge: impl FnOnce(&mut inku_doc::LayerStack) -> Result<(), &'static str>) {
         let merged = {
             let mut st = self.state();
             if st.mode != Mode::Idle || st.transform.is_some() {
                 return; // the layer being drawn on must not change under a stroke or a transform
             }
-            let picked = st.doc.picked_indices();
-            match st.doc.merge_layers(&picked) {
+            match merge(&mut st.doc) {
                 Ok(()) => {
                     st.sel_cache = None; // selections are stored per layer
                     st.picking = false;

@@ -5,7 +5,7 @@
 
 pub mod cpu;
 
-use std::sync::{mpsc, Mutex};
+use std::sync::Mutex;
 
 use bytemuck::{Pod, Zeroable};
 
@@ -308,12 +308,7 @@ impl Pipelines {
             ctx.submit_with("mip reduce (read back)", format!("{count} tiles, 1/{factor}"), [encoder.finish()]);
 
             let slice = scratch.readback.slice(..output_bytes);
-            let (tx, rx) = mpsc::sync_channel(1);
-            slice.map_async(wgpu::MapMode::Read, move |result| { let _ = tx.send(result); });
-            if !ctx.wait(None, None) {
-                return None;
-            }
-            rx.recv_timeout(std::time::Duration::from_secs(1)).ok()?.ok()?;
+            ctx.map(slice, wgpu::MapMode::Read)?;
             let view = slice.get_mapped_range().ok()?;
             let words: &[u32] = bytemuck::cast_slice(&view);
             for tile in words.chunks_exact(output_pixels) {
@@ -602,7 +597,6 @@ impl Pipelines {
         true
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn new_mip_scratch(
         &self,
         ctx: &GpuContext,

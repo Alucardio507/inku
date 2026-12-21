@@ -264,37 +264,6 @@ impl Doc {
         tile
     }
 
-    /// Makes the undo copy of every existing, not yet saved tile in `idxs` at once, on all
-    /// cores (it is a plain memcpy per tile, so it scales with the number of cores until
-    /// memory bandwidth is the limit). Does nothing outside a stroke or for a handful of
-    /// tiles: `tile_for_write` copies those itself.
-    pub(super) fn prime_backups(&mut self, idxs: &[usize]) {
-        if !self.in_stroke {
-            return;
-        }
-        let todo: Vec<usize> = idxs
-            .iter()
-            .copied()
-            .filter(|&i| self.tiles[i].as_ref().is_some_and(|t| matches!(t.backup, Backup::None)))
-            .collect();
-        if todo.len() < PARALLEL_MIN_ITEMS {
-            return;
-        }
-        let copies: Vec<Vec<u32>> = {
-            let srcs: Vec<&[u32]> = todo
-                .iter()
-                .map(|&i| self.tiles[i].as_ref().expect("checked above").pix.as_slice())
-                .collect();
-            par_map(&srcs, |p| p.to_vec())
-        };
-        for (i, copy) in todo.into_iter().zip(copies) {
-            let tile = self.tiles[i].as_mut().expect("checked above");
-            tile.backup = Backup::Copy(Arc::new(copy));
-            tile.touch = IRect::EMPTY;
-            self.touched.push(i);
-        }
-    }
-
     /// Finishes the stroke. Returns true if it changed any pixel (a history entry was made).
     pub fn end_stroke(&mut self) -> bool {
         self.finish_stroke(None)

@@ -294,7 +294,6 @@ impl LayerStack {
     /// selects the one that was selected before again. Returns that layer's lift, the others'
     /// (with their layer ids; they carry no selection) and the id to select afterwards. With only
     /// the selected layer to lift, this is `Doc::lift`.
-    #[allow(clippy::type_complexity)]
     pub fn lift_picked(&mut self) -> Result<(Lifted, Vec<(u64, Lifted)>, Option<u64>), LiftError> {
         let picked: Vec<usize> = self
             .picked_indices()

@@ -63,7 +63,6 @@ pub fn is_cancelled() -> bool {
     current_cancellation().is_some_and(|t| t.is_cancelled())
 }
 
-
 fn ensure_pool() {
     INIT.call_once(|| {
         let workers = std::thread::available_parallelism()
@@ -100,25 +99,34 @@ fn lower_thread_priority() {
 /// it: strokes stuttered and samples were lost for as long as the save ran. The work still
 /// gets every idle core.
 pub fn background<R: Send>(f: impl FnOnce() -> R + Send) -> R {
-    let pool = BACKGROUND.get_or_init(|| {
-        let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, MAX_WORKERS);
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(workers)
-            .thread_name(|i| format!("ink-file-{i}"))
-            .start_handler(|_| lower_thread_priority())
-            .build()
-            .ok()
-    });
-    match pool {
+    match background_pool() {
         Some(pool) => pool.install(f),
         None => f(), // (no pool: run here, as before)
     }
 }
 
+fn background_pool() -> Option<&'static rayon::ThreadPool> {
+    BACKGROUND
+        .get_or_init(|| {
+            let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, MAX_WORKERS);
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .thread_name(|i| format!("ink-file-{i}"))
+                .start_handler(|_| lower_thread_priority())
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
+
 /// Start `f` on the low-priority file pool (see `background`) and return at once: work nobody
-/// waits for (packing old undo steps), which must never take the CPU from drawing.
+/// waits for (packing old undo steps), which must never take the CPU from drawing. (Queued, not
+/// `install`ed: that waits for a free worker, and a save keeps them all busy for seconds.)
 pub fn spawn_background(f: impl FnOnce() + Send + 'static) {
-    background(|| rayon::spawn(f));
+    match background_pool() {
+        Some(pool) => pool.spawn(f),
+        None => rayon::spawn(f),
+    }
 }
 
 /// Apply an independent mutable operation to each item, in place.
@@ -194,6 +202,26 @@ mod tests {
             });
         });
         assert_eq!(values, vec![1, 0, 0]);
+    }
+
+    /// Every worker of the pool busy (a save): starting more work must not wait for one.
+    #[test]
+    fn starting_background_work_never_waits_for_a_free_worker() {
+        let release = Arc::new(std::sync::RwLock::new(()));
+        let hold = release.write().unwrap();
+        for _ in 0..MAX_WORKERS {
+            let release = release.clone();
+            spawn_background(move || drop(release.read()));
+        }
+        // (On a thread of its own: this one must stay free to let the workers go.)
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            spawn_background(|| {});
+            let _ = tx.send(());
+        });
+        let started = rx.recv_timeout(std::time::Duration::from_secs(5));
+        drop(hold);
+        assert!(started.is_ok(), "waited for a worker");
     }
 
     #[test]

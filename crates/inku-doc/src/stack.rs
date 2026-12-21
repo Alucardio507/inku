@@ -185,14 +185,6 @@ impl LayerStack {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn from_doc(doc: Doc) -> Self {
-        let (w, h) = (doc.width(), doc.height());
-        let mut stack = Self::new(w, h);
-        stack.layers[0].doc = doc;
-        stack
-    }
-
     pub(super) fn active_doc(&self) -> &Doc {
         self.layers.get(self.active).map_or(&self.empty, |l| &l.doc)
     }
@@ -339,26 +331,6 @@ impl LayerStack {
             }
         }
         u32::from_ne_bytes(out)
-    }
-
-    /// Composite all visible layers to RGB8 over white (the export has no alpha channel, so
-    /// transparent pixels become white).
-    #[allow(dead_code)]
-    pub fn flatten_rgb(&self) -> Vec<u8> {
-        let (w, h) = (self.active_doc().width(), self.active_doc().height());
-        let base = [255u8; 3];
-        let mut out = vec![0u8; w as usize * h as usize * 3];
-        for y in 0..h {
-            for x in 0..w {
-                let [r, g, b, a] = self.pixel_at(x, y).to_ne_bytes();
-                let o = (y as usize * w as usize + x as usize) * 3;
-                let inv = 255 - a;
-                out[o] = r.saturating_add(((base[0] as u16 * inv as u16 + 127) / 255) as u8);
-                out[o + 1] = g.saturating_add(((base[1] as u16 * inv as u16 + 127) / 255) as u8);
-                out[o + 2] = b.saturating_add(((base[2] as u16 * inv as u16 + 127) / 255) as u8);
-            }
-        }
-        out
     }
 
     /// Select the layer at `index`, alone: other picked layers are let go. False if nothing changed.

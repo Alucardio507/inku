@@ -166,6 +166,16 @@ pub(super) fn on_change(s: &Rc<Session>) -> impl Fn() + 'static {
 /// as before, each 3.5x sooner.)
 pub(crate) const GPU_PREVIEW_IDLE: f64 = 2.5;
 
+/// Start working the effect out with its settings as they are now (`s.cancel_token` stops it),
+/// on the device where it can if `device`.
+fn start_compute(s: &Session, device: bool) -> gio::JoinHandle<Result<Vec<(u64, Shown)>, String>> {
+    let params = s.params();
+    let (jobs, kind, w, h) = (s.jobs(device), s.kind, s.w, s.h);
+    let token = CancellationToken::new();
+    *s.cancel_token.borrow_mut() = Some(token.clone());
+    gio::spawn_blocking(move || compute(kind, &params, w, h, jobs, &token))
+}
+
 /// Works out the effect with the current settings on a worker thread and shows it on the layer.
 pub(super) fn run_preview(s: &Rc<Session>) {
     if s.finishing.get() || s.running.get() {
@@ -191,14 +201,10 @@ pub(super) fn run_preview(s: &Rc<Session>) {
     let started = std::time::Instant::now();
     s.running.set(true);
     s.spinner.start();
-    let params = s.params();
-    let (jobs, kind, w, h) = (s.jobs(true), s.kind, s.w, s.h);
-    let token = CancellationToken::new();
-    *s.cancel_token.borrow_mut() = Some(token.clone());
+    let work = start_compute(s, true);
     let s = s.clone();
     glib::spawn_future_local(async move {
-        let worker_token = token.clone();
-        let result = gio::spawn_blocking(move || compute(kind, &params, w, h, jobs, &worker_token)).await;
+        let result = work.await;
         s.running.set(false);
         s.cancel_token.borrow_mut().take();
         s.spinner.stop();
@@ -356,14 +362,10 @@ pub(super) fn end(s: &Rc<Session>, keep: bool) {
     // pixels: the document takes them).
     s.bar.set_sensitive(false);
     s.spinner.start();
-    let params = s.params();
-    let (jobs, kind, w, h) = (s.jobs(false), s.kind, s.w, s.h);
-    let token = CancellationToken::new();
-    *s.cancel_token.borrow_mut() = Some(token.clone());
+    let work = start_compute(s, false);
     let s = s.clone();
     glib::spawn_future_local(async move {
-        let worker_token = token.clone();
-        let result = gio::spawn_blocking(move || compute(kind, &params, w, h, jobs, &worker_token)).await;
+        let result = work.await;
         s.cancel_token.borrow_mut().take();
         let keep = match result {
             Ok(Ok(out)) => {

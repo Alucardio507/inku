@@ -55,7 +55,7 @@ canvas/effect.rs ~350L A layer effect on the canvas: its live preview, the centr
 canvas/frame.rs ~450L The canvas frame (hold F): drag the canvas edges to crop or extend
 canvas/imp.rs ~650L The GObject side of the canvas widget: its callbacks, the snapshot
 canvas/input.rs ~650L Pointer input: press, motion and release of pen, mouse
-canvas/layers.rs ~350L Layer operations and the previews the dock shows (layer thumbnails
+canvas/layers.rs ~300L Layer operations and the previews the dock shows (layer thumbnails
 canvas/mod.rs ~750L The canvas widget: GPU rendering + all pointer input
 canvas/notice.rs ~250L Short notices over the canvas and the step hints (undo/redo limits
 canvas/pulse.rs ~450L The undo/redo pulse: a glow that grows out of the pixels a history step
@@ -94,7 +94,7 @@ dynamics.rs ~500L Brush dynamics: what the pen does (sensors) shaping what the b
 engine.rs ~100L The engines a stroke draws with, behind one interface (`Engine`)
 golden.rs ~350L Brush reference pictures: the safety net for reworking the brush
 gpu_ink.rs ~1000L GPU brush rasterisation and compositing
-gpu_wet.rs ~850L The Blend tool on the GPU
+gpu_wet.rs ~800L The Blend tool on the GPU
 ink/gpu.rs ~200L The ink engine on the GPU: handing a stroke's stamps and sweeps
 ink/mod.rs ~400L The ink engine: every brush but the Blend tool, on one raster path
 ink/tests.rs ~450L Tests of the ink engine (on the GPU: they need a compute device
@@ -107,7 +107,7 @@ png.rs ~50L Pictures written for a person to look at (the tests' `INKU_GOLDEN_PN
 preset.rs ~450L Brush presets: everything the user can set about a brush, as data
 preview.rs ~150L A short stroke drawn with a preset, for the brush editor: the real
 program.rs ~500L A brush compiled for a stroke: the tool, its preset, size, opacity
-readback.rs ~400L Results of GPU submits coming back to the CPU without stalling it: each
+readback.rs ~450L Results of GPU submits coming back to the CPU without stalling it: each
 source.rs ~150L What the wet engine picks paint up from when that is more than
 stroke.rs ~350L A stroke in progress: the one object the canvas talks to (`add_pen`
 texture.rs ~250L Brush textures: the built-in tip images (`TipShape`) and the paper grain
@@ -131,7 +131,7 @@ tests.rs ~1050L Tests of the GPU canvas, and the shared test canvas other module
 ### inku-core (crates/inku-core/src/): The plain maths everything stands on: pixels, rectangles and rasters, transforms, the view, colour conversions, the CPU pool
 calc.rs ~150L A tiny calculator for number fields (as in Krita): type `1024*2`
 color_math.rs ~100L UI-independent colour conversion routines shared by the document engine
-compute.rs ~200L The application's single bounded CPU execution pool
+compute.rs ~250L The application's single bounded CPU execution pool
 geometry.rs ~500L GTK-independent transform geometry and raster sampling rules
 lib.rs ~50L The plain maths everything stands on, with no GTK, no GPU and no
 pixel_buffer.rs ~150L Explicit metadata for tightly packed or row-padded 8-bit image buffers
@@ -143,10 +143,11 @@ lib.rs ~50L Diagnostics every crate reports to: the opt-in diagnostic log (`log`
 log.rs ~800L Opt-in diagnostic log, written for another AI (or a human) to read
 perf.rs ~550L The performance readout for the title bar: raw per-frame numbers
 ### inku-doc (crates/inku-doc/src/): The document: layers of sparse pixel tiles, their undo history, painting, lifting, snapshots, and the selection that clips them. Uses inku-core, inku-diag
+fill.rs ~350L Flood fill, a tile at a time on all cores: what the fill reaches
 history.rs ~600L A layer's undo history: patches (the pixels a step changed, before
 lib.rs ~300L The document: a sparse grid of pixel tiles plus patch-based undo/redo
-lift.rs ~250L Lifting pixels off a layer for the transform tool and the clipboard
-paint.rs ~550L Painting into a layer: rectangles, spans and hulls of ink (clipped
+lift.rs ~300L Lifting pixels off a layer for the transform tool and the clipboard
+paint.rs ~400L Painting into a layer: rectangles, spans and hulls of ink (clipped
 pick.rs ~600L Several layers at once: Ctrl+click in the layer list picks layers
 pixels.rs ~350L A layer's pixels as a whole: reading them (a pixel, a row, all
 preview.rs ~250L Live previews over a layer (effects): the base the preview is computed
@@ -177,7 +178,7 @@ erosion.rs ~100L Erosion and dilation: each pass takes the darkest or lightest (
 filters.rs ~150L Filters: sharpen, noise, vignette, emboss, glow, RGB shift, glitch
 gpu_fx/colour_tests.rs ~300L Tests of the perceptual colour effects (`colour.wgsl`) and Pixelate
 gpu_fx/golden.rs ~250L The layer effects' reference: what the GPU drew, kept as one hash per
-gpu_fx/mod.rs ~700L Layer effects on the GPU: where every effect runs, except the few
+gpu_fx/mod.rs ~600L Layer effects on the GPU: where every effect runs, except the few
 gpu_fx/only.rs ~350L The effects written for the GPU alone (`EffectKind::gpu_only`; their
 gpu_fx/passes.rs ~600L The GPU passes of each effect family (blur chains, pointwise
 gpu_fx/pipelines.rs ~300L The effect shaders assembled from their WGSL fragments, their compute
@@ -196,16 +197,16 @@ walker.rs ~200L The line walker: runs a line-by-line effect (sorting, gravity) a
 flight.rs ~450L The GPU flight recorder: every submit to the shared queue goes through
 lib.rs ~250L The shared compute device: one wgpu device and queue for the whole app
 lost.rs ~150L A lost device, and waiting on the GPU without hanging
-util.rs ~100L Small wgpu builders shared by every GPU module: a compute pipeline
+util.rs ~50L Small wgpu builders shared by every GPU module: a compute pipeline
 ### inku-mip (crates/inku-mip/src/): Zoomed-out tile pictures: the Lanczos3 and nearest mip filters on the GPU, and their exact CPU reference. Uses inku-core, inku-diag, inku-doc, inku-gpu
 cpu.rs ~150L The mip filters on the CPU: the exact reference of the GPU's
 lib.rs ~650L The canvas mip filters: zoomed-out tiles reduced by a separable
 ### inku-render (crates/inku-render/src/) gtk: The tile cache between the document and the screen: which tiles and zoom levels each frame wants, built off the main thread, kept on the GPU canvas or as GDK textures. Uses inku-brush, inku-compositor, inku-core, inku-diag, inku-doc, inku-gpu, inku-mip
-gpu.rs ~500L The cache on the GPU canvas: starting it, brush strokes applied
+gpu.rs ~450L The cache on the GPU canvas: starting it, brush strokes applied
 lib.rs ~400L GTK/GDK presentation resources for document tiles
 mip.rs ~150L The mip maths on the CPU: which zoom level a view wants and prefetches
 preview.rs ~150L Effect previews on the GPU canvas: an effect worked out on the device
-projection.rs ~1100L The projection, what the GPU canvas shows: the visible layers merged
+projection.rs ~1050L The projection, what the GPU canvas shows: the visible layers merged
 residency.rs ~400L Full residency on the GPU canvas: when the whole document fits a share
 sources.rs ~200L The layers' sources on the GPU canvas: each layer's own tiles, without
 tests.rs ~900L Tests of the tile cache: mips, residency, the worker and the GPU path

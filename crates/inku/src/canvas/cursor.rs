@@ -681,13 +681,6 @@ impl InkCanvas {
         self.notify_tool_changed();
     }
 
-    /// Arm the colour picker (the wheel's button); no effect if it already is.
-    pub fn start_picking(&self) {
-        if !self.imp().state.borrow().picking {
-            self.toggle_picking();
-        }
-    }
-
     /// The pointer is over a panel floating on the canvas (the dock), at canvas widget point
     /// (x, y): the brush cursor stays hidden, but its place follows, so it comes back exactly
     /// under the pointer instead of flashing at where it was last seen on the canvas.

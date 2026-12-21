@@ -189,19 +189,6 @@ fn any_angle_moves_every_pixel_exactly_once() {
 }
 
 #[test]
-fn execution_classes_are_conservative_and_cover_every_effect() {
-    assert_eq!(EffectKind::Invert.execution_class(), EffectExecutionClass::Pointwise);
-    assert_eq!(EffectKind::Blur.execution_class(), EffectExecutionClass::Global);
-    assert_eq!(EffectKind::Palette.execution_class(), EffectExecutionClass::Global);
-    assert_eq!(EffectKind::Dither.execution_class(), EffectExecutionClass::Sequential);
-    assert_eq!(EffectKind::Gravity.execution_class(), EffectExecutionClass::Sequential);
-    assert_eq!(EffectKind::ALL.len(), 33);
-    for kind in EffectKind::ALL {
-        let _ = kind.execution_class();
-    }
-}
-
-#[test]
 fn cancelled_effect_does_not_return_a_partial_output() {
     let token = inku_core::compute::CancellationToken::new();
     token.cancel();

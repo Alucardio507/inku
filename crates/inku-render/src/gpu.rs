@@ -3,6 +3,20 @@
 
 use super::*;
 
+/// A slot per job for its level's picture: the one it has, else a new one. None if the atlas is full.
+fn level_slots<'a>(
+    gpu: &mut inku_compositor::GpuCanvas,
+    textures: &HashMap<TileKey, CachedTexture>,
+    jobs: impl Iterator<Item = &'a Job>,
+    exp: u8,
+) -> Option<Vec<Rc<inku_compositor::GpuSlot>>> {
+    jobs.map(|job| match textures.get(&job.key).map(|entry| &entry.texture) {
+        Some(TileTex::Gpu(slot)) => Some(slot.clone()),
+        _ => gpu.alloc(exp),
+    })
+    .collect()
+}
+
 impl TileTextureCache {
     /// Tiles are pictures in the GPU canvas atlas: the canvas must draw them with `gpu_render`.
     pub fn gpu_active(&self) -> bool {
@@ -399,22 +413,10 @@ impl TileTextureCache {
             let group: Vec<&(Job, Rc<inku_compositor::GpuSlot>)> =
                 from_resident.iter().filter(|(job, _)| (job.key.mip_factor, job.key.smooth) == (factor, smooth)).collect();
             let exp = factor.trailing_zeros() as u8;
-            let mut targets = Vec::with_capacity(group.len());
-            for (job, _) in &group {
-                let reuse = match self.textures.get(&job.key).map(|entry| &entry.texture) {
-                    Some(TileTex::Gpu(slot)) => Some(slot.clone()),
-                    _ => None,
-                };
-                match reuse.or_else(|| gpu.alloc(exp)) {
-                    Some(slot) => targets.push(slot),
-                    None => break,
-                }
-            }
+            let targets = level_slots(gpu, &self.textures, group.iter().map(|(job, _)| job), exp);
             let sources: Vec<_> = group.iter().map(|(_, slot)| slot.clone()).collect();
-            if targets.len() != group.len() || !gpu.reduce_resident(&targets, &sources, factor as u32, smooth) {
-                // (Not expected; the next pass simply tries again.)
-                continue;
-            }
+            // (Not expected to fail; the next pass simply tries again.)
+            let Some(targets) = targets.filter(|targets| gpu.reduce_resident(targets, &sources, factor as u32, smooth)) else { continue };
             for ((job, _), slot) in group.iter().zip(targets) {
                 self.prepared.remove(&job.key);
                 self.textures.insert(
@@ -434,33 +436,12 @@ impl TileTextureCache {
             let group: Vec<Job>;
             (group, direct) = direct.into_iter().partition(|job| (job.key.mip_factor, job.key.smooth) == (factor, smooth));
             let exp = factor.trailing_zeros() as u8;
-            let mut slots = Vec::with_capacity(group.len());
-            for job in &group {
-                let reuse = match self.textures.get(&job.key).map(|entry| &entry.texture) {
-                    Some(TileTex::Gpu(slot)) => Some(slot.clone()),
-                    _ => None,
-                };
-                match reuse.or_else(|| gpu.alloc(exp)) {
-                    Some(slot) => slots.push(slot),
-                    None => break,
-                }
-            }
-            if slots.len() != group.len() {
+            let Some(slots) = level_slots(gpu, &self.textures, group.iter(), exp) else {
                 rest.extend(group);
                 continue;
-            }
-            // Interior tiles' pictures are put together in the GPU's upload memory; canvas-edge
-            // tiles repeat their edge pixels into the gutter first (as on the CPU path).
-            let edges: Vec<Option<Vec<u32>>> = group.iter().map(|job| job.on_border().then(|| job.picture())).collect();
-            let tiles: Vec<inku_mip::TileSource> = group
-                .iter()
-                .zip(&edges)
-                .map(|(job, edge)| match (edge, job.window()) {
-                    (Some(p), _) => inku_mip::TileSource::Pixels(p),
-                    (None, Some(window)) => inku_mip::TileSource::Window(window),
-                    (None, None) => unreachable!("projection jobs are left to the CPU"),
-                })
-                .collect();
+            };
+            let edges = edge_pictures(&group);
+            let tiles = tile_sources(&group, &edges);
             if !gpu.reduce_into(&slots, &tiles, factor as u32, smooth) {
                 rest.extend(group);
                 continue;

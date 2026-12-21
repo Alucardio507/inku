@@ -67,14 +67,7 @@ pub fn read_buffer(context: &crate::GpuContext, buffer: &wgpu::Buffer) -> Option
     let mut encoder = context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku read back") });
     encoder.copy_buffer_to_buffer(buffer, 0, &readback, 0, buffer.size());
     context.submit_with("read back", format!("{} MB", buffer.size() >> 20), [encoder.finish()]);
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    readback.slice(..).map_async(wgpu::MapMode::Read, move |result| {
-        let _ = tx.send(result);
-    });
-    if !context.wait(None, None) {
-        return None;
-    }
-    rx.recv_timeout(std::time::Duration::from_secs(1)).ok()?.ok()?;
+    context.map(readback.slice(..), wgpu::MapMode::Read)?;
     let bytes = readback.slice(..).get_mapped_range().ok()?.to_vec();
     Some(bytes)
 }

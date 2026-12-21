@@ -204,7 +204,6 @@ impl LayerStack {
     /// blended with its neighbours). With `n` = 1 that is plain hard pixels; a bigger `n` smooths
     /// a view that shows several canvas pixels per screen pixel. What is outside the canvas is
     /// transparent. Rows are done on all cores, from the tile buffers.
-    #[allow(dead_code)]
     pub fn sample_area(&self, w: usize, h: usize, n: usize, at: impl Fn(f64, f64) -> (f64, f64) + Send + Sync) -> Vec<u8> {
         self.sample_area_part(w, h, n, LayerPart::All, at)
     }

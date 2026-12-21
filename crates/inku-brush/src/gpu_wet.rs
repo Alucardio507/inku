@@ -771,16 +771,7 @@ impl SmudgeGpu {
         if self.dirty.due(true) {
             self.read_back()?;
         }
-        let ctx = self.ctx.clone();
-        let held = self.readbacks.take_held();
-        let mut readbacks = std::mem::replace(&mut self.readbacks, Readbacks::new("inku blend readback"));
-        readbacks.set_hold(false);
-        Ok(Box::new(move |visit| {
-            let held_ok = held.is_none_or(|h| h.apply(|view, rects| visit_gathered(view, rects, visit)).is_ok());
-            if !held_ok || readbacks.collect(&ctx, Collect::All, |view, rects| visit_gathered(view, rects, visit)).is_err() {
-                inku_diag::log::warn("GPU blend results were lost; part of this stroke may be missing");
-            }
-        }))
+        Ok(self.readbacks.detach(&self.ctx, "blend", Box::new(|view, rects, visit| visit_gathered(view, rects, visit))))
     }
 
     /// Keep finished results (`take_held`) instead of handing them to `collect`'s `visit`.
@@ -790,12 +781,7 @@ impl SmudgeGpu {
 
     /// The results held since the last call, to be visited on any thread (as `detach`'s).
     pub(crate) fn take_held(&mut self) -> Option<crate::readback::Visits> {
-        let held = self.readbacks.take_held()?;
-        Some(Box::new(move |visit| {
-            if held.apply(|view, rects| visit_gathered(view, rects, visit)).is_err() {
-                inku_diag::log::warn("GPU blend results were lost; part of this stroke may be missing");
-            }
-        }))
+        self.readbacks.held_visits("blend", Box::new(|view, rects, visit| visit_gathered(view, rects, visit)))
     }
 
     /// Keep (or stop keeping) a GPU-side copy of each submit's results (see `capture`).
