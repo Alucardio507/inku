@@ -7,6 +7,7 @@ mod capture;
 mod demo;
 mod fft;
 mod memory;
+mod mood;
 mod outputs;
 
 #[cfg(feature = "testing")]
@@ -82,6 +83,24 @@ pub struct Sound {
     /// notes that go together point the same way, so a change of chord turns it. Near the middle:
     /// no clear notes.
     pub tone: [f32; 2],
+    /// How much of each of the twelve notes sounds, 0..1, in the order of the circle of fifths
+    /// (neighbours go together), and how often the chord has changed.
+    pub notes_now: [f32; 12],
+    pub chords: u32,
+    /// -1 = minor .. 1 = major, over some seconds; near 0: neither, or no clear notes.
+    pub mode: f32,
+    /// 0 = the notes go together .. 1 = they rub.
+    pub rub: f32,
+    /// How much the melody's note swings, 0..1.
+    pub vibrato: f32,
+    /// 0 = long tones .. 1 = all hits.
+    pub punch: f32,
+    /// 0 = the same on both sides .. 1 = nothing in common.
+    pub wide: f32,
+    /// -1 = dying away .. 1 = swelling, over a phrase.
+    pub swell: f32,
+    /// A gap in the music: it holds its breath.
+    pub breath: bool,
     /// The same as `balance` for each pitch range (0 for the lowest: they have no side to speak of).
     pub pan: [f32; BANDS],
     /// -1 = all of it on the left .. 1 = all of it on the right.

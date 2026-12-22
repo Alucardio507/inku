@@ -302,6 +302,17 @@ pub fn set_sound_strength(strength: f32) {
     set_value("app.sound_strength".into(), ((strength - 1.0).abs() > 1e-3).then(|| format!("{strength:.2}")));
 }
 
+/// How far the sound may take the background's colours from the drawing's own: 0 = not at all .. 1 = anywhere.
+pub fn sound_colours() -> f32 {
+    with_store(|s| s.get("app.sound_colours").and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite()).map_or(SOUND_COLOURS, |v| v.clamp(0.0, 1.0)))
+}
+
+pub fn set_sound_colours(freedom: f32) {
+    set_value("app.sound_colours".into(), ((freedom - SOUND_COLOURS).abs() > 1e-3).then(|| format!("{freedom:.2}")));
+}
+
+const SOUND_COLOURS: f32 = 0.2;
+
 pub fn show_version_in_title() -> bool {
     with_store(|s| parse_bool(s.get("app.show_version_in_title"), false))
 }

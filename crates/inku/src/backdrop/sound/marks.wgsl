@@ -2,13 +2,15 @@
 
 // A pitch range's height in contour line `k`, `x` = 0..15 along the ranges, rounded between them.
 fn height(k: i32, x: f32) -> f32 {
-    let i = i32(clamp(x, 0.0, 14.999));
-    let f = smoothstep(0.0, 1.0, x - f32(i));
-    let a = u.sound.heights[k * 4 + i / 4][i % 4];
-    let j = i + 1;
-    let b = u.sound.heights[k * 4 + j / 4][j % 4];
+    let i = i32(clamp(floor(x + 0.5), 0.0, 15.0));
+    let f = clamp(x + 0.5 - f32(i), 0.0, 1.0);
+    let i0 = max(i - 1, 0);
+    let i2 = min(i + 1, 15);
+    let a = u.sound.heights[k * 4 + i0 / 4][i0 % 4];
+    let b = u.sound.heights[k * 4 + i / 4][i % 4];
+    let c = u.sound.heights[k * 4 + i2 / 4][i2 % 4];
     // (Lying flat at both ends, where the ranges turn round.)
-    return mix(a, b, f) * smoothstep(0.0, 1.5, x) * smoothstep(15.0, 13.5, x);
+    return (0.5 * (1.0 - f) * (1.0 - f) * a + (0.5 + f * (1.0 - f)) * b + 0.5 * f * f * c) * smoothstep(0.0, 1.5, x) * smoothstep(15.0, 13.5, x);
 }
 
 // The contour lines at a place, as ridges in liquid glass: every line is all of the pitch ranges at
@@ -28,7 +30,7 @@ fn contours(away: f32, turn: f32) -> vec2<f32> {
         let round = abs(turn) / 3.14159265 * style.x;
         let x = (1.0 - abs(1.0 - (round - 2.0 * floor(round * 0.5)))) * 15.0;
         let h = height(k, x);
-        let at_ = (f32(k) + u.sound.flow.z) * gap + h * h * 2.6 * gap;
+        let at_ = (f32(k) + u.sound.flow.z) * gap + h * h * 2.6 * gap / sqrt(style.x);
         // (Louder, the thicker the glass.)
         let v = (away - at_) / (wide * (0.7 + 0.8 * h));
         // (Beaded in some scenes: glass gathered into drops along the line, a few per side.)
@@ -69,11 +71,12 @@ fn figure(away: f32, turn: f32) -> vec2<f32> {
             continue;
         }
         let r = away / (0.32 * size) * f.y * 3.14159265;
-        let t = turn * f.x;
+        // (Curving as it goes out, one way for the tune and the other for the bass.)
+        let t = turn * f.x + select(3.2, -2.4, i == 2) * away / size * sqrt(f.x);
         let spin = u.sound.flow.w * select(1.0, -1.0, i == 2);
         let z = sin(t + spin) * sin(r + 0.6) + 0.55 * cos(2.0 * t - spin) * cos(r * 0.62);
-        // It gathers slowly: a haze at first, then ever finer lines.
-        let fine = mix(10.0, 90.0, f.z);
+        // It gathers slowly: a haze at first, then ever clearer lines.
+        let fine = mix(7.0, 36.0, f.z);
         let reach = exp(-away / ((0.1 + 0.2 * f.z) * size));
         out += vec2<f32>(exp(-z * z * fine) * (0.3 + 0.7 * f.z), z) * f.w * reach;
     }

@@ -10,7 +10,10 @@
 //!   long notes gather into figures; noise frays the rings that pure notes leave smooth (`marks`).
 //! * Memory: each part of a song has its own style and gets it back when it returns, what was
 //!   not heard lately stands out, and the tempo goes on for a while without its beats.
-//! * The more goes on at once, the less each fine thing shows: it stays clear.
+//! * Nothing gives way when much goes on: the shapes are glass, and light gathers where they cross.
+//! * Mood (`feel`): chords hang curtains of light at the window's edges; minor is dusky and major
+//!   light, long tones soft and hits crisp; a part unfolds as it plays; it all holds its breath
+//!   with the music. The colours are the drawing's own, as far as the setting says.
 //! * Waiting for the bass draws everything in, and its return lets go of a wave across the window.
 //! * Hard hits, loud passages and bright sound do more of all this than soft, quiet and dark ones.
 //! * Tongues of light on its border, one per pitch range, each side its own; a snare twists it all; a kick parts red
@@ -19,8 +22,10 @@
 //! Silence is exactly the plain background. Removing this feature = deleting this
 //! folder, its few call sites in `backdrop`, `dock/sound.rs` and the `inku-audio` crate.
 
+mod feel;
 mod marks;
 
+use self::feel::{Feel, Hues};
 use self::marks::{DROPS, Drops, FIGURES, Figures, RIDGES, RUNNERS, Ridges, Runners, Scene};
 use super::{BLOBS, Uniforms};
 use inku_audio::{BANDS, Listener, Sound, Source};
@@ -102,6 +107,10 @@ pub(super) struct Heard {
     figures: [[f32; 4]; FIGURES],
     ridges: [[f32; 4]; RIDGES],
     heights: [[f32; 4]; RIDGES * BANDS / 4],
+    mood: [f32; 4],
+    air: [f32; 4],
+    slow: [f32; 4],
+    notes: [[f32; 4]; 3],
 }
 
 /// How long the wave a drop in the music lets go of lasts (s).
@@ -158,9 +167,10 @@ pub(super) struct Pulse {
     /// A huge sound: how much of it is left, 0..1, and the swirl it set off (signed).
     surge: f32,
     swirl: f32,
-    /// The colours turned (radians): huge sounds and new parts of a song turn them on.
-    whirl: f32,
-    whirl_goal: f32,
+    feel: Feel,
+    /// The colours: huge sounds and new parts of a song turn them.
+    hues: Hues,
+    freedom: f32,
     /// Since the last huge sound (s): one is rare, or it would be the usual.
     since_huge: f32,
     changes: u32,
@@ -212,8 +222,9 @@ impl Default for Pulse {
             hush: 1.0,
             surge: 0.0,
             swirl: 0.0,
-            whirl: 0.0,
-            whirl_goal: 0.0,
+            feel: Feel::new(),
+            hues: Hues::new(),
+            freedom: 0.0,
             since_huge: 0.0,
             changes: 0,
             lift: 1.0,
@@ -266,16 +277,26 @@ impl Pulse {
             self.since_huge = 0.0;
             self.surge = 1.0;
             self.swirl = if sound.beats.is_multiple_of(2) { 1.0 } else { -1.0 };
-            self.whirl_goal += 0.8; // (onwards round the colours: back and forth would undo itself)
+            self.hues.step(0.8);
         }
         if sound.changes > self.changes {
-            self.surge = self.surge.max(0.45);
-            self.whirl_goal = if sound.known { 2.4 * marks::chance(sound.part, 0.618) - 1.2 } else { self.whirl_goal + 1.3 };
+            self.surge = self.surge.max(0.25);
+            if sound.known {
+                self.hues.go_to(1.4 * marks::chance(sound.part, 0.618) - 0.7);
+            } else {
+                self.hues.step(1.1);
+            }
         }
         self.changes = sound.changes;
         ease(&mut self.surge, 0.0, 0.45);
         ease(&mut self.swirl, 0.0, 0.7);
-        ease(&mut self.whirl, self.whirl_goal, 0.9);
+        self.hues.advance(dt, self.freedom);
+        // (Music that held its breath lets it go.)
+        let held = self.feel.breath;
+        self.feel.advance(dt, sound);
+        if held > 0.6 && !sound.breath && sound.level > 0.05 {
+            self.surge = self.surge.max(0.35 * held);
+        }
         if sound.snaps > self.snaps {
             let force = (0.3 + 0.8 * sound.snap_force) * loud;
             self.snapped = if sound.snaps.is_multiple_of(2) { force } else { -force };
@@ -309,7 +330,7 @@ impl Pulse {
             self.beat -= off * (1.0 - 0.5 * self.steady);
         }
         self.beat = self.beat.rem_euclid(1.0);
-        self.scene.glide(Scene::of(sound.part, sound.lift), dt);
+        self.scene.glide(Scene::of(sound.part, sound.lift), dt * self.feel.pace());
         self.drops.advance(dt, sound, delicate);
         self.runners.advance(dt, sound, delicate);
         self.figures.advance(dt, sound, delicate);
@@ -320,6 +341,8 @@ impl Pulse {
         // (Quiet ranges stand up too when nothing louder is there to be seen next to.)
         let lift = 1.0 + self.hush * (0.75 / any.max(0.2) - 1.0).max(0.0);
         let heights = heights.map(|h| (h * lift).min(1.2));
+        // (Rounded off with their neighbours: glass has no teeth.)
+        let heights = std::array::from_fn(|b| 0.5 * heights[b] + 0.25 * (heights[b.saturating_sub(1)] + heights[(b + 1).min(BANDS - 1)]));
         self.ridges.advance(dt, (0.5 * self.period).clamp(0.2, 0.4), &heights, shows, &self.scene);
         self.wave_age = (self.wave_age + dt).min(WAVE_LIFE);
         if sound.drops > self.waves {
@@ -340,6 +363,7 @@ impl Pulse {
         self.now[0] = (0.85 * self.now[0] + 0.5 * loud * self.kick).min(1.1);
         self.keep(dt, before, line_before);
         self.fine = if self.moving() { 8.0 } else { (self.fine - dt).max(0.0) };
+        let dt = dt * self.feel.pace();
         self.flow += (dt * self.share() * (2.5 * self.energy + 4.0 * self.kick + 2.0 * self.tension)) as f64;
         self.shimmer = (self.shimmer + (dt * (0.5 + 2.5 * self.now[3] + 1.5 * self.kick + 3.0 * self.tension)) as f64) % LAP;
         self.rays = (self.rays + (dt * (0.3 + 1.5 * self.now[2])) as f64) % LAP;
@@ -378,12 +402,17 @@ impl Pulse {
         let (now, past) = (self.now.iter(), self.past.iter().flatten());
         // (The melody's pitch stays where it was: how clear it is tells whether it shows.)
         let line = self.line.iter().chain([&self.line_now]).any(|l| l[1] > STILL);
-        let running = self.wave_age < WAVE_LIFE || self.drops.live() || self.runners.live() || self.ridges.live() || self.figures.live();
+        let running = self.wave_age < WAVE_LIFE || self.drops.live() || self.runners.live() || self.ridges.live() || self.figures.live() || self.feel.live();
         line || running || self.kick.max(self.struck).max(self.twist.abs()).max(self.surge).max(self.swirl.abs()).max(self.energy).max(self.tension) > STILL || self.bands.iter().chain(now).chain(past).any(|&b| b > STILL)
     }
 
     pub(super) fn flow(&self) -> f64 {
         self.flow
+    }
+
+    /// How far the sound may take the colours from the drawing's own, 0..1.
+    pub(super) fn let_colours_go(&mut self, freedom: f32) {
+        self.freedom = freedom;
     }
 
     /// How much is playing, 0..1: colours turned away go back as it ends.
@@ -403,7 +432,7 @@ impl Pulse {
         let share = self.share();
         let kick = self.kick * share;
         // The harmony turns the colours a little: chords that go together stay close.
-        let (sin, cos) = ((0.55 * self.tone[0] + self.whirl * self.presence()) * share.min(1.0)).sin_cos();
+        let (sin, cos) = (self.hues.turn(self.tone[0]) * self.presence() * share.min(1.0)).sin_cos();
         let mut by_size: [usize; BLOBS] = std::array::from_fn(|i| i);
         by_size.sort_by(|&a, &b| u.blob[b][2].total_cmp(&u.blob[a][2]));
         // (The others swell along with the loudest a little, or they would squeeze a silent one out;
@@ -421,8 +450,11 @@ impl Pulse {
             // goes deeper, or nothing would show.
             let colour = &mut u.pal[i];
             let pale = super::smoothstep(0.6, 0.9, colour[0]) * band.min(1.0);
-            colour[0] -= 0.04 * pale;
-            let rich = 1.0 + 0.35 * band + 0.6 * pale;
+            colour[0] -= 0.015 * pale;
+            // Major is a little lighter, minor darker (paper hardly: grey is not a mood).
+            let mood = self.feel.valence * self.presence() * share.min(1.0);
+            colour[0] += mood * if mood > 0.0 { 0.05 * (1.0 - colour[0]) } else { 0.09 * colour[0] * (1.0 - super::smoothstep(0.7, 0.95, colour[0])) };
+            let rich = 1.0 + 0.35 * band + (0.2 + 0.4 * self.hues.freedom) * pale + 0.12 * mood;
             (colour[1], colour[2]) = (rich * (colour[1] * cos - colour[2] * sin), rich * (colour[1] * sin + colour[2] * cos));
         }
         u.b[1] *= 1.0 + 0.35 * self.energy * share + 0.3 * kick; // the warp
@@ -437,14 +469,18 @@ impl Pulse {
         u.sound = self.heard(u, share);
     }
 
+    /// How far the rings come loose in one of their three sets of lobes: more as the part unfolds,
+    /// and never quite the same.
+    fn lobe(&self, i: usize) -> f32 {
+        self.scene.lobes[i] * (0.55 + 0.6 * self.feel.unfold) * (1.0 + 0.4 * self.feel.wander(i))
+    }
+
     /// What sound.wgsl draws from.
     fn heard(&self, u: &Uniforms, share: f32) -> Heard {
         let size = (u.a[0] * u.c[0]).max(u.a[1] * u.c[1]).max(1.0);
         // Rings cross about a third of the window a second.
         let speed = 0.36 * size;
-        // Two colours well apart, from the background's own hue, turned by the harmony.
-        let hue = u.glow[3].atan2(u.glow[2]) + 1.2 * self.tone[1] + self.whirl;
-        let voice = hue + 1.9 + 0.9 * self.tone[0];
+        let dyes = feel::dyes([u.glow[2], u.glow[3]], &u.pal, self.hues.turn(self.tone[1]), self.tone[0], self.hues.freedom);
         let light = u.pal.iter().map(|c| c[0]).sum::<f32>() / BLOBS as f32;
         // The canvas's middle on screen: `m` and `d` lead from the screen to the canvas.
         let ([a, b, c, d], [x, y]) = (u.m, [u.d[2] - u.d[0], u.d[3] - u.d[1]]);
@@ -457,7 +493,7 @@ impl Pulse {
         Heard {
             how: [share, PAST_HZ / speed, self.since, 0.5 * size],
             push: [self.now[0], self.kick, self.twist, self.now[3]],
-            hue: [0.11 * hue.cos(), 0.11 * hue.sin(), 0.12 * voice.cos(), 0.12 * voice.sin()],
+            hue: [dyes[0][0], dyes[0][1], dyes[1][0], dyes[1][1]],
             look: [self.shimmer as f32, 0.016 * size, super::smoothstep(0.5, 0.8, light), self.rays as f32],
             middle: [middle[0], middle[1], size, self.surge],
             now: self.now,
@@ -468,13 +504,18 @@ impl Pulse {
             drops: self.drops.places(middle, half, window),
             past: self.past,
             line: self.line,
-            flow: [0.019 * size * self.scene.apart, 0.006 * size, self.ridges.out, self.figures.spin()],
+            // (Long tones: wide soft glass, further apart; hits: thinner and closer.)
+            flow: [0.019 * size * self.scene.apart * (1.25 - 0.3 * self.feel.punch + 0.12 * self.feel.wander(3)), 0.006 * size * (1.6 - 0.8 * self.feel.punch), self.ridges.out, self.figures.spin()],
             // (The tempo's own breath: a swell on each beat, heard or only expected.)
-            shape: [self.scene.lobes[0], self.scene.lobes[1], self.scene.lobes[2], self.steady * (-3.5 * self.beat).exp()],
+            shape: [self.lobe(0), self.lobe(1), self.lobe(2), self.steady * (-3.5 * self.beat).exp()],
             runners: self.runners.places(4.0 * self.period),
             figures: self.figures.shapes(),
             ridges: self.ridges.styles(),
             heights: self.ridges.heights(),
+            mood: [self.hues.freedom, self.feel.valence * self.presence(), self.feel.grit, 0.0],
+            air: [self.feel.wide, self.feel.swell * self.presence(), self.feel.vibrato, self.feel.breath],
+            slow: [self.feel.unfold, self.feel.drift(), self.feel.punch, self.feel.bloom],
+            notes: std::array::from_fn(|i| std::array::from_fn(|j| self.feel.notes[i * 4 + j])),
         }
     }
 }
@@ -575,17 +616,16 @@ mod tests {
         let mut pulse = Pulse::default();
         let mut turns = 0;
         let mut last = 0.0;
+        pulse.let_colours_go(1.0);
         for i in 0..1000u32 {
             // (Ten seconds of the hardest hits in the most intense passage, four a second.)
             let sound = Sound { level: 1.0, lift: 1.0, beat_force: 1.0, beats: i / 25, bands: [0.8; BANDS], ..Sound::default() };
             pulse.advance(0.01, &sound, 1.0, false);
-            if (pulse.whirl_goal - last).abs() > 0.1 {
-                turns += 1;
-                last = pulse.whirl_goal;
-            }
+            turns += (pulse.surge > last + 0.5) as u32;
+            last = pulse.surge;
         }
         assert!((2..=3).contains(&turns), "{turns}");
-        assert!(pulse.whirl.abs() > 0.3);
+        assert!(pulse.hues.turn(0.0).abs() > 0.3);
     }
 
     #[test]

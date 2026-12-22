@@ -31,8 +31,9 @@ app/pacing.rs ~400L Frame pacing: as many frames as the work allows, up to the d
 app/size_card.rs ~700L The size card, inside the window: pick a new canvas's width, height
 app/window.rs ~150L Window helpers: fullscreen, refresh rate, the title bar's north arrow
 backdrop/mod.rs ~1300L The living background behind the canvas: soft blobs in the drawing's
+backdrop/sound/feel.rs ~200L The mood of the background: what changes over seconds and minutes
 backdrop/sound/marks.rs ~300L The shapes the sound leaves around the canvas, each with a life
-backdrop/sound/mod.rs ~600L The background moving to what the computer plays (Settings > "React
+backdrop/sound/mod.rs ~650L The background moving to what the computer plays (Settings > "React
 bench/drive.rs ~1000L Driving a scenario frame by frame: the drawing it starts from, each
 bench/env.rs ~350L The machine and its environment: the settings a run is pinned to, where
 bench/mod.rs ~700L Scripted benchmark: drives the real canvas on the real frame clock
@@ -78,7 +79,7 @@ dock/layers.rs ~800L The layers popover: a row per layer (preview, name, visibil
 dock/layout.rs ~400L Where the dock sits and how it shows: its rectangle at an edge, how far
 dock/mod.rs ~450L The tool dock: a small panel at one edge of the window that stays out
 dock/panel.rs ~950L The dock's panel: its controls (tool, size, opacity, colour), wiring
-dock/sound.rs ~100L Settings > "React to sound": the switch, and under it how strongly
+dock/sound.rs ~100L Settings > "React to sound": the switch, and under it how strongly, how
 effects_ui/fields.rs ~400L The effect bar's settings: one widget per setting (`Field`), built
 effects_ui/layout.rs ~150L Where the settings sit in the bar: the spots they keep, the cell width
 effects_ui/mod.rs ~550L The effect bar: where an effect's settings are set, over the canvas
@@ -88,7 +89,7 @@ names.rs ~150L Random three-word drawing names ("quiet-amber-fox"), so a drawing
 no_wheel.rs ~50L The scroll wheel never changes a value: sliders and number fields
 perf_hud.rs ~900L The performance overlay: a small translucent panel over the canvas
 pointer_lock.rs ~150L Wayland pointer lock for the Ctrl+Alt brush resize: the mouse pointer
-settings.rs ~550L Small, versioned user preferences for inku
+settings.rs ~600L Small, versioned user preferences for inku
 thumb.rs ~250L Small thumbnails drawn by GSK on the GPU (the dock's navigator
 transform.rs ~200L The transform tool (Ctrl+T): move and scale the selection, or the whole
 ### inku-audio (crates/inku-audio/src/): What the computer is playing, as numbers a picture can follow: listening to an audio output (PipeWire) and its loudness by pitch, beats and stereo balance. Uses inku-diag
@@ -98,6 +99,7 @@ demo.rs ~50L A made-up beat (120 a minute: kick, snare, bass with a long low not
 fft.rs ~50L A small radix-2 FFT: one size, its tables made once
 lib.rs ~100L What the computer is playing, as numbers a picture can follow
 memory.rs ~250L What came before: the parts of a song (recognised when they come back
+mood.rs ~250L How the music feels rather than what strikes in it: major or minor, how
 outputs.rs ~50L The audio outputs there are to choose from, as PipeWire lists them
 testing.rs ~50L For tests in the crates above (the `testing` feature): sound worked out
 ### inku-brush (crates/inku-brush/src/): Brushes: everything between a pen sample and the pixels it changes (dynamics, the path, tips, presets, the ink and wet engines on the GPU), and the tools as data. Uses inku-core, inku-diag, inku-doc, inku-gpu

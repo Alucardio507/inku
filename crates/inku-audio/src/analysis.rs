@@ -3,6 +3,7 @@
 
 use crate::fft::Fft;
 use crate::memory::{Memory, Tempo};
+use crate::mood::Mood;
 use crate::{BANDS, Sound};
 
 pub(crate) const RATE: u32 = 48_000;
@@ -140,6 +141,11 @@ pub(crate) struct Analyser {
     gone: f32,
     memory: Memory,
     tempo: Tempo,
+    mood: Mood,
+    /// The energy of what the two sides do not share, in this hop so far.
+    side_now: f32,
+    /// The energy of the last whole hop.
+    all_hop: f32,
     /// The note held (semitones from the lowest of `NOTES`), and looks in a row that were off it.
     on_note: f32,
     off_note: u32,
@@ -179,6 +185,9 @@ impl Analyser {
             gone: 0.0,
             memory: Memory::new(),
             tempo: Tempo::new(),
+            mood: Mood::new(),
+            side_now: 0.0,
+            all_hop: 0.0,
             on_note: 0.0,
             off_note: 0,
             sound: Sound::default(),
@@ -200,6 +209,7 @@ impl Analyser {
                 low.push(middle);
             }
             self.all_now += middle * middle;
+            self.side_now += (l - r) * (l - r) * 0.25;
             self.low[0] += (middle - self.low[0]) * k;
             self.low[1] += (self.low[0] - self.low[1]) * k;
             self.low_now += self.low[1] * self.low[1];
@@ -228,6 +238,7 @@ impl Analyser {
             self.sound.beat_force = force;
         }
         let all = std::mem::take(&mut self.all_now) / HOP as f32;
+        self.all_hop = all;
         self.passage += (all - self.passage) * (1.0 - fade(0.4));
         self.passage_peak = (self.passage_peak * fade(30.0)).max(self.passage);
         self.sound.level = if self.passage < FLOOR * FLOOR { 0.0 } else { (self.passage / self.passage_peak).sqrt() };
@@ -264,6 +275,7 @@ impl Analyser {
         let size = |i: usize| self.long_work[i].0.hypot(self.long_work[i].1) / (LONG as f32 * 0.25);
         let (mut x, mut y, mut all) = (0.0, 0.0, 0.0);
         let (mut most, mut top) = (0.0, 0.0);
+        let mut notes = [0.0f32; 12];
         for i in (NOTES.0 / per_bin) as usize..(NOTES.1 / per_bin) as usize {
             let (before, here, after) = (size(i - 1), size(i), size(i + 1));
             if here < FLOOR || here <= before || here < after {
@@ -272,12 +284,14 @@ impl Analyser {
             // Where between the bins the top is.
             let off = 0.5 * (after - before) / (2.0 * here - before - after).max(1e-9);
             let note = 12.0 * ((i as f32 + off) * per_bin / 440.0).log2();
-            let turn = (note.round() * 7.0).rem_euclid(12.0) / 12.0 * std::f32::consts::TAU;
+            let fifth = (note.round() * 7.0).rem_euclid(12.0);
+            let turn = fifth / 12.0 * std::f32::consts::TAU;
             // (Halfway between two notes it could be either: that counts for nothing.)
             let sure = (1.0 - 2.0 * (note - note.round()).abs()) * here;
             x += turn.cos() * sure;
             y += turn.sin() * sure;
             all += here;
+            notes[fifth as usize % 12] += sure;
             // (The melody: a little in favour of the lower of two, or overtones would win.)
             let own = here * (440.0 / (i as f32 * per_bin)).powf(0.3);
             if own > most {
@@ -304,6 +318,7 @@ impl Analyser {
         } else if self.sound.clear < 1e-3 {
             self.sound.clear = 0.0;
         }
+        self.mood.notes((LONG_EVERY as usize * HOP) as f32 / RATE as f32, &notes, note, &mut self.sound);
         let goal = if all > FLOOR { [x / all, y / all] } else { [0.0; 2] };
         let k = 1.0 - fade(0.25).powi(LONG_EVERY as i32);
         for (now, goal) in self.sound.tone.iter_mut().zip(goal) {
@@ -409,8 +424,12 @@ impl Analyser {
                 *shown = 0.0;
             }
         }
-        self.note(&loud);
         let step = HOP as f32 / RATE as f32;
+        let bands = self.sound.bands;
+        let rise = bands.iter().zip(&self.before[0]).map(|(now, before)| (now - before).max(0.0)).sum::<f32>();
+        let side = std::mem::take(&mut self.side_now) / HOP as f32;
+        self.mood.motion(step, self.all_hop, side, rise, bands.iter().sum(), &mut self.sound);
+        self.note(&loud);
         // (Against its own loudest: a kick alone has died away before this counts for much.)
         let low = loud[..LOWS].iter().zip(&self.peaks).map(|(l, p)| if *l > FLOOR { l / p } else { 0.0 }).fold(0.0f32, f32::max);
         self.sound.bass_held = if low > 0.45 { self.sound.bass_held + step } else { 0.0 };

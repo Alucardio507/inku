@@ -1,5 +1,5 @@
-//! Settings > "React to sound": the switch, and under it how strongly and the outputs to listen to (in the panel
-//! itself: a list that pops up would close the settings).
+//! Settings > "React to sound": the switch, and under it how strongly, how freely with the colours,
+//! and the outputs to listen to (in the panel itself: a list that pops up would close the settings).
 
 use super::*;
 
@@ -16,17 +16,8 @@ pub(super) fn rows(living_backdrop: &gtk::Switch) -> gtk::Box {
     row.append(&name);
     row.append(&on);
 
-    let strength = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 200.0, 5.0);
-    strength.set_draw_value(false);
-    strength.set_hexpand(true);
-    strength.set_focusable(false);
-    strength.set_tooltip_text(Some("How strongly the background moves to the sound"));
-    crate::no_wheel::ignore_wheel(&strength);
-    strength.set_value(crate::settings::sound_strength() as f64 * 100.0);
-    strength.connect_value_changed(|s| crate::settings::set_sound_strength(s.value() as f32 / 100.0));
-    let strength_row = gtk::Box::new(gtk::Orientation::Horizontal, 16);
-    strength_row.append(&gtk::Label::new(Some("Strength")));
-    strength_row.append(&strength);
+    let strength = slider("Strength", "How strongly the background moves to the sound", 200.0, crate::settings::sound_strength(), crate::settings::set_sound_strength);
+    let colours = slider("Colours", "How far the sound may take the colours from the drawing's own: left = never, right = anywhere", 100.0, crate::settings::sound_colours(), crate::settings::set_sound_colours);
 
     let list = gtk::Box::new(gtk::Orientation::Vertical, 4);
     // (What is plugged in changes: asked again each time the list comes into view.)
@@ -39,7 +30,8 @@ pub(super) fn rows(living_backdrop: &gtk::Switch) -> gtk::Box {
     });
     let more = gtk::Box::new(gtk::Orientation::Vertical, 6);
     more.set_visible(on.is_active());
-    more.append(&strength_row);
+    more.append(&strength);
+    more.append(&colours);
     more.append(&list);
     let shown = more.clone();
     on.connect_active_notify(move |s| {
@@ -52,6 +44,25 @@ pub(super) fn rows(living_backdrop: &gtk::Switch) -> gtk::Box {
     all.append(&more);
     living_backdrop.bind_property("active", &all, "sensitive").sync_create().build();
     all
+}
+
+/// A named slider from 0 to `most` percent.
+fn slider(name: &str, tip: &str, most: f64, now: f32, set: fn(f32)) -> gtk::Box {
+    let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, most, 5.0);
+    scale.set_draw_value(false);
+    scale.set_hexpand(true);
+    scale.set_focusable(false);
+    scale.set_tooltip_text(Some(tip));
+    crate::no_wheel::ignore_wheel(&scale);
+    scale.set_value(now as f64 * 100.0);
+    scale.connect_value_changed(move |s| set(s.value() as f32 / 100.0));
+    let label = gtk::Label::new(Some(name));
+    label.set_xalign(0.0);
+    label.set_width_chars(8);
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 16);
+    row.append(&label);
+    row.append(&scale);
+    row
 }
 
 /// One button per output, "Automatic" first. An output chosen earlier that is gone stays listed.
