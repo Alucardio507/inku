@@ -32,8 +32,9 @@ app/size_card.rs ~700L The size card, inside the window: pick a new canvas's wid
 app/window.rs ~150L Window helpers: fullscreen, refresh rate, the title bar's north arrow
 backdrop/mod.rs ~1300L The living background behind the canvas: soft blobs in the drawing's
 backdrop/sound/feel.rs ~200L The mood of the background: what changes over seconds and minutes
-backdrop/sound/marks.rs ~300L The shapes the sound leaves around the canvas, each with a life
-backdrop/sound/mod.rs ~650L The background moving to what the computer plays (Settings > "React
+backdrop/sound/marks.rs ~350L The shapes the sound leaves around the canvas, each with a life
+backdrop/sound/mod.rs ~700L The background moving to what the computer plays (Settings > "React
+backdrop/sound/visions.rs ~300L The big effects that come and go with what the music does (drawn
 bench/drive.rs ~1000L Driving a scenario frame by frame: the drawing it starts from, each
 bench/env.rs ~350L The machine and its environment: the settings a run is pinned to, where
 bench/mod.rs ~700L Scripted benchmark: drives the real canvas on the real frame clock
@@ -99,7 +100,7 @@ demo.rs ~50L A made-up beat (120 a minute: kick, snare, bass with a long low not
 fft.rs ~50L A small radix-2 FFT: one size, its tables made once
 lib.rs ~100L What the computer is playing, as numbers a picture can follow
 memory.rs ~250L What came before: the parts of a song (recognised when they come back
-mood.rs ~250L How the music feels rather than what strikes in it: major or minor, how
+mood.rs ~300L How the music feels rather than what strikes in it: major or minor, how
 outputs.rs ~50L The audio outputs there are to choose from, as PipeWire lists them
 testing.rs ~50L For tests in the crates above (the `testing` feature): sound worked out
 ### inku-brush (crates/inku-brush/src/): Brushes: everything between a pen sample and the pixels it changes (dynamics, the path, tips, presets, the ink and wet engines on the GPU), and the tools as data. Uses inku-core, inku-diag, inku-doc, inku-gpu

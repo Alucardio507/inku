@@ -51,7 +51,7 @@ const GAPS: usize = 8;
 const STILL_FRAMES: u32 = 3;
 /// Bytes between two frames' uniforms in the uniform buffer (a multiple of every device's
 /// dynamic offset alignment, which is at most 256).
-const STRIDE: u64 = 6912;
+const STRIDE: u64 = 7168;
 const _: () = assert!(std::mem::size_of::<Uniforms>() as u64 <= STRIDE);
 /// Readbacks kept in flight at most (1 during a gesture).
 const RING: usize = 3;
@@ -75,7 +75,7 @@ const L_CAP: f32 = 0.96;
 /// Shown while the drawing has no colour yet (the lab's "Dark ink").
 const DEFAULT_PALETTE: [u32; 5] = [0x1a1a2e, 0x16213e, 0x0f3460, 0x2b2d42, 0x3d1e6d];
 
-const SHADER: &str = concat!(include_str!("backdrop.wgsl"), include_str!("sound/sound.wgsl"), include_str!("sound/marks.wgsl"), include_str!("sound/feel.wgsl"));
+const SHADER: &str = concat!(include_str!("backdrop.wgsl"), include_str!("sound/sound.wgsl"), include_str!("sound/marks.wgsl"), include_str!("sound/feel.wgsl"), include_str!("sound/visions.wgsl"));
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]

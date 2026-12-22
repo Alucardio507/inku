@@ -195,6 +195,11 @@ impl Ridges {
             self.bands.copy_within(..RIDGES - 1, 1);
             self.style[0][2] = 0.0;
         }
+        // (They die away on their way, sooner once nothing follows them.)
+        let fade = (-dt / if strength > 0.1 { 4.0 } else { 0.8 }).exp();
+        for s in &mut self.style {
+            s[2] *= fade;
+        }
         // (It comes up as it sets off, and keeps the highest each range got to: nothing is missed.)
         self.style[0] = [scene.turns, scene.cut, self.style[0][2].max(strength * (self.out * 3.0).min(1.0)), 0.0];
         if self.out < dt / every {

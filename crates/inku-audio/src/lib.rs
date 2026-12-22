@@ -16,6 +16,11 @@ pub mod testing;
 pub use capture::Listener;
 pub use outputs::{Output, outputs};
 
+/// 0 below `from`, 1 above `to`, straight between.
+pub(crate) fn ramp(from: f32, to: f32, x: f32) -> f32 {
+    ((x - from) / (to - from)).clamp(0.0, 1.0)
+}
+
 /// The pitch ranges the sound is split into, lowest first.
 pub const BANDS: usize = 16;
 
@@ -99,6 +104,14 @@ pub struct Sound {
     pub wide: f32,
     /// -1 = dying away .. 1 = swelling, over a phrase.
     pub swell: f32,
+    /// How loud it really is, 0 = barely there .. 1 = as loud as it gets (the rest of these are
+    /// next to what the music has been lately).
+    pub volume: f32,
+    /// A sudden jump in loudness, 0..1, gone again in a fifth of a second.
+    pub spike: f32,
+    /// Hits of any kind a second, and how insane it all is, 0..1: loud, dense and harsh at once.
+    pub rush: f32,
+    pub frenzy: f32,
     /// A gap in the music: it holds its breath.
     pub breath: bool,
     /// The same as `balance` for each pitch range (0 for the lowest: they have no side to speak of).

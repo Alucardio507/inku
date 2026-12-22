@@ -1,6 +1,6 @@
 //! How the music feels rather than what strikes in it: major or minor, how much its notes rub,
 //! when the chord changes, whether it is played in hits or in long tones, how wide it is, whether
-//! it swells, and when it holds its breath.
+//! it swells, when it holds its breath, and when it goes insane.
 
 use crate::Sound;
 use crate::analysis::FLOOR;
@@ -34,6 +34,9 @@ pub(crate) struct Mood {
     short: f32,
     phrase: f32,
     quiet_for: f32,
+    /// Loudness over a second (the spikes stand out from it), and the hits counted so far.
+    second: f32,
+    hits: u32,
     /// Energy of what both sides share and of what they do not.
     mid: f32,
     side: f32,
@@ -71,6 +74,8 @@ impl Mood {
             short: 0.0,
             phrase: 0.0,
             quiet_for: 0.0,
+            second: 0.0,
+            hits: 0,
             mid: 0.0,
             side: 0.0,
         }
@@ -144,6 +149,21 @@ impl Mood {
         sound.punch = if self.loud > 1e-3 { ((self.rises / self.loud - 0.03) * 9.0).clamp(0.0, 1.0) } else { 0.0 };
         let all = mid + side;
         ease(&mut self.moment, all, dt, 0.015);
+        // (-48 dB and less is nothing, -10 dB all there is: most loud music sits there.)
+        let volume = ((10.0 * self.moment.max(1e-9).log10() + 48.0) / 38.0).clamp(0.0, 1.0);
+        let tau = if volume > sound.volume { 0.02 } else { 0.25 };
+        ease(&mut sound.volume, volume, dt, tau);
+        let jump = (self.moment / self.second.max(FLOOR * FLOOR)).max(1e-3).log2();
+        let spike = ((jump - 1.0) / 2.5).clamp(0.0, 1.0) * volume;
+        sound.spike = spike.max(sound.spike * (-dt / 0.09).exp());
+        ease(&mut self.second, all, dt, 0.8);
+        let hits = sound.beats + sound.snaps + sound.ticks + sound.notes;
+        ease(&mut sound.rush, hits.wrapping_sub(self.hits) as f32 / dt, dt, 0.7);
+        self.hits = hits;
+        let harsh = (0.6 * sound.rough + 0.4 * sound.rub + 0.3 * sound.bright).min(1.0);
+        let frenzy = super::ramp(0.55, 0.95, sound.volume) * (0.65 * (sound.rush / 11.0).min(1.0) + 0.6 * harsh).min(1.0);
+        let tau = if frenzy > sound.frenzy { 0.25 } else { 0.9 };
+        ease(&mut sound.frenzy, frenzy, dt, tau);
         // Swelling or dying away: this moment's loudness against the phrase's, by octaves.
         ease(&mut self.short, all, dt, 0.7);
         ease(&mut self.phrase, all, dt, 5.0);
@@ -230,6 +250,37 @@ mod tests {
         assert!(a.push(gap(0.4)).unwrap().breath);
         assert!(!a.push(chord(&[0.0, 4.0, 7.0], 0.5)).unwrap().breath);
         assert!(!a.push(gap(4.0)).unwrap().breath);
+    }
+
+    #[test]
+    fn insane_is_loud_dense_and_harsh_and_volume_is_real() {
+        let mut seed = 1u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed as i32 as f32 / i32::MAX as f32
+        };
+        // Sixteen bursts of noise a second over a loud low tone.
+        let mut wild = |loud: f32| {
+            (0..RATE as usize * 4).map(|i| {
+                let t = i as f32 / RATE as f32;
+                let v = loud * ((TAU * 55.0 * t).sin() * 0.4 + noise() * 0.6 * (-(t * 16.0).fract() * 4.0).exp());
+                (v, v)
+            }).collect::<Vec<_>>()
+        };
+        let insane = Analyser::new().push(wild(1.0)).unwrap();
+        let faint = Analyser::new().push(wild(0.02)).unwrap();
+        let pad = Analyser::new().push(chord(&[-9.0, -5.0, -2.0], 4.0)).unwrap();
+        assert!(insane.frenzy > 0.5 && faint.frenzy < 0.05 && pad.frenzy < 0.3, "{} {} {}", insane.frenzy, faint.frenzy, pad.frenzy);
+        assert!(insane.volume > 0.8 && faint.volume < 0.4, "{} {}", insane.volume, faint.volume);
+    }
+
+    #[test]
+    fn a_bang_is_a_spike_and_what_goes_on_is_not() {
+        let mut a = Analyser::new();
+        let tone = |loud: f32, seconds: f32| (0..(RATE as f32 * seconds) as usize).map(move |i| (TAU * 300.0 * i as f32 / RATE as f32).sin() * loud).map(|v| (v, v));
+        assert!(a.push(tone(0.05, 3.0)).unwrap().spike < 0.05);
+        assert!(a.push(tone(0.6, 0.06)).unwrap().spike > 0.5);
+        assert!(a.push(tone(0.6, 2.0)).unwrap().spike < 0.05);
     }
 
     #[test]

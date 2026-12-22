@@ -15,12 +15,12 @@ fn height(k: i32, x: f32) -> f32 {
 
 // The contour lines at a place, as ridges in liquid glass: every line is all of the pitch ranges at
 // one moment, standing up from it as mountains do from a horizon. (x: how much glass is there;
-// y: its slope outwards, which bends what is seen through it.)
-fn contours(away: f32, turn: f32) -> vec2<f32> {
+// y: its slope outwards, which bends what is seen through it; z: the fine bright edge on its crest.)
+fn contours(away: f32, turn: f32) -> vec3<f32> {
     let gap = u.sound.flow.x;
     let wide = u.sound.flow.y;
     let first = i32(floor(away / gap - u.sound.flow.z));
-    var glass = vec2<f32>(0.0);
+    var glass = vec3<f32>(0.0);
     for (var k = max(first - 3, 0); k <= min(first + 2, 11); k++) {
         let style = u.sound.ridges[k];
         if style.z <= 0.0 {
@@ -35,9 +35,12 @@ fn contours(away: f32, turn: f32) -> vec2<f32> {
         let v = (away - at_) / (wide * (0.7 + 0.8 * h));
         // (Beaded in some scenes: glass gathered into drops along the line, a few per side.)
         let whole = 1.0 - 0.45 * style.y * (0.5 + 0.5 * cos(x * 0.8));
-        let old = 1.0 - (f32(k) + u.sound.flow.z) / 12.0;
+        // (Thinner and fainter the further out it is, gone before the last one's place.)
+        let left = clamp(1.0 - (f32(k) + u.sound.flow.z) / 11.0, 0.0, 1.0);
+        let old = left * sqrt(left);
         let e = exp(-v * v) * style.z * whole * old * (0.3 + 0.8 * h);
-        glass += vec2<f32>(e, -2.0 * v * e);
+        let crest = v * wide * (0.7 + 0.8 * h) / (0.0011 * u.sound.middle.z);
+        glass += vec3<f32>(e, -2.0 * v * e, exp(-crest * crest) * style.z * old * whole * (0.18 + 1.1 * h));
     }
     return glass;
 }
