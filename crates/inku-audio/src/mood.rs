@@ -1,4 +1,4 @@
-//! How the music feels rather than what strikes in it: major or minor, how much its notes rub,
+//! How the music feels rather than what strikes in it: its scale, major or minor, how much its notes rub,
 //! when the chord changes, whether it is played in hits or in long tones, how wide it is, whether
 //! it swells, when it holds its breath, and when it goes insane.
 
@@ -15,6 +15,10 @@ const CHORD_GAP: f32 = 0.35;
 /// A gap in the music is a held breath from this long on, and no longer one after `OVER` (s).
 const BREATH: f32 = 0.07;
 const OVER: f32 = 2.5;
+/// Another scale has to fit better for this long before it is the song's (s), and the notes of
+/// so many seconds count for it.
+const RIVAL: f32 = 5.0;
+const SCALE: f32 = 40.0;
 
 pub(crate) struct Mood {
     /// The notes of the last seconds, by fifths; those of the chord playing, and the time since
@@ -23,6 +27,12 @@ pub(crate) struct Mood {
     chord: [f32; 12],
     since_chord: f32,
     off_chord: f32,
+    /// The notes of the whole song so far, for how long they have been heard, the silence since,
+    /// and for how long another scale has fitted better (s).
+    song: [f32; 12],
+    heard_for: f32,
+    no_notes: f32,
+    rival: f32,
     /// The melody's note, eased, and how far it swings around that.
     note: f32,
     swing: f32,
@@ -66,6 +76,10 @@ impl Mood {
             chord: [0.0; 12],
             since_chord: 0.0,
             off_chord: 0.0,
+            song: [0.0; 12],
+            heard_for: 0.0,
+            no_notes: 0.0,
+            rival: 0.0,
             note: 0.0,
             swing: 0.0,
             rises: 0.0,
@@ -101,6 +115,7 @@ impl Mood {
         let there = self.key.iter().fold(0.0f32, |a, &b| a.max(b));
         let mode = if there > 0.02 { ((best(&MAJOR) - best(&MINOR)) * 7.0).clamp(-1.0, 1.0) } else { 0.0 };
         ease(&mut sound.mode, mode, dt, 2.0);
+        self.scale(dt, heard, most, sound);
         // Rubbing: semitones most, then the tritone, whole tones a little.
         let (mut rub, mut pairs) = (0.0, 0.0);
         for a in 0..12 {
@@ -136,6 +151,36 @@ impl Mood {
             ease(&mut self.swing, 0.0, dt, 0.15);
         }
         sound.vibrato = ((self.swing - 0.04) / 0.25).clamp(0.0, 1.0);
+    }
+
+    /// The scale the song is in: the seven notes that fit all it has played so far.
+    fn scale(&mut self, dt: f32, heard: &[f32; 12], most: f32, sound: &mut Sound) {
+        if most <= 0.0 {
+            self.no_notes += dt;
+            return;
+        }
+        if self.no_notes > 1.5 {
+            // (Another song, perhaps: its first notes soon count for more than the last one's many.)
+            self.heard_for = self.heard_for.min(3.0);
+        }
+        self.no_notes = 0.0;
+        self.heard_for += dt;
+        for (song, note) in self.song.iter_mut().zip(heard) {
+            ease(song, note / most, dt, self.heard_for.clamp(0.5, SCALE));
+        }
+        // (A minor key's root is three fifths up from its major's.)
+        let fits: [f32; 12] = std::array::from_fn(|place| {
+            let fit = |scale: &[f32; 12], root: usize| alike((0..12).map(|s| self.song[(root + s * 7) % 12]), scale.iter().copied());
+            fit(&MAJOR, place).max(fit(&MINOR, place + 3))
+        });
+        let best = (0..12).max_by(|&a, &b| fits[a].total_cmp(&fits[b])).expect("twelve");
+        let now = usize::from(sound.scale);
+        self.rival = if best != now && fits[best] > fits[now] + 0.03 { self.rival + dt } else { 0.0 };
+        if self.rival > RIVAL.min(0.4 * self.heard_for) {
+            sound.scale = best as u8;
+            self.rival = 0.0;
+        }
+        ease(&mut sound.scale_sure, super::ramp(0.35, 0.7, fits[usize::from(sound.scale)]) * super::ramp(0.5, 3.0, self.heard_for), dt, 1.0);
     }
 
     /// One look on: the energy of the middle and of the sides, and how each range rose.
@@ -209,6 +254,28 @@ mod tests {
         let sweet = Analyser::new().push(chord(&[-9.0, -5.0, -2.0], 2.0)).unwrap().rub;
         let sour = Analyser::new().push(chord(&[-9.0, -8.0, -2.0, -3.0], 2.0)).unwrap().rub;
         assert!(sour > sweet + 0.25, "{sweet} {sour}");
+    }
+
+    /// The same song has the same scale from wherever it is heard, a semitone up it has another,
+    /// and one strange chord does not change it.
+    #[test]
+    fn a_song_keeps_its_scale() {
+        let scale = |up: f32, from: usize, strange: bool| {
+            let mut a = Analyser::new();
+            let chords = [[-9.0, -5.0, -2.0], [0.0, 3.0, 7.0], [-4.0, 0.0, 3.0], [-2.0, 2.0, 5.0]];
+            for i in 0..12 {
+                a.push(chord(&chords[(from + i) % 4].map(|n| n + up), 1.0));
+            }
+            if strange {
+                a.push(chord(&[-8.0, -4.0, -1.0], 1.5));
+            }
+            let s = a.push(chord(&chords[from].map(|n| n + up), 0.5)).unwrap();
+            assert!(s.scale_sure > 0.5, "{}", s.scale_sure);
+            s.scale
+        };
+        // (C is nine fifths up from A, round the circle.)
+        assert_eq!([scale(0.0, 0, false), scale(0.0, 2, false), scale(0.0, 1, true)], [9; 3]);
+        assert_eq!([scale(1.0, 0, false), scale(5.0, 3, false)], [4, 8]);
     }
 
     #[test]

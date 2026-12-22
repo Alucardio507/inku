@@ -8,6 +8,8 @@
 //! * The wave itself (`scope`): one line round the canvas is an oscilloscope, and the bass is
 //!   written round it as the groove of a record, moving out turn by turn.
 //! * Rings: every kick, snare and hat lets go of its own the moment it is heard (`rings`).
+//! * Long notes (`notes`): one that is held grows a petal of light, each of the twelve at a place
+//!   and in a colour that are always its own, the bigger the longer it lasts.
 //! * Ripples: every pitch is a wave through the whole picture, so all of it moves with all of the
 //!   sound (ripples.wgsl): on the side it is heard on, doubled by an echo, out of step where wide.
 //! * The room: reverb carries light further and softens it, a near sound stands closer, a wide one
@@ -16,7 +18,10 @@
 //!   note struck; a snare twists it all; a kick parts red from blue.
 //! * A thin sheet of liquid glass over it (`scenes`), soft and without edges: it bends that light
 //!   in a shape that suits the part of the song.
-//! * The harmony and the mood (`feel`) are the colours, near the drawing's own (`FREEDOM`). How the glass is built and coloured is the song's own (`song`).
+//! * The harmony and the mood (`feel`) are the colours, near the drawing's own (`FREEDOM`). The song's portrait (`song`) stays
+//!   the same while it plays and whenever it comes back: a colour for its scale beside one of the
+//!   drawing's, a figure all rings open into (how many lobes, how sharp, which way they whirl), and
+//!   how the glass is built.
 //! * How loud it really is = how much of it all. It holds its breath with the music.
 //!
 //! Silence is exactly the plain background. Removing this feature = deleting this
@@ -27,9 +32,11 @@ mod rings;
 mod running;
 mod scenes;
 mod scope;
+mod notes;
 mod song;
 
 use self::feel::{Feel, Hues};
+use self::notes::Notes;
 use self::rings::{RINGS, Rings};
 use self::running::Running;
 use self::scenes::{SCENES, Scene, Scenes};
@@ -133,6 +140,9 @@ pub(super) struct Heard {
     wave: [[[f32; 4]; WAVE / 4]; 2],
     groove: [[f32; 4]; GROOVE / 4],
     shapes: [[[f32; 4]; 16]; RINGS],
+    long: [[[f32; 4]; 2]; 12],
+    figure: [f32; 4],
+    bent: [f32; 4],
 }
 
 impl Heard {
@@ -162,6 +172,8 @@ const RUN_GAP: f32 = 0.11;
 const TURN: f32 = 14.0;
 /// How far the drawing's own colours turn along with the light's: hardly, or all is one colour.
 const PALETTE: f32 = 0.12;
+/// How far every other one of them leans to the song's colour.
+const LEAN: f32 = 0.6;
 /// Pitch ranges that go together: bass, low mids, voice, treble.
 const GROUPS: [std::ops::Range<usize>; 4] = [0..4, 4..8, 8..12, 12..16];
 /// The shader's slow clock starts over here (every rate it is used at is a multiple of 0.01).
@@ -176,6 +188,7 @@ pub(super) struct Pulse {
     apart: [f32; BANDS],
     rings: Rings,
     scope: Scope,
+    long: Notes,
     /// How far each ripple has run (radians).
     phases: [f32; RIPPLES],
     /// The room (`Sound`): how long sounds ring on, echo, its delay (s), how near; how wide it
@@ -260,6 +273,7 @@ impl Default for Pulse {
             apart: [0.0; BANDS],
             rings: Rings::new(),
             scope: Scope::new(),
+            long: Notes::default(),
             phases: [0.0; RIPPLES],
             room: [0.0; 4],
             sides: [0.0; 4],
@@ -401,6 +415,7 @@ impl Pulse {
         self.run(dt, sound, loud);
         self.rings.advance(dt, sound, loud);
         self.scope.advance(dt, sound, loud, self.song.period());
+        self.long.advance(dt, sound, loud);
         // Another part of the song: other colours next to these (a known part its own again), and
         // it comes from the other side.
         self.turned += dt;
@@ -499,7 +514,7 @@ impl Pulse {
 
     fn moving(&self) -> bool {
         let all = self.bands.iter().chain(&self.now).chain(self.past.iter().flatten()).chain([&self.kick, &self.struck, &self.gleaming, &self.frost, &self.energy, &self.tension, &self.snapped, &self.twist]);
-        self.wave_age < WAVE_LIFE || self.feel.live() || self.rings.live() || self.scope.live() || self.scenes.live() || all.into_iter().any(|&b| b.abs() > STILL)
+        self.wave_age < WAVE_LIFE || self.feel.live() || self.rings.live() || self.scope.live() || self.long.live() || self.scenes.live() || all.into_iter().any(|&b| b.abs() > STILL)
     }
 
     #[cfg(test)]
@@ -536,6 +551,7 @@ impl Pulse {
         }
         let share = self.share();
         let kick = self.kick * share;
+        let own = u.pal; // (the drawing's, before any of it is turned)
         // The harmony turns the colours a little: chords that go together stay close.
         let turned = self.presence() * share.min(1.0);
         let mut by_size: [usize; BLOBS] = std::array::from_fn(|i| i);
@@ -558,6 +574,13 @@ impl Pulse {
             let (sin, cos) = (PALETTE * self.hues.turn([colour[1], colour[2]], self.tone[0]) * turned).sin_cos();
             let rich = 1.0 + 0.3 * band.min(1.5) + 0.1 * mood;
             (colour[1], colour[2]) = (rich * (colour[1] * cos - colour[2] * sin), rich * (colour[1] * sin + colour[2] * cos));
+            // (Every other one leans to the song's colour: the drawing's and the song's side by side.)
+            if rank % 2 == 1 {
+                let lean = LEAN * turned * self.song.sure();
+                let [a, b] = self.song.hue();
+                let size = colour[1].hypot(colour[2]).clamp(0.03, 0.12);
+                (colour[1], colour[2]) = (colour[1] + (a * size - colour[1]) * lean, colour[2] + (b * size - colour[2]) * lean);
+            }
         }
         // Waiting for the bass, the colours drain.
         let drained = 1.0 - 0.4 * self.tension * share.min(1.0);
@@ -568,16 +591,18 @@ impl Pulse {
         u.b[1] *= 1.0 + 0.35 * self.energy * share + 0.25 * kick; // the warp
         u.b[2] += 0.4 * self.now[3] * share; // the seams where blobs meet
         u.glow[1] *= 1.0 + 0.35 * kick; // the canvas's glow
-        u.sound = self.heard(u, share);
+        u.sound = self.heard(u, &own, share);
     }
 
     /// What sound.wgsl draws from.
-    fn heard(&self, u: &Uniforms, share: f32) -> Heard {
+    fn heard(&self, u: &Uniforms, own: &[[f32; 4]; BLOBS], share: f32) -> Heard {
         let window = u.a[0] * u.c[0];
         let size = window.max(u.a[1] * u.c[1]).max(1.0);
         // Swells cross about a third of the window a second.
         let speed = 0.36 * size;
-        let dyes = feel::dyes([u.glow[2], u.glow[3]], &u.pal, self.hues.turn([u.glow[2], u.glow[3]], self.tone[1]), self.song.colours().0, self.hues.freedom);
+        let dyes = feel::dyes([u.glow[2], u.glow[3]], own, self.hues.turn([u.glow[2], u.glow[3]], self.tone[1]), self.song.colours().0, self.hues.freedom);
+        let most = own.iter().map(|c| c[1].hypot(c[2])).fold(0.0f32, f32::max);
+        let dyes = self.song.coloured(dyes, 1.0 - smoothstep(0.02, 0.06, most));
         let light = u.pal.iter().map(|c| c[0]).sum::<f32>() / BLOBS as f32;
         // The canvas's middle on screen: `m` and `d` lead from the screen to the canvas.
         let ([a, b, c, d], [x, y]) = (u.m, [u.d[2] - u.d[0], u.d[3] - u.d[1]]);
@@ -591,11 +616,12 @@ impl Pulse {
             p[0] = *ring;
         }
         let [tail, echo, after, near] = self.room;
+        let paper = smoothstep(0.55, 0.8, light);
         let mut heard = Heard {
             // (Gone a third of the window out; a hall carries it further.)
             how: [share, PAST_HZ / speed, self.since, (0.24 + 0.22 * tail) * size],
             from: [self.side * window, self.from[0], self.from[1], self.from[2]],
-            middle: [middle[0], middle[1], size, smoothstep(0.55, 0.8, light)],
+            middle: [middle[0], middle[1], size, paper],
             hue: [dyes[0][0], dyes[0][1], dyes[1][0], dyes[1][1]],
             now: [rings[0], self.now[1], self.now[2], self.now[3]],
             time: [self.feel.drift(), self.gleaming, self.frost, self.wave_age * 0.7 * size],
@@ -607,8 +633,8 @@ impl Pulse {
             scenes: self.scenes.drawn(self.song.hard(), (0.6 + self.hues.how_far()).min(1.0) * self.presence()),
             built: self.song.built(),
             // (On through violet and blue, never through the yellow greens; near the drawing's own
-            // colours not as far.)
-            hit: [self.kick, 1.7 * feel::way_round(dyes[0]) * (0.35 + 0.65 * self.hues.freedom), SPEC_HZ / (0.25 * size), self.spec_since],
+            // colours not as far, on white paper hardly: it would be brown.)
+            hit: [self.kick, 1.7 * feel::way_round(dyes[0]) * (0.35 + 0.65 * self.hues.freedom) * (1.0 - 0.65 * paper), SPEC_HZ / (0.25 * size), self.spec_since],
             air: [self.twist, self.balance, self.shimmer as f32, self.rays as f32],
             runners: self.runners.map(|[from, way, strength, age]| {
                 let left = 1.0 - age / RUN;
@@ -629,9 +655,13 @@ impl Pulse {
             wave: [[[0.0; 4]; WAVE / 4]; 2],
             groove: [[0.0; 4]; GROOVE / 4],
             shapes: [[[0.0; 4]; 16]; RINGS],
+            long: [[[0.0; 4]; 2]; 12],
+            figure: self.song.figure(),
+            bent: self.song.bent(),
         };
         self.scope.draw(&mut heard);
         self.rings.draw(size, &mut heard);
+        self.long.draw(self.song.period(), &mut heard);
         heard
     }
 }

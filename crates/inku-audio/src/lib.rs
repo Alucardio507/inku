@@ -108,6 +108,11 @@ pub struct Sound {
     pub chords: u32,
     /// -1 = minor .. 1 = major, over some seconds; near 0: neither, or no clear notes.
     pub mode: f32,
+    /// The scale the song is in, as the place of its major key's root in `notes_now` (A minor has
+    /// C major's notes, so its place too: a major and its minor are never mistaken for two songs),
+    /// and how sure that is, 0..1. It takes some seconds to know, and then a lot to change.
+    pub scale: u8,
+    pub scale_sure: f32,
     /// 0 = the notes go together .. 1 = they rub.
     pub rub: f32,
     /// How much the melody's note swings, 0..1.

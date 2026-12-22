@@ -82,7 +82,7 @@ const L_CAP: f32 = 0.96;
 const DEFAULT_PALETTE: [u32; 5] = [0x1a1a2e, 0x16213e, 0x0f3460, 0x2b2d42, 0x3d1e6d];
 
 const SHADER: &str = concat!(include_str!("backdrop.wgsl"), include_str!("wake.wgsl"), include_str!("sound/sound.wgsl"), include_str!("sound/ripples.wgsl"),
-    include_str!("sound/scope.wgsl"), include_str!("sound/scenes.wgsl"));
+    include_str!("sound/scope.wgsl"), include_str!("sound/notes.wgsl"), include_str!("sound/scenes.wgsl"));
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]

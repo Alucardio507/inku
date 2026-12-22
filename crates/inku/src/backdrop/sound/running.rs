@@ -49,7 +49,7 @@ impl Running {
             }
         });
         let mut new = Running { trace, began_us: 0, last_us: 0, traced_us: 0, told: 0, now: Counts::default(), before: Sound::default() };
-        new.write("s\tage_ms\tlooks\tkicks\tsnares\thats\tnotes\tvolume\tlevel\tperiod\ttension\tdrops\tpart\twide\ttail\techo\techo_after\trough\tbright\tscene\n");
+        new.write("s\tage_ms\tlooks\tkicks\tsnares\thats\tnotes\tvolume\tlevel\tperiod\ttension\tdrops\tpart\tscale\tscale_sure\twide\ttail\techo\techo_after\trough\tbright\tscene\n");
         new
     }
 
@@ -91,8 +91,8 @@ impl Running {
             self.traced_us = now_us;
             let s = sound;
             self.write(&format!(
-                "{:.2}\t{:.1}\t{}\t{}\t{}\t{}\t{}\t{:.2}\t{:.2}\t{:.3}\t{:.2}\t{}\t{}\t{:.2}\t{:.2}\t{:.2}\t{:.3}\t{:.2}\t{:.2}\t{}\n",
-                (now_us - self.began_us) as f64 / 1e6, age * 1000.0, s.looks, s.beats, s.snaps, s.ticks, s.notes, s.volume, s.level, s.period, s.tension, s.drops, s.part, s.wide, s.tail, s.echo, s.echo_after, s.rough, s.bright, scene()
+                "{:.2}\t{:.1}\t{}\t{}\t{}\t{}\t{}\t{:.2}\t{:.2}\t{:.3}\t{:.2}\t{}\t{}\t{}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{:.3}\t{:.2}\t{:.2}\t{}\n",
+                (now_us - self.began_us) as f64 / 1e6, age * 1000.0, s.looks, s.beats, s.snaps, s.ticks, s.notes, s.volume, s.level, s.period, s.tension, s.drops, s.part, s.scale, s.scale_sure, s.wide, s.tail, s.echo, s.echo_after, s.rough, s.bright, scene()
             ));
         }
         if self.now.seconds >= FIRST.get(self.told).copied().unwrap_or(REST) && self.told < MOST {

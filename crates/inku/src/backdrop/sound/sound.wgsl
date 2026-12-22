@@ -35,6 +35,9 @@ struct Heard {
     wave: array<vec4<f32>, 128>,   // the wave now: 256 points of the left side, as many of the right
     groove: array<vec4<f32>, 512>, // the slow part of the sound, newest first
     shapes: array<vec4<f32>, 192>, // each ring's outline, 64 points
+    long: array<vec4<f32>, 24>, // two for each of the twelve notes: how strong, since when it is held (s), how loose, a beat (s); its colour (OKLab a, b)
+    figure: vec4<f32>, // the song's figure: how many lobes it had, how many it has, how far from one to the other
+    bent: vec4<f32>,   // how deep they are, how sharp, how far they whirl (signed), how rough
 };
 
 fn past(i: i32) -> vec4<f32> {
@@ -203,6 +206,20 @@ fn small(s: vec2<f32>) -> vec2<f32> {
     return (s / (u.a.xy * u.c.xy) + OVER) / (1.0 + 2.0 * OVER);
 }
 
+// One of its lobes, -1..1: round, or with a sharp tip outwards.
+fn lobes(turn: f32, many: f32, far: f32) -> f32 {
+    let x = turn * many + u.sound.bent.z * far * 5.0 + u.sound.air.w * 0.1;
+    let tip = 1.0 - 2.0 * sqrt(abs(sin(0.5 * x)) + 0.015);
+    return mix(-cos(x), -tip - 0.35, 0.75 * u.sound.bent.y);
+}
+
+// The song's figure: how much further in (> 0) or out what goes out from the canvas is seen.
+fn figure(turn: f32, far: f32) -> f32 {
+    let f = u.sound.figure;
+    let rough = 0.12 * u.sound.bent.w * sin(turn * 3.0 * f.y + 2.0);
+    return u.sound.bent.x * (mix(lobes(turn, f.x, far), lobes(turn, f.y, far), f.z) + rough);
+}
+
 fn sounding(at: vec2<f32>) -> vec3<f32> {
     let pointed = at * u.c.xy;
     let d = canvas_distance(pointed);
@@ -243,13 +260,15 @@ fn sounding(at: vec2<f32>) -> vec3<f32> {
 
     // Rings are the canvas's shape where they start and come loose from it further out, as in water.
     let free_of = smoothstep(0.0, 0.4 * size, away);
-    let loose = 1.0 + free_of * (0.13 * sin(turn * 3.0 + clock * 0.4) + 0.08 * sin(turn * 5.0 - clock * 0.6) + 0.05 * sin(turn * 8.0 + clock * 0.9));
+    // There they open into the song's own figure.
+    let own_way = figure(turn, away / size);
+    let loose = 1.0 + free_of * (own_way + 0.04 * sin(turn * 3.0 + clock * 0.4) + 0.03 * sin(turn * 5.0 - clock * 0.6));
     // Their outline is the sound itself: further out where the pitch of that direction was loud.
     let ago = away * loose * u.sound.how.y - u.sound.how.z;
     // (Low below, high above; flat at both ends, where the two sides meet.)
     let tone = kept_at(ago * 0.4, 0.5 - 0.5 * cos(turn));
     // (Through the glass they are seen out of place: that is where the two are one.)
-    let gone = max(away * loose - 0.035 * size * tone * smoothstep(0.02 * size, 0.18 * size, away), 0.0) + dot(slope, out) * 0.016 * size;
+    let gone = max(away * loose + 0.075 * size * own_way * smoothstep(0.05 * size, 0.16 * size, away) - 0.035 * size * tone * smoothstep(0.02 * size, 0.18 * size, away), 0.0) + dot(slope, out) * 0.016 * size;
     let p = s / size;
     let wavy = 0.025 * size * (sin(p.x * 5.0 + 2.0 * p.y + clock * 0.4) + sin(p.y * 6.0 - 1.5 * p.x - clock * 0.3));
     let side = vec2<f32>(inward(s), abs(s.x - u.sound.from_.x)) + wavy;
@@ -276,6 +295,7 @@ fn sounding(at: vec2<f32>) -> vec3<f32> {
     let round_ = dot(on, on) / max(dot(on, out), 0.3 * length(on));
     let line_ = scope(gone, turn, round_);
     let written = spiral(gone, turn, round_);
+    let long = petals(away, turn, round_);
     // How far red and blue part here: the kick everywhere, more where a wave passes.
     let apart = share * 0.021 * size * (0.45 * kick + 0.7 * w.x + 1.6 * abs(steep) + 0.5 * (struck.bass.y + struck.voice.y) + 0.5 * abs(waves.w)) * (1.0 + 0.8 * u.sound.sides.w);
     // (What is wide parts them sideways, as two eyes see it.)
@@ -300,10 +320,12 @@ fn sounding(at: vec2<f32>) -> vec3<f32> {
     let sheen = max(facing, 0.0) * max(facing, 0.0) * (0.09 + 0.35 * u.sound.time.y);
     let sharp = 1.6 + 1.2 * u.sound.scenes[1].z; // (soft music has soft rings)
 
+    // (On white paper the canvas's shadow does not come apart in colours: that would be brown.)
+    let clean = mix(1.0, smoothstep(0.03 * size, 0.17 * size, away), light);
     var colour = vec3<f32>(0.0);
     for (var c = 0; c < 3; c++) {
         let part = f32(1 - c) * apart; // red ahead, blue behind
-        var lab = textureSampleLevel(coarse_look, smoothly, small(s + free * (bend + out * part + sideways * f32(1 - c))), 0.0).xyz;
+        var lab = textureSampleLevel(coarse_look, smoothly, small(s + free * (bend + clean * (out * part + sideways * f32(1 - c)))), 0.0).xyz;
         let hit = vec2<f32>(struck.bass[c], struck.voice[c]);
         let v = arriving(gone, side, -part * 2.0);
         let ring = (pow(max(v.x, 0.0), sharp) + 0.2 * halo) * (0.65 + 0.7 * tone) * 0.70 + front;
@@ -313,15 +335,18 @@ fn sounding(at: vec2<f32>) -> vec3<f32> {
         let lines = net * v.w * (0.35 + 0.65 * smoothstep(0.0, 120.0, away)) * (1.0 + 0.6 * u.sound.time.z);
         // Light on a dark background; on a light one, which has none to give, colour and depth.
         let crest = max(waves.z, 0.0) + max(waves.w, 0.0);
-        let lit = 0.26 * ring + 0.55 * hit.x + 0.45 * hit.y + 0.15 * crest * free + 0.09 * tongue + 0.2 * lines + 0.03 * v.z + 0.03 * held_a + 0.035 * held_b + 0.55 * line_[c] + 0.50 * written[c];
-        let deep = 0.05 * ring + 0.10 * (hit.x + hit.y) + 0.03 * crest + 0.03 * tongue - 0.06 * lines + 0.02 * (held_a + held_b) + 0.035 * (line_[c] + written[c]);
+        let lit = 0.26 * ring + 0.55 * hit.x + 0.45 * hit.y + 0.15 * crest * free + 0.09 * tongue + 0.2 * lines + 0.03 * v.z + 0.03 * held_a + 0.035 * held_b + 0.55 * line_[c] + 0.50 * written[c] + 0.5 * long.light[c];
+        let deep = 0.05 * ring + 0.10 * (hit.x + hit.y) + 0.03 * crest + 0.03 * tongue - 0.06 * lines + 0.02 * (held_a + held_b) + 0.035 * (line_[c] + written[c] + long.light[c]);
         // (However much comes together it stays a glow, deep in colour: never pastel.)
         let glow = tint * lit / (1.0 + 0.6 * tint * lit);
         lab.x += mix(glow * (1.0 - lab.x), -share * deep, light);
         lab.x += min(share, 1.4) * sheen * (1.0 - lab.x);
         let dye = 0.85 * tint * (bass_hue * (0.85 * ring + 0.9 * hit.x + 0.3 * max(waves.z, 0.0) + 0.30 * v.y + 0.17 * held_a + (0.7 + 0.5 * light) * written[c]) + u.sound.hue.zw * (0.6 * tongue + 0.8 * hit.y + 0.3 * max(waves.w, 0.0) + 0.25 * v.z + 0.5 * lines * (1.0 - light) + 0.20 * held_b + (0.7 + 0.5 * light) * line_[c]));
+        // (A long note has its own colour, whatever it stands before.)
+        let own = 1.0 - exp(-1.8 * min(share, 1.2) * length(long.dye));
         // (White paper takes only a pearl's worth of it, and its own tint makes room.)
         var more = lab.yz * (1.0 + 0.30 * tint * (ring + v.y) * (1.0 - 2.0 * light)) + dye * (1.0 - 0.45 * light);
+        more = mix(more, long.dye / max(length(long.dye), 1e-4) * mix(0.17, 0.11, light), 0.85 * own);
         // (Paper that yellows looks old, dark yellow is olive and looks like dirt: it goes amber.)
         let paper = smoothstep(0.80, 0.95, lab.x) * light;
         more.y -= 0.65 * paper * max(more.y, 0.0);

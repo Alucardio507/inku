@@ -34,12 +34,13 @@ backdrop/mod.rs ~1200L The living background behind the canvas: soft blobs in th
 backdrop/passes.rs ~150L The background's shader passes
 backdrop/show.rs ~250L What the background does with a sound, without a window: pictures
 backdrop/sound/feel.rs ~200L The mood of the background: what changes over seconds and minutes
-backdrop/sound/mod.rs ~800L The background moving to what the computer plays (Settings > "React
+backdrop/sound/mod.rs ~850L The background moving to what the computer plays (Settings > "React
+backdrop/sound/notes.rs ~100L Notes that last (notes.wgsl)
 backdrop/sound/rings.rs ~200L The rings the canvas lets go of, one for each hit, the moment
 backdrop/sound/running.rs ~150L How the background's listening really goes, for whoever works
 backdrop/sound/scenes.rs ~350L The scenes: the shapes the sheet of glass takes (drawn by scenes.wgsl)
 backdrop/sound/scope.rs ~100L The sound's own shape (scope.wgsl): the oscilloscope line round
-backdrop/sound/song.rs ~150L What sets one song apart from another
+backdrop/sound/song.rs ~250L What sets one song apart from another: its portrait
 backdrop/wake.rs ~100L The pointer's wake: the living background is a liquid, and a pointer
 bench/drive.rs ~1000L Driving a scenario frame by frame: the drawing it starts from, each
 bench/env.rs ~350L The machine and its environment: the settings a run is pinned to, where
@@ -106,7 +107,7 @@ demo.rs ~50L A made-up beat (120 a minute: kick, snare, bass with a long low not
 fft.rs ~50L A small radix-2 FFT: one size, its tables made once
 lib.rs ~150L What the computer is playing, as numbers a picture can follow
 memory.rs ~250L What came before: the parts of a song (recognised when they come back
-mood.rs ~300L How the music feels rather than what strikes in it: major or minor, how
+mood.rs ~350L How the music feels rather than what strikes in it: its scale, major
 outputs.rs ~50L The audio outputs there are to choose from, as PipeWire lists them
 pitches.rs ~100L The sound by finer pitch steps: each pitch range of `Sound::bands`
 scope.rs ~100L The sound's own shape: a stretch of it that stands still from look
