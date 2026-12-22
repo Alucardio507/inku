@@ -93,6 +93,7 @@ mod no_wheel;
 mod perf_hud;
 mod pointer_lock;
 mod settings;
+mod theme;
 mod thumb;
 mod transform;
 

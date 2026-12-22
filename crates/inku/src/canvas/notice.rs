@@ -27,10 +27,10 @@ pub(super) fn notice_alpha(since: i64, idle: i64) -> f32 {
     appear * vanish
 }
 
-/// The notice's text as Pango markup, with the word "undo" or "redo" in the colour of its glint.
+/// The notice's text as Pango markup, with the word "undo" or "redo" in a colour of its own.
 pub(super) fn notice_markup(text: &str) -> String {
     let esc = glib::markup_escape_text(text).to_string();
-    let found = [("undo", mix_rgb(UNDO_GRAD.0, UNDO_GRAD.1, 0.3)), ("redo", mix_rgb(REDO_GRAD.0, REDO_GRAD.1, 0.3))]
+    let found = [("undo", crate::theme::now().undo), ("redo", crate::theme::now().redo)]
         .into_iter()
         .filter_map(|(w, c)| esc.find(w).map(|i| (i, w, c)))
         .min_by_key(|&(i, _, _)| i);
@@ -38,7 +38,7 @@ pub(super) fn notice_markup(text: &str) -> String {
         Some((i, w, c)) => format!(
             "{}<span foreground=\"{}\" weight=\"bold\">{}</span>{}",
             &esc[..i],
-            hex(c),
+            crate::theme::hex(c),
             w,
             &esc[i + w.len()..]
         ),
@@ -135,7 +135,7 @@ impl State {
         card(snap, r, r.height() * 0.5);
         snap.save();
         snap.translate(&graphene::Point::new(r.x() + pad, r.y() + pad));
-        snap.append_layout(label, &gdk::RGBA::new(1.0, 1.0, 1.0, 1.0));
+        snap.append_layout(label, &crate::theme::rgba(crate::theme::now().text, 1.0));
         snap.restore();
         snap.pop();
     }
@@ -188,7 +188,7 @@ impl State {
     /// The way-back light's colours: themed on the living background, else cool white and the
     /// accent.
     pub(super) fn hint_colours(&self) -> ([f32; 3], [f32; 3], f32, f32) {
-        self.backdrop.hint_colours().unwrap_or(([0.86, 0.91, 1.0], [ACCENT.0, ACCENT.1, ACCENT.2], 0.0, 0.3))
+        self.backdrop.hint_colours().unwrap_or(([0.86, 0.91, 1.0], [0.2, 0.55, 1.0], 0.0, 0.3))
     }
 
     /// Without the GPU overlay: a soft glow from the window's edge, where the line from the

@@ -552,7 +552,15 @@ impl Pulse {
 
     /// The colours, from the drawing's and the cover's (and whether that leads).
     pub(super) fn tint(&mut self, dt: f32, from: (&[Swatch], &[Swatch], bool)) {
-        self.colours.advance(dt, from, self.part + self.odd, self.there > 0.02);
+        let heard = self.there > 0.02;
+        // (Without a sound only the drawing counts, as in the background itself.)
+        let (from, part) = if heard { (from, self.part + self.odd) } else { ((from.0, &[][..], false), 0) };
+        self.colours.advance(dt, from, part, heard);
+    }
+
+    /// The ground and the inks as the interface has them (`crate::theme`).
+    pub(super) fn theme(&self) -> crate::theme::Source {
+        self.colours.theme()
     }
 
     /// A light that runs along the canvas's border for each note struck.

@@ -97,6 +97,7 @@ impl Range {
         me.set(0.0, 1.0);
 
         let weak = Rc::downgrade(&me);
+        crate::theme::redraw_with(&me.area);
         me.area.set_draw_func(move |a, cr, w, h| {
             if let Some(me) = weak.upgrade() {
                 me.draw(cr, w as f64, h as f64, a.is_sensitive());
@@ -188,17 +189,18 @@ impl Range {
     }
 
     fn draw(&self, cr: &cairo::Context, w: f64, h: f64, enabled: bool) {
+        let theme = crate::theme::now();
         let dim = if enabled { 1.0 } else { 0.35 };
         let y = h * 0.5;
         let (x_lo, x_hi) = (x_at_value(self.lo.get(), w), x_at_value(self.hi.get(), w));
         let (track_start, track_span) = track_geometry(w);
         cr.set_line_cap(cairo::LineCap::Round);
         cr.set_line_width(6.0);
-        cr.set_source_rgba(1.0, 1.0, 1.0, 0.16 * dim); // the track
+        crate::theme::set_source(cr, theme.text, 0.16 * dim); // the track
         cr.move_to(track_start, y);
         cr.line_to(track_start + track_span, y);
         let _ = cr.stroke();
-        cr.set_source_rgba(0.54, 0.71, 0.97, dim); // the chosen part
+        crate::theme::set_source(cr, theme.accent, dim); // the chosen part
         cr.move_to(x_lo, y);
         cr.line_to(x_hi, y);
         let _ = cr.stroke();
@@ -206,7 +208,7 @@ impl Range {
             cr.set_source_rgba(0.0, 0.0, 0.0, 0.35 * dim); // a little shadow
             cr.arc(x, y + 1.0, THUMB_RADIUS + 0.5, 0.0, std::f64::consts::TAU);
             let _ = cr.fill();
-            cr.set_source_rgba(0.96, 0.96, 0.97, dim);
+            crate::theme::set_source(cr, theme.knob, dim);
             cr.arc(x, y, THUMB_RADIUS, 0.0, std::f64::consts::TAU);
             let _ = cr.fill();
         }

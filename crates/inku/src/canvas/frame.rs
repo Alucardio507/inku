@@ -260,6 +260,7 @@ impl State {
         }
         let rgba = |(r, g, b): (f32, f32, f32), a: f32| gdk::RGBA::new(r, g, b, a);
         let (black, white) = ((0.0, 0.0, 0.0), (1.0, 1.0, 1.0));
+        let theme = crate::theme::now();
         let v = self.view;
         let (ow, oh) = (self.doc.width(), self.doc.height());
         let rect = self.frame.map_or((0, 0, ow, oh), |f| f.rect);
@@ -280,7 +281,7 @@ impl State {
                 fill(r, &rgba(black, 0.6)); // cut off
             }
             for r in rect_minus(new, old) {
-                fill(r, &rgba(ACCENT, 0.22)); // new, blank room
+                fill(r, &rgba(theme.lit, 0.22)); // new, blank room
             }
             snap.restore();
         }
@@ -300,7 +301,7 @@ impl State {
         line_loop(snap, &outline, 1.0, None, &rgba(white, 0.95));
         // The edges a press grabs (or is dragging), lit.
         if let Some((hx, hy)) = self.frame.map(|f| (f.hx, f.hy)).or(self.frame_hover) {
-            let lit = rgba(ACCENT, 1.0);
+            let lit = rgba(theme.lit, 1.0);
             match hx {
                 -1 => line(snap, outline[0], outline[3], 3.0, &lit),
                 1 => line(snap, outline[1], outline[2], 3.0, &lit),
@@ -314,8 +315,8 @@ impl State {
         }
 
         // The card: by the pointer while dragging, else a hint at the bottom.
-        let dim = "#9aa0a6";
-        let accent = hex(ACCENT);
+        let dim = crate::theme::hex(theme.dim(0.3));
+        let accent = crate::theme::hex(theme.accent);
         let markup = match self.frame {
             Some(f) => {
                 let (w, h) = (rect.2 - rect.0, rect.3 - rect.1);
@@ -370,7 +371,7 @@ impl State {
         card(snap, r, 10.0);
         snap.save();
         snap.translate(&graphene::Point::new(r.x() + pad, r.y() + pad));
-        snap.append_layout(label, &rgba(white, 1.0));
+        snap.append_layout(label, &rgba(theme.text, 1.0));
         snap.restore();
         snap.pop();
         snap.pop();

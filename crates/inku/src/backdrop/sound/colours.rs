@@ -150,6 +150,13 @@ impl Colours {
         self.now.inks.map(|[l, a, b]| [l, a, b, smoothly(l < self.now.ground[0])])
     }
 
+    /// For the interface: the ground, no darker or lighter than the background can be, and the first two inks.
+    pub(super) fn theme(&self) -> crate::theme::Source {
+        let mut ground = self.now.ground;
+        ground[0] = ground[0].clamp(super::super::L_FLOOR, super::super::L_CAP);
+        crate::theme::Source { ground, inks: [self.now.inks[0], self.now.inks[1]] }
+    }
+
     /// How far the background is one flat colour, 0..1.
     pub(super) fn flat(&self) -> f32 {
         super::smoothstep(PLAIN, FLAT, self.now.much)
@@ -222,5 +229,19 @@ mod tests {
     fn a_speck_of_colour_does_not_count() {
         let set = compose(&picture(&[(NIGHT, 0.99), (RED, 0.01)]), &[], false, 1);
         assert!(set.ground == NIGHT && set.inks.iter().all(|&ink| ink == WHITE), "{set:?}");
+    }
+
+    #[test]
+    fn the_interface_goes_along_and_is_the_drawings_again_in_silence() {
+        let night = picture(&[(NIGHT, 0.7), (RED, 0.2), (BLUE, 0.1)]);
+        let mut colours = Colours::new();
+        colours.advance(0.016, (&night, &[], false), 0, false);
+        let quiet = colours.theme();
+        assert_eq!((quiet.ground, quiet.inks), (NIGHT, [RED, BLUE]));
+        (0..3000).for_each(|_| colours.advance(0.016, (&night, &[], false), 1, true));
+        let filled = colours.theme();
+        assert!(apart(filled.ground, RED) < 0.01 && apart(filled.inks[0], WHITE) < 0.01, "{filled:?}");
+        colours.advance(0.016, (&night, &[], false), 0, false);
+        assert_eq!(colours.theme(), quiet);
     }
 }

@@ -18,9 +18,6 @@ pub(super) const CURSOR_LINE: gdk::RGBA = gdk::RGBA::new(1.0, 1.0, 1.0, 0.95);
 
 pub(super) const CURSOR_HALO: gdk::RGBA = gdk::RGBA::new(0.0, 0.0, 0.0, 0.55);
 
-/// The same lines while a stroke is down: the accent, over a stronger halo, so every press shows
-/// it registered even when the stroke changes nothing visible (white on white, say).
-pub(super) const CURSOR_LINE_DRAWING: gdk::RGBA = gdk::RGBA::new(ACCENT.0, ACCENT.1, ACCENT.2, 1.0);
 
 pub(super) const CURSOR_HALO_DRAWING: gdk::RGBA = gdk::RGBA::new(0.0, 0.0, 0.0, 0.8);
 
@@ -32,7 +29,8 @@ pub(super) struct CursorKey {
     /// Zoom, roll and screen scale (bits).
     view: [u64; 3],
     flips: (bool, bool),
-    drawing: bool,
+    /// The line's colour (bits).
+    line: [u32; 3],
     /// The offset from whole device pixels, in quarters.
     quarter: (u8, u8),
 }
@@ -117,16 +115,18 @@ impl State {
         }
         let (x, y) = (self.pointer.0.round() as f32, self.pointer.1.round() as f32);
         let colour = self.rgba_at(self.pointer.0, self.pointer.1);
+        let theme = crate::theme::now();
+        let dim = crate::theme::hex(theme.dim(0.3));
         label.set_markup(&match colour {
             Some(((r, g, b), a)) => {
                 let opacity = if a < 255 {
-                    format!(" <span size=\"small\" foreground=\"#9aa0a6\">{}%</span>", (a as f32 * 100.0 / 255.0).round() as u32)
+                    format!(" <span size=\"small\" foreground=\"{dim}\">{}%</span>", (a as f32 * 100.0 / 255.0).round() as u32)
                 } else {
                     String::new()
                 };
-                format!("<span size=\"small\" foreground=\"#9aa0a6\">Picker</span>\n<tt><b>#{r:02X}{g:02X}{b:02X}</b></tt>{opacity}")
+                format!("<span size=\"small\" foreground=\"{dim}\">Picker</span>\n<tt><b>#{r:02X}{g:02X}{b:02X}</b></tt>{opacity}")
             }
-            None => "<span foreground=\"#9aa0a6\">Picker</span>".to_string(),
+            None => format!("<span foreground=\"{dim}\">Picker</span>"),
         });
         let (tw, th) = label.pixel_size();
         let (tw, th) = (tw as f32, th as f32);
@@ -166,7 +166,7 @@ impl State {
         }
         snap.save();
         snap.translate(&graphene::Point::new(tx, py + (h - th) * 0.5));
-        snap.append_layout(label, &gdk::RGBA::new(1.0, 1.0, 1.0, 1.0));
+        snap.append_layout(label, &crate::theme::rgba(crate::theme::now().text, 1.0));
         snap.restore();
         // A ring (dark outside, light inside) around the pixel the click would take.
         let ring = |r: f32, c: gdk::RGBA| {
@@ -239,13 +239,14 @@ impl State {
 
     /// The brush cursor's (line, halo) colours: white over a dark halo, the accent while drawing.
     pub(super) fn cursor_lines(&self) -> (gdk::RGBA, gdk::RGBA) {
-        if self.drawing() { (CURSOR_LINE_DRAWING, CURSOR_HALO_DRAWING) } else { (CURSOR_LINE, CURSOR_HALO) }
+        if self.drawing() { (crate::theme::rgba(crate::theme::now().lit, 1.0), CURSOR_HALO_DRAWING) } else { (CURSOR_LINE, CURSOR_HALO) }
     }
 
     /// A small card with the tool's name next to the brush cursor (like the colour picker's),
     /// beside the footprint and flipped to the other side near the window's edge.
     pub(super) fn draw_tool_tag(&self, snap: &gtk::Snapshot, label: &gtk::pango::Layout, widget: (i32, i32), cur: (f64, f64, i32, f64), text: &str) {
-        label.set_markup(&format!("<span foreground=\"#e8eaed\">{text}</span>"));
+        label.set_text(text);
+        label.set_attributes(None);
         let (tw, th) = label.pixel_size();
         let pad = 8.0_f32;
         let (w, h) = (tw as f32 + 2.0 * pad, th as f32 + 2.0 * pad);
@@ -258,7 +259,7 @@ impl State {
         card(snap, graphene::Rect::new(px, py, w, h), 10.0);
         snap.save();
         snap.translate(&graphene::Point::new(px + pad, py + pad));
-        snap.append_layout(label, &gdk::RGBA::new(1.0, 1.0, 1.0, 1.0));
+        snap.append_layout(label, &crate::theme::rgba(crate::theme::now().text, 1.0));
         snap.restore();
     }
 
@@ -485,7 +486,7 @@ impl State {
             round: round.to_bits(),
             view: [v.zoom.to_bits(), v.angle.to_bits(), dpi.to_bits()],
             flips: (v.flip_x, v.flip_y),
-            drawing: self.drawing(),
+            line: [white.red(), white.green(), white.blue()].map(f32::to_bits),
             quarter: (qx, qy),
         };
         let mut cache = self.cursor_textures.borrow_mut();

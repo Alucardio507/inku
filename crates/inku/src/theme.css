@@ -1,0 +1,53 @@
+/* Every plain widget in the interface's colours (theme.rs), over whatever the GTK theme does.
+   The panels' own stylesheets come after this one. */
+window, window.background, dialog { background-color: @inku_ground; color: @inku_text; }
+popover, popover.background { background-color: transparent; }
+popover > contents, popover > arrow, tooltip, tooltip.background {
+    background-color: @inku_ground;
+    background-image: none;
+    color: @inku_text;
+    border-color: alpha(@inku_text, 0.14);
+}
+tooltip > *, tooltip label { background-color: transparent; color: @inku_text; }
+button {
+    background-image: none;
+    background-color: alpha(@inku_text, 0.10);
+    border-color: transparent;
+    box-shadow: none;
+    color: @inku_text;
+}
+button:hover { background-color: alpha(@inku_text, 0.18); }
+button:checked, button.suggested-action { background-color: @inku_chosen; color: @inku_on_chosen; }
+button.suggested-action:hover { background-color: mix(@inku_chosen, @inku_on_chosen, 0.18); }
+button:focus-visible, scale:focus-visible, check:focus-visible { outline-color: @inku_accent; }
+entry, spinbutton {
+    background-color: alpha(@inku_text, 0.08);
+    background-image: none;
+    border-color: alpha(@inku_text, 0.20);
+    box-shadow: none;
+    outline-color: @inku_accent;
+    color: @inku_text;
+    caret-color: @inku_accent;
+}
+entry:focus-within, spinbutton:focus-within { border-color: @inku_accent; }
+entry placeholder { color: alpha(@inku_text, 0.72); }
+selection { background-color: @inku_chosen; color: @inku_on_chosen; }
+check, radio {
+    background-image: none;
+    background-color: alpha(@inku_text, 0.10);
+    border: 1px solid alpha(@inku_text, 0.45);
+    box-shadow: none;
+    color: @inku_on_chosen;
+}
+check:checked, radio:checked, check:checked:hover, radio:checked:hover {
+    background-image: none;
+    background-color: @inku_chosen;
+    border-color: @inku_chosen;
+    color: @inku_on_chosen;
+}
+check { -gtk-icon-palette: success @inku_on_chosen; }
+scrollbar, scrollbar trough { background-color: transparent; border-color: transparent; }
+scrollbar slider { background-color: alpha(@inku_text, 0.35); border-color: transparent; }
+scrollbar slider:hover, scrollbar slider:active { background-color: @inku_accent; }
+separator { background-color: alpha(@inku_text, 0.14); }
+listview, scrolledwindow, viewport { background-color: transparent; color: @inku_text; }

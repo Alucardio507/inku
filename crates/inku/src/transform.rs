@@ -188,9 +188,10 @@ impl Transform {
         };
         let mirrored = if xf.flip_x || xf.flip_y { "   ·   mirrored" } else { "" };
         let rotation = if xf.rotation_mdeg == 0 { String::new() } else { format!("   ·   {:.1}°", xf.angle_degrees()) };
-        let dim = "#9aa0a6";
+        let theme = crate::theme::now();
+        let (dim, accent) = (crate::theme::hex(theme.dim(0.3)), crate::theme::hex(theme.accent));
         format!(
-            "<b>Transform</b>  <span foreground=\"{dim}\">{what}</span>   <span foreground=\"#4c9aff\"><b>{mode}</b></span>\n\
+            "<b>Transform</b>  <span foreground=\"{dim}\">{what}</span>   <span foreground=\"{accent}\"><b>{mode}</b></span>\n\
              {w} × {h} px   ·   {scale}{rotation}{mirrored}\n\
              <span size=\"small\" foreground=\"{dim}\">Drag top arrow  rotate   Shift  free scale</span>",
             mode = if free { "Free" } else { "Uniform" },

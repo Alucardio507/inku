@@ -44,6 +44,7 @@ pub(super) fn scaled((w, h): (i32, i32), f: f64) -> (i32, i32) {
 /// height) and the area (redrawn when the paper changes).
 fn shape_preview(paper: Rc<Cell<(u8, u8, u8)>>) -> (gtk::Button, Rc<dyn Fn(i32, i32)>, gtk::DrawingArea) {
     let area = gtk::DrawingArea::new();
+    crate::theme::redraw_with(&area);
     area.set_content_width(104);
     area.set_content_height(80);
     area.set_valign(gtk::Align::Center);
@@ -68,7 +69,7 @@ fn shape_preview(paper: Rc<Cell<(u8, u8, u8)>>) -> (gtk::Button, Rc<dyn Fn(i32, 
             let paper = paper.get();
             cr.set_source_rgb(paper.0 as f64 / 255.0, paper.1 as f64 / 255.0, paper.2 as f64 / 255.0);
             let _ = cr.fill_preserve();
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.22);
+            crate::theme::set_source(cr, crate::theme::now().text, 0.22);
             cr.set_line_width(1.0);
             let _ = cr.stroke();
         });

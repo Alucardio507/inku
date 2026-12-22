@@ -61,6 +61,7 @@ impl CurveEditor {
         area.set_hexpand(true);
         let me = Rc::new(CurveEditor { area, curve: Cell::new(Curve::Linear), gamma: Cell::new(1.0), on_change: RefCell::new(None) });
         let weak = Rc::downgrade(&me);
+        crate::theme::redraw_with(&me.area);
         me.area.set_draw_func(move |a, cr, w, h| {
             if let Some(me) = weak.upgrade() {
                 me.draw(cr, w as f64, h as f64, a.is_sensitive());
@@ -182,13 +183,14 @@ impl CurveEditor {
     }
 
     fn draw(&self, cr: &cairo::Context, _w: f64, _h: f64, enabled: bool) {
+        let theme = crate::theme::now();
         let dim = if enabled { 1.0 } else { 0.35 };
         let (gx, gy, gw, gh) = self.graph();
-        cr.set_source_rgba(1.0, 1.0, 1.0, 0.06 * dim);
+        crate::theme::set_source(cr, theme.text, 0.06 * dim);
         cr.rectangle(gx, gy, gw, gh);
         let _ = cr.fill();
         cr.set_line_width(1.0);
-        cr.set_source_rgba(1.0, 1.0, 1.0, 0.08 * dim);
+        crate::theme::set_source(cr, theme.text, 0.08 * dim);
         for k in 1..4 {
             let t = k as f64 / 4.0;
             cr.move_to(gx + t * gw, gy);
@@ -197,7 +199,7 @@ impl CurveEditor {
             cr.line_to(gx + gw, gy + t * gh);
         }
         let _ = cr.stroke();
-        cr.set_source_rgba(1.0, 1.0, 1.0, 0.12 * dim);
+        crate::theme::set_source(cr, theme.text, 0.12 * dim);
         cr.set_dash(&[3.0, 3.0], 0.0);
         cr.move_to(gx, gy + gh);
         cr.line_to(gx + gw, gy);
@@ -205,7 +207,7 @@ impl CurveEditor {
         cr.set_dash(&[], 0.0);
 
         let (curve, gamma) = (self.curve.get(), self.gamma.get());
-        cr.set_source_rgba(0.30, 0.60, 1.0, dim);
+        crate::theme::set_source(cr, theme.accent, dim);
         cr.set_line_width(2.0);
         cr.set_line_join(cairo::LineJoin::Round);
         let n = (gw as usize).max(2);
@@ -221,7 +223,7 @@ impl CurveEditor {
                 cr.set_source_rgba(0.0, 0.0, 0.0, 0.35 * dim);
                 cr.arc(x, y + 1.0, 5.5, 0.0, std::f64::consts::TAU);
                 let _ = cr.fill();
-                cr.set_source_rgba(0.96, 0.96, 0.97, dim);
+                crate::theme::set_source(cr, theme.knob, dim);
                 cr.arc(x, y, 5.0, 0.0, std::f64::consts::TAU);
                 let _ = cr.fill();
             }

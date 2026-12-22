@@ -84,12 +84,6 @@ pub(super) fn mix_rgb(a: Rgb, b: Rgb, m: f32) -> Rgb {
     (a.0 + (b.0 - a.0) * m, a.1 + (b.1 - a.1) * m, a.2 + (b.2 - a.2) * m)
 }
 
-/// `#rrggbb` of a colour, for Pango markup.
-pub(super) fn hex((r, g, b): (f32, f32, f32)) -> String {
-    let c = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-    format!("#{:02x}{:02x}{:02x}", c(r), c(g), c(b))
-}
-
 /// One straight line between screen points `width` px wide (as an edge of `line_loop`).
 pub(super) fn line(snap: &gtk::Snapshot, a: (f64, f64), b: (f64, f64), width: f32, color: &gdk::RGBA) {
     let (dx, dy) = ((b.0 - a.0) as f32, (b.1 - a.1) as f32);
@@ -148,12 +142,13 @@ pub(super) fn rounded(snap: &gtk::Snapshot, r: graphene::Rect, radius: f32, fill
     snap.pop();
 }
 
-/// The look of every floating panel: dark, rounded, a soft shadow and a hairline edge.
+/// The look of every floating panel: the interface's ground, rounded, a soft shadow and a hairline edge.
 pub(super) fn card(snap: &gtk::Snapshot, r: graphene::Rect, radius: f32) {
     let rr = gsk::RoundedRect::from_rect(r, radius);
     snap.append_outset_shadow(&rr, &gdk::RGBA::new(0.0, 0.0, 0.0, 0.35), 0.0, 4.0, 0.0, 14.0);
-    rounded(snap, r, radius, &gdk::RGBA::new(0.11, 0.12, 0.14, 0.92));
-    let edge = || gdk::RGBA::new(1.0, 1.0, 1.0, 0.10);
+    let theme = crate::theme::now();
+    rounded(snap, r, radius, &crate::theme::rgba(theme.ground, 1.0));
+    let edge = || crate::theme::rgba(theme.text, 0.10);
     snap.append_border(&rr, &[1.0; 4], &[edge(), edge(), edge(), edge()]);
 }
 

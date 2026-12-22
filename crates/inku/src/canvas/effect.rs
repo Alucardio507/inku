@@ -28,7 +28,7 @@ impl State {
         let active = self.mode == Mode::Centre;
         let white = gdk::RGBA::new(1.0, 1.0, 1.0, if active { 1.0 } else { 0.9 });
         let dark = gdk::RGBA::new(0.0, 0.0, 0.0, 0.55);
-        let accent = gdk::RGBA::new(ACCENT.0, ACCENT.1, ACCENT.2, 1.0);
+        let accent = crate::theme::rgba(crate::theme::now().lit, 1.0);
         let ring = |rad: f32, width: f32, c: &gdk::RGBA| {
             let outer = rad + width * 0.5;
             let r = graphene::Rect::new(x - outer, y - outer, 2.0 * outer, 2.0 * outer);

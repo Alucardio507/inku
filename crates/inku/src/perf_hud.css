@@ -1,46 +1,46 @@
 .ink-perf-hud {
-    background-color: alpha(#101016, 0.82);
-    color: #ececf2;
-    border: 1px solid alpha(white, 0.09);
+    background-color: @inku_ground;
+    color: @inku_text;
+    border: 1px solid alpha(@inku_text, 0.09);
     border-radius: 14px;
     padding: 12px 14px 12px 14px;
     margin: 44px 0 0 12px;
-    box-shadow: 0 10px 28px alpha(black, 0.35), inset 0 1px alpha(white, 0.05);
+    box-shadow: 0 10px 28px alpha(black, 0.35), inset 0 1px alpha(@inku_text, 0.05);
     font-size: 11px;
     font-feature-settings: "tnum";
 }
-.ink-perf-hud label { color: #ececf2; }
-.ink-perf-hud separator { background-color: alpha(white, 0.08); min-height: 1px; margin: 0; }
+.ink-perf-hud label { color: @inku_text; }
+.ink-perf-hud separator { background-color: alpha(@inku_text, 0.08); min-height: 1px; margin: 0; }
 
 .ink-perf-hud .hud-fps { font-size: 30px; font-weight: 700; letter-spacing: -1px; min-width: 52px; }
-.ink-perf-hud .hud-unit { font-size: 10px; font-weight: 700; letter-spacing: 1px; color: alpha(#ececf2, 0.70); }
-.ink-perf-hud .hud-dim { font-size: 10px; color: alpha(#ececf2, 0.50); }
+.ink-perf-hud .hud-unit { font-size: 10px; font-weight: 700; letter-spacing: 1px; color: alpha(@inku_text, 0.70); }
+.ink-perf-hud .hud-dim { font-size: 10px; color: alpha(@inku_text, 0.72); }
 .ink-perf-hud .hud-frame { font-size: 13px; font-weight: 600; }
 .ink-perf-hud .hud-pill {
     font-size: 9px; font-weight: 800; letter-spacing: 1px;
     padding: 2px 8px; border-radius: 999px;
-    background-color: alpha(white, 0.08); color: alpha(#ececf2, 0.60);
+    background-color: alpha(@inku_text, 0.08); color: alpha(@inku_text, 0.72);
 }
-.ink-perf-hud .hud-legend { font-size: 9px; color: alpha(#ececf2, 0.75); margin-top: -3px; }
+.ink-perf-hud .hud-legend { font-size: 9px; color: alpha(@inku_text, 0.75); margin-top: -3px; }
 
 .ink-perf-hud .hud-stats { margin: 2px 0 2px 0; }
-.ink-perf-hud .hud-caption { font-size: 8px; font-weight: 700; letter-spacing: 1px; color: alpha(#ececf2, 0.45); }
+.ink-perf-hud .hud-caption { font-size: 8px; font-weight: 700; letter-spacing: 1px; color: alpha(@inku_text, 0.72); }
 .ink-perf-hud .hud-tile-value { font-size: 13px; font-weight: 600; }
 
-.ink-perf-hud .hud-tag { font-size: 8px; font-weight: 800; letter-spacing: 1.2px; color: alpha(#ececf2, 0.40); min-width: 26px; }
+.ink-perf-hud .hud-tag { font-size: 8px; font-weight: 800; letter-spacing: 1.2px; color: alpha(@inku_text, 0.72); min-width: 26px; }
 .ink-perf-hud .hud-value { font-size: 11px; }
 
 .ink-perf-hud .hud-warn {
-    font-size: 10px; color: #f2cc59;
-    background-color: alpha(#f2cc59, 0.10);
-    border: 1px solid alpha(#f2cc59, 0.22);
+    font-size: 10px; color: @inku_caution;
+    background-color: alpha(@inku_caution, 0.10);
+    border: 1px solid alpha(@inku_caution, 0.22);
     border-radius: 8px; padding: 5px 8px;
 }
 
-/* Grades, shared with the graph's colours (perf_hud.rs: GOOD, WARN, BAD). */
-.ink-perf-hud label.good { color: #78cca1; }
-.ink-perf-hud label.warn { color: #f2cc59; }
-.ink-perf-hud label.bad  { color: #f06373; }
-.ink-perf-hud .hud-pill.good { background-color: alpha(#78cca1, 0.16); }
-.ink-perf-hud .hud-pill.warn { background-color: alpha(#f2cc59, 0.16); }
-.ink-perf-hud .hud-pill.bad  { background-color: alpha(#f06373, 0.18); }
+/* Grades, shared with the graph's colours. */
+.ink-perf-hud label.good { color: @inku_good; }
+.ink-perf-hud label.warn { color: @inku_caution; }
+.ink-perf-hud label.bad  { color: @inku_danger; }
+.ink-perf-hud .hud-pill.good { background-color: alpha(@inku_good, 0.16); }
+.ink-perf-hud .hud-pill.warn { background-color: alpha(@inku_caution, 0.16); }
+.ink-perf-hud .hud-pill.bad  { background-color: alpha(@inku_danger, 0.18); }

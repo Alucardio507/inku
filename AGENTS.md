@@ -106,6 +106,7 @@ no_wheel.rs ~50L The scroll wheel never changes a value: sliders and number fiel
 perf_hud.rs ~900L The performance overlay: a small translucent panel over the canvas
 pointer_lock.rs ~150L Wayland pointer lock for the Ctrl+Alt brush resize: the mouse pointer
 settings.rs ~550L Small, versioned user preferences for inku
+theme.rs ~350L The colours of the whole interface, taken from the living background
 thumb.rs ~250L Small thumbnails drawn by GSK on the GPU (the dock's navigator
 transform.rs ~200L The transform tool (Ctrl+T): move and scale the selection, or the whole
 ### inku-audio (crates/inku-audio/src/): What the computer is playing, as numbers a picture can follow: listening to an audio output (PipeWire) and its loudness by pitch, beats and stereo balance. Uses inku-diag

@@ -97,7 +97,7 @@ impl ObjectImpl for InkCanvas {
         obj.add_tick_callback(move |w, clock| {
             // (the transform's marching ants and the short messages animate too)
             let now = glib::monotonic_time();
-            let (animate, pumped, resized, inside, backdrop, announce) = {
+            let (animate, pumped, resized, inside, backdrop, announce, theme) = {
                 let mut st = w.imp().state.borrow_mut();
                 // (A stroke's end written elsewhere, taken in once it is there.)
                 let pumped = st.pump_stroke() | st.pump_finishing();
@@ -112,8 +112,9 @@ impl ObjectImpl for InkCanvas {
                 // (the eyedropper's overlay fades in over its first moments)
                 let fading = st.picking && (st.picking_since == 0 || (now - st.picking_since) as f32 / 1_000_000.0 < PICKER_FADE_IN + 0.05);
                 let animate = st.doc.selection().is_active() || st.transform.is_some() || st.notice.is_some() || !st.pulses.is_empty() || !st.edges.is_empty() || fading || st.hint.live || st.value_view.moving() || st.frame_view.moving() || matches!(st.mode, Mode::Resize | Mode::Frame);
-                (animate || gliding, pumped, resized, st.inside, st.backdrop.running(), announce)
+                (animate || gliding, pumped, resized, st.inside, st.backdrop.running(), announce, (st.backdrop.theme(), st.mode != Mode::Idle))
             };
+            crate::theme::follow(clock.frame_time(), theme.0, theme.1);
             if announce {
                 w.notify_changed(); // (the title's unsaved mark, the layer previews)
             }

@@ -306,7 +306,7 @@ impl State {
             tint: *look.0,
             bands: [band(&look.1[0]), band(&look.1[1])],
             origin: (origin.0 as f32, origin.1 as f32),
-            accent: ACCENT,
+            accent: crate::theme::now().lit,
             glow,
             glow_colours,
             lasso: if lasso {
@@ -471,7 +471,7 @@ impl State {
         if self.mode == Mode::Lasso {
             square(4.0, gdk::RGBA::new(0.0, 0.0, 0.0, 1.0)); // pressed: a bigger, coloured dot
             square(3.0, gdk::RGBA::new(1.0, 1.0, 1.0, 1.0));
-            square(2.0, gdk::RGBA::new(0.2, 0.55, 1.0, 1.0));
+            square(2.0, crate::theme::rgba(crate::theme::now().lit, 1.0));
         } else {
             square(3.0, gdk::RGBA::new(0.0, 0.0, 0.0, 1.0)); // idle: a small white dot
             square(2.0, gdk::RGBA::new(1.0, 1.0, 1.0, 1.0));

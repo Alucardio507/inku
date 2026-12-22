@@ -166,8 +166,9 @@ impl State {
         let at_limit = len >= span - 0.5 || len <= 0.5;
         let rgba = |c: (f32, f32, f32), a: f32| gdk::RGBA::new(c.0, c.1, c.2, a);
         let (white, black, amber) = ((1.0, 1.0, 1.0), (0.0, 0.0, 0.0), (1.0, 0.72, 0.42));
-        let tint = if at_limit { amber } else { ACCENT };
-        let light = if at_limit { (1.0, 0.85, 0.65) } else { (0.62, 0.82, 1.0) };
+        let theme = crate::theme::now();
+        let tint = if at_limit { amber } else { theme.lit };
+        let light = if at_limit { (1.0, 0.85, 0.65) } else { mix_rgb(theme.lit, white, 0.45) };
         let square = |rad: f32| graphene::Rect::new(ax - rad, ay - rad, 2.0 * rad, 2.0 * rad);
         // A ring of radius `rad` (its middle) and width `w`.
         let ring = |rad: f32, w: f32, c: gdk::RGBA| {
@@ -213,14 +214,14 @@ impl State {
                 if d > 6.0 {
                     ring(d, 1.0, rgba(white, 0.13));
                     let name = if decade >= 1000.0 { format!("{}k", (decade / 1000.0) as i64) } else { format!("{}", decade as i64) };
-                    label.set_markup(&format!("<span size=\"x-small\" foreground=\"#c4c9d0\">{name}</span>"));
+                    label.set_markup(&format!("<span size=\"x-small\">{name}</span>"));
                     let (tw, th) = label.pixel_size();
                     let (tw, th) = (tw as f32, th as f32);
                     let cy = ay + up * d;
-                    rounded(snap, graphene::Rect::new(ax - tw * 0.5 - 4.0, cy - th * 0.5, tw + 8.0, th), th * 0.5, &rgba((0.08, 0.09, 0.11), 0.75));
+                    rounded(snap, graphene::Rect::new(ax - tw * 0.5 - 4.0, cy - th * 0.5, tw + 8.0, th), th * 0.5, &rgba(theme.ground, 1.0));
                     snap.save();
                     snap.translate(&graphene::Point::new(ax - tw * 0.5, cy - th * 0.5));
-                    snap.append_layout(label, &rgba(white, 0.85));
+                    snap.append_layout(label, &rgba(theme.text, 1.0));
                     snap.restore();
                 }
             }
@@ -298,15 +299,16 @@ impl State {
         // The size, in a card just outside the rim (above, or below near the top of the window).
         let px = brush_px(self.style(r.tool).default_width);
         let mut markup = String::new();
+        let (dim, limit) = (crate::theme::hex(theme.dim(0.3)), crate::theme::hex(theme.caution));
         if r.tool != Tool::Pen {
-            markup += &format!("<span size=\"small\" foreground=\"#9aa0a6\">{}</span>\n", r.tool.label());
+            markup += &format!("<span size=\"small\" foreground=\"{dim}\">{}</span>\n", r.tool.label());
         }
-        markup += &format!("<span size=\"large\" foreground=\"#ffffff\"><b>{px}</b></span><span foreground=\"#9aa0a6\"> px</span>");
+        markup += &format!("<span size=\"large\"><b>{px}</b></span><span foreground=\"{dim}\"> px</span>");
         if at_limit {
             let word = if len <= 0.5 { "smallest" } else { "largest" };
-            markup += &format!("\n<span size=\"small\" foreground=\"#ffb86b\">{word}</span>");
+            markup += &format!("\n<span size=\"small\" foreground=\"{limit}\">{word}</span>");
         } else {
-            markup += "\n<span size=\"x-small\" foreground=\"#8a9099\">outward = bigger</span>";
+            markup += &format!("\n<span size=\"x-small\" foreground=\"{dim}\">outward = bigger</span>");
         }
         label.set_markup(&markup);
         label.set_alignment(gtk::pango::Alignment::Center);
@@ -320,7 +322,7 @@ impl State {
         card(snap, graphene::Rect::new(rx, ry, w, h), 12.0);
         snap.save();
         snap.translate(&graphene::Point::new(rx + pad, ry + pad));
-        snap.append_layout(label, &rgba(white, 1.0));
+        snap.append_layout(label, &rgba(theme.text, 1.0));
         snap.restore();
         label.set_alignment(gtk::pango::Alignment::Left);
 

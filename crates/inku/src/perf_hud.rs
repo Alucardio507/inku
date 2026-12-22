@@ -35,9 +35,6 @@ const GRAPH_W: i32 = 296;
 const GRAPH_H: i32 = 72;
 
 // The three grades, shared by the text (CSS classes) and the graph and meters (cairo, `Raster`).
-const GOOD: (f64, f64, f64) = (0.47, 0.80, 0.63);
-const WARN: (f64, f64, f64) = (0.95, 0.80, 0.35);
-const BAD: (f64, f64, f64) = (0.94, 0.39, 0.45);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Grade {
@@ -77,11 +74,12 @@ impl Grade {
         }
     }
 
-    fn rgb(self) -> (f64, f64, f64) {
+    fn rgb(self) -> crate::theme::Rgb {
+        let theme = crate::theme::now();
         match self {
-            Grade::Good => GOOD,
-            Grade::Warn => WARN,
-            Grade::Bad => BAD,
+            Grade::Good => theme.good,
+            Grade::Warn => theme.caution,
+            Grade::Bad => theme.danger,
         }
     }
 }
@@ -163,12 +161,12 @@ fn kbps(kb: f64) -> String {
 
 /// A unit or a key, set back from the numbers.
 fn dim(s: &str) -> String {
-    format!("<span alpha=\"55%\">{s}</span>")
+    format!("<span alpha=\"72%\">{s}</span>")
 }
 
 /// `value unit`, the unit dimmed.
 fn num(value: &str, unit: &str) -> String {
-    format!("{value}<span alpha=\"55%\" size=\"small\"> {unit}</span>")
+    format!("{value}<span alpha=\"72%\" size=\"small\"> {unit}</span>")
 }
 
 /// `n thing` or `n things`.
@@ -329,13 +327,13 @@ impl Meter {
         let area = Raster::new(44, 4, move |cr, w, h| {
             let r = h / 2.0;
             rounded(cr, 0.0, 0.0, w, h, r);
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.10);
+            crate::theme::set_source(cr, crate::theme::now().text, 0.10);
             let _ = cr.fill();
             let frac = f.get() as f64;
             if frac > 0.0 {
-                let (red, green, blue) = Grade::share(frac).rgb();
+                let colour = Grade::share(frac).rgb();
                 rounded(cr, 0.0, 0.0, (frac.min(1.0) * w).max(h), h, r);
-                cr.set_source_rgba(red, green, blue, 0.95);
+                crate::theme::set_source(cr, colour, 0.95);
                 let _ = cr.fill();
             }
         });
@@ -396,7 +394,7 @@ fn graph_top(budget: f64) -> f64 {
 
 fn draw_graph(cr: &gtk::cairo::Context, w: f64, h: f64, g: &GraphData) {
     rounded(cr, 0.0, 0.0, w, h, 8.0);
-    cr.set_source_rgba(1.0, 1.0, 1.0, 0.05);
+    crate::theme::set_source(cr, crate::theme::now().text, 0.05);
     let _ = cr.fill_preserve();
     cr.clip();
 
@@ -409,7 +407,7 @@ fn draw_graph(cr: &gtk::cairo::Context, w: f64, h: f64, g: &GraphData) {
     if g.frames.is_empty() {
         let text = "idle · nothing is being painted";
         if let Ok(ext) = cr.text_extents(text) {
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.40);
+            crate::theme::set_source(cr, crate::theme::now().text, 0.40);
             cr.move_to((w - ext.width()) / 2.0, h / 2.0 + ext.height() / 2.0);
             let _ = cr.show_text(text);
         }
@@ -422,17 +420,17 @@ fn draw_graph(cr: &gtk::cairo::Context, w: f64, h: f64, g: &GraphData) {
     for (i, &frame) in g.frames.iter().enumerate() {
         let frame = frame as f64;
         let draw = g.draws.get(i).copied().unwrap_or(0.0) as f64;
-        let (r, gr, b) = Grade::frame(frame, budget).rgb();
+        let colour = Grade::frame(frame, budget).rgb();
         let x = (first + i) as f64 * bar;
         let bw = (bar - gap).max(1.0);
         // The whole interval, faint, then the part of it the canvas spent drawing on the CPU.
         let y = y_of(frame);
-        cr.set_source_rgba(r, gr, b, 0.42);
+        crate::theme::set_source(cr, colour, 0.42);
         cr.rectangle(x, y, bw, h - y);
         let _ = cr.fill();
         if draw > 0.0 {
             let yd = y_of(draw.min(frame));
-            cr.set_source_rgba(r, gr, b, 0.95);
+            crate::theme::set_source(cr, colour, 0.95);
             cr.rectangle(x, yd, bw, h - yd);
             let _ = cr.fill();
         }
@@ -444,7 +442,7 @@ fn draw_graph(cr: &gtk::cairo::Context, w: f64, h: f64, g: &GraphData) {
             continue;
         }
         let y = (y_of(ms_at)).round() + 0.5;
-        cr.set_source_rgba(1.0, 1.0, 1.0, alpha);
+        crate::theme::set_source(cr, crate::theme::now().text, alpha);
         cr.set_line_width(1.0);
         if dash {
             cr.set_dash(&[3.0, 3.0], 0.0);
@@ -456,10 +454,10 @@ fn draw_graph(cr: &gtk::cairo::Context, w: f64, h: f64, g: &GraphData) {
         let label = format!("{} ms", ms(ms_at));
         if let Ok(ext) = cr.text_extents(&label) {
             let (tx, ty) = (w - ext.width() - 6.0, y - 3.0);
-            cr.set_source_rgba(0.06, 0.06, 0.08, 0.70);
+            crate::theme::set_source(cr, crate::theme::now().ground, 0.80);
             rounded(cr, tx - 3.0, ty - ext.height() - 1.5, ext.width() + 6.0, ext.height() + 3.5, 3.0);
             let _ = cr.fill();
-            cr.set_source_rgba(1.0, 1.0, 1.0, alpha + 0.25);
+            crate::theme::set_source(cr, crate::theme::now().text, alpha + 0.25);
             cr.move_to(tx, ty);
             let _ = cr.show_text(&label);
         }
@@ -549,7 +547,7 @@ impl PerfHud {
             Raster::new(GRAPH_W, GRAPH_H, move |cr, w, h| draw_graph(cr, w, h, &data.borrow()))
         };
         let legend = Text::new(&["hud-legend"]);
-        let sw = |a: &str| format!("<span foreground=\"#78cca1\" alpha=\"{a}\">■</span>");
+        let sw = |a: &str| format!("<span alpha=\"{a}\">■</span>");
         legend.set(&format!("{} cpu draw   {} frame interval   {}", sw("95%"), sw("42%"), dim("per frame, newest right")));
 
         // Percentiles.

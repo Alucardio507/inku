@@ -214,6 +214,7 @@ pub(crate) fn build_ui(gtk_app: &gtk::Application) {
     inku_gpu::on_ready(inku_mip::warm_up);
     inku_gpu::on_ready(inku_fx::gpu_fx::warm_up);
     inku_gpu::initialize_async();
+    crate::theme::install();
     install_file_status_style();
     let canvas = InkCanvas::new();
     canvas.set_tool_settings(settings::load_tool_settings());

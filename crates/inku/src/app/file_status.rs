@@ -72,23 +72,24 @@ impl Badge {
     }
 
     /// (r, g, b) of the glyph; the disc behind it is the same colour, faint.
-    pub(super) fn rgb(self) -> (f64, f64, f64) {
+    pub(super) fn rgb(self) -> crate::theme::Rgb {
+        let theme = crate::theme::now();
         match self {
-            Self::Save | Self::Open | Self::New => (0.54, 0.71, 1.0),
-            Self::Done => (0.47, 0.79, 0.63),
-            Self::Failed | Self::Blocked => (1.0, 0.40, 0.46),
-            Self::Warning => (0.95, 0.77, 0.43),
-            Self::Cancelled => (0.66, 0.66, 0.70),
+            Self::Save | Self::Open | Self::New => theme.accent,
+            Self::Done => theme.good,
+            Self::Failed | Self::Blocked => theme.danger,
+            Self::Warning => theme.caution,
+            Self::Cancelled => theme.dim(0.3),
         }
     }
 
     pub(super) fn draw(self, cr: &gtk::cairo::Context, size: f64, waiting: bool) {
-        let (r, g, b) = self.rgb();
+        let c = self.rgb();
         let s = size / 32.0; // the glyphs are laid out on a 32 px grid
         cr.arc(size / 2.0, size / 2.0, size / 2.0, 0.0, std::f64::consts::TAU);
-        cr.set_source_rgba(r, g, b, if waiting { 0.07 } else { 0.13 });
+        crate::theme::set_source(cr, c, if waiting { 0.07 } else { 0.13 });
         let _ = cr.fill();
-        cr.set_source_rgba(r, g, b, if waiting { 0.65 } else { 1.0 });
+        crate::theme::set_source(cr, c, if waiting { 0.65 } else { 1.0 });
         cr.set_line_width(2.2 * s);
         cr.set_line_cap(gtk::cairo::LineCap::Round);
         cr.set_line_join(gtk::cairo::LineJoin::Round);
@@ -212,6 +213,7 @@ impl FileStatus {
 
         const BADGE: i32 = 22;
         let badge = gtk::DrawingArea::new();
+        crate::theme::redraw_with(&badge);
         badge.set_content_width(BADGE);
         badge.set_content_height(BADGE);
         badge.set_valign(gtk::Align::Center);

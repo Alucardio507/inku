@@ -657,6 +657,11 @@ impl Backdrop {
         (self.running() && self.shown.is_some()).then_some(self.hint)
     }
 
+    /// The colours the interface takes over (`crate::theme`). None while the background is off.
+    pub(crate) fn theme(&self) -> Option<crate::theme::Source> {
+        (self.running() && self.shown.is_some()).then(|| self.anim.pulse.theme())
+    }
+
     /// The picture to stretch over the whole widget (linear filter), if the background is on.
     pub(crate) fn texture(&self) -> Option<&gdk::Texture> {
         self.shown.as_ref()
@@ -900,7 +905,7 @@ fn unlin(c: f32) -> f32 {
     if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
 }
 
-fn oklab(rgb: [u8; 3]) -> [f32; 3] {
+pub(crate) fn oklab(rgb: [u8; 3]) -> [f32; 3] {
     let [r, g, b] = rgb.map(|c| lin(c as f32 / 255.0));
     let l = (0.412_221_47 * r + 0.536_332_55 * g + 0.051_445_99 * b).cbrt();
     let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b).cbrt();
@@ -913,7 +918,7 @@ fn oklab(rgb: [u8; 3]) -> [f32; 3] {
 }
 
 /// OKLab -> linear sRGB (may be out of 0..1).
-fn linear_of([l, a, b]: [f32; 3]) -> [f32; 3] {
+pub(crate) fn linear_of([l, a, b]: [f32; 3]) -> [f32; 3] {
     let l_ = (l + 0.396_337_78 * a + 0.215_803_76 * b).powi(3);
     let m_ = (l - 0.105_561_346 * a - 0.063_854_17 * b).powi(3);
     let s_ = (l - 0.089_484_18 * a - 1.291_485_5 * b).powi(3);
@@ -925,7 +930,7 @@ fn linear_of([l, a, b]: [f32; 3]) -> [f32; 3] {
 }
 
 /// OKLab -> sRGB-encoded 0..1 (clamped).
-fn srgb_of(lab: [f32; 3]) -> [f32; 3] {
+pub(crate) fn srgb_of(lab: [f32; 3]) -> [f32; 3] {
     linear_of(lab).map(unlin)
 }
 

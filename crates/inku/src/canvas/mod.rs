@@ -102,9 +102,6 @@ pub(crate) static VERIFY_BAD_COMPOSITES: std::sync::atomic::AtomicU64 = std::syn
 /// Set by the benchmark's screenshot scenarios: time-driven decoration holds still.
 pub(crate) static FROZEN_CLOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The accent colour of the transform tool's overlay.
-const ACCENT: (f32, f32, f32) = (0.2, 0.55, 1.0);
-
 /// The pen's colour at start-up: the near-black the pen always had.
 const DEFAULT_COLOR: (u8, u8, u8) = (18, 18, 20);
 

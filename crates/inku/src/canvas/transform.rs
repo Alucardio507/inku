@@ -291,7 +291,8 @@ impl State {
         let Some(t) = self.transform.as_ref() else { return };
         let (v, xf) = (self.view, t.xf);
         let rgba = |(r, g, b): (f32, f32, f32), a: f32| gdk::RGBA::new(r, g, b, a);
-        let (black, white, accent) = ((0.0, 0.0, 0.0), (1.0, 1.0, 1.0), ACCENT);
+        let (black, white, accent) = ((0.0, 0.0, 0.0), (1.0, 1.0, 1.0), crate::theme::now().lit);
+        let theme = crate::theme::now();
         // Long outlines are drawn as thin turned rectangles, not stroked paths: GTK rasterises a
         // stroke over its whole bounding box on the CPU, and these span the screen and change on
         // every frame of a drag (that alone held a transform drag to about 100 fps).
@@ -376,10 +377,10 @@ impl State {
                 let apply = i == 1;
                 let lit = hovered == Some(if apply { Hit::Apply } else { Hit::Cancel });
                 let fill = match (apply, lit) {
-                    (true, false) => rgba(accent, 1.0),
-                    (true, true) => rgba((0.4, 0.68, 1.0), 1.0),
-                    (false, false) => rgba(white, 0.10),
-                    (false, true) => rgba(white, 0.24),
+                    (true, false) => rgba(theme.chosen, 1.0),
+                    (true, true) => rgba(mix_rgb(theme.chosen, theme.on_chosen, 0.18), 1.0),
+                    (false, false) => rgba(theme.text, 0.10),
+                    (false, true) => rgba(theme.text, 0.24),
                 };
                 rounded(snap, graphene::Rect::new(bx, by, BTN, BTN), BTN * 0.5, &fill);
                 // The glyph, drawn as lines so it does not depend on a font.
@@ -398,7 +399,7 @@ impl State {
                 let stroke = gsk::Stroke::new(2.4);
                 stroke.set_line_cap(gsk::LineCap::Round);
                 stroke.set_line_join(gsk::LineJoin::Round);
-                snap.append_stroke(&b.to_path(), &stroke, &rgba(white, 1.0));
+                snap.append_stroke(&b.to_path(), &stroke, &rgba(if apply { theme.on_chosen } else { theme.text }, 1.0));
             }
         }
 
@@ -415,7 +416,7 @@ impl State {
         card(snap, r, 12.0);
         snap.save();
         snap.translate(&graphene::Point::new(r.x() + pad, r.y() + pad));
-        snap.append_layout(hud, &rgba(white, 1.0));
+        snap.append_layout(hud, &rgba(theme.text, 1.0));
         snap.restore();
         snap.pop();
     }

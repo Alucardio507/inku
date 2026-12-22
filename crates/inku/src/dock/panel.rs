@@ -114,9 +114,9 @@ pub(super) fn build_panel(canvas: &InkCanvas) -> Widgets {
             crate::thumb::append_picture(snap, texture, &rect);
             if let Some((vx, vy, vw, vh)) = canvas.navigator_viewport() {
                 let view = graphene::Rect::new(x + vx as f32 * dw, y + vy as f32 * dh, (vw as f32 * dw).max(1.0), (vh as f32 * dh).max(1.0));
-                snap.append_color(&gdk::RGBA::new(0.46, 0.68, 1.0, 0.15), &view);
+                snap.append_color(&crate::theme::rgba(crate::theme::now().lit, 0.15), &view);
                 // A 1.5 px line centred on the rectangle's edge, as the cairo stroke was.
-                append_outline(snap, &view, 1.5, gdk::RGBA::new(0.55, 0.74, 1.0, 0.98));
+                append_outline(snap, &view, 1.5, crate::theme::rgba(crate::theme::now().lit, 1.0));
             }
             snap.pop();
         }

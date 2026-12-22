@@ -1,15 +1,15 @@
 .ink-fx {
-    color: #ececef;
+    color: @inku_text;
 }
 .ink-fx scale.ink-fx-snap marks mark indicator {
     min-height: 7px;
     min-width: 2px;
-    color: alpha(white, 0.75);
-    background-color: alpha(white, 0.75);
+    color: alpha(@inku_text, 0.75);
+    background-color: alpha(@inku_text, 0.75);
 }
 .ink-fx-notch, .ink-fx-body {
-    background-color: #26262b;
-    border: 1px solid alpha(white, 0.09);
+    background-color: @inku_ground;
+    border: 1px solid alpha(@inku_text, 0.09);
 }
 .ink-fx-notch {
     border-bottom: none;
@@ -17,7 +17,7 @@
     padding: 4px 6px 4px 6px;
 }
 .ink-fx-notch.collapsed {
-    border-bottom: 1px solid alpha(white, 0.09);
+    border-bottom: 1px solid alpha(@inku_text, 0.09);
     border-radius: 14px;
     box-shadow: 0 4px 18px alpha(black, 0.40);
 }
@@ -28,7 +28,7 @@
 }
 .ink-fx label {
     font-size: 13px;
-    color: alpha(#ececef, 0.85);
+    color: alpha(@inku_text, 0.85);
 }
 .ink-fx label.ink-fx-name {
     font-weight: 500;
@@ -39,27 +39,27 @@
     border: none;
     border-radius: 8px;
     box-shadow: none;
-    background: alpha(white, 0.10);
-    color: #f1f1f4;
+    background: alpha(@inku_text, 0.10);
+    color: @inku_text;
     font-size: 13px;
     transition: background 120ms ease;
 }
 .ink-fx button:hover {
-    background: alpha(white, 0.18);
+    background: alpha(@inku_text, 0.18);
 }
 /* The effect's name: a button that opens the list of effects. */
 .ink-fx menubutton.ink-fx-titlebtn > button {
     padding: 0 10px;
     min-height: 28px;
-    background: alpha(white, 0.08);
+    background: alpha(@inku_text, 0.08);
 }
 .ink-fx menubutton.ink-fx-titlebtn > button:hover {
-    background: alpha(white, 0.16);
+    background: alpha(@inku_text, 0.16);
 }
 .ink-fx menubutton.ink-fx-titlebtn label {
     font-size: 14.5px;
     font-weight: 700;
-    color: #f7f7fa;
+    color: @inku_text;
 }
 .ink-fx button.ink-fx-item {
     min-height: 30px;
@@ -68,31 +68,34 @@
     background: transparent;
 }
 .ink-fx button.ink-fx-item:hover {
-    background: alpha(white, 0.10);
+    background: alpha(@inku_text, 0.10);
 }
 .ink-fx button.ink-fx-item.current {
-    background: alpha(#4c9aff, 0.28);
+    background: @inku_chosen;
 }
 .ink-fx button.ink-fx-item.current label {
     font-weight: 700;
-    color: white;
+    color: @inku_on_chosen;
 }
-/* Preview: lit blue while the effect shows, an empty outline while held (the original). */
+/* Preview: lit while the effect shows, an empty outline while held (the original). */
 .ink-fx button.ink-fx-preview {
-    background: #4c9aff;
-    border: 1px solid #4c9aff;
-    color: #14161a;
+    background: @inku_chosen;
+    border: 1px solid @inku_chosen;
+    color: @inku_on_chosen;
     font-weight: 700;
     padding: 0 11px;
 }
 .ink-fx button.ink-fx-preview:hover {
-    background: #70afff;
+    background: mix(@inku_chosen, @inku_on_chosen, 0.18);
 }
 .ink-fx button.ink-fx-preview.held {
     background: transparent;
-    border-color: alpha(white, 0.38);
-    color: alpha(#ececef, 0.75);
+    border-color: alpha(@inku_text, 0.38);
+    color: alpha(@inku_text, 0.75);
     font-weight: normal;
+}
+.ink-fx button.ink-fx-preview:not(.held) label, .ink-fx button.ink-fx-ok label {
+    color: @inku_on_chosen;
 }
 .ink-fx button.ink-fx-round {
     min-width: 32px;
@@ -102,12 +105,12 @@
     font-size: 17px;
 }
 .ink-fx button.ink-fx-ok {
-    background: #4c9aff;
-    color: #14161a;
+    background: @inku_chosen;
+    color: @inku_on_chosen;
     font-weight: 700;
 }
 .ink-fx button.ink-fx-ok:hover {
-    background: #70afff;
+    background: mix(@inku_chosen, @inku_on_chosen, 0.18);
 }
 .ink-fx button.ink-fx-fold {
     min-width: 28px;
@@ -118,18 +121,18 @@
     font-size: 14px;
 }
 .ink-fx button.ink-fx-fold:hover {
-    background: alpha(white, 0.14);
+    background: alpha(@inku_text, 0.14);
 }
 .ink-fx dropdown button,
 .ink-fx colorbutton button {
     min-height: 26px;
     padding: 0 8px;
-    background: alpha(white, 0.13);
-    border: 1px solid alpha(white, 0.20);
+    background: alpha(@inku_text, 0.13);
+    border: 1px solid alpha(@inku_text, 0.20);
 }
 .ink-fx dropdown button:hover,
 .ink-fx colorbutton button:hover {
-    background: alpha(white, 0.20);
+    background: alpha(@inku_text, 0.20);
 }
 /* A colour setting: a swatch that opens the colour wheel (color.rs `ColourButton`). */
 .ink-fx button.ink-colour-button {
@@ -137,46 +140,49 @@
     min-height: 0;
 }
 .ink-fx popover > contents {
-    background-color: #1c1c1f;
-    border: 1px solid alpha(white, 0.12);
+    background-color: @inku_ground;
+    border: 1px solid alpha(@inku_text, 0.12);
     border-radius: 12px;
     padding: 4px;
 }
 .ink-fx popover listview {
     background: transparent;
-    color: #ececef;
+    color: @inku_text;
 }
 .ink-fx popover listview row {
     border-radius: 8px;
     padding: 2px 6px;
 }
 .ink-fx popover listview row:hover {
-    background: alpha(white, 0.08);
+    background: alpha(@inku_text, 0.08);
 }
 .ink-fx popover listview row:selected {
-    background: alpha(#4c9aff, 0.30);
+    background: @inku_chosen;
 }
 .ink-fx popover label {
     font-size: 13px;
-    color: #ececef;
+    color: @inku_text;
+}
+.ink-fx popover listview row:selected label {
+    color: @inku_on_chosen;
 }
 .ink-fx scale {
     min-width: 60px;
 }
 .ink-fx scale trough {
-    background: alpha(white, 0.16);
+    background: alpha(@inku_text, 0.16);
     border: none;
     border-radius: 99px;
     min-height: 6px;
     margin: 5px 0;
 }
 .ink-fx scale highlight {
-    background: #4c9aff;
+    background: @inku_accent;
     border-radius: 99px;
 }
 .ink-fx scale slider,
 .ink-fx scale trough slider {
-    background: #f4f4f6;
+    background: @inku_knob;
     border: none;
     border-radius: 99px;
     min-width: 18px;
@@ -186,14 +192,14 @@
 }
 .ink-fx spinbutton {
     background: transparent;
-    color: #f7f7fa;
+    color: @inku_text;
     border: none;
     box-shadow: none;
     min-height: 20px;
     padding: 0;
 }
 .ink-fx spinbutton text {
-    color: #f7f7fa;
+    color: @inku_text;
     font-size: 13px;
     font-weight: 600;
     min-height: 0;
@@ -203,7 +209,7 @@
 .ink-chips label.ink-chip-group {
     font-size: 11px;
     font-weight: 700;
-    color: alpha(#ececef, 0.55);
+    color: alpha(@inku_text, 0.72);
     margin: 6px 2px 1px 2px;
 }
 .ink-chips button.ink-chip {
@@ -212,21 +218,21 @@
     border: none;
     border-radius: 8px;
     box-shadow: none;
-    background: alpha(white, 0.08);
-    color: #ececef;
+    background: alpha(@inku_text, 0.08);
+    color: @inku_text;
     transition: background 120ms ease;
 }
 .ink-chips button.ink-chip label {
     font-size: 12.5px;
-    color: #ececef;
+    color: @inku_text;
 }
 .ink-chips button.ink-chip:hover {
-    background: alpha(white, 0.17);
+    background: alpha(@inku_text, 0.17);
 }
 .ink-chips button.ink-chip.current {
-    background: alpha(#4c9aff, 0.32);
+    background: @inku_chosen;
 }
 .ink-chips button.ink-chip.current label {
     font-weight: 700;
-    color: white;
+    color: @inku_on_chosen;
 }

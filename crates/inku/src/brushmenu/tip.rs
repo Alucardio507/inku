@@ -101,7 +101,7 @@ impl TipPage {
             thumb.set_content_height(48);
             thumb.set_halign(gtk::Align::Center);
             let shown = shown.clone();
-            thumb.set_draw_func(move |_, cr, w, h| draw_footprint(cr, w, h, &shown.get().with(|p| p.tip.shape = shape)));
+            thumb.set_draw_func(move |a, cr, w, h| draw_footprint(cr, w, h, a.color(), &shown.get().with(|p| p.tip.shape = shape)));
             let name = gtk::Label::new(Some(label));
             let inside = gtk::Box::new(gtk::Orientation::Vertical, 2);
             inside.append(&thumb);
@@ -255,11 +255,12 @@ impl TipPage {
 }
 
 /// The footprint of `p` as it prints, upright, filling the square (`tip::tip_at`).
-fn draw_footprint(cr: &cairo::Context, w: i32, h: i32, p: &BrushPreset) {
+fn draw_footprint(cr: &cairo::Context, w: i32, h: i32, colour: gtk::gdk::RGBA, p: &BrushPreset) {
     let size = w.min(h).max(4);
     let st = Tool::Pen.style().with_preset(p);
     let Ok(mut surface) = cairo::ImageSurface::create(cairo::Format::ARgb32, size, size) else { return };
     let stride = surface.stride() as usize;
+    let [red, green, blue] = [colour.red(), colour.green(), colour.blue()].map(|c| (c * 255.0).round() as u32);
     if let Ok(mut data) = surface.data() {
         let half = size as f64 * 0.5;
         for y in 0..size {
@@ -267,7 +268,7 @@ fn draw_footprint(cr: &cairo::Context, w: i32, h: i32, p: &BrushPreset) {
                 let (u, v) = ((x as f64 + 0.5 - half) / half, (y as f64 + 0.5 - half) / half);
                 let a = (tip_at(&st, u, v).clamp(0.0, 1.0) * 255.0).round() as u32;
                 let ch = |c: u32| c * a / 255; // premultiplied
-                let px = a << 24 | ch(236) << 16 | ch(236) << 8 | ch(239);
+                let px = a << 24 | ch(red) << 16 | ch(green) << 8 | ch(blue);
                 let at = y as usize * stride + x as usize * 4;
                 data[at..at + 4].copy_from_slice(&px.to_ne_bytes());
             }

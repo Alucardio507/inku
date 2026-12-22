@@ -5,7 +5,7 @@
 .ink-brush-body label.ink-section {
     font-size: 11px;
     font-weight: 600;
-    opacity: 0.55;
+    opacity: 0.75;
     margin-top: 2px;
 }
 .ink-brush-body .ink-pages button {
@@ -22,15 +22,15 @@
     font-weight: 500;
 }
 .ink-brush-body button.ink-shape:checked, .ink-brush-body button.ink-chip:checked {
-    background: alpha(#4c9aff, 0.85);
-    color: #14161a;
+    background: @inku_chosen;
+    color: @inku_on_chosen;
 }
 .ink-brush-body button.ink-chip.ink-on {
-    color: #7db6ff;
+    color: @inku_accent;
     font-weight: 700;
 }
 .ink-brush-body button.ink-chip.ink-on:checked {
-    color: #14161a;
+    color: @inku_on_chosen;
 }
 .ink-brush-body button.ink-chip {
     padding: 0 8px;
@@ -50,6 +50,6 @@
     border-radius: 8px;
 }
 .ink-preset-list button:checked {
-    background: #4c9aff;
-    color: #14161a;
+    background: @inku_chosen;
+    color: @inku_on_chosen;
 }
