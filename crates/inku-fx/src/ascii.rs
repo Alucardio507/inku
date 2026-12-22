@@ -116,7 +116,7 @@ pub(crate) fn ascii_plan(p: &Params) -> AsciiPlan {
 
 /// Glyph `c` as 8 rows of 6 bits (bit = column). Text glyphs are 5 x 7 with a free column and
 /// row; blocks and edge lines fill the whole box so they join up from cell to cell.
-fn glyph_rows(c: char) -> [u8; 8] {
+pub fn glyph_rows(c: char) -> [u8; 8] {
     let pattern = |on: fn(u32, u32) -> bool| {
         let mut rows = [0u8; 8];
         for (y, r) in rows.iter_mut().enumerate() {

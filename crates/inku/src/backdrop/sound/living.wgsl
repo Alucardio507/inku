@@ -29,7 +29,7 @@ fn cell(at: vec2<i32>) -> f32 {
 }
 
 fn cells(s: vec2<f32>, px: f32) -> f32 {
-    let one = u.sound.middle.z / 44.0;
+    let one = u.sound.stiff.z;
     let q = (s - u.sound.middle.xy) / one;
     let here = floor(q);
     if max(abs(here.x + 0.5), abs(here.y + 0.5)) > 24.0 {
@@ -37,7 +37,11 @@ fn cells(s: vec2<f32>, px: f32) -> f32 {
     }
     // (Whole ones only: none is cut off by the canvas or the main line.)
     let clear = canvas_distance(u.sound.middle.xy + (here + 0.5) * one) > 0.085 * u.sound.middle.z;
-    let half = 0.42 * one * cell(vec2<i32>(here) + 24) * u.sound.living.w;
+    // (Each dances to its own pitch, low ones below: small while that is still, large when it sounds; a kick swells all.)
+    let row = clamp(0.5 - (here.y + 0.5) / 28.0, 0.0, 0.99) * 48.0;
+    let step_ = u32(row);
+    let sounds = smoothstep(0.02, 0.5, u.sound.fine[step_ / 4u][step_ % 4u]);
+    let half = (0.20 + 0.20 * sounds + 0.07 * u.sound.hit.x) * one * cell(vec2<i32>(here) + 24) * u.sound.living.w;
     let v = abs(q - here - 0.5) * one;
     return select(0.0, clamp((half - max(v.x, v.y)) / px + 0.5, 0.0, 1.0) * smoothstep(0.0, px, half), clear);
 }
@@ -74,14 +78,6 @@ fn crisp(s: vec2<f32>) -> vec2<f32> {
         out.y = 0.90 * motes(s, px);
     }
     return out;
-}
-
-// Pixels: where in the printed grid's order a dot comes, 0..1 (ordered dither, 8 x 8).
-fn dot_order(c: vec2<u32>) -> f32 {
-    let x = c.x ^ c.y;
-    let y = c.y;
-    let v = ((x & 1u) << 5u) | ((y & 1u) << 4u) | ((x & 2u) << 2u) | ((y & 2u) << 1u) | ((x & 4u) >> 1u) | ((y & 4u) >> 2u);
-    return (f32(v) + 0.5) / 64.0;
 }
 
 // Shafts: light falls past the canvas from above, in beams that drift, and the canvas throws its

@@ -80,22 +80,94 @@ fn canvas_distance(s: vec2<f32>) -> f32 {
     return (length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r) * u.c.z;
 }
 
-// OKLab -> sRGB-encoded (linear channels clamped: the palette is already in gamut).
-fn srgb(lab: vec3<f32>) -> vec3<f32> {
+// OKLab -> linear sRGB (outside 0..1: no screen shows it).
+fn linear(lab: vec3<f32>) -> vec3<f32> {
     let l_ = lab.x + 0.3963377774 * lab.y + 0.2158037573 * lab.z;
     let m_ = lab.x - 0.1055613458 * lab.y - 0.0638541728 * lab.z;
     let s_ = lab.x - 0.0894841775 * lab.y - 1.2914855480 * lab.z;
     let l = l_ * l_ * l_;
     let m = m_ * m_ * m_;
     let s = s_ * s_ * s_;
-    let c = clamp(vec3<f32>(
+    return vec3<f32>(
         4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
         -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
-        -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s), vec3<f32>(0.0), vec3<f32>(1.0));
+        -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s);
+}
+
+fn shows(lab: vec3<f32>) -> bool {
+    let c = linear(lab);
+    return all(c >= vec3<f32>(-0.002)) && all(c <= vec3<f32>(1.002));
+}
+
+// OKLab -> sRGB-encoded (linear channels clamped: the palette is already in gamut).
+fn srgb(lab: vec3<f32>) -> vec3<f32> {
+    let c = clamp(linear(lab), vec3<f32>(0.0), vec3<f32>(1.0));
     return select(1.055 * pow(c, vec3<f32>(1.0 / 2.4)) - 0.055, c * 12.92, c <= vec3<f32>(0.0031308));
 }
 
-// The background at a place (background px), in OKLab.
+// Shade that stays in the palette: the same colour, darker and a little richer instead of greyer (its hue goes a hair
+// towards violet-blue, or orange and yellow would look brown). `k`: how much, 0..1.
+// What has no colour takes a trace of the bass's ink.
+fn deepen(lab: vec3<f32>, k: f32) -> vec3<f32> {
+    if k < 0.002 {
+        return lab;
+    }
+    let c = length(lab.yz);
+    // (What is dark already only gets darker: made richer, every trace of a colour in it would come out.)
+    let room = smoothstep(0.46, 0.64, lab.x);
+    let ink = u.sound.inks[0].yz;
+    let coloured = smoothstep(0.02, 0.06, length(ink));
+    let has = smoothstep(0.015, 0.06, c);
+    let hue = atan2(lab.z, lab.y);
+    let to = -1.25 - hue;
+    let turn = clamp(to - 6.2831853 * floor(to / 6.2831853 + 0.5), -1.0, 1.0) * min(0.5 * k, 0.12) * room * has;
+    let l = lab.x * (1.0 - mix(0.85, 0.62, room * has) * k);
+    // (Its own colour and a little on top: with no shade nothing may change, or the shade would have an edge.)
+    let own = c * vec2<f32>(cos(hue + turn), sin(hue + turn));
+    let more = 0.20 * k * room * mix(coloured * ink / max(length(ink), 1e-4), own / max(c, 1e-4), has);
+    let full = own * (1.0 + (0.35 * room - 0.4 * (1.0 - room)) * k) + more;
+    // (As rich as a screen can show it, no richer: past that the hue would go.)
+    let want = length(full);
+    let ab = full / max(want, 1e-5);
+    var low = 0.0;
+    var high = 1.0;
+    if !shows(vec3<f32>(l, ab * want)) {
+        for (var i = 0; i < 5; i++) {
+            let mid = 0.5 * (low + high);
+            if shows(vec3<f32>(l, ab * want * mid)) {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        return vec3<f32>(l, ab * want * low);
+    }
+    return vec3<f32>(l, ab * want);
+}
+
+// `ink` laid over a colour. Where that makes it darker it goes there through deeper colours, not through mud.
+fn laid(under: vec3<f32>, ink: vec3<f32>, k: f32) -> vec3<f32> {
+    let over = mix(under, ink, k);
+    let darker = max(under.x - over.x, 0.0) / max(under.x, 0.05);
+    let deep = deepen(under, min(darker, 0.6));
+    return mix(over, vec3<f32>(over.x, deep.yz), smoothstep(0.0, 0.05, darker) * (1.0 - k * k) * smoothstep(0.46, 0.64, under.x));
+}
+
+// How much shade the canvas throws at a place, lit from above, as two: a tight one that sets the canvas
+// down and a wide soft one that lifts it.
+fn canvas_shade(s: vec2<f32>) -> f32 {
+    let size = u.glow.x;
+    let near = max(canvas_distance(s - turned(vec2<f32>(0.0, 4.0 * size))), 0.0) / (16.0 * size);
+    let far = max(canvas_distance(s - turned(vec2<f32>(0.0, 18.0 * size))), 0.0) / (80.0 * size);
+    return 1.0 - (1.0 - 0.18 * exp(-near * near)) * (1.0 - 0.10 * pow(1.0 + far * far, -2.0));
+}
+
+// The background with that shade on it: where it can show one, on the dark there is a glow instead (`look`).
+fn shaded(lab: vec3<f32>, shade: f32) -> vec3<f32> {
+    return deepen(lab, shade * smoothstep(0.26, 0.38, lab.x));
+}
+
+// The background at a place (background px), in OKLab, without the canvas's shade.
 fn look(at: vec2<f32>) -> vec3<f32> {
     let res = u.a.xy; let t = u.a.z;
     let warp = u.b.y; let rim_k = u.b.z; let depth = u.b.w;
@@ -150,7 +222,7 @@ fn look(at: vec2<f32>) -> vec3<f32> {
     // (A blob's middle has no end of weight: held, or it would cut through to the border.)
     let share = u.e.x * pull / (pull + clamp(tot, 0.8, 9.0));
     let both = mix(length(lab.yz), length(own.yz), share);
-    lab = mix(lab, own.xyz, share);
+    lab = laid(lab, own.xyz, share);
     // Where the two meet the colour lights up.
     let meet = 4.0 * share * (1.0 - share);
     lab = vec3<f32>(lab.x + 0.05 * meet * smoothstep(0.1, 0.4, lab.x) * (1.0 - lab.x), clean(lab.yz, both, 1.8) * (1.0 + 0.2 * meet));
@@ -160,23 +232,17 @@ fn look(at: vec2<f32>) -> vec3<f32> {
     // (All of this gentler on light colours: shaded paper is only grey.)
     let gentle = 1.0 - 0.9 * smoothstep(0.45, 0.85, lab.x);
     let core = smoothstep(0.5, 8.0, tot);
-    lab.x *= 1.0 + gentle * depth * 0.3 * (core - 0.45) * (1.0 - share);
+    let lift = gentle * depth * 0.3 * (core - 0.45) * (1.0 - share);
+    lab.x *= 1.0 + max(lift, 0.0);
+    lab = deepen(lab, max(-lift, 0.0));
     let l = log(tot / 1.3) * 2.6;
     let rim = rim_k * exp(-(l * l)) * 0.5;
     lab = vec3<f32>(lab.x + rim * 0.1, lab.yz * (1.0 + rim * 0.3));
     // Calm corners.
-    lab.x *= 1.0 - gentle * 0.18 * dot(p, p);
-    // The border: a light shadow where the background can show one, a soft glow where it is dark.
+    lab = deepen(lab, gentle * 0.18 * dot(p, p));
+    // The border: a soft glow where it is dark, elsewhere it has a shade (`shaded`).
     // (A short crossover: half of each would cancel out.)
     let k = smoothstep(0.26, 0.38, lab.x);
-    // The canvas's shadow, lit from above, as two: a tight one that sets the canvas down and a
-    // wide soft one that lifts it. It takes a share of the light but none of the colour, and
-    // leans cool as daylight shadows do: a deeper shade of the background, never a grey smudge.
-    let size = u.glow.x;
-    let near = max(canvas_distance(screen - turned(vec2<f32>(0.0, 4.0 * size))), 0.0) / (16.0 * size);
-    let far = max(canvas_distance(screen - turned(vec2<f32>(0.0, 18.0 * size))), 0.0) / (80.0 * size);
-    let shade = 1.0 - (1.0 - 0.15 * exp(-near * near)) * (1.0 - 0.05 * pow(1.0 + far * far, -2.0));
-    lab = vec3<f32>(lab.x * (1.0 - shade * k), lab.yz + shade * k * vec2<f32>(-0.01, -0.07));
     // The glow's profile is a light's, not a band's: a soft core plus a long halo that thins out
     // like scattered light (~1/x^3) instead of stopping, so it never has an edge.
     let x = away / u.e.z;
@@ -203,6 +269,8 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let hand = wake(s) * smoothstep(0.0, 70.0, canvas_distance(s)); // (the canvas's shadow stays put)
     var lab = look((s + hand.xy) / u.c.xy);
     // (Light where there is room for it, on paper a shade.)
-    lab.x = clamp(lab.x + hand.z * mix(0.13 * (1.0 - lab.x), -0.05, smoothstep(0.70, 0.90, lab.x)), 0.0, 1.0);
-    return vec4<f32>(srgb(lab), 1.0);
+    let paper = smoothstep(0.70, 0.90, lab.x);
+    lab.x = clamp(lab.x + 0.13 * hand.z * (1.0 - lab.x) * (1.0 - paper), 0.0, 1.0);
+    lab = deepen(lab, clamp(0.09 * hand.z * paper, 0.0, 0.3));
+    return vec4<f32>(srgb(shaded(lab, canvas_shade(s))), 1.0);
 }

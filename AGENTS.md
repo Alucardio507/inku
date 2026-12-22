@@ -39,15 +39,16 @@ backdrop/sound/feel.rs ~50L The mood of the background: what changes over second
 backdrop/sound/life.rs ~150L Cells that live and die by the beat: Conway's game of life
 backdrop/sound/line.rs ~200L The main line round the canvas (drawn by `scope` in scope.wgsl): all
 backdrop/sound/living.rs ~150L What lives in the background when its own sound is heard (`turns` says
-backdrop/sound/mod.rs ~900L The background moving to what the computer plays (Settings > "React
+backdrop/sound/mod.rs ~950L The background moving to what the computer plays (Settings > "React
 backdrop/sound/notes.rs ~100L Notes that last (notes.wgsl)
+backdrop/sound/print.rs ~200L What is done to the background as if it were a print (print.wgsl)
 backdrop/sound/rings.rs ~200L The rings the canvas lets go of, one for each hit, the moment
 backdrop/sound/running.rs ~150L How the background's listening really goes, for whoever works
 backdrop/sound/scenes.rs ~350L The scenes: the shapes the sheet of glass takes (drawn by scenes.wgsl)
 backdrop/sound/scope.rs ~100L The sound's own shape (scope.wgsl): the main line round the canvas
 backdrop/sound/song.rs ~400L What sets one song apart from another: its portrait
 backdrop/sound/temper.rs ~100L The song's temper: what tells a chill song from an angry one, however
-backdrop/sound/turns.rs ~250L Which effects there are beside what the canvas itself gives off (the
+backdrop/sound/turns.rs ~350L Which effects there are beside what the canvas itself gives off (the
 backdrop/wake.rs ~350L The pointer's wake: the living background is a liquid, and a pointer
 bench/drive.rs ~1000L Driving a scenario frame by frame: the drawing it starts from, each
 bench/env.rs ~350L The machine and its environment: the settings a run is pinned to, where

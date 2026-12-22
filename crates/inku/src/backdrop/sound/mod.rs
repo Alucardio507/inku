@@ -48,6 +48,7 @@ mod life;
 mod line;
 mod living;
 mod notes;
+mod print;
 mod song;
 mod temper;
 mod turns;
@@ -59,6 +60,8 @@ use self::feel::Feel;
 use self::life::CELLS;
 use self::living::{Living, MOTES, Much};
 use self::notes::Notes;
+use self::print::{Now, Print};
+pub(super) use self::print::WAYS;
 use self::rings::{RINGS, Rings};
 use self::running::Running;
 use self::scenes::{SCENES, Scene, Scenes};
@@ -186,6 +189,10 @@ pub(super) struct Heard {
     storm: [f32; 4],
     plate: [f32; 4],
     stiff: [f32; 4],
+    print: [f32; 4],
+    cut: [f32; 4],
+    rip: [f32; 4],
+    font: [[u32; 4]; 5],
     motes: [[f32; 4]; MOTES],
     cells: [[u32; 4]; CELLS / 16],
 }
@@ -298,6 +305,9 @@ pub(super) struct Pulse {
     song: Song,
     turns: Turns,
     living: Living,
+    print: Print,
+    /// Which ways out of the canvas can be seen (`print::WAYS`), a bit each.
+    pub(super) ways: u8,
     /// How much the main line keeps its own shape, 0..1, whatever moves behind it: firm on a steady beat.
     stiff: f32,
     /// Is there music, 0..1: slowly there and gone, as the background's own colours make way for its ground.
@@ -373,6 +383,8 @@ impl Default for Pulse {
             song: Song::new(),
             turns: Turns::new(),
             living: Living::new(),
+            print: Print::new(),
+            ways: 0,
             stiff: 0.8,
             there: 0.0,
             hush: 0.0,
@@ -484,6 +496,7 @@ impl Pulse {
         let of = |extra: Extra| self.turns.of(extra);
         let much = Much { shafts: of(Extra::Shafts), motes: of(Extra::Motes), figures: of(Extra::Figures), life: of(Extra::Life), wild: self.song.wild() };
         self.living.advance(dt, sound, much, loud, (speed, like.calm, self.song.period()));
+        self.print.advance(dt, sound, Now { part: self.part + self.odd, fire, dots: of(Extra::Pixels), letters: of(Extra::Letters), falls: of(Extra::Fall), seen: self.ways });
         ease(&mut self.stiff, 0.8 + 0.18 * smoothstep(0.4, 0.9, sound.steady) * pulse, 2.0);
         let (playing, tau) = if sound.volume > 0.02 { (1.0, 2.0) } else { (0.0, 1.2) };
         ease(&mut self.there, playing, tau);
@@ -606,8 +619,23 @@ impl Pulse {
     }
 
     #[cfg(test)]
+    pub(super) fn hold_extra(&mut self, name: &str) {
+        self.turns.hold(name);
+    }
+
+    #[cfg(test)]
+    pub(super) fn hold_dots(&mut self, kind: u8) {
+        self.print.hold(kind);
+    }
+
+    #[cfg(test)]
+    pub(super) fn hold_rip(&mut self, rip: u32, age: f32) {
+        self.print.hold_rip(rip, age);
+    }
+
+    #[cfg(test)]
     pub(super) fn scenes_shown(&self) -> String {
-        format!("{}| {}| {} {:?}", self.scenes.shown(), self.turns.named(), self.scenes.scores(), self.song)
+        format!("{}| {}{}| {} {:?}", self.scenes.shown(), self.turns.named(), self.print.named(), self.scenes.scores(), self.song)
     }
 
     pub(super) fn leading(&self) -> String {
@@ -694,6 +722,11 @@ impl Pulse {
         let [tail, echo, after, near] = self.room;
         let paper = smoothstep(0.66, 0.88, light);
         let fire = self.song.fire();
+        let (print, [fell, shade], mut rip) = self.print.drawn([u.d[2], u.d[3]]);
+        rip[3] = self.turns.of(Extra::Letters);
+        // (Dots and cells are part of the picture round the canvas: they get smaller with it, down to what can still be seen.)
+        let nigh = span / 0.45;
+        let (dot, cell) = ((5.0 * nigh).clamp(2.2, 5.0), w.max(h) / 44.0 * nigh.clamp(0.25, 1.0));
         let mut heard = Heard {
             // (Gone a third of the window out; a hall carries it further.)
             how: [share, PAST_HZ / speed, self.since, (0.24 + 0.22 * tail) * size],
@@ -738,7 +771,11 @@ impl Pulse {
             living: [0.0; 4],
             storm: [0.0; 4],
             plate: [0.0; 4],
-            stiff: [self.stiff, 0.0, 0.0, 0.0],
+            stiff: [self.stiff, dot, cell, (self.beats % 64) as f32],
+            print,
+            cut: [self.turns.of(Extra::Sort), fell, self.turns.of(Extra::Poster), shade],
+            rip,
+            font: self.print.font(),
             motes: [[0.0; 4]; MOTES],
             cells: [[0; 4]; CELLS / 16],
         };

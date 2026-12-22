@@ -42,7 +42,11 @@ struct Heard {
     living: vec4<f32>, // how much there is of the shafts, the motes, the bass's figure, the cells
     storm: vec4<f32>,  // how much of a storm, how far it has turned, the shafts' clock (radians), how far from the last figure to this
     plate: vec4<f32>,  // the figure's waves each way, the last one's
-    stiff: vec4<f32>,  // how much the main line keeps its own shape
+    stiff: vec4<f32>,  // how much the main line keeps its own shape; how wide a dot is, and a cell (px); which beat it is
+    print_: vec4<f32>, // which dots; the rip: how far open, how long (0..1), what is seen through it
+    cut: vec4<f32>,    // how much is sorted, how far columns have fallen, how much is in flat steps, 1 = the canvas's shade is in dots too
+    rip: vec4<f32>,    // which way the rip goes (x, y), which one it is; how much there is of the letters
+    font: array<vec4<u32>, 5>, // ten letters from none to dense, two numbers each: rows of 8 bits
     motes: array<vec4<f32>, 8>,  // see living.wgsl
     cells: array<vec4<u32>, 144>, // 48 x 48 cells, a byte each
 };
@@ -233,14 +237,44 @@ fn sounding(place: vec2<f32>) -> vec3<f32> {
     let exact = world(place * u.c.xy);
     let d = canvas_distance(exact);
     if d < -8.0 {
-        return srgb(textureSampleLevel(coarse_look, smoothly, small(exact), 0.0).xyz); // (under the canvas)
+        return srgb(shaded(textureSampleLevel(coarse_look, smoothly, small(exact), 0.0).xyz, canvas_shade(exact))); // (under the canvas)
     }
-    // Pixels: all but what is sharp is seen in coarse squares, its light printed in dots. They come and go
-    // square by square, in the order of the dots.
-    let square = floor(place / 6.0);
-    let order = dot_order(vec2<u32>(square));
-    let printed = u.sound.fire.z > dot_order(vec2<u32>(square / 3.0));
-    let pointed = select(exact, world((square + 0.5) * 6.0 * u.c.xy), printed);
+    // Pixels: the light is printed in dots or letters (print.wgsl), on a ground that stays smooth. They spread from the canvas and draw back to it.
+    let square = square_at(exact, u.sound.stiff.y);
+    let order = dot_order(square.id);
+    let off = max(canvas_distance(square.at), 0.0);
+    let reaches = off / (0.5 * u.sound.middle.z + off);
+    let sign_ = letter_at(exact, max(2.2 * u.sound.stiff.y, 8.0));
+    let written_ = smoothstep(0.0, 0.4, 1.4 * u.sound.rip.w - reaches);
+    var dotted = smoothstep(0.0, 0.4, 1.4 * u.sound.fire.z - reaches);
+    // (Where there are both, patches of letters stand among the dots.)
+    let lettered = written_ > 0.01 && (dotted < 0.01 || 0.5 + 0.5 * sin(sign_.id.x * 0.21 + u.sound.time.x) * cos(sign_.id.y * 0.27) < written_ * 0.55);
+    let strewn = dotted > 0.01 && !lettered && u.sound.print_.x > 3.5;
+    let printed = lettered || dotted > 0.01 && !strewn;
+    let middle_ = select(square.at, sign_.at, lettered);
+    dotted = select(dotted, written_, lettered);
+    let rip = rip_at(exact, d);
+    var pointed = select(exact, middle_, printed) - rip.push;
+    var strew = vec2<f32>(0.0);
+    if strewn {
+        // (Hardly at the canvas, further out ever more: what goes out dissolves.)
+        strew = (vec2<f32>(order, bayer(square.id.yx + vec2<f32>(3.0, 6.0))) - 0.5) * dotted * u.sound.middle.z * 0.11 * smoothstep(0.0, 0.25 * u.sound.middle.z, off);
+        pointed += strew;
+    }
+    var column = vec2<f32>(0.0);
+    if u.sound.cut.x > 0.01 {
+        let v = sorted(pointed, square);
+        pointed = v.xy;
+        column = v.zw;
+    }
+    if u.sound.cut.y > 0.003 {
+        pointed.y -= fallen(square);
+    }
+    // (Its shade is printed too in some parts of a song.)
+    var shade = canvas_shade(exact);
+    if printed && u.sound.cut.w > 0.5 {
+        shade = mix(shade, floor(canvas_shade(square.at) / 0.09 + bayer(square.id)) * 0.09, dotted);
+    }
     let size = u.sound.middle.z;
     let share = u.sound.how.x;
     let clock = u.sound.air.z;
@@ -340,14 +374,31 @@ fn sounding(place: vec2<f32>) -> vec3<f32> {
     let sheen = max(facing, 0.0) * max(facing, 0.0) * (0.04 + 0.14 * u.sound.time.y);
     let sharp = 1.6 + 1.2 * u.sound.scenes[1].z; // (soft music has soft rings)
 
-    // (On white paper the canvas's shadow does not come apart in colours: that would be brown.)
-    let clean = mix(1.0, smoothstep(0.03 * size, 0.17 * size, away), light);
-    let shapes = crisp(exact);
+    // How strong what is drawn on the ground is: most at the canvas, little by the main line, more again past it, and
+    // less and less further out.
+    let faint = exp(-pow(away / (0.24 * size), 1.5));
+    let beside = line_off / (0.016 * size);
+    let strong = mix(0.72, 1.0, exp(-away / (0.018 * size))) * mix(0.25, 1.0, faint) * (1.0 - 0.75 * exp(-beside * beside));
+    // (The main line lies on top of it all, with a hair of bare ground on either side.)
+    let bare = min(u.sound.scope.x, 1.0) * exp(-pow(line_off / (0.0042 * size), 2.0));
+    var shapes = crisp(exact + 0.4 * strew);
+    var solid = vec2<f32>(0.0);
+    if printed {
+        // (Cells and motes are printed too where there are dots or letters.)
+        solid = crisp(middle_);
+        shapes = mix(shapes, select(step(vec2<f32>(order), solid * 0.85) * 0.8, vec2<f32>(0.0), lettered), dotted);
+    }
+    shapes *= mix(0.40, 1.0, faint) * (1.0 - 0.85 * exp(-beside * beside));
+    var through = vec3<f32>(0.0);
+    if rip.hole > 0.0 {
+        through = below(rip, exact);
+    }
+    let ground = select(vec2<f32>(0.0), exact - rip.push - pointed, printed);
     var colour = vec3<f32>(0.0);
     for (var i = 0; i < 3; i++) {
         let c = select(i, 1, printed); // (a dot is whole: its colours do not part)
         let part = f32(1 - c) * apart; // red ahead, blue behind
-        var lab = textureSampleLevel(coarse_look, smoothly, small(s + free * (bend + clean * (out * part + sideways * f32(1 - c)))), 0.0).xyz;
+        var lab = textureSampleLevel(coarse_look, smoothly, small(s + ground + free * (bend + out * part + sideways * f32(1 - c))), 0.0).xyz;
         let hit = vec2<f32>(struck.bass[c], struck.voice[c]);
         let v = arriving(gone, side, -part * 2.0);
         let ring = (pow(max(v.x, 0.0), sharp) + 0.2 * halo) * (0.65 + 0.7 * tone) * 0.70 + front;
@@ -360,26 +411,49 @@ fn sounding(place: vec2<f32>) -> vec3<f32> {
             0.30 * ring + 0.06 * v.y + 0.08 * held_a + 0.10 * crest * free,
             0.22 * tongue + 0.05 * v.z + 0.09 * held_b + 0.22 * airy) + 0.8 * long.inks));
         var ink = vec2<f32>(0.80, 0.70) * (1.0 - exp(-much));
+        // Sorted: brightest where the column begins, as loud as its pitch is.
+        ink = mix(ink, clamp(ink * (1.5 - 1.2 * column.x) + vec2<f32>(0.45 * level * (1.0 - column.x) * (1.0 - column.x), 0.0), vec2<f32>(0.0), vec2<f32>(0.85)), column.y);
+        // In flat steps, as a poster is printed.
+        ink = mix(ink, floor(min(ink * 1.5, vec2<f32>(0.8)) * 5.0 + 0.5) / 5.0, u.sound.cut.z);
+        ink *= mix(0.65, 1.0, faint);
         if printed {
             // (A dot is there or it is not; hats fill them in.)
-            ink = 0.40 * step(vec2<f32>(0.10 + 0.90 * order), ink * (1.2 + 0.8 * u.sound.time.z));
+            // (Round the canvas stands a halo of them, as wide as the pitch of that direction is loud.)
+            let halo_ = 0.60 * exp(-away / ((0.05 + 0.20 * level) * size)) * (0.35 + 0.65 * level) * share;
+            var dots = 0.62 * strong * step(vec2<f32>(0.04 + 0.96 * order), (max(ink - 0.08, vec2<f32>(0.0)) * vec2<f32>(1.4 + 0.8 * u.sound.time.z) + vec2<f32>(max(halo_ - 0.05, 0.0), 0.0)));
+            if lettered {
+                let all = ink + vec2<f32>(halo_, 0.0) + 1.1 * solid;
+                let bright = max(all.x, all.y);
+                // (Each beat brings others, more so with hats.)
+                let other = (chance(sign_.id + u.sound.stiff.w * 3.0) - 0.5) * (0.20 + 0.25 * u.sound.time.z);
+                dots = all / max(bright, 0.01) * 0.85 * strong * letter(1.75 * bright - 0.10 + other * smoothstep(0.05, 0.2, bright), sign_.within);
+            }
+            ink = mix(ink, dots, dotted);
         }
         // What gives light lifts what is dark a little, on a flat ground hardly.
         let glow = 0.10 * (much.x + much.y) * (1.0 - light) * (1.0 - 0.8 * u.sound.hit.y);
         lab.x += (glow / (1.0 + 2.0 * glow) + min(share, 1.4) * sheen + 0.10 * hand.z * (1.0 - light)) * (1.0 - lab.x);
         var seen = vec3<f32>(clamp(lab.x, 0.0, 0.985), lab.yz);
-        seen = mix(seen, u.sound.inks[0].xyz, ink.x);
-        seen = mix(seen, u.sound.inks[1].xyz, ink.y * (1.0 - 0.5 * ink.x));
+        let plain = shaded(seen, shade);
+        seen = laid(seen, u.sound.inks[0].xyz, ink.x);
+        seen = laid(seen, u.sound.inks[1].xyz, ink.y * (1.0 - 0.5 * ink.x));
+        if rip.shade > 0.002 {
+            seen = deepen(seen, rip.shade);
+            seen = mix(seen, vec3<f32>(0.975, 0.02 * u.sound.inks[0].yz), rip.fibre);
+            seen = mix(seen, through, rip.hole);
+        }
+        seen = shaded(seen, shade);
         // (On paper a press shows as a tint.)
-        seen = mix(seen, u.sound.inks[0].xyz, light * 0.25 * clamp(hand.z, 0.0, 1.0));
+        seen = laid(seen, u.sound.inks[0].xyz, light * 0.25 * clamp(hand.z, 0.0, 1.0));
         seen = mix(seen, u.sound.inks[0].xyz, shapes.x);
         seen = mix(seen, u.sound.inks[1].xyz, shapes.y);
+        seen = mix(seen, plain, 0.9 * bare);
         // The main line. (Before its own colour it is a lighter one, or a darker, or it would drown in it.)
         let line_ink = u.sound.inks[2];
         let above = clamp(seen.x + 0.24 - line_ink.x, 0.0, max(0.94 - line_ink.x, 0.0)) * (1.0 - line_ink.w);
         let below = clamp(line_ink.x - (seen.x - 0.24), 0.0, 0.30) * line_ink.w;
         let bright = vec3<f32>(line_ink.x + above - below, line_ink.yz * (1.0 - 1.9 * above));
-        seen = mix(seen, bright, (1.0 - exp(-1.9 * line_[i])) * 0.95);
+        seen = mix(seen, bright, 1.0 - exp(-2.4 * line_[i]));
         colour[i] = srgb(seen)[i];
     }
     return colour;

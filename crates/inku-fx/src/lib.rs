@@ -44,6 +44,7 @@ mod tests;
 
 pub(crate) use self::{blur::*, dither::*, erosion::*, gravity::*, sort::*};
 pub(crate) use ascii::{AsciiPlan, FONT_AT, ascii_plan};
+pub use ascii::glyph_rows;
 pub(crate) use self::{colour::*, filters::*, gpu_only::*, jxl::*, lens_blur::*, params::*, perceptual::*, walker::*};
 
 // ---- settings ------------------------------------------------------------------------------

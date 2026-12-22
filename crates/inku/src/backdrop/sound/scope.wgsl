@@ -14,6 +14,9 @@ fn line_at(i: i32, side: i32) -> f32 {
     return u.sound.wave[side * 64 + j / 4][j % 4] * smoothstep(0.0, 0.05, x) * smoothstep(1.0, 0.95, x);
 }
 
+// How far from the main line this pixel is (px); `scope` says.
+var<private> line_off: f32 = 1e6;
+
 // The main line round the canvas: every pitch at its own place (line.rs), the right side of the
 // sound on its right, the left on its left. `round`: how many px a radian is here.
 fn scope(away: f32, turn: f32, round: f32) -> vec3<f32> {
@@ -40,6 +43,7 @@ fn scope(away: f32, turn: f32, round: f32) -> vec3<f32> {
     }
     // (Signed, for its colours to part: outside or inside of it here.)
     let here = mix(line_at(i32(floor(x)), side), line_at(i32(floor(x)) + 1, side), fract(x)) * tall;
+    line_off = sqrt(near);
     let d = sqrt(near) * select(-1.0, 1.0, away - base > here);
     return u.sound.scope.x * thread(d, 0.0022 * size * u.sound.fire.y, 0.0014 * size);
 }

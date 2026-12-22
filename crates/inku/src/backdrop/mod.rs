@@ -81,7 +81,7 @@ const L_CAP: f32 = 0.985;
 /// Shown while the drawing has no colour yet (the lab's "Dark ink").
 const DEFAULT_PALETTE: [u32; 5] = [0x1a1a2e, 0x16213e, 0x0f3460, 0x2b2d42, 0x3d1e6d];
 
-const SHADER: &str = concat!(include_str!("backdrop.wgsl"), include_str!("wake.wgsl"), include_str!("sound/sound.wgsl"), include_str!("sound/ripples.wgsl"),
+const SHADER: &str = concat!(include_str!("backdrop.wgsl"), include_str!("wake.wgsl"), include_str!("sound/print.wgsl"), include_str!("sound/sound.wgsl"), include_str!("sound/ripples.wgsl"),
     include_str!("sound/scope.wgsl"), include_str!("sound/notes.wgsl"), include_str!("sound/scenes.wgsl"), include_str!("sound/living.wgsl"));
 
 #[repr(C)]
@@ -364,6 +364,26 @@ impl Placement {
     fn on_canvas(&self, [x, y]: [f32; 2]) -> [f32; 2] {
         let ([a, b, c, d], [e, f]) = self.to_canvas;
         [a * x + c * y + e, b * x + d * y + f]
+    }
+
+    /// Which ways out from under the canvas lead to where the background shows (`sound::WAYS`), a bit each.
+    fn ways(&self) -> u8 {
+        let ([a, b, c, d], [e, f]) = self.to_canvas;
+        let det = a * d - b * c;
+        if det.abs() < 1e-12 || self.zoom < 1e-6 {
+            return 0;
+        }
+        let half = [self.canvas.0 * 0.5, self.canvas.1 * 0.5];
+        let past = 0.05 * self.size.0.max(self.size.1) / self.zoom;
+        let seen = |[x, y]: [f32; 2]| {
+            let way = [x * half[0], y * half[1]];
+            let long = way[0].hypot(way[1]).max(1e-6);
+            let out = 1.0 / x.abs().max(y.abs()) + past / long;
+            let (u, v) = (half[0] + way[0] * out - e, half[1] + way[1] * out - f);
+            let (sx, sy) = ((d * u - c * v) / det, (a * v - b * u) / det);
+            (0.0..self.size.0).contains(&sx) && (0.0..self.size.1).contains(&sy)
+        };
+        sound::WAYS.iter().enumerate().fold(0, |all, (i, &way)| all | (seen(way) as u8) << i)
     }
 
     /// The pointer, and whether the background shows there (what it stirs well inside the canvas
@@ -666,6 +686,7 @@ impl Anim {
     /// `sound`: what is heard now; `busy`: a gesture is running.
     fn advance(&mut self, dt: f32, place: &Placement, lagging: bool, sound: &Sound, busy: bool) -> Look {
         self.clock += dt as f64;
+        self.pulse.ways = place.ways();
         self.pulse.advance(dt, sound, busy);
         self.pulse.tint(dt, (&self.canvas, &self.cover, self.cover_first));
         self.wake.advance(dt, place.zoom, place.stirring());

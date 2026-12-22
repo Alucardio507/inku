@@ -31,8 +31,8 @@ const SEEN: f32 = 0.22;
 const WHITE: Lab = [0.985, 0.0, 0.0];
 const INK: Lab = [0.20, 0.0, 0.0];
 /// How far the background goes to its ground: a plain one, a strong colour.
-const PLAIN: f32 = 0.86;
-const FLAT: f32 = 0.94;
+const PLAIN: f32 = 0.93;
+const FLAT: f32 = 0.96;
 
 fn rich(c: Lab) -> f32 {
     c[1].hypot(c[2])
@@ -185,11 +185,11 @@ mod tests {
         let night = picture(&[(NIGHT, 0.7), (RED, 0.2), (BLUE, 0.1)]);
         let set = compose(&night, &[], false, 0);
         assert_eq!((set.ground, set.inks[0], set.inks[1]), (NIGHT, RED, BLUE));
-        assert!(set.much < 0.9 && [RED, BLUE].contains(&set.inks[2]));
+        assert!(set.much == PLAIN && [RED, BLUE].contains(&set.inks[2]));
         // The next part of the song: red all over, white on it.
         let set = compose(&night, &[], false, 1);
         assert_eq!((set.ground, set.inks), (RED, [WHITE, BLUE, WHITE]));
-        assert!(set.much > 0.9);
+        assert!(set.much == FLAT);
     }
 
     #[test]
