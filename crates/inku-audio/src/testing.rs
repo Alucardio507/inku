@@ -1,5 +1,7 @@
 //! For tests in the crates above (the `testing` feature): sound worked out without waiting for it.
 
+pub use crate::tour::{Hit, PASSAGES, Tour, counted, judged, tour};
+
 use crate::Sound;
 use crate::analysis::{Analyser, HOP, RATE};
 

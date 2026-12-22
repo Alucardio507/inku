@@ -174,6 +174,7 @@ pub(super) const KNOWN_VARS: &[&str] = &[
     "INKU_GPU_FENCE",
     "INKU_GPU_STROKES",
     "INKU_SOUND",
+    "INKU_SOUND_TRACE",
     "INKU_SHOWCASE",
 ];
 

@@ -15,6 +15,8 @@
 //!   shader. Where GTK cannot import that,
 //!   pictures are read back through a small ring of buffers instead (a frame or more late;
 //!   during a gesture at most one in flight). The drawing is not sampled during a gesture.
+//! * The pointer stirs what is under it (`wake`); music shapes it (`sound`), drawn finer then, in
+//!   two passes (`passes`).
 //! * The palette is a coverage-weighted k-means over a 32 x 32 sample of the drawing, redone at
 //!   most once a second while idle and only when the picture changed. Everything glides (colours
 //!   in OKLab, the per-drawing layout as a continuous phase), so switching files never jumps.
@@ -22,7 +24,9 @@
 //!   old flat backdrop. Removing this feature = deleting this folder and its few call sites.
 //! * It can move to what the computer plays (`sound`). Then nothing can be drawn ahead.
 
+mod passes;
 mod sound;
+mod wake;
 
 use inku_doc::LayerStack;
 use inku_gpu::GpuContext;
@@ -31,15 +35,17 @@ use gtk4::prelude::*;
 use gtk4::{gdk, glib};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
+use self::passes::Passes;
 use self::sound::{Ear, Pulse};
+use self::wake::Wake;
 use inku_audio::Sound;
 
 /// Window pixels per background pixel (coarser, and the border's shadow shows its pixels).
 const DIV: f64 = 4.0;
-/// The same while it moves to sound: that has fine lines.
-const FINE_DIV: f64 = 2.0;
+/// The same while it moves to sound: that has fine lines and edges, jagged at any less.
+const FINE_DIV: f64 = 4.0 / 3.0;
 const MAX_SIDE: u32 = 960;
-const FINE_MAX_SIDE: u32 = 1600;
+const FINE_MAX_SIDE: u32 = 2560;
 /// Shared images kept (GTK holds a few recent frames, a released one rests a while before it is
 /// drawn into again, and up to `AHEAD` wait their turn).
 const SHARED_IMAGES: usize = 24;
@@ -51,7 +57,7 @@ const GAPS: usize = 8;
 const STILL_FRAMES: u32 = 3;
 /// Bytes between two frames' uniforms in the uniform buffer (a multiple of every device's
 /// dynamic offset alignment, which is at most 256).
-const STRIDE: u64 = 7168;
+const STRIDE: u64 = 40960;
 const _: () = assert!(std::mem::size_of::<Uniforms>() as u64 <= STRIDE);
 /// Readbacks kept in flight at most (1 during a gesture).
 const RING: usize = 3;
@@ -75,7 +81,8 @@ const L_CAP: f32 = 0.96;
 /// Shown while the drawing has no colour yet (the lab's "Dark ink").
 const DEFAULT_PALETTE: [u32; 5] = [0x1a1a2e, 0x16213e, 0x0f3460, 0x2b2d42, 0x3d1e6d];
 
-const SHADER: &str = concat!(include_str!("backdrop.wgsl"), include_str!("sound/sound.wgsl"), include_str!("sound/marks.wgsl"), include_str!("sound/feel.wgsl"), include_str!("sound/visions.wgsl"));
+const SHADER: &str = concat!(include_str!("backdrop.wgsl"), include_str!("wake.wgsl"), include_str!("sound/sound.wgsl"), include_str!("sound/ripples.wgsl"),
+    include_str!("sound/scope.wgsl"), include_str!("sound/scenes.wgsl"));
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -92,6 +99,7 @@ struct Uniforms {
     blob: [[f32; 4]; BLOBS],
     warp: [[f32; 4]; 2],
     edge: [[f32; 4]; EDGES],
+    wake: [[f32; 4]; 24],
     sound: sound::Heard,
 }
 
@@ -106,6 +114,8 @@ pub(crate) struct Placement {
     pub(crate) canvas: (f32, f32),
     /// Corner radius (screen px).
     pub(crate) radius: f32,
+    /// The pointer (screen px), unless it is away or busy: it stirs what is under it.
+    pub(crate) pointer: Option<(f32, f32)>,
 }
 
 const IDLE: u8 = 0;
@@ -121,9 +131,8 @@ struct Slot {
 
 struct Gpu {
     ctx: Arc<GpuContext>,
-    pipeline: wgpu::RenderPipeline,
+    passes: Passes,
     uniforms: wgpu::Buffer,
-    bind: wgpu::BindGroup,
     /// The render target, its size and row pitch, and the readback ring for that size.
     target: Option<(wgpu::Texture, u32, u32, u32)>,
     slots: Vec<Slot>,
@@ -144,62 +153,19 @@ impl Gpu {
     fn new(ctx: Arc<GpuContext>) -> Option<Gpu> {
         let device = &ctx.device;
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("inku backdrop"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("inku backdrop"),
-            // (One frame's uniforms out of `AHEAD`, picked by a dynamic offset.)
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: true,
-                    min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<Uniforms>() as u64),
-                },
-                count: None,
-            }],
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("inku backdrop"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("inku backdrop"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState { format: FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
         let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("inku backdrop"),
             size: STRIDE * AHEAD as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("inku backdrop"),
-            layout: &layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: &uniforms,
-                    offset: 0,
-                    size: wgpu::BufferSize::new(std::mem::size_of::<Uniforms>() as u64),
-                }),
-            }],
-        });
+        let passes = Passes::new(device, SHADER, &uniforms);
         if let Some(error) = pollster::block_on(scope.pop()) {
             inku_diag::log::warn(format!("living background off: {error}"));
             return None;
         }
         let shared = Shared::new(&ctx);
-        Some(Gpu { ctx, pipeline, uniforms, bind, target: None, slots: Vec::new(), serial: 0, shared })
+        Some(Gpu { ctx, passes, uniforms, target: None, slots: Vec::new(), serial: 0, shared })
     }
 
     /// Draw one picture per entry of `frames` (at most `AHEAD`), each into its own free shared
@@ -220,7 +186,7 @@ impl Gpu {
         self.ctx.queue.write_buffer(&self.uniforms, 0, &bytes);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku backdrop") });
         for (i, &index) in indices.iter().enumerate() {
-            draw_pass(&mut encoder, &shared.targets[index].view, &self.pipeline, &self.bind, i as u64 * STRIDE);
+            self.passes.draw(&mut encoder, &shared.targets[index].view, &frames[i], i as u64 * STRIDE);
         }
         // GTK reads an image when it draws the frame: by then it must be finished (fenced on the
         // GPU, or waited for: `FrameFence`), which `flush` makes sure of.
@@ -305,7 +271,7 @@ impl Gpu {
         self.ctx.queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(uniforms));
         let view = texture.create_view(&Default::default());
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku backdrop") });
-        draw_pass(&mut encoder, &view, &self.pipeline, &self.bind, 0);
+        self.passes.draw(&mut encoder, &view, uniforms, 0);
         encoder.copy_texture_to_buffer(
             texture.as_image_copy(),
             wgpu::TexelCopyBufferInfo { buffer: &slot.buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(*row), rows_per_image: None } },
@@ -349,28 +315,45 @@ impl Shared {
     }
 }
 
-/// The background's one render pass into `view`, with the uniforms at `offset`.
-fn draw_pass(encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, pipeline: &wgpu::RenderPipeline, bind: &wgpu::BindGroup, offset: u64) {
-    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: Some("inku backdrop"),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-            view,
-            depth_slice: None,
-            resolve_target: None,
-            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
-        })],
-        depth_stencil_attachment: None,
-        timestamp_writes: None,
-        occlusion_query_set: None,
-        multiview_mask: None,
-    });
-    pass.set_pipeline(pipeline);
-    pass.set_bind_group(0, bind, &[offset as u32]);
-    pass.draw(0..3, 0..1);
+#[cfg(test)]
+impl Gpu {
+    /// What drawing the last picture takes the GPU, over many of them.
+    fn cost_ms(&mut self, u: &Uniforms) -> f64 {
+        const MANY: usize = 200;
+        let view = self.target.as_ref().expect("drawn before").0.create_view(&Default::default());
+        let mut run = || {
+            let mut encoder = self.ctx.device.create_command_encoder(&Default::default());
+            (0..MANY).for_each(|_| self.passes.draw(&mut encoder, &view, u, 0));
+            let from = std::time::Instant::now();
+            let sent = self.ctx.submit("backdrop cost", Some(encoder.finish()));
+            assert!(self.ctx.wait(Some(sent), None));
+            from.elapsed().as_secs_f64() * 1000.0 / MANY as f64
+        };
+        run(); // (the GPU wakes up)
+        run()
+    }
+}
+
+impl Uniforms {
+    /// Does the sound do anything to this picture?
+    fn sounding(&self) -> bool {
+        self.sound.strength() > 0.0
+    }
 }
 
 /// The way-back light's colours (see `Backdrop::hint_colours`).
 type Hint = ([f32; 3], [f32; 3], f32, f32);
+
+impl Placement {
+    /// The pointer where the background shows (what it stirs well inside the canvas is not seen).
+    fn stirring(&self) -> Option<[f32; 2]> {
+        let (x, y) = self.pointer?;
+        let ([a, b, c, d], [e, f]) = self.to_canvas;
+        let deep = |at: f32, size: f32| at.min(size - at) * self.zoom > 60.0;
+        let hidden = deep(a * x + c * y + e, self.canvas.0) && deep(b * x + d * y + f, self.canvas.1);
+        (!hidden).then_some([x, y])
+    }
+}
 
 /// Everything about the background that moves, stepped frame by frame (`advance`). Cloned to
 /// work out frames ahead: with the view and the drawing unchanged, its future is known.
@@ -398,6 +381,8 @@ struct Anim {
     small: f32,
     /// What the sound does to it.
     pulse: Pulse,
+    /// What the pointer does to it.
+    wake: Wake,
 }
 
 /// One frame of the background: what the shader gets, the picture's size, the way-back light.
@@ -457,6 +442,7 @@ impl Backdrop {
                 colourless_goal: false,
                 small: 0.0,
                 pulse: Pulse::default(),
+                wake: Wake::default(),
             },
             ear: Ear::new(),
             stamp: 0,
@@ -529,7 +515,7 @@ impl Backdrop {
         }
 
         let lagging = self.gpu.as_ref().is_some_and(|g| g.shared.is_none());
-        let sound = self.ear.hear(now_us);
+        let sound = self.ear.hear(now_us, &self.anim.pulse);
         let look = self.anim.advance(dt, place, lagging, &sound, busy);
         self.hint = look.hint;
         let (w, h) = (look.w, look.h);
@@ -537,7 +523,7 @@ impl Backdrop {
         if gpu.shared.is_some() {
             // Drawn for this very frame, into an image GTK shows as it is: no readback, no lag.
             let key = still_key(place, &self.anim);
-            self.still = if key == self.key && !self.anim.pulse.live() { self.still + 1 } else { 0 };
+            self.still = if key == self.key && !self.anim.pulse.live() && !self.anim.wake.live() { self.still + 1 } else { 0 };
             if self.still > 0 {
                 // A frame drawn ahead for this time (within half a frame), if there is one.
                 let half = (self.interval_us * 0.5) as i64;
@@ -647,8 +633,8 @@ impl Anim {
     /// `sound`: what is heard now; `busy`: a gesture is running.
     fn advance(&mut self, dt: f32, place: &Placement, lagging: bool, sound: &Sound, busy: bool) -> Look {
         self.clock += dt as f64;
-        self.pulse.let_colours_go(crate::settings::sound_colours());
-        self.pulse.advance(dt, sound, crate::settings::sound_strength(), busy);
+        self.pulse.advance(dt, sound, busy);
+        self.wake.advance(dt, if busy { None } else { place.stirring() });
         let sec = self.clock;
         let glide = |tau: f32| 1.0 - (-dt / tau).exp();
         self.seed += (self.seed_goal - self.seed) * glide(1.5);
@@ -763,6 +749,7 @@ impl Anim {
             blob,
             warp,
             edge: self.edge,
+            wake: self.wake.drawn(),
             sound: bytemuck::Zeroable::zeroed(),
         };
         for (p, c) in u.pal.iter_mut().zip(&shown) {
@@ -1101,6 +1088,8 @@ fn tint_share(l: f32) -> f32 {
 }
 
 #[cfg(test)]
+mod show;
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1158,64 +1147,6 @@ mod tests {
         let ch = |p: &[u8], c: usize| (f16_to_f32(u16::from_le_bytes([p[2 * c], p[2 * c + 1]])) * 255.0) as u64;
         let (r, g) = px.as_chunks::<8>().0.iter().fold((0u64, 0u64), |(r, g), p| (r + ch(p, 0), g + ch(p, 1)));
         assert!(r > g * 3 / 2, "a red palette paints red: r {r} g {g}");
-    }
-
-    /// Not a test: the background moving to a sound, as raw RGB frames to look at or make a video
-    /// of (640 x 400, half the window they stand for, 60 a second).
-    /// `INKU_SOUND_SHOW="out.rgb in.f32 rrggbb,rrggbb 560x380"`, all but the first optional: the
-    /// sound (stereo 48 kHz 32-bit floats; `-` = 12 s of the made-up beat), the drawing's colours
-    /// (upright bands) and its size.
-    #[test]
-    #[ignore = "writes a video"]
-    fn sound_show() {
-        use std::io::Write;
-        let how = std::env::var("INKU_SOUND_SHOW").expect("INKU_SOUND_SHOW=out.rgb");
-        let mut how = how.split_whitespace();
-        let out = how.next().expect("INKU_SOUND_SHOW=out.rgb");
-        let heard = match how.next().filter(|&path| path != "-") {
-            Some(path) => {
-                let bytes = std::fs::read(path).expect("the sound");
-                let f = |b: &[u8]| f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-                inku_audio::testing::heard(bytes.as_chunks::<8>().0.iter().map(|b| (f(&b[..4]), f(&b[4..]))))
-            }
-            None => inku_audio::testing::heard(inku_audio::testing::demo(12.0)),
-        };
-        let papers: Vec<[u8; 3]> = how
-            .next()
-            .unwrap_or("ffffff")
-            .split(',')
-            .map(|c| u32::from_str_radix(c, 16).expect("rrggbb"))
-            .map(|c| [(c >> 16) as u8, (c >> 8) as u8, c as u8])
-            .collect();
-        let canvas = how.next().and_then(|s| s.split_once('x').map(|(w, h)| (w.parse().unwrap(), h.parse().unwrap()))).unwrap_or((560.0f32, 380.0f32));
-        assert!(inku_gpu::wait_until_ready());
-        let mut gpu = Gpu::new(inku_gpu::shared_context().expect("a GPU")).expect("pipeline builds");
-        let mut anim = Backdrop::new().anim;
-        let paper_at = |x: usize| papers[x * papers.len() / SAMPLE];
-        let px: Vec<u8> = (0..SAMPLE * SAMPLE).flat_map(|i| { let [r, g, b] = paper_at(i % SAMPLE); [r, g, b, 255] }).collect();
-        anim.take_colours(&px);
-        (anim.cur, anim.edge) = (anim.goal, anim.edge_goal);
-        let size = (1280.0f32, 800.0f32);
-        let corner = ((size.0 - canvas.0) * 0.5, (size.1 - canvas.1) * 0.5);
-        let place = Placement { size, to_canvas: ([1.0, 0.0, 0.0, 1.0], [-corner.0, -corner.1]), zoom: 1.0, canvas, radius: 8.0 };
-        let mut file = std::io::BufWriter::new(std::fs::File::create(out).expect("the output"));
-        for frame in 0..(heard.len() as f64 * inku_audio::testing::EVERY * 60.0) as usize {
-            let now = (frame as f64 / 60.0 / inku_audio::testing::EVERY) as usize;
-            let look = anim.advance(1.0 / 60.0, &place, false, &heard[now.min(heard.len() - 1)], false);
-            gpu.submit(look.w, look.h, &look.u, false);
-            let (w, h, px) = loop {
-                if let Some(done) = gpu.collect().expect("no readback failure") {
-                    break done;
-                }
-                std::thread::yield_now();
-            };
-            // (Every frame the same size, whatever was drawn.)
-            let (w, step) = (w as usize, h as usize / 200);
-            let px: Vec<u8> = (0..400).flat_map(|y| (0..640).flat_map(move |x| [y * step / 2 * w + x * step / 2])).flat_map(|i| px[i * 8..i * 8 + 8].to_vec()).collect();
-            let halves = px.as_chunks::<2>().0.iter().enumerate().filter(|(i, _)| i % 4 < 3);
-            let bytes: Vec<u8> = halves.map(|(_, v)| (f16_to_f32(u16::from_le_bytes(*v)) * 255.0 + 0.5) as u8).collect();
-            file.write_all(&bytes).expect("written");
-        }
     }
 
     fn paper_with_red(red_every: usize) -> Vec<u8> {

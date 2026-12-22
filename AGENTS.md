@@ -12,8 +12,8 @@ Every hand-written line must change what an agent does; keep each short. No note
 - Direction: GPU only. New features get no CPU twin; no device = strokes draw nothing and effects leave the layer as it was. Remaining twin: `inku_mip`'s GPU filters ↔ `inku_mip::cpu` (bit-exact, tests compare them); shrink it towards a test reference when the work allows. Effects keep CPU kernels only for what the GPU does not do (`EffectKind::run_cpu`); ordered dither and angled pixel sort exist on both and are compared.
 - WGSL and CSS live in `.wgsl` / `.css` files beside the module that loads them (`gpu_fx/*.wgsl` for `gpu_fx/mod.rs`), via `include_str!`; WGSL fragments are concatenated, so each ends with a newline.
 - Build/test: `cargo build`, `cargo test`, `cargo clippy --all-targets` (kept at 0 warnings; dev is opt-level 3). While working in one crate: `cargo test -p inku-brush` (faster). Needs GTK >= 4.16 + libjxl and the Nix dev shell (`flake.nix`; it puts the Vulkan loader on the library path for the GPU tests).
-- GPU references, after an intended pixel change: brushes: `INKU_GOLDEN_PNG=dir` writes the pictures to review, then `INKU_BLESS=1 cargo test -p inku-brush golden` re-records (exact on the recording GPU, ±3 levels elsewhere). Effects: `INKU_BLESS=1 cargo test -p inku-fx golden` (hashes only; float cases unchecked on other GPUs). Other test flags: `INKU_SHOWCASE=out.png` (ignored wet showcase test), `INKU_SOUND_NODE=name` (ignored `inku-audio` test: the PipeWire output to hear), `INKU_SOUND_SHOW=out.rgb` (ignored `sound_show` test in `backdrop`: the background moving to a sound, as a video; its comment has the other flags).
-- Runtime env (0 = off): `INKU_GPU_CANVAS=0` no GPU compositor, `INKU_GPU_STROKES=0` strokes shown via readback, `INKU_GPU_FENCE=0` no dmabuf fence, `INKU_BRUSH_SYNC=1` blocking brush readback, `INKU_FULL_RESIDENCY=0` tiled residency only, `INKU_SHOW_BRUSH_EDITOR=pen:tip` opens the brush editor (tool:page). `INKU_GPU_LOSE=secs` destroys the GPU device then (tries the device-loss recovery). `INKU_FREE_FRAMES=0` frames paced by the compositor (GTK vsync) instead of `app/pacing.rs`. `INKU_GPU_EFFECTS=0` effect previews worked out on the CPU's pixels (not from the GPU canvas's tiles). `INKU_SOUND=demo` the living background moves to a made-up beat (for screenshots and benches; nothing is listened to). `INKU_ASYNC_WRITES=0` a stroke's readbacks written into the document on the UI thread (not on a thread, put in a frame after pen-up).
+- GPU references, after an intended pixel change: brushes: `INKU_GOLDEN_PNG=dir` writes the pictures to review, then `INKU_BLESS=1 cargo test -p inku-brush golden` re-records (exact on the recording GPU, ±3 levels elsewhere). Effects: `INKU_BLESS=1 cargo test -p inku-fx golden` (hashes only; float cases unchecked on other GPUs). Other test flags: `INKU_SHOWCASE=out.png` (ignored wet showcase test), `INKU_SOUND_NODE=name` (ignored `inku-audio` test: the PipeWire output to hear), `INKU_SOUND_SHOW=out.rgb` (ignored `sound_show` test in `backdrop`: the background moving to a sound, as a video; its comment has the other flags; `INKU_SOUND_SHOW="/dev/null tour 2b2d42,ef476f 560x380 0 report"` prints in seconds what is heard of a known test song and what the picture does, passage by passage: run it before and after a change).
+- Runtime env (0 = off): `INKU_GPU_CANVAS=0` no GPU compositor, `INKU_GPU_STROKES=0` strokes shown via readback, `INKU_GPU_FENCE=0` no dmabuf fence, `INKU_BRUSH_SYNC=1` blocking brush readback, `INKU_FULL_RESIDENCY=0` tiled residency only, `INKU_SHOW_BRUSH_EDITOR=pen:tip` opens the brush editor (tool:page). `INKU_GPU_LOSE=secs` destroys the GPU device then (tries the device-loss recovery). `INKU_FREE_FRAMES=0` frames paced by the compositor (GTK vsync) instead of `app/pacing.rs`. `INKU_GPU_EFFECTS=0` effect previews worked out on the CPU's pixels (not from the GPU canvas's tiles). `INKU_SOUND=demo` the living background moves to a made-up beat (for screenshots and benches; nothing is listened to). `INKU_SOUND_TRACE=file.tsv` ten lines a second of what is heard and how old it is when drawn. `INKU_ASYNC_WRITES=0` a stroke's readbacks written into the document on the UI thread (not on a thread, put in a frame after pen-up).
 - Perf/rendering changes: `scripts/bench.sh -b HEAD [scenarios]` (A/B vs HEAD: 3 interleaved pinned runs a side; `-U` capped+uncapped, `-B 'K=V'` A/B an env flag, `-p` plan, `-l` list, `-h` all). Runs are headless by default (a sway of their own on the GPU, nothing on the user's screens); never pass `-D` (desktop) or `-w` unless asked, and run single scenarios by hand the same way (`WAYLAND_DISPLAY`/`XDG_RUNTIME_DIR` of a headless sway). Capped runs are paced by the app at `-c HZ` (default 240), offscreen at a fixed window size, so any screen gives the same numbers (capped A/Bs and `-i` need a base that has them). Prints only the verdict; the rest stays in its session dir (`results.tsv`, `compare.tsv`, `frames/`, shot diffs): grep it, never cat. Details: `head -80 crates/inku/src/bench/mod.rs`.
 - Release: `scripts/release.sh [patch|minor|major|X.Y.Z]` bumps, tags, pushes; CI (`.github/workflows/release.yml`) builds `.#unwrapped`, publishes, writes `release.json`. Never edit `release.json` by hand. Flake builds see only git-tracked files: `git add` new ones.
 - GPU submits go through `GpuContext::submit(label, …)` / `submit_with` (never `queue.submit`): the flight recorder names what hung.
@@ -30,11 +30,17 @@ app/mod.rs ~850L The application: its window and wiring (`build_ui`), the file s
 app/pacing.rs ~400L Frame pacing: as many frames as the work allows, up to the display's
 app/size_card.rs ~700L The size card, inside the window: pick a new canvas's width, height
 app/window.rs ~150L Window helpers: fullscreen, refresh rate, the title bar's north arrow
-backdrop/mod.rs ~1300L The living background behind the canvas: soft blobs in the drawing's
+backdrop/mod.rs ~1200L The living background behind the canvas: soft blobs in the drawing's
+backdrop/passes.rs ~150L The background's shader passes
+backdrop/show.rs ~250L What the background does with a sound, without a window: pictures
 backdrop/sound/feel.rs ~200L The mood of the background: what changes over seconds and minutes
-backdrop/sound/marks.rs ~350L The shapes the sound leaves around the canvas, each with a life
-backdrop/sound/mod.rs ~700L The background moving to what the computer plays (Settings > "React
-backdrop/sound/visions.rs ~300L The big effects that come and go with what the music does (drawn
+backdrop/sound/mod.rs ~800L The background moving to what the computer plays (Settings > "React
+backdrop/sound/rings.rs ~200L The rings the canvas lets go of, one for each hit, the moment
+backdrop/sound/running.rs ~150L How the background's listening really goes, for whoever works
+backdrop/sound/scenes.rs ~350L The scenes: the shapes the sheet of glass takes (drawn by scenes.wgsl)
+backdrop/sound/scope.rs ~100L The sound's own shape (scope.wgsl): the oscilloscope line round
+backdrop/sound/song.rs ~150L What sets one song apart from another
+backdrop/wake.rs ~100L The pointer's wake: the living background is a liquid, and a pointer
 bench/drive.rs ~1000L Driving a scenario frame by frame: the drawing it starts from, each
 bench/env.rs ~350L The machine and its environment: the settings a run is pinned to, where
 bench/mod.rs ~700L Scripted benchmark: drives the real canvas on the real frame clock
@@ -80,7 +86,7 @@ dock/layers.rs ~800L The layers popover: a row per layer (preview, name, visibil
 dock/layout.rs ~400L Where the dock sits and how it shows: its rectangle at an edge, how far
 dock/mod.rs ~450L The tool dock: a small panel at one edge of the window that stays out
 dock/panel.rs ~950L The dock's panel: its controls (tool, size, opacity, colour), wiring
-dock/sound.rs ~100L Settings > "React to sound": the switch, and under it how strongly, how
+dock/sound.rs ~100L Settings > "React to sound": the switch, and under it the outputs
 effects_ui/fields.rs ~400L The effect bar's settings: one widget per setting (`Field`), built
 effects_ui/layout.rs ~150L Where the settings sit in the bar: the spots they keep, the cell width
 effects_ui/mod.rs ~550L The effect bar: where an effect's settings are set, over the canvas
@@ -90,19 +96,23 @@ names.rs ~150L Random three-word drawing names ("quiet-amber-fox"), so a drawing
 no_wheel.rs ~50L The scroll wheel never changes a value: sliders and number fields
 perf_hud.rs ~900L The performance overlay: a small translucent panel over the canvas
 pointer_lock.rs ~150L Wayland pointer lock for the Ctrl+Alt brush resize: the mouse pointer
-settings.rs ~600L Small, versioned user preferences for inku
+settings.rs ~550L Small, versioned user preferences for inku
 thumb.rs ~250L Small thumbnails drawn by GSK on the GPU (the dock's navigator
 transform.rs ~200L The transform tool (Ctrl+T): move and scale the selection, or the whole
 ### inku-audio (crates/inku-audio/src/): What the computer is playing, as numbers a picture can follow: listening to an audio output (PipeWire) and its loudness by pitch, beats and stereo balance. Uses inku-diag
-analysis.rs ~600L From samples to `Sound`: loudness by pitch range against how loud
+analysis.rs ~650L From samples to `Sound`: loudness by pitch range against how loud
 capture.rs ~200L Listening: PipeWire's own `pw-record`, run as a child whose samples
 demo.rs ~50L A made-up beat (120 a minute: kick, snare, bass with a long low note
 fft.rs ~50L A small radix-2 FFT: one size, its tables made once
-lib.rs ~100L What the computer is playing, as numbers a picture can follow
+lib.rs ~150L What the computer is playing, as numbers a picture can follow
 memory.rs ~250L What came before: the parts of a song (recognised when they come back
 mood.rs ~300L How the music feels rather than what strikes in it: major or minor, how
 outputs.rs ~50L The audio outputs there are to choose from, as PipeWire lists them
+pitches.rs ~100L The sound by finer pitch steps: each pitch range of `Sound::bands`
+scope.rs ~100L The sound's own shape: a stretch of it that stands still from look
+space.rs ~300L The room the music is in: how wide each pitch range is between the two
 testing.rs ~50L For tests in the crates above (the `testing` feature): sound worked out
+tour.rs ~300L A minute of made-up music that tries out everything `Sound` tells
 ### inku-brush (crates/inku-brush/src/): Brushes: everything between a pen sample and the pixels it changes (dynamics, the path, tips, presets, the ink and wet engines on the GPU), and the tools as data. Uses inku-core, inku-diag, inku-doc, inku-gpu
 blend.rs ~200L The pixel maths of the brush engines: blend modes, the alpha lock
 dynamics.rs ~500L Brush dynamics: what the pen does (sensors) shaping what the brush does

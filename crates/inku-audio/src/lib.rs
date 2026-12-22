@@ -1,6 +1,7 @@
 //! What the computer is playing, as numbers a picture can follow. `Listener` listens to an audio
 //! output on a thread of its own; `Listener::sound` says what it hears now and never waits. Only
-//! outputs are ever listened to, never a microphone, and no sound is kept, written or logged.
+//! outputs are ever listened to, never a microphone, and no sound is kept,
+//! written or logged (numbers about it are, in the diagnostic log).
 
 mod analysis;
 mod capture;
@@ -9,9 +10,13 @@ mod fft;
 mod memory;
 mod mood;
 mod outputs;
-
-#[cfg(feature = "testing")]
+mod pitches;
+mod scope;
+mod space;
+#[cfg(any(test, feature = "testing"))]
 pub mod testing;
+#[cfg(any(test, feature = "testing"))]
+mod tour;
 
 pub use capture::Listener;
 pub use outputs::{Output, outputs};
@@ -23,6 +28,13 @@ pub(crate) fn ramp(from: f32, to: f32, x: f32) -> f32 {
 
 /// The pitch ranges the sound is split into, lowest first.
 pub const BANDS: usize = 16;
+/// The same in finer steps: every range in so many parts.
+pub const FINE_PER_BAND: usize = 3;
+pub const FINE: usize = BANDS * FINE_PER_BAND;
+/// The slow part of the sound (`Sound::groove`): samples a look, a second, and kept.
+pub const GROOVE_A_LOOK: usize = 8;
+pub const GROOVE_HZ: f32 = 750.0;
+pub const GROOVE_KEPT: usize = 64;
 
 /// What to listen to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,6 +53,8 @@ pub struct Sound {
     /// Loudness per pitch range, 0..1 of how loud that range has been lately, so quiet music
     /// moves as much as loud music.
     pub bands: [f32; BANDS],
+    /// The same in finer steps.
+    pub fine: [[f32; FINE_PER_BAND]; BANDS],
     /// Beats (sudden low sounds: a kick) since the listener started: a new one when it grows.
     pub beats: u32,
     /// Snaps (sudden bright sounds: a snare, a clap), counted the same way.
@@ -118,4 +132,24 @@ pub struct Sound {
     pub pan: [f32; BANDS],
     /// -1 = all of it on the left .. 1 = all of it on the right.
     pub balance: f32,
+    /// How little the two sides have in common in each pitch range, 0 = the same .. 1 = nothing
+    /// (0 for the lowest).
+    pub apart: [f32; BANDS],
+    /// How long sounds ring on: 0 = a dry room .. 1 = a cathedral.
+    pub tail: f32,
+    /// How strongly sounds come back as an echo, 0..1, and how long after (s; the last one's while there is none).
+    pub echo: f32,
+    pub echo_after: f32,
+    /// 0 = far away (soft, wide, wet) .. 1 = right here (loud, dry, in the middle).
+    pub near: f32,
+    /// -1 = it all gets darker .. 1 = brighter (a filter opening, a riser), over half a second or so.
+    pub sweep: f32,
+    /// How many times the sound was looked at so far (about 94 a second; some may be missed).
+    pub looks: u32,
+    /// The sound's own shape now, as an oscilloscope shows it: 21 ms of the left and of the right
+    /// side, -1..1 of the loudest lately, standing as still as the sound lets it.
+    pub wave: [[[f32; 32]; 8]; 2],
+    /// Its slow part alone (up to about 100 Hz), without a gap: the last `GROOVE_KEPT` samples,
+    /// oldest first, of which `GROOVE_A_LOOK` are new with every look.
+    pub groove: [[f32; GROOVE_A_LOOK]; GROOVE_KEPT / GROOVE_A_LOOK],
 }

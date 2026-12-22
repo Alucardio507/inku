@@ -728,6 +728,7 @@ impl State {
                 zoom: (b.0 - a.0).hypot(b.1 - a.1) as f32,
                 canvas: (cw as f32, ch as f32),
                 radius: self.canvas_corner_radius() as f32,
+                pointer: self.inside.then_some((self.pointer.0 as f32, self.pointer.1 as f32)),
             };
             self.backdrop.step(self.frame_us, &place, self.mode != Mode::Idle, &self.doc);
         }

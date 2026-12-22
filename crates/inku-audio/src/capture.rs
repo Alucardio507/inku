@@ -60,9 +60,9 @@ impl Listener {
         Listener { state, thread: thread.ok().map(|t| t.thread().clone()) }
     }
 
-    /// What is heard now: silence if nothing is.
-    pub fn sound(&self) -> Sound {
-        lock(&self.state).heard.filter(|(at, _)| at.elapsed() < STALE).map_or(Sound::default(), |(_, s)| s)
+    /// What is heard now, and how long ago that was worked out: silence and None if nothing is.
+    pub fn sound(&self) -> (Sound, Option<Duration>) {
+        lock(&self.state).heard.map(|(at, s)| (s, at.elapsed())).filter(|(_, age)| *age < STALE).map_or((Sound::default(), None), |(s, age)| (s, Some(age)))
     }
 }
 
@@ -166,11 +166,11 @@ mod tests {
     fn the_demo_is_heard_until_it_is_dropped() {
         let listener = Listener::start(&Source::Demo);
         let started = Instant::now();
-        while listener.sound().beats < 2 {
+        while listener.sound().0.beats < 2 {
             assert!(started.elapsed().as_secs() < 10, "no beat heard");
             thread::sleep(Duration::from_millis(5));
         }
-        assert!(listener.sound().bands.iter().any(|&b| b > 0.0));
+        assert!(listener.sound().0.bands.iter().any(|&b| b > 0.0));
         let state = Arc::downgrade(&listener.state);
         drop(listener);
         while state.strong_count() > 0 {
@@ -188,7 +188,7 @@ mod tests {
         let mut most = Sound::default();
         for _ in 0..400 {
             thread::sleep(Duration::from_millis(10));
-            let s = listener.sound();
+            let (s, _) = listener.sound();
             most.beats = most.beats.max(s.beats);
             most.bands.iter_mut().zip(&s.bands).for_each(|(m, b)| *m = m.max(*b));
         }

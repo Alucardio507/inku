@@ -11,6 +11,7 @@ struct U {
     blob: array<vec4<f32>, 8>, // each blob's centre (x, y), radius and how soft its middle is this frame
     warp: array<vec4<f32>, 2>, // the warp's phases this frame: (x1, y1, x2, y2), (x3, y3, how far zoomed out 0..1, -)
     edge: array<vec4<f32>, 16>, // the drawing's colours around its border (OKLab, opacity), see `EDGES`
+    wake: array<vec4<f32>, 24>, // where the pointer has stirred it (wake.wgsl)
     sound: Heard,              // what the sound does (sound.wgsl); all 0 = nothing
 };
 @group(0) @binding(0) var<uniform> u: U;
@@ -180,5 +181,8 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     if u.sound.how.x > 0.0 {
         return vec4<f32>(sounding(pos.xy), 1.0);
     }
-    return vec4<f32>(srgb(look(pos.xy)), 1.0);
+    let hand = wake(pos.xy * u.c.xy);
+    var lab = look(pos.xy + hand.xy / u.c.xy);
+    lab.x = clamp(lab.x + 0.10 * hand.z * (1.0 - lab.x), 0.0, 1.0);
+    return vec4<f32>(srgb(lab), 1.0);
 }
