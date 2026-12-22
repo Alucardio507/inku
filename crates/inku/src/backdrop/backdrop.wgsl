@@ -2,8 +2,8 @@ struct U {
     a: vec4<f32>,      // background size (px), time, layout phase
     b: vec4<f32>,      // blob size, warp, edge glow, depth
     c: vec4<f32>,      // widget px per background px (x, y), screen px per canvas px, corner radius (canvas px)
-    m: vec4<f32>,      // screen -> canvas: linear part
-    d: vec4<f32>,      // screen -> canvas: offset (x, y); canvas half size (x, y)
+    m: vec4<f32>,      // screen -> the world: how it is turned (see `world`)
+    d: vec4<f32>,      // world -> canvas: offset (x, y); canvas half size (x, y)
     glow: vec4<f32>,   // shadow size (1 = full), glow strength, theme hue A (OKLab a, b)
     e: vec4<f32>,      // how strongly the border's colours go on, hue B a, glow sigma (screen px), hue B b
     base: vec4<f32>,   // OKLab
@@ -11,10 +11,28 @@ struct U {
     blob: array<vec4<f32>, 8>, // each blob's centre (x, y), radius and how soft its middle is this frame
     warp: array<vec4<f32>, 2>, // the warp's phases this frame: (x1, y1, x2, y2), (x3, y3, how far zoomed out 0..1, -)
     edge: array<vec4<f32>, 16>, // the drawing's colours around its border (OKLab, opacity), see `EDGES`
-    wake: array<vec4<f32>, 24>, // where the pointer has stirred it (wake.wgsl)
+    wake: array<vec4<f32>, 44>, // where the pointer has stirred it (wake.wgsl)
     sound: Heard,              // what the sound does (sound.wgsl); all 0 = nothing
 };
 @group(0) @binding(0) var<uniform> u: U;
+
+// The world: the screen as it would be were the canvas not turned (or mirrored). All of the background is
+// drawn in it, so that turning the view turns everything at once, as a camera does. (px, about
+// the window's middle.)
+fn world(s: vec2<f32>) -> vec2<f32> {
+    let mid = 0.5 * u.a.xy * u.c.xy;
+    return mid + turned(s - mid);
+}
+
+// A direction on screen, in the world; and a place in the world, on screen.
+fn turned(v: vec2<f32>) -> vec2<f32> {
+    return vec2<f32>(u.m.x * v.x + u.m.z * v.y, u.m.y * v.x + u.m.w * v.y);
+}
+fn on_screen(s: vec2<f32>) -> vec2<f32> {
+    let mid = 0.5 * u.a.xy * u.c.xy;
+    let v = s - mid;
+    return mid + vec2<f32>(u.m.x * v.x + u.m.y * v.y, u.m.z * v.x + u.m.w * v.y);
+}
 
 @vertex
 fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
@@ -28,11 +46,11 @@ fn clean(ab: vec2<f32>, c: f32, most: f32) -> vec2<f32> {
     return ab * clamp(c / max(length(ab), 1e-4), 1.0, most);
 }
 
-// The drawing's border colour nearest to a screen point (OKLab, opacity), `away` px off the canvas:
+// The drawing's border colour nearest to a place (OKLab, opacity), `away` px off the canvas:
 // all of the border's colours, weighted by closeness, melting together further out as light does.
 fn edge_colour(s: vec2<f32>, away: f32) -> vec4<f32> {
     let full = u.d.zw * 2.0;
-    let c = clamp(vec2<f32>(u.m.x * s.x + u.m.z * s.y, u.m.y * s.x + u.m.w * s.y) + u.d.xy, vec2<f32>(0.0), full);
+    let c = clamp(s / u.c.z + u.d.xy, vec2<f32>(0.0), full);
     let soft = (0.14 + 0.3 * u.warp[1].z) * max(max(full.x, full.y), 1.0) + 0.6 * away / u.c.z;
     var acc = vec4<f32>(0.0);
     var tot = 0.0;
@@ -54,9 +72,9 @@ fn edge_colour(s: vec2<f32>, away: f32) -> vec4<f32> {
     return vec4<f32>(acc.xyz / max(acc.w, 1e-5), acc.w / tot);
 }
 
-// Signed distance (screen px) from a screen point to the canvas's rounded rectangle.
+// Signed distance (screen px) from a place to the canvas's rounded rectangle.
 fn canvas_distance(s: vec2<f32>) -> f32 {
-    let c = vec2<f32>(u.m.x * s.x + u.m.z * s.y, u.m.y * s.x + u.m.w * s.y) + u.d.xy;
+    let c = s / u.c.z + u.d.xy;
     let r = u.c.w;
     let q = abs(c - u.d.zw) - u.d.zw + r;
     return (length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r) * u.c.z;
@@ -119,7 +137,7 @@ fn look(at: vec2<f32>) -> vec3<f32> {
     // Lobes swell and sink along it (they sit on the canvas, so a pan or zoom takes them along).
     // They go by the direction from the canvas (`toward` stays within a unit circle, under one wave
     // across): by the distance they would repeat, visibly so when zoomed out.
-    let on = (vec2<f32>(u.m.x * screen.x + u.m.z * screen.y, u.m.y * screen.x + u.m.w * screen.y) + u.d.xy - u.d.zw) / max(min(u.d.z, u.d.w), 0.5);
+    let on = (screen / u.c.z + u.d.xy - u.d.zw) / max(min(u.d.z, u.d.w), 0.5);
     let toward = on / sqrt(1.0 + dot(on, on));
     let lobes = sin(toward.x * 2.3 + toward.y * 1.1 + ph[0].x * 2.0) + sin(toward.y * 2.6 - toward.x * 1.3 + ph[1].y * 2.0);
     let reach = full_reach * (1.0 + 0.22 * lobes);
@@ -155,8 +173,8 @@ fn look(at: vec2<f32>) -> vec3<f32> {
     // wide soft one that lifts it. It takes a share of the light but none of the colour, and
     // leans cool as daylight shadows do: a deeper shade of the background, never a grey smudge.
     let size = u.glow.x;
-    let near = max(canvas_distance(screen - vec2<f32>(0.0, 4.0 * size)), 0.0) / (16.0 * size);
-    let far = max(canvas_distance(screen - vec2<f32>(0.0, 18.0 * size)), 0.0) / (80.0 * size);
+    let near = max(canvas_distance(screen - turned(vec2<f32>(0.0, 4.0 * size))), 0.0) / (16.0 * size);
+    let far = max(canvas_distance(screen - turned(vec2<f32>(0.0, 18.0 * size))), 0.0) / (80.0 * size);
     let shade = 1.0 - (1.0 - 0.15 * exp(-near * near)) * (1.0 - 0.05 * pow(1.0 + far * far, -2.0));
     lab = vec3<f32>(lab.x * (1.0 - shade * k), lab.yz + shade * k * vec2<f32>(-0.01, -0.07));
     // The glow's profile is a light's, not a band's: a soft core plus a long halo that thins out
@@ -181,8 +199,10 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     if u.sound.how.x > 0.0 {
         return vec4<f32>(sounding(pos.xy), 1.0);
     }
-    let hand = wake(pos.xy * u.c.xy);
-    var lab = look(pos.xy + hand.xy / u.c.xy);
-    lab.x = clamp(lab.x + 0.10 * hand.z * (1.0 - lab.x), 0.0, 1.0);
+    let s = world(pos.xy * u.c.xy);
+    let hand = wake(s) * smoothstep(0.0, 70.0, canvas_distance(s)); // (the canvas's shadow stays put)
+    var lab = look((s + hand.xy) / u.c.xy);
+    // (Light where there is room for it, on paper a shade.)
+    lab.x = clamp(lab.x + hand.z * mix(0.13 * (1.0 - lab.x), -0.05, smoothstep(0.70, 0.90, lab.x)), 0.0, 1.0);
     return vec4<f32>(srgb(lab), 1.0);
 }

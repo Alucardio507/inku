@@ -75,8 +75,8 @@ impl Seen {
             None => (0..=(long / 4.0) as usize).map(|i| (format!("{} s", i * 4), i as f32 * 4.0)).collect(),
         };
         let hits = counted(heard);
-        println!("REPORT hits are heard/real; follows = how the picture's change goes with the loudness (-1..1); level = share of detail in horizontal lines (0.5 = neither way)");
-        println!("REPORT {:30} {:>7} {:>7} {:>7} {:>7} | {:>5} {:>5} {:>5} {:>5} {:>5} {:>5} | {:>5} {:>6} {:>7} {:>6} {:>7} {:>6} {:>5} | scenes", "passage", "kick", "snare", "hat", "note", "loud", "tail", "echo", "wide", "tens", "rough", "light", "colour", "clipped", "change", "follows", "detail", "level");
+        println!("REPORT hits are heard/real; bpm = at its end; follows = how the picture's change goes with the loudness (-1..1); level = share of detail in horizontal lines (0.5 = neither way)");
+        println!("REPORT {:30} {:>7} {:>7} {:>7} {:>7} | {:>4} {:>5} {:>5} {:>5} {:>5} {:>5} {:>5} {:>5} | {:>5} {:>6} {:>7} {:>6} {:>7} {:>6} {:>5} | scenes", "passage", "kick", "snare", "hat", "note", "bpm", "sure", "loud", "tail", "echo", "wide", "tens", "rough", "light", "colour", "clipped", "change", "follows", "detail", "level");
         for two in passages.windows(2) {
             let (name, from, to) = (&two[0].0, two[0].1, two[1].1);
             let within = |t: f32| (from..to).contains(&t);
@@ -90,8 +90,8 @@ impl Seen {
             let mean = |f: fn(&Measured) -> f32| seen.iter().map(|m| f(m)).sum::<f32>() / seen.len().max(1) as f32;
             let mut scenes: Vec<&str> = seen.iter().map(|m| m.scene.as_str()).collect();
             scenes.dedup();
-            println!("REPORT {name:30} {:>7} {:>7} {:>7} {:>7} | {:5.2} {:5.2} {:5.2} {:5.2} {:5.2} {:5.2} | {:5.2} {:6.2} {:7.3} {:6.3} {:7.2} {:6.3} {:5.2} | {}",
-                count(Hit::Kick), count(Hit::Snare), count(Hit::Hat), count(Hit::Note), of(|s| s.volume), of(|s| s.tail), of(|s| s.echo), of(|s| s.wide), of(|s| s.tension), of(|s| s.rough),
+            println!("REPORT {name:30} {:>7} {:>7} {:>7} {:>7} | {:4.0} {:5.2} {:5.2} {:5.2} {:5.2} {:5.2} {:5.2} {:5.2} | {:5.2} {:6.2} {:7.3} {:6.3} {:7.2} {:6.3} {:5.2} | {}",
+                count(Hit::Kick), count(Hit::Snare), count(Hit::Hat), count(Hit::Note), sounds.last().map_or(0.0, |s| 60.0 / s.period), of(|s| s.steady), of(|s| s.volume), of(|s| s.tail), of(|s| s.echo), of(|s| s.wide), of(|s| s.tension), of(|s| s.rough),
                 mean(|m| m.light), mean(|m| m.colour), mean(|m| m.clipped), mean(|m| m.change), follows(&seen), mean(|m| m.detail), mean(|m| m.level), scenes.join(" > "));
         }
         for hit in [Hit::Kick, Hit::Snare, Hit::Hat, Hit::Note] {
@@ -115,14 +115,14 @@ fn follows(seen: &[&Measured]) -> f32 {
 /// Not a test. `INKU_SOUND_SHOW="out.rgb in.f32 rrggbb,rrggbb 560x380 3.2,17.5 full"`, all but
 /// the first optional:
 /// * where the raw RGB frames go (640 x 400, half the window they stand for, 60 a second);
-/// * the sound: stereo 48 kHz 32-bit floats, `-` = 12 s of the made-up beat, `tour` = a minute
+/// * the sound: stereo 48 kHz 32-bit floats, `-` = 12 s of the made-up beat, `tour` = a minute and a half
 ///   that tries out everything (`inku_audio::testing::tour`);
 /// * the drawing's colours (upright bands) and its size;
 /// * moments in seconds: only these are drawn, and what is heard then is printed. With `report`
 ///   after it (any moment will do) nothing is drawn: a table (REPORT) says what was heard and what
 ///   the picture did, passage by passage;
 /// * `stir`: a pointer moves about at the left; `0`..: only that scene; `full`: at the window's own
-///   size; `cost`: what a picture takes the GPU, and listening the CPU.
+///   size; `turned=degrees`: the view rolled; `zoom=0.3`: zoomed; `press=seconds`: a press at the left, held for a second (with `spam`: many quick ones); `kind=Metal` (any `inku_audio::testing::Kind`, sound `-`): 60 s of that song; `cover=rrggbb,rrggbb`: the colours of the cover of what is playing (`coverfirst`: they lead); `filled`: a song that begins on a ground of strong colour; `cost`: what a picture takes the GPU, and listening the CPU.
 #[test]
 #[ignore = "writes a video"]
 fn sound_show() {
@@ -139,7 +139,13 @@ fn sound_show() {
             let f = |b: &[u8]| f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
             inku_audio::testing::heard(bytes.as_chunks::<8>().0.iter().map(|b| (f(&b[..4]), f(&b[4..]))))
         }
-        None => inku_audio::testing::heard(inku_audio::testing::demo(12.0)),
+        None => match how.clone().find_map(|h| h.strip_prefix("kind=")) {
+            Some(kind) => {
+                let kind = inku_audio::testing::KINDS.into_iter().find(|k| format!("{k:?}") == kind).expect("a kind");
+                inku_audio::testing::heard(inku_audio::testing::song(kind, 60.0))
+            }
+            None => inku_audio::testing::heard(inku_audio::testing::demo(12.0)),
+        },
     };
     let listened = began.elapsed();
     let papers: Vec<[u8; 3]> = how
@@ -163,14 +169,31 @@ fn sound_show() {
     if let Some(scene) = how.iter().find_map(|h| h.parse().ok()) {
         anim.pulse.hold_scene(scene);
     }
+    if let Some(cover) = how.iter().find_map(|h| h.strip_prefix("cover=")) {
+        let px: Vec<u8> = cover.split(',').map(|c| u32::from_str_radix(c, 16).expect("rrggbb")).flat_map(|c| [(c >> 16) as u8, (c >> 8) as u8, c as u8, 255].repeat(20)).collect();
+        anim.cover = swatches(&px);
+    }
+    anim.pulse.named(how.contains(&"filled") as u64);
+    anim.cover_first = how.contains(&"coverfirst");
     let mut seen = Seen::default();
+    let mut pressed_at = None;
     let paper_at = |x: usize| papers[x * papers.len() / SAMPLE];
     let px: Vec<u8> = (0..SAMPLE * SAMPLE).flat_map(|i| { let [r, g, b] = paper_at(i % SAMPLE); [r, g, b, 255] }).collect();
     anim.take_colours(&px);
     (anim.cur, anim.edge) = (anim.goal, anim.edge_goal);
     let size = (1280.0f32, 800.0f32);
-    let corner = ((size.0 - canvas.0) * 0.5, (size.1 - canvas.1) * 0.5);
-    let mut place = Placement { size, to_canvas: ([1.0, 0.0, 0.0, 1.0], [-corner.0, -corner.1]), zoom: 1.0, canvas, radius: 8.0, pointer: None };
+    let zoom: f32 = how.iter().find_map(|h| h.strip_prefix("zoom=")).map_or(1.0, |z| z.parse().expect("a zoom"));
+    let corner = ((size.0 - canvas.0 * zoom) * 0.5, (size.1 - canvas.1 * zoom) * 0.5);
+    let mut place = Placement { size, to_canvas: ([1.0 / zoom, 0.0, 0.0, 1.0 / zoom], [-corner.0 / zoom, -corner.1 / zoom]), zoom, canvas, radius: 8.0, pointer: None, pressed: false, presses: 0 };
+    if let Some(turned) = how.iter().find_map(|h| h.strip_prefix("turned=")) {
+        // (The view rolled about the window's middle.)
+        let (sin, cos) = turned.parse::<f32>().expect("degrees").to_radians().sin_cos();
+        let (x, y) = (size.0 * 0.5, size.1 * 0.5);
+        place.to_canvas = ([cos, -sin, sin, cos], [canvas.0 * 0.5 - cos * x - sin * y, canvas.1 * 0.5 + sin * x - cos * y]);
+    }
+    if let Some(press) = how.iter().find_map(|h| h.strip_prefix("press=")) {
+        pressed_at = Some(press.parse::<f32>().expect("seconds"));
+    }
     let mut file = std::io::BufWriter::new(std::fs::File::create(out).expect("the output"));
     for frame in 0..(heard.len() as f64 * inku_audio::testing::EVERY * 60.0) as usize {
         let now = (frame as f64 / 60.0 / inku_audio::testing::EVERY) as usize;
@@ -182,6 +205,16 @@ fn sound_show() {
         if stir {
             let t = frame as f32 / 60.0;
             place.pointer = Some((170.0 + 110.0 * (2.9 * t).sin(), 400.0 + 260.0 * (1.9 * t).cos()));
+        }
+        if let Some(at) = pressed_at {
+            let t = frame as f32 / 60.0;
+            if how.contains(&"spam") {
+                // (Seven a second for two seconds.)
+                let n = ((t - at) * 7.0).clamp(0.0, 14.0);
+                (place.pointer, place.pressed, place.presses) = (Some((200.0, 420.0)), n < 14.0 && n.fract() > 0.0 && n.fract() < 0.5, n.ceil() as u32);
+            } else {
+                (place.pointer, place.pressed, place.presses) = (Some((200.0, 420.0)), (at..at + 1.0).contains(&t), (t >= at) as u32);
+            }
         }
         let look = anim.advance(1.0 / 60.0, &place, false, &heard[now.min(heard.len() - 1)], false);
         if stills.is_some() && !report && frame % 60 == 0 {
@@ -213,7 +246,7 @@ fn sound_show() {
         let mut bytes: Vec<u8> = halves.map(|(_, v)| (f16_to_f32(u16::from_le_bytes(*v)) * 255.0 + 0.5) as u8).collect();
         if stills.is_some() {
             for (i, p) in bytes.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-                let (x, y) = ((i % wide) as f32 * size.0 / wide as f32 - corner.0, (i / wide) as f32 * size.1 / high as f32 - corner.1);
+                let [x, y] = place.on_canvas([(i % wide) as f32 * size.0 / wide as f32, (i / wide) as f32 * size.1 / high as f32]);
                 if (0.0..canvas.0).contains(&x) && (0.0..canvas.1).contains(&y) {
                     *p = paper_at((x / canvas.0 * SAMPLE as f32) as usize);
                 }

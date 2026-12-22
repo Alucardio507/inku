@@ -309,6 +309,9 @@ impl State {
             1 | 2 => self.begin_view_drag(button, x, y),
             _ => {}
         }
+        if !matches!(self.mode, Mode::Idle | Mode::Resize | Mode::Pan) {
+            self.presses = self.presses.wrapping_add(1);
+        }
     }
 
     /// A view drag (`Mode::Pan`) from (x, y): the modifiers held now say which (`ViewDrag`).

@@ -728,7 +728,11 @@ impl State {
                 zoom: (b.0 - a.0).hypot(b.1 - a.1) as f32,
                 canvas: (cw as f32, ch as f32),
                 radius: self.canvas_corner_radius() as f32,
-                pointer: self.inside.then_some((self.pointer.0 as f32, self.pointer.1 as f32)),
+                // (Moving the view is no touch of what is behind it.)
+                pointer: (self.inside && self.mode != Mode::Pan).then_some((self.pointer.0 as f32, self.pointer.1 as f32)),
+                // (Resizing the brush locks the pointer in place: that is no press on anything.)
+                pressed: !matches!(self.mode, Mode::Idle | Mode::Resize | Mode::Pan),
+                presses: self.presses,
             };
             self.backdrop.step(self.frame_us, &place, self.mode != Mode::Idle, &self.doc);
         }

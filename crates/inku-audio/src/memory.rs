@@ -1,6 +1,5 @@
 //! What came before: the parts of a song (recognised when they come back, each with how intense
-//! it is next to the others), which pitch ranges
-//! have been rare lately, and the tempo.
+//! it is next to the others), and which pitch ranges have been rare lately.
 
 use crate::BANDS;
 
@@ -139,51 +138,6 @@ impl Memory {
     }
 }
 
-/// The time between beats, found from the beats heard.
-pub(crate) struct Tempo {
-    since: f32,
-    pub(crate) period: f32,
-    pub(crate) steady: f32,
-}
-
-impl Tempo {
-    pub(crate) fn new() -> Tempo {
-        Tempo { since: f32::MAX, period: 0.5, steady: 0.0 }
-    }
-
-    pub(crate) fn advance(&mut self, dt: f32, beat: bool) {
-        self.since += dt;
-        if self.since > 4.0 * self.period {
-            self.steady *= (-dt / 2.0).exp(); // (it goes on for a while without them)
-        }
-        if !beat {
-            return;
-        }
-        let gap = std::mem::replace(&mut self.since, 0.0);
-        if gap > 4.0 {
-            return;
-        }
-        // The beats heard may be every other one, or two to one: whichever is nearest.
-        let count = (gap / self.period).round().max(1.0);
-        let one = gap / count;
-        if (one / self.period - 1.0).abs() < 0.08 {
-            self.period += (one - self.period) * 0.25;
-            self.steady += (1.0 - self.steady) * 0.25;
-        } else {
-            self.steady *= 0.6;
-            if self.steady < 0.25 {
-                self.period = gap;
-                while self.period > 0.8 {
-                    self.period *= 0.5;
-                }
-                while self.period < 0.35 {
-                    self.period *= 2.0;
-                }
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,15 +156,6 @@ mod tests {
         let again = play(&verse);
         assert_eq!((again.number, play(&chorus).number, play(&verse).number), (first.number, loud.number, first.number));
         assert!(again.known && again.lift < 0.5 && loud.lift > 0.95, "{again:?} {loud:?}");
-    }
-
-    #[test]
-    fn the_tempo_is_found_and_held_over_a_missing_beat() {
-        let mut t = Tempo::new();
-        for i in 0..2000 {
-            t.advance(0.01, i % 47 == 0 && i / 47 % 8 != 5);
-        }
-        assert!((t.period - 0.47).abs() < 0.01 && t.steady > 0.8, "{} {}", t.period, t.steady);
     }
 
     #[test]

@@ -57,7 +57,7 @@ const GAPS: usize = 8;
 const STILL_FRAMES: u32 = 3;
 /// Bytes between two frames' uniforms in the uniform buffer (a multiple of every device's
 /// dynamic offset alignment, which is at most 256).
-const STRIDE: u64 = 40960;
+const STRIDE: u64 = 45056;
 const _: () = assert!(std::mem::size_of::<Uniforms>() as u64 <= STRIDE);
 /// Readbacks kept in flight at most (1 during a gesture).
 const RING: usize = 3;
@@ -77,12 +77,12 @@ const EDGES: usize = 16;
 /// The darkest a blob gets (OKLab L): dark, yet light enough that its colour shows.
 const L_FLOOR: f32 = 0.09;
 /// The lightest a blob gets (OKLab L): nearly paper white.
-const L_CAP: f32 = 0.96;
+const L_CAP: f32 = 0.985;
 /// Shown while the drawing has no colour yet (the lab's "Dark ink").
 const DEFAULT_PALETTE: [u32; 5] = [0x1a1a2e, 0x16213e, 0x0f3460, 0x2b2d42, 0x3d1e6d];
 
 const SHADER: &str = concat!(include_str!("backdrop.wgsl"), include_str!("wake.wgsl"), include_str!("sound/sound.wgsl"), include_str!("sound/ripples.wgsl"),
-    include_str!("sound/scope.wgsl"), include_str!("sound/notes.wgsl"), include_str!("sound/scenes.wgsl"));
+    include_str!("sound/scope.wgsl"), include_str!("sound/notes.wgsl"), include_str!("sound/scenes.wgsl"), include_str!("sound/living.wgsl"));
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -99,7 +99,7 @@ struct Uniforms {
     blob: [[f32; 4]; BLOBS],
     warp: [[f32; 4]; 2],
     edge: [[f32; 4]; EDGES],
-    wake: [[f32; 4]; 24],
+    wake: [[f32; 4]; wake::DRAWN],
     sound: sound::Heard,
 }
 
@@ -114,8 +114,11 @@ pub(crate) struct Placement {
     pub(crate) canvas: (f32, f32),
     /// Corner radius (screen px).
     pub(crate) radius: f32,
-    /// The pointer (screen px), unless it is away or busy: it stirs what is under it.
+    /// The pointer (screen px), unless it is away: it stirs what is under it, and more while pressed.
     pub(crate) pointer: Option<(f32, f32)>,
+    pub(crate) pressed: bool,
+    /// Presses on the picture so far (`wake::Pointer`).
+    pub(crate) presses: u32,
 }
 
 const IDLE: u8 = 0;
@@ -345,13 +348,31 @@ impl Uniforms {
 type Hint = ([f32; 3], [f32; 3], f32, f32);
 
 impl Placement {
-    /// The pointer where the background shows (what it stirs well inside the canvas is not seen).
-    fn stirring(&self) -> Option<[f32; 2]> {
-        let (x, y) = self.pointer?;
+    /// How the canvas is turned (and mirrored) on screen, its size left out: screen -> world, the
+    /// screen as it would be if it were not (`world` in backdrop.wgsl).
+    fn turned(&self) -> [f32; 4] {
+        self.to_canvas.0.map(|v| v * self.zoom)
+    }
+
+    /// Where the world's corner is on the canvas. (canvas = world / zoom + this.)
+    fn world_at(&self) -> [f32; 2] {
+        let mid = [self.size.0 * 0.5, self.size.1 * 0.5];
+        let on = self.on_canvas(mid);
+        std::array::from_fn(|i| on[i] - mid[i] / self.zoom.max(1e-6))
+    }
+
+    fn on_canvas(&self, [x, y]: [f32; 2]) -> [f32; 2] {
         let ([a, b, c, d], [e, f]) = self.to_canvas;
+        [a * x + c * y + e, b * x + d * y + f]
+    }
+
+    /// The pointer, and whether the background shows there (what it stirs well inside the canvas
+    /// is not seen).
+    fn stirring(&self) -> Option<wake::Pointer> {
+        let (x, y) = self.pointer?;
+        let at = self.on_canvas([x, y]);
         let deep = |at: f32, size: f32| at.min(size - at) * self.zoom > 60.0;
-        let hidden = deep(a * x + c * y + e, self.canvas.0) && deep(b * x + d * y + f, self.canvas.1);
-        (!hidden).then_some([x, y])
+        Some(wake::Pointer { at, screen: [x, y], seen: !(deep(at[0], self.canvas.0) && deep(at[1], self.canvas.1)), pressed: self.pressed, presses: self.presses })
     }
 }
 
@@ -363,6 +384,11 @@ struct Anim {
     clock: f64,
     /// Per-blob colours and the base colour: wanted (from the drawing) and shown, in OKLab.
     goal: [[f32; 3]; BLOBS + 1],
+    /// The drawing's colours as they are, and those of the cover of what is playing.
+    canvas: Vec<sound::Swatch>,
+    cover: Vec<sound::Swatch>,
+    /// The cover's colours come before the drawing's (a setting).
+    cover_first: bool,
     cur: [[f32; 3]; BLOBS + 1],
     /// The drawing's colours along its border (OKLab, and how opaque it is there): wanted and shown.
     edge_goal: [[f32; 4]; EDGES],
@@ -431,6 +457,9 @@ impl Backdrop {
             anim: Anim {
                 clock: 0.0,
                 goal,
+                canvas: Vec::new(),
+                cover: Vec::new(),
+                cover_first: false,
                 cur: goal,
                 edge_goal: [[0.0; 4]; EDGES],
                 edge: [[0.0; 4]; EDGES],
@@ -516,6 +545,9 @@ impl Backdrop {
 
         let lagging = self.gpu.as_ref().is_some_and(|g| g.shared.is_none());
         let sound = self.ear.hear(now_us, &self.anim.pulse);
+        self.anim.cover = self.ear.cover();
+        self.anim.cover_first = crate::settings::cover_colours_first();
+        self.anim.pulse.named(self.ear.song());
         let look = self.anim.advance(dt, place, lagging, &sound, busy);
         self.hint = look.hint;
         let (w, h) = (look.w, look.h);
@@ -623,6 +655,7 @@ impl Anim {
     fn take_colours(&mut self, px: &[u8]) {
         if let Some(p) = palette_from_rgba(px) {
             self.goal = blob_colours(&p);
+            self.canvas = swatches(px);
             self.colourless_goal = accent_of(&p).is_none();
         }
         self.edge_goal = edge_colours(px);
@@ -634,7 +667,8 @@ impl Anim {
     fn advance(&mut self, dt: f32, place: &Placement, lagging: bool, sound: &Sound, busy: bool) -> Look {
         self.clock += dt as f64;
         self.pulse.advance(dt, sound, busy);
-        self.wake.advance(dt, if busy { None } else { place.stirring() });
+        self.pulse.tint(dt, (&self.canvas, &self.cover, self.cover_first));
+        self.wake.advance(dt, place.zoom, place.stirring());
         let sec = self.clock;
         let glide = |tau: f32| 1.0 - (-dt / tau).exp();
         self.seed += (self.seed_goal - self.seed) * glide(1.5);
@@ -690,7 +724,8 @@ impl Anim {
         // Drawn for this frame with shared images, it simply follows. Read back, the picture arrives
         // a frame or more late and unevenly while the GPU is busy, so a fast change in it shows as
         // steps: then it goes in slowly.
-        let small_goal = 1.0 - smoothstep(0.05, 0.95, span);
+        // (Half of what it could be: the background stays much the same however far one zooms.)
+        let small_goal = 0.5 * (1.0 - smoothstep(0.05, 0.95, span));
         self.small = if lagging { self.small + (small_goal - self.small) * glide(1.2) } else { small_goal };
         let small = self.small;
         // (With much of the background in view, its light and dark parts come closer together.)
@@ -740,8 +775,8 @@ impl Anim {
                 wander(4.0, 0.2, 1.15) * (1.0 - 0.7 * small),
             ],
             c: [place.size.0 / w as f32, place.size.1 / h as f32, zoom, place.radius / zoom],
-            m: place.to_canvas.0,
-            d: [place.to_canvas.1[0], place.to_canvas.1[1], place.canvas.0 * 0.5, place.canvas.1 * 0.5],
+            m: place.turned(),
+            d: [place.world_at()[0], place.world_at()[1], place.canvas.0 * 0.5, place.canvas.1 * 0.5],
             glow: [1.0 - 0.15 * small, 1.0 + 0.3 * small, hue_a[0], hue_a[1]],
             e: [0.9 - 0.25 * small, hue_b[0], 28.0 * (1.0 + 0.6 * small), hue_b[1]],
             base: lab(shown[BLOBS]),
@@ -749,7 +784,7 @@ impl Anim {
             blob,
             warp,
             edge: self.edge,
-            wake: self.wake.drawn(),
+            wake: self.wake.drawn(|on| std::array::from_fn(|i| (on[i] - place.world_at()[i]) * zoom)),
             sound: bytemuck::Zeroable::zeroed(),
         };
         for (p, c) in u.pal.iter_mut().zip(&shown) {
@@ -984,6 +1019,32 @@ fn palette_from_rgba(px: &[u8]) -> Option<Palette> {
     Some(Palette { colours: centres, weights: counts.map(|c| c / total) })
 }
 
+/// The colours of a picture (premultiplied RGBA8) with how much each covers, none if it is empty. Each as it
+/// really is in the picture: of a group of like colours the strongest that there is some of, not their mean, which is always duller.
+fn swatches(px: &[u8]) -> Vec<sound::Swatch> {
+    let Some(p) = palette_from_rgba(px) else { return Vec::new() };
+    let mut groups: [Vec<[f32; 3]>; 5] = Default::default();
+    for px in px.as_chunks::<4>().0.iter().filter(|p| p[3] >= 64) {
+        let c = oklab([px[0], px[1], px[2]].map(|c| (c as u32 * 255 / px[3] as u32).min(255) as u8));
+        let far = |i: usize| (0..3).map(|j| (p.colours[i][j] - c[j]).powi(2)).sum::<f32>();
+        let near = (0..5).filter(|&i| p.weights[i] > 0.0).min_by(|&a, &b| far(a).total_cmp(&far(b))).expect("painted");
+        groups[near].push(c);
+    }
+    let rich = |c: &[f32; 3]| c[1].hypot(c[2]);
+    groups
+        .into_iter()
+        .zip(p.weights)
+        .zip(p.colours)
+        .filter(|((group, _), _)| !group.is_empty())
+        .map(|((mut group, weight), mean)| {
+            // (A tenth of the way down from the strongest: not a stray pixel. Greys: their mean.)
+            group.sort_by(|a, b| rich(b).total_cmp(&rich(a)));
+            let strongest = group[group.len() / 10];
+            sound::Swatch { lab: if rich(&strongest) > 0.045 { strongest } else { mean }, weight }
+        })
+        .collect()
+}
+
 /// The accent hue: the most colourful colour that covers a noticeable share (None: colourless).
 fn accent_of(p: &Palette) -> Option<(f32, f32)> {
     (0..5)
@@ -1031,7 +1092,12 @@ fn blob_colours(p: &Palette) -> [[f32; 3]; BLOBS + 1] {
         // drawing: its blob comes close to the lightness of what covers most of it, or it shows as a smudge.
         let grey = 1.0 - smoothstep(0.03, 0.12, a.hypot(b));
         let pull = (0.15 + 0.85 * grey) * (1.0 - p.weights[pick].powi(2));
-        *colour = fix([l + (main_l - l) * pull, a, b], shade, turn);
+        // On white paper the background stays about as light: its colours are pastels there, and the
+        // strong ones are left to what the music draws.
+        let airy = smoothstep(0.80, 0.95, main_l);
+        let pull = pull.max(0.72 * airy);
+        let pale = 1.0 - 0.45 * airy;
+        *colour = fix([l + (main_l - l) * pull, a * pale, b * pale], shade, turn);
     }
     let mut base = [0.0; 3];
     for i in 0..5 {
@@ -1160,7 +1226,7 @@ mod tests {
     #[test]
     fn blobs_follow_coverage_yet_keep_an_accent() {
         let red = oklab([220, 30, 40]);
-        let is_red = |c: &[f32; 3]| c[1] > 0.1; // (lightness is pulled, the hue is not)
+        let is_red = |c: &[f32; 3]| c[1] > 0.04; // (a pastel on white paper: lighter and paler, the hue is the same)
         // 10% red on white paper: most blobs paper, at least one red.
         let blobs = blob_colours(&palette_from_rgba(&paper_with_red(10)).expect("painted"));
         let reds = blobs[..BLOBS].iter().filter(|c| is_red(c)).count();
@@ -1168,7 +1234,7 @@ mod tests {
         assert!(red[1] > 0.1);
         // Half red: about half the blobs.
         let blobs = blob_colours(&palette_from_rgba(&paper_with_red(2)).expect("painted"));
-        let reds = blobs[..BLOBS].iter().filter(|c| is_red(c)).count();
+        let reds = blobs[..BLOBS].iter().filter(|c| c[1] > 0.1).count();
         assert!((3..=5).contains(&reds), "{reds} red blobs of {BLOBS}");
         assert!(palette_from_rgba(&[0; 400 * 4]).is_none()); // nothing painted
     }

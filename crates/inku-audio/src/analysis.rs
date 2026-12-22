@@ -2,11 +2,12 @@
 //! and snaps as sudden rises, the loudness of the passage, the harmony and the stereo balance.
 
 use crate::fft::Fft;
-use crate::memory::{Memory, Tempo};
+use crate::memory::Memory;
 use crate::mood::Mood;
 use crate::pitches::Pitches;
 use crate::scope::Scope;
 use crate::space::Space;
+use crate::tempo::Tempo;
 use crate::{BANDS, Sound};
 
 pub(crate) const RATE: u32 = 48_000;
@@ -161,6 +162,8 @@ pub(crate) struct Analyser {
     scope: Scope,
     /// How bright it was over the last half second.
     was_bright: f32,
+    /// How much of it is high up, over the last seconds.
+    edge: f32,
     /// The energy of what the two sides do not share, in this hop so far.
     side_now: f32,
     /// The energy of the last whole hop.
@@ -212,6 +215,7 @@ impl Analyser {
             space: Space::new(),
             scope: Scope::new(),
             was_bright: 0.0,
+            edge: 0.0,
             side_now: 0.0,
             all_hop: 0.0,
             on_note: 0.0,
@@ -267,9 +271,9 @@ impl Analyser {
         let kick = std::mem::take(&mut self.kick_now) / HOP as f32;
         let all = std::mem::take(&mut self.all_now) / HOP as f32;
         // (A kick is most of what sounds as it strikes: the foot of a piano's note is no beat.)
-        let beat = self.beat.look(if kick > KICK_SHARE * all.max(0.5 * self.passage) { kick } else { 0.0 }, 1.7, 0.17, BEAT_GAP);
-        self.tempo.advance(HOP as f32 / RATE as f32, beat.is_some());
-        (self.sound.period, self.sound.steady) = (self.tempo.period, self.tempo.steady);
+        // (Out of near silence a soft one counts; in a bass that goes on, which wobbles, it has to stand out.)
+        let above = if self.lows_before[0] < 0.1 * kick { 1.7 } else { 2.1 };
+        let beat = self.beat.look(if kick > KICK_SHARE * all.max(0.5 * self.passage) { kick } else { 0.0 }, above, 0.17, BEAT_GAP);
         if let Some(force) = beat {
             self.sound.beats += 1;
             self.sound.beat_force = force;
@@ -445,6 +449,13 @@ impl Analyser {
         self.sound.ticks += self.tick.look(high, 1.5, 0.05, TICK_GAP).is_some() as u32;
         let sum = loud.iter().sum::<f32>();
         let heard = sum > FLOOR * BANDS as f32;
+        // (Voices and warm instruments thin out above 1.6 kHz; what is distorted, screams or crashes does not.
+        // In amplitudes: it is there all the time, or it is only hits.)
+        let edge = if heard { loud[10..].iter().sum::<f32>() / sum } else { 0.0 };
+        self.edge += (edge - self.edge) * (1.0 - fade(2.0));
+        self.sound.harsh = crate::ramp(0.10, 0.34, self.edge);
+        self.tempo.advance(&loud, &self.peaks, heard);
+        (self.sound.period, self.sound.steady) = (self.tempo.period, self.tempo.steady);
         // (White noise comes out near 0.56.)
         let rough = if heard { ((logs / bins).exp() / (powers / bins) / 0.5).min(1.0) } else { 0.0 };
         // (A snare or clap: 1.1 to 7 kHz all at once, so their geometric mean: a note is loud in

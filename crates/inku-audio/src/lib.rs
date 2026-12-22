@@ -13,10 +13,13 @@ mod outputs;
 mod pitches;
 mod scope;
 mod space;
+mod tempo;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 #[cfg(any(test, feature = "testing"))]
 mod tour;
+#[cfg(any(test, feature = "testing"))]
+mod songs;
 
 pub use capture::Listener;
 pub use outputs::{Output, outputs};
@@ -131,6 +134,9 @@ pub struct Sound {
     /// Hits of any kind a second, and how insane it all is, 0..1: loud, dense and harsh at once.
     pub rush: f32,
     pub frenzy: f32,
+    /// 0 = warm and round .. 1 = harsh over seconds: distortion, screams and crashes, a hard bright
+    /// upper middle that never rests. Says nothing about loudness or hits.
+    pub harsh: f32,
     /// A gap in the music: it holds its breath.
     pub breath: bool,
     /// The same as `balance` for each pitch range (0 for the lowest: they have no side to speak of).

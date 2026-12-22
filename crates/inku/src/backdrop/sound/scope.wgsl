@@ -3,34 +3,45 @@
 // The light of a thin line `d` px away, for red, green and blue: a bright thread and its glow.
 fn thread(d: f32, split: f32, wide: f32) -> vec3<f32> {
     let x = abs(vec3<f32>(d - split, d, d + split)) / wide;
-    return exp(-x * x) + 0.34 * exp(-x * 0.17);
+    return exp(-x * x) + 0.16 * exp(-x * 0.20);
 }
 
-// The wave now at `x` = 0..255 along it, on a side (0 = left, 1 = right), and how steep it is there.
-fn wave_at(x: f32, side: i32) -> vec2<f32> {
-    let i = i32(floor(x + 0.5));
-    let f = x + 0.5 - floor(x + 0.5);
-    let j = clamp(vec3<i32>(i - 1, i, i + 1), vec3<i32>(0), vec3<i32>(255));
-    let v = vec3<f32>(u.sound.wave[side * 64 + j.x / 4][j.x % 4], u.sound.wave[side * 64 + j.y / 4][j.y % 4], u.sound.wave[side * 64 + j.z / 4][j.z % 4]);
-    return vec2<f32>(dot(v, vec3<f32>(0.5 * (1.0 - f) * (1.0 - f), 0.5 + f * (1.0 - f), 0.5 * f * f)), dot(v, vec3<f32>(f - 1.0, 1.0 - 2.0 * f, f)));
+// How far out the line is at its point `i` = 0..255, on a side (0 = left, 1 = right).
+fn line_at(i: i32, side: i32) -> f32 {
+    let j = clamp(i, 0, 255);
+    // (At rest where its two halves meet.)
+    let x = f32(j) / 255.0;
+    return u.sound.wave[side * 64 + j / 4][j % 4] * smoothstep(0.0, 0.05, x) * smoothstep(1.0, 0.95, x);
 }
 
-// The oscilloscope: one line round the canvas, the right side of the sound on its right, the left
-// on its left. `round`: how many px a radian is here.
+// The main line round the canvas: every pitch at its own place (line.rs), the right side of the
+// sound on its right, the left on its left. `round`: how many px a radian is here.
 fn scope(away: f32, turn: f32, round: f32) -> vec3<f32> {
     let size = u.sound.middle.z;
-    let base = 0.040 * size;
+    let base = 0.036 * size;
     let tall = u.sound.scope.y * size;
     if u.sound.scope.x < 0.004 || abs(away - base) > tall + 0.05 * size {
         return vec3<f32>(0.0);
     }
-    let x = abs(turn) / 3.14159265;
-    // (At rest where its two halves meet.)
-    let ends = smoothstep(0.0, 0.14, x) * smoothstep(1.0, 0.86, x);
-    let w = wave_at(x * 255.0, i32(turn > 0.0)) * ends * tall;
-    let steep = w.y * 255.0 / 3.14159265 / round;
-    let d = (away - base - w.x) / sqrt(1.0 + steep * steep);
-    return u.sound.scope.x * thread(d, 0.0022 * size, 0.0014 * size);
+    // The nearest of the straight pieces from point to point: its corners stay corners.
+    let x = abs(turn) / 3.14159265 * 255.0;
+    let apart = 3.14159265 * round / 255.0; // (px from point to point)
+    let side = i32(turn > 0.0);
+    let reach = clamp(i32(34.0 / apart), 3, 10);
+    let first = i32(floor(x)) - reach;
+    var start = vec2<f32>((f32(first) - x) * apart, line_at(first, side) * tall - (away - base));
+    var near = 1e9;
+    for (var i = first + 1; i <= first + 2 * reach + 1; i++) {
+        let to = vec2<f32>((f32(i) - x) * apart, line_at(i, side) * tall - (away - base));
+        let along = to - start;
+        let foot = start + along * clamp(-dot(start, along) / max(dot(along, along), 1e-6), 0.0, 1.0);
+        near = min(near, dot(foot, foot));
+        start = to;
+    }
+    // (Signed, for its colours to part: outside or inside of it here.)
+    let here = mix(line_at(i32(floor(x)), side), line_at(i32(floor(x)) + 1, side), fract(x)) * tall;
+    let d = sqrt(near) * select(-1.0, 1.0, away - base > here);
+    return u.sound.scope.x * thread(d, 0.0022 * size * u.sound.fire.y, 0.0014 * size);
 }
 
 // The slow part of the sound `ago` samples ago, and how steep it is there.
@@ -52,7 +63,7 @@ fn spiral(away: f32, turn: f32, round: f32) -> vec3<f32> {
     let size = u.sound.middle.z;
     let a_turn = u.sound.turn.y; // (samples)
     let pitch = u.sound.scope.z * size;
-    let start = 0.075 * size;
+    let start = 0.092 * size;
     let since = fract(u.sound.turn.x - turn / 6.2831853); // how long ago the needle was here, in turns
     let at_ = (away - start) / pitch - since;
     var out = vec3<f32>(0.0);
@@ -66,10 +77,10 @@ fn spiral(away: f32, turn: f32, round: f32) -> vec3<f32> {
         let w = groove_at(ago);
         // (How strong it is there, wherever in its swing it is.)
         let strong = min(sqrt(w.x * w.x + 4.0 * w.y * w.y), 1.2);
-        let left = smoothstep(2040.0, 700.0, ago) * smoothstep(0.0, 0.05, turns);
+        let left = mix(1.0, 0.22 + 0.78 * exp(-1.3 * turns), u.sound.turn.w) * exp(-0.7 * turns) * smoothstep(2040.0, 700.0, ago) * smoothstep(0.0, 0.05, turns);
         let steep = 0.42 * pitch * w.y * a_turn / 6.2831853 / round;
         let d = (away - start - pitch * (turns + 0.42 * w.x)) / sqrt(1.0 + steep * steep);
-        out += thread(d, size * (0.0012 + 0.0013 * turns), size * (0.0014 + 0.0005 * turns)) * left * (0.10 + 0.90 * strong) / (1.0 + 0.10 * steep * steep); // (where it is all but upright its lines crowd)
+        out += thread(d, size * (0.0012 + 0.0013 * turns) * u.sound.fire.y, size * 0.0011) * left * strong / (1.0 + 0.10 * steep * steep); // (where it is all but upright its lines crowd)
     }
     return out * u.sound.scope.w;
 }

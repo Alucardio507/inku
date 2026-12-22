@@ -1,4 +1,4 @@
-//! Settings > "React to sound": the switch, and under it the outputs to listen to (in the panel itself: a list that pops up would close the settings).
+//! Settings > "React to sound": the switch, and under it whose colours lead and the outputs to listen to (in the panel itself: a list that pops up would close the settings).
 
 use super::*;
 
@@ -26,6 +26,7 @@ pub(super) fn rows(living_backdrop: &gtk::Switch) -> gtk::Box {
     });
     let more = gtk::Box::new(gtk::Orientation::Vertical, 6);
     more.set_visible(on.is_active());
+    more.append(&colours());
     more.append(&list);
     let shown = more.clone();
     on.connect_active_notify(move |s| {
@@ -38,6 +39,31 @@ pub(super) fn rows(living_backdrop: &gtk::Switch) -> gtk::Box {
     all.append(&more);
     living_backdrop.bind_property("active", &all, "sensitive").sync_create().build();
     all
+}
+
+/// Whose colours come first: the drawing's or the song cover's.
+fn colours() -> gtk::Box {
+    let name = gtk::Label::new(Some("Colours from"));
+    name.set_xalign(0.0);
+    name.set_hexpand(true);
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    row.append(&name);
+    let cover_first = crate::settings::cover_colours_first();
+    let button = |label: &str, tip: &str, on: bool| {
+        let button = gtk::ToggleButton::with_label(label);
+        button.add_css_class("ink-mode");
+        button.set_focusable(false);
+        button.set_tooltip_text(Some(tip));
+        button.set_active(on);
+        button
+    };
+    let canvas = button("Canvas", "The drawing's colours; the song cover's where the drawing has none", !cover_first);
+    let cover = button("Cover", "The colours of the cover of what is playing (from the desktop's media controls); the drawing's where there is none", cover_first);
+    cover.set_group(Some(&canvas));
+    cover.connect_toggled(|b| crate::settings::set_cover_colours_first(b.is_active()));
+    row.append(&canvas);
+    row.append(&cover);
+    row
 }
 
 /// One button per output, "Automatic" first. An output chosen earlier that is gone stays listed.

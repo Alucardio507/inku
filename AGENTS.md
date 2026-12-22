@@ -30,18 +30,25 @@ app/mod.rs ~850L The application: its window and wiring (`build_ui`), the file s
 app/pacing.rs ~400L Frame pacing: as many frames as the work allows, up to the display's
 app/size_card.rs ~700L The size card, inside the window: pick a new canvas's width, height
 app/window.rs ~150L Window helpers: fullscreen, refresh rate, the title bar's north arrow
-backdrop/mod.rs ~1200L The living background behind the canvas: soft blobs in the drawing's
+backdrop/mod.rs ~1300L The living background behind the canvas: soft blobs in the drawing's
 backdrop/passes.rs ~150L The background's shader passes
 backdrop/show.rs ~250L What the background does with a sound, without a window: pictures
-backdrop/sound/feel.rs ~200L The mood of the background: what changes over seconds and minutes
-backdrop/sound/mod.rs ~850L The background moving to what the computer plays (Settings > "React
+backdrop/sound/colours.rs ~250L Which colours the sound is drawn in: few, and each just
+backdrop/sound/cover.rs ~200L The colours of what is playing: the picture of the song or album
+backdrop/sound/feel.rs ~50L The mood of the background: what changes over seconds and minutes
+backdrop/sound/life.rs ~150L Cells that live and die by the beat: Conway's game of life
+backdrop/sound/line.rs ~200L The main line round the canvas (drawn by `scope` in scope.wgsl): all
+backdrop/sound/living.rs ~150L What lives in the background when its own sound is heard (`turns` says
+backdrop/sound/mod.rs ~900L The background moving to what the computer plays (Settings > "React
 backdrop/sound/notes.rs ~100L Notes that last (notes.wgsl)
 backdrop/sound/rings.rs ~200L The rings the canvas lets go of, one for each hit, the moment
 backdrop/sound/running.rs ~150L How the background's listening really goes, for whoever works
 backdrop/sound/scenes.rs ~350L The scenes: the shapes the sheet of glass takes (drawn by scenes.wgsl)
-backdrop/sound/scope.rs ~100L The sound's own shape (scope.wgsl): the oscilloscope line round
-backdrop/sound/song.rs ~250L What sets one song apart from another: its portrait
-backdrop/wake.rs ~100L The pointer's wake: the living background is a liquid, and a pointer
+backdrop/sound/scope.rs ~100L The sound's own shape (scope.wgsl): the main line round the canvas
+backdrop/sound/song.rs ~400L What sets one song apart from another: its portrait
+backdrop/sound/temper.rs ~100L The song's temper: what tells a chill song from an angry one, however
+backdrop/sound/turns.rs ~250L Which effects there are beside what the canvas itself gives off (the
+backdrop/wake.rs ~350L The pointer's wake: the living background is a liquid, and a pointer
 bench/drive.rs ~1000L Driving a scenario frame by frame: the drawing it starts from, each
 bench/env.rs ~350L The machine and its environment: the settings a run is pinned to, where
 bench/mod.rs ~700L Scripted benchmark: drives the real canvas on the real frame clock
@@ -87,7 +94,7 @@ dock/layers.rs ~800L The layers popover: a row per layer (preview, name, visibil
 dock/layout.rs ~400L Where the dock sits and how it shows: its rectangle at an edge, how far
 dock/mod.rs ~450L The tool dock: a small panel at one edge of the window that stays out
 dock/panel.rs ~950L The dock's panel: its controls (tool, size, opacity, colour), wiring
-dock/sound.rs ~100L Settings > "React to sound": the switch, and under it the outputs
+dock/sound.rs ~100L Settings > "React to sound": the switch, and under it whose colours
 effects_ui/fields.rs ~400L The effect bar's settings: one widget per setting (`Field`), built
 effects_ui/layout.rs ~150L Where the settings sit in the bar: the spots they keep, the cell width
 effects_ui/mod.rs ~550L The effect bar: where an effect's settings are set, over the canvas
@@ -101,19 +108,21 @@ settings.rs ~550L Small, versioned user preferences for inku
 thumb.rs ~250L Small thumbnails drawn by GSK on the GPU (the dock's navigator
 transform.rs ~200L The transform tool (Ctrl+T): move and scale the selection, or the whole
 ### inku-audio (crates/inku-audio/src/): What the computer is playing, as numbers a picture can follow: listening to an audio output (PipeWire) and its loudness by pitch, beats and stereo balance. Uses inku-diag
-analysis.rs ~650L From samples to `Sound`: loudness by pitch range against how loud
+analysis.rs ~700L From samples to `Sound`: loudness by pitch range against how loud
 capture.rs ~200L Listening: PipeWire's own `pw-record`, run as a child whose samples
 demo.rs ~50L A made-up beat (120 a minute: kick, snare, bass with a long low note
 fft.rs ~50L A small radix-2 FFT: one size, its tables made once
 lib.rs ~150L What the computer is playing, as numbers a picture can follow
-memory.rs ~250L What came before: the parts of a song (recognised when they come back
+memory.rs ~150L What came before: the parts of a song (recognised when they come back
 mood.rs ~350L How the music feels rather than what strikes in it: its scale, major
 outputs.rs ~50L The audio outputs there are to choose from, as PipeWire lists them
 pitches.rs ~100L The sound by finer pitch steps: each pitch range of `Sound::bands`
-scope.rs ~100L The sound's own shape: a stretch of it that stands still from look
+scope.rs ~150L The sound's own shape: a stretch of it that stands still from look
+songs.rs ~200L Made-up songs, every one of them mastered loud, from a drone
 space.rs ~300L The room the music is in: how wide each pitch range is between the two
+tempo.rs ~100L The tempo: how the last seconds repeat
 testing.rs ~50L For tests in the crates above (the `testing` feature): sound worked out
-tour.rs ~300L A minute of made-up music that tries out everything `Sound` tells
+tour.rs ~450L A minute and a half of made-up music that tries out everything `Sound`
 ### inku-brush (crates/inku-brush/src/): Brushes: everything between a pen sample and the pixels it changes (dynamics, the path, tips, presets, the ink and wet engines on the GPU), and the tools as data. Uses inku-core, inku-diag, inku-doc, inku-gpu
 blend.rs ~200L The pixel maths of the brush engines: blend modes, the alpha lock
 dynamics.rs ~500L Brush dynamics: what the pen does (sensors) shaping what the brush does

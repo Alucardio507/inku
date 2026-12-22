@@ -271,6 +271,7 @@ pub(crate) struct State {
     /// The mouse pointer is locked where a resize began (Wayland), so it is still there after it.
     pointer_lock: Option<crate::pointer_lock::PointerLock>,
     button: u32, // button that started the current Draw/Pan
+    presses: u32, // presses so far that did something to the picture (not the view): the living background counts them
     space: bool,
     pan_anchor: (f64, f64), // canvas point that was under the pointer when the pan began
     /// What a `Mode::Pan` drag does to the view: move it, zoom it or roll it.
@@ -368,6 +369,7 @@ impl State {
             resize: None,
             pointer_lock: None,
             button: 0,
+            presses: 0,
             space: false,
             pan_anchor: (0.0, 0.0),
             view_drag: ViewDrag::Move,

@@ -293,6 +293,15 @@ pub fn set_sound_source(output: Option<&str>) {
     set_value("app.sound_source".into(), output.filter(|o| !o.is_empty() && !o.contains(['\n', '\r'])).map(str::to_string));
 }
 
+/// The background's colours while it moves to sound: the song's cover before the drawing (off: the other way round).
+pub fn cover_colours_first() -> bool {
+    with_store(|s| parse_bool(s.get("app.cover_colours_first"), false))
+}
+
+pub fn set_cover_colours_first(enabled: bool) {
+    set_value("app.cover_colours_first".into(), enabled.then(|| "true".to_string()));
+}
+
 pub fn show_version_in_title() -> bool {
     with_store(|s| parse_bool(s.get("app.show_version_in_title"), false))
 }

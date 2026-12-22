@@ -2,6 +2,7 @@
 
 pub use crate::tour::{Hit, PASSAGES, Tour, counted, judged, tour};
 
+pub use crate::songs::{KINDS, Kind, song};
 use crate::Sound;
 use crate::analysis::{Analyser, HOP, RATE};
 

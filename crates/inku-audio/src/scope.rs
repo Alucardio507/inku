@@ -7,6 +7,10 @@ use crate::{GROOVE_A_LOOK, GROOVE_HZ, Sound};
 /// Points of a wave, and frames to a point.
 const POINTS: usize = 256;
 const STEP: usize = 4;
+/// How far back a stretch that fits is looked for (points: 5 ms), and how much worse the newest may
+/// fit than the oldest of them.
+const BACK: usize = POINTS / 4;
+const NEWER: f32 = 0.8;
 /// Everything above this is taken out of the slow part (Hz).
 const SLOW: f32 = 100.0;
 const _: () = assert!(HOP / GROOVE_A_LOOK == (RATE as f32 / GROOVE_HZ) as usize);
@@ -43,14 +47,20 @@ impl Scope {
     /// Once a hop. `frame(i)`: the frame `i` before the newest.
     pub(crate) fn look(&mut self, frame: impl Fn(usize) -> (f32, f32), sound: &mut Sound) {
         sound.looks = sound.looks.wrapping_add(1);
-        // The newest stretch that looks most like the last one.
+        // The stretch that looks most like the last one, a new one rather than an old one: what is
+        // struck now is to be seen now.
         let point = |i: usize| {
             let (l, r) = (0..STEP).map(|k| frame((2 * POINTS - 1 - i) * STEP + k)).fold((0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
             (l / STEP as f32, r / STEP as f32)
         };
         let all: Vec<(f32, f32)> = (0..2 * POINTS).map(point).collect();
         let like = |from: usize| (0..POINTS).step_by(3).map(|i| self.last[i] * (all[from + i].0 + all[from + i].1)).sum::<f32>();
-        let from = (0..=POINTS).max_by(|&a, &b| like(a).total_cmp(&like(b))).expect("some");
+        let known = self.last.iter().step_by(3).map(|v| v * v).sum::<f32>();
+        let size = |from: usize| (0..POINTS).step_by(3).map(|i| (all[from + i].0 + all[from + i].1).powi(2)).sum::<f32>();
+        let fit = |from: usize| like(from) / (known * size(from)).sqrt().max(1e-9) + NEWER * (from + BACK - POINTS) as f32 / BACK as f32;
+        let fits: Vec<f32> = (POINTS - BACK..=POINTS).map(fit).collect();
+        // (Of two as good the newer one.)
+        let from = POINTS - BACK + (0..=BACK).max_by(|&a, &b| fits[a].total_cmp(&fits[b])).expect("some");
         let now = &all[from..from + POINTS];
         let top = now.iter().fold(0.0f32, |a, v| a.max(v.0.abs()).max(v.1.abs()));
         self.top = (self.top * fade(3.0)).max(top);
@@ -92,6 +102,19 @@ mod tests {
         // (Each side by itself.)
         let most = |w: &[[f32; 32]; 8]| w.as_flattened().iter().fold(0.0f32, |a, b| a.max(b.abs()));
         assert!(most(&x[0]) > 0.95 && (most(&x[1]) - 0.5).abs() < 0.05);
+    }
+
+    /// A sudden sound is in the wave at the very next look.
+    #[test]
+    fn a_hit_is_seen_at_once() {
+        let mut a = Analyser::new();
+        let hum = |i: usize| (i as f32 * 200.0 / RATE as f32 * TAU).sin() * 0.05;
+        let before = a.push((0..RATE as usize).map(|i| (hum(i), hum(i)))).unwrap().wave;
+        let bang = |i: usize| hum(i) + 0.6 * (i as f32 * 900.0 / RATE as f32 * TAU).sin();
+        let after = a.push((0..HOP * 3 / 2).map(|i| (bang(i), bang(i)))).unwrap().wave;
+        let most = |w: &[[f32; 32]; 8]| w.as_flattened().iter().fold(0.0f32, |a, b| a.max(b.abs()));
+        let steep = |w: &[[f32; 32]; 8]| w.as_flattened().windows(2).map(|w| (w[0] - w[1]).abs()).sum::<f32>();
+        assert!(most(&after[0]) > 0.9 && steep(&after[0]) > 1.3 * steep(&before[0]), "{} {}", steep(&after[0]), steep(&before[0]));
     }
 
     #[test]

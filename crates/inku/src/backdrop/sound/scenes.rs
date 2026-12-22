@@ -53,7 +53,6 @@ pub(super) struct Scenes {
     /// How far each has come in, 0..1, evenly in time; how much it is then shown as.
     way: [f32; SCENES],
     shown: [f32; SCENES],
-    tired: [f32; SCENES],
     on: Scene,
     since: f32,
     beside: Option<Scene>,
@@ -76,6 +75,8 @@ pub(super) struct Scenes {
     busy: f32,
     rough: f32,
     beats: u32,
+    /// How energetic the song is (`Song::fire`).
+    fire: f32,
     /// Since it began to play, and for how long it has been silent (s).
     playing: f32,
     silent: f32,
@@ -89,7 +90,6 @@ impl Scenes {
         Scenes {
             way: [0.0; SCENES],
             shown: [0.0; SCENES],
-            tired: [0.0; SCENES],
             on: Stream,
             since: 0.0,
             beside: None,
@@ -109,6 +109,7 @@ impl Scenes {
             busy: 0.0,
             rough: 0.0,
             beats: 0,
+            fire: 0.0,
             playing: 0.0,
             silent: 0.0,
             #[cfg(test)]
@@ -124,7 +125,8 @@ impl Scenes {
             Reeds => self.beating * (0.45 + 0.27 * self.loud) + 0.08 * self.busy,
             Aurora => still * (0.42 + 0.7 * self.wide - 0.5 * self.clear),
             Drops => (0.35 + 0.5 * still) * self.deep + 0.1 * still,
-            Bloom => self.beating * self.loud * self.full * (0.68 + 1.2 * self.wide),
+            // (Loud and full is not enough: a chill song mastered loud is no climax.)
+            Bloom => self.beating * self.loud * self.full * (0.68 + 1.2 * self.wide) * (0.35 + 0.65 * super::smoothstep(0.25, 0.55, self.fire)),
         }
     }
 
@@ -149,7 +151,8 @@ impl Scenes {
         self.beats = sound.beats;
     }
 
-    pub(super) fn advance(&mut self, dt: f32, sound: &Sound) {
+    pub(super) fn advance(&mut self, dt: f32, sound: &Sound, fire: f32) {
+        self.fire = fire;
         let playing = sound.volume > 0.02;
         (self.playing, self.silent) = if playing { (self.playing + dt, 0.0) } else { (self.playing, self.silent + dt) };
         if self.silent > 1.5 {
@@ -157,7 +160,7 @@ impl Scenes {
         }
         // (Kept as beats a second while listening, 0..1 for the rest.)
         self.listen(dt, sound);
-        let beats = if sound.drops != self.drops { 2.0 } else { self.beating };
+        let beats = if sound.drops != self.drops && fire > 0.3 { 2.0 } else { self.beating };
         self.beating = super::smoothstep(0.7, 1.9, beats);
         self.direct(dt, sound, playing);
         self.beating = beats;
@@ -166,15 +169,11 @@ impl Scenes {
     fn direct(&mut self, dt: f32, sound: &Sound, playing: bool) {
         self.since += dt;
         self.beside_since += dt;
-        // (It tires over a minute or two: of two that suit, the other gets its turn.)
-        for (i, t) in self.tired.iter_mut().enumerate() {
-            let (goal, tau) = if playing && self.on as usize == i { (0.3, 90.0) } else { (0.0, 60.0) };
-            ease(t, goal, dt, tau);
-        }
         // (First it listens to what the new part is like.)
         self.due = self.due.map(|t| t + dt).or((sound.changes != self.changes).then_some(0.0));
         self.changes = sound.changes;
-        let dropped = sound.drops != self.drops;
+        // (In a chill song the bass coming back is no climax: nothing turns at once.)
+        let dropped = sound.drops != self.drops && self.fire > 0.3;
         self.drops = sound.drops;
         if dropped {
             // (It is known what comes now: the beat, loud and full.)
@@ -182,7 +181,8 @@ impl Scenes {
         }
         let slot = sound.part as usize % PARTS;
         let known = self.of_part[slot].filter(|(part, _)| *part == sound.part && sound.known).map(|(_, scene)| scene);
-        let score = |scene: Scene| self.suits(scene) - self.tired[scene as usize];
+        // (By the music and nothing else: the same music gets the same scene.)
+        let score = |scene: Scene| self.suits(scene);
         let best = ALL.into_iter().max_by(|&a, &b| score(a).total_cmp(&score(b))).expect("some");
         let gain = score(best) - score(self.on);
         let better = if gain > 0.2 { self.better + dt } else { 0.0 };
@@ -278,10 +278,10 @@ impl Scenes {
         self.shown[i]
     }
 
-    /// For the shader: how much of each; last of all `hard` and `own`.
-    pub(super) fn drawn(&self, hard: f32, own: f32) -> [[f32; 4]; 2] {
+    /// For the shader: how much of each; then `hard`.
+    pub(super) fn drawn(&self, hard: f32) -> [[f32; 4]; 2] {
         let s = &self.shown;
-        [[s[0], s[1], s[2], s[3]], [s[4], 0.0, hard, own]]
+        [[s[0], s[1], s[2], s[3]], [s[4], 0.0, hard, 0.0]]
     }
 }
 
@@ -293,7 +293,7 @@ mod tests {
     fn play(s: &mut Scenes, seconds: f32, beats: f32, sound: &Sound) -> u32 {
         let (from, mut on, mut turns) = (s.beats, s.on, 0);
         for i in 0..(seconds * 100.0) as u32 {
-            s.advance(0.01, &Sound { beats: from + (i as f32 * 0.01 * beats) as u32, ..*sound });
+            s.advance(0.01, &Sound { beats: from + (i as f32 * 0.01 * beats) as u32, ..*sound }, 0.7);
             turns += (s.on != on) as u32;
             on = s.on;
         }
@@ -339,7 +339,7 @@ mod tests {
         play(&mut s, 20.0, 0.0, &tune());
         for i in 0..2000 {
             let before = s.shown;
-            s.advance(0.01, &Sound { beats: i / 50, ..full() });
+            s.advance(0.01, &Sound { beats: i / 50, ..full() }, 0.7);
             let most = before.iter().zip(&s.shown).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
             assert!(most < 0.012, "{most}");
         }

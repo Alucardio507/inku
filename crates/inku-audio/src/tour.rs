@@ -1,4 +1,4 @@
-//! A minute of made-up music that tries out everything `Sound` tells apart, one thing after the
+//! A minute and a half of made-up music that tries out everything `Sound` tells apart, one thing after the
 //! other, with a list of what really happens when: to measure what is heard, and how soon.
 //! (The `testing` feature.)
 
@@ -14,7 +14,7 @@ pub enum Hit {
 }
 
 /// What a passage is there for: its name, when it begins (s).
-pub const PASSAGES: [(&str, f32); 10] = [
+pub const PASSAGES: [(&str, f32); 14] = [
     ("bells, dry", 0.0),
     ("beat", 6.0),
     ("groove", 14.0),
@@ -24,7 +24,11 @@ pub const PASSAGES: [(&str, f32); 10] = [
     ("plucks with an echo of 0.28 s", 46.0),
     ("slow, in a hall", 52.0),
     ("silence", 59.0),
-    ("end", 62.0),
+    ("doom: very slow and heavy", 62.0),
+    ("blast: as violent as it gets", 72.0),
+    ("stabs and gaps", 82.0),
+    ("lullaby", 88.0),
+    ("end", 97.0),
 ];
 
 pub struct Tour {
@@ -34,25 +38,25 @@ pub struct Tour {
     pub hits: Vec<(f32, Hit)>,
 }
 
-struct Desk {
-    dry: Vec<(f32, f32)>,
-    echoed: Vec<(f32, f32)>,
-    hall: Vec<(f32, f32)>,
-    hits: Vec<(f32, Hit)>,
-    seed: u32,
+pub(crate) struct Desk {
+    pub(crate) dry: Vec<(f32, f32)>,
+    pub(crate) echoed: Vec<(f32, f32)>,
+    pub(crate) hall: Vec<(f32, f32)>,
+    pub(crate) hits: Vec<(f32, Hit)>,
+    pub(crate) seed: u32,
 }
 
 const BEAT: f32 = 0.5;
 /// A minor, F, C, G: three notes each, as semitones from A4.
-const CHORDS: [[f32; 3]; 4] = [[-12.0, -9.0, -5.0], [-16.0, -12.0, -9.0], [-21.0, -17.0, -14.0], [-14.0, -10.0, -7.0]];
-const TUNE: [f32; 8] = [7.0, 5.0, 3.0, 7.0, 10.0, 8.0, 7.0, 3.0];
+pub(crate) const CHORDS: [[f32; 3]; 4] = [[-12.0, -9.0, -5.0], [-16.0, -12.0, -9.0], [-21.0, -17.0, -14.0], [-14.0, -10.0, -7.0]];
+pub(crate) const TUNE: [f32; 8] = [7.0, 5.0, 3.0, 7.0, 10.0, 8.0, 7.0, 3.0];
 
 fn hz(semitones: f32) -> f32 {
     440.0 * (semitones / 12.0).exp2()
 }
 
 /// Adds `seconds` of `sound` (by its own time) at `at`, `pan` -1 (left) .. 1.
-fn add(to: &mut [(f32, f32)], at: f32, seconds: f32, pan: f32, mut sound: impl FnMut(f32) -> f32) {
+pub(crate) fn add(to: &mut [(f32, f32)], at: f32, seconds: f32, pan: f32, mut sound: impl FnMut(f32) -> f32) {
     let from = (at * RATE as f32) as usize;
     let many = (seconds * RATE as f32) as usize;
     for (i, (l, r)) in to.iter_mut().skip(from).take(many).enumerate() {
@@ -62,12 +66,12 @@ fn add(to: &mut [(f32, f32)], at: f32, seconds: f32, pan: f32, mut sound: impl F
     }
 }
 
-fn pluck(note: f32, fades: f32) -> impl Fn(f32) -> f32 {
+pub(crate) fn pluck(note: f32, fades: f32) -> impl Fn(f32) -> f32 {
     move |t| (1..6).map(|k| (TAU * hz(note) * k as f32 * t).sin() * (-t * (fades + k as f32)).exp() / k as f32).sum::<f32>() * (t * 400.0).min(1.0)
 }
 
 impl Desk {
-    fn noise(&mut self) -> impl FnMut() -> f32 + use<> {
+    pub(crate) fn noise(&mut self) -> impl FnMut() -> f32 + use<> {
         self.seed = self.seed.wrapping_add(77_777);
         let mut seed = self.seed;
         move || {
@@ -76,18 +80,18 @@ impl Desk {
         }
     }
 
-    fn kick(&mut self, at: f32) {
+    pub(crate) fn kick(&mut self, at: f32) {
         self.hits.push((at, Hit::Kick));
         add(&mut self.dry, at, 0.4, 0.0, |t| (TAU * (48.0 * t + 6.0 * (1.0 - (-t * 30.0).exp()))).sin() * (-t * 11.0).exp() * 0.6);
     }
 
-    fn snare(&mut self, at: f32) {
+    pub(crate) fn snare(&mut self, at: f32) {
         self.hits.push((at, Hit::Snare));
         let mut noise = self.noise();
         add(&mut self.dry, at, 0.25, 0.0, |t| (noise() * 0.22 + (TAU * 190.0 * t).sin() * 0.12) * (-t * 20.0).exp());
     }
 
-    fn hat(&mut self, at: f32, pan: f32) {
+    pub(crate) fn hat(&mut self, at: f32, pan: f32) {
         self.hits.push((at, Hit::Hat));
         let (mut noise, mut last) = (self.noise(), 0.0);
         add(&mut self.dry, at, 0.07, pan, |t| {
@@ -97,11 +101,11 @@ impl Desk {
         });
     }
 
-    fn bass(&mut self, at: f32, seconds: f32, note: f32) {
+    pub(crate) fn bass(&mut self, at: f32, seconds: f32, note: f32) {
         add(&mut self.dry, at, seconds, 0.0, |t| ((TAU * hz(note) * t).sin() + 0.3 * (TAU * hz(note) * 2.0 * t).sin()) * 0.16 * (t * 60.0).min(1.0) * ((seconds - t) * 25.0).clamp(0.0, 1.0));
     }
 
-    fn pad(&mut self, at: f32, seconds: f32, chord: [f32; 3], loud: f32, pan: impl Fn(f32) -> f32) {
+    pub(crate) fn pad(&mut self, at: f32, seconds: f32, chord: [f32; 3], loud: f32, pan: impl Fn(f32) -> f32) {
         for (i, note) in chord.into_iter().enumerate() {
             for (side, detuned) in [(-1.0, -0.06), (1.0, 0.07)] {
                 let shape = |t: f32| (t * 2.0).min(1.0) * ((seconds - t) * 2.0).clamp(0.0, 1.0);
@@ -111,6 +115,14 @@ impl Desk {
                 });
             }
         }
+    }
+
+    /// A distorted guitar's fifth: `hard` = how much it is overdriven.
+    pub(crate) fn growl(&mut self, at: f32, seconds: f32, note: f32, loud: f32, hard: f32) {
+        add(&mut self.dry, at, seconds, 0.0, |t| {
+            let of = |note: f32| (hz(note) * t).fract() * 2.0 - 1.0;
+            ((of(note) + of(note + 7.02) + 0.7 * of(note + 12.03)) * hard).tanh() * loud * (t * 300.0).min(1.0) * ((seconds - t) * 60.0).clamp(0.0, 1.0)
+        });
     }
 
     fn drums(&mut self, from: f32, to: f32, snares: bool) {
@@ -123,6 +135,72 @@ impl Desk {
             self.hat(at + 0.5 * BEAT, if i % 2 == 0 { -0.5 } else { 0.5 });
         }
     }
+}
+
+/// Ways to keep time, for `rhythm`.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Style {
+    /// A kick on every beat.
+    Four,
+    Rock,
+    /// Kicks off the beat more often than on it.
+    Break,
+    /// The snare on every fourth beat only, quick hats.
+    Half,
+    /// Plucked notes alone.
+    Plucks,
+    Ballad,
+}
+
+/// `seconds` of music in one style at `bpm`.
+#[cfg(test)]
+pub fn rhythm(style: Style, bpm: f32, seconds: f32) -> Vec<(f32, f32)> {
+    gliding(style, bpm, bpm, seconds)
+}
+
+/// The same, its tempo going evenly from one to another.
+#[cfg(test)]
+pub fn gliding(style: Style, bpm: f32, to: f32, seconds: f32) -> Vec<(f32, f32)> {
+    let long = (seconds * RATE as f32) as usize;
+    let mut d = Desk { dry: vec![(0.0, 0.0); long], echoed: Vec::new(), hall: Vec::new(), hits: Vec::new(), seed: 7 };
+    // By sixteenths of a bar.
+    let (kicks, snares, hats): (&[usize], &[usize], usize) = match style {
+        Style::Four => (&[0, 4, 8, 12], &[4, 12], 4),
+        Style::Rock => (&[0, 8, 10], &[4, 12], 2),
+        Style::Break => (&[0, 2, 10, 11], &[4, 7, 9, 12, 15], 2),
+        Style::Half => (&[0, 6, 14], &[8], 1),
+        Style::Plucks => (&[], &[], 16),
+        Style::Ballad => (&[0, 10], &[4, 12], 4),
+    };
+    let mut next = 0.0;
+    for i in 0.. {
+        let (at, here) = (next, i % 16);
+        let step = 15.0 / (bpm + (to - bpm) * at / seconds);
+        next += step;
+        if next > seconds {
+            break;
+        }
+        if kicks.contains(&here) {
+            d.kick(at);
+        }
+        if snares.contains(&here) {
+            d.snare(at);
+        }
+        if style != Style::Plucks && here % hats == if hats == 4 { 2 } else { 0 } {
+            d.hat(at, 0.3);
+        }
+        if here % if style == Style::Ballad { 4 } else { 2 } == 0 {
+            let chord = CHORDS[(i / 16) % 4];
+            let loud = if here % 4 == 0 { 0.09 } else { 0.05 };
+            let note = chord[(here / 2) % 3] + if here % 4 == 0 { 0.0 } else { 12.0 };
+            add(&mut d.dry, at, 0.5, 0.0, |t| pluck(note, 5.0)(t) * loud);
+        }
+        if here % 8 == 0 && style != Style::Plucks {
+            d.bass(at, 6.0 * step, CHORDS[(i / 16) % 4][0] - 24.0);
+        }
+    }
+    d.dry
 }
 
 pub fn tour() -> Tour {
@@ -189,6 +267,46 @@ pub fn tour() -> Tour {
             add(&mut d.hall, at, 1.2, pan, |t| pluck(note, 3.0)(t) * 0.07);
         }
     }
+    let mut hall = d.noise();
+    // Doom, 56 beats a minute: a wall of distorted fifths, a huge kick and snare.
+    for i in 0..9 {
+        let at = 62.2 + i as f32 * 60.0 / 56.0;
+        if i % 2 == 0 {
+            d.kick(at);
+            d.growl(at, 2.0, [-29.0, -28.0, -24.0, -30.0, -29.0][i / 2], 0.30, 6.0);
+        } else {
+            d.snare(at);
+        }
+    }
+    // A blast, 180 a minute: kicks, snares between them, a riff in sixteenths, screams, crashes.
+    for i in 0..120 {
+        let at = 72.0 + i as f32 / 12.0;
+        if i % 4 == 0 {
+            d.kick(at);
+        }
+        if i % 4 == 2 {
+            d.snare(at);
+        }
+        d.growl(at, 0.075, [-17.0, -17.0, -5.0, -17.0, -16.0, -17.0, -11.0, -10.0][i % 8], 0.26, 12.0);
+        if i % 16 == 0 {
+            let mut noise = d.noise();
+            add(&mut d.dry, at, 1.2, if i % 32 == 0 { -0.6 } else { 0.6 }, |t| noise() * 0.16 * (-t * 4.0).exp());
+        }
+        if i % 24 == 12 {
+            add(&mut d.dry, at, 0.8, 0.3, |t| ((TAU * (900.0 * t + 700.0 * t * t)).sin() * 6.0).tanh() * 0.10 * ((0.8 - t) * 8.0).min(1.0));
+        }
+    }
+    // Stabs: everything at once, then nothing at all.
+    for (i, at) in [82.0, 82.75, 83.0, 84.0, 84.25, 84.5, 85.5, 86.5, 86.625, 86.75].into_iter().enumerate() {
+        d.kick(at);
+        d.growl(at, 0.16, [-17.0, -14.0, -10.0][i % 3], 0.35, 14.0);
+        d.growl(at, 0.16, [7.0, 10.0, 14.0][i % 3], 0.10, 4.0);
+    }
+    // A lullaby, 66 a minute, hardly there.
+    for i in 0..9 {
+        let at = 88.3 + i as f32 * 60.0 / 66.0;
+        add(&mut d.hall, at, 1.4, if i % 2 == 0 { -0.3 } else { 0.3 }, |t| pluck(TUNE[i % 8], 1.5)(t) * 0.035 * ((1.4 - t) * 5.0).min(1.0));
+    }
     // The echo goes from side to side, half as loud each time.
     let after = (0.28 * RATE as f32) as usize;
     for i in after..long {
@@ -196,11 +314,10 @@ pub fn tour() -> Tour {
         d.echoed[i] = (d.echoed[i].0 + 0.55 * r, d.echoed[i].1 + 0.55 * l);
     }
     // The hall: reflections thinning out over two seconds, others on the left than on the right.
-    let mut noise = d.noise();
     let taps: Vec<(usize, f32, f32)> = (0..420)
         .map(|i| {
             let t = 0.012 + 1.9 * (i as f32 / 420.0).powf(1.3);
-            ((t * RATE as f32) as usize + (noise().abs() * 200.0) as usize, noise() * 0.22 * (-3.0 * t).exp(), noise() * 0.22 * (-3.0 * t).exp())
+            ((t * RATE as f32) as usize + (hall().abs() * 200.0) as usize, hall() * 0.22 * (-3.0 * t).exp(), hall() * 0.22 * (-3.0 * t).exp())
         })
         .collect();
     let mut frames = d.dry;
@@ -215,8 +332,9 @@ pub fn tour() -> Tour {
         *f = (f.0 + d.echoed[at].0 + l, f.1 + d.echoed[at].1 + r);
     }
     let silent = (59.0 * RATE as f32) as usize;
+    let again = (62.0 * RATE as f32) as usize;
     let fades = RATE as usize / 2;
-    for (i, f) in frames.iter_mut().enumerate().skip(silent - fades) {
+    for (i, f) in frames.iter_mut().enumerate().take(again).skip(silent - fades) {
         let much = (silent.saturating_sub(i)) as f32 / fades as f32;
         *f = (f.0 * much, f.1 * much);
     }
@@ -227,8 +345,9 @@ pub fn tour() -> Tour {
 /// One line per kind of hit: how many there were, were heard, were heard for nothing, and how
 /// long after the hit (ms, the middle one and the slowest tenth). `heard`: when each was counted (s).
 pub fn judged(tour: &Tour, heard: &[(f32, Hit)], hit: Hit) -> (usize, usize, usize, f32, f32) {
-    // (Notes between 34 and 46 s are part of everything else: not counted for or against.)
-    let counts = |t: f32| hit != Hit::Note || !(5.9..46.0).contains(&t);
+    // (Notes among everything else, and hits in the violent parts, where a riff is all hits, are
+    // not counted for or against.)
+    let counts = |t: f32| t < 62.0 && (hit != Hit::Note || !(5.9..46.0).contains(&t));
     let real: Vec<f32> = tour.hits.iter().filter(|(t, h)| *h == hit && counts(*t)).map(|h| h.0).collect();
     let mut got: Vec<f32> = heard.iter().filter(|(t, h)| *h == hit && counts(*t)).map(|h| h.0).collect();
     let mut late = Vec::new();
@@ -259,6 +378,61 @@ pub fn counted(heard: &[crate::Sound]) -> Vec<(f32, Hit)> {
 mod tests {
     use super::*;
     use crate::testing::{EVERY, heard};
+
+    /// How long the right tempo was not known (share of the time from the fifth second on), and what
+    /// was heard at the end (beats a minute). `octaves`: twice or half as fast is right too.
+    fn tempo_missed(sounds: &[crate::Sound], bpm: f32, octaves: bool) -> (f32, f32) {
+        let right = |now: f32| [1.0, 0.5, 2.0].iter().take(if octaves { 3 } else { 1 }).any(|x| (now / bpm / x - 1.0).abs() < 0.04);
+        let of = |s: &crate::Sound| 60.0 / s.period;
+        let after: Vec<bool> = sounds.iter().enumerate().map(|(i, s)| (i as f32 * EVERY as f32, s)).filter(|(t, _)| *t > 5.0).map(|(_, s)| !right(of(s)) || s.steady < 0.3).collect();
+        (after.iter().filter(|m| **m).count() as f32 / after.len() as f32, of(sounds.last().expect("some")))
+    }
+
+    /// Run with `--nocapture` for the table.
+    #[test]
+    fn the_tempo_is_heard_in_every_style() {
+        let styles = [Style::Four, Style::Rock, Style::Break, Style::Half, Style::Plucks, Style::Ballad];
+        let tempos = [66.0, 84.0, 100.0, 123.0, 140.0, 172.0];
+        let lines: Vec<[[(f32, f32); 2]; 6]> = std::thread::scope(|on| {
+            let all: Vec<_> = styles.iter().map(|&style| on.spawn(move || tempos.map(|bpm| {
+                let sounds = heard(rhythm(style, bpm, 13.0));
+                [false, true].map(|octaves| tempo_missed(&sounds, bpm, octaves))
+            }))).collect();
+            all.into_iter().map(|t| t.join().expect("heard")).collect()
+        });
+        println!("missed, missed even by octaves (at the end) {tempos:?}");
+        for (style, line) in styles.iter().zip(&lines) {
+            println!("{style:?}: {}", line.map(|[(m, end), (wrong, _)]| format!("{:3.0}% {:3.0}% ({end:.0})", m * 100.0, wrong * 100.0)).join("  "));
+        }
+        let missed = [0, 1].map(|i| lines.as_flattened().iter().filter(|m| m[i].0 > 0.1).count());
+        println!("{missed:?} missed");
+        // One song after the other, without a gap.
+        for (from, to) in [(140.0, 82.0), (75.0, 128.0)] {
+            let mut frames = rhythm(Style::Rock, from, 12.0);
+            frames.extend(rhythm(Style::Four, to, 14.0));
+            let sounds = heard(frames);
+            let took = sounds.iter().rposition(|s| [1.0, 0.5, 2.0].iter().all(|x| (60.0 / s.period / to / x - 1.0).abs() > 0.04)).map_or(0.0, |i| i as f32 * EVERY as f32 - 12.0);
+            println!("from {from} to {to}: {took:.1} s");
+            assert!(took < 6.0);
+        }
+        assert!(missed[0] <= 14 && missed[1] == 0);
+    }
+
+    #[test]
+    fn a_tempo_that_changes_bit_by_bit_is_followed() {
+        for (from, to) in [(90.0f32, 140.0f32), (128.0, 80.0)] {
+            let sounds = heard(gliding(Style::Rock, from, to, 30.0));
+            // (How far off it is, in shares, by octaves; it is worked out from the last seconds.)
+            let off = |t: f32| {
+                let (real, found) = (from + (to - from) * t / 30.0, 60.0 / sounds[(t as f64 / EVERY) as usize].period);
+                [0.5, 1.0, 2.0].iter().map(|x| (found * x / real - 1.0).abs()).fold(9.0, f32::min)
+            };
+            let all: Vec<f32> = (6..29).map(|t| off(t as f32)).collect();
+            let mean = all.iter().sum::<f32>() / all.len() as f32;
+            println!("{from} to {to}: {:.1}% off, {:.1}% at most", mean * 100.0, all.iter().fold(0.0f32, |a, &b| a.max(b)) * 100.0);
+            assert!(mean < 0.07, "{all:.2?}");
+        }
+    }
 
     /// Run with `--nocapture` to read what was heard of it.
     #[test]

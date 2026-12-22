@@ -1,22 +1,22 @@
-//! The sound's own shape (scope.wgsl): the oscilloscope line round the canvas, which is the wave
-//! that is heard right now, and the spiral, the bass written as a groove by a needle that goes
+//! The sound's own shape (scope.wgsl): the main line round the canvas (`line` says where it goes),
+//! and the spiral, the bass written as a groove by a needle that goes
 //! round the canvas once a beat, so that every beat comes to stand beside the one before.
 
+use super::line::{Line, WAVE};
 use super::{Heard, fours, smoothstep};
 use inku_audio::{GROOVE_A_LOOK, GROOVE_HZ, GROOVE_KEPT, Sound};
 
-/// Samples of the groove drawn (2.7 s), and points of a wave on each side.
+/// Samples of the groove drawn (2.7 s).
 pub(super) const GROOVE: usize = 2048;
-pub(super) const WAVE: usize = 256;
 /// How far the line swings and how far the groove moves out in a turn (of the window's longer side).
-const TALL: f32 = 0.026;
+const TALL: f32 = 0.046;
 const PITCH: f32 = 0.070;
 /// The groove is shown this far behind what is heard (samples), so that it never runs dry.
 const BEHIND: f32 = 10.0;
 
 #[derive(Clone)]
 pub(super) struct Scope {
-    wave: [[f32; WAVE]; 2],
+    line: Line,
     /// Newest first.
     groove: Vec<f32>,
     looks: u32,
@@ -25,27 +25,26 @@ pub(super) struct Scope {
     a_turn: f32,
     behind: f32,
     bright: f32,
+    /// How far the line swings now, 1 = `TALL`.
+    swing: f32,
 }
 
 impl Scope {
     pub(super) fn new() -> Scope {
-        Scope { wave: [[0.0; WAVE]; 2], groove: vec![0.0; GROOVE], looks: 0, needle: 0.0, a_turn: 0.5, behind: BEHIND, bright: 0.0 }
+        Scope { line: Line::new(), groove: vec![0.0; GROOVE], looks: 0, needle: 0.0, a_turn: 0.5, behind: BEHIND, bright: 0.0, swing: 0.0 }
     }
 
-    /// `loud`: how loud it is, 0..1; `period`: from beat to beat (s).
-    pub(super) fn advance(&mut self, dt: f32, sound: &Sound, loud: f32, period: f32) {
+    /// `loud`: how loud it is, 0..1; `period`: from beat to beat (s); `speed`: how
+    /// fast the song goes (`Song::speed`); `fire`: how energetic it is (`Song::fire`).
+    pub(super) fn advance(&mut self, dt: f32, sound: &Sound, loud: f32, period: f32, speed: f32, fire: f32) {
         let k = |tau: f32| 1.0 - (-dt / tau).exp();
-        for (now, new) in self.wave.iter_mut().zip(&sound.wave) {
-            // (As a string swings: rounded, without the teeth of its highest overtones.)
-            let new = new.as_flattened();
-            for (i, now) in now.iter_mut().enumerate() {
-                let near = &new[i.saturating_sub(4)..(i + 5).min(WAVE)];
-                *now += (near.iter().sum::<f32>() / near.len() as f32 - *now) * k(0.012);
-            }
-        }
+        self.line.advance(dt, sound, speed, fire);
         let bright = if sound.volume > 0.01 { 0.35 + 0.65 * loud } else { 0.0 };
+        // A hit throws it further, a quiet passage hardly moves it.
+        let swing = (0.3 + 0.7 * loud) * (0.42 + 0.45 * fire + 0.6 * fire * sound.spike.min(1.0) + 0.6 * fire * sound.frenzy);
+        self.swing += (swing - self.swing) * k(if swing > self.swing { 0.05 - 0.045 * fire } else { 0.30 - 0.21 * fire });
         self.bright += (bright - self.bright) * k(if bright > self.bright { 0.05 } else { 0.25 });
-        self.a_turn += (period.clamp(0.4, 0.9) - self.a_turn) * k(4.0);
+        self.a_turn += (period.clamp(0.4, 0.9) - self.a_turn) * k(1.0);
         self.needle = (self.needle + dt / self.a_turn).fract();
         // The needle goes evenly; the samples come in lumps, and stop coming in silence.
         let came = (sound.looks.wrapping_sub(self.looks) as usize).min(GROOVE_KEPT / GROOVE_A_LOOK) * GROOVE_A_LOOK;
@@ -78,10 +77,10 @@ impl Scope {
     }
 
     pub(super) fn draw(&self, heard: &mut Heard) {
-        heard.scope = [self.bright, TALL, PITCH, smoothstep(0.0, 0.3, self.bright)];
+        heard.scope = [self.bright, TALL * self.swing, PITCH, smoothstep(0.0, 0.3, self.bright)];
         // (What the needle writes now was heard `behind` samples ago: the newest are not there yet.)
         heard.turn = [self.needle, self.a_turn * GROOVE_HZ, -self.behind, 0.0];
-        let waves = self.wave.each_ref().map(fours::<WAVE, { WAVE / 4 }>);
+        let waves = self.line.drawn().each_ref().map(fours::<WAVE, { WAVE / 4 }>);
         heard.wave = waves;
         for (to, from) in heard.groove.iter_mut().zip(self.groove.as_chunks::<4>().0) {
             *to = *from;
@@ -104,14 +103,14 @@ mod tests {
                 ..Sound::default()
             };
             for f in 0..4 * hz {
-                scope.advance(1.0 / hz as f32, &look((f as f32 / hz as f32 * GROOVE_HZ / 8.0) as usize), 1.0, 0.5);
+                scope.advance(1.0 / hz as f32, &look((f as f32 / hz as f32 * GROOVE_HZ / 8.0) as usize), 1.0, 0.5, 1.0, 1.0);
             }
             // (No step between two samples is larger than the sine's own steepest.)
             let most = scope.groove.windows(2).map(|w| (w[0] - w[1]).abs()).fold(0.0, f32::max);
             assert!(most < 0.102, "{hz}: {most}");
             assert!((0.0..4.0 * BEHIND).contains(&scope.behind));
             for _ in 0..4 * hz {
-                scope.advance(1.0 / hz as f32, &Sound::default(), 0.0, 0.5);
+                scope.advance(1.0 / hz as f32, &Sound::default(), 0.0, 0.5, 1.0, 1.0);
             }
             assert!(!scope.live());
         }
