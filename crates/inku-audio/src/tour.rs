@@ -1,6 +1,6 @@
 //! A minute and a half of made-up music that tries out everything `Sound` tells apart, one thing after the
 //! other, with a list of what really happens when: to measure what is heard, and how soon.
-//! (The `testing` feature.)
+//! Judging that is for tests (the `testing` feature); a picture can be tried out with it too (`Take`).
 
 use crate::analysis::RATE;
 use std::f32::consts::TAU;
@@ -35,6 +35,7 @@ pub struct Tour {
     /// (left, right), 48 kHz.
     pub frames: Vec<(f32, f32)>,
     /// Every hit there is (s), in order.
+    #[cfg_attr(not(any(test, feature = "testing")), allow(dead_code))]
     pub hits: Vec<(f32, Hit)>,
 }
 
@@ -366,6 +367,7 @@ pub fn tour() -> Tour {
 
 /// One line per kind of hit: how many there were, were heard, were heard for nothing, and how
 /// long after the hit (ms, the middle one and the slowest tenth). `heard`: when each was counted (s).
+#[cfg(any(test, feature = "testing"))]
 pub fn judged(tour: &Tour, heard: &[(f32, Hit)], hit: Hit) -> (usize, usize, usize, f32, f32) {
     // (Notes among everything else, and hits in the violent parts, where a riff is all hits, are
     // not counted for or against.)
@@ -388,6 +390,7 @@ pub fn judged(tour: &Tour, heard: &[(f32, Hit)], hit: Hit) -> (usize, usize, usi
 }
 
 /// When what was counted (s): `heard` as of `testing::heard`.
+#[cfg(any(test, feature = "testing"))]
 pub fn counted(heard: &[crate::Sound]) -> Vec<(f32, Hit)> {
     let mut all = Vec::new();
     for (i, two) in heard.windows(2).enumerate() {
@@ -445,8 +448,8 @@ mod tests {
             println!("from {from} to {to}: {took:.1} s");
             assert!(took < 6.0);
         }
-        // (Half and Break are as often felt at half the pace: that is no mistake, any other multiple is.)
-        assert!(missed[0] <= 22 && missed[1] == 0 && worst < 0.5);
+        // (Twice as fast at 66 and half at 172 is how people tap too, and real songs say so (`real_songs`): any other multiple is a mistake.)
+        assert!(missed[0] <= 27 && missed[1] == 0 && worst < 0.5);
     }
 
     #[test]
@@ -500,5 +503,30 @@ mod tests {
         assert!(sides[0] < -0.05 && sides[1] > sides[0] + 0.08, "{sides:?}");
         assert!(mean(36.0, 45.0, |s| s.wide) > mean(7.0, 13.0, |s| s.wide) + 0.1);
         assert_eq!(at(61.5).bands, [0.0; crate::BANDS]);
+    }
+
+    /// Run by hand (`testing::each_real`): how much of the time a song's own tempo is heard, and as what else; how sure of it; its parts.
+    #[test]
+    #[ignore = "needs songs"]
+    fn real_songs() {
+        let all = crate::testing::each_real(|song| {
+            let all = crate::testing::heard(song.frames.iter().copied());
+            let bpm: Vec<f32> = all.iter().skip(940).map(|s| 60.0 / s.period).collect();
+            let share = |by: f32| bpm.iter().filter(|b| (*b / (song.bpm * by) - 1.0).abs() < 0.03).count() as f32 / bpm.len() as f32;
+            let (own, two, half) = (share(1.0), share(2.0), share(0.5));
+            let mut sorted = bpm.clone();
+            sorted.sort_by(f32::total_cmp);
+            let jumps = bpm.windows(2).filter(|w| (w[1] / w[0] - 1.0).abs() > 0.05).count();
+            let mean = |f: &dyn Fn(&crate::Sound) -> f32| all.iter().map(f).sum::<f32>() / all.len() as f32;
+            let mut parts = Vec::new();
+            for (i, s) in all.iter().enumerate() {
+                if parts.last().is_none_or(|(_, p)| *p != s.part) { parts.push((i / 94, s.part)); }
+            }
+            println!("SONG {:28} {:4} own {:3.0}% x2 {:3.0}% /2 {:3.0}% | median {:5.1} jumps {:2} sure {:.2} | {:?} | {} {}", song.name, song.bpm, own * 100.0, two * 100.0, half * 100.0, sorted[sorted.len() / 2], jumps, mean(&|s| s.steady), parts, song.genre, song.feel);
+            (song.bpm, own, own + two + half)
+        });
+        let with: Vec<_> = all.iter().filter(|a| a.0 > 0.0).collect();
+        let n = with.len() as f32;
+        println!("SONGS {n}: own {:.1}%, with octaves {:.1}%", with.iter().map(|a| a.1).sum::<f32>() / n * 100.0, with.iter().map(|a| a.2).sum::<f32>() / n * 100.0);
     }
 }

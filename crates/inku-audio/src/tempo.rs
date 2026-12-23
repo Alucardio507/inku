@@ -1,47 +1,94 @@
-//! The tempo: how the last seconds repeat. Every sudden rise in any pitch range counts, not the
+//! The tempo: how the music repeats. Every sudden rise in any pitch range counts, not the
 //! kicks alone (they are off the beat as often as on it), and the time from beat to beat is the
-//! one after which the rises come again, and after twice and four times as long (three times counts less:
+//! one after which the rises come again, and after twice, four and eight times as long (three times counts less:
 //! or three halves of a beat would do as well as one). Whether that, twice or half as fast is the beat is
-//! told by the drums (`DRUMS`), and where they do not say, by where people tap (`LIKELY`).
+//! told by the drums (`DRUMS`), kicks and snares each by themselves: they take turns, so two beats on it is the same one again,
+//! three it is the other. Where they do not say, by where people tap (`LIKELY`).
+//! A song keeps its tempo: it is judged by all that was heard (`LONG`), so one odd bar changes nothing. Only when what is heard now
+//! (`SHORT`) goes by a time that has nothing to do with it is it another tempo, and all before is forgotten.
 
 use crate::BANDS;
 use crate::analysis::{HOP, RATE};
 
-/// Looks kept (8 s), and how soon older ones count less (looks).
-const KEPT: usize = 750;
-const OLD: f32 = 230.0;
-/// Looks between two times it is worked out, and how many are needed at first (2.5 s).
+const LOOKS_A_SECOND: f32 = RATE as f32 / HOP as f32;
+/// The longest time after which it is compared (looks), and looks between two times it is worked out.
+const LAGS: usize = 800;
 const EVERY: usize = 32;
+/// Looks needed at first (2.5 s).
 const ENOUGH: usize = 234;
+/// How soon what was heard counts less, for the song and for now (s).
+const LONG: f32 = 30.0;
+const SHORT: f32 = 4.0;
 /// From beat to beat (s): the shortest and the longest there is, and how many are tried.
 const SHORTEST: f32 = 0.31;
 const LONGEST: f32 = 1.05;
 const TRIED: usize = 160;
 /// Where people tap when it could be twice or half as fast (s), and how far from it they go (octaves).
-const LIKELY: f32 = 0.5;
+const LIKELY: f32 = 0.55;
 const SPREAD: f32 = 1.0;
 /// After how many beats the rises have to come again, and how much each counts.
-const AGAIN: [(f32, f32); 4] = [(1.0, 1.0), (2.0, 1.0), (3.0, 0.4), (4.0, 1.0)];
+const AGAIN: [(f32, f32); 5] = [(1.0, 1.0), (2.0, 1.0), (3.0, 0.4), (4.0, 1.0), (8.0, 0.6)];
 /// How much the drums count next to all that rises.
-const DRUMS: f32 = 1.2;
+const DRUMS: f32 = 0.8;
 /// How much worse a time is of which half would do for the drums.
 const TWICE: f32 = 0.2;
-/// How much better one is after which itself they come, not only after some of it.
-const OWN: f32 = 0.15;
-/// Which of `Tempo::rises` is all that rises, and how much wider a drum's place is taken (it is noticed a look sooner or later).
-const ALL: usize = 0;
-const BELL: [f32; 5] = [0.1, 0.24, 0.32, 0.24, 0.1];
-/// Another tempo has to be this much better, this many times in a row.
+/// How much wider the place of what rises, and of a drum, is taken (it is noticed a look sooner or later).
+const NEAR: [f32; 5] = [0.0625, 0.25, 0.375, 0.25, 0.0625];
+const BELL: [f32; 9] = [0.01, 0.048, 0.1216, 0.2016, 0.2376, 0.2016, 0.1216, 0.048, 0.01];
+/// Another tempo has to be this much better, this many times in a row; one that has nothing to do with the song's, by what is heard now.
 const BETTER: f32 = 1.12;
 const TIMES: u32 = 2;
+const NOW_BETTER: f32 = 1.35;
+
+/// What is listened to: all that rises, kicks, snares.
+const KINDS: usize = 3;
+type Alike = Vec<f32>;
+
+/// How alike the music is to itself some looks ago, summed up as it goes: for each kind and lag.
+struct Sums {
+    of: Vec<[f32; LAGS]>,
+    /// How much has been summed for each lag (there is less for a long one at first).
+    much: Box<[f32; LAGS]>,
+    fades: f32,
+}
+
+impl Sums {
+    fn new(tau: f32) -> Sums {
+        Sums { of: vec![[0.0; LAGS]; KINDS], much: Box::new([0.0; LAGS]), fades: (-(EVERY as f32) / LOOKS_A_SECOND / tau).exp() }
+    }
+
+    fn add(&mut self, new: &[[f32; LAGS]], much: &[f32; LAGS]) {
+        for (sum, new) in self.of.iter_mut().zip(new).chain([(&mut *self.much, much)]) {
+            sum.iter_mut().zip(new).for_each(|(s, n)| *s = *s * self.fades + n);
+        }
+    }
+
+    /// 1 = the same, for all that rises and for the drums (kicks with kicks, snares with snares).
+    fn alike(&self) -> [Alike; 2] {
+        let wider = |of: &dyn Fn(usize) -> f32, bell: &[f32]| -> Alike {
+            let half = bell.len() / 2;
+            let at = |lag: usize| bell.iter().enumerate().map(|(j, w)| w * of((lag + j).abs_diff(half).min(LAGS - 1))).sum::<f32>();
+            let most = at(0).max(1e-9);
+            (0..LAGS).map(|lag| if self.much[lag] > 0.25 * self.much[0] { at(lag) / most } else { f32::NAN }).collect()
+        };
+        let mean = |kind: usize, lag: usize| self.of[kind][lag] / self.much[lag].max(1e-3);
+        [wider(&|lag| mean(0, lag), &NEAR), wider(&|lag| mean(1, lag) + mean(2, lag), &BELL)]
+    }
+}
 
 pub(crate) struct Tempo {
-    /// How much rose at each look, newest at the end; and how much of that was drums (kicks and snares).
-    rises: Vec<[f32; 2]>,
+    /// What rose at each look, the newest first (moved on `EVERY` looks at a time), and the new ones, newest last.
+    past: Vec<Vec<f32>>,
+    fresh: Vec<[f32; KINDS]>,
+    means: [f32; KINDS],
     before: [[f32; BANDS]; 2],
-    looks: usize,
+    heard: usize,
     quiet: usize,
+    long: Sums,
+    short: Sums,
     other: u32,
+    /// How many times in a row it was a little faster or slower now than over the song.
+    glides: u32,
     /// How well the last look at it fitted, 0..1.
     fits: f32,
     pub(crate) period: f32,
@@ -49,14 +96,50 @@ pub(crate) struct Tempo {
     pub(crate) steady: f32,
 }
 
+/// The time after which it comes again, by how alike it is `seconds` ago.
+fn after(alike: &Alike, seconds: f32) -> Option<f32> {
+    let x = seconds * LOOKS_A_SECOND;
+    let i = x as usize;
+    (i + 1 < LAGS).then(|| alike[i] + (alike[i + 1] - alike[i]) * x.fract()).filter(|v| v.is_finite())
+}
+
+fn again(alike: &Alike, period: f32) -> f32 {
+    let (sum, many) = AGAIN.iter().filter_map(|&(k, much)| Some((after(alike, k * period)? * much, much))).fold((0.0, 0.0f32), |(s, m), (v, w)| (s + v, m + w));
+    (sum / many.max(1.0)).max(0.0)
+}
+
+fn score([all, drums]: &[Alike; 2], period: f32) -> f32 {
+    // The beat is the shortest time after which the drums come again: twice as long is no better.
+    let twice = if 0.5 * period > 0.96 * SHORTEST { after(drums, 0.5 * period).unwrap_or(0.0).max(0.0) } else { 0.0 };
+    (again(all, period) + DRUMS * again(drums, period)) / (1.0 + DRUMS) * (1.0 - TWICE * twice) * (-0.5 * ((period / LIKELY).log2() / SPREAD).powi(2)).exp()
+}
+
+/// The best time there is (its score, itself), or the best of those near one.
+fn best(alike: &[Alike; 2], near: Option<f32>) -> (f32, f32) {
+    let tried = |i: usize| SHORTEST * (LONGEST / SHORTEST).powf(i as f32 / (TRIED - 1) as f32);
+    (0..TRIED).map(tried).filter(|p| near.is_none_or(|n| (p / n - 1.0).abs() < 0.05)).map(|p| (score(alike, p), p)).max_by(|a, b| a.0.total_cmp(&b.0)).unwrap_or((0.0, near.unwrap_or(LIKELY)))
+}
+
+/// To a tenth of a beat a minute: between those tried, by the longest times alone.
+fn exact(alike: &[Alike; 2], p: f32) -> f32 {
+    let by = |all: &Alike, p: f32| after(all, 8.0 * p).or(after(all, 4.0 * p)).or(after(all, 2.0 * p)).unwrap_or(0.0) + after(all, 4.0 * p).unwrap_or(0.0);
+    let fits = |p: f32| by(&alike[0], p) + by(&alike[1], p);
+    (-12..=12).map(|i| p * (1.0 + 0.0008 * i as f32)).max_by(|a, b| fits(*a).total_cmp(&fits(*b))).unwrap_or(p)
+}
+
+/// Whether one is the other counted another way (twice, a third as fast ...).
+fn related(a: f32, b: f32) -> bool {
+    [0.25, 1.0 / 3.0, 0.5, 2.0 / 3.0, 0.75, 1.0, 4.0 / 3.0, 1.5, 2.0, 3.0, 4.0].iter().any(|k| (a / b / k - 1.0).abs() < 0.035)
+}
+
 impl Tempo {
     pub(crate) fn new() -> Tempo {
-        Tempo { rises: Vec::with_capacity(2 * KEPT), before: [[0.0; BANDS]; 2], looks: 0, quiet: 0, other: 0, fits: 0.0, period: 0.5, steady: 0.0 }
+        Tempo { past: vec![vec![0.0; LAGS + EVERY]; KINDS], fresh: Vec::with_capacity(EVERY), means: [0.0; KINDS], before: [[0.0; BANDS]; 2], heard: 0, quiet: 0, long: Sums::new(LONG), short: Sums::new(SHORT), other: 0, glides: 0, fits: 0.0, period: 0.5, steady: 0.0 }
     }
 
     /// `loud`: each range's loudness, `peaks`: its loudest lately; `heard`: whether there is any sound;
-    /// `drum`: how hard a kick or a snare that began just now is, 0 = none did.
-    pub(crate) fn advance(&mut self, loud: &[f32; BANDS], peaks: &[f32; BANDS], heard: bool, drum: f32) {
+    /// `kick`, `snare`: how hard one that began just now is, 0 = none did.
+    pub(crate) fn advance(&mut self, loud: &[f32; BANDS], peaks: &[f32; BANDS], heard: bool, kick: f32, snare: f32) {
         let loudest = peaks.iter().fold(1e-6f32, |a, &b| a.max(b));
         // (By how it is heard, not by its energy: a soft hat counts too.)
         let now: [f32; BANDS] = std::array::from_fn(|b| (1.0 + 20.0 * loud[b] / peaks[b].max(0.05 * loudest)).ln());
@@ -64,77 +147,68 @@ impl Tempo {
         self.before = [now, self.before[0]];
         self.quiet = if heard { 0 } else { self.quiet + 1 };
         if self.quiet > 100 {
-            self.rises.clear(); // (what comes next is another song)
-            self.fits = 0.0;
-        } else {
-            if self.rises.len() == 2 * KEPT {
-                self.rises.drain(..KEPT);
+            if self.heard > 0 {
+                // (What comes next is another song.)
+                *self = Tempo { period: self.period, steady: self.steady, before: self.before, quiet: self.quiet, ..Tempo::new() };
             }
-            self.rises.push([rise, drum]);
+        } else {
+            self.heard += 1;
+            let tau = (self.heard as f32).min(4.0 * LOOKS_A_SECOND);
+            let new = [rise, kick, snare];
+            self.means.iter_mut().zip(new).for_each(|(m, n)| *m += (n - *m) / tau);
+            self.fresh.push(std::array::from_fn(|i| new[i] - self.means[i]));
+            if self.fresh.len() == EVERY {
+                self.sum_up();
+                if self.heard >= ENOUGH {
+                    self.look();
+                }
+            }
         }
-        self.looks += 1;
-        if self.looks.is_multiple_of(EVERY) && self.rises.len() >= ENOUGH {
-            self.look();
-        }
-        self.steady += (self.fits - self.steady) * (1.0 - (-(HOP as f32) / RATE as f32 / 0.5).exp());
+        self.steady += (self.fits - self.steady) * (1.0 - (-1.0 / LOOKS_A_SECOND / 0.5).exp());
     }
 
-    /// How alike one kind of rises is to itself so many looks ago, 1 = the same.
-    fn alike(&self, kind: usize) -> Vec<f32> {
-        let kept = &self.rises[self.rises.len().saturating_sub(KEPT)..];
-        let n = kept.len();
-        let mean = kept.iter().map(|r| r[kind]).sum::<f32>() / n as f32;
-        // (Each a little wider than one look: a period is no whole number of them.)
-        let at = |i: usize| kept[i][kind] - mean;
-        let v: Vec<f32> = (0..n)
-            .map(|i| {
-                let near = if kind == ALL { 0.25 * at(i.saturating_sub(1)) + 0.5 * at(i) + 0.25 * at((i + 1).min(n - 1)) } else { (0..5).map(|j| at((i + j).saturating_sub(2).min(n - 1)) * BELL[j]).sum::<f32>() };
-                near * (-((n - 1 - i) as f32) / (2.0 * OLD)).exp()
-            })
-            .collect();
-        let most = ((4.0 * LONGEST * RATE as f32 / HOP as f32) as usize + 2).min(2 * n / 3);
-        // (The energy up to each look.)
-        let mut sums = vec![0.0f32; n + 1];
-        (0..n).for_each(|i| sums[i + 1] = sums[i] + v[i] * v[i]);
-        (0..=most)
-            .map(|lag| {
-                let (new, old) = (&v[lag..], &v[..n - lag]);
-                new.iter().zip(old).map(|(a, b)| a * b).sum::<f32>() / ((sums[n] - sums[lag]) * sums[n - lag]).sqrt().max(1e-9)
-            })
-            .collect()
+    fn sum_up(&mut self) {
+        let mut new = vec![[0.0f32; LAGS]; KINDS];
+        for (kind, (past, sums)) in self.past.iter_mut().zip(&mut new).enumerate() {
+            past.copy_within(..LAGS, EVERY);
+            (0..EVERY).for_each(|i| past[EVERY - 1 - i] = self.fresh[i][kind]);
+            for i in 0..EVERY {
+                let now = past[i];
+                if now != 0.0 {
+                    sums.iter_mut().zip(&past[i..i + LAGS]).for_each(|(s, p)| *s += now * p);
+                }
+            }
+        }
+        self.fresh.clear();
+        let much = std::array::from_fn(|lag| if lag + EVERY <= self.heard { EVERY as f32 } else { 0.0 });
+        self.long.add(&new, &much);
+        self.short.add(&new, &much);
     }
 
     fn look(&mut self) {
-        let [all, drums] = [ALL, 1].map(|kind| self.alike(kind));
-        let after = |alike: &[f32], seconds: f32| {
-            let x = seconds * RATE as f32 / HOP as f32;
-            let i = x as usize;
-            (i + 1 < alike.len()).then(|| alike[i] + (alike[i + 1] - alike[i]) * x.fract())
-        };
-        let again = |alike: &[f32], period: f32| {
-            let (sum, many) = AGAIN.iter().filter_map(|&(k, much)| Some((after(alike, k * period)? * much, much))).fold((0.0, 0.0f32), |(s, m), (v, w)| (s + v, m + w));
-            (sum / many.max(1.0)).max(0.0)
-        };
-        // The beat is the shortest time after which the drums come again: twice as long is no better.
-        let twice = |period: f32| if 0.5 * period > 0.96 * SHORTEST { after(&drums, 0.5 * period).unwrap_or(0.0).max(0.0) } else { 0.0 };
-        let score = |period: f32| {
-            (again(&all, period) + DRUMS * again(&drums, period)) / (1.0 + DRUMS) * (1.0 - TWICE * twice(period)) * (1.0 + OWN * after(&drums, period).unwrap_or(0.0).max(0.0)) / (1.0 + OWN) * (-0.5 * ((period / LIKELY).log2() / SPREAD).powi(2)).exp()
-        };
-        let tried = |i: usize| SHORTEST * (LONGEST / SHORTEST).powf(i as f32 / (TRIED - 1) as f32);
-        let top = |all: &mut dyn Iterator<Item = f32>| all.map(|p| (score(p), p)).max_by(|a, b| a.0.total_cmp(&b.0));
-        let best = |near: Option<f32>| top(&mut (0..TRIED).map(tried).filter(|p| near.is_none_or(|n| (p / n - 1.0).abs() < 0.05))).unwrap_or((0.0, self.period));
-        // (To a tenth of a beat a minute: between those tried, by the longest times alone.)
-        let exact = |p: f32| {
-            let fits = |p: f32| after(&all, 4.0 * p).or(after(&all, 2.0 * p)).unwrap_or(0.0);
-            (-12..=12).map(|i| p * (1.0 + 0.0008 * i as f32)).max_by(|a, b| fits(*a).total_cmp(&fits(*b))).unwrap_or(p)
-        };
-        let (new, here) = (best(None), best(Some(self.period)));
-        self.fits = crate::ramp(0.04, 0.3, new.0);
-        self.other = if new.0 > BETTER * here.0 && new.0 > 0.04 { self.other + 1 } else { 0 };
+        let (song, now) = (self.long.alike(), self.short.alike());
+        let (new, here) = (best(&song, None), best(&song, Some(self.period)));
+        let (new_now, here_now) = (best(&now, None), best(&now, Some(self.period)));
+        self.fits = crate::ramp(0.04, 0.3, new.0.max(new_now.0));
+        let left = !related(new_now.1, self.period) && new_now.0 > NOW_BETTER * here_now.0 && new_now.0 > 0.08;
+        self.other = if left || new.0 > BETTER * here.0 && new.0 > 0.04 { self.other + 1 } else { 0 };
         if self.other >= TIMES || (self.other > 0 && self.steady < 0.2) {
-            (self.period, self.other) = (exact(new.1), 0);
+            if left {
+                self.long.of.clone_from(&self.short.of);
+                self.long.much.clone_from(&self.short.much);
+            }
+            self.period = if left { exact(&now, new_now.1) } else { exact(&song, new.1) };
+            self.other = 0;
         } else if here.0 > 0.04 {
-            self.period += (exact(here.1) - self.period) * 0.5;
+                // (One that glides, by what is heard now.)
+            let (by_song, by_now) = (exact(&song, here.1), exact(&now, here_now.1));
+            let glides = (by_now / by_song - 1.0).abs() > 0.02 && here_now.0 > 0.8 * new_now.0 && here_now.0 > 0.15;
+            self.glides = if glides { self.glides + 1 } else { 0 };
+            if self.glides >= 3 * TIMES {
+                self.long.of.clone_from(&self.short.of);
+                self.long.much.clone_from(&self.short.much);
+            }
+            self.period += (if self.glides >= 3 * TIMES { by_now } else { by_song } - self.period) * 0.5;
         }
     }
 }

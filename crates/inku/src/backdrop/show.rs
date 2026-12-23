@@ -122,7 +122,7 @@ fn follows(seen: &[&Measured]) -> f32 {
 ///   after it (any moment will do) nothing is drawn: a table (REPORT) says what was heard and what
 ///   the picture did, passage by passage;
 /// * `stir`: a pointer moves about at the left; `0`..: only that scene; `full`: at the window's own
-///   size; `turned=degrees`: the view rolled; `zoom=0.3`: zoomed; `scale=2`: a finer screen; `only=Sort` (any `turns::Extra`, or two: `Life+Letters`): that effect alone; `dots=1`: that dither (`print::KINDS`); `rip=2,1.5`: that rip, so many seconds after it began; `press=seconds`: a press at the left, held for a second (with `spam`: many quick ones); `kind=Metal` (any `inku_audio::testing::Kind`, sound `-`): 60 s of that song; `cover=rrggbb,rrggbb`: the colours of the cover of what is playing (`coverfirst`: they lead); `filled`: a song that begins on a ground of strong colour; `cost`: what a picture takes the GPU, and listening the CPU.
+///   size; `turned=degrees`: the view rolled; `zoom=0.3`: zoomed; `scale=2`: a finer screen; `only=Sort` (any `turns::Extra`, or two: `Life+Letters`): that effect alone; `dots=1`: that dither (`print::Print::dots`); `rip=2,1.5`: that rip, so many seconds after it began; `press=seconds`: a press at the left, held for a second (with `spam`: many quick ones); `kind=Metal` (any `inku_audio::testing::Kind`, sound `-`): 60 s of that song; `cover=rrggbb,rrggbb`: the colours of the cover of what is playing (`coverfirst`: they lead); `filled`: a song that begins on a ground of strong colour; `cost`: what a picture takes the GPU, and listening the CPU.
 #[test]
 #[ignore = "writes a video"]
 fn sound_show() {
@@ -226,7 +226,7 @@ fn sound_show() {
         if let Some(kind) = how.iter().find_map(|h| h.strip_prefix("dots=")) {
             anim.pulse.hold_dots(kind.parse().expect("0..3"));
         }
-        let look = anim.advance(1.0 / 60.0, &place, false, &heard[now.min(heard.len() - 1)], false);
+        let look = anim.advance((1.0 / 60.0, 1.0 / 60.0), &place, false, &heard[now.min(heard.len() - 1)], false);
         if stills.is_some() && !report && frame % 60 == 0 {
             println!("SCENES {:3} s {}", frame / 60, anim.pulse.scenes_shown());
         }

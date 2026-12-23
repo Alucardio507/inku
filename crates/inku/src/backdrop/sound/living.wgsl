@@ -14,7 +14,7 @@ fn figures(s: vec2<f32>, away: f32) -> Sheet {
     let size = u.sound.middle.z;
     let much = u.sound.living.z;
     let slow = u.sound.time.x;
-    var p = 1.7 * (s - u.sound.middle.xy) / size;
+    var p = tune(K_LOOK_FIGURE_SIZE) * (s - u.sound.middle.xy) / size;
     p += 0.018 * vec2<f32>(sin(p.y * 5.0 + slow * 0.5), sin(p.x * 4.0 - slow * 0.4)); // (it is a liquid plate)
     let f = mix(plate(p, u.sound.plate.zw), plate(p, u.sound.plate.xy), u.sound.storm.w);
     let sand = exp(-f * f * 26.0);
@@ -26,7 +26,7 @@ fn figures(s: vec2<f32>, away: f32) -> Sheet {
 // what swells one way tinted against what swells the other, so that another note is plainly another picture.
 fn figure_at(s: vec2<f32>) -> f32 {
     let slow = u.sound.time.x;
-    var p = 1.7 * (s - u.sound.middle.xy) / u.sound.middle.z;
+    var p = tune(K_LOOK_FIGURE_SIZE) * (s - u.sound.middle.xy) / u.sound.middle.z;
     p += 0.018 * vec2<f32>(sin(p.y * 5.0 + slow * 0.5), sin(p.x * 4.0 - slow * 0.4));
     return mix(plate(p, u.sound.plate.zw), plate(p, u.sound.plate.xy), u.sound.storm.w);
 }
@@ -37,9 +37,9 @@ fn figure_lines(s: vec2<f32>, away: f32) -> f32 {
     let slope = max(length(vec2<f32>(figure_at(s + vec2<f32>(1.0, 0.0)), figure_at(s + vec2<f32>(0.0, 1.0))) - f), 0.03 / size);
     let fresh = u.sound.grown.z;
     let fine_ = clamp(size / 1500.0, 0.75, 1.6);
-    var ink = 0.85 * stroke(f / slope, (0.8 + 0.7 * u.sound.hit.x + 1.4 * fresh) * fine_);
+    var ink = 0.85 * stroke(f / slope, (0.8 + 0.7 * u.sound.hit.x + 1.4 * fresh) * fine_ * tune(K_LOOK_FIGURE_THICK));
     for (var k = 1; k < 4; k++) {
-        ink = max(ink, (0.42 - 0.09 * f32(k)) * stroke((abs(f) - 0.34 * f32(k)) / slope, 0.45 * fine_));
+        ink = max(ink, tune(K_LOOK_FIGURE_LINES) * (1.0 - 0.2143 * f32(k)) * stroke((abs(f) - 0.34 * f32(k)) / slope, 0.45 * fine_));
     }
     ink = max(ink, (0.13 + 0.10 * fresh) * clamp(f / slope / u.c.x + 0.5, 0.0, 1.0) * smoothstep(-0.2, 1.4, f));
     let far = away / (0.42 * size);
@@ -85,7 +85,7 @@ fn motes(s: vec2<f32>, px: f32) -> f32 {
         let border = way / max(abs(way.x) / half.x, abs(way.y) / half.y);
         let sway = size * vec2<f32>(0.012 * sin(slow * 0.9 + f32(i) * 1.7 + m.y * 20.0), -0.35 * m.y);
         let v = s - u.sound.middle.xy - border - way * (0.06 + m.y) * size - sway;
-        let wide = mix(0.0085, 0.0045, m.w) * size * smoothstep(0.0, 0.6, m.z);
+        let wide = mix(0.0085, 0.0045, m.w) * tune(K_LOOK_MOTE_SIZE) * size * smoothstep(0.0, 0.6, m.z);
         out = max(out, clamp((wide - length(v)) / px + 0.5, 0.0, 1.0) * smoothstep(0.0, px, wide));
     }
     return out * u.sound.living.y;
@@ -96,7 +96,7 @@ fn crisp(s: vec2<f32>) -> vec2<f32> {
     let px = u.c.x;
     var out = vec2<f32>(0.0);
     if u.sound.living.w > 0.003 {
-        out.x = 0.80 * cells(s, px);
+        out.x = tune(K_LOOK_CELL_INK) * cells(s, px);
     }
     if u.sound.living.y > 0.003 {
         out.y = min((0.80 + 0.3 * u.sound.grown.x) * motes(s, px), 0.95);
@@ -127,8 +127,8 @@ fn shafts(s: vec2<f32>, away: f32) -> f32 {
             break;
         }
     }
-    let falls = exp(-far / (0.75 * size));
-    return 2.2 * u.sound.living.x * smoothstep(0.35, 0.95, beams) * falls * smoothstep(0.0, 1.0, clamp(open, 0.0, 1.0)) * smoothstep(0.0, 0.03 * size, away);
+    let falls = exp(-far / (tune(K_LOOK_SHAFT_FAR) * size));
+    return 2.2 * u.sound.living.x * smoothstep(tune(K_LOOK_SHAFT_BEAMS), 0.95, beams) * falls * smoothstep(0.0, 1.0, clamp(open, 0.0, 1.0)) * smoothstep(0.0, 0.03 * size, away);
 }
 
 // The light in the air of all that is not glass.
@@ -158,10 +158,10 @@ fn whirl(s: vec2<f32>) -> Whirl {
     let away = max(canvas_distance(s), 0.0);
     let far = away / size;
     let turn = atan2(on.x, on.y);
-    let arm = sin(3.0 * turn + 6.0 * log(far + 0.07) - 3.0 * u.sound.storm.y);
+    let arm = sin(round(tune(K_STORM_ARMS)) * (turn - u.sound.storm.y) + 6.0 * log(far + 0.07));
     let r = max(length(on), 1.0);
     let room = 0.85 * away + 1.0;
-    let angle = much * (0.80 * exp(-far / 0.22) + 0.06 * arm);
+    let angle = much * (tune(K_STORM_TURN) * exp(-far / tune(K_STORM_REACH)) + 0.06 * arm);
     let push = room * (1.0 - exp(-abs(angle) * r / room)) * sign(angle);
     let out = on / r;
     let pulled = min(0.022 * much * size, 0.4 * away) * arm;

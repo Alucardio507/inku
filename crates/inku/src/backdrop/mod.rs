@@ -26,6 +26,8 @@
 
 mod passes;
 mod sound;
+pub(crate) mod stage;
+pub(crate) mod tune;
 mod wake;
 
 use inku_doc::LayerStack;
@@ -37,6 +39,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use self::passes::Passes;
 use self::sound::{Ear, Pulse};
+use self::stage::Stage;
 use self::wake::Wake;
 use inku_audio::Sound;
 
@@ -81,6 +84,7 @@ const L_CAP: f32 = 0.985;
 /// Shown while the drawing has no colour yet (the lab's "Dark ink").
 const DEFAULT_PALETTE: [u32; 5] = [0x1a1a2e, 0x16213e, 0x0f3460, 0x2b2d42, 0x3d1e6d];
 
+/// (After `tune::wgsl`.)
 const SHADER: &str = concat!(include_str!("backdrop.wgsl"), include_str!("wake.wgsl"), include_str!("sound/print.wgsl"), include_str!("sound/sound.wgsl"), include_str!("sound/ripples.wgsl"),
     include_str!("sound/scope.wgsl"), include_str!("sound/notes.wgsl"), include_str!("sound/scenes.wgsl"), include_str!("sound/living.wgsl"));
 
@@ -164,7 +168,7 @@ impl Gpu {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let passes = Passes::new(device, SHADER, &uniforms);
+        let passes = Passes::new(device, &(tune::wgsl() + SHADER), &uniforms);
         if let Some(error) = pollster::block_on(scope.pop()) {
             inku_diag::log::warn(format!("living background off: {error}"));
             return None;
@@ -450,6 +454,8 @@ pub(crate) struct Backdrop {
     last_us: i64,
     anim: Anim,
     ear: Ear,
+    /// What it is given to hear by hand instead.
+    stage: Stage,
     stamp: u64,
     palette_us: i64,
     /// The way-back light's colours (see `hint_colours`).
@@ -496,6 +502,7 @@ impl Backdrop {
                 wake: Wake::default(),
             },
             ear: Ear::new(),
+            stage: Stage::new(),
             stamp: 0,
             palette_us: 0,
             hint: ([0.86, 0.91, 1.0], [0.2, 0.55, 1.0], 0.0, 0.3),
@@ -566,18 +573,20 @@ impl Backdrop {
         }
 
         let lagging = self.gpu.as_ref().is_some_and(|g| g.shared.is_none());
-        let sound = self.ear.hear(now_us, &self.anim.pulse);
+        let live = self.ear.hear(now_us, &self.anim.pulse);
         self.anim.cover = self.ear.cover();
         self.anim.cover_first = crate::settings::cover_colours_first();
-        self.anim.pulse.named(self.ear.song());
-        let look = self.anim.advance(dt, place, lagging, &sound, busy);
+        let (goes, sound) = self.stage.frame(dt, &live, &mut self.anim.pulse);
+        self.anim.pulse.named(if self.stage.made() { 0 } else { self.ear.song() });
+        let look = self.anim.advance((dt, goes), place, lagging, &sound, busy);
         self.hint = look.hint;
+        tune::tell(|| self.anim.pulse.told(&sound));
         let (w, h) = (look.w, look.h);
         let gpu = self.gpu.as_mut().expect("made above");
         if gpu.shared.is_some() {
             // Drawn for this very frame, into an image GTK shows as it is: no readback, no lag.
             let key = still_key(place, &self.anim);
-            self.still = if key == self.key && !self.anim.pulse.live() && !self.anim.wake.live() { self.still + 1 } else { 0 };
+            self.still = if key == self.key && self.stage.plain() && !self.anim.pulse.live() && !self.anim.wake.live() { self.still + 1 } else { 0 };
             if self.still > 0 {
                 // A frame drawn ahead for this time (within half a frame), if there is one.
                 let half = (self.interval_us * 0.5) as i64;
@@ -596,7 +605,7 @@ impl Backdrop {
             if self.still >= STILL_FRAMES && self.interval_us > 0.0 {
                 let mut future = self.anim.clone();
                 let step = (self.interval_us / 1e6) as f32;
-                frames.extend((1..AHEAD).map(|_| future.advance(step, place, false, &Sound::default(), busy).u));
+                frames.extend((1..AHEAD).map(|_| future.advance((step, step), place, false, &Sound::default(), busy).u));
             }
             match gpu.render_shared(w, h, &frames) {
                 Some(textures) => {
@@ -688,13 +697,13 @@ impl Anim {
         self.edge_goal = edge_colours(px);
     }
 
-    /// Move on by `dt` seconds and say what the frame looks like. `lagging`: pictures are read
+    /// Move on by `dt` seconds (`goes`: by so many for all that moves by itself) and say what the frame looks like. `lagging`: pictures are read
     /// back (they arrive a frame or more late), so what the zoom changes in them goes in slowly.
     /// `sound`: what is heard now; `busy`: a gesture is running.
-    fn advance(&mut self, dt: f32, place: &Placement, lagging: bool, sound: &Sound, busy: bool) -> Look {
-        self.clock += dt as f64;
+    fn advance(&mut self, (dt, goes): (f32, f32), place: &Placement, lagging: bool, sound: &Sound, busy: bool) -> Look {
+        self.clock += goes as f64;
         self.pulse.ways = place.ways();
-        self.pulse.advance(dt, sound, busy);
+        self.pulse.advance(goes, sound, busy);
         self.pulse.tint(dt, (&self.canvas, &self.cover, self.cover_first));
         self.wake.advance(dt, place.zoom, place.stirring());
         let sec = self.clock;

@@ -4,13 +4,9 @@
 //! gone crazy for a good while, and is soon gone once it is calm again.
 
 use super::smoothstep as ramp;
+use super::super::{stage, tune::K};
 use inku_audio::Sound;
 
-/// A song has to rage for so long before `wild` begins to fill, which then takes so long (s).
-const PATIENCE: f32 = 9.0;
-const FILLS: f32 = 14.0;
-/// How soon it is gone when the music comes to rest (s).
-const RESTS: f32 = 4.0;
 
 #[derive(Clone, Debug)]
 pub(super) struct Temper {
@@ -29,7 +25,7 @@ fn judge(sound: &Sound) -> (f32, f32, f32) {
     let harsh = sound.harsh.max(ramp(0.10, 0.32, sound.rough)).max(0.5 * (sound.harsh + ramp(0.05, 0.3, sound.rough)));
     let busy = ramp(3.0, 13.0, sound.rush);
     let edge = ramp(0.55, 0.85, sound.punch).max(ramp(0.05, 0.35, harsh));
-    let goal = 0.45 * hard + 0.25 * busy * (0.25 + 0.75 * hard) + 0.40 * harsh + 0.15 * ramp(0.6, 0.95, sound.frenzy);
+    let goal = K::JudgeHard.get() * hard + K::JudgeBusy.get() * busy * (0.25 + 0.75 * hard) + K::JudgeHarsh.get() * harsh + 0.15 * ramp(0.6, 0.95, sound.frenzy);
     let fire = goal.min(1.0) * (0.40 + 0.60 * edge) * (0.45 + 0.55 * sound.volume);
     let anger = (1.1 * harsh + 0.25 * ramp(7.0, 14.0, sound.rush) + 0.25 * ramp(0.25, 0.5, sound.rub)).min(1.0) * ramp(0.15, 0.45, harsh) * sound.volume;
     (fire, anger, edge)
@@ -49,13 +45,14 @@ impl Temper {
             self.fire = self.fire.max(0.75 * edge);
         }
         self.drops = sound.drops;
-        let tau = if fire > self.fire { 1.8 } else { 3.0 };
+        let tau = if fire > self.fire { K::JudgeRise } else { K::JudgeFall }.get();
         ease(&mut self.fire, fire, tau);
         ease(&mut self.anger, anger, 2.0);
         let storm = 0.5 * self.fire + 0.5 * self.anger;
-        self.raging = if storm > 0.52 { self.raging + dt } else { (self.raging - 3.0 * dt).max(0.0) }.min(PATIENCE + FILLS);
-        let goal = ramp(PATIENCE, PATIENCE + FILLS, self.raging) * ramp(0.35, 0.65, storm);
-        let tau = if goal > self.wild { 2.0 } else { RESTS / 2.0 };
+        let (patience, whole) = (K::StormPatience.get(), K::StormPatience.get() + K::StormFills.get());
+        self.raging = if storm > K::StormNeeds.get() { self.raging + dt } else { (self.raging - 3.0 * dt).max(0.0) }.min(whole);
+        let goal = ramp(patience, whole, self.raging) * ramp(0.35, 0.65, storm);
+        let tau = if goal > self.wild { 2.0 } else { K::StormRests.get() / 2.0 };
         ease(&mut self.wild, goal, tau);
         if self.wild < 0.002 {
             self.wild = 0.0;
@@ -63,16 +60,16 @@ impl Temper {
     }
 
     pub(super) fn fire(&self) -> f32 {
-        self.fire
+        stage::held(stage::ENERGY).unwrap_or((self.fire * K::Fire.get()).min(1.0))
     }
 
     pub(super) fn wild(&self) -> f32 {
-        self.wild
+        (stage::held(stage::STORM).unwrap_or(self.wild) * K::Storm.get()).min(1.0)
     }
 
     /// How chill it is, 0..1.
     pub(super) fn calm(&self) -> f32 {
-        1.0 - ramp(0.15, 0.5, self.fire)
+        stage::held(stage::CALM).unwrap_or(1.0 - ramp(K::CalmBelow.get(), K::CalmUpto.get().max(K::CalmBelow.get() + 0.01), self.fire()))
     }
 }
 

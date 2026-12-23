@@ -38,6 +38,8 @@ mod layout;
 mod panel;
 mod layers;
 mod sound;
+mod bench;
+mod tuning;
 
 use self::{layers::*, layout::*, panel::*};
 pub(crate) use self::layers::DOCK_RESERVE;

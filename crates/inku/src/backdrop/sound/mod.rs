@@ -32,7 +32,7 @@
 //!   how the glass is built.
 //! * The song's tempo is the pace of everything (`Song::speed`); in a slow one light dims soon and
 //!   lingers faintly (`Song::hush`), unless it is loud or its notes are long.
-//! * The longer the music goes on, the more what is subtle shows (`GROWS`); a pitch pushed far turns the
+//! * The longer the music goes on, the more what is subtle shows (`tune`); a pitch pushed far turns the
 //!   hue of the light where it stands (`hued` in sound.wgsl).
 //! * How loud it really is = how much of it all. It holds its breath with the music.
 //!
@@ -71,17 +71,14 @@ use self::line::WAVE;
 use self::scope::{GROOVE, Scope};
 use self::song::Song;
 use self::turns::{Extra, Like, Turns};
+use super::stage;
+use super::tune::{self, K};
 use super::{BLOBS, Uniforms, smoothstep};
 use inku_audio::{BANDS, FINE, Listener, Sound, Source};
 
 /// Listening goes on this long after the background was last drawn (switching windows back and
 /// forth would otherwise start it anew each time).
 const LINGER_US: i64 = 5_000_000;
-/// How strongly it all moves.
-const STRENGTH: f32 = 1.05;
-/// Music has to go on for so long for what is subtle to show at its strongest, and that is gone so long after it (s).
-const GROWS: f32 = 110.0;
-const FORGETS: f32 = 8.0;
 /// Motion below this cannot be seen.
 const STILL: f32 = 0.004;
 
@@ -201,6 +198,7 @@ pub(super) struct Heard {
     grown: [f32; 4],
     motes: [[f32; 4]; MOTES],
     cells: [[u32; 4]; CELLS / 16],
+    tune: [[f32; 4]; tune::FOURS],
 }
 
 impl Heard {
@@ -226,8 +224,6 @@ const LONGEST: f32 = 1.7;
 const RUNNERS: usize = 5;
 const RUN: f32 = 1.5;
 const RUN_GAP: f32 = 0.11;
-/// Another part of the song turns colours and side no sooner than this after the last (s).
-const TURN: f32 = 14.0;
 /// Pitch ranges that go together: bass, low mids, voice, treble.
 const GROUPS: [std::ops::Range<usize>; 4] = [0..4, 4..8, 8..12, 12..16];
 /// The shader's slow clock starts over here (every rate it is used at is a multiple of 0.01).
@@ -320,12 +316,18 @@ pub(super) struct Pulse {
     there: f32,
     /// How soon light dims now (`Song::hush`).
     hush: f32,
-    /// How long there has been music, 0..1 = `GROWS` seconds: what is subtle shows more and more.
+    /// How long there has been music, 0..1 (`tune`): what is subtle shows more and more.
     grown: f32,
     /// How far the pitches turn the inks' hue, 0..1: only when the sound is pushed far.
     pushed: f32,
     changes: u32,
-    /// The part of the song its colours are for, and whether the song begins with those of the second.
+    /// How much the music is, 0..1, over some seconds; for how long there has been any (s); another part has begun, and what colours it
+    /// has is not yet decided; the last note a runner ran for.
+    much: f32,
+    there_for: f32,
+    turning: bool,
+    last_note: f32,
+    /// Which colours the part of the song has: 0 = on a quiet ground, 1 = on the strongest; and whether the song begins with those of the second.
     part: u32,
     odd: u32,
     /// Since the song last turned colours and side (s).
@@ -336,6 +338,9 @@ pub(super) struct Pulse {
     wave_age: f32,
     /// How long the picture stays fine after the last sound (s).
     finely: f32,
+    /// Since the last beat, and its own even time (s), for the knobs that go with them (`tune::drive`).
+    beaten: f32,
+    lasted: f64,
 }
 
 impl Default for Pulse {
@@ -401,13 +406,19 @@ impl Default for Pulse {
             grown: 0.0,
             pushed: 0.0,
             changes: 0,
+            much: 0.0,
+            there_for: 0.0,
+            turning: false,
+            last_note: 0.0,
             part: 0,
             odd: 0,
-            turned: TURN,
+            turned: 1e6,
             tension: 0.0,
             waves: 0,
             wave_age: WAVE_LIFE,
             finely: 0.0,
+            beaten: 0.0,
+            lasted: 0.0,
         }
     }
 }
@@ -421,19 +432,20 @@ impl Pulse {
         // How energetic the song is, and how much its hits are really hits.
         let (fire, pulse) = (self.song.fire(), self.song.pulse());
         let calmly = |calm: f32, wild: f32| calm + (wild - calm) * fire;
+        let (rise, fall) = (K::Rise.get(), K::Fall.get());
         // (Up at once, down gently: a hit is seen as it is heard, and nothing flickers. Calm music
         // swells and sinks.)
         for ((shown, usual), &heard) in self.bands.iter_mut().zip(&mut self.usual).zip(&sound.bands) {
             let goal = (heard + calmly(0.1, 0.7) * (heard - *usual)).clamp(0.0, 1.2);
             ease(usual, heard, 1.2);
-            let tau = if goal > *shown { calmly(0.11, 0.014) } else { calmly(0.50, 0.12) };
+            let tau = if goal > *shown { calmly(0.11, 0.014) * rise } else { calmly(0.50, 0.12) * fall };
             ease(shown, goal, tau);
         }
         for (shown, &heard) in self.pan.iter_mut().zip(&sound.pan) {
             ease(shown, heard, 0.2);
         }
         for (shown, &heard) in self.fine.iter_mut().zip(sound.fine.as_flattened()) {
-            ease(shown, heard, if heard > *shown { calmly(0.09, 0.010) } else { calmly(0.40, 0.09) });
+            ease(shown, heard, if heard > *shown { calmly(0.09, 0.010) * rise } else { calmly(0.40, 0.09) * fall });
         }
         for (shown, &heard) in self.apart.iter_mut().zip(&sound.apart) {
             ease(shown, heard, 0.4);
@@ -447,15 +459,15 @@ impl Pulse {
         let speed = self.song.speed();
         for (i, phase) in self.phases.iter_mut().enumerate() {
             // (All run out equally fast, so short ones pass more often.)
-            let often = 0.11f32.powf(-(i as f32) / (RIPPLES - 1) as f32) / LONGEST;
-            *phase = (*phase + dt * speed * often * std::f32::consts::TAU) % std::f32::consts::TAU;
+            let often = K::RippleShort.get().powf(-(i as f32) / (RIPPLES - 1) as f32) / LONGEST;
+            *phase = (*phase + dt * speed * K::RippleSpeed.get() * often * std::f32::consts::TAU) % std::f32::consts::TAU;
         }
         ease(&mut self.level, sound.level, 0.4);
         ease(&mut self.lift, sound.lift, 1.0);
         // How loud it really is counts most: a whisper is a breath on the glass.
         let tau = if sound.volume > self.volume { 0.05 } else { 0.4 };
         ease(&mut self.volume, sound.volume, tau);
-        let loud = (0.35 + 0.65 * self.level) * (0.85 + 0.15 * self.lift) * (0.35 + 0.65 * self.volume);
+        let loud = (0.35 + 0.65 * self.level) * (0.85 + 0.15 * self.lift) * (K::Quiet.get() + (1.0 - K::Quiet.get()) * self.volume);
         ease(&mut self.energy, sound.bands.iter().sum::<f32>() / BANDS as f32, 0.6);
         ease(&mut self.balance, sound.balance, 0.3);
         ease(&mut self.tone[0], sound.tone[0], 0.8);
@@ -463,11 +475,13 @@ impl Pulse {
 
         // Hits. (Hard ones do more than soft ones.)
         if sound.beats > self.beats {
-            self.struck = self.struck.max((0.15 + 0.95 * sound.beat_force * sound.beat_force) * loud * pulse * calmly(0.25, 1.1));
+            self.struck = self.struck.max((0.15 + 0.95 * sound.beat_force * sound.beat_force) * loud * pulse * calmly(0.25, 1.1) * K::Kick.get());
         }
+        self.beaten = if sound.beats != self.beats { 0.0 } else { self.beaten + dt };
+        self.lasted += dt as f64;
         self.beats = sound.beats;
         let relaxed = speed.powf(-0.6);
-        ease(&mut self.struck, 0.0, 0.16 * relaxed);
+        ease(&mut self.struck, 0.0, K::KickFades.get() * relaxed);
         let struck = self.struck;
         let kick_before = self.kick;
         ease(&mut self.kick, struck, calmly(0.05, 0.012));
@@ -478,7 +492,7 @@ impl Pulse {
             self.snapped = (0.3 + 0.7 * sound.snap_force) * loud * calmly(0.0, 1.15) * if sound.snaps.is_multiple_of(2) { 1.0 } else { -1.0 };
         }
         self.snaps = sound.snaps;
-        ease(&mut self.snapped, 0.0, 0.22 * relaxed);
+        ease(&mut self.snapped, 0.0, K::SnareFades.get() * relaxed);
         let snapped = self.snapped;
         ease(&mut self.twist, snapped, 0.05);
         ease(&mut self.gleam, 0.0, 0.2 * relaxed);
@@ -508,15 +522,15 @@ impl Pulse {
         let of = |extra: Extra| self.turns.of(extra);
         let much = Much { shafts: of(Extra::Shafts), motes: of(Extra::Motes), figures: of(Extra::Figures), life: of(Extra::Life), wild: self.song.wild() };
         self.living.advance(dt, sound, much, loud, (speed, like.calm, self.song.period()));
-        self.print.advance(dt, sound, Now { part: self.part + self.odd, fire, dots: of(Extra::Pixels), letters: of(Extra::Letters), falls: of(Extra::Fall), seen: self.ways });
-        ease(&mut self.stiff, 0.8 + 0.18 * smoothstep(0.4, 0.9, sound.steady) * pulse, 2.0);
+        self.print.advance(dt, sound, Now { fire, calm: like.calm, dots: of(Extra::Pixels), letters: of(Extra::Letters), falls: of(Extra::Fall), seen: self.ways });
+        ease(&mut self.stiff, (K::LineStiff.get() + 0.18 * smoothstep(0.4, 0.9, sound.steady) * pulse).min(1.0), 2.0);
         let (playing, tau) = if sound.volume > 0.02 { (1.0, 2.0) } else { (0.0, 1.2) };
         ease(&mut self.there, playing, tau);
-        self.grown = (self.grown + if sound.volume > 0.02 { dt / GROWS } else { -dt / FORGETS }).clamp(0.0, 1.0);
+        self.grown = (self.grown + if sound.volume > 0.02 { dt / K::Grows.get() } else { -dt / K::Forgets.get() }).clamp(0.0, 1.0);
         let peak = sound.fine.as_flattened().iter().fold(0.0f32, |a, &b| a.max(b));
         let far = smoothstep(0.55, 0.9, sound.volume * sound.level) * smoothstep(0.6, 0.95, peak) * (0.35 + 0.65 * fire);
         let tau = if far > self.pushed { 0.25 } else { 1.2 };
-        ease(&mut self.pushed, far, tau);
+        ease(&mut self.pushed, far * K::Hue.get(), tau);
         self.run(dt, sound, loud);
         self.hush = self.song.hush(loud);
         self.rings.advance(dt, sound, loud, speed, self.hush, (fire, pulse));
@@ -526,16 +540,26 @@ impl Pulse {
         // Another part of the song: other colours next to these (a known part its own again), and
         // it comes from the other side.
         self.turned += dt;
-        if sound.changes != self.changes && self.turned > TURN {
-            self.part = sound.part;
-            self.side_goal = (sound.part % 2) as f32;
+        if sound.changes != self.changes && self.turned > K::Turn.get() {
+            self.turning = true;
             (self.changes, self.turned) = (sound.changes, 0.0);
+        }
+        // (First it is heard what the part is like: a full, driving one has the strongest colour all over, a quiet one is on a quiet ground.)
+        let full = sound.bands.iter().filter(|&&b| b > 0.15).count() as f32 / BANDS as f32;
+        let tau = (0.4 * self.there_for).clamp(0.5, 5.0);
+        ease(&mut self.much, 0.6 * fire + 0.4 * full * sound.volume, tau);
+        self.there_for = if sound.volume > 0.02 { self.there_for + dt } else { 0.0 };
+        let known = self.there_for > 5.0 && self.there_for - dt <= 5.0;
+        if known || self.turning && self.turned > 5.0 {
+            let filled = self.much > K::Filled.get() + if self.part == 1 { -0.04 } else { 0.04 };
+            (self.part, self.turning) = (filled as u32, false);
+            self.side_goal = (sound.tone[0] > 0.0) as u8 as f32;
         }
         ease(&mut self.side, self.side_goal, 3.0);
         // Out of the canvas; inwards too while something is coming or going, a little from the side
         // where the scene is.
         let sideways = 0.35 * self.scenes.how_much(Scene::Stream);
-        let inwards = 0.7 * smoothstep(0.2, 0.7, self.tension).max(smoothstep(0.35, 0.7, -sound.swell));
+        let inwards = K::AirInwards.get() * smoothstep(0.2, 0.7, self.tension).max(smoothstep(0.35, 0.7, -sound.swell));
         // (Whatever else there is, the canvas goes on giving off the sound.)
         let goal = [1.0 - inwards - 0.5 * sideways * (1.0 - inwards), inwards, (1.0 - inwards) * sideways];
         for (now, goal) in self.from.iter_mut().zip(goal) {
@@ -559,6 +583,39 @@ impl Pulse {
         self.shimmer = (self.shimmer + (dt * speed * self.feel.pace() * (0.4 + 1.8 * self.now[3] + 0.9 * self.kick)) as f64) % LAP;
         self.rays = (self.rays + (dt * speed * self.feel.pace() * (0.3 + 1.5 * self.now[2])) as f64) % LAP;
         self.flow += (dt * self.feel.pace() * speed * self.share() * calmly(0.35, 1.1) * (1.8 * self.energy + 1.4 * (self.kick + kick_before))) as f64;
+        tune::drive(self.strong(sound));
+    }
+
+    /// How strong each of `tune::FOLLOWS` is now, 0..1.
+    fn strong(&self, sound: &Sound) -> [f32; tune::FOLLOWS.len()] {
+        let period = self.song.period().max(0.1);
+        let wave = |long: f64| (0.5 - 0.5 * (self.lasted / long * std::f64::consts::TAU).cos()) as f32;
+        let here = smoothstep(0.0, 0.2, self.there);
+        [
+            0.0, self.kick, self.gleaming, self.frost, self.now[0], self.now[1], self.now[2], self.now[3], self.volume * sound.level.max(0.5),
+            self.song.fire() * here, self.song.calm() * here, self.song.wild(), self.tension, self.line_now[0] * smoothstep(0.05, 0.2, self.line_now[1]),
+            (1.0 - self.beaten / period).max(0.0) * here, wave(4.0 * period as f64) * here, wave(20.0),
+        ]
+    }
+
+    /// As if nothing had been heard yet, in the colours there are.
+    pub(super) fn anew(&self) -> Pulse {
+        Pulse { colours: self.colours.clone(), ways: self.ways, ..Pulse::default() }
+    }
+
+    /// To the song's other colours, now.
+    pub(super) fn turn(&mut self) {
+        (self.part, self.turning, self.turned) = (1 - self.part, false, 0.0);
+        self.side_goal = 1.0 - self.side_goal;
+    }
+
+    /// From beat to beat (s).
+    pub(super) fn period(&self) -> f32 {
+        self.song.period()
+    }
+
+    pub(super) fn energetic(&self) -> f32 {
+        self.song.fire()
     }
 
     /// Which song the player says is playing (`Ear::song`).
@@ -571,7 +628,11 @@ impl Pulse {
     pub(super) fn tint(&mut self, dt: f32, from: (&[Swatch], &[Swatch], bool)) {
         let heard = self.there > 0.02;
         // (Without a sound only the drawing counts, as in the background itself.)
-        let (from, part) = if heard { (from, self.part + self.odd) } else { ((from.0, &[][..], false), 0) };
+        let part = match K::Ground.get() as u8 {
+            0 => self.part + self.odd,
+            set => u32::from(set - 1),
+        };
+        let (from, part) = if heard { (from, part) } else { ((from.0, &[][..], false), 0) };
         self.colours.advance(dt, from, part, heard);
     }
 
@@ -589,9 +650,10 @@ impl Pulse {
         if sound.notes != self.notes && self.note_age > RUN_GAP {
             self.note_age = 0.0;
             let oldest = self.runners.iter_mut().max_by(|a, b| a[3].total_cmp(&b[3])).expect("some");
-            // From where its pitch stands on the border: low below, high above, left and right in turn.
-            let way = if sound.notes.is_multiple_of(2) { 1.0 } else { -1.0 };
-            *oldest = [way * 0.5 * sound.note, way, 1.3 * loud, 0.0];
+            // From where its pitch stands on the border: low below, high above; on the right when the tune goes up, on the left when down.
+            let way = if sound.note >= self.last_note { 1.0 } else { -1.0 };
+            self.last_note = sound.note;
+            *oldest = [way * 0.5 * sound.note, way, K::RunnerInk.get() * loud, 0.0];
         }
         self.notes = sound.notes;
     }
@@ -663,6 +725,18 @@ impl Pulse {
         format!("{}| {}{}| {} {:?}", self.scenes.shown(), self.turns.named(), self.print.named(), self.scenes.scores(), self.song)
     }
 
+    /// What is heard and what comes of it, for who tunes it (`tune::tell`).
+    pub(super) fn told(&self, sound: &Sound) -> tune::Heard {
+        if self.there < 0.02 {
+            return tune::Heard::default();
+        }
+        let (fire, calm, wild) = (self.song.fire(), self.song.calm(), self.song.wild());
+        let of = |group: usize| sound.bands[GROUPS[group].clone()].iter().fold(0.0f32, |a, &b| a.max(b));
+        let levels = [sound.volume, fire, calm, wild, sound.punch, sound.harsh, sound.bright, sound.clear, sound.steady, self.tension, of(0), of(1), of(2), of(3), sound.wide];
+        let levels = tune::LEVELS.iter().zip(levels).map(|(l, v)| (l.0, v.clamp(0.0, 1.0))).collect();
+        tune::Heard { bpm: 60.0 / self.song.period().max(0.1), levels, scenes: self.scenes.told(), effects: self.turns.told() }
+    }
+
     pub(super) fn leading(&self) -> String {
         self.scenes.leading()
     }
@@ -671,13 +745,19 @@ impl Pulse {
         self.flow
     }
 
+    /// Whether the song's strongest colour is the ground now.
+    #[cfg(test)]
+    fn filled(&self) -> bool {
+        (self.part + self.odd) % 2 == 1
+    }
+
     /// How much is playing, 0..1.
     fn presence(&self) -> f32 {
         (4.0 * self.energy).min(1.0)
     }
 
     fn share(&self) -> f32 {
-        STRENGTH * (0.68 + 0.42 * self.song.fire()) * (1.0 - 0.65 * self.calm)
+        K::Strength.get() * (0.68 + 0.42 * self.song.fire()) * (1.0 - K::Drawing.get() * self.calm)
     }
 
     /// Put the motion into a frame's uniforms.
@@ -700,7 +780,7 @@ impl Pulse {
             let blob = &mut u.blob[i];
             blob[3] = soft;
             blob[0] += 0.12 * self.balance * band;
-            blob[2] *= 1.0 + 0.5 * band.max(along) + 0.15 * kick;
+            blob[2] *= 1.0 + K::Swell.get() * band.max(along) + 0.15 * kick;
             let colour = &mut u.pal[i];
             self.colours.settle(colour, self.there);
             // Major is a touch lighter, minor darker (paper hardly: grey is not a mood).
@@ -708,7 +788,7 @@ impl Pulse {
         }
         // Waiting for the bass, the colours drain.
         self.colours.settle(&mut u.base, self.there);
-        let drained = 1.0 - 0.25 * self.tension * share.min(1.0);
+        let drained = 1.0 - K::Drains.get() * self.tension * share.min(1.0);
         for c in u.pal.iter_mut().chain([&mut u.base]) {
             c[1] *= drained;
             c[2] *= drained;
@@ -719,7 +799,7 @@ impl Pulse {
         u.b[2] = (u.b[2] + 0.2 * self.now[3] * share) * (1.0 - 0.8 * flat); // the seams where blobs meet
         u.b[3] *= 1.0 - 0.8 * flat;
         u.e[0] *= 1.0 - (0.25 + 0.55 * flat) * self.there; // how far the border's colours go on
-        u.glow[0] *= self.living.floats(); // its shadow
+        u.glow[0] *= self.living.floats() * (1.0 + (K::Shadow.get() - 1.0) * self.there); // its shadow
         u.glow[1] *= 1.0 + 0.2 * kick; // the canvas's glow
         u.sound = self.heard(u, share);
     }
@@ -734,7 +814,7 @@ impl Pulse {
         let size = w.max(h) * (0.5 + 0.5 * smoothstep(0.0, 0.5, span));
         // Swells cross about a third of the window a second, less in a slow song.
         let pace = self.song.speed().powf(0.8);
-        let speed = 0.36 * size * pace;
+        let speed = K::AirSpeed.get() * size * pace;
         let light = u.pal.iter().map(|c| c[0]).sum::<f32>() / BLOBS as f32;
         // The canvas's middle in the world (`world` in backdrop.wgsl).
         let middle = [(u.d[2] - u.d[0]) * u.c[2], (u.d[3] - u.d[1]) * u.c[2]];
@@ -751,16 +831,16 @@ impl Pulse {
         rip[3] = self.turns.of(Extra::Letters);
         // (Dots and cells are part of the picture round the canvas: they get smaller with it, down to what can still be seen.)
         let nigh = span / 0.45;
-        let (dot, cell) = ((5.0 * nigh).clamp(2.2, 5.0), w.max(h) / 44.0 * nigh.clamp(0.25, 1.0));
+        let (dot, cell) = (K::DotSize.get() * nigh.clamp(0.44, 1.0), w.max(h) / 44.0 * nigh.clamp(0.25, 1.0) * K::CellSize.get());
         let mut heard = Heard {
             // (Gone a third of the window out; a hall carries it further.)
-            how: [share, PAST_HZ / speed, self.since, (0.24 + 0.22 * tail) * size],
+            how: [share, PAST_HZ / speed, self.since, K::AirFar.get() * (1.0 + K::AirHall.get() * tail) * size],
             from: [self.side * window, self.from[0], self.from[1], self.from[2]],
             middle: [middle[0], middle[1], size, paper],
             now: [rings[0], self.now[1], self.now[2], self.now[3]],
             time: [self.feel.drift(), self.gleaming, self.frost, self.wave_age * 0.7 * size],
             // (The lamp goes round slowly, never far from the upper left.)
-            mood: [left * left * smoothstep(0.0, 0.1, self.wave_age) * fire, self.volume * self.level, self.ring, 3.9 + 0.5 * (self.feel.drift() * 0.1).sin()],
+            mood: [left * left * smoothstep(0.0, 0.1, self.wave_age) * fire, self.volume * self.level, self.ring, K::GlassLamp.get() + 0.5 * (self.feel.drift() * 0.1).sin()],
             bands: fours(&self.bands),
             pan: fours(&self.pan),
             notes: std::array::from_fn(|i| std::array::from_fn(|j| self.feel.notes[i * 4 + j])),
@@ -770,7 +850,7 @@ impl Pulse {
             air: [self.twist, self.balance, self.shimmer as f32, self.rays as f32],
             runners: self.runners.map(|[from, way, strength, age]| {
                 let left = 1.0 - age / RUN;
-                [from + way * 0.36 * (1.0 - left * left), way, strength * left * smoothstep(0.0, 0.06, age) * self.turns.of(Extra::Runners), 0.0]
+                [from + way * K::RunnerFar.get() * (1.0 - left * left), way, strength * left * smoothstep(0.0, 0.06, age) * self.turns.of(Extra::Runners), 0.0]
             }),
             fine: fours(&rounded(&self.fine)),
             apart: fours(&self.apart),
@@ -788,10 +868,10 @@ impl Pulse {
             groove: [[0.0; 4]; GROOVE / 4],
             shapes: [[[0.0; 4]; 16]; RINGS],
             long: [[[0.0; 4]; 2]; 12],
-            figure: self.song.figure(),
+            figure: { let [had, has, way, _] = self.song.figure(); [had, has, way, stage::view()] },
             bent: self.song.bent(),
             // (Colours part a hair, and only where there is much energy.)
-            fire: [fire, 0.20 * fire * fire * (0.35 + 0.65 * self.volume * self.level.max(self.kick)), self.turns.of(Extra::Pixels), self.turns.of(Extra::Tongues)],
+            fire: [fire, K::Apart.get() * fire * fire * (0.35 + 0.65 * self.volume * self.level.max(self.kick)), self.turns.of(Extra::Pixels), self.turns.of(Extra::Tongues)],
             inks: self.colours.inks(),
             living: [0.0; 4],
             storm: [0.0; 4],
@@ -804,6 +884,7 @@ impl Pulse {
             grown: [smoothstep(0.1, 1.0, self.grown), self.pushed, 0.0, self.print.age()],
             motes: [[0.0; 4]; MOTES],
             cells: [[0; 4]; CELLS / 16],
+            tune: tune::fours(),
         };
         self.scope.draw(&mut heard);
         self.living.draw(&mut heard);
@@ -813,6 +894,17 @@ impl Pulse {
         self.long.draw(self.turns.of(Extra::Petals), self.song.period(), self.rough, &mut heard);
         heard
     }
+}
+
+/// The effects and the scenes by name, as they are numbered.
+#[cfg(test)]
+pub(super) fn effects() -> Vec<String> {
+    Turns::names().map(String::from).to_vec()
+}
+
+#[cfg(test)]
+pub(super) fn scenes() -> Vec<String> {
+    Scenes::names().to_vec()
 }
 
 /// What is left of a light `x` of its lifetimes after it was given off. With `hush` it is dim much
@@ -982,5 +1074,95 @@ mod tests {
         };
         let (slow, fast) = (run(60), run(240));
         assert!((slow.0 - fast.0).abs() < 0.01 && (slow.1 / fast.1 - 1.0).abs() < 0.05, "{slow:?} {fast:?}");
+    }
+
+    /// What the background does over a sound, a line a second: the effects there are (`Turns`), the leading scene, the part's colours.
+    fn done(sounds: &[Sound]) -> (Vec<(Vec<&'static str>, String, bool)>, [f32; 3], Vec<Vec<f32>>) {
+        let mut pulse = Pulse { ways: 255, ..Pulse::default() };
+        let mut all = Vec::new();
+        let mut like = [0.0; 3];
+        let mut plain = Vec::new();
+        for (i, sound) in sounds.iter().enumerate() {
+            pulse.advance(inku_audio::testing::EVERY as f32, sound, false);
+            if i % 94 == 93 {
+                all.push((pulse.turns.there(), pulse.scenes.leading(), pulse.filled()));
+                plain.push(pulse.turns.plain().into_iter().chain(pulse.scenes.plain()).chain([pulse.much]).collect());
+            }
+            let n = (i + 1) as f32;
+            for (mean, now) in like.iter_mut().zip([pulse.song.fire(), pulse.song.calm(), pulse.song.wild()]) {
+                *mean += (now - *mean) / n;
+            }
+        }
+        (all, like, plain)
+    }
+
+    /// Run by hand (`inku_audio::testing::each_real`): what real songs bring, how energetic they are taken for, and whether they bring the same when one
+    /// starts to listen 21.3 s later, or from a quieter, noisy copy.
+    #[test]
+    #[ignore = "needs songs"]
+    fn real_songs() {
+        use inku_audio::testing::{EVERY, each_real, heard};
+        let of = |song: inku_audio::testing::Real| {
+            let whole = heard(song.frames.iter().copied());
+            let from = 2000usize;
+            let late = heard(song.frames[(from as f64 * EVERY * 48000.0) as usize..].iter().copied());
+            let mut seed = 5u32;
+            let mut noise = || { seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); seed as i32 as f32 / i32::MAX as f32 * 0.0006 };
+            let copy = heard(song.frames.iter().map(|(l, r)| (l * 0.4 + noise(), r * 0.4 + noise())));
+            let (a, like, plain) = done(&whole);
+            let (b, _, _) = done(&late);
+            let (c, _, _) = done(&copy);
+            // (The same: of all the effects either has, those both have. From 25 s into the later one.)
+            let same = |x: &[(Vec<&'static str>, String, bool)], y: &[(Vec<&'static str>, String, bool)]| {
+                let near = |all: &[(Vec<&'static str>, String, bool)], i: usize, e: &'static str| all[i.saturating_sub(2)..(i + 3).min(all.len())].iter().any(|t| t.0.contains(&e));
+                let (mut both, mut any, mut scene, mut ground, n) = (0.0, 0.0, 0.0, 0.0, x.len().min(y.len()));
+                for i in 25..n {
+                    let shared = x[i].0.iter().filter(|e| near(y, i, e)).count() + y[i].0.iter().filter(|e| near(x, i, e)).count();
+                    let all = x[i].0.len() + y[i].0.len();
+                    (both, any) = if all == 0 { (both + 1.0, any + 1.0) } else { (both + shared as f32 / all as f32, any + 1.0) };
+                    scene += (x[i].1 == y[i].1) as u8 as f32;
+                    ground += (x[i].2 == y[i].2) as u8 as f32;
+                }
+                [both / any, scene / any, ground / any].map(|v: f32| if v.is_finite() { v } else { 1.0 })
+            };
+            let skip = (from as f64 / 94.0).round() as usize;
+            let (late, copy) = (same(&a[skip.min(a.len())..], &b), same(&a, &c));
+            let mut line = String::new();
+            let mut last: Option<&(Vec<&'static str>, String, bool)> = None;
+            for (i, now) in a.iter().enumerate() {
+                if last.is_none_or(|l| l.0 != now.0 || l.1 != now.1 || l.2 != now.2) {
+                    line += &format!("{i}:{}{}/{} ", now.0.join("+"), if now.2 { "*" } else { "" }, now.1);
+                }
+                last = Some(now);
+            }
+            println!("REAL {:28} fire {:.2} calm {:.2} wild {:.2} | same later {:3.0}% scene {:3.0}% ground {:3.0}%, in a copy {:3.0}% {:3.0}% {:3.0}% | {} | {line}", song.name, like[0], like[1], like[2], late[0] * 100.0, late[1] * 100.0, late[2] * 100.0, copy[0] * 100.0, copy[1] * 100.0, copy[2] * 100.0, song.feel);
+            let mut count = std::collections::BTreeMap::new();
+            a.iter().flat_map(|t| &t.0).for_each(|e| *count.entry(*e).or_insert(0usize) += 1);
+            (late, copy, count, a.len(), a.iter().filter(|t| t.0.is_empty()).count(), like[0], song.feel, plain, a.iter().map(|t| t.1.clone()).collect::<Vec<_>>(), a.iter().filter(|t| t.2).count())
+        };
+        let all = each_real(of);
+        let n = all.len() as f32;
+        let mean = |f: &dyn Fn(&([f32; 3], [f32; 3])) -> f32| all.iter().map(|a| f(&(a.0, a.1))).sum::<f32>() / n * 100.0;
+        println!("REALS same later {:.0}% scene {:.0}% ground {:.0}%, in a copy {:.0}% {:.0}% {:.0}%", mean(&|a| a.0[0]), mean(&|a| a.0[1]), mean(&|a| a.0[2]), mean(&|a| a.1[0]), mean(&|a| a.1[1]), mean(&|a| a.1[2]));
+        let seconds: usize = all.iter().map(|a| a.3).sum();
+        for e in Turns::names() {
+            let (there, songs) = all.iter().filter_map(|a| a.2.get(e)).fold((0, 0), |(t, s), c| (t + c, s + 1));
+            println!("REALS {e:10} {:4.1}% of the time, in {songs} songs", there as f32 / seconds as f32 * 100.0);
+        }
+        for e in ["Stream", "Reeds", "Aurora", "Drops", "Bloom"] {
+            let of = |a: &Vec<String>| a.iter().filter(|s| *s == e).count();
+            println!("REALS {e:10} {:4.1}% of the time, leads in {} songs", all.iter().map(|a| of(&a.8)).sum::<usize>() as f32 / seconds as f32 * 100.0, all.iter().filter(|a| of(&a.8) > 20).count());
+        }
+        println!("REALS strongest colour all over {:.1}%", all.iter().map(|a| a.9).sum::<usize>() as f32 / seconds as f32 * 100.0);
+        if let Ok(to) = std::env::var("INKU_SCORES") {
+            let lines: String = all.iter().flat_map(|a| a.7.iter().skip(8)).map(|v| v.iter().map(|x| format!("{x:.3}\t")).collect::<String>() + "\n").collect();
+            std::fs::write(to, lines).expect("written");
+        }
+        println!("REALS none of them {:.1}%", all.iter().map(|a| a.4).sum::<usize>() as f32 / seconds as f32 * 100.0);
+        // (Who wrote them calls some calm and some aggressive or intense: how often one of these is taken for more energetic than one of those.)
+        let fires = |words: &[&str]| all.iter().filter(|a| words.iter().any(|w| a.6.contains(w))).map(|a| a.5).collect::<Vec<_>>();
+        let (calm, wild) = (fires(&["Calming", "Relaxed"]), fires(&["Aggressive", "Intense"]));
+        let right = calm.iter().flat_map(|c| wild.iter().map(move |w| (w > c) as u8 as f32)).sum::<f32>() / (calm.len() * wild.len()).max(1) as f32;
+        println!("REALS calm and intense told apart {:.1}%", right * 100.0);
     }
 }

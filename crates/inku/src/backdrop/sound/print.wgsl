@@ -83,13 +83,13 @@ fn letter(bright: f32, within: vec2<f32>, px: f32) -> f32 {
 fn sorted(s: vec2<f32>, q: Square) -> vec4<f32> {
     let size = u.sound.middle.z;
     let x = q.id.x;
-    let long = size * (0.10 + 0.16 * chance(vec2<f32>(floor(x / 10.0), 3.0)));
+    let long = tune(K_LOOK_SORT_FAR) * size * (0.10 + 0.16 * chance(vec2<f32>(floor(x / 10.0), 3.0)));
     // (Neighbours begin at nearly the same height: a torn edge, not noise.)
     let from_ = size * (0.10 * sin(x * 0.055 + 1.0) + 0.05 * sin(x * 0.19) + 0.035 * chance(vec2<f32>(x, 7.0)));
     // (They dance: each stands as high as its pitch is loud, low ones in the middle.)
     let pitch = min(u32(abs(s.x - u.sound.middle.x) / size * 32.0), 15u);
     let y = (s.y - u.sound.middle.y + from_ + 0.045 * size * u.sound.bands[pitch / 4u][pitch % 4u]) / long;
-    let on = f32(chance(vec2<f32>(floor(x / 18.0), floor(y) + 40.0)) < 0.55 * u.sound.cut.x);
+    let on = f32(chance(vec2<f32>(floor(x / 18.0), floor(y) + 40.0)) < tune(K_LOOK_SORT_MUCH) * u.sound.cut.x);
     let t = fract(y);
     return vec4<f32>(s.x, mix(s.y, s.y - (0.9 * t) * long, on), t, on);
 }
@@ -110,7 +110,6 @@ fn jagged(x: f32, seed: f32) -> f32 {
 // A rip in the picture, as a screen tears: from under the canvas outwards strips of it, each a few whole squares wide, jump
 // apart one after the other. They stand still, but for one or two that a beat makes jump again, and snap shut from
 // the tip. Along its edges squares come off. All of it lies along the drawing's own rows or columns.
-const RIPPED = 4.2; // (as in print.rs)
 
 struct Rip {
     hole: f32,        // 0..1: here one looks through it
@@ -124,7 +123,7 @@ fn rip_at(s: vec2<f32>, away: f32) -> Rip {
     var rip = Rip(0.0, vec2<f32>(0.0), vec2<f32>(0.0), 0.0, 0.0);
     let age = u.sound.grown.w;
     let size = u.sound.middle.z;
-    let long = 0.40 * size;
+    let long = tune(K_TEAR_LONG) * size;
     if u.sound.print_.y < 0.004 || away > long + 0.1 * size {
         return rip;
     }
@@ -155,13 +154,13 @@ fn rip_at(s: vec2<f32>, away: f32) -> Rip {
     let runs = lean * mid + size * (0.030 * jagged(mid / size * 9.0, seed + 2.0) + 0.014 * jagged(mid / size * 31.0, seed + 3.0));
     // (Each is there at once when its turn comes: no easing a hand would do.)
     let begins = 0.24 * max(far, 0.0) + 0.07 * own;
-    let ends = RIPPED - 0.85 + 0.55 * (1.0 - max(far, 0.0)) + 0.10 * own;
+    let ends = tune(K_TEAR_LASTS) - 0.85 + 0.55 * (1.0 - max(far, 0.0)) + 0.10 * own;
     let open = (1.0 - exp(-max(age - begins, 0.0) / 0.035)) * exp(-max(age - ends, 0.0) / 0.030);
     let beat = u.sound.stiff.w;
     let jumps = f32(chance(vec2<f32>(strip + beat * 5.0, seed + 4.0)) > 0.90);
     let off = (chance(vec2<f32>(strip, beat + seed)) - 0.5) * 0.05 * size * jumps * open;
     let y = b - floor((runs + off) / g + 0.5) * g;
-    let gap = floor(0.034 * size * open * pow(1.0 - max(far, 0.0), 0.6) * (0.25 + 1.0 * own * own + 0.25 * jumps) / g + 0.5) * g;
+    let gap = floor(tune(K_TEAR_WIDE) * size * open * pow(1.0 - max(far, 0.0), 0.6) * (0.25 + 1.0 * own * own + 0.25 * jumps) / g + 0.5) * g;
     let beyond = abs(y) - gap;
     let shift = sign(y) * gap * exp(-max(beyond, 0.0) / (0.07 * size)) * (0.6 + 0.8 * chance(vec2<f32>(strip, seed + 6.0)));
     rip.push = select(vec2<f32>(shift, 0.0), vec2<f32>(0.0, shift), flat_);

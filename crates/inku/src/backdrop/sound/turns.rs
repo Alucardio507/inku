@@ -1,10 +1,14 @@
 //! Which effects there are beside what the canvas itself gives off (the main line, the hits' rings,
 //! the light in the air): all at once they would only be noise. Each belongs to one kind of sound
-//! (`suits`) and comes when that is heard, so the same music always brings the same ones; nothing is
-//! left to chance. One at a time, the one that suits best, and it stays for as long as the music goes on doing what
-//! brought it, a steady rhythm above all; then for a while there is none. Every other time what prints the picture (`GUESTS`)
-//! joins one that has been there for a bit, and the two become one: cells made of letters, a spiral in dots. They fade in and out over seconds, slowly in calm music.
+//! (`suits`), each as picky (its rarity in `tune`) as it takes, so that over many real songs none is always there and none hardly ever. The one whose sound is heard most
+//! leads for as long as that goes on, and is the stronger the more there is of it; where nothing stands out there is none.
+//! Only what is heard decides, over the last seconds: no turns, no clocks, no counting, so the same music brings the same
+//! ones, from wherever one begins to listen. In a song's loud passages what prints the picture (`GUESTS`)
+//! joins the one that leads, and the two become one: cells made of letters, a spiral in dots. They fade in and out over seconds, slowly in calm music.
+//! The poster changes all of the picture: it leaves after a while and then rests, however well it suits. When each comes and how
+//! strong it is can be set by hand (`tune`).
 
+use super::super::tune::{self, K};
 use inku_audio::Sound;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -42,71 +46,43 @@ use Extra::*;
 
 const EXTRAS: usize = 13;
 const ALL: [Extra; EXTRAS] = [Spiral, Pixels, Letters, Tongues, Runners, Petals, Shafts, Motes, Figures, Sort, Fall, Poster, Life];
-/// It has to suit this well to come, and goes when it does no more than this.
-const COMES_AT: f32 = 0.42;
-const GOES_AT: f32 = 0.24;
-/// How much longer it holds on in a rhythm that repeats.
-const HOLDS: f32 = 0.10;
-/// One that is there stays this long at least (s), and makes way only for one that suits so much better, once it has been
-/// there for `SETTLED`.
-const LEAST: f32 = 9.0;
-const BETTER: f32 = 0.20;
-const SETTLED: f32 = 24.0;
-/// For so long there is none after one has gone (s); in calm music, where they are quiet, hardly.
-const NONE: f32 = 12.0;
-/// How much less one suits that has been there for long.
-const WEARY: f32 = 0.30;
-/// How long they take to come and to go (s); in calm music so many times as long.
-const COMES: f32 = 1.6;
-const GOES: f32 = 2.2;
-const SLOWER: f32 = 2.0;
-/// What prints the picture coarsely (`PRINTED`) stays so long at most, and then none of it comes for so long (s).
-const PRINTED: [Extra; 5] = [Pixels, Letters, Sort, Fall, Poster];
-const PRINT_STAYS: f32 = 26.0;
-const PRINT_RESTS: f32 = 45.0;
-/// What may join one that has been there for so long (s), at how much suiting, and for how long at most (s).
+/// How long it listens before it first chooses (s).
+const FIRST: f32 = 4.0;
+/// By then it is known better, and it chooses once more as if there were none (s).
+const KNOWN: f32 = 14.0;
+/// What may join which.
 const GUESTS: [Extra; 3] = [Pixels, Letters, Poster];
 const HOSTS: [Extra; 7] = [Spiral, Tongues, Runners, Sort, Fall, Poster, Life];
-const JOINS_AFTER: f32 = 6.0;
-const JOINS_AT: f32 = 0.12;
-const GUEST_STAYS: f32 = 16.0;
-/// Life comes after this long of machine music, stays so long, and then not again for so long (s).
-const LIFE_AFTER: f32 = 32.0;
-const LIFE_STAYS: f32 = 22.0;
-const LIFE_RESTS: f32 = 100.0;
 
 #[derive(Clone)]
 pub(super) struct Turns {
     shown: [f32; EXTRAS],
-    on: [bool; EXTRAS],
-    /// Since it came or went (s), and how weary one is of it, 0..1.
-    since: [f32; EXTRAS],
-    tired: [f32; EXTRAS],
-    changes: u32,
+    /// How well each suits, over some seconds.
+    score: [f32; EXTRAS],
+    /// The one that leads, and the one that joined it; since they came (s).
+    lead: Option<usize>,
+    guest: Option<usize>,
+    since: f32,
+    joined: f32,
     /// What plays, over some seconds, 0..1 each: deep, how many ranges at once, a clear tune, one that
-    /// is drawn out, bass that is held.
+    /// is drawn out, bass that is held, how steady the rhythm is, how loud the passage, how much it is like a machine.
     deep: f32,
     full: f32,
     tune: f32,
     sung: f32,
     drone: f32,
+    steady: f32,
+    level: f32,
+    machine: f32,
     /// Hats, notes, beats and snares a second.
     ticks: f32,
     notes: f32,
     drums: f32,
     before: [u32; 3],
-    /// For how long it has been as even as a machine; since `Life` last began (s).
-    machine: f32,
-    lived: f32,
-    /// Since there last was one of `PRINTED`, and any (s).
-    plain: f32,
-    none: f32,
-    /// Which one is only a guest; how many have come so far; how steady the rhythm is.
-    guest: Option<usize>,
-    came: u32,
-    steady: f32,
-    /// For how long there has been music (s).
+    /// For how long there has been music, the poster, and none since it left (s).
     heard: f32,
+    posted: f32,
+    rested: f32,
 }
 
 /// What the song is like, 0..1 each (`Song`).
@@ -124,33 +100,10 @@ pub(super) struct Like {
 
 impl Turns {
     pub(super) fn new() -> Turns {
-        Turns {
-            shown: [0.0; EXTRAS],
-            on: [false; EXTRAS],
-            since: [PRINT_RESTS + 1.0; EXTRAS],
-            tired: [0.0; EXTRAS],
-            changes: 0,
-            deep: 0.0,
-            full: 0.0,
-            tune: 0.0,
-            sung: 0.0,
-            drone: 0.0,
-            ticks: 0.0,
-            notes: 0.0,
-            drums: 0.0,
-            before: [0; 3],
-            machine: 0.0,
-            lived: LIFE_RESTS,
-            plain: PRINT_RESTS,
-            none: NONE,
-            guest: None,
-            came: 0,
-            steady: 0.0,
-            heard: 0.0,
-        }
+        Turns { shown: [0.0; EXTRAS], score: [0.0; EXTRAS], lead: None, guest: None, since: 0.0, joined: 0.0, deep: 0.0, full: 0.0, tune: 0.0, sung: 0.0, drone: 0.0, steady: 0.0, level: 0.0, machine: 0.0, ticks: 0.0, notes: 0.0, drums: 0.0, before: [0; 3], heard: 0.0, posted: 0.0, rested: 1e6 }
     }
 
-    fn listen(&mut self, dt: f32, sound: &Sound, like: Like) {
+    fn listen(&mut self, dt: f32, sound: &Sound) {
         let ramp = super::smoothstep;
         let k = |tau: f32| 1.0 - (-dt / tau).exp();
         let most = |r: std::ops::Range<usize>| sound.bands[r].iter().fold(0.0f32, |a, &b| a.max(b));
@@ -159,7 +112,7 @@ impl Turns {
         self.tune += ((1.6 * sound.clear).min(1.0) - self.tune) * k(2.0);
         let sung = ramp(0.12, 0.35, sound.clear) * ramp(0.35, 1.1, sound.held);
         self.sung += (sung - self.sung) * k(if sung > self.sung { 1.0 } else { 4.0 });
-        self.drone += (ramp(0.5, 1.5, sound.bass_held) - self.drone) * k(2.0);
+        self.drone += (ramp(0.35, 1.0, sound.bass_held) - self.drone) * k(2.0);
         self.steady += (sound.steady - self.steady) * k(3.0);
         let counts = [sound.ticks, sound.notes, sound.beats + sound.snaps];
         if dt > 0.0 {
@@ -168,35 +121,37 @@ impl Turns {
             }
         }
         self.before = counts;
+        self.level += (sound.level - self.level) * k(3.0);
         // (Music in which everything is on the beat and nothing rings on: quick, but not angry.)
-        let machine = sound.steady > 0.85 && self.drums > 1.2 && sound.rush > 6.0 && sound.harsh < 0.3 && like.fire > 0.4;
-        self.machine = if machine { self.machine + dt } else { (self.machine - 2.0 * dt).max(0.0) };
-        self.lived += dt;
+        let machine = ramp(0.85, 0.98, sound.steady) * ramp(1.0, 2.2, self.drums) * ramp(6.0, 12.0, sound.rush) * ramp(0.4, 0.2, sound.harsh);
+        self.machine += (machine - self.machine) * k(6.0);
     }
 
     pub(super) fn advance(&mut self, dt: f32, sound: &Sound, like: Like) {
         let playing = sound.volume > 0.02;
-        self.listen(dt, sound, like);
+        self.listen(dt, sound);
         self.heard = if playing { self.heard + dt } else { 0.0 };
-        // (Each part of the song starts afresh: it brings what it brought before.)
-        if sound.changes != self.changes {
-            self.tired = [0.0; EXTRAS];
-        }
-        self.changes = sound.changes;
-        self.since.iter_mut().for_each(|s| *s += dt);
-        self.plain = if PRINTED.iter().any(|&e| self.on[e as usize]) { 0.0 } else { self.plain + dt };
-        self.none = if self.on.iter().any(|&on| on) { 0.0 } else { self.none + dt * (1.0 + 3.0 * like.calm) };
-        // (First it listens to what the music is like.)
-        if self.heard > 3.0 {
-            self.choose(like);
-        }
-        // (With the music gone there is nothing to linger for.)
-        let slower = if playing { 1.0 + (SLOWER - 1.0) * like.calm } else { 0.5 };
         let k = |tau: f32| 1.0 - (-dt / tau).exp();
+        let judged = k((0.4 * self.heard).clamp(0.5, K::Judged.get().max(0.5)));
+        for (i, &extra) in ALL.iter().enumerate() {
+            let (mode, _, picky) = tune::of_effect(i);
+            let may = (mode != tune::OFF) as u8 as f32;
+            self.score[i] += (self.suits(extra, like).clamp(0.0, 1.0).powf(picky) * may - self.score[i]) * judged;
+        }
+        (self.since, self.joined) = (self.since + dt, self.joined + dt);
+        // (First it listens to what the music is like.)
+        if self.heard > FIRST {
+            self.choose(self.heard > KNOWN && self.heard - dt <= KNOWN);
+        }
+        self.tire(dt);
+        // (With the music gone there is nothing to linger for.)
+        let slower = if playing { 1.0 + (K::Slower.get() - 1.0) * like.calm } else { 0.5 };
         for i in 0..EXTRAS {
-            let on = self.on[i] && playing;
-            self.shown[i] += (on as u8 as f32 - self.shown[i]) * k(if on { COMES } else { GOES } * slower);
-            self.tired[i] += (self.on[i] as u8 as f32 - self.tired[i]) * k(if self.on[i] { 45.0 } else { 25.0 });
+            let mode = tune::of_effect(i).0;
+            let on = playing && mode != tune::OFF && (mode == tune::ON || self.lead == Some(i) || self.guest == Some(i));
+            // (The more of its sound there is, the more of it; but one that is there is seen to be.)
+            let goal = if on { 0.72 + 0.28 * super::smoothstep(K::GoesAt.get().min(0.79), 0.8, self.score[i]) } else { 0.0 };
+            self.shown[i] += (goal - self.shown[i]) * k(if on { K::Comes } else { K::Goes }.get() * slower);
         }
     }
 
@@ -210,80 +165,107 @@ impl Turns {
             Letters => ramp(1.2, 3.5, self.notes) * ramp(0.4, 0.8, self.steady) * ramp(0.3, 0.6, fire) * (0.55 + 0.35 * self.tune),
             Tongues => ramp(0.45, 0.85, self.full) * (0.45 + 0.35 * fire),
             Runners => ramp(2.5, 6.5, self.notes) * ramp(0.2, 0.5, self.tune) * (0.5 + 0.25 * fire),
-            Petals => 0.75 * lasting * (1.0 - 0.6 * fire) * (1.0 - 0.6 * self.sung),
+            Petals => 0.9 * lasting * (1.0 - 0.6 * fire) * (1.0 - 0.6 * self.sung),
             Shafts => 1.15 * self.sung * (1.0 - 0.4 * fire),
             Motes => ramp(0.3, 0.9, self.notes) * ramp(7.0, 4.5, self.notes) * ramp(2.4, 1.0, self.drums) * ramp(0.6, 0.95, pulse) * (0.2 + 0.7 * calm),
-            Figures => self.drone * (0.70 + 0.15 * fire) * (1.0 - 0.6 * ramp(0.6, 1.8, self.drums)),
+            Figures => self.drone * (0.85 + 0.15 * fire) * (1.0 - 0.4 * ramp(1.0, 3.0, self.drums)),
             Sort => ramp(0.12, 0.4, self.tune) * ramp(0.35, 0.65, fire) * ramp(1.0, 2.0, self.drums) * 0.8,
-            Fall => ramp(0.35, 0.75, self.deep) * ramp(0.3, 0.6, fire) * ramp(0.4, 1.0, self.drums) * ramp(4.5, 2.5, self.drums) * 0.85,
-            Poster => ramp(0.2, 0.6, lasting) * ramp(0.25, 0.5, self.full) * ramp(0.25, 0.5, fire) * 0.85,
-            Life => {
-                let on = self.on[Life as usize];
-                if self.machine > if on { 0.0 } else { LIFE_AFTER } && (on && self.lived < LIFE_STAYS || self.lived > LIFE_RESTS) { 1.2 } else { 0.0 }
-            }
+            Fall => ramp(0.3, 0.7, self.deep) * ramp(0.25, 0.55, fire) * ramp(0.4, 1.0, self.drums) * ramp(5.5, 2.5, self.drums),
+            Poster => ramp(0.05, 0.4, lasting) * ramp(0.2, 0.45, self.full) * ramp(0.2, 0.45, fire),
+            Life => self.machine * ramp(0.3, 0.55, fire) * (1.0 - 0.5 * wild),
         }
     }
 
-    fn choose(&mut self, like: Like) {
-        let score: [f32; EXTRAS] = std::array::from_fn(|i| self.suits(ALL[i], like) - if ALL[i] == Life { 0.0 } else { WEARY * self.tired[i] });
-        // (The cells have it all to themselves, and a storm is enough by itself.)
-        let alone = self.on[Life as usize] || self.suits(Life, like) > COMES_AT;
-        let printed = |i: usize| PRINTED.contains(&ALL[i]);
-        let goes_at = GOES_AT - HOLDS * self.steady;
-        for i in 0..EXTRAS {
-            let guest = self.guest == Some(i);
-            let done = if guest { self.since[i] > GUEST_STAYS || score[i] < 0.5 * JOINS_AT } else { printed(i) && self.since[i] > PRINT_STAYS || score[i] < goes_at };
-            if self.on[i] && (self.since[i] > LEAST && done || alone && ALL[i] != Life && !guest || ALL[i] == Spiral && like.wild > 0.3) {
-                (self.on[i], self.since[i]) = (false, 0.0);
+    /// The poster has been there long enough: it goes, and rests.
+    fn tire(&mut self, dt: f32) {
+        let poster = Some(Poster as usize);
+        let there = self.lead == poster || self.guest == poster;
+        self.posted = if there { self.posted + dt } else { 0.0 };
+        self.rested += dt;
+        if self.posted > K::PosterStays.get() {
+            if self.lead == poster {
+                (self.lead, self.since) = (None, 0.0);
             }
+            (self.guest, self.joined) = (self.guest.filter(|_| self.guest != poster), 0.0);
+            self.rested = 0.0;
         }
-        let best = |on: bool, all: &[bool; EXTRAS]| (0..EXTRAS).filter(|&i| all[i] == on).max_by(|&a, &b| if on { score[b].total_cmp(&score[a]) } else { score[a].total_cmp(&score[b]) });
-        if self.guest.is_some_and(|i| !self.on[i]) {
-            self.guest = None;
+    }
+
+    fn choose(&mut self, anew: bool) {
+        let mut score = self.score;
+        if self.rested < K::PosterRests.get() {
+            score[Poster as usize] = 0.0;
         }
-        let there = self.on.iter().filter(|&&on| on).count();
-        if let (Some(guest), 1) = (self.guest, there) {
-            // (Its host has gone.)
-            (self.on[guest], self.since[guest], self.guest) = (false, 0.0, None);
-            return;
+        let (least, joins_at, loud) = (K::Least.get(), K::JoinsAt.get(), K::JoinsLoud.get());
+        let best = |all: &mut dyn Iterator<Item = usize>| all.max_by(|&a, &b| score[a].total_cmp(&score[b]));
+        let first = best(&mut (0..EXTRAS)).filter(|&i| score[i] > K::ComesAt.get());
+        let next = match self.lead {
+            None => first,
+            Some(_) if anew => first.or(self.lead),
+            Some(_) if self.since < least => self.lead,
+            Some(old) if score[old] < K::GoesAt.get() => first,
+            Some(old) => first.filter(|&new| score[new] > score[old] + K::Better.get()).or(self.lead),
+        };
+        if next != self.lead {
+            (self.lead, self.guest, self.since) = (next, None, 0.0);
         }
-        if there == 1 && self.came.is_multiple_of(2) {
-            let host = best(true, &self.on).expect("one");
-            if HOSTS.contains(&ALL[host]) && self.since[host] > JOINS_AFTER {
-                // (Whoever came with this one before comes again: it goes by the music.)
-                let join = GUESTS.iter().map(|&e| e as usize).filter(|&i| i != host && score[i] > JOINS_AT && self.since[i] > PRINT_RESTS).max_by(|&a, &b| score[a].total_cmp(&score[b]));
-                if let Some(guest) = join {
-                    (self.on[guest], self.since[guest], self.guest) = (true, 0.0, Some(guest));
-                    return;
-                }
+        let hosts = self.lead.is_some_and(|i| HOSTS.contains(&ALL[i])) && self.since > K::JoinsAfter.get();
+        match self.guest {
+            // (Not in and out with every phrase.)
+            Some(guest) if self.joined > least && (score[guest] < 0.6 * joins_at || self.level < 0.75 * loud) => (self.guest, self.joined) = (None, 0.0),
+            None if hosts && self.level > loud && self.joined > least => {
+                self.guest = best(&mut GUESTS.iter().map(|&e| e as usize).filter(|&i| self.lead != Some(i))).filter(|&i| score[i] > joins_at);
+                self.joined = 0.0;
             }
-        }
-        if there == 0 && self.none < NONE || there > 1 {
-            return;
-        }
-        let Some(new) = best(false, &self.on).filter(|&i| score[i] > COMES_AT && !(printed(i) && self.plain < PRINT_RESTS) && self.since[i] > 0.5 * LEAST) else { return };
-        if there >= 1 {
-            // (Full: only the one that suits least makes way, and only for a clearly better one.)
-            let Some(old) = best(true, &self.on).filter(|&i| self.since[i] > SETTLED && score[new] > score[i] + BETTER || ALL[new] == Life) else { return };
-            (self.on[old], self.since[old]) = (false, 0.0);
-        }
-        (self.on[new], self.since[new]) = (true, 0.0);
-        self.came += 1;
-        if ALL[new] == Life {
-            self.lived = 0.0;
+            _ => {}
         }
     }
 
     /// How much there is of one, 0..1.
     pub(super) fn of(&self, extra: Extra) -> f32 {
         let x = self.shown[extra as usize];
-        if x < super::STILL { 0.0 } else { x }
+        if x < super::STILL { 0.0 } else { x * tune::of_effect(extra as usize).1 }
     }
 
     /// Only this one (or these, `A+B`), whatever plays.
     #[cfg(test)]
     pub(super) fn hold(&mut self, name: &str) {
         self.shown = ALL.map(|e| name.split('+').any(|n| n == format!("{e:?}")) as u8 as f32);
+    }
+
+    /// Which there are.
+    #[cfg(test)]
+    pub(super) fn there(&self) -> Vec<&'static str> {
+        (0..EXTRAS).filter(|&i| self.lead == Some(i) || self.guest == Some(i)).map(|i| Turns::names()[i]).collect()
+    }
+
+    /// How well each suits by itself, however picky it is.
+    #[cfg(test)]
+    pub(super) fn plain(&self) -> [f32; EXTRAS] {
+        std::array::from_fn(|i| self.score[i].powf(1.0 / tune::of_effect(i).2))
+    }
+
+    pub(super) fn names() -> [&'static str; EXTRAS] {
+        ["Spiral", "Pixels", "Letters", "Tongues", "Runners", "Petals", "Shafts", "Motes", "Figures", "Sort", "Fall", "Poster", "Life"]
+    }
+
+    /// For who tunes them, in their order.
+    pub(super) fn told(&self) -> Vec<tune::Player> {
+        let told = |i: usize| tune::Player {
+            name: Turns::names()[i].into(),
+            shown: self.of(ALL[i]),
+            suits: self.score[i],
+            state: match tune::of_effect(i).0 {
+                tune::OFF => "kept off",
+                tune::ON => "kept on",
+                _ if self.lead == Some(i) => "leads",
+                _ if self.guest == Some(i) => "joined in",
+                _ if self.shown[i] > 0.02 => "leaving",
+                _ if ALL[i] == Poster && self.rested < K::PosterRests.get() => "rests",
+                _ => "",
+            },
+        };
+        (0..EXTRAS).map(told).collect()
     }
 
     /// Which there are, by name.
@@ -326,35 +308,53 @@ mod tests {
         });
         let of = |i: usize, extra: Extra| all[i].0[extra as usize];
         let (ambient, piano, ballad, house, metal) = (0, 1, 2, 3, 4);
-        assert!(of(ambient, Figures) + of(ambient, Petals) > 0.4 && of(piano, Motes) > 0.4 && of(ballad, Shafts) > 0.2);
-        assert!(of(house, Life) > 0.1 && of(house, Life) < 0.5 && of(metal, Poster) > 0.1 && of(6, Sort) > 0.1 && of(house, Fall) > 0.05);
+        assert!(of(ambient, Figures) + of(ambient, Petals) > 0.4 && of(piano, Motes) > 0.4 && of(ballad, Figures) + of(ballad, Shafts) > 0.2);
+        assert!(of(house, Life) > 0.1 && of(house, Life) < 0.6 && of(metal, Poster) > 0.1 && of(6, Fall) > 0.1 && of(house, Fall) > 0.05);
         for calm in [ambient, piano, ballad] {
             assert!(all[calm].1 <= 1 && [Spiral, Pixels, Letters, Sort, Fall, Poster, Life].iter().all(|&e| of(calm, e) == 0.0), "{:?}", all[calm]);
         }
-        assert!((0..kinds.len()).all(|i| PRINTED.iter().map(|&e| of(i, e)).sum::<f32>() < 0.85));
+        assert!((0..kinds.len()).all(|i| [Pixels, Letters, Sort, Fall].iter().map(|&e| of(i, e)).sum::<f32>() < 0.85));
         assert!(all.iter().all(|(_, most)| *most <= 2));
         assert_eq!(all[1].0, all[7].0);
     }
 
     #[test]
     fn one_stays_while_its_rhythm_goes_on_a_guest_joins_and_both_go_with_it() {
-        let like = Like { fire: 0.8, calm: 0.0, pulse: 1.0, wild: 0.0, lasting: 0.0 };
+        let like = Like { fire: 1.0, calm: 0.0, pulse: 1.0, wild: 0.0, lasting: 0.0 };
         let mut turns = Turns::new();
-        turns.came = 1;
         // (A driving bass with hats, on the beat.)
-        let sound = |i: u32| Sound { volume: 0.5, bands: std::array::from_fn(|b| if b < 3 { 0.9 } else { 0.0 }), steady: 1.0, ticks: i / 25, ..Sound::default() };
+        let sound = |i: u32| Sound { volume: 0.5, level: 1.0, bands: std::array::from_fn(|b| if b < 3 { 0.9 } else { 0.0 }), steady: 1.0, ticks: i / 12, ..Sound::default() };
         let (mut spiral, mut both, mut most) = (0, 0, 0);
         for i in 0..6000 {
             turns.advance(0.01, &sound(i), like);
-            spiral += turns.on[Spiral as usize] as u32;
-            both += (turns.on[Spiral as usize] && turns.on[Pixels as usize]) as u32;
-            most = most.max(turns.on.iter().filter(|&&on| on).count());
+            let on = |extra: Extra| turns.there().contains(&Turns::names()[extra as usize]);
+            spiral += on(Spiral) as u32;
+            both += (on(Spiral) && on(Pixels)) as u32;
+            most = most.max(turns.there().len());
         }
         assert!(spiral > 3000 && both > 800 && both < spiral && most == 2, "{spiral} {both} {most}");
         // (The bass stops, and the hats.)
         for _ in 0..1200 {
-            turns.advance(0.01, &Sound { volume: 0.5, ticks: 240, ..Sound::default() }, Like { fire: 0.2, ..like });
+            turns.advance(0.01, &Sound { volume: 0.5, ticks: 500, ..Sound::default() }, Like { fire: 0.2, ..like });
         }
-        assert!(turns.on.iter().all(|&on| !on));
+        assert!(turns.there().is_empty());
+    }
+
+    /// Whatever came before, the same music brings the same ones.
+    #[test]
+    fn only_what_is_heard_decides() {
+        let all: Vec<_> = std::thread::scope(|on| [Kind::Metal, Kind::Piano, Kind::House].map(|kind| on.spawn(move || heard(song(kind, 50.0)))).map(|t| t.join().expect("heard")).into_iter().collect());
+        let last = |before: &[Sound], now: &[Sound]| {
+            let (mut turns, mut song) = (Turns::new(), Song::new());
+            for sound in before.iter().chain(now) {
+                song.advance(EVERY as f32, sound, |_| 0.0);
+                turns.advance(EVERY as f32, sound, Like { fire: song.fire(), calm: song.calm(), pulse: song.pulse(), wild: song.wild(), lasting: song.lasting() });
+            }
+            turns.lead
+        };
+        for (i, now) in all.iter().enumerate() {
+            let alone = last(&[], now);
+            assert!((0..3).filter(|&j| j != i).all(|j| last(&all[j], now) == alone), "{i}: {alone:?}");
+        }
     }
 }

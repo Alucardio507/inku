@@ -10,8 +10,8 @@ const LEAST: f32 = 6.0;
 const SETTLE: f32 = 3.0;
 /// How far apart (root mean square over the ranges) two sounds are different parts, and how near
 /// a remembered one has to be to be the same.
-const APART: f32 = 0.16;
-const SAME: f32 = 0.11;
+const APART: f32 = 0.13;
+const SAME: f32 = 0.095;
 
 struct Part {
     sound: [f32; BANDS],

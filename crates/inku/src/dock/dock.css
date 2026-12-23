@@ -171,6 +171,10 @@ window.csd {
 .ink-settings button:hover {
     background: alpha(@inku_text, 0.18);
 }
+.ink-settings button:checked {
+    background: @inku_chosen;
+    color: @inku_on_chosen;
+}
 .ink-settings button.ink-mode {
     padding: 0 4px;
     font-size: 11px;
@@ -465,3 +469,36 @@ button.ink-colour-button, .ink-settings button.ink-colour-button {
     background: @inku_chosen;
     color: @inku_on_chosen;
 }
+
+/* The tuning window: pages at the left, cards of rows at the right. */
+.ink-tuning { font-size: 13px; }
+.ink-tuning label.dim { font-size: 11px; color: alpha(@inku_text, 0.72); }
+.ink-tuning label.ink-page-title { font-size: 17px; font-weight: 700; }
+.ink-tuning label.ink-card-title { font-size: 14px; font-weight: 700; }
+.ink-tuning label.ink-head { font-size: 11px; font-weight: 700; color: alpha(@inku_text, 0.72); margin: 8px 8px 2px 8px; }
+.ink-tuning label.ink-tnum { font-feature-settings: "tnum"; }
+.ink-tuning .ink-card { background-color: alpha(@inku_text, 0.05); border-radius: 12px; padding: 4px 0; }
+.ink-tuning .ink-card-head { padding: 8px 12px; }
+.ink-tuning .ink-knob { padding: 5px 8px 7px 12px; }
+.ink-tuning .ink-knob.changed { box-shadow: inset 4px 0 @inku_accent; }
+.ink-tuning .ink-knob.changed label.ink-name { font-weight: 700; }
+.ink-tuning .ink-pages button { padding: 0 8px; min-height: 28px; background-color: transparent; border-radius: 8px; }
+.ink-tuning .ink-pages button:hover { background-color: alpha(@inku_text, 0.12); }
+.ink-tuning .ink-pages button:checked { background-color: @inku_chosen; color: @inku_on_chosen; }
+.ink-tuning label.ink-state { font-size: 11px; font-weight: 700; padding: 1px 8px; border-radius: 99px; background-color: alpha(@inku_text, 0.12); }
+.ink-tuning label.ink-state.there { background-color: @inku_chosen; color: @inku_on_chosen; }
+.ink-tuning spinbutton { min-height: 0; padding: 0 0 0 6px; }
+popover.ink-tuning.background > contents { padding: 10px; }
+.ink-tuning spinbutton text { min-height: 24px; padding: 0; }
+.ink-tuning scale { padding-top: 0; padding-bottom: 0; }
+.ink-tuning spinbutton button { min-width: 18px; min-height: 0; padding: 0 2px; background-color: transparent; border-radius: 0; }
+.ink-tuning button.ink-small { min-width: 26px; min-height: 24px; padding: 0; background-color: transparent; }
+.ink-tuning button.ink-small:hover { background-color: alpha(@inku_text, 0.14); }
+.ink-tuning image.ink-eye { min-width: 26px; min-height: 24px; border-radius: 10px; }
+.ink-tuning image.ink-eye:hover { background-color: alpha(@inku_text, 0.14); }
+.ink-tuning image.ink-eye.held { background-color: @inku_chosen; color: @inku_on_chosen; }
+.ink-tuning label.held { color: @inku_accent; font-weight: 700; }
+.ink-tuning button.ink-small:checked { background-color: alpha(@inku_text, 0.20); color: @inku_text; }
+.ink-tuning button.ink-small.linked { background-color: @inku_chosen; color: @inku_on_chosen; }
+.ink-tuning .ink-link { margin-top: 6px; padding: 4px 8px; border-radius: 8px; background-color: alpha(@inku_text, 0.06); }
+.ink-tuning .ink-pages button.hidden label { text-decoration: line-through; opacity: 0.7; }

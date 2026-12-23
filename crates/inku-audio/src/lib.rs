@@ -2,6 +2,7 @@
 //! output on a thread of its own; `Listener::sound` says what it hears now and never waits. Only
 //! outputs are ever listened to, never a microphone, and no sound is kept,
 //! written or logged (numbers about it are, in the diagnostic log).
+//! `Take`: what is heard of made-up songs, or was heard a moment ago, to be played to a picture again.
 
 mod analysis;
 mod capture;
@@ -13,16 +14,16 @@ mod outputs;
 mod pitches;
 mod scope;
 mod space;
+mod songs;
+mod take;
 mod tempo;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
-#[cfg(any(test, feature = "testing"))]
 mod tour;
-#[cfg(any(test, feature = "testing"))]
-mod songs;
 
 pub use capture::Listener;
 pub use outputs::{Output, outputs};
+pub use take::{Counts, MADE, Take, set_bands};
 
 /// 0 below `from`, 1 above `to`, straight between.
 pub(crate) fn ramp(from: f32, to: f32, x: f32) -> f32 {

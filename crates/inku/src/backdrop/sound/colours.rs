@@ -8,6 +8,8 @@
 //! Nothing is mixed, turned or made richer. Only an ink that could not be seen on the ground gets lighter or
 //! darker (`seen_on`), and where no picture has a colour there is none: white or near black.
 
+use super::super::tune::K;
+
 /// A colour of a picture (OKLab) and how much of it that covers, 0..1.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in super::super) struct Swatch {
@@ -17,17 +19,13 @@ pub(in super::super) struct Swatch {
 
 type Lab = [f32; 3];
 
-/// Less chroma than this is no colour; this much is strong enough to fill the background.
-const GREY: f32 = 0.045;
-const STRONG: f32 = 0.09;
 /// An accent covers this much at least, and one that fills the background this much.
 const SOME: f32 = 0.02;
 const MUCH: f32 = 0.05;
 /// A quiet colour that covers this much is a ground.
 const QUIET: f32 = 0.20;
-/// Colours closer than this (OKLab) are one; further from the ground than this an ink is seen.
+/// Colours closer than this (OKLab) are one.
 const SAME: f32 = 0.10;
-const SEEN: f32 = 0.22;
 const WHITE: Lab = [0.985, 0.0, 0.0];
 const INK: Lab = [0.20, 0.0, 0.0];
 /// How far the background goes to its ground: a plain one, a strong colour.
@@ -45,7 +43,7 @@ fn apart(a: Lab, b: Lab) -> f32 {
 /// The colours that make a picture what it is, the most telling first: the strongest that cover
 /// something, each clearly another than those before it.
 fn accents(picture: &[Swatch]) -> Vec<Swatch> {
-    let mut all: Vec<Swatch> = picture.iter().copied().filter(|c| rich(c.lab) > GREY && c.weight >= SOME).collect();
+    let mut all: Vec<Swatch> = picture.iter().copied().filter(|c| rich(c.lab) > K::Rich.get() && c.weight >= SOME).collect();
     let tells = |c: &Swatch| rich(c.lab) * c.weight.powf(0.25);
     all.sort_by(|a, b| tells(b).total_cmp(&tells(a)));
     let mut found: Vec<Swatch> = Vec::new();
@@ -64,10 +62,11 @@ fn plain_on(ground: Lab) -> Lab {
 
 /// An ink as it is; one too close to the ground lighter or darker, whichever way there is more room.
 fn seen_on(ink: Lab, ground: Lab) -> Lab {
-    if apart(ink, ground) >= SEEN {
+    let seen = K::Contrast.get();
+    if apart(ink, ground) >= seen {
         return ink;
     }
-    let l = if ground[0] < 0.6 { ground[0] + SEEN + 0.06 } else { ground[0] - SEEN - 0.06 };
+    let l = if ground[0] < 0.6 { ground[0] + seen + 0.06 } else { ground[0] - seen - 0.06 };
     in_gamut([l, ink[1], ink[2]])
 }
 
@@ -91,9 +90,9 @@ fn compose(canvas: &[Swatch], cover: &[Swatch], cover_first: bool, part: u32) ->
     let (first, other) = if cover_first && !cover.is_empty() { (cover, canvas) } else { (canvas, cover) };
     let own = accents(first);
     let lead = if own.is_empty() { accents(other) } else { own };
-    let quiet = first.iter().filter(|c| rich(c.lab) < STRONG && c.weight >= QUIET).max_by(|a, b| a.weight.total_cmp(&b.weight)).map(|c| c.lab);
+    let quiet = first.iter().filter(|c| rich(c.lab) < K::Strong.get() && c.weight >= QUIET).max_by(|a, b| a.weight.total_cmp(&b.weight)).map(|c| c.lab);
     let most = first.iter().max_by(|a, b| a.weight.total_cmp(&b.weight)).map_or([0.15, 0.0, 0.0], |c| c.lab);
-    let strong = lead.iter().find(|c| rich(c.lab) >= STRONG && c.weight >= MUCH).map(|c| c.lab);
+    let strong = lead.iter().find(|c| rich(c.lab) >= K::Strong.get() && c.weight >= MUCH).map(|c| c.lab);
     let filled = strong.filter(|_| part % 2 == 1 || quiet.is_none());
     let ground = filled.or(quiet).unwrap_or(most);
     let inks: Vec<Lab> = lead.iter().map(|c| c.lab).filter(|&c| apart(c, ground) > SAME).collect();
@@ -110,7 +109,7 @@ fn compose(canvas: &[Swatch], cover: &[Swatch], cover_first: bool, part: u32) ->
         // (The one that stands out most; the first, if there is little in it.)
         let stands = |c: Lab, i: f32| apart(c, ground) - 0.06 * i;
         let best = if stands(second, 1.0) > stands(main, 0.0) { second } else { main };
-        if apart(best, ground) < SEEN { plain } else { best }
+        if apart(best, ground) < K::Contrast.get() { plain } else { best }
     };
     Set { ground, much: if filled.is_some() { FLAT } else { PLAIN }, inks: [main, second, line].map(|c| seen_on(c, ground)) }
 }
@@ -118,6 +117,8 @@ fn compose(canvas: &[Swatch], cover: &[Swatch], cover_first: bool, part: u32) ->
 #[derive(Clone)]
 pub(super) struct Colours {
     from: (Vec<Swatch>, Vec<Swatch>, bool, u32),
+    /// The knobs that went into it.
+    by: [f32; 3],
     goal: Set,
     now: Set,
 }
@@ -125,23 +126,25 @@ pub(super) struct Colours {
 impl Colours {
     pub(super) fn new() -> Colours {
         let set = compose(&[], &[], false, 0);
-        Colours { from: Default::default(), goal: set, now: set }
+        Colours { from: Default::default(), by: [0.0; 3], goal: set, now: set }
     }
 
     /// `cover_first`: the cover's colours lead; `heard`: is there any sound (without, new colours are there at once).
     pub(super) fn advance(&mut self, dt: f32, (canvas, cover, cover_first): (&[Swatch], &[Swatch], bool), part: u32, heard: bool) {
-        if self.from.0 != canvas || self.from.1 != cover || (self.from.2, self.from.3) != (cover_first, part) {
+        let by = [K::Rich, K::Strong, K::Contrast].map(K::get);
+        if self.by != by || self.from.0 != canvas || self.from.1 != cover || (self.from.2, self.from.3) != (cover_first, part) {
             self.goal = compose(canvas, cover, cover_first, part);
+            self.by = by;
             self.from = (canvas.to_vec(), cover.to_vec(), cover_first, part);
         }
         let k = |tau: f32| if heard { 1.0 - (-dt / tau).exp() } else { 1.0 };
         let (now, goal) = (&mut self.now, &self.goal);
         for (now, goal) in now.inks.as_flattened_mut().iter_mut().zip(goal.inks.as_flattened()) {
-            *now += (goal - *now) * k(2.0);
+            *now += (goal - *now) * k(K::InkGlide.get());
         }
         // (All of the window changes with it: gently.)
         for (now, goal) in now.ground.iter_mut().chain([&mut now.much]).zip(goal.ground.iter().chain([&goal.much])) {
-            *now += (goal - *now) * k(3.5);
+            *now += (goal - *now) * k(K::GroundGlide.get());
         }
     }
 
@@ -165,7 +168,7 @@ impl Colours {
     /// One of the background's colours (OKLab) on its way to the ground. `there`: how much sound there is, 0..1.
     pub(super) fn settle(&self, blob: &mut [f32; 4], there: f32) {
         for (c, ground) in blob.iter_mut().zip(self.now.ground) {
-            *c += (ground - *c) * self.now.much * there;
+            *c += (ground - *c) * self.now.much * K::Covers.get() * there;
         }
         blob[0] = blob[0].clamp(super::super::L_FLOOR, super::super::L_CAP);
     }

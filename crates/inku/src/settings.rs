@@ -1,135 +1,70 @@
-//! Small, versioned user preferences for inku.
-//!
-//! The config is deliberately a plain UTF-8 key/value file (`$XDG_CONFIG_HOME/inku`, or
-//! `~/.config/inku`). Unknown keys are kept when writing it, so adding a setting does not make
-//! an older build erase settings it does not understand. Defaults are implicit: only values that
-//! differ from the code defaults are stored. Writes are debounced and atomic.
-//!
-//! Several inkus can be open at once: each reads the file when it starts and keeps its own values
-//! from then on. A write changes only the settings changed in this one, on top of the file as it
-//! is then, so it never undoes what another one stored.
+//! Small user preferences for inku, each declared once: its key, its default, how it is read and written (`Setting`).
+//! Kept in `$XDG_CONFIG_HOME/inku`, or `~/.config/inku` (`settings_store`: a plain text file, only what differs from
+//! the defaults, written soon after a change). A value that cannot be read or is out of range counts as the default.
+//! The music background's tuning has a file of its own (`backdrop::tune`).
 
+use crate::settings_store::Store;
 use inku_brush::preset::BrushPreset;
 use inku_brush::tool::{self, Settings, Tool};
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-struct Store {
-    path: Option<PathBuf>,
-    values: BTreeMap<String, String>,
-    /// The settings changed here since the last write: the only ones a write touches.
-    changed: BTreeSet<String>,
+const TITLE: &str = "inku user settings; defaults are not stored";
+/// Keys of settings there no longer are: taken out of the file.
+const GONE: [&str; 3] = ["app.sound_colours", "app.sound_strength", "tool.blend.brush.texture"];
+
+/// One setting: stored only while it differs from its default.
+pub struct Setting<T: 'static> {
+    key: &'static str,
+    default: T,
+    read: fn(&str) -> Option<T>,
+    write: fn(&T) -> String,
 }
 
-impl Store {
-    fn load() -> Self {
-        let path = config_path();
-        let contents = path.as_ref().and_then(|p| fs::read_to_string(p).ok());
-        let values: BTreeMap<String, String> = contents.as_deref().map(parse_file).unwrap_or_default();
-        Store { path, values, changed: BTreeSet::new() }
+impl<T: Clone + PartialEq> Setting<T> {
+    fn get(&self) -> T {
+        with_store(|s| s.get(self.key).and_then(self.read)).unwrap_or_else(|| self.default.clone())
     }
 
-    fn get(&self, key: &str) -> Option<&str> {
-        self.values.get(key).map(String::as_str)
+    fn set(&self, value: &T) {
+        set_value(self.key, (*value != self.default).then(|| (self.write)(value)));
     }
+}
 
-    /// Add/change a value, or remove it when `None`. Returns true only for a real change.
-    fn set(&mut self, key: String, value: Option<String>) -> bool {
-        if self.values.get(&key) == value.as_ref() {
-            return false;
+/// A setting that is on or off, and its two functions.
+macro_rules! switches {
+    ($($(#[$doc:meta])* $get:ident, $set:ident = $key:literal, $default:literal;)*) => {$(
+        $(#[$doc])*
+        pub fn $get() -> bool {
+            Setting { key: $key, default: $default, read: read_bool, write: bool::to_string }.get()
         }
-        match value {
-            Some(value) => self.values.insert(key.clone(), value),
-            None => self.values.remove(&key),
-        };
-        self.changed.insert(key);
-        true
-    }
 
-    /// The settings to store: those in the file now, with the ones changed here put in.
-    fn merged(&self, on_disk: &str) -> BTreeMap<String, String> {
-        let mut merged = parse_file(on_disk);
-        for key in &self.changed {
-            match self.values.get(key) {
-                Some(value) => merged.insert(key.clone(), value.clone()),
-                None => merged.remove(key),
-            };
+        pub fn $set(on: bool) {
+            Setting { key: $key, default: $default, read: read_bool, write: bool::to_string }.set(&on);
         }
-        merged
-    }
+    )*};
+}
 
-    fn serialize(values: &BTreeMap<String, String>) -> String {
-        let mut out = String::from("# inku user settings; defaults are not stored\nformat_version = 1\n");
-        for (key, value) in values {
-            // Values are deliberately restricted to single-line scalars by this module.
-            out.push_str(key);
-            out.push_str(" = ");
-            out.push_str(value);
-            out.push('\n');
-        }
-        out
-    }
-
-    fn save_now(&mut self) {
-        if self.changed.is_empty() {
-            return;
-        }
-        let Some(path) = self.path.as_ref() else { return };
-        let on_disk = match fs::read_to_string(path) {
-            Ok(text) => Some(text),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => {
-                inku_diag::log::warn(format!("could not read the settings before saving them: {error}"));
-                return;
-            }
-        };
-        let merged = self.merged(on_disk.as_deref().unwrap_or_default());
-        // If every preference has returned to its code default, there is nothing to store.
-        // Avoid creating a header-only file on a first run, and remove an old file when its
-        // last non-default setting is reset.
-        if merged.is_empty() {
-            match fs::remove_file(path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    inku_diag::log::warn(format!("could not clear default settings: {error}"));
-                    return;
-                }
-            }
-            self.changed.clear();
-            return;
-        }
-        let contents = Self::serialize(&merged);
-        if on_disk.as_deref() == Some(contents.as_str()) {
-            self.changed.clear();
-            return;
-        }
-        let Some(parent) = path.parent() else { return };
-        if let Err(error) = fs::create_dir_all(parent) {
-            inku_diag::log::warn(format!("could not create the settings folder: {error}"));
-            return;
-        }
-        let file_name = path.file_name().unwrap_or_else(|| std::ffi::OsStr::new("inku")).to_string_lossy();
-        let temp = parent.join(format!(".{file_name}.tmp-{}", std::process::id()));
-        let result = (|| -> std::io::Result<()> {
-            let mut file = OpenOptions::new().create(true).truncate(true).write(true).open(&temp)?;
-            file.write_all(contents.as_bytes())?;
-            file.sync_all()?;
-            fs::rename(&temp, path)?;
-            Ok(())
-        })();
-        match result {
-            Ok(()) => self.changed.clear(),
-            Err(error) => {
-                let _ = fs::remove_file(&temp);
-                inku_diag::log::warn(format!("could not save settings: {error}"));
-            }
-        }
-    }
+switches! {
+    performance_in_title, set_performance_in_title = "app.performance_in_title", true;
+    /// The performance overlay (frame graph, percentiles, GPU/mip/upload rates).
+    performance_overlay, set_performance_overlay = "app.performance_overlay", false;
+    /// Hovering the pen or mouse over the window asks the desktop to give it the keyboard focus,
+    /// so shortcuts work at once when coming back from another app.
+    focus_on_hover, set_focus_on_hover = "app.focus_on_hover", false;
+    /// The diagnostic log (see log.rs): errors, warnings and performance trouble written to one
+    /// small file in the cache folder.
+    diagnostic_log, set_diagnostic_log = "app.diagnostic_log", false;
+    /// The living background behind the canvas (see backdrop.rs).
+    living_backdrop, set_living_backdrop = "app.living_backdrop", true;
+    /// The living background goes on moving while another window has the focus (it costs some GPU and CPU time all the while).
+    animate_unfocused, set_animate_unfocused = "app.animate_unfocused", false;
+    /// The living background moves to what the computer plays (see backdrop/sound.rs).
+    react_to_sound, set_react_to_sound = "app.react_to_sound", false;
+    /// The background's colours while it moves to sound: the song's cover before the drawing (off: the other way round).
+    cover_colours_first, set_cover_colours_first = "app.cover_colours_first", false;
+    show_version_in_title, set_show_version_in_title = "app.show_version_in_title", false;
 }
 
 thread_local! {
@@ -156,27 +91,10 @@ fn user_dir(variable: &str, fallback: &str) -> Option<PathBuf> {
         .map(|dir| dir.join("inku"))
 }
 
-fn parse_file(contents: &str) -> BTreeMap<String, String> {
-    let mut values = BTreeMap::new();
-    for line in contents.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=') else { continue };
-        let key = key.trim();
-        let value = value.trim();
-        if !key.is_empty() && !value.is_empty() && key != "format_version" {
-            values.insert(key.to_string(), value.to_string());
-        }
-    }
-    values
-}
-
 fn with_store<R>(f: impl FnOnce(&mut Store) -> R) -> R {
     STORE.with(|slot| {
         let mut slot = slot.borrow_mut();
-        f(slot.get_or_insert_with(Store::load))
+        f(slot.get_or_insert_with(|| Store::load(config_path(), TITLE)))
     })
 }
 
@@ -193,7 +111,7 @@ fn schedule_save() {
     });
 }
 
-fn set_value(key: String, value: Option<String>) {
+fn set_value(key: &str, value: Option<String>) {
     let changed = with_store(|store| store.set(key, value));
     if changed {
         schedule_save();
@@ -202,7 +120,8 @@ fn set_value(key: String, value: Option<String>) {
 
 /// Load the user's settings once, without creating a file when the app is first opened.
 pub fn init() {
-    STORE.with(|slot| *slot.borrow_mut() = Some(Store::load()));
+    STORE.with(|slot| *slot.borrow_mut() = Some(Store::load(config_path(), TITLE)));
+    with_store(|s| GONE.iter().for_each(|key| _ = s.set(key, None))); // (written with the next change)
     SAVE_GENERATION.with(|g| g.set(g.get().wrapping_add(1)));
 }
 
@@ -210,78 +129,13 @@ pub fn init() {
 /// written to the user's file. For the benchmark, so the user's settings neither bias it nor
 /// get changed by it.
 pub fn init_defaults() {
-    STORE.with(|slot| *slot.borrow_mut() = Some(Store { path: None, values: BTreeMap::new(), changed: BTreeSet::new() }));
+    STORE.with(|slot| *slot.borrow_mut() = Some(Store::load(None, TITLE)));
     SAVE_GENERATION.with(|g| g.set(g.get().wrapping_add(1)));
 }
 
 /// Flush a pending write (also called when the main window closes).
 pub fn flush() {
-    with_store(Store::save_now);
-}
-
-pub fn performance_in_title() -> bool {
-    with_store(|s| parse_bool(s.get("app.performance_in_title"), true))
-}
-
-pub fn set_performance_in_title(enabled: bool) {
-    set_value("app.performance_in_title".into(), (!enabled).then(|| "false".to_string()));
-}
-
-/// The performance overlay (frame graph, percentiles, GPU/mip/upload rates). Off by default.
-pub fn performance_overlay() -> bool {
-    with_store(|s| parse_bool(s.get("app.performance_overlay"), false))
-}
-
-pub fn set_performance_overlay(enabled: bool) {
-    set_value("app.performance_overlay".into(), enabled.then(|| "true".to_string()));
-}
-
-/// Hovering the pen or mouse over the window asks the desktop to give it the keyboard focus,
-/// so shortcuts work at once when coming back from another app. On by default.
-pub fn focus_on_hover() -> bool {
-    with_store(|s| parse_bool(s.get("app.focus_on_hover"), false))
-}
-
-pub fn set_focus_on_hover(enabled: bool) {
-    set_value("app.focus_on_hover".into(), Some(enabled.to_string()));
-}
-
-/// The diagnostic log (see log.rs): errors, warnings and performance trouble written to one
-/// small file in the cache folder. Off by default.
-pub fn diagnostic_log() -> bool {
-    with_store(|s| parse_bool(s.get("app.diagnostic_log"), false))
-}
-
-pub fn set_diagnostic_log(enabled: bool) {
-    set_value("app.diagnostic_log".into(), enabled.then(|| "true".to_string()));
-}
-
-/// The living background behind the canvas (see backdrop.rs). On by default.
-pub fn living_backdrop() -> bool {
-    with_store(|s| parse_bool(s.get("app.living_backdrop"), true))
-}
-
-pub fn set_living_backdrop(enabled: bool) {
-    set_value("app.living_backdrop".into(), (!enabled).then(|| "false".to_string()));
-}
-
-/// The living background goes on moving while another window has the focus. Off by default (it
-/// costs some GPU and CPU time all the while).
-pub fn animate_unfocused() -> bool {
-    with_store(|s| parse_bool(s.get("app.animate_unfocused"), false))
-}
-
-pub fn set_animate_unfocused(enabled: bool) {
-    set_value("app.animate_unfocused".into(), enabled.then(|| "true".to_string()));
-}
-
-/// The living background moves to what the computer plays (see backdrop/sound.rs). Off by default.
-pub fn react_to_sound() -> bool {
-    with_store(|s| parse_bool(s.get("app.react_to_sound"), false))
-}
-
-pub fn set_react_to_sound(enabled: bool) {
-    set_value("app.react_to_sound".into(), enabled.then(|| "true".to_string()));
+    with_store(Store::save);
 }
 
 /// The audio output it listens to, by its PipeWire name; None = the one the desktop plays on.
@@ -290,24 +144,7 @@ pub fn sound_source() -> Option<String> {
 }
 
 pub fn set_sound_source(output: Option<&str>) {
-    set_value("app.sound_source".into(), output.filter(|o| !o.is_empty() && !o.contains(['\n', '\r'])).map(str::to_string));
-}
-
-/// The background's colours while it moves to sound: the song's cover before the drawing (off: the other way round).
-pub fn cover_colours_first() -> bool {
-    with_store(|s| parse_bool(s.get("app.cover_colours_first"), false))
-}
-
-pub fn set_cover_colours_first(enabled: bool) {
-    set_value("app.cover_colours_first".into(), enabled.then(|| "true".to_string()));
-}
-
-pub fn show_version_in_title() -> bool {
-    with_store(|s| parse_bool(s.get("app.show_version_in_title"), false))
-}
-
-pub fn set_show_version_in_title(enabled: bool) {
-    set_value("app.show_version_in_title".into(), enabled.then(|| "true".to_string()));
+    set_value("app.sound_source", output.filter(|o| !o.is_empty() && !o.contains(['\n', '\r'])).map(str::to_string));
 }
 
 pub fn last_save_folder() -> Option<PathBuf> {
@@ -316,7 +153,7 @@ pub fn last_save_folder() -> Option<PathBuf> {
 
 pub fn set_last_save_folder(path: Option<&Path>) {
     set_value(
-        "app.last_save_folder".into(),
+        "app.last_save_folder",
         path.map(|p| encode_path(&p.to_string_lossy())),
     );
 }
@@ -325,21 +162,20 @@ pub fn set_last_save_folder(path: Option<&Path>) {
 pub const WINDOW_RATIOS: [(u32, u32); 8] = [(4, 3), (3, 2), (16, 10), (16, 9), (21, 9), (5, 4), (1, 1), (3, 4)];
 pub const DEFAULT_WINDOW_RATIO: (u32, u32) = (4, 3);
 
-/// The shape of the window at launch (one of `WINDOW_RATIOS`). 4:3 by default.
+const WINDOW_RATIO: Setting<(u32, u32)> = Setting {
+    key: "app.window_ratio",
+    default: DEFAULT_WINDOW_RATIO,
+    read: |v| read_pair(v, ':').filter(|r| WINDOW_RATIOS.contains(r)),
+    write: |r| format!("{}:{}", r.0, r.1),
+};
+
+/// The shape of the window at launch (one of `WINDOW_RATIOS`).
 pub fn window_ratio() -> (u32, u32) {
-    with_store(|s| {
-        s.get("app.window_ratio")
-            .and_then(|v| {
-                let (a, b) = v.split_once(':')?;
-                Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
-            })
-            .filter(|r| WINDOW_RATIOS.contains(r))
-            .unwrap_or(DEFAULT_WINDOW_RATIO)
-    })
+    WINDOW_RATIO.get()
 }
 
 pub fn set_window_ratio(ratio: (u32, u32)) {
-    set_value("app.window_ratio".into(), (ratio != DEFAULT_WINDOW_RATIO).then(|| format!("{}:{}", ratio.0, ratio.1)));
+    WINDOW_RATIO.set(&ratio);
 }
 
 /// The window's size at launch: `ratio`, as tall as the window always opened (800 px; narrower
@@ -354,32 +190,32 @@ pub fn window_size(ratio: (u32, u32)) -> (i32, i32) {
 /// The size of a new canvas (Ctrl+N, the start-up canvas, and what Ctrl+Shift+N offers).
 pub const DEFAULT_CANVAS: (i32, i32) = (4096, 4096);
 
+const CANVAS_SIZE: Setting<(i32, i32)> = Setting {
+    key: "app.canvas_size",
+    default: DEFAULT_CANVAS,
+    read: |v| read_pair(v, 'x').filter(|&(w, h)| [w, h].iter().all(|side| (1..=inku_file::MAX_DIM as i32).contains(side))),
+    write: |size| format!("{}x{}", size.0, size.1),
+};
+
 pub fn canvas_size() -> (i32, i32) {
-    let max = inku_file::MAX_DIM as i32;
-    with_store(|s| {
-        s.get("app.canvas_size")
-            .and_then(|v| {
-                let (w, h) = v.split_once('x')?;
-                Some((w.trim().parse::<i32>().ok()?, h.trim().parse::<i32>().ok()?))
-            })
-            .filter(|&(w, h)| (1..=max).contains(&w) && (1..=max).contains(&h))
-            .unwrap_or(DEFAULT_CANVAS)
-    })
+    CANVAS_SIZE.get()
 }
 
 pub fn set_canvas_size(size: (i32, i32)) {
-    set_value("app.canvas_size".into(), (size != DEFAULT_CANVAS).then(|| format!("{}x{}", size.0, size.1)));
+    CANVAS_SIZE.set(&size);
 }
 
 /// The colour of the paper layer a new drawing starts with. White by default.
 pub const DEFAULT_PAPER: (u8, u8, u8) = (255, 255, 255);
 
+const PAPER: Setting<(u8, u8, u8)> = Setting { key: "app.paper_colour", default: DEFAULT_PAPER, read: read_colour, write: colour_text };
+
 pub fn paper_colour() -> (u8, u8, u8) {
-    with_store(|s| s.get("app.paper_colour").and_then(parse_hex_colour).unwrap_or(DEFAULT_PAPER))
+    PAPER.get()
 }
 
 pub fn set_paper_colour(c: (u8, u8, u8)) {
-    set_value("app.paper_colour".into(), (c != DEFAULT_PAPER).then(|| format!("{:02x}{:02x}{:02x}", c.0, c.1, c.2)));
+    PAPER.set(&c);
 }
 
 /// The colour wheel's recent colours, newest first (at most `RECENT_COLOURS`).
@@ -388,17 +224,17 @@ pub const RECENT_COLOURS: usize = 10;
 pub fn recent_colours() -> Vec<(u8, u8, u8)> {
     with_store(|s| {
         s.get("app.recent_colours")
-            .map(|v| v.split(',').filter_map(parse_hex_colour).take(RECENT_COLOURS).collect())
+            .map(|v| v.split(',').filter_map(read_colour).take(RECENT_COLOURS).collect())
             .unwrap_or_default()
     })
 }
 
 pub fn set_recent_colours(colours: &[(u8, u8, u8)]) {
-    let text: Vec<String> = colours.iter().take(RECENT_COLOURS).map(|(r, g, b)| format!("{r:02x}{g:02x}{b:02x}")).collect();
-    set_value("app.recent_colours".into(), (!text.is_empty()).then(|| text.join(",")));
+    let text: Vec<String> = colours.iter().take(RECENT_COLOURS).map(colour_text).collect();
+    set_value("app.recent_colours", (!text.is_empty()).then(|| text.join(",")));
 }
 
-fn parse_hex_colour(text: &str) -> Option<(u8, u8, u8)> {
+fn read_colour(text: &str) -> Option<(u8, u8, u8)> {
     let t = text.trim();
     if t.len() != 6 || !t.is_ascii() {
         return None;
@@ -443,12 +279,21 @@ fn decode_path(encoded: &str) -> Option<PathBuf> {
     String::from_utf8(decoded).ok().map(PathBuf::from)
 }
 
-fn parse_bool(value: Option<&str>, default: bool) -> bool {
+fn read_bool(value: &str) -> Option<bool> {
     match value {
-        Some("true" | "1" | "yes" | "on") => true,
-        Some("false" | "0" | "no" | "off") => false,
-        _ => default,
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
+        _ => None,
     }
+}
+
+fn read_pair<T: std::str::FromStr>(value: &str, between: char) -> Option<(T, T)> {
+    let (a, b) = value.split_once(between)?;
+    Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+}
+
+fn colour_text((r, g, b): &(u8, u8, u8)) -> String {
+    format!("{r:02x}{g:02x}{b:02x}")
 }
 
 fn parse_float(value: Option<&str>, default: f64) -> f64 {
@@ -501,15 +346,15 @@ pub fn save_tool_settings(settings: [Settings; 3]) {
             let value = settings[tool.index()];
             let default = defaults[tool.index()];
             let mut set = |field: &str, value: String, default: String| {
-                changed |= store.set(tool_key(tool, field), (value != default).then_some(value));
+                changed |= store.set(&tool_key(tool, field), (value != default).then_some(value));
             };
             set("scale", value.scale.to_string(), default.scale.to_string());
             set("opacity", value.opacity.to_string(), default.opacity.to_string());
             let brush = (value.brush != default.brush).then(|| value.brush.to_ron());
-            changed |= store.set(tool_key(tool, "brush"), brush);
+            changed |= store.set(&tool_key(tool, "brush"), brush);
             // The one-key-per-option form it replaced (read once by `load_tool_settings`).
             for key in BrushPreset::LEGACY_KEYS {
-                changed |= store.set(tool_key(tool, &format!("brush.{key}")), None);
+                changed |= store.set(&tool_key(tool, &format!("brush.{key}")), None);
             }
         }
         changed
@@ -524,35 +369,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn config_parser_keeps_unknown_keys_and_ignores_comments() {
-        let parsed = parse_file("# comment\nformat_version = 1\nfuture.setting = 12\ninvalid\n");
-        assert_eq!(parsed.get("future.setting").map(String::as_str), Some("12"));
-        assert_eq!(parsed.get("format_version"), None);
-    }
-
-    #[test]
     fn a_brush_preset_survives_the_settings_file() {
         let preset = inku_brush::preset::BrushPreset::for_tool(Tool::Blend).with(|p| {
             p.dynamics.pickup.enabled = true;
             p.tip.roundness = 0.25;
         });
-        let mut store = Store { path: None, values: BTreeMap::new(), changed: BTreeSet::new() };
-        store.set(tool_key(Tool::Blend, "brush"), Some(preset.to_ron()));
-        let parsed = parse_file(&Store::serialize(&store.values));
-        let text = parsed.get("tool.blend.brush").expect("stored");
+        let mut store = Store::load(None, TITLE);
+        store.set(&tool_key(Tool::Blend, "brush"), Some(preset.to_ron()));
+        let text = store.get("tool.blend.brush").expect("stored, on one line");
         assert_eq!(BrushPreset::from_ron(text).unwrap(), preset);
     }
 
     #[test]
-    fn a_write_keeps_what_another_inku_stored() {
-        let started_with = "a = 1\nb = 1\nc = 1\n";
-        let mut store = Store { path: None, values: parse_file(started_with), changed: BTreeSet::new() };
-        assert!(store.set("a".into(), Some("2".into())));
-        assert!(store.set("c".into(), None));
-        assert!(!store.set("b".into(), Some("1".into())));
-        // Meanwhile another one changed b and added d.
-        let merged = store.merged("a = 1\nb = 5\nc = 1\nd = 7\n");
-        assert_eq!(merged, parse_file("a = 2\nb = 5\nd = 7\n"));
+    fn only_what_differs_is_stored_and_nonsense_is_the_default() {
+        init_defaults();
+        set_canvas_size((800, 600));
+        set_focus_on_hover(true);
+        assert_eq!((canvas_size(), focus_on_hover()), ((800, 600), true));
+        set_canvas_size(DEFAULT_CANVAS);
+        set_focus_on_hover(false);
+        assert!(with_store(|s| s.values().is_empty()));
+        with_store(|s| s.set("app.canvas_size", Some("0x99999999".into())) && s.set("app.living_backdrop", Some("maybe".into())));
+        assert_eq!((canvas_size(), living_backdrop()), (DEFAULT_CANVAS, true));
     }
 
     #[test]

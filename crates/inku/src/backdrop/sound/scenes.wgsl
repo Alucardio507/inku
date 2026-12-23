@@ -233,7 +233,8 @@ fn kept_at(t: f32, pitch: f32) -> f32 {
 }
 
 // Whatever the scene, the glass is a liquid: folds that fold into each other, slow heavy ones as high as the bass, small
-// ones on their backs as high as the voice.
+// ones on their backs as high as the voice. Where the slow ones rise it gathers in pools with round shoulders, that swell with the bass, touch, and run into
+// each other.
 fn liquid(s: vec2<f32>, away: f32) -> f32 {
     let size = u.sound.middle.z;
     let slow = u.sound.time.x;
@@ -243,7 +244,11 @@ fn liquid(s: vec2<f32>, away: f32) -> f32 {
     let low = sin(q.x * 1.9 + 1.3 * sin(q.y * 1.6 + slow * 0.4)) * sin(q.y * 2.2 - slow * 0.3);
     let high = sin(q.x * 5.3 + 2.2 * low + slow * 0.9) * sin(q.y * 4.7 - 1.8 * low);
     let bass = 0.25 + 0.75 * min(u.sound.now.y + 0.6 * u.sound.now.x, 1.0);
-    return size * (0.026 * bass * low + 0.009 * u.sound.now.z * high) * smoothstep(0.0, 0.12 * size, away) * min(1.4 * u.sound.mood.y, 1.0);
+    let shore = 0.46 - 0.22 * bass;
+    // (Steepest at its very edge, flat in the middle, as a drop is.)
+    let deep = 1.0 - clamp((low + 0.05 * u.sound.now.z * high - shore) / 0.45, 0.0, 1.0);
+    let pool = sqrt(1.0 - deep * deep) * smoothstep(1.0, 0.86, deep);
+    return size * (tune(K_GLASS_WAVES) * bass * low + tune(K_GLASS_POOLS) * (0.5 + 0.5 * bass) * pool + tune(K_GLASS_FINE) * u.sound.now.z * high) * smoothstep(0.0, 0.12 * size, away) * min(1.4 * u.sound.mood.y, 1.0);
 }
 
 // Round the canvas, whatever the scene: a light for each note struck, its tail behind it.

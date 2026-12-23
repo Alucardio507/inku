@@ -1,12 +1,13 @@
 //! The scenes: the shapes the sheet of glass takes (drawn by scenes.wgsl), and the director that
 //! picks the ones that suit the music. One leads and holds for a passage: it goes on until the
-//! song itself turns, then melts into the next over some seconds, and a part of the song that
-//! comes back brings its own back. As the music gets fuller a second one joins it, if the two go
-//! together. Nothing here answers to a single hit.
+//! music itself is another for some seconds, then melts into the next. What is heard decides and nothing else (no
+//! clock, no memory of what was there before), so the same passage has the same scene whenever it comes. As the music gets fuller
+//! a second one joins it, if the two go together. Nothing here answers to a single hit.
 //!
-//! Another scene = its name in `Scene`, the music it suits (`suits`), what it goes with
+//! Another scene = its name in `Scene`, the music it suits (`suits`, and its rarity in `tune`), what it goes with
 //! (`TOGETHER`) and its drawing.
 
+use super::super::tune::{self, K};
 use inku_audio::Sound;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -31,18 +32,10 @@ const ALL: [Scene; SCENES] = [Stream, Reeds, Aurora, Drops, Bloom];
 /// Those that can be there at once: one of them soft and wide, or keeping to its own places.
 const TOGETHER: [(Scene, Scene); 6] =
     [(Stream, Drops), (Stream, Aurora), (Reeds, Drops), (Reeds, Aurora), (Aurora, Drops), (Bloom, Aurora)];
-/// It listens this long before it first chooses; a scene holds at least `LEAST`, even if the song
-/// changes sooner; without a change of the song only after `LONG`, if another suits far better (s).
+/// It listens this long before it first chooses.
 const FIRST: f32 = 2.5;
-const LEAST: f32 = 16.0;
-const LONG: f32 = 48.0;
-/// How long one takes to melt into the next (s), and at a drop, when the music itself turns at once.
-const MELT: f32 = 5.0;
-const MELT_AT_DROP: f32 = 1.2;
-/// Parts of a song whose scene is remembered.
-const PARTS: usize = 8;
-/// How much there is of the second one at most.
-const BESIDE: f32 = 0.45;
+/// By then it is known better, and it chooses once more as if there were none (s).
+const KNOWN: f32 = 14.0;
 
 fn ease(now: &mut f32, goal: f32, dt: f32, tau: f32) {
     *now += (goal - *now) * (1.0 - (-dt / tau).exp());
@@ -57,14 +50,10 @@ pub(super) struct Scenes {
     since: f32,
     beside: Option<Scene>,
     beside_since: f32,
-    /// For how long another one has suited far better (s).
-    better: f32,
+    /// How well each suits, over some seconds.
+    score: [f32; SCENES],
     melt: f32,
-    changes: u32,
     drops: u32,
-    /// For how long the song has turned and the scene has yet to follow (s).
-    due: Option<f32>,
-    of_part: [Option<(u32, Scene)>; PARTS],
     /// The music's character over some seconds.
     loud: f32,
     full: f32,
@@ -94,12 +83,9 @@ impl Scenes {
             since: 0.0,
             beside: None,
             beside_since: 0.0,
-            better: 0.0,
-            melt: MELT,
-            changes: 0,
+            score: [0.0; SCENES],
+            melt: K::SceneMelt.get(),
             drops: 0,
-            due: None,
-            of_part: [None; PARTS],
             loud: 0.0,
             full: 0.0,
             deep: 0.0,
@@ -121,12 +107,12 @@ impl Scenes {
     fn suits(&self, scene: Scene) -> f32 {
         let still = 1.0 - self.beating;
         match scene {
-            Stream => 0.3 + still * (0.45 * self.clear + 0.2 * (1.0 - self.loud)) * (1.0 - 0.7 * self.deep),
-            Reeds => self.beating * (0.45 + 0.27 * self.loud) + 0.08 * self.busy,
+            Stream => (0.1 + self.clear * (0.75 + 0.15 * still) + 0.2 * still * (1.0 - self.loud)) * (1.0 - 0.6 * self.deep * still),
+            Reeds => self.beating * (0.5 + 0.25 * self.loud + 0.25 * self.busy) * (1.0 - 0.8 * self.clear),
             Aurora => still * (0.42 + 0.7 * self.wide - 0.5 * self.clear),
             Drops => (0.35 + 0.5 * still) * self.deep + 0.1 * still,
             // (Loud and full is not enough: a chill song mastered loud is no climax.)
-            Bloom => self.beating * self.loud * self.full * (0.68 + 1.2 * self.wide) * (0.35 + 0.65 * super::smoothstep(0.25, 0.55, self.fire)),
+            Bloom => self.beating * self.loud * self.full * (0.55 + 0.6 * self.wide) * (0.35 + 0.65 * super::smoothstep(0.25, 0.55, self.fire)),
         }
     }
 
@@ -169,9 +155,6 @@ impl Scenes {
     fn direct(&mut self, dt: f32, sound: &Sound, playing: bool) {
         self.since += dt;
         self.beside_since += dt;
-        // (First it listens to what the new part is like.)
-        self.due = self.due.map(|t| t + dt).or((sound.changes != self.changes).then_some(0.0));
-        self.changes = sound.changes;
         // (In a chill song the bass coming back is no climax: nothing turns at once.)
         let dropped = sound.drops != self.drops && self.fire > 0.3;
         self.drops = sound.drops;
@@ -179,38 +162,22 @@ impl Scenes {
             // (It is known what comes now: the beat, loud and full.)
             (self.beating, self.loud, self.full) = (1.0, 1.0, self.full.max(0.8));
         }
-        let slot = sound.part as usize % PARTS;
-        let known = self.of_part[slot].filter(|(part, _)| *part == sound.part && sound.known).map(|(_, scene)| scene);
-        // (By the music and nothing else: the same music gets the same scene.)
-        let score = |scene: Scene| self.suits(scene);
+        let judged = if dropped { 1.0 } else { 1.0 - (-dt / (0.4 * self.playing).clamp(0.4, K::SceneJudged.get())).exp() };
+        for (i, scene) in ALL.into_iter().enumerate() {
+            let (mode, _, picky) = tune::of_scene(i);
+            let may = (mode != tune::OFF) as u8 as f32;
+            self.score[i] += (self.suits(scene).clamp(0.0, 1.0).powf(picky) * may - self.score[i]) * judged;
+        }
+        // (The bass is back with all its might: that is its moment.)
+        let score = |s: Scene| self.score[s as usize] + if dropped && s == Bloom { 0.15 } else { 0.0 };
         let best = ALL.into_iter().max_by(|&a, &b| score(a).total_cmp(&score(b))).expect("some");
-        let gain = score(best) - score(self.on);
-        let better = if gain > 0.2 { self.better + dt } else { 0.0 };
-        let first = self.playing > FIRST && self.playing - dt <= FIRST;
-        let turn = self.due.is_some_and(|t| t > 1.5 * FIRST) && self.since > LEAST;
-        let next = match known {
-            _ if first => best,
-            Some(scene) if turn => scene,
-            _ if turn && gain > 0.12 => best,
-            // (The bass is back with all its might: never the scene it waited in.)
-            _ if dropped && self.since > 0.5 * LEAST => {
-                ALL.into_iter().filter(|&s| s != self.on).max_by(|&a, &b| (score(a) + 0.1 * (a == Bloom) as u8 as f32).total_cmp(&(score(b) + 0.1 * (b == Bloom) as u8 as f32))).expect("some")
-            }
-            _ if self.since > LONG && better > 6.0 => best,
-            _ => self.on,
-        };
-        self.better = better;
-        // (A new part may take a while to show what it is.)
-        if turn && self.due.is_some_and(|t| t > 4.0 * FIRST) {
-            self.due = None;
-        }
-        if playing && next != self.on {
-            self.melt = if dropped { MELT_AT_DROP } else if first { 0.5 * MELT } else { MELT };
-            (self.on, self.since, self.better, self.due) = (next, 0.0, 0.0, None);
-        }
-        // (While it has yet to follow, this is still the last part's.)
-        if playing && self.since > LEAST && self.due.is_none() {
-            self.of_part[slot] = Some((sound.part, self.on));
+        let least = K::SceneLeast.get();
+        let past = |t: f32| self.playing > t && self.playing - dt <= t;
+        let (first, known) = (past(FIRST), past(KNOWN));
+        let clearly = score(best) > score(self.on) + K::SceneClearly.get();
+        if playing && best != self.on && (first || known || clearly && self.playing > FIRST && self.since > if dropped { 0.5 * least } else { least }) {
+            self.melt = if dropped { K::SceneDrop.get() } else if first { 0.5 * K::SceneMelt.get() } else { K::SceneMelt.get() };
+            (self.on, self.since) = (best, 0.0);
         }
         #[cfg(test)]
         if let Some(held) = self.held {
@@ -218,17 +185,19 @@ impl Scenes {
         }
         self.second(sound);
         for scene in ALL {
+            let mode = tune::of_scene(scene as usize).0;
             let goal = match scene {
-                _ if !playing => 0.0,
+                _ if !playing || mode == tune::OFF => 0.0,
+                _ if mode == tune::ON => 1.0,
                 s if s == self.on => 1.0,
-                s if Some(s) == self.beside => BESIDE,
+                s if Some(s) == self.beside => K::SceneBeside.get(),
                 _ => 0.0,
             };
             let way = &mut self.way[scene as usize];
             let step = dt / if playing { self.melt } else { 2.0 };
             *way += (goal - *way).clamp(-step, step);
             // As much as it is loud: a whisper hints at it.
-            self.shown[scene as usize] = super::smoothstep(0.0, 1.0, *way) * (0.45 + 0.55 * self.loud);
+            self.shown[scene as usize] = super::smoothstep(0.0, 1.0, *way) * (0.45 + 0.55 * self.loud) * tune::of_scene(scene as usize).1;
         }
     }
 
@@ -236,8 +205,8 @@ impl Scenes {
     fn second(&mut self, sound: &Sound) {
         let goes = |s: Scene| TOGETHER.iter().any(|&(a, b)| (a, b) == (self.on, s) || (b, a) == (self.on, s));
         let much = self.loud * sound.lift * (0.5 + 0.5 * self.full);
-        let stays = self.beside.is_some_and(goes) && if self.beside_since < LEAST { true } else { much > 0.3 };
-        if stays || self.since < 0.5 * MELT || self.beside.is_none() && much < 0.45 {
+        let stays = self.beside.is_some_and(goes) && if self.beside_since < K::SceneLeast.get() { true } else { much > 0.3 };
+        if stays || self.since < 0.5 * K::SceneMelt.get() || self.beside.is_none() && much < 0.45 {
             return;
         }
         let best = ALL.into_iter().filter(|&s| goes(s)).max_by(|&a, &b| self.suits(a).total_cmp(&self.suits(b)));
@@ -254,6 +223,29 @@ impl Scenes {
         if self.how_much(self.on) > 0.02 { format!("{:?}", self.on) } else { "-".into() }
     }
 
+    /// For who tunes them, in their order.
+    pub(super) fn told(&self) -> Vec<tune::Player> {
+        let told = |s: Scene| tune::Player {
+            name: format!("{s:?}"),
+            shown: self.how_much(s),
+            suits: self.score[s as usize],
+            state: match tune::of_scene(s as usize).0 {
+                tune::OFF => "kept off",
+                tune::ON => "kept on",
+                _ if self.on == s => "leads",
+                _ if self.beside == Some(s) => "joined in",
+                _ if self.how_much(s) > 0.02 => "leaving",
+                _ => "",
+            },
+        };
+        ALL.into_iter().map(told).collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn names() -> [String; SCENES] {
+        ALL.map(|s| format!("{s:?}"))
+    }
+
     #[cfg(test)]
     pub(super) fn shown(&self) -> String {
         ALL.iter().zip(&self.shown).filter(|(_, s)| **s > 0.02).map(|(v, s)| format!("{v:?} {s:.2}  ")).collect()
@@ -263,6 +255,12 @@ impl Scenes {
     #[cfg(test)]
     pub(super) fn scores(&self) -> String {
         format!("{:.2?} loud {:.2} full {:.2} deep {:.2} clear {:.2} beats {:.2} wide {:.2} busy {:.2} rough {:.2}", ALL.map(|s| self.suits(s)), self.loud, self.full, self.deep, self.clear, self.beating, self.wide, self.busy, self.rough)
+    }
+
+    /// How well each suits by itself, however picky it is.
+    #[cfg(test)]
+    pub(super) fn plain(&self) -> [f32; SCENES] {
+        std::array::from_fn(|i| self.score[i].powf(1.0 / tune::of_scene(i).2))
     }
 
     #[cfg(test)]

@@ -3,15 +3,18 @@
 //! (`life`); and the storm: a whirl round the canvas that only a song that has raged for long brings about (`Song::wild`).
 //! In calm music the canvas floats a little: its shadow widens as the music swells.
 
+use super::super::tune::K;
 use super::life::{CELLS, Life};
 use super::{BANDS, Heard};
 use inku_audio::{FINE_PER_BAND, Sound};
 use std::f32::consts::TAU;
 
-/// Motes at once, how long one rises (s, at an even pace), the least time between two (s).
+/// Motes at once.
 pub(super) const MOTES: usize = 8;
-const RISES: f32 = 5.0;
-const MOTE_GAP: f32 = 0.35;
+/// How long one rises (s, at an even pace).
+fn rises() -> f32 {
+    K::MoteRises.get()
+}
 /// The deep pitch steps that have a figure of their own, and how many waves each has, one way and the other.
 const DEEP: usize = 4 * FINE_PER_BAND;
 const FIGURES: [[f32; 2]; DEEP] = [[1.0, 2.0], [1.0, 3.0], [2.0, 3.0], [1.0, 4.0], [2.0, 4.0], [3.0, 4.0], [1.0, 5.0], [2.0, 5.0], [3.0, 5.0], [2.0, 6.0], [3.0, 6.0], [4.0, 6.0]];
@@ -43,6 +46,7 @@ pub(super) struct Living {
     much: Much,
     motes: [Mote; MOTES],
     notes: u32,
+    last_note: f32,
     risen: u32,
     since: f32,
     /// The figure there is, the one before, how far from that to this, the one that may be next and for how long.
@@ -62,7 +66,7 @@ pub(super) struct Living {
 
 impl Living {
     pub(super) fn new() -> Living {
-        Living { much: Much::default(), motes: [Mote { turn: 0.0, note: 0.0, strength: 0.0, age: RISES }; MOTES], notes: 0, risen: 0, since: MOTE_GAP, figure: 0, before: 0, way: 1.0, next: (0, 0.0), bass: 0.0, voice: 0.0, life: Life::new(), whirl: 0.0, slow: 0.0, float: 0.0 }
+        Living { much: Much::default(), motes: [Mote { turn: 0.0, note: 0.0, strength: 0.0, age: 1e6 }; MOTES], notes: 0, last_note: 0.0, risen: 0, since: 1e6, figure: 0, before: 0, way: 1.0, next: (0, 0.0), bass: 0.0, voice: 0.0, life: Life::new(), whirl: 0.0, slow: 0.0, float: 0.0 }
     }
 
     /// `speed`, `calm`, `period`: the song's (`Song`); `loud`: how loud it is, 0..1.
@@ -70,22 +74,25 @@ impl Living {
         let ease = |now: &mut f32, goal: f32, tau: f32| *now += (goal - *now) * (1.0 - (-dt / tau).exp());
         self.much = much;
         self.slow = (self.slow + 0.10 * dt * speed) % TAU;
-        self.whirl = (self.whirl + dt * (0.8 + 0.9 * speed) * much.wild.sqrt()) % TAU;
+        self.whirl = (self.whirl + dt * (0.8 + 0.9 * speed) * K::StormSpeed.get() * much.wild.sqrt()) % TAU;
         let float = calm * loud * sound.volume * (0.5 + 0.5 * sound.swell.max(0.0));
         ease(&mut self.float, float, if sound.volume > 0.02 { 2.5 } else { 1.2 });
 
         self.since += dt;
         for m in &mut self.motes {
-            m.age = (m.age + dt * speed.sqrt()).min(RISES);
+            m.age += dt * speed.sqrt();
         }
-        if sound.notes != self.notes && self.since > MOTE_GAP && much.motes > 0.0 {
+        if sound.notes != self.notes && self.since > K::MoteGap.get() && much.motes > 0.0 {
             self.since = 0.0;
             self.risen = self.risen.wrapping_add(1);
             let oldest = self.motes.iter_mut().max_by(|a, b| a.age.total_cmp(&b.age)).expect("some");
-            // (On the side it is heard on, else on either in turn; high notes high up.)
+            // (On the side it is heard on, else on the right when it goes up, on the left when down; high notes high up.)
             let pan = sound.pan[(sound.note * (BANDS - 1) as f32) as usize];
-            let side = if pan.abs() > 0.08 { pan.signum() } else if self.risen.is_multiple_of(2) { 1.0 } else { -1.0 };
+            let side = if pan.abs() > 0.08 { pan.signum() } else if sound.note >= self.last_note { 1.0 } else { -1.0 };
             *oldest = Mote { turn: side * (0.06 + 0.38 * super::smoothstep(0.2, 0.7, sound.note) + 0.02 * (self.risen % 4) as f32), note: sound.note, strength: 0.4 + 0.6 * loud, age: 0.0 };
+        }
+        if sound.notes != self.notes {
+            self.last_note = sound.note;
         }
         self.notes = sound.notes;
 
@@ -107,12 +114,12 @@ impl Living {
 
     pub(super) fn live(&self) -> bool {
         let m = &self.much;
-        m.shafts.max(m.figures).max(m.wild) > super::STILL || self.float > super::STILL || self.life.live() || m.motes > 0.0 && self.motes.iter().any(|m| m.age < RISES)
+        m.shafts.max(m.figures).max(m.wild) > super::STILL || self.float > super::STILL || self.life.live() || m.motes > 0.0 && self.motes.iter().any(|m| m.age < rises())
     }
 
     /// How much wider the canvas's shadow is.
     pub(super) fn floats(&self) -> f32 {
-        1.0 + 0.45 * self.float
+        1.0 + K::Floats.get() * self.float
     }
 
     pub(super) fn draw(&self, heard: &mut Heard) {
@@ -123,7 +130,7 @@ impl Living {
         heard.grown[2] = (-3.0 * self.way * RUNS / RUNS.max(0.1)).exp() * (self.way < 1.0) as u8 as f32;
         heard.plate = [n[0], n[1], o[0], o[1]];
         heard.motes = self.motes.map(|m| {
-            let x = m.age / RISES;
+            let x = (m.age / rises()).min(1.0);
             // (It lights up softly, and is gone before it stops.)
             let light = super::smoothstep(0.0, 0.05, x) * super::smoothstep(1.0, 0.35, x);
             [m.turn * TAU, 0.02 + 0.20 * (1.0 - (1.0 - x) * (1.0 - x)), m.strength * light, m.note]

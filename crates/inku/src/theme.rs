@@ -1,21 +1,21 @@
 //! The colours of the whole interface, taken from the living background as they are: its ground is the
-//! ground of every menu, its inks the sliders, switches and whatever is chosen. So the menus are white,
+//! ground of every menu, its first ink the sliders, switches and whatever is pressed or chosen, all alike. So the menus are white,
 //! black or all one strong colour whenever the background is, and change with it.
 //!
 //! The stylesheets name them `@inku_ground`, `@inku_text`, ... (`css`), what is drawn by hand asks `now()`.
 //! Only what could not be read is changed: text is white or near black, whichever shows, and an ink too
-//! faint on the ground gets lighter or darker. Without the living background: dark grey and blue.
+//! faint on the ground gets lighter or darker. A window without the focus looks the same (`keep_colours`). Without the living background: dark grey and blue.
 
 use crate::backdrop::{linear_of, oklab, srgb_of};
 use gtk4 as gtk;
 use gtk::prelude::*;
-use gtk::{gdk, glib};
+use gtk::{gdk, gio, glib};
 use std::cell::{Cell, RefCell};
 
 type Lab = [f32; 3];
 pub(crate) type Rgb = (f32, f32, f32);
 
-/// What the background is made of (OKLab): its ground, and the inks for the sliders and for what is chosen.
+/// What the background is made of (OKLab): its ground, the ink for all that is set, and a second one for `lit` where the first has no colour.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Source {
     pub(crate) ground: Lab,
@@ -130,9 +130,8 @@ impl Theme {
         // (A white or black ink is the text's own white or black.)
         let ink = |c: Lab| if coloured(c) { shown_on(c, ground, SHOWS).unwrap_or(text) } else { text };
         let accent = ink(from.inks[0]);
-        // The second ink where it is seen as it is, else the first.
-        let second = from.inks[1];
-        let chosen = if coloured(second) && contrast(second, ground) >= SHOWS { second } else { accent };
+        // (One colour for all that is set: a slider's fill, a switch, a button pressed or chosen.)
+        let chosen = accent;
         let on_chosen = if contrast(ground, chosen) >= 4.0 { ground } else { text_on(chosen) };
         // Green, amber and red keep their meaning while they can be told from the ground.
         let signal = |c: Rgb| {
@@ -151,7 +150,7 @@ impl Theme {
             danger: signal(PLAIN.danger),
             undo: within(UNDO, ground, accent),
             redo: within(REDO, ground, accent),
-            lit: [accent, chosen, ground].into_iter().find(|&c| coloured(c) && (0.35..0.9).contains(&c[0])).map_or(BLUE, rgb),
+            lit: [accent, from.inks[1], ground].into_iter().find(|&c| coloured(c) && (0.35..0.9).contains(&c[0])).map_or(BLUE, rgb),
         }
     }
 
@@ -195,12 +194,17 @@ pub(crate) fn set_source(cr: &gtk::cairo::Context, (r, g, b): Rgb, a: f64) {
 /// view is styled again each time.
 const GLIDE: f32 = 0.35;
 const EVERY_US: i64 = 50_000;
+/// While the tuning window is open (hundreds of widgets, beside a picture that is being looked at) its colours change in steps
+/// instead: no more often than this (µs), and only by what can be seen.
+const STEP_US: i64 = 4_000_000;
+const STEP_SEEN: f32 = 0.06;
 
 struct Shown {
     css: gtk::CssProvider,
     /// The colours on their way to the background's; None: the plain ones.
     from: Option<Source>,
     applied_us: i64,
+    stepped_us: i64,
     last_us: i64,
 }
 
@@ -231,7 +235,36 @@ pub(crate) fn install() {
     let css = gtk::CssProvider::new();
     css.load_from_string(&PLAIN.css());
     gtk::style_context_add_provider_for_display(&display, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
-    SHOWN.set(Some(Shown { css, from: None, applied_us: 0, last_us: 0 }));
+    for_every_window(keep_colours);
+    SHOWN.set(Some(Shown { css, from: None, applied_us: 0, stepped_us: 0, last_us: 0 }));
+}
+
+fn for_every_window(what: fn(&gtk::Window)) {
+    let all = gtk::Window::toplevels();
+    let see = move |all: &gio::ListModel, from: u32, many: u32| (from..from + many).filter_map(|i| all.item(i).and_downcast::<gtk::Window>()).for_each(|w| what(&w));
+    see(&all, 0, all.n_items());
+    all.connect_items_changed(move |all, from, _, many| see(all, from, many));
+}
+
+/// A window without the focus looks as one with it: desktop themes have colours of their own for that state (Breeze hundreds), which
+/// cannot be read on this ground. So no window is ever in it, nor what is in the window.
+fn keep_colours(window: &gtk::Window) {
+    let stay = |w: &gtk::Window| {
+        if w.state_flags().contains(gtk::StateFlags::BACKDROP) {
+            w.unset_state_flags(gtk::StateFlags::BACKDROP);
+        }
+    };
+    stay(window);
+    // (GTK tells the window first and what is in it after: only when that is done can it be taken from all, still before the next frame.)
+    window.connect_state_flags_changed(move |w, _| {
+        if w.state_flags().contains(gtk::StateFlags::BACKDROP) {
+            let w = w.downgrade();
+            glib::idle_add_local_full(glib::Priority::HIGH, move || {
+                w.upgrade().inspect(stay);
+                glib::ControlFlow::Break
+            });
+        }
+    });
 }
 
 /// Called every frame of the display (outside of drawing): go on towards the background's colours.
@@ -243,6 +276,14 @@ pub(crate) fn follow(now_us: i64, background: Option<Source>, busy: bool) {
         shown.last_us = now_us;
         if busy || (shown.from == background && shown.applied_us == i64::MAX) {
             return None;
+        }
+        if let (Some(from), Some(goal), true) = (shown.from, background, crate::backdrop::tune::watched()) {
+            let far = [(from.ground, goal.ground), (from.inks[0], goal.inks[0])].into_iter().any(|(a, b)| apart(a, b) > STEP_SEEN);
+            if !far || (0..STEP_US).contains(&(now_us - shown.stepped_us)) {
+                return None;
+            }
+            shown.from = background;
+            shown.stepped_us = now_us;
         }
         shown.from = background.map(|goal| shown.from.map_or(goal, |from| glide(from, goal, dt)));
         let there = shown.from == background;
@@ -285,12 +326,12 @@ mod tests {
     #[test]
     fn the_backgrounds_colours_are_taken_as_they_are() {
         let white = Theme::of(&Source { ground: [0.985, 0.0, 0.0], inks: [RED, NAVY] });
-        assert_eq!((white.accent, white.chosen, white.text), (rgb(RED), rgb(NAVY), rgb(INK)));
+        assert_eq!((white.accent, white.chosen, white.text), (rgb(RED), rgb(RED), rgb(INK)));
         let black = Theme::of(&Source { ground: [0.15, 0.0, 0.0], inks: [RED, RED] });
         assert_eq!((black.accent, black.chosen, black.text), (rgb(RED), rgb(RED), rgb(WHITE)));
         // All red: white sliders.
         let red = Theme::of(&Source { ground: RED, inks: [[0.985, 0.0, 0.0], NAVY] });
-        assert_eq!((red.ground, red.accent, red.text, red.chosen), (rgb(RED), rgb(WHITE), rgb(WHITE), rgb(NAVY)));
+        assert_eq!((red.ground, red.accent, red.text, red.chosen), (rgb(RED), rgb(WHITE), rgb(WHITE), rgb(WHITE)));
     }
 
     #[test]

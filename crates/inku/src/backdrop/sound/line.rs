@@ -5,6 +5,7 @@
 //! (`from`..`to`): a deep song is not a line that moves only at its bottom. The
 //! sound's own wave, corners and all, runs through all of it.
 
+use super::super::tune::K;
 use inku_audio::{BANDS, FINE, FINE_PER_BAND, Sound};
 
 /// Points on each side.
@@ -14,10 +15,8 @@ const LEAST: f32 = 14.0;
 /// How long the waves on it are, at its lowest and its highest end (points).
 const LONG: f32 = 42.0;
 const SHORT: f32 = 6.0;
-/// Up nearly at once and down soon after (s), so that nothing flickers; in calm music it takes so
+/// It goes up nearly at once and down soon after (`tune`), so that nothing flickers; in calm music it takes so
 /// many times as long, or it would tremble.
-const RISE: f32 = 0.007;
-const FALL: f32 = 0.055;
 const CALMER: f32 = 4.0;
 /// How soon the sound's own wave takes another shape (s).
 const TURNS: f32 = 0.014;
@@ -62,7 +61,7 @@ impl Line {
             for (side, away) in [(0, pan), (1, -pan)] {
                 let goal = goal * (1.0 - away.max(0.0));
                 let now = &mut self.steps[side][i];
-                *now += (goal - *now) * k(if goal > *now { RISE } else { FALL * speed.powf(-0.5) });
+                *now += (goal - *now) * k(if goal > *now { K::LineRise.get() } else { K::LineFall.get() * speed.powf(-0.5) });
             }
             self.usual[i] += (level - self.usual[i]) * k(if level > self.usual[i] { 0.4 } else { 3.0 });
         }
@@ -86,7 +85,7 @@ impl Line {
             now.iter_mut().zip(new.as_flattened()).for_each(|(now, new)| *now += (new - *now) * k(TURNS));
         }
         self.fire = fire;
-        self.own = 0.10 + 0.22 * fire;
+        self.own = (0.10 + 0.22 * fire) * K::LineWave.get();
         let hard = (sound.spike + 0.6 * sound.punch + 0.6 * sound.rough).min(1.0) * fire;
         self.hard += (hard - self.hard) * k(if hard > self.hard { 0.004 } else { 0.1 });
         self.run = (self.run + dt * 1.6 * speed) % std::f32::consts::TAU;
@@ -100,7 +99,7 @@ impl Line {
             std::array::from_fn(|i| WAVE as f32 / LONG * (ratio.powf(-(i as f32) / (WAVE - 1) as f32) - 1.0) / -ratio.ln())
         });
         let tips = super::smoothstep(0.15, 0.6, self.fire);
-        let (phases, run, sharp) = (&*PHASES, self.run / std::f32::consts::TAU, 1.1 + 1.2 * self.hard);
+        let (phases, run, sharp) = (&*PHASES, self.run / std::f32::consts::TAU, K::LineSharp.get() + 1.2 * self.hard);
         std::array::from_fn(|side| {
             std::array::from_fn(|i| {
                 let x = i as f32 / (WAVE - 1) as f32;

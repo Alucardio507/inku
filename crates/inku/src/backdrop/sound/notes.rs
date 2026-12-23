@@ -5,11 +5,11 @@
 //! drifts away. Only notes that say something have one: held for longer than a beat, clear of the
 //! rest, and not there all the time anyway.
 
+use super::super::tune::K;
 use super::Heard;
 use inku_audio::Sound;
 
-/// A note that sounds this long is a long one (beats, and at least so many seconds).
-const LONG: f32 = 1.2;
+/// A long note sounds at least this long (s), however quick the beat.
 const LEAST: f32 = 0.55;
 /// As many at once at most.
 const MOST: usize = 3;
@@ -55,7 +55,7 @@ impl Notes {
             note.strong_for = if near > BEGINS { note.strong_for + dt } else { 0.0 };
             if note.held {
                 note.held = near > GOES_ON;
-            } else if note.strong_for > (LONG * beat).max(LEAST) && told > 0.3 && room > 0 && (note.loose < 0.25 || note.shown < 0.05) {
+            } else if note.strong_for > (K::PetalHeld.get() * beat).max(LEAST.min(K::PetalHeld.get())) && told > 0.3 && room > 0 && (note.loose < 0.25 || note.shown < 0.05) {
                 // (One that has only just been let go of is caught again where it is.)
                 if note.shown < 0.05 {
                     note.age = 0.0;

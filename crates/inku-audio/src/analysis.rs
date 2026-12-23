@@ -516,8 +516,8 @@ impl Analyser {
             self.sound.snap_force = force;
         }
         let now = |struck: &Onset, force: f32| if struck.since == 0.0 { force } else { 0.0 };
-        let drum = now(&self.beat, self.sound.beat_force) + now(&self.snap, self.sound.snap_force);
-        self.tempo.advance(&loud, &self.peaks, heard, drum);
+        let (kick, snare) = (now(&self.beat, self.sound.beat_force), now(&self.snap, self.sound.snap_force));
+        self.tempo.advance(&loud, &self.peaks, heard, kick, snare);
         (self.sound.period, self.sound.steady) = (self.tempo.period, self.tempo.steady);
         self.sound.rough += (rough - self.sound.rough) * (1.0 - fade(0.04));
         let centre = if heard { loud.iter().enumerate().map(|(b, l)| b as f32 * l).sum::<f32>() / sum / (BANDS - 1) as f32 } else { 0.0 };

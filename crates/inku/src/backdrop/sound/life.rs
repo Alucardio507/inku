@@ -2,6 +2,7 @@
 //! grow and shrink (`cells` in living.wgsl). Each step comes with a beat; a note struck lays a few new
 //! cells where its pitch belongs (low below, high above), a snare a burst on either side. How large they are is the sound now. It goes by the music alone: the same music, the same cells.
 
+use super::super::tune::K;
 use inku_audio::Sound;
 
 /// Cells each way: a square round the canvas's middle whose far sides meet.
@@ -14,9 +15,6 @@ const MELTS: f32 = 0.16;
 const GLIDER: [(usize, usize); 5] = [(1, 0), (2, 1), (0, 2), (1, 2), (2, 2)];
 /// What a snare lays down: a small shape that grows for long.
 const BURST: [(usize, usize); 5] = [(1, 0), (2, 0), (0, 1), (1, 1), (1, 2)];
-/// Fewer than this and it is fed; notes lay none while there are more than this.
-const FEW: usize = 40;
-const MANY: usize = 180;
 
 #[derive(Clone)]
 pub(super) struct Life {
@@ -44,12 +42,12 @@ impl Life {
             (self.beats, self.notes, self.snaps, self.laid, self.until) = (sound.beats, sound.notes, sound.snaps, 0, 0.0);
             return;
         }
-        if sound.notes != self.notes && self.many() < MANY {
+        if sound.notes != self.notes && self.many() < K::CellMany.get() as usize {
             let side = if self.laid.is_multiple_of(2) { 1.0 } else { -1.0 };
             self.lay(GLIDER, side * (0.14 + 0.05 * (self.laid % 5) as f32), 0.36 - 0.72 * sound.note);
         }
         self.notes = sound.notes;
-        if sound.snaps != self.snaps && self.many() < MANY {
+        if sound.snaps != self.snaps && self.many() < K::CellMany.get() as usize {
             let up = 0.10 * (self.laid % 5) as f32 - 0.20;
             self.lay(BURST, 0.30, up);
             self.lay(BURST, -0.30, up);
@@ -60,7 +58,7 @@ impl Life {
         if sound.beats != self.beats && self.until < 0.35 * beat || self.until <= 0.0 {
             self.step();
             self.until = 0.5 * beat.clamp(0.3, 1.1);
-            if self.many() < FEW {
+            if self.many() < K::CellFew.get() as usize {
                 let k = self.laid as f32;
                 self.lay(GLIDER, 0.42 * (2.4 * k).sin(), 0.30 * (2.4 * k).cos());
             }

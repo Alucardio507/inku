@@ -1,5 +1,5 @@
 //! Made-up songs, every one of them mastered loud, from a drone to a blast: to tell what is only loud from
-//! what is angry. (The `testing` feature.)
+//! what is angry, and to try a picture out (`Take`).
 
 use crate::analysis::RATE;
 use crate::tour::{CHORDS, Desk, TUNE, add, pluck};
@@ -24,6 +24,7 @@ pub enum Kind {
     Hardstyle,
 }
 
+#[cfg(any(test, feature = "testing"))]
 pub const KINDS: [Kind; 8] = [Kind::Ambient, Kind::Piano, Kind::Lofi, Kind::Ballad, Kind::Pop, Kind::House, Kind::Metal, Kind::Hardstyle];
 
 impl Kind {

@@ -1,5 +1,7 @@
 /* Every plain widget in the interface's colours (theme.rs), over whatever the GTK theme does.
    The panels' own stylesheets come after this one. */
+/* The colours glide by themselves (theme.rs): a desktop theme's own fades would style everything again in every frame meanwhile. */
+* { transition: none; }
 window, window.background, dialog { background-color: @inku_ground; color: @inku_text; }
 popover, popover.background { background-color: transparent; }
 popover > contents, popover > arrow, tooltip, tooltip.background {
@@ -16,8 +18,13 @@ button {
     box-shadow: none;
     color: @inku_text;
 }
+button:disabled { background-color: alpha(@inku_text, 0.06); color: alpha(@inku_text, 0.50); }
+button:disabled label { color: alpha(@inku_text, 0.50); opacity: 1; }
 button:hover { background-color: alpha(@inku_text, 0.18); }
 button:checked, button.suggested-action { background-color: @inku_chosen; color: @inku_on_chosen; }
+/* Pressed: as what is chosen, in every panel (`:active` so often, to come before their own rules). */
+button:active:active:active:active:not(.ink-colour-button) { background-color: @inku_chosen; color: @inku_on_chosen; }
+button:active:active:active:active:not(.ink-colour-button) label { color: @inku_on_chosen; }
 button.suggested-action:hover { background-color: mix(@inku_chosen, @inku_on_chosen, 0.18); }
 button:focus-visible, scale:focus-visible, check:focus-visible { outline-color: @inku_accent; }
 entry, spinbutton {
@@ -29,6 +36,8 @@ entry, spinbutton {
     color: @inku_text;
     caret-color: @inku_accent;
 }
+entry > text, entry > image, spinbutton > text { color: @inku_text; }
+spinbutton > button, spinbutton > button image { color: @inku_text; }
 entry:focus-within, spinbutton:focus-within { border-color: @inku_accent; }
 entry placeholder { color: alpha(@inku_text, 0.72); }
 selection { background-color: @inku_chosen; color: @inku_on_chosen; }
@@ -51,3 +60,8 @@ scrollbar slider { background-color: alpha(@inku_text, 0.35); border-color: tran
 scrollbar slider:hover, scrollbar slider:active { background-color: @inku_accent; }
 separator { background-color: alpha(@inku_text, 0.14); }
 listview, scrolledwindow, viewport { background-color: transparent; color: @inku_text; }
+/* The lists of dropdowns. */
+popover listview > row { background-color: transparent; background-image: none; color: @inku_text; border-radius: 6px; padding: 3px 8px; }
+popover listview > row:hover { background-color: alpha(@inku_text, 0.14); color: @inku_text; }
+popover listview > row:selected { background-color: @inku_chosen; color: @inku_on_chosen; }
+popover listview > row:selected label, popover listview > row:selected image { color: @inku_on_chosen; }

@@ -1,24 +1,16 @@
 //! What is done to the background as if it were a print (print.wgsl), and when: `turns` says which there is.
-//! * dots: mostly Bayer's, in some parts of a song round ones, lines, grain, or a blur made of them. Never another kind
-//!   while any are seen;
-//! * letters: the light as text, in the font of the ASCII layer effect; which letters goes by the part of the song;
+//! * dots: mostly Bayer's; round ones under a deep bass, lines where it is bright, grain where it is noisy, a blur made of them where it is soft
+//!   (`kind`). Never another kind while any are seen;
+//! * letters: the light as text, in the font of the ASCII layer effect; which letters goes by the sound too;
 //! * a rip: one, from the canvas outwards, at the one moment that calls for it: when the bass comes back, or an angry
-//!   song turns to another part. Strips of the picture jump apart, stand, and snap shut; for a long while there is no other (`RESTS`);
+//!   song turns to another part. Strips of the picture jump apart, stand, and snap shut; for a long while there is no other (`tune`);
 //! * falling: at a kick columns drop, and settle slowly.
 
+use super::super::tune::{self, K};
 use inku_audio::Sound;
 
-/// No other rip for so long (s), and none so soon after the music began.
-const RESTS: f32 = 50.0;
-const FIRST: f32 = 12.0;
-/// How long one is there (s; as in print.wgsl).
-const RIPPED: f32 = 4.2;
-/// Which dots each part of a song has: 0 = Bayer's, 1 = round, 2 = lines, 3 = grain, 4 = a blur.
-const KINDS: [u8; 8] = [0, 4, 1, 0, 4, 2, 0, 3];
-/// The letters each part has, from none to dense.
+/// The letters, from none to dense: for most music, for bright and for a machine's.
 const LETTERS: [&str; 3] = [" .:+*i%#8@", " .,;i1tLG8", " ..0101010"];
-/// What is seen through a rip, by turns: 0 = black, greys and white, 1 = the song's colours and white, 2 = white, 3 = letters.
-const BELOW: [u8; 5] = [0, 1, 3, 2, 1];
 /// Which ways a rip may go (of half the canvas).
 pub(in crate::backdrop) const WAYS: [[f32; 2]; 8] = [[1.0, -0.55], [-1.0, 0.45], [0.5, 1.0], [-0.6, -1.0], [-1.0, -0.6], [1.0, 0.5], [0.6, -1.0], [-0.45, 1.0]];
 
@@ -28,12 +20,19 @@ pub(super) struct Print {
     letters: usize,
     /// The canvas's shade is in dots too.
     shade: bool,
+    /// How many rips there were; what is seen through this one (0 = black, greys and white, 1 = the song's colours and white,
+    /// 2 = white, 3 = letters), how it is torn, which way it goes.
     rips: u32,
+    below: u8,
+    torn: u32,
     way: usize,
     age: f32,
-    /// How long the music has been playing (s), how harsh it is.
+    /// How long the music has been playing (s); how harsh, noisy, bright and deep it is.
     playing: f32,
     harsh: f32,
+    rough: f32,
+    bright: f32,
+    deep: f32,
     drops: u32,
     changes: u32,
     beats: u32,
@@ -44,8 +43,8 @@ pub(super) struct Print {
 /// What `Print` needs to know of the song and the window.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Now {
-    pub(super) part: u32,
     pub(super) fire: f32,
+    pub(super) calm: f32,
     /// How much there is of the dots, of the letters and of what falls, 0..1.
     pub(super) dots: f32,
     pub(super) letters: f32,
@@ -56,38 +55,64 @@ pub(super) struct Now {
 
 impl Print {
     pub(super) fn new() -> Print {
-        Print { kind: 0, letters: 0, shade: false, rips: 0, way: 0, age: RESTS, playing: 0.0, harsh: 0.0, drops: 0, changes: 0, beats: 0, fall: 0.0, fell: 0.0 }
+        Print { kind: 0, letters: 0, shade: false, rips: 0, below: 0, torn: 0, way: 0, age: 1e6, playing: 0.0, harsh: 0.0, rough: 0.0, bright: 0.0, deep: 0.0, drops: 0, changes: 0, beats: 0, fall: 0.0, fell: 0.0 }
     }
 
     pub(super) fn advance(&mut self, dt: f32, sound: &Sound, now: Now) {
-        if now.dots < 0.01 {
-            self.kind = KINDS[now.part as usize % KINDS.len()];
-            self.shade = now.part % 2 == 1;
+        if now.dots < 0.01 || K::Dots.get() > 0.0 {
+            self.kind = self.dots(now);
+            self.shade = now.fire > 0.6;
         }
         if now.letters < 0.01 {
-            self.letters = now.part as usize % LETTERS.len();
+            self.letters = if sound.steady > 0.9 && self.harsh < 0.15 && now.fire > 0.55 { 2 } else { (self.bright > 0.45) as usize };
         }
         self.age += dt;
         self.playing = if sound.volume > 0.02 { self.playing + dt } else { 0.0 };
-        self.harsh += (sound.harsh - self.harsh) * (1.0 - (-dt / 2.0).exp());
-        let back = sound.drops != self.drops && now.fire > 0.5;
-        let turned = sound.changes != self.changes && now.fire > 0.6 && self.harsh > 0.15;
-        if (back || turned) && self.age > RESTS && self.playing > FIRST {
-            self.rip(now.seen);
+        let deep = sound.bands[..3].iter().fold(0.0f32, |a, &b| a.max(b));
+        for (now, heard) in [(&mut self.harsh, sound.harsh), (&mut self.rough, sound.rough), (&mut self.bright, sound.bright), (&mut self.deep, deep)] {
+            *now += (heard - *now) * (1.0 - (-dt / 2.0).exp());
+        }
+        let back = sound.drops != self.drops && now.fire > K::TearFire.get();
+        let turned = sound.changes != self.changes && now.fire > K::TearFire.get() + 0.1 && self.harsh > 0.15;
+        let due = (back || turned) && self.age > K::TearRests.get() && self.playing > K::TearFirst.get() && K::Tears.get() != tune::OFF;
+        if due || tune::tear_wanted() {
+            self.rip(now, sound);
         }
         (self.drops, self.changes) = (sound.drops, sound.changes);
         if sound.beats != self.beats {
             self.fall = now.falls * (0.4 + 0.6 * sound.beat_force);
         }
         self.beats = sound.beats;
-        self.fall *= (-dt / 0.7).exp();
+        self.fall *= (-dt / K::FallRests.get()).exp();
         self.fell += (self.fall - self.fell) * (1.0 - (-dt / 0.09).exp());
     }
 
-    /// Another rip, the next way that can be seen (with none there is no rip).
-    fn rip(&mut self, seen: u8) {
-        if let Some(way) = (1..=WAYS.len()).map(|i| (self.way + i) % WAYS.len()).find(|way| seen >> way & 1 == 1) {
-            (self.way, self.age, self.rips) = (way, 0.0, (self.rips + 1) % 64);
+    /// Which dots suit the sound: 0 = Bayer's, 1 = round, 2 = lines, 3 = grain, 4 = a blur.
+    fn dots(&self, now: Now) -> u8 {
+        let set = K::Dots.get() as u8;
+        if set > 0 {
+            set - 1
+        } else if now.calm > 0.5 {
+            4
+        } else if self.rough > 0.45 {
+            3
+        } else if self.bright > 0.55 {
+            2
+        } else if self.deep > 0.75 && self.bright < 0.3 {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// A rip, towards where its chord stands on the circle of fifths, or as near to that as can be seen (with none there is no rip).
+    fn rip(&mut self, now: Now, sound: &Sound) {
+        let to = |way: &usize| (WAYS[*way][0] * sound.tone[0] + WAYS[*way][1] * sound.tone[1]) / WAYS[*way][0].hypot(WAYS[*way][1]);
+        if let Some(way) = (0..WAYS.len()).filter(|way| now.seen >> way & 1 == 1).max_by(|a, b| to(a).total_cmp(&to(b))) {
+            let shows = K::TearShows.get() as u8;
+            let below = if shows > 0 { shows - 1 } else if now.letters > 0.3 { 3 } else if self.harsh > 0.3 { 0 } else if self.bright > 0.5 { 2 } else { 1 };
+            // (The scale it is in, so that one song's rips are of a kind.)
+            (self.way, self.below, self.torn, self.age, self.rips) = (way, below, u32::from(sound.scale) + 12 * way as u32 % 60, 0.0, self.rips + 1);
         }
     }
 
@@ -100,7 +125,7 @@ impl Print {
     /// This rip, so long after it began (s).
     #[cfg(test)]
     pub(super) fn hold_rip(&mut self, rip: u32, age: f32) {
-        (self.rips, self.way, self.age) = (rip, rip as usize % WAYS.len(), age);
+        (self.rips, self.torn, self.below, self.way, self.age) = (rip, rip, [0, 1, 3, 2, 1][rip as usize % 5], rip as usize % WAYS.len(), age);
     }
 
     /// For `Heard::font`.
@@ -115,21 +140,20 @@ impl Print {
     /// The rip there is, if any.
     #[cfg(test)]
     pub(super) fn named(&self) -> String {
-        if self.age < RIPPED { format!("Rip {} ", self.rips) } else { String::new() }
+        if self.age < K::TearLasts.get() { format!("Tear {} ", self.rips) } else { String::new() }
     }
 
     /// How long ago the rip began (s).
     pub(super) fn age(&self) -> f32 {
-        self.age.min(RIPPED)
+        self.age.min(K::TearLasts.get())
     }
 
     /// For `Heard::print`, `Heard::cut` (its second and last number) and `Heard::rip`; `half`: the canvas's (any unit).
     pub(super) fn drawn(&self, half: [f32; 2]) -> ([f32; 4], [f32; 2], [f32; 4]) {
-        let open = (self.age < RIPPED) as u8 as f32;
+        let open = (self.age < K::TearLasts.get()) as u8 as f32;
         let way = [WAYS[self.way][0] * half[0], WAYS[self.way][1] * half[1]];
         let far = way[0].hypot(way[1]).max(1e-3);
-        let below = BELOW[self.rips as usize % BELOW.len()];
-        ([f32::from(self.kind), open, 0.0, f32::from(below)], [self.fell, self.shade as u8 as f32], [way[0] / far, way[1] / far, self.rips as f32, 0.0])
+        ([f32::from(self.kind), open, 0.0, f32::from(self.below)], [self.fell, self.shade as u8 as f32], [way[0] / far, way[1] / far, self.torn as f32, 0.0])
     }
 }
 
@@ -199,9 +223,9 @@ mod tests {
     #[test]
     fn dots_keep_their_kind_while_they_are_seen() {
         let mut print = Print::new();
-        print.advance(0.01, &Sound::default(), Now { part: 2, ..Now::default() });
-        assert_eq!(print.kind, 1);
-        print.advance(0.01, &Sound::default(), Now { part: 5, dots: 0.5, ..Now::default() });
-        assert_eq!(print.kind, 1);
+        print.advance(0.01, &Sound::default(), Now { calm: 1.0, ..Now::default() });
+        assert_eq!(print.kind, 4);
+        print.advance(0.01, &Sound::default(), Now { dots: 0.5, ..Now::default() });
+        assert_eq!(print.kind, 4);
     }
 }

@@ -1,4 +1,4 @@
-//! Settings > "React to sound": the switch, and under it whose colours lead and the outputs to listen to (in the panel itself: a list that pops up would close the settings).
+//! Settings > "React to sound": the switch, and under it whose colours lead and the outputs to listen to, and the way to its tuning (`tuning`) (in the panel itself: a list that pops up would close the settings).
 
 use super::*;
 
@@ -28,6 +28,11 @@ pub(super) fn rows(living_backdrop: &gtk::Switch) -> gtk::Box {
     more.set_visible(on.is_active());
     more.append(&colours());
     more.append(&list);
+    let tune = gtk::Button::with_label("Tune background…");
+    tune.set_focusable(false);
+    tune.set_tooltip_text(Some("Every number of the music background, changed live"));
+    tune.connect_clicked(|b| tuning::open(b.root().and_downcast::<gtk::Window>()));
+    more.append(&tune);
     let shown = more.clone();
     on.connect_active_notify(move |s| {
         crate::settings::set_react_to_sound(s.is_active());

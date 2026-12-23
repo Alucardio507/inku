@@ -11,6 +11,7 @@
 
 use super::scenes::SCENES;
 use super::temper::Temper;
+use super::super::tune::K;
 use inku_audio::Sound;
 
 fn ease(now: &mut f32, goal: f32, dt: f32, tau: f32) {
@@ -134,8 +135,8 @@ impl Song {
         let beat = 0.9 * sound.steady * (0.62 / sound.period.clamp(0.3, 1.1)).log2();
         let much = 0.35 * ((sound.rush + 0.5) / 5.0).log2().clamp(-2.0, 1.8);
         // (Chill music never hurries, however many small things it does: there both say little, and all of it is slow.)
-        let calm = self.temper.calm();
-        ease(&mut self.speed, ((beat + much) * (1.0 - 0.65 * calm) - 0.7 * calm).exp2().clamp(0.45, 2.4), dt, 0.9);
+        let calm = self.temper.calm() * K::Calms.get();
+        ease(&mut self.speed, ((beat + much) * (1.0 - 0.65 * calm).max(0.0) - 0.7 * calm).exp2().clamp(0.45, 2.4), dt, 0.9);
         let lasting = super::smoothstep(0.5, 2.5, (sound.held * (2.0 * sound.clear).min(1.0)).max(sound.bass_held));
         let tau = if lasting > self.lasting { 0.2 } else { 0.8 };
         ease(&mut self.lasting, lasting, dt, tau);
@@ -256,7 +257,7 @@ impl Song {
 
     /// How deep its lobes are, how sharp, how far they whirl (signed), how rough their outline.
     pub(super) fn bent(&self) -> [f32; 4] {
-        [0.26, self.hard(), (3.0 * self.mode).clamp(-1.0, 1.0) * (1.5 - 0.8 * self.hard()), super::smoothstep(0.1, 0.6, self.rough)]
+        [K::Figure.get(), self.hard(), (3.0 * self.mode).clamp(-1.0, 1.0) * (1.5 - 0.8 * self.hard()), super::smoothstep(0.1, 0.6, self.rough)]
     }
 
     /// How wide a ring would be, in samples of the past.
@@ -269,8 +270,19 @@ impl Song {
         self.built[4][0]
     }
 
+    /// (As the song has them, times what is set by hand. The width of Bloom's rings is the song's alone: `ring_wide`.)
     pub(super) fn built(&self) -> [[f32; 4]; SCENES] {
-        self.built
+        let mut b = self.built;
+        let by = [
+            (0, 0, K::StreamWaves), (0, 1, K::StreamEdge), (0, 2, K::StreamSpread), (0, 3, K::StreamSwing),
+            (1, 0, K::ReedsMany), (1, 1, K::ReedsLean), (1, 2, K::ReedsRound),
+            (2, 0, K::AuroraFolds), (2, 1, K::AuroraDeep), (2, 2, K::AuroraRays),
+            (3, 0, K::DropsSize), (3, 1, K::DropsRim), (3, 2, K::DropsSpeed), (3, 3, K::DropsStick),
+            (4, 1, K::BloomLoose), (4, 2, K::BloomRound), (4, 3, K::BloomDeep),
+        ];
+        by.into_iter().for_each(|(scene, i, k)| b[scene][i] *= k.get());
+        b[1][0] = b[1][0].round().max(1.0);
+        b
     }
 
     /// The time from beat to beat (s).
@@ -281,7 +293,7 @@ impl Song {
     /// How fast everything goes: 0.5 = a slow song with little in it .. 1 = 100 beats a minute,
     /// a few hits in each .. 2.4 = quick and dense.
     pub(super) fn speed(&self) -> f32 {
-        self.speed
+        self.speed * K::Speed.get()
     }
 
     /// How soon light dims after it was given off, to a faint rest that stays a good while, 0..1:

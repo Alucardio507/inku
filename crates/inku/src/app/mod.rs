@@ -207,6 +207,7 @@ pub(crate) fn build_ui(gtk_app: &gtk::Application) {
         settings::init_defaults();
     } else {
         settings::init();
+        crate::backdrop::tune::init();
     }
     log::set_enabled(settings::diagnostic_log()); // before the GPU thread starts, to catch its messages
     // Every subsystem's GPU kernels compile on the device's init thread, before they are needed.
@@ -748,6 +749,7 @@ fn wire_closing(app: &Rc<App>) {
         window.connect_close_request(move |_| {
             app.dock.teardown();
             settings::flush();
+            crate::backdrop::tune::flush();
             glib::Propagation::Proceed
         });
     }

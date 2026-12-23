@@ -30,8 +30,8 @@ fn petals(away: f32, turn: f32, round: f32) -> Petals {
         let off = (to - 6.2831853 * floor(to / 6.2831853 + 0.5)) * round / size; // (of the size, along the border)
         let own = u.sound.long[2 * i + 1]; // (which ink, how strong it is now, how rough)
         let whole = grown(note.y);
-        let tall = (0.06 + 0.32 * whole * (0.25 + 0.75 * own.z)) * (1.0 + 0.6 * loose);
-        let wide = (0.06 + 0.08 * whole) * (1.0 + 0.6 * loose);
+        let tall = (0.06 + tune(K_LOOK_PETAL_TALL) * whole * (0.25 + 0.75 * own.z)) * (1.0 + 0.6 * loose);
+        let wide = (0.06 + tune(K_LOOK_PETAL_WIDE) * whole) * (1.0 + 0.6 * loose);
         if abs(off) > 2.2 * wide || far > 2.2 * tall {
             continue;
         }

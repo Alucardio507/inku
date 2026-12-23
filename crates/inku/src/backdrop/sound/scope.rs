@@ -2,15 +2,13 @@
 //! and the spiral, the bass written as a groove by a needle that goes
 //! round the canvas once a beat, so that every beat comes to stand beside the one before.
 
+use super::super::tune::K;
 use super::line::{Line, WAVE};
 use super::{Heard, fours, smoothstep};
 use inku_audio::{GROOVE_A_LOOK, GROOVE_HZ, GROOVE_KEPT, Sound};
 
 /// Samples of the groove drawn (2.7 s).
 pub(super) const GROOVE: usize = 2048;
-/// How far the line swings and how far the groove moves out in a turn (of the window's longer side).
-const TALL: f32 = 0.046;
-const PITCH: f32 = 0.070;
 /// The groove is shown this far behind what is heard (samples), so that it never runs dry.
 const BEHIND: f32 = 10.0;
 
@@ -25,7 +23,7 @@ pub(super) struct Scope {
     a_turn: f32,
     behind: f32,
     bright: f32,
-    /// How far the line swings now, 1 = `TALL`.
+    /// How far the line swings now, 1 = its swing in `tune`.
     swing: f32,
 }
 
@@ -77,7 +75,7 @@ impl Scope {
     }
 
     pub(super) fn draw(&self, heard: &mut Heard) {
-        heard.scope = [self.bright, TALL * self.swing, PITCH, smoothstep(0.0, 0.3, self.bright)];
+        heard.scope = [self.bright * K::Line.get(), K::LineTall.get() * self.swing, K::SpiralPitch.get(), smoothstep(0.0, 0.3, self.bright)];
         // (What the needle writes now was heard `behind` samples ago: the newest are not there yet.)
         heard.turn = [self.needle, self.a_turn * GROOVE_HZ, -self.behind, 0.0];
         let waves = self.line.drawn().each_ref().map(fours::<WAVE, { WAVE / 4 }>);
