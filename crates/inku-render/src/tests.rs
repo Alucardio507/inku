@@ -333,6 +333,38 @@ fn gpu_cache_matches_the_cpu_through_open_create_and_strokes() {
     }
 }
 
+/// Memory running short ends full residency and drops what the document can rebuild; every
+/// picture shown then, zoomed, painted and after full residency is back, is still exact.
+#[test]
+fn pictures_stay_exact_when_memory_runs_short() {
+    let gib = 1u64 << 30;
+    let (low, plenty) = (Some((gib / 4, 16 * gib)), Some((12 * gib, 16 * gib)));
+    for smooth in [false, true] {
+        let Some((mut cache, _gtk)) = gpu_cache() else { return };
+        cache.residency.device_local_override = Some(vram_for(&cache, 1 << 20));
+        let mut stack = busy_stack(1000, 900, 5);
+        settle(&mut cache, &mut stack, 1, smooth);
+        assert!(cache.residency.on);
+        assert!(!cache.relieve(&stack, plenty, plenty), "nothing to do");
+        assert!(cache.residency.on && !cache.sources.is_empty());
+        assert!(cache.relieve(&stack, low, plenty), "draw again");
+        assert!(!cache.residency.on);
+        assert!(!cache.sources.values().any(|s| matches!(s.pixels, SourcePixels::Slot(_))), "sources given back");
+        check(&mut cache, &mut stack, 1, smooth, "short, before the next pass");
+        for factor in [1u8, 2, 16, 4, 1] {
+            settle(&mut cache, &mut stack, factor, smooth);
+            check(&mut cache, &mut stack, factor, smooth, "short");
+            cache.relieve(&stack, low, plenty);
+        }
+        gpu_stroke(&mut cache, &mut stack, 2, smooth, IRect { x0: 200, y0: 240, x1: 900, y1: 300 }, "stroke while short");
+        assert!(!cache.residency.on, "stays off while short");
+        cache.short = Default::default();
+        settle(&mut cache, &mut stack, 1, smooth);
+        assert!(cache.residency.on, "back with the memory");
+        check(&mut cache, &mut stack, 1, smooth, "full residency again");
+    }
+}
+
 /// Video memory that gives a residency budget of `tiles` tiles on this cache's device.
 fn vram_for(cache: &TileTextureCache, tiles: u64) -> u64 {
     let tile_bytes = cache.gpu.as_ref().map_or(0, |g| g.level0_tile_bytes());

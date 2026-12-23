@@ -855,7 +855,7 @@ impl TileTextureCache {
             let keep = |key: &TileKey| {
                 (resident && key.mip_factor == 1 && key.smooth == smooth && key.document_id == document_id) || held.contains(&key.layer_id)
             };
-            trim_lru(&mut self.textures, &protected, GPU_RETAINED_BYTES, |entry| entry.used, keep);
+            trim_lru(&mut self.textures, &protected, self.short.budget(GPU_RETAINED_BYTES), |entry| entry.used, keep);
             self.trim_sources(stack);
             trim_lru(&mut self.prepared, &protected, RETAINED_PREPARED_BYTES, |entry| entry.used, |_| false);
         }

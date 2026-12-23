@@ -428,7 +428,7 @@ fn fmt_secs(s: f64) -> String {
     }
 }
 
-fn read_meminfo_kb(field: &str) -> Option<u64> {
+pub(crate) fn read_meminfo_kb(field: &str) -> Option<u64> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     text.lines().find_map(|l| l.strip_prefix(field))?.trim_start_matches(':').split_whitespace().next()?.parse().ok()
 }

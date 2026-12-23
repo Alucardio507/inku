@@ -207,6 +207,12 @@ pub fn trim_memory() {
     }
 }
 
+/// The machine's memory in bytes: what is available now, and all of it (Linux).
+pub fn system_memory() -> Option<(u64, u64)> {
+    let bytes = |field| crate::log::read_meminfo_kb(field).map(|kb| kb << 10);
+    Some((bytes("MemAvailable")?, bytes("MemTotal")?))
+}
+
 /// Resident memory of this process, in bytes (Linux).
 pub fn rss_bytes() -> Option<u64> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;

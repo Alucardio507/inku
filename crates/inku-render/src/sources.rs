@@ -213,12 +213,13 @@ impl TileTextureCache {
         let bytes = (doc::TILE * doc::TILE * 4) as usize;
         let held: Vec<(u64, (u64, usize))> =
             self.sources.iter().filter(|(_, s)| matches!(s.pixels, SourcePixels::Slot(_))).map(|(k, s)| (s.used, *k)).collect();
-        if held.len() * bytes <= RETAINED_SOURCE_BYTES {
+        let budget = self.short.budget(RETAINED_SOURCE_BYTES);
+        if held.len() * bytes <= budget {
             return;
         }
         let mut held = held;
         held.sort_unstable_by_key(|h| h.0);
-        let target = RETAINED_SOURCE_BYTES * 85 / 100 / bytes;
+        let target = budget * 85 / 100 / bytes;
         let excess = held.len().saturating_sub(target);
         for (_, key) in held.into_iter().filter(|(_, key)| !self.ahead.sources.contains(key)).take(excess) {
             self.sources.remove(&key);

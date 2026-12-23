@@ -95,10 +95,10 @@ pub(super) struct Merge {
     /// Kept between calls (a stroke merges every frame; making them each time cost the UI
     /// thread a few hundred microseconds): the buffers, grown as needed, and their bind group.
     buffers: Option<MergeBuffers>,
-    /// Per source page (pages are never dropped): its bind group as a source.
-    sources: Vec<wgpu::BindGroup>,
+    /// Per source page: its bind group as a source (none once released, see `forget_page`).
+    sources: Vec<Option<wgpu::BindGroup>>,
     /// Per level-0 page: its bind group as a target.
-    targets: Vec<wgpu::BindGroup>,
+    targets: Vec<Option<wgpu::BindGroup>>,
     /// A source page of one texel, bound by steps that read no page (one-colour sources only).
     empty: wgpu::BindGroup,
 }
@@ -152,7 +152,7 @@ impl Merge {
     }
 
     /// The bind groups of every source page and level-0 page, made for those new since last time.
-    fn page_groups(&mut self, device: &wgpu::Device, sources: &[Page], targets: &[Page]) {
+    fn page_groups(&mut self, device: &wgpu::Device, sources: &Pages, targets: &Pages) {
         let group = |page: &Page, layout: &wgpu::BindGroupLayout, binding: u32| {
             let view = page.texture.create_view(&wgpu::TextureViewDescriptor {
                 dimension: Some(wgpu::TextureViewDimension::D2Array),
@@ -164,11 +164,25 @@ impl Merge {
                 entries: &[wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::TextureView(&view) }],
             })
         };
-        while self.sources.len() < sources.len() {
-            self.sources.push(group(&sources[self.sources.len()], &self.source_layout, 0));
+        for (groups, pages, layout, binding) in
+            [(&mut self.sources, sources, &self.source_layout, 0), (&mut self.targets, targets, &self.target_layout, 1)]
+        {
+            groups.resize(pages.places(), None);
+            for (i, slot) in groups.iter_mut().enumerate().filter(|(_, slot)| slot.is_none()) {
+                *slot = pages.get(i).map(|page| group(page, layout, binding));
+            }
         }
-        while self.targets.len() < targets.len() {
-            self.targets.push(group(&targets[self.targets.len()], &self.target_layout, 1));
+    }
+
+    /// Page `page` of family `exp` was released: its bind group must not keep it alive.
+    pub(super) fn forget_page(&mut self, exp: u8, page: usize) {
+        let groups = match exp {
+            SOURCE => &mut self.sources,
+            0 => &mut self.targets,
+            _ => return,
+        };
+        if let Some(group) = groups.get_mut(page) {
+            *group = None;
         }
     }
 }
@@ -458,8 +472,8 @@ impl GpuCanvas {
             for (i, &(depth, page, _)) in steps.iter().enumerate() {
                 let page_group = match (depth, page) {
                     (Some(_), NO_PAGE) => Some(&merge.empty),
-                    (Some(_), page) => merge.sources.get(page as usize),
-                    (None, page) => merge.targets.get(page as usize),
+                    (Some(_), page) => merge.sources.get(page as usize).and_then(Option::as_ref),
+                    (None, page) => merge.targets.get(page as usize).and_then(Option::as_ref),
                 };
                 let Some(page_group) = page_group else { continue };
                 let pipeline = if depth.is_some() { &merge.merge } else { &merge.store };

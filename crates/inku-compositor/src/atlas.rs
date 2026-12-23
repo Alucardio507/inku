@@ -12,9 +12,9 @@ pub(super) const WINDOW_BATCH_TILES: u64 = 16;
 /// Its size in bytes.
 const WINDOW_CAPACITY: u64 = WINDOW_BATCH_TILES * (inku_doc::BUF * inku_doc::BUF * 4) as u64;
 
-/// Array layers per atlas page: a full-resolution page is then just under 128 MiB, so two share
-/// one of the allocator's 256 MiB blocks (at 256 layers, 144 MB, each page took a block of its
-/// own: 1 MiB of video memory per 576 KiB tile). See `atlas_pages_fit_two_to_an_allocator_block`.
+/// Array layers per atlas page: a full-resolution page is then just under 128 MiB (memory of its
+/// own), a source page and two of the next level just under one of the allocator's 64 MiB blocks
+/// (`inku_gpu`'s `MEMORY_BLOCKS`). See `atlas_pages_fit_the_allocator_blocks`.
 pub(super) const PAGE_LAYERS: u32 = 227;
 
 /// The atlas family of layer *sources*: a layer's own tile, TILE x TILE, no border (the merge
@@ -61,6 +61,38 @@ impl Drop for GpuSlot {
             lists.free[self.exp as usize].push(std::cmp::Reverse((self.page, self.layer)));
             lists.generation = lists.generation.wrapping_add(1);
         }
+    }
+}
+
+/// A family's pages, by the index its slots name. A released page leaves its place empty (the
+/// others keep their index) for the next one made.
+#[derive(Default)]
+pub(super) struct Pages(Vec<Option<Page>>);
+
+impl Pages {
+    pub(super) fn get(&self, index: usize) -> Option<&Page> {
+        self.0.get(index)?.as_ref()
+    }
+
+    /// Places, empty ones included.
+    pub(super) fn places(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Pages that hold video memory.
+    pub(super) fn held(&self) -> usize {
+        self.0.iter().flatten().count()
+    }
+
+    /// Put `page` in the first empty place (or a new one); None if a slot cannot name it.
+    fn insert(&mut self, page: Page) -> Option<u16> {
+        let at = self.0.iter().position(Option::is_none).unwrap_or(self.0.len());
+        let index = u16::try_from(at).ok()?;
+        if at == self.0.len() {
+            self.0.push(None);
+        }
+        self.0[at] = Some(page);
+        Some(index)
     }
 }
 
@@ -222,9 +254,7 @@ impl GpuCanvas {
                     })
                 };
                 let linear = bind(&self.linear);
-                let pages = &mut self.pages[exp as usize];
-                let page = u16::try_from(pages.len()).ok()?;
-                pages.push(Page { texture, linear });
+                let page = self.pages[exp as usize].insert(Page { texture, linear })?;
                 let mut lists = self.lists.borrow_mut();
                 lists.free[exp as usize].extend((1..self.page_layers as u16).map(|l| std::cmp::Reverse((page, l))));
                 (page, 0)
@@ -232,6 +262,35 @@ impl GpuCanvas {
         };
         self.lists.borrow_mut().generation += 1;
         Some(Rc::new(GpuSlot { exp, page, layer, lists: self.lists.clone() }))
+    }
+
+    /// Give the video memory of every page with no slot in use back to the driver; the bytes of
+    /// texels given back. (Work already sent or recorded keeps its page alive until it is done.)
+    pub fn release_empty_pages(&mut self) -> u64 {
+        let mut freed = 0;
+        for exp in 0..FAMILIES {
+            let mut unused = vec![0u32; self.pages[exp].places()];
+            for std::cmp::Reverse((page, _)) in self.lists.borrow().free[exp].iter() {
+                unused[*page as usize] += 1;
+            }
+            let empty = |page: u16| unused[page as usize] == self.page_layers;
+            if !(0..unused.len()).any(|page| empty(page as u16)) {
+                continue;
+            }
+            self.lists.borrow_mut().free[exp].retain(|std::cmp::Reverse((page, _))| !empty(*page));
+            for page in (0..unused.len()).filter(|&page| empty(page as u16)) {
+                self.pages[exp].0[page] = None;
+                if let Some(merge) = self.merge.as_mut() {
+                    merge.forget_page(exp as u8, page);
+                }
+                let side = slot_side(exp as u8) as u64;
+                freed += side * side * 4 * self.page_layers as u64;
+            }
+        }
+        if freed > 0 {
+            self.context.poll(); // (wgpu frees what finished work let go of when polled)
+        }
+        freed
     }
 
     /// A free slot for a layer source (a tile, no border: see `SOURCE`).

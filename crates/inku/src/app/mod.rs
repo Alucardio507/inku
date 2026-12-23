@@ -417,6 +417,7 @@ fn count_time_spent(app: &Rc<App>) {
             if app.window.is_active() && app.last_activity.get().elapsed() < IDLE_AFTER {
                 app.spent_secs.set(app.spent_secs.get() + 1);
             }
+            app.canvas.relieve_memory();
             app.update_title(); // only sets the title if something in it changed
             if log::enabled() {
                 if !log::has_fact("display") {

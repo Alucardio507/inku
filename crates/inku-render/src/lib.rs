@@ -58,6 +58,7 @@ mod visible;
 mod projection;
 mod sources;
 mod preview;
+mod pressure;
 #[cfg(test)]
 mod tests;
 
@@ -238,6 +239,8 @@ pub struct TileTextureCache {
     switch_from: u64,
     /// Full residency of the document on the GPU (see `RESIDENT_SHARE`).
     residency: Residency,
+    /// Whether memory is short, on the card or in the machine (see `pressure`).
+    short: pressure::Short,
     /// Residency is still being filled, or resident pictures wait for a pass: draw again.
     residency_busy: bool,
     /// Edited tiles whose rebuild was deferred (a mass edit): until their picture arrives they

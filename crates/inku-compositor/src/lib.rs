@@ -98,7 +98,7 @@ pub struct GpuCanvas {
     instances: Option<wgpu::Buffer>,
     instance_capacity: u64,
     /// Atlas pages per family (mip exponent, side = BUF >> exp; or `SOURCE`).
-    pages: [Vec<Page>; FAMILIES],
+    pages: [Pages; FAMILIES],
     lists: Rc<RefCell<FreeLists>>,
     targets: Vec<Target>,
     /// What the last frame drew, and the GTK texture it produced (reused while nothing changes).
@@ -405,7 +405,7 @@ impl GpuCanvas {
         let pages: u64 = (0..FAMILIES)
             .map(|exp| {
                 let side = slot_side(exp as u8) as u64;
-                self.pages[exp].len() as u64 * side * side * 4 * self.page_layers as u64
+                self.pages[exp].held() as u64 * side * side * 4 * self.page_layers as u64
             })
             .sum();
         let targets: u64 = self.targets.iter().map(|t| t.stride as u64 * t.height as u64).sum();

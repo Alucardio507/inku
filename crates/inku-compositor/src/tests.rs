@@ -191,15 +191,65 @@ fn atlas_mips_match_the_read_back_gpu_filter() {
     }
 }
 
-/// A full-resolution atlas page must stay within 128 MiB: the allocator places pages in
-/// 256 MiB blocks, and a 144 MB page (256 layers) took a block of its own, 1 MiB of video
-/// memory per 576 KiB tile (measured on RADV through DRM fdinfo). Two pages of 227 layers
-/// share a block: 577 KiB per tile. Each coarser level's page is a quarter of the one above,
-/// so the same holds for them.
+/// The allocator places what is smaller than its 64 MiB blocks in them: a page just over half a
+/// block would waste the rest. A full-resolution page is within 128 MiB, so two of the next
+/// level's (a quarter each) share a block, and so on down; a source page fits one.
 #[test]
-fn atlas_pages_fit_two_to_an_allocator_block() {
+fn atlas_pages_fit_the_allocator_blocks() {
+    assert!(PAGE_LAYERS as u64 * source_texel_bytes() <= 64 << 20);
     assert!(PAGE_LAYERS as u64 * level0_texel_bytes() <= 128 << 20);
     assert!((PAGE_LAYERS as u64 + 1) * level0_texel_bytes() > 128 << 20, "no layer of the block left unused");
+}
+
+/// Pages with no slot in use give their memory back, the others keep their slots and pixels,
+/// and the places left are used again.
+#[test]
+fn empty_pages_are_released_and_made_again() {
+    let Some((mut canvas, _gtk)) = test_canvas() else { return };
+    canvas.release_empty_pages();
+    let before = canvas.memory_bytes();
+    let bytes = |v: u8| vec![v; source_texel_bytes() as usize];
+    let page = canvas.page_layers as usize;
+    let mut slots: Vec<_> = (0..page * 3).map(|_| canvas.alloc_source().unwrap()).collect();
+    let kept = slots.pop().unwrap();
+    canvas.upload(&kept, &bytes(77), None);
+    let full = canvas.memory_bytes();
+    assert_eq!(canvas.release_empty_pages(), 0, "every page is in use");
+    slots.clear();
+    let freed = canvas.release_empty_pages();
+    assert_eq!(freed, 2 * page as u64 * source_texel_bytes());
+    assert_eq!(canvas.memory_bytes(), full - freed);
+    assert!(canvas.read_slot(&kept).unwrap() == bytes(77), "a kept slot lost its pixels");
+    let again: Vec<_> = (0..page * 2).map(|_| canvas.alloc_source().unwrap()).collect();
+    assert_eq!(canvas.memory_bytes(), full, "the places are used again");
+    assert!(again.iter().all(|s| (s.page, s.layer) != (kept.page, kept.layer)));
+    canvas.upload(&again[0], &bytes(5), None);
+    assert!(canvas.read_slot(&again[0]).unwrap() == bytes(5));
+    assert!(canvas.read_slot(&kept).unwrap() == bytes(77));
+    drop((again, kept));
+    canvas.release_empty_pages();
+    assert_eq!(canvas.memory_bytes(), before);
+}
+
+/// What the kernel says this process holds before, with and after 2 GB of pages: released ones
+/// must really leave the card (run alone: `cargo test -p inku-compositor -- --ignored released_pages`).
+#[test]
+#[ignore]
+fn released_pages_leave_the_card() {
+    let Some((mut canvas, _gtk)) = test_canvas() else { return };
+    let own = || inku_gpu::video_memory().map(|v| (v.used - v.others) >> 20);
+    let Some(before) = own() else { return };
+    let pages = (2 << 30) / (canvas.page_layers as u64 * source_texel_bytes());
+    let slots: Vec<_> = (0..pages * canvas.page_layers as u64).map(|_| canvas.alloc_source().unwrap()).collect();
+    canvas.upload(&slots[0], &vec![9; source_texel_bytes() as usize], None);
+    canvas.read_slot(&slots[0]);
+    let full = own().unwrap();
+    drop(slots);
+    canvas.release_empty_pages();
+    canvas.context.wait(None, None);
+    let after = own().unwrap();
+    eprintln!("this process's video memory: {before} MiB, {full} MiB with the pages, {after} MiB released");
+    assert!(full > before + 1500 && after < before + 400);
 }
 
 /// Hard mips on the GPU (the centre sample, uploaded pictures, document windows and resident

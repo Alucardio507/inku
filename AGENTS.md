@@ -155,7 +155,7 @@ wet/mod.rs ~450L The wet engine (`Smudge`): the Blend tool's, and the pen's with
 wet/paint.rs ~200L The paint the brush carries, the parts decided on the CPU for the GPU
 wet/tests.rs ~750L Tests of the wet engine (on the GPU: they need a compute device
 ### inku-compositor (crates/inku-compositor/src/) gtk: The GPU canvas compositor: every visible tile of every layer drawn into dmabuf images GTK shows, with the floating transform, the canvas shape and the selection overlay. Uses inku-brush, inku-core, inku-diag, inku-doc, inku-gpu, inku-mip
-atlas.rs ~550L The tile atlases: pages of texture array layers, one family per mip
+atlas.rs ~600L The tile atlases: pages of texture array layers, one family per mip
 flat.rs ~300L A layer as one flat picture on the device, for the effects
 frame.rs ~600L A frame: the tiles, the floating transform and the canvas shape
 lib.rs ~400L The GPU canvas compositor: every visible tile of every layer is drawn
@@ -164,7 +164,7 @@ reduce.rs ~250L Work on resident tiles GPU to GPU: reducing a zoom level
 selection.rs ~600L The selection overlay, drawn by a shader: the glint over what
 target.rs ~600L The images GTK shows: dmabuf-exportable Vulkan images allocated
 testing.rs ~50L For tests, here and in the crates above (the `testing` feature): a GPU
-tests.rs ~1100L Tests of the GPU canvas, and the shared test canvas other modules'
+tests.rs ~1150L Tests of the GPU canvas, and the shared test canvas other modules'
 ### inku-core (crates/inku-core/src/): The plain maths everything stands on: pixels, rectangles and rasters, transforms, the view, colour conversions, the CPU pool
 calc.rs ~150L A tiny calculator for number fields (as in Krita): type `1024*2`
 color_math.rs ~100L UI-independent colour conversion routines shared by the document engine
@@ -232,7 +232,7 @@ tests.rs ~300L Tests of the effects: what each does to known pictures, and its e
 walker.rs ~200L The line walker: runs a line-by-line effect (sorting, gravity) along
 ### inku-gpu (crates/inku-gpu/src/): The shared compute device (one wgpu device and queue, opened off the main thread) and the small builders every GPU module uses. Uses inku-diag
 flight.rs ~450L The GPU flight recorder: every submit to the shared queue goes through
-lib.rs ~250L The shared compute device: one wgpu device and queue for the whole app
+lib.rs ~300L The shared compute device: one wgpu device and queue for the whole app
 lost.rs ~150L A lost device, and waiting on the GPU without hanging
 util.rs ~50L Small wgpu builders shared by every GPU module: a compute pipeline
 ### inku-mip (crates/inku-mip/src/): Zoomed-out tile pictures: the Lanczos3 and nearest mip filters on the GPU, and their exact CPU reference. Uses inku-core, inku-diag, inku-doc, inku-gpu
@@ -242,6 +242,7 @@ lib.rs ~650L The canvas mip filters: zoomed-out tiles reduced by a separable
 gpu.rs ~450L The cache on the GPU canvas: starting it, brush strokes applied
 lib.rs ~400L GTK/GDK presentation resources for document tiles
 mip.rs ~150L The mip maths on the CPU: which zoom level a view wants and prefetches
+pressure.rs ~150L Giving memory back when the card or the machine runs short
 preview.rs ~150L Effect previews on the GPU canvas: an effect worked out on the device
 projection.rs ~1050L The projection, what the GPU canvas shows: the visible layers merged
 residency.rs ~400L Full residency on the GPU canvas: when the whole document fits a share

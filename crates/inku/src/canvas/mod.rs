@@ -725,6 +725,20 @@ impl InkCanvas {
 
     // ---- transform tool (Ctrl+T) ---------------------------------------------
 
+    /// Give memory back when the card or the machine runs short of it, whatever took it (see
+    /// `TileTextureCache::relieve_memory`). Called once a second, also while nothing is drawn;
+    /// not in the middle of a stroke or a transform.
+    pub fn relieve_memory(&self) {
+        let Ok(mut st) = self.imp().state.try_borrow_mut() else { return };
+        if st.mode == Mode::Draw || st.transform.is_some() {
+            return;
+        }
+        let st = &mut *st;
+        if st.tile_cache.relieve_memory(&st.doc) {
+            self.queue_draw();
+        }
+    }
+
     /// Canvas facts for the diagnostic log (size, layer count, zoom). Cheap; skipped while busy.
     pub fn log_snapshot(&self) {
         if let Ok(st) = self.imp().state.try_borrow() {

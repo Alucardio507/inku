@@ -102,9 +102,8 @@ pub(super) struct Residency {
     pub(super) counted: Option<(u64, u64, u64)>,
     /// Video memory to assume instead of the device's (tests).
     pub(super) device_local_override: Option<u64>,
-    /// The kernel's figures (`inku_gpu::vram_used_by_others`: the card's video memory, what the
-    /// rest of the system uses) and when they were read.
-    pub(super) vram: Option<(u64, u64)>,
+    /// The kernel's figures and when they were read.
+    pub(super) vram: Option<inku_gpu::VideoMemory>,
     pub(super) measured_at: Option<std::time::Instant>,
     /// The fill's scan: next position in (layer, tile) order, positions found current in a row,
     /// the stamp they were found for, and the stamp for which every tile was found resident.
@@ -182,10 +181,10 @@ impl TileTextureCache {
         if self.residency.device_local_override.is_none() {
             if self.residency.measured_at.is_none_or(|t| t.elapsed() >= MEASURE_EVERY) {
                 self.residency.measured_at = Some(std::time::Instant::now());
-                self.residency.vram = inku_gpu::vram_used_by_others();
+                self.residency.vram = inku_gpu::video_memory();
             }
-            if let Some((total, others)) = self.residency.vram {
-                budget = budget.min(measured_budget(total, others, (tw.max(0) * th.max(0)) as u64));
+            if let Some(vram) = self.residency.vram {
+                budget = budget.min(measured_budget(vram.total, vram.others, (tw.max(0) * th.max(0)) as u64));
             }
         }
         self.residency.budget = budget;
@@ -197,7 +196,7 @@ impl TileTextureCache {
         let live = self.segments.iter().filter(|s| matches!(s, Segment::Layer(_))).count();
         let pictures = positions + live * ((tw.max(0) * th.max(0)) as usize).min(self.residency.tiles);
         let units = self.residency.tiles + (pictures as u64 * picture_bytes).div_ceil(source_bytes.max(1)) as usize;
-        let on = gpu.can_reduce(smooth) && resident_fits(units, tile_bytes, self.residency.budget, self.residency.on);
+        let on = !self.short.is_short() && gpu.can_reduce(smooth) && resident_fits(units, tile_bytes, self.residency.budget, self.residency.on);
         if on != self.residency.on {
             self.residency.on = on;
             self.residency.complete = None;
@@ -212,10 +211,10 @@ impl TileTextureCache {
                     inku_diag::perf::format_bytes(self.residency.tiles as u64 * tile_bytes),
                     inku_diag::perf::format_bytes(self.residency.budget),
                     match self.residency.vram {
-                        Some((total, others)) => format!(
+                        Some(vram) => format!(
                             "; card {}, others use {}, a stroke over a layer may take {}",
-                            inku_diag::perf::format_bytes(total),
-                            inku_diag::perf::format_bytes(others),
+                            inku_diag::perf::format_bytes(vram.total),
+                            inku_diag::perf::format_bytes(vram.others),
                             inku_diag::perf::format_bytes(stroke_reserve((tw.max(0) * th.max(0)) as u64))
                         ),
                         None => String::new(),

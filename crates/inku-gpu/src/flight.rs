@@ -366,10 +366,19 @@ fn drm_clients() -> Vec<String> {
     out
 }
 
-/// Video memory now, from the kernel (Linux, amdgpu and others that report it): the card's
-/// total, and what the rest of the system uses (the card's use less this process's own, every
-/// client of it counted: wgpu and GTK's renderer). None where the kernel does not say.
-pub fn vram_used_by_others() -> Option<(u64, u64)> {
+/// A card's video memory in bytes (see `video_memory`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoMemory {
+    pub total: u64,
+    /// In use, by every program.
+    pub used: u64,
+    /// What the rest of the system uses: `used` less this process's own.
+    pub others: u64,
+}
+
+/// Video memory now, from the kernel (Linux, amdgpu and others that report it); every client of
+/// this process counts as its own: wgpu and GTK's renderer. None where the kernel does not say.
+pub fn video_memory() -> Option<VideoMemory> {
     let read = |dir: &PathBuf, name: &str| std::fs::read_to_string(dir.join(name)).ok()?.trim().parse::<u64>().ok();
     let (total, card) = std::fs::read_dir("/sys/class/drm")
         .ok()?
@@ -390,7 +399,7 @@ pub fn vram_used_by_others() -> Option<(u64, u64)> {
         seen.push(id);
         own_kib += field("drm-resident-vram:").and_then(|v| kib(&v)).unwrap_or(0);
     }
-    Some((total, used.saturating_sub(own_kib << 10)))
+    Some(VideoMemory { total, used, others: used.saturating_sub(own_kib << 10) })
 }
 
 /// The card with the most VRAM: VRAM and GTT in use over their totals.

@@ -8,7 +8,7 @@ mod flight;
 mod lost;
 pub mod util;
 
-pub use flight::{memory_line, note_next_submit, vram_used_by_others};
+pub use flight::{memory_line, note_next_submit, video_memory, VideoMemory};
 pub use lost::{declare_lost, device_lost};
 
 use std::{
@@ -133,6 +133,11 @@ pub fn make_buffer(device: &wgpu::Device, label: &str, size: u64, usage: wgpu::B
     device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false })
 }
 
+/// Video memory is taken in blocks this big (the first ones of a kind smaller), what is bigger
+/// on its own. (With wgpu's usual 256 MiB one small texture left in a block kept all of it:
+/// 3.3 GB stayed taken for 0.8 GB in use after the canvas gave its pages back.)
+const MEMORY_BLOCKS: std::ops::Range<u64> = 32 << 20..64 << 20;
+
 pub struct GpuContext {
     pub instance: wgpu::Instance,
     pub device: wgpu::Device,
@@ -230,6 +235,7 @@ impl GpuContext {
             label: Some("inku compute device"),
             required_features: if timestamps { wgpu::Features::TIMESTAMP_QUERY } else { wgpu::Features::empty() },
             required_limits: adapter_limits,
+            memory_hints: wgpu::MemoryHints::Manual { suballocated_device_memory_block_size: MEMORY_BLOCKS },
             ..Default::default()
         };
         let opened = match open_with_sync_fd(&adapter, &descriptor) {
