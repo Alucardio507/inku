@@ -1,9 +1,9 @@
 // The sound's own shape, drawn as an oscilloscope and a record player draw it (scope.rs).
 
-// The light of a thin line `d` px away, for red, green and blue: a bright thread and its glow.
+// The light of a thin line `d` px away, for red, green and blue: a thread with sharp edges, `wide` px to either side, and its glow.
 fn thread(d: f32, split: f32, wide: f32) -> vec3<f32> {
-    let x = abs(vec3<f32>(d - split, d, d + split)) / wide;
-    return exp(-x * x) + 0.16 * exp(-x * 0.20);
+    let x = abs(vec3<f32>(d - split, d, d + split));
+    return 1.2 * clamp((wide - x) / u.c.x + 0.5, vec3<f32>(0.0), vec3<f32>(1.0)) * min(2.0 * wide / u.c.x, 1.0) + 0.13 * exp(-x / (6.0 * wide));
 }
 
 // How far out the line is at its point `i` = 0..255, on a side (0 = left, 1 = right).
@@ -45,7 +45,7 @@ fn scope(away: f32, turn: f32, round: f32) -> vec3<f32> {
     let here = mix(line_at(i32(floor(x)), side), line_at(i32(floor(x)) + 1, side), fract(x)) * tall;
     line_off = sqrt(near);
     let d = sqrt(near) * select(-1.0, 1.0, away - base > here);
-    return u.sound.scope.x * thread(d, 0.0022 * size * u.sound.fire.y, 0.0014 * size);
+    return u.sound.scope.x * thread(d, 0.0022 * size * u.sound.fire.y, clamp(0.0010 * size, 0.9, 2.0));
 }
 
 // The slow part of the sound `ago` samples ago, and how steep it is there.
@@ -84,7 +84,7 @@ fn spiral(away: f32, turn: f32, round: f32) -> vec3<f32> {
         let left = mix(1.0, 0.22 + 0.78 * exp(-1.3 * turns), u.sound.turn.w) * exp(-0.7 * turns) * smoothstep(2040.0, 700.0, ago) * smoothstep(0.0, 0.05, turns);
         let steep = 0.42 * pitch * w.y * a_turn / 6.2831853 / round;
         let d = (away - start - pitch * (turns + 0.42 * w.x)) / sqrt(1.0 + steep * steep);
-        out += thread(d, size * (0.0012 + 0.0013 * turns) * u.sound.fire.y, size * 0.0011) * left * strong / (1.0 + 0.10 * steep * steep); // (where it is all but upright its lines crowd)
+        out += thread(d, size * (0.0012 + 0.0013 * turns) * u.sound.fire.y, clamp(0.0005 * size, 0.5, 1.0)) * left * strong / (1.0 + 0.10 * steep * steep); // (where it is all but upright its lines crowd)
     }
     return out * u.sound.scope.w;
 }

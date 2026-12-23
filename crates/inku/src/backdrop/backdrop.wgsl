@@ -132,7 +132,8 @@ fn deepen(lab: vec3<f32>, k: f32) -> vec3<f32> {
     var low = 0.0;
     var high = 1.0;
     if !shows(vec3<f32>(l, ab * want)) {
-        for (var i = 0; i < 5; i++) {
+        // (Finely: in fewer steps each would show as a band.)
+        for (var i = 0; i < 10; i++) {
             let mid = 0.5 * (low + high);
             if shows(vec3<f32>(l, ab * want * mid)) {
                 low = mid;

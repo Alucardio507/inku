@@ -26,21 +26,27 @@ pub enum Kind {
 
 pub const KINDS: [Kind; 8] = [Kind::Ambient, Kind::Piano, Kind::Lofi, Kind::Ballad, Kind::Pop, Kind::House, Kind::Metal, Kind::Hardstyle];
 
+impl Kind {
+    /// Beats a minute.
+    pub fn bpm(self) -> f32 {
+        match self {
+            Kind::Ambient => 60.0,
+            Kind::Piano => 72.0,
+            Kind::Lofi => 78.0,
+            Kind::Ballad => 70.0,
+            Kind::Pop => 112.0,
+            Kind::House => 126.0,
+            Kind::Metal => 180.0,
+            Kind::Hardstyle => 158.0,
+        }
+    }
+}
+
 /// `seconds` of one, as loud as records are (about -11 dB on the whole).
 pub fn song(kind: Kind, seconds: f32) -> Vec<(f32, f32)> {
     let silence = vec![(0.0f32, 0.0f32); (seconds * RATE as f32) as usize];
     let mut d = Desk { dry: silence, echoed: Vec::new(), hall: Vec::new(), hits: Vec::new(), seed: 3 };
-    let bpm = match kind {
-        Kind::Ambient => 60.0,
-        Kind::Piano => 72.0,
-        Kind::Lofi => 78.0,
-        Kind::Ballad => 70.0,
-        Kind::Pop => 112.0,
-        Kind::House => 126.0,
-        Kind::Metal => 180.0,
-        Kind::Hardstyle => 158.0,
-    };
-    let step = 15.0 / bpm;
+    let step = 15.0 / kind.bpm();
     for i in 0..(seconds / step) as usize {
         // (Swung, where it is.)
         let at = i as f32 * step + if kind == Kind::Lofi && i % 2 == 1 { 0.3 * step } else { 0.0 };
@@ -171,6 +177,26 @@ fn voice(note: f32, t: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Twice or half as fast is right too. (Ambient has no beat to hear.) At any loudness, and with noise under it.
+    #[test]
+    fn every_song_has_its_tempo() {
+        std::thread::scope(|on| {
+            for kind in KINDS.into_iter().filter(|&k| k != Kind::Ambient) {
+                on.spawn(move || {
+                    for (gain, hiss) in [(1.0, 0.0), (0.04, 0.0), (0.7, 0.02)] {
+                        let mut seed = 5u32;
+                        let mut noise = || { seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); seed as i32 as f32 / i32::MAX as f32 * hiss };
+                        let all = crate::testing::heard(song(kind, 14.0).into_iter().map(|(l, r)| (l * gain + noise(), r * gain + noise())));
+                        for s in &all[all.len() / 2..] {
+                            let off = [0.5, 1.0, 2.0].iter().map(|x| (60.0 / s.period / x / kind.bpm() - 1.0).abs()).fold(9.0, f32::min);
+                            assert!(off < 0.01, "{kind:?} at {gain}, hiss {hiss}: {:.1} for {}", 60.0 / s.period, kind.bpm());
+                        }
+                    }
+                });
+            }
+        });
+    }
 
     /// Run with `--nocapture` to read what each is heard as.
     #[test]

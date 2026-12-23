@@ -33,6 +33,10 @@ pub(crate) const FLOOR: f32 = 1e-4;
 /// over the bright ranges for a snap.
 const KICK_SHARE: f32 = 0.22;
 const SNAP_SHARE: f32 = 0.002;
+/// How much of it (energy) has to be up where only hats are for one of those.
+const HAT_SHARE: f32 = 6e-4;
+/// And how much of what is above most notes: a note struck hard has a little of that too.
+const HAT_ABOVE: f32 = 0.06;
 /// The least time between two beats or snaps, two ticks, two notes (s).
 const BEAT_GAP: f32 = 0.2;
 const TICK_GAP: f32 = 0.07;
@@ -115,6 +119,30 @@ impl Onset {
     }
 }
 
+/// A hat: the highs suddenly well above where they had just sunk to. (Against their average, or the loudest lately, one
+/// hat would hide the next and a snare all of them.)
+struct Tick {
+    valley: f32,
+    last: f32,
+    top: f32,
+    since: f32,
+}
+
+impl Tick {
+    /// `least`: how much it has to be.
+    fn look(&mut self, now: f32, least: f32) -> bool {
+        self.since += HOP as f32 / RATE as f32;
+        let struck = now > least.max(FLOOR * FLOOR) && now > 3.0 * self.valley && now > 1.5 * self.last && now > 0.004 * self.top && self.since >= TICK_GAP;
+        self.top = (self.top * fade(2.0)).max(now);
+        self.valley = if struck { now } else { now.min(self.valley / fade(0.35)).max(1e-12) };
+        self.last = now;
+        if struck {
+            self.since = 0.0;
+        }
+        struck
+    }
+}
+
 pub(crate) struct Analyser {
     fft: Fft,
     shape: Vec<f32>,
@@ -140,10 +168,16 @@ pub(crate) struct Analyser {
     low_now: f32,
     kick: [f32; 2],
     kick_now: f32,
+    kick_before: [f32; 3],
     all_now: f32,
     beat: Onset,
     snap: Onset,
-    tick: Onset,
+    tick: Tick,
+    /// Four one-pole low passes in a row on either side, what they leave of it (the highs), and that energy in this hop so far.
+    under: [[f32; 4]; 2],
+    high_now: f32,
+    /// What lies below the tunes' overtones, and the energy of the rest in this hop so far.
+    mid: [f32; 2],
     /// Each range's level at the last two looks, and how long ago the last note was.
     before: [[f32; BANDS]; 2],
     since_note: f32,
@@ -197,10 +231,14 @@ impl Analyser {
             low_now: 0.0,
             kick: [0.0; 2],
             kick_now: 0.0,
+            kick_before: [0.0; 3],
             all_now: 0.0,
             beat: Onset::NEW,
             snap: Onset::NEW,
-            tick: Onset::NEW,
+            tick: Tick { valley: 0.0, last: 0.0, top: 0.0, since: TICK_GAP },
+            under: [[0.0; 4]; 2],
+            high_now: 0.0,
+            mid: [0.0; 2],
             before: [[0.0; BANDS]; 2],
             since_note: NOTE_GAP,
             bass: 0.0,
@@ -227,7 +265,7 @@ impl Analyser {
     /// Take in frames (left, right); what is heard now, if enough came for a new look.
     pub(crate) fn push(&mut self, frames: impl IntoIterator<Item = (f32, f32)>) -> Option<Sound> {
         // (The bass alone; and with the first knock of a kick, which is there 30 ms sooner.)
-        let [k, k_kick] = [110.0, 220.0].map(|hz: f32| 1.0 - (-std::f32::consts::TAU * hz / RATE as f32).exp());
+        let [k, k_kick, k_mid, k_high] = [110.0, 220.0, 1500.0, 7000.0].map(|hz: f32| 1.0 - (-std::f32::consts::TAU * hz / RATE as f32).exp());
         let mut heard = None;
         for (l, r) in frames {
             // (A broken stream must not poison the fading averages for good.)
@@ -249,6 +287,16 @@ impl Analyser {
             self.kick[0] += (middle - self.kick[0]) * k_kick;
             self.kick[1] += (self.kick[0] - self.kick[1]) * k_kick;
             self.kick_now += self.kick[1] * self.kick[1];
+            for (under, x) in self.under.iter_mut().zip([l, r]) {
+                self.mid[0] += (x - self.mid[0]) * k_mid * 0.5;
+                self.mid[1] += (x - self.mid[0]) * (x - self.mid[0]) * 0.5;
+                let mut x = x;
+                for under in under {
+                    x -= *under;
+                    *under += x * k_high;
+                }
+                self.high_now += x * x * 0.5;
+            }
             self.fresh += 1;
             if self.fresh == HOP {
                 self.fresh = 0;
@@ -272,12 +320,17 @@ impl Analyser {
         let all = std::mem::take(&mut self.all_now) / HOP as f32;
         // (A kick is most of what sounds as it strikes: the foot of a piano's note is no beat.)
         // (Out of near silence a soft one counts; in a bass that goes on, which wobbles, it has to stand out.)
-        let above = if self.lows_before[0] < 0.1 * kick { 1.7 } else { 2.1 };
+        // (And it comes at once: two low notes that rub swell and sink, but slower.)
+        let sudden = kick > 1.9 * self.kick_before[2];
+        self.kick_before = [kick, self.kick_before[0], self.kick_before[1]];
+        let above = if !sudden { f32::INFINITY } else if self.lows_before[0] < 0.1 * kick { 1.7 } else { 2.1 };
         let beat = self.beat.look(if kick > KICK_SHARE * all.max(0.5 * self.passage) { kick } else { 0.0 }, above, 0.17, BEAT_GAP);
         if let Some(force) = beat {
             self.sound.beats += 1;
             self.sound.beat_force = force;
         }
+        let high = std::mem::take(&mut self.high_now) / HOP as f32;
+        self.sound.ticks += self.tick.look(high, (HAT_SHARE * self.passage).max(HAT_ABOVE * std::mem::take(&mut self.mid[1]) / HOP as f32)) as u32;
         self.all_hop = all;
         self.passage += (all - self.passage) * (1.0 - fade(0.4));
         self.passage_peak = (self.passage_peak * fade(30.0)).max(self.passage);
@@ -445,8 +498,6 @@ impl Analyser {
         for (peak, now) in self.peaks.iter_mut().zip(&loud) {
             *peak = (*peak * fade(6.0)).max(*now);
         }
-        let high = loud[13..].iter().map(|l| l * l).sum::<f32>();
-        self.sound.ticks += self.tick.look(high, 1.5, 0.05, TICK_GAP).is_some() as u32;
         let sum = loud.iter().sum::<f32>();
         let heard = sum > FLOOR * BANDS as f32;
         // (Voices and warm instruments thin out above 1.6 kHz; what is distorted, screams or crashes does not.
@@ -454,8 +505,6 @@ impl Analyser {
         let edge = if heard { loud[10..].iter().sum::<f32>() / sum } else { 0.0 };
         self.edge += (edge - self.edge) * (1.0 - fade(2.0));
         self.sound.harsh = crate::ramp(0.10, 0.34, self.edge);
-        self.tempo.advance(&loud, &self.peaks, heard);
-        (self.sound.period, self.sound.steady) = (self.tempo.period, self.tempo.steady);
         // (White noise comes out near 0.56.)
         let rough = if heard { ((logs / bins).exp() / (powers / bins) / 0.5).min(1.0) } else { 0.0 };
         // (A snare or clap: 1.1 to 7 kHz all at once, so their geometric mean: a note is loud in
@@ -466,6 +515,10 @@ impl Analyser {
             self.sound.snaps += 1;
             self.sound.snap_force = force;
         }
+        let now = |struck: &Onset, force: f32| if struck.since == 0.0 { force } else { 0.0 };
+        let drum = now(&self.beat, self.sound.beat_force) + now(&self.snap, self.sound.snap_force);
+        self.tempo.advance(&loud, &self.peaks, heard, drum);
+        (self.sound.period, self.sound.steady) = (self.tempo.period, self.tempo.steady);
         self.sound.rough += (rough - self.sound.rough) * (1.0 - fade(0.04));
         let centre = if heard { loud.iter().enumerate().map(|(b, l)| b as f32 * l).sum::<f32>() / sum / (BANDS - 1) as f32 } else { 0.0 };
         self.sound.bright += ((centre / 0.7).min(1.0) - self.sound.bright) * (1.0 - fade(0.15));

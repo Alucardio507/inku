@@ -724,6 +724,7 @@ impl State {
             let (a, b) = (v.to_screen(0.0, 0.0), v.to_screen(1.0, 0.0));
             let place = crate::backdrop::Placement {
                 size: (rx1, ry1),
+                scale: v.dpi,
                 to_canvas: ([(x.0 - o.0) as f32, (x.1 - o.1) as f32, (y.0 - o.0) as f32, (y.1 - o.1) as f32], [o.0 as f32, o.1 as f32]),
                 zoom: (b.0 - a.0).hypot(b.1 - a.1) as f32,
                 canvas: (cw as f32, ch as f32),

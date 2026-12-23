@@ -4,7 +4,7 @@
 //! dark) keeps the border visible. Ported from `inkubackgroundlab.html`. Settings > "Living background".
 //!
 //! Kept cheap and out of the way on purpose:
-//! * Rendered by wgpu at 1/4 of the window (fine enough for the border's shadow), glow included (any view,
+//! * Rendered by wgpu at 1/2 of the screen's pixels (fine enough for the border's shadow), glow included (any view,
 //!   rolled ones too). GSK's linear upscale is the blur: there is no blur pass.
 //! * One picture per displayed frame, made for that frame's time, in a half-float image shared
 //!   with GTK (a dmabuf, as the GPU canvas does). A submit and its fence cost far more CPU than
@@ -15,7 +15,7 @@
 //!   shader. Where GTK cannot import that,
 //!   pictures are read back through a small ring of buffers instead (a frame or more late;
 //!   during a gesture at most one in flight). The drawing is not sampled during a gesture.
-//! * The pointer stirs what is under it (`wake`); music shapes it (`sound`), drawn finer then, in
+//! * The pointer stirs what is under it (`wake`); music shapes it (`sound`), drawn a pixel for a pixel then, in
 //!   two passes (`passes`).
 //! * The palette is a coverage-weighted k-means over a 32 x 32 sample of the drawing, redone at
 //!   most once a second while idle and only when the picture changed. Everything glides (colours
@@ -40,12 +40,12 @@ use self::sound::{Ear, Pulse};
 use self::wake::Wake;
 use inku_audio::Sound;
 
-/// Window pixels per background pixel (coarser, and the border's shadow shows its pixels).
-const DIV: f64 = 4.0;
-/// The same while it moves to sound: that has fine lines and edges, jagged at any less.
-const FINE_DIV: f64 = 4.0 / 3.0;
-const MAX_SIDE: u32 = 960;
-const FINE_MAX_SIDE: u32 = 2560;
+/// The screen's own pixels per background pixel (coarser, and the border's shadow shows its pixels).
+const DIV: f64 = 2.0;
+/// The same while it moves to sound: that has fine lines and edges, which only a pixel for a pixel shows sharp.
+const FINE_DIV: f64 = 1.0;
+const MAX_SIDE: u32 = 1920;
+const FINE_MAX_SIDE: u32 = 3840;
 /// Shared images kept (GTK holds a few recent frames, a released one rests a while before it is
 /// drawn into again, and up to `AHEAD` wait their turn).
 const SHARED_IMAGES: usize = 24;
@@ -107,6 +107,8 @@ struct Uniforms {
 pub(crate) struct Placement {
     /// Widget size (logical px).
     pub(crate) size: (f32, f32),
+    /// The screen's own pixels per logical one.
+    pub(crate) scale: f64,
     /// Screen -> canvas: canvas = (m0 x + m2 y + t0, m1 x + m3 y + t1).
     pub(crate) to_canvas: ([f32; 4], [f32; 2]),
     /// Screen px per canvas px.
@@ -765,7 +767,7 @@ impl Anim {
         self.light += ((self.light_goal as u8 as f32) - self.light) * glide(0.4);
 
         let (div, most) = if self.pulse.fine() { (FINE_DIV, FINE_MAX_SIDE) } else { (DIV, MAX_SIDE) };
-        let side = |px: f32| ((px as f64 / div).ceil() as u32).clamp(2, most);
+        let side = |px: f32| ((px as f64 * place.scale / div).round() as u32).clamp(2, most);
         let (w, h) = (side(place.size.0), side(place.size.1));
         let lab = |c: [f32; 3]| [c[0], c[1], c[2], 1.0];
         // Two theme hues for the lights, sliding slowly through the blobs' colours.
@@ -853,7 +855,7 @@ fn paths(t: f64, seed: f32, size: f32, aspect: f32) -> ([[f32; 4]; BLOBS], [[f32
 /// Everything besides time that decides the picture: where the canvas is and how big the window
 /// is, and the colours and layout wanted. Frames drawn ahead hold only while it stays the same.
 fn still_key(place: &Placement, anim: &Anim) -> Vec<u32> {
-    let mut key: Vec<u32> = [place.size.0, place.size.1, place.zoom, place.canvas.0, place.canvas.1, place.radius, anim.seed_goal]
+    let mut key: Vec<u32> = [place.size.0, place.size.1, place.scale as f32, place.zoom, place.canvas.0, place.canvas.1, place.radius, anim.seed_goal]
         .iter()
         .chain(&place.to_canvas.0)
         .chain(&place.to_canvas.1)

@@ -5,11 +5,11 @@
 
 use super::{FORMAT, Uniforms};
 
-/// Window px per px of the small pictures, and how far they reach past the window on each side
+/// Px per px of the small pictures, and how far they reach past the window on each side
 /// (a share of it: the glass bends in what is outside). Keep in step with `OVER` in sound.wgsl.
-const COARSE: f32 = 4.0;
+const COARSE: f32 = 2.0;
 const OVER: f32 = 0.1;
-const COARSE_MOST: u32 = 960;
+const COARSE_MOST: u32 = 1920;
 
 pub(super) struct Passes {
     device: wgpu::Device,
@@ -115,8 +115,9 @@ impl Passes {
     pub(super) fn draw(&mut self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, u: &Uniforms, offset: u64) {
         let sounding = u.sounding();
         if sounding {
+            // (In the picture's own px: as fine as the screen asks for.)
             let side = |px: f32| ((px * (1.0 + 2.0 * OVER) / COARSE).ceil() as u32).clamp(2, COARSE_MOST);
-            let size = (side(u.a[0] * u.c[0]), side(u.a[1] * u.c[1]));
+            let size = (side(u.a[0]), side(u.a[1]));
             if self.small.size != size {
                 self.small = Small::new(&self.device, &self.small_layout, &self.sampler, size);
             }

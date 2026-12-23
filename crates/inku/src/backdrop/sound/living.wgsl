@@ -18,8 +18,32 @@ fn figures(s: vec2<f32>, away: f32) -> Sheet {
     p += 0.018 * vec2<f32>(sin(p.y * 5.0 + slow * 0.5), sin(p.x * 4.0 - slow * 0.4)); // (it is a liquid plate)
     let f = mix(plate(p, u.sound.plate.zw), plate(p, u.sound.plate.xy), u.sound.storm.w);
     let sand = exp(-f * f * 26.0);
-    let fades = much * exp(-away / (0.30 * size)) * smoothstep(0.0, 0.05 * size, away);
-    return Sheet(size * 0.012 * fades * (1.0 - exp(-f * f * 2.0)), 2.2 * fades * sand, 0.5 * fades * sand);
+    let fades = much * exp(-away / (0.45 * size)) * smoothstep(0.0, 0.05 * size, away);
+    return Sheet(size * 0.024 * fades * (1.0 - exp(-f * f * 2.0)), 1.3 * fades * sand, 0.5 * fades * sand);
+}
+
+// The figure itself, as sharp as the screen: the sand's line, finer ones at even heights beside it as on a map, and
+// what swells one way tinted against what swells the other, so that another note is plainly another picture.
+fn figure_at(s: vec2<f32>) -> f32 {
+    let slow = u.sound.time.x;
+    var p = 1.7 * (s - u.sound.middle.xy) / u.sound.middle.z;
+    p += 0.018 * vec2<f32>(sin(p.y * 5.0 + slow * 0.5), sin(p.x * 4.0 - slow * 0.4));
+    return mix(plate(p, u.sound.plate.zw), plate(p, u.sound.plate.xy), u.sound.storm.w);
+}
+
+fn figure_lines(s: vec2<f32>, away: f32) -> f32 {
+    let size = u.sound.middle.z;
+    let f = figure_at(s);
+    let slope = max(length(vec2<f32>(figure_at(s + vec2<f32>(1.0, 0.0)), figure_at(s + vec2<f32>(0.0, 1.0))) - f), 0.03 / size);
+    let fresh = u.sound.grown.z;
+    let fine_ = clamp(size / 1500.0, 0.75, 1.6);
+    var ink = 0.85 * stroke(f / slope, (0.8 + 0.7 * u.sound.hit.x + 1.4 * fresh) * fine_);
+    for (var k = 1; k < 4; k++) {
+        ink = max(ink, (0.42 - 0.09 * f32(k)) * stroke((abs(f) - 0.34 * f32(k)) / slope, 0.45 * fine_));
+    }
+    ink = max(ink, (0.13 + 0.10 * fresh) * clamp(f / slope / u.c.x + 0.5, 0.0, 1.0) * smoothstep(-0.2, 1.4, f));
+    let far = away / (0.42 * size);
+    return min(ink * (0.55 + 0.45 * u.sound.living.z) * (1.0 + 0.4 * u.sound.grown.x), 0.95) * smoothstep(0.0, 0.25, u.sound.living.z) * mix(0.25, 1.0, exp(-far * far)) * smoothstep(0.0, 0.03 * size, away);
 }
 
 // Cells (life.rs): each a square that grows and shrinks, on a grid that stands still. `px`: how wide a pixel is.
@@ -75,7 +99,7 @@ fn crisp(s: vec2<f32>) -> vec2<f32> {
         out.x = 0.80 * cells(s, px);
     }
     if u.sound.living.y > 0.003 {
-        out.y = 0.90 * motes(s, px);
+        out.y = min((0.80 + 0.3 * u.sound.grown.x) * motes(s, px), 0.95);
     }
     return out;
 }

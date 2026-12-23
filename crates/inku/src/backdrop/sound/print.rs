@@ -3,16 +3,15 @@
 //!   while any are seen;
 //! * letters: the light as text, in the font of the ASCII layer effect; which letters goes by the part of the song;
 //! * a rip: one, from the canvas outwards, at the one moment that calls for it: when the bass comes back, or an angry
-//!   song turns to another part. It is held, then it closes; for a long while there is no other (`RESTS`);
+//!   song turns to another part. Strips of the picture jump apart, stand, and snap shut; for a long while there is no other (`RESTS`);
 //! * falling: at a kick columns drop, and settle slowly.
 
-use super::smoothstep;
 use inku_audio::Sound;
 
 /// No other rip for so long (s), and none so soon after the music began.
 const RESTS: f32 = 50.0;
 const FIRST: f32 = 12.0;
-/// How long one is there (s).
+/// How long one is there (s; as in print.wgsl).
 const RIPPED: f32 = 4.2;
 /// Which dots each part of a song has: 0 = Bayer's, 1 = round, 2 = lines, 3 = grain, 4 = a blur.
 const KINDS: [u8; 8] = [0, 4, 1, 0, 4, 2, 0, 3];
@@ -119,16 +118,18 @@ impl Print {
         if self.age < RIPPED { format!("Rip {} ", self.rips) } else { String::new() }
     }
 
+    /// How long ago the rip began (s).
+    pub(super) fn age(&self) -> f32 {
+        self.age.min(RIPPED)
+    }
+
     /// For `Heard::print`, `Heard::cut` (its second and last number) and `Heard::rip`; `half`: the canvas's (any unit).
     pub(super) fn drawn(&self, half: [f32; 2]) -> ([f32; 4], [f32; 2], [f32; 4]) {
-        let x = self.age;
-        // (It runs out quickly, gapes, and closes from its tip.)
-        let long = smoothstep(0.0, 0.30, x).sqrt() * (0.35 + 0.65 * smoothstep(RIPPED, RIPPED - 1.6, x));
-        let open = (1.0 - (-x / 0.16).exp()) * (0.85 + 0.15 * smoothstep(0.0, 2.0, x)) * smoothstep(RIPPED, RIPPED - 1.4, x);
+        let open = (self.age < RIPPED) as u8 as f32;
         let way = [WAYS[self.way][0] * half[0], WAYS[self.way][1] * half[1]];
         let far = way[0].hypot(way[1]).max(1e-3);
         let below = BELOW[self.rips as usize % BELOW.len()];
-        ([f32::from(self.kind), open, long.max(1e-3), f32::from(below)], [self.fell, self.shade as u8 as f32], [way[0] / far, way[1] / far, self.rips as f32, 0.0])
+        ([f32::from(self.kind), open, 0.0, f32::from(below)], [self.fell, self.shade as u8 as f32], [way[0] / far, way[1] / far, self.rips as f32, 0.0])
     }
 }
 

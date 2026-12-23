@@ -206,7 +206,7 @@ impl Turns {
         match extra {
             // (In a storm its turns would be torn to shreds.)
             Spiral => ramp(0.45, 0.8, fire) * (0.45 + 0.75 * self.deep) * (1.0 - wild),
-            Pixels => ramp(1.0, 3.5, self.ticks) * (0.35 + 0.55 * fire) * (1.0 - 0.5 * calm),
+            Pixels => ramp(2.0, 7.0, self.ticks) * (0.35 + 0.55 * fire) * (1.0 - 0.5 * calm),
             Letters => ramp(1.2, 3.5, self.notes) * ramp(0.4, 0.8, self.steady) * ramp(0.3, 0.6, fire) * (0.55 + 0.35 * self.tune),
             Tongues => ramp(0.45, 0.85, self.full) * (0.45 + 0.35 * fire),
             Runners => ramp(2.5, 6.5, self.notes) * ramp(0.2, 0.5, self.tune) * (0.5 + 0.25 * fire),

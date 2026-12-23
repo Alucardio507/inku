@@ -122,7 +122,7 @@ fn follows(seen: &[&Measured]) -> f32 {
 ///   after it (any moment will do) nothing is drawn: a table (REPORT) says what was heard and what
 ///   the picture did, passage by passage;
 /// * `stir`: a pointer moves about at the left; `0`..: only that scene; `full`: at the window's own
-///   size; `turned=degrees`: the view rolled; `zoom=0.3`: zoomed; `only=Sort` (any `turns::Extra`, or two: `Life+Letters`): that effect alone; `dots=1`: that dither (`print::KINDS`); `rip=2,1.5`: that rip, so many seconds after it began; `press=seconds`: a press at the left, held for a second (with `spam`: many quick ones); `kind=Metal` (any `inku_audio::testing::Kind`, sound `-`): 60 s of that song; `cover=rrggbb,rrggbb`: the colours of the cover of what is playing (`coverfirst`: they lead); `filled`: a song that begins on a ground of strong colour; `cost`: what a picture takes the GPU, and listening the CPU.
+///   size; `turned=degrees`: the view rolled; `zoom=0.3`: zoomed; `scale=2`: a finer screen; `only=Sort` (any `turns::Extra`, or two: `Life+Letters`): that effect alone; `dots=1`: that dither (`print::KINDS`); `rip=2,1.5`: that rip, so many seconds after it began; `press=seconds`: a press at the left, held for a second (with `spam`: many quick ones); `kind=Metal` (any `inku_audio::testing::Kind`, sound `-`): 60 s of that song; `cover=rrggbb,rrggbb`: the colours of the cover of what is playing (`coverfirst`: they lead); `filled`: a song that begins on a ground of strong colour; `cost`: what a picture takes the GPU, and listening the CPU.
 #[test]
 #[ignore = "writes a video"]
 fn sound_show() {
@@ -182,9 +182,10 @@ fn sound_show() {
     anim.take_colours(&px);
     (anim.cur, anim.edge) = (anim.goal, anim.edge_goal);
     let size = (1280.0f32, 800.0f32);
+    let scale: f64 = how.iter().find_map(|h| h.strip_prefix("scale=")).map_or(1.0, |s| s.parse().expect("a scale"));
     let zoom: f32 = how.iter().find_map(|h| h.strip_prefix("zoom=")).map_or(1.0, |z| z.parse().expect("a zoom"));
     let corner = ((size.0 - canvas.0 * zoom) * 0.5, (size.1 - canvas.1 * zoom) * 0.5);
-    let mut place = Placement { size, to_canvas: ([1.0 / zoom, 0.0, 0.0, 1.0 / zoom], [-corner.0 / zoom, -corner.1 / zoom]), zoom, canvas, radius: 8.0, pointer: None, pressed: false, presses: 0 };
+    let mut place = Placement { size, scale, to_canvas: ([1.0 / zoom, 0.0, 0.0, 1.0 / zoom], [-corner.0 / zoom, -corner.1 / zoom]), zoom, canvas, radius: 8.0, pointer: None, pressed: false, presses: 0 };
     if let Some(turned) = how.iter().find_map(|h| h.strip_prefix("turned=")) {
         // (The view rolled about the window's middle.)
         let (sin, cos) = turned.parse::<f32>().expect("degrees").to_radians().sin_cos();

@@ -232,6 +232,20 @@ fn kept_at(t: f32, pitch: f32) -> f32 {
     return v;
 }
 
+// Whatever the scene, the glass is a liquid: folds that fold into each other, slow heavy ones as high as the bass, small
+// ones on their backs as high as the voice.
+fn liquid(s: vec2<f32>, away: f32) -> f32 {
+    let size = u.sound.middle.z;
+    let slow = u.sound.time.x;
+    let p = 3.0 * (s - u.sound.middle.xy) / size;
+    var q = p + 0.42 * vec2<f32>(sin(p.y * 1.7 + slow * 0.5) + 0.5 * sin(p.y * 3.1 - slow * 0.7 + p.x), cos(p.x * 1.5 - slow * 0.4) + 0.5 * sin(p.x * 2.9 + slow * 0.6 - p.y));
+    q += 0.22 * vec2<f32>(sin(q.y * 3.7 - slow * 0.6), sin(q.x * 3.3 + slow * 0.8));
+    let low = sin(q.x * 1.9 + 1.3 * sin(q.y * 1.6 + slow * 0.4)) * sin(q.y * 2.2 - slow * 0.3);
+    let high = sin(q.x * 5.3 + 2.2 * low + slow * 0.9) * sin(q.y * 4.7 - 1.8 * low);
+    let bass = 0.25 + 0.75 * min(u.sound.now.y + 0.6 * u.sound.now.x, 1.0);
+    return size * (0.026 * bass * low + 0.009 * u.sound.now.z * high) * smoothstep(0.0, 0.12 * size, away) * min(1.4 * u.sound.mood.y, 1.0);
+}
+
 // Round the canvas, whatever the scene: a light for each note struck, its tail behind it.
 fn border(s: vec2<f32>, away: f32) -> Sheet {
     let size = u.sound.middle.z;

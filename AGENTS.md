@@ -39,7 +39,7 @@ backdrop/sound/feel.rs ~50L The mood of the background: what changes over second
 backdrop/sound/life.rs ~150L Cells that live and die by the beat: Conway's game of life
 backdrop/sound/line.rs ~200L The main line round the canvas (drawn by `scope` in scope.wgsl): all
 backdrop/sound/living.rs ~150L What lives in the background when its own sound is heard (`turns` says
-backdrop/sound/mod.rs ~950L The background moving to what the computer plays (Settings > "React
+backdrop/sound/mod.rs ~1000L The background moving to what the computer plays (Settings > "React
 backdrop/sound/notes.rs ~100L Notes that last (notes.wgsl)
 backdrop/sound/print.rs ~200L What is done to the background as if it were a print (print.wgsl)
 backdrop/sound/rings.rs ~200L The rings the canvas lets go of, one for each hit, the moment
@@ -110,7 +110,7 @@ theme.rs ~350L The colours of the whole interface, taken from the living backgro
 thumb.rs ~250L Small thumbnails drawn by GSK on the GPU (the dock's navigator
 transform.rs ~200L The transform tool (Ctrl+T): move and scale the selection, or the whole
 ### inku-audio (crates/inku-audio/src/): What the computer is playing, as numbers a picture can follow: listening to an audio output (PipeWire) and its loudness by pitch, beats and stereo balance. Uses inku-diag
-analysis.rs ~700L From samples to `Sound`: loudness by pitch range against how loud
+analysis.rs ~750L From samples to `Sound`: loudness by pitch range against how loud
 capture.rs ~200L Listening: PipeWire's own `pw-record`, run as a child whose samples
 demo.rs ~50L A made-up beat (120 a minute: kick, snare, bass with a long low note
 fft.rs ~50L A small radix-2 FFT: one size, its tables made once
@@ -122,9 +122,9 @@ pitches.rs ~100L The sound by finer pitch steps: each pitch range of `Sound::ban
 scope.rs ~150L The sound's own shape: a stretch of it that stands still from look
 songs.rs ~200L Made-up songs, every one of them mastered loud, from a drone
 space.rs ~300L The room the music is in: how wide each pitch range is between the two
-tempo.rs ~100L The tempo: how the last seconds repeat
+tempo.rs ~150L The tempo: how the last seconds repeat
 testing.rs ~50L For tests in the crates above (the `testing` feature): sound worked out
-tour.rs ~450L A minute and a half of made-up music that tries out everything `Sound`
+tour.rs ~500L A minute and a half of made-up music that tries out everything `Sound`
 ### inku-brush (crates/inku-brush/src/): Brushes: everything between a pen sample and the pixels it changes (dynamics, the path, tips, presets, the ink and wet engines on the GPU), and the tools as data. Uses inku-core, inku-diag, inku-doc, inku-gpu
 blend.rs ~200L The pixel maths of the brush engines: blend modes, the alpha lock
 dynamics.rs ~500L Brush dynamics: what the pen does (sensors) shaping what the brush does

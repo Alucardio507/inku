@@ -32,6 +32,8 @@
 //!   how the glass is built.
 //! * The song's tempo is the pace of everything (`Song::speed`); in a slow one light dims soon and
 //!   lingers faintly (`Song::hush`), unless it is loud or its notes are long.
+//! * The longer the music goes on, the more what is subtle shows (`GROWS`); a pitch pushed far turns the
+//!   hue of the light where it stands (`hued` in sound.wgsl).
 //! * How loud it really is = how much of it all. It holds its breath with the music.
 //!
 //! Silence is exactly the plain background. Removing this feature = deleting this
@@ -77,6 +79,9 @@ use inku_audio::{BANDS, FINE, Listener, Sound, Source};
 const LINGER_US: i64 = 5_000_000;
 /// How strongly it all moves.
 const STRENGTH: f32 = 1.05;
+/// Music has to go on for so long for what is subtle to show at its strongest, and that is gone so long after it (s).
+const GROWS: f32 = 110.0;
+const FORGETS: f32 = 8.0;
 /// Motion below this cannot be seen.
 const STILL: f32 = 0.004;
 
@@ -193,6 +198,7 @@ pub(super) struct Heard {
     cut: [f32; 4],
     rip: [f32; 4],
     font: [[u32; 4]; 5],
+    grown: [f32; 4],
     motes: [[f32; 4]; MOTES],
     cells: [[u32; 4]; CELLS / 16],
 }
@@ -314,6 +320,10 @@ pub(super) struct Pulse {
     there: f32,
     /// How soon light dims now (`Song::hush`).
     hush: f32,
+    /// How long there has been music, 0..1 = `GROWS` seconds: what is subtle shows more and more.
+    grown: f32,
+    /// How far the pitches turn the inks' hue, 0..1: only when the sound is pushed far.
+    pushed: f32,
     changes: u32,
     /// The part of the song its colours are for, and whether the song begins with those of the second.
     part: u32,
@@ -388,6 +398,8 @@ impl Default for Pulse {
             stiff: 0.8,
             there: 0.0,
             hush: 0.0,
+            grown: 0.0,
+            pushed: 0.0,
             changes: 0,
             part: 0,
             odd: 0,
@@ -500,6 +512,11 @@ impl Pulse {
         ease(&mut self.stiff, 0.8 + 0.18 * smoothstep(0.4, 0.9, sound.steady) * pulse, 2.0);
         let (playing, tau) = if sound.volume > 0.02 { (1.0, 2.0) } else { (0.0, 1.2) };
         ease(&mut self.there, playing, tau);
+        self.grown = (self.grown + if sound.volume > 0.02 { dt / GROWS } else { -dt / FORGETS }).clamp(0.0, 1.0);
+        let peak = sound.fine.as_flattened().iter().fold(0.0f32, |a, &b| a.max(b));
+        let far = smoothstep(0.55, 0.9, sound.volume * sound.level) * smoothstep(0.6, 0.95, peak) * (0.35 + 0.65 * fire);
+        let tau = if far > self.pushed { 0.25 } else { 1.2 };
+        ease(&mut self.pushed, far, tau);
         self.run(dt, sound, loud);
         self.hush = self.song.hush(loud);
         self.rings.advance(dt, sound, loud, speed, self.hush, (fire, pulse));
@@ -784,6 +801,7 @@ impl Pulse {
             cut: [self.turns.of(Extra::Sort), fell, self.turns.of(Extra::Poster), shade],
             rip,
             font: self.print.font(),
+            grown: [smoothstep(0.1, 1.0, self.grown), self.pushed, 0.0, self.print.age()],
             motes: [[0.0; 4]; MOTES],
             cells: [[0; 4]; CELLS / 16],
         };

@@ -16,8 +16,8 @@ const MOTE_GAP: f32 = 0.35;
 const DEEP: usize = 4 * FINE_PER_BAND;
 const FIGURES: [[f32; 2]; DEEP] = [[1.0, 2.0], [1.0, 3.0], [2.0, 3.0], [1.0, 4.0], [2.0, 4.0], [3.0, 4.0], [1.0, 5.0], [2.0, 5.0], [3.0, 5.0], [2.0, 6.0], [3.0, 6.0], [4.0, 6.0]];
 /// How long one figure takes to run into the next, and how long another pitch has to sound for it (s).
-const RUNS: f32 = 1.6;
-const SURE: f32 = 0.35;
+const RUNS: f32 = 0.55;
+const SURE: f32 = 0.14;
 
 #[derive(Clone, Copy)]
 struct Mote {
@@ -118,8 +118,9 @@ impl Living {
     pub(super) fn draw(&self, heard: &mut Heard) {
         let m = &self.much;
         let [n, o] = [self.figure, self.before].map(|i| FIGURES[i]);
-        heard.living = [m.shafts * (0.35 + 0.65 * self.voice), m.motes, m.figures * (0.25 + 0.75 * self.bass), m.life];
+        heard.living = [m.shafts * (0.35 + 0.65 * self.voice), m.motes, m.figures * (0.45 + 0.55 * self.bass), m.life];
         heard.storm = [m.wild, self.whirl, self.slow, super::smoothstep(0.0, 1.0, self.way)];
+        heard.grown[2] = (-3.0 * self.way * RUNS / RUNS.max(0.1)).exp() * (self.way < 1.0) as u8 as f32;
         heard.plate = [n[0], n[1], o[0], o[1]];
         heard.motes = self.motes.map(|m| {
             let x = m.age / RISES;

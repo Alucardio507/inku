@@ -151,6 +151,16 @@ pub enum Style {
     /// Plucked notes alone.
     Plucks,
     Ballad,
+    /// Two-step: kicks on one and just before the fourth beat, quick hats.
+    Jungle,
+    /// Kicks on every beat, open hats and bass between them.
+    Disco,
+    /// Dembow: three, three, two.
+    Dembow,
+    /// The hats swung, a third late.
+    Shuffle,
+    /// A kick on every beat and a riff in sixteenths over it.
+    Punk,
 }
 
 /// `seconds` of music in one style at `bpm`.
@@ -172,14 +182,26 @@ pub fn gliding(style: Style, bpm: f32, to: f32, seconds: f32) -> Vec<(f32, f32)>
         Style::Half => (&[0, 6, 14], &[8], 1),
         Style::Plucks => (&[], &[], 16),
         Style::Ballad => (&[0, 10], &[4, 12], 4),
+        Style::Jungle => (&[0, 10], &[4, 12], 2),
+        Style::Disco => (&[0, 4, 8, 12], &[4, 12], 4),
+        Style::Dembow => (&[0, 4, 8, 12], &[3, 6, 11, 14], 2),
+        Style::Shuffle => (&[0, 7, 8], &[4, 12], 2),
+        Style::Punk => (&[0, 4, 6, 8, 12], &[4, 12], 2),
     };
     let mut next = 0.0;
     for i in 0.. {
-        let (at, here) = (next, i % 16);
-        let step = 15.0 / (bpm + (to - bpm) * at / seconds);
+        let here = i % 16;
+        let step = 15.0 / (bpm + (to - bpm) * next / seconds);
+        let at = next + if style == Style::Shuffle && here % 4 == 2 { 0.66 * step } else { 0.0 };
         next += step;
-        if next > seconds {
+        if next + step > seconds {
             break;
+        }
+        if style == Style::Punk {
+            d.growl(at, 0.9 * step, [-17.0, -17.0, -5.0, -17.0, -16.0, -17.0, -11.0, -10.0][i % 8], 0.12, 9.0);
+        }
+        if style == Style::Disco && here % 4 == 2 {
+            d.bass(at, 1.8 * step, CHORDS[(i / 16) % 4][0] - 24.0);
         }
         if kicks.contains(&here) {
             d.kick(at);
@@ -356,6 +378,10 @@ pub fn judged(tour: &Tour, heard: &[(f32, Hit)], hit: Hit) -> (usize, usize, usi
             late.push((got.remove(i) - t) * 1000.0);
         }
     }
+    // (A snare has as much up there as a hat: that one too is no mistake.)
+    if hit == Hit::Hat {
+        got.retain(|g| !tour.hits.iter().any(|(t, h)| *h == Hit::Snare && (-0.005..0.05).contains(&(g - t))));
+    }
     late.sort_by(f32::total_cmp);
     let at = |share: f32| late.get((late.len() as f32 * share) as usize).copied().unwrap_or(f32::NAN);
     (real.len(), late.len(), got.len(), at(0.5), at(0.9))
@@ -391,9 +417,9 @@ mod tests {
     /// Run with `--nocapture` for the table.
     #[test]
     fn the_tempo_is_heard_in_every_style() {
-        let styles = [Style::Four, Style::Rock, Style::Break, Style::Half, Style::Plucks, Style::Ballad];
-        let tempos = [66.0, 84.0, 100.0, 123.0, 140.0, 172.0];
-        let lines: Vec<[[(f32, f32); 2]; 6]> = std::thread::scope(|on| {
+        let styles = [Style::Four, Style::Rock, Style::Break, Style::Half, Style::Plucks, Style::Ballad, Style::Jungle, Style::Disco, Style::Dembow, Style::Shuffle, Style::Punk];
+        let tempos = [66.0, 84.0, 91.7, 100.0, 116.3, 123.0, 140.0, 172.0];
+        let lines: Vec<[[(f32, f32); 2]; 8]> = std::thread::scope(|on| {
             let all: Vec<_> = styles.iter().map(|&style| on.spawn(move || tempos.map(|bpm| {
                 let sounds = heard(rhythm(style, bpm, 13.0));
                 [false, true].map(|octaves| tempo_missed(&sounds, bpm, octaves))
@@ -404,6 +430,10 @@ mod tests {
         for (style, line) in styles.iter().zip(&lines) {
             println!("{style:?}: {}", line.map(|[(m, end), (wrong, _)]| format!("{:3.0}% {:3.0}% ({end:.0})", m * 100.0, wrong * 100.0)).join("  "));
         }
+        // (And to half a beat a minute, wherever it was heard.)
+        let off = |end: f32, bpm: f32| [0.5, 1.0, 2.0].iter().map(|x| (end / x - bpm).abs()).fold(9.0, f32::min);
+        let worst = lines.iter().flat_map(|line| line.iter().zip(tempos).map(|(m, bpm)| off(m[0].1, bpm))).fold(0.0, f32::max);
+        println!("{worst:.2} beats a minute off at most");
         let missed = [0, 1].map(|i| lines.as_flattened().iter().filter(|m| m[i].0 > 0.1).count());
         println!("{missed:?} missed");
         // One song after the other, without a gap.
@@ -415,7 +445,8 @@ mod tests {
             println!("from {from} to {to}: {took:.1} s");
             assert!(took < 6.0);
         }
-        assert!(missed[0] <= 14 && missed[1] == 0);
+        // (Half and Break are as often felt at half the pace: that is no mistake, any other multiple is.)
+        assert!(missed[0] <= 22 && missed[1] == 0 && worst < 0.5);
     }
 
     #[test]
@@ -441,7 +472,7 @@ mod tests {
         let sounds = heard(tour.frames.iter().copied());
         let found = counted(&sounds);
         let mut bad = false;
-        for (hit, least, wrong, late) in [(Hit::Kick, 0.95, 0.1, 15.0), (Hit::Snare, 0.9, 0.15, 25.0), (Hit::Hat, 0.45, 0.3, 25.0), (Hit::Note, 0.85, 0.3, 25.0)] {
+        for (hit, least, wrong, late) in [(Hit::Kick, 0.98, 0.05, 15.0), (Hit::Snare, 0.9, 0.15, 25.0), (Hit::Hat, 0.95, 0.1, 12.0), (Hit::Note, 0.85, 0.3, 25.0)] {
             let (real, got, more, middle, slow) = judged(&tour, &found, hit);
             println!("{hit:?}: {got} of {real} heard, {more} for nothing, {middle:.0} ms late, slowest {slow:.0} ms");
             bad |= !(got as f32 >= least * real as f32 && more as f32 <= wrong * real as f32 && middle <= late);
@@ -451,6 +482,8 @@ mod tests {
             println!("{name}: {}", [Hit::Kick, Hit::Snare, Hit::Hat, Hit::Note].map(|h| format!("{h:?} {} of {}", many(&found, h), many(&tour.hits, h))).join(", "));
         }
         assert!(!bad);
+        // (Fifths that rub are no kicks: there are five.)
+        assert!(found.iter().filter(|(t, h)| *h == Hit::Kick && (62.0..72.0).contains(t)).count() <= 8);
         let at = |t: f32| sounds[(t as f64 / EVERY) as usize];
         let mean = |from: f32, to: f32, what: fn(&Sound) -> f32| {
             let all: Vec<f32> = sounds[(from as f64 / EVERY) as usize..(to as f64 / EVERY) as usize].iter().map(what).collect();

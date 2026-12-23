@@ -43,10 +43,11 @@ struct Heard {
     storm: vec4<f32>,  // how much of a storm, how far it has turned, the shafts' clock (radians), how far from the last figure to this
     plate: vec4<f32>,  // the figure's waves each way, the last one's
     stiff: vec4<f32>,  // how much the main line keeps its own shape; how wide a dot is, and a cell (px); which beat it is
-    print_: vec4<f32>, // which dots; the rip: how far open, how long (0..1), what is seen through it
+    print_: vec4<f32>, // which dots; the rip: 1 = there is one, -, what is seen through it
     cut: vec4<f32>,    // how much is sorted, how far columns have fallen, how much is in flat steps, 1 = the canvas's shade is in dots too
     rip: vec4<f32>,    // which way the rip goes (x, y), which one it is; how much there is of the letters
     font: array<vec4<u32>, 5>, // ten letters from none to dense, two numbers each: rows of 8 bits
+    grown: vec4<f32>,  // for how long there has been music (0..1): what is subtle shows more; how far the pitches turn the inks' hue; another figure just now; how long ago the rip began (s)
     motes: array<vec4<f32>, 8>,  // see living.wgsl
     cells: array<vec4<u32>, 144>, // 48 x 48 cells, a byte each
 };
@@ -115,43 +116,73 @@ struct Hits {
     steep: f32,       // how they rise or fall outwards: that bends the picture
 };
 
-// The rings hits let go of, `away` px from the canvas in the direction `turn`. A crisp front, a short glow behind it.
+// A line `half` px to either side of where `d` is 0, its edge as sharp as the screen is.
+fn stroke(d: f32, half_: f32) -> f32 {
+    let px = u.c.x;
+    return clamp((half_ - abs(d)) / px + 0.5, 0.0, 1.0) * min(half_ / (0.5 * px), 1.0);
+}
+
+// The rings hits let go of, `away` px from the canvas in the direction `turn`. A front as sharp as a cut, drawn by
+// the sound it left with: bold where that was loud, a hair or nothing where it was still. Hair lines follow
+// it closer and closer, and the strip between is glass.
 fn hits(away: f32, turn: f32) -> Hits {
     let pitch = abs(turn) / 3.14159265;
-    let b = i32(pitch * 15.99);
-    let there = max(1.0 + 0.8 * sin(turn) * u.sound.pan[b / 4][b % 4], 0.0);
+    // (Between two ranges as between their middles: a step would break the line.)
+    let at = clamp(pitch * 16.0 - 0.5, 0.0, 14.999);
+    let b = i32(at);
+    let there = max(1.0 + 0.8 * sin(turn) * mix(u.sound.pan[b / 4][b % 4], u.sound.pan[(b + 1) / 4][(b + 1) % 4], fract(at)), 0.0);
     let size = u.sound.middle.z;
     let wet = 1.0 + 1.2 * u.sound.room.x;
+    let fine_ = clamp(size / 1500.0, 0.75, 1.6);
     var out = Hits(vec3<f32>(0.0), vec3<f32>(0.0), 0.0);
     for (var i = 0; i < 12; i++) {
         let r = u.sound.rings[i];
         if r.y < 0.004 {
             continue;
         }
-        let age = u.sound.ages[i / 4][i % 4];
-        let line = (1.1 + size * 0.006 * age * wet) * (0.6 + 0.4 * r.w);
-        let glow = size * (0.006 + 0.05 * age) * r.w * wet;
-        if away > r.x + 6.0 * line + 0.05 * size || away < r.x - 5.0 * glow - 0.05 * size {
+        let strip = size * (0.012 + 0.030 * smoothstep(0.0, 0.2 * size, r.x)) * (0.6 + 0.4 * r.w) * wet;
+        if away > r.x + 0.05 * size || away < r.x - 2.2 * strip - 0.05 * size {
             continue;
         }
-        // As it goes it opens into the wave it was let go of with, and its colours come apart.
         let loose = smoothstep(0.0, 0.16 * size, r.x);
-        let x = away - r.x - loose * size * 0.022 * r.w * there * shape_of(i, turn);
-        let xs = x - vec3<f32>(1.0, 0.0, -1.0) * size * 0.014 * loose * u.sound.fire.y; // (red ahead)
-        let front = exp(-x * x / (line * line));
-        let behind = select(exp(x / glow), exp(-x * x / (line * line)), x > 0.0);
-        let fronts = exp(-xs * xs / (line * line));
-        let v = r.y * (0.75 * fronts + 0.20 * select(exp(xs / glow), fronts, xs > vec3<f32>(0.0)));
+        let own = shape_of(i, turn) * there;
+        let x = away - r.x - loose * size * 0.020 * r.w * own;
+        let bold = mix(0.7, smoothstep(0.02, 0.50, abs(own)), loose);
+        let xs = x - vec3<f32>(1.0, 0.0, -1.0) * size * 0.006 * loose * u.sound.fire.y; // (red ahead)
+        let half_ = (0.45 + (0.5 + 1.3 * r.w) * bold) * fine_;
+        var line = vec3<f32>(stroke(xs.x, half_), stroke(xs.y, half_), stroke(xs.z, half_)) * (0.35 + 0.65 * bold);
+        var back = 0.0;
+        for (var k = 1; k < 4; k++) {
+            back += stroke(x + strip * (1.0 - pow(0.55, f32(k))) * 1.15, 0.40 * fine_) * pow(0.6, f32(k));
+        }
+        let t = -x / strip;
+        let within = f32(x < 0.0) * exp(-2.2 * max(t, 0.0));
+        line += vec3<f32>(0.75 * back * (0.25 + 0.75 * bold) + 0.16 * within * (0.3 + 0.7 * bold));
+        let v = 2.0 * r.y * line;
         out.bass += v * (1.0 - r.z);
         out.voice += v * r.z;
-        out.steep += r.y * r.w * (behind - front) * select(1.0, -1.0, x > 0.0) + r.y * r.w * x / line * front;
+        let lens = clamp(t, 0.0, 1.0);
+        out.steep += 1.6 * r.y * r.w * (0.35 + 0.65 * bold) * sin(lens * 6.2831853) * (1.0 - lens);
     }
     return out;
+}
+
+// A colour whose hue the pitch turns: low ones to the warm side, high ones to the cool. White and black take on a breath of it.
+fn hued(ink: vec3<f32>, pitch: f32, much: f32) -> vec3<f32> {
+    if much < 0.01 {
+        return ink;
+    }
+    let a = (0.45 - pitch) * 1.25 * much;
+    let turned_ = vec2<f32>(cos(a) * ink.y - sin(a) * ink.z, sin(a) * ink.y + cos(a) * ink.z);
+    let of_ = 0.7 - 3.6 * pitch;
+    let bare = 1.0 - smoothstep(0.02, 0.07, length(ink.yz));
+    return vec3<f32>(ink.x - 0.10 * bare * much * step(0.6, ink.x), turned_ + bare * much * 0.10 * vec2<f32>(cos(of_), sin(of_)));
 }
 
 fn sheet(s: vec2<f32>) -> Sheet {
     let away = max(canvas_distance(s), 0.0);
     var out = border(s, away);
+    out.h += liquid(s, away);
     let a = u.sound.scenes[0];
     let b = u.sound.scenes[1];
     if a.x > 0.003 {
@@ -196,8 +227,8 @@ struct Coarse {
 };
 
 fn glass(s: vec2<f32>) -> vec4<f32> {
-    // One soft sheet. Its slopes are taken over many px, so it has no hard edge anywhere.
-    let g = 12.0;
+    // One sheet. Its slopes are taken over some px, so its edges are clean and none is jagged.
+    let g = 5.0;
     let here = sheet(s);
     let right = sheet(s + vec2<f32>(g, 0.0));
     let below = sheet(s + vec2<f32>(0.0, g));
@@ -209,7 +240,7 @@ fn glass(s: vec2<f32>) -> vec4<f32> {
 @fragment
 fn fs_coarse(@builtin(position) pos: vec4<f32>) -> Coarse {
     let window = u.a.xy * u.c.xy;
-    let size = clamp(ceil(window * (1.0 + 2.0 * OVER) / 4.0), vec2<f32>(2.0), vec2<f32>(960.0));
+    let size = clamp(ceil(u.a.xy * (1.0 + 2.0 * OVER) / 2.0), vec2<f32>(2.0), vec2<f32>(1920.0));
     let at = world((pos.xy / size * (1.0 + 2.0 * OVER) - OVER) * window);
     return Coarse(vec4<f32>(look(at / u.c.xy), air(at, max(canvas_distance(at), 0.0))), glass(at), ripples(at));
 }
@@ -287,7 +318,7 @@ fn sounding(place: vec2<f32>) -> vec3<f32> {
     let waves = textureSampleLevel(coarse_ripples, smoothly, small(pointed), 0.0);
     let drawn_in = whirl(pointed);
     // (A storm drowns the small waves: it is one great movement.)
-    let s = drawn_in.s + hand.xy + (1.0 - 0.6 * u.sound.storm.x) * min(share, 1.5) * (0.12 + 0.30 * u.sound.fire.x) * smoothstep(0.0, 30.0, max(d, 0.0)) * waves.xy;
+    let s = drawn_in.s + hand.xy + (1.0 - 0.6 * u.sound.storm.x) * min(share, 1.5) * (0.12 + 0.30 * u.sound.fire.x) * (1.0 + 0.4 * u.sound.grown.x) * smoothstep(0.0, 30.0, max(d, 0.0)) * waves.xy;
     let away = max(canvas_distance(s), 0.0);
     // Straight away from the canvas, and along it.
     let e = 6.0;
@@ -336,7 +367,12 @@ fn sounding(place: vec2<f32>) -> vec3<f32> {
     // (Held, or a canvas zoomed in on would throw it far.)
     bend += on * min(1.0, 0.4 * size / max(length(on), 1.0)) * 0.025 * (0.45 - u.sound.room.w) + vec2<f32>(0.0, 0.010 * size * u.sound.sides.y);
     bend += slope * 0.013 * size;
-    let struck = hits(gone, turn);
+    // (Rings are cut into the picture as it lies: they are not swayed by what else moves.)
+    let still = exact - rip.push + hand.xy;
+    let still_on = still - u.sound.middle.xy;
+    let still_away = max(canvas_distance(still), 0.0);
+    let still_turn = atan2(still_on.x, still_on.y);
+    let struck = hits(still_away, still_turn);
     bend += out * struck.steep * 0.010 * size * share * wild;
     // (It may not reach in to the canvas's shadow, which would be smeared out into dark bands.)
     let inwards = max(-dot(bend, out), 0.0);
@@ -354,6 +390,7 @@ fn sounding(place: vec2<f32>) -> vec3<f32> {
     let line_ = scope(mix(firm_away, gone, 0.2 * (1.0 - u.sound.stiff.x)), atan2(firm_on.x, firm_on.y), dot(firm_on, firm_on) / max(dot(firm_on, out), 0.3 * length(firm_on)));
     let written = spiral(gone, turn, round_);
     let long = petals(away, turn, round_);
+    let more = 1.0 + 0.7 * u.sound.grown.x;
     // How far red and blue part here: the kick everywhere, more where a wave passes.
     let apart = share * (1.0 - 0.6 * light) * u.sound.fire.y * 0.021 * size * (0.45 * kick + 0.7 * w.x + 1.6 * abs(steep) + 0.5 * (struck.bass.y + struck.voice.y) + 0.5 * abs(waves.w)) * (1.0 + 0.8 * u.sound.sides.w);
     // (What is wide parts them sideways, as two eyes see it.)
@@ -371,7 +408,11 @@ fn sounding(place: vec2<f32>) -> vec3<f32> {
     let n = normalize(vec3<f32>(-slope * 1.6, 1.0));
     let facing = dot(n.xy, lamp);
     // (Only light, never shade: it is a fluid, not a solid.)
+    // (And where the glass stands steep towards it the lamp itself shines in it, a patch with a clean edge.)
+    let steepness = dot(vec3<f32>(-slope * 2.4, 1.0) / sqrt(1.0 + 5.76 * dot(slope, slope)), vec3<f32>(lamp, 0.0));
+    let mirrored = smoothstep(0.70, 0.73, steepness) * (0.5 + 0.5 * smoothstep(0.70, 0.95, steepness));
     let sheen = max(facing, 0.0) * max(facing, 0.0) * (0.04 + 0.14 * u.sound.time.y);
+    let shine = 0.45 * more * mirrored * (0.25 + 0.75 * u.sound.mood.y) * smoothstep(0.02 * size, 0.10 * size, away) * share;
     let sharp = 1.6 + 1.2 * u.sound.scenes[1].z; // (soft music has soft rings)
 
     // How strong what is drawn on the ground is: most at the canvas, little by the main line, more again past it, and
@@ -381,14 +422,26 @@ fn sounding(place: vec2<f32>) -> vec3<f32> {
     let strong = mix(0.72, 1.0, exp(-away / (0.018 * size))) * mix(0.25, 1.0, faint) * (1.0 - 0.75 * exp(-beside * beside));
     // (The main line lies on top of it all, with a hair of bare ground on either side.)
     let bare = min(u.sound.scope.x, 1.0) * exp(-pow(line_off / (0.0042 * size), 2.0));
-    var shapes = crisp(exact + 0.4 * strew);
+    var shapes = crisp(exact - rip.push + 0.4 * strew);
     var solid = vec2<f32>(0.0);
     if printed {
         // (Cells and motes are printed too where there are dots or letters.)
         solid = crisp(middle_);
         shapes = mix(shapes, select(step(vec2<f32>(order), solid * 0.85) * 0.8, vec2<f32>(0.0), lettered), dotted);
     }
-    shapes *= mix(0.40, 1.0, faint) * (1.0 - 0.85 * exp(-beside * beside));
+    shapes *= mix(0.40, 1.0, faint);
+    // (What a held note draws is there to be seen.)
+    if u.sound.living.z > 0.003 {
+        let drawn = figure_lines(s, away);
+        shapes.x = max(shapes.x, drawn);
+    }
+    shapes = max(shapes, min(long.lines * (0.8 + 0.2 * more), vec2<f32>(0.95)));
+    shapes *= 1.0 - 0.85 * exp(-beside * beside);
+    // Pushed far, a pitch turns the hue of the light where it stands.
+    let high = 0.5 - 0.5 * cos(turn);
+    let pushed = u.sound.grown.y * smoothstep(0.35, 0.9, level);
+    let ink_a = hued(u.sound.inks[0].xyz, high, pushed);
+    let ink_b = hued(u.sound.inks[1].xyz, high, pushed);
     var through = vec3<f32>(0.0);
     if rip.hole > 0.0 {
         through = below(rip, exact);
@@ -398,7 +451,7 @@ fn sounding(place: vec2<f32>) -> vec3<f32> {
     for (var i = 0; i < 3; i++) {
         let c = select(i, 1, printed); // (a dot is whole: its colours do not part)
         let part = f32(1 - c) * apart; // red ahead, blue behind
-        var lab = textureSampleLevel(coarse_look, smoothly, small(s + ground + free * (bend + out * part + sideways * f32(1 - c))), 0.0).xyz;
+        var lab = textureSampleLevel(coarse_look, smoothly, small(s + ground + free * (bend * (1.0 + 0.10 * f32(1 - c)) + out * part + sideways * f32(1 - c))), 0.0).xyz;
         let hit = vec2<f32>(struck.bass[c], struck.voice[c]);
         let v = arriving(gone, side, -part * 2.0);
         let ring = (pow(max(v.x, 0.0), sharp) + 0.2 * halo) * (0.65 + 0.7 * tone) * 0.70 + front;
@@ -407,14 +460,16 @@ fn sounding(place: vec2<f32>) -> vec3<f32> {
         let crest = (max(waves.z, 0.0) + max(waves.w, 0.0)) * wild;
         // How much of the bass's ink there is here, and of the voice's.
         // (A flat ground stays so: what is soft is faint on it, or it would be milk.)
-        let much = 1.15 * share * (vec2<f32>(0.75 * hit.x + 0.20 * written[c], 0.55 * hit.y) + (1.0 - 0.65 * u.sound.hit.y) * (vec2<f32>(
-            0.30 * ring + 0.06 * v.y + 0.08 * held_a + 0.10 * crest * free,
-            0.22 * tongue + 0.05 * v.z + 0.09 * held_b + 0.22 * airy) + 0.8 * long.inks));
+        let much = 1.15 * share * (vec2<f32>(0.20 * written[c], 0.0) + (1.0 - 0.65 * u.sound.hit.y) * more * vec2<f32>(
+            0.17 * ring + 0.06 * v.y + 0.08 * held_a + 0.10 * crest * free,
+            0.22 * tongue + 0.05 * v.z + 0.09 * held_b + 0.22 * airy) + 1.1 * long.inks);
         var ink = vec2<f32>(0.80, 0.70) * (1.0 - exp(-much));
         // Sorted: brightest where the column begins, as loud as its pitch is.
         ink = mix(ink, clamp(ink * (1.5 - 1.2 * column.x) + vec2<f32>(0.45 * level * (1.0 - column.x) * (1.0 - column.x), 0.0), vec2<f32>(0.0), vec2<f32>(0.85)), column.y);
         // In flat steps, as a poster is printed.
         ink = mix(ink, floor(min(ink * 1.5, vec2<f32>(0.8)) * 5.0 + 0.5) / 5.0, u.sound.cut.z);
+        // (Fine lines are in no steps: they would break up.)
+        ink = 1.0 - (1.0 - ink) * exp(-1.15 * share * vec2<f32>(0.75, 0.55) * hit);
         ink *= mix(0.65, 1.0, faint);
         if printed {
             // (A dot is there or it is not; hats fill them in.)
@@ -426,7 +481,7 @@ fn sounding(place: vec2<f32>) -> vec3<f32> {
                 let bright = max(all.x, all.y);
                 // (Each beat brings others, more so with hats.)
                 let other = (chance(sign_.id + u.sound.stiff.w * 3.0) - 0.5) * (0.20 + 0.25 * u.sound.time.z);
-                dots = all / max(bright, 0.01) * 0.85 * strong * letter(1.75 * bright - 0.10 + other * smoothstep(0.05, 0.2, bright), sign_.within);
+                dots = all / max(bright, 0.01) * 0.85 * strong * letter(1.75 * bright - 0.10 + other * smoothstep(0.05, 0.2, bright), sign_.within, sign_.px);
             }
             ink = mix(ink, dots, dotted);
         }
@@ -435,21 +490,19 @@ fn sounding(place: vec2<f32>) -> vec3<f32> {
         lab.x += (glow / (1.0 + 2.0 * glow) + min(share, 1.4) * sheen + 0.10 * hand.z * (1.0 - light)) * (1.0 - lab.x);
         var seen = vec3<f32>(clamp(lab.x, 0.0, 0.985), lab.yz);
         let plain = shaded(seen, shade);
-        seen = laid(seen, u.sound.inks[0].xyz, ink.x);
-        seen = laid(seen, u.sound.inks[1].xyz, ink.y * (1.0 - 0.5 * ink.x));
-        if rip.shade > 0.002 {
-            seen = deepen(seen, rip.shade);
-            seen = mix(seen, vec3<f32>(0.975, 0.02 * u.sound.inks[0].yz), rip.fibre);
-            seen = mix(seen, through, rip.hole);
-        }
+        seen = laid(seen, ink_a, ink.x);
+        seen = laid(seen, ink_b, ink.y * (1.0 - 0.5 * ink.x));
+        // (What is mirrored is lighter and takes the voice's colour, as glass before a coloured lamp.)
+        seen = mix(seen, vec3<f32>(min(seen.x + 0.13, 0.985), mix(seen.yz, ink_b.yz, 0.45)), min(shine, 0.8));
         seen = shaded(seen, shade);
         // (On paper a press shows as a tint.)
         seen = laid(seen, u.sound.inks[0].xyz, light * 0.25 * clamp(hand.z, 0.0, 1.0));
-        seen = mix(seen, u.sound.inks[0].xyz, shapes.x);
-        seen = mix(seen, u.sound.inks[1].xyz, shapes.y);
+        seen = mix(seen, ink_a, shapes.x);
+        seen = mix(seen, ink_b, shapes.y);
+        seen = mix(seen, through, rip.hole);
         seen = mix(seen, plain, 0.9 * bare);
         // The main line. (Before its own colour it is a lighter one, or a darker, or it would drown in it.)
-        let line_ink = u.sound.inks[2];
+        let line_ink = vec4<f32>(hued(u.sound.inks[2].xyz, high, 0.7 * pushed), u.sound.inks[2].w);
         let above = clamp(seen.x + 0.24 - line_ink.x, 0.0, max(0.94 - line_ink.x, 0.0)) * (1.0 - line_ink.w);
         let below = clamp(line_ink.x - (seen.x - 0.24), 0.0, 0.30) * line_ink.w;
         let bright = vec3<f32>(line_ink.x + above - below, line_ink.yz * (1.0 - 1.9 * above));
