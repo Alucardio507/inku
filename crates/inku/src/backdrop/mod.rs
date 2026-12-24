@@ -1216,15 +1216,8 @@ mod tests {
     /// The shader builds and renders come back through the async readback, in colour.
     #[test]
     fn renders_and_reads_back() {
-        inku_gpu::initialize_async();
+        let Some(ctx) = inku_gpu::test_context() else { return };
         let started = std::time::Instant::now();
-        while !inku_gpu::initialization_finished() && started.elapsed().as_secs() < 20 {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        let Some(ctx) = inku_gpu::shared_context() else {
-            eprintln!("no GPU: skipping");
-            return;
-        };
         let mut gpu = Gpu::new(ctx).expect("pipeline builds");
         let red = oklab([255, 94, 91]);
         let mut u: Uniforms = bytemuck::Zeroable::zeroed();

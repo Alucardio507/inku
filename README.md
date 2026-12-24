@@ -75,7 +75,7 @@ scripts/release.sh 1.0.0    # an exact version
 
 The script bumps the version in `Cargo.toml`, commits, tags `vX.Y.Z` and pushes. The tag starts `.github/workflows/release.yml`, which:
 
-1. builds `.#unwrapped` (release profile: fat LTO, one codegen unit, stripped, `x86-64-v2`),
+1. builds `.#unwrapped` (the release profile),
 2. publishes a GitHub release with `inku-x86_64-linux.tar.gz`, and
 3. commits the new version and hash to `release.json` on `main`, so the flake installs that release.
 
@@ -85,6 +85,7 @@ After you update `flake.lock`, cut a release. The prebuilt binary is linked agai
 
 ```sh
 nix develop
-cargo run          # optimised dev build, with debug info
-cargo test
+cargo run               # optimised dev build
+scripts/dev.sh check    # lints and every test: prints only what is wrong
+scripts/dev.sh          # what else it does
 ```

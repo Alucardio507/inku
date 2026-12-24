@@ -7,13 +7,9 @@ use crate::GpuCanvas;
 pub fn test_canvas() -> Option<(GpuCanvas, std::sync::MutexGuard<'static, ()>)> {
     static GTK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let guard = GTK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    inku_gpu::initialize_async();
-    let started = std::time::Instant::now();
-    while !inku_gpu::initialization_finished() && started.elapsed().as_secs() < 20 {
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    inku_gpu::wait_until_ready();
     if !gtk4::is_initialized() && gtk4::init().is_err() {
-        eprintln!("no display: skipping");
+        inku_diag::skip_test("no display");
         return None;
     }
     match GpuCanvas::try_new() {
@@ -22,7 +18,7 @@ pub fn test_canvas() -> Option<(GpuCanvas, std::sync::MutexGuard<'static, ()>)> 
         Err(reason)
             if ["no GPU device", "no display", "cannot import", "cannot export"].iter().any(|r| reason.contains(r)) =>
         {
-            eprintln!("no GPU canvas on this machine ({reason}): skipping");
+            inku_diag::skip_test(&format!("no GPU canvas on this machine ({reason})"));
             None
         }
         Err(reason) => panic!("the GPU canvas failed to start: {reason}"),

@@ -3,7 +3,6 @@ name = "inku-fx"
 description = "Layer effects: blurs, colour adjustments, tone, dithering, sorting, distortions and more, run on the GPU (CPU kernels only for what the GPU does not do)"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]

@@ -137,7 +137,7 @@ fn undo_ripple_flashes_what_changed() {
 fn atlas_mips_match_the_read_back_gpu_filter() {
     let Some((mut canvas, _gtk)) = test_canvas() else { return };
     if !canvas.can_reduce(true) {
-        eprintln!("no atlas mip pass: skipping");
+        inku_diag::skip_test("no atlas mip pass");
         return;
     }
     let side = inku_doc::BUF as usize;
@@ -259,7 +259,7 @@ fn released_pages_leave_the_card() {
 fn hard_atlas_mips_match_the_cpu_centre_sample() {
     let Some((mut canvas, _gtk)) = test_canvas() else { return };
     if !canvas.can_reduce(false) {
-        eprintln!("no nearest atlas mip pass: skipping");
+        inku_diag::skip_test("no nearest atlas mip pass");
         return;
     }
     // Every texel different (a wrong offset shows), alpha over its whole range, premultiplied.
@@ -634,7 +634,7 @@ fn read_image_f16(context: &GpuContext, texture: &wgpu::Texture, width: u32, hei
 fn half_float_images_reach_gtk() {
     let Some((canvas, _gtk)) = test_canvas() else { return };
     if !SharedFormat::RGBA16F.importable(&canvas.display) {
-        eprintln!("GTK cannot import half-float dmabufs here: skipping");
+        inku_diag::skip_test("GTK cannot import half-float dmabufs here");
         return;
     }
     let device = &canvas.context.device;
@@ -710,7 +710,7 @@ fn frames_are_fenced_on_the_shared_image() {
     let Some((mut canvas, _gtk)) = test_canvas() else { return };
     if !canvas.fence.on() {
         assert!(!canvas.context.sync_fd || std::env::var("INKU_GPU_FENCE").is_ok_and(|v| v == "0"), "the device can fence but the canvas does not");
-        eprintln!("no sync_file semaphores here: frames are waited for on the CPU; skipping");
+        inku_diag::skip_test("no sync_file semaphores here: frames are waited for on the CPU");
         return;
     }
     let side = inku_doc::BUF as usize;

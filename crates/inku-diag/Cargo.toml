@@ -3,7 +3,6 @@ name = "inku-diag"
 description = "Diagnostics every crate reports to: the opt-in diagnostic log and the performance counters"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]

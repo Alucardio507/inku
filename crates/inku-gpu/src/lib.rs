@@ -124,6 +124,16 @@ pub fn wait_until_ready() -> bool {
     is_ready()
 }
 
+/// For tests that need the device: it, or None after saying that the test skips.
+pub fn test_context() -> Option<Arc<GpuContext>> {
+    wait_until_ready();
+    let context = shared_context();
+    if context.is_none() {
+        inku_diag::skip_test("no GPU device (a software adapter will do)");
+    }
+    context
+}
+
 /// Whether asynchronous GPU initialisation reached either a ready or failed terminal state.
 pub fn initialization_finished() -> bool {
     matches!(*state().lock().unwrap_or_else(|e| e.into_inner()), InitState::Ready | InitState::Failed)

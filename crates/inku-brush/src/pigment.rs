@@ -289,17 +289,7 @@ mod tests {
 
     #[test]
     fn the_gpu_mixes_paint_as_the_cpu_does() {
-        inku_gpu::initialize_async();
-        for _ in 0..100 {
-            if inku_gpu::initialization_finished() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        let Some(ctx) = inku_gpu::shared_context() else {
-            eprintln!("no compute device: skipping");
-            return;
-        };
+        let Some(ctx) = inku_gpu::test_context() else { return };
         // Random pairs of premultiplied colours (opaque, translucent, dark, light) and shares.
         let mut x = 0x9e37_79b9u32;
         let mut rnd = || {

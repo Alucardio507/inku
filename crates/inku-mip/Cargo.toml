@@ -3,7 +3,6 @@ name = "inku-mip"
 description = "Zoomed-out tile pictures: the Lanczos3 and nearest mip filters on the GPU, and their exact CPU reference"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]

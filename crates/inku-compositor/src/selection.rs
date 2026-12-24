@@ -565,12 +565,7 @@ mod tests {
     /// a failure would only show at run time, as the GSK overlay quietly coming back.
     #[test]
     fn the_overlay_shader_validates() {
-        inku_gpu::initialize_async();
-        let started = std::time::Instant::now();
-        while !inku_gpu::initialization_finished() && started.elapsed().as_secs() < 20 {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        let Some(context) = inku_gpu::shared_context() else { return }; // (no GPU here)
+        let Some(context) = inku_gpu::test_context() else { return };
         let device = &context.device;
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let _module = device.create_shader_module(wgpu::ShaderModuleDescriptor {

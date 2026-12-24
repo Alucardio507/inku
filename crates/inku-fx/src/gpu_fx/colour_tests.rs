@@ -35,11 +35,7 @@ fn swatches() -> Vec<u32> {
 /// there were none: with a device, every effect pipeline must build.
 #[test]
 fn the_effect_shaders_build_wherever_there_is_a_device() {
-    gpu::initialize_async();
-    let started = std::time::Instant::now();
-    while !gpu::initialization_finished() && started.elapsed().as_secs() < 20 {
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    gpu::wait_until_ready();
     if let Some(context) = gpu::shared_context() {
         assert!(pipelines(&context).is_some(), "an effect shader failed to build (see the [inku] warning)");
     }

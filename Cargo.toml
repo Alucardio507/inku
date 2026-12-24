@@ -6,8 +6,6 @@ resolver = "3"
 [workspace.package]
 version = "0.3.13"
 edition = "2024"
-# Minimum compiler and rustup toolchain are pinned to Rust 1.92.0; the Nix input still needs flake.lock for exact reproduction.
-rust-version = "1.92"
 publish = false
 
 # Every external dependency is named here once; a crate takes what it needs with
@@ -48,13 +46,14 @@ serde = { version = "1.0.230", features = ["derive"] }
 ron = "0.12.3"
 
 # Pixel loops are painfully slow unoptimised, and a drawing app you can't draw in is no use for
-# testing: optimise `cargo build` / `cargo run` too (it keeps debug info and overflow checks).
+# testing: optimise `cargo build` / `cargo run` too (it keeps overflow checks).
 [profile.dev]
 opt-level = 3
-# Incremental caches + an optimised dev profile + a changing dependency/CPU setup can leave the
-# cache stale and produce bogus "undefined reference ... precondition_check / drop_glue" link
-# errors. At opt-level 3 incremental saves little anyway.
-incremental = false
+# Rebuilds in seconds. (A stale cache once gave bogus "undefined reference" link errors:
+# `scripts/dev.sh check` clears it and tries again when it sees one.)
+incremental = true
+# Enough for file:line in backtraces; for a debugger's variables: CARGO_PROFILE_DEV_DEBUG=full.
+debug = "line-tables-only"
 
 [profile.release]
 opt-level = 3

@@ -7,14 +7,10 @@ use crate::Value;
 
 /// The shared GPU device, or None (no GPU on this machine: the tests skip).
 pub(crate) fn device_ready() -> bool {
-    gpu::initialize_async();
-    let started = std::time::Instant::now();
-    while !gpu::initialization_finished() && started.elapsed().as_secs() < 20 {
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    gpu::wait_until_ready();
     let ready = gpu::shared_context().is_some_and(|c| pipelines(&c).is_some());
     if !ready {
-        eprintln!("no GPU effects on this machine: skipping");
+        inku_diag::skip_test("no GPU effects on this machine");
     }
     ready
 }

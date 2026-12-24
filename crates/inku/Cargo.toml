@@ -3,7 +3,6 @@ name = "inku"
 description = "The app: the GTK window, canvas widget, dock, pickers and every flow (save, open, effects, benchmark)"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]

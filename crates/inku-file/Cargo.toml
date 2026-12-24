@@ -3,7 +3,6 @@ name = "inku-file"
 description = "The drawing as a file: lossless JPEG XL with its layers, saved so a crash or a full disk never leaves a bad file"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
