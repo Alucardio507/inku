@@ -1,0 +1,25 @@
+[package]
+name = "inku-backdrop"
+description = "The living background behind the canvas: its blobs and effects on the GPU, how it moves to the sound the computer plays, and its tuning"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+inku-audio = { path = "../inku-audio" }
+inku-compositor = { path = "../inku-compositor" }
+inku-diag = { path = "../inku-diag" }
+inku-doc = { path = "../inku-doc" }
+inku-fx = { path = "../inku-fx" }
+inku-gpu = { path = "../inku-gpu" }
+inku-settings = { path = "../inku-settings" }
+gtk4.workspace = true
+wgpu.workspace = true
+bytemuck.workspace = true
+pollster.workspace = true
+
+[dev-dependencies]
+inku-audio = { path = "../inku-audio", features = ["testing"] }
+
+[lints]
+workspace = true

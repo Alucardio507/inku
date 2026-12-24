@@ -802,13 +802,17 @@ pub fn shot_dirs(side: &Side) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Decodes a PNG, writes one (the app's: this crate reads no pictures itself).
+pub type LoadShot<'a> = dyn Fn(&Path) -> Result<Shot, String> + 'a;
+pub type SaveShot<'a> = dyn Fn(&Path, &Shot) -> Result<(), String> + 'a;
+
 /// Compares every screenshot both sides have. `load` decodes a PNG, `save` writes one.
 pub fn compare_shots(
     base: &Side,
     new: &Side,
     out_dir: &Path,
-    load: &dyn Fn(&Path) -> Result<Shot, String>,
-    save: &dyn Fn(&Path, &Shot) -> Result<(), String>,
+    load: &LoadShot,
+    save: &SaveShot,
 ) -> String {
     let (bdirs, ndirs) = (shot_dirs(base), shot_dirs(new));
     if bdirs.is_empty() || ndirs.is_empty() {
@@ -879,6 +883,46 @@ pub fn compare_shots(
         "shots: {total} compared, {same} identical on stable canvas pixels{}\n{out}",
         if few { " (under 4 runs a side: pixels that vary from run to run can still show up as a difference)" } else { "" }
     )
+}
+
+/// Compare result directories (or results.tsv files): `[base,] new`. Prints only what matters (context
+/// warnings, changes beyond noise, failures, screenshot differences); writes everything to
+/// `<new>/compare.tsv` and, given how to read and write pictures, their diffs to `<new>/diff/`.
+/// The exit code: 0, 1 if anything FAILED or got WORSE, 2 on bad input.
+pub fn run(sides: &[&str], pictures: Option<(&LoadShot, &SaveShot)>) -> u8 {
+    let (base, new) = match sides {
+        [new] => (None, *new),
+        [base, new] => (Some(*base), *new),
+        _ => {
+            eprintln!("inku bench: compare takes `new` or `base new` (directories or results.tsv files)");
+            return 2;
+        }
+    };
+    let load = |p: &str| Side::load(Path::new(p));
+    let (base, new) = match (base.map(load).transpose(), load(new)) {
+        (Ok(b), Ok(n)) => (b, n),
+        (Err(e), _) | (_, Err(e)) => {
+            eprintln!("inku bench: {e}");
+            return 2;
+        }
+    };
+    let out_dir = if new.path.is_dir() { new.path.clone() } else { new.path.parent().map_or_else(|| ".".into(), |p| p.to_path_buf()) };
+    let max_lines = std::env::var("INKU_BENCH_COMPARE_LINES").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
+    let lines = compare(base.as_ref(), &new);
+    let (mut short, full) = report(base.as_ref(), &new, &lines, max_lines);
+    if let (Some(b), Some((load, save))) = (&base, pictures) {
+        short.push_str(&compare_shots(b, &new, &out_dir.join("diff"), load, save));
+    }
+    let tsv = out_dir.join("compare.tsv");
+    match std::fs::write(&tsv, full) {
+        Ok(()) => {
+            let _ = writeln!(short, "all metrics: {}", tsv.display());
+        }
+        Err(e) => eprintln!("inku bench: could not write {}: {e}", tsv.display()),
+    }
+    print!("{short}");
+    let bad = lines.iter().any(|l| matches!(l.verdict, Verdict::Fail | Verdict::Worse)) || short.contains(" DIFFER ");
+    bad as u8
 }
 
 #[cfg(test)]

@@ -808,6 +808,8 @@ dependencies = [
  "gdk4-wayland",
  "gtk4",
  "inku-audio",
+ "inku-backdrop",
+ "inku-bench-stats",
  "inku-brush",
  "inku-compositor",
  "inku-core",
@@ -818,6 +820,7 @@ dependencies = [
  "inku-gpu",
  "inku-mip",
  "inku-render",
+ "inku-settings",
  "libc",
  "pollster",
  "rayon",
@@ -833,6 +836,28 @@ dependencies = [
  "inku-diag",
  "libc",
 ]
+
+[[package]]
+name = "inku-backdrop"
+version = "0.3.13"
+dependencies = [
+ "bytemuck",
+ "gtk4",
+ "inku-audio",
+ "inku-compositor",
+ "inku-diag",
+ "inku-doc",
+ "inku-fx",
+ "inku-gpu",
+ "inku-settings",
+ "pollster",
+ "rayon",
+ "wgpu",
+]
+
+[[package]]
+name = "inku-bench-stats"
+version = "0.3.13"
 
 [[package]]
 name = "inku-brush"
@@ -953,6 +978,16 @@ dependencies = [
  "inku-mip",
  "rustc-hash 2.1.3",
  "wgpu",
+]
+
+[[package]]
+name = "inku-settings"
+version = "0.3.13"
+dependencies = [
+ "glib",
+ "inku-brush",
+ "inku-diag",
+ "inku-file",
 ]
 
 [[package]]

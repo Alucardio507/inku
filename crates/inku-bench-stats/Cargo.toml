@@ -1,0 +1,11 @@
+[package]
+name = "inku-bench-stats"
+description = "Benchmark results as data: percentiles, comparing runs with a verdict per metric, picture diffs (`cargo run -p inku-bench-stats -- [base] new` compares the numbers)"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

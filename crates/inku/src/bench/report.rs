@@ -3,46 +3,12 @@
 
 use super::*;
 
-/// `INKU_BENCH_COMPARE=[base,]new`: compare result directories (or results.tsv files) and
-/// quit, without opening a window. Prints only what matters (context warnings, changes beyond
-/// noise, failures, screenshot differences); writes everything to `<new>/compare.tsv` and diff
-/// pictures to `<new>/diff/`. Exit code: 0, 1 if anything FAILED or got WORSE, 2 on bad input.
+/// `INKU_BENCH_COMPARE=[base,]new`: compare results and quit, without opening a window
+/// (`inku_bench_stats::run`, with the screenshots too).
 pub fn compare_from_env() -> Option<glib::ExitCode> {
     let spec = std::env::var("INKU_BENCH_COMPARE").ok().filter(|v| !v.trim().is_empty())?;
-    let parts: Vec<&str> = spec.split(',').map(str::trim).collect();
-    let (base, new) = match parts.as_slice() {
-        [new] => (None, *new),
-        [base, new] => (Some(*base), *new),
-        _ => {
-            eprintln!("inku bench: INKU_BENCH_COMPARE takes `new` or `base,new` (directories or results.tsv files)");
-            return Some(glib::ExitCode::from(2));
-        }
-    };
-    let load = |p: &str| stats::Side::load(std::path::Path::new(p));
-    let (base, new) = match (base.map(load).transpose(), load(new)) {
-        (Ok(b), Ok(n)) => (b, n),
-        (Err(e), _) | (_, Err(e)) => {
-            eprintln!("inku bench: {e}");
-            return Some(glib::ExitCode::from(2));
-        }
-    };
-    let out_dir = if new.path.is_dir() { new.path.clone() } else { new.path.parent().map_or_else(|| ".".into(), |p| p.to_path_buf()) };
-    let max_lines = std::env::var("INKU_BENCH_COMPARE_LINES").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
-    let lines = stats::compare(base.as_ref(), &new);
-    let (mut short, full) = stats::report(base.as_ref(), &new, &lines, max_lines);
-    if let Some(b) = &base {
-        short.push_str(&stats::compare_shots(b, &new, &out_dir.join("diff"), &load_png, &save_png));
-    }
-    let tsv = out_dir.join("compare.tsv");
-    match std::fs::write(&tsv, full) {
-        Ok(()) => {
-            let _ = writeln!(short, "all metrics: {}", tsv.display());
-        }
-        Err(e) => eprintln!("inku bench: could not write {}: {e}", tsv.display()),
-    }
-    print!("{short}");
-    let bad = lines.iter().any(|l| matches!(l.verdict, stats::Verdict::Fail | stats::Verdict::Worse)) || short.contains(" DIFFER ");
-    Some(if bad { glib::ExitCode::FAILURE } else { glib::ExitCode::SUCCESS })
+    let sides: Vec<&str> = spec.split(',').map(str::trim).collect();
+    Some(glib::ExitCode::from(stats::run(&sides, Some((&load_png, &save_png)))))
 }
 
 pub(super) fn load_png(path: &std::path::Path) -> Result<stats::Shot, String> {

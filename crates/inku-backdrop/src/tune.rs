@@ -11,22 +11,22 @@
 //! Another knob = a line in the table and its use. Effects and scenes have three in a row each, in the order of
 //! `turns::Extra` and `scenes::Scene` (`of_effect`, `of_scene`).
 
-use crate::settings_store::Store;
+use inku_settings::store::Store;
 use std::cell::{Cell, RefCell};
 use std::fmt::Write;
 use std::path::PathBuf;
 use std::time::Duration;
 
-pub(crate) struct Knob {
-    pub(crate) group: &'static str,
-    pub(crate) key: &'static str,
-    pub(crate) name: &'static str,
-    pub(crate) tip: &'static str,
-    pub(crate) default: f32,
-    pub(crate) from: f32,
-    pub(crate) to: f32,
+pub struct Knob {
+    pub group: &'static str,
+    pub key: &'static str,
+    pub name: &'static str,
+    pub tip: &'static str,
+    pub default: f32,
+    pub from: f32,
+    pub to: f32,
     /// Not a number but one of these (0 = the first).
-    pub(crate) choices: &'static [&'static str],
+    pub choices: &'static [&'static str],
 }
 
 const fn knob(key: &'static str, name: &'static str, default: f32, from: f32, to: f32, tip: &'static str) -> Knob {
@@ -47,9 +47,9 @@ macro_rules! knobs {
         #[derive(Clone, Copy, Debug, PartialEq)]
         #[repr(usize)]
         #[allow(dead_code)] // (some are only used by the shaders, by their key)
-        pub(crate) enum K { $($($id,)*)* }
+        pub enum K { $($($id,)*)* }
 
-        pub(crate) const KNOBS: &[Knob] = &[$($(Knob { group: $group, ..$knob },)*)*];
+        pub const KNOBS: &[Knob] = &[$($(Knob { group: $group, ..$knob },)*)*];
 
         #[cfg(test)]
         const IDS: &[&str] = &[$($(stringify!($id),)*)*];
@@ -351,7 +351,7 @@ const TITLE: &str = "inku music background tuning; only what differs from the de
 const SAVED_AFTER: Duration = Duration::from_millis(400);
 
 /// What a knob can go with (`Link`), as `Pulse` tells it each frame (`drive`), 0..1; the first is nothing.
-pub(crate) const FOLLOWS: [(&str, &str); 17] = [
+pub const FOLLOWS: [(&str, &str); 17] = [
     ("nothing", "Stays where it is set"),
     ("kick", "Jumps with each kick and sinks back"),
     ("snare", "Jumps with each snare"),
@@ -374,19 +374,19 @@ const NOTHING: Link = Link { by: 0, much: 0.0 };
 
 /// A knob that goes with what is heard: `by` is one of `FOLLOWS`, `much` how far that moves it (-1..1 of its whole range).
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Link {
-    pub(crate) by: usize,
-    pub(crate) much: f32,
+pub struct Link {
+    pub by: usize,
+    pub much: f32,
 }
 
 /// All that can be set by hand.
 #[derive(Clone, Copy, PartialEq)]
-pub(crate) struct Tuning {
+pub struct Tuning {
     values: [f32; MANY],
     links: [Link; MANY],
 }
 
-pub(crate) const DEFAULTS: Tuning = {
+pub const DEFAULTS: Tuning = {
     let mut all = [0.0; MANY];
     let mut i = 0;
     while i < MANY {
@@ -398,7 +398,7 @@ pub(crate) const DEFAULTS: Tuning = {
 
 /// A part of the picture that can be left out: its group in the table, the knobs that make it nothing when they are 0
 /// (none: the effects or scenes, by their amounts).
-pub(crate) const PARTS: [(&str, &[K]); 9] = [
+pub const PARTS: [(&str, &[K]); 9] = [
     ("Light in the air", &[K::AirRing, K::AirMids, K::AirVoice, K::AirCrest, K::AirDrop]),
     ("Movement", &[K::BendBass, K::BendKick, K::BendHeld, K::BendSnap, K::BendVoice, K::BendNear, K::BendSweep, K::Ripples, K::Figure]),
     ("Rings of hits", &[K::Rings]),
@@ -409,8 +409,8 @@ pub(crate) const PARTS: [(&str, &[K]); 9] = [
     ("Tears", &[]),
     ("Storm", &[K::Storm]),
 ];
-pub(crate) const SCENES: &str = "Scenes (shape of the glass)";
-pub(crate) const EFFECTS: &str = "Effects";
+pub const SCENES: &str = "Scenes (shape of the glass)";
+pub const EFFECTS: &str = "Effects";
 
 thread_local! {
     /// What counts now; what it is worked out from (what is set, or looked at, with what is left out); and what is set.
@@ -434,7 +434,7 @@ thread_local! {
 }
 
 impl K {
-    pub(crate) fn get(self) -> f32 {
+    pub fn get(self) -> f32 {
         get(self as usize)
     }
 }
@@ -472,8 +472,8 @@ pub(super) fn wgsl() -> String {
 }
 
 /// Read what was set earlier. (Not in a benchmark or a test: those have the defaults.)
-pub(crate) fn init() {
-    let path = crate::settings::data_dir().map(|dir| dir.join(FILE));
+pub fn init() {
+    let path = inku_settings::data_dir().map(|dir| dir.join(FILE));
     STORE.with(|s| *s.borrow_mut() = Some(Store::load(path, TITLE)));
     take();
 }
@@ -550,40 +550,40 @@ fn family(i: usize) -> impl Iterator<Item = usize> {
 }
 
 /// Is it an effect's or a scene's choice between auto, off and on?
-pub(crate) fn is_auto(i: usize) -> bool {
+pub fn is_auto(i: usize) -> bool {
     KNOBS[i].choices.len() == AUTO.len() && KNOBS[i].choices[2] == AUTO[2]
 }
 
 /// Show one effect or scene alone, whatever plays (None: as it is set). Nothing is stored.
-pub(crate) fn solo(i: Option<usize>) {
+pub fn solo(i: Option<usize>) {
     SOLO.set(i);
     show();
 }
 
 /// Leave out these of `PARTS` (a bit each). Nothing is stored.
-pub(crate) fn hide(parts: u32) {
+pub fn hide(parts: u32) {
     HIDDEN.set(parts);
     show();
 }
 
-pub(crate) fn hidden() -> u32 {
+pub fn hidden() -> u32 {
     HIDDEN.get()
 }
 
 /// As if this knob stood there, for a moment. Nothing is stored.
-pub(crate) fn peek(at: Option<(usize, f32)>) {
+pub fn peek(at: Option<(usize, f32)>) {
     PEEK.set(at);
     show();
 }
 
 /// Show this one for a while, with everything that is set kept.
-pub(crate) fn look_at(other: Option<Tuning>) {
+pub fn look_at(other: Option<Tuning>) {
     LOOK.set(other);
     show();
 }
 
 /// Everything as it is set, with nothing left out or only looked at.
-pub(crate) fn look_no_more() {
+pub fn look_no_more() {
     HIDDEN.set(0);
     SOLO.set(None);
     PEEK.set(None);
@@ -597,7 +597,7 @@ fn fitting(k: &Knob, v: f32) -> f32 {
 }
 
 /// Look at the file again. Returns whether it says anything else.
-pub(crate) fn reread() -> bool {
+pub fn reread() -> bool {
     let other = STORE.with(|s| s.borrow_mut().as_mut().is_some_and(Store::reread));
     if other {
         take();
@@ -606,30 +606,30 @@ pub(crate) fn reread() -> bool {
 }
 
 /// What is set, whatever is looked at.
-pub(crate) fn tuning() -> Tuning {
+pub fn tuning() -> Tuning {
     SET.get()
 }
 
-pub(crate) fn value(i: usize) -> f32 {
+pub fn value(i: usize) -> f32 {
     SET.with(|set| set.get().values[i])
 }
 
-pub(crate) fn link(i: usize) -> Link {
+pub fn link(i: usize) -> Link {
     SET.with(|set| set.get().links[i])
 }
 
 /// Where a knob that goes with the sound stands right now.
-pub(crate) fn standing(i: usize) -> f32 {
+pub fn standing(i: usize) -> f32 {
     get(i)
 }
 
-pub(crate) fn set(i: usize, v: f32) {
+pub fn set(i: usize, v: f32) {
     let mut all = SET.get();
     all.values[i] = v;
     set_all(&all);
 }
 
-pub(crate) fn set_link(i: usize, link: Link) {
+pub fn set_link(i: usize, link: Link) {
     let mut all = SET.get();
     all.links[i] = link;
     set_all(&all);
@@ -637,13 +637,13 @@ pub(crate) fn set_link(i: usize, link: Link) {
 
 impl Tuning {
     /// The same with these knobs as they are in `from`.
-    pub(crate) fn with(mut self, from: &Tuning, which: impl Fn(usize) -> bool) -> Tuning {
+    pub fn with(mut self, from: &Tuning, which: impl Fn(usize) -> bool) -> Tuning {
         (0..MANY).filter(|&i| which(i)).for_each(|i| (self.values[i], self.links[i]) = (from.values[i], from.links[i]));
         self
     }
 
     /// The same with these numbers moved at random by up to a quarter of their range. `chance`: 0..1.
-    pub(crate) fn shaken(mut self, which: impl Fn(usize) -> bool, mut chance: impl FnMut() -> f32) -> Tuning {
+    pub fn shaken(mut self, which: impl Fn(usize) -> bool, mut chance: impl FnMut() -> f32) -> Tuning {
         for (i, k) in KNOBS.iter().enumerate().filter(|(i, k)| k.choices.is_empty() && which(*i)) {
             self.values[i] = (self.values[i] + (chance() - 0.5) * 0.5 * (k.to - k.from)).clamp(k.from, k.to);
         }
@@ -666,7 +666,7 @@ impl Tuning {
 }
 
 /// Set all of it. Stored a moment later.
-pub(crate) fn set_all(all: &Tuning) {
+pub fn set_all(all: &Tuning) {
     let mut all = *all;
     for (v, k) in all.values.iter_mut().zip(KNOBS) {
         *v = fitting(k, *v);
@@ -697,21 +697,21 @@ pub(crate) fn set_all(all: &Tuning) {
 }
 
 /// Write what was changed now.
-pub(crate) fn flush() {
+pub fn flush() {
     SAVING.set(false);
     STORE.with(|s| s.borrow_mut().as_mut().map(Store::save));
 }
 
-pub(crate) fn changed(i: usize) -> bool {
+pub fn changed(i: usize) -> bool {
     value(i) != KNOBS[i].default || link(i).by > 0
 }
 
-pub(crate) fn path() -> Option<PathBuf> {
+pub fn path() -> Option<PathBuf> {
     STORE.with(|s| s.borrow().as_ref()?.path().map(PathBuf::from))
 }
 
 /// What is set as text, as in the file, with what was heard as it was copied.
-pub(crate) fn text() -> String {
+pub fn text() -> String {
     let mut out = format!("# inku {} music background tuning (default in brackets)\n", env!("CARGO_PKG_VERSION"));
     heard().text().lines().for_each(|line| _ = writeln!(out, "# {line}"));
     for (key, value) in tuning().lines() {
@@ -725,8 +725,8 @@ pub(crate) fn text() -> String {
 }
 
 /// A tuning from such a text; None if there is nothing of one in it.
-pub(crate) fn from_text(text: &str) -> Option<Tuning> {
-    let values = crate::settings_store::parse(text);
+pub fn from_text(text: &str) -> Option<Tuning> {
+    let values = inku_settings::store::parse(text);
     let known = |key: &str| KNOBS.iter().any(|k| k.key == key || follows(k) == key);
     // (A copy of the defaults has no lines but its first.)
     (values.keys().any(|key| known(key)) || text.contains("music background tuning")).then(|| read(|key| values.get(key).map(String::as_str)))
@@ -743,19 +743,19 @@ fn named(name: &str) -> Option<PathBuf> {
 }
 
 /// The tunings kept by name.
-pub(crate) fn kept() -> Vec<String> {
+pub fn kept() -> Vec<String> {
     let files = shelf().and_then(|dir| std::fs::read_dir(dir).ok()).into_iter().flatten().flatten();
     let mut names: Vec<String> = files.map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == "conf")).filter_map(|p| Some(p.file_stem()?.to_str()?.to_string())).collect();
     names.sort_by_key(|n| n.to_lowercase());
     names
 }
 
-pub(crate) fn load(name: &str) -> Option<Tuning> {
+pub fn load(name: &str) -> Option<Tuning> {
     from_text(&std::fs::read_to_string(named(name)?).ok()?)
 }
 
 /// Keep what is set under a name (in place of what had it).
-pub(crate) fn keep(name: &str) -> std::io::Result<()> {
+pub fn keep(name: &str) -> std::io::Result<()> {
     let path = named(name).ok_or(std::io::ErrorKind::InvalidInput)?;
     let lines: String = tuning().lines().iter().map(|(key, value)| format!("{key} = {value}\n")).collect();
     std::fs::create_dir_all(path.parent().ok_or(std::io::ErrorKind::InvalidInput)?)?;
@@ -765,13 +765,13 @@ pub(crate) fn keep(name: &str) -> std::io::Result<()> {
 }
 
 /// Put one in the desktop's trash.
-pub(crate) fn throw_away(name: &str) -> bool {
+pub fn throw_away(name: &str) -> bool {
     use gtk4::prelude::FileExt;
     named(name).is_some_and(|path| gtk4::gio::File::for_path(path).trash(gtk4::gio::Cancellable::NONE).is_ok())
 }
 
 /// A tear in the picture as soon as possible.
-pub(crate) fn tear_now() {
+pub fn tear_now() {
     TEAR.set(true);
 }
 
@@ -779,37 +779,37 @@ pub(super) fn tear_wanted() -> bool {
     TEAR.take()
 }
 
-pub(crate) fn watch(on: bool) {
+pub fn watch(on: bool) {
     WATCHED.set(on);
 }
 
-pub(crate) fn watched() -> bool {
+pub fn watched() -> bool {
     WATCHED.get()
 }
 
 /// What is heard now and what comes of it.
 #[derive(Clone, Default)]
-pub(crate) struct Heard {
+pub struct Heard {
     /// 0 = nothing is playing.
-    pub(crate) bpm: f32,
+    pub bpm: f32,
     /// By name, 0..1 (`LEVELS` says what each is).
-    pub(crate) levels: Vec<(&'static str, f32)>,
+    pub levels: Vec<(&'static str, f32)>,
     /// In the order of the table.
-    pub(crate) scenes: Vec<Player>,
-    pub(crate) effects: Vec<Player>,
+    pub scenes: Vec<Player>,
+    pub effects: Vec<Player>,
 }
 
 /// An effect or a scene: how much of it is seen, how well the music suits it (after its rarity), what it is doing.
 #[derive(Clone, Default)]
-pub(crate) struct Player {
-    pub(crate) name: String,
-    pub(crate) shown: f32,
-    pub(crate) suits: f32,
-    pub(crate) state: &'static str,
+pub struct Player {
+    pub name: String,
+    pub shown: f32,
+    pub suits: f32,
+    pub state: &'static str,
 }
 
 /// What the levels are, as the panel shows them.
-pub(crate) const LEVELS: [(&str, &str); 15] = [
+pub const LEVELS: [(&str, &str); 15] = [
     ("volume", "How loud it is"),
     ("energy", "From a drone to a storm. Most things grow with it"),
     ("calm", "How chill the song is: everything slower and softer"),
@@ -845,7 +845,7 @@ pub(super) fn tell(what: impl FnOnce() -> Heard) {
     }
 }
 
-pub(crate) fn heard() -> Heard {
+pub fn heard() -> Heard {
     HEARD.with_borrow(Heard::clone)
 }
 
@@ -861,7 +861,7 @@ mod tests {
         assert!(KNOBS.iter().all(|k| k.from < k.to && (k.from..=k.to).contains(&k.default) && !k.tip.is_empty()));
         // (Each is named somewhere in the code or the shaders.)
         let mut code = String::new();
-        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/backdrop");
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         for folder in [folder.clone(), folder.join("sound")] {
             for file in std::fs::read_dir(folder).unwrap().map(|f| f.unwrap().path()).filter(|f| f.is_file() && !f.ends_with("tune.rs")) {
                 code += &std::fs::read_to_string(file).unwrap();
@@ -877,10 +877,10 @@ mod tests {
 
     #[test]
     fn the_rows_are_in_the_order_of_effects_and_scenes() {
-        for (i, name) in crate::backdrop::sound::effects().into_iter().enumerate() {
+        for (i, name) in crate::sound::effects().into_iter().enumerate() {
             assert_eq!(KNOBS[K::EffectSpiral as usize + 3 * i].name, name);
         }
-        for (i, name) in crate::backdrop::sound::scenes().into_iter().enumerate() {
+        for (i, name) in crate::sound::scenes().into_iter().enumerate() {
             assert_eq!(KNOBS[K::SceneStream as usize + 3 * i].name, name);
         }
     }

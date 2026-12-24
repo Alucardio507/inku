@@ -9,7 +9,7 @@
 //!   INKU_BENCH=list                          (print every scenario and group with what it tests, quit)
 //!   INKU_BENCH=ui                            (UI probes: dock panels driven by script, screenshotted)
 //!   INKU_BENCH_PLAN=1                        (what would run and about how long, quit)
-//!   INKU_BENCH_COMPARE=[base,]new            (compare result dirs, no window; see bench_stats.rs)
+//!   INKU_BENCH_COMPARE=[base,]new            (compare result dirs, no window; see `inku-bench-stats`)
 //! An unknown scenario name exits 2 with a suggestion (never a silent normal start).
 //!
 //! Groups: `quick`, `full`, `io` (file save/open), `fx` (one effect's preview per scenario),
@@ -25,7 +25,7 @@
 //!
 //! Output. `INKU_BENCH_DIR=dir` puts everything in one place: `report.txt` (for people),
 //! `results.tsv` (every number, one per line, with the run's context and warnings as `#meta`;
-//! format in bench_stats.rs), `shots/`, and with `INKU_BENCH_FRAMES=1` `frames/<scenario>.tsv`
+//! format in `inku-bench-stats`), `shots/`, and with `INKU_BENCH_FRAMES=1` `frames/<scenario>.tsv`
 //! (every frame: time, interval, CPU and its parts, input). Without it: `INKU_BENCH_OUT` (default
 //! `~/.cache/inku/bench-<time>.txt`) with `.tsv` beside it. Both are rewritten after every scenario,
 //! so a crash or hang leaves what was measured. stdout gets the report, or with
@@ -93,7 +93,7 @@
 //! them), `drive` (each step's input), `report` (results, report, compare), `env` (the machine,
 //! paths, the context block).
 
-use crate::bench_stats as stats;
+use inku_bench_stats as stats;
 use crate::canvas::InkCanvas;
 use inku_brush::tool::Tool;
 use gtk4 as gtk;

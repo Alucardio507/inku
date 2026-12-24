@@ -80,9 +80,7 @@
 //!                   a short right-click opens the wheel. Moving off the canvas cancels the hold.
 
 mod app;
-mod backdrop;
 mod bench;
-mod bench_stats;
 mod brushmenu;
 mod canvas;
 mod color;
@@ -92,13 +90,13 @@ mod names;
 mod no_wheel;
 mod perf_hud;
 mod pointer_lock;
-mod settings;
-mod settings_store;
 mod theme;
 mod thumb;
 mod transform;
 
 use gtk4 as gtk;
+use inku_backdrop as backdrop;
+use inku_settings as settings;
 use inku_diag::log;
 use gtk::{gio, glib, prelude::*};
 

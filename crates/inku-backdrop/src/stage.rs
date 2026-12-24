@@ -16,7 +16,7 @@ use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 /// How much of what was heard can be had again (s).
-pub(crate) const AGAIN: f32 = 15.0;
+pub const AGAIN: f32 = 15.0;
 /// How long the picture runs on unseen before a song is shown: by then all that takes its time is there (s).
 const RUN_IN: f32 = 40.0;
 /// Unseen it goes in steps of this (s).
@@ -26,8 +26,8 @@ const STEP: f32 = 1.0 / 30.0;
 /// A hit by hand sounds this long (s).
 const RINGS: f32 = 0.45;
 /// How much the graph shows (s).
-pub(crate) const LATELY: f32 = 12.0;
-pub(crate) const VIEWS: [(&str, &str); 6] = [
+pub const LATELY: f32 = 12.0;
+pub const VIEWS: [(&str, &str); 6] = [
     ("Picture", "As it is"),
     ("Glass", "The sheet of glass: grey is flat, red and green lean sideways and down, blue is light held in it"),
     ("Light", "Light in the air: bass red, low mids green, voice and shafts blue"),
@@ -37,7 +37,7 @@ pub(crate) const VIEWS: [(&str, &str); 6] = [
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Plays {
+pub enum Plays {
     /// What the computer plays.
     Live,
     /// The last seconds of that.
@@ -48,7 +48,7 @@ pub(crate) enum Plays {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
-pub(crate) enum Hit {
+pub enum Hit {
     Kick,
     Snare,
     Hat,
@@ -58,7 +58,7 @@ pub(crate) enum Hit {
     Part,
 }
 
-pub(crate) const HITS: [(Hit, &str, &str); 6] = [
+pub const HITS: [(Hit, &str, &str); 6] = [
     (Hit::Kick, "Kick", "A hard kick"),
     (Hit::Snare, "Snare", "A hard snare"),
     (Hit::Hat, "Hat", "A hi-hat"),
@@ -91,24 +91,24 @@ struct Asked {
 
 /// How it goes, for the panel.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct Going {
+pub struct Going {
     /// The song is being worked out.
-    pub(crate) coming: bool,
+    pub coming: bool,
     /// Where in it, and how long it is (s; 0 = no end is known).
-    pub(crate) at: f32,
-    pub(crate) long: f32,
+    pub at: f32,
+    pub long: f32,
     /// How much of what was heard could be had again (s).
-    pub(crate) kept: f32,
+    pub kept: f32,
 }
 
 /// A moment of the graph.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Moment {
-    pub(crate) at: f32,
-    pub(crate) volume: f32,
-    pub(crate) energy: f32,
+pub struct Moment {
+    pub at: f32,
+    pub volume: f32,
+    pub energy: f32,
     /// A bit for each of `HITS`.
-    pub(crate) hits: u8,
+    pub hits: u8,
 }
 
 thread_local! {
@@ -124,57 +124,57 @@ fn want(change: impl FnOnce(&mut Wanted)) {
     WANTED.set(now);
 }
 
-pub(crate) fn play(plays: Plays) {
+pub fn play(plays: Plays) {
     want(|w| w.plays = plays);
 }
 
-pub(crate) fn plays() -> Plays {
+pub fn plays() -> Plays {
     WANTED.get().plays
 }
 
 /// How fast time goes, 1 = as it is.
-pub(crate) fn pace(pace: f32) {
+pub fn pace(pace: f32) {
     want(|w| w.pace = pace);
 }
 
-pub(crate) fn stop_time(stopped: bool) {
+pub fn stop_time(stopped: bool) {
     want(|w| w.stopped = stopped);
 }
 
-pub(crate) fn step() {
+pub fn step() {
     ASKED.with_borrow_mut(|a| a.step = true);
 }
 
 /// Run on by so long at once (not for what is live).
-pub(crate) fn skip(seconds: f32) {
+pub fn skip(seconds: f32) {
     ASKED.with_borrow_mut(|a| a.skip += seconds);
 }
 
 /// The song from its beginning, as if nothing had played before.
-pub(crate) fn begin_anew() {
+pub fn begin_anew() {
     ASKED.with_borrow_mut(|a| a.anew = true);
 }
 
-pub(crate) fn hit(hit: Hit) {
+pub fn hit(hit: Hit) {
     ASKED.with_borrow_mut(|a| a.hits.push(hit));
 }
 
 /// The last hit made by hand again with every beat.
-pub(crate) fn repeat(on: bool) {
+pub fn repeat(on: bool) {
     want(|w| w.repeat = on);
 }
 
 /// Hold one of `tune::LEVELS` there, whatever plays; None = as it is heard.
-pub(crate) fn hold(level: usize, at: Option<f32>) {
+pub fn hold(level: usize, at: Option<f32>) {
     want(|w| w.held[level] = at);
 }
 
-pub(crate) fn held(level: usize) -> Option<f32> {
+pub fn held(level: usize) -> Option<f32> {
     WANTED.with(|w| w.get().held[level])
 }
 
 /// Which of `VIEWS` is shown.
-pub(crate) fn look(view: usize) {
+pub fn look(view: usize) {
     want(|w| w.view = view);
 }
 
@@ -182,17 +182,17 @@ pub(super) fn view() -> f32 {
     WANTED.get().view as f32
 }
 
-pub(crate) fn going() -> Going {
+pub fn going() -> Going {
     GOING.get()
 }
 
 /// What was heard lately, oldest first.
-pub(crate) fn lately<T>(with: impl FnOnce(&VecDeque<Moment>) -> T) -> T {
+pub fn lately<T>(with: impl FnOnce(&VecDeque<Moment>) -> T) -> T {
     LATE.with_borrow(with)
 }
 
 /// Everything as it is without a bench.
-pub(crate) fn leave() {
+pub fn leave() {
     WANTED.set(PLAIN);
     ASKED.set(Asked::default());
     LATE.with_borrow_mut(VecDeque::clear);

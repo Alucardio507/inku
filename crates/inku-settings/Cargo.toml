@@ -1,0 +1,15 @@
+[package]
+name = "inku-settings"
+description = "The user's preferences: each declared once (its key, its default), kept in a plain text file that several open inkus share"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+inku-brush = { path = "../inku-brush" }
+inku-file = { path = "../inku-file" }
+inku-diag = { path = "../inku-diag" }
+glib.workspace = true
+
+[lints]
+workspace = true

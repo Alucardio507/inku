@@ -6,6 +6,9 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+inku-backdrop = { path = "../inku-backdrop" }
+inku-settings = { path = "../inku-settings" }
+inku-bench-stats = { path = "../inku-bench-stats" }
 inku-render = { path = "../inku-render" }
 inku-compositor = { path = "../inku-compositor" }
 inku-fx = { path = "../inku-fx" }
@@ -20,8 +23,6 @@ inku-diag = { path = "../inku-diag" }
 gtk4.workspace = true
 rayon.workspace = true
 wgpu.workspace = true
-bytemuck.workspace = true
-pollster.workspace = true
 gdk4-wayland.workspace = true
 wayland-client.workspace = true
 libc.workspace = true

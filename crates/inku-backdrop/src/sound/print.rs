@@ -12,7 +12,7 @@ use inku_audio::Sound;
 /// The letters, from none to dense: for most music, for bright and for a machine's.
 const LETTERS: [&str; 3] = [" .:+*i%#8@", " .,;i1tLG8", " ..0101010"];
 /// Which ways a rip may go (of half the canvas).
-pub(in crate::backdrop) const WAYS: [[f32; 2]; 8] = [[1.0, -0.55], [-1.0, 0.45], [0.5, 1.0], [-0.6, -1.0], [-1.0, -0.6], [1.0, 0.5], [0.6, -1.0], [-0.45, 1.0]];
+pub(crate) const WAYS: [[f32; 2]; 8] = [[1.0, -0.55], [-1.0, 0.45], [0.5, 1.0], [-0.6, -1.0], [-1.0, -0.6], [1.0, 0.5], [0.6, -1.0], [-0.45, 1.0]];
 
 #[derive(Clone)]
 pub(super) struct Print {

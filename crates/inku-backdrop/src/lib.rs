@@ -26,8 +26,8 @@
 
 mod passes;
 mod sound;
-pub(crate) mod stage;
-pub(crate) mod tune;
+pub mod stage;
+pub mod tune;
 mod wake;
 
 use inku_doc::LayerStack;
@@ -107,24 +107,31 @@ struct Uniforms {
     sound: sound::Heard,
 }
 
+/// What the background is made of (OKLab): its ground, the ink for all that is set, and a second one for `lit` where the first has no colour.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Source {
+    pub ground: [f32; 3],
+    pub inks: [[f32; 3]; 2],
+}
+
 /// Where the canvas is on screen, for its glow.
-pub(crate) struct Placement {
+pub struct Placement {
     /// Widget size (logical px).
-    pub(crate) size: (f32, f32),
+    pub size: (f32, f32),
     /// The screen's own pixels per logical one.
-    pub(crate) scale: f64,
+    pub scale: f64,
     /// Screen -> canvas: canvas = (m0 x + m2 y + t0, m1 x + m3 y + t1).
-    pub(crate) to_canvas: ([f32; 4], [f32; 2]),
+    pub to_canvas: ([f32; 4], [f32; 2]),
     /// Screen px per canvas px.
-    pub(crate) zoom: f32,
-    pub(crate) canvas: (f32, f32),
+    pub zoom: f32,
+    pub canvas: (f32, f32),
     /// Corner radius (screen px).
-    pub(crate) radius: f32,
+    pub radius: f32,
     /// The pointer (screen px), unless it is away: it stirs what is under it, and more while pressed.
-    pub(crate) pointer: Option<(f32, f32)>,
-    pub(crate) pressed: bool,
+    pub pointer: Option<(f32, f32)>,
+    pub pressed: bool,
     /// Presses on the picture so far (`wake::Pointer`).
-    pub(crate) presses: u32,
+    pub presses: u32,
 }
 
 const IDLE: u8 = 0;
@@ -446,7 +453,7 @@ struct Look {
 }
 
 /// The background's state, owned by the canvas.
-pub(crate) struct Backdrop {
+pub struct Backdrop {
     gpu: Option<Gpu>,
     /// The GPU path failed for good: stay flat.
     broken: bool,
@@ -474,7 +481,7 @@ pub(crate) struct Backdrop {
 }
 
 impl Backdrop {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         let lab = DEFAULT_PALETTE.map(|c| oklab([(c >> 16) as u8, (c >> 8) as u8, c as u8]));
         let goal = blob_colours(&Palette { colours: lab, weights: [0.2; 5] });
         Backdrop {
@@ -515,8 +522,8 @@ impl Backdrop {
     }
 
     /// Is it on (the canvas then redraws every frame while the window is active)?
-    pub(crate) fn running(&self) -> bool {
-        !self.broken && crate::settings::living_backdrop()
+    pub fn running(&self) -> bool {
+        !self.broken && inku_settings::living_backdrop()
     }
 
     /// Called once per canvas frame, `now_us` being the frame clock's time. `busy`: a stroke or
@@ -527,7 +534,7 @@ impl Backdrop {
     /// one submit, each for the frame time the display's rhythm predicts, and shown one per frame:
     /// a submit and its fence cost far more CPU than the drawing itself. Anything that changes
     /// the picture other than time throws them away, and then each frame is drawn as it comes.
-    pub(crate) fn step(&mut self, now_us: i64, place: &Placement, busy: bool, doc: &LayerStack) {
+    pub fn step(&mut self, now_us: i64, place: &Placement, busy: bool, doc: &LayerStack) {
         if !self.running() {
             self.shown = None;
             self.ahead.clear();
@@ -575,7 +582,7 @@ impl Backdrop {
         let lagging = self.gpu.as_ref().is_some_and(|g| g.shared.is_none());
         let live = self.ear.hear(now_us, &self.anim.pulse);
         self.anim.cover = self.ear.cover();
-        self.anim.cover_first = crate::settings::cover_colours_first();
+        self.anim.cover_first = inku_settings::cover_colours_first();
         let (goes, sound) = self.stage.frame(dt, &live, &mut self.anim.pulse);
         self.anim.pulse.named(if self.stage.made() { 0 } else { self.ear.song() });
         let look = self.anim.advance((dt, goes), place, lagging, &sound, busy);
@@ -640,7 +647,7 @@ impl Backdrop {
 
     /// Called every frame of the display, drawn or not: lets go of what only a background being
     /// drawn needs.
-    pub(crate) fn rest(&mut self, now_us: i64) {
+    pub fn rest(&mut self, now_us: i64) {
         if self.running() {
             self.ear.rest(now_us);
         } else {
@@ -650,7 +657,7 @@ impl Backdrop {
 
     /// Called once the canvas has drawn its frame, before GTK draws it: the pictures handed out in
     /// `step` go to the GPU now if no canvas frame took them along.
-    pub(crate) fn flush(&mut self) {
+    pub fn flush(&mut self) {
         let Some(shared) = self.gpu.as_mut().and_then(|g| g.shared.as_mut()) else { return };
         if let Err(why) = shared.fence.flush_rider() {
             inku_diag::log::warn(format!("living background: {why}; flat backdrop from now on"));
@@ -664,22 +671,22 @@ impl Backdrop {
     /// The way-back light's colours, themed on the background: (at the source, further out) as
     /// sRGB 0..1, 0 = a light .. 1 = a shadow, and the background's mean lightness (OKLab).
     /// None while the background is off.
-    pub(crate) fn hint_colours(&self) -> Option<([f32; 3], [f32; 3], f32, f32)> {
+    pub fn hint_colours(&self) -> Option<([f32; 3], [f32; 3], f32, f32)> {
         (self.running() && self.shown.is_some()).then_some(self.hint)
     }
 
     /// The colours the interface takes over (`crate::theme`). None while the background is off.
-    pub(crate) fn theme(&self) -> Option<crate::theme::Source> {
+    pub fn theme(&self) -> Option<crate::Source> {
         (self.running() && self.shown.is_some()).then(|| self.anim.pulse.theme())
     }
 
     /// The picture to stretch over the whole widget (linear filter), if the background is on.
-    pub(crate) fn texture(&self) -> Option<&gdk::Texture> {
+    pub fn texture(&self) -> Option<&gdk::Texture> {
         self.shown.as_ref()
     }
 
     /// Draws the background over `rect`; false if it is off.
-    pub(crate) fn append(&self, snap: &gtk4::Snapshot, rect: &gtk4::graphene::Rect) -> bool {
+    pub fn append(&self, snap: &gtk4::Snapshot, rect: &gtk4::graphene::Rect) -> bool {
         let Some(tex) = self.texture() else { return false };
         snap.append_scaled_texture(tex, gtk4::gsk::ScalingFilter::Linear, rect);
         true
@@ -916,7 +923,7 @@ fn unlin(c: f32) -> f32 {
     if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
 }
 
-pub(crate) fn oklab(rgb: [u8; 3]) -> [f32; 3] {
+pub fn oklab(rgb: [u8; 3]) -> [f32; 3] {
     let [r, g, b] = rgb.map(|c| lin(c as f32 / 255.0));
     let l = (0.412_221_47 * r + 0.536_332_55 * g + 0.051_445_99 * b).cbrt();
     let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b).cbrt();
@@ -929,7 +936,7 @@ pub(crate) fn oklab(rgb: [u8; 3]) -> [f32; 3] {
 }
 
 /// OKLab -> linear sRGB (may be out of 0..1).
-pub(crate) fn linear_of([l, a, b]: [f32; 3]) -> [f32; 3] {
+pub fn linear_of([l, a, b]: [f32; 3]) -> [f32; 3] {
     let l_ = (l + 0.396_337_78 * a + 0.215_803_76 * b).powi(3);
     let m_ = (l - 0.105_561_346 * a - 0.063_854_17 * b).powi(3);
     let s_ = (l - 0.089_484_18 * a - 1.291_485_5 * b).powi(3);
@@ -941,7 +948,7 @@ pub(crate) fn linear_of([l, a, b]: [f32; 3]) -> [f32; 3] {
 }
 
 /// OKLab -> sRGB-encoded 0..1 (clamped).
-pub(crate) fn srgb_of(lab: [f32; 3]) -> [f32; 3] {
+pub fn srgb_of(lab: [f32; 3]) -> [f32; 3] {
     linear_of(lab).map(unlin)
 }
 
@@ -1188,6 +1195,12 @@ fn harmonise([l, a, b]: [f32; 3], (ha, hb): (f32, f32)) -> [f32; 3] {
 /// How much of a tint a grey of lightness `l` takes: near-whites little, or they look dyed.
 fn tint_share(l: f32) -> f32 {
     1.0 - 0.7 * smoothstep(0.6, 0.92, l)
+}
+
+impl Default for Backdrop {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[cfg(test)]

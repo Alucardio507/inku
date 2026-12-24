@@ -1,9 +1,11 @@
 //! Small user preferences for inku, each declared once: its key, its default, how it is read and written (`Setting`).
-//! Kept in `$XDG_CONFIG_HOME/inku`, or `~/.config/inku` (`settings_store`: a plain text file, only what differs from
+//! Kept in `$XDG_CONFIG_HOME/inku`, or `~/.config/inku` (`store`: a plain text file, only what differs from
 //! the defaults, written soon after a change). A value that cannot be read or is out of range counts as the default.
-//! The music background's tuning has a file of its own (`backdrop::tune`).
+//! The music background's tuning has a file of its own (`inku_backdrop::tune`).
 
-use crate::settings_store::Store;
+pub mod store;
+
+use store::Store;
 use inku_brush::preset::BrushPreset;
 use inku_brush::tool::{self, Settings, Tool};
 use std::cell::{Cell, RefCell};
@@ -60,7 +62,7 @@ switches! {
     living_backdrop, set_living_backdrop = "app.living_backdrop", true;
     /// The living background goes on moving while another window has the focus (it costs some GPU and CPU time all the while).
     animate_unfocused, set_animate_unfocused = "app.animate_unfocused", false;
-    /// The living background moves to what the computer plays (see backdrop/sound.rs).
+    /// The living background moves to what the computer plays (see `inku_backdrop`).
     react_to_sound, set_react_to_sound = "app.react_to_sound", false;
     /// The background's colours while it moves to sound: the song's cover before the drawing (off: the other way round).
     cover_colours_first, set_cover_colours_first = "app.cover_colours_first", false;
@@ -74,7 +76,7 @@ thread_local! {
 
 /// Where the app keeps what the user made besides drawings (the brush library):
 /// `$XDG_DATA_HOME/inku`, else `~/.local/share/inku` (`%APPDATA%\inku` on Windows).
-pub(crate) fn data_dir() -> Option<PathBuf> {
+pub fn data_dir() -> Option<PathBuf> {
     user_dir("XDG_DATA_HOME", ".local/share")
 }
 
@@ -104,7 +106,7 @@ fn schedule_save() {
         g.set(next);
         next
     });
-    gtk4::glib::timeout_add_local_once(Duration::from_millis(350), move || {
+    glib::timeout_add_local_once(Duration::from_millis(350), move || {
         if SAVE_GENERATION.with(|g| g.get() == generation) {
             flush();
         }

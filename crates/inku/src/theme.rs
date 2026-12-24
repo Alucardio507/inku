@@ -8,7 +8,7 @@
 //! ground its opposite, so that text on them reads better, not worse. Text that matters less is `dim`, a solid colour
 //! that still reads: never make text faint with an opacity. A window without the focus looks the same (`keep_colours`). Without the living background: dark grey and blue.
 
-use crate::backdrop::{linear_of, oklab, srgb_of};
+use crate::backdrop::{Source, linear_of, oklab, srgb_of};
 use gtk4 as gtk;
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
@@ -16,13 +16,6 @@ use std::cell::{Cell, RefCell};
 
 type Lab = [f32; 3];
 pub(crate) type Rgb = (f32, f32, f32);
-
-/// What the background is made of (OKLab): its ground, the ink for all that is set, and a second one for `lit` where the first has no colour.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Source {
-    pub(crate) ground: Lab,
-    pub(crate) inks: [Lab; 2],
-}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Theme {

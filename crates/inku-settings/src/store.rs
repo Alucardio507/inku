@@ -11,9 +11,9 @@ use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
-pub(crate) type Values = BTreeMap<String, String>;
+pub type Values = BTreeMap<String, String>;
 
-pub(crate) struct Store {
+pub struct Store {
     path: Option<PathBuf>,
     /// The first line of the file, after `# `.
     title: &'static str,
@@ -24,26 +24,26 @@ pub(crate) struct Store {
 
 impl Store {
     /// `path`: None = in memory only.
-    pub(crate) fn load(path: Option<PathBuf>, title: &'static str) -> Store {
+    pub fn load(path: Option<PathBuf>, title: &'static str) -> Store {
         let values = path.as_deref().and_then(read).as_deref().map(parse).unwrap_or_default();
         Store { path, title, values, changed: BTreeSet::new() }
     }
 
-    pub(crate) fn path(&self) -> Option<&Path> {
+    pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
     }
 
-    pub(crate) fn get(&self, key: &str) -> Option<&str> {
+    pub fn get(&self, key: &str) -> Option<&str> {
         self.values.get(key).map(String::as_str)
     }
 
     #[cfg(test)]
-    pub(crate) fn values(&self) -> &Values {
+    pub fn values(&self) -> &Values {
         &self.values
     }
 
     /// Add or change a value, or remove it when `None`. Returns true only for a real change.
-    pub(crate) fn set(&mut self, key: &str, value: Option<String>) -> bool {
+    pub fn set(&mut self, key: &str, value: Option<String>) -> bool {
         // (One line a value: nothing else could be read back.)
         let value = value.filter(|v| !v.trim().is_empty() && !v.contains(['\n', '\r']));
         if self.values.get(key) == value.as_ref() {
@@ -59,7 +59,7 @@ impl Store {
 
     /// Take over what the file says now, if someone else wrote it. Returns whether anything is different. (Not while something
     /// changed here has yet to be written.)
-    pub(crate) fn reread(&mut self) -> bool {
+    pub fn reread(&mut self) -> bool {
         let Some(path) = self.path.as_deref().filter(|_| self.changed.is_empty()) else { return false };
         let new = read(path).as_deref().map(parse).unwrap_or_default();
         let other = new != self.values;
@@ -85,7 +85,7 @@ impl Store {
     }
 
     /// Write what was changed. With nothing left that differs from the defaults the file goes.
-    pub(crate) fn save(&mut self) {
+    pub fn save(&mut self) {
         let Some(path) = self.path.as_deref().filter(|_| !self.changed.is_empty()) else { return };
         match self.write(path) {
             Ok(()) => self.changed.clear(),
@@ -144,7 +144,7 @@ fn read(path: &Path) -> Option<String> {
 }
 
 /// The values in a text (`# ...` lines and what cannot be read are left out).
-pub(crate) fn parse(contents: &str) -> Values {
+pub fn parse(contents: &str) -> Values {
     let lines = contents.lines().map(str::trim).filter(|line| !line.starts_with('#'));
     let pairs = lines.filter_map(|line| line.split_once('=')).map(|(key, value)| (key.trim(), value.trim()));
     pairs.filter(|(key, value)| !key.is_empty() && !value.is_empty() && *key != "format_version").map(|(key, value)| (key.to_string(), value.to_string())).collect()

@@ -146,7 +146,7 @@ fn wanted() -> Option<Source> {
     if *DEMO {
         return Some(Source::Demo);
     }
-    crate::settings::react_to_sound().then(|| crate::settings::sound_source().map_or(Source::Auto, Source::Output))
+    inku_settings::react_to_sound().then(|| inku_settings::sound_source().map_or(Source::Auto, Source::Output))
 }
 
 /// The sound in the shader's uniforms (sound.wgsl; keep in step with `Heard` there). All 0: no sound.
@@ -637,7 +637,7 @@ impl Pulse {
     }
 
     /// The ground and the inks as the interface has them (`crate::theme`).
-    pub(super) fn theme(&self) -> crate::theme::Source {
+    pub(super) fn theme(&self) -> crate::Source {
         self.colours.theme()
     }
 

@@ -17,7 +17,7 @@ hook=; [ -n "$GIT_INDEX_FILE" ] && [ -z "$check" ] && hook=1
 
 files() { # a crate's folder
   (cd "$1/src" && find . -name '*.rs' | sed 's|^\./||' | sort | while read -r f; do
-    d=$(sed -n '/^\/\/!/!q; s|^//! \{0,1\}||; /^$/q; p' "$f" | tr '\n' ' ' | sed 's/[.:] .*//; s/ *$//')
+    d=$(sed -n '/^\/\/!/!q; s|^//! \{0,1\}||; /^$/q; p' "$f" | tr '\n' ' ' | sed 's/\. .*//; s/[ .]*$//' | cut -c1-170)
     n=$(wc -l < "$f" | tr -d ' '); n=$(( (n + 25) / 50 * 50 )); [ "$n" -gt 0 ] || n=50
     printf '%s ~%sL %s\n' "$f" "$n" "${d:-(NO //! HEADER: add one)}"
   done)

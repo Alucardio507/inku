@@ -154,10 +154,10 @@ impl Colours {
     }
 
     /// For the interface: the ground, no darker or lighter than the background can be, and the first two inks.
-    pub(super) fn theme(&self) -> crate::theme::Source {
+    pub(super) fn theme(&self) -> crate::Source {
         let mut ground = self.now.ground;
         ground[0] = ground[0].clamp(super::super::L_FLOOR, super::super::L_CAP);
-        crate::theme::Source { ground, inks: [self.now.inks[0], self.now.inks[1]] }
+        crate::Source { ground, inks: [self.now.inks[0], self.now.inks[1]] }
     }
 
     /// How far the background is one flat colour, 0..1.
