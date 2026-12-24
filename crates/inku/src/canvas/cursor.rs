@@ -666,22 +666,6 @@ impl InkCanvas {
         }
     }
 
-    /// The wheel's button arms a one-shot colour picker. While armed, clicking the canvas takes
-    /// the colour under it; on the canvas, holding right-click also temporarily arms the picker.
-    pub fn toggle_picking(&self) {
-        {
-            let mut st = self.imp().state.borrow_mut();
-            if st.mode != Mode::Idle || st.transform.is_some() {
-                return;
-            }
-            st.picking = !st.picking;
-            st.right_picking = false;
-        }
-        self.refresh_cursor();
-        self.queue_draw();
-        self.notify_tool_changed();
-    }
-
     /// The pointer is over a panel floating on the canvas (the dock), at canvas widget point
     /// (x, y): the brush cursor stays hidden, but its place follows, so it comes back exactly
     /// under the pointer instead of flashing at where it was last seen on the canvas.

@@ -2,6 +2,7 @@
 //! when the chord changes, whether it is played in hits or in long tones, how wide it is, whether
 //! it swells, when it holds its breath, and when it goes insane.
 
+use crate::ease;
 use crate::Sound;
 use crate::analysis::FLOOR;
 
@@ -50,10 +51,6 @@ pub(crate) struct Mood {
     /// Energy of what both sides share and of what they do not.
     mid: f32,
     side: f32,
-}
-
-fn ease(now: &mut f32, goal: f32, dt: f32, tau: f32) {
-    *now += (goal - *now) * (1.0 - (-dt / tau).exp());
 }
 
 /// How alike two sets of notes are, -1..1, whatever their loudness.

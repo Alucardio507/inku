@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 inku-audio = { path = "../inku-audio" }
 inku-compositor = { path = "../inku-compositor" }
+inku-core = { path = "../inku-core" }
 inku-diag = { path = "../inku-diag" }
 inku-doc = { path = "../inku-doc" }
 inku-fx = { path = "../inku-fx" }

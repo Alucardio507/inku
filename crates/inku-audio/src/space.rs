@@ -2,6 +2,7 @@
 //! ring on after they were struck (reverb), whether they come back as an echo and after how long,
 //! how near it all seems.
 
+use crate::ease;
 use crate::analysis::{FLOOR, RATE};
 use crate::fft::Fft;
 use crate::{BANDS, Sound, ramp};
@@ -31,10 +32,6 @@ struct Fall {
     low: f32,
     from: f32,
     lasted: f32,
-}
-
-fn ease(now: &mut f32, goal: f32, dt: f32, tau: f32) {
-    *now += (goal - *now) * (1.0 - (-dt / tau).exp());
 }
 
 impl Space {

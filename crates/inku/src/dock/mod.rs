@@ -367,13 +367,6 @@ impl Dock {
         self.inner.ui.paper.set_colour(crate::settings::paper_colour());
     }
 
-    /// Move the dock to another window edge. (No setting uses this yet.)
-    #[allow(dead_code)]
-    pub fn set_edge(&self, edge: Edge) {
-        self.inner.edge.set(edge);
-        self.root.queue_allocate();
-    }
-
     /// Before the window goes: the wheel panel comes out of the overlay.
     pub fn teardown(&self) {
         self.inner.colors.teardown();

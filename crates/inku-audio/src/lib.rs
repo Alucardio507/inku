@@ -25,6 +25,11 @@ pub use capture::Listener;
 pub use outputs::{Output, outputs};
 pub use take::{Counts, MADE, Take, set_bands};
 
+/// `now` on its way to `goal`: most of it within `tau` seconds, however long a step `dt` is.
+pub fn ease(now: &mut f32, goal: f32, dt: f32, tau: f32) {
+    *now += (goal - *now) * (1.0 - (-dt / tau).exp());
+}
+
 /// 0 below `from`, 1 above `to`, straight between.
 pub(crate) fn ramp(from: f32, to: f32, x: f32) -> f32 {
     ((x - from) / (to - from)).clamp(0.0, 1.0)

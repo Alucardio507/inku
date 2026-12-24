@@ -12,11 +12,7 @@
 use super::scenes::SCENES;
 use super::temper::Temper;
 use super::super::tune::K;
-use inku_audio::Sound;
-
-fn ease(now: &mut f32, goal: f32, dt: f32, tau: f32) {
-    *now += (goal - *now) * (1.0 - (-dt / tau).exp());
-}
+use inku_audio::{Sound, ease};
 
 /// What a song is known by: how bright, how hard its hits, how rough, how much goes on, its key (two).
 type Traits = [f32; 6];

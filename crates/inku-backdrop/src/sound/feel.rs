@@ -1,11 +1,7 @@
 //! The mood of the background: what changes over seconds and minutes rather than with each hit.
 //! `Feel` eases how the music feels (`inku_audio`'s notes, mode, breath) into light and pace.
 
-use inku_audio::Sound;
-
-fn ease(now: &mut f32, goal: f32, dt: f32, tau: f32) {
-    *now += (goal - *now) * (1.0 - (-dt / tau).exp());
-}
+use inku_audio::{Sound, ease};
 
 #[derive(Clone)]
 pub(super) struct Feel {

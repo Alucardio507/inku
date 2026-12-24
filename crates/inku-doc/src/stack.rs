@@ -110,13 +110,20 @@ impl DerefMut for LayerStack {
     fn deref_mut(&mut self) -> &mut Self::Target { self.active_doc_mut() }
 }
 
+impl Layer {
+    fn new(id: u64, name: &str, doc: Doc) -> Layer {
+        Layer { id, name: name.into(), visible: true, opacity: 1.0, locked: false, doc }
+    }
+}
+
 impl LayerStack {
-    pub fn new(w: i32, h: i32) -> Self {
+    /// These layers, never edited yet.
+    fn of(w: i32, h: i32, layers: Vec<Layer>, active: usize) -> Self {
         LayerStack {
-            layers: vec![Layer { id: 1, name: "Layer 1".into(), visible: true, opacity: 1.0, locked: false, doc: Doc::new(w, h) }],
-            active: 0,
+            next_id: layers.len() as u64 + 1,
+            layers,
+            active,
             picked: Vec::new(),
-            next_id: 2,
             revision: 1,
             document_id: next_document_id(),
             empty: Doc::new(w, h),
@@ -128,24 +135,14 @@ impl LayerStack {
         }
     }
 
+    pub fn new(w: i32, h: i32) -> Self {
+        Self::of(w, h, vec![Layer::new(1, "Layer 1", Doc::new(w, h))], 0)
+    }
+
     /// What a new drawing starts as: "Background", filled with the `paper` colour, with an empty
     /// "Layer 1" above it selected, so the first strokes go on the drawing layer and not on the paper.
     pub fn with_paper(w: i32, h: i32, paper: (u8, u8, u8)) -> Self {
-        let layer = |id: u64, name: &str, doc: Doc| Layer { id, name: name.into(), visible: true, opacity: 1.0, locked: false, doc };
-        LayerStack {
-            layers: vec![layer(1, "Background", Doc::paper(w, h, paper)), layer(2, "Layer 1", Doc::new(w, h))],
-            active: 1,
-            picked: Vec::new(),
-            next_id: 3,
-            revision: 1,
-            document_id: next_document_id(),
-            empty: Doc::new(w, h),
-            history: Vec::new(),
-            future: Vec::new(),
-            last_changed: None,
-            canvas_shift: None,
-            open_edit: None,
-        }
+        Self::of(w, h, vec![Layer::new(1, "Background", Doc::paper(w, h, paper)), Layer::new(2, "Layer 1", Doc::new(w, h))], 1)
     }
 
     /// A drawing as opened from a file: its layers as they were saved.
@@ -167,22 +164,8 @@ impl LayerStack {
                 }
             })
             .collect();
-        let next_id = layers.len() as u64 + 1;
         let active = data.active.min(layers.len().saturating_sub(1));
-        LayerStack {
-            layers,
-            active,
-            picked: Vec::new(),
-            next_id,
-            revision: 1,
-            document_id: next_document_id(),
-            empty: Doc::new(w, h),
-            history: Vec::new(),
-            future: Vec::new(),
-            last_changed: None,
-            canvas_shift: None,
-            open_edit: None,
-        }
+        Self::of(w, h, layers, active)
     }
 
     pub(super) fn active_doc(&self) -> &Doc {

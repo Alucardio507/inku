@@ -107,26 +107,26 @@ impl InkCanvas {
         self.notify_tool_changed();
     }
 
+    /// A change of which layers are selected (`change`: whether anything did), when nothing is
+    /// half done on the canvas.
+    fn change_selected(&self, change: impl FnOnce(&mut inku_doc::LayerStack) -> bool) {
+        {
+            let mut st = self.state();
+            if st.mode != Mode::Idle || st.transform.is_some() || !change(&mut st.doc) {
+                return;
+            }
+            st.sel_cache = None; // selections are stored per layer
+            st.picking = false;
+        }
+        self.refresh_cursor();
+        self.queue_draw();
+        self.notify_changed(); // (the layer's name is in the title)
+        self.notify_tool_changed();
+    }
+
     pub fn select_layer(&self, index: usize) {
         inku_diag::actions::did("select a layer");
-        let changed = {
-            let mut st = self.state();
-            if st.mode != Mode::Idle || st.transform.is_some() {
-                false
-            } else if st.doc.select_layer(index) {
-                st.sel_cache = None; // selections are stored per layer
-                st.picking = false;
-                true
-            } else {
-                false
-            }
-        };
-        if changed {
-            self.refresh_cursor();
-            self.queue_draw();
-            self.notify_changed(); // (the layer's name is in the title)
-            self.notify_tool_changed();
-        }
+        self.change_selected(|doc| doc.select_layer(index));
     }
 
     /// How many layers the layer list's operations on the row at `index` act on (see `LayerStack::targets`).
@@ -137,46 +137,12 @@ impl InkCanvas {
     /// Ctrl+click on a layer row: pick it too, or let it go (`range`, Shift+click: pick the run
     /// from the selected layer to it). See `LayerStack::pick_layer`.
     pub fn pick_layer(&self, index: usize, range: bool) {
-        let changed = {
-            let mut st = self.state();
-            if st.mode != Mode::Idle || st.transform.is_some() {
-                false
-            } else if if range { st.doc.pick_range(index) } else { st.doc.pick_layer(index) } {
-                st.sel_cache = None; // selections are stored per layer
-                st.picking = false;
-                true
-            } else {
-                false
-            }
-        };
-        if changed {
-            self.refresh_cursor();
-            self.queue_draw();
-            self.notify_changed();
-            self.notify_tool_changed();
-        }
+        self.change_selected(|doc| if range { doc.pick_range(index) } else { doc.pick_layer(index) });
     }
 
     /// Select a layer without letting the other picked layers go (`LayerStack::focus_layer`).
     pub fn focus_layer(&self, index: usize) {
-        let changed = {
-            let mut st = self.state();
-            if st.mode != Mode::Idle || st.transform.is_some() {
-                false
-            } else if st.doc.focus_layer(index) {
-                st.sel_cache = None; // selections are stored per layer
-                st.picking = false;
-                true
-            } else {
-                false
-            }
-        };
-        if changed {
-            self.refresh_cursor();
-            self.queue_draw();
-            self.notify_changed();
-            self.notify_tool_changed();
-        }
+        self.change_selected(|doc| doc.focus_layer(index));
     }
 
     /// Show or hide a layer, or every picked layer if it is picked.

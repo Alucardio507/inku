@@ -8,7 +8,7 @@
 //! (`TOGETHER`) and its drawing.
 
 use super::super::tune::{self, K};
-use inku_audio::Sound;
+use inku_audio::{Sound, ease};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(usize)]
@@ -36,10 +36,6 @@ const TOGETHER: [(Scene, Scene); 6] =
 const FIRST: f32 = 2.5;
 /// By then it is known better, and it chooses once more as if there were none (s).
 const KNOWN: f32 = 14.0;
-
-fn ease(now: &mut f32, goal: f32, dt: f32, tau: f32) {
-    *now += (goal - *now) * (1.0 - (-dt / tau).exp());
-}
 
 #[derive(Clone)]
 pub(super) struct Scenes {

@@ -843,6 +843,7 @@ dependencies = [
  "gtk4",
  "inku-audio",
  "inku-compositor",
+ "inku-core",
  "inku-diag",
  "inku-doc",
  "inku-fx",

@@ -197,13 +197,11 @@ mod tests {
     use super::*;
 
     fn lin(s: u8) -> f32 {
-        let c = s as f32 / 255.0;
-        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        inku_core::color_math::srgb_to_linear_f32(s as f32 / 255.0)
     }
 
     fn srgb(v: f32) -> f32 {
-        let c = v.clamp(0.0, 1.0);
-        255.0 * if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
+        255.0 * inku_core::color_math::linear_to_srgb_f32(v.clamp(0.0, 1.0))
     }
 
     /// Half and half of two sRGB colours, as sRGB.
