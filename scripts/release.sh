@@ -25,7 +25,7 @@ git rev-parse -q --verify "refs/tags/v$new" >/dev/null && { echo "v$new already 
 
 sed -i "0,/^version = \".*\"$/s//version = \"$new\"/" Cargo.toml
 # (Every crate of the workspace: they share the version.)
-sed -i '/^name = "inku\(-[a-z]*\)\?"$/{n;s/^version = .*/version = "'"$new"'"/}' Cargo.lock
+sed -i '/^name = "inku[a-z-]*"$/{n;s/^version = .*/version = "'"$new"'"/}' Cargo.lock
 git commit -qm "Release v$new" Cargo.toml Cargo.lock
 git tag "v$new"
 git push -q --atomic origin main "v$new"

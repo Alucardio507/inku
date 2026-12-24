@@ -11,6 +11,7 @@
 # In AGENTS.md itself: a line per crate (its folder, `description`, the inku crates it uses, "gtk" if it
 # depends on GTK), so the file every session reads stays small.
 set -e
+export LC_ALL=C.UTF-8 # (the same order on every machine)
 cd "$(git rev-parse --show-toplevel 2>/dev/null || { cd "$(dirname "$0")/.." && pwd; })"
 check=; [ "$1" = --check ] && check=1
 hook=; [ -n "$GIT_INDEX_FILE" ] && [ -z "$check" ] && hook=1

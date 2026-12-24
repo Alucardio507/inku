@@ -12,7 +12,10 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 usage() { sed -n '4,/^# Exit/p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
-if ! command -v cargo >/dev/null && [[ "${1:-}" =~ ^(check|try)$ ]]; then exec nix develop -c "$0" "$@"; fi
+# (A cargo of the machine's own is not enough: GTK, libjxl and the right Rust are in the Nix shell.)
+if [[ "${1:-}" =~ ^(check|try)$ ]] && command -v nix >/dev/null && { [ -z "${IN_NIX_SHELL:-}" ] || ! command -v cargo >/dev/null; }; then
+  exec nix develop -c "$0" "$@"
+fi
 
 out=target/check # the last check's output, one file per step
 bad=0
@@ -47,11 +50,11 @@ check() {
   if ! build $out/build.txt test --no-run --message-format=json-render-diagnostics "${crates[@]}"; then
     fail "build ($out/build.txt)"; grep -v '^{' $out/build.txt | grep -E '^error' -A12 | head -60; exit 1
   fi
-  # Every crate's tests at once, each from its own folder (as cargo runs them).
+  # Every crate's tests at once, each from its own folder (as cargo runs them). (Appended: a crate may have two programs.)
   local names=() pids=() i exe dir name
   while read -r dir exe; do
     name=$(basename "$dir"); names+=("$name")
-    (cd "$dir" && INKU_TEST_STRICT=$strict "$exe" >"$OLDPWD/$out/$name.txt" 2>&1) & pids+=($!)
+    (cd "$dir" && INKU_TEST_STRICT=$strict "$exe" >>"$OLDPWD/$out/$name.txt" 2>&1) & pids+=($!)
   done < <(sed -n 's|^{"reason":"compiler-artifact".*"manifest_path":"\([^"]*\)/Cargo.toml".*"executable":"\([^"]*\)".*|\1 \2|p' $out/build.txt | sort -u)
   build $out/clippy.txt clippy --all-targets "${crates[@]}" -- -D warnings ||
     { fail "clippy ($out/clippy.txt)"; grep -E '^(error|warning)' -A8 $out/clippy.txt | head -60; }
@@ -65,10 +68,10 @@ check() {
 
   local passed skipped
   passed=$(cat $out/*.txt | sed -n 's/^test result: .* \([0-9]*\) passed.*/\1/p' | awk '{n += $1} END {print n + 0}')
-  skipped=$(cat $out/*.txt | grep '^SKIPPED ' | cut -d' ' -f2 | sort -u | wc -l)
+  skipped=$(cat $out/*.txt | grep -a '^SKIPPED ' | cut -d' ' -f2 | sort -u | wc -l)
   if [ "$skipped" -gt 0 ]; then
     echo "SKIPPED $skipped tests did not test anything here:"
-    cat $out/*.txt | grep '^SKIPPED ' | sort -u | sed 's/^SKIPPED [^ ]*: //' | sort | uniq -c
+    cat $out/*.txt | grep -a '^SKIPPED ' | sort -u | sed 's/^SKIPPED [^ ]*: //' | sort | uniq -c
   fi
   [ $bad = 0 ] && echo "ok: clippy clean, $((passed - skipped)) tests passed, $skipped skipped, in $((SECONDS - started)) s ($out/)"
   exit $bad

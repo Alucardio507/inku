@@ -31,7 +31,6 @@ Every hand-written line must change what an agent does; keep each short. No note
 
 ## Crates (auto-generated from their `Cargo.toml`, do not edit)
 <!-- map:start -->
-- **inku** (gtk): The app: the GTK window, canvas widget, dock, pickers and every flow (save, open, effects, benchmark). Uses inku-audio, inku-backdrop, inku-bench-stats, inku-brush, inku-compositor, inku-core, inku-diag, inku-doc, inku-file, inku-fx, inku-gpu, inku-mip, inku-render, inku-settings
 - **inku-audio**: What the computer is playing, as numbers a picture can follow: listening to an audio output (PipeWire) and its loudness by pitch, beats and stereo balance. Uses inku-diag
 - **inku-backdrop** (gtk): The living background behind the canvas: its blobs and effects on the GPU, how it moves to the sound the computer plays, and its tuning. Uses inku-audio, inku-compositor, inku-core, inku-diag, inku-doc, inku-fx, inku-gpu, inku-settings
 - **inku-bench-stats**: Benchmark results as data: percentiles, comparing runs with a verdict per metric, picture diffs (`cargo run -p inku-bench-stats -- [base] new` compares the numbers)
@@ -46,4 +45,5 @@ Every hand-written line must change what an agent does; keep each short. No note
 - **inku-mip**: Zoomed-out tile pictures: the Lanczos3 and nearest mip filters on the GPU, and their exact CPU reference. Uses inku-core, inku-diag, inku-doc, inku-gpu
 - **inku-render** (gtk): The tile cache between the document and the screen: which tiles and zoom levels each frame wants, built off the main thread, kept on the GPU canvas or as GDK textures. Uses inku-brush, inku-compositor, inku-core, inku-diag, inku-doc, inku-gpu, inku-mip
 - **inku-settings**: The user's preferences: each declared once (its key, its default), kept in a plain text file that several open inkus share. Uses inku-brush, inku-diag, inku-file
+- **inku** (gtk): The app: the GTK window, canvas widget, dock, pickers and every flow (save, open, effects, benchmark). Uses inku-audio, inku-backdrop, inku-bench-stats, inku-brush, inku-compositor, inku-core, inku-diag, inku-doc, inku-file, inku-fx, inku-gpu, inku-mip, inku-render, inku-settings
 <!-- map:end -->
