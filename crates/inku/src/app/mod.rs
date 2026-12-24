@@ -314,6 +314,7 @@ pub(crate) fn build_ui(gtk_app: &gtk::Application) {
     watch_gpu(&app);
     // ---- frame statistics (title bar) ----
     if perf::enabled() {
+        time_the_rest();
         // Count every frame GTK paints, on the frame clock's own time.
         let frames = canvas.frames();
         window.connect_realize(move |w| {
@@ -820,6 +821,20 @@ fn wire_closing(app: &Rc<App>) {
         log::shutdown();
         glib::Propagation::Proceed
     });
+}
+
+/// Time how long the main loop waits for something to do (`perf::ui_rested`).
+fn time_the_rest() {
+    use glib::ffi;
+    unsafe extern "C" fn poll(fds: *mut ffi::GPollFD, count: std::ffi::c_uint, timeout: std::ffi::c_int) -> std::ffi::c_int {
+        let from = Instant::now();
+        // SAFETY: GLib's own arguments, handed on to the function it calls by default.
+        let ready = unsafe { ffi::g_poll(fds, count, timeout) };
+        perf::ui_rested(from.elapsed());
+        ready
+    }
+    // SAFETY: the default context, before its loop polls again; `poll` keeps `g_poll`'s contract.
+    unsafe { ffi::g_main_context_set_poll_func(ffi::g_main_context_default(), Some(poll)) };
 }
 
 /// Send GTK / GDK / GSK / GLib warnings and criticals (the `Gsk-WARNING: Clipping is broken`

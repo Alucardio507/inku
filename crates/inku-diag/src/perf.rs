@@ -161,6 +161,11 @@ impl Frames {
     }
 }
 
+/// The UI thread had nothing to do for this long: what tells a stall from a pause.
+pub fn ui_rested(time: std::time::Duration) {
+    UI_REST_US.fetch_add(time.as_micros() as u64, Relaxed);
+}
+
 /// Log a slow frame under what took most of it, with all that is known of it.
 fn slow_frame(gap_ms: f64, draw_ms: f64, before: &Totals) {
     if !crate::log::enabled() {
@@ -169,15 +174,18 @@ fn slow_frame(gap_ms: f64, draw_ms: f64, before: &Totals) {
     let now = totals();
     let ms = |now: u64, before: u64| now.saturating_sub(before) as f64 / 1000.0;
     let input_ms = ms(now.input_total_us, before.input_total_us);
-    let label = if draw_ms.max(input_ms) < gap_ms * 0.4 {
-        "slow frame (> 50 ms between paints), mostly NOT in canvas drawing or pen input: GTK, other work on the UI thread, or the desktop"
+    let rest_ms = ms(now.ui_rest_us, before.ui_rest_us);
+    let label = if rest_ms > gap_ms * 0.6 {
+        "gap between frames (> 50 ms) with the UI thread at rest: nothing asked for a frame, or the desktop held it back (a hitch only if something was moving)"
+    } else if draw_ms.max(input_ms) < gap_ms * 0.4 {
+        "slow frame (> 50 ms between paints), mostly other work on the UI thread (not canvas drawing, not pen input: GTK, panels, layers, files)"
     } else if draw_ms >= input_ms {
         "slow frame (> 50 ms between paints), mostly canvas drawing"
     } else {
         "slow frame (> 50 ms between paints), mostly pen input (the stroke engine)"
     };
     let why = format!(
-        "canvas drawing {draw_ms:.0} ms (waiting for the GPU {:.0}), pen input {input_ms:.0} ms, brush waits {:.0} ms, {} tiles uploaded, {} zoomed-out tiles built in {:.0} ms, last action: {}",
+        "UI thread at rest {rest_ms:.0} ms, canvas drawing {draw_ms:.0} ms (waiting for the GPU {:.0}), pen input {input_ms:.0} ms, brush waits {:.0} ms, {} tiles uploaded, {} zoomed-out tiles built in {:.0} ms, last action: {}",
         ms(now.composite_wait_us, before.composite_wait_us),
         ms(now.gpu_wait_us, before.gpu_wait_us),
         now.gpu_tile_uploads.saturating_sub(before.gpu_tile_uploads) + now.tex_uploads.saturating_sub(before.tex_uploads),
@@ -288,6 +296,7 @@ static INPUT_US: AtomicU64 = AtomicU64::new(0);
 static INPUT_TOTAL_US: AtomicU64 = AtomicU64::new(0);
 static INPUT_PEAK_US: AtomicU64 = AtomicU64::new(0);
 static INPUT_EVENTS: AtomicU64 = AtomicU64::new(0);
+static UI_REST_US: AtomicU64 = AtomicU64::new(0);
 /// Canvas frames composited on the GPU, and the time spent waiting for them to finish.
 static COMPOSITES: AtomicU64 = AtomicU64::new(0);
 static COMPOSITE_WAIT_US: AtomicU64 = AtomicU64::new(0);
@@ -455,6 +464,8 @@ pub struct Totals {
     pub input_us: u64,
     pub input_total_us: u64,
     pub input_events: u64,
+    /// The UI thread waiting for something to do.
+    pub ui_rest_us: u64,
     pub composites: u64,
     pub composite_wait_us: u64,
     pub hole_frames: u64,
@@ -484,6 +495,7 @@ pub fn totals() -> Totals {
         input_us: INPUT_US.load(Relaxed),
         input_total_us: INPUT_TOTAL_US.load(Relaxed),
         input_events: INPUT_EVENTS.load(Relaxed),
+        ui_rest_us: UI_REST_US.load(Relaxed),
         composites: COMPOSITES.load(Relaxed),
         composite_wait_us: COMPOSITE_WAIT_US.load(Relaxed),
         hole_frames: HOLE_FRAMES.load(Relaxed),
