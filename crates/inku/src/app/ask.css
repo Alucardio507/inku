@@ -64,3 +64,5 @@
 .ink-ask button.ink-size-paper:hover { background-color: alpha(@inku_well, 0.12); }
 /* Under a sheet (a card inside the window): the canvas and the dock, dimmed. */
 .ink-ask-scrim { background-color: alpha(black, 0.32); }
+.ink-ask textview.ink-report-words text { background: none; }
+.ink-ask textview.ink-report-words { color: @inku_text; caret-color: @inku_text; background-color: alpha(@inku_well, 0.10); padding: 8px; border-radius: 8px; }

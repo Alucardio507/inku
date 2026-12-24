@@ -135,6 +135,11 @@ pub fn init_defaults() {
     SAVE_GENERATION.with(|g| g.set(g.get().wrapping_add(1)));
 }
 
+/// What differs from the defaults, for a problem report: a line each, without the folders.
+pub fn for_report() -> String {
+    with_store(|s| s.values().iter().filter(|(key, _)| !key.contains("folder")).map(|(key, value)| format!("{key} = {value}\n")).collect())
+}
+
 /// Flush a pending write (also called when the main window closes).
 pub fn flush() {
     with_store(Store::save);

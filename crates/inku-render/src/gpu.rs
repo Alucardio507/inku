@@ -56,9 +56,7 @@ impl TileTextureCache {
     /// (`gpu_apply_brush`); if not, strokes show through the readback as before.
     /// `INKU_GPU_STROKES=0` switches the direct path off (strokes then show after the readback).
     pub fn gpu_takes_strokes(&self) -> bool {
-        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let enabled = *ENABLED.get_or_init(|| !matches!(std::env::var("INKU_GPU_STROKES").as_deref(), Ok("0") | Ok("off") | Ok("false")));
-        enabled && self.gpu.as_ref().is_some_and(|g| g.can_scatter())
+        inku_diag::flags::GPU_STROKES.on() && self.gpu.as_ref().is_some_and(|g| g.can_scatter())
     }
 
     /// Whether a group's picture at `key` merges the running stroke's layer where the stroke

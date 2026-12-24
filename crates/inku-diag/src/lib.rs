@@ -1,8 +1,9 @@
 //! Diagnostics every crate reports to: the diagnostic log (`log`, written for another AI or
-//! a human to read), what the user did last (`actions`) and the performance counters behind the title bar readout and the overlay
+//! a human to read), what the user did last (`actions`), the switches to find a fault with (`flags`) and the performance counters behind the title bar readout and the overlay
 //! (`perf`). No GTK: the app installs the GLib capture and the memory-trim timers itself.
 
 pub mod actions;
+pub mod flags;
 pub mod log;
 pub mod perf;
 

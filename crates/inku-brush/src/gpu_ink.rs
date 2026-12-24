@@ -43,7 +43,7 @@ use std::{
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::readback::{async_readback_enabled, Collect, Dirty, Readbacks};
+use crate::readback::{Collect, Dirty, Readbacks};
 use inku_gpu::{make_buffer, GpuContext};
 use inku_gpu::util::{compute_pipeline, storage_entry, uniform_entry};
 use inku_core::raster::IRect;
@@ -757,13 +757,13 @@ impl GpuBrushEngine {
 
         self.last = Some((*style, seed));
         let bytes: u64 = chunks.iter().map(chunk_size).map(|(w, h)| 4 * w as u64 * h as u64).sum();
-        let results = if !async_readback_enabled() || self.dirty.direct(bytes) { Results::Direct } else { Results::Held };
+        let results = if !inku_diag::flags::ASYNC_READBACK.on() || self.dirty.direct(bytes) { Results::Direct } else { Results::Held };
         for group in groups(chunks, MAX_GPU_PIXELS, MAX_CHUNKS_PER_SUBMIT) {
             self.submit_group(group, origin, style, seed, results)?;
         }
         // Read back if the budget allows and pick up whatever has finished meanwhile; only a
         // full pipeline makes this wait.
-        let mode = if async_readback_enabled() { Collect::Throttle } else { Collect::All };
+        let mode = if inku_diag::flags::ASYNC_READBACK.on() { Collect::Throttle } else { Collect::All };
         self.collect(mode, visit)
     }
 

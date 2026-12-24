@@ -3,8 +3,9 @@
 # else; the full output goes to files whose place is named. Works in and outside `nix develop`.
 #   scripts/dev.sh check [crate..]   clippy, AGENTS.md and the tests (all crates, or only those named)
 #        --strict                    a test that had to skip (no GPU, no display) counts as failed
-#   scripts/dev.sh try [secs] [K=V..]  the app itself, out of sight, with settings and a cache of its own:
+#   scripts/dev.sh try [secs] [K=V..] [key:F12 | key:ctrl+z | text:words ..]   the app itself, out of sight, with settings and a cache of its own:
 #                                    a picture of its window (target/try/window.png) and its log
+#   scripts/dev.sh report [n]        the newest problem report the user saved (n: the nth newest)
 #   scripts/dev.sh log [n]           the newest log of the user's own runs (n: the nth newest)
 #   scripts/dev.sh clean [--yes]     show what the build caches take, ask, then delete them
 # Exit: 0 all well, 1 something is wrong, 2 bad usage.
@@ -74,9 +75,10 @@ check() {
 }
 
 try() {
-  local secs=6 home=$PWD/target/try grim a envs=()
+  local secs=6 home=$PWD/target/try grim a envs=() keys=()
   for a in "$@"; do
     case $a in
+      key:* | text:*) keys+=("$a") ;;
       *=*) envs+=("$a") ;;
       *[!0-9]* | '') usage ;;
       *) secs=$a ;;
@@ -90,10 +92,29 @@ try() {
   env "${headless_env[@]}" GDK_BACKEND=wayland XDG_CONFIG_HOME="$home/config" XDG_CACHE_HOME="$home/cache" XDG_DATA_HOME="$home/data" \
     "${envs[@]}" target/debug/inku >"$home/output.txt" 2>&1 &
   local app=$! code
+  if [ ${#keys[@]} -gt 0 ]; then
+    local wtype mods m
+    wtype=$(command -v wtype || echo "$(nix build --no-link --print-out-paths nixpkgs#wtype 2>/dev/null | tail -1)/bin/wtype")
+    sleep 3
+    for a in "${keys[@]}"; do
+      if [[ $a = text:* ]]; then mods=("${a#text:}")
+      else
+        mods=(); a=${a#key:}
+        while [[ $a = *+* ]]; do m=${a%%+*}; a=${a#*+}; mods+=(-M "$m"); done
+        mods+=(-k "$a")
+      fi
+      env "${headless_env[@]}" "$wtype" -s 250 "${mods[@]}"; sleep 0.5 # (at once, the first key is lost)
+    done
+  fi
   sleep "$secs"
   grim=$(command -v grim || echo "$(nix build --no-link --print-out-paths nixpkgs#grim 2>/dev/null | tail -1)/bin/grim")
   [ -x "$grim" ] && env "${headless_env[@]}" "$grim" "$home/window.png"
-  if kill "$app" 2>/dev/null; then echo "ran $secs s"; wait "$app" 2>/dev/null
+  # (Closed as a user would, so its log is whole; killed if it asks something first.)
+  if kill -0 "$app" 2>/dev/null; then
+    "${headless_msg[@]}" kill >/dev/null 2>&1
+    for _ in $(seq 20); do kill -0 "$app" 2>/dev/null || break; sleep 0.1; done
+    kill "$app" 2>/dev/null
+    echo "ran $secs s"; wait "$app" 2>/dev/null
   else wait "$app"; code=$?; echo "FAIL it ended by itself, exit $code"; bad=1; fi
   echo "== terminal"; head -40 "$home/output.txt"
   echo "== log"; cat "$home"/cache/inku/inku-*.log 2>/dev/null | cut -c1-600
@@ -106,6 +127,13 @@ log() {
   file=$(ls -t "$dir"/inku-*.log 2>/dev/null | sed -n "${1:-1}p")
   [ -n "$file" ] || { echo "no log in $dir: no run had a problem (Settings > Diagnostic log keeps one of every run)"; exit 1; }
   echo "$file"; cut -c1-1000 "$file"
+}
+
+report() {
+  local dir=${XDG_DATA_HOME:-$HOME/.local/share}/inku/reports folder
+  folder=$(ls -td "$dir"/*/ 2>/dev/null | sed -n "${1:-1}p")
+  [ -n "$folder" ] || { echo "no report in $dir (the user saves one with Settings > Report a problem, or F12)"; exit 1; }
+  ls -d "$folder"*; echo; cat "$folder/report.md"
 }
 
 clean() {
@@ -121,6 +149,6 @@ clean() {
 }
 
 case "${1:-}" in
-  check | try | log | clean) cmd=$1; shift; "$cmd" "$@" ;;
+  check | try | log | report | clean) cmd=$1; shift; "$cmd" "$@" ;;
   *) usage ;;
 esac

@@ -37,6 +37,7 @@ use std::time::Duration;
 mod layout;
 mod panel;
 mod layers;
+mod debug;
 mod sound;
 mod bench;
 mod tuning;
@@ -113,6 +114,7 @@ struct Inner {
     settings_changed: RefCell<Option<Rc<dyn Fn()>>>,
     /// Settings > New canvas size was clicked: the app shows the size card.
     canvas_size_request: RefCell<Option<Rc<dyn Fn()>>>,
+    report_request: RefCell<Option<Rc<dyn Fn()>>>,
     /// One row per layer, kept for the layer's whole life and updated in place.
     layer_rows: Rc<RefCell<Vec<LayerRow>>>,
     /// The row being dragged, if any.
@@ -172,6 +174,7 @@ struct Widgets {
     performance_overlay: gtk::Switch,
     version_title: gtk::Switch,
     diagnostic_log: gtk::Switch,
+    report: gtk::Button,
     focus_hover: gtk::Switch,
     /// The window's shape at launch: one chip per `settings::WINDOW_RATIOS`.
     window_ratio: Vec<gtk::ToggleButton>,
@@ -248,6 +251,7 @@ impl Dock {
             pen_seen: Cell::new(0),
             settings_changed: RefCell::new(None),
             canvas_size_request: RefCell::new(None),
+            report_request: RefCell::new(None),
             layer_rows: Rc::new(RefCell::new(Vec::new())),
             layer_drag: Rc::new(RefCell::new(None)),
             layer_ticking: Rc::new(Cell::new(false)),
@@ -344,6 +348,11 @@ impl Dock {
     /// Notify the application when one of the user-facing settings switches changes.
     pub fn connect_settings_changed(&self, f: impl Fn() + 'static) {
         *self.inner.settings_changed.borrow_mut() = Some(Rc::new(f));
+    }
+
+    /// Settings > Report a problem: `f` shows the card.
+    pub fn connect_report_request(&self, f: impl Fn() + 'static) {
+        *self.inner.report_request.borrow_mut() = Some(Rc::new(f));
     }
 
     /// Settings > New canvas size: `f` shows the size card (it lives with the app's dialogs).

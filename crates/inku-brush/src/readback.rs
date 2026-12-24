@@ -11,7 +11,6 @@ use std::{
     collections::VecDeque,
     sync::{
         Arc,
-        OnceLock,
         atomic::{AtomicU8, Ordering},
     },
 };
@@ -20,18 +19,6 @@ use std::{
 /// stroke alpha never leaves the device, so nothing a later submit computes depends on an
 /// earlier readback: the results are only the *output* path, and can lag behind safely.
 pub(crate) const MAX_IN_FLIGHT: usize = 3;
-
-/// Whether brush readbacks are pipelined (the default). `INKU_BRUSH_SYNC=1` makes every pointer
-/// event wait for its own results again, for comparing latency or debugging a driver.
-pub(crate) fn async_readback_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("INKU_BRUSH_SYNC").is_ok_and(|v| {
-            let v = v.trim();
-            !v.is_empty() && v != "0"
-        })
-    })
-}
 
 /// A stroke's results still on their way, taken from its engine when the pen lifts
 /// (`Stroke::detach`): run on any thread, it waits for them and writes them into the sink.

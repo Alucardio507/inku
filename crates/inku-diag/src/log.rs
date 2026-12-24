@@ -279,6 +279,11 @@ pub fn tick() {
     });
 }
 
+/// This run's log as it is now, whether or not there is a file.
+pub fn text() -> String {
+    with(|l| l.render()).unwrap_or_default()
+}
+
 /// Clean exit: write everything, including the summary that tells a crash from a quit.
 pub fn shutdown() {
     with(|l| {

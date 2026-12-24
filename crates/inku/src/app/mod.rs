@@ -22,11 +22,12 @@ mod file_status;
 mod ask;
 mod files;
 mod gpu_lost;
+mod report;
 mod size_card;
 mod window;
 pub(crate) mod pacing;
 
-use self::{ask::*, file_status::*, files::*, gpu_lost::*, size_card::*, window::*};
+use self::{ask::*, file_status::*, files::*, gpu_lost::*, report::*, size_card::*, window::*};
 pub(crate) use self::window::refresh_hz;
 
 /// No input for this long and the clock stops: thinking counts, walking away does not.
@@ -211,6 +212,7 @@ pub(crate) fn build_ui(gtk_app: &gtk::Application) {
     }
     log::start();
     log::set_enabled(settings::diagnostic_log()); // before the GPU thread starts, to catch its messages
+    log::fact("debug_switches", inku_diag::flags::summary());
     // Every subsystem's GPU kernels compile on the device's init thread, before they are needed.
     inku_gpu::on_ready(inku_brush::warm_up);
     inku_gpu::on_ready(inku_mip::warm_up);
@@ -366,6 +368,12 @@ fn follow_settings(app: &Rc<App>) {
             }
         });
     }
+    let weak = Rc::downgrade(app);
+    app.dock.connect_report_request(move || {
+        if let Some(app) = weak.upgrade() {
+            ask_report(&app);
+        }
+    });
 }
 
 /// GPU initialisation is asynchronous so the window appears immediately. Once the device is
@@ -584,6 +592,10 @@ fn wire_keyboard(app: &Rc<App>) {
 
             if matches!(k, gdk::Key::Control_L | gdk::Key::Control_R) {
                 app.canvas.set_ctrl(true); // a pan in progress becomes a zoom drag, at once
+            }
+            if k == gdk::Key::F12 {
+                ask_report(&app);
+                return glib::Propagation::Stop;
             }
             // The keys that touch no pixels (view, brush size, tool choice) work everywhere.
             if harmless(k, shift, ctrl) {
@@ -823,6 +835,8 @@ pub(crate) fn install_glib_capture() {
         let (label, kind) = match level {
             LogLevel::Error => ("ERROR", Some(Level::Error)),
             LogLevel::Critical => ("CRITICAL", Some(Level::Error)),
+            // (GDK's own bookkeeping of when a frame was shown, off by one at a popover: nothing is wrong.)
+            LogLevel::Warning if message.contains("gdk_frame_timings_") => ("WARNING", Some(Level::Info)),
             LogLevel::Warning => ("WARNING", Some(Level::Warn)),
             _ => ("Message", None),
         };

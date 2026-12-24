@@ -69,12 +69,6 @@ fn writes_thread(job: Box<dyn FnOnce() + Send>) {
     }
 }
 
-/// Whether a stroke's results are written off the UI thread (`INKU_ASYNC_WRITES=0`: here, waiting).
-fn writes_elsewhere() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !matches!(std::env::var("INKU_ASYNC_WRITES").as_deref(), Ok("0") | Ok("off") | Ok("false")))
-}
-
 impl State {
     /// The brush changed size mid-stroke: the stroke takes the new style and shows it where
     /// the pointer is now, without waiting for the next movement.
@@ -278,7 +272,7 @@ impl State {
                 // Its results are then written into the layer's tiles on another thread as they
                 // come back, not here: the document gets them all when the pen lifts. (Copying
                 // them in took the UI thread up to 10 ms at a time with a large brush.)
-                if capture && writes_elsewhere()
+                if capture && inku_diag::flags::ASYNC_WRITES.on()
                     && let Some(writes) = self.doc.take_writes() {
                         let shared: SharedWrites = std::sync::Arc::new(std::sync::Mutex::new(Some(writes)));
                         let to = shared.clone();
@@ -478,7 +472,7 @@ impl State {
                 self.finishing = Some(Finishing { rx });
                 return false;
             }
-            if was_draw && writes_elsewhere() {
+            if was_draw && inku_diag::flags::ASYNC_WRITES.on() {
                 // What is still on its way is written on another thread, the stroke's undo step
                 // worked out there too; the canvas shows it from the GPU meanwhile, and takes the
                 // document in on a later frame (`pump_finishing`) or when anything needs it

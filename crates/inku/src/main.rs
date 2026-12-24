@@ -67,6 +67,7 @@
 //!                   Ctrl or Alt, to finish.
 //! Fill ............ F  (flood-fill the area under the cursor with the active brush)
 //! Fullscreen ...... F11  (toggle)
+//! Report .......... F12  (or Settings > Report a problem: your words, a picture and the log, in a folder)
 //! Window .......... no visible title bar: the strip along the top edge still drags the window
 //!                   (double-click maximises) and shows the title, centred, and the window
 //!                   buttons; the window edges still resize. Hidden in fullscreen.

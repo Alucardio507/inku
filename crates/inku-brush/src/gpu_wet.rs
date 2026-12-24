@@ -545,7 +545,7 @@ impl SmudgeGpu {
         // they are marked for `read_back`, and gathered only to be shown (`outputs`).
         let direct = touched.filter(|r| {
             let bytes = 4 * (r.x1 - r.x0) as u64 * (r.y1 - r.y0) as u64;
-            !crate::readback::async_readback_enabled() || self.dirty.direct(bytes)
+            !inku_diag::flags::ASYNC_READBACK.on() || self.dirty.direct(bytes)
         });
         if let (Some(r), None) = (touched, direct) {
             self.dirty.add(r);

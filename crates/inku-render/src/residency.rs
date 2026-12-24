@@ -160,8 +160,7 @@ impl TileTextureCache {
     /// filter, and the whole document within `resident_budget` of the device's video memory).
     /// `INKU_FULL_RESIDENCY=0` keeps the tiled residency whatever the budget.
     pub(super) fn update_residency(&mut self, stack: &LayerStack, smooth: bool) {
-        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let enabled = *ENABLED.get_or_init(|| !matches!(std::env::var("INKU_FULL_RESIDENCY").as_deref(), Ok("0") | Ok("off") | Ok("false")));
+        let enabled = inku_diag::flags::FULL_RESIDENCY.on();
         let Some(gpu) = self.gpu.as_ref().filter(|_| enabled || self.residency.device_local_override.is_some()) else {
             self.residency.on = false;
             return;

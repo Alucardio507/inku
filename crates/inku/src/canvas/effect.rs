@@ -242,7 +242,7 @@ impl InkCanvas {
     /// `None` without the GPU canvas, with a selection (a preview changes only what is
     /// selected: put together on the CPU), or with `INKU_GPU_EFFECTS=0`.
     pub fn effect_gpu_input(&self, layer_id: u64) -> Option<wgpu::Buffer> {
-        if std::env::var_os("INKU_GPU_EFFECTS").is_some_and(|v| v == "0") {
+        if !inku_diag::flags::GPU_EFFECTS.on() {
             return None;
         }
         let mut st = self.state();

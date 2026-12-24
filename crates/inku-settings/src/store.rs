@@ -37,7 +37,6 @@ impl Store {
         self.values.get(key).map(String::as_str)
     }
 
-    #[cfg(test)]
     pub fn values(&self) -> &Values {
         &self.values
     }

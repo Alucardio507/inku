@@ -804,7 +804,6 @@ dependencies = [
 name = "inku"
 version = "0.3.13"
 dependencies = [
- "bytemuck",
  "gdk4-wayland",
  "gtk4",
  "inku-audio",
@@ -822,7 +821,6 @@ dependencies = [
  "inku-render",
  "inku-settings",
  "libc",
- "pollster",
  "rayon",
  "wayland-client",
  "wayland-protocols",
@@ -851,7 +849,6 @@ dependencies = [
  "inku-gpu",
  "inku-settings",
  "pollster",
- "rayon",
  "wgpu",
 ]
 

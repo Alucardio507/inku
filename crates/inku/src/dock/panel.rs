@@ -289,8 +289,13 @@ pub(super) fn build_panel(canvas: &InkCanvas) -> Widgets {
     settings_body.append(&sound::rows(&living_backdrop));
     settings_body.append(&animate_row);
     settings_body.append(&settings_row("Focus on hover", focus_hover.upcast_ref()));
+    settings_body.append(&section("Trouble"));
     settings_body.append(&settings_row("Diagnostic log", diagnostic_log.upcast_ref()));
-    settings_popover.set_child(Some(&settings_body));
+    let (report, debug_rows) = debug::rows();
+    settings_body.append(&debug_rows);
+    // (Scrolls rather than run off a small screen with everything unfolded.)
+    let fits = gtk::ScrolledWindow::builder().child(&settings_body).hscrollbar_policy(gtk::PolicyType::Never).propagate_natural_height(true).propagate_natural_width(true).max_content_height(820).build();
+    settings_popover.set_child(Some(&fits));
 
     panel.append(&opacity_stack);
     panel.append(&opacity);
@@ -313,6 +318,7 @@ pub(super) fn build_panel(canvas: &InkCanvas) -> Widgets {
         performance_overlay,
         version_title,
         diagnostic_log,
+        report,
         focus_hover,
         window_ratio,
         canvas_size,
@@ -409,9 +415,9 @@ impl Inner {
                 me.evaluate();
             });
             self.ui.tool.add_controller(right);
-            // Development: `INKU_SHOW_BRUSH_EDITOR=<pen|eraser|blend>[:<page>]` opens the brush
-            // editor on that tool and page once the window is up (screenshots of the editor).
-            if let Ok(spec) = std::env::var("INKU_SHOW_BRUSH_EDITOR") {
+            // Development: `INKU_SHOW=settings` (`settings:debug` with the debug switches) or
+            // `=<pen|eraser|blend>[:<page>]`, the brush editor on that tool and page, opens it once the window is up (for screenshots).
+            if let Ok(spec) = std::env::var("INKU_SHOW") {
                 use inku_brush::tool::Tool;
                 let (tool, page) = spec.split_once(':').unwrap_or((spec.as_str(), "tip"));
                 let tool = match tool {
@@ -419,9 +425,13 @@ impl Inner {
                     "blend" => Tool::Blend,
                     _ => Tool::Pen,
                 };
+                let settings = spec.starts_with("settings");
                 let (weak, page) = (Rc::downgrade(self), page.to_string());
                 glib::timeout_add_local_once(Duration::from_millis(1200), move || {
                     let Some(me) = weak.upgrade() else { return };
+                    if settings {
+                        return me.ui.settings_btn.emit_clicked();
+                    }
                     me.canvas.bench_tool(tool, tool.style().default_width);
                     me.brush_open.set(true);
                     me.brush_menu.show_page(&page);
@@ -667,6 +677,15 @@ impl Inner {
             let Some(me) = weak.upgrade() else { return };
             let request = me.canvas_size_request.borrow().clone();
             me.dismiss_popovers(); // (the card is a window of its own: Settings would close anyway)
+            if let Some(f) = request {
+                f();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.ui.report.connect_clicked(move |_| {
+            let Some(me) = weak.upgrade() else { return };
+            let request = me.report_request.borrow().clone();
+            me.dismiss_popovers();
             if let Some(f) = request {
                 f();
             }
