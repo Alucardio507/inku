@@ -802,7 +802,7 @@ dependencies = [
 
 [[package]]
 name = "inku"
-version = "0.3.13"
+version = "0.3.14"
 dependencies = [
  "gdk4-wayland",
  "gtk4",
@@ -829,7 +829,7 @@ dependencies = [
 
 [[package]]
 name = "inku-audio"
-version = "0.3.13"
+version = "0.3.14"
 dependencies = [
  "inku-diag",
  "libc",
@@ -837,7 +837,7 @@ dependencies = [
 
 [[package]]
 name = "inku-backdrop"
-version = "0.3.13"
+version = "0.3.14"
 dependencies = [
  "bytemuck",
  "gtk4",
@@ -859,7 +859,7 @@ version = "0.3.13"
 
 [[package]]
 name = "inku-brush"
-version = "0.3.13"
+version = "0.3.14"
 dependencies = [
  "bytemuck",
  "inku-core",
@@ -875,7 +875,7 @@ dependencies = [
 
 [[package]]
 name = "inku-compositor"
-version = "0.3.13"
+version = "0.3.14"
 dependencies = [
  "ash",
  "bytemuck",
@@ -893,7 +893,7 @@ dependencies = [
 
 [[package]]
 name = "inku-core"
-version = "0.3.13"
+version = "0.3.14"
 dependencies = [
  "libc",
  "rayon",
@@ -901,14 +901,14 @@ dependencies = [
 
 [[package]]
 name = "inku-diag"
-version = "0.3.13"
+version = "0.3.14"
 dependencies = [
  "log",
 ]
 
 [[package]]
 name = "inku-doc"
-version = "0.3.13"
+version = "0.3.14"
 dependencies = [
  "inku-core",
  "inku-diag",
@@ -917,7 +917,7 @@ dependencies = [
 
 [[package]]
 name = "inku-file"
-version = "0.3.13"
+version = "0.3.14"
 dependencies = [
  "inku-core",
  "inku-diag",
@@ -927,7 +927,7 @@ dependencies = [
 
 [[package]]
 name = "inku-fx"
-version = "0.3.13"
+version = "0.3.14"
 dependencies = [
  "bytemuck",
  "inku-core",
@@ -941,7 +941,7 @@ dependencies = [
 
 [[package]]
 name = "inku-gpu"
-version = "0.3.13"
+version = "0.3.14"
 dependencies = [
  "ash",
  "inku-diag",
@@ -951,7 +951,7 @@ dependencies = [
 
 [[package]]
 name = "inku-mip"
-version = "0.3.13"
+version = "0.3.14"
 dependencies = [
  "bytemuck",
  "inku-core",
@@ -964,7 +964,7 @@ dependencies = [
 
 [[package]]
 name = "inku-render"
-version = "0.3.13"
+version = "0.3.14"
 dependencies = [
  "gtk4",
  "inku-brush",
@@ -980,7 +980,7 @@ dependencies = [
 
 [[package]]
 name = "inku-settings"
-version = "0.3.13"
+version = "0.3.14"
 dependencies = [
  "glib",
  "inku-brush",
