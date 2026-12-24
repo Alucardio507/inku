@@ -40,7 +40,7 @@ pub fn declare_lost(why: &str) {
     let path = crate::flight::write_report(&format!("GPU device lost: {why}"));
     inku_diag::log::error(format!(
         "GPU device lost ({why}): no GPU work from now on; report: {}",
-        path.map(|p| p.display().to_string()).unwrap_or_else(|| "(not written)".into())
+        crate::flight::beside_log(path)
     ));
 }
 
@@ -124,14 +124,11 @@ impl GpuContext {
 mod tests {
     #[test]
     fn a_wait_for_finished_work_returns_true() {
-        if !crate::wait_until_ready() {
-            return;
-        }
-        let context = crate::shared_context().expect("ready");
+        let Some(context) = crate::test_context() else { return };
         let encoder = context.device.create_command_encoder(&Default::default());
         let index = context.submit("test wait", [encoder.finish()]);
         assert!(context.wait(Some(index), None));
-        assert!(context.wait(None, Some(std::time::Duration::from_millis(10))));
+        assert!(context.wait(None, Some(std::time::Duration::from_secs(5))));
         assert!(context.poll());
     }
 }

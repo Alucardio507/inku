@@ -200,7 +200,7 @@ fn watch() {
             let path = write_report(&format!("GPU busy for {} ms on one submit: {label} {detail}", busy.as_millis()));
             inku_diag::log::warn(format!(
                 "GPU busy for over {STUCK_MS} ms on one submit: {label} {detail}; report: {}",
-                path.map(|p| p.display().to_string()).unwrap_or_else(|| "(not written)".into())
+                beside_log(path)
             ));
         }
         if device_lost() {
@@ -238,7 +238,7 @@ fn settle() {
     if worst >= STUCK_MS as f64 && !SLOW_REPORTED.swap(true, Relaxed) {
         let (label, detail, ms) = slow.iter().find(|s| s.2 == worst).cloned().unwrap_or_default();
         if let Some(path) = write_report(&format!("one submit took {ms:.0} ms on the GPU: {label} {detail}")) {
-            inku_diag::log::warn(format!("GPU submit over {STUCK_MS} ms; report: {}", path.display()));
+            inku_diag::log::warn(format!("GPU submit over {STUCK_MS} ms; report: {}", beside_log(Some(path))));
         }
     }
     for (label, detail, ms) in slow {
@@ -249,12 +249,13 @@ fn settle() {
     }
 }
 
+/// A report as the log names it: its folder is the log's own (and the log keeps no paths).
+pub(crate) fn beside_log(report: Option<PathBuf>) -> String {
+    report.as_ref().and_then(|p| p.file_name()).map_or("(not written)".into(), |name| format!("{} beside this log", name.display()))
+}
+
 /// The report: what was in flight, the last submits, the memory history.
-/// Only while the diagnostic log is on (the user turned it on in Settings): no file otherwise.
 pub(crate) fn write_report(headline: &str) -> Option<PathBuf> {
-    if !inku_diag::log::enabled() {
-        return None;
-    }
     settle();
     let now = Instant::now();
     let mut out = String::new();
@@ -436,10 +437,7 @@ mod tests {
 
     #[test]
     fn submits_are_recorded_and_finish() {
-        if !crate::wait_until_ready() {
-            return;
-        }
-        let context = crate::shared_context().expect("ready");
+        let Some(context) = crate::test_context() else { return };
         let encoder = context.device.create_command_encoder(&Default::default());
         let index = context.submit_with("test submit", "detail".into(), [encoder.finish()]);
         let _ = context.device.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: None });

@@ -3,12 +3,15 @@
 # else; the full output goes to files whose place is named. Works in and outside `nix develop`.
 #   scripts/dev.sh check [crate..]   clippy, AGENTS.md and the tests (all crates, or only those named)
 #        --strict                    a test that had to skip (no GPU, no display) counts as failed
+#   scripts/dev.sh try [secs] [K=V..]  the app itself, out of sight, with settings and a cache of its own:
+#                                    a picture of its window (target/try/window.png) and its log
+#   scripts/dev.sh log [n]           the newest log of the user's own runs (n: the nth newest)
 #   scripts/dev.sh clean [--yes]     show what the build caches take, ask, then delete them
 # Exit: 0 all well, 1 something is wrong, 2 bad usage.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 usage() { sed -n '4,/^# Exit/p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
-if ! command -v cargo >/dev/null && [ "${1:-}" = check ]; then exec nix develop -c "$0" "$@"; fi
+if ! command -v cargo >/dev/null && [[ "${1:-}" =~ ^(check|try)$ ]]; then exec nix develop -c "$0" "$@"; fi
 
 out=target/check # the last check's output, one file per step
 bad=0
@@ -70,6 +73,41 @@ check() {
   exit $bad
 }
 
+try() {
+  local secs=6 home=$PWD/target/try grim a envs=()
+  for a in "$@"; do
+    case $a in
+      *=*) envs+=("$a") ;;
+      *[!0-9]* | '') usage ;;
+      *) secs=$a ;;
+    esac
+  done
+  rm -rf "$home" && mkdir -p "$home"/{config,cache,data}
+  build "$home/build.txt" build || { echo "FAIL build"; grep -E '^error' -A12 "$home/build.txt" | head -40; exit 1; }
+  echo "app.diagnostic_log = true" >"$home/config/inku"
+  . scripts/headless.sh
+  headless_start 60 || exit 1
+  env "${headless_env[@]}" GDK_BACKEND=wayland XDG_CONFIG_HOME="$home/config" XDG_CACHE_HOME="$home/cache" XDG_DATA_HOME="$home/data" \
+    "${envs[@]}" target/debug/inku >"$home/output.txt" 2>&1 &
+  local app=$! code
+  sleep "$secs"
+  grim=$(command -v grim || echo "$(nix build --no-link --print-out-paths nixpkgs#grim 2>/dev/null | tail -1)/bin/grim")
+  [ -x "$grim" ] && env "${headless_env[@]}" "$grim" "$home/window.png"
+  if kill "$app" 2>/dev/null; then echo "ran $secs s"; wait "$app" 2>/dev/null
+  else wait "$app"; code=$?; echo "FAIL it ended by itself, exit $code"; bad=1; fi
+  echo "== terminal"; head -40 "$home/output.txt"
+  echo "== log"; cat "$home"/cache/inku/inku-*.log 2>/dev/null | cut -c1-600
+  ls "$home"/window.png "$home"/cache/inku/gpu-report-* 2>/dev/null
+  exit $bad
+}
+
+log() {
+  local dir=${XDG_CACHE_HOME:-$HOME/.cache}/inku file
+  file=$(ls -t "$dir"/inku-*.log 2>/dev/null | sed -n "${1:-1}p")
+  [ -n "$file" ] || { echo "no log in $dir: no run had a problem (Settings > Diagnostic log keeps one of every run)"; exit 1; }
+  echo "$file"; cut -c1-1000 "$file"
+}
+
 clean() {
   local base=${XDG_CACHE_HOME:-$HOME/.cache}/inku/bench-base/target dirs=() d answer
   for d in target/debug target/release "$base"; do [ -d "$d" ] && dirs+=("$d"); done
@@ -83,6 +121,6 @@ clean() {
 }
 
 case "${1:-}" in
-  check | clean) cmd=$1; shift; "$cmd" "$@" ;;
+  check | try | log | clean) cmd=$1; shift; "$cmd" "$@" ;;
   *) usage ;;
 esac

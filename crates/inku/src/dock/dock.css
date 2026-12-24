@@ -127,6 +127,9 @@ popover.ink-brush > contents {
    it exactly 0, what GTK clamped it to anyway, so nothing moves. */
 scrollbar.vertical slider { min-width: 8px; }
 scrollbar.horizontal slider { min-height: 8px; }
+/* The same for its scale knobs (16px, -9px margins) and fills (-1px margins). */
+scale slider { min-width: 18px; min-height: 18px; }
+scale highlight { min-width: 2px; min-height: 2px; }
 /* No theme (Breeze) accent borders on sliders: the fill, track and knob stay borderless in
    every state, focused, hovered, dragged or backdrop. */
 scale, scale:focus, scale:focus-visible, scale:focus-within,

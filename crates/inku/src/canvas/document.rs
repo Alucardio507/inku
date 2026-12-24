@@ -4,6 +4,7 @@ use super::*;
 
 impl InkCanvas {
     pub fn undo(&self) {
+        inku_diag::actions::did("undo");
         if self.step_transform(false) {
             return;
         }
@@ -46,6 +47,7 @@ impl InkCanvas {
     }
 
     pub fn redo(&self) {
+        inku_diag::actions::did("redo");
         if self.step_transform(true) {
             return;
         }
@@ -115,6 +117,7 @@ impl InkCanvas {
     }
 
     pub(super) fn replace_doc(&self, doc: LayerStack, keep_view: bool) {
+        inku_diag::actions::did(format!("a drawing of {}x{} px, {} layers", doc.width(), doc.height(), doc.layer_count()));
         {
             let mut st = self.state();
             let (w, h) = (self.width(), self.height());

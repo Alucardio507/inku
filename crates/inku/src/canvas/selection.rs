@@ -500,6 +500,7 @@ impl InkCanvas {
 
     /// Ctrl+A (any tool): select the whole canvas.
     pub fn select_all(&self) {
+        inku_diag::actions::did("select all");
         {
             let mut st = self.state();
             if st.mode != Mode::Idle || st.transform.is_some() {
@@ -512,6 +513,7 @@ impl InkCanvas {
 
     /// Ctrl+D (any tool): drop the selection; painting works everywhere again.
     pub fn deselect(&self) {
+        inku_diag::actions::did("select none");
         {
             let mut st = self.state();
             if st.mode != Mode::Idle || st.transform.is_some() {

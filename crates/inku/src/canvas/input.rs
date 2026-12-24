@@ -265,6 +265,7 @@ impl State {
             1 if !self.space => {
                 let tool = if eraser { Tool::Eraser } else { self.tool };
                 let style = self.style(tool);
+                inku_diag::actions::did(format!("stroke ({tool:?})"));
                 let p = pressure.unwrap_or_else(|| style.default_pressure());
                 self.doc.ensure_layer(); // painting with no layer makes one (the dock notices)
                 self.doc.begin_stroke();
@@ -569,6 +570,7 @@ impl InkCanvas {
     /// F: flood-fill the area under the pointer with the active brush's ink
     /// (the eraser end / eraser tool fills with blank paper). One undo step.
     pub fn fill(&self) {
+        inku_diag::actions::did("fill");
         let committed = {
             let mut st = self.state();
             if st.mode != Mode::Idle || st.transform.is_some() || !st.inside || st.space {

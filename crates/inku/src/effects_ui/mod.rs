@@ -145,6 +145,7 @@ pub fn open_last(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u
 
 /// (`slide`: whether the bar slides up from the bottom, or is simply there.)
 fn open_inner(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64, kind: EffectKind, slide: bool) {
+    inku_diag::actions::did(format!("the effect {}", kind.name()));
     let Some(window) = anchor.root().and_then(|r| r.dynamic_cast::<gtk::Window>().ok()) else { return };
     let Some(overlay) = window.child().and_then(|c| c.downcast::<gtk::Overlay>().ok()) else { return };
     // (On every picked layer if this one is picked.)

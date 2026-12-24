@@ -108,6 +108,8 @@ fn main() -> glib::ExitCode {
     if let Some(now) = glib::DateTime::now_local().ok().and_then(|d| d.format("%Y-%m-%d_%H-%M-%S").ok()) {
         log::set_launch_time(now.to_string()); // names this run's log
     }
+    let profile = if cfg!(debug_assertions) { "debug" } else { "release" };
+    log::set_build(format!("{}, commit {}, {profile}", env!("CARGO_PKG_VERSION"), env!("INKU_GIT")));
     log::install_panic_hook();
     app::install_glib_capture(); // GTK / GDK / GSK / GLib warnings and criticals
     log::install_rust_log_capture(); // wgpu / naga / Vulkan driver warnings and errors

@@ -299,7 +299,7 @@ pub(super) fn context(window: &gtk::ApplicationWindow, canvas: &InkCanvas, hz: f
     // Environment that changes what runs.
     let mut env: Vec<String> = std::env::vars()
         // (Not GDK_PIXBUF_*: Nix store paths that differ between shells and change nothing measured.)
-        .filter(|(k, _)| (k.starts_with("INKU_") && !k.starts_with("INKU_BENCH")) || k.starts_with("GSK_") || (k.starts_with("GDK_") && !k.starts_with("GDK_PIXBUF")) || k == "INK_PERF")
+        .filter(|(k, _)| (k.starts_with("INKU_") && !k.starts_with("INKU_BENCH")) || k.starts_with("GSK_") || (k.starts_with("GDK_") && !k.starts_with("GDK_PIXBUF")))
         .map(|(k, v)| format!("{k}={v}"))
         .collect();
     env.sort();

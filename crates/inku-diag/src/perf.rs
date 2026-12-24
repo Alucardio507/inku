@@ -13,7 +13,7 @@
 //!   * Frames are counted per window (`Frames`, one per canvas): a second window (a second launch
 //!     opens one in the same process) must not interleave its frames with the first's.
 //!
-//! Nothing here is written to a file by itself. Switched on by default; `INK_PERF=0` turns it off.
+//! Nothing here is written to a file by itself. Switched on by default; `INKU_PERF=0` turns it off.
 //! When the diagnostic log (log.rs) is on, anything slower than the SLOW_* limits below is also
 //! reported to it, merged per kind, so a hitch comes with its context but costs nothing otherwise.
 
@@ -54,6 +54,8 @@ struct Stats {
     draw_pending_ms: f32,
     /// When the canvas's last draw started and ended (wall clock).
     draw_span: Option<(Instant, Instant)>,
+    /// The counters at the last frame: what a slow one did beyond it.
+    at_last: Totals,
 }
 
 /// One window's frames: the title bar readout, the overlay's graph and the benchmark read it.
@@ -62,7 +64,7 @@ struct Stats {
 pub struct Frames(Rc<RefCell<Stats>>);
 
 pub fn enabled() -> bool {
-    !matches!(std::env::var("INK_PERF").as_deref(), Ok("0") | Ok("off") | Ok("false"))
+    !matches!(std::env::var("INKU_PERF").as_deref(), Ok("0") | Ok("off") | Ok("false"))
 }
 
 impl Frames {
@@ -76,7 +78,7 @@ impl Frames {
                 // sustained crawl. A lone slow repaint after a pause is just the app waking up.
                 let after_stream = s.gaps.back().is_some_and(|&(_, g)| g < 2 * SLOW_FRAME_US);
                 if gap >= SLOW_FRAME_US && after_stream {
-                    crate::log::metric("slow frame (gap between paints > 50 ms)", gap as f64 / 1000.0, "ms");
+                    slow_frame(gap as f64 / 1000.0, s.draw_pending_ms as f64, &s.at_last);
                 }
                 s.gaps.push_back((now_us, gap));
                 s.history.push_back(gap as f32 / 1000.0);
@@ -95,6 +97,9 @@ impl Frames {
             }
         }
         s.draw_pending_ms = 0.0;
+        if crate::log::enabled() {
+            s.at_last = totals();
+        }
         s.last = Some(now_us);
         while s.gaps.front().is_some_and(|&(t, _)| t < now_us - HOLD_US) {
             s.gaps.pop_front();
@@ -154,6 +159,33 @@ impl Frames {
     pub fn draw_history(&self) -> Vec<f32> {
         self.0.borrow().draw_history.iter().copied().collect()
     }
+}
+
+/// Log a slow frame under what took most of it, with all that is known of it.
+fn slow_frame(gap_ms: f64, draw_ms: f64, before: &Totals) {
+    if !crate::log::enabled() {
+        return;
+    }
+    let now = totals();
+    let ms = |now: u64, before: u64| now.saturating_sub(before) as f64 / 1000.0;
+    let input_ms = ms(now.input_total_us, before.input_total_us);
+    let label = if draw_ms.max(input_ms) < gap_ms * 0.4 {
+        "slow frame (> 50 ms between paints), mostly NOT in canvas drawing or pen input: GTK, other work on the UI thread, or the desktop"
+    } else if draw_ms >= input_ms {
+        "slow frame (> 50 ms between paints), mostly canvas drawing"
+    } else {
+        "slow frame (> 50 ms between paints), mostly pen input (the stroke engine)"
+    };
+    let why = format!(
+        "canvas drawing {draw_ms:.0} ms (waiting for the GPU {:.0}), pen input {input_ms:.0} ms, brush waits {:.0} ms, {} tiles uploaded, {} zoomed-out tiles built in {:.0} ms, last action: {}",
+        ms(now.composite_wait_us, before.composite_wait_us),
+        ms(now.gpu_wait_us, before.gpu_wait_us),
+        now.gpu_tile_uploads.saturating_sub(before.gpu_tile_uploads) + now.tex_uploads.saturating_sub(before.tex_uploads),
+        now.mip_tiles.saturating_sub(before.mip_tiles),
+        ms(now.mip_us, before.mip_us),
+        crate::actions::last().unwrap_or_else(|| "none".into()),
+    );
+    crate::log::metric_because(label, gap_ms, "ms", &why);
 }
 
 /// Times a stretch of canvas drawing (`Frames::draw_timer`).
@@ -253,6 +285,7 @@ static TEX_UPLOADS: AtomicU64 = AtomicU64::new(0);
 static TEX_BYTES: AtomicU64 = AtomicU64::new(0);
 /// Time the last pointer-motion batch took to apply (stroke engine included), microseconds.
 static INPUT_US: AtomicU64 = AtomicU64::new(0);
+static INPUT_TOTAL_US: AtomicU64 = AtomicU64::new(0);
 static INPUT_PEAK_US: AtomicU64 = AtomicU64::new(0);
 static INPUT_EVENTS: AtomicU64 = AtomicU64::new(0);
 /// Canvas frames composited on the GPU, and the time spent waiting for them to finish.
@@ -360,6 +393,7 @@ pub fn input_event(us: u64) {
         crate::log::metric("pointer batch (stroke engine) > 33 ms", us as f64 / 1000.0, "ms");
     }
     INPUT_US.store(us, Relaxed);
+    INPUT_TOTAL_US.fetch_add(us, Relaxed);
     INPUT_PEAK_US.fetch_max(us, Relaxed);
     INPUT_EVENTS.fetch_add(1, Relaxed);
 }
@@ -419,6 +453,7 @@ pub struct Totals {
     pub tex_uploads: u64,
     pub tex_bytes: u64,
     pub input_us: u64,
+    pub input_total_us: u64,
     pub input_events: u64,
     pub composites: u64,
     pub composite_wait_us: u64,
@@ -447,6 +482,7 @@ pub fn totals() -> Totals {
         tex_uploads: TEX_UPLOADS.load(Relaxed),
         tex_bytes: TEX_BYTES.load(Relaxed),
         input_us: INPUT_US.load(Relaxed),
+        input_total_us: INPUT_TOTAL_US.load(Relaxed),
         input_events: INPUT_EVENTS.load(Relaxed),
         composites: COMPOSITES.load(Relaxed),
         composite_wait_us: COMPOSITE_WAIT_US.load(Relaxed),

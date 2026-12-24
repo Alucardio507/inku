@@ -72,6 +72,7 @@ impl InkCanvas {
     }
 
     pub fn add_layer(&self) {
+        inku_diag::actions::did("add a layer");
         {
             let mut st = self.state();
             if st.mode != Mode::Idle || st.transform.is_some() {
@@ -88,6 +89,7 @@ impl InkCanvas {
 
     /// A copy of a layer, right above it, selected; of every picked layer if it is picked.
     pub fn duplicate_layer(&self, index: usize) {
+        inku_diag::actions::did("duplicate a layer");
         {
             let mut st = self.state();
             if st.mode != Mode::Idle || st.transform.is_some() {
@@ -106,6 +108,7 @@ impl InkCanvas {
     }
 
     pub fn select_layer(&self, index: usize) {
+        inku_diag::actions::did("select a layer");
         let changed = {
             let mut st = self.state();
             if st.mode != Mode::Idle || st.transform.is_some() {
@@ -178,6 +181,7 @@ impl InkCanvas {
 
     /// Show or hide a layer, or every picked layer if it is picked.
     pub fn set_layer_visible(&self, index: usize, visible: bool) {
+        inku_diag::actions::did("show or hide a layer");
         let changed = {
             let mut st = self.state();
             let targets = st.doc.targets(index);
@@ -192,6 +196,7 @@ impl InkCanvas {
 
     /// Drag a layer row to `to`; a picked row takes every picked layer along (`LayerStack::move_picked`).
     pub fn move_layer(&self, from: usize, to: usize) {
+        inku_diag::actions::did("move a layer");
         if self.state().doc.move_picked(from, to) {
             self.queue_draw();
             self.notify_changed();
@@ -200,6 +205,7 @@ impl InkCanvas {
     }
 
     pub fn delete_layer(&self, index: usize) {
+        inku_diag::actions::did("delete a layer");
         let deleted = {
             let mut st = self.state();
             if st.mode != Mode::Idle || st.transform.is_some() {
@@ -222,11 +228,13 @@ impl InkCanvas {
     /// Merge a layer into the one below it (see `LayerStack::merge_down`), or with `all`, it
     /// and every layer below it into one (`LayerStack::merge_all_down`).
     pub fn merge_layer_down(&self, index: usize, all: bool) {
+        inku_diag::actions::did("merge down");
         self.merge(|doc| if all { doc.merge_all_down(index) } else { doc.merge_down(index) });
     }
 
     /// Merge every picked layer into one (see `LayerStack::merge_layers`).
     pub fn merge_picked_layers(&self) {
+        inku_diag::actions::did("merge the picked layers");
         self.merge(|doc| {
             let picked = doc.picked_indices();
             doc.merge_layers(&picked)
@@ -273,6 +281,7 @@ impl InkCanvas {
 
     /// Invert a layer's colours, or every picked layer's if it is picked.
     pub fn invert_layer(&self, index: usize) {
+        inku_diag::actions::did("invert a layer");
         let targets = self.state_ref().doc.targets(index);
         if targets.iter().any(|&i| self.refuse_hidden(i)) {
             return;
@@ -287,6 +296,7 @@ impl InkCanvas {
     /// Paint the whole layer in the current colour, each pixel keeping its own opacity.
     /// (Every picked layer if it is picked.)
     pub fn recolor_layer(&self, index: usize) {
+        inku_diag::actions::did("recolour a layer");
         let targets = self.state_ref().doc.targets(index);
         if targets.iter().any(|&i| self.refuse_hidden(i)) {
             return;

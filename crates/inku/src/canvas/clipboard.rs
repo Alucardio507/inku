@@ -91,6 +91,7 @@ impl InkCanvas {
     /// Ctrl+V (`new_layer`: Ctrl+Shift+V): inku's own copy while the system clipboard is still
     /// ours, else the picture (or image file) another app copied.
     pub fn paste(&self, new_layer: bool) {
+        inku_diag::actions::did("paste");
         let board = self.clipboard();
         let formats = board.formats();
         let outside = if board.is_local() {

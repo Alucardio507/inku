@@ -128,25 +128,12 @@ if [ $pin = 1 ] && command -v taskset >/dev/null; then
   nfast=$(for f in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/cpuinfo_max_freq; do cat "$f"; done 2>/dev/null | sort -n | uniq -c | tail -1 | awk '{print $1}')
   [ -n "$fast" ] && [ "${nfast:-$all}" -lt "$all" ] && pin_cmd=(taskset -c "$fast")
 fi
-# Headless: a sway of its own (the headless backend, rendering on the GPU's render node, so the
-# GPU canvas runs as on a screen), the runs' windows in it: nothing shows on the user's screens.
+# Headless: a sway of its own (`scripts/headless.sh`): nothing shows on the user's screens.
 display_env=()
 if [ $headless = 1 ]; then
-  sway_bin=$(command -v sway || true)
-  [ -n "$sway_bin" ] || sway_bin=$(nix build --no-link --print-out-paths nixpkgs#sway 2>/dev/null | tail -1)/bin/sway
-  [ -x "$sway_bin" ] || die "no sway for headless runs (install it, or -D to run on the desktop)"
-  render=$(ls /dev/dri/renderD* 2>/dev/null | head -1)
-  [ -n "$render" ] || die "no GPU render node for headless runs (-D to run on the desktop)"
-  hl=$(mktemp -d); chmod 700 "$hl"
-  printf 'output * mode 2560x1440@%sHz\n' "$cap" >"$hl/config"
-  # (In a session of its own: nixpkgs' sway is a wrapper, and the whole group must go at the end.)
-  setsid env -i HOME="$HOME" PATH="$PATH" XDG_RUNTIME_DIR="$hl" WLR_BACKENDS=headless WLR_RENDERER=vulkan \
-    WLR_RENDER_DRM_DEVICE="$render" WLR_LIBINPUT_NO_DEVICES=1 "$sway_bin" -c "$hl/config" >"$hl/sway.log" 2>&1 &
-  sway_pid=$!
-  trap 'kill -- -$sway_pid 2>/dev/null; wait $sway_pid 2>/dev/null; rm -rf "$hl"' EXIT
-  for _ in $(seq 50); do [ -S "$hl/wayland-1" ] && break; sleep 0.1; done
-  [ -S "$hl/wayland-1" ] || die "headless sway did not start ($(tail -3 "$hl/sway.log")); -D to run on the desktop"
-  display_env=(XDG_RUNTIME_DIR="$hl" WAYLAND_DISPLAY=wayland-1)
+  . scripts/headless.sh
+  headless_start "$cap" || die "no headless display (-D to run on the desktop)"
+  display_env=("${headless_env[@]}") render=$headless_render
 elif command -v kscreen-doctor >/dev/null; then
   if timeout 5 kscreen-doctor --dpms show 2>/dev/null | grep -q ': off'; then
     if [ $wake = 1 ]; then

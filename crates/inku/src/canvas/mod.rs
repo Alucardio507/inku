@@ -746,7 +746,9 @@ impl InkCanvas {
                 "canvas",
                 format!("{}x{} px, {} layers, zoom {:.2}", st.doc.width(), st.doc.height(), st.doc.layer_count(), st.view.zoom),
             );
-            inku_diag::log::fact("memory_split", format!("{}; {}", st.doc.memory_split(), st.tile_cache.memory_split()));
+            if inku_diag::log::enabled() {
+                inku_diag::log::fact("memory_split", format!("{}; {}", st.doc.memory_split(), st.tile_cache.memory_split()));
+            }
         }
     }
 

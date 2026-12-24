@@ -209,6 +209,7 @@ pub(crate) fn build_ui(gtk_app: &gtk::Application) {
         settings::init();
         crate::backdrop::tune::init();
     }
+    log::start();
     log::set_enabled(settings::diagnostic_log()); // before the GPU thread starts, to catch its messages
     // Every subsystem's GPU kernels compile on the device's init thread, before they are needed.
     inku_gpu::on_ready(inku_brush::warm_up);
@@ -420,13 +421,11 @@ fn count_time_spent(app: &Rc<App>) {
             }
             app.canvas.relieve_memory();
             app.update_title(); // only sets the title if something in it changed
-            if log::enabled() {
-                if !log::has_fact("display") {
-                    log_display(&app.window);
-                }
-                app.canvas.log_snapshot();
-                log::tick(); // samples memory now and then, writes only when something changed
+            if !log::has_fact("display") {
+                log_display(&app.window);
             }
+            app.canvas.log_snapshot();
+            log::tick(); // samples memory now and then, writes only when something changed
             glib::ControlFlow::Continue
         });
 
@@ -812,26 +811,28 @@ fn wire_closing(app: &Rc<App>) {
 }
 
 /// Send GTK / GDK / GSK / GLib warnings and criticals (the `Gsk-WARNING: Clipping is broken`
-/// kind, which otherwise only appear on the terminal) into the log. Still echoed to stderr.
-/// Installed once at startup; costs one atomic load per message while logging is off.
+/// kind, which otherwise only appear on the terminal) into the log. The first of each kind is echoed to
+/// stderr. Installed once at startup. (The writer, not a log handler: GTK's own messages are
+/// structured ones, which no handler sees.)
 pub(crate) fn install_glib_capture() {
+    use gtk4::glib::{LogField, LogLevel, LogWriterOutput};
     use inku_diag::log::{self, Level};
-    use gtk4::glib::LogLevel;
-    gtk4::glib::log_set_default_handler(|domain, level, message| {
+    gtk4::glib::log_set_writer_func(|level, fields: &[LogField<'_>]| {
+        let field = |key: &str| fields.iter().find(|f| f.key() == key).and_then(|f| f.value_str()).unwrap_or("");
+        let (domain, message) = (field("GLIB_DOMAIN"), field("MESSAGE"));
         let (label, kind) = match level {
             LogLevel::Error => ("ERROR", Some(Level::Error)),
             LogLevel::Critical => ("CRITICAL", Some(Level::Error)),
             LogLevel::Warning => ("WARNING", Some(Level::Warn)),
-            LogLevel::Message => ("Message", None),
-            LogLevel::Info => ("Info", None),
-            _ => ("Debug", None),
+            _ => ("Message", None),
         };
-        let domain = domain.unwrap_or("GLib");
-        if kind.is_some() || std::env::var_os("G_MESSAGES_DEBUG").is_some() {
+        let print = match kind {
+            Some(kind) => log::record(kind, format!("{domain}: {message}")), // (a repeat is only counted)
+            None => std::env::var_os("G_MESSAGES_DEBUG").is_some(),
+        };
+        if print {
             eprintln!("{domain}-{label}: {message}");
         }
-        if let Some(kind) = kind {
-            log::record(kind, format!("{domain}: {message}"));
-        }
+        LogWriterOutput::Handled
     });
 }

@@ -40,7 +40,8 @@ awk -v map="$map" '
 fail=0
 hand=$(sed '/<!-- map:start -->/q' AGENTS.md)
 # runtime flags: string literals in crates/, minus the benchmark's own (`scripts/bench.sh -h`)
-for v in $(grep -rhoE '"INKU_[A-Z0-9_]+"' crates --include=*.rs --exclude-dir=bench | tr -d '"' | grep -v '^INKU_BENCH' | sort -u); do
+for v in $(grep -rhE '"INKU_[A-Z0-9_]+"' crates --include=*.rs --exclude-dir=bench --exclude=build.rs | sed 's/env!("[A-Z_]*")//g' |
+  grep -oE '"INKU_[A-Z0-9_]+"' | tr -d '"' | grep -v '^INKU_BENCH' | sort -u); do
   printf '%s' "$hand" | grep -qw "$v" || { echo "AGENTS.md: flag $v is read in crates/ but not named"; fail=1; }
 done
 for v in $(printf '%s' "$hand" | grep -oE 'INKU_[A-Z0-9_]+' | sort -u); do

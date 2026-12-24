@@ -286,6 +286,7 @@ impl InkCanvas {
     /// `effect_finish` for every layer of an effect begun with `effect_begin_layers`: kept, they
     /// are one undo step together.
     pub fn effect_finish_layers(&self, layer_ids: &[u64], keep: bool) -> bool {
+        inku_diag::actions::did(if keep { "keep the effect" } else { "drop the effect" });
         let changed = {
             let mut st = self.state();
             let indices: Vec<usize> = layer_ids.iter().filter_map(|&id| st.doc.index_of(id)).collect();

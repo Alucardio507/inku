@@ -46,6 +46,7 @@ pub(super) fn dismissed(e: &glib::Error) -> bool {
 /// Ctrl+Shift+S (`pick` true): always the file chooser. One save at a time: Ctrl+S during a
 /// save is refused, and the file status says so.
 pub(super) async fn save(app: Rc<App>, pick: bool) {
+    inku_diag::actions::did("save");
     if app.busy.get() {
         app.file_status.blocked(FileAction::Save);
         return;
@@ -239,6 +240,7 @@ pub(super) async fn pick_save_path(app: &Rc<App>) -> Result<Option<PathBuf>, Str
 }
 
 pub(super) async fn open(app: Rc<App>) {
+    inku_diag::actions::did("open a file");
     if app.busy.get() {
         app.file_status.blocked(FileAction::Open);
         return;

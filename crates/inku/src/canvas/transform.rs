@@ -502,6 +502,7 @@ impl InkCanvas {
     /// Ctrl+C (or Ctrl+X with `cut`): keep the selection, or with none everything drawn.
     /// A cut also takes it off the canvas (one undo step).
     pub fn copy_selection(&self, cut: bool) {
+        inku_diag::actions::did(if cut { "cut" } else { "copy" });
         let mut shared = None; // the picture for the system clipboard (set outside the borrow)
         let changed = {
             let mut st = self.state();
@@ -572,6 +573,7 @@ impl InkCanvas {
             if st.transform.is_none() {
                 return false;
             }
+            inku_diag::actions::did("apply a transform");
             if st.mode == Mode::Xform {
                 let b = st.button;
                 st.release(b); // finish the drag first
@@ -598,6 +600,7 @@ impl InkCanvas {
             if st.transform.is_none() {
                 return false;
             }
+            inku_diag::actions::did("cancel a transform");
             if st.mode == Mode::Xform {
                 st.mode = Mode::Idle;
             }
