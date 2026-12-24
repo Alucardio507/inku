@@ -1,10 +1,12 @@
-//! The colours of the whole interface, taken from the living background as they are: its ground is the
+//! The colours of the whole interface, taken from the living background: its ground is the
 //! ground of every menu, its first ink the sliders, switches and whatever is pressed or chosen, all alike. So the menus are white,
 //! black or all one strong colour whenever the background is, and change with it.
 //!
 //! The stylesheets name them `@inku_ground`, `@inku_text`, ... (`css`), what is drawn by hand asks `now()`.
-//! Only what could not be read is changed: text is white or near black, whichever shows, and an ink too
-//! faint on the ground gets lighter or darker. A window without the focus looks the same (`keep_colours`). Without the living background: dark grey and blue.
+//! The ground is never changed; what is on it adapts: text is white or near black, whichever reads, an ink too faint gets
+//! lighter or darker, and buttons, fields and tracks are filled with a little `well`: the text's colour, or on a strong
+//! ground its opposite, so that text on them reads better, not worse. Text that matters less is `dim`, a solid colour
+//! that still reads: never make text faint with an opacity. A window without the focus looks the same (`keep_colours`). Without the living background: dark grey and blue.
 
 use crate::backdrop::{linear_of, oklab, srgb_of};
 use gtk4 as gtk;
@@ -26,6 +28,10 @@ pub(crate) struct Source {
 pub(crate) struct Theme {
     pub(crate) ground: Rgb,
     pub(crate) text: Rgb,
+    /// Text that matters less.
+    pub(crate) dim: Rgb,
+    /// What buttons, fields and tracks are filled with, see-through.
+    pub(crate) well: Rgb,
     /// What a slider is filled with, and its knob.
     pub(crate) accent: Rgb,
     pub(crate) knob: Rgb,
@@ -50,6 +56,8 @@ const BLUE: Rgb = (0.2, 0.55, 1.0);
 const PLAIN: Theme = Theme {
     ground: hex8(0x1c1c1f),
     text: hex8(0xececef),
+    dim: hex8(0xb6b6be),
+    well: hex8(0xececef),
     accent: hex8(0x4c9aff),
     knob: hex8(0xf4f4f6),
     chosen: hex8(0x4c9aff),
@@ -65,9 +73,15 @@ const WHITE: Lab = [1.0, 0.0, 0.0];
 const INK: Lab = [0.20, 0.0, 0.0];
 /// Less chroma than this is no colour.
 const GREY: f32 = 0.04;
-/// Contrast (WCAG) that text needs at least before the other of white and black is taken, and that an ink needs.
-const READ: f32 = 3.0;
-const SHOWS: f32 = 1.8;
+/// For text on a ground or an ink of middling lightness.
+const BLACK: Lab = [0.10, 0.0, 0.0];
+/// Contrast (WCAG): white is the text's colour on a ground where it has this much, else near black is, which then has more than 5.
+const WHITE_FROM: f32 = 3.8;
+/// Text with less than this has none to spare: near black gets blacker, and what lies under text (`well`) goes away from it.
+const AMPLE: f32 = 7.0;
+/// The least for dim text, and for signals and inks.
+const DIM: f32 = 5.2;
+const SHOWS: f32 = 3.0;
 
 fn luminance(c: Lab) -> f32 {
     let [r, g, b] = linear_of(c).map(|v| v.clamp(0.0, 1.0));
@@ -81,7 +95,19 @@ fn contrast(a: Lab, b: Lab) -> f32 {
 
 /// White wherever it can be read, as the background's own lines are, else near black.
 fn text_on(ground: Lab) -> Lab {
-    if contrast(WHITE, ground) >= READ { WHITE } else { INK }
+    if contrast(WHITE, ground) >= WHITE_FROM {
+        WHITE
+    } else if contrast(INK, ground) >= AMPLE {
+        INK
+    } else {
+        BLACK
+    }
+}
+
+/// `text` as far towards the ground as it can still be read well.
+fn dimmed(text: Lab, ground: Lab) -> Lab {
+    let mix = |k: f32| [0, 1, 2].map(|i| text[i] + (ground[i] - text[i]) * k);
+    (0..=15).rev().map(|i| mix(i as f32 * 0.02)).find(|&c| contrast(c, ground) >= DIM).unwrap_or(text)
 }
 
 /// `ink` as it is if it stands out from the ground by `least`, else the nearest lighter or darker one that does.
@@ -107,7 +133,7 @@ fn within((usual, from, to): (f32, f32, f32), ground: Lab, accent: Lab) -> Rgb {
             let c = (0..=10).map(|i| [l, strong * cos, strong * sin].map(|v| v * (1.0 - i as f32 / 10.0))).map(|[_, a, b]| [l, a, b]).find(|&c| linear_of(c).iter().all(|v| (-0.002..=1.002).contains(v)))?;
             let other = 0.4 * (c[1] - ground[1]).hypot(c[2] - ground[2]).min(0.16);
             let score = c[1].hypot(c[2]) + other - 0.0006 * (hue - usual).abs() - 0.05 * ((l > ground[0]) != light) as u8 as f32;
-            (contrast(c, ground) >= READ).then_some((score, c))
+            (contrast(c, ground) >= SHOWS).then_some((score, c))
         })
         .max_by(|a, b| a.0.total_cmp(&b.0))
         .map_or(rgb(text_on(ground)), |(_, c)| rgb(c))
@@ -132,15 +158,19 @@ impl Theme {
         let accent = ink(from.inks[0]);
         // (One colour for all that is set: a slider's fill, a switch, a button pressed or chosen.)
         let chosen = accent;
-        let on_chosen = if contrast(ground, chosen) >= 4.0 { ground } else { text_on(chosen) };
+        let on_chosen = if contrast(ground, chosen) >= WHITE_FROM { ground } else { text_on(chosen) };
+        let opposite = if text == WHITE { BLACK } else { WHITE };
+        let well = if contrast(text, ground) >= AMPLE { text } else { opposite };
         // Green, amber and red keep their meaning while they can be told from the ground.
         let signal = |c: Rgb| {
             let c = oklab([c.0, c.1, c.2].map(|v| (v * 255.0).round() as u8));
-            rgb(shown_on(c, ground, READ).filter(|&c| apart(c, ground) > 0.25).unwrap_or(text))
+            rgb(shown_on(c, ground, WHITE_FROM).filter(|&c| apart(c, ground) > 0.25).unwrap_or(text))
         };
         Theme {
             ground: rgb(ground),
             text: rgb(text),
+            dim: rgb(dimmed(text, ground)),
+            well: rgb(well),
             accent: rgb(accent),
             knob: rgb(accent),
             chosen: rgb(chosen),
@@ -154,16 +184,12 @@ impl Theme {
         }
     }
 
-    /// The text's colour, `k` of the way to the ground: for what matters less.
-    pub(crate) fn dim(&self, k: f32) -> Rgb {
-        let mix = |a: f32, b: f32| a + (b - a) * k;
-        (mix(self.text.0, self.ground.0), mix(self.text.1, self.ground.1), mix(self.text.2, self.ground.2))
-    }
-
     fn css(&self) -> String {
         let named = [
             ("ground", self.ground),
             ("text", self.text),
+            ("dim", self.dim),
+            ("well", self.well),
             ("accent", self.accent),
             ("knob", self.knob),
             ("chosen", self.chosen),
@@ -344,9 +370,12 @@ mod tests {
             for &ink in colours.iter().step_by(5) {
                 let t = Theme::of(&Source { ground, inks: [ink, ink] });
                 let seen = |a: Rgb, b: Rgb, least: f32| contrast(lab(a), lab(b)) > least;
-                assert!(seen(t.text, t.ground, 2.9) && seen(t.on_chosen, t.chosen, 2.9), "{ground:?} {ink:?} {t:?}");
-                assert!(seen(t.accent, t.ground, 1.7) && seen(t.chosen, t.ground, 1.7), "{ground:?} {ink:?} {t:?}");
-                assert!([t.good, t.caution, t.danger].iter().all(|&c| seen(c, t.ground, 2.8)), "{ground:?} {t:?}");
+                assert!(seen(t.text, t.ground, 3.7) && seen(t.dim, t.ground, 3.7) && seen(t.on_chosen, t.chosen, 3.7), "{ground:?} {ink:?} {t:?}");
+                // A button's fill never takes from text that has nothing to spare.
+                let on_well = lab([0, 1, 2].map(|i| [t.ground.0, t.ground.1, t.ground.2][i] * 0.86 + [t.well.0, t.well.1, t.well.2][i] * 0.14).into());
+                assert!(contrast(lab(t.text), on_well) > contrast(lab(t.text), lab(t.ground)).min(5.0), "{ground:?} {t:?}");
+                assert!(seen(t.accent, t.ground, 2.9) && seen(t.chosen, t.ground, 2.9), "{ground:?} {ink:?} {t:?}");
+                assert!([t.good, t.caution, t.danger].iter().all(|&c| seen(c, t.ground, 3.6)), "{ground:?} {t:?}");
             }
         }
     }
@@ -357,7 +386,7 @@ mod tests {
             for (c, h) in (0..12).flat_map(|h| [0.0, 0.1, 0.18].map(|c: f32| (c, h as f32 * 0.52))) {
                 let ground = lab(rgb([l, c * h.cos(), c * h.sin()]));
                 let t = Theme::of(&Source { ground, inks: [RED, NAVY] });
-                let (undo, redo) = (lab(t.undo), lab(t.redo));
+                let (undo, redo, ground) = (lab(t.undo), lab(t.redo), lab(t.ground));
                 assert!(contrast(undo, ground) > 2.8 && contrast(redo, ground) > 2.8, "{ground:?} {t:?}");
                 assert!(undo[2] > redo[2] + 0.06 && t.undo.0 > t.undo.2 && t.redo.2 > t.redo.0, "{ground:?} {undo:?} {redo:?}");
                 assert!(undo[1].hypot(undo[2]) > 0.06 && redo[1].hypot(redo[2]) > 0.06, "{ground:?} {undo:?} {redo:?}");

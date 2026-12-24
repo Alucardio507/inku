@@ -116,7 +116,7 @@ impl State {
         let (x, y) = (self.pointer.0.round() as f32, self.pointer.1.round() as f32);
         let colour = self.rgba_at(self.pointer.0, self.pointer.1);
         let theme = crate::theme::now();
-        let dim = crate::theme::hex(theme.dim(0.3));
+        let dim = crate::theme::hex(theme.dim);
         label.set_markup(&match colour {
             Some(((r, g, b), a)) => {
                 let opacity = if a < 255 {

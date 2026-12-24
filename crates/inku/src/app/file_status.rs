@@ -79,7 +79,7 @@ impl Badge {
             Self::Done => theme.good,
             Self::Failed | Self::Blocked => theme.danger,
             Self::Warning => theme.caution,
-            Self::Cancelled => theme.dim(0.3),
+            Self::Cancelled => theme.dim,
         }
     }
 

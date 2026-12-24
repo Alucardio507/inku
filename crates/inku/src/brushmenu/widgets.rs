@@ -196,7 +196,7 @@ impl Range {
         let (track_start, track_span) = track_geometry(w);
         cr.set_line_cap(cairo::LineCap::Round);
         cr.set_line_width(6.0);
-        crate::theme::set_source(cr, theme.text, 0.16 * dim); // the track
+        crate::theme::set_source(cr, theme.well, 0.24 * dim); // the track
         cr.move_to(track_start, y);
         cr.line_to(track_start + track_span, y);
         let _ = cr.stroke();

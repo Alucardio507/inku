@@ -4,12 +4,12 @@
 .ink-fx scale.ink-fx-snap marks mark indicator {
     min-height: 7px;
     min-width: 2px;
-    color: alpha(@inku_text, 0.75);
+    color: @inku_dim;
     background-color: alpha(@inku_text, 0.75);
 }
 .ink-fx-notch, .ink-fx-body {
     background-color: @inku_ground;
-    border: 1px solid alpha(@inku_text, 0.09);
+    border: 1px solid alpha(@inku_text, 0.20);
 }
 .ink-fx-notch {
     border-bottom: none;
@@ -28,7 +28,7 @@
 }
 .ink-fx label {
     font-size: 13px;
-    color: alpha(@inku_text, 0.85);
+    color: @inku_text;
 }
 .ink-fx label.ink-fx-name {
     font-weight: 500;
@@ -39,22 +39,22 @@
     border: none;
     border-radius: 8px;
     box-shadow: none;
-    background: alpha(@inku_text, 0.10);
+    background: alpha(@inku_well, 0.14);
     color: @inku_text;
     font-size: 13px;
     transition: background 120ms ease;
 }
 .ink-fx button:hover {
-    background: alpha(@inku_text, 0.18);
+    background: alpha(@inku_well, 0.24);
 }
 /* The effect's name: a button that opens the list of effects. */
 .ink-fx menubutton.ink-fx-titlebtn > button {
     padding: 0 10px;
     min-height: 28px;
-    background: alpha(@inku_text, 0.08);
+    background: alpha(@inku_well, 0.12);
 }
 .ink-fx menubutton.ink-fx-titlebtn > button:hover {
-    background: alpha(@inku_text, 0.16);
+    background: alpha(@inku_well, 0.24);
 }
 .ink-fx menubutton.ink-fx-titlebtn label {
     font-size: 14.5px;
@@ -68,7 +68,7 @@
     background: transparent;
 }
 .ink-fx button.ink-fx-item:hover {
-    background: alpha(@inku_text, 0.10);
+    background: alpha(@inku_well, 0.14);
 }
 .ink-fx button.ink-fx-item.current {
     background: @inku_chosen;
@@ -91,7 +91,7 @@
 .ink-fx button.ink-fx-preview.held {
     background: transparent;
     border-color: alpha(@inku_text, 0.38);
-    color: alpha(@inku_text, 0.75);
+    color: @inku_dim;
     font-weight: normal;
 }
 .ink-fx button.ink-fx-preview:not(.held) label, .ink-fx button.ink-fx-ok label {
@@ -121,18 +121,18 @@
     font-size: 14px;
 }
 .ink-fx button.ink-fx-fold:hover {
-    background: alpha(@inku_text, 0.14);
+    background: alpha(@inku_well, 0.24);
 }
 .ink-fx dropdown button,
 .ink-fx colorbutton button {
     min-height: 26px;
     padding: 0 8px;
-    background: alpha(@inku_text, 0.13);
+    background: alpha(@inku_well, 0.20);
     border: 1px solid alpha(@inku_text, 0.20);
 }
 .ink-fx dropdown button:hover,
 .ink-fx colorbutton button:hover {
-    background: alpha(@inku_text, 0.20);
+    background: alpha(@inku_well, 0.20);
 }
 /* A colour setting: a swatch that opens the colour wheel (color.rs `ColourButton`). */
 .ink-fx button.ink-colour-button {
@@ -141,7 +141,7 @@
 }
 .ink-fx popover > contents {
     background-color: @inku_ground;
-    border: 1px solid alpha(@inku_text, 0.12);
+    border: 1px solid alpha(@inku_text, 0.20);
     border-radius: 12px;
     padding: 4px;
 }
@@ -154,7 +154,7 @@
     padding: 2px 6px;
 }
 .ink-fx popover listview row:hover {
-    background: alpha(@inku_text, 0.08);
+    background: alpha(@inku_well, 0.12);
 }
 .ink-fx popover listview row:selected {
     background: @inku_chosen;
@@ -170,7 +170,7 @@
     min-width: 60px;
 }
 .ink-fx scale trough {
-    background: alpha(@inku_text, 0.16);
+    background: alpha(@inku_well, 0.24);
     border: none;
     border-radius: 99px;
     min-height: 6px;
@@ -207,9 +207,9 @@
 }
 /* Switches: styled app-wide in dock.rs (`.ink-fx switch, .ink-brush switch`). */
 .ink-chips label.ink-chip-group {
-    font-size: 11px;
+    font-size: 12px;
     font-weight: 700;
-    color: alpha(@inku_text, 0.72);
+    color: @inku_dim;
     margin: 6px 2px 1px 2px;
 }
 .ink-chips button.ink-chip {
@@ -218,7 +218,7 @@
     border: none;
     border-radius: 8px;
     box-shadow: none;
-    background: alpha(@inku_text, 0.08);
+    background: alpha(@inku_well, 0.12);
     color: @inku_text;
     transition: background 120ms ease;
 }
@@ -227,7 +227,7 @@
     color: @inku_text;
 }
 .ink-chips button.ink-chip:hover {
-    background: alpha(@inku_text, 0.17);
+    background: alpha(@inku_well, 0.24);
 }
 .ink-chips button.ink-chip.current {
     background: @inku_chosen;

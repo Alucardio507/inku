@@ -2,27 +2,27 @@
     background-color: @inku_ground;
     color: @inku_text;
     border-radius: 12px;
-    box-shadow: 0 6px 22px alpha(black, 0.45), 0 0 0 1px alpha(@inku_text, 0.07);
+    box-shadow: 0 6px 22px alpha(black, 0.45), 0 0 0 1px alpha(@inku_text, 0.18);
 }
 .ink-ask label { color: @inku_text; }
-.ink-ask.info .ink-ask-badge { background-color: alpha(@inku_text, 0.07); color: alpha(@inku_text, 0.8); }
+.ink-ask.info .ink-ask-badge { background-color: alpha(@inku_well, 0.12); color: @inku_dim; }
 .ink-ask spinbutton {
-    background-color: alpha(@inku_text, 0.06); border: 1px solid alpha(@inku_text, 0.10); border-radius: 9px;
+    background-color: alpha(@inku_well, 0.10); border: 1px solid alpha(@inku_text, 0.20); border-radius: 9px;
     box-shadow: none; color: @inku_text; outline: none;
 }
 .ink-ask spinbutton:focus-within { border-color: alpha(@inku_text, 0.28); }
 .ink-ask spinbutton text { color: @inku_text; font-feature-settings: "tnum"; }
 .ink-ask spinbutton > button {
     min-height: 0; min-width: 0; padding: 0 9px; border: 0; border-radius: 0;
-    background: none; color: alpha(@inku_text, 0.7);
+    background: none; color: @inku_dim;
 }
-.ink-ask spinbutton > button:hover { background-color: alpha(@inku_text, 0.08); color: @inku_text; }
+.ink-ask spinbutton > button:hover { background-color: alpha(@inku_well, 0.12); color: @inku_text; }
 .ink-ask check {
-    background-image: none; background-color: alpha(@inku_text, 0.08); border: 1px solid alpha(@inku_text, 0.2);
+    background-image: none; background-color: alpha(@inku_well, 0.12); border: 1px solid alpha(@inku_text, 0.2);
     border-radius: 5px; box-shadow: none; color: @inku_on_chosen;
 }
 .ink-ask check:checked { background-color: @inku_chosen; border-color: @inku_chosen; }
-.ink-ask checkbutton label { color: alpha(@inku_text, 0.85); font-size: 12px; }
+.ink-ask checkbutton label { color: @inku_text; font-size: 12px; }
 .ink-ask .ink-ask-badge {
     min-width: 28px; min-height: 28px; border-radius: 99px;
     font-size: 14px; font-weight: 700;
@@ -30,29 +30,29 @@
 .ink-ask.danger .ink-ask-badge { background-color: alpha(@inku_danger, 0.12); color: @inku_danger; }
 .ink-ask.caution .ink-ask-badge { background-color: alpha(@inku_caution, 0.12); color: @inku_caution; }
 .ink-ask .ink-ask-title { font-size: 14px; font-weight: 600; }
-.ink-ask .ink-ask-detail { font-size: 12px; color: alpha(@inku_text, 0.72); }
-.ink-ask .ink-ask-facts { background-color: alpha(@inku_text, 0.035); border-radius: 8px; padding: 8px 10px; }
-.ink-ask .ink-ask-facts label { font-size: 11.5px; font-feature-settings: "tnum"; }
-.ink-ask .ink-ask-facts .ink-ask-fact-glyph { color: alpha(@inku_text, 0.72); }
-.ink-ask .ink-ask-facts .ink-ask-fact-what { color: alpha(@inku_text, 0.72); }
-.ink-ask .ink-ask-facts .ink-ask-fact { color: alpha(@inku_text, 0.9); }
+.ink-ask .ink-ask-detail { font-size: 12px; color: @inku_dim; }
+.ink-ask .ink-ask-facts { background-color: alpha(@inku_well, 0.07); border-radius: 8px; padding: 8px 10px; }
+.ink-ask .ink-ask-facts label { font-size: 12px; font-feature-settings: "tnum"; }
+.ink-ask .ink-ask-facts .ink-ask-fact-glyph { color: @inku_dim; }
+.ink-ask .ink-ask-facts .ink-ask-fact-what { color: @inku_dim; }
+.ink-ask .ink-ask-facts .ink-ask-fact { color: @inku_text; }
 .ink-ask .ink-ask-facts .unsaved { color: @inku_danger; }
 .ink-ask button {
     min-height: 30px; padding: 0 11px; border-radius: 8px; border: 0;
-    background-image: none; background-color: alpha(@inku_text, 0.07); box-shadow: none; color: @inku_text;
+    background-image: none; background-color: alpha(@inku_well, 0.12); box-shadow: none; color: @inku_text;
 }
 .ink-ask button label { color: inherit; }
-.ink-ask button:hover { background-color: alpha(@inku_text, 0.13); }
+.ink-ask button:hover { background-color: alpha(@inku_well, 0.20); }
 .ink-ask button:focus-visible { outline: 2px solid alpha(@inku_chosen, 0.8); outline-offset: 1px; }
 .ink-ask .ink-ask-key {
-    font-size: 10px; padding: 0 4px; border-radius: 4px; margin-left: 2px;
-    border: 1px solid alpha(currentColor, 0.25); opacity: 0.75;
+    font-size: 12px; padding: 0 4px; border-radius: 4px; margin-left: 2px;
+    border: 1px solid alpha(currentColor, 0.45);
 }
 .ink-ask button.ink-ask-save { background-color: @inku_chosen; color: @inku_on_chosen; font-weight: 600; }
 .ink-ask button.ink-ask-save:hover { background-color: mix(@inku_chosen, @inku_on_chosen, 0.18); }
-.ink-ask.danger button.ink-ask-go { color: @inku_danger; background-color: alpha(@inku_text, 0.05); }
+.ink-ask.danger button.ink-ask-go { color: @inku_danger; background-color: alpha(@inku_well, 0.08); }
 .ink-ask.danger button.ink-ask-go:hover { background-color: alpha(@inku_danger, 0.18); }
-.ink-ask.caution button.ink-ask-go { color: @inku_caution; background-color: alpha(@inku_text, 0.05); }
+.ink-ask.caution button.ink-ask-go { color: @inku_caution; background-color: alpha(@inku_well, 0.08); }
 .ink-ask.caution button.ink-ask-go:hover { background-color: alpha(@inku_caution, 0.18); }
 /* The size card's ratio chips and halve/double/swap; the chip matching the shape is lit. */
 .ink-ask button.ink-size-chip { min-height: 26px; padding: 0 6px; font-size: 12px; border-radius: 8px; font-variant-numeric: tabular-nums; }
@@ -61,6 +61,6 @@
 .ink-ask button.ink-size-side { min-width: 44px; font-size: 13px; }
 /* The size card's shape preview: a button showing the paper, lit on hover (click: its colour). */
 .ink-ask button.ink-size-paper { padding: 4px; min-height: 0; background-color: transparent; border-radius: 10px; }
-.ink-ask button.ink-size-paper:hover { background-color: alpha(@inku_text, 0.07); }
+.ink-ask button.ink-size-paper:hover { background-color: alpha(@inku_well, 0.12); }
 /* Under a sheet (a card inside the window): the canvas and the dock, dimmed. */
 .ink-ask-scrim { background-color: alpha(black, 0.32); }

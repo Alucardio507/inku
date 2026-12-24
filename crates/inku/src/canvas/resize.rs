@@ -299,7 +299,7 @@ impl State {
         // The size, in a card just outside the rim (above, or below near the top of the window).
         let px = brush_px(self.style(r.tool).default_width);
         let mut markup = String::new();
-        let (dim, limit) = (crate::theme::hex(theme.dim(0.3)), crate::theme::hex(theme.caution));
+        let (dim, limit) = (crate::theme::hex(theme.dim), crate::theme::hex(theme.caution));
         if r.tool != Tool::Pen {
             markup += &format!("<span size=\"small\" foreground=\"{dim}\">{}</span>\n", r.tool.label());
         }

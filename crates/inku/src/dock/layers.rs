@@ -10,7 +10,7 @@ pub(super) const ROW_GAP: f64 = 5.0;
 
 pub(super) const ROW_PITCH: f64 = ROW_H + ROW_GAP;
 
-pub(super) const ROW_W: i32 = 248;
+pub(super) const ROW_W: i32 = 280;
 
 /// A layer row's thumbnail: as tall as the row inside its 3px padding.
 pub(super) const PREVIEW_W: i32 = 56;
@@ -309,7 +309,6 @@ impl Inner {
         let number = gtk::Label::new(Some(&(info.index + 1).to_string()));
         number.set_width_chars(2);
         number.set_xalign(1.0);
-        number.set_opacity(0.55);
         number.set_valign(gtk::Align::Center);
         number.set_tooltip_text(Some("Place in the stack (1 = bottom)"));
 

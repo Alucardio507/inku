@@ -3,7 +3,7 @@
    corners by `set_overflow` in app/mod.rs: CSS has no overflow property.) */
 popover.ink-brush > contents {
     background-color: @inku_ground;
-    border: 1px solid alpha(@inku_text, 0.12);
+    border: 1px solid alpha(@inku_text, 0.20);
     border-radius: 18px;
     padding: 0;
     color: @inku_text;
@@ -13,21 +13,21 @@ popover.ink-brush > contents {
     color: @inku_text;
 }
 .ink-brush-body label {
-    font-size: 12px;
+    font-size: 13px;
     font-weight: 600;
 }
-.ink-brush-body label.brush-title {
-    font-size: 14px;
+.ink-brush-body label.brush-title, .ink-settings label.brush-title, .ink-layers-body label.brush-title {
+    font-size: 15px;
     font-weight: 700;
 }
 .ink-brush-body label.dim, .ink-brush-body label.range-value {
-    font-size: 11px;
+    font-size: 12px;
     font-weight: 500;
-    opacity: 0.75;
+    color: @inku_dim;
     font-variant-numeric: tabular-nums;
 }
 .ink-brush-body button {
-    background: alpha(@inku_text, 0.10);
+    background: alpha(@inku_well, 0.14);
     color: inherit;
     border: none;
     border-radius: 10px;
@@ -36,14 +36,14 @@ popover.ink-brush > contents {
     padding: 0 12px;
 }
 .ink-brush-body button:hover {
-    background: alpha(@inku_text, 0.18);
+    background: alpha(@inku_well, 0.24);
 }
 /* Switches (effect bar, brush menu, settings): a clear outline and a solid knob, filled when on
    (grey on grey was hard to see). */
 .ink-fx switch, .ink-brush switch {
     min-width: 44px;
     min-height: 24px;
-    background: alpha(@inku_text, 0.22);
+    background: alpha(@inku_well, 0.22);
     border: 1px solid alpha(@inku_text, 0.45);
     border-radius: 99px;
     box-shadow: none;
@@ -72,7 +72,7 @@ popover.ink-brush > contents {
 .ink-brush-body .ink-segmented button {
     border-radius: 0;
     padding: 0 8px;
-    font-size: 11px;
+    font-size: 12px;
 }
 .ink-brush-body .ink-segmented button:first-child {
     border-radius: 10px 0 0 10px;
@@ -94,7 +94,7 @@ popover.ink-brush > contents {
 .ink-mode-list button.ink-mode {
     min-height: 28px;
     padding: 0 6px;
-    font-size: 11px;
+    font-size: 12px;
     border-radius: 8px;
 }
 .ink-mode-list button.ink-mode:checked {
@@ -102,7 +102,7 @@ popover.ink-brush > contents {
     color: @inku_on_chosen;
 }
 .ink-brush-body scale trough, .ink-settings scale trough {
-    background: alpha(@inku_text, 0.16);
+    background: alpha(@inku_well, 0.24);
     border-radius: 99px;
     min-height: 6px;
 }
@@ -119,8 +119,8 @@ popover.ink-brush > contents {
     box-shadow: 0 1px 3px alpha(black, 0.4);
 }
 .ink-brush-body scale marks label {
-    font-size: 10px;
-    opacity: 0.75;
+    font-size: 12px;
+    font-weight: 400;
 }
 /* Breeze's scrollbar thumb is 6px + 2*5px border with -9px margins: -2px across, which GTK
    warns about ('GtkGizmo (slider) reported min width -2') for every scrolled list. 8px makes
@@ -152,15 +152,19 @@ window.csd {
     background-color: @inku_ground;
 }
 /* Settings: section titles, buttons and the window-shape chips as in the brush editor. */
-.ink-settings label.ink-section {
-    font-size: 11px;
+.ink-settings label {
+    font-size: 13px;
     font-weight: 600;
-    opacity: 0.75;
-    margin-top: 4px;
+}
+.ink-settings label.ink-section {
+    font-size: 12px;
+    font-weight: 700;
+    color: @inku_dim;
+    margin-top: 6px;
     margin-bottom: -4px;
 }
 .ink-settings button {
-    background: alpha(@inku_text, 0.10);
+    background: alpha(@inku_well, 0.14);
     color: inherit;
     border: none;
     border-radius: 10px;
@@ -169,7 +173,7 @@ window.csd {
     padding: 0 10px;
 }
 .ink-settings button:hover {
-    background: alpha(@inku_text, 0.18);
+    background: alpha(@inku_well, 0.24);
 }
 .ink-settings button:checked {
     background: @inku_chosen;
@@ -177,7 +181,7 @@ window.csd {
 }
 .ink-settings button.ink-mode {
     padding: 0 4px;
-    font-size: 11px;
+    font-size: 12px;
     border-radius: 8px;
     font-variant-numeric: tabular-nums;
 }
@@ -194,12 +198,12 @@ button.ink-colour-button, .ink-settings button.ink-colour-button {
 }
 .ink-wheel {
     background-color: @inku_ground;
-    border: 1px solid alpha(@inku_text, 0.12);
+    border: 1px solid alpha(@inku_text, 0.20);
     border-radius: 16px;
     color: @inku_text;
 }
 .ink-wheel button {
-    background: alpha(@inku_text, 0.10);
+    background: alpha(@inku_well, 0.14);
     color: inherit;
     border: none;
     border-radius: 10px;
@@ -207,12 +211,13 @@ button.ink-colour-button, .ink-settings button.ink-colour-button {
     min-height: 32px;
 }
 .ink-wheel button:hover {
-    background: alpha(@inku_text, 0.18);
+    background: alpha(@inku_well, 0.24);
 }
 .ink-dock {
     background-color: @inku_ground;
-    border: 1px solid alpha(@inku_text, 0.12);
+    border: 1px solid alpha(@inku_text, 0.20);
     border-radius: 22px;
+    box-shadow: 0 4px 14px alpha(black, 0.28);
     padding: 14px 8px;
     color: @inku_text;
 }
@@ -221,11 +226,11 @@ button.ink-colour-button, .ink-settings button.ink-colour-button {
     padding: 2px 4px;
     border-radius: 8px;
 }
-.ink-dock label {
-    font-size: 11px;
+/* (Only the dock's own: the panels opened from it are inside it too, and have their own text.) */
+.ink-dock > label, .ink-dock > * > label, .ink-dock > * > * > label {
+    font-size: 12px;
     font-weight: 600;
     font-variant-numeric: tabular-nums;
-    opacity: 0.8;
 }
 .ink-dock scale.ink-dock-slider {
     min-width: 40px;
@@ -233,7 +238,7 @@ button.ink-colour-button, .ink-settings button.ink-colour-button {
     padding: 0;
 }
 .ink-dock scale.ink-dock-slider trough {
-    background: alpha(@inku_text, 0.14);
+    background: alpha(@inku_well, 0.24);
     border: none;
     border-radius: 99px;
     min-width: 12px;
@@ -256,7 +261,7 @@ button.ink-colour-button, .ink-settings button.ink-colour-button {
     opacity: 0.35;
 }
 .ink-dock button.dock-tool {
-    background: alpha(@inku_text, 0.10);
+    background: alpha(@inku_well, 0.14);
     color: inherit;
     border: none;
     border-radius: 12px;
@@ -284,11 +289,11 @@ button.ink-colour-button, .ink-settings button.ink-colour-button {
     color: @inku_text;
 }
 .ink-layers-body label {
-    font-size: 12px;
+    font-size: 13px;
     font-weight: 600;
 }
 .ink-layers-body button {
-    background: alpha(@inku_text, 0.10);
+    background: alpha(@inku_well, 0.14);
     color: inherit;
     border: none;
     border-radius: 8px;
@@ -297,12 +302,12 @@ button.ink-colour-button, .ink-settings button.ink-colour-button {
     padding: 0 8px;
 }
 .ink-layers-body button:hover {
-    background: alpha(@inku_text, 0.18);
+    background: alpha(@inku_well, 0.24);
 }
 .ink-layer-row {
     padding: 3px;
     border-radius: 9px;
-    background: alpha(@inku_text, 0.035);
+    background: alpha(@inku_well, 0.07);
 }
 /* The selected layer and the layers picked with it (Ctrl / Shift + click): a solid accent
    fill, as every other chosen thing in the app. The selected one (the one
@@ -320,12 +325,9 @@ button.ink-colour-button, .ink-settings button.ink-colour-button {
 .ink-layer-row button.layer-name {
     background: transparent;
     min-height: 30px;
-}
-.ink-layer-row button.layer-name label {
-    opacity: 0.70;
+    padding: 0 4px;
 }
 .ink-layer-row.selected button.layer-name label, .ink-layer-row.picked button.layer-name label {
-    opacity: 1;
     color: @inku_on_chosen;
 }
 .ink-layer-row.selected button.layer-name label {
@@ -349,7 +351,7 @@ button.ink-colour-button, .ink-settings button.ink-colour-button {
     min-height: 18px;
 }
 .ink-layer-scroll {
-    min-width: 258px;
+    min-width: 290px;
     min-height: 220px;
 }
 .ink-layer-scroll > viewport {
@@ -361,6 +363,12 @@ button.ink-colour-button, .ink-settings button.ink-colour-button {
     padding: 0;
     margin-left: 2px;
     font-size: 16px;
+}
+.ink-layer-row.selected button.layer-delete, .ink-layer-row.picked button.layer-delete {
+    background: transparent;
+}
+.ink-layer-row.selected button.layer-delete:hover, .ink-layer-row.picked button.layer-delete:hover {
+    background: alpha(@inku_on_chosen, 0.20);
 }
 .ink-layer-menu {
     padding: 8px;
@@ -376,7 +384,7 @@ button.ink-colour-button, .ink-settings button.ink-colour-button {
 /* No background: a halo of the ground's colour keeps the text readable on the drawing and on the background. */
 .ink-winbar label.ink-wintitle {
     font-size: 12px;
-    font-weight: 500;
+    font-weight: 600;
     font-variant-numeric: tabular-nums;
     text-shadow: 0 0 2px @inku_ground, 0 0 3px @inku_ground, 0 0 5px @inku_ground;
 }
@@ -391,10 +399,10 @@ button.ink-colour-button, .ink-settings button.ink-colour-button {
     -gtk-icon-shadow: 0 0 2px @inku_ground, 0 0 3px @inku_ground, 0 0 5px @inku_ground;
 }
 .ink-winbar windowcontrols button:hover {
-    background: alpha(@inku_text, 0.16);
+    background: alpha(@inku_well, 0.24);
 }
 .ink-wheel entry.ink-hex, .ink-wheel entry.ink-num {
-    background: alpha(@inku_text, 0.08);
+    background: alpha(@inku_well, 0.12);
     color: inherit;
     border: none;
     border-radius: 10px;
@@ -410,7 +418,7 @@ button.ink-colour-button, .ink-settings button.ink-colour-button {
     font-size: 12px;
 }
 .ink-wheel entry.ink-hex:focus-within, .ink-wheel entry.ink-num:focus-within {
-    background: alpha(@inku_text, 0.14);
+    background: alpha(@inku_well, 0.24);
 }
 .ink-wheel entry.ink-hex.error, .ink-wheel entry.ink-num.error {
     background: alpha(@inku_danger, 0.35);
@@ -428,7 +436,7 @@ button.ink-colour-button, .ink-settings button.ink-colour-button {
 .ink-wheel label.ink-axis {
     font-size: 12px;
     font-weight: 700;
-    opacity: 0.75;
+    color: @inku_dim;
     min-width: 14px;
 }
 .ink-wheel button.ink-model {
@@ -445,13 +453,13 @@ button.ink-colour-button, .ink-settings button.ink-colour-button {
     border-radius: 99px;
 }
 .ink-wheel button.ink-swatch:hover {
-    background: alpha(@inku_text, 0.14);
+    background: alpha(@inku_well, 0.24);
 }
 .ink-wheel button.ink-swatch.current {
     box-shadow: inset 0 0 0 2px @inku_chosen;
 }
 .ink-dock button.dock-color {
-    background: alpha(@inku_text, 0.10);
+    background: alpha(@inku_well, 0.14);
     border: none;
     border-radius: 99px;
     box-shadow: none;
@@ -460,10 +468,10 @@ button.ink-colour-button, .ink-settings button.ink-colour-button {
     padding: 0;
 }
 .ink-dock button.dock-color:hover {
-    background: alpha(@inku_text, 0.18);
+    background: alpha(@inku_well, 0.24);
 }
 .ink-dock button.dock-tool:hover {
-    background: alpha(@inku_text, 0.18);
+    background: alpha(@inku_well, 0.24);
 }
 .ink-dock button.dock-tool:active {
     background: @inku_chosen;
@@ -472,20 +480,20 @@ button.ink-colour-button, .ink-settings button.ink-colour-button {
 
 /* The tuning window: pages at the left, cards of rows at the right. */
 .ink-tuning { font-size: 13px; }
-.ink-tuning label.dim { font-size: 11px; color: alpha(@inku_text, 0.72); }
+.ink-tuning label.dim { font-size: 12px; color: @inku_dim; }
 .ink-tuning label.ink-page-title { font-size: 17px; font-weight: 700; }
 .ink-tuning label.ink-card-title { font-size: 14px; font-weight: 700; }
-.ink-tuning label.ink-head { font-size: 11px; font-weight: 700; color: alpha(@inku_text, 0.72); margin: 8px 8px 2px 8px; }
+.ink-tuning label.ink-head { font-size: 12px; font-weight: 700; color: @inku_dim; margin: 8px 8px 2px 8px; }
 .ink-tuning label.ink-tnum { font-feature-settings: "tnum"; }
-.ink-tuning .ink-card { background-color: alpha(@inku_text, 0.05); border-radius: 12px; padding: 4px 0; }
+.ink-tuning .ink-card { background-color: alpha(@inku_well, 0.08); border-radius: 12px; padding: 4px 0; }
 .ink-tuning .ink-card-head { padding: 8px 12px; }
 .ink-tuning .ink-knob { padding: 5px 8px 7px 12px; }
 .ink-tuning .ink-knob.changed { box-shadow: inset 4px 0 @inku_accent; }
 .ink-tuning .ink-knob.changed label.ink-name { font-weight: 700; }
 .ink-tuning .ink-pages button { padding: 0 8px; min-height: 28px; background-color: transparent; border-radius: 8px; }
-.ink-tuning .ink-pages button:hover { background-color: alpha(@inku_text, 0.12); }
+.ink-tuning .ink-pages button:hover { background-color: alpha(@inku_well, 0.12); }
 .ink-tuning .ink-pages button:checked { background-color: @inku_chosen; color: @inku_on_chosen; }
-.ink-tuning label.ink-state { font-size: 11px; font-weight: 700; padding: 1px 8px; border-radius: 99px; background-color: alpha(@inku_text, 0.12); }
+.ink-tuning label.ink-state { font-size: 12px; font-weight: 700; padding: 1px 8px; border-radius: 99px; background-color: alpha(@inku_well, 0.12); }
 .ink-tuning label.ink-state.there { background-color: @inku_chosen; color: @inku_on_chosen; }
 .ink-tuning spinbutton { min-height: 0; padding: 0 0 0 6px; }
 popover.ink-tuning.background > contents { padding: 10px; }
@@ -493,12 +501,12 @@ popover.ink-tuning.background > contents { padding: 10px; }
 .ink-tuning scale { padding-top: 0; padding-bottom: 0; }
 .ink-tuning spinbutton button { min-width: 18px; min-height: 0; padding: 0 2px; background-color: transparent; border-radius: 0; }
 .ink-tuning button.ink-small { min-width: 26px; min-height: 24px; padding: 0; background-color: transparent; }
-.ink-tuning button.ink-small:hover { background-color: alpha(@inku_text, 0.14); }
+.ink-tuning button.ink-small:hover { background-color: alpha(@inku_well, 0.24); }
 .ink-tuning image.ink-eye { min-width: 26px; min-height: 24px; border-radius: 10px; }
-.ink-tuning image.ink-eye:hover { background-color: alpha(@inku_text, 0.14); }
+.ink-tuning image.ink-eye:hover { background-color: alpha(@inku_well, 0.24); }
 .ink-tuning image.ink-eye.held { background-color: @inku_chosen; color: @inku_on_chosen; }
 .ink-tuning label.held { color: @inku_accent; font-weight: 700; }
-.ink-tuning button.ink-small:checked { background-color: alpha(@inku_text, 0.20); color: @inku_text; }
+.ink-tuning button.ink-small:checked { background-color: alpha(@inku_well, 0.20); color: @inku_text; }
 .ink-tuning button.ink-small.linked { background-color: @inku_chosen; color: @inku_on_chosen; }
-.ink-tuning .ink-link { margin-top: 6px; padding: 4px 8px; border-radius: 8px; background-color: alpha(@inku_text, 0.06); }
+.ink-tuning .ink-link { margin-top: 6px; padding: 4px 8px; border-radius: 8px; background-color: alpha(@inku_well, 0.10); }
 .ink-tuning .ink-pages button.hidden label { text-decoration: line-through; opacity: 0.7; }

@@ -161,12 +161,12 @@ fn kbps(kb: f64) -> String {
 
 /// A unit or a key, set back from the numbers.
 fn dim(s: &str) -> String {
-    format!("<span alpha=\"72%\">{s}</span>")
+    format!("<span foreground=\"{}\">{s}</span>", crate::theme::hex(crate::theme::now().dim))
 }
 
 /// `value unit`, the unit dimmed.
 fn num(value: &str, unit: &str) -> String {
-    format!("{value}<span alpha=\"72%\" size=\"small\"> {unit}</span>")
+    format!("{value}<span alpha=\"90%\" size=\"small\"> {unit}</span>")
 }
 
 /// `n thing` or `n things`.
@@ -402,12 +402,12 @@ fn draw_graph(cr: &gtk::cairo::Context, w: f64, h: f64, g: &GraphData) {
     let top = graph_top(budget);
     let y_of = |ms: f64| h - (ms / top).min(1.0) * h;
     cr.select_font_face("Sans", gtk::cairo::FontSlant::Normal, gtk::cairo::FontWeight::Normal);
-    cr.set_font_size(9.0);
+    cr.set_font_size(10.0);
 
     if g.frames.is_empty() {
         let text = "idle · nothing is being painted";
         if let Ok(ext) = cr.text_extents(text) {
-            crate::theme::set_source(cr, crate::theme::now().text, 0.40);
+            crate::theme::set_source(cr, crate::theme::now().dim, 1.0);
             cr.move_to((w - ext.width()) / 2.0, h / 2.0 + ext.height() / 2.0);
             let _ = cr.show_text(text);
         }
@@ -457,7 +457,7 @@ fn draw_graph(cr: &gtk::cairo::Context, w: f64, h: f64, g: &GraphData) {
             crate::theme::set_source(cr, crate::theme::now().ground, 0.80);
             rounded(cr, tx - 3.0, ty - ext.height() - 1.5, ext.width() + 6.0, ext.height() + 3.5, 3.0);
             let _ = cr.fill();
-            crate::theme::set_source(cr, crate::theme::now().text, alpha + 0.25);
+            crate::theme::set_source(cr, crate::theme::now().text, (alpha + 0.50).min(1.0));
             cr.move_to(tx, ty);
             let _ = cr.show_text(&label);
         }

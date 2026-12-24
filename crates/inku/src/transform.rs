@@ -189,7 +189,7 @@ impl Transform {
         let mirrored = if xf.flip_x || xf.flip_y { "   ·   mirrored" } else { "" };
         let rotation = if xf.rotation_mdeg == 0 { String::new() } else { format!("   ·   {:.1}°", xf.angle_degrees()) };
         let theme = crate::theme::now();
-        let (dim, accent) = (crate::theme::hex(theme.dim(0.3)), crate::theme::hex(theme.accent));
+        let (dim, accent) = (crate::theme::hex(theme.dim), crate::theme::hex(theme.accent));
         format!(
             "<b>Transform</b>  <span foreground=\"{dim}\">{what}</span>   <span foreground=\"{accent}\"><b>{mode}</b></span>\n\
              {w} × {h} px   ·   {scale}{rotation}{mirrored}\n\

@@ -82,11 +82,11 @@ pub(super) fn north_arrow(angle: f64, (_, flip_y): (bool, bool)) -> char {
     }
 }
 
-/// The title bar stays faint until the pointer is over it. The fade is stepped on the frame
+/// The title bar stays a little quieter (still easy to read) until the pointer is over it. The fade is stepped on the frame
 /// clock by real frame time (a CSS transition only advanced when something else redrew, so it
 /// stuttered along with the pointer), and the tick runs only while it is fading.
 pub(super) fn fade_on_hover(widget: &gtk::Widget) {
-    const FAINT: f64 = 0.4;
+    const FAINT: f64 = 0.8;
     const IN_SECS: f64 = 0.12;
     const OUT_SECS: f64 = 0.4;
     struct Fade {

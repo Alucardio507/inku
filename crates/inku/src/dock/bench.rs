@@ -219,7 +219,7 @@ fn draw_graph<'a>(cr: &gtk::cairo::Context, w: f64, h: f64, all: impl Iterator<I
         _ = cr.stroke();
         cr.set_antialias(gtk::cairo::Antialias::None);
     }
-    cr.set_font_size(9.0);
+    cr.set_font_size(10.0);
     for (n, &lane) in LANES.iter().enumerate() {
         let top = h - LANE * (n + 1) as f64;
         crate::theme::set_source(cr, theme.text, 0.72);

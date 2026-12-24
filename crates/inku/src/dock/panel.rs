@@ -112,6 +112,9 @@ pub(super) fn build_panel(canvas: &InkCanvas) -> Widgets {
             crate::thumb::push_rounded_clip(snap, &rect, 8.0);
             crate::thumb::append_checker(snap, &rect, 4, thumb.scale_factor(), thumb.checker_level());
             crate::thumb::append_picture(snap, texture, &rect);
+            // (An edge, for a drawing of the dock's own colour.)
+            let edge = crate::theme::rgba(crate::theme::now().text, 0.30);
+            snap.append_border(&gtk::gsk::RoundedRect::from_rect(rect, 8.0), &[1.0; 4], &[edge; 4]);
             if let Some((vx, vy, vw, vh)) = canvas.navigator_viewport() {
                 let view = graphene::Rect::new(x + vx as f32 * dw, y + vy as f32 * dh, (vw as f32 * dw).max(1.0), (vh as f32 * dh).max(1.0));
                 snap.append_color(&crate::theme::rgba(crate::theme::now().lit, 0.15), &view);
@@ -150,7 +153,6 @@ pub(super) fn build_panel(canvas: &InkCanvas) -> Widgets {
     let layer_hint = gtk::Label::new(Some("No layers. Painting makes one."));
     layer_hint.set_xalign(0.0);
     layer_hint.set_wrap(true);
-    layer_hint.set_opacity(0.65);
     layer_hint.set_size_request(ROW_W - 12, -1);
     layer_hint.set_visible(false);
     layer_list.put(&layer_hint, 6.0, 6.0);

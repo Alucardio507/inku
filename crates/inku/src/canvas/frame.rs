@@ -315,7 +315,7 @@ impl State {
         }
 
         // The card: by the pointer while dragging, else a hint at the bottom.
-        let dim = crate::theme::hex(theme.dim(0.3));
+        let dim = crate::theme::hex(theme.dim);
         let accent = crate::theme::hex(theme.accent);
         let markup = match self.frame {
             Some(f) => {

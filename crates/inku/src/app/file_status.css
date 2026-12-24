@@ -4,23 +4,23 @@
     border: 0;
     border-radius: 10px;
     padding: 9px 10px 9px 10px;
-    box-shadow: 0 4px 16px alpha(black, 0.35), 0 0 0 1px alpha(@inku_text, 0.06);
+    box-shadow: 0 4px 16px alpha(black, 0.35), 0 0 0 1px alpha(@inku_text, 0.18);
 }
 .ink-file-status label { color: @inku_text; }
 .ink-file-status .ink-status-title { font-size: 12px; font-weight: 600; }
-.ink-file-status .ink-status-detail { font-size: 11px; color: alpha(@inku_text, 0.72); }
-.ink-file-status .ink-status-percent { font-size: 11px; font-feature-settings: "tnum"; color: alpha(@inku_text, 0.72); }
-.ink-file-status .ink-status-elapsed { font-size: 11px; font-feature-settings: "tnum"; color: alpha(@inku_text, 0.72); }
+.ink-file-status .ink-status-detail { font-size: 12px; color: @inku_dim; }
+.ink-file-status .ink-status-percent { font-size: 12px; font-feature-settings: "tnum"; color: @inku_dim; }
+.ink-file-status .ink-status-elapsed { font-size: 12px; font-feature-settings: "tnum"; color: @inku_dim; }
 .ink-file-status button.ink-status-close {
     min-width: 22px; min-height: 22px; padding: 0; margin: 0;
     border: 0; border-radius: 11px; box-shadow: none; background: none;
-    color: alpha(@inku_text, 0.72); font-size: 11px;
+    color: @inku_dim; font-size: 12px;
 }
 .ink-file-status button.ink-status-close label { color: inherit; }
-.ink-file-status button.ink-status-close:hover { background-color: alpha(@inku_text, 0.10); color: @inku_text; }
+.ink-file-status button.ink-status-close:hover { background-color: alpha(@inku_well, 0.14); color: @inku_text; }
 .ink-file-status progressbar, .ink-file-status progressbar > trough { min-height: 3px; min-width: 0; }
 .ink-file-status progressbar > trough {
-    border: 0; border-radius: 2px; padding: 0; background-color: alpha(@inku_text, 0.08); box-shadow: none;
+    border: 0; border-radius: 2px; padding: 0; background-color: alpha(@inku_well, 0.12); box-shadow: none;
 }
 .ink-file-status progressbar > trough > progress {
     min-height: 3px; border: 0; border-radius: 2px; box-shadow: none; background-image: none; background-color: alpha(@inku_text, 0.75);
@@ -29,9 +29,9 @@
 .ink-file-status.warning progressbar > trough > progress { background-color: alpha(@inku_caution, 0.85); }
 .ink-file-status.failed progressbar > trough > progress { background-color: alpha(@inku_danger, 0.85); }
 .ink-file-status.blocked .ink-status-detail { color: @inku_danger; }
-.ink-new-canvas .ink-new-info { font-size: 12px; opacity: 0.75; }
+.ink-new-canvas .ink-new-info { font-size: 12px; color: @inku_dim; }
 .ink-new-canvas .ink-new-message { font-size: 12px; padding: 7px 10px; border-radius: 8px; }
-.ink-new-canvas .ink-new-message.error { color: @inku_danger; background-color: alpha(@inku_text, 0.04); }
-.ink-new-canvas .ink-new-message.warning { color: @inku_caution; background-color: alpha(@inku_text, 0.04); }
+.ink-new-canvas .ink-new-message.error { color: @inku_danger; background-color: alpha(@inku_well, 0.07); }
+.ink-new-canvas .ink-new-message.warning { color: @inku_caution; background-color: alpha(@inku_well, 0.07); }
 .ink-new-canvas spinbutton.error { border-color: alpha(@inku_danger, 0.55); }
 .ink-new-canvas spinbutton.warning { border-color: alpha(@inku_caution, 0.5); }

@@ -8,19 +8,22 @@ popover > contents, popover > arrow, tooltip, tooltip.background {
     background-color: @inku_ground;
     background-image: none;
     color: @inku_text;
-    border-color: alpha(@inku_text, 0.14);
+    border-color: alpha(@inku_text, 0.20);
 }
+tooltip, tooltip.background { border-radius: 9px; padding: 6px 10px; }
+tooltip label { font-size: 13px; }
 tooltip > *, tooltip label { background-color: transparent; color: @inku_text; }
 button {
     background-image: none;
-    background-color: alpha(@inku_text, 0.10);
+    background-color: alpha(@inku_well, 0.14);
     border-color: transparent;
     box-shadow: none;
     color: @inku_text;
 }
-button:disabled { background-color: alpha(@inku_text, 0.06); color: alpha(@inku_text, 0.50); }
+button:disabled { background-color: alpha(@inku_well, 0.10); color: alpha(@inku_text, 0.50); }
 button:disabled label { color: alpha(@inku_text, 0.50); opacity: 1; }
-button:hover { background-color: alpha(@inku_text, 0.18); }
+label:disabled { color: alpha(@inku_text, 0.60); }
+button:hover { background-color: alpha(@inku_well, 0.24); }
 button:checked, button.suggested-action { background-color: @inku_chosen; color: @inku_on_chosen; }
 /* Pressed: as what is chosen, in every panel (`:active` so often, to come before their own rules). */
 button:active:active:active:active:not(.ink-colour-button) { background-color: @inku_chosen; color: @inku_on_chosen; }
@@ -28,7 +31,7 @@ button:active:active:active:active:not(.ink-colour-button) label { color: @inku_
 button.suggested-action:hover { background-color: mix(@inku_chosen, @inku_on_chosen, 0.18); }
 button:focus-visible, scale:focus-visible, check:focus-visible { outline-color: @inku_accent; }
 entry, spinbutton {
-    background-color: alpha(@inku_text, 0.08);
+    background-color: alpha(@inku_well, 0.12);
     background-image: none;
     border-color: alpha(@inku_text, 0.20);
     box-shadow: none;
@@ -39,11 +42,11 @@ entry, spinbutton {
 entry > text, entry > image, spinbutton > text { color: @inku_text; }
 spinbutton > button, spinbutton > button image { color: @inku_text; }
 entry:focus-within, spinbutton:focus-within { border-color: @inku_accent; }
-entry placeholder { color: alpha(@inku_text, 0.72); }
+entry placeholder { color: @inku_dim; }
 selection { background-color: @inku_chosen; color: @inku_on_chosen; }
 check, radio {
     background-image: none;
-    background-color: alpha(@inku_text, 0.10);
+    background-color: alpha(@inku_well, 0.14);
     border: 1px solid alpha(@inku_text, 0.45);
     box-shadow: none;
     color: @inku_on_chosen;
@@ -56,12 +59,14 @@ check:checked, radio:checked, check:checked:hover, radio:checked:hover {
 }
 check { -gtk-icon-palette: success @inku_on_chosen; }
 scrollbar, scrollbar trough { background-color: transparent; border-color: transparent; }
-scrollbar slider { background-color: alpha(@inku_text, 0.35); border-color: transparent; }
-scrollbar slider:hover, scrollbar slider:active { background-color: @inku_accent; }
-separator { background-color: alpha(@inku_text, 0.14); }
+scrollbar slider { background-image: none; background-color: alpha(@inku_text, 0.45); border-color: transparent; box-shadow: none; }
+scrollbar slider:hover, scrollbar slider:active { background-image: none; background-color: @inku_accent; box-shadow: none; }
+scale marks, scale marks label { color: @inku_dim; }
+scale marks indicator { color: @inku_dim; background-color: @inku_dim; }
+separator { background-color: alpha(@inku_text, 0.24); }
 listview, scrolledwindow, viewport { background-color: transparent; color: @inku_text; }
 /* The lists of dropdowns. */
 popover listview > row { background-color: transparent; background-image: none; color: @inku_text; border-radius: 6px; padding: 3px 8px; }
-popover listview > row:hover { background-color: alpha(@inku_text, 0.14); color: @inku_text; }
+popover listview > row:hover { background-color: alpha(@inku_well, 0.24); color: @inku_text; }
 popover listview > row:selected { background-color: @inku_chosen; color: @inku_on_chosen; }
 popover listview > row:selected label, popover listview > row:selected image { color: @inku_on_chosen; }
