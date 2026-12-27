@@ -2,6 +2,7 @@
 //! switches, and joined radio buttons (`segmented`). They follow the editor's rule that setting a
 //! control from the options never fights a drag in progress (`set_scale`, `set_switch`).
 
+use crate::slider::{self, Drag, Track};
 use gtk4 as gtk;
 use gtk::{cairo, gdk, prelude::*};
 use std::cell::{Cell, RefCell};
@@ -11,9 +12,7 @@ use std::rc::Rc;
 
 /// Room at both ends of the track for the thumbs.
 const PAD: f64 = 11.0;
-/// Visible thumb radius and the slightly larger area that counts as grabbing a thumb.
 const THUMB_RADIUS: f64 = 8.0;
-const THUMB_HIT_RADIUS: f64 = 12.0;
 /// The thumbs never get closer than this (fraction of the whole range).
 const MIN_GAP: f64 = 0.01;
 
@@ -57,13 +56,18 @@ pub(super) struct Range {
     hi_label: gtk::Label,
     lo: Cell<f64>,
     hi: Cell<f64>,
-    /// How the two values are written (a percentage unless `set_format` says otherwise).
-    format: Cell<fn(f64) -> String>,
+    /// What 1 is written as, and its unit (100% unless `set_unit` says otherwise).
+    unit: Cell<(f64, &'static str)>,
     on_change: RefCell<Option<Box<dyn Fn(f64, f64)>>>,
 }
 
-fn percent(v: f64) -> String {
-    format!("{}%", (v * 100.0).round() as i64)
+/// `v` of `full` with its unit, to a tenth when it is not whole.
+fn written(v: f64, (full, unit): (f64, &str)) -> String {
+    format!("{}{unit}", (v * full * 10.0).round() / 10.0)
+}
+
+pub(super) fn percent(v: f64) -> String {
+    written(v, (100.0, "%"))
 }
 
 impl Range {
@@ -81,9 +85,6 @@ impl Range {
         };
         let (lo_label, hi_label) = (label(0.0), label(1.0));
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        row.append(&lo_label); // the left value on the left...
-        row.append(&area);
-        row.append(&hi_label); // ...the right value on the right
         let me = Rc::new(Range {
             row,
             area,
@@ -91,10 +92,21 @@ impl Range {
             hi_label,
             lo: Cell::new(0.0),
             hi: Cell::new(1.0),
-            format: Cell::new(percent),
+            unit: Cell::new((100.0, "%")),
             on_change: RefCell::new(None),
         });
         me.set(0.0, 1.0);
+        let number = |label: &gtk::Label, which: u8| {
+            let weak = Rc::downgrade(&me);
+            slider::typed(label, move |v| {
+                if let Some(me) = weak.upgrade() {
+                    me.drag_to(which, v / me.unit.get().0);
+                }
+            })
+        };
+        me.row.append(&number(&me.lo_label, 1)); // the left value on the left...
+        me.row.append(&me.area);
+        me.row.append(&number(&me.hi_label, 2)); // ...the right value on the right
 
         let weak = Rc::downgrade(&me);
         crate::theme::redraw_with(&me.area);
@@ -104,46 +116,38 @@ impl Range {
             }
         });
 
-        // Which thumb is being dragged (0: none, 1: left, 2: right), and where the drag began.
-        // GTK reports drag updates as offsets from the original press. Keep the pointer-to-thumb
-        // offset when the press landed on a thumb; otherwise a click on the track centres the
-        // nearest thumb on the pointer and dragging continues from that point.
-        let (grab, from, grab_offset) = (Rc::new(Cell::new(0u8)), Rc::new(Cell::new(0.0)), Rc::new(Cell::new(0.0)));
+        // Which thumb is being dragged (1: left, 2: right), and its drag.
+        let held: Rc<Cell<Option<(u8, Drag)>>> = Rc::default();
+        // A drag moves in whole units; any number can be typed.
+        let whole = |me: &Range, v: f64| (v * me.unit.get().0).round() / me.unit.get().0;
         let drag = gtk::GestureDrag::new();
         drag.set_button(gdk::BUTTON_PRIMARY);
         {
-            let (weak, grab, from, grab_offset) = (Rc::downgrade(&me), grab.clone(), from.clone(), grab_offset.clone());
-            drag.connect_drag_begin(move |_, x, _| {
+            let (weak, held) = (Rc::downgrade(&me), held.clone());
+            drag.connect_drag_begin(move |g, x, _| {
                 let Some(me) = weak.upgrade() else { return };
                 let width = me.area.width() as f64;
-                let v = me.value_at(x);
                 let (lo, hi) = (me.lo.get(), me.hi.get());
-                let which = choose_thumb(v, lo, hi);
-                let thumb_x = x_at_value(if which == 1 { lo } else { hi }, width);
-                grab.set(which);
-                from.set(x);
-                let offset = x - thumb_x;
-                if offset.abs() <= THUMB_HIT_RADIUS {
-                    grab_offset.set(offset);
-                } else {
-                    grab_offset.set(0.0);
-                    me.drag_to(which, v); // track press: click-to-set
+                let which = choose_thumb(value_at_x(x, width), lo, hi);
+                let (start, len) = track_geometry(width);
+                let now = if which == 1 { lo } else { hi };
+                let d = Drag::press(Track { start, len }, now, x, slider::shift(g));
+                held.set(Some((which, d)));
+                if d.value() != now {
+                    me.drag_to(which, whole(&me, d.value()));
                 }
             });
         }
         {
-            let (weak, grab, from, grab_offset) = (Rc::downgrade(&me), grab.clone(), from.clone(), grab_offset.clone());
-            drag.connect_drag_update(move |_, dx, _| {
-                if let Some(me) = weak.upgrade() {
-                    let pointer_x = from.get() + dx - grab_offset.get();
-                    me.drag_to(grab.get(), value_at_x(pointer_x, me.area.width() as f64));
-                }
+            let (weak, held) = (Rc::downgrade(&me), held.clone());
+            drag.connect_drag_update(move |g, dx, dy| {
+                let (Some(me), Some((which, mut d)), Some((x, y))) = (weak.upgrade(), held.get(), g.start_point()) else { return };
+                d.move_to(x + dx, (y + dy - me.area.height() as f64 * 0.5).abs(), slider::shift(g));
+                held.set(Some((which, d)));
+                me.drag_to(which, whole(&me, d.value()));
             });
         }
-        {
-            let grab = grab.clone();
-            drag.connect_drag_end(move |_, _, _| grab.set(0));
-        }
+        drag.connect_drag_end(move |_, _, _| held.set(None));
         me.area.add_controller(drag);
         me
     }
@@ -157,21 +161,15 @@ impl Range {
         let (lo, hi) = (lo.clamp(0.0, 1.0), hi.clamp(0.0, 1.0));
         self.lo.set(lo);
         self.hi.set(hi.max(lo));
-        let format = self.format.get();
-        self.lo_label.set_text(&format(lo));
-        self.hi_label.set_text(&format(hi.max(lo)));
+        self.lo_label.set_text(&written(lo, self.unit.get()));
+        self.hi_label.set_text(&written(hi.max(lo), self.unit.get()));
         self.area.queue_draw();
     }
 
-    /// Write the values with `f` from now on (a percentage by default).
-    pub(super) fn set_format(&self, f: fn(f64) -> String) {
-        self.format.set(f);
+    /// Write the values as shares of `full`, with `unit`, from now on (percentages by default).
+    pub(super) fn set_unit(&self, full: f64, unit: &'static str) {
+        self.unit.set((full, unit));
         self.set(self.lo.get(), self.hi.get());
-    }
-
-    /// The value (0..1) under x pixels from the left of the track area.
-    fn value_at(&self, x: f64) -> f64 {
-        value_at_x(x, self.area.width() as f64)
     }
 
     /// Move thumb `which` to `v` (it stops at the other one) and tell whoever listens.
@@ -240,8 +238,12 @@ pub(super) fn segmented(title: &str, items: &[(&str, &str)]) -> (gtk::Box, Vec<g
     (col, buttons)
 }
 
-/// A title with its value on the right, over a 0-100 slider whose ends are named.
-pub(super) fn slider_row(title: &str, low: &str, high: &str) -> (gtk::Box, gtk::Scale, gtk::Label) {
+/// The step of a slider whose value is not simply its position: fine enough for every number shown.
+pub(super) const CURVED: f64 = 0.1;
+
+/// A title with its value on the right, over a 0-100 slider (moving in `step`s) whose ends are
+/// named. The value can be typed: `place` is where on the slider the number shown belongs.
+pub(super) fn slider_row(title: &str, low: &str, high: &str, step: f64, place: impl Fn(f64) -> f64 + 'static) -> (gtk::Box, gtk::Scale, gtk::Label) {
     let head = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let name = gtk::Label::new(Some(title));
     name.set_xalign(0.0);
@@ -249,13 +251,20 @@ pub(super) fn slider_row(title: &str, low: &str, high: &str) -> (gtk::Box, gtk::
     let value = gtk::Label::new(None);
     value.add_css_class("dim");
     head.append(&name);
-    head.append(&value);
-    let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 100.0, 1.0);
+    value.set_xalign(1.0);
+    let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 100.0, step);
     scale.set_draw_value(false);
-    scale.set_round_digits(0);
+    head.append(&slider::typed(&value, {
+        let scale = scale.downgrade();
+        move |v| {
+            if let Some(scale) = scale.upgrade() {
+                scale.set_value(place(v));
+            }
+        }
+    }));
     scale.add_css_class("ink-brush-slider");
     scale.set_focusable(false);
-    crate::no_wheel::ignore_wheel(&scale);
+    slider::precise(&scale, step, Vec::new(), 0.0);
     scale.add_mark(0.0, gtk::PositionType::Bottom, Some(low));
     scale.add_mark(100.0, gtk::PositionType::Bottom, Some(high));
     let col = gtk::Box::new(gtk::Orientation::Vertical, 2);
@@ -307,8 +316,8 @@ pub(super) fn captions(lo: &str, hi: &str) -> (gtk::Box, gtk::Label, gtk::Label)
     b.set_xalign(1.0);
     row.append(&a);
     row.append(&b);
-    row.set_margin_start(44); // lined up with the track, not with the numbers
-    row.set_margin_end(44);
+    row.set_margin_start(71); // lined up with the track, not with the numbers
+    row.set_margin_end(71);
     (row, a, b)
 }
 
@@ -337,17 +346,9 @@ mod tests {
     }
 
     #[test]
-    fn dragging_a_thumb_preserves_the_original_pointer_offset() {
-        for width in [120.0, 240.0, 512.0] {
-            let thumb = x_at_value(0.37, width);
-            for pointer_offset in [-7.0, -2.0, 0.0, 3.0, 7.0] {
-                let pointer_at_press = thumb + pointer_offset;
-                let pointer_after = pointer_at_press + 18.0;
-                let thumb_after = pointer_after - pointer_offset;
-                let value = value_at_x(thumb_after, width);
-                assert!((value - value_at_x(thumb + 18.0, width)).abs() < 1e-12);
-            }
-        }
+    fn a_value_is_written_to_a_tenth_only_when_it_is_not_whole() {
+        assert_eq!([0.29, 0.125, 1.0].map(percent), ["29%", "12.5%", "100%"]);
+        assert_eq!(written(0.25, (360.0, "°")), "90°");
     }
 
     #[test]

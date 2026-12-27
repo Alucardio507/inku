@@ -74,6 +74,8 @@
 //! Tool dock ....... move the mouse or pen towards the right edge of the window: size, tool,
 //!                   colour, layers and opacity of the brush / eraser / blend tool. It peeks out as you approach and
 //!                   hides again by itself.
+//! Sliders ......... drag; for fine values hold Shift, or pull away from the slider while dragging
+//!                   (up to ten times slower). The number beside one can be clicked and typed.
 //! Colour .......... right click = colour wheel at the cursor (or the round button on the dock):
 //!                   an OKLCH wheel; the field under it takes a pasted hex (#RRGGBB) or OKLCH
 //!                   (oklch(0.7 0.15 150)) colour, and Enter shows a hex as OKLCH
@@ -91,6 +93,7 @@ mod names;
 mod no_wheel;
 mod perf_hud;
 mod pointer_lock;
+mod slider;
 mod theme;
 mod thumb;
 mod transform;

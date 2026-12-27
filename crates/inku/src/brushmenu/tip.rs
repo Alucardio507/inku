@@ -119,22 +119,22 @@ impl TipPage {
             thumbs.push(thumb);
         }
 
-        let (round_row, roundness, roundness_val) = slider_row("Roundness", "Square", "Round");
-        let (hard_row, hardness, hardness_val) = slider_row("Hardness", "Soft", "Hard");
-        let (aspect_row, aspect, aspect_val) = slider_row("Aspect", "Flat", "Full");
+        let (round_row, roundness, roundness_val) = slider_row("Roundness", "Square", "Round", 1.0, |v| v);
+        let (hard_row, hardness, hardness_val) = slider_row("Hardness", "Soft", "Hard", 1.0, |v| v);
+        let (aspect_row, aspect, aspect_val) = slider_row("Aspect", "Flat", "Full", CURVED, |v| slider_from_aspect(v / 100.0));
         aspect_row.set_tooltip_text(Some("Flattens the footprint, like a chisel nib or a flat brush. It turns with the footprint (Direction)."));
         let items: Vec<(&str, &str)> = DIRECTIONS.iter().map(|(_, l, t)| (*l, *t)).collect();
         let (direction_row, direction) = segmented("Direction", &items);
         direction_row.set_tooltip_text(Some("Which way a footprint that is not a plain circle points."));
-        let (spacing_row, spacing, spacing_val) = slider_row("Spacing", "Tight", "Wide");
+        let (spacing_row, spacing, spacing_val) = slider_row("Spacing", "Tight", "Wide", CURVED, |v| slider_from_spacing(v / 100.0));
         spacing_row.set_tooltip_text(Some("Distance between stamps. Tight is smooth; wide leaves a trail of separate dabs."));
         let (contour_row, contour_on) = switch_row("Contour smoothing");
         contour_row.set_tooltip_text(Some(
             "On: smooth the brush outline with antialiasing. Off: test pixel centres instead, removing antialiased edge coverage from hard brushes. Feathering and opacity still work.",
         ));
-        let (grain_row, grain, grain_val) = slider_row("Paper grain", "None", "Deep");
+        let (grain_row, grain, grain_val) = slider_row("Paper grain", "None", "Deep", 1.0, |v| v);
         grain_row.set_tooltip_text(Some("The paper's tooth showing through the stroke: the hollows take less paint. The texture stays put on the paper while the brush moves."));
-        let (grain_size_row, grain_size, grain_size_val) = slider_row("Grain size", "Fine", "Coarse");
+        let (grain_size_row, grain_size, grain_size_val) = slider_row("Grain size", "Fine", "Coarse", CURVED, slider_from_grain_scale);
 
         let root = gtk::Box::new(gtk::Orientation::Vertical, 10);
         for w in [
@@ -229,12 +229,12 @@ impl TipPage {
         let shaped = t.shape == TipShape::Shape;
         self.round_row.set_sensitive(shaped);
         self.hard_row.set_sensitive(shaped);
-        set_scale(&self.roundness, (t.roundness * 100.0).round());
-        self.roundness_val.set_text(&format!("{}%", (t.roundness * 100.0).round() as i64));
-        set_scale(&self.hardness, (t.hardness * 100.0).round());
-        self.hardness_val.set_text(&format!("{}%", (t.hardness * 100.0).round() as i64));
-        set_scale(&self.aspect, slider_from_aspect(t.aspect).round());
-        self.aspect_val.set_text(&format!("{}%", (t.aspect * 100.0).round() as i64));
+        set_scale(&self.roundness, t.roundness * 100.0);
+        self.roundness_val.set_text(&percent(t.roundness));
+        set_scale(&self.hardness, t.hardness * 100.0);
+        self.hardness_val.set_text(&percent(t.hardness));
+        set_scale(&self.aspect, slider_from_aspect(t.aspect));
+        self.aspect_val.set_text(&percent(t.aspect));
         for (b, (dir, _, _)) in self.direction.iter().zip(DIRECTIONS) {
             if t.direction == dir && !b.is_active() {
                 b.set_active(true);
@@ -242,13 +242,13 @@ impl TipPage {
         }
         // A plain circle looks the same whichever way it points.
         self.direction_row.set_sensitive(!(shaped && t.roundness >= 1.0 && t.aspect >= 1.0));
-        set_scale(&self.spacing, slider_from_spacing(t.spacing).round());
-        self.spacing_val.set_text(&format!("{}%", (t.spacing * 100.0).round() as i64));
+        set_scale(&self.spacing, slider_from_spacing(t.spacing));
+        self.spacing_val.set_text(&percent(t.spacing));
         self.contour_row.set_visible(ctx.tool != Tool::Blend);
         set_switch(&self.contour_on, t.contour_smoothing);
-        set_scale(&self.grain, (t.grain.strength * 100.0).round());
-        self.grain_val.set_text(&format!("{}%", (t.grain.strength * 100.0).round() as i64));
-        set_scale(&self.grain_size, slider_from_grain_scale(t.grain.scale).round());
+        set_scale(&self.grain, t.grain.strength * 100.0);
+        self.grain_val.set_text(&percent(t.grain.strength));
+        set_scale(&self.grain_size, slider_from_grain_scale(t.grain.scale));
         self.grain_size_val.set_text(&format!("{:.1} px", t.grain.scale));
         self.grain_size_row.set_sensitive(t.grain.strength > 0.0);
     }

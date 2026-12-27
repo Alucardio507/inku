@@ -26,6 +26,15 @@ popover.ink-brush > contents {
     color: @inku_dim;
     font-variant-numeric: tabular-nums;
 }
+.ink-brush-body entry.ink-typed {
+    min-height: 0;
+    padding: 0 4px;
+    border-radius: 6px;
+    font-size: 12px;
+}
+.ink-brush-body entry.ink-typed.error {
+    background: alpha(@inku_danger, 0.35);
+}
 .ink-brush-body button {
     background: alpha(@inku_well, 0.14);
     color: inherit;

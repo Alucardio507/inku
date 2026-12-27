@@ -199,8 +199,8 @@ impl State {
         if self.frame_view.held || self.mode == Mode::Frame {
             return None; // (the system cursor shows what a press would grab)
         }
-        if self.effect_active && self.effect_centre.is_some() {
-            return None; // (the system crosshair points at where the centre would go)
+        if self.effect_active {
+            return None; // (nothing can be drawn: the system cursor shows what a press would do)
         }
         let (st, pressure) = if self.mode == Mode::Draw {
             let st = self.stroke.as_ref().map_or_else(|| self.style(self.tool), |s| s.style());
@@ -684,7 +684,8 @@ impl InkCanvas {
                 (Mode::Pan, _) => "grabbing",
                 (_, true) => "grab",
                 _ if st.picking => "crosshair",
-                _ if st.effect_active && st.effect_centre.is_some() => "crosshair",
+                // (A press puts the effect's centre there; without one it moves the picture.)
+                _ if st.effect_active => if st.effect_centre.is_some() { "crosshair" } else { "grab" },
                 _ if st.transform.is_some() => st.transform_cursor(),
                 (Mode::Frame, _) => st.frame.map_or("default", |f| st.frame_cursor(f.hx, f.hy)),
                 _ if st.frame_view.held => st.frame_hover.map_or("default", |(hx, hy)| st.frame_cursor(hx, hy)),

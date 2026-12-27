@@ -106,6 +106,31 @@ fn fractals_paint_over_the_layer_or_only_where_painted() {
 }
 
 #[test]
+fn a_centre_off_the_canvas_counts_from_where_it_is() {
+    if !device_ready() {
+        return;
+    }
+    let (w, h) = (301, 203);
+    let mut tried = 0;
+    for kind in EffectKind::ALL {
+        let Some(def) = kind.params().iter().find(|d| d.key == "cx") else { continue };
+        for &option in def.when.map_or(&[0][..], |(_, options)| options) {
+            let out = |at: f64| {
+                let mut p = params(kind, &[("cx", Value::Num(at)), ("cy", Value::Num(at)), ("radius", Value::Num(40.0))]);
+                if let Some((key, _)) = def.when {
+                    p.set(key, Value::Index(option));
+                }
+                gpu_only(kind, &p, w, h, picture(w, h))
+            };
+            assert!(out(-60.0) != out(0.0), "{kind:?}, option {option}: before the canvas");
+            assert!(out(160.0) != out(100.0), "{kind:?}, option {option}: past it");
+            tried += 1;
+        }
+    }
+    assert!(tried >= 15, "only {tried} effects have a centre");
+}
+
+#[test]
 fn depth_of_field_keeps_the_focus_sharp_and_blurs_beyond() {
     if !device_ready() {
         return;

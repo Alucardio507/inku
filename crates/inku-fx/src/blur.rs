@@ -42,18 +42,8 @@ pub(super) const BLUR: &[ParamDef] = &[
         kind: Kind::Slider { min: 0.0, max: 100.0, step: 1.0, default: 40.0, unit: "%", canvas_max: None },
         when: only("technique", &[4]),
     },
-    ParamDef {
-        key: "cx",
-        label: "Centre X",
-        kind: Kind::Slider { min: 0.0, max: 100.0, step: 1.0, default: 50.0, unit: "%", canvas_max: None },
-        when: only("technique", &[5, 6]),
-    },
-    ParamDef {
-        key: "cy",
-        label: "Centre Y",
-        kind: Kind::Slider { min: 0.0, max: 100.0, step: 1.0, default: 50.0, unit: "%", canvas_max: None },
-        when: only("technique", &[5, 6]),
-    },
+    shown_for(place("cx", "Centre X"), "technique", &[5, 6]),
+    shown_for(place("cy", "Centre Y"), "technique", &[5, 6]),
 ];
 
 /// Radii of three box blurs that together come very close to a Gaussian of deviation `sigma`.

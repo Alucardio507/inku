@@ -122,7 +122,7 @@ fn follows(seen: &[&Measured]) -> f32 {
 ///   after it (any moment will do) nothing is drawn: a table (REPORT) says what was heard and what
 ///   the picture did, passage by passage;
 /// * `stir`: a pointer moves about at the left; `0`..: only that scene; `full`: at the window's own
-///   size; `turned=degrees`: the view rolled; `zoom=0.3`: zoomed; `scale=2`: a finer screen; `only=Sort` (any `turns::Extra`, or two: `Life+Letters`): that effect alone; `dots=1`: that dither (`print::Print::dots`); `rip=2,1.5`: that rip, so many seconds after it began; `press=seconds`: a press at the left, held for a second (with `spam`: many quick ones); `kind=Metal` (any `inku_audio::testing::Kind`, sound `-`): 60 s of that song; `cover=rrggbb,rrggbb`: the colours of the cover of what is playing (`coverfirst`: they lead); `filled`: a song that begins on a ground of strong colour; `cost`: what a picture takes the GPU, and listening the CPU.
+///   size; `turned=degrees`: the view rolled; `zoom=0.3`: zoomed; `scale=2`: a finer screen; `only=Sort` (any `turns::Extra`, or two: `Life+Letters`): that effect alone; `dots=1`: that dither (`print::Print::dots`); `rip=2,1.5`: that rip, so many seconds after it began; `press=seconds`: a press at the left, held for a second (with `spam`: many quick ones); `kind=Metal` (any `inku_audio::testing::Kind`, sound `-`): 60 s of that song; `cover=rrggbb,rrggbb`: the colours of the cover of what is playing (`coverfirst`: they lead); `tuned=file`: that tuning (the user's own: `~/.local/share/inku/music-background.conf`); `view=3`: one of `stage::VIEWS`; `filled`: a song that begins on a ground of strong colour; `cost`: what a picture takes the GPU, and listening the CPU.
 #[test]
 #[ignore = "writes a video"]
 fn sound_show() {
@@ -175,6 +175,12 @@ fn sound_show() {
     }
     anim.pulse.named(how.contains(&"filled") as u64);
     anim.cover_first = how.contains(&"coverfirst");
+    if let Some(file) = how.iter().find_map(|h| h.strip_prefix("tuned=")) {
+        tune::set_all(&tune::from_text(&std::fs::read_to_string(file).expect("the tuning")).expect("a tuning"));
+    }
+    if let Some(view) = how.iter().find_map(|h| h.strip_prefix("view=")) {
+        stage::look(view.parse().expect("which"));
+    }
     let mut seen = Seen::default();
     let mut pressed_at = None;
     let paper_at = |x: usize| papers[x * papers.len() / SAMPLE];
@@ -267,4 +273,53 @@ fn sound_show() {
     if report {
         seen.tell(tour.as_ref(), &heard);
     }
+}
+
+/// The steepest step (not slope) there is between the canvas and the window's right side, in the last second and a half of a
+/// song; `view`: one of `stage::VIEWS`, of which red and green count.
+fn worst_step(kind: inku_audio::testing::Kind, seconds: f64, zoom: f32, view: usize) -> f32 {
+    let mut gpu = Gpu::new(inku_gpu::shared_context().expect("a GPU")).expect("pipeline builds");
+    let mut anim = Backdrop::new().anim;
+    let (w, h, canvas) = (1280.0f32, 800.0f32, (420.0f32, 280.0f32));
+    let beside = ((w + canvas.0 * zoom) * 0.5) as usize + 30;
+    let to = |side: f32, long: f32| -(side - long * zoom) * 0.5 / zoom;
+    let place = Placement { size: (w, h), scale: 1.0, to_canvas: ([1.0 / zoom, 0.0, 0.0, 1.0 / zoom], [to(w, canvas.0), to(h, canvas.1)]), zoom, canvas, radius: 8.0, pointer: None, pressed: false, presses: 0 };
+    stage::look(view);
+    let heard = inku_audio::testing::heard(inku_audio::testing::song(kind, seconds as f32));
+    let frames = (seconds * 60.0) as usize;
+    let mut worst = 0.0f32;
+    for frame in 0..frames {
+        let sound = &heard[((frame as f64 / 60.0 / EVERY) as usize).min(heard.len() - 1)];
+        let look = anim.advance((1.0 / 60.0, 1.0 / 60.0), &place, false, sound, false);
+        if frame + 90 < frames || frame % 6 != 0 {
+            continue;
+        }
+        gpu.submit(look.w, look.h, &look.u, false);
+        let (w, h, px) = collected(&mut gpu);
+        let (w, h) = (w as usize, h as usize);
+        let at = |x: usize, y: usize, c: usize| { let i = (y * w + x) * 8 + c * 2; f16_to_f32(u16::from_le_bytes([px[i], px[i + 1]])) };
+        for (x, y, c) in (beside..w - 8).flat_map(|x| [(x, h / 2, 0), (x, h / 2, 1), (x, h * 7 / 20, 0), (x, h * 7 / 20, 1)]) {
+            let by = |x: usize| (at(x + 4, y, c) - at(x, y, c)).abs();
+            worst = worst.max(by(x) - by(x - 4) - by(x + 4));
+        }
+    }
+    worst
+}
+
+/// Nothing that goes out from the canvas may begin or end at once: it would be a line round it, seen best zoomed out.
+/// So with an echo in the music, and with the colours parted as far as can be set.
+#[test]
+fn no_seam_runs_round_the_canvas() {
+    use inku_audio::testing::Kind;
+    use tune::K;
+    if inku_gpu::test_context().is_none() {
+        return;
+    }
+    // (What is meant to have edges is left out.)
+    (0..tune::KNOBS.len()).filter(|&i| tune::is_auto(i)).for_each(|i| tune::set(i, tune::OFF));
+    for (k, v) in [(K::ApartWaves, 0.12), (K::Apart, 1.0), (K::Kick, 3.0), (K::Rings, 0.0), (K::Tears, tune::OFF)] {
+        tune::set(k as usize, v);
+    }
+    let (ripples, inks) = (worst_step(Kind::Ambient, 8.0, 1.0, 3), worst_step(Kind::House, 20.7, 0.3, 5));
+    assert!(ripples < 0.02 && inks < 0.02, "ripples step by {ripples}, inks by {inks}");
 }

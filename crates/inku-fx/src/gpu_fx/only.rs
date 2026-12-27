@@ -1,6 +1,6 @@
 //! The effects written for the GPU alone (`EffectKind::gpu_only`; their
 //! settings are in `effects::gpu_only` and `effects::perceptual`): Fractal, Depth of field,
-//! Frost blur, Pixelate and the perceptual colour effects (`colour.wgsl`: Hue / saturation,
+//! Frost blur, Pixelate, the maths effects (`maths`) and the perceptual colour effects (`colour.wgsl`: Hue / saturation,
 //! Selective colour, Colour balance, Levels, Gradient map, Black & white). Each is one compute
 //! pass over the layer, but Pixelate, which first works out every cell's colour
 //! (`pixel_cells.wgsl`) and then draws the cells (`pixel_draw.wgsl`). Depth of field and Frost
@@ -29,11 +29,18 @@ pub(super) enum Pass {
     Colour,
     /// Pixelate, with this many cells in its grid.
     Pixelate(u32),
+    /// Kaleidoscope, Conformal map and Distort's later kinds (`warp.wgsl`).
+    Warp,
+    Engrave,
+    /// Turing patterns: this many cells, for this many steps (an even number).
+    React(u32, u32),
+    /// Flow paint, its directions on this many cells.
+    Flow(u32),
 }
 
 impl Pass {
     fn mipped(self) -> bool {
-        matches!(self, Pass::Depth | Pass::Frost)
+        !matches!(self, Pass::Fractal | Pass::Colour | Pass::Pixelate(_))
     }
 }
 
@@ -49,12 +56,12 @@ const MIP_LEVELS: usize = 9;
 /// Roughly how many fractal iterations one submission may run.
 const FRACTAL_BUDGET: u64 = 1 << 28;
 
-fn rgb(c: [u8; 3]) -> [f32; 4] {
+pub(super) fn rgb(c: [u8; 3]) -> [f32; 4] {
     [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, 0.0]
 }
 
 /// An effect's centre ("cx" / "cy", in % of the canvas) in pixels.
-fn centre(p: &Params, w: usize, h: usize) -> (f32, f32) {
+pub(super) fn centre(p: &Params, w: usize, h: usize) -> (f32, f32) {
     ((p.num("cx") / 100.0 * (w as f64 - 1.0)) as f32, (p.num("cy") / 100.0 * (h as f64 - 1.0)) as f32)
 }
 
@@ -65,7 +72,7 @@ fn lab(c: [u8; 3]) -> [f32; 4] {
 }
 
 /// A percentage setting as a share (100% = 1).
-fn share(p: &Params, key: &str) -> f32 {
+pub(super) fn share(p: &Params, key: &str) -> f32 {
     (p.num(key) / 100.0) as f32
 }
 
@@ -85,7 +92,7 @@ pub(super) fn plan(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32])
             };
             let mut op = zero;
             op.g = [
-                p.index("set").min(3) as u32,
+                p.index("set").min(6) as u32,
                 p.num("power").round().clamp(2.0, 8.0) as u32,
                 p.num("iterations").round().clamp(1.0, 10_000.0) as u32,
                 p.index("aa").min(3) as u32 + 1,
@@ -95,6 +102,17 @@ pub(super) fn plan(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32])
             op.f[2] = [p.num("jre") as f32, p.num("jim") as f32, (p.num("bands") / 32.0) as f32, (p.num("shift") / 100.0) as f32];
             op.f[3] = [(p.num("opacity") / 100.0) as f32, colours.len() as f32, p.index("inside").min(2) as f32, p.index("blend").min(5) as f32];
             op.f[4] = [if p.flag("clip") { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0];
+            let set = op.g[0];
+            if set == 5 || set == 6 {
+                let keys = if set == 5 { ["pre", "pim"] } else { ["nre", "nim"] };
+                (op.f[2][0], op.f[2][1]) = (p.num(keys[0]) as f32, p.num(keys[1]) as f32);
+            }
+            if set == 6 {
+                op.g[1] = op.g[1].max(3); // (two roots only halve the plane)
+            }
+            let trap = p.num("tangle").to_radians();
+            op.f[4] = [op.f[4][0], p.index("paint").min(3) as f32, p.num("tsize").max(0.01) as f32, 0.0];
+            op.f[5] = [p.num("tx") as f32, p.num("ty") as f32, trap.cos() as f32, trap.sin() as f32];
             for (slot, &c) in op.c.iter_mut().zip(colours.iter().take(7)) {
                 *slot = rgb(c);
             }
@@ -215,6 +233,12 @@ pub(super) fn plan(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32])
             Some(OnlyPlan { pass: Pass::Colour, op })
         }
         EffectKind::Pixelate => pixelate_plan(p, w, h),
+        EffectKind::Kaleidoscope => Some(maths::kaleidoscope(p, w, h, unit)),
+        EffectKind::Conformal => Some(maths::conformal(p, w, h, unit)),
+        EffectKind::Distort => Some(maths::bend(p, w, h, unit)),
+        EffectKind::Engrave => Some(maths::engrave(p, w, h, unit)),
+        EffectKind::Reaction => Some(maths::reaction(p, w, h)),
+        EffectKind::Flow => Some(maths::flow(p, w, h, unit)),
         _ => None,
     }
 }
@@ -290,7 +314,11 @@ pub(super) fn device_bytes(pass: Pass, w: usize, h: usize) -> u64 {
     } else {
         pixels
     };
-    let cells = if let Pass::Pixelate(n) = pass { u64::from(n) * 4 } else { 0 };
+    let cells = match pass {
+        Pass::Pixelate(n) => u64::from(n) * 4,
+        Pass::React(n, _) | Pass::Flow(n) => u64::from(n) * 2 * maths::CELL_BYTES,
+        _ => 0,
+    };
     mips + pixels * 3 + cells
 }
 
@@ -354,6 +382,13 @@ pub(super) fn run_only(context: &GpuContext, pl: &Pipelines, w: usize, h: usize,
             dispatch(&mut encoder, "inku fx pixelate draw", &pl.pixel_draw, &group, grid(count, 256));
             keep.push((params, group));
             held = Some(colours);
+        }
+        Pass::Warp | Pass::Engrave | Pass::React(..) | Pass::Flow(_) => {
+            op.head = [levels.len() as u32, w as u32, h as u32, count as u32];
+            let table = buffer(device, "inku fx mip levels", (levels.len() * 16) as u64, storage | wgpu::BufferUsages::COPY_DST);
+            context.queue.write_buffer(&table, 0, bytemuck::cast_slice(&levels));
+            maths::encode(context, pl, &mut encoder, plan.pass, op, [&mips, &result, &table]);
+            held = Some(table);
         }
         Pass::Depth | Pass::Frost => {
             op.head = [levels.len() as u32, w as u32, h as u32, count as u32];

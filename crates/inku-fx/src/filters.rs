@@ -20,8 +20,8 @@ pub const VIGNETTE: &[ParamDef] = &[
     slider("size", "Size", 10.0, 100.0, 1.0, 60.0, "%"),
     slider("softness", "Softness", 0.0, 100.0, 1.0, 50.0, "%"),
     colour("colour", "Colour", [0, 0, 0]),
-    slider("cx", "Centre X", 0.0, 100.0, 1.0, 50.0, "%"),
-    slider("cy", "Centre Y", 0.0, 100.0, 1.0, 50.0, "%"),
+    place("cx", "Centre X"),
+    place("cy", "Centre Y"),
 ];
 
 pub const EMBOSS: &[ParamDef] = &[
@@ -40,8 +40,8 @@ pub const RGBSHIFT: &[ParamDef] = &[
     choice("mode", "Split", &["Linear", "Radial (lens)"], 0),
     slider_c("amount", "Amount", 0.0, 60.0, 0.5, 6.0, " px", 0.08),
     shown_for(angle("angle", "Direction", 0.0), "mode", &[0]),
-    shown_for(slider("cx", "Centre X", 0.0, 100.0, 1.0, 50.0, "%"), "mode", &[1]),
-    shown_for(slider("cy", "Centre Y", 0.0, 100.0, 1.0, 50.0, "%"), "mode", &[1]),
+    shown_for(place("cx", "Centre X"), "mode", &[1]),
+    shown_for(place("cy", "Centre Y"), "mode", &[1]),
 ];
 
 pub const GLITCH: &[ParamDef] = &[
@@ -73,12 +73,15 @@ pub const LINEART: &[ParamDef] = &[
 ];
 
 pub const DISTORT: &[ParamDef] = &[
-    choice("kind", "Distortion", &["Wave", "Ripple", "Twirl", "Bulge / pinch"], 0),
+    choice("kind", "Distortion", &["Wave", "Ripple", "Twirl", "Bulge / pinch", "Turbulence", "Black hole", "Broken mirror"], 0),
     slider("strength", "Strength", -100.0, 100.0, 1.0, 40.0, "%"),
     slider_c("size", "Size", 4.0, 1000.0, 1.0, 120.0, " px", 0.8),
     shown_for(angle("angle", "Direction", 0.0), "kind", &[0]),
-    shown_for(slider("cx", "Centre X", 0.0, 100.0, 1.0, 50.0, "%"), "kind", &[1, 2, 3]),
-    shown_for(slider("cy", "Centre Y", 0.0, 100.0, 1.0, 50.0, "%"), "kind", &[1, 2, 3]),
+    shown_for(place("cx", "Centre X"), "kind", &[1, 2, 3, 5]),
+    shown_for(place("cy", "Centre Y"), "kind", &[1, 2, 3, 5]),
+    shown_for(slider("detail", "Detail", 1.0, 8.0, 1.0, 4.0, ""), "kind", &[4]),
+    shown_for(slider("swirl", "Drag round", -100.0, 100.0, 1.0, 30.0, "%"), "kind", &[5]),
+    shown_for(slider("seed", "Seed", 0.0, 999.0, 1.0, 1.0, ""), "kind", &[4, 6]),
 ];
 
 /// Vignette's centre in pixels (its "cx" / "cy", 50% when unset), and the half sizes its

@@ -1,57 +1,38 @@
-//! Where the settings sit in the bar: the spots they keep, the cell width and the rows the
-//! window's width allows.
+//! Where the settings sit: which show, in how many rows, and how wide their cells are.
 
 use super::*;
 
-/// How many spots the settings that hang on the choice `key` share: the most of them any one
-/// option shows.
-pub(super) fn group_spots<'a>(defs: impl Iterator<Item = &'a ParamDef> + Clone, key: &str) -> usize {
-    let options = match defs.clone().find(|d| d.key == key).map(|d| d.kind) {
+/// How many settings that hang on the choice `key` can show at once: the most any one option has.
+fn most_of_choice(defs: &[ParamDef], key: &str) -> usize {
+    let options = match defs.iter().find(|d| d.key == key).map(|d| d.kind) {
         Some(Kind::Choice { options, .. }) => options.len(),
         _ => 0,
     };
-    (0..options)
-        .map(|v| defs.clone().filter(|d| matches!(d.when, Some((k, a)) if k == key && a.contains(&v))).count())
-        .max()
-        .unwrap_or(0)
+    let shows = |d: &&ParamDef, v: usize| matches!(d.when, Some((k, a)) if k == key && a.contains(&v));
+    (0..options).map(|v| defs.iter().filter(|d| shows(d, v)).count()).max().unwrap_or(0)
 }
 
-/// The most settings that can show at once, over every way of picking the choices (= the number
-/// of spots of the bar).
-pub(super) fn most_visible(defs: &[ParamDef]) -> usize {
+/// The most settings that can show at once, over every way of picking the choices.
+fn most_visible(defs: &[ParamDef]) -> usize {
     let always = defs.iter().filter(|d| d.when.is_none()).count();
     let mut keys: Vec<&str> = defs.iter().filter_map(|d| d.when.map(|w| w.0)).collect();
     keys.sort_unstable();
     keys.dedup();
-    always + keys.into_iter().map(|k| group_spots(defs.iter(), k)).sum::<usize>()
+    always + keys.into_iter().map(|k| most_of_choice(defs, k)).sum::<usize>()
 }
 
-/// The width of a cell and how many sit across, for a window this wide and an effect whose
-/// settings are at most `most` at a time. Cells keep their width while there is room; in a narrower
-/// window they shrink a little first and only then do settings go onto another row (so the bar
-/// stays as flat as it can). It depends on the window alone, never on the values.
-pub(super) fn geometry(window_w: i32, most: usize) -> (i32, usize) {
-    let gap = COL_GAP as i32;
-    let avail = window_w - 2 * SIDE - BODY_PAD + gap;
-    let most = most.max(1);
-    for rows in 1..=most {
-        let across = most.div_ceil(rows);
-        let w = avail / across as i32 - gap;
-        if w >= MIN_CELL {
-            return (w.min(CELL_W), across);
+/// How many rows and columns are seen at once in `room` pixels, and a cell's width: as few rows as
+/// cells of a readable width allow. It depends on the effect and the window, never on what is
+/// picked, so the bar keeps its size.
+fn shape(most: usize, room: i32) -> (usize, usize, i32) {
+    for rows in 1..=MOST_ROWS {
+        let across = most.div_ceil(rows).max(1);
+        let cell = (room + GAP) / across as i32 - GAP;
+        if cell >= MIN_CELL {
+            return (rows, across, cell.min(CELL_W));
         }
     }
-    (MIN_CELL, 1)
-}
-
-/// Gives every cell (and every empty spot) this width.
-pub(super) fn set_cell_width(fields: &[Field], spots: &[gtk::Box], w: i32) {
-    for f in fields {
-        f.row.set_size_request(w, -1);
-    }
-    for b in spots {
-        b.set_size_request(w, b.height_request());
-    }
+    (MOST_ROWS, ((room + GAP) / (MIN_CELL + GAP)).max(1) as usize, MIN_CELL)
 }
 
 /// Whether a setting shows: one that belongs to one choice only shows while it is picked.
@@ -68,61 +49,88 @@ pub(super) fn is_shown(fields: &[Field], f: &Field) -> bool {
     allowed.contains(&chosen)
 }
 
-/// Moves a cell to a spot of the grid (without taking it out of it).
-pub(super) fn place(grid: &gtk::Grid, cell: &gtk::Box, col: i32, row: i32) {
-    if let Some(child) = grid
-        .layout_manager()
-        .and_then(|m| m.downcast::<gtk::GridLayout>().ok())
-        .and_then(|m| m.layout_child(cell).downcast::<gtk::GridLayoutChild>().ok())
-    {
-        child.set_column(col);
-        child.set_row(row);
-    }
+/// The settings in their rows, which scroll sideways when there are more than fit.
+pub(super) struct Rows {
+    fields: Rc<Vec<Field>>,
+    most: usize,
+    grid: gtk::Grid,
+    /// Holds the grid, as big as it may get whatever is picked.
+    room: gtk::Box,
+    pub(super) scroller: gtk::ScrolledWindow,
+    rows: Cell<usize>,
+    across: Cell<usize>,
+    /// The height of the effect's tallest setting (each cell's), once it is known.
+    tall: Cell<i32>,
 }
 
-/// Shows the settings that apply, each in its spot. The spots never move: a setting shown for every
-/// choice has its own, and the settings that hang on a choice share a run of spots (as many as its
-/// busiest option needs, kept where the first of them is listed), filled from the left. An empty
-/// spot keeps its room (`spots` holds one blank cell per spot), so changing a choice changes only
-/// what is inside that run. Spots go onto extra rows (spread evenly) only when there are more than
-/// fit across (`max_per_line`).
-pub(super) fn layout(fields: &[Field], spots: &[gtk::Box], grid: &gtk::Grid, max_per_line: usize) {
-    let count = spots.len().max(1);
-    let rows = count.div_ceil(max_per_line.max(1));
-    let per_line = count.div_ceil(rows);
-    let at = |i: usize| ((i % per_line) as i32, (i / per_line) as i32);
-    for (i, b) in spots.iter().enumerate() {
-        let (c, r) = at(i);
-        place(grid, b, c, r);
+impl Rows {
+    pub(super) fn new(fields: Rc<Vec<Field>>, defs: &[ParamDef], window_w: i32) -> Rc<Rows> {
+        let grid = gtk::Grid::builder().column_spacing(GAP).row_spacing(ROW_GAP).column_homogeneous(true).build();
+        let room = gtk::Box::builder().halign(gtk::Align::Center).build();
+        room.append(&grid);
+        for f in fields.iter() {
+            f.row.set_hexpand(false);
+            grid.attach(&f.row, 0, 0, 1, 1);
+        }
+        let scroller = gtk::ScrolledWindow::builder()
+            .css_classes(["ink-fx-scroll"])
+            .hscrollbar_policy(gtk::PolicyType::Automatic)
+            .vscrollbar_policy(gtk::PolicyType::Never)
+            .propagate_natural_width(true)
+            .propagate_natural_height(true)
+            .child(&room)
+            .build();
+        crate::no_wheel::ignore_wheel(&scroller); // (the wheel scrolls it, wherever it is over it)
+        let me = Rc::new(Rows { fields, most: most_visible(defs), grid, room, scroller, rows: Cell::new(1), across: Cell::new(1), tall: Cell::new(-1) });
+        me.fit(window_w);
+        // Measured once the styles apply, shown or not, so that a choice changes no height.
+        let weak = Rc::downgrade(&me);
+        me.grid.connect_realize(move |_| {
+            let Some(me) = weak.upgrade() else { return };
+            // (GTK measures a hidden widget as nothing: show each one for a moment to measure it.)
+            let tall = |f: &Field| {
+                f.row.set_visible(true);
+                f.row.measure(gtk::Orientation::Vertical, -1).1
+            };
+            me.tall.set(me.fields.iter().map(tall).max().unwrap_or(-1));
+            me.fit(window_w);
+        });
+        me
     }
-    let mut next = 0;
-    // Per choice: where its run starts, and how much of it is used.
-    let mut runs: Vec<(&str, usize, usize)> = Vec::new();
-    for f in fields {
-        let spot = match f.def.when {
-            None => {
+
+    /// Fits the rows to a window this wide.
+    pub(super) fn fit(&self, window_w: i32) {
+        let (rows, across, cell) = shape(self.most, (window_w - 2 * SIDE - BODY_PAD).min(MOST_W));
+        self.rows.set(rows);
+        self.across.set(across);
+        for f in self.fields.iter() {
+            f.row.set_size_request(cell, self.tall.get());
+        }
+        let (rows, across) = (rows as i32, across as i32);
+        let wide = across * (cell + GAP) - GAP;
+        let high = rows * (self.tall.get() + ROW_GAP) - ROW_GAP;
+        self.room.set_size_request(wide, high.max(-1));
+        self.scroller.set_max_content_width(wide);
+        self.arrange();
+    }
+
+    /// Shows the settings that apply to what is picked, and only those, one after the other. More
+    /// than fit make the rows longer (never more of them).
+    pub(super) fn arrange(&self) {
+        let places = self.grid.layout_manager().and_downcast::<gtk::GridLayout>();
+        let shown = self.fields.iter().filter(|f| is_shown(&self.fields, f)).count();
+        let across = shown.div_ceil(self.rows.get()).max(self.across.get());
+        let mut next = 0;
+        for f in self.fields.iter() {
+            let show = is_shown(&self.fields, f);
+            f.row.set_visible(show);
+            // (Moved within the grid, never taken out of it: that would drop the focus.)
+            let place = places.as_ref().and_then(|p| p.layout_child(&f.row).downcast::<gtk::GridLayoutChild>().ok());
+            if let Some(place) = place.filter(|_| show) {
+                place.set_column((next % across) as i32);
+                place.set_row((next / across) as i32);
                 next += 1;
-                Some(next - 1)
             }
-            Some((key, _)) => {
-                let i = match runs.iter().position(|r| r.0 == key) {
-                    Some(i) => i,
-                    None => {
-                        runs.push((key, next, 0));
-                        next += group_spots(fields.iter().map(|f| f.def), key);
-                        runs.len() - 1
-                    }
-                };
-                is_shown(fields, f).then(|| {
-                    runs[i].2 += 1;
-                    runs[i].1 + runs[i].2 - 1
-                })
-            }
-        };
-        f.row.set_visible(spot.is_some());
-        if let Some(spot) = spot {
-            let (c, r) = at(spot);
-            place(grid, &f.row, c, r);
         }
     }
 }

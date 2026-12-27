@@ -229,7 +229,8 @@ fn kept_at(t: f32, pitch: f32) -> f32 {
         let j = clamp(i + k - 1, 0, 95) * 12;
         v += w[k] * mix(u.sound.spec[j + b / 4][b % 4], u.sound.spec[j + c / 4][c % 4], fy);
     }
-    return v;
+    // (Forgotten little by little: cut off, its end would be a line round the canvas.)
+    return v * smoothstep(-1.0, 0.0, t) * smoothstep(95.0, 70.0, t);
 }
 
 // Whatever the scene, the glass is a liquid: folds that fold into each other, slow heavy ones as high as the bass, small

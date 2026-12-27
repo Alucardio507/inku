@@ -97,6 +97,11 @@ fn specs() -> Vec<Spec> {
     for kind in 0..4 {
         v.push(float(E::Distort, &[("kind", I(kind)), ("angle", N(25.0))]));
     }
+    // The maths effects, and none of them minds a picture of one pixel.
+    for (_, kind, set) in super::gallery::cases() {
+        v.push(float(kind, &set));
+        v.push(Spec { size: Some((1, 1)), ..float(kind, &set) });
+    }
     // Fixed palettes with whole-number colours: the distances are exact.
     for (palette, dither) in [(1, 0.0), (3, 40.0), (6, 100.0), (7, 0.0)] {
         v.push(exact(E::Palette, &[("palette", I(palette)), ("dither", N(dither))]));

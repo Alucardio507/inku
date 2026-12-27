@@ -33,7 +33,7 @@ impl StrokePage {
     pub(super) fn new(edit: Edit) -> Rc<StrokePage> {
         let (curve_row, curve_on) = switch_row("Smooth curves");
         curve_row.set_tooltip_text(Some("Join the pen's samples with smooth curves instead of straight lines: fast round strokes stay round. The stroke trails the pen by one sample."));
-        let (stabilise_row, stabilise, stabilise_val) = slider_row("Stabiliser", "Off", "Strong");
+        let (stabilise_row, stabilise, stabilise_val) = slider_row("Stabiliser", "Off", "Strong", CURVED, slider_from_stabilise);
         stabilise_row.set_tooltip_text(Some("The brush follows the pen on a string this long: it only moves when the pen pulls the string taut, so a shaky hand draws a steady line. Lifting the pen draws the rest of the way."));
         let note = gtk::Label::new(Some("The string is measured on the canvas: zoomed in, the same string is longer on screen."));
         note.set_wrap(true);
@@ -60,8 +60,8 @@ impl StrokePage {
 
     pub(super) fn show(&self, o: &BrushPreset, _ctx: &Ctx) {
         set_switch(&self.curve_on, o.stroke.curve);
-        set_scale(&self.stabilise, slider_from_stabilise(o.stroke.stabilise).round());
-        self.stabilise_val.set_text(&if o.stroke.stabilise <= 0.0 { "Off".to_string() } else { format!("{:.0} px", o.stroke.stabilise) });
+        set_scale(&self.stabilise, slider_from_stabilise(o.stroke.stabilise));
+        self.stabilise_val.set_text(&if o.stroke.stabilise < 0.5 { "Off".to_string() } else { format!("{:.0} px", o.stroke.stabilise) });
     }
 }
 

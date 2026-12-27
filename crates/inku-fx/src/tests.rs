@@ -27,6 +27,34 @@ fn every_when_names_a_real_choice() {
 }
 
 #[test]
+fn the_menu_lists_every_group_in_one_run() {
+    let mut met: Vec<&Group> = EffectKind::ALL.iter().map(|k| k.group()).collect();
+    met.dedup();
+    assert_eq!(met, GROUPS.iter().collect::<Vec<_>>());
+}
+
+#[test]
+fn a_search_finds_effects_by_other_words() {
+    let best = |query: &str| {
+        let found = EffectKind::ALL.into_iter().filter_map(|k| k.find(query).map(|rank| (rank, k)));
+        found.min_by_key(|(rank, _)| *rank).map(|(_, k)| k)
+    };
+    for (query, kind) in [
+        ("blur", EffectKind::Blur),
+        ("Motion", EffectKind::Blur),
+        ("grayscale", EffectKind::Mono),
+        ("posterize", EffectKind::Posterise),
+        ("selective color", EffectKind::Selective),
+        ("chromatic aberration", EffectKind::RgbShift),
+        ("rgb shi", EffectKind::RgbShift),
+    ] {
+        assert_eq!(best(query), Some(kind), "{query}");
+    }
+    assert_eq!(best("zzz"), None);
+    assert_eq!(EffectKind::ALL.into_iter().filter(|k| k.find("").is_some()).count(), EffectKind::ALL.len());
+}
+
+#[test]
 fn blurring_flat_colour_changes_nothing() {
     if !crate::gpu_fx::device_ready() {
         return; // no GPU: effects leave the layer as it was

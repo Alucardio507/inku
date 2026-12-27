@@ -2,13 +2,12 @@
 //!
 //! Every effect gets the same bar, built from its list of settings (`effects::ParamDef`): a
 //! slider for a number, a drop-down for a choice, a switch, a colour button, in equal cells side by
-//! side. Every setting keeps its spot: the settings that only matter for one choice (say the angle
-//! of a motion blur) share a few spots kept for them, so picking another choice only changes what is
-//! in those spots, and the bar never changes size nor moves the rest. Only when the window is too
-//! narrow for them all do they go onto a second row.
+//! side, in up to three rows; an effect with more settings than that scrolls sideways (the wheel,
+//! the scrollbar; its edges fade where there is more). Settings that only matter for one choice
+//! (say the angle of a motion blur) are only there while it is picked; the bar keeps its size.
 //!
 //! A small notch sits on top of the settings: the effect's name, the preview button (hold it to
-//! see the original), Reset, the round buttons (tick = keep it as ONE undo step, cross = put
+//! see the original), the die (settings at random, right-click to go back), Reset, the round buttons (tick = keep it as ONE undo step, cross = put
 //! the layer back exactly as it was) and a fold button that slides the settings away so the
 //! picture can be looked at; the notch stays to bring them back (and to apply or cancel).
 //!
@@ -28,18 +27,21 @@ use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// The width of every setting's cell when there is room (it never changes as values change)...
-const CELL_W: i32 = 200;
+/// The width of every setting's cell when there is room...
+const CELL_W: i32 = 180;
 /// ...and the least it shrinks to before settings go onto another row.
-const MIN_CELL: i32 = 150;
+const MIN_CELL: i32 = 160;
+const MOST_ROWS: usize = 3;
 /// The gaps between cells.
-const COL_GAP: u32 = 12;
-const ROW_GAP: u32 = 6;
+const GAP: i32 = 14;
+const ROW_GAP: i32 = 4;
+/// The most of the rows that is seen at once, in however wide a window (seven cells).
+const MOST_W: i32 = 7 * (MIN_CELL + GAP) - GAP;
+/// What the settings' box adds around its cells (padding and border, both sides).
+const BODY_PAD: i32 = 26;
 /// The bar stays this far from each side of the window (half of what the dock takes, as the
 /// dock only slides out over the bar's ends when asked, and the bar sits low).
 const SIDE: i32 = DOCK_RESERVE / 2;
-/// What the settings' box adds around its cells (padding and border, both sides).
-const BODY_PAD: i32 = 28;
 /// How long the bar takes to slide in and out, and the settings to fold away.
 const SLIDE_MS: u32 = 220;
 
@@ -80,56 +82,15 @@ fn add_style() {
 }
 
 mod fields;
+mod icons;
 mod layout;
+mod picker;
 mod session;
 pub(crate) use self::session::GPU_PREVIEW_IDLE;
 
 use fields::*;
 use layout::*;
 use session::*;
-
-/// The list of effects as compact chips under their headings, `per_line` to a row. `on_pick` is
-/// called with the chip clicked and its effect; `current` (if any) is lit. Used by the bar's name
-/// button (to swap the effect for another).
-pub fn picker(
-    current: Option<EffectKind>,
-    per_line: u32,
-    on_pick: Rc<dyn Fn(&gtk::Button, EffectKind)>,
-) -> gtk::Box {
-    add_style();
-    let root = gtk::Box::new(gtk::Orientation::Vertical, 2);
-    root.add_css_class("ink-chips");
-    for group in inku_fx::GROUPS {
-        let heading = gtk::Label::new(Some(group));
-        heading.set_xalign(0.0);
-        heading.add_css_class("ink-chip-group");
-        root.append(&heading);
-        let flow = gtk::FlowBox::new();
-        flow.set_selection_mode(gtk::SelectionMode::None);
-        flow.set_homogeneous(true);
-        flow.set_min_children_per_line(per_line);
-        flow.set_max_children_per_line(per_line);
-        flow.set_column_spacing(4);
-        flow.set_row_spacing(4);
-        for kind in EffectKind::ALL.into_iter().filter(|k| k.group() == group) {
-            let label = gtk::Label::new(Some(kind.name()));
-            label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            label.set_max_width_chars(14);
-            let chip = gtk::Button::new();
-            chip.set_child(Some(&label));
-            chip.add_css_class("ink-chip");
-            chip.set_tooltip_text(Some(&format!("{}: {}", kind.name(), kind.summary())));
-            if current == Some(kind) {
-                chip.add_css_class("current");
-            }
-            let on_pick = on_pick.clone();
-            chip.connect_clicked(move |b| on_pick(b, kind));
-            flow.append(&chip);
-        }
-        root.append(&flow);
-    }
-    root
-}
 
 /// Starts the effect `kind` on the layer with this id: the bar comes up over the canvas.
 /// `anchor` is any widget in the window it belongs to.
@@ -141,6 +102,16 @@ pub fn open(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64, k
 pub fn open_last(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64) {
     let kind = LAST.with(Cell::get).unwrap_or(EffectKind::Blur);
     open(anchor, canvas, layer_id, kind);
+}
+
+/// Development (`INKU_SHOW=effects`): `open_last` with its effect menu open.
+pub fn open_menu(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64) {
+    open_last(anchor, canvas, layer_id);
+    let bar = ACTIVE.with(|a| a.borrow().as_ref().map(|s| s.bar.clone()));
+    let title = bar.and_then(|b| b.first_child()).and_then(|notch| notch.first_child()).and_downcast::<gtk::MenuButton>();
+    if let Some(title) = title {
+        glib::timeout_add_local_once(Duration::from_millis(2 * SLIDE_MS as u64), move || title.popup());
+    }
 }
 
 /// (`slide`: whether the bar slides up from the bottom, or is simply there.)
@@ -157,56 +128,17 @@ fn open_inner(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64,
     let min_side = cw.min(ch).max(1) as f64;
     let defs = kind.params();
     let start = remembered(kind).unwrap_or_else(|| Params::defaults(defs));
+    let is_centre = |d: &ParamDef| matches!(d.key, "cx" | "cy");
     let fields: Rc<Vec<Field>> = Rc::new(
+        // (The centre comes last: it is set by dragging it on the canvas.)
         defs.iter()
+            .filter(|d| !is_centre(d))
+            .chain(defs.iter().filter(|d| is_centre(d)))
             .map(|d| build_field(d, start.get(d.key).unwrap_or_else(|| d.default_value()), min_side))
             .collect(),
     );
 
-    // The settings sit side by side in equal cells of a fixed width, each in a spot of its own
-    // (see `layout`): the bar's size never depends on the choices, and only starts a second row
-    // when there is no more room across.
-    let window_w = if window.width() > 0 { window.width() } else { 1400 };
-    let most = most_visible(defs).max(1);
-    let (cell_w, max_per_line) = geometry(window_w, most);
-    let grid = gtk::Grid::new();
-    grid.set_column_spacing(COL_GAP);
-    grid.set_row_spacing(ROW_GAP);
-    grid.set_column_homogeneous(true);
-    grid.set_halign(gtk::Align::Center);
-    grid.set_valign(gtk::Align::Start);
-    let spots: Vec<gtk::Box> = (0..most).map(|_| gtk::Box::new(gtk::Orientation::Vertical, 0)).collect();
-    for b in &spots {
-        b.set_can_target(false);
-        grid.attach(b, 0, 0, 1, 1);
-    }
-    for f in fields.iter() {
-        grid.attach(&f.row, 0, 0, 1, 1);
-    }
-    set_cell_width(&fields, &spots, cell_w);
-    layout(&fields, &spots, &grid, max_per_line);
-    // Every spot is as tall as the tallest setting the effect has (shown or not, measured once the
-    // styles apply), so a row never grows or shrinks when a choice changes what is in it.
-    grid.connect_realize({
-        let (fields, spots) = (fields.clone(), spots.clone());
-        move |_| {
-            // (GTK measures a hidden widget as nothing: show each one for a moment to measure it.)
-            let tallest = fields
-                .iter()
-                .map(|f| {
-                    let shown = f.row.is_visible();
-                    f.row.set_visible(true);
-                    let h = f.row.measure(gtk::Orientation::Vertical, -1).1;
-                    f.row.set_visible(shown);
-                    h
-                })
-                .max()
-                .unwrap_or(0);
-            for b in &spots {
-                b.set_size_request(b.width_request(), tallest);
-            }
-        }
-    });
+    let rows = Rows::new(fields.clone(), defs, if window.width() > 0 { window.width() } else { 1400 });
 
     // The notch: the name, then the little controls. Nothing in here ever changes size.
     // The name is a button: it opens the list of effects, to swap this one for another.
@@ -216,23 +148,17 @@ fn open_inner(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64,
     title.set_direction(gtk::ArrowType::Up);
     title.set_tooltip_text(Some("Switch to another effect"));
     title.set_child(Some(&gtk::Label::new(Some(&format!("{}  ▾", kind.name())))));
-    let menu = gtk::Popover::new();
-    menu.set_has_arrow(false);
     // (The session does not exist yet: the list finds it through this once it does.)
     let slot: Rc<RefCell<Weak<Session>>> = Rc::new(RefCell::new(Weak::new()));
-    let menu_list = picker(Some(kind), 3, {
+    let menu = picker::menu(kind, {
         let slot = slot.clone();
-        Rc::new(move |b: &gtk::Button, k: EffectKind| {
-            if let Some(p) = b.ancestor(gtk::Popover::static_type()).and_then(|w| w.downcast::<gtk::Popover>().ok()) {
-                p.popdown();
-            }
+        move |k| {
             let session = slot.borrow().upgrade();
             if let Some(s) = session {
                 glib::idle_add_local_once(move || swap(&s, k));
             }
-        })
+        }
     });
-    menu.set_child(Some(&menu_list));
     title.set_popover(Some(&menu));
     let spinner = gtk::Spinner::new(); // (always there, so showing it moves nothing)
     spinner.set_size_request(14, 14);
@@ -246,6 +172,11 @@ fn open_inner(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64,
     let reset = gtk::Button::with_label("Reset");
     reset.set_focusable(false);
     reset.set_tooltip_text(Some("Back to the default settings"));
+    let die = gtk::Button::new();
+    die.add_css_class("ink-fx-die");
+    die.set_focusable(false);
+    die.set_child(Some(&icons::die()));
+    die.set_tooltip_text(Some("Surprise me: settings at random (right-click: back to the ones before)"));
     let cancel = gtk::Button::with_label("✕");
     cancel.add_css_class("ink-fx-round");
     cancel.set_focusable(false);
@@ -268,6 +199,7 @@ fn open_inner(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64,
         title.upcast_ref::<gtk::Widget>(),
         spinner.upcast_ref(),
         preview.upcast_ref(),
+        die.upcast_ref(),
         reset.upcast_ref(),
         cancel.upcast_ref(),
         ok.upcast_ref(),
@@ -282,8 +214,8 @@ fn open_inner(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64,
     body.add_css_class("ink-fx-body");
     body.set_halign(gtk::Align::Fill);
     body.set_size_request(notch.measure(gtk::Orientation::Horizontal, -1).1 + 40, -1);
-    body.append(&grid);
-    grid.set_hexpand(true);
+    body.append(&rows.scroller);
+    rows.scroller.set_hexpand(true);
     let body_rev = gtk::Revealer::new();
     body_rev.set_transition_type(gtk::RevealerTransitionType::SlideUp);
     body_rev.set_transition_duration(SLIDE_MS);
@@ -326,6 +258,8 @@ fn open_inner(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64,
     shell.set_halign(gtk::Align::Center);
     shell.set_valign(gtk::Align::End);
     shell.set_margin_bottom(10);
+    shell.set_margin_start(SIDE);
+    shell.set_margin_end(SIDE);
     shell.set_child(Some(&bar));
 
     // The dock's panels (layers, brush...) are locked until it is done; the canvas is not, so the
@@ -373,11 +307,7 @@ fn open_inner(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64,
         window: window.clone(),
         shell: shell.clone(),
         bar: bar.clone(),
-        grid: grid.clone(),
-        spots,
-        max_per_line: Cell::new(max_per_line),
-        cell_w: Cell::new(cell_w),
-        most,
+        rows,
         locked,
         keys: RefCell::new(None),
     });
@@ -393,7 +323,7 @@ fn open_inner(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64,
                 let weak: Weak<Session> = Rc::downgrade(&s);
                 dd.connect_selected_notify(move |_| {
                     if let Some(s) = weak.upgrade() {
-                        layout(&s.fields, &s.spots, &s.grid, s.max_per_line.get());
+                        s.rows.arrange();
                     }
                     c();
                 });
@@ -455,9 +385,38 @@ fn open_inner(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64,
             for f in s.fields.iter() {
                 f.input.set(f.def.default_value());
             }
-            layout(&s.fields, &s.spots, &s.grid, s.max_per_line.get());
+            s.rows.arrange();
             changed(&s);
         });
+    }
+    {
+        // The die: a click rolls, a right click goes back to what was set before the last rolls.
+        let before: Rc<RefCell<Option<Vec<Value>>>> = Rc::new(RefCell::new(None));
+        let weak: Weak<Session> = Rc::downgrade(&s);
+        die.connect_clicked({
+            let (before, weak) = (before.clone(), weak.clone());
+            move |_| {
+                let Some(s) = weak.upgrade() else { return };
+                inku_diag::actions::did("effect settings at random");
+                before.borrow_mut().get_or_insert_with(|| s.fields.iter().map(|f| f.input.value()).collect());
+                for f in s.fields.iter() {
+                    f.roll();
+                }
+                s.rows.arrange();
+                changed(&s);
+            }
+        });
+        let back = gtk::GestureClick::new();
+        back.set_button(gdk::BUTTON_SECONDARY);
+        back.connect_pressed(move |_, _, _, _| {
+            let (Some(s), Some(values)) = (weak.upgrade(), before.borrow_mut().take()) else { return };
+            for (f, v) in s.fields.iter().zip(values) {
+                f.input.set(v);
+            }
+            s.rows.arrange();
+            changed(&s);
+        });
+        die.add_controller(back);
     }
     for (button, keep) in [(&ok, true), (&cancel, false)] {
         let weak: Weak<Session> = Rc::downgrade(&s);
@@ -500,28 +459,23 @@ fn open_inner(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64,
         *s.keys.borrow_mut() = Some(keys);
     }
 
-    {
-        // The window may change size under it (fullscreen, a resize): fit the rows to it again.
+    if let Some(surface) = window.surface() {
+        // The window may change size under it (fullscreen, a resize): fit the rows to it again
+        // (a moment later, once the window's widgets have their new size).
         let weak: Weak<Session> = Rc::downgrade(&s);
-        let last = Cell::new(window_w);
-        let _ = shell.add_tick_callback(move |_, _| {
-            let Some(s) = weak.upgrade() else { return glib::ControlFlow::Break };
-            if s.finishing.get() {
-                return glib::ControlFlow::Break;
-            }
-            let w = s.overlay.width();
-            if w > 0 && w != last.replace(w) {
-                let (cell_w, n) = geometry(w, s.most);
-                if cell_w != s.cell_w.get() {
-                    s.cell_w.set(cell_w);
-                    set_cell_width(&s.fields, &s.spots, cell_w);
+        let resized = surface.connect_width_notify(move |_| {
+            let weak = weak.clone();
+            glib::timeout_add_local_once(Duration::from_millis(50), move || {
+                if let Some(s) = weak.upgrade() {
+                    s.rows.fit(s.overlay.width());
                 }
-                if n != s.max_per_line.get() {
-                    s.max_per_line.set(n);
-                    layout(&s.fields, &s.spots, &s.grid, n);
-                }
+            });
+        });
+        let resized = Cell::new(Some(resized));
+        shell.connect_unrealize(move |_| {
+            if let Some(id) = resized.take() {
+                surface.disconnect(id);
             }
-            glib::ControlFlow::Continue
         });
     }
     *slot.borrow_mut() = Rc::downgrade(&s);

@@ -141,6 +141,17 @@ pub(super) const MIP_DOWN_WGSL: &str = include_str!("mip_down.wgsl");
 pub(super) const FRACTAL_WGSL: &str = include_str!("fractal.wgsl");
 pub(super) const DEPTH_WGSL: &str = include_str!("depth.wgsl");
 pub(super) const FROST_WGSL: &str = include_str!("frost.wgsl");
+/// The maths effects: the noise they share, then Kaleidoscope / Conformal map / Distort's later
+/// kinds, Engraving, and the passes of Turing patterns and Flow paint.
+pub(super) const ONLY_NOISE_WGSL: &str = include_str!("only_noise.wgsl");
+pub(super) const WARP_WGSL: &str = include_str!("warp.wgsl");
+pub(super) const ENGRAVE_WGSL: &str = include_str!("engrave.wgsl");
+pub(super) const REACT_SEED_WGSL: &str = include_str!("react_seed.wgsl");
+pub(super) const REACT_STEP_WGSL: &str = include_str!("react_step.wgsl");
+pub(super) const REACT_DRAW_WGSL: &str = include_str!("react_draw.wgsl");
+pub(super) const FLOW_FIELD_WGSL: &str = include_str!("flow_field.wgsl");
+pub(super) const FLOW_SMOOTH_WGSL: &str = include_str!("flow_smooth.wgsl");
+pub(super) const FLOW_DRAW_WGSL: &str = include_str!("flow_draw.wgsl");
 /// OKLab maths, then the perceptual colour effects' pass.
 pub(super) const OKLAB_WGSL: &str = include_str!("oklab.wgsl");
 pub(super) const COLOUR_WGSL: &str = include_str!("colour.wgsl");
@@ -237,6 +248,14 @@ pub(super) struct Pipelines {
     pub(super) fractal: wgpu::ComputePipeline,
     pub(super) depth: wgpu::ComputePipeline,
     pub(super) frost: wgpu::ComputePipeline,
+    pub(super) warp: wgpu::ComputePipeline,
+    pub(super) engrave: wgpu::ComputePipeline,
+    pub(super) react_seed: wgpu::ComputePipeline,
+    pub(super) react_step: wgpu::ComputePipeline,
+    pub(super) react_draw: wgpu::ComputePipeline,
+    pub(super) flow_field: wgpu::ComputePipeline,
+    pub(super) flow_smooth: wgpu::ComputePipeline,
+    pub(super) flow_draw: wgpu::ComputePipeline,
     pub(super) colour: wgpu::ComputePipeline,
     pub(super) pixel_cells: wgpu::ComputePipeline,
     pub(super) pixel_draw: wgpu::ComputePipeline,
@@ -245,6 +264,7 @@ pub(super) struct Pipelines {
 pub(super) fn build_pipelines(device: &wgpu::Device) -> Option<Pipelines> {
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let make = |label: &str, source: &str| inku_gpu::util::compute_pipeline(device, label, source, "main");
+    let maths = |label: &str, source: &str| make(label, &[HASH_WGSL, UNIT_WGSL, PACK_WGSL, ONLY_COMMON_WGSL, MIPS_WGSL, ONLY_NOISE_WGSL, source].concat());
     let pipelines = Pipelines {
         to_f: make("inku fx to-float", TO_F_WGSL),
         from_f: make("inku fx from-float", FROM_F_WGSL),
@@ -269,6 +289,14 @@ pub(super) fn build_pipelines(device: &wgpu::Device) -> Option<Pipelines> {
         fractal: make("inku fx fractal", &[HASH_WGSL, UNIT_WGSL, PACK_WGSL, ONLY_COMMON_WGSL, FRACTAL_WGSL].concat()),
         depth: make("inku fx depth of field", &[HASH_WGSL, UNIT_WGSL, PACK_WGSL, ONLY_COMMON_WGSL, MIPS_WGSL, DEPTH_WGSL].concat()),
         frost: make("inku fx frost", &[HASH_WGSL, UNIT_WGSL, PACK_WGSL, ONLY_COMMON_WGSL, MIPS_WGSL, FROST_WGSL].concat()),
+        warp: maths("inku fx warp", WARP_WGSL),
+        engrave: maths("inku fx engrave", ENGRAVE_WGSL),
+        react_seed: maths("inku fx turing seed", REACT_SEED_WGSL),
+        react_step: maths("inku fx turing step", REACT_STEP_WGSL),
+        react_draw: maths("inku fx turing draw", REACT_DRAW_WGSL),
+        flow_field: maths("inku fx flow field", FLOW_FIELD_WGSL),
+        flow_smooth: maths("inku fx flow smooth", FLOW_SMOOTH_WGSL),
+        flow_draw: maths("inku fx flow draw", FLOW_DRAW_WGSL),
         colour: make("inku fx colour", &[HASH_WGSL, UNIT_WGSL, PACK_WGSL, ONLY_COMMON_WGSL, OKLAB_WGSL, COLOUR_WGSL].concat()),
         pixel_cells: make("inku fx pixelate cells", &[PACK_WGSL, OKLAB_WGSL, PIXEL_COMMON_WGSL, PIXEL_CELLS_WGSL].concat()),
         pixel_draw: make("inku fx pixelate draw", &[PACK_WGSL, OKLAB_WGSL, PIXEL_COMMON_WGSL, PIXEL_DRAW_WGSL].concat()),

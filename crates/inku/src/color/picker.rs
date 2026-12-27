@@ -2,6 +2,7 @@
 //! recent colours and the colour field, kept in step with each other.
 
 use super::*;
+use crate::slider;
 
 /// A round marker: filled with `fill`, with a white ring and a dark outline so it shows on anything.
 /// A change of colour counts as finished this long after its last step (typing).
@@ -29,9 +30,6 @@ pub(super) const TRACK_H: i32 = 32;
 
 pub(super) const TRACK_PAD: f64 = 13.0;
 
-/// How much slower than the pointer a Shift-drag moves (fine control).
-pub(super) const FINE: f64 = 0.1;
-
 /// One OKLCH slider row: a letter, a track painted with the colours along that axis, and a number.
 pub(super) struct Track {
     pub(super) axis: Axis,
@@ -45,22 +43,22 @@ impl Track {
         let (name, tip, entry_tip) = match axis {
             Axis::L => (
                 "L",
-                "Lightness. Drag; hold Shift for fine control.",
+                "Lightness. Drag; hold Shift, or pull away from the slider, for fine control.",
                 "Lightness in % (0 black - 100 white). Math works (*0.5). Enter applies.",
             ),
             Axis::C => (
                 "C",
-                "Chroma (colourfulness). The tick marks the most sRGB can show at this lightness and hue.\nDrag; hold Shift for fine control.",
+                "Chroma (colourfulness). The tick marks the most sRGB can show at this lightness and hue.\nDrag; hold Shift, or pull away from the slider, for fine control.",
                 "Chroma, 0 - 0.33 (a % means a share of 0.4, as in CSS). Math works. Enter applies.",
             ),
             Axis::H => (
                 "H",
-                "Hue. Drag; hold Shift for fine control.",
+                "Hue. Drag; hold Shift, or pull away from the slider, for fine control.",
                 "Hue in degrees, 0 - 360. Math works (+30). Enter applies.",
             ),
             Axis::A => (
                 "A",
-                "Opacity of the pen (and of fills). Drag; hold Shift for fine control.",
+                "Opacity of the pen (and of fills). Drag; hold Shift, or pull away from the slider, for fine control.",
                 "Opacity in % (1 - 100). Math works (-10). Enter applies.",
             ),
         };
@@ -115,8 +113,8 @@ pub struct Picker {
     /// slower than the second, which is how the wheel gets fine control.
     pub(super) drag_eff: Cell<P>,
     pub(super) drag_last: Cell<P>,
-    /// A slider's Shift-drag: the value and pointer x it is relative to.
-    pub(super) fine_base: Cell<Option<(f64, f64)>>,
+    /// The slider knob in hand.
+    pub(super) track_drag: Cell<Option<slider::Drag>>,
     /// The wheel's colour (lightness, chroma, hue in turns), kept (not derived from the canvas's
     /// 8-bit colour each time) so a marker never creeps while you drag it.
     /// `ok_c` is the chroma *asked for*: what shows is `eff_c`, the part of it that fits in sRGB
@@ -224,7 +222,7 @@ impl Picker {
             grab: Cell::new(Grab::Ring),
             drag_eff: Cell::new((0.0, 0.0)),
             drag_last: Cell::new((0.0, 0.0)),
-            fine_base: Cell::new(None),
+            track_drag: Cell::new(None),
             ok_l: Cell::new(ok_l),
             ok_c: Cell::new(ok_c),
             ok_h: Cell::new(ok_h),
@@ -518,7 +516,7 @@ impl Picker {
     pub(super) fn reset_transient(&self) {
         self.pending.set(false);
         self.editing.set(false);
-        self.fine_base.set(None);
+        self.track_drag.set(None);
     }
 
     /// Put the colour in the field, as `oklch(L C H)` (a typed hex is rewritten so on Enter).
@@ -646,28 +644,6 @@ impl Picker {
         self.commit();
     }
 
-    /// The pointer is at `x` (in the slider's own coordinates) while dragging a slider. With
-    /// Shift the value moves at a tenth of the pointer's speed, from where it was.
-    pub(super) fn track_drag(self: &Rc<Self>, axis: Axis, x: f64, shift: bool) {
-        let Some(t) = self.tracks.iter().find(|t| t.axis == axis) else { return };
-        let span = (t.area.width() as f64 - 2.0 * TRACK_PAD).max(1.0);
-        let value = if shift {
-            let (v0, x0) = match self.fine_base.get() {
-                Some(base) => base,
-                None => {
-                    let base = (self.axis_t(axis), x);
-                    self.fine_base.set(Some(base));
-                    base
-                }
-            };
-            v0 + (x - x0) / span * FINE
-        } else {
-            self.fine_base.set(None);
-            (x - TRACK_PAD) / span
-        };
-        self.set_axis_t(axis, value);
-    }
-
     /// One slider: its colours are the colours the axis passes through with the other two held
     /// where they are; what sRGB cannot show is dimmed, and a tick marks the chroma limit.
     pub(super) fn draw_track(&self, axis: Axis, cr: &cairo::Context, w: f64, h: f64) {
@@ -769,14 +745,23 @@ impl Picker {
             drag.connect_drag_begin(move |g, x, _| {
                 if let Some(me) = weak.upgrade() {
                     me.held.set(true);
-                    me.fine_base.set(None);
-                    me.track_drag(axis, x, g.current_event_state().contains(gdk::ModifierType::SHIFT_MASK));
+                    let Some(w) = g.widget() else { return };
+                    let track = slider::Track { start: TRACK_PAD, len: (w.width() as f64 - 2.0 * TRACK_PAD).max(1.0) };
+                    let now = me.axis_t(axis);
+                    let d = slider::Drag::press(track, now, x, slider::shift(g));
+                    me.track_drag.set(Some(d));
+                    if d.value() != now {
+                        me.set_axis_t(axis, d.value());
+                    }
                 }
             });
             let weak = Rc::downgrade(self);
-            drag.connect_drag_update(move |g, dx, _| {
-                if let (Some(me), Some((sx, _))) = (weak.upgrade(), g.start_point()) {
-                    me.track_drag(axis, sx + dx, g.current_event_state().contains(gdk::ModifierType::SHIFT_MASK));
+            drag.connect_drag_update(move |g, dx, dy| {
+                let (Some(me), Some((sx, sy))) = (weak.upgrade(), g.start_point()) else { return };
+                if let Some(mut d) = me.track_drag.get() {
+                    d.move_to(sx + dx, (sy + dy - TRACK_H as f64 * 0.5).abs(), slider::shift(g));
+                    me.track_drag.set(Some(d));
+                    me.set_axis_t(axis, d.value());
                 }
             });
             let weak = Rc::downgrade(self);
@@ -926,7 +911,7 @@ impl Picker {
                 // Hold Shift for fine control: the marker then moves at a tenth of the
                 // pointer's speed (from wherever it is, with no jump when Shift goes up or down).
                 let raw = (sx + dx, sy + dy);
-                let k = if g.current_event_state().contains(gdk::ModifierType::SHIFT_MASK) { FINE } else { 1.0 };
+                let k = if g.current_event_state().contains(gdk::ModifierType::SHIFT_MASK) { slider::FINE } else { 1.0 };
                 let (last, eff) = (me.drag_last.get(), me.drag_eff.get());
                 let next = (eff.0 + (raw.0 - last.0) * k, eff.1 + (raw.1 - last.1) * k);
                 me.drag_last.set(raw);

@@ -43,14 +43,7 @@ pub(super) struct Session {
     /// What is added to the overlay (it slides in and out), and the notch + settings inside it.
     pub(super) shell: gtk::Revealer,
     pub(super) bar: gtk::Box,
-    /// Where the settings sit, and how many fit across before a second row starts.
-    pub(super) grid: gtk::Grid,
-    /// One blank cell per spot, under whatever setting is in it (so an empty spot keeps its room).
-    pub(super) spots: Vec<gtk::Box>,
-    pub(super) max_per_line: Cell<usize>,
-    pub(super) cell_w: Cell<i32>,
-    /// The most settings that can show at once (the window's width sets rows and cell width by it).
-    pub(super) most: usize,
+    pub(super) rows: Rc<Rows>,
     /// The dock's panels, locked while the bar is up (the canvas itself can still be moved).
     pub(super) locked: Vec<gtk::Widget>,
     pub(super) keys: RefCell<Option<gtk::EventControllerKey>>,

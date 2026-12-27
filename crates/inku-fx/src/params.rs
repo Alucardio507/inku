@@ -15,6 +15,15 @@ pub const fn slider(
     ParamDef { key, label, kind: Kind::Slider { min, max, step, default, unit, canvas_max: None }, when: None }
 }
 
+/// How far an effect's centre may be put, in % of the canvas: a whole canvas past each edge.
+pub const CENTRE_REACH: (f64, f64) = (-100.0, 200.0);
+
+/// Where something of an effect lies across or down the canvas ("cx" / "cy": its centre, which has
+/// a handle on the canvas).
+pub const fn place(key: &'static str, label: &'static str) -> ParamDef {
+    slider(key, label, CENTRE_REACH.0, CENTRE_REACH.1, 0.1, 50.0, "%")
+}
+
 /// A slider whose top is a share of the canvas's shorter side.
 pub const fn slider_c(
     key: &'static str,

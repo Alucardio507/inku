@@ -1,8 +1,8 @@
-// The GPU-only effects (`gpu_only.rs`): Fractal, Depth of field, Frost blur.
+// What the GPU-only effects (`only.rs`) share: their uniforms, bindings and small helpers.
 struct Op {
     head: vec4<u32>,   // x = per effect, y = width, z = height, w = pixel count (or a band's end)
     g: vec4<u32>,      // per effect
-    f: array<vec4<f32>, 6>,
+    f: array<vec4<f32>, 6>,   // per effect; f5 of the gridded ones: (columns, rows, cell px, first row of a band)
     c: array<vec4<f32>, 8>,
 }
 // The layer's pixels (premultiplied), followed by its smaller mip levels when the effect has them.

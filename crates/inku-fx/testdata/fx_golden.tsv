@@ -59,6 +59,90 @@ Distort kind=#0 angle=25	b2c12b9618834489	float
 Distort kind=#1 angle=25	64706a6070f4d84c	float
 Distort kind=#2 angle=25	cc8dc2666a779d7f	float
 Distort kind=#3 angle=25	b5be0f0f5312f72c	float
+Kaleidoscope kind=#0 shade=12	eeab0bae0bb42c45	float
+Kaleidoscope kind=#0 shade=12 1x1	4a8b077f9b9794bc	float
+Kaleidoscope kind=#1 tile=200 piece=100 turn=20	1ac1522fe82e1131	float
+Kaleidoscope kind=#1 tile=200 piece=100 turn=20 1x1	4acb077f9bcd78b1	float
+Kaleidoscope kind=#2 tile=260 line=3	08b8e4e2ddc0421b	float
+Kaleidoscope kind=#2 tile=260 line=3 1x1	4acb077f9bcd78b1	float
+Kaleidoscope	737b84ea0d3a7900	float
+Kaleidoscope 1x1	4acb077f9bcd78b1	float
+Kaleidoscope sides=7 corner=3 line=3 shade=25 turn=40	bbf82f496dedf449	float
+Kaleidoscope sides=7 corner=3 line=3 shade=25 turn=40 1x1	467b4de3ed47455a	float
+Kaleidoscope view=#1 shade=20	097dac78bb8fe302	float
+Kaleidoscope view=#1 shade=20 1x1	4b13077f9c0b2e54	float
+Kaleidoscope view=#2 sides=5 corner=4 walk_x=30	3bc60e492c2dac09	float
+Kaleidoscope view=#2 sides=5 corner=4 walk_x=30 1x1	4acb077f9bcd78b1	float
+Conformal	8aebcc7ae3a2fdec	float
+Conformal 1x1	4acb077f9bcd78b1	float
+Conformal arms=3 depth=2.5	bebe80c54470098e	float
+Conformal arms=3 depth=2.5 1x1	4acb077f9bcd78b1	float
+Conformal mirrored=false depth=3	8d4332f426b1eae7	float
+Conformal mirrored=false depth=3 1x1	4acb077f9bcd78b1	float
+Conformal map=#1	988d472f96ab4930	float
+Conformal map=#1 1x1	4acb077f9bcd78b1	float
+Conformal map=#2	64e2b0876290cd4a	float
+Conformal map=#2 1x1	4acb077f9bcd78b1	float
+Conformal map=#2 power=-2 piece=40	973930b65defe8d8	float
+Conformal map=#2 power=-2 piece=40 1x1	4acb077f9bcd78b1	float
+Conformal map=#3	c5b06d8990e7041b	float
+Conformal map=#3 1x1	4acb077f9bcd78b1	float
+Conformal map=#4	dd1c446355ec9b0c	float
+Conformal map=#4 1x1	4acb077f9bcd78b1	float
+Conformal map=#5	f32546d5b609aae6	float
+Conformal map=#5 1x1	4acb077f9bcd78b1	float
+Reaction size=20	525203a7bcfcea0a	float
+Reaction size=20 1x1	7e8ef129e78273f6	float
+Reaction size=20 pattern=#1 drawn=#0	2a4af2ae2d850914	float
+Reaction size=20 pattern=#1 drawn=#0 1x1	7e8ef129e78273f6	float
+Reaction size=20 pattern=#2 stretch=70 angle=30 drawn=#0	f038ea6f3235c323	float
+Reaction size=20 pattern=#2 stretch=70 angle=30 drawn=#0 1x1	7e8ef129e78273f6	float
+Reaction size=20 pattern=#3	2bc79489e6e55cae	float
+Reaction size=20 pattern=#3 1x1	7e8ef129e78273f6	float
+Reaction size=20 pattern=#4 drawn=#3	76ef434248e69ba2	float
+Reaction size=20 pattern=#4 drawn=#3 1x1	4acb077f9bcd78b1	float
+Reaction size=20 pattern=#5 drawn=#2	2c9d8554694d5a48	float
+Reaction size=20 pattern=#5 drawn=#2 1x1	4d25767f9dce13f5	float
+Flow	39a0cd26bbe158ee	float
+Flow 1x1	4b1d077f9c1382d9	float
+Flow field=#1 length=90 bristle=70	fbfd21fb013f4f64	float
+Flow field=#1 length=90 bristle=70 1x1	4b0f077f9c07457d	float
+Flow field=#2 length=70 turn=40	1ae8e985b6afed77	float
+Flow field=#2 length=70 turn=40 1x1	57d2265606a94dce	float
+Flow field=#3 length=100 bristle=60	9e411fed7849448b	float
+Flow field=#3 length=100 bristle=60 1x1	4ae3077f9be20a92	float
+Engrave	9885ef15b682bbe7	float
+Engrave 1x1	529b03f47c61cca0	float
+Engrave layers=3 bend=0	7a4bffa37148b2b3	float
+Engrave layers=3 bend=0 1x1	529b03f47c61cca0	float
+Engrave lines=#2 gap=8 ink_from=#1	6642c4889547490b	float
+Engrave lines=#2 gap=8 ink_from=#1 1x1	636dd17d46269f1e	float
+Engrave lines=#3 bend=5	e9ffb1bc07781de1	float
+Engrave lines=#3 bend=5 1x1	529b03f47c61cca0	float
+Engrave lines=#4 angle=0	4866b84fb5abb45d	float
+Engrave lines=#4 angle=0 1x1	529b03f47c61cca0	float
+Engrave lines=#5 negative=true ink=f0dca0 paper=141832	d10423e7bbf9dd90	float
+Engrave lines=#5 negative=true ink=f0dca0 paper=141832 1x1	9c98e7e41de964c2	float
+Engrave lines=#6 ink_from=#1	ddf6468ff9ec538a	float
+Engrave lines=#6 ink_from=#1 1x1	4acb077f9bcd78b1	float
+Fractal set=#4	a0ee0dc312e32b15	float
+Fractal set=#4 1x1	5e18da8f9497ced2	float
+Fractal set=#5 re=0 zoom=0.3	4fd70208faa88e9f	float
+Fractal set=#5 re=0 zoom=0.3 1x1	3eda71e7ecfe79c5	float
+Fractal set=#6 re=0 power=5 colours=#3	24c2305e3bb0da66	float
+Fractal set=#6 re=0 power=5 colours=#3 1x1	947fd64aa6a6a8d0	float
+Fractal paint=#1 colours=#1	150c4c969b0b4b08	float
+Fractal paint=#1 colours=#1 1x1	d6ad679f1efb77b1	float
+Fractal set=#1 re=0 paint=#2 colours=#2	5da7b94498c137be	float
+Fractal set=#1 re=0 paint=#2 colours=#2 1x1	045d648005f47c76	float
+Fractal set=#1 re=0 paint=#3 tsize=0.6 colours=#3	35eb32afd60015a0	float
+Fractal set=#1 re=0 paint=#3 tsize=0.6 colours=#3 1x1	4a6b290fc668c8fa	float
+Distort kind=#4 size=260	8b284add1a47bf94	float
+Distort kind=#4 size=260 1x1	4acb077f9bcd78b1	float
+Distort kind=#5 size=160 cx=40	195685576ea20d69	float
+Distort kind=#5 size=160 cx=40 1x1	4d25077f9dcd5758	float
+Distort kind=#6	96d2742ecb739934	float
+Distort kind=#6 1x1	4acb077f9bcd78b1	float
 Palette palette=#1 dither=0	025ab17afffef17d	exact
 Palette palette=#3 dither=40	6816717df88e39d3	exact
 Palette palette=#6 dither=100	83dc5faf65fe8aab	exact

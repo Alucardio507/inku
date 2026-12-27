@@ -766,7 +766,7 @@ fn row(i: usize, k: &'static Knob, panel: &Weak<Panel>) -> Row {
     number.set_width_chars(6);
     number.set_numeric(true);
     number.set_valign(gtk::Align::Center);
-    crate::no_wheel::ignore_wheel(&scale);
+    crate::slider::precise(&scale, step, Vec::new(), 0.0);
     crate::no_wheel::ignore_wheel(&number);
     // (Shown as it is typed or stored: not a hair beside it, which would count as changed.)
     value.connect_value_changed(move |a| {
@@ -813,7 +813,7 @@ impl LinkLine {
         let number = gtk::SpinButton::new(Some(&much), 1.0, 0);
         number.set_width_chars(4);
         number.set_valign(gtk::Align::Center);
-        crate::no_wheel::ignore_wheel(&scale);
+        crate::slider::precise(&scale, 1.0, Vec::new(), 0.0);
         crate::no_wheel::ignore_wheel(&number);
         let now = label("", "dim");
         now.add_css_class("ink-tnum");

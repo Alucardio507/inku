@@ -184,6 +184,8 @@ pub(super) struct DynamicsPage {
     param_row: gtk::Box,
     param_title: gtk::Label,
     param: gtk::Scale,
+    /// The number at the slider's right end (each sensor has its own).
+    param_max: Rc<Cell<f64>>,
     param_val: gtk::Label,
     shapes: Vec<gtk::ToggleButton>,
     curve: Rc<CurveEditor>,
@@ -273,7 +275,11 @@ impl DynamicsPage {
         }
         sensor_b.append(&gtk::Box::new(gtk::Orientation::Horizontal, 0));
 
-        let (param_row, param, param_val) = slider_row("", "", "");
+        let param_max = Rc::new(Cell::new(1.0));
+        let (param_row, param, param_val) = slider_row("", "", "", CURVED, {
+            let full = param_max.clone();
+            move |v| slider_from_param(v, full.get())
+        });
         let param_title = param_row
             .first_child()
             .and_then(|head| head.first_child())
@@ -330,6 +336,7 @@ impl DynamicsPage {
             param_row,
             param_title,
             param,
+            param_max,
             param_val,
             shapes,
             curve,
@@ -512,7 +519,7 @@ impl DynamicsPage {
         self.detail.set_sensitive(applies_now && b.enabled);
 
         let (lo, hi) = b.range.unwrap_or(default_range(target, ctx));
-        self.range.set_format(if target == Target::Angle { |v| format!("{:.0}°", v * 360.0) } else { |v| format!("{}%", (v * 100.0).round() as i64) });
+        if target == Target::Angle { self.range.set_unit(360.0, "°") } else { self.range.set_unit(100.0, "%") }
         self.range.set(lo, hi);
 
         let list = b.inputs.as_slice();
@@ -548,7 +555,8 @@ impl DynamicsPage {
             Some((p, v)) => {
                 self.param_row.set_sensitive(true);
                 self.param_title.set_text(p.title);
-                set_scale(&self.param, slider_from_param(v, p.max).round());
+                self.param_max.set(p.max);
+                set_scale(&self.param, slider_from_param(v, p.max));
                 self.param_val.set_text(&format!("{:.0}{}", v, p.unit));
             }
             None => {

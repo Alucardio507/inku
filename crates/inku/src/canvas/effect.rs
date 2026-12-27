@@ -4,11 +4,13 @@
 use super::*;
 
 impl State {
-    /// The effect's centre handle follows the pointer (kept on the canvas).
+    /// The effect's centre handle follows the pointer, off the canvas too (as far as its
+    /// settings go).
     pub(super) fn centre_drag(&mut self, x: f64, y: f64) {
         let (cx, cy) = self.view.to_canvas(x, y);
         let (w, h) = (self.doc.width().max(1) as f64, self.doc.height().max(1) as f64);
-        let c = ((cx / w).clamp(0.0, 1.0), (cy / h).clamp(0.0, 1.0));
+        let reach = |v: f64| v.clamp(inku_fx::CENTRE_REACH.0 / 100.0, inku_fx::CENTRE_REACH.1 / 100.0);
+        let c = (reach(cx / w), reach(cy / h));
         if self.effect_centre != Some(c) {
             self.effect_centre = Some(c);
             self.centre_moved = Some(c);
@@ -135,6 +137,8 @@ impl InkCanvas {
             .filter_map(|(&i, (id, _))| st.doc.layer_preview_base(i).map(|b| (*id, std::sync::Arc::new(b))))
             .collect();
         drop(st);
+        self.refresh_cursor();
+        self.queue_draw();
         self.notify_changed();
         self.notify_tool_changed();
         Some((size.0, size.1, layers))

@@ -12,8 +12,10 @@
 //!   * Invert, Brightness/Contrast/Gamma, Posterise, Threshold, Alpha Threshold, Vignette,
 //!     Palette (its colours are chosen on the CPU) and Noise (an integer hash per pixel): one
 //!     pointwise kernel, straight/premultiplied conversion in integer maths.
-//!   * Fractal, Depth of field, Frost blur, Pixelate and the perceptual colour effects (Hue /
-//!     saturation, Selective colour, Colour balance, Levels, Gradient map, Black & white): `only`.
+//!   * Fractal, Depth of field, Frost blur, Pixelate, the maths effects (Kaleidoscope, Conformal
+//!     map, Turing patterns, Flow paint, Engraving, Distort's later kinds) and the perceptual
+//!     colour effects (Hue / saturation, Selective colour, Colour balance, Levels, Gradient map,
+//!     Black & white): `only`.
 //!   * ASCII art: a thread per cell averages it, then a thread per pixel picks the cell's glyph
 //!     and draws it, in integer maths.
 //!   * Ordered dither and pixel sort at an angle: the same pixels as their CPU kernels, which do
@@ -27,7 +29,8 @@
 //! reference for what each effect draws is `golden` (hashes of the GPU's pictures).
 //!
 //! Files: planning and running an effect here (`try_run`, `plan_for`); `pipelines` (shaders and
-//! pipelines), `passes` (each family's GPU passes), `only` (the effects written for the GPU alone).
+//! pipelines), `passes` (each family's GPU passes), `only` (the effects written for the GPU alone),
+//! `maths` (its maths effects), `gallery` (a test that draws them to look at).
 
 use std::sync::Mutex;
 
@@ -42,6 +45,7 @@ const MAX_TOTAL_BYTES: u64 = 1 << 31;
 mod pipelines;
 mod passes;
 mod only;
+mod maths;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -50,6 +54,8 @@ pub(crate) use tests::device_ready;
 mod golden;
 #[cfg(test)]
 mod colour_tests;
+#[cfg(test)]
+mod gallery;
 
 use self::{only::*, passes::*, pipelines::*};
 pub use self::pipelines::warm_up;
@@ -478,18 +484,19 @@ fn plan_for(kind: EffectKind, p: &Params, w: usize, h: usize, px: &[u32]) -> Opt
             };
             Some(Plan::Gather { ga, table: Vec::new() })
         }
-        EffectKind::Distort => {
+        EffectKind::Distort if p.index("kind") < 4 => {
             // (`effects::run_distort`; the centre needs the image size: see `run_gather`.)
             let a = p.num("angle").to_radians();
             let ga = GatherParams {
                 head: [2, 0, 0, 0],
-                g: [p.index("kind").min(3) as u32, 0, 0, 0],
+                g: [p.index("kind") as u32, 0, 0, 0],
                 f0: [(p.num("strength") / 100.0) as f32, p.num("size").max(1.0) as f32, p.num("cx") as f32, p.num("cy") as f32],
                 f1: [a.cos() as f32, -(a.sin() as f32), a.sin() as f32, a.cos() as f32],
             };
             Some(Plan::Gather { ga, table: Vec::new() })
         }
-        _ if kind.gpu_only() => only::plan(kind, p, w, h, px).map(Plan::Only),
+        // (Distort's later kinds are GPU-only ones.)
+        _ if kind.gpu_only() || kind == EffectKind::Distort => only::plan(kind, p, w, h, px).map(Plan::Only),
         EffectKind::Erosion => {
             let (passes, rough, strength) = crate::erosion_passes(p);
             Some(Plan::Erosion(passes, rough, strength))

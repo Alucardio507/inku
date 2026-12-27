@@ -1,6 +1,6 @@
 // What lives in the background when its own sound is heard (living.rs). The glass takes the shape of
 // the figures, shafts are light in the air: soft, in the small picture. Motes and cells are sharp shapes
-// in one ink, drawn over it all (`crisp`).
+// in one ink that float in the liquid: they are looked up where the picture is (`sounding`), so all that moves it moves them.
 
 // Figures: what sand draws on a plate that sounds (Chladni), another for each pitch of the bass. The
 // sand gathers where the plate is still, and it swells between.
@@ -70,12 +70,23 @@ fn cells(s: vec2<f32>, px: f32) -> f32 {
     return select(0.0, clamp((half - max(v.x, v.y)) / px + 0.5, 0.0, 1.0) * smoothstep(0.0, px, half), clear);
 }
 
-// Motes: a dot for each single note, that comes off the canvas, rises and shrinks to nothing.
-fn motes(s: vec2<f32>, px: f32) -> f32 {
+// Motes: a drop for each single note, that comes off the canvas, rises and shrinks to nothing. The liquid
+// stands up round it and is lit by it, more behind it than ahead.
+struct Mote {
+    ink: vec3<f32>,  // how much of it red, green and blue see
+    light: f32,      // what it gives off
+    lens: vec2<f32>, // how far aside what is behind is seen (px)
+};
+
+// `part`: how far red is from green here, and green from blue (px).
+fn motes(s: vec2<f32>, px: f32, part: vec2<f32>) -> Mote {
     let size = u.sound.middle.z;
     let half = max(u.d.zw * u.c.z, vec2<f32>(1.0));
     let slow = u.sound.time.x;
-    var out = 0.0;
+    var out = Mote(vec3<f32>(0.0), 0.0, vec2<f32>(0.0));
+    if u.sound.living.y < 0.003 {
+        return out;
+    }
     for (var i = 0; i < 8; i++) {
         let m = u.sound.motes[i]; // direction (radians), how far off the canvas (of the size), how strong, its pitch
         if m.z < 0.004 {
@@ -86,22 +97,38 @@ fn motes(s: vec2<f32>, px: f32) -> f32 {
         let sway = size * vec2<f32>(0.012 * sin(slow * 0.9 + f32(i) * 1.7 + m.y * 20.0), -0.35 * m.y);
         let v = s - u.sound.middle.xy - border - way * (0.06 + m.y) * size - sway;
         let wide = mix(0.0085, 0.0045, m.w) * tune(K_LOOK_MOTE_SIZE) * size * smoothstep(0.0, 0.6, m.z);
-        out = max(out, clamp((wide - length(v)) / px + 0.5, 0.0, 1.0) * smoothstep(0.0, px, wide));
-    }
-    return out * u.sound.living.y;
-}
-
-// What is sharp: how much of the bass's ink there is, and of the voice's.
-fn crisp(s: vec2<f32>) -> vec2<f32> {
-    let px = u.c.x;
-    var out = vec2<f32>(0.0);
-    if u.sound.living.w > 0.003 {
-        out.x = tune(K_LOOK_CELL_INK) * cells(s, px);
-    }
-    if u.sound.living.y > 0.003 {
-        out.y = min((0.80 + 0.3 * u.sound.grown.x) * motes(s, px), 0.95);
+        let there = smoothstep(0.0, px, wide) * min(u.sound.living.y, 1.0);
+        let far = length(v);
+        if wide <= 0.0 || far > 14.0 * wide {
+            continue;
+        }
+        // (Thinner in its middle, where one looks through it.)
+        let x = min(far / wide, 1.0);
+        let body = 0.62 + 0.38 * x * x;
+        // (Its colours part at its rim, never into drops of their own.)
+        let rim = part * held(length(part), 0.4 * wide);
+        let d = vec3<f32>(length(v + rim), far, length(v - rim));
+        out.ink = max(out.ink, body * there * clamp((wide - d) / px + 0.5, vec3<f32>(0.0), vec3<f32>(1.0)));
+        let rises = normalize(0.2 * way + vec2<f32>(0.0, -0.35));
+        let back = max(-dot(v, rises), 0.0);
+        let y = length(v + 0.55 * back * rises) / wide;
+        out.light += there * m.z * exp(-0.55 * max(y - 1.0, 0.0)) * smoothstep(14.0, 9.0, far / wide);
+        let r = far / (2.2 * wide);
+        out.lens -= there * v * 0.9 * exp(-r * r);
     }
     return out;
+}
+
+// How much of the bass's ink the cells are, and the motes of the voice's.
+fn cell_ink(s: vec2<f32>) -> f32 {
+    if u.sound.living.w < 0.003 {
+        return 0.0;
+    }
+    return tune(K_LOOK_CELL_INK) * cells(s, u.c.x);
+}
+
+fn mote_ink(ink: vec3<f32>) -> vec3<f32> {
+    return min((0.80 + 0.3 * u.sound.grown.x) * ink, vec3<f32>(0.95));
 }
 
 // Shafts: light falls past the canvas from above, in beams that drift, and the canvas throws its

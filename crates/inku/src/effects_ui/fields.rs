@@ -1,7 +1,8 @@
 //! The effect bar's settings: one widget per setting (`Field`), built from its `ParamDef`,
-//! and the sliders' fine control and the middles they stick to.
+//! and the middles its sliders stick to.
 
 use super::*;
+use crate::slider;
 
 /// The widget that holds one setting.
 pub(super) enum Input {
@@ -47,17 +48,35 @@ pub(super) struct Field {
     pub(super) input: Input,
 }
 
-/// The number in a slider's box: what is typed may carry the unit, so the number is taken out
-/// of it. A decimal comma is a point: GTK writes the box's first text the locale's way ("6,0"
-/// under fr_FR) before `connect_output` formats it, and dropping the comma read that as 60
-/// (every slider with a fractional step opened at its top).
-pub(super) fn slider_number(text: &str) -> Option<f64> {
-    let t: String = text
-        .chars()
-        .map(|c| if c == ',' { '.' } else { c })
-        .filter(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
-        .collect();
-    t.parse().ok()
+/// Settings the die leaves alone: where it is looked at, how strongly it covers the layer, and how
+/// much work it is.
+const NOT_ROLLED: [&str; 13] =
+    ["cx", "cy", "mx", "my", "re", "im", "zoom", "opacity", "iterations", "samples", "aa", "blend", "clip"];
+
+impl Field {
+    /// Sets it at random: numbers more often near their default than far from it (the ends of a
+    /// range are rarely what one wants).
+    pub(super) fn roll(&self) {
+        if NOT_ROLLED.contains(&self.def.key) {
+            return;
+        }
+        let below = |n: usize| glib::random_int_range(0, n.max(1) as i32) as usize;
+        let value = match (self.def.kind, &self.input) {
+            (Kind::Slider { default, .. }, Input::Slider(scale)) => {
+                let (min, max) = (scale.adjustment().lower(), scale.adjustment().upper());
+                let r = glib::random_double_range(-1.0, 1.0);
+                let r = if self.def.key == "seed" { r } else { r * r.abs() };
+                let from = default.clamp(min, max);
+                Value::Num(from + if r < 0.0 { r * (from - min) } else { r * (max - from) })
+            }
+            (Kind::Angle { .. }, _) => Value::Num(glib::random_double_range(0.0, 360.0)),
+            (Kind::Choice { options, .. }, _) => Value::Index(below(options.len())),
+            (Kind::Toggle { .. }, _) => Value::Flag(below(2) == 1),
+            (Kind::Colour { .. }, _) => Value::Colour([below(256) as u8, below(256) as u8, below(256) as u8]),
+            _ => return,
+        };
+        self.input.set(value);
+    }
 }
 
 pub(super) fn format_number(v: f64, step: f64, unit: &str) -> String {
@@ -83,7 +102,6 @@ pub(super) fn name_label(text: &str) -> gtk::Label {
 /// A cell of the bar: the name on top, the control under it.
 pub(super) fn cell(name: &gtk::Label, control: &impl IsA<gtk::Widget>) -> gtk::Box {
     let row = gtk::Box::new(gtk::Orientation::Vertical, 2);
-    row.set_size_request(CELL_W, -1);
     row.set_valign(gtk::Align::Start);
     name.set_height_request(24);
     row.append(name);
@@ -95,20 +113,24 @@ pub(super) fn cell(name: &gtk::Label, control: &impl IsA<gtk::Widget>) -> gtk::B
 /// line, the name and its number or switch, sits at the same height).
 pub(super) fn one_line(name: &gtk::Label, control: &impl IsA<gtk::Widget>) -> gtk::Box {
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    row.set_size_request(CELL_W, 24);
+    row.set_height_request(24);
     row.set_valign(gtk::Align::Start);
     control.set_halign(gtk::Align::End);
     control.set_valign(gtk::Align::Center);
     row.append(name);
     row.append(control);
-    row
+    // (In a box of its own, so it stays at the top of a taller cell.)
+    let cell = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    cell.append(&row);
+    cell
 }
 
 /// The cell of a slider and its number: the name and the number share a line, the slider has the
 /// cell's whole width under it. `spin` shares the slider's adjustment, its text formatting
 /// (`connect_output` / `connect_input`) already connected.
-pub(super) fn slider_cell(label: &str, scale: &gtk::Scale, spin: &gtk::SpinButton) -> gtk::Box {
-    spin.set_width_chars(5);
+/// `longest`: its longest text.
+pub(super) fn slider_cell(label: &str, longest: usize, scale: &gtk::Scale, spin: &gtk::SpinButton) -> gtk::Box {
+    spin.set_width_chars(longest.max(5) as i32);
     gtk::prelude::EditableExt::set_alignment(spin, 0.5); // the number centred in its box
     spin.set_valign(gtk::Align::Center);
     // Enter in the box takes the number, and hands the keyboard back (so the next Enter applies).
@@ -133,7 +155,6 @@ pub(super) fn slider_cell(label: &str, scale: &gtk::Scale, spin: &gtk::SpinButto
     head.append(&name_label(label));
     head.append(spin);
     let row = gtk::Box::new(gtk::Orientation::Vertical, 2);
-    row.set_size_request(CELL_W, -1);
     row.set_valign(gtk::Align::Start);
     row.append(&head);
     row.append(scale);
@@ -164,7 +185,7 @@ pub(super) fn build_field(def: &'static ParamDef, start: Value, min_side: f64) -
                     scale.add_mark(p, gtk::PositionType::Bottom, None);
                 }
             }
-            precise(&scale, step, points, (top - min) * SLIDER_SNAP);
+            slider::precise(&scale, step, points, (top - min) * SLIDER_SNAP);
             // The number next to it shares the slider's adjustment: type a value, or drag.
             let spin = gtk::SpinButton::new(Some(&scale.adjustment()), step, step_digits(step));
             crate::no_wheel::ignore_wheel(&spin);
@@ -172,8 +193,9 @@ pub(super) fn build_field(def: &'static ParamDef, start: Value, min_side: f64) -
                 s.set_text(&format_number(s.value(), step, unit));
                 glib::Propagation::Stop
             });
-            spin.connect_input(|s| Some(slider_number(&s.text()).ok_or(())));
-            let row = slider_cell(def.label, &scale, &spin);
+            spin.connect_input(|s| Some(slider::number(&s.text()).ok_or(())));
+            let longest = [min, top].map(|v| format_number(v, step, unit).chars().count()).into_iter().max().unwrap_or(0);
+            let row = slider_cell(def.label, longest, &scale, &spin);
             Field { def, row, input: Input::Slider(scale) }
         }
         Kind::Choice { options, .. } => {
@@ -201,7 +223,7 @@ pub(super) fn build_field(def: &'static ParamDef, start: Value, min_side: f64) -
             scale.set_round_digits(0);
             scale.set_hexpand(true);
             scale.add_css_class("ink-brush-slider");
-            scale.set_tooltip_text(Some("Sticks to right, up, left and down (0° is right, 90° is up). Hold Shift for fine steps"));
+            scale.set_tooltip_text(Some("Sticks to right, up, left and down (0° is right, 90° is up). Hold Shift, or pull away from the slider, for fine steps"));
             let marks = vec![0.0, 90.0, 180.0, 270.0, 360.0];
             for &mark in &marks {
                 scale.add_mark(mark, gtk::PositionType::Bottom, None);
@@ -209,7 +231,7 @@ pub(super) fn build_field(def: &'static ParamDef, start: Value, min_side: f64) -
             if let Value::Num(v) = start {
                 scale.set_value(v.rem_euclid(360.0).round());
             }
-            precise(&scale, 1.0, marks, ANGLE_SNAP);
+            slider::precise(&scale, 1.0, marks, ANGLE_SNAP);
             // The number shares the slider's adjustment: type a value, or drag.
             let spin = gtk::SpinButton::new(Some(&scale.adjustment()), 1.0, 0);
             crate::no_wheel::ignore_wheel(&spin);
@@ -221,7 +243,7 @@ pub(super) fn build_field(def: &'static ParamDef, start: Value, min_side: f64) -
                 let t: String = s.text().chars().filter(|c| c.is_ascii_digit() || *c == '-').collect();
                 Some(t.parse::<f64>().map(|v| v.rem_euclid(360.0)).map_err(|_| ()))
             });
-            let row = slider_cell(def.label, &scale, &spin);
+            let row = slider_cell(def.label, 4, &scale, &spin);
             Field { def, row, input: Input::Angle(scale) }
         }
         Kind::Colour { .. } => {
@@ -235,137 +257,18 @@ pub(super) fn build_field(def: &'static ParamDef, start: Value, min_side: f64) -
     }
 }
 
-/// While Shift is held, a slider drag moves this much slower (for fine values).
-const FINE: f64 = 0.1;
-
-/// The slider's own track: where the knob's middle can go, in the scale's coordinates
-/// (x of the low end, length). GTK keeps the whole knob inside the trough.
-pub(super) fn track(scale: &gtk::Scale) -> Option<(f64, f64)> {
-    fn find(w: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
-        let mut child = w.first_child();
-        while let Some(c) = child {
-            if c.css_name() == name {
-                return Some(c);
-            }
-            if let Some(found) = find(&c, name) {
-                return Some(found);
-            }
-            child = c.next_sibling();
-        }
-        None
-    }
-    let trough = find(scale.upcast_ref(), "trough")?;
-    let bounds = trough.compute_bounds(scale)?;
-    let knob = find(&trough, "slider").map_or(18.0, |k| k.width() as f64);
-    let len = bounds.width() as f64 - knob;
-    (len > 1.0).then(|| (bounds.x() as f64 + knob * 0.5, len))
-}
-
-/// GTK's own slider drag and wheel replaced by more exact ones, for the effect bar:
-///
-/// * Press on the knob and it stays under the pointer where it was grabbed (no jump); press on
-///   the track and the knob's middle goes to the pointer. Values always land on the step.
-/// * Hold Shift (at any time during the drag) and the knob moves ten times slower, from where it
-///   is, for fine values; the sticky points (`points`, within `reach`) do not stick then.
-/// * The wheel changes nothing (`no_wheel`).
-pub(super) fn precise(scale: &gtk::Scale, step: f64, points: Vec<f64>, reach: f64) {
-    let adj = scale.adjustment();
-    let quantise = {
-        let adj = adj.clone();
-        move |v: f64| {
-            let (lo, hi) = (adj.lower(), adj.upper());
-            let q = lo + ((v - lo) / step).round() * step;
-            q.clamp(lo, hi)
-        }
-    };
-    let stick = {
-        move |v: f64| points.iter().copied().find(|p| (v - p).abs() <= reach).unwrap_or(v)
-    };
-
-    // (value at the anchor, pointer x at the anchor, fine?) and the scale's track.
-    #[derive(Clone, Copy)]
-    struct Drag {
-        value: f64,
-        x: f64,
-        fine: bool,
-        track: (f64, f64),
-    }
-    let drag: Rc<Cell<Option<Drag>>> = Rc::new(Cell::new(None));
-    let gesture = gtk::GestureDrag::new();
-    gesture.set_button(gdk::BUTTON_PRIMARY);
-    // (Capture: it runs before GTK's own range gestures, and claiming the press keeps them out.)
-    gesture.set_propagation_phase(gtk::PropagationPhase::Capture);
-    {
-        let (drag, scale_w, quantise) = (drag.clone(), scale.downgrade(), quantise.clone());
-        let stick = stick.clone();
-        gesture.connect_drag_begin(move |g, x, _| {
-            let Some(scale) = scale_w.upgrade() else { return };
-            let Some(track @ (x0, len)) = track(&scale) else { return };
-            g.set_state(gtk::EventSequenceState::Claimed);
-            scale.grab_focus();
-            let adj = scale.adjustment();
-            let range = adj.upper() - adj.lower();
-            let fine = g.current_event_state().contains(gdk::ModifierType::SHIFT_MASK);
-            // Where the knob's middle is now, on screen.
-            let knob_x = x0 + (adj.value() - adj.lower()) / range.max(f64::MIN_POSITIVE) * len;
-            let on_knob = (x - knob_x).abs() <= 10.0;
-            let value = if on_knob || fine {
-                adj.value()
-            } else {
-                let v = quantise(adj.lower() + (x - x0) / len * range);
-                let v = stick(v);
-                adj.set_value(v);
-                v
-            };
-            drag.set(Some(Drag { value, x, fine, track }));
-        });
-    }
-    {
-        let (drag, scale_w, quantise, stick) = (drag.clone(), scale.downgrade(), quantise.clone(), stick.clone());
-        gesture.connect_drag_update(move |g, dx, _| {
-            let (Some(scale), Some(mut d)) = (scale_w.upgrade(), drag.get()) else { return };
-            let Some((sx, _)) = g.start_point() else { return };
-            let x = sx + dx;
-            let adj = scale.adjustment();
-            let range = adj.upper() - adj.lower();
-            let fine = g.current_event_state().contains(gdk::ModifierType::SHIFT_MASK);
-            if fine != d.fine {
-                // Shift went down or up: carry on from here (the knob does not jump).
-                let speed = if d.fine { FINE } else { 1.0 };
-                d.value += (x - d.x) / d.track.1 * range * speed;
-                d.x = x;
-                d.fine = fine;
-                drag.set(Some(d));
-            }
-            let speed = if fine { FINE } else { 1.0 };
-            let raw = d.value + (x - d.x) / d.track.1 * range * speed;
-            let v = quantise(raw);
-            let v = if fine { v } else { stick(v) };
-            if adj.value() != v {
-                adj.set_value(v);
-            }
-        });
-    }
-    {
-        let drag = drag.clone();
-        gesture.connect_drag_end(move |_, _, _| drag.set(None));
-    }
-    scale.add_controller(gesture);
-
-    crate::no_wheel::ignore_wheel(scale);
-}
-
 /// How close (degrees) an angle slider must be to a cardinal direction to stick to it.
-const ANGLE_SNAP: f64 = 5.0;
+const ANGLE_SNAP: f64 = 3.0;
 
-/// How close a number slider must be to its middle (as a share of its range) to stick to it.
-const SLIDER_SNAP: f64 = 0.025;
+/// How close a number slider must be to its middle (as a share of its range) to stick to it:
+/// a pixel or two of its travel, or the values beside the middle could not be reached.
+const SLIDER_SNAP: f64 = 0.0125;
 
 /// Where a number slider has a neutral middle it sticks to: zero when it runs from negative to
 /// positive (a hue shift, -% / +%), 50% for a centre, 1 for a gamma.
 pub(super) fn snap_points(key: &str, min: f64, max: f64) -> Vec<f64> {
     let middle = match key {
-        "cx" | "cy" => Some(50.0),
+        "cx" | "cy" | "mx" | "my" => Some(50.0),
         "gamma" => Some(1.0),
         _ if min < 0.0 && max > 0.0 => Some(0.0),
         _ => None,
@@ -382,18 +285,4 @@ pub(super) fn centre_of(fields: &[Field]) -> Option<(f64, f64)> {
         })
     };
     Some((get("cx")?, get("cy")?))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::slider_number;
-
-    #[test]
-    fn slider_numbers_read_a_decimal_comma_and_a_unit() {
-        assert_eq!(slider_number("6,0"), Some(6.0));
-        assert_eq!(slider_number("1,5 px"), Some(1.5));
-        assert_eq!(slider_number("12.5%"), Some(12.5));
-        assert_eq!(slider_number("-30°"), Some(-30.0));
-        assert_eq!(slider_number("px"), None);
-    }
 }

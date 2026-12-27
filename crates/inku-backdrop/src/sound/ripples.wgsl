@@ -32,9 +32,11 @@ fn ripples(s: vec2<f32>) -> vec4<f32> {
     var high = vec2<f32>(0.0);
     for (var g = 0; g < RIPPLES / 4; g++) {
         var loud = kept_four(ago, g);
-        // An echo is the same again, on its way a little later.
-        if u.sound.room.y > 0.02 && ago > u.sound.room.z {
-            loud += 0.7 * u.sound.room.y * kept_four(ago - u.sound.room.z, g);
+        // An echo is the same again, on its way a little later. (It swells up where it begins: there at once, it would
+        // tear all that is seen through it along a line round the canvas.)
+        let after = ago - u.sound.room.z;
+        if u.sound.room.y > 0.0 && after > 0.0 {
+            loud += 0.7 * u.sound.room.y * smoothstep(0.0, 5.0, after) * kept_four(after, g);
         }
         for (var c = 0; c < 4; c++) {
             let k = g * 4 + c;

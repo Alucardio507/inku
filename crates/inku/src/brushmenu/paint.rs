@@ -161,7 +161,7 @@ impl PaintPage {
         let (mode_row, mode_btn, mode_label, mode_menu, mode_items) = mode_chooser();
         let locks: Vec<(&str, &str)> = AlphaLock::ALL.iter().map(|l| (l.label(), l.tip())).collect();
         let (lock_row, lock) = segmented("Alpha lock", &locks);
-        let (flow_row, flow, flow_val) = slider_row("Flow", "Light", "Full");
+        let (flow_row, flow, flow_val) = slider_row("Flow", "Light", "Full", 1.0, |v| v);
         flow_row.set_tooltip_text(Some("Full: every stroke is even. Lower: each stamp is lighter and they build up where they overlap, like an airbrush."));
         let (direct_row, direct_on) = switch_row("Opacity sets pixels directly");
         direct_row.set_tooltip_text(Some(
@@ -172,21 +172,21 @@ impl PaintPage {
         wet_row.set_tooltip_text(Some("The brush paints with wet paint: its colour (the eraser's is blank, so it thins and lifts paint) mixes with what is already on the canvas, as the settings below say."));
         let kinds: Vec<(&str, &str)> = SmudgeKind::ALL.iter().map(|k| (k.label(), k.tip())).collect();
         let (kind_row, kind) = segmented("Blend action", &kinds);
-        let (length_row, length, length_val) = slider_row("Length", "Short", "Long");
+        let (length_row, length, length_val) = slider_row("Length", "Short", "Long", 1.0, |v| v);
         length_row.set_tooltip_text(Some("How long the paint on the brush lasts: long drags it far across what it passes, short lets the canvas take over quickly."));
-        let (pickup_row, pickup, pickup_val) = slider_row("Pickup", "Less", "More");
+        let (pickup_row, pickup, pickup_val) = slider_row("Pickup", "Less", "More", 1.0, |v| v);
         pickup_row.set_tooltip_text(Some("How much fresh paint the brush takes from where it has just been, per brush-width. Full pickup with a short length is a finger tip: it pushes the picture along, sharp. Little pickup keeps carrying what it started with."));
-        let (colour_row, colour, colour_val) = slider_row("Colour", "None", "All");
+        let (colour_row, colour, colour_val) = slider_row("Colour", "None", "All", 1.0, |v| v);
         colour_row.set_tooltip_text(Some("Loads the current colour (the eraser: blank) into the paint on the brush as it travels, so it paints and blends at once (like a wet brush). None only moves what is already on the canvas."));
         let spaces: Vec<(&str, &str)> = MixSpace::ALL.iter().map(|m| (m.label(), m.tip())).collect();
         let (space_row, space) = segmented("Mixing", &spaces);
-        let (charge_row, charge, charge_val) = slider_row("Charge", "Dry", "Dipped");
+        let (charge_row, charge, charge_val) = slider_row("Charge", "Dry", "Dipped", 1.0, |v| v);
         charge_row.set_tooltip_text(Some("How loaded with the current colour the brush is when it touches down. A charged brush paints at once, so a tap leaves a mark."));
-        let (tap_row, tap, tap_val) = slider_row("Touch-down", "None", "Blob");
+        let (tap_row, tap, tap_val) = slider_row("Touch-down", "None", "Blob", 1.0, |v| v);
         tap_row.set_tooltip_text(Some("How much paint the dab where the pen touches down lays. Half (the default) makes the start of a stroke as dark as the rest; more leaves a darker blob where it began. It follows the pen's pressure (Dynamics: Touch-down), so a light touch leaves a light mark."));
-        let (run_out_row, run_out, run_out_val) = slider_row("Runs dry", "Never", "Late");
+        let (run_out_row, run_out, run_out_val) = slider_row("Runs dry", "Never", "Late", CURVED, slider_from_run_out);
         run_out_row.set_tooltip_text(Some("After how many brush-widths the brush has used up its colour: from there it only spreads the paint it carries."));
-        let (blur_row, blur, blur_val) = slider_row("Blur", "Fine", "Wide");
+        let (blur_row, blur, blur_val) = slider_row("Blur", "Fine", "Wide", 0.4, |v| v / BLUR_MAX);
         blur_row.set_tooltip_text(Some("How far Soften blurs, as a share of the brush size."));
         let (motion_row, motion_on) = switch_row("Blur along the stroke");
         motion_row.set_tooltip_text(Some("Soften only along the way the brush moves, like motion blur, instead of in every direction."));
@@ -390,24 +390,23 @@ impl PaintPage {
         for row in [&self.blur_row, &self.motion_row] {
             row.set_sensitive(wet && !carries);
         }
-        let pct = |v: f64| format!("{}%", (v * 100.0).round() as i64);
-        set_scale(&self.flow, (o.ink.flow * 100.0).round());
-        self.flow_val.set_text(&pct(o.ink.flow));
+        set_scale(&self.flow, o.ink.flow * 100.0);
+        self.flow_val.set_text(&percent(o.ink.flow));
         set_switch(&self.direct_on, o.ink.direct);
-        set_scale(&self.length, (o.wet.length * 100.0).round());
-        self.length_val.set_text(&pct(o.wet.length));
-        set_scale(&self.pickup, (o.wet.pickup * 100.0).round());
-        self.pickup_val.set_text(&pct(o.wet.pickup));
-        set_scale(&self.colour, (o.wet.colour * 100.0).round());
-        self.colour_val.set_text(&pct(o.wet.colour));
-        set_scale(&self.charge, (o.wet.charge * 100.0).round());
-        self.charge_val.set_text(&pct(o.wet.charge));
-        set_scale(&self.tap, (o.wet.tap * 100.0).round());
-        self.tap_val.set_text(&pct(o.wet.tap));
-        set_scale(&self.run_out, slider_from_run_out(o.wet.run_out).round());
+        set_scale(&self.length, o.wet.length * 100.0);
+        self.length_val.set_text(&percent(o.wet.length));
+        set_scale(&self.pickup, o.wet.pickup * 100.0);
+        self.pickup_val.set_text(&percent(o.wet.pickup));
+        set_scale(&self.colour, o.wet.colour * 100.0);
+        self.colour_val.set_text(&percent(o.wet.colour));
+        set_scale(&self.charge, o.wet.charge * 100.0);
+        self.charge_val.set_text(&percent(o.wet.charge));
+        set_scale(&self.tap, o.wet.tap * 100.0);
+        self.tap_val.set_text(&percent(o.wet.tap));
+        set_scale(&self.run_out, slider_from_run_out(o.wet.run_out));
         self.run_out_val.set_text(&if o.wet.run_out <= 0.0 { "Never".to_string() } else { format!("{:.0} widths", o.wet.run_out.max(1.0)) });
-        set_scale(&self.blur, (o.wet.blur / BLUR_MAX * 100.0).round());
-        self.blur_val.set_text(&pct(o.wet.blur));
+        set_scale(&self.blur, o.wet.blur / BLUR_MAX * 100.0);
+        self.blur_val.set_text(&percent(o.wet.blur));
         set_switch(&self.motion_on, o.wet.motion_blur);
         for (b, from) in self.pick.iter().zip(PickFrom::ALL) {
             if o.wet.pick_from == from && !b.is_active() {

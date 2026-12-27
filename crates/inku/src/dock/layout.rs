@@ -50,6 +50,13 @@ pub(super) fn t_to_size(t: f64, lo: f64, hi: f64) -> f64 {
     (lo.ln() + t.clamp(0.0, 1.0) * (hi.ln() - lo.ln())).exp()
 }
 
+/// A brush size as the dock writes it, and as its slider sets it (so the number is the size, not
+/// something near it): whole pixels, tenths below 10.
+pub(super) fn shown_size(px: f64) -> f64 {
+    let tenths = (px * 10.0).round() / 10.0;
+    if tenths < 10.0 { tenths } else { px.round() }
+}
+
 impl Inner {
     pub(super) fn connect_pointer(self: &Rc<Self>) {
         // Where the pointer is (mouse, or a pen hovering). Capture phase: the dock sees every
@@ -377,6 +384,7 @@ mod tests {
         assert!((t_to_size(0.5, lo, hi) - (lo * hi).sqrt()).abs() < 1e-6);
         // Degenerate ranges don't blow up.
         assert_eq!(size_to_t(5.0, 3.0, 3.0), 0.0);
+        assert_eq!([2.54, 9.97, 24.4].map(shown_size), [2.5, 10.0, 24.0]);
     }
 
     /// Whatever the window size, the dock stays inside it, keeps its distance from the top and

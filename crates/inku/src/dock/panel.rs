@@ -24,13 +24,13 @@ pub(super) fn build_panel(canvas: &InkCanvas) -> Widgets {
         s.set_focusable(false);
         s.set_focus_on_click(false);
         s.set_tooltip_text(Some(tip));
-        crate::no_wheel::ignore_wheel(&s);
+        crate::slider::precise(&s, step, Vec::new(), 0.0);
         s
     };
     // Size: position along the slider 0..1, shown on a logarithmic scale (see `size_to_t`).
-    let size = slider(1.0, 0.001, "Brush size   ( [  ]  or  Ctrl + scroll, also while drawing )");
+    let size = slider(1.0, 0.0001, "Brush size   ( [  ]  or  Ctrl + scroll, also while drawing )\nFine steps: hold Shift, or pull away from the slider while dragging");
     // Opacity: whole percent.
-    let opacity = slider(100.0, 1.0, "Opacity");
+    let opacity = slider(100.0, 1.0, "Opacity\nFine steps: hold Shift, or pull away from the slider while dragging");
     opacity.set_range(1.0, 100.0); // never 0: a stroke you can't see is never wanted
 
     let size_label = gtk::Label::new(None);
@@ -368,7 +368,7 @@ impl Inner {
             }
             me.close_edits(); // the slider is in hand: a field left open would show a stale number
             let p = me.canvas.tool_panel();
-            me.canvas.set_brush_size(t_to_size(s.value(), p.size_min, p.size_max));
+            me.canvas.set_brush_size(shown_size(t_to_size(s.value(), p.size_min, p.size_max)).clamp(p.size_min, p.size_max));
         });
         let weak = Rc::downgrade(self);
         self.ui.opacity.connect_value_changed(move |s| {
@@ -415,7 +415,7 @@ impl Inner {
                 me.evaluate();
             });
             self.ui.tool.add_controller(right);
-            // Development: `INKU_SHOW=settings` (`settings:debug` with the debug switches) or
+            // Development: `INKU_SHOW=settings` (`settings:debug` with the debug switches), `=effects` (the effect menu) or
             // `=<pen|eraser|blend>[:<page>]`, the brush editor on that tool and page, opens it once the window is up (for screenshots).
             if let Ok(spec) = std::env::var("INKU_SHOW") {
                 use inku_brush::tool::Tool;
@@ -425,12 +425,16 @@ impl Inner {
                     "blend" => Tool::Blend,
                     _ => Tool::Pen,
                 };
-                let settings = spec.starts_with("settings");
+                let (settings, effects) = (spec.starts_with("settings"), spec == "effects");
                 let (weak, page) = (Rc::downgrade(self), page.to_string());
                 glib::timeout_add_local_once(Duration::from_millis(1200), move || {
                     let Some(me) = weak.upgrade() else { return };
                     if settings {
                         return me.ui.settings_btn.emit_clicked();
+                    }
+                    if effects {
+                        let Some(layer) = me.canvas.layers().first().map(|l| l.id) else { return };
+                        return crate::effects_ui::open_menu(&me.ui.settings_btn, &me.canvas, layer);
                     }
                     me.canvas.bench_tool(tool, tool.style().default_width);
                     me.brush_open.set(true);
@@ -814,7 +818,7 @@ impl Inner {
         }
         self.syncing.set(false);
 
-        self.ui.size_label.set_text(&format!("{}", p.size.round() as i64));
+        self.ui.size_label.set_text(&shown_size(p.size).to_string());
         self.ui.opacity_label.set_text(&format!("{}%", (p.opacity * 100.0).round() as i64));
         self.ui.tool.set_label(if p.transform {
             "Transform"

@@ -45,6 +45,7 @@ mod tests;
 pub(crate) use self::{blur::*, dither::*, erosion::*, gravity::*, sort::*};
 pub(crate) use ascii::{AsciiPlan, FONT_AT, ascii_plan};
 pub use ascii::glyph_rows;
+pub use self::params::CENTRE_REACH;
 pub(crate) use self::{colour::*, filters::*, gpu_only::*, jxl::*, lens_blur::*, params::*, perceptual::*, walker::*};
 
 // ---- settings ------------------------------------------------------------------------------
@@ -187,47 +188,74 @@ pub enum EffectKind {
     Jxl,
     Distort,
     Fractal,
+    Kaleidoscope,
+    Conformal,
+    Reaction,
+    Flow,
+    Engrave,
+}
+
+/// A heading of the menu, named by what someone wants to do to the picture.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Group {
+    pub name: &'static str,
+    /// What to expect in it, in a few words.
+    pub about: &'static str,
 }
 
 /// The menu's headings, in order.
-pub const GROUPS: [&str; 5] = ["Blur & detail", "Adjust colour", "Tone & palette", "Stylise", "Distort & glitch"];
+pub static GROUPS: [Group; 8] = [
+    Group { name: "Blur & sharpen", about: "Softer, crisper, out of focus" },
+    Group { name: "Light & colour", about: "Brighter, warmer, other colours" },
+    Group { name: "Fewer colours", about: "Flat bands, palettes, dither" },
+    Group { name: "Glow & grain", about: "Mood laid over the picture" },
+    Group { name: "Redraw as…", about: "Pixels, ink lines, text, relief" },
+    Group { name: "Warp & glitch", about: "Bent, sorted, falling, broken" },
+    Group { name: "Edges & opacity", about: "Grow, eat away or clear shapes" },
+    Group { name: "Maths & patterns", about: "Mirrors, spirals, fractals" },
+];
 
 impl EffectKind {
     /// In the order the menu shows them (grouped as `GROUPS`).
-    pub const ALL: [EffectKind; 33] = [
+    pub const ALL: [EffectKind; 38] = [
         EffectKind::Blur,
         EffectKind::DepthOfField,
         EffectKind::Frost,
         EffectKind::Sharpen,
-        EffectKind::Noise,
-        EffectKind::HueSat,
-        EffectKind::Selective,
-        EffectKind::Balance,
-        EffectKind::Levels,
         EffectKind::Brightness,
+        EffectKind::Levels,
+        EffectKind::HueSat,
+        EffectKind::Balance,
+        EffectKind::Selective,
+        EffectKind::GradientMap,
         EffectKind::Mono,
         EffectKind::Invert,
-        EffectKind::GradientMap,
-        EffectKind::Threshold,
-        EffectKind::AlphaThreshold,
         EffectKind::Posterise,
+        EffectKind::Threshold,
         EffectKind::Palette,
         EffectKind::Dither,
+        EffectKind::Glow,
+        EffectKind::Vignette,
+        EffectKind::Noise,
         EffectKind::Pixelate,
         EffectKind::LineArt,
         EffectKind::Ascii,
-        EffectKind::NormalMap,
+        EffectKind::Flow,
+        EffectKind::Engrave,
         EffectKind::Emboss,
-        EffectKind::Glow,
-        EffectKind::Vignette,
-        EffectKind::Erosion,
-        EffectKind::Fractal,
+        EffectKind::NormalMap,
+        EffectKind::Distort,
         EffectKind::PixelSort,
         EffectKind::Gravity,
         EffectKind::RgbShift,
         EffectKind::Glitch,
         EffectKind::Jxl,
-        EffectKind::Distort,
+        EffectKind::Erosion,
+        EffectKind::AlphaThreshold,
+        EffectKind::Kaleidoscope,
+        EffectKind::Conformal,
+        EffectKind::Reaction,
+        EffectKind::Fractal,
     ];
 
     pub fn name(self) -> &'static str {
@@ -265,27 +293,92 @@ impl EffectKind {
             EffectKind::Jxl => "JPEG XL crunch",
             EffectKind::Distort => "Distort",
             EffectKind::Fractal => "Fractal",
+            EffectKind::Kaleidoscope => "Kaleidoscope",
+            EffectKind::Conformal => "Conformal map",
+            EffectKind::Reaction => "Turing patterns",
+            EffectKind::Flow => "Flow paint",
+            EffectKind::Engrave => "Engraving",
         }
     }
 
     /// Which heading of the menu it sits under (an entry of `GROUPS`).
-    pub fn group(self) -> &'static str {
+    pub fn group(self) -> &'static Group {
         use EffectKind as E;
         match self {
-            E::Blur | E::DepthOfField | E::Frost | E::Sharpen | E::Noise => GROUPS[0],
-            E::HueSat | E::Selective | E::Balance | E::Levels | E::Brightness | E::Mono | E::Invert => GROUPS[1],
-            E::GradientMap | E::Threshold | E::AlphaThreshold | E::Posterise | E::Palette | E::Dither => GROUPS[2],
-            E::Pixelate
-            | E::LineArt
-            | E::Ascii
-            | E::NormalMap
-            | E::Emboss
-            | E::Glow
-            | E::Vignette
-            | E::Erosion
-            | E::Fractal => GROUPS[3],
-            E::PixelSort | E::Gravity | E::RgbShift | E::Glitch | E::Jxl | E::Distort => GROUPS[4],
+            E::Blur | E::DepthOfField | E::Frost | E::Sharpen => &GROUPS[0],
+            E::Brightness | E::Levels | E::HueSat | E::Balance | E::Selective | E::GradientMap | E::Mono | E::Invert => &GROUPS[1],
+            E::Posterise | E::Threshold | E::Palette | E::Dither => &GROUPS[2],
+            E::Glow | E::Vignette | E::Noise => &GROUPS[3],
+            E::Pixelate | E::LineArt | E::Ascii | E::Flow | E::Engrave | E::Emboss | E::NormalMap => &GROUPS[4],
+            E::Distort | E::PixelSort | E::Gravity | E::RgbShift | E::Glitch | E::Jxl => &GROUPS[5],
+            E::Erosion | E::AlphaThreshold => &GROUPS[6],
+            E::Kaleidoscope | E::Conformal | E::Reaction | E::Fractal => &GROUPS[7],
         }
+    }
+
+    /// Other words people look for it by (as `plain` spells them), besides its name, summary and choices.
+    fn keywords(self) -> &'static str {
+        use EffectKind as E;
+        match self {
+            E::Blur => "soften smooth gaussian",
+            E::DepthOfField => "lens focus bokeh tilt shift miniature camera",
+            E::Frost => "frosted glass ice",
+            E::Sharpen => "crisp clear detail unsharp",
+            E::Brightness => "lighter darker light dark exposure contrast gamma",
+            E::Levels => "curves contrast exposure histogram black white point auto",
+            E::HueSat => "color vibrance saturate desaturate lightness colorize tint",
+            E::Balance => "warm cool temperature white balance tint grading",
+            E::Selective => "replace one color isolate splash",
+            E::GradientMap => "recolor duotone tritone tint",
+            E::Mono => "grayscale monochrome desaturate sepia bw",
+            E::Invert => "negative opposite",
+            E::Posterise => "posterize flat bands steps poster",
+            E::Threshold => "black white two binary stencil",
+            E::Palette => "palettize retro console limited indexed",
+            E::Dither => "halftone bayer floyd steinberg retro dots print",
+            E::Glow => "bloom shine light neon",
+            E::Vignette => "dark edges corners frame",
+            E::Noise => "film grain texture speckle",
+            E::Pixelate => "mosaic pixel art blocks censor pixelize",
+            E::LineArt => "outline edges sketch ink drawing contour",
+            E::Ascii => "text characters letters terminal",
+            E::Emboss => "relief carved engrave bevel 3d",
+            E::Distort => "warp wave ripple twirl swirl bulge pinch bend liquify marble gravity lens shatter",
+            E::PixelSort => "glitch streaks melt",
+            E::Gravity => "fall melt drip sand pile",
+            E::RgbShift => "chromatic aberration split channels 3d anaglyph lens",
+            E::Glitch => "broken vhs corrupt slices",
+            E::Jxl => "compression artifacts jpeg low quality deep fried",
+            E::Erosion => "thicker thinner grow shrink dilate expand outline morphology",
+            E::AlphaThreshold => "transparency opacity clean hard edge faint semitransparent",
+            E::Fractal => "mandelbrot julia generate pattern orbit trap",
+            E::Kaleidoscope => "mirror symmetry mandala tiling tessellation escher hyperbolic poincare rosette",
+            E::Conformal => "droste spiral tunnel mobius escher complex math infinite zoom polar inversion",
+            E::Reaction => "reaction diffusion coral maze zebra animal skin organic grow",
+            E::Flow => "van gogh oil painting brush strokes lic smear swirl impressionist",
+            E::Engrave => "banknote hatching crosshatch etching lines spiral cymatics chladni guilloche woodcut",
+            E::NormalMap => "bump 3d texture game relief",
+        }
+    }
+
+    /// How well it answers a search (0 is best, `None` not at all): each word typed has to start a
+    /// word of its name, its keywords, one of its choices ("motion" finds Blur), its heading or its summary.
+    pub fn find(self, query: &str) -> Option<usize> {
+        let plain = |s: &str| s.to_lowercase().replace("colour", "color").replace("grey", "gray");
+        let choices = self.params().iter().filter_map(|d| match d.kind {
+            Kind::Choice { options, .. } => Some(options.join(" ")),
+            _ => None,
+        });
+        let choices = choices.collect::<Vec<_>>().join(" ");
+        let places = [self.name(), self.keywords(), &choices, self.group().name, self.summary()].map(plain);
+        let starts = |place: &str, word: &str| place.split(|c: char| !c.is_alphanumeric()).any(|w| w.starts_with(word));
+        if places[0].starts_with(plain(query).trim()) {
+            return Some(0);
+        }
+        let query = plain(query);
+        let words = query.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty());
+        // (As good as its worst word.)
+        words.map(|w| places.iter().position(|p| starts(p, w)).map(|at| at + 1)).try_fold(0, |worst, at| Some(worst.max(at?)))
     }
 
     pub fn summary(self) -> &'static str {
@@ -321,8 +414,13 @@ impl EffectKind {
             EffectKind::RgbShift => "Split the colour channels apart, in a direction or like a lens.",
             EffectKind::Glitch => "Displaced slices with split colours.",
             EffectKind::Jxl => "Put the layer through lossy JPEG XL: blocks, ringing and smears, as many generations as you like.",
-            EffectKind::Distort => "Wave, ripple, twirl, bulge or pinch.",
-            EffectKind::Fractal => "Paint a Mandelbrot, Julia, burning ship or tricorn fractal over the layer.",
+            EffectKind::Distort => "Wave, ripple, twirl, bulge, turbulence, a black hole or a broken mirror.",
+            EffectKind::Fractal => "Mandelbrot, Julia, Newton and more, painted over the layer or made of it.",
+            EffectKind::Kaleidoscope => "Mirror a piece of the picture into rosettes, tiles, or Escher's shrinking circle.",
+            EffectKind::Conformal => "Bend the plane with complex numbers: endless Droste spirals, tunnels, streams.",
+            EffectKind::Reaction => "Grow coral, mazes, fingerprints or leopard spots that follow the picture.",
+            EffectKind::Flow => "Brush strokes that run along the picture's shapes, currents or vortices.",
+            EffectKind::Engrave => "Draw it with lines that swell in the dark, like a banknote: hatching, spirals, sound figures.",
         }
     }
 
@@ -361,6 +459,11 @@ impl EffectKind {
             EffectKind::Jxl => JXL,
             EffectKind::Distort => DISTORT,
             EffectKind::Fractal => FRACTAL,
+            EffectKind::Kaleidoscope => KALEIDOSCOPE,
+            EffectKind::Conformal => CONFORMAL,
+            EffectKind::Reaction => REACTION,
+            EffectKind::Flow => FLOW,
+            EffectKind::Engrave => ENGRAVE,
         }
     }
 
@@ -390,6 +493,11 @@ impl EffectKind {
         matches!(
             self,
             E::Fractal
+                | E::Kaleidoscope
+                | E::Conformal
+                | E::Reaction
+                | E::Flow
+                | E::Engrave
                 | E::DepthOfField
                 | E::Frost
                 | E::Pixelate

@@ -23,7 +23,7 @@
 }
 .ink-fx-body {
     border-radius: 16px;
-    padding: 8px 12px 10px 12px;
+    padding: 8px 12px 2px 12px;
     box-shadow: 0 4px 18px alpha(black, 0.40);
 }
 .ink-fx label {
@@ -56,7 +56,7 @@
 .ink-fx menubutton.ink-fx-titlebtn > button:hover {
     background: alpha(@inku_well, 0.24);
 }
-.ink-fx menubutton.ink-fx-titlebtn label {
+.ink-fx menubutton.ink-fx-titlebtn > button label {
     font-size: 14.5px;
     font-weight: 700;
     color: @inku_text;
@@ -206,33 +206,59 @@
     padding: 0 2px;
 }
 /* Switches: styled app-wide in dock.rs (`.ink-fx switch, .ink-brush switch`). */
-.ink-chips label.ink-chip-group {
-    font-size: 12px;
-    font-weight: 700;
-    color: @inku_dim;
-    margin: 6px 2px 1px 2px;
-}
-.ink-chips button.ink-chip {
-    min-height: 26px;
+.ink-fx button.ink-fx-die {
     padding: 0 6px;
-    border: none;
+}
+/* The row of settings: its edges fade where there is more to scroll to. */
+.ink-fx-scroll undershoot.left {
+    background: linear-gradient(to right, @inku_ground, alpha(@inku_ground, 0) 44px);
+}
+.ink-fx-scroll undershoot.right {
+    background: linear-gradient(to left, @inku_ground, alpha(@inku_ground, 0) 44px);
+}
+.ink-fx-scroll > viewport > box {
+    padding-bottom: 10px; /* (where the scrollbar comes up) */
+}
+/* The effect menu (picker.rs): headings on the left, their effects on the right. */
+.ink-fx popover.ink-fx-menu > contents {
+    padding: 10px;
+}
+.ink-fx-menu list {
+    background: transparent;
+}
+.ink-fx-menu row {
+    padding: 6px 10px;
     border-radius: 8px;
-    box-shadow: none;
-    background: alpha(@inku_well, 0.12);
-    color: @inku_text;
-    transition: background 120ms ease;
-}
-.ink-chips button.ink-chip label {
-    font-size: 12.5px;
+    background: transparent;
     color: @inku_text;
 }
-.ink-chips button.ink-chip:hover {
-    background: alpha(@inku_well, 0.24);
+.ink-fx-menu row:hover {
+    background: alpha(@inku_well, 0.14);
 }
-.ink-chips button.ink-chip.current {
-    background: @inku_chosen;
+.ink-fx-menu row:focus-visible {
+    outline: 2px solid @inku_accent;
+    outline-offset: -2px;
 }
-.ink-chips button.ink-chip.current label {
+.ink-fx-menu label.ink-fx-about {
+    font-size: 14px;
+    color: alpha(@inku_text, 0.80);
+}
+.ink-fx-menu label.ink-fx-what {
+    font-size: 15.5px;
     font-weight: 700;
+}
+.ink-fx-menu .ink-fx-heading {
+    color: @inku_text;
+    margin: 14px 10px 4px 10px;
+}
+.ink-fx-menu entry {
+    font-size: 15px;
+    min-height: 34px;
+}
+.ink-fx-menu row.current, .ink-fx-menu row:selected {
+    background: @inku_chosen;
+    color: @inku_on_chosen;
+}
+.ink-fx-menu row.current label, .ink-fx-menu row:selected label {
     color: @inku_on_chosen;
 }

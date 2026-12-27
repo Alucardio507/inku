@@ -239,7 +239,7 @@ pub(crate) struct State {
     /// The newest effect result shown from the GPU per layer (see `effect_show_gpu`): read back
     /// if it is kept without a result on the CPU.
     effect_gpu: Vec<(u64, wgpu::Buffer)>,
-    /// The centre of the effect being set up, as fractions (0..=1) of the canvas's width and
+    /// The centre of the effect being set up, as fractions of the canvas's width and
     /// height, for effects that have one: a handle shows there and the pen or mouse moves it.
     effect_centre: Option<(f64, f64)>,
     /// The handle was dragged here: the effect bar is told (outside the state borrow).

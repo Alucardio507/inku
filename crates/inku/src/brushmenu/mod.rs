@@ -255,6 +255,12 @@ impl BrushMenu {
                 let Some(me) = weak.upgrade() else { return };
                 let Some(body) = g.widget() else { return };
                 let Some(hit) = body.pick(x, y, gtk::PickFlags::DEFAULT) else { return };
+                // A number being typed is taken by a press elsewhere (nothing here takes the
+                // keyboard, so the field would not notice).
+                if let Some(field) = body.root().and_then(|r| r.focus())
+                    && field.is_ancestor(&body) && hit != field && !field.is_ancestor(&hit) {
+                        me.canvas.grab_focus();
+                    }
                 me.paint.close_lists_unless(&hit);
                 me.presets.close_lists_unless(&hit);
             });
