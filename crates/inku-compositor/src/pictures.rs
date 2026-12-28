@@ -94,6 +94,8 @@ pub struct PictureDraw<'a> {
     pub rect: [f32; 4],
     /// None: only its blank place.
     pub slot: Option<&'a PictureSlot>,
+    /// The part of its width and of its height that is shown, from the middle (1: all).
+    pub part: [f32; 2],
     /// How much of it shows over the blank place (0..1).
     pub shown: f32,
     pub opacity: f32,
@@ -371,9 +373,11 @@ impl Pictures {
         let mut insts = Vec::with_capacity(order.len() + f.marks.len());
         let mut draws: Vec<(Option<(usize, usize)>, std::ops::Range<u32>)> = Vec::new();
         for p in order {
-            let [w, h] = p.slot.map_or([1.0; 2], |s| s.part);
-            let (x, w) = if f.mirror.0 { (w, -w) } else { (0.0, w) };
-            let (y, h) = if f.mirror.1 { (h, -h) } else { (0.0, h) };
+            let whole = p.slot.map_or([1.0; 2], |s| s.part);
+            let [w, h] = [whole[0] * p.part[0], whole[1] * p.part[1]];
+            let (x, y) = ((whole[0] - w) * 0.5, (whole[1] - h) * 0.5);
+            let (x, w) = if f.mirror.0 { (x + w, -w) } else { (x, w) };
+            let (y, h) = if f.mirror.1 { (y + h, -h) } else { (y, h) };
             let shown = if p.slot.is_some() { p.shown } else { 0.0 };
             let at = insts.len() as u32;
             insts.push(PictureInst { rect: p.rect, colour: [0.0; 4], uv: [x, y, w, h], p: [p.slot.map_or(0.0, |s| s.at.2 as f32), p.opacity, shown, 0.0], q: [f.round, 0.0, 0.0, 0.0] });
@@ -505,9 +509,9 @@ mod tests {
                 mirror: (mirror, false),
                 blank: [0.0, 0.5, 0.0, 0.5],
                 pictures: vec![
-                    PictureDraw { rect: [0.0, 0.0, 100.0, 50.0], slot: Some(&large), shown: 1.0, opacity: 1.0 },
-                    PictureDraw { rect: [100.0, 0.0, 100.0, 50.0], slot: Some(&small), shown: 1.0, opacity: 0.5 },
-                    PictureDraw { rect: [0.0, 50.0, 100.0, 50.0], slot: None, shown: 1.0, opacity: 1.0 },
+                    PictureDraw { rect: [0.0, 0.0, 100.0, 50.0], slot: Some(&large), part: [1.0; 2], shown: 1.0, opacity: 1.0 },
+                    PictureDraw { rect: [100.0, 0.0, 100.0, 50.0], slot: Some(&small), part: [1.0; 2], shown: 1.0, opacity: 0.5 },
+                    PictureDraw { rect: [0.0, 50.0, 100.0, 50.0], slot: None, part: [1.0; 2], shown: 1.0, opacity: 1.0 },
                 ],
                 marks: vec![
                     PictureMark { rect: [100.0, 50.0, 100.0, 50.0], line: 3.0, round: 6.0, colour: [1.0; 4], fades: true },

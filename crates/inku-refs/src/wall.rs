@@ -1,11 +1,12 @@
 //! The pictures to choose from: a wall of all of them, placed by `bricks` and drawn here, lying on the canvas of
-//! `view` right under the picture shown (which moves, zooms and turns it, and hands it the wheel and the clicks).
+//! `view` under the picture shown or around it (which moves, zooms and turns it, and hands it the wheel and the clicks).
 //! It is built in the pictures' order as their shapes become known; whatever changes later glides into place.
-//! Only some rows are seen at a time, the last of them fading; the rest is scrolled to, by the bar at its right.
+//! Under it only some rows are seen at a time, the last of them fading; around it one ring of pictures, which go on along
+//! it, never behind the picture. The rest is scrolled to, by the bar at its right.
 //! Thumbnails are made first for what is in sight, as sharp as they are large there, then small ones of the rest.
 //! They live on the GPU, which draws them all as one picture (`inku_compositor::Pictures`); without it GTK does.
 
-use crate::bricks::{self, Place};
+use crate::bricks::{self, Frame, Place, Ring};
 use crate::folder::Entry;
 use gtk4 as gtk;
 use gtk::{gdk, gio, glib, graphene, gsk, prelude::*, subclass::prelude::*};
@@ -18,7 +19,12 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// Beside the wall (at the right the scroll bar is in it) and at its end.
-const EDGE: f32 = 14.0;
+pub const EDGE: f32 = 14.0;
+/// Pixels a notch of the wheel scrolls; around the picture shown that brings this many others.
+pub const NOTCH: f64 = 70.0;
+const STEP: usize = 3;
+/// Pictures before and after the ring whose thumbnails are made too.
+const BEYOND: usize = 9;
 /// The most rows seen at a time, the last one fading out; and how much fades at the top, scrolled past.
 const ROWS: f32 = 5.0;
 const PAST: f32 = 28.0;
@@ -91,9 +97,18 @@ struct Tile {
     seen: f32,
     loading: bool,
     failed: bool,
+    /// It is on the wall, not left out of the ring; and how far it has come in, or gone.
+    inside: bool,
+    shown: f32,
+    /// Which side of the ring it is at.
+    band: usize,
 }
 
 impl Tile {
+    fn opacity(&self) -> f32 {
+        self.shown * if self.entry.is_drawn() { DIMMED as f32 } else { 1.0 }
+    }
+
     fn placed(&self) -> bool {
         self.shape.is_some()
     }
@@ -117,10 +132,18 @@ pub struct State {
     /// (`bricks::Wall::made`)
     laid: (f32, f32),
     height: f32,
-    /// How high `ROWS` rows are, about.
-    most: f32,
+    /// How high a picture is, on average.
+    row: f32,
     /// How wide it is, and how much of its height there is room for.
     page: (i32, i32),
+    /// The wall is a ring around the picture shown, not under it.
+    around: Option<Frame>,
+    /// Which of the pictures placed is the first in it, how they lie in it, and which are the first and the last one's `tiles`.
+    from: usize,
+    ring: Ring,
+    ends: (usize, usize),
+    /// The first of the last ring.
+    last: usize,
     /// How far its right edge, where the scroll bar is, still is from its place, and how fast it goes there.
     edge: (f32, f32),
     /// Where the pointer is on it.
@@ -204,6 +227,35 @@ fn settle(a: &mut f32, b: f32, speed: &mut f32, seconds: f32) {
     *a = b + (off + more) * left;
 }
 
+/// Nearer to the place kept clear than this is not in it: other places are on whole pixels, it is not.
+const NEAR: f32 = 1.0;
+
+/// Out of the place kept clear, where it went into it from where it was: it slides along its edge.
+fn keep_out(was: Place, at: &mut Place, speed: &mut Place, hole: Place) {
+    // (How far it is in, from the left, the right, above and below.)
+    let into = |p: &Place| [p.x + p.w - hole.x, hole.x + hole.w - p.x, p.y + p.h - hole.y, hole.y + hole.h - p.y];
+    let (from, now) = (into(&was), into(at));
+    if now.iter().any(|d| *d <= NEAR) {
+        return;
+    }
+    let came = from.iter().any(|d| *d <= NEAR);
+    let Some(side) = (0..4).filter(|&i| !came || from[i] <= NEAR).min_by(|&a, &b| now[a].total_cmp(&now[b])) else { return };
+    match side {
+        0 => (at.x, speed.x) = (at.x - now[0], 0.0),
+        1 => (at.x, speed.x) = (at.x + now[1], 0.0),
+        2 => (at.y, speed.y) = (at.y - now[2], 0.0),
+        _ => (at.y, speed.y) = (at.y + now[3], 0.0),
+    }
+}
+
+/// Is the place kept clear between these two, straight across?
+fn across(at: Place, to: Place, hole: Place) -> bool {
+    let part = |a: f32, a_long: f32, b: f32, hole: f32, long: f32| a + a_long <= hole + NEAR && b >= hole + long - NEAR;
+    let (level, plumb) = (|p: Place| p.y + p.h > hole.y + NEAR && p.y < hole.y + hole.h - NEAR, |p: Place| p.x + p.w > hole.x + NEAR && p.x < hole.x + hole.w - NEAR);
+    let (x, y) = (|a: Place, b: Place| part(a.x, a.w, b.x, hole.x, hole.w), |a: Place, b: Place| part(a.y, a.h, b.y, hole.y, hole.h));
+    (level(at) && level(to) && (x(at, to) || x(to, at))) || (plumb(at) && plumb(to) && (y(at, to) || y(to, at)))
+}
+
 impl State {
     fn draw(&self, snap: &gtk::Snapshot) {
         let theme = theme::now();
@@ -214,16 +266,18 @@ impl State {
         snap.append_linear_gradient(&graphene::Rect::new(0.0, 0.0, self.page.0 as f32, open), &graphene::Point::new(0.0, 0.0), &graphene::Point::new(0.0, open), &ends);
         snap.pop();
         snap.save();
-        snap.translate(&graphene::Point::new(0.0, -self.top as f32));
+        snap.translate(&graphene::Point::new(0.0, -self.past()));
         // (Shown larger or smaller, edges fall between pixels and the ground would shine through: a little over
         // the next one.)
         let over = if self.scale.fract() == 0.0 { 0.0 } else { 0.5 / self.scale };
         let round = if ROUND * self.scale > 1.2 { ROUND } else { 0.0 }; // (too small to be seen: no clip to work out)
         for (t, area, whole) in self.in_sight(over) {
-            if t.entry.is_drawn() {
-                snap.push_opacity(DIMMED);
+            let opacity = t.opacity();
+            if opacity < 1.0 {
+                snap.push_opacity(opacity as f64);
             }
-            if round > 0.0 {
+            let clipped = round > 0.0 || whole.width() > area.width() + 0.1 || whole.height() > area.height() + 0.1;
+            if clipped {
                 snap.push_rounded_clip(&gsk::RoundedRect::from_rect(area, round));
             }
             if t.seen < 1.0 {
@@ -242,16 +296,16 @@ impl State {
                 snap.restore();
                 snap.pop();
             }
-            if round > 0.0 {
+            if clipped {
                 snap.pop();
             }
-            if t.entry.is_drawn() {
+            if opacity < 1.0 {
                 snap.pop();
             }
         }
-        if let Some((p, line)) = self.frame() {
+        if let Some((p, line, seen)) = self.frame() {
             let frame = gsk::RoundedRect::from_rect(graphene::Rect::new(p.x, p.y, p.w, p.h), ROUND);
-            snap.append_border(&frame, &[line; 4], &[theme::rgba(theme.chosen, 1.0); 4]);
+            snap.append_border(&frame, &[line; 4], &[theme::rgba(theme.chosen, seen); 4]);
         }
         snap.restore();
         snap.pop();
@@ -263,24 +317,34 @@ impl State {
         }
     }
 
+    /// How much of it is scrolled past, out of sight at its top. (Around the picture shown it does not move as a whole.)
+    fn past(&self) -> f32 {
+        if self.around.is_some() { 0.0 } else { self.top as f32 }
+    }
+
     /// The tiles in the window: each with its place (`over` larger to the right and down) and, in the middle of
-    /// that, where its picture goes: whole, and as large as the tile unless its shape is an odd one.
+    /// that, where its picture goes: whole, and as large as the tile unless its shape is an odd one. (In the ring it is larger
+    /// than the tile, to fill it.)
     fn in_sight(&self, over: f32) -> impl Iterator<Item = (&Tile, graphene::Rect, graphene::Rect)> {
-        let (from, to) = (self.top as f32 + self.seen.0, self.top as f32 + self.seen.1.min(self.open()));
-        self.tiles.iter().filter(move |t| t.placed() && t.at.y + t.at.h >= from && t.at.y <= to).map(move |t| {
+        let (from, to, fills) = (self.past() + self.seen.0, self.past() + self.seen.1.min(self.open()), self.around.is_some());
+        self.tiles.iter().filter(move |t| t.placed() && t.shown > 0.0 && t.at.y + t.at.h >= from && t.at.y <= to).map(move |t| {
             let (w, h) = (t.at.w + over, t.at.h + over);
             let shape = t.shape.unwrap_or(1.0);
             let near = |whole: f32, part: f32| if whole - part < 1.5 + over { whole } else { part };
-            let (pw, ph) = (near(w, w.min(h * shape)), near(h, h.min(w / shape)));
+            let (pw, ph) = if fills && (SHAPES.0..=SHAPES.1).contains(&shape) {
+                (w.max(h * shape), h.max(w / shape))
+            } else {
+                (near(w, w.min(h * shape)), near(h, h.min(w / shape)))
+            };
             let whole = graphene::Rect::new(t.at.x + (w - pw) * 0.5, t.at.y + (h - ph) * 0.5, pw, ph);
             (t, graphene::Rect::new(t.at.x, t.at.y, w, h), whole)
         })
     }
 
-    /// Where the chosen picture's frame goes, and how wide it is.
-    fn frame(&self) -> Option<(Place, f32)> {
-        let chosen = self.chosen.and_then(|at| self.tiles.get(at)).filter(|t| t.placed())?;
-        Some((chosen.at, FRAME / self.scale.min(1.0)))
+    /// Where the chosen picture's frame goes, how wide it is, and how much it is seen.
+    fn frame(&self) -> Option<(Place, f32, f32)> {
+        let chosen = self.chosen.and_then(|at| self.tiles.get(at)).filter(|t| t.placed() && t.shown > 0.0)?;
+        Some((chosen.at, FRAME / self.scale.min(1.0), chosen.shown))
     }
 
     /// Thumbnails that have come go to whoever draws them: the GPU, else GTK. (Not too much in one frame.)
@@ -313,19 +377,21 @@ impl State {
             return None;
         }
         let colour = |(r, g, b): theme::Rgb, a: f32| [r * a, g * a, b * a, a];
-        let (theme, top) = (theme::now(), self.top);
+        let (theme, top) = (theme::now(), self.past());
         let list = |r: &graphene::Rect| [r.x(), r.y(), r.width(), r.height()];
         let pictures = self.in_sight(if self.scale.fract() == 0.0 { 0.0 } else { 0.5 / self.scale }).map(|(t, area, whole)| {
             let slot = if let Thumb::Gpu(slot) = &t.thumb { Some(slot) } else { None };
-            PictureDraw { rect: list(if slot.is_some() { &whole } else { &area }), slot, shown: t.seen, opacity: if t.entry.is_drawn() { DIMMED as f32 } else { 1.0 } }
+            let part = [(area.width() / whole.width()).min(1.0), (area.height() / whole.height()).min(1.0)];
+            let rect = whole.intersection(&area).filter(|_| slot.is_some()).unwrap_or(area);
+            PictureDraw { rect: list(&rect), slot, part, shown: t.seen, opacity: t.opacity() }
         });
-        let chosen = self.frame().map(|(p, line)| PictureMark { rect: [p.x, p.y, p.w, p.h], line, round: ROUND, colour: colour(theme.chosen, 1.0), fades: true });
-        let bar = self.bar().map(|b| PictureMark { rect: [b.x, b.y + top as f32, b.w, b.h], line: BAR, round: BAR * 0.5, colour: colour(theme.text, self.bar_seen()), fades: false });
+        let chosen = self.frame().map(|(p, line, seen)| PictureMark { rect: [p.x, p.y, p.w, p.h], line, round: ROUND, colour: colour(theme.chosen, seen), fades: true });
+        let bar = self.bar().map(|b| PictureMark { rect: [b.x, b.y + top, b.w, b.h], line: BAR, round: BAR * 0.5, colour: colour(theme.text, self.bar_seen()), fades: false });
         let frame = PictureFrame {
             size,
             scale: dpi,
-            to_screen: Affine::from_fn(|x, y| to_window(x, y - top)),
-            sight: (top as f32, top as f32 + self.open()),
+            to_screen: Affine::from_fn(|x, y| to_window(x, y - top as f64)),
+            sight: (top, top + self.open()),
             fades: self.fades(),
             round: ROUND,
             mirror: self.mirror,
@@ -344,20 +410,76 @@ impl State {
         }
     }
 
+    /// Is this point of the widget on the ground it covers?
+    fn covers(&self, x: f32, y: f32) -> bool {
+        let inside = |p: Place| (p.x..p.x + p.w).contains(&x) && (p.y..p.y + p.h).contains(&y);
+        match self.around {
+            Some(frame) => inside(frame.bounds()) && !inside(frame.hole()),
+            None => (0.0..self.page.0 as f32).contains(&x) && (0.0..self.open().min(self.height - self.top as f32)).contains(&y),
+        }
+    }
+
     /// The picture at a point of the widget.
     fn under(&self, x: f32, y: f32) -> Option<usize> {
-        if !(0.0..self.open()).contains(&y) {
+        if !self.covers(x, y) {
             return None;
         }
-        let y = y + self.top as f32;
-        self.tiles.iter().position(|t| t.placed() && (t.at.x..t.at.x + t.at.w).contains(&x) && (t.at.y..t.at.y + t.at.h).contains(&y))
+        let y = y + self.past();
+        self.tiles.iter().position(|t| t.placed() && t.inside && (t.at.x..t.at.x + t.at.w).contains(&x) && (t.at.y..t.at.y + t.at.h).contains(&y))
+    }
+
+    /// Those of the `tiles` whose shapes are known, and these.
+    fn known(&self) -> (Vec<usize>, Vec<f32>) {
+        self.tiles.iter().enumerate().filter_map(|(i, t)| Some((i, t.shape?.clamp(SHAPES.0, SHAPES.1)))).unzip()
+    }
+
+    /// Have those in the ring that belong there where it is scrolled to. `anew`: in any case.
+    fn turn(&mut self, anew: bool) {
+        let Some(frame) = self.around else { return };
+        let from = ((self.scroll.unwrap_or(self.top) / NOTCH).round() as usize * STEP).min(self.last);
+        if !anew && from == self.from {
+            return;
+        }
+        let (known, shapes) = self.known();
+        self.from = from.min(known.len());
+        self.ring = Ring::new(&shapes[self.from..], Frame::new((self.page.0 as f32, self.page.1 as f32), EDGE));
+        let inside = &known[self.from..self.from + self.ring.len()];
+        self.ends = (inside.first().copied().unwrap_or(0), inside.last().copied().unwrap_or(0));
+        self.tiles.iter_mut().for_each(|t| t.inside = false);
+        inside.iter().for_each(|&i| self.tiles[i].inside = true);
+        for t in self.tiles.iter_mut().filter(|t| !t.inside) {
+            (t.goal, t.speed) = (t.at, Place::default()); // (it goes where it is)
+        }
+        self.put(frame);
+    }
+
+    /// Those in the ring to their places in it.
+    fn put(&mut self, frame: Frame) {
+        let (places, hole): (Vec<(usize, Place)>, _) = (self.ring.places(&frame).collect(), frame.hole());
+        self.row = places.iter().map(|(_, p)| p.h).sum::<f32>() / places.len().max(1) as f32;
+        for (t, (band, p)) in self.tiles.iter_mut().filter(|t| t.inside).zip(places) {
+            let (x, y) = (p.x.round(), p.y.round());
+            t.goal = Place { x, y, w: (p.x + p.w).round() - x, h: (p.y + p.h).round() - y };
+            // (It comes in at its place; so does one that would have a long way around the picture.)
+            let far = t.band.abs_diff(band) > 1;
+            t.band = band;
+            if t.shown == 0.0 || far {
+                (t.at, t.speed, t.shown) = (t.goal, Place::default(), 0.0);
+            }
+        }
+        for t in self.tiles.iter_mut().filter(|t| t.shown > 0.0) {
+            keep_out(t.at, &mut t.at, &mut t.speed, hole);
+        }
     }
 
     /// Everything to its place, for the wall's size and the shapes known now.
     fn lay(&mut self) {
+        let (known, shapes) = self.known();
+        if self.around.is_some() {
+            self.last = Ring::last(&shapes, Frame::new((self.page.0 as f32, self.page.1 as f32), EDGE));
+            return self.turn(true);
+        }
         let size = (self.page.0 as f32 - 2.0 * EDGE, self.page.1 as f32 - EDGE);
-        let known: Vec<usize> = (0..self.tiles.len()).filter(|&i| self.tiles[i].placed()).collect();
-        let shapes: Vec<f32> = known.iter().filter_map(|&i| self.tiles[i].shape).map(|s| s.clamp(SHAPES.0, SHAPES.1)).collect();
         let were: std::collections::HashSet<u64> = self.rows.iter().copied().collect();
         let rows: Vec<usize> = (0..known.len()).filter(|&k| were.contains(&self.tiles[known[k]].id)).collect();
         let wall = bricks::lay(&shapes, size, (&rows, self.laid));
@@ -365,10 +487,11 @@ impl State {
         self.laid = wall.made;
         self.rows = wall.rows.iter().map(|&k| self.tiles[known[k]].id).collect();
         self.height = wall.height + EDGE;
-        self.most = ROWS * wall.places.iter().map(|p| p.h).sum::<f32>() / wall.places.len().max(1) as f32;
+        self.row = wall.places.iter().map(|p| p.h).sum::<f32>() / wall.places.len().max(1) as f32;
         for (&i, p) in known.iter().zip(&wall.places) {
             let t = &mut self.tiles[i];
             let new = t.goal == Place::default();
+            (t.inside, t.shown) = (true, 1.0);
             // (Edges on whole pixels: neighbours share them.)
             let (x, y) = ((p.x + EDGE).round(), p.y.round());
             t.goal = Place { x, y, w: (p.x + EDGE + p.w).round() - x, h: (p.y + p.h).round() - y };
@@ -400,28 +523,48 @@ impl State {
 
     /// The farthest it scrolls.
     fn end(&self) -> f64 {
+        if self.around.is_some() {
+            return self.last.div_ceil(STEP) as f64 * NOTCH;
+        }
         (self.height - self.open()).max(0.0) as f64
     }
 
-    /// How much of its height is open to be seen: as far as the window goes, up to `ROWS` rows.
+    /// The most of its height that is seen at a time: `ROWS` rows, about; around the picture all of its page.
+    fn most(&self) -> f32 {
+        if self.around.is_some() { self.page.1 as f32 } else { ROWS * self.row }
+    }
+
+    /// How much of its height is open to be seen: as far as the window goes, up to `most`.
     fn open(&self) -> f32 {
-        (self.page.1 as f32).max(self.seen.1).min(self.most).max(1.0)
+        (self.page.1 as f32).max(self.seen.1).min(self.most()).max(1.0)
     }
 
     /// Over how much of that it fades: at the top, and at the bottom (not where it ends).
     fn fades(&self) -> (f32, f32) {
-        (PAST.min(self.top as f32), (self.open() / ROWS).min((self.end() - self.top).max(0.0) as f32))
+        if self.around.is_some() {
+            return (0.0, 0.0);
+        }
+        (PAST.min(self.top as f32), (self.open() / ROWS).min(self.row).min((self.end() - self.top).max(0.0) as f32))
+    }
+
+    /// Where the scroll bar's way is on the widget: beside this, from here, so long.
+    fn track(&self) -> (f32, f32, f32) {
+        let (right, from, long) = self.around.map_or((self.page.0 as f32 - EDGE, 0.0, self.open()), |frame| {
+            let all = frame.bounds();
+            (all.x + all.w, all.y, all.h)
+        });
+        (right + self.edge.0, from + BAR_ENDS, long - 2.0 * BAR_ENDS)
     }
 
     /// The scroll bar's handle on the widget, if there is anything to scroll.
     fn bar(&self) -> Option<Place> {
-        let (open, end) = (self.open(), self.end() as f32);
-        let track = open - 2.0 * BAR_ENDS;
-        if end < 1.0 || track < BAR_LEAST {
+        let ((right, from, long), end) = (self.track(), self.end() as f32);
+        if end < 1.0 || long < BAR_LEAST {
             return None;
         }
-        let h = (track * open / self.height).max(BAR_LEAST);
-        Some(Place { x: self.page.0 as f32 + self.edge.0 - (EDGE + BAR) * 0.5, y: BAR_ENDS + (track - h) * self.top as f32 / end, w: BAR, h })
+        let share = if self.around.is_some() { self.ring.len() as f32 / self.tiles.len() as f32 } else { self.open() / self.height };
+        let h = (long * share).max(BAR_LEAST);
+        Some(Place { x: right + (EDGE - BAR) * 0.5, y: from + (long - h) * self.top as f32 / end, w: BAR, h })
     }
 
     fn bar_seen(&self) -> f32 {
@@ -430,8 +573,8 @@ impl State {
 
     /// Is this point of the widget at the scroll bar? (Anywhere along it, and a bit beside it.)
     fn on_bar(&self, x: f32, y: f32) -> bool {
-        let x = x - self.page.0 as f32;
-        self.bar().is_some() && (-EDGE..EDGE / self.scale.clamp(0.1, 1.0)).contains(&x) && (0.0..self.open()).contains(&y)
+        let (right, from, long) = self.track();
+        self.bar().is_some() && (0.0..EDGE + EDGE / self.scale.clamp(0.1, 1.0)).contains(&(x - right)) && (from - BAR_ENDS..from + long + BAR_ENDS).contains(&y)
     }
 
     fn stay_on_wall(&mut self) {
@@ -443,6 +586,12 @@ impl State {
     /// How far to scroll to have the chosen picture in sight, and some of what comes after it, with this much of the
     /// wall open. None: it is in sight already.
     fn reveal(&self, open: f32) -> Option<f64> {
+        if self.around.is_some() {
+            let at = self.chosen.filter(|&at| self.tiles.get(at).is_some_and(|t| t.placed() && !t.inside))?;
+            let before = self.tiles[..at].iter().filter(|t| t.placed()).count();
+            let from = before.saturating_sub(self.ring.len() / 2) as f64 / STEP as f64;
+            return Some((from.round() * NOTCH).min(self.end()));
+        }
         let top = self.top;
         let t = self.chosen.and_then(|at| self.tiles.get(at)).filter(|t| t.placed())?;
         let (height, over) = (open as f64 * (1.0 - 1.0 / ROWS as f64), PAST as f64);
@@ -460,21 +609,26 @@ impl State {
         (self.scroll.unwrap_or(self.top) as f32 + self.seen.0, (self.seen.1 - self.seen.0).max(self.page.1 as f32).min(self.open()))
     }
 
-    /// The next thumbnail to make: in sight (any before a sharper one), nearby, then small ones of all the rest,
-    /// from the top. (its place in `tiles`, its size)
+    /// The next thumbnail to make: in sight (any before a sharper one), nearby, then (under the picture shown)
+    /// small ones of all the rest, from the top. (its place in `tiles`, its size)
     fn wanted(&self) -> Option<(usize, u32)> {
         let (top, height) = self.sight();
-        let near = |t: &Tile, more: f32| t.goal.y + t.goal.h > top - more && t.goal.y < top + height + more;
+        let near = |i: usize, t: &Tile, more: f32| {
+            if self.around.is_some() {
+                return t.inside || more > 0.0 && (self.ends.0.saturating_sub(BEYOND)..=self.ends.1 + BEYOND).contains(&i);
+            }
+            t.goal.y + t.goal.h > top - more && t.goal.y < top + height + more
+        };
         let free = |t: &Tile| t.placed() && !t.loading && !t.failed;
         let need = |t: &Tile| {
-            let need = t.goal.w.max(t.goal.h) * self.scale;
+            let need = t.goal.w.max(t.goal.h).max(self.row) * self.scale;
             SIZES.into_iter().find(|&s| s as f32 >= need * 0.9).unwrap_or(SIZES[3])
         };
-        let find = |wants: &dyn Fn(&Tile) -> bool| self.tiles.iter().position(|t| free(t) && wants(t)).map(|i| (i, need(&self.tiles[i])));
-        find(&|t| t.size == 0 && near(t, 0.0)).or_else(|| find(&|t| t.size < need(t) && near(t, 0.0))).or_else(|| {
+        let find = |wants: &dyn Fn(usize, &Tile) -> bool| self.tiles.iter().enumerate().position(|(i, t)| free(t) && wants(i, t)).map(|i| (i, need(&self.tiles[i])));
+        find(&|i, t| t.size == 0 && near(i, t, 0.0)).or_else(|| find(&|i, t| t.size < need(t) && near(i, t, 0.0))).or_else(|| {
             let ahead = self.running < AHEAD && self.kept() < KEPT / 2;
-            let next = ahead.then(|| find(&|t| t.size < need(t) && near(t, height))).flatten();
-            next.or_else(|| ahead.then(|| find(&|t| t.size == 0)).flatten().map(|(i, _)| (i, SIZES[0])))
+            let next = ahead.then(|| find(&|i, t| t.size < need(t) && near(i, t, height))).flatten();
+            next.or_else(|| (ahead && self.around.is_none()).then(|| find(&|_, t| t.size == 0)).flatten().map(|(i, _)| (i, SIZES[0])))
         })
     }
 
@@ -490,9 +644,13 @@ impl State {
         let (top, height) = self.sight();
         let middle = top + height * 0.5;
         while kept > KEPT {
-            let away = |t: &Tile| (t.goal.y + t.goal.h * 0.5 - middle).abs();
-            let Some(far) = self.tiles.iter_mut().filter(|t| t.bytes() > 0).max_by(|a, b| away(a).total_cmp(&away(b))) else { break };
-            if away(far) < height * 2.0 {
+            let (around, ends, row) = (self.around.is_some(), self.ends, self.row);
+            let away = |(i, t): &(usize, &mut Tile)| {
+                if around { (*i as f32 - (ends.0 + ends.1) as f32 * 0.5).abs() * row } else { (t.goal.y + t.goal.h * 0.5 - middle).abs() }
+            };
+            let Some(far) = self.tiles.iter_mut().enumerate().filter(|(_, t)| t.bytes() > 0).max_by(|a, b| away(a).total_cmp(&away(b))) else { break };
+            let (distance, far) = (away(&far), far.1);
+            if distance < height * 2.0 {
                 break;
             }
             kept -= far.bytes();
@@ -521,7 +679,14 @@ impl State {
             }
             moving = true;
         }
+        let hole = self.around.map(|frame| frame.hole());
         for t in self.tiles.iter_mut().filter(|t| t.placed()) {
+            let to = f32::from(t.inside);
+            if t.shown != to {
+                t.shown = if t.inside { (t.shown + seconds / FADE).min(1.0) } else { (t.shown - seconds / FADE).max(0.0) };
+                moving = true;
+            }
+            let was = t.at;
             if t.at != t.goal {
                 let (at, goal, v) = (&mut t.at, t.goal, &mut t.speed);
                 for (a, b, v) in [(&mut at.x, goal.x, &mut v.x), (&mut at.y, goal.y, &mut v.y), (&mut at.w, goal.w, &mut v.w), (&mut at.h, goal.h, &mut v.h)] {
@@ -530,6 +695,12 @@ impl State {
                 let off = (t.at.x - t.goal.x).abs().max((t.at.y - t.goal.y).abs()).max((t.at.w - t.goal.w).abs()).max((t.at.h - t.goal.h).abs());
                 if off < 0.3 && t.speed.x.abs().max(t.speed.y.abs()) < 5.0 {
                     (t.at, t.speed) = (t.goal, Place::default());
+                }
+                if let Some(hole) = hole {
+                    keep_out(was, &mut t.at, &mut t.speed, hole);
+                    if across(t.at, t.goal, hole) {
+                        (t.at, t.speed, t.shown) = (t.goal, Place::default(), 0.0); // (it cannot get there from here)
+                    }
                 }
                 moving = true;
             }
@@ -590,17 +761,30 @@ impl Wall {
         }));
     }
 
-    /// Lay the pictures on a page of this size (`State::page`).
-    pub fn set_page(&self, page: (i32, i32)) {
+    /// Lay the pictures on a page of this size (`State::page`), around the picture shown or under it.
+    pub fn set_page(&self, page: (i32, i32), around: Option<Frame>) {
         {
             let mut st = self.imp().state.borrow_mut();
-            let was = std::mem::replace(&mut st.page, page);
-            if was == page {
+            let (was, had) = (std::mem::replace(&mut st.page, page), std::mem::replace(&mut st.around, around));
+            if had == around && was == page {
                 return;
             }
-            // (Its middle stays where it is, and so does all on it until it glides.)
-            let by = (page.0 - was.0) as f32 * 0.5;
-            if was.0 > 0 {
+            if had.is_some() != around.is_some() {
+                // (Another wall: it begins at the chosen picture.)
+                for t in &mut st.tiles {
+                    (t.goal, t.at, t.speed, t.inside, t.shown) = (Place::default(), Place::default(), Place::default(), false, 0.0);
+                }
+                (st.top, st.scroll, st.edge, st.follow) = (0.0, None, (0.0, 0.0), true);
+            } else if let (Some(frame), true) = (around, was == page) {
+                // (Another picture is shown: with it, at once and as a whole, the ring fits around it, and all in it stay.)
+                st.put(frame);
+                st.tiles.iter_mut().filter(|t| t.inside).for_each(|t| (t.at, t.speed) = (t.goal, Place::default()));
+                drop(st);
+                self.work();
+                return self.animate();
+            } else if was.0 > 0 {
+                // (Its middle stays where it is, and so does all on it until it glides.)
+                let by = (page.0 - was.0) as f32 * 0.5;
                 st.edge.0 -= by;
                 st.tiles.iter_mut().for_each(|t| t.at.x += by);
             }
@@ -611,7 +795,7 @@ impl Wall {
     /// The most of its height that is seen at a time.
     pub fn height(&self) -> f64 {
         let st = self.imp().state.borrow();
-        st.height.min(st.most) as f64
+        if st.around.is_some() { st.page.1 as f64 } else { st.height.min(st.most()) as f64 }
     }
 
     /// Place everything anew, and bring it there.
@@ -635,7 +819,7 @@ impl Wall {
     pub fn reveal(&self) {
         {
             let mut st = self.imp().state.borrow_mut();
-            st.scroll = st.reveal((st.page.1 as f32).min(st.most));
+            st.scroll = st.reveal((st.page.1 as f32).min(st.most()));
         }
         self.work();
         self.animate();
@@ -674,8 +858,9 @@ impl Wall {
             let mut st = self.imp().state.borrow_mut();
             let Some(held) = st.held else { return false };
             if let Some(bar) = st.bar() {
-                let way = (st.open() - 2.0 * BAR_ENDS - bar.h).max(1.0);
-                (st.top, st.scroll) = (((y - held - BAR_ENDS) / way).clamp(0.0, 1.0) as f64 * st.end(), None);
+                let (_, from, long) = st.track();
+                let way = (long - bar.h).max(1.0);
+                (st.top, st.scroll) = (((y - held - from) / way).clamp(0.0, 1.0) as f64 * st.end(), None);
                 st.follow = false;
             }
         }
@@ -705,8 +890,7 @@ impl Wall {
     /// Is there wall at this point of the widget, not only blank canvas under it?
     pub fn covers(&self, x: f32, y: f32) -> bool {
         let st = self.imp().state.borrow();
-        let inside = (0.0..st.page.0 as f32).contains(&x) && (0.0..st.open().min(st.height - st.top as f32)).contains(&y);
-        !st.tiles.is_empty() && (inside || st.on_bar(x, y))
+        !st.tiles.is_empty() && (st.covers(x, y) || st.on_bar(x, y))
     }
 
     /// Is this point of the widget on the scroll bar?
@@ -784,6 +968,7 @@ impl Wall {
 
     /// Make the thumbnails wanted now, a few at once.
     fn work(&self) {
+        self.imp().state.borrow_mut().turn(false);
         loop {
             let (id, path, size) = {
                 let mut st = self.imp().state.borrow_mut();
@@ -894,7 +1079,12 @@ impl Wall {
     pub fn step_down(&self, up: bool) {
         let to = {
             let st = self.imp().state.borrow();
-            let Some(from) = st.chosen.map(|at| st.tiles[at].goal) else { return };
+            let Some(from) = st.chosen.map(|at| &st.tiles[at]) else { return };
+            if !from.inside {
+                drop(st);
+                return self.step(if up { -1 } else { 1 });
+            }
+            let from = from.goal;
             let middle = from.x + from.w * 0.5;
             // The nearest beyond its edge, one at its middle before one beside that.
             let far = |p: Place| {
@@ -902,7 +1092,7 @@ impl Wall {
                 let beside = (p.x - middle).max(middle - p.x - p.w).max(0.0);
                 (down >= 0.0).then_some(down + beside * 2.0)
             };
-            let near = st.tiles.iter().enumerate().filter(|(_, t)| t.placed()).filter_map(|(i, t)| Some((i, far(t.goal)?)));
+            let near = st.tiles.iter().enumerate().filter(|(_, t)| t.placed() && t.inside).filter_map(|(i, t)| Some((i, far(t.goal)?)));
             near.min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i)
         };
         if let Some(to) = to {
@@ -934,7 +1124,7 @@ impl Wall {
             for entry in entries {
                 let tile = known.remove(&entry).unwrap_or_else(|| {
                     st.made += 1;
-                    Tile { id: st.made, entry, shape: None, goal: Place::default(), at: Place::default(), speed: Place::default(), thumb: Thumb::None, read: Vec::new(), size: 0, seen: 0.0, loading: false, failed: false }
+                    Tile { id: st.made, entry, shape: None, goal: Place::default(), at: Place::default(), speed: Place::default(), thumb: Thumb::None, read: Vec::new(), size: 0, seen: 0.0, loading: false, failed: false, inside: false, shown: 0.0, band: 0 }
                 });
                 st.tiles.push(tile);
             }
@@ -949,9 +1139,15 @@ impl Wall {
 /// How things stand, for `trial`.
 #[cfg(test)]
 pub struct Stand {
-    /// Where each picture is on the widget (None: not placed yet), and which have their thumbnails.
+    /// Where each picture is on the widget (None: not placed yet, or not in the ring), and which have their thumbnails
+    /// (or are not in the ring); and how many have been read.
     pub places: Vec<Option<Place>>,
     pub ready: Vec<bool>,
+    pub read: usize,
+    /// Of those there: where it is, and where it belongs, if that is elsewhere.
+    pub astray: Vec<(Place, Place)>,
+    /// Where any is seen, also one coming or going.
+    pub seen: Vec<Place>,
     pub bar: Option<Place>,
     pub top: f64,
     pub end: f64,
@@ -965,15 +1161,18 @@ pub struct Stand {
 impl Wall {
     pub fn stand(&self) -> Stand {
         let st = self.imp().state.borrow();
-        let place = |t: &Tile| t.placed().then(|| Place { y: t.at.y - st.top as f32, ..t.at });
+        let place = |t: &Tile| (t.placed() && t.inside).then(|| Place { y: t.at.y - st.past(), ..t.at });
         Stand {
             places: st.tiles.iter().map(place).collect(),
-            ready: st.tiles.iter().map(|t| t.seen >= 1.0 || t.failed).collect(),
+            ready: st.tiles.iter().map(|t| t.seen >= 1.0 || t.failed || (st.around.is_some() && t.placed() && !t.inside)).collect(),
+            read: st.tiles.iter().filter(|t| t.size > 0).count(),
+            astray: st.tiles.iter().filter(|t| t.inside && t.at != t.goal).map(|t| (t.at, t.goal)).collect(),
+            seen: st.tiles.iter().filter(|t| t.shown > 0.0).map(|t| t.at).collect(),
             bar: st.bar(),
             top: st.top,
             end: st.end(),
             open: st.open(),
-            most: st.most,
+            most: st.most(),
             on_gpu: matches!(st.gpu, Gpu::On(_)),
             moving: self.imp().ticking.get(),
         }

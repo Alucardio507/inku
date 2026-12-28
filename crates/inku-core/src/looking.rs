@@ -93,6 +93,8 @@ pub struct Framing {
     pub size: (i32, i32),
     /// Pixels at the widget's top the whole canvas is not put under (a title bar lies there).
     top: f64,
+    /// It is fitted to a room of only this size, in the middle (something else is around it).
+    pub within: Option<(i32, i32)>,
     /// Small pictures are enlarged by whole numbers only, so their pixels stay even.
     whole: bool,
 }
@@ -108,6 +110,11 @@ impl Framing {
         Framing { top, ..self }
     }
 
+    /// The part of the widget a whole canvas is fitted to: how large it is.
+    pub fn room(&self) -> (i32, i32) {
+        self.within.unwrap_or((self.size.0, self.size.1 - self.top as i32))
+    }
+
     /// Zoom and centre so the whole canvas is visible, rolled and mirrored as it is. Not applied until
     /// the widget has a size.
     pub fn fit(&mut self, view: &mut View, canvas: (f64, f64), (w, h): (i32, i32)) {
@@ -117,12 +124,12 @@ impl Framing {
             return;
         }
         view.settle();
-        let window = (w as f64, h as f64 - self.top);
-        let fit = fit_zoom(window, canvas, view.cos_sin());
-        view.zoom = (if self.whole && fit >= 1.0 { fit.floor() } else { fit }).clamp(view.min_zoom, MAX_ZOOM);
-        view.pin(canvas.0 * 0.5, canvas.1 * 0.5, window.0 * 0.5, self.top + window.1 * 0.5);
-        self.ready = true;
         self.size = (w, h);
+        let room = self.room();
+        let fit = fit_zoom((room.0 as f64, room.1 as f64), canvas, view.cos_sin());
+        view.zoom = (if self.whole && fit >= 1.0 { fit.floor() } else { fit }).clamp(view.min_zoom, MAX_ZOOM);
+        view.pin(canvas.0 * 0.5, canvas.1 * 0.5, w as f64 * 0.5, self.top + (h as f64 - self.top) * 0.5);
+        self.ready = true;
     }
 
     /// The widget has this size now (say so every frame): a first fit, and window resizes. An untouched

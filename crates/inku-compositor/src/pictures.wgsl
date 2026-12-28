@@ -77,13 +77,15 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
         let side = f32(textureDimensions(atlas).x);
         let level = clamp(ceil(log2(max(length(dx), length(dy)) * 0.5 * side)), 0.0, f32(textureNumLevels(atlas) - 1u));
         let part = abs(i.uv.zw);
+        let first = min(i.uv.xy, i.uv.xy + i.uv.zw);
         let inset = min(vec2<f32>(0.5 * exp2(level) / side), part * 0.5);
+        let last = first + part - inset;
         // Four samples spread over the pixel, each from a mip level sharper than one alone could use.
         let slot = i32(i.p.x);
-        let sum = textureSampleGrad(atlas, samp, clamp(uv + dx * 0.125 + dy * 0.375, inset, part - inset), slot, dx * 0.5, dy * 0.5)
-            + textureSampleGrad(atlas, samp, clamp(uv - dx * 0.125 - dy * 0.375, inset, part - inset), slot, dx * 0.5, dy * 0.5)
-            + textureSampleGrad(atlas, samp, clamp(uv + dx * 0.375 - dy * 0.125, inset, part - inset), slot, dx * 0.5, dy * 0.5)
-            + textureSampleGrad(atlas, samp, clamp(uv - dx * 0.375 + dy * 0.125, inset, part - inset), slot, dx * 0.5, dy * 0.5);
+        let sum = textureSampleGrad(atlas, samp, clamp(uv + dx * 0.125 + dy * 0.375, first + inset, last), slot, dx * 0.5, dy * 0.5)
+            + textureSampleGrad(atlas, samp, clamp(uv - dx * 0.125 - dy * 0.375, first + inset, last), slot, dx * 0.5, dy * 0.5)
+            + textureSampleGrad(atlas, samp, clamp(uv + dx * 0.375 - dy * 0.125, first + inset, last), slot, dx * 0.5, dy * 0.5)
+            + textureSampleGrad(atlas, samp, clamp(uv - dx * 0.375 + dy * 0.125, first + inset, last), slot, dx * 0.5, dy * 0.5);
         c = mix(c, vec4<f32>(sum.rgb * 0.25, 1.0), i.p.z);
     }
     return c * (cover * i.p.y);

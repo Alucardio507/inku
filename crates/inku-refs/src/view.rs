@@ -1,10 +1,11 @@
-//! The canvas: the picture being looked at, drawn as inku draws its own (`inku_render::scene`), and right under it
+//! The canvas: the picture being looked at, drawn as inku draws its own (`inku_render::scene`), and around it or under it
 //! the wall of the others (`wall`), which moves, zooms and rolls with it, and lies in the same place under any
 //! picture. The wheel over the wall scrolls that (as its bar does); elsewhere, or with Shift, it zooms, and with
 //! Ctrl+Shift it rolls around the pointer; a drag moves the canvas, with Ctrl zooms it, with Shift rolls it; H
 //! mirrors the pictures, each in its place; holding M shows only the values.
 
-use crate::wall::Wall;
+use crate::bricks::Frame;
+use crate::wall::{Wall, EDGE, NOTCH};
 use gtk4 as gtk;
 use gtk::{gdk, glib, graphene, gsk, prelude::*, subclass::prelude::*};
 use inku_core::looking::{fit_zoom, pivot, readout, roll_wheel, zoom_wheel, Framing, HeldView, ViewDrag, FIT_MARGIN};
@@ -29,6 +30,10 @@ const TOP: f64 = TITLEBAR_HEIGHT as f64;
 pub const SHARE: f64 = 0.63;
 /// Between a picture as high as its part and the wall.
 const APART: f64 = 14.0;
+/// With the wall around the picture: the least its sides must have (pixels), else it is only under it; and how large its
+/// place is at least for a small picture, of what it could be.
+const BESIDE: f32 = 1.4 * crate::bricks::LEAST;
+const SMALL: f64 = 0.75;
 /// The wall's width, of the window's height (whatever the picture is, so that another one leaves it as it is); how
 /// far below that it may be left as it was, and the steps it changes in, in a window being resized; and the least
 /// it is (pixels), if the window is as wide.
@@ -43,8 +48,6 @@ const MARGIN: (f64, f64) = (56.0, 0.1);
 /// side beyond which there is more.
 const FARTHER: f64 = 0.65;
 const SLACK: f64 = 0.2;
-/// Pixels of the wall a notch of the wheel scrolls.
-const NOTCH: f64 = 70.0;
 /// How much of the room beside a wall seen smaller it takes (0: none, 1: all).
 const SPREAD: f64 = 0.6;
 /// While the pointer stays where it is (within these pixels) the wheel goes on with what it began, as things move under
@@ -76,6 +79,8 @@ pub struct State {
     calm: f64,
     /// Where the pointer was when the wheel began to scroll the wall (true) or to zoom, and when it was last turned.
     wheel: Option<((f64, f64), bool, i64)>,
+    /// The wall is around the picture, if there is room, not only under it.
+    around: bool,
     /// (`Wall::set_page`)
     page: (i32, i32),
     /// Where the pointer is, while it is over the widget.
@@ -97,27 +102,60 @@ impl State {
         self.picture.as_ref().map_or(none, |p| (p.borrow().width() as f64, p.borrow().height() as f64))
     }
 
+    /// The ring the wall is around a picture, if there is room for its sides.
+    fn ring(&self) -> Option<Frame> {
+        let frame = Frame::new((self.wide() as i32 as f32, self.high() as i32 as f32), EDGE);
+        (self.around && frame.beside() >= BESIDE).then_some(frame)
+    }
+
+    /// The room the picture has in it.
+    fn within(&self) -> Option<(i32, i32)> {
+        let ((w, h), zoom) = (self.size(), self.ring()?.zoom(self.size(), APART));
+        Some(((w * zoom + 2.0 * FIT_MARGIN).round() as i32, (h * zoom + 2.0 * FIT_MARGIN).round() as i32))
+    }
+
     /// The picture shown whole: its zoom, and the part of the window it is in the middle of, at the top.
     fn rest(&self) -> (f64, (i32, i32)) {
         let (w, h) = self.window;
-        let most = fit_zoom((w as f64, h as f64 * SHARE - TOP), self.size(), (1.0, 0.0));
+        let high = if self.ring().is_some() { h as f64 } else { h as f64 * SHARE };
+        let room = self.within().map_or((w as f64, high - TOP), |room| (room.0 as f64, room.1 as f64));
+        let most = fit_zoom(room, self.size(), (1.0, 0.0));
         let zoom = (if most >= 1.0 { most.floor() } else { most }).clamp(self.view.min_zoom, MAX_ZOOM);
-        (zoom, (w, (h as f64 * SHARE) as i32))
+        (zoom, (w, high as i32))
+    }
+
+    /// (`rest`) For the `framing`, which hears of its room.
+    fn part(&mut self) -> (i32, i32) {
+        self.framing.within = self.within();
+        self.rest().1
     }
 
     fn fit(&mut self) {
-        let (picture, size) = (self.size(), self.rest().1);
+        let (picture, size) = (self.size(), self.part());
         self.framing.fit(&mut self.view, picture, size);
     }
 
-    /// From the middle of the picture down to the wall, in the wall's pixels: the same for every picture.
+    /// From the middle of the picture down to where the wall begins, in the wall's pixels: the same for every picture.
     fn drop(&self) -> f64 {
-        self.above() + APART
+        if self.ring().is_some() { -self.above() } else { self.above() + APART }
     }
 
-    /// From the middle of the picture up to the top, or down to the end, of the place it has.
+    /// The `ring` around the picture there is.
+    fn ring_now(&self) -> Option<Frame> {
+        let (ring, (w, h)) = (self.ring()?, self.size());
+        let zoom = self.rest().0.max(ring.zoom((w, h), APART) * SMALL);
+        let long = |long: f64| (long * zoom + 2.0 * APART).round() as f32;
+        Some(ring.around((long(w), long(h))))
+    }
+
+    /// How high the window is for the ring.
+    fn high(&self) -> f64 {
+        self.window.1 as f64 - TOP - 2.0 * FIT_MARGIN
+    }
+
+    /// From the middle of the picture up to the top, or down to the end, of the place it has (with the ring).
     fn above(&self) -> f64 {
-        (self.rest().1.1 as f64 - TOP) * 0.5 - FIT_MARGIN
+        if self.ring().is_some() { self.high().floor() * 0.5 } else { (self.rest().1.1 as f64 - TOP) * 0.5 - FIT_MARGIN }
     }
 
     fn margin(&self) -> f64 {
@@ -134,13 +172,17 @@ impl State {
         if !self.view.gliding() && self.drag.is_none() {
             self.calm = self.view.zoom / self.rest().0;
         }
+        if let Some(ring) = self.ring_now() {
+            self.page = (self.wide() as i32, self.high() as i32);
+            return wall.set_page(self.page, Some(ring));
+        }
         let more = self.calm.clamp(0.1, 1.0).powf(-SPREAD);
         let (w, h) = ((self.window.0 as f64 - 2.0 * self.margin()) * more, self.window.1 as f64);
         let (was, wide) = (self.page.0 as f64, self.wide() * more);
         let stays = was <= w && (wide * KEEP..=wide / KEEP).contains(&was);
         let wide = if stays { was } else { (wide / WIDE_STEP).floor().max(1.0) * WIDE_STEP };
         self.page = (wide.min(w) as i32, (h - self.rest().1.1 as f64 + FIT_MARGIN - APART) as i32);
-        wall.set_page(self.page);
+        wall.set_page(self.page, None);
     }
 
     /// The canvas was zoomed out from `shown` around `at`: not much farther than until all is in sight, and not all of it far
@@ -149,7 +191,7 @@ impl State {
         let rest = self.rest();
         let over = self.above();
         let window = (self.window.0 as f64, self.window.1 as f64 - TOP);
-        let all = (self.wide().max(self.size().0 * rest.0), over + self.drop() + wall.height());
+        let all = (self.wide().max(self.size().0 * rest.0), (over + self.drop() + wall.height()).max(2.0 * over));
         let least = rest.0 * fit_zoom(window, all, (1.0, 0.0)).min(1.0) * FARTHER;
         self.view.settle();
         self.view.min_zoom = self.view.min_zoom.min(least);
@@ -173,7 +215,7 @@ impl State {
                 let loose = (-room).min(window * SLACK);
                 if room >= 0.0 { from.clamp(first + room * 0.25, first + room * 0.75) } else { from.clamp(first + room - loose, first + loose) }
             };
-            let long = all.0 * k * k.clamp(0.1, 1.0).powf(-SPREAD); // (as wide as the wall will be then)
+            let long = all.0 * k * if self.ring().is_some() { 1.0 } else { k.clamp(0.1, 1.0).powf(-SPREAD) }; // (as wide as the wall will be then)
             let (left, top) = (x - long * 0.5, y - over * k);
             let (to_x, to_y) = (side(left, long, window.0), side(top - TOP, all.1 * k, window.1) + TOP);
             self.view.set_offset(self.view.ox + to_x - left, self.view.oy + to_y - top);
@@ -181,7 +223,7 @@ impl State {
         self.view.glide_from(shown);
     }
 
-    /// Where the middle of the picture is in the window, as parts of that, and the zoom, of that of the picture shown whole.
+    /// Where the picture's middle is in the window, as parts of that, and the zoom, of that of the picture shown whole.
     fn stand(&self) -> ((f64, f64), f64) {
         let (cw, ch) = self.size();
         let (x, y) = self.view.to_screen(cw * 0.5, ch * 0.5);
@@ -215,7 +257,7 @@ impl State {
         if seen(x, cw * zoom, w) * seen(y, ch * zoom, h) >= IN_SIGHT {
             return false;
         }
-        let (size, part) = (self.size(), self.rest().1);
+        let (size, part) = (self.size(), self.part());
         self.framing.reset(&mut self.view, size, part);
         true
     }
@@ -244,11 +286,19 @@ impl State {
         (from.max(0.0) as f32, to.max(0.0) as f32)
     }
 
+    /// From where to where in the window the picture is, between the sides of the wall.
+    fn stage(&self) -> (f64, f64) {
+        let w = self.window.0 as f64;
+        let Some(ring) = self.ring_now() else { return (0.0, w) };
+        let (((x, _), k), half) = (self.stand(), ring.hole().w as f64 * 0.5 - APART);
+        ((x * w - half * k).clamp(0.0, w), (x * w + half * k).clamp(0.0, w))
+    }
+
     /// The side a point is at, if there is a picture that way: 0 left, 1 right.
     fn side(&self, x: f64) -> Option<usize> {
-        let w = self.framing.size.0 as f64;
-        let near = SIDE.0.min(w * SIDE.1);
-        (0..2).find(|&i| self.beside[i] && (if i == 0 { x } else { w - x }) < near)
+        let (from, to) = self.stage();
+        let near = SIDE.0.min((to - from) * SIDE.1);
+        (0..2).find(|&i| self.beside[i] && (if i == 0 { x - from } else { to - x }) < near)
     }
 
     /// Show the arrow the pointer is near to.
@@ -259,10 +309,10 @@ impl State {
 
     fn draw_arrows(&self, snap: &gtk::Snapshot) {
         const ROUND: f32 = 44.0;
-        let (w, h) = (self.framing.size.0 as f32, self.framing.size.1 as f32);
+        let ((from, to), h) = (self.stage(), self.framing.size.1 as f32);
         for (i, arrow) in self.arrows.iter().enumerate().filter(|(_, a)| a.level > 0.0) {
             let (way, in_) = (if i == 0 { -1.0 } else { 1.0 }, 14.0 - (1.0 - arrow.level) * 8.0);
-            let x = if i == 0 { in_ } else { w - in_ - ROUND };
+            let x = if i == 0 { from as f32 + in_ } else { to as f32 - in_ - ROUND };
             let y = (h - ROUND) * 0.5;
             snap.push_opacity(arrow.level as f64);
             card(snap, graphene::Rect::new(x, y, ROUND, ROUND), ROUND * 0.5);
@@ -326,6 +376,7 @@ mod imp {
                 framing: Framing::whole_steps().below(TOP),
                 calm: 1.0,
                 wheel: None,
+                around: true,
                 page: (0, 0),
                 pointer: None,
                 on_wall: false,
@@ -378,7 +429,7 @@ mod imp {
                     st.stand()
                 });
                 st.window = (w, h);
-                let (picture, size) = (st.size(), st.rest().1);
+                let (picture, size) = (st.size(), st.part());
                 st.framing.follow(&mut st.view, picture, size);
                 if let Some(stand) = moved {
                     st.stand_at(stand);
@@ -410,10 +461,10 @@ mod imp {
             if st.drawn || st.last.is_none() {
                 st.last = now.to_node();
             }
+            self.wall.drawn();
             if let Some(node) = &st.last {
                 snap.append_node(node);
             }
-            self.wall.drawn();
             if let Some(wall) = wall {
                 let area = graphene::Rect::new(0.0, 0.0, wall.width() as f32 / dpi as f32, wall.height() as f32 / dpi as f32);
                 valued(snap, st.values.level, || snap.append_texture(&wall, &area));
@@ -458,9 +509,26 @@ impl PictureView {
     /// Home: upright, the whole picture.
     pub fn reset(&self) {
         self.change(|st| {
-            let (picture, size) = (st.size(), st.rest().1);
+            let (picture, size) = (st.size(), st.part());
             st.framing.reset(&mut st.view, picture, size);
         });
+    }
+
+    /// The wall around the picture, or only under it. False: the window is too narrow for the sides, so it is under it.
+    pub fn set_around(&self, around: bool) -> bool {
+        self.change(|st| st.around = around);
+        self.reset();
+        self.imp().state.borrow().ring().is_some() == around
+    }
+
+    pub fn around(&self) -> bool {
+        self.imp().state.borrow().around
+    }
+
+    /// How much of the view there is below the picture's place.
+    pub fn below(&self) -> i32 {
+        let st = self.imp().state.borrow();
+        st.window.1 - st.rest().1.1
     }
 
     /// Mirror left-right (`horizontal`) or top-bottom, around the pointer when it is over the picture.
@@ -480,7 +548,7 @@ impl PictureView {
     pub fn readout(&self) -> Option<String> {
         let st = self.imp().state.borrow();
         let (w, h) = st.size();
-        st.picture.as_ref().map(|_| format!("{w}×{h} · {}", readout(&st.view, (w, h), (st.framing.size.0, st.framing.size.1 - TITLEBAR_HEIGHT))))
+        st.picture.as_ref().map(|_| format!("{w}×{h} · {}", readout(&st.view, (w, h), st.framing.room())))
     }
 
     /// `f` is called when the readout may have changed.
@@ -771,6 +839,14 @@ pub struct Stand {
 
 #[cfg(test)]
 impl PictureView {
+    /// The left, upper, right and lower edge of the picture (upright) on the wall.
+    pub fn edges(&self) -> [f32; 4] {
+        let st = self.imp().state.borrow();
+        let (((x, y), k), (w, h)) = (st.wall(), st.size());
+        let ((ax, ay), (bx, by)) = (st.view.to_screen(0.0, 0.0), st.view.to_screen(w, h));
+        [(ax - x) / k, (ay - y) / k, (bx - x) / k, (by - y) / k].map(|v| v as f32)
+    }
+
     pub fn stand(&self) -> Stand {
         let st = self.imp().state.borrow();
         let (middle, zoom) = st.stand();

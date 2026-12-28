@@ -1,8 +1,8 @@
-//! The window: the canvas with the picture and the folder's others under it (`view`), the Drawn check over it.
+//! The window: the canvas with the picture and the folder's others around or under it (`view`), the Drawn check over it.
 //! What things are called is said in the title bar, never in a tooltip: that would cover a picture.
 
 use crate::folder::{self, Entry};
-use crate::view::{Picture, PictureView, SHARE};
+use crate::view::{Picture, PictureView};
 use crate::wall::Wall;
 use gtk4 as gtk;
 use gtk::{gdk, gio, glib, prelude::*};
@@ -77,7 +77,7 @@ fn build_app(app: &gtk::Application, folder: Option<PathBuf>) -> Rc<App> {
     picture.add_overlay(&title_bar);
 
     let wall = view.wall().clone();
-    let window = gtk::ApplicationWindow::builder().application(app).default_width(560).default_height(900).child(&picture).build();
+    let window = gtk::ApplicationWindow::builder().application(app).default_width(1300).default_height(1000).child(&picture).build();
     inku_ui::window::dress(&window, &title_bar);
 
     let app = Rc::new(App {
@@ -101,7 +101,7 @@ fn build_app(app: &gtk::Application, folder: Option<PathBuf>) -> Rc<App> {
     });
     app.view.connect_view(glib::clone!(#[weak] app, move || {
         app.show_title();
-        app.message.set_margin_bottom((app.view.height() as f64 * (1.0 - SHARE)) as i32); // (in the picture's place)
+        app.message.set_margin_bottom(app.view.below()); // (in the picture's place)
     }));
     glib::timeout_add_seconds_local(1, glib::clone!(#[weak(rename_to = view)] app.view, #[upgrade_or] glib::ControlFlow::Break, move || {
         view.tend();
@@ -144,8 +144,8 @@ impl App {
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         // (One press = one mirror, one mark, one change of fullscreen, however long.)
-        let [h_held, d_held, f11_held] = [(); 3].map(|_| Rc::new(Cell::new(false)));
-        keys.connect_key_pressed(glib::clone!(#[weak(rename_to = app)] self, #[strong] h_held, #[strong] d_held, #[strong] f11_held, #[upgrade_or] glib::Propagation::Proceed, move |_, key, _, mods| {
+        let [h_held, d_held, l_held, f11_held] = [(); 4].map(|_| Rc::new(Cell::new(false)));
+        keys.connect_key_pressed(glib::clone!(#[weak(rename_to = app)] self, #[strong] h_held, #[strong] d_held, #[strong] l_held, #[strong] f11_held, #[upgrade_or] glib::Propagation::Proceed, move |_, key, _, mods| {
             let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
             match key.to_lower() {
                 gdk::Key::o if ctrl => app.ask_folder(),
@@ -166,6 +166,14 @@ impl App {
                     }
                 }
                 gdk::Key::Home => app.view.reset(),
+                gdk::Key::l => {
+                    if !l_held.replace(true) {
+                        inku_diag::actions::did("put the list around or under the picture");
+                        if !app.view.set_around(!app.view.around()) {
+                            app.view.notice("The window is too narrow for the list around the picture");
+                        }
+                    }
+                }
                 gdk::Key::m => app.view.set_values(true),
                 gdk::Key::h => {
                     if !h_held.replace(true) {
@@ -177,10 +185,11 @@ impl App {
             }
             glib::Propagation::Stop
         }));
-        keys.connect_key_released(glib::clone!(#[weak(rename_to = app)] self, #[strong] h_held, #[strong] d_held, #[strong] f11_held, move |_, key, _, _| match key.to_lower() {
+        keys.connect_key_released(glib::clone!(#[weak(rename_to = app)] self, #[strong] h_held, #[strong] d_held, #[strong] l_held, #[strong] f11_held, move |_, key, _, _| match key.to_lower() {
             gdk::Key::m => app.view.set_values(false),
             gdk::Key::h => h_held.set(false),
             gdk::Key::d => d_held.set(false),
+            gdk::Key::l => l_held.set(false),
             gdk::Key::F11 => f11_held.set(false),
             _ => {}
         }));
@@ -190,6 +199,7 @@ impl App {
             app.view.set_values(false);
             h_held.set(false);
             d_held.set(false);
+            l_held.set(false);
             f11_held.set(false);
         }));
     }

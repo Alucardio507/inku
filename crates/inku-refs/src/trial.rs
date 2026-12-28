@@ -275,6 +275,7 @@ impl Trial {
         self.go(self.on_view(0.5, 0.3)).await;
         self.app.wall.scroll(-1e6);
         self.app.wall.choose(0, true);
+        self.app.view.set_around(false); // (steps for the list around the picture begin with `around`)
         self.still().await;
         self.key(HOME, 0).await;
     }
@@ -314,6 +315,12 @@ impl Trial {
             a_click_at_a_side_and_the_arrow_keys_go_on
             zoom_and_place_stay_with_another_picture
             zoom_and_place_stay_when_the_window_changes
+            the_ring_is_even_and_close_and_never_behind_the_picture
+            the_ring_goes_on_around_the_picture
+            only_a_comfortable_number_is_shown_and_read
+            the_wheel_around_the_picture_scrolls_and_over_it_zooms
+            clicks_around_the_picture_shuffle_nothing
+            a_narrow_window_has_the_list_under_the_picture
             home_shows_the_whole_picture_again
             the_list_shows_four_rows_and_a_fading_one
             the_list_spreads_when_seen_smaller
@@ -431,7 +438,7 @@ impl Trial {
         let st = self.view();
         let middle = st.middle.1 * view as f64;
         let half = middle - inku_ui::window::TITLEBAR_HEIGHT as f64;
-        let (place, wall) = (view as f64 * SHARE, st.wall.0.1);
+        let (place, wall) = (view as f64 * view::SHARE, st.wall.0.1);
         self.expect((middle + half - place).abs() < 3.0 && wall > place, "the whole picture is below the title and above the list", (middle, place, wall));
     }
 
@@ -569,6 +576,152 @@ impl Trial {
         self.resize(SIZE.0 as i32, SIZE.1 as i32).await;
     }
 
+    /// With the list around the picture.
+    async fn around(&mut self) {
+        self.key(L, 0).await;
+        self.expect(self.app.view.around(), "L puts the list around the picture", ());
+    }
+
+    /// The window's points in the middle of the ring's left, right, lower and upper band.
+    fn bands(&self) -> [(f64, f64); 4] {
+        let ([left, top, right, end], v) = (self.app.view.edges().map(|v| v as f64), &self.app.wall);
+        let (x, y) = ((left + right) * 0.5, (top + end) * 0.5);
+        [(left - 60.0, y), (right + 60.0, y), (x, end + 60.0), (x, top - 60.0)].map(|p| self.in_window(v, p))
+    }
+
+    /// A picture of the list that is where the one shown is, if any. (A pixel for rounding.)
+    fn hidden(&self) -> Option<Place> {
+        let [left, top, right, end] = self.app.view.edges();
+        self.wall().seen.into_iter().find(|p| p.x + p.w > left + 1.0 && p.x < right - 1.0 && p.y + p.h > top + 1.0 && p.y < end - 1.0)
+    }
+
+    async fn the_ring_is_even_and_close_and_never_behind_the_picture(&mut self) {
+        self.around().await;
+        for _ in 0..6 {
+            let (wall, [left, top, right, end]) = (self.wall(), self.app.view.edges());
+            let all: Vec<Place> = wall.places.iter().flatten().copied().collect();
+            let most = |edge: &dyn Fn(&Place) -> f32| all.iter().map(edge).fold(f32::MIN, f32::max);
+            let wide = (left + most(&|p| -p.x), most(&|p| p.x + p.w) - right);
+            let high = (top + most(&|p| -p.y), most(&|p| p.y + p.h) - end);
+            self.expect((wide.0 - wide.1).abs() < 3.0 && (high.0 - high.1).abs() < 3.0 && wide.0 > 100.0 && high.0 > 80.0, "the ring is as wide left as right, as high above as below", (wide, high));
+            let covered = all.iter().map(|p| p.w * p.h).sum::<f32>();
+            let room = (right - left + wide.0 + wide.1) * (end - top + high.0 + high.1) - (right - left + 28.0) * (end - top + 28.0);
+            self.expect((covered / room - 1.0).abs() < 0.02, "all have come to their places, without gaps", (covered, room));
+            self.expect(wall.astray.is_empty() && !wall.moving, "each is exactly in its place", (wall.moving, &wall.astray));
+            let near = |edge: &dyn Fn(&Place) -> f32| all.iter().any(|p| (12.0..16.5).contains(&edge(p)));
+            let found = [near(&|p| left - p.x - p.w), near(&|p| p.x - right), near(&|p| top - p.y - p.h), near(&|p| p.y - end)];
+            self.expect(found == [true; 4], "it comes close to the picture at every side", (found, left, top, right, end));
+            self.hands.key(RIGHT, true);
+            self.hands.key(RIGHT, false);
+            for _ in 0..12 {
+                wait(12).await;
+                self.expect(self.hidden().is_none(), "none is behind it, also on the way to another", self.hidden());
+                self.expect(self.wall().astray.is_empty(), "the ring changes with the picture, as a whole", self.wall().astray);
+            }
+            self.until(|t| t.app.on_view.borrow().as_ref().map(|e| e.name()) == Some(t.chosen())).await;
+            self.still().await;
+        }
+        let zoom = self.view().zoom;
+        self.expect(zoom == 1.0, "the picture is whole", zoom);
+    }
+
+    async fn the_ring_goes_on_around_the_picture(&mut self) {
+        self.around().await;
+        self.go(self.bands()[2]).await;
+        let inside = |t: &Self| t.wall().places.iter().enumerate().filter(|(_, p)| p.is_some()).map(|(i, _)| i).collect::<Vec<_>>();
+        let first = inside(self);
+        self.wheel(1).await;
+        self.still().await;
+        let next = inside(self);
+        self.expect(first[0] == 0 && next[0] == 3 && next.windows(2).all(|w| w[1] == w[0] + 1), "a notch brings the next few, in their order", (first, next));
+        for notches in [3, 1, 5, -4, 4, -7] {
+            self.wheel(notches).await;
+            self.until(|t| t.wall().ready.iter().all(|r| *r)).await;
+            self.still().await;
+            let wall = self.wall();
+            let count = wall.places.iter().flatten().count();
+            self.expect(wall.astray.is_empty() && wall.seen.len() == count && wall.ready.iter().all(|r| *r), "after any turn of the wheel all are there, in their places", (notches, count, wall.seen.len(), wall.astray, wall.moving));
+        }
+        for way in [1, -1] {
+            for _ in 0..30 {
+                self.wheel(way).await;
+                for _ in 0..3 {
+                    wait(12).await;
+                    self.expect(self.hidden().is_none(), "none is behind it on the way", self.hidden());
+                }
+            }
+            self.still().await;
+            let (wall, now) = (self.wall(), inside(self));
+            let end = if way > 0 { *now.last().unwrap() == wall.places.len() - 1 } else { now[0] == 0 };
+            self.expect(end && now.len() >= 12, "at the end the last ones, at the start the first, and it is full", now);
+        }
+    }
+
+    async fn only_a_comfortable_number_is_shown_and_read(&mut self) {
+        let count = self.app.wall.len();
+        self.around().await;
+        let wall = self.wall();
+        let shown = wall.places.iter().flatten().count();
+        self.expect((12..=30).contains(&shown) && shown < count, "some are around it", (shown, count));
+        self.expect(wall.seen.len() == shown, "and no others are drawn", wall.seen.len());
+    }
+
+    async fn the_wheel_around_the_picture_scrolls_and_over_it_zooms(&mut self) {
+        self.around().await;
+        for (x, y) in self.bands() {
+            self.go((x, y)).await;
+            let was = self.wall().top;
+            self.wheel(1).await;
+            self.still().await;
+            let (top, zoom) = (self.wall().top, self.view().zoom);
+            self.expect(top > was + 50.0 && zoom == 1.0, "at every side it scrolls", (x, y, was, top, zoom));
+            self.wheel(-1).await;
+            self.still().await;
+        }
+        let was = self.wall().top;
+        self.go(self.on_view(0.5, 0.5)).await;
+        self.wheel(-2).await;
+        self.still().await;
+        let (top, zoom) = (self.wall().top, self.view().zoom);
+        self.expect(top == was && zoom > 1.2, "over the picture it zooms", (was, top, zoom));
+    }
+
+    async fn clicks_around_the_picture_shuffle_nothing(&mut self) {
+        self.around().await;
+        for _ in 0..3 {
+            let (at, before) = (self.some_picture(), self.wall());
+            let inside = |w: &wall::Stand| w.places.iter().map(|p| p.is_some()).collect::<Vec<_>>();
+            self.click(self.on_picture(at)).await;
+            self.until(|t| t.app.on_view.borrow().as_ref().map(|e| e.name()) == Some(t.chosen())).await;
+            self.still().await;
+            let after = self.wall();
+            // (In a wide ring as in a narrow one, each is where it was among the others.)
+            let order = |w: &wall::Stand| {
+                let mut all: Vec<_> = w.places.iter().enumerate().filter_map(|(i, p)| Some((i, (*p)?))).collect();
+                all.sort_by(|a, b| (a.1.x + a.1.w * 0.5).total_cmp(&(b.1.x + b.1.w * 0.5)));
+                all.iter().filter(|(_, p)| p.y < 100.0 && p.h > 100.0).map(|(i, _)| *i).collect::<Vec<_>>()
+            };
+            let calm = order(&before) == order(&after) || order(&before).is_empty();
+            self.expect(self.app.wall.at() == Some(at) && inside(&after) == inside(&before), "chosen, and the same are around it", (at, self.app.wall.at()));
+            self.expect(calm && after.top == before.top, "in the same order, and nothing scrolled", (before.top, after.top));
+        }
+        let at = self.app.wall.at().unwrap();
+        let edge = self.app.view.edges()[2] as f64 + self.view().wall.0.0 - 30.0;
+        self.click(self.on_view(edge / SIZE.0 as f64, 0.5)).await;
+        let next = self.app.wall.at();
+        self.expect(next == Some(at + 1), "a click at the right side of the picture goes on", (at, next));
+    }
+
+    async fn a_narrow_window_has_the_list_under_the_picture(&mut self) {
+        self.around().await;
+        self.resize(560, 900).await;
+        let (wall, zoom) = (self.view().wall, self.view().zoom);
+        self.expect(wall.0.1 > 900.0 * view::SHARE && zoom == 1.0, "it is under it", (wall, zoom));
+        self.resize(SIZE.0 as i32, SIZE.1 as i32).await;
+        let wall = self.view().wall;
+        self.expect(wall.0.1 < 60.0, "and around it again with more room", wall);
+    }
+
     async fn home_shows_the_whole_picture_again(&mut self) {
         self.wheel(-3).await;
         self.hands.hold(CTRL | SHIFT);
@@ -697,15 +850,19 @@ impl Trial {
             frames.borrow_mut().push((clock.frame_time(), work.as_secs_f32() * 1e3));
         }));
         let mut results = inku_bench_stats::Results::default();
-        for (name, runs) in ["scroll", "zoom", "rearrange", "next"].into_iter().flat_map(|s| (1..=3).map(move |run| (s, run))) {
+        for (name, runs) in ["scroll", "around", "zoom", "rearrange", "next"].into_iter().flat_map(|s| (1..=3).map(move |run| (s, run))) {
             self.afresh().await;
             if name == "scroll" {
                 self.go(self.on_picture(self.some_picture())).await;
             }
+            if name == "around" {
+                self.around().await;
+                self.go(self.bands()[0]).await;
+            }
             frames.borrow_mut().clear();
             for i in 0..30 {
                 match name {
-                    "scroll" => self.hands.wheel(1),
+                    "scroll" | "around" => self.hands.wheel(1),
                     "zoom" => self.hands.wheel(if i % 16 < 8 { 1 } else { -1 }),
                     // (Standing still between the turns, it is laid out for the zoom.)
                     "rearrange" if i % 10 == 0 => self.wheel(if i % 20 == 0 { 6 } else { -6 }).await,
@@ -744,6 +901,7 @@ const H: u32 = 35;
 const M: u32 = 50;
 const D: u32 = 32;
 const Z: u32 = 44;
+const L: u32 = 38;
 const SHIFT: u32 = 1;
 const CTRL: u32 = 4;
 

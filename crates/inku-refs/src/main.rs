@@ -9,6 +9,7 @@
 //!                   at the window's sides it always zooms, no key needed
 //! Scroll .......... scroll wheel over the pictures below, or their bar
 //! Roll ............ Ctrl+Shift + scroll wheel (around the cursor)
+//! The list ........ L  (around the picture, or only under it; in a narrow window always under it)
 //! Drawn ........... D  (or the round check): the file is renamed (`pose_drawn.jpg`) and hidden, the next picture comes
 //! Undo ............ Ctrl+Z  (the last marks set or taken off, in this folder)
 //! Show drawn ...... Ctrl+D  (or the button): they are back, dimmed; take the mark off to restore one

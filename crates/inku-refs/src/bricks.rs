@@ -1,5 +1,6 @@
 //! Where each picture of the wall goes: whole, in its own shape, all about equally large and as large as there
 //! is room for, touching each other in rows as wide as the wall, in which wide pictures are stacked beside tall ones.
+//! Under the picture shown (`lay`), or some of them around it (`Ring`).
 
 /// The side of a square picture where there are too many for the wall: they are not made smaller, it scrolls.
 pub const LEAST: f32 = 132.0;
@@ -199,6 +200,175 @@ pub fn lay(shapes: &[f32], (width, height): (f32, f32), (were_rows, made): (&[us
     wall(shapes, width, LEAST * LEAST, were_rows)
 }
 
+/// About how many pictures are around the one shown at a time.
+const COMFORT: f32 = 20.0;
+/// The part of the height a square picture shown has with others around it, and how much wider the ring is at its sides
+/// than high above it, at most.
+const MIDDLE: f32 = 0.6;
+const SIDES: f32 = 1.6;
+
+/// The ring around the picture shown: as wide at the left as at the right, and as high above as below. It fits closely
+/// around any picture; its bands only get larger or smaller for another one, all that is in them with them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Frame {
+    page: (f32, f32),
+    /// How wide the ring may be.
+    most: f32,
+    /// A side's width / the picture's height, and the upper band's height / the ring's width.
+    side: f32,
+    top: f32,
+    /// The size of the place kept clear in it.
+    hole: (f32, f32),
+}
+
+impl Frame {
+    /// In the middle of a page, this far from its sides.
+    pub fn new(page: (f32, f32), beside: f32) -> Frame {
+        let most = page.0 - 2.0 * beside;
+        let high = page.1 * MIDDLE;
+        let top = (page.1 - high) * 0.5;
+        let wide = high.min(most * 0.5);
+        let side = ((most - wide) * 0.5).min(top * SIDES);
+        Frame { page, most, side: side / high, top: top / (wide + 2.0 * side), hole: (wide, high) }
+    }
+
+    /// The same around a place of this size.
+    pub fn around(self, hole: (f32, f32)) -> Frame {
+        Frame { hole, ..self }
+    }
+
+    /// How wide its sides are.
+    pub fn beside(&self) -> f32 {
+        self.side * self.hole.1
+    }
+
+    /// The most a picture of this size can be enlarged for it and the ring, with this gap between them, to be on the page.
+    pub fn zoom(&self, (w, h): (f64, f64), gap: f64) -> f64 {
+        let (side, top) = (self.side as f64, self.top as f64);
+        let wide = |w: f64, h: f64| w + 2.0 * side * h;
+        let by_width = (self.most as f64 - 2.0 * gap * wide(1.0, 1.0)) / wide(w, h);
+        let by_height = (self.page.1 as f64 - 2.0 * gap * (1.0 + 2.0 * top * wide(1.0, 1.0))) / (h + 2.0 * top * wide(w, h));
+        by_width.min(by_height)
+    }
+
+    fn centred(&self, w: f32, h: f32) -> Place {
+        Place { x: (self.page.0 - w) * 0.5, y: (self.page.1 - h) * 0.5, w, h }
+    }
+
+    /// The place kept clear.
+    pub fn hole(&self) -> Place {
+        self.centred(self.hole.0, self.hole.1)
+    }
+
+    /// The ring's outline.
+    pub fn bounds(&self) -> Place {
+        let wide = self.hole.0 + 2.0 * self.beside();
+        self.centred(wide, self.hole.1 + 2.0 * self.top * wide)
+    }
+
+    /// Above, right, below, left.
+    fn bands(&self) -> [Place; 4] {
+        let (all, hole, side) = (self.bounds(), self.hole(), self.beside());
+        let high = hole.y - all.y;
+        [
+            Place { h: high, ..all },
+            Place { x: hole.x + hole.w, y: hole.y, w: side, h: hole.h },
+            Place { y: hole.y + hole.h, h: high, ..all },
+            Place { x: all.x, y: hole.y, w: side, h: hole.h },
+        ]
+    }
+}
+
+/// The pictures around the one shown, one after another: from the upper left corner clockwise, back to it. Moved along
+/// by some, each goes on to where those before it were.
+#[derive(Default)]
+pub struct Ring {
+    /// For each picture its band, and its place there (0..1).
+    places: Vec<(usize, Place)>,
+    /// Every band is filled.
+    full: bool,
+}
+
+impl Ring {
+    /// Of the first of these pictures, as many as there is room for.
+    pub fn new(shapes: &[f32], page: Frame) -> Ring {
+        let bands = page.bands();
+        let area = bands.iter().map(|b| b.w * b.h).sum::<f32>() / COMFORT;
+        let mut ring = Ring { places: Vec::new(), full: true };
+        for (k, b) in bands.iter().enumerate() {
+            let (places, full) = band(&shapes[ring.places.len()..], b.w, b.h, area);
+            ring.full &= full;
+            ring.places.extend(places.into_iter().map(|p| {
+                let (x, y, w, h) = (p.x / b.w, p.y / b.h, p.w / b.w, p.h / b.h);
+                // (Below it goes to the left, and at the left up.)
+                (k, Place { x: if k == 2 { 1.0 - x - w } else { x }, y: if k == 3 { 1.0 - y - h } else { y }, w, h })
+            }));
+        }
+        ring
+    }
+
+    pub fn len(&self) -> usize {
+        self.places.len()
+    }
+
+    /// For each its band (0 above, then clockwise), and where it is on the page.
+    pub fn places(&self, frame: &Frame) -> impl Iterator<Item = (usize, Place)> {
+        let bands = frame.bands();
+        self.places.iter().map(move |(k, p)| (*k, Place { x: bands[*k].x + p.x * bands[*k].w, y: bands[*k].y + p.y * bands[*k].h, w: p.w * bands[*k].w, h: p.h * bands[*k].h }))
+    }
+
+    /// Which picture is the first of the last ring: that one is full, and ends with the last picture.
+    pub fn last(shapes: &[f32], page: Frame) -> usize {
+        let count = Ring::new(shapes, page).len();
+        if count >= shapes.len() {
+            return 0;
+        }
+        let from = shapes.len().saturating_sub(count + count / 2);
+        let ends = |from: &usize| {
+            let ring = Ring::new(&shapes[*from..], page);
+            (from + ring.len() == shapes.len()).then_some(ring.full)
+        };
+        let ends: Vec<(usize, bool)> = (from..shapes.len()).filter_map(|from| Some((from, ends(&from)?))).take(6).collect();
+        ends.iter().find(|e| e.1).or(ends.first()).map_or(0, |e| e.0)
+    }
+}
+
+/// The first of these pictures in a band of this size, each of about this area, filling it: a bit too high or too low (they
+/// are shown cropped a bit then). Or, if these are all and too few, as they are, in its middle (false).
+fn band(shapes: &[f32], w: f32, h: f32, area: f32) -> (Vec<Place>, bool) {
+    if shapes.is_empty() {
+        return (Vec::new(), false);
+    }
+    let usual = w * h / area;
+    let mut best: Option<(f32, Wall)> = None;
+    for k in 1..=shapes.len().min((usual * 1.7).ceil() as usize) {
+        let share = w * h / k as f32;
+        for more in [1.0, 1.25, 0.8] {
+            let all = wall(&shapes[..k], w, share * more, &[]);
+            let empty = 1.0 - all.places.iter().map(|p| p.w * p.h).sum::<f32>() / (w * all.height);
+            let off = (all.height / h).ln().abs();
+            let odd = all.places.iter().map(|p| (p.w * p.h / area).ln().abs()).fold(0.0, f32::max); // (the oddest in size)
+            let cost = 4.0 * off + odd + if empty > 0.01 || off > 0.35 { 100.0 } else { 0.0 };
+            if best.as_ref().is_none_or(|(least, _)| cost < *least) {
+                best = Some((cost, all));
+            }
+        }
+    }
+    let Some((cost, mut all)) = best else { return (Vec::new(), false) };
+    if cost < 100.0 {
+        let k = h / all.height;
+        all.places.iter_mut().for_each(|p| (p.y, p.h) = (p.y * k, p.h * k));
+        return (all.places, true);
+    }
+    let shapes = &shapes[..shapes.len().min(usual.ceil() as usize)];
+    let mut all = wall(shapes, w, area, &[]);
+    let k = (h / all.height).min(1.0);
+    let wide = all.places.iter().map(|p| p.x + p.w).fold(0.0, f32::max) - all.places.iter().map(|p| p.x).fold(w, f32::min);
+    let (x, y) = (all.places.iter().map(|p| p.x).fold(w, f32::min), (h - all.height * k) * 0.5);
+    all.places.iter_mut().for_each(|p| *p = Place { x: (p.x - x) * k + (w - wide * k) * 0.5, y: p.y * k + y, w: p.w * k, h: p.h * k });
+    (all.places, false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -248,6 +418,51 @@ mod tests {
         assert!(sides.len() > 3 && sides.iter().all(|s| s.0 == 0.0), "{sides:?}");
         // (The last one ends where its pictures do.)
         assert!(sides[..sides.len() - 1].iter().all(|s| (s.1 - 1372.0).abs() < 0.1), "{sides:?}");
+    }
+
+    #[test]
+    fn a_ring_fills_its_even_sides_and_only_those() {
+        for page in [(1188.0, 940.0), (1700.0, 1340.0), (820.0, 900.0)] {
+            let shapes = shapes(200);
+            let frame = Frame::new(page, 14.0);
+            for from in 0..60 {
+                let ring = Ring::new(&shapes[from..], frame);
+                assert!(ring.full && (12..=30).contains(&ring.len()), "{page:?} from {from}: {} pictures", ring.len());
+                for size in [(900.0, 900.0), (2000.0, 1000.0), (500.0, 1000.0)] {
+                    let k = frame.zoom(size, 14.0);
+                    let frame = frame.around(((size.0 * k) as f32 + 28.0, (size.1 * k) as f32 + 28.0));
+                    let (all, hole) = (frame.bounds(), frame.hole());
+                    assert!(all.w < page.0 - 27.9 && all.h < page.1 + 0.1 && (all.w > page.0 - 28.1 || all.h > page.1 - 0.1), "{all:?} is as large as there is room");
+                    let places: Vec<Place> = ring.places(&frame).map(|p| p.1).collect();
+                    let covered: f32 = places.iter().map(|p| p.w * p.h).sum();
+                    assert!((covered / (all.w * all.h - hole.w * hole.h) - 1.0).abs() < 0.02, "no gaps");
+                    for (i, p) in places.iter().enumerate() {
+                        let out = p.x + p.w < hole.x + 0.1 || p.x > hole.x + hole.w - 0.1 || p.y + p.h < hole.y + 0.1 || p.y > hole.y + hole.h - 0.1;
+                        assert!(out, "{p:?} is in {hole:?}");
+                        for q in &places[..i] {
+                            let apart = (p.x - q.x - q.w).max(q.x - p.x - p.w).max(p.y - q.y - q.h).max(q.y - p.y - p.h);
+                            assert!(apart > -0.1, "{p:?} is over {q:?}");
+                        }
+                    }
+                }
+                let off = |((_, p), s): ((usize, Place), &f32)| (p.w / p.h / s).ln().abs();
+                let worst = ring.places(&frame).zip(&shapes[from..]).map(off).fold(0.0, f32::max);
+                assert!(worst < 0.36, "{page:?} from {from}: {worst} is cropped much");
+            }
+        }
+    }
+
+    #[test]
+    fn a_ring_of_a_few_is_as_full_as_it_gets_and_the_last_one_ends_with_the_last() {
+        let frame = Frame::new((1188.0, 940.0), 14.0);
+        for count in [1, 2, 5, 9, 30, 70, 200] {
+            let shapes = shapes(count);
+            let from = Ring::last(&shapes, frame);
+            let ring = Ring::new(&shapes[from..], frame);
+            assert_eq!(from + ring.len(), count, "of {count}");
+            assert!(count < 30 || ring.full, "of {count}");
+            assert!(ring.places(&frame).all(|(_, p)| p.w > 40.0 && p.h > 40.0), "of {count}");
+        }
     }
 
     #[test]
