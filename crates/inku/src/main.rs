@@ -27,8 +27,9 @@
 //!                   the next Ctrl+S ask again. Ctrl+S during a save saves once more after it.
 //!                   Replacing a file only ever happens after a confirmation.
 //! Save as ......... Ctrl+Shift+S  (always the file dialog; Ctrl+S then saves to that folder)
-//! Open ............ Ctrl+E  (JPEG XL; a file saved here gets its layers back, any other
-//!                   JPEG XL image opens as one layer)
+//! Open ............ Ctrl+E  (JPEG XL; a file saved here gets its layers back. Any other
+//!                   picture, also PNG, JPEG, WebP, HEIC..., opens as one layer; saving is always JPEG XL,
+//!                   in a new file)
 //! New ............. Ctrl+N  (blank canvas; asks before discarding unsaved changes: Ctrl+S
 //!                   there saves first, Esc keeps the drawing)
 //! New, sized ...... Ctrl+Shift+N  (pick the canvas width and height; unsaved changes are
@@ -94,27 +95,20 @@ mod no_wheel;
 mod perf_hud;
 mod pointer_lock;
 mod slider;
-mod theme;
 mod thumb;
 mod transform;
 
 use gtk4 as gtk;
 use inku_backdrop as backdrop;
 use inku_settings as settings;
-use inku_diag::log;
+use inku_ui::theme;
 use gtk::{gio, glib, prelude::*};
 
 fn main() -> glib::ExitCode {
     // First: it sets GDK_DEBUG, before any thread or GTK exists.
-    app::pacing::prepare(bench::paces_itself());
-    if let Some(now) = glib::DateTime::now_local().ok().and_then(|d| d.format("%Y-%m-%d_%H-%M-%S").ok()) {
-        log::set_launch_time(now.to_string()); // names this run's log
-    }
+    inku_ui::pacing::prepare(bench::paces_itself());
     let profile = if cfg!(debug_assertions) { "debug" } else { "release" };
-    log::set_build(format!("{}, commit {}, {profile}", env!("CARGO_PKG_VERSION"), env!("INKU_GIT")));
-    log::install_panic_hook();
-    app::install_glib_capture(); // GTK / GDK / GSK / GLib warnings and criticals
-    log::install_rust_log_capture(); // wgpu / naga / Vulkan driver warnings and errors
+    inku_ui::start::start(format!("{}, commit {}, {profile}", env!("CARGO_PKG_VERSION"), env!("INKU_GIT")));
     // INKU_BENCH_COMPARE=[base,]new: compare benchmark results and quit (no window).
     if let Some(code) = bench::compare_from_env() {
         return code;

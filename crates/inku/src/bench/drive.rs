@@ -77,7 +77,7 @@ pub(super) fn bench_images() -> &'static [std::path::PathBuf] {
         let Some(p) = std::env::var_os("INKU_BENCH_IMAGE").filter(|v| !v.is_empty()).map(std::path::PathBuf::from) else { return Vec::new() };
         let mut list: Vec<_> = if p.is_dir() {
             std::fs::read_dir(&p)
-                .map(|d| d.filter_map(|e| Some(e.ok()?.path())).filter(|f| f.extension().is_some_and(|x| ["jxl", "png", "jpg", "jpeg", "webp"].contains(&x.to_ascii_lowercase().to_str().unwrap_or("")))).collect())
+                .map(|d| d.filter_map(|e| Some(e.ok()?.path())).filter(|f| inku_picture::is_picture(f)).collect())
                 .unwrap_or_default()
         } else {
             vec![p.clone()]
@@ -89,26 +89,6 @@ pub(super) fn bench_images() -> &'static [std::path::PathBuf] {
         }
         list
     })
-}
-
-/// One picture as a drawing (JPEG XL through the app's own open, anything else through GDK).
-pub(super) fn image_drawing(path: &std::path::Path) -> Result<inku_doc::StackData, String> {
-    if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("jxl")) {
-        return inku_file::load_jxl(path).map(|l| l.data);
-    }
-    let tex = gdk::Texture::from_filename(path).map_err(|e| e.to_string())?;
-    let (w, h) = (tex.width(), tex.height());
-    let mut dl = gdk::TextureDownloader::new(&tex);
-    dl.set_format(gdk::MemoryFormat::R8g8b8a8);
-    let (bytes, stride) = dl.download_bytes();
-    let row = w as usize * 4;
-    let mut px = Vec::with_capacity(row * h as usize);
-    for y in 0..h as usize {
-        px.extend_from_slice(&bytes[y * stride..y * stride + row]);
-    }
-    let name = path.file_stem().map_or("Picture".into(), |s| s.to_string_lossy().into_owned());
-    let layer = inku_doc::LayerData { name, visible: true, locked: false, opacity: 1.0, pixels: inku_doc::data_from_pixels(w, h, 4, &px) };
-    Ok(inku_doc::StackData { w, h, layers: vec![layer], active: 0 })
 }
 
 /// `INKU_BENCH_STRETCH`: scenarios run this many times longer (for slow verification runs).
@@ -299,7 +279,7 @@ impl Run {
             self.seeded = None;
             let path = &images[self.image_no % images.len()];
             self.image_no += 1;
-            match image_drawing(path) {
+            match inku_picture::load_drawing(path, &Default::default()).map(|l| l.data) {
                 Ok(data) => canvas.replace(data),
                 Err(e) => {
                     eprintln!("inku bench: cannot open {}: {e}", path.display());
@@ -415,7 +395,7 @@ impl Run {
                 } else {
                     let path = &images[self.image_no % images.len()];
                     self.image_no += 1;
-                    image_drawing(path).unwrap_or_else(|e| {
+                    inku_picture::load_drawing(path, &Default::default()).map(|l| l.data).unwrap_or_else(|e| {
                         eprintln!("inku bench: cannot open {}: {e}", path.display());
                         std::process::exit(2);
                     })

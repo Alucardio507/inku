@@ -10,4 +10,7 @@ pub mod pixel_buffer;
 pub mod color_math;
 pub mod compute;
 pub mod view;
+pub mod looking;
+#[cfg(feature = "testing")]
+pub mod testing;
 pub mod calc;

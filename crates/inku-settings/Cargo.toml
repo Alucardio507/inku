@@ -11,5 +11,8 @@ inku-file = { path = "../inku-file" }
 inku-diag = { path = "../inku-diag" }
 glib.workspace = true
 
+[dev-dependencies]
+inku-core = { path = "../inku-core", features = ["testing"] }
+
 [lints]
 workspace = true

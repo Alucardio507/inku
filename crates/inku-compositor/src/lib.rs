@@ -53,7 +53,7 @@
 //! `atlas` (tile slots, uploads, readback), `frame` (compositing a frame), `reduce` (GPU-to-GPU
 //! work on resident tiles), `merge` (the layers of a tile position stacked into one picture),
 //! `flat` (a layer as one flat picture, for the effects), `selection` (the selection overlay
-//! shader).
+//! shader), `pictures` (the references window's wall of pictures).
 
 use inku_gpu::GpuContext;
 use inku_gpu::util::{sampler_entry, storage_entry, texture_entry, uniform_entry};
@@ -74,6 +74,7 @@ mod merge;
 mod flat;
 mod frame;
 mod selection;
+mod pictures;
 #[cfg(test)]
 mod tests;
 #[cfg(any(test, feature = "testing"))]
@@ -81,7 +82,21 @@ pub mod testing;
 
 pub use self::{atlas::*, frame::*, reduce::*, target::*};
 pub use self::merge::{MergeJob, MergeLayer, MergeSource};
+pub use self::pictures::{PictureDraw, PictureFrame, PictureLevel, PictureMark, PictureSlot, Pictures, PICTURE_SIDES};
 pub use self::selection::{Band, Coverage, EDGE_BINS, EdgeDraw, Overlay, PulseDraw, SelectionOverlay};
+
+/// The device and the display whose GTK can show its images, unless that is switched off.
+fn shared_device() -> Result<(Arc<GpuContext>, gdk::Display), String> {
+    if matches!(std::env::var("INKU_GPU_CANVAS").as_deref(), Ok("0") | Ok("off") | Ok("false")) {
+        return Err("switched off by INKU_GPU_CANVAS".into());
+    }
+    let context = inku_gpu::shared_context().ok_or("no GPU device")?;
+    let display = gdk::Display::default().ok_or("no display")?;
+    if !display.dmabuf_formats().contains(DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR) {
+        return Err("GTK cannot import linear RGBA dmabufs on this display".into());
+    }
+    Ok((context, display))
+}
 
 // ---- the compositor ---------------------------------------------------------------------------
 
@@ -195,14 +210,7 @@ impl GpuCanvas {
     }
 
     fn try_new() -> Result<GpuCanvas, String> {
-        if matches!(std::env::var("INKU_GPU_CANVAS").as_deref(), Ok("0") | Ok("off") | Ok("false")) {
-            return Err("switched off by INKU_GPU_CANVAS".into());
-        }
-        let context = inku_gpu::shared_context().ok_or("no GPU device")?;
-        let display = gdk::Display::default().ok_or("no display")?;
-        if !display.dmabuf_formats().contains(DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR) {
-            return Err("GTK cannot import linear RGBA dmabufs on this display".into());
-        }
+        let (context, display) = shared_device()?;
         let device = &context.device;
         // Probe: one small exportable image must work before anything is switched over.
         let probe = create_target(device, 64, 64, SharedFormat::RGBA8).map_err(|e| format!("the Vulkan device cannot export a dmabuf image: {e}"))?;

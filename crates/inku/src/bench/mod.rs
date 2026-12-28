@@ -74,7 +74,7 @@
 //!     perfect run is 4.17 ms every frame; "on time" counts frames under 1.5 refresh intervals,
 //!     "missed" frames over 2 (at least one vblank skipped).
 //!   * presented interval: the same from the compositor's presentation feedback, when GDK has it
-//!     (what actually reached the screen). When inku paces the frames (`app::pacing`, the
+//!     (what actually reached the screen). When inku paces the frames (`inku_ui::pacing`, the
 //!     default; `INKU_FREE_FRAMES=0` leaves it to the compositor), frame intervals are on the
 //!     monotonic clock, presentations come from inku's own feedback, and a `shown` line adds the
 //!     refreshes a second with a new frame and the frames replaced before they were shown.
@@ -132,7 +132,7 @@ struct Samples {
     /// Worker time of each effect preview (the effect alone, not showing it).
     effect_ms: Vec<f32>,
     presented_ms: Vec<f32>,
-    /// When inku paces the frames (`app::pacing`): refreshes a second that showed a new frame,
+    /// When inku paces the frames (`inku_ui::pacing`): refreshes a second that showed a new frame,
     /// and the frames replaced before they were shown.
     shown_fps: Option<f32>,
     discarded: u64,
@@ -277,7 +277,7 @@ fn now_ms() -> u64 {
 
 /// Whether a benchmark check failed (main exits 1).
 /// Whether this run paces its own frames (capped or uncapped): the display's pacing stays
-/// GTK's (`app::pacing`).
+/// GTK's (`inku_ui::pacing`).
 pub fn paces_itself() -> bool {
     requested().is_some() && (env::uncapped() || env::cap_hz().is_some())
 }
@@ -497,7 +497,7 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
                 } else if let Some(hz) = cap_hz() {
                     format!("paced at {hz:.0} Hz (INKU_BENCH_HZ: offscreen, never presented; screenshots, UI and file I/O at the display refresh)")
                 } else {
-                    if crate::app::pacing::free() {
+                    if inku_ui::pacing::free() {
                     "at the display refresh, paced by inku (GDK no-vsync)".to_string()
                 } else {
                     "at the display refresh, paced by the compositor".to_string()
@@ -532,7 +532,7 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
                 }
                 let Some(started) = r.started else { return };
                 let now = match r.frame_begin_us {
-                    Some(us) if crate::app::pacing::free() => us,
+                    Some(us) if inku_ui::pacing::free() => us,
                     _ => clock.frame_time(),
                 };
                 if let Some(prev) = r.last_paint {
@@ -543,9 +543,9 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
                         r.samples.frame_ms.push(ms);
                         let snapshot = frames.last_draw_ms() as f32;
                         r.samples.snapshot_ms.push(snapshot);
-                        // (Not the wait for the next refresh: `app::pacing` ran first.)
+                        // (Not the wait for the next refresh: `inku_ui::pacing` ran first.)
                         let end = std::time::Instant::now();
-                        let end = end.checked_sub(crate::app::pacing::last_wait()).unwrap_or(end);
+                        let end = end.checked_sub(inku_ui::pacing::last_wait()).unwrap_or(end);
                         let mut rec = FrameRec { t: ((now - started) as f64 / 1e6) as f32, frame: ms, cpu: f32::NAN, before: f32::NAN, canvas: snapshot, after: f32::NAN, input: f32::NAN };
                         if let (Some(begin), Some((draw_start, draw_end))) = (r.frame_begin, frames.last_draw_span()) {
                             let ms = |d: std::time::Duration| d.as_secs_f32() * 1000.0;
@@ -581,7 +581,7 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
             let mut r = run.borrow_mut();
             let Some(sc) = r.scenario() else { return glib::ControlFlow::Break };
             if r.started.is_none() {
-                let _ = crate::app::pacing::take_discarded(&r.window); // (counted per scenario)
+                let _ = inku_ui::pacing::take_discarded(&r.window); // (counted per scenario)
             }
             let started = *r.started.get_or_insert(now);
             let mut t = (now - started) as f64 / 1e6;

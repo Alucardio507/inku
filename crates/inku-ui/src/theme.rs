@@ -8,37 +8,37 @@
 //! ground its opposite, so that text on them reads better, not worse. Text that matters less is `dim`, a solid colour
 //! that still reads: never make text faint with an opacity. A window without the focus looks the same (`keep_colours`). Without the living background: dark grey and blue.
 
-use crate::backdrop::{Source, linear_of, oklab, srgb_of};
+use inku_core::color_math::{oklab_to_lin as linear_of, oklab_to_srgb as srgb_of, oklab_u8 as oklab, Source};
 use gtk4 as gtk;
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 use std::cell::{Cell, RefCell};
 
 type Lab = [f32; 3];
-pub(crate) type Rgb = (f32, f32, f32);
+pub type Rgb = (f32, f32, f32);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Theme {
-    pub(crate) ground: Rgb,
-    pub(crate) text: Rgb,
+pub struct Theme {
+    pub ground: Rgb,
+    pub text: Rgb,
     /// Text that matters less.
-    pub(crate) dim: Rgb,
+    pub dim: Rgb,
     /// What buttons, fields and tracks are filled with, see-through.
-    pub(crate) well: Rgb,
+    pub well: Rgb,
     /// What a slider is filled with, and its knob.
-    pub(crate) accent: Rgb,
-    pub(crate) knob: Rgb,
+    pub accent: Rgb,
+    pub knob: Rgb,
     /// What is chosen or switched on, and what is written on it.
-    pub(crate) chosen: Rgb,
-    pub(crate) on_chosen: Rgb,
-    pub(crate) good: Rgb,
-    pub(crate) caution: Rgb,
-    pub(crate) danger: Rgb,
+    pub chosen: Rgb,
+    pub on_chosen: Rgb,
+    pub good: Rgb,
+    pub caution: Rgb,
+    pub danger: Rgb,
     /// The words undo and redo: always a warm colour and a blue one, told apart at a glance.
-    pub(crate) undo: Rgb,
-    pub(crate) redo: Rgb,
+    pub undo: Rgb,
+    pub redo: Rgb,
     /// For what is lit over the drawing itself, among white and black lines: always a colour.
-    pub(crate) lit: Rgb,
+    pub lit: Rgb,
 }
 
 const fn hex8(c: u32) -> Rgb {
@@ -196,16 +196,16 @@ impl Theme {
 }
 
 /// `#rrggbb`, for Pango markup and CSS.
-pub(crate) fn hex((r, g, b): Rgb) -> String {
+pub fn hex((r, g, b): Rgb) -> String {
     let c = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     format!("#{:02x}{:02x}{:02x}", c(r), c(g), c(b))
 }
 
-pub(crate) fn rgba((r, g, b): Rgb, a: f32) -> gdk::RGBA {
+pub fn rgba((r, g, b): Rgb, a: f32) -> gdk::RGBA {
     gdk::RGBA::new(r, g, b, a)
 }
 
-pub(crate) fn set_source(cr: &gtk::cairo::Context, (r, g, b): Rgb, a: f64) {
+pub fn set_source(cr: &gtk::cairo::Context, (r, g, b): Rgb, a: f64) {
     cr.set_source_rgba(r as f64, g as f64, b as f64, a);
 }
 
@@ -233,12 +233,12 @@ thread_local! {
     static DRAWN: RefCell<Vec<glib::WeakRef<gtk::Widget>>> = const { RefCell::new(Vec::new()) };
 }
 
-pub(crate) fn now() -> Theme {
+pub fn now() -> Theme {
     NOW.get()
 }
 
 /// `widget` is drawn by hand with these colours: again whenever they change.
-pub(crate) fn redraw_with(widget: &impl IsA<gtk::Widget>) {
+pub fn redraw_with(widget: &impl IsA<gtk::Widget>) {
     DRAWN.with_borrow_mut(|all| {
         all.retain(|w| w.upgrade().is_some());
         all.push(widget.upcast_ref().downgrade());
@@ -246,7 +246,7 @@ pub(crate) fn redraw_with(widget: &impl IsA<gtk::Widget>) {
 }
 
 /// The rules for every plain widget, and the colours. Before any other stylesheet of the app.
-pub(crate) fn install() {
+pub fn install() {
     let Some(display) = gdk::Display::default() else { return };
     let rules = gtk::CssProvider::new();
     rules.load_from_string(include_str!("theme.css"));
@@ -287,8 +287,8 @@ fn keep_colours(window: &gtk::Window) {
 }
 
 /// Called every frame of the display (outside of drawing): go on towards the background's colours.
-/// `busy`: a stroke or another gesture is running, which nothing here may hold up.
-pub(crate) fn follow(now_us: i64, background: Option<Source>, busy: bool) {
+/// `busy`: a stroke or another gesture is running, which nothing here may hold up. `watched`: the tuning window is open.
+pub fn follow(now_us: i64, background: Option<Source>, busy: bool, watched: bool) {
     let changed = SHOWN.with_borrow_mut(|shown| {
         let shown = shown.as_mut()?;
         let dt = ((now_us - shown.last_us) as f32 / 1e6).clamp(0.0, 0.1);
@@ -296,7 +296,7 @@ pub(crate) fn follow(now_us: i64, background: Option<Source>, busy: bool) {
         if busy || (shown.from == background && shown.applied_us == i64::MAX) {
             return None;
         }
-        if let (Some(from), Some(goal), true) = (shown.from, background, crate::backdrop::tune::watched()) {
+        if let (Some(from), Some(goal), true) = (shown.from, background, watched) {
             let far = [(from.ground, goal.ground), (from.inks[0], goal.inks[0])].into_iter().any(|(a, b)| apart(a, b) > STEP_SEEN);
             if !far || (0..STEP_US).contains(&(now_us - shown.stepped_us)) {
                 return None;

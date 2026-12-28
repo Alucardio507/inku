@@ -1,0 +1,22 @@
+/* Only what the references window has of its own: colours and plain widgets are `inku_ui::theme`'s. */
+/* Drawn: a round check floating over the picture's corner; green once it is. */
+button.drawn {
+    min-width: 44px;
+    min-height: 44px;
+    margin: 44px 14px 14px;
+    padding: 0;
+    border-radius: 999px;
+    border: 2px solid alpha(@inku_text, 0.45);
+    background-color: @inku_ground;
+    color: alpha(@inku_text, 0.90);
+    box-shadow: 0 4px 14px alpha(black, 0.35);
+    -gtk-icon-size: 20px;
+}
+button.drawn:hover { color: @inku_good; border-color: @inku_good; background-color: @inku_ground; }
+button.drawn:checked { color: @inku_ground; background-color: @inku_good; }
+.message { color: @inku_dim; }
+/* In the see-through title bar: a halo as the title's instead of a ground. */
+.ink-winbar button.text-button {
+    text-shadow: 0 0 2px @inku_ground, 0 0 3px @inku_ground, 0 0 5px @inku_ground;
+}
+.ink-winbar button.text-button:not(:hover):not(:checked):not(:active) { background-color: transparent; }

@@ -111,13 +111,6 @@ struct Uniforms {
     sound: sound::Heard,
 }
 
-/// What the background is made of (OKLab): its ground, the ink for all that is set, and a second one for `lit` where the first has no colour.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Source {
-    pub ground: [f32; 3],
-    pub inks: [[f32; 3]; 2],
-}
-
 /// Where the canvas is on screen, for its glow.
 pub struct Placement {
     /// Widget size (logical px).
@@ -927,12 +920,7 @@ fn unit(x: f64) -> f64 {
     (h >> 11) as f64 / (1u64 << 53) as f64
 }
 
-pub use inku_core::color_math::{oklab_to_lin as linear_of, oklab_u8 as oklab};
-
-/// OKLab -> sRGB-encoded 0..1 (clamped).
-pub fn srgb_of(lab: [f32; 3]) -> [f32; 3] {
-    linear_of(lab).map(|c| inku_core::color_math::linear_to_srgb_f32(c.clamp(0.0, 1.0)))
-}
+pub use inku_core::color_math::{oklab_to_lin as linear_of, oklab_to_srgb as srgb_of, oklab_u8 as oklab, Source};
 
 /// The drawing's main colours (OKLab) and the share of the canvas each covers.
 struct Palette {

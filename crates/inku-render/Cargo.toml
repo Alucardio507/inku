@@ -1,6 +1,6 @@
 [package]
 name = "inku-render"
-description = "The tile cache between the document and the screen: which tiles and zoom levels each frame wants, built off the main thread, kept on the GPU canvas or as GDK textures"
+description = "From a document to the screen: the tile cache (which tiles and zoom levels each frame wants, built off the main thread, kept on the GPU canvas or as GDK textures) and the scene drawn from it through a camera, for inku's canvas and any window that shows a picture"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true

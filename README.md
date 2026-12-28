@@ -35,7 +35,7 @@ In your `/etc/nixos/flake.nix`, add the input and the package:
 }
 ```
 
-Then run `sudo nixos-rebuild switch`. inku shows up in your app launcher.
+Then run `sudo nixos-rebuild switch`. inku and its references window (`inku-refs`: a folder of pictures to draw from, beside the canvas) show up in your app launcher.
 
 For Home Manager, put the same package in `home.packages` instead.
 
@@ -61,7 +61,7 @@ nix profile upgrade --all      # later, to update
 | --- | --- |
 | `default` | The latest release, downloaded (from source if there is no release yet) |
 | `source` | The same app compiled on your machine |
-| `unwrapped` | The bare binary. This is what the release workflow builds |
+| `unwrapped` | The bare binaries. This is what the release workflow builds |
 
 ## Releasing
 

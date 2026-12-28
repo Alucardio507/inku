@@ -186,7 +186,7 @@ impl State {
         use inku_compositor::{Affine, Band, Coverage, Overlay};
         let v = self.view;
         let (cw, ch) = (self.doc.width(), self.doc.height());
-        let (ww, wh) = (self.last_size.0 as f32, self.last_size.1 as f32);
+        let (ww, wh) = (self.framing.size.0 as f32, self.framing.size.1 as f32);
         if ww <= 0.0 || wh <= 0.0 {
             return false;
         }
@@ -194,7 +194,7 @@ impl State {
         let glow = self.hint_glow();
         let glow_colours = self.hint_colours();
         let edge = self.edge_draw();
-        let Some(overlay) = self.tile_cache.gpu_selection_overlay() else { return false };
+        let Some(overlay) = self.scene.tiles.gpu_selection_overlay() else { return false };
         // Coverage, one byte per pixel (halved until the device takes it), filled from a
         // selection's runs, rows on all cores.
         let upload = |overlay: &mut inku_compositor::SelectionOverlay, key: u64, sel: &inku_doc::select::Selection, w: i32, h: i32| {
@@ -346,7 +346,7 @@ impl State {
                 true
             }
             None => {
-                self.tile_cache.gpu_drop_selection_overlay();
+                self.scene.tiles.gpu_drop_selection_overlay();
                 false
             }
         }
@@ -365,7 +365,7 @@ impl State {
         // the selection that is on screen is drawn (and nothing if none is), so no node is
         // ever empty, huge or off-screen.
         let (bx0, by0, bx1, by1) = cache.bounds;
-        let (ww, wh) = (self.last_size.0 as f64, self.last_size.1 as f64);
+        let (ww, wh) = (self.framing.size.0 as f64, self.framing.size.1 as f64);
         let (mut ax, mut ay, mut cx, mut cy) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
         for (sx, sy) in [(0.0, 0.0), (ww, 0.0), (0.0, wh), (ww, wh)] {
             let (x, y) = v.to_canvas(sx, sy); // the window's corners: a rotated box once rolled

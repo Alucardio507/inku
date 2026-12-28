@@ -4,6 +4,7 @@
 #   scripts/dev.sh check [crate..]   clippy, AGENTS.md and the tests (all crates, or only those named)
 #        --strict                    a test that had to skip (no GPU, no display) counts as failed
 #   scripts/dev.sh try [secs] [K=V..] [key:F12 | key:ctrl+z | text:words ..]   the app itself, out of sight, with settings and a cache of its own:
+#                                    (`app:inku-refs open:folder`: the references window, on a folder)
 #                                    a picture of its window (target/try/window.png) and its log
 #   scripts/dev.sh report [n]        the newest problem report the user saved (n: the nth newest)
 #   scripts/dev.sh log [n]           the newest log of the user's own runs (n: the nth newest)
@@ -78,10 +79,12 @@ check() {
 }
 
 try() {
-  local secs=6 home=$PWD/target/try grim a envs=() keys=()
+  local secs=6 home=$PWD/target/try program=inku grim a envs=() keys=() open=()
   for a in "$@"; do
     case $a in
       key:* | text:*) keys+=("$a") ;;
+      app:*) program=${a#app:} ;;
+      open:*) open+=("$(realpath "${a#open:}")") ;;
       *=*) envs+=("$a") ;;
       *[!0-9]* | '') usage ;;
       *) secs=$a ;;
@@ -93,7 +96,7 @@ try() {
   . scripts/headless.sh
   headless_start 60 || exit 1
   env "${headless_env[@]}" GDK_BACKEND=wayland XDG_CONFIG_HOME="$home/config" XDG_CACHE_HOME="$home/cache" XDG_DATA_HOME="$home/data" \
-    "${envs[@]}" target/debug/inku >"$home/output.txt" 2>&1 &
+    "${envs[@]}" "target/debug/$program" "${open[@]}" >"$home/output.txt" 2>&1 &
   local app=$! code
   if [ ${#keys[@]} -gt 0 ]; then
     local wtype mods m

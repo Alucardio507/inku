@@ -224,7 +224,7 @@ impl State {
         self.after_canvas_resize();
         self.update_hover();
         let (w, h) = (x1 - x0, y1 - y0);
-        self.say(&format!("Canvas {w} × {h} ({})", ratio_words(w, h)));
+        self.notice.say(&format!("Canvas {w} × {h} ({})", ratio_words(w, h)));
         true
     }
 
@@ -239,8 +239,8 @@ impl State {
         let (lx, ly) = self.view.lin(dx as f64, dy as f64);
         let (ox, oy) = (self.view.ox - lx, self.view.oy - ly);
         self.view.set_offset(ox, oy);
-        self.fit = false;
-        self.tile_cache.clear();
+        self.framing.fitted = false;
+        self.scene.tiles.clear();
         self.sel_cache = None;
         self.pulses.clear();
         self.edges.clear();

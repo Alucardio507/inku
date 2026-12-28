@@ -24,7 +24,7 @@ jobs:
 
       - name: Pack
         run: |
-          mkdir inku && cp result/bin/inku inku/
+          mkdir inku && cp result/bin/inku result/bin/inku-refs inku/
           tar -czf inku-x86_64-linux.tar.gz inku
           echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
           echo "HASH=$(nix hash file --sri inku-x86_64-linux.tar.gz)" >> "$GITHUB_ENV"

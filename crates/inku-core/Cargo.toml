@@ -9,5 +9,8 @@ publish.workspace = true
 rayon.workspace = true
 libc.workspace = true
 
+[features]
+testing = []
+
 [lints]
 workspace = true

@@ -25,10 +25,9 @@ mod gpu_lost;
 mod report;
 mod size_card;
 mod window;
-pub(crate) mod pacing;
 
 use self::{ask::*, file_status::*, files::*, gpu_lost::*, report::*, size_card::*, window::*};
-pub(crate) use self::window::refresh_hz;
+pub(crate) use inku_ui::window::refresh_hz;
 
 /// No input for this long and the clock stops: thinking counts, walking away does not.
 const IDLE_AFTER: Duration = Duration::from_secs(60);
@@ -83,19 +82,9 @@ impl App {
         let perf = self.perf_text.borrow();
         let perf = if self.performance_in_title.get() && !perf.is_empty() { format!("{SEP}{perf}") } else { String::new() };
         let (cw, ch) = self.canvas.canvas_size();
-        // 100% = the whole canvas just fits the window.
-        let zoom = self.canvas.zoom_percent().map_or(String::new(), |p| {
-            if p >= 10.0 { format!(" {p:.0}%") } else { format!(" {p:.1}%") }
-        });
-        let north = north_arrow(self.canvas.view_angle(), self.canvas.mirrored());
-        let mirror = match self.canvas.mirrored() {
-            (false, false) => "",
-            (true, false) => " ↔",
-            (false, true) => " ↕",
-            (true, true) => " ↔↕",
-        };
+        let view = self.canvas.view_readout();
         let layer = self.canvas.active_layer_name().map_or(String::new(), |n| format!("{SEP}{n}"));
-        let shown = format!("{dirty}{name}{tool}{layer}{SEP}{cw}×{ch}{SEP}{north}{zoom}{mirror}{SEP}{spent}{perf}");
+        let shown = format!("{dirty}{name}{tool}{layer}{SEP}{cw}×{ch}{SEP}{view}{SEP}{spent}{perf}");
         let app_name = if self.show_version_in_title.get() {
             format!("inku v{}", env!("CARGO_PKG_VERSION"))
         } else {
@@ -142,11 +131,17 @@ impl App {
         }
     }
 
+    /// The file chooser: to save under `initial_name`, always JPEG XL, or (None) to open any picture inku reads.
     fn dialog(&self, title: &str, initial_name: Option<&str>) -> gtk::FileDialog {
         let filter = gtk::FileFilter::new();
-        filter.set_name(Some("JPEG XL image (*.jxl)"));
-        filter.add_suffix("jxl");
-        filter.add_mime_type("image/jxl");
+        if initial_name.is_some() {
+            filter.set_name(Some("JPEG XL image (*.jxl)"));
+            filter.add_suffix("jxl");
+            filter.add_mime_type("image/jxl");
+        } else {
+            filter.set_name(Some("Drawings and pictures"));
+            inku_picture::ENDINGS.iter().for_each(|e| filter.add_suffix(e));
+        }
         let filters = gio::ListStore::new::<gtk::FileFilter>();
         filters.append(&filter);
         let d = gtk::FileDialog::builder()
@@ -225,37 +220,9 @@ pub(crate) fn build_ui(gtk_app: &gtk::Application) {
     let dock = Dock::new(&canvas); // the canvas, with the tool dock over its edge
 
     // ---- window chrome without a title bar ----
-    // The canvas fills the whole window. A zero-height widget stands in as the titlebar: GTK
-    // still draws its client-side border and shadow and keeps the resize edges, but there is no
-    // bar. A `WindowHandle` across the whole top edge, as tall as a title bar would be, gives
-    // dragging, double-click to maximise and the window menu exactly where a title bar would
-    // have them. In it: the window's title and data, centred and in full, without a
-    // background, and the minimise / maximise / close buttons (which follow the desktop's
-    // button layout) at the right.
+    // The canvas fills the whole window; the strip lies over its top edge.
     let title_label = gtk::Label::new(None);
-    title_label.add_css_class("ink-wintitle");
-    // Long drawing names and status text must never push the system window buttons off-screen.
-    // Ellipsize the in-window copy; the full title remains available in the task switcher/title.
-    title_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    title_label.set_width_chars(1); // small minimum so WindowControls always keep their space
-    title_label.set_max_width_chars(64);
-    title_label.set_hexpand(true);
-    title_label.set_halign(gtk::Align::Fill);
-    title_label.set_xalign(0.5);
-    let controls = gtk::WindowControls::new(gtk::PackType::End);
-    controls.set_hexpand(false);
-    controls.set_halign(gtk::Align::End);
-    let strip = gtk::CenterBox::new();
-    strip.set_hexpand(true);
-    strip.set_center_widget(Some(&title_label));
-    strip.set_end_widget(Some(&controls));
-    let handle = gtk::WindowHandle::new();
-    handle.add_css_class("ink-winbar");
-    handle.set_child(Some(&strip));
-    handle.set_height_request(TITLEBAR_HEIGHT);
-    handle.set_halign(gtk::Align::Fill);
-    handle.set_valign(gtk::Align::Start);
-    fade_on_hover(handle.upcast_ref());
+    let handle = inku_ui::window::title_bar(&title_label, None);
     let root = gtk::Overlay::new();
     root.set_child(Some(dock.widget()));
     root.add_overlay(&handle);
@@ -279,14 +246,7 @@ pub(crate) fn build_ui(gtk_app: &gtk::Application) {
     if bench::requested().is_some() {
         bench::lock_input(&window); // first, before any other controller of the window
     }
-    window.set_titlebar(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0)));
-    window.set_overflow(gtk::Overflow::Hidden); // the content follows the window's rounded corners
-    round_bottom_corners(&window);
-    // Fullscreen is all canvas.
-    {
-        let handle = handle.clone();
-        window.connect_fullscreened_notify(move |w| handle.set_visible(!w.is_fullscreen()));
-    }
+    inku_ui::window::dress(&window, &handle);
 
     let app = Rc::new(App {
         window: window.clone(),
@@ -329,7 +289,7 @@ pub(crate) fn build_ui(gtk_app: &gtk::Application) {
     wire_keyboard(&app);
     focus_on_hover(&app);
     wire_closing(&app);
-    pacing::attach(&window);
+    inku_ui::pacing::attach(&window);
     // (in this order: handlers of one signal run in the order they were connected)
     window.present();
     canvas.grab_focus();
@@ -492,7 +452,7 @@ fn wire_keyboard(app: &Rc<App>) {
                 gdk::Key::bracketright => app.canvas.nudge_brush(true),
                 gdk::Key::F11 => {
                     if !f11_held.replace(true) {
-                        toggle_fullscreen(&app.window);
+                        inku_ui::window::toggle_fullscreen(&app.window);
                     }
                 }
                 // Space with any modifier: Ctrl+Space then a drag zooms, Shift+Space rolls,
@@ -835,33 +795,4 @@ fn time_the_rest() {
     }
     // SAFETY: the default context, before its loop polls again; `poll` keeps `g_poll`'s contract.
     unsafe { ffi::g_main_context_set_poll_func(ffi::g_main_context_default(), Some(poll)) };
-}
-
-/// Send GTK / GDK / GSK / GLib warnings and criticals (the `Gsk-WARNING: Clipping is broken`
-/// kind, which otherwise only appear on the terminal) into the log. The first of each kind is echoed to
-/// stderr. Installed once at startup. (The writer, not a log handler: GTK's own messages are
-/// structured ones, which no handler sees.)
-pub(crate) fn install_glib_capture() {
-    use gtk4::glib::{LogField, LogLevel, LogWriterOutput};
-    use inku_diag::log::{self, Level};
-    gtk4::glib::log_set_writer_func(|level, fields: &[LogField<'_>]| {
-        let field = |key: &str| fields.iter().find(|f| f.key() == key).and_then(|f| f.value_str()).unwrap_or("");
-        let (domain, message) = (field("GLIB_DOMAIN"), field("MESSAGE"));
-        let (label, kind) = match level {
-            LogLevel::Error => ("ERROR", Some(Level::Error)),
-            LogLevel::Critical => ("CRITICAL", Some(Level::Error)),
-            // (GDK's own bookkeeping of when a frame was shown, off by one at a popover: nothing is wrong.)
-            LogLevel::Warning if message.contains("gdk_frame_timings_") => ("WARNING", Some(Level::Info)),
-            LogLevel::Warning => ("WARNING", Some(Level::Warn)),
-            _ => ("Message", None),
-        };
-        let print = match kind {
-            Some(kind) => log::record(kind, format!("{domain}: {message}")), // (a repeat is only counted)
-            None => std::env::var_os("G_MESSAGES_DEBUG").is_some(),
-        };
-        if print {
-            eprintln!("{domain}-{label}: {message}");
-        }
-        LogWriterOutput::Handled
-    });
 }

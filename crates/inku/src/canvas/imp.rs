@@ -106,15 +106,15 @@ impl ObjectImpl for InkCanvas {
                 // Wheel zoom / roll gliding to its destination (see `View::step`).
                 let reach = (w.width() as f64).hypot(w.height() as f64);
                 let gliding = st.view.step(clock.frame_time(), reach);
-                st.expire_notice();
+                st.notice.expire();
                 st.expire_pulses(now);
                 st.backdrop.rest(clock.frame_time());
                 // (the eyedropper's overlay fades in over its first moments)
                 let fading = st.picking && (st.picking_since == 0 || (now - st.picking_since) as f32 / 1_000_000.0 < PICKER_FADE_IN + 0.05);
-                let animate = st.doc.selection().is_active() || st.transform.is_some() || st.notice.is_some() || !st.pulses.is_empty() || !st.edges.is_empty() || fading || st.hint.live || st.value_view.moving() || st.frame_view.moving() || matches!(st.mode, Mode::Resize | Mode::Frame);
+                let animate = st.doc.selection().is_active() || st.transform.is_some() || st.notice.showing() || !st.pulses.is_empty() || !st.edges.is_empty() || fading || st.hint.live || st.value_view.moving() || st.frame_view.moving() || matches!(st.mode, Mode::Resize | Mode::Frame);
                 (animate || gliding, pumped, resized, st.inside, st.backdrop.running(), announce, (st.backdrop.theme(), st.mode != Mode::Idle))
             };
-            crate::theme::follow(clock.frame_time(), theme.0, theme.1);
+            crate::theme::follow(clock.frame_time(), theme.0, theme.1, crate::backdrop::tune::watched());
             if announce {
                 w.notify_changed(); // (the title's unsaved mark, the layer previews)
             }
@@ -183,7 +183,7 @@ impl WidgetImpl for InkCanvas {
         // changes when the window is dragged to another monitor): tile edges snap to these.
         let dpi = obj.native().and_then(|n| n.surface()).map_or(1.0, |s| s.scale()).max(1.0);
         let mut st = self.state.borrow_mut();
-        let size_changed = st.last_size != (w, h);
+        let size_changed = st.framing.size != (w, h);
         st.view.dpi = dpi;
         st.sync_size(w, h);
         let cursor = st.cursor_spec();
@@ -192,13 +192,7 @@ impl WidgetImpl for InkCanvas {
         }
         st.step_hint((w, h));
         st.frame_us = obj.frame_clock().map_or_else(glib::monotonic_time, |c| c.frame_time());
-        // A panic must not leave this callback (GTK calls it from C: the process would abort, the
-        // drawing with it). The GPU is where the scene can fail (wgpu panics on a lost device):
-        // it is given up, and the canvas goes on drawn by GSK, with a recovery copy saved.
-        let scene = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| st.draw_scene_valued(snapshot, (0.0, 0.0, w as f32, h as f32))));
-        if scene.is_err() {
-            inku_gpu::declare_lost("a panic while drawing the canvas (see the PANIC line)");
-        }
+        guarded(|| st.draw_scene_valued(snapshot, (0.0, 0.0, w as f32, h as f32)));
         st.draw_pulses(snapshot);
         st.draw_offscreen_hint(snapshot, (w, h));
         st.draw_effect_centre(snapshot);
@@ -236,13 +230,13 @@ impl WidgetImpl for InkCanvas {
                 }
             }
         }
-        if st.notice.is_some() {
+        if st.notice.showing() {
             let label = obj.create_pango_layout(None);
-            st.draw_notice(snapshot, &label, (w, h));
+            st.notice.draw(snapshot, &label, (w, h));
         }
         // A tile in view is still being built for this zoom level (another level stands in
         // for it): draw again as soon as it lands so the swap is not left waiting for input.
-        let tiles_pending = st.tile_cache.pending_required();
+        let tiles_pending = st.scene.tiles.pending_required();
         drop(st);
         if tiles_pending {
             obj.queue_draw();
@@ -526,7 +520,7 @@ impl InkCanvas {
                         // GPU wait included.
                         inku_diag::perf::input_event(applying.elapsed().as_micros() as u64);
                         view_changed |= was_panning;
-                        title_changed = was_panning && st.view_drag != ViewDrag::Move; // (zoom and roll are in the title)
+                        title_changed = was_panning && !matches!(st.view_drag, ViewDrag::Move { .. }); // (zoom and roll are in the title)
                     }
                 }
                 E::ButtonPress => {

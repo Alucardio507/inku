@@ -70,3 +70,8 @@ popover listview > row { background-color: transparent; background-image: none; 
 popover listview > row:hover { background-color: alpha(@inku_well, 0.24); color: @inku_text; }
 popover listview > row:selected { background-color: @inku_chosen; color: @inku_on_chosen; }
 popover listview > row:selected label, popover listview > row:selected image { color: @inku_on_chosen; }
+/* Breeze's scrollbar thumb is 6px + 2*5px border with -9px margins: -2px across, which GTK
+   warns about ('GtkGizmo (slider) reported min width -2') for every scrolled list. 8px makes
+   it exactly 0, what GTK clamped it to anyway, so nothing moves. */
+scrollbar.vertical slider { min-width: 8px; }
+scrollbar.horizontal slider { min-height: 8px; }

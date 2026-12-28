@@ -220,7 +220,7 @@ impl InkCanvas {
                     true
                 }
                 Err(why) => {
-                    st.say(why);
+                    st.notice.say(why);
                     false
                 }
             }

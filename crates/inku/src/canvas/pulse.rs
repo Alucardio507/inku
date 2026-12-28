@@ -329,7 +329,7 @@ impl State {
             return;
         }
         // The part of the canvas on screen, with a little room for the ring.
-        let (w, h) = (self.last_size.0 as f64, self.last_size.1 as f64);
+        let (w, h) = (self.framing.size.0 as f64, self.framing.size.1 as f64);
         let m = 20.0;
         let (mut ax, mut ay, mut bx, mut by) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
         for (sx, sy) in [(-m, -m), (w + m, -m), (-m, h + m), (w + m, h + m)] {
@@ -369,7 +369,7 @@ impl State {
             return EdgeDraw::OFF;
         }
         let now = glib::monotonic_time();
-        let (w, h) = (self.last_size.0 as f64, self.last_size.1 as f64);
+        let (w, h) = (self.framing.size.0 as f64, self.framing.size.1 as f64);
         if w < 1.0 || h < 1.0 {
             return EdgeDraw::OFF;
         }

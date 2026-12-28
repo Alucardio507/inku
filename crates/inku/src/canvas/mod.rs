@@ -28,6 +28,9 @@ use inku_brush::tool::{Settings, Tool, MIN_OPACITY};
 use inku_doc::{self as doc, Clip, LayerInfo, LayerStack, LiftError};
 use inku_doc::select::Selection;
 use inku_core::raster::{round_outline, round_outline_scaled, IRect};
+use inku_core::looking::{fit_zoom, pivot, readout, roll_wheel, zoom_wheel, Framing, HeldView, ViewDrag};
+use inku_render::scene::{corner_radius, valued, enter_canvas_space, guarded, FilterMode, Floating, Scene, Shown, BACKDROP};
+use inku_ui::notice::{card, rounded, smoothstep, Notice, NOTICE_IN_US};
 use inku_core::view::{View, MAX_ZOOM};
 use gtk4 as gtk;
 use gtk::{gdk, glib, graphene, gsk, prelude::*, subclass::prelude::*};
@@ -55,65 +58,22 @@ mod tools;
 mod bench_hooks;
 mod imp;
 
-use self::{cursor::*, draw::*, clipboard::*, frame::*, input::*, notice::*, pulse::*, resize::*, scene::*, selection::*, transform::*};
-pub(crate) use self::draw::{checker_level, level_fade, CHECKER_DARK, CHECKER_LEVELS, CHECKER_LIGHT};
+use self::{cursor::*, draw::*, clipboard::*, frame::*, input::*, notice::*, pulse::*, resize::*, selection::*, transform::*};
+pub(crate) use self::draw::{checker_level, level_fade, CHECKER_LEVELS};
+pub(crate) use inku_render::scene::{CHECKER_DARK, CHECKER_LIGHT, REST_FINDINGS, TRANSPARENT, VERIFY_FRAMES, VERIFY_REST};
 
 /// A mouse is ignored (while idle) for this long after the pen last moved or hovered.
 pub(crate) const PEN_PRIORITY_US: i64 = 800_000;
-const ZOOM_SPEED: f64 = 0.2; // per wheel notch, exponential
 const BRUSH_SPEED: f64 = 0.1; // Ctrl+wheel, per notch, exponential
-const ROLL_STEP: f64 = 5.0; // Ctrl+Shift+wheel, degrees per notch
-const DRAG_ZOOM_DOUBLING: f64 = 160.0; // Space+Ctrl+drag: screen px of travel per doubling of the zoom
-const DRAG_ROLL: f64 = 0.4; // Space+Shift+drag: degrees per screen px of travel
-const FIT_MARGIN: f64 = 12.0; // screen px kept free around the canvas when fitting
-const BACKDROP: (f32, f32, f32) = (0.13, 0.13, 0.14);
-
-/// What transparent canvas looks like (just above the backdrop, so the canvas stays visible).
-pub(crate) const TRANSPARENT: (f32, f32, f32) = (0.20, 0.20, 0.215);
 /// Set by the benchmark: at the end of every GPU stroke, check its resident tiles against the
 /// document (see `TileTextureCache::gpu_verify_ahead`; slow, testing only).
 pub(crate) static VERIFY_GPU_STROKES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Set by the benchmark: every GPU frame's tile slots are read back and compared with the
-/// pictures the CPU builds from the document (see `TileTextureCache::gpu_verify_frame`; very
-/// slow, testing only).
-pub(crate) static VERIFY_FRAMES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// The benchmark's check at rest (`bench::drive`, `huge6-push`): the next frame is verified
-/// strictly (see `State::check_at_rest`) and what it found left in `REST_FINDINGS`.
-pub(crate) static VERIFY_REST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-pub(crate) static REST_FINDINGS: std::sync::Mutex<Option<RestFindings>> = std::sync::Mutex::new(None);
-
-/// What a check at rest found in a frame drawn after the view and the drawing held still.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct RestFindings {
-    /// Tiles compared, and wrong (another picture than the document's at their level).
-    pub checked: u64,
-    pub wrong: u64,
-    /// Tiles with something to show that showed nothing.
-    pub holes: u64,
-    /// Tiles shown from another zoom level than the view's.
-    pub other_level: u64,
-}
-
-pub(crate) static VERIFY_COMPOSITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub(crate) static VERIFY_BAD_COMPOSITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Set by the benchmark's screenshot scenarios: time-driven decoration holds still.
 pub(crate) static FROZEN_CLOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The pen's colour at start-up: the near-black the pen always had.
 const DEFAULT_COLOR: (u8, u8, u8) = (18, 18, 20);
-
-/// How tile textures are reconstructed on screen. Zoomed-out textures already contain
-/// GPU-generated Lanczos3 mip images, so the final GSK sampling step is linear.
-#[derive(Clone, Copy, PartialEq)]
-pub(crate) enum FilterMode {
-    /// Lanczos3 prefiltering below 100% zoom; hard pixels at 100% and above.
-    Smooth,
-    /// Hard pixels at every zoom (a future setting; the benchmark measures it already).
-    Nearest,
-}
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Mode {
@@ -133,29 +93,13 @@ pub(crate) enum Mode {
     Frame,
 }
 
-/// What a view drag (`Mode::Pan`: Space+left or the middle button) does, chosen by the keys held
-/// (at the press, and again whenever Ctrl or Shift changes mid-drag):
-/// plain moves the picture, with Ctrl zooms it, with Shift rolls it. Zoom and roll stay
-/// anchored on the screen point pressed (`start`); `last` is the pointer at the previous event.
-#[derive(Clone, Copy, PartialEq)]
-pub(crate) enum ViewDrag {
-    Move,
-    /// Right or up zooms in, left or down out, exponentially from `zoom` (the zoom at the press).
-    Zoom { start: (f64, f64), zoom: f64 },
-    /// Right turns clockwise, left anticlockwise; sticks to the cardinal directions like the wheel.
-    Roll { start: (f64, f64), last: f64 },
-}
-
 /// Everything mutable lives here, behind one RefCell.
 pub(crate) struct State {
     doc: LayerStack,
     /// Disposable GTK textures derived from the document's renderer-neutral tile storage.
-    tile_cache: inku_render::TileTextureCache,
+    scene: Scene,
     view: View,
-    view_ready: bool,
-    /// The view is still the automatic "fit the window" one (until the user zooms or pans).
-    fit: bool,
-    last_size: (i32, i32),
+    framing: Framing,
     /// Tool used when the pen's eraser end isn't active. A toolbar sets this.
     tool: Tool,
     /// Size and opacity per tool (dock, Ctrl+scroll, [ and ]), indexed by `Tool::index`.
@@ -179,8 +123,6 @@ pub(crate) struct State {
     picking_since: i64,
     /// Invalidates delayed right-hold callbacks after release/cancel/new press.
     right_generation: u64,
-    /// How the canvas is scaled on screen. Smooth by default. A future setting.
-    filter: FilterMode,
     /// The selection (lasso) tool is active instead of a drawing tool.
     selecting: bool,
     /// The lasso being dragged, canvas coordinates.
@@ -194,28 +136,18 @@ pub(crate) struct State {
     xform_glint_on_gpu: bool,
     /// The undo / redo ripples were drawn by the GPU overlay this frame (with the selection).
     pulses_on_gpu: bool,
-    /// The rolled view, resampled once and then only slid about while the view is panned
-    /// (see `draw_rolled`).
-    rot_cache: Option<RollBuf>,
     /// The brush cursor's outline as a node, for (size, roundness, zoom, drawing), when too big for
     /// a picture (see `cursor_outline_node`).
     cursor_node: RefCell<Option<((i32, u64, u64, bool), gsk::RenderNode)>>,
     /// The round cursor's outline pictures for the current brush and view, one per sub-pixel
     /// offset (see `cursor_outline_texture`).
     cursor_textures: RefCell<Vec<(CursorKey, gdk::Texture)>>,
-    /// The GPU canvas's last frame: what it showed (see `gpu_frame_key`) and its texture. A frame
-    /// with the same key re-uses the texture without walking the tiles at all.
-    gpu_frame: Option<(Vec<u64>, gdk::Texture)>,
-    /// The cross-fade into the next coarser level (`render::coarser_fade`), per visible layer:
-    /// the layer, that level, and where its fade started (None: not yet, its tiles are missing
-    /// coarser pictures).
-    fade_from: Vec<(usize, u8, Option<f64>)>,
     hint: Hint,
     /// Hold M: the canvas is shown as values only (brightness), see `draw_scene_valued`.
-    value_view: ValueView,
+    value_view: HeldView,
     /// Hold N: rule-of-thirds guides fade in over the canvas, and its edges can be dragged
     /// (see `draw_frame`). `level` is how much of the guides shows.
-    frame_view: ValueView,
+    frame_view: HeldView,
     /// The canvas resize being dragged (N held + an edge or corner).
     frame: Option<Frame>,
     /// The edges under the pointer while N is held (as `Frame::hx`, `hy`).
@@ -257,7 +189,7 @@ pub(crate) struct State {
     /// A short message for the user: its text, when it first appeared (drives the fade-in),
     /// when it was last said (drives how long it stays) and when it was last said *again* while
     /// up (it hops, to show it heard; `glib::monotonic_time`).
-    notice: Option<(String, i64, i64, i64)>,
+    notice: Notice,
     /// Undo / redo flashes still fading (see `Pulse`).
     pulses: Vec<Pulse>,
     /// The edge light towards what recent undo / redo steps changed out of sight.
@@ -270,7 +202,6 @@ pub(crate) struct State {
     button: u32, // button that started the current Draw/Pan
     presses: u32, // presses so far that did something to the picture (not the view): the living background counts them
     space: bool,
-    pan_anchor: (f64, f64), // canvas point that was under the pointer when the pan began
     /// What a `Mode::Pan` drag does to the view: move it, zoom it or roll it.
     view_drag: ViewDrag,
     pointer: (f64, f64),
@@ -312,11 +243,9 @@ impl State {
         let settings = inku_brush::tool::default_settings();
         State {
             doc,
-            tile_cache: inku_render::TileTextureCache::default(),
+            scene: Scene::default(),
             view: View::new(dw as f64, dh as f64),
-            view_ready: false,
-            fit: true,
-            last_size: (0, 0),
+            framing: Framing::whole_steps(),
             tool: Tool::Pen,
             settings,
             color: DEFAULT_COLOR,
@@ -327,7 +256,6 @@ impl State {
             picked_once: None,
             right_generation: 0,
             picking_since: 0,
-            filter: FilterMode::Smooth,
             selecting: false,
             lasso: Vec::new(),
             sel_cache: None,
@@ -335,17 +263,14 @@ impl State {
             xform_glint_on_gpu: false,
             pulses_on_gpu: false,
             hint: Hint::default(),
-            value_view: ValueView::default(),
-            frame_view: ValueView::default(),
+            value_view: HeldView::default(),
+            frame_view: HeldView::default(),
             frame: None,
             frame_hover: None,
             canvas_resized: false,
             backdrop: crate::backdrop::Backdrop::new(),
             frame_us: 0,
             xform_glint: RefCell::new(None),
-            rot_cache: None,
-            gpu_frame: None,
-            fade_from: Vec::new(),
             cursor_node: RefCell::new(None),
             cursor_textures: RefCell::new(Vec::new()),
             transform: None,
@@ -359,7 +284,7 @@ impl State {
             alt: false,
             ctrl: false,
             xform_action: None,
-            notice: None,
+            notice: Notice::default(),
             pulses: Vec::new(),
             edges: Vec::new(),
             mode: Mode::Idle,
@@ -368,8 +293,7 @@ impl State {
             button: 0,
             presses: 0,
             space: false,
-            pan_anchor: (0.0, 0.0),
-            view_drag: ViewDrag::Move,
+            view_drag: ViewDrag::Move { anchor: (0.0, 0.0) },
             pointer: (0.0, 0.0),
             inside: false,
             hover_eraser: false,
@@ -416,62 +340,25 @@ impl State {
         if matches!(tool, Tool::Pen | Tool::Blend) { style.with_color(self.color) } else { style }
     }
 
-    /// Zoom and centre so the whole canvas is visible: exact fit for big drawings, the largest
-    /// whole-number zoom (>= 1) for small ones. Not applied until the widget has a size.
     /// The zoom at which the whole canvas just fits a `w` x `h` window (with its margin), as the
     /// window sees it now: a rolled canvas counts by its bounding box.
     fn exact_fit(&self, w: i32, h: i32) -> f64 {
         self.fit_at(w, h, self.view.target().cos_sin())
     }
 
-    /// The same fit with the canvas unrolled: "100%" in the title, so rolling the view does
-    /// not change the zoom readout.
-    fn upright_fit(&self, w: i32, h: i32) -> f64 {
-        self.fit_at(w, h, (1.0, 0.0))
-    }
-
-    fn fit_at(&self, w: i32, h: i32, (c, sn): (f64, f64)) -> f64 {
-        let (cw, ch) = (self.doc.width() as f64, self.doc.height() as f64);
-        let (ew, eh) = (cw * c.abs() + ch * sn.abs(), cw * sn.abs() + ch * c.abs());
-        ((w as f64 - 2.0 * FIT_MARGIN) / ew).min((h as f64 - 2.0 * FIT_MARGIN) / eh)
+    fn fit_at(&self, w: i32, h: i32, cos_sin: (f64, f64)) -> f64 {
+        fit_zoom((w as f64, h as f64), (self.doc.width() as f64, self.doc.height() as f64), cos_sin)
     }
 
     fn fit_view(&mut self, w: i32, h: i32) {
-        if w <= 0 || h <= 0 {
-            self.view_ready = false; // the first snapshot will do it
-            return;
-        }
-        let (cw, ch) = (self.doc.width() as f64, self.doc.height() as f64);
-        self.view.settle();
-        let fit = self.exact_fit(w, h);
-        let z = if fit >= 1.0 { fit.floor() } else { fit };
-        self.view.zoom = z.clamp(self.view.min_zoom, MAX_ZOOM);
-        self.view.center(w as f64, h as f64, cw, ch);
-        self.fit = true;
-        self.view_ready = true;
-        self.last_size = (w, h);
+        let canvas = (self.doc.width() as f64, self.doc.height() as f64);
+        self.framing.fit(&mut self.view, canvas, (w, h));
     }
 
     /// Called with the widget size on every frame: first-time fit, and window resizes.
-    /// An untouched (fitted) view is re-fitted; a view the user moved keeps looking at the
-    /// same centre instead of sliding towards the top-left corner.
     fn sync_size(&mut self, w: i32, h: i32) {
-        if w <= 0 || h <= 0 {
-            return;
-        }
-        if !self.view_ready {
-            self.fit_view(w, h);
-        } else if (w, h) != self.last_size {
-            if self.fit {
-                self.fit_view(w, h);
-            } else {
-                self.view.settle();
-                let (lw, lh) = self.last_size;
-                let (ox, oy) = (self.view.ox + (w - lw) as f64 * 0.5, self.view.oy + (h - lh) as f64 * 0.5);
-                self.view.set_offset(ox, oy);
-            }
-        }
-        self.last_size = (w, h);
+        let canvas = (self.doc.width() as f64, self.doc.height() as f64);
+        self.framing.follow(&mut self.view, canvas, (w, h));
     }
 
     // ---- canvas frame (hold N) -------------------------------------------------
@@ -734,7 +621,7 @@ impl InkCanvas {
             return;
         }
         let st = &mut *st;
-        if st.tile_cache.relieve_memory(&st.doc) {
+        if st.scene.tiles.relieve_memory(&st.doc) {
             self.queue_draw();
         }
     }
@@ -747,7 +634,7 @@ impl InkCanvas {
                 format!("{}x{} px, {} layers, zoom {:.2}", st.doc.width(), st.doc.height(), st.doc.layer_count(), st.view.zoom),
             );
             if inku_diag::log::enabled() {
-                inku_diag::log::fact("memory_split", format!("{}; {}", st.doc.memory_split(), st.tile_cache.memory_split()));
+                inku_diag::log::fact("memory_split", format!("{}; {}", st.doc.memory_split(), st.scene.tiles.memory_split()));
             }
         }
     }

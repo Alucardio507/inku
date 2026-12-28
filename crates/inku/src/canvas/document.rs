@@ -21,7 +21,7 @@ impl InkCanvas {
             }
             if (changed || idle) && !st.doc.can_undo() {
                 let text = st.undo_limit_text();
-                st.say(text);
+                st.notice.say(text);
             }
             (changed, restacked)
         };
@@ -61,7 +61,7 @@ impl InkCanvas {
             if changed {
                 st.pulse_changes(true);
             } else if idle {
-                st.say("Nothing more to redo");
+                st.notice.say("Nothing more to redo");
             }
             (changed, restacked)
         };
@@ -124,16 +124,16 @@ impl InkCanvas {
             // How the old drawing was framed, as fractions of the canvas and of "fit", so the new
             // one can be framed alike whatever its size (`None`: fitted, or nothing to keep).
             st.view.settle();
-            let framing = (keep_view && !st.fit && st.view_ready && w > 0 && h > 0).then(|| {
+            let framing = (keep_view && !st.framing.fitted && st.framing.ready && w > 0 && h > 0).then(|| {
                 let (ow, oh) = (st.doc.width() as f64, st.doc.height() as f64);
                 let (cx, cy) = st.view.to_canvas(w as f64 * 0.5, h as f64 * 0.5);
                 (cx / ow, cy / oh, st.view.zoom / st.exact_fit(w, h))
             });
             // The old drawing (every tile, texture and undo patch) is freed right here.
             st.doc = doc;
-            st.tile_cache.clear();
+            st.scene.tiles.clear();
             st.transform = None; // (its lifted pixels belonged to the old drawing)
-            st.notice = None;
+            st.notice = Notice::default();
             st.pulses.clear();
             st.edges.clear();
             st.lasso.clear();
@@ -152,9 +152,9 @@ impl InkCanvas {
                     let fit = st.exact_fit(w, h);
                     st.view.zoom = (rel * fit).clamp(st.view.min_zoom, MAX_ZOOM);
                     st.view.pin(u * cw, v * ch, w as f64 * 0.5, h as f64 * 0.5);
-                    st.fit = false;
-                    st.view_ready = true;
-                    st.last_size = (w, h);
+                    st.framing.fitted = false;
+                    st.framing.ready = true;
+                    st.framing.size = (w, h);
                 }
                 None => st.fit_view(w, h), // fitted (keeping any roll and mirror when opening)
             }

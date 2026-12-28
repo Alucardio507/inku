@@ -32,7 +32,8 @@
 //! Files: the cache and its core here; `visible` (each frame's tiles, layer by layer),
 //! `projection` (each frame's tiles, merged), `worker` (the mip thread), `mip` (CPU mip maths),
 //! `gpu`, `sources` and `residency` (the GPU canvas path), `preview` (effect previews made on
-//! the GPU), `verify` (GPU-vs-CPU checks).
+//! the GPU), `verify` (GPU-vs-CPU checks), `scene`
+//! (the document drawn from them, through a camera).
 
 use inku_doc::{self as doc, LayerStack, TileRenderMetadata};
 use inku_core::raster::IRect;
@@ -59,6 +60,7 @@ mod projection;
 mod sources;
 mod preview;
 mod pressure;
+pub mod scene;
 #[cfg(test)]
 mod tests;
 

@@ -1,0 +1,90 @@
+// The wall of pictures (see pictures.rs): one instanced quad per picture, in the wall's own pixels.
+struct Wall {
+    m: vec4<f32>,     // wall -> screen (logical px), linear part: (m.x, m.y) image of x, (m.z, m.w) of y
+    t: vec2<f32>,     // and its translation
+    size: vec2<f32>,  // the screen (logical px)
+    blank: vec4<f32>, // what a picture not there yet looks like (premultiplied)
+    px: f32,          // device px per wall pixel
+    top: f32,         // only what is from here
+    bottom: f32,      // to here is drawn (wall pixels),
+    above: f32,       // coming in over this much at its top
+    below: f32,       // and going out over this much at its bottom
+    pad: f32,
+    pad2: vec2<f32>,
+};
+
+struct Inst {
+    rect: vec4<f32>,   // x, y, w, h (wall pixels)
+    colour: vec4<f32>, // a frame's colour (premultiplied)
+    uv: vec4<f32>,     // where the picture lies in its slot: from (x, y), as far as (z, w) (less than 0: mirrored)
+    p: vec4<f32>,      // slot; opacity; how much of the picture shows over the blank; a frame's width (0: a picture)
+    q: vec4<f32>,      // corner radius; 1: it does not fade at the top and the bottom
+};
+
+@group(0) @binding(0) var<uniform> wall: Wall;
+@group(0) @binding(1) var<storage, read> insts: array<Inst>;
+@group(1) @binding(0) var atlas: texture_2d_array<f32>;
+@group(1) @binding(1) var samp: sampler;
+
+struct VOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) at: vec2<f32>,
+    @location(1) @interpolate(flat) index: u32,
+};
+
+@vertex
+fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut {
+    let rect = insts[ii].rect;
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0),
+        vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0),
+    );
+    let c = corners[vi];
+    // (A device pixel larger: room for the antialiased edge.)
+    let p = rect.xy + c * rect.zw + (c * 2.0 - 1.0) / wall.px;
+    let s = wall.m.xy * p.x + wall.m.zw * p.y + wall.t;
+    var out: VOut;
+    out.pos = vec4<f32>(s.x / wall.size.x * 2.0 - 1.0, 1.0 - s.y / wall.size.y * 2.0, 0.0, 1.0);
+    out.at = p;
+    out.index = ii;
+    return out;
+}
+
+@fragment
+fn fs(in: VOut) -> @location(0) vec4<f32> {
+    let i = insts[in.index];
+    // (Derivatives first: they need uniform control flow.)
+    let dx = dpdx(in.at) / i.rect.zw * i.uv.zw;
+    let dy = dpdy(in.at) / i.rect.zw * i.uv.zw;
+    if in.at.y < wall.top || in.at.y > wall.bottom {
+        discard;
+    }
+    let near = min((in.at.y - wall.top) / max(wall.above, 0.001), (wall.bottom - in.at.y) / max(wall.below, 0.001));
+    let fade = max(clamp(near, 0.0, 1.0), i.q.y);
+    // Signed distance to the rounded outline, less than 0 inside; the edge is one device pixel wide.
+    let half = i.rect.zw * 0.5;
+    let r = min(i.q.x, min(half.x, half.y));
+    let d = abs(in.at - i.rect.xy - half) - half + r;
+    let far = length(max(d, vec2<f32>(0.0))) + min(max(d.x, d.y), 0.0) - r;
+    let cover = clamp(0.5 - far * wall.px, 0.0, 1.0) * fade;
+    if i.p.w > 0.0 {
+        return i.colour * (cover * clamp(0.5 + (far + i.p.w) * wall.px, 0.0, 1.0));
+    }
+    var c = wall.blank;
+    if i.p.z > 0.0 {
+        let uv = i.uv.xy + (in.at - i.rect.xy) / i.rect.zw * i.uv.zw;
+        // (Half a texel of the coarsest level read inside the picture: the slot is empty around it.)
+        let side = f32(textureDimensions(atlas).x);
+        let level = clamp(ceil(log2(max(length(dx), length(dy)) * 0.5 * side)), 0.0, f32(textureNumLevels(atlas) - 1u));
+        let part = abs(i.uv.zw);
+        let inset = min(vec2<f32>(0.5 * exp2(level) / side), part * 0.5);
+        // Four samples spread over the pixel, each from a mip level sharper than one alone could use.
+        let slot = i32(i.p.x);
+        let sum = textureSampleGrad(atlas, samp, clamp(uv + dx * 0.125 + dy * 0.375, inset, part - inset), slot, dx * 0.5, dy * 0.5)
+            + textureSampleGrad(atlas, samp, clamp(uv - dx * 0.125 - dy * 0.375, inset, part - inset), slot, dx * 0.5, dy * 0.5)
+            + textureSampleGrad(atlas, samp, clamp(uv + dx * 0.375 - dy * 0.125, inset, part - inset), slot, dx * 0.5, dy * 0.5)
+            + textureSampleGrad(atlas, samp, clamp(uv - dx * 0.375 + dy * 0.125, inset, part - inset), slot, dx * 0.5, dy * 0.5);
+        c = mix(c, vec4<f32>(sum.rgb * 0.25, 1.0), i.p.z);
+    }
+    return c * (cover * i.p.y);
+}

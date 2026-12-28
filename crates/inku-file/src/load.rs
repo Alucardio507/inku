@@ -33,6 +33,38 @@ pub(super) const READ_SHARE: f64 = 0.1;
 pub(super) const DECODE_END: f64 = 0.95;
 
 pub(super) fn load_jxl_inner(path: &Path, progress: &Progress) -> Result<Loaded, String> {
+    let bytes = read_file(path, progress)?;
+    if inku_diag::log::enabled() {
+        // Size class of the compressed file: tells a heavy open from a light one without a name.
+        inku_diag::log::note(format!("open: file read, about {} MB compressed (rounded up to a power of two)", (bytes.len() >> 20).max(1).next_power_of_two()));
+    }
+    let mut warning = None;
+    if let Some(payload) = find_box(&bytes, LAYERS_BOX) {
+        match read_layers(payload, progress) {
+            Ok(data) => return Ok(Loaded { data, warning: None }),
+            // The picture itself is fine: better to open that than nothing.
+            Err(e) => warning = Some(format!("The layers in this file could not be read ({e}). Opened the picture as one layer.")),
+        }
+    }
+
+    progress.step(DECODE_END, "Decoding the picture");
+    let decoded = decode_jxl(&bytes);
+    drop(bytes); // the compressed file is not needed while the tiles are built
+    let d = decoded?;
+    let (w, h) = (d.w as i32, d.h as i32);
+    let layer = LayerData {
+        name: "Layer 1".into(),
+        visible: true,
+        locked: false,
+        opacity: 1.0,
+        pixels: data_from_pixels(w, h, d.channels, d.pixels.data()),
+    };
+    progress.reach(DECODE_END);
+    Ok(Loaded { data: StackData { w, h, layers: vec![layer], active: 0 }, warning })
+}
+
+/// The whole file, unless it is too large to be a picture.
+fn read_file(path: &Path, progress: &Progress) -> Result<Vec<u8>, String> {
     let file = fs::File::open(path).map_err(|e| format!("cannot open the file: {e}"))?;
     let len = file.metadata().map_err(|e| format!("cannot inspect the file: {e}"))?.len();
     if len > MAX_FILE_BYTES {
@@ -60,34 +92,28 @@ pub(super) fn load_jxl_inner(path: &Path, progress: &Progress) -> Result<Loaded,
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err("the file is too large".into());
     }
+    Ok(bytes)
+}
 
-    if inku_diag::log::enabled() {
-        // Size class of the compressed file: tells a heavy open from a light one without a name.
-        inku_diag::log::note(format!("open: file read, about {} MB compressed (rounded up to a power of two)", (len >> 20).max(1).next_power_of_two()));
-    }
-    let mut warning = None;
-    if let Some(payload) = find_box(&bytes, LAYERS_BOX) {
-        match read_layers(payload, progress) {
-            Ok(data) => return Ok(Loaded { data, warning: None }),
-            // The picture itself is fine: better to open that than nothing.
-            Err(e) => warning = Some(format!("The layers in this file could not be read ({e}). Opened the picture as one layer.")),
+/// A JPEG XL file as one flat picture, whatever layers it has (a drawing: as it looks over white paper).
+pub struct Flat {
+    pub w: u32,
+    pub h: u32,
+    /// Straight RGBA, rows packed.
+    pub rgba: Vec<u8>,
+}
+
+/// Read and decode only the picture of a JPEG XL file (runs on a worker thread).
+pub fn load_flat(path: &Path) -> Result<Flat, String> {
+    let d = decode_jxl(&read_file(path, &Progress::default())?)?;
+    let mut rgba = vec![0u8; d.w as usize * d.h as usize * 4];
+    inku_core::compute::par_chunks(&mut rgba, PAR_PIXELS * 4, |chunk, dst| {
+        for (k, o) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (c, a) = px_at(&d, chunk * PAR_PIXELS + k);
+            *o = [c[0], c[1], c[2], a];
         }
-    }
-
-    progress.step(DECODE_END, "Decoding the picture");
-    let decoded = decode_jxl(&bytes);
-    drop(bytes); // the compressed file is not needed while the tiles are built
-    let d = decoded?;
-    let (w, h) = (d.w as i32, d.h as i32);
-    let layer = LayerData {
-        name: "Layer 1".into(),
-        visible: true,
-        locked: false,
-        opacity: 1.0,
-        pixels: data_from_pixels(w, h, d.channels, d.pixels.data()),
-    };
-    progress.reach(DECODE_END);
-    Ok(Loaded { data: StackData { w, h, layers: vec![layer], active: 0 }, warning })
+    });
+    Ok(Flat { w: d.w, h: d.h, rgba })
 }
 
 pub(super) fn read_layers(payload: &[u8], progress: &Progress) -> Result<StackData, String> {

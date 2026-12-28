@@ -25,6 +25,10 @@ jpegxl-sys = { version = "0.14", default-features = false }
 rayon = "1.10"
 # Old undo steps are kept packed (zstd level 1: 2-150x on drawing tiles, ~0.5-7 GB/s a core).
 zstd = { version = "0.14", default-features = false }
+# WebP pictures: gdk-pixbuf reads them only with a loader the system may not have.
+image-webp = "0.2.5"
+# HEIC and AVIF pictures, via libheif (system library, see flake.nix).
+libheif-rs = "3.1"
 # GPU compute (Vulkan / Metal / D3D12 / GLES where available; a software adapter without a GPU).
 wgpu = { version = "30.0.2", features = ["wgsl"] }
 bytemuck = { version = "1.25", features = ["derive"] }
@@ -42,6 +46,8 @@ rlog = { package = "log", version = "0.4" }
 gdk4-wayland = { version = "0.11", features = ["wayland_crate"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
+wayland-protocols-misc = { version = "0.3", features = ["client"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 # Brush presets (`brush::preset`): serialised as RON, readable and hand-editable, and kept
 # compatible across versions by serde defaults.
 serde = { version = "1.0.230", features = ["derive"] }

@@ -155,14 +155,28 @@ pub fn set_sound_source(output: Option<&str>) {
 }
 
 pub fn last_save_folder() -> Option<PathBuf> {
-    with_store(|s| s.get("app.last_save_folder").and_then(decode_path))
+    path_at("app.last_save_folder")
 }
 
 pub fn set_last_save_folder(path: Option<&Path>) {
-    set_value(
-        "app.last_save_folder",
-        path.map(|p| encode_path(&p.to_string_lossy())),
-    );
+    set_path("app.last_save_folder", path);
+}
+
+/// The references window's folder.
+pub fn references_folder() -> Option<PathBuf> {
+    path_at("references.folder")
+}
+
+pub fn set_references_folder(path: Option<&Path>) {
+    set_path("references.folder", path);
+}
+
+fn path_at(key: &str) -> Option<PathBuf> {
+    with_store(|s| s.get(key).and_then(decode_path))
+}
+
+fn set_path(key: &str, path: Option<&Path>) {
+    set_value(key, path.map(|p| encode_path(&p.to_string_lossy())));
 }
 
 /// The shapes (width:height) the window may open in (see `window_size`).

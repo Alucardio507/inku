@@ -64,6 +64,11 @@ enum Outside {
 async fn outside_clip(what: Outside) -> Result<Clip, String> {
     let tex = match what {
         Outside::Texture(tex) => tex,
+        // (Of this computer: every format Open takes. Elsewhere, what GDK reads from its bytes.)
+        Outside::File(file) if file.path().is_some() => {
+            let path = file.path().unwrap_or_default();
+            gio::spawn_blocking(move || inku_picture::load(&path)).await.map_err(|_| "Could not open the picture".to_string())??
+        }
         Outside::File(file) => {
             let (bytes, _) = file.load_bytes_future().await.map_err(|e| format!("Could not read the file: {}", e.message()))?;
             gio::spawn_blocking(move || gdk::Texture::from_bytes(&bytes))
@@ -176,14 +181,14 @@ impl InkCanvas {
             if new_layer {
                 st.doc.add_layer();
             } else if st.doc.active_hidden() {
-                st.say(HIDDEN_LAYER);
+                st.notice.say(HIDDEN_LAYER);
                 drop(st);
                 self.queue_draw();
                 return;
             }
             st.doc.ensure_layer();
             st.sel_cache = None;
-            st.notice = None;
+            st.notice = Notice::default();
             let (cw, ch) = (st.doc.width() as f64, st.doc.height() as f64);
             let on_canvas = |(x, y): (f64, f64)| (0.0..cw).contains(&x) && (0.0..ch).contains(&y);
             let centre = match place {
@@ -202,7 +207,7 @@ impl InkCanvas {
                     let shown = (xf.w() as f64 * 100.0 / clip.w as f64).round();
                     let lifted = st.doc.paste(clip, xf.l, xf.t);
                     if xf.w() < clip.w {
-                        st.say(&format!("Pasted {} × {} px at {shown}% to fit the canvas  ·  Enter applies", clip.w, clip.h));
+                        st.notice.say(&format!("Pasted {} × {} px at {shown}% to fit the canvas  ·  Enter applies", clip.w, clip.h));
                     }
                     Transform::placed(lifted, xf)
                 }

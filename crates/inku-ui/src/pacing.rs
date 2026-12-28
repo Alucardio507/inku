@@ -73,7 +73,7 @@ const CLOCK_MONOTONIC: u32 = 1;
 
 /// Decide the pacing and tell GTK. Call first thing in `main`, before GTK starts or any thread
 /// is spawned (it sets an environment variable).
-pub(crate) fn prepare(bench_paces_itself: bool) {
+pub fn prepare(bench_paces_itself: bool) {
     let off = std::env::var("INKU_FREE_FRAMES").is_ok_and(|v| v.trim() == "0");
     if off || bench_paces_itself {
         return;
@@ -91,7 +91,7 @@ pub(crate) fn prepare(bench_paces_itself: bool) {
 }
 
 /// Whether inku paces the frames (for the diagnostic log and the benchmark).
-pub(crate) fn free() -> bool {
+pub fn free() -> bool {
     FREE.load(Ordering::Relaxed)
 }
 
@@ -255,7 +255,7 @@ fn with_feedback<R>(slot: &Slot, f: impl FnOnce(&mut Feedback) -> R) -> Option<R
 }
 
 /// `window`'s presentations since the last call: when (µs, monotonic) and the refresh counter.
-pub(crate) fn take_presentations(window: &gtk::ApplicationWindow) -> Vec<(i64, u64)> {
+pub fn take_presentations(window: &gtk::ApplicationWindow) -> Vec<(i64, u64)> {
     with_feedback(&slot(window), |f| {
         f.update();
         f.seen.log.drain(..).collect()
@@ -264,7 +264,7 @@ pub(crate) fn take_presentations(window: &gtk::ApplicationWindow) -> Vec<(i64, u
 }
 
 /// `window`'s frames replaced before they reached the screen, since the last call.
-pub(crate) fn take_discarded(window: &gtk::ApplicationWindow) -> u64 {
+pub fn take_discarded(window: &gtk::ApplicationWindow) -> u64 {
     with_feedback(&slot(window), |f| {
         f.update();
         std::mem::take(&mut f.seen.discarded)
@@ -273,12 +273,12 @@ pub(crate) fn take_discarded(window: &gtk::ApplicationWindow) -> u64 {
 }
 
 /// How long the frame that just ended waited after painting (see `LAST_WAIT`).
-pub(crate) fn last_wait() -> Duration {
+pub fn last_wait() -> Duration {
     LAST_WAIT.with(Cell::get)
 }
 
 /// Pace `window`'s frame clock (see the header). Once, before the window is realized.
-pub(crate) fn attach(window: &gtk::ApplicationWindow) {
+pub fn attach(window: &gtk::ApplicationWindow) {
     if !free() {
         return;
     }
@@ -327,7 +327,7 @@ pub(crate) fn attach(window: &gtk::ApplicationWindow) {
 /// next one should begin (see the header).
 fn pace(window: &gtk::ApplicationWindow, slot: &Slot, frame: u64, start: i64) {
     let now = glib::monotonic_time();
-    let monitor_us = crate::app::refresh_hz(window).filter(|hz| *hz > 1.0).map(|hz| 1e6 / hz);
+    let monitor_us = crate::window::refresh_hz(window).filter(|hz| *hz > 1.0).map(|hz| 1e6 / hz);
     if window.is_suspended() {
         wait_for(slot, None, start + (1e6 / HIDDEN_HZ) as i64);
         return;

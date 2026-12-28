@@ -66,7 +66,7 @@ impl State {
         let tool = if eraser { Tool::Eraser } else { self.tool };
         let base = tool.style().default_width;
         let (lo, hi) = self.scale_range(tool);
-        let (w, h) = (self.last_size.0 as f64, self.last_size.1 as f64);
+        let (w, h) = (self.framing.size.0 as f64, self.framing.size.1 as f64);
         let span = (0.42 * w.min(h)).clamp(RESIZE_SPAN_MIN, RESIZE_SPAN_MAX);
         let mut r = Resize {
             tool,

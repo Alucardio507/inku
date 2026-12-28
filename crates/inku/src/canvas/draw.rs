@@ -3,17 +3,9 @@
 
 use super::*;
 
-/// The checkerboard shown on transparent canvas: the size of a square (screen pixels), how
-/// strongly the light and the dark squares show at the brightest moment (opacity of white / of
-/// black), and how long one full breath (in and out) takes. It never stops: it swells and
-/// ebbs in one slow, even motion, and at the dimmest moment it is gone, so the canvas can be
-/// seen as it will render.
-pub(super) const CHECKER_CELL: f32 = 14.0;
-
-pub(crate) const CHECKER_LIGHT: f32 = 0.045;
-
-pub(crate) const CHECKER_DARK: f32 = 0.12;
-
+/// How long one full breath (in and out) of the checkerboard on transparent canvas takes. It never
+/// stops: it swells and ebbs in one slow, even motion, and at the dimmest moment it is gone, so the
+/// canvas can be seen as it will render.
 pub(super) const CHECKER_PERIOD_S: f64 = 12.0;
 
 /// 0 (checkerboard invisible) .. 1 (fully shown) at time `now_us`: a plain cosine, so it is
@@ -42,43 +34,9 @@ pub(crate) fn level_fade(level: u32) -> f32 {
     level.min(CHECKER_LEVELS - 1) as f32 / (CHECKER_LEVELS - 1) as f32
 }
 
-/// Paint the checkerboard over `rect` (anchored at its top-left corner) with squares `cell` wide.
-pub(super) fn draw_checker(snap: &gtk::Snapshot, rect: &graphene::Rect, cell: f32, fade: f32) {
-    if fade < 0.004 || cell <= 0.0 {
-        return;
-    }
-    let (x, y) = (rect.x(), rect.y());
-    let light = gdk::RGBA::new(1.0, 1.0, 1.0, CHECKER_LIGHT * fade);
-    let dark = gdk::RGBA::new(0.0, 0.0, 0.0, CHECKER_DARK * fade);
-    // One 2x2 tile, repeated by the GPU over the whole rectangle.
-    let tile = graphene::Rect::new(x, y, 2.0 * cell, 2.0 * cell);
-    snap.push_repeat(rect, Some(&tile));
-    snap.append_color(&light, &graphene::Rect::new(x, y, cell, cell));
-    snap.append_color(&light, &graphene::Rect::new(x + cell, y + cell, cell, cell));
-    snap.append_color(&dark, &graphene::Rect::new(x + cell, y, cell, cell));
-    snap.append_color(&dark, &graphene::Rect::new(x, y + cell, cell, cell));
-    snap.pop();
-}
-
 /// Each ripple is a gradient between two hues: near the changed pixels to far from them (and a
 /// little across the picture). Undo runs from gold to coral pink, redo from cyan to violet.
 pub(super) type Rgb = (f32, f32, f32);
-
-/// Ease in-out, 0..1 to 0..1.
-pub(super) fn smoothstep(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
-/// The inverse of `smoothstep`.
-pub(super) fn unsmooth(y: f32) -> f32 {
-    let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
-    for _ in 0..24 {
-        let mid = 0.5 * (lo + hi);
-        if smoothstep(mid) < y { lo = mid } else { hi = mid }
-    }
-    0.5 * (lo + hi)
-}
 
 pub(super) fn mix_rgb(a: Rgb, b: Rgb, m: f32) -> Rgb {
     (a.0 + (b.0 - a.0) * m, a.1 + (b.1 - a.1) * m, a.2 + (b.2 - a.2) * m)
@@ -97,13 +55,6 @@ pub(super) fn line(snap: &gtk::Snapshot, a: (f64, f64), b: (f64, f64), width: f3
     let h = width * 0.5;
     snap.append_color(color, &graphene::Rect::new(-h, -h, len + width, width));
     snap.restore();
-}
-
-pub(super) fn enter_canvas_space(snap: &gtk::Snapshot, v: &View) {
-    snap.save();
-    snap.translate(&graphene::Point::new(v.ox as f32, v.oy as f32));
-    snap.rotate(v.angle as f32);
-    snap.scale(v.sx() as f32, v.sy() as f32);
 }
 
 /// A filled rounded rectangle.
@@ -134,22 +85,6 @@ pub(super) fn line_loop(snap: &gtk::Snapshot, pts: &[(f64, f64)], width: f32, da
         }
         snap.restore();
     }
-}
-
-pub(super) fn rounded(snap: &gtk::Snapshot, r: graphene::Rect, radius: f32, fill: &gdk::RGBA) {
-    snap.push_rounded_clip(&gsk::RoundedRect::from_rect(r, radius));
-    snap.append_color(fill, &r);
-    snap.pop();
-}
-
-/// The look of every floating panel: the interface's ground, rounded, a soft shadow and a hairline edge.
-pub(super) fn card(snap: &gtk::Snapshot, r: graphene::Rect, radius: f32) {
-    let rr = gsk::RoundedRect::from_rect(r, radius);
-    snap.append_outset_shadow(&rr, &gdk::RGBA::new(0.0, 0.0, 0.0, 0.35), 0.0, 4.0, 0.0, 14.0);
-    let theme = crate::theme::now();
-    rounded(snap, r, radius, &crate::theme::rgba(theme.ground, 1.0));
-    let edge = || crate::theme::rgba(theme.text, 0.10);
-    snap.append_border(&rr, &[1.0; 4], &[edge(), edge(), edge(), edge()]);
 }
 
 #[cfg(test)]

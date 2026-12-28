@@ -59,6 +59,18 @@ pub fn oklab_to_lin(c: [f32; 3]) -> [f32; 3] {
     ]
 }
 
+/// OKLab -> sRGB-encoded 0..1 (clamped).
+pub fn oklab_to_srgb(lab: [f32; 3]) -> [f32; 3] {
+    oklab_to_lin(lab).map(|c| linear_to_srgb_f32(c.clamp(0.0, 1.0)))
+}
+
+/// What the living background is made of, and the interface's colours come from (OKLab): its ground, the ink for all that is set, and a second one for `lit` where the first has no colour.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Source {
+    pub ground: [f32; 3],
+    pub inks: [[f32; 3]; 2],
+}
+
 /// An sRGB colour as OKLab.
 pub fn oklab_u8(c: [u8; 3]) -> [f32; 3] {
     lin_to_oklab(c.map(|v| srgb_to_linear_f32(v as f32 / 255.0)))

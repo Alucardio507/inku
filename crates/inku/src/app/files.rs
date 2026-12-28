@@ -250,7 +250,7 @@ pub(super) async fn open(app: Rc<App>) {
         return;
     }
     app.busy.set(true);
-    app.file_status.begin(FileAction::Open, "Open drawing", "Choose a JPEG XL file in the file chooser…");
+    app.file_status.begin(FileAction::Open, "Open drawing", "Choose a drawing or a picture in the file chooser…");
     let result = open_inner(&app).await;
     app.busy.set(false);
     let outcome = match result {
@@ -307,7 +307,7 @@ pub(super) async fn open_inner(app: &Rc<App>) -> Result<Option<(Finished, Option
     let bytes = std::fs::metadata(&path).map_or(0, |m| m.len());
     let p = path.clone();
     let worker = progress.clone();
-    let loaded = gio::spawn_blocking(move || compute::background(|| io::load_jxl_with(&p, &worker)))
+    let loaded = gio::spawn_blocking(move || compute::background(|| inku_picture::load_drawing(&p, &worker)))
         .await
         .map_err(|_| "The open worker crashed".to_string())??;
 

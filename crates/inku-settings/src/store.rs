@@ -152,23 +152,7 @@ pub fn parse(contents: &str) -> Values {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A folder of its own for a test, gone afterwards.
-    struct Folder(PathBuf);
-
-    impl Folder {
-        fn new(name: &str) -> Folder {
-            let folder = std::env::temp_dir().join(format!("inku-store-{name}-{}", std::process::id()));
-            fs::create_dir_all(&folder).expect("a folder");
-            Folder(folder)
-        }
-    }
-
-    impl Drop for Folder {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use inku_core::testing::Folder;
 
     #[test]
     fn unknown_keys_are_kept_and_comments_ignored() {

@@ -1,0 +1,29 @@
+[package]
+name = "inku-refs"
+description = "The references window, a program of its own beside inku: browse a folder of pictures, look at one the way inku shows a drawing, mark it as drawn (`cargo run -p inku-refs -- folder`)"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+inku-compositor = { path = "../inku-compositor" }
+inku-core = { path = "../inku-core" }
+inku-diag = { path = "../inku-diag" }
+inku-doc = { path = "../inku-doc" }
+inku-gpu = { path = "../inku-gpu" }
+inku-mip = { path = "../inku-mip" }
+inku-picture = { path = "../inku-picture" }
+inku-render = { path = "../inku-render" }
+inku-settings = { path = "../inku-settings" }
+inku-ui = { path = "../inku-ui" }
+gtk4.workspace = true
+
+[dev-dependencies]
+inku-bench-stats = { path = "../inku-bench-stats" }
+inku-core = { path = "../inku-core", features = ["testing"] }
+wayland-client.workspace = true
+wayland-protocols-misc.workspace = true
+wayland-protocols-wlr.workspace = true
+
+[lints]
+workspace = true

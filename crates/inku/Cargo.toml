@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 inku-backdrop = { path = "../inku-backdrop" }
 inku-settings = { path = "../inku-settings" }
+inku-ui = { path = "../inku-ui" }
 inku-bench-stats = { path = "../inku-bench-stats" }
 inku-render = { path = "../inku-render" }
 inku-compositor = { path = "../inku-compositor" }
@@ -17,6 +18,7 @@ inku-brush = { path = "../inku-brush" }
 inku-mip = { path = "../inku-mip" }
 inku-gpu = { path = "../inku-gpu" }
 inku-file = { path = "../inku-file" }
+inku-picture = { path = "../inku-picture" }
 inku-doc = { path = "../inku-doc" }
 inku-core = { path = "../inku-core" }
 inku-audio = { path = "../inku-audio" }

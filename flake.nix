@@ -14,7 +14,7 @@
       release = lib.importJSON ./release.json;
 
       # Libraries the binary links against.
-      libs = with pkgs; [ gtk4 glib cairo pango gdk-pixbuf graphene libjxl ];
+      libs = with pkgs; [ gtk4 glib cairo pango gdk-pixbuf graphene libjxl libheif ];
 
       # The bare binary compiled from this checkout ([profile.release] in Cargo.toml).
       # The release workflow builds exactly this and attaches it to the GitHub release.
@@ -33,16 +33,17 @@
         env.RUSTFLAGS = "-C target-cpu=x86-64-v3";
       };
 
-      # A binary (`bin` inside `src`) made into the app: its libraries found, the GTK wrapper,
-      # Vulkan / GL for wgpu, and a desktop entry so it shows in the launcher.
-      app = { version, src, bin }: pkgs.stdenv.mkDerivation {
+      # The binaries (in the folder `bin` of `src`) made into the app: their libraries found, the GTK wrapper,
+      # Vulkan / GL for wgpu, and desktop entries so they show in the launcher.
+      # `references`: the references window is among them (it is not in releases up to 0.3.14).
+      app = { version, src, bin, references ? true }: pkgs.stdenv.mkDerivation {
         pname = "inku";
         inherit version src;
         nativeBuildInputs = with pkgs; [ autoPatchelfHook wrapGAppsHook4 copyDesktopItems ];
         buildInputs = libs ++ [ pkgs.adwaita-icon-theme pkgs.stdenv.cc.cc.lib ];
         installPhase = ''
           runHook preInstall
-          install -Dm755 ${bin} $out/bin/inku
+          install -Dm755 -t $out/bin ${bin}/inku ${lib.optionalString references "${bin}/inku-refs"}
           runHook postInstall
         '';
         # wgpu dlopens Vulkan / GL at runtime.
@@ -60,7 +61,16 @@
             startupWMClass = "dev.barebones.inku";
             categories = [ "Graphics" "2DGraphics" "RasterGraphics" ];
           })
-        ];
+        ] ++ lib.optional references (pkgs.makeDesktopItem {
+          name = "dev.barebones.inku.references";
+          desktopName = "inku references";
+          genericName = "Drawing References";
+          comment = "Pictures to draw from, beside inku";
+          exec = "inku-refs";
+          icon = "applications-graphics";
+          startupWMClass = "dev.barebones.inku.references";
+          categories = [ "Graphics" "2DGraphics" "Viewer" ];
+        });
         meta = {
           description = "Pressure-sensitive drawing canvas";
           homepage = "https://github.com/Alucardio507/ink";
@@ -76,11 +86,12 @@
           url = "https://github.com/Alucardio507/ink/releases/download/v${release.version}/inku-x86_64-linux.tar.gz";
           inherit (release) hash;
         };
-        bin = "inku";
+        bin = ".";
+        references = lib.versionOlder "0.3.14" release.version;
       };
 
       # The same app compiled from this checkout.
-      source = app { inherit (unwrapped) version; src = unwrapped; bin = "bin/inku"; };
+      source = app { inherit (unwrapped) version; src = unwrapped; bin = "bin"; };
     in {
       packages.${system} = {
         default = if release.hash == "" then source else prebuilt;
@@ -106,6 +117,7 @@
           gdk-pixbuf
           graphene
           libjxl
+          libheif
           adwaita-icon-theme
           # WGPU compute backends used by the GPU brush engine (Vulkan first, GLES fallback).
           vulkan-loader

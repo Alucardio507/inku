@@ -168,7 +168,10 @@ fn a_layered_drawing_survives_save_and_open() {
     save_jxl(&path, &snap).expect("save");
 
     let loaded = load_jxl(&path).expect("open");
+    let flat = load_flat(&path).expect("open as one picture");
     let _ = fs::remove_file(&path);
+    assert_eq!((flat.w, flat.h), (w as u32, h as u32));
+    assert!(flat.rgba.as_chunks::<4>().0.iter().zip(over_white(snap.composite.data()).as_chunks::<3>().0).all(|(f, p)| f[..3] == p[..] && f[3] == 255));
     assert!(loaded.warning.is_none());
     let back = LayerStack::from_data(loaded.data);
     let again = back.snapshot_shared().prepare().unwrap();

@@ -59,9 +59,9 @@ impl InkCanvas {
             st.view.zoom = z;
             let (cw, ch) = (st.doc.width() as f64, st.doc.height() as f64);
             st.view.pin(cw * fx, ch * fy, w as f64 * 0.5, h as f64 * 0.5);
-            st.fit = false;
-            st.view_ready = true;
-            st.last_size = (w, h);
+            st.framing.fitted = false;
+            st.framing.ready = true;
+            st.framing.size = (w, h);
         }
         self.queue_draw();
     }
@@ -70,8 +70,8 @@ impl InkCanvas {
     /// `TileTextureCache::gpu_verify_resident`). (tiles compared, pixels that differ).
     pub fn bench_verify_resident(&self, limit: usize) -> (u64, u64) {
         let mut st = self.state();
-        let State { doc, tile_cache, .. } = &mut *st;
-        tile_cache.gpu_verify_resident(doc, limit)
+        let State { doc, scene, .. } = &mut *st;
+        scene.tiles.gpu_verify_resident(doc, limit)
     }
 
     /// The zoom that fits the canvas in the window (what `bench_view`'s zoom is relative to).
@@ -166,7 +166,7 @@ impl InkCanvas {
 
     /// Zoomed-out pictures smoothed (Lanczos3 mips, the default) or hard (centre sample).
     pub fn bench_filter(&self, smooth: bool) {
-        self.state().filter = if smooth { FilterMode::Smooth } else { FilterMode::Nearest };
+        self.state().scene.filter = if smooth { FilterMode::Smooth } else { FilterMode::Nearest };
         self.queue_draw();
     }
 
@@ -182,7 +182,7 @@ impl InkCanvas {
             st.view.settle();
             let (ox, oy) = (st.view.ox + dx, st.view.oy + dy);
             st.view.set_offset(ox, oy);
-            st.fit = false;
+            st.framing.fitted = false;
         }
         self.queue_draw();
     }
@@ -268,6 +268,6 @@ impl InkCanvas {
     /// One-line summary of document and cache memory, for the benchmark report.
     pub fn bench_memory(&self) -> String {
         let st = self.state_ref();
-        format!("{}; {}", st.doc.memory_split(), st.tile_cache.memory_split())
+        format!("{}; {}", st.doc.memory_split(), st.scene.tiles.memory_split())
     }
 }

@@ -1,0 +1,20 @@
+[package]
+name = "inku-picture"
+description = "Picture files (PNG, JPEG, WebP, JPEG XL...) as textures to show, whole or as a thumbnail, or as a drawing of one layer: upright, read by what they are and not by their name"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+inku-file = { path = "../inku-file" }
+inku-doc = { path = "../inku-doc" }
+inku-diag = { path = "../inku-diag" }
+gtk4.workspace = true
+image-webp.workspace = true
+libheif-rs.workspace = true
+
+[dev-dependencies]
+inku-core = { path = "../inku-core", features = ["testing"] }
+
+[lints]
+workspace = true

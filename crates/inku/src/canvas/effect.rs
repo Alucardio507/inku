@@ -73,7 +73,7 @@ impl State {
     /// The layer with this id is shown as the document has it: its effect preview made on the
     /// GPU, if any, is dropped.
     fn drop_gpu_preview(&mut self, layer_id: u64) {
-        self.tile_cache.clear_effect(layer_id);
+        self.scene.tiles.clear_effect(layer_id);
         self.effect_gpu.retain(|(id, _)| *id != layer_id);
     }
 
@@ -100,11 +100,11 @@ impl InkCanvas {
             return None;
         }
         if st.mode != Mode::Idle || st.transform.is_some() {
-            st.say("Finish what you are doing first");
+            st.notice.say("Finish what you are doing first");
             return None;
         }
         let Some(index) = st.doc.index_of(layer_id) else {
-            st.say("That layer is gone");
+            st.notice.say("That layer is gone");
             return None;
         };
         let mut targets = if together { st.doc.targets(index) } else { vec![index] };
@@ -118,7 +118,7 @@ impl InkCanvas {
                     layers.push((st.doc.layers()[i].id, px));
                 }
                 Err(why) => {
-                    st.say(why);
+                    st.notice.say(why);
                     return None;
                 }
             }
@@ -210,7 +210,7 @@ impl InkCanvas {
     pub fn effect_hide(&self, layer_id: u64) -> Option<EffectAside> {
         {
             let mut st = self.state();
-            if st.tile_cache.hide_effect(layer_id) {
+            if st.scene.tiles.hide_effect(layer_id) {
                 drop(st);
                 self.queue_draw();
                 self.notify_preview_changed();
@@ -231,7 +231,7 @@ impl InkCanvas {
         match aside {
             EffectAside::Prepared(prep) => self.effect_show_prepared(layer_id, prep, None),
             EffectAside::Gpu => {
-                let shown = self.state().tile_cache.unhide_effect(layer_id);
+                let shown = self.state().scene.tiles.unhide_effect(layer_id);
                 if shown {
                     self.queue_draw();
                     self.notify_preview_changed();
@@ -251,11 +251,11 @@ impl InkCanvas {
         }
         let mut st = self.state();
         let st = &mut *st;
-        if !st.effect_active || !st.tile_cache.gpu_active() || !st.base_of(layer_id)?.selects_all() {
+        if !st.effect_active || !st.scene.tiles.gpu_active() || !st.base_of(layer_id)?.selects_all() {
             return None;
         }
         let index = st.doc.index_of(layer_id)?;
-        st.tile_cache.effect_input(&st.doc, index)
+        st.scene.tiles.effect_input(&st.doc, index)
     }
 
     /// Shows an effect's result made on the GPU from `effect_gpu_input` (a preview: nothing is
@@ -267,7 +267,7 @@ impl InkCanvas {
             let Some(index) = st.doc.index_of(layer_id).filter(|_| st.effect_active) else { return false };
             // (A preview put together on the CPU before: the document is the original again.)
             st.doc.finish_layer_preview(index, false);
-            let shown = st.tile_cache.show_effect(&st.doc, index, &result);
+            let shown = st.scene.tiles.show_effect(&st.doc, index, &result);
             st.effect_gpu.retain(|(id, _)| *id != layer_id);
             if shown {
                 st.effect_gpu.push((layer_id, result));
@@ -296,8 +296,8 @@ impl InkCanvas {
             let indices: Vec<usize> = layer_ids.iter().filter_map(|&id| st.doc.index_of(id)).collect();
             // A preview shown from the GPU that is kept is read back into the layer first.
             for (id, result) in std::mem::take(&mut st.effect_gpu) {
-                let shown = st.tile_cache.shows_effect(id) || keep && st.tile_cache.unhide_effect(id);
-                st.tile_cache.clear_effect(id);
+                let shown = st.scene.tiles.shows_effect(id) || keep && st.scene.tiles.unhide_effect(id);
+                st.scene.tiles.clear_effect(id);
                 let Some(index) = st.doc.index_of(id).filter(|_| keep && shown) else { continue };
                 let pixels = inku_gpu::shared_context().and_then(|context| inku_gpu::util::read_buffer(&context, &result));
                 let (w, h) = (st.doc.width() as usize, st.doc.height() as usize);
@@ -306,18 +306,18 @@ impl InkCanvas {
                         let px: Vec<u32> = bytes[..w * h * 4].as_chunks::<4>().0.iter().map(|b| u32::from_ne_bytes(*b)).collect();
                         st.doc.preview_layer_pixels(index, &px);
                     }
-                    None => st.say("The effect could not be read back from the GPU; nothing was changed"),
+                    None => st.notice.say("The effect could not be read back from the GPU; nothing was changed"),
                 }
             }
             for &id in layer_ids {
-                st.tile_cache.clear_effect(id);
+                st.scene.tiles.clear_effect(id);
             }
             let changed = st.doc.finish_layer_previews(&indices, keep);
             st.effect_active = false;
             st.effect_bases.clear();
             st.effect_centre = None;
             if keep && !changed {
-                st.say("The effect changed nothing");
+                st.notice.say("The effect changed nothing");
             }
             changed
         };

@@ -87,15 +87,15 @@ impl State {
     pub(super) fn apply_gpu_stroke(&mut self) {
         // (The canvas's filter, not the one of the cache's last pass: a stroke begun right after
         // the filter changed must key its tiles as the next pass will look for them.)
-        let smooth = self.filter == FilterMode::Smooth;
-        let State { doc, stroke, tile_cache, .. } = self;
+        let smooth = self.scene.filter == FilterMode::Smooth;
+        let State { doc, stroke, scene, .. } = self;
         let Some(s) = stroke.as_mut() else { return };
         let outputs = s.take_gpu_outputs();
         if !outputs.is_empty() {
             let layer = doc.active_index();
-            tile_cache.gpu_apply_brush(doc, layer, outputs, smooth);
+            scene.tiles.gpu_apply_brush(doc, layer, outputs, smooth);
         }
-        if self.stroke_writes.is_some() && self.tile_cache.gpu_stroke_missed() {
+        if self.stroke_writes.is_some() && self.scene.tiles.gpu_stroke_missed() {
             self.bring_writes_home();
         }
     }
@@ -195,10 +195,10 @@ impl State {
     /// A stroke's last results are in the document: it and the resident tiles agree again.
     fn stroke_home(&mut self) {
         if VERIFY_GPU_STROKES.load(std::sync::atomic::Ordering::Relaxed) {
-            let (tiles, differing) = self.tile_cache.gpu_verify_ahead(&self.doc);
+            let (tiles, differing) = self.scene.tiles.gpu_verify_ahead(&self.doc);
             inku_diag::perf::gpu_stroke_verified(tiles, differing);
         }
-        self.tile_cache.gpu_stroke_ended(&mut self.doc);
+        self.scene.tiles.gpu_stroke_ended(&mut self.doc);
     }
 
     pub(super) fn press(&mut self, button: u32, x: f64, y: f64, pressure: Option<f64>, axes: Axes, eraser: bool) {
@@ -253,9 +253,9 @@ impl State {
                 self.button = button;
             }
             // A hidden layer is never drawn on: the marks could not be seen.
-            1 if !self.space && self.doc.active_hidden() => self.say(HIDDEN_LAYER),
+            1 if !self.space && self.doc.active_hidden() => self.notice.say(HIDDEN_LAYER),
             // Strokes draw on the GPU only: after it was lost they would draw nothing.
-            1 if !self.space && inku_gpu::device_lost() => self.say(GPU_LOST),
+            1 if !self.space && inku_gpu::device_lost() => self.notice.say(GPU_LOST),
             1 if !self.space => {
                 let tool = if eraser { Tool::Eraser } else { self.tool };
                 let style = self.style(tool);
@@ -267,7 +267,7 @@ impl State {
                 // GPU brush results also go straight into the canvas's resident tiles (shown
                 // this frame, not after the readback). Not with a selection: it is applied when
                 // the results are written into the document, on the CPU.
-                let capture = self.tile_cache.gpu_takes_strokes() && !self.doc.selection().is_active();
+                let capture = self.scene.tiles.gpu_takes_strokes() && !self.doc.selection().is_active();
                 s.set_gpu_capture(capture);
                 // Its results are then written into the layer's tiles on another thread as they
                 // come back, not here: the document gets them all when the pen lifts. (Copying
@@ -323,30 +323,17 @@ impl State {
         if self.mode != Mode::Pan {
             return false;
         }
-        let want = if self.ctrl { 1 } else if self.shift { 2 } else { 0 };
-        let have = match self.view_drag {
-            ViewDrag::Zoom { .. } => 1,
-            ViewDrag::Roll { .. } => 2,
-            ViewDrag::Move => 0,
-        };
-        if want != have {
+        let switch = !self.view_drag.is_for(self.ctrl, self.shift);
+        if switch {
             let (x, y) = self.pointer;
             self.choose_view_drag(x, y);
         }
-        want != have
+        switch
     }
 
     /// The view drag the modifiers held now say, starting at (x, y).
     fn choose_view_drag(&mut self, x: f64, y: f64) {
-        self.view.settle(); // (a glide would fight the hand)
-        self.pan_anchor = self.view.to_canvas(x, y);
-        self.view_drag = if self.ctrl {
-            ViewDrag::Zoom { start: (x, y), zoom: self.view.zoom }
-        } else if self.shift {
-            ViewDrag::Roll { start: (x, y), last: x }
-        } else {
-            ViewDrag::Move
-        };
+        self.view_drag = ViewDrag::begin(&mut self.view, (x, y), self.ctrl, self.shift);
     }
 
     /// `samples` are oldest -> newest; the last one is the event's own position.
@@ -399,38 +386,11 @@ impl State {
                     }
                 }
             }
-            Mode::Pan => match self.view_drag {
-                ViewDrag::Zoom { start: (sx, sy), zoom } => {
-                    // Right or up zooms in. The canvas point pressed stays where it was pressed
-                    // (not under the pointer: the pen travels to drive the zoom).
-                    let travel = (x - sx) - (y - sy);
-                    let z = (zoom * (travel / DRAG_ZOOM_DOUBLING).exp2()).clamp(self.view.min_zoom, MAX_ZOOM);
-                    if z != self.view.zoom {
-                        self.view.zoom = z;
-                        let (ax, ay) = self.pan_anchor;
-                        self.view.pin(ax, ay, sx, sy);
-                        self.fit = false;
-                    }
+            Mode::Pan => {
+                if self.view_drag.drag(&mut self.view, x, y) {
+                    self.framing.fitted = false;
                 }
-                ViewDrag::Roll { start, last } => {
-                    if x != last {
-                        self.view.roll_by((x - last) * DRAG_ROLL, start.0, start.1);
-                        self.view_drag = ViewDrag::Roll { start, last: x };
-                        self.fit = false;
-                    }
-                }
-                ViewDrag::Move => {
-                    // Keep the grabbed canvas point under the pointer. (Offsetting by the mouse
-                    // delta instead would teleport the view if the wheel zoomed mid-pan.)
-                    let (ax, ay) = self.pan_anchor;
-                    let (lx, ly) = self.view.lin(ax, ay);
-                    let (ox, oy) = (x - lx, y - ly);
-                    if (ox.round(), oy.round()) != (self.view.ox, self.view.oy) {
-                        self.view.set_offset(ox, oy);
-                        self.fit = false;
-                    }
-                }
-            },
+            }
         }
     }
 
@@ -571,7 +531,7 @@ impl InkCanvas {
                 return;
             }
             if st.doc.active_hidden() {
-                st.say(HIDDEN_LAYER);
+                st.notice.say(HIDDEN_LAYER);
                 drop(st);
                 self.queue_draw();
                 return;

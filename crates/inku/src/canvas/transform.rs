@@ -40,21 +40,21 @@ impl State {
             return;
         }
         if self.doc.active_hidden() {
-            self.say(HIDDEN_LAYER);
+            self.notice.say(HIDDEN_LAYER);
             return;
         }
         // (Every picked layer is lifted along: see `LayerStack::lift_picked`.)
         match self.doc.lift_picked() {
             Ok((lifted, others, restore)) => {
                 self.picking = false; // (the lasso stays selected underneath: it is back after Enter / Esc)
-                self.notice = None;
+                self.notice = Notice::default();
                 self.sel_cache = None; // (the topmost picked layer is selected meanwhile)
                 let picture = (!others.is_empty()).then(|| self.doc.floating_picture(&lifted, &others));
                 self.transform = Some(Transform::with_layers(lifted, others, restore, picture));
                 self.update_hover();
             }
-            Err(LiftError::Empty) => self.say("Nothing to transform: nothing is drawn or selected"),
-            Err(LiftError::TooLarge) => self.say("Too large to transform: not enough free memory"),
+            Err(LiftError::Empty) => self.notice.say("Nothing to transform: nothing is drawn or selected"),
+            Err(LiftError::TooLarge) => self.notice.say("Too large to transform: not enough free memory"),
         }
     }
 
@@ -235,56 +235,6 @@ impl State {
         self.draw_glint(snap, cache, 10.0, (&TRANSFORM_BASE, &TRANSFORM_LAYERS));
     }
 
-    /// The picked-up pixels over the canvas, where the transform has put them. The part that
-    /// hangs over the canvas edge is dimmed: applying cuts it off.
-    pub(super) fn draw_floating(&self, snap: &gtk::Snapshot) {
-        let Some(t) = self.transform.as_ref() else { return };
-        let (xf, v) = (t.xf, self.view);
-        // The tiles' rule (hard pixels up close, linear reconstruction when shrunk), judged by the size the
-        // picture's own pixels really have on screen: the view's zoom times how much the box
-        // stretches the picture. (Zoom alone got it backwards for a picture scaled up or down.)
-        let filter = self.floating_filter(t.src.size(), &xf);
-        let paint = |snap: &gtk::Snapshot| {
-            let (w, h) = (xf.w() as f32, xf.h() as f32);
-            snap.save();
-            let (cx, cy) = xf.center();
-            snap.translate(&graphene::Point::new(cx as f32, cy as f32));
-            snap.rotate(xf.angle_degrees() as f32);
-            snap.scale(if xf.flip_x { -1.0 } else { 1.0 }, if xf.flip_y { -1.0 } else { 1.0 });
-            snap.append_scaled_texture(&t.tex, filter, &graphene::Rect::new(-w * 0.5, -h * 0.5, w, h));
-            snap.restore();
-        };
-        // The picture, cut to a canvas-space rectangle (x0, y0, x1, y1), at some opacity.
-        let clipped = |snap: &gtk::Snapshot, r: (f32, f32, f32, f32), opacity: f64| {
-            if r.2 <= r.0 || r.3 <= r.1 {
-                return;
-            }
-            snap.push_clip(&graphene::Rect::new(r.0, r.1, r.2 - r.0, r.3 - r.1));
-            if opacity < 1.0 {
-                snap.push_opacity(opacity);
-            }
-            paint(snap);
-            if opacity < 1.0 {
-                snap.pop();
-            }
-            snap.pop();
-        };
-        let (cw, ch) = (self.doc.width() as f32, self.doc.height() as f32);
-        let bounds = xf.bounds();
-        let (bx0, by0, bx1, by1) = (bounds.x0 as f32, bounds.y0 as f32, bounds.x1 as f32, bounds.y1 as f32);
-        enter_canvas_space(snap, &v);
-        clipped(snap, (bx0.max(0.0), by0.max(0.0), bx1.min(cw), by1.min(ch)), 1.0);
-        for outside in [
-            (bx0, by0, bx1, by1.min(0.0)),            // above the canvas
-            (bx0, by0.max(ch), bx1, by1),             // below
-            (bx0, by0.max(0.0), bx1.min(0.0), by1.min(ch)), // left
-            (bx0.max(cw), by0.max(0.0), bx1, by1.min(ch)),  // right
-        ] {
-            clipped(snap, outside, 0.4);
-        }
-        snap.restore();
-    }
-
     /// The transform tool's overlay: where the picture came from, the selection's outline, the
     /// box and its handles, the fixed point of a scale, and the information panel.
     pub(super) fn draw_transform(&self, snap: &gtk::Snapshot, hud: &gtk::pango::Layout, widget: (i32, i32)) {
@@ -432,7 +382,7 @@ impl State {
         let min = |f: fn(&(f64, f64)) -> f64| pts.iter().map(f).fold(f64::MAX, f64::min) as f32;
         let max = |f: fn(&(f64, f64)) -> f64| pts.iter().map(f).fold(f64::MIN, f64::max) as f32;
         let (x0, x1, y0, y1) = (min(|p| p.0), max(|p| p.0), min(|p| p.1), max(|p| p.1));
-        let (w, h) = (self.last_size.0 as f32, self.last_size.1 as f32);
+        let (w, h) = (self.framing.size.0 as f32, self.framing.size.1 as f32);
         let total = 2.0 * BTN + BTN_GAP;
         let (pill_w, pill_h) = (total + 2.0 * BTN_PAD, BTN + 2.0 * BTN_PAD);
         let (lo_x, hi_x) = (BTN_PAD + 4.0, (w - total - BTN_PAD - 4.0).max(BTN_PAD + 4.0));
@@ -484,18 +434,17 @@ impl State {
             .unwrap_or(if fits_y(below) { (mid_x, below) } else if fits_y(above) { (mid_x, above) } else { (mid_x, inside) });
         Some([(x, y), (x + BTN + BTN_GAP, y)])
     }
+}
 
-    /// The floating transform uses linear reconstruction when reduced; the regular canvas uses
-    /// the GPU Lanczos3 mip path above.
-    /// `own` is the picture's real size (its texture may be a reduced preview of it).
-    pub(super) fn floating_filter(&self, own: (i32, i32), xf: &Xf) -> gsk::ScalingFilter {
-        let stretch = |shown: i32, own: i32| shown.abs().max(1) as f64 / own.max(1) as f64;
-        let (sx, sy) = (stretch(xf.w(), own.0), stretch(xf.h(), own.1));
-        match self.filter {
-            FilterMode::Smooth if self.view.zoom * sx.min(sy) < 1.0 => gsk::ScalingFilter::Linear,
-            _ => gsk::ScalingFilter::Nearest,
-        }
-    }
+/// The picked-up pixels over the canvas, where the transform has put them. Drawn by the tiles' rule (hard
+/// pixels up close, linear reconstruction when shrunk), judged by the size the picture's own pixels
+/// really have on screen: the view's zoom times how much the box stretches the picture (its real size:
+/// the texture may be a reduced preview of it). Zoom alone got it backwards for a picture scaled up or down.
+pub(super) fn floating(t: &Transform, zoom: f64, filter: FilterMode) -> Floating<'_> {
+    let stretch = |shown: i32, own: i32| shown.abs().max(1) as f64 / own.max(1) as f64;
+    let own = t.src.size();
+    let (sx, sy) = (stretch(t.xf.w(), own.0), stretch(t.xf.h(), own.1));
+    Floating { texture: &t.tex, xf: t.xf, linear: filter == FilterMode::Smooth && zoom * sx.min(sy) < 1.0 }
 }
 
 impl InkCanvas {
@@ -510,11 +459,11 @@ impl InkCanvas {
                 return;
             }
             if st.transform.is_some() {
-                st.say("Apply or cancel the transform first: Enter or Esc");
+                st.notice.say("Apply or cancel the transform first: Enter or Esc");
                 return;
             }
             if cut && st.doc.active_hidden() {
-                st.say(HIDDEN_LAYER);
+                st.notice.say(HIDDEN_LAYER);
                 drop(st);
                 self.queue_draw();
                 return;
@@ -526,7 +475,7 @@ impl InkCanvas {
                     shared = Some(clip_texture(&clip));
                     st.clip = Some(clip);
                     let verb = if cut { "Cut" } else { "Copied" };
-                    st.say(&format!("{verb} {w} × {h} px  ·  Ctrl+V pastes it"));
+                    st.notice.say(&format!("{verb} {w} × {h} px  ·  Ctrl+V pastes it"));
                     if cut {
                         st.doc.end_stroke() // the lift is the cut: one history step
                     } else {
@@ -535,11 +484,11 @@ impl InkCanvas {
                     }
                 }
                 Err(LiftError::Empty) => {
-                    st.say("Nothing to copy: nothing is drawn or selected");
+                    st.notice.say("Nothing to copy: nothing is drawn or selected");
                     false
                 }
                 Err(LiftError::TooLarge) => {
-                    st.say("Too large to copy: not enough free memory");
+                    st.notice.say("Too large to copy: not enough free memory");
                     false
                 }
             }
@@ -634,9 +583,9 @@ impl InkCanvas {
             let moved = if forward { t.redo() } else { t.undo() };
             let at_start = !forward && !t.can_undo(); // announced on arrival, as for the document
             if !moved && forward {
-                st.say("Nothing more to redo in this transform");
+                st.notice.say("Nothing more to redo in this transform");
             } else if at_start {
-                st.say("Nothing more to undo in this transform (Esc cancels it)");
+                st.notice.say("Nothing more to undo in this transform (Esc cancels it)");
             }
         }
         self.queue_draw();
