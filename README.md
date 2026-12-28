@@ -86,6 +86,6 @@ After you update `flake.lock`, cut a release. The prebuilt binary is linked agai
 ```sh
 nix develop
 cargo run               # optimised dev build
-scripts/dev.sh check    # lints and every test: prints only what is wrong
+scripts/dev.sh check    # lints and the tests of what changed (--deep: every test): prints only what is wrong
 scripts/dev.sh          # what else it does
 ```

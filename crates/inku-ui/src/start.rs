@@ -12,6 +12,28 @@ pub fn start(build: String) {
     log::install_panic_hook();
     install_glib_capture(); // GTK / GDK / GSK / GLib warnings and criticals
     log::install_rust_log_capture(); // wgpu / naga / Vulkan driver warnings and errors
+    answer_when_asked();
+}
+
+/// `kill -USR1`: the UI thread writes how things stand (`log::write_state`; `scripts/dev.sh live` asks after
+/// every action). Before any other thread starts: they all leave the signal to the one that waits for it.
+fn answer_when_asked() {
+    // SAFETY: plain libc calls on a signal set of our own.
+    let wait = unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGUSR1);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        // Whoever investigates a frozen debug build may look at its threads (else only a parent process may).
+        #[cfg(debug_assertions)]
+        libc::prctl(libc::PR_SET_PTRACER, libc::PR_SET_PTRACER_ANY, 0, 0, 0);
+        move || libc::sigwait(&set, &mut 0) == 0
+    };
+    _ = std::thread::Builder::new().name("asked".into()).spawn(move || {
+        while wait() {
+            glib::idle_add_once(log::write_state);
+        }
+    });
 }
 
 /// Send GTK / GDK / GSK / GLib warnings and criticals (the `Gsk-WARNING: Clipping is broken`

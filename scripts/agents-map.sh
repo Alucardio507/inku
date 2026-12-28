@@ -1,6 +1,6 @@
 #!/bin/sh
 # Regenerates ONLY the crate map in AGENTS.md (between the map markers), then lints the hand-written
-# part: every runtime `INKU_*` flag read in crates/ is named there, no named flag is gone, and every
+# part: it is not too long, every runtime `INKU_*` flag read in crates/ is named there, no named flag is gone, and every
 # path it names exists. Exits 1 if the lint fails.
 #   scripts/agents-map.sh          rewrite the map in the working tree (never stages)
 #   scripts/agents-map.sh --check  change nothing; exit 1 if the map is stale or the lint fails
@@ -53,6 +53,8 @@ nohead=$(grep -L '^//!' $(find crates/*/src -name '*.rs') || true)
 fail=0
 [ -z "$nohead" ] || { echo "no //! header (what the file is for): $nohead"; fail=1; }
 hand=$(sed '/<!-- map:start -->/q' AGENTS.md)
+max=11000 # (every session reads it whole: a new rule takes the place of old words)
+[ "${#hand}" -le $max ] || { echo "AGENTS.md: the hand-written part is ${#hand} characters, at most $max: merge, shorten or delete lines"; fail=1; }
 # runtime flags: string literals in crates/, minus the benchmark's own (`scripts/bench.sh -h`)
 for v in $(grep -rhE '"INKU_[A-Z0-9_]+"' crates --include=*.rs --exclude-dir=bench --exclude=build.rs | sed 's/env!("[A-Z_]*")//g' |
   grep -oE '"INKU_[A-Z0-9_]+"' | tr -d '"' | grep -v '^INKU_BENCH' | sort -u); do

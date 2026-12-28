@@ -979,6 +979,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "inku-hands"
+version = "0.3.14"
+dependencies = [
+ "wayland-client",
+ "wayland-protocols-misc",
+ "wayland-protocols-wlr",
+]
+
+[[package]]
 name = "inku-mip"
 version = "0.3.14"
 dependencies = [
@@ -1015,14 +1024,12 @@ dependencies = [
  "inku-diag",
  "inku-doc",
  "inku-gpu",
+ "inku-hands",
  "inku-mip",
  "inku-picture",
  "inku-render",
  "inku-settings",
  "inku-ui",
- "wayland-client",
- "wayland-protocols-misc",
- "wayland-protocols-wlr",
 ]
 
 [[package]]

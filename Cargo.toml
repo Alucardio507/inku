@@ -63,6 +63,11 @@ incremental = true
 # Enough for file:line in backtraces; for a debugger's variables: CARGO_PROFILE_DEV_DEBUG=full.
 debug = "line-tables-only"
 
+# Not for other people's crates (their functions keep their names in a backtrace): every test program
+# holds a copy, written to the disk with every build.
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 opt-level = 3
 lto = "fat"

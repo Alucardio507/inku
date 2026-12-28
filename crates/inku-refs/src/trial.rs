@@ -1,29 +1,34 @@
 //! Tests of the window as a user has it: the real one, on a compositor of its own out of sight
 //! (`scripts/headless.sh`), given real input (a virtual mouse and keyboard), on a folder made for it.
 //!
-//!   cargo test -p inku-refs trial               what the window does, step by step (also in `scripts/dev.sh check`)
+//!   cargo test -p inku-refs trial               what the window does, step by step (also in `scripts/dev.sh check --deep`)
 //!   INKU_REFS_TRIAL=wheel cargo test ..         only the steps with that in their name
 //!   cargo test -p inku-refs speed -- --ignored --nocapture
 //!                                               frames a second and work per frame with many pictures, against the last run
 //!
-//! A step says what it expected and what it found; the window as it was then is in `target/refs-trial/home-*/<step>.png`.
+//! A step says what it expected and what it found; the window as it was then is in `home-*/<step>.png` in the folder it names.
 //! A new feature gets a step in `steps`; what it looks at comes from the `Stand` of the view and of the wall.
 
 use super::*;
 use crate::bricks::Place;
 use crate::{view, wall};
+use inku_hands::keys::{CTRL, SHIFT};
+use inku_hands::{Hands, LEFT, MIDDLE};
 use std::process::Command;
 use std::time::{Duration, Instant};
-use wayland_client::globals::{registry_queue_init, GlobalListContents};
-use wayland_client::protocol::{wl_keyboard, wl_pointer, wl_registry::WlRegistry, wl_seat::WlSeat};
-use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, QueueHandle};
-use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1, zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1};
-use wayland_protocols_wlr::virtual_pointer::v1::client::{zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1, zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1};
 
 /// The window's size.
 const SIZE: (u32, u32) = (1400, 1300);
-/// Windows the steps are shared out to.
+/// Windows that share the steps: each takes the next one nobody has begun.
 const PARTS: usize = 4;
+/// Linux key codes.
+const HOME: u32 = 102;
+const RIGHT: u32 = 106;
+const H: u32 = 35;
+const M: u32 = 50;
+const D: u32 = 32;
+const Z: u32 = 44;
+const L: u32 = 38;
 /// Exit code of the shell part: nothing here to show a window on.
 const NO_SCREEN: i32 = 77;
 
@@ -31,7 +36,8 @@ const NO_SCREEN: i32 = 77;
 
 #[test]
 fn trial() {
-    // (Several windows at once, each with a part of the steps.)
+    _ = std::fs::remove_dir_all(taken());
+    std::fs::create_dir_all(taken()).unwrap();
     let parts: Vec<_> = (0..PARTS).map(|part| std::thread::spawn(move || outside(&format!("part{part}"), 70))).collect();
     let failed: Vec<String> = parts.into_iter().filter_map(|p| p.join().unwrap().err()).collect();
     assert!(failed.is_empty(), "{}", failed.join("\n"));
@@ -51,9 +57,19 @@ fn out() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/refs-trial")
 }
 
+/// What only this run needs, in the folder for temporary files (`scripts/dev.sh check` has it in memory).
+fn scratch() -> PathBuf {
+    std::env::temp_dir().join("inku-refs-trial")
+}
+
+/// A file for each step a window has begun.
+fn taken() -> PathBuf {
+    scratch().join("taken")
+}
+
 /// Run `inside` for this in a compositor of its own. Ok(false): there can be none here. Err: what went wrong.
 fn outside(what: &str, folder: usize) -> Result<bool, String> {
-    let home = out().join(format!("home-{what}"));
+    let home = scratch().join(format!("home-{what}"));
     _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(home.join("pictures")).unwrap();
     make_pictures(&home.join("pictures"), folder);
@@ -102,7 +118,7 @@ fn inside() {
     inku_ui::pacing::prepare(false);
     inku_gpu::on_ready(inku_mip::warm_up);
     inku_gpu::initialize_async();
-    let home = out().join(format!("home-{what}"));
+    let home = scratch().join(format!("home-{what}"));
     let program = gtk::Application::builder().application_id("dev.barebones.inku.trial").flags(gio::ApplicationFlags::NON_UNIQUE).build();
     let failed = Rc::new(Cell::new(None));
     program.connect_activate(glib::clone!(#[strong] failed, move |program| {
@@ -111,7 +127,7 @@ fn inside() {
         inku_diag::log::set_enabled(true);
         let app = build_app(program, Some(home.join("pictures")));
         glib::spawn_future_local(glib::clone!(#[strong] failed, #[strong] home, #[strong] what, #[weak] program, async move {
-            let mut trial = Trial { app, hands: Hands::new(), folder: home.join("pictures"), step: String::new(), failed: 0 };
+            let mut trial = Trial { app, hands: Hands::new(SIZE).unwrap(), folder: home.join("pictures"), step: String::new(), failed: 0 };
             trial.loaded().await;
             if what == "speed" { trial.speed().await } else { trial.steps().await }
             failed.set(Some(trial.failed));
@@ -282,12 +298,9 @@ impl Trial {
 
     async fn steps(&mut self) {
         let only = std::env::var("INKU_REFS_TRIAL").unwrap_or_default();
-        let part: usize = std::env::var("TRIAL_INSIDE").unwrap().trim_start_matches("part").parse().unwrap();
-        let mut count = 0;
         macro_rules! steps {
             ($($step:ident)*) => {$(
-                count += usize::from(stringify!($step).contains(&only));
-                if stringify!($step).contains(&only) && count % PARTS == part {
+                if stringify!($step).contains(&only) && std::fs::File::create_new(taken().join(stringify!($step))).is_ok() {
                     self.step = stringify!($step).into();
                     let (before, started) = (self.failed, Instant::now());
                     self.afresh().await;
@@ -298,7 +311,10 @@ impl Trial {
                 }
             )*};
         }
+        // (The longest first, so no window is left alone with one at the end.)
         steps! {
+            the_ring_goes_on_around_the_picture
+            the_wheel_around_the_picture_scrolls_and_over_it_zooms
             wheel_over_the_list_scrolls_it
             wheel_over_the_picture_zooms
             wheel_goes_by_where_the_pointer_is_now
@@ -316,9 +332,7 @@ impl Trial {
             zoom_and_place_stay_with_another_picture
             zoom_and_place_stay_when_the_window_changes
             the_ring_is_even_and_close_and_never_behind_the_picture
-            the_ring_goes_on_around_the_picture
             only_a_comfortable_number_is_shown_and_read
-            the_wheel_around_the_picture_scrolls_and_over_it_zooms
             clicks_around_the_picture_shuffle_nothing
             a_narrow_window_has_the_list_under_the_picture
             home_shows_the_whole_picture_again
@@ -886,104 +900,7 @@ impl Trial {
         let on_gpu = self.wall().on_gpu;
         self.expect(on_gpu, "the GPU draws the list", on_gpu);
         _ = std::fs::rename(out().join("speed.tsv"), out().join("speed-before.tsv"));
+        std::fs::create_dir_all(out()).unwrap();
         std::fs::write(out().join("speed.tsv"), results.to_tsv()).unwrap();
-    }
-}
-
-// ---- Hands: a mouse and a keyboard the compositor takes for real ones ----
-
-/// (Linux key codes; `hold` takes the xkb modifiers' bits.)
-const LEFT: u32 = 0x110;
-const MIDDLE: u32 = 0x112;
-const HOME: u32 = 102;
-const RIGHT: u32 = 106;
-const H: u32 = 35;
-const M: u32 = 50;
-const D: u32 = 32;
-const Z: u32 = 44;
-const L: u32 = 38;
-const SHIFT: u32 = 1;
-const CTRL: u32 = 4;
-
-struct Nobody;
-
-struct Hands {
-    queue: EventQueue<Nobody>,
-    mouse: ZwlrVirtualPointerV1,
-    keys: ZwpVirtualKeyboardV1,
-    started: Instant,
-}
-
-impl Dispatch<WlRegistry, GlobalListContents> for Nobody {
-    fn event(_: &mut Self, _: &WlRegistry, _: <WlRegistry as wayland_client::Proxy>::Event, _: &GlobalListContents, _: &Connection, _: &QueueHandle<Self>) {}
-}
-delegate_noop!(Nobody: ignore WlSeat);
-delegate_noop!(Nobody: ZwlrVirtualPointerManagerV1);
-delegate_noop!(Nobody: ZwlrVirtualPointerV1);
-delegate_noop!(Nobody: ZwpVirtualKeyboardManagerV1);
-delegate_noop!(Nobody: ZwpVirtualKeyboardV1);
-
-impl Hands {
-    fn new() -> Hands {
-        use std::io::Write;
-        use std::os::fd::AsFd;
-        let connection = Connection::connect_to_env().unwrap();
-        let (globals, mut queue) = registry_queue_init::<Nobody>(&connection).unwrap();
-        let handle = queue.handle();
-        let seat: WlSeat = globals.bind(&handle, 1..=1, ()).unwrap();
-        let mouse = globals.bind::<ZwlrVirtualPointerManagerV1, _, _>(&handle, 1..=1, ()).unwrap().create_virtual_pointer(Some(&seat), &handle, ());
-        let keys = globals.bind::<ZwpVirtualKeyboardManagerV1, _, _>(&handle, 1..=1, ()).unwrap().create_virtual_keyboard(&seat, &handle, ());
-        let map = "xkb_keymap { xkb_keycodes { include \"evdev+aliases(qwerty)\" }; xkb_types { include \"complete\" }; xkb_compat { include \"complete\" }; xkb_symbols { include \"pc+us+inet(evdev)\" }; };\0";
-        let path = out().join(format!("home-{}/keymap", std::env::var("TRIAL_INSIDE").unwrap()));
-        std::fs::File::create(&path).unwrap().write_all(map.as_bytes()).unwrap();
-        keys.keymap(wl_keyboard::KeymapFormat::XkbV1 as u32, std::fs::File::open(path).unwrap().as_fd(), map.len() as u32);
-        queue.roundtrip(&mut Nobody).unwrap();
-        Hands { queue, mouse, keys, started: Instant::now() }
-    }
-
-    fn now(&self) -> u32 {
-        self.started.elapsed().as_millis() as u32
-    }
-
-    fn send(&self) {
-        self.queue.flush().unwrap();
-    }
-
-    fn go(&self, x: f64, y: f64) {
-        self.mouse.motion_absolute(self.now(), (x * 16.0) as u32, (y * 16.0) as u32, SIZE.0 * 16, SIZE.1 * 16);
-        self.mouse.frame();
-        self.send();
-    }
-
-    fn button(&self, button: u32, down: bool) {
-        self.mouse.button(self.now(), button, if down { wl_pointer::ButtonState::Pressed } else { wl_pointer::ButtonState::Released });
-        self.mouse.frame();
-        self.send();
-    }
-
-    /// One notch, down or up (-1).
-    fn wheel(&self, way: i32) {
-        self.mouse.axis_source(wl_pointer::AxisSource::Wheel);
-        self.mouse.axis_discrete(self.now(), wl_pointer::Axis::VerticalScroll, 15.0 * way as f64, way);
-        self.mouse.frame();
-        self.send();
-    }
-
-    /// Two fingers on a touchpad, by so many pixels.
-    fn fingers(&self, by: f64) {
-        self.mouse.axis_source(wl_pointer::AxisSource::Finger);
-        self.mouse.axis(self.now(), wl_pointer::Axis::VerticalScroll, by);
-        self.mouse.frame();
-        self.send();
-    }
-
-    fn hold(&self, mods: u32) {
-        self.keys.modifiers(mods, 0, 0, 0);
-        self.send();
-    }
-
-    fn key(&self, key: u32, down: bool) {
-        self.keys.key(self.now(), key, down as u32);
-        self.send();
     }
 }

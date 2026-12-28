@@ -3,6 +3,7 @@
 #   headless_start HZ    starts it (it ends with the script); then run programs with
 #                        env "${headless_env[@]}" program
 # Sets headless_env, headless_render and headless_msg (swaymsg to it). Needs sway, or nix to fetch it.
+headless_stop() { kill -- "-$headless_pid" 2>/dev/null; wait "$headless_pid" 2>/dev/null; rm -rf "${headless_dir:?}"; }
 headless_start() {
   local sway_bin hl
   sway_bin=$(command -v sway || true)
@@ -16,7 +17,7 @@ headless_start() {
   setsid env -i HOME="$HOME" PATH="$PATH" XDG_RUNTIME_DIR="$hl" SWAYSOCK="$hl/sway.sock" WLR_BACKENDS=headless WLR_RENDERER=vulkan \
     WLR_RENDER_DRM_DEVICE="$headless_render" WLR_LIBINPUT_NO_DEVICES=1 "$sway_bin" -c "$hl/config" >"$hl/sway.log" 2>&1 &
   headless_pid=$! headless_dir=$hl
-  trap 'kill -- -$headless_pid 2>/dev/null; wait $headless_pid 2>/dev/null; rm -rf "$headless_dir"' EXIT
+  trap headless_stop EXIT
   for _ in $(seq 50); do [ -S "$hl/wayland-1" ] && break; sleep 0.1; done
   [ -S "$hl/wayland-1" ] || { echo "headless sway did not start ($(tail -3 "$hl/sway.log"))" >&2; return 1; }
   headless_env=(XDG_RUNTIME_DIR="$hl" WAYLAND_DISPLAY=wayland-1)

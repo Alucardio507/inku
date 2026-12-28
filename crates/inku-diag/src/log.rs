@@ -284,6 +284,17 @@ pub fn text() -> String {
     with(|l| l.render()).unwrap_or_default()
 }
 
+/// Write `text` to `state.txt` in the log's folder, whole or not at all: asked for from outside
+/// (SIGUSR1, see `inku_ui::start`), and proof that the UI thread still answers.
+pub fn write_state() {
+    let Some(dir) = log_dir() else { return };
+    let new = dir.join("state.new");
+    let done = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&new, text())).and_then(|()| std::fs::rename(&new, dir.join("state.txt")));
+    if let Err(error) = done {
+        warn(format!("the state asked for could not be written: {error}"));
+    }
+}
+
 /// Clean exit: write everything, including the summary that tells a crash from a quit.
 pub fn shutdown() {
     with(|l| {

@@ -21,9 +21,7 @@ gtk4.workspace = true
 [dev-dependencies]
 inku-bench-stats = { path = "../inku-bench-stats" }
 inku-core = { path = "../inku-core", features = ["testing"] }
-wayland-client.workspace = true
-wayland-protocols-misc.workspace = true
-wayland-protocols-wlr.workspace = true
+inku-hands = { path = "../inku-hands" }
 
 [lints]
 workspace = true
