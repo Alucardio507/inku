@@ -1,8 +1,10 @@
 //! The background's shader passes. Plain, it is one (`fs`). Moving to sound it is two: what is
-//! smooth and costly (the background itself, the sheet of glass, the ripples) is drawn small first (`fs_coarse`),
+//! smooth and costly (the background itself, the slopes of the fluid, the ripples) is drawn small first (`fs_coarse`),
 //! and the picture at full size then looks it up, bent, once per colour: fine lines at the price
-//! of a small picture.
+//! of a small picture. Then come the passes over it (lens.rs), unless that is switched off.
 
+use super::fluid::Fluid;
+use super::lens::Lens;
 use super::{FORMAT, Uniforms};
 
 /// Px per px of the small pictures, and how far they reach past the window on each side
@@ -19,18 +21,20 @@ pub(super) struct Passes {
     small_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     small: Small,
+    lens: Lens,
+    fluid: Fluid,
 }
 
-/// The small pictures: the background in OKLab; the glass's slope and the light in it; the ripples.
+/// The small pictures: the background in OKLab; how the liquid's surface leans and the light at the border; the ripples; the surface itself.
 struct Small {
     size: (u32, u32),
-    views: [wgpu::TextureView; 3],
+    views: [wgpu::TextureView; 4],
     bind: wgpu::BindGroup,
 }
 
 impl Small {
     fn new(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, size: (u32, u32)) -> Small {
-        let views = ["inku backdrop coarse", "inku backdrop glass", "inku backdrop ripples"].map(|label| {
+        let views = ["inku backdrop coarse", "inku backdrop glass", "inku backdrop ripples", "inku backdrop skin"].map(|label| {
             let texture = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
                 size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
@@ -51,6 +55,7 @@ impl Small {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&views[1]) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(sampler) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&views[2]) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&views[3]) },
             ],
         });
         Small { size, views, bind }
@@ -81,8 +86,10 @@ impl Passes {
                 texture_entry(1, stage, wgpu::TextureViewDimension::D2, true),
                 sampler_entry(2, stage),
                 texture_entry(3, stage, wgpu::TextureViewDimension::D2, true),
+                texture_entry(4, stage, wgpu::TextureViewDimension::D2, true),
             ],
         });
+        let fluid_layout = Fluid::layout(device);
         let pipeline = |groups: &[Option<&wgpu::BindGroupLayout>], entry: &str, targets: usize| {
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label, bind_group_layouts: groups, immediate_size: 0 });
             let target = Some(wgpu::ColorTargetState { format: FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL });
@@ -98,17 +105,19 @@ impl Passes {
                 cache: None,
             })
         };
-        let whole = pipeline(&[Some(&layout), Some(&small_layout)], "fs", 1);
-        let coarse = pipeline(&[Some(&layout)], "fs_coarse", 3);
+        let whole = pipeline(&[Some(&layout), Some(&small_layout), None, Some(&fluid_layout)], "fs", 1);
+        let coarse = pipeline(&[Some(&layout), None, None, Some(&fluid_layout)], "fs_coarse", 4);
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label,
             layout: &layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: uniforms, offset: 0, size: one }) }],
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor { label, mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
+        let lens = Lens::new(device, [&layout, &small_layout, &fluid_layout], pipeline);
+        let fluid = Fluid::new(device, fluid_layout.clone(), sampler.clone(), |entry| pipeline(&[Some(&layout), None, None, Some(&fluid_layout)], entry, 1));
         // (As good as none until there is sound.)
         let small = Small::new(device, &small_layout, &sampler, (1, 1));
-        Passes { device: device.clone(), whole, coarse, bind, small_layout, sampler, small }
+        Passes { device: device.clone(), whole, coarse, bind, small_layout, sampler, small, lens, fluid }
     }
 
     /// Draw the picture of `u`, whose uniforms are at `offset`, into `view`.
@@ -121,15 +130,46 @@ impl Passes {
             if self.small.size != size {
                 self.small = Small::new(&self.device, &self.small_layout, &self.sampler, size);
             }
+            if inku_diag::flags::BACKDROP_FLUID.on() {
+                self.fluid.step(&self.device, (u.a[0] as u32, u.a[1] as u32), 1.0 + 2.0 * OVER, self.lens.light(), |view, pipeline, seen| {
+                    let mut pass = begin(encoder, &[view]);
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(0, &self.bind, &[offset as u32]);
+                    pass.set_bind_group(3, seen, &[]);
+                    pass.draw(0..3, 0..1);
+                });
+            } else {
+                self.fluid.rest(&self.device);
+            }
             let mut pass = begin(encoder, &self.small.views.each_ref());
             pass.set_pipeline(&self.coarse);
             pass.set_bind_group(0, &self.bind, &[offset as u32]);
+            pass.set_bind_group(3, &self.fluid.bind, &[]);
             pass.draw(0..3, 0..1);
+        }
+        if sounding && inku_diag::flags::BACKDROP_LENS.on() {
+            self.lens.draw(&self.device, (u.a[0] as u32, u.a[1] as u32), view, |views, pipeline, seen| {
+                let mut pass = begin(encoder, views);
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &self.bind, &[offset as u32]);
+                pass.set_bind_group(1, &self.small.bind, &[]);
+                pass.set_bind_group(3, &self.fluid.bind, &[]);
+                if let Some(seen) = seen {
+                    pass.set_bind_group(2, seen, &[]);
+                }
+                pass.draw(0..3, 0..1);
+            });
+            return;
+        }
+        self.lens.rest();
+        if !sounding {
+            self.fluid.rest(&self.device);
         }
         let mut pass = begin(encoder, &[view]);
         pass.set_pipeline(&self.whole);
         pass.set_bind_group(0, &self.bind, &[offset as u32]);
         pass.set_bind_group(1, &self.small.bind, &[]);
+        pass.set_bind_group(3, &self.fluid.bind, &[]);
         pass.draw(0..3, 0..1);
     }
 }

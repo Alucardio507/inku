@@ -26,7 +26,8 @@ fn ripples(s: vec2<f32>) -> vec4<f32> {
     let on = s - u.sound.middle.xy;
     let turn = atan2(on.x, on.y);
     let side = clamp(on.x / (0.35 * size), -1.0, 1.0);
-    let ago = away * u.sound.how.y * 0.4 - u.sound.hit.w;
+    let rounder = loosened(s, away).x;
+    let ago = rounder * u.sound.how.y * 0.4 - u.sound.hit.w;
     let fades = exp(-away / (tune(K_RIPPLE_FAR) * u.sound.how.w));
     var moved = vec2<f32>(0.0); // (out, along)
     var high = vec2<f32>(0.0);
@@ -36,7 +37,7 @@ fn ripples(s: vec2<f32>) -> vec4<f32> {
         // tear all that is seen through it along a line round the canvas.)
         let after = ago - u.sound.room.z;
         if u.sound.room.y > 0.0 && after > 0.0 {
-            loud += 0.7 * u.sound.room.y * smoothstep(0.0, 5.0, after) * kept_four(after, g);
+            loud += 0.7 * u.sound.room.y * smoothstep(0.0, 12.0, after) * kept_four(after, g);
         }
         for (var c = 0; c < 4; c++) {
             let k = g * 4 + c;
@@ -46,7 +47,7 @@ fn ripples(s: vec2<f32>) -> vec4<f32> {
             // On the side it is heard on; what the two sides do not share is out of step there.
             let v = loud[c] * loud[c] * max(1.0 + 0.9 * side * u.sound.pan[b / 4][b % 4], 0.0);
             let winds = f32(k % 5 - 2) * f32(1 + k / 6);
-            let phase = away * 6.2831853 / long - u.sound.phases[g][c] + winds * turn + 1.6 * side * u.sound.apart[b / 4][b % 4];
+            let phase = rounder * 6.2831853 / long - u.sound.phases[g][c] + winds * turn + 1.6 * side * u.sound.apart[b / 4][b % 4];
             let much = tune(K_RIPPLE_HIGH) * size * pow(long / (0.30 * size), 0.8) * v;
             let up = sin(phase);
             if k % 3 == 2 {

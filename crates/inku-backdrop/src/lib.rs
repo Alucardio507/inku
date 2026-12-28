@@ -24,6 +24,8 @@
 //!   old flat backdrop. Removing this feature = deleting this folder and its few call sites.
 //! * It can move to what the computer plays (`sound`). Then nothing can be drawn ahead.
 
+mod fluid;
+mod lens;
 mod passes;
 mod sound;
 pub mod stage;
@@ -60,7 +62,7 @@ const GAPS: usize = 8;
 const STILL_FRAMES: u32 = 3;
 /// Bytes between two frames' uniforms in the uniform buffer (a multiple of every device's
 /// dynamic offset alignment, which is at most 256).
-const STRIDE: u64 = 45056;
+const STRIDE: u64 = 61440;
 const _: () = assert!(std::mem::size_of::<Uniforms>() as u64 <= STRIDE);
 /// Readbacks kept in flight at most (1 during a gesture).
 const RING: usize = 3;
@@ -86,7 +88,7 @@ const DEFAULT_PALETTE: [u32; 5] = [0x1a1a2e, 0x16213e, 0x0f3460, 0x2b2d42, 0x3d1
 
 /// (After `tune::wgsl`.)
 const SHADER: &str = concat!(include_str!("backdrop.wgsl"), include_str!("wake.wgsl"), include_str!("sound/print.wgsl"), include_str!("sound/sound.wgsl"), include_str!("sound/ripples.wgsl"),
-    include_str!("sound/scope.wgsl"), include_str!("sound/notes.wgsl"), include_str!("sound/scenes.wgsl"), include_str!("sound/living.wgsl"));
+    include_str!("sound/scope.wgsl"), include_str!("sound/notes.wgsl"), include_str!("sound/scenes.wgsl"), include_str!("sound/fluid.wgsl"), include_str!("sound/living.wgsl"), include_str!("sound/lens.wgsl"));
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -104,6 +106,8 @@ struct Uniforms {
     warp: [[f32; 4]; 2],
     edge: [[f32; 4]; EDGES],
     wake: [[f32; 4]; wake::DRAWN],
+    was: [f32; 4],
+    was_m: [f32; 4],
     sound: sound::Heard,
 }
 
@@ -438,6 +442,8 @@ struct Anim {
     /// 0 = the canvas fills the window .. 1 = zoomed far out: the background's light evens out and
     /// the border's shadow and glow fit the small canvas.
     small: f32,
+    /// Where the canvas was in the last frame, as `Uniforms::was` and `was_m` have it (all 0: there was none).
+    was: [[f32; 4]; 2],
     /// What the sound does to it.
     pulse: Pulse,
     /// What the pointer does to it.
@@ -505,6 +511,7 @@ impl Backdrop {
                 colourless: 0.0,
                 colourless_goal: false,
                 small: 0.0,
+                was: [[0.0; 4]; 2],
                 pulse: Pulse::default(),
                 wake: Wake::default(),
             },
@@ -710,6 +717,9 @@ impl Anim {
     fn advance(&mut self, (dt, goes): (f32, f32), place: &Placement, lagging: bool, sound: &Sound, busy: bool) -> Look {
         self.clock += goes as f64;
         self.pulse.ways = place.ways();
+        self.pulse.view = sound::View { half: [0.5 * place.canvas.0 * place.zoom, 0.5 * place.canvas.1 * place.zoom], window: [place.size.0, place.size.1] };
+        // (From the canvas's middle, in the world's px.)
+        self.pulse.finger = place.stirring().filter(|p| p.seen).map(|p| ([(p.at[0] - 0.5 * place.canvas.0) * place.zoom, (p.at[1] - 0.5 * place.canvas.1) * place.zoom], p.pressed));
         self.pulse.advance(goes, sound, busy);
         self.pulse.tint(dt, (&self.canvas, &self.cover, self.cover_first));
         self.wake.advance(dt, place.zoom, place.stirring());
@@ -829,11 +839,14 @@ impl Anim {
             warp,
             edge: self.edge,
             wake: self.wake.drawn(|on| std::array::from_fn(|i| (on[i] - place.world_at()[i]) * zoom)),
+            was: self.was[0],
+            was_m: self.was[1],
             sound: bytemuck::Zeroable::zeroed(),
         };
         for (p, c) in u.pal.iter_mut().zip(&shown) {
             *p = lab(*c);
         }
+        self.was = [[u.d[0], u.d[1], zoom, 0.0], u.m];
         self.pulse.apply(&mut u);
         Look { u, w, h, hint }
     }

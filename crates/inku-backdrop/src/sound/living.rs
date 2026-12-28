@@ -1,5 +1,5 @@
 //! What lives in the background when its own sound is heard (`turns` says when), all drawn by living.wgsl:
-//! motes, crisp dots that rise from the canvas for single notes, the figures of a held bass, shafts of light, cells
+//! motes, crisp dots that rise from the canvas for single notes, the figures of a held bass, cells
 //! (`life`); and the storm: a whirl round the canvas that only a song that has raged for long brings about (`Song::wild`).
 //! In calm music the canvas floats a little: its shadow widens as the music swells.
 
@@ -34,7 +34,6 @@ struct Mote {
 /// How much there is of each, 0..1 (`Turns`, `Song::wild`).
 #[derive(Clone, Copy, Default)]
 pub(super) struct Much {
-    pub(super) shafts: f32,
     pub(super) motes: f32,
     pub(super) figures: f32,
     pub(super) life: f32,
@@ -54,26 +53,23 @@ pub(super) struct Living {
     before: usize,
     way: f32,
     next: (usize, f32),
-    /// How strongly the bass sounds, the voice, eased.
+    /// How strongly the bass sounds, eased.
     bass: f32,
-    voice: f32,
     life: Life,
-    /// How far the whirl has turned, the shafts' own slow clock (radians).
+    /// How far the whirl has turned (radians).
     whirl: f32,
-    slow: f32,
     float: f32,
 }
 
 impl Living {
     pub(super) fn new() -> Living {
-        Living { much: Much::default(), motes: [Mote { turn: 0.0, note: 0.0, strength: 0.0, age: 1e6 }; MOTES], notes: 0, last_note: 0.0, risen: 0, since: 1e6, figure: 0, before: 0, way: 1.0, next: (0, 0.0), bass: 0.0, voice: 0.0, life: Life::new(), whirl: 0.0, slow: 0.0, float: 0.0 }
+        Living { much: Much::default(), motes: [Mote { turn: 0.0, note: 0.0, strength: 0.0, age: 1e6 }; MOTES], notes: 0, last_note: 0.0, risen: 0, since: 1e6, figure: 0, before: 0, way: 1.0, next: (0, 0.0), bass: 0.0, life: Life::new(), whirl: 0.0, float: 0.0 }
     }
 
     /// `speed`, `calm`, `period`: the song's (`Song`); `loud`: how loud it is, 0..1.
     pub(super) fn advance(&mut self, dt: f32, sound: &Sound, much: Much, loud: f32, (speed, calm, period): (f32, f32, f32)) {
         let ease = |now: &mut f32, goal: f32, tau: f32| *now += (goal - *now) * (1.0 - (-dt / tau).exp());
         self.much = much;
-        self.slow = (self.slow + 0.10 * dt * speed) % TAU;
         self.whirl = (self.whirl + dt * (0.8 + 0.9 * speed) * K::StormSpeed.get() * much.wild.sqrt()) % TAU;
         let float = calm * loud * sound.volume * (0.5 + 0.5 * sound.swell.max(0.0));
         ease(&mut self.float, float, if sound.volume > 0.02 { 2.5 } else { 1.2 });
@@ -106,15 +102,12 @@ impl Living {
         if top != self.figure && fine[top] > 0.3 && self.next.1 > SURE && self.way >= 1.0 {
             (self.before, self.figure, self.way) = (self.figure, top, 0.0);
         }
-        let voice = sound.bands[6..12].iter().fold(0.0f32, |a, &b| a.max(b)) * loud;
-        let tau = if voice > self.voice { 0.35 } else { 0.9 };
-        ease(&mut self.voice, voice, tau);
         self.life.advance(dt, sound, much.life > 0.0, period);
     }
 
     pub(super) fn live(&self) -> bool {
         let m = &self.much;
-        m.shafts.max(m.figures).max(m.wild) > super::STILL || self.float > super::STILL || self.life.live() || m.motes > 0.0 && self.motes.iter().any(|m| m.age < rises())
+        m.figures.max(m.wild) > super::STILL || self.float > super::STILL || self.life.live() || m.motes > 0.0 && self.motes.iter().any(|m| m.age < rises())
     }
 
     /// How much wider the canvas's shadow is.
@@ -125,8 +118,8 @@ impl Living {
     pub(super) fn draw(&self, heard: &mut Heard) {
         let m = &self.much;
         let [n, o] = [self.figure, self.before].map(|i| FIGURES[i]);
-        heard.living = [m.shafts * (0.35 + 0.65 * self.voice), m.motes, m.figures * (0.45 + 0.55 * self.bass), m.life];
-        heard.storm = [m.wild, self.whirl, self.slow, super::smoothstep(0.0, 1.0, self.way)];
+        heard.living = [0.0, m.motes, m.figures * (0.45 + 0.55 * self.bass), m.life];
+        heard.storm = [m.wild, self.whirl, 0.0, super::smoothstep(0.0, 1.0, self.way)];
         heard.grown[2] = (-3.0 * self.way * RUNS / RUNS.max(0.1)).exp() * (self.way < 1.0) as u8 as f32;
         heard.plate = [n[0], n[1], o[0], o[1]];
         heard.motes = self.motes.map(|m| {

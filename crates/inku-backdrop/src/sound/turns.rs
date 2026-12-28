@@ -26,8 +26,6 @@ pub(super) enum Extra {
     Runners,
     /// A petal for each long note: chords that are held.
     Petals,
-    /// Shafts of light past the canvas, which throws its shadow into them: a voice or a tune drawn out.
-    Shafts,
     /// Motes of light that rise from the canvas, one a note: single notes in quiet music.
     Motes,
     /// The figures sand draws on a plate that sounds, another for each pitch: a bass that is held.
@@ -44,8 +42,8 @@ pub(super) enum Extra {
 
 use Extra::*;
 
-const EXTRAS: usize = 13;
-const ALL: [Extra; EXTRAS] = [Spiral, Pixels, Letters, Tongues, Runners, Petals, Shafts, Motes, Figures, Sort, Fall, Poster, Life];
+const EXTRAS: usize = 12;
+const ALL: [Extra; EXTRAS] = [Spiral, Pixels, Letters, Tongues, Runners, Petals, Motes, Figures, Sort, Fall, Poster, Life];
 /// How long it listens before it first chooses (s).
 const FIRST: f32 = 4.0;
 /// By then it is known better, and it chooses once more as if there were none (s).
@@ -166,7 +164,6 @@ impl Turns {
             Tongues => ramp(0.45, 0.85, self.full) * (0.45 + 0.35 * fire),
             Runners => ramp(2.5, 6.5, self.notes) * ramp(0.2, 0.5, self.tune) * (0.5 + 0.25 * fire),
             Petals => 0.9 * lasting * (1.0 - 0.6 * fire) * (1.0 - 0.6 * self.sung),
-            Shafts => 1.15 * self.sung * (1.0 - 0.4 * fire),
             Motes => ramp(0.3, 0.9, self.notes) * ramp(7.0, 4.5, self.notes) * ramp(2.4, 1.0, self.drums) * ramp(0.6, 0.95, pulse) * (0.2 + 0.7 * calm),
             Figures => self.drone * (0.85 + 0.15 * fire) * (1.0 - 0.4 * ramp(1.0, 3.0, self.drums)),
             Sort => ramp(0.12, 0.4, self.tune) * ramp(0.35, 0.65, fire) * ramp(1.0, 2.0, self.drums) * 0.8,
@@ -246,7 +243,7 @@ impl Turns {
     }
 
     pub(super) fn names() -> [&'static str; EXTRAS] {
-        ["Spiral", "Pixels", "Letters", "Tongues", "Runners", "Petals", "Shafts", "Motes", "Figures", "Sort", "Fall", "Poster", "Life"]
+        ["Spiral", "Pixels", "Letters", "Tongues", "Runners", "Petals", "Motes", "Figures", "Sort", "Fall", "Poster", "Life"]
     }
 
     /// For who tunes them, in their order.
@@ -308,7 +305,7 @@ mod tests {
         });
         let of = |i: usize, extra: Extra| all[i].0[extra as usize];
         let (ambient, piano, ballad, house, metal) = (0, 1, 2, 3, 4);
-        assert!(of(ambient, Figures) + of(ambient, Petals) > 0.4 && of(piano, Motes) > 0.4 && of(ballad, Figures) + of(ballad, Shafts) > 0.2);
+        assert!(of(ambient, Figures) + of(ambient, Petals) > 0.4 && of(piano, Motes) > 0.4 && of(ballad, Figures) + of(ballad, Petals) > 0.2);
         assert!(of(house, Life) > 0.1 && of(house, Life) < 0.6 && of(metal, Poster) > 0.1 && of(6, Fall) > 0.1 && of(house, Fall) > 0.05);
         for calm in [ambient, piano, ballad] {
             assert!(all[calm].1 <= 1 && [Spiral, Pixels, Letters, Sort, Fall, Poster, Life].iter().all(|&e| of(calm, e) == 0.0), "{:?}", all[calm]);

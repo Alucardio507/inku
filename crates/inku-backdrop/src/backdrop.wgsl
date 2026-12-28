@@ -12,6 +12,8 @@ struct U {
     warp: array<vec4<f32>, 2>, // the warp's phases this frame: (x1, y1, x2, y2), (x3, y3, how far zoomed out 0..1, -)
     edge: array<vec4<f32>, 16>, // the drawing's colours around its border (OKLab, opacity), see `EDGES`
     wake: array<vec4<f32>, 44>, // where the pointer has stirred it (wake.wgsl)
+    was: vec4<f32>,            // where the canvas was in the last frame: as `d.xy`, `c.z` (0 = there was none)
+    was_m: vec4<f32>,          // and as `m`
     sound: Heard,              // what the sound does (sound.wgsl); all 0 = nothing
 };
 @group(0) @binding(0) var<uniform> u: U;
@@ -264,7 +266,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     // (No dither noise: the picture is half floats, so GSK's upscale interpolates exact values
     // and only the screen's own last rounding is left. Noise at this scale would be blotches.)
     if u.sound.how.x > 0.0 {
-        return vec4<f32>(sounding(pos.xy), 1.0);
+        return vec4<f32>(sounding(pos.xy).colour, 1.0); // (without the lens)
     }
     let s = world(pos.xy * u.c.xy);
     let hand = wake(s) * smoothstep(0.0, 70.0, canvas_distance(s)); // (the canvas's shadow stays put)

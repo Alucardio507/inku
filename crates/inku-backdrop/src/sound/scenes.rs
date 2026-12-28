@@ -1,4 +1,4 @@
-//! The scenes: the shapes the sheet of glass takes (drawn by scenes.wgsl), and the director that
+//! The scenes: the currents of the fluid (`stirs` in fluid.wgsl), and the director that
 //! picks the ones that suit the music. One leads and holds for a passage: it goes on until the
 //! music itself is another for some seconds, then melts into the next. What is heard decides and nothing else (no
 //! clock, no memory of what was there before), so the same passage has the same scene whenever it comes. As the music gets fuller

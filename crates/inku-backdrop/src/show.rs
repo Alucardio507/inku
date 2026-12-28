@@ -122,7 +122,7 @@ fn follows(seen: &[&Measured]) -> f32 {
 ///   after it (any moment will do) nothing is drawn: a table (REPORT) says what was heard and what
 ///   the picture did, passage by passage;
 /// * `stir`: a pointer moves about at the left; `0`..: only that scene; `full`: at the window's own
-///   size; `turned=degrees`: the view rolled; `zoom=0.3`: zoomed; `scale=2`: a finer screen; `only=Sort` (any `turns::Extra`, or two: `Life+Letters`): that effect alone; `dots=1`: that dither (`print::Print::dots`); `rip=2,1.5`: that rip, so many seconds after it began; `press=seconds`: a press at the left, held for a second (with `spam`: many quick ones); `kind=Metal` (any `inku_audio::testing::Kind`, sound `-`): 60 s of that song; `cover=rrggbb,rrggbb`: the colours of the cover of what is playing (`coverfirst`: they lead); `tuned=file`: that tuning (the user's own: `~/.local/share/inku/music-background.conf`); `view=3`: one of `stage::VIEWS`; `filled`: a song that begins on a ground of strong colour; `cost`: what a picture takes the GPU, and listening the CPU.
+///   size; `turned=degrees`: the view rolled; `zoom=0.3`: zoomed; `scale=2`: a finer screen; `only=Sort` (any `turns::Extra`, or two: `Life+Letters`): that effect alone; `over=Rays` (any `over::Over`, or `Shock`): that over it all; `dots=1`: that dither (`print::Print::dots`); `rip=2,1.5`: that rip, so many seconds after it began; `press=seconds`: a press at the left, held for a second (with `spam`: many quick ones); `kind=Metal` (any `inku_audio::testing::Kind`, sound `-`): 60 s of that song; `cover=rrggbb,rrggbb`: the colours of the cover of what is playing (`coverfirst`: they lead); `tuned=file`: that tuning (the user's own: `~/.local/share/inku/music-background.conf`); `view=3`: one of `stage::VIEWS`; `filled`: a song that begins on a ground of strong colour; `cost`: what a picture takes the GPU, and listening the CPU.
 #[test]
 #[ignore = "writes a video"]
 fn sound_show() {
@@ -226,6 +226,9 @@ fn sound_show() {
         if let Some(only) = how.iter().find_map(|h| h.strip_prefix("only=")) {
             anim.pulse.hold_extra(only);
         }
+        if let Some(over) = how.iter().find_map(|h| h.strip_prefix("over=")) {
+            anim.pulse.hold_over(over);
+        }
         if let Some((rip, age)) = how.iter().find_map(|h| h.strip_prefix("rip=")?.split_once(',')) {
             anim.pulse.hold_rip(rip.parse().expect("which"), age.parse().expect("seconds"));
         }
@@ -245,6 +248,11 @@ fn sound_show() {
         }
         if let Some(stills) = &stills {
             if !stills.contains(&frame) {
+                // (The seconds before are drawn too: trails are left by them, and the fluid is what they made it.)
+                if stills.iter().any(|&s| (frame..frame + 480).contains(&s)) {
+                    gpu.submit(look.w, look.h, &look.u, false);
+                    collected(&mut gpu);
+                }
                 continue;
             }
             println!("{:.1} s: {:?}", frame as f64 / 60.0, heard[now.min(heard.len() - 1)]);

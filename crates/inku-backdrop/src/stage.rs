@@ -29,8 +29,8 @@ const RINGS: f32 = 0.45;
 pub const LATELY: f32 = 12.0;
 pub const VIEWS: [(&str, &str); 6] = [
     ("Picture", "As it is"),
-    ("Glass", "The sheet of glass: grey is flat, red and green lean sideways and down, blue is light held in it"),
-    ("Light", "Light in the air: bass red, low mids green, voice and shafts blue"),
+    ("Fluid", "How the fluid slopes: grey is flat, red and green lean sideways and down, blue is light held at the canvas"),
+    ("Light", "Light in the air: bass red, low mids green, voice blue"),
     ("Ripples", "How far every pitch moves the picture: grey is not at all"),
     ("Bending", "How far each place is seen from where it lies: black is not at all, white is far"),
     ("Inks", "How much is drawn: the bass's colour red, the voice's green, lines and shapes blue"),

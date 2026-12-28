@@ -1,9 +1,8 @@
 // The sound in the background (sound/mod.rs): the canvas gives off what is heard as light in the
 // air. At a distance from it shows what was heard that long ago, so a hit is a thin ring going out
 // and a held note a wide one; tongues of light stand on its border. All of it is drawn in two inks
-// and the main line's (colours.rs), never mixed into others. Over it lies one sheet of liquid glass
-// (scenes.wgsl), thin and soft: it bends that light in the shape of the scene, and hardly has any
-// of its own.
+// and the main line's (colours.rs), never mixed into others. All of it is in a fluid
+// (fluid.wgsl), which has the energy, bends what is seen through it softly and glows where it is dense.
 struct Heard {
     how: vec4<f32>,    // strength (0 = none), px -> history samples, samples since the newest one, how far swells carry (px)
     from_: vec4<f32>,  // the side it comes from (its x, px), how much of the swells comes from: the canvas, the window's border, that side
@@ -39,8 +38,8 @@ struct Heard {
     bent: vec4<f32>,   // how deep they are, how sharp, how far they whirl (signed), how rough
     fire: vec4<f32>,   // how energetic the song is, 0..1; how far colours part; how much there is of the pixels, of the tongues
     inks: array<vec4<f32>, 3>, // the bass's colour (OKLab), the voice's, the main line's; last: 1 = darker than the background
-    living: vec4<f32>, // how much there is of the shafts, the motes, the bass's figure, the cells
-    storm: vec4<f32>,  // how much of a storm, how far it has turned, the shafts' clock (radians), how far from the last figure to this
+    living: vec4<f32>, // how much there is of -, the motes, the bass's figure, the cells
+    storm: vec4<f32>,  // how much of a storm, how far it has turned, -, how far from the last figure to this
     plate: vec4<f32>,  // the figure's waves each way, the last one's
     stiff: vec4<f32>,  // how much the main line keeps its own shape; how wide a dot is, and a cell (px); which beat it is
     print_: vec4<f32>, // which dots; the rip: 1 = there is one, -, what is seen through it
@@ -50,6 +49,14 @@ struct Heard {
     grown: vec4<f32>,  // for how long there has been music (0..1): what is subtle shows more; how far the pitches turn the inks' hue; another figure just now; how long ago the rip began (s)
     motes: array<vec4<f32>, 8>,  // see living.wgsl
     cells: array<vec4<u32>, 144>, // 48 x 48 cells, a byte each
+    fluid: vec4<f32>,  // whether there is music for it, 0..1, how long the frame is (s), how far it has streamed outwards (turns), the beat, rounded (`swell`)
+    panes: vec4<f32>,  // the glass's own slow clock (radians), how far it has streamed outwards (turns), -, -
+    layers: vec4<f32>, // how sharp, how liquid, how hazy it is, 0..1 each, its breath (-1..1)
+    beings: array<vec4<f32>, 6>, // of each that swims in it: where, how it goes (sizes, a second); its light, its pitch (beings.rs)
+    nerves: array<vec4<f32>, 2>, // how far out an impulse is (sizes), its direction (radians), how strong
+    over: array<vec4<f32>, 2>, // what comes over it all (over.rs): rays, -, -, light left standing; the lens looking further out, how far out the shock is (of the size), how strong
+    echoes: array<vec4<f32>, 13>, // the rings it lets go of (the first: the main one itself): how strong, how hard pressed, how sharp
+    lines: array<vec4<u32>, 832>, // how far out each is (of the size), 512 points, two to a number, from above round to there again
     tune: array<vec4<f32>, TUNED>, // what can be set by hand (tune.rs): `tune(K_...)`
 };
 
@@ -123,13 +130,14 @@ fn stroke(d: f32, half_: f32) -> f32 {
     return clamp((half_ - abs(d)) / px + 0.5, 0.0, 1.0) * min(half_ / (0.5 * px), 1.0);
 }
 
-// The rings hits let go of, `away` px from the canvas in the direction `turn`. A hard hit's is clean; a soft or a sung one's (and in soft music
+// The rings hits let go of, in the direction `turn`, `at_` as `loosened` has it. A hard hit's is clean; a soft or a sung one's (and in soft music
 // all of them) is a wobbly outline in the liquid: it opens into the song's figure (`swayed`: how far out it is seen there), wider and softer as it
 // goes, and where it lies under a slope of the glass (`parted`, px) its colours come apart.
 // The clean one: a front as sharp as a cut, drawn by
 // the sound it left with: bold where that was loud, a hair or nothing where it was still. Hair lines follow
 // it closer and closer, and the strip between is glass.
-fn hits(away: f32, swayed: f32, turn: f32, parted: f32) -> Hits {
+fn hits(at_: vec2<f32>, swayed: f32, turn: f32, parted: f32) -> Hits {
+    let away = at_.x;
     let pitch = abs(turn) / 3.14159265;
     // (Between two ranges as between their middles: a step would break the line.)
     let at = clamp(pitch * 16.0 - 0.5, 0.0, 14.999);
@@ -170,7 +178,7 @@ fn hits(away: f32, swayed: f32, turn: f32, parted: f32) -> Hits {
         }
         let loose = smoothstep(0.0, 0.16 * size, r.x);
         let own = shape_of(i, turn) * there;
-        let x = away - r.x - loose * size * tune(K_RING_CLEAN_WOBBLE) * r.w * own;
+        let x = (away - r.x - loose * size * tune(K_RING_CLEAN_WOBBLE) * r.w * own) / at_.y;
         let bold = mix(0.7, smoothstep(0.02, 0.50, abs(own)), loose);
         let xs = x - vec3<f32>(1.0, 0.0, -1.0) * tune(K_RING_PART) * size * 0.006 * loose * u.sound.fire.y; // (red ahead)
         let half_ = (0.45 + (0.5 + 1.3 * r.w) * bold) * fine_;
@@ -203,70 +211,38 @@ fn hued(ink: vec3<f32>, pitch: f32, much: f32) -> vec3<f32> {
     return vec3<f32>(ink.x - 0.10 * bare * much * step(0.6, ink.x), turned_ + bare * much * 0.10 * vec2<f32>(cos(of_), sin(of_)));
 }
 
-fn sheet(s: vec2<f32>) -> Sheet {
-    let away = max(canvas_distance(s), 0.0);
-    var out = border(s, away);
-    out.h += liquid(s, away);
-    let a = u.sound.scenes[0];
-    let b = u.sound.scenes[1];
-    if a.x > 0.003 {
-        let v = stream(s, away);
-        out = Sheet(out.h + a.x * v.h, out.a + a.x * v.a, out.b + a.x * v.b);
-    }
-    if a.y > 0.003 {
-        let v = reeds(s);
-        out = Sheet(out.h + a.y * v.h, out.a + a.y * v.a, out.b + a.y * v.b);
-    }
-    if a.z > 0.003 {
-        let v = aurora(s);
-        out = Sheet(out.h + a.z * v.h, out.a + a.z * v.a, out.b + a.z * v.b);
-    }
-    if a.w > 0.003 {
-        let v = drops(s);
-        out = Sheet(out.h + a.w * v.h, out.a + a.w * v.a, out.b + a.w * v.b);
-    }
-    if b.x > 0.003 {
-        let v = bloom(s, away);
-        out = Sheet(out.h + b.x * v.h, out.a + b.x * v.a, out.b + b.x * v.b);
-    }
-    if u.sound.living.z > 0.003 {
-        let v = figures(s, away);
-        out = Sheet(out.h + v.h, out.a + v.a, out.b + v.b);
-    }
-    return out;
-}
-
-// The small pictures (passes.rs) that are looked up below: the plain background in OKLab and the light in the air (`air`); the
-// glass, as its slope (x, y) and the light held in it; the ripples (ripples.wgsl).
+// The small pictures (passes.rs) that are looked up below: the ground in OKLab, and how hazy it is there; how the
+// deeper pane of glass rises (x, y) and the light at the canvas's border; the ripples (ripples.wgsl); how high both panes stand, the
+// deeper one's first, and how the upper one rises (`panes_at`).
 @group(1) @binding(0) var coarse_look: texture_2d<f32>;
 @group(1) @binding(1) var coarse_glass: texture_2d<f32>;
 @group(1) @binding(2) var smoothly: sampler;
 @group(1) @binding(3) var coarse_ripples: texture_2d<f32>;
+@group(1) @binding(4) var coarse_skin: texture_2d<f32>;
 const OVER = 0.1; // how far they reach past the window on each side
 
 struct Coarse {
     @location(0) look: vec4<f32>,
     @location(1) glass: vec4<f32>,
     @location(2) ripples: vec4<f32>,
+    @location(3) skin: vec4<f32>,
 };
-
-fn glass(s: vec2<f32>) -> vec4<f32> {
-    // One sheet. Its slopes are taken over some px, so its edges are clean and none is jagged.
-    let g = tune(K_GLASS_SMOOTH);
-    let here = sheet(s);
-    let right = sheet(s + vec2<f32>(g, 0.0));
-    let below = sheet(s + vec2<f32>(0.0, g));
-    var slope = (vec2<f32>(right.h, below.h) - here.h) / g * min(u.sound.how.x, 1.5);
-    slope /= sqrt(1.0 + 0.7 * dot(slope, slope));
-    return vec4<f32>(slope, (here.a + right.a + below.a) / 3.0, (here.b + right.b + below.b) / 3.0);
-}
 
 @fragment
 fn fs_coarse(@builtin(position) pos: vec4<f32>) -> Coarse {
     let window = u.a.xy * u.c.xy;
     let size = clamp(ceil(u.a.xy * (1.0 + 2.0 * OVER) / 2.0), vec2<f32>(2.0), vec2<f32>(1920.0));
     let at = world((pos.xy / size * (1.0 + 2.0 * OVER) - OVER) * window);
-    return Coarse(vec4<f32>(look(at / u.c.xy), air(at, max(canvas_distance(at), 0.0))), glass(at), ripples(at));
+    let away = max(canvas_distance(at), 0.0);
+    var held = border(at, away);
+    if u.sound.living.z > 0.003 {
+        let v = figures(at, away);
+        held = Sheet(held.a + v.a, held.b + v.b);
+    }
+    let k = panes_at(at, away);
+    let size_ = u.sound.middle.z;
+    let ground = washed(look(at / u.c.xy), (at - u.sound.middle.xy) / size_, away / size_);
+    return Coarse(vec4<f32>(ground, k.haze), vec4<f32>(k.deep, held.a, held.b), ripples(at), vec4<f32>(k.h, k.top));
 }
 
 // Where a place is in them.
@@ -294,11 +270,41 @@ fn figure(turn: f32, far: f32) -> f32 {
     return u.sound.bent.x * (mix(lobes(turn, f.x, far), lobes(turn, f.y, far), f.z) + rough);
 }
 
-fn sounding(place: vec2<f32>) -> vec3<f32> {
+// Both panes as they are seen at a place: the deeper one through the other.
+struct Glass {
+    deep: Pane,
+    top: Pane,
+    sharp: f32,
+    haze: f32,
+};
+
+fn glass_at(s: vec2<f32>, free: f32) -> Glass {
+    let v = textureSampleLevel(coarse_skin, smoothly, small(s), 0.0);
+    let haze = textureSampleLevel(coarse_look, smoothly, small(s), 0.0).w;
+    let sharp = clamp(u.sound.layers.x + 0.4 * (0.4 - haze), 0.0, 1.0);
+    let top = pane(v.y, v.zw, sharp, haze);
+    let under = small(s + free * top.leans * tune(K_GLASS_BEND) * u.sound.middle.z);
+    let deep = pane(textureSampleLevel(coarse_skin, smoothly, under, 0.0).x, textureSampleLevel(coarse_glass, smoothly, under, 0.0).xy, 0.6 * sharp, min(haze + 0.25, 1.0));
+    return Glass(deep, top, sharp, haze);
+}
+
+fn through_glass(s: vec2<f32>, free: f32) -> vec2<f32> {
+    let g = glass_at(s, free);
+    return g.deep.leans + g.top.leans;
+}
+
+// What is seen at a place.
+struct Seen {
+    colour: vec3<f32>, // (sRGB)
+    light: vec4<f32>,  // what gives light there, in linear light, times how much (w): for the lens
+    blur: f32,         // how far out of focus it is, 0..1
+};
+
+fn sounding(place: vec2<f32>) -> Seen {
     let exact = world(place * u.c.xy);
     let d = canvas_distance(exact);
     if d < -8.0 {
-        return srgb(shaded(textureSampleLevel(coarse_look, smoothly, small(exact), 0.0).xyz, canvas_shade(exact))); // (under the canvas)
+        return Seen(srgb(shaded(textureSampleLevel(coarse_look, smoothly, small(exact), 0.0).xyz, canvas_shade(exact))), vec4<f32>(0.0), 0.0); // (under the canvas)
     }
     // Pixels: the light is printed in dots or letters (print.wgsl), on a ground that stays smooth. They spread from the canvas and draw back to it.
     let square = square_at(exact, u.sound.stiff.y);
@@ -348,7 +354,15 @@ fn sounding(place: vec2<f32>) -> vec3<f32> {
     let waves = textureSampleLevel(coarse_ripples, smoothly, small(pointed), 0.0);
     let drawn_in = whirl(pointed);
     // (A storm drowns the small waves: it is one great movement.)
-    let s = drawn_in.s + hand.xy + (1.0 - 0.6 * u.sound.storm.x) * min(share, 1.5) * (0.12 + 0.30 * u.sound.fire.x) * (1.0 + 0.4 * u.sound.grown.x) * smoothstep(0.0, 30.0, max(d, 0.0)) * tune(K_BEND_RIPPLES) * waves.xy;
+    let rippled = (1.0 - 0.6 * u.sound.storm.x) * min(share, 1.5) * (0.05 + 0.32 * u.sound.fire.x * u.sound.fire.x) * (1.0 + 0.4 * u.sound.grown.x) * smoothstep(0.0, 30.0, max(d, 0.0)) * tune(K_BEND_RIPPLES);
+    let s = drawn_in.s + hand.xy + rippled * waves.xy;
+    // (Only what is drawn is printed, sorted and falls: the soft planes stay whole, or their edges would be torn into steps.)
+    let torn = smoothstep(0.0, 0.2, max(max(u.sound.fire.z, u.sound.rip.w), max(u.sound.cut.x, u.sound.cut.y)));
+    var plane = s;
+    if torn > 0.0 {
+        let own = exact - rip.push;
+        plane = whirl(own).s + wake(own).xy * free + rippled * textureSampleLevel(coarse_ripples, smoothly, small(own), 0.0).xy;
+    }
     let away = max(canvas_distance(s), 0.0);
     // Straight away from the canvas, and along it.
     let e = 6.0;
@@ -363,23 +377,25 @@ fn sounding(place: vec2<f32>) -> vec3<f32> {
     let level = towards(turn);
 
     let sheet_ = textureSampleLevel(coarse_glass, smoothly, small(s), 0.0);
-    let slope = sheet_.xy;
-    let airy = textureSampleLevel(coarse_look, smoothly, small(s), 0.0).w + 1.5 * drawn_in.light;
+    let glass = glass_at(plane, free);
+    let slope = glass.deep.leans + glass.top.leans;
+    let airy = 1.5 * drawn_in.light;
     let held_a = sheet_.z;
     let held_b = sheet_.w;
 
-    // Rings are the canvas's shape where they start and come loose from it further out, as in water.
+    // Rings are the canvas's shape where they start and come loose from it further out, as in water: rounder and rounder.
+    let rounder = loosened(s, away).x;
     let free_of = smoothstep(0.0, 0.4 * size, away);
     // There they open into the song's own figure.
     let own_way = figure(turn, away / size);
     let loose = 1.0 + free_of * (own_way + 0.04 * sin(turn * 3.0 + clock * 0.4) + 0.03 * sin(turn * 5.0 - clock * 0.6));
     // Their outline is the sound itself: further out where the pitch of that direction was loud.
-    let ago = away * loose * u.sound.how.y - u.sound.how.z;
+    let ago = rounder * loose * u.sound.how.y - u.sound.how.z;
     // (Low below, high above; flat at both ends, where the two sides meet.)
     let tone = kept_at(ago * 0.4, 0.5 - 0.5 * cos(turn));
     let under = dot(slope, out) / (1.0 + 2.0 * abs(dot(slope, out)));
     // (Through the glass they are seen out of place: that is where the two are one.)
-    let gone = max(away * loose + 0.040 * size * own_way * smoothstep(0.05 * size, 0.16 * size, away) - tune(K_AIR_SHAPE) * size * tone * smoothstep(0.02 * size, 0.18 * size, away), 0.0) + under * 0.016 * size;
+    let gone = max(rounder * loose + 0.040 * size * own_way * smoothstep(0.05 * size, 0.16 * size, away) - tune(K_AIR_SHAPE) * size * tone * smoothstep(0.02 * size, 0.18 * size, away), 0.0) + under * 0.016 * size;
     let p = s / size;
     let wavy = 0.025 * size * (sin(p.x * 5.0 + 2.0 * p.y + clock * 0.4) + sin(p.y * 6.0 - 1.5 * p.x - clock * 0.3));
     let side = vec2<f32>(inward(s), abs(s.x - u.sound.from_.x)) + wavy;
@@ -394,8 +410,8 @@ fn sounding(place: vec2<f32>) -> vec3<f32> {
     let wild = 0.12 + 0.34 * u.sound.fire.x;
     // (Held: pushed further than the wave is wide the picture would fold over, with a torn edge.)
     let pushed_ = steep * tune(K_BEND_BASS);
-    var bend = share * wild * (out * (pushed_ * held(abs(pushed_), 0.05 * size) - (u.sound.hit.x * tune(K_BEND_HELD) + kick * tune(K_BEND_KICK)) * away * held(away, 0.4 * size))
-        + along * (u.sound.air.x * tune(K_BEND_SNAP) * exp(-away / (0.35 * size)) + w.z * tune(K_BEND_VOICE) * (1.0 + 2.0 * u.sound.sides.z) * sin(away * 0.011 - clock * 1.7)));
+    var bend = share * wild * (out * (mix(0.25, 1.0, wildly()) * pushed_ * held(abs(pushed_), 0.05 * size) - (swell() * tune(K_BEND_HELD) + wildly() * kick * tune(K_BEND_KICK)) * away * held(away, 0.4 * size))
+        + along * (wildly() * u.sound.air.x * tune(K_BEND_SNAP) * exp(-away / (0.35 * size)) + w.z * tune(K_BEND_VOICE) * (1.0 + 2.0 * u.sound.sides.z) * sin(away * 0.011 - clock * 1.7)));
     // A near sound swells towards you, a far one draws back; one that gets brighter lifts it all.
     // (Held, or a canvas zoomed in on would throw it far.)
     bend += on * held(length(on), 0.4 * size) * tune(K_BEND_NEAR) * (0.45 - u.sound.room.w) + vec2<f32>(0.0, tune(K_BEND_SWEEP) * size * u.sound.sides.y);
@@ -403,12 +419,23 @@ fn sounding(place: vec2<f32>) -> vec3<f32> {
     // (Glass bends blue more than red.)
     let prism = slope * tune(K_GLASS_PRISM) * size * (0.6 + 0.4 * u.sound.fire.x);
     // (Clean rings are cut into the liquid: they go with it and lie under the glass, but are in no pixels.)
-    let still = exact - rip.push + (s - pointed) + free * slope * tune(K_GLASS_BEND) * size;
+    // (Looked up at their own place where the rest is in pixels or columns, or they would break into dashes.)
+    var moved = s - pointed + free * slope * tune(K_GLASS_BEND) * size;
+    if printed || strewn || u.sound.cut.x > 0.01 || u.sound.cut.y > 0.003 {
+        let own = small(exact);
+        moved = whirl(exact).s - exact + hand.xy + rippled * textureSampleLevel(coarse_ripples, smoothly, own, 0.0).xy + free * through_glass(exact, free) * tune(K_GLASS_BEND) * size;
+    }
+    let still = exact - rip.push + moved;
     let still_on = still - u.sound.middle.xy;
     let still_away = max(canvas_distance(still), 0.0);
     let still_turn = atan2(still_on.x, still_on.y);
-    let struck = hits(still_away, gone, still_turn, under * 0.012 * size);
-    bend += out * struck.steep * tune(K_RING_BEND) * size * share * wild;
+    let still_rounder = loosened(still, still_away);
+    let struck = hits(still_rounder, gone, still_turn, under * 0.012 * size);
+    // (The other lines are firmer than the rest in a storm: wound up as far as that they would be a tangle.)
+    let laid_ = still - 0.75 * u.sound.storm.x * moved;
+    let laid_on = laid_ - u.sound.middle.xy;
+    let lines_ = echoes(loosened(laid_, max(canvas_distance(laid_), 0.0)), atan2(laid_on.x, laid_on.y), dot(laid_on, laid_on) / max(dot(laid_on, out), 0.3 * length(laid_on)));
+    bend += out * (struck.steep * wild + 1.6 * lines_.steep) * tune(K_RING_BEND) * size * share;
     // (It may not reach in to the canvas's shadow, which would be smeared out into dark bands.)
     let inwards = max(-dot(bend, out), 0.0);
     let room = max(away - 32.0, 0.0) + 1.0;
@@ -431,7 +458,7 @@ fn sounding(place: vec2<f32>) -> vec3<f32> {
     let long = petals(in_away, atan2(in_on.x, in_on.y), dot(in_on, in_on) / max(dot(in_on, out), 0.3 * length(in_on)));
     let more = 1.0 + 0.7 * u.sound.grown.x;
     // How far red and blue part here: the kick everywhere, more where a wave passes.
-    let parted = share * (1.0 - 0.6 * light) * u.sound.fire.y * tune(K_COLOUR_APART_WAVES) * size * (0.45 * kick + 0.7 * w.x + 1.6 * abs(steep) + 0.5 * (struck.bass.y + struck.voice.y) + 0.5 * abs(waves.w)) * (1.0 + 0.8 * u.sound.sides.w);
+    let parted = share * (1.0 - 0.6 * light) * u.sound.fire.y * tune(K_COLOUR_APART_WAVES) * size * (0.45 * kick * wildly() + 0.7 * w.x + 1.6 * abs(steep) + 0.5 * (struck.bass.y + struck.voice.y) + 0.5 * abs(waves.w) + 1.3 * lines_.pressed) * (1.0 + 0.8 * u.sound.sides.w);
     // (Held well within the way from the canvas to here: past that a colour would find nothing but the canvas's border, and
     // fill all up to some line round it.)
     let apart = parted * held(parted, 0.002 * size + 0.022 * size * away / (away + 0.10 * size));
@@ -445,21 +472,10 @@ fn sounding(place: vec2<f32>) -> vec3<f32> {
     // The wave the returning bass lets go of: one wide band of light.
     let x = (gone - u.sound.time.w) / (0.08 * size);
     let front = exp(-x * x) * u.sound.mood.x * tune(K_AIR_DROP);
-    // The lamp on the glass: a soft sheen, more of it at a snap.
+    // (Near the canvas the surface is nearly only clear: its edges and its shine are further out.)
     let lamp = vec2<f32>(cos(u.sound.mood.w), sin(u.sound.mood.w));
-    let n = normalize(vec3<f32>(-slope * 1.6, 1.0));
-    let facing = dot(n.xy, lamp);
-    // (Only light, never shade: it is a fluid, not a solid.)
-    // (And where the glass stands steep towards it the lamp itself shines in it, a patch with a clean edge.)
-    let steepness = dot(vec3<f32>(-slope * 2.4, 1.0) / sqrt(1.0 + 5.76 * dot(slope, slope)), vec3<f32>(lamp, 0.0));
-    let sheen = max(facing, 0.0) * max(facing, 0.0) * (0.04 + 0.14 * u.sound.time.y) * tune(K_GLASS_SHEEN);
-    let edges = vec3<f32>(0.58, 0.70, 0.82); // (red where it is less steep, blue where it is more: a rainbow's edge)
-    let mirrored = smoothstep(edges - 0.5 * tune(K_GLASS_EDGE), edges + 0.5 * tune(K_GLASS_EDGE), vec3<f32>(steepness)) * (0.5 + 0.5 * smoothstep(0.70, 0.95, steepness));
-    // Any rim of the glass, whichever way it faces, holds a hair of light.
     let tilt = length(slope);
-    let rims = pow(clamp(vec3<f32>(tilt) / (edges + 0.20), vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(4.0));
-    // (Brightest towards the lamp, and across from it, where the light leaves the glass again.)
-    let shine = (tune(K_GLASS_GLINT) * more * mirrored + tune(K_GLASS_RIM) * rims * (0.25 + 0.75 * facing * facing / max(dot(n.xy, n.xy), 1e-4))) * (0.25 + 0.75 * u.sound.mood.y) * smoothstep(0.02 * size, 0.10 * size, away) * share;
+    let outer = smoothstep(0.04, 0.42, rounder / size);
     let sharp = tune(K_AIR_SHARP) + 1.2 * u.sound.scenes[1].z; // (soft music has soft rings)
 
     // How strong what is drawn on the ground is: most at the canvas, little by the main line, more again past it, and
@@ -503,12 +519,31 @@ fn sounding(place: vec2<f32>) -> vec3<f32> {
     if rip.hole > 0.0 {
         through = below(rip, exact);
     }
+    // (Right at the canvas its own light and shade are left as they are.)
+    let posted = min(u.sound.cut.z, 1.0);
+    let free_ink = smoothstep(0.0, 0.05 * size, away);
+    var paper = vec3<f32>(0.0);
+    if posted > 0.003 {
+        paper = poster(textureSampleLevel(coarse_look, smoothly, small(s), 0.0).xyz, s + ground, away);
+    }
+    // What is deep down is bent most by the surface, as it is furthest from it; and light it gathers falls on what is under it.
+    let looks = plane + free * mote.lens;
+    let glassy = tune(K_GLASS_BEND) * size;
+    let airy_bend = (1.0 - torn) * (bend - slope * glassy);
+    let air_bend = 0.6 * airy_bend;
+    let deep_e = beneath(looks + free * (air_bend + (glass.top.leans + 2.0 * glass.deep.leans) * glassy));
+    let shown_ = free_ink * min(share, 1.0);
+    let ground_ = textureSampleLevel(coarse_look, smoothly, small(looks), 0.0).xyz;
+    let gathered = 1.0 + impulses(turn, rounder / size);
+    let down = tune(K_FLUID_DEEP) * deep_e / (1.0 + 0.5 * (deep_e.x + deep_e.y + deep_e.z)) * gathered;
+    let below_ = glowing(1.3 * deep_e * gathered, ground_);
+    let sky = textureSampleLevel(coarse_look, smoothly, small(plane + 0.20 * size * slope), 0.0).xyz + vec3<f32>(0.10, 0.0, 0.0);
     var colour = vec3<f32>(0.0);
     var inked = vec2<f32>(0.0);
     for (var i = 0; i < 3; i++) {
         let c = select(i, 1, printed); // (a dot is whole: its colours do not part)
         let part = f32(1 - c) * apart; // red ahead, blue behind
-        var lab = textureSampleLevel(coarse_look, smoothly, small(s + ground + free * (mote.lens + bend * (1.0 + 0.10 * f32(1 - c)) - prism * f32(1 - c) + out * part + sideways * f32(1 - c))), 0.0).xyz;
+        var lab = textureSampleLevel(coarse_look, smoothly, small(looks + free * ((airy_bend + slope * glassy) * (1.0 + 0.10 * f32(1 - c)) - prism * f32(1 - c) + (1.0 - torn) * (out * part + sideways * f32(1 - c)))), 0.0).xyz;
         let hit = vec2<f32>(struck.bass[c], struck.voice[c]);
         let v = arriving(gone, side, -part * 2.0);
         let ring = (pow(max(v.x, 0.0), sharp) + 0.2 * halo) * (0.65 + 0.7 * tone) * 0.70 + front;
@@ -517,18 +552,15 @@ fn sounding(place: vec2<f32>) -> vec3<f32> {
         let crest = (max(waves.z, 0.0) + max(waves.w, 0.0)) * wild;
         // How much of the bass's ink there is here, and of the voice's.
         // (A flat ground stays so: what is soft is faint on it, or it would be milk.)
-        let much = 1.15 * share * (vec2<f32>(tune(K_LOOK_SPIRAL_INK) * written[c], 0.0) + (1.0 - 0.65 * u.sound.hit.y) * more * vec2<f32>(
-            tune(K_AIR_RING) * ring + tune(K_AIR_MIDS) * v.y + tune(K_GLASS_HELD) * 0.08 * held_a + tune(K_AIR_CREST) * crest * free,
-            tune(K_LOOK_TONGUE_INK) * tongue + tune(K_AIR_VOICE) * v.z + tune(K_GLASS_HELD) * 0.09 * held_b + tune(K_LOOK_SHAFT_INK) * airy + 0.55 * mote.light) + tune(K_LOOK_PETAL_INK) * long.inks);
+        // (Light in the air lies under the glass.)
+        let calmer = 1.15 * share * (1.0 - 0.65 * u.sound.hit.y) * more;
+        let waves_ = calmer * vec2<f32>(tune(K_AIR_RING) * ring + tune(K_AIR_MIDS) * v.y + 0.08 * held_a + tune(K_AIR_CREST) * crest * free,
+            tune(K_AIR_VOICE) * v.z + 0.09 * held_b + 0.22 * airy + 0.55 * mote.light);
+        // (Light in the air is energy in the fluid: it shows where that is. Only dots and letters are printed with it.)
+        let much = 1.15 * share * (vec2<f32>(tune(K_LOOK_SPIRAL_INK) * written[c], 0.0) + tune(K_LOOK_PETAL_INK) * long.inks) + calmer * vec2<f32>(0.0, tune(K_LOOK_TONGUE_INK) * tongue) + dotted * waves_;
         var ink = vec2<f32>(tune(K_COLOUR_INK_BASS), tune(K_COLOUR_INK_VOICE)) * (1.0 - exp(-much));
         // Sorted: brightest where the column begins, as loud as its pitch is.
         ink = mix(ink, clamp(ink * (1.5 - 1.2 * column.x) + vec2<f32>(0.45 * level * (1.0 - column.x) * (1.0 - column.x), 0.0), vec2<f32>(0.0), vec2<f32>(0.85)), column.y);
-        // In flat steps, as a poster is printed.
-        if u.sound.cut.z > 0.0 {
-            let steps = tune(K_LOOK_POSTER_STEPS);
-            ink = mix(ink, floor(min(ink * 1.5, vec2<f32>(0.8)) * steps + 0.5) / steps, min(u.sound.cut.z, 1.0));
-        }
-        // (Fine lines are in no steps: they would break up.)
         ink = 1.0 - (1.0 - ink) * exp(-tune(K_RING_INK) * share * vec2<f32>(0.75, 0.55) * hit);
         ink *= mix(0.65, 1.0, faint);
         if printed {
@@ -547,37 +579,67 @@ fn sounding(place: vec2<f32>) -> vec3<f32> {
         }
         // What gives light lifts what is dark a little, on a flat ground hardly.
         let glow = tune(K_COLOUR_GLOW) * (much.x + much.y) * (1.0 - light) * (1.0 - 0.8 * u.sound.hit.y);
-        lab.x += (glow / (1.0 + 2.0 * glow) + min(share, 1.4) * sheen + 0.10 * hand.z * (1.0 - light)) * (1.0 - lab.x);
+        lab.x += (glow / (1.0 + 2.0 * glow) + 0.10 * hand.z * (1.0 - light)) * (1.0 - lab.x);
         var seen = vec3<f32>(clamp(lab.x, 0.0, 0.985), lab.yz);
         let plain = shaded(seen, shade);
+        // (Plane by plane, from the deepest up.)
+        let held_e = gathered * energy(looks + free * (air_bend + glass.top.leans * (glassy - tune(K_GLASS_PRISM) * size * f32(1 - c))), (1.0 - dotted) * waves_, glass.haze);
+        seen = plasma(seen, down, shown_, tune(K_FLUID_DARK));
+        seen = glazed(seen, glass.deep, 0.6 * glass.sharp, below_, sky, lamp, outer, 0.75 * shown_);
+        seen = plasma(seen, held_e, shown_, 0.0);
+        seen = glazed(seen, glass.top, glass.sharp, below_, sky, lamp, outer, shown_);
+        if posted > 0.003 {
+            seen = mix(seen, paper, posted);
+        }
         seen = laid(seen, ink_a, ink.x);
         seen = laid(seen, ink_b, ink.y * (1.0 - 0.5 * ink.x));
         // What floats in the liquid lies under what shines on it.
         seen = laid(seen, ink_a, shape_a);
         seen = laid(seen, ink_b, shape_b[i]);
-        // (What is mirrored is lighter and takes the voice's colour, as glass before a coloured lamp.)
-        seen = mix(seen, vec3<f32>(clamp(seen.x + tune(K_GLASS_BRIGHT), 0.0, 0.985), mix(seen.yz, ink_b.yz, tune(K_GLASS_TINT))), min(shine[c], 0.8));
+        // The other lines, set in the fluid as the main one is in front of it.
+        seen = mix(seen, inked_line(seen, u.sound.inks[2]), 1.0 - exp(-2.0 * lines_.light[i] * clear));
         seen = shaded(seen, shade);
         // (On paper a press shows as a tint.)
         seen = laid(seen, u.sound.inks[0].xyz, light * 0.25 * clamp(hand.z, 0.0, 1.0));
         seen = mix(seen, through, rip.hole);
         seen = mix(seen, plain, 0.9 * bare);
-        // The main line. (Before its own colour it is a lighter one, or a darker, or it would drown in it.)
+        // The main line. (Before its own colour it is a lighter one, or a darker, or it would drown in it: `inked_line`.)
         let line_ink = vec4<f32>(hued(u.sound.inks[2].xyz, high, 0.7 * pushed), u.sound.inks[2].w);
-        let above = clamp(seen.x + 0.24 - line_ink.x, 0.0, max(0.94 - line_ink.x, 0.0)) * (1.0 - line_ink.w);
-        let below = clamp(line_ink.x - (seen.x - 0.24), 0.0, 0.30) * line_ink.w;
-        let bright = vec3<f32>(line_ink.x + above - below, line_ink.yz * (1.0 - 1.9 * above));
-        seen = mix(seen, bright, 1.0 - exp(-2.4 * line_[i]));
+        seen = mix(seen, inked_line(seen, line_ink), 1.0 - exp(-2.4 * line_[i]));
         colour[i] = srgb(seen)[i];
         inked = max(inked, ink);
     }
     let view = i32(u.sound.figure.w); // (`stage::VIEWS`)
     if view > 0 {
-        return viewed(view, sheet_, vec4<f32>(w.xyz, airy), waves.xy / (0.02 * size), s + bend - exact, vec3<f32>(inked, max(max(line_.y, 0.6 * hits_light(struck)), max(shape_a, shape_b.y))));
+        return Seen(viewed(view, sheet_, vec4<f32>(w.xyz, airy), waves.xy / (0.02 * size), s + bend - exact, vec3<f32>(inked, max(max(line_.y, 0.6 * hits_light(struck)), max(shape_a, shape_b.y)))), vec4<f32>(0.0), 0.0);
     }
-    // (The screen has 256 steps of each: rounded as they are, a slow gradient would show them as bands. So each px is rounded up as
-    // often as it is near the next step.)
-    return colour + (grain(place) - 0.5) * tune(K_ALL_DITHER) / 255.0;
+    // For the lens: what gives light, each in its ink, and how far from the plane in focus this is: that is where the canvas is and moves
+    // out a little with every kick. (The main line and what is right beside it stay sharp.)
+    let clear_ = smoothstep(0.0, 0.03 * size, away);
+    let a = min(0.5 * hits_light(struck) * tune(K_RING_INK) + 0.4 * lines.x, 1.2);
+    let b = min(mote.ink.y + 0.4 * lines.y + 0.35 * lines_.pressed * tilt, 1.5);
+    let c = 0.9 * line_.y + 1.1 * lines_.light.y;
+    let gives = clear_ * (a * vec4<f32>(max(linear(ink_a), vec3<f32>(0.0)), 1.0) + b * vec4<f32>(max(linear(ink_b), vec3<f32>(0.0)), 1.0) + c * vec4<f32>(max(linear(u.sound.inks[2].xyz), vec3<f32>(0.0)), 1.0));
+    // (The hottest of the fluid shines too, but gives itself nothing back: `w` is without it.)
+    let hottest = (1.0 - posted) * max(glowing(gathered * energy(looks + free * (air_bend + glass.top.leans * glassy), vec2<f32>(0.0), glass.haze), ground_) - 0.9, vec3<f32>(0.0)) * (1.0 - light);
+    let all_ = gives + vec4<f32>(0.7 * free_ink * min(hottest, vec3<f32>(2.0)), 0.0);
+    // (As a lens does it: the further from the plane in focus the wider, and more so before it than behind. Folds stand nearer to it. The plane
+    // is seldom moved: `Over::Focus`. What is sharp by itself stays so.)
+    let pull = u.sound.over[1].x;
+    let sees = tune(K_LENS_FOCUS) + 0.50 * pull;
+    let deep = rounder / size - tune(K_LENS_RELIEF) * (0.4 * glass.top.cover + 0.2 * glass.deep.cover);
+    let off_ = max(abs(deep - sees) - tune(K_LENS_DEEP) * (1.0 - 0.5 * pull), 0.0) / (0.35 + max(deep, 0.0));
+    // (And here and there it is all a little hazy, least where the surface is sharp.)
+    let hazy = 0.30 * glass.haze * glass.haze * (1.0 - glass.top.cover);
+    let blur = min(1.6 * off_ + hazy, 1.0) * clear_ * (1.0 - bare) * (1.0 - lines_.sharp * (1.0 - 0.6 * pull)) * min(share, 1.0);
+    return Seen(colour, all_, blur);
+}
+
+// A line's ink as it is seen before `seen`.
+fn inked_line(seen: vec3<f32>, ink: vec4<f32>) -> vec3<f32> {
+    let above = clamp(seen.x + 0.24 - ink.x, 0.0, max(0.94 - ink.x, 0.0)) * (1.0 - ink.w);
+    let below = clamp(ink.x - (seen.x - 0.24), 0.0, 0.30) * ink.w;
+    return vec3<f32>(ink.x + above - below, ink.yz * (1.0 - 1.9 * above));
 }
 
 fn hits_light(h: Hits) -> f32 {

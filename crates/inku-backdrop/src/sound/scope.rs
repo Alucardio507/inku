@@ -64,6 +64,19 @@ impl Scope {
         self.groove.truncate(many);
     }
 
+    /// How far out the main line is in a direction (radians, 0 = below), of the size, as `scope` in scope.wgsl draws it.
+    pub(super) fn line_out(&self) -> impl Fn(f32) -> f32 {
+        let (drawn, away, tall) = (self.line.drawn(), K::LineAway.get(), K::LineTall.get() * self.swing);
+        let seen = K::Line.get() > 0.0;
+        move |turn: f32| {
+            let x = turn.abs() / std::f32::consts::PI;
+            let at = (x * (WAVE - 1) as f32).min((WAVE - 1) as f32);
+            let (i, points) = (at as usize, &drawn[(turn > 0.0) as usize]);
+            let v = points[i] + (points[(i + 1).min(WAVE - 1)] - points[i]) * at.fract();
+            away + if seen { v * tall * smoothstep(0.0, 0.05, x) * smoothstep(1.0, 0.95, x) } else { 0.0 }
+        }
+    }
+
     pub(super) fn live(&self) -> bool {
         self.bright > super::STILL || self.groove.iter().any(|v| v.abs() > super::STILL)
     }

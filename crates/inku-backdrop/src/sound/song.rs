@@ -2,7 +2,7 @@
 //! its first seconds (its pace, its scale, how bright, hard and rough it is). Its style
 //! is the figure all rings open into: many sharp lobes for
 //! quick hard music, a few round ones for slow soft music, whirling one way in major and the other
-//! in minor. It is also the build of the glass: how many reeds and which way they lean, how the silk waves, how big the drops are,
+//! in minor. It is also the build of the currents (`stirs` in fluid.wgsl),
 //! rings that open in step with its beat. (Its colours: `colours`.) The same song
 //! looks the same again, another does not. Another song is noticed after a silence, when the player says
 //! so (`Cover`), or when for some seconds nothing sounds like the one before; one that was heard
@@ -71,7 +71,7 @@ pub(super) struct Song {
     lobes: f32,
     had: f32,
     way: f32,
-    /// How each scene is built (scenes.wgsl says what of).
+    /// How each scene is built (`stirs` in fluid.wgsl goes by it).
     built: [[f32; 4]; SCENES],
 }
 
@@ -266,19 +266,8 @@ impl Song {
         self.built[4][0]
     }
 
-    /// (As the song has them, times what is set by hand. The width of Bloom's rings is the song's alone: `ring_wide`.)
     pub(super) fn built(&self) -> [[f32; 4]; SCENES] {
-        let mut b = self.built;
-        let by = [
-            (0, 0, K::StreamWaves), (0, 1, K::StreamEdge), (0, 2, K::StreamSpread), (0, 3, K::StreamSwing),
-            (1, 0, K::ReedsMany), (1, 1, K::ReedsLean), (1, 2, K::ReedsRound),
-            (2, 0, K::AuroraFolds), (2, 1, K::AuroraDeep), (2, 2, K::AuroraRays),
-            (3, 0, K::DropsSize), (3, 1, K::DropsRim), (3, 2, K::DropsSpeed), (3, 3, K::DropsStick),
-            (4, 1, K::BloomLoose), (4, 2, K::BloomRound), (4, 3, K::BloomDeep),
-        ];
-        by.into_iter().for_each(|(scene, i, k)| b[scene][i] *= k.get());
-        b[1][0] = b[1][0].round().max(1.0);
-        b
+        self.built
     }
 
     /// The time from beat to beat (s).

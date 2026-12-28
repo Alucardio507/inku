@@ -44,8 +44,10 @@ pub static GPU_EFFECTS: Flag = Flag::new("INKU_GPU_EFFECTS", "Effect previews on
 pub static ASYNC_WRITES: Flag = Flag::new("INKU_ASYNC_WRITES", "Strokes stored in the background", "a stroke goes into the drawing on the UI thread, as it is drawn");
 pub static ASYNC_READBACK: Flag = Flag::new("INKU_ASYNC_READBACK", "Brush without waiting", "every movement of the pen waits for the GPU's result");
 pub static FULL_RESIDENCY: Flag = Flag::new("INKU_FULL_RESIDENCY", "Whole drawing on the GPU", "only the tiles in view are kept there");
+pub static BACKDROP_LENS: Flag = Flag::new("INKU_BACKDROP_LENS", "Lens over the music background", "no trails, glow or depth of field there");
+pub static BACKDROP_FLUID: Flag = Flag::new("INKU_BACKDROP_FLUID", "Fluid of the music background", "only a dark ground is left there, with lines and rings");
 
-pub static ALL: [&Flag; 5] = [&GPU_STROKES, &GPU_EFFECTS, &ASYNC_WRITES, &ASYNC_READBACK, &FULL_RESIDENCY];
+pub static ALL: [&Flag; 7] = [&BACKDROP_FLUID, &BACKDROP_LENS, &GPU_STROKES, &GPU_EFFECTS, &ASYNC_WRITES, &ASYNC_READBACK, &FULL_RESIDENCY];
 
 /// `all on`, or those that are off.
 pub fn summary() -> String {

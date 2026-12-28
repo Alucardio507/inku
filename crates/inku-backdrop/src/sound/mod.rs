@@ -17,19 +17,23 @@
 //!   parts the colours sideways, a filter opening lifts it all.
 //! * Tongues of light on the canvas's border, one per pitch range; a light runs along it for each
 //!   note struck; a snare twists it all; a kick parts red from blue.
-//! * A thin sheet of liquid glass over it (`scenes`), soft and without edges: it bends that light
-//!   in a shape that suits the part of the song.
+//! * All of it is a fluid (fluid.rs) that streams out of the canvas and glows where its energy gathers; its currents (`scenes`)
+//!   suit the part of the song.
 //! * How energetic the song is (`Song::fire`, from `temper`: loud alone is not energetic) decides how violent all of that is: a drone breathes,
 //!   its colours stay together; a storm bends, splits and shakes the picture.
 //! * What comes from the canvas is always there. The rest (`turns`: the spiral, fine lines, tongues,
-//!   running lights, petals, and `living`: shafts of light, motes, the bass's figures, cells) each
+//!   running lights, petals, and `living`: motes, the bass's figures, cells) each
 //!   belongs to one kind of sound and comes with it, one or two at a time.
 //! * The storm (`living`): a whirl round the canvas, only once a song has raged for long (`temper`).
+//! * Now and then something comes over all of it (`over`).
+//! * The main line lets go of its shape again and again (`echoes`), the more intense the song and the longer it has gone on: elastic rings that push
+//!   each other out of the view.
+//! * What it is all made of (`matter`, substance.wgsl): a liquid one looks into, or its own lit skin, with vapour over it.
 //! * The mood (`feel`) is light and pace. The colours are the drawing's and those of the cover of
 //!   what is playing (`cover`), put together so that they go together (`colours`). The song's
 //!   portrait (`song`) stays the same while it plays and whenever it comes back: which of those
 //!   colours lead, a figure all rings open into (how many lobes, how sharp, which way they whirl), and
-//!   how the glass is built.
+//!   how the currents run.
 //! * The song's tempo is the pace of everything (`Song::speed`); in a slow one light dims soon and
 //!   lingers faintly (`Song::hush`), unless it is loud or its notes are long.
 //! * The longer the music goes on, the more what is subtle shows (`tune`); a pitch pushed far turns the
@@ -39,6 +43,8 @@
 //! Silence is exactly the plain background. Removing this feature = deleting this
 //! folder, its few call sites in `backdrop`, `dock/sound.rs` and the `inku-audio` crate.
 
+mod beings;
+mod echoes;
 mod feel;
 mod rings;
 mod running;
@@ -50,17 +56,24 @@ mod life;
 mod line;
 mod living;
 mod notes;
+mod over;
 mod print;
 mod song;
+mod soup;
 mod temper;
 mod turns;
 
 pub(super) use self::colours::Swatch;
 use self::colours::Colours;
 use self::cover::Cover;
+pub(super) use self::echoes::View;
+use self::echoes::{Drive, Echoes, LINES, POINTS};
 use self::feel::Feel;
 use self::life::CELLS;
 use self::living::{Living, MOTES, Much};
+use self::over::Overs;
+use self::beings::Beings;
+use self::soup::Soup;
 use self::notes::Notes;
 use self::print::{Now, Print};
 pub(super) use self::print::WAYS;
@@ -198,6 +211,14 @@ pub(super) struct Heard {
     grown: [f32; 4],
     motes: [[f32; 4]; MOTES],
     cells: [[u32; 4]; CELLS / 16],
+    fluid: [f32; 4],
+    panes: [f32; 4],
+    layers: [f32; 4],
+    beings: [[f32; 4]; 2 * beings::MANY],
+    nerves: [[f32; 4]; beings::NERVES],
+    over: [[f32; 4]; 2],
+    echoes: [[f32; 4]; LINES],
+    lines: [[[u32; 4]; POINTS / 8]; LINES],
     tune: [[f32; 4]; tune::FOURS],
 }
 
@@ -307,9 +328,17 @@ pub(super) struct Pulse {
     song: Song,
     turns: Turns,
     living: Living,
+    echoes: Echoes,
+    soup: Soup,
+    overs: Overs,
     print: Print,
     /// Which ways out of the canvas can be seen (`print::WAYS`), a bit each.
     pub(super) ways: u8,
+    /// Where the canvas is.
+    pub(super) view: View,
+    /// Where the pointer is, if it is on the background.
+    pub(super) finger: Option<beings::Finger>,
+    beings: Beings,
     /// How much the main line keeps its own shape, 0..1, whatever moves behind it: firm on a steady beat.
     stiff: f32,
     /// Is there music, 0..1: slowly there and gone, as the background's own colours make way for its ground.
@@ -398,8 +427,14 @@ impl Default for Pulse {
             song: Song::new(),
             turns: Turns::new(),
             living: Living::new(),
+            echoes: Echoes::new(),
+            soup: Soup::default(),
+            overs: Overs::new(),
             print: Print::new(),
             ways: 0,
+            view: View::default(),
+            finger: None,
+            beings: Beings::default(),
             stiff: 0.8,
             there: 0.0,
             hush: 0.0,
@@ -520,7 +555,7 @@ impl Pulse {
         let like = Like { fire, calm: self.song.calm(), pulse, wild: self.song.wild(), lasting: self.song.lasting() };
         self.turns.advance(dt, sound, like);
         let of = |extra: Extra| self.turns.of(extra);
-        let much = Much { shafts: of(Extra::Shafts), motes: of(Extra::Motes), figures: of(Extra::Figures), life: of(Extra::Life), wild: self.song.wild() };
+        let much = Much { motes: of(Extra::Motes), figures: of(Extra::Figures), life: of(Extra::Life), wild: self.song.wild() };
         self.living.advance(dt, sound, much, loud, (speed, like.calm, self.song.period()));
         self.print.advance(dt, sound, Now { fire, calm: like.calm, dots: of(Extra::Pixels), letters: of(Extra::Letters), falls: of(Extra::Fall), seen: self.ways });
         ease(&mut self.stiff, (K::LineStiff.get() + 0.18 * smoothstep(0.4, 0.9, sound.steady) * pulse).min(1.0), 2.0);
@@ -536,6 +571,16 @@ impl Pulse {
         self.rings.advance(dt, sound, loud, speed, self.hush, (fire, pulse));
         self.scope.advance(dt, sound, loud, self.song.period(), speed, fire);
         self.long.advance(dt, sound, loud, self.song.period());
+        let (drive, scope) = (Drive { loud: sound.volume, fire, wild: self.song.wild(), kick: self.kick, speed, edge: sound.harsh.max(sound.rough) }, &self.scope);
+        self.echoes.advance(dt, drive, &self.view, scope.line_out());
+        self.overs.advance(dt, sound, like, self.kick);
+        self.soup.advance(dt, (0.5 * self.volume + 0.8 * self.energy).min(1.0) * self.there, fire, self.kick, speed);
+        if self.soup.live() {
+            self.beings.advance(dt, sound, &self.view, self.finger, like.calm, speed);
+        } else {
+            self.beings.rest();
+        }
+        self.soup.feel(dt, sound, self.song.hard(), like.calm, fire, self.song.lasting());
         ease(&mut self.rough, sound.rough, 0.3);
         // Another part of the song: other colours next to these (a known part its own again), and
         // it comes from the other side.
@@ -600,7 +645,7 @@ impl Pulse {
 
     /// As if nothing had been heard yet, in the colours there are.
     pub(super) fn anew(&self) -> Pulse {
-        Pulse { colours: self.colours.clone(), ways: self.ways, ..Pulse::default() }
+        Pulse { colours: self.colours.clone(), ways: self.ways, view: self.view, ..Pulse::default() }
     }
 
     /// To the song's other colours, now.
@@ -697,12 +742,18 @@ impl Pulse {
 
     fn moving(&self) -> bool {
         let all = self.bands.iter().chain(&self.now).chain(self.past.iter().flatten()).chain([&self.kick, &self.struck, &self.gleaming, &self.frost, &self.energy, &self.tension, &self.snapped, &self.twist, &self.there]);
-        self.wave_age < WAVE_LIFE || self.feel.live() || self.rings.live() || self.scope.live() || self.long.live() || self.living.live() || self.scenes.live() || all.into_iter().any(|&b| b.abs() > STILL)
+        self.wave_age < WAVE_LIFE || self.feel.live() || self.rings.live() || self.scope.live() || self.echoes.live() || self.soup.live() || self.overs.live() || self.long.live() || self.living.live() || self.scenes.live() || all.into_iter().any(|&b| b.abs() > STILL)
     }
 
     #[cfg(test)]
     pub(super) fn hold_scene(&mut self, i: usize) {
         self.scenes.hold(i);
+    }
+
+    /// Only this of `over::Over` (or `Shock`), whatever plays.
+    #[cfg(test)]
+    pub(super) fn hold_over(&mut self, name: &str) {
+        self.overs.hold(name);
     }
 
     #[cfg(test)]
@@ -766,7 +817,7 @@ impl Pulse {
             return;
         }
         let share = self.share();
-        let kick = self.kick * share;
+        let kick = self.soup.swell() * share; // (what is large goes with the beat, not with each kick)
         let mut by_size: [usize; BLOBS] = std::array::from_fn(|i| i);
         by_size.sort_by(|&a, &b| u.blob[b][2].total_cmp(&u.blob[a][2]));
         // (The others swell along with the loudest a little, or they would squeeze a silent one out;
@@ -807,11 +858,8 @@ impl Pulse {
     /// What sound.wgsl draws from.
     fn heard(&self, u: &Uniforms, share: f32) -> Heard {
         let window = u.a[0] * u.c[0];
-        // How large it all is goes with the canvas as it is zoomed out, half as much: round a small one it is
-        // the same picture further away. Zoomed in it stays as it is.
         let [w, h] = [window, u.a[1] * u.c[1]].map(|v| v.max(1.0));
-        let span = 2.0 * u.c[2] * (u.d[2] / w).max(u.d[3] / h);
-        let size = w.max(h) * (0.5 + 0.5 * smoothstep(0.0, 0.5, span));
+        let (size, span) = self.view.size();
         // Swells cross about a third of the window a second, less in a slow song.
         let pace = self.song.speed().powf(0.8);
         let speed = K::AirSpeed.get() * size * pace;
@@ -884,9 +932,19 @@ impl Pulse {
             grown: [smoothstep(0.1, 1.0, self.grown), self.pushed, 0.0, self.print.age()],
             motes: [[0.0; 4]; MOTES],
             cells: [[0; 4]; CELLS / 16],
+            fluid: self.soup.drawn(share.min(1.0)),
+            panes: self.soup.panes(),
+            layers: self.soup.layers(self.beings.breath()),
+            beings: self.beings.drawn(),
+            nerves: self.beings.nerves(),
+            over: [[0.0; 4]; 2],
+            echoes: [[0.0; 4]; LINES],
+            lines: [[[0; 4]; POINTS / 8]; LINES],
             tune: tune::fours(),
         };
         self.scope.draw(&mut heard);
+        self.echoes.draw(&mut heard);
+        self.overs.draw(&mut heard);
         self.living.draw(&mut heard);
         heard.turn[3] = self.hush;
         heard.scope[3] *= self.turns.of(Extra::Spiral);

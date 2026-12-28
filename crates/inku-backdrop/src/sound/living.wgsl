@@ -1,5 +1,5 @@
-// What lives in the background when its own sound is heard (living.rs). The glass takes the shape of
-// the figures, shafts are light in the air: soft, in the small picture. Motes and cells are sharp shapes
+// What lives in the background when its own sound is heard (living.rs). The figures are
+// light in the air: soft, in the small picture. Motes and cells are sharp shapes
 // in one ink that float in the liquid: they are looked up where the picture is (`sounding`), so all that moves it moves them.
 
 // Figures: what sand draws on a plate that sounds (Chladni), another for each pitch of the bass. The
@@ -19,7 +19,7 @@ fn figures(s: vec2<f32>, away: f32) -> Sheet {
     let f = mix(plate(p, u.sound.plate.zw), plate(p, u.sound.plate.xy), u.sound.storm.w);
     let sand = exp(-f * f * 26.0);
     let fades = much * exp(-away / (0.45 * size)) * smoothstep(0.0, 0.05 * size, away);
-    return Sheet(size * 0.024 * fades * (1.0 - exp(-f * f * 2.0)), 1.3 * fades * sand, 0.5 * fades * sand);
+    return Sheet(1.3 * fades * sand, 0.5 * fades * sand);
 }
 
 // The figure itself, as sharp as the screen: the sand's line, finer ones at even heights beside it as on a map, and
@@ -131,45 +131,10 @@ fn mote_ink(ink: vec3<f32>) -> vec3<f32> {
     return min((0.80 + 0.3 * u.sound.grown.x) * ink, vec3<f32>(0.95));
 }
 
-// Shafts: light falls past the canvas from above, in beams that drift, and the canvas throws its
-// shadow into them: it hangs in that light.
-fn shafts(s: vec2<f32>, away: f32) -> f32 {
-    let size = u.sound.middle.z;
-    let slow = u.sound.storm.z;
-    let lamp = u.sound.middle.xy + size * vec2<f32>(-0.42 + 0.10 * sin(slow), -0.72);
-    let to = lamp - s;
-    let far = length(to);
-    let way = to / max(far, 1.0);
-    let turn = atan2(-way.x, -way.y);
-    // (Whole multiples of the clock, which goes round.)
-    let beams = 0.5 + 0.22 * sin(turn * 13.0 + slow) + 0.17 * sin(turn * 23.0 - 2.0 * slow + 1.0) + 0.11 * sin(turn * 41.0 + 3.0 * slow + 2.0);
-    // Is the canvas between here and the lamp? The nearer the light passes it the darker, softer further off.
-    var open = 1.0;
-    var t = 0.02 * size;
-    for (var i = 0; i < 9; i++) {
-        let d = canvas_distance(s + way * t);
-        open = min(open, 0.5 + 0.5 * d / (0.10 * t + 0.012 * size));
-        t += clamp(d, 0.03 * size, 0.16 * size);
-        if open <= 0.0 || t > far {
-            break;
-        }
-    }
-    let falls = exp(-far / (tune(K_LOOK_SHAFT_FAR) * size));
-    return 2.2 * u.sound.living.x * smoothstep(tune(K_LOOK_SHAFT_BEAMS), 0.95, beams) * falls * smoothstep(0.0, 1.0, clamp(open, 0.0, 1.0)) * smoothstep(0.0, 0.03 * size, away);
-}
-
-// The light in the air of all that is not glass.
-fn air(s: vec2<f32>, away: f32) -> f32 {
-    var light = 0.0;
-    if u.sound.living.x > 0.003 {
-        light += shafts(s, away);
-    }
-    return light;
-}
-
 // The storm: all of it is drawn into a whirl round the canvas, in arms that go round. Where to look
 // for what shows here, and how much light the arm has here. (The nearer the canvas, the less it can
-// move: nothing of the canvas's own shadow is dragged off.)
+// move: nothing of the canvas's own shadow is dragged off.) It is a true spiral about the canvas's middle, of which the
+// canvas hides a part: by the distance from the canvas its arms would have corners, all there is to see when zoomed in.
 struct Whirl {
     s: vec2<f32>,
     light: f32,
@@ -183,15 +148,15 @@ fn whirl(s: vec2<f32>) -> Whirl {
     let size = u.sound.middle.z;
     let on = s - u.sound.middle.xy;
     let away = max(canvas_distance(s), 0.0);
-    let far = away / size;
-    let turn = atan2(on.x, on.y);
-    let arm = sin(round(tune(K_STORM_ARMS)) * (turn - u.sound.storm.y) + 6.0 * log(far + 0.07));
     let r = max(length(on), 1.0);
+    let far = max(r - min(u.d.z, u.d.w) * u.c.z, 0.0) / size;
+    let turn = atan2(on.x, on.y);
+    let arm = sin(round(tune(K_STORM_ARMS)) * (turn - u.sound.storm.y) + 6.0 * log(r / size + 0.02));
     let room = 0.85 * away + 1.0;
     let angle = much * (tune(K_STORM_TURN) * exp(-far / tune(K_STORM_REACH)) + 0.06 * arm);
     let push = room * (1.0 - exp(-abs(angle) * r / room)) * sign(angle);
     let out = on / r;
     let pulled = min(0.022 * much * size, 0.4 * away) * arm;
     let crest = max(arm, 0.0);
-    return Whirl(s + vec2<f32>(-out.y, out.x) * push + out * pulled, much * crest * crest * smoothstep(0.01, 0.10, far) * exp(-far / 0.32));
+    return Whirl(s + vec2<f32>(-out.y, out.x) * push + out * pulled, much * crest * crest * smoothstep(0.01, 0.10, away / size) * exp(-far / 0.32));
 }

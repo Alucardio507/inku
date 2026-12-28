@@ -39,7 +39,9 @@ const PAGES: [(&str, &[(&str, &str)]); 2] = [
             ("Movement", "How the picture is bent, pushed and twisted by hits and pitches."),
             ("Rings of hits", "The outline each kick and snare lets go of. Hard music has clean cuts, soft music wobbly ones."),
             ("Main line", "The line round the canvas that swings with the sound."),
-            ("Liquid glass", "The sheet of glass over it all: how it bends, shines and flows. Its shape comes from the scenes."),
+            ("Fluid", "What it is all made of: a fluid that streams out of the canvas and carries energy, which glows where it gathers."),
+            ("Lens", "What it is all looked at through: depth of field, glow, trails of light, colours that part."),
+            ("Now and then", "What comes over it all for a moment, one at a time: rays, light that stands still, a focus pull, a shock."),
         ],
     ),
     (
@@ -66,25 +68,19 @@ fn card_of(k: &Knob) -> &'static str {
     let part = |upto: char| rest.split(upto).next().unwrap_or(rest);
     match (kind, rest) {
         ("effect" | "scene", _) => KNOBS.iter().find(|o| o.key.strip_prefix(kind).and_then(|r| r.strip_prefix('.')) == Some(part('.')) && !o.choices.is_empty()).map_or("Choosing", |o| o.name),
-        ("look" | "shape", _) => match part('_') {
+        ("look", _) => match part('_') {
             "dots" | "dot" => "Pixels",
             "letter" => "Letters",
             "cell" => "Life",
             "poster" => "Poster",
             "spiral" => "Spiral",
             "tongue" => "Tongues",
-            "shaft" => "Shafts",
             "sort" => "Sort",
             "fall" => "Fall",
             "runner" => "Runners",
             "petal" => "Petals",
             "mote" => "Motes",
             "figure" => "Figures",
-            "stream" => "Stream",
-            "reeds" => "Reeds",
-            "aurora" => "Aurora",
-            "drops" => "Drops",
-            "bloom" => "Bloom",
             _ => "",
         },
         _ => k.name.split_once(": ").map_or("", |(card, _)| card),
@@ -954,11 +950,8 @@ mod tests {
             if k.key.starts_with("look.") {
                 assert!(KNOBS.iter().any(|o| o.key.starts_with("effect.") && o.name == card_of(k)), "{} belongs to no effect", k.key);
             }
-            if k.key.starts_with("shape.") {
-                assert!(KNOBS.iter().any(|o| o.key.starts_with("scene.") && o.name == card_of(k)), "{} belongs to no scene", k.key);
-            }
         }
         let card = |key: &str| card_of(KNOBS.iter().find(|k| k.key == key).expect("a knob"));
-        assert_eq!(["effect.spiral.picky", "look.dots", "scene.reeds", "scene.least", "ring.kick_far", "ring.amount", "shape.reeds_many", "ripple.high"].map(card), ["Spiral", "Pixels", "Reeds", "Choosing", "Kick", "", "Reeds", "Ripples"]);
+        assert_eq!(["effect.spiral.picky", "look.dots", "scene.reeds", "scene.least", "ring.kick_far", "ring.amount", "ripple.high"].map(card), ["Spiral", "Pixels", "Reeds", "Choosing", "Kick", "", "Ripples"]);
     }
 }

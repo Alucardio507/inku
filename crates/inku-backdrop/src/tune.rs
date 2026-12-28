@@ -68,12 +68,14 @@ knobs! {
         Grows = knob("all.grows", "Builds up over (s)", 110.0, 5.0, 400.0, "Music has to go on this long for what is subtle to show at its strongest");
         Forgets = knob("all.forgets", "Forgets within (s)", 8.0, 1.0, 60.0, "That is gone so long after the music");
         Far = knob("all.far", "Drawn out to", 0.24, 0.05, 1.0, "How far from the canvas things are drawn strongly (share of the window)");
-        Dither = knob("all.dither", "Smooth gradients", 1.0, 0.0, 4.0, "Fine noise under one colour step that hides the screen's own bands. 0 = off");
+        Dither = knob("all.dither", "Smooth gradients", 1.0, 0.0, 1.0, "Fine noise under one colour step that hides the screen's own bands. 0 = off");
         KickFades = knob("all.kick_fades", "Kick fades (s)", 0.16, 0.02, 2.0, "How soon the push of a kick is gone");
         SnareFades = knob("all.snare_fades", "Snare fades (s)", 0.22, 0.02, 2.0, "How soon the twist of a snare is gone");
         Calms = knob("all.calms", "Calm slows down", 1.0, 0.0, 2.0, "How much slower everything goes in calm music. 0 = the beat alone sets the pace");
         Quiet = knob("all.quiet", "Quiet music shows", 0.35, 0.0, 1.0, "How much there is of it all in music that is hardly heard. 1 = as in loud music");
         Drawing = knob("all.drawing", "Steps back while drawing", 0.65, 0.0, 1.0, "How much calmer it all gets during a stroke");
+        Zooms = knob("all.zooms", "Goes with the zoom", 0.8, 0.0, 1.0, "1 = everything keeps its place on the drawing as you zoom, 0 = it stays as large on the screen");
+        Rounds = knob("all.rounds", "Rounds off within", 0.06, 0.02, 1.0, "How far from the canvas (share of the window) what goes round it keeps the canvas's shape; further out it is a circle");
         Floats = knob("all.floats", "Canvas floats", 0.45, 0.0, 3.0, "How much wider the canvas's shadow gets as calm music swells");
     }
     "Colours" {
@@ -158,38 +160,75 @@ knobs! {
         LineStiff = knob("line.stiff", "Stiffness", 0.8, 0.0, 1.0, "How little it is moved by what goes on behind it");
         LineGlow = knob("line.glow", "Glow", 0.13, 0.0, 1.0, "How strong the soft glow on both sides is");
         LinePart = knob("line.part", "Colours part", 0.0022, 0.0, 0.02, "How far its red and blue part in energetic music");
+        Echo = knob("line.echoes", "More lines", 0.65, 0.0, 2.0, "How bright the other lines are that gather round it in intense or long songs");
+        EchoAlive = knob("line.echo_alive", "More lines: keep moving", 1.0, 0.0, 2.5, "How much of the sound's shape they keep, and go on hearing until they are gone. 0 = smooth rings");
+        EchoMany = knob("line.echo_many", "More lines: at most", 10.0, 0.0, 12.0, "How many there are at once, when it has all built up");
+        EchoBuilds = knob("line.echo_builds", "More lines: build up over (s)", 75.0, 2.0, 400.0, "How long an intense song takes to let them come thick and fast. A storm does it at once");
+        EchoFlow = knob("line.echo_flow", "More lines: speed", 1.0, 0.0, 5.0, "How fast they travel out of the view");
+        EchoGap = knob("line.echo_gap", "More lines: keep apart", 1.0, 0.2, 4.0, "How far they push each other away");
+        EchoPress = knob("line.echo_press", "More lines: squeeze", 1.0, 0.0, 4.0, "How much the glass between two that are pressed together bends and parts the colours");
         LineDims = knob("line.dims", "Dims what is beside", 0.75, 0.0, 1.0, "How much fainter other things are drawn next to it");
     }
-    "Liquid glass" {
-        Glass = knob("glass.bend", "Bend", 0.020, 0.0, 0.12, "How far the glass bends the picture");
-        GlassPrism = knob("glass.prism", "Aberration", 0.011, 0.0, 0.08, "How far colours part in the glass");
-        GlassGlint = knob("glass.glint", "Reflections", 0.40, 0.0, 2.0, "Patches where the lamp shines in the glass");
-        GlassEdge = knob("glass.edge", "Reflection softness", 0.12, 0.005, 0.5, "How soft the edges of those patches are: low = flat cut-out shapes");
-        GlassRim = knob("glass.rim", "Rims", 0.75, 0.0, 3.0, "Light on the glass's steep edges");
-        GlassSheen = knob("glass.sheen", "Sheen", 1.0, 0.0, 5.0, "The soft shine towards the lamp");
-        GlassHeld = knob("glass.held", "Light in the glass", 1.0, 0.0, 4.0, "How much coloured light the scenes hold");
-        LiquidLow = knob("glass.waves", "Liquid: long waves", 0.014, 0.0, 0.08, "Slow swell of the liquid, by the bass");
-        LiquidPool = knob("glass.pools", "Liquid: pools", 0.026, 0.0, 0.12, "How deep its pools are");
-        LiquidHigh = knob("glass.fine", "Liquid: fine waves", 0.007, 0.0, 0.05, "Small waves, by the voice");
-        GlassSmooth = knob("glass.smooth", "Smoothness (px)", 4.0, 1.0, 40.0, "Over how many pixels slopes are taken: low = crisp, high = soft");
-        GlassLamp = knob("glass.lamp", "Lamp direction", 3.9, 0.0, 6.3, "Where the light comes from, all the way round (radians)");
-        GlassTint = knob("glass.tint", "Reflections take colour", 0.45, 0.0, 1.0, "How much of the voice's colour reflections have. 0 = the background's");
-        GlassBright = knob("glass.bright", "Reflections lighten", 0.13, -0.4, 0.6, "How much lighter reflections are than what is behind them");
+    "Fluid" {
+        Fluid = knob("fluid.amount", "Brightness", 1.0, 0.0, 3.0, "How much light its energy gives off");
+        FluidHot = knob("fluid.hot", "White-hot", 1.0, 0.0, 2.0, "How soon it turns white where it gathers");
+        FluidDark = knob("fluid.dark", "Depth", 0.40, 0.0, 1.0, "How dark it is where there is little energy");
+        FluidDeep = knob("fluid.deep", "A layer deep down", 0.7, 0.0, 1.5, "What is seen of a second, larger and slower one behind it");
+        FluidWash = knob("fluid.wash", "Colour far down", 0.6, 0.0, 1.0, "How much of the two inks lies as wide, clean fields on the ground");
+        FluidLasts = knob("fluid.lasts", "Cools over (s)", 3.5, 0.2, 20.0, "How long energy stays in it: long = thick, bright soup");
+        FluidFed = knob("fluid.fed", "Fed by the sound", 1.0, 0.0, 4.0, "How much energy pitches and kicks give it at the canvas");
+        FluidGiven = knob("fluid.given", "Fed by what shines", 0.5, 0.0, 4.0, "How much light lines, rings and figures leave in it");
+        FluidFlow = knob("fluid.flow", "Streams outwards", 1.0, 0.0, 5.0, "How fast it flows out of the canvas");
+        FluidStir = knob("fluid.stir", "Stirred by the sound", 1.0, 0.0, 4.0, "How hard pitches, kicks and snares blow into it");
+        FluidSwirl = knob("fluid.swirl", "Eddies", 1.0, 0.0, 4.0, "How much it turns by itself");
+        FluidThick = knob("fluid.thick", "Runs on (s)", 1.6, 0.1, 10.0, "How long a current goes on by itself: short = thick as honey");
+        FluidSmooth = knob("fluid.smooth", "Smooth", 6.0, 0.0, 40.0, "How soon fine threads in it run into each other");
+        FluidLiquid = knob("fluid.liquid", "Liquid glass", 1.0, 0.0, 2.0, "How much of it has a liquid surface on top. 0 = only glowing haze");
+        FluidSharp = knob("fluid.sharp", "Sharp", 1.0, 0.0, 2.0, "How clear cut that surface and its light are. Hard music makes it sharper");
+        FluidHaze = knob("fluid.haze", "Hazy", 1.0, 0.0, 2.0, "How blurry it is. Calm music makes it hazier");
+        FluidWanders = knob("fluid.wanders", "Mood wanders", 1.0, 0.0, 3.0, "How much sharp, liquid and hazy differ from place to place and from one minute to the next");
+        Beings = knob("fluid.beings", "Beings", 1.0, 0.0, 3.0, "How much light those that swim in it carry, and how hard they stir it");
+        Nerves = knob("fluid.nerves", "Impulses", 1.0, 0.0, 4.0, "How bright what runs outwards through it is when a note is struck");
+        Breath = knob("fluid.breath", "Breath", 1.0, 0.0, 2.0, "How deeply all of it breathes, eight beats a breath");
+        Glass = knob("glass.bend", "Bend", 0.030, 0.0, 0.12, "How far it bends what is seen through it");
+        GlassPace = knob("glass.pace", "Drifts", 1.0, 0.0, 6.0, "How fast the glass moves and changes shape. Neither the song nor Speed hurries it");
+        GlassPrism = knob("glass.prism", "Aberration", 0.005, 0.0, 0.08, "How far colours part in it");
+        GlassRim = knob("glass.rim", "Shine", 0.75, 0.0, 3.0, "How much its surface shines and mirrors, most far from the canvas");
+        GlassLamp = knob("glass.lamp", "Lamp direction", 3.9, 0.0, 6.3, "Where the light on them comes from, all the way round (radians)");
     }
-    "Scenes (shape of the glass)" {
-        SceneStream = choice("scene.stream", "Stream", AUTO, "Ribbons of silk. For tunes and quiet music. Auto: when the music suits it");
+    "Lens" {
+        LensBlur = knob("lens.blur", "Depth of field", 0.008, 0.0, 0.08, "How wide what is out of focus is spread (share of the window)");
+        LensFocus = knob("lens.focus", "In focus", 0.12, 0.0, 1.5, "How far from the canvas it is sharpest");
+        LensDeep = knob("lens.deep", "Depth in focus", 0.16, 0.0, 1.0, "How much before and behind that is sharp too");
+        LensRelief = knob("lens.relief", "Depth of the folds", 0.25, 0.0, 1.5, "How much nearer to the lens the fluid's thick places stand than its hollows");
+        LensBright = knob("lens.bright", "Bokeh", 5.0, 0.0, 30.0, "How much brighter than the screen the brightest lights really are: out of focus only those open into discs");
+        LensGlow = knob("lens.glow", "Glow", 0.25, 0.0, 3.0, "How far what gives light shines on what is round it");
+        LensTrails = knob("lens.trails", "Trails", 0.25, 0.0, 3.0, "Light that is left behind and flows on outwards");
+        LensTrailLasts = knob("lens.trail_lasts", "Trails last (s)", 0.7, 0.02, 5.0, "How soon it is gone");
+        LensTrailParts = knob("lens.trail_parts", "Trails part", 0.05, 0.0, 1.0, "How far a trail comes apart into its colours");
+        LensChroma = knob("lens.chroma", "Aberration", 0.005, 0.0, 0.30, "How far colours part towards the window's corners, more at a kick");
+    }
+    "Now and then" {
+        OverRests = knob("over.rests", "Rests between (s)", 18.0, 1.0, 300.0, "How long there is none of these before the next may come, one at a time");
+        OverRays = knob("over.rays", "Rays", 1.0, 0.0, 3.0, "Light thrown outwards by all that shines. 0 = never");
+        OverStanding = knob("over.standing", "Light stands still", 1.0, 0.0, 3.0, "As with the shutter left open: light draws long trails. 0 = never");
+        OverFocus = knob("over.focus", "Focus pull", 1.0, 0.0, 2.0, "The lens opens and looks further out, and back. 0 = never");
+        OverShock = knob("over.shock", "Shock", 1.0, 0.0, 4.0, "At a drop or a lone hard kick a wave runs out through the whole picture. 0 = never");
+    }
+    "Scenes (currents)" {
+        SceneStream = choice("scene.stream", "Stream", AUTO, "A current from one side, that parts round the canvas. For tunes and quiet music. Auto: when the music suits it");
         SceneStreamAmount = knob("scene.stream.amount", "Stream: amount", 1.0, 0.0, 2.0, "How strong Stream is while it is there");
         SceneStreamPicky = knob("scene.stream.picky", "Stream: rarity", 1.05, 0.1, 8.0, "How picky Stream is about the music: lower = it comes more often");
-        SceneReeds = choice("scene.reeds", "Reeds", AUTO, "Reeded glass, each rod a pitch range. For grooves. Auto: when the music suits it");
+        SceneReeds = choice("scene.reeds", "Reeds", AUTO, "Bands that slide past each other, each as fast as its pitch is loud. For grooves. Auto: when the music suits it");
         SceneReedsAmount = knob("scene.reeds.amount", "Reeds: amount", 1.0, 0.0, 2.0, "How strong Reeds is while it is there");
         SceneReedsPicky = knob("scene.reeds.picky", "Reeds: rarity", 2.0, 0.1, 8.0, "How picky Reeds is about the music: lower = it comes more often");
-        SceneAurora = choice("scene.aurora", "Aurora", AUTO, "Curtains of light. For chords held long. Auto: when the music suits it");
+        SceneAurora = choice("scene.aurora", "Aurora", AUTO, "It rises in curtains, one a note. For chords held long. Auto: when the music suits it");
         SceneAuroraAmount = knob("scene.aurora.amount", "Aurora: amount", 1.0, 0.0, 2.0, "How strong Aurora is while it is there");
         SceneAuroraPicky = knob("scene.aurora.picky", "Aurora: rarity", 0.8, 0.1, 8.0, "How picky Aurora is about the music: lower = it comes more often");
-        SceneDrops = choice("scene.drops", "Drops", AUTO, "Liquid drops. For deep, sparse music. Auto: when the music suits it");
+        SceneDrops = choice("scene.drops", "Drops", AUTO, "Great whirlpools by the bass. For deep, sparse music. Auto: when the music suits it");
         SceneDropsAmount = knob("scene.drops.amount", "Drops: amount", 1.0, 0.0, 2.0, "How strong Drops is while it is there");
         SceneDropsPicky = knob("scene.drops.picky", "Drops: rarity", 0.45, 0.1, 8.0, "How picky Drops is about the music: lower = it comes more often");
-        SceneBloom = choice("scene.bloom", "Bloom", AUTO, "Rings of glass opening from the canvas. For the fullest passages. Auto: when the music suits it");
+        SceneBloom = choice("scene.bloom", "Bloom", AUTO, "It opens from the canvas in petals. For the fullest passages. Auto: when the music suits it");
         SceneBloomAmount = knob("scene.bloom.amount", "Bloom: amount", 1.0, 0.0, 2.0, "How strong Bloom is while it is there");
         SceneBloomPicky = knob("scene.bloom.picky", "Bloom: rarity", 1.0, 0.1, 8.0, "How picky Bloom is about the music: lower = it comes more often");
         SceneLeast = knob("scene.least", "Stays at least (s)", 12.0, 1.0, 90.0, "How long a scene holds before another may come");
@@ -198,23 +237,6 @@ knobs! {
         SceneMelt = knob("scene.melt", "Melts over (s)", 5.0, 0.2, 20.0, "How long one takes to melt into the next");
         SceneDrop = knob("scene.melt_at_drop", "Melts at a drop (s)", 1.2, 0.1, 10.0, "The same when the bass comes back");
         SceneBeside = knob("scene.beside", "Second scene", 0.45, 0.0, 1.0, "How much there is of a second one in full music");
-        StreamWaves = knob("shape.stream_waves", "Stream: waves", 1.0, 0.1, 4.0, "How many waves along a ribbon, times what the song asks for");
-        StreamEdge = knob("shape.stream_edge", "Stream: softness", 1.0, 0.1, 4.0, "How soft its edges are");
-        StreamSpread = knob("shape.stream_spread", "Stream: spread", 1.0, 0.1, 4.0, "How far the ribbons spread");
-        StreamSwing = knob("shape.stream_swing", "Stream: swing", 1.0, 0.0, 4.0, "How far they swing");
-        ReedsMany = knob("shape.reeds_many", "Reeds: number", 1.0, 0.1, 3.0, "How many rods, times what the song asks for");
-        ReedsLean = knob("shape.reeds_lean", "Reeds: lean", 1.0, -5.0, 5.0, "How far they lean");
-        ReedsRound = knob("shape.reeds_round", "Reeds: roundness", 1.0, 0.1, 3.0, "How round each rod is");
-        AuroraFolds = knob("shape.aurora_folds", "Aurora: folds", 1.0, 0.1, 4.0, "How often the curtain folds");
-        AuroraDeep = knob("shape.aurora_deep", "Aurora: length", 1.0, 0.1, 4.0, "How deep it hangs");
-        AuroraRays = knob("shape.aurora_rays", "Aurora: rays", 1.0, 0.1, 5.0, "How fine its rays are");
-        DropsSize = knob("shape.drops_size", "Drops: size", 1.0, 0.2, 4.0, "How big they are");
-        DropsRim = knob("shape.drops_rim", "Drops: softness", 1.0, 0.1, 4.0, "How soft their rims are");
-        DropsSpeed = knob("shape.drops_speed", "Drops: speed", 1.0, -5.0, 5.0, "How fast they go round, and which way");
-        DropsStick = knob("shape.drops_stick", "Drops: stickiness", 1.0, 0.1, 4.0, "How much they melt into each other");
-        BloomLoose = knob("shape.bloom_loose", "Bloom: looseness", 1.0, 0.0, 4.0, "How loose its rings are from the canvas's shape");
-        BloomRound = knob("shape.bloom_round", "Bloom: roundness", 1.0, 0.0, 3.0, "How round they are");
-        BloomDeep = knob("shape.bloom_deep", "Bloom: depth", 1.0, 0.0, 4.0, "How deep they are");
     }
     "Effects" {
         EffectSpiral = choice("effect.spiral", "Spiral", AUTO, "The bass written round the canvas as a record's groove. For a bass that really drives. Auto: when the music suits it");
@@ -235,9 +257,6 @@ knobs! {
         EffectPetals = choice("effect.petals", "Petals", AUTO, "A petal for each long note. For held chords. Auto: when the music suits it");
         EffectPetalsAmount = knob("effect.petals.amount", "Petals: amount", 1.0, 0.0, 2.0, "How strong Petals is while it is there");
         EffectPetalsPicky = knob("effect.petals.picky", "Petals: rarity", 0.45, 0.1, 8.0, "How picky Petals is about the music: lower = it comes more often");
-        EffectShafts = choice("effect.shafts", "Shafts", AUTO, "Shafts of light past the canvas. For a voice or a tune drawn out. Auto: when the music suits it");
-        EffectShaftsAmount = knob("effect.shafts.amount", "Shafts: amount", 1.0, 0.0, 2.0, "How strong Shafts is while it is there");
-        EffectShaftsPicky = knob("effect.shafts.picky", "Shafts: rarity", 0.55, 0.1, 8.0, "How picky Shafts is about the music: lower = it comes more often");
         EffectMotes = choice("effect.motes", "Motes", AUTO, "Dots that rise from the canvas, one a note. For single notes in quiet music. Auto: when the music suits it");
         EffectMotesAmount = knob("effect.motes.amount", "Motes: amount", 1.0, 0.0, 2.0, "How strong Motes is while it is there");
         EffectMotesPicky = knob("effect.motes.picky", "Motes: rarity", 0.95, 0.1, 8.0, "How picky Motes is about the music: lower = it comes more often");
@@ -282,7 +301,6 @@ knobs! {
         SpiralInk = knob("look.spiral_ink", "Spiral opacity", 0.20, 0.0, 1.0, "How strong the groove is");
         SpiralPitch = knob("look.spiral_pitch", "Spiral spacing", 0.070, 0.02, 0.25, "How far apart its turns are");
         TongueInk = knob("look.tongue_ink", "Tongue light", 0.22, 0.0, 1.0, "How bright tongues are");
-        ShaftInk = knob("look.shaft_ink", "Shaft light", 0.22, 0.0, 1.0, "How bright shafts are");
         SortFar = knob("look.sort_far", "Sorted columns: length", 1.0, 0.2, 4.0, "How long they are");
         FallFar = knob("look.fall_far", "Falling columns: distance", 1.0, 0.0, 4.0, "How far they drop");
         DotBlur = knob("look.dot_blur", "Blur distance", 0.11, 0.0, 0.6, "How far the Blur pattern strews the picture");
@@ -297,8 +315,6 @@ knobs! {
         PetalTall = knob("look.petal_tall", "Petal height", 0.32, 0.02, 1.5, "How high a long note's petal grows");
         PetalWide = knob("look.petal_wide", "Petal width", 0.08, 0.01, 0.4, "How wide it grows");
         PetalHeld = knob("look.petal_held", "Petal needs (beats)", 1.2, 0.1, 8.0, "How long a note has to be held for one");
-        ShaftFar = knob("look.shaft_far", "Shaft reach", 0.75, 0.05, 4.0, "How far the light falls");
-        ShaftBeams = knob("look.shaft_beams", "Shaft width", 0.35, -0.5, 0.9, "Lower = wide beams that run into each other, higher = few thin ones");
         MoteSize = knob("look.mote_size", "Mote size", 1.0, 0.2, 6.0, "How big a mote is");
         MoteRises = knob("look.mote_rises", "Mote rises (s)", 5.0, 0.5, 20.0, "How long one is there");
         MoteGap = knob("look.mote_gap", "Mote gap (s)", 0.35, 0.02, 3.0, "The least time between two");
@@ -398,18 +414,20 @@ pub const DEFAULTS: Tuning = {
 
 /// A part of the picture that can be left out: its group in the table, the knobs that make it nothing when they are 0
 /// (none: the effects or scenes, by their amounts).
-pub const PARTS: [(&str, &[K]); 9] = [
+pub const PARTS: [(&str, &[K]); 11] = [
     ("Light in the air", &[K::AirRing, K::AirMids, K::AirVoice, K::AirCrest, K::AirDrop]),
     ("Movement", &[K::BendBass, K::BendKick, K::BendHeld, K::BendSnap, K::BendVoice, K::BendNear, K::BendSweep, K::Ripples, K::Figure]),
     ("Rings of hits", &[K::Rings]),
-    ("Main line", &[K::Line]),
-    ("Liquid glass", &[K::Glass, K::GlassPrism, K::GlassGlint, K::GlassRim, K::GlassSheen, K::GlassHeld]),
+    ("Main line", &[K::Line, K::Echo]),
+    ("Fluid", &[K::Fluid, K::FluidLiquid, K::FluidWash, K::FluidDark, K::Glass, K::GlassPace, K::GlassPrism, K::GlassRim]),
+    ("Lens", &[K::LensBlur, K::LensGlow, K::LensTrails, K::LensChroma]),
+    ("Now and then", &[K::OverRays, K::OverStanding, K::OverFocus, K::OverShock]),
     (SCENES, &[]),
     (EFFECTS, &[]),
     ("Tears", &[]),
     ("Storm", &[K::Storm]),
 ];
-pub const SCENES: &str = "Scenes (shape of the glass)";
+pub const SCENES: &str = "Scenes (currents)";
 pub const EFFECTS: &str = "Effects";
 
 thread_local! {
@@ -817,12 +835,12 @@ pub const LEVELS: [(&str, &str); 15] = [
     ("punch", "How hard hits are: clean rings, hard glass, energy"),
     ("harsh", "How rough and noisy it is: energy, storm, grain"),
     ("bright", "How much treble there is: letters and dots of another kind"),
-    ("clear", "How clear a tune is: Stream, Runners, Shafts, Sort"),
+    ("clear", "How clear a tune is: Stream, Runners, Sort"),
     ("steady", "How even the rhythm is: Letters, Life, a stiffer line"),
     ("tension", "Waiting for the bass: waves run inwards, colours drain"),
     ("bass", "How loud the lowest pitches are: waves, Drops, Spiral"),
     ("mids", "How loud the low mids are"),
-    ("voice", "How loud the range of voices is: Shafts, sway"),
+    ("voice", "How loud the range of voices is: sway"),
     ("treble", "How loud the highest pitches are"),
     ("wide", "How different left and right are: Aurora, colours part sideways"),
 ];
@@ -905,7 +923,7 @@ mod tests {
     fn a_look_at_one_alone_changes_nothing_that_is_set() {
         let (spiral, reeds) = (K::EffectSpiral as usize, K::SceneReeds as usize);
         solo(Some(spiral));
-        assert!((0..13).all(|i| (of_effect(i).0, of_effect(i).1) == if i == 0 { (ON, 1.0) } else { (OFF, 0.0) }) && of_scene(1).0 == 0.0);
+        assert!((0..12).all(|i| (of_effect(i).0, of_effect(i).1) == if i == 0 { (ON, 1.0) } else { (OFF, 0.0) }) && of_scene(1).0 == 0.0);
         solo(Some(reeds));
         assert!((0..5).all(|i| of_scene(i).0 == if i == 1 { ON } else { OFF }) && of_effect(0).0 == 0.0);
         peek(Some((K::Glass as usize, 0.1)));
@@ -920,7 +938,7 @@ mod tests {
             assert!(KNOBS.iter().any(|k| k.group == *group));
             hide(1 << at);
             assert!(knobs.iter().all(|&k| k.get() == 0.0 && KNOBS[k as usize].group == *group));
-            assert_eq!((0..13).all(|i| of_effect(i).1 == 0.0), *group == EFFECTS);
+            assert_eq!((0..12).all(|i| of_effect(i).1 == 0.0), *group == EFFECTS);
             assert_eq!((0..5).all(|i| of_scene(i).1 == 0.0), *group == SCENES);
         }
         look_no_more();
@@ -933,15 +951,15 @@ mod tests {
         set_link(glass, Link { by: 1, much: 0.5 });
         let kick = |v: f32| drive(std::array::from_fn(|i| if i == 1 { v } else { 0.0 }));
         kick(0.0);
-        assert_eq!(K::Glass.get(), 0.020);
+        assert_eq!(K::Glass.get(), KNOBS[glass].default);
         kick(0.5);
-        assert!((K::Glass.get() - 0.050).abs() < 1e-6 && value(glass) == 0.020 && K::GlassRim.get() == 0.75);
+        assert!((K::Glass.get() - KNOBS[glass].default - 0.030).abs() < 1e-6 && value(glass) == KNOBS[glass].default && K::GlassRim.get() == 0.75);
         kick(9.0);
         assert!(K::Glass.get() <= KNOBS[glass].to);
         assert!(changed(glass) && from_text(&text()) == Some(tuning()));
         set_all(&DEFAULTS);
         kick(1.0);
-        assert_eq!(K::Glass.get(), 0.020);
+        assert_eq!(K::Glass.get(), KNOBS[glass].default);
     }
 
     #[test]
@@ -963,7 +981,7 @@ mod tests {
         std::fs::write(&path, "all.strength = 1.5\nglass.bend = NaN\nglass.rim = 99\nlook.dots = 1.4\nring.gap = soon\nglass.rim.follows = kick 7\nglass.bend.follows = moon 1\nlook.dots.follows = kick 1\n").unwrap();
         STORE.with(|s| *s.borrow_mut() = Some(Store::load(Some(path.clone()), TITLE)));
         take();
-        assert_eq!([K::Strength, K::Glass, K::GlassRim, K::Dots, K::RingGap].map(K::get), [1.5, 0.020, 3.0, 1.0, 0.24]);
+        assert_eq!([K::Strength, K::Glass, K::GlassRim, K::Dots, K::RingGap].map(K::get), [1.5, KNOBS[K::Glass as usize].default, 3.0, 1.0, 0.24]);
         assert_eq!([K::GlassRim, K::Glass, K::Dots].map(|k| link(k as usize)), [Link { by: 1, much: 1.0 }, NOTHING, NOTHING]);
         // Kept under a name, which cannot lead out of its folder.
         keep("../My look").unwrap();
