@@ -34,7 +34,12 @@ jobs:
           mesa=$(nix build --no-link --print-out-paths --inputs-from . nixpkgs#mesa | head -1)
           export VK_DRIVER_FILES=$mesa/share/vulkan/icd.d/lvp_icd.x86_64.json
           test -e "$VK_DRIVER_FILES"
-          scripts/dev.sh check --deep
+          # (What failed also goes on the run's page, where it can be read without signing in.)
+          set -o pipefail
+          scripts/dev.sh check --deep | tee said.txt || {
+            echo "::error title=What failed::$(head -c 3500 said.txt | sed 's/%/%25/g' | sed ':a;N;$!ba;s/\n/%0A/g')"
+            exit 1
+          }
 
       - name: Keep the full output
         if: failure()

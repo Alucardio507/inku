@@ -162,6 +162,8 @@ pub struct GpuContext {
     /// The device was opened with `VK_KHR_external_semaphore_fd`: a submission's end can be
     /// exported as a sync_file (the GPU canvas fences its shared images with it).
     pub sync_fd: bool,
+    /// The CPU stands in for a GPU (lavapipe): the same kernels, far slower.
+    pub(crate) software: bool,
 }
 
 /// Open the device on Vulkan with `VK_KHR_external_semaphore_fd` added to what wgpu enables
@@ -232,7 +234,8 @@ impl GpuContext {
             }
         };
         let info = adapter.get_info();
-        if info.device_type == wgpu::DeviceType::Cpu {
+        let software = info.device_type == wgpu::DeviceType::Cpu;
+        if software {
             // No GPU: a software adapter (lavapipe) runs the same kernels, slower.
             inku_diag::log::warn(format!("no hardware GPU; using the software adapter {}", info.name));
         }
@@ -285,6 +288,7 @@ impl GpuContext {
             adapter: format!("{} ({:?})", info.name, info.backend),
             timestamps,
             sync_fd,
+            software,
         })
     }
 }

@@ -23,9 +23,16 @@ static LOST: AtomicBool = AtomicBool::new(false);
 /// A wait in which no submit finished for this long means a GPU that is gone (the kernel resets
 /// a job far sooner): the device is declared lost rather than the app hanging.
 const STALLED_AFTER: Duration = Duration::from_secs(10);
+/// The same for a software adapter: it cannot hang as a GPU does, and a heavy pass on a few busy
+/// cores takes it longer than that.
+const STALLED_AFTER_SOFTWARE: Duration = Duration::from_secs(120);
 
 /// A wait polls in steps of at most this, to notice a lost device.
 const STEP: Duration = Duration::from_millis(250);
+/// Polls that panic one after another before the device counts as lost. One alone means nothing: when a
+/// step runs out just as another thread sees the work finish, wgpu-core (30.0) fails its own assertion
+/// ("If the queue is empty, ..."), on a healthy device. Asked again, it answers.
+const PANICS: u32 = 3;
 
 /// Whether the device was lost (see the module notes).
 pub fn device_lost() -> bool {
@@ -63,6 +70,8 @@ impl GpuContext {
     /// device (then declared lost). Callbacks of finished work run here, as with a device poll.
     pub fn wait(&self, index: Option<wgpu::SubmissionIndex>, limit: Option<Duration>) -> bool {
         let started = Instant::now();
+        let mut panics = 0;
+        let stalled_after = if self.software { STALLED_AFTER_SOFTWARE } else { STALLED_AFTER };
         loop {
             if device_lost() {
                 return false;
@@ -75,18 +84,23 @@ impl GpuContext {
             match polled {
                 Ok(Ok(_)) => return true,
                 Ok(Err(wgpu::PollError::Timeout)) => {
+                    panics = 0;
                     if left.is_some_and(|l| l <= step) {
                         return false;
                     }
-                    if crate::flight::stalled_for() >= STALLED_AFTER {
-                        declare_lost(&format!("no GPU work finished for {} s", STALLED_AFTER.as_secs()));
+                    if crate::flight::stalled_for() >= stalled_after {
+                        declare_lost(&format!("no GPU work finished for {} s", stalled_after.as_secs()));
                         return false;
                     }
                 }
                 Ok(Err(_)) => return false,
                 Err(_) => {
-                    declare_lost("a wait on the GPU failed");
-                    return false;
+                    panics += 1;
+                    if panics >= PANICS {
+                        declare_lost("a wait on the GPU failed");
+                        return false;
+                    }
+                    inku_diag::log::note("a wait on the GPU panicked and is tried again (harmless if the GPU goes on)");
                 }
             }
         }
