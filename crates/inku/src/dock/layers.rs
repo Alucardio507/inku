@@ -73,7 +73,7 @@ pub(super) fn glide_layers(
     let (rows, drag, ticking) = (rows.clone(), drag.clone(), ticking.clone());
     let last = Cell::new(0i64);
     list.add_tick_callback(move |list, clock| {
-        let now = clock.frame_time();
+        let now = inku_ui::pacing::frame_time(clock);
         let dt = if last.get() == 0 { 1.0 / 60.0 } else { ((now - last.get()) as f64 / 1e6).clamp(0.0, 0.1) };
         last.set(now);
         let held = drag.borrow().as_ref().filter(|d| d.moving).map(|d| d.id);

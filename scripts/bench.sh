@@ -119,19 +119,14 @@ fi
 
 # --- the machine ----------------------------------------------------------------------------
 pin_cmd=()
+. scripts/headless.sh
 if [ $pin = 1 ] && command -v taskset >/dev/null; then
-  fast=$(for f in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/cpuinfo_max_freq; do
-    c=${f#/sys/devices/system/cpu/cpu}; echo "${c%%/*} $(cat "$f")"; done 2>/dev/null | sort -k2,2n -k1,1n |
-    awk '{f[$1]=$2; if ($2>m) m=$2} END {for (c in f) if (f[c]==m) print c}' | sort -n |
-    awk 'NR==1 {s=p=$1; next} $1==p+1 {p=$1; next} {o=o (s==p ? s : s "-" p) ","; s=p=$1} END {if (NR) print o (s==p ? s : s "-" p)}')
-  all=$(nproc --all)
-  nfast=$(for f in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/cpuinfo_max_freq; do cat "$f"; done 2>/dev/null | sort -n | uniq -c | tail -1 | awk '{print $1}')
-  [ -n "$fast" ] && [ "${nfast:-$all}" -lt "$all" ] && pin_cmd=(taskset -c "$fast")
+  fast=$(fast_cores)
+  [ -n "$fast" ] && pin_cmd=(taskset -c "$fast")
 fi
 # Headless: a sway of its own (`scripts/headless.sh`): nothing shows on the user's screens.
 display_env=()
 if [ $headless = 1 ]; then
-  . scripts/headless.sh
   headless_start "$cap" || die "no headless display (-D to run on the desktop)"
   display_env=("${headless_env[@]}") render=$headless_render
 elif command -v kscreen-doctor >/dev/null; then

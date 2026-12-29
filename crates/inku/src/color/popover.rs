@@ -318,7 +318,7 @@ impl ColorPopover {
             if gen_cell.get() != generation {
                 return glib::ControlFlow::Break; // a newer opening (or a close) took over
             }
-            let now = clock.frame_time();
+            let now = inku_ui::pacing::frame_time(clock);
             let t0 = match start.get() {
                 Some(t0) => t0,
                 None => {

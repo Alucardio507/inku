@@ -55,9 +55,6 @@ pub(crate) fn resident_budget(device_local: u64) -> u64 {
 /// grows into meanwhile.
 pub(super) const MEASURED_HEADROOM: u64 = 1 << 30;
 
-/// How often the measurement is taken again (it reads the kernel's figures).
-pub(super) const MEASURE_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
-
 /// What one stroke may take on top of the canvas: the brush engine's stroke alpha and
 /// pre-stroke copy of every tile of a layer of `grid_tiles` (a stroke over all of it), half again
 /// while its buffers grow (the old ones live until copied).
@@ -102,9 +99,6 @@ pub(super) struct Residency {
     pub(super) counted: Option<(u64, u64, u64)>,
     /// Video memory to assume instead of the device's (tests).
     pub(super) device_local_override: Option<u64>,
-    /// The kernel's figures and when they were read.
-    pub(super) vram: Option<inku_gpu::VideoMemory>,
-    pub(super) measured_at: Option<std::time::Instant>,
     /// The fill's scan: next position in (layer, tile) order, positions found current in a row,
     /// the stamp they were found for, and the stamp for which every tile was found resident.
     pub(super) cursor: usize,
@@ -177,14 +171,8 @@ impl TileTextureCache {
         let positions = if self.projection_on { ((tw.max(0) * th.max(0)) as usize).min(self.residency.tiles) * groups } else { 0 };
         let device_local = self.residency.device_local_override.unwrap_or_else(|| gpu.device_local_bytes());
         let mut budget = resident_budget(device_local);
-        if self.residency.device_local_override.is_none() {
-            if self.residency.measured_at.is_none_or(|t| t.elapsed() >= MEASURE_EVERY) {
-                self.residency.measured_at = Some(std::time::Instant::now());
-                self.residency.vram = inku_gpu::video_memory();
-            }
-            if let Some(vram) = self.residency.vram {
-                budget = budget.min(measured_budget(vram.total, vram.others, (tw.max(0) * th.max(0)) as u64));
-            }
+        if self.residency.device_local_override.is_none() && let Some(vram) = inku_gpu::video_memory_lately() {
+            budget = budget.min(measured_budget(vram.total, vram.others, (tw.max(0) * th.max(0)) as u64));
         }
         self.residency.budget = budget;
         // (Sources are a tile each, the projection's pictures a bordered one: counted in sources.)
@@ -209,7 +197,7 @@ impl TileTextureCache {
                     self.residency.tiles,
                     inku_diag::perf::format_bytes(self.residency.tiles as u64 * tile_bytes),
                     inku_diag::perf::format_bytes(self.residency.budget),
-                    match self.residency.vram {
+                    match inku_gpu::video_memory_lately() {
                         Some(vram) => format!(
                             "; card {}, others use {}, a stroke over a layer may take {}",
                             inku_diag::perf::format_bytes(vram.total),

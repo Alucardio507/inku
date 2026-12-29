@@ -71,7 +71,7 @@ mod imp {
             self.level.set(u32::MAX);
             let id = self.obj().add_tick_callback(|w, clock| {
                 let imp = w.imp();
-                let level = checker_level(clock.frame_time());
+                let level = checker_level(inku_ui::pacing::frame_time(clock));
                 if level != imp.level.get() || imp.pending.replace(false) {
                     w.queue_draw();
                 }
@@ -110,7 +110,7 @@ impl Thumb {
     /// The checker level for the frame being drawn (the frame clock's time, in step with the
     /// canvas). Remembered as drawn.
     pub fn checker_level(&self) -> u32 {
-        let now = self.frame_clock().map_or_else(glib::monotonic_time, |c| c.frame_time());
+        let now = self.frame_clock().map_or_else(glib::monotonic_time, |c| inku_ui::pacing::frame_time(&c));
         let level = checker_level(now);
         self.imp().level.set(level);
         level

@@ -691,9 +691,10 @@ impl PictureView {
         self.add_tick_callback(|w, clock| {
             let st = &mut *w.imp().state.borrow_mut();
             let reach = (st.framing.size.0 as f64).hypot(st.framing.size.1 as f64);
-            let mut moving = st.view.step(clock.frame_time(), reach) | st.values.step(clock.frame_time());
+            let now = inku_ui::pacing::frame_time(clock);
+            let mut moving = st.view.step(now, reach) | st.values.step(now);
             for arrow in &mut st.arrows {
-                moving |= arrow.step(clock.frame_time());
+                moving |= arrow.step(now);
             }
             st.notice.expire();
             st.stale |= moving;

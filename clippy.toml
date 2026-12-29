@@ -1,0 +1,2 @@
+# GTK's goes in steps of 16.7 ms on any faster screen: what moved showed most frames twice and more.
+disallowed-methods = [{ path = "gdk4::FrameClock::frame_time", reason = "use inku_ui::pacing::frame_time" }]

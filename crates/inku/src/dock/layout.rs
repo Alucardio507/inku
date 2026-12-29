@@ -317,7 +317,7 @@ impl Inner {
         let last: Cell<Option<i64>> = Cell::new(None);
         let _ = self.overlay.add_tick_callback(move |_, clock| {
             let Some(me) = weak.upgrade() else { return glib::ControlFlow::Break };
-            let now = clock.frame_time();
+            let now = inku_ui::pacing::frame_time(clock);
             let dt = last.replace(Some(now)).map_or(0.016, |prev| ((now - prev) as f64 / 1e6).clamp(0.0, 0.1));
             let (a, t) = (me.anim.get(), me.target.get());
             let rate = if t > a { RATE_IN } else { RATE_OUT };

@@ -280,7 +280,7 @@ pub(crate) fn build_ui(gtk_app: &gtk::Application) {
         window.connect_realize(move |w| {
             if let Some(clock) = w.frame_clock() {
                 let frames = frames.clone();
-                clock.connect_after_paint(move |c| frames.frame(c.frame_time()));
+                clock.connect_after_paint(move |c| frames.frame(inku_ui::pacing::frame_time(c)));
             }
         });
     }

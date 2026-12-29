@@ -105,23 +105,23 @@ impl ObjectImpl for InkCanvas {
                 let resized = st.pump_resize();
                 // Wheel zoom / roll gliding to its destination (see `View::step`).
                 let reach = (w.width() as f64).hypot(w.height() as f64);
-                let gliding = st.view.step(clock.frame_time(), reach);
+                let gliding = st.view.step(inku_ui::pacing::frame_time(clock), reach);
                 st.notice.expire();
                 st.expire_pulses(now);
-                st.backdrop.rest(clock.frame_time());
+                st.backdrop.rest(inku_ui::pacing::frame_time(clock));
                 // (the eyedropper's overlay fades in over its first moments)
                 let fading = st.picking && (st.picking_since == 0 || (now - st.picking_since) as f32 / 1_000_000.0 < PICKER_FADE_IN + 0.05);
                 let animate = st.doc.selection().is_active() || st.transform.is_some() || st.notice.showing() || !st.pulses.is_empty() || !st.edges.is_empty() || fading || st.hint.live || st.value_view.moving() || st.frame_view.moving() || matches!(st.mode, Mode::Resize | Mode::Frame);
                 (animate || gliding, pumped, resized, st.inside, st.backdrop.running(), announce, (st.backdrop.theme(), st.mode != Mode::Idle))
             };
-            crate::theme::follow(clock.frame_time(), theme.0, theme.1, crate::backdrop::tune::watched());
+            crate::theme::follow(inku_ui::pacing::frame_time(clock), theme.0, theme.1, crate::backdrop::tune::watched());
             if announce {
                 w.notify_changed(); // (the title's unsaved mark, the layer previews)
             }
             if resized {
                 w.notify_tool_changed(); // the dock's size slider follows
             }
-            let level = checker_level(clock.frame_time());
+            let level = checker_level(inku_ui::pacing::frame_time(clock));
             if animate || pumped {
                 checker_shown.set(level);
                 w.queue_draw();
@@ -191,7 +191,7 @@ impl WidgetImpl for InkCanvas {
             st.picking_since = 0;
         }
         st.step_hint((w, h));
-        st.frame_us = obj.frame_clock().map_or_else(glib::monotonic_time, |c| c.frame_time());
+        st.frame_us = obj.frame_clock().map_or_else(glib::monotonic_time, |c| inku_ui::pacing::frame_time(&c));
         guarded(|| st.draw_scene_valued(snapshot, (0.0, 0.0, w as f32, h as f32)));
         st.draw_pulses(snapshot);
         st.draw_offscreen_hint(snapshot, (w, h));

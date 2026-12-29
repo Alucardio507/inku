@@ -13,6 +13,8 @@ const RAM_LOW: u64 = 2 << 30;
 const ENOUGH: u64 = 2;
 /// ...and this long at least: refilled at once, two programs could take it from each other in turns.
 const HOLD: Duration = Duration::from_secs(30);
+/// How often `relieve_memory` looks.
+const LOOK_EVERY: Duration = Duration::from_secs(2);
 /// While short, the caches keep this part of what they usually may.
 const SHORT_SHARE: usize = 4;
 
@@ -20,7 +22,7 @@ const SHORT_SHARE: usize = 4;
 #[derive(Default)]
 pub(super) struct Short {
     last_low: Option<Instant>,
-    /// When `relieve_memory` last measured (its own clock: passes measure for the residency).
+    /// When `relieve_memory` last looked.
     measured_at: Option<Instant>,
 }
 
@@ -53,17 +55,15 @@ fn is_low(vram: Option<(u64, u64)>, ram: Option<(u64, u64)>, short: bool) -> boo
 }
 
 impl TileTextureCache {
-    /// Measure the memory there is (every `MEASURE_EVERY` at most) and give back what this cache
+    /// Look at the memory there is (every `LOOK_EVERY` at most) and give back what this cache
     /// can when it is short, or when other programs leave no room for full residency any more.
     /// To be called now and then, also while nothing is drawn. True if the canvas should draw again.
     pub fn relieve_memory(&mut self, stack: &LayerStack) -> bool {
-        if self.gpu.is_none() || self.short.measured_at.is_some_and(|t| t.elapsed() < MEASURE_EVERY) {
+        if self.gpu.is_none() || self.short.measured_at.is_some_and(|t| t.elapsed() < LOOK_EVERY) {
             return false;
         }
         self.short.measured_at = Some(Instant::now());
-        self.residency.measured_at = self.short.measured_at;
-        self.residency.vram = inku_gpu::video_memory();
-        let vram = self.residency.vram.map(|v| (v.total.saturating_sub(v.used), v.total));
+        let vram = inku_gpu::video_memory_lately().map(|v| (v.total.saturating_sub(v.used), v.total));
         self.relieve(stack, vram, inku_diag::perf::system_memory())
     }
 

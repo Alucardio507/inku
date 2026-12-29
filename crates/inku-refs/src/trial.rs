@@ -4,7 +4,8 @@
 //!   cargo test -p inku-refs trial               what the window does, step by step (also in `scripts/dev.sh check --deep`)
 //!   INKU_REFS_TRIAL=wheel cargo test ..         only the steps with that in their name
 //!   cargo test -p inku-refs speed -- --ignored --nocapture
-//!                                               frames a second and work per frame with many pictures, against the last run
+//!                                               new pictures a second and work for each with many pictures, against the last run
+//!   INKU_REFS_SPEED=zoom cargo test ..          only that part of it
 //!
 //! A step says what it expected and what it found; the window as it was then is in `home-*/<step>.png` in the folder it names.
 //! A new feature gets a step in `steps`; what it looks at comes from the `Stand` of the view and of the wall.
@@ -76,7 +77,8 @@ fn outside(what: &str, folder: usize) -> Result<bool, String> {
     let script = format!(
         r#". scripts/headless.sh; headless_start 240 || exit {NO_SCREEN}
         "${{headless_msg[@]}}" 'output * mode --custom {}x{}@240Hz; default_border none' >/dev/null
-        env "${{headless_env[@]}}" GDK_BACKEND=wayland XDG_CONFIG_HOME="$1/config" XDG_CACHE_HOME="$1/cache" XDG_DATA_HOME="$1/data" \
+        fast=$([ {what} != speed ] || fast_cores)
+        ${{fast:+taskset -c "$fast"}} env "${{headless_env[@]}}" GDK_BACKEND=wayland XDG_CONFIG_HOME="$1/config" XDG_CACHE_HOME="$1/cache" XDG_DATA_HOME="$1/data" \
             TRIAL_INSIDE={what} SWAYMSG="${{headless_msg[0]}}" SWAYSOCK="${{headless_msg[2]}}" timeout 100 "$0" --ignored --exact window::trial::inside --nocapture"#,
         SIZE.0, SIZE.1
     );
@@ -115,6 +117,12 @@ fn make_pictures(folder: &Path, count: usize) {
 #[ignore = "run by `trial` and `speed`"]
 fn inside() {
     let Ok(what) = std::env::var("TRIAL_INSIDE") else { return };
+    // (A step that panics would leave the window open, waited for until the time is up.)
+    let say = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |why| {
+        say(why);
+        std::process::exit(101);
+    }));
     inku_ui::pacing::prepare(false);
     inku_gpu::on_ready(inku_mip::warm_up);
     inku_gpu::initialize_async();
@@ -339,6 +347,8 @@ impl Trial {
             the_list_shows_four_rows_and_a_fading_one
             the_list_spreads_when_seen_smaller
             pictures_move_softly_and_never_jump
+            what_moves_moves_in_every_frame
+            the_title_shows_what_it_says
             a_drag_moves_the_picture
             shift_rolls_with_the_left_button_and_moves_with_the_middle_one
             mirror_and_values
@@ -793,6 +803,47 @@ impl Trial {
         self.expect(worst.get() < 60.0, "by less than 60 pixels a frame", worst.get());
     }
 
+    /// (At a clock that goes in steps larger than a frame, some show the same picture again.)
+    async fn what_moves_moves_in_every_frame(&mut self) {
+        let clock = self.app.window.frame_clock().unwrap();
+        let tops: Rc<RefCell<Vec<f64>>> = Rc::default();
+        let seen = clock.connect_after_paint(glib::clone!(#[strong] tops, #[strong(rename_to = wall)] self.app.wall, move |_| tops.borrow_mut().push(wall.stand().top)));
+        self.app.wall.scroll(500.0);
+        self.still().await;
+        clock.disconnect(seen);
+        let tops = tops.take();
+        // (From its first move to where it is nearly there.)
+        let way: Vec<f64> = tops.iter().copied().filter(|t| (1.0..495.0).contains(t)).collect();
+        let again = way.windows(2).filter(|t| t[0] == t[1]).count();
+        self.expect(way.len() > 10 && again * 10 < way.len(), "the list is somewhere else in each frame of a scroll", (again, way.len()));
+    }
+
+    /// (It is a picture of its label, renewed now and then: `inku_ui::kept`.)
+    async fn the_title_shows_what_it_says(&mut self) {
+        let label = self.app.title.clone();
+        let kept = label.parent().unwrap();
+        let renderer = self.app.window.renderer().unwrap();
+        let pixels = |widget: &gtk::Widget| {
+            let (w, h) = (widget.width(), widget.height());
+            let snap = gtk::Snapshot::new();
+            gtk::WidgetPaintable::new(Some(widget)).snapshot(&snap, w as f64, h as f64);
+            let Some(node) = snap.to_node() else { return Vec::new() }; // (not drawn since it changed)
+            let texture = renderer.render_texture(node, Some(&gtk::graphene::Rect::new(0.0, 0.0, w as f32, h as f32)));
+            let mut pixels = vec![0u8; (w * h * 4) as usize];
+            texture.download(&mut pixels, w as usize * 4);
+            pixels
+        };
+        wait(150).await;
+        let was = pixels(&kept);
+        self.wheel(-3).await;
+        self.still().await;
+        wait(150).await; // (its turn has come, and it is drawn)
+        let (now, right) = (pixels(&kept), pixels(label.upcast_ref()));
+        self.expect(now != was, "another zoom is seen in it", label.label());
+        let off = now.iter().zip(&right).map(|(a, b)| a.abs_diff(*b)).max();
+        self.expect(now.len() == right.len() && off <= Some(3), "as the label itself looks", off);
+    }
+
     async fn a_drag_moves_the_picture(&mut self) {
         let was = self.view();
         self.drag(self.on_view(0.5, 0.3), (140.0, 130.0)).await;
@@ -854,17 +905,24 @@ impl Trial {
     // ---- Speed ----
 
     async fn speed(&mut self) {
-        /// Times of the frames: when each began (µs), and the work in it (ms).
+        /// Times of the frames in which something moved (the same picture again is no frame to the eye): when each
+        /// began (µs), and the work in it (ms).
         type Frames = Rc<RefCell<Vec<(i64, f32)>>>;
         let (frames, began): (Frames, _) = (Rc::default(), Rc::new(Cell::new(Instant::now())));
         let clock = self.app.window.frame_clock().unwrap();
         clock.connect_before_paint(glib::clone!(#[strong] began, move |_| began.set(Instant::now())));
+        let (view, last) = (self.app.view.clone(), Cell::default());
         clock.connect_after_paint(glib::clone!(#[strong] frames, move |clock| {
             let work = began.get().elapsed().saturating_sub(inku_ui::pacing::last_wait());
-            frames.borrow_mut().push((clock.frame_time(), work.as_secs_f32() * 1e3));
+            let (canvas, wall) = (view.stand(), view.wall().stand());
+            let now = (view.wall().at(), canvas.middle, canvas.zoom, wall.top, wall.seen.iter().map(|p| p.x + p.y + p.w).sum::<f32>());
+            if last.replace(Some(now)) != Some(now) {
+                frames.borrow_mut().push((inku_ui::pacing::frame_time(clock), work.as_secs_f32() * 1e3));
+            }
         }));
         let mut results = inku_bench_stats::Results::default();
-        for (name, runs) in ["scroll", "around", "zoom", "rearrange", "next"].into_iter().flat_map(|s| (1..=3).map(move |run| (s, run))) {
+        let only = std::env::var("INKU_REFS_SPEED").ok();
+        for (name, runs) in ["scroll", "around", "zoom", "rearrange", "next"].into_iter().filter(|s| only.as_ref().is_none_or(|only| s.contains(only))).flat_map(|s| (1..=3).map(move |run| (s, run))) {
             self.afresh().await;
             if name == "scroll" {
                 self.go(self.on_picture(self.some_picture())).await;

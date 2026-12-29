@@ -33,81 +33,121 @@ pub struct Wall {
     pub made: (f32, f32),
 }
 
-/// The best way found to line up a row's first pictures in piles of 1 to `STACK`, at a nominal height.
+/// The best way found to line up a row's first pictures in piles of 1 to `STACK`.
 #[derive(Clone, Copy)]
 struct Line {
     /// Of ln(area / wanted area), over the pictures: the sum of the squares, and the sum.
     squares: f32,
     sum: f32,
-    /// The row is `per_height * height` wide.
+    /// The row is `per_height * height` wide; and ln of that.
     per_height: f32,
+    log: f32,
     /// Pictures in its last pile.
     pile: usize,
 }
 
-const NOTHING: Line = Line { squares: 0.0, sum: 0.0, per_height: 0.0, pile: 0 };
+const NOTHING: Line = Line { squares: 0.0, sum: 0.0, per_height: 0.0, log: 0.0, pile: 0 };
 
 /// A pile's width / height, from its pictures' shapes: their heights add up.
 fn pile(shapes: &[f32]) -> f32 {
     1.0 / shapes.iter().map(|s| 1.0 / s).sum::<f32>()
 }
 
-/// (`logs`: ln of the shapes.) `lines[k]`: the first `k` pictures of `shapes` in a row `height` high; as many as could share `width`.
-fn lines(shapes: &[f32], logs: &[f32], height: f32, area: f32, width: f32, lines: &mut Vec<Line>) {
-    lines.clear();
-    lines.push(NOTHING);
-    for k in 1..=shapes.len() {
-        let best = (1..=STACK.min(k)).map(|n| {
-            let before = lines[k - n];
-            let of = &shapes[k - n..k];
-            let shape = pile(of);
-            let square = 2.0 * (shape * height).ln() - area.ln();
-            let off = logs[k - n..k].iter().map(|log| square - log);
-            let (squares, sum) = off.fold((before.squares, before.sum), |(q, s), d| (q + d * d, s + d));
-            Line { squares, sum, per_height: before.per_height + shape, pile: n }
-        });
-        let Some(line) = best.min_by(|a, b| a.squares.total_cmp(&b.squares)) else { return };
-        lines.push(line);
-        if line.per_height * height > width * 1.4 {
-            return;
+/// The rows there can be of some pictures, each worked out when it is first asked for. A row's height is one of
+/// `HEIGHTS` for pictures of area 1, so what is found holds for every size tried, on every wall: keep it from one to
+/// the next (working it out was most of the time a wall took).
+#[derive(Default)]
+pub struct Rows {
+    shapes: Vec<f32>,
+    /// ln of the shapes.
+    logs: Vec<f32>,
+    /// From each picture on, in each of `HEIGHTS`: `[k]` is the first `k` pictures in a row.
+    lines: Vec<[Vec<Line>; HEIGHTS.len()]>,
+}
+
+impl Rows {
+    /// Of pictures of these shapes (width / height) from now on. What was found of the first ones stays, up to where they differ.
+    pub fn set(&mut self, shapes: &[f32]) {
+        let same = self.shapes.iter().zip(shapes).take_while(|(a, b)| a == b).count();
+        if same < self.shapes.len() {
+            self.shapes.truncate(same);
+            self.logs.truncate(same);
+            self.lines.truncate(same);
+            for (from, lines) in self.lines.iter_mut().enumerate() {
+                lines.iter_mut().for_each(|l| l.truncate(same - from + 1));
+            }
         }
+        self.shapes.extend(&shapes[same..]);
+        self.logs.extend(shapes[same..].iter().map(|s| s.ln()));
+        self.lines.resize(shapes.len(), Default::default());
+    }
+
+    #[cfg(test)]
+    fn of(shapes: &[f32]) -> Rows {
+        let mut rows = Rows::default();
+        rows.set(shapes);
+        rows
+    }
+
+    /// The rows from picture `from` on, of those before `to`: as many pictures as could share a wall this wide (for a row of height 1).
+    fn lines(&mut self, from: usize, to: usize, high: usize, width: f32) -> &[Line] {
+        let (shapes, logs, lines) = (&self.shapes[from..], &self.logs[from..], &mut self.lines[from][high]);
+        if lines.is_empty() {
+            lines.push(NOTHING);
+        }
+        let mut k = 0;
+        while k < to - from && lines[k].per_height <= width * 1.4 {
+            k += 1;
+            if k < lines.len() {
+                continue;
+            }
+            let best = (1..=STACK.min(k)).map(|n| {
+                let before = lines[k - n];
+                let shape = pile(&shapes[k - n..k]);
+                let square = 2.0 * (shape * HEIGHTS[high]).ln();
+                let off = logs[k - n..k].iter().map(|log| square - log);
+                let (squares, sum) = off.fold((before.squares, before.sum), |(q, s), d| (q + d * d, s + d));
+                Line { squares, sum, per_height: before.per_height + shape, log: 0.0, pile: n }
+            });
+            let line = best.min_by(|a, b| a.squares.total_cmp(&b.squares)).unwrap_or(NOTHING);
+            lines.push(Line { log: line.per_height.ln(), ..line });
+        }
+        &lines[..=k]
     }
 }
 
 /// How much larger (ln of the area) pictures have to get for all of them to change their size.
 const STAY_SIZE: f32 = 0.2;
 
-/// The wall with pictures of about `area`, by the cheapest rows from the first picture to the last.
-fn wall(shapes: &[f32], width: f32, area: f32, were_rows: &[usize]) -> Wall {
+/// The wall of the pictures `first..end`, of about `area`, by the cheapest rows from the first to the last.
+fn wall(all: &mut Rows, (first, end): (usize, usize), width: f32, area: f32, were_rows: &[usize]) -> Wall {
     /// The cheapest way to this picture: its last row.
     #[derive(Clone, Copy)]
     struct Way {
         cost: f32,
         from: usize,
-        nominal: f32,
+        high: usize,
         height: f32,
     }
-    let count = shapes.len();
-    let logs: Vec<f32> = shapes.iter().map(|s| s.ln()).collect();
-    let mut ways = vec![Way { cost: f32::INFINITY, from: 0, nominal: 0.0, height: 0.0 }; count + 1];
+    let (count, side) = (end - first, area.sqrt());
+    let mut ways = vec![Way { cost: f32::INFINITY, from: 0, high: 0, height: 0.0 }; count + 1];
     ways[0].cost = 0.0;
-    let mut row = Vec::new();
     for from in 0..count {
         let start = ways[from].cost - if were_rows.binary_search(&from).is_ok() { STAY } else { 0.0 };
-        for nominal in HEIGHTS.map(|h| h * area.sqrt()) {
-            lines(&shapes[from..], &logs[from..], nominal, area, width, &mut row);
-            for (k, line) in row.iter().enumerate().skip(1) {
+        for (high, nominal) in HEIGHTS.iter().map(|h| h * side).enumerate() {
+            let wide = width / nominal;
+            let log = wide.ln();
+            for (k, line) in all.lines(first + from, end, high, wide).iter().enumerate().skip(1) {
                 let way = &mut ways[from + k];
                 let mut offer = |cost: f32, height: f32| {
                     if start + cost < way.cost {
-                        *way = Way { cost: start + cost, from, nominal, height };
+                        *way = Way { cost: start + cost, from, high, height };
                     }
                 };
                 // As wide as the wall: every area grows by the square of what the height does.
-                let height = width / line.per_height;
-                let more = 2.0 * (height / nominal).ln();
-                offer(line.squares + 2.0 * more * line.sum + k as f32 * more * more, height);
-                let filled = line.per_height * nominal / width;
+                let more = 2.0 * (log - line.log);
+                offer(line.squares + 2.0 * more * line.sum + k as f32 * more * more, width / line.per_height);
+                let filled = line.per_height / wide;
                 if from + k == count && filled < 1.0 {
                     offer(line.squares + EMPTY * (1.0 - filled), nominal);
                 }
@@ -122,8 +162,8 @@ fn wall(shapes: &[f32], width: f32, area: f32, were_rows: &[usize]) -> Wall {
     }
     rows.reverse();
     let mut wall = Wall { places: Vec::with_capacity(count), made: (width, area), ..Default::default() };
-    for (Way { from, nominal, height, .. }, to) in rows {
-        lines(&shapes[from..to], &logs[from..to], nominal, area, width, &mut row);
+    for (Way { from, high, height, .. }, to) in rows {
+        let row = &all.lines[first + from][high];
         let mut piles = Vec::new();
         let mut k = to - from;
         while k > 0 {
@@ -134,7 +174,7 @@ fn wall(shapes: &[f32], width: f32, area: f32, were_rows: &[usize]) -> Wall {
         let last = row[to - from];
         let mut x = if from == 0 { ((width - last.per_height * height) * 0.5).max(0.0) } else { 0.0 };
         for n in piles.into_iter().rev() {
-            let of = &shapes[wall.places.len()..][..n];
+            let of = &all.shapes[first + wall.places.len()..][..n];
             let w = pile(of) * height;
             let mut y = wall.height;
             for s in of {
@@ -149,16 +189,16 @@ fn wall(shapes: &[f32], width: f32, area: f32, were_rows: &[usize]) -> Wall {
     wall
 }
 
-/// Place pictures of these shapes (width / height), in their order, on a wall of this size. All of them are in
+/// Place the pictures, in their order, on a wall of this size. All of them are in
 /// sight if they are not too many for that. `were`: `rows` and `made` of the
 /// wall before this one: what was good enough stays.
-pub fn lay(shapes: &[f32], (width, height): (f32, f32), (were_rows, made): (&[usize], (f32, f32))) -> Wall {
-    if shapes.is_empty() || width <= 0.0 || height <= 0.0 {
+pub fn lay(rows: &mut Rows, (width, height): (f32, f32), (were_rows, made): (&[usize], (f32, f32))) -> Wall {
+    if rows.shapes.is_empty() || width <= 0.0 || height <= 0.0 {
         return Wall::default();
     }
     // Of the ways to have all in sight, the one that shows them largest (by the mean of ln(area): no large one
     // makes up for a small one). A wall that gets too high is made narrower.
-    let count = shapes.len() as f32;
+    let (count, whole) = (rows.shapes.len() as f32, (0, rows.shapes.len()));
     let mut best: Option<(f32, Wall)> = None;
     let share = width * height / count;
     let worth = |all: &Wall, shrink: f32| all.places.iter().map(|p| (p.w * p.h * shrink * shrink).ln()).sum::<f32>() / count;
@@ -171,17 +211,17 @@ pub fn lay(shapes: &[f32], (width, height): (f32, f32), (were_rows, made): (&[us
     };
     let enough = share >= LEAST * LEAST;
     if enough && made.0 > 0.0 && made.0 <= width {
-        let all = wall(shapes, made.0, made.1, were_rows);
+        let all = wall(rows, whole, made.0, made.1, were_rows);
         if all.height <= height {
             best = Some((worth(&all, 1.0) + STAY_SIZE, centre(all, 1.0)));
         }
     }
     let mut area = 2.5 * share;
     for _ in 0..if enough { 32 } else { 0 } {
-        let mut all = wall(shapes, width, area, were_rows);
+        let mut all = wall(rows, whole, width, area, were_rows);
         let mut k = (height / all.height).min(1.0);
         if k < 1.0 {
-            all = wall(shapes, width * k, area * k * k, were_rows);
+            all = wall(rows, whole, width * k, area * k * k, were_rows);
             k *= (height / all.height).min(1.0);
         }
         let shrink = (height / all.height).min(1.0);
@@ -197,7 +237,7 @@ pub fn lay(shapes: &[f32], (width, height): (f32, f32), (were_rows, made): (&[us
     if let Some((_, all)) = best {
         return all;
     }
-    wall(shapes, width, LEAST * LEAST, were_rows)
+    wall(rows, whole, width, LEAST * LEAST, were_rows)
 }
 
 /// About how many pictures are around the one shown at a time.
@@ -290,13 +330,13 @@ pub struct Ring {
 }
 
 impl Ring {
-    /// Of the first of these pictures, as many as there is room for.
-    pub fn new(shapes: &[f32], page: Frame) -> Ring {
+    /// Of the pictures from `first` on, as many as there is room for.
+    pub fn new(all: &mut Rows, first: usize, page: Frame) -> Ring {
         let bands = page.bands();
         let area = bands.iter().map(|b| b.w * b.h).sum::<f32>() / COMFORT;
         let mut ring = Ring { places: Vec::new(), full: true };
         for (k, b) in bands.iter().enumerate() {
-            let (places, full) = band(&shapes[ring.places.len()..], b.w, b.h, area);
+            let (places, full) = band(all, first + ring.places.len(), b.w, b.h, area);
             ring.full &= full;
             ring.places.extend(places.into_iter().map(|p| {
                 let (x, y, w, h) = (p.x / b.w, p.y / b.h, p.w / b.w, p.h / b.h);
@@ -318,33 +358,34 @@ impl Ring {
     }
 
     /// Which picture is the first of the last ring: that one is full, and ends with the last picture.
-    pub fn last(shapes: &[f32], page: Frame) -> usize {
-        let count = Ring::new(shapes, page).len();
-        if count >= shapes.len() {
+    pub fn last(all: &mut Rows, page: Frame) -> usize {
+        let (pictures, count) = (all.shapes.len(), Ring::new(all, 0, page).len());
+        if count >= pictures {
             return 0;
         }
-        let from = shapes.len().saturating_sub(count + count / 2);
-        let ends = |from: &usize| {
-            let ring = Ring::new(&shapes[*from..], page);
-            (from + ring.len() == shapes.len()).then_some(ring.full)
+        let from = pictures.saturating_sub(count + count / 2);
+        let mut ends = |from: &usize| {
+            let ring = Ring::new(all, *from, page);
+            (from + ring.len() == pictures).then_some(ring.full)
         };
-        let ends: Vec<(usize, bool)> = (from..shapes.len()).filter_map(|from| Some((from, ends(&from)?))).take(6).collect();
+        let ends: Vec<(usize, bool)> = (from..pictures).filter_map(|from| Some((from, ends(&from)?))).take(6).collect();
         ends.iter().find(|e| e.1).or(ends.first()).map_or(0, |e| e.0)
     }
 }
 
-/// The first of these pictures in a band of this size, each of about this area, filling it: a bit too high or too low (they
+/// The first of these pictures (from `first` on) in a band of this size, each of about this area, filling it: a bit too high or too low (they
 /// are shown cropped a bit then). Or, if these are all and too few, as they are, in its middle (false).
-fn band(shapes: &[f32], w: f32, h: f32, area: f32) -> (Vec<Place>, bool) {
-    if shapes.is_empty() {
+fn band(rows: &mut Rows, first: usize, w: f32, h: f32, area: f32) -> (Vec<Place>, bool) {
+    let count = rows.shapes.len() - first;
+    if count == 0 {
         return (Vec::new(), false);
     }
     let usual = w * h / area;
     let mut best: Option<(f32, Wall)> = None;
-    for k in 1..=shapes.len().min((usual * 1.7).ceil() as usize) {
+    for k in 1..=count.min((usual * 1.7).ceil() as usize) {
         let share = w * h / k as f32;
         for more in [1.0, 1.25, 0.8] {
-            let all = wall(&shapes[..k], w, share * more, &[]);
+            let all = wall(rows, (first, first + k), w, share * more, &[]);
             let empty = 1.0 - all.places.iter().map(|p| p.w * p.h).sum::<f32>() / (w * all.height);
             let off = (all.height / h).ln().abs();
             let odd = all.places.iter().map(|p| (p.w * p.h / area).ln().abs()).fold(0.0, f32::max); // (the oddest in size)
@@ -360,8 +401,7 @@ fn band(shapes: &[f32], w: f32, h: f32, area: f32) -> (Vec<Place>, bool) {
         all.places.iter_mut().for_each(|p| (p.y, p.h) = (p.y * k, p.h * k));
         return (all.places, true);
     }
-    let shapes = &shapes[..shapes.len().min(usual.ceil() as usize)];
-    let mut all = wall(shapes, w, area, &[]);
+    let mut all = wall(rows, (first, first + count.min(usual.ceil() as usize)), w, area, &[]);
     let k = (h / all.height).min(1.0);
     let wide = all.places.iter().map(|p| p.x + p.w).fold(0.0, f32::max) - all.places.iter().map(|p| p.x).fold(w, f32::min);
     let (x, y) = (all.places.iter().map(|p| p.x).fold(w, f32::min), (h - all.height * k) * 0.5);
@@ -396,7 +436,7 @@ mod tests {
         for count in [1, 2, 3, 7, 20, 90] {
             for (w, h) in [(560.0, 240.0), (560.0, 320.0), (560.0, 800.0), (2560.0, 1300.0), (180.0, 700.0)] {
                 let shapes = shapes(count);
-                let wall = lay(&shapes, (w, h), (&[], (0.0, 0.0)));
+                let wall = lay(&mut Rows::of(&shapes), (w, h), (&[], (0.0, 0.0)));
                 check(&shapes, w, &wall);
                 let covered: f32 = wall.places.iter().map(|p| p.w * p.h).sum();
                 eprintln!("{count:3} on {w} x {h}: {:.0}% covered", 100.0 * covered / (w * wall.height));
@@ -409,7 +449,7 @@ mod tests {
 
     #[test]
     fn every_row_begins_and_ends_at_the_same_place() {
-        let wall = lay(&shapes(90), (1372.0, 300.0), (&[], (0.0, 0.0)));
+        let wall = lay(&mut Rows::of(&shapes(90)), (1372.0, 300.0), (&[], (0.0, 0.0)));
         let ends = wall.rows.iter().skip(1).copied().chain([90]);
         let sides: Vec<(f32, f32)> = wall.rows.iter().zip(ends).map(|(&from, to)| {
             let row = &wall.places[from..to];
@@ -426,7 +466,7 @@ mod tests {
             let shapes = shapes(200);
             let frame = Frame::new(page, 14.0);
             for from in 0..60 {
-                let ring = Ring::new(&shapes[from..], frame);
+                let ring = Ring::new(&mut Rows::of(&shapes[from..]), 0, frame);
                 assert!(ring.full && (12..=30).contains(&ring.len()), "{page:?} from {from}: {} pictures", ring.len());
                 for size in [(900.0, 900.0), (2000.0, 1000.0), (500.0, 1000.0)] {
                     let k = frame.zoom(size, 14.0);
@@ -457,8 +497,8 @@ mod tests {
         let frame = Frame::new((1188.0, 940.0), 14.0);
         for count in [1, 2, 5, 9, 30, 70, 200] {
             let shapes = shapes(count);
-            let from = Ring::last(&shapes, frame);
-            let ring = Ring::new(&shapes[from..], frame);
+            let from = Ring::last(&mut Rows::of(&shapes), frame);
+            let ring = Ring::new(&mut Rows::of(&shapes[from..]), 0, frame);
             assert_eq!(from + ring.len(), count, "of {count}");
             assert!(count < 30 || ring.full, "of {count}");
             assert!(ring.places(&frame).all(|(_, p)| p.w > 40.0 && p.h > 40.0), "of {count}");
@@ -467,7 +507,7 @@ mod tests {
 
     #[test]
     fn they_are_about_equally_large() {
-        let wall = lay(&shapes(90), (560.0, 300.0), (&[], (0.0, 0.0)));
+        let wall = lay(&mut Rows::of(&shapes(90)), (560.0, 300.0), (&[], (0.0, 0.0)));
         let mut areas: Vec<f32> = wall.places.iter().map(|p| p.w * p.h).collect();
         areas.sort_by(f32::total_cmp);
         assert!(areas[85] / areas[4] < 4.0, "{areas:?}");
@@ -477,23 +517,23 @@ mod tests {
 
     #[test]
     fn a_few_fill_the_room_there_is_and_many_scroll() {
-        let few = lay(&shapes(8), (900.0, 700.0), (&[], (0.0, 0.0)));
+        let few = lay(&mut Rows::of(&shapes(8)), (900.0, 700.0), (&[], (0.0, 0.0)));
         assert!(few.places.iter().all(|p| p.y + p.h <= 700.1));
         let covered = few.places.iter().map(|p| p.w * p.h).sum::<f32>() / (900.0 * 700.0);
         assert!(covered > 0.7, "{covered}");
-        assert!(lay(&shapes(200), (900.0, 700.0), (&[], (0.0, 0.0))).height > 1500.0);
+        assert!(lay(&mut Rows::of(&shapes(200)), (900.0, 700.0), (&[], (0.0, 0.0))).height > 1500.0);
     }
 
     #[test]
     fn one_more_or_one_less_moves_only_what_is_near() {
         let mut all = shapes(120);
-        let before = lay(&all, (560.0, 300.0), (&[], (0.0, 0.0)));
+        let before = lay(&mut Rows::of(&all), (560.0, 300.0), (&[], (0.0, 0.0)));
         all.push(0.6);
-        let after = lay(&all, (560.0, 300.0), (&before.rows, before.made));
+        let after = lay(&mut Rows::of(&all), (560.0, 300.0), (&before.rows, before.made));
         assert_eq!(before.places[..100], after.places[..100], "a picture at the end");
         all.remove(60);
         let rows: Vec<usize> = after.rows.iter().map(|r| if *r > 60 { r - 1 } else { *r }).collect();
-        let less = lay(&all, (560.0, 300.0), (&rows, after.made));
+        let less = lay(&mut Rows::of(&all), (560.0, 300.0), (&rows, after.made));
         assert_eq!(after.places[..50], less.places[..50]);
         let same = (62..121).filter(|&i| after.places[i].x == less.places[i - 1].x).count();
         assert!(same > 50, "{same} of 59 after it are where they were in their rows");
@@ -502,9 +542,9 @@ mod tests {
     #[test]
     fn a_few_stay_about_where_they_are_when_one_goes() {
         let mut all = shapes(24);
-        let before = lay(&all, (1372.0, 460.0), (&[], (0.0, 0.0)));
+        let before = lay(&mut Rows::of(&all), (1372.0, 460.0), (&[], (0.0, 0.0)));
         all.pop();
-        let after = lay(&all, (1372.0, 460.0), (&before.rows, before.made));
+        let after = lay(&mut Rows::of(&all), (1372.0, 460.0), (&before.rows, before.made));
         assert_eq!(after.made, before.made);
         // (Not those it was piled up with: they share its room.)
         for (p, q) in before.places.iter().zip(&after.places).take(21) {
@@ -512,14 +552,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn rows_kept_from_other_pictures_change_nothing() {
+        let (size, none) = ((900.0, 700.0), (&[][..], (0.0, 0.0)));
+        let mut kept = Rows::default();
+        let mut all = shapes(90);
+        for change in 0..5 {
+            match change {
+                1 => all.truncate(40),
+                2 => all.extend(shapes(70)),
+                3 => all[30] = 3.1,
+                4 => _ = all.remove(0),
+                _ => {}
+            }
+            kept.set(&all);
+            assert_eq!(lay(&mut kept, size, none).places, lay(&mut Rows::of(&all), size, none).places, "change {change}");
+        }
+    }
+
     /// A window being resized asks for this in every frame.
     #[test]
     fn thousands_are_placed_in_a_moment() {
-        let shapes = shapes(3000);
-        let started = std::time::Instant::now();
-        let wall = lay(&shapes, (1400.0, 900.0), (&[], (0.0, 0.0)));
-        assert_eq!(wall.places.len(), 3000);
-        eprintln!("3000 pictures: {:?}", started.elapsed());
-        assert!(started.elapsed().as_millis() < 500);
+        let mut rows = Rows::of(&shapes(3000));
+        // (The best of some: a busy machine makes any one of them slow.)
+        let took = (0..5).map(|i| {
+            let started = std::time::Instant::now();
+            assert_eq!(lay(&mut rows, (1400.0 + i as f32, 900.0), (&[], (0.0, 0.0))).places.len(), 3000);
+            started.elapsed()
+        }).min().unwrap();
+        eprintln!("3000 pictures: {took:?}");
+        assert!(took.as_millis() < 50, "{took:?}");
     }
 }

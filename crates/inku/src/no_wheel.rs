@@ -24,7 +24,7 @@ fn glide(sw: &gtk::ScrolledWindow, target: &Rc<Cell<Option<f64>>>, to: f64) {
     }
     let (adj, target, before) = (sw.hadjustment(), target.clone(), Cell::new(None));
     sw.add_tick_callback(move |_, clock| {
-        let now = clock.frame_time();
+        let now = inku_ui::pacing::frame_time(clock);
         let dt = before.replace(Some(now)).map_or(1.0 / 60.0, |t| (now - t) as f64 / 1e6);
         let to = target.get().unwrap_or(adj.value());
         let left = (to - adj.value()) * (-dt / GLIDE).exp();

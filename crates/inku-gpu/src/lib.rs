@@ -8,7 +8,7 @@ mod flight;
 mod lost;
 pub mod util;
 
-pub use flight::{memory_line, note_next_submit, video_memory, VideoMemory};
+pub use flight::{memory_line, note_next_submit, video_memory, video_memory_lately, VideoMemory};
 pub use lost::{declare_lost, device_lost};
 
 use std::{

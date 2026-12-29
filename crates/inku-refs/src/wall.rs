@@ -6,14 +6,14 @@
 //! Thumbnails are made first for what is in sight, as sharp as they are large there, then small ones of the rest.
 //! They live on the GPU, which draws them all as one picture (`inku_compositor::Pictures`); without it GTK does.
 
-use crate::bricks::{self, Frame, Place, Ring};
+use crate::bricks::{self, Frame, Place, Ring, Rows};
 use crate::folder::Entry;
 use gtk4 as gtk;
 use gtk::{gdk, gio, glib, graphene, gsk, prelude::*, subclass::prelude::*};
 use inku_compositor::{Affine, PictureDraw, PictureFrame, PictureLevel, PictureMark, PictureSlot, Pictures, PICTURE_SIDES};
 use inku_picture::Small;
 use inku_render::scene::valued;
-use inku_ui::theme;
+use inku_ui::{pacing, theme};
 use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -127,6 +127,8 @@ pub struct State {
     /// In their order; one is left out of the wall until its shape is known.
     tiles: Vec<Tile>,
     chosen: Option<usize>,
+    /// The rows there can be of those in it.
+    can: Rows,
     /// The pictures (`Tile::id`) that start a row.
     rows: Vec<u64>,
     /// (`bricks::Wall::made`)
@@ -428,9 +430,11 @@ impl State {
         self.tiles.iter().position(|t| t.placed() && t.inside && (t.at.x..t.at.x + t.at.w).contains(&x) && (t.at.y..t.at.y + t.at.h).contains(&y))
     }
 
-    /// Those of the `tiles` whose shapes are known, and these.
-    fn known(&self) -> (Vec<usize>, Vec<f32>) {
-        self.tiles.iter().enumerate().filter_map(|(i, t)| Some((i, t.shape?.clamp(SHAPES.0, SHAPES.1)))).unzip()
+    /// Those of the `tiles` whose shapes are known; `can` hears of these.
+    fn known(&mut self) -> Vec<usize> {
+        let (known, shapes): (Vec<_>, Vec<_>) = self.tiles.iter().enumerate().filter_map(|(i, t)| Some((i, t.shape?.clamp(SHAPES.0, SHAPES.1)))).unzip();
+        self.can.set(&shapes);
+        known
     }
 
     /// Have those in the ring that belong there where it is scrolled to. `anew`: in any case.
@@ -440,9 +444,9 @@ impl State {
         if !anew && from == self.from {
             return;
         }
-        let (known, shapes) = self.known();
+        let known = self.known();
         self.from = from.min(known.len());
-        self.ring = Ring::new(&shapes[self.from..], Frame::new((self.page.0 as f32, self.page.1 as f32), EDGE));
+        self.ring = Ring::new(&mut self.can, self.from, Frame::new((self.page.0 as f32, self.page.1 as f32), EDGE));
         let inside = &known[self.from..self.from + self.ring.len()];
         self.ends = (inside.first().copied().unwrap_or(0), inside.last().copied().unwrap_or(0));
         self.tiles.iter_mut().for_each(|t| t.inside = false);
@@ -474,15 +478,15 @@ impl State {
 
     /// Everything to its place, for the wall's size and the shapes known now.
     fn lay(&mut self) {
-        let (known, shapes) = self.known();
+        let known = self.known();
         if self.around.is_some() {
-            self.last = Ring::last(&shapes, Frame::new((self.page.0 as f32, self.page.1 as f32), EDGE));
+            self.last = Ring::last(&mut self.can, Frame::new((self.page.0 as f32, self.page.1 as f32), EDGE));
             return self.turn(true);
         }
         let size = (self.page.0 as f32 - 2.0 * EDGE, self.page.1 as f32 - EDGE);
         let were: std::collections::HashSet<u64> = self.rows.iter().copied().collect();
         let rows: Vec<usize> = (0..known.len()).filter(|&k| were.contains(&self.tiles[known[k]].id)).collect();
-        let wall = bricks::lay(&shapes, size, (&rows, self.laid));
+        let wall = bricks::lay(&mut self.can, size, (&rows, self.laid));
         let still = self.anchor();
         self.laid = wall.made;
         self.rows = wall.rows.iter().map(|&k| self.tiles[known[k]].id).collect();
@@ -911,7 +915,7 @@ impl Wall {
         }
         let last = Cell::new(None);
         self.add_tick_callback(move |w, clock| {
-            let now = clock.frame_time();
+            let now = pacing::frame_time(clock);
             let seconds = last.replace(Some(now)).map_or(0.016, |l| (now - l) as f32 / 1e6).min(0.05);
             let seconds = if w.settings().is_gtk_enable_animations() { seconds } else { 1e3 };
             let moving = w.imp().state.borrow_mut().step(seconds);

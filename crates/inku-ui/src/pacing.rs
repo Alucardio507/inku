@@ -277,6 +277,22 @@ pub fn last_wait() -> Duration {
     LAST_WAIT.with(Cell::get)
 }
 
+/// When the frame under way began (µs, monotonic): what moves goes by this. GTK's own `frame_time` (clippy refuses it, see
+/// `clippy.toml`) goes in steps of the refresh it knows of, and GTK 4.24 knows none under sway and KWin and takes 60 Hz:
+/// on a 240 Hz screen three frames of four were then the same picture again.
+pub fn frame_time(clock: &gtk::gdk::FrameClock) -> i64 {
+    thread_local! {
+        /// The clock, its frame, and when that was first asked for.
+        static NOW: Cell<(usize, i64, i64)> = const { Cell::new((0, 0, 0)) };
+    }
+    let (at, frame) = (clock.as_ptr() as usize, clock.frame_counter());
+    let was = NOW.get();
+    if (was.0, was.1) != (at, frame) {
+        NOW.set((at, frame, glib::monotonic_time()));
+    }
+    NOW.get().2
+}
+
 /// Pace `window`'s frame clock (see the header). Once, before the window is realized.
 pub fn attach(window: &gtk::ApplicationWindow) {
     if !free() {

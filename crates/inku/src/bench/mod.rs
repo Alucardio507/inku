@@ -533,7 +533,7 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
                 let Some(started) = r.started else { return };
                 let now = match r.frame_begin_us {
                     Some(us) if inku_ui::pacing::free() => us,
-                    _ => clock.frame_time(),
+                    _ => inku_ui::pacing::frame_time(clock),
                 };
                 if let Some(prev) = r.last_paint {
                     let ms = (now - prev) as f32 / 1000.0;
@@ -577,7 +577,7 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
         let (app2, window2) = (app.clone(), window.clone());
         canvas.add_tick_callback(move |canvas, clock| {
             LAST_TICK_MS.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
-            let now = clock.frame_time();
+            let now = inku_ui::pacing::frame_time(clock);
             let mut r = run.borrow_mut();
             let Some(sc) = r.scenario() else { return glib::ControlFlow::Break };
             if r.started.is_none() {

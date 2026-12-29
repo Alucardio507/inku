@@ -532,7 +532,7 @@ impl FileStatus {
         let weak = Rc::downgrade(self);
         let id = self.widget.add_tick_callback(move |_, clock| {
             let Some(status) = weak.upgrade() else { return glib::ControlFlow::Break };
-            let now = clock.frame_time();
+            let now = inku_ui::pacing::frame_time(clock);
             let dt = if status.last_us.get() == 0 { 0.0 } else { (now - status.last_us.get()) as f64 / 1e6 };
             status.last_us.set(now);
             if status.step(dt) {

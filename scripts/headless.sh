@@ -2,7 +2,13 @@
 # node, so the GPU canvas runs as on a screen) for windows that must not show on the user's screens.
 #   headless_start HZ    starts it (it ends with the script); then run programs with
 #                        env "${headless_env[@]}" program
-# Sets headless_env, headless_render and headless_msg (swaymsg to it). Needs sway, or nix to fetch it.
+# fast_cores: see there. headless_start sets headless_env, headless_render and headless_msg (swaymsg to it). Needs sway, or nix to fetch it.
+# The CPUs as fast as the fastest (0,1,2..), for measuring on the same ones each time; nothing if all are.
+fast_cores() {
+  grep -H . /sys/devices/system/cpu/cpu[0-9]*/cpufreq/cpuinfo_max_freq 2>/dev/null | sed -E 's|.*/cpu([0-9]+)/.*:|\1 |' | sort -n |
+    awk '{ cpu[NR] = $1; hz[NR] = $2; if ($2 > most) most = $2 }
+      END { for (i = 1; i <= NR; i++) if (hz[i] == most) { list = list (n++ ? "," : "") cpu[i] } if (n < NR) print list }'
+}
 headless_stop() { kill -- "-$headless_pid" 2>/dev/null; wait "$headless_pid" 2>/dev/null; rm -rf "${headless_dir:?}"; }
 headless_start() {
   local sway_bin hl

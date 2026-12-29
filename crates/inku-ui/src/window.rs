@@ -1,10 +1,15 @@
 //! A window of inku: no title bar of the desktop's, but a strip that does what one does (`title_bar`), and
 //! rounded corners (`dress`).
 
+use crate::kept::Kept;
 use gtk4 as gtk;
 use gtk::{gdk, glib, prelude::*};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::Duration;
+
+/// The title changes this often at most: the zoom in it does in every frame.
+const READABLE: Duration = Duration::from_millis(50);
 
 /// The refresh rate of the monitor the window is on.
 pub fn refresh_hz(window: &gtk::ApplicationWindow) -> Option<f64> {
@@ -33,9 +38,9 @@ pub fn title_bar(title: &gtk::Label, start: Option<&gtk::Widget>) -> gtk::Window
     controls.set_halign(gtk::Align::End);
     let strip = gtk::CenterBox::new();
     strip.set_hexpand(true);
-    strip.set_start_widget(start);
-    strip.set_center_widget(Some(title));
-    strip.set_end_widget(Some(&controls));
+    strip.set_start_widget(start.map(|s| Kept::new(s, Duration::ZERO)).as_ref());
+    strip.set_center_widget(Some(&Kept::new(title, READABLE)));
+    strip.set_end_widget(Some(&Kept::new(&controls, Duration::ZERO)));
     let handle = gtk::WindowHandle::new();
     handle.add_css_class("ink-winbar");
     handle.set_child(Some(&strip));
@@ -120,7 +125,7 @@ fn fade_on_hover(widget: &gtk::Widget) {
             fade.last_us.set(0);
             let f = fade.clone();
             let id = widget.add_tick_callback(move |widget, clock| {
-                let now = clock.frame_time();
+                let now = crate::pacing::frame_time(clock);
                 let dt = if f.last_us.get() == 0 { 0.0 } else { (now - f.last_us.get()) as f64 / 1e6 };
                 f.last_us.set(now);
                 let (goal, secs) = if f.hovered.get() { (1.0, IN_SECS) } else { (0.0, OUT_SECS) };

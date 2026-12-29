@@ -90,7 +90,7 @@ fn shape_preview(paper: Rc<Cell<(u8, u8, u8)>>) -> (gtk::Button, Rc<dyn Fn(i32, 
             let (shown, target, ticking) = (shown.clone(), target.clone(), ticking.clone());
             let last = Cell::new(None::<i64>);
             area.add_tick_callback(move |a, clock| {
-                let now = clock.frame_time();
+                let now = inku_ui::pacing::frame_time(clock);
                 let dt = last.replace(Some(now)).map_or(1.0 / 60.0, |l| (now - l) as f64 / 1e6);
                 let d = target.get() - shown.get();
                 let done = d.abs() < 1e-3;

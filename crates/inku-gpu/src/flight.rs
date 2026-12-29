@@ -403,6 +403,26 @@ pub fn video_memory() -> Option<VideoMemory> {
     Some(VideoMemory { total, used, others: used.saturating_sub(own_kib << 10) })
 }
 
+/// How old `video_memory_lately`'s figures may be before they are read again.
+const LATELY: Duration = Duration::from_secs(2);
+
+/// `video_memory` as last read. Old figures are read again on a thread, for the next who asks: it takes 3 ms, most of a
+/// frame at 240 Hz. (Only the very first are waited for.)
+pub fn video_memory_lately() -> Option<VideoMemory> {
+    static READ: Mutex<Option<(Instant, Option<VideoMemory>)>> = Mutex::new(None);
+    let lock = || READ.lock().unwrap_or_else(|e| e.into_inner());
+    let mut read = lock();
+    let (at, memory) = read.get_or_insert_with(|| (Instant::now(), video_memory()));
+    if at.elapsed() >= LATELY {
+        *at = Instant::now(); // (nobody else starts a thread meanwhile)
+        std::thread::spawn(move || {
+            let now = video_memory();
+            *lock() = Some((Instant::now(), now));
+        });
+    }
+    *memory
+}
+
 /// The card with the most VRAM: VRAM and GTT in use over their totals.
 fn card_memory() -> Option<String> {
     let read = |dir: &PathBuf, name: &str| std::fs::read_to_string(dir.join(name)).ok()?.trim().parse::<u64>().ok();
