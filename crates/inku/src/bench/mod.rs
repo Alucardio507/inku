@@ -169,10 +169,6 @@ struct FrameRec {
     input: f32,
 }
 
-/// One finished scenario: name, fps, % of frames on time, p99 frame interval and p99 frame
-/// CPU time (ms).
-type RunResult = (&'static str, f32, f32, f32, f32);
-
 struct Run {
     scenarios: Vec<&'static Scenario>,
     index: usize,
@@ -218,8 +214,6 @@ struct Run {
     window: gtk::ApplicationWindow,
     /// Frames stepped in this scenario (frame-counted scripts).
     frame_no: u64,
-    /// Per finished scenario (see `RunResult`).
-    results: Vec<RunResult>,
     /// An effect is being previewed.
     effect: bool,
     /// The preview being worked out on a worker thread, as the effect bar does it: the UI thread
@@ -274,20 +268,15 @@ fn now_ms() -> u64 {
     EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
 }
 
-/// Whether a benchmark check failed (main exits 1).
 /// Whether this run paces its own frames (capped or uncapped): the display's pacing stays
 /// GTK's (`inku_ui::pacing`).
 pub fn paces_itself() -> bool {
     requested().is_some() && (env::uncapped() || env::cap_hz().is_some())
 }
 
+/// Whether a benchmark check failed (main exits 1).
 pub fn failed() -> bool {
     FAILED.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-fn describe(label: &str, values: &[f32]) -> String {
-    let Some(d) = stats::dist(values) else { return format!("  {label:<18} -\n") };
-    format!("  {label:<18} avg {:7.2}  p50 {:7.2}  p95 {:7.2}  p99 {:7.2}  max {:7.2} ms  (n={})\n", d.avg, d.p50, d.p95, d.p99, d.max, d.n)
 }
 
 /// A distribution as result rows: `<name>_avg_ms`, `_p50_ms`, `_p95_ms`, `_p99_ms`, `_max_ms`, `_n`.
@@ -395,7 +384,6 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
         opens: Vec::new(),
         window: window.clone(),
         frame_no: 0,
-        results: Vec::new(),
         effect: false,
         effect_job: None,
         effect_next_at: None,
@@ -643,7 +631,6 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
                 r.started = None;
                 r.last_paint = None;
                 if r.scenario().is_none() {
-                    r.summarise();
                     DONE.store(true, std::sync::atomic::Ordering::Relaxed);
                     let written = r.write_files();
                     let report = std::mem::take(&mut r.report);

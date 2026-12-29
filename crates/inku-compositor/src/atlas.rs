@@ -339,7 +339,7 @@ impl GpuCanvas {
         self.source_layer_bytes.max(source_texel_bytes())
     }
 
-    /// The texels of a slot, read back from the GPU (waits for the device: verification only).
+    /// The texels of a slot, read back from the GPU (waits for the device: for tests).
     pub fn read_slot(&mut self, slot: &GpuSlot) -> Option<Vec<u8>> {
         self.read_slots(&[slot])?.pop()
     }

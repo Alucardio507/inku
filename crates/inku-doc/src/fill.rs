@@ -257,7 +257,7 @@ impl Doc {
             self.tile_for_write(idx, local);
         }
         let whole = shared_uniform(v);
-        self.write_tiles(&jobs, |pix, _, idx, _| match &reached[&idx] {
+        self.write_tiles(&jobs, |pix, idx, _| match &reached[&idx] {
             Reach::Whole => *pix = whole.clone(),
             Reach::Part { filled, .. } => {
                 let pix = Arc::make_mut(pix);

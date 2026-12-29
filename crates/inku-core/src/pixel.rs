@@ -22,10 +22,6 @@ impl Ink {
         Ink { pixel, alpha: 255, set: false }
     }
 
-    pub fn is_solid(self) -> bool {
-        self.alpha == 255
-    }
-
     /// The pixel that painting this ink over `under` leaves. The eraser's ink is the blank
     /// pixel 0, so "weak eraser" fades what is under it towards paper by the same formula.
     #[inline]

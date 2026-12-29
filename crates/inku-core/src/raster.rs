@@ -54,7 +54,7 @@ fn clip_t(p: f64, q: f64, t0: &mut f64, t1: &mut f64) -> bool {
 
 /// Calls `f(y, x_start, x_end_exclusive)` for every pixel row covered by the
 /// hull of squares `a` and `b`. A pixel is covered when its centre is inside.
-pub fn hull_rows(a: IRect, b: IRect, mut f: impl FnMut(i32, i32, i32)) {
+fn hull_rows(a: IRect, b: IRect, mut f: impl FnMut(i32, i32, i32)) {
     const EPS: f64 = 1e-9; // pixel centres exactly on a diagonal edge count as inside
     let (ax0, ax1) = (a.x0 as f64, a.x1 as f64);
     let (bx0, bx1) = (b.x0 as f64, b.x1 as f64);

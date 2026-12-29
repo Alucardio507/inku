@@ -11,6 +11,8 @@
 #                  path under the crate's src/, size rounded to 50 lines, what its `//!` header says first
 #   scripts/agents-map.sh has <word..>      what there is already: every function, type, constant and macro with all these words
 #                  (parts of words, any case) in its name (these first), its signature or its `///` lines; not tests
+#   scripts/agents-map.sh prune [crate..]   where to cut (all: none named): blocks that are alike but not equal, code kept only
+#                  for tests, the longest functions. Places to read, not verdicts: a table or a reference may well stay
 # In AGENTS.md itself: a line per crate (its folder, `description`, the inku crates it uses, "gtk" if it
 # depends on GTK), so the file every session reads stays small.
 set -e
@@ -62,6 +64,68 @@ if [ "$1" = has ]; then
       if (!(a + b)) print "nothing: try one word, or another word for it"
     }
   ' $(find crates/*/src -name '*.rs' | sort)
+  exit
+fi
+
+# Files that are only tests: those named so, and the modules declared under a `#[cfg(test)]`.
+testmods=$(grep -rhA1 '^#\[cfg(.*test' crates --include=*.rs | sed -n 's/^\(pub\(([a-z]*)\)\{0,1\} \)\{0,1\}mod \([a-z_]*\);.*/\3/p' | sort -u | tr '\n' '|')
+testfile="/(${testmods}tests?|trial)(/[a-z_/]*)?[.]rs$|/inku-hands/"
+
+if [ "$1" = prune ]; then
+  shift; [ $# -gt 0 ] || set -- $(ls crates)
+  for c; do [ -d "crates/$c" ] || { echo "no crate $c" >&2; exit 1; }; done
+  # shellcheck disable=SC2046
+  awk -v T="$testfile" -v W=7 '
+    function shape(s,  out, w) { # the line with every name as x and every number as 0
+      gsub(/"[^"]*"/, "S", s); out = ""
+      while (match(s, /[A-Za-z0-9_]+/)) {
+        w = substr(s, RSTART, RLENGTH)
+        out = out substr(s, 1, RSTART - 1) (w in kw ? w : w ~ /^[0-9]/ ? "0" : "x"); s = substr(s, RSTART + RLENGTH)
+      }
+      return out s
+    }
+    BEGIN { split("let mut fn pub if else match for in while loop return self Self struct impl as ref move Some None Ok Err true false", k, " "); for (i in k) kw[k[i]] }
+    FNR == 1 { skip = FILENAME ~ T; n = 0; name = ""; attr = ""; run = "" }
+    /^(pub(\([a-z]*\))? )?mod [a-z_]*tests? \{/ { skip = 1 }
+    skip { next }
+    { s = $0; sub(/\/\/.*/, "", s) }
+    s ~ /^[ \t]*#\[/ { attr = attr s; next }
+    name == "" && s ~ /^[ \t]*(pub(\([a-z]+\))? )?((const|async|unsafe) )*fn / && s !~ /[;}][ \t]*$/ {
+      name = s; sub(/.*fn /, "", name); sub(/[^A-Za-z0-9_].*/, "", name)
+      match(s, /^[ \t]*/); close_ = substr(s, 1, RLENGTH) "}"; from = FNR; only = attr ~ /cfg\(test/
+    }
+    name != "" && $0 == close_ {
+      size = FNR - from + 1
+      if (only) { if (size >= 8) tests = tests "  " FILENAME ":" from " " name " (" size ")\n" }
+      else if (size >= 100) long_[size * 100000 + ++nl] = FILENAME ":" from " " name
+      name = ""
+    }
+    s !~ /^[ \t]*$/ { attr = "" }
+    {
+      gsub(/^[ \t]+|[ \t]+$/, "", s)
+      if (length(s) < 4 || s ~ /^use / || s ~ /^(pub )?[a-z_]+: [^({]*,$/ || s ~ /^[A-Za-z0-9_]+ = [a-z_]+\(.*[,;]$/) next
+      line[++n] = shape(s); at[n] = FNR
+      if (n < W) next
+      b = ""; for (i = n - W + 1; i <= n; i++) b = b line[i] "\n"
+      if (length(b) < 190) next
+      here = at[n - W + 1]
+      if (!(b in seen)) { seen[b] = FILENAME; row[b] = here; next }
+      if (seen[b] == FILENAME && here - row[b] < 25) next
+      key = FILENAME " " seen[b]
+      if (key == run && here - last < 12) { len[runs]++; last = here; next }
+      run = key; last = here; len[++runs] = W; what[runs] = FILENAME ":" here "  ~  " seen[b] ":" row[b]
+    }
+    END {
+      print "alike (lines, here ~ there): one function with a parameter?"
+      for (want = 200; want >= W && shown < 25; want--) for (r = 1; r <= runs && shown < 25; r++) if (len[r] == want) { print "  " want " " what[r]; shown++ }
+      if (!shown) print "  none"
+      printf "kept only for tests (8 lines or more): does a test still need it?\n%s", tests == "" ? "  none\n" : tests
+      print "functions of 100 lines or more: is part of it a list, or said twice?"
+      m = 0; for (size in long_) order[++m] = size + 0
+      for (i = 1; i <= m; i++) for (j = i + 1; j <= m; j++) if (order[j] > order[i]) { t = order[i]; order[i] = order[j]; order[j] = t }
+      for (i = 1; i <= m && i <= 25; i++) print "  " int(order[i] / 100000) " " long_[order[i]]
+    }
+  ' $(for c; do find "crates/$c/src" -name '*.rs'; done | sort)
   exit
 fi
 
@@ -121,6 +185,27 @@ twice=$(find crates/*/src -name '*.rs' | sort | xargs awk -v N=8 '
     else { if (last != n - 1) print "  " FILENAME ":" at[n - N + 1] " repeats " seen[block]; last = n }
   }')
 [ -z "$twice" ] || { printf 'the same code twice (make one of it, in the lowest crate both can use):\n%s\n' "$twice"; fail=1; }
+# Used by nothing: rustc is silent about a `pub` item no crate uses. Its name stands only where it is defined, outside tests
+# (shaders count as use). What is for tests has `#[cfg(test)]`, a `testing` feature, or says "for tests" in its `///`.
+unused=$(find crates/*/src \( -name '*.rs' -o -name '*.wgsl' \) | sort | xargs awk -v T="$testfile" '
+  FNR == 1 { skip = FILENAME ~ T; given = 0; mark = over = "" }
+  /^(pub(\([a-z]*\))? )?mod [a-z_]*tests? \{/ { skip = 1 }
+  skip { next }
+  over != "" { if ($0 == over) over = ""; next }
+  /^[ \t]*(\/\/\/|#\[)/ { mark = mark " " $0; next }
+  { s = $0; sub(/\/\/.*/, "", s) }
+  mark ~ /cfg\(.*test/ && s ~ /^ *(pub(\([a-z]*\))? )?(impl|mod).*\{ *$/ { match(s, /^ */); over = substr(s, 1, RLENGTH) "}"; mark = ""; next }
+  s ~ /^ *((unsafe )?impl.* for |(pub(\([a-z]*\))? )?trait ).*\{ *$/ { match(s, /^ */); given = 1; end = substr(s, 1, RLENGTH) "}" } # (called by whoever asks for the trait)
+  given && $0 == end { given = 0 }
+  FILENAME ~ /rs$/ && s ~ /^[ \t]*(pub(\([a-z]+\))? )?((const|async|unsafe) )*(fn|struct|enum|type|const|static) [A-Za-z]/ {
+    name = s; sub(/^[ \t]*(pub(\([a-z]+\))? )?((const|async|unsafe) )*(fn|struct|enum|type|const|static) (mut )?/, "", name); sub(/[^A-Za-z0-9_].*/, "", name)
+    defs[name]++
+    if (!given && name != "main" && tolower(mark) !~ /cfg\(.*test|for tests?[^a-z]/) at[name] = FILENAME ":" FNR
+  }
+  s !~ /^[ \t]*$/ { mark = "" }
+  { while (match(s, /[A-Za-z0-9_]+/)) { uses[substr(s, RSTART, RLENGTH)]++; s = substr(s, RSTART + RLENGTH) } }
+  END { for (n in at) if (uses[n] <= defs[n]) print "  " at[n] " " n }' | sort)
+[ -z "$unused" ] || { printf 'used by nothing but tests, if that (delete it with its tests, or mark it as for tests):\n%s\n' "$unused"; fail=1; }
 # GTK: only these, and what uses them. One more is a decision of the user.
 for c in $(grep -l '^gtk4[ .]' crates/*/Cargo.toml | sed 's|crates/||; s|/.*||'); do
   case $c in inku | inku-backdrop | inku-compositor | inku-picture | inku-refs | inku-render | inku-ui) ;;

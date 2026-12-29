@@ -12,16 +12,16 @@ pub fn compare_from_env() -> Option<glib::ExitCode> {
 }
 
 pub(super) fn load_png(path: &std::path::Path) -> Result<stats::Shot, String> {
-    let tex = gdk::Texture::from_filename(path).map_err(|e| e.to_string())?;
-    let (w, h) = (tex.width() as usize, tex.height() as usize);
-    let mut dl = gdk::TextureDownloader::new(&tex);
-    dl.set_format(gdk::MemoryFormat::R8g8b8a8);
-    let (bytes, stride) = dl.download_bytes();
-    let mut rgba = Vec::with_capacity(w * h * 4);
-    for row in bytes.chunks(stride).take(h) {
-        rgba.extend_from_slice(&row[..w * 4]);
-    }
-    Ok(stats::Shot { w, h, rgba })
+    Ok(pixels(&gdk::Texture::from_filename(path).map_err(|e| e.to_string())?))
+}
+
+/// The texture's pixels, RGBA bytes.
+fn pixels(texture: &gdk::Texture) -> stats::Shot {
+    let (w, h) = (texture.width() as usize, texture.height() as usize);
+    let mut download = gdk::TextureDownloader::new(texture);
+    download.set_format(gdk::MemoryFormat::R8g8b8a8);
+    let (bytes, stride) = download.download_bytes();
+    stats::Shot { w, h, rgba: bytes.chunks(stride).take(h).flat_map(|row| &row[..w * 4]).copied().collect() }
 }
 
 pub(super) fn save_png(path: &std::path::Path, shot: &stats::Shot) -> Result<(), String> {
@@ -60,11 +60,7 @@ pub(super) fn canvas_pixels(canvas: &InkCanvas) -> Result<Vec<u8>, String> {
     let node = canvas.bench_node().ok_or("the canvas drew nothing")?;
     let renderer = canvas.native().and_then(|n| n.renderer()).ok_or("no renderer")?;
     let texture = renderer.render_texture(&node, Some(&gtk::graphene::Rect::new(0.0, 0.0, w, h)));
-    let mut d = gdk::TextureDownloader::new(&texture);
-    d.set_format(gdk::MemoryFormat::R8g8b8a8);
-    let (bytes, stride) = d.download_bytes();
-    let w = texture.width() as usize * 4;
-    Ok(bytes.chunks(stride).flat_map(|row| &row[..w]).copied().collect())
+    Ok(pixels(&texture).rgba)
 }
 
 /// Capture the whole current monitor as the compositor shows it (popups included) with KDE's
@@ -84,38 +80,6 @@ pub(super) fn screen_shot(name: &str) -> Result<std::path::PathBuf, String> {
 }
 
 impl Run {
-    /// With repeats: each scenario's median and range, so one noisy run cannot mislead.
-    pub(super) fn summarise(&mut self) {
-        let mut names: Vec<&str> = self.results.iter().map(|r| r.0).collect();
-        names.dedup();
-        let mut seen = std::collections::HashSet::new();
-        names.retain(|n| seen.insert(*n));
-        if self.results.len() <= names.len() {
-            return;
-        }
-        let _ = writeln!(self.report, "\nsummary: median over repeats [min .. max]");
-        let _ = writeln!(self.report, "  {:<16} {:>22} {:>22} {:>22} {:>22}", "scenario", "fps", "% on time", "p99 frame ms", "p99 frame CPU ms");
-        for name in names {
-            let runs: Vec<_> = self.results.iter().filter(|r| r.0 == name).collect();
-            let column = |f: &dyn Fn(&RunResult) -> f32| {
-                let mut v: Vec<f32> = runs.iter().map(|r| f(r)).collect();
-                v.sort_by(|a, b| a.total_cmp(b));
-                // (An even count averages the middle two: never the better of two runs.)
-                let n = v.len();
-                let median = if n.is_multiple_of(2) { (v[n / 2 - 1] + v[n / 2]) * 0.5 } else { v[n / 2] };
-                format!("{median:7.1} [{:6.1} ..{:6.1}]", v[0], v[n - 1])
-            };
-            let _ = writeln!(
-                self.report,
-                "  {name:<16} {} {} {} {}",
-                column(&|r| r.1),
-                column(&|r| r.2),
-                column(&|r| r.3),
-                column(&|r| r.4)
-            );
-        }
-    }
-
     pub(super) fn finish_scenario(&mut self, canvas: &InkCanvas, clock: &gdk::FrameClock) {
         let Some(sc) = self.scenario() else { return };
         if self.pen_down {
@@ -203,10 +167,8 @@ impl Run {
         let missed = s.frame_ms.iter().filter(|&&f| f > refresh_ms * 2.0 + 0.5).count();
         let total_s = s.frame_ms.iter().sum::<f32>() / 1000.0;
         let fps = if total_s > 0.0 { s.frame_ms.len() as f32 / total_s } else { 0.0 };
-        let after = inku_diag::perf::totals();
-        let before = self.totals_before;
+        let mut did = inku_diag::perf::totals().since(self.totals_before);
         let mb = |b: u64| b as f64 / (1024.0 * 1024.0);
-        let holes = (after.hole_frames - before.hole_frames, after.hole_tiles - before.hole_tiles, after.cpu_pictures - before.cpu_pictures);
         let _ = writeln!(
             self.report,
             "\n[{}] {}x{} px, {} layers, zoom {:.2}x fit, {:?}{}",
@@ -218,99 +180,15 @@ impl Run {
             ActionName(sc.action),
             self.image.as_ref().map_or(String::new(), |i| format!(", picture {i}"))
         );
-        if self.burst {
-            let _ = writeln!(
-                self.report,
-                "  fps {fps:6.1} UNCAPPED (offscreen: script + canvas render, never presented)   fits {hz:.0} Hz {on_time:5.1}%   over 2 refreshes {missed}   warm-up worst {:.1} ms",
-                s.warmup_worst_ms
-            );
-        } else {
-            let _ = writeln!(
-                self.report,
-                "  fps {fps:6.1} / {:.0} Hz{}   on time {on_time:5.1}%   missed vblank {missed}   warm-up worst {:.1} ms",
-                self.refresh_hz,
-                if self.paced { " PACED (offscreen at a fixed rate: script + canvas render, never presented)" } else { "" },
-                s.warmup_worst_ms
-            );
-        }
-        let p99 = |v: &[f32]| stats::dist(v).map_or(0.0, |d| d.p99);
-        self.results.push((sc.name, fps, on_time, p99(&s.frame_ms), p99(&s.cpu_ms)));
-        if self.burst {
-            self.report.push_str(&describe("frame work", &s.frame_ms));
-            self.report.push_str(&describe("  script step", &s.before_ms));
-            self.report.push_str(&describe("  canvas render", &s.snapshot_ms));
-        } else {
-            self.report.push_str(&describe("frame interval", &s.frame_ms));
-            self.report.push_str(&describe("presented", &s.presented_ms));
-            if let Some(shown) = s.shown_fps {
-                let _ = writeln!(self.report, "  shown            {shown:6.1} fps (refreshes with a new frame); {} frames replaced before shown", s.discarded);
-            }
-            self.report.push_str(&describe("frame CPU", &s.cpu_ms));
-            self.report.push_str(&describe("  before canvas", &s.before_ms));
-            self.report.push_str(&describe("  canvas snapshot", &s.snapshot_ms));
-            self.report.push_str(&describe("  after (GSK)", &s.after_ms));
-        }
-        self.report.push_str(&describe("input event", &s.input_ms));
-        self.report.push_str(&describe("stroke release", &s.release_ms));
-        if !s.effect_ms.is_empty() {
-            self.report.push_str(&describe("effect compute", &s.effect_ms));
-        }
         // The worst frames, when they fell and what took the time: hitches have a place.
         let mut worst: Vec<FrameRec> = s.frames.clone();
         worst.sort_by(|a, b| b.frame.total_cmp(&a.frame));
         worst.truncate(5);
-        // (In the text only the frames that were late; results.tsv keeps all five.)
-        let late: Vec<FrameRec> = worst.iter().copied().filter(|f| f.frame >= on_time_limit).collect();
-        if late.is_empty() && !worst.is_empty() {
-            let _ = writeln!(self.report, "  worst frames: none late (all under {on_time_limit:.2} ms)");
-        }
-        if !late.is_empty() {
-            let part = |label: &str, v: f32| if v.is_finite() && v >= 0.05 { format!(" {label} {v:.1}") } else { String::new() };
-            let list: Vec<String> = late
-                .iter()
-                .map(|f| {
-                    let parts = if self.burst {
-                        format!("{}{}{}", part("script", f.before), part("render", f.canvas), part("input", f.input))
-                    } else {
-                        format!("{}{}{}{}{}", part("cpu", f.cpu), part("before", f.before), part("canvas", f.canvas), part("after", f.after), part("input", f.input))
-                    };
-                    format!("{:.1} ms @{:.2}s ({})", f.frame, f.t, parts.trim())
-                })
-                .collect();
-            let _ = writeln!(self.report, "  worst frames: {}", list.join("; "));
-        }
-        let gpu_exec_ms = (after.gpu_exec_total_ns - before.gpu_exec_total_ns) as f64 / 1e6;
-        let gpu_exec_n = after.gpu_exec_count - before.gpu_exec_count;
-        let _ = writeln!(
-            self.report,
-            "  holes: {} frames had visible tiles with nothing to show ({} tiles); {} frames fell back to the CPU picture\n  GPU strokes verified: {} resident tiles, {} pixels differ from the document; frames verified: {} tiles, {} wrong\n  gpu: {} submits, wait {:.1} ms, exec {:.1} ms over {} timed submits, readback {:.1} MB, tile uploads {} ({:.1} MB); mips {} tiles in {:.1} ms; textures {} ({:.1} MB); canvas composites {} (wait avg {:.2} ms)",
-            holes.0,
-            holes.1,
-            holes.2,
-            after.verified_tiles - before.verified_tiles,
-            after.verify_mismatches - before.verify_mismatches,
-            after.frame_tiles_verified - before.frame_tiles_verified,
-            after.frame_tiles_wrong - before.frame_tiles_wrong,
-            after.gpu_submits - before.gpu_submits,
-            (after.gpu_wait_us - before.gpu_wait_us) as f64 / 1000.0,
-            gpu_exec_ms,
-            gpu_exec_n,
-            mb(after.gpu_readback_bytes - before.gpu_readback_bytes),
-            after.gpu_tile_uploads - before.gpu_tile_uploads,
-            mb(after.gpu_upload_bytes - before.gpu_upload_bytes),
-            after.mip_tiles - before.mip_tiles,
-            (after.mip_us - before.mip_us) as f64 / 1000.0,
-            after.tex_uploads - before.tex_uploads,
-            mb(after.tex_bytes - before.tex_bytes),
-            after.composites - before.composites,
-            (after.composite_wait_us - before.composite_wait_us) as f64 / 1000.0 / (after.composites - before.composites).max(1) as f64,
-        );
-        let mut resident = None;
         if crate::canvas::VERIFY_GPU_STROKES.load(std::sync::atomic::Ordering::Relaxed) {
             // (A spread-out sample on big drawings: reading every tile back takes long.)
             let (tiles, differing) = canvas.bench_verify_resident(2048);
-            let _ = writeln!(self.report, "  resident tiles verified: {tiles} tiles, {differing} pixels differ from the document");
-            resident = Some((tiles, differing));
+            did.verified_tiles += tiles;
+            did.verify_mismatches += differing;
         }
         let (rss, vram_now) = (inku_diag::perf::rss_bytes(), inku_diag::perf::process_vram_bytes());
         let _ = writeln!(
@@ -323,7 +201,6 @@ impl Run {
             canvas.bench_memory()
         );
 
-        // The same as data (results.tsv), one number per row.
         let res = &mut self.res;
         let name = sc.name;
         res.add(name, run, "fps", fps as f64);
@@ -350,26 +227,26 @@ impl Run {
             res.add(name, run, &format!("worst{}_at_s", i + 1), f.t as f64);
         }
         let counters: [(&str, f64); 22] = [
-            ("holes_frames", holes.0 as f64),
-            ("holes_tiles", holes.1 as f64),
-            ("cpu_pictures", holes.2 as f64),
-            ("verify_tiles", (after.verified_tiles - before.verified_tiles) as f64),
-            ("verify_mismatch_px", (after.verify_mismatches - before.verify_mismatches) as f64 + resident.map_or(0.0, |r| r.1 as f64)),
-            ("frame_verify_tiles", (after.frame_tiles_verified - before.frame_tiles_verified) as f64),
-            ("frame_wrong_tiles", (after.frame_tiles_wrong - before.frame_tiles_wrong) as f64),
-            ("gpu_submits", (after.gpu_submits - before.gpu_submits) as f64),
-            ("gpu_wait_total_ms", (after.gpu_wait_us - before.gpu_wait_us) as f64 / 1000.0),
-            ("gpu_exec_total_ms", gpu_exec_ms),
-            ("gpu_exec_count", gpu_exec_n as f64),
-            ("readback_total_mb", mb(after.gpu_readback_bytes - before.gpu_readback_bytes)),
-            ("tile_uploads", (after.gpu_tile_uploads - before.gpu_tile_uploads) as f64),
-            ("upload_total_mb", mb(after.gpu_upload_bytes - before.gpu_upload_bytes)),
-            ("mip_tiles", (after.mip_tiles - before.mip_tiles) as f64),
-            ("mip_total_ms", (after.mip_us - before.mip_us) as f64 / 1000.0),
-            ("tex_uploads", (after.tex_uploads - before.tex_uploads) as f64),
-            ("tex_total_mb", mb(after.tex_bytes - before.tex_bytes)),
-            ("composites", (after.composites - before.composites) as f64),
-            ("composite_wait_avg_ms", (after.composite_wait_us - before.composite_wait_us) as f64 / 1000.0 / (after.composites - before.composites).max(1) as f64),
+            ("holes_frames", did.hole_frames as f64),
+            ("holes_tiles", did.hole_tiles as f64),
+            ("cpu_pictures", did.cpu_pictures as f64),
+            ("verify_tiles", did.verified_tiles as f64),
+            ("verify_mismatch_px", did.verify_mismatches as f64),
+            ("frame_verify_tiles", did.frame_tiles_verified as f64),
+            ("frame_wrong_tiles", did.frame_tiles_wrong as f64),
+            ("gpu_submits", did.gpu_submits as f64),
+            ("gpu_wait_total_ms", did.gpu_wait_us as f64 / 1000.0),
+            ("gpu_exec_total_ms", did.gpu_exec_total_ns as f64 / 1e6),
+            ("gpu_exec_count", did.gpu_exec_count as f64),
+            ("readback_total_mb", mb(did.gpu_readback_bytes)),
+            ("tile_uploads", did.gpu_tile_uploads as f64),
+            ("upload_total_mb", mb(did.gpu_upload_bytes)),
+            ("mip_tiles", did.mip_tiles as f64),
+            ("mip_total_ms", did.mip_us as f64 / 1000.0),
+            ("tex_uploads", did.tex_uploads as f64),
+            ("tex_total_mb", mb(did.tex_bytes)),
+            ("composites", did.composites as f64),
+            ("composite_wait_avg_ms", did.composite_wait_us as f64 / 1000.0 / did.composites.max(1) as f64),
             ("uncapped", self.burst as u8 as f64),
             ("paced", self.paced as u8 as f64),
         ];
@@ -386,6 +263,8 @@ impl Run {
                 res.add(name, run, metric, mb(b));
             }
         }
+
+        self.report.push_str(&self.res.text(name, run));
 
         // One line for the terminal (`INKU_BENCH_BRIEF`).
         let d = |v: &[f32]| stats::dist(v);
@@ -412,11 +291,10 @@ impl Run {
         if !s.effect_ms.is_empty() {
             let _ = write!(line, "  effect p50 {} ms", ms(d(&s.effect_ms), |d| d.p50));
         }
-        if holes.1 > 0 {
-            let _ = write!(line, "  holes {}", holes.1);
+        if did.hole_tiles > 0 {
+            let _ = write!(line, "  holes {}", did.hole_tiles);
         }
-        let wrong = after.frame_tiles_wrong - before.frame_tiles_wrong;
-        let mismatched = after.verify_mismatches - before.verify_mismatches + resident.map_or(0, |r| r.1);
+        let (wrong, mismatched) = (did.frame_tiles_wrong, did.verify_mismatches);
         if wrong > 0 || mismatched > 0 {
             let _ = write!(line, "  WRONG: {wrong} frame tiles, {mismatched} stroke px");
         }

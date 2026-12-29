@@ -334,39 +334,66 @@ pub fn format_bytes(b: u64) -> String {
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-static GPU_SUBMITS: AtomicU64 = AtomicU64::new(0);
-static GPU_WAIT_US: AtomicU64 = AtomicU64::new(0);
-static GPU_READBACK_BYTES: AtomicU64 = AtomicU64::new(0);
-static GPU_UPLOAD_BYTES: AtomicU64 = AtomicU64::new(0);
-static GPU_TILE_UPLOADS: AtomicU64 = AtomicU64::new(0);
-/// Last brush submit's pure GPU execution time (timestamp queries), in nanoseconds; 0 = unknown.
-static GPU_EXEC_NS: AtomicU64 = AtomicU64::new(0);
-/// Sum and count of every GPU-timed brush submit (the benchmark reports their total).
-static GPU_EXEC_TOTAL_NS: AtomicU64 = AtomicU64::new(0);
-static GPU_EXEC_COUNT: AtomicU64 = AtomicU64::new(0);
-static MIP_TILES: AtomicU64 = AtomicU64::new(0);
-static MIP_US: AtomicU64 = AtomicU64::new(0);
-static TEX_UPLOADS: AtomicU64 = AtomicU64::new(0);
-static TEX_BYTES: AtomicU64 = AtomicU64::new(0);
-/// Time the last pointer-motion batch took to apply (stroke engine included), microseconds.
-static INPUT_US: AtomicU64 = AtomicU64::new(0);
-static INPUT_TOTAL_US: AtomicU64 = AtomicU64::new(0);
-static INPUT_EVENTS: AtomicU64 = AtomicU64::new(0);
-static UI_REST_US: AtomicU64 = AtomicU64::new(0);
-/// Canvas frames composited on the GPU, and the time spent waiting for them to finish.
-static COMPOSITES: AtomicU64 = AtomicU64::new(0);
-static COMPOSITE_WAIT_US: AtomicU64 = AtomicU64::new(0);
-/// Frames in which visible tiles with content had no picture at any level (a hole: the layers
-/// under them showed through), and how many tiles that was in all.
-static HOLE_FRAMES: AtomicU64 = AtomicU64::new(0);
-static HOLE_TILES: AtomicU64 = AtomicU64::new(0);
-/// Verified GPU strokes: resident tiles compared with the document, and pixels that differed.
-static VERIFIED_TILES: AtomicU64 = AtomicU64::new(0);
-static VERIFY_MISMATCHES: AtomicU64 = AtomicU64::new(0);
-static FRAME_TILES_VERIFIED: AtomicU64 = AtomicU64::new(0);
-static FRAME_TILES_WRONG: AtomicU64 = AtomicU64::new(0);
-/// Frames drawn from the CPU-sampled picture instead of tile textures.
-static CPU_PICTURES: AtomicU64 = AtomicU64::new(0);
+/// Every counter once: its static, and its field in `Totals`.
+macro_rules! counters {
+    ($($(#[$doc:meta])* $counter:ident $field:ident,)*) => {
+        $(static $counter: AtomicU64 = AtomicU64::new(0);)*
+
+        /// Cumulative counters at one moment.
+        #[derive(Clone, Copy, Default)]
+        pub struct Totals {
+            $($(#[$doc])* pub $field: u64,)*
+        }
+
+        pub fn totals() -> Totals {
+            Totals { $($field: $counter.load(Relaxed),)* }
+        }
+
+        impl Totals {
+            /// What was counted since `before`.
+            pub fn since(self, before: Totals) -> Totals {
+                Totals { $($field: self.$field.saturating_sub(before.$field),)* }
+            }
+        }
+    };
+}
+
+counters! {
+    GPU_SUBMITS gpu_submits,
+    GPU_WAIT_US gpu_wait_us,
+    GPU_READBACK_BYTES gpu_readback_bytes,
+    GPU_UPLOAD_BYTES gpu_upload_bytes,
+    GPU_TILE_UPLOADS gpu_tile_uploads,
+    /// Last brush submit's pure GPU execution time (timestamp queries), in nanoseconds; 0 = unknown.
+    GPU_EXEC_NS gpu_exec_ns,
+    /// Sum and count of every GPU-timed brush submit (the benchmark reports their total).
+    GPU_EXEC_TOTAL_NS gpu_exec_total_ns,
+    GPU_EXEC_COUNT gpu_exec_count,
+    MIP_TILES mip_tiles,
+    MIP_US mip_us,
+    TEX_UPLOADS tex_uploads,
+    TEX_BYTES tex_bytes,
+    /// Time the last pointer-motion batch took to apply (stroke engine included), microseconds.
+    INPUT_US input_us,
+    INPUT_TOTAL_US input_total_us,
+    INPUT_EVENTS input_events,
+    /// The UI thread waiting for something to do.
+    UI_REST_US ui_rest_us,
+    /// Canvas frames composited on the GPU, and the time spent waiting for them to finish.
+    COMPOSITES composites,
+    COMPOSITE_WAIT_US composite_wait_us,
+    /// Frames in which visible tiles with content had no picture at any level (a hole: the layers
+    /// under them showed through), and how many tiles that was in all.
+    HOLE_FRAMES hole_frames,
+    HOLE_TILES hole_tiles,
+    /// Frames drawn from the CPU-sampled picture instead of tile textures.
+    CPU_PICTURES cpu_pictures,
+    /// Verified GPU strokes: resident tiles compared with the document, and pixels that differed.
+    VERIFIED_TILES verified_tiles,
+    VERIFY_MISMATCHES verify_mismatches,
+    FRAME_TILES_VERIFIED frame_tiles_verified,
+    FRAME_TILES_WRONG frame_tiles_wrong,
+}
 static ADAPTER: Mutex<String> = Mutex::new(String::new());
 
 /// One brush submit finished: how long the CPU waited for the GPU, and what came back.
@@ -508,67 +535,6 @@ pub fn set_gpu_info(text: String) {
 
 pub fn gpu_info() -> String {
     ADAPTER.lock().unwrap_or_else(|e| e.into_inner()).clone()
-}
-
-/// Cumulative counters at one moment.
-#[derive(Clone, Copy, Default)]
-pub struct Totals {
-    pub gpu_submits: u64,
-    pub gpu_wait_us: u64,
-    pub gpu_readback_bytes: u64,
-    pub gpu_upload_bytes: u64,
-    pub gpu_tile_uploads: u64,
-    pub gpu_exec_ns: u64,
-    pub gpu_exec_total_ns: u64,
-    pub gpu_exec_count: u64,
-    pub mip_tiles: u64,
-    pub mip_us: u64,
-    pub tex_uploads: u64,
-    pub tex_bytes: u64,
-    pub input_us: u64,
-    pub input_total_us: u64,
-    pub input_events: u64,
-    /// The UI thread waiting for something to do.
-    pub ui_rest_us: u64,
-    pub composites: u64,
-    pub composite_wait_us: u64,
-    pub hole_frames: u64,
-    pub hole_tiles: u64,
-    pub cpu_pictures: u64,
-    pub verified_tiles: u64,
-    pub verify_mismatches: u64,
-    pub frame_tiles_verified: u64,
-    pub frame_tiles_wrong: u64,
-}
-
-pub fn totals() -> Totals {
-    Totals {
-        gpu_submits: GPU_SUBMITS.load(Relaxed),
-        gpu_wait_us: GPU_WAIT_US.load(Relaxed),
-        gpu_readback_bytes: GPU_READBACK_BYTES.load(Relaxed),
-        gpu_upload_bytes: GPU_UPLOAD_BYTES.load(Relaxed),
-        gpu_tile_uploads: GPU_TILE_UPLOADS.load(Relaxed),
-        gpu_exec_ns: GPU_EXEC_NS.load(Relaxed),
-        gpu_exec_total_ns: GPU_EXEC_TOTAL_NS.load(Relaxed),
-        gpu_exec_count: GPU_EXEC_COUNT.load(Relaxed),
-        mip_tiles: MIP_TILES.load(Relaxed),
-        mip_us: MIP_US.load(Relaxed),
-        tex_uploads: TEX_UPLOADS.load(Relaxed),
-        tex_bytes: TEX_BYTES.load(Relaxed),
-        input_us: INPUT_US.load(Relaxed),
-        input_total_us: INPUT_TOTAL_US.load(Relaxed),
-        input_events: INPUT_EVENTS.load(Relaxed),
-        ui_rest_us: UI_REST_US.load(Relaxed),
-        composites: COMPOSITES.load(Relaxed),
-        composite_wait_us: COMPOSITE_WAIT_US.load(Relaxed),
-        hole_frames: HOLE_FRAMES.load(Relaxed),
-        hole_tiles: HOLE_TILES.load(Relaxed),
-        cpu_pictures: CPU_PICTURES.load(Relaxed),
-        verified_tiles: VERIFIED_TILES.load(Relaxed),
-        verify_mismatches: VERIFY_MISMATCHES.load(Relaxed),
-        frame_tiles_verified: FRAME_TILES_VERIFIED.load(Relaxed),
-        frame_tiles_wrong: FRAME_TILES_WRONG.load(Relaxed),
-    }
 }
 
 /// Of some frames: how long they were (mean, 95th / 99th percentile, longest), and the mean of what was worked in each (ms).

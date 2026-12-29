@@ -193,15 +193,17 @@ impl Doc {
         }
         let sel = std::mem::replace(&mut self.sel, Selection::new(1, 1));
         let tw = self.tw;
-        self.write_tiles(&jobs, |pix, _, idx, local| {
+        self.write_tiles(&jobs, |pix, idx, local| {
             let pix = Arc::make_mut(pix);
             selected_rows(&sel, tw, idx, local, |ly, a, b| pix[(ly * TILE + a) as usize..(ly * TILE + b) as usize].fill(0));
         });
         self.sel = sel;
     }
 
-    /// The tiles `r` covers, in index order, each with the part covered (tile coordinates).
+    /// The tiles `r` covers on the canvas, in index order, each with the part covered (tile
+    /// coordinates).
     pub(super) fn tiles_in(&self, r: IRect) -> Vec<(usize, IRect)> {
+        let r = IRect { x0: r.x0.max(0), y0: r.y0.max(0), x1: r.x1.min(self.w), y1: r.y1.min(self.h) };
         let mut out = Vec::new();
         if r.x0 >= r.x1 || r.y0 >= r.y1 {
             return out;
@@ -245,7 +247,7 @@ impl Doc {
         for &(idx, local) in &jobs {
             self.tile_for_write(idx, local);
         }
-        self.write_tiles(&jobs, |pix, _, idx, local| {
+        self.write_tiles(&jobs, |pix, idx, local| {
             let pix = Arc::make_mut(pix);
             let mut buf = [0; TILE as usize];
             for ly in local.y0..local.y1 {

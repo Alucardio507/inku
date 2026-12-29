@@ -58,38 +58,6 @@ pub(super) fn diff_patch(d: &Diff) -> Option<Patch> {
     }
 }
 
-/// Paint `ink` on the pixels `range` of one tile buffer. A translucent ink mixes from the tile
-/// as it was before the stroke (`backup`), so painting the same pixel twice leaves it as once.
-pub(super) fn paint_run(pix: &mut [u32], backup: &Backup, range: std::ops::Range<usize>, ink: Ink) {
-    if ink.is_solid() {
-        pix[range].fill(ink.pixel);
-        return;
-    }
-    match backup {
-        Backup::Copy(before) => {
-            for i in range {
-                pix[i] = ink.over(before[i]);
-            }
-        }
-        // The stroke created this tile: it was blank, so every pixel mixes from blank.
-        Backup::Blank => pix[range].fill(ink.over(0)),
-        // Not inside a stroke (nothing saved): mix with what is there.
-        Backup::None => {
-            for i in range {
-                pix[i] = ink.over(pix[i]);
-            }
-        }
-    }
-}
-
-/// Paint the rows of tile-coordinate rectangle `l` in one tile.
-pub(super) fn write_rows(pix: &mut [u32], backup: &Backup, l: IRect, ink: Ink) {
-    for y in l.y0..l.y1 {
-        let b = (y * TILE) as usize;
-        paint_run(pix, backup, b + l.x0 as usize..b + l.x1 as usize, ink);
-    }
-}
-
 /// `swap_patch` on a tile's own pixels: a whole-tile patch trades places with them (no pixel
 /// moves; an undo over a whole huge layer copied a gigabyte here), a smaller one is swapped in.
 pub(super) fn swap_tile(pix: &mut Arc<Vec<u32>>, p: &mut Patch) {

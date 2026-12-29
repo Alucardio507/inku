@@ -343,7 +343,8 @@ fn strokes_across_tile_borders_keep_gutters_exact() {
     let a = IRect { x0: 100, y0: 100, x1: 110, y1: 110 };
     let b = IRect { x0: 250, y0: 190, x1: 262, y1: 202 };
     d.fill_rect(a, INK);
-    d.fill_hull(a, b, INK);
+    d.fill_rect(b, INK);
+    d.fill_rect(IRect { x0: 240, y0: 250, x1: 270, y1: 259 }, INK); // (over both borders)
     assert!(d.end_stroke());
     // Rebuild the flat picture from the inner areas and compare against every gutter.
     let mut flat = std::collections::HashMap::new();
@@ -415,29 +416,6 @@ fn a_changed_picture_has_a_new_revision() {
 }
 
 #[test]
-fn extend_hull_paints_the_same_picture_as_fill_hull() {
-    let moves = [
-        (IRect { x0: 100, y0: 100, x1: 140, y1: 140 }, IRect { x0: 130, y0: 150, x1: 190, y1: 210 }), // grows, down-right
-        (IRect { x0: 100, y0: 100, x1: 140, y1: 140 }, IRect { x0: 60, y0: 90, x1: 80, y1: 110 }),    // shrinks, up-left
-        (IRect { x0: 100, y0: 100, x1: 140, y1: 140 }, IRect { x0: 101, y0: 100, x1: 141, y1: 140 }), // one pixel
-        (IRect { x0: -50, y0: -50, x1: 400, y1: 400 }, IRect { x0: -40, y0: -45, x1: 410, y1: 395 }), // bigger than the canvas
-    ];
-    for (a, b) in moves {
-        let mut full = Doc::new(300, 260);
-        full.begin_stroke();
-        full.fill_rect(a, INK);
-        full.fill_hull(a, b, INK);
-        full.end_stroke();
-        let mut ext = Doc::new(300, 260);
-        ext.begin_stroke();
-        ext.fill_rect(a, INK);
-        ext.extend_hull(a, b, INK);
-        ext.end_stroke();
-        assert_eq!(full.flatten_rgb(), ext.flatten_rgb());
-    }
-}
-
-#[test]
 fn painting_never_leaves_the_selection() {
     let mut d = Doc::new(600, 400);
     assert!(d.add_lasso(&[(100.0, 100.0), (300.0, 100.0), (300.0, 200.0), (100.0, 200.0)]));
@@ -460,6 +438,33 @@ fn painting_never_leaves_the_selection() {
     d.fill_rect(IRect { x0: 0, y0: 0, x1: 50, y1: 50 }, INK);
     assert!(d.end_stroke());
     assert_ne!(d.pixel_at(10, 10), 0); // no selection: no restriction
+}
+
+/// A rectangle partly or wholly off the canvas writes only what is on it, with a selection or not.
+#[test]
+fn a_rectangle_is_clipped_to_the_canvas() {
+    for selected in [false, true] {
+        let mut d = Doc::new(600, 300);
+        if selected {
+            d.select_all();
+        }
+        d.begin_stroke();
+        for (x, y) in [(-400, 10), (700, 10), (10, -400), (10, 700)] {
+            d.fill_rect(IRect { x0: x, y0: y, x1: x + 300, y1: y + 200 }, INK);
+        }
+        assert!(!d.end_stroke(), "nothing of these is on the canvas");
+        d.begin_stroke();
+        d.fill_rect(IRect { x0: -50, y0: -50, x1: 20, y1: 30 }, INK);
+        d.fill_rect(IRect { x0: 590, y0: 280, x1: 5000, y1: 5000 }, INK);
+        assert!(d.end_stroke());
+        for y in 0..300 {
+            for x in 0..600 {
+                assert_eq!(d.pixel_at(x, y) != 0, (x < 20 && y < 30) || (x >= 590 && y >= 280), "pixel {x},{y}");
+            }
+        }
+        assert!(d.tiles.iter().flatten().all(|t| t.pix.len() == TILE_PIX));
+        assert!(d.tiles[1].is_none(), "no tile where nothing was written");
+    }
 }
 
 #[test]
@@ -487,7 +492,7 @@ fn big_parallel_fill_matches_row_by_row_fill() {
     let mut b = Doc::new(1500, 1500);
     b.begin_stroke();
     for y in r.y0..r.y1 {
-        b.fill_span(y, r.x0, r.x1, INK);
+        b.write_row(y, 0, &[INK; 1490]);
     }
     assert!(b.end_stroke());
     assert_eq!(a.flatten_rgb(), b.flatten_rgb());
@@ -565,40 +570,6 @@ fn rgb_and_rgba_inputs_build_identical_tiles() {
     let a = data_from_pixels(w as i32, h as i32, 3, &rgb);
     let b = data_from_pixels(w as i32, h as i32, 4, &rgba);
     assert_eq!(a.tiles, b.tiles);
-}
-
-#[test]
-fn spans_through_a_selection_match_row_by_row_fill_and_undo_in_parallel() {
-    // Many tiles, selection active, an existing picture underneath (so undo copies exist).
-    let mut a = Doc::new(1500, 1500);
-    a.begin_stroke();
-    a.fill_rect(IRect { x0: 0, y0: 0, x1: 1500, y1: 1500 }, 0x0303_0303u32);
-    assert!(a.end_stroke());
-    let mut b = Doc::new(1500, 1500);
-    b.begin_stroke();
-    b.fill_rect(IRect { x0: 0, y0: 0, x1: 1500, y1: 1500 }, 0x0303_0303u32);
-    assert!(b.end_stroke());
-    let lasso = [(100.0, 100.0), (1400.0, 150.0), (1300.0, 1350.0), (200.0, 1400.0)];
-    assert!(a.add_lasso(&lasso) && b.add_lasso(&lasso));
-    let (r0, r1) = (IRect { x0: 50, y0: 60, x1: 700, y1: 900 }, IRect { x0: 400, y0: 500, x1: 1450, y1: 1450 });
-    a.begin_stroke();
-    a.fill_rect(r0, INK);
-    a.extend_hull(r0, r1, INK);
-    assert!(a.end_stroke());
-    b.begin_stroke();
-    for y in r0.y0..r0.y1 {
-        b.fill_span(y, r0.x0, r0.x1, INK);
-    }
-    b.fill_hull(r0, r1, INK);
-    assert!(b.end_stroke());
-    for (ta, tb) in a.tiles.iter().zip(&b.tiles) {
-        assert_eq!(ta.as_ref().map(|t| &t.pix), tb.as_ref().map(|t| &t.pix));
-    }
-    let painted = a.flatten_rgb();
-    assert!(a.undo() && b.undo());
-    assert_eq!(a.flatten_rgb(), b.flatten_rgb());
-    assert!(a.redo());
-    assert_eq!(a.flatten_rgb(), painted);
 }
 
 #[test]
@@ -701,7 +672,9 @@ fn undo_redo_roundtrip() {
         d.begin_stroke();
         let a = IRect { x0: 10 + i * 40, y0: 20, x1: 30 + i * 40, y1: 40 };
         let b = IRect { x0: 60 + i * 30, y0: 200, x1: 70 + i * 30, y1: 210 };
-        d.fill_hull(a, b, if i % 3 == 2 { 0 } else { INK });
+        let ink = if i % 3 == 2 { 0 } else { INK };
+        d.fill_rect(a, ink);
+        d.fill_rect(b, ink);
         // Only strokes that changed something make a history entry.
         if d.end_stroke() {
             states.push(d.flatten_rgb());
@@ -782,97 +755,6 @@ fn noop_stroke_makes_no_history() {
     d.fill_rect(IRect { x0: 5, y0: 5, x1: 20, y1: 20 }, 0u32); // erase blank paper
     assert!(!d.end_stroke());
     assert!(!d.undo());
-}
-
-/// Opacity is per stroke: where a translucent stroke crosses itself it must not get darker,
-/// and every tile buffer (gutters included) must agree on the result.
-#[test]
-fn translucent_stroke_does_not_darken_where_it_overlaps_itself() {
-    let ink = Ink { pixel: pixel(20, 20, 20, 255), alpha: 128, set: false };
-    let mut d = Doc::new(300, 260);
-    d.begin_stroke();
-    // Two overlapping squares and the sweep between them: many pixels are painted twice
-    // or more, some across the tile border at x = 256.
-    let a = IRect { x0: 220, y0: 100, x1: 260, y1: 140 };
-    let b = IRect { x0: 240, y0: 110, x1: 280, y1: 150 };
-    d.fill_rect(a, ink);
-    d.extend_hull(a, b, ink);
-    assert!(d.end_stroke());
-    let one_coat = ink.over(0);
-    for (x, y) in [(225, 105), (250, 120), (270, 145), (257, 125)] {
-        assert_eq!(d.pixel_at(x, y), one_coat, "pixel {x},{y}");
-    }
-    assert_eq!(d.pixel_at(10, 10), 0);
-    let mut flat = std::collections::HashMap::new();
-    for ty in 0..d.th {
-        for tx in 0..d.tw {
-            if let Some(t) = &d.tiles[(ty * d.tw + tx) as usize] {
-                for ly in 0..TILE {
-                    for lx in 0..TILE {
-                        let v = t.pix[(ly * TILE + lx) as usize];
-                        if v != 0 {
-                            flat.insert((tx * TILE + lx, ty * TILE + ly), v);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    check_gutters(&d, &|x, y| *flat.get(&(x, y)).unwrap_or(&0));
-}
-
-/// A second stroke does build up on the first, a translucent eraser fades ink instead of
-/// removing it, and undo puts every pixel back exactly.
-#[test]
-fn translucent_strokes_build_up_between_strokes_and_undo() {
-    let ink = Ink { pixel: pixel(20, 20, 20, 255), alpha: 128, set: false };
-    let r = IRect { x0: 40, y0: 40, x1: 120, y1: 90 };
-    let alpha_at = |d: &Doc, x, y| d.pixel_at(x, y).to_ne_bytes()[3];
-    let mut d = Doc::new(300, 260);
-    let blank = d.flatten_rgb();
-
-    d.begin_stroke();
-    d.fill_rect(r, ink);
-    assert!(d.end_stroke());
-    let first = alpha_at(&d, 60, 60);
-    assert_eq!(first, 128);
-
-    d.begin_stroke();
-    d.fill_rect(r, ink);
-    assert!(d.end_stroke());
-    let second = alpha_at(&d, 60, 60);
-    assert!(second > first && second < 255, "{first} -> {second}");
-    let two_coats = d.flatten_rgb();
-
-    // 50% eraser, painted twice inside one stroke: still one 50% erase.
-    let eraser = Ink { pixel: 0, alpha: 128, set: false };
-    d.begin_stroke();
-    d.fill_rect(r, eraser);
-    d.fill_rect(r, eraser);
-    assert!(d.end_stroke());
-    let faded = alpha_at(&d, 60, 60);
-    assert!(faded > 0 && faded < second, "{second} -> {faded}");
-
-    assert!(d.undo());
-    assert_eq!(d.flatten_rgb(), two_coats);
-    assert!(d.undo());
-    assert_eq!(alpha_at(&d, 60, 60), first);
-    assert!(d.undo());
-    assert_eq!(d.flatten_rgb(), blank);
-}
-
-/// A translucent stroke still only changes selected pixels.
-#[test]
-fn translucent_painting_stays_inside_the_selection() {
-    let ink = Ink { pixel: pixel(20, 20, 20, 255), alpha: 100, set: false };
-    let mut d = Doc::new(300, 260);
-    d.add_lasso(&[(100.0, 100.0), (200.0, 100.0), (200.0, 200.0), (100.0, 200.0)]);
-    d.begin_stroke();
-    d.fill_rect(IRect { x0: 0, y0: 0, x1: 300, y1: 260 }, ink);
-    assert!(d.end_stroke());
-    assert_eq!(d.pixel_at(150, 150), ink.over(0));
-    assert_eq!(d.pixel_at(50, 50), 0);
-    assert_eq!(d.pixel_at(250, 150), 0);
 }
 
 /// A translucent fill gives the whole region one new colour (the ink over the old one).
@@ -1471,14 +1353,14 @@ fn whole_tile_steps_undo_and_redo_exactly() {
     let mut d = Doc::new(4 * TILE, 2 * TILE);
     d.begin_stroke();
     d.fill_rect(IRect { x0: 0, y0: 0, x1: 3 * TILE, y1: 2 * TILE }, INK);
-    d.fill_rect(IRect { x0: 10, y0: 20, x1: 300, y1: 200 }, Ink::solid(u32::from_ne_bytes([10, 200, 30, 255])));
+    d.fill_rect(IRect { x0: 10, y0: 20, x1: 300, y1: 200 }, u32::from_ne_bytes([10, 200, 30, 255]));
     assert!(d.end_stroke());
     // (A tile that exists but holds nothing: written, then cleared.)
     d.begin_stroke();
     d.fill_rect(IRect { x0: 3 * TILE, y0: 0, x1: 4 * TILE, y1: TILE }, INK);
     assert!(d.end_stroke());
     d.begin_stroke();
-    d.fill_rect(IRect { x0: 3 * TILE, y0: 0, x1: 4 * TILE, y1: TILE }, Ink::solid(0));
+    d.fill_rect(IRect { x0: 3 * TILE, y0: 0, x1: 4 * TILE, y1: TILE }, 0);
     d.end_stroke();
     let before = d.read_pixels();
     assert!(d.invert_colors());
@@ -1616,9 +1498,9 @@ fn tiles_know_the_map_that_made_them() {
     for (odd, colour) in [(false, false), (false, true), (true, false)] {
         let mut s = LayerStack::new(1000, 700);
         s.begin_stroke();
-        s.fill_rect(IRect { x0: 100, y0: 50, x1: 900, y1: 400 }, Ink::solid(u32::from_ne_bytes([90, 20, 0, 90])));
+        s.fill_rect(IRect { x0: 100, y0: 50, x1: 900, y1: 400 }, u32::from_ne_bytes([90, 20, 0, 90]));
         // (`odd`: a colour over its alpha. Inverting it twice does not give it back.)
-        s.fill_rect(IRect { x0: 300, y0: 100, x1: 500, y1: 390 }, Ink::solid(u32::from_ne_bytes([if odd { 255 } else { 7 }, 0, 5, 40])));
+        s.fill_rect(IRect { x0: 300, y0: 100, x1: 500, y1: 390 }, u32::from_ne_bytes([if odd { 255 } else { 7 }, 0, 5, 40]));
         s.end_stroke();
         let edit = |s: &mut LayerStack| if colour { s.recolor_layers(&[0], (10, 200, 77)) } else { s.invert_layers(&[0]) };
         let (first, maps) = (tiles(&s), s.layer_maps(0));
@@ -1631,7 +1513,7 @@ fn tiles_know_the_map_that_made_them() {
         assert!(s.redo());
         assert!(claimed(&s, &undone));
         s.begin_stroke();
-        s.fill_rect(IRect { x0: 0, y0: 0, x1: 1000, y1: 700 }, Ink::solid(INK));
+        s.fill_rect(IRect { x0: 0, y0: 0, x1: 1000, y1: 700 }, INK);
         s.end_stroke();
         assert!((0..s.layers[0].doc.tiles.len()).all(|i| s.tile_map(0, i).is_none()));
     }

@@ -240,7 +240,7 @@ fn gpu_stroke(cache: &mut TileTextureCache, stack: &mut LayerStack, factor: u8, 
     cache.gpu_apply_brush(stack, active, vec![brush_output(rect, colour)], smooth);
     cache.prepare_visible_tiles(stack, (0, 0, tw - 1, th - 1), factor, smooth, 0, 0);
     stack.begin_stroke();
-    stack.fill_rect(rect, inku_core::pixel::Ink::solid(colour));
+    stack.fill_rect(rect, colour);
     stack.end_stroke();
     cache.prepare_visible_tiles(stack, (0, 0, tw - 1, th - 1), factor, smooth, 0, 0);
     let (compared, differing) = cache.gpu_verify_ahead(stack);
@@ -268,7 +268,7 @@ fn paper_is_kept_as_its_colour_and_painted_like_any_tile() {
             cache.residency.device_local_override = Some(vram_for(&cache, budget_tiles));
             let mut stack = LayerStack::with_paper(1100, 800, (240, 236, 228));
             stack.begin_stroke();
-            stack.fill_rect(IRect { x0: 100, y0: 100, x1: 700, y1: 500 }, inku_core::pixel::Ink::solid(u32::from_ne_bytes([20, 40, 60, 128])));
+            stack.fill_rect(IRect { x0: 100, y0: 100, x1: 700, y1: 500 }, u32::from_ne_bytes([20, 40, 60, 128]));
             stack.end_stroke();
             stack.select_layer(0);
             settle(&mut cache, &mut stack, 1, false);
@@ -381,7 +381,7 @@ fn open_create_and_strokes(smooth: bool, budget_tiles: u64, resident: bool, live
         // A CPU edit while zoomed out (the resident copy is patched and reduced again).
         settle(&mut cache, &mut stack, 2, smooth);
         stack.begin_stroke();
-        stack.fill_rect(IRect { x0: 400, y0: 500, x1: 450, y1: 700 }, inku_core::pixel::Ink::solid(u32::from_ne_bytes([10, 20, 30, 255])));
+        stack.fill_rect(IRect { x0: 400, y0: 500, x1: 450, y1: 700 }, u32::from_ne_bytes([10, 20, 30, 255]));
         stack.end_stroke();
         settle(&mut cache, &mut stack, 2, smooth);
         check(&mut cache, &mut stack, 2, smooth, "edited at 1/2");
@@ -406,7 +406,7 @@ fn a_whole_layer_edit_never_shows_holes() {
         let mut stack = LayerStack::new(side, side);
         let fill = |stack: &mut LayerStack, rgba: [u8; 4]| {
             stack.begin_stroke();
-            stack.fill_rect(IRect { x0: 0, y0: 0, x1: side, y1: side }, inku_core::pixel::Ink::solid(u32::from_ne_bytes(rgba)));
+            stack.fill_rect(IRect { x0: 0, y0: 0, x1: side, y1: side }, u32::from_ne_bytes(rgba));
             stack.end_stroke();
         };
         fill(&mut stack, [30, 60, 90, 255]);
@@ -676,7 +676,7 @@ fn strokes_undo_and_redo_while_zooming_stay_exact() {
             cache.prepare_visible_tiles(&mut stack, (0, 0, tw - 1, th - 1), factor, smooth, 0, 0);
             cache.gpu_apply_brush(&mut stack, 0, vec![brush_output(rect, colour)], smooth);
             stack.begin_stroke();
-            stack.fill_rect(rect, inku_core::pixel::Ink::solid(colour));
+            stack.fill_rect(rect, colour);
             stack.end_stroke();
             cache.gpu_stroke_ended(&mut stack);
             for f in [factor, 1, 16, 2, factor] {
@@ -726,7 +726,7 @@ fn a_stroke_into_empty_tiles_undone_leaves_nothing_behind() {
             }
         }
         stack.begin_stroke();
-        stack.fill_rect(rect, inku_core::pixel::Ink::solid(colour));
+        stack.fill_rect(rect, colour);
         stack.end_stroke();
         cache.gpu_stroke_ended(&mut stack);
         settle(&mut cache, &mut stack, 1, smooth);
@@ -773,7 +773,7 @@ fn a_stroke_over_an_undone_one_out_of_view_shows_no_remains() {
         let stroke = |cache: &mut TileTextureCache, stack: &mut LayerStack, rect: IRect, colour: u32| {
             cache.gpu_apply_brush(stack, 0, vec![brush_output(rect, colour)], smooth);
             stack.begin_stroke();
-            stack.fill_rect(rect, inku_core::pixel::Ink::solid(colour));
+            stack.fill_rect(rect, colour);
             stack.end_stroke();
             cache.gpu_stroke_ended(stack);
         };
@@ -790,7 +790,7 @@ fn a_stroke_over_an_undone_one_out_of_view_shows_no_remains() {
         cache.gpu_apply_brush(&mut stack, 0, vec![brush_output(IRect { x0: 600, y0: 100, x1: 640, y1: 600 }, u32::from_ne_bytes([0, 0, 200, 255]))], smooth);
         pass(&mut cache, &mut stack, (3, 3, tw - 1, th - 1), 1);
         stack.begin_stroke();
-        stack.fill_rect(IRect { x0: 600, y0: 100, x1: 640, y1: 600 }, inku_core::pixel::Ink::solid(u32::from_ne_bytes([0, 0, 200, 255])));
+        stack.fill_rect(IRect { x0: 600, y0: 100, x1: 640, y1: 600 }, u32::from_ne_bytes([0, 0, 200, 255]));
         stack.end_stroke();
         cache.gpu_stroke_ended(&mut stack);
         for f in [1u8, 4, 2, 1] {
@@ -899,7 +899,7 @@ fn a_whole_layer_map_is_done_on_the_gpu() {
     let mut stack = busy_stack(900, 700, 5);
     // A tile kept as its colour, too.
     stack.begin_stroke();
-    stack.fill_rect(IRect { x0: 0, y0: 0, x1: 256, y1: 256 }, inku_core::pixel::Ink::solid(u32::from_ne_bytes([20, 90, 200, 255])));
+    stack.fill_rect(IRect { x0: 0, y0: 0, x1: 256, y1: 256 }, u32::from_ne_bytes([20, 90, 200, 255]));
     stack.end_stroke();
     let (tw, th) = stack.tile_grid();
     settle(&mut cache, &mut stack, 1, true);

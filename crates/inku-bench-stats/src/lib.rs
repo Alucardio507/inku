@@ -72,6 +72,25 @@ impl Results {
         self.rows.iter().find(|r| r.scenario == scenario && r.run == run && r.metric == metric).map(|r| r.value)
     }
 
+    /// One scenario's run for people: a line per distribution, then every other number.
+    pub fn text(&self, scenario: &str, run: u32) -> String {
+        let rows: Vec<(&str, f64)> = self.rows.iter().filter(|r| r.scenario == scenario && r.run == run).map(|r| (r.metric.as_str(), r.value)).collect();
+        let get = |name: &str, stat: &str| rows.iter().find(|r| r.0.strip_prefix(name) == Some(stat)).map_or(f64::NAN, |r| r.1);
+        let dists: Vec<&str> = rows.iter().filter_map(|r| r.0.strip_suffix("_p50_ms")).collect();
+        let mut out = String::new();
+        for name in &dists {
+            let _ = write!(out, "  {name:<10}");
+            for stat in ["avg", "p50", "p95", "p99", "max"] {
+                let _ = write!(out, " {stat} {:7.2} ", get(name, &format!("_{stat}_ms")));
+            }
+            let _ = writeln!(out, "ms  (n={})", num(get(name, "_n")));
+        }
+        let in_dist = |metric: &str| dists.iter().any(|d| metric.strip_prefix(d).is_some_and(|m| ["_avg_ms", "_p50_ms", "_p95_ms", "_p99_ms", "_max_ms", "_n"].contains(&m)));
+        let rest: Vec<String> = rows.iter().filter(|r| !in_dist(r.0)).map(|r| format!("{} {}", r.0, num(r.1))).collect();
+        rest.chunks(5).for_each(|line| out.push_str(&format!("  {}\n", line.join("   "))));
+        out
+    }
+
     pub fn to_tsv(&self) -> String {
         let mut out = format!("# {FORMAT}\n");
         for (k, v) in &self.meta {
@@ -833,6 +852,17 @@ mod tests {
             r.add(s, run, m, v);
         }
         r
+    }
+
+    #[test]
+    fn a_run_reads_as_text() {
+        let mut r = Results::default();
+        for (metric, v) in [("fps", 60.0), ("frame_avg_ms", 4.0), ("frame_p50_ms", 4.17), ("frame_n", 3.0), ("holes_tiles", 7.0)] {
+            r.add("pan", 1, metric, v);
+        }
+        r.add("pan", 2, "fps", 1.0);
+        let text = r.text("pan", 1);
+        assert!(text.contains("p50    4.17") && text.contains("(n=3)") && text.ends_with("  fps 60   holes_tiles 7\n"), "{text}");
     }
 
     #[test]

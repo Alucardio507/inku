@@ -1,5 +1,6 @@
 //! The document when the GPU canvas does not draw (see `Scene::draw_sampled`): the screen's pixels
-//! looked up on the CPU and kept as one picture.
+//! looked up on the CPU and kept as one picture, slid about while the view is panned: sampled anew each
+//! frame instead, no frame of a pan is on time (`scripts/bench.sh -e INKU_GPU_CANVAS=0 pan`).
 
 use super::{FilterMode, Scene, Shown};
 use gtk4 as gtk;

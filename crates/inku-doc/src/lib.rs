@@ -46,8 +46,6 @@ pub mod select;
 
 use inku_core::compute::{par_chunks, par_each, par_map};
 use inku_core::raster::IRect;
-#[cfg(test)]
-use inku_core::raster::hull_rows;
 use inku_core::pixel::{pixel, Ink};
 use crate::select::Selection;
 use inku_core::geometry::Xf;
@@ -148,7 +146,6 @@ pub struct Doc {
     pushes: u64,
     logged: u64,
     run_buf: Vec<(i32, i32)>,
-    clip_buf: Vec<Span>,
     /// Patches packed in the background, waiting to be taken in (see `Doc::pack_patches`).
     packed: PackedQueue,
     /// One-colour tiles found in the background, waiting to be shared (see `take_uniform`).
@@ -180,7 +177,6 @@ impl Doc {
             pushes: 0,
             logged: 0,
             run_buf: Vec::new(),
-            clip_buf: Vec::new(),
             packed: PackedQueue::default(),
             uniform: UniformQueue::default(),
         }
