@@ -97,13 +97,7 @@ fn mode_chooser() -> (gtk::Box, gtk::Button, gtk::Label, gtk::Popover, Vec<gtk::
     }
     let items: Vec<gtk::ToggleButton> = slots.into_iter().map(|b| b.expect("every blend mode is in a group")).collect();
 
-    let menu = gtk::Popover::new();
-    inku_ui::window::hang(&menu, &button);
-    menu.set_position(gtk::PositionType::Bottom);
-    menu.set_has_arrow(false);
-    // Non-grabbing like the editor itself; the editor closes it.
-    menu.set_autohide(false);
-    menu.set_cascade_popdown(false);
+    let menu = inku_ui::window::popover(&button, gtk::PositionType::Bottom); // (the editor closes it)
     menu.add_css_class("ink-brush");
     menu.set_child(Some(&list));
     (row, button, current, menu, items)

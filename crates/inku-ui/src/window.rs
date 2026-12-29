@@ -94,7 +94,9 @@ impl FolderButton {
 /// widget stands in as the titlebar: GTK still draws its client-side border and shadow and keeps the resize
 /// edges, but there is no bar. Fullscreen is all content.
 pub fn dress(window: &gtk::ApplicationWindow, bar: &gtk::WindowHandle) {
-    window.set_titlebar(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0)));
+    let none = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    none.add_css_class("ink-no-bar"); // (GTK's own theme makes any titlebar 46 px high)
+    window.set_titlebar(Some(&none));
     window.set_overflow(gtk::Overflow::Hidden); // the content follows the window's rounded corners
     round_bottom_corners(window);
     let bar = bar.clone();
@@ -132,11 +134,13 @@ fn round_bottom_corners(window: &gtk::ApplicationWindow) {
 /// A button in whose menu something is pressed, not itself.
 const IN_MENU: &str = "ink-in-menu";
 
-/// `menu` hangs on this button. (Use this, not `set_parent`: GTK takes a press in the menu for one of everything it is in, so of the
-/// button too, and the rules for a pressed button would colour every text in the menu. They leave out what is marked here.)
-pub fn hang(menu: &gtk::Popover, button: &gtk::Button) {
-    menu.set_parent(button);
-    let menu = menu.downgrade();
+/// A menu or panel at this side of its button, which leaves the pointer and the keyboard to the window: whoever makes it closes it.
+/// (Hung here, not by `set_parent` alone: GTK takes a press in the menu for one of everything it is in, so of the button too, and the
+/// rules for a pressed button would colour every text in the menu. They leave out what is marked here.)
+pub fn popover(button: &gtk::Button, side: gtk::PositionType) -> gtk::Popover {
+    let popover = gtk::Popover::builder().position(side).has_arrow(false).autohide(false).cascade_popdown(false).build();
+    popover.set_parent(button);
+    let menu = popover.downgrade();
     button.connect_state_flags_changed(move |b, _| {
         // (Not by taking the state from it: GTK would take it from all in the menu too.)
         if menu.upgrade().is_some_and(|m| m.state_flags().contains(gtk::StateFlags::ACTIVE)) {
@@ -145,6 +149,7 @@ pub fn hang(menu: &gtk::Popover, button: &gtk::Button) {
             b.remove_css_class(IN_MENU);
         }
     });
+    popover
 }
 
 /// F11: in and out of fullscreen. (The canvas refits an untouched view by itself.)
@@ -223,8 +228,8 @@ mod tests {
         if gtk::init().is_err() {
             return inku_diag::skip_test("no display");
         }
-        let (menu, button, active) = (gtk::Popover::new(), gtk::Button::new(), gtk::StateFlags::ACTIVE);
-        hang(&menu, &button);
+        let (button, active) = (gtk::Button::new(), gtk::StateFlags::ACTIVE);
+        let menu = popover(&button, gtk::PositionType::Left);
         // (From what is pressed outwards, as GTK does it.)
         menu.set_state_flags(active, false);
         button.set_state_flags(active, false);

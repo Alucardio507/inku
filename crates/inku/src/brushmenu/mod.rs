@@ -179,14 +179,8 @@ impl BrushMenu {
             body.append(&scroller);
             body.set_size_request(320, -1);
 
-            let popover = gtk::Popover::new();
-            inku_ui::window::hang(&popover, parent);
-            popover.set_position(gtk::PositionType::Left); // the dock is on the right edge
-            popover.set_has_arrow(false);
-            // Like the layer list: not modal, never takes the keyboard (every shortcut keeps
-            // working), and the dock closes it (pointer gone a moment, a click elsewhere, Escape).
-            popover.set_autohide(false);
-            popover.set_cascade_popdown(false);
+            // (At the left: the dock is on the right edge. It closes this: pointer gone a moment, a click elsewhere, Escape.)
+            let popover = inku_ui::window::popover(parent, gtk::PositionType::Left);
             popover.add_css_class("ink-brush");
             popover.set_child(Some(&body));
 

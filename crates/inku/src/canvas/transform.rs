@@ -136,16 +136,7 @@ impl State {
         let c = v.to_screen((xf.l + xf.r) as f64 * 0.5, (xf.t + xf.b) as f64 * 0.5);
         let p = xf.handle_point(h);
         let p = v.to_screen(p.0, p.1);
-        let deg = (p.1 - c.1).atan2(p.0 - c.0).to_degrees().rem_euclid(180.0);
-        if deg < 22.5 || deg >= 157.5 {
-            "ew-resize"
-        } else if deg < 67.5 {
-            "nwse-resize"
-        } else if deg < 112.5 {
-            "ns-resize"
-        } else {
-            "nesw-resize"
-        }
+        arrow_cursor(p.0 - c.0, p.1 - c.1)
     }
 
     /// Left button / pen tip went down while transforming: grab a handle, or the picture.

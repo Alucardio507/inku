@@ -1,5 +1,5 @@
 //! Tests of the window as a user has it: the real one, on a compositor of its own out of sight
-//! (`scripts/headless.sh`), given real input (a virtual mouse and keyboard), on a folder made for it.
+//! (`inku_hands::stage`), given real input (a virtual mouse and keyboard), on a folder made for it.
 //!
 //!   cargo test -p inku-refs trial               what the window does, step by step (also in `scripts/dev.sh check --deep`)
 //!   INKU_REFS_TRIAL=wheel cargo test ..         only the steps with that in their name
@@ -17,7 +17,7 @@ use super::*;
 use crate::bricks::Place;
 use crate::{view, wall};
 use inku_hands::keys::{CTRL, SHIFT};
-use inku_hands::{Hands, LEFT, MIDDLE};
+use inku_hands::{Hands, LEFT, MIDDLE, stage::{self, Stage}};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -35,8 +35,6 @@ const Z: u32 = 44;
 const L: u32 = 38;
 const B: u32 = 48;
 const P: u32 = 25;
-/// Exit code of the shell part: nothing here to show a window on.
-const NO_SCREEN: i32 = 77;
 
 // ---- Outside: a compositor, and this same program in it ----
 
@@ -85,19 +83,18 @@ fn out() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/refs-trial")
 }
 
-/// What only this run needs, in the folder for temporary files (`scripts/dev.sh check` has it in memory).
-fn scratch() -> PathBuf {
-    std::env::temp_dir().join("inku-refs-trial")
+fn home(what: &str) -> PathBuf {
+    stage::home("inku-refs", what)
 }
 
 /// A file for each step a window has begun.
 fn taken() -> PathBuf {
-    scratch().join("taken")
+    home("taken")
 }
 
 /// Run `inside` for this in a compositor of its own. Ok(false): there can be none here. Err: what went wrong.
 fn outside(what: &str, folder: usize) -> Result<bool, String> {
-    let home = scratch().join(format!("home-{what}"));
+    let home = home(what);
     _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(home.join("pictures")).unwrap();
     match what {
@@ -105,28 +102,8 @@ fn outside(what: &str, folder: usize) -> Result<bool, String> {
         "evil" => make_evil(&home.join("pictures"), folder),
         _ => make_pictures(&home.join("pictures"), folder),
     }
-    let lose = if what == "lost" { "INKU_GPU_LOSE=3" } else { "" };
-    let script = format!(
-        r#". scripts/headless.sh; headless_start 240 || exit {NO_SCREEN}
-        "${{headless_msg[@]}}" 'output * mode --custom {}x{}@240Hz; default_border none' >/dev/null
-        fast=$([ {what} != speed ] || fast_cores)
-        ${{fast:+taskset -c "$fast"}} env "${{headless_env[@]}}" GDK_BACKEND=wayland XDG_CONFIG_HOME="$1/config" XDG_CACHE_HOME="$1/cache" XDG_DATA_HOME="$1/data" \
-            TRIAL_INSIDE={what} {lose} SWAYMSG="${{headless_msg[0]}}" SWAYSOCK="${{headless_msg[2]}}" timeout 100 "$0" --ignored --exact window::trial::inside --nocapture"#,
-        SIZE.0, SIZE.1
-    );
-    let run = Command::new("bash").arg("-c").arg(script).arg(std::env::current_exe().unwrap()).arg(&home).current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).output().unwrap();
-    let said = format!("{}{}", String::from_utf8_lossy(&run.stdout), String::from_utf8_lossy(&run.stderr));
-    if run.status.code() == Some(NO_SCREEN) {
-        inku_diag::skip_test("no compositor out of sight on this machine (sway and a GPU's render node)");
-        return Ok(false);
-    }
-    let said: Vec<&str> = said.lines().filter(|l| l.starts_with("trial:") || l.contains("panicked")).collect();
-    println!("{}", said.join("\n"));
-    if run.status.success() {
-        return Ok(true);
-    }
-    let wrong: Vec<_> = said.into_iter().filter(|l| !l.starts_with("trial: ok")).collect();
-    Err(format!("{}\n(ended with {}; its log and pictures of it: {})", wrong.join("\n"), run.status, home.display()))
+    let env = if what == "lost" { "INKU_GPU_LOSE=3" } else { "" };
+    Stage { test: "window::trial::inside", part: what, home: &home, size: SIZE, env, fast: what == "speed" }.run()
 }
 
 /// Pictures of several shapes, each a gradient of its own.
@@ -208,17 +185,11 @@ fn make_evil(folder: &Path, count: usize) {
 #[test]
 #[ignore = "run by `trial` and `speed`"]
 fn inside() {
-    let Ok(what) = std::env::var("TRIAL_INSIDE") else { return };
-    // (A step that panics would leave the window open, waited for until the time is up.)
-    let say = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |why| {
-        say(why);
-        std::process::exit(101);
-    }));
+    let Some(what) = stage::inside() else { return };
     inku_ui::pacing::prepare(false);
     inku_gpu::on_ready(inku_mip::warm_up);
     inku_gpu::initialize_async();
-    let home = scratch().join(format!("home-{what}"));
+    let home = home(&what);
     let program = gtk::Application::builder().application_id("dev.barebones.inku.trial").flags(gio::ApplicationFlags::NON_UNIQUE).build();
     let failed = Rc::new(Cell::new(None));
     program.connect_activate(glib::clone!(#[strong] failed, move |program| {

@@ -1,7 +1,9 @@
 //! A virtual mouse and keyboard the compositor takes for real ones (sway and others of wlroots): real
-//! input for a window out of sight. The program (`main.rs`) does what it is told in words.
+//! input for a window out of sight (`stage` puts a test's there), given call by call or in words (`words`, the program `main.rs`).
 
 pub mod keys;
+pub mod stage;
+pub mod words;
 
 use std::error::Error;
 use std::os::fd::AsFd;

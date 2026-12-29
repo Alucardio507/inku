@@ -1,11 +1,12 @@
 [package]
 name = "inku-hands"
-description = "A virtual mouse and keyboard the compositor takes for real ones, for tests of a window and for `scripts/dev.sh live` (never part of the app)"
+description = "Tests of a real window: a compositor out of sight for it, and a virtual mouse and keyboard, also for `scripts/dev.sh live` (never part of the app)"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+inku-diag = { path = "../inku-diag" }
 wayland-client.workspace = true
 wayland-protocols-misc.workspace = true
 wayland-protocols-wlr.workspace = true

@@ -179,6 +179,8 @@ pub(super) struct FileStatus {
     pub(super) blocked_now: Cell<bool>,
     /// The detail line as it should be once a red "blocked" flash is over.
     pub(super) detail_text: RefCell<String>,
+    /// The title the action began with, shown again whenever it waits.
+    begun: RefCell<String>,
     pub(super) progress: RefCell<Option<Arc<io::Progress>>>,
     pub(super) work_started: Cell<Option<Instant>>,
     /// The bar as drawn (eased), the step end last seen and when that step began.
@@ -294,6 +296,7 @@ impl FileStatus {
             blocked_epoch: Cell::new(0),
             blocked_now: Cell::new(false),
             detail_text: RefCell::new(String::new()),
+            begun: RefCell::default(),
             progress: RefCell::new(None),
             work_started: Cell::new(None),
             shown: Cell::new(0.0),
@@ -373,6 +376,7 @@ impl FileStatus {
         self.set_state_class(Some("waiting"));
         self.set_badge(Badge::of(action), true);
         self.title.set_text(title);
+        self.begun.replace(title.into());
         self.set_detail(detail);
         self.percent.set_visible(false);
         self.elapsed.set_visible(false);
@@ -384,10 +388,18 @@ impl FileStatus {
         self.stop_tick();
     }
 
-    /// Still waiting on the user, for something else (a question in a dialog).
+    /// Waiting on the user (again), for something else: a question in a dialog, also after some of the work.
     pub(super) fn waiting(&self, detail: &str) {
-        if self.active.get() {
-            self.set_detail(detail);
+        if !self.active.get() {
+            return;
+        }
+        self.progress.replace(None); // (else its stage would be written over `detail`)
+        self.set_state_class(Some("waiting"));
+        self.set_badge(Badge::of(self.action.get()), true);
+        self.title.set_text(&self.begun.borrow());
+        self.set_detail(detail);
+        for part in [self.percent.upcast_ref::<gtk::Widget>(), self.elapsed.upcast_ref(), self.bar.upcast_ref()] {
+            part.set_visible(false);
         }
     }
 

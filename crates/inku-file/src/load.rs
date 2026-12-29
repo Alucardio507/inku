@@ -103,6 +103,11 @@ pub struct Flat {
     pub rgba: Vec<u8>,
 }
 
+/// The size of a JPEG XL file's picture, from the start of the file.
+pub fn size(path: &Path) -> Result<(u32, u32), String> {
+    read_size(fs::File::open(path).map_err(|e| format!("cannot open the file: {e}"))?)
+}
+
 /// Read and decode only the picture of a JPEG XL file (runs on a worker thread).
 pub fn load_flat(path: &Path) -> Result<Flat, String> {
     let d = decode_jxl(&read_file(path, &Progress::default())?)?;

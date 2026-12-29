@@ -66,9 +66,38 @@ pub(super) struct Decoded {
     pub(super) pixels: PixelBuffer,
 }
 
+/// The size of a JPEG XL image, reading no more than says it; an error if it is more than inku takes.
+pub(super) fn read_size(mut from: impl Read) -> Result<(u32, u32), String> {
+    use jpegxl_rs::decode::{Event, Events};
+    let fail = |e| format!("not a readable JPEG XL image: {e}");
+    let mut dec = jpegxl_rs::decoder_builder().build().map_err(|e| format!("could not start the JPEG XL decoder: {e}"))?;
+    let mut session = dec.session(Events::BASIC_INFO).map_err(fail)?;
+    let mut part = [0u8; 4096];
+    loop {
+        let n = from.read(&mut part).map_err(|e| format!("cannot read the file: {e}"))?;
+        if n == 0 {
+            return Err("not a readable JPEG XL image: it is cut short".into());
+        }
+        match session.process(&mut &part[..n]).map_err(fail)? {
+            Event::BasicInfo(info) => {
+                let (w, h) = (info.xsize, info.ysize);
+                if w == 0 || h == 0 || w > MAX_DIM || h > MAX_DIM {
+                    return Err(format!("image size {w}x{h} is not supported (maximum {MAX_DIM}x{MAX_DIM})"));
+                }
+                return Ok((w, h));
+            }
+            Event::NeedMoreInput => {}
+            _ => return Err("not a readable JPEG XL image: it does not say its size".into()),
+        }
+    }
+}
+
 /// Decode, whatever channel layout the file has. The pixels are NOT expanded to RGBA: for the
 /// usual RGB file that would be a serial pass over (and a 33% bigger copy of) the whole image.
 pub(super) fn decode_jxl(bytes: &[u8]) -> Result<Decoded, String> {
+    // (Before anything is decoded: the decoder takes memory for whatever size a file claims, and without that
+    // memory the whole app ends, with the drawing in it.)
+    let (w, h) = read_size(bytes)?;
     let runner = ThreadsRunner::default();
     let dec = jpegxl_rs::decoder_builder()
         .parallel_runner(&runner)
@@ -77,12 +106,8 @@ pub(super) fn decode_jxl(bytes: &[u8]) -> Result<Decoded, String> {
     let (meta, px) = dec
         .decode_with::<u8>(bytes)
         .map_err(|e| format!("not a readable JPEG XL image: {e}"))?;
-    let (w, h) = (meta.width, meta.height);
-    if w == 0 || h == 0 || w > MAX_DIM || h > MAX_DIM {
-        return Err(format!("image size {w}x{h} is not supported (maximum {MAX_DIM}x{MAX_DIM})"));
-    }
     let n = w as usize * h as usize;
-    if n == 0 || px.len() % n != 0 {
+    if (meta.width, meta.height) != (w, h) || px.len() % n != 0 {
         return Err("decoded image has an unexpected layout".into());
     }
     let channels = px.len() / n;

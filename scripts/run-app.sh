@@ -48,7 +48,8 @@ open_app() {
   hands=$!
   for _ in $(seq 50); do grep -qs ready "$home/hands.txt" && break; sleep 0.1; done
   grep -qs ready "$home/hands.txt" || { echo "FAIL no virtual mouse and keyboard:"; cat "$home/hands.txt"; exit 1; }
-  env "${headless_env[@]}" GDK_BACKEND=wayland XDG_CONFIG_HOME="$home/config" XDG_CACHE_HOME="$home/cache" XDG_DATA_HOME="$home/data" \
+  # (Without portals: the desktop's own would open their file choosers on the user's screen.)
+  env "${headless_env[@]}" GDK_BACKEND=wayland GDK_DEBUG=no-portals XDG_CONFIG_HOME="$home/config" XDG_CACHE_HOME="$home/cache" XDG_DATA_HOME="$home/data" \
     "${envs[@]}" "target/debug/$program" "${open[@]}" >"$home/output.txt" 2>&1 &
   app=$!
   for _ in $(seq 100); do

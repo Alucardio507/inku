@@ -27,6 +27,8 @@ mod files;
 mod gpu_lost;
 mod report;
 mod size_card;
+#[cfg(test)]
+mod trial;
 mod window;
 
 use self::{ask::*, file_status::*, files::*, gpu_lost::*, report::*, size_card::*, window::*};
@@ -217,6 +219,10 @@ impl App {
 // ---- window ----------------------------------------------------------------
 
 pub(crate) fn build_ui(gtk_app: &gtk::Application) {
+    build_app(gtk_app);
+}
+
+fn build_app(gtk_app: &gtk::Application) -> Rc<App> {
     // A benchmark runs on the default settings (in memory only) unless asked otherwise.
     if bench::requested().is_some() && !bench::user_settings() {
         settings::init_defaults();
@@ -314,6 +320,7 @@ pub(crate) fn build_ui(gtk_app: &gtk::Application) {
         app.force_close.set(true);
         bench::start(gtk_app, &window, &canvas, scenarios, app.dock.bench_ui());
     }
+    app
 }
 
 /// The dock's settings take effect at once (title, overlay, log, window shape), and its
@@ -750,6 +757,10 @@ fn wire_closing(app: &Rc<App>) {
                         let saved = save_first(&app).await;
                         app.busy.set(false);
                         match saved {
+                            Ok(true) if app.canvas.is_dirty() || app.canvas.is_drawing() => {
+                                app.file_status.finish(Outcome::Warning("Saved, but you drew on meanwhile".into(), "What you drew since is not in the file, so inku stays open.".into()));
+                                false
+                            }
                             Ok(true) => true,
                             Ok(false) => {
                                 app.file_status.finish(Outcome::Cancelled("Save cancelled".into(), "Nothing was written; inku stays open.".into()));

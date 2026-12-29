@@ -1235,7 +1235,7 @@ impl Wall {
                             t.loading = false;
                             match made {
                                 Ok(thumb) => {
-                                    // (What the file's start said was a guess, or wrong.)
+                                    // (What the file's start said was wrong.)
                                     let (w, h) = (thumb[0].w, thumb[0].h);
                                     let shape = w as f32 / h as f32;
                                     let other = t.shape.is_none_or(|s| (s / shape - 1.0).abs() > 0.03) && w.min(h) > 40;

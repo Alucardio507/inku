@@ -7,7 +7,7 @@ Read by every session, so each line must change what an agent does. No history, 
 1. Never lose or damage a drawing. Saves are verified; a crash or a full disk leaves the old file whole.
 2. Drawing never waits. Nothing slow on the UI thread; heavy work goes to the GPU or a worker.
 3. Every failure leaves evidence: a log line, a picture or a failing test that leads to the fault.
-4. Less code. Reuse before adding, delete what is unused, add a library only where it replaces more than it brings.
+4. Less code. The best change leaves fewer lines doing more: reuse, then extend, then delete, and only then add. A library only where it replaces more than it brings.
 5. One source of truth. A version, number or list is stated in one place, never copied into docs.
 6. The interface is obvious by design (shape, place, grouping), not by explaining text. Icons join words, they do not replace them.
 
@@ -17,10 +17,19 @@ Read by every session, so each line must change what an agent does. No history, 
 - Every source file starts with a `//!` header saying what it is for: read it before editing, update it when that changes.
 - Never loop: do not run what cannot change your next step. Same code, same result. After two fixes that failed the same way, find the cause (log, picture, smaller test) or tell the user. Never sleep or poll: the scripts end by themselves.
 - Spare the SSD: finish the edits, then build (~1 GB written after an edit in a low crate). Throwaway files go to memory (tests: `std::env::temp_dir()`, scripts: `in_ram`).
-- Improve this file: when a line is wrong, or something lasting would have saved you real time, rewrite the line it belongs to rather than add one. `scripts/agents-map.sh` writes the map, and as the pre-commit hook checks size, flags and paths.
+- Improve this file: when a line is wrong, or something lasting would have saved you real time, rewrite the line it belongs to rather than add one. `scripts/agents-map.sh` writes the map, and as the pre-commit hook checks it.
+
+## Before you write code
+1. Look for what does it already: `scripts/agents-map.sh has <word..>` finds functions, types and constants by name, signature and `///` line. Try two or three words for the idea (what it does, what it is done to), then `grep` a call or string it would contain. Never conclude from memory or from the map that there is nothing.
+2. Found: call it. Nearly fits: extend it (a parameter, a split) and move it to the lowest crate all its users share. Never a second version beside it, never a copy with changes.
+3. Not found: say in one line which words you searched, then write it in the pattern its neighbours use, with a `///` line that says what it does in the words the next agent would search.
+4. Needed a second time: that is the moment it becomes one shared thing, in the same change, with every place that did it by hand moved over.
+5. Before calling it done, read your own `git diff`: delete what the change made unused, helpers with one caller that say no more than their body, options nobody sets, and comments that repeat the code. No code for a future need.
+- Asked to clean up, or when you touch a place that does by hand what a shared thing does: find all such places (`has`, `grep`), list them, merge them. Too large for the task at hand: tell the user the places, do not leave it unsaid.
+- `scripts/agents-map.sh --check` (in `check` and the pre-commit hook) refuses the same 8 lines twice, GTK in a crate that may not have it, versions outside the root `Cargo.toml`, and a bare `queue.submit`. Merge what it names; never reorder or rename lines to get past it. A new rule a machine can decide goes there, not here.
 
 ## Code
-- Crates are a one-way graph: a lower one never uses a higher one. New code goes in the lowest crate that has what it needs, GTK only in crates marked gtk. Make an item `pub` only when another crate needs it; test helpers for other crates go behind a `testing` feature. External dependencies: `name.workspace = true`, version in the root `Cargo.toml`.
+- Crates are a one-way graph: a lower one never uses a higher one. New code goes in the lowest crate that has what it needs, Make an item `pub` only when another crate needs it; test helpers for other crates go behind a `testing` feature.
 - GPU only: new features get no CPU twin. Without a device strokes draw nothing and effects leave the layer as it was. Two exceptions, compared by tests: `inku_mip::cpu` (bit-exact reference of the mip filters) and `EffectKind::run_cpu` (what the GPU does not do, plus ordered dither and angled pixel sort).
 - GPU submits go through `GpuContext::submit(label, …)` / `submit_with`, never `queue.submit`: the flight recorder names what hung.
 - New GPU path or background work: add an `inku_diag::flags` switch that turns it off (Settings > Debug switches).
@@ -34,7 +43,7 @@ Read by every session, so each line must change what an agent does. No history, 
 - `scripts/dev.sh check [crate..] [word..]`: clippy with 0 warnings, this file, and the tests of what changed (words: only tests named so). It enters the Nix shell itself and names the full output (`target/check/<crate>.txt`): grep that. "SKIPPED" tests tested nothing. Not bare `cargo test -p`, which builds wgpu again for each crate.
 - How much: while working, the one test that would show the fault. Before calling work done, a plain `check` once. `check --deep` (every test and the references window's trial; CI runs it on every push) only for saving, undo, GPU sync or device loss, shared shaders, the references window, or a release. Docs need none.
 - Tests are inline `#[cfg(test)]`, no tests/ dir. One needing the GPU starts with `inku_gpu::wait_until_ready()`.
-- References window: a new feature gets a step in `crates/inku-refs/src/trial.rs`, whose header has the commands and flags (`INKU_REFS_TRIAL`, `INKU_REFS_SPEED`).
+- A real window in a test: `inku_hands::stage` (out of sight, real input). The app: `crates/inku/src/app/trial.rs`. References window: a new feature gets a step in `crates/inku-refs/src/trial.rs`, whose header has the commands and flags (`INKU_REFS_TRIAL`, `INKU_REFS_SPEED`).
 - After an intended pixel change, re-record. Brushes: `INKU_GOLDEN_PNG=dir` writes the pictures to review, then `INKU_BLESS=1 cargo test -p inku-brush golden`. Effects: `INKU_BLESS=1 cargo test -p inku-fx golden`.
 - Performance: `scripts/bench.sh -b HEAD [scenarios]` compares with HEAD and prints the verdict (`-l` lists scenarios, `-B 'K=V'` compares a flag, `-h` the rest). It runs out of sight: never pass `-D` or `-w` unless asked. The numbers stay in its session dir: grep, never cat. How to read them: `head -80 crates/inku/src/bench/mod.rs`.
 - What is heard, or which effects come: run `INKU_SOUND_SHOW="/dev/null tour 2b2d42,ef476f 560x380 0 report"` on the ignored `sound_show` test of `inku-backdrop` before and after, and the ignored `real_songs` tests with `INKU_SONGS=dir` (see `inku_audio::testing::each_real`). Never put songs in the repo.
@@ -70,18 +79,18 @@ In tests: `INKU_TEST_STRICT=1` a skipped test fails; on ignored tests, `INKU_FX_
 - **inku-bench-stats**: Benchmark results as data: percentiles, comparing runs with a verdict per metric, picture diffs (`cargo run -p inku-bench-stats -- [base] new` compares the numbers)
 - **inku-brush**: Brushes: everything between a pen sample and the pixels it changes (dynamics, the path, tips, presets, the ink and wet engines on the GPU), and the tools as data. Uses inku-core, inku-diag, inku-doc, inku-gpu
 - **inku-compositor** (gtk): The GPU canvas compositor: every visible tile of every layer drawn into dmabuf images GTK shows, with the floating transform, the canvas shape and the selection overlay. Uses inku-brush, inku-core, inku-diag, inku-doc, inku-gpu, inku-mip
-- **inku-core**: The plain maths everything stands on: pixels, rectangles and rasters, transforms, the view, colour conversions, the CPU pool
+- **inku-core**: The plain maths everything stands on: pixels, rectangles and rasters, transforms, the view, colour conversions, the CPU pool, small files written whole
 - **inku-diag**: Diagnostics every crate reports to: the diagnostic log, what the user did last, and the performance counters
 - **inku-doc**: The document: layers of sparse pixel tiles, their undo history, painting, lifting, snapshots, and the selection that clips them. Uses inku-core, inku-diag
 - **inku-file**: The drawing as a file: lossless JPEG XL with its layers, saved so a crash or a full disk never leaves a bad file. Uses inku-core, inku-diag, inku-doc
 - **inku-fx**: Layer effects: blurs, colour adjustments, tone, dithering, sorting, distortions and more, run on the GPU (CPU kernels only for what the GPU does not do). Uses inku-core, inku-diag, inku-gpu
 - **inku-gpu**: The shared compute device (one wgpu device and queue, opened off the main thread) and the small builders every GPU module uses. Uses inku-diag
-- **inku-hands**: A virtual mouse and keyboard the compositor takes for real ones, for tests of a window and for `scripts/dev.sh live` (never part of the app)
+- **inku-hands**: Tests of a real window: a compositor out of sight for it, and a virtual mouse and keyboard, also for `scripts/dev.sh live` (never part of the app). Uses inku-diag
 - **inku-mip**: Zoomed-out tile pictures: the Lanczos3 and nearest mip filters on the GPU, and their exact CPU reference. Uses inku-core, inku-diag, inku-doc, inku-gpu
 - **inku-picture** (gtk): Picture files (PNG, JPEG, WebP, JPEG XL...) as textures to show, whole or as a thumbnail, or as a drawing of one layer: upright, read by what they are and not by their name. Uses inku-diag, inku-doc, inku-file
 - **inku-refs** (gtk): The references window, a program of its own beside inku: browse a folder of pictures, look at one the way inku shows a drawing, mark it as drawn (`cargo run -p inku-refs -- folder`). Uses inku-backdrop, inku-compositor, inku-core, inku-diag, inku-doc, inku-gpu, inku-mip, inku-picture, inku-render, inku-settings, inku-ui
 - **inku-render** (gtk): From a document to the screen: the tile cache (which tiles and zoom levels each frame wants, built off the main thread, kept on the GPU canvas or as GDK textures) and the scene drawn from it through a camera, for inku's canvas and any window that shows a picture. Uses inku-brush, inku-compositor, inku-core, inku-diag, inku-doc, inku-gpu, inku-mip
-- **inku-settings**: The user's preferences: each declared once (its key, its default), kept in a plain text file that several open inkus share. Uses inku-brush, inku-diag, inku-file
+- **inku-settings**: The user's preferences: each declared once (its key, its default), kept in a plain text file that several open inkus share. Uses inku-brush, inku-core, inku-diag, inku-file
 - **inku-ui** (gtk): What every window of inku looks and starts like: the interface's colours and plain widgets, the title bar, short notices, when its frames start and what they cost, GTK's messages in the log. Uses inku-core, inku-diag
 - **inku** (gtk): The app: the GTK window, canvas widget, dock, pickers and every flow (save, open, effects, benchmark). Uses inku-audio, inku-backdrop, inku-bench-stats, inku-brush, inku-compositor, inku-core, inku-diag, inku-doc, inku-file, inku-fx, inku-gpu, inku-mip, inku-picture, inku-render, inku-settings, inku-ui
 <!-- map:end -->

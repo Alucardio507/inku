@@ -145,16 +145,8 @@ pub(super) fn build_panel(canvas: &InkCanvas) -> Widgets {
     navigator_preview.set_halign(gtk::Align::Center);
     navigator_preview.set_valign(gtk::Align::Center);
     layers_btn.set_child(Some(&navigator_preview));
-    let layer_popover = gtk::Popover::new();
-    inku_ui::window::hang(&layer_popover, &layers_btn);
-    layer_popover.set_position(gtk::PositionType::Left);
-    layer_popover.set_has_arrow(false);
-    // The navigator is a non-modal hover panel. Its lifetime is managed by explicit
-    // hover/click/Escape handling so nested per-layer menus cannot dismiss it accidentally.
-    layer_popover.set_autohide(false);
-    // A row's right-click menu is a child popover. Closing that child (including its normal
-    // outside-click dismissal) must not cascade into closing the whole layer navigator.
-    layer_popover.set_cascade_popdown(false);
+    // (Closed by hover, click and Escape handling of the dock, so a row's own menu cannot dismiss it.)
+    let layer_popover = inku_ui::window::popover(&layers_btn, gtk::PositionType::Left);
     layer_popover.add_css_class("ink-brush");
     let (layer_title, title_text) = icon::labelled(icon::LAYERS, "Layers");
     title_text.add_css_class("brush-title");
@@ -193,13 +185,8 @@ pub(super) fn build_panel(canvas: &InkCanvas) -> Widgets {
     settings_btn.set_focusable(false);
     settings_btn.set_focus_on_click(false);
 
-    let settings_popover = gtk::Popover::new();
-    inku_ui::window::hang(&settings_popover, &settings_btn);
-    settings_popover.set_position(gtk::PositionType::Left);
-    settings_popover.set_has_arrow(false);
-    // Keep settings non-modal: canvas input (including middle-button panning) remains live.
-    // Outside clicks and Escape dismiss it explicitly.
-    settings_popover.set_autohide(false);
+    // (Outside clicks and Escape dismiss it explicitly.)
+    let settings_popover = inku_ui::window::popover(&settings_btn, gtk::PositionType::Left);
     settings_popover.add_css_class("ink-brush");
 
     let (settings_title, title_text) = icon::labelled(icon::SETTINGS, "Settings");

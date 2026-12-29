@@ -1,6 +1,6 @@
 [package]
 name = "inku-core"
-description = "The plain maths everything stands on: pixels, rectangles and rasters, transforms, the view, colour conversions, the CPU pool"
+description = "The plain maths everything stands on: pixels, rectangles and rasters, transforms, the view, colour conversions, the CPU pool, small files written whole"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true

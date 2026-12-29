@@ -776,10 +776,7 @@ pub fn load(name: &str) -> Option<Tuning> {
 pub fn keep(name: &str) -> std::io::Result<()> {
     let path = named(name).ok_or(std::io::ErrorKind::InvalidInput)?;
     let lines: String = tuning().lines().iter().map(|(key, value)| format!("{key} = {value}\n")).collect();
-    std::fs::create_dir_all(path.parent().ok_or(std::io::ErrorKind::InvalidInput)?)?;
-    let new = path.with_extension("tmp");
-    std::fs::write(&new, format!("# {TITLE}\n{lines}"))?;
-    std::fs::rename(new, path)
+    inku_core::files::write_whole(&path, &format!("# {TITLE}\n{lines}"))
 }
 
 /// Put one in the desktop's trash.

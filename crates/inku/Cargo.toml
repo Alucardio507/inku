@@ -33,6 +33,7 @@ wayland-protocols.workspace = true
 
 [dev-dependencies]
 inku-audio = { path = "../inku-audio", features = ["testing"] }
+inku-hands = { path = "../inku-hands" }
 
 [lints]
 workspace = true

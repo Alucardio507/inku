@@ -89,13 +89,7 @@ impl Presets {
         list.append(&actions);
         list.set_size_request(280, -1);
 
-        let menu = gtk::Popover::new();
-        inku_ui::window::hang(&menu, &button);
-        menu.set_position(gtk::PositionType::Bottom);
-        menu.set_has_arrow(false);
-        // Non-grabbing like the editor itself (see `paint::mode_chooser`); the editor closes it.
-        menu.set_autohide(false);
-        menu.set_cascade_popdown(false);
+        let menu = inku_ui::window::popover(&button, gtk::PositionType::Bottom); // (the editor closes it)
         menu.add_css_class("ink-brush");
         menu.set_child(Some(&list));
 

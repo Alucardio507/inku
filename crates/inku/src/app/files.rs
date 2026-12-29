@@ -16,6 +16,47 @@ pub(super) async fn save_first(app: &Rc<App>) -> Result<bool, String> {
     }
 }
 
+/// Whether the drawing may be replaced now: it has nothing unsaved, or the user lets it go. Drawing goes on while a
+/// save or an open works, so this asks again about what was drawn since the last answer: call it right before
+/// replacing, with nothing awaited in between. `discarded` keeps what the user gave up between two calls; `answered`:
+/// the question was already answered elsewhere.
+async fn may_replace(app: &Rc<App>, detail: &str, discarded: &mut Option<u64>, mut answered: Option<Answer>) -> Result<bool, String> {
+    loop {
+        if app.canvas.is_drawing() {
+            app.file_status.waiting("Finish the stroke or the transform to go on…");
+            while app.canvas.is_drawing() {
+                glib::timeout_future(Duration::from_millis(16)).await;
+            }
+        }
+        let Some(unsaved) = app.canvas.unsaved_state().filter(|s| *discarded != Some(*s)) else { return Ok(true) };
+        let answer = match answered.take() {
+            Some(answer) => answer,
+            None => {
+                app.file_status.waiting("The drawing has unsaved changes — waiting for your answer…");
+                let q = Ask {
+                    danger: true,
+                    title: "Discard unsaved changes?",
+                    detail,
+                    keep: "Keep",
+                    go: (icon::CLOSE, "Discard"),
+                    save: true,
+                    facts: true,
+                };
+                app.ask_waiting(q).await
+            }
+        };
+        match answer {
+            Answer::Keep => return Ok(false),
+            Answer::Save => {
+                if !save_first(app).await? {
+                    return Ok(false);
+                }
+            }
+            Answer::Go => *discarded = Some(unsaved),
+        }
+    }
+}
+
 /// The suggested file name for the drawing: `art_<word-name>_<date>_<time>.jxl`.
 pub(super) fn default_name(name: &DrawingName) -> String {
     let stamp = glib::DateTime::now_local()
@@ -304,29 +345,18 @@ pub(super) async fn open_inner(app: &Rc<App>) -> Result<Option<(Finished, Option
         Err(e) if dismissed(&e) => return Ok(None),
         Err(e) => return Err(e.to_string()),
     };
+    open_file(app, &file).await
+}
+
+/// Put this file on the canvas in place of the drawing. `Ok(None)`: the user kept the drawing.
+pub(super) async fn open_file(app: &Rc<App>, file: &gio::File) -> Result<Option<(Finished, Option<String>)>, String> {
     let path = file.path().ok_or("Please choose a file on a local disk")?;
     let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
 
-    if app.canvas.is_dirty() {
-        app.file_status.waiting("The drawing has unsaved changes — waiting for your answer…");
-        let q = Ask {
-            danger: true,
-            title: "Discard unsaved changes?",
-            detail: &format!("Opening “{file_name}” replaces the drawing, and its unsaved changes are lost."),
-            keep: "Keep",
-            go: (icon::CLOSE, "Discard"),
-            save: true,
-            facts: true,
-        };
-        match app.ask_waiting(q).await {
-            Answer::Keep => return Ok(None),
-            Answer::Save => {
-                if !save_first(app).await? {
-                    return Ok(None);
-                }
-            }
-            Answer::Go => {}
-        }
+    let replaces = format!("Opening “{file_name}” replaces the drawing, and its unsaved changes are lost.");
+    let mut discarded = None;
+    if !may_replace(app, &replaces, &mut discarded, None).await? {
+        return Ok(None);
     }
 
     // Decode off the main thread; the current drawing is untouched unless this succeeds.
@@ -344,9 +374,12 @@ pub(super) async fn open_inner(app: &Rc<App>) -> Result<Option<(Finished, Option
     let (w, h) = (loaded.data.w as i64, loaded.data.h as i64);
     progress.step(1.0, format!("Placing {} on the canvas", layers_text(layers)));
     glib::timeout_future(Duration::from_millis(40)).await;
+    if !may_replace(app, &replaces, &mut discarded, None).await? {
+        return Ok(None); // (drawn on while the file was read, and kept)
+    }
     app.canvas.open_document(loaded.data);
     app.spent_secs.set(0); // a different drawing: the clock starts again
-    app.remember_dir(&file);
+    app.remember_dir(file);
     // Ctrl+S saves new copies beside the opened file, if that folder can be written to (else
     // it asks once where this drawing goes).
     *app.save_folder.borrow_mut() = path.parent().filter(|d| folder_writable(d)).map(Path::to_path_buf);
@@ -373,25 +406,8 @@ pub(super) async fn new_file(app: Rc<App>, size: Option<(i32, i32)>, paper: Opti
     let (w, h) = size.unwrap_or_else(settings::canvas_size);
     let go = if app.canvas.is_dirty() {
         app.file_status.begin(FileAction::New, "New canvas", "The drawing has unsaved changes — waiting for your answer…");
-        let detail = format!("A blank {w} × {h} px canvas replaces the drawing, and its unsaved changes are lost.");
-        let q = Ask {
-            danger: true,
-            title: "Discard unsaved changes?",
-            detail: &detail,
-            keep: "Keep",
-            go: (icon::CLOSE, "Discard"),
-            save: true,
-            facts: true,
-        };
-        let answer = match answered {
-            Some(a) => a,
-            None => app.ask_waiting(q).await,
-        };
-        match answer {
-            Answer::Keep => Ok(false),
-            Answer::Save => save_first(&app).await,
-            Answer::Go => Ok(true),
-        }
+        let replaces = format!("A blank {w} × {h} px canvas replaces the drawing, and its unsaved changes are lost.");
+        may_replace(&app, &replaces, &mut None, answered).await
     } else {
         Ok(true)
     };

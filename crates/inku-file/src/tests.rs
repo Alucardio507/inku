@@ -227,6 +227,22 @@ fn a_plain_jpeg_xl_image_opens_as_one_layer() {
     assert_eq!(snap.composite.data(), expected);
 }
 
+/// A few bytes can claim any size: it is refused before memory is taken for it.
+#[test]
+fn an_image_that_claims_a_giant_size_is_refused_before_it_is_decoded() {
+    // The start of a codestream, lowest bit first: not small, the height - 1 in 30 bits, as wide as high, all else usual.
+    let side = 1u64 << 19;
+    let bits = 0b110 | (side - 1) << 3 | 1 << 33 | 0b11 << 36;
+    let mut bytes = vec![0xFF, 0x0A];
+    bytes.extend_from_slice(&bits.to_le_bytes());
+    bytes.extend_from_slice(&[0; 64]);
+    for file in [bytes.clone(), assemble(bytes, &[]).unwrap()] {
+        let error = decode_jxl(&file).err().expect("too large");
+        assert!(error.contains("524288x524288 is not supported"), "{error}");
+    }
+    assert!(decode_jxl(&[0xFF, 0x0A]).is_err_and(|e| e.contains("cut short")));
+}
+
 fn assert_same_drawing(a: &Snapshot, b: &Snapshot) {
     assert_eq!(a.layers.len(), b.layers.len());
     for (x, y) in a.layers.iter().zip(&b.layers) {

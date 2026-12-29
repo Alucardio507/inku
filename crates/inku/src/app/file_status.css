@@ -22,7 +22,7 @@
     border: 0; border-radius: 2px; padding: 0; background-color: alpha(@inku_well, 0.12); box-shadow: none;
 }
 .ink-file-status progressbar > trough > progress {
-    min-height: 3px; border: 0; border-radius: 2px; box-shadow: none; background-image: none; background-color: alpha(@inku_text, 0.75);
+    margin: 0; min-height: 3px; border: 0; border-radius: 2px; box-shadow: none; background-image: none; background-color: alpha(@inku_text, 0.75);
 }
 .ink-file-status.done progressbar > trough > progress { background-color: alpha(@inku_good, 0.85); }
 .ink-file-status.warning progressbar > trough > progress { background-color: alpha(@inku_caution, 0.85); }

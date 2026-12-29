@@ -1,13 +1,16 @@
 #!/bin/sh
 # Regenerates ONLY the crate map in AGENTS.md (between the map markers), then lints the hand-written
 # part: it is not too long, every runtime `INKU_*` flag read in crates/ is named there, no named flag is gone, and every
-# path it names exists. Exits 1 if the lint fails.
+# path it names exists. Then the rules of the code a machine can decide: no code twice, GTK and versions where they belong,
+# GPU submits by name. Exits 1 if any of it fails.
 #   scripts/agents-map.sh          rewrite the map in the working tree (never stages)
 #   scripts/agents-map.sh --check  change nothing; exit 1 if the map is stale or the lint fails
 #   as the pre-commit hook (installed by `nix develop`, or: ln -s ../../scripts/agents-map.sh
 #   .git/hooks/pre-commit) it also stages AGENTS.md, unless AGENTS.md has unstaged edits of its own.
 #   scripts/agents-map.sh files [crate..]   every file of these crates (all: none named), a line each:
 #                  path under the crate's src/, size rounded to 50 lines, what its `//!` header says first
+#   scripts/agents-map.sh has <word..>      what there is already: every function, type, constant and macro with all these words
+#                  (parts of words, any case) in its name (these first), its signature or its `///` lines; not tests
 # In AGENTS.md itself: a line per crate (its folder, `description`, the inku crates it uses, "gtk" if it
 # depends on GTK), so the file every session reads stays small.
 set -e
@@ -29,6 +32,36 @@ if [ "$1" = files ]; then
     [ -d "crates/$c" ] || { echo "no crate $c; there are: $(ls crates | tr '\n' ' ')" >&2; exit 1; }
     echo "### crates/$c/src/"; files "crates/$c"
   done
+  exit
+fi
+
+if [ "$1" = has ]; then
+  shift; [ $# -gt 0 ] || { echo "has what? words, as: has round rect" >&2; exit 1; }
+  # shellcheck disable=SC2046
+  awk -v words="$*" '
+    BEGIN { n = split(tolower(words), w, " ") }
+    FNR == 1 { doc = ""; skip = FILENAME ~ /tests?\.rs|trial/ }
+    /^(pub(\([a-z]*\))? )?mod [a-z_]*tests? \{/ { skip = 1 }
+    skip { next }
+    /^[ \t]*\/\/\/ ?/ { sub(/^[ \t]*\/\/\/ ?/, ""); doc = doc (doc == "" ? "" : " ") $0; next }
+    /^[ \t]*#\[/ { next }
+    /^[ \t]*(pub(\([a-z]+\))? )?((const|async|unsafe) )*(fn|struct|enum|trait|type|const|static|macro_rules!) / {
+      sig = $0; gsub(/^[ \t]+|[ \t]*[{=].*$/, "", sig); all = tolower(sig " " doc)
+      for (i = 1; i <= n && index(all, w[i]); i++);
+      if (i > n) {
+        out = FILENAME ":" FNR " " substr(sig, 1, 150) (doc == "" ? "" : "  // " substr(doc, 1, 150))
+        name = tolower(sig); sub(/[(<:;].*/, "", name)
+        for (i = 1; i <= n && index(name, w[i]); i++);
+        if (i > n) named[++a] = out; else told[++b] = out
+      }
+    }
+    { doc = "" }
+    END {
+      for (i = 1; i <= a + b && i <= 40; i++) print i <= a ? named[i] : told[i - a]
+      if (a + b > 40) print "and " a + b - 40 " more: add a word"
+      if (!(a + b)) print "nothing: try one word, or another word for it"
+    }
+  ' $(find crates/*/src -name '*.rs' | sort)
   exit
 fi
 
@@ -72,6 +105,39 @@ for p in $(printf '%s' "$hand" | grep -oE '[A-Za-z0-9_./*-]*[A-Za-z0-9_*]\.(rs|s
   [ -n "$ok" ] || { echo "AGENTS.md: path $p does not exist (at the root, under crates/ or a crate's src/)"; fail=1; }
 done
 
+# ---- rules of the code ----
+# The same code twice: this many equal lines in a row, outside tests (lists of fields are data, not code).
+twice=$(find crates/*/src -name '*.rs' | sort | xargs awk -v N=8 '
+  FNR == 1 { skip = FILENAME ~ /tests?\.rs|trial|testing/; n = 0; last = -1 }
+  /^(pub(\([a-z]*\))? )?mod [a-z_]*tests? \{/ { skip = 1 }
+  skip { next }
+  {
+    s = $0; sub(/\/\/.*/, "", s); gsub(/^[ \t]+|[ \t]+$/, "", s)
+    if (length(s) < 4 || s ~ /^use / || s ~ /^#\[/ || s ~ /^(pub )?[a-z_]+: [^({]*,$/) next
+    line[++n] = s; at[n] = FNR
+    if (n < N) next
+    block = ""; for (i = n - N + 1; i <= n; i++) block = block line[i] "\n"
+    if (!(block in seen)) seen[block] = FILENAME ":" at[n - N + 1]
+    else { if (last != n - 1) print "  " FILENAME ":" at[n - N + 1] " repeats " seen[block]; last = n }
+  }')
+[ -z "$twice" ] || { printf 'the same code twice (make one of it, in the lowest crate both can use):\n%s\n' "$twice"; fail=1; }
+# GTK: only these, and what uses them. One more is a decision of the user.
+for c in $(grep -l '^gtk4[ .]' crates/*/Cargo.toml | sed 's|crates/||; s|/.*||'); do
+  case $c in inku | inku-backdrop | inku-compositor | inku-picture | inku-refs | inku-render | inku-ui) ;;
+    *) echo "crates/$c: uses GTK, and is not one of the crates that may"; fail=1 ;; esac
+done
+for gtk in backdrop compositor picture refs render ui; do
+  for c in $(grep -l "^inku-$gtk[ .]" crates/*/Cargo.toml); do
+    grep -q '^gtk4[ .]' "$c" || { echo "$c: uses inku-$gtk, which is GTK, and is not a crate that may"; fail=1; }
+  done
+done
+own=$(grep -nE '^[a-z0-9_-]+ *= *("[0-9^=~*]|\{.*version *=)' crates/*/Cargo.toml || true)
+[ -z "$own" ] || { printf 'a version outside the root Cargo.toml (use name.workspace = true):\n%s\n' "$own"; fail=1; }
+submits=$(find crates/*/src -name '*.rs' ! -path 'crates/inku-gpu/*' ! -name 'tests.rs' | xargs awk '
+  FNR == 1 { skip = 0 } /^(pub(\([a-z]*\))? )?mod [a-z_]*tests? \{/ { skip = 1 }
+  !skip && !/^[ \t]*\/\// && /queue(\(\))?\.submit\(/ { print "  " FILENAME ":" FNR }')
+[ -z "$submits" ] || { printf 'queue.submit (use GpuContext::submit, so a hang has a name):\n%s\n' "$submits"; fail=1; }
+
 if [ -n "$check" ]; then
   cmp -s "$tmp" AGENTS.md || { echo "AGENTS.md: map is stale (run scripts/agents-map.sh)"; fail=1; }
   exit $fail
@@ -85,5 +151,5 @@ else
   cp "$tmp" AGENTS.md
 fi
 [ -n "$hook" ] && git add AGENTS.md
-[ "$fail" = 0 ] || echo "fix AGENTS.md, or commit with --no-verify"
+[ "$fail" = 0 ] || echo "fix what is named above, or commit with --no-verify"
 exit $fail

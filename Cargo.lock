@@ -844,6 +844,7 @@ dependencies = [
  "inku-file",
  "inku-fx",
  "inku-gpu",
+ "inku-hands",
  "inku-mip",
  "inku-picture",
  "inku-render",
@@ -982,6 +983,7 @@ dependencies = [
 name = "inku-hands"
 version = "0.3.15"
 dependencies = [
+ "inku-diag",
  "wayland-client",
  "wayland-protocols-misc",
  "wayland-protocols-wlr",

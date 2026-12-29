@@ -1,14 +1,14 @@
 //! A file of the user's values, one `key = value` a line (the settings, the background's tuning). Only what differs
 //! from the code's defaults is in it.
 //!
-//! * A write is atomic (a temporary file, synced, renamed), and follows a link: a config kept elsewhere stays there.
+//! * A write is atomic (`inku_core::files`), and follows a link: a config kept elsewhere stays there.
 //! * It changes only what was changed here, on top of the file as it is then: several inkus open at once do not undo
 //!   each other's, and what an older or newer inku knows is kept.
 //! * A file that is no text is set aside as `.damaged` and never written over; the defaults are used.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 pub type Values = BTreeMap<String, String>;
@@ -111,20 +111,7 @@ impl Store {
         if on_disk.as_deref() == Some(contents.as_str()) {
             return Ok(());
         }
-        let parent = path.parent().ok_or(ErrorKind::InvalidInput)?;
-        fs::create_dir_all(parent)?;
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let temp = parent.join(format!(".{name}.tmp-{}", std::process::id()));
-        let written = (|| {
-            let mut file = OpenOptions::new().create(true).truncate(true).write(true).open(&temp)?;
-            file.write_all(contents.as_bytes())?;
-            file.sync_all()?;
-            fs::rename(&temp, path)
-        })();
-        if written.is_err() {
-            let _ = fs::remove_file(&temp);
-        }
-        written
+        inku_core::files::write_whole(path, &contents)
     }
 }
 

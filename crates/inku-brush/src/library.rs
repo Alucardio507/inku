@@ -11,7 +11,7 @@
 //! What the editor shows as the current brush is found by comparing presets (`name_of`): a preset
 //! edited after it was chosen is simply no longer any of them.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
@@ -232,7 +232,6 @@ impl Library {
         if name.is_empty() {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "a preset needs a name"));
         }
-        std::fs::create_dir_all(&self.dir)?;
         let existing = self.entries();
         let path = match existing.iter().find(|(_, n)| n.name == name) {
             Some((path, _)) => path.clone(),
@@ -246,7 +245,7 @@ impl Library {
         };
         let named = Named { name: name.to_string(), preset: preset.sanitized() };
         let text = ron::ser::to_string_pretty(&named, ron::ser::PrettyConfig::default()).map_err(std::io::Error::other)?;
-        write_atomically(&path, &text)
+        inku_core::files::write_whole(&path, &text)
     }
 
     /// Forget the preset called `name` (nothing if there is none).
@@ -258,14 +257,6 @@ impl Library {
         }
         Ok(())
     }
-}
-
-fn write_atomically(path: &Path, text: &str) -> std::io::Result<()> {
-    let temp = path.with_extension("ron.tmp");
-    std::fs::write(&temp, text)?;
-    std::fs::rename(&temp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&temp);
-    })
 }
 
 #[cfg(test)]

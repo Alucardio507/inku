@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 inku-brush = { path = "../inku-brush" }
 inku-file = { path = "../inku-file" }
+inku-core = { path = "../inku-core" }
 inku-diag = { path = "../inku-diag" }
 glib.workspace = true
 

@@ -69,8 +69,13 @@ impl InkCanvas {
     }
 
     pub fn is_dirty(&self) -> bool {
+        self.unsaved_state().is_some()
+    }
+
+    /// Which state the drawing is in, if that is not the one last saved.
+    pub fn unsaved_state(&self) -> Option<u64> {
         let st = self.state_ref();
-        st.doc.state_id() != st.saved_id
+        Some(st.doc.state_id()).filter(|id| *id != st.saved_id)
     }
 
     /// Flatten the drawing onto white paper (for saving).

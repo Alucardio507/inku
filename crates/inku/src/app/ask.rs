@@ -109,7 +109,7 @@ pub(super) struct Sheet {
 }
 
 /// The card on top of the stack, if any.
-fn top_card(overlay: &gtk::Overlay) -> Option<gtk::Widget> {
+pub(super) fn top_card(overlay: &gtk::Overlay) -> Option<gtk::Widget> {
     let mut c = overlay.last_child();
     while let Some(w) = c {
         if w.has_css_class("ink-ask-sheet") {

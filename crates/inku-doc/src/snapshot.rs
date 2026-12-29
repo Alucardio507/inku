@@ -414,87 +414,10 @@ impl LayerStack {
         self.snapshot_shared().prepare().expect("snapshot preparation failed")
     }
 
-    /// The visible layers composited, as straight-alpha RGBA8: transparency stays transparent.
-    ///
-    /// Work a tile-row at a time rather than calling `pixel_at` for every output pixel. The
-    /// latter repeatedly walks the layer list and resolves each layer's tile index; this path
-    /// resolves the visible layer tiles once, skips empty tiles, and distributes independent
-    /// output tile-rows across the CPU workers. It deliberately uses the same integer blend
-    /// arithmetic as `pixel_at`, so this is an execution optimisation, not a colour change.
+    /// The visible layers composited as in a saved file.
     #[cfg(test)]
     pub fn composite_rgba(&self) -> Vec<u8> {
-        let (w, h) = (self.active_doc().width(), self.active_doc().height());
-        let (tw, th) = ((w + TILE - 1) / TILE, (h + TILE - 1) / TILE);
-        let row_bytes = w as usize * 4;
-        let mut out = vec![0u8; row_bytes * h as usize];
-
-        // Keep only plain pixel-slice references in the worker closure. In particular, do not
-        // capture Tile and its editing/history bookkeeping across worker threads.
-        struct CompositeLayer<'a> {
-            opacity: f64,
-            tiles: Vec<Option<&'a [u32]>>,
-        }
-        let layers: Vec<CompositeLayer<'_>> = self
-            .layers
-            .iter()
-            .filter(|layer| layer.visible)
-            .map(|layer| CompositeLayer {
-                opacity: layer.opacity,
-                tiles: layer.doc.tiles.iter().map(|tile| tile.as_ref().map(|t| t.pix.as_slice())).collect(),
-            })
-            .collect();
-
-        let mut bands: Vec<(i32, &mut [u8])> = out
-            .chunks_mut(TILE as usize * row_bytes)
-            .enumerate()
-            .map(|(ty, band)| (ty as i32, band))
-            .collect();
-        debug_assert_eq!(bands.len() as i32, th);
-
-        par_each(&mut bands, |(ty, band)| {
-            let rows = band.len() / row_bytes;
-            for tx in 0..tw {
-                let tile_index = (*ty * tw + tx) as usize;
-                let x0 = tx * TILE;
-                let cols = TILE.min(w - x0) as usize;
-                for layer in &layers {
-                    let Some(pix) = layer.tiles[tile_index] else { continue };
-                    let adjust_opacity = layer.opacity < 1.0;
-                    let opacity = layer.opacity.clamp(0.0, 1.0);
-                    for ly in 0..rows {
-                        let src_row = ly * TILE as usize;
-                        let dst_row = ly * row_bytes + x0 as usize * 4;
-                        for lx in 0..cols {
-                            let mut src = pix[src_row + lx].to_ne_bytes();
-                            if adjust_opacity {
-                                for channel in &mut src {
-                                    *channel = at_opacity(*channel, opacity);
-                                }
-                            }
-
-                            let o = dst_row + lx * 4;
-                            let inv = 255u32 - src[3] as u32;
-                            for channel in 0..4 {
-                                let dst = band[o + channel] as u32;
-                                band[o + channel] = (src[channel] as u32 + (dst * inv + 127) / 255).min(255) as u8;
-                            }
-                        }
-                    }
-                }
-
-                // Convert the completed tile segment from premultiplied to straight alpha.
-                for ly in 0..rows {
-                    let row = ly * row_bytes + x0 as usize * 4;
-                    for lx in 0..cols {
-                        let o = row + lx * 4;
-                        let [r, g, b, a] = band[o..o + 4].try_into().expect("four-byte pixel");
-                        if a != 0 {
-                            band[o..o + 4].copy_from_slice(&unpremultiply(r, g, b, a));
-                        }
-                    }
-                }
-            }
-        });
-        out
+        let (w, h) = (self.active_doc().width() as u32, self.active_doc().height() as u32);
+        composite_snapshot_rgba(w, h, &self.snapshot_shared().layers).expect("memory for the picture")
     }
 }

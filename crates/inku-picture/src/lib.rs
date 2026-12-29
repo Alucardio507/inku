@@ -90,12 +90,11 @@ pub fn thumbnail(path: &Path, side: i32) -> Result<Vec<Small>, String> {
     Ok(sizes)
 }
 
-/// The picture's width / height, from the start of its file. Of a JPEG XL file, which has to be read whole for
-/// that, a guess: square.
+/// The picture's width / height, from the start of its file.
 pub fn shape(path: &Path) -> Result<f32, String> {
     let head = head(path)?;
     if is_jxl(&head) {
-        return Ok(1.0);
+        return inku_file::size(path).map(|(w, h)| w as f32 / h as f32);
     }
     let mut file = File::open(path).map_err(|e| format!("cannot open the file: {e}"))?;
     if head.starts_with(b"\x89PNG") {
@@ -221,6 +220,8 @@ fn heif_pixels(whole: ImageHandle, side: Option<i32>) -> Result<Pixbuf, String> 
 fn read(path: &Path, side: Option<i32>) -> Result<Pixbuf, String> {
     let head = head(path)?;
     if is_jxl(&head) {
+        let (w, h) = inku_file::size(path)?;
+        let _room = side.map(|_| Room::wait(w, h));
         let f = inku_file::load_flat(path)?;
         return Ok(pixbuf(f.rgba, f.w, f.h, true));
     }
@@ -232,11 +233,11 @@ fn read(path: &Path, side: Option<i32>) -> Result<Pixbuf, String> {
     }
     let (_, w, h) = Pixbuf::file_info(path).ok_or("not a picture inku can read")?;
     check_size(w as u32, h as u32)?;
+    // (A JPEG is decoded small.)
+    let _room = side.filter(|_| !head.starts_with(b"\xff\xd8")).map(|_| Room::wait(w as u32, h as u32));
     if head.starts_with(b"GIF8") {
         return gif(path);
     }
-    // (A JPEG is decoded small.)
-    let _room = side.filter(|_| !head.starts_with(b"\xff\xd8")).map(|_| Room::wait(w as u32, h as u32));
     let read = match side {
         Some(side) if w.max(h) > side => Pixbuf::from_file_at_scale(path, side, side, true),
         _ => Pixbuf::from_file(path),
@@ -467,6 +468,7 @@ mod tests {
         let snap = inku_doc::LayerStack::from_data(opened.data).snapshot_shared();
         let saved = folder.0.join("odd.jxl");
         inku_file::save_jxl_shared_with_ticket(inku_file::begin_save(&saved), snap, &Progress::default()).unwrap();
+        assert_eq!(shape(&saved), Ok(5.0 / 3.0));
         let flat = inku_file::load_flat(&saved).unwrap();
         assert!(flat.rgba.chunks(4).zip(pixels.chunks(3)).all(|(a, b)| a[..3] == *b), "the same colours, in place");
         assert_eq!(load_drawing(&saved, &Progress::default()).unwrap().data.layers.len(), 1);
