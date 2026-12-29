@@ -28,6 +28,7 @@ pub(super) struct Session {
     /// The preview button, held to see the original (`hold`); `held` keeps the preview it
     /// put aside (each layer's), with the settings (`revision`) it is for, while the original shows.
     pub(super) preview: gtk::Button,
+    pub(super) preview_icon: Icon,
     pub(super) held: RefCell<Option<Option<(u64, Vec<(u64, crate::canvas::EffectAside)>)>>>,
     /// Each layer on the device (`InkCanvas::effect_gpu_input`), gathered for the first preview:
     /// previews are then worked out and shown without leaving the GPU. `Some(empty)`: none.
@@ -301,7 +302,7 @@ pub(super) fn hold(s: &Rc<Session>, down: bool) {
     }
     if down {
         s.preview.add_css_class("held");
-        s.preview.set_label("○  Preview");
+        s.preview_icon.set_shape(icon::EYE_OFF);
         let shown = s.shown.replace(u64::MAX); // the original is back on the canvas
         let preps: Option<Vec<_>> = s.ids().into_iter().map(|id| s.canvas.effect_hide(id).map(|aside| (id, aside))).collect();
         let aside = preps.filter(|_| shown != u64::MAX).map(|preps| (shown, preps));
@@ -309,7 +310,7 @@ pub(super) fn hold(s: &Rc<Session>, down: bool) {
         return;
     }
     s.preview.remove_css_class("held");
-    s.preview.set_label("●  Preview");
+    s.preview_icon.set_shape(icon::EYE);
     let held = s.held.borrow_mut().take();
     if let Some(Some((g, preps))) = held
         && g == s.revision.get()

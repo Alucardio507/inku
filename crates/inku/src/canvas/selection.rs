@@ -2,6 +2,7 @@
 //! being drawn.
 
 use super::*;
+use inku_core::raster::IRect;
 
 /// The selection glint, always on while something is selected: a faint tint plus soft diagonal
 /// bands drifting from the top-left towards the bottom-right of the *screen* (also when the
@@ -195,9 +196,10 @@ impl State {
         let glow_colours = self.hint_colours();
         let edge = self.edge_draw();
         let Some(overlay) = self.scene.tiles.gpu_selection_overlay() else { return false };
-        // Coverage, one byte per pixel (halved until the device takes it), filled from a
-        // selection's runs, rows on all cores.
-        let upload = |overlay: &mut inku_compositor::SelectionOverlay, key: u64, sel: &inku_doc::select::Selection, w: i32, h: i32| {
+        // Coverage inside `r`, one byte per pixel (halved until the device takes it), filled from
+        // a selection's runs, rows on all cores.
+        let upload = |overlay: &mut inku_compositor::SelectionOverlay, key: u64, sel: &inku_doc::select::Selection, r: IRect| {
+            let (w, h) = (r.x1 - r.x0, r.y1 - r.y0);
             let max = overlay.max_side().max(1) as i32;
             let mut k = 1i32;
             while (w + k - 1) / k > max || (h + k - 1) / k > max {
@@ -209,7 +211,8 @@ impl State {
                 use rayon::prelude::*;
                 bytes.par_chunks_mut(mw as usize).enumerate().for_each(|(my, row)| {
                     let sy = (my as i32 * k + k / 2).min(h - 1);
-                    sel.runs(sy, 0, w, &mut |a, b| {
+                    sel.runs(r.y0 + sy, r.x0, r.x1, &mut |a, b| {
+                        let (a, b) = (a - r.x0, b - r.x0);
                         // Mask texel x covers k*x..k*x+k: on if its middle pixel is.
                         let x0 = ((a - k / 2 + k - 1) / k).max(0);
                         let x1 = ((b - 1 - k / 2) / k + 1).min(mw);
@@ -242,7 +245,7 @@ impl State {
                     let moved: Vec<(f32, f32)> = poly.iter().map(|&(x, y)| (x - ox, y - oy)).collect();
                     local.add_polygon(&moved);
                 }
-                upload(overlay, key, &local, sw, sh);
+                upload(overlay, key, &local, IRect { x0: 0, y0: 0, x1: sw, y1: sh });
             }
             let xf = t.xf;
             let to_mask = Affine::from_fn(|x, y| {
@@ -258,7 +261,8 @@ impl State {
             (Coverage::Mask(key), to_mask, (sw as f32, sh as f32), 10.0, (&TRANSFORM_BASE, &TRANSFORM_LAYERS), origin)
         } else {
             // One selection for the whole drawing (it moves with the selected layer): the mask is
-            // named by document and version.
+            // named by document and version, and holds its bounds (and a blank pixel around them) only (the whole of a 16k canvas
+            // is 268 MB, a stall at every change).
             let key = hash(&[self.doc.document_id(), sel.version()]);
             let coverage = if !shown {
                 Coverage::Nothing
@@ -267,8 +271,10 @@ impl State {
             } else {
                 Coverage::Mask(key)
             };
+            let whole = IRect { x0: 0, y0: 0, x1: cw, y1: ch };
+            let area = if matches!(coverage, Coverage::Mask(_)) { sel.bounds().map_or(whole, |b| IRect { x0: (b.x0 - 1).max(0), y0: (b.y0 - 1).max(0), x1: (b.x1 + 1).min(cw), y1: (b.y1 + 1).min(ch) }) } else { whole };
             if matches!(coverage, Coverage::Mask(_)) && overlay.mask_version() != Some(key) {
-                upload(overlay, key, sel, cw, ch);
+                upload(overlay, key, sel, area);
             }
             // The bands start from the selection's corner that is top-left as seen on screen.
             let origin = sel
@@ -281,8 +287,11 @@ impl State {
                         .unwrap_or((0.0, 0.0))
                 })
                 .unwrap_or((0.0, 0.0));
-            let to_canvas = Affine::from_fn(|x, y| v.to_canvas(x, y));
-            (coverage, to_canvas, (cw as f32, ch as f32), sel.changed_age().as_secs_f32(), (&GLINT_BASE, &GLINT_LAYERS), origin)
+            let to_mask = Affine::from_fn(|x, y| {
+                let (x, y) = v.to_canvas(x, y);
+                (x - area.x0 as f64, y - area.y0 as f64)
+            });
+            (coverage, to_mask, ((area.x1 - area.x0) as f32, (area.y1 - area.y0) as f32), sel.changed_age().as_secs_f32(), (&GLINT_BASE, &GLINT_LAYERS), origin)
         };
 
         let fade = {

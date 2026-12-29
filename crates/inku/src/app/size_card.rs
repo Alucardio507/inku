@@ -212,10 +212,11 @@ pub(super) fn size_card(app: Rc<App>, purpose: SizeCard) {
     ratio.add_css_class("ink-new-info");
 
     // Problems with what is typed, said under the fields as it is typed.
-    let message = gtk::Label::new(None);
-    message.set_xalign(0.0);
-    message.set_wrap(true);
-    message.set_max_width_chars(40);
+    let sign = Icon::new(icon::WARNING);
+    let said = gtk::Label::builder().xalign(0.0).wrap(true).max_width_chars(40).build();
+    let message = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    message.append(&sign);
+    message.append(&said);
     message.add_css_class("ink-new-message");
     message.set_visible(false);
 
@@ -234,15 +235,17 @@ pub(super) fn size_card(app: Rc<App>, purpose: SizeCard) {
             (chip(&format!("{a}:{b}"), &tip), (a, b), size)
         })
         .collect();
-    let swap = chip("⇄  Swap", "Swap width and height (portrait ↔ landscape)");
+    let (swap, _) = icon::button(icon::SWAP, "Swap");
+    swap.set_tooltip_text(Some("Swap width and height (portrait ↔ landscape)"));
+    swap.add_css_class("ink-size-chip");
     let halve = chip("÷2", "Half the width and height");
     halve.add_css_class("ink-size-side");
     let double = chip("×2", "Twice the width and height");
     double.add_css_class("ink-size-side");
     swap.add_css_class("ink-size-side");
 
-    let cancel = ask_button("↩ Cancel", Some("Esc"));
-    let ok = ask_button(if new { "+ Create" } else { "✓ Set default" }, Some("Enter"));
+    let cancel = ask_button(icon::BACK, "Cancel", Some("Esc"));
+    let ok = if new { ask_button(icon::PLUS, "Create", Some("Enter")) } else { ask_button(icon::CHECK, "Set default", Some("Enter")) };
     ok.add_css_class("ink-ask-save");
 
     // The new canvas's paper colour (the one set in Settings to start with).
@@ -275,10 +278,12 @@ pub(super) fn size_card(app: Rc<App>, purpose: SizeCard) {
             message.remove_css_class("error");
             message.remove_css_class("warning");
             if !errors.is_empty() {
-                message.set_text(&format!("⚠  {}", errors.join("\n⚠  ")));
+                sign.set_shape(icon::WARNING);
+                said.set_text(&errors.join("\n"));
                 message.add_css_class("error");
             } else if !warnings.is_empty() {
-                message.set_text(&format!("ⓘ  {}", warnings.join("\nⓘ  ")));
+                sign.set_shape(icon::INFO);
+                said.set_text(&warnings.join("\n"));
                 message.add_css_class("warning");
             }
             message.set_visible(!errors.is_empty() || !warnings.is_empty());
@@ -371,10 +376,10 @@ pub(super) fn size_card(app: Rc<App>, purpose: SizeCard) {
     }
 
     let head = if new {
-        ask_head("+", "New canvas", &format!("Up to {0} × {0} px. Fields take math: 1024*2, 4096/2, or *2 to double.", io::MAX_DIM))
+        ask_head(icon::PLUS, "New canvas", &format!("Up to {0} × {0} px. Fields take math: 1024*2, 4096/2, or *2 to double.", io::MAX_DIM))
     } else {
         ask_head(
-            "⤢",
+            icon::SIZE,
             "Default canvas size",
             &format!("New drawings (Ctrl+N, and at start) get this size. Up to {0} × {0} px; fields take math.", io::MAX_DIM),
         )
@@ -561,7 +566,7 @@ pub(super) fn size_card(app: Rc<App>, purpose: SizeCard) {
                 title: "Discard unsaved changes?",
                 detail: &detail,
                 keep: "Back",
-                go: ("✕", "Discard"),
+                go: (icon::CLOSE, "Discard"),
                 save: true,
                 facts: true,
             };

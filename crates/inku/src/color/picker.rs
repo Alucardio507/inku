@@ -2,6 +2,7 @@
 //! recent colours and the colour field, kept in step with each other.
 
 use super::*;
+use inku_ui::icon::{self, Icon};
 use crate::slider;
 
 /// A round marker: filled with `fill`, with a white ring and a dark outline so it shows on anything.
@@ -188,12 +189,7 @@ impl Picker {
         root.append(&controls);
         root.append(&tracks[3].row); // opacity: part of the colour
         root.append(&recent_row);
-        let dropper_icon = gtk::DrawingArea::new();
-        dropper_icon.set_content_width(18);
-        dropper_icon.set_content_height(18);
-        dropper_icon.set_draw_func(|area, cr, w, h| dropper_glyph(cr, w as f64, h as f64, area.color()));
-        let dropper = gtk::Button::new();
-        dropper.set_child(Some(&dropper_icon));
+        let dropper = gtk::Button::builder().child(&Icon::new(icon::PICKER)).build();
         dropper.add_css_class("ink-dropper");
         dropper.set_focusable(false);
         dropper.set_tooltip_text(Some("Pick the colour from the picture: click it on the canvas (right click gives up)"));
@@ -994,27 +990,4 @@ impl Picker {
         self.refresh_swatches();
         self.end_change_later();
     }
-}
-
-/// The eyedropper's glyph: a pipette lying from the bottom-left (its tip) to the top-right (its
-/// bulb), in the button's text colour.
-fn dropper_glyph(cr: &cairo::Context, w: f64, h: f64, colour: gdk::RGBA) {
-    let s = w.min(h);
-    cr.translate(w / 2.0, h / 2.0);
-    cr.rotate(-std::f64::consts::FRAC_PI_4);
-    cr.set_source_rgba(colour.red() as f64, colour.green() as f64, colour.blue() as f64, colour.alpha() as f64);
-    // Bulb, collar, then the glass down to the tip (all along +x before the turn).
-    let u = s / 18.0;
-    cr.arc(5.0 * u, 0.0, 2.6 * u, 0.0, 2.0 * PI);
-    let _ = cr.fill();
-    cr.rectangle(1.6 * u, -2.4 * u, 1.4 * u, 4.8 * u);
-    let _ = cr.fill();
-    cr.set_line_width(1.6 * u);
-    cr.set_line_join(cairo::LineJoin::Round);
-    cr.move_to(1.6 * u, -1.2 * u);
-    cr.line_to(-5.0 * u, -1.2 * u);
-    cr.line_to(-7.4 * u, 0.0);
-    cr.line_to(-5.0 * u, 1.2 * u);
-    cr.line_to(1.6 * u, 1.2 * u);
-    let _ = cr.stroke();
 }

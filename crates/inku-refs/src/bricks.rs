@@ -1,6 +1,6 @@
 //! Where each picture of the wall goes: whole, in its own shape, all about equally large and as large as there
 //! is room for, touching each other in rows as wide as the wall, in which wide pictures are stacked beside tall ones.
-//! Under the picture shown (`lay`), or some of them around it (`Ring`).
+//! Under the picture shown (`lay`), or around it in strips that move up and down (`Ring`).
 
 /// The side of a square picture where there are too many for the wall: they are not made smaller, it scrolls.
 pub const LEAST: f32 = 132.0;
@@ -241,20 +241,24 @@ pub fn lay(rows: &mut Rows, (width, height): (f32, f32), (were_rows, made): (&[u
 }
 
 /// About how many pictures are around the one shown at a time.
-const COMFORT: f32 = 20.0;
+const COMFORT: f32 = 26.0;
 /// The part of the height a square picture shown has with others around it, and how much wider the ring is at its sides
 /// than high above it, at most.
-const MIDDLE: f32 = 0.6;
-const SIDES: f32 = 2.4;
+const MIDDLE: f32 = 0.55;
+const SIDES: f32 = 2.0;
+/// Rows of pictures above the one shown, and as many below it.
+const LINES: usize = 2;
+/// The part of the page's height above the ring, and under it, where the pictures that come next look in, fading: none in the ring does.
+const PEEK: f32 = 0.055;
 
 /// The ring around the picture shown: as wide at the left as at the right, and as high above as below. It fits closely
-/// around any picture; its bands only get larger or smaller for another one, all that is in them with them.
+/// around any picture, only larger or smaller for another one, and all that is in it with it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Frame {
     page: (f32, f32),
     /// How wide the ring may be.
     most: f32,
-    /// A side's width / the picture's height, and the upper band's height / the ring's width.
+    /// A side's width / the picture's height, and the height above it / the picture's width.
     side: f32,
     top: f32,
     /// The size of the place kept clear in it.
@@ -265,11 +269,12 @@ impl Frame {
     /// In the middle of a page, this far from its sides.
     pub fn new(page: (f32, f32), beside: f32) -> Frame {
         let most = page.0 - 2.0 * beside;
-        let high = page.1 * MIDDLE;
-        let top = (page.1 - high) * 0.5;
+        let tall = page.1 * (1.0 - 2.0 * PEEK);
+        let high = tall * MIDDLE;
+        let top = (tall - high) * 0.5;
         let wide = high.min(most * 0.5);
         let side = ((most - wide) * 0.5).min(top * SIDES);
-        Frame { page, most, side: side / high, top: top / (wide + 2.0 * side), hole: (wide, high) }
+        Frame { page, most, side: side / high, top: top / wide, hole: (wide, high) }
     }
 
     /// The same around a place of this size.
@@ -282,12 +287,21 @@ impl Frame {
         self.side * self.hole.1
     }
 
+    /// How high it is above the picture, and under it.
+    pub fn above(&self) -> f32 {
+        self.top * self.hole.0
+    }
+
+    /// How high each of the rows there is.
+    pub fn row(&self) -> f32 {
+        self.above() / LINES as f32
+    }
+
     /// The most a picture of this size can be enlarged for it and the ring, with this gap between them, to be on the page.
     pub fn zoom(&self, (w, h): (f64, f64), gap: f64) -> f64 {
         let (side, top) = (self.side as f64, self.top as f64);
-        let wide = |w: f64, h: f64| w + 2.0 * side * h;
-        let by_width = (self.most as f64 - 2.0 * gap * wide(1.0, 1.0)) / wide(w, h);
-        let by_height = (self.page.1 as f64 - 2.0 * gap * (1.0 + 2.0 * top * wide(1.0, 1.0))) / (h + 2.0 * top * wide(w, h));
+        let by_width = (self.most as f64 - 2.0 * gap * (1.0 + 2.0 * side)) / (w + 2.0 * side * h);
+        let by_height = ((self.page.1 - 2.0 * self.peek()) as f64 - 2.0 * gap * (1.0 + 2.0 * top)) / (h + 2.0 * top * w);
         by_width.min(by_height)
     }
 
@@ -302,47 +316,128 @@ impl Frame {
 
     /// The ring's outline.
     pub fn bounds(&self) -> Place {
-        let wide = self.hole.0 + 2.0 * self.beside();
-        self.centred(wide, self.hole.1 + 2.0 * self.top * wide)
+        self.centred(self.hole.0 + 2.0 * self.beside(), self.hole.1 + 2.0 * self.above())
     }
 
-    /// Above, right, below, left.
+    /// How high the strip is in which what comes next looks in.
+    pub fn peek(&self) -> f32 {
+        self.page.1 * PEEK
+    }
+
+    /// The ring with those strips: beyond it nothing is seen.
+    pub fn sight(&self) -> Place {
+        let all = self.bounds();
+        Place { y: all.y - self.peek(), h: all.h + 2.0 * self.peek(), ..all }
+    }
+
+    /// What is to be seen of something in the ring: not what is past its ends, and of what is parted (`Spot`) one part above the
+    /// picture shown and one below.
+    pub fn seen(&self, p: Place, parted: bool) -> impl Iterator<Item = Place> + use<> {
+        let (all, hole) = (self.sight(), self.hole());
+        let (from, to) = (all.y, all.y + all.h);
+        let parts = if parted { [(p.y, from, hole.y), (p.y + hole.h, hole.y + hole.h, to)] } else { [(p.y, from, to), (0.0, 0.0, 0.0)] };
+        parts.into_iter().filter_map(move |(y, from, to)| {
+            let (y, end) = (y.max(from), (y + p.h).min(to));
+            (end - y > 0.5).then_some(Place { y, h: end - y, ..p })
+        })
+    }
+
+    /// `ABOVE`, `LEFT`, `RIGHT`, `BELOW`: the sides are as high as all of it.
     fn bands(&self) -> [Place; 4] {
-        let (all, hole, side) = (self.bounds(), self.hole(), self.beside());
-        let high = hole.y - all.y;
-        [
-            Place { h: high, ..all },
-            Place { x: hole.x + hole.w, y: hole.y, w: side, h: hole.h },
-            Place { y: hole.y + hole.h, h: high, ..all },
-            Place { x: all.x, y: hole.y, w: side, h: hole.h },
-        ]
+        let (all, hole, side, high) = (self.bounds(), self.hole(), self.beside(), self.above());
+        [Place { y: all.y, h: high, ..hole }, Place { w: side, ..all }, Place { x: hole.x + hole.w, w: side, ..all }, Place { y: hole.y + hole.h, h: high, ..hole }]
     }
 }
 
-/// The pictures around the one shown, one after another: from the upper left corner clockwise, back to it. Moved along
-/// by some, each goes on to where those before it were.
+const ABOVE: usize = 0;
+const LEFT: usize = 1;
+const RIGHT: usize = 2;
+const BELOW: usize = 3;
+
+/// The pictures around the one shown, in three strips that only move up and down: one at each side of it, and one of even rows that
+/// goes on above it where it ends below it. At rest whole rows are above it and the next ones below it; on the way a row is partly
+/// here, partly there: nothing is ever behind the picture. A few that all find room stand still.
 #[derive(Default)]
 pub struct Ring {
-    /// For each picture its band, and its place there (0..1).
+    /// For each picture its strip, and its place there: of the strip's width. (Of a few: its band, and its place in that, 0..1.)
     places: Vec<(usize, Place)>,
-    /// Every band is filled.
+    /// How long the strips at the sides are, of their width.
+    long: [f32; 2],
+    /// How many rows it can be moved on.
+    steps: usize,
+    /// It is filled all around.
     full: bool,
 }
 
+/// Where a picture of the ring is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Spot {
+    /// One it cannot leave for another but around the picture.
+    pub band: usize,
+    pub place: Place,
+    /// It is on its way past the picture: the rest of it is as much farther down as that is high.
+    pub parted: bool,
+}
+
 impl Ring {
-    /// Of the pictures from `first` on, as many as there is room for.
-    pub fn new(all: &mut Rows, first: usize, page: Frame) -> Ring {
+    /// Of all these pictures. `sides`: kept from one time to the next, as `Rows` says.
+    pub fn new(all: &mut Rows, sides: &mut [Rows; 2], page: Frame) -> Ring {
+        let (bounds, hole, high, line) = (page.bounds(), page.hole(), page.above(), page.row());
+        let area = (bounds.w * bounds.h - hole.w * hole.h) / COMFORT;
+        // (Each goes where the next free place is highest: those that follow each other are near each other.)
+        let mut strips: [Vec<usize>; 3] = Default::default();
+        let mut used = [0.0f32; 3];
+        for (i, shape) in all.shapes.iter().enumerate() {
+            let middle = used[0] + if used[0] >= high { hole.h } else { 0.0 };
+            let ends = [middle, used[1], used[2]];
+            let k = (0..3).min_by(|&a, &b| ends[a].total_cmp(&ends[b])).unwrap_or(0);
+            used[k] += if k == 0 { line * line * shape / hole.w } else { area / page.beside() };
+            strips[k].push(i);
+        }
+        let shapes = |strip: &[usize]| strip.iter().map(|&i| all.shapes[i]).collect::<Vec<_>>();
+        let middle = shapes(&strips[0]);
+        let line = line / hole.w;
+        let rows = even_rows(&middle, 1.0 / line);
+        if rows.len() <= 2 * LINES {
+            return Ring::of_a_few(all, page, area);
+        }
+        let mut ring = Ring { places: vec![Default::default(); all.shapes.len()], long: [0.0; 2], steps: rows.len() - 2 * LINES, full: true };
+        for (row, to) in rows.iter().enumerate() {
+            let from = if row == 0 { 0 } else { rows[row - 1] };
+            let wide: f32 = middle[from..*to].iter().sum();
+            let mut x = 0.0;
+            for i in from..*to {
+                let w = middle[i] / wide;
+                ring.places[strips[0][i]] = (ABOVE, Place { x, y: row as f32 * line, w, h: line });
+                x += w;
+            }
+        }
+        for (k, side) in [LEFT, RIGHT].into_iter().enumerate() {
+            sides[k].set(&shapes(&strips[side]));
+            let w = page.beside();
+            let found = wall(&mut sides[k], (0, strips[side].len()), w, area, &[]);
+            ring.long[k] = found.height / w;
+            for (&i, p) in strips[side].iter().zip(&found.places) {
+                ring.places[i] = (side, Place { x: p.x / w, y: p.y / w, w: p.w / w, h: p.h / w });
+            }
+        }
+        ring
+    }
+
+    fn of_a_few(all: &mut Rows, page: Frame, area: f32) -> Ring {
+        let mut ring = Ring { full: true, ..Default::default() };
         let bands = page.bands();
-        let area = bands.iter().map(|b| b.w * b.h).sum::<f32>() / COMFORT;
-        let mut ring = Ring { places: Vec::new(), full: true };
+        // (Those left over when all bands are full go into the last one too.)
         for (k, b) in bands.iter().enumerate() {
-            let (places, full) = band(all, first + ring.places.len(), b.w, b.h, area);
+            let (first, left) = (ring.places.len(), all.shapes.len() - ring.places.len());
+            let (mut places, full) = band(all, first, b.w, b.h, area);
+            if k == BELOW && places.len() < left {
+                let row: f32 = all.shapes[first..].iter().sum();
+                let mut x = 0.0;
+                places = all.shapes[first..].iter().map(|s| { let w = b.w * s / row; x += w; Place { x: x - w, y: 0.0, w, h: b.h } }).collect();
+            }
             ring.full &= full;
-            ring.places.extend(places.into_iter().map(|p| {
-                let (x, y, w, h) = (p.x / b.w, p.y / b.h, p.w / b.w, p.h / b.h);
-                // (Below it goes to the left, and at the left up.)
-                (k, Place { x: if k == 2 { 1.0 - x - w } else { x }, y: if k == 3 { 1.0 - y - h } else { y }, w, h })
-            }));
+            ring.places.extend(places.into_iter().map(|p| (k, Place { x: p.x / b.w, y: p.y / b.h, w: p.w / b.w, h: p.h / b.h })));
         }
         ring
     }
@@ -351,30 +446,69 @@ impl Ring {
         self.full
     }
 
-    pub fn len(&self) -> usize {
-        self.places.len()
+    pub fn steps(&self) -> usize {
+        self.steps
     }
 
-    /// For each its band (0 above, then clockwise), and where it is on the page.
-    pub fn places(&self, frame: &Frame) -> impl Iterator<Item = (usize, Place)> {
-        let bands = frame.bands();
-        self.places.iter().map(move |(k, p)| (*k, Place { x: bands[*k].x + p.x * bands[*k].w, y: bands[*k].y + p.y * bands[*k].h, w: p.w * bands[*k].w, h: p.h * bands[*k].h }))
+    /// For each picture where it is on the page, `at` rows on: many are above it or below it.
+    pub fn spots(&self, frame: &Frame, at: f32) -> impl Iterator<Item = Spot> {
+        let (bands, bounds, hole, row) = (frame.bands(), frame.bounds(), frame.hole(), frame.row());
+        let along = [0, 1].map(|k| self.along(k, frame)).map(|a| if a > 0.0 { a * at / self.steps.max(1) as f32 } else { a * 0.5 });
+        self.places.iter().map(move |&(k, p)| {
+            let b = bands[k];
+            if self.steps == 0 {
+                return Spot { band: k, place: Place { x: b.x + p.x * b.w, y: b.y + p.y * b.h, w: p.w * b.w, h: p.h * b.h }, parted: false };
+            }
+            let place = Place { x: b.x + p.x * b.w, y: bounds.y + p.y * b.w, w: p.w * b.w, h: p.h * b.w };
+            if k != ABOVE {
+                return Spot { band: k, place: Place { y: place.y - along[k - LEFT], ..place }, parted: false };
+            }
+            let y = place.y - at * row;
+            // (A hair past its end is not past it.)
+            let (below, parted) = (y > hole.y - 0.01, y + place.h > hole.y + 0.01);
+            Spot { band: if below { BELOW } else { ABOVE }, place: Place { y: if below { y + hole.h } else { y }, ..place }, parted: parted && !below }
+        })
     }
 
-    /// Which picture is the first of the last ring: that one is full, and ends with the last picture.
-    pub fn last(all: &mut Rows, page: Frame) -> usize {
-        let (pictures, count) = (all.shapes.len(), Ring::new(all, 0, page).len());
-        if count >= pictures {
-            return 0;
-        }
-        let from = pictures.saturating_sub(count + count / 2);
-        let mut ends = |from: &usize| {
-            let ring = Ring::new(all, *from, page);
-            (from + ring.len() == pictures).then_some(ring.full)
+    /// How far a side goes in all. (Less than 0: it is shorter than the ring is high, and stays in the middle.)
+    fn along(&self, k: usize, frame: &Frame) -> f32 {
+        self.long[k] * frame.beside() - frame.bounds().h
+    }
+
+    /// How many rows on picture `i` is best seen.
+    pub fn best(&self, i: usize, frame: &Frame) -> usize {
+        let Some(&(k, p)) = self.places.get(i).filter(|_| self.steps > 0) else { return 0 };
+        let to = if k == ABOVE {
+            p.y / p.h - 1.0
+        } else {
+            ((p.y + p.h * 0.5) * frame.beside() - frame.bounds().h * 0.5) / self.along(k - LEFT, frame).max(1.0) * self.steps as f32
         };
-        let ends: Vec<(usize, bool)> = (from..pictures).filter_map(|from| Some((from, ends(&from)?))).take(6).collect();
-        ends.iter().find(|e| e.1).or(ends.first()).map_or(0, |e| e.0)
+        (to.round().max(0.0) as usize).min(self.steps)
     }
+}
+
+/// Rows of the same height, `wide` times as wide as high: where each ends. Every row is filled: its pictures are cropped a bit, as little as can be.
+fn even_rows(shapes: &[f32], wide: f32) -> Vec<usize> {
+    const MOST: usize = 14;
+    // (For the first so many: the least cost, and where the last row begins then.)
+    let mut best = vec![(0.0f32, 0usize)];
+    for to in 1..=shapes.len() {
+        let mut sum = 0.0;
+        let row = (to.saturating_sub(MOST)..to).rev().map(|from| {
+            sum += shapes[from];
+            (best[from].0 + (sum / wide).ln().powi(2), from)
+        });
+        let least = row.min_by(|a, b| a.0.total_cmp(&b.0)).unwrap_or_default();
+        best.push(least);
+    }
+    let mut ends = Vec::new();
+    let mut to = shapes.len();
+    while to > 0 {
+        ends.push(to);
+        to = best[to].1;
+    }
+    ends.reverse();
+    ends
 }
 
 /// The first of these pictures (from `first` on) in a band of this size, each of about this area, filling it: a bit too high or too low (they
@@ -464,49 +598,97 @@ mod tests {
         assert!(sides[..sides.len() - 1].iter().all(|s| (s.1 - 1372.0).abs() < 0.1), "{sides:?}");
     }
 
+    fn ring(shapes: &[f32], frame: Frame) -> Ring {
+        Ring::new(&mut Rows::of(shapes), &mut Default::default(), frame)
+    }
+
+    fn overlap(p: &Place, q: &Place) -> bool {
+        (p.x - q.x - q.w).max(q.x - p.x - p.w).max(p.y - q.y - q.h).max(q.y - p.y - p.h) < -0.1
+    }
+
     #[test]
     fn a_ring_fills_its_even_sides_and_only_those() {
         for page in [(1188.0, 940.0), (1700.0, 1340.0), (820.0, 900.0)] {
-            let shapes = shapes(200);
-            let frame = Frame::new(page, 14.0);
-            for from in 0..60 {
-                let ring = Ring::new(&mut Rows::of(&shapes[from..]), 0, frame);
-                assert!(ring.full && (12..=30).contains(&ring.len()), "{page:?} from {from}: {} pictures", ring.len());
+            for count in [60, 200, 215] {
+                let shapes = shapes(count);
+                let frame = Frame::new(page, 14.0);
+                let ring = ring(&shapes, frame);
+                assert!(ring.full && ring.steps > 2, "{page:?}, {count}: {} steps", ring.steps);
                 for size in [(900.0, 900.0), (2000.0, 1000.0), (500.0, 1000.0)] {
                     let k = frame.zoom(size, 14.0);
                     let frame = frame.around(((size.0 * k) as f32 + 28.0, (size.1 * k) as f32 + 28.0));
                     let (all, hole) = (frame.bounds(), frame.hole());
-                    assert!(all.w < page.0 - 27.9 && all.h < page.1 + 0.1 && (all.w > page.0 - 28.1 || all.h > page.1 - 0.1), "{all:?} is as large as there is room");
-                    let places: Vec<Place> = ring.places(&frame).map(|p| p.1).collect();
-                    let covered: f32 = places.iter().map(|p| p.w * p.h).sum();
-                    assert!((covered / (all.w * all.h - hole.w * hole.h) - 1.0).abs() < 0.02, "no gaps");
-                    for (i, p) in places.iter().enumerate() {
-                        let out = p.x + p.w < hole.x + 0.1 || p.x > hole.x + hole.w - 0.1 || p.y + p.h < hole.y + 0.1 || p.y > hole.y + hole.h - 0.1;
-                        assert!(out, "{p:?} is in {hole:?}");
-                        for q in &places[..i] {
-                            let apart = (p.x - q.x - q.w).max(q.x - p.x - p.w).max(p.y - q.y - q.h).max(q.y - p.y - p.h);
-                            assert!(apart > -0.1, "{p:?} is over {q:?}");
+                    let tall = frame.sight().h;
+                    assert!(all.w < page.0 - 27.9 && tall < page.1 + 0.1 && (all.w > page.0 - 28.1 || tall > page.1 - 0.1), "{all:?} is as large as there is room");
+                    // (Also on the way from one row to the next.)
+                    for at in [0.0, 0.3, 1.0, 1.5, ring.steps as f32 - 1.0, ring.steps as f32] {
+                        let seen: Vec<Place> = ring.spots(&frame, at).flat_map(|s| frame.seen(s.place, s.parted)).collect();
+                        assert!((12..=80).contains(&seen.len()), "{page:?} {size:?}: {} pictures", seen.len());
+                        let covered = seen.iter().map(|p| p.w * ((p.y + p.h).min(all.y + all.h) - p.y.max(all.y)).max(0.0)).sum::<f32>() / (all.w * all.h - hole.w * hole.h);
+                        // (At its end a side has the rest of the pictures, not always a whole row.)
+                        assert!(covered < 1.01 && covered > if at < ring.steps as f32 - 1.0 && count > 60 { 0.98 } else { 0.85 }, "{page:?} {count} {size:?} at {at}: {covered} of it is filled");
+                        for (i, p) in seen.iter().enumerate() {
+                            assert!(!overlap(p, &hole) && !seen[..i].iter().any(|q| overlap(p, q)), "{p:?} is over another, or in {hole:?}");
                         }
                     }
                 }
-                let off = |((_, p), s): ((usize, Place), &f32)| (p.w / p.h / s).ln().abs();
-                let worst = ring.places(&frame).zip(&shapes[from..]).map(off).fold(0.0, f32::max);
-                assert!(worst < 0.36, "{page:?} from {from}: {worst} is cropped much");
+                let off = ring.spots(&frame, 0.0).zip(&shapes).map(|(s, shape)| (s.place.w / s.place.h / shape).ln().abs());
+                let worst = off.fold(0.0, f32::max);
+                assert!(worst < 0.5, "{page:?} {count}: {worst} is cropped much");
             }
         }
     }
 
     #[test]
-    fn a_ring_of_a_few_is_as_full_as_it_gets_and_the_last_one_ends_with_the_last() {
-        let frame = Frame::new((1188.0, 940.0), 14.0);
-        for count in [1, 2, 5, 9, 30, 70, 200] {
-            let shapes = shapes(count);
-            let from = Ring::last(&mut Rows::of(&shapes), frame);
-            let ring = Ring::new(&mut Rows::of(&shapes[from..]), 0, frame);
-            assert_eq!(from + ring.len(), count, "of {count}");
-            assert!(count < 30 || ring.full, "of {count}");
-            assert!(ring.places(&frame).all(|(_, p)| p.w > 40.0 && p.h > 40.0), "of {count}");
+    fn in_a_ring_pictures_only_go_straight_up_and_rows_rest_whole() {
+        let frame = Frame::new((1700.0, 1340.0), 14.0);
+        let (ring, hole) = (ring(&shapes(200), frame), frame.hole());
+        let mut was: Vec<Spot> = ring.spots(&frame, 0.0).collect();
+        for step in 1..=ring.steps * 10 {
+            let now: Vec<Spot> = ring.spots(&frame, step as f32 * 0.1).collect();
+            for (a, b) in was.iter().zip(&now) {
+                let up = a.place.y - b.place.y - if a.band == BELOW && b.band == ABOVE { hole.h } else { 0.0 };
+                assert!(a.place.x == b.place.x && up > 0.0 && up < 0.2 * frame.row(), "from {a:?} to {b:?}");
+            }
+            if step % 10 == 0 {
+                assert!(now.iter().all(|s| !s.parted), "at {step}");
+                let whole = now.iter().filter(|s| (s.place.y + s.place.h - hole.y).abs() < 0.1 || (s.place.y - hole.y - hole.h).abs() < 0.1).count();
+                assert!(whole >= 4, "a row ends above the picture shown and one begins below it");
+            }
+            was = now;
         }
+    }
+
+    #[test]
+    fn a_ring_of_a_few_stands_still_and_every_picture_of_many_can_be_reached() {
+        let frame = Frame::new((1188.0, 940.0), 14.0);
+        for count in [1, 2, 5, 9, 16, 22, 30, 70, 200] {
+            let ring = ring(&shapes(count), frame);
+            assert_eq!(ring.places.len(), count);
+            assert!(count > 16 || ring.steps == 0, "of {count}");
+            assert!(count < 70 || ring.steps > 0 && ring.full, "of {count}");
+            for i in 0..count {
+                let spot = ring.spots(&frame, ring.best(i, &frame) as f32).nth(i).unwrap();
+                assert!(spot.place.w > 30.0 && spot.place.h > 30.0, "{i} of {count}: {spot:?}");
+                let seen: f32 = frame.seen(spot.place, spot.parted).map(|p| p.h).sum();
+                assert!(seen > 0.6 * spot.place.h, "{i} of {count}: {seen} of {spot:?}");
+                // (Of many, each is whole in the ring, where nothing fades, at one of the places it comes to rest at.)
+                let all = frame.bounds();
+                let whole = |at: usize| {
+                    let p = ring.spots(&frame, at as f32).nth(i).unwrap().place;
+                    p.y > all.y - 1.0 && p.y + p.h < all.y + all.h + 1.0
+                };
+                assert!((0..=ring.steps).any(whole), "{i} of {count} is never seen whole");
+            }
+        }
+    }
+
+    #[test]
+    fn pictures_next_to_each_other_in_the_list_are_near_each_other_in_the_ring() {
+        let frame = Frame::new((1700.0, 1340.0), 14.0);
+        let ring = ring(&shapes(400), frame);
+        let far = (1..400).map(|i| ring.best(i, &frame).abs_diff(ring.best(i - 1, &frame))).max().unwrap();
+        assert!(far <= 6, "{far} rows apart, of {}", ring.steps);
     }
 
     #[test]

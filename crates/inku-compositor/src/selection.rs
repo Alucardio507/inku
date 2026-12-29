@@ -159,8 +159,8 @@ pub struct Overlay {
     /// Screen (logical px) -> canvas.
     pub to_canvas: Affine,
     pub canvas: (f32, f32),
-    /// Screen (logical px) -> the mask's space, and the mask's extent there: the canvas itself
-    /// (= `to_canvas`, `canvas`), or while a transform floats, the picked-up area, carried
+    /// Screen (logical px) -> the mask's space, and the mask's extent there: the selection's
+    /// bounds on the canvas, or while a transform floats, the picked-up area, carried
     /// along by the box. (`Coverage::All` is this whole extent.)
     pub to_mask: Affine,
     pub mask_extent: (f32, f32),

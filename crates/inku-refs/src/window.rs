@@ -9,17 +9,35 @@ use gtk4 as gtk;
 use gtk::{gdk, gio, glib, prelude::*};
 use inku_doc::LayerStack;
 use inku_settings as settings;
+use inku_diag::perf;
 use inku_ui::icon::{self, Icon};
+use inku_ui::kept::Kept;
+use inku_ui::perf_hud::{Line, PerfHud};
+use inku_ui::window::{FolderButton, NARROW};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-/// In a window narrower than this the title bar has room for less.
-const NARROW: i32 = 760;
 
 #[cfg(test)]
 #[path = "trial.rs"]
 mod trial;
+
+/// Bytes of whole pictures kept, about: some large photos, many drawings.
+const WHOLE: usize = 640 << 20;
+/// Pictures read whole at once. (Flipping through a folder passes many: those passed are not read.)
+const READERS: usize = 3;
+
+/// A picture read whole, or being read.
+struct Whole {
+    entry: Entry,
+    /// Which reading this is, whatever the file is called by its end.
+    turn: u64,
+    /// Its file got another name since the reading began: that may have failed for it.
+    renamed: bool,
+    /// None: still being read.
+    read: Option<Result<Picture, String>>,
+}
 
 struct App {
     window: gtk::ApplicationWindow,
@@ -33,13 +51,16 @@ struct App {
     /// The chosen picture is marked as drawn.
     drawn: gtk::ToggleButton,
     /// The folder's name.
-    called: gtk::Label,
-    /// How many are drawn, in words and as a bar; pressed, those are left out of the list.
-    hide_drawn: gtk::ToggleButton,
+    called: FolderButton,
+    /// How many are drawn, in words and as a bar; those are left out of the list, unless it is pressed.
+    show_drawn: gtk::ToggleButton,
     count: gtk::Label,
     progress: gtk::ProgressBar,
     /// The living background (not there where inku has none).
     living: gtk::ToggleButton,
+    /// What the frames cost: said nowhere, in the title or on the overlay, the next of them with each press.
+    pace: gtk::Button,
+    hud: Rc<PerfHud>,
     /// How the pictures are looked at: only the values, mirrored, the list around the picture or under it.
     values: gtk::ToggleButton,
     mirror: gtk::ToggleButton,
@@ -53,8 +74,9 @@ struct App {
     marking: Cell<bool>,
     folder: RefCell<Option<PathBuf>>,
     monitor: RefCell<Option<gio::FileMonitor>>,
-    /// The picture chosen and its neighbours, read whole (None: still being read).
-    whole: RefCell<Vec<(Entry, Option<Result<Picture, String>>)>>,
+    /// The chosen picture, those that may be next, and those looked at last, which are at the end; and how many readings there were.
+    whole: RefCell<Vec<Whole>>,
+    readings: Cell<u64>,
     /// What the view shows.
     on_view: RefCell<Option<Entry>>,
     /// Counts the listings asked for: an older one that ends later is dropped.
@@ -81,25 +103,27 @@ fn build_app(app: &gtk::Application, folder: Option<PathBuf>) -> Rc<App> {
     let picture = gtk::Overlay::builder().child(&view).build();
     picture.add_overlay(&message);
 
-    let drawn = gtk::ToggleButton::builder().icon_name("object-select-symbolic").focus_on_click(false).css_classes(["drawn"]).build();
-    view.set_badge(&drawn);
+    let drawn = gtk::ToggleButton::builder().child(&Icon::new(icon::CHECK)).focus_on_click(false).css_classes(["drawn"]).build();
+    view.set_badge(&Kept::new(&drawn, std::time::Duration::ZERO));
     let row = |children: [&gtk::Widget; 2]| {
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         children.into_iter().for_each(|c| row.append(c));
         row
     };
-    let called = gtk::Label::builder().label("Open folder").ellipsize(gtk::pango::EllipsizeMode::End).max_width_chars(28).build();
-    let open = gtk::Button::builder().child(&row([Icon::new(icon::FOLDER).upcast_ref(), called.upcast_ref()])).focus_on_click(false).css_classes(["tool", "folder"]).build();
+    let called = FolderButton::new("Open folder");
+    let open = called.button.clone();
     let (count, progress) = (gtk::Label::new(None), gtk::ProgressBar::builder().valign(gtk::Align::Center).build());
-    let hide_drawn = gtk::ToggleButton::builder().child(&row([progress.upcast_ref(), count.upcast_ref()])).focus_on_click(false).visible(false).css_classes(["tool"]).build();
-    let start = row([open.upcast_ref(), hide_drawn.upcast_ref()]);
-    let tool = |shape| gtk::ToggleButton::builder().child(&Icon::new(shape)).focus_on_click(false).css_classes(["tool"]).build();
+    let show_drawn = gtk::ToggleButton::builder().child(&row([progress.upcast_ref(), count.upcast_ref()])).focus_on_click(false).visible(false).css_classes(["tool"]).build();
+    let start = row([open.upcast_ref(), show_drawn.upcast_ref()]);
+    let tool = |shape| gtk::ToggleButton::builder().child(&Icon::edged(shape)).focus_on_click(false).css_classes(["tool"]).build();
     let living = tool(icon::LIVING);
     living.set_visible(settings::living_backdrop());
+    let pace = gtk::Button::builder().child(&Icon::edged(icon::PACE)).focus_on_click(false).visible(perf::enabled()).css_classes(["tool"]).build();
     let (values, mirror, around, under) = (tool(icon::VALUES), tool(icon::MIRROR), tool(icon::AROUND), tool(icon::UNDER));
     around.set_group(Some(&under));
     under.set_active(true);
     let end = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    end.append(&pace);
     end.append(&living);
     end.append(&values);
     end.append(&mirror);
@@ -113,6 +137,8 @@ fn build_app(app: &gtk::Application, folder: Option<PathBuf>) -> Rc<App> {
     let title_bar = inku_ui::window::title_bar(&title, Some(start.upcast_ref()), Some(end.upcast_ref()));
     title.set_ellipsize(gtk::pango::EllipsizeMode::Middle); // (a long name is cut, not what comes after it)
     picture.add_overlay(&title_bar);
+    let hud = PerfHud::new(view.frames(), vec![Line::new("List", glib::clone!(#[weak(rename_to = wall)] view.wall(), #[upgrade_or] None, move |_| Some(wall.costs())))]);
+    picture.add_overlay(&hud.widget);
 
     let wall = view.wall().clone();
     let window = gtk::ApplicationWindow::builder().application(app).default_width(1300).default_height(1000).child(&picture).build();
@@ -127,10 +153,12 @@ fn build_app(app: &gtk::Application, folder: Option<PathBuf>) -> Rc<App> {
         hint: RefCell::default(),
         drawn,
         called,
-        hide_drawn,
+        show_drawn,
         count,
         progress,
         living,
+        pace,
+        hud,
         values,
         mirror,
         around,
@@ -141,6 +169,7 @@ fn build_app(app: &gtk::Application, folder: Option<PathBuf>) -> Rc<App> {
         folder: RefCell::default(),
         monitor: RefCell::default(),
         whole: RefCell::default(),
+        readings: Cell::default(),
         on_view: RefCell::default(),
         listing: Cell::default(),
         listed: Cell::default(),
@@ -157,9 +186,10 @@ fn build_app(app: &gtk::Application, folder: Option<PathBuf>) -> Rc<App> {
     app.view.connect_hover(glib::clone!(#[weak] app, move |name| app.say_what(name)));
     let said = [
         (open.upcast_ref::<gtk::Widget>(), "Open a folder  ·  Ctrl+O"),
-        (app.hide_drawn.upcast_ref(), "Leave out the drawn ones, or not  ·  Ctrl+D"),
+        (app.show_drawn.upcast_ref(), "Show the drawn ones too, or not  ·  Ctrl+D"),
         (app.drawn.upcast_ref(), "Drawn, or not  ·  D"),
         (app.living.upcast_ref(), "The living background  ·  B"),
+        (app.pace.upcast_ref(), "Performance: in the title, as a panel, off  ·  P"),
         (app.values.upcast_ref(), "Only the values  ·  hold M"),
         (app.mirror.upcast_ref(), "Mirror  ·  H"),
         (app.around.upcast_ref(), "The others around the picture  ·  L"),
@@ -180,12 +210,17 @@ fn build_app(app: &gtk::Application, folder: Option<PathBuf>) -> Rc<App> {
             app.mark();
         }
     }));
-    app.hide_drawn.connect_toggled(glib::clone!(#[weak] app, move |_| app.fill(None)));
+    app.show_drawn.connect_toggled(glib::clone!(#[weak] app, move |_| app.fill(None)));
     app.living.connect_toggled(glib::clone!(#[weak] app, move |b| {
         settings::set_references_backdrop(b.is_active());
         app.view.set_living(b.is_active());
     }));
     app.living.set_active(settings::living_backdrop() && settings::references_backdrop());
+    app.pace.connect_clicked(glib::clone!(#[weak] app, move |_| app.next_pace()));
+    if perf::enabled() {
+        app.hud.watch(&app.window, glib::clone!(#[weak] app, move || app.show_title()));
+        app.show_pace();
+    }
     // (As with the check: `show_tools` sets them to how it is.)
     app.values.connect_toggled(glib::clone!(#[weak] app, move |_| app.hold_values(false)));
     app.mirror.connect_toggled(glib::clone!(#[weak] app, move |b| {
@@ -196,6 +231,12 @@ fn build_app(app: &gtk::Application, folder: Option<PathBuf>) -> Rc<App> {
     app.around.connect_toggled(glib::clone!(#[weak] app, move |b| {
         if b.is_active() != app.view.is_around() {
             app.put_around(b.is_active());
+        }
+    }));
+    app.wall.connect_aimed(glib::clone!(#[weak] app, move |entry| {
+        // (One at a time, and never beside the chosen one.)
+        if app.whole.borrow().iter().all(|w| w.read.is_some()) {
+            app.read(&entry);
         }
     }));
     app.wall.connect_chosen(glib::clone!(#[weak] app, move || app.show_chosen()));
@@ -218,13 +259,13 @@ impl App {
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         // (One press = one mirror, one mark, one change of fullscreen, however long.)
-        let [b_held, h_held, d_held, l_held, f11_held] = [(); 5].map(|_| Rc::new(Cell::new(false)));
-        keys.connect_key_pressed(glib::clone!(#[weak(rename_to = app)] self, #[strong] b_held, #[strong] h_held, #[strong] d_held, #[strong] l_held, #[strong] f11_held, #[upgrade_or] glib::Propagation::Proceed, move |_, key, _, mods| {
+        let [b_held, h_held, d_held, l_held, p_held, f11_held] = [(); 6].map(|_| Rc::new(Cell::new(false)));
+        keys.connect_key_pressed(glib::clone!(#[weak(rename_to = app)] self, #[strong] b_held, #[strong] h_held, #[strong] d_held, #[strong] l_held, #[strong] p_held, #[strong] f11_held, #[upgrade_or] glib::Propagation::Proceed, move |_, key, _, mods| {
             let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
             match key.to_lower() {
                 gdk::Key::o if ctrl => app.ask_folder(),
                 gdk::Key::z if ctrl => app.undo_mark(),
-                gdk::Key::d if ctrl && app.hide_drawn.is_sensitive() => app.hide_drawn.set_active(!app.hide_drawn.is_active()),
+                gdk::Key::d if ctrl && app.show_drawn.is_sensitive() => app.show_drawn.set_active(!app.show_drawn.is_active()),
                 gdk::Key::F11 => {
                     if !f11_held.replace(true) {
                         inku_ui::window::toggle_fullscreen(&app.window);
@@ -251,6 +292,11 @@ impl App {
                         app.living.set_active(!app.living.is_active());
                     }
                 }
+                gdk::Key::p if app.pace.is_visible() => {
+                    if !p_held.replace(true) {
+                        app.next_pace();
+                    }
+                }
                 gdk::Key::m => app.hold_values(true),
                 gdk::Key::h => {
                     if !h_held.replace(true) {
@@ -262,12 +308,13 @@ impl App {
             }
             glib::Propagation::Stop
         }));
-        keys.connect_key_released(glib::clone!(#[weak(rename_to = app)] self, #[strong] b_held, #[strong] h_held, #[strong] d_held, #[strong] l_held, #[strong] f11_held, move |_, key, _, _| match key.to_lower() {
+        keys.connect_key_released(glib::clone!(#[weak(rename_to = app)] self, #[strong] b_held, #[strong] h_held, #[strong] d_held, #[strong] l_held, #[strong] p_held, #[strong] f11_held, move |_, key, _, _| match key.to_lower() {
             gdk::Key::m => app.hold_values(false),
             gdk::Key::b => b_held.set(false),
             gdk::Key::h => h_held.set(false),
             gdk::Key::d => d_held.set(false),
             gdk::Key::l => l_held.set(false),
+            gdk::Key::p => p_held.set(false),
             gdk::Key::F11 => f11_held.set(false),
             _ => {}
         }));
@@ -280,8 +327,29 @@ impl App {
             h_held.set(false);
             d_held.set(false);
             l_held.set(false);
+            p_held.set(false);
             f11_held.set(false);
         }));
+    }
+
+    /// Off, in the title, as the overlay, and off again.
+    fn next_pace(&self) {
+        inku_diag::actions::did("show the performance in the title, as a panel, or not");
+        let (title, panel) = (settings::references_performance_in_title(), settings::references_performance_overlay());
+        settings::set_references_performance_in_title(!title && !panel);
+        settings::set_references_performance_overlay(title);
+        self.show_pace();
+        self.show_title();
+    }
+
+    fn show_pace(&self) {
+        let (title, panel) = (settings::references_performance_in_title(), settings::references_performance_overlay());
+        self.hud.show(title, panel);
+        if title || panel {
+            self.pace.add_css_class("on");
+        } else {
+            self.pace.remove_css_class("on");
+        }
     }
 
     fn put_around(&self, around: bool) {
@@ -313,12 +381,12 @@ impl App {
         inku_diag::actions::did("open a folder of references");
         *self.monitor.borrow_mut() = folder::watch(&folder, glib::clone!(#[weak(rename_to = app)] self, move || app.list()));
         settings::set_references_folder(std::path::absolute(&folder).ok().as_deref());
-        self.called.set_label(&folder.canonicalize().ok().as_deref().unwrap_or(&folder).file_name().map_or("/".into(), |n| n.to_string_lossy()));
+        self.called.show(folder.canonicalize().as_deref().unwrap_or(&folder));
         *self.folder.borrow_mut() = Some(folder);
         self.listed.set(false);
         self.marks.borrow_mut().clear();
         self.all.borrow_mut().clear();
-        self.hide_drawn.set_active(false);
+        self.show_drawn.set_active(false);
         self.fill(None);
         self.list();
     }
@@ -344,17 +412,17 @@ impl App {
         }));
     }
 
-    /// Put the pictures to show on the wall: all, or those not drawn yet.
+    /// Put the pictures to show on the wall: those not drawn yet, or all.
     fn fill(self: &Rc<Self>, choose: Option<&Path>) {
         let (drawn, all) = (self.all.borrow().iter().filter(|e| e.is_drawn()).count(), self.all.borrow().len());
         if drawn == 0 {
-            self.hide_drawn.set_active(false); // (not left on with nothing to say so)
+            self.show_drawn.set_active(false); // (not left on with nothing to say so)
         }
-        let hide = self.hide_drawn.is_active();
+        let hide = !self.show_drawn.is_active() && drawn > 0;
         self.count.set_label(&format!("{drawn} of {all} drawn{}", if hide { ", left out" } else { "" }));
         self.progress.set_fraction(drawn as f64 / all.max(1) as f64);
-        self.hide_drawn.set_visible(all > 0);
-        self.hide_drawn.set_sensitive(drawn > 0);
+        self.show_drawn.set_visible(all > 0);
+        self.show_drawn.set_sensitive(drawn > 0);
         let shown = self.all.borrow().iter().filter(|e| !(hide && e.is_drawn())).cloned().collect();
         self.wall.set(shown, choose);
         self.show_chosen();
@@ -401,7 +469,8 @@ impl App {
             };
             // It is the same picture: what was read of it stays.
             app.all.borrow_mut().iter_mut().filter(|e| **e == entry).for_each(|e| *e = now.clone());
-            app.whole.borrow_mut().iter_mut().filter(|(e, _)| *e == entry).for_each(|(e, _)| *e = now.clone());
+            app.whole.borrow_mut().retain(|w| w.entry != entry || !matches!(w.read, Some(Err(_)))); // (it may have failed for just that)
+            app.whole.borrow_mut().iter_mut().filter(|w| w.entry == entry).for_each(|w| (w.entry, w.renamed) = (now.clone(), true));
             app.on_view.borrow_mut().iter_mut().filter(|e| **e == entry).for_each(|e| *e = now.clone());
             app.marks.borrow_mut().iter_mut().filter(|e| **e == entry).for_each(|e| *e = now.clone());
             app.view.notice(match (undo, now.is_drawn()) {
@@ -436,30 +505,73 @@ impl App {
                 _ => "Every picture here is drawn",
             });
         };
-        let wanted: Vec<Entry> = [Some(at), at.checked_add(1), at.checked_sub(1)].into_iter().flatten().filter_map(|at| self.wall.entry(at)).collect();
-        self.whole.borrow_mut().retain(|(e, _)| wanted.contains(e));
-        for entry in &wanted {
-            self.read(entry);
-        }
-        self.show_whole(&wanted[0]);
+        let Some(chosen) = chosen else { return };
+        self.read(&chosen);
+        self.show_whole(&chosen);
+        self.read_beside(at);
     }
 
-    /// Read a picture whole, unless that was done or is under way.
-    fn read(self: &Rc<Self>, entry: &Entry) {
-        if self.whole.borrow().iter().any(|(e, _)| e == entry) {
-            return;
+    /// Once the chosen picture is there, read the ones before and after it. Let go of the ones looked at longest ago, if they are many.
+    fn read_beside(self: &Rc<Self>, at: usize) {
+        let beside: Vec<Entry> = [Some(at), at.checked_add(1), at.checked_sub(1)].into_iter().flatten().filter_map(|at| self.wall.entry(at)).collect();
+        if self.on_view.borrow().as_ref() == self.wall.entry(at).as_ref() {
+            beside.iter().for_each(|entry| self.read(entry));
         }
-        self.whole.borrow_mut().push((entry.clone(), None));
-        let entry = entry.clone();
+        let mut whole = self.whole.borrow_mut();
+        let bytes = |read: &Option<Result<Picture, String>>| match read {
+            Some(Ok(p)) => p.borrow().width() as usize * p.borrow().height() as usize * 4,
+            _ => 0,
+        };
+        let mut kept: usize = whole.iter().map(|w| bytes(&w.read)).sum();
+        let mut gone = Vec::new();
+        whole.retain_mut(|Whole { entry, read, .. }| {
+            let stays = kept <= WHOLE || read.is_none() || beside.contains(entry);
+            if !stays {
+                kept -= bytes(read);
+                gone.extend(read.take().and_then(Result::ok).and_then(Rc::into_inner));
+            }
+            stays
+        });
+        if !gone.is_empty() {
+            gio::spawn_blocking(move || drop(gone)); // (a large one takes a while)
+        }
+    }
+
+    /// Read a picture whole, unless that was done or is under way, or enough are (the chosen one has its turn after them).
+    fn read(self: &Rc<Self>, entry: &Entry) {
+        {
+            let mut whole = self.whole.borrow_mut();
+            if let Some(there) = whole.iter().position(|w| w.entry == *entry) {
+                let there = whole.remove(there);
+                return whole.push(there);
+            }
+            if whole.iter().filter(|w| w.read.is_none()).count() >= READERS {
+                return;
+            }
+        }
+        let turn = self.readings.get() + 1;
+        self.readings.set(turn);
+        self.whole.borrow_mut().push(Whole { entry: entry.clone(), turn, renamed: false, read: None });
+        let path = entry.path.clone();
         glib::spawn_future_local(glib::clone!(#[weak(rename_to = app)] self, async move {
-            let path = entry.path.clone();
             let read = gio::spawn_blocking(move || inku_picture::load_drawing(&path, &Default::default()).map(|l| LayerStack::from_data(l.data))).await;
             let read = read.unwrap_or_else(|_| Err("the reader failed".into())).map(|p| Rc::new(RefCell::new(p)));
-            // (Not there any more: the user has moved on.)
-            let Some(()) = app.whole.borrow_mut().iter_mut().find(|(e, _)| *e == entry).map(|(_, slot)| *slot = Some(read)) else { return };
-            if app.wall.chosen().as_ref() == Some(&entry) {
-                app.show_whole(&entry);
+            {
+                let mut whole = app.whole.borrow_mut();
+                // (Not there any more: the folder is another.)
+                let Some(at) = whole.iter().position(|w| w.turn == turn) else { return };
+                if read.is_err() && whole[at].renamed {
+                    whole.remove(at); // (once more, if it is still wanted)
+                } else {
+                    whole[at].read = Some(read);
+                }
             }
+            let (Some(chosen), Some(at)) = (app.wall.chosen(), app.wall.at()) else { return };
+            app.read(&chosen);
+            if app.whole.borrow().iter().any(|w| w.turn == turn && w.entry == chosen) {
+                app.show_whole(&chosen);
+            }
+            app.read_beside(at);
         }));
     }
 
@@ -468,7 +580,7 @@ impl App {
         if self.on_view.borrow().as_ref() == Some(entry) {
             return;
         }
-        let read = self.whole.borrow().iter().find(|(e, _)| e == entry).and_then(|(_, read)| read.clone());
+        let read = self.whole.borrow().iter().find(|w| w.entry == *entry).and_then(|w| w.read.clone());
         match read {
             None => {}
             Some(Ok(picture)) => {
@@ -502,7 +614,7 @@ impl App {
         self.mirror.set_active(self.view.mirrored());
         if self.view.is_around() { &self.around } else { &self.under }.set_active(true);
         let room = self.view.width() >= NARROW;
-        self.called.set_visible(room || self.folder.borrow().is_none());
+        self.called.fit(self.view.width());
         self.progress.set_visible(room);
     }
 
@@ -514,7 +626,11 @@ impl App {
             _ => ("References".into(), String::new(), "References".into()),
         };
         let (name, view) = self.hint.borrow().clone().map_or((name, view), |hint| (hint, String::new()));
-        let title = if view.is_empty() { name } else { format!("{name}  ·  {view}") };
+        let mut title = if view.is_empty() { name } else { format!("{name}  ·  {view}") };
+        let costs = self.hud.title();
+        if !costs.is_empty() {
+            title = format!("{title}  ·  {costs}");
+        }
         if self.title.label() != title {
             self.title.set_label(&title);
         }

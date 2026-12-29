@@ -662,7 +662,7 @@ impl Log {
 
     fn sample_memory(&mut self) {
         if let Some(rss) = crate::perf::rss_bytes() {
-            self.peak_rss = self.peak_rss.max(rss);
+            self.peak_rss = crate::perf::peak_rss_bytes().unwrap_or(rss).max(self.peak_rss);
             if rss >= self.peak_context_rss + GB / 2 {
                 self.peak_context_rss = rss;
                 self.peak_context = self.context_with_memory();

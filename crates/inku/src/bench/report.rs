@@ -378,6 +378,7 @@ impl Run {
         for (metric, v) in counters {
             res.add(name, run, metric, v);
         }
+        let monkey = matches!(sc.action, Action::Monkey(_)).then(|| self.monkey.finish(canvas));
         // Every thread's CPU over the scenario (the workers' too, which the frame times miss).
         if let (Some(before), Some(now)) = (self.cpu_before, process_cpu_ms()) {
             res.add(name, run, "proc_cpu_ms", now - before);
@@ -439,6 +440,13 @@ impl Run {
         }
         if wrong > 0 || mismatched > 0 {
             self.fail(name, run, &format!("{wrong} wrong frame tiles, {mismatched} stroke pixels differ"));
+        }
+        if let Some((said, fault)) = monkey {
+            self.report.push_str(&said);
+            self.brief.push_str(&said);
+            if let Some(fault) = fault {
+                self.fail(name, run, &fault);
+            }
         }
         self.dump_frames(name, run);
     }

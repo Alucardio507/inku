@@ -9,28 +9,11 @@ button.drawn {
     background-color: @inku_ground;
     color: alpha(@inku_text, 0.90);
     box-shadow: 0 4px 14px alpha(black, 0.35);
-    -gtk-icon-size: 18px;
 }
 button.drawn:hover { color: @inku_good; border-color: @inku_good; background-color: @inku_ground; }
 button.drawn:checked { color: @inku_ground; background-color: @inku_good; }
 .message { color: @inku_dim; }
-/* In the see-through title bar: a halo as the title's instead of a ground. */
-.ink-winbar button.tool {
-    min-width: 26px;
-    min-height: 26px;
-    padding: 0;
-    border: none;
-    border-radius: 7px;
-    background-color: transparent;
-    color: @inku_text;
-    font-size: 12px;
-    text-shadow: 0 0 2px @inku_ground, 0 0 3px @inku_ground, 0 0 5px @inku_ground;
-}
-.ink-winbar button.tool:checked { background-color: alpha(@inku_text, 0.16); }
-.ink-winbar button.tool:hover { background-color: alpha(@inku_text, 0.24); }
-.ink-winbar button.tool label { opacity: 1; color: @inku_text; }
-.ink-winbar button.tool > box { margin: 0 7px; }
-.ink-winbar button.folder label { font-weight: 600; }
+/* How much is drawn, in the title bar. */
 .ink-winbar progressbar > trough, .ink-winbar progressbar > trough > progress {
     min-width: 0;
     min-height: 4px;

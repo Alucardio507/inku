@@ -45,8 +45,16 @@ pub(super) fn build_panel(canvas: &InkCanvas) -> Widgets {
     size_stack.set_halign(gtk::Align::Center);
     opacity_stack.set_halign(gtk::Align::Center);
 
-    let tool = gtk::Button::with_label("Brush");
-    tool.add_css_class("dock-tool");
+    // The icon over its word: the dock is narrow.
+    let dock_button = |shape, text: &str| {
+        let (icon, label) = (Icon::new(shape), gtk::Label::new(Some(text)));
+        let both = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        both.set_valign(gtk::Align::Center);
+        both.append(&icon);
+        both.append(&label);
+        (gtk::Button::builder().child(&both).css_classes(["dock-tool"]).build(), icon, label)
+    };
+    let (tool, tool_icon, tool_label) = dock_button(icon::BRUSH, "Brush");
     tool.set_focusable(false);
     tool.set_focus_on_click(false);
     tool.set_tooltip_text(Some("Switch brush / eraser (E) · brush (C) · blend (B) · right-click for brush settings"));
@@ -130,7 +138,7 @@ pub(super) fn build_panel(canvas: &InkCanvas) -> Widgets {
     navigator_preview.set_valign(gtk::Align::Center);
     layers_btn.set_child(Some(&navigator_preview));
     let layer_popover = gtk::Popover::new();
-    layer_popover.set_parent(&layers_btn);
+    inku_ui::window::hang(&layer_popover, &layers_btn);
     layer_popover.set_position(gtk::PositionType::Left);
     layer_popover.set_has_arrow(false);
     // The navigator is a non-modal hover panel. Its lifetime is managed by explicit
@@ -140,11 +148,9 @@ pub(super) fn build_panel(canvas: &InkCanvas) -> Widgets {
     // outside-click dismissal) must not cascade into closing the whole layer navigator.
     layer_popover.set_cascade_popdown(false);
     layer_popover.add_css_class("ink-brush");
-    let layer_title = gtk::Label::new(Some("Layers"));
-    layer_title.set_xalign(0.0);
-    layer_title.add_css_class("brush-title");
-    let layer_add = gtk::Button::with_label("+ Layer");
-    layer_add.set_focusable(false);
+    let (layer_title, title_text) = icon::labelled(icon::LAYERS, "Layers");
+    title_text.add_css_class("brush-title");
+    let (layer_add, _) = icon::button(icon::PLUS, "Layer");
     let layer_head = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     layer_head.append(&layer_title);
     layer_head.append(&layer_add);
@@ -175,14 +181,13 @@ pub(super) fn build_panel(canvas: &InkCanvas) -> Widgets {
 
     // A compact preferences popover is attached to the dock itself. The values live in the
     // shared settings store, not in the widgets, and are written only when a switch changes.
-    let settings_btn = gtk::Button::with_label("Settings");
-    settings_btn.add_css_class("dock-tool");
+    let (settings_btn, ..) = dock_button(icon::SETTINGS, "Settings");
     settings_btn.set_focusable(false);
     settings_btn.set_focus_on_click(false);
     settings_btn.set_tooltip_text(Some("Application settings"));
 
     let settings_popover = gtk::Popover::new();
-    settings_popover.set_parent(&settings_btn);
+    inku_ui::window::hang(&settings_popover, &settings_btn);
     settings_popover.set_position(gtk::PositionType::Left);
     settings_popover.set_has_arrow(false);
     // Keep settings non-modal: canvas input (including middle-button panning) remains live.
@@ -190,9 +195,8 @@ pub(super) fn build_panel(canvas: &InkCanvas) -> Widgets {
     settings_popover.set_autohide(false);
     settings_popover.add_css_class("ink-brush");
 
-    let settings_title = gtk::Label::new(Some("Settings"));
-    settings_title.set_xalign(0.0);
-    settings_title.add_css_class("brush-title");
+    let (settings_title, title_text) = icon::labelled(icon::SETTINGS, "Settings");
+    title_text.add_css_class("brush-title");
     let performance_title = gtk::Switch::new();
     performance_title.set_active(crate::settings::performance_in_title());
     performance_title.set_valign(gtk::Align::Center);
@@ -252,15 +256,6 @@ pub(super) fn build_panel(canvas: &InkCanvas) -> Widgets {
         l.add_css_class("ink-section");
         l
     };
-    let settings_row = |label: &str, control: &gtk::Widget| {
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 16);
-        let text = gtk::Label::new(Some(label));
-        text.set_xalign(0.0);
-        text.set_hexpand(true);
-        row.append(&text);
-        row.append(control);
-        row
-    };
     let settings_body = gtk::Box::new(gtk::Orientation::Vertical, 12);
     settings_body.set_margin_top(12);
     settings_body.set_margin_bottom(12);
@@ -270,8 +265,8 @@ pub(super) fn build_panel(canvas: &InkCanvas) -> Widgets {
     settings_body.add_css_class("ink-settings");
     settings_body.append(&settings_title);
     settings_body.append(&section("New drawings"));
-    settings_body.append(&settings_row("Canvas size", canvas_size.upcast_ref()));
-    settings_body.append(&settings_row("Paper colour", paper.widget().upcast_ref()));
+    settings_body.append(&settings_row(icon::SIZE, "Canvas size", canvas_size.upcast_ref()));
+    settings_body.append(&settings_row(icon::PAPER, "Paper colour", paper.widget().upcast_ref()));
     settings_body.append(&section("Window shape"));
     settings_body.append(&ratio_grid);
     let animate_unfocused = gtk::Switch::new();
@@ -279,18 +274,18 @@ pub(super) fn build_panel(canvas: &InkCanvas) -> Widgets {
     animate_unfocused.set_valign(gtk::Align::Center);
     animate_unfocused.set_tooltip_text(Some("The living background keeps moving, and reacting to sound, while you use another window (it still pauses while inku is minimised)"));
     animate_unfocused.connect_active_notify(|s| crate::settings::set_animate_unfocused(s.is_active()));
-    let animate_row = settings_row("Move when unfocused", animate_unfocused.upcast_ref());
+    let animate_row = settings_row(icon::PLAY, "Move when unfocused", animate_unfocused.upcast_ref());
     living_backdrop.bind_property("active", &animate_row, "sensitive").sync_create().build();
     settings_body.append(&section("App"));
-    settings_body.append(&settings_row("Performance in title", performance_title.upcast_ref()));
-    settings_body.append(&settings_row("Performance overlay", performance_overlay.upcast_ref()));
-    settings_body.append(&settings_row("App version in title", version_title.upcast_ref()));
-    settings_body.append(&settings_row("Living background", living_backdrop.upcast_ref()));
+    settings_body.append(&settings_row(icon::PACE, "Performance in title", performance_title.upcast_ref()));
+    settings_body.append(&settings_row(icon::PACE_PANEL, "Performance overlay", performance_overlay.upcast_ref()));
+    settings_body.append(&settings_row(icon::TAG, "App version in title", version_title.upcast_ref()));
+    settings_body.append(&settings_row(icon::LIVING, "Living background", living_backdrop.upcast_ref()));
     settings_body.append(&sound::rows(&living_backdrop));
     settings_body.append(&animate_row);
-    settings_body.append(&settings_row("Focus on hover", focus_hover.upcast_ref()));
+    settings_body.append(&settings_row(icon::POINTER, "Focus on hover", focus_hover.upcast_ref()));
     settings_body.append(&section("Trouble"));
-    settings_body.append(&settings_row("Diagnostic log", diagnostic_log.upcast_ref()));
+    settings_body.append(&settings_row(icon::LOG, "Diagnostic log", diagnostic_log.upcast_ref()));
     let (report, debug_rows) = debug::rows();
     settings_body.append(&debug_rows);
     // (Scrolls rather than run off a small screen with everything unfolded.)
@@ -307,6 +302,8 @@ pub(super) fn build_panel(canvas: &InkCanvas) -> Widgets {
         size_stack,
         size_entry,
         tool,
+        tool_icon,
+        tool_label,
         color_btn,
         color_redraw: Box::new(color_redraw),
         layers_btn,
@@ -332,6 +329,16 @@ pub(super) fn build_panel(canvas: &InkCanvas) -> Widgets {
         opacity_stack,
         opacity_entry,
     }
+}
+
+/// A setting: its icon and name, and at the right what sets it.
+pub(super) fn settings_row(shape: icon::Shape, label: &str, control: &gtk::Widget) -> gtk::Box {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 16);
+    let (name, _) = icon::labelled(shape, label);
+    name.set_hexpand(true);
+    row.append(&name);
+    row.append(control);
+    row
 }
 
 /// A number shown as a label that becomes a small text field (the second page of the stack)
@@ -820,15 +827,17 @@ impl Inner {
 
         self.ui.size_label.set_text(&shown_size(p.size).to_string());
         self.ui.opacity_label.set_text(&format!("{}%", (p.opacity * 100.0).round() as i64));
-        self.ui.tool.set_label(if p.transform {
-            "Transform"
+        let (shape, name) = if p.transform {
+            (icon::TRANSFORM, "Transform")
         } else if p.picking {
-            "Picker"
+            (icon::PICKER, "Picker")
         } else if p.lasso {
-            "Lasso"
+            (icon::LASSO, "Lasso")
         } else {
-            p.tool.label()
-        });
+            (crate::brushmenu::tool_icon(p.tool), p.tool.label())
+        };
+        self.ui.tool_icon.set_shape(shape);
+        self.ui.tool_label.set_text(name);
         // The sliders always edit the selected drawing tool: with the lasso, picker or transform
         // out they set it up for when it is back (nothing is locked).
         (self.ui.color_redraw)();

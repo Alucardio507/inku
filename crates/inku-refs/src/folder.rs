@@ -24,10 +24,11 @@ impl Entry {
         self.path.file_name().unwrap_or_default().to_string_lossy().into_owned()
     }
 
-    /// Its name as a title: without the file ending and the drawn mark.
+    /// Its name as a title: without the drawn mark.
     pub fn title(&self) -> String {
-        let stem = self.path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-        stem.strip_suffix(DRAWN).filter(|_| self.is_drawn()).map(str::to_owned).unwrap_or(stem)
+        let (name, ending) = (self.name(), self.path.extension().map_or(String::new(), |e| format!(".{}", e.to_string_lossy())));
+        let marked = self.is_drawn().then(|| name.strip_suffix(&ending)?.strip_suffix(DRAWN)).flatten();
+        marked.map(|stem| format!("{stem}{ending}")).unwrap_or(name)
     }
 
     pub fn is_drawn(&self) -> bool {
@@ -140,6 +141,7 @@ mod tests {
             assert_eq!(was, entry.name() == "x_drawn_drawn.png", "{}", entry.name());
             let other = entry.mark(!was).unwrap();
             assert!(!entry.path.exists() && other.path.exists());
+            assert!(entry.name() == "x_drawn_drawn.png" || entry.title() == entry.name() && other.title() == entry.name(), "called the same, with its ending: {}", other.title());
             assert_eq!(list(&dir.0).unwrap().iter().filter(|e| **e == other).count(), 1, "the same picture under another name");
             // (`x_drawn` still ends in the mark: only one is taken off.)
             assert!(other.is_drawn() != was || other.name() == "x_drawn.png");

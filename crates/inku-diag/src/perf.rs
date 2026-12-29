@@ -1,15 +1,14 @@
-//! The performance readout for the title bar: raw per-frame numbers, nothing averaged.
+//! What the app costs, measured: for the title bar and the overlay (`inku_ui::perf_hud`), the log and the benchmark.
 //!
-//! What is shown
-//!   * "fps" is the rate of the last frame alone (1 / the time since the frame before it), so a
-//!     hitch shows up the moment it happens instead of being smeared over a second.
-//!   * "worst" is the longest single frame of the last second (a peak hold, so a hitch stays
-//!     readable for a moment). It is a maximum, not a mean.
-//!   * "draw" is the CPU time of the canvas's last frame (building the scene and uploading
-//!     changed tiles), unsmoothed.
-//!   * Frames are counted when GTK has actually painted one (`FrameClock::after-paint`). An idle
-//!     window paints nothing, so the readout says "idle" rather than pretending.
-//!   * Memory is the resident set of the process (`VmRSS`).
+//!   * A frame is a turn of the window's frame clock in which GTK painted. It lasts until the next one begins; what was worked
+//!     in it belongs to that time (`Frame`), so a slow frame and what made it slow are one entry.
+//!   * "work" is all of a frame on the UI thread, from the clock's first signal to its last (GTK's own layout and drawing of
+//!     the window too); "draw" is the part of it that builds the canvas.
+//!   * "fps" is frames over the time they took, of the last second; "worst" is the longest of them, so a hitch stays
+//!     readable for a moment. An idle window paints nothing, and the readout says "idle" rather than pretending.
+//!   * What the kernel counts (`Used`): time on the processor and the GPU, memory.
+//!   * All in real time, so a processor or GPU that has clocked down makes the same work look longer: compare two builds with
+//!     `scripts/bench.sh`, not by eye.
 //!   * Frames are counted per window (`Frames`, one per canvas): a second window (a second launch
 //!     opens one in the same process) must not interleave its frames with the first's.
 //!
@@ -20,12 +19,11 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// A pause between two frames longer than this is the app resting, not a slow frame.
 const REST_US: i64 = 250_000;
-/// How long the "worst" frame is held.
-const HOLD_US: i64 = 1_000_000;
+const SECOND_US: i64 = 1_000_000;
 /// Frame intervals kept for the overlay's graph and percentiles.
 pub const HISTORY_LEN: usize = 240;
 
@@ -36,26 +34,33 @@ const SLOW_INPUT_US: u64 = 33_000;
 const SLOW_GPU_WAIT_US: u64 = 30_000;
 const SLOW_MIP_US: u64 = 50_000;
 
+/// One frame, in ms: how long until the next began, and in that time the work on the UI thread and the part of it that built the canvas.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct Frame {
+    pub gap: f32,
+    pub work: f32,
+    pub draw: f32,
+}
+
 #[derive(Default)]
 struct Stats {
-    /// When the last frame was painted (microseconds, the frame clock's own timeline).
-    last: Option<i64>,
-    /// Recent frame intervals as (when painted, interval), for the peak hold.
-    gaps: VecDeque<(i64, i64)>,
-    /// CPU time of the canvas's last frame, in milliseconds.
+    /// When the last frame began (microseconds, the clock of `glib::monotonic_time`), and the counters then.
+    last: Option<(i64, Totals)>,
+    /// The turn of the clock under way: when it began, the counters then, and whether GTK painted in it.
+    turn: (i64, Totals),
+    painted: bool,
+    /// The next painting is only for the numbers (`aside`).
+    aside: bool,
+    /// Worked since the last frame began, before this turn; and in this turn.
+    before: Frame,
+    now: Frame,
+    /// The last `HISTORY_LEN` frames, oldest first, with when each was over.
+    history: VecDeque<(i64, Frame)>,
+    /// Frames ever.
+    count: u64,
+    /// CPU time of the canvas's last draw, in milliseconds; when it started and ended (wall clock).
     draw_ms: f64,
-    /// Longest canvas draw since the readout last asked (peak hold for the overlay).
-    draw_peak_ms: f64,
-    /// The last `HISTORY_LEN` frame intervals in milliseconds, oldest first (the graph).
-    history: VecDeque<f32>,
-    /// Canvas CPU draw time of each frame in `history` (ms, the same frames; 0 = not redrawn).
-    draw_history: VecDeque<f32>,
-    /// Canvas draw time since the last painted frame, summed (ms).
-    draw_pending_ms: f32,
-    /// When the canvas's last draw started and ended (wall clock).
     draw_span: Option<(Instant, Instant)>,
-    /// The counters at the last frame: what a slow one did beyond it.
-    at_last: Totals,
 }
 
 /// One window's frames: the title bar readout, the overlay's graph and the benchmark read it.
@@ -68,42 +73,65 @@ pub fn enabled() -> bool {
 }
 
 impl Frames {
-    /// A frame of this window was painted at `now_us` (its frame clock's time).
-    pub fn frame(&self, now_us: i64) {
-        let mut s = self.0.borrow_mut();
-        if let Some(prev) = s.last {
-            let gap = now_us - prev;
-            if gap > 0 && gap < REST_US {
+    /// The window's frame clock begins a turn (`now_us`: the time of `glib::monotonic_time`).
+    pub fn began(&self, now_us: i64) {
+        let s = &mut *self.0.borrow_mut();
+        let done = std::mem::take(&mut s.now);
+        s.before.work += done.work;
+        s.before.draw += done.draw;
+        s.turn = (now_us, if crate::log::enabled() { totals() } else { Totals::default() });
+        s.painted = false;
+    }
+
+    /// In this turn GTK paints.
+    pub fn painted(&self) {
+        self.0.borrow_mut().painted = true;
+    }
+
+    /// The turn is over; it took this long on the UI thread.
+    pub fn ended(&self, work: std::time::Duration) {
+        let s = &mut *self.0.borrow_mut();
+        s.now.work = work.as_secs_f32() * 1e3;
+        if !s.painted {
+            return;
+        }
+        if std::mem::take(&mut s.aside) {
+            (s.last, s.before, s.now) = Default::default();
+            s.history.clear();
+            return;
+        }
+        // The frame before this one is over since this one began.
+        let mut frame = std::mem::take(&mut s.before);
+        if let Some((last, counted)) = s.last.replace(s.turn) {
+            let gap = s.turn.0 - last;
+            if gap >= REST_US {
+                s.history.clear(); // The window rested: the graph starts again instead of drawing a fake spike.
+            } else if gap > 0 {
+                frame.gap = gap as f32 / 1e3;
                 // A hitch inside a stream of frames (the one before was quick too), or a
                 // sustained crawl. A lone slow repaint after a pause is just the app waking up.
-                let after_stream = s.gaps.back().is_some_and(|&(_, g)| g < 2 * SLOW_FRAME_US);
-                if gap >= SLOW_FRAME_US && after_stream {
-                    slow_frame(gap as f64 / 1000.0, s.draw_pending_ms as f64, &s.at_last);
+                let streams = s.history.back().is_some_and(|(_, f)| f.gap < 2e-3 * SLOW_FRAME_US as f32);
+                if gap >= SLOW_FRAME_US && streams {
+                    slow_frame(frame, &counted, &s.turn.1);
                 }
-                s.gaps.push_back((now_us, gap));
-                s.history.push_back(gap as f32 / 1000.0);
-                let draw = s.draw_pending_ms;
-                s.draw_history.push_back(draw);
-                while s.history.len() > HISTORY_LEN {
+                s.history.push_back((s.turn.0, frame));
+                if s.history.len() > HISTORY_LEN {
                     s.history.pop_front();
                 }
-                while s.draw_history.len() > HISTORY_LEN {
-                    s.draw_history.pop_front();
-                }
-            } else if gap >= REST_US {
-                // The window rested: the graph starts again instead of drawing a fake spike.
-                s.history.clear();
-                s.draw_history.clear();
             }
         }
-        s.draw_pending_ms = 0.0;
-        if crate::log::enabled() {
-            s.at_last = totals();
-        }
-        s.last = Some(now_us);
-        while s.gaps.front().is_some_and(|&(t, _)| t < now_us - HOLD_US) {
-            s.gaps.pop_front();
-        }
+        s.count += 1;
+    }
+
+    /// The window rests, and is painted once more only to show these numbers: that is no frame (or a window at rest would be
+    /// told to crawl).
+    pub fn aside(&self) {
+        self.0.borrow_mut().aside = true;
+    }
+
+    /// How long ago the last turn began.
+    pub fn since(&self, now_us: i64) -> Duration {
+        Duration::from_micros((now_us - self.0.borrow().turn.0).max(0) as u64)
     }
 
     /// Times a stretch of this window's canvas drawing: hold it for the draw, let it drop at
@@ -112,32 +140,24 @@ impl Frames {
         DrawTimer(Instant::now(), self.clone())
     }
 
-    /// The text for the title bar. `now_us` is the frame clock's present time and `refresh_hz`
-    /// the refresh rate of the screen the window is on, if known.
+    /// The text for the title bar. `refresh_hz`: of the screen the window is on, if known.
     pub fn summary(&self, now_us: i64, refresh_hz: Option<f64>) -> String {
-        let (last, gaps, draw_ms) = {
-            let s = self.0.borrow();
-            (s.last, s.gaps.iter().copied().collect::<Vec<_>>(), s.draw_ms)
-        };
-        let mut parts = Vec::new();
-        match readout(last, &gaps, now_us) {
-            Some((fps, worst_ms)) => {
+        let mut parts = match self.lately(now_us).as_deref().and_then(frame_stats) {
+            Some(st) => {
                 let hz = refresh_hz.map_or(String::new(), |hz| format!("/{hz:.0}"));
-                parts.push(format!("{fps:.0}{hz} fps"));
-                parts.push(format!("worst {worst_ms:.1} ms"));
-                parts.push(format!("draw {draw_ms:.1} ms"));
+                vec![format!("{:.0}{hz} fps", 1e3 / st.avg_ms), format!("worst {:.1} ms", st.max_ms), format!("work {:.1} ms", st.work_ms)]
             }
-            None => parts.push("idle".to_string()),
-        }
-        if let Some(rss) = rss_bytes() {
-            parts.push(format_bytes(rss));
-        }
+            None => vec!["idle".to_string()],
+        };
+        parts.extend(rss_bytes().map(format_bytes));
         parts.join(" · ")
     }
 
-    /// The longest canvas draw since the last call, in milliseconds (peak hold, then reset).
-    pub fn take_draw_peak_ms(&self) -> f64 {
-        std::mem::take(&mut self.0.borrow_mut().draw_peak_ms)
+    /// The frames of the last second. None while the window rests.
+    pub fn lately(&self, now_us: i64) -> Option<Vec<Frame>> {
+        let s = self.0.borrow();
+        let last = s.last?.0;
+        (now_us - last <= REST_US && !s.history.is_empty()).then(|| s.history.iter().filter(|(over, _)| last - over < SECOND_US).map(|(_, f)| *f).collect())
     }
 
     /// When the canvas's last draw started and ended.
@@ -150,14 +170,14 @@ impl Frames {
         self.0.borrow().draw_ms
     }
 
-    /// The recent frame intervals in milliseconds, oldest first (empty while the window rests).
-    pub fn history(&self) -> Vec<f32> {
-        self.0.borrow().history.iter().copied().collect()
+    /// The last frames, oldest first (none while the window rests).
+    pub fn history(&self, now_us: i64) -> Vec<Frame> {
+        self.lately(now_us).map_or(Vec::new(), |_| self.0.borrow().history.iter().map(|(_, f)| *f).collect())
     }
 
-    /// The canvas's CPU draw time of each frame in `history` (ms, same length and order).
-    pub fn draw_history(&self) -> Vec<f32> {
-        self.0.borrow().draw_history.iter().copied().collect()
+    /// How many there ever were.
+    pub fn count(&self) -> u64 {
+        self.0.borrow().count
     }
 }
 
@@ -167,11 +187,11 @@ pub fn ui_rested(time: std::time::Duration) {
 }
 
 /// Log a slow frame under what took most of it, with all that is known of it.
-fn slow_frame(gap_ms: f64, draw_ms: f64, before: &Totals) {
+fn slow_frame(frame: Frame, before: &Totals, now: &Totals) {
     if !crate::log::enabled() {
         return;
     }
-    let now = totals();
+    let (gap_ms, draw_ms) = (frame.gap as f64, frame.draw as f64);
     let ms = |now: u64, before: u64| now.saturating_sub(before) as f64 / 1000.0;
     let input_ms = ms(now.input_total_us, before.input_total_us);
     let rest_ms = ms(now.ui_rest_us, before.ui_rest_us);
@@ -185,7 +205,8 @@ fn slow_frame(gap_ms: f64, draw_ms: f64, before: &Totals) {
         "slow frame (> 50 ms between paints), mostly pen input (the stroke engine)"
     };
     let why = format!(
-        "UI thread at rest {rest_ms:.0} ms, canvas drawing {draw_ms:.0} ms (waiting for the GPU {:.0}), pen input {input_ms:.0} ms, brush waits {:.0} ms, {} tiles uploaded, {} zoomed-out tiles built in {:.0} ms, last action: {}",
+        "UI thread at rest {rest_ms:.0} ms, frame work {:.0} ms, of it canvas drawing {draw_ms:.0} ms (waiting for the GPU {:.0}), pen input {input_ms:.0} ms, brush waits {:.0} ms, {} tiles uploaded, {} zoomed-out tiles built in {:.0} ms, last action: {}",
+        frame.work,
         ms(now.composite_wait_us, before.composite_wait_us),
         ms(now.gpu_wait_us, before.gpu_wait_us),
         now.gpu_tile_uploads.saturating_sub(before.gpu_tile_uploads) + now.tex_uploads.saturating_sub(before.tex_uploads),
@@ -208,25 +229,9 @@ impl Drop for DrawTimer {
         }
         let mut s = self.1.0.borrow_mut();
         s.draw_ms = ms;
-        s.draw_pending_ms += ms as f32;
+        s.now.draw += ms as f32;
         s.draw_span = Some((self.0, end));
-        if ms > s.draw_peak_ms {
-            s.draw_peak_ms = ms;
-        }
     }
-}
-
-/// The last frame's rate and the longest frame interval (ms) held since `now_us - HOLD_US`,
-/// from the paint time of the last frame, the recent (time, interval) pairs and the present
-/// time. None when the window is resting.
-fn readout(last: Option<i64>, gaps: &[(i64, i64)], now_us: i64) -> Option<(f64, f64)> {
-    let last = last?;
-    if now_us - last > REST_US {
-        return None;
-    }
-    let (_, last_gap) = *gaps.last().filter(|&&(t, _)| t == last)?;
-    let worst = gaps.iter().filter(|&&(t, _)| t >= now_us - HOLD_US).map(|&(_, g)| g).max().unwrap_or(last_gap);
-    Some((1e6 / last_gap as f64, worst as f64 / 1000.0))
 }
 
 /// Hands freed memory back to the OS. Dropping a huge drawing frees thousands of 330 KB tile
@@ -255,8 +260,17 @@ pub fn system_memory() -> Option<(u64, u64)> {
 
 /// Resident memory of this process, in bytes (Linux).
 pub fn rss_bytes() -> Option<u64> {
+    status_bytes("VmRSS:")
+}
+
+/// The most it ever was, also between two looks at it.
+pub fn peak_rss_bytes() -> Option<u64> {
+    status_bytes("VmHWM:")
+}
+
+fn status_bytes(field: &str) -> Option<u64> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    let kb: u64 = status.lines().find_map(|l| l.strip_prefix("VmRSS:"))?.split_whitespace().next()?.parse().ok()?;
+    let kb: u64 = status.lines().find_map(|l| l.strip_prefix(field))?.split_whitespace().next()?.parse().ok()?;
     Some(kb * 1024)
 }
 
@@ -294,7 +308,6 @@ static TEX_BYTES: AtomicU64 = AtomicU64::new(0);
 /// Time the last pointer-motion batch took to apply (stroke engine included), microseconds.
 static INPUT_US: AtomicU64 = AtomicU64::new(0);
 static INPUT_TOTAL_US: AtomicU64 = AtomicU64::new(0);
-static INPUT_PEAK_US: AtomicU64 = AtomicU64::new(0);
 static INPUT_EVENTS: AtomicU64 = AtomicU64::new(0);
 static UI_REST_US: AtomicU64 = AtomicU64::new(0);
 /// Canvas frames composited on the GPU, and the time spent waiting for them to finish.
@@ -357,37 +370,59 @@ pub fn mip_batch(tiles: u64, us: u64, on_gpu: bool) {
 /// Zoomed-out tiles reduced on the CPU (a subset of the `mip_batch` tiles).
 static MIP_CPU_TILES: AtomicU64 = AtomicU64::new(0);
 
-/// Video memory this process holds right now, as the kernel's DRM fdinfo reports it (Linux;
-/// `drm-total-vram` summed over this process's DRM clients, each counted once). None where the
-/// driver does not report it. Reads a few small /proc files: for benchmarks and logs, not per frame.
+/// What the kernel says this process has used so far, and when that was read. None where it does not say.
+#[derive(Clone, Copy, Debug)]
+pub struct Used {
+    pub at: Instant,
+    /// Time on a processor: the UI thread's, and every thread's (that one in steps of 10 ms).
+    pub ui: Option<Duration>,
+    pub all: Option<Duration>,
+    /// Time the GPU worked for it, GTK's drawing too.
+    pub gpu: Option<Duration>,
+    pub ram: Option<u64>,
+    pub vram: Option<u64>,
+}
+
+/// Reads many small files of the kernel's: on a worker, now and then.
+pub fn used() -> Used {
+    let read = |path: String| std::fs::read_to_string(path).ok();
+    // (The UI thread is the first one: its number is the process's.)
+    let ui = read(format!("/proc/self/task/{}/schedstat", std::process::id())).and_then(|t| t.split_whitespace().next()?.parse().ok()).map(Duration::from_nanos);
+    // (After the name, which may have spaces in it: user and system time are the 12th and 13th, in 1/100 s.)
+    let all = read("/proc/self/stat".into()).and_then(|t| {
+        let mut rest = t.rsplit_once(')')?.1.split_whitespace().skip(11).map(|v| v.parse::<u64>().ok());
+        Some(Duration::from_millis((rest.next()?? + rest.next()??) * 10))
+    });
+    let (vram, gpu) = process_gpu().unzip();
+    Used { at: Instant::now(), ui, all, gpu, ram: rss_bytes(), vram }
+}
+
+/// Video memory this process holds right now, as the kernel's DRM fdinfo reports it: for benchmarks and logs, not per frame.
 pub fn process_vram_bytes() -> Option<u64> {
-    let mut clients: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    process_gpu().map(|(vram, _)| vram)
+}
+
+/// Video memory (`drm-total-vram`) and time the GPU worked (`drm-engine-gfx` and `-compute`), summed over this process's DRM
+/// clients, each counted once. None where the driver does not report it.
+fn process_gpu() -> Option<(u64, Duration)> {
+    let mut clients: std::collections::HashMap<u64, (u64, u64)> = std::collections::HashMap::new();
     for entry in std::fs::read_dir("/proc/self/fdinfo").ok()?.flatten() {
         let Ok(text) = std::fs::read_to_string(entry.path()) else { continue };
-        let (mut client, mut vram) = (None, None);
-        for line in text.lines() {
-            let Some((key, value)) = line.split_once(':') else { continue };
-            match key.trim() {
-                "drm-client-id" => client = Some(value.trim().to_string()),
-                "drm-total-vram" => {
-                    let mut parts = value.split_whitespace();
-                    let n: u64 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-                    let unit = match parts.next() {
-                        Some("KiB") => 1 << 10,
-                        Some("MiB") => 1 << 20,
-                        Some("GiB") => 1 << 30,
-                        _ => 1,
-                    };
-                    vram = Some(n * unit);
-                }
-                _ => {}
-            }
-        }
-        if let (Some(client), Some(vram)) = (client, vram) {
-            clients.insert(client, vram);
+        let field = |key: &str| {
+            let mut parts = text.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix(':'))?.split_whitespace();
+            let unit = |u: Option<&str>| match u {
+                Some("KiB") => 1 << 10,
+                Some("MiB") => 1 << 20,
+                Some("GiB") => 1 << 30,
+                _ => 1,
+            };
+            Some(parts.next()?.parse::<u64>().ok()? * unit(parts.next()))
+        };
+        if let (Some(client), Some(vram)) = (field("drm-client-id"), field("drm-total-vram")) {
+            clients.insert(client, (vram, field("drm-engine-gfx").unwrap_or(0) + field("drm-engine-compute").unwrap_or(0)));
         }
     }
-    (!clients.is_empty()).then(|| clients.values().sum())
+    (!clients.is_empty()).then(|| clients.values().fold((0, Duration::ZERO), |(vram, busy), c| (vram + c.0, busy + Duration::from_nanos(c.1))))
 }
 
 /// A tile texture was handed to GDK.
@@ -403,7 +438,6 @@ pub fn input_event(us: u64) {
     }
     INPUT_US.store(us, Relaxed);
     INPUT_TOTAL_US.fetch_add(us, Relaxed);
-    INPUT_PEAK_US.fetch_max(us, Relaxed);
     INPUT_EVENTS.fetch_add(1, Relaxed);
 }
 
@@ -508,75 +542,108 @@ pub fn totals() -> Totals {
     }
 }
 
-/// The longest pointer batch since the last call, in microseconds (peak hold, then reset).
-pub fn take_input_peak_us() -> u64 {
-    INPUT_PEAK_US.swap(0, Relaxed)
-}
-
-/// Frame-time statistics of a window of intervals (milliseconds).
+/// Of some frames: how long they were (mean, 95th / 99th percentile, longest), and the mean of what was worked in each (ms).
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct FrameStats {
     pub avg_ms: f32,
     pub p95_ms: f32,
     pub p99_ms: f32,
     pub max_ms: f32,
+    pub work_ms: f32,
+    pub draw_ms: f32,
 }
 
-/// Mean, 95th / 99th percentile and maximum of `frames`. None when there are none.
-pub fn frame_stats(frames: &[f32]) -> Option<FrameStats> {
-    if frames.is_empty() {
-        return None;
-    }
-    let mut sorted = frames.to_vec();
+/// None when there are none.
+pub fn frame_stats(frames: &[Frame]) -> Option<FrameStats> {
+    let mut sorted: Vec<f32> = frames.iter().map(|f| f.gap).collect();
     sorted.sort_by(|a, b| a.total_cmp(b));
-    let at = |q: f32| -> f32 {
-        let i = ((sorted.len() as f32 - 1.0) * q).round() as usize;
-        sorted[i.min(sorted.len() - 1)]
-    };
-    Some(FrameStats {
-        avg_ms: sorted.iter().sum::<f32>() / sorted.len() as f32,
-        p95_ms: at(0.95),
-        p99_ms: at(0.99),
-        max_ms: *sorted.last().unwrap_or(&0.0),
-    })
+    let at = |q: f32| sorted[((sorted.len() as f32 - 1.0) * q).round() as usize];
+    let mean = |of: fn(&Frame) -> f32| frames.iter().map(of).sum::<f32>() / frames.len() as f32;
+    (!frames.is_empty()).then(|| FrameStats { avg_ms: mean(|f| f.gap), p95_ms: at(0.95), p99_ms: at(0.99), max_ms: at(1.0), work_ms: mean(|f| f.work), draw_ms: mean(|f| f.draw) })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Frames `interval_us` apart, ending at `end`, as (time, interval) pairs.
-    fn steady(n: usize, interval_us: i64, end: i64) -> Vec<(i64, i64)> {
-        (0..n as i64).map(|i| (end - (n as i64 - 1 - i) * interval_us, interval_us)).collect()
+    /// A window's frames, each so many ms after the one before (its work, whether it painted), the first at 0.
+    fn play(turns: &[(i64, u64, bool)]) -> (Frames, i64) {
+        let (frames, mut now) = (Frames::default(), 0);
+        for &(after, work, paints) in turns {
+            now += after * 1000;
+            frames.began(now);
+            if paints {
+                frames.painted();
+            }
+            frames.ended(Duration::from_millis(work));
+        }
+        (frames, now)
     }
 
     #[test]
-    fn steady_240hz_reads_240() {
-        let end = 10_000_000;
-        let gaps = steady(300, 4167, end);
-        let (fps, worst) = readout(Some(end), &gaps, end).unwrap();
-        assert!((fps - 240.0).abs() < 1.0, "{fps}");
-        assert!((worst - 4.167).abs() < 0.01, "{worst}");
+    fn a_slow_frame_and_its_work_are_one_entry() {
+        // The third works for 28 ms, so the next begins 30 ms after it.
+        let (frames, now) = play(&[(0, 1, true), (4, 2, true), (4, 28, true), (30, 3, true), (4, 1, true)]);
+        let all: Vec<_> = frames.history(now).iter().map(|f| (f.gap, f.work)).collect();
+        assert_eq!(all, [(4.0, 1.0), (4.0, 2.0), (30.0, 28.0), (4.0, 3.0)]);
+        assert_eq!(frames.count(), 5);
     }
 
     #[test]
-    fn one_slow_frame_shows_at_once_and_is_held() {
-        let end = 10_000_000;
-        let mut gaps = steady(300, 4167, end);
-        gaps.last_mut().unwrap().1 = 25_000; // the latest frame took 25 ms
-        let (fps, worst) = readout(Some(end), &gaps, end).unwrap();
-        assert!((fps - 40.0).abs() < 0.1, "{fps}"); // not averaged with the fast ones
-        assert!((worst - 25.0).abs() < 0.01, "{worst}");
-        // A later fast frame: the rate is back up at once, the hitch is still held.
-        gaps.push((end + 4167, 4167));
-        let (fps, worst) = readout(Some(end + 4167), &gaps, end + 4167).unwrap();
-        assert!((fps - 240.0).abs() < 1.0 && (worst - 25.0).abs() < 0.01, "{fps} {worst}");
+    fn a_turn_without_a_picture_is_no_frame_but_its_work_counts() {
+        let (frames, now) = play(&[(0, 1, true), (4, 2, false), (4, 1, true)]);
+        assert_eq!(frames.history(now), [Frame { gap: 8.0, work: 3.0, draw: 0.0 }]);
     }
 
     #[test]
-    fn resting_is_idle() {
-        let gaps = steady(120, 16_667, 2_000_000);
-        assert_eq!(readout(Some(2_000_000), &gaps, 6_000_000), None);
+    fn painting_the_numbers_of_a_resting_window_is_no_frame() {
+        let (frames, mut now) = play(&[(4, 1, true); 10]);
+        for _ in 0..5 {
+            now += 200_000; // (less than a rest: without `aside`, five frames a second)
+            frames.aside();
+            frames.began(now);
+            frames.painted();
+            frames.ended(Duration::from_millis(3));
+            assert!(frames.lately(now).is_none() && frames.count() == 10);
+        }
+        // What moves next is counted from its first frame on.
+        for _ in 0..3 {
+            now += 4_000;
+            frames.began(now);
+            frames.painted();
+            frames.ended(Duration::from_millis(1));
+        }
+        assert_eq!(frames.history(now), [Frame { gap: 4.0, work: 1.0, draw: 0.0 }; 2]);
+    }
+
+    #[test]
+    fn the_rate_is_that_of_the_last_second_and_resting_is_idle() {
+        // Two seconds at 20 ms, then one at 10 ms with one frame of 40 in it.
+        let mut turns = vec![(20, 1, true); 100];
+        turns.extend(vec![(10, 1, true); 96]);
+        turns.push((40, 1, true));
+        let (frames, now) = play(&turns);
+        let lately = frames.lately(now).unwrap();
+        let st = frame_stats(&lately).unwrap();
+        assert_eq!((lately.len(), st.max_ms), (97, 40.0), "nothing from before it");
+        assert!((1e3 / st.avg_ms - 97.0).abs() < 0.1, "97 frames in 1000 ms: {st:?}");
+        assert!(frames.summary(now, Some(100.0)).starts_with("97/100 fps · worst 40.0 ms · work 1.0 ms"), "{}", frames.summary(now, None));
+        assert!(frames.lately(now + REST_US + 1).is_none() && frames.summary(now + REST_US + 1, None).starts_with("idle"));
+    }
+
+    #[test]
+    fn the_kernel_counts_what_is_worked() {
+        // (Worked, not waited: on a busy computer this thread gets only some of the time.)
+        let mine = || Some(Duration::from_nanos(std::fs::read_to_string("/proc/thread-self/schedstat").ok()?.split_whitespace().next()?.parse().ok()?));
+        let before = used();
+        let (Some(all), Some(from)) = (before.all, mine()) else { return crate::skip_test("no /proc") };
+        while mine().unwrap() - from < Duration::from_millis(120) {
+            std::hint::black_box(from);
+        }
+        let after = used();
+        // (Counted in 1/100 s; other tests work beside this one: at least that long.)
+        assert!(after.all.unwrap() - all >= Duration::from_millis(100), "{before:?} {after:?}");
+        assert!(after.at - before.at >= Duration::from_millis(120) && after.ram > Some(1 << 20));
     }
 
     #[test]
@@ -587,13 +654,11 @@ mod tests {
 
     #[test]
     fn frame_stats_percentiles() {
-        let mut frames = vec![4.0f32; 99];
-        frames.push(40.0);
+        let mut frames = vec![Frame { gap: 4.0, work: 1.0, draw: 0.5 }; 99];
+        frames.push(Frame { gap: 40.0, work: 11.0, draw: 0.5 });
         let st = frame_stats(&frames).unwrap();
-        assert_eq!(st.max_ms, 40.0);
-        assert_eq!(st.p95_ms, 4.0);
-        assert!((st.avg_ms - 4.36).abs() < 0.01, "{}", st.avg_ms);
+        assert_eq!((st.max_ms, st.p95_ms), (40.0, 4.0));
+        assert!((st.avg_ms - 4.36).abs() < 0.01 && (st.work_ms - 1.1).abs() < 0.01 && st.draw_ms == 0.5, "{st:?}");
         assert!(frame_stats(&[]).is_none());
     }
 }
-

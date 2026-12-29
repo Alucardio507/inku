@@ -13,7 +13,7 @@ pub(super) const SHAPE_WGSL: &str = include_str!("shape.wgsl");
 /// transparent-canvas fill and the fading checker), cut to the canvas's shape with one
 /// antialiased edge. One cheap full-window pass: the composite itself is only redone when the
 /// layers change, while this runs whenever the checker fades or the view moves.
-pub(super) const FINISH_WGSL: &str = include_str!("finish.wgsl");
+pub(super) const FINISH_WGSL: &str = concat!(include_str!("dither.wgsl"), include_str!("finish.wgsl"));
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]

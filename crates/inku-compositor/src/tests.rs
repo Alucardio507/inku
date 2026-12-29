@@ -1029,6 +1029,21 @@ fn scatter_pieces_cover_each_page_exactly_once() {
     }
 }
 
+/// Overlapping chunks (dabs of one submit) are written in paint order: never in one dispatch,
+/// the later one after. Chunks apart share one.
+#[test]
+fn scatter_pieces_that_overlap_take_turns() {
+    let at = |x: i32| inku_brush::gpu_ink::OutputChunk {
+        rect: inku_core::raster::IRect { x0: x, y0: 10, x1: x + 40, y1: 50 },
+        painted_word: x as u32,
+        span_word: 0,
+        span_x0: x,
+    };
+    let turns = crate::reduce::scatter_pieces(&[at(0), at(20), at(100), at(30)], &[0], (1, 1));
+    let painted: Vec<Vec<i32>> = turns.iter().map(|(_, list)| list.iter().map(|p| p.x0).collect()).collect();
+    assert_eq!(painted, [vec![0, 100], vec![20], vec![30]]);
+}
+
 /// A layer gathered into a flat picture is its tiles' pixels inside the picture, and put back
 /// into slots gives the tiles again (blank past the picture's edge).
 #[test]

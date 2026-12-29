@@ -24,8 +24,8 @@ pub(super) struct Ask<'a> {
     pub(super) detail: &'a str,
     /// The safe button (focused, Esc): "Keep", "Cancel".
     pub(super) keep: &'a str,
-    /// The button that goes ahead, with its symbol: ("✕", "Discard").
-    pub(super) go: (&'a str, &'a str),
+    /// The button that goes ahead, with its icon.
+    pub(super) go: (icon::Shape, &'a str),
     /// Offer "Save first…" (Ctrl+S).
     pub(super) save: bool,
     /// Show what is on the canvas: name, size, layers, time spent on it.
@@ -55,10 +55,9 @@ pub(super) fn ask_column() -> gtk::Box {
 }
 
 /// Badge, title and one line of what it means, centred.
-pub(super) fn ask_head(glyph: &str, title: &str, detail: &str) -> gtk::Box {
-    let badge = gtk::Label::new(Some(glyph));
+pub(super) fn ask_head(shape: icon::Shape, title: &str, detail: &str) -> gtk::Box {
+    let badge = Icon::new(shape);
     badge.add_css_class("ink-ask-badge");
-    badge.set_halign(gtk::Align::Center);
     let title = gtk::Label::new(Some(title));
     title.add_css_class("ink-ask-title");
     title.set_justify(gtk::Justification::Center);
@@ -76,10 +75,11 @@ pub(super) fn ask_head(glyph: &str, title: &str, detail: &str) -> gtk::Box {
     head
 }
 
-/// A card button: symbol + label, and the key that does the same, shown as a small keycap.
-pub(super) fn ask_button(label: &str, key: Option<&str>) -> gtk::Button {
+/// A card button: icon + label, and the key that does the same, shown as a small keycap.
+pub(super) fn ask_button(shape: icon::Shape, label: &str, key: Option<&str>) -> gtk::Button {
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 5);
     row.set_halign(gtk::Align::Center);
+    row.append(&Icon::new(shape));
     row.append(&gtk::Label::new(Some(label)));
     if let Some(k) = key {
         let k = gtk::Label::new(Some(k));
@@ -240,24 +240,24 @@ pub(super) fn ask_card(app: &App, q: &Ask) -> AskCard {
     // A narrow column: badge, question, what is on the canvas, then the choices stacked.
     let card = ask_column();
 
-    card.append(&ask_head(if q.danger { "!" } else { "⟳" }, q.title, q.detail));
+    card.append(&ask_head(icon::WARNING, q.title, q.detail));
 
-    // What would be lost: a small table, symbol + what on the left, the value on the right.
+    // What would be lost: a small table, icon + what on the left, the value on the right.
     if q.facts {
         let (w, h) = app.canvas.canvas_size();
         let spent = app.spent_secs.get();
         let mut rows = vec![
-            ("●", "Drawing", app.name.borrow().title().to_string(), true),
-            ("▦", "Size", format!("{w} × {h} px"), false),
-            ("≡", "Layers", app.canvas.layers().len().to_string(), false),
+            (icon::BRUSH, "Drawing", app.name.borrow().title().to_string(), true),
+            (icon::SIZE, "Size", format!("{w} × {h} px"), false),
+            (icon::LAYERS, "Layers", app.canvas.layers().len().to_string(), false),
         ];
         if spent > 0 {
-            rows.push(("◷", "Unsaved work", format_spent(spent), false));
+            rows.push((icon::CLOCK, "Unsaved work", format_spent(spent), false));
         }
         let grid = gtk::Grid::builder().row_spacing(3).column_spacing(8).build();
         grid.add_css_class("ink-ask-facts");
         for (i, (g, what, value, unsaved)) in rows.into_iter().enumerate() {
-            let g = gtk::Label::new(Some(g));
+            let g = Icon::new(g);
             g.add_css_class("ink-ask-fact-glyph");
             let what = gtk::Label::new(Some(what));
             what.add_css_class("ink-ask-fact-what");
@@ -283,11 +283,11 @@ pub(super) fn ask_card(app: &App, q: &Ask) -> AskCard {
 
     // Choices in one row: the one that throws work away apart on the left, then save and the
     // safe one (focused) on the right. Short labels; the keys are shown on the buttons.
-    let go = ask_button(&format!("{} {}", q.go.0, q.go.1), None);
+    let go = ask_button(q.go.0, q.go.1, None);
     go.add_css_class("ink-ask-go");
-    let keep = ask_button(&format!("↩ {}", q.keep), Some("Esc"));
+    let keep = ask_button(icon::BACK, q.keep, Some("Esc"));
     let save = q.save.then(|| {
-        let b = ask_button("↓ Save", Some("Ctrl+S"));
+        let b = ask_button(icon::SAVE, "Save", Some("Ctrl+S"));
         b.set_tooltip_text(Some("Save first, then go on"));
         b.add_css_class("ink-ask-save");
         b

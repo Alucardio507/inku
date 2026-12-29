@@ -1,10 +1,12 @@
 //! A window of inku: no title bar of the desktop's, but a strip that does what one does (`title_bar`), and
-//! rounded corners (`dress`).
+//! rounded corners (`dress`). The folder worked in, at its left (`FolderButton`).
 
+use crate::icon::{self, Icon};
 use crate::kept::Kept;
 use gtk4 as gtk;
 use gtk::{gdk, glib, prelude::*};
 use std::cell::{Cell, RefCell};
+use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -56,6 +58,38 @@ pub fn title_bar(title: &gtk::Label, start: Option<&gtk::Widget>, end: Option<&g
     handle
 }
 
+/// Windows narrower than this have no room for all the words of the title bar.
+pub const NARROW: i32 = 760;
+
+/// The folder worked in, for the start of the title bar: its icon and its name.
+pub struct FolderButton {
+    pub button: gtk::Button,
+    name: gtk::Label,
+    chosen: Cell<bool>,
+}
+
+impl FolderButton {
+    /// `none`: what it says while there is no folder.
+    pub fn new(none: &str) -> FolderButton {
+        let name = gtk::Label::builder().label(none).ellipsize(gtk::pango::EllipsizeMode::End).max_width_chars(28).build();
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        row.append(&Icon::edged(icon::FOLDER));
+        row.append(&name);
+        let button = gtk::Button::builder().child(&row).focusable(false).focus_on_click(false).valign(gtk::Align::Center).css_classes(["tool", "folder"]).build();
+        FolderButton { button, name, chosen: Cell::new(false) }
+    }
+
+    pub fn show(&self, folder: &Path) {
+        self.chosen.set(true);
+        self.name.set_label(&folder.file_name().map_or("/".into(), |n| n.to_string_lossy()));
+    }
+
+    /// The window is this wide now.
+    pub fn fit(&self, width: i32) {
+        self.name.set_visible(width >= NARROW || !self.chosen.get());
+    }
+}
+
 /// The window goes without the desktop's title bar, `bar` (see `title_bar`) in its place. A zero-height
 /// widget stands in as the titlebar: GTK still draws its client-side border and shadow and keeps the resize
 /// edges, but there is no bar. Fullscreen is all content.
@@ -93,6 +127,24 @@ fn round_bottom_corners(window: &gtk::ApplicationWindow) {
     };
     apply(&settings);
     settings.connect_gtk_theme_name_notify(apply);
+}
+
+/// A button in whose menu something is pressed, not itself.
+const IN_MENU: &str = "ink-in-menu";
+
+/// `menu` hangs on this button. (Use this, not `set_parent`: GTK takes a press in the menu for one of everything it is in, so of the
+/// button too, and the rules for a pressed button would colour every text in the menu. They leave out what is marked here.)
+pub fn hang(menu: &gtk::Popover, button: &gtk::Button) {
+    menu.set_parent(button);
+    let menu = menu.downgrade();
+    button.connect_state_flags_changed(move |b, _| {
+        // (Not by taking the state from it: GTK would take it from all in the menu too.)
+        if menu.upgrade().is_some_and(|m| m.state_flags().contains(gtk::StateFlags::ACTIVE)) {
+            b.add_css_class(IN_MENU);
+        } else {
+            b.remove_css_class(IN_MENU);
+        }
+    });
 }
 
 /// F11: in and out of fullscreen. (The canvas refits an untouched view by itself.)
@@ -161,3 +213,30 @@ fn fade_on_hover(widget: &gtk::Widget) {
 
 /// Height of the (invisible) title bar strip along the top edge, which moves the window.
 pub const TITLEBAR_HEIGHT: i32 = 34;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_press_in_a_menu_is_not_one_of_the_button_it_hangs_on() {
+        if gtk::init().is_err() {
+            return inku_diag::skip_test("no display");
+        }
+        let (menu, button, active) = (gtk::Popover::new(), gtk::Button::new(), gtk::StateFlags::ACTIVE);
+        hang(&menu, &button);
+        // (From what is pressed outwards, as GTK does it.)
+        menu.set_state_flags(active, false);
+        button.set_state_flags(active, false);
+        assert!(button.has_css_class(IN_MENU) && menu.state_flags().contains(active));
+        menu.unset_state_flags(active);
+        button.unset_state_flags(active);
+        button.set_state_flags(active, false);
+        assert!(!button.has_css_class(IN_MENU), "pressed itself it is");
+        for css in [include_str!("theme.css"), include_str!("../../inku/src/dock/dock.css")] {
+            let all = css.lines().filter(|l| l.contains("button") && l.contains(":active") && !l.starts_with("/*"));
+            all.for_each(|l| assert!(l.contains(IN_MENU), "it is left out: {l}"));
+        }
+        menu.unparent();
+    }
+}

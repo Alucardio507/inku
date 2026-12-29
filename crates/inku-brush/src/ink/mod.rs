@@ -147,7 +147,6 @@ pub(super) struct Dabs {
     gpu_dabs: Vec<crate::gpu_ink::GpuDab>,
     gpu_rows: Vec<[i32; 4]>,
     gpu_chunks: Vec<crate::gpu_ink::Chunk>,
-    gpu_tile: Vec<u32>,
 }
 
 /// Distance between stamps (px).
@@ -185,7 +184,6 @@ impl Dabs {
             gpu_dabs: Vec::new(),
             gpu_rows: Vec::new(),
             gpu_chunks: Vec::new(),
-            gpu_tile: Vec::new(),
         }
     }
 

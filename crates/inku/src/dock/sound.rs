@@ -8,12 +8,7 @@ pub(super) fn rows(living_backdrop: &gtk::Switch) -> gtk::Box {
     on.set_active(crate::settings::react_to_sound());
     on.set_valign(gtk::Align::Center);
     on.set_tooltip_text(Some("The living background moves to what the computer plays. Only listens while this is on; no sound is kept, and the microphone is never used"));
-    let name = gtk::Label::new(Some("React to sound"));
-    name.set_xalign(0.0);
-    name.set_hexpand(true);
-    let row = gtk::Box::new(gtk::Orientation::Horizontal, 16);
-    row.append(&name);
-    row.append(&on);
+    let row = settings_row(icon::SOUND, "React to sound", on.upcast_ref());
 
     let list = gtk::Box::new(gtk::Orientation::Vertical, 4);
     // (What is plugged in changes: asked again each time the list comes into view.)
@@ -28,8 +23,7 @@ pub(super) fn rows(living_backdrop: &gtk::Switch) -> gtk::Box {
     more.set_visible(on.is_active());
     more.append(&colours());
     more.append(&list);
-    let tune = gtk::Button::with_label("Tune background…");
-    tune.set_focusable(false);
+    let (tune, _) = icon::button(icon::TUNE, "Tune background…");
     tune.set_tooltip_text(Some("Every number of the music background, changed live"));
     tune.connect_clicked(|b| tuning::open(b.root().and_downcast::<gtk::Window>()));
     more.append(&tune);

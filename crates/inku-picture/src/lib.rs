@@ -14,11 +14,37 @@ use libheif_rs::{ColorSpace, HeifContext, ImageHandle, LibHeif, RgbChroma};
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::Path;
+use std::sync::{Condvar, Mutex, PoisonError};
 
 /// Endings of the files worth trying.
 pub const ENDINGS: [&str; 14] = ["jxl", "png", "jpg", "jpeg", "jpe", "jfif", "webp", "heic", "heif", "avif", "gif", "bmp", "tif", "tiff"];
 /// The most pixels a picture may have, as in a drawing (a 16384 x 16384 square, 1 GB).
 const MAX_PIXELS: u64 = 16384 * 16384;
+
+/// Bytes of pixels thumbnails are made from at once, about: many giants together would fill the memory.
+const AT_ONCE: u64 = 1 << 30;
+static DECODING: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
+
+/// Room for the pixels of one picture, until it is dropped.
+struct Room(u64);
+
+impl Room {
+    /// Waits until there is some; a picture larger than all of it is made alone.
+    fn wait(w: u32, h: u32) -> Room {
+        let need = w as u64 * h as u64 * 4;
+        let used = DECODING.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut used = DECODING.1.wait_while(used, |used| *used > 0 && *used + need > AT_ONCE).unwrap_or_else(PoisonError::into_inner);
+        *used += need;
+        Room(need)
+    }
+}
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        *DECODING.0.lock().unwrap_or_else(PoisonError::into_inner) -= self.0;
+        DECODING.1.notify_all();
+    }
+}
 
 /// Does this file's name say it is a picture we can read?
 pub fn is_picture(path: &Path) -> bool {
@@ -72,6 +98,13 @@ pub fn shape(path: &Path) -> Result<f32, String> {
         return Ok(1.0);
     }
     let mut file = File::open(path).map_err(|e| format!("cannot open the file: {e}"))?;
+    if head.starts_with(b"\x89PNG") {
+        // (It is there at once; the decoder says it only with the first rows.)
+        let mut start = [0; 24];
+        file.read_exact(&mut start).map_err(|e| format!("cannot read the file: {e}"))?;
+        let [w, h] = [16, 20].map(|i| u32::from_be_bytes([start[i], start[i + 1], start[i + 2], start[i + 3]]));
+        return check_size(w, h).map(|()| w as f32 / h as f32);
+    }
     if head.starts_with(b"RIFF") && head.ends_with(b"WEBP") {
         let decoder = image_webp::WebPDecoder::new(BufReader::new(file)).map_err(|e| format!("not a readable WebP picture: {e}"))?;
         let (w, h) = decoder.dimensions();
@@ -172,6 +205,7 @@ fn heif_pixels(whole: ImageHandle, side: Option<i32>) -> Result<Pixbuf, String> 
         copies.filter(|c| c.width().max(c.height()) >= side as u32 && (shape(c) / shape(&whole) - 1.0).abs() < 0.02).min_by_key(|c| c.width())
     });
     let picture = copy.unwrap_or(whole);
+    let _room = side.map(|_| Room::wait(picture.width(), picture.height()));
     let alpha = picture.has_alpha_channel();
     let kind = ColorSpace::Rgb(if alpha { RgbChroma::Rgba } else { RgbChroma::Rgb });
     let decoded = LibHeif::new().decode(&picture, kind, None).map_err(|e| format!("not a readable HEIC or AVIF picture: {e}"))?;
@@ -191,7 +225,7 @@ fn read(path: &Path, side: Option<i32>) -> Result<Pixbuf, String> {
         return Ok(pixbuf(f.rgba, f.w, f.h, true));
     }
     if head.starts_with(b"RIFF") && head.ends_with(b"WEBP") {
-        return webp(path);
+        return webp(path, side);
     }
     if is_heif(&head) {
         return heif(path, |picture| heif_pixels(picture, side));
@@ -201,6 +235,8 @@ fn read(path: &Path, side: Option<i32>) -> Result<Pixbuf, String> {
     if head.starts_with(b"GIF8") {
         return gif(path);
     }
+    // (A JPEG is decoded small.)
+    let _room = side.filter(|_| !head.starts_with(b"\xff\xd8")).map(|_| Room::wait(w as u32, h as u32));
     let read = match side {
         Some(side) if w.max(h) > side => Pixbuf::from_file_at_scale(path, side, side, true),
         _ => Pixbuf::from_file(path),
@@ -249,12 +285,13 @@ fn gif_first_frame(file: &[u8]) -> Option<usize> {
 }
 
 /// A WebP picture (of an animation, its first frame).
-fn webp(path: &Path) -> Result<Pixbuf, String> {
+fn webp(path: &Path, side: Option<i32>) -> Result<Pixbuf, String> {
     let fail = |e: image_webp::DecodingError| format!("not a readable WebP picture: {e}");
     let file = File::open(path).map_err(|e| format!("cannot open the file: {e}"))?;
     let mut decoder = image_webp::WebPDecoder::new(BufReader::new(file)).map_err(fail)?;
     let (w, h) = decoder.dimensions();
     check_size(w, h)?;
+    let _room = side.map(|_| Room::wait(w, h));
     let mut pixels = vec![0; decoder.output_buffer_size().ok_or("the picture is too large")?];
     decoder.read_image(&mut pixels).map_err(fail)?;
     Ok(pixbuf(pixels, w, h, decoder.has_alpha()))
@@ -327,6 +364,20 @@ mod tests {
         let sizes: Vec<_> = thumbnail(&path, 100).unwrap().into_iter().map(Small::texture).map(|t| (t.width(), t.height(), colour(&t, 1, 1))).collect();
         assert_eq!(sizes, [(40, 20, "red"), (20, 10, "red")], "never enlarged, and half as large");
         assert_eq!(shape(&path), Ok(2.0));
+    }
+
+    #[test]
+    fn giants_are_decoded_one_after_the_other() {
+        let first = Room::wait(16384, 16000);
+        let (say, said) = std::sync::mpsc::channel();
+        let second = std::thread::spawn(move || {
+            let _room = Room::wait(16384, 16384);
+            say.send(()).unwrap();
+        });
+        assert!(said.recv_timeout(std::time::Duration::from_millis(50)).is_err(), "it waits");
+        drop(first);
+        assert!(said.recv_timeout(std::time::Duration::from_secs(20)).is_ok(), "and has its turn");
+        second.join().unwrap();
     }
 
     /// A phone's portrait photo is stored lying down, with a note to turn it.

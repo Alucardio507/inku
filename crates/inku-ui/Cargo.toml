@@ -1,6 +1,6 @@
 [package]
 name = "inku-ui"
-description = "What every window of inku looks and starts like: the interface's colours and plain widgets, the title bar, short notices, when its frames start, GTK's messages in the log"
+description = "What every window of inku looks and starts like: the interface's colours and plain widgets, the title bar, short notices, when its frames start and what they cost, GTK's messages in the log"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true

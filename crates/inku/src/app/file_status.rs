@@ -258,7 +258,7 @@ impl FileStatus {
         text.append(&top);
         text.append(&bottom);
 
-        let close = gtk::Button::with_label("✕");
+        let close = gtk::Button::builder().child(&Icon::new(icon::CLOSE)).build();
         close.add_css_class("ink-status-close");
         close.set_valign(gtk::Align::Center);
         close.set_tooltip_text(Some("Dismiss"));
@@ -618,9 +618,6 @@ pub(super) fn install_file_status_style() {
         let ask = gtk::CssProvider::new();
         ask.load_from_string(ASK_CSS);
         gtk::style_context_add_provider_for_display(&display, &ask, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 2);
-        let hud = gtk::CssProvider::new();
-        hud.load_from_string(perf_hud::CSS);
-        gtk::style_context_add_provider_for_display(&display, &hud, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 2);
     }
 }
 

@@ -115,31 +115,15 @@ impl Dabs {
             start = end;
         }
 
-        // Make every tile under the chunks resident. A tile is uploaded once per stroke: its
-        // pre-stroke pixels.
-        let tw = self.tw;
-        let tile_px = (TILE * TILE) as usize;
-        let mut failed = false;
-        'resident: for chunk in &self.gpu_chunks {
+        // Make every tile under the chunks resident: once per stroke, its pre-stroke pixels.
+        let mut fresh = std::collections::BTreeSet::new();
+        for chunk in &self.gpu_chunks {
             let r = chunk.rect;
             for ty in r.y0 / TILE..=(r.y1 - 1) / TILE {
-                for tx in r.x0 / TILE..=(r.x1 - 1) / TILE {
-                    let tile = (ty * tw + tx) as usize;
-                    if engine.is_resident(tile) {
-                        continue;
-                    }
-                    self.gpu_tile.resize(tile_px, 0);
-                    for ly in 0..TILE {
-                        let from = (ly * TILE) as usize;
-                        doc.read_row(ty * TILE + ly, tx * TILE, &mut self.gpu_tile[from..from + TILE as usize], true);
-                    }
-                    if engine.upload_tile(tile, &self.gpu_tile).is_err() {
-                        failed = true;
-                        break 'resident;
-                    }
-                }
+                fresh.extend((r.x0 / TILE..=(r.x1 - 1) / TILE).map(|tx| (ty * self.tw + tx) as usize).filter(|&tile| !engine.is_resident(tile)));
             }
         }
+        let failed = engine.upload_tiles(fresh.into_iter().map(|tile| (tile, doc.tile_before_stroke(tile))).collect()).is_err();
 
         let result = if failed {
             Err(())

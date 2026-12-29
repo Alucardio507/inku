@@ -29,6 +29,7 @@ mod widgets;
 use inku_brush::preset::BrushPreset;
 use crate::canvas::InkCanvas;
 use inku_brush::tool::Tool;
+use inku_ui::icon::{self, Icon};
 use gtk4 as gtk;
 use gtk::{cairo, gdk, prelude::*};
 use std::cell::{Cell, RefCell};
@@ -53,8 +54,18 @@ const SIDE: i32 = 10;
 /// Room the editor's own parts and its margins take from the window's height (px).
 const CHROME: i32 = 230;
 
-/// The pages, in the switcher's order: name, title.
-const PAGES: [(&str, &str); 4] = [("tip", "Tip"), ("paint", "Paint"), ("dynamics", "Dynamics"), ("stroke", "Stroke")];
+/// The pages, in the switcher's order: name, title, icon.
+const PAGES: [(&str, &str, icon::Shape); 4] =
+    [("tip", "Tip", icon::TIP), ("paint", "Paint", icon::LIVING), ("dynamics", "Dynamics", icon::WAVE), ("stroke", "Stroke", icon::STROKE)];
+
+/// A drawing tool's icon.
+pub(crate) fn tool_icon(tool: Tool) -> icon::Shape {
+    match tool {
+        Tool::Pen => icon::BRUSH,
+        Tool::Eraser => icon::ERASER,
+        Tool::Blend => icon::BLEND,
+    }
+}
 
 /// Editor styles (loaded with the dock's, after them).
 pub const CSS: &str = include_str!("brushmenu.css");
@@ -69,6 +80,7 @@ pub struct BrushMenu {
     /// The widgets are being set from `opts` (their change handlers must not write back).
     syncing: Cell<bool>,
     title: gtk::Label,
+    title_icon: Icon,
     preview: gtk::DrawingArea,
     /// The last preview drawn, and what it was drawn for.
     preview_cache: RefCell<Option<((Tool, BrushPreset, i32, i32), cairo::ImageSurface)>>,
@@ -100,14 +112,14 @@ impl BrushMenu {
                     }
                 })
             };
-            let title = gtk::Label::new(None);
+            let (title_icon, title) = (Icon::new(icon::BRUSH), gtk::Label::new(None));
             title.set_xalign(0.0);
             title.add_css_class("brush-title");
             let presets = presets::Presets::new(edit.clone());
-            let reset = gtk::Button::with_label("Reset");
-            reset.set_focusable(false);
+            let (reset, _) = icon::button(icon::RESET, "Reset");
             reset.set_tooltip_text(Some("Back to the tool's own brush."));
             let head = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            head.append(&title_icon);
             head.append(&title);
             head.append(&presets.button);
             head.append(&reset);
@@ -123,9 +135,8 @@ impl BrushMenu {
             switcher.add_css_class("ink-pages");
             switcher.set_homogeneous(true);
             let mut pages: Vec<gtk::ToggleButton> = Vec::new();
-            for (_, label) in PAGES {
-                let b = gtk::ToggleButton::with_label(label);
-                b.set_focusable(false);
+            for (_, label, shape) in PAGES {
+                let b = icon::toggle(shape, label);
                 if let Some(first) = pages.first() {
                     b.set_group(Some(first));
                 }
@@ -141,7 +152,7 @@ impl BrushMenu {
             stack.set_vhomogeneous(false); // (the scroller keeps the size: see `popup`)
             stack.set_hhomogeneous(true);
             stack.set_transition_type(gtk::StackTransitionType::None);
-            for ((name, _), page) in PAGES.iter().zip([&tip.root, &paint.root, &dynamics.root, &stroke.root]) {
+            for ((name, ..), page) in PAGES.iter().zip([&tip.root, &paint.root, &dynamics.root, &stroke.root]) {
                 stack.add_named(page, Some(name));
             }
 
@@ -169,7 +180,7 @@ impl BrushMenu {
             body.set_size_request(320, -1);
 
             let popover = gtk::Popover::new();
-            popover.set_parent(parent);
+            inku_ui::window::hang(&popover, parent);
             popover.set_position(gtk::PositionType::Left); // the dock is on the right edge
             popover.set_has_arrow(false);
             // Like the layer list: not modal, never takes the keyboard (every shortcut keeps
@@ -188,6 +199,7 @@ impl BrushMenu {
                 ctx: Cell::new(Ctx { tool, default_range: (0.05, 1.0), gamma: tool.style().gamma }),
                 syncing: Cell::new(false),
                 title,
+                title_icon,
                 preview,
                 preview_cache: RefCell::new(None),
                 pages,
@@ -331,7 +343,7 @@ impl BrushMenu {
 
     /// Show the page called `name` (`PAGES`).
     pub fn show_page(&self, name: &str) {
-        if let Some(i) = PAGES.iter().position(|(n, _)| *n == name) {
+        if let Some(i) = PAGES.iter().position(|(n, ..)| *n == name) {
             self.pages[i].set_active(true);
         }
     }
@@ -365,6 +377,7 @@ impl BrushMenu {
     fn show_options(&self) {
         self.syncing.set(true);
         let (o, ctx) = (self.opts.get(), self.ctx.get());
+        self.title_icon.set_shape(tool_icon(ctx.tool));
         self.title.set_text(ctx.tool.label());
         self.tip.show(&o, &ctx);
         self.paint.show(&o, &ctx);

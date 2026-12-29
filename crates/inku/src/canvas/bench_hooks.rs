@@ -74,6 +74,16 @@ impl InkCanvas {
         scene.tiles.gpu_verify_resident(doc, limit)
     }
 
+    /// One step back (or forth again) in the history. False: there is none left.
+    pub fn bench_history(&self, redo: bool) -> bool {
+        let mut st = self.state();
+        let did = if redo { st.doc.redo() } else { st.doc.undo() };
+        st.after_canvas_resize();
+        drop(st);
+        self.queue_draw();
+        did
+    }
+
     /// The zoom that fits the canvas in the window (what `bench_view`'s zoom is relative to).
     pub fn bench_fit(&self) -> f64 {
         let st = self.state_ref();
@@ -124,8 +134,9 @@ impl InkCanvas {
                 for y0 in (0..h).step_by(band as usize) {
                     let rows = band.min(h - y0);
                     let k = layer as f32 * 1.7;
-                    for (i, p) in px[..(w * rows) as usize].iter_mut().enumerate() {
-                        let (x, y) = ((i as i32 % w) as f32, (y0 + i as i32 / w) as f32);
+                    let mut lines: Vec<(usize, &mut [u32])> = px[..(w * rows) as usize].chunks_mut(w as usize).enumerate().collect();
+                    inku_core::compute::par_each(&mut lines, |(row, line)| for (x, p) in line.iter_mut().enumerate() {
+                        let (x, y) = (x as f32, (y0 + *row as i32) as f32);
                         let a = if layer == 0 { 255.0 } else { 90.0 + 80.0 * ((x * 0.0021 + k).sin() * (y * 0.0017).cos()) };
                         let r = 128.0 + 100.0 * (x * 0.013 + y * 0.004 + k).sin();
                         let g = 128.0 + 100.0 * (y * 0.011 - x * 0.003 + k).cos();
@@ -133,7 +144,7 @@ impl InkCanvas {
                         let a = a.clamp(0.0, 255.0);
                         let m = |c: f32| (c.clamp(0.0, 255.0) * a / 255.0) as u8;
                         *p = u32::from_ne_bytes([m(r), m(g), m(b), a as u8]);
-                    }
+                    });
                     st.doc.write_rect(inku_core::raster::IRect { x0: 0, y0, x1: w, y1: y0 + rows }, &px[..(w * rows) as usize]);
                 }
                 st.doc.end_stroke();

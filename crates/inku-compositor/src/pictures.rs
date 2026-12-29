@@ -14,13 +14,13 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-const SHADER: &str = include_str!("pictures.wgsl");
+const SHADER: &str = concat!(include_str!("dither.wgsl"), include_str!("pictures.wgsl"));
 
 /// A family's slots are squares of this side; its mip levels go down to `LAST`.
-pub const PICTURE_SIDES: [u32; 4] = [192, 384, 768, 1536];
+pub const PICTURE_SIDES: [u32; 5] = [96, 192, 384, 768, 1536];
 const LAST: u32 = 24;
 /// Slots in a page of the smallest family; every page takes about as much memory (38 MB).
-const PAGE_SLOTS: u32 = 192;
+const PAGE_SLOTS: u32 = 768;
 
 /// Mip levels of a slot in family `family`.
 fn levels(family: usize) -> u32 {
@@ -39,7 +39,9 @@ struct WallUniform {
     bottom: f32,
     above: f32,
     below: f32,
-    pad: [f32; 3],
+    seam: f32,
+    pad: [f32; 2],
+    hole: [f32; 4],
 }
 
 #[repr(C)]
@@ -114,6 +116,9 @@ pub struct PictureFrame<'a> {
     /// From where to where it is drawn (y on the wall), and over how much of that it fades at the top and the bottom.
     pub sight: (f32, f32),
     pub fades: (f32, f32),
+    /// Nothing is drawn from (x, y) to (x, y) here (none: all 0); and over how much it goes out towards the top and bottom of that.
+    pub hole: [f32; 4],
+    pub seam: f32,
     /// The corners' radius (wall pixels).
     pub round: f32,
     /// Each picture mirrored in its place: left-right, top-bottom.
@@ -370,7 +375,7 @@ impl Pictures {
         self.tick += 1;
         let (width, height) = ((f.size.0 * f.scale).ceil().max(1.0) as u32, (f.size.1 * f.scale).ceil().max(1.0) as u32);
         let px = f.to_screen.m[0].hypot(f.to_screen.m[1]) * f.scale;
-        let uniform = WallUniform { m: f.to_screen.m, t: f.to_screen.t, size: [f.size.0, f.size.1], blank: f.blank, px, top: f.sight.0, bottom: f.sight.1, above: f.fades.0, below: f.fades.1, pad: [0.0; 3] };
+        let uniform = WallUniform { m: f.to_screen.m, t: f.to_screen.t, size: [f.size.0, f.size.1], blank: f.blank, px, top: f.sight.0, bottom: f.sight.1, above: f.fades.0, below: f.fades.1, seam: f.seam, pad: [0.0; 2], hole: f.hole };
         // Page by page (pictures do not lie over each other, so their order does not matter); the marks last.
         let mut order: Vec<&PictureDraw> = f.pictures.iter().collect();
         let page_of = |p: &PictureDraw| p.slot.map(|s| (s.at.0, s.at.1));
@@ -503,13 +508,15 @@ mod tests {
         let Some((_canvas, _guard)) = crate::testing::test_canvas() else { return };
         let mut wall = Pictures::try_new().unwrap();
         let (large, small) = (put(&mut wall, &halves(300, 150)), put(&mut wall, &halves(40, 20)));
-        let draw_grey = |wall: &mut Pictures, mirror: bool, zoom: f32, sight: (f32, f32), fades: (f32, f32), grey: f32| {
+        let draw_grey = |wall: &mut Pictures, mirror: bool, zoom: f32, sight: (f32, f32), fades: (f32, f32), grey: f32, (hole, seam): ([f32; 4], f32)| {
             let frame = PictureFrame {
                 size: (200.0, 100.0),
                 scale: 1.0,
                 to_screen: Affine { m: [zoom, 0.0, 0.0, zoom], t: [0.0; 2] },
                 sight,
                 fades,
+                hole,
+                seam,
                 round: 6.0,
                 mirror: (mirror, false),
                 blank: [0.0, 0.5, 0.0, 0.5],
@@ -529,7 +536,7 @@ mod tests {
             let pixels = wall.read_newest();
             (texture, move |x: usize, y: usize| <[u8; 4]>::try_from(&pixels[(y * 200 + x) * 4..][..4]).unwrap())
         };
-        let draw = |wall: &mut Pictures, mirror: bool, zoom: f32, sight: (f32, f32), fades: (f32, f32)| draw_grey(wall, mirror, zoom, sight, fades, 0.0);
+        let draw = |wall: &mut Pictures, mirror: bool, zoom: f32, sight: (f32, f32), fades: (f32, f32)| draw_grey(wall, mirror, zoom, sight, fades, 0.0, ([0.0; 4], 0.0));
         let all = (0.0, 100.0);
         let (red, blue, clear) = ([255, 0, 0, 255], [0, 0, 255, 255], [0; 4]);
         let near = |a: [u8; 4], b: [u8; 4]| assert!(a.iter().zip(b).all(|(a, b)| a.abs_diff(b) < 3), "{a:?} is not {b:?}");
@@ -552,15 +559,24 @@ mod tests {
         near(at(20, 8), clear); // (scrolled past)
         let (_, at) = draw(&mut wall, false, 1.0, (0.0, 80.0), (0.0, 60.0));
         near(at(20, 10), red);
-        near(at(20, 34), [193, 0, 0, 193]); // (going out)
+        near(at(20, 34), [217, 0, 0, 217]); // (going out)
         near(at(50, 82), clear);
         near(at(193, 75), [255; 4]); // (a mark that stays)
         let (_, at) = draw(&mut wall, false, 0.1, all, (0.0, 0.0));
         near(at(2, 2), red);
         near(at(7, 2), blue);
-        let (_, at) = draw_grey(&mut wall, false, 1.0, all, (0.0, 0.0), 1.0);
+        let (_, at) = draw_grey(&mut wall, false, 1.0, all, (0.0, 0.0), 1.0, ([0.0; 4], 0.0));
         near(at(120, 25), [38, 38, 38, 128]); // (red, without its colour)
         near(at(20, 25), red);
+        let hole = [15.0, 20.0, 45.0, 80.0];
+        let (_, at) = draw_grey(&mut wall, false, 1.0, all, (0.0, 0.0), 0.0, (hole, 0.0));
+        near(at(30, 30), clear); // (nothing is ever drawn in the hole)
+        near(at(30, 18), red); // (and all is there up to its edge)
+        near(at(10, 30), red);
+        let (_, at) = draw_grey(&mut wall, false, 1.0, all, (0.0, 0.0), 0.0, (hole, 19.0));
+        near(at(30, 30), clear);
+        near(at(30, 10), [128, 0, 0, 128]); // (halfway to it)
+        near(at(10, 10), red); // (and not beside it)
         drop((large, small));
         wall.release_empty_pages();
         assert!(wall.pages.iter().flatten().all(Option::is_none));

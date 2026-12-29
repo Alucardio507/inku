@@ -26,8 +26,8 @@ label:disabled { color: alpha(@inku_text, 0.60); }
 button:hover { background-color: alpha(@inku_well, 0.24); }
 button:checked, button.suggested-action { background-color: @inku_chosen; color: @inku_on_chosen; }
 /* Pressed: as what is chosen, in every panel (`:active` so often, to come before their own rules). */
-button:active:active:active:active:not(.ink-colour-button) { background-color: @inku_chosen; color: @inku_on_chosen; }
-button:active:active:active:active:not(.ink-colour-button) label { color: @inku_on_chosen; }
+button:active:active:active:not(.ink-in-menu):not(.ink-colour-button) { background-color: @inku_chosen; color: @inku_on_chosen; }
+button:active:active:active:not(.ink-in-menu):not(.ink-colour-button) label { color: @inku_on_chosen; }
 button.suggested-action:hover { background-color: mix(@inku_chosen, @inku_on_chosen, 0.18); }
 button:focus-visible, scale:focus-visible, check:focus-visible { outline-color: @inku_accent; }
 entry, spinbutton {
@@ -75,3 +75,23 @@ popover listview > row:selected label, popover listview > row:selected image { c
    it exactly 0, what GTK clamped it to anyway, so nothing moves. */
 scrollbar.vertical slider { min-width: 8px; }
 scrollbar.horizontal slider { min-height: 8px; }
+/* In the see-through title bar: a halo as the title's instead of a ground. */
+.ink-winbar button.tool {
+    min-width: 26px;
+    min-height: 26px;
+    padding: 0;
+    border: none;
+    border-radius: 7px;
+    background-color: transparent;
+    color: @inku_text;
+    font-size: 12px;
+    text-shadow: 0 0 2px @inku_ground, 0 0 3px @inku_ground, 0 0 5px @inku_ground;
+}
+.ink-winbar button.tool:checked, .ink-winbar button.tool.on { background-color: alpha(@inku_text, 0.16); }
+.ink-winbar button.tool:hover { background-color: alpha(@inku_text, 0.24); }
+.ink-winbar button.tool label { opacity: 1; color: @inku_text; }
+.ink-winbar button.tool > box { margin: 0 7px; }
+.ink-winbar button.folder label { font-weight: 600; }
+/* (In a button as faded as its text.) */
+.ink-icon:disabled { opacity: 0.5; }
+button .ink-icon:disabled { color: alpha(@inku_text, 0.50); opacity: 1; }

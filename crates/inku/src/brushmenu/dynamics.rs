@@ -10,6 +10,7 @@ use super::{Ctx, Edit};
 use inku_brush::dynamics::{Binding, Curve, Dynamics, Input, Inputs, Sensor, MAX_INPUTS};
 use inku_brush::preset::BrushPreset;
 use inku_brush::tool::Tool;
+use inku_ui::icon::{self, Icon};
 use gtk4 as gtk;
 use gtk::prelude::*;
 use std::cell::Cell;
@@ -252,11 +253,11 @@ impl DynamicsPage {
             inputs.push(b);
         }
         inputs_row.append(&slots);
-        let add = gtk::Button::with_label("+");
+        let add = gtk::Button::builder().child(&Icon::new(icon::PLUS)).build();
         add.add_css_class("ink-chip");
         add.set_focusable(false);
         add.set_tooltip_text(Some("Add a sensor: the response is the product of every sensor's."));
-        let remove = gtk::Button::with_label("−");
+        let remove = gtk::Button::builder().child(&Icon::new(icon::MINUS)).build();
         remove.add_css_class("ink-chip");
         remove.set_focusable(false);
         remove.set_tooltip_text(Some("Remove this sensor."));

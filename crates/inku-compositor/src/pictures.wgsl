@@ -9,8 +9,9 @@ struct Wall {
     bottom: f32,      // to here is drawn (wall pixels),
     above: f32,       // coming in over this much at its top
     below: f32,       // and going out over this much at its bottom
-    pad: f32,
-    pad2: vec2<f32>,
+    seam: f32,        // going out over this much towards the top and bottom of the hole
+    pad: vec2<f32>,
+    hole: vec4<f32>,  // nothing is drawn from (x, y) to (z, w)
 };
 
 struct Inst {
@@ -20,6 +21,8 @@ struct Inst {
     p: vec4<f32>,      // slot; opacity; how much of the picture shows over the blank; a frame's width (0: a picture)
     q: vec4<f32>,      // corner radius; 1: it does not fade at the top and the bottom; how grey a picture is; 1: a tick, not a frame
 };
+
+const SOFT: f32 = 28.0;
 
 @group(0) @binding(0) var<uniform> wall: Wall;
 @group(0) @binding(1) var<storage, read> insts: array<Inst>;
@@ -60,13 +63,24 @@ fn off_line(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
 fn fs(in: VOut) -> @location(0) vec4<f32> {
     let i = insts[in.index];
     // (Derivatives first: they need uniform control flow.)
-    let dx = dpdx(in.at) / i.rect.zw * i.uv.zw;
-    let dy = dpdy(in.at) / i.rect.zw * i.uv.zw;
+    var dx = dpdx(in.at) / i.rect.zw * i.uv.zw;
+    var dy = dpdy(in.at) / i.rect.zw * i.uv.zw;
     if in.at.y < wall.top || in.at.y > wall.bottom {
         discard;
     }
     let near = min((in.at.y - wall.top) / max(wall.above, 0.001), (wall.bottom - in.at.y) / max(wall.below, 0.001));
-    let fade = max(clamp(near, 0.0, 1.0), i.q.y);
+    var fade = max(smoothstep(0.0, 1.0, near), i.q.y);
+    if in.at.x > wall.hole.x && in.at.x < wall.hole.z {
+        let before = max(wall.hole.y - in.at.y, in.at.y - wall.hole.w);
+        if before < 0.0 {
+            discard;
+        }
+        fade *= smoothstep(0.0, max(wall.seam, 0.001), before);
+    }
+    // What goes out goes out of focus too, over up to `SOFT` device pixels: so it leaves as one, not as a cut picture.
+    let soft = 1.0 + (SOFT - 1.0) * (1.0 - fade) * (1.0 - fade);
+    dx *= soft;
+    dy *= soft;
     // Signed distance to the rounded outline, less than 0 inside; the edge is one device pixel wide.
     let half = i.rect.zw * 0.5;
     let r = min(i.q.x, min(half.x, half.y));
@@ -103,5 +117,6 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
     // (The weights of the value view, `inku_core::looking::value_matrix`.)
     c = vec4<f32>(mix(c.rgb, vec3<f32>(dot(c.rgb, vec3<f32>(0.299, 0.587, 0.114))), i.q.z), c.a);
     c = vec4<f32>(mix(c.rgb, i.colour.rgb * c.a, i.colour.a), c.a);
-    return c * (cover * i.p.y);
+    let all = c * (cover * i.p.y);
+    return select(all, clamp(all + dither(in.pos.xy), vec4<f32>(0.0), vec4<f32>(1.0)), fade < 1.0 && cover > 0.0);
 }

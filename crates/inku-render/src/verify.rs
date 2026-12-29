@@ -109,8 +109,9 @@ impl TileTextureCache {
             if self.is_ahead(&key) || self.group_painted(&key) {
                 continue;
             }
-            let shown_rev = self.textures.get(&key).map(|e| e.revision);
-            if !strict && self.stale_ok.contains(&key) && shown_rev.is_some_and(|r| r != meta.revision) {
+            let factor = 1 << slot.exp();
+            let shown_rev = self.textures.get(&TileKey { mip_factor: factor, gpu_mips: self.gpu_flag(self.smooth, factor), ..key }).map(|e| e.revision);
+            if !strict && shown_rev.is_some_and(|r| r != meta.revision) {
                 // A deferred refresh showing an older picture: how long does it last, and is it
                 // the picture that was on screen before (not one many edits old)?
                 let frames = self.verify_stale.entry(key).or_insert(0);

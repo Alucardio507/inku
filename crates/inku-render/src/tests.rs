@@ -636,20 +636,45 @@ fn live_layers_show_apart_between_merged_groups() {
     }
 }
 
-/// A change of live layers over more pictures than a pass merges: what was shown stays until the
-/// new segments are built in view, never a hole meanwhile; then the new ones, exact.
-#[test]
-fn switching_live_layers_never_shows_holes() {
-    // (8 x 8 positions of 10 layers: more than a pass merges, `MERGE_LAYERS_PER_PASS`.)
+/// 8 x 8 positions of 10 layers: more than a pass merges (`MERGE_LAYERS_PER_PASS`).
+fn deep_stack() -> LayerStack {
     let (w, h) = (2048, 2048);
-    let Some((mut cache, _gtk)) = gpu_cache() else { return };
     let layer = |shade: u8| {
         let rgba: Vec<u8> = (0..(w * h) as u32)
             .flat_map(|i| if (i % w as u32 + shade as u32) % 9 < 4 { [shade, 40, 90, 255] } else { [0, 0, 0, 0] })
             .collect();
         doc::LayerData { name: "l".into(), visible: true, locked: false, opacity: 1.0, pixels: doc::data_from_pixels(w, h, 4, &rgba) }
     };
-    let mut stack = LayerStack::from_data(doc::StackData { w, h, layers: (0..10).map(|i| layer(i * 25)).collect(), active: 1 });
+    LayerStack::from_data(doc::StackData { w, h, layers: (0..10).map(|i| layer(i * 25)).collect(), active: 1 })
+}
+
+/// A whole layer edited again and again while the zoom goes on: the view still shows other
+/// levels, and what was on screen stays there until its new picture is built, never a hole.
+#[test]
+fn edits_while_a_zoom_is_built_never_show_holes() {
+    for smooth in [false, true] {
+        let Some((mut cache, _gtk)) = gpu_cache() else { return };
+        let mut stack = deep_stack();
+        let (tw, th) = stack.tile_grid();
+        settle(&mut cache, &mut stack, 4, smooth);
+        for (n, factor) in [1u8, 1, 2, 2, 8, 1].into_iter().enumerate() {
+            stack.invert_layers(&[n]);
+            cache.prepare_visible_tiles(&mut stack, 0, 0, tw - 1, th - 1, factor, smooth, 0, 0);
+            for (tx, ty) in (0..th).flat_map(|ty| (0..tw).map(move |tx| (tx, ty))) {
+                assert!(cache.tile_texture(&stack, PROJECTION, tx, ty).is_some(), "edit {n} at 1/{factor}: a hole at ({tx},{ty})");
+            }
+        }
+        settle(&mut cache, &mut stack, 1, smooth);
+        check(&mut cache, &mut stack, 1, smooth, "edits while zooming");
+    }
+}
+
+/// A change of live layers over more pictures than a pass merges: what was shown stays until the
+/// new segments are built in view, never a hole meanwhile; then the new ones, exact.
+#[test]
+fn switching_live_layers_never_shows_holes() {
+    let Some((mut cache, _gtk)) = gpu_cache() else { return };
+    let mut stack = deep_stack();
     let (tw, th) = stack.tile_grid();
     cache.set_live_layers(&[]);
     settle(&mut cache, &mut stack, 4, true);

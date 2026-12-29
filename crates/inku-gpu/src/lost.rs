@@ -58,8 +58,9 @@ pub(crate) fn lose_later_if_asked(context: &std::sync::Arc<GpuContext>) {
     let _ = std::thread::Builder::new().name("inku-gpu-lose".into()).spawn(move || {
         std::thread::sleep(Duration::from_secs_f64(secs));
         if let Some(context) = weak.upgrade() {
-            context.device.destroy();
+            // (Said first, as the driver's own word of it comes with the call that fails.)
             declare_lost("destroyed on purpose (INKU_GPU_LOSE)");
+            context.device.destroy();
         }
     });
 }

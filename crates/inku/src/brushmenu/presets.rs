@@ -8,6 +8,7 @@ use super::Edit;
 use inku_brush::library::{builtins, name_of, Library, Named};
 use inku_brush::preset::BrushPreset;
 use inku_brush::tool::Tool;
+use inku_ui::icon::{self, Icon};
 use gtk4 as gtk;
 use gtk::{glib, prelude::*};
 use std::cell::{Cell, RefCell};
@@ -46,7 +47,7 @@ impl Presets {
         label.set_xalign(0.0);
         label.set_hexpand(true);
         label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        let arrow = gtk::Label::new(Some("▾"));
+        let arrow = Icon::new(icon::DOWN);
         arrow.add_css_class("dim");
         let inside = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         inside.append(&label);
@@ -69,11 +70,9 @@ impl Presets {
         none_yet.set_xalign(0.0);
         none_yet.set_wrap(true);
         none_yet.add_css_class("dim");
-        let save = gtk::Button::with_label("Save as…");
-        save.set_focusable(false);
+        let (save, _) = icon::button(icon::SAVE, "Save as…");
         save.set_tooltip_text(Some("Keep the brush as it is now under a name of its own."));
-        let delete = gtk::Button::with_label("Delete");
-        delete.set_focusable(false);
+        let (delete, _) = icon::button(icon::BIN, "Delete");
         delete.set_tooltip_text(Some("Forget this brush of yours."));
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         actions.set_homogeneous(true);
@@ -91,7 +90,7 @@ impl Presets {
         list.set_size_request(280, -1);
 
         let menu = gtk::Popover::new();
-        menu.set_parent(&button);
+        inku_ui::window::hang(&menu, &button);
         menu.set_position(gtk::PositionType::Bottom);
         menu.set_has_arrow(false);
         // Non-grabbing like the editor itself (see `paint::mode_chooser`); the editor closes it.
@@ -238,8 +237,8 @@ impl Presets {
         let hint = gtk::Label::new(Some("A brush of yours with the same name is replaced."));
         hint.add_css_class("dim");
         hint.set_xalign(0.0);
-        let cancel = gtk::Button::with_label("Cancel");
-        let save = gtk::Button::with_label("Save");
+        let ((cancel, _), (save, _)) = (icon::button(icon::BACK, "Cancel"), icon::button(icon::SAVE, "Save"));
+        [&cancel, &save].into_iter().for_each(|b| b.set_focusable(true)); // (a window of its own, with the keyboard)
         save.add_css_class("suggested-action");
         let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         buttons.set_halign(gtk::Align::End);

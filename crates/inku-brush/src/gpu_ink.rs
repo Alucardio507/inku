@@ -65,6 +65,8 @@ const MAX_RESOLVE_CHUNKS: usize = 32;
 const TILE_SIZE: usize = inku_doc::TILE as usize;
 const TILE_PIXELS: usize = TILE_SIZE * TILE_SIZE;
 pub const SLOT_BYTES: u64 = (TILE_PIXELS * 4) as u64;
+/// Tiles a core copies at a time for the GPU (fewer than four such shares: one core does it).
+const UPLOAD_SHARE: usize = 32;
 const NO_SLOT: u32 = u32::MAX;
 /// Two u64 timestamps travel at the end of each submit's readback.
 const TIMESTAMP_BYTES: u64 = 16;
@@ -601,27 +603,47 @@ impl GpuBrushEngine {
         self.slot_of.get(tile).is_some_and(|&slot| slot != NO_SLOT)
     }
 
-    /// Make a tile resident. `base` is the tile as it was before the stroke (`TILE * TILE`
-    /// pixels, tile-major rows); its stroke alpha starts at zero.
-    pub(crate) fn upload_tile(&mut self, tile: usize, base: &[u32]) -> Result<(), ()> {
-        if tile >= self.slot_of.len() || base.len() != TILE_PIXELS {
+    /// Make `tiles` resident (each once, none is yet): their pixels as they were before the
+    /// stroke (None: blank); their stroke alpha starts at zero. All in one buffer, blank ones cleared on the GPU: a brush thousands of pixels wide starts on thousands.
+    pub(crate) fn upload_tiles(&mut self, mut tiles: Vec<(usize, Option<&[u32]>)>) -> Result<(), ()> {
+        if tiles.iter().any(|(tile, base)| *tile >= self.slot_of.len() || base.is_some_and(|b| b.len() != TILE_PIXELS)) {
             return Err(());
         }
-        if self.slot_of[tile] != NO_SLOT {
-            return Ok(());
+        let (Some(low), Some(high)) = (tiles.iter().map(|t| t.0).min(), tiles.iter().map(|t| t.0).max()) else { return Ok(()) };
+        tiles.sort_by_key(|(_, base)| base.is_none());
+        let drawn = tiles.partition_point(|(_, base)| base.is_some());
+        let first = self.slot_tile.len();
+        let needed = (first + tiles.len()) as u32;
+        if needed > self.resident.as_ref().ok_or(())?.slots {
+            self.grow(needed)?;
         }
-        let slot = self.slot_tile.len() as u32;
-        if slot >= self.resident.as_ref().ok_or(())?.slots {
-            self.grow(slot + 1)?;
-        }
-        let offset = slot as u64 * SLOT_BYTES;
+        let base = &self.resident.as_ref().ok_or(())?.base;
         let queue = &self.context.queue;
-        let resident = self.resident.as_ref().ok_or(())?;
-        queue.write_buffer(&resident.base, offset, bytemuck::cast_slice(base));
-        queue.write_buffer(&self.table, tile as u64 * 4, bytemuck::bytes_of(&slot));
-        inku_diag::perf::gpu_tile_upload(SLOT_BYTES);
-        self.slot_of[tile] = slot;
-        self.slot_tile.push(tile);
+        let offset = |slot: usize| slot as u64 * SLOT_BYTES;
+        if let Some(size) = wgpu::BufferSize::new(offset(drawn)) {
+            let mut view = queue.write_buffer_with(base, offset(first), size).ok_or(())?;
+            let slots = view.slice(..).into_chunks::<{ SLOT_BYTES as usize }>().0;
+            let mut copies: Vec<_> = slots.into_iter().map(Some).zip(tiles.iter().filter_map(|t| t.1)).collect();
+            // (On several cores only for very many: waking them for a few costs the frame more than it saves.)
+            inku_core::compute::par_chunks(&mut copies, UPLOAD_SHARE, |_, copies| {
+                for (slot, pixels) in copies {
+                    if let Some(slot) = slot.take() {
+                        wgpu::WriteOnly::<[u8]>::from(slot).copy_from_slice(bytemuck::cast_slice(pixels));
+                    }
+                }
+            });
+        }
+        if drawn < tiles.len() {
+            let mut encoder = self.context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku GPU blank stroke tiles") });
+            encoder.clear_buffer(base, offset(first + drawn), Some(offset(tiles.len() - drawn)));
+            self.context.submit_with("brush blank tiles", format!("{} tiles", tiles.len() - drawn), [encoder.finish()]);
+        }
+        for (n, &(tile, _)) in tiles.iter().enumerate() {
+            self.slot_of[tile] = (first + n) as u32;
+            self.slot_tile.push(tile);
+        }
+        queue.write_buffer(&self.table, low as u64 * 4, bytemuck::cast_slice(&self.slot_of[low..=high]));
+        (0..drawn).for_each(|_| inku_diag::perf::gpu_tile_upload(SLOT_BYTES));
         Ok(())
     }
 

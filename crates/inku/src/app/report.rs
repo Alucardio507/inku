@@ -42,7 +42,7 @@ pub(super) fn ask_report(app: &Rc<App>) {
 
 fn show_card(app: &Rc<App>, shot: Option<gdk::Texture>) {
     let card = ask_column();
-    card.append(&ask_head("?", "Report a problem", "Saves a folder on this computer, to give to whoever fixes it. Nothing is sent."));
+    card.append(&ask_head(icon::FLAG, "Report a problem", "Saves a folder on this computer, to give to whoever fixes it. Nothing is sent."));
 
     let words = gtk::TextView::new();
     words.set_wrap_mode(gtk::WrapMode::WordChar);
@@ -72,8 +72,8 @@ fn show_card(app: &Rc<App>, shot: Option<gdk::Texture>) {
         card.append(&with_picture);
     }
 
-    let cancel = ask_button("Cancel", Some("Esc"));
-    let save = ask_button("↓ Save report", Some("Ctrl+↩"));
+    let cancel = ask_button(icon::BACK, "Cancel", Some("Esc"));
+    let save = ask_button(icon::SAVE, "Save report", Some("Ctrl+↩"));
     save.add_css_class("ink-ask-save");
     let gap = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     gap.set_hexpand(true);

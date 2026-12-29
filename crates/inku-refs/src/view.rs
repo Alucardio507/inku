@@ -411,6 +411,8 @@ mod imp {
         pub ticking: Cell<bool>,
         /// And for the living background, which goes on.
         pub living: Cell<bool>,
+        /// What this window's frames take.
+        pub frames: inku_diag::perf::Frames,
         pub on_side: RefCell<Option<Box<dyn Fn(isize)>>>,
         pub on_view: RefCell<Option<Box<dyn Fn()>>>,
         pub on_hover: RefCell<Option<Box<dyn Fn(Option<String>)>>>,
@@ -444,7 +446,7 @@ mod imp {
                 beside: [false; 2],
                 arrows: Default::default(),
             };
-            PictureView { wall: Wall::default(), badge: RefCell::default(), on_hover: RefCell::default(), hovered: RefCell::default(), state: RefCell::new(state), ticking: Cell::new(false), living: Cell::new(false), on_side: RefCell::default(), on_view: RefCell::default() }
+            PictureView { wall: Wall::default(), badge: RefCell::default(), on_hover: RefCell::default(), hovered: RefCell::default(), state: RefCell::new(state), ticking: Cell::new(false), living: Cell::new(false), frames: Default::default(), on_side: RefCell::default(), on_view: RefCell::default() }
         }
     }
 
@@ -514,6 +516,7 @@ mod imp {
         }
 
         fn snapshot(&self, snap: &gtk::Snapshot) {
+            let _time = self.frames.draw_timer();
             let dpi = self.obj().native().and_then(|n| n.surface()).map_or(1.0, |s| s.scale()).max(1.0);
             let mut st = self.state.borrow_mut();
             st.view.dpi = dpi;
@@ -565,6 +568,10 @@ impl Default for PictureView {
 }
 
 impl PictureView {
+    pub fn frames(&self) -> inku_diag::perf::Frames {
+        self.imp().frames.clone()
+    }
+
     /// Show this picture, from where the one before it was looked at (see `State::replace`).
     pub fn set_picture(&self, picture: Option<Picture>) {
         let mut moved = false;
@@ -873,7 +880,11 @@ impl PictureView {
             }
             if scrolls {
                 let k = w.imp().state.borrow().wall().1;
-                w.wall().scroll(notches / k * NOTCH);
+                if c.unit() == gdk::ScrollUnit::Wheel && w.wall().rings() {
+                    w.wall().turn(notches);
+                } else {
+                    w.wall().scroll(notches / k * NOTCH);
+                }
             } else if notches != 0.0 {
                 w.change(|st| {
                     let (picture, pointer) = (st.size(), st.pointer);
@@ -985,6 +996,11 @@ impl PictureView {
     /// The living background's picture now.
     pub fn backdrop(&self) -> Option<gdk::Texture> {
         self.imp().state.borrow().backdrop.as_ref().and_then(|b| b.texture().cloned())
+    }
+
+    /// The picture is drawn, all of it.
+    pub fn shows(&self) -> bool {
+        self.imp().state.borrow().drawn
     }
 
     /// The left, upper, right and lower edge of the picture (upright) on the wall.

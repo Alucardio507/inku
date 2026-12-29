@@ -36,7 +36,11 @@ pub(super) struct Finishing {
 }
 
 /// A layer's tiles a stroke writes into on `writes_thread` (taken out when it ends).
-pub(super) type SharedWrites = std::sync::Arc<std::sync::Mutex<Option<inku_doc::TileWrites>>>;
+pub(super) struct StrokeWrites {
+    tiles: std::sync::Arc<std::sync::Mutex<Option<inku_doc::TileWrites>>>,
+    /// (`TileWrites::lifted`, without waiting for the thread that writes.)
+    lifted: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
 
 /// Run `job` on the one thread that writes strokes' results. (One thread kept for the app's life,
 /// not one per stroke: each new thread got its own allocator arena, which kept ~80 MB more.)
@@ -104,7 +108,7 @@ impl State {
     /// elsewhere so far joins it (waited for): a tile the GPU canvas could not take shows
     /// only from the document.
     fn bring_writes_home(&mut self) {
-        let Some(shared) = self.stroke_writes.take() else { return };
+        let Some(StrokeWrites { tiles: shared, .. }) = self.stroke_writes.take() else { return };
         if let Some(s) = self.stroke.as_mut() {
             s.stop_elsewhere();
         }
@@ -136,7 +140,7 @@ impl State {
     /// out mid-stroke, the levels ahead) has the stroke instead of the layer before it. Never
     /// waits: the writer busy means the next frame.
     fn show_stroke_writes(&mut self) {
-        let Some(shared) = self.stroke_writes.as_ref() else { return };
+        let Some(StrokeWrites { tiles: shared, .. }) = self.stroke_writes.as_ref() else { return };
         let Ok(mut guard) = shared.try_lock() else { return };
         if let Some(writes) = guard.as_mut() {
             self.doc.show_writes(writes);
@@ -274,7 +278,8 @@ impl State {
                 // them in took the UI thread up to 10 ms at a time with a large brush.)
                 if capture && inku_diag::flags::ASYNC_WRITES.on()
                     && let Some(writes) = self.doc.take_writes() {
-                        let shared: SharedWrites = std::sync::Arc::new(std::sync::Mutex::new(Some(writes)));
+                        let lifted = writes.lifted.clone();
+                        let shared = std::sync::Arc::new(std::sync::Mutex::new(Some(writes)));
                         let to = shared.clone();
                         s.write_elsewhere(Box::new(move |job| {
                             let to = to.clone();
@@ -285,7 +290,7 @@ impl State {
                                     }
                             }));
                         }));
-                        self.stroke_writes = Some(shared);
+                        self.stroke_writes = Some(StrokeWrites { tiles: shared, lifted });
                     }
                 if style.blend {
                     // Picking paint up from the layers around the selected one (see `PickFrom`).
@@ -418,7 +423,8 @@ impl State {
         }
         self.apply_gpu_stroke();
         if let Some(mut stroke) = self.stroke.take() {
-            if let Some(shared) = self.stroke_writes.take() {
+            if let Some(StrokeWrites { tiles: shared, lifted }) = self.stroke_writes.take() {
+                lifted.store(true, std::sync::atomic::Ordering::Relaxed);
                 // Written elsewhere all along: the rest goes there too, the undo step is worked
                 // out there, and the document takes it all in a frame later (`pump_finishing`).
                 stroke.end_elsewhere(&mut self.doc);
@@ -439,6 +445,7 @@ impl State {
                 // (`settle`). Lifting the pen after a canvas-wide stroke took ~9 ms here.
                 match (stroke.detach(&mut self.doc), self.doc.take_writes()) {
                     (Some(job), Some(mut writes)) => {
+                        writes.lifted.store(true, std::sync::atomic::Ordering::Relaxed);
                         let (tx, rx) = std::sync::mpsc::channel();
                         writes_thread(Box::new(move || {
                             job(&mut writes);

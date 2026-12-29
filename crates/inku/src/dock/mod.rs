@@ -28,6 +28,7 @@ use inku_core::calc;
 use crate::canvas::InkCanvas;
 use crate::color::{self, ColorPopover};
 use inku_doc::LayerInfo;
+use inku_ui::icon::{self, Icon};
 use gtk4 as gtk;
 use gtk::{gdk, gio, glib, graphene, gsk, prelude::*};
 use std::cell::{Cell, RefCell};
@@ -163,6 +164,8 @@ struct Widgets {
     size_stack: gtk::Stack,
     size_entry: gtk::Entry,
     tool: gtk::Button,
+    tool_icon: Icon,
+    tool_label: gtk::Label,
     color_btn: gtk::Button,
     color_redraw: Box<dyn Fn()>,
     layers_btn: gtk::Button,

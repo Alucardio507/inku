@@ -336,7 +336,6 @@ impl TileTextureCache {
             self.signature = None;
             self.view_signature = None;
             self.required_keys.clear();
-            self.stale_ok.clear();
             self.standin_scan = None;
         }
     }
@@ -881,8 +880,9 @@ impl TileTextureCache {
             }
         }
 
-        // In view, on the GPU: edited first (they follow the pen), then those with nothing to
-        // show, then those shown from another level meanwhile.
+        // In view, on the GPU: edited first (they follow the pen; not all of a layer edited as a
+        // whole, whose previous pictures show meanwhile), then those with nothing to show, then
+        // those shown from another level meanwhile.
         let (view_cap, ahead_cap) = if smooth { RESIDENT_REDUCE_SMOOTH } else { RESIDENT_REDUCE_HARD };
         let mut budget = MERGE_LAYERS_PER_PASS;
         let mut uploads = INPUT_UPLOADS_PER_PASS;
@@ -907,17 +907,14 @@ impl TileTextureCache {
             refresh.retain(|want| !self.is_current(&want.key, want.revision));
             cold.retain(|want| !self.is_current(&want.key, want.revision));
         }
-        let in_view: Vec<Want> = refresh.iter().chain(&cold).chain(&urgent_wants).copied().collect();
-        let refreshed: HashSet<TileKey> = refresh.iter().map(|want| want.key).collect();
+        let (follow, later) = refresh.split_at(if refresh.len() > REFRESH_SYNC_TILES { 0 } else { refresh.len() });
+        let in_view: Vec<Want> = follow.iter().chain(&cold).chain(later).chain(&urgent_wants).copied().collect();
         let left = self.build_projection(stack, in_view, &mut budget, &mut uploads, view_cap);
         // What waits: shown from another level (or its previous picture) until it is built.
         let mut later_urgent: Vec<Want> = Vec::new();
         for want in left {
             wanted.insert(want.key, want.revision);
             required_set.insert(want.key);
-            if refreshed.contains(&want.key) {
-                self.stale_ok.insert(want.key);
-            }
             later_urgent.push(want);
         }
         // Stand-ins: the whole drawing at its coarsest level, what shows where nothing else is
@@ -1017,12 +1014,9 @@ impl TileTextureCache {
             };
             if switch_checks.iter().all(|(key, revision)| showable(self, key, *revision)) {
                 let tick = self.tick;
-                for (key, revision) in &switch_checks {
+                for (key, _) in &switch_checks {
                     if let Some(entry) = self.textures.get_mut(key) {
                         entry.used = tick;
-                        if entry.revision != *revision {
-                            self.stale_ok.insert(*key);
-                        }
                     }
                 }
                 self.shown = self.segments.clone();

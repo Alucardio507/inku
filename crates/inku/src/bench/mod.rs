@@ -12,7 +12,7 @@
 //!   INKU_BENCH_COMPARE=[base,]new            (compare result dirs, no window; see `inku-bench-stats`)
 //! An unknown scenario name exits 2 with a suggestion (never a silent normal start).
 //!
-//! Groups: `quick`, `full`, `io` (file save/open), `fx` (one effect's preview per scenario),
+//! Groups: `quick`, `full`, `evil` (past what anyone does; `evil.rs`), `io` (file save/open), `fx` (one effect's preview per scenario),
 //! `shots` (canvas pixels to `INKU_BENCH_SHOTS`
 //! to compare renderers), `ui` (popovers opened/closed by script; each step is captured from the
 //! real compositor with `spectacle` into `INKU_BENCH_SHOTS`, default `~/.cache/inku/shots`, so
@@ -106,6 +106,7 @@ mod scenarios;
 mod drive;
 mod report;
 mod env;
+mod evil;
 
 pub use self::{env::*, report::*, scenarios::*};
 use self::drive::*;
@@ -241,6 +242,7 @@ struct Run {
     ui_step: usize,
     /// `StrokeUnzoom`: the canvas drawn with the pen still down.
     held_pixels: Option<Vec<u8>>,
+    monkey: evil::Monkey,
     /// Everything measured, as data (`results.tsv`), with the run's context in its meta.
     res: stats::Results,
     /// One line per scenario (`INKU_BENCH_BRIEF`), and the run's warnings.
@@ -408,6 +410,7 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
         ui: Rc::new(ui),
         ui_step: 0,
         held_pixels: None,
+        monkey: Default::default(),
         res: stats::Results::default(),
         brief: String::new(),
         warnings: Vec::new(),

@@ -9,6 +9,7 @@ use inku_brush::blend::{AlphaLock, BlendMode};
 use inku_brush::mix::MixSpace;
 use inku_brush::preset::{BrushPreset, PickFrom, SmudgeKind};
 use inku_brush::tool::Tool;
+use inku_ui::icon::{self, Icon};
 use gtk4 as gtk;
 use gtk::prelude::*;
 use std::rc::Rc;
@@ -48,7 +49,7 @@ fn mode_chooser() -> (gtk::Box, gtk::Button, gtk::Label, gtk::Popover, Vec<gtk::
     let current = gtk::Label::new(Some(BlendMode::Normal.label()));
     current.set_xalign(0.0);
     current.set_hexpand(true);
-    let arrow = gtk::Label::new(Some("▾"));
+    let arrow = Icon::new(icon::DOWN);
     arrow.add_css_class("dim");
     let inside = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     inside.append(&current);
@@ -97,7 +98,7 @@ fn mode_chooser() -> (gtk::Box, gtk::Button, gtk::Label, gtk::Popover, Vec<gtk::
     let items: Vec<gtk::ToggleButton> = slots.into_iter().map(|b| b.expect("every blend mode is in a group")).collect();
 
     let menu = gtk::Popover::new();
-    menu.set_parent(&button);
+    inku_ui::window::hang(&menu, &button);
     menu.set_position(gtk::PositionType::Bottom);
     menu.set_has_arrow(false);
     // Non-grabbing like the editor itself; the editor closes it.

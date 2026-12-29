@@ -413,7 +413,7 @@ impl SmudgeGpu {
                 self.tile_px.resize(TILE_PIXELS, 0);
                 for ly in 0..TILE {
                     let from = ly * TILE;
-                    doc.read_row(ty * ts + ly as i32, tx * ts, &mut self.tile_px[from..from + TILE], false);
+                    doc.read_row(ty * ts + ly as i32, tx * ts, &mut self.tile_px[from..from + TILE]);
                 }
                 // Fresh device buffers read as zero, so a blank tile needs no upload at all.
                 if self.tile_px.iter().any(|&p| p != 0) {

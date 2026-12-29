@@ -245,9 +245,6 @@ pub struct TileTextureCache {
     short: pressure::Short,
     /// Residency is still being filled, or resident pictures wait for a pass: draw again.
     residency_busy: bool,
-    /// Edited tiles whose rebuild was deferred (a mass edit): until their picture arrives they
-    /// show the previous one, rather than nothing.
-    stale_ok: HashSet<TileKey>,
     /// How many textures were cached right after the last trim (see `TRIM_EVERY`).
     trimmed_len: usize,
     /// The pass of the last frame that was drawn tile by tile (`tile_texture`), and of the one
@@ -357,7 +354,6 @@ impl TileTextureCache {
         self.sources.clear();
         self.previews.clear();
         self.hidden_previews.clear();
-        self.stale_ok.clear();
         self.trimmed_len = 0;
         self.textures.clear();
         self.prepared.clear();

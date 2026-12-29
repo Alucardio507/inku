@@ -1,7 +1,10 @@
 //! The application: its window and wiring (`build_ui`), the file status in the title bar, the
 //! save / open / new flows and the cards that ask before anything is lost.
 
-use crate::{bench, perf_hud, settings};
+use crate::{bench, settings};
+use inku_ui::perf_hud::{self, PerfHud};
+use inku_ui::icon::{self, Icon};
+use inku_ui::window::FolderButton;
 use inku_file as io;
 use inku_core::calc;
 use inku_core::compute;
@@ -39,8 +42,8 @@ struct App {
     busy: Cell<bool>,
     force_close: Cell<bool>,
     last_dir: RefCell<Option<gio::File>>,
-    /// The folder the drawing on the canvas was saved to with the file chooser (this session
-    /// only; an open or a new canvas forgets it). Ctrl+S then saves a new, freshly named copy
+    /// The folder last saved to with the file chooser, opened from or picked in the title bar (this session
+    /// only; a new canvas keeps it). Ctrl+S then saves a new, freshly named copy
     /// there without asking (Ctrl+Shift+S always asks).
     save_folder: RefCell<Option<PathBuf>>,
     /// Name of the drawing on the canvas (three words, unless it came from an odd file name).
@@ -52,10 +55,6 @@ struct App {
     spent_secs: Cell<u64>,
     /// When the user last did anything in the window (the clock only runs while they do).
     last_activity: Cell<Instant>,
-    /// The performance readout shown in the title (empty when it is switched off).
-    perf_text: RefCell<String>,
-    /// User preference for showing the performance readout in the title.
-    performance_in_title: Cell<bool>,
     /// User preference for adding the app version to the title.
     show_version_in_title: Cell<bool>,
     /// The in-window title as last set: it is only set again when it really changes.
@@ -63,14 +62,34 @@ struct App {
     /// The same information, small and translucent in the corner of the window (there is no
     /// title bar to show it in).
     title_label: gtk::Label,
+    /// The folder saves go to, or where the file chooser starts.
+    folder: FolderButton,
     /// The togglable performance overlay (see perf_hud.rs).
-    perf_hud: Rc<perf_hud::PerfHud>,
+    perf_hud: Rc<PerfHud>,
     /// The window shape from Settings the window has now (picking another resizes it).
     window_ratio: Cell<(u32, u32)>,
 }
 
 impl App {
+    /// The folder in the title bar, and what Ctrl+S does with it.
+    fn show_folder(&self) {
+        let (saves, starts) = (self.save_folder.borrow(), self.last_dir.borrow().as_ref().and_then(|d| d.path()));
+        let tip = match (&*saves, &starts) {
+            (Some(dir), _) => format!("Ctrl+S saves a new copy in\n{}\nClick to pick another folder", dir.display()),
+            (None, Some(dir)) => format!("Ctrl+S asks where to save, starting in\n{}\nClick to pick the folder it saves to", dir.display()),
+            (None, None) => "Pick the folder Ctrl+S saves to".into(),
+        };
+        if let Some(dir) = saves.as_ref().or(starts.as_ref()) {
+            self.folder.show(dir);
+        }
+        self.folder.fit(self.window.width());
+        if self.folder.button.tooltip_text().as_deref() != Some(tip.as_str()) {
+            self.folder.button.set_tooltip_text(Some(&tip));
+        }
+    }
+
     fn update_title(&self) {
+        self.show_folder();
         // Short separators: the title is read at a glance, and every character costs width.
         const SEP: &str = " · ";
         let name = self.name.borrow().title().to_string();
@@ -79,8 +98,8 @@ impl App {
         let dirty = if self.canvas.is_dirty() { "• " } else { "◦ " };
         let tool = self.canvas.tool_label().map_or(String::new(), |t| format!(" [{t}]"));
         let spent = format_spent(self.spent_secs.get());
-        let perf = self.perf_text.borrow();
-        let perf = if self.performance_in_title.get() && !perf.is_empty() { format!("{SEP}{perf}") } else { String::new() };
+        let perf = self.perf_hud.title();
+        let perf = if !perf.is_empty() { format!("{SEP}{perf}") } else { String::new() };
         let (cw, ch) = self.canvas.canvas_size();
         let view = self.canvas.view_readout();
         let layer = self.canvas.active_layer_name().map_or(String::new(), |n| format!("{SEP}{n}"));
@@ -222,16 +241,16 @@ pub(crate) fn build_ui(gtk_app: &gtk::Application) {
     // ---- window chrome without a title bar ----
     // The canvas fills the whole window; the strip lies over its top edge.
     let title_label = gtk::Label::new(None);
-    let handle = inku_ui::window::title_bar(&title_label, None, None);
+    let folder = FolderButton::new("Pick a folder");
+    let handle = inku_ui::window::title_bar(&title_label, Some(folder.button.upcast_ref()), None);
     let root = gtk::Overlay::new();
     root.set_child(Some(dock.widget()));
     root.add_overlay(&handle);
     let file_status = FileStatus::new();
     root.add_overlay(&file_status.widget);
     // Over the canvas, under nothing: it takes no input, so the pen goes straight through it.
-    let perf_hud = perf_hud::PerfHud::new(canvas.frames());
+    let perf_hud = PerfHud::new(canvas.frames(), vec![pen_line()]);
     root.add_overlay(&perf_hud.widget);
-    perf_hud.set_visible(settings::performance_overlay());
 
     // The window opens in the shape set in Settings (4:3 unless changed), at a modest size.
     // (A benchmark always runs in the same window.)
@@ -260,29 +279,25 @@ pub(crate) fn build_ui(gtk_app: &gtk::Application) {
         dock,
         spent_secs: Cell::new(0),
         last_activity: Cell::new(Instant::now()),
-        perf_text: RefCell::new(String::new()),
-        performance_in_title: Cell::new(settings::performance_in_title()),
         show_version_in_title: Cell::new(settings::show_version_in_title()),
         last_title: RefCell::new(String::new()),
         title_label,
+        folder,
         perf_hud: perf_hud.clone(),
         window_ratio: Cell::new(settings::window_ratio()),
     });
 
+    app.folder.button.connect_clicked(glib::clone!(#[weak] app, move |_| {
+        glib::spawn_future_local(pick_folder(app));
+    }));
     follow_settings(&app);
     wait_for_gpu(&app);
     watch_gpu(&app);
     // ---- frame statistics (title bar) ----
     if perf::enabled() {
         time_the_rest();
-        // Count every frame GTK paints, on the frame clock's own time.
-        let frames = canvas.frames();
-        window.connect_realize(move |w| {
-            if let Some(clock) = w.frame_clock() {
-                let frames = frames.clone();
-                clock.connect_after_paint(move |c| frames.frame(inku_ui::pacing::frame_time(c)));
-            }
-        });
+        app.perf_hud.watch(&window, glib::clone!(#[weak] app, move || app.update_title()));
+        app.perf_hud.show(settings::performance_in_title(), settings::performance_overlay());
     }
 
     count_time_spent(&app);
@@ -308,9 +323,8 @@ fn follow_settings(app: &Rc<App>) {
         let weak = Rc::downgrade(app);
         app.dock.connect_settings_changed(move || {
             if let Some(app) = weak.upgrade() {
-                app.performance_in_title.set(settings::performance_in_title());
                 app.show_version_in_title.set(settings::show_version_in_title());
-                app.perf_hud.set_visible(settings::performance_overlay());
+                app.perf_hud.show(settings::performance_in_title(), settings::performance_overlay());
                 log::set_enabled(settings::diagnostic_log());
                 app.update_title();
                 // A new window shape shows at once, at the size it opens in at launch. A
@@ -397,25 +411,6 @@ fn count_time_spent(app: &Rc<App>) {
             log::tick(); // samples memory now and then, writes only when something changed
             glib::ControlFlow::Continue
         });
-
-        // The performance readout is refreshed ten times a second (raw per-frame numbers, see perf.rs).
-        if perf::enabled() {
-            let weak = Rc::downgrade(app);
-            glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
-                let Some(app) = weak.upgrade() else { return glib::ControlFlow::Break };
-                let title_perf = app.performance_in_title.get();
-                let hud_on = app.perf_hud.is_visible();
-                if title_perf || hud_on {
-                    let (now, hz) = (glib::monotonic_time(), refresh_hz(&app.window));
-                    if title_perf {
-                        *app.perf_text.borrow_mut() = app.canvas.frames().summary(now, hz);
-                        app.update_title();
-                    }
-                    app.perf_hud.update(now, hz);
-                }
-                glib::ControlFlow::Continue
-            });
-        }
     }
 
     {
@@ -741,7 +736,7 @@ fn wire_closing(app: &Rc<App>) {
                     title: "Quit without saving?",
                     detail: "The latest changes have not been saved; quitting now loses them.",
                     keep: "Keep",
-                    go: ("✕", "Quit"),
+                    go: (icon::CLOSE, "Quit"),
                     save: can_save,
                     facts: true,
                 };
@@ -795,4 +790,13 @@ fn time_the_rest() {
     }
     // SAFETY: the default context, before its loop polls again; `poll` keeps `g_poll`'s contract.
     unsafe { ffi::g_main_context_set_poll_func(ffi::g_main_context_default(), Some(poll)) };
+}
+
+/// What the pen costs: working in its movements, and the brush on the GPU.
+fn pen_line() -> perf_hud::Line {
+    perf_hud::Line::new("Pen", |s| {
+        let Some(us) = s.each(|t| t.input_total_us, |t| t.input_events) else { return Some("at rest".into()) };
+        let gpu = s.each(|t| t.gpu_exec_total_ns, |t| t.gpu_exec_count).map_or(String::new(), |ns| format!("  ·  brush {} ms", perf_hud::ms(ns / 1e6)));
+        Some(format!("{:.0}/s, {} ms each{gpu}", s.a_second(|t| t.input_events), perf_hud::ms(us / 1e3)))
+    })
 }

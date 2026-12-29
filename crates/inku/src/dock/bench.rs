@@ -70,6 +70,7 @@ impl Bench {
             });
         });
         let step = button("Step", "A thirtieth of a second on", stage::step);
+        step.set_child(Some(&icon::labelled(icon::STEP, "Step").0));
         step.set_sensitive(false);
         let stop = toggle("Pause", "Stops time. Colours, glass, line and sizes can still be changed and show at once; what fades in needs Step", {
             let step = step.clone();
@@ -78,12 +79,14 @@ impl Bench {
                 step.set_sensitive(on);
             }
         });
+        stop.set_child(Some(&icon::labelled(icon::PAUSE, "Pause").0));
         let pace = list(&PACES.map(|p| p.0), "How fast the picture goes. Test songs and Last 15 s slow down with it; music that is playing does not", |i| {
             stage::pace(PACES.get(i as usize).map_or(1.0, |p| p.1));
         });
         pace.set_selected(PLAIN_PACE);
         let skip = button("+10 s", "On by ten seconds at once: for what takes long to come", || stage::skip(SKIP));
         let begin = button("From start", "The song from its beginning, as if nothing had played before: shows how things come", stage::begin_anew);
+        begin.set_child(Some(&icon::labelled(icon::START, "From start").0));
         let views = list(&VIEWS.map(|v| v.0), &VIEWS.iter().map(|(name, about)| format!("{name}: {about}")).collect::<Vec<_>>().join("\n"), |i| stage::look(i as usize));
         let gap = line(0);
         gap.set_hexpand(true);

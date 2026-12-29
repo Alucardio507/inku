@@ -12,6 +12,10 @@
 
 use super::*;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+/// Cores a readback is written on once the stroke is waited for.
+const WRITERS: usize = 6;
 
 /// Where a brush readback's pixels are written (`Doc::write_rect` / `Doc::write_spans`).
 pub trait PixelSink {
@@ -49,6 +53,8 @@ pub struct TileWrites {
     damage: HashMap<usize, IRect>,
     own: HashSet<usize>,
     patches: Option<Vec<Patch>>,
+    /// Set when the pen has lifted: what is left is waited for, and may take several cores.
+    pub lifted: Arc<AtomicBool>,
 }
 
 impl Doc {
@@ -79,6 +85,7 @@ impl Doc {
             damage: HashMap::new(),
             own: HashSet::new(),
             patches: None,
+            lifted: Arc::default(),
         })
     }
 
@@ -222,29 +229,31 @@ impl PixelSink for TileWrites {
         // Per tile: its rows (a tile all of whose rows are written whole is new pixels only).
         let parts = tile_parts(&rows, self.tw, |_, _| {});
         let (tw, th) = (self.tw, self.th);
-        for (idx, (bbox, full)) in parts {
-            let (tx, ty) = (idx as i32 % tw, idx as i32 / tw);
+        // (Each tile on its own. While drawing on this thread alone: the frames want the cores. Once the pen has
+        // lifted on several: a brush thousands of pixels wide leaves hundreds of megabytes, and the next stroke waits.)
+        let mut tiles: Vec<_> = parts.into_iter().map(|(idx, part)| (idx, part, self.written.remove(&idx), [IRect::EMPTY; 9])).collect();
+        let base = &self.base;
+        let share = if self.lifted.load(Relaxed) { tiles.len().div_ceil(WRITERS) } else { tiles.len() };
+        inku_core::compute::par_chunks(&mut tiles, share, |_, tiles| tiles.iter_mut().for_each(|(idx, (bbox, full), written, near)| {
+            let (idx, tx, ty) = (*idx, *idx as i32 % tw, *idx as i32 / tw);
             let (ox, oy) = (tx * TILE, ty * TILE);
-            let base = &self.base;
-            let (pix, touch) = self.written.entry(idx).or_insert_with(|| {
+            let (pix, touch) = written.get_or_insert_with(|| {
                 // (Copied from what it was, unless every pixel is about to be written.)
                 let pix = match &base[idx] {
-                    Some(pix) if full != TILE => pix.as_ref().clone(),
+                    Some(pix) if *full != TILE => pix.as_ref().clone(),
                     _ => vec![0; TILE_PIX],
                 };
                 (Arc::new(pix), IRect::EMPTY)
             });
-            *touch = touch.union(bbox);
+            *touch = touch.union(*bbox);
             // Shared with the document since `show_writes`: copied before writing, unless every
             // pixel is about to be written.
-            if full == TILE && Arc::strong_count(pix) > 1 {
+            if *full == TILE && Arc::strong_count(pix) > 1 {
                 *pix = Arc::new(vec![0; TILE_PIX]);
             }
             let pix = Arc::make_mut(pix);
-            self.fresh.insert(idx);
             // Damage row by row, as `write_row` marks it (the box would spill into the
             // neighbours' borders where no row reached them), gathered per neighbour here.
-            let mut near = [IRect::EMPTY; 9];
             for ly in bbox.y0..bbox.y1 {
                 let ry = (oy + ly - rect.y0) as usize;
                 let Some(Some((_, xa, xb))) = rows.get(ry) else { continue };
@@ -263,6 +272,11 @@ impl PixelSink for TileWrites {
                 let w = (xb - xa) as usize;
                 pix[to..to + w].copy_from_slice(&px[from..from + w]);
             }
+        }));
+        for (idx, _, written, near) in tiles {
+            let (tx, ty) = (idx as i32 % tw, idx as i32 / tw);
+            self.written.extend(written.map(|w| (idx, w)));
+            self.fresh.insert(idx);
             for (k, r) in near.into_iter().enumerate() {
                 if r.x1 <= r.x0 || r.y1 <= r.y0 {
                     continue;

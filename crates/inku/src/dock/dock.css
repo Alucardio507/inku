@@ -456,7 +456,7 @@ button.ink-colour-button, .ink-settings button.ink-colour-button {
 .ink-dock button.dock-tool:hover {
     background: alpha(@inku_well, 0.24);
 }
-.ink-dock button.dock-tool:active {
+.ink-dock button.dock-tool:active:not(.ink-in-menu) {
     background: @inku_chosen;
     color: @inku_on_chosen;
 }
@@ -485,9 +485,9 @@ popover.ink-tuning.background > contents { padding: 10px; }
 .ink-tuning spinbutton button { min-width: 18px; min-height: 0; padding: 0 2px; background-color: transparent; border-radius: 0; }
 .ink-tuning button.ink-small { min-width: 26px; min-height: 24px; padding: 0; background-color: transparent; }
 .ink-tuning button.ink-small:hover { background-color: alpha(@inku_well, 0.24); }
-.ink-tuning image.ink-eye { min-width: 26px; min-height: 24px; border-radius: 10px; }
-.ink-tuning image.ink-eye:hover { background-color: alpha(@inku_well, 0.24); }
-.ink-tuning image.ink-eye.held { background-color: @inku_chosen; color: @inku_on_chosen; }
+.ink-tuning .ink-eye { min-width: 26px; min-height: 24px; border-radius: 10px; }
+.ink-tuning .ink-eye:hover { background-color: alpha(@inku_well, 0.24); }
+.ink-tuning .ink-eye.held { background-color: @inku_chosen; color: @inku_on_chosen; }
 .ink-tuning label.held { color: @inku_accent; font-weight: 700; }
 .ink-tuning button.ink-small:checked { background-color: alpha(@inku_well, 0.20); color: @inku_text; }
 .ink-tuning button.ink-small.linked { background-color: @inku_chosen; color: @inku_on_chosen; }

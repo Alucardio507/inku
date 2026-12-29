@@ -35,11 +35,16 @@ pub(super) struct ScatterChunk {
 /// Cut a brush output's chunks at tile cells and give each piece to the page holding its tile's
 /// source: `(page, pieces)`. Every pixel is dispatched once, by its own page (dispatching every
 /// chunk for every page holding a tile of the layer, all of them on a big resident drawing,
-/// took seconds and the kernel reset the GPU). Cells without a slot are left out.
+/// took seconds and the kernel reset the GPU). Cells without a slot are left out. A dispatch
+/// writes its pieces in no order, and a later chunk painted over the earlier ones it overlaps:
+/// such a piece is in a later entry of the same page (all in one lost dabs here and there).
 pub(super) fn scatter_pieces(chunks: &[inku_brush::gpu_ink::OutputChunk], table: &[u32], grid: (u32, u32)) -> Vec<(u32, Vec<ScatterChunk>)> {
+    use inku_core::raster::IRect;
     use inku_doc::TILE;
     let (gw, gh) = (grid.0 as i32, grid.1 as i32);
-    let mut by_page: std::collections::BTreeMap<u32, Vec<ScatterChunk>> = Default::default();
+    let mut by_page: std::collections::BTreeMap<(u32, u32), Vec<ScatterChunk>> = Default::default();
+    // Per tile: what is written to it so far, and in which turn.
+    let mut written: std::collections::HashMap<(i32, i32), Vec<(IRect, u32)>> = Default::default();
     for c in chunks {
         let r = c.rect;
         if r.x1 <= r.x0 || r.y1 <= r.y0 {
@@ -55,7 +60,12 @@ pub(super) fn scatter_pieces(chunks: &[inku_brush::gpu_ink::OutputChunk], table:
                 let (x0, y0) = (r.x0.max(tx * TILE), r.y0.max(ty * TILE));
                 let (x1, y1) = (r.x1.min((tx + 1) * TILE), r.y1.min((ty + 1) * TILE));
                 let (dx, dy) = ((x0 - r.x0) as u32, (y0 - r.y0) as u32);
-                by_page.entry(code >> 16).or_default().push(ScatterChunk {
+                let cell = IRect { x0, y0, x1, y1 };
+                let before = written.entry((tx, ty)).or_default();
+                let overlaps = |r: &IRect| r.x0 < x1 && x0 < r.x1 && r.y0 < y1 && y0 < r.y1;
+                let turn = before.iter().filter(|(r, _)| overlaps(r)).map(|&(_, turn)| turn + 1).max().unwrap_or(0);
+                before.push((cell, turn));
+                by_page.entry((code >> 16, turn)).or_default().push(ScatterChunk {
                     x0,
                     y0,
                     w: x1 - x0,
@@ -68,7 +78,7 @@ pub(super) fn scatter_pieces(chunks: &[inku_brush::gpu_ink::OutputChunk], table:
             }
         }
     }
-    by_page.into_iter().collect()
+    by_page.into_iter().map(|((page, _), pieces)| (page, pieces)).collect()
 }
 
 /// No resident slot for this tile in a scatter table.

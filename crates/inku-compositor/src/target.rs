@@ -470,6 +470,10 @@ impl FrameFence {
 
     fn send(&mut self, mut commands: Vec<wgpu::CommandBuffer>, dmabufs: &[BorrowedFd<'_>]) -> Result<(), &'static str> {
         let context = self.context.clone();
+        if inku_gpu::device_lost() {
+            RIDER.take();
+            return Err("has no GPU to go to");
+        }
         if commands.is_empty() && RIDER.with_borrow(|r| r.is_none()) {
             return Ok(());
         }
@@ -523,8 +527,12 @@ impl FrameFence {
             context.queue.as_hal::<Vulkan>()?.add_signal_semaphore(semaphore, None);
         }
         context.submit("canvas frame fence", std::iter::empty());
+        // (A lost device takes no submit: nothing would ever signal, and the export below waits for that without end.)
+        if inku_gpu::device_lost() {
+            return None;
+        }
         let info = vk::SemaphoreGetFdInfoKHR::default().semaphore(semaphore).handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
-        // SAFETY: the semaphore has a submitted signal operation (the submit above returned).
+        // SAFETY: the semaphore has a submitted signal operation (the submit above returned, on a device still there).
         let fd = unsafe { fns.get_semaphore_fd(&info) }.ok()?;
         if fd < 0 {
             // (-1: already signalled. Nothing to wait for; a dmabuf import needs a real fd.)

@@ -41,7 +41,7 @@ pub(super) fn dismissed(e: &glib::Error) -> bool {
     e.matches(gtk::DialogError::Dismissed) || e.matches(gtk::DialogError::Cancelled)
 }
 
-/// Ctrl+S (`pick` false): the first time for a drawing, the file chooser; after that (or after
+/// Ctrl+S (`pick` false): with no folder yet, the file chooser; after that (or after
 /// opening it from a folder that can be written to) a new copy in the same folder, written in the background without asking, while drawing goes on.
 /// Ctrl+Shift+S (`pick` true): always the file chooser. One save at a time: Ctrl+S during a
 /// save is refused, and the file status says so.
@@ -112,6 +112,34 @@ pub(super) struct Finished {
 /// "3 layers · 4096 × 4096 px · 12.4 MB".
 pub(super) fn file_summary(layers: usize, (w, h): (i64, i64), bytes: u64) -> String {
     format!("{} · {w} × {h} px · {}", layers_text(layers), io::human_bytes(bytes))
+}
+
+/// The folder in the title bar was clicked: Ctrl+S saves this drawing's copies in the one picked.
+pub(super) async fn pick_folder(app: Rc<App>) {
+    if app.busy.get() {
+        return app.canvas.notice("Wait until the file is done, then pick a folder"); // (a save sets the folder too)
+    }
+    let dialog = gtk::FileDialog::builder().title("Folder for your drawings").modal(true).build();
+    dialog.set_initial_folder(app.last_dir.borrow().as_ref());
+    let picked = dialog.select_folder_future(Some(&app.window)).await;
+    app.canvas.grab_focus();
+    let dir = match picked {
+        Ok(picked) => picked.path(),
+        Err(e) if dismissed(&e) => return,
+        Err(e) => {
+            log::warn(format!("the folder chooser failed, so the folder for saves stays as it was: {e}"));
+            return app.canvas.notice("The folder chooser could not be opened");
+        }
+    };
+    let Some(dir) = dir else { return app.canvas.notice("Please pick a folder on a local disk") };
+    if !folder_writable(&dir) {
+        return app.canvas.notice("This folder cannot be written to: pick another");
+    }
+    inku_diag::actions::did("pick the folder for saves");
+    settings::set_last_save_folder(Some(&dir));
+    *app.last_dir.borrow_mut() = Some(gio::File::for_path(&dir));
+    *app.save_folder.borrow_mut() = Some(dir);
+    app.show_folder();
 }
 
 /// Save the drawing: as a new file (never over an old one) in the folder it was saved to or
@@ -227,7 +255,7 @@ pub(super) async fn pick_save_path(app: &Rc<App>) -> Result<Option<PathBuf>, Str
                 title: &title,
                 detail: "A file with that name already exists; replacing overwrites it.",
                 keep: "Cancel",
-                go: ("⟳", "Replace"),
+                go: (icon::SWAP, "Replace"),
                 save: false,
                 facts: false,
             };
@@ -286,7 +314,7 @@ pub(super) async fn open_inner(app: &Rc<App>) -> Result<Option<(Finished, Option
             title: "Discard unsaved changes?",
             detail: &format!("Opening “{file_name}” replaces the drawing, and its unsaved changes are lost."),
             keep: "Keep",
-            go: ("✕", "Discard"),
+            go: (icon::CLOSE, "Discard"),
             save: true,
             facts: true,
         };
@@ -351,7 +379,7 @@ pub(super) async fn new_file(app: Rc<App>, size: Option<(i32, i32)>, paper: Opti
             title: "Discard unsaved changes?",
             detail: &detail,
             keep: "Keep",
-            go: ("✕", "Discard"),
+            go: (icon::CLOSE, "Discard"),
             save: true,
             facts: true,
         };
@@ -378,7 +406,6 @@ pub(super) async fn new_file(app: Rc<App>, size: Option<(i32, i32)>, paper: Opti
     if go {
         app.canvas.new_blank(w, h, paper, true);
         app.spent_secs.set(0);
-        *app.save_folder.borrow_mut() = None;
         *app.name.borrow_mut() = DrawingName::random(); // a new canvas is a new drawing
         app.update_title();
         app.file_status.begin(FileAction::New, "", "");

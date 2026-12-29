@@ -3,7 +3,8 @@
 //! It is built in the pictures' order as their shapes become known; whatever changes later glides into place.
 //! Under it only some rows are seen at a time, the last of them fading; around it one ring of pictures, which go on along
 //! it, never behind the picture. The rest is scrolled to, by the bar at its right.
-//! Thumbnails are made first for what is in sight, as sharp as they are large there, then small ones of the rest.
+//! Thumbnails are made first for what is in sight, or will be where it is being scrolled to, as sharp as they are large there; then a
+//! tiny one of every other picture, which is kept: a picture once read is never an empty place again.
 //! They are calm beside the picture shown: a little dark, those drawn grey with a tick, and the one under the pointer lit.
 //! They live on the GPU, which draws them all as one picture (`inku_compositor::Pictures`); without it GTK does.
 
@@ -21,11 +22,21 @@ use std::time::{Duration, Instant};
 
 /// Beside the wall (at the right the scroll bar is in it) and at its end.
 pub const EDGE: f32 = 14.0;
-/// Pixels a notch of the wheel scrolls; around the picture shown that brings this many others.
+/// Pixels a notch of the wheel scrolls.
 pub const NOTCH: f64 = 70.0;
-const STEP: usize = 3;
-/// Pictures before and after the ring whose thumbnails are made too.
-const BEYOND: usize = 9;
+/// So many bring the next row around the picture shown: about as many as it is high, so that pictures go with the fingers
+/// (a notch of the wheel is a whole one). Seconds without more of it after which it goes on to a whole row, and how far (of
+/// one) a touch must go to be meant.
+pub const ROW: f64 = 2.0 * NOTCH;
+const PAUSE: f32 = 0.12;
+const MEANT: f64 = 0.05;
+/// The part of a row that fades where it goes in under the picture shown and comes out above it.
+const SEAM: f32 = 0.35;
+/// Seconds in which that fade comes, and goes.
+const VEIL: (f32, f32) = (0.03, 0.08);
+/// Seconds after which a turn of the wheel is a new one, and the part of a notch that is none yet (fine wheels tremble).
+const TURN: Duration = Duration::from_millis(400);
+const LOOSE: f64 = 0.2;
 /// The most rows seen at a time, the last one fading out; and how much fades at the top, scrolled past.
 const ROWS: f32 = 5.0;
 const PAST: f32 = 28.0;
@@ -48,13 +59,18 @@ const LIGHT: f32 = 0.12;
 const LIT_FRAME: f32 = 2.0;
 const LIT_SEEN: f32 = 0.6;
 /// Thumbnail sizes (the longer side, pixels).
-const SIZES: [u32; 4] = PICTURE_SIDES;
-/// Thumbnails made at once, of those in sight (at most half the processor: the picture shown is read beside
-/// them, and the user may be drawing in inku) and of the rest.
-const WORKERS: usize = 8;
-const AHEAD: usize = 2;
+const SIZES: [u32; 5] = PICTURE_SIDES;
+/// Thumbnails made at once, of those in sight (and at most so much of the processor, at a low priority: the picture shown is read
+/// beside them, and the user may be drawing in inku) and of the rest.
+const WORKERS: usize = 14;
+const PROCESSOR: f32 = 0.7;
+const AHEAD: usize = 6;
+/// Files whose shapes are read at once.
+const SHAPERS: usize = 4;
+/// So long the pointer is on a picture before that is read ahead (sweeping over the list reads none).
+const AIMED: Duration = Duration::from_millis(45);
 /// Bytes of thumbnails kept; the farthest from what is in sight go first.
-const KEPT: usize = 256 << 20;
+const KEPT: usize = 320 << 20;
 /// Bytes of thumbnails given to the GPU in one frame, about.
 const UPLOADS: isize = 8 << 20;
 /// How much of a picture is seen while the pointer is not on it, and of one marked as drawn; how grey that one is, and the size of
@@ -98,6 +114,8 @@ struct Tile {
     /// How fast it goes there (a second).
     speed: Place,
     thumb: Thumb,
+    /// The tiny one, shown while there is no other.
+    tiny: Option<PictureSlot>,
     /// One just read, the sharpest size first; until it is handed over the one before is shown.
     read: Vec<Small>,
     /// The size its thumbnail was asked for.
@@ -107,12 +125,15 @@ struct Tile {
     /// How far it is lit, the pointer being on it.
     lit: f32,
     loading: bool,
+    /// Its file got another name since the reading began: that may have failed for it.
+    renamed: bool,
     failed: bool,
     /// It is on the wall, not left out of the ring; and how far it has come in, or gone.
     inside: bool,
     shown: f32,
-    /// Which side of the ring it is at.
+    /// Which band of the ring it is in; and whether it is partly in the lower one too (`bricks::Spot`).
     band: usize,
+    parted: bool,
 }
 
 impl Tile {
@@ -135,11 +156,15 @@ impl Tile {
     }
 
     fn bytes(&self) -> usize {
-        match &self.thumb {
+        self.tiny.as_ref().map_or(0, PictureSlot::bytes) + match &self.thumb {
             Thumb::None => 0,
             Thumb::Gpu(slot) => slot.bytes(),
             Thumb::Gtk(sizes) => sizes.iter().map(|p| p.width() as usize * p.height() as usize * 4).sum(),
         }
+    }
+
+    fn slot(&self) -> Option<&PictureSlot> {
+        if let Thumb::Gpu(slot) = &self.thumb { Some(slot) } else { self.tiny.as_ref() }
     }
 }
 
@@ -161,12 +186,10 @@ pub struct State {
     page: (i32, i32),
     /// The wall is a ring around the picture shown, not under it.
     around: Option<Frame>,
-    /// Which of the pictures placed is the first in it, how they lie in it, and which are the first and the last one's `tiles`.
-    from: usize,
+    /// How they lie in it, how that is worked out, and how far it was scrolled when they were last put there.
     ring: Ring,
-    ends: (usize, usize),
-    /// The first of the last ring.
-    last: usize,
+    sides: [Rows; 2],
+    put_at: f64,
     /// How far its right edge, where the scroll bar is, still is from its place, and how fast it goes there.
     edge: (f32, f32),
     /// Where the pointer is on it.
@@ -181,6 +204,13 @@ pub struct State {
     /// How far it is scrolled, and where that glides to.
     top: f64,
     scroll: Option<f64>,
+    /// Around the picture shown: how fast that is, and what the user is scrolling.
+    pace: f32,
+    /// How much of the fade at the picture shown there is (0..1).
+    veil: f32,
+    asked: Option<Asked>,
+    /// How many rows on the wheel is turned, notches and parts of them, and when it was last.
+    turned: Option<(f64, Instant)>,
     /// The pointer is at the scroll bar; and holds it, this far from its top.
     at_bar: bool,
     held: Option<f32>,
@@ -201,6 +231,7 @@ mod imp {
         pub state: RefCell<State>,
         pub on_chosen: RefCell<Option<Box<dyn Fn()>>>,
         pub on_still: RefCell<Option<Box<dyn Fn()>>>,
+        pub on_aimed: RefCell<Option<Box<dyn Fn(Entry)>>>,
         pub ticking: Cell<bool>,
     }
 
@@ -254,43 +285,43 @@ fn premultiplied((r, g, b): theme::Rgb, a: f32) -> [f32; 4] {
     [r * a, g * a, b * a, a]
 }
 
-/// Nearer to the place kept clear than this is not in it: other places are on whole pixels, it is not.
-const NEAR: f32 = 1.0;
+/// Scrolling by the user until they pause: the row it began at, where they went, and the seconds since.
+#[derive(Clone, Copy)]
+struct Asked {
+    from: f64,
+    to: f64,
+    since: f32,
+}
 
-/// Out of the place kept clear, where it went into it from where it was: it slides along its edge.
-fn keep_out(was: Place, at: &mut Place, speed: &mut Place, hole: Place) {
-    // (How far it is in, from the left, the right, above and below.)
-    let into = |p: &Place| [p.x + p.w - hole.x, hole.x + hole.w - p.x, p.y + p.h - hole.y, hole.y + hole.h - p.y];
-    let (from, now) = (into(&was), into(at));
-    if now.iter().any(|d| *d <= NEAR) {
-        return;
-    }
-    let came = from.iter().any(|d| *d <= NEAR);
-    let Some(side) = (0..4).filter(|&i| !came || from[i] <= NEAR).min_by(|&a, &b| now[a].total_cmp(&now[b])) else { return };
-    match side {
-        0 => (at.x, speed.x) = (at.x - now[0], 0.0),
-        1 => (at.x, speed.x) = (at.x + now[1], 0.0),
-        2 => (at.y, speed.y) = (at.y - now[2], 0.0),
-        _ => (at.y, speed.y) = (at.y + now[3], 0.0),
+impl Asked {
+    /// The whole row to end at: the nearest one, and not the one it began at (no picture is left cut in two, and none springs back).
+    fn rest(&self, end: f64) -> f64 {
+        let (near, way) = ((self.to / ROW).round() * ROW, self.to - self.from);
+        let on = if near == self.from && way.abs() > MEANT * ROW { near + way.signum() * ROW } else { near };
+        on.clamp(0.0, end)
     }
 }
 
-/// Is the place kept clear between these two, straight across?
-fn across(at: Place, to: Place, hole: Place) -> bool {
-    let part = |a: f32, a_long: f32, b: f32, hole: f32, long: f32| a + a_long <= hole + NEAR && b >= hole + long - NEAR;
-    let (level, plumb) = (|p: Place| p.y + p.h > hole.y + NEAR && p.y < hole.y + hole.h - NEAR, |p: Place| p.x + p.w > hole.x + NEAR && p.x < hole.x + hole.w - NEAR);
-    let (x, y) = (|a: Place, b: Place| part(a.x, a.w, b.x, hole.x, hole.w), |a: Place, b: Place| part(a.y, a.h, b.y, hole.y, hole.h));
-    (level(at) && level(to) && (x(at, to) || x(to, at))) || (plumb(at) && plumb(to) && (y(at, to) || y(to, at)))
+/// Why the pictures around the one shown are elsewhere now.
+#[derive(Clone, Copy, PartialEq)]
+enum Put {
+    /// The wall is scrolled: all go with it.
+    Scrolled,
+    /// Another picture is shown: the ring fits around it at once, as a whole.
+    Refit,
+    /// There are others, or they lie otherwise: they glide there.
+    Anew,
 }
 
 impl State {
     fn draw(&self, snap: &gtk::Snapshot) {
         let theme = theme::now();
-        let (open, (above, below)) = (self.open(), self.fades());
+        let ((from, to), (above, below)) = (self.window(), self.fades());
+        let open = (to - from).max(1.0);
         snap.push_mask(gsk::MaskMode::Alpha);
         let stop = |at: f32, seen: f32| gsk::ColorStop::new(at / open, gdk::RGBA::new(0.0, 0.0, 0.0, seen));
         let ends = [stop(0.0, if above > 0.0 { 0.0 } else { 1.0 }), stop(above, 1.0), stop(open - below, 1.0), stop(open, if below > 0.0 { 0.0 } else { 1.0 })];
-        snap.append_linear_gradient(&graphene::Rect::new(0.0, 0.0, self.page.0 as f32, open), &graphene::Point::new(0.0, 0.0), &graphene::Point::new(0.0, open), &ends);
+        snap.append_linear_gradient(&graphene::Rect::new(0.0, from, self.page.0 as f32, open), &graphene::Point::new(0.0, from), &graphene::Point::new(0.0, to), &ends);
         snap.pop();
         snap.save();
         snap.translate(&graphene::Point::new(0.0, -self.past()));
@@ -299,6 +330,14 @@ impl State {
         let over = if self.scale.fract() == 0.0 { 0.0 } else { 0.5 / self.scale };
         let round = if ROUND * self.scale > 1.2 { ROUND } else { 0.0 }; // (too small to be seen: no clip to work out)
         for (t, area, whole) in self.in_sight(over) {
+            let parted = self.around.filter(|_| t.parted).map(|frame| {
+                let (hole, high) = (frame.hole(), frame.above());
+                let y = if area.y() < hole.y { hole.y - high } else { hole.y + hole.h };
+                graphene::Rect::new(hole.x, y, hole.w, high)
+            });
+            if let Some(part) = &parted {
+                snap.push_clip(part);
+            }
             let opacity = t.opacity();
             if opacity < 1.0 {
                 snap.push_opacity(opacity as f64);
@@ -329,6 +368,9 @@ impl State {
             if opacity < 1.0 {
                 snap.pop();
             }
+            if parted.is_some() {
+                snap.pop();
+            }
         }
         for (p, line, colour, seen) in self.frames() {
             let frame = gsk::RoundedRect::from_rect(graphene::Rect::new(p.x, p.y, p.w, p.h), ROUND);
@@ -349,13 +391,26 @@ impl State {
         if self.around.is_some() { 0.0 } else { self.top as f32 }
     }
 
+    /// Where a tile is: once, or on its way past the picture shown twice, partly behind that each time (it is not drawn there).
+    fn spots(&self, t: &Tile) -> impl Iterator<Item = Place> + use<> {
+        let lower = self.around.filter(|_| t.parted).map(|frame| Place { y: t.at.y + frame.hole().h, ..t.at });
+        std::iter::once(t.at).chain(lower)
+    }
+
+    /// What is to be seen of a tile, not cut off by the ring's ends or the picture shown.
+    fn parts(&self, t: &Tile) -> impl Iterator<Item = Place> + use<> {
+        let (all, ring) = (self.around.is_none().then_some(t.at), self.around.map(|frame| frame.seen(t.at, t.parted)));
+        all.into_iter().chain(ring.into_iter().flatten())
+    }
+
     /// The tiles in the window: each with its place (`over` larger to the right and down) and, in the middle of
     /// that, where its picture goes: whole, and as large as the tile unless its shape is an odd one. (In the ring it is larger
     /// than the tile, to fill it.)
     fn in_sight(&self, over: f32) -> impl Iterator<Item = (&Tile, graphene::Rect, graphene::Rect)> {
-        let (from, to, fills) = (self.past() + self.seen.0, self.past() + self.seen.1.min(self.open()), self.around.is_some());
-        self.tiles.iter().filter(move |t| t.placed() && t.shown > 0.0 && t.at.y + t.at.h >= from && t.at.y <= to).map(move |t| {
-            let (w, h) = (t.at.w + over, t.at.h + over);
+        let (from, to, fills) = (self.past() + self.seen.0, self.past() + self.seen.1.min(self.window().1), self.around.is_some());
+        let there = self.tiles.iter().filter(|t| t.placed() && t.shown > 0.0).flat_map(|t| self.spots(t).map(move |at| (t, at)));
+        there.filter(move |(_, at)| at.y + at.h >= from && at.y <= to).map(move |(t, at)| {
+            let (w, h) = (at.w + over, at.h + over);
             let shape = t.shape.unwrap_or(1.0);
             let near = |whole: f32, part: f32| if whole - part < 1.5 + over { whole } else { part };
             let (pw, ph) = if fills && (SHAPES.0..=SHAPES.1).contains(&shape) {
@@ -363,8 +418,8 @@ impl State {
             } else {
                 (near(w, w.min(h * shape)), near(h, h.min(w / shape)))
             };
-            let whole = graphene::Rect::new(t.at.x + (w - pw) * 0.5, t.at.y + (h - ph) * 0.5, pw, ph);
-            (t, graphene::Rect::new(t.at.x, t.at.y, w, h), whole)
+            let whole = graphene::Rect::new(at.x + (w - pw) * 0.5, at.y + (h - ph) * 0.5, pw, ph);
+            (t, graphene::Rect::new(at.x, at.y, w, h), whole)
         })
     }
 
@@ -372,8 +427,8 @@ impl State {
     fn frames(&self) -> impl Iterator<Item = (Place, f32, theme::Rgb, f32)> {
         let (theme, thin) = (theme::now(), self.scale.min(1.0));
         let there = |t: &&Tile| t.placed() && t.shown > 0.0;
-        let lit = self.tiles.iter().filter(there).filter(|t| t.lit > 0.0).map(move |t| (t.at, LIT_FRAME / thin, theme.text, t.shown * t.lit * LIT_SEEN));
-        let chosen = self.chosen.and_then(|at| self.tiles.get(at)).filter(there).map(|t| (t.at, FRAME / thin, theme.chosen, t.shown));
+        let lit = self.tiles.iter().filter(there).filter(|t| t.lit > 0.0).flat_map(move |t| self.spots(t).map(move |at| (at, LIT_FRAME / thin, theme.text, t.shown * t.lit * LIT_SEEN)));
+        let chosen = self.chosen.and_then(|at| self.tiles.get(at)).filter(there).into_iter().flat_map(move |t| self.spots(t).map(move |at| (at, FRAME / thin, theme.chosen, t.shown)));
         lit.chain(chosen)
     }
 
@@ -403,7 +458,12 @@ impl State {
                 Gpu::On(gpu) => {
                     room -= sizes.iter().map(|s| s.pixels.len() as isize).sum::<isize>();
                     let sizes: Vec<_> = sizes.iter().map(|s| PictureLevel { w: s.w, h: s.h, stride: s.w * 4, pixels: &s.pixels }).collect();
-                    gpu.get_mut().upload(&sizes).map_or_else(|| std::mem::take(&mut t.thumb), Thumb::Gpu)
+                    let tiny = sizes.iter().position(|s| s.w.max(s.h) <= SIZES[0]);
+                    if let Some(k) = tiny.filter(|_| t.tiny.is_none()) {
+                        t.tiny = gpu.get_mut().upload(&sizes[k..]);
+                    }
+                    let larger = if tiny == Some(0) { None } else { gpu.get_mut().upload(&sizes) };
+                    larger.map_or_else(|| std::mem::take(&mut t.thumb), Thumb::Gpu)
                 }
                 _ => Thumb::Gtk(sizes.into_iter().map(Small::texture).collect()),
             };
@@ -423,7 +483,7 @@ impl State {
         let grey = 0.299 * r + 0.587 * g + 0.114 * b;
         let list = |r: &graphene::Rect| [r.x(), r.y(), r.width(), r.height()];
         let pictures = self.in_sight(if self.scale.fract() == 0.0 { 0.0 } else { 0.5 / self.scale }).map(|(t, area, whole)| {
-            let slot = if let Thumb::Gpu(slot) = &t.thumb { Some(slot) } else { None };
+            let slot = t.slot();
             let part = [(area.width() / whole.width()).min(1.0), (area.height() / whole.height()).min(1.0)];
             let rect = whole.intersection(&area).filter(|_| slot.is_some()).unwrap_or(area);
             // (Not see-through: a living background would be seen moving in it.)
@@ -431,12 +491,19 @@ impl State {
         });
         let frames = self.frames().map(|(p, line, colour, seen)| PictureMark { rect: [p.x, p.y, p.w, p.h], line, round: ROUND, colour: premultiplied(colour, seen), fades: true, tick: false });
         let bar = self.bar().map(|b| PictureMark { rect: [b.x, b.y + top, b.w, b.h], line: BAR, round: BAR * 0.5, colour: premultiplied(theme.text, self.bar_seen()), fades: false, tick: false });
+        let hole = self.around.map_or([0.0; 4], |frame| {
+            let hole = frame.hole();
+            [hole.x, hole.y, hole.x + hole.w, hole.y + hole.h].map(f32::round) // (as the pictures' edges at rest)
+        });
+        let (from, to) = self.window();
         let frame = PictureFrame {
             size,
             scale: dpi,
             to_screen: Affine::from_fn(|x, y| to_window(x, y - top as f64)),
-            sight: (top, top + self.open()),
+            sight: (top + from, top + to),
             fades: self.fades(),
+            hole,
+            seam: self.seam(),
             round: ROUND,
             mirror: self.mirror,
             blank: premultiplied(theme.text, BLANK),
@@ -449,8 +516,8 @@ impl State {
     /// The GPU draws no more: its thumbnails went with it, and are made again for GTK.
     fn without_gpu(&mut self) {
         self.gpu = Gpu::Off;
-        for t in self.tiles.iter_mut().filter(|t| matches!(t.thumb, Thumb::Gpu(_))) {
-            (t.thumb, t.size, t.seen) = (Thumb::None, 0, 0.0);
+        for t in self.tiles.iter_mut().filter(|t| t.slot().is_some()) {
+            (t.thumb, t.tiny, t.size, t.seen) = (Thumb::None, None, 0, 0.0);
         }
     }
 
@@ -469,7 +536,7 @@ impl State {
             return None;
         }
         let y = y + self.past();
-        self.tiles.iter().position(|t| t.placed() && t.inside && (t.at.x..t.at.x + t.at.w).contains(&x) && (t.at.y..t.at.y + t.at.h).contains(&y))
+        self.tiles.iter().position(|t| t.placed() && t.inside && self.parts(t).any(|p| (p.x..p.x + p.w).contains(&x) && (p.y..p.y + p.h).contains(&y)))
     }
 
     /// The picture (`Tile::id`) the pointer is on.
@@ -484,51 +551,48 @@ impl State {
         known
     }
 
-    /// Have those in the ring that belong there where it is scrolled to. `anew`: in any case.
-    fn turn(&mut self, anew: bool) {
-        let Some(frame) = self.around else { return };
-        let from = ((self.scroll.unwrap_or(self.top) / NOTCH).round() as usize * STEP).min(self.last);
-        if !anew && from == self.from {
-            return;
-        }
-        let known = self.known();
-        self.from = from.min(known.len());
-        self.ring = Ring::new(&mut self.can, self.from, Frame::new((self.page.0 as f32, self.page.1 as f32), EDGE));
-        let inside = &known[self.from..self.from + self.ring.len()];
-        self.ends = (inside.first().copied().unwrap_or(0), inside.last().copied().unwrap_or(0));
-        self.tiles.iter_mut().for_each(|t| t.inside = false);
-        inside.iter().for_each(|&i| self.tiles[i].inside = true);
-        for t in self.tiles.iter_mut().filter(|t| !t.inside) {
-            (t.goal, t.speed) = (t.at, Place::default()); // (it goes where it is)
-        }
-        self.put(frame);
-    }
-
-    /// Those in the ring to their places in it.
-    fn put(&mut self, frame: Frame) {
-        let (places, hole): (Vec<(usize, Place)>, _) = (self.ring.places(&frame).collect(), frame.hole());
-        self.row = places.iter().map(|(_, p)| p.h).sum::<f32>() / places.len().max(1) as f32;
-        for (t, (band, p)) in self.tiles.iter_mut().filter(|t| t.inside).zip(places) {
-            let (x, y) = (p.x.round(), p.y.round());
-            t.goal = Place { x, y, w: (p.x + p.w).round() - x, h: (p.y + p.h).round() - y };
-            // (It comes in at its place; so does one that would have a long way around the picture.)
-            let far = t.band.abs_diff(band) > 1;
-            t.band = band;
-            if t.shown == 0.0 || far {
-                (t.at, t.speed, t.shown) = (t.goal, Place::default(), 0.0);
+    /// Those around the picture shown to where they are with the wall scrolled as it is.
+    fn put(&mut self, frame: Frame, how: Put) {
+        let at = self.top / ROW;
+        let rests = self.scroll.is_none();
+        self.put_at = self.top;
+        let bounds = frame.sight();
+        let mut high = (0.0, 0);
+        for (t, spot) in self.tiles.iter_mut().filter(|t| t.placed()).zip(self.ring.spots(&frame, at as f32)) {
+            let p = spot.place;
+            let was = std::mem::replace(&mut t.goal, p);
+            if rests {
+                // (Edges on whole pixels: neighbours share them.)
+                let (x, y) = (p.x.round(), p.y.round());
+                t.goal = Place { x, y, w: (p.x + p.w).round() - x, h: (p.y + p.h).round() - y };
+            }
+            let (inside, stays) = (p.y + p.h > bounds.y + 1.0 && p.y < bounds.y + bounds.h - 1.0, t.band == spot.band);
+            match how {
+                // (What was still on its way goes on, and moves with the rest.)
+                Put::Scrolled if t.at != was => (t.at.x, t.at.y, t.at.w, t.at.h) = (t.at.x + t.goal.x - was.x, t.at.y + t.goal.y - was.y, t.at.w + t.goal.w - was.w, t.at.h + t.goal.h - was.h),
+                // (It never crosses the picture shown: it comes in at its new place.)
+                Put::Anew if t.shown > 0.0 && inside && stays => {}
+                Put::Anew => (t.at, t.speed, t.shown) = (t.goal, Place::default(), 0.0),
+                _ => (t.at, t.speed) = (t.goal, Place::default()),
+            }
+            if how != Put::Anew && t.inside != inside {
+                t.shown = f32::from(inside); // (it comes in from under the edge, where all fades)
+            }
+            (t.inside, t.band, t.parted) = (inside, spot.band, spot.parted);
+            if inside {
+                high = (high.0 + p.h, high.1 + 1);
             }
         }
-        for t in self.tiles.iter_mut().filter(|t| t.shown > 0.0) {
-            keep_out(t.at, &mut t.at, &mut t.speed, hole);
-        }
+        self.row = high.0 / high.1.max(1) as f32;
     }
 
     /// Everything to its place, for the wall's size and the shapes known now.
     fn lay(&mut self) {
         let known = self.known();
-        if self.around.is_some() {
-            self.last = Ring::last(&mut self.can, Frame::new((self.page.0 as f32, self.page.1 as f32), EDGE));
-            return self.turn(true);
+        if let Some(frame) = self.around {
+            self.ring = Ring::new(&mut self.can, &mut self.sides, Frame::new((self.page.0 as f32, self.page.1 as f32), EDGE));
+            self.stay_on_wall();
+            return self.put(frame, Put::Anew);
         }
         let size = (self.page.0 as f32 - 2.0 * EDGE, self.page.1 as f32 - EDGE);
         let were: std::collections::HashSet<u64> = self.rows.iter().copied().collect();
@@ -575,7 +639,7 @@ impl State {
     /// The farthest it scrolls.
     fn end(&self) -> f64 {
         if self.around.is_some() {
-            return self.last.div_ceil(STEP) as f64 * NOTCH;
+            return self.ring.steps() as f64 * ROW;
         }
         (self.height - self.open()).max(0.0) as f64
     }
@@ -590,10 +654,43 @@ impl State {
         (self.page.1 as f32).max(self.seen.1).min(self.most()).max(1.0)
     }
 
+    /// From where to where on the widget it is seen.
+    fn window(&self) -> (f32, f32) {
+        self.around.map_or((0.0, self.open()), |frame| {
+            let all = frame.sight();
+            (all.y, all.y + all.h)
+        })
+    }
+
+    /// The user scrolls to there.
+    fn ask(&mut self, to: f64) {
+        let from = self.asked.map_or_else(|| (self.scroll.unwrap_or(self.top) / ROW).round() * ROW, |a| a.from);
+        self.asked = self.around.map(|_| Asked { from, to, since: 0.0 });
+    }
+
+    /// Over how much a row on its way past the picture shown fades at that (one at rest does not).
+    fn seam(&self) -> f32 {
+        self.around.map_or(0.0, |frame| frame.row() * SEAM * self.veil)
+    }
+
+    /// That fade comes when the ring begins to move and goes when it comes to rest: it is the same for every row that passes in between.
+    /// Is it changing?
+    fn veil(&mut self, seconds: f32) -> bool {
+        let part = (self.top / ROW).fract();
+        // (Also how fast it goes: where it is turned round it passes the place it was going to.)
+        let left = self.scroll.map_or(0.0, |to| ((to - self.top).abs() + self.pace.abs() as f64 * 0.1) / ROW).max(part.min(1.0 - part) * f64::from(u8::from(self.scroll.is_none())));
+        let to = (left as f32 * 6.0).min(1.0);
+        self.veil += (to - self.veil) * (1.0 - (-seconds / if to > self.veil { VEIL.0 } else { VEIL.1 }).exp());
+        if (self.veil - to).abs() < 0.01 {
+            self.veil = to;
+        }
+        self.veil != to
+    }
+
     /// Over how much of that it fades: at the top, and at the bottom (not where it ends).
     fn fades(&self) -> (f32, f32) {
-        if self.around.is_some() {
-            return (0.0, 0.0);
+        if let Some(frame) = self.around {
+            return (frame.peek(), frame.peek()); // (none are past its ends: nothing fades there)
         }
         (PAST.min(self.top as f32), (self.open() / ROWS).min(self.row).min((self.end() - self.top).max(0.0) as f32))
     }
@@ -613,7 +710,7 @@ impl State {
         if end < 1.0 || long < BAR_LEAST {
             return None;
         }
-        let share = if self.around.is_some() { self.ring.len() as f32 / self.tiles.len() as f32 } else { self.open() / self.height };
+        let share = if self.around.is_some() { 2.0 / (self.ring.steps() + 2) as f32 } else { self.open() / self.height };
         let h = (long * share).max(BAR_LEAST);
         Some(Place { x: right + (EDGE - BAR) * 0.5, y: from + (long - h) * self.top as f32 / end, w: BAR, h })
     }
@@ -637,11 +734,14 @@ impl State {
     /// How far to scroll to have the chosen picture in sight, and some of what comes after it, with this much of the
     /// wall open. None: it is in sight already.
     fn reveal(&self, open: f32) -> Option<f64> {
-        if self.around.is_some() {
-            let at = self.chosen.filter(|&at| self.tiles.get(at).is_some_and(|t| t.placed() && !t.inside))?;
+        if let Some(frame) = self.around {
+            let at = self.chosen.filter(|&at| self.tiles.get(at).is_some_and(Tile::placed))?;
+            let seen: f32 = self.parts(&self.tiles[at]).map(|p| p.h).sum();
+            if self.tiles[at].inside && seen > 0.35 * self.tiles[at].at.h {
+                return None;
+            }
             let before = self.tiles[..at].iter().filter(|t| t.placed()).count();
-            let from = before.saturating_sub(self.ring.len() / 2) as f64 / STEP as f64;
-            return Some((from.round() * NOTCH).min(self.end()));
+            return Some(self.ring.best(before, &frame) as f64 * ROW);
         }
         let top = self.top;
         let t = self.chosen.and_then(|at| self.tiles.get(at)).filter(|t| t.placed())?;
@@ -657,29 +757,44 @@ impl State {
 
     /// What is in sight, with the scrolling where it glides to: from where, how much.
     fn sight(&self) -> (f32, f32) {
+        if self.around.is_some() {
+            let (from, to) = self.window();
+            return (from, to - from);
+        }
         (self.scroll.unwrap_or(self.top) as f32 + self.seen.0, (self.seen.1 - self.seen.0).max(self.page.1 as f32).min(self.open()))
     }
 
-    /// The next thumbnail to make: in sight (any before a sharper one), nearby, then (under the picture shown)
-    /// small ones of all the rest, from the top. (its place in `tiles`, its size)
+    /// The next thumbnail to make: where it is being scrolled to and in sight (any before a sharper one), nearby, then tiny ones of all
+    /// the rest, the nearest first. (its place in `tiles`, its size)
     fn wanted(&self) -> Option<(usize, u32)> {
         let (top, height) = self.sight();
-        let near = |i: usize, t: &Tile, more: f32| {
-            if self.around.is_some() {
-                return t.inside || more > 0.0 && (self.ends.0.saturating_sub(BEYOND)..=self.ends.1 + BEYOND).contains(&i);
-            }
-            t.goal.y + t.goal.h > top - more && t.goal.y < top + height + more
-        };
+        let near = |t: &Tile, more: f32| t.goal.y + t.goal.h > top - more && t.goal.y < top + height + more;
         let free = |t: &Tile| t.placed() && !t.loading && !t.failed;
         let need = |t: &Tile| {
             let need = t.goal.w.max(t.goal.h).max(self.row) * self.scale;
-            SIZES.into_iter().find(|&s| s as f32 >= need * 0.9).unwrap_or(SIZES[3])
+            SIZES.into_iter().find(|&s| s as f32 >= need * 0.9).unwrap_or(SIZES[SIZES.len() - 1])
         };
-        let find = |wants: &dyn Fn(usize, &Tile) -> bool| self.tiles.iter().enumerate().position(|(i, t)| free(t) && wants(i, t)).map(|i| (i, need(&self.tiles[i])));
-        find(&|i, t| t.size == 0 && near(i, t, 0.0)).or_else(|| find(&|i, t| t.size < need(t) && near(i, t, 0.0))).or_else(|| {
-            let ahead = self.running < AHEAD && self.kept() < KEPT / 2;
-            let next = ahead.then(|| find(&|i, t| t.size < need(t) && near(i, t, height))).flatten();
-            next.or_else(|| (ahead && self.around.is_none()).then(|| find(&|_, t| t.size == 0)).flatten().map(|(i, _)| (i, SIZES[0])))
+        let find = |wants: &dyn Fn(&Tile) -> bool| self.tiles.iter().position(|t| free(t) && wants(t)).map(|i| (i, need(&self.tiles[i])));
+        // (Around the picture shown `goal` is where it is now: what goes by on the way is gone before it could be read.)
+        let there = self.around.zip(self.scroll).and_then(|(frame, to)| {
+            let mut spots = self.ring.spots(&frame, (to / ROW) as f32);
+            let comes = |t: &Tile, p: Place| free(t) && t.size == 0 && p.y + p.h > top && p.y < top + height;
+            let at = self.tiles.iter().position(|t| t.placed() && spots.next().is_some_and(|s| comes(t, s.place)))?;
+            Some((at, need(&self.tiles[at])))
+        });
+        let found = there.or_else(|| find(&|t| t.size == 0 && near(t, 0.0)));
+        // (Thrown about, any at all of what comes next is better than sharper ones of what goes.)
+        let found = found.or_else(|| self.scroll.and_then(|_| find(&|t| t.size == 0 && near(t, height)))).or_else(|| find(&|t| t.size < need(t) && near(t, 0.0)));
+        found.or_else(|| {
+            if self.running >= AHEAD || self.kept() > KEPT / 10 * 9 {
+                return None;
+            }
+            find(&|t| t.size < need(t) && near(t, height)).or_else(|| {
+                let middle = top + height * 0.5;
+                let away = |t: &Tile| (t.goal.y + t.goal.h * 0.5 - middle).abs();
+                let rest = self.tiles.iter().enumerate().filter(|(_, t)| free(t) && t.size == 0);
+                rest.min_by(|a, b| away(a.1).total_cmp(&away(b.1))).map(|(i, _)| (i, SIZES[0]))
+            })
         })
     }
 
@@ -694,18 +809,23 @@ impl State {
         let was = kept;
         let (top, height) = self.sight();
         let middle = top + height * 0.5;
-        while kept > KEPT {
-            let (around, ends, row) = (self.around.is_some(), self.ends, self.row);
-            let away = |(i, t): &(usize, &mut Tile)| {
-                if around { (*i as f32 - (ends.0 + ends.1) as f32 * 0.5).abs() * row } else { (t.goal.y + t.goal.h * 0.5 - middle).abs() }
-            };
-            let Some(far) = self.tiles.iter_mut().enumerate().filter(|(_, t)| t.bytes() > 0).max_by(|a, b| away(a).total_cmp(&away(b))) else { break };
-            let (distance, far) = (away(&far), far.1);
-            if distance < height * 2.0 {
-                break;
+        // (The tiny ones last: a place far away is then not empty when it comes.)
+        for tiny in [false, true] {
+            while kept > KEPT {
+                let away = |t: &Tile| (t.goal.y + t.goal.h * 0.5 - middle).abs();
+                let some = |t: &Tile| if tiny { t.bytes() > 0 } else { !matches!(t.thumb, Thumb::None) };
+                let Some(far) = self.tiles.iter_mut().filter(|t| some(t)).max_by(|a, b| away(a).total_cmp(&away(b))) else { break };
+                if away(far) < height * 2.0 {
+                    break;
+                }
+                kept -= far.bytes();
+                far.thumb = Thumb::None;
+                if tiny {
+                    far.tiny = None;
+                }
+                (far.size, far.seen) = if far.tiny.is_some() { (SIZES[0], far.seen) } else { (0, 0.0) };
+                kept += far.bytes();
             }
-            kept -= far.bytes();
-            (far.thumb, far.size, far.seen) = (Thumb::None, 0, 0.0);
         }
         if let Gpu::On(gpu) = &mut self.gpu && kept < was {
             gpu.get_mut().release_empty_pages();
@@ -716,7 +836,27 @@ impl State {
     fn step(&mut self, seconds: f32) -> bool {
         let k = 1.0 - (-seconds / GLIDE).exp();
         let mut moving = false;
-        if let Some(to) = self.scroll {
+        if self.follow || self.around.is_none() {
+            (self.asked, self.turned) = (None, None); // (it goes to the chosen picture now)
+        }
+        let end = self.end();
+        if let Some(asked) = self.asked.as_mut().filter(|_| self.held.is_none()) {
+            asked.since += seconds;
+            moving = true;
+            if asked.since > PAUSE {
+                self.scroll = Some(asked.rest(end));
+                self.asked = None;
+            }
+        }
+        if let Some(to) = self.scroll.filter(|_| self.around.is_some()) {
+            let mut off = (self.top - to) as f32;
+            settle(&mut off, 0.0, &mut self.pace, seconds);
+            self.top = to + off as f64;
+            if off.abs() < 0.3 && self.pace.abs() < 5.0 {
+                (self.top, self.scroll, self.pace) = (to, None, 0.0);
+            }
+            moving = true;
+        } else if let Some(to) = self.scroll {
             self.top += (to - self.top) * k as f64;
             if (to - self.top).abs() < 0.5 {
                 (self.top, self.scroll) = (to, None);
@@ -730,7 +870,10 @@ impl State {
             }
             moving = true;
         }
-        let hole = self.around.map(|frame| frame.hole());
+        if let Some(frame) = self.around.filter(|_| self.put_at != self.top) {
+            self.put(frame, Put::Scrolled);
+        }
+        moving |= self.around.is_some() && self.veil(seconds);
         let pointed = self.pointed();
         for t in self.tiles.iter_mut().filter(|t| t.placed()) {
             let lit = f32::from(pointed == Some(t.id));
@@ -743,7 +886,6 @@ impl State {
                 t.shown = if t.inside { (t.shown + seconds / FADE).min(1.0) } else { (t.shown - seconds / FADE).max(0.0) };
                 moving = true;
             }
-            let was = t.at;
             if t.at != t.goal {
                 let (at, goal, v) = (&mut t.at, t.goal, &mut t.speed);
                 for (a, b, v) in [(&mut at.x, goal.x, &mut v.x), (&mut at.y, goal.y, &mut v.y), (&mut at.w, goal.w, &mut v.w), (&mut at.h, goal.h, &mut v.h)] {
@@ -752,12 +894,6 @@ impl State {
                 let off = (t.at.x - t.goal.x).abs().max((t.at.y - t.goal.y).abs()).max((t.at.w - t.goal.w).abs()).max((t.at.h - t.goal.h).abs());
                 if off < 0.3 && t.speed.x.abs().max(t.speed.y.abs()) < 5.0 {
                     (t.at, t.speed) = (t.goal, Place::default());
-                }
-                if let Some(hole) = hole {
-                    keep_out(was, &mut t.at, &mut t.speed, hole);
-                    if across(t.at, t.goal, hole) {
-                        (t.at, t.speed, t.shown) = (t.goal, Place::default(), 0.0); // (it cannot get there from here)
-                    }
                 }
                 moving = true;
             }
@@ -834,8 +970,7 @@ impl Wall {
                 (st.top, st.scroll, st.edge, st.follow) = (0.0, None, (0.0, 0.0), true);
             } else if let (Some(frame), true) = (around, was == page) {
                 // (Another picture is shown: with it, at once and as a whole, the ring fits around it, and all in it stay.)
-                st.put(frame);
-                st.tiles.iter_mut().filter(|t| t.inside).for_each(|t| (t.at, t.speed) = (t.goal, Place::default()));
+                st.put(frame, Put::Refit);
                 drop(st);
                 self.work();
                 return self.animate();
@@ -888,9 +1023,34 @@ impl Wall {
         st.around.is_some() && st.ring.full()
     }
 
+    /// For the performance panel: how many pictures are in sight, how many have a thumbnail, and what those take.
+    pub fn costs(&self) -> String {
+        let st = self.imp().state.borrow();
+        let n = |of: fn(&Tile) -> bool| st.tiles.iter().filter(|t| of(t)).count();
+        format!("{} in sight  ·  {} of {} read  ·  {}", n(|t| t.inside && t.shown > 0.0), n(|t| t.size > 0), st.tiles.len(), inku_diag::perf::format_bytes(st.kept() as u64))
+    }
+
     /// Is there more than is open to be seen?
     pub fn scrolls(&self) -> bool {
         self.imp().state.borrow().end() >= 1.0
+    }
+
+    /// Around the picture shown: go on by so many notches of the wheel, a row each. A fine wheel says each notch in many parts: the
+    /// first brings the row, the others are of the same one. One that says more is one notch too: the system's scroll speed is for pixels.
+    pub fn turn(&self, notches: f64) {
+        let notches = notches.clamp(-1.0, 1.0);
+        {
+            let mut st = self.imp().state.borrow_mut();
+            let to = st.scroll.unwrap_or(st.top) / ROW;
+            // (Turned the other way it begins at the row it is going to.)
+            let going = st.turned.filter(|(at, when)| when.elapsed() < TURN && (to - at) * notches.signum() > -LOOSE - 0.01).map(|t| t.0);
+            let at = (going.unwrap_or_else(|| to.round()) + notches).clamp(0.0, st.end() / ROW);
+            let row = if notches > 0.0 { (at - LOOSE).ceil().max(to) } else { (at + LOOSE).floor().min(to) };
+            (st.turned, st.asked, st.follow) = (Some((at, Instant::now())), None, false);
+            st.scroll = Some(row.round() * ROW);
+        }
+        self.work();
+        self.animate();
     }
 
     /// Scroll by this many pixels.
@@ -898,7 +1058,9 @@ impl Wall {
         {
             let mut st = self.imp().state.borrow_mut();
             st.follow = false; // (the user looks elsewhere now)
-            st.scroll = Some((st.scroll.unwrap_or(st.top) + by).clamp(0.0, st.end()));
+            let to = (st.asked.map(|a| a.to).or(st.scroll).unwrap_or(st.top) + by).clamp(0.0, st.end());
+            st.ask(to);
+            st.scroll = Some(to);
         }
         self.work();
         self.animate();
@@ -923,7 +1085,9 @@ impl Wall {
             if let Some(bar) = st.bar() {
                 let (_, from, long) = st.track();
                 let way = (long - bar.h).max(1.0);
-                (st.top, st.scroll) = (((y - held - from) / way).clamp(0.0, 1.0) as f64 * st.end(), None);
+                let to = ((y - held - from) / way).clamp(0.0, 1.0) as f64 * st.end();
+                st.ask(to);
+                (st.top, st.scroll, st.pace) = (to, None, 0.0);
                 st.follow = false;
             }
         }
@@ -935,7 +1099,9 @@ impl Wall {
     /// The scroll bar is let go. False: it was not held.
     pub fn let_go(&self) -> bool {
         let held = self.imp().state.borrow_mut().held.take().is_some();
-        self.queue_draw();
+        if held {
+            self.animate(); // (on to a whole row)
+        }
         held
     }
 
@@ -945,9 +1111,13 @@ impl Wall {
         let was = (st.at_bar, st.pointed());
         st.pointer = at;
         st.at_bar = at.is_some_and(|(x, y)| st.on_bar(x, y));
-        if was != (st.at_bar, st.pointed()) {
+        let now = (st.at_bar, st.pointed());
+        if was != now {
             drop(st);
             self.animate();
+            if now.1.is_some() {
+                self.aim(now.1);
+            }
         }
     }
 
@@ -978,7 +1148,14 @@ impl Wall {
             let now = pacing::frame_time(clock);
             let seconds = last.replace(Some(now)).map_or(0.016, |l| (now - l) as f32 / 1e6).min(0.05);
             let seconds = if w.settings().is_gtk_enable_animations() { seconds } else { 1e3 };
-            let moving = w.imp().state.borrow_mut().step(seconds);
+            let (moving, on) = {
+                let mut st = w.imp().state.borrow_mut();
+                let was = st.put_at;
+                (st.step(seconds), st.put_at != was)
+            };
+            if on {
+                w.work(); // (others are near now)
+            }
             w.queue_draw();
             if moving {
                 return glib::ControlFlow::Continue;
@@ -1005,15 +1182,17 @@ impl Wall {
         };
         glib::spawn_future_local(glib::clone!(#[weak(rename_to = w)] self, async move {
             let read = gio::spawn_blocking(move || {
-                let started = Instant::now();
-                let mut read = Vec::new();
-                for (id, entry) in next {
-                    read.push((id, inku_picture::shape(&entry.path).unwrap_or(1.0)));
-                    if started.elapsed() > Duration::from_millis(80) {
-                        break;
+                let (started, next_one) = (Instant::now(), std::sync::atomic::AtomicUsize::new(0));
+                let some = || {
+                    let mut read = Vec::new();
+                    while started.elapsed() < Duration::from_millis(80) || read.is_empty() {
+                        let Some((id, entry)) = next.get(next_one.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) else { break };
+                        read.push((*id, inku_picture::shape(&entry.path).unwrap_or(1.0)));
                     }
-                }
-                read
+                    read
+                };
+                // (In order but for the few being read when the time is up: all that were taken are read.)
+                std::thread::scope(|all| [(); SHAPERS].map(|()| all.spawn(some)).into_iter().flat_map(|t| t.join().unwrap_or_default()).collect::<Vec<_>>())
             });
             let read = read.await;
             {
@@ -1032,62 +1211,83 @@ impl Wall {
 
     /// Make the thumbnails wanted now, a few at once.
     fn work(&self) {
-        self.imp().state.borrow_mut().turn(false);
         loop {
             let (id, path, size) = {
                 let mut st = self.imp().state.borrow_mut();
-                if st.running >= WORKERS.min(std::thread::available_parallelism().map_or(4, |n| n.get()) / 2).max(1) {
+                if st.running >= WORKERS.min((std::thread::available_parallelism().map_or(4, |n| n.get()) as f32 * PROCESSOR) as usize).max(1) {
                     return;
                 }
                 let Some((at, size)) = st.wanted() else { return };
                 st.running += 1;
-                st.tiles[at].loading = true;
+                (st.tiles[at].loading, st.tiles[at].renamed) = (true, false);
                 (st.tiles[at].id, st.tiles[at].entry.path.clone(), size)
             };
-            glib::spawn_future_local(glib::clone!(#[weak(rename_to = w)] self, async move {
-                let from = path.clone();
-                let made = gio::spawn_blocking(move || inku_picture::thumbnail(&from, size as i32)).await.unwrap_or_else(|_| Err("the reader panicked".into()));
-                let other_shape = {
-                    let mut st = w.imp().state.borrow_mut();
-                    st.running -= 1;
-                    let other = st.tiles.iter_mut().find(|t| t.id == id).is_some_and(|t| {
-                        t.loading = false;
-                        match made {
-                            Ok(thumb) => {
-                                // (What the file's start said was a guess, or wrong.)
-                                let (w, h) = (thumb[0].w, thumb[0].h);
-                                let shape = w as f32 / h as f32;
-                                let other = t.shape.is_none_or(|s| (s / shape - 1.0).abs() > 0.03) && w.min(h) > 40;
-                                if other {
-                                    t.shape = Some(shape);
+            let from: glib::SendWeakRef<Wall> = self.downgrade().into();
+            inku_core::compute::spawn_background(move || {
+                let made = std::panic::catch_unwind(|| inku_picture::thumbnail(&path, size as i32)).unwrap_or_else(|_| Err("the reader panicked".into()));
+                // (Not `invoke`: with the window closed and the main loop over, that would run it here.)
+                glib::MainContext::default().spawn(async move {
+                    let Some(w) = from.upgrade() else { return };
+                    let other_shape = {
+                        let mut st = w.imp().state.borrow_mut();
+                        st.running -= 1;
+                        let other = st.tiles.iter_mut().find(|t| t.id == id).is_some_and(|t| {
+                            t.loading = false;
+                            match made {
+                                Ok(thumb) => {
+                                    // (What the file's start said was a guess, or wrong.)
+                                    let (w, h) = (thumb[0].w, thumb[0].h);
+                                    let shape = w as f32 / h as f32;
+                                    let other = t.shape.is_none_or(|s| (s / shape - 1.0).abs() > 0.03) && w.min(h) > 40;
+                                    if other {
+                                        t.shape = Some(shape);
+                                    }
+                                    (t.read, t.size) = (thumb, size);
+                                    other
                                 }
-                                (t.read, t.size) = (thumb, size);
-                                other
+                                // (Renamed under the reader's hands: once more.)
+                                Err(_) if t.renamed => false,
+                                Err(e) => {
+                                    t.failed = true; // (an empty place, and words when it is chosen)
+                                    inku_diag::log::note(format!("no thumbnail: {e}"));
+                                    false
+                                }
                             }
-                            // (Renamed under the reader's hands: once more.)
-                            Err(_) if t.entry.path != path => false,
-                            Err(e) => {
-                                t.failed = true; // (an empty place, and words when it is chosen)
-                                inku_diag::log::note(format!("no thumbnail: {e}"));
-                                false
-                            }
-                        }
-                    });
-                    st.forget();
-                    other
-                };
-                if other_shape {
-                    w.lay();
-                }
-                w.work();
-                w.animate();
-            }));
+                        });
+                        st.forget();
+                        other
+                    };
+                    if other_shape {
+                        w.lay();
+                    }
+                    w.work();
+                    w.animate();
+                });
+            });
         }
     }
 
     /// `f` is called when the user has chosen another picture.
     pub fn connect_chosen(&self, f: impl Fn() + 'static) {
         self.imp().on_chosen.replace(Some(Box::new(f)));
+    }
+
+    /// The pointer has come to this picture (`Tile::id`): if it is still there in a moment, it may be chosen next.
+    fn aim(&self, id: Option<u64>) {
+        glib::timeout_add_local_once(AIMED, glib::clone!(#[weak(rename_to = w)] self, move || {
+            let entry = {
+                let st = w.imp().state.borrow();
+                st.tiles.iter().find(|t| Some(t.id) == id && st.pointed() == id).map(|t| t.entry.clone())
+            };
+            if let (Some(entry), Some(f)) = (entry, w.imp().on_aimed.borrow().as_ref()) {
+                f(entry);
+            }
+        }));
+    }
+
+    /// `f` is called with a picture the pointer rests on: time to read it.
+    pub fn connect_aimed(&self, f: impl Fn(Entry) + 'static) {
+        self.imp().on_aimed.replace(Some(Box::new(f)));
     }
 
     /// `f` is called when everything has come to its place.
@@ -1167,7 +1367,7 @@ impl Wall {
     /// A picture has another name now, and is the same one.
     pub fn renamed(&self, from: &Entry, to: &Entry) {
         for t in self.imp().state.borrow_mut().tiles.iter_mut().filter(|t| t.entry == *from) {
-            t.entry = to.clone();
+            (t.entry, t.renamed, t.failed) = (to.clone(), true, false); // (it may have failed for just that)
         }
         self.queue_draw();
     }
@@ -1188,7 +1388,7 @@ impl Wall {
             for entry in entries {
                 let tile = known.remove(&entry).unwrap_or_else(|| {
                     st.made += 1;
-                    Tile { id: st.made, entry, shape: None, goal: Place::default(), at: Place::default(), speed: Place::default(), thumb: Thumb::None, read: Vec::new(), size: 0, seen: 0.0, lit: 0.0, loading: false, failed: false, inside: false, shown: 0.0, band: 0 }
+                    Tile { id: st.made, entry, shape: None, goal: Place::default(), at: Place::default(), speed: Place::default(), parted: false, tiny: None, thumb: Thumb::None, read: Vec::new(), size: 0, seen: 0.0, lit: 0.0, loading: false, renamed: false, failed: false, inside: false, shown: 0.0, band: 0 }
                 });
                 st.tiles.push(tile);
             }
@@ -1215,6 +1415,9 @@ pub struct Stand {
     /// How much of each is seen (0..1): less of the calm ones, least of those drawn.
     pub opacity: Vec<f32>,
     pub bar: Option<Place>,
+    pub veil: f32,
+    /// How far pictures look in above the ring, and under it.
+    pub peek: (f32, f32),
     pub top: f64,
     pub end: f64,
     pub open: f32,
@@ -1233,9 +1436,14 @@ impl Wall {
             ready: st.tiles.iter().map(|t| t.seen >= 1.0 || t.failed || (st.around.is_some() && t.placed() && !t.inside)).collect(),
             read: st.tiles.iter().filter(|t| t.size > 0).count(),
             astray: st.tiles.iter().filter(|t| t.inside && t.at != t.goal).map(|t| (t.at, t.goal)).collect(),
-            seen: st.tiles.iter().filter(|t| t.shown > 0.0).map(|t| t.at).collect(),
+            seen: st.tiles.iter().filter(|t| t.shown > 0.0).flat_map(|t| st.parts(t)).collect(),
             opacity: st.tiles.iter().map(Tile::opacity).collect(),
             bar: st.bar(),
+            veil: st.veil,
+            peek: st.around.map_or((0.0, 0.0), |frame| {
+                let (all, seen) = (frame.bounds(), || st.tiles.iter().filter(|t| t.shown > 0.0).flat_map(|t| st.parts(t)));
+                (seen().map(|p| all.y - p.y).fold(0.0, f32::max), seen().map(|p| p.y + p.h - all.y - all.h).fold(0.0, f32::max))
+            }),
             top: st.top,
             end: st.end(),
             open: st.open(),

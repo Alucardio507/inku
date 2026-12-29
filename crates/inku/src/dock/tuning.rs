@@ -153,6 +153,7 @@ struct Panel {
     search: gtk::SearchEntry,
     only_changed: gtk::ToggleButton,
     reset: gtk::Button,
+    reset_label: gtk::Label,
     undo: gtk::Button,
     /// What was set before each change, the last at the end; and the knob turned last, and when.
     before: RefCell<Vec<Tuning>>,
@@ -328,41 +329,44 @@ impl Panel {
         middle.append(&scroller);
 
         // What counts for all of it.
-        let plain = gtk::ToggleButton::with_label("See defaults");
+        let plain = icon::toggle(icon::EYE, "See defaults");
+        plain.set_focusable(true);
         plain.set_tooltip_text(Some("Shows the background as it is shipped while this is on. Your values are kept"));
         plain.connect_toggled(|b| tune::look_at(b.is_active().then_some(DEFAULTS)));
-        let copy = gtk::Button::with_label("Copy");
+        let (copy, copy_label) = said(icon::COPY, "Copy");
         let place = tune::path().map_or(String::new(), |p| format!("\nThey are also in {}", p.display()));
         copy.set_tooltip_text(Some(&format!("Copies what you changed, and what is heard now, as text{place}")));
-        copy.connect_clicked(|b| {
+        copy.connect_clicked(move |b| {
             b.clipboard().set_text(&tune::text());
-            b.set_label("Copied");
-            let b = b.clone();
-            glib::timeout_add_local_once(Duration::from_millis(1200), move || b.set_label("Copy"));
+            copy_label.set_label("Copied");
+            let label = copy_label.clone();
+            glib::timeout_add_local_once(Duration::from_millis(1200), move || label.set_label("Copy"));
         });
-        let paste = gtk::Button::with_label("Paste");
+        let (paste, paste_label) = said(icon::PASTE, "Paste");
         paste.set_tooltip_text(Some("Takes over a copied tuning (can be undone)"));
         let weak_ = weak.clone();
         paste.connect_clicked(move |b| {
-            let (b, panel) = (b.clone(), weak_.clone());
+            let (b, label, panel) = (b.clone(), paste_label.clone(), weak_.clone());
             glib::spawn_future_local(async move {
                 let text = b.clipboard().read_text_future().await.ok().flatten();
                 let tuning = text.and_then(|t| tune::from_text(&t));
-                b.set_label(if tuning.is_some() { "Pasted" } else { "No tuning" });
+                label.set_label(if tuning.is_some() { "Pasted" } else { "No tuning" });
                 if let (Some(tuning), Some(p)) = (tuning, panel.upgrade()) {
                     p.change(&tuning);
                 }
-                glib::timeout_add_local_once(Duration::from_millis(1200), move || b.set_label("Paste"));
+                glib::timeout_add_local_once(Duration::from_millis(1200), move || label.set_label("Paste"));
             });
         });
-        let shelf = gtk::MenuButton::builder().label("Tunings").tooltip_text("Tunings kept by name: keep this one, or take another").build();
+        let (tunings, _) = icon::labelled(icon::TUNE, "Tunings");
+        tunings.append(&Icon::new(icon::DOWN));
+        let shelf = gtk::MenuButton::builder().child(&tunings).tooltip_text("Tunings kept by name: keep this one, or take another").build();
         let kept = gtk::Popover::new();
         kept.add_css_class("ink-tuning");
         kept.add_css_class("ink-settings");
         shelf.set_popover(Some(&kept));
         let weak_ = weak.clone();
         kept.connect_show(move |popover| fill_shelf(popover, &weak_));
-        let undo = gtk::Button::with_label("Undo");
+        let (undo, _) = said(icon::BACK, "Undo");
         undo.set_tooltip_text(Some("Takes back the last change, one after the other"));
         undo.connect_clicked({
             let f = on(weak, |p| {
@@ -375,7 +379,7 @@ impl Panel {
             });
             move |_| f()
         });
-        let reset = gtk::Button::with_label("Reset all");
+        let (reset, reset_label) = said(icon::RESET, "Reset all");
         reset.set_tooltip_text(Some("Everything back to the defaults (can be undone)"));
         reset.connect_clicked({ let f = on(weak, |p| p.reset(&|_| true)); move |_| f() });
         let below = line(6);
@@ -390,7 +394,7 @@ impl Panel {
         whole.set_margin_end(14);
         [bench.whole.upcast_ref::<gtk::Widget>(), find.upcast_ref(), middle.upcast_ref(), below.upcast_ref()].into_iter().for_each(|w| whole.append(w));
         window.set_child(Some(&whole));
-        Panel { bench, rows, pages, body, page: Cell::new(0), scroller, nothing, search, only_changed, reset, undo, before: RefCell::new(Vec::new()), last: Cell::new(None), showing: Cell::new(false) }
+        Panel { bench, rows, pages, body, page: Cell::new(0), scroller, nothing, search, only_changed, reset, reset_label, undo, before: RefCell::new(Vec::new()), last: Cell::new(None), showing: Cell::new(false) }
     }
 
     /// Show what is set.
@@ -539,7 +543,7 @@ impl Panel {
     fn count(&self) {
         let many = |of: &mut dyn Iterator<Item = usize>| of.filter(|&i| tune::changed(i)).count();
         let all = many(&mut (0..KNOBS.len()));
-        self.reset.set_label(&if all > 0 { format!("Reset all ({all})") } else { "Reset all".to_string() });
+        self.reset_label.set_label(&if all > 0 { format!("Reset all ({all})") } else { "Reset all".to_string() });
         self.reset.set_sensitive(all > 0);
         self.undo.set_sensitive(!self.before.borrow().is_empty());
         for page in &self.pages {
@@ -602,24 +606,22 @@ impl Page {
         let name = group.split(" (").next().unwrap_or(group);
         let title = label(name, "ink-page-title");
         title.set_hexpand(true);
-        let reset = gtk::Button::with_label("Reset page");
+        let (reset, _) = said(icon::RESET, "Reset page");
         reset.connect_clicked({ let f = on(panel, move |p| p.reset(&|i| page_of(&KNOBS[i]) == group)); move |_| f() });
         let head = line(6);
         head.append(&title);
         let part = PARTS.iter().position(|p| p.0 == group).map(|part| {
-            let toggle = |name: &str, tip: &str| {
-                let b = gtk::ToggleButton::with_label(name);
-                b.set_focusable(false);
+            let toggle = |shape, name: &str, tip: &str| {
+                let b = icon::toggle(shape, name);
                 b.set_tooltip_text(Some(tip));
                 b.connect_toggled({ let f = on(panel, Panel::hide); move |_| f() });
                 head.append(&b);
                 b
             };
-            let only = toggle("Only this", "Leaves out every other part of the picture while this is on. Several can be on. Changes nothing");
-            (part, only, toggle("Hide", "Leaves this part out of the picture while this is on. Changes nothing"))
+            let only = toggle(icon::EYE, "Only this", "Leaves out every other part of the picture while this is on. Several can be on. Changes nothing");
+            (part, only, toggle(icon::EYE_OFF, "Hide", "Leaves this part out of the picture while this is on. Changes nothing"))
         });
-        let shake = gtk::Button::with_label("Shuffle");
-        shake.set_focusable(false);
+        let (shake, _) = icon::button(icon::DICE, "Shuffle");
         shake.set_tooltip_text(Some("Moves the numbers of this page at random by up to a quarter of their range: for ideas (can be undone)"));
         shake.connect_clicked({
             let f = on(panel, move |p| p.change(&tune::tuning().shaken(|i| page_of(&KNOBS[i]) == group && seen(&KNOBS[i]), || glib::random_double() as f32)));
@@ -671,8 +673,7 @@ impl Card {
                 suits.area.set_tooltip_text(Some("How well the music suits it now"));
                 let gap = line(0);
                 gap.set_hexpand(true);
-                let only = gtk::ToggleButton::with_label("Only this");
-                only.set_focusable(false);
+                let only = icon::toggle(icon::EYE, "Only this");
                 only.set_tooltip_text(Some("Shows it alone, whatever plays, while this is on. Changes nothing"));
                 let weak = panel.clone();
                 only.connect_toggled(move |b| if let Some(p) = weak.upgrade() { p.solo(i, b.is_active()) });
@@ -701,8 +702,15 @@ fn mark(row: &Row, i: usize) {
     row.back.set_opacity(changed as u8 as f64);
 }
 
-fn small(icon: &str, tip: &str) -> gtk::Button {
-    let button = gtk::Button::from_icon_name(icon);
+/// A button of the window's own, which the keyboard reaches.
+fn said(shape: icon::Shape, text: &str) -> (gtk::Button, gtk::Label) {
+    let (button, label) = icon::button(shape, text);
+    button.set_focusable(true);
+    (button, label)
+}
+
+fn small(shape: icon::Shape, tip: &str) -> gtk::Button {
+    let button = gtk::Button::builder().child(&Icon::new(shape)).build();
     button.set_focusable(false);
     button.set_valign(gtk::Align::Center);
     button.set_tooltip_text(Some(tip));
@@ -715,7 +723,7 @@ fn row(i: usize, k: &'static Knob, panel: &Weak<Panel>) -> Row {
     let name = label(&if tune::is_auto(i) { "When".into() } else { short(k) }, "ink-name");
     name.set_size_request(168, -1); // (the sliders stand below each other)
     let default = k.choices.first().map_or(k.default.to_string(), |c| c.to_string());
-    let back = small("edit-undo-symbolic", &format!("Back to {default}"));
+    let back = small(icon::RESET, &format!("Back to {default}"));
     let weak = panel.clone();
     back.connect_clicked(move |_| {
         if let Some(p) = weak.upgrade() {
@@ -771,9 +779,8 @@ fn row(i: usize, k: &'static Knob, panel: &Weak<Panel>) -> Row {
     });
     first.append(&scale);
     first.append(&number);
-    let eye = gtk::Image::from_icon_name("view-reveal-symbolic");
+    let eye = Icon::new(icon::EYE);
     eye.set_tooltip_text(Some("Hold to see what it does: it swings through its whole range. Changes nothing"));
-    eye.set_valign(gtk::Align::Center);
     eye.add_css_class("ink-eye");
     if seen(k) {
         swing_while_held(&eye, i, k);
@@ -782,7 +789,7 @@ fn row(i: usize, k: &'static Knob, panel: &Weak<Panel>) -> Row {
         eye.set_sensitive(false);
     }
     first.append(&eye);
-    let wave = gtk::ToggleButton::with_label("∿");
+    let wave = gtk::ToggleButton::builder().child(&Icon::new(icon::WAVE)).build();
     wave.set_focusable(false);
     wave.set_valign(gtk::Align::Center);
     wave.set_tooltip_text(Some("Let it go with the sound: the kick, the bass, the energy…"));
@@ -829,23 +836,23 @@ fn fill_shelf(popover: &gtk::Popover, panel: &Weak<Panel>) {
     let all = column(6);
     all.set_size_request(300, -1);
     let name = gtk::Entry::builder().placeholder_text("Name for what is set now").hexpand(true).max_length(40).build();
-    let keep = gtk::Button::with_label("Keep");
+    let (keep, keep_label) = said(icon::SAVE, "Keep");
     keep.set_sensitive(false);
     name.connect_changed({
-        let keep = keep.clone();
+        let (keep, keep_label) = (keep.clone(), keep_label.clone());
         move |n| {
             let known = tune::kept().iter().any(|k| k == n.text().trim());
-            keep.set_label(if known { "Replace" } else { "Keep" });
+            keep_label.set_label(if known { "Replace" } else { "Keep" });
             keep.set_sensitive(!n.text().trim().is_empty());
         }
     });
     let (at, shelf, weak) = (name.downgrade(), popover.downgrade(), panel.clone());
-    keep.connect_clicked(move |b| {
+    keep.connect_clicked(move |_| {
         let (Some(name), Some(popover)) = (at.upgrade(), shelf.upgrade()) else { return };
         match tune::keep(&name.text()) {
             Ok(()) => fill_shelf(&popover, &weak),
             Err(error) => {
-                b.set_label("Failed");
+                keep_label.set_label("Failed");
                 inku_diag::log::warn(format!("could not keep a tuning: {error}"));
             }
         }
@@ -873,12 +880,13 @@ fn fill_shelf(popover: &gtk::Popover, panel: &Weak<Panel>) {
             }
             _ => b.set_label("Cannot be read"),
         });
-        let look = gtk::ToggleButton::with_label("Look");
+        let look = icon::toggle(icon::EYE, "Look");
+        look.set_focusable(true);
         look.set_tooltip_text(Some("Shows it while this is on. What is set is kept"));
         let named = one.clone();
         look.connect_toggled(move |b| tune::look_at(tune::load(&named).filter(|_| b.is_active())));
         look.connect_unmap(|b| b.set_active(false));
-        let bin = small("user-trash-symbolic", "Into the trash");
+        let bin = small(icon::BIN, "Into the trash");
         let (weak, shelf) = (panel.clone(), popover.downgrade());
         bin.connect_clicked(move |_| if tune::throw_away(&one) { shelf.upgrade().inspect(|s| fill_shelf(s, &weak)); });
         let row = line(6);
@@ -889,7 +897,7 @@ fn fill_shelf(popover: &gtk::Popover, panel: &Weak<Panel>) {
 }
 
 /// While it is pressed its knob goes from end to end and back, from where it stands.
-fn swing_while_held(eye: &gtk::Image, i: usize, k: &'static Knob) {
+fn swing_while_held(eye: &Icon, i: usize, k: &'static Knob) {
     let held = Rc::new(Cell::new(false));
     let press = gtk::GestureClick::new();
     let (holds, at) = (held.clone(), eye.downgrade());

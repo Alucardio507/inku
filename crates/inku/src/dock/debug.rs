@@ -4,8 +4,7 @@ use super::*;
 
 /// The report button (wired by the panel), and it with the switches under it, folded away.
 pub(super) fn rows() -> (gtk::Button, gtk::Box) {
-    let report = gtk::Button::with_label("Report a problem…");
-    report.set_focusable(false);
+    let (report, _) = icon::button(icon::FLAG, "Report a problem…");
     report.set_tooltip_text(Some("F12: saves a folder with your words, a picture of the window and the log, for whoever fixes it. Nothing is sent"));
 
     let list = gtk::Box::new(gtk::Orientation::Vertical, 6);
@@ -28,8 +27,7 @@ pub(super) fn rows() -> (gtk::Button, gtk::Box) {
         row.append(&on);
         list.append(&row);
     }
-    let fold = gtk::ToggleButton::with_label("Debug switches");
-    fold.set_focusable(false);
+    let fold = icon::toggle(icon::SWITCH, "Debug switches");
     fold.set_active(std::env::var("INKU_SHOW").is_ok_and(|v| v == "settings:debug")); // (for screenshots)
     fold.bind_property("active", &list, "visible").sync_create().build();
 

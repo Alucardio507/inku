@@ -226,7 +226,7 @@ pub(crate) struct State {
     finishing: Option<input::Finishing>,
     /// The layer's tiles the running stroke's results are written into on another thread
     /// (`Stroke::write_elsewhere`); None when they go into the document.
-    stroke_writes: Option<input::SharedWrites>,
+    stroke_writes: Option<input::StrokeWrites>,
     /// A stroke ended outside a pointer event (`pump_finishing`, `settle`): the change is
     /// announced on the next frame.
     announce: bool,

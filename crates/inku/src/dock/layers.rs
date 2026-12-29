@@ -348,8 +348,7 @@ impl Inner {
         name_button.set_focus_on_click(false);
         // (Pressing the row selects or picks its layer: see `layer_drag_begin`.)
 
-        let delete = gtk::Button::with_label("×");
-        delete.set_focusable(false);
+        let delete = gtk::Button::builder().child(&Icon::new(icon::BIN)).focusable(false).build();
         delete.set_focus_on_click(false);
         delete.add_css_class("layer-delete");
         delete.set_size_request(30, 30);
@@ -380,8 +379,7 @@ impl Inner {
         menu_body.add_css_class("ink-layer-menu");
         // The menu acts on every picked layer when its row is one of them: it says how many
         // (labels set as it opens, see `connect_show` below).
-        let duplicate = gtk::Button::with_label("Duplicate layer");
-        duplicate.set_focusable(false);
+        let (duplicate, duplicate_label) = icon::button(icon::COPY, "Duplicate layer");
         {
             let (canvas, menu, index) = (self.canvas.clone(), menu.clone(), index.clone());
             duplicate.connect_clicked(move |_| {
@@ -389,8 +387,7 @@ impl Inner {
                 canvas.duplicate_layer(index.get());
             });
         }
-        let alpha = gtk::Button::with_label("Use alpha as selection");
-        alpha.set_focusable(false);
+        let (alpha, alpha_label) = icon::button(icon::SELECTION, "Use alpha as selection");
         {
             let (canvas, menu, index) = (self.canvas.clone(), menu.clone(), index.clone());
             alpha.connect_clicked(move |_| {
@@ -398,8 +395,7 @@ impl Inner {
                 canvas.layer_alpha_to_selection(index.get());
             });
         }
-        let invert = gtk::Button::with_label("Invert layer colours");
-        invert.set_focusable(false);
+        let (invert, invert_label) = icon::button(icon::VALUES, "Invert layer colours");
         {
             let (canvas, menu, index) = (self.canvas.clone(), menu.clone(), index.clone());
             invert.connect_clicked(move |_| {
@@ -463,12 +459,11 @@ impl Inner {
         // Merge: this layer into the one below, or it and every layer below it into one.
         let merge_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         merge_row.set_homogeneous(true);
-        for (label, tip, all) in [
-            ("Merge down", "Combine this layer with the one below it", false),
-            ("Merge all down", "Combine this layer and every layer below it into one", true),
+        for (shape, label, tip, all) in [
+            (icon::MERGE, "Merge down", "Combine this layer with the one below it", false),
+            (icon::MERGE_ALL, "Merge all down", "Combine this layer and every layer below it into one", true),
         ] {
-            let button = gtk::Button::with_label(label);
-            button.set_focusable(false);
+            let (button, _) = icon::button(shape, label);
             button.set_tooltip_text(Some(tip));
             let (canvas, menu, index) = (self.canvas.clone(), menu.clone(), index.clone());
             button.connect_clicked(move |_| {
@@ -477,8 +472,7 @@ impl Inner {
             });
             merge_row.append(&button);
         }
-        let merge_picked = gtk::Button::with_label("Merge picked layers");
-        merge_picked.set_focusable(false);
+        let (merge_picked, merge_label) = icon::button(icon::MERGE, "Merge picked layers");
         merge_picked.set_tooltip_text(Some("Combine every picked layer into one, at the lowest one's place"));
         {
             let (canvas, menu) = (self.canvas.clone(), menu.clone());
@@ -489,14 +483,14 @@ impl Inner {
         }
         {
             let (canvas, index) = (self.canvas.clone(), index.clone());
-            let (duplicate, invert, merge_row, merge_picked) = (duplicate.clone(), invert.clone(), merge_row.clone(), merge_picked.clone());
+            let (merge_row, merge_picked) = (merge_row.clone(), merge_picked.clone());
             menu.connect_show(move |_| {
                 let n = canvas.layer_targets(index.get());
                 let many = n > 1;
-                duplicate.set_label(&if many { format!("Duplicate {n} layers") } else { "Duplicate layer".into() });
-                invert.set_label(&if many { format!("Invert colours of {n} layers") } else { "Invert layer colours".into() });
+                duplicate_label.set_label(&if many { format!("Duplicate {n} layers") } else { "Duplicate layer".into() });
+                invert_label.set_label(&if many { format!("Invert colours of {n} layers") } else { "Invert layer colours".into() });
                 merge_row.set_visible(!many);
-                merge_picked.set_label(&format!("Merge {n} picked layers"));
+                merge_label.set_label(&format!("Merge {n} picked layers"));
                 merge_picked.set_visible(many);
             });
         }
@@ -524,8 +518,7 @@ impl Inner {
         // "Effects": straight to the effect bar (see effects_ui), on the effect last used (Blur
         // at first), with the settings it was last applied with this session; the bar's name button
         // swaps it for any other effect. No second menu page to go through.
-        let effects_open = gtk::Button::with_label("Effects");
-        effects_open.set_focusable(false);
+        let (effects_open, effects_label) = icon::button(icon::EFFECTS, "Effects");
         effects_open.set_tooltip_text(Some("Blur, dithering, pixel sorting and more"));
         {
             let (canvas, menu, row, layer_id) = (self.canvas.clone(), menu.clone(), row.clone(), info.id);
@@ -536,11 +529,11 @@ impl Inner {
         }
 
         {
-            let (canvas, index, effects_open, alpha) = (self.canvas.clone(), index.clone(), effects_open.clone(), alpha.clone());
+            let (canvas, index) = (self.canvas.clone(), index.clone());
             menu.connect_show(move |_| {
                 let n = canvas.layer_targets(index.get());
-                effects_open.set_label(&if n > 1 { format!("Effects on {n} layers") } else { "Effects".into() });
-                alpha.set_label(&if n > 1 { format!("Use alpha of {n} layers as selection") } else { "Use alpha as selection".into() });
+                effects_label.set_label(&if n > 1 { format!("Effects on {n} layers") } else { "Effects".into() });
+                alpha_label.set_label(&if n > 1 { format!("Use alpha of {n} layers as selection") } else { "Use alpha as selection".into() });
             });
         }
         menu_body.append(&duplicate);

@@ -20,11 +20,12 @@
 //!                   Esc cancels; let go to apply, one undo step for every layer)
 //! Undo / redo ..... Ctrl+Z / Ctrl+Shift+Z or Ctrl+Y  (strokes, fills and selection changes)
 //!                   (a ripple leaves the changed pixels: gold-pink for undo, cyan-violet for redo; a message at either end)
-//! Save ............ Ctrl+S  (lossless JPEG XL with all layers). The first time for a drawing,
+//! Save ............ Ctrl+S  (lossless JPEG XL with all layers). The first time,
 //!                   the system file dialog; after that, a new copy with a fresh dated name in
 //!                   the same folder, written in the background while you keep drawing (no
-//!                   dialog; never over an existing file). Opening or starting a drawing makes
-//!                   the next Ctrl+S ask again. Ctrl+S during a save saves once more after it.
+//!                   dialog; never over an existing file). A new canvas keeps the folder, an opened
+//!                   drawing brings its own; the title bar shows it, a click there picks another.
+//!                   Ctrl+S during a save saves once more after it.
 //!                   Replacing a file only ever happens after a confirmation.
 //! Save as ......... Ctrl+Shift+S  (always the file dialog; Ctrl+S then saves to that folder)
 //! Open ............ Ctrl+E  (JPEG XL; a file saved here gets its layers back. Any other
@@ -92,7 +93,6 @@ mod dock;
 mod effects_ui;
 mod names;
 mod no_wheel;
-mod perf_hud;
 mod pointer_lock;
 mod slider;
 mod thumb;

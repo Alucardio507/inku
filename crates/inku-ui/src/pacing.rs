@@ -263,6 +263,18 @@ pub fn take_presentations(window: &gtk::ApplicationWindow) -> Vec<(i64, u64)> {
     .unwrap_or_default()
 }
 
+/// How many of `window`'s frames a second reached the screen lately, as the compositor says (None: it does not).
+/// Fewer than were painted when some had nothing new in them: GTK does not send those.
+pub fn shown_a_second(window: &gtk::ApplicationWindow, now: i64) -> Option<f64> {
+    with_feedback(&slot(window), |f| {
+        f.update();
+        let lately: Vec<i64> = f.seen.log.iter().map(|p| p.0).filter(|at| now - at < 1_000_000).collect();
+        f.seen.last?;
+        Some(lately.first().map_or(0.0, |first| lately.len() as f64 * 1e6 / (now - first).max(1) as f64))
+    })
+    .flatten()
+}
+
 /// `window`'s frames replaced before they reached the screen, since the last call.
 pub fn take_discarded(window: &gtk::ApplicationWindow) -> u64 {
     with_feedback(&slot(window), |f| {

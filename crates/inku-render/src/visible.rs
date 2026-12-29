@@ -460,7 +460,6 @@ impl TileTextureCache {
         for want in deferred_refresh {
             wanted.insert(want.key, want.revision);
             required_set.insert(want.key);
-            self.stale_ok.insert(want.key);
             urgent_wants.push(want);
         }
 
@@ -548,11 +547,7 @@ impl TileTextureCache {
             // made after the last paint there.)
             if entry.revision == meta.revision || ahead_current {
                 entry.used = self.tick;
-                let texture = entry.texture.clone();
-                if !self.stale_ok.is_empty() {
-                    self.stale_ok.remove(&key); // (current again)
-                }
-                return Some(texture);
+                return Some(entry.texture.clone());
             }
         }
         if ahead {
@@ -562,24 +557,16 @@ impl TileTextureCache {
         if self.prepared.get(&key).is_some_and(|entry| entry.revision == meta.revision) {
             let prepared = self.prepared.remove(&key)?;
             let old = self.textures.remove(&key);
-            self.stale_ok.remove(&key);
             return self.build_texture(key, &meta, tx, ty, prepared, old);
         }
-        if let Some(fallback) = self.fallback_texture(&key, meta.revision) {
-            return Some(fallback);
-        }
-        // A deferred refresh: the previous picture until the new one arrives, as long as it is
-        // the picture that was on screen (it stays so while it is drawn every frame). One kept
-        // from an earlier visit to this level may be many edits old: never shown.
-        if self.stale_ok.contains(&key) {
-            let (tick, shown) = (self.tick, self.prev_walk_tick);
-            if let Some(entry) = self.textures.get_mut(&key).filter(|entry| entry.used >= shown) {
-                entry.used = tick;
-                return Some(entry.texture.clone());
-            }
-            self.stale_ok.remove(&key);
-        }
-        None
+        // Built later (a whole layer edited, more than a pass builds): the picture that was on
+        // screen until then, whatever its level (a zoom shows other levels while its own is
+        // built; edited meanwhile, the canvas went blank). One kept from an earlier visit to a
+        // level may be many edits old: never shown.
+        let shown = self.prev_walk_tick;
+        self.other_level(&key, |entry| entry.revision == meta.revision)
+            .or_else(|| self.level_at(&key, key.mip_factor, |entry| entry.used >= shown))
+            .or_else(|| self.other_level(&key, |entry| entry.used >= shown))
     }
 
     /// The tile's picture at `factor` (the level after the shown one, cross-faded in close to the
@@ -685,23 +672,27 @@ impl TileTextureCache {
         Some(texture)
     }
 
-    /// The texture of the nearest other mip level that holds this revision of the tile; finer
-    /// levels first at equal distance (sharper rather than blurrier). The same tile area is
-    /// covered by every level, so it is drawn into the same rectangle.
-    pub(super) fn fallback_texture(&mut self, key: &TileKey, revision: u64) -> Option<TileTex> {
+    /// The tile's texture at `factor` if it is one to show (`ok`).
+    fn level_at(&mut self, key: &TileKey, factor: u8, ok: impl Fn(&CachedTexture) -> bool) -> Option<TileTex> {
+        let key = TileKey { mip_factor: factor, gpu_mips: self.gpu_flag(key.smooth, factor), ..*key };
+        let entry = self.textures.get_mut(&key).filter(|entry| ok(entry))?;
+        entry.used = self.tick;
+        Some(entry.texture.clone())
+    }
+
+    /// The texture of the nearest other mip level that is one to show (`ok`); finer levels first
+    /// at equal distance (sharper rather than blurrier). The same tile area is covered by every
+    /// level, so it is drawn into the same rectangle.
+    fn other_level(&mut self, key: &TileKey, ok: impl Fn(&CachedTexture) -> bool) -> Option<TileTex> {
         let target = key.mip_factor.max(1).trailing_zeros() as i32;
         for distance in 1..=MAX_MIP_EXP {
             for exp in [target - distance, target + distance] {
                 if !(0..=MAX_MIP_EXP).contains(&exp) {
                     continue;
                 }
-                let factor = 1u8 << exp;
-                let other = TileKey { mip_factor: factor, gpu_mips: self.gpu_flag(key.smooth, factor), ..*key };
-                if let Some(entry) = self.textures.get_mut(&other)
-                    && entry.revision == revision {
-                        entry.used = self.tick;
-                        return Some(entry.texture.clone());
-                    }
+                if let Some(texture) = self.level_at(key, 1 << exp, &ok) {
+                    return Some(texture);
+                }
             }
         }
         None

@@ -271,7 +271,7 @@ impl Run {
         }
         // (The effect scenarios need a layer with both paint and empty pixels: an earlier
         // scenario may have kept an effect that left none, so they always start from fresh content.)
-        let fresh = matches!(sc.action, Action::EffectZoom | Action::EffectLevels | Action::EffectPreview(..) | Action::ZoomLevels | Action::ZoomLevelsFull | Action::StrokeUnzoom | Action::Push(true));
+        let fresh = matches!(sc.action, Action::EffectZoom | Action::EffectLevels | Action::EffectPreview(..) | Action::ZoomLevels | Action::ZoomLevelsFull | Action::StrokeUnzoom | Action::Push(true) | Action::Monkey(_));
         let images = bench_images();
         let picture = !images.is_empty() && !matches!(sc.action, Action::ZoomLevelsFull | Action::FileIo | Action::StrokeUnzoom | Action::Push(true));
         let need_new = fresh || picture || self.seeded != Some((sc.canvas, sc.layers));
@@ -300,19 +300,20 @@ impl Run {
                 }
                 canvas.bench_fill_layers();
             }
-            if matches!(sc.action, Action::Push(true)) {
+            if matches!(sc.action, Action::Push(true) | Action::Monkey(true)) {
                 while canvas.layers().len() < sc.layers {
                     canvas.add_layer();
                 }
                 canvas.bench_texture_layers();
             }
             seed_content(canvas, sc.layers, 0);
-            if matches!(sc.action, Action::ZoomLevelsFull | Action::StrokeUnzoom | Action::Push(true)) {
+            if matches!(sc.action, Action::ZoomLevelsFull | Action::StrokeUnzoom | Action::Push(true) | Action::Monkey(_)) {
                 self.seeded = None; // (not the usual drawing: the next scenario starts afresh)
             }
         }
         let shot = matches!(sc.action, Action::Shot(..) | Action::StrokeShot(..));
         self.frame_no = 0;
+        self.monkey = evil::Monkey::new(sc.name);
         self.ui_step = 0;
         crate::canvas::FROZEN_CLOCK.store(shot, std::sync::atomic::Ordering::Relaxed);
         match sc.action {
@@ -429,6 +430,10 @@ impl Run {
         let (cx, cy) = (w * 0.5, h * 0.5);
         match sc.action {
             Action::Static | Action::Shot(..) | Action::FileIo | Action::Ants => canvas.queue_draw(),
+            Action::Monkey(_) => {
+                self.monkey.drawn(canvas, self.samples.frames.last().map_or(0.0, |f| f.canvas));
+                self.monkey.step(canvas);
+            }
             Action::LayerMenu => {
                 canvas.queue_draw();
                 // (time, what to do, label of the screenshot taken just before the next step)

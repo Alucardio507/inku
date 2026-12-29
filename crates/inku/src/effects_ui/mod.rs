@@ -20,6 +20,7 @@ use crate::canvas::InkCanvas;
 use inku_core::compute::CancellationToken;
 use inku_fx::{EffectKind, Kind, ParamDef, Params, Value};
 use crate::dock::DOCK_RESERVE;
+use inku_ui::icon::{self, Icon};
 use gtk4 as gtk;
 use gtk::{gdk, gio, glib, prelude::*};
 use std::cell::{Cell, RefCell};
@@ -147,7 +148,10 @@ fn open_inner(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64,
     title.set_focusable(false);
     title.set_direction(gtk::ArrowType::Up);
     title.set_tooltip_text(Some("Switch to another effect"));
-    title.set_child(Some(&gtk::Label::new(Some(&format!("{}  ▾", kind.name())))));
+    let named = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    named.append(&gtk::Label::new(Some(kind.name())));
+    named.append(&Icon::new(icon::DOWN));
+    title.set_child(Some(&named));
     // (The session does not exist yet: the list finds it through this once it does.)
     let slot: Rc<RefCell<Weak<Session>>> = Rc::new(RefCell::new(Weak::new()));
     let menu = picker::menu(kind, {
@@ -165,29 +169,32 @@ fn open_inner(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64,
     spinner.set_valign(gtk::Align::Center);
 
     // Held to see the original (`session::hold`); the press is wired once the session exists.
-    let preview = gtk::Button::with_label("●  Preview");
+    let (seen, preview_icon) = (gtk::Box::new(gtk::Orientation::Horizontal, 6), Icon::new(icon::EYE));
+    seen.append(&preview_icon);
+    seen.append(&gtk::Label::new(Some("Preview")));
+    let preview = gtk::Button::builder().child(&seen).build();
     preview.add_css_class("ink-fx-preview");
     preview.set_focusable(false);
     preview.set_tooltip_text(Some("Hold to see the original"));
-    let reset = gtk::Button::with_label("Reset");
-    reset.set_focusable(false);
+    let (reset, _) = icon::button(icon::RESET, "Reset");
     reset.set_tooltip_text(Some("Back to the default settings"));
     let die = gtk::Button::new();
     die.add_css_class("ink-fx-die");
     die.set_focusable(false);
     die.set_child(Some(&icons::die()));
     die.set_tooltip_text(Some("Surprise me: settings at random (right-click: back to the ones before)"));
-    let cancel = gtk::Button::with_label("✕");
+    let cancel = gtk::Button::builder().child(&Icon::new(icon::CLOSE)).build();
     cancel.add_css_class("ink-fx-round");
     cancel.set_focusable(false);
     cancel.set_margin_start(6);
     cancel.set_tooltip_text(Some("Cancel (Esc)"));
-    let ok = gtk::Button::with_label("✓");
+    let ok = gtk::Button::builder().child(&Icon::new(icon::CHECK)).build();
     ok.add_css_class("ink-fx-round");
     ok.add_css_class("ink-fx-ok");
     ok.set_focusable(false);
     ok.set_tooltip_text(Some("Apply (Enter)"));
-    let fold = gtk::Button::with_label("▾");
+    let fold_icon = Icon::new(icon::DOWN);
+    let fold = gtk::Button::builder().child(&fold_icon).build();
     fold.add_css_class("ink-fx-fold");
     fold.set_focusable(false);
     fold.set_tooltip_text(Some("Hide the settings to look at the picture"));
@@ -234,13 +241,13 @@ fn open_inner(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64,
             if body_rev.reveals_child() {
                 body_rev.set_reveal_child(false);
                 notch.add_css_class("collapsed");
-                b.set_label("▴");
+                fold_icon.set_shape(icon::UP);
                 b.set_tooltip_text(Some("Show the settings"));
             } else {
                 body_rev.set_visible(true);
                 body_rev.set_reveal_child(true);
                 notch.remove_css_class("collapsed");
-                b.set_label("▾");
+                fold_icon.set_shape(icon::DOWN);
                 b.set_tooltip_text(Some("Hide the settings to look at the picture"));
             }
         });
@@ -302,6 +309,7 @@ fn open_inner(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64,
         pending_keep: Cell::new(false),
         finishing: Cell::new(false),
         preview: preview.clone(),
+        preview_icon,
         spinner,
         overlay,
         window: window.clone(),

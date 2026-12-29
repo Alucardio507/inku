@@ -12,12 +12,13 @@
 //! The list ........ L  (around the picture, or only under it; in a narrow window always under it)
 //! Drawn ........... D  (or the round check): the file is renamed (`pose_drawn.jpg`), grey in the list from then on
 //! Undo ............ Ctrl+Z  (the last marks set or taken off, in this folder)
-//! Leave out drawn . Ctrl+D  (or a click on how many are drawn), and once more to have them back
+//! Show drawn ...... Ctrl+D  (or a click on how many are drawn): they are left out of the list, until then and once more after
 //! Fullscreen ...... F11
 //! Reset view ...... Home  (upright and fitted)
 //! Mirror .......... H (horizontal)   Shift+H (vertical); stays on for the next pictures
 //! Value view ...... hold M  (brightness only while held, the pictures below too)
 //! Background ...... B  (inku's living one, in the picture's colours, or a plain one)
+//! Performance ..... P  (in the title, then as a panel, then off)
 //! Name ............ point at a picture below: the title bar says it
 
 mod bricks;

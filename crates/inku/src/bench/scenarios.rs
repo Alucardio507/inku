@@ -89,6 +89,8 @@ pub(super) enum Action {
     /// worker ("effect compute") and what showing it costs the UI thread.
     /// (With these settings over the defaults.)
     EffectPreview(inku_fx::EffectKind, &'static [(&'static str, inku_fx::Value)]),
+    /// Everything a user can do, at random, one thing or more in every frame (see `evil.rs`). True: every layer painted first.
+    Monkey(bool),
     /// UI probe: open and close the layer panel (and a row's right-click menu) in the ways a
     /// user does, screenshotting the whole monitor after each step (see the header).
     LayerMenu,
@@ -200,6 +202,19 @@ pub(super) const SCENARIOS: &[Scenario] = &[
     Scenario { name: "fx-pixel-sort", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::EffectPreview(EffectKind::PixelSort, &[("direction", Value::Num(33.0))]) },
     Scenario { name: "fx-distort", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::EffectPreview(EffectKind::Distort, &[]) },
     Scenario { name: "fx-ascii", canvas: 4096, layers: 2, seconds: 3.0, zoom_rel: 1.0, action: Action::EffectPreview(EffectKind::Ascii, &[("edges", Value::Index(1))]) },
+    // Past what anyone does: where does it break?
+    Scenario { name: "evil-monkey", canvas: 4096, layers: 6, seconds: 12.0, zoom_rel: 1.0, action: Action::Monkey(false) },
+    Scenario { name: "evil-monkey-painted", canvas: 4096, layers: 6, seconds: 12.0, zoom_rel: 1.0, action: Action::Monkey(true) },
+    Scenario { name: "evil-monkey-huge", canvas: 16384, layers: 4, seconds: 12.0, zoom_rel: 1.0, action: Action::Monkey(true) },
+    Scenario { name: "evil-layers-pan", canvas: 4096, layers: 100, seconds: 3.0, zoom_rel: 2.5, action: Action::Pan },
+    Scenario { name: "evil-layers-zoom", canvas: 4096, layers: 100, seconds: 6.0, zoom_rel: 1.0, action: Action::ZoomLevels },
+    Scenario { name: "evil-layers-stroke", canvas: 4096, layers: 100, seconds: 3.0, zoom_rel: 1.0, action: Action::Stroke(Tool::Pen, 320.0) },
+    Scenario { name: "evil-layers-edit", canvas: 4096, layers: 100, seconds: 3.0, zoom_rel: 1.0, action: Action::BigEdit },
+    Scenario { name: "evil-layers-transform", canvas: 4096, layers: 100, seconds: 3.0, zoom_rel: 1.0, action: Action::Transform(true) },
+    Scenario { name: "evil-huge-blend", canvas: 16384, layers: 3, seconds: 3.0, zoom_rel: 1.0, action: Action::Stroke(Tool::Blend, 3000.0) },
+    Scenario { name: "evil-huge-eraser", canvas: 16384, layers: 3, seconds: 3.0, zoom_rel: 1.0, action: Action::Stroke(Tool::Eraser, 6000.0) },
+    Scenario { name: "evil-huge-long", canvas: 16384, layers: 3, seconds: 8.0, zoom_rel: 1.0, action: Action::StrokeLong(Tool::Pen, 3000.0) },
+    Scenario { name: "evil-huge-transform", canvas: 16384, layers: 3, seconds: 3.0, zoom_rel: 1.0, action: Action::Transform(true) },
 ];
 
 impl Scenario {
@@ -208,6 +223,9 @@ impl Scenario {
     }
     pub(super) fn is_ui(&self) -> bool {
         matches!(self.action, Action::LayerMenu)
+    }
+    pub(super) fn is_evil(&self) -> bool {
+        self.name.starts_with("evil-")
     }
     pub(super) fn is_fx(&self) -> bool {
         matches!(self.action, Action::EffectPreview(..))
@@ -234,8 +252,9 @@ pub struct Ui {
 pub(super) fn group(name: &str) -> Option<Vec<&'static Scenario>> {
     let all = SCENARIOS.iter();
     Some(match name {
-        "full" | "1" | "all" => all.filter(|s| !s.is_shot() && !s.is_ui()).collect(),
-        "quick" => all.filter(|s| s.canvas <= 4096 && !s.is_shot() && !s.is_ui() && !s.is_fx()).collect(),
+        "full" | "1" | "all" => all.filter(|s| !s.is_shot() && !s.is_ui() && !s.is_evil()).collect(),
+        "evil" => all.filter(|s| s.is_evil()).collect(),
+        "quick" => all.filter(|s| s.canvas <= 4096 && !s.is_shot() && !s.is_ui() && !s.is_fx() && !s.is_evil()).collect(),
         "fx" => all.filter(|s| s.is_fx()).collect(),
         "io" => all.filter(|s| matches!(s.action, Action::FileIo)).collect(),
         "shots" => all.filter(|s| matches!(s.action, Action::Shot(..) | Action::StrokeShot(..) | Action::StrokeUnzoom)).collect(),
@@ -244,7 +263,7 @@ pub(super) fn group(name: &str) -> Option<Vec<&'static Scenario>> {
     })
 }
 
-pub(super) const GROUPS: &str = "quick (<= 4096 px, no shots/ui/fx), full (all but shots/ui), io, shots, ui, fx (effect previews)";
+pub(super) const GROUPS: &str = "quick (<= 4096 px, no shots/ui/fx), full (all but shots/ui/evil), evil (past what anyone does; everything at random), io, shots, ui, fx (effect previews)";
 
 /// `INKU_BENCH`'s scenarios: comma-separated groups, names and `prefix*` patterns, in order,
 /// each scenario once. An unknown word is an error (exit 2), never a silent normal start.
@@ -348,6 +367,7 @@ pub(super) struct ActionName(pub(super) Action);
 impl std::fmt::Debug for ActionName {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.0 {
+            Action::Monkey(_) => write!(f, "everything at random"),
             Action::Static => write!(f, "static redraw"),
             Action::Hover => write!(f, "cursor hover"),
             Action::Pan => write!(f, "pan"),

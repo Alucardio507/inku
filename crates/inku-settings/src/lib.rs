@@ -68,6 +68,9 @@ switches! {
     cover_colours_first, set_cover_colours_first = "app.cover_colours_first", false;
     /// The references window has the living background too, where inku has it.
     references_backdrop, set_references_backdrop = "references.living_backdrop", true;
+    /// The references window's performance, in its title or as the overlay (one or neither).
+    references_performance_in_title, set_references_performance_in_title = "references.performance_in_title", false;
+    references_performance_overlay, set_references_performance_overlay = "references.performance_overlay", false;
     show_version_in_title, set_show_version_in_title = "app.show_version_in_title", false;
 }
 

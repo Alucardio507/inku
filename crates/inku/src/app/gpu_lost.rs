@@ -38,7 +38,7 @@ async fn recover(app: Rc<App>) {
     }
     let detail = format!("Your drawing is still here (the stroke being drawn then may be missing). Save it, then restart inku. {RESTART}");
     let answer = app
-        .ask(Ask { danger: false, title, detail: &detail, keep: "Not now", go: ("⤓", "Save as…"), save: true, facts: true })
+        .ask(Ask { danger: false, title, detail: &detail, keep: "Not now", go: (icon::SAVE, "Save as…"), save: true, facts: true })
         .await;
     log::warn(format!("GPU lost: answered {answer:?}"));
     match answer {
