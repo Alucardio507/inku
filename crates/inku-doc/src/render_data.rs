@@ -33,8 +33,7 @@ impl LayerPart {
 /// This lets the stroke, transform, fill and undo engines continue to work unchanged while the
 /// renderer composites every visible layer. The stack may hold no layers at all: it is then
 /// just transparent.
-/// Renderer-neutral view of a tile. Pixel storage is shared while preparing an upload; the
-/// renderer owns its GBytes allocation so a displayed texture cannot force document copy-on-write.
+/// Which picture of which tile it is, and its revision.
 #[derive(Clone, Copy)]
 pub struct TileRenderMetadata {
     pub document_id: u64,
@@ -42,17 +41,6 @@ pub struct TileRenderMetadata {
     pub tile_index: usize,
     pub revision: u64,
     pub tile_grid: (i32, i32),
-}
-
-pub struct TileRenderData {
-    pub tile_index: usize,
-    pub revision: u64,
-    /// Changed part of the picture (picture coordinates, 0..BUF); EMPTY = unknown / all of it.
-    pub damage: IRect,
-    /// The tile and its neighbours: the BUF x BUF picture is built from them on upload.
-    pub pixels: TileWindow,
-    pub tile_grid: (i32, i32),
-    pub canvas_size: (i32, i32),
 }
 
 /// A layer's own tile as the GPU canvas keeps it (a layer *source*, no border): nothing, one
@@ -99,33 +87,11 @@ impl LayerStack {
         })
     }
 
-    /// Read-only pixel source for the renderer. Texture creation and caching are deliberately
-    /// owned by the UI/rendering layer, not by `Doc` or `LayerStack`.
-    pub fn tile_render_data(&self, layer_index: usize, tx: i32, ty: i32) -> Option<TileRenderData> {
-        if tx < 0 || ty < 0 {
-            return None;
-        }
-        let layer = self.layers.get(layer_index)?;
-        if !layer.visible {
-            return None;
-        }
-        let doc = &layer.doc;
-        if tx >= doc.tw || ty >= doc.th {
-            return None;
-        }
-        let tile_index = (ty * doc.tw + tx) as usize;
-        let meta = *doc.render.get(tile_index)?;
-        if meta.revision == 0 {
-            return None;
-        }
-        Some(TileRenderData {
-            tile_index,
-            revision: meta.revision,
-            damage: meta.damage,
-            pixels: doc.tile_window(tx, ty),
-            tile_grid: (doc.tw, doc.th),
-            canvas_size: (doc.w, doc.h),
-        })
+    /// The BUF x BUF picture of a visible layer's tile (see `Doc::tile_picture`), to check what the
+    /// GPU shows. None where there is none (`tile_render_metadata`).
+    pub fn tile_picture(&self, layer_index: usize, tx: i32, ty: i32) -> Option<Vec<u32>> {
+        self.tile_render_metadata(layer_index, tx, ty)?;
+        Some(self.layers[layer_index].doc.tile_picture(tx, ty))
     }
 
     /// The source revision of a layer's tile (see `LayerSource`): changes whenever a pixel of
@@ -168,34 +134,6 @@ impl LayerStack {
             },
         };
         Some((own, source))
-    }
-
-    /// Return renderer data and consume the accumulated damage rectangle. Damage is metadata
-    /// only: keeping it here preserves the document/renderer boundary while allowing GTK to
-    /// submit partial texture updates for small brush edits.
-    pub fn take_tile_render_data(
-        &mut self,
-        layer_index: usize,
-        tx: i32,
-        ty: i32,
-    ) -> Option<TileRenderData> {
-        let data = self.tile_render_data(layer_index, tx, ty)?;
-        let meta = self.layers.get_mut(layer_index)?.doc.render.get_mut(data.tile_index)?;
-        meta.damage = IRect::EMPTY;
-        Some(data)
-    }
-
-    /// `take_tile_render_data` without the pixels: consume the damage, return the revision (for
-    /// a renderer whose copy of the tile already holds these pixels).
-    pub fn take_tile_damage(&mut self, layer_index: usize, tx: i32, ty: i32) -> Option<u64> {
-        let layer = self.layers.get_mut(layer_index)?;
-        let doc = &mut layer.doc;
-        if tx < 0 || ty < 0 || tx >= doc.tw || ty >= doc.th {
-            return None;
-        }
-        let meta = doc.render.get_mut((ty * doc.tw + tx) as usize)?;
-        meta.damage = IRect::EMPTY;
-        Some(meta.revision)
     }
 
     /// Changes whenever what the visible layers add up to may have: any pixel of any layer, a

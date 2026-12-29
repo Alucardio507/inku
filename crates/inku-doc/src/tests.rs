@@ -318,7 +318,7 @@ fn white_pixels_are_kept_when_a_picture_is_loaded() {
 fn check_gutters(d: &Doc, flat: &dyn Fn(i32, i32) -> u32) {
     for ty in 0..d.th {
         for tx in 0..d.tw {
-            let picture = d.tile_window(tx, ty).to_vec();
+            let picture = d.tile_picture(tx, ty);
             let mut any = false;
             for by in 0..BUF {
                 for bx in 0..BUF {
@@ -365,39 +365,20 @@ fn strokes_across_tile_borders_keep_gutters_exact() {
     check_gutters(&d, &|x, y| *flat.get(&(x, y)).unwrap_or(&0));
 }
 
-/// What the renderer does with the bookkeeping: a cached picture is patched with only the
-/// damage when its revision changes. Across strokes near tile edges, undo, redo, an aborted
-/// stroke and an invert, the patched pictures must stay equal to freshly built ones, and a
-/// cell whose revision did not change must not have changed.
+/// The canvas keeps a tile's picture until its revision changes: across strokes near tile edges,
+/// undo, redo, an aborted stroke and an invert, a picture whose revision did not change must not
+/// have changed.
 #[test]
-fn render_damage_keeps_patched_pictures_exact() {
+fn a_changed_picture_has_a_new_revision() {
     let mut d = Doc::new(700, 600);
     let cells = (d.tw * d.th) as usize;
-    let mut cache: Vec<Option<(u64, Vec<u32>)>> = vec![None; cells];
+    let mut cache: Vec<(u64, Vec<u32>)> = vec![(0, vec![0; (BUF * BUF) as usize]); cells];
     let mut sync = |d: &mut Doc, label: &str| {
-        for i in 0..cells {
+        for (i, (rev, pic)) in cache.iter_mut().enumerate() {
             let (tx, ty) = (i as i32 % d.tw, i as i32 / d.tw);
-            let fresh = d.tile_window(tx, ty).to_vec();
-            let meta = d.render[i];
-            match &mut cache[i] {
-                Some((rev, pic)) if *rev == meta.revision => assert!(*pic == fresh, "{label}: cell {tx},{ty} changed without a new revision"),
-                Some((rev, pic)) => {
-                    let r = meta.damage;
-                    assert!(r.x1 > r.x0 && r.y1 > r.y0, "{label}: a changed picture must say where");
-                    let (w, h) = ((r.x1 - r.x0) as usize, (r.y1 - r.y0) as usize);
-                    let mut patch = vec![0u32; w * h];
-                    d.tile_window(tx, ty).write_rect(r, &mut patch);
-                    for y in 0..h {
-                        let at = (r.y0 as usize + y) * BUF as usize + r.x0 as usize;
-                        pic[at..at + w].copy_from_slice(&patch[y * w..(y + 1) * w]);
-                    }
-                    assert!(*pic == fresh, "{label}: cell {tx},{ty} patched with its damage differs");
-                    *rev = meta.revision;
-                }
-                None if meta.revision != 0 => cache[i] = Some((meta.revision, fresh)),
-                None => assert!(fresh.iter().all(|&p| p == 0), "{label}: cell {tx},{ty} shows pixels but has no picture"),
-            }
-            d.render[i].damage = IRect::EMPTY; // taken by the renderer
+            let fresh = d.tile_picture(tx, ty);
+            assert!(*rev != d.render[i].revision || *pic == fresh, "{label}: cell {tx},{ty} changed without a new revision");
+            (*rev, *pic) = (d.render[i].revision, fresh);
         }
     };
     let strokes = [
@@ -428,7 +409,7 @@ fn render_damage_keeps_patched_pictures_exact() {
     let rebuilt = Doc::from_data(DocData { w: d.w, h: d.h, tiles: d.tiles.iter().map(|t| t.as_ref().map(|t| t.pix.as_ref().clone())).collect() });
     for i in 0..cells {
         let (tx, ty) = (i as i32 % d.tw, i as i32 / d.tw);
-        let shows = rebuilt.tile_window(tx, ty).to_vec().iter().any(|&p| p != 0);
+        let shows = rebuilt.tile_picture(tx, ty).iter().any(|&p| p != 0);
         assert_eq!(rebuilt.render[i].revision != 0, shows || rebuilt.tiles[i].is_some(), "loaded cell {tx},{ty}");
     }
 }
@@ -1117,6 +1098,31 @@ fn copy_then_paste_duplicates_and_undoes_in_one_step() {
     assert_eq!(d.flatten_rgb(), before);
 }
 
+impl Doc {
+    /// The layer's width, height and pixels.
+    pub(crate) fn read_pixels(&self) -> (usize, usize, Vec<u32>) {
+        let base = self.preview_base();
+        let (w, h) = base.size();
+        let mut px = vec![0xdead_beef; w * h]; // (every one must be overwritten)
+        base.read_into(&mut px);
+        (w, h, px)
+    }
+
+    /// What a preview must be the same edit as: the rows of `px` that differ, painted.
+    fn write_pixels_open(&mut self, px: &[u32]) -> bool {
+        let (w, _, own) = self.read_pixels();
+        self.begin_stroke();
+        for (y, (new, old)) in px.chunks(w).zip(own.chunks(w)).enumerate() {
+            for (k, (new, old)) in new.chunks(TILE as usize).zip(old.chunks(TILE as usize)).enumerate() {
+                if new != old {
+                    self.write_row(y as i32, k as i32 * TILE, new);
+                }
+            }
+        }
+        px.len() == own.len()
+    }
+}
+
 /// An effect preview put together off the UI thread (`PreviewBase::prepare` +
 /// `show_prepared`) is the same edit as `write_pixels_open`: same pixels after each preview,
 /// after a preview replaces another, after cancel, and through undo / redo. Partial edge
@@ -1319,8 +1325,13 @@ fn undo_steps_are_packed_and_unpack_exactly() {
     assert_eq!(doc.read_pixels(), after);
 }
 
+/// Which pictures changed since `before` (their revisions, then their tiles' own).
+fn changed_since(doc: &Doc, before: &[RenderMeta]) -> Vec<(bool, bool)> {
+    doc.render.iter().zip(before).map(|(now, was)| (now.revision != was.revision, now.own != was.own)).collect()
+}
+
 /// `write_spans` (a brush readback, tile by tile) leaves the same pixels, the same undo step and
-/// the same render damage as writing its rows one by one.
+/// the same pictures marked changed as writing its rows one by one.
 #[test]
 fn spans_write_like_rows_one_by_one() {
     let (w, h) = (700, 600);
@@ -1347,6 +1358,7 @@ fn spans_write_like_rows_one_by_one() {
     let (mut by_rows, mut by_spans) = (Doc::new(w, h), Doc::new(w, h));
     base(&mut by_rows);
     base(&mut by_spans);
+    let (rows_before, spans_before) = (by_rows.render.clone(), by_spans.render.clone());
     by_rows.begin_stroke();
     for (ry, &(xa, xb)) in spans.iter().enumerate() {
         let (xa, xb) = (xa.max(rect.x0), xb.min(rect.x1));
@@ -1357,8 +1369,7 @@ fn spans_write_like_rows_one_by_one() {
     }
     by_spans.begin_stroke();
     by_spans.write_spans(rect, &px, &spans);
-    let damage = |doc: &Doc| doc.render.iter().map(|m| m.damage).collect::<Vec<_>>();
-    assert_eq!(damage(&by_rows), damage(&by_spans));
+    assert_eq!(changed_since(&by_rows, &rows_before), changed_since(&by_spans, &spans_before));
     assert!(by_rows.end_stroke() && by_spans.end_stroke());
     assert_eq!(by_rows.read_pixels(), by_spans.read_pixels());
     assert!(by_rows.undo() && by_spans.undo());
@@ -1397,7 +1408,7 @@ fn whole_tile_writes_undo_exactly() {
 }
 
 /// The end of a stroke written elsewhere (`TileWrites`, on another thread, with its undo patches
-/// worked out there) and put back gives the document, the damage and the undo step that writing
+/// worked out there) and put back gives the document, the pictures marked changed and the undo step that writing
 /// it here does: over tiles the stroke touched before, untouched ones, blank ones, whole tiles.
 #[test]
 fn writes_made_elsewhere_end_the_stroke_like_writes_here() {
@@ -1416,9 +1427,9 @@ fn writes_made_elsewhere_end_the_stroke_like_writes_here() {
     let (mut here, mut elsewhere) = (Doc::new(w, h), Doc::new(w, h));
     start(&mut here);
     start(&mut elsewhere);
+    let (here_was, elsewhere_was) = (here.render.clone(), elsewhere.render.clone());
     here.write_rect(IRect { x0: 0, y0: 0, x1: 256, y1: 256 }, &px[..256 * 256]);
     here.write_spans(rect, &px, &spans);
-    let damage = |doc: &Doc| doc.render.iter().map(|m| m.damage).collect::<Vec<_>>();
     let mut writes = elsewhere.take_writes().expect("in a stroke, no selection");
     let mut writes = std::thread::spawn(move || {
         writes.write_rect(IRect { x0: 0, y0: 0, x1: 256, y1: 256 }, &px[..256 * 256]);
@@ -1429,10 +1440,9 @@ fn writes_made_elsewhere_end_the_stroke_like_writes_here() {
     .join()
     .unwrap();
     let _ = &mut writes;
-    let here_damage = damage(&here);
     assert!(here.end_stroke());
     assert!(elsewhere.put_writes(writes));
-    assert_eq!(damage(&elsewhere), here_damage);
+    assert_eq!(changed_since(&elsewhere, &elsewhere_was), changed_since(&here, &here_was));
     assert_eq!(elsewhere.read_pixels(), here.read_pixels());
     assert_eq!(elsewhere.undo_bytes, here.undo_bytes);
     for _ in 0..2 {
@@ -1484,7 +1494,7 @@ fn whole_tile_steps_undo_and_redo_exactly() {
 
 /// Writes made elsewhere shown in the document while the stroke goes on (`show_writes`): the
 /// document has them as they were when shown (later writes copy the tile first, never change
-/// what it shows), and the stroke ends with the same pixels, damage and undo step as written
+/// what it shows), and the stroke ends with the same pixels, pictures marked changed and undo step as written
 /// here.
 #[test]
 fn writes_shown_mid_stroke_end_like_writes_here() {
@@ -1501,7 +1511,7 @@ fn writes_shown_mid_stroke_end_like_writes_here() {
     let (mut here, mut elsewhere) = (Doc::new(w, h), Doc::new(w, h));
     start(&mut here);
     start(&mut elsewhere);
-    let damage = |doc: &Doc| doc.render.iter().map(|m| m.damage).collect::<Vec<_>>();
+    let (here_was, elsewhere_was) = (here.render.clone(), elsewhere.render.clone());
     let mut writes = elsewhere.take_writes().unwrap();
     here.write_rect(first, &px[..300 * 256]);
     writes.write_rect(first, &px[..300 * 256]);
@@ -1509,7 +1519,7 @@ fn writes_shown_mid_stroke_end_like_writes_here() {
     assert!(!elsewhere.show_writes(&mut writes), "nothing new");
     let shown = here.read_pixels();
     assert_eq!(elsewhere.read_pixels(), shown);
-    assert_eq!(damage(&elsewhere), damage(&here));
+    assert_eq!(changed_since(&elsewhere, &elsewhere_was), changed_since(&here, &here_was));
     here.write_rect(second, &px);
     writes.write_rect(second, &px);
     assert_eq!(elsewhere.read_pixels(), shown, "not shown yet: the document keeps what it had");
@@ -1523,7 +1533,7 @@ fn writes_shown_mid_stroke_end_like_writes_here() {
     assert!(here.end_stroke());
     assert!(elsewhere.put_writes(writes));
     assert_eq!(elsewhere.read_pixels(), here.read_pixels());
-    assert_eq!(damage(&elsewhere), damage(&here));
+    assert_eq!(changed_since(&elsewhere, &elsewhere_was), changed_since(&here, &here_was));
     assert_eq!(elsewhere.undo_bytes, here.undo_bytes);
     assert!(here.undo() && elsewhere.undo());
     assert_eq!(elsewhere.read_pixels(), here.read_pixels());

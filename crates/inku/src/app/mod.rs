@@ -235,7 +235,7 @@ fn build_app(gtk_app: &gtk::Application) -> Rc<App> {
     log::fact("debug_switches", inku_diag::flags::summary());
     // Every subsystem's GPU kernels compile on the device's init thread, before they are needed.
     inku_gpu::on_ready(inku_brush::warm_up);
-    inku_gpu::on_ready(inku_mip::warm_up);
+    inku_gpu::on_ready(|ctx| drop(inku_mip::kernels(ctx)));
     inku_gpu::on_ready(inku_fx::gpu_fx::warm_up);
     inku_gpu::initialize_async();
     crate::theme::install();
@@ -359,17 +359,14 @@ fn follow_settings(app: &Rc<App>) {
 }
 
 /// GPU initialisation is asynchronous so the window appears immediately. Once the device is
-/// ready, one redraw invalidates the mip cache's backend signature and moves zoomed-out tiles
-/// from the matching CPU fallback to GPU Lanczos3.
+/// ready, one redraw moves the canvas from the picture sampled on the CPU to the GPU's.
 fn wait_for_gpu(app: &Rc<App>) {
     {
         let weak = Rc::downgrade(app);
         glib::timeout_add_local(Duration::from_millis(35), move || {
             let Some(app) = weak.upgrade() else { return glib::ControlFlow::Break };
             if inku_gpu::initialization_finished() {
-                if inku_mip::supports_lanczos3() {
-                    app.canvas.queue_draw();
-                }
+                app.canvas.queue_draw();
                 glib::ControlFlow::Break
             } else {
                 glib::ControlFlow::Continue

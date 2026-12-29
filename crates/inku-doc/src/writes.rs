@@ -33,7 +33,7 @@ impl PixelSink for Doc {
 }
 
 /// A layer's tiles as they were when taken, and what has been written over them since (on any
-/// thread), with the render damage and, once `end_stroke` ran, the stroke's undo patches.
+/// thread), with the pictures they show in and, once `end_stroke` ran, the stroke's undo patches.
 pub struct TileWrites {
     w: i32,
     h: i32,
@@ -49,9 +49,8 @@ pub struct TileWrites {
     fresh: HashSet<usize>,
     /// The pixels the document was given for a tile (`show_writes`): what it should still hold.
     shown: HashMap<usize, Arc<Vec<u32>>>,
-    /// Per picture, the damage; and the tiles whose own picture changed.
-    damage: HashMap<usize, IRect>,
-    own: HashSet<usize>,
+    /// The pictures changed, and whether the tile itself was (not only its border).
+    changed: HashMap<usize, bool>,
     patches: Option<Vec<Patch>>,
     /// Set when the pen has lifted: what is left is waited for, and may take several cores.
     pub lifted: Arc<AtomicBool>,
@@ -82,15 +81,14 @@ impl Doc {
             written: HashMap::new(),
             fresh: HashSet::new(),
             shown: HashMap::new(),
-            damage: HashMap::new(),
-            own: HashSet::new(),
+            changed: HashMap::new(),
             patches: None,
             lifted: Arc::default(),
         })
     }
 
     /// Put `writes` (taken from this layer with `take_writes`) back: the written tiles get their
-    /// new pixels, the pictures their damage, and the stroke ends (`end_stroke`, with the patches
+    /// new pixels, the pictures a new revision, and the stroke ends (`end_stroke`, with the patches
     /// worked out by `TileWrites::end_stroke` if it ran). True if a history entry was made.
     pub fn put_writes(&mut self, writes: TileWrites) -> bool {
         let (stale, patches) = self.apply_writes(writes);
@@ -98,16 +96,16 @@ impl Doc {
     }
 
     /// Put `writes` back while the stroke goes on (it is written here from now on): the tiles
-    /// and the damage as `put_writes`, the stroke not ended (its undo step is worked out here at
+    /// as `put_writes`, the stroke not ended (its undo step is worked out here at
     /// its end).
     pub fn merge_writes(&mut self, writes: TileWrites) {
         self.apply_writes(writes);
     }
 
-    /// The tiles and damage of `writes` into the layer. (Whether a tile had changed meanwhile,
+    /// The tiles of `writes` into the layer. (Whether a tile had changed meanwhile,
     /// the patches if worked out.)
     fn apply_writes(&mut self, writes: TileWrites) -> (bool, Option<Vec<Patch>>) {
-        let TileWrites { base, written, shown, damage, own, patches, .. } = writes;
+        let TileWrites { base, written, shown, changed, patches, .. } = writes;
         let mut stale = false;
         let mut written: Vec<(usize, (Arc<Vec<u32>>, IRect))> = written.into_iter().collect();
         written.sort_unstable_by_key(|w| w.0);
@@ -122,14 +120,13 @@ impl Doc {
             let tile = self.tile_for_write_unmarked(idx, touch);
             tile.pix = pix;
         }
-        self.apply_damage(damage, &own);
-        drop(base);
+        self.mark_changed(changed);
         (stale, patches)
     }
 
     /// While the stroke goes on: the tiles `writes` finished since the last call go into the
     /// layer as they are (shared, nothing copied here; the next write there copies it on the
-    /// writing thread), with their damage. So the document has the stroke a frame or two
+    /// writing thread). So the document has the stroke a frame or two
     /// behind the GPU, as when it was written here, and everything built from the document
     /// meanwhile (zoomed-out pictures, the levels of a zoom) shows it. True if anything came.
     pub fn show_writes(&mut self, writes: &mut TileWrites) -> bool {
@@ -148,23 +145,20 @@ impl Doc {
             tile.pix = pix.clone();
             writes.shown.insert(idx, pix);
         }
-        let damage = std::mem::take(&mut writes.damage);
-        let own = std::mem::take(&mut writes.own);
-        self.apply_damage(damage, &own);
+        self.mark_changed(std::mem::take(&mut writes.changed));
         true
     }
 
-    /// Render damage gathered elsewhere, under one new revision.
-    fn apply_damage(&mut self, damage: HashMap<usize, IRect>, own: &HashSet<usize>) {
-        if damage.is_empty() {
+    /// One new revision for the pictures changed elsewhere (`TileWrites::changed`).
+    fn mark_changed(&mut self, changed: HashMap<usize, bool>) {
+        if changed.is_empty() {
             return;
         }
         let revision = bump_pixel_gen();
-        for (picture, r) in damage {
+        for (picture, own) in changed {
             let m = &mut self.render[picture];
             m.revision = revision;
-            m.damage = m.damage.union(r);
-            if own.contains(&picture) {
+            if own {
                 m.own = revision;
                 m.from = None;
             }
@@ -231,7 +225,7 @@ impl PixelSink for TileWrites {
         let (tw, th) = (self.tw, self.th);
         // (Each tile on its own. While drawing on this thread alone: the frames want the cores. Once the pen has
         // lifted on several: a brush thousands of pixels wide leaves hundreds of megabytes, and the next stroke waits.)
-        let mut tiles: Vec<_> = parts.into_iter().map(|(idx, part)| (idx, part, self.written.remove(&idx), [IRect::EMPTY; 9])).collect();
+        let mut tiles: Vec<_> = parts.into_iter().map(|(idx, part)| (idx, part, self.written.remove(&idx), [false; 9])).collect();
         let base = &self.base;
         let share = if self.lifted.load(Relaxed) { tiles.len().div_ceil(WRITERS) } else { tiles.len() };
         inku_core::compute::par_chunks(&mut tiles, share, |_, tiles| tiles.iter_mut().for_each(|(idx, (bbox, full), written, near)| {
@@ -252,7 +246,7 @@ impl PixelSink for TileWrites {
                 *pix = Arc::new(vec![0; TILE_PIX]);
             }
             let pix = Arc::make_mut(pix);
-            // Damage row by row, as `write_row` marks it (the box would spill into the
+            // The pictures it shows in, row by row, as `write_row` marks them (the box would spill into the
             // neighbours' borders where no row reached them), gathered per neighbour here.
             for ly in bbox.y0..bbox.y1 {
                 let ry = (oy + ly - rect.y0) as usize;
@@ -262,10 +256,9 @@ impl PixelSink for TileWrites {
                     continue;
                 }
                 let local = IRect { x0: xa - ox, y0: ly, x1: xb - ox, y1: ly + 1 };
-                render_marks(tw, th, idx, local, |picture, r, _| {
+                render_marks(tw, th, idx, local, |picture, _| {
                     let (nx, ny) = (picture as i32 % tw, picture as i32 / tw);
-                    let k = ((ny - ty + 1) * 3 + (nx - tx + 1)) as usize;
-                    near[k] = near[k].union(r);
+                    near[((ny - ty + 1) * 3 + (nx - tx + 1)) as usize] = true;
                 });
                 let from = ry * bw + (xa - rect.x0) as usize;
                 let to = (ly * TILE + xa - ox) as usize;
@@ -277,15 +270,9 @@ impl PixelSink for TileWrites {
             let (tx, ty) = (idx as i32 % tw, idx as i32 / tw);
             self.written.extend(written.map(|w| (idx, w)));
             self.fresh.insert(idx);
-            for (k, r) in near.into_iter().enumerate() {
-                if r.x1 <= r.x0 || r.y1 <= r.y0 {
-                    continue;
-                }
+            for k in (0..9).filter(|&k| near[k]) {
                 let picture = ((ty + k as i32 / 3 - 1) * tw + (tx + k as i32 % 3 - 1)) as usize;
-                self.damage.entry(picture).and_modify(|d| *d = d.union(r)).or_insert(r);
-                if k == 4 {
-                    self.own.insert(picture);
-                }
+                *self.changed.entry(picture).or_default() |= k == 4;
             }
         }
     }

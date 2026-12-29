@@ -252,6 +252,49 @@ pub fn trim_memory() {
     }
 }
 
+/// Call early in `main`. Blocks of 8 MiB and more (whole pictures) come from the OS and go
+/// straight back when freed; not smaller ones, which brushes make and free all the time (at 1 MiB
+/// a wet stroke took a fifth more CPU). Left alone, glibc keeps every block up to the size of
+/// the biggest one freed so far (32 MiB at most): one picture dropped, and the process stayed
+/// 200 MB bigger from then on.
+pub fn tune_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        const M_TRIM_THRESHOLD: i32 = -1;
+        const M_MMAP_THRESHOLD: i32 = -3;
+        unsafe extern "C" {
+            fn mallopt(param: i32, value: i32) -> i32;
+        }
+        // SAFETY: mallopt takes plain numbers.
+        unsafe {
+            mallopt(M_MMAP_THRESHOLD, 8 << 20);
+            // (Twice that, as glibc does by itself.)
+            mallopt(M_TRIM_THRESHOLD, 16 << 20);
+        }
+    }
+}
+
+/// The heap in bytes: what is in use, and what is free (handed back to the OS or not, see
+/// `trim_memory`): whether a big process holds much or was only big once. It walks the whole
+/// heap: not while drawing.
+pub fn heap_bytes() -> Option<(u64, u64)> {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        /// glibc's `struct mallinfo2`, all `size_t`: [1] is unused, [4] in `mmap`ed blocks, [7] in
+        /// use, [8] free.
+        #[repr(C)]
+        struct Info([usize; 10]);
+        unsafe extern "C" {
+            fn mallinfo2() -> Info;
+        }
+        // SAFETY: mallinfo2 takes nothing, returns plain numbers and is safe to call at any time.
+        let Info(n) = unsafe { mallinfo2() };
+        Some(((n[4] + n[7]) as u64, n[8] as u64))
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    None
+}
+
 /// The machine's memory in bytes: what is available now, and all of it (Linux).
 pub fn system_memory() -> Option<(u64, u64)> {
     let bytes = |field| crate::log::read_meminfo_kb(field).map(|kb| kb << 10);
@@ -286,7 +329,7 @@ pub fn format_bytes(b: u64) -> String {
 // Everything below is lock-free and costs a few nanoseconds per call, so the instrumentation is
 // always compiled in and always on: only the *display* is switched by the setting. The counters
 // are cumulative; the overlay turns them into per-second rates by differencing two readings.
-// They may be bumped from any thread (the GPU init thread, the mip worker, the UI thread).
+// They may be bumped from any thread (the GPU init thread, a worker, the UI thread).
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -349,26 +392,14 @@ pub fn gpu_exec_ns(ns: u64) {
     GPU_EXEC_COUNT.fetch_add(1, Relaxed);
 }
 
-/// A batch of zoomed-out tiles was reduced (on the GPU or the CPU).
-pub fn mip_batch(tiles: u64, us: u64, on_gpu: bool) {
+/// A batch of zoomed-out tiles was handed to the GPU to reduce.
+pub fn mip_batch(tiles: u64, us: u64) {
     if us >= SLOW_MIP_US {
-        // Separate labels so the log shows whether the slow batches ran on the GPU or the CPU.
-        let label = if on_gpu {
-            "zoomed-out tile reduction batch (GPU Lanczos) > 50 ms"
-        } else {
-            "zoomed-out tile reduction batch (CPU) > 50 ms"
-        };
-        crate::log::metric(label, us as f64 / 1000.0, "ms");
+        crate::log::metric("zoomed-out tile reduction batch > 50 ms", us as f64 / 1000.0, "ms");
     }
     MIP_TILES.fetch_add(tiles, Relaxed);
     MIP_US.fetch_add(us, Relaxed);
-    if !on_gpu {
-        MIP_CPU_TILES.fetch_add(tiles, Relaxed);
-    }
 }
-
-/// Zoomed-out tiles reduced on the CPU (a subset of the `mip_batch` tiles).
-static MIP_CPU_TILES: AtomicU64 = AtomicU64::new(0);
 
 /// What the kernel says this process has used so far, and when that was read. None where it does not say.
 #[derive(Clone, Copy, Debug)]
@@ -492,7 +523,6 @@ pub struct Totals {
     pub gpu_exec_count: u64,
     pub mip_tiles: u64,
     pub mip_us: u64,
-    pub mip_cpu_tiles: u64,
     pub tex_uploads: u64,
     pub tex_bytes: u64,
     pub input_us: u64,
@@ -523,7 +553,6 @@ pub fn totals() -> Totals {
         gpu_exec_count: GPU_EXEC_COUNT.load(Relaxed),
         mip_tiles: MIP_TILES.load(Relaxed),
         mip_us: MIP_US.load(Relaxed),
-        mip_cpu_tiles: MIP_CPU_TILES.load(Relaxed),
         tex_uploads: TEX_UPLOADS.load(Relaxed),
         tex_bytes: TEX_BYTES.load(Relaxed),
         input_us: INPUT_US.load(Relaxed),

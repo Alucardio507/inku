@@ -7,7 +7,7 @@
 //! texture that GSK had to import again. At 240 Hz the whole frame has 4.2 ms. Here:
 //!
 //! * Tile pictures live in GPU texture atlases (2D array textures, one family per mip level),
-//!   uploaded once and then patched in place with only the rectangle a stroke changed.
+//!   merged and reduced on the GPU from the layers' tiles (`SOURCE`), which alone are uploaded.
 //! * One render pass composites the layers (premultiplied "over", with layer opacity) into a
 //!   window-sized image. GTK gets one `GdkDmabufTexture` node instead of thousands of nodes.
 //! * A frame whose picture did not change hands GTK the very same texture again, so GTK's
@@ -19,32 +19,30 @@
 //!
 //! The shared image is allocated by Vulkan itself (linear, exportable as a dmabuf) on the
 //! same device as the brush engine. If anything needed is missing (not Vulkan, no dmabuf export,
-//! GTK cannot import the format) the canvas keeps using the GSK tile path, unchanged.
+//! GTK cannot import the format) the canvas is sampled on the CPU instead (see `inku_render::scene`).
 //! `INKU_GPU_CANVAS=0` switches the compositor off.
 //!
 //! ## The GPU side of the document
 //!
-//! Layers: `doc.rs` owns the pixels (authoritative, undoable, saved); `render.rs`
-//! (`TileTextureCache`) decides which pictures must exist and keeps their bookkeeping
-//! (revisions, damage serials); this module owns the GPU memory and the GPU work. It knows
+//! Layers: `inku-doc` owns the pixels (authoritative, undoable, saved); `inku-render`
+//! (`TileTextureCache`) decides which pictures must exist and keeps their revisions; this module owns the GPU memory and the GPU work. It knows
 //! nothing about documents, only slots, frames and brush outputs.
 //!
-//! * Level 0 of the atlas holds *resident* full-resolution copies of the tiles being edited (of
-//!   every tile, under full residency: see `render.rs`), gutters included. Edits patch them with
-//!   only the changed rectangle; zoomed-out pictures are reduced from them GPU to GPU
+//! * The sources of the layers in view (of the whole document, under full residency) are merged at
+//!   full resolution (`merge`), borders included, and zoomed-out pictures reduced from that
 //!   (`reduce_resident`; Lanczos3 or the hard centre sample).
-//! * A GPU stroke's results are written straight into those copies (`scatter_brush`), so a dab
+//! * A GPU stroke's results are written straight into the sources (`scatter_brush`), so a dab
 //!   shows in the frame it was painted; the readback still writes the same pixels into the
 //!   document. While that is pending the tiles are *ahead* of the document, and the cache never
-//!   overwrites them from the document's older pixels (see `render::GpuAhead`).
+//!   overwrites them from the document's older pixels (see `GpuAhead` in `inku-render`).
 //!
 //! Invariants that keep it correct (each has a test or a verification mode):
 //!
 //! * An image GTK may still be reading is never drawn into (`acquire_target`: dmabuf fences
 //!   plus a rest period).
-//! * A slot with an upload on its way cannot be freed and reused (`StagedCopy` holds it).
+//! * A slot with an upload on its way cannot be freed and reused (`uploads` holds it).
 //! * Uploads land before any GPU work that reads them (`flush_uploads` runs first in
-//!   `render`, `reduce_*` and `scatter_brush`; big uploads flush the staged ones before going).
+//!   `render`, `reduce_resident`, `merge` and `scatter_brush`).
 //! * Ahead tiles match the document once their stroke's readbacks are in: `INKU_BENCH_VERIFY=1`
 //!   checks every one, gutters included, at the end of every GPU stroke, and the other resident
 //!   copies (a sample of up to 2048) at the end of every scenario.
@@ -132,17 +130,11 @@ pub struct GpuCanvas {
     /// The same for a layer source (see `source_tile_bytes`).
     source_layer_bytes: u64,
     tick: u64,
-    /// Uploads waiting for `flush_uploads`: their bytes (rows padded for the copy) and where
-    /// each goes.
-    staged: Vec<u8>,
-    /// Reused for `upload_window`: the part of a tile picture being built.
-    window_scratch: Vec<u32>,
-    copies: Vec<StagedCopy>,
-    staging: Option<wgpu::Buffer>,
-    /// Big tile pictures are put together straight in queued writes to this buffer (see
-    /// `upload_window`); `window_used` bytes of it are waiting for `flush_uploads`.
-    window_buf: Option<wgpu::Buffer>,
-    window_used: u64,
+    /// Uploads waiting for `flush_uploads`: the slot each goes to and where its bytes are in the
+    /// upload buffer, of which `uploads_used` bytes are taken.
+    uploads: Vec<(Rc<GpuSlot>, u64)>,
+    uploads_buf: Option<wgpu::Buffer>,
+    uploads_used: u64,
     /// The floating transform picture: its identity and its bind group.
     float: Option<(u64, wgpu::Texture, wgpu::BindGroup)>,
     /// Writes brush results into resident tiles (None: unsupported on this device).
@@ -203,7 +195,7 @@ impl GpuCanvas {
                 Some(canvas)
             }
             Err(reason) => {
-                inku_diag::log::note(format!("GPU canvas off: {reason}; using the GSK tile path"));
+                inku_diag::log::note(format!("GPU canvas off: {reason}; the canvas is sampled on the CPU"));
                 None
             }
         }
@@ -361,7 +353,7 @@ impl GpuCanvas {
         );
         Ok(GpuCanvas {
             fence: FrameFence::new(context.clone()),
-            mips: inku_mip::kernels(&context),
+            mips: inku_mip::kernels(&context).ok_or("no mip filters")?,
             context,
             display,
             pipeline,
@@ -384,12 +376,9 @@ impl GpuCanvas {
             level0_layer_bytes,
             source_layer_bytes,
             tick: 0,
-            staged: Vec::new(),
-            window_scratch: Vec::new(),
-            copies: Vec::new(),
-            staging: None,
-            window_buf: None,
-            window_used: 0,
+            uploads: Vec::new(),
+            uploads_buf: None,
+            uploads_used: 0,
             float: None,
             scatter,
             overlay: None,

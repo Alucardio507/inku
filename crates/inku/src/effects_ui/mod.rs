@@ -25,7 +25,6 @@ use gtk4 as gtk;
 use gtk::{gdk, gio, glib, prelude::*};
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
-use std::sync::Arc;
 use std::time::Duration;
 
 /// The width of every setting's cell when there is room...
@@ -121,7 +120,9 @@ fn open_inner(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64,
     let Some(window) = anchor.root().and_then(|r| r.dynamic_cast::<gtk::Window>().ok()) else { return };
     let Some(overlay) = window.child().and_then(|c| c.downcast::<gtk::Overlay>().ok()) else { return };
     // (On every picked layer if this one is picked.)
-    let Some((w, h, layers)) = canvas.effect_begin_layers(layer_id, true) else { return };
+    if !canvas.effect_begin(layer_id, true) {
+        return;
+    }
     add_style();
     LAST.with(|l| l.set(Some(kind)));
 
@@ -293,15 +294,11 @@ fn open_inner(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64,
         canvas: canvas.clone(),
         layer_id,
         kind,
-        w,
-        h,
-        sources: layers.into_iter().map(|(id, px)| (id, Arc::new(px))).collect(),
         fields: fields.clone(),
         revision: Cell::new(0),
         shown: Cell::new(u64::MAX),
         running: Cell::new(false),
         held: RefCell::new(None),
-        inputs: RefCell::new(None),
         next_at: Cell::new(None),
         waiting: Cell::new(false),
         cancel_token: RefCell::new(None),
@@ -515,4 +512,33 @@ fn open_inner(anchor: &impl IsA<gtk::Widget>, canvas: &InkCanvas, layer_id: u64,
 
     ACTIVE.with(|a| *a.borrow_mut() = Some(s.clone()));
     run_preview(&s);
+}
+
+/// The open effect bar, for the trial (`app::trial`).
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+
+    fn active() -> Rc<Session> {
+        ACTIVE.with(|a| a.borrow().clone()).expect("the effect bar is open")
+    }
+
+    /// A preview is being worked out, or due.
+    pub(crate) fn works() -> bool {
+        active().running.get() || active().waiting.get()
+    }
+
+    /// The preview button goes down or up.
+    pub(crate) fn hold_preview(down: bool) {
+        hold(&active(), down);
+    }
+
+    /// A setting is changed.
+    pub(crate) fn change() {
+        changed(&active());
+    }
+
+    pub(crate) fn apply() {
+        end(&active(), true);
+    }
 }

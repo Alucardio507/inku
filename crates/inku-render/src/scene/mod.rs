@@ -1,12 +1,12 @@
-//! Drawing a document through a camera: its tiles on the GPU compositor or through GSK, the rolled
-//! view (`rolled`), and what lies under them (fill, checkerboard, rounded corners). What a window
+//! Drawing a document through a camera: its tiles on the GPU compositor, or without one the screen
+//! sampled on the CPU (`sampled`), and what lies under them (fill, checkerboard, rounded corners). What a window
 //! adds of its own (background, overlays) goes before and after; both inku and its references
 //! window show pictures with this.
 
-mod rolled;
+mod sampled;
 
-use self::rolled::RollBuf;
-use crate::{coarser_fade, coarser_share, gpu_fit_mip, prefetch_mip_factor, prefetch_ring, texture_mip_factor, TileTex, TileTextureCache};
+use self::sampled::Sampled;
+use crate::{coarser_fade, coarser_share, gpu_fit_mip, prefetch_mip_factor, prefetch_ring, texture_mip_factor, TileRect, TileTextureCache};
 use gtk4 as gtk;
 use gtk::{gdk, glib, graphene, gsk, prelude::*};
 use inku_core::geometry::Xf;
@@ -51,8 +51,7 @@ pub struct RestFindings {
 pub static VERIFY_COMPOSITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static VERIFY_BAD_COMPOSITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// How tile textures are reconstructed on screen. Zoomed-out textures already contain
-/// GPU-generated Lanczos3 mip images, so the final GSK sampling step is linear.
+/// How the document is reconstructed on screen.
 #[derive(Clone, Copy, PartialEq, Default)]
 pub enum FilterMode {
     /// Lanczos3 prefiltering below 100% zoom; hard pixels at 100% and above.
@@ -90,9 +89,9 @@ pub struct Floating<'a> {
 pub struct Scene {
     pub tiles: TileTextureCache,
     pub filter: FilterMode,
-    /// The rolled view, resampled once and then only slid about while the view is panned
-    /// (see `draw_rolled`).
-    rolled: Option<RollBuf>,
+    /// Without the GPU canvas: the view, sampled once and then only slid about while it is panned
+    /// (see `draw_sampled`).
+    sampled: Option<Sampled>,
     /// The GPU canvas's last frame: what it showed (its key) and its texture. A frame with the
     /// same key re-uses the texture without walking the tiles at all.
     last_frame: Option<(Vec<u64>, gdk::Texture)>,
@@ -131,7 +130,7 @@ pub fn valued(snap: &gtk::Snapshot, level: f32, draw: impl FnOnce()) {
 
 /// Draw in a widget's snapshot. A panic must not leave that callback (GTK calls it from C: the process
 /// would abort, the drawing with it). The GPU is where a scene can fail (wgpu panics on a lost device): it
-/// is given up, and the document goes on drawn by GSK.
+/// is given up, and the document goes on sampled on the CPU.
 pub fn guarded(draw: impl FnOnce()) {
     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(draw)).is_err() {
         inku_gpu::declare_lost("a panic while drawing the canvas (see the PANIC line)");
@@ -290,9 +289,6 @@ impl Scene {
     pub fn draw(&mut self, snap: &gtk::Snapshot, doc: &mut LayerStack, shown: &Shown) {
         let (v, region) = (shown.view, shown.region);
         let (rx0, ry0, rx1, ry1) = region;
-        let (cw, ch) = (doc.width(), doc.height());
-        let aligned = v.is_axis_aligned();
-        let screen = graphene::Rect::new(rx0, ry0, rx1 - rx0, ry1 - ry0);
         // Tiles that intersect the region (1px of slack: snapped tile rects can poke out). Once
         // the view is rolled, the region is a rotated rectangle on the canvas: take its corners.
         let (mut ax, mut ay, mut bx, mut by) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
@@ -312,174 +308,22 @@ impl Scene {
         let ty0 = ((ay / t).floor() as i32).max(0);
         let ty1 = ((by / t).floor() as i32).min(th - 1);
 
-        // Presentation resources are cached here, outside the document's authoritative data.
-        let layer_order = doc.visible_layer_indices();
-        let active_layer = doc.active_index();
-        // Mip textures keep zoomed-out views within the bounded per-tile byte budget. Only if the
-        // visible set still exceeds that budget do we use the cached viewport compositor.
-        let tile_mip = texture_mip_factor(v.zoom, v.dpi);
-        let tile_smooth = self.filter == FilterMode::Smooth;
-        // Build ahead, off the UI thread: the mip level the zoom is heading for, and a ring of
-        // tiles around the window for panning. (Only ever extra work for the worker: what is
-        // shown is still decided by `tile_mip`, so the picture is the same as without it.)
-        let tile_ring = prefetch_ring(v.zoom, v.dpi);
-        let tile_ahead = prefetch_mip_factor(v.zoom, v.dpi).unwrap_or(0);
-        // The GPU canvas draws any view (rolled ones too), and its texture budget is video
-        // memory: when even that is short, the view is drawn from a coarser level, never dropped.
-        let gpu = self.tiles.gpu_active();
-        // The layers merged first (exact at every zoom), the live ones on their own between them.
+        // The zoom level the tiles are shown at (coarser when even video memory is short of the
+        // view: one picture per position for each live layer and each run of layers between them).
+        let view = (tx0, ty0, tx1, ty1);
+        let positions = ((tx1 - tx0 + 1).max(0) * (ty1 - ty0 + 1).max(0)) as usize;
+        let mip = gpu_fit_mip(texture_mip_factor(v.zoom, v.dpi), positions * (shown.live.len() * 2 + 1));
+        // Built ahead: the level the zoom is heading for, and a ring of tiles around the window.
+        let (ring, next_mip) = (prefetch_ring(v.zoom, v.dpi), prefetch_mip_factor(v.zoom, v.dpi).unwrap_or(0));
         self.tiles.set_live_layers(shown.live);
-        let tile_mip = if gpu {
-            let positions = ((tx1 - tx0 + 1).max(0) * (ty1 - ty0 + 1).max(0)) as usize;
-            gpu_fit_mip(tile_mip, positions * layer_order.len())
+        let drawn = self.tiles.prepare_visible_tiles(doc, view, mip, self.filter == FilterMode::Smooth, ring, next_mip)
+            && self.draw_tiles_gpu(snap, doc, shown, view);
+        if drawn {
+            self.sampled = None; // (the picture of the frames before the GPU was ready)
         } else {
-            tile_mip
-        };
-        let mut tile_aligned = (aligned || gpu)
-            && self.tiles.prepare_visible_tiles(doc, tx0, ty0, tx1, ty1, tile_mip, tile_smooth, tile_ring, tile_ahead);
-
-        let filter = self.scaling_filter(v.zoom);
-        let (buf, gut) = (inku_doc::BUF as f64, inku_doc::GUTTER as f64);
-
-        // The GPU canvas: all tiles of all layers composited by wgpu into one texture, finished
-        // with the canvas's fill, checker and outline. Otherwise GSK draws those first.
-        let mut gpu_drawn = false;
-        if !(tile_aligned && gpu) {
             draw_base(snap, doc, shown);
-        }
-        if tile_aligned && gpu {
-            // While the camera glides, the tiles are placed by one continuous canvas -> screen
-            // map (as for a rolled view), not snapped one by one to whole pixels: snapped tiles
-            // each round differently every frame and would shimmer against each other.
-            let continuous = !aligned || v.gliding();
-            gpu_drawn = self.draw_tiles_gpu(snap, doc, shown, (tx0, ty0, tx1, ty1), &layer_order, active_layer, continuous);
-            if !gpu_drawn {
-                draw_base(snap, doc, shown);
-                // The compositor gave up (and switched itself off): this frame, and every later
-                // one, is drawn by the GSK tile path.
-                tile_aligned = aligned && self.tiles.prepare_visible_tiles(
-                    doc,
-                    tx0,
-                    ty0,
-                    tx1,
-                    ty1,
-                    tile_mip,
-                    tile_smooth,
-                    tile_ring,
-                    tile_ahead,
-                );
-            }
-        }
-
-        if gpu_drawn {
-            // (Drawn above, floating transform included.)
-        } else if tile_aligned {
-            // Rolled by a multiple of 90 degrees (or not at all): tile edges are snapped to whole
-            // device pixels, and each texture is turned and mirrored about its own centre.
-            let turned_or_mirrored = v.angle != 0.0 || v.flip_x || v.flip_y;
-            let (fx, fy) = (v.sx().signum() as f32, v.sy().signum() as f32);
-            let swapped = v.cos_sin().0 == 0.0; // a quarter or three quarters: x and y trade places
-            // One tile position: its textures (with their opacities, bottom first) in its snapped
-            // screen rectangle (see `View::snap_with_texture`).
-            let draw_tile = |snap: &gtk::Snapshot, ([sx0, sy0, sx1, sy1], [qx0, qy0, qx1, qy1]): ([f64; 4], [f64; 4]), textures: &[(f64, gdk::Texture)]| {
-                let (qw, qh) = (qx1 - qx0, qy1 - qy0);
-                snap.push_clip(&graphene::Rect::new(sx0 as f32, sy0 as f32, (sx1 - sx0) as f32, (sy1 - sy0) as f32));
-                let dest = if turned_or_mirrored {
-                    snap.save();
-                    snap.translate(&graphene::Point::new((qx0 + qw * 0.5) as f32, (qy0 + qh * 0.5) as f32));
-                    snap.rotate(v.angle as f32);
-                    snap.scale(fx, fy);
-                    // The texture's own width and height: on screen they trade places when the
-                    // picture lies on its side.
-                    let (lw, lh) = if swapped { (qh, qw) } else { (qw, qh) };
-                    graphene::Rect::new((-lw * 0.5) as f32, (-lh * 0.5) as f32, lw as f32, lh as f32)
-                } else {
-                    graphene::Rect::new(qx0 as f32, qy0 as f32, qw as f32, qh as f32)
-                };
-                for (opacity, tex) in textures {
-                    if *opacity < 1.0 {
-                        snap.push_opacity(*opacity);
-                    }
-                    snap.append_scaled_texture(tex, filter, &dest);
-                    if *opacity < 1.0 {
-                        snap.pop();
-                    }
-                }
-                if turned_or_mirrored {
-                    snap.restore();
-                }
-                snap.pop();
-            };
-            // Composite one complete layer at a time. This matters for rolled views where
-            // neighbouring tile clips overlap slightly to hide seams.
-            // The floating transform belongs to the selected layer: it is drawn right after the last
-            // visible layer at or below it (before everything if there is none), so layers above
-            // it still cover it. (A hidden selected layer is skipped by `layer_order`, hence `<=`.)
-            let float_after = shown.floating.is_some().then(|| layer_order.iter().copied().rfind(|&i| i <= active_layer)).flatten();
-            if shown.floating.is_some() && float_after.is_none() {
-                shown.draw_floating(snap, doc);
-            }
-            // Nothing floats between the layers: draw tile position by position, every layer of a
-            // position inside ONE clip, with the geometry worked out once. Snapped tile rects never
-            // overlap in these views, so this is the same picture as layer by layer, with a
-            // fraction of the scene nodes (a 4096 px canvas of 5 layers at 1/2 zoom is ~1,300
-            // tile textures: 1 clip per position instead of 5 halves what GTK has to walk and
-            // draw every frame).
-            let grouped = float_after.is_none() && shown.floating.is_none();
-            if grouped {
-                let opacities: Vec<f64> = layer_order.iter().map(|&i| doc.layer_opacity(i)).collect();
-                let mut layers_here: Vec<(f64, gdk::Texture)> = Vec::with_capacity(layer_order.len());
-                for ty in ty0..=ty1 {
-                    for tx in tx0..=tx1 {
-                        layers_here.clear();
-                        for (slot, &layer_index) in layer_order.iter().enumerate() {
-                            if let Some(TileTex::Gdk(tex)) = self.tiles.tile_texture(doc, layer_index, tx, ty) {
-                                layers_here.push((opacities[slot], tex));
-                            }
-                        }
-                        if layers_here.is_empty() {
-                            continue;
-                        }
-                        let (c0x, c0y) = ((tx * inku_doc::TILE) as f64, (ty * inku_doc::TILE) as f64);
-                        let (c1x, c1y) = (((tx + 1) * inku_doc::TILE).min(cw) as f64, ((ty + 1) * inku_doc::TILE).min(ch) as f64);
-                        let Some(place) = v.snap_with_texture((c0x, c0y), (c1x, c1y), (c0x - gut, c0y - gut), buf) else { continue };
-                        draw_tile(snap, place, &layers_here);
-                    }
-                }
-            } else {
-            for &layer_index in &layer_order {
-                let layer_opacity = doc.layer_opacity(layer_index);
-                if layer_opacity < 1.0 {
-                    snap.push_opacity(layer_opacity);
-                }
-                for ty in ty0..=ty1 {
-                    for tx in tx0..=tx1 {
-                        let Some(TileTex::Gdk(tex)) = self.tiles.tile_texture(doc, layer_index, tx, ty) else { continue };
-                        // The tile's canvas rect, and where it lands on screen (snapped to whole
-                        // *device* pixels, which on a 125% screen are not whole logical ones;
-                        // neighbours share the exact same snapped edge: no gaps, no overlap, no seam).
-                        let (c0x, c0y) = ((tx * inku_doc::TILE) as f64, (ty * inku_doc::TILE) as f64);
-                        let (c1x, c1y) = (((tx + 1) * inku_doc::TILE).min(cw) as f64, ((ty + 1) * inku_doc::TILE).min(ch) as f64);
-                        let Some(place) = v.snap_with_texture((c0x, c0y), (c1x, c1y), (c0x - gut, c0y - gut), buf) else { continue };
-                        draw_tile(snap, place, &[(1.0, tex)]);
-                    }
-                }
-                if layer_opacity < 1.0 {
-                    snap.pop();
-                }
-                if float_after == Some(layer_index) {
-                    shown.draw_floating(snap, doc);
-                }
-            }
-            }
-        } else {
-            // Used for arbitrary rotations and, as a last resort, when even reduced visible tile
-            // textures exceed the bounded byte budget. The cached viewport image avoids tile churn.
-            self.draw_rolled(snap, doc, shown);
-        }
-        // (The floating transform was drawn above, between the layers it belongs between.)
-        if !gpu_drawn {
-            draw_corners(snap, doc, shown, &screen);
+            self.draw_sampled(snap, doc, shown);
+            draw_corners(snap, doc, shown, &graphene::Rect::new(rx0, ry0, rx1 - rx0, ry1 - ry0));
         }
     }
 
@@ -495,7 +339,7 @@ impl Scene {
     /// of every visible layer composited into one texture, appended as a single node. A running
     /// transform's floating picture is drawn in the same pass, between the layers it belongs
     /// between. Upright views (quarter turns and mirrors included) place tiles on whole device
-    /// pixels like the GSK path; a freely rolled view draws them in canvas space through the
+    /// pixels; a freely rolled or gliding one draws them in canvas space through the
     /// view's matrix (shared tile edges, gutters under the filter: no seams). False if the
     /// compositor failed (it has switched itself off).
     fn draw_tiles_gpu(
@@ -503,13 +347,26 @@ impl Scene {
         snap: &gtk::Snapshot,
         doc: &mut LayerStack,
         shown: &Shown,
-        (tx0, ty0, tx1, ty1): (i32, i32, i32, i32),
-        layer_order: &[usize],
-        active_layer: usize,
-        rolled: bool,
+        (tx0, ty0, tx1, ty1): TileRect,
     ) -> bool {
         use inku_compositor::{Affine, CanvasShape, Finish, FloatDraw, Frame, FrameView};
         let (v, region) = (shown.view, shown.region);
+        // While the camera glides, the tiles are placed by one continuous canvas -> screen map (as
+        // for a rolled view), not snapped one by one to whole pixels: snapped tiles each round
+        // differently every frame and would shimmer against each other.
+        let continuous = !v.is_axis_aligned() || v.gliding();
+        // The pictures to draw, bottom to top (a group of merged layers, or a visible live layer at
+        // its opacity), each with the layers it shows.
+        let layer_order = doc.visible_layer_indices();
+        let pictures: Vec<(usize, std::ops::Range<usize>, f32)> = self
+            .tiles
+            .shown_layers()
+            .into_iter()
+            .filter_map(|(index, layers)| {
+                let group = index != layers.start;
+                (group || layer_order.contains(&index)).then(|| (index, layers, if group { 1.0 } else { doc.layer_opacity(index) as f32 }))
+            })
+            .collect();
         let (cw, ch) = (doc.width(), doc.height());
         let (buf, gut) = (inku_doc::BUF as f64, inku_doc::GUTTER as f64);
         let (rx0, ry0, rx1, ry1) = region;
@@ -540,15 +397,7 @@ impl Scene {
                     let (sx, sy) = v.to_screen(px, py);
                     (sx - rx0 as f64, sy - ry0 as f64)
                 };
-                // (After the selected layer: in the projection, after its segment.)
-                let after = match self.tiles.shown_layers() {
-                    // (A hidden live layer is not drawn: not counted.)
-                    Some(shown) => shown
-                        .iter()
-                        .filter(|(index, layers)| layers.end <= active_layer + 1 && (*index != layers.start || layer_order.contains(index)))
-                        .count(),
-                    None => layer_order.iter().filter(|&&i| i <= active_layer).count(),
-                };
+                let after = pictures.iter().filter(|(_, layers, _)| layers.end <= doc.active_index() + 1).count();
                 Some((
                     after,
                     FloatDraw {
@@ -573,7 +422,7 @@ impl Scene {
             let radius = corner_radius(&v, (doc.width() as f64, doc.height() as f64)) as f32;
             let fill = [shown.fill.0, shown.fill.1, shown.fill.2];
             let scale = v.dpi.max(1.0) as f32;
-            if rolled {
+            if continuous {
                 // Moving freely (or rolled): the outline is the canvas's, in canvas pixels.
                 let zoom = v.zoom.max(1e-6) as f32;
                 Finish {
@@ -603,27 +452,25 @@ impl Scene {
         // overlay animates...): show the same texture again. On a huge canvas this skips walking
         // thousands of tiles every frame.
         let key = {
-            let (stamp_a, stamp_b, stamp_c) = self.tiles.content_stamp();
+            let [stamp_a, stamp_b] = self.tiles.content_stamp();
             let mut key = vec![
                 doc.document_id(),
                 doc.composite_stamp(),
                 doc.render_structure_stamp(),
                 stamp_a,
                 stamp_b,
-                stamp_c as u64,
                 ((tx0 as u64) << 48) ^ ((ty0 as u64) << 32) ^ ((tx1 as u64) << 16) ^ ty1 as u64,
                 (self.scaling_filter(v.zoom) == gsk::ScalingFilter::Linear) as u64,
-                rolled as u64,
-                self.tiles.projection_shown() as u64,
+                continuous as u64,
             ];
-            for (index, layers) in self.tiles.shown_layers().unwrap_or_default() {
-                key.extend([index as u64, layers.start as u64, layers.end as u64]);
+            for (index, layers, _) in &pictures {
+                key.extend([*index as u64, layers.start as u64, layers.end as u64]);
             }
             key.extend(
                 [v.zoom, v.ox, v.oy, v.angle, v.dpi, v.sx(), v.sy(), rx0 as f64, ry0 as f64, rx1 as f64, ry1 as f64]
                     .map(f64::to_bits),
             );
-            for &layer in layer_order {
+            for &layer in &layer_order {
                 key.push(layer as u64);
                 key.push(doc.layer_opacity(layer).to_bits());
             }
@@ -655,7 +502,7 @@ impl Scene {
             for tx in tx0..=tx1 {
                 let (c0x, c0y) = ((tx * inku_doc::TILE) as f64, (ty * inku_doc::TILE) as f64);
                 let (c1x, c1y) = (((tx + 1) * inku_doc::TILE).min(cw) as f64, ((ty + 1) * inku_doc::TILE).min(ch) as f64);
-                if rolled {
+                if continuous {
                     let r = [c0x as f32, c0y as f32, c1x as f32, c1y as f32];
                     let q = [(c0x - gut) as f32, (c0y - gut) as f32, buf as f32, buf as f32];
                     places.push((tx, ty, r, q));
@@ -672,8 +519,8 @@ impl Scene {
 
         self.holes = 0;
         let mut frame = Frame {
-            layers: Vec::with_capacity(layer_order.len()),
-            space: rolled.then(|| {
+            layers: Vec::with_capacity(pictures.len()),
+            space: continuous.then(|| {
                 Affine::from_fn(|x, y| {
                     let (sx, sy) = v.to_screen(x, y);
                     (sx - rx0 as f64, sy - ry0 as f64)
@@ -692,27 +539,12 @@ impl Scene {
         let fade = coarser_fade(v.zoom, v.dpi, self.tiles.mip_factor());
         self.fade_from.retain(|&(_, factor, _)| fade.is_some_and(|(f, _)| f == factor));
         let mut drawn = Vec::new();
-        // The merged layers (one picture per position; a live layer on its own, at its opacity),
-        // or each layer (see `projection`).
-        let pictures: Vec<(usize, f32)> = match self.tiles.shown_layers() {
-            Some(shown) => shown
-                .into_iter()
-                .filter_map(|(index, layers)| {
-                    if index != layers.start {
-                        Some((index, 1.0)) // (a group)
-                    } else {
-                        layer_order.contains(&index).then(|| (index, doc.layer_opacity(index) as f32))
-                    }
-                })
-                .collect(),
-            None => layer_order.iter().map(|&i| (i, doc.layer_opacity(i) as f32)).collect(),
-        };
-        for &(layer_index, opacity) in &pictures {
+        for &(layer_index, _, opacity) in &pictures {
             let mut tiles = Vec::with_capacity(places.len());
             let mut partners = Vec::new();
             for &(tx, ty, clip, quad) in &places {
                 match self.tiles.tile_texture(doc, layer_index, tx, ty) {
-                    Some(TileTex::Gpu(slot)) => {
+                    Some(slot) => {
                         if verify {
                             drawn.push((layer_index, tx, ty, slot.clone()));
                             other_level += u64::from(slot.exp() != level_exp);
@@ -781,12 +613,9 @@ impl Scene {
         if verify && shown.floating.is_none() {
             self.verify_composite(doc, v, rx0, ry0);
         }
-        // (Keyed after the tiles were walked: drawing may have uploaded prepared pictures.)
+        // (Keyed after the tiles were walked: that may have built more.)
         let mut key = key;
-        let (stamp_a, stamp_b, stamp_c) = self.tiles.content_stamp();
-        key[3] = stamp_a;
-        key[4] = stamp_b;
-        key[5] = stamp_c as u64;
+        key[3..5].copy_from_slice(&self.tiles.content_stamp());
         self.last_frame = Some((key, texture));
         true
     }
@@ -825,7 +654,7 @@ impl Scene {
             eprintln!(
                 "composite verify: {bad} of {} blocks differ (first at {first:?}); zoom {:.4} off ({:.1},{:.1}) gliding {} angle {} mip {}; stale tiles this frame {} (longest run {}, old pictures so far {})",
                 bw * bh, v.zoom, v.ox, v.oy, v.gliding(), v.angle, texture_mip_factor(v.zoom, v.dpi),
-                self.tiles.verify_frame_stale, self.tiles.verify_stale_max, self.tiles.verify_ancient
+                self.tiles.verify.frame_stale, self.tiles.verify.stale_max, self.tiles.verify.ancient
             );
             if n < 4 {
                 let dir = std::env::var("INKU_BENCH_SHOTS").unwrap_or_else(|_| "/tmp".into());

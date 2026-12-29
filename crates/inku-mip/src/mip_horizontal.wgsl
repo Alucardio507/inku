@@ -1,9 +1,10 @@
-@group(0) @binding(0) var<storage, read> source_pixels: array<u32>;
+@group(0) @binding(0) var source: texture_2d_array<f32>;
 @group(0) @binding(1) var<storage, read_write> horizontal_pixels: array<vec4<f32>>;
 @group(0) @binding(2) var<uniform> mp: MipParams;
+@group(0) @binding(3) var<storage, read> source_layers: array<u32>;
 
 fn tap(tile: u32, x: u32, y: u32) -> vec4<f32> {
-    return texel(source_pixels[tile * mp.src_side * mp.src_side + y * mp.src_side + x]);
+    return round(textureLoad(source, vec2<i32>(i32(x), i32(y)), i32(source_layers[tile]), 0) * 255.0);
 }
 
 @compute @workgroup_size(8, 8, 1)

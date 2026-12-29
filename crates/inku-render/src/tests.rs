@@ -1,4 +1,4 @@
-//! Tests of the tile cache: mips, residency, the worker and the GPU path against the CPU.
+//! Tests of the tile cache: levels, residency, strokes and what it shows against the CPU.
 
 use super::*;
 
@@ -13,7 +13,7 @@ fn outside_the_canvas_repeats_the_edge_pixels() {
             b[at(x, y)] = 1 + (y * 1000 + x) as u32;
         }
     }
-    clamp_outside(&mut b, 1, 1, 2, 2, 300, 260);
+    verify::clamp_outside(&mut b, doc::picture_clamp(1, 1, (2, 2), (300, 260)));
     assert_eq!(b[at(rx, 5)], b[at(rx - 1, 5)]);
     assert_eq!(b[at(doc::BUF - 1, 5)], b[at(rx - 1, 5)]);
     assert_eq!(b[at(7, ry)], b[at(7, ry - 1)]);
@@ -29,7 +29,7 @@ fn outside_the_canvas_repeats_the_edge_pixels() {
         }
     }
     let keep = t[at(doc::BUF - 1, doc::BUF - 1)];
-    clamp_outside(&mut t, 0, 0, 2, 2, 300, 260);
+    verify::clamp_outside(&mut t, doc::picture_clamp(0, 0, (2, 2), (300, 260)));
     assert_eq!(t[at(0, 40)], t[at(doc::GUTTER, 40)]);
     assert_eq!(t[at(40, 0)], t[at(40, doc::GUTTER)]);
     assert_eq!(t[at(0, 0)], t[at(doc::GUTTER, doc::GUTTER)]);
@@ -44,14 +44,6 @@ fn mip_factor_tracks_device_pixel_scale_in_power_of_two_steps() {
     assert_eq!(texture_mip_factor(0.125, 1.0), 8);
     assert_eq!(texture_mip_factor(0.25, 2.0), 2);
     assert_eq!(texture_mip_factor(0.01, 1.0), 16);
-}
-
-#[test]
-fn mip_damage_rounds_outward_to_cover_filter_footprints() {
-    let damage = IRect { x0: 3, y0: 5, x1: 9, y1: 10 };
-    assert_eq!(mip_region_bounds(damage, 4), Some((0, 0, 6, 6)));
-    assert_eq!(mip_region_bounds(IRect::EMPTY, 4), None);
-    assert_eq!(mip_region_bounds(IRect { x0: 383, y0: 383, x1: 384, y1: 384 }, 16), Some((20, 20, 4, 4)));
 }
 
 #[test]
@@ -111,24 +103,23 @@ fn prefetch_ring_grows_as_tiles_shrink_on_screen() {
 
 #[test]
 fn eviction_keeps_protected_and_recent_entries() {
-    let key = |i: usize| TileKey { document_id: 1, layer_id: 1, tile_index: i, mip_factor: 8, smooth: true, gpu_mips: false };
+    let key = |i: usize| TileKey { document_id: 1, layer_id: 1, tile_index: i, mip_factor: 8, smooth: true };
     let standin = TileKey { mip_factor: STANDIN_FACTOR, ..key(99) };
     let mut map: HashMap<TileKey, u64> = HashMap::default();
     for i in 0..4 {
         map.insert(key(i), i as u64); // used stamp = index: 0 is the oldest
     }
     map.insert(standin, 0); // the oldest of all, but a stand-in
-    let protected: HashSet<TileKey> = [key(0)].into_iter().collect();
     // Room for two unprotected entries, trimmed with headroom (to 85%: 1.7 entries): of 1, 2
     // and 3 the two oldest go and the newest stays; 0 is protected.
-    trim_lru(&mut map, &protected, key_bytes(&key(0)) * 2, |used| *used, |_| false);
+    trim_lru(&mut map, key_bytes(&key(0)) * 2, |used| *used, |k| *k == key(0));
     assert!(map.contains_key(&key(0)));
     assert!(!map.contains_key(&key(1)) && !map.contains_key(&key(2)));
     assert!(map.contains_key(&key(3)));
     assert!(map.contains_key(&standin));
     // Under budget: nothing is touched.
     let before = map.len();
-    trim_lru(&mut map, &protected, key_bytes(&key(0)) * 2, |used| *used, |_| false);
+    trim_lru(&mut map, key_bytes(&key(0)) * 2, |used| *used, |k| *k == key(0));
     assert_eq!(map.len(), before);
 }
 
@@ -165,20 +156,32 @@ fn busy_layer(w: i32, h: i32, seed: u32, name: &str, part: bool) -> doc::LayerDa
     }
 }
 
-/// What the canvas draws: the projection's segments, or every layer.
-fn shown_layers(cache: &TileTextureCache, stack: &LayerStack) -> Vec<usize> {
-    match cache.shown_layers() {
-        Some(shown) => shown.into_iter().map(|(index, _)| index).collect(),
-        None => (0..stack.layer_count()).collect(),
-    }
+/// The pictures the canvas draws at each position: the segments, by their index.
+fn shown_layers(cache: &TileTextureCache) -> Vec<usize> {
+    cache.shown_layers().into_iter().map(|(index, _)| index).collect()
+}
+
+/// The CPU's picture of a tile of a segment, as the GPU should have it.
+fn reference(cache: &TileTextureCache, stack: &LayerStack, index: usize, (tx, ty): (i32, i32), factor: u8, smooth: bool) -> Option<Vec<u32>> {
+    verify::cpu_picture(stack, &cache.merged_layers(stack, index), tx, ty, factor, smooth)
+}
+
+/// A slot holds the picture `want` of level `factor`: hard and full-resolution ones exactly, while
+/// Lanczos3 on the GPU and on the CPU may round apart by a little.
+fn assert_shows(cache: &mut TileTextureCache, slot: &GpuSlot, want: &[u32], factor: u8, smooth: bool, what: &str) {
+    assert_eq!(1u8 << slot.exp(), factor, "{what}: shown from another level");
+    let got = cache.gpu.as_mut().unwrap().read_slot(slot).expect("read back");
+    let worst = got.iter().zip(doc::as_bytes(want)).map(|(g, w)| g.abs_diff(*w)).max().unwrap_or(0);
+    let tolerance = if smooth && factor > 1 { 2 } else { 0 };
+    assert!(worst <= tolerance, "{what}: off the CPU's by {worst} (tolerance {tolerance})");
 }
 
 /// Passes over the whole canvas at `factor` until nothing in view waits for its level.
 fn settle(cache: &mut TileTextureCache, stack: &mut LayerStack, factor: u8, smooth: bool) {
     let (tw, th) = stack.tile_grid();
     for _ in 0..4000 {
-        cache.prepare_visible_tiles(stack, 0, 0, tw - 1, th - 1, factor, smooth, 0, 0);
-        for layer in shown_layers(cache, stack) {
+        cache.prepare_visible_tiles(stack, (0, 0, tw - 1, th - 1), factor, smooth, 0, 0);
+        for layer in shown_layers(cache) {
             for ty in 0..th {
                 for tx in 0..tw {
                     let _ = cache.tile_texture(stack, layer, tx, ty);
@@ -190,47 +193,21 @@ fn settle(cache: &mut TileTextureCache, stack: &mut LayerStack, factor: u8, smoo
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    panic!(
-        "tiles never settled at 1/{factor} (smooth {smooth}): resident {} (complete {}), busy {}, required {}, stand-ins busy {}, in flight {}",
-        cache.residency.on,
-        cache.residency.complete.is_some(),
-        cache.residency_busy,
-        cache.required_keys.len(),
-        cache.standin_busy,
-        cache.inflight.len()
-    );
+    let r = &cache.residency;
+    panic!("tiles never settled at 1/{factor} (smooth {smooth}): resident {} (complete {}), waiting {}, busy {}", r.on, r.complete.is_some(), cache.waiting, cache.busy);
 }
 
-/// Every tile the cache hands out is a slot of its own level whose texels are the CPU
-/// reference picture (`prepare_tile_pixels`). Hard mips and full resolution: exact. Smooth:
-/// the GPU and CPU Lanczos3 round apart by at most `SMOOTH_TOLERANCE` per channel.
+/// Every tile the cache hands out is of its own level and holds the CPU's picture.
 fn check(cache: &mut TileTextureCache, stack: &mut LayerStack, factor: u8, smooth: bool, what: &str) {
-    const SMOOTH_TOLERANCE: u32 = 2;
-    let tolerance = if smooth && factor > 1 { SMOOTH_TOLERANCE } else { 0 };
     let (tw, th) = stack.tile_grid();
     let mut tiles = 0;
-    for layer in shown_layers(cache, stack) {
-        for ty in 0..th {
-            for tx in 0..tw {
-                let Some(picture) = cache.cpu_picture(stack, layer, tx, ty) else { continue };
-                let Some(TileTex::Gpu(slot)) = cache.tile_texture(stack, layer, tx, ty) else {
-                    panic!("{what}: layer {layer} tile ({tx},{ty}) has no GPU picture at 1/{factor}");
-                };
-                assert_eq!(1u8 << slot.exp(), factor, "{what}: layer {layer} tile ({tx},{ty}) shown from another level");
-                let want = prepare_tile_pixels(picture, factor as usize, smooth);
-                let got = cache.gpu.as_mut().unwrap().read_slot(&slot).expect("read back");
-                let worst = want
-                    .iter()
-                    .zip(got.as_chunks::<4>().0)
-                    .flat_map(|(w, g)| (0..4).map(move |c| (w.to_ne_bytes()[c] as i32 - g[c] as i32).unsigned_abs()))
-                    .max()
-                    .unwrap_or(0);
-                assert!(
-                    worst <= tolerance,
-                    "{what} (smooth {smooth}): layer {layer} tile ({tx},{ty}) at 1/{factor} differs from the CPU by {worst} (tolerance {tolerance})"
-                );
-                tiles += 1;
-            }
+    for layer in shown_layers(cache) {
+        for (tx, ty) in (0..th).flat_map(|ty| (0..tw).map(move |tx| (tx, ty))) {
+            let Some(want) = reference(cache, stack, layer, (tx, ty), factor, smooth) else { continue };
+            let what = format!("{what} (smooth {smooth}): layer {layer} tile ({tx},{ty}) at 1/{factor}");
+            let slot = cache.tile_texture(stack, layer, tx, ty).unwrap_or_else(|| panic!("{what}: no picture"));
+            assert_shows(cache, &slot, &want, factor, smooth, &what);
+            tiles += 1;
         }
     }
     assert!(tiles > 0, "{what}: nothing was checked");
@@ -266,11 +243,11 @@ fn gpu_stroke(cache: &mut TileTextureCache, stack: &mut LayerStack, factor: u8, 
     let (tw, th) = stack.tile_grid();
     let active = stack.active_index();
     cache.gpu_apply_brush(stack, active, vec![brush_output(rect, colour)], smooth);
-    cache.prepare_visible_tiles(stack, 0, 0, tw - 1, th - 1, factor, smooth, 0, 0);
+    cache.prepare_visible_tiles(stack, (0, 0, tw - 1, th - 1), factor, smooth, 0, 0);
     stack.begin_stroke();
     stack.fill_rect(rect, inku_core::pixel::Ink::solid(colour));
     stack.end_stroke();
-    cache.prepare_visible_tiles(stack, 0, 0, tw - 1, th - 1, factor, smooth, 0, 0);
+    cache.prepare_visible_tiles(stack, (0, 0, tw - 1, th - 1), factor, smooth, 0, 0);
     let (compared, differing) = cache.gpu_verify_ahead(stack);
     assert!(compared > 0, "{what}: the stroke made no tile resident");
     assert_eq!(differing, 0, "{what}: resident tiles differ from the document");
@@ -302,7 +279,7 @@ fn paper_is_kept_as_its_colour_and_painted_like_any_tile() {
             settle(&mut cache, &mut stack, 1, false);
             assert_eq!(cache.residency.on, resident);
             check(&mut cache, &mut stack, 1, false, "paper");
-            let colours = cache.sources.values().filter(|s| matches!(s.pixels, SourcePixels::Colour(_))).count();
+            let colours = cache.sources.values().filter(|s| matches!(s.pixels, SourceRef::Colour(_))).count();
             // (A live paper is shown from its own pictures: its sources wait until it is merged.)
             if resident && !live {
                 assert!(colours >= 6, "whole paper tiles kept as their colour ({colours})");
@@ -349,7 +326,7 @@ fn pictures_stay_exact_when_memory_runs_short() {
         assert!(cache.residency.on && !cache.sources.is_empty());
         assert!(cache.relieve(&stack, low, plenty), "draw again");
         assert!(!cache.residency.on);
-        assert!(!cache.sources.values().any(|s| matches!(s.pixels, SourcePixels::Slot(_))), "sources given back");
+        assert!(!cache.sources.values().any(|s| matches!(s.pixels, SourceRef::Slot(_))), "sources given back");
         check(&mut cache, &mut stack, 1, smooth, "short, before the next pass");
         for factor in [1u8, 2, 16, 4, 1] {
             settle(&mut cache, &mut stack, factor, smooth);
@@ -379,7 +356,6 @@ fn open_create_and_strokes(smooth: bool, budget_tiles: u64, resident: bool, live
         cache.residency.device_local_override = Some(vram);
         let mut stack = busy_stack(1000, 900, 0);
         settle(&mut cache, &mut stack, 1, smooth);
-        assert!(cache.projection_shown());
         assert_eq!(cache.residency.on, resident, "residency with {vram} bytes of video memory (live {live})");
         for factor in [1u8, 2, 4, 8, 16, 4, 1] {
             settle(&mut cache, &mut stack, factor, smooth);
@@ -423,10 +399,9 @@ fn open_create_and_strokes(smooth: bool, budget_tiles: u64, resident: bool, live
 }
 
 /// An edit of a whole layer (an effect preview, a fill) while zoomed out: no tile is rebuilt on
-/// the spot, every tile keeps showing its previous picture (never a hole), and once the worker
-/// is done every tile shows the edit.
+/// the spot, every tile keeps showing a picture (never a hole), and in the end shows the edit.
 #[test]
-fn a_whole_layer_edit_keeps_old_pictures_until_the_worker_rebuilds_them() {
+fn a_whole_layer_edit_never_shows_holes() {
     // (Live: the edited layer shown on its own, as under an effect's preview.)
     for (smooth, live) in [(false, false), (true, false), (false, true), (true, true)] {
         let Some((mut cache, _gtk)) = gpu_cache() else { return };
@@ -446,10 +421,7 @@ fn a_whole_layer_edit_keeps_old_pictures_until_the_worker_rebuilds_them() {
         fill(&mut stack, [200, 40, 90, 255]);
         let (tw, th) = stack.tile_grid();
         assert!((tw * th) as usize > REFRESH_SYNC_TILES);
-        cache.prepare_visible_tiles(&mut stack, 0, 0, tw - 1, th - 1, 4, smooth, 0, 0);
-        // (The projection of one layer is merged on the GPU, as many as fit a pass: what does not
-        // waits there.)
-        assert!(!live || cache.pending_required(), "smooth {smooth}: the edited tiles were not left to the worker");
+        cache.prepare_visible_tiles(&mut stack, (0, 0, tw - 1, th - 1), 4, smooth, 0, 0);
         let layer = if live { 0 } else { PROJECTION };
         for ty in 0..th {
             for tx in 0..tw {
@@ -479,9 +451,9 @@ fn residency_budget_follows_device_memory() {
     assert!(resident_fits(0, tile, 0, false), "an empty drawing fits anything");
 }
 
-/// Fully resident: once filled, every zoomed-out level of every tile is built in one pass on
-/// the GPU (no worker job) and is the CPU reference picture. Over budget: the tiled path,
-/// which builds them on the worker, still gives the same pictures.
+/// Fully resident: once filled, every zoomed-out level of every tile is built in one pass and is
+/// the CPU reference picture. Over budget the tiles are uploaded as they are needed: the same
+/// pictures.
 #[test]
 fn full_residency_builds_every_level_on_the_gpu_in_one_pass() {
     for smooth in [false, true] {
@@ -491,7 +463,7 @@ fn full_residency_builds_every_level_on_the_gpu_in_one_pass() {
             let mut stack = busy_stack(1000, 900, 5);
             // A view of one corner only: the fill must make the rest resident by itself.
             for _ in 0..4000 {
-                cache.prepare_visible_tiles(&mut stack, 0, 0, 0, 0, 1, smooth, 0, 0);
+                cache.prepare_visible_tiles(&mut stack, (0, 0, 0, 0), 1, smooth, 0, 0);
                 let _ = cache.tile_texture(&stack, PROJECTION, 0, 0);
                 if !cache.pending_required() {
                     break;
@@ -501,19 +473,15 @@ fn full_residency_builds_every_level_on_the_gpu_in_one_pass() {
             let tile_bytes = cache.gpu.as_ref().map_or(0, |g| g.source_tile_bytes());
             assert!(tile_bytes >= inku_compositor::source_texel_bytes(), "a resident source costs at least its texels");
             // (Every tile of the busy drawing has pixels of several colours: each in a slot.)
-            let held = cache.sources.values().filter(|s| matches!(s.pixels, SourcePixels::Slot(_))).count();
+            let held = cache.sources.values().filter(|s| matches!(s.pixels, SourceRef::Slot(_))).count();
             if resident {
                 assert_eq!(held, stack.source_tile_count(), "every tile resident");
-            } else {
-                assert!(held < stack.source_tile_count(), "over budget: not filled ({held} of {})", stack.source_tile_count());
             }
             let (tw, th) = stack.tile_grid();
             for factor in [2u8, 4, 8, 16] {
-                cache.prepare_visible_tiles(&mut stack, 0, 0, tw - 1, th - 1, factor, smooth, 0, 0);
+                cache.prepare_visible_tiles(&mut stack, (0, 0, tw - 1, th - 1), factor, smooth, 0, 0);
                 if resident {
-                    // (Stand-ins asked for while the fill ran may still be on their way.)
-                    assert!(cache.inflight.keys().all(|key| key.mip_factor == STANDIN_FACTOR && factor != STANDIN_FACTOR), "1/{factor}: nothing for the worker");
-                    assert!(cache.required_keys.is_empty(), "1/{factor}: every tile at its own level at once");
+                    assert!(!cache.waiting, "1/{factor}: every tile at its own level at once");
                 } else {
                     settle(&mut cache, &mut stack, factor, smooth);
                 }
@@ -547,23 +515,12 @@ fn a_duplicated_layer_looks_the_same_at_every_zoom() {
         let (tw, th) = two.tile_grid();
         for factor in [1u8, 2, 4, 16] {
             settle(&mut cache, &mut two, factor, smooth);
-            assert!(cache.projection_shown());
-            check(&mut cache, &mut two, factor, smooth, "duplicated");
-            let mut differing = 0usize;
-            for ty in 0..th {
-                for tx in 0..tw {
-                    let Some(TileTex::Gpu(slot)) = cache.tile_texture(&two, PROJECTION, tx, ty) else { panic!("no picture at ({tx},{ty})") };
-                    let got = cache.gpu.as_mut().unwrap().read_slot(&slot).unwrap();
-                    let alone = prepare_tile_pixels(cpu_picture_of(&one, 0, None, tx, ty).unwrap(), factor as usize, smooth);
-                    let tolerance = if smooth && factor > 1 { 2 } else { 0 };
-                    differing += alone
-                        .iter()
-                        .zip(got.as_chunks::<4>().0)
-                        .filter(|(a, g)| (0..4).any(|c| (a.to_ne_bytes()[c] as i32 - g[c] as i32).abs() > tolerance))
-                        .count();
-                }
+                check(&mut cache, &mut two, factor, smooth, "duplicated");
+            for (tx, ty) in (0..th).flat_map(|ty| (0..tw).map(move |tx| (tx, ty))) {
+                let slot = cache.tile_texture(&two, PROJECTION, tx, ty).expect("a picture");
+                let alone = verify::cpu_picture(&one, &[(0, 1.0)], tx, ty, factor, smooth).unwrap();
+                assert_shows(&mut cache, &slot, &alone, factor, smooth, "the duplicate changed the picture");
             }
-            assert_eq!(differing, 0, "smooth {smooth}, 1/{factor}: the duplicate changed the picture");
         }
         // Hidden, at half opacity, shown again: the projection follows.
         two.set_layer_visible(1, false);
@@ -605,8 +562,8 @@ fn live_layers_show_apart_between_merged_groups() {
             cache.set_live_layers(live);
             // Switching: no hole on the first pass, the last segments held meanwhile.
             let (tw, th) = stack.tile_grid();
-            cache.prepare_visible_tiles(&mut stack, 0, 0, tw - 1, th - 1, 4, smooth, 0, 0);
-            for layer in shown_layers(&cache, &stack) {
+            cache.prepare_visible_tiles(&mut stack, (0, 0, tw - 1, th - 1), 4, smooth, 0, 0);
+            for layer in shown_layers(&cache) {
                 for ty in 0..th {
                     for tx in 0..tw {
                         if cache.has_picture(&stack, layer, tx, ty) {
@@ -622,7 +579,7 @@ fn live_layers_show_apart_between_merged_groups() {
         }
         cache.set_live_layers(&[1]);
         settle(&mut cache, &mut stack, 2, smooth);
-        let shown = cache.shown_layers().expect("the projection");
+        let shown = cache.shown_layers();
         assert_eq!(shown, vec![(PROJECTION - 1, 0..1), (1, 1..2), (PROJECTION - 2, 2..4)], "below, the live layer, above");
         gpu_stroke(&mut cache, &mut stack, 2, smooth, IRect { x0: 150, y0: 100, x1: 640, y1: 170 }, "a stroke on the live layer");
         stack.select_layer(2);
@@ -632,7 +589,7 @@ fn live_layers_show_apart_between_merged_groups() {
             settle(&mut cache, &mut stack, factor, smooth);
             check(&mut cache, &mut stack, factor, smooth, "released");
         }
-        assert_eq!(cache.shown_layers(), Some(vec![(PROJECTION, 0..4)]));
+        assert_eq!(cache.shown_layers(), vec![(PROJECTION, 0..4)]);
     }
 }
 
@@ -659,7 +616,7 @@ fn edits_while_a_zoom_is_built_never_show_holes() {
         settle(&mut cache, &mut stack, 4, smooth);
         for (n, factor) in [1u8, 1, 2, 2, 8, 1].into_iter().enumerate() {
             stack.invert_layers(&[n]);
-            cache.prepare_visible_tiles(&mut stack, 0, 0, tw - 1, th - 1, factor, smooth, 0, 0);
+            cache.prepare_visible_tiles(&mut stack, (0, 0, tw - 1, th - 1), factor, smooth, 0, 0);
             for (tx, ty) in (0..th).flat_map(|ty| (0..tw).map(move |tx| (tx, ty))) {
                 assert!(cache.tile_texture(&stack, PROJECTION, tx, ty).is_some(), "edit {n} at 1/{factor}: a hole at ({tx},{ty})");
             }
@@ -682,9 +639,9 @@ fn switching_live_layers_never_shows_holes() {
     for live in [&[5usize][..], &[], &[0]] {
         cache.set_live_layers(live);
         for _ in 0..3 {
-            cache.prepare_visible_tiles(&mut stack, 0, 0, tw - 1, th - 1, 4, true, 0, 0);
+            cache.prepare_visible_tiles(&mut stack, (0, 0, tw - 1, th - 1), 4, true, 0, 0);
             held += (cache.shown != cache.segments) as usize;
-            for layer in shown_layers(&cache, &stack) {
+            for layer in shown_layers(&cache) {
                 for ty in 0..th {
                     for tx in 0..tw {
                         if cache.has_picture(&stack, layer, tx, ty) {
@@ -721,7 +678,7 @@ fn strokes_undo_and_redo_while_zooming_stay_exact() {
             // The stroke's first dabs, a pass, then its last dabs and its end at once.
             let first = IRect { x1: (rect.x0 + rect.x1) / 2, ..rect };
             cache.gpu_apply_brush(&mut stack, 0, vec![brush_output(first, colour)], smooth);
-            cache.prepare_visible_tiles(&mut stack, 0, 0, tw - 1, th - 1, factor, smooth, 0, 0);
+            cache.prepare_visible_tiles(&mut stack, (0, 0, tw - 1, th - 1), factor, smooth, 0, 0);
             cache.gpu_apply_brush(&mut stack, 0, vec![brush_output(rect, colour)], smooth);
             stack.begin_stroke();
             stack.fill_rect(rect, inku_core::pixel::Ink::solid(colour));
@@ -764,8 +721,8 @@ fn a_stroke_into_empty_tiles_undone_leaves_nothing_behind() {
         for (i, f) in [4u8, 2, 8, 1].into_iter().enumerate() {
             let part = IRect { x1: rect.x0 + (rect.x1 - rect.x0) * (i as i32 + 1) / 4, ..rect };
             cache.gpu_apply_brush(&mut stack, 1, vec![brush_output(part, colour)], smooth);
-            cache.prepare_visible_tiles(&mut stack, 0, 0, tw - 1, th - 1, f, smooth, 0, 0);
-            for layer in shown_layers(&cache, &stack) {
+            cache.prepare_visible_tiles(&mut stack, (0, 0, tw - 1, th - 1), f, smooth, 0, 0);
+            for layer in shown_layers(&cache) {
                 for ty in 0..th {
                     for tx in 0..tw {
                         let _ = cache.tile_texture(&stack, layer, tx, ty);
@@ -802,8 +759,8 @@ fn a_stroke_over_an_undone_one_out_of_view_shows_no_remains() {
         let (tw, th) = stack.tile_grid();
         let pass = |cache: &mut TileTextureCache, stack: &mut LayerStack, view: (i32, i32, i32, i32), f: u8| {
             for _ in 0..50 {
-                cache.prepare_visible_tiles(stack, view.0, view.1, view.2, view.3, f, smooth, 0, 0);
-                for layer in shown_layers(cache, stack) {
+                cache.prepare_visible_tiles(stack, view, f, smooth, 0, 0);
+                for layer in shown_layers(cache) {
                     for ty in view.1..=view.3 {
                         for tx in view.0..=view.2 {
                             let _ = cache.tile_texture(stack, layer, tx, ty);
@@ -829,8 +786,8 @@ fn a_stroke_over_an_undone_one_out_of_view_shows_no_remains() {
         stroke(&mut cache, &mut stack, IRect { x0: 300, y0: 300, x1: 700, y1: 340 }, u32::from_ne_bytes([200, 0, 0, 255]));
         pass(&mut cache, &mut stack, whole, 1);
         // (Nothing of the stroke's bookkeeping outlives it: it would vouch for pictures later.)
-        assert!(cache.ahead.projection_merged.is_empty() && cache.ahead.projection_reduced.is_empty(), "smooth {smooth}: the ended stroke left merges marked current");
-        assert!(cache.ahead.painted.is_empty() && cache.ahead.painted_region.is_empty(), "smooth {smooth}: the ended stroke left paint to merge");
+        assert!(cache.ahead.positions.is_empty() && cache.ahead.reduced.is_empty(), "smooth {smooth}: the ended stroke left pictures marked current");
+        assert!(cache.ahead.painted.is_empty(), "smooth {smooth}: the ended stroke left paint to merge");
         // Undone while the view is elsewhere (the bottom-right corner only).
         assert!(stack.undo());
         pass(&mut cache, &mut stack, (3, 3, tw - 1, th - 1), 1);
@@ -862,6 +819,12 @@ fn measured_budget_leaves_room_for_a_stroke_and_the_levels() {
     assert_eq!(measured_budget(4 * gib, 3 * gib, 4096), 0, "a busy small card: tiled residency");
 }
 
+fn layer_pixels(stack: &LayerStack, layer_index: usize) -> Vec<u32> {
+    let base = stack.layer_preview_base(layer_index).unwrap();
+    let mut px = vec![0; base.size().0 * base.size().1];
+    base.read_into(&mut px);
+    px
+}
 
 /// A device buffer of `px` (as `effect_input` makes them), and one read back.
 fn device_pixels(px: &[u32]) -> wgpu::Buffer {
@@ -900,41 +863,30 @@ fn an_effect_preview_on_the_gpu_shows_like_its_result() {
         cache.set_live_layers(&[1]);
         settle(&mut cache, &mut stack, 1, smooth);
         let input = cache.effect_input(&stack, 1).expect("the layer gathered");
-        let (_, _, own) = stack.layer_pixels(1).unwrap();
+        let own = layer_pixels(&stack, 1);
         assert!(read_device(&input) == own, "the gathered layer is its pixels");
         // A result over the whole canvas (the layer covers its top-left corner only).
         let result = busy_layer(w, h, 77, "result", false);
         let reference = LayerStack::from_data(doc::StackData { w, h, layers: vec![busy_layer(w, h, 5, "base", false), result], active: 0 });
-        let (_, _, px) = reference.layer_pixels(1).unwrap();
+        let px = layer_pixels(&reference, 1);
         assert!(cache.show_effect(&stack, 1, &device_pixels(&px)));
-        assert!(cache.shows_effect(stack.layer_id(1).unwrap()));
         let (tw, th) = stack.tile_grid();
-        let mut reference_cache = TileTextureCache::default();
-        reference_cache.set_live_layers(&[1]);
         for factor in [1u8, 4, 2] {
             settle(&mut cache, &mut stack, factor, smooth);
-            let tolerance = if smooth && factor > 1 { 2 } else { 0 };
-            for ty in 0..th {
-                for tx in 0..tw {
-                    let want = reference_cache.cpu_picture(&reference, 1, tx, ty).expect("the result has every tile");
-                    let want = prepare_tile_pixels(want, factor as usize, smooth);
-                    let Some(TileTex::Gpu(slot)) = cache.tile_texture(&stack, 1, tx, ty) else { panic!("no preview picture at ({tx},{ty}) 1/{factor}") };
-                    assert_eq!(1u8 << slot.exp(), factor, "({tx},{ty}) shown from another level");
-                    let got = cache.gpu.as_mut().unwrap().read_slot(&slot).unwrap();
-                    let worst = want.iter().zip(got.as_chunks::<4>().0).flat_map(|(w, g)| (0..4).map(move |c| (w.to_ne_bytes()[c] as i32 - g[c] as i32).unsigned_abs())).max().unwrap_or(0);
-                    assert!(worst <= tolerance, "preview ({tx},{ty}) 1/{factor} smooth {smooth}: off by {worst}");
-                }
+            for (tx, ty) in (0..th).flat_map(|ty| (0..tw).map(move |tx| (tx, ty))) {
+                let want = verify::cpu_picture(&reference, &[(1, 1.0)], tx, ty, factor, smooth).expect("the result has every tile");
+                let slot = cache.tile_texture(&stack, 1, tx, ty).expect("a preview picture");
+                assert_shows(&mut cache, &slot, &want, factor, smooth, &format!("preview ({tx},{ty}) 1/{factor} smooth {smooth}"));
             }
         }
         // A second preview replaces the first.
-        let (_, _, again) = busy_stack(w, h, 3).layer_pixels(0).unwrap();
+        let again = layer_pixels(&busy_stack(w, h, 3), 0);
         assert!(cache.show_effect(&stack, 1, &device_pixels(&again)));
         settle(&mut cache, &mut stack, 1, smooth);
-        let Some(TileTex::Gpu(slot)) = cache.tile_texture(&stack, 1, 1, 1) else { panic!("no second preview") };
-        let got = cache.gpu.as_mut().unwrap().read_slot(&slot).unwrap();
+        let slot = cache.tile_texture(&stack, 1, 1, 1).expect("a second preview");
         let second = LayerStack::from_data(doc::StackData { w, h, layers: vec![busy_layer(w, h, 5, "base", false), busy_layer(w, h, 3, "base", false)], active: 0 });
-        let want = reference_cache.cpu_picture(&second, 1, 1, 1).unwrap();
-        assert!(inku_doc::as_bytes(&want) == &got[..], "the second preview is shown");
+        let want = verify::cpu_picture(&second, &[(1, 1.0)], 1, 1, 1, smooth).unwrap();
+        assert_shows(&mut cache, &slot, &want, 1, smooth, "the second preview");
         cache.clear_effect(stack.layer_id(1).unwrap());
         for factor in [1u8, 4] {
             settle(&mut cache, &mut stack, factor, smooth);

@@ -85,51 +85,9 @@ pub(super) fn scatter_pieces(chunks: &[inku_brush::gpu_ink::OutputChunk], table:
 pub const NO_SLOT: u32 = u32::MAX;
 
 impl GpuCanvas {
-    /// Whether `reduce_into` and `reduce_resident` can be used for this filter (smooth =
-    /// Lanczos3, otherwise the hard centre sample): the device has the atlas mip passes.
-    pub fn can_reduce(&self, smooth: bool) -> bool {
-        self.mips.supports_atlas_mips(smooth) && self.mips.supports_atlas_to_atlas(smooth)
-    }
-
-    /// Reduce full-resolution tile pixels by `factor` (Lanczos3 if `smooth`, else the centre
-    /// sample) straight into `slots`, on the GPU, without reading anything back. All slots must be
-    /// of the matching mip level. False if nothing was done (the caller then prepares the pixels
-    /// itself).
-    pub fn reduce_into(&mut self, slots: &[Rc<GpuSlot>], tiles: &[inku_mip::TileSource<'_>], factor: u32, smooth: bool) -> bool {
-        if slots.is_empty() || slots.len() != tiles.len() {
-            return false;
-        }
-        // Staged uploads into these slots are older than this: they must land first.
-        self.flush_uploads();
-        let exp = factor.trailing_zeros() as u8;
-        if slots.iter().any(|slot| slot.exp != exp) {
-            return false;
-        }
-        // One call per atlas page (they are separate textures).
-        let mut order: Vec<usize> = (0..slots.len()).collect();
-        order.sort_by_key(|&i| slots[i].page);
-        let mut start = 0;
-        while start < order.len() {
-            let page_index = slots[order[start]].page;
-            let mut end = start;
-            while end < order.len() && slots[order[end]].page == page_index {
-                end += 1;
-            }
-            let Some(page) = self.pages[exp as usize].get(page_index as usize) else { return false };
-            let group_tiles: Vec<inku_mip::TileSource<'_>> = order[start..end].iter().map(|&i| tiles[i]).collect();
-            let group_layers: Vec<u32> = order[start..end].iter().map(|&i| slots[i].layer as u32).collect();
-            if !self.mips.mip_into_atlas(&self.context, &group_tiles, factor, &page.texture, &group_layers, smooth) {
-                return false;
-            }
-            start = end;
-        }
-        self.lists.borrow_mut().generation += 1;
-        true
-    }
-
     /// Reduce full-resolution tiles already in the atlas (`sources`, level 0) by `factor` into
-    /// `targets` (of that level), GPU to GPU, with the filter `smooth` picks (see `reduce_into`).
-    /// False if nothing was done.
+    /// `targets` (of that level), GPU to GPU, Lanczos3 if `smooth`, else the hard
+    /// centre sample. False if nothing was done.
     pub fn reduce_resident(&mut self, targets: &[Rc<GpuSlot>], sources: &[Rc<GpuSlot>], factor: u32, smooth: bool) -> bool {
         let exp = factor.trailing_zeros() as u8;
         if targets.is_empty()
@@ -139,7 +97,7 @@ impl GpuCanvas {
         {
             return false;
         }
-        // Pending uploads into the sources (the patch of this very edit) must land first.
+        // Uploads waiting must land first.
         self.flush_uploads();
         // (And the merges waiting go with the first reduce's submit: see `pending`.)
         let mut before = self.take_pending();
@@ -197,7 +155,7 @@ impl GpuCanvas {
         if outputs.is_empty() {
             return true;
         }
-        // The resident copies must be complete (staged uploads land first).
+        // The resident copies must be complete (uploads land first).
         self.flush_uploads();
         let Some(pipeline) = self.scatter.as_ref() else { return false };
         let device = &self.context.device;

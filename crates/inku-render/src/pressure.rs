@@ -71,7 +71,7 @@ impl TileTextureCache {
     pub(super) fn relieve(&mut self, stack: &LayerStack, vram: Option<(u64, u64)>, ram: Option<(u64, u64)>) -> bool {
         // (What a stroke or an effect's preview shows is newer than the document: not now.)
         let ahead = &self.ahead;
-        if !(ahead.sources.is_empty() && ahead.tiles.is_empty() && ahead.live.is_empty() && ahead.positions.is_empty() && self.previews.is_empty() && self.hidden_previews.is_empty()) {
+        if !(ahead.sources.is_empty() && ahead.tiles.is_empty() && self.previews.is_empty()) {
             return false;
         }
         let (was_short, was_resident) = (self.short.is_short(), self.residency.on);
@@ -92,19 +92,18 @@ impl TileTextureCache {
             // (No longer short: a pass brings full residency back.)
             return was_short;
         }
-        let held = (self.textures.len(), self.sources.len(), self.prepared.len());
+        let held = (self.textures.len(), self.sources.len());
         // What the last frames showed stays: nothing blinks.
         let shown: HashSet<TileKey> = self.textures.iter().filter(|(_, t)| t.used >= self.prev_walk_tick).map(|(key, _)| *key).collect();
-        trim_lru(&mut self.textures, &shown, self.short.budget(GPU_RETAINED_BYTES), |entry| entry.used, |_| false);
-        trim_lru(&mut self.prepared, &shown, self.short.budget(RETAINED_PREPARED_BYTES), |entry| entry.used, |_| false);
+        trim_lru(&mut self.textures, self.short.budget(GPU_RETAINED_BYTES), |entry| entry.used, |key| shown.contains(key));
         if left_residency || !was_short {
             // (All of them at once, so their pages empty; a merge uploads again what it reads.)
-            self.sources.retain(|_, source| !matches!(source.pixels, SourcePixels::Slot(_)));
+            self.sources.retain(|_, source| !matches!(source.pixels, SourceRef::Slot(_)));
         } else {
             self.trim_sources(stack);
         }
         let freed = self.gpu.as_mut().map_or(0, |gpu| gpu.release_empty_pages());
-        let dropped = held != (self.textures.len(), self.sources.len(), self.prepared.len());
+        let dropped = held != (self.textures.len(), self.sources.len());
         if dropped {
             self.signature = None; // (the next pass looks at every tile it wants again)
         }

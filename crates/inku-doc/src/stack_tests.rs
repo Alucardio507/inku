@@ -1,4 +1,4 @@
-//! Tests of whole layer stacks: merging, opacity, compositing, damage, snapshots and the round
+//! Tests of whole layer stacks: merging, opacity, compositing, snapshots and the round
 //! trip through the data a file holds.
 
 use super::*;
@@ -142,23 +142,6 @@ fn tile_parallel_composite_matches_pixel_reference() {
 }
 
 #[test]
-fn tile_damage_is_consumed_by_renderer_and_republished_for_undo() {
-    let mut stack = LayerStack::new(64, 64);
-    stack.begin_stroke();
-    stack.fill_rect(IRect { x0: 4, y0: 5, x1: 12, y1: 13 }, INK);
-    assert!(stack.end_stroke());
-
-    let dirty = stack.tile_render_data(0, 0, 0).expect("painted tile").damage;
-    assert!(dirty.x1 > dirty.x0 && dirty.y1 > dirty.y0);
-    let _prepared = stack.take_tile_render_data(0, 0, 0).expect("renderer source");
-    assert_eq!(stack.tile_render_data(0, 0, 0).expect("tile remains").damage, IRect::EMPTY);
-
-    assert!(stack.undo());
-    let undone = stack.tile_render_data(0, 0, 0).expect("undo leaves tile allocated").damage;
-    assert!(undone.x1 > undone.x0 && undone.y1 > undone.y0);
-}
-
-#[test]
 fn shared_snapshot_is_immutable_and_copy_on_write_after_capture() {
     let mut stack = LayerStack::new(32, 32);
     stack.begin_stroke();
@@ -167,7 +150,7 @@ fn shared_snapshot_is_immutable_and_copy_on_write_after_capture() {
 
     let before_state = stack.state_id();
     let before_stamp = stack.composite_stamp();
-    let before_tile = stack.tile_render_data(0, 0, 0).expect("painted tile");
+    let before_tile = stack.tile_render_metadata(0, 0, 0).expect("painted tile");
     let before_revision = before_tile.revision;
     let snapshot = stack.snapshot_shared();
     assert_eq!(snapshot.state_id(), before_state);
@@ -183,7 +166,7 @@ fn shared_snapshot_is_immutable_and_copy_on_write_after_capture() {
     stack.begin_stroke();
     stack.fill_rect(IRect { x0: 8, y0: 8, x1: 12, y1: 12 }, 0x0202_0202);
     assert!(stack.end_stroke());
-    let after_tile = stack.tile_render_data(0, 0, 0).expect("still-painted tile");
+    let after_tile = stack.tile_render_metadata(0, 0, 0).expect("still-painted tile");
     assert_ne!(after_tile.revision, before_revision);
     assert!(!std::sync::Arc::ptr_eq(
         &shared_pixels,
@@ -207,11 +190,11 @@ fn tile_revisions_change_on_write_but_layer_ids_survive_reordering() {
     stack.fill_rect(IRect { x0: 1, y0: 1, x1: 2, y1: 2 }, INK);
     assert!(stack.end_stroke());
     let layer_id = stack.layers()[0].id;
-    let revision = stack.tile_render_data(0, 0, 0).unwrap().revision;
+    let revision = stack.tile_render_metadata(0, 0, 0).unwrap().revision;
     stack.begin_stroke();
     stack.fill_rect(IRect { x0: 3, y0: 3, x1: 4, y1: 4 }, INK);
     assert!(stack.end_stroke());
-    assert_ne!(stack.tile_render_data(0, 0, 0).unwrap().revision, revision);
+    assert_ne!(stack.tile_render_metadata(0, 0, 0).unwrap().revision, revision);
     assert_eq!(stack.layer_ids(), vec![layer_id]);
 }
 

@@ -36,7 +36,7 @@ use std::path::PathBuf;
 fn main() -> glib::ExitCode {
     inku_ui::pacing::prepare(false); // (first: it sets GDK_DEBUG, before any thread or GTK exists)
     inku_ui::start::start(format!("references window {}", env!("CARGO_PKG_VERSION")));
-    inku_gpu::on_ready(inku_mip::warm_up);
+    inku_gpu::on_ready(|ctx| drop(inku_mip::kernels(ctx)));
     inku_gpu::initialize_async();
     let folder = std::env::args_os().nth(1).map(PathBuf::from);
     let app = gtk::Application::builder().application_id("dev.barebones.inku.references").flags(gio::ApplicationFlags::NON_UNIQUE).build();

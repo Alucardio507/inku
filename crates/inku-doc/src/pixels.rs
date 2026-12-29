@@ -163,7 +163,7 @@ impl Doc {
     }
 
     /// Every pixel drawn becomes `map` of it, as one undoable edit. Returns whether anything
-    /// changed. `tile_for_write` only does the bookkeeping (damage, revision, history; the undo
+    /// changed. `tile_for_write` only does the bookkeeping (revision, history; the undo
     /// keeps the tile's own pixels), and the pixels are worked out on all cores, a tile each,
     /// each copied there first (`make_mut`). (Serially, a 16k layer took over a second.) The
     /// tiles' new revisions say they are a map of the old ones (`RenderMeta::from`).
@@ -197,62 +197,6 @@ impl Doc {
             entry.map = Some(MapStep { forth: map, back });
         }
         changed
-    }
-
-    /// Every pixel of the layer, premultiplied, `w * h` of them in row order (what an effect
-    /// works on). Built on all cores, a band of rows per tile row; blank tiles cost nothing.
-    pub fn read_pixels(&self) -> (usize, usize, Vec<u32>) {
-        let (w, h) = (self.w as usize, self.h as usize);
-        let mut out = vec![0u32; w * h];
-        let (tw, cw, ch) = (self.tw, self.w, self.h);
-        let tiles: Vec<Option<&[u32]>> = self.tiles.iter().map(|t| t.as_ref().map(|t| t.pix.as_slice())).collect();
-        let mut bands: Vec<(i32, &mut [u32])> =
-            out.chunks_mut(TILE as usize * w).enumerate().map(|(i, c)| (i as i32, c)).collect();
-        par_each(&mut bands, |(ty, band)| {
-            let rows = TILE.min(ch - *ty * TILE) as usize;
-            for tx in 0..tw {
-                let Some(p) = tiles[(*ty * tw + tx) as usize] else { continue };
-                let x0 = (tx * TILE) as usize;
-                let cols = TILE.min(cw - tx * TILE) as usize;
-                for ly in 0..rows {
-                    let from = ly * TILE as usize;
-                    band[ly * w + x0..ly * w + x0 + cols].copy_from_slice(&p[from..from + cols]);
-                }
-            }
-        });
-        (w, h, out)
-    }
-
-    /// Replaces the layer's pixels with `px` (premultiplied, `w * h`, row order) as an OPEN
-    /// stroke: it can be thrown away with `abort_stroke` (nothing happened, no history) or kept
-    /// with `end_stroke` (one undo step). This is what an effect's preview is. Only what really
-    /// differs is written, and only inside the selection when there is one. False if `px` is the
-    /// wrong size.
-    pub fn write_pixels_open(&mut self, px: &[u32]) -> bool {
-        let (w, h) = (self.w as usize, self.h as usize);
-        if px.len() != w * h {
-            return false;
-        }
-        self.begin_stroke();
-        for y in 0..h {
-            let ty = y as i32 / TILE;
-            for tx in 0..self.tw {
-                let x0 = (tx * TILE) as usize;
-                let x1 = (x0 + TILE as usize).min(w);
-                let new = &px[y * w + x0..y * w + x1];
-                let same = match &self.tiles[(ty * self.tw + tx) as usize] {
-                    Some(t) => {
-                        let base = ((y as i32 - ty * TILE) * TILE) as usize;
-                        t.pix[base..base + new.len()] == *new
-                    }
-                    None => new.iter().all(|&v| v == 0),
-                };
-                if !same {
-                    self.write_row(y as i32, x0 as i32, new);
-                }
-            }
-        }
-        true
     }
 
     /// For a resize to `w` x `h` at (`x0`, `y0`): per side (left, top, right, bottom) that grows,
@@ -363,7 +307,7 @@ impl Doc {
         for (slot, tile) in doc.tiles.iter_mut().zip(&self.tiles) {
             *slot = tile.as_ref().map(|t| Box::new(Tile { pix: t.pix.clone(), backup: Backup::None, touch: IRect::EMPTY }));
         }
-        doc.render = self.render.iter().map(|m| RenderMeta { revision: m.revision, damage: IRect::EMPTY, own: m.own, from: m.from }).collect();
+        doc.render = self.render.iter().map(|m| RenderMeta { revision: m.revision, own: m.own, from: m.from }).collect();
         doc
     }
 }

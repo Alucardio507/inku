@@ -128,10 +128,9 @@ impl Run {
         }
         self.effect_job = None;
         self.effect_ready = None;
-        self.effect_input = None;
         self.effect_next_at = None;
-        if let Some((id, _)) = self.effect.take() {
-            canvas.effect_finish(id, false);
+        if std::mem::take(&mut self.effect) {
+            canvas.effect_finish(false);
         }
         // (As the effect bar's teardown does.)
         inku_fx::gpu_fx::release_staging();
@@ -284,7 +283,7 @@ impl Run {
         let gpu_exec_n = after.gpu_exec_count - before.gpu_exec_count;
         let _ = writeln!(
             self.report,
-            "  holes: {} frames had visible tiles with nothing to show ({} tiles); {} frames fell back to the CPU picture\n  GPU strokes verified: {} resident tiles, {} pixels differ from the document; frames verified: {} tiles, {} wrong\n  gpu: {} submits, wait {:.1} ms, exec {:.1} ms over {} timed submits, readback {:.1} MB, tile uploads {} ({:.1} MB); mips {} tiles ({} on the CPU) in {:.1} ms; textures {} ({:.1} MB); canvas composites {} (wait avg {:.2} ms)",
+            "  holes: {} frames had visible tiles with nothing to show ({} tiles); {} frames fell back to the CPU picture\n  GPU strokes verified: {} resident tiles, {} pixels differ from the document; frames verified: {} tiles, {} wrong\n  gpu: {} submits, wait {:.1} ms, exec {:.1} ms over {} timed submits, readback {:.1} MB, tile uploads {} ({:.1} MB); mips {} tiles in {:.1} ms; textures {} ({:.1} MB); canvas composites {} (wait avg {:.2} ms)",
             holes.0,
             holes.1,
             holes.2,
@@ -300,7 +299,6 @@ impl Run {
             after.gpu_tile_uploads - before.gpu_tile_uploads,
             mb(after.gpu_upload_bytes - before.gpu_upload_bytes),
             after.mip_tiles - before.mip_tiles,
-            after.mip_cpu_tiles - before.mip_cpu_tiles,
             (after.mip_us - before.mip_us) as f64 / 1000.0,
             after.tex_uploads - before.tex_uploads,
             mb(after.tex_bytes - before.tex_bytes),
@@ -317,8 +315,9 @@ impl Run {
         let (rss, vram_now) = (inku_diag::perf::rss_bytes(), inku_diag::perf::process_vram_bytes());
         let _ = writeln!(
             self.report,
-            "  memory: process {}; VRAM peak {} (now {}); {}",
+            "  memory: process {} (heap {}); VRAM peak {} (now {}); {}",
             rss.map_or("?".into(), inku_diag::perf::format_bytes),
+            inku_diag::perf::heap_bytes().map_or("?".into(), |(used, free)| format!("{} in use, {} free", inku_diag::perf::format_bytes(used), inku_diag::perf::format_bytes(free))),
             s.vram_peak.map_or("?".into(), inku_diag::perf::format_bytes),
             vram_now.map_or("?".into(), inku_diag::perf::format_bytes),
             canvas.bench_memory()
@@ -350,7 +349,7 @@ impl Run {
             res.add(name, run, &format!("worst{}_ms", i + 1), f.frame as f64);
             res.add(name, run, &format!("worst{}_at_s", i + 1), f.t as f64);
         }
-        let counters: [(&str, f64); 23] = [
+        let counters: [(&str, f64); 22] = [
             ("holes_frames", holes.0 as f64),
             ("holes_tiles", holes.1 as f64),
             ("cpu_pictures", holes.2 as f64),
@@ -366,7 +365,6 @@ impl Run {
             ("tile_uploads", (after.gpu_tile_uploads - before.gpu_tile_uploads) as f64),
             ("upload_total_mb", mb(after.gpu_upload_bytes - before.gpu_upload_bytes)),
             ("mip_tiles", (after.mip_tiles - before.mip_tiles) as f64),
-            ("mip_cpu_tiles", (after.mip_cpu_tiles - before.mip_cpu_tiles) as f64),
             ("mip_total_ms", (after.mip_us - before.mip_us) as f64 / 1000.0),
             ("tex_uploads", (after.tex_uploads - before.tex_uploads) as f64),
             ("tex_total_mb", mb(after.tex_bytes - before.tex_bytes)),

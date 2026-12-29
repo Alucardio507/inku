@@ -594,9 +594,10 @@ mod tests {
         dot(&mut stack, 0, 0);
         dot(&mut stack, 2, 6);
         for i in [0, 2] {
-            let (_, _, mut px) = stack.layers[i].doc.read_pixels();
+            let base = stack.layer_preview_base(i).unwrap();
+            let mut px = stack.layers[i].doc.read_pixels().2;
             px.iter_mut().for_each(|p| *p = if *p == 0 { INK } else { 0 });
-            assert!(stack.preview_layer_pixels(i, &px));
+            assert!(stack.preview_layer(i, &base, base.prepare(&px).unwrap()));
         }
         assert!(stack.finish_layer_previews(&[0, 2], true));
         assert_eq!((stack.layers[0].doc.pixel_at(0, 0), stack.layers[2].doc.pixel_at(0, 0)), (0, INK));

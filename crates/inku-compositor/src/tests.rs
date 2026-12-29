@@ -132,62 +132,38 @@ fn undo_ripple_flashes_what_changed() {
     assert!(alpha(1, 1) < alpha(32, 32) / 2, "fainter far away: {} vs {}", alpha(1, 1), alpha(32, 32));
 }
 
-/// Mips reduced straight into the atlas are the very texels the read-back GPU path makes.
-#[test]
-fn atlas_mips_match_the_read_back_gpu_filter() {
-    let Some((mut canvas, _gtk)) = test_canvas() else { return };
-    if !canvas.can_reduce(true) {
-        inku_diag::skip_test("no atlas mip pass");
-        return;
-    }
-    let side = inku_doc::BUF as usize;
-    // A busy, premultiplied test picture.
-    let tile: Vec<u32> = (0..side * side)
+/// A busy, premultiplied picture: a wrong offset shows in every texel, alpha over its whole range.
+fn busy_picture() -> Vec<u32> {
+    let side = inku_doc::BUF as u32;
+    (0..side * side)
         .map(|i| {
-            let (x, y) = ((i % side) as u32, (i / side) as u32);
-            let a = ((x * 7 + y * 3) % 256) as u8;
-            let c = |k: u32| (((x ^ y) * k) % 256) as u8;
+            let (x, y) = (i % side, i / side);
+            let a = ((x * 13 + y * 7) % 256) as u8;
+            let c = |k: u32| (((x * k) ^ (y * (k + 2))) % 256) as u8;
             u32::from_ne_bytes([c(5).min(a), c(11).min(a), c(17).min(a), a])
         })
-        .collect();
-    for factor in [2u32, 4, 16] {
-        let expected = inku_mip::lanczos3_downsample_tiles(&[inku_mip::TileSource::Pixels(&tile[..])], factor)
-            .expect("read-back path")
-            .remove(0);
-        // From uploaded pixels, and from a resident full-resolution copy: the same texels.
-        let resident = canvas.alloc(0).unwrap();
-        canvas.upload(&resident, inku_doc::as_bytes(&tile), None);
-        let from_resident = canvas.alloc(factor.trailing_zeros() as u8).unwrap();
-        assert!(canvas.reduce_resident(std::slice::from_ref(&from_resident), std::slice::from_ref(&resident), factor, true));
-        let slot = canvas.alloc(factor.trailing_zeros() as u8).unwrap();
-        assert!(canvas.reduce_into(std::slice::from_ref(&slot), &[inku_mip::TileSource::Pixels(&tile[..])], factor, true));
-        let dst = side / factor as usize;
-        let edge = dst as f32;
-        let frame = Frame {
-            layers: vec![(1.0, vec![(slot.clone(), [0.0, 0.0, edge, edge], [0.0, 0.0, edge, edge], None)])],
-            space: None,
-            float: None,
-            finish: None,
-        };
-        let view = FrameView { size: (edge, edge), scale: 1.0, turn: (1.0, 0.0), flip: (1.0, 1.0), linear: false };
-        canvas.render(view, &frame).expect("composite");
-        let index = canvas.targets.iter().enumerate().max_by_key(|(_, t)| t.age).unwrap().0;
-        let got = canvas.read_target(index);
-        let want: Vec<u8> = expected.iter().flat_map(|p| p.to_ne_bytes()).collect();
-        assert_eq!(got.len(), want.len());
-        let differing = got.iter().zip(&want).filter(|(a, b)| a != b).count();
-        assert_eq!(differing, 0, "factor {factor}: {differing} bytes differ");
-        let frame = Frame {
-            layers: vec![(1.0, vec![(from_resident.clone(), [0.0, 0.0, edge, edge], [0.0, 0.0, edge, edge], None)])],
-            space: None,
-            float: None,
-            finish: None,
-        };
-        canvas.render(view, &frame).expect("composite");
-        let index = canvas.targets.iter().enumerate().max_by_key(|(_, t)| t.age).unwrap().0;
-        let got = canvas.read_target(index);
-        let differing = got.iter().zip(&want).filter(|(a, b)| a != b).count();
-        assert_eq!(differing, 0, "factor {factor}, from the resident copy: {differing} bytes differ");
+        .collect()
+}
+
+/// Reduced pictures match the CPU reference (`inku_mip::cpu::downsample_tile`): hard ones (each
+/// texel a copy of a source texel) exactly, Lanczos3 within a level of rounding.
+#[test]
+fn reduced_pictures_match_the_cpu_reference() {
+    let Some((mut canvas, _gtk)) = test_canvas() else { return };
+    let picture = busy_picture();
+    let full = canvas.alloc(0).unwrap();
+    canvas.upload(&full, inku_doc::as_bytes(&picture));
+    for (smooth, tolerance) in [(false, 0), (true, 1)] {
+        for factor in [2u32, 4, 8, 16] {
+            let want = inku_mip::cpu::downsample_tile(&picture, inku_doc::BUF as usize, factor as usize, smooth);
+            let slot = canvas.alloc(factor.trailing_zeros() as u8).unwrap();
+            assert!(canvas.reduce_resident(std::slice::from_ref(&slot), std::slice::from_ref(&full), factor, smooth));
+            let got = canvas.read_slot(&slot).expect("read back");
+            let want = inku_doc::as_bytes(&want);
+            assert_eq!(got.len(), want.len());
+            let worst = got.iter().zip(want).map(|(g, w)| g.abs_diff(*w)).max().unwrap();
+            assert!(worst <= tolerance, "1/{factor}, smooth {smooth}: {worst} levels off the CPU's");
+        }
     }
 }
 
@@ -212,7 +188,7 @@ fn empty_pages_are_released_and_made_again() {
     let page = canvas.page_layers as usize;
     let mut slots: Vec<_> = (0..page * 3).map(|_| canvas.alloc_source().unwrap()).collect();
     let kept = slots.pop().unwrap();
-    canvas.upload(&kept, &bytes(77), None);
+    canvas.upload(&kept, &bytes(77));
     let full = canvas.memory_bytes();
     assert_eq!(canvas.release_empty_pages(), 0, "every page is in use");
     slots.clear();
@@ -223,7 +199,7 @@ fn empty_pages_are_released_and_made_again() {
     let again: Vec<_> = (0..page * 2).map(|_| canvas.alloc_source().unwrap()).collect();
     assert_eq!(canvas.memory_bytes(), full, "the places are used again");
     assert!(again.iter().all(|s| (s.page, s.layer) != (kept.page, kept.layer)));
-    canvas.upload(&again[0], &bytes(5), None);
+    canvas.upload(&again[0], &bytes(5));
     assert!(canvas.read_slot(&again[0]).unwrap() == bytes(5));
     assert!(canvas.read_slot(&kept).unwrap() == bytes(77));
     drop((again, kept));
@@ -241,7 +217,7 @@ fn released_pages_leave_the_card() {
     let Some(before) = own() else { return };
     let pages = (2 << 30) / (canvas.page_layers as u64 * source_texel_bytes());
     let slots: Vec<_> = (0..pages * canvas.page_layers as u64).map(|_| canvas.alloc_source().unwrap()).collect();
-    canvas.upload(&slots[0], &vec![9; source_texel_bytes() as usize], None);
+    canvas.upload(&slots[0], &vec![9; source_texel_bytes() as usize]);
     canvas.read_slot(&slots[0]);
     let full = own().unwrap();
     drop(slots);
@@ -250,128 +226,6 @@ fn released_pages_leave_the_card() {
     let after = own().unwrap();
     eprintln!("this process's video memory: {before} MiB, {full} MiB with the pages, {after} MiB released");
     assert!(full > before + 1500 && after < before + 400);
-}
-
-/// Hard mips on the GPU (the centre sample, uploaded pictures, document windows and resident
-/// copies alike) are bit-identical to the CPU reference (`inku_mip::cpu::downsample_tile`).
-/// Tolerance: zero; nothing is filtered, every texel is a copy of one source texel.
-#[test]
-fn hard_atlas_mips_match_the_cpu_centre_sample() {
-    let Some((mut canvas, _gtk)) = test_canvas() else { return };
-    if !canvas.can_reduce(false) {
-        inku_diag::skip_test("no nearest atlas mip pass");
-        return;
-    }
-    // Every texel different (a wrong offset shows), alpha over its whole range, premultiplied.
-    let (w, h) = (900, 700);
-    let rgba: Vec<u8> = (0..w * h)
-        .flat_map(|i| {
-            let (x, y) = ((i % w) as u32, (i / w) as u32);
-            let a = ((x * 13 + y * 7) % 256) as u8;
-            let c = |k: u32| (((x * k) ^ (y * (k + 2))) % 256) as u8;
-            [c(5).min(a), c(11).min(a), c(17).min(a), a]
-        })
-        .collect();
-    let stack = inku_doc::LayerStack::from_data(inku_doc::StackData {
-        w,
-        h,
-        layers: vec![inku_doc::LayerData {
-            name: "test".into(),
-            visible: true,
-            locked: false,
-            opacity: 1.0,
-            pixels: inku_doc::data_from_pixels(w, h, 4, &rgba),
-        }],
-        active: 0,
-    });
-    let side = inku_doc::BUF as usize;
-    let window = stack.tile_render_data(0, 1, 1).expect("a picture").pixels;
-    let picture = window.to_vec();
-    let resident = canvas.alloc(0).unwrap();
-    canvas.upload(&resident, inku_doc::as_bytes(&picture), None);
-    for factor in [2u32, 4, 8, 16] {
-        let want: Vec<u8> = inku_mip::cpu::downsample_tile(&picture, side, factor as usize, false)
-            .iter()
-            .flat_map(|p| p.to_ne_bytes())
-            .collect();
-        let exp = factor.trailing_zeros() as u8;
-        let (a, b, c) = (canvas.alloc(exp).unwrap(), canvas.alloc(exp).unwrap(), canvas.alloc(exp).unwrap());
-        assert!(canvas.reduce_into(std::slice::from_ref(&a), &[inku_mip::TileSource::Pixels(&picture)], factor, false));
-        assert!(canvas.reduce_into(std::slice::from_ref(&b), &[inku_mip::TileSource::Window(&window)], factor, false));
-        assert!(canvas.reduce_resident(std::slice::from_ref(&c), std::slice::from_ref(&resident), factor, false));
-        for (name, slot) in [("uploaded picture", &a), ("document window", &b), ("resident copy", &c)] {
-            let got = canvas.read_slot(slot).expect("read back");
-            assert_eq!(got.len(), want.len());
-            let differing = got.iter().zip(&want).filter(|(g, w)| g != w).count();
-            assert_eq!(differing, 0, "1/{factor} from the {name}: {differing} bytes differ from the CPU");
-        }
-    }
-}
-
-/// A tile picture put together from the document's tiles (`upload_window`: whole, a big
-/// region straight in wgpu's upload memory, a small one through the staging batch; and the
-/// atlas mip pass fed from the window) gives exactly the texels of the ready-made picture.
-#[test]
-fn window_uploads_match_the_assembled_picture() {
-    let Some((mut canvas, _gtk)) = test_canvas() else { return };
-    // Busy pixels with gaps: some neighbours of the tiles below are missing.
-    let (w, h) = (900, 700);
-    let rgba: Vec<u8> = (0..w * h)
-        .flat_map(|i| {
-            let (x, y) = ((i % w) as u32, (i / w) as u32);
-            let gap = (300..560).contains(&x) && y < 250;
-            let a = if gap { 0 } else { ((x * 13 + y * 7) % 251) as u8 };
-            [(x * 5 % 256) as u8, (y * 3 % 256) as u8, ((x ^ y) % 256) as u8, a]
-        })
-        .collect();
-    let stack = inku_doc::LayerStack::from_data(inku_doc::StackData {
-        w,
-        h,
-        layers: vec![inku_doc::LayerData {
-            name: "test".into(),
-            visible: true,
-            locked: false,
-            opacity: 1.0,
-            pixels: inku_doc::data_from_pixels(w, h, 4, &rgba),
-        }],
-        active: 0,
-    });
-    for (tx, ty) in [(1, 1), (2, 0), (1, 0)] {
-        let window = stack.tile_render_data(0, tx, ty).expect("a picture").pixels;
-        let picture = window.to_vec();
-        let regions = [None, Some((10, 20, 300, 200)), Some((70, 3, 9, 5))];
-        let reference = canvas.alloc(0).unwrap();
-        canvas.upload(&reference, inku_doc::as_bytes(&picture), None);
-        let want = canvas.read_slot(&reference).expect("read back");
-        for region in regions {
-            let slot = canvas.alloc(0).unwrap();
-            // Start from the picture with one region wrong, then upload just that region.
-            let mut stale = picture.clone();
-            if let Some((x, y, rw, rh)) = region {
-                for yy in y..y + rh {
-                    for xx in x..x + rw {
-                        stale[(yy * inku_doc::BUF + xx) as usize] = 0xdead_beef;
-                    }
-                }
-                canvas.upload(&slot, inku_doc::as_bytes(&stale), None);
-            }
-            canvas.upload_window(&slot, &window, region);
-            let got = canvas.read_slot(&slot).expect("read back");
-            assert!(got == want, "tile {tx},{ty} region {region:?} differs");
-        }
-        if canvas.can_reduce(true) {
-            for factor in [2u32, 8] {
-                let exp = factor.trailing_zeros() as u8;
-                let (a, b) = (canvas.alloc(exp).unwrap(), canvas.alloc(exp).unwrap());
-                assert!(canvas.reduce_into(std::slice::from_ref(&a), &[inku_mip::TileSource::Pixels(&picture)], factor, true));
-                assert!(canvas.reduce_into(std::slice::from_ref(&b), &[inku_mip::TileSource::Window(&window)], factor, true));
-                assert!(canvas.read_slot(&a) == canvas.read_slot(&b), "tile {tx},{ty} mip 1/{factor} differs");
-            }
-            let read_back = inku_mip::lanczos3_downsample_tiles(&[inku_mip::TileSource::Window(&window)], 4);
-            let expected = inku_mip::lanczos3_downsample_tiles(&[inku_mip::TileSource::Pixels(&picture)], 4);
-            assert!(read_back == expected, "tile {tx},{ty}: read-back mips differ");
-        }
-    }
 }
 
 /// The floating picture is full strength inside the canvas and faded outside it; tiles in
@@ -385,7 +239,7 @@ fn floating_picture_and_rolled_tiles() {
         .flat_map(|i| if i % side < side / 2 { [255, 0, 0, 255] } else { [0, 0, 255, 255] })
         .collect();
     let slot = canvas.alloc(0).unwrap();
-    canvas.upload(&slot, &tile, None);
+    canvas.upload(&slot, &tile);
     let s = side as f32;
     // Canvas space = the tile's own pixels; screen = turned a quarter clockwise, then moved
     // right by the tile's height: canvas (x, y) -> screen (s - y, x).
@@ -450,7 +304,7 @@ fn zoomed_out_tiles_follow_the_footprint_filter() {
     };
     let tile: Vec<u8> = (0..side * side).flat_map(|i| { let v = column(i % side); [v, v, v, 255] }).collect();
     let slot = canvas.alloc(0).unwrap();
-    canvas.upload(&slot, &tile, None);
+    canvas.upload(&slot, &tile);
     let catmull_rom = |v: f64| {
         let x = v.abs();
         if x < 1.0 { (1.5 * x - 2.5) * x * x + 1.0 } else if x < 2.0 { ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0 } else { 0.0 }
@@ -493,9 +347,11 @@ fn a_level_switch_after_the_fade_changes_nothing() {
             u32::from_ne_bytes([v, v / 2, 255 - v, 255])
         })
         .collect();
+    let full = canvas.alloc(0).unwrap();
+    canvas.upload(&full, inku_doc::as_bytes(&tile));
     let mut level = |factor: u32| {
         let slot = canvas.alloc(factor.trailing_zeros() as u8).unwrap();
-        assert!(canvas.reduce_into(std::slice::from_ref(&slot), &[inku_mip::TileSource::Pixels(&tile[..])], factor, true));
+        assert!(canvas.reduce_resident(std::slice::from_ref(&slot), std::slice::from_ref(&full), factor, true));
         slot
     };
     let (fine, coarse) = (level(2), level(4));
@@ -522,7 +378,7 @@ fn a_level_switch_after_the_fade_changes_nothing() {
     assert!(between && half != alone);
 }
 
-/// A slot with a staged (not yet sent) upload is not handed to another tile when its own
+/// A slot with an upload not yet sent is not handed to another tile when its own
 /// tile lets go of it: the late copy must never land on someone else's picture.
 #[test]
 fn a_pending_upload_keeps_its_slot_from_being_reused() {
@@ -531,13 +387,13 @@ fn a_pending_upload_keeps_its_slot_from_being_reused() {
     let red: Vec<u8> = (0..side * side).flat_map(|_| [255u8, 0, 0, 255]).collect();
     let blue: Vec<u8> = (0..side * side).flat_map(|_| [0u8, 0, 255, 255]).collect();
     let a = canvas.alloc(0).unwrap();
-    // A small patch (staged), then tile A is evicted before anything is flushed.
-    canvas.upload(&a, &red, Some((10, 10, 8, 8)));
+    // Uploaded, then tile A is evicted before anything is flushed.
+    canvas.upload(&a, &red);
     let a_place = (a.page, a.layer);
     drop(a);
     let b = canvas.alloc(0).unwrap();
-    assert_ne!((b.page, b.layer), a_place, "a slot with a staged copy was reused");
-    canvas.upload(&b, &blue, None);
+    assert_ne!((b.page, b.layer), a_place, "a slot with an upload waiting was reused");
+    canvas.upload(&b, &blue);
     let s = side as f32;
     let frame = Frame { layers: vec![(1.0, vec![(b.clone(), [0.0, 0.0, s, s], [0.0, 0.0, s, s], None)])], space: None, float: None, finish: None };
     let view = FrameView { size: (s, s), scale: 1.0, turn: (1.0, 0.0), flip: (1.0, 1.0), linear: false };
@@ -556,7 +412,7 @@ fn finish_cuts_the_shape_and_fills_under_the_layers() {
     let Some((mut canvas, _gtk)) = test_canvas() else { return };
     let side = inku_doc::BUF as usize;
     let red = canvas.alloc(0).unwrap();
-    canvas.upload(&red, &(0..side * side).flat_map(|_| [200u8, 0, 0, 255]).collect::<Vec<u8>>(), None);
+    canvas.upload(&red, &(0..side * side).flat_map(|_| [200u8, 0, 0, 255]).collect::<Vec<u8>>());
     let quad = [0.0, 0.0, side as f32, side as f32];
     let fill = [0.2, 0.2, 0.2];
     let finish = |light: f32| Finish {
@@ -674,8 +530,8 @@ fn composite_matches_the_cpu_over_operator() {
     let solid = |rgba: [u8; 4]| -> Vec<u8> { (0..side * side).flat_map(|_| rgba).collect() };
     let bottom = canvas.alloc(0).unwrap();
     let top = canvas.alloc(0).unwrap();
-    canvas.upload(&bottom, &solid([200, 40, 20, 255]), None);
-    canvas.upload(&top, &solid([0, 60, 100, 128]), None); // premultiplied: half-transparent
+    canvas.upload(&bottom, &solid([200, 40, 20, 255]));
+    canvas.upload(&top, &solid([0, 60, 100, 128])); // premultiplied: half-transparent
     let quad = [0.0, 0.0, side as f32, side as f32];
     let clip = [10.0, 10.0, 50.0, 40.0];
     let frame = Frame {
@@ -715,7 +571,7 @@ fn frames_are_fenced_on_the_shared_image() {
     }
     let side = inku_doc::BUF as usize;
     let tile = canvas.alloc(0).unwrap();
-    canvas.upload(&tile, &(0..side * side).flat_map(|_| [10u8, 200, 30, 255]).collect::<Vec<u8>>(), None);
+    canvas.upload(&tile, &(0..side * side).flat_map(|_| [10u8, 200, 30, 255]).collect::<Vec<u8>>());
     let quad = [0.0, 0.0, 2048.0, 2048.0];
     let clip = [0.0, 0.0, 2048.0, 2048.0];
     for round in 0..3 {
@@ -841,7 +697,7 @@ fn layer_merge_matches_the_cpu_flattening() {
                 .map(|held| match held {
                     Held::Pixels(p) => {
                         let slot = canvas.alloc_source().unwrap();
-                        canvas.upload(&slot, inku_doc::as_bytes(p), None);
+                        canvas.upload(&slot, inku_doc::as_bytes(p));
                         Some(slot)
                     }
                     _ => None,
@@ -872,7 +728,7 @@ fn layer_merge_matches_the_cpu_flattening() {
         .iter()
         .map(|_| {
             let slot = canvas.alloc(0).unwrap();
-            canvas.upload(&slot, inku_doc::as_bytes(&junk), None);
+            canvas.upload(&slot, inku_doc::as_bytes(&junk));
             slot
         })
         .collect();
@@ -948,7 +804,7 @@ fn layer_merge_cost() {
     let sources: Vec<Rc<GpuSlot>> = (0..32)
         .map(|_| {
             let slot = canvas.alloc_source().unwrap();
-            canvas.upload(&slot, inku_doc::as_bytes(&picture), None);
+            canvas.upload(&slot, inku_doc::as_bytes(&picture));
             slot
         })
         .collect();
@@ -1066,7 +922,7 @@ fn a_layer_goes_flat_and_back() {
         .map(|t| {
             t.as_ref().map(|p| {
                 let slot = canvas.alloc_source().unwrap();
-                canvas.upload(&slot, inku_doc::as_bytes(p), None);
+                canvas.upload(&slot, inku_doc::as_bytes(p));
                 slot
             })
         })
@@ -1131,7 +987,7 @@ fn sources_are_mapped_in_place_like_the_document() {
         .iter()
         .map(|px| {
             let slot = canvas.alloc_source().unwrap();
-            canvas.upload(&slot, inku_doc::as_bytes(px), None);
+            canvas.upload(&slot, inku_doc::as_bytes(px));
             slot
         })
         .collect();

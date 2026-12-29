@@ -1,55 +1,28 @@
 //! The canvas mip filters: zoomed-out tiles reduced by a separable Lanczos3 filter (smooth) or by
-//! centre samples (hard). Here on the GPU, into plain buffers or straight into the GPU canvas's
-//! atlas pages; the kernels live on the shared device (`kernels`: an `inku_gpu::GpuContext::part`).
-//! `cpu` is the same filter on the CPU, their exact reference.
+//! centre samples (hard), on the GPU, from one of the GPU canvas's atlas pages into another. The
+//! kernels live on the shared device (`kernels`: an `inku_gpu::GpuContext::part`). `cpu` is the
+//! same filter on the CPU, their exact reference.
 
 pub mod cpu;
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use bytemuck::{Pod, Zeroable};
 
-use inku_gpu::{make_buffer, shared_context, GpuContext};
+use inku_gpu::{make_buffer, GpuContext};
 use inku_gpu::util::compute_pipeline;
 
-// Mip generation for zoomed-out canvas tiles. Every mip shader starts with `MIP_COMMON_WGSL`; the
-// Lanczos3 ones also with `LANCZOS_WGSL`, whose two separable passes keep the number of taps
-// linear in the source footprint instead of doing a large 2D convolution.
-const MIP_COMMON_WGSL: &str = include_str!("mip_common.wgsl");
-
-/// The Lanczos3 filter along one axis. Each shader using it defines `tap(tile, along, across)`:
-/// its source texel (0..255 floats) at `along` on the filtered axis (already clamped to the
-/// tile) and `across` on the other.
-const LANCZOS_WGSL: &str = include_str!("lanczos.wgsl");
-
-/// Horizontal pass: uploaded tile pictures to a float buffer of `dst_side x src_side` per tile.
-const MIP_HORIZONTAL_WGSL: &str = include_str!("mip_horizontal.wgsl");
-
-/// Vertical pass: the horizontal pass's buffer to packed premultiplied pixels (read back).
-const MIP_VERTICAL_WGSL: &str = include_str!("mip_vertical.wgsl");
-
-/// The vertical Lanczos3 pass for the GPU canvas: the same filter, but the reduced tile is
-/// written straight into its slot of a canvas atlas page (a 2D array texture) instead of a
-/// buffer that would have to be read back. Same rounding as `cpu::pack_premultiplied`, so the stored
-/// texels are bit-identical to the read-back path.
-const MIP_VERTICAL_ATLAS_WGSL: &str = include_str!("mip_vertical_atlas.wgsl");
-
-/// The horizontal Lanczos3 pass reading a full-resolution tile straight from a GPU canvas atlas
-/// page (the resident document copy) instead of an uploaded buffer: zoomed-out pictures of an
-/// edited tile are rebuilt entirely on the GPU. Texels are turned back into the exact 0..255
-/// integers the buffer path reads, so both paths filter the same numbers.
-const MIP_HORIZONTAL_FROM_ATLAS_WGSL: &str = include_str!("mip_horizontal_from_atlas.wgsl");
-
-/// Hard (nearest) mips for the GPU canvas: each reduced texel is the source's centre sample,
-/// `(x * factor + factor / 2, y * factor + factor / 2)`, as `cpu::downsample_tile` does on the
-/// CPU. Nothing is filtered, so the stored texels are bit-identical to the CPU reference. This
-/// variant reads uploaded tile pictures (the same source buffer layout as the Lanczos3 passes).
-const NEAREST_INTO_ATLAS_WGSL: &str = include_str!("nearest_into_atlas.wgsl");
-
-/// Hard mips reduced GPU to GPU: the centre sample of a resident full-resolution tile (an atlas
-/// level-0 page) stored into a slot of the reduced level. Texels go through the same exact
-/// 0..255 integers as `NEAREST_INTO_ATLAS_WGSL`.
-const NEAREST_ATLAS_TO_ATLAS_WGSL: &str = include_str!("nearest_atlas_to_atlas.wgsl");
+// Every mip shader starts with `COMMON`; the Lanczos3 ones also with `LANCZOS`, whose two separable
+// passes keep the number of taps linear in the source footprint. (It is the filter along one axis:
+// each shader using it defines `tap(tile, along, across)`, its source texel.)
+const COMMON: &str = include_str!("mip_common.wgsl");
+const LANCZOS: &str = include_str!("lanczos.wgsl");
+/// A full-resolution page to a float buffer of `dst_side x src_side` per tile.
+const HORIZONTAL: &str = include_str!("mip_horizontal.wgsl");
+/// That buffer into the reduced page, rounded as `cpu::pack_premultiplied` does.
+const VERTICAL: &str = include_str!("mip_vertical.wgsl");
+/// Each reduced texel is the source's centre sample, as `cpu::downsample_tile`: bit-identical.
+const NEAREST: &str = include_str!("mip_nearest.wgsl");
 
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -60,411 +33,52 @@ struct MipParams {
     tile_count: u32,
 }
 
-/// The view filter runs on the shared high-performance compute adapter whenever its pipelines exist.
-pub fn supports_lanczos3() -> bool {
-    shared_context().is_some_and(|context| kernels(&context).supports_lanczos3())
-}
-
-/// A full-resolution tile picture (BUF x BUF, premultiplied) on its way to the GPU: plain
-/// pixels, or a document tile window, whose bordered picture is then put together straight in
-/// the upload memory (the document keeps no bordered copy; see `doc::TileWindow`).
-#[derive(Clone, Copy)]
-pub enum TileSource<'a> {
-    Pixels(&'a [u32]),
-    Window(&'a inku_doc::TileWindow),
-}
-
-impl TileSource<'_> {
-    fn is_complete(&self) -> bool {
-        match self {
-            TileSource::Pixels(p) => p.len() == (inku_doc::BUF * inku_doc::BUF) as usize,
-            TileSource::Window(_) => true,
-        }
-    }
-
-    /// Write the picture into a queued buffer write of exactly its size.
-    pub(crate) fn write_to(&self, view: &mut wgpu::QueueWriteBufferView) {
-        match self {
-            TileSource::Pixels(p) => view.copy_from_slice(bytemuck::cast_slice(p)),
-            TileSource::Window(w) => {
-                let all = inku_core::raster::IRect { x0: 0, y0: 0, x1: inku_doc::BUF, y1: inku_doc::BUF };
-                w.runs(all, |at, run| match run {
-                    Ok(px) => view.slice(at * 4..(at + px.len()) * 4).copy_from_slice(bytemuck::cast_slice(px)),
-                    Err(n) => view.slice(at * 4..(at + n) * 4).fill(0),
-                });
-            }
-        }
-    }
-}
-
-/// Prepare mip tiles with the GPU Lanczos3 compute path, if the device and pipelines are ready.
-pub fn lanczos3_downsample_tiles(tiles: &[TileSource<'_>], factor: u32) -> Option<Vec<Vec<u32>>> {
-    let context = shared_context()?;
-    kernels(&context).lanczos3_downsample_tiles(&context, tiles, factor)
-}
-
-/// Scratch buffers and bindings of the GPU mip filter. Zooming asks for batches of 16 tiles many
-/// times a second; creating five buffers and two bind groups for each of them was pure churn.
-/// The scratch is rebuilt only when the geometry changes or a bigger batch is needed.
-struct MipScratch {
-    src_side: usize,
-    dst_side: usize,
-    /// Tiles the buffers can hold.
-    capacity: usize,
-    source: wgpu::Buffer,
-    reduced: wgpu::Buffer,
-    readback: wgpu::Buffer,
-    params: wgpu::Buffer,
-    horizontal_bindings: wgpu::BindGroup,
-    vertical_bindings: wgpu::BindGroup,
-}
-
-/// Buffers of `mip_atlas_to_atlas`.
-struct AtlasToAtlas {
+/// Buffers of `mip_atlas_to_atlas`, kept between calls.
+struct Scratch {
     horizontal: wgpu::Buffer,
     params: wgpu::Buffer,
     src_layers: wgpu::Buffer,
     dst_layers: wgpu::Buffer,
 }
 
-/// Buffers of the GPU canvas's direct mip path: tile sources, the horizontal intermediate, the
-/// parameters and the destination layer of each tile.
-struct AtlasScratch {
-    capacity: usize,
-    source: wgpu::Buffer,
-    horizontal: wgpu::Buffer,
-    params: wgpu::Buffer,
-    layers: wgpu::Buffer,
-    /// (None if the Lanczos3 passes are unavailable: only hard mips use the scratch then.)
-    horizontal_bindings: Option<wgpu::BindGroup>,
-}
-
-/// The mip filter kernels (each optional: a missing one sends that filter back to the CPU)
-/// and the scratch buffers kept between calls.
+/// The mip filter kernels.
 pub struct Pipelines {
-    /// Separable GPU Lanczos3 downsampler used by the canvas mip cache when available.
-    horizontal: Option<wgpu::ComputePipeline>,
-    vertical: Option<wgpu::ComputePipeline>,
-    /// The vertical pass writing into a GPU canvas atlas page (see `mip_into_atlas`).
-    vertical_atlas: Option<wgpu::ComputePipeline>,
-    /// The horizontal pass reading from an atlas page (see `mip_atlas_to_atlas`).
-    horizontal_atlas: Option<wgpu::ComputePipeline>,
-    /// Hard (centre-sample) mips written into an atlas page, from uploaded pictures and from
-    /// resident level-0 tiles (see `mip_into_atlas`, `mip_atlas_to_atlas`).
-    nearest_into_atlas: Option<wgpu::ComputePipeline>,
-    nearest_atlas_to_atlas: Option<wgpu::ComputePipeline>,
-    /// Buffers of `mip_into_atlas` (the UI thread's own, apart from the mip worker's).
-    atlas_scratch: Mutex<Option<AtlasScratch>>,
-    atlas_to_atlas_scratch: Mutex<Option<AtlasToAtlas>>,
-    /// Buffers of the Lanczos3 mip filter, kept from one call to the next (see `MipScratch`).
-    scratch: Mutex<Option<MipScratch>>,
+    horizontal: wgpu::ComputePipeline,
+    vertical: wgpu::ComputePipeline,
+    nearest: wgpu::ComputePipeline,
+    scratch: Mutex<Option<Scratch>>,
 }
 
-impl Pipelines {
-    pub(crate) fn new(device: &wgpu::Device) -> Self {
-        // A separate validation scope keeps a shader/compiler issue in the optional view filter
-        // from disabling the already-working GPU brush engine.
-        let mip_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let mip = |label: &str, main: &str| compute_pipeline(device, label, &[MIP_COMMON_WGSL, LANCZOS_WGSL, main].concat(), "main");
-        let mip_horizontal = mip("inku Lanczos3 mip horizontal pass", MIP_HORIZONTAL_WGSL);
-        let mip_vertical = mip("inku Lanczos3 mip vertical pass", MIP_VERTICAL_WGSL);
-        let mip_error = pollster::block_on(mip_scope.pop()).is_some();
-        let (mip_horizontal, mip_vertical) = if mip_error {
-            inku_diag::log::warn("GPU Lanczos3 view filter unavailable; using the matching CPU filter");
-            (None, None)
-        } else {
-            (Some(mip_horizontal), Some(mip_vertical))
-        };
-        // The atlas-writing variant is optional on top (the GPU canvas reduces edited tiles with it).
-        let atlas_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let mip_vertical_atlas = mip("inku Lanczos3 mip vertical-to-atlas pass", MIP_VERTICAL_ATLAS_WGSL);
-        let mip_horizontal_atlas = mip("inku Lanczos3 mip horizontal-from-atlas pass", MIP_HORIZONTAL_FROM_ATLAS_WGSL);
-        let atlas_ok = pollster::block_on(atlas_scope.pop()).is_none() && !mip_error;
-        let mip_vertical_atlas = atlas_ok.then_some(mip_vertical_atlas);
-        let mip_horizontal_atlas = atlas_ok.then_some(mip_horizontal_atlas);
-        // Hard mips into the atlas: independent of the Lanczos3 passes (a failure here only sends
-        // hard mips back to the CPU, as before).
-        let nearest_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let nearest = |label: &str, main: &str| compute_pipeline(device, label, &[MIP_COMMON_WGSL, main].concat(), "main");
-        let nearest_into_atlas = nearest("inku nearest mip into atlas", NEAREST_INTO_ATLAS_WGSL);
-        let nearest_atlas_to_atlas = nearest("inku nearest mip atlas-to-atlas", NEAREST_ATLAS_TO_ATLAS_WGSL);
-        let nearest_ok = pollster::block_on(nearest_scope.pop()).is_none();
-        if !nearest_ok {
-            inku_diag::log::warn("GPU nearest mip passes unavailable; hard mips stay on the CPU");
-        }
-        let nearest_into_atlas = nearest_ok.then_some(nearest_into_atlas);
-        let nearest_atlas_to_atlas = nearest_ok.then_some(nearest_atlas_to_atlas);
-        Self {
-            horizontal: mip_horizontal,
-            vertical: mip_vertical,
-            vertical_atlas: mip_vertical_atlas,
-            horizontal_atlas: mip_horizontal_atlas,
-            nearest_into_atlas,
-            nearest_atlas_to_atlas,
-            atlas_scratch: Mutex::new(None),
-            atlas_to_atlas_scratch: Mutex::new(None),
+/// This device's mip filters, built on first use: `gpu::on_ready` does so on the GPU init thread, so
+/// the first zoom out never waits for a shader compile. None if they do not validate.
+pub fn kernels(ctx: &GpuContext) -> Option<Arc<Pipelines>> {
+    ctx.part(|c| {
+        let scope = c.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let build = |label: &str, parts: &[&str]| compute_pipeline(&c.device, label, &parts.concat(), "main");
+        let pipelines = Pipelines {
+            horizontal: build("inku mip horizontal", &[COMMON, LANCZOS, HORIZONTAL]),
+            vertical: build("inku mip vertical", &[COMMON, LANCZOS, VERTICAL]),
+            nearest: build("inku mip nearest", &[COMMON, NEAREST]),
             scratch: Mutex::new(None),
+        };
+        match pollster::block_on(scope.pop()) {
+            None => Some(pipelines),
+            Some(error) => {
+                inku_diag::log::warn(format!("GPU mip filters unavailable ({error}): no GPU canvas"));
+                None
+            }
         }
-    }
-}
-
-/// Build the mip filters on the GPU init thread (`gpu::on_ready`), so the first zoom out never
-/// waits for a shader compile.
-pub fn warm_up(ctx: &GpuContext) {
-    kernels(ctx);
-}
-
-/// This device's mip filters (built by the warm-up or on first use; a filter that failed to
-/// validate is `None` inside, and `supports_*` says so).
-pub fn kernels(ctx: &GpuContext) -> std::sync::Arc<Pipelines> {
-    ctx.part(|c| Some(Pipelines::new(&c.device))).expect("the mip filters always build")
+    })
 }
 
 impl Pipelines {
-    /// Whether both passes of the canvas Lanczos3 filter were validated on this device.
-    pub fn supports_lanczos3(&self) -> bool {
-        self.horizontal.is_some() && self.vertical.is_some()
-    }
-
-    /// Downsample a batch of equally-sized tile buffers on the GPU. The two compute passes are
-    /// submitted together and copied back once per bounded batch; GDK then owns the resulting bytes.
-    pub fn lanczos3_downsample_tiles(&self, ctx: &GpuContext, tiles: &[TileSource<'_>], factor: u32) -> Option<Vec<Vec<u32>>> {
-        let horizontal = self.horizontal.as_ref()?;
-        let vertical = self.vertical.as_ref()?;
-        if tiles.is_empty() || factor <= 1 || factor > 16 || !factor.is_power_of_two() {
-            return None;
-        }
-        let src_side = inku_doc::BUF as usize;
-        if !src_side.is_multiple_of(factor as usize) {
-            return None;
-        }
-        let dst_side = src_side / factor as usize;
-        let source_pixels = src_side.checked_mul(src_side)?;
-        let output_pixels = dst_side.checked_mul(dst_side)?;
-        if source_pixels != (inku_doc::BUF * inku_doc::BUF) as usize || tiles.iter().any(|tile| !tile.is_complete()) {
-            return None;
-        }
-        let input_per_tile = source_pixels.checked_mul(4)? as u64;
-        let horizontal_per_tile = src_side.checked_mul(dst_side)?.checked_mul(16)? as u64;
-        let output_per_tile = output_pixels.checked_mul(4)? as u64;
-        let limits = ctx.device.limits();
-        let binding_limit = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
-        let largest_per_tile = input_per_tile.max(horizontal_per_tile).max(output_per_tile);
-        // Larger batches reduce map/readback synchronisations during wide zoomed-out views;
-        // the adapter's actual storage binding limit still caps memory on smaller GPUs.
-        let batch_size = ((binding_limit / largest_per_tile).min(32)) as usize;
-        if batch_size == 0 {
-            return None;
-        }
-
-        // Reuse the previous call's buffers when they fit (zooming repeats the same batch shape
-        // many times a second); otherwise build a set big enough for this call's largest batch.
-        let largest_batch = tiles.len().min(batch_size);
-        let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if !scratch.as_ref().is_some_and(|s| s.src_side == src_side && s.dst_side == dst_side && s.capacity >= largest_batch) {
-            let capacity = largest_batch.next_power_of_two().min(batch_size).max(largest_batch);
-            scratch = Some(self.new_mip_scratch(ctx, horizontal, vertical, src_side, dst_side, capacity, input_per_tile, horizontal_per_tile, output_per_tile));
-        }
-        let scratch = scratch?;
-
-        let mut results = Vec::with_capacity(tiles.len());
-        for batch in tiles.chunks(batch_size) {
-            let count = batch.len();
-            let output_bytes = output_per_tile.checked_mul(count as u64)?;
-            // Each tile goes straight to its slot: no intermediate concatenated copy.
-            for (index, tile) in batch.iter().enumerate() {
-                let mut view = ctx.queue.write_buffer_with(&scratch.source, index as u64 * input_per_tile, wgpu::BufferSize::new(input_per_tile)?)?;
-                tile.write_to(&mut view);
-            }
-            ctx.queue.write_buffer(&scratch.params, 0, bytemuck::bytes_of(&MipParams {
-                src_side: src_side as u32,
-                dst_side: dst_side as u32,
-                factor,
-                tile_count: count as u32,
-            }));
-
-            let mut encoder = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("inku Lanczos3 mip encoder"),
-            });
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("inku Lanczos3 horizontal pass"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(horizontal);
-                pass.set_bind_group(0, &scratch.horizontal_bindings, &[]);
-                pass.dispatch_workgroups((dst_side as u32).div_ceil(8), (src_side as u32).div_ceil(8), count as u32);
-            }
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("inku Lanczos3 vertical pass"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(vertical);
-                pass.set_bind_group(0, &scratch.vertical_bindings, &[]);
-                pass.dispatch_workgroups((dst_side as u32).div_ceil(8), (dst_side as u32).div_ceil(8), count as u32);
-            }
-            encoder.copy_buffer_to_buffer(&scratch.reduced, 0, &scratch.readback, 0, output_bytes);
-            ctx.submit_with("mip reduce (read back)", format!("{count} tiles, 1/{factor}"), [encoder.finish()]);
-
-            let slice = scratch.readback.slice(..output_bytes);
-            ctx.map(slice, wgpu::MapMode::Read)?;
-            let view = slice.get_mapped_range().ok()?;
-            let words: &[u32] = bytemuck::cast_slice(&view);
-            for tile in words.chunks_exact(output_pixels) {
-                results.push(tile.to_vec());
-            }
-            drop(view);
-            scratch.readback.unmap();
-        }
-        // Keep the bigger of this and any scratch another thread stored meanwhile.
-        let mut slot = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
-        if slot.as_ref().is_none_or(|other| other.capacity < scratch.capacity) {
-            *slot = Some(scratch);
-        }
-        Some(results)
-    }
-
-    /// Whether `mip_into_atlas` can run on this device for this filter (smooth = Lanczos3,
-    /// otherwise the hard centre sample).
-    pub fn supports_atlas_mips(&self, smooth: bool) -> bool {
-        if smooth {
-            self.horizontal.is_some() && self.vertical_atlas.is_some()
-        } else {
-            self.nearest_into_atlas.is_some()
-        }
-    }
-
-    /// Whether `mip_atlas_to_atlas` can run on this device for this filter.
-    pub fn supports_atlas_to_atlas(&self, smooth: bool) -> bool {
-        if smooth {
-            self.horizontal_atlas.is_some() && self.vertical_atlas.is_some()
-        } else {
-            self.nearest_atlas_to_atlas.is_some()
-        }
-    }
-
-    /// Reduce full-resolution tiles by `factor` (Lanczos3 if `smooth`, else the hard centre
-    /// sample) and write each result straight into layer `layers[i]` of `atlas` (a 2D array
-    /// texture with storage binding, side BUF / factor). Only queues the work: nothing is read
-    /// back and nothing waits, so a canvas frame submitted afterwards sees the new texels. False
-    /// if the device cannot do it (nothing was queued).
-    pub fn mip_into_atlas(&self, ctx: &GpuContext, tiles: &[TileSource<'_>], factor: u32, atlas: &wgpu::Texture, layers: &[u32], smooth: bool) -> bool {
-        if !self.supports_atlas_mips(smooth) {
-            return false;
-        }
-        let src_side = inku_doc::BUF as usize;
-        if tiles.is_empty() || tiles.len() != layers.len() || factor <= 1 || factor > 16 || !factor.is_power_of_two() {
-            return false;
-        }
-        let dst_side = src_side / factor as usize;
-        if tiles.iter().any(|tile| !tile.is_complete()) {
-            return false;
-        }
-        const BATCH: usize = 16;
-        let input_per_tile = (src_side * src_side * 4) as u64;
-        let horizontal_per_tile = (src_side * (src_side / 2) * 16) as u64; // the widest (factor 2) case
-        let mut guard = self.atlas_scratch.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.is_none() {
-            let source = make_buffer(&ctx.device, "inku atlas mip source", input_per_tile * BATCH as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
-            let horizontal_buf = make_buffer(&ctx.device, "inku atlas mip horizontal", horizontal_per_tile * BATCH as u64, wgpu::BufferUsages::STORAGE);
-            let params = make_buffer(&ctx.device, "inku atlas mip parameters", std::mem::size_of::<MipParams>() as u64, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
-            let layers_buf = make_buffer(&ctx.device, "inku atlas mip layers", 4 * BATCH as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
-            let horizontal_bindings = self.horizontal.as_ref().map(|horizontal| {
-                ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("inku atlas mip horizontal bindings"),
-                    layout: &horizontal.get_bind_group_layout(0),
-                    entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: source.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 1, resource: horizontal_buf.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 2, resource: params.as_entire_binding() },
-                    ],
-                })
-            });
-            *guard = Some(AtlasScratch { capacity: BATCH, source, horizontal: horizontal_buf, params, layers: layers_buf, horizontal_bindings });
-        }
-        let Some(scratch) = guard.as_ref() else { return false };
-        let atlas_view = atlas.create_view(&wgpu::TextureViewDescriptor {
-            label: Some("inku atlas page (storage)"),
-            dimension: Some(wgpu::TextureViewDimension::D2Array),
-            ..Default::default()
-        });
-        // Smooth: the horizontal pass into the scratch, then the vertical pass into the atlas.
-        // Hard: one pass, source buffer to atlas.
-        let (first, second) = if smooth {
-            let (Some(horizontal), Some(vertical), Some(horizontal_bindings)) =
-                (self.horizontal.as_ref(), self.vertical_atlas.as_ref(), scratch.horizontal_bindings.as_ref())
-            else {
-                return false;
-            };
-            let vertical_bindings = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("inku atlas mip vertical bindings"),
-                layout: &vertical.get_bind_group_layout(0),
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: scratch.horizontal.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&atlas_view) },
-                    wgpu::BindGroupEntry { binding: 2, resource: scratch.params.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: scratch.layers.as_entire_binding() },
-                ],
-            });
-            (Some((horizontal, horizontal_bindings.clone())), (vertical, vertical_bindings))
-        } else {
-            let Some(nearest) = self.nearest_into_atlas.as_ref() else { return false };
-            let bindings = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("inku atlas nearest mip bindings"),
-                layout: &nearest.get_bind_group_layout(0),
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: scratch.source.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&atlas_view) },
-                    wgpu::BindGroupEntry { binding: 2, resource: scratch.params.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: scratch.layers.as_entire_binding() },
-                ],
-            });
-            (None, (nearest, bindings))
-        };
-        let started = std::time::Instant::now();
-        for (batch, batch_layers) in tiles.chunks(scratch.capacity).zip(layers.chunks(scratch.capacity)) {
-            let count = batch.len();
-            for (index, tile) in batch.iter().enumerate() {
-                let Some(size) = wgpu::BufferSize::new(input_per_tile) else { return false };
-                let Some(mut view) = ctx.queue.write_buffer_with(&scratch.source, index as u64 * input_per_tile, size) else { return false };
-                tile.write_to(&mut view);
-            }
-            ctx.queue.write_buffer(&scratch.layers, 0, bytemuck::cast_slice(batch_layers));
-            ctx.queue.write_buffer(&scratch.params, 0, bytemuck::bytes_of(&MipParams {
-                src_side: src_side as u32,
-                dst_side: dst_side as u32,
-                factor,
-                tile_count: count as u32,
-            }));
-            let mut encoder = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku atlas mip encoder") });
-            if let Some((horizontal, horizontal_bindings)) = &first {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("inku atlas mip horizontal"), timestamp_writes: None });
-                pass.set_pipeline(horizontal);
-                pass.set_bind_group(0, horizontal_bindings, &[]);
-                pass.dispatch_workgroups((dst_side as u32).div_ceil(8), (src_side as u32).div_ceil(8), count as u32);
-            }
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("inku atlas mip vertical"), timestamp_writes: None });
-                pass.set_pipeline(second.0);
-                pass.set_bind_group(0, &second.1, &[]);
-                pass.dispatch_workgroups((dst_side as u32).div_ceil(8), (dst_side as u32).div_ceil(8), count as u32);
-            }
-            // Submitted per batch: the next batch rewrites the same scratch buffers, and queue
-            // writes land before the submit that follows them.
-            ctx.submit_with("mip reduce into atlas", format!("{count} tiles, 1/{factor}"), [encoder.finish()]);
-        }
-        inku_diag::perf::mip_batch(tiles.len() as u64, started.elapsed().as_micros() as u64, true);
-        true
-    }
-
     /// Reduce full-resolution tiles that already live on the GPU (layers `src_layers` of atlas
     /// page `src`) by `factor` (Lanczos3 if `smooth`, else the hard centre sample), into layers
     /// `dst_layers` of page `dst`. Nothing crosses the bus but the layer numbers. Only queues the
     /// work, as ONE submission whatever the tile count (the canvas asks for hundreds of tiles in
     /// a frame when every level is reduced from resident tiles; a submit per small batch cost
     /// the UI thread more than the GPU work). `before`: commands to go first in that submit
-    /// (taken once sent; left there when nothing is). False if the device cannot do it.
+    /// (taken once sent; left there when nothing is). False if nothing was queued.
     pub fn mip_atlas_to_atlas(
         &self,
         ctx: &GpuContext,
@@ -476,9 +90,6 @@ impl Pipelines {
         dst_layers: &[u32],
         smooth: bool,
     ) -> bool {
-        if !self.supports_atlas_to_atlas(smooth) {
-            return false;
-        }
         if src_layers.is_empty() || src_layers.len() != dst_layers.len() || factor <= 1 || factor > 16 || !factor.is_power_of_two() {
             return false;
         }
@@ -497,8 +108,8 @@ impl Pipelines {
         if !layer_stride.is_multiple_of(ctx.device.limits().min_storage_buffer_offset_alignment as u64) {
             return false;
         }
-        let mut guard = self.atlas_to_atlas_scratch.lock().unwrap_or_else(|e| e.into_inner());
-        let scratch = guard.get_or_insert_with(|| AtlasToAtlas {
+        let mut guard = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        let scratch = guard.get_or_insert_with(|| Scratch {
             horizontal: make_buffer(&ctx.device, "inku atlas-to-atlas mip horizontal", horizontal_per_tile * INTERMEDIATE_TILES as u64, wgpu::BufferUsages::STORAGE),
             params: make_buffer(&ctx.device, "inku atlas-to-atlas mip parameters", params_stride * MAX_BATCHES as u64, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST),
             src_layers: make_buffer(&ctx.device, "inku atlas-to-atlas source layers", layer_stride * MAX_BATCHES as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST),
@@ -533,9 +144,7 @@ impl Pipelines {
             for (i, (batch_src, _)) in submission.iter().enumerate() {
                 let count = batch_src.len() as u32;
                 if smooth {
-                    let (Some(horizontal), Some(vertical)) = (self.horizontal_atlas.as_ref(), self.vertical_atlas.as_ref()) else {
-                        return false;
-                    };
+                    let (horizontal, vertical) = (&self.horizontal, &self.vertical);
                     let horizontal_bindings = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                         label: Some("inku atlas-to-atlas horizontal bindings"),
                         layout: &horizontal.get_bind_group_layout(0),
@@ -567,7 +176,7 @@ impl Pipelines {
                     pass.set_bind_group(0, &vertical_bindings, &[]);
                     pass.dispatch_workgroups((dst_side as u32).div_ceil(8), (dst_side as u32).div_ceil(8), count);
                 } else {
-                    let Some(nearest) = self.nearest_atlas_to_atlas.as_ref() else { return false };
+                    let nearest = &self.nearest;
                     let bindings = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                         label: Some("inku atlas-to-atlas nearest bindings"),
                         layout: &nearest.get_bind_group_layout(0),
@@ -593,47 +202,7 @@ impl Pipelines {
             );
             ctx.submit_with("mip reduce atlas to atlas", detail, before.drain(..).chain([encoder.finish()]));
         }
-        inku_diag::perf::mip_batch(src_layers.len() as u64, started.elapsed().as_micros() as u64, true);
+        inku_diag::perf::mip_batch(src_layers.len() as u64, started.elapsed().as_micros() as u64);
         true
-    }
-
-    fn new_mip_scratch(
-        &self,
-        ctx: &GpuContext,
-        horizontal: &wgpu::ComputePipeline,
-        vertical: &wgpu::ComputePipeline,
-        src_side: usize,
-        dst_side: usize,
-        capacity: usize,
-        input_per_tile: u64,
-        horizontal_per_tile: u64,
-        output_per_tile: u64,
-    ) -> MipScratch {
-        let n = capacity as u64;
-        let source = make_buffer(&ctx.device, "inku Lanczos3 tile source", input_per_tile * n, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
-        let horizontal_pixels = make_buffer(&ctx.device, "inku Lanczos3 horizontal intermediate", horizontal_per_tile * n, wgpu::BufferUsages::STORAGE);
-        let reduced = make_buffer(&ctx.device, "inku Lanczos3 reduced tiles", output_per_tile * n, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
-        let readback = make_buffer(&ctx.device, "inku Lanczos3 tile readback", output_per_tile * n, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
-        let params = make_buffer(&ctx.device, "inku Lanczos3 parameters", std::mem::size_of::<MipParams>() as u64, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
-        let horizontal_bindings = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("inku Lanczos3 horizontal bindings"),
-            layout: &horizontal.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: source.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: horizontal_pixels.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: params.as_entire_binding() },
-            ],
-        });
-        let vertical_bindings = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("inku Lanczos3 vertical bindings"),
-            layout: &vertical.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: horizontal_pixels.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: reduced.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: params.as_entire_binding() },
-            ],
-        });
-        // (The intermediate buffer lives on inside the bind groups; the scratch need not name it.)
-        MipScratch { src_side, dst_side, capacity, source, reduced, readback, params, horizontal_bindings, vertical_bindings }
     }
 }

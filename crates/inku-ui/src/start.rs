@@ -5,6 +5,7 @@ use inku_diag::log;
 
 /// First thing in `main`, before anything can go wrong. `build` says which program and code this is.
 pub fn start(build: String) {
+    inku_diag::perf::tune_heap();
     if let Some(now) = glib::DateTime::now_local().ok().and_then(|d| d.format("%Y-%m-%d_%H-%M-%S").ok()) {
         log::set_launch_time(now.to_string()); // names this run's log
     }

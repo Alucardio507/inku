@@ -103,7 +103,7 @@ impl State {
 
     /// Looks again at what the pointer is over. True if that changed (the cursor follows it).
     pub(super) fn update_hover(&mut self) -> bool {
-        let frame = if self.frame_view.held && self.inside && self.transform.is_none() && !self.effect_active {
+        let frame = if self.frame_view.held && self.inside && self.transform.is_none() && !self.effect_active() {
             self.frame_hit(self.pointer.0, self.pointer.1)
         } else {
             None

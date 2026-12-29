@@ -2,40 +2,20 @@
 //! real canvas, effects and file round trips.
 
 use super::*;
+use crate::canvas::{EffectLayer, EffectPreview, Previews, run_effect};
 
-/// An effect's pixels, the tiles they give the layer (see `doc::PreviewBase::prepare`), and
-/// the worker's time for the effect itself (ms).
-/// A preview worked out: its pixels and their tiles (or, worked out on the device, the result
-/// there), and how long it took.
-pub(super) type EffectOut = (Vec<u32>, Option<inku_doc::PreparedPixels>, f32, Option<wgpu::Buffer>);
-
-/// The effect's layer on the device for its previews (asked once per effect; see
-/// `Run::effect_input`).
-pub(super) fn effect_input(slot: &mut Option<Option<wgpu::Buffer>>, canvas: &InkCanvas, layer_id: u64) -> Option<wgpu::Buffer> {
-    slot.get_or_insert_with(|| canvas.effect_gpu_input(layer_id)).clone()
-}
+/// A preview worked out, and how long it took on the worker (ms).
+pub(super) type EffectOut = (Previews, f32);
 
 /// Works out an effect on a worker thread, as the effect bar does (`effects_ui::session::run_preview`).
-pub(super) fn start_effect(
-    kind: inku_fx::EffectKind,
-    p: inku_fx::Params,
-    w: usize,
-    h: usize,
-    px: std::sync::Arc<Vec<u32>>,
-    base: Option<std::sync::Arc<inku_doc::PreviewBase>>,
-    input: Option<wgpu::Buffer>,
-) -> std::sync::mpsc::Receiver<EffectOut> {
+pub(super) fn start_effect(canvas: &InkCanvas, kind: inku_fx::EffectKind, p: inku_fx::Params) -> std::sync::mpsc::Receiver<EffectOut> {
     let (tx, rx) = std::sync::mpsc::channel();
+    let layers = canvas.effect_layers(true);
     std::thread::spawn(move || {
         let started = std::time::Instant::now();
-        if let Some(result) = input.and_then(|input| inku_fx::gpu_fx::run_on_device(kind, &p, w, h, &input)) {
-            let _ = tx.send((Vec::new(), None, started.elapsed().as_secs_f32() * 1000.0, Some(result)));
-            return;
+        if let Ok(out) = run_effect(&layers, kind, &p, &Default::default()) {
+            let _ = tx.send((out, started.elapsed().as_secs_f32() * 1000.0));
         }
-        let out = kind.run(&p, w, h, inku_fx::pooled_copy(&px));
-        let effect_ms = started.elapsed().as_secs_f32() * 1000.0;
-        let prepared = base.and_then(|b| b.prepare(&out));
-        let _ = tx.send((out, prepared, effect_ms, None));
     });
     rx
 }
@@ -743,10 +723,9 @@ impl Run {
                     self.frame_no = 1;
                     self.effect_no = 0;
                     self.effect = self.begin_effect_on_painted_layer(canvas);
-                    self.effect_input = None;
                 }
                 self.show_finished_effect(canvas);
-                if let Some((id, (w, h, px))) = self.effect.as_ref()
+                if self.effect
                     && self.effect_job.is_none()
                     && self.effect_ready.is_none()
                     && self.effect_next_at.is_none_or(|at| std::time::Instant::now() >= at)
@@ -762,7 +741,7 @@ impl Run {
                         p.set(def.key, inku_fx::Value::Num(v * (1.0 + step)));
                     }
                     self.effect_no += 1;
-                    self.effect_job = Some(start_effect(kind, p, *w, *h, px.clone(), canvas.effect_base(*id), effect_input(&mut self.effect_input, canvas, *id)));
+                    self.effect_job = Some(start_effect(canvas, kind, p));
                 }
                 canvas.queue_draw();
             }
@@ -771,7 +750,6 @@ impl Run {
                 self.frame_no += 1;
                 if k == 0 {
                     self.effect = self.begin_effect_on_painted_layer(canvas);
-                    self.effect_input = None;
                 }
                 // Every 60 frames: at "fit" for 20 frames, then close up (a new preview there),
                 // then back at "fit".
@@ -781,14 +759,14 @@ impl Run {
                 } else if phase == 20 {
                     canvas.bench_view(4.0 + (k / 60 % 3) as f64, 0.3 + 0.2 * (k / 60 % 3) as f64, 0.5);
                 } else if phase == 30 {
-                    if let Some((id, (w, h, px))) = self.effect.as_ref() {
+                    if self.effect {
                         let kind = inku_fx::EffectKind::Gravity;
                         let mut p = inku_fx::Params::defaults(kind.params());
                         let n = (k / 60) as f64;
                         p.set("direction", inku_fx::Value::Num((n * 67.0) % 360.0));
                         p.set("amount", inku_fx::Value::Num(30.0 + (n * 23.0) % 70.0));
                         if self.effect_job.is_none() {
-                            self.effect_job = Some(start_effect(kind, p, *w, *h, px.clone(), canvas.effect_base(*id), effect_input(&mut self.effect_input, canvas, *id)));
+                            self.effect_job = Some(start_effect(canvas, kind, p));
                         }
                     }
                 } else {
@@ -801,12 +779,11 @@ impl Run {
                 self.frame_no += 1;
                 if k == 0 {
                     self.effect = self.begin_effect_on_painted_layer(canvas);
-                    self.effect_input = None;
                 }
                 // A new preview every 20 frames for the first 2/3 of the run (like a slider being
                 // dragged), then the result is kept.
                 let total = (sc.seconds * if self.burst { UNCAPPED_HZ } else { self.refresh_hz }) as u64;
-                if let Some((id, (w, h, px))) = self.effect.as_ref() {
+                if self.effect {
                     if k.is_multiple_of(20) && k < total * 2 / 3 {
                         let kind = inku_fx::EffectKind::Gravity;
                         let mut p = inku_fx::Params::defaults(kind.params());
@@ -818,12 +795,12 @@ impl Run {
                             p.set("empty", inku_fx::Value::Index(1));
                         }
                         if self.effect_job.is_none() {
-                            self.effect_job = Some(start_effect(kind, p, *w, *h, px.clone(), canvas.effect_base(*id), effect_input(&mut self.effect_input, canvas, *id)));
+                            self.effect_job = Some(start_effect(canvas, kind, p));
                         }
                     } else if k == total * 2 / 3 {
                         self.effect_job = None;
-                        canvas.effect_finish(*id, true);
-                        self.effect = None;
+                        canvas.effect_finish(true);
+                        self.effect = false;
                     }
                 }
                 self.show_finished_effect(canvas);
@@ -928,47 +905,35 @@ impl Run {
         }
     }
 
-    /// Begins an effect preview on the first layer with both paint and empty pixels.
-    pub(super) fn begin_effect_on_painted_layer(&self, canvas: &InkCanvas) -> Option<(u64, (usize, usize, std::sync::Arc<Vec<u32>>))> {
-        for id in canvas.layers().iter().map(|l| l.id) {
-            match canvas.effect_begin(id) {
-                Some(snap) if snap.2.iter().any(|&p| p != 0) && snap.2.contains(&0) => {
-                    return Some((id, (snap.0, snap.1, std::sync::Arc::new(snap.2))));
-                }
-                Some(_) => {
-                    canvas.effect_finish(id, false);
-                }
-                None => {}
+    /// Begins an effect preview on the first layer with both paint and empty pixels; whether there
+    /// was one.
+    pub(super) fn begin_effect_on_painted_layer(&self, canvas: &InkCanvas) -> bool {
+        canvas.layers().iter().any(|layer| {
+            let begun = canvas.effect_begin(layer.id, false);
+            let mixed = canvas.effect_layers(false).first().map(EffectLayer::pixels).is_some_and(|px| px.iter().any(|&p| p != 0) && px.contains(&0));
+            if begun && !mixed {
+                canvas.effect_finish(false);
             }
-        }
-        None
+            begun && mixed
+        })
     }
 
     /// Shows a preview the worker has finished; the UI thread's cost of that is the scenario's
     /// "input event" time.
     pub(super) fn show_finished_effect(&mut self, canvas: &InkCanvas) {
         let ready = self.effect_ready.take().or_else(|| self.effect_job.as_ref().and_then(|rx| rx.try_recv().ok()));
-        let Some((out, prepared, effect_ms, device)) = ready else { return };
+        let Some((out, effect_ms)) = ready else { return };
         self.effect_job = None;
         self.samples.effect_ms.push(effect_ms);
-        let Some((id, _)) = self.effect.as_ref() else { return };
-        let started = std::time::Instant::now();
-        if let Some(result) = device {
-            if !self.burst {
-                let idle = std::time::Duration::from_secs_f32(effect_ms / 1000.0).mul_f64(crate::effects_ui::GPU_PREVIEW_IDLE);
-                self.effect_next_at = Some(std::time::Instant::now() + idle);
-            }
-            canvas.effect_show_gpu(*id, result);
-            self.pending_input_ms = Some(started.elapsed().as_secs_f32() * 1000.0);
+        if !self.effect {
             return;
         }
-        match prepared {
-            Some(prep) => {
-                canvas.effect_show_prepared(*id, prep, Some(&out));
-            }
-            None => canvas.effect_show(*id, &out),
+        if !self.burst && out.iter().any(|(_, preview)| matches!(preview, EffectPreview::Gpu(_))) {
+            let idle = std::time::Duration::from_secs_f32(effect_ms / 1000.0).mul_f64(crate::effects_ui::GPU_PREVIEW_IDLE);
+            self.effect_next_at = Some(std::time::Instant::now() + idle);
         }
-        inku_fx::recycle(out);
+        let started = std::time::Instant::now();
+        canvas.effect_show(out);
         self.pending_input_ms = Some(started.elapsed().as_secs_f32() * 1000.0);
     }
 }

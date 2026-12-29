@@ -28,9 +28,34 @@ impl PreviewBase {
         !self.sel.is_active() || self.sel.is_all()
     }
 
-    /// The tiles `px` (premultiplied, `w * h`, row order) gives this layer: the same picture
-    /// `Doc::write_pixels_open` makes (only selected pixels change when there is a selection),
-    /// built on all cores. A tile that does not change is not copied. `None` if `px` is the
+    /// The layer's width and height.
+    pub fn size(&self) -> (usize, usize) {
+        (self.w as usize, self.h as usize)
+    }
+
+    /// Every pixel of the layer, premultiplied, in row order (what an effect works on), into
+    /// `out` (`w * h` of them, all overwritten). On all cores, a band of rows per tile row.
+    pub fn read_into(&self, out: &mut [u32]) {
+        let w = self.w as usize;
+        let mut bands: Vec<(i32, &mut [u32])> = out.chunks_mut(TILE as usize * w).enumerate().map(|(i, c)| (i as i32, c)).collect();
+        par_each(&mut bands, |(ty, band)| {
+            for tx in 0..self.tw {
+                let tile = self.tiles[(*ty * self.tw + tx) as usize].as_deref();
+                let x0 = (tx * TILE) as usize;
+                let cols = TILE.min(self.w - tx * TILE) as usize;
+                for (ly, row) in band.chunks_mut(w).enumerate() {
+                    let from = ly * TILE as usize;
+                    match tile {
+                        Some(pix) => row[x0..x0 + cols].copy_from_slice(&pix[from..from + cols]),
+                        None => row[x0..x0 + cols].fill(0),
+                    }
+                }
+            }
+        });
+    }
+
+    /// The tiles `px` (premultiplied, `w * h`, row order) gives this layer (only selected pixels
+    /// change when there is a selection), built on all cores. A tile that does not change is not copied. `None` if `px` is the
     /// wrong size.
     pub fn prepare(&self, px: &[u32]) -> Option<PreparedPixels> {
         let (w, h) = (self.w as usize, self.h as usize);
@@ -189,13 +214,11 @@ impl Doc {
         Some(PreparedPixels { w: self.w, h: self.h, cells })
     }
 
-    /// Shows a preview worked out by `PreviewBase::prepare` as an OPEN stroke, exactly like
-    /// `write_pixels_open` would (keep it with `end_stroke`, drop it with `abort_stroke`), but
-    /// without touching a pixel: each changed tile gets the prepared tile, a tile the previous
+    /// Shows a preview worked out by `PreviewBase::prepare` as an OPEN stroke (keep it with
+    /// `end_stroke`, drop it with `abort_stroke`), without touching a pixel: each changed tile gets the prepared tile, a tile the previous
     /// preview changed and this one does not gets the original back. A previous preview of the
     /// same base stays open and is replaced; only the tiles that differ from it get new
-    /// pictures. False (nothing changed) if the layer is no longer what `base` was taken from:
-    /// the caller then uses `write_pixels_open`.
+    /// pictures. False (nothing changed) if the layer is no longer what `base` was taken from.
     pub fn show_prepared(&mut self, base: &PreviewBase, prep: PreparedPixels) -> bool {
         let n = self.tiles.len();
         if (base.w, base.h, prep.w, prep.h) != (self.w, self.h, self.w, self.h) || base.tiles.len() != n || prep.cells.len() != n {
@@ -237,25 +260,23 @@ impl Doc {
                     if !self.touched.contains(&idx) {
                         self.touched.push(idx);
                     }
-                    let damage = tile.touch.union(changed);
+                    let touched = tile.touch.union(changed);
                     tile.pix = pix;
                     tile.touch = changed;
-                    mark_render(&mut self.render, self.tw, self.th, idx, damage);
+                    mark_render(&mut self.render, self.tw, self.th, idx, touched);
                 }
                 // Same as the base: undo what an earlier preview did here, if anything, and
                 // take the tile out of the open stroke (as `abort_stroke` does), so keeping
                 // this preview leaves it alone.
                 None => {
                     let Some(t) = tile.as_mut() else { continue };
-                    let damage = std::mem::replace(&mut t.touch, IRect::EMPTY);
+                    let touched = std::mem::replace(&mut t.touch, IRect::EMPTY);
                     match std::mem::replace(&mut t.backup, Backup::None) {
                         Backup::None => continue,
                         Backup::Copy(before) => t.pix = before,
                         Backup::Blank => *tile = None,
                     }
-                    if damage.x1 > damage.x0 && damage.y1 > damage.y0 {
-                        mark_render(&mut self.render, self.tw, self.th, idx, damage);
-                    }
+                    mark_render(&mut self.render, self.tw, self.th, idx, touched);
                 }
             }
         }

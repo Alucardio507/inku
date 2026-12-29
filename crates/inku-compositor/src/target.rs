@@ -377,7 +377,7 @@ fn pick_target(targets: &mut Vec<Target>, device: &wgpu::Device, width: u32, hei
 /// implicitly), so the wait moves from this thread to the GPU.
 ///
 /// Ordering: the semaphore is armed *after* the frame's own submit and carried by an empty
-/// submit, because the hal signal list is queue-wide and another thread (the mip worker, an
+/// submit, because the hal signal list is queue-wide and another thread (a stroke, an
 /// effect) may submit in between. wgpu serialises submits, so whichever submit picks it up is
 /// ordered after the frame's commands, and the fence never fires before they are done.
 ///

@@ -54,9 +54,8 @@ impl State {
         // the merged layers below and above it.
         let live: Vec<usize> = if self.transform.is_some() {
             vec![self.doc.active_index()]
-        } else if self.effect_active {
-            let ids: Vec<u64> = self.effect_bases.iter().map(|(id, _)| *id).collect();
-            (0..self.doc.layer_count()).filter(|&i| self.doc.layer_id(i).is_some_and(|id| ids.contains(&id))).collect()
+        } else if self.effect_active() {
+            self.effect_layers.iter().filter_map(|layer| self.doc.index_of(layer.id)).collect()
         } else {
             Vec::new()
         };

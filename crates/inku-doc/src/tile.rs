@@ -1,6 +1,5 @@
-//! The tiles a layer is made of: their pixels, the render bookkeeping the canvas reads, and
-//! the padded window (with its neighbours' borders) a tile is uploaded through, and one-colour
-//! tiles sharing one allocation (blank ones dropped).
+//! The tiles a layer is made of: their pixels, the render bookkeeping the canvas reads, a tile's
+//! picture (with its neighbours' borders) made on the CPU to check the GPU's, and one-colour tiles sharing one allocation (blank ones dropped).
 
 use super::*;
 
@@ -214,16 +213,13 @@ pub(super) fn drop_later<T: Send + 'static>(garbage: Vec<T>) {
 }
 
 /// What the renderer needs to know about one grid cell's *picture*: the tile with a GUTTER-wide
-/// border of its neighbours' pixels (BUF x BUF, see `TileWindow`). Kept for every cell, so a
+/// border of its neighbours' pixels (BUF x BUF, see `Doc::tile_picture`). Kept for every cell, so a
 /// missing tile whose border shows a neighbour's pixels still has a picture.
 #[derive(Clone, Copy)]
 pub(super) struct RenderMeta {
     /// Changes whenever any pixel of the picture does (0 = the picture is blank and was never
     /// anything else: nothing to draw).
     pub(super) revision: u64,
-    /// Union of picture coordinates (0..BUF) changed since the renderer last took it.
-    /// EMPTY means the region is unknown or a whole-picture update is required.
-    pub(super) damage: IRect,
     /// Changes whenever a pixel of the tile itself does (not its border: a neighbour's edit
     /// leaves it): the revision of the tile as a layer source. 0 = never had any pixels.
     pub(super) own: u64,
@@ -233,11 +229,11 @@ pub(super) struct RenderMeta {
 }
 
 impl RenderMeta {
-    pub(super) const NONE: RenderMeta = RenderMeta { revision: 0, damage: IRect::EMPTY, own: 0, from: None };
+    pub(super) const NONE: RenderMeta = RenderMeta { revision: 0, own: 0, from: None };
 }
 
 /// Record that tile `idx` changed inside `local` (tile coordinates): its own picture and every
-/// neighbour's whose border shows those pixels get a new revision and the damage.
+/// neighbour's whose border shows those pixels get a new revision.
 pub(super) fn mark_render(render: &mut [RenderMeta], tw: i32, th: i32, idx: usize, local: IRect) {
     if local.x1 <= local.x0 || local.y1 <= local.y0 {
         return;
@@ -247,10 +243,9 @@ pub(super) fn mark_render(render: &mut [RenderMeta], tw: i32, th: i32, idx: usiz
 
 /// `mark_render` with a given revision (one for many marks at once).
 pub(super) fn mark_render_as(render: &mut [RenderMeta], tw: i32, th: i32, idx: usize, local: IRect, revision: u64) {
-    render_marks(tw, th, idx, local, |picture, r, own| {
+    render_marks(tw, th, idx, local, |picture, own| {
         let m = &mut render[picture];
         m.revision = revision;
-        m.damage = m.damage.union(r);
         if own {
             m.own = revision;
             m.from = None;
@@ -258,9 +253,9 @@ pub(super) fn mark_render_as(render: &mut [RenderMeta], tw: i32, th: i32, idx: u
     });
 }
 
-/// The pictures a change of tile `idx` inside `local` shows in: `mark(picture, the damage in
-/// it, whether it is the tile's own)`, its own and every neighbour's whose border shows it.
-pub(super) fn render_marks(tw: i32, th: i32, idx: usize, local: IRect, mut mark: impl FnMut(usize, IRect, bool)) {
+/// The pictures a change of tile `idx` inside `local` shows in: `mark(picture, whether it is the
+/// tile's own)`, its own and every neighbour's whose border shows it.
+pub(super) fn render_marks(tw: i32, th: i32, idx: usize, local: IRect, mut mark: impl FnMut(usize, bool)) {
     if local.x1 <= local.x0 || local.y1 <= local.y0 {
         return;
     }
@@ -268,14 +263,8 @@ pub(super) fn render_marks(tw: i32, th: i32, idx: usize, local: IRect, mut mark:
     let (cx0, cy0) = (tx * TILE + local.x0, ty * TILE + local.y0);
     let (cx1, cy1) = (tx * TILE + local.x1, ty * TILE + local.y1);
     for ny in fdiv(cy0 - GUTTER, TILE).max(0).max(ty - 1)..=fdiv(cy1 - 1 + GUTTER, TILE).min(th - 1).min(ty + 1) {
-        let oy = ny * TILE - GUTTER;
         for nx in fdiv(cx0 - GUTTER, TILE).max(0).max(tx - 1)..=fdiv(cx1 - 1 + GUTTER, TILE).min(tw - 1).min(tx + 1) {
-            let ox = nx * TILE - GUTTER;
-            let r = IRect { x0: (cx0 - ox).max(0), y0: (cy0 - oy).max(0), x1: (cx1 - ox).min(BUF), y1: (cy1 - oy).min(BUF) };
-            if r.x1 <= r.x0 || r.y1 <= r.y0 {
-                continue;
-            }
-            mark((ny * tw + nx) as usize, r, (nx, ny) == (tx, ty));
+            mark((ny * tw + nx) as usize, (nx, ny) == (tx, ty));
         }
     }
 }
@@ -308,7 +297,7 @@ pub(super) fn fresh_render(tiles: &[Option<Box<Tile>>], tw: i32, th: i32) -> Vec
         };
         if shows {
             let revision = bump_pixel_gen();
-            RenderMeta { revision, damage: IRect::EMPTY, own: if tiles[i].is_some() { revision } else { 0 }, from: None }
+            RenderMeta { revision, own: if tiles[i].is_some() { revision } else { 0 }, from: None }
         } else {
             RenderMeta::NONE
         }
@@ -331,79 +320,6 @@ pub fn picture_clamp(tx: i32, ty: i32, grid: (i32, i32), canvas: (i32, i32)) -> 
     }
 }
 
-/// One tile's picture as the renderer draws it: the tile and its eight neighbours (shared
-/// storage, nothing copied), from which `write_into` builds the BUF x BUF picture with the
-/// GUTTER-wide border of neighbour pixels. Missing tiles (and what is off the grid) are blank.
-#[derive(Clone)]
-pub struct TileWindow {
-    /// Row by row, (-1, -1) to (1, 1) around the tile.
-    pub(super) parts: [Option<Arc<Vec<u32>>>; 9],
-}
-
-impl TileWindow {
-    /// The ranges of one part: (picture start, tile start, length) along an axis, for a
-    /// neighbour offset of -1, 0 or 1.
-    pub(super) fn axis(d: usize) -> (i32, i32, i32) {
-        match d {
-            0 => (0, TILE - GUTTER, GUTTER),
-            1 => (GUTTER, 0, TILE),
-            _ => (GUTTER + TILE, 0, GUTTER),
-        }
-    }
-
-    /// Every run of picture rectangle `r` (picture coordinates, inside 0..BUF), as laid out in
-    /// an `r`-sized block (`r`'s width per row): `run(offset, pixels)` with the run's first
-    /// pixel's offset in that block, and its pixels (`Ok`) or, where no tile is, its length
-    /// (`Err`: blank). Lets a picture be built wherever it is needed (GPU upload memory) with
-    /// no intermediate copy.
-    pub fn runs(&self, r: IRect, mut run: impl FnMut(usize, Result<&[u32], usize>)) {
-        let w = (r.x1 - r.x0).max(0) as usize;
-        debug_assert!(r.x0 >= 0 && r.y0 >= 0 && r.x1 <= BUF && r.y1 <= BUF);
-        if w == 0 || r.y1 <= r.y0 {
-            return;
-        }
-        for (k, part) in self.parts.iter().enumerate() {
-            let ((bx, sx, len_x), (by, sy, len_y)) = (Self::axis(k % 3), Self::axis(k / 3));
-            let (x0, x1) = (r.x0.max(bx), r.x1.min(bx + len_x));
-            let (y0, y1) = (r.y0.max(by), r.y1.min(by + len_y));
-            if x0 >= x1 || y0 >= y1 {
-                continue;
-            }
-            let n = (x1 - x0) as usize;
-            for y in y0..y1 {
-                let dst = (y - r.y0) as usize * w + (x0 - r.x0) as usize;
-                match part {
-                    Some(p) => {
-                        let src = ((y - by + sy) * TILE + x0 - bx + sx) as usize;
-                        run(dst, Ok(&p[src..src + n]));
-                    }
-                    None => run(dst, Err(n)),
-                }
-            }
-        }
-    }
-
-    /// Picture rectangle `r` (picture coordinates, inside 0..BUF) into `out`, `r`'s width per row.
-    pub fn write_rect(&self, r: IRect, out: &mut [u32]) {
-        self.runs(r, |at, run| match run {
-            Ok(px) => out[at..at + px.len()].copy_from_slice(px),
-            Err(n) => out[at..at + n].fill(0),
-        });
-    }
-
-    /// The whole BUF x BUF picture into `out`.
-    pub fn write_into(&self, out: &mut [u32]) {
-        self.write_rect(IRect { x0: 0, y0: 0, x1: BUF, y1: BUF }, out);
-    }
-
-    /// The whole BUF x BUF picture.
-    pub fn to_vec(&self) -> Vec<u32> {
-        let mut out = vec![0u32; (BUF * BUF) as usize];
-        self.write_into(&mut out);
-        out
-    }
-}
-
 /// The smallest rectangle holding every non-blank pixel of one tile (canvas coordinates).
 pub(super) fn tile_bounds(pix: &[u32], tx: i32, ty: i32, cw: i32, ch: i32) -> Option<IRect> {
     let (w, h) = (TILE.min(cw - tx * TILE).max(0), TILE.min(ch - ty * TILE).max(0));
@@ -420,15 +336,23 @@ pub(super) fn tile_bounds(pix: &[u32], tx: i32, ty: i32, cw: i32, ch: i32) -> Op
 }
 
 impl Doc {
-    /// The picture of grid cell (tx, ty): it and its neighbours, shared (see `TileWindow`).
-    pub(super) fn tile_window(&self, tx: i32, ty: i32) -> TileWindow {
-        let part = |dx: i32, dy: i32| -> Option<Arc<Vec<u32>>> {
-            let (x, y) = (tx + dx, ty + dy);
-            if x < 0 || y < 0 || x >= self.tw || y >= self.th {
-                return None;
+    /// The picture of grid cell (`tx`, `ty`) as the canvas shows it: the tile with a GUTTER-wide
+    /// border of its neighbours' pixels, BUF x BUF (what the GPU merges, made here to check it).
+    pub(super) fn tile_picture(&self, tx: i32, ty: i32) -> Vec<u32> {
+        let mut out = vec![0u32; (BUF * BUF) as usize];
+        for (by, row) in out.as_chunks_mut::<{ BUF as usize }>().0.iter_mut().enumerate() {
+            let y = ty * TILE - GUTTER + by as i32;
+            // (The runs of the row in the tiles left, here and right: picture start, tile start, length.)
+            for (nx, at, from, len) in [(tx - 1, 0, TILE - GUTTER, GUTTER), (tx, GUTTER, 0, TILE), (tx + 1, GUTTER + TILE, 0, GUTTER)] {
+                let ny = fdiv(y, TILE);
+                if nx < 0 || ny < 0 || nx >= self.tw || ny >= self.th {
+                    continue;
+                }
+                let Some(tile) = self.tiles[(ny * self.tw + nx) as usize].as_ref() else { continue };
+                let src = ((y - ny * TILE) * TILE + from) as usize;
+                row[at as usize..(at + len) as usize].copy_from_slice(&tile.pix[src..src + len as usize]);
             }
-            self.tiles[(y * self.tw + x) as usize].as_ref().map(|t| t.pix.clone())
-        };
-        TileWindow { parts: std::array::from_fn(|k| part(k as i32 % 3 - 1, k as i32 / 3 - 1)) }
+        }
+        out
     }
 }

@@ -187,7 +187,7 @@ fn make_evil(folder: &Path, count: usize) {
 fn inside() {
     let Some(what) = stage::inside() else { return };
     inku_ui::pacing::prepare(false);
-    inku_gpu::on_ready(inku_mip::warm_up);
+    inku_gpu::on_ready(|ctx| drop(inku_mip::kernels(ctx)));
     inku_gpu::initialize_async();
     let home = home(&what);
     let program = gtk::Application::builder().application_id("dev.barebones.inku.trial").flags(gio::ApplicationFlags::NON_UNIQUE).build();

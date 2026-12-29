@@ -126,6 +126,8 @@ impl Trial {
         assert!(!opening.await.unwrap(), "the drawing was replaced");
         println!("trial: ok open");
 
+        self.a_held_preview_rests_and_comes_back().await;
+
         // Quit
         app.window.close();
         self.save_first().await;
@@ -135,6 +137,26 @@ impl Trial {
         self.until("the stroke ends", |app| !app.canvas.is_drawing()).await;
         assert!(app.window.is_visible() && !app.force_close.get() && app.canvas.is_dirty(), "it quit without the new stroke");
         println!("trial: ok quit");
+    }
+
+    /// An effect whose settings change while the preview button is held is worked out once, not over
+    /// and over until the release; it is then what is shown and applied.
+    async fn a_held_preview_rests_and_comes_back(&self) {
+        use crate::effects_ui::testing::{apply, change, hold_preview, works};
+        let canvas = &self.app.canvas;
+        self.until("the file work is over", |app| !app.busy.get() && !app.canvas.is_drawing()).await;
+        let layer = canvas.layers()[0].id;
+        crate::effects_ui::open(&self.app.window, canvas, layer, inku_fx::EffectKind::Blur);
+        self.until("the first preview is worked out", |_| !works()).await;
+        hold_preview(true);
+        change();
+        self.until("the held preview is worked out, once", |_| !works()).await;
+        hold_preview(false);
+        assert!(!works(), "the preview worked out while held was not used");
+        apply();
+        assert!(!canvas.is_effect_active(), "what is shown was worked out again");
+        canvas.undo(); // (the drawing as it was, for what follows)
+        println!("trial: ok effect");
     }
 }
 

@@ -1,5 +1,5 @@
 //! The layers' sources on the GPU canvas: each layer's own tiles, without a border, as the
-//! projection's merge reads them (`inku_compositor::MergeSource`) and a GPU stroke paints them
+//! merge reads them (`inku_compositor::MergeSource`) and a GPU stroke paints them
 //! (`gpu_apply_brush`). A tile of one colour (a shared one-colour tile of the document: paper, a
 //! flat fill) is kept as that colour and takes no video memory; a blank one as nothing.
 //!
@@ -18,23 +18,16 @@ const RETAINED_SOURCE_BYTES: usize = 512 << 20;
 pub(super) struct Source {
     /// The document's source revision it holds.
     pub(super) revision: u64,
-    pub(super) pixels: SourcePixels,
+    pub(super) pixels: SourceRef,
     /// Last pass it was merged or painted from; the eviction order.
     pub(super) used: u64,
 }
 
-pub(super) enum SourcePixels {
-    Blank,
-    Colour(u32),
-    Slot(Rc<inku_compositor::GpuSlot>),
-}
-
-/// A source held for a merge (see `SourceRef::merge`).
 #[derive(Clone)]
 pub(super) enum SourceRef {
     Blank,
     Colour(u32),
-    Slot(Rc<inku_compositor::GpuSlot>),
+    Slot(Rc<GpuSlot>),
 }
 
 impl SourceRef {
@@ -72,20 +65,16 @@ impl TileTextureCache {
         match self.sources.get_mut(&(layer_id, tile_index)) {
             Some(source) => {
                 source.used = tick;
-                match &source.pixels {
-                    SourcePixels::Blank => SourceRef::Blank,
-                    &SourcePixels::Colour(colour) => SourceRef::Colour(colour),
-                    SourcePixels::Slot(slot) => SourceRef::Slot(slot.clone()),
-                }
+                source.pixels.clone()
             }
             None => SourceRef::Blank,
         }
     }
 
     /// The slot of a source kept in one.
-    pub(super) fn source_slot(&self, layer_id: u64, tile_index: usize) -> Option<Rc<inku_compositor::GpuSlot>> {
+    pub(super) fn source_slot(&self, layer_id: u64, tile_index: usize) -> Option<Rc<GpuSlot>> {
         match &self.sources.get(&(layer_id, tile_index))?.pixels {
-            SourcePixels::Slot(slot) => Some(slot.clone()),
+            SourceRef::Slot(slot) => Some(slot.clone()),
             _ => None,
         }
     }
@@ -114,20 +103,20 @@ impl TileTextureCache {
                 }
                 let Some(source) = self.sources.get_mut(&(layer_id, tile_index)).filter(|s| s.revision == was) else { continue };
                 match &mut source.pixels {
-                    SourcePixels::Blank => source.revision = own,
-                    SourcePixels::Colour(colour) => {
+                    SourceRef::Blank => source.revision = own,
+                    SourceRef::Colour(colour) => {
                         *colour = map.apply(*colour);
                         source.revision = own;
                     }
-                    SourcePixels::Slot(_) => match by_map.iter_mut().find(|(m, _)| *m == map) {
+                    SourceRef::Slot(_) => match by_map.iter_mut().find(|(m, _)| *m == map) {
                         Some((_, tiles)) => tiles.push((tile_index, own)),
                         None => by_map.push((map, vec![(tile_index, own)])),
                     },
                 }
             }
             for (map, tiles) in by_map {
-                let slots: Vec<Rc<inku_compositor::GpuSlot>> = tiles.iter().filter_map(|&(i, _)| self.source_slot(layer_id, i)).collect();
-                let refs: Vec<&inku_compositor::GpuSlot> = slots.iter().map(|s| &**s).collect();
+                let slots: Vec<Rc<GpuSlot>> = tiles.iter().filter_map(|&(i, _)| self.source_slot(layer_id, i)).collect();
+                let refs: Vec<&GpuSlot> = slots.iter().map(|s| &**s).collect();
                 if !self.gpu.as_mut().is_some_and(|gpu| gpu.map_sources(&refs, map)) {
                     continue;
                 }
@@ -154,8 +143,8 @@ impl TileTextureCache {
             let tile_index = (ty * tw + tx) as usize;
             let old = self.sources.remove(&(layer_id, tile_index));
             let pixels = match pixels {
-                doc::LayerSource::Blank => SourcePixels::Blank,
-                doc::LayerSource::Colour(colour) => SourcePixels::Colour(colour),
+                doc::LayerSource::Blank => SourceRef::Blank,
+                doc::LayerSource::Colour(colour) => SourceRef::Colour(colour),
                 doc::LayerSource::Pixels(pix) => {
                     if *uploads == 0 {
                         all = false;
@@ -163,16 +152,16 @@ impl TileTextureCache {
                     }
                     let Some(gpu) = self.gpu.as_mut() else { return false };
                     let slot = match old.map(|source| source.pixels) {
-                        Some(SourcePixels::Slot(slot)) => Some(slot),
+                        Some(SourceRef::Slot(slot)) => Some(slot),
                         _ => gpu.alloc_source(),
                     };
                     let Some(slot) = slot else {
                         all = false;
                         continue;
                     };
-                    gpu.upload(&slot, doc::as_bytes(&pix), None);
+                    gpu.upload(&slot, doc::as_bytes(&pix));
                     *uploads -= 1;
-                    SourcePixels::Slot(slot)
+                    SourceRef::Slot(slot)
                 }
             };
             self.sources.insert((layer_id, tile_index), Source { revision, pixels, used: self.tick });
@@ -183,21 +172,21 @@ impl TileTextureCache {
     /// The source of (layer `layer_index`, tx, ty) in a slot a stroke can paint: one kept as a
     /// colour or blank gets a slot filled with it first. Current sources only (see
     /// `update_sources`).
-    pub(super) fn paintable_source(&mut self, stack: &LayerStack, layer_index: usize, tx: i32, ty: i32) -> Option<Rc<inku_compositor::GpuSlot>> {
+    pub(super) fn paintable_source(&mut self, stack: &LayerStack, layer_index: usize, tx: i32, ty: i32) -> Option<Rc<GpuSlot>> {
         let layer_id = stack.layer_id(layer_index)?;
         let tile_index = (ty * stack.tile_grid().0 + tx) as usize;
         if let Some(slot) = self.source_slot(layer_id, tile_index) {
             return Some(slot);
         }
         let colour = match self.sources.get(&(layer_id, tile_index)).map(|source| &source.pixels) {
-            Some(&SourcePixels::Colour(colour)) => colour,
+            Some(&SourceRef::Colour(colour)) => colour,
             _ => 0,
         };
         let revision = self.sources.get(&(layer_id, tile_index)).map_or(0, |source| source.revision);
         let gpu = self.gpu.as_mut()?;
         let slot = gpu.alloc_source()?;
-        gpu.upload(&slot, doc::as_bytes(&vec![colour; (doc::TILE * doc::TILE) as usize]), None);
-        self.sources.insert((layer_id, tile_index), Source { revision, pixels: SourcePixels::Slot(slot.clone()), used: self.tick });
+        gpu.upload(&slot, doc::as_bytes(&vec![colour; (doc::TILE * doc::TILE) as usize]));
+        self.sources.insert((layer_id, tile_index), Source { revision, pixels: SourceRef::Slot(slot.clone()), used: self.tick });
         Some(slot)
     }
 
@@ -212,7 +201,7 @@ impl TileTextureCache {
         }
         let bytes = (doc::TILE * doc::TILE * 4) as usize;
         let held: Vec<(u64, (u64, usize))> =
-            self.sources.iter().filter(|(_, s)| matches!(s.pixels, SourcePixels::Slot(_))).map(|(k, s)| (s.used, *k)).collect();
+            self.sources.iter().filter(|(_, s)| matches!(s.pixels, SourceRef::Slot(_))).map(|(k, s)| (s.used, *k)).collect();
         let budget = self.short.budget(RETAINED_SOURCE_BYTES);
         if held.len() * bytes <= budget {
             return;

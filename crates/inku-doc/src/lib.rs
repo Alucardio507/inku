@@ -6,17 +6,14 @@
 //!     drawn tiles hold, and every whole-layer edit, undo copy and save moves only real pixels.
 //!   * The renderer draws each tile's picture slightly larger than the tile and clips it to the
 //!     tile rect, so Lanczos3 prefiltering and linear sampling near a tile edge read real
-//!     neighbour pixels instead of clamping: no seams, at any zoom. Those pictures carry a
-//!     GUTTER-pixel border copied from the neighbouring tiles when they are uploaded
-//!     (`TileWindow`); only the renderer's copies (GPU atlas, GDK textures) hold it.
+//!     neighbour pixels instead of clamping: no seams, at any zoom. Only the renderer's pictures
+//!     (the GPU atlas) hold that GUTTER-pixel border of the neighbouring tiles.
 //!     (GUTTER = 64 leaves one complete output-texel safety gutter beyond the Lanczos3 support
 //!     at 1/16 zoom.)
-//!   * Render bookkeeping (`RenderMeta`: revision and damage of each tile's *bordered picture*)
+//!   * Render bookkeeping (`RenderMeta`: the revision of each tile's *bordered picture*)
 //!     is kept for every grid cell, also for a missing tile whose border shows a neighbour's
 //!     pixels: a write near a tile edge marks the neighbours' pictures as changed too.
-//!   * Tile storage contains only authoritative pixel data plus renderer-neutral damage bounds.
-//!     GDK textures and upload bytes live in a disposable cache outside this module; snapshots
-//!     share tile allocations until a write.
+//!   * Tile storage contains only authoritative pixel data; snapshots share tile allocations until a write.
 //!
 //! Undo / redo
 //!   * While a stroke is drawn, the first write to a tile saves a copy of it (nothing at

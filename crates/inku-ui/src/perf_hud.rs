@@ -121,7 +121,6 @@ fn trouble(s: &Span) -> Vec<String> {
     [
         of(s.n(|t| t.hole_frames), "frame with holes", "frames with holes"),
         of(s.n(|t| t.cpu_pictures), "frame drawn by the CPU", "frames drawn by the CPU"),
-        of(s.n(|t| t.mip_cpu_tiles), "zoomed-out tile made by the CPU", "zoomed-out tiles made by the CPU"),
         of(s.n(|t| t.verify_mismatches), "stroke pixel unlike the document", "stroke pixels unlike the document"),
         of(s.n(|t| t.frame_tiles_wrong), "tile of a frame wrong", "tiles of frames wrong"),
     ]

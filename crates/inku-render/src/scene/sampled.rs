@@ -1,5 +1,5 @@
-//! The document seen rolled when the GPU canvas does not draw (see `Scene::draw_rolled`): the
-//! screen's pixels looked up on the CPU and kept as one picture.
+//! The document when the GPU canvas does not draw (see `Scene::draw_sampled`): the screen's pixels
+//! looked up on the CPU and kept as one picture.
 
 use super::{FilterMode, Scene, Shown};
 use gtk4 as gtk;
@@ -7,10 +7,10 @@ use gtk::{gdk, glib, graphene, gsk, prelude::*};
 use inku_doc::{LayerPart, LayerStack};
 use std::sync::Arc;
 
-/// Samples averaged per side for a rolled, zoomed-out view (the axis-aligned view uses GPU Lanczos3).
-const ROLL_MAX_SAMPLES: usize = 8;
+/// Samples averaged per side at most when zoomed out.
+const MAX_SAMPLES: usize = 8;
 
-/// The bytes of a rolled picture, shared between the cache (which slides them to the next
+/// The bytes of a sampled picture, shared between the cache (which slides them to the next
 /// picture when the view is panned) and the texture GTK uploads: no copy of either.
 struct SharedBytes(Arc<Vec<u8>>);
 
@@ -20,17 +20,17 @@ impl AsRef<[u8]> for SharedBytes {
     }
 }
 
-/// One resampled picture of a rolled view (premultiplied RGBA, 1 texel = 1 device pixel).
-struct RollPart {
+/// One sampled picture of the view (premultiplied RGBA, 1 texel = 1 device pixel).
+struct Part {
     bytes: Arc<Vec<u8>>,
     tex: gdk::Texture,
 }
 
-/// What `draw_rolled` keeps: a picture a little bigger than the window, sampled for one view.
+/// What `draw_sampled` keeps: a picture a little bigger than the window, sampled for one view.
 /// Panning only moves it (by whole device pixels, so it stays exact); it is resampled when the
 /// roll, zoom, mirror, window or drawing change, and only its newly exposed strips are sampled
 /// when the pan has carried it to the edge of what it covers.
-pub(crate) struct RollBuf {
+pub(crate) struct Sampled {
     /// What it was made from: `composite_stamp`, then everything about the view except the pan.
     key: (u64, [f64; 8]),
     /// The view's offset (ox, oy) the picture is "at"; the real offset can be up to half a
@@ -41,24 +41,19 @@ pub(crate) struct RollBuf {
     origin: (f64, f64),
     size: (usize, usize),
     /// The layers (up to the selected one while a transform floats, else all of them).
-    lower: RollPart,
+    lower: Part,
     /// While a transform floats: the layers above the selected one.
-    above: Option<RollPart>,
+    above: Option<Part>,
 }
 
 impl Scene {
-    /// The picture for a view rolled by some angle (not a quarter turn). Drawing the tiles
-    /// through a rotated transform with rotated clips is something GSK can only do by drawing
-    /// every tile off-screen first and then turning *that* image: slow with many tiles, blurred
-    /// by the filter, and the anti-aliased edges of neighbouring clips leave seams (which show
-    /// most where pixels are translucent, since overlapping the tiles to hide them blends the
-    /// overlap twice). So the screen's pixels are looked up here instead (on all cores, once per
-    /// change of the view or the drawing, not per frame) and drawn as one image 1:1 with the
-    /// screen: no tiles, no clips, nothing turned or scaled afterwards, so no seam is possible.
+    /// The document without the GPU canvas: the screen's pixels looked up on the CPU (on all
+    /// cores, once per change of the view or the drawing, not per frame) and drawn as one image 1:1
+    /// with the screen, at any roll: no tiles, nothing turned or scaled afterwards, so no seams.
     /// Where a canvas pixel is a screen pixel or more, the lookup is nearest neighbour (hard
     /// pixels); zoomed out it averages a few points per screen pixel instead of skipping most
     /// canvas pixels.
-    pub(crate) fn draw_rolled(&mut self, snap: &gtk::Snapshot, doc: &LayerStack, shown: &Shown) {
+    pub(crate) fn draw_sampled(&mut self, snap: &gtk::Snapshot, doc: &LayerStack, shown: &Shown) {
         let region = shown.region;
         inku_diag::perf::cpu_picture();
         let (rx0, ry0, rx1, ry1) = (region.0 as f64, region.1 as f64, region.2 as f64, region.3 as f64);
@@ -68,7 +63,7 @@ impl Scene {
         // per side when smoothing is on and the canvas is shown smaller than it is.
         let span = 1.0 / (v.zoom * dpi).max(1e-9);
         let n = match self.filter {
-            FilterMode::Smooth if span > 1.0 => (span.ceil() as usize).min(ROLL_MAX_SAMPLES),
+            FilterMode::Smooth if span > 1.0 => (span.ceil() as usize).min(MAX_SAMPLES),
             _ => 1,
         };
         // While a transform floats, the stack is drawn in two parts so the floating picture can sit
@@ -81,7 +76,7 @@ impl Scene {
             stamp,
             [v.zoom, v.angle, v.dpi, v.flip_x as u8 as f64, v.flip_y as u8 as f64, n as f64, rx1 - rx0, ry1 - ry0],
         );
-        let old = self.rolled.take();
+        let old = self.sampled.take();
         let fresh = old.filter(|c| c.key == key && (!upper_wanted || c.above.is_some()));
         // How far the pan has carried the picture, in whole device pixels.
         let slide = |a: f64, anchor: f64| ((a - anchor) * dpi).round() / dpi;
@@ -144,7 +139,7 @@ impl Scene {
                         strips.push(r(kx1, ky0, w - kx1, ky1 - ky0));
                     }
                 }
-                let make = |old_part: Option<&RollPart>, part: &dyn Fn() -> LayerPart| -> RollPart {
+                let make = |old_part: Option<&Part>, part: &dyn Fn() -> LayerPart| -> Part {
                     let mut out = vec![0u8; nbw * nbh * 4];
                     if let (Some(old_part), Some((sx, sy, ow, _))) = (old_part, kept)
                         && has_kept {
@@ -176,7 +171,7 @@ impl Scene {
                         nbw * 4,
                     )
                     .upcast::<gdk::Texture>();
-                    RollPart { bytes, tex }
+                    Part { bytes, tex }
                 };
                 let lower_part = || if split { LayerPart::UpToActive } else { LayerPart::All };
                 let lower = make(fresh.as_ref().map(|c| &c.lower), &lower_part);
@@ -185,7 +180,7 @@ impl Scene {
                 } else {
                     None
                 };
-                RollBuf { key, anchor, origin, size: (nbw, nbh), lower, above }
+                Sampled { key, anchor, origin, size: (nbw, nbh), lower, above }
             }
         };
         let (dx, dy) = (slide(v.ox, buf.anchor.0), slide(v.oy, buf.anchor.1));
@@ -208,6 +203,6 @@ impl Scene {
                 snap.pop();
             }
         }
-        self.rolled = Some(buf);
+        self.sampled = Some(buf);
     }
 }

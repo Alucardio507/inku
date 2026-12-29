@@ -1,10 +1,7 @@
 //! The canvas widget: GPU rendering + all pointer input.
 //!
 //! Rendering
-//!   Each visible tile is prefiltered with a GPU Lanczos3 mip pass when zoomed out, then sampled
-//!   linearly by GSK. At 100% zoom and above pixels stay hard, never blurred. The view can be rolled; at the cardinal directions the
-//!   tiles are snapped to whole device pixels, in between they are drawn in canvas space and
-//!   rotated by GSK. Only tiles that changed since the last frame are re-uploaded. Nothing is redrawn while
+//!   The document's tiles are drawn by the GPU canvas (`inku_render::scene`). Nothing is redrawn while
 //!   idle, and a redraw is requested at most once per frame by GTK's frame clock,
 //!   so the display runs at the monitor's refresh rate.
 //!
@@ -51,7 +48,7 @@ mod clipboard;
 mod selection;
 mod scene;
 mod effect;
-pub use self::effect::EffectAside;
+pub(crate) use self::effect::{run_effect, EffectLayer, EffectPreview, Previews};
 mod layers;
 mod document;
 mod camera;
@@ -163,15 +160,8 @@ pub(crate) struct State {
     xform_glint: RefCell<Option<((Xf, usize, usize), SelCache)>>,
     /// The transform tool (Ctrl+T) is running: the picked-up pixels float over the canvas.
     transform: Option<Transform>,
-    /// An effect's pop-up is open (its preview is an open edit of one layer): nothing may draw.
-    effect_active: bool,
-    /// Each layer as the running effect found it (by layer id; several when picked layers take
-    /// it together): what its previews are put together against (`doc::PreviewBase`), on the
-    /// effect's worker thread.
-    effect_bases: Vec<(u64, std::sync::Arc<inku_doc::PreviewBase>)>,
-    /// The newest effect result shown from the GPU per layer (see `effect_show_gpu`): read back
-    /// if it is kept without a result on the CPU.
-    effect_gpu: Vec<(u64, wgpu::Buffer)>,
+    /// The layers of the effect being set up (its bar is open): nothing may draw meanwhile.
+    effect_layers: Vec<EffectLayer>,
     /// The centre of the effect being set up, as fractions of the canvas's width and
     /// height, for effects that have one: a handle shows there and the pen or mouse moves it.
     effect_centre: Option<(f64, f64)>,
@@ -275,9 +265,7 @@ impl State {
             cursor_node: RefCell::new(None),
             cursor_textures: RefCell::new(Vec::new()),
             transform: None,
-            effect_active: false,
-            effect_bases: Vec::new(),
-            effect_gpu: Vec::new(),
+            effect_layers: Vec::new(),
             effect_centre: None,
             centre_moved: None,
             clip: None,

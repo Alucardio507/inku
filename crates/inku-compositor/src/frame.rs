@@ -258,7 +258,7 @@ impl GpuCanvas {
     }
 
     /// Composite `frame` and hand it to GTK as one texture. None if the GPU path failed (the
-    /// caller then switches back to the GSK tile path).
+    /// caller then samples the document on the CPU).
     pub fn render(&mut self, view: FrameView, frame: &Frame) -> Option<gdk::Texture> {
         self.tick += 1;
         self.flush_uploads();
@@ -492,7 +492,7 @@ impl GpuCanvas {
         }
         let commands = encoder.finish();
         if let Some(error) = pollster::block_on(scope.pop()) {
-            inku_diag::log::warn(format!("GPU canvas frame failed ({error}); back to the GSK tile path"));
+            inku_diag::log::warn(format!("GPU canvas frame failed ({error}); the canvas is sampled on the CPU"));
             return None;
         }
         // GTK reads the image as soon as it has the texture: the composite must be finished
@@ -500,7 +500,7 @@ impl GpuCanvas {
         // (The merges waiting go first: see `pending`.)
         let before = self.take_pending();
         if let Err(why) = self.fence.submit_after(before, commands, &self.targets[target_index]) {
-            inku_diag::log::warn(format!("GPU canvas frame {why}; back to the GSK tile path"));
+            inku_diag::log::warn(format!("GPU canvas frame {why}; the canvas is sampled on the CPU"));
             return None;
         }
 
@@ -512,7 +512,7 @@ impl GpuCanvas {
                 Some(texture)
             }
             Err(error) => {
-                inku_diag::log::warn(format!("GTK refused the GPU canvas image ({error}); back to the GSK tile path"));
+                inku_diag::log::warn(format!("GTK refused the GPU canvas image ({error}); the canvas is sampled on the CPU"));
                 None
             }
         }

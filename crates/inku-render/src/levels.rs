@@ -1,6 +1,5 @@
-//! The mip maths on the CPU: which zoom level a view wants and prefetches, the fade into the
-//! next one close to a switch (`coarser_fade`), a tile picture reduced for GDK (with
-//! `inku_mip::cpu`), and filling its border outside the canvas.
+//! Which zoom level a view wants and prefetches, and the fade into the next one close to a switch
+//! (`coarser_fade`).
 
 use super::*;
 
@@ -96,50 +95,4 @@ pub fn coarser_share(t: f64, from: f64) -> f32 {
 pub fn prefetch_ring(zoom: f64, _dpi: f64) -> i32 {
     let tile_px = (doc::TILE as f64 * zoom).max(1e-6);
     ((RING_LOGICAL_PX / tile_px).ceil() as i32).clamp(1, 4)
-}
-
-/// Convert source-buffer damage to mip-texel coordinates, rounding outward so every texel
-/// whose filter footprint can include a changed source pixel is updated. None means unknown/full.
-pub(super) fn mip_region_bounds(damage: IRect, mip_factor: u8) -> Option<(i32, i32, i32, i32)> {
-    if damage.x1 <= damage.x0 || damage.y1 <= damage.y0 {
-        return None;
-    }
-    let factor = mip_factor.max(1) as i32;
-    let side = doc::BUF / factor;
-    let support = if factor > 1 { 3 * factor } else { 0 };
-    let x0 = damage.x0.saturating_sub(support).div_euclid(factor).clamp(0, side);
-    let y0 = damage.y0.saturating_sub(support).div_euclid(factor).clamp(0, side);
-    let x1 = damage.x1.saturating_add(support).saturating_add(factor - 1).div_euclid(factor).clamp(0, side);
-    let y1 = damage.y1.saturating_add(support).saturating_add(factor - 1).div_euclid(factor).clamp(0, side);
-    (x1 > x0 && y1 > y0).then_some((x0, y0, x1 - x0, y1 - y0))
-}
-
-/// Prepare renderer-owned pixels from a tile's full-resolution picture (see `Job::picture`):
-/// as it is at full resolution, otherwise reduced to a mip image before its bytes reach GDK.
-pub(super) fn prepare_tile_pixels(picture: Vec<u32>, factor: usize, smooth: bool) -> Vec<u32> {
-    if factor == 1 {
-        return picture;
-    }
-    inku_mip::cpu::downsample_tile(&picture, doc::BUF as usize, factor, smooth)
-}
-
-/// Outside-canvas storage is transparent, but the texture repeats the nearest real edge pixel
-/// so fractional sampling cannot expose a bright/dark fringe around the canvas boundary
-/// (`doc::picture_clamp` says where).
-pub(super) fn clamp_outside(buf: &mut [u32], tx: i32, ty: i32, tw: i32, th: i32, cw: i32, ch: i32) {
-    let b = doc::BUF as usize;
-    let r = doc::picture_clamp(tx, ty, (tw, th), (cw, ch));
-    let (x_lo, x_hi, y_lo, y_hi) = (r.x0 as usize, r.x1 as usize, r.y0 as usize, r.y1 as usize);
-    for y in 0..b {
-        let row = &mut buf[y * b..(y + 1) * b];
-        let (first, last) = (row[x_lo], row[x_hi - 1]);
-        row[..x_lo].fill(first);
-        row[x_hi..].fill(last);
-    }
-    for y in 0..y_lo {
-        buf.copy_within(y_lo * b..(y_lo + 1) * b, y * b);
-    }
-    for y in y_hi..b {
-        buf.copy_within((y_hi - 1) * b..y_hi * b, y * b);
-    }
 }

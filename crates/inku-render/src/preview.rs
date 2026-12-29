@@ -3,15 +3,14 @@
 //! the UI thread), its result put into the layer's preview tiles (`show_effect`) and shown in
 //! place of the layer's own until the effect ends (`clear_effect`). Nothing goes through the
 //! CPU, and the document is not changed: the revisions the cache sees for the layer carry the
-//! preview's number (`layer_meta`), so each new preview is rebuilt like an edit, GPU to GPU
-//! (merged from the preview tiles: never built by the worker from the document's pixels).
+//! preview's number (`layer_meta`), so each new preview is rebuilt like an edit, GPU to GPU.
 
 use super::*;
 
 /// A layer's effect preview: a `SOURCE` slot per tile of the grid (row by row), and its
 /// number (the newest preview's).
 pub(super) struct GpuPreview {
-    pub(super) slots: Vec<Rc<inku_compositor::GpuSlot>>,
+    pub(super) slots: Vec<Rc<GpuSlot>>,
     pub(super) epoch: u64,
 }
 
@@ -44,7 +43,6 @@ impl TileTextureCache {
         let Some(layer_id) = stack.layer_id(layer_index) else { return false };
         let (tw, th) = stack.tile_grid();
         let count = (tw * th) as usize;
-        self.hidden_previews.remove(&layer_id);
         let slots = match self.previews.remove(&layer_id) {
             Some(preview) if preview.slots.len() == count => preview.slots,
             _ => {
@@ -54,12 +52,13 @@ impl TileTextureCache {
                 slots
             }
         };
-        let refs: Vec<&inku_compositor::GpuSlot> = slots.iter().map(|s| &**s).collect();
+        let refs: Vec<&GpuSlot> = slots.iter().map(|s| &**s).collect();
         let (w, h) = (stack.width(), stack.height());
         let Some(gpu) = self.gpu.as_mut() else { return false };
         if !gpu.put_flat(result, &refs, (tw as u32, th as u32), (w as u32, h as u32)) {
             return false;
         }
+        self.signature = None;
         self.preview_epoch += 1;
         self.previews.insert(layer_id, GpuPreview { slots, epoch: self.preview_epoch });
         true
@@ -68,30 +67,8 @@ impl TileTextureCache {
     /// The layer `layer_id` is shown as the document has it again (its effect preview, if any,
     /// is dropped: rebuilt from the document like an edit).
     pub fn clear_effect(&mut self, layer_id: u64) {
+        self.signature = None;
         self.previews.remove(&layer_id);
-        self.hidden_previews.remove(&layer_id);
-    }
-
-    /// Show the layer `layer_id` as the document has it while its effect preview is put aside
-    /// (the preview button held); `unhide_effect` brings the preview back. False if it showed none.
-    pub fn hide_effect(&mut self, layer_id: u64) -> bool {
-        let Some(preview) = self.previews.remove(&layer_id) else { return false };
-        self.hidden_previews.insert(layer_id, preview);
-        true
-    }
-
-    /// The preview `hide_effect` put aside is shown again (a new number: rebuilt). False if none.
-    pub fn unhide_effect(&mut self, layer_id: u64) -> bool {
-        let Some(mut preview) = self.hidden_previews.remove(&layer_id) else { return false };
-        self.preview_epoch += 1;
-        preview.epoch = self.preview_epoch;
-        self.previews.insert(layer_id, preview);
-        true
-    }
-
-    /// Whether the layer `layer_id` shows an effect preview made on the GPU.
-    pub fn shows_effect(&self, layer_id: u64) -> bool {
-        self.previews.contains_key(&layer_id)
     }
 
     /// Whether the layer `layer_index` shows an effect preview.

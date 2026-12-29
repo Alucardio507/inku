@@ -56,7 +56,7 @@ impl State {
     /// Can a Ctrl+Alt press start a brush resize right now? Only where a brush is what a plain
     /// press would use (not while selecting, transforming, picking a colour or panning).
     pub(super) fn can_start_resize(&self) -> bool {
-        self.mode == Mode::Idle && self.transform.is_none() && !self.picking && !self.selecting && !self.space && !self.effect_active
+        self.mode == Mode::Idle && self.transform.is_none() && !self.picking && !self.selecting && !self.space && !self.effect_active()
     }
 
     /// Start a brush resize at screen point (x, y): lock the brush there and put the knob where

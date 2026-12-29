@@ -627,8 +627,9 @@ impl LayerStack {
         self.layers.get(index)?.doc.thumbnail_rgba(max_w, max_h)
     }
 
-    /// A copy of a layer's pixels for an effect: (width, height, premultiplied pixels).
-    pub fn layer_pixels(&self, index: usize) -> Result<(usize, usize, Vec<u32>), &'static str> {
+    /// What an effect's previews of this layer start from (see `Doc::preview_base`), or why it
+    /// cannot take an effect.
+    pub fn layer_preview_base(&self, index: usize) -> Result<PreviewBase, &'static str> {
         let layer = self.layers.get(index).ok_or("That layer is gone")?;
         if layer.locked {
             return Err("That layer is locked");
@@ -636,31 +637,13 @@ impl LayerStack {
         if !layer.visible {
             return Err("That layer is hidden: show it to change it");
         }
-        Ok(layer.doc.read_pixels())
+        Ok(layer.doc.preview_base())
     }
 
-    /// Shows an effect's result on a layer as an open edit (see `Doc::write_pixels_open`),
-    /// replacing the previous preview if there was one.
-    pub fn preview_layer_pixels(&mut self, index: usize, px: &[u32]) -> bool {
-        self.sync_history();
-        match self.layers.get_mut(index) {
-            Some(layer) if !layer.locked => {
-                layer.doc.abort_stroke();
-                layer.doc.write_pixels_open(px)
-            }
-            _ => false,
-        }
-    }
-
-    /// What an effect's previews of this layer start from (see `Doc::preview_base`).
-    pub fn layer_preview_base(&self, index: usize) -> Option<PreviewBase> {
-        self.layers.get(index).filter(|l| !l.locked).map(|l| l.doc.preview_base())
-    }
-
-    /// `preview_layer_pixels` for a preview already put together off the UI thread
-    /// (`PreviewBase::prepare`): only tiles are swapped. False if the layer is no longer what
-    /// `base` was taken from (nothing changed; use `preview_layer_pixels`).
-    pub fn preview_layer_prepared(&mut self, index: usize, base: &PreviewBase, prep: PreparedPixels) -> bool {
+    /// Shows an effect's result on a layer as an open edit, in place of the previous preview (see
+    /// `Doc::show_prepared`). False if the layer is locked or no longer what `base` was taken
+    /// from (nothing changed).
+    pub fn preview_layer(&mut self, index: usize, base: &PreviewBase, prep: PreparedPixels) -> bool {
         self.sync_history();
         match self.layers.get_mut(index) {
             Some(layer) if !layer.locked => layer.doc.show_prepared(base, prep),
@@ -673,7 +656,7 @@ impl LayerStack {
         self.layers.get(index)?.doc.open_preview()
     }
 
-    /// Ends the open edit of `preview_layer_pixels`: `keep` makes it one undo step (true if the
+    /// Ends the open edit of `preview_layer`: `keep` makes it one undo step (true if the
     /// picture changed), otherwise the layer is exactly as it was.
     pub fn finish_layer_preview(&mut self, index: usize, keep: bool) -> bool {
         self.sync_history();

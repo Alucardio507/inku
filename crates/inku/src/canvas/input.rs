@@ -229,12 +229,12 @@ impl State {
             // An effect is being set up: the picture can be moved about, never drawn on.
             // An effect with a centre: the left button (pen tip) puts the centre where it
             // touches, and drags it from there.
-            1 if self.effect_active && self.effect_centre.is_some() && !self.space => {
+            1 if self.effect_active() && self.effect_centre.is_some() && !self.space => {
                 self.mode = Mode::Centre;
                 self.button = button;
                 self.centre_drag(x, y);
             }
-            1 | 2 if self.effect_active => self.begin_view_drag(button, x, y),
+            1 | 2 if self.effect_active() => self.begin_view_drag(button, x, y),
             1 if !self.space && self.transform.is_some() => self.begin_xform_drag(x, y),
             1 if self.picking && !self.space => { self.pick_at(x, y); },
             // N held: an edge or corner resizes the canvas; elsewhere a press does nothing (it is
