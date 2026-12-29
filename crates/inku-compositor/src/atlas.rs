@@ -224,14 +224,10 @@ impl GpuCanvas {
                     ..Default::default()
                 });
                 let bind = |sampler: &wgpu::Sampler| {
-                    device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("inku canvas atlas page"),
-                        layout: &self.atlas_layout,
-                        entries: &[
-                            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
-                            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
-                        ],
-                    })
+                    util::bind(device, "inku canvas atlas page", &self.atlas_layout, &[
+                        wgpu::BindingResource::TextureView(&view),
+                        wgpu::BindingResource::Sampler(sampler),
+                    ])
                 };
                 let linear = bind(&self.linear);
                 let page = self.pages[exp as usize].insert(Page { texture, linear })?;
@@ -290,7 +286,7 @@ impl GpuCanvas {
         }
         let buffer = self.uploads_buf.get_or_insert_with(|| {
             let usage = wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
-            inku_gpu::make_buffer(&self.context.device, "inku canvas uploads", UPLOAD_CAPACITY, usage)
+            util::buffer(&self.context.device, "inku canvas uploads", UPLOAD_CAPACITY, usage)
         });
         self.context.queue.write_buffer(buffer, self.uploads_used, pixels);
         self.uploads.push((slot.clone(), self.uploads_used));
@@ -361,12 +357,7 @@ impl GpuCanvas {
             layout.push((size, side, row));
             size += (row as u64 * side as u64).next_multiple_of(256);
         }
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("inku slots readback (verification)"),
-            size: size.max(256),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
+        let buffer = util::buffer(device, "inku slots readback (verification)", size.max(256), wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ);
         let mut encoder = device.create_command_encoder(&Default::default());
         for (slot, &(offset, side, row)) in slots.iter().zip(&layout) {
             let page = self.pages[slot.exp as usize].get(slot.page as usize)?;

@@ -18,34 +18,11 @@ impl DocData {
     }
 }
 
-/// One layer as it goes into a file: its properties, and its pixels as straight-alpha RGBA8
-/// (`None` when the layer is empty).
-pub struct LayerExport {
-    pub name: String,
-    pub visible: bool,
-    pub locked: bool,
-    pub opacity: f32,
-    /// Straight-alpha RGBA8 pixels with explicit dimensions, stride and colour-space metadata.
-    pub rgba: Option<PixelBuffer>,
-}
-
-/// Everything a save needs, copied out of the live document so a worker thread can have it:
-/// the picture as it looks (straight-alpha RGBA8, transparency kept) and every layer.
-pub struct Snapshot {
-    pub w: u32,
-    pub h: u32,
-    /// Flattened straight-alpha RGBA8 buffer (transparency preserved).
-    pub composite: PixelBuffer,
-    /// Bottom to top.
-    pub layers: Vec<LayerExport>,
-    pub active: usize,
-}
-
 /// Immutable, revision-tagged document state suitable for handing to a background worker.
 /// Cloning it only increments tile `Arc` counts and copies layer metadata; full-resolution
-/// compositing and straight-alpha extraction happen in `prepare`, never on the GTK thread.
+/// compositing and straight-alpha extraction happen as the save asks for them, never on the GTK thread.
 #[derive(Clone)]
-pub struct SnapshotSource {
+pub struct Snapshot {
     pub(super) w: u32,
     pub(super) h: u32,
     pub(super) active: usize,
@@ -65,78 +42,18 @@ pub(super) struct LayerSnapshot {
     pub(super) tiles: Vec<Option<Arc<Vec<u32>>>>,
 }
 
-impl SnapshotSource {
+impl Snapshot {
     pub fn state_id(&self) -> u64 { self.state_id }
     pub fn document_id(&self) -> u64 { self.document_id }
     pub fn document_revision(&self) -> u64 { self.document_revision }
     pub fn dimensions(&self) -> (u32, u32) { (self.w, self.h) }
     pub fn layer_count(&self) -> usize { self.layers.len() }
-
-    /// Materialise a save-ready `Snapshot` with every layer in memory at once. Real saves no
-    /// longer use this (see `io::SaveInput`: one layer at a time); tests still do.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn prepare(self) -> Result<Snapshot, String> {
-        let pixels = (self.w as usize)
-            .checked_mul(self.h as usize)
-            .ok_or_else(|| "document dimensions overflow address space".to_string())?;
-        let nonempty_layers = self.layers.iter().filter(|layer| !snapshot_layer_is_blank(layer)).count();
-        let layer_bytes = pixels.checked_mul(4)
-            .and_then(|n| n.checked_mul(nonempty_layers))
-            .ok_or_else(|| "layer export size overflows address space".to_string())?;
-        let composite_bytes = pixels.checked_mul(4)
-            .ok_or_else(|| "composite export size overflows address space".to_string())?;
-        let estimated = layer_bytes.checked_add(composite_bytes)
-            .ok_or_else(|| "snapshot memory estimate overflows address space".to_string())?;
-        // The budget follows the memory the machine actually has free instead of a fixed 2 GiB:
-        // a 16384x16384 canvas with two layers needs ~3 GiB to export, which a fixed cap refused
-        // (the drawing could not be saved) while 17 GB were free. Half of what is available
-        // leaves room for the encoder's own transient copies; never go below the old 2 GiB floor.
-        // (Five eighths now: a 3-layer 16k canvas needs 4.0 GiB and was refused at a 3.9 GiB
-        // budget with 8.5 GB free. The save's own conversion buffers are one layer at a time.)
-        const MIN_SNAPSHOT_PREP_BYTES: usize = 2 * 1024 * 1024 * 1024;
-        let max_snapshot_prep_bytes = available_memory_bytes()
-            .map(|avail| (avail / 8 * 5) as usize)
-            .unwrap_or(MIN_SNAPSHOT_PREP_BYTES)
-            .max(MIN_SNAPSHOT_PREP_BYTES);
-        if estimated > max_snapshot_prep_bytes {
-            return Err(format!(
-                "preparing this export needs about {:.1} GiB for composite and layer buffers; the safe preparation budget is {:.1} GiB",
-                estimated as f64 / (1024.0 * 1024.0 * 1024.0),
-                max_snapshot_prep_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-            ));
-        }
-
-        let composite = snapshot_rgba_buffer(
-            self.w,
-            self.h,
-            composite_snapshot_rgba(self.w, self.h, &self.layers)?,
-        )?;
-        let mut layers = Vec::with_capacity(self.layers.len());
-        for layer in &self.layers {
-            let rgba = if snapshot_layer_is_blank(layer) {
-                None
-            } else {
-                Some(snapshot_rgba_buffer(
-                    self.w,
-                    self.h,
-                    snapshot_layer_rgba(self.w, self.h, layer)?,
-                )?)
-            };
-            layers.push(LayerExport {
-                name: layer.name.clone(),
-                visible: layer.visible,
-                locked: layer.locked,
-                opacity: layer.opacity as f32,
-                rgba,
-            });
-        }
-        Ok(Snapshot { w: self.w, h: self.h, composite, layers, active: self.active })
-    }
 }
 
-/// What a save reads (see `io::SaveInput`): the composite and the layers are built one at a
-/// time, on the save worker, when asked.
-impl SnapshotSource {
+/// What a save reads its pixels from. Buffers are built ONE AT A TIME, on the save worker, when
+/// asked, and dropped again: a 16384x16384 drawing with five layers never holds five 1 GiB layer
+/// copies plus a composite (that pushed the process past 23 GB and made the save refuse).
+impl Snapshot {
     pub fn active(&self) -> usize { self.active }
     /// name, visible, locked, opacity
     pub fn layer_props(&self, i: usize) -> (String, bool, bool, f32) {
@@ -172,14 +89,6 @@ pub fn available_memory_bytes() -> Option<u64> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     let kb: u64 = text.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?.split_whitespace().next()?.parse().ok()?;
     Some(kb * 1024)
-}
-
-pub(super) fn snapshot_rgba_buffer(w: u32, h: u32, data: Vec<u8>) -> Result<PixelBuffer, String> {
-    let stride = usize::try_from(w)
-        .ok()
-        .and_then(|width| width.checked_mul(4))
-        .ok_or_else(|| "RGBA row size overflows address space".to_string())?;
-    PixelBuffer::from_u8(w, h, stride, PixelLayout::Rgba8, AlphaMode::Straight, ColorSpace::Unspecified, data)
 }
 
 pub(super) fn zeroed_bytes(len: usize, purpose: &str) -> Result<Vec<u8>, String> {
@@ -322,12 +231,6 @@ pub(super) fn unpremultiply(r: u8, g: u8, b: u8, a: u8) -> [u8; 4] {
     }
 }
 
-/// Build tile data from decoded RGBA8 pixels. See `data_from_pixels`. (The loaders hand their
-/// pixels to `data_from_pixels` as they are; tests build pictures from RGBA here.)
-pub fn data_from_rgba(w: i32, h: i32, rgba: &[u8]) -> DocData {
-    data_from_pixels(w, h, 4, rgba)
-}
-
 /// Build tile data straight from decoded pixels with `ch` interleaved 8-bit channels per pixel
 /// (1 = grey, 2 = grey + alpha, 3 = RGB, 4 = RGBA), so a decoder's output never has to be
 /// expanded to RGBA first (that would be a serial pass over, and a copy of, the whole image).
@@ -387,9 +290,9 @@ pub(super) fn build_tile(tx: i32, ty: i32, w: i32, h: i32, ch: usize, px: &[u8])
 impl LayerStack {
     /// Capture an immutable, revision-tagged source for an asynchronous save. Tile data is
     /// shared by reference count; the next edit to a shared tile performs copy-on-write.
-    pub fn snapshot_shared(&self) -> SnapshotSource {
+    pub fn snapshot_shared(&self) -> Snapshot {
         let (w, h) = (self.active_doc().width() as u32, self.active_doc().height() as u32);
-        SnapshotSource {
+        Snapshot {
             w,
             h,
             active: self.active,
@@ -405,13 +308,6 @@ impl LayerStack {
                 tiles: layer.doc.tiles.iter().map(|tile| tile.as_ref().map(|tile| tile.pix.clone())).collect(),
             }).collect(),
         }
-    }
-
-    /// Synchronous convenience for tests and non-UI callers. UI saves must use `snapshot_shared`
-    /// and prepare the result on a worker.
-    #[cfg(test)]
-    pub fn snapshot(&self) -> Snapshot {
-        self.snapshot_shared().prepare().expect("snapshot preparation failed")
     }
 
     /// The visible layers composited as in a saved file.

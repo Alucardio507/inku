@@ -101,25 +101,7 @@ impl Stroke {
     /// it, which must therefore stay as it was before the stroke.
     pub fn write_elsewhere(&mut self, to: Elsewhere) {
         debug_assert!(self.engines.is_empty(), "write_elsewhere after the first sample");
-        for e in &mut self.engines {
-            e.hold(true);
-        }
         self.elsewhere = Some(to);
-    }
-
-    /// The results go into the document again from now on (what was kept goes elsewhere
-    /// first).
-    pub fn stop_elsewhere(&mut self) {
-        self.ship();
-        for e in &mut self.engines {
-            e.hold(false);
-        }
-        self.elsewhere = None;
-    }
-
-    /// Whether the results go elsewhere (`write_elsewhere`).
-    pub fn writes_elsewhere(&self) -> bool {
-        self.elsewhere.is_some()
     }
 
     /// Hand what the engines kept to `elsewhere`, in order. True if anything went.
@@ -135,27 +117,21 @@ impl Stroke {
         shipped
     }
 
-    /// `detach` for a stroke that writes elsewhere: the path's last pieces are drawn and
+    /// `finish` for a stroke that writes elsewhere: the path's last pieces are drawn and
     /// everything still on its way goes to `elsewhere` as well (waited for there). The document
     /// is not written. `elsewhere` is let go of: nothing more goes there.
     pub fn end_elsewhere(&mut self, doc: &mut Doc) {
         self.end_path(doc);
         let Some(mut to) = self.elsewhere.take() else { return };
         for e in &mut self.engines {
-            if let Some(job) = e.take_held() {
+            let rest = e.detach().or_else(|| {
+                // (The device failed: what came back is kept and goes too.)
+                e.collect(doc, Collect::All);
+                e.take_held()
+            });
+            if let Some(job) = rest {
                 to(job);
             }
-            match e.detach() {
-                Some(part) => to(part),
-                None => {
-                    // (The device failed: what came back is kept and goes too.)
-                    e.collect(doc, Collect::All);
-                    if let Some(job) = e.take_held() {
-                        to(job);
-                    }
-                }
-            }
-            e.hold(false);
         }
     }
 
@@ -193,39 +169,6 @@ impl Stroke {
         for e in &mut self.engines {
             e.collect(doc, Collect::All);
         }
-    }
-
-    /// `finish` elsewhere: the path's last pieces are drawn, and what is still on its way from
-    /// the GPU is taken out of the engines, to be waited for and written into a sink on another
-    /// thread (`inku_doc::TileWrites`) instead of here. None if an engine could not (the device
-    /// failed): everything was written here then, as `finish` does.
-    pub fn detach(&mut self, doc: &mut Doc) -> Option<crate::readback::Detached> {
-        self.end_path(doc);
-        let mut parts: Vec<crate::readback::Detached> = Vec::with_capacity(self.engines.len());
-        let mut here = false;
-        for e in &mut self.engines {
-            match e.detach() {
-                Some(part) if !here => parts.push(part),
-                Some(part) => part(doc),
-                None => {
-                    // (In order: what earlier engines handed over goes in first, as `finish`
-                    // would write it, and the rest of the stroke here too.)
-                    for part in parts.drain(..) {
-                        part(doc);
-                    }
-                    e.collect(doc, Collect::All);
-                    here = true;
-                }
-            }
-        }
-        if here {
-            return None;
-        }
-        Some(Box::new(move |sink: &mut dyn inku_doc::PixelSink| {
-            for part in parts {
-                part(sink);
-            }
-        }))
     }
 
     /// The pen has lifted: draw what the path still owes (the stabiliser catching up, the last

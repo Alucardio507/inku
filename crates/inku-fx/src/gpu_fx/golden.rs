@@ -218,23 +218,13 @@ fn a_device_input_gives_the_same_pixels() {
         let p = params(s.kind, &s.set);
         let px = picture(w, h);
         let bytes = (w * h * 4) as u64;
-        let input = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("test input"),
-            size: bytes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let input = util::buffer(device, "test input", bytes, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST);
         context.queue.write_buffer(&input, 0, bytemuck::cast_slice(&px));
         let Some(result) = run_on_device(s.kind, &p, w, h, &input) else {
             declined.push(name);
             continue;
         };
-        let readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("test readback"),
-            size: bytes,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
+        let readback = util::buffer(device, "test readback", bytes, wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         encoder.copy_buffer_to_buffer(&result, 0, &readback, 0, bytes);
         context.submit("test", [encoder.finish()]);

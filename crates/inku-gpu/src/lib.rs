@@ -139,10 +139,6 @@ pub fn initialization_finished() -> bool {
     matches!(*state().lock().unwrap_or_else(|e| e.into_inner()), InitState::Ready | InitState::Failed)
 }
 
-pub fn make_buffer(device: &wgpu::Device, label: &str, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
-    device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false })
-}
-
 /// Video memory is taken in blocks this big (the first ones of a kind smaller), what is bigger
 /// on its own. (With wgpu's usual 256 MiB one small texture left in a block kept all of it:
 /// 3.3 GB stayed taken for 0.8 GB in use after the canvas gave its pages back.)

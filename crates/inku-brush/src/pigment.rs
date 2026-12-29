@@ -329,8 +329,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         });
         let bytes = (n * 16) as u64;
         let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
-        let outp = inku_gpu::make_buffer(device, "pigment out", bytes, usage);
-        let read = inku_gpu::make_buffer(device, "pigment read", bytes, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+        let outp = inku_gpu::util::buffer(device, "pigment out", bytes, usage);
+        let read = inku_gpu::util::buffer(device, "pigment read", bytes, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &pipe.get_bind_group_layout(0),

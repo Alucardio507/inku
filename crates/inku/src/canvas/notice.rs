@@ -7,7 +7,7 @@ use super::*;
 pub(super) const HIDDEN_LAYER: &str = "This layer is hidden: show it to change it";
 pub(super) const GPU_LOST: &str = "The GPU was reset: save, then restart inku to draw again";
 
-/// The off-screen direction hint's state (see `draw_offscreen_hint`).
+/// The off-screen direction hint's state (see `step_hint`).
 #[derive(Clone, Copy, Default)]
 pub(super) struct Hint {
     /// How much of it shows now, 0..1 (eased towards what the distance asks for).
@@ -20,8 +20,6 @@ pub(super) struct Hint {
     pub(super) gap: f32,
     /// Showing or fading: the frame clock should keep redrawing.
     pub(super) live: bool,
-    /// This frame's light went out with the GPU overlay (else the GSK fallback draws it).
-    pub(super) on_gpu: bool,
 }
 
 impl Hint {
@@ -97,49 +95,6 @@ impl State {
     /// accent.
     pub(super) fn hint_colours(&self) -> ([f32; 3], [f32; 3], f32, f32) {
         self.backdrop.hint_colours().unwrap_or(([0.86, 0.91, 1.0], [0.2, 0.55, 1.0], 0.0, 0.3))
-    }
-
-    /// Without the GPU overlay: a soft glow from the window's edge, where the line from the
-    /// window's middle to the canvas's leaves it (worked out afresh every frame).
-    pub(super) fn draw_offscreen_hint(&mut self, snap: &gtk::Snapshot, (w, h): (i32, i32)) {
-        if !self.hint.live || self.hint.on_gpu {
-            return;
-        }
-        let (cw, ch) = (self.doc.width() as f64, self.doc.height() as f64);
-        let (mx, my) = self.view.to_screen(cw * 0.5, ch * 0.5);
-        let (cx, cy) = (w as f32 * 0.5, h as f32 * 0.5);
-        let (dx, dy) = (mx as f32 - cx, my as f32 - cy);
-        let len = dx.hypot(dy);
-        if len < 1.0 {
-            return;
-        }
-        let (dx, dy) = (dx / len, dy / len);
-        let tx = if dx.abs() > 1e-4 { cx / dx.abs() } else { f32::MAX };
-        let ty = if dy.abs() > 1e-4 { cy / dy.abs() } else { f32::MAX };
-        // (Back in view, the canvas's middle is nearer than the edge: the glow sits there.)
-        let t = tx.min(ty).min(len);
-        let (px, py) = (cx + dx * t, cy + dy * t);
-        let radius = self.hint.spread();
-        let (near, _, k, _) = self.hint_colours();
-        let peak = self.hint.strength(glib::monotonic_time()) * 0.9 * (1.0 + 0.4 * k);
-        let [r, g, b] = near;
-        let stops = [
-            gsk::ColorStop::new(0.0, gdk::RGBA::new(r, g, b, peak)),
-            gsk::ColorStop::new(0.2, gdk::RGBA::new(r, g, b, peak * 0.72)),
-            gsk::ColorStop::new(0.4, gdk::RGBA::new(r, g, b, peak * 0.40)),
-            gsk::ColorStop::new(0.6, gdk::RGBA::new(r, g, b, peak * 0.17)),
-            gsk::ColorStop::new(0.8, gdk::RGBA::new(r, g, b, peak * 0.045)),
-            gsk::ColorStop::new(1.0, gdk::RGBA::new(r, g, b, 0.0)),
-        ];
-        snap.append_radial_gradient(
-            &graphene::Rect::new(px - radius, py - radius, 2.0 * radius, 2.0 * radius),
-            &graphene::Point::new(px, py),
-            radius,
-            radius,
-            0.0,
-            1.0,
-            &stops,
-        );
     }
 }
 

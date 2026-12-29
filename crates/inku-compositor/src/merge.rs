@@ -125,7 +125,7 @@ impl Merge {
             let have = old.as_ref().map_or([0; 5], |b| [b.jobs.1, b.entries.1, b.luts.1, b.acc.1, b.steps.1]);
             let size = |i: usize| need[i].max(have[i]).max(256).next_power_of_two();
             let buffer = |label: &str, size: u64, usage: wgpu::BufferUsages| {
-                (device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage: usage | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }), size)
+                (util::buffer(device, label, size, usage | wgpu::BufferUsages::COPY_DST), size)
             };
             let storage = wgpu::BufferUsages::STORAGE;
             let jobs = buffer("inku layer merge jobs", size(0), storage);
@@ -133,20 +133,13 @@ impl Merge {
             let luts = buffer("inku layer merge opacity tables", size(2), storage);
             let acc = buffer("inku layer merge accumulators", size(3), storage);
             let steps = buffer("inku layer merge steps", size(4), wgpu::BufferUsages::UNIFORM);
-            let data = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("inku layer merge data"),
-                layout: &self.data_layout,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: jobs.0.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: entries.0.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: luts.0.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: acc.0.as_entire_binding() },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &steps.0, offset: 0, size: wgpu::BufferSize::new(16) }),
-                    },
-                ],
-            });
+            let data = util::bind(device, "inku layer merge data", &self.data_layout, &[
+                jobs.0.as_entire_binding(),
+                entries.0.as_entire_binding(),
+                luts.0.as_entire_binding(),
+                acc.0.as_entire_binding(),
+                wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &steps.0, offset: 0, size: wgpu::BufferSize::new(16) }),
+            ]);
             self.buffers = Some(MergeBuffers { jobs, entries, luts, acc, steps, data });
         }
     }
@@ -189,83 +182,31 @@ impl Merge {
 
 impl Merge {
     fn new(device: &wgpu::Device) -> Result<Merge, String> {
-        use inku_gpu::util::storage_entry;
+        use inku_gpu::util::{self, storage_entry};
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("inku layer merge"),
-            source: wgpu::ShaderSource::Wgsl(format!("const TILE: i32 = {};\nconst GUTTER: i32 = {};\n{MERGE_WGSL}", inku_doc::TILE, inku_doc::GUTTER).into()),
-        });
+        let module = util::shader(device, "inku layer merge", format!("const TILE: i32 = {};\nconst GUTTER: i32 = {};\n{MERGE_WGSL}", inku_doc::TILE, inku_doc::GUTTER));
         let compute = wgpu::ShaderStages::COMPUTE;
-        let data_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("inku layer merge data"),
-            entries: &[
-                storage_entry(0, compute, true),
-                storage_entry(1, compute, true),
-                storage_entry(2, compute, true),
-                storage_entry(3, compute, false),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: compute,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: true,
-                        min_binding_size: wgpu::BufferSize::new(16),
-                    },
-                    count: None,
-                },
-            ],
-        });
-        let source_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("inku layer merge source page"),
-            entries: &[inku_gpu::util::texture_entry(0, compute, wgpu::TextureViewDimension::D2Array, false)],
-        });
-        let target_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("inku layer merge target page"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: compute,
-                ty: wgpu::BindingType::StorageTexture {
-                    access: wgpu::StorageTextureAccess::WriteOnly,
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    view_dimension: wgpu::TextureViewDimension::D2Array,
-                },
-                count: None,
-            }],
-        });
+        let data_layout = util::bind_layout(device, "inku layer merge data", &[
+            storage_entry(0, compute, true),
+            storage_entry(1, compute, true),
+            storage_entry(2, compute, true),
+            storage_entry(3, compute, false),
+            wgpu::BindGroupLayoutEntry { binding: 4, visibility: compute, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: true, min_binding_size: wgpu::BufferSize::new(16), }, count: None, },
+        ]);
+        let source_layout = util::bind_layout(device, "inku layer merge source page", &[inku_gpu::util::texture_entry(0, compute, wgpu::TextureViewDimension::D2Array, false)]);
+        let target_layout = util::bind_layout(device, "inku layer merge target page", &[
+            wgpu::BindGroupLayoutEntry { binding: 1, visibility: compute, ty: wgpu::BindingType::StorageTexture { access: wgpu::StorageTextureAccess::WriteOnly, format: wgpu::TextureFormat::Rgba8Unorm, view_dimension: wgpu::TextureViewDimension::D2Array, }, count: None, },
+        ]);
         let pipeline = |entry: &str, page_layout: &wgpu::BindGroupLayout| {
-            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("inku layer merge"),
-                bind_group_layouts: &[Some(&data_layout), Some(page_layout)],
-                immediate_size: 0,
-            });
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("inku layer merge"),
-                layout: Some(&layout),
-                module: &module,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
+            let layout = util::pipeline_layout(device, "inku layer merge", &[Some(&data_layout), Some(page_layout)]);
+            util::compute(device, "inku layer merge", Some(&layout), &module, entry)
         };
         let merge = pipeline("merge", &source_layout);
         let store = pipeline("store", &target_layout);
         let empty = {
-            let texture = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("inku layer merge empty source"),
-                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            });
+            let texture = util::texture(device, "inku layer merge empty source", (1, 1, 1), wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureUsages::TEXTURE_BINDING);
             let view = texture.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("inku layer merge empty source"),
-                layout: &source_layout,
-                entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) }],
-            })
+            util::bind(device, "inku layer merge empty source", &source_layout, &[wgpu::BindingResource::TextureView(&view)])
         };
         if let Some(error) = pollster::block_on(scope.pop()) {
             return Err(error.to_string());

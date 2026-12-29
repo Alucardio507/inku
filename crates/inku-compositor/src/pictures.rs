@@ -8,7 +8,7 @@
 use super::{Affine, MAX_TARGETS, OFFSCREEN_FRAMES, SharedFormat, Target};
 use gtk4::gdk;
 use inku_gpu::GpuContext;
-use inku_gpu::util::{sampler_entry, storage_entry, texture_entry, uniform_entry};
+use inku_gpu::util::{self, sampler_entry, storage_entry, texture_entry, uniform_entry};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -187,53 +187,17 @@ impl Pictures {
         let (context, display) = super::shared_device()?;
         let device = &context.device;
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("inku wall"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("inku wall"),
-            entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT), storage_entry(1, wgpu::ShaderStages::VERTEX_FRAGMENT, true)],
-        });
-        let page_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("inku wall page"),
-            entries: &[texture_entry(0, wgpu::ShaderStages::FRAGMENT, wgpu::TextureViewDimension::D2Array, true), sampler_entry(1, wgpu::ShaderStages::FRAGMENT)],
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("inku wall"),
-            bind_group_layouts: &[Some(&layout), Some(&page_layout)],
-            immediate_size: 0,
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("inku wall"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("inku wall"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            ..Default::default()
-        });
-        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("inku wall uniform"),
-            size: std::mem::size_of::<WallUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let module = util::shader(device, "inku wall", SHADER);
+        let layout = util::bind_layout(device, "inku wall", &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT), storage_entry(1, wgpu::ShaderStages::VERTEX_FRAGMENT, true)]);
+        let page_layout = util::bind_layout(device, "inku wall page", &[
+            texture_entry(0, wgpu::ShaderStages::FRAGMENT, wgpu::TextureViewDimension::D2Array, true),
+            sampler_entry(1, wgpu::ShaderStages::FRAGMENT),
+        ]);
+        let pipeline_layout = util::pipeline_layout(device, "inku wall", &[Some(&layout), Some(&page_layout)]);
+        let over = wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING;
+        let pipeline = util::draw_pipeline(device, "inku wall", &pipeline_layout, &module, ["vs", "fs"], &[(wgpu::TextureFormat::Rgba8Unorm, Some(over))]);
+        let sampler = util::linear_sampler(device, "inku wall");
+        let uniform = util::buffer(device, "inku wall uniform", std::mem::size_of::<WallUniform>() as u64, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
         let insts = Self::inst_buffer(device, 1 << 16);
         let nothing = Self::page(&context, &page_layout, &sampler, 1, 1, 1).bind;
         if let Some(error) = pollster::block_on(scope.pop()) {
@@ -259,12 +223,7 @@ impl Pictures {
     }
 
     fn inst_buffer(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
-        device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("inku wall pictures"),
-            size,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        })
+        util::buffer(device, "inku wall pictures", size, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST)
     }
 
     fn page(context: &GpuContext, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, side: u32, slots: u32, levels: u32) -> Page {
@@ -279,14 +238,7 @@ impl Pictures {
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
-        let bind = context.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("inku wall page"),
-            layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
-            ],
-        });
+        let bind = util::bind(&context.device, "inku wall page", layout, &[wgpu::BindingResource::TextureView(&view), wgpu::BindingResource::Sampler(sampler)]);
         Page { texture, bind, slots }
     }
 
@@ -421,11 +373,7 @@ impl Pictures {
         }
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
         queue.write_buffer(&self.insts, 0, bytes);
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("inku wall"),
-            layout: &self.layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: self.uniform.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: self.insts.as_entire_binding() }],
-        });
+        let bind = util::bind(device, "inku wall", &self.layout, &[self.uniform.as_entire_binding(), self.insts.as_entire_binding()]);
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku wall") });
         {

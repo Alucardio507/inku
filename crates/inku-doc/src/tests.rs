@@ -308,7 +308,7 @@ fn a_new_layer_goes_above_the_selected_one() {
 #[test]
 fn white_pixels_are_kept_when_a_picture_is_loaded() {
     let rgba = vec![255u8; 4 * 40 * 40];
-    let d = Doc::from_data(data_from_rgba(40, 40, &rgba));
+    let d = Doc::from_data(data_from_pixels(40, 40, 4, &rgba));
     assert_eq!(d.pixel_at(5, 5), pixel(255, 255, 255, 255));
 }
 
@@ -563,7 +563,7 @@ fn rgb_and_rgba_inputs_build_identical_tiles() {
     let rgb: Vec<u8> = (0..w * h * 3).map(|i| (i * 7 % 251) as u8).collect();
     let rgba: Vec<u8> = rgb.as_chunks::<3>().0.iter().flat_map(|c| [c[0], c[1], c[2], 255]).collect();
     let a = data_from_pixels(w as i32, h as i32, 3, &rgb);
-    let b = data_from_rgba(w as i32, h as i32, &rgba);
+    let b = data_from_pixels(w as i32, h as i32, 4, &rgba);
     assert_eq!(a.tiles, b.tiles);
 }
 
@@ -898,7 +898,7 @@ fn rgba_roundtrip_is_exact_over_white() {
             px.copy_from_slice(&[(i % 251) as u8, 3, 200, 255]);
         }
     }
-    let d = Doc::from_data(data_from_rgba(w, h, &rgba));
+    let d = Doc::from_data(data_from_pixels(w, h, 4, &rgba));
     let rgb = d.flatten_rgb();
     for i in 0..(w * h) as usize {
         assert_eq!(&rgb[i * 3..i * 3 + 3], &rgba[i * 4..i * 4 + 3], "pixel {i}");
@@ -1368,9 +1368,10 @@ fn spans_write_like_rows_one_by_one() {
         }
     }
     by_spans.begin_stroke();
-    by_spans.write_spans(rect, &px, &spans);
+    let mut writes = by_spans.take_writes().unwrap();
+    writes.write_spans(rect, &px, &spans);
+    assert!(by_rows.end_stroke() && by_spans.put_writes(writes));
     assert_eq!(changed_since(&by_rows, &rows_before), changed_since(&by_spans, &spans_before));
-    assert!(by_rows.end_stroke() && by_spans.end_stroke());
     assert_eq!(by_rows.read_pixels(), by_spans.read_pixels());
     assert!(by_rows.undo() && by_spans.undo());
     assert_eq!(by_rows.read_pixels(), by_spans.read_pixels());
@@ -1379,24 +1380,27 @@ fn spans_write_like_rows_one_by_one() {
 }
 
 /// A readback that covers whole tiles (written into fresh buffers, not copies) undoes and redoes
-/// exactly, through `write_rect` and `write_spans` alike.
+/// exactly, written here and elsewhere alike.
 #[test]
 fn whole_tile_writes_undo_exactly() {
     let rect = IRect { x0: 0, y0: 0, x1: 768, y1: 512 };
     let px: Vec<u32> = (0..768 * 512).map(|i| inku_core::pixel::pixel((i % 253) as u8, 7, (i / 3001) as u8, 255)).collect();
-    for spans in [false, true] {
+    for elsewhere in [false, true] {
         let mut doc = Doc::new(900, 600);
         doc.begin_stroke();
         doc.fill_rect(IRect { x0: 100, y0: 100, x1: 850, y1: 500 }, INK);
         assert!(doc.end_stroke());
         let before = doc.read_pixels();
         doc.begin_stroke();
-        if spans {
-            doc.write_spans(rect, &px, &vec![(rect.x0, rect.x1); 512]);
+        let spans = vec![(rect.x0, rect.x1); 512];
+        if elsewhere {
+            let mut writes = doc.take_writes().unwrap();
+            writes.write_spans(rect, &px, &spans);
+            assert!(doc.put_writes(writes));
         } else {
-            doc.write_rect(rect, &px);
+            doc.write_spans(rect, &px, &spans);
+            assert!(doc.end_stroke());
         }
-        assert!(doc.end_stroke());
         let after = doc.read_pixels();
         assert_eq!(doc.pixel_at(300, 300), px[300 * 768 + 300]);
         assert_eq!(doc.pixel_at(800, 300), INK, "outside the write");
@@ -1409,49 +1413,53 @@ fn whole_tile_writes_undo_exactly() {
 
 /// The end of a stroke written elsewhere (`TileWrites`, on another thread, with its undo patches
 /// worked out there) and put back gives the document, the pictures marked changed and the undo step that writing
-/// it here does: over tiles the stroke touched before, untouched ones, blank ones, whole tiles.
+/// it here does: over tiles the stroke touched before, untouched ones, blank ones, whole tiles, and
+/// with a selection only what it selects.
 #[test]
 fn writes_made_elsewhere_end_the_stroke_like_writes_here() {
     let (w, h) = (900, 700);
     let rect = IRect { x0: 0, y0: 0, x1: 768, y1: 512 };
     let px: Vec<u32> = (0..768 * 512).map(|i| inku_core::pixel::pixel((i % 253) as u8, (i / 4099) as u8, 3, 255)).collect();
     let spans: Vec<(i32, i32)> = (0..512).map(|y| if y % 5 == 0 { (0, 0) } else { (y / 2, 768 - y / 3) }).collect();
-    let start = |doc: &mut Doc| {
-        doc.begin_stroke();
-        doc.fill_rect(IRect { x0: 100, y0: 100, x1: 850, y1: 650 }, INK);
-        assert!(doc.end_stroke());
-        doc.begin_stroke();
-        // Earlier in the stroke (written here, as mid-stroke readbacks are).
-        doc.fill_rect(IRect { x0: 200, y0: 300, x1: 600, y1: 690 }, 0x8040_2010);
-    };
-    let (mut here, mut elsewhere) = (Doc::new(w, h), Doc::new(w, h));
-    start(&mut here);
-    start(&mut elsewhere);
-    let (here_was, elsewhere_was) = (here.render.clone(), elsewhere.render.clone());
-    here.write_rect(IRect { x0: 0, y0: 0, x1: 256, y1: 256 }, &px[..256 * 256]);
-    here.write_spans(rect, &px, &spans);
-    let mut writes = elsewhere.take_writes().expect("in a stroke, no selection");
-    let mut writes = std::thread::spawn(move || {
-        writes.write_rect(IRect { x0: 0, y0: 0, x1: 256, y1: 256 }, &px[..256 * 256]);
-        writes.write_spans(rect, &px, &spans);
-        writes.end_stroke();
-        writes
-    })
-    .join()
-    .unwrap();
-    let _ = &mut writes;
-    assert!(here.end_stroke());
-    assert!(elsewhere.put_writes(writes));
-    assert_eq!(changed_since(&elsewhere, &elsewhere_was), changed_since(&here, &here_was));
-    assert_eq!(elsewhere.read_pixels(), here.read_pixels());
-    assert_eq!(elsewhere.undo_bytes, here.undo_bytes);
-    for _ in 0..2 {
-        assert!(here.undo() && elsewhere.undo());
+    for lasso in [false, true] {
+        let start = |doc: &mut Doc| {
+            doc.begin_stroke();
+            doc.fill_rect(IRect { x0: 100, y0: 100, x1: 850, y1: 650 }, INK);
+            assert!(doc.end_stroke());
+            if lasso {
+                // (Whole tiles, cut ones, and tiles written but not selected.)
+                doc.sel.add_polygon(&[(120.5, 40.0), (700.0, 90.0), (560.0, 400.0), (300.0, 330.0)]);
+            }
+            doc.begin_stroke();
+            // Earlier in the stroke (written here, as mid-stroke readbacks are).
+            doc.fill_rect(IRect { x0: 200, y0: 300, x1: 600, y1: 690 }, 0x8040_2010);
+        };
+        let (mut here, mut elsewhere) = (Doc::new(w, h), Doc::new(w, h));
+        start(&mut here);
+        start(&mut elsewhere);
+        let (here_was, elsewhere_was) = (here.render.clone(), elsewhere.render.clone());
+        here.write_spans(IRect { x0: 0, y0: 0, x1: 256, y1: 256 }, &px[..256 * 256], &[(0, 256); 256]);
+        here.write_spans(rect, &px, &spans);
+        let mut writes = elsewhere.take_writes().expect("in a stroke");
+        let writes = std::thread::scope(|scope| scope.spawn(|| {
+            writes.write_spans(IRect { x0: 0, y0: 0, x1: 256, y1: 256 }, &px[..256 * 256], &[(0, 256); 256]);
+            writes.write_spans(rect, &px, &spans);
+            writes.end_stroke();
+            writes
+        }).join().unwrap());
+        assert!(here.end_stroke());
+        assert!(elsewhere.put_writes(writes));
+        assert_eq!(changed_since(&elsewhere, &elsewhere_was), changed_since(&here, &here_was));
         assert_eq!(elsewhere.read_pixels(), here.read_pixels());
-    }
-    for _ in 0..2 {
-        assert!(here.redo() && elsewhere.redo());
-        assert_eq!(elsewhere.read_pixels(), here.read_pixels());
+        assert_eq!(elsewhere.undo_bytes, here.undo_bytes);
+        for _ in 0..2 {
+            assert!(here.undo() && elsewhere.undo());
+            assert_eq!(elsewhere.read_pixels(), here.read_pixels());
+        }
+        for _ in 0..2 {
+            assert!(here.redo() && elsewhere.redo());
+            assert_eq!(elsewhere.read_pixels(), here.read_pixels());
+        }
     }
 }
 
@@ -1513,15 +1521,15 @@ fn writes_shown_mid_stroke_end_like_writes_here() {
     start(&mut elsewhere);
     let (here_was, elsewhere_was) = (here.render.clone(), elsewhere.render.clone());
     let mut writes = elsewhere.take_writes().unwrap();
-    here.write_rect(first, &px[..300 * 256]);
-    writes.write_rect(first, &px[..300 * 256]);
+    here.write_spans(first, &px[..300 * 256], &[(0, 300); 256]);
+    writes.write_spans(first, &px[..300 * 256], &[(0, 300); 256]);
     assert!(elsewhere.show_writes(&mut writes));
     assert!(!elsewhere.show_writes(&mut writes), "nothing new");
     let shown = here.read_pixels();
     assert_eq!(elsewhere.read_pixels(), shown);
     assert_eq!(changed_since(&elsewhere, &elsewhere_was), changed_since(&here, &here_was));
-    here.write_rect(second, &px);
-    writes.write_rect(second, &px);
+    here.write_spans(second, &px, &[(0, 768); 512]);
+    writes.write_spans(second, &px, &[(0, 768); 512]);
     assert_eq!(elsewhere.read_pixels(), shown, "not shown yet: the document keeps what it had");
     let mut writes = std::thread::spawn(move || {
         writes.end_stroke();

@@ -48,7 +48,6 @@ impl State {
             Ok((lifted, others, restore)) => {
                 self.picking = false; // (the lasso stays selected underneath: it is back after Enter / Esc)
                 self.notice = Notice::default();
-                self.sel_cache = None; // (the topmost picked layer is selected meanwhile)
                 let picture = (!others.is_empty()).then(|| self.doc.floating_picture(&lifted, &others));
                 self.transform = Some(Transform::with_layers(lifted, others, restore, picture));
                 self.update_hover();
@@ -181,49 +180,6 @@ impl State {
             }
             _ => d.xf0.moved(dx.round() as i32, dy.round() as i32),
         };
-    }
-
-    /// The selection's overlay while transforming: the same glint, but warm, following the
-    /// picture as it moves and scales. (No selection, no overlay.)
-    pub(super) fn draw_transform_glint(&self, snap: &gtk::Snapshot) {
-        let Some(t) = self.transform.as_ref() else {
-            *self.xform_glint.borrow_mut() = None;
-            return;
-        };
-        if self.xform_glint_on_gpu {
-            *self.xform_glint.borrow_mut() = None;
-            return;
-        }
-        let Some(shapes) = t.src.shapes.as_ref() else { return };
-        let (xf, from) = (t.xf, t.src.bounds);
-        let key = (xf, shapes.as_ptr() as usize, shapes.len());
-        let mut slot = self.xform_glint.borrow_mut();
-        if slot.as_ref().is_none_or(|(k, _)| *k != key) {
-            let contour = gsk::PathBuilder::new();
-            let mut fills = Vec::new();
-            let mut b = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-            // Even Select All is represented by a four-corner polygon while transforming. Keeping it
-            // as a polygon here means the warm glint follows rotation instead of filling its AABB.
-            for poly in shapes {
-                let mut pts = poly.iter().map(|&p| xf.map_point(from, p));
-                let Some(first) = pts.next() else { continue };
-                let (fill, ring) = (gsk::PathBuilder::new(), &contour);
-                fill.move_to(first.0, first.1);
-                ring.move_to(first.0, first.1);
-                b = (b.0.min(first.0), b.1.min(first.1), b.2.max(first.0), b.3.max(first.1));
-                for (x, y) in pts {
-                    fill.line_to(x, y);
-                    ring.line_to(x, y);
-                    b = (b.0.min(x), b.1.min(y), b.2.max(x), b.3.max(y));
-                }
-                fill.close();
-                ring.close();
-                fills.push(fill.to_path());
-            }
-            *slot = Some((key, SelCache::new(0, contour.to_path(), fills, false, b)));
-        }
-        let Some((_, cache)) = slot.as_ref() else { return };
-        self.draw_glint(snap, cache, 10.0, (&TRANSFORM_BASE, &TRANSFORM_LAYERS));
     }
 
     /// The transform tool's overlay: where the picture came from, the selection's outline, the
@@ -522,7 +478,6 @@ impl InkCanvas {
                 st.release(b); // finish the drag first
             }
             let Some(t) = st.transform.take() else { return false };
-            st.sel_cache = None;
             let ids: Vec<u64> = t.others.iter().map(|(id, _)| *id).collect();
             if t.is_noop() {
                 st.doc.end_lift_picked(None, &ids, t.restore); // nothing moved: nothing to apply, no history step
@@ -547,7 +502,6 @@ impl InkCanvas {
             if st.mode == Mode::Xform {
                 st.mode = Mode::Idle;
             }
-            st.sel_cache = None;
             if let Some(t) = st.transform.take() {
                 let ids: Vec<u64> = t.others.iter().map(|(id, _)| *id).collect();
                 st.doc.end_lift_picked(None, &ids, t.restore);

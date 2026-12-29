@@ -1,8 +1,5 @@
 //! The selection overlay, drawn by a shader: the glint over what is selected, a soft glow just
-//! outside it, the marching ants round it, and the lasso being dragged. The GSK path built the
-//! ants and the lasso from stroked paths, which GSK rasterises on the CPU over their whole
-//! bounding box (a big lasso cost milliseconds a frame, and a new rasterisation at every zoom).
-//! Here:
+//! outside it, the marching ants round it, and the lasso being dragged.
 //!
 //! * The selection goes to the GPU once per change, as a coverage mask (R8, canvas-sized, or
 //!   halved until it fits the device). One full-window pass samples it bilinearly; the sampled
@@ -18,15 +15,15 @@
 //!   outline, its echo, the flash and the sheen over what changed: a continuous animation at the
 //!   display's rate, not a few pre-drawn frames cross-faded. What a step changed out of sight
 //!   lights the window's edges facing it instead (`EdgeDraw`: a strength per bin round the
-//!   window, worked out on the CPU each frame; GPU only, no GSK twin).
+//!   window, worked out on the CPU each frame).
 //!
 //! The result is its own shared dmabuf image (a separate pool from the canvas composite, which
-//! stays cached while the overlay animates). Any failure turns the overlay off for good; the
-//! canvas then draws the selection the GSK way again.
+//! stays cached while the overlay animates). Any failure turns the overlay off for good:
+//! nothing else draws what it shows.
 
 use super::{Affine, MAX_TARGETS, SharedFormat, Target};
 use inku_gpu::GpuContext;
-use inku_gpu::util::{sampler_entry, storage_entry, texture_entry, uniform_entry};
+use inku_gpu::util::{self, sampler_entry, storage_entry, texture_entry, uniform_entry};
 use gtk4::gdk;
 use std::sync::Arc;
 
@@ -210,84 +207,32 @@ impl SelectionOverlay {
     pub fn new(context: Arc<GpuContext>, display: gdk::Display) -> Result<Self, String> {
         let device = &context.device;
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("inku selection overlay"),
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
-        });
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("inku selection overlay"),
-            entries: &[
-                uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
-                texture_entry(1, wgpu::ShaderStages::FRAGMENT, wgpu::TextureViewDimension::D2, true),
-                sampler_entry(2, wgpu::ShaderStages::FRAGMENT),
-                storage_entry(3, wgpu::ShaderStages::VERTEX_FRAGMENT, true),
-            ],
-        });
-        let pulse_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("inku undo ripple"),
-            entries: &[
-                uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
-                texture_entry(1, wgpu::ShaderStages::FRAGMENT, wgpu::TextureViewDimension::D2, true),
-                sampler_entry(2, wgpu::ShaderStages::FRAGMENT),
-            ],
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("inku selection overlay"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
-        let pulse_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("inku undo ripple"),
-            bind_group_layouts: &[Some(&layout), Some(&pulse_layout)],
-            immediate_size: 0,
-        });
-        let over = wgpu::BlendComponent {
-            src_factor: wgpu::BlendFactor::One,
-            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-            operation: wgpu::BlendOperation::Add,
-        };
+        let module = util::shader(device, "inku selection overlay", SHADER);
+        let layout = util::bind_layout(device, "inku selection overlay", &[
+            uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
+            texture_entry(1, wgpu::ShaderStages::FRAGMENT, wgpu::TextureViewDimension::D2, true),
+            sampler_entry(2, wgpu::ShaderStages::FRAGMENT),
+            storage_entry(3, wgpu::ShaderStages::VERTEX_FRAGMENT, true),
+        ]);
+        let pulse_layout = util::bind_layout(device, "inku undo ripple", &[
+            uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
+            texture_entry(1, wgpu::ShaderStages::FRAGMENT, wgpu::TextureViewDimension::D2, true),
+            sampler_entry(2, wgpu::ShaderStages::FRAGMENT),
+        ]);
+        let pipeline_layout = util::pipeline_layout(device, "inku selection overlay", &[Some(&layout)]);
+        let pulse_pipeline_layout = util::pipeline_layout(device, "inku undo ripple", &[Some(&layout), Some(&pulse_layout)]);
+        let over = wgpu::BlendComponent::OVER;
         // The lasso's segments overlap at their joins: the brighter of the two wins, so a join
         // is never darker or more opaque than the line on either side of it.
         let max = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Max };
         let pipeline = |label: &str, vs: &str, fs: &str, blend: wgpu::BlendComponent, layout: &wgpu::PipelineLayout| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(layout),
-                vertex: wgpu::VertexState { module: &module, entry_point: Some(vs), compilation_options: Default::default(), buffers: &[] },
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some(fs),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::Rgba8Unorm,
-                        blend: Some(wgpu::BlendState { color: blend, alpha: blend }),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            })
+            util::draw_pipeline(device, label, layout, &module, [vs, fs], &[(wgpu::TextureFormat::Rgba8Unorm, Some(wgpu::BlendState { color: blend, alpha: blend }))])
         };
         let full = pipeline("inku selection overlay", "vs_full", "fs_sel", over, &pipeline_layout);
         let seg = pipeline("inku lasso", "vs_seg", "fs_seg", max, &pipeline_layout);
         let pulse = pipeline("inku undo ripple", "vs_pulse", "fs_pulse", over, &pulse_pipeline_layout);
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("inku selection mask"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
-        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("inku selection overlay uniform"),
-            size: std::mem::size_of::<SelUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let sampler = util::linear_sampler(device, "inku selection mask");
+        let uniform = util::buffer(device, "inku selection overlay uniform", std::mem::size_of::<SelUniform>() as u64, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
         let seg_capacity = 64 * std::mem::size_of::<GpuSeg>() as u64;
         let segs = Self::seg_buffer(device, seg_capacity);
         let blank = Self::mask_texture(&context, 1, 1, &[0]);
@@ -315,25 +260,11 @@ impl SelectionOverlay {
     }
 
     fn seg_buffer(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
-        device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("inku lasso segments"),
-            size,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        })
+        util::buffer(device, "inku lasso segments", size, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST)
     }
 
     fn mask_texture(context: &GpuContext, w: u32, h: u32, bytes: &[u8]) -> wgpu::TextureView {
-        let texture = context.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("inku selection mask"),
-            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
+        let texture = util::texture(&context.device, "inku selection mask", (w, h, 1), wgpu::TextureFormat::R8Unorm, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
         context.queue.write_texture(
             wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
             bytes,
@@ -428,16 +359,12 @@ impl SelectionOverlay {
             edge: std::array::from_fn(|i| std::array::from_fn(|k| o.edge.bins[i * 4 + k])),
         };
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("inku selection overlay"),
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: self.uniform.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.mask.1) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-                wgpu::BindGroupEntry { binding: 3, resource: self.segs.as_entire_binding() },
-            ],
-        });
+        let bind = util::bind(device, "inku selection overlay", &self.layout, &[
+            self.uniform.as_entire_binding(),
+            wgpu::BindingResource::TextureView(&self.mask.1),
+            wgpu::BindingResource::Sampler(&self.sampler),
+            self.segs.as_entire_binding(),
+        ]);
 
         self.prepare_pulses(&o.pulses);
 
@@ -479,11 +406,11 @@ impl SelectionOverlay {
         }
         let commands = encoder.finish();
         if let Some(error) = pollster::block_on(scope.pop()) {
-            inku_diag::log::warn(format!("GPU selection overlay failed ({error}); back to the GSK overlay"));
+            inku_diag::log::warn(format!("GPU selection overlay failed ({error}); the glint, lasso and ripples do not show"));
             return None;
         }
         if let Err(why) = self.fence.submit(commands, &self.targets[index]) {
-            inku_diag::log::warn(format!("GPU selection overlay {why}; back to the GSK overlay"));
+            inku_diag::log::warn(format!("GPU selection overlay {why}; the glint, lasso and ripples do not show"));
             return None;
         }
 
@@ -492,7 +419,7 @@ impl SelectionOverlay {
         match target.hand_to_gtk(&self.display, self.tick) {
             Ok(texture) => Some(texture),
             Err(error) => {
-                inku_diag::log::warn(format!("GTK refused the selection overlay image ({error}); back to the GSK overlay"));
+                inku_diag::log::warn(format!("GTK refused the selection overlay image ({error}); the glint, lasso and ripples do not show"));
                 None
             }
         }
@@ -514,21 +441,12 @@ impl SelectionOverlay {
                         continue;
                     }
                     let view = Self::mask_texture(&self.context, w, h, &p.field);
-                    let uniform = device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("inku undo ripple"),
-                        size: std::mem::size_of::<PulseUniform>() as u64,
-                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
-                    });
-                    let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("inku undo ripple"),
-                        layout: &self.pulse_layout,
-                        entries: &[
-                            wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
-                            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
-                            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-                        ],
-                    });
+                    let uniform = util::buffer(device, "inku undo ripple", std::mem::size_of::<PulseUniform>() as u64, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
+                    let bind = util::bind(device, "inku undo ripple", &self.pulse_layout, &[
+                        uniform.as_entire_binding(),
+                        wgpu::BindingResource::TextureView(&view),
+                        wgpu::BindingResource::Sampler(&self.sampler),
+                    ]);
                     PulseGpu { id: p.id, uniform, bind }
                 }
             };
@@ -559,19 +477,16 @@ impl SelectionOverlay {
 
 #[cfg(test)]
 mod tests {
-    use super::SHADER;
+    use super::{SHADER, util};
 
     /// The overlay's shader must validate (derivatives in uniform control flow, struct layout):
-    /// a failure would only show at run time, as the GSK overlay quietly coming back.
+    /// a failure would only show at run time, as selections that do not show.
     #[test]
     fn the_overlay_shader_validates() {
         let Some(context) = inku_gpu::test_context() else { return };
         let device = &context.device;
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let _module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("test selection overlay"),
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
-        });
+        let _module = util::shader(device, "test selection overlay", SHADER);
         if let Some(e) = pollster::block_on(scope.pop()) { panic!("the selection overlay shader does not validate: {e}"); }
     }
 

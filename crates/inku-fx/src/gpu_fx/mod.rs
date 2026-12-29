@@ -37,7 +37,7 @@ use std::sync::Mutex;
 use bytemuck::{Pod, Zeroable};
 
 use crate::{EffectKind, Params};
-use inku_gpu::{self as gpu, GpuContext};
+use inku_gpu::{self as gpu, util, GpuContext};
 
 /// Upper bound for everything one effect allocates on the device.
 const MAX_TOTAL_BYTES: u64 = 1 << 31;

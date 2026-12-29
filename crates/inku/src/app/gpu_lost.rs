@@ -1,5 +1,5 @@
 //! When the GPU is lost (the driver reset it, see `inku_gpu::device_lost`): the canvas goes on
-//! without it (drawn by GSK from the document), and a card asks what to do. Nothing is written
+//! without it (sampled on the CPU from the document; no selection glint), and a card asks what to do. Nothing is written
 //! unless the user says so (every file operation comes from the user): Save (Ctrl+S) and Save
 //! as… go through the usual save; Not now leaves the drawing as it is, and the file status keeps
 //! saying a restart is needed. Strokes and effects need the GPU: the canvas refuses strokes with
@@ -15,7 +15,7 @@ pub(super) fn watch_gpu(app: &Rc<App>) {
         if !inku_gpu::device_lost() {
             return glib::ControlFlow::Continue;
         }
-        app.canvas.queue_draw(); // (the next frame is the GSK one)
+        app.canvas.queue_draw(); // (the next frame is the CPU one)
         glib::spawn_future_local(recover(app));
         glib::ControlFlow::Break
     });

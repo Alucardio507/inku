@@ -23,9 +23,6 @@ pub(super) struct GpuAhead {
     pub(super) positions: HashSet<(u64, usize)>,
     /// Those also reduced after their last paint: at which level and filter.
     pub(super) reduced: HashMap<(u64, usize), (u8, bool)>,
-    /// A tile it painted could not be painted here (no atlas room): it shows only once the
-    /// document has the stroke's pixels.
-    pub(super) missed: bool,
 }
 
 impl TileTextureCache {
@@ -89,10 +86,7 @@ impl TileTextureCache {
             // readback brings it.)
             self.update_sources(stack, &[(layer_index, tx, ty)], &mut uploads);
             let slot = self.source_current(stack, layer_index, tx, ty).then(|| self.paintable_source(stack, layer_index, tx, ty)).flatten();
-            let Some(slot) = slot else {
-                self.ahead.missed = true;
-                continue;
-            };
+            let Some(slot) = slot else { continue };
             self.ahead.sources.insert(at);
             table[at.1] = GpuCanvas::slot_code(&slot).unwrap_or(inku_compositor::NO_SLOT);
         }
@@ -166,12 +160,5 @@ impl TileTextureCache {
             }
         }
         self.signature = None;
-    }
-
-    /// Whether the running stroke painted a tile the GPU canvas could not take (no atlas room):
-    /// it shows only through the document, which must then get the stroke's pixels as they come
-    /// back, not at its end.
-    pub fn gpu_stroke_missed(&self) -> bool {
-        self.ahead.missed
     }
 }

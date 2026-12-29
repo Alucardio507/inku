@@ -126,8 +126,8 @@ impl<'a> Reader<'a> {
 /// Layout (little endian): "INKL", version, width, height, layer count, selected layer, then per
 /// layer: flags (1 = visible, 2 = locked), opacity (f32), name length (u16) and name (UTF-8),
 /// then the colour image and the alpha image, each a length (u64) and a JPEG XL file.
-pub(super) fn write_layers<S: SaveInput, B: std::borrow::Borrow<Blobs>>(snap: &S, blobs: &[B]) -> Vec<u8> {
-    let (w, h) = snap.size();
+pub(super) fn write_layers<B: std::borrow::Borrow<Blobs>>(snap: &Snapshot, blobs: &[B]) -> Vec<u8> {
+    let (w, h) = snap.dimensions();
     let mut out = Vec::new();
     out.extend_from_slice(LAYERS_MAGIC);
     for v in [LAYERS_VERSION, w, h, snap.layer_count() as u32, snap.active() as u32] {

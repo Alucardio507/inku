@@ -154,7 +154,7 @@ fn wet_readback_may_lag_or_wait_without_changing_the_picture() {
         let mut s = Stroke::new(wet_pen(|o| o.wet.length = 0.6));
         d.begin_stroke();
         crate::readback::HOLD_READBACKS.set(back == 2 || back == 4);
-        let throughout = (back == 5).then(|| crate::ink::tests::write_throughout(&mut s, &d));
+        let throughout = (back >= 4).then(|| crate::ink::tests::write_throughout(&mut s, &d));
         let path: Vec<(f64, f64)> = (0..=60)
             .map(|i| (60.0, 60.0 + 8.0 * i as f64))
             .chain((0..=80).map(|i| (60.0 + 8.0 * i as f64, 540.0)))
@@ -180,12 +180,6 @@ fn wet_readback_may_lag_or_wait_without_changing_the_picture() {
         if let Some(t) = throughout {
             // (Every result written on another thread as it came, the end too.)
             assert!(crate::ink::tests::end_throughout(&mut s, &mut d, t));
-            return d;
-        }
-        if back == 4 {
-            // (Held to the end, and the end written on another thread, as the canvas does.)
-            assert!(crate::ink::tests::end_elsewhere(&mut s, &mut d));
-            crate::readback::HOLD_READBACKS.set(false);
             return d;
         }
         s.finish(&mut d);

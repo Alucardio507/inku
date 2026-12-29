@@ -16,7 +16,7 @@ pub(super) fn gaussian_radii_raw(sigma: f64) -> Vec<u32> {
 }
 
 pub(super) fn buffer(device: &wgpu::Device, label: &str, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
-    device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: size.max(4), usage, mapped_at_creation: false })
+    util::buffer(device, label, size.max(4), usage)
 }
 
 pub(super) fn uniform(context: &GpuContext, label: &str, bytes: &[u8]) -> wgpu::Buffer {
@@ -26,16 +26,8 @@ pub(super) fn uniform(context: &GpuContext, label: &str, bytes: &[u8]) -> wgpu::
 }
 
 pub(super) fn bind(context: &GpuContext, pipeline: &wgpu::ComputePipeline, buffers: &[&wgpu::Buffer]) -> wgpu::BindGroup {
-    let entries: Vec<wgpu::BindGroupEntry> = buffers
-        .iter()
-        .enumerate()
-        .map(|(index, buf)| wgpu::BindGroupEntry { binding: index as u32, resource: buf.as_entire_binding() })
-        .collect();
-    context.device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("inku fx bindings"),
-        layout: &pipeline.get_bind_group_layout(0),
-        entries: &entries,
-    })
+    let buffers: Vec<_> = buffers.iter().map(|b| b.as_entire_binding()).collect();
+    util::bind(&context.device, "inku fx bindings", &pipeline.get_bind_group_layout(0), &buffers)
 }
 
 /// Workgroup grid for `count` items at `group` items per workgroup (kept 2-D so huge images do not

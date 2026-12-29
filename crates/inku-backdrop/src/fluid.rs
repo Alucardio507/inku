@@ -2,6 +2,8 @@
 //! being squeezed by the pressure they make, and the energy they carry in a finer one. Both are what they were in the last frame,
 //! moved on. Nothing is kept while there is no sound.
 
+use inku_gpu::util;
+
 /// Px of the picture per px of the currents, and of the energy; how often the pressure is evened out.
 const FLOW: f32 = 6.0;
 const SOUP: f32 = 2.0;
@@ -71,10 +73,10 @@ struct Binds {
 
 impl Fluid {
     pub(super) fn layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
-        use inku_gpu::util::{sampler_entry, texture_entry};
+        use inku_gpu::util::{self, sampler_entry, texture_entry};
         let stage = wgpu::ShaderStages::FRAGMENT;
         let seen = |i| texture_entry(i, stage, wgpu::TextureViewDimension::D2, true);
-        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("inku backdrop fluid"), entries: &[seen(0), seen(1), seen(2), sampler_entry(3, stage), seen(4), seen(5), seen(6)] })
+        util::bind_layout(device, "inku backdrop fluid", &[seen(0), seen(1), seen(2), sampler_entry(3, stage), seen(4), seen(5), seen(6)])
     }
 
     /// `pipeline`: makes one for that entry point, drawing one picture; `soft`: that of `fs_soft`.
@@ -145,10 +147,6 @@ impl Fluid {
 }
 
 fn bound(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, [soup, flow, press, given, near, deep]: Seen) -> wgpu::BindGroup {
-    let view = |binding, view| wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::TextureView(view) };
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("inku backdrop fluid"),
-        layout,
-        entries: &[view(0, soup), view(1, flow), view(2, press), wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(sampler) }, view(4, given), view(5, near), view(6, deep)],
-    })
+    let view = wgpu::BindingResource::TextureView;
+    util::bind(device, "inku backdrop fluid", layout, &[view(soup), view(flow), view(press), wgpu::BindingResource::Sampler(sampler), view(given), view(near), view(deep)])
 }

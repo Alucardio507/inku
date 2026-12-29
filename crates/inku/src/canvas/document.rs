@@ -142,7 +142,6 @@ impl InkCanvas {
             st.pulses.clear();
             st.edges.clear();
             st.lasso.clear();
-            st.sel_cache = None;
             let (cw, ch) = (st.doc.width() as f64, st.doc.height() as f64);
             st.view.set_canvas(cw, ch); // zoom limits follow the canvas size
             if !keep_view {

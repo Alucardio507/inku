@@ -222,12 +222,7 @@ fn brush_output(rect: IRect, colour: u32) -> inku_brush::gpu_ink::BrushOutput {
     for _ in 0..h {
         words.extend([!0u32, w as u32]);
     }
-    let buffer = context.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("test brush output"),
-        size: (words.len() * 4) as u64,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
+    let buffer = inku_gpu::util::buffer(&context.device, "test brush output", (words.len() * 4) as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
     context.queue.write_buffer(&buffer, 0, doc::as_bytes(&words));
     inku_brush::gpu_ink::BrushOutput {
         buffer,

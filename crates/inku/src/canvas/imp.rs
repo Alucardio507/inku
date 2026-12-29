@@ -193,8 +193,6 @@ impl WidgetImpl for InkCanvas {
         st.step_hint((w, h));
         st.frame_us = obj.frame_clock().map_or_else(glib::monotonic_time, |c| inku_ui::pacing::frame_time(&c));
         guarded(|| st.draw_scene_valued(snapshot, (0.0, 0.0, w as f32, h as f32)));
-        st.draw_pulses(snapshot);
-        st.draw_offscreen_hint(snapshot, (w, h));
         st.draw_effect_centre(snapshot);
         if st.frame_view.held || st.frame_view.moving() || st.frame.is_some() {
             let label = obj.create_pango_layout(None);
@@ -216,7 +214,7 @@ impl WidgetImpl for InkCanvas {
             snapshot.pop();
         } else if st.selecting {
             let label = obj.create_pango_layout(Some("Lasso"));
-            st.draw_lasso_overlay(snapshot, &label, (w, h));
+            st.draw_lasso_cursor(snapshot, &label, (w, h));
         } else if let Some(c) = cursor {
             st.draw_cursor(snapshot, c);
             if st.mode == Mode::Resize {

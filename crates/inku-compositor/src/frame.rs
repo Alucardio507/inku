@@ -243,7 +243,7 @@ impl GpuCanvas {
             match SelectionOverlay::new(self.context.clone(), self.display.clone()) {
                 Ok(overlay) => self.overlay = Some(overlay),
                 Err(reason) => {
-                    inku_diag::log::warn(format!("GPU selection overlay off: {reason}; using the GSK overlay"));
+                    inku_diag::log::warn(format!("selection overlay off: {reason}; selections, the lasso and undo ripples do not show"));
                     self.overlay_failed = true;
                 }
             }
@@ -251,8 +251,9 @@ impl GpuCanvas {
         self.overlay.as_mut()
     }
 
-    /// The overlay failed: off for good (the GSK overlay draws the selection from now on).
+    /// The overlay failed: off for good (nothing it draws shows from now on).
     pub fn drop_selection_overlay(&mut self) {
+        inku_diag::log::warn("selection overlay off: a frame failed; selections, the lasso and undo ripples do not show");
         self.overlay = None;
         self.overlay_failed = true;
     }
@@ -367,16 +368,7 @@ impl GpuCanvas {
         if finished {
             let fits = self.content.as_ref().is_some_and(|c| (c.2, c.3) == (width, height));
             if !fits {
-                let texture = self.context.device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("inku canvas layers"),
-                    size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
-                    view_formats: &[],
-                });
+                let texture = util::texture(&self.context.device, "inku canvas layers", (width, height, 1), wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC);
                 let view = texture.create_view(&Default::default());
                 self.content = Some((texture, view, width, height));
             }
@@ -393,26 +385,14 @@ impl GpuCanvas {
         let needed = (insts.len().max(1) * std::mem::size_of::<GpuInst>()) as u64;
         if self.instances.is_none() || self.instance_capacity < needed {
             let capacity = needed.next_power_of_two().max(64 * 1024);
-            self.instances = Some(device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("inku canvas instances"),
-                size: capacity,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }));
+            self.instances = Some(util::buffer(device, "inku canvas instances", capacity, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST));
             self.instance_capacity = capacity;
         }
         let instances = self.instances.as_ref()?;
         if !insts.is_empty() {
             queue.write_buffer(instances, 0, bytemuck::cast_slice(&insts));
         }
-        let frame_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("inku canvas frame"),
-            layout: &self.frame_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: self.uniform.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: instances.as_entire_binding() },
-            ],
-        });
+        let frame_bind = util::bind(device, "inku canvas frame", &self.frame_layout, &[self.uniform.as_entire_binding(), instances.as_entire_binding()]);
 
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku canvas frame") });
@@ -470,14 +450,10 @@ impl GpuCanvas {
                     composite(&mut pass, &draws);
                 }
                 queue.write_buffer(&self.finish_uniform, 0, bytemuck::bytes_of(finish));
-                let finish_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("inku canvas finish"),
-                    layout: &self.finish_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: self.finish_uniform.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(content_view) },
-                    ],
-                });
+                let finish_bind = util::bind(device, "inku canvas finish", &self.finish_layout, &[
+                    self.finish_uniform.as_entire_binding(),
+                    wgpu::BindingResource::TextureView(content_view),
+                ]);
                 let mut pass = begin(&mut encoder, target_view, "inku canvas finish");
                 pass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 1.0);
                 pass.set_pipeline(&self.finish_pipeline);
@@ -533,16 +509,7 @@ impl GpuCanvas {
         downloader.set_format(gdk::MemoryFormat::R8g8b8a8Premultiplied);
         let (bytes, stride) = downloader.download_bytes();
         let device = &self.context.device;
-        let gpu_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("inku floating transform picture"),
-            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
+        let gpu_texture = util::texture(device, "inku floating transform picture", (w, h, 1), wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
         self.context.queue.write_texture(
             gpu_texture.as_image_copy(),
             &bytes,
@@ -554,14 +521,7 @@ impl GpuCanvas {
             ..Default::default()
         });
         let bind = |sampler: &wgpu::Sampler| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("inku floating picture"),
-                layout: &self.atlas_layout,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
-                ],
-            })
+            util::bind(device, "inku floating picture", &self.atlas_layout, &[wgpu::BindingResource::TextureView(&view), wgpu::BindingResource::Sampler(sampler)])
         };
         let linear = bind(&self.linear);
         self.float = Some((id, gpu_texture, linear));

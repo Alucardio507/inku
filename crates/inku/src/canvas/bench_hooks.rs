@@ -145,7 +145,9 @@ impl InkCanvas {
                         let m = |c: f32| (c.clamp(0.0, 255.0) * a / 255.0) as u8;
                         *p = u32::from_ne_bytes([m(r), m(g), m(b), a as u8]);
                     });
-                    st.doc.write_rect(inku_core::raster::IRect { x0: 0, y0, x1: w, y1: y0 + rows }, &px[..(w * rows) as usize]);
+                    for (row, y) in px[..(w * rows) as usize].chunks_exact(w as usize).zip(y0..) {
+                        st.doc.write_row(y, 0, row);
+                    }
                 }
                 st.doc.end_stroke();
             }

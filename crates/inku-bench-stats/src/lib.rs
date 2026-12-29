@@ -115,109 +115,7 @@ impl Results {
 
     pub fn read(path: &Path) -> Result<Results, String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        if path.extension().is_some_and(|e| e == "txt") {
-            return Ok(Results::parse_report(&text, path));
-        }
         Results::parse(&text, path)
-    }
-
-    /// Reads the text report of a build older than `results.tsv` (so A/B runs against old
-    /// commits work): fps / on-time, the timing distributions, holes and verification.
-    pub fn parse_report(text: &str, source: &Path) -> Results {
-        let mut res = Results { source: source.to_path_buf(), ..Default::default() };
-        res.add_meta("commit", "unknown (text report)");
-        res.add_meta("mode", if text.contains("frames: uncapped") { "uncapped" } else { "capped" });
-        let mut runs: Vec<(String, u32)> = Vec::new();
-        let mut cur: Option<(String, u32)> = None;
-        let words = |l: &str| l.split_whitespace().map(str::to_string).collect::<Vec<_>>();
-        let after = |w: &[String], key: &str| w.iter().position(|x| x == key).and_then(|i| w.get(i + 1)).and_then(|v| v.trim_end_matches('%').parse::<f64>().ok());
-        for line in text.lines() {
-            let w = words(line);
-            if let Some(i) = line.find("display ")
-                && res.meta("display_hz").is_none()
-                && let Some(hz) = line[i + 8..].split_whitespace().next()
-            {
-                res.add_meta("display_hz", hz);
-            }
-            if let Some(g) = line.strip_prefix("gpu: ") {
-                res.add_meta("gpu", g);
-            }
-            if let Some(rest) = line.strip_prefix('[')
-                && let Some((name, tail)) = rest.split_once(']')
-            {
-                if tail.contains("screenshot") {
-                    cur = None;
-                    continue;
-                }
-                let n = match runs.iter_mut().find(|r| r.0 == name) {
-                    Some(r) => {
-                        r.1 += 1;
-                        r.1
-                    }
-                    None => {
-                        runs.push((name.to_string(), 1));
-                        1
-                    }
-                };
-                cur = Some((name.to_string(), n));
-                continue;
-            }
-            let Some((sc, run)) = cur.clone() else { continue };
-            let t = line.trim_start();
-            if t.starts_with("fps ") {
-                if let Some(v) = after(&w, "fps") {
-                    res.add(&sc, run, "fps", v);
-                }
-                if let Some(v) = after(&w, "time").or_else(|| w.iter().position(|x| x == "Hz").and_then(|i| w.get(i + 1)?.trim_end_matches('%').parse().ok())) {
-                    res.add(&sc, run, "on_time_pct", v);
-                }
-                if let Some(v) = after(&w, "vblank").or_else(|| after(&w, "refreshes")) {
-                    res.add(&sc, run, "missed_vblank", v);
-                }
-                if let Some(v) = after(&w, "worst") {
-                    res.add(&sc, run, "warmup_worst_ms", v);
-                }
-                continue;
-            }
-            if let Some(rest) = t.strip_prefix("holes: ") {
-                let n: Vec<f64> = rest.split(|c: char| !c.is_ascii_digit()).filter_map(|x| x.parse().ok()).collect();
-                if n.len() >= 3 {
-                    res.add(&sc, run, "holes_frames", n[0]);
-                    res.add(&sc, run, "holes_tiles", n[1]);
-                    res.add(&sc, run, "cpu_pictures", n[2]);
-                }
-                continue;
-            }
-            if let Some(i) = t.find("frames verified: ") {
-                let n: Vec<f64> = t[i..].split(|c: char| !c.is_ascii_digit()).filter_map(|x| x.parse().ok()).collect();
-                if n.len() >= 2 {
-                    res.add(&sc, run, "frame_wrong_tiles", n[1]);
-                }
-            }
-            // "<label>  avg A  p50 B  p95 C  p99 D  max E ms  (n=N)"
-            let Some(avg_at) = t.find(" avg ") else { continue };
-            let name = match t[..avg_at].trim() {
-                "frame interval" | "frame work" => "frame",
-                "presented" => "presented",
-                "frame CPU" => "cpu",
-                "before canvas" | "script step" => "before",
-                "canvas snapshot" | "canvas render" => "canvas",
-                "after (GSK)" => "after",
-                "input event" => "input",
-                "stroke release" => "release",
-                "effect compute" => "effect",
-                _ => continue,
-            };
-            for stat in ["avg", "p50", "p95", "p99", "max"] {
-                if let Some(v) = after(&w, stat) {
-                    res.add(&sc, run, &format!("{name}_{stat}_ms"), v);
-                }
-            }
-            if let Some(n) = t.rsplit_once("(n=").and_then(|(_, n)| n.trim_end_matches(')').parse::<f64>().ok()) {
-                res.add(&sc, run, &format!("{name}_n"), n);
-            }
-        }
-        res
     }
 }
 
@@ -403,8 +301,7 @@ impl Side {
         if path.is_file() {
             found.push(path.to_path_buf());
         } else {
-            // (A run's results.tsv, or the text report of a build older than it.)
-            let run_file = |dir: &Path| [dir.join("results.tsv"), dir.join("report.txt")].into_iter().find(|p| p.is_file());
+            let run_file = |dir: &Path| Some(dir.join("results.tsv")).filter(|p| p.is_file());
             found.extend(run_file(path));
             let mut subs: Vec<PathBuf> = std::fs::read_dir(path)
                 .map_err(|e| format!("{}: {e}", path.display()))?
@@ -414,7 +311,7 @@ impl Side {
             found.extend(subs);
         }
         if found.is_empty() {
-            return Err(format!("{}: no results.tsv (or report.txt) here or one level down", path.display()));
+            return Err(format!("{}: no results.tsv here or one level down", path.display()));
         }
         let files = found.iter().map(|p| Results::read(p)).collect::<Result<Vec<_>, _>>()?;
         Ok(Side { path: path.to_path_buf(), files })
@@ -1022,42 +919,6 @@ mod tests {
         assert!(short.contains("1 WORSE"), "{short}");
         assert!(short.contains("only in base: old"), "{short}");
         assert_eq!(full.lines().count(), 2);
-    }
-
-    #[test]
-    fn old_text_reports_read_as_results() {
-        let text = "inku 0.3.5 benchmark — release build
-renderer GskVulkanRenderer (GSK_RENDERER=default), gtk 4.24.1, display 240 Hz, window 1280x800
-gpu: AMD Radeon RX 9070 XT (RADV GFX1201) · Vulkan
-settings: defaults (yours ignored, nothing saved); frames: at the display refresh; input from the window: ignored
-
-[static] 4096x4096 px, 2 layers, zoom 1.00x fit, static redraw
-  fps  239.2 / 240 Hz   on time  99.7%   missed vblank 0   warm-up worst 37.4 ms
-  frame interval     avg    4.18  p50    4.17  p95    4.18  p99    4.23  max    8.34 ms  (n=717)
-    canvas snapshot  avg    0.66  p50    0.70  p95    0.90  p99    1.04  max    1.96 ms  (n=717)
-  input event        -
-  holes: 2 frames had visible tiles with nothing to show (7 tiles); 0 frames fell back to the CPU picture
-  GPU strokes verified: 0 resident tiles, 0 pixels differ from the document; frames verified: 4 tiles, 1 wrong
-
-[shot-fit] screenshot saved to /x/shot-fit.png
-
-[static] 4096x4096 px, 2 layers, zoom 1.00x fit, static redraw
-  fps  120.0 UNCAPPED (offscreen)   fits 240 Hz  50.5%   over 2 refreshes 3   warm-up worst 1.0 ms
-";
-        let r = Results::parse_report(text, Path::new("report.txt"));
-        assert_eq!(r.meta("display_hz"), Some("240"));
-        assert_eq!(r.value("static", 1, "fps"), Some(239.2));
-        assert_eq!(r.value("static", 1, "on_time_pct"), Some(99.7));
-        assert_eq!(r.value("static", 1, "missed_vblank"), Some(0.0));
-        assert_eq!(r.value("static", 1, "frame_p99_ms"), Some(4.23));
-        assert_eq!(r.value("static", 1, "canvas_max_ms"), Some(1.96));
-        assert_eq!(r.value("static", 1, "frame_n"), Some(717.0));
-        assert_eq!(r.value("static", 1, "holes_tiles"), Some(7.0));
-        assert_eq!(r.value("static", 1, "frame_wrong_tiles"), Some(1.0));
-        assert_eq!(r.value("static", 2, "fps"), Some(120.0));
-        assert_eq!(r.value("static", 2, "on_time_pct"), Some(50.5));
-        assert_eq!(r.value("static", 2, "missed_vblank"), Some(3.0));
-        assert!(r.rows.iter().all(|row| row.scenario != "shot-fit"));
     }
 
     #[test]

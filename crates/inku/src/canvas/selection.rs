@@ -32,170 +32,31 @@ pub(super) const GLINT_BASE: (f32, f32, f32, f32) = (0.55, 0.65, 1.0, 0.05);
 /// The glint fades in over this long when the selection changes.
 pub(super) const GLINT_FADE_IN: f32 = 0.35;
 
-/// Stops per band: the band profile is a smooth curve, this many straight pieces approximate
-/// it (enough that no kink is visible).
-pub(super) const GLINT_STOPS: usize = 32;
-
-/// Marching-ants speed, screen pixels per second.
-pub(super) const ANTS_SPEED: f64 = 24.0;
-
-/// The selection as GSK paths (canvas coordinates), so drawing it costs no tracing per frame.
-pub(super) struct SelCache {
-    pub(super) version: u64,
-    pub(super) contour: gsk::Path,
-    /// One closed path per lasso. Each is filled with the even-odd rule, exactly the rule that
-    /// picked its pixels, so a lasso that crosses itself leaves the same holes in the glint as
-    /// in the selection. (One shared path with the non-zero rule would fill those loops.)
-    pub(super) fills: Vec<gsk::Path>,
-    /// Everything is selected (`fills` is empty then).
-    pub(super) all: bool,
-    /// Bounding box of the selection (x0, y0, x1, y1); inverted (x0 > x1) when empty.
-    pub(super) bounds: (f32, f32, f32, f32),
-    /// Render nodes built once and appended again every frame. GSK keeps what it rasterised for a
-    /// node it sees again, while a fresh node (new fills, new strokes) is rasterised from scratch
-    /// on the CPU each frame: with a selection that was most of the frame time.
-    pub(super) nodes: RefCell<SelNodes>,
-}
-
-#[derive(Default)]
-pub(super) struct SelNodes {
-    /// Every lasso filled, opaque: the glint's mask.
-    pub(super) mask: Option<gsk::RenderNode>,
-    /// The zoom the ants nodes were built for (the line widths and dashes are in screen pixels).
-    pub(super) zoom: f32,
-    /// The marching ants (white line + black dashes), one node per step of the animation.
-    pub(super) ants: Vec<Option<gsk::RenderNode>>,
-}
-
-/// The marching ants repeat every `ANTS_PERIOD` screen pixels; the animation is cut into this
-/// many steps (half a pixel each: still smooth, and each step is rasterised only once).
-pub(super) const ANTS_PERIOD: f64 = 12.0;
-
-pub(super) const ANTS_STEPS: usize = 24;
-
-impl SelCache {
-    pub(super) fn new(version: u64, contour: gsk::Path, fills: Vec<gsk::Path>, all: bool, bounds: (f32, f32, f32, f32)) -> Self {
-        SelCache { version, contour, fills, all, bounds, nodes: RefCell::new(SelNodes::default()) }
-    }
-
-    /// The glint's mask (all lassos, even-odd each), built on first use.
-    pub(super) fn mask_node(&self) -> Option<gsk::RenderNode> {
-        let mut n = self.nodes.borrow_mut();
-        if n.mask.is_none() {
-            let s = gtk::Snapshot::new();
-            let opaque = gdk::RGBA::new(1.0, 1.0, 1.0, 1.0);
-            for path in &self.fills {
-                s.append_fill(path, gsk::FillRule::EvenOdd, &opaque);
-            }
-            n.mask = s.to_node();
-        }
-        n.mask.clone()
-    }
-
-    /// The marching ants at animation step `step` for zoom `z`, built on first use.
-    pub(super) fn ants_node(&self, z: f32, step: usize) -> Option<gsk::RenderNode> {
-        let mut n = self.nodes.borrow_mut();
-        if n.zoom != z || n.ants.len() != ANTS_STEPS {
-            n.zoom = z;
-            n.ants = vec![None; ANTS_STEPS];
-        }
-        let step = step % ANTS_STEPS;
-        if n.ants[step].is_none() {
-            let s = gtk::Snapshot::new();
-            let width = 1.5 / z;
-            s.append_stroke(&self.contour, &gsk::Stroke::new(width), &gdk::RGBA::new(1.0, 1.0, 1.0, 0.95));
-            let black = gsk::Stroke::new(width);
-            let dash = 6.0 / z;
-            black.set_dash(&[dash, dash]);
-            black.set_dash_offset((step as f64 * ANTS_PERIOD / ANTS_STEPS as f64) as f32 / z);
-            s.append_stroke(&self.contour, &black, &gdk::RGBA::new(0.0, 0.0, 0.0, 0.95));
-            n.ants[step] = s.to_node();
-        }
-        n.ants[step].clone()
-    }
-}
-
-pub(super) fn build_sel_cache(sel: &Selection, cw: i32, ch: i32) -> SelCache {
-    let contour = gsk::PathBuilder::new();
-    for poly in sel.contour() {
-        if let Some(&(x0, y0)) = poly.first() {
-            contour.move_to(x0, y0);
-            for &(x, y) in &poly[1..] {
-                contour.line_to(x, y);
-            }
-        }
-    }
-    let mut fills = Vec::new();
-    let mut b = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-    if sel.is_all() {
-        b = (0.0, 0.0, cw as f32, ch as f32);
-    } else {
-        for poly in sel.shapes() {
-            let Some(&(x0, y0)) = poly.first() else { continue };
-            let fill = gsk::PathBuilder::new();
-            fill.move_to(x0, y0);
-            for &(x, y) in poly {
-                fill.line_to(x, y);
-                b = (b.0.min(x), b.1.min(y), b.2.max(x), b.3.max(y));
-            }
-            fill.close();
-            fills.push(fill.to_path());
-        }
-    }
-    SelCache::new(sel.version(), contour.to_path(), fills, sel.is_all(), b)
-}
-
 impl State {
-    /// The selection: a constant, soft diagonal glint over it, and marching ants around it.
-    pub(super) fn draw_selection(&mut self, snap: &gtk::Snapshot) {
-        self.lasso_on_gpu = false;
-        self.xform_glint_on_gpu = false;
-        self.pulses_on_gpu = false;
-        self.hint.on_gpu = false;
-        // (While it floats, the transform's selection is drawn instead, warm, carried by the box.)
+    /// Everything that lies over the drawing and moves, drawn by one shader into one texture
+    /// over the window (see `inku_compositor::SelectionOverlay`): the selection's glint and
+    /// marching ants (warm and carried by the box while a transform floats it), the lasso being
+    /// dragged, the undo / redo ripples and edge light, and the way-back light. Without a GPU
+    /// none of it shows.
+    pub(super) fn draw_overlay(&mut self, snap: &gtk::Snapshot) {
         let floating = self.transform.as_ref().is_some_and(|t| t.src.shapes.is_some());
         let shown = self.doc.selection().is_active() && self.transform.is_none();
         let lasso = self.mode == Mode::Lasso && self.lasso.len() >= 2;
-        // The undo / redo ripples and the way-back light are drawn in the same GPU pass (see
-        // `draw_pulses` and `draw_offscreen_hint` otherwise).
         if !shown && !floating && !lasso && self.pulses.is_empty() && self.edges.is_empty() && !self.hint.live {
             return;
         }
-        if self.draw_selection_gpu(snap, shown, lasso) {
-            self.xform_glint_on_gpu = floating;
-            self.lasso_on_gpu = lasso;
-            self.pulses_on_gpu = true;
-            self.hint.on_gpu = true;
-            return;
-        }
-        if !shown {
-            return;
-        }
-        let sel = self.doc.selection();
-        let age = sel.changed_age().as_secs_f32();
-        if self.sel_cache.as_ref().is_none_or(|c| c.version != sel.version()) {
-            self.sel_cache = Some(build_sel_cache(sel, self.doc.width(), self.doc.height()));
-        }
-        let Some(cache) = self.sel_cache.as_ref() else { return };
-        self.draw_glint(snap, cache, age, (&GLINT_BASE, &GLINT_LAYERS));
-    }
-
-    /// The selection (and the lasso being dragged) drawn by a shader into one texture over the
-    /// window: see `gpu_canvas/selection.rs`. False if the GPU overlay is not available (the GSK
-    /// overlay is drawn instead).
-    pub(super) fn draw_selection_gpu(&mut self, snap: &gtk::Snapshot, shown: bool, lasso: bool) -> bool {
         use inku_compositor::{Affine, Band, Coverage, Overlay};
         let v = self.view;
         let (cw, ch) = (self.doc.width(), self.doc.height());
         let (ww, wh) = (self.framing.size.0 as f32, self.framing.size.1 as f32);
         if ww <= 0.0 || wh <= 0.0 {
-            return false;
+            return;
         }
         let sel = self.doc.selection();
         let glow = self.hint_glow();
         let glow_colours = self.hint_colours();
         let edge = self.edge_draw();
-        let Some(overlay) = self.scene.tiles.gpu_selection_overlay() else { return false };
+        let Some(overlay) = self.scene.tiles.gpu_selection_overlay() else { return };
         // Coverage inside `r`, one byte per pixel (halved until the device takes it), filled from
         // a selection's runs, rows on all cores.
         let upload = |overlay: &mut inku_compositor::SelectionOverlay, key: u64, sel: &inku_doc::select::Selection, r: IRect| {
@@ -350,128 +211,13 @@ impl State {
             edge,
         };
         match overlay.render(&o) {
-            Some(texture) => {
-                snap.append_texture(&texture, &graphene::Rect::new(0.0, 0.0, ww, wh));
-                true
-            }
-            None => {
-                self.scene.tiles.gpu_drop_selection_overlay();
-                false
-            }
+            Some(texture) => snap.append_texture(&texture, &graphene::Rect::new(0.0, 0.0, ww, wh)),
+            None => self.scene.tiles.gpu_drop_selection_overlay(),
         }
     }
 
-    /// The selection's overlay: a faint tint, bands of light drifting across it, and marching
-    /// ants round it. `look` is the tint's colour and the bands (see `GLINT_*`, `TRANSFORM_*`).
-    pub(super) fn draw_glint(&self, snap: &gtk::Snapshot, cache: &SelCache, age: f32, look: (&(f32, f32, f32, f32), &[GlintLayer; 2])) {
-        let now_us = glib::monotonic_time();
-        let v = self.view;
-        let z = v.zoom as f32;
-
-        enter_canvas_space(snap, &v); // from here on: canvas coordinates
-
-        // The glint: always there, so it never stops saying what is selected. Only the part of
-        // the selection that is on screen is drawn (and nothing if none is), so no node is
-        // ever empty, huge or off-screen.
-        let (bx0, by0, bx1, by1) = cache.bounds;
-        let (ww, wh) = (self.framing.size.0 as f64, self.framing.size.1 as f64);
-        let (mut ax, mut ay, mut cx, mut cy) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
-        for (sx, sy) in [(0.0, 0.0), (ww, 0.0), (0.0, wh), (ww, wh)] {
-            let (x, y) = v.to_canvas(sx, sy); // the window's corners: a rotated box once rolled
-            (ax, ay, cx, cy) = (ax.min(x), ay.min(y), cx.max(x), cy.max(y));
-        }
-        let (rx0, ry0) = (bx0.max(ax as f32), by0.max(ay as f32));
-        let (rx1, ry1) = (bx1.min(cx as f32), by1.min(cy as f32));
-        if rx1 - rx0 > 0.0 && ry1 - ry0 > 0.0 && (cache.all || !cache.fills.is_empty()) {
-            let fade = {
-                let a = (age / GLINT_FADE_IN).clamp(0.0, 1.0);
-                a * a * (3.0 - 2.0 * a)
-            };
-            let rect = graphene::Rect::new(rx0, ry0, rx1 - rx0, ry1 - ry0);
-            let t = now_us as f64 / 1_000_000.0;
-            // A direction on screen -> the same direction in canvas axes: undo the roll, then the mirror.
-            let (rc, rs) = v.cos_sin();
-            let (fx, fy) = (v.sx().signum(), v.sy().signum());
-            // The bands start from the selection's corner that is top-left *as seen on screen*.
-            let screen_sum = |p: &(f32, f32)| {
-                let (x, y) = v.to_screen(p.0 as f64, p.1 as f64);
-                x + y
-            };
-            let (ox, oy) = [(bx0, by0), (bx1, by0), (bx0, by1), (bx1, by1)]
-                .into_iter()
-                .min_by(|a, b| screen_sum(a).total_cmp(&screen_sum(b)))
-                .unwrap_or((bx0, by0));
-            let (br, bg, bb, ba) = *look.0;
-
-            // The glint is masked by the selection: first the mask (every lasso filled on its
-            // own, opaque, so overlaps just stay opaque = the union), then what is masked.
-            snap.push_mask(gsk::MaskMode::Alpha);
-            if cache.all {
-                snap.append_color(&gdk::RGBA::new(1.0, 1.0, 1.0, 1.0), &rect);
-            } else if let Some(mask) = cache.mask_node() {
-                snap.append_node(&mask); // the same node every frame: GSK reuses what it drew
-            }
-            snap.pop();
-            snap.append_color(&gdk::RGBA::new(br, bg, bb, ba * fade), &rect);
-            for layer in look.1 {
-                // Soft band profile, 0 -> peak -> 0: a raised cosine (smooth at both ends and
-                // at the repeat), slightly narrowed so there are calm gaps between the bands.
-                let stops: Vec<gsk::ColorStop> = (0..=GLINT_STOPS)
-                    .map(|i| {
-                        let u = i as f32 / GLINT_STOPS as f32;
-                        let w = (0.5 - 0.5 * (std::f32::consts::TAU * u).cos()).powf(1.5);
-                        let (r, g, b) = layer.tint;
-                        gsk::ColorStop::new(u, gdk::RGBA::new(r, g, b, layer.peak * w * fade))
-                    })
-                    .collect();
-                let a = layer.angle.to_radians();
-                let (sdx, sdy) = (a.cos() as f64, a.sin() as f64); // direction of travel on screen
-                let (ux, uy) = (rc * sdx + rs * sdy, -rs * sdx + rc * sdy);
-                let (dx, dy) = ((ux * fx) as f32, (uy * fy) as f32); // unit direction, canvas axes
-                let period = layer.period / z; // screen px -> canvas px
-                let phase = ((t * layer.speed as f64) % layer.period as f64) as f32 / z;
-                let start = graphene::Point::new(ox + dx * phase, oy + dy * phase);
-                let end = graphene::Point::new(start.x() + dx * period, start.y() + dy * period);
-                snap.append_repeating_linear_gradient(&rect, &start, &end, &stops);
-            }
-            snap.pop();
-        }
-
-        // Marching ants: a white line with black dashes sliding along it. Cut into steps, each
-        // built once (see `SelCache::ants_node`), instead of new strokes every frame.
-        let phase = (now_us as f64 / 1_000_000.0 * ANTS_SPEED) % ANTS_PERIOD;
-        let step = (phase / ANTS_PERIOD * ANTS_STEPS as f64) as usize;
-        if let Some(ants) = cache.ants_node(z, step) {
-            snap.append_node(&ants);
-        }
-        snap.restore();
-    }
-
-    /// The selection tool's cursor: a dot (changes while pressed), its name, and the lasso
-    /// being dragged.
-    pub(super) fn draw_lasso_overlay(&self, snap: &gtk::Snapshot, label: &gtk::pango::Layout, widget: (i32, i32)) {
-        let v = self.view;
-        let z = v.zoom as f32;
-        if self.mode == Mode::Lasso && self.lasso.len() >= 2 && !self.lasso_on_gpu {
-            let b = gsk::PathBuilder::new();
-            b.move_to(self.lasso[0].0 as f32, self.lasso[0].1 as f32);
-            for p in &self.lasso[1..] {
-                b.line_to(p.0 as f32, p.1 as f32);
-            }
-            let open = b.to_path();
-            let closing = gsk::PathBuilder::new();
-            let (first, last) = (self.lasso[0], self.lasso[self.lasso.len() - 1]);
-            closing.move_to(last.0 as f32, last.1 as f32);
-            closing.line_to(first.0 as f32, first.1 as f32);
-            let closing = closing.to_path();
-            enter_canvas_space(snap, &v);
-            snap.append_stroke(&open, &gsk::Stroke::new(3.0 / z), &gdk::RGBA::new(0.0, 0.0, 0.0, 0.8));
-            snap.append_stroke(&open, &gsk::Stroke::new(1.2 / z), &gdk::RGBA::new(1.0, 1.0, 1.0, 1.0));
-            let dashed = gsk::Stroke::new(1.0 / z);
-            dashed.set_dash(&[4.0 / z, 4.0 / z]);
-            snap.append_stroke(&closing, &dashed, &gdk::RGBA::new(1.0, 1.0, 1.0, 0.8));
-            snap.restore();
-        }
+    /// The selection tool's cursor: a dot (changes while pressed), and its name.
+    pub(super) fn draw_lasso_cursor(&self, snap: &gtk::Snapshot, label: &gtk::pango::Layout, widget: (i32, i32)) {
         if !self.inside || self.space || self.mode == Mode::Pan {
             return;
         }
@@ -541,7 +287,6 @@ impl InkCanvas {
             st.doc.layers_alpha_to_selection(&targets)
         };
         if changed {
-            self.state().sel_cache = None;
             self.queue_draw();
             self.notify_tool_changed();
         }

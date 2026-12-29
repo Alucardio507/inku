@@ -187,7 +187,6 @@ impl InkCanvas {
                 return;
             }
             st.doc.ensure_layer();
-            st.sel_cache = None;
             st.notice = Notice::default();
             let (cw, ch) = (st.doc.width() as f64, st.doc.height() as f64);
             let on_canvas = |(x, y): (f64, f64)| (0.0..cw).contains(&x) && (0.0..ch).contains(&y);

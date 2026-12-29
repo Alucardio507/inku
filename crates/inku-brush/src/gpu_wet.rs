@@ -36,8 +36,9 @@ use crate::{
     readback::Readbacks,
 };
 use inku_gpu::GpuContext;
-use inku_gpu::util::storage_entry;
-use inku_doc::Doc;
+use inku_gpu::util::{self, storage_entry};
+use inku_doc::{Doc, PixelSink};
+use crate::readback::{Detached, write_rows};
 use inku_core::raster::IRect;
 use super::source::PickupSource;
 
@@ -185,43 +186,26 @@ impl Pipelines {
     fn new(ctx: &GpuContext) -> Option<Self> {
         let device = &ctx.device;
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("inku blend tool WGSL"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Owned(shader_source())),
-        });
+        let module = util::shader(device, "inku blend tool WGSL", Cow::Owned(shader_source()));
         let storage = |binding: u32, read_only: bool| storage_entry(binding, wgpu::ShaderStages::COMPUTE, read_only);
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("inku blend bindings"),
-            entries: &[
-                storage(0, false),
-                storage(1, true),
-                storage(2, true),
-                storage(3, false),
-                storage(4, true),
-                storage(5, false),
-                storage(6, false),
-                storage(7, false),
-                storage(8, true),
-                storage(9, true),
-                storage(10, true),
-            ],
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("inku blend pipeline layout"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
+        let layout = util::bind_layout(device, "inku blend bindings", &[
+            storage(0, false),
+            storage(1, true),
+            storage(2, true),
+            storage(3, false),
+            storage(4, true),
+            storage(5, false),
+            storage(6, false),
+            storage(7, false),
+            storage(8, true),
+            storage(9, true),
+            storage(10, true),
+        ]);
+        let pipeline_layout = util::pipeline_layout(device, "inku blend pipeline layout", &[Some(&layout)]);
         let pipes: Vec<wgpu::ComputePipeline> = ENTRIES
             .iter()
             .map(|&name| {
-                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some(name),
-                    layout: Some(&pipeline_layout),
-                    module: &module,
-                    entry_point: Some(name),
-                    compilation_options: Default::default(),
-                    cache: None,
-                })
+                util::compute(device, name, Some(&pipeline_layout), &module, name)
             })
             .collect();
         if let Some(error) = pollster::block_on(scope.pop()) {
@@ -235,7 +219,7 @@ impl Pipelines {
 // ---- the per-stroke engine ---------------------------------------------------------------------------------------
 
 fn buf(device: &wgpu::Device, label: &str, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
-    device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: size.max(16), usage, mapped_at_creation: false })
+    util::buffer(device, label, size.max(16), usage)
 }
 
 const STORAGE_RW: wgpu::BufferUsages =
@@ -510,23 +494,19 @@ impl SmudgeGpu {
         let layout = &self.wet.layout;
         let mut made = Vec::with_capacity(1);
         {
-            made.push(self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("inku blend bindings"),
-                layout,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: self.state.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: self.sel.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: self.table.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: self.carry.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 4, resource: self.stamps.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 5, resource: self.ctl.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 6, resource: self.scratch.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 7, resource: self.out_px.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 8, resource: self.src.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 9, resource: self.tip.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 10, resource: self.ink.grain_buffer().as_entire_binding() },
-                ],
-            }));
+            made.push(util::bind(&self.ctx.device, "inku blend bindings", layout, &[
+                self.state.as_entire_binding(),
+                self.sel.as_entire_binding(),
+                self.table.as_entire_binding(),
+                self.carry.as_entire_binding(),
+                self.stamps.as_entire_binding(),
+                self.ctl.as_entire_binding(),
+                self.scratch.as_entire_binding(),
+                self.out_px.as_entire_binding(),
+                self.src.as_entire_binding(),
+                self.tip.as_entire_binding(),
+                self.ink.grain_buffer().as_entire_binding(),
+            ]));
         }
         self.bind_groups = made;
         Ok(())
@@ -751,37 +731,42 @@ impl SmudgeGpu {
     }
 
     /// Read back what changed if the budget allows (`All`: always), then bring finished readbacks
-    /// home: `visit` gets, oldest first, every gathered rectangle, its pixels row-major and the
+    /// home: `sink` gets, oldest first, every gathered rectangle, its pixels row-major and the
     /// per-row spans of what changed since the readback before (may reach past the rectangle:
     /// clip them to it)
     /// `[~min_x, max_x + 1]` (canvas x; `max_x + 1 == 0` = nothing changed on that row). Applying
     /// them in submit order gives the same document as waiting for each submit in turn. `mode`
     /// says whether to wait for the device (see `crate::readback::Collect`). On error the remaining results
     /// are dropped.
-    pub(crate) fn collect(&mut self, mode: Collect, visit: &mut dyn FnMut(&IRect, &[u32], &[u32])) -> Result<(), ()> {
+    pub(crate) fn collect(&mut self, mode: Collect, sink: &mut dyn PixelSink) -> Result<bool, ()> {
         if self.dirty.due(mode == Collect::All) {
             self.read_back()?;
         }
-        self.readbacks.collect(&self.ctx, mode, |view, rects| visit_gathered(view, rects, visit))
+        let mut wrote = false;
+        self.readbacks.collect(&self.ctx, mode, |view, rects| {
+            wrote = true;
+            write_gathered(view, rects, sink)
+        })?;
+        Ok(wrote)
     }
 
     /// The stroke ended: what changed since the last readback is gathered (`read_back`) and the
     /// readbacks are taken out, to be waited for and written elsewhere (`collect(All)` there).
-    pub(crate) fn detach(&mut self) -> Result<crate::readback::Visits, ()> {
+    pub(crate) fn detach(&mut self) -> Result<Detached, ()> {
         if self.dirty.due(true) {
             self.read_back()?;
         }
-        Ok(self.readbacks.detach(&self.ctx, "blend", Box::new(|view, rects, visit| visit_gathered(view, rects, visit))))
+        Ok(self.readbacks.detach(&self.ctx, "blend", Box::new(|view, rects, sink| write_gathered(view, rects, sink))))
     }
 
-    /// Keep finished results (`take_held`) instead of handing them to `collect`'s `visit`.
+    /// Keep finished results (`take_held`) instead of writing them into `collect`'s sink.
     pub(crate) fn hold(&mut self, on: bool) {
         self.readbacks.set_hold(on);
     }
 
-    /// The results held since the last call, to be visited on any thread (as `detach`'s).
-    pub(crate) fn take_held(&mut self) -> Option<crate::readback::Visits> {
-        self.readbacks.held_visits("blend", Box::new(|view, rects, visit| visit_gathered(view, rects, visit)))
+    /// The results held since the last call, to be written on any thread (as `detach`'s).
+    pub(crate) fn take_held(&mut self) -> Option<Detached> {
+        self.readbacks.held_writes("blend", Box::new(|view, rects, sink| write_gathered(view, rects, sink)))
     }
 
     /// Keep (or stop keeping) a GPU-side copy of each submit's results (see `capture`).
@@ -798,14 +783,14 @@ impl SmudgeGpu {
     }
 }
 
-/// One finished readback to `visit`: each gathered rectangle, its pixels and its spans.
-fn visit_gathered(view: &[u8], rects: &[IRect], visit: &mut dyn FnMut(&IRect, &[u32], &[u32])) -> Result<(), ()> {
+/// One finished readback into `sink`: each gathered rectangle, its pixels and its spans.
+fn write_gathered(view: &[u8], rects: &[IRect], sink: &mut dyn PixelSink) -> Result<(), ()> {
     let words: &[u32] = bytemuck::cast_slice(view);
     let px_words: usize = rects.iter().map(|r| (r.x1 - r.x0) as usize * (r.y1 - r.y0) as usize).sum();
     let (mut px_at, mut span_at) = (0, px_words);
     for rect in rects {
         let (w, h) = ((rect.x1 - rect.x0) as usize, (rect.y1 - rect.y0) as usize);
-        visit(rect, &words[px_at..px_at + w * h], &words[span_at..span_at + h * 2]);
+        write_rows(sink, rect, &words[px_at..px_at + w * h], &words[span_at..span_at + h * 2], 0);
         px_at += w * h;
         span_at += h * 2;
     }

@@ -3,6 +3,7 @@
 //! and the picture at full size then looks it up, bent, once per colour: fine lines at the price
 //! of a small picture. Then come the passes over it (lens.rs), unless that is switched off.
 
+use inku_gpu::util;
 use super::fluid::Fluid;
 use super::lens::Lens;
 use super::{FORMAT, Uniforms};
@@ -39,18 +40,14 @@ impl Small {
     fn new(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, [size, less]: [(u32, u32); 2]) -> Small {
         let views = ["inku backdrop coarse", "inku backdrop light at the border", "inku backdrop ripples"].map(|label| super::lens::texture(device, label, size));
         let panes = ["inku backdrop glass", "inku backdrop deeper glass"].map(|label| super::lens::texture(device, label, less));
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("inku backdrop coarse"),
-            layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&views[0]) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&views[1]) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(sampler) },
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&views[2]) },
-                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&panes[0]) },
-                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&panes[1]) },
-            ],
-        });
+        let bind = util::bind(device, "inku backdrop coarse", layout, &[
+            wgpu::BindingResource::TextureView(&views[0]),
+            wgpu::BindingResource::TextureView(&views[1]),
+            wgpu::BindingResource::Sampler(sampler),
+            wgpu::BindingResource::TextureView(&views[2]),
+            wgpu::BindingResource::TextureView(&panes[0]),
+            wgpu::BindingResource::TextureView(&panes[1]),
+        ]);
         Small { size, views, panes, bind }
     }
 }
@@ -58,11 +55,11 @@ impl Small {
 impl Passes {
     pub(super) fn new(device: &wgpu::Device, source: &str, uniforms: &wgpu::Buffer) -> Passes {
         use inku_gpu::util::{sampler_entry, texture_entry};
-        let label = Some("inku backdrop");
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label, source: wgpu::ShaderSource::Wgsl(source.into()) });
+        let label = "inku backdrop";
+        let shader = util::shader(device, label, source);
         let one = wgpu::BufferSize::new(std::mem::size_of::<Uniforms>() as u64);
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label,
+            label: Some(label),
             // (One frame's uniforms out of `AHEAD`, picked by a dynamic offset.)
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
@@ -73,7 +70,7 @@ impl Passes {
         });
         let stage = wgpu::ShaderStages::FRAGMENT;
         let small_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label,
+            label: Some(label),
             entries: &[
                 texture_entry(0, stage, wgpu::TextureViewDimension::D2, true),
                 texture_entry(1, stage, wgpu::TextureViewDimension::D2, true),
@@ -85,29 +82,14 @@ impl Passes {
         });
         let fluid_layout = Fluid::layout(device);
         let pipeline = |groups: &[Option<&wgpu::BindGroupLayout>], entry: &str, targets: usize| {
-            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label, bind_group_layouts: groups, immediate_size: 0 });
-            let target = Some(wgpu::ColorTargetState { format: FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL });
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label,
-                layout: Some(&layout),
-                vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
-                fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some(entry), compilation_options: Default::default(), targets: &vec![target; targets] }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            })
+            let layout = util::pipeline_layout(device, label, groups);
+            util::draw_pipeline(device, label, &layout, &shader, ["vs", entry], &vec![(FORMAT, None); targets])
         };
         let whole = pipeline(&[Some(&layout), Some(&small_layout), None, Some(&fluid_layout)], "fs", 1);
         let coarse = pipeline(&[Some(&layout), None, None, Some(&fluid_layout)], "fs_coarse", 3);
         let panes = pipeline(&[Some(&layout), None, None, Some(&fluid_layout)], "fs_panes", 2);
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label,
-            layout: &layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: uniforms, offset: 0, size: one }) }],
-        });
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor { label, mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
+        let bind = util::bind(device, label, &layout, &[wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: uniforms, offset: 0, size: one })]);
+        let sampler = util::linear_sampler(device, label);
         let lens = Lens::new(device, [&layout, &small_layout, &fluid_layout], pipeline);
         let soft = pipeline(&[Some(&layout), Some(&small_layout), None, Some(&fluid_layout)], "fs_soft", 2);
         let fluid = Fluid::new(device, fluid_layout.clone(), sampler.clone(), soft, |entry| pipeline(&[Some(&layout), None, None, Some(&fluid_layout)], entry, 1));

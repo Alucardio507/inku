@@ -241,7 +241,6 @@ impl State {
         self.view.set_offset(ox, oy);
         self.framing.fitted = false;
         self.scene.tiles.clear();
-        self.sel_cache = None;
         self.pulses.clear();
         self.edges.clear();
         self.lasso.clear();

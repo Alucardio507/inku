@@ -48,29 +48,12 @@ const CONST: u32 = u32::MAX;
 impl Flat {
     fn new(device: &wgpu::Device) -> Result<Flat, String> {
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("inku flat layer"), source: wgpu::ShaderSource::Wgsl(FLAT_WGSL.into()) });
+        let module = util::shader(device, "inku flat layer", FLAT_WGSL);
         let pipeline = |entry: &str| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("inku flat layer"),
-                layout: None,
-                module: &module,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
+            util::compute(device, "inku flat layer", None, &module, entry)
         };
         let (gather, put) = (pipeline("gather"), pipeline("put"));
-        let empty = device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("inku flat layer empty page"),
-                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            })
+        let empty = util::texture(device, "inku flat layer empty page", (1, 1, 1), wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureUsages::TEXTURE_BINDING)
             .create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
         if let Some(error) = pollster::block_on(scope.pop()) {
             return Err(error.to_string());
@@ -94,7 +77,7 @@ impl GpuCanvas {
     }
 
     fn storage(&self, label: &'static str, bytes: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
-        self.context.device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: bytes.max(4), usage, mapped_at_creation: false })
+        util::buffer(&self.context.device, label, bytes.max(4), usage)
     }
 
     /// The `size` (w, h) picture of a layer whose tiles (`grid` across and down, row by row,
@@ -164,16 +147,12 @@ impl GpuCanvas {
             for part in by_page[page].chunks(MAX_DISPATCH_TILES) {
                 let entries = self.storage("inku flat entries", std::mem::size_of_val(part) as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
                 self.context.queue.write_buffer(&entries, 0, bytemuck::cast_slice(part));
-                let bind = self.context.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("inku flat gather"),
-                    layout: &layout,
-                    entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 1, resource: entries.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(view) },
-                        wgpu::BindGroupEntry { binding: 3, resource: pixels.as_entire_binding() },
-                    ],
-                });
+                let bind = util::bind(&self.context.device, "inku flat gather", &layout, &[
+                    uniform.as_entire_binding(),
+                    entries.as_entire_binding(),
+                    wgpu::BindingResource::TextureView(view),
+                    pixels.as_entire_binding(),
+                ]);
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("inku flat gather"), timestamp_writes: None });
                 pass.set_pipeline(&flat.gather);
                 pass.set_bind_group(0, &bind, &[]);

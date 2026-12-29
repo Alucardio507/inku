@@ -165,12 +165,7 @@ impl GpuCanvas {
             return true;
         }
         let table_buffer = {
-            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("inku scatter tile table"),
-                size: (table.len() * 4) as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
+            let buffer = util::buffer(device, "inku scatter tile table", (table.len() * 4) as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
             self.context.queue.write_buffer(&buffer, 0, bytemuck::cast_slice(table));
             buffer
         };
@@ -195,35 +190,21 @@ impl GpuCanvas {
                         page: page_index,
                         tile: inku_doc::TILE,
                     };
-                    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("inku scatter parameters"),
-                        size: std::mem::size_of::<ScatterUniform>() as u64,
-                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
-                    });
+                    let buffer = util::buffer(device, "inku scatter parameters", std::mem::size_of::<ScatterUniform>() as u64, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
                     self.context.queue.write_buffer(&buffer, 0, bytemuck::bytes_of(&uniform));
                     buffer
                 });
                 // (A piece is at most a tile cell; the workgroup grid's third axis is capped.)
                 for part in pieces.chunks(65_535) {
-                    let chunk_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("inku scatter chunks"),
-                        size: std::mem::size_of_val(part) as u64,
-                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
-                    });
+                    let chunk_buffer = util::buffer(device, "inku scatter chunks", std::mem::size_of_val(part) as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
                     self.context.queue.write_buffer(&chunk_buffer, 0, bytemuck::cast_slice(part));
-                    let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("inku scatter bindings"),
-                        layout: &layout,
-                        entries: &[
-                            wgpu::BindGroupEntry { binding: 0, resource: output.buffer.as_entire_binding() },
-                            wgpu::BindGroupEntry { binding: 1, resource: chunk_buffer.as_entire_binding() },
-                            wgpu::BindGroupEntry { binding: 2, resource: table_buffer.as_entire_binding() },
-                            wgpu::BindGroupEntry { binding: 3, resource: uniform_buffer.as_entire_binding() },
-                            wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&view) },
-                        ],
-                    });
+                    let bind = util::bind(device, "inku scatter bindings", &layout, &[
+                        output.buffer.as_entire_binding(),
+                        chunk_buffer.as_entire_binding(),
+                        table_buffer.as_entire_binding(),
+                        uniform_buffer.as_entire_binding(),
+                        wgpu::BindingResource::TextureView(&view),
+                    ]);
                     let (max_w, max_h) = part.iter().fold((1, 1), |(w, h), c| (w.max(c.w), h.max(c.h)));
                     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("inku brush scatter"), timestamp_writes: None });
                     pass.set_pipeline(pipeline);

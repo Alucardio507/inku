@@ -114,7 +114,7 @@ impl PickupSource {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use inku_doc::{DocData, LayerData, StackData, TILE, data_from_rgba, layer_over};
+    use inku_doc::{DocData, LayerData, StackData, TILE, data_from_pixels, layer_over};
 
     #[test]
     fn the_layers_around_a_brush_are_flattened_as_the_canvas_shows_them() {
@@ -127,7 +127,7 @@ mod tests {
             locked: false,
             opacity,
             pixels: match rgba {
-                Some(c) => data_from_rgba(300, 300, &c.repeat(300 * 300)),
+                Some(c) => data_from_pixels(300, 300, 4, &c.repeat(300 * 300)),
                 None => DocData::blank(300, 300),
             },
         };

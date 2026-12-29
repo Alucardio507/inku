@@ -7,6 +7,8 @@
 //! (`take_held`, `Held::apply`), which sends their buffers back.
 
 use inku_core::raster::IRect;
+use inku_doc::PixelSink;
+use inku_gpu::util;
 use std::{
     collections::VecDeque,
     sync::{
@@ -21,15 +23,20 @@ use std::{
 pub(crate) const MAX_IN_FLIGHT: usize = 3;
 
 /// A stroke's results still on their way, taken from its engine when the pen lifts
-/// (`Stroke::detach`): run on any thread, it waits for them and writes them into the sink.
-pub type Detached = Box<dyn FnOnce(&mut dyn inku_doc::PixelSink) + Send>;
+/// (`Stroke::end_elsewhere`): run on any thread, it waits for them and writes them into the sink.
+pub type Detached = Box<dyn FnOnce(&mut dyn PixelSink) + Send>;
 
-/// An engine's readbacks taken out of it, with what decodes them: waits for each and hands its
-/// rectangles to `visit` in submit order (`collect(All)`).
-pub(crate) type Visits = Box<dyn FnOnce(&mut dyn FnMut(&IRect, &[u32], &[u32])) + Send>;
+/// What decodes one submit's mapped bytes and writes them into a sink.
+pub(crate) type Home<P> = Box<dyn Fn(&[u8], &P, &mut dyn PixelSink) -> Result<(), ()> + Send>;
 
-/// What decodes one submit's mapped bytes and hands its rectangles to a `Visits`' `visit`.
-pub(crate) type Home<P> = Box<dyn Fn(&[u8], &P, &mut dyn FnMut(&IRect, &[u32], &[u32])) -> Result<(), ()> + Send>;
+/// Write one rectangle's results: per row of `rect`, the span `[~min_x, max_x + 1]` (counted from
+/// canvas x `from`; a 0 = nothing changed) of its row-major pixels `px`.
+pub(crate) fn write_rows(sink: &mut dyn PixelSink, rect: &IRect, px: &[u32], spans: &[u32], from: i32) {
+    let rows: Vec<(i32, i32)> = spans.as_chunks::<2>().0.iter().map(|&[lo, hi]| if lo == 0 || hi == 0 { (0, 0) } else { (from + (u32::MAX - lo) as i32, from + hi as i32) }).collect();
+    if rows.iter().any(|&(xa, xb)| xa < xb) {
+        sink.write_spans(*rect, px, &rows);
+    }
+}
 
 fn lost(what: &str) {
     inku_diag::log::warn(format!("GPU {what} results were lost; part of this stroke may be missing"));
@@ -124,9 +131,9 @@ impl<P> Readbacks<P> {
         Some(Held { entries: std::mem::take(held), back: self.back.0.clone() })
     }
 
-    /// The stroke ended: everything held and in flight is taken out, to be waited for and visited
+    /// The stroke ended: everything held and in flight is taken out, to be waited for and written
     /// elsewhere, each submit through `home`. `what` names the results in the log if they are lost.
-    pub(crate) fn detach(&mut self, context: &std::sync::Arc<inku_gpu::GpuContext>, what: &'static str, home: Home<P>) -> Visits
+    pub(crate) fn detach(&mut self, context: &std::sync::Arc<inku_gpu::GpuContext>, what: &'static str, home: Home<P>) -> Detached
     where
         P: Send + 'static,
     {
@@ -134,22 +141,22 @@ impl<P> Readbacks<P> {
         let held = self.take_held();
         let mut readbacks = std::mem::replace(self, Readbacks::new(self.label));
         readbacks.set_hold(false);
-        Box::new(move |visit| {
-            let held_ok = held.is_none_or(|h| h.apply(|view, info| home(view, info, visit)).is_ok());
-            if !held_ok || readbacks.collect(&context, Collect::All, |view, info| home(view, info, visit)).is_err() {
+        Box::new(move |sink| {
+            let held_ok = held.is_none_or(|h| h.apply(|view, info| home(view, info, sink)).is_ok());
+            if !held_ok || readbacks.collect(&context, Collect::All, |view, info| home(view, info, sink)).is_err() {
                 lost(what);
             }
         })
     }
 
-    /// The results held since the last call, to be visited on any thread (as `detach`'s).
-    pub(crate) fn held_visits(&mut self, what: &'static str, home: Home<P>) -> Option<Visits>
+    /// The results held since the last call, to be written on any thread (as `detach`'s).
+    pub(crate) fn held_writes(&mut self, what: &'static str, home: Home<P>) -> Option<Detached>
     where
         P: Send + 'static,
     {
         let held = self.take_held()?;
-        Some(Box::new(move |visit| {
-            if held.apply(|view, info| home(view, info, visit)).is_err() {
+        Some(Box::new(move |sink| {
+            if held.apply(|view, info| home(view, info, sink)).is_err() {
                 lost(what);
             }
         }))
@@ -176,12 +183,7 @@ impl<P> Readbacks<P> {
         }
         // Nothing big enough: retire a too-small spare instead of letting the pool grow.
         self.free.pop();
-        device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(self.label),
-            size: bytes.next_power_of_two().max(8192),
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        })
+        util::buffer(device, self.label, bytes.next_power_of_two().max(8192), wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST)
     }
 
     /// Track a submit (already queued) whose results are in the first `bytes` of `staging`. The

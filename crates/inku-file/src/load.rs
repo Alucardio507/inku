@@ -57,7 +57,7 @@ pub(super) fn load_jxl_inner(path: &Path, progress: &Progress) -> Result<Loaded,
         visible: true,
         locked: false,
         opacity: 1.0,
-        pixels: data_from_pixels(w, h, d.channels, d.pixels.data()),
+        pixels: data_from_pixels(w, h, d.channels, &d.pixels),
     };
     progress.reach(DECODE_END);
     Ok(Loaded { data: StackData { w, h, layers: vec![layer], active: 0 }, warning })
@@ -157,7 +157,7 @@ pub(super) fn read_layers(payload: &[u8], progress: &Progress) -> Result<StackDa
                 });
                 data_from_pixels(wi, hi, 4, &rgba)
             } else {
-                data_from_pixels(wi, hi, c.channels, c.pixels.data()) // opaque: the colours are the layer
+                data_from_pixels(wi, hi, c.channels, &c.pixels) // opaque: the colours are the layer
             }
         };
         layers.push(LayerData { name: rec.name.clone(), visible: rec.visible, locked: rec.locked, opacity: rec.opacity, pixels });

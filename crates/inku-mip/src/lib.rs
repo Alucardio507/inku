@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 
 use bytemuck::{Pod, Zeroable};
 
-use inku_gpu::{make_buffer, GpuContext};
-use inku_gpu::util::compute_pipeline;
+use inku_gpu::GpuContext;
+use inku_gpu::util::{self, compute_pipeline};
 
 // Every mip shader starts with `COMMON`; the Lanczos3 ones also with `LANCZOS`, whose two separable
 // passes keep the number of taps linear in the source footprint. (It is the filter along one axis:
@@ -110,10 +110,10 @@ impl Pipelines {
         }
         let mut guard = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let scratch = guard.get_or_insert_with(|| Scratch {
-            horizontal: make_buffer(&ctx.device, "inku atlas-to-atlas mip horizontal", horizontal_per_tile * INTERMEDIATE_TILES as u64, wgpu::BufferUsages::STORAGE),
-            params: make_buffer(&ctx.device, "inku atlas-to-atlas mip parameters", params_stride * MAX_BATCHES as u64, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST),
-            src_layers: make_buffer(&ctx.device, "inku atlas-to-atlas source layers", layer_stride * MAX_BATCHES as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST),
-            dst_layers: make_buffer(&ctx.device, "inku atlas-to-atlas destination layers", layer_stride * MAX_BATCHES as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST),
+            horizontal: util::buffer(&ctx.device, "inku atlas-to-atlas mip horizontal", horizontal_per_tile * INTERMEDIATE_TILES as u64, wgpu::BufferUsages::STORAGE),
+            params: util::buffer(&ctx.device, "inku atlas-to-atlas mip parameters", params_stride * MAX_BATCHES as u64, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST),
+            src_layers: util::buffer(&ctx.device, "inku atlas-to-atlas source layers", layer_stride * MAX_BATCHES as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST),
+            dst_layers: util::buffer(&ctx.device, "inku atlas-to-atlas destination layers", layer_stride * MAX_BATCHES as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST),
         });
         let array_view = |texture: &wgpu::Texture| {
             texture.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() })
@@ -145,26 +145,18 @@ impl Pipelines {
                 let count = batch_src.len() as u32;
                 if smooth {
                     let (horizontal, vertical) = (&self.horizontal, &self.vertical);
-                    let horizontal_bindings = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("inku atlas-to-atlas horizontal bindings"),
-                        layout: &horizontal.get_bind_group_layout(0),
-                        entries: &[
-                            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&src_view) },
-                            wgpu::BindGroupEntry { binding: 1, resource: scratch.horizontal.as_entire_binding() },
-                            wgpu::BindGroupEntry { binding: 2, resource: slot_of(&scratch.params, i, params_stride, params_size) },
-                            wgpu::BindGroupEntry { binding: 3, resource: slot_of(&scratch.src_layers, i, layer_stride, layer_stride) },
-                        ],
-                    });
-                    let vertical_bindings = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("inku atlas-to-atlas vertical bindings"),
-                        layout: &vertical.get_bind_group_layout(0),
-                        entries: &[
-                            wgpu::BindGroupEntry { binding: 0, resource: scratch.horizontal.as_entire_binding() },
-                            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&dst_view) },
-                            wgpu::BindGroupEntry { binding: 2, resource: slot_of(&scratch.params, i, params_stride, params_size) },
-                            wgpu::BindGroupEntry { binding: 3, resource: slot_of(&scratch.dst_layers, i, layer_stride, layer_stride) },
-                        ],
-                    });
+                    let horizontal_bindings = util::bind(&ctx.device, "inku atlas-to-atlas horizontal bindings", &horizontal.get_bind_group_layout(0), &[
+                        wgpu::BindingResource::TextureView(&src_view),
+                        scratch.horizontal.as_entire_binding(),
+                        slot_of(&scratch.params, i, params_stride, params_size),
+                        slot_of(&scratch.src_layers, i, layer_stride, layer_stride),
+                    ]);
+                    let vertical_bindings = util::bind(&ctx.device, "inku atlas-to-atlas vertical bindings", &vertical.get_bind_group_layout(0), &[
+                        scratch.horizontal.as_entire_binding(),
+                        wgpu::BindingResource::TextureView(&dst_view),
+                        slot_of(&scratch.params, i, params_stride, params_size),
+                        slot_of(&scratch.dst_layers, i, layer_stride, layer_stride),
+                    ]);
                     {
                         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("inku atlas-to-atlas horizontal"), timestamp_writes: None });
                         pass.set_pipeline(horizontal);
@@ -177,17 +169,13 @@ impl Pipelines {
                     pass.dispatch_workgroups((dst_side as u32).div_ceil(8), (dst_side as u32).div_ceil(8), count);
                 } else {
                     let nearest = &self.nearest;
-                    let bindings = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("inku atlas-to-atlas nearest bindings"),
-                        layout: &nearest.get_bind_group_layout(0),
-                        entries: &[
-                            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&src_view) },
-                            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&dst_view) },
-                            wgpu::BindGroupEntry { binding: 2, resource: slot_of(&scratch.params, i, params_stride, params_size) },
-                            wgpu::BindGroupEntry { binding: 3, resource: slot_of(&scratch.src_layers, i, layer_stride, layer_stride) },
-                            wgpu::BindGroupEntry { binding: 4, resource: slot_of(&scratch.dst_layers, i, layer_stride, layer_stride) },
-                        ],
-                    });
+                    let bindings = util::bind(&ctx.device, "inku atlas-to-atlas nearest bindings", &nearest.get_bind_group_layout(0), &[
+                        wgpu::BindingResource::TextureView(&src_view),
+                        wgpu::BindingResource::TextureView(&dst_view),
+                        slot_of(&scratch.params, i, params_stride, params_size),
+                        slot_of(&scratch.src_layers, i, layer_stride, layer_stride),
+                        slot_of(&scratch.dst_layers, i, layer_stride, layer_stride),
+                    ]);
                     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("inku atlas-to-atlas nearest"), timestamp_writes: None });
                     pass.set_pipeline(nearest);
                     pass.set_bind_group(0, &bindings, &[]);

@@ -33,7 +33,7 @@ pub mod tune;
 mod wake;
 
 use inku_doc::LayerStack;
-use inku_gpu::GpuContext;
+use inku_gpu::{util, GpuContext};
 use std::collections::VecDeque;
 use gtk4::prelude::*;
 use gtk4::{gdk, glib};
@@ -180,12 +180,7 @@ impl Gpu {
     fn make(ctx: &GpuContext, shader: &str) -> Option<(Passes, wgpu::Buffer)> {
         let device = &ctx.device;
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("inku backdrop"),
-            size: STRIDE * AHEAD as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let uniforms = util::buffer(device, "inku backdrop", STRIDE * AHEAD as u64, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
         let passes = Passes::new(device, shader, &uniforms);
         if let Some(error) = pollster::block_on(scope.pop()) {
             inku_diag::log::warn(format!("living background off: {error}"));
@@ -289,27 +284,13 @@ impl Gpu {
         }
         let device = &self.ctx.device;
         if self.target.as_ref().is_none_or(|t| (t.1, t.2) != (w, h)) {
-            let texture = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("inku backdrop"),
-                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            });
+            let texture = util::texture(device, "inku backdrop", (w, h, 1), FORMAT, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
             let row = (w * TEXEL).next_multiple_of(256);
             self.target = Some((texture, w, h, row));
             // (Buffers of the old size still on their way are simply dropped.)
             self.slots = (0..RING)
                 .map(|_| Slot {
-                    buffer: device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("inku backdrop readback"),
-                        size: row as u64 * h as u64,
-                        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                        mapped_at_creation: false,
-                    }),
+                    buffer: util::buffer(device, "inku backdrop readback", row as u64 * h as u64, wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ),
                     state: Arc::new(AtomicU8::new(IDLE)),
                     serial: 0,
                 })

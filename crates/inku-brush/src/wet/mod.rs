@@ -412,23 +412,11 @@ impl Engine for Smudge {
 
     fn detach(&mut self) -> Option<crate::readback::Detached> {
         let Some(gpu) = self.gpu.as_mut() else { return Some(Box::new(|_| {})) };
-        let visits = gpu.detach().ok()?;
-        Some(Box::new(move |sink: &mut dyn inku_doc::PixelSink| {
-            visits(&mut |r, px, spans| paint::write_spans(sink, r, px, spans))
-        }))
-    }
-
-    fn hold(&mut self, on: bool) {
-        if let Some(gpu) = self.gpu.as_mut() {
-            gpu.hold(on);
-        }
+        gpu.detach().ok()
     }
 
     fn take_held(&mut self) -> Option<crate::readback::Detached> {
-        let visits = self.gpu.as_mut()?.take_held()?;
-        Some(Box::new(move |sink: &mut dyn inku_doc::PixelSink| {
-            visits(&mut |r, px, spans| paint::write_spans(sink, r, px, spans))
-        }))
+        self.gpu.as_mut()?.take_held()
     }
 
     fn set_capture(&mut self, on: bool) {

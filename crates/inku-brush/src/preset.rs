@@ -95,18 +95,6 @@ impl SmudgeKind {
             SmudgeKind::Soften => "Blurs what is under the brush.",
         }
     }
-
-    pub fn key(self) -> &'static str {
-        match self {
-            SmudgeKind::Smear => "smear",
-            SmudgeKind::Mix => "mix",
-            SmudgeKind::Soften => "soften",
-        }
-    }
-
-    pub fn from_key(key: &str) -> Option<SmudgeKind> {
-        SmudgeKind::ALL.iter().copied().find(|k| k.key() == key)
-    }
 }
 
 /// Flattest footprint (height / width).
@@ -317,84 +305,13 @@ impl BrushPreset {
 
     /// A preset from RON, made safe; an error says what is wrong with the text.
     pub fn from_ron(text: &str) -> Result<BrushPreset, String> {
-        // Alpha lock was a blend mode (written `mode:LockAlpha`, one line, by `to_ron`).
-        let text = text.replace("mode:LockAlpha", "mode:Normal,alpha_lock:On");
-        ron::from_str::<BrushPreset>(&text).map(BrushPreset::sanitized).map_err(|e| e.to_string())
+        ron::from_str::<BrushPreset>(text).map(BrushPreset::sanitized).map_err(|e| e.to_string())
     }
-
-    /// The preset kept in the settings file's old one-key-per-option form (before presets), read
-    /// through `read` (`"roundness"` for what was `tool.<name>.brush.roundness`). Absent or bad
-    /// values keep `base`'s.
-    pub fn from_legacy(base: BrushPreset, read: impl Fn(&str) -> Option<String>) -> BrushPreset {
-        let num = |key: &str, d: f64| read(key).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(d);
-        let flag = |key: &str, d: bool| match read(key).as_deref().map(str::trim) {
-            Some("true") => true,
-            Some("false") => false,
-            _ => d,
-        };
-        let pair = |v: &str| {
-            let (a, b) = v.split_once(',')?;
-            Some((a.trim().parse::<f64>().ok()?, b.trim().parse::<f64>().ok()?))
-        };
-        let mut p = base;
-        p.tip.roundness = num("roundness", p.tip.roundness);
-        p.tip.hardness = num("hardness", p.tip.hardness);
-        p.tip.contour_smoothing = flag("contour_smoothing", p.tip.contour_smoothing);
-        p.tip.direction = match read("direction").as_deref() {
-            Some("random") => BrushDirection::Random,
-            Some("follow") => BrushDirection::Follow,
-            _ => p.tip.direction,
-        };
-        p.tip.spacing = num("spacing", p.tip.spacing);
-        match read("mode").as_deref() {
-            Some("lock_alpha") => (p.ink.mode, p.ink.alpha_lock) = (BlendMode::Normal, AlphaLock::On),
-            mode => p.ink.mode = mode.and_then(BlendMode::from_key).unwrap_or(p.ink.mode),
-        }
-        p.ink.direct = flag("direct", p.ink.direct);
-        p.ink.flow = num("flow", p.ink.flow);
-        p.wet.kind = read("smudge").as_deref().and_then(SmudgeKind::from_key).unwrap_or(p.wet.kind);
-        p.wet.length = num("length", p.wet.length);
-        p.wet.pickup = num("pickup", p.wet.pickup);
-        p.wet.mix_space = read("mix_space").as_deref().and_then(MixSpace::from_key).unwrap_or(p.wet.mix_space);
-        p.wet.colour = num("colour", p.wet.colour);
-        let dy = &mut p.dynamics;
-        dy.size.enabled = flag("size_pressure", dy.size.enabled);
-        if let Some(v) = read("size_range") {
-            dy.size.range = if v.trim() == "none" { None } else { pair(&v).or(dy.size.range) };
-        }
-        dy.opacity.enabled = flag("opacity_pressure", dy.opacity.enabled);
-        if let Some(range) = read("opacity_range").as_deref().and_then(pair) {
-            dy.opacity.range = Some(range);
-        }
-        p.sanitized()
-    }
-
-    /// The keys `from_legacy` reads (so the settings file can drop them once migrated).
-    pub const LEGACY_KEYS: [&'static str; 17] = [
-        "roundness",
-        "hardness",
-        "contour_smoothing",
-        "size_pressure",
-        "size_range",
-        "opacity_pressure",
-        "opacity_range",
-        "direct",
-        "direction",
-        "mode",
-        "flow",
-        "spacing",
-        "smudge",
-        "length",
-        "pickup",
-        "mix_space",
-        "colour",
-    ];
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
 
     #[test]
     fn presets_round_trip_through_ron() {
@@ -417,37 +334,7 @@ mod tests {
         assert_eq!(p, BrushPreset::default().with(|p| p.tip.roundness = 1.0));
         assert_eq!(BrushPreset::from_ron("()").unwrap(), BrushPreset::default());
         assert!(BrushPreset::from_ron("(tip: (roundness: \"round\"))").is_err());
-        let locked = BrushPreset::from_ron("(ink:(mode:LockAlpha,flow:0.5))").unwrap();
-        assert_eq!((locked.ink.mode, locked.ink.alpha_lock, locked.ink.flow), (BlendMode::Normal, AlphaLock::On, 0.5), "the old lock-alpha mode");
         let wild = BrushPreset::from_ron("(tip: (spacing: 99.0, hardness: -2.0), ink: (flow: 0.0))").unwrap();
         assert_eq!((wild.tip.spacing, wild.tip.hardness, wild.ink.flow), (MAX_SPACING, 0.0, 0.01));
-    }
-
-    #[test]
-    fn the_old_settings_keys_migrate() {
-        let old: HashMap<&str, &str> = [
-            ("roundness", "0.5"),
-            ("hardness", "0.25"),
-            ("size_pressure", "false"),
-            ("size_range", "0.2,0.6"),
-            ("opacity_pressure", "true"),
-            ("opacity_range", "0.3,0.9"),
-            ("direction", "follow"),
-            ("mode", "multiply"),
-            ("smudge", "mix"),
-            ("mix_space", "paint"),
-            ("pickup", "7"),
-        ]
-        .into_iter()
-        .collect();
-        let p = BrushPreset::from_legacy(BrushPreset::for_tool(Tool::Blend), |k| old.get(k).map(|v| v.to_string()));
-        assert_eq!((p.tip.roundness, p.tip.hardness, p.tip.direction), (0.5, 0.25, BrushDirection::Follow));
-        assert!(!p.dynamics.size.enabled && p.dynamics.opacity.enabled);
-        assert_eq!((p.dynamics.size.range, p.dynamics.opacity.range), (Some((0.2, 0.6)), Some((0.3, 0.9))));
-        assert_eq!((p.ink.mode, p.wet.kind, p.wet.mix_space), (BlendMode::Multiply, SmudgeKind::Mix, MixSpace::Paint));
-        assert_eq!(p.wet.pickup, 1.0, "clamped");
-        assert_eq!(p.wet.length, 0.35, "absent: the tool's own");
-        let none = BrushPreset::from_legacy(BrushPreset::default(), |_| None);
-        assert_eq!(none, BrushPreset::default());
     }
 }

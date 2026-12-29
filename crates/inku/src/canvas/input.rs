@@ -99,27 +99,6 @@ impl State {
             let layer = doc.active_index();
             scene.tiles.gpu_apply_brush(doc, layer, outputs, smooth);
         }
-        if self.stroke_writes.is_some() && self.scene.tiles.gpu_stroke_missed() {
-            self.bring_writes_home();
-        }
-    }
-
-    /// The running stroke's results from now on go into the document, and what was written
-    /// elsewhere so far joins it (waited for): a tile the GPU canvas could not take shows
-    /// only from the document.
-    fn bring_writes_home(&mut self) {
-        let Some(StrokeWrites { tiles: shared, .. }) = self.stroke_writes.take() else { return };
-        if let Some(s) = self.stroke.as_mut() {
-            s.stop_elsewhere();
-        }
-        let (tx, rx) = std::sync::mpsc::channel();
-        writes_thread(Box::new(move || {
-            let _ = tx.send(shared.lock().ok().and_then(|mut w| w.take()));
-        }));
-        if let Ok(Some(writes)) = rx.recv() {
-            self.doc.merge_writes(writes);
-        }
-        inku_diag::log::note("a stroke tile did not fit the GPU canvas: the stroke is written here from now on");
     }
 
     /// Bring home GPU brush results that finished since the last look, without waiting for the
@@ -131,20 +110,11 @@ impl State {
             Some(s) if s.has_pending() => s.poll(doc),
             _ => false,
         };
-        self.show_stroke_writes();
-        polled
-    }
-
-    /// The tiles the running stroke wrote elsewhere since the last look go into the document
-    /// (shared, no copy), so what is built from it meanwhile (zoomed-out pictures when zooming
-    /// out mid-stroke, the levels ahead) has the stroke instead of the layer before it. Never
-    /// waits: the writer busy means the next frame.
-    fn show_stroke_writes(&mut self) {
-        let Some(StrokeWrites { tiles: shared, .. }) = self.stroke_writes.as_ref() else { return };
-        let Ok(mut guard) = shared.try_lock() else { return };
-        if let Some(writes) = guard.as_mut() {
-            self.doc.show_writes(writes);
-        }
+        // The tiles written elsewhere since the last look go into the document (shared, no
+        // copy), so what is built from it has the stroke. Never waits: the writer busy means the
+        // next frame.
+        let shown = self.stroke_writes.as_ref().and_then(|w| w.tiles.try_lock().ok()?.as_mut().map(|w| self.doc.show_writes(w)));
+        polled | shown.unwrap_or(false)
     }
 
     /// A stroke whose end is being written: take it in if it is there (never waits). True if it
@@ -273,25 +243,25 @@ impl State {
                 // the results are written into the document, on the CPU.
                 let capture = self.scene.tiles.gpu_takes_strokes() && !self.doc.selection().is_active();
                 s.set_gpu_capture(capture);
-                // Its results are then written into the layer's tiles on another thread as they
-                // come back, not here: the document gets them all when the pen lifts. (Copying
-                // them in took the UI thread up to 10 ms at a time with a large brush.)
-                if capture && inku_diag::flags::ASYNC_WRITES.on()
-                    && let Some(writes) = self.doc.take_writes() {
-                        let lifted = writes.lifted.clone();
-                        let shared = std::sync::Arc::new(std::sync::Mutex::new(Some(writes)));
-                        let to = shared.clone();
-                        s.write_elsewhere(Box::new(move |job| {
-                            let to = to.clone();
-                            writes_thread(Box::new(move || {
-                                if let Ok(mut w) = to.lock()
-                                    && let Some(w) = w.as_mut() {
-                                        job(w);
-                                    }
-                            }));
+                // Its results are written into the layer's tiles on another thread as they come
+                // back, not here: the document is shown them each frame (`pump_stroke`) and takes
+                // them all when the pen lifts. (Copying them in took the UI thread up to 10 ms at
+                // a time with a large brush.)
+                if let Some(writes) = self.doc.take_writes() {
+                    let lifted = writes.lifted.clone();
+                    let shared = std::sync::Arc::new(std::sync::Mutex::new(Some(writes)));
+                    let to = shared.clone();
+                    s.write_elsewhere(Box::new(move |job| {
+                        let to = to.clone();
+                        writes_thread(Box::new(move || {
+                            if let Ok(mut w) = to.lock()
+                                && let Some(w) = w.as_mut() {
+                                    job(w);
+                                }
                         }));
-                        self.stroke_writes = Some(StrokeWrites { tiles: shared, lifted });
-                    }
+                    }));
+                    self.stroke_writes = Some(StrokeWrites { tiles: shared, lifted });
+                }
                 if style.blend {
                     // Picking paint up from the layers around the selected one (see `PickFrom`).
                     s.set_pickup_source(inku_brush::source::PickupSource::for_stack(&self.doc, style.pick_from));
@@ -438,30 +408,7 @@ impl State {
                 self.finishing = Some(Finishing { rx });
                 return false;
             }
-            if was_draw && inku_diag::flags::ASYNC_WRITES.on() {
-                // What is still on its way is written on another thread, the stroke's undo step
-                // worked out there too; the canvas shows it from the GPU meanwhile, and takes the
-                // document in on a later frame (`pump_finishing`) or when anything needs it
-                // (`settle`). Lifting the pen after a canvas-wide stroke took ~9 ms here.
-                match (stroke.detach(&mut self.doc), self.doc.take_writes()) {
-                    (Some(job), Some(mut writes)) => {
-                        writes.lifted.store(true, std::sync::atomic::Ordering::Relaxed);
-                        let (tx, rx) = std::sync::mpsc::channel();
-                        writes_thread(Box::new(move || {
-                            job(&mut writes);
-                            writes.end_stroke();
-                            let _ = tx.send(writes);
-                        }));
-                        self.finishing = Some(Finishing { rx });
-                        return false;
-                    }
-                    // (A selection clips the writes: here, as before.)
-                    (Some(job), None) => job(&mut *self.doc),
-                    (None, _) => {}
-                }
-            } else {
-                stroke.finish(&mut self.doc);
-            }
+            stroke.finish(&mut self.doc);
         }
         self.stroke_home();
         if was_resize {

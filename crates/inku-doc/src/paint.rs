@@ -9,24 +9,13 @@ pub(super) type Span = (i32, i32, i32);
 /// A whole tile, in tile coordinates.
 pub(super) const WHOLE_TILE: IRect = IRect { x0: 0, y0: 0, x1: TILE, y1: TILE };
 
-/// A tile's pixels to write. Shared ones (the undo copy, the renderer) are copied first, as
-/// `make_mut` does, unless every pixel is about to be written (`all_new`): then a fresh buffer,
-/// not a copy of 256 KB that is overwritten at once (half of a big readback's cost).
-fn writable(pix: &mut Arc<Vec<u32>>, all_new: bool) -> &mut [u32] {
-    if all_new && Arc::get_mut(pix).is_none() {
-        *pix = Arc::new(vec![0; TILE_PIX]);
-    }
-    Arc::make_mut(pix).as_mut_slice()
-}
-
 /// Canvas rows of pixels to write, one per row of a rectangle: (y, x0, x1), or none.
 pub(super) type Rows = Vec<Option<(i32, i32, i32)>>;
 
-/// The first `rows` of `spans` (canvas x, one per row of `rect`) clipped to `rect` and to a
-/// canvas of size `canvas`.
-pub(super) fn clip_spans(rect: IRect, spans: &[(i32, i32)], rows: usize, canvas: (i32, i32)) -> Rows {
-    (rect.y0..)
-        .zip(&spans[..rows.min(spans.len())])
+/// `spans` (canvas x, one per row of `rect`) clipped to `rect` and to a canvas of size `canvas`.
+pub(super) fn clip_spans(rect: IRect, spans: &[(i32, i32)], canvas: (i32, i32)) -> Rows {
+    (rect.y0..rect.y1)
+        .zip(spans)
         .map(|(y, &(xa, xb))| {
             let (xa, xb) = (xa.max(rect.x0).max(0), xb.min(rect.x1).min(canvas.0));
             (y >= 0 && y < canvas.1 && xa < xb).then_some((y, xa, xb))
@@ -35,9 +24,8 @@ pub(super) fn clip_spans(rect: IRect, spans: &[(i32, i32)], rows: usize, canvas:
 }
 
 /// What `rows` cover of each tile (by index, in order): the box in tile coordinates, and how many
-/// rows cover the tile's whole width (`TILE` of them: all its pixels are new). `each` is called
-/// for every row's part of every tile.
-pub(super) fn tile_parts(rows: &Rows, tw: i32, mut each: impl FnMut(usize, IRect)) -> std::collections::BTreeMap<usize, (IRect, i32)> {
+/// rows cover the tile's whole width (`TILE` of them: all its pixels are new).
+pub(super) fn tile_parts(rows: &Rows, tw: i32) -> std::collections::BTreeMap<usize, (IRect, i32)> {
     let mut parts = std::collections::BTreeMap::new();
     for &(y, xa, xb) in rows.iter().flatten() {
         let (ty, ly) = (y / TILE, y % TILE);
@@ -45,7 +33,6 @@ pub(super) fn tile_parts(rows: &Rows, tw: i32, mut each: impl FnMut(usize, IRect
             let ox = tx * TILE;
             let local = IRect { x0: xa.max(ox) - ox, y0: ly, x1: xb.min(ox + TILE) - ox, y1: ly + 1 };
             let idx = (ty * tw + tx) as usize;
-            each(idx, local);
             let (bounds, full) = parts.entry(idx).or_insert((IRect::EMPTY, 0));
             *bounds = bounds.union(local);
             *full += i32::from(local.x0 == 0 && local.x1 == TILE);
@@ -289,99 +276,6 @@ impl Doc {
             }
         }
         self.run_buf = runs;
-    }
-
-    /// `write_row` for every row of `rect` (clipped to the canvas): `px` holds its pixels
-    /// row-major. Without a selection each tile is prepared for writing once, not once per row,
-    /// and big rectangles are written on all cores (undo copies first, then the pixels), as
-    /// `paint_rect` does: a brush readback can be a whole canvas at once.
-    pub fn write_rect(&mut self, rect: IRect, px: &[u32]) {
-        let bw = (rect.x1 - rect.x0).max(0) as usize;
-        let bh = (rect.y1 - rect.y0).max(0) as usize;
-        if bw == 0 || px.len() < bw * bh {
-            return;
-        }
-        if self.sel.is_active() {
-            for (ry, row) in px.chunks_exact(bw).take(bh).enumerate() {
-                self.write_row(rect.y0 + ry as i32, rect.x0, row);
-            }
-            return;
-        }
-        let c = IRect { x0: rect.x0.max(0), y0: rect.y0.max(0), x1: rect.x1.min(self.w), y1: rect.y1.min(self.h) };
-        if c.x0 >= c.x1 || c.y0 >= c.y1 {
-            return;
-        }
-        let jobs = self.tiles_in(c);
-        // (No undo copies first: the undo keeps each tile's own pixels, and the copy made
-        // before writing, `make_mut` in `writable`, runs on all cores below.)
-        for &(idx, local) in &jobs {
-            self.tile_for_write(idx, local);
-        }
-        let tw = self.tw as usize;
-        let copy = |pix: &mut [u32], idx: usize, local: IRect| {
-            let (ox, oy) = ((idx % tw) as i32 * TILE, (idx / tw) as i32 * TILE);
-            let w = (local.x1 - local.x0) as usize;
-            for ly in local.y0..local.y1 {
-                let from = (oy + ly - rect.y0) as usize * bw + (ox + local.x0 - rect.x0) as usize;
-                let to = (ly * TILE + local.x0) as usize;
-                pix[to..to + w].copy_from_slice(&px[from..from + w]);
-            }
-        };
-        self.write_tiles(&jobs, |pix, _, idx, local| copy(writable(pix, local == WHOLE_TILE), idx, local));
-    }
-
-    /// `write_row` for one span per row of `rect`: row `ry` (from `rect.y0`) writes canvas x
-    /// `spans[ry].0..spans[ry].1` (empty: nothing there) from `px`, row-major over `rect`. As in
-    /// `write_rect`, each tile is prepared for writing once (not once per row: its bookkeeping
-    /// was most of a brush readback's cost, ~4 GB/s) and big ones are copied on all cores.
-    pub fn write_spans(&mut self, rect: IRect, px: &[u32], spans: &[(i32, i32)]) {
-        let bw = (rect.x1 - rect.x0).max(0) as usize;
-        let bh = ((rect.y1 - rect.y0).max(0) as usize).min(spans.len());
-        if bw == 0 || px.len() < bw * bh {
-            return;
-        }
-        let rows = clip_spans(rect, spans, bh, (self.w, self.h));
-        if self.sel.is_active() {
-            for (ry, row) in rows.iter().enumerate() {
-                if let Some((y, xa, xb)) = *row {
-                    let from = ry * bw + (xa - rect.x0) as usize;
-                    self.write_row(y, xa, &px[from..from + (xb - xa) as usize]);
-                }
-            }
-            return;
-        }
-        // (tile index, the part of the tile written, in tile coordinates), in index order. The
-        // render damage is marked row by row, as `write_row` does (a tile's bounding box would
-        // spill into its neighbours' borders where no row reached them: more to upload), with one
-        // revision for the whole call.
-        // (With the rows that cover the tile's whole width: all of them, and the tile's pixels
-        // are all new.)
-        let revision = bump_pixel_gen();
-        let parts = tile_parts(&rows, self.tw, |idx, local| mark_render_as(&mut self.render, self.tw, self.th, idx, local, revision));
-        let whole: std::collections::HashSet<usize> = parts.iter().filter(|(_, (_, n))| *n == TILE).map(|(&idx, _)| idx).collect();
-        let jobs: Vec<(usize, IRect)> = parts.into_iter().map(|(idx, (r, _))| (idx, r)).collect();
-        // (As `write_rect`: the copies before writing run on all cores below; a whole tile
-        // written needs none.)
-        for &(idx, local) in &jobs {
-            self.tile_for_write_unmarked(idx, local);
-        }
-        let tw = self.tw as usize;
-        let copy = |pix: &mut [u32], idx: usize, local: IRect| {
-            let (ox, oy) = ((idx % tw) as i32 * TILE, (idx / tw) as i32 * TILE);
-            for ly in local.y0..local.y1 {
-                let ry = (oy + ly - rect.y0) as usize;
-                let Some(Some((_, xa, xb))) = rows.get(ry) else { continue };
-                let (xa, xb) = ((*xa).max(ox), (*xb).min(ox + TILE));
-                if xa >= xb {
-                    continue;
-                }
-                let from = ry * bw + (xa - rect.x0) as usize;
-                let to = (ly * TILE + xa - ox) as usize;
-                let w = (xb - xa) as usize;
-                pix[to..to + w].copy_from_slice(&px[from..from + w]);
-            }
-        };
-        self.write_tiles(&jobs, |pix, _, idx, local| copy(writable(pix, whole.contains(&idx)), idx, local));
     }
 
     /// `write_row` without the selection, tile by tile.

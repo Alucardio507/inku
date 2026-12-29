@@ -21,7 +21,7 @@
 //!     oldest first as they complete (`GpuBrushEngine::collect`), which gives the same picture
 //!     as waiting for each one. The UI thread therefore never stalls on the device while a
 //!     stroke is drawn; it only waits when the stroke ends (`Collect::All`) or when the GPU is
-//!     more than `MAX_IN_FLIGHT` submits behind. `INKU_BRUSH_SYNC=1` restores the blocking
+//!     more than `MAX_IN_FLIGHT` submits behind. `INKU_ASYNC_READBACK=0` restores the blocking
 //!     behaviour.
 //!   * The readback has a budget (`brush::readback::Dirty`, `READBACK_BYTES_PER_SEC`). Within it a
 //!     submit's results come back with it (`Results::Direct`). Past it (a brush that repaints
@@ -43,9 +43,10 @@ use std::{
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::readback::{Collect, Dirty, Readbacks};
-use inku_gpu::{make_buffer, GpuContext};
-use inku_gpu::util::{compute_pipeline, storage_entry, uniform_entry};
+use crate::readback::{Collect, Detached, Dirty, Readbacks, write_rows};
+use inku_doc::PixelSink;
+use inku_gpu::GpuContext;
+use inku_gpu::util::{self, compute_pipeline, storage_entry, uniform_entry};
 use inku_core::raster::IRect;
 
 use super::program::BrushProgram;
@@ -218,8 +219,8 @@ impl Resident {
     fn new(device: &wgpu::Device, slots: u32) -> Self {
         let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
         Self {
-            alpha: make_buffer(device, "inku GPU stroke alpha tiles", slots as u64 * ALPHA_SLOT_BYTES, usage),
-            base: make_buffer(device, "inku GPU stroke base tiles", slots as u64 * SLOT_BYTES, usage),
+            alpha: util::buffer(device, "inku GPU stroke alpha tiles", slots as u64 * ALPHA_SLOT_BYTES, usage),
+            base: util::buffer(device, "inku GPU stroke base tiles", slots as u64 * SLOT_BYTES, usage),
             slots,
         }
     }
@@ -276,7 +277,7 @@ impl Pipelines {
             return None;
         }
         let mask_layout = mask_pipeline.get_bind_group_layout(0);
-        let dummy_mask = Arc::new(make_buffer(device, "inku empty brush mask", 16, wgpu::BufferUsages::STORAGE));
+        let dummy_mask = Arc::new(util::buffer(device, "inku empty brush mask", 16, wgpu::BufferUsages::STORAGE));
         let grain = {
             use wgpu::util::DeviceExt;
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -391,8 +392,8 @@ impl Pipelines {
         }
 
         let texels = dim as u64 * dim as u64;
-        let buffer = Arc::new(make_buffer(&ctx.device, "inku GPU brush mask", texels, wgpu::BufferUsages::STORAGE));
-        let params = make_buffer(
+        let buffer = Arc::new(util::buffer(&ctx.device, "inku GPU brush mask", texels, wgpu::BufferUsages::STORAGE));
+        let params = util::buffer(
             &ctx.device,
             "inku GPU brush mask parameters",
             std::mem::size_of::<MaskParams>() as u64,
@@ -403,14 +404,7 @@ impl Pipelines {
             0,
             bytemuck::bytes_of(&MaskParams { info: [roundness as f32, hardness as f32, 0.0, 0.0], dims: [dim, 0, 0, 0] }),
         );
-        let bind_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("inku brush mask generator bindings"),
-            layout: &self.mask_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: params.as_entire_binding() },
-            ],
-        });
+        let bind_group = util::bind(&ctx.device, "inku brush mask generator bindings", &self.mask_layout, &[buffer.as_entire_binding(), params.as_entire_binding()]);
         let mut encoder = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("inku brush mask generator encoder"),
         });
@@ -531,29 +525,29 @@ impl GpuBrushEngine {
             .unwrap_or_else(|e| e.into_inner())
             .take()
             .unwrap_or_else(|| Resident::new(device, INITIAL_SLOTS.min(kernels.max_slots)));
-        let table = make_buffer(
+        let table = util::buffer(
             device,
             "inku GPU tile table",
             (count as u64 * 4).max(4),
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         );
-        let flow_buffer = make_buffer(
+        let flow_buffer = util::buffer(
             device,
             "inku flow response lookup",
             (FLOW_LUT_SIZE * std::mem::size_of::<f32>()) as u64,
             wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         );
         let params_stride = (PARAMS_BYTES as usize).next_multiple_of(device.limits().min_uniform_buffer_offset_alignment as usize);
-        let params = make_buffer(
+        let params = util::buffer(
             device,
             "inku brush chunk parameters",
             (params_stride * MAX_CHUNKS_PER_SUBMIT.max(MAX_RESOLVE_CHUNKS)) as u64,
             wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         );
-        let dabs_buffer = make_buffer(device, "inku GPU dab list", 4096, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
-        let rows_buffer = make_buffer(device, "inku GPU sweep rows", 4096, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
-        let painted = make_buffer(device, "inku GPU painted pixels", 4096, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
-        let spans = make_buffer(
+        let dabs_buffer = util::buffer(device, "inku GPU dab list", 4096, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
+        let rows_buffer = util::buffer(device, "inku GPU sweep rows", 4096, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
+        let painted = util::buffer(device, "inku GPU painted pixels", 4096, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
+        let spans = util::buffer(
             device,
             "inku GPU row spans",
             4096,
@@ -567,7 +561,7 @@ impl GpuBrushEngine {
                     count: 2,
                 })),
                 // Resolve targets are 256-byte aligned; the two results are copied on from here.
-                Some(make_buffer(device, "inku brush timestamp resolve", 256, wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC)),
+                Some(util::buffer(device, "inku brush timestamp resolve", 256, wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC)),
             )
         } else {
             (None, None)
@@ -671,7 +665,7 @@ impl GpuBrushEngine {
     fn ensure_work(&mut self, dab_bytes: u64, painted_bytes: u64, span_bytes: u64) {
         let device = &self.context.device;
         if self.dabs_buffer.size() < dab_bytes {
-            self.dabs_buffer = make_buffer(
+            self.dabs_buffer = util::buffer(
                 device,
                 "inku GPU dab list",
                 dab_bytes.next_power_of_two(),
@@ -679,7 +673,7 @@ impl GpuBrushEngine {
             );
         }
         if self.painted.size() < painted_bytes {
-            self.painted = make_buffer(
+            self.painted = util::buffer(
                 device,
                 "inku GPU painted pixels",
                 painted_bytes.next_power_of_two(),
@@ -687,7 +681,7 @@ impl GpuBrushEngine {
             );
         }
         if self.spans.size() < span_bytes {
-            self.spans = make_buffer(
+            self.spans = util::buffer(
                 device,
                 "inku GPU row spans",
                 span_bytes.next_power_of_two(),
@@ -709,10 +703,10 @@ impl GpuBrushEngine {
     /// This does **not** wait for the device, nor read anything back by itself: the chunks' tiles
     /// are marked changed (`dirty`) and come back through [`collect`](Self::collect) (the stroke
     /// calls it once per frame and at its end), which reads them back when the bandwidth budget
-    /// allows and maps them asynchronously. `visit` is called for each rectangle of each
+    /// allows and maps them asynchronously. `sink` is given each rectangle of each
     /// *finished* readback, oldest first, with its painted pixels (row-major) and its per-row
     /// span table (`[~min_x, max_x + 1]` pairs, relative to the rectangle; `max_x + 1 == 0` = no
-    /// change). With `INKU_BRUSH_SYNC=1` every call reads back and waits for its own results.
+    /// change). With `INKU_ASYNC_READBACK=0` every call reads back and waits for its own results.
     pub(crate) fn run(
         &mut self,
         origin: (i32, i32),
@@ -722,7 +716,7 @@ impl GpuBrushEngine {
         style: &BrushProgram,
         flow_lut: &[f32],
         seed: u32,
-        visit: &mut dyn FnMut(&IRect, &[u32], &[u32]),
+        sink: &mut dyn PixelSink,
     ) -> Result<(), ()> {
         if chunks.is_empty() {
             return Ok(());
@@ -762,7 +756,7 @@ impl GpuBrushEngine {
         if !sweep_rows.is_empty() {
             let bytes = std::mem::size_of_val(sweep_rows) as u64;
             if self.rows_buffer.size() < bytes {
-                self.rows_buffer = make_buffer(
+                self.rows_buffer = util::buffer(
                     &context.device,
                     "inku GPU sweep rows",
                     bytes.next_power_of_two(),
@@ -786,7 +780,7 @@ impl GpuBrushEngine {
         // Read back if the budget allows and pick up whatever has finished meanwhile; only a
         // full pipeline makes this wait.
         let mode = if inku_diag::flags::ASYNC_READBACK.on() { Collect::Throttle } else { Collect::All };
-        self.collect(mode, visit)
+        self.collect(mode, sink).map(|_| ())
     }
 
     /// Read back every changed tile: the same pass with no dabs over them computes their
@@ -867,24 +861,20 @@ impl GpuBrushEngine {
             } else {
                 self.kernels.dummy_mask.clone()
             };
-            let bindings = self.context.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("inku brush chunk bindings"),
-                layout: &self.kernels.layout,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: resident.alpha.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: resident.base.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: self.painted.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: self.spans.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 4, resource: mask.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 5, resource: self.dabs_buffer.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 6, resource: self.table.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 7, resource: self.rows_buffer.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &self.params, offset: 0, size: std::num::NonZeroU64::new(PARAMS_BYTES) }) },
-                    wgpu::BindGroupEntry { binding: 9, resource: self.flow_buffer.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 10, resource: tip.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 11, resource: self.kernels.grain.as_entire_binding() },
-                ],
-            });
+            let bindings = util::bind(&self.context.device, "inku brush chunk bindings", &self.kernels.layout, &[
+                resident.alpha.as_entire_binding(),
+                resident.base.as_entire_binding(),
+                self.painted.as_entire_binding(),
+                self.spans.as_entire_binding(),
+                mask.as_entire_binding(),
+                self.dabs_buffer.as_entire_binding(),
+                self.table.as_entire_binding(),
+                self.rows_buffer.as_entire_binding(),
+                wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &self.params, offset: 0, size: std::num::NonZeroU64::new(PARAMS_BYTES) }),
+                self.flow_buffer.as_entire_binding(),
+                tip.as_entire_binding(),
+                self.kernels.grain.as_entire_binding(),
+            ]);
             bind_groups.push((chunk.mask_dim, bindings));
         }
 
@@ -919,7 +909,7 @@ impl GpuBrushEngine {
         if self.capture && results != Results::Resolve {
             // The GPU-side copy for `take_outputs`: the same bytes the readback gets, in a buffer
             // the next submit does not overwrite.
-            let buffer = make_buffer(
+            let buffer = util::buffer(
                 &self.context.device,
                 "inku captured brush results",
                 (painted_bytes + span_bytes).max(4),
@@ -971,73 +961,70 @@ impl GpuBrushEngine {
         Ok(())
     }
 
-    /// Bring finished submits home: `visit` is called, in submit order, for every chunk of every
+    /// Bring finished submits home: `sink` is given, in submit order, every chunk of every
     /// submit whose readback has completed (see [`run`](Self::run) for its arguments).
     ///
     /// Results are always applied oldest first, so the document ends up exactly as if each submit
     /// had been waited for in turn. `mode` says whether to wait for the device at all. On error
     /// the remaining readbacks are dropped and the caller ends the stroke there.
-    pub(crate) fn collect(&mut self, mode: Collect, visit: &mut dyn FnMut(&IRect, &[u32], &[u32])) -> Result<(), ()> {
+    pub(crate) fn collect(&mut self, mode: Collect, sink: &mut dyn PixelSink) -> Result<bool, ()> {
         if self.dirty.due(mode == Collect::All) {
             self.resolve()?;
         }
         let period = self.context.queue.get_timestamp_period();
-        self.readbacks.collect(&self.context, mode, |view, entry| visit_submitted(view, entry, period, visit))
+        let mut wrote = false;
+        self.readbacks.collect(&self.context, mode, |view, entry| {
+            wrote = true;
+            write_submitted(view, entry, period, sink)
+        })?;
+        Ok(wrote)
     }
 
     /// The stroke ended: what is still on the device is read back (`resolve`) and the readbacks
     /// are taken out, to be waited for and written elsewhere (`collect(All)` there).
-    pub(crate) fn detach(&mut self) -> Result<crate::readback::Visits, ()> {
+    pub(crate) fn detach(&mut self) -> Result<Detached, ()> {
         if self.dirty.due(true) {
             self.resolve()?;
         }
         let period = self.context.queue.get_timestamp_period();
-        Ok(self.readbacks.detach(&self.context, "brush", Box::new(move |view, entry, visit| visit_submitted(view, entry, period, visit))))
+        Ok(self.readbacks.detach(&self.context, "brush", Box::new(move |view, entry, sink| write_submitted(view, entry, period, sink))))
     }
 
-    /// Keep finished results (`take_held`) instead of handing them to `collect`'s `visit`.
+    /// Keep finished results (`take_held`) instead of writing them into `collect`'s sink.
     pub(crate) fn hold(&mut self, on: bool) {
         self.readbacks.set_hold(on);
     }
 
-    /// The results held since the last call, to be visited on any thread (as `detach`'s).
-    pub(crate) fn take_held(&mut self) -> Option<crate::readback::Visits> {
+    /// The results held since the last call, to be written on any thread (as `detach`'s).
+    pub(crate) fn take_held(&mut self) -> Option<Detached> {
         let period = self.context.queue.get_timestamp_period();
-        self.readbacks.held_visits("brush", Box::new(move |view, entry, visit| visit_submitted(view, entry, period, visit)))
+        self.readbacks.held_writes("brush", Box::new(move |view, entry, sink| write_submitted(view, entry, period, sink)))
     }
 }
 
-/// One finished submit's results to `visit`: each chunk's rectangle, painted pixels and spans.
-fn visit_submitted(view: &[u8], entry: &Submitted, period: f32, visit: &mut dyn FnMut(&IRect, &[u32], &[u32])) -> Result<(), ()> {
-    {
-        {
-            if entry.stamps {
-                let at = (entry.painted_bytes + entry.span_bytes) as usize;
-                let stamp = |offset: usize| u64::from_le_bytes(view[at + offset..at + offset + 8].try_into().unwrap_or([0u8; 8]));
-                let (begin, end) = (stamp(0), stamp(8));
-                if end > begin {
-                    inku_diag::perf::gpu_exec_ns(((end - begin) as f64 * period as f64) as u64);
-                }
-            }
-            let words: &[u32] = bytemuck::cast_slice(&view[..(entry.painted_bytes + entry.span_bytes) as usize]);
-            let mut whole = Vec::new();
-            for (k, rect) in entry.rects.iter().enumerate() {
-                let (w, h) = ((rect.x1 - rect.x0).max(0) as usize, (rect.y1 - rect.y0).max(0) as usize);
-                let painted = &words[entry.painted_words[k]..entry.painted_words[k] + w * h];
-                let spans = if entry.whole {
-                    // A resolve's rows are whole: every pixel of the rectangle is the stroke's now.
-                    whole.clear();
-                    whole.extend((0..h).flat_map(|_| [u32::MAX, w as u32]));
-                    &whole[..]
-                } else {
-                    let at = entry.px_total + entry.span_words[k];
-                    &words[at..at + h * 2]
-                };
-                visit(rect, painted, spans);
-            }
-            Ok(())
+/// One finished submit's results into `sink`: each chunk's rectangle of painted pixels.
+fn write_submitted(view: &[u8], entry: &Submitted, period: f32, sink: &mut dyn PixelSink) -> Result<(), ()> {
+    if entry.stamps {
+        let at = (entry.painted_bytes + entry.span_bytes) as usize;
+        let stamp = |offset: usize| u64::from_le_bytes(view[at + offset..at + offset + 8].try_into().unwrap_or([0u8; 8]));
+        let (begin, end) = (stamp(0), stamp(8));
+        if end > begin {
+            inku_diag::perf::gpu_exec_ns(((end - begin) as f64 * period as f64) as u64);
         }
     }
+    let words: &[u32] = bytemuck::cast_slice(&view[..(entry.painted_bytes + entry.span_bytes) as usize]);
+    for (k, rect) in entry.rects.iter().enumerate() {
+        let (w, h) = ((rect.x1 - rect.x0).max(0) as usize, (rect.y1 - rect.y0).max(0) as usize);
+        let painted = &words[entry.painted_words[k]..entry.painted_words[k] + w * h];
+        if entry.whole {
+            // A resolve's rows are whole: every pixel of the rectangle is the stroke's now.
+            sink.write_spans(*rect, painted, &vec![(rect.x0, rect.x1); h]);
+        } else {
+            let at = entry.px_total + entry.span_words[k];
+            write_rows(sink, rect, painted, &words[at..at + h * 2], rect.x0);
+        }
+    }
+    Ok(())
 }
 
 /// `chunks` in submit-sized groups: at most `max_chunks`, and at most `max_pixels` unless one

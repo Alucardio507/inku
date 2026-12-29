@@ -7,9 +7,7 @@ impl Dabs {
     /// The device failed: write what did come back into the document and end the stroke there
     /// (later dabs draw nothing).
     pub(super) fn abandon_gpu(&mut self, doc: &mut Doc, mut engine: crate::gpu_ink::GpuBrushEngine) {
-        let _ = engine.collect(crate::readback::Collect::All, &mut |rect: &IRect, painted: &[u32], spans: &[u32]| {
-            write_back_spans(doc, rect, painted, spans);
-        });
+        let _ = engine.collect(crate::readback::Collect::All, doc);
         inku_diag::log::warn("GPU brush failed; the stroke ends here");
         self.gpu_failed = true;
     }
@@ -131,10 +129,7 @@ impl Dabs {
             // Queues the work. Whatever earlier submits have finished meanwhile is written back
             // too (oldest first); the rest arrives through `collect`.
             let round_seed = doc.stroke_seed();
-            let mut visit = |rect: &IRect, painted: &[u32], spans: &[u32]| {
-                write_back_spans(doc, rect, painted, spans);
-            };
-            engine.run((ox, oy), &self.gpu_dabs, &self.gpu_rows, &self.gpu_chunks, st, &self.flow_lut, round_seed, &mut visit)
+            engine.run((ox, oy), &self.gpu_dabs, &self.gpu_rows, &self.gpu_chunks, st, &self.flow_lut, round_seed, doc)
         };
 
         match result {
@@ -142,28 +137,4 @@ impl Dabs {
             Err(()) => self.abandon_gpu(doc, engine),
         }
     }
-}
-
-/// Write the rows one GPU chunk changed back into the document. `spans` holds, per row of `rect`,
-/// `[~min_x, max_x + 1]` relative to the rectangle (0 = nothing changed there). Returns true if
-/// any row was written.
-pub(super) fn write_back_spans(doc: &mut dyn inku_doc::PixelSink, rect: &IRect, painted: &[u32], spans: &[u32]) -> bool {
-    let bw = (rect.x1 - rect.x0) as usize;
-    // Whole rows (a readback of changed tiles, `GpuBrushEngine::resolve`): one write.
-    if bw > 0 && spans.as_chunks::<2>().0.iter().all(|&[lo, hi]| lo == u32::MAX && hi as usize == bw) {
-        doc.write_rect(*rect, painted);
-        return true;
-    }
-    let rows: Vec<(i32, i32)> = spans
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .take((rect.y1 - rect.y0).max(0) as usize)
-        .map(|&[lo, hi]| if lo == 0 || hi == 0 { (0, 0) } else { (rect.x0 + (u32::MAX - lo) as i32, rect.x0 + hi as i32) })
-        .collect();
-    let wrote = rows.iter().any(|&(xa, xb)| xa < xb);
-    if wrote {
-        doc.write_spans(*rect, painted, &rows);
-    }
-    wrote
 }

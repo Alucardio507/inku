@@ -45,7 +45,6 @@
 pub mod select;
 
 use inku_core::compute::{par_chunks, par_each, par_map};
-use inku_core::pixel_buffer::{AlphaMode, ColorSpace, PixelBuffer, PixelLayout};
 use inku_core::raster::IRect;
 #[cfg(test)]
 use inku_core::raster::hull_rows;

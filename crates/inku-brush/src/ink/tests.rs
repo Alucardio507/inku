@@ -9,22 +9,6 @@ use crate::preset::{BrushDirection, BrushPreset};
 use super::super::path::PenSample;
 use super::super::stroke::Stroke;
 
-/// End `s` the way the canvas does when the pen lifts: what is still on its way is written into
-/// the layer's tiles on another thread (`Stroke::detach`, `inku_doc::TileWrites`), with the undo
-/// step, then put back. True if a history entry was made.
-pub(crate) fn end_elsewhere(s: &mut crate::stroke::Stroke, d: &mut Doc) -> bool {
-    let job = s.detach(d).expect("the stroke ran on the GPU");
-    let mut writes = d.take_writes().expect("in a stroke, no selection");
-    let writes = std::thread::spawn(move || {
-        job(&mut writes);
-        writes.end_stroke();
-        writes
-    })
-    .join()
-    .expect("the writes thread");
-    d.put_writes(writes)
-}
-
 /// A stroke written elsewhere from its start (`Stroke::write_elsewhere`): its results go to a
 /// thread that writes them into the layer's tiles while it is drawn.
 pub(crate) struct Throughout {
@@ -34,7 +18,7 @@ pub(crate) struct Throughout {
 
 /// Before the first sample: the stroke's results go to a thread from now on.
 pub(crate) fn write_throughout(s: &mut crate::stroke::Stroke, d: &Doc) -> Throughout {
-    let mut writes = d.take_writes().expect("in a stroke, no selection");
+    let mut writes = d.take_writes().expect("in a stroke");
     let (jobs, rx) = std::sync::mpsc::channel::<crate::readback::Detached>();
     let done = std::thread::spawn(move || {
         for job in rx {
@@ -392,7 +376,7 @@ fn gpu_brush_readback_may_lag_without_changing_the_picture() {
         let mut s = Stroke::new(style);
         d.begin_stroke();
         crate::readback::HOLD_READBACKS.set(matches!(back, Back::AtTheEnd | Back::Elsewhere));
-        let throughout = (back == Back::Throughout).then(|| write_throughout(&mut s, &d));
+        let throughout = matches!(back, Back::Elsewhere | Back::Throughout).then(|| write_throughout(&mut s, &d));
         s.add_pen(&mut d, PenSample::at(60.0, 120.0, 0.4));
         // A weaving path that overlaps itself, so rows are repainted by several submits and
         // the order the results are applied in matters; then down and back up the canvas, so
@@ -419,11 +403,6 @@ fn gpu_brush_readback_may_lag_without_changing_the_picture() {
             // (The document was not written while the stroke was drawn.)
             assert_eq!(d.pixel_at(300, 120), inku_core::pixel::pixel(30, 160, 90, 255));
             assert!(end_throughout(&mut s, &mut d, t));
-            return d;
-        }
-        if back == Back::Elsewhere {
-            assert!(end_elsewhere(&mut s, &mut d));
-            crate::readback::HOLD_READBACKS.set(false);
             return d;
         }
         s.finish(&mut d);

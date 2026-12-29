@@ -235,14 +235,7 @@ impl RenderMeta {
 /// Record that tile `idx` changed inside `local` (tile coordinates): its own picture and every
 /// neighbour's whose border shows those pixels get a new revision.
 pub(super) fn mark_render(render: &mut [RenderMeta], tw: i32, th: i32, idx: usize, local: IRect) {
-    if local.x1 <= local.x0 || local.y1 <= local.y0 {
-        return;
-    }
-    mark_render_as(render, tw, th, idx, local, bump_pixel_gen());
-}
-
-/// `mark_render` with a given revision (one for many marks at once).
-pub(super) fn mark_render_as(render: &mut [RenderMeta], tw: i32, th: i32, idx: usize, local: IRect, revision: u64) {
+    let revision = bump_pixel_gen();
     render_marks(tw, th, idx, local, |picture, own| {
         let m = &mut render[picture];
         m.revision = revision;

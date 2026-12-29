@@ -69,8 +69,7 @@ impl State {
             floating: self.transform.as_ref().map(|t| floating(t, v.zoom, self.scene.filter)),
         };
         self.scene.draw(snap, &mut self.doc, &shown);
-        self.draw_selection(snap);
-        self.draw_transform_glint(snap);
+        self.draw_overlay(snap);
         // (Last: the background's pictures went with a fenced frame above, or go now.)
         self.backdrop.flush();
     }

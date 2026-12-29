@@ -92,7 +92,7 @@ fn viewport_sampling_applies_layer_opacity_like_pixel_compositing() {
             visible: true,
             locked: false,
             opacity: 0.5,
-            pixels: data_from_rgba(2, 2, &rgba),
+            pixels: data_from_pixels(2, 2, 4, &rgba),
         }],
         active: 0,
     });
@@ -110,21 +110,21 @@ fn tile_parallel_composite_matches_pixel_reference() {
             visible: true,
             locked: false,
             opacity: 1.0,
-            pixels: data_from_rgba(w as i32, h as i32, &noise(w, h, 11)),
+            pixels: data_from_pixels(w as i32, h as i32, 4, &noise(w, h, 11)),
         },
         LayerData {
             name: "Tint".into(),
             visible: true,
             locked: false,
             opacity: 0.37,
-            pixels: data_from_rgba(w as i32, h as i32, &noise(w, h, 29)),
+            pixels: data_from_pixels(w as i32, h as i32, 4, &noise(w, h, 29)),
         },
         LayerData {
             name: "Hidden".into(),
             visible: false,
             locked: false,
             opacity: 0.8,
-            pixels: data_from_rgba(w as i32, h as i32, &noise(w, h, 47)),
+            pixels: data_from_pixels(w as i32, h as i32, 4, &noise(w, h, 47)),
         },
     ];
     let stack = LayerStack::from_data(StackData { w: w as i32, h: h as i32, layers, active: 1 });
@@ -175,12 +175,11 @@ fn shared_snapshot_is_immutable_and_copy_on_write_after_capture() {
     assert_ne!(stack.composite_stamp(), before_stamp);
     assert_ne!(stack.state_id(), before_state);
 
-    let prepared = snapshot.prepare().expect("worker-side snapshot preparation");
-    assert_eq!(prepared.composite.data().len(), 32 * 32 * 4);
-    let old_layer = prepared.layers[0].rgba.as_ref().expect("non-empty layer");
-    assert_eq!(&old_layer.data()[0..4], &[255, 255, 255, 1]);
-    assert_eq!(&old_layer.data()[(8 * 32 + 8) * 4..(8 * 32 + 8) * 4 + 4], &[0, 0, 0, 0]);
-    assert_eq!(&prepared.composite.data()[(8 * 32 + 8) * 4..(8 * 32 + 8) * 4 + 4], &[0, 0, 0, 0]);
+    let (old_layer, composite) = (snapshot.layer_rgba(0).unwrap().expect("non-empty layer"), snapshot.composite_rgba().unwrap());
+    assert_eq!(composite.len(), 32 * 32 * 4);
+    assert_eq!(&old_layer[0..4], &[255, 255, 255, 1]);
+    let at = (8 * 32 + 8) * 4;
+    assert_eq!((&old_layer[at..at + 4], &composite[at..at + 4]), (&[0u8; 4][..], &[0u8; 4][..]));
 }
 
 #[test]
@@ -202,41 +201,32 @@ fn tile_revisions_change_on_write_but_layer_ids_survive_reordering() {
 fn layers_come_back_from_a_file_exactly() {
     let (w, h) = (300usize, 270usize); // more than one tile each way
     let mut stack = LayerStack::new(w as i32, h as i32);
-    stack.layers[0].doc = Doc::from_data(data_from_rgba(w as i32, h as i32, &noise(w, h, 7)));
+    stack.layers[0].doc = Doc::from_data(data_from_pixels(w as i32, h as i32, 4, &noise(w, h, 7)));
     stack.layers[0].name = "Ink".into();
     stack.add_layer(); // an empty one
     stack.add_layer();
     let top = stack.layers.len() - 1;
-    stack.layers[top].doc = Doc::from_data(data_from_rgba(w as i32, h as i32, &noise(w, h, 99)));
+    stack.layers[top].doc = Doc::from_data(data_from_pixels(w as i32, h as i32, 4, &noise(w, h, 99)));
     stack.layers[top].visible = false;
     stack.layers[top].opacity = 0.5;
     stack.layers[top].locked = true;
     stack.active = 1;
 
-    let snap = stack.snapshot();
-    assert_eq!((snap.w, snap.h, snap.layers.len(), snap.active), (w as u32, h as u32, 3, 1));
-    assert!(snap.layers[1].rgba.is_none(), "an empty layer is saved as empty");
-    assert_eq!(snap.composite.data().len(), w * h * 4);
+    let mut snap = stack.snapshot_shared();
+    assert_eq!((snap.dimensions(), snap.layer_count(), snap.active()), ((w as u32, h as u32), 3, 1));
+    assert!(snap.layer_rgba(1).unwrap().is_none(), "an empty layer is saved as empty");
+    assert!(snap.validate().is_ok());
 
-    let data = StackData {
-        w: w as i32,
-        h: h as i32,
-        layers: snap
-            .layers
-            .into_iter()
-            .map(|l| LayerData {
-                name: l.name,
-                visible: l.visible,
-                locked: l.locked,
-                opacity: l.opacity,
-                pixels: match l.rgba {
-                    Some(px) => data_from_rgba(w as i32, h as i32, px.data()),
-                    None => DocData::blank(w as i32, h as i32),
-                },
-            })
-            .collect(),
-        active: snap.active,
+    let layer = |i: usize| {
+        let (name, visible, locked, opacity) = snap.layer_props(i);
+        let pixels = snap.layer_rgba(i).unwrap().map_or_else(|| DocData::blank(w as i32, h as i32), |px| data_from_pixels(w as i32, h as i32, 4, &px));
+        LayerData { name, visible, locked, opacity, pixels }
     };
+    let data = StackData { w: w as i32, h: h as i32, layers: (0..3).map(layer).collect(), active: snap.active() };
+    snap.layers[2].opacity = f64::NAN;
+    assert!(snap.validate().unwrap_err().contains("layer 3 has an invalid opacity"));
+    (snap.layers[2].opacity, snap.active) = (0.5, 3);
+    assert!(snap.validate().unwrap_err().contains("selected layer index"));
     let back = LayerStack::from_data(data);
 
     let (a, b) = (stack.layers(), back.layers());

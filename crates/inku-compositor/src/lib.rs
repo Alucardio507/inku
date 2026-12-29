@@ -54,7 +54,7 @@
 //! shader), `pictures` (the references window's wall of pictures).
 
 use inku_gpu::GpuContext;
-use inku_gpu::util::{sampler_entry, storage_entry, texture_entry, uniform_entry};
+use inku_gpu::util::{self, sampler_entry, storage_entry, texture_entry, uniform_entry};
 use ash::vk;
 use bytemuck::Zeroable;
 use gtk4::{gdk, glib};
@@ -208,10 +208,7 @@ impl GpuCanvas {
         let probe = create_target(device, 64, 64, SharedFormat::RGBA8).map_err(|e| format!("the Vulkan device cannot export a dmabuf image: {e}"))?;
 
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("inku canvas compositor"),
-            source: wgpu::ShaderSource::Wgsl(format!("{SHAPE_WGSL}{SHADER}").into()),
-        });
+        let shader = util::shader(device, "inku canvas compositor", format!("{SHAPE_WGSL}{SHADER}"));
         let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("inku canvas frame"),
             entries: &[
@@ -220,122 +217,31 @@ impl GpuCanvas {
                 storage_entry(1, wgpu::ShaderStages::VERTEX_FRAGMENT, true),
             ],
         });
-        let atlas_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("inku canvas atlas"),
-            entries: &[
-                texture_entry(0, wgpu::ShaderStages::FRAGMENT, wgpu::TextureViewDimension::D2Array, true),
-                sampler_entry(1, wgpu::ShaderStages::FRAGMENT),
-            ],
-        });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("inku canvas compositor"),
-            bind_group_layouts: &[Some(&frame_layout), Some(&atlas_layout), Some(&atlas_layout)],
-            immediate_size: 0,
-        });
-        let premultiplied_over = wgpu::BlendComponent {
-            src_factor: wgpu::BlendFactor::One,
-            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-            operation: wgpu::BlendOperation::Add,
-        };
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("inku canvas compositor"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    blend: Some(wgpu::BlendState { color: premultiplied_over, alpha: premultiplied_over }),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let finish_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("inku canvas finish"),
-            source: wgpu::ShaderSource::Wgsl(format!("{SHAPE_WGSL}{FINISH_WGSL}").into()),
-        });
-        let finish_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("inku canvas finish"),
-            entries: &[
-                uniform_entry(0, wgpu::ShaderStages::FRAGMENT),
-                texture_entry(1, wgpu::ShaderStages::FRAGMENT, wgpu::TextureViewDimension::D2, false),
-            ],
-        });
-        let finish_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("inku canvas finish"),
-            bind_group_layouts: &[Some(&finish_layout)],
-            immediate_size: 0,
-        });
-        let finish_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("inku canvas finish"),
-            layout: Some(&finish_pipeline_layout),
-            vertex: wgpu::VertexState { module: &finish_module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
-            fragment: Some(wgpu::FragmentState {
-                module: &finish_module,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                // (It writes every pixel: no blending.)
-                targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL })],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let finish_uniform = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("inku canvas finish uniform"),
-            size: std::mem::size_of::<FinishUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let sampler = |filter: wgpu::FilterMode, label: &str| {
-            device.create_sampler(&wgpu::SamplerDescriptor {
-                label: Some(label),
-                address_mode_u: wgpu::AddressMode::ClampToEdge,
-                address_mode_v: wgpu::AddressMode::ClampToEdge,
-                mag_filter: filter,
-                min_filter: filter,
-                mipmap_filter: wgpu::MipmapFilterMode::Nearest,
-                ..Default::default()
-            })
-        };
-        let linear = sampler(wgpu::FilterMode::Linear, "inku canvas linear");
-        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("inku canvas frame uniform"),
-            size: std::mem::size_of::<FrameUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let atlas_layout = util::bind_layout(device, "inku canvas atlas", &[
+            texture_entry(0, wgpu::ShaderStages::FRAGMENT, wgpu::TextureViewDimension::D2Array, true),
+            sampler_entry(1, wgpu::ShaderStages::FRAGMENT),
+        ]);
+        let layout = util::pipeline_layout(device, "inku canvas compositor", &[Some(&frame_layout), Some(&atlas_layout), Some(&atlas_layout)]);
+        let over = wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING;
+        let pipeline = util::draw_pipeline(device, "inku canvas compositor", &layout, &shader, ["vs", "fs"], &[(wgpu::TextureFormat::Rgba8Unorm, Some(over))]);
+        let finish_module = util::shader(device, "inku canvas finish", format!("{SHAPE_WGSL}{FINISH_WGSL}"));
+        let finish_layout = util::bind_layout(device, "inku canvas finish", &[
+            uniform_entry(0, wgpu::ShaderStages::FRAGMENT),
+            texture_entry(1, wgpu::ShaderStages::FRAGMENT, wgpu::TextureViewDimension::D2, false),
+        ]);
+        let finish_pipeline_layout = util::pipeline_layout(device, "inku canvas finish", &[Some(&finish_layout)]);
+        // (It writes every pixel: no blending.)
+        let finish_pipeline = util::draw_pipeline(device, "inku canvas finish", &finish_pipeline_layout, &finish_module, ["vs", "fs"], &[(wgpu::TextureFormat::Rgba8Unorm, None)]);
+        let finish_uniform = util::buffer(device, "inku canvas finish uniform", std::mem::size_of::<FinishUniform>() as u64, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
+        let linear = util::linear_sampler(device, "inku canvas linear");
+        let uniform = util::buffer(device, "inku canvas frame uniform", std::mem::size_of::<FrameUniform>() as u64, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
         if let Some(error) = pollster::block_on(scope.pop()) {
             return Err(format!("compositor pipeline failed ({error})"));
         }
         // Optional: without it, brush results reach the screen through the readback only.
         let scatter_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let scatter_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("inku brush scatter into resident tiles"),
-            source: wgpu::ShaderSource::Wgsl(SCATTER_SHADER.into()),
-        });
-        let scatter = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("inku brush scatter into resident tiles"),
-            layout: None,
-            module: &scatter_module,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        let scatter_module = util::shader(device, "inku brush scatter into resident tiles", SCATTER_SHADER);
+        let scatter = util::compute(device, "inku brush scatter into resident tiles", None, &scatter_module, "main");
         let scatter = match pollster::block_on(scatter_scope.pop()) {
             None => Some(scatter),
             Some(error) => {

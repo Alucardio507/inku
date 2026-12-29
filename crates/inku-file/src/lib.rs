@@ -25,11 +25,9 @@
 //! Files: progress here; `save` and `load` (the two flows), `codec` (pixels through JPEG XL),
 //! `container` (the file's boxes), `blobs` (reusing unchanged layers), `disk` (writing safely).
 
-use inku_doc::{available_memory_bytes, data_from_pixels, DocData, LayerData, Snapshot, SnapshotSource, StackData};
-use inku_core::pixel_buffer::{AlphaMode, ColorSpace, PixelBuffer, PixelLayout};
+use inku_doc::{available_memory_bytes, data_from_pixels, DocData, LayerData, Snapshot, StackData};
 use jpegxl_rs::{encode::EncoderSpeed, ThreadsRunner};
 use std::{
-    borrow::Cow,
     fs,
     fs::OpenOptions,
     io::{Read, Write},

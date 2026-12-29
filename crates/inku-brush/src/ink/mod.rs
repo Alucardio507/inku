@@ -126,7 +126,7 @@ pub(super) struct Dabs {
     /// Hand GPU results to the canvas on the GPU too (see `Stroke::set_gpu_capture`).
     gpu_capture: bool,
     /// Keep the results that come back for `take_held` (see `Engine::hold`).
-    hold: bool,
+    pub(super) hold: bool,
     /// Set when there is no GPU engine or it failed: the rest of the stroke draws nothing.
     gpu_failed: bool,
     /// Footprints generated so far and not yet stamped, and the rows of their sweeps.
@@ -405,15 +405,16 @@ impl Engine for Dabs {
     /// stroke ends there.
     fn collect(&mut self, doc: &mut Doc, mode: crate::readback::Collect) -> bool {
         let Some(mut engine) = self.gpu.take() else { return false };
-        let mut wrote = false;
-        let result = engine.collect(mode, &mut |rect: &IRect, painted: &[u32], spans: &[u32]| {
-            wrote |= gpu::write_back_spans(doc, rect, painted, spans);
-        });
-        match result {
-            Ok(()) => self.gpu = Some(engine),
-            Err(()) => self.abandon_gpu(doc, engine),
+        match engine.collect(mode, doc) {
+            Ok(wrote) => {
+                self.gpu = Some(engine);
+                wrote
+            }
+            Err(()) => {
+                self.abandon_gpu(doc, engine);
+                true
+            }
         }
-        wrote
     }
 
     fn has_pending(&self) -> bool {
@@ -422,28 +423,11 @@ impl Engine for Dabs {
 
     fn detach(&mut self) -> Option<crate::readback::Detached> {
         let Some(engine) = self.gpu.as_mut() else { return Some(Box::new(|_| {})) };
-        let visits = engine.detach().ok()?;
-        Some(Box::new(move |sink: &mut dyn inku_doc::PixelSink| {
-            visits(&mut |rect, painted, spans| {
-                gpu::write_back_spans(sink, rect, painted, spans);
-            })
-        }))
-    }
-
-    fn hold(&mut self, on: bool) {
-        self.hold = on;
-        if let Some(engine) = self.gpu.as_mut() {
-            engine.hold(on);
-        }
+        engine.detach().ok()
     }
 
     fn take_held(&mut self) -> Option<crate::readback::Detached> {
-        let visits = self.gpu.as_mut()?.take_held()?;
-        Some(Box::new(move |sink: &mut dyn inku_doc::PixelSink| {
-            visits(&mut |rect, painted, spans| {
-                gpu::write_back_spans(sink, rect, painted, spans);
-            })
-        }))
+        self.gpu.as_mut()?.take_held()
     }
 
     fn set_capture(&mut self, on: bool) {

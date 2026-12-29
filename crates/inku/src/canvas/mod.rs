@@ -23,7 +23,6 @@ use crate::transform::{Drag, Handle, Hit, Transform, Xf};
 use inku_brush::{preset::BrushPreset, program::BrushProgram, tip::brush_px, Stroke};
 use inku_brush::tool::{Settings, Tool, MIN_OPACITY};
 use inku_doc::{self as doc, Clip, LayerInfo, LayerStack, LiftError};
-use inku_doc::select::Selection;
 use inku_core::raster::{round_outline, round_outline_scaled, IRect};
 use inku_core::looking::{fit_zoom, pivot, readout, roll_wheel, zoom_wheel, Framing, HeldView, ViewDrag};
 use inku_render::scene::{corner_radius, valued, enter_canvas_space, guarded, FilterMode, Floating, Scene, Shown, BACKDROP};
@@ -125,15 +124,6 @@ pub(crate) struct State {
     selecting: bool,
     /// The lasso being dragged, canvas coordinates.
     lasso: Vec<(f64, f64)>,
-    /// Vector paths of the selection, rebuilt when it changes.
-    sel_cache: Option<SelCache>,
-    /// The lasso being dragged was drawn by the GPU overlay this frame (the GSK cursor overlay
-    /// then draws only the dot and the label).
-    lasso_on_gpu: bool,
-    /// The transform's warm glint was drawn by the GPU selection overlay this frame.
-    xform_glint_on_gpu: bool,
-    /// The undo / redo ripples were drawn by the GPU overlay this frame (with the selection).
-    pulses_on_gpu: bool,
     /// The brush cursor's outline as a node, for (size, roundness, zoom, drawing), when too big for
     /// a picture (see `cursor_outline_node`).
     cursor_node: RefCell<Option<((i32, u64, u64, bool), gsk::RenderNode)>>,
@@ -156,8 +146,6 @@ pub(crate) struct State {
     backdrop: crate::backdrop::Backdrop,
     /// The frame clock's time of the frame being drawn (µs).
     frame_us: i64,
-    /// The glint of the floating picture's outline, rebuilt only when the transform moves.
-    xform_glint: RefCell<Option<((Xf, usize, usize), SelCache)>>,
     /// The transform tool (Ctrl+T) is running: the picked-up pixels float over the canvas.
     transform: Option<Transform>,
     /// The layers of the effect being set up (its bar is open): nothing may draw meanwhile.
@@ -249,10 +237,6 @@ impl State {
             picking_since: 0,
             selecting: false,
             lasso: Vec::new(),
-            sel_cache: None,
-            lasso_on_gpu: false,
-            xform_glint_on_gpu: false,
-            pulses_on_gpu: false,
             hint: Hint::default(),
             value_view: HeldView::default(),
             frame_view: HeldView::default(),
@@ -261,7 +245,6 @@ impl State {
             canvas_resized: false,
             backdrop: crate::backdrop::Backdrop::new(),
             frame_us: 0,
-            xform_glint: RefCell::new(None),
             cursor_node: RefCell::new(None),
             cursor_textures: RefCell::new(Vec::new()),
             transform: None,
@@ -353,11 +336,10 @@ impl State {
     // ---- canvas frame (hold N) -------------------------------------------------
 
     /// Did the layer stack change shape since `stamp` (an undo / redo added or removed layers)?
-    /// If so, the per-layer selection cache is stale.
+    /// If so, the eyedropper lets go.
     fn restacked(&mut self, stamp: u64) -> bool {
         let moved = self.doc.render_structure_stamp() != stamp;
         if moved {
-            self.sel_cache = None;
             self.picking = false;
         }
         moved
@@ -445,7 +427,7 @@ glib::wrapper! {
 /// A copy of the drawing (the picture and every layer), ready to hand to a worker thread.
 pub struct Export {
     /// Immutable shared tile snapshot. Preparing full-resolution buffers is deferred to the save worker.
-    pub image: doc::SnapshotSource,
+    pub image: doc::Snapshot,
     pub state_id: u64,
     pub document_id: u64,
 }

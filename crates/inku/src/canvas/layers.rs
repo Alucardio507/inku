@@ -79,7 +79,6 @@ impl InkCanvas {
                 return; // the layer being drawn on must not change under a stroke or a transform
             }
             st.doc.add_layer();
-            st.sel_cache = None; // selections are stored per layer
             st.picking = false;
         }
         self.queue_draw();
@@ -99,7 +98,6 @@ impl InkCanvas {
             if !st.doc.duplicate_layers(&targets) {
                 return;
             }
-            st.sel_cache = None; // selections are stored per layer
             st.picking = false;
         }
         self.queue_draw();
@@ -115,7 +113,6 @@ impl InkCanvas {
             if st.mode != Mode::Idle || st.transform.is_some() || !change(&mut st.doc) {
                 return;
             }
-            st.sel_cache = None; // selections are stored per layer
             st.picking = false;
         }
         self.refresh_cursor();
@@ -178,7 +175,6 @@ impl InkCanvas {
                 false
             } else if let targets = st.doc.targets(index)
                 && st.doc.delete_layers(&targets) {
-                st.sel_cache = None; // the selected layer may have changed
                 true
             } else {
                 false
@@ -215,7 +211,6 @@ impl InkCanvas {
             }
             match merge(&mut st.doc) {
                 Ok(()) => {
-                    st.sel_cache = None; // selections are stored per layer
                     st.picking = false;
                     true
                 }

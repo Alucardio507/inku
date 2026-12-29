@@ -63,7 +63,7 @@ pub(super) struct Decoded {
     pub(super) w: u32,
     pub(super) h: u32,
     pub(super) channels: usize,
-    pub(super) pixels: PixelBuffer,
+    pub(super) pixels: Vec<u8>,
 }
 
 /// The size of a JPEG XL image, reading no more than says it; an error if it is more than inku takes.
@@ -114,23 +114,12 @@ pub(super) fn decode_jxl(bytes: &[u8]) -> Result<Decoded, String> {
     if !(1..=4).contains(&channels) {
         return Err(format!("unsupported channel count: {channels}"));
     }
-    let layout = match channels {
-        1 => PixelLayout::Gray8,
-        2 => PixelLayout::GrayAlpha8,
-        3 => PixelLayout::Rgb8,
-        4 => PixelLayout::Rgba8,
-        _ => unreachable!("channel count was validated above"),
-    };
-    let alpha = if channels == 2 || channels == 4 { AlphaMode::Straight } else { AlphaMode::Opaque };
-    let stride = (w as usize).checked_mul(channels).ok_or("decoded pixel row size overflows address space")?;
-    let pixels = PixelBuffer::from_u8(w, h, stride, layout, alpha, ColorSpace::Unspecified, px)
-        .map_err(|e| format!("decoder returned an invalid pixel buffer: {e}"))?;
-    Ok(Decoded { w, h, channels, pixels })
+    Ok(Decoded { w, h, channels, pixels: px })
 }
 
 /// Colour and alpha of pixel `i` of a decoded image.
 pub(super) fn px_at(d: &Decoded, i: usize) -> ([u8; 3], u8) {
-    let p = &d.pixels.data()[i * d.channels..(i + 1) * d.channels];
+    let p = &d.pixels[i * d.channels..(i + 1) * d.channels];
     match d.channels {
         1 => ([p[0]; 3], 255),
         2 => ([p[0]; 3], p[1]),
@@ -142,11 +131,11 @@ pub(super) fn px_at(d: &Decoded, i: usize) -> ([u8; 3], u8) {
 /// Is the decoded image exactly `rgb` (opaque RGB8)?
 pub(super) fn same_picture(rgb: &[u8], d: &Decoded) -> bool {
     let n = rgb.len() / 3;
-    if !rgb.len().is_multiple_of(3) || d.pixels.data().len() != n * d.channels {
+    if !rgb.len().is_multiple_of(3) || d.pixels.len() != n * d.channels {
         return false;
     }
     if d.channels == 3 {
-        return rgb == d.pixels.data(); // one memcmp
+        return rgb == d.pixels.as_slice(); // one memcmp
     }
     all_pixels(n, |i| {
         let (c, a) = px_at(d, i);
@@ -170,10 +159,10 @@ pub(super) fn all_pixels(n: usize, check: impl Fn(usize) -> bool + Sync) -> bool
 /// The colour under a fully transparent pixel does not count: nothing can see it.
 pub(super) fn same_layer(src: &[u8], colours: &Decoded, alpha: Option<&Decoded>) -> bool {
     let n = src.len() / 4;
-    if !src.len().is_multiple_of(4) || colours.pixels.data().len() != n * colours.channels {
+    if !src.len().is_multiple_of(4) || colours.pixels.len() != n * colours.channels {
         return false;
     }
-    if alpha.is_some_and(|a| a.pixels.data().len() != n * a.channels) {
+    if alpha.is_some_and(|a| a.pixels.len() != n * a.channels) {
         return false;
     }
     all_pixels(n, |i| {

@@ -158,7 +158,6 @@ impl InkCanvas {
             } else {
                 st.doc.select_layer(index);
             }
-            st.sel_cache = None; // selections are stored per layer
             st.picking = false;
             let on_gpu = inku_diag::flags::GPU_EFFECTS.on() && st.scene.tiles.gpu_active();
             for (i, base) in targets.into_iter().zip(bases) {

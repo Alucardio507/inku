@@ -9,9 +9,6 @@ pub(super) const PULSE_US: i64 = 560_000;
 
 pub(super) const MAX_PULSES: usize = 32;
 
-/// Without the GPU overlay, the ripple is pre-drawn as this many frames (cross-faded while it plays).
-pub(super) const PULSE_FRAMES: usize = 6;
-
 /// Size of one texel of the ripple's field on screen, and how far the ring travels, in screen
 /// pixels. (The shader's `PULSE_REACH`.)
 pub(super) const PULSE_CELL_PX: f64 = 1.5;
@@ -38,27 +35,21 @@ pub(super) const REDO_GRAD: (Rgb, Rgb) = ((0.28, 0.86, 1.0), (0.60, 0.42, 1.0));
 /// pixels, and a ring (and its echo) that leaves their outline, travels outwards and fades, over
 /// a faint halo. All the tiles of a step are one shape, so a stroke across tiles gets one outline
 /// and no seams. The signed distance to that outline is worked out once, when the step is
-/// undone; the GPU overlay's shader animates it every frame (`gpu_canvas/selection.rs`).
-/// Without it, the frames are drawn once into one small texture (side by side) the first time
-/// it is shown and cross-faded. Each ripple has its own clock.
+/// undone; the overlay's shader animates it every frame (`State::draw_overlay`). Each ripple has
+/// its own clock.
 pub(super) struct Pulse {
     pub(super) id: u64,
-    /// Signed distance, screen px (positive outside), per texel, and as bytes for the GPU.
-    pub(super) sd: Vec<f32>,
+    /// Signed distance (positive outside) per texel, as bytes (`PULSE_FIELD_IN`).
     pub(super) field: Arc<Vec<u8>>,
     /// Texels across and down, the margin round the changed area, the area's span (texels).
     pub(super) size: (usize, usize),
     pub(super) margin: usize,
     pub(super) span: f32,
-    /// Screen px per texel when it was made.
-    pub(super) cs: f32,
     pub(super) grad: (Rgb, Rgb),
     /// The field's place on the canvas: x, y, width, height.
     pub(super) r: (f32, f32, f32, f32),
     /// `glib::monotonic_time` when it started.
     pub(super) at: i64,
-    /// The pre-drawn frames, for the GSK path (made the first time they are needed).
-    pub(super) baked: std::cell::OnceCell<gdk::Texture>,
 }
 
 /// How long the edge light towards out-of-sight changes lasts, how long it takes to come up,
@@ -248,72 +239,17 @@ pub(super) fn make_pulse(changes: &[doc::Change], zoom: f64, vis: (f64, f64, f64
     let r = (x0 as f32 - reach as f32 * c, y0 as f32 - reach as f32 * c, tw as f32 * c, th as f32 * c);
     Some(Pulse {
         id: PULSE_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-        sd,
         field: Arc::new(field),
         size: (tw, th),
         margin: reach,
         span: (gw + gh).max(1) as f32,
-        cs,
         grad,
         r,
         at: glib::monotonic_time(),
-        baked: std::cell::OnceCell::new(),
     })
 }
 
 impl Pulse {
-    /// The frames side by side, for the GSK path. Everything is a smooth function of the signed
-    /// distance in screen pixels, so the texture holds no hard edges for the stretching to show.
-    pub(super) fn bake(&self) -> gdk::Texture {
-        let (tw, th) = self.size;
-        let (reach, cs, grad) = (self.margin, self.cs, self.grad);
-        let sigma = 1.4_f32.max(0.7 * cs); // ring half-thickness
-        let feather = 1.2_f32.max(0.8 * cs); // softness of the flash's edge
-        let aw = tw * PULSE_FRAMES;
-        let mut bytes = vec![0u8; aw * th * 4];
-        let span = self.span;
-        for k in 0..PULSE_FRAMES {
-            let u = k as f32 / (PULSE_FRAMES - 1) as f32;
-            let rho = 1.2 + (PULSE_REACH_PX - 1.2) * (1.0 - (1.0 - u).powi(3)); // the ring travels out, easing off
-            let ring_amp = 0.9 * (1.0 - u).powf(1.6);
-            let core_amp = 0.5 * (1.0 - u / 0.35).max(0.0).powi(2); // the flash is gone in a third of the time
-            let halo_amp = 0.16 * (1.0 - u) * (1.0 - u);
-            for y in 0..th {
-                for x in 0..tw {
-                    let ds = self.sd[y * tw + x];
-                    let t = (ds - rho) / sigma;
-                    let f = (0.5 - ds / (2.0 * feather)).clamp(0.0, 1.0);
-                    let core = core_amp * f * f * (3.0 - 2.0 * f);
-                    let ring = ring_amp * (-0.5 * t * t).exp() + halo_amp * (-ds.max(0.0) / 7.0).exp();
-                    // Hue: near -> far colour with the distance from the shape, shifted a little
-                    // along the picture's diagonal.
-                    let diag = ((x as f32 - reach as f32) + (y as f32 - reach as f32)) / span;
-                    let m = (0.65 * (ds / (PULSE_REACH_PX + 4.0)).clamp(0.0, 1.0) + 0.35 * diag.clamp(0.0, 1.0)).clamp(0.0, 1.0);
-                    let base = mix_rgb(grad.0, grad.1, m);
-                    let (rc, cc) = (mix_rgb(base, (1.0, 1.0, 1.0), 0.2), mix_rgb(base, (1.0, 1.0, 1.0), 0.55));
-                    let a = (core + ring).min(1.0);
-                    let o = (y * aw + k * tw + x) * 4;
-                    if a > 0.0 {
-                        let w = core / (core + ring); // share of the flash in this texel's colour
-                        let col = mix_rgb(rc, cc, w);
-                        bytes[o] = (col.0 * a * 255.0 + 0.5) as u8;
-                        bytes[o + 1] = (col.1 * a * 255.0 + 0.5) as u8;
-                        bytes[o + 2] = (col.2 * a * 255.0 + 0.5) as u8;
-                        bytes[o + 3] = (a * 255.0 + 0.5) as u8;
-                    }
-                }
-            }
-        }
-        gdk::MemoryTexture::new(
-            aw as i32,
-            th as i32,
-            gdk::MemoryFormat::R8g8b8a8Premultiplied,
-            &glib::Bytes::from_owned(bytes),
-            aw * 4,
-        )
-        .upcast::<gdk::Texture>()
-    }
-
     /// 0..1 through the ripple, and its fade-in (it appears at once, without a pop).
     pub(super) fn moment(&self, now: i64) -> (f32, f32) {
         let age = now - self.at;
@@ -426,38 +362,5 @@ impl State {
             far: [far.0, far.1, far.2],
             spread: (0.14 * w.min(h)).clamp(80.0, 180.0) as f32,
         }
-    }
-
-    /// The ripples the GSK way (when the GPU overlay did not draw them with the selection).
-    pub(super) fn draw_pulses(&self, snap: &gtk::Snapshot) {
-        if self.pulses.is_empty() || self.pulses_on_gpu {
-            return;
-        }
-        let now = glib::monotonic_time();
-        enter_canvas_space(snap, &self.view);
-        for p in &self.pulses {
-            let (t, fade_in) = p.moment(now);
-            let tex = p.baked.get_or_init(|| p.bake());
-            let pos = t * (PULSE_FRAMES - 1) as f32;
-            let k = (pos.floor() as usize).min(PULSE_FRAMES - 1);
-            let f = pos - k as f32;
-            let (x, y, w, h) = p.r;
-            // The two frames around this moment, cross-faded.
-            for (frame, weight) in [(k, 1.0 - f), (k + 1, f)] {
-                if frame >= PULSE_FRAMES || weight * fade_in < 0.01 {
-                    continue;
-                }
-                snap.push_opacity((weight * fade_in) as f64);
-                snap.push_clip(&graphene::Rect::new(x, y, w, h));
-                snap.append_scaled_texture(
-                    tex,
-                    gsk::ScalingFilter::Linear,
-                    &graphene::Rect::new(x - frame as f32 * w, y, w * PULSE_FRAMES as f32, h),
-                );
-                snap.pop();
-                snap.pop();
-            }
-        }
-        snap.restore();
     }
 }

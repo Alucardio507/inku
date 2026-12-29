@@ -71,18 +71,6 @@ impl MixSpace {
         }
     }
 
-    pub fn key(self) -> &'static str {
-        match self {
-            MixSpace::Standard => "standard",
-            MixSpace::Light => "light",
-            MixSpace::Paint => "paint",
-        }
-    }
-
-    pub fn from_key(key: &str) -> Option<MixSpace> {
-        MixSpace::ALL.iter().copied().find(|m| m.key() == key)
-    }
-
     pub fn index(self) -> usize {
         MixSpace::ALL.iter().position(|&m| m == self).unwrap_or(0)
     }
@@ -208,13 +196,6 @@ mod tests {
             let (a, b) = (space.to_work(red), space.to_work(0));
             let m = space.from_work(space.mix(a, b, 0.5));
             assert!((m[3] - 127.5).abs() < 0.5 && (m[0] - 127.5).abs() < 1.0, "{space:?}: {m:?}");
-        }
-    }
-
-    #[test]
-    fn space_keys_round_trip() {
-        for space in MixSpace::ALL {
-            assert_eq!(MixSpace::from_key(space.key()), Some(space));
         }
     }
 }

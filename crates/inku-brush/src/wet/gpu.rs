@@ -176,7 +176,7 @@ impl Smudge {
         } else {
             // What the device finished before the failure goes into the document; the stroke
             // ends there.
-            if gpu.collect(crate::readback::Collect::All, &mut |r, px, spans| write_spans(doc, r, px, spans)).is_err() {
+            if gpu.collect(crate::readback::Collect::All, doc).is_err() {
                 inku_diag::log::warn("GPU blend results were lost; part of this stroke may be missing");
             }
             inku_diag::log::warn("GPU blend failed; the stroke ends here");
@@ -248,7 +248,7 @@ impl Smudge {
         // `SmudgeGpu::collect`): take what has arrived, and wait only if the device is more than
         // a few submits behind.
         let mode = if inku_diag::flags::ASYNC_READBACK.on() { crate::readback::Collect::Throttle } else { crate::readback::Collect::All };
-        gpu.collect(mode, &mut |r, px, spans| write_spans(doc, r, px, spans)).is_ok()
+        gpu.collect(mode, doc).is_ok()
     }
 
     /// Write the Blend results that have arrived into the document (`Ready`: without waiting;
@@ -256,15 +256,9 @@ impl Smudge {
     /// fails loses its pixels (logged); the stroke itself goes on.
     pub(super) fn collect_gpu(&mut self, doc: &mut Doc, mode: crate::readback::Collect) -> bool {
         let Some(gpu) = self.gpu.as_mut().filter(|g| g.has_pending()) else { return false };
-        let mut wrote = false;
-        let result = gpu.collect(mode, &mut |r, px, spans| {
-            write_spans(doc, r, px, spans);
-            wrote = true;
-        });
-        if result.is_err() {
+        gpu.collect(mode, doc).unwrap_or_else(|()| {
             inku_diag::log::warn("GPU blend results were lost; part of this stroke may be missing");
-        }
-        wrote
+            false
+        })
     }
-
 }

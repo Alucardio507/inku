@@ -127,35 +127,6 @@ impl BlendMode {
         }
     }
 
-    /// The name stored in the settings file.
-    pub fn key(self) -> &'static str {
-        match self {
-            BlendMode::Normal => "normal",
-            BlendMode::Multiply => "multiply",
-            BlendMode::Screen => "screen",
-            BlendMode::Overlay => "overlay",
-            BlendMode::SoftLight => "soft_light",
-            BlendMode::HardLight => "hard_light",
-            BlendMode::Darken => "darken",
-            BlendMode::Lighten => "lighten",
-            BlendMode::ColorDodge => "color_dodge",
-            BlendMode::ColorBurn => "color_burn",
-            BlendMode::LinearBurn => "linear_burn",
-            BlendMode::Add => "add",
-            BlendMode::Difference => "difference",
-            BlendMode::Exclusion => "exclusion",
-            BlendMode::Hue => "hue",
-            BlendMode::Saturation => "saturation",
-            BlendMode::Color => "color",
-            BlendMode::Luminosity => "luminosity",
-            BlendMode::Behind => "behind",
-        }
-    }
-
-    pub fn from_key(key: &str) -> Option<BlendMode> {
-        BlendMode::ALL.iter().copied().find(|m| m.key() == key)
-    }
-
     /// Position in `ALL` (the editor's drop-down row).
     pub fn index(self) -> usize {
         BlendMode::ALL.iter().position(|&m| m == self).unwrap_or(0)
@@ -211,11 +182,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mode_keys_are_unique_and_round_trip() {
+    fn a_mode_index_is_its_place_in_all() {
         for (i, mode) in BlendMode::ALL.iter().enumerate() {
-            assert_eq!(BlendMode::from_key(mode.key()), Some(*mode));
             assert_eq!(mode.index(), i);
         }
-        assert_eq!(BlendMode::from_key("nonsense"), None);
     }
 }

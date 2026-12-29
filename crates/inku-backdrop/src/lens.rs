@@ -1,6 +1,7 @@
 //! The passes over the finished picture of the sounding background (sound/lens.wgsl): trails, glow, depth of field, rays. They need the
 //! last frame's trails, so this keeps two pictures of them and takes turns. Nothing is kept while there is no sound.
 
+use inku_gpu::util;
 use super::FORMAT;
 
 /// How many times the glow is made smaller.
@@ -39,17 +40,7 @@ struct Sized {
 }
 
 pub(super) fn texture(device: &wgpu::Device, label: &str, (w, h): (u32, u32)) -> wgpu::TextureView {
-    device
-        .create_texture(&wgpu::TextureDescriptor {
-            label: Some(label),
-            size: wgpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        })
+    util::texture(device, label, (w.max(1), h.max(1), 1), FORMAT, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING)
         .create_view(&Default::default())
 }
 
@@ -108,8 +99,7 @@ impl Lens {
                     [scene, light, now, &half, no, &discs, &g[0], &g[1], &g[2], &g[3], &streaks],
                 ]
                 .map(|seen: [&wgpu::TextureView; SEEN]| {
-                    let entries: [_; SEEN] = std::array::from_fn(|i| wgpu::BindGroupEntry { binding: i as u32, resource: wgpu::BindingResource::TextureView(seen[i]) });
-                    device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("inku backdrop lens"), layout: &self.layout, entries: &entries })
+                    util::bind(device, "inku backdrop lens", &self.layout, &seen.map(wgpu::BindingResource::TextureView))
                 })
             });
             self.sized = Some(Sized { size, scene, trails, half, discs, streaks, glows, turn: 0, seen });

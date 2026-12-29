@@ -17,18 +17,22 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 /// Cores a readback is written on once the stroke is waited for.
 const WRITERS: usize = 6;
 
-/// Where a brush readback's pixels are written (`Doc::write_rect` / `Doc::write_spans`).
+/// Where a brush readback's pixels are written.
 pub trait PixelSink {
-    fn write_rect(&mut self, rect: IRect, px: &[u32]);
+    /// One span per row of `rect`: row `ry` (from `rect.y0`) gets canvas x
+    /// `spans[ry].0..spans[ry].1` (empty: nothing there) from `px`, row-major over `rect`.
     fn write_spans(&mut self, rect: IRect, px: &[u32], spans: &[(i32, i32)]);
 }
 
+/// Row by row on this thread, as part of the stroke: for a small picture (a brush's preview) and
+/// a stroke whose GPU failed. (The canvas's strokes are written through `TileWrites`.)
 impl PixelSink for Doc {
-    fn write_rect(&mut self, rect: IRect, px: &[u32]) {
-        Doc::write_rect(self, rect, px);
-    }
     fn write_spans(&mut self, rect: IRect, px: &[u32], spans: &[(i32, i32)]) {
-        Doc::write_spans(self, rect, px, spans);
+        let bw = (rect.x1 - rect.x0).max(0) as usize;
+        for (y, xa, xb) in clip_spans(rect, spans, (self.w, self.h)).into_iter().flatten() {
+            let from = (y - rect.y0) as usize * bw + (xa - rect.x0) as usize;
+            self.write_row(y, xa, &px[from..from + (xb - xa) as usize]);
+        }
     }
 }
 
@@ -39,6 +43,8 @@ pub struct TileWrites {
     h: i32,
     tw: i32,
     th: i32,
+    /// What may be written (None: everything).
+    sel: Option<Selection>,
     /// Every tile's pixels when taken (shared, not copied).
     base: Vec<Option<Arc<Vec<u32>>>>,
     /// The tiles the stroke touched before: what they were before it, and where it wrote.
@@ -57,10 +63,10 @@ pub struct TileWrites {
 }
 
 impl Doc {
-    /// The layer's tiles, for writing a stroke's end elsewhere (`TileWrites`). None outside a
-    /// stroke or with a selection (its clipping stays here, on `write_row`).
+    /// The layer's tiles, for writing a stroke elsewhere (`TileWrites`), clipped to the
+    /// selection as here. None outside a stroke.
     pub fn take_writes(&self) -> Option<TileWrites> {
-        if !self.in_stroke || self.sel.is_active() {
+        if !self.in_stroke {
             return None;
         }
         let before = self
@@ -76,6 +82,7 @@ impl Doc {
             h: self.h,
             tw: self.tw,
             th: self.th,
+            sel: self.sel.is_active().then(|| self.sel.clone()),
             base: self.tiles.iter().map(|t| t.as_ref().map(|t| t.pix.clone())).collect(),
             before,
             written: HashMap::new(),
@@ -91,20 +98,6 @@ impl Doc {
     /// new pixels, the pictures a new revision, and the stroke ends (`end_stroke`, with the patches
     /// worked out by `TileWrites::end_stroke` if it ran). True if a history entry was made.
     pub fn put_writes(&mut self, writes: TileWrites) -> bool {
-        let (stale, patches) = self.apply_writes(writes);
-        self.finish_stroke_with(None, if stale { None } else { patches })
-    }
-
-    /// Put `writes` back while the stroke goes on (it is written here from now on): the tiles
-    /// as `put_writes`, the stroke not ended (its undo step is worked out here at
-    /// its end).
-    pub fn merge_writes(&mut self, writes: TileWrites) {
-        self.apply_writes(writes);
-    }
-
-    /// The tiles of `writes` into the layer. (Whether a tile had changed meanwhile,
-    /// the patches if worked out.)
-    fn apply_writes(&mut self, writes: TileWrites) -> (bool, Option<Vec<Patch>>) {
         let TileWrites { base, written, shown, changed, patches, .. } = writes;
         let mut stale = false;
         let mut written: Vec<(usize, (Arc<Vec<u32>>, IRect))> = written.into_iter().collect();
@@ -121,7 +114,7 @@ impl Doc {
             tile.pix = pix;
         }
         self.mark_changed(changed);
-        (stale, patches)
+        self.finish_stroke_with(None, if stale { None } else { patches })
     }
 
     /// While the stroke goes on: the tiles `writes` finished since the last call go into the
@@ -204,71 +197,75 @@ impl TileWrites {
             .collect();
         self.patches = Some(par_map(&diffs, diff_patch).into_iter().flatten().collect());
     }
-
 }
 
 impl PixelSink for TileWrites {
-    fn write_rect(&mut self, rect: IRect, px: &[u32]) {
-        let rows = (rect.y1 - rect.y0).max(0) as usize;
-        self.write_spans(rect, px, &vec![(rect.x0, rect.x1); rows]);
-    }
-
     fn write_spans(&mut self, rect: IRect, px: &[u32], spans: &[(i32, i32)]) {
         let bw = (rect.x1 - rect.x0).max(0) as usize;
         let bh = (rect.y1 - rect.y0).max(0) as usize;
         if bw == 0 || px.len() < bw * bh {
             return;
         }
-        let rows = clip_spans(rect, spans, bh, (self.w, self.h));
+        let rows = clip_spans(rect, spans, (self.w, self.h));
         // Per tile: its rows (a tile all of whose rows are written whole is new pixels only).
-        let parts = tile_parts(&rows, self.tw, |_, _| {});
+        let parts = tile_parts(&rows, self.tw);
         let (tw, th) = (self.tw, self.th);
         // (Each tile on its own. While drawing on this thread alone: the frames want the cores. Once the pen has
         // lifted on several: a brush thousands of pixels wide leaves hundreds of megabytes, and the next stroke waits.)
         let mut tiles: Vec<_> = parts.into_iter().map(|(idx, part)| (idx, part, self.written.remove(&idx), [false; 9])).collect();
-        let base = &self.base;
+        let (base, sel) = (&self.base, self.sel.as_ref());
         let share = if self.lifted.load(Relaxed) { tiles.len().div_ceil(WRITERS) } else { tiles.len() };
         inku_core::compute::par_chunks(&mut tiles, share, |_, tiles| tiles.iter_mut().for_each(|(idx, (bbox, full), written, near)| {
             let (idx, tx, ty) = (*idx, *idx as i32 % tw, *idx as i32 / tw);
             let (ox, oy) = (tx * TILE, ty * TILE);
+            // The rows written here: (y, from, to), only what is selected.
+            let mut runs: Vec<(i32, i32, i32)> = Vec::new();
+            for y in oy + bbox.y0..oy + bbox.y1 {
+                let Some(Some((_, xa, xb))) = rows.get((y - rect.y0) as usize) else { continue };
+                let (xa, xb) = ((*xa).max(ox), (*xb).min(ox + TILE));
+                match sel {
+                    _ if xa >= xb => {}
+                    Some(sel) => sel.runs(y, xa, xb, &mut |a, b| runs.push((y, a, b))),
+                    None => runs.push((y, xa, xb)),
+                }
+            }
+            if runs.is_empty() {
+                return;
+            }
+            let whole = *full == TILE && sel.is_none();
             let (pix, touch) = written.get_or_insert_with(|| {
                 // (Copied from what it was, unless every pixel is about to be written.)
                 let pix = match &base[idx] {
-                    Some(pix) if *full != TILE => pix.as_ref().clone(),
+                    Some(pix) if !whole => pix.as_ref().clone(),
                     _ => vec![0; TILE_PIX],
                 };
                 (Arc::new(pix), IRect::EMPTY)
             });
-            *touch = touch.union(*bbox);
             // Shared with the document since `show_writes`: copied before writing, unless every
             // pixel is about to be written.
-            if *full == TILE && Arc::strong_count(pix) > 1 {
+            if whole && Arc::strong_count(pix) > 1 {
                 *pix = Arc::new(vec![0; TILE_PIX]);
             }
             let pix = Arc::make_mut(pix);
-            // The pictures it shows in, row by row, as `write_row` marks them (the box would spill into the
-            // neighbours' borders where no row reached them), gathered per neighbour here.
-            for ly in bbox.y0..bbox.y1 {
-                let ry = (oy + ly - rect.y0) as usize;
-                let Some(Some((_, xa, xb))) = rows.get(ry) else { continue };
-                let (xa, xb) = ((*xa).max(ox), (*xb).min(ox + TILE));
-                if xa >= xb {
-                    continue;
-                }
-                let local = IRect { x0: xa - ox, y0: ly, x1: xb - ox, y1: ly + 1 };
+            for (y, xa, xb) in runs {
+                // The pictures it shows in, row by row, as `write_row` marks them (the box would spill into the
+                // neighbours' borders where no row reached them), gathered per neighbour here.
+                let local = IRect { x0: xa - ox, y0: y - oy, x1: xb - ox, y1: y - oy + 1 };
+                *touch = touch.union(local);
                 render_marks(tw, th, idx, local, |picture, _| {
                     let (nx, ny) = (picture as i32 % tw, picture as i32 / tw);
                     near[((ny - ty + 1) * 3 + (nx - tx + 1)) as usize] = true;
                 });
-                let from = ry * bw + (xa - rect.x0) as usize;
-                let to = (ly * TILE + xa - ox) as usize;
+                let from = (y - rect.y0) as usize * bw + (xa - rect.x0) as usize;
+                let to = (local.y0 * TILE + local.x0) as usize;
                 let w = (xb - xa) as usize;
                 pix[to..to + w].copy_from_slice(&px[from..from + w]);
             }
         }));
         for (idx, _, written, near) in tiles {
             let (tx, ty) = (idx as i32 % tw, idx as i32 / tw);
-            self.written.extend(written.map(|w| (idx, w)));
+            let Some(written) = written else { continue }; // (nothing selected there)
+            self.written.insert(idx, written);
             self.fresh.insert(idx);
             for k in (0..9).filter(|&k| near[k]) {
                 let picture = ((ty + k as i32 / 3 - 1) * tw + (tx + k as i32 % 3 - 1)) as usize;

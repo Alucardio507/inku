@@ -354,8 +354,7 @@ pub fn load_tool_settings() -> [Settings; 3] {
                     inku_diag::log::warn(format!("{} brush preset unreadable ({e}); using the defaults", tool_name(tool)));
                     defaults.brush
                 }),
-                // Saved before presets existed: one key per option.
-                None => BrushPreset::from_legacy(defaults.brush, |k| read(&format!("brush.{k}")).map(str::to_owned)),
+                None => defaults.brush,
             };
             result[tool.index()] = settings;
         }
@@ -378,10 +377,6 @@ pub fn save_tool_settings(settings: [Settings; 3]) {
             set("opacity", value.opacity.to_string(), default.opacity.to_string());
             let brush = (value.brush != default.brush).then(|| value.brush.to_ron());
             changed |= store.set(&tool_key(tool, "brush"), brush);
-            // The one-key-per-option form it replaced (read once by `load_tool_settings`).
-            for key in BrushPreset::LEGACY_KEYS {
-                changed |= store.set(&tool_key(tool, &format!("brush.{key}")), None);
-            }
         }
         changed
     });
