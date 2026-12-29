@@ -4,6 +4,7 @@
 //! Under it only some rows are seen at a time, the last of them fading; around it one ring of pictures, which go on along
 //! it, never behind the picture. The rest is scrolled to, by the bar at its right.
 //! Thumbnails are made first for what is in sight, as sharp as they are large there, then small ones of the rest.
+//! They are calm beside the picture shown: a little dark, those drawn grey with a tick, and the one under the pointer lit.
 //! They live on the GPU, which draws them all as one picture (`inku_compositor::Pictures`); without it GTK does.
 
 use crate::bricks::{self, Frame, Place, Ring, Rows};
@@ -35,13 +36,17 @@ const BAR_ENDS: f32 = 4.0;
 const BAR_LEAST: f32 = 36.0;
 const BAR_SEEN: (f32, f32) = (0.35, 0.65);
 /// How round the pictures' corners are, and how wide the chosen one's frame is.
-const ROUND: f32 = 6.0;
+pub const ROUND: f32 = 6.0;
 const FRAME: f32 = 3.0;
 /// Seconds in which scrolling covers most (63%) of its way; the pace of pictures going to another place, which start and
 /// stop softly; and seconds in which a thumbnail fades in.
 const GLIDE: f32 = 0.09;
 const SETTLE: f32 = 0.11;
 const FADE: f32 = 0.18;
+/// Seconds in which the picture under the pointer lights up; its frame's width, and how much that is seen (less than the chosen one's).
+const LIGHT: f32 = 0.12;
+const LIT_FRAME: f32 = 2.0;
+const LIT_SEEN: f32 = 0.6;
 /// Thumbnail sizes (the longer side, pixels).
 const SIZES: [u32; 4] = PICTURE_SIDES;
 /// Thumbnails made at once, of those in sight (at most half the processor: the picture shown is read beside
@@ -52,8 +57,12 @@ const AHEAD: usize = 2;
 const KEPT: usize = 256 << 20;
 /// Bytes of thumbnails given to the GPU in one frame, about.
 const UPLOADS: isize = 8 << 20;
-/// How much of a picture marked as drawn is seen, and of the text colour in a place still empty.
-const DIMMED: f64 = 0.4;
+/// How much of a picture is seen while the pointer is not on it, and of one marked as drawn; how grey that one is, and the size of
+/// its tick; and how much of the text colour is in a place still empty.
+const CALM: f32 = 0.6;
+const DRAWN: f32 = 0.34;
+const GREY: f32 = 0.85;
+const TICK: f32 = 20.0;
 const BLANK: f32 = 0.07;
 /// The narrowest and the widest place: a picture beyond that has some of its place left empty (a strip of film
 /// would be a hair thin).
@@ -95,6 +104,8 @@ struct Tile {
     size: u32,
     /// How far it has faded in.
     seen: f32,
+    /// How far it is lit, the pointer being on it.
+    lit: f32,
     loading: bool,
     failed: bool,
     /// It is on the wall, not left out of the ring; and how far it has come in, or gone.
@@ -106,7 +117,17 @@ struct Tile {
 
 impl Tile {
     fn opacity(&self) -> f32 {
-        self.shown * if self.entry.is_drawn() { DIMMED as f32 } else { 1.0 }
+        self.shown * self.clear()
+    }
+
+    /// How much of it is not lost in the ground's colour.
+    fn clear(&self) -> f32 {
+        let calm = if self.entry.is_drawn() { DRAWN } else { CALM };
+        calm + (1.0 - calm) * self.lit
+    }
+
+    fn grey(&self) -> f32 {
+        if self.entry.is_drawn() { GREY * (1.0 - self.lit) } else { 0.0 }
     }
 
     fn placed(&self) -> bool {
@@ -229,6 +250,10 @@ fn settle(a: &mut f32, b: f32, speed: &mut f32, seconds: f32) {
     *a = b + (off + more) * left;
 }
 
+fn premultiplied((r, g, b): theme::Rgb, a: f32) -> [f32; 4] {
+    [r * a, g * a, b * a, a]
+}
+
 /// Nearer to the place kept clear than this is not in it: other places are on whole pixels, it is not.
 const NEAR: f32 = 1.0;
 
@@ -305,9 +330,9 @@ impl State {
                 snap.pop();
             }
         }
-        if let Some((p, line, seen)) = self.frame() {
+        for (p, line, colour, seen) in self.frames() {
             let frame = gsk::RoundedRect::from_rect(graphene::Rect::new(p.x, p.y, p.w, p.h), ROUND);
-            snap.append_border(&frame, &[line; 4], &[theme::rgba(theme.chosen, seen); 4]);
+            snap.append_border(&frame, &[line; 4], &[theme::rgba(colour, seen); 4]);
         }
         snap.restore();
         snap.pop();
@@ -343,10 +368,24 @@ impl State {
         })
     }
 
-    /// Where the chosen picture's frame goes, how wide it is, and how much it is seen.
-    fn frame(&self) -> Option<(Place, f32, f32)> {
-        let chosen = self.chosen.and_then(|at| self.tiles.get(at)).filter(|t| t.placed() && t.shown > 0.0)?;
-        Some((chosen.at, FRAME / self.scale.min(1.0), chosen.shown))
+    /// The frames of what is lit and of the chosen picture: where, how wide, in what colour, and how much each is seen.
+    fn frames(&self) -> impl Iterator<Item = (Place, f32, theme::Rgb, f32)> {
+        let (theme, thin) = (theme::now(), self.scale.min(1.0));
+        let there = |t: &&Tile| t.placed() && t.shown > 0.0;
+        let lit = self.tiles.iter().filter(there).filter(|t| t.lit > 0.0).map(move |t| (t.at, LIT_FRAME / thin, theme.text, t.shown * t.lit * LIT_SEEN));
+        let chosen = self.chosen.and_then(|at| self.tiles.get(at)).filter(there).map(|t| (t.at, FRAME / thin, theme.chosen, t.shown));
+        lit.chain(chosen)
+    }
+
+    /// The marks of those drawn: a tick on a dark round, in their lower right corner. (Only the GPU draws them.)
+    fn ticks(&self) -> impl Iterator<Item = PictureMark> {
+        let theme = theme::now();
+        self.in_sight(0.0).filter(|(t, ..)| t.entry.is_drawn()).flat_map(move |(t, area, _)| {
+            let side = TICK.min(area.width() * 0.4).min(area.height() * 0.4);
+            let rect = [area.x() + area.width() - side * 1.25, area.y() + area.height() - side * 1.25, side, side];
+            let mark = |line, rgb, seen, tick| PictureMark { rect, line, round: side * 0.5, colour: premultiplied(rgb, t.shown * seen), fades: true, tick };
+            [mark(side, theme.ground, 0.8, false), mark(side * 0.09, theme.good, 1.0, true)]
+        })
     }
 
     /// Thumbnails that have come go to whoever draws them: the GPU, else GTK. (Not too much in one frame.)
@@ -378,17 +417,20 @@ impl State {
         if inku_gpu::device_lost() {
             return None;
         }
-        let colour = |(r, g, b): theme::Rgb, a: f32| [r * a, g * a, b * a, a];
         let (theme, top) = (theme::now(), self.past());
+        // (As light or dark as the ground, without its colour: that would be on every picture.)
+        let (r, g, b) = theme.ground;
+        let grey = 0.299 * r + 0.587 * g + 0.114 * b;
         let list = |r: &graphene::Rect| [r.x(), r.y(), r.width(), r.height()];
         let pictures = self.in_sight(if self.scale.fract() == 0.0 { 0.0 } else { 0.5 / self.scale }).map(|(t, area, whole)| {
             let slot = if let Thumb::Gpu(slot) = &t.thumb { Some(slot) } else { None };
             let part = [(area.width() / whole.width()).min(1.0), (area.height() / whole.height()).min(1.0)];
             let rect = whole.intersection(&area).filter(|_| slot.is_some()).unwrap_or(area);
-            PictureDraw { rect: list(&rect), slot, part, shown: t.seen, opacity: t.opacity() }
+            // (Not see-through: a living background would be seen moving in it.)
+            PictureDraw { rect: list(&rect), slot, part, shown: t.seen, opacity: t.shown, grey: t.grey(), veil: [grey, grey, grey, 1.0 - t.clear()] }
         });
-        let chosen = self.frame().map(|(p, line, seen)| PictureMark { rect: [p.x, p.y, p.w, p.h], line, round: ROUND, colour: colour(theme.chosen, seen), fades: true });
-        let bar = self.bar().map(|b| PictureMark { rect: [b.x, b.y + top, b.w, b.h], line: BAR, round: BAR * 0.5, colour: colour(theme.text, self.bar_seen()), fades: false });
+        let frames = self.frames().map(|(p, line, colour, seen)| PictureMark { rect: [p.x, p.y, p.w, p.h], line, round: ROUND, colour: premultiplied(colour, seen), fades: true, tick: false });
+        let bar = self.bar().map(|b| PictureMark { rect: [b.x, b.y + top, b.w, b.h], line: BAR, round: BAR * 0.5, colour: premultiplied(theme.text, self.bar_seen()), fades: false, tick: false });
         let frame = PictureFrame {
             size,
             scale: dpi,
@@ -397,9 +439,9 @@ impl State {
             fades: self.fades(),
             round: ROUND,
             mirror: self.mirror,
-            blank: colour(theme.text, BLANK),
+            blank: premultiplied(theme.text, BLANK),
             pictures: pictures.collect(),
-            marks: chosen.into_iter().chain(bar).collect(),
+            marks: self.ticks().chain(frames).chain(bar).collect(),
         };
         gpu.borrow_mut().render(&frame)
     }
@@ -428,6 +470,11 @@ impl State {
         }
         let y = y + self.past();
         self.tiles.iter().position(|t| t.placed() && t.inside && (t.at.x..t.at.x + t.at.w).contains(&x) && (t.at.y..t.at.y + t.at.h).contains(&y))
+    }
+
+    /// The picture (`Tile::id`) the pointer is on.
+    fn pointed(&self) -> Option<u64> {
+        self.pointer.and_then(|(x, y)| self.under(x, y)).map(|i| self.tiles[i].id)
     }
 
     /// Those of the `tiles` whose shapes are known; `can` hears of these.
@@ -684,7 +731,13 @@ impl State {
             moving = true;
         }
         let hole = self.around.map(|frame| frame.hole());
+        let pointed = self.pointed();
         for t in self.tiles.iter_mut().filter(|t| t.placed()) {
+            let lit = f32::from(pointed == Some(t.id));
+            if t.lit != lit {
+                t.lit = if lit > t.lit { (t.lit + seconds / LIGHT).min(1.0) } else { (t.lit - seconds / LIGHT).max(0.0) };
+                moving = true;
+            }
             let to = f32::from(t.inside);
             if t.shown != to {
                 t.shown = if t.inside { (t.shown + seconds / FADE).min(1.0) } else { (t.shown - seconds / FADE).max(0.0) };
@@ -829,6 +882,12 @@ impl Wall {
         self.animate();
     }
 
+    /// The ring is around the picture, and pictures are all along it.
+    pub fn rings(&self) -> bool {
+        let st = self.imp().state.borrow();
+        st.around.is_some() && st.ring.full()
+    }
+
     /// Is there more than is open to be seen?
     pub fn scrolls(&self) -> bool {
         self.imp().state.borrow().end() >= 1.0
@@ -880,14 +939,15 @@ impl Wall {
         held
     }
 
-    /// The pointer is at this point of the widget (None: not on it): the scroll bar shows it.
+    /// The pointer is at this point of the widget (None: not on it): the scroll bar shows it, and so does a picture.
     pub fn point(&self, at: Option<(f32, f32)>) {
         let mut st = self.imp().state.borrow_mut();
+        let was = (st.at_bar, st.pointed());
         st.pointer = at;
-        let now = at.is_some_and(|(x, y)| st.on_bar(x, y));
-        if std::mem::replace(&mut st.at_bar, now) != now {
+        st.at_bar = at.is_some_and(|(x, y)| st.on_bar(x, y));
+        if was != (st.at_bar, st.pointed()) {
             drop(st);
-            self.queue_draw();
+            self.animate();
         }
     }
 
@@ -1128,7 +1188,7 @@ impl Wall {
             for entry in entries {
                 let tile = known.remove(&entry).unwrap_or_else(|| {
                     st.made += 1;
-                    Tile { id: st.made, entry, shape: None, goal: Place::default(), at: Place::default(), speed: Place::default(), thumb: Thumb::None, read: Vec::new(), size: 0, seen: 0.0, loading: false, failed: false, inside: false, shown: 0.0, band: 0 }
+                    Tile { id: st.made, entry, shape: None, goal: Place::default(), at: Place::default(), speed: Place::default(), thumb: Thumb::None, read: Vec::new(), size: 0, seen: 0.0, lit: 0.0, loading: false, failed: false, inside: false, shown: 0.0, band: 0 }
                 });
                 st.tiles.push(tile);
             }
@@ -1152,6 +1212,8 @@ pub struct Stand {
     pub astray: Vec<(Place, Place)>,
     /// Where any is seen, also one coming or going.
     pub seen: Vec<Place>,
+    /// How much of each is seen (0..1): less of the calm ones, least of those drawn.
+    pub opacity: Vec<f32>,
     pub bar: Option<Place>,
     pub top: f64,
     pub end: f64,
@@ -1172,6 +1234,7 @@ impl Wall {
             read: st.tiles.iter().filter(|t| t.size > 0).count(),
             astray: st.tiles.iter().filter(|t| t.inside && t.at != t.goal).map(|t| (t.at, t.goal)).collect(),
             seen: st.tiles.iter().filter(|t| t.shown > 0.0).map(|t| t.at).collect(),
+            opacity: st.tiles.iter().map(Tile::opacity).collect(),
             bar: st.bar(),
             top: st.top,
             end: st.end(),

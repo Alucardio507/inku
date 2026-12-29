@@ -10,13 +10,14 @@
 //! Scroll .......... scroll wheel over the pictures below, or their bar
 //! Roll ............ Ctrl+Shift + scroll wheel (around the cursor)
 //! The list ........ L  (around the picture, or only under it; in a narrow window always under it)
-//! Drawn ........... D  (or the round check): the file is renamed (`pose_drawn.jpg`) and hidden, the next picture comes
+//! Drawn ........... D  (or the round check): the file is renamed (`pose_drawn.jpg`), grey in the list from then on
 //! Undo ............ Ctrl+Z  (the last marks set or taken off, in this folder)
-//! Show drawn ...... Ctrl+D  (or the button): they are back, dimmed; take the mark off to restore one
+//! Leave out drawn . Ctrl+D  (or a click on how many are drawn), and once more to have them back
 //! Fullscreen ...... F11
 //! Reset view ...... Home  (upright and fitted)
 //! Mirror .......... H (horizontal)   Shift+H (vertical); stays on for the next pictures
 //! Value view ...... hold M  (brightness only while held, the pictures below too)
+//! Background ...... B  (inku's living one, in the picture's colours, or a plain one)
 //! Name ............ point at a picture below: the title bar says it
 
 mod bricks;
@@ -40,6 +41,7 @@ fn main() -> glib::ExitCode {
     let app = gtk::Application::builder().application_id("dev.barebones.inku.references").flags(gio::ApplicationFlags::NON_UNIQUE).build();
     app.connect_activate(move |app| {
         settings::init();
+        inku_backdrop::tune::init();
         log::start();
         log::set_enabled(settings::diagnostic_log());
         window::build(app, folder.clone());

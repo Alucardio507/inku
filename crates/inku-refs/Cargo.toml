@@ -6,6 +6,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+inku-backdrop = { path = "../inku-backdrop" }
 inku-compositor = { path = "../inku-compositor" }
 inku-core = { path = "../inku-core" }
 inku-diag = { path = "../inku-diag" }

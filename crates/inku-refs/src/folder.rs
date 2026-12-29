@@ -24,6 +24,12 @@ impl Entry {
         self.path.file_name().unwrap_or_default().to_string_lossy().into_owned()
     }
 
+    /// Its name as a title: without the file ending and the drawn mark.
+    pub fn title(&self) -> String {
+        let stem = self.path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        stem.strip_suffix(DRAWN).filter(|_| self.is_drawn()).map(str::to_owned).unwrap_or(stem)
+    }
+
     pub fn is_drawn(&self) -> bool {
         self.path.file_stem().is_some_and(|s| s.len() > DRAWN.len() && s.as_encoded_bytes().ends_with(DRAWN.as_bytes()))
     }

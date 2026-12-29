@@ -245,7 +245,7 @@ const COMFORT: f32 = 20.0;
 /// The part of the height a square picture shown has with others around it, and how much wider the ring is at its sides
 /// than high above it, at most.
 const MIDDLE: f32 = 0.6;
-const SIDES: f32 = 1.6;
+const SIDES: f32 = 2.4;
 
 /// The ring around the picture shown: as wide at the left as at the right, and as high above as below. It fits closely
 /// around any picture; its bands only get larger or smaller for another one, all that is in them with them.
@@ -345,6 +345,10 @@ impl Ring {
             }));
         }
         ring
+    }
+
+    pub fn full(&self) -> bool {
+        self.full
     }
 
     pub fn len(&self) -> usize {

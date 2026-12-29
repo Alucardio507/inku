@@ -222,7 +222,7 @@ pub(crate) fn build_ui(gtk_app: &gtk::Application) {
     // ---- window chrome without a title bar ----
     // The canvas fills the whole window; the strip lies over its top edge.
     let title_label = gtk::Label::new(None);
-    let handle = inku_ui::window::title_bar(&title_label, None);
+    let handle = inku_ui::window::title_bar(&title_label, None, None);
     let root = gtk::Overlay::new();
     root.set_child(Some(dock.widget()));
     root.add_overlay(&handle);

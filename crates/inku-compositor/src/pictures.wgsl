@@ -15,10 +15,10 @@ struct Wall {
 
 struct Inst {
     rect: vec4<f32>,   // x, y, w, h (wall pixels)
-    colour: vec4<f32>, // a frame's colour (premultiplied)
+    colour: vec4<f32>, // a frame's colour (premultiplied); of a picture what lies over it, and how much of that
     uv: vec4<f32>,     // where the picture lies in its slot: from (x, y), as far as (z, w) (less than 0: mirrored)
     p: vec4<f32>,      // slot; opacity; how much of the picture shows over the blank; a frame's width (0: a picture)
-    q: vec4<f32>,      // corner radius; 1: it does not fade at the top and the bottom
+    q: vec4<f32>,      // corner radius; 1: it does not fade at the top and the bottom; how grey a picture is; 1: a tick, not a frame
 };
 
 @group(0) @binding(0) var<uniform> wall: Wall;
@@ -50,6 +50,12 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
     return out;
 }
 
+// How far a point is from the line between two others.
+fn off_line(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
+    let along = b - a;
+    return length(p - a - along * clamp(dot(p - a, along) / dot(along, along), 0.0, 1.0));
+}
+
 @fragment
 fn fs(in: VOut) -> @location(0) vec4<f32> {
     let i = insts[in.index];
@@ -67,6 +73,12 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
     let d = abs(in.at - i.rect.xy - half) - half + r;
     let far = length(max(d, vec2<f32>(0.0))) + min(max(d.x, d.y), 0.0) - r;
     let cover = clamp(0.5 - far * wall.px, 0.0, 1.0) * fade;
+    if i.q.w > 0.0 {
+        let p = (in.at - i.rect.xy) / i.rect.zw;
+        let bend = vec2<f32>(0.43, 0.66);
+        let off = min(off_line(p, vec2<f32>(0.28, 0.51), bend), off_line(p, bend, vec2<f32>(0.72, 0.36))) * i.rect.z;
+        return i.colour * (fade * clamp(0.5 - (off - i.p.w * 0.5) * wall.px, 0.0, 1.0));
+    }
     if i.p.w > 0.0 {
         return i.colour * (cover * clamp(0.5 + (far + i.p.w) * wall.px, 0.0, 1.0));
     }
@@ -88,5 +100,8 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
             + textureSampleGrad(atlas, samp, clamp(uv - dx * 0.375 + dy * 0.125, first + inset, last), slot, dx * 0.5, dy * 0.5);
         c = mix(c, vec4<f32>(sum.rgb * 0.25, 1.0), i.p.z);
     }
+    // (The weights of the value view, `inku_core::looking::value_matrix`.)
+    c = vec4<f32>(mix(c.rgb, vec3<f32>(dot(c.rgb, vec3<f32>(0.299, 0.587, 0.114))), i.q.z), c.a);
+    c = vec4<f32>(mix(c.rgb, i.colour.rgb * c.a, i.colour.a), c.a);
     return c * (cover * i.p.y);
 }

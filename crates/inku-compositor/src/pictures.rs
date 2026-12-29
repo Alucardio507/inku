@@ -99,6 +99,9 @@ pub struct PictureDraw<'a> {
     /// How much of it shows over the blank place (0..1).
     pub shown: f32,
     pub opacity: f32,
+    /// How much of its colour is gone (0..1), and what lies over it then: a colour, and how much of that.
+    pub grey: f32,
+    pub veil: [f32; 4],
 }
 
 /// What one frame of the wall looks like.
@@ -131,6 +134,8 @@ pub struct PictureMark {
     pub colour: [f32; 4],
     /// It fades with the pictures at the top and the bottom.
     pub fades: bool,
+    /// Not a frame but a tick, its lines as wide as `line`.
+    pub tick: bool,
 }
 
 /// The last frame: what it was drawn from, and its texture.
@@ -380,7 +385,7 @@ impl Pictures {
             let (y, h) = if f.mirror.1 { (y + h, -h) } else { (y, h) };
             let shown = if p.slot.is_some() { p.shown } else { 0.0 };
             let at = insts.len() as u32;
-            insts.push(PictureInst { rect: p.rect, colour: [0.0; 4], uv: [x, y, w, h], p: [p.slot.map_or(0.0, |s| s.at.2 as f32), p.opacity, shown, 0.0], q: [f.round, 0.0, 0.0, 0.0] });
+            insts.push(PictureInst { rect: p.rect, colour: p.veil, uv: [x, y, w, h], p: [p.slot.map_or(0.0, |s| s.at.2 as f32), p.opacity, shown, 0.0], q: [f.round, 0.0, p.grey, 0.0] });
             match draws.last_mut() {
                 Some((page, range)) if *page == page_of(p) => range.end = at + 1,
                 _ => draws.push((page_of(p), at..at + 1)),
@@ -388,7 +393,7 @@ impl Pictures {
         }
         for m in &f.marks {
             let at = insts.len() as u32;
-            insts.push(PictureInst { rect: m.rect, colour: m.colour, uv: [0.0, 0.0, 1.0, 1.0], p: [0.0, 1.0, 0.0, m.line], q: [m.round, if m.fades { 0.0 } else { 1.0 }, 0.0, 0.0] });
+            insts.push(PictureInst { rect: m.rect, colour: m.colour, uv: [0.0, 0.0, 1.0, 1.0], p: [0.0, 1.0, 0.0, m.line], q: [m.round, if m.fades { 0.0 } else { 1.0 }, 0.0, if m.tick { 1.0 } else { 0.0 }] });
             draws.push((None, at..at + 1));
         }
         let key = (width, height, uniform, self.slots.borrow().handed_out);
@@ -498,7 +503,7 @@ mod tests {
         let Some((_canvas, _guard)) = crate::testing::test_canvas() else { return };
         let mut wall = Pictures::try_new().unwrap();
         let (large, small) = (put(&mut wall, &halves(300, 150)), put(&mut wall, &halves(40, 20)));
-        let draw = |wall: &mut Pictures, mirror: bool, zoom: f32, sight: (f32, f32), fades: (f32, f32)| {
+        let draw_grey = |wall: &mut Pictures, mirror: bool, zoom: f32, sight: (f32, f32), fades: (f32, f32), grey: f32| {
             let frame = PictureFrame {
                 size: (200.0, 100.0),
                 scale: 1.0,
@@ -509,13 +514,14 @@ mod tests {
                 mirror: (mirror, false),
                 blank: [0.0, 0.5, 0.0, 0.5],
                 pictures: vec![
-                    PictureDraw { rect: [0.0, 0.0, 100.0, 50.0], slot: Some(&large), part: [1.0; 2], shown: 1.0, opacity: 1.0 },
-                    PictureDraw { rect: [100.0, 0.0, 100.0, 50.0], slot: Some(&small), part: [1.0; 2], shown: 1.0, opacity: 0.5 },
-                    PictureDraw { rect: [0.0, 50.0, 100.0, 50.0], slot: None, part: [1.0; 2], shown: 1.0, opacity: 1.0 },
+                    PictureDraw { rect: [0.0, 0.0, 100.0, 50.0], slot: Some(&large), part: [1.0; 2], shown: 1.0, opacity: 1.0, grey: 0.0, veil: [0.0; 4] },
+                    PictureDraw { rect: [100.0, 0.0, 100.0, 50.0], slot: Some(&small), part: [1.0; 2], shown: 1.0, opacity: 0.5, grey, veil: [0.0; 4] },
+                    PictureDraw { rect: [0.0, 50.0, 100.0, 50.0], slot: None, part: [1.0; 2], shown: 1.0, opacity: 1.0, grey: 0.0, veil: [0.0, 0.0, 1.0, 0.5] },
                 ],
                 marks: vec![
-                    PictureMark { rect: [100.0, 50.0, 100.0, 50.0], line: 3.0, round: 6.0, colour: [1.0; 4], fades: true },
-                    PictureMark { rect: [190.0, 60.0, 6.0, 30.0], line: 6.0, round: 3.0, colour: [1.0; 4], fades: false },
+                    PictureMark { rect: [100.0, 50.0, 100.0, 50.0], line: 3.0, round: 6.0, colour: [1.0; 4], fades: true, tick: false },
+                    PictureMark { rect: [190.0, 60.0, 6.0, 30.0], line: 6.0, round: 3.0, colour: [1.0; 4], fades: false, tick: false },
+                    PictureMark { rect: [10.0, 55.0, 40.0, 40.0], line: 4.0, round: 0.0, colour: [1.0; 4], fades: true, tick: true },
                 ],
             };
             let texture = wall.render(&frame).unwrap();
@@ -523,6 +529,7 @@ mod tests {
             let pixels = wall.read_newest();
             (texture, move |x: usize, y: usize| <[u8; 4]>::try_from(&pixels[(y * 200 + x) * 4..][..4]).unwrap())
         };
+        let draw = |wall: &mut Pictures, mirror: bool, zoom: f32, sight: (f32, f32), fades: (f32, f32)| draw_grey(wall, mirror, zoom, sight, fades, 0.0);
         let all = (0.0, 100.0);
         let (red, blue, clear) = ([255, 0, 0, 255], [0, 0, 255, 255], [0; 4]);
         let near = |a: [u8; 4], b: [u8; 4]| assert!(a.iter().zip(b).all(|(a, b)| a.abs_diff(b) < 3), "{a:?} is not {b:?}");
@@ -533,9 +540,11 @@ mod tests {
         near(at(20, 49), red);
         near(at(0, 0), clear); // (a round corner)
         near(at(120, 25), [128, 0, 0, 128]);
-        near(at(50, 75), [0, 128, 0, 128]);
+        near(at(80, 75), [0, 64, 64, 128]); // (half blue, and no less see-through)
         near(at(150, 51), [255; 4]);
         near(at(150, 75), clear);
+        near(at(27, 81), [255; 4]); // (the tick, at its lowest)
+        near(at(27, 65), [0, 64, 64, 128]); // (and nothing above that)
         assert_eq!(draw(&mut wall, false, 1.0, all, (0.0, 0.0)).0, first, "nothing changed: the same texture");
         let (_, at) = draw(&mut wall, true, 1.0, (10.0, 100.0), (0.0, 0.0));
         near(at(20, 25), blue);
@@ -549,6 +558,9 @@ mod tests {
         let (_, at) = draw(&mut wall, false, 0.1, all, (0.0, 0.0));
         near(at(2, 2), red);
         near(at(7, 2), blue);
+        let (_, at) = draw_grey(&mut wall, false, 1.0, all, (0.0, 0.0), 1.0);
+        near(at(120, 25), [38, 38, 38, 128]); // (red, without its colour)
+        near(at(20, 25), red);
         drop((large, small));
         wall.release_empty_pages();
         assert!(wall.pages.iter().flatten().all(Option::is_none));

@@ -30,6 +30,7 @@ const M: u32 = 50;
 const D: u32 = 32;
 const Z: u32 = 44;
 const L: u32 = 38;
+const B: u32 = 48;
 /// Exit code of the shell part: nothing here to show a window on.
 const NO_SCREEN: i32 = 77;
 
@@ -352,7 +353,11 @@ impl Trial {
             a_drag_moves_the_picture
             shift_rolls_with_the_left_button_and_moves_with_the_middle_one
             mirror_and_values
-            drawn_renames_hides_and_is_undone
+            drawn_renames_greys_and_is_undone
+            the_list_is_calm_and_lights_up_under_the_pointer
+            the_check_stays_on_the_picture
+            the_background_lives_and_rests
+            the_buttons_in_the_title_bar_do_what_the_keys_do
             a_new_file_comes_into_the_list
         }
     }
@@ -878,19 +883,115 @@ impl Trial {
         self.expect(held && gone, "M shows the values for as long as it is held", (held, gone));
     }
 
-    async fn drawn_renames_hides_and_is_undone(&mut self) {
+    async fn drawn_renames_greys_and_is_undone(&mut self) {
         let (name, count) = (self.chosen(), self.app.wall.len());
         let (plain, drawn) = (self.folder.join(&name), self.folder.join(name.replace(".png", "_drawn.png")));
         self.key(D, 0).await;
-        let hidden = self.until(|t| t.app.wall.len() == count - 1).await;
-        self.expect(hidden && drawn.exists() && !plain.exists(), "its file is called _drawn, and it is not in the list", (hidden, drawn.exists(), plain.exists()));
+        let marked = self.until(|t| t.app.wall.chosen().is_some_and(|e| e.is_drawn())).await;
+        self.still().await;
+        self.expect(marked && drawn.exists() && !plain.exists(), "its file is called _drawn, and it is still the chosen one", (self.chosen(), drawn.exists(), plain.exists()));
+        let (at, seen) = (self.app.wall.at().unwrap(), self.wall().opacity);
+        let others = self.some_picture();
+        self.expect(self.app.wall.len() == count && seen[at] < seen[others] - 0.1, "it stays in the list, fainter than the others", (count, seen[at], seen[others]));
+        let says = self.app.count.label();
+        self.expect(says == format!("1 of {count} drawn"), "the title bar counts it", says);
         self.key(D, CTRL).await;
-        let shown = self.app.wall.len();
+        let left = self.app.wall.len();
         self.key(D, CTRL).await;
-        self.expect(shown == count, "Ctrl+D shows it", (shown, count));
+        self.expect(left == count - 1 && self.app.wall.len() == count, "Ctrl+D leaves it out, and once more brings it back", (left, count));
         self.key(Z, CTRL).await;
-        let back = self.until(|t| t.app.wall.len() == count).await;
+        let back = self.until(|t| t.app.count.label().starts_with("0 of")).await;
         self.expect(back && plain.exists() && !drawn.exists(), "Ctrl+Z gives it its name back", (back, plain.exists(), drawn.exists()));
+    }
+
+    async fn the_list_is_calm_and_lights_up_under_the_pointer(&mut self) {
+        self.around().await;
+        let calm = self.wall().opacity;
+        let (at, other) = (self.some_picture(), self.app.wall.at().unwrap());
+        self.expect(calm[at] < 0.9 && calm[other] < 0.9, "the list is darker than the picture shown", (calm[at], calm[other]));
+        self.go(self.on_picture(at)).await;
+        self.still().await;
+        let lit = self.wall().opacity;
+        self.expect(lit[at] == 1.0 && lit.iter().filter(|o| **o > 0.9).count() == 1, "the one under the pointer lights up, alone", lit[at]);
+        self.go(self.on_view(0.5, 0.5)).await;
+        self.still().await;
+        self.expect(self.wall().opacity[at] == calm[at], "and is calm again after it", self.wall().opacity[at]);
+    }
+
+    async fn the_background_lives_and_rests(&mut self) {
+        let ground = || inku_ui::theme::now().ground;
+        let there = self.until(|t| t.app.view.backdrop().is_some()).await;
+        self.expect(there, "it is behind the canvas", there);
+        let was = self.app.view.backdrop();
+        let moves = self.until(|t| t.app.view.backdrop() != was).await;
+        self.expect(moves && !self.view().moving, "it moves while nothing else does", self.view());
+        wait(300).await;
+        let living = ground();
+        self.key(B, 0).await;
+        wait(60).await;
+        let (off, plain) = (self.app.view.backdrop().is_none(), ground());
+        self.expect(off && plain != living, "B takes it away, and its colours", (off, plain, living));
+        self.key(B, 0).await;
+        let back = self.until(|t| t.app.view.backdrop().is_some() && ground() != plain).await;
+        self.expect(back, "and brings both back", back);
+        // (Another window beside it, with the focus and the pointer.)
+        let other = gtk::Window::builder().title("other").build();
+        other.present();
+        self.until(|t| !t.app.window.is_active() && t.app.window.width() < SIZE.0 as i32).await;
+        self.go((SIZE.0 as f64 * 0.75, SIZE.1 as f64 * 0.5)).await;
+        self.still().await; // (the list has come to its places in the narrower window)
+        wait(400).await;
+        let (left, rests) = (!self.app.window.is_active(), self.app.view.backdrop());
+        wait(1300).await; // (longer than the once a second it is looked after)
+        self.expect(left && rests.is_some() && self.app.view.backdrop() == rests, "it rests while the user is in another window", left);
+        other.destroy();
+        let again = self.until(|t| t.app.view.backdrop() != rests).await;
+        self.expect(again, "and goes on when they are back", again);
+        self.until(|t| t.app.window.width() == SIZE.0 as i32).await;
+        self.still().await;
+    }
+
+    /// The middle of a widget, in the window.
+    fn middle_of(&self, widget: &impl IsA<gtk::Widget>) -> (f64, f64) {
+        self.in_window(widget, (widget.width() as f64 * 0.5, widget.height() as f64 * 0.5))
+    }
+
+    async fn the_check_stays_on_the_picture(&mut self) {
+        self.around().await;
+        let check = self.app.drawn.clone();
+        let [_, top, right, _] = self.app.view.edges();
+        let (corner, at) = (self.in_window(&self.app.wall, (right as f64, top as f64)), self.middle_of(&check));
+        self.expect((corner.0 - at.0).abs() < 3.0 && (corner.1 - at.1).abs() < 3.0, "it is on the corner", (corner, at));
+        let was = self.chosen();
+        self.click(at).await;
+        let marked = self.until(|t| t.app.wall.chosen().is_some_and(|e| e.is_drawn())).await;
+        self.expect(marked && check.is_active(), "a click on it marks the picture, and chooses no other", (was, self.chosen()));
+        self.go(self.on_view(0.5, 0.5)).await;
+        self.key(Z, CTRL).await;
+        self.until(|t| t.app.wall.chosen().is_some_and(|e| !e.is_drawn())).await;
+        self.wheel(-6).await;
+        self.still().await;
+        let (at, wide) = (self.middle_of(&check), self.app.view.width() as f64);
+        self.expect(at.0 < wide - 15.0 && at.0 > wide * 0.8 && at.1 > 34.0, "with the corner out of the window it stays in it", at);
+    }
+
+    async fn the_buttons_in_the_title_bar_do_what_the_keys_do(&mut self) {
+        let app = self.app.clone();
+        self.click(self.middle_of(&app.values)).await;
+        let on = self.until(|t| t.view().values == 1.0).await;
+        self.click(self.middle_of(&app.values)).await;
+        let off = self.until(|t| t.view().values == 0.0).await;
+        self.expect(on && off, "the values, and the colours again", (on, off));
+        self.click(self.middle_of(&app.mirror)).await;
+        let on = self.view().mirrored;
+        self.key(H, 0).await;
+        self.expect(on && !self.view().mirrored && !app.mirror.is_active(), "mirrored; H takes it back, and the button shows it", (on, app.mirror.is_active()));
+        self.click(self.middle_of(&app.around)).await;
+        let around = app.view.is_around();
+        self.click(self.middle_of(&app.under)).await;
+        self.expect(around && !app.view.is_around(), "the list around the picture, and under it", (around, app.view.is_around()));
+        self.key(L, 0).await;
+        self.expect(app.around.is_active(), "L is seen in them", ());
     }
 
     async fn a_new_file_comes_into_the_list(&mut self) {

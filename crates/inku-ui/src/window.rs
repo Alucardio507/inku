@@ -22,8 +22,8 @@ pub fn refresh_hz(window: &gtk::ApplicationWindow) -> Option<f64> {
 /// The strip along the top edge, as tall as a title bar would be: it gives dragging, double-click to
 /// maximise and the window menu exactly where a title bar would have them. In it: `title`, centred and
 /// without a background, and the minimise / maximise / close buttons (which follow the desktop's button
-/// layout) at the right. `start` goes at the left.
-pub fn title_bar(title: &gtk::Label, start: Option<&gtk::Widget>) -> gtk::WindowHandle {
+/// layout) at the right. `start` goes at the left, `end` before those buttons.
+pub fn title_bar(title: &gtk::Label, start: Option<&gtk::Widget>, end: Option<&gtk::Widget>) -> gtk::WindowHandle {
     title.add_css_class("ink-wintitle");
     // Long names and status text must never push the system window buttons off-screen.
     // Ellipsize the in-window copy; the full title remains available in the task switcher/title.
@@ -40,7 +40,12 @@ pub fn title_bar(title: &gtk::Label, start: Option<&gtk::Widget>) -> gtk::Window
     strip.set_hexpand(true);
     strip.set_start_widget(start.map(|s| Kept::new(s, Duration::ZERO)).as_ref());
     strip.set_center_widget(Some(&Kept::new(title, READABLE)));
-    strip.set_end_widget(Some(&Kept::new(&controls, Duration::ZERO)));
+    let right = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    if let Some(end) = end {
+        right.append(&Kept::new(end, Duration::ZERO));
+    }
+    right.append(&Kept::new(&controls, Duration::ZERO));
+    strip.set_end_widget(Some(&right));
     let handle = gtk::WindowHandle::new();
     handle.add_css_class("ink-winbar");
     handle.set_child(Some(&strip));

@@ -1,4 +1,5 @@
-//! The window: the canvas with the picture and the folder's others around or under it (`view`), the Drawn check over it.
+//! The window: the canvas with the picture and the folder's others around or under it (`view`), the Drawn check on its corner, and in the
+//! title bar the folder, how much of it is drawn, the picture's name, and how it is looked at.
 //! What things are called is said in the title bar, never in a tooltip: that would cover a picture.
 
 use crate::folder::{self, Entry};
@@ -8,9 +9,13 @@ use gtk4 as gtk;
 use gtk::{gdk, gio, glib, prelude::*};
 use inku_doc::LayerStack;
 use inku_settings as settings;
+use inku_ui::icon::{self, Icon};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+
+/// In a window narrower than this the title bar has room for less.
+const NARROW: i32 = 760;
 
 #[cfg(test)]
 #[path = "trial.rs"]
@@ -27,8 +32,19 @@ struct App {
     hint: RefCell<Option<String>>,
     /// The chosen picture is marked as drawn.
     drawn: gtk::ToggleButton,
-    /// Show the drawn ones too.
-    show_drawn: gtk::ToggleButton,
+    /// The folder's name.
+    called: gtk::Label,
+    /// How many are drawn, in words and as a bar; pressed, those are left out of the list.
+    hide_drawn: gtk::ToggleButton,
+    count: gtk::Label,
+    progress: gtk::ProgressBar,
+    /// The living background (not there where inku has none).
+    living: gtk::ToggleButton,
+    /// How the pictures are looked at: only the values, mirrored, the list around the picture or under it.
+    values: gtk::ToggleButton,
+    mirror: gtk::ToggleButton,
+    around: gtk::ToggleButton,
+    under: gtk::ToggleButton,
     /// Every picture of the folder, the drawn ones too.
     all: RefCell<Vec<Entry>>,
     /// The marks set and taken off in this folder, as the pictures are called now; the last can be undone.
@@ -65,15 +81,37 @@ fn build_app(app: &gtk::Application, folder: Option<PathBuf>) -> Rc<App> {
     let picture = gtk::Overlay::builder().child(&view).build();
     picture.add_overlay(&message);
 
-    let drawn = gtk::ToggleButton::builder().icon_name("object-select-symbolic").focus_on_click(false).halign(gtk::Align::End).valign(gtk::Align::Start).css_classes(["drawn"]).build();
-    picture.add_overlay(&drawn);
-    let open = gtk::Button::builder().label("Open folder").focus_on_click(false).build();
-    let show_drawn = gtk::ToggleButton::builder().focus_on_click(false).visible(false).build();
-    let start = gtk::Box::builder().spacing(6).valign(gtk::Align::Center).build();
-    start.append(&open);
-    start.append(&show_drawn);
+    let drawn = gtk::ToggleButton::builder().icon_name("object-select-symbolic").focus_on_click(false).css_classes(["drawn"]).build();
+    view.set_badge(&drawn);
+    let row = |children: [&gtk::Widget; 2]| {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        children.into_iter().for_each(|c| row.append(c));
+        row
+    };
+    let called = gtk::Label::builder().label("Open folder").ellipsize(gtk::pango::EllipsizeMode::End).max_width_chars(28).build();
+    let open = gtk::Button::builder().child(&row([Icon::new(icon::FOLDER).upcast_ref(), called.upcast_ref()])).focus_on_click(false).css_classes(["tool", "folder"]).build();
+    let (count, progress) = (gtk::Label::new(None), gtk::ProgressBar::builder().valign(gtk::Align::Center).build());
+    let hide_drawn = gtk::ToggleButton::builder().child(&row([progress.upcast_ref(), count.upcast_ref()])).focus_on_click(false).visible(false).css_classes(["tool"]).build();
+    let start = row([open.upcast_ref(), hide_drawn.upcast_ref()]);
+    let tool = |shape| gtk::ToggleButton::builder().child(&Icon::new(shape)).focus_on_click(false).css_classes(["tool"]).build();
+    let living = tool(icon::LIVING);
+    living.set_visible(settings::living_backdrop());
+    let (values, mirror, around, under) = (tool(icon::VALUES), tool(icon::MIRROR), tool(icon::AROUND), tool(icon::UNDER));
+    around.set_group(Some(&under));
+    under.set_active(true);
+    let end = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    end.append(&living);
+    end.append(&values);
+    end.append(&mirror);
+    around.set_margin_start(10);
+    end.append(&around);
+    end.append(&under);
+    for side in [&start, &end] {
+        side.set_valign(gtk::Align::Center);
+    }
     let title = gtk::Label::new(None);
-    let title_bar = inku_ui::window::title_bar(&title, Some(start.upcast_ref()));
+    let title_bar = inku_ui::window::title_bar(&title, Some(start.upcast_ref()), Some(end.upcast_ref()));
+    title.set_ellipsize(gtk::pango::EllipsizeMode::Middle); // (a long name is cut, not what comes after it)
     picture.add_overlay(&title_bar);
 
     let wall = view.wall().clone();
@@ -88,7 +126,15 @@ fn build_app(app: &gtk::Application, folder: Option<PathBuf>) -> Rc<App> {
         title,
         hint: RefCell::default(),
         drawn,
-        show_drawn,
+        called,
+        hide_drawn,
+        count,
+        progress,
+        living,
+        values,
+        mirror,
+        around,
+        under,
         all: RefCell::default(),
         marks: RefCell::default(),
         marking: Cell::default(),
@@ -101,6 +147,7 @@ fn build_app(app: &gtk::Application, folder: Option<PathBuf>) -> Rc<App> {
     });
     app.view.connect_view(glib::clone!(#[weak] app, move || {
         app.show_title();
+        app.show_tools();
         app.message.set_margin_bottom(app.view.below()); // (in the picture's place)
     }));
     glib::timeout_add_seconds_local(1, glib::clone!(#[weak(rename_to = view)] app.view, #[upgrade_or] glib::ControlFlow::Break, move || {
@@ -108,7 +155,17 @@ fn build_app(app: &gtk::Application, folder: Option<PathBuf>) -> Rc<App> {
         glib::ControlFlow::Continue
     }));
     app.view.connect_hover(glib::clone!(#[weak] app, move |name| app.say_what(name)));
-    for (widget, what) in [(open.upcast_ref::<gtk::Widget>(), "Open a folder  ·  Ctrl+O"), (app.show_drawn.upcast_ref(), "Show the drawn ones too  ·  Ctrl+D"), (app.drawn.upcast_ref(), "Drawn, or not  ·  D")] {
+    let said = [
+        (open.upcast_ref::<gtk::Widget>(), "Open a folder  ·  Ctrl+O"),
+        (app.hide_drawn.upcast_ref(), "Leave out the drawn ones, or not  ·  Ctrl+D"),
+        (app.drawn.upcast_ref(), "Drawn, or not  ·  D"),
+        (app.living.upcast_ref(), "The living background  ·  B"),
+        (app.values.upcast_ref(), "Only the values  ·  hold M"),
+        (app.mirror.upcast_ref(), "Mirror  ·  H"),
+        (app.around.upcast_ref(), "The others around the picture  ·  L"),
+        (app.under.upcast_ref(), "The others under the picture  ·  L"),
+    ];
+    for (widget, what) in said {
         let hover = gtk::EventControllerMotion::new();
         hover.connect_enter(glib::clone!(#[weak] app, move |_, _, _| app.say_what(Some(what.into()))));
         hover.connect_leave(glib::clone!(#[weak] app, move |_| app.say_what(None)));
@@ -123,7 +180,24 @@ fn build_app(app: &gtk::Application, folder: Option<PathBuf>) -> Rc<App> {
             app.mark();
         }
     }));
-    app.show_drawn.connect_toggled(glib::clone!(#[weak] app, move |_| app.fill(None)));
+    app.hide_drawn.connect_toggled(glib::clone!(#[weak] app, move |_| app.fill(None)));
+    app.living.connect_toggled(glib::clone!(#[weak] app, move |b| {
+        settings::set_references_backdrop(b.is_active());
+        app.view.set_living(b.is_active());
+    }));
+    app.living.set_active(settings::living_backdrop() && settings::references_backdrop());
+    // (As with the check: `show_tools` sets them to how it is.)
+    app.values.connect_toggled(glib::clone!(#[weak] app, move |_| app.hold_values(false)));
+    app.mirror.connect_toggled(glib::clone!(#[weak] app, move |b| {
+        if b.is_active() != app.view.mirrored() {
+            app.view.flip(true);
+        }
+    }));
+    app.around.connect_toggled(glib::clone!(#[weak] app, move |b| {
+        if b.is_active() != app.view.is_around() {
+            app.put_around(b.is_active());
+        }
+    }));
     app.wall.connect_chosen(glib::clone!(#[weak] app, move || app.show_chosen()));
     app.listen_to_keys();
     match folder.or_else(|| settings::references_folder().filter(|f| f.is_dir())) {
@@ -144,13 +218,13 @@ impl App {
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         // (One press = one mirror, one mark, one change of fullscreen, however long.)
-        let [h_held, d_held, l_held, f11_held] = [(); 4].map(|_| Rc::new(Cell::new(false)));
-        keys.connect_key_pressed(glib::clone!(#[weak(rename_to = app)] self, #[strong] h_held, #[strong] d_held, #[strong] l_held, #[strong] f11_held, #[upgrade_or] glib::Propagation::Proceed, move |_, key, _, mods| {
+        let [b_held, h_held, d_held, l_held, f11_held] = [(); 5].map(|_| Rc::new(Cell::new(false)));
+        keys.connect_key_pressed(glib::clone!(#[weak(rename_to = app)] self, #[strong] b_held, #[strong] h_held, #[strong] d_held, #[strong] l_held, #[strong] f11_held, #[upgrade_or] glib::Propagation::Proceed, move |_, key, _, mods| {
             let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
             match key.to_lower() {
                 gdk::Key::o if ctrl => app.ask_folder(),
                 gdk::Key::z if ctrl => app.undo_mark(),
-                gdk::Key::d if ctrl && app.show_drawn.is_visible() => app.show_drawn.set_active(!app.show_drawn.is_active()),
+                gdk::Key::d if ctrl && app.hide_drawn.is_sensitive() => app.hide_drawn.set_active(!app.hide_drawn.is_active()),
                 gdk::Key::F11 => {
                     if !f11_held.replace(true) {
                         inku_ui::window::toggle_fullscreen(&app.window);
@@ -168,13 +242,16 @@ impl App {
                 gdk::Key::Home => app.view.reset(),
                 gdk::Key::l => {
                     if !l_held.replace(true) {
-                        inku_diag::actions::did("put the list around or under the picture");
-                        if !app.view.set_around(!app.view.around()) {
-                            app.view.notice("The window is too narrow for the list around the picture");
-                        }
+                        app.put_around(!app.view.is_around());
                     }
                 }
-                gdk::Key::m => app.view.set_values(true),
+                gdk::Key::b if app.living.is_visible() => {
+                    if !b_held.replace(true) {
+                        inku_diag::actions::did("switch the living background on or off");
+                        app.living.set_active(!app.living.is_active());
+                    }
+                }
+                gdk::Key::m => app.hold_values(true),
                 gdk::Key::h => {
                     if !h_held.replace(true) {
                         app.view.flip(!mods.contains(gdk::ModifierType::SHIFT_MASK));
@@ -185,8 +262,9 @@ impl App {
             }
             glib::Propagation::Stop
         }));
-        keys.connect_key_released(glib::clone!(#[weak(rename_to = app)] self, #[strong] h_held, #[strong] d_held, #[strong] l_held, #[strong] f11_held, move |_, key, _, _| match key.to_lower() {
-            gdk::Key::m => app.view.set_values(false),
+        keys.connect_key_released(glib::clone!(#[weak(rename_to = app)] self, #[strong] b_held, #[strong] h_held, #[strong] d_held, #[strong] l_held, #[strong] f11_held, move |_, key, _, _| match key.to_lower() {
+            gdk::Key::m => app.hold_values(false),
+            gdk::Key::b => b_held.set(false),
             gdk::Key::h => h_held.set(false),
             gdk::Key::d => d_held.set(false),
             gdk::Key::l => l_held.set(false),
@@ -196,12 +274,26 @@ impl App {
         self.window.add_controller(keys);
         // A key let go in another window never reaches this one.
         self.window.connect_is_active_notify(glib::clone!(#[weak(rename_to = app)] self, move |_| {
-            app.view.set_values(false);
+            app.hold_values(false);
+            app.view.live_on();
+            b_held.set(false);
             h_held.set(false);
             d_held.set(false);
             l_held.set(false);
             f11_held.set(false);
         }));
+    }
+
+    fn put_around(&self, around: bool) {
+        inku_diag::actions::did("put the list around or under the picture");
+        if !self.view.set_around(around) {
+            self.view.notice("The window is too narrow for the list around the picture");
+        }
+    }
+
+    /// M is held, or not: only the values are seen, also while their button is pressed.
+    fn hold_values(&self, held: bool) {
+        self.view.set_values(held || self.values.is_active());
     }
 
     fn ask_folder(self: &Rc<Self>) {
@@ -221,11 +313,12 @@ impl App {
         inku_diag::actions::did("open a folder of references");
         *self.monitor.borrow_mut() = folder::watch(&folder, glib::clone!(#[weak(rename_to = app)] self, move || app.list()));
         settings::set_references_folder(std::path::absolute(&folder).ok().as_deref());
+        self.called.set_label(&folder.canonicalize().ok().as_deref().unwrap_or(&folder).file_name().map_or("/".into(), |n| n.to_string_lossy()));
         *self.folder.borrow_mut() = Some(folder);
         self.listed.set(false);
         self.marks.borrow_mut().clear();
         self.all.borrow_mut().clear();
-        self.show_drawn.set_active(false);
+        self.hide_drawn.set_active(false);
         self.fill(None);
         self.list();
     }
@@ -253,14 +346,16 @@ impl App {
 
     /// Put the pictures to show on the wall: all, or those not drawn yet.
     fn fill(self: &Rc<Self>, choose: Option<&Path>) {
-        let drawn = self.all.borrow().iter().filter(|e| e.is_drawn()).count();
-        self.show_drawn.set_label(&format!("Show drawn ({drawn})"));
-        self.show_drawn.set_visible(drawn > 0);
+        let (drawn, all) = (self.all.borrow().iter().filter(|e| e.is_drawn()).count(), self.all.borrow().len());
         if drawn == 0 {
-            self.show_drawn.set_active(false); // (not left on out of sight)
+            self.hide_drawn.set_active(false); // (not left on with nothing to say so)
         }
-        let too = self.show_drawn.is_active();
-        let shown = self.all.borrow().iter().filter(|e| too || !e.is_drawn()).cloned().collect();
+        let hide = self.hide_drawn.is_active();
+        self.count.set_label(&format!("{drawn} of {all} drawn{}", if hide { ", left out" } else { "" }));
+        self.progress.set_fraction(drawn as f64 / all.max(1) as f64);
+        self.hide_drawn.set_visible(all > 0);
+        self.hide_drawn.set_sensitive(drawn > 0);
+        let shown = self.all.borrow().iter().filter(|e| !(hide && e.is_drawn())).cloned().collect();
         self.wall.set(shown, choose);
         self.show_chosen();
     }
@@ -315,7 +410,7 @@ impl App {
                 (false, false) => "Not drawn  ·  Ctrl+Z to undo",
             });
             app.wall.renamed(&entry, &now);
-            // (Hidden now, the next one is chosen in its place.)
+            // (If it is left out now, the next one is chosen in its place.)
             app.fill(Some(&now.path));
             if !undo {
                 app.marks.borrow_mut().push(now);
@@ -402,18 +497,24 @@ impl App {
         self.show_title();
     }
 
-    /// The title: which of how many, how it is looked at, and last, where a long one may be cut, the name.
-    /// (The desktop is told only what rarely changes: a new window title goes through the compositor.)
+    /// The buttons in the title bar as things are, and as many of its words as there is room for.
+    fn show_tools(&self) {
+        self.mirror.set_active(self.view.mirrored());
+        if self.view.is_around() { &self.around } else { &self.under }.set_active(true);
+        let room = self.view.width() >= NARROW;
+        self.called.set_visible(room || self.folder.borrow().is_none());
+        self.progress.set_visible(room);
+    }
+
+    /// The title: the picture's name and how it is looked at.
+    /// (The desktop is told only what rarely changes, with which of how many it is: a new window title goes through the compositor.)
     fn show_title(&self) {
-        let (title, window_title) = match (self.wall.chosen(), self.wall.at()) {
-            (Some(entry), Some(at)) => {
-                let (at, name) = (format!("{} / {}", at + 1, self.wall.len()), entry.name());
-                let view = self.view.readout().map_or(String::new(), |v| format!(" · {v}"));
-                (format!("{at}{view} · {name}"), format!("{at} · {name}"))
-            }
-            _ => ("References".into(), "References".into()),
+        let (name, view, window_title) = match (self.wall.chosen(), self.wall.at()) {
+            (Some(entry), Some(at)) => (entry.title(), self.view.readout().unwrap_or_default(), format!("{} / {} · {}", at + 1, self.wall.len(), entry.name())),
+            _ => ("References".into(), String::new(), "References".into()),
         };
-        let title = self.hint.borrow().clone().unwrap_or(title);
+        let (name, view) = self.hint.borrow().clone().map_or((name, view), |hint| (hint, String::new()));
+        let title = if view.is_empty() { name } else { format!("{name}  ·  {view}") };
         if self.title.label() != title {
             self.title.set_label(&title);
         }

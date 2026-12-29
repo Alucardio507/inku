@@ -66,6 +66,8 @@ switches! {
     react_to_sound, set_react_to_sound = "app.react_to_sound", false;
     /// The background's colours while it moves to sound: the song's cover before the drawing (off: the other way round).
     cover_colours_first, set_cover_colours_first = "app.cover_colours_first", false;
+    /// The references window has the living background too, where inku has it.
+    references_backdrop, set_references_backdrop = "references.living_backdrop", true;
     show_version_in_title, set_show_version_in_title = "app.show_version_in_title", false;
 }
 

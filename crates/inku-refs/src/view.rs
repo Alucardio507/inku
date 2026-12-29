@@ -2,16 +2,18 @@
 //! the wall of the others (`wall`), which moves, zooms and rolls with it, and lies in the same place under any
 //! picture. The wheel over the wall scrolls that (as its bar does); elsewhere, or with Shift, it zooms, and with
 //! Ctrl+Shift it rolls around the pointer; a drag moves the canvas, with Ctrl zooms it, with Shift rolls it; H
-//! mirrors the pictures, each in its place; holding M shows only the values.
+//! mirrors the pictures, each in its place; holding M shows only the values. A button may sit on the picture's corner
+//! (`set_badge`). Behind it all is inku's living background (`inku_backdrop`), in the colours of the picture shown.
 
 use crate::bricks::Frame;
 use crate::wall::{Wall, EDGE, NOTCH};
 use gtk4 as gtk;
 use gtk::{gdk, glib, graphene, gsk, prelude::*, subclass::prelude::*};
+use inku_backdrop::{Backdrop, Placement};
 use inku_core::looking::{fit_zoom, pivot, readout, roll_wheel, zoom_wheel, Framing, HeldView, ViewDrag, FIT_MARGIN};
 use inku_core::view::{View, MAX_ZOOM};
 use inku_doc::LayerStack;
-use inku_render::scene::{guarded, valued, Scene, Shown};
+use inku_render::scene::{corner_radius, guarded, valued, Scene, Shown};
 use inku_ui::notice::{card, Notice};
 use inku_ui::theme;
 use inku_ui::window::TITLEBAR_HEIGHT;
@@ -63,6 +65,9 @@ pub type Picture = Rc<RefCell<LayerStack>>;
 pub struct State {
     picture: Option<Picture>,
     scene: Scene,
+    /// The living background, unless it is switched off; and what gives it its colours while there is no picture.
+    backdrop: Option<Backdrop>,
+    blank: LayerStack,
     /// The picture has been drawn whole since it came; until then the one before it, `last`, stays.
     drawn: bool,
     last: Option<gsk::RenderNode>,
@@ -294,6 +299,20 @@ impl State {
         ((x * w - half * k).clamp(0.0, w), (x * w + half * k).clamp(0.0, w))
     }
 
+    /// The middle of something this large that sits on the picture's upper right corner (rolled: on its edge, that way), or where
+    /// the window ends before that.
+    fn corner(&self, (w, h): (f64, f64)) -> (f64, f64) {
+        let ((cw, ch), (c, s)) = (self.size(), self.view.cos_sin());
+        let (right, up) = (cw * c.abs() + ch * s.abs(), cw * s.abs() + ch * c.abs());
+        // (That way in the picture's own axes: as far as its nearer edge.)
+        let (x, y) = (c * right - s * up, s * right + c * up);
+        let far = (cw / x.abs().max(1e-9)).min(ch / y.abs().max(1e-9)) * 0.5 * self.view.zoom;
+        let (mx, my) = self.view.to_screen(cw * 0.5, ch * 0.5);
+        let inside = |at: f64, from: f64, to: f64| at.min(to).max(from);
+        let (w, h) = (w * 0.5 + FIT_MARGIN, h * 0.5);
+        (inside(mx + right * far, w, self.window.0 as f64 - w), inside(my - up * far, TOP + h, self.window.1 as f64 - h - FIT_MARGIN))
+    }
+
     /// The side a point is at, if there is a picture that way: 0 left, 1 right.
     fn side(&self, x: f64) -> Option<usize> {
         let (from, to) = self.stage();
@@ -329,6 +348,39 @@ impl State {
         }
     }
 
+    /// Where the picture is, for the background's glow and all that comes from under it. `rings`: with the ring around it, as one.
+    fn placement(&self, rings: bool) -> Placement {
+        let (v, (cw, ch)) = (&self.view, self.size());
+        // (With the ring in the wall's pixels, which stay what they are with another picture.)
+        let ring = self.ring_now().filter(|_| rings).map(|ring| ring.bounds());
+        let (unit, (w, h)) = ring.map_or((1.0, (cw, ch)), |all| (self.rest().0, (all.w as f64, all.h as f64)));
+        let (o, x, y) = (v.to_canvas(0.0, 0.0), v.to_canvas(1.0, 0.0), v.to_canvas(0.0, 1.0));
+        let part = |a: f64| (a * unit) as f32;
+        let zoom = v.zoom / unit;
+        Placement {
+            size: (self.window.0 as f32, self.window.1 as f32),
+            scale: v.dpi,
+            to_canvas: ([part(x.0 - o.0), part(x.1 - o.1), part(y.0 - o.0), part(y.1 - o.1)], [part(o.0 - cw * 0.5) + w as f32 * 0.5, part(o.1 - ch * 0.5) + h as f32 * 0.5]),
+            zoom: zoom as f32,
+            canvas: (w as f32, h as f32),
+            radius: if ring.is_some() { crate::wall::ROUND * zoom as f32 } else { corner_radius(v, (cw, ch)) as f32 },
+            pointer: self.pointer.filter(|_| self.drag.is_none()).map(|(x, y)| (x as f32, y as f32)),
+            pressed: false,
+            presses: 0,
+        }
+    }
+
+    /// The living background's picture for the frame of this time.
+    fn draw_backdrop(&mut self, snap: &gtk::Snapshot, now: i64, rings: bool) {
+        let place = self.placement(rings);
+        let Some(backdrop) = &mut self.backdrop else { return };
+        let picture = self.picture.as_ref().map(|p| p.borrow());
+        backdrop.step(now, &place, self.drag.is_some(), picture.as_deref().unwrap_or(&self.blank));
+        valued(snap, self.values.level, || {
+            backdrop.append(snap, &graphene::Rect::new(0.0, 0.0, place.size.0, place.size.1));
+        });
+    }
+
     /// The picture as the camera sees it.
     fn draw(&mut self, snap: &gtk::Snapshot) {
         let Some(picture) = &self.picture else { return };
@@ -339,7 +391,7 @@ impl State {
             // nothing would not be seen on a dark window.)
             fill: (1.0, 1.0, 1.0),
             checker: 0.0,
-            behind: (theme::now().ground, None),
+            behind: (theme::now().ground, self.backdrop.as_ref().and_then(Backdrop::texture)),
             live: &[],
             floating: None,
         };
@@ -352,9 +404,13 @@ mod imp {
 
     pub struct PictureView {
         pub wall: Wall,
+        /// (`set_badge`)
+        pub badge: RefCell<Option<gtk::Widget>>,
         pub state: RefCell<State>,
         /// The frame clock is asked for frames (while something glides or fades).
         pub ticking: Cell<bool>,
+        /// And for the living background, which goes on.
+        pub living: Cell<bool>,
         pub on_side: RefCell<Option<Box<dyn Fn(isize)>>>,
         pub on_view: RefCell<Option<Box<dyn Fn()>>>,
         pub on_hover: RefCell<Option<Box<dyn Fn(Option<String>)>>>,
@@ -367,6 +423,8 @@ mod imp {
             let state = State {
                 picture: None,
                 scene: Scene::default(),
+                backdrop: None,
+                blank: LayerStack::new(1, 1),
                 drawn: false,
                 last: None,
                 stale: false,
@@ -386,7 +444,7 @@ mod imp {
                 beside: [false; 2],
                 arrows: Default::default(),
             };
-            PictureView { wall: Wall::default(), on_hover: RefCell::default(), hovered: RefCell::default(), state: RefCell::new(state), ticking: Cell::new(false), on_side: RefCell::default(), on_view: RefCell::default() }
+            PictureView { wall: Wall::default(), badge: RefCell::default(), on_hover: RefCell::default(), hovered: RefCell::default(), state: RefCell::new(state), ticking: Cell::new(false), living: Cell::new(false), on_side: RefCell::default(), on_view: RefCell::default() }
         }
     }
 
@@ -407,10 +465,14 @@ mod imp {
             self.wall.set_parent(&*obj);
             self.wall.connect_still(glib::clone!(#[weak] obj, move || obj.change(|_| {})));
             obj.listen();
+            theme::redraw_with(&*obj);
         }
 
         fn dispose(&self) {
             self.wall.unparent();
+            if let Some(badge) = self.badge.take() {
+                badge.unparent();
+            }
         }
     }
 
@@ -442,6 +504,12 @@ mod imp {
             let place = gsk::Transform::new().translate(&graphene::Point::new(x as f32, y as f32)).rotate(st.view.angle as f32).scale(k as f32, k as f32);
             // (As tall as any wall: what is not in the window is not drawn.)
             self.wall.allocate(st.page.0, 1 << 20, -1, Some(place));
+            if let Some(badge) = self.badge.borrow().as_ref().filter(|b| b.should_layout()) {
+                let (bw, bh) = (badge.measure(gtk::Orientation::Horizontal, -1).1, badge.measure(gtk::Orientation::Vertical, -1).1);
+                let (x, y) = st.corner((bw as f64, bh as f64));
+                let at = graphene::Point::new((x - bw as f64 * 0.5).round() as f32, (y - bh as f64 * 0.5).round() as f32);
+                badge.allocate(bw, bh, -1, Some(gsk::Transform::new().translate(&at)));
+            }
             self.wall.place(st.wall_seen(), (st.view.dpi * k) as f32, (st.view.flip_x, st.view.flip_y), st.values.level);
         }
 
@@ -455,6 +523,8 @@ mod imp {
             let ((x, y), k) = st.wall();
             let (c, s) = st.view.cos_sin();
             let wall = self.wall.picture(size, dpi as f32, |wx, wy| (x + (c * wx - s * wy) * k, y + (s * wx + c * wy) * k));
+            let time = self.obj().frame_clock().map_or_else(glib::monotonic_time, |c| inku_ui::pacing::frame_time(&c));
+            st.draw_backdrop(snap, time, self.wall.rings());
             let now = gtk::Snapshot::new();
             guarded(|| st.draw(&now));
             st.drawn |= st.scene.holes == 0;
@@ -462,6 +532,9 @@ mod imp {
                 st.last = now.to_node();
             }
             self.wall.drawn();
+            if let Some(backdrop) = &mut st.backdrop {
+                backdrop.flush(); // (last: if nothing above took it along)
+            }
             if let Some(node) = &st.last {
                 snap.append_node(node);
             }
@@ -471,6 +544,9 @@ mod imp {
             }
             self.obj().snapshot_child(&self.wall, snap); // (also when it is drawn already: GTK then hears of its next change)
             st.draw_arrows(snap);
+            if let Some(badge) = self.badge.borrow().as_ref() {
+                self.obj().snapshot_child(badge, snap);
+            }
             if st.notice.showing() {
                 st.notice.draw(snap, &self.obj().create_pango_layout(None), st.framing.size); // (over the picture)
             }
@@ -525,6 +601,28 @@ impl PictureView {
         self.imp().state.borrow().around
     }
 
+    /// Is it around it now?
+    pub fn is_around(&self) -> bool {
+        self.imp().state.borrow().ring().is_some()
+    }
+
+    /// The pictures are mirrored left-right.
+    pub fn mirrored(&self) -> bool {
+        self.imp().state.borrow().view.flip_x
+    }
+
+    /// This sits on the picture's upper right corner, wherever that goes.
+    pub fn set_badge(&self, badge: &impl IsA<gtk::Widget>) {
+        badge.set_parent(self);
+        self.imp().badge.replace(Some(badge.clone().upcast()));
+    }
+
+    /// This point of the canvas is on the badge: nothing under it is meant.
+    fn on_badge(&self, (x, y): (f64, f64)) -> bool {
+        let badge = self.imp().badge.borrow();
+        badge.as_ref().filter(|b| b.is_mapped()).and_then(|b| b.compute_bounds(self)).is_some_and(|b| b.contains_point(&graphene::Point::new(x as f32, y as f32)))
+    }
+
     /// How much of the view there is below the picture's place.
     pub fn below(&self) -> i32 {
         let st = self.imp().state.borrow();
@@ -544,11 +642,11 @@ impl PictureView {
         });
     }
 
-    /// The picture's size and where the view on it stands, for the title.
+    /// Where the view on the picture stands, for the title.
     pub fn readout(&self) -> Option<String> {
         let st = self.imp().state.borrow();
         let (w, h) = st.size();
-        st.picture.as_ref().map(|_| format!("{w}×{h} · {}", readout(&st.view, (w, h), st.framing.room())))
+        st.picture.as_ref().map(|_| readout(&st.view, (w, h), st.framing.room()))
     }
 
     /// `f` is called when the readout may have changed.
@@ -562,21 +660,62 @@ impl PictureView {
         }
     }
 
+    /// The living background, or a plain one.
+    pub fn set_living(&self, on: bool) {
+        self.change(|st| {
+            if st.backdrop.is_some() != on {
+                st.backdrop = on.then(Backdrop::new);
+            }
+        });
+        self.live_on();
+    }
+
+    /// Have the living background move for as long as anyone looks here: the window has the focus or the pointer, or it
+    /// goes on without them if inku's does. (Else no frame is drawn for it: beside inku it costs nothing.)
+    pub fn live_on(&self) {
+        if self.imp().living.replace(true) {
+            return;
+        }
+        self.add_tick_callback(|w, clock| {
+            let now = inku_ui::pacing::frame_time(clock);
+            let (on, colours, inside, busy) = {
+                let st = w.imp().state.borrow();
+                let on = st.backdrop.as_ref().filter(|b| b.running());
+                (on.is_some(), on.and_then(Backdrop::theme), st.pointer.is_some(), st.drag.is_some())
+            };
+            let window = w.root().and_downcast::<gtk::Window>();
+            let looked_at = window.is_some_and(|win| win.is_active() || inside || inku_settings::animate_unfocused() && !win.is_suspended());
+            if looked_at || !on {
+                theme::follow(now, colours, on && busy, false); // (new colours are a new frame too)
+            }
+            if on && looked_at {
+                w.queue_draw();
+                return glib::ControlFlow::Continue;
+            }
+            w.imp().living.set(false);
+            glib::ControlFlow::Break
+        });
+    }
+
     /// Once a second: give memory back when the card or the machine runs short, go on without a lost GPU.
     pub fn tend(&self) {
         let again = {
             let st = &mut *self.imp().state.borrow_mut();
+            if let Some(backdrop) = &mut st.backdrop {
+                backdrop.rest(glib::monotonic_time());
+            }
             let lost = inku_gpu::device_lost() && !std::mem::replace(&mut st.lost, true);
             lost | st.picture.as_ref().is_some_and(|p| st.scene.tiles.relieve_memory(&p.borrow()))
         };
         if again {
             self.change(|_| {});
         }
+        self.live_on(); // (the pointer or the focus may be back)
     }
 
-    /// M held or let go: only the values, fading in and out.
-    pub fn set_values(&self, held: bool) {
-        self.change(|st| st.values.held = held);
+    /// Only the values, fading in and out.
+    pub fn set_values(&self, on: bool) {
+        self.change(|st| st.values.held = on);
     }
 
     /// A short message over the picture.
@@ -610,6 +749,9 @@ impl PictureView {
 
     /// This point of the canvas on the wall, if that is there.
     fn on_wall(&self, (x, y): (f64, f64)) -> Option<(f32, f32)> {
+        if self.on_badge((x, y)) {
+            return None;
+        }
         let p = self.compute_point(self.wall(), &graphene::Point::new(x as f32, y as f32))?;
         self.wall().covers(p.x(), p.y()).then_some((p.x(), p.y()))
     }
@@ -647,7 +789,7 @@ impl PictureView {
         let on_wall = at.and_then(|at| self.on_wall(at));
         self.wall().point(on_wall);
         let hovered = on_wall.and_then(|(x, y)| self.wall().under(x, y)).filter(|at| self.wall().at() != Some(*at));
-        let hovered = hovered.and_then(|at| self.wall().entry(at)).map(|e| e.name());
+        let hovered = hovered.and_then(|at| self.wall().entry(at)).map(|e| e.title());
         if *self.imp().hovered.borrow() != hovered {
             self.imp().hovered.replace(hovered.clone());
             if let Some(f) = self.imp().on_hover.borrow().as_ref() {
@@ -761,7 +903,7 @@ impl PictureView {
         let drag = gtk::GestureDrag::new();
         drag.set_button(0);
         drag.connect_drag_begin(glib::clone!(#[weak(rename_to = w)] self, move |g, x, y| {
-            if g.current_button() > 2 {
+            if g.current_button() > 2 || (g.current_button() == 1 && w.on_badge((x, y))) {
                 g.set_state(gtk::EventSequenceState::Denied);
                 return;
             }
@@ -840,6 +982,11 @@ pub struct Stand {
 
 #[cfg(test)]
 impl PictureView {
+    /// The living background's picture now.
+    pub fn backdrop(&self) -> Option<gdk::Texture> {
+        self.imp().state.borrow().backdrop.as_ref().and_then(|b| b.texture().cloned())
+    }
+
     /// The left, upper, right and lower edge of the picture (upright) on the wall.
     pub fn edges(&self) -> [f32; 4] {
         let st = self.imp().state.borrow();

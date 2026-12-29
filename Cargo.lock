@@ -1018,6 +1018,7 @@ name = "inku-refs"
 version = "0.3.14"
 dependencies = [
  "gtk4",
+ "inku-backdrop",
  "inku-bench-stats",
  "inku-compositor",
  "inku-core",
