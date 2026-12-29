@@ -30,7 +30,7 @@ use crate::color::{self, ColorPopover};
 use inku_doc::LayerInfo;
 use inku_ui::icon::{self, Icon};
 use gtk4 as gtk;
-use gtk::{gdk, gio, glib, graphene, gsk, prelude::*};
+use gtk::{gdk, gio, glib, graphene, prelude::*};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
@@ -454,14 +454,6 @@ fn install_css() {
     // Keep application thumb dimensions stable without overriding GtkRange's native margins,
     // which participate in the same geometry GTK uses to map pointer positions to values.
     gtk::style_context_add_provider_for_display(&display, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
-}
-
-/// A line `width` wide centred on the edge of `rect` (as a cairo stroke of it would be).
-fn append_outline(snap: &gtk::Snapshot, rect: &graphene::Rect, width: f32, color: gdk::RGBA) {
-    let half = width * 0.5;
-    let outer = graphene::Rect::new(rect.x() - half, rect.y() - half, rect.width() + width, rect.height() + width);
-    let rounded = gsk::RoundedRect::from_rect(outer, 0.0);
-    snap.append_border(&rounded, &[width; 4], &[color; 4]);
 }
 
 impl Inner {

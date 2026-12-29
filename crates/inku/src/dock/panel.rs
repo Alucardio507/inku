@@ -12,7 +12,7 @@ pub(super) const PREVIEW_REFRESH_US: i64 = 40_000;
 pub(super) fn build_panel(canvas: &InkCanvas) -> Widgets {
     // GTK ranges normally increase from top to bottom when vertical; invert explicitly so
     // both dock sliders increase from bottom to top (up = more).
-    let slider = |max: f64, step: f64, tip: &str| {
+    let slider = |max: f64, step: f64, shape, name: &str, keys: &[&str]| {
         let s = gtk::Scale::with_range(gtk::Orientation::Vertical, 0.0, max, step);
         s.set_draw_value(false);
         s.set_inverted(true);
@@ -23,14 +23,14 @@ pub(super) fn build_panel(canvas: &InkCanvas) -> Widgets {
         s.add_css_class("ink-dock-slider");
         s.set_focusable(false);
         s.set_focus_on_click(false);
-        s.set_tooltip_text(Some(tip));
+        icon::tip(&s, &[(shape, name, keys), (icon::TUNE, "Fine steps", &["Shift", "Pull away"])]);
         crate::slider::precise(&s, step, Vec::new(), 0.0);
         s
     };
     // Size: position along the slider 0..1, shown on a logarithmic scale (see `size_to_t`).
-    let size = slider(1.0, 0.0001, "Brush size   ( [  ]  or  Ctrl + scroll, also while drawing )\nFine steps: hold Shift, or pull away from the slider while dragging");
+    let size = slider(1.0, 0.0001, icon::SIZE, "Brush size", &["[", "]", "Ctrl+Scroll"]);
     // Opacity: whole percent.
-    let opacity = slider(100.0, 1.0, "Opacity\nFine steps: hold Shift, or pull away from the slider while dragging");
+    let opacity = slider(100.0, 1.0, icon::OPACITY, "Opacity", &[]);
     opacity.set_range(1.0, 100.0); // never 0: a stroke you can't see is never wanted
 
     let size_label = gtk::Label::new(None);
@@ -57,7 +57,17 @@ pub(super) fn build_panel(canvas: &InkCanvas) -> Widgets {
     let (tool, tool_icon, tool_label) = dock_button(icon::BRUSH, "Brush");
     tool.set_focusable(false);
     tool.set_focus_on_click(false);
-    tool.set_tooltip_text(Some("Switch brush / eraser (E) · brush (C) · blend (B) · right-click for brush settings"));
+    icon::tip(
+        &tool,
+        &[
+            (icon::BRUSH, "Brush", &["C"]),
+            (icon::ERASER, "Eraser", &["E"]),
+            (icon::BLEND, "Blend", &["B"]),
+            (icon::LASSO, "Lasso", &["G"]),
+            (icon::TRANSFORM, "Transform", &["Ctrl+T"]),
+            (icon::TUNE, "Brush settings", &["Right-click"]),
+        ],
+    );
 
     // Round colour button: the wheel, with the current colour in its triangle.
     let (icon, color_redraw) = color::icon(canvas);
@@ -67,7 +77,10 @@ pub(super) fn build_panel(canvas: &InkCanvas) -> Widgets {
     color_btn.set_halign(gtk::Align::Center);
     color_btn.set_focusable(false);
     color_btn.set_focus_on_click(false);
-    color_btn.set_tooltip_text(Some("Colour wheel   ( short right-click opens · hold 0.6s, then release to sample )"));
+    icon::tip(
+        &color_btn,
+        &[(icon::LIVING, "Colour wheel", &["Right-click canvas"]), (icon::PICKER, "Pick from canvas", &["Hold right-click"])],
+    );
 
     let panel = gtk::Box::new(gtk::Orientation::Vertical, 9);
     panel.add_css_class("ink-dock");
@@ -76,13 +89,12 @@ pub(super) fn build_panel(canvas: &InkCanvas) -> Widgets {
     panel.append(&tool);
     panel.append(&color_btn);
 
-    // The navigator button is a live miniature of the whole canvas. Its outlined rectangle is
-    // the current viewport; clicking it (or simply hovering) opens the individual layer list.
+    // The navigator button is a live miniature of the whole canvas. The frame on it is what
+    // is in view (none while all of it is); clicking it (or simply hovering) opens the individual layer list.
     let layers_btn = gtk::Button::new();
     layers_btn.add_css_class("ink-navigator");
     layers_btn.set_focusable(false);
     layers_btn.set_focus_on_click(false);
-    layers_btn.set_tooltip_text(Some("Canvas navigator · hover or click to inspect layers"));
     // Keep the navigator at the same 40px control height as the old dock button. The
     // thumbnail itself is a wide, shallow area and fits the canvas aspect ratio inside it.
     // As wide as the colour button and a little taller than the old 34px, so the navigator no
@@ -95,8 +107,9 @@ pub(super) fn build_panel(canvas: &InkCanvas) -> Widgets {
     // it breathes every displayed frame.
     const NAV_W: i32 = 50;
     const NAV_H: i32 = 40;
+    const NAV_ROUND: f32 = 11.0;
     let navigator_preview = crate::thumb::Thumb::new(NAV_W, NAV_H, {
-        let canvas = canvas.clone();
+        let (canvas, frame) = (canvas.clone(), crate::thumb::ViewFrame::default());
         // (stamp, when made, size, picture)
         let cache: RefCell<Option<(u64, i64, u32, u32, gdk::Texture)>> = RefCell::new(None);
         move |thumb, snap, w, h| {
@@ -117,19 +130,14 @@ pub(super) fn build_panel(canvas: &InkCanvas) -> Widgets {
             let (dw, dh) = (*iw as f32 * scale, *ih as f32 * scale);
             let (x, y) = ((w - dw) * 0.5, (h - dh) * 0.5);
             let rect = graphene::Rect::new(x, y, dw, dh);
-            crate::thumb::push_rounded_clip(snap, &rect, 8.0);
+            crate::thumb::push_rounded_clip(snap, &rect, NAV_ROUND);
             crate::thumb::append_checker(snap, &rect, 4, thumb.scale_factor(), thumb.checker_level());
             crate::thumb::append_picture(snap, texture, &rect);
-            // (An edge, for a drawing of the dock's own colour.)
-            let edge = crate::theme::rgba(crate::theme::now().text, 0.30);
-            snap.append_border(&gtk::gsk::RoundedRect::from_rect(rect, 8.0), &[1.0; 4], &[edge; 4]);
-            if let Some((vx, vy, vw, vh)) = canvas.navigator_viewport() {
-                let view = graphene::Rect::new(x + vx as f32 * dw, y + vy as f32 * dh, (vw as f32 * dw).max(1.0), (vh as f32 * dh).max(1.0));
-                snap.append_color(&crate::theme::rgba(crate::theme::now().lit, 0.15), &view);
-                // A 1.5 px line centred on the rectangle's edge, as the cairo stroke was.
-                append_outline(snap, &view, 1.5, crate::theme::rgba(crate::theme::now().lit, 1.0));
-            }
             snap.pop();
+            // (An edge, for a drawing of the dock's own colour. Not in the clip, which would thin its corners to a slant.)
+            let edge = crate::theme::rgba(crate::theme::now().text, 0.30);
+            snap.append_border(&gtk::gsk::RoundedRect::from_rect(rect, NAV_ROUND), &[1.0; 4], &[edge; 4]);
+            frame.draw(thumb, snap, &rect, NAV_ROUND, canvas.navigator_viewport());
         }
     });
     navigator_preview.set_hexpand(false);
@@ -184,7 +192,6 @@ pub(super) fn build_panel(canvas: &InkCanvas) -> Widgets {
     let (settings_btn, ..) = dock_button(icon::SETTINGS, "Settings");
     settings_btn.set_focusable(false);
     settings_btn.set_focus_on_click(false);
-    settings_btn.set_tooltip_text(Some("Application settings"));
 
     let settings_popover = gtk::Popover::new();
     inku_ui::window::hang(&settings_popover, &settings_btn);

@@ -358,15 +358,18 @@ impl State {
         hud.set_wrap(gtk::pango::WrapMode::WordChar);
         hud.set_markup(&t.hud(self.shift));
         let (tw, th) = hud.pixel_size();
-        let (tw, th, pad) = (tw as f32, th as f32, 14.0_f32);
+        let (side, line) = (icon::SIDE as f32, hud.index_to_pos(0).height() as f32 / gtk::pango::SCALE as f32);
+        let (tw, th, pad) = (side + 8.0 + tw as f32, th as f32, 14.0_f32);
         // It comes in the way the short messages do: a quick ease-in fade while rising a few pixels.
         let appear = smoothstep((glib::monotonic_time() - t.born) as f32 / NOTICE_IN_US as f32);
         let r = graphene::Rect::new(16.0, (widget.1 as f32 - th - 2.0 * pad - 16.0).max(4.0) + (1.0 - appear) * 8.0, tw + 2.0 * pad, th + 2.0 * pad);
         snap.push_opacity(appear as f64);
         card(snap, r, 12.0);
         snap.save();
-        snap.translate(&graphene::Point::new(r.x() + pad, r.y() + pad));
-        snap.append_layout(hud, &rgba(theme.text, 1.0));
+        let text = rgba(theme.text, 1.0);
+        icon::TRANSFORM.draw_at(snap, (r.x() + pad, r.y() + pad + (line - side) * 0.5), side, &text);
+        snap.translate(&graphene::Point::new(r.x() + pad + side + 8.0, r.y() + pad));
+        snap.append_layout(hud, &text);
         snap.restore();
         snap.pop();
     }

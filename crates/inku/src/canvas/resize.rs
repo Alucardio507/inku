@@ -313,15 +313,21 @@ impl State {
         label.set_markup(&markup);
         label.set_alignment(gtk::pango::Alignment::Center);
         let (tw, th) = label.pixel_size();
-        let (pad, w, h) = (9.0_f32, tw as f32 + 18.0, th as f32 + 18.0);
+        // (The brush goes without a name, and without its icon.)
+        let (named, side) = (r.tool != Tool::Pen, icon::SIDE as f32);
+        let top = if named { side + 2.0 } else { 0.0 };
+        let (pad, w, h) = (9.0_f32, tw as f32 + 18.0, top + th as f32 + 18.0);
         let gap = span * grow + 14.0;
         let below = ay - gap - h < 6.0;
         let cy = if below { ay + gap + h * 0.5 } else { ay - gap - h * 0.5 };
         let rx = (ax - w * 0.5).min(widget.0 as f32 - w - 6.0).max(6.0);
         let ry = (cy - h * 0.5).min(widget.1 as f32 - h - 6.0).max(6.0);
         card(snap, graphene::Rect::new(rx, ry, w, h), 12.0);
+        if named {
+            crate::brushmenu::tool_icon(r.tool).draw_at(snap, (rx + (w - side) * 0.5, ry + pad), side, &rgba(theme.text, 1.0));
+        }
         snap.save();
-        snap.translate(&graphene::Point::new(rx + pad, ry + pad));
+        snap.translate(&graphene::Point::new(rx + pad, ry + pad + top));
         snap.append_layout(label, &rgba(theme.text, 1.0));
         snap.restore();
         label.set_alignment(gtk::pango::Alignment::Left);

@@ -226,7 +226,7 @@ impl WidgetImpl for InkCanvas {
                 let cursor_tool = st.cursor_tool();
                 if cursor_tool != Tool::Pen {
                     let label = obj.create_pango_layout(None);
-                    st.draw_tool_tag(snapshot, &label, (w, h), c, cursor_tool.label());
+                    st.draw_tool_tag(snapshot, &label, (w, h), c, (crate::brushmenu::tool_icon(cursor_tool), cursor_tool.label()));
                 }
             }
         }

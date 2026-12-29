@@ -124,12 +124,18 @@ impl State {
                 } else {
                     String::new()
                 };
-                format!("<span size=\"small\" foreground=\"{dim}\">Picker</span>\n<tt><b>#{r:02X}{g:02X}{b:02X}</b></tt>{opacity}")
+                format!("<span size=\"small\" foreground=\"{dim}\">Picker</span>\u{2028}<tt><b>#{r:02X}{g:02X}{b:02X}</b></tt>{opacity}")
             }
             None => format!("<span foreground=\"{dim}\">Picker</span>"),
         });
+        // The icon stands before the first line (U+2028 above: one paragraph, only its first line indented).
+        let side = if colour.is_some() { 14.0_f32 } else { icon::SIDE as f32 };
+        label.set_indent((side as i32 + 5) * gtk::pango::SCALE);
+        let line = label.index_to_pos(0);
+        let line = (line.y() as f32 + line.height() as f32 * 0.5) / gtk::pango::SCALE as f32;
         let (tw, th) = label.pixel_size();
-        let (tw, th) = (tw as f32, th as f32);
+        // (A single line's width leaves its indent out.)
+        let (tw, th) = (tw as f32 + if colour.is_none() { side + 5.0 } else { 0.0 }, th as f32);
         let (swatch, pad, gap) = (30.0_f32, 8.0_f32, 10.0_f32);
         let sw = if colour.is_some() { swatch + gap } else { 0.0 };
         let (w, h) = (pad + sw + tw + pad + 2.0, 2.0 * pad + th.max(swatch));
@@ -164,8 +170,10 @@ impl State {
             snap.append_border(&gsk::RoundedRect::from_rect(sq, 8.0), &[1.0; 4], &[edge(), edge(), edge(), edge()]);
             tx += swatch + gap;
         }
+        let ty = py + (h - th) * 0.5;
+        icon::PICKER.draw_at(snap, (tx, ty + line - side * 0.5), side, &crate::theme::rgba(theme.dim, 1.0));
         snap.save();
-        snap.translate(&graphene::Point::new(tx, py + (h - th) * 0.5));
+        snap.translate(&graphene::Point::new(tx, ty));
         snap.append_layout(label, &crate::theme::rgba(crate::theme::now().text, 1.0));
         snap.restore();
         // A ring (dark outside, light inside) around the pixel the click would take.
@@ -242,14 +250,14 @@ impl State {
         if self.drawing() { (crate::theme::rgba(crate::theme::now().lit, 1.0), CURSOR_HALO_DRAWING) } else { (CURSOR_LINE, CURSOR_HALO) }
     }
 
-    /// A small card with the tool's name next to the brush cursor (like the colour picker's),
+    /// A small card with the tool's icon and name next to the brush cursor (like the colour picker's),
     /// beside the footprint and flipped to the other side near the window's edge.
-    pub(super) fn draw_tool_tag(&self, snap: &gtk::Snapshot, label: &gtk::pango::Layout, widget: (i32, i32), cur: (f64, f64, i32, f64), text: &str) {
+    pub(super) fn draw_tool_tag(&self, snap: &gtk::Snapshot, label: &gtk::pango::Layout, widget: (i32, i32), cur: (f64, f64, i32, f64), (shape, text): (icon::Shape, &str)) {
         label.set_text(text);
         label.set_attributes(None);
         let (tw, th) = label.pixel_size();
-        let pad = 8.0_f32;
-        let (w, h) = (tw as f32 + 2.0 * pad, th as f32 + 2.0 * pad);
+        let (pad, side, gap) = (8.0_f32, icon::SIDE as f32, 6.0_f32);
+        let (w, h) = (side + gap + tw as f32 + 2.0 * pad, th as f32 + 2.0 * pad);
         let (x, y) = (self.pointer.0.round() as f32, self.pointer.1.round() as f32);
         // Clear of the footprint, but never far away when the brush is huge.
         let reach = (cur.2 as f64 * self.view.zoom * 0.5).min(120.0) as f32 + 12.0;
@@ -257,9 +265,11 @@ impl State {
         let py = if y + reach + h > widget.1 as f32 { y - reach - h } else { y + reach };
         let (px, py) = (px.max(4.0), py.max(4.0));
         card(snap, graphene::Rect::new(px, py, w, h), 10.0);
+        let text = crate::theme::rgba(crate::theme::now().text, 1.0);
+        shape.draw_at(snap, (px + pad, py + (h - side) * 0.5), side, &text);
         snap.save();
-        snap.translate(&graphene::Point::new(px + pad, py + pad));
-        snap.append_layout(label, &crate::theme::rgba(crate::theme::now().text, 1.0));
+        snap.translate(&graphene::Point::new(px + pad + side + gap, py + pad));
+        snap.append_layout(label, &text);
         snap.restore();
     }
 

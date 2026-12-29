@@ -29,6 +29,7 @@
 .ink-file-status.failed progressbar > trough > progress { background-color: alpha(@inku_danger, 0.85); }
 .ink-file-status.blocked .ink-status-detail { color: @inku_danger; }
 .ink-new-canvas .ink-new-info { font-size: 12px; color: @inku_dim; }
+.ink-new-canvas .ink-new-ratio { font-size: 14px; font-weight: 700; font-feature-settings: "tnum"; }
 .ink-new-canvas .ink-new-message { font-size: 12px; padding: 7px 10px; border-radius: 8px; }
 .ink-new-canvas .ink-new-message label { color: inherit; }
 .ink-new-canvas .ink-new-message.error { color: @inku_danger; background-color: alpha(@inku_well, 0.07); }

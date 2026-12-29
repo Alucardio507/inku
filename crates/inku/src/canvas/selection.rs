@@ -486,7 +486,7 @@ impl State {
             square(2.0, gdk::RGBA::new(1.0, 1.0, 1.0, 1.0));
         }
         // Use the same floating tool-name card as the eraser so labels stay consistent.
-        self.draw_tool_tag(snap, label, widget, (self.pointer.0, self.pointer.1, 0, 0.0), "Lasso");
+        self.draw_tool_tag(snap, label, widget, (self.pointer.0, self.pointer.1, 0, 0.0), (icon::LASSO, "Lasso"));
     }
 }
 

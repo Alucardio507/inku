@@ -12,7 +12,8 @@ popover > contents, popover > arrow, tooltip, tooltip.background {
 }
 tooltip, tooltip.background { border-radius: 9px; padding: 6px 10px; }
 tooltip label { font-size: 13px; }
-tooltip > *, tooltip label { background-color: transparent; color: @inku_text; }
+tooltip > *, tooltip label, tooltip .ink-icon { background-color: transparent; color: @inku_text; }
+.ink-key { font-size: 12px; padding: 0 4px; border-radius: 4px; border: 1px solid alpha(currentColor, 0.45); }
 button {
     background-image: none;
     background-color: alpha(@inku_well, 0.14);

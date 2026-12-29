@@ -1,7 +1,7 @@
 //! The size card, inside the window: pick a new canvas's width, height and paper colour (with
-//! the window's colour wheel and its eyedropper) (Ctrl+Shift+N, Settings), with the
-//! ratio, megapixels and a picture of the shape shown as you type, ratio presets around 4
-//! megapixels, and halve/double/swap.
+//! the window's colour wheel and its eyedropper) (Ctrl+Shift+N, Settings), with a picture of
+//! the shape, its ratio and megapixels shown as you type, common shapes to pick, and
+//! halve/double/swap.
 
 use super::*;
 
@@ -9,26 +9,14 @@ pub(super) fn gcd(a: i32, b: i32) -> i32 {
     if b == 0 { a.max(1) } else { gcd(b, a % b) }
 }
 
-/// The ratio chips: each one's landscape size (portrait when the size is taller than wide), all
-/// near 4 megapixels so a chip changes the shape, not how much there is to fill.
-pub(super) const RATIO_PRESETS: [((i32, i32), (i32, i32)); 7] = [
-    ((1, 1), (2048, 2048)),
-    ((5, 4), (2240, 1792)),
-    ((4, 3), (2304, 1728)),
-    ((3, 2), (2400, 1600)),
-    ((16, 10), (2560, 1600)),
-    ((16, 9), (2560, 1440)),
-    ((21, 9), (3360, 1440)),
-];
+/// The shapes to pick, few enough that each looks unlike the next (upright when the size is).
+pub(super) const SHAPES: [(i32, i32); 5] = [(1, 1), (4, 3), (3, 2), (16, 9), (21, 9)];
 
-/// The size a chip gives: its preset, turned upright when the current size is portrait.
-pub(super) fn preset_size(preset: (i32, i32), (w, h): (i32, i32)) -> (i32, i32) {
-    if h > w { (preset.1, preset.0) } else { preset }
-}
-
-/// Whether `w × h` is the shape `a:b`, either way up.
-pub(super) fn is_ratio((a, b): (i32, i32), w: i32, h: i32) -> bool {
-    a as i64 * h as i64 == b as i64 * w as i64 || a as i64 * w as i64 == b as i64 * h as i64
+/// `w × h` made the shape `a:b` (a ≥ b), the same way up and its longer side kept.
+pub(super) fn shaped((a, b): (i32, i32), (w, h): (i32, i32)) -> (i32, i32) {
+    let long = w.max(h);
+    let short = ((long as f64 * b as f64 / a as f64).round() as i32).max(1);
+    if h > w { (short, long) } else { (long, short) }
 }
 
 /// `w × h` scaled by `f`, the shape kept even at the size limit (and at 1 px).
@@ -37,6 +25,76 @@ pub(super) fn scaled((w, h): (i32, i32), f: f64) -> (i32, i32) {
     let f = f.min(max / w.max(h).max(1) as f64);
     let s = |v: i32| (v as f64 * f).round().clamp(1.0, max) as i32;
     (s(w), s(h))
+}
+
+/// The outline of a sheet as wide as `aspect` times its height, as large as fits.
+fn sheet_path(cr: &gtk::cairo::Context, w: i32, h: i32, aspect: f64, margin: f64) {
+    let (bw, bh) = (w as f64 - 2.0 * margin, h as f64 - 2.0 * margin);
+    let (rw, rh) = if aspect >= bw / bh { (bw, bw / aspect) } else { (bh * aspect, bh) };
+    let (x, y) = ((w as f64 - rw) / 2.0, (h as f64 - rh) / 2.0);
+    let r = 3.0_f64.min(rw / 4.0).min(rh / 4.0);
+    let pi = std::f64::consts::PI;
+    cr.new_sub_path();
+    cr.arc(x + rw - r, y + r, r, -pi / 2.0, 0.0);
+    cr.arc(x + rw - r, y + rh - r, r, 0.0, pi / 2.0);
+    cr.arc(x + r, y + rh - r, r, pi / 2.0, pi);
+    cr.arc(x + r, y + r, r, pi, 1.5 * pi);
+    cr.close_path();
+}
+
+/// A button for one of the `SHAPES`: drawn, and its ratio under it.
+struct ShapeTile {
+    button: gtk::Button,
+    shape: (i32, i32),
+    picture: gtk::DrawingArea,
+    label: gtk::Label,
+    upright: Rc<Cell<bool>>,
+}
+
+impl ShapeTile {
+    fn new(shape: (i32, i32)) -> Self {
+        let upright = Rc::new(Cell::new(false));
+        let picture = gtk::DrawingArea::builder().content_width(30).content_height(30).halign(gtk::Align::Center).build();
+        picture.set_draw_func({
+            let upright = upright.clone();
+            move |area, cr, w, h| {
+                let aspect = shape.0 as f64 / shape.1 as f64;
+                sheet_path(cr, w, h, if upright.get() { 1.0 / aspect } else { aspect }, 1.75);
+                let c = area.color();
+                cr.set_source_rgba(c.red() as f64, c.green() as f64, c.blue() as f64, c.alpha() as f64);
+                cr.set_line_width(1.5);
+                let _ = cr.stroke();
+            }
+        });
+        let label = gtk::Label::new(None);
+        let column = gtk::Box::new(gtk::Orientation::Vertical, 3);
+        column.append(&picture);
+        column.append(&label);
+        let button = gtk::Button::builder().child(&column).focusable(false).build();
+        button.add_css_class("ink-size-shape");
+        let tile = Self { button, shape, picture, label, upright };
+        tile.turn(false);
+        tile
+    }
+
+    fn turn(&self, upright: bool) {
+        self.upright.set(upright);
+        let (a, b) = self.shape;
+        self.label.set_text(&if upright { format!("{b}:{a}") } else { format!("{a}:{b}") });
+        self.picture.queue_draw();
+    }
+
+    /// Lit when `size` is this shape, and turned the way it is.
+    fn show(&self, size: (i32, i32)) {
+        if self.upright.get() != (size.1 > size.0) {
+            self.turn(size.1 > size.0);
+        }
+        if shaped(self.shape, size) == size {
+            self.button.add_css_class("current");
+        } else {
+            self.button.remove_css_class("current");
+        }
+    }
 }
 
 /// A small picture of the canvas's shape in its paper colour, easing from one shape to the
@@ -54,18 +112,7 @@ fn shape_preview(paper: Rc<Cell<(u8, u8, u8)>>) -> (gtk::Button, Rc<dyn Fn(i32, 
     {
         let shown = shown.clone();
         area.set_draw_func(move |_, cr, w, h| {
-            let a = shown.get().exp();
-            let (bw, bh) = (w as f64 - 6.0, h as f64 - 6.0);
-            let (rw, rh) = if a >= bw / bh { (bw, bw / a) } else { (bh * a, bh) };
-            let (x, y) = ((w as f64 - rw) / 2.0, (h as f64 - rh) / 2.0);
-            let r = 3.0_f64.min(rw / 4.0).min(rh / 4.0);
-            let pi = std::f64::consts::PI;
-            cr.new_sub_path();
-            cr.arc(x + rw - r, y + r, r, -pi / 2.0, 0.0);
-            cr.arc(x + rw - r, y + rh - r, r, 0.0, pi / 2.0);
-            cr.arc(x + r, y + rh - r, r, pi / 2.0, pi);
-            cr.arc(x + r, y + r, r, pi, 1.5 * pi);
-            cr.close_path();
+            sheet_path(cr, w, h, shown.get().exp(), 3.0);
             let paper = paper.get();
             cr.set_source_rgb(paper.0 as f64 / 255.0, paper.1 as f64 / 255.0, paper.2 as f64 / 255.0);
             let _ = cr.fill_preserve();
@@ -111,7 +158,7 @@ fn shape_preview(paper: Rc<Cell<(u8, u8, u8)>>) -> (gtk::Button, Rc<dyn Fn(i32, 
     button.set_focusable(false);
     button.set_cursor_from_name(Some("pointer"));
     button.set_tooltip_text(Some("Paper colour: click to change it"));
-    button.set_valign(gtk::Align::Center);
+    button.set_halign(gtk::Align::Center);
     (button, set, area)
 }
 
@@ -123,15 +170,13 @@ pub(super) fn typed(sb: &gtk::SpinButton) -> i32 {
         .map_or_else(|| sb.value_as_int(), |v| v.min(io::MAX_DIM as f64) as i32)
 }
 
+/// The ratio as people say it: 16:9, 21:9 (not 7:3), and 1.41:1 where whole numbers say nothing.
 pub(super) fn ratio_text(w: i32, h: i32) -> String {
-    // A preset's shape is said as its chip says it (21:9, not 7:3).
-    let (a, b) = match RATIO_PRESETS.iter().find(|(r, _)| is_ratio(*r, w, h)) {
-        Some(&((a, b), _)) if h > w && a != b => (b, a),
-        Some(&(r, _)) => r,
-        None => (w / gcd(w, h), h / gcd(w, h)),
-    };
-    let mp = w as f64 * h as f64 / 1e6;
-    format!("Ratio {a}:{b} ({:.2}) · {mp:.1} megapixels", w as f64 / h.max(1) as f64)
+    let (long, short) = (w.max(h), w.min(h).max(1));
+    let known = SHAPES.into_iter().chain([(16, 10)]).find(|r| shaped(*r, (long, short)) == (long, short));
+    let (a, b) = known.unwrap_or((long / gcd(long, short), short / gcd(long, short)));
+    let (a, b) = if a <= 21 { (a.to_string(), b.to_string()) } else { (format!("{:.2}", long as f64 / short as f64), "1".into()) };
+    if h > w { format!("{b}:{a}") } else { format!("{a}:{b}") }
 }
 
 /// What is wrong with a size field, if anything: an error blocks Create, a warning only says
@@ -201,15 +246,21 @@ pub(super) fn size_card(app: Rc<App>, purpose: SizeCard) {
             Some(v.ok_or(()))
         });
         s.set_tooltip_text(Some("Math works here: 1024*2, 4096/2, or *2 to double what is there"));
-        s.set_width_chars(8);
-        s.set_hexpand(true);
+        // As wide as the largest size and a little maths; no +/-, one pixel more is no use.
+        s.set_width_chars(7);
+        s.set_max_width_chars(7);
+        let mut part = s.first_child();
+        while let Some(p) = part {
+            part = p.next_sibling();
+            p.set_visible(!p.is::<gtk::Button>());
+        }
         crate::no_wheel::ignore_wheel(&s);
         s
     };
     let (w, h) = (spin(dw), spin(dh));
-    let ratio = gtk::Label::new(Some(&ratio_text(dw, dh)));
-    ratio.set_xalign(0.0);
-    ratio.add_css_class("ink-new-info");
+    let (ratio, amount) = (gtk::Label::new(None), gtk::Label::new(None));
+    ratio.add_css_class("ink-new-ratio");
+    amount.add_css_class("ink-new-info");
 
     // Problems with what is typed, said under the fields as it is typed.
     let sign = Icon::new(icon::WARNING);
@@ -220,29 +271,12 @@ pub(super) fn size_card(app: Rc<App>, purpose: SizeCard) {
     message.add_css_class("ink-new-message");
     message.set_visible(false);
 
-    // Ratio chips (the one matching the current shape lit), swap, halve and double.
-    let chip = |label: &str, tip: &str| {
-        let b = gtk::Button::with_label(label);
-        b.add_css_class("ink-size-chip");
-        b.set_focusable(false);
-        b.set_tooltip_text(Some(tip));
-        b
-    };
-    let ratio_chips: Vec<(gtk::Button, (i32, i32), (i32, i32))> = RATIO_PRESETS
-        .iter()
-        .map(|&((a, b), size)| {
-            let tip = format!("{} × {} px (or {} × {} upright)", size.0, size.1, size.1, size.0);
-            (chip(&format!("{a}:{b}"), &tip), (a, b), size)
-        })
-        .collect();
-    let (swap, _) = icon::button(icon::SWAP, "Swap");
-    swap.set_tooltip_text(Some("Swap width and height (portrait ↔ landscape)"));
-    swap.add_css_class("ink-size-chip");
-    let halve = chip("÷2", "Half the width and height");
-    halve.add_css_class("ink-size-side");
-    let double = chip("×2", "Twice the width and height");
-    double.add_css_class("ink-size-side");
-    swap.add_css_class("ink-size-side");
+    let tiles: Rc<Vec<ShapeTile>> = Rc::new(SHAPES.into_iter().map(ShapeTile::new).collect());
+    let swap = gtk::Button::builder().child(&Icon::new(icon::UP_DOWN)).focusable(false).tooltip_text("Swap width and height").build();
+    let ((halve, _), (double, _)) = (icon::button(icon::DIVIDE, "2"), icon::button(icon::TIMES, "2"));
+    halve.set_tooltip_text(Some("Half the width and height"));
+    double.set_tooltip_text(Some("Twice the width and height"));
+    [&swap, &halve, &double].into_iter().for_each(|b| b.add_css_class("ink-size-side"));
 
     let cancel = ask_button(icon::BACK, "Cancel", Some("Esc"));
     let ok = if new { ask_button(icon::PLUS, "Create", Some("Enter")) } else { ask_button(icon::CHECK, "Set default", Some("Enter")) };
@@ -254,8 +288,8 @@ pub(super) fn size_card(app: Rc<App>, purpose: SizeCard) {
 
     let validate = {
         let (w, h, ratio, message, ok) = (w.clone(), h.clone(), ratio.clone(), message.clone(), ok.clone());
+        let (amount, tiles) = (amount.clone(), tiles.clone());
         let set_preview = set_preview.clone();
-        let chips: Vec<(gtk::Button, (i32, i32))> = ratio_chips.iter().map(|(b, r, _)| (b.clone(), *r)).collect();
         move || {
             let checks = [(check_size("Width", &w), &w), (check_size("Height", &h), &h)];
             let mut errors = Vec::new();
@@ -292,13 +326,8 @@ pub(super) fn size_card(app: Rc<App>, purpose: SizeCard) {
             let (tw, th) = (typed(&w), typed(&h));
             ratio.set_text(&ratio_text(tw, th));
             set_preview(tw, th);
-            for (b, r) in &chips {
-                if is_ratio(*r, tw, th) {
-                    b.add_css_class("current");
-                } else {
-                    b.remove_css_class("current");
-                }
-            }
+            amount.set_text(&format!("{:.1} MP", tw as f64 * th as f64 / 1e6));
+            tiles.iter().for_each(|t| t.show((tw, th)));
         }
     };
     for sb in [&w, &h] {
@@ -338,7 +367,7 @@ pub(super) fn size_card(app: Rc<App>, purpose: SizeCard) {
         });
     }
 
-    // The chips and buttons set both fields at once (no echo through Keep proportions, whose
+    // The shapes and buttons set both fields at once (no echo through Keep proportions, whose
     // ratio becomes the new shape).
     let set_both: Rc<dyn Fn((i32, i32))> = {
         let (w, h, kept, moving) = (w.clone(), h.clone(), kept.clone(), moving.clone());
@@ -354,9 +383,9 @@ pub(super) fn size_card(app: Rc<App>, purpose: SizeCard) {
         let (w, h) = (w.clone(), h.clone());
         move || (typed(&w), typed(&h))
     };
-    for (b, _, size) in &ratio_chips {
-        let (set_both, current, size) = (set_both.clone(), current.clone(), *size);
-        b.connect_clicked(move |_| set_both(preset_size(size, current())));
+    for tile in tiles.iter() {
+        let (set_both, current, shape) = (set_both.clone(), current.clone(), tile.shape);
+        tile.button.connect_clicked(move |_| set_both(shaped(shape, current())));
     }
     for (b, f) in [(&halve, 0.5), (&double, 2.0)] {
         let (set_both, current) = (set_both.clone(), current.clone());
@@ -369,21 +398,10 @@ pub(super) fn size_card(app: Rc<App>, purpose: SizeCard) {
             set_both((ch, cw));
         });
     }
-    // The presets in two rows of four, each as wide as the others.
-    let presets = gtk::Grid::builder().row_spacing(4).column_spacing(4).column_homogeneous(true).build();
-    for (i, (b, _, _)) in ratio_chips.iter().enumerate() {
-        presets.attach(b, (i % 4) as i32, (i / 4) as i32, 1, 1);
-    }
+    let shapes = gtk::Box::builder().spacing(4).homogeneous(true).build();
+    tiles.iter().for_each(|t| shapes.append(&t.button));
 
-    let head = if new {
-        ask_head(icon::PLUS, "New canvas", &format!("Up to {0} × {0} px. Fields take math: 1024*2, 4096/2, or *2 to double.", io::MAX_DIM))
-    } else {
-        ask_head(
-            icon::SIZE,
-            "Default canvas size",
-            &format!("New drawings (Ctrl+N, and at start) get this size. Up to {0} × {0} px; fields take math.", io::MAX_DIM),
-        )
-    };
+    let head = if new { ask_head(icon::PLUS, "New canvas", "") } else { ask_head(icon::SIZE, "Default canvas size", "") };
 
     let name = |t: &str| {
         let l = gtk::Label::new(Some(t));
@@ -397,35 +415,47 @@ pub(super) fn size_card(app: Rc<App>, purpose: SizeCard) {
         l.set_valign(gtk::Align::Center);
         l
     };
-    // Columns: name, field, unit, and beside the fields what acts on both numbers (×2 and ÷2
-    // on the width's row, swap on the height's); under them the shape's picture, beside the
-    // presets and what the size comes to.
-    let grid = gtk::Grid::builder().row_spacing(8).column_spacing(10).build();
-    let side = gtk::Grid::builder().row_spacing(8).column_spacing(4).column_homogeneous(true).build();
-    side.attach(&halve, 0, 0, 1, 1);
-    side.attach(&double, 1, 0, 1, 1);
-    side.attach(&swap, 0, 1, 2, 1);
-    grid.attach(&name("Width"), 0, 0, 1, 1);
-    grid.attach(&w, 1, 0, 1, 1);
-    grid.attach(&unit(), 2, 0, 1, 1);
-    grid.attach(&name("Height"), 0, 1, 1, 1);
-    grid.attach(&h, 1, 1, 1, 1);
-    grid.attach(&unit(), 2, 1, 1, 1);
-    grid.attach(&side, 3, 0, 1, 2);
-    grid.attach(&name("Ratio"), 0, 2, 1, 1);
-    grid.attach(&presets, 1, 2, 2, 1);
-    grid.attach(&ratio, 1, 3, 2, 1);
-    grid.attach(&preview, 3, 2, 1, 2);
+    // A bracket ties the two fields together: what stands at it (swap, ÷2, ×2) is for both.
+    let half = |class: &str| {
+        let line = gtk::Box::builder().vexpand(true).halign(gtk::Align::Center).build();
+        line.add_css_class("ink-size-bracket");
+        line.add_css_class(class);
+        line
+    };
+    let bracket = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    bracket.append(&half("top"));
+    bracket.append(&swap);
+    bracket.append(&half("bottom"));
+    let sizes = gtk::Grid::builder().row_spacing(8).column_spacing(8).valign(gtk::Align::Center).build();
+    for (row, (what, field)) in [("Width", &w), ("Height", &h)].into_iter().enumerate() {
+        sizes.attach(&name(what), 0, row as i32, 1, 1);
+        sizes.attach(field, 1, row as i32, 1, 1);
+        sizes.attach(&unit(), 2, row as i32, 1, 1);
+    }
+    sizes.attach(&bracket, 3, 0, 1, 2);
+    let scale = gtk::Box::builder().spacing(4).valign(gtk::Align::Center).build();
+    scale.append(&halve);
+    scale.append(&double);
+    sizes.attach(&scale, 4, 0, 1, 2);
+    // Beside them what they come to: the sheet, its ratio and how much there is to fill.
+    let read = gtk::Box::builder().spacing(8).halign(gtk::Align::Center).build();
+    read.append(&ratio);
+    read.append(&amount);
+    let result = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(2).hexpand(true).halign(gtk::Align::End).build();
+    result.set_size_request(120, -1); // (as wide as its longest text: the sheet stays where it is)
+    result.append(&preview);
+    result.append(&read);
+    let top = gtk::Box::new(gtk::Orientation::Horizontal, 16);
+    top.append(&sizes);
+    top.append(&result);
     // Making a canvas of a size can also make it the size every new canvas gets.
     let remember = gtk::CheckButton::with_label("Use for every new canvas");
     remember.set_tooltip_text(Some("Ctrl+N and the canvas at start get this size too (also in Settings)"));
     let options = gtk::Box::new(gtk::Orientation::Horizontal, 18);
-    options.set_margin_top(2);
     options.append(&lock);
     if new {
         options.append(&remember);
     }
-    grid.attach(&options, 1, 4, 3, 1);
 
     let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     buttons.set_margin_top(2);
@@ -437,10 +467,11 @@ pub(super) fn size_card(app: Rc<App>, purpose: SizeCard) {
 
     let size_page = ask_column();
     size_page.add_css_class("ink-new-canvas");
-    size_page.set_size_request(440, -1); // wider than the other cards: room for the side column
     size_page.set_spacing(16);
     size_page.append(&head);
-    size_page.append(&grid);
+    size_page.append(&top);
+    size_page.append(&shapes);
+    size_page.append(&options);
     size_page.append(&message);
     size_page.append(&buttons);
 
@@ -662,22 +693,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn presets_are_their_ratio_near_four_megapixels() {
-        for ((a, b), (w, h)) in RATIO_PRESETS {
-            assert!(is_ratio((a, b), w, h), "{a}:{b} is {w}×{h}");
-            let mp = w as f64 * h as f64 / 1e6;
-            assert!((3.5..5.0).contains(&mp), "{a}:{b} is {mp:.1} MP");
+    fn a_ratio_is_said_as_people_say_it() {
+        for ((w, h), said) in [
+            ((4096, 4096), "1:1"),
+            ((2560, 1600), "16:10"),
+            ((3360, 1440), "21:9"),
+            ((1440, 3360), "9:21"),
+            ((1000, 300), "10:3"),
+            ((4960, 3508), "1.41:1"),
+            ((3508, 4960), "1:1.41"),
+            ((1, 1), "1:1"),
+        ] {
+            assert_eq!(ratio_text(w, h), said, "{w}×{h}");
         }
-        assert_eq!(RATIO_PRESETS[0].1, (2048, 2048));
-        assert!(ratio_text(3360, 1440).starts_with("Ratio 21:9 "));
-        assert!(ratio_text(1440, 3360).starts_with("Ratio 9:21 "));
-        assert!(ratio_text(1000, 300).starts_with("Ratio 10:3 "));
     }
 
     #[test]
-    fn chips_keep_the_orientation_and_scaling_keeps_the_shape() {
-        assert_eq!(preset_size((2560, 1440), (1000, 3000)), (1440, 2560));
-        assert_eq!(preset_size((2560, 1440), (3000, 1000)), (2560, 1440));
+    fn a_shape_keeps_the_long_side_and_the_way_up_and_scaling_keeps_the_shape() {
+        assert_eq!(shaped((16, 9), (1000, 2560)), (1440, 2560));
+        for r in SHAPES {
+            let size = shaped(r, (4096, 1000));
+            assert_eq!((size.0, shaped(r, size)), (4096, size), "{r:?} is lit once picked");
+        }
         assert_eq!(scaled((2048, 1536), 0.5), (1024, 768));
         assert_eq!(scaled((1, 1), 0.5), (1, 1));
         let max = io::MAX_DIM as i32;

@@ -44,21 +44,22 @@
 .ink-ask button label { color: inherit; }
 .ink-ask button:hover { background-color: alpha(@inku_well, 0.20); }
 .ink-ask button:focus-visible { outline: 2px solid alpha(@inku_chosen, 0.8); outline-offset: 1px; }
-.ink-ask .ink-ask-key {
-    font-size: 12px; padding: 0 4px; border-radius: 4px; margin-left: 2px;
-    border: 1px solid alpha(currentColor, 0.45);
-}
+.ink-ask .ink-key { margin-left: 2px; }
 .ink-ask button.ink-ask-save { background-color: @inku_chosen; color: @inku_on_chosen; font-weight: 600; }
 .ink-ask button.ink-ask-save:hover { background-color: mix(@inku_chosen, @inku_on_chosen, 0.18); }
 .ink-ask.danger button.ink-ask-go { color: @inku_danger; background-color: alpha(@inku_well, 0.08); }
 .ink-ask.danger button.ink-ask-go:hover { background-color: alpha(@inku_danger, 0.18); }
 .ink-ask.caution button.ink-ask-go { color: @inku_caution; background-color: alpha(@inku_well, 0.08); }
 .ink-ask.caution button.ink-ask-go:hover { background-color: alpha(@inku_caution, 0.18); }
-/* The size card's ratio chips and halve/double/swap; the chip matching the shape is lit. */
-.ink-ask button.ink-size-chip { min-height: 26px; padding: 0 6px; font-size: 12px; border-radius: 8px; font-variant-numeric: tabular-nums; }
-.ink-ask button.ink-size-chip.current { background-color: @inku_chosen; color: @inku_on_chosen; }
-.ink-ask button.ink-size-chip.current:hover { background-color: mix(@inku_chosen, @inku_on_chosen, 0.18); }
-.ink-ask button.ink-size-side { min-width: 44px; font-size: 13px; }
+/* The size card: what acts on both fields (on the bracket that joins them), and the shapes to pick, the current one lit. */
+.ink-ask button.ink-size-side { min-width: 0; min-height: 28px; padding: 0 7px; font-size: 13px; font-weight: 600; }
+.ink-ask .ink-size-bracket { min-width: 14px; margin-right: 14px; border: 0 solid alpha(@inku_text, 0.45); border-right-width: 1.5px; }
+.ink-ask .ink-size-bracket.top { margin-top: 12px; border-top-width: 1.5px; border-top-right-radius: 5px; }
+.ink-ask .ink-size-bracket.bottom { margin-bottom: 12px; border-bottom-width: 1.5px; border-bottom-right-radius: 5px; }
+.ink-ask button.ink-size-shape { padding: 7px 4px 5px; color: @inku_dim; }
+.ink-ask button.ink-size-shape label { font-size: 12px; font-weight: 600; font-feature-settings: "tnum"; }
+.ink-ask button.ink-size-shape.current { background-color: @inku_chosen; color: @inku_on_chosen; }
+.ink-ask button.ink-size-shape.current:hover { background-color: mix(@inku_chosen, @inku_on_chosen, 0.18); }
 /* The size card's shape preview: a button showing the paper, lit on hover (click: its colour). */
 .ink-ask button.ink-size-paper { padding: 4px; min-height: 0; background-color: transparent; border-radius: 10px; }
 .ink-ask button.ink-size-paper:hover { background-color: alpha(@inku_well, 0.12); }

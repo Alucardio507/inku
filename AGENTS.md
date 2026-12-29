@@ -1,40 +1,67 @@
-# AGENTS.md — token saver, not documentation
-Every hand-written line must change what an agent does; keep each short. No notes, history or context. Only the map is generated; `scripts/agents-map.sh` also checks the flags and paths below (`--check`; it runs as the pre-commit hook).
+# AGENTS.md
+Read by every session, so each line must change what an agent does. No history, no explanations of what the code already says.
 
-**inku**: Rust 2024, GTK4 + wgpu pressure-sensitive drawing canvas. JPEG XL files. Sparse tile grid + patch undo. GPU first; CPU paths are being retired. A Cargo workspace: the app (`crates/inku`) and its parts (`crates/inku-*`).
+**inku**: a pressure-sensitive drawing canvas in Rust 2024, GTK4 and wgpu, saving JPEG XL. The app is `crates/inku`, its parts are `crates/inku-*`.
 
-## Principles (when two rules pull apart, the higher one wins)
-1. Never lose or damage a drawing: saves are verified, a crash or full disk leaves the old file whole.
-2. Drawing never waits: nothing slow on the UI thread, no stall between pen and pixels; heavy work goes to the GPU or a worker.
-3. Every failure leaves evidence: a log line, a picture or a failing test that leads to the fault, for people and AIs alike.
-4. Less code: reuse before adding, delete what is unused, a library only where it replaces more than it brings.
-5. One source of truth: state a fact (a version, a number, a list) in one place, never in docs that go stale.
+## Principles (the higher one wins)
+1. Never lose or damage a drawing. Saves are verified; a crash or a full disk leaves the old file whole.
+2. Drawing never waits. Nothing slow on the UI thread; heavy work goes to the GPU or a worker.
+3. Every failure leaves evidence: a log line, a picture or a failing test that leads to the fault.
+4. Less code. Reuse before adding, delete what is unused, add a library only where it replaces more than it brings.
+5. One source of truth. A version, number or list is stated in one place, never copied into docs.
+6. The interface is obvious by design (shape, place, grouping), not by explaining text. Icons join words, they do not replace them.
 
-## Rules
-- Git: work on `main`; new branches only if the user asks.
-- Find files: the map below names the crates, `scripts/agents-map.sh files <crate..>` their files with size and purpose; open only what the task needs.
-- Before editing, inspect `head -20` for the file's `//!` header; preserve/update it when the file's purpose changes.
-- Files over ~800L: `grep -n "fn name"`, then read a line range. Never cat them.
-- Crates: the map lists the inku crates each uses; keep it a one-way graph (never make a lower crate use a higher one). New code goes in the lowest crate that has what it needs; GTK only in crates that show something (marked gtk). A crate's test helpers for crates above it go behind its `testing` feature (as `inku_compositor::testing`). A crate gets an external dependency as `name.workspace = true`, versions in the root `Cargo.toml`.
-- Across crates: `pub(crate)` items and `#[cfg(test)]` helpers are invisible; make an item `pub` only when another crate needs it. Tests are inline `#[cfg(test)]`, no tests/ dir; a test needing the GPU starts with `inku_gpu::wait_until_ready()` (a software adapter will do).
-- Direction: GPU only. New features get no CPU twin; no device = strokes draw nothing and effects leave the layer as it was. Remaining twin: `inku_mip`'s GPU filters ↔ `inku_mip::cpu` (bit-exact, tests compare them); shrink it towards a test reference when the work allows. Effects keep CPU kernels only for what the GPU does not do (`EffectKind::run_cpu`); ordered dither and angled pixel sort exist on both and are compared.
-- WGSL and CSS live in `.wgsl` / `.css` files beside the module that loads them (`gpu_fx/*.wgsl` for `gpu_fx/mod.rs`), via `include_str!`; WGSL fragments are concatenated, so each ends with a newline.
-- Build/test: `scripts/dev.sh check [crate..] [word..]` (clippy with 0 warnings, this file, the tests; words: only tests named so). It runs only what changed since it passed, stops at the first failure, prints only what is wrong and names the full output (`target/check/<crate>.txt`: grep it). "SKIPPED" tests tested nothing. Use it, not bare `cargo test -p` (which builds wgpu again for each crate). Needs GTK >= 4.16 + libjxl: the Nix dev shell (`flake.nix`), which the script enters itself.
-- How much to test is your choice, by what could break: while working, the one test that would show the fault (`check inku-brush name`); before calling work done, a plain `check` once; `check --deep` (every test, and the references window's trial) only for what a plain one may miss: saving, undo, GPU sync or device loss, shared shaders, the references window, a release. CI runs it on every push. Docs need no tests.
-- Never loop: a result that cannot change what you do next is not worth a run. Same code, same result: change something or read the output first. Two fixes that failed the same way: stop, find the cause (log, picture, a smaller test), or tell the user. No sleeping or polling: the scripts end by themselves.
-- Spare the SSD: what only one run needs goes to memory (tests: `std::env::temp_dir()`, scripts: `in_ram`), nothing is stored twice. Builds write most (~1 GB after an edit in a low crate): finish the edits, then build.
-- This file is yours to improve: when you learn something fundamental that would have saved you real time or a mistake, or find a line wrong, rewrite the line it belongs to (merge, shorten, delete what is untrue) rather than add one. Only the critical, precise and lasting. `scripts/agents-map.sh` caps its size.
-- GPU references, after an intended pixel change: brushes: `INKU_GOLDEN_PNG=dir` writes the pictures to review, then `INKU_BLESS=1 cargo test -p inku-brush golden` re-records (exact on the recording GPU, ±3 levels elsewhere). Effects: `INKU_BLESS=1 cargo test -p inku-fx golden` (hashes only; float cases unchecked on other GPUs); `INKU_FX_GALLERY=dir` (ignored `gallery` test) draws the maths effects to look at, with timings. Other test flags: `INKU_TEST_STRICT=1` (a skipped test fails), `INKU_SHOWCASE=out.png` (ignored wet showcase test), `INKU_SOUND_NODE=name` (ignored `inku-audio` test: the PipeWire output to hear), `INKU_SOUND_SHOW=out.rgb` (ignored `sound_show` test in `inku-backdrop`: the background moving to a sound, as a video; its comment has the other flags; `INKU_SOUND_SHOW="/dev/null tour 2b2d42,ef476f 560x380 0 report"` prints in seconds what is heard of a known test song and what the picture does, passage by passage: run it before and after a change), `INKU_SONGS=dir` (ignored `real_songs` tests of `inku-audio` and `inku-backdrop`, after a change to what is heard or to which effects come: real songs of known tempo, dir as `inku_audio::testing::each_real` says; never put songs in the repo; `INKU_SCORES=out.tsv` writes how well each effect suits, for `PICKY`).
-- Runtime env (0 = off): `INKU_GPU_CANVAS=0` no GPU compositor, `INKU_GPU_STROKES=0` strokes shown via readback, `INKU_GPU_FENCE=0` no dmabuf fence, `INKU_ASYNC_READBACK=0` blocking brush readback, `INKU_FULL_RESIDENCY=0` tiled residency only, `INKU_SHOW=pen:tip` opens the brush editor (tool:page), `INKU_SHOW=settings:debug` Settings, `INKU_SHOW=effects` the effect menu. `INKU_GPU_LOSE=secs` destroys the GPU device then (tries the device-loss recovery). `INKU_FREE_FRAMES=0` frames paced by the compositor (GTK vsync) instead of `inku_ui::pacing`. `INKU_GPU_EFFECTS=0` effect previews worked out on the CPU's pixels (not from the GPU canvas's tiles). `INKU_BACKDROP_LENS=0` music background without trails, glow and depth of field. `INKU_BACKDROP_FLUID=0` without its fluid. `INKU_SOUND=demo` the living background moves to a made-up beat (for screenshots and benches; nothing is listened to). `INKU_SOUND_TRACE=file.tsv` ten lines a second of what is heard and how old it is when drawn. `INKU_PERF=0` no frame timing (title, overlay, slow frames). `INKU_ASYNC_WRITES=0` a stroke's readbacks written into the document on the UI thread (not on a thread, put in a frame after pen-up).
-- Perf/rendering changes: `scripts/bench.sh -b HEAD [scenarios]` (A/B vs HEAD: 3 interleaved pinned runs a side; `-U` capped+uncapped, `-B 'K=V'` A/B an env flag, `-p` plan, `-l` list, `-h` all, `evil-*` torture). Runs are headless by default (a sway of their own on the GPU, nothing on the user's screens); never pass `-D` (desktop) or `-w` unless asked, and run single scenarios by hand the same way (`WAYLAND_DISPLAY`/`XDG_RUNTIME_DIR` of a headless sway). Capped runs are paced by the app at `-c HZ` (default 240), offscreen at a fixed window size, so any screen gives the same numbers (capped A/Bs and `-i` need a base that has them). Prints only the verdict; the rest stays in its session dir (`results.tsv`, `compare.tsv`, `frames/`, shot diffs): grep it, never cat. Details: `head -80 crates/inku/src/bench/mod.rs`.
-- References window: features get a step in `crates/inku-refs/src/trial.rs` (`INKU_REFS_TRIAL=name cargo test -p inku-refs trial`: only those). Speed: `cargo test -p inku-refs speed -- --ignored --nocapture` (`INKU_REFS_SPEED=zoom`); `loading`, `evil`.
-- Release: `scripts/release.sh [patch|minor|major|X.Y.Z]` bumps, tags, pushes; CI (`.github/workflows/release.yml`) builds `.#unwrapped`, publishes, writes `release.json`. Never edit `release.json` by hand. Flake builds see only git-tracked files: `git add` new ones.
-- Settings: one `Setting` / `switches!` line each in `crates/inku-settings/src/lib.rs`. Music background numbers: never a bare constant for a matter of taste, a line in `crates/inku-backdrop/src/tune.rs` (`K::Name.get()`, WGSL `tune(K_KEY)`; a test fails for a knob nothing uses). The user's own tuning is in `~/.local/share/inku/music-background.conf` (only what they changed): asked to take it as the base, put those numbers into the table.
-- GPU submits go through `GpuContext::submit(label, …)` / `submit_with` (never `queue.submit`): the flight recorder names what hung.
-- Logs are for finding a fault fast, by an AI with little context: say what happened, what it means for the user, with the numbers that tell causes apart. Never flood: no message per frame/tile/event; the same message again (numbers aside) only counts up (`inku_diag::log` does it). `warn`/`error` only for real problems (they make a file even with the setting off); `note` for detail; `metric_because` for slowness, with its cause; `inku_diag::actions::did("..")` in every new thing a user can do. No names or paths.
-- New GPU path or background work: a `inku_diag::flags` switch to turn it off (Settings > Debug switches), so the user can tell which part is broken.
-- Something broke in the app: `scripts/dev.sh report` (what the user sent with Settings > Report a problem: `report.md` first), `scripts/dev.sh log` (newest log: problems first; detail with Settings > Diagnostic log), GPU hangs and device loss also write `gpu-report-*.txt` beside it (`~/.cache/inku`). See a change yourself: `scripts/dev.sh try [secs] [K=V..] [action..]` (`key:ctrl+z`, `drag:x,y,x,y`, `click:x,y`..: all in `head -40 scripts/dev.sh`; `app:inku-refs open:folder` for the references window) runs the app out of sight and prints what is wrong, its log and its picture; it ends by itself (exit 1: a problem; `--keep` for one you expect).
-- Finding a cause: `scripts/dev.sh live start`, then `live action..` one step at a time: each prints what changed in the app's state (undo steps, tiles, last actions, problems), its picture, and where every thread is if it froze; `live stop` after. Say what you expect before each step; two wrong guesses in a row: step back. `scripts/dev.sh narrow action..` repeats it with each engine part off: the part without which the problem is gone is where to look. No pen pressure there (it is a mouse). A bug found ends as a test.
+## Working here
+- Git: work on `main`; branch only if the user asks. Nix builds see only tracked files: `git add` new ones.
+- Find files: the map below names the crates, `scripts/agents-map.sh files <crate..>` their files with size and purpose. Open only what the task needs; over ~800 lines, `grep -n "fn name"` and read a range.
+- Every source file starts with a `//!` header saying what it is for: read it before editing, update it when that changes.
+- Never loop: do not run what cannot change your next step. Same code, same result. After two fixes that failed the same way, find the cause (log, picture, smaller test) or tell the user. Never sleep or poll: the scripts end by themselves.
+- Spare the SSD: finish the edits, then build (~1 GB written after an edit in a low crate). Throwaway files go to memory (tests: `std::env::temp_dir()`, scripts: `in_ram`).
+- Improve this file: when a line is wrong, or something lasting would have saved you real time, rewrite the line it belongs to rather than add one. `scripts/agents-map.sh` writes the map, and as the pre-commit hook checks size, flags and paths.
+
+## Code
+- Crates are a one-way graph: a lower one never uses a higher one. New code goes in the lowest crate that has what it needs, GTK only in crates marked gtk. Make an item `pub` only when another crate needs it; test helpers for other crates go behind a `testing` feature. External dependencies: `name.workspace = true`, version in the root `Cargo.toml`.
+- GPU only: new features get no CPU twin. Without a device strokes draw nothing and effects leave the layer as it was. Two exceptions, compared by tests: `inku_mip::cpu` (bit-exact reference of the mip filters) and `EffectKind::run_cpu` (what the GPU does not do, plus ordered dither and angled pixel sort).
+- GPU submits go through `GpuContext::submit(label, …)` / `submit_with`, never `queue.submit`: the flight recorder names what hung.
+- New GPU path or background work: add an `inku_diag::flags` switch that turns it off (Settings > Debug switches).
+- WGSL and CSS live in files beside the module that loads them, via `include_str!`. WGSL fragments are concatenated: end each with a newline.
+- Settings: one `Setting` / `switches!` line each in `crates/inku-settings/src/lib.rs`.
+- Icons: a `Shape` in `crates/inku-ui/src/icon.rs`, never a text symbol or a theme icon.
+- Music background: a number that is a matter of taste is a knob in `crates/inku-backdrop/src/tune.rs` (`K::Name.get()`, WGSL `tune(K_KEY)`), never a bare constant. The user's own tuning is `~/.local/share/inku/music-background.conf` (only what they changed); asked to make it the base, put those numbers into the table.
+- Logs let an AI with little context find a fault: what happened, what it means for the user, the numbers that tell causes apart. `warn`/`error` only for real problems, `note` for detail, `metric_because` for slowness with its cause, `inku_diag::actions::did("..")` in every new thing a user can do. Never per frame, tile or event. No names or paths.
+
+## Testing
+- `scripts/dev.sh check [crate..] [word..]`: clippy with 0 warnings, this file, and the tests of what changed (words: only tests named so). It enters the Nix shell itself and names the full output (`target/check/<crate>.txt`): grep that. "SKIPPED" tests tested nothing. Not bare `cargo test -p`, which builds wgpu again for each crate.
+- How much: while working, the one test that would show the fault. Before calling work done, a plain `check` once. `check --deep` (every test and the references window's trial; CI runs it on every push) only for saving, undo, GPU sync or device loss, shared shaders, the references window, or a release. Docs need none.
+- Tests are inline `#[cfg(test)]`, no tests/ dir. One needing the GPU starts with `inku_gpu::wait_until_ready()`.
+- References window: a new feature gets a step in `crates/inku-refs/src/trial.rs`, whose header has the commands and flags (`INKU_REFS_TRIAL`, `INKU_REFS_SPEED`).
+- After an intended pixel change, re-record. Brushes: `INKU_GOLDEN_PNG=dir` writes the pictures to review, then `INKU_BLESS=1 cargo test -p inku-brush golden`. Effects: `INKU_BLESS=1 cargo test -p inku-fx golden`.
+- Performance: `scripts/bench.sh -b HEAD [scenarios]` compares with HEAD and prints the verdict (`-l` lists scenarios, `-B 'K=V'` compares a flag, `-h` the rest). It runs out of sight: never pass `-D` or `-w` unless asked. The numbers stay in its session dir: grep, never cat. How to read them: `head -80 crates/inku/src/bench/mod.rs`.
+- What is heard, or which effects come: run `INKU_SOUND_SHOW="/dev/null tour 2b2d42,ef476f 560x380 0 report"` on the ignored `sound_show` test of `inku-backdrop` before and after, and the ignored `real_songs` tests with `INKU_SONGS=dir` (see `inku_audio::testing::each_real`). Never put songs in the repo.
+
+## Finding a fault
+- The user's own runs: `scripts/dev.sh report` (their newest problem report, `report.md` first), `scripts/dev.sh log` (newest log, problems first). GPU hangs and device loss also leave `gpu-report-*.txt` beside the log (`~/.cache/inku`).
+- Never open the app on the user's screen. See a change yourself: `scripts/dev.sh try [K=V..] [action..]` runs the app out of sight, does the actions, prints what is wrong and its picture (`app:inku-refs open:folder` for the references window; exit 1 is a problem). Actions: `head -40 scripts/dev.sh`.
+- Step by step: `scripts/dev.sh live start`, `live action..`, `live stop`. Each step prints what changed in the app's state, its picture, and where every thread is if it froze. Say what you expect before each one. Neither has pen pressure. A tooltip needs several small moves and ~2 s.
+- `scripts/dev.sh narrow action..` repeats it with each engine part off: look in the part without which the problem is gone.
+- A bug found ends as a test.
+
+## Release
+`scripts/release.sh [patch|minor|major|X.Y.Z]` bumps, tags and pushes; CI builds, publishes and writes `release.json`, which is never edited by hand.
+
+## Flags
+Off with `=0`:
+- `INKU_GPU_CANVAS` the GPU compositor; `INKU_GPU_STROKES` strokes shown without readback; `INKU_GPU_FENCE` the dmabuf fence; `INKU_GPU_EFFECTS` effect previews from the GPU canvas's tiles
+- `INKU_ASYNC_READBACK` brush readback without blocking; `INKU_ASYNC_WRITES` readbacks written into the document on a thread; `INKU_FULL_RESIDENCY` every tile kept on the GPU
+- `INKU_FREE_FRAMES` frames paced by `inku_ui::pacing` instead of GTK's vsync; `INKU_PERF` frame timing
+- `INKU_BACKDROP_LENS` the background's trails, glow and depth of field; `INKU_BACKDROP_FLUID` its fluid
+
+To look or provoke:
+- `INKU_SHOW=pen:tip` opens the brush editor (tool:page), `settings:debug` Settings, `effects` the effect menu
+- `INKU_GPU_LOSE=secs` destroys the GPU device then
+- `INKU_SOUND=demo` moves the background to a made-up beat; `INKU_SOUND_TRACE=file.tsv` writes what is heard and how old it is when drawn
+
+In tests: `INKU_TEST_STRICT=1` a skipped test fails; on ignored tests, `INKU_FX_GALLERY=dir` draws the effects, `INKU_SHOWCASE=out.png` the wet brushes, `INKU_SOUND_SHOW=out.rgb` a video of the background, `INKU_SOUND_NODE=name` picks the PipeWire output to hear, `INKU_SCORES=out.tsv` writes how well each effect suits a song.
 
 ## Crates (auto-generated from their `Cargo.toml`, do not edit)
 <!-- map:start -->

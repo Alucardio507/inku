@@ -30,6 +30,7 @@ use inku_doc::select::Selection;
 use inku_core::raster::{round_outline, round_outline_scaled, IRect};
 use inku_core::looking::{fit_zoom, pivot, readout, roll_wheel, zoom_wheel, Framing, HeldView, ViewDrag};
 use inku_render::scene::{corner_radius, valued, enter_canvas_space, guarded, FilterMode, Floating, Scene, Shown, BACKDROP};
+use inku_ui::icon;
 use inku_ui::notice::{card, rounded, smoothstep, Notice, NOTICE_IN_US};
 use inku_core::view::{View, MAX_ZOOM};
 use gtk4 as gtk;

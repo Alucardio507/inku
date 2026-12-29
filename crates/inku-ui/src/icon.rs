@@ -3,7 +3,7 @@
 use crate::theme;
 use gtk4 as gtk;
 use gtk::subclass::prelude::*;
-use gtk::{glib, graphene, gsk, prelude::*};
+use gtk::{gdk, glib, graphene, gsk, prelude::*};
 use std::cell::Cell;
 
 /// What an icon shows: lines and filled shapes, as SVG paths on a square of `SIDE`.
@@ -13,7 +13,37 @@ pub struct Shape {
     pub filled: &'static str,
 }
 
-const SIDE: i32 = 18;
+pub const SIDE: i32 = 18;
+
+impl Shape {
+    /// Drawn with its corner at (0, 0), `SIDE` large; `edge`: over a picture, with an edge of the ground's colour.
+    pub fn draw(self, snap: &gtk::Snapshot, colour: &gdk::RGBA, edge: bool) {
+        let stroke = |width: f32| {
+            let stroke = gsk::Stroke::new(width);
+            stroke.set_line_cap(gsk::LineCap::Round);
+            stroke.set_line_join(gsk::LineJoin::Round);
+            stroke
+        };
+        if let Ok(lines) = gsk::Path::parse(self.lines) {
+            if edge {
+                snap.append_stroke(&lines, &stroke(3.6), &theme::rgba(theme::now().ground, 0.45));
+            }
+            snap.append_stroke(&lines, &stroke(1.5), colour);
+        }
+        if let Ok(filled) = gsk::Path::parse(self.filled) {
+            snap.append_fill(&filled, gsk::FillRule::Winding, colour);
+        }
+    }
+
+    /// The same for a card drawn by hand: its corner at (x, y), `side` large.
+    pub fn draw_at(self, snap: &gtk::Snapshot, (x, y): (f32, f32), side: f32, colour: &gdk::RGBA) {
+        snap.save();
+        snap.translate(&graphene::Point::new(x, y));
+        snap.scale(side / SIDE as f32, side / SIDE as f32);
+        self.draw(snap, colour, false);
+        snap.restore();
+    }
+}
 
 macro_rules! shapes {
     ($($(#[$doc:meta])* $name:ident = $lines:literal, $filled:literal;)*) => {
@@ -80,11 +110,15 @@ shapes! {
     DOWN = "M5 7L9 11L13 7", "";
     UP = "M5 11L9 7L13 11", "";
     SWAP = "M3 6H14M11.3 3.3L14 6L11.3 8.7M15 12H4M6.7 9.3L4 12L6.7 14.7", "";
+    UP_DOWN = "M6 15V4M3.3 6.7L6 4L8.7 6.7M12 3V14M9.3 11.3L12 14L14.7 11.3", "";
+    TIMES = "M5 5L13 13M13 5L5 13", "";
+    DIVIDE = "M3.5 9h11", "M7.6 4.7a1.4 1.4 0 1 0 2.8 0a1.4 1.4 0 1 0 -2.8 0zM7.6 13.3a1.4 1.4 0 1 0 2.8 0a1.4 1.4 0 1 0 -2.8 0z";
     EYE = "M2 9C5 4.2 13 4.2 16 9C13 13.8 5 13.8 2 9z", "M7 9a2 2 0 1 0 4 0a2 2 0 1 0 -4 0z";
     EYE_OFF = "M2 9C5 4.2 13 4.2 16 9C13 13.8 5 13.8 2 9zM4 14.5L14 3.5", "";
     WARNING = "M9 2.5L16 15H2zM9 7v3.8", "M8.1 13a.9 .9 0 1 0 1.8 0a.9 .9 0 1 0 -1.8 0z";
     INFO = "M2.5 9a6.5 6.5 0 1 0 13 0a6.5 6.5 0 1 0 -13 0zM9 8.5v4", "M8.1 5.8a.9 .9 0 1 0 1.8 0a.9 .9 0 1 0 -1.8 0z";
     CLOCK = "M2.5 9a6.5 6.5 0 1 0 13 0a6.5 6.5 0 1 0 -13 0zM9 5V9L11.8 10.8", "";
+    OPACITY = "M9 2.5C8 5 4 8 4 11a5 5 0 0 0 10 0C14 8 10 5 9 2.5z", "M4.8 11a4.2 4.2 0 0 0 8.4 0z";
     // Time, and chance.
     PAUSE = "M6 4v10M12 4v10", "";
     STEP = "M4.5 4V14L11.5 9zM14 4v10", "";
@@ -121,21 +155,7 @@ mod imp {
             // (In the middle, where a style makes it larger than the icon.)
             let (w, h) = (self.obj().width() - SIDE, self.obj().height() - SIDE);
             snap.translate(&graphene::Point::new(w as f32 / 2.0, h as f32 / 2.0));
-            let stroke = |width: f32| {
-                let stroke = gsk::Stroke::new(width);
-                stroke.set_line_cap(gsk::LineCap::Round);
-                stroke.set_line_join(gsk::LineJoin::Round);
-                stroke
-            };
-            if let Ok(lines) = gsk::Path::parse(shape.lines) {
-                if self.edged.get() {
-                    snap.append_stroke(&lines, &stroke(3.6), &theme::rgba(theme::now().ground, 0.45));
-                }
-                snap.append_stroke(&lines, &stroke(1.5), &colour);
-            }
-            if let Ok(filled) = gsk::Path::parse(shape.filled) {
-                snap.append_fill(&filled, gsk::FillRule::Winding, &colour);
-            }
+            shape.draw(snap, &colour, self.edged.get());
         }
     }
 }
@@ -190,6 +210,27 @@ pub fn toggle(shape: Shape, text: &str) -> gtk::ToggleButton {
     let (row, _) = labelled(shape, text);
     row.set_halign(gtk::Align::Center);
     gtk::ToggleButton::builder().child(&row).focusable(false).build()
+}
+
+/// A key or gesture, as a small keycap.
+pub fn key(text: &str) -> gtk::Label {
+    gtk::Label::builder().label(text).css_classes(["ink-key"]).build()
+}
+
+/// A tooltip of what `widget` can do, a row each: icon, name, and the keys or gestures for it.
+pub fn tip(widget: &impl IsA<gtk::Widget>, rows: &[(Shape, &str, &[&str])]) {
+    let table = gtk::Grid::builder().row_spacing(6).column_spacing(18).build();
+    for (y, &(shape, name, keys)) in (0..).zip(rows) {
+        table.attach(&labelled(shape, name).0, 0, y, 1, 1);
+        let caps = gtk::Box::builder().spacing(4).halign(gtk::Align::End).build();
+        keys.iter().for_each(|k| caps.append(&key(k)));
+        table.attach(&caps, 1, y, 1, 1);
+    }
+    widget.set_has_tooltip(true);
+    widget.connect_query_tooltip(move |_, _, _, _, tooltip| {
+        tooltip.set_custom(Some(&table));
+        true
+    });
 }
 
 #[cfg(test)]

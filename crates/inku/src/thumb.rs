@@ -12,7 +12,7 @@
 use gtk4 as gtk;
 use gtk::subclass::prelude::*;
 use gtk::{gdk, glib, graphene, gsk, prelude::*};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use crate::canvas::{level_fade, CHECKER_LEVELS};
@@ -155,6 +155,72 @@ pub fn push_rounded_clip(snap: &gtk::Snapshot, rect: &graphene::Rect, radius: f3
     snap.push_rounded_clip(&gsk::RoundedRect::new(*rect, corner, corner, corner, corner));
 }
 
+/// The part of a picture that is in view, framed over it in the accent; gone, softly, while all of it is in view.
+#[derive(Default)]
+pub struct ViewFrame {
+    /// How much of it shows (none yet: the first time it is simply there, or not), and when that was.
+    shown: Cell<Option<(f32, i64)>>,
+    /// Where it was last (x, y, width, height, each 0..1 of the picture).
+    at: Cell<(f64, f64, f64, f64)>,
+}
+
+impl ViewFrame {
+    const FADE: f32 = 0.22; // seconds
+    const LINE: f32 = 1.5;
+
+    /// `view`: what is in view of the picture in `rect`, whose corners are rounded by `radius`.
+    pub fn draw(&self, thumb: &Thumb, snap: &gtk::Snapshot, rect: &graphene::Rect, radius: f32, view: Option<(f64, f64, f64, f64)>) {
+        if let Some(view) = view {
+            self.at.set(view);
+        }
+        let goal = if view.is_some_and(|v| !all_of_it(v)) { 1.0_f32 } else { 0.0 };
+        let now = thumb.frame_clock().map_or_else(glib::monotonic_time, |c| inku_ui::pacing::frame_time(&c));
+        let shown = self.shown.get().map_or(goal, |(was, then)| {
+            // (At most two frames' worth: a thumbnail at rest is not drawn every frame.)
+            let step = ((now - then) as f32 / 1e6).clamp(0.0, 1.0 / 30.0) / Self::FADE;
+            if goal > was { (was + step).min(goal) } else { (was - step).max(goal) }
+        });
+        self.shown.set(Some((shown, now)));
+        if shown != goal {
+            thumb.redraw_soon();
+        }
+        if shown <= 0.0 {
+            return;
+        }
+        let theme = crate::theme::now();
+        let frame = frame_shape(rect, radius, self.at.get());
+        let [a, b, c, d] = frame.corner().map(|c| graphene::Size::new(c.width() - Self::LINE, c.height() - Self::LINE));
+        let inside = gsk::RoundedRect::new(frame.bounds().inset_r(Self::LINE, Self::LINE), a, b, c, d);
+        snap.push_opacity(inku_ui::notice::smoothstep(shown) as f64);
+        // (The ground's colour along it: an accent like the drawing still shows.)
+        snap.append_border(&inside, &[1.0; 4], &[crate::theme::rgba(theme.ground, 0.65); 4]);
+        snap.append_border(&frame, &[Self::LINE; 4], &[crate::theme::rgba(theme.accent, 1.0); 4]);
+        snap.pop();
+    }
+}
+
+/// Whether nothing worth a frame is out of view (less than a pixel of the thumbnail).
+fn all_of_it((_, _, w, h): (f64, f64, f64, f64)) -> bool {
+    w > 0.985 && h > 0.985
+}
+
+/// The frame round `view` of the picture in `rect`: never outside it, and in the picture's own
+/// rounded corners rounded along with them (a square corner there would be cut off slanting).
+fn frame_shape(rect: &graphene::Rect, radius: f32, (x, y, w, h): (f64, f64, f64, f64)) -> gsk::RoundedRect {
+    let along = |from: f64, size: f64, whole: f32| {
+        let size = (size as f32 * whole).round().max(7.0).min(whole); // (still a frame when zoomed far in)
+        ((from as f32 * whole).round().min(whole - size), size)
+    };
+    let ((x, w), (y, h)) = (along(x, w, rect.width()), along(y, h, rect.height()));
+    let (right, below) = (rect.width() - x - w, rect.height() - y - h);
+    let corner = |dx: f32, dy: f32| {
+        let r = (radius - dx.max(dy)).max(2.5).min(w * 0.5).min(h * 0.5);
+        graphene::Size::new(r, r)
+    };
+    let at = graphene::Rect::new(rect.x() + x, rect.y() + y, w, h);
+    gsk::RoundedRect::new(at, corner(x, y), corner(right, y), corner(right, below), corner(x, below))
+}
+
 /// The canvas's transparent-paper tone with the breathing checker over `rect` (anchored at its
 /// top-left corner), squares `cell` logical pixels wide, at a fade `level`. `scale` is the
 /// widget's scale factor, so the tile's pixels are device pixels.
@@ -218,7 +284,19 @@ fn checker_pixels(cell: u32, fade: f32) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::checker_pixels;
+    use super::*;
+
+    #[test]
+    fn the_frame_follows_the_rounded_corners_and_stays_in_the_picture() {
+        let picture = graphene::Rect::new(5.0, 0.0, 40.0, 40.0);
+        let radii = |r: &gsk::RoundedRect| r.corner().map(|c| c.width());
+        let f = frame_shape(&picture, 8.0, (0.0, 0.0, 0.5, 1.0));
+        assert_eq!(radii(&f), [8.0, 2.5, 2.5, 8.0], "round where the picture is, on the left");
+        let f = frame_shape(&picture, 8.0, (0.999, 0.999, 0.001, 0.001));
+        let b = f.bounds();
+        assert!(b.width() >= 7.0 && b.x() + b.width() <= 45.0 && b.y() + b.height() <= 40.0, "{b:?}");
+        assert!(all_of_it((0.0, 0.0, 1.0, 1.0)) && !all_of_it((0.0, 0.1, 1.0, 0.9)));
+    }
 
     #[test]
     fn checker_tile_is_flat_paper_when_faded_out_and_dithered_between_levels() {

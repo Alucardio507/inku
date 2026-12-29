@@ -54,7 +54,7 @@ pub(super) fn ask_column() -> gtk::Box {
     card
 }
 
-/// Badge, title and one line of what it means, centred.
+/// Badge, title and one line of what it means ("": nothing to add), centred.
 pub(super) fn ask_head(shape: icon::Shape, title: &str, detail: &str) -> gtk::Box {
     let badge = Icon::new(shape);
     badge.add_css_class("ink-ask-badge");
@@ -63,7 +63,7 @@ pub(super) fn ask_head(shape: icon::Shape, title: &str, detail: &str) -> gtk::Bo
     title.set_justify(gtk::Justification::Center);
     title.set_wrap(true);
     title.set_max_width_chars(28);
-    let detail = gtk::Label::new(Some(detail));
+    let detail = gtk::Label::builder().label(detail).visible(!detail.is_empty()).build();
     detail.add_css_class("ink-ask-detail");
     detail.set_justify(gtk::Justification::Center);
     detail.set_wrap(true);
@@ -82,8 +82,7 @@ pub(super) fn ask_button(shape: icon::Shape, label: &str, key: Option<&str>) -> 
     row.append(&Icon::new(shape));
     row.append(&gtk::Label::new(Some(label)));
     if let Some(k) = key {
-        let k = gtk::Label::new(Some(k));
-        k.add_css_class("ink-ask-key");
+        let k = icon::key(k);
         k.set_valign(gtk::Align::Center);
         row.append(&k);
     }
