@@ -162,8 +162,22 @@ struct Shared {
     tick: u64,
 }
 
+/// The passes, being made on a thread; None in it: they cannot be.
+type Making = std::sync::mpsc::Receiver<Option<(Arc<GpuContext>, (Passes, wgpu::Buffer))>>;
+
+fn shader() -> String {
+    tune::wgsl() + &fluid::wgsl() + SHADER
+}
+
 impl Gpu {
+    #[cfg(test)]
     fn new(ctx: Arc<GpuContext>) -> Option<Gpu> {
+        let made = Gpu::make(&ctx, &shader())?;
+        Some(Gpu::with(ctx, made))
+    }
+
+    /// Everything that can be made on any thread: the driver compiles the shaders here, up to a second of work.
+    fn make(ctx: &GpuContext, shader: &str) -> Option<(Passes, wgpu::Buffer)> {
         let device = &ctx.device;
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
@@ -172,13 +186,35 @@ impl Gpu {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let passes = Passes::new(device, &(tune::wgsl() + SHADER), &uniforms);
+        let passes = Passes::new(device, shader, &uniforms);
         if let Some(error) = pollster::block_on(scope.pop()) {
             inku_diag::log::warn(format!("living background off: {error}"));
             return None;
         }
+        Some((passes, uniforms))
+    }
+
+    /// `make` on a thread of its own (drawing never waits for it).
+    fn start(ctx: Arc<GpuContext>) -> Option<Making> {
+        let (done, made) = std::sync::mpsc::channel();
+        let shader = shader();
+        let make = move || {
+            let passes = Gpu::make(&ctx, &shader);
+            let _ = done.send(passes.map(|p| (ctx, p))); // (nobody waits any more: the window is gone)
+        };
+        match std::thread::Builder::new().name("inku-backdrop".into()).spawn(make) {
+            Ok(_) => Some(made),
+            Err(e) => {
+                inku_diag::log::warn(format!("living background off: no thread to make it on ({e})"));
+                None
+            }
+        }
+    }
+
+    /// The rest, on GTK's thread.
+    fn with(ctx: Arc<GpuContext>, (passes, uniforms): (Passes, wgpu::Buffer)) -> Gpu {
         let shared = Shared::new(&ctx);
-        Some(Gpu { ctx, passes, uniforms, target: None, slots: Vec::new(), serial: 0, shared })
+        Gpu { ctx, passes, uniforms, target: None, slots: Vec::new(), serial: 0, shared }
     }
 
     /// Draw one picture per entry of `frames` (at most `AHEAD`), each into its own free shared
@@ -345,6 +381,34 @@ impl Gpu {
         run(); // (the GPU wakes up)
         run()
     }
+
+    /// What each pass of the last picture takes the GPU (ms), in the order they are drawn: the middle one of many.
+    fn costs_ms(&mut self, u: &Uniforms) -> Vec<f64> {
+        const MANY: usize = 60;
+        let device = self.ctx.device.clone();
+        let view = self.target.as_ref().expect("drawn before").0.create_view(&Default::default());
+        let mut all: Vec<Vec<f64>> = Vec::new();
+        for _ in 0..MANY {
+            let set = device.create_query_set(&wgpu::QuerySetDescriptor { label: None, ty: wgpu::QueryType::Timestamp, count: 128 });
+            let buffer = |usage| device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 1024, usage, mapped_at_creation: false });
+            let (to, read) = (buffer(wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC), buffer(wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ));
+            passes::TIMED.set(Some((set.clone(), 0)));
+            let mut encoder = device.create_command_encoder(&Default::default());
+            self.passes.draw(&mut encoder, &view, u, 0);
+            let many = passes::TIMED.take().expect("set above").1;
+            encoder.resolve_query_set(&set, 0..2 * many, &to, 0);
+            encoder.copy_buffer_to_buffer(&to, 0, &read, 0, 1024);
+            let sent = self.ctx.submit("backdrop cost", Some(encoder.finish()));
+            read.slice(..).map_async(wgpu::MapMode::Read, |_| ());
+            assert!(self.ctx.wait(Some(sent), None));
+            let bytes = read.slice(..).get_mapped_range().expect("mapped").to_vec();
+            let at: Vec<u64> = bytes.as_chunks::<8>().0.iter().map(|b| u64::from_le_bytes(*b)).collect();
+            let tick = self.ctx.queue.get_timestamp_period() as f64 / 1e6;
+            all.resize(many as usize, Vec::new());
+            all.iter_mut().enumerate().for_each(|(i, a)| a.push(at[2 * i + 1].wrapping_sub(at[2 * i]) as f64 * tick));
+        }
+        all.iter_mut().map(|a| { a.sort_by(f64::total_cmp); a[MANY / 2] }).collect()
+    }
 }
 
 impl Uniforms {
@@ -454,6 +518,7 @@ struct Look {
 /// The background's state, owned by the canvas.
 pub struct Backdrop {
     gpu: Option<Gpu>,
+    making: Option<Making>,
     /// The GPU path failed for good: stay flat.
     broken: bool,
     shown: Option<gdk::Texture>,
@@ -485,6 +550,7 @@ impl Backdrop {
         let goal = blob_colours(&Palette { colours: lab, weights: [0.2; 5] });
         Backdrop {
             gpu: None,
+            making: None,
             broken: false,
             shown: None,
             last_us: 0,
@@ -562,12 +628,27 @@ impl Backdrop {
         self.last_us = now_us;
 
         if self.gpu.is_none() {
-            let Some(ctx) = inku_gpu::shared_context() else { return }; // (not ready yet)
-            self.gpu = Gpu::new(ctx);
-            if self.gpu.is_none() {
+            use std::sync::mpsc::TryRecvError;
+            let made = match &self.making {
+                Some(making) => making.try_recv(),
+                None => {
+                    let Some(ctx) = inku_gpu::shared_context() else { return }; // (not ready yet)
+                    self.making = Gpu::start(ctx);
+                    if self.making.is_some() { Err(TryRecvError::Empty) } else { Ok(None) }
+                }
+            };
+            if let Err(TryRecvError::Empty) = made {
+                return; // (plain until then)
+            }
+            self.making = None;
+            if let Err(TryRecvError::Disconnected) = made {
+                inku_diag::log::warn("living background off: making it panicked");
+            }
+            let Some((ctx, made)) = made.ok().flatten() else {
                 self.broken = true;
                 return;
-            }
+            };
+            self.gpu = Some(Gpu::with(ctx, made));
         }
         if !busy && now_us - self.palette_us >= PALETTE_US {
             self.palette_us = now_us;
@@ -813,6 +894,7 @@ impl Anim {
         let t = sec * 0.3 + self.pulse.flow();
         let (blob, mut warp) = paths(t, self.seed, size, w as f32 / h as f32);
         warp[1][2] = small;
+        warp[1][3] = self.wake.live() as u8 as f32;
         let mut u = Uniforms {
             a: [w as f32, h as f32, t as f32, self.seed],
             b: [

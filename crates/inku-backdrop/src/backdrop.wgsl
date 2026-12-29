@@ -96,9 +96,38 @@ fn linear(lab: vec3<f32>) -> vec3<f32> {
         -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s);
 }
 
-fn shows(lab: vec3<f32>) -> bool {
-    let c = linear(lab);
-    return all(c >= vec3<f32>(-0.002)) && all(c <= vec3<f32>(1.002));
+// How much of a colour (`ab`, at the lightness `l`) a screen can show, 0..1.
+// (Every channel of `linear` is a cubic in that: worked out once, looking at one more amount costs next to nothing. This is in
+// every pass many times over, and what the shaders are in size and registers is what they cost.)
+fn showable(l: f32, ab: vec2<f32>) -> f32 {
+    let m = vec3<f32>(dot(ab, vec2<f32>(0.3963377774, 0.2158037573)), dot(ab, vec2<f32>(-0.1055613458, -0.0638541728)), dot(ab, vec2<f32>(-0.0894841775, -1.2914855480)));
+    let to_rgb = mat3x3<f32>(4.0767416621, -1.2684380046, -0.0041960863, -3.3077115913, 2.6097574011, -0.7034186147, 0.2309699292, -0.3413193965, 1.7076147010);
+    let one = 3.0 * l * l * (to_rgb * m);
+    let two = 3.0 * l * (to_rgb * (m * m));
+    let three = to_rgb * (m * m * m);
+    // (By how much it is past what a screen shows, < 0 = within.)
+    var past = vec2<f32>(abs(l * l * l - 0.5) - 0.502, 0.0);
+    let all = abs(l * l * l + one + two + three - 0.5);
+    past.y = max(all.x, max(all.y, all.z)) - 0.502;
+    if past.y <= 0.0 {
+        return 1.0;
+    }
+    var from_ = 0.0;
+    var wide = 1.0;
+    for (var i = 0; i < 8; i++) {
+        wide *= 0.5;
+        let x = from_ + wide;
+        let c = abs(((three * x + two) * x + one) * x + l * l * l - 0.5);
+        let v = max(c.x, max(c.y, c.z)) - 0.502;
+        if v <= 0.0 {
+            from_ = x;
+            past.x = v;
+        } else {
+            past.y = v;
+        }
+    }
+    // (Straight between the last two: in steps each would show as a band.)
+    return from_ + wide * clamp(past.x / (past.x - past.y), 0.0, 1.0);
 }
 
 // OKLab -> sRGB-encoded (linear channels clamped: the palette is already in gamut).
@@ -131,21 +160,7 @@ fn deepen(lab: vec3<f32>, k: f32) -> vec3<f32> {
     // (As rich as a screen can show it, no richer: past that the hue would go.)
     let want = length(full);
     let ab = full / max(want, 1e-5);
-    var low = 0.0;
-    var high = 1.0;
-    if !shows(vec3<f32>(l, ab * want)) {
-        // (Finely: in fewer steps each would show as a band.)
-        for (var i = 0; i < 10; i++) {
-            let mid = 0.5 * (low + high);
-            if shows(vec3<f32>(l, ab * want * mid)) {
-                low = mid;
-            } else {
-                high = mid;
-            }
-        }
-        return vec3<f32>(l, ab * want * low);
-    }
-    return vec3<f32>(l, ab * want);
+    return vec3<f32>(l, ab * want * showable(l, ab * want));
 }
 
 // `ink` laid over a colour. Where that makes it darker it goes there through deeper colours, not through mud.

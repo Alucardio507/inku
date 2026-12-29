@@ -260,6 +260,7 @@ fn sound_show() {
         gpu.submit(look.w, look.h, &look.u, false);
         if how.contains(&"cost") {
             println!("COST at {}x{}: {:.3} ms of GPU a picture", look.w, look.h, gpu.cost_ms(&look.u));
+            println!("COST by pass: {}", gpu.costs_ms(&look.u).iter().map(|ms| format!("{ms:.3}")).collect::<Vec<_>>().join(" "));
         }
         let (w, h, px) = collected(&mut gpu);
         // (Every frame the same size, whatever was drawn; `full`: a still as it is on the screen.)

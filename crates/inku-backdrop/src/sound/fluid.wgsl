@@ -10,6 +10,9 @@
 @group(3) @binding(2) var press_: texture_2d<f32>;  // the pressure, and what has to go out of each place
 @group(3) @binding(3) var fluidly: sampler;
 @group(3) @binding(4) var given_: texture_2d<f32>;  // what shone in the last picture (w: how much)
+// (`fs_soft`: the energy spread as far as it is seen, worked out once and smaller, not for every px of the picture anew.)
+@group(3) @binding(5) var near_: texture_2d<f32>;   // as it is seen from near by; w: as the poster's paper is cut
+@group(3) @binding(6) var deep_: texture_2d<f32>;   // as it glows deep down
 
 fn fluid_uv(s: vec2<f32>) -> vec2<f32> {
     return (on_screen(s) / window_() + OVER) / (1.0 + 2.0 * OVER);
@@ -200,10 +203,17 @@ fn fs_squeezed(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_pressed(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    // (The mean of the four beside it less what has to go out, `STEPS` times over: how much each px round here tells in that is always the
+    // same, so it is one sum. A pass costs far more than what is done in it.)
     let p = vec2<i32>(pos.xy);
-    let here = press_at(p);
-    let all = press_at(p + vec2<i32>(1, 0)).x + press_at(p - vec2<i32>(1, 0)).x + press_at(p + vec2<i32>(0, 1)).x + press_at(p - vec2<i32>(0, 1)).x;
-    return vec4<f32>(0.25 * (all - here.y), here.y, 0.0, 1.0);
+    var all = 0.0;
+    for (var y = -STEPS; y <= STEPS; y++) {
+        let wide = STEPS - abs(y);
+        for (var x = -wide; x <= wide; x++) {
+            all += dot(PRESSES[abs(y) * (STEPS + 1) + abs(x)], press_at(p + vec2<i32>(x, y)));
+        }
+    }
+    return vec4<f32>(all, press_at(p).y, 0.0, 1.0);
 }
 
 @fragment
@@ -374,22 +384,41 @@ fn impulses(turn: f32, far: f32) -> f32 {
 // What glows deep down: larger, slower, and out of focus.
 fn beneath(s: vec2<f32>) -> vec3<f32> {
     let on = s - u.sound.middle.xy;
-    return soft_at(u.sound.middle.xy + 0.62 * vec2<f32>(on.x * 0.94 - on.y * 0.34, on.x * 0.34 + on.y * 0.94), 0.045 * u.sound.middle.z, 12);
+    return textureSampleLevel(deep_, fluidly, fluid_uv(u.sound.middle.xy + 0.62 * vec2<f32>(on.x * 0.94 - on.y * 0.34, on.x * 0.34 + on.y * 0.94)), 0.0).xyz;
 }
 
 // The energy seen at a place. `waves`: what runs through it as light in the air (bass, voice), which wakes what is there.
-fn energy(s: vec2<f32>, waves: vec2<f32>, haze: f32) -> vec3<f32> {
+fn energy(s: vec2<f32>, waves: vec2<f32>) -> vec3<f32> {
+    let all = textureSampleLevel(near_, fluidly, fluid_uv(s), 0.0).xyz;
+    let gathers = all.x + all.y + all.z;
+    return all + vec3<f32>(waves, 0.0) * mix(0.35, 0.8, wildly()) * gathers / (1.0 + gathers);
+}
+
+struct Soft {
+    @location(0) near: vec4<f32>,
+    @location(1) deep: vec4<f32>,
+};
+
+@fragment
+fn fs_soft(@builtin(position) pos: vec4<f32>) -> Soft {
+    let s = fluid_place(pos.xy / vec2<f32>(textureDimensions(soup_)));
     let size = u.sound.middle.z;
+    let deep = vec4<f32>(soft_at(s, 0.045 * size, 12), 1.0);
+    if canvas_distance(s) < -UNSEEN {
+        return Soft(vec4<f32>(0.0), deep); // (deep down one sees in under the canvas)
+    }
+    let haze = textureSampleLevel(coarse_deep, smoothly, small(s), 0.0).z;
     let near = soft_at(s, mix(0.004, 0.022, haze) * size, 16);
     // (Bright is what holds more than what is round it: however much there is of it all, it gathers somewhere and is thin elsewhere.)
     let v = soft_at(s, 0.13 * size, 12);
     let round_ = v.x + v.y + v.z;
     let own = near.x + near.y + near.z;
     let stands_out = pow((own + 0.10) / (round_ + 0.10), 1.3);
-    var all = near * min(stands_out, 2.2) * (1.6 / (1.0 + 1.6 * round_));
-    let gathers = all.x + all.y + all.z;
-    all += vec3<f32>(waves, 0.0) * mix(0.35, 0.8, wildly()) * gathers / (1.0 + gathers);
-    return all;
+    var paper = 0.0;
+    if u.sound.cut.z > 0.003 {
+        paper = dot(soft_at(s, 0.034 * size, 64), vec3<f32>(1.0));
+    }
+    return Soft(vec4<f32>(near * min(stands_out, 2.2) * (1.6 / (1.0 + 1.6 * round_)), paper), deep);
 }
 
 // The ground far down: the drawing's two inks as wide, clean fields that never meet, hardly lighter than it is.
@@ -469,8 +498,7 @@ fn plasma(ground: vec3<f32>, e: vec3<f32>, much: f32, dark: f32) -> vec3<f32> {
 // outlines, a kick pushes all of them outwards, and each throws a little shade on the one below.
 fn poster(ground: vec3<f32>, s: vec2<f32>, away: f32) -> vec3<f32> {
     let size = u.sound.middle.z;
-    let e = soft_at(s, 0.034 * size, 64);
-    let own = e.x + e.y + e.z;
+    let own = textureSampleLevel(near_, fluidly, fluid_uv(s), 0.0).w;
     let steps = max(tune(K_LOOK_POSTER_STEPS), 2.0);
     let far = max(away, 0.0) / size;
     let at = steps * clamp(0.92 * exp(-far / (0.34 * (1.0 + 0.20 * swell()))) + 0.42 * (own / (0.6 + own) - 0.45), 0.0, 0.98);

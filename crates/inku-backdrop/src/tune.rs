@@ -458,7 +458,7 @@ impl K {
 }
 
 fn get(i: usize) -> f32 {
-    NOW.with(|now| now.get()[i])
+    NOW.with(|now| now.as_array_of_cells()[i].get()) // (one of them, not a copy of them all)
 }
 
 /// An effect's (`turns::Extra`): auto, off or on; how much; how picky.

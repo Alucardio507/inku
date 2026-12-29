@@ -3,6 +3,9 @@
 fn wake(s: vec2<f32>) -> vec3<f32> {
     var off = vec2<f32>(0.0);
     var tilt = 0.0;
+    if u.warp[1].w == 0.0 {
+        return vec3<f32>(0.0); // (nothing is stirred)
+    }
     for (var i = 0; i < 12; i++) {
         let at_ = u.wake[i * 2];  // where (x, y), how wide (px), strength
         let way = u.wake[i * 2 + 1]; // the way it went (px, x and y)

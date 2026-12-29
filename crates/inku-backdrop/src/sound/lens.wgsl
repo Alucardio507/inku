@@ -109,7 +109,7 @@ fn fs_discs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let uv = pos.xy / vec2<f32>(textureDimensions(half_));
     let own = textureSampleLevel(half_, smoothly, uv, 0.0);
     let wide = widest();
-    if wide < 0.5 {
+    if wide < 0.5 || canvas_distance(world(uv * window_())) < -UNSEEN - 0.1 * wide {
         return own;
     }
     let from_mid = (uv - 0.5) * window_();
@@ -119,6 +119,9 @@ fn fs_discs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     var all = vec4<f32>(own.rgb, 1.0) * 0.6;
     for (var i = 0; i < 144; i++) {
         let r = sqrt((f32(i) + 0.5) / 144.0);
+        if r > own.a + 0.35 {
+            break; // (from here on none reaches: `reach` below)
+        }
         let a = f32(i) * 2.3999632;
         let blade = fract(a / 1.0471976) * 1.0471976 - 0.5235988;
         let v = r * mix(1.0, 0.866 / cos(blade), 0.6) * vec2<f32>(cos(a), sin(a));
@@ -171,6 +174,9 @@ fn ember(light: vec4<f32>) -> vec4<f32> {
 
 fn in_focus(uv: vec2<f32>) -> vec3<f32> {
     let v = textureSampleLevel(scene_, smoothly, uv, 0.0);
+    if v.a * widest() <= 0.4 {
+        return to_linear(v.rgb);
+    }
     // (Smoothed by half of what lies between two of its taps: none of them shows by itself.)
     var blurred = vec3<f32>(0.0);
     for (var i = 0; i < 8; i++) {

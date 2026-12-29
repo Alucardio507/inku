@@ -10,6 +10,7 @@ use super::{Heard, smoothstep};
 use std::array::from_fn;
 use std::collections::VecDeque;
 use std::f32::consts::{PI, TAU};
+use std::sync::LazyLock;
 
 /// Lines at once, the main one counted (it is the first), and points on each, from straight above round to there again.
 pub(super) const LINES: usize = 13;
@@ -40,33 +41,36 @@ impl View {
     }
 
     /// `loosened` in scope.wgsl, for a place so far from the canvas's middle.
-    fn loosened(&self, on: [f32; 2], away: f32) -> f32 {
-        let half = self.half.map(|v| v.max(1.0));
-        let least = half[0].min(half[1]);
-        let r = 0.5 * (least + 1.128 * (half[0] * half[1]).sqrt());
-        let reach = (K::Rounds.get() * self.size().0).max(2.0 * (r - least));
+    fn loosened(&self, on: [f32; 2], away: f32, (r, reach): (f32, f32)) -> f32 {
         (away + (on[0].hypot(on[1]) - r - away) * (1.0 - (-away / reach).exp())).max(0.0)
     }
 
+    /// The circle it comes to there, and how far out that takes (px).
+    fn circle(&self) -> (f32, f32) {
+        let half = self.half.map(|v| v.max(1.0));
+        let least = half[0].min(half[1]);
+        let r = 0.5 * (least + 1.128 * (half[0] * half[1]).sqrt());
+        (r, (K::Rounds.get() * self.size().0).max(2.0 * (r - least)))
+    }
+
     /// The same for the place `away` px off the canvas in a direction.
-    fn towards(&self, turn: f32, away: f32) -> f32 {
-        let way = [turn.sin(), turn.cos()];
-        // (How far from the canvas a place that far along is: it only grows, so halve the way to it.)
-        let off = |r: f32| { let q: [f32; 2] = from_fn(|i| (way[i] * r).abs() - self.half[i].max(1.0)); q[0].max(0.0).hypot(q[1].max(0.0)) + q[0].max(q[1]).min(0.0) };
-        let border = (self.half[0].max(1.0) / way[0].abs().max(1e-6)).min(self.half[1].max(1.0) / way[1].abs().max(1e-6));
-        let (mut near, mut far) = (border, border + 3.0 * away + 1.0);
-        for _ in 0..12 {
-            let mid = 0.5 * (near + far);
-            if off(mid) < away { near = mid } else { far = mid }
-        }
-        self.loosened(way.map(|v| v * near), away)
+    fn towards(&self, way: [f32; 2], away: f32, circle: (f32, f32)) -> f32 {
+        // (That is the canvas grown by `away`, round at its corners: straight out through a side of it, or through the round of a corner.)
+        let (half, along) = (self.half.map(|v| v.max(1.0)), way.map(|v| v.abs().max(1e-6)));
+        let through: [f32; 2] = from_fn(|i| (half[i] + away) / along[i]);
+        let corner = || {
+            let to = along[0] * half[0] + along[1] * half[1];
+            to + (to * to + away * away - half[0] * half[0] - half[1] * half[1]).max(0.0).sqrt()
+        };
+        let near = if through[0] * along[1] <= half[1] { through[0] } else if through[1] * along[0] <= half[0] { through[1] } else { corner() };
+        self.loosened(way.map(|v| v * near), away, circle)
     }
 
     /// How far the furthest corner of the window is (of the size), and how much of the window is free beside the canvas, 0..1.
     fn far(&self) -> (f32, f32) {
         let on = self.window.map(|v| 0.5 * v);
         let away = (on[0] - self.half[0]).max(0.0).hypot((on[1] - self.half[1]).max(0.0));
-        (self.loosened(on, away) / self.size().0, 1.0 - self.size().1.min(1.0))
+        (self.loosened(on, away, self.circle()) / self.size().0, 1.0 - self.size().1.min(1.0))
     }
 }
 
@@ -131,8 +135,16 @@ pub(super) fn dice(n: u32, which: u32) -> f32 {
     (x ^ (x >> 15)) as f32 / u32::MAX as f32
 }
 
+/// Once round, in as many steps as a line has points.
+static SINES: LazyLock<[f32; POINTS]> = LazyLock::new(|| from_fn(|i| (i as f32 / POINTS as f32 * TAU).sin()));
+
 fn turn_of(point: usize) -> f32 {
     point as f32 / POINTS as f32 * TAU - PI
+}
+
+/// That direction's sine and cosine.
+fn way_of(point: usize) -> [f32; 2] {
+    [-SINES[point], -SINES[(point + POINTS / 4) % POINTS]]
 }
 
 /// How far two lines should be from each other, that far out.
@@ -154,7 +166,8 @@ impl Echoes {
         }
         let ease = |tau: f32| 1.0 - (-dt / tau).exp();
         let size = view.size().0;
-        self.main = from_fn(|i| view.towards(turn_of(i), line(turn_of(i)).max(0.0) * size) / size);
+        let circle = view.circle();
+        self.main = from_fn(|i| view.towards(way_of(i), line(turn_of(i)).max(0.0) * size, circle) / size);
         let mean = self.main.iter().sum::<f32>() / POINTS as f32;
         self.keep += dt * KEPT_HZ;
         if self.keep >= 1.0 || self.kept.is_empty() {
@@ -188,11 +201,14 @@ impl Echoes {
             r.lobes.1 = (r.lobes.1 + 0.25 * dt * speed) % TAU;
             let (many, at) = r.lobes;
             let (soft, home) = ((28.0 * dt).min(0.45), ease(3.5));
+            // (sin(many * turn + at), from one table: `many` is a whole number.)
+            let (many, (sin, cos)) = (many as usize, (at - many * PI).sin_cos());
+            let lobe = |i: usize| SINES[i * many % POINTS] * cos + SINES[(i * many + POINTS / 4) % POINTS] * sin;
             let was = r.shape;
             for (i, s) in r.shape.iter_mut().enumerate() {
                 let (a, b) = (was[(i + POINTS - 1) % POINTS], was[(i + 1) % POINTS]);
                 *s += soft * (a + b - 2.0 * was[i]);
-                *s += (0.05 * r.away * (many * turn_of(i) + at).sin() - *s) * home;
+                *s += (0.05 * r.away * lobe(i) - *s) * home;
             }
         }
         // Each pushes the next one on, and is dented a little by it.
@@ -321,6 +337,25 @@ fn packed(at: impl Fn(usize) -> f32) -> [[u32; 4]; POINTS / 8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_place_so_far_off_the_canvas_is_found_in_every_direction() {
+        for (half, away) in [([280.0f32, 190.0f32], 70.0f32), ([900.0, 60.0], 3.0), ([50.0, 400.0], 260.0), ([1.0, 1.0], 90.0), ([300.0, 300.0], 0.0)] {
+            let view = View { half, window: [1280.0, 800.0] };
+            for i in 0..POINTS {
+                let way = [turn_of(i).sin(), turn_of(i).cos()];
+                // (By halving the way there: slow and plain.)
+                let off = |r: f32| { let q: [f32; 2] = from_fn(|i| (way[i] * r).abs() - half[i]); q[0].max(0.0).hypot(q[1].max(0.0)) + q[0].max(q[1]).min(0.0) };
+                let (mut near, mut far) = (0.0f32, 4000.0f32);
+                for _ in 0..40 {
+                    let mid = 0.5 * (near + far);
+                    if off(mid) < away { near = mid } else { far = mid }
+                }
+                let (plain, got) = (view.loosened(way.map(|v| v * near), away, view.circle()), view.towards(way_of(i), away, view.circle()));
+                assert!((plain - got).abs() < 0.02, "{half:?} {away} px, point {i}: {got}, not {plain}");
+            }
+        }
+    }
 
     const VIEW: View = View { half: [280.0, 190.0], window: [1280.0, 800.0] };
 
