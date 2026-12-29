@@ -71,8 +71,8 @@ pub(crate) struct EffectLayer {
     /// Its pixels, put together from its tiles by the first run that needs them here.
     pixels: Arc<OnceLock<Vec<u32>>>,
     /// Its pixels on the GPU: previews are then worked out and shown without leaving it. None
-    /// without the GPU canvas, with a selection (a preview changes only what is selected: put
-    /// together on the CPU), or with `INKU_GPU_EFFECTS=0`.
+    /// without the GPU canvas or with a selection (a preview changes only what is selected: put
+    /// together on the CPU).
     device: Option<wgpu::Buffer>,
     /// The result shown from the GPU, read back if it is kept.
     shown: Option<wgpu::Buffer>,
@@ -159,7 +159,7 @@ impl InkCanvas {
                 st.doc.select_layer(index);
             }
             st.picking = false;
-            let on_gpu = inku_diag::flags::GPU_EFFECTS.on() && st.scene.tiles.gpu_active();
+            let on_gpu = st.scene.tiles.gpu_active();
             for (i, base) in targets.into_iter().zip(bases) {
                 let device = if on_gpu && base.selects_all() { st.scene.tiles.effect_input(&st.doc, i) } else { None };
                 st.effect_layers.push(EffectLayer { id: st.doc.layers()[i].id, base: Arc::new(base), pixels: Default::default(), device, shown: None });

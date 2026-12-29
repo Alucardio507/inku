@@ -28,8 +28,7 @@
 //! own feedback, surface and frame callbacks. A window whose frame ends while another waits
 //! waits inside that wait (the main loop runs there); both follow the same refresh grid.
 //!
-//! `INKU_FREE_FRAMES=0`: the compositor paces frames, as GTK does by default. The capped and
-//! uncapped benchmarks keep that too (they pace their own frames, see `bench`).
+//! The capped and uncapped benchmarks leave the pacing to GTK (they pace their own frames, see `bench`).
 
 use gtk4 as gtk;
 use gdk4_wayland::prelude::*;
@@ -74,8 +73,7 @@ const CLOCK_MONOTONIC: u32 = 1;
 /// Decide the pacing and tell GTK. Call first thing in `main`, before GTK starts or any thread
 /// is spawned (it sets an environment variable).
 pub fn prepare(bench_paces_itself: bool) {
-    let off = std::env::var("INKU_FREE_FRAMES").is_ok_and(|v| v.trim() == "0");
-    if off || bench_paces_itself {
+    if bench_paces_itself {
         return;
     }
     let mut flags = std::env::var("GDK_DEBUG").unwrap_or_default();

@@ -89,10 +89,8 @@ pub(super) struct Residency {
 
 impl TileTextureCache {
     /// Decide whether the document is kept fully resident (the whole document within `resident_budget` of the device's video memory).
-    /// `INKU_FULL_RESIDENCY=0` keeps the tiled residency whatever the budget.
     pub(super) fn update_residency(&mut self, stack: &LayerStack, smooth: bool) {
-        let enabled = inku_diag::flags::FULL_RESIDENCY.on();
-        let Some(gpu) = self.gpu.as_ref().filter(|_| enabled || self.residency.device_local_override.is_some()) else {
+        let Some(gpu) = self.gpu.as_ref() else {
             self.residency.on = false;
             return;
         };

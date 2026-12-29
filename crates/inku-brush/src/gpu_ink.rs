@@ -21,8 +21,7 @@
 //!     oldest first as they complete (`GpuBrushEngine::collect`), which gives the same picture
 //!     as waiting for each one. The UI thread therefore never stalls on the device while a
 //!     stroke is drawn; it only waits when the stroke ends (`Collect::All`) or when the GPU is
-//!     more than `MAX_IN_FLIGHT` submits behind. `INKU_ASYNC_READBACK=0` restores the blocking
-//!     behaviour.
+//!     more than `MAX_IN_FLIGHT` submits behind.
 //!   * The readback has a budget (`brush::readback::Dirty`, `READBACK_BYTES_PER_SEC`). Within it a
 //!     submit's results come back with it (`Results::Direct`). Past it (a brush that repaints
 //!     much of the canvas at every event: huge, or zoomed far out) submits only compute and
@@ -706,7 +705,7 @@ impl GpuBrushEngine {
     /// allows and maps them asynchronously. `sink` is given each rectangle of each
     /// *finished* readback, oldest first, with its painted pixels (row-major) and its per-row
     /// span table (`[~min_x, max_x + 1]` pairs, relative to the rectangle; `max_x + 1 == 0` = no
-    /// change). With `INKU_ASYNC_READBACK=0` every call reads back and waits for its own results.
+    /// change).
     pub(crate) fn run(
         &mut self,
         origin: (i32, i32),
@@ -773,14 +772,13 @@ impl GpuBrushEngine {
 
         self.last = Some((*style, seed));
         let bytes: u64 = chunks.iter().map(chunk_size).map(|(w, h)| 4 * w as u64 * h as u64).sum();
-        let results = if !inku_diag::flags::ASYNC_READBACK.on() || self.dirty.direct(bytes) { Results::Direct } else { Results::Held };
+        let results = if self.dirty.direct(bytes) { Results::Direct } else { Results::Held };
         for group in groups(chunks, MAX_GPU_PIXELS, MAX_CHUNKS_PER_SUBMIT) {
             self.submit_group(group, origin, style, seed, results)?;
         }
         // Read back if the budget allows and pick up whatever has finished meanwhile; only a
         // full pipeline makes this wait.
-        let mode = if inku_diag::flags::ASYNC_READBACK.on() { Collect::Throttle } else { Collect::All };
-        self.collect(mode, sink).map(|_| ())
+        self.collect(Collect::Throttle, sink).map(|_| ())
     }
 
     /// Read back every changed tile: the same pass with no dabs over them computes their

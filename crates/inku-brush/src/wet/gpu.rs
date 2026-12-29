@@ -247,8 +247,7 @@ impl Smudge {
         // The pixels come back asynchronously, when the readback budget allows (see
         // `SmudgeGpu::collect`): take what has arrived, and wait only if the device is more than
         // a few submits behind.
-        let mode = if inku_diag::flags::ASYNC_READBACK.on() { crate::readback::Collect::Throttle } else { crate::readback::Collect::All };
-        gpu.collect(mode, doc).is_ok()
+        gpu.collect(crate::readback::Collect::Throttle, doc).is_ok()
     }
 
     /// Write the Blend results that have arrived into the document (`Ready`: without waiting;

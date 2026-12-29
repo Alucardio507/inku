@@ -34,7 +34,7 @@ Read by every session, so each line must change what an agent does. No history, 
 - Old formats and settings are dropped, not carried along. One worth reading a while longer goes in a crate of its own, `inku-legacy`: it turns the old form into today's before anything else sees it, and is called behind a cargo feature in one place, so that deleting the crate and that call removes it all. Never a branch for old data in other code. Drawings are the exception to dropping: one that opened before must still open.
 - GPU only: new features get no CPU twin. Without a device strokes draw nothing and effects leave the layer as it was. Two exceptions, compared by tests: `inku_mip::cpu` (reference of the mip filters) and `EffectKind::run_cpu` (what the GPU does not do, plus ordered dither and angled pixel sort).
 - GPU submits go through `GpuContext::submit(label, …)` / `submit_with`, never `queue.submit`: the flight recorder names what hung.
-- New GPU path or background work: add an `inku_diag::flags` switch that turns it off (Settings > Debug switches).
+- New GPU path or background work: add an `inku_diag::flags` switch that turns it off (Settings > Debug switches). Three releases later without a fault in it, the switch goes, and what only its off side used.
 - WGSL and CSS live in files beside the module that loads them, via `include_str!`. WGSL fragments are concatenated: end each with a newline.
 - Settings: one `Setting` / `switches!` line each in `crates/inku-settings/src/lib.rs`.
 - Icons: a `Shape` in `crates/inku-ui/src/icon.rs`, never a text symbol or a theme icon.
@@ -62,9 +62,7 @@ Read by every session, so each line must change what an agent does. No history, 
 
 ## Flags
 Off with `=0`:
-- `INKU_GPU_CANVAS` the GPU compositor; `INKU_GPU_STROKES` strokes shown without readback; `INKU_GPU_FENCE` the dmabuf fence; `INKU_GPU_EFFECTS` effect previews from the GPU canvas's tiles
-- `INKU_ASYNC_READBACK` brush readback without blocking; `INKU_FULL_RESIDENCY` every tile kept on the GPU
-- `INKU_FREE_FRAMES` frames paced by `inku_ui::pacing` instead of GTK's vsync; `INKU_PERF` frame timing
+- `INKU_GPU_CANVAS` the GPU compositor; `INKU_GPU_FENCE` the dmabuf fence (both reach fallbacks some machines need); `INKU_PERF` frame timing
 - `INKU_BACKDROP_LENS` the background's trails, glow and depth of field; `INKU_BACKDROP_FLUID` its fluid
 
 To look or provoke:

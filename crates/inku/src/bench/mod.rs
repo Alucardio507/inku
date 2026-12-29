@@ -75,7 +75,7 @@
 //!     "missed" frames over 2 (at least one vblank skipped).
 //!   * presented interval: the same from the compositor's presentation feedback, when GDK has it
 //!     (what actually reached the screen). When inku paces the frames (`inku_ui::pacing`, the
-//!     default; `INKU_FREE_FRAMES=0` leaves it to the compositor), frame intervals are on the
+//!     default), frame intervals are on the
 //!     monotonic clock, presentations come from inku's own feedback, and a `shown` line adds the
 //!     refreshes a second with a new frame and the frames replaced before they were shown.
 //!   * snapshot: CPU time of the canvas's scene build (`perf::DrawTimer`).

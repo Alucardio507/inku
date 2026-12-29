@@ -201,7 +201,7 @@ live() {
 narrow() {
   local program envs open actions secs keep in flags f i base again said
   sort_out "$@"
-  mapfile -t flags < <(sed -n 's/.*Flag::new("\(INKU_[A-Z_]*\)".*/\1/p' crates/inku-diag/src/flags.rs; printf '%s\n' INKU_GPU_CANVAS INKU_GPU_FENCE INKU_FREE_FRAMES)
+  mapfile -t flags < <(sed -n 's/.*Flag::new("\(INKU_[A-Z_]*\)".*/\1/p' crates/inku-diag/src/flags.rs; printf '%s\n' INKU_GPU_CANVAS INKU_GPU_FENCE)
   build_app
   in_ram narrow
   # The first problem of a run, without its time and numbers.

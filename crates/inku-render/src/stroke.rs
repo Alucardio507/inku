@@ -27,9 +27,9 @@ pub(super) struct GpuAhead {
 
 impl TileTextureCache {
     /// Whether a GPU stroke's results can go straight into the sources (`gpu_apply_brush`); if
-    /// not, strokes show through the readback. (`INKU_GPU_STROKES=0`: they never do.)
+    /// not, strokes show through the readback.
     pub fn gpu_takes_strokes(&self) -> bool {
-        inku_diag::flags::GPU_STROKES.on() && self.gpu.as_ref().is_some_and(|g| g.can_scatter())
+        self.gpu.as_ref().is_some_and(|g| g.can_scatter())
     }
 
     /// Whether the picture at `key` was merged with a running stroke's paint in it.
