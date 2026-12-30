@@ -982,6 +982,7 @@ name = "inku-gpu"
 version = "0.3.15"
 dependencies = [
  "ash",
+ "inku-core",
  "inku-diag",
  "pollster",
  "wgpu",

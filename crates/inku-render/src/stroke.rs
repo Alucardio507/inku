@@ -47,6 +47,7 @@ impl TileTextureCache {
     /// for the first time are brought up to date from the document first (they hold everything
     /// before this stroke). `smooth`: the canvas's filter now (see `clear`).
     pub fn gpu_apply_brush(&mut self, stack: &mut LayerStack, layer_index: usize, outputs: Vec<inku_brush::gpu_ink::BrushOutput>, smooth: bool) {
+        let _part = inku_diag::part("stroke: paint into the tiles");
         let Some(layer_id) = stack.layer_id(layer_index) else { return };
         if outputs.is_empty() || self.gpu.as_ref().is_none_or(|g| !g.can_scatter()) {
             return;
@@ -131,6 +132,7 @@ impl TileTextureCache {
     /// document's revision as it is. (Built again from the document instead, every painted tile
     /// cost about 2 ms of CPU per stroke on a 4K picture.)
     pub fn gpu_stroke_ended(&mut self, stack: &mut LayerStack) {
+        let _part = inku_diag::part("stroke: end on the tiles");
         // The last dabs were applied with no pass since (the canvas ends the stroke at once): merged
         // now, while they still count as the stroke's.
         self.merge_painted(stack, self.mip_factor.max(1), self.smooth);

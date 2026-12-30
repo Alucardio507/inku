@@ -18,6 +18,8 @@ pub(super) struct Monkey {
     dice: u64,
     /// By name: each time's own ms, the ms of the canvas drawn after it, and the tiles missing from that.
     took: BTreeMap<&'static str, Vec<(f32, f32, f32)>>,
+    /// By name: the slowest time with its drawing (ms), and what that went into.
+    slowest: BTreeMap<&'static str, (f32, Parts)>,
     /// Tiles missing from all frames so far.
     holes: u64,
     /// The last thing done, until the canvas is drawn after it, and its own ms.
@@ -53,7 +55,7 @@ impl Monkey {
 
     /// The canvas was drawn after the last thing done. (`INKU_BENCH_VERIFY=1`: the GPU's tiles are compared after each, the
     /// first that leaves a wrong one is named.)
-    pub(super) fn drawn(&mut self, canvas: &InkCanvas, ms: f32) {
+    pub(super) fn drawn(&mut self, canvas: &InkCanvas, frame: Option<&FrameRec>) {
         self.done += 1;
         if self.wrong.is_none() && self.left == 0 && crate::canvas::VERIFY_GPU_STROKES.load(std::sync::atomic::Ordering::Relaxed) {
             let (tiles, wrong) = canvas.bench_verify_resident(usize::MAX);
@@ -71,6 +73,11 @@ impl Monkey {
         }
         if let Some((name, own)) = self.last.take() {
             let holes = inku_diag::perf::totals().hole_tiles;
+            let (ms, whole) = frame.map_or((0.0, 0.0), |f| (f.canvas, f.cpu));
+            let slowest = self.slowest.entry(name).or_default();
+            if let Some(f) = frame && whole > slowest.0 {
+                *slowest = (whole, f.parts.clone());
+            }
             self.took.entry(name).or_default().push((own, ms, (holes - std::mem::replace(&mut self.holes, holes)) as f32));
         }
     }
@@ -256,6 +263,10 @@ impl Monkey {
         let mut out = format!("  {:<26} {:>5} {:>9} {:>9} {:>11} {:>9} {:>11} {:>9}\n", "did", "times", "ms", "worst", "drawing it", "worst", "with holes", "tiles");
         for (name, n, own, drawn, bare, tiles) in rows {
             let _ = writeln!(out, "  {name:<26} {n:>5} {:>9.2} {:>9.1} {:>11.2} {:>9.1} {bare:>11} {tiles:>9}", own.0, own.1, drawn.0, drawn.1);
+            // (What a display of 120 Hz would miss.)
+            if let Some((ms, parts)) = self.slowest.get(name).filter(|s| s.0 > 8.0) {
+                let _ = writeln!(out, "      {ms:.1} ms: {}", parts.of(*ms));
+            }
         }
         let started = Instant::now();
         let before = fingerprint(canvas);
@@ -272,6 +283,8 @@ impl Monkey {
                 Some(format!("undone and redone ({steps} steps) it is another drawing: {} layers then {}, not the same: {which:?}", a.len(), b.len()))
             }
             _ if self.wrong.is_some() => self.wrong.take(),
+            // (A check that looked at nothing proves nothing: the tiles were given back, or never stayed.)
+            _ if tiles == 0 => Some("not one tile on the GPU was left to compare with the document (memory given back? see the log)".to_string()),
             _ if wrong > 0 => Some(format!("{wrong} pixels on the GPU are not the document's")),
             _ => None,
         };

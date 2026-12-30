@@ -1,5 +1,6 @@
 //! Small wgpu builders shared by every GPU module, each saying only what differs between uses:
-//! buffers, textures, samplers, shaders, bind groups and their layouts, pipelines.
+//! buffers, textures, samplers, shaders, bind groups and their layouts, pipelines. And the way big
+//! pictures get to the GPU: written on all cores straight into memory it copies from.
 
 use std::borrow::Cow;
 
@@ -142,4 +143,94 @@ pub fn read_buffer(context: &crate::GpuContext, buffer: &wgpu::Buffer) -> Option
     context.map(readback.slice(..), wgpu::MapMode::Read)?;
     let bytes = readback.slice(..).get_mapped_range().ok()?.to_vec();
     Some(bytes)
+}
+
+/// Bytes a core writes at a time for the GPU. (Fewer than four such shares are written by one core:
+/// waking the others for a few costs the frame more than it saves.)
+const FILL_SHARE: usize = 4 << 20;
+
+/// Write into `buffer` from `offset` on, before the next submit: `parts` lie one after the other,
+/// each with its length in bytes, and `fill` writes one (all of it: what was there is undefined).
+/// On all cores when it is much. False: no memory for it, or no device. (Through the queue's
+/// staging memory: a buffer mapped by hand is zeroed first, on one core, and lies in video memory.)
+pub fn fill_buffer<T: Send>(context: &crate::GpuContext, buffer: &wgpu::Buffer, offset: u64, parts: impl IntoIterator<Item = (usize, T)>, fill: impl Fn(T, wgpu::WriteOnly<[u8]>) + Send + Sync) -> bool {
+    let parts: Vec<(usize, T)> = parts.into_iter().collect();
+    let Some(size) = wgpu::BufferSize::new(parts.iter().map(|p| p.0 as u64).sum()) else { return true };
+    let Some(mut view) = context.queue.write_buffer_with(buffer, offset, size) else { return false };
+    let mut rest = view.slice(..);
+    let mut shares: Vec<Vec<(T, wgpu::WriteOnly<[u8]>)>> = Vec::new();
+    let mut full = FILL_SHARE;
+    for (bytes, part) in parts {
+        let (memory, after) = rest.split_at(bytes);
+        rest = after;
+        if full >= FILL_SHARE {
+            shares.push(Vec::new());
+            full = 0;
+        }
+        full += bytes;
+        if let Some(share) = shares.last_mut() {
+            share.push((part, memory));
+        }
+    }
+    inku_core::compute::par_each(&mut shares, |share| share.drain(..).for_each(|(part, memory)| fill(part, memory)));
+    true
+}
+
+/// Bytes of a picture sent at a time (`fill_texture`): the whole of a big one at once needed as
+/// much video memory again for a moment (268 MB), and more of those than one could be waiting.
+const FILL_BAND: u32 = 32 << 20;
+
+/// Write all of `texture` (one layer of `pixel` bytes a pixel): `fill` writes the row it is given
+/// the number of. False: it could not (see `fill_buffer`).
+pub fn fill_texture(context: &crate::GpuContext, texture: &wgpu::Texture, pixel: u32, fill: impl Fn(usize, wgpu::WriteOnly<[u8]>) + Send + Sync) -> bool {
+    let (row, height) = (texture.width() * pixel, texture.height());
+    let stride = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let band = (FILL_BAND / stride).clamp(1, height);
+    let buffer = self::buffer(&context.device, "inku picture upload", stride as u64 * band as u64, wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC);
+    (0..height).step_by(band as usize).all(|top| {
+        let rows = band.min(height - top);
+        if !fill_buffer(context, &buffer, 0, (top..top + rows).map(|y| (stride as usize, y as usize)), |y, line| fill(y, line.into_slice(..row as usize))) {
+            return false;
+        }
+        let mut encoder = context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku picture upload") });
+        encoder.copy_buffer_to_texture(
+            wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(stride), rows_per_image: Some(rows) } },
+            wgpu::TexelCopyTextureInfo { origin: wgpu::Origin3d { x: 0, y: top, z: 0 }, ..texture.as_image_copy() },
+            wgpu::Extent3d { width: texture.width(), height: rows, depth_or_array_layers: 1 },
+        );
+        context.submit_with("picture upload", format!("{rows} rows of {height}"), [encoder.finish()]).is_some()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Rows of a width the GPU has to pad, enough of them for several cores and two bands: each
+    /// lands in its place.
+    #[test]
+    fn a_big_texture_is_filled_row_by_row() {
+        let Some(context) = crate::test_context() else { return };
+        let (w, h) = (5003u32, 8011u32);
+        let texture = texture(&context.device, "test fill", (w, h, 1), TextureFormat::R8Unorm, wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC);
+        assert!(fill_texture(&context, &texture, 1, |y, mut line| {
+            line.fill((y % 251) as u8);
+            line.slice(y % 5003..y % 5003 + 1).fill(255);
+        }));
+        let stride = w.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let read = buffer(&context.device, "test fill", (stride * h) as u64, wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST);
+        let mut encoder = context.device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo { buffer: &read, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(stride), rows_per_image: Some(h) } },
+            texture.size(),
+        );
+        context.submit("test fill", [encoder.finish()]);
+        let bytes = read_buffer(&context, &read).expect("read back");
+        for (y, line) in bytes.chunks(stride as usize).enumerate() {
+            for (x, &b) in line[..w as usize].iter().enumerate() {
+                assert_eq!(b, if x == y % 5003 { 255 } else { (y % 251) as u8 }, "at {x}, {y}");
+            }
+        }
+    }
 }

@@ -263,8 +263,12 @@ impl SelectionOverlay {
         util::buffer(device, "inku lasso segments", size, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST)
     }
 
+    fn mask_room(context: &GpuContext, w: u32, h: u32) -> wgpu::Texture {
+        util::texture(&context.device, "inku selection mask", (w, h, 1), wgpu::TextureFormat::R8Unorm, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST)
+    }
+
     fn mask_texture(context: &GpuContext, w: u32, h: u32, bytes: &[u8]) -> wgpu::TextureView {
-        let texture = util::texture(&context.device, "inku selection mask", (w, h, 1), wgpu::TextureFormat::R8Unorm, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
+        let texture = Self::mask_room(context, w, h);
         context.queue.write_texture(
             wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
             bytes,
@@ -284,10 +288,20 @@ impl SelectionOverlay {
         self.mask.0
     }
 
-    /// Upload the selection's coverage (`w` x `h` bytes, 255 = selected).
-    pub fn set_mask(&mut self, version: u64, w: u32, h: u32, bytes: &[u8]) {
-        let view = Self::mask_texture(&self.context, w.max(1), h.max(1), bytes);
-        self.mask = (Some(version), view);
+    /// Upload the selection's coverage, `w` x `h` bytes: `selected` calls back with every stretch
+    /// `(x0, x1)` that is selected in the row it is given. (Written where the GPU copies it from:
+    /// the mask of a 16k canvas is 268 MB.)
+    pub fn set_mask(&mut self, version: u64, w: u32, h: u32, selected: impl Fn(usize, &mut dyn FnMut(usize, usize)) + Send + Sync) {
+        let _part = inku_diag::part("selection: mask to the GPU");
+        let texture = Self::mask_room(&self.context, w.max(1), h.max(1));
+        let filled = util::fill_texture(&self.context, &texture, 1, |y, mut row| {
+            row.fill(0);
+            selected(y, &mut |x0, x1| row.slice(x0..x1).fill(255));
+        });
+        if !filled {
+            inku_diag::log::warn(format!("the GPU gave no memory for a selection of {w} x {h}: its glint does not show"));
+        }
+        self.mask = (Some(version), texture.create_view(&wgpu::TextureViewDescriptor::default()));
     }
 
     /// Draw one frame. None: the GPU refused (the caller turns the overlay off).

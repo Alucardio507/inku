@@ -18,10 +18,11 @@ pub(super) const RESIDENT_HEADROOM: u64 = 1536 << 20;
 /// so a drawing right at the limit does not flip between the two modes stroke by stroke.
 pub(super) const RESIDENT_LEAVE: f64 = 1.05;
 
-/// The uploads that make tiles resident take at most this much of the UI thread per pass.
-/// (Measured at 240 Hz on zoom sweeps right after opening 16384 px drawings: 250 and 500 us left
-/// tiles on the slower path for longer and showed more holes; 2000 us cost frames.)
-pub(super) const RESIDENT_FILL_US: u128 = 1000;
+/// Tiles made resident per pass, at most: about a millisecond of the UI thread. (Counted, not
+/// timed: an upload costs when it is sent, after the fill. Measured at 240 Hz on zoom sweeps right
+/// after opening 16384 px drawings: half as many left tiles on the slower path for longer and
+/// showed more holes; twice as many cost frames.)
+pub(super) const RESIDENT_FILL: usize = 24;
 
 /// The fill waits until the content has held still for this many passes: a whole-layer edit or
 /// an effect preview makes every resident copy stale, and the next preview often replaces it
@@ -36,8 +37,10 @@ pub(crate) fn resident_budget(device_local: u64) -> u64 {
     ((device_local as f64 * RESIDENT_SHARE) as u64).saturating_sub(RESIDENT_HEADROOM)
 }
 
-/// Measured (`measured_budget`): video memory left free, for whatever the rest of the system
-/// grows into meanwhile.
+/// Measured (`measured_budget`): video memory left free above where it counts as short
+/// (`pressure::vram_low`), for whatever the rest of the system grows into meanwhile, and what
+/// is not counted here (the merge's and the compositor's own images, half-empty pages). (Without
+/// the first part a drawing that just fitted was given back whole, 10 GB, by the next stroke.)
 pub(super) const MEASURED_HEADROOM: u64 = 1 << 30;
 
 /// What one stroke may take on top of the canvas: the brush engine's stroke alpha and
@@ -48,13 +51,13 @@ pub(crate) fn stroke_reserve(grid_tiles: u64) -> u64 {
 }
 
 /// The full-resolution tiles' budget from the video memory really there: the card's, less what
-/// the rest of the system uses (`others`), `MEASURED_HEADROOM` and a stroke (`stroke_reserve`);
+/// the rest of the system uses (`others`), what must stay free (`MEASURED_HEADROOM`) and a stroke (`stroke_reserve`);
 /// a quarter of what is left goes to the zoomed-out levels reduced from them (1/4 + 1/16 + ...
 /// = 1/3 of the full-resolution tiles). (The 12 GB of the share alone on a 16 GB card left a
 /// 16384 px drawing and a stroke over it 3-5 GB short: spilled to system memory, every pass
 /// touching those pages took seconds.)
 pub(crate) fn measured_budget(total: u64, others: u64, grid_tiles: u64) -> u64 {
-    total.saturating_sub(others).saturating_sub(MEASURED_HEADROOM).saturating_sub(stroke_reserve(grid_tiles)) / 4 * 3
+    total.saturating_sub(others).saturating_sub(vram_low(total) + MEASURED_HEADROOM).saturating_sub(stroke_reserve(grid_tiles)) / 4 * 3
 }
 
 /// Whether a document of `tiles` tiles (`tile_bytes` each at full resolution) is kept fully
@@ -90,6 +93,7 @@ pub(super) struct Residency {
 impl TileTextureCache {
     /// Decide whether the document is kept fully resident (the whole document within `resident_budget` of the device's video memory).
     pub(super) fn update_residency(&mut self, stack: &LayerStack, smooth: bool) {
+        let _part = inku_diag::part("tiles: decide the residency");
         let Some(gpu) = self.gpu.as_ref() else {
             self.residency.on = false;
             return;
@@ -140,10 +144,11 @@ impl TileTextureCache {
         }
     }
 
-    /// Bring the document's sources up to date, the view's first, for at most `RESIDENT_FILL_US`
-    /// of this pass and only once the content held still a while (`quiet`: it did since the last
+    /// Bring the document's sources up to date, the view's first, `RESIDENT_FILL` of
+    /// them in this pass at most and only once the content held still a while (`quiet`: it did since the last
     /// pass) and the pass is `idle`. True once every one is.
     pub(super) fn fill_residency(&mut self, stack: &LayerStack, view: TileRect, quiet: bool, idle: bool) -> bool {
+        let _part = inku_diag::part("tiles: fill the residency");
         self.residency.still = if quiet { self.residency.still.saturating_add(1) } else { 0 };
         let stamp = content_stamp_of(stack, self.smooth);
         if self.residency.complete == Some(stamp) {
@@ -155,7 +160,7 @@ impl TileTextureCache {
         if self.residency.scan_stamp.replace(stamp) != Some(stamp) {
             self.residency.clean_run = 0;
         }
-        let started = std::time::Instant::now();
+        let mut uploads = RESIDENT_FILL;
         let (gw, gh) = stack.tile_grid();
         let per_layer = (gw.max(0) * gh.max(0)) as usize;
         let total = per_layer * stack.layer_count();
@@ -189,9 +194,8 @@ impl TileTextureCache {
                 }
                 return false; // (scan budget used up: carry on next pass)
             };
-            let mut uploads = usize::MAX;
-            // (No atlas room: try again next pass.)
-            if !self.update_sources(stack, &[at], &mut uploads) || started.elapsed().as_micros() >= RESIDENT_FILL_US {
+            // (Enough for this pass, or no atlas room: go on in the next.)
+            if !self.update_sources(stack, &[at], &mut uploads) {
                 return false;
             }
         }

@@ -677,15 +677,8 @@ impl LayerStack {
         let sources: Vec<&Layer> = indices.iter().filter_map(|&i| self.layers.get(i)).collect();
         let Some(first) = sources.first() else { return false };
         let (w, h) = (first.doc.width(), first.doc.height());
-        // Runs of opaque-ish pixels straight from the tiles: no per-pixel lookups, no w*h flags.
-        // (Runs that overlap, from different layers, simply select the same pixels twice.)
-        let mut rows = first.doc.alpha_runs();
-        for more in &sources[1..] {
-            for (row, runs) in rows.iter_mut().zip(more.doc.alpha_runs()) {
-                row.extend(runs);
-            }
-        }
-        let selection = crate::select::Selection::from_runs(w, h, &rows);
+        let tiles: Vec<Vec<Option<&[u32]>>> = sources.iter().map(|l| l.doc.tiles.iter().map(|t| t.as_ref().map(|t| t.pix.as_slice())).collect()).collect();
+        let selection = crate::select::Selection::from_alpha(w, h, &tiles);
         self.active_doc_mut().set_selection_from_alpha(selection)
     }
 }

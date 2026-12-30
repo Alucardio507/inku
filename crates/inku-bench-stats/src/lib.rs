@@ -8,7 +8,7 @@
 //!   #meta <TAB> key <TAB> value          (build, machine, display, env, warnings; repeatable keys)
 //!   scenario <TAB> run <TAB> metric <TAB> value
 //! Metric names end in their unit (`_ms`, `_pct`, `_mb`, `_gb`, `_s`); `better()` says which way
-//! is good. `run` counts in-process repeats (`INKU_BENCH_REPEAT`) from 1.
+//! is good. `part:<name>` is what a named part of the engine took (ms a frame, see `inku_diag::parts`), for information. `run` counts in-process repeats (`INKU_BENCH_REPEAT`) from 1.
 //!
 //! Comparison input is a directory per side: either one run (`results.tsv` in it) or several
 //! (`*/results.tsv`, as `scripts/bench.sh` lays them out); a `.tsv` file also works.
@@ -86,7 +86,7 @@ impl Results {
             let _ = writeln!(out, "ms  (n={})", num(get(name, "_n")));
         }
         let in_dist = |metric: &str| dists.iter().any(|d| metric.strip_prefix(d).is_some_and(|m| ["_avg_ms", "_p50_ms", "_p95_ms", "_p99_ms", "_max_ms", "_n"].contains(&m)));
-        let rest: Vec<String> = rows.iter().filter(|r| !in_dist(r.0)).map(|r| format!("{} {}", r.0, num(r.1))).collect();
+        let rest: Vec<String> = rows.iter().filter(|r| !in_dist(r.0) && !r.0.starts_with("part:")).map(|r| format!("{} {}", r.0, num(r.1))).collect();
         rest.chunks(5).for_each(|line| out.push_str(&format!("  {}\n", line.join("   "))));
         out
     }

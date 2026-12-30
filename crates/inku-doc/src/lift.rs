@@ -48,8 +48,9 @@ fn selected_rows(sel: &Selection, tw: i32, idx: usize, local: IRect, mut f: impl
 pub struct Lifted {
     /// Where they were (canvas coordinates).
     pub bounds: IRect,
-    /// `bounds` wide and tall, premultiplied; blank wherever nothing was picked up.
-    pub pix: Vec<u32>,
+    /// `bounds` wide and tall, premultiplied; blank wherever nothing was picked up. (Shared: with
+    /// the clipboard and the texture that shows it.)
+    pub pix: Arc<Vec<u32>>,
     pub what: Source,
     /// The selection's outlines (canvas coordinates) to carry along; `None` = no selection.
     pub shapes: Option<Vec<Vec<(f32, f32)>>>,
@@ -83,13 +84,14 @@ pub struct Clip {
     pub y: i32,
     pub w: i32,
     pub h: i32,
-    pub pix: Vec<u32>,
+    pub pix: Arc<Vec<u32>>,
     pub shapes: Option<Vec<Vec<(f32, f32)>>>,
 }
 
 impl Doc {
     /// The smallest rectangle holding everything that is drawn (`None`: nothing is).
     pub(super) fn content_bounds(&self) -> Option<IRect> {
+        let _part = inku_diag::part("lift: find the bounds");
         let (tw, cw, ch) = (self.tw, self.w, self.h);
         let items: Vec<(i32, i32, &[u32])> = self
             .tiles
@@ -113,6 +115,7 @@ impl Doc {
     /// `lift`, but with no selection the rectangle `area` is picked up (when given) instead of
     /// this layer's own drawn bounds: layers lifted together share one rectangle.
     pub(super) fn lift_within(&mut self, area: Option<IRect>) -> Result<Lifted, LiftError> {
+        let _part = inku_diag::part("lift: copy the pixels");
         let lift_started = std::time::Instant::now();
         self.end_stroke();
         let selected = self.sel.is_active();
@@ -168,11 +171,12 @@ impl Doc {
             (Source::Layer, None, None)
         };
         inku_diag::log::timed("transform: lift (pick up pixels) > 500 ms", lift_started, 500.0);
-        Ok(Lifted { bounds, pix, what, shapes, before })
+        Ok(Lifted { bounds, pix: Arc::new(pix), what, shapes, before })
     }
 
     /// Blanks the selected pixels inside `r`, on all cores; only in tiles that exist.
     fn clear_selected(&mut self, r: IRect) {
+        let _part = inku_diag::part("lift: blank what was lifted");
         // Per tile: where there is something to blank.
         let sel = &self.sel;
         let jobs: Vec<(usize, IRect)> = par_map(&self.tiles_in(r), |&(idx, local)| {
@@ -193,7 +197,12 @@ impl Doc {
         }
         let sel = std::mem::replace(&mut self.sel, Selection::new(1, 1));
         let tw = self.tw;
+        let blank = jobs.iter().any(|&(idx, _)| sel.covers_tile(idx)).then(|| tile::shared_uniform(0));
         self.write_tiles(&jobs, |pix, idx, local| {
+            if let Some(blank) = blank.as_ref().filter(|_| sel.covers_tile(idx)) {
+                *pix = blank.clone(); // (one allocation for all of them)
+                return;
+            }
             let pix = Arc::make_mut(pix);
             selected_rows(&sel, tw, idx, local, |ly, a, b| pix[(ly * TILE + a) as usize..(ly * TILE + b) as usize].fill(0));
         });
@@ -285,6 +294,7 @@ impl Doc {
     /// closes the session's stroke: ONE history step that undoes all of it, the lift included.
     /// Returns true if a history step was made.
     pub fn commit_lifted(&mut self, lifted: Lifted, xf: Xf) -> bool {
+        let _part = inku_diag::part("lift: put down");
         let commit_started = std::time::Instant::now();
         let (sw, sh) = lifted.size();
         if xf.rotation_mdeg == 0 {

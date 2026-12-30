@@ -52,6 +52,7 @@ impl TileTextureCache {
         budget: &mut Budget,
         painted: Option<&HashMap<usize, IRect>>,
     ) -> Vec<(i32, i32)> {
+        let _part = inku_diag::part("tiles: merge");
         let (tw, th) = stack.tile_grid();
         let merged = self.merged_layers(stack, layer_index);
         let mut jobs: Vec<Merge> = Vec::new();
@@ -153,6 +154,7 @@ impl TileTextureCache {
     /// Reduce up to `cap` of `wants` from their full-resolution pictures (all there). Returns the
     /// others (or those that found no atlas room).
     pub(super) fn reduce(&mut self, mut wants: Vec<Want>, cap: usize) -> Vec<Want> {
+        let _part = inku_diag::part("tiles: reduce");
         let mut left = wants.split_off(wants.len().min(cap));
         wants.sort_by_key(|want| want.key.mip_factor);
         for group in wants.chunk_by(|a, b| a.key.mip_factor == b.key.mip_factor) {

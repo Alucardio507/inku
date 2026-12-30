@@ -173,6 +173,7 @@ impl ObjectImpl for InkCanvas {
 
 impl WidgetImpl for InkCanvas {
     fn snapshot(&self, snapshot: &gtk::Snapshot) {
+        let _part = inku_diag::part("canvas: the rest of the drawing");
         let _timer = self.frames.draw_timer(); // for the title bar's "draw" time
         let obj = self.obj();
         let (w, h) = (obj.width(), obj.height());

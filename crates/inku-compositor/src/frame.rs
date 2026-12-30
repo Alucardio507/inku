@@ -261,6 +261,7 @@ impl GpuCanvas {
     /// Composite `frame` and hand it to GTK as one texture. None if the GPU path failed (the
     /// caller then samples the document on the CPU).
     pub fn render(&mut self, view: FrameView, frame: &Frame) -> Option<gdk::Texture> {
+        let _part = inku_diag::part("canvas: record the frame");
         self.tick += 1;
         self.flush_uploads();
         let (lw, lh) = view.size;
@@ -497,6 +498,7 @@ impl GpuCanvas {
     /// Show `texture` as the floating transform picture from now on (uploaded once per picture:
     /// `id` names it, and the same id again does nothing).
     pub fn set_float(&mut self, id: u64, texture: &gdk::Texture) -> bool {
+        let _part = inku_diag::part("transform: picture to the GPU");
         if self.float.as_ref().is_some_and(|f| f.0 == id) {
             return true;
         }
@@ -510,12 +512,9 @@ impl GpuCanvas {
         let (bytes, stride) = downloader.download_bytes();
         let device = &self.context.device;
         let gpu_texture = util::texture(device, "inku floating transform picture", (w, h, 1), wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
-        self.context.queue.write_texture(
-            gpu_texture.as_image_copy(),
-            &bytes,
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(stride as u32), rows_per_image: Some(h) },
-            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-        );
+        if !util::fill_texture(&self.context, &gpu_texture, 4, |y, mut row| row.copy_from_slice(&bytes[y * stride..][..w as usize * 4])) {
+            return false;
+        }
         let view = gpu_texture.create_view(&wgpu::TextureViewDescriptor {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
             ..Default::default()

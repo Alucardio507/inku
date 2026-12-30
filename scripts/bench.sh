@@ -174,7 +174,12 @@ run_one() { # side mode index
     printf '\nbench: %s %s r%s exited %s after %ss: %s\n' "$mode" "$side" "$i" "$code" $((SECONDS - t0)) \
       "$(grep -hE 'inku bench:|FAILED|panicked' "$dir/stderr.txt" "$dir/stdout.txt" 2>/dev/null | grep -v 'report ' | head -3 | cut -c1-400)"
     failed=1
-    [ $code = 4 ] && { echo "bench: no frames from the compositor; stopping." >&2; exit 4; }
+    [ $code = 4 ] && {
+      echo "bench: no frames from the compositor; stopping." >&2
+      # (Out of sight it is ours, and its log goes with it: keep what it said.)
+      [ $headless = 1 ] && cp "$headless_dir/sway.log" "$session/sway.log" && { echo "bench: what the compositor said ($session/sway.log):"; tail -5 "$session/sway.log"; } >&2
+      exit 4
+    }
   fi
 }
 for mode in $modes; do

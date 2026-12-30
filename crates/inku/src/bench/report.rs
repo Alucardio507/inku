@@ -181,9 +181,18 @@ impl Run {
             self.image.as_ref().map_or(String::new(), |i| format!(", picture {i}"))
         );
         // The worst frames, when they fell and what took the time: hitches have a place.
-        let mut worst: Vec<FrameRec> = s.frames.clone();
-        worst.sort_by(|a, b| b.frame.total_cmp(&a.frame));
+        let mut worst: Vec<&FrameRec> = s.frames.iter().collect();
+        worst.sort_by(|a, b| b.cpu.total_cmp(&a.cpu));
         worst.truncate(5);
+        let mut went = String::new();
+        for f in &worst {
+            let _ = writeln!(went, "  worst {:.1} ms at {:.2} s: {}", f.cpu, f.t, f.parts.of(f.cpu));
+        }
+        let mut whole = Parts::default();
+        s.frames.iter().flat_map(|f| f.parts.iter()).for_each(|(name, time)| whole.add(name, time));
+        let per_frame = whole.over(s.frames.len());
+        let work = s.cpu_ms.iter().sum::<f32>() / frames;
+        let _ = writeln!(went, "  mean {work:.2} ms: {}", per_frame.of(work));
         if crate::canvas::VERIFY_GPU_STROKES.load(std::sync::atomic::Ordering::Relaxed) {
             // (A spread-out sample on big drawings: reading every tile back takes long.)
             let (tiles, differing) = canvas.bench_verify_resident(2048);
@@ -201,8 +210,13 @@ impl Run {
             canvas.bench_memory()
         );
 
+        self.report.push_str(&went);
+
         let res = &mut self.res;
         let name = sc.name;
+        for (part, ms) in per_frame.longest() {
+            res.add(name, run, &format!("part:{part}"), ms as f64);
+        }
         res.add(name, run, "fps", fps as f64);
         res.add(name, run, "on_time_pct", on_time as f64);
         res.add(name, run, "missed_vblank", missed as f64);
@@ -299,6 +313,8 @@ impl Run {
             let _ = write!(line, "  WRONG: {wrong} frame tiles, {mismatched} stroke px");
         }
         let _ = writeln!(self.brief, "{line}");
+        // (The worst one and the mean: the rest is in the report.)
+        went.lines().take(1).chain(went.lines().last()).for_each(|l| _ = writeln!(self.brief, "{l}"));
 
         // A capped run that gets far fewer frames than the display rate while the frames cost
         // little was held back by the compositor, not by the app: its numbers mean nothing.

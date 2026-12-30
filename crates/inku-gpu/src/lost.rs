@@ -70,6 +70,7 @@ impl GpuContext {
     /// long as the GPU makes progress). True once it finished; false on the limit or a lost
     /// device (then declared lost). Callbacks of finished work run here, as with a device poll.
     pub fn wait(&self, index: Option<wgpu::SubmissionIndex>, limit: Option<Duration>) -> bool {
+        let _part = inku_diag::part("wait for the GPU");
         let started = Instant::now();
         let mut panics = 0;
         let stalled_after = if self.software { STALLED_AFTER_SOFTWARE } else { STALLED_AFTER };

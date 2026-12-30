@@ -13,6 +13,11 @@ const RAM_LOW: u64 = 2 << 30;
 const ENOUGH: u64 = 2;
 /// ...and this long at least: refilled at once, two programs could take it from each other in turns.
 const HOLD: Duration = Duration::from_secs(30);
+/// Below how much free video memory a card with `total` is short of it.
+pub(super) fn vram_low(total: u64) -> u64 {
+    VRAM_LOW.min(total / 16)
+}
+
 /// How often `relieve_memory` looks.
 const LOOK_EVERY: Duration = Duration::from_secs(2);
 /// While short, the caches keep this part of what they usually may.
@@ -50,7 +55,7 @@ impl Short {
 /// `short`: it was until now (more must then be free, see `ENOUGH`).
 fn is_low(vram: Option<(u64, u64)>, ram: Option<(u64, u64)>, short: bool) -> bool {
     let times = if short { ENOUGH } else { 1 };
-    vram.is_some_and(|(free, total)| free < VRAM_LOW.min(total / 16) * times)
+    vram.is_some_and(|(free, total)| free < vram_low(total) * times)
         || ram.is_some_and(|(free, total)| free < RAM_LOW.min(total / 10) * times)
 }
 
@@ -80,8 +85,9 @@ impl TileTextureCache {
         let short = self.short.is_short();
         if short != was_short {
             let figure = |m: Option<(u64, u64)>| m.map_or("?".into(), |(free, _)| inku_diag::perf::format_bytes(free));
+            let held = if short { inku_gpu::shared_context().map_or(String::new(), |gpu| format!("; held: {}", gpu.memory_holders())) } else { String::new() };
             inku_diag::log::info(format!(
-                "memory {}: {} of video memory free, {} of the machine's",
+                "memory {}: {} of video memory free, {} of the machine's{held}",
                 if short { "short, giving back what can be rebuilt" } else { "no longer short" },
                 figure(vram),
                 figure(ram),

@@ -108,49 +108,6 @@ impl Doc {
         }
     }
 
-    /// For every canvas row, the runs `(x0, x1)` of pixels that are not fully transparent
-    /// (maximal, sorted, `x1` exclusive). Reads the tile buffers directly, a row at a time and
-    /// all rows on all cores; blank tiles are skipped without looking at a pixel.
-    pub fn alpha_runs(&self) -> Vec<Vec<(i32, i32)>> {
-        let (w, h, tw) = (self.w, self.h, self.tw);
-        let tiles: Vec<Option<&[u32]>> = self.tiles.iter().map(|t| t.as_ref().map(|t| t.pix.as_slice())).collect();
-        let rows: Vec<i32> = (0..h).collect();
-        par_map(&rows, |&y| {
-            let (ty, ly) = (y / TILE, y % TILE);
-            let mut runs: Vec<(i32, i32)> = Vec::new();
-            let mut start: Option<i32> = None;
-            for tx in 0..tw {
-                let base = tx * TILE;
-                match tiles[(ty * tw + tx) as usize] {
-                    None => {
-                        if let Some(s) = start.take() {
-                            runs.push((s, base));
-                        }
-                    }
-                    Some(pix) => {
-                        let n = (TILE.min(w - base)) as usize;
-                        let from = (ly * TILE) as usize;
-                        for (i, p) in pix[from..from + n].iter().enumerate() {
-                            let on = p.to_ne_bytes()[3] != 0;
-                            match (on, start) {
-                                (true, None) => start = Some(base + i as i32),
-                                (false, Some(s)) => {
-                                    runs.push((s, base + i as i32));
-                                    start = None;
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-            }
-            if let Some(s) = start {
-                runs.push((s, w));
-            }
-            runs
-        })
-    }
-
     /// Invert the layer's colours (`PixelMap::Invert`). One ordinary, undoable document edit.
     pub fn invert_colors(&mut self) -> bool {
         self.map_every_pixel(PixelMap::Invert)
@@ -165,9 +122,11 @@ impl Doc {
     /// Every pixel drawn becomes `map` of it, as one undoable edit. Returns whether anything
     /// changed. `tile_for_write` only does the bookkeeping (revision, history; the undo
     /// keeps the tile's own pixels), and the pixels are worked out on all cores, a tile each,
-    /// each copied there first (`make_mut`). (Serially, a 16k layer took over a second.) The
-    /// tiles' new revisions say they are a map of the old ones (`RenderMeta::from`).
+    /// with its undo patch in the same pass (reading a 16k layer once more to find what changed
+    /// took half as long again). The tiles' new revisions say they are a map of the old ones
+    /// (`RenderMeta::from`).
     fn map_every_pixel(&mut self, map: PixelMap) -> bool {
+        let _part = inku_diag::part("layer: map every pixel");
         self.end_stroke();
         self.begin_stroke();
         for idx in 0..self.tiles.len() {
@@ -179,19 +138,28 @@ impl Doc {
         }
         self.maps += 1;
         let undoes = std::sync::atomic::AtomicBool::new(map == PixelMap::Invert);
-        par_each(&mut self.tiles, |slot| {
-            let Some(tile) = slot else { return };
-            match map {
-                PixelMap::Invert => {
-                    if !tile.pix.iter().fold(true, |ok, &v| ok & premultiplied(v)) {
-                        undoes.store(false, AtomicOrdering::Relaxed);
-                    }
-                    map_pixels(&mut tile.pix, invert);
+        let mut work: Vec<(usize, &mut Tile, Option<Patch>)> =
+            self.tiles.iter_mut().enumerate().filter_map(|(idx, slot)| Some((idx, slot.as_deref_mut()?, None))).collect();
+        par_each(&mut work, |(idx, tile, patch)| {
+            let mapped = match (tile::shared_colour(&tile.pix), map) {
+                // Paper and flat fills: one allocation for all of them, before and after.
+                (Some(colour), _) => {
+                    let new = map.apply(colour);
+                    Mapped { pix: tile::shared_uniform(new), changed: new != colour, blank: colour == 0, premultiplied: premultiplied(colour) }
                 }
-                PixelMap::Colour(_) => map_pixels(&mut tile.pix, |v| map.apply(v)),
+                (None, PixelMap::Invert) => map_pixels(&tile.pix, invert),
+                (None, PixelMap::Colour(_)) => map_pixels(&tile.pix, |v| map.apply(v)),
+            };
+            if !mapped.premultiplied {
+                undoes.store(false, AtomicOrdering::Relaxed);
+            }
+            if mapped.changed {
+                let before = std::mem::replace(&mut tile.pix, mapped.pix);
+                *patch = Some(Patch { tile: *idx, r: WHOLE_TILE, data: (!mapped.blank).then_some(PatchPixels::Raw(before)) });
             }
         });
-        let changed = self.end_stroke();
+        let patches = work.into_iter().filter_map(|(_, _, patch)| patch).collect();
+        let changed = self.finish_stroke_with(None, Some(patches));
         if changed && let Some(entry) = self.undo.back_mut() {
             let back = undoes.into_inner().then_some(PixelMap::Invert);
             entry.map = Some(MapStep { forth: map, back });
@@ -312,11 +280,26 @@ impl Doc {
     }
 }
 
-/// Every pixel of a tile through `f`. A tile shared (with its undo backup, say) gets a new buffer
-/// written straight from the old one: one pass, not a copy and then the change.
-fn map_pixels(pix: &mut Arc<Vec<u32>>, f: impl Fn(u32) -> u32) {
-    match Arc::get_mut(pix) {
-        Some(own) => own.iter_mut().for_each(|v| *v = f(*v)),
-        None => *pix = Arc::new(pix.iter().map(|&v| f(v)).collect()),
+/// A tile's pixels put through a map, and what was seen on the way: whether any changed, whether
+/// they were all blank before, and whether they were all `premultiplied`.
+struct Mapped {
+    pix: Arc<Vec<u32>>,
+    changed: bool,
+    blank: bool,
+    premultiplied: bool,
+}
+
+/// Every pixel of a tile through `f`, into a new buffer. (A few rows at a time: what is asked of
+/// them is then answered from the cache.)
+fn map_pixels(pix: &[u32], f: impl Fn(u32) -> u32) -> Mapped {
+    let mut out = Vec::with_capacity(pix.len());
+    let (mut changed, mut seen, mut ok) = (false, 0, true);
+    for old in pix.chunks(1024) {
+        let from = out.len();
+        out.extend(old.iter().map(|&v| f(v)));
+        changed = changed || out[from..] != *old;
+        seen |= old.iter().fold(0, |all, &v| all | v);
+        ok &= old.iter().fold(true, |ok, &v| ok & premultiplied(v));
     }
+    Mapped { pix: Arc::new(out), changed, blank: seen == 0, premultiplied: ok }
 }

@@ -84,7 +84,13 @@ impl Doc {
         for &(idx, local) in &jobs {
             self.tile_for_write(idx, local);
         }
+        // (A tile filled whole shares the one allocation of that colour: nothing to write.)
+        let flat = jobs.iter().any(|j| j.1 == WHOLE_TILE).then(|| tile::shared_uniform(pixel));
         self.write_tiles(&jobs, |pix, _, l| {
+            if let Some(flat) = flat.as_ref().filter(|_| l == WHOLE_TILE) {
+                *pix = flat.clone();
+                return;
+            }
             let pix = Arc::make_mut(pix);
             for y in l.y0..l.y1 {
                 pix[(y * TILE + l.x0) as usize..(y * TILE + l.x1) as usize].fill(pixel);

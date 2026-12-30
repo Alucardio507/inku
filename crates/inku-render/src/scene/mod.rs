@@ -517,6 +517,7 @@ impl Scene {
             }
         }
 
+        let _part = inku_diag::part("scene: list the tiles");
         self.holes = 0;
         let mut frame = Frame {
             layers: Vec::with_capacity(pictures.len()),

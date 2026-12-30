@@ -1,11 +1,14 @@
 //! Diagnostics every crate reports to: the diagnostic log (`log`, written for another AI or
-//! a human to read), what the user did last (`actions`), the switches to find a fault with (`flags`) and the performance counters behind the title bar readout and the overlay
-//! (`perf`). No GTK: the app installs the GLib capture and the memory-trim timers itself.
+//! a human to read), what the user did last (`actions`), the switches to find a fault with (`flags`), the performance counters behind the title bar readout and the overlay
+//! (`perf`) and what the time went into (`parts`). No GTK: the app installs the GLib capture and the memory-trim timers itself.
 
 pub mod actions;
 pub mod flags;
 pub mod log;
+pub mod parts;
 pub mod perf;
+
+pub use parts::part;
 
 /// A test that cannot run here (no GPU, no display) says so and returns. Printed past the test
 /// harness, which hides what a passing test prints; `INKU_TEST_STRICT=1` makes it a failure.

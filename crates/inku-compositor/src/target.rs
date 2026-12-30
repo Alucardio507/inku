@@ -624,6 +624,7 @@ pub(super) fn attach_write_fence(dmabuf: BorrowedFd<'_>, sync: &OwnedFd) -> bool
 
 impl GpuCanvas {
     pub(super) fn acquire_target(&mut self, width: u32, height: u32) -> Option<usize> {
+        let _part = inku_diag::part("canvas: take a free image");
         acquire_target(&mut self.targets, &self.context.device, width, height, SharedFormat::RGBA8, MAX_TARGETS)
     }
 

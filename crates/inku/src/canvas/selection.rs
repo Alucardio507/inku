@@ -32,6 +32,57 @@ pub(super) const GLINT_BASE: (f32, f32, f32, f32) = (0.55, 0.65, 1.0, 0.05);
 /// The glint fades in over this long when the selection changes.
 pub(super) const GLINT_FADE_IN: f32 = 0.35;
 
+/// More texels than this, and only what is about in sight of a selection goes to the GPU.
+const MASK_TEXELS: i64 = 32 << 20;
+
+/// What the mask on the GPU shows: which selection, which part of it (canvas pixels), and how many
+/// canvas pixels a texel stands for each way.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct MaskPart {
+    of: u64,
+    area: IRect,
+    step: i32,
+}
+
+impl MaskPart {
+    /// The part of selection `of` (within `all`) to show where `seen` is in sight and a canvas
+    /// pixel is `sharp` of the screen's: no finer than the screen shows (the whole of a 16k canvas
+    /// is 268 MB), or `kept` while that is fine enough and reaches over all that is in sight.
+    fn pick(kept: Option<MaskPart>, of: u64, all: IRect, seen: IRect, sharp: f64, max_side: i32) -> MaskPart {
+        let both = |a: IRect, b: IRect| IRect { x0: a.x0.max(b.x0), y0: a.y0.max(b.y0), x1: a.x1.min(b.x1), y1: a.y1.min(b.y1) };
+        let (w, h) = (all.x1 - all.x0, all.y1 - all.y0);
+        let mut step = 1;
+        while (step < 64 && 2.0 * step as f64 * sharp <= 1.0) || (w.max(h) + step - 1) / step > max_side {
+            step *= 2;
+        }
+        let shows = both(all, seen);
+        let covers = |a: IRect| shows.x1 <= shows.x0 || shows.y1 <= shows.y0 || both(a, shows) == shows;
+        if let Some(kept) = kept.filter(|k| k.of == of && k.step <= step && covers(k.area)) {
+            return kept;
+        }
+        let mut area = all;
+        if (w / step) as i64 * (h / step) as i64 > MASK_TEXELS {
+            // (A quarter of a window more on every side, so that not every pan needs another.)
+            let (mx, my) = ((seen.x1 - seen.x0) / 4, (seen.y1 - seen.y0) / 4);
+            area = both(all, IRect { x0: seen.x0 - mx, y0: seen.y0 - my, x1: seen.x1 + mx, y1: seen.y1 + my });
+            if area.x1 <= area.x0 || area.y1 <= area.y0 {
+                area = IRect { x0: 0, y0: 0, x1: 0, y1: 0 };
+            }
+        }
+        MaskPart { of, area, step }
+    }
+
+    /// Names this mask for the overlay.
+    fn version(&self) -> u64 {
+        hash(&[self.of, self.area.x0 as u64, self.area.y0 as u64, self.area.x1 as u64, self.area.y1 as u64, self.step as u64])
+    }
+}
+
+/// FNV-1a over words.
+fn hash(xs: &[u64]) -> u64 {
+    xs.iter().fold(0xcbf2_9ce4_8422_2325, |h, &x| (h ^ x).wrapping_mul(0x100_0000_01b3))
+}
+
 impl State {
     /// Everything that lies over the drawing and moves, drawn by one shader into one texture
     /// over the window (see `inku_compositor::SelectionOverlay`): the selection's glint and
@@ -39,6 +90,7 @@ impl State {
     /// dragged, the undo / redo ripples and edge light, and the way-back light. Without a GPU
     /// none of it shows.
     pub(super) fn draw_overlay(&mut self, snap: &gtk::Snapshot) {
+        let _part = inku_diag::part("selection: overlay");
         let floating = self.transform.as_ref().is_some_and(|t| t.src.shapes.is_some());
         let shown = self.doc.selection().is_active() && self.transform.is_none();
         let lasso = self.mode == Mode::Lasso && self.lasso.len() >= 2;
@@ -57,61 +109,62 @@ impl State {
         let glow_colours = self.hint_colours();
         let edge = self.edge_draw();
         let Some(overlay) = self.scene.tiles.gpu_selection_overlay() else { return };
-        // Coverage inside `r`, one byte per pixel (halved until the device takes it), filled from
-        // a selection's runs, rows on all cores.
-        let upload = |overlay: &mut inku_compositor::SelectionOverlay, key: u64, sel: &inku_doc::select::Selection, r: IRect| {
+        let upload = |overlay: &mut inku_compositor::SelectionOverlay, sel: &inku_doc::select::Selection, part: MaskPart| {
+            let (r, k) = (part.area, part.step);
             let (w, h) = (r.x1 - r.x0, r.y1 - r.y0);
-            let max = overlay.max_side().max(1) as i32;
-            let mut k = 1i32;
-            while (w + k - 1) / k > max || (h + k - 1) / k > max {
-                k *= 2;
-            }
             let (mw, mh) = ((w + k - 1) / k, (h + k - 1) / k);
-            let mut bytes = vec![0u8; (mw * mh) as usize];
-            {
-                use rayon::prelude::*;
-                bytes.par_chunks_mut(mw as usize).enumerate().for_each(|(my, row)| {
-                    let sy = (my as i32 * k + k / 2).min(h - 1);
-                    sel.runs(r.y0 + sy, r.x0, r.x1, &mut |a, b| {
-                        let (a, b) = (a - r.x0, b - r.x0);
-                        // Mask texel x covers k*x..k*x+k: on if its middle pixel is.
-                        let x0 = ((a - k / 2 + k - 1) / k).max(0);
-                        let x1 = ((b - 1 - k / 2) / k + 1).min(mw);
-                        if x1 > x0 {
-                            row[x0 as usize..x1 as usize].fill(255);
-                        }
-                    });
+            overlay.set_mask(part.version(), mw as u32, mh as u32, |my, on| {
+                let sy = (my as i32 * k + k / 2).min(h - 1);
+                sel.runs(r.y0 + sy, r.x0, r.x1, &mut |a, b| {
+                    let (a, b) = (a - r.x0, b - r.x0);
+                    // Mask texel x covers k*x..k*x+k: on if its middle pixel is.
+                    let x0 = ((a - k / 2 + k - 1) / k).max(0);
+                    let x1 = ((b - 1 - k / 2) / k + 1).min(mw);
+                    if x1 > x0 {
+                        on(x0 as usize, x1 as usize);
+                    }
                 });
-            }
-            overlay.set_mask(key, mw as u32, mh as u32, &bytes);
+            });
         };
-        let hash = |xs: &[u64]| {
-            let mut h = 0xcbf2_9ce4_8422_2325u64;
-            for &x in xs {
-                h = (h ^ x).wrapping_mul(0x100_0000_01b3);
-            }
-            h
+        let max_side = overlay.max_side().max(1) as i32;
+        // What is in sight, in the space `to` takes the screen to (the canvas, or a floating
+        // selection's own), and how many of the screen's pixels one of the canvas's is.
+        let seen = |to: &dyn Fn(f64, f64) -> (f64, f64)| {
+            let corners = [(0.0, 0.0), (ww, 0.0), (0.0, wh), (ww, wh)].map(|(x, y)| to(x as f64, y as f64));
+            corners.iter().fold(IRect::EMPTY, |r, &(x, y)| r.union(IRect { x0: x.floor() as i32, y0: y.floor() as i32, x1: x.ceil() as i32 + 1, y1: y.ceil() as i32 + 1 }))
         };
+        let sharp = v.zoom * v.dpi.max(1.0);
+        let on_gpu = overlay.mask_version();
+        let kept = self.mask_part.filter(|part| on_gpu == Some(part.version()));
         let floating = self.transform.as_ref().and_then(|t| t.src.shapes.as_ref().map(|shapes| (t, shapes)));
         let (coverage, to_mask, extent, age, look, origin) = if let Some((t, shapes)) = floating {
             // A transform floats a selection: its own mask, in the picked-up area's space, made
-            // once per session; the box only changes the map from the screen to it.
+            // once per session (and finer when it is seen bigger); the box only changes the map
+            // from the screen to it.
             let from = t.src.bounds;
             let (sw, sh) = t.src.size();
             let key = hash(&[0x7f_0a7, t.born as u64, shapes.as_ptr() as usize as u64, shapes.len() as u64]);
-            if overlay.mask_version() != Some(key) && sw > 0 && sh > 0 {
-                let mut local = inku_doc::select::Selection::new(sw, sh);
-                let (ox, oy) = (from.x0 as f32, from.y0 as f32);
-                for poly in shapes {
-                    let moved: Vec<(f32, f32)> = poly.iter().map(|&(x, y)| (x - ox, y - oy)).collect();
-                    local.add_polygon(&moved);
-                }
-                upload(overlay, key, &local, IRect { x0: 0, y0: 0, x1: sw, y1: sh });
-            }
+            let whole = IRect { x0: 0, y0: 0, x1: sw.max(1), y1: sh.max(1) };
+            let stretch = (t.xf.w() as f64 / whole.x1 as f64).max(t.xf.h() as f64 / whole.y1 as f64);
             let xf = t.xf;
-            let to_mask = Affine::from_fn(|x, y| {
+            let to_lifted = |x: f64, y: f64| {
                 let (sx, sy) = xf.unmap_point(from, v.to_canvas(x, y));
                 (sx - from.x0 as f64, sy - from.y0 as f64)
+            };
+            let part = MaskPart::pick(kept, key, whole, seen(&to_lifted), sharp * stretch, max_side);
+            let area = part.area;
+            let coverage = if area.x1 <= area.x0 {
+                Coverage::Nothing // (none of it is in sight)
+            } else {
+                if on_gpu != Some(part.version()) {
+                    upload(overlay, t.outline(shapes), part);
+                }
+                self.mask_part = Some(part);
+                Coverage::Mask(part.version())
+            };
+            let to_mask = Affine::from_fn(|x, y| {
+                let (x, y) = to_lifted(x, y);
+                (x - area.x0 as f64, y - area.y0 as f64)
             });
             let origin = xf
                 .corners()
@@ -119,24 +172,31 @@ impl State {
                 .map(|(x, y)| v.to_screen(x, y))
                 .min_by(|a, b| (a.0 + a.1).total_cmp(&(b.0 + b.1)))
                 .unwrap_or((0.0, 0.0));
-            (Coverage::Mask(key), to_mask, (sw as f32, sh as f32), 10.0, (&TRANSFORM_BASE, &TRANSFORM_LAYERS), origin)
+            (coverage, to_mask, ((area.x1 - area.x0) as f32, (area.y1 - area.y0) as f32), 10.0, (&TRANSFORM_BASE, &TRANSFORM_LAYERS), origin)
         } else {
             // One selection for the whole drawing (it moves with the selected layer): the mask is
-            // named by document and version, and holds its bounds (and a blank pixel around them) only (the whole of a 16k canvas
-            // is 268 MB, a stall at every change).
+            // named by document, version and part, and holds its bounds (and a blank pixel around
+            // them) only, as finely as they are seen (the whole of a 16k canvas is 268 MB, a stall
+            // at every change).
             let key = hash(&[self.doc.document_id(), sel.version()]);
-            let coverage = if !shown {
-                Coverage::Nothing
-            } else if sel.is_all() {
-                Coverage::All
-            } else {
-                Coverage::Mask(key)
-            };
             let whole = IRect { x0: 0, y0: 0, x1: cw, y1: ch };
-            let area = if matches!(coverage, Coverage::Mask(_)) { sel.bounds().map_or(whole, |b| IRect { x0: (b.x0 - 1).max(0), y0: (b.y0 - 1).max(0), x1: (b.x1 + 1).min(cw), y1: (b.y1 + 1).min(ch) }) } else { whole };
-            if matches!(coverage, Coverage::Mask(_)) && overlay.mask_version() != Some(key) {
-                upload(overlay, key, sel, area);
-            }
+            let (coverage, area) = if !shown {
+                (Coverage::Nothing, whole)
+            } else if sel.is_all() {
+                (Coverage::All, whole)
+            } else {
+                let all = sel.bounds().map_or(whole, |b| IRect { x0: (b.x0 - 1).max(0), y0: (b.y0 - 1).max(0), x1: (b.x1 + 1).min(cw), y1: (b.y1 + 1).min(ch) });
+                let part = MaskPart::pick(kept, key, all, seen(&|x, y| v.to_canvas(x, y)), sharp, max_side);
+                if part.area.x1 <= part.area.x0 {
+                    (Coverage::Nothing, whole) // (none of it is in sight)
+                } else {
+                    if on_gpu != Some(part.version()) {
+                        upload(overlay, sel, part);
+                    }
+                    self.mask_part = Some(part);
+                    (Coverage::Mask(part.version()), part.area)
+                }
+            };
             // The bands start from the selection's corner that is top-left as seen on screen.
             let origin = sel
                 .bounds()
@@ -290,5 +350,34 @@ impl InkCanvas {
             self.queue_draw();
             self.notify_tool_changed();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mask_is_as_fine_as_it_is_seen_and_kept_while_it_serves() {
+        let all = IRect { x0: 0, y0: 0, x1: 16384, y1: 16384 };
+        let pick = |kept, seen, sharp| MaskPart::pick(kept, 7, all, seen, sharp, 16384);
+        // The whole canvas in the window: a texel for no more than a pixel of the screen.
+        let far = pick(None, all, 0.1);
+        assert_eq!((far.area, far.step), (all, 8));
+        // Closer: finer, and once the whole would be too much, only about what is in sight.
+        let window = IRect { x0: 6000, y0: 6000, x1: 8560, y1: 7440 };
+        let near = pick(Some(far), window, 1.0);
+        assert_eq!((near.area, near.step), (IRect { x0: 5360, y0: 5640, x1: 9200, y1: 7800 }, 1));
+        // Panned a little, it still serves; past its edge it does not.
+        assert_eq!(pick(Some(near), IRect { x0: 6600, x1: 9160, ..window }, 1.0), near);
+        assert_ne!(pick(Some(near), IRect { x0: 6700, x1: 9260, ..window }, 1.0), near);
+        // Further away again it is finer than it need be, but does not reach over all in sight.
+        assert_eq!(pick(Some(near), all, 0.1), far);
+        // Another selection, and none of this one in sight.
+        assert_ne!(MaskPart::pick(Some(far), 8, all, all, 0.1, 16384).version(), far.version());
+        let gone = pick(None, IRect { x0: 20000, y0: 0, x1: 22560, y1: 1440 }, 1.0);
+        assert!(gone.area.x1 <= gone.area.x0);
+        // A device that takes less.
+        assert_eq!(MaskPart::pick(None, 7, all, all, 1.0, 8192).step, 2);
     }
 }

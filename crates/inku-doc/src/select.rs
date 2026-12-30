@@ -56,29 +56,36 @@ impl Selection {
         }
     }
 
-    /// Build a selection from rows of runs: `rows[y]` lists the selected `(x0, x1)` spans of
-    /// row `y` (sorted, not touching, `x1` exclusive). This is how a layer's alpha becomes a
-    /// selection. The mask is filled a span at a time: nothing here looks at a single pixel.
-    pub fn from_runs(w: i32, h: i32, rows: &[Vec<(i32, i32)>]) -> Self {
+    /// What is drawn (any opacity at all) on any of `layers`, all on a canvas of `w` x `h`: each
+    /// a list of its tiles' pixels (None: blank). A tile at a time on all cores, straight into the
+    /// mask's words.
+    pub(super) fn from_alpha(w: i32, h: i32, layers: &[Vec<Option<&[u32]>>]) -> Self {
+        let _part = inku_diag::part("select: read the layer's alpha");
         let mut selection = Self::new(w, h);
-        let mut touched = Vec::new();
-        for (y, runs) in rows.iter().enumerate().take(h.max(0) as usize) {
-            for &(x0, x1) in runs {
-                let (x0, x1) = (x0.max(0), x1.min(w));
-                if x0 < x1 {
-                    selection.set_span(y as i32, x0, x1, &mut touched);
+        let tw = selection.tw;
+        inku_core::compute::par_chunks(&mut selection.tiles, 1, |idx, mask| {
+            let drawn: Vec<&[u32]> = layers.iter().filter_map(|tiles| tiles[idx]).collect();
+            // (An edge tile reaches past the canvas: nothing is selected there.)
+            let (cols, rows) = ((w - idx as i32 % tw * TILE).min(TILE) as usize, (h - idx as i32 / tw * TILE).min(TILE) as usize);
+            let mut words = vec![0u64; if drawn.is_empty() { 0 } else { MASK_WORDS }];
+            for pix in drawn {
+                for (row, line) in pix.as_chunks::<{ TILE as usize }>().0.iter().zip(words.as_chunks_mut::<WORDS_PER_ROW>().0).take(rows) {
+                    for (px, word) in row[..cols].chunks(64).zip(line) {
+                        *word |= px.iter().rev().fold(0, |bits, p| bits << 1 | u64::from(p.to_ne_bytes()[3] != 0));
+                    }
                 }
             }
-        }
-        touched.sort_unstable();
-        touched.dedup();
-        for idx in touched {
-            if matches!(&selection.tiles[idx], TileMask::Bits(words) if words.iter().all(|&v| v == u64::MAX)) {
-                selection.tiles[idx] = TileMask::Full;
+            if words.iter().any(|&v| v != 0) {
+                mask[0] = if words.iter().all(|&v| v == u64::MAX) { TileMask::Full } else { TileMask::Bits(Arc::new(words)) };
             }
-        }
+        });
         selection.changed();
         selection
+    }
+
+    /// Whether every pixel of tile `idx` is selected, those past the canvas's edge too.
+    pub(super) fn covers_tile(&self, idx: usize) -> bool {
+        matches!(self.tiles[idx], TileMask::Full)
     }
 
     /// Is anything selected? If not, nothing restricts painting.
@@ -481,20 +488,22 @@ mod tests {
     }
 
     #[test]
-    fn runs_make_a_selection() {
-        // a 4 x 2 block at (2, 1)
-        let rows = vec![vec![], vec![(2, 6)], vec![(2, 6)], vec![]];
-        let s = Selection::from_runs(10, 4, &rows);
-        assert!(s.is_active());
-        assert!(s.contains(2, 1) && s.contains(5, 2) && !s.contains(6, 1) && !s.contains(2, 0) && !s.contains(2, 3));
-    }
-
-    #[test]
-    fn runs_keep_a_hole() {
-        // a 5 x 5 block with the middle pixel missing
-        let mut rows = vec![vec![(0, 5)]; 5];
-        rows[2] = vec![(0, 2), (3, 5)];
-        let s = Selection::from_runs(5, 5, &rows);
-        assert!(!s.contains(2, 2) && s.contains(1, 2));
+    fn what_is_drawn_makes_a_selection() {
+        // 300 x 260: the second column's tiles, and the second row's, reach past the canvas.
+        let ink = u32::from_ne_bytes([0, 0, 0, 1]);
+        let full = vec![ink; (TILE * TILE) as usize];
+        let mut hole = full.clone();
+        hole[(3 * TILE + 100) as usize] = 0;
+        let mut dot = vec![0; (TILE * TILE) as usize];
+        dot[(3 * TILE + 100) as usize] = ink;
+        let one = vec![Some(hole.as_slice()), Some(full.as_slice()), None, None];
+        let s = Selection::from_alpha(300, 260, std::slice::from_ref(&one));
+        assert!(!s.contains(100, 3) && s.contains(99, 3) && s.contains(101, 3) && s.contains(100, 2));
+        assert_eq!(runs_of(&s, 3, 0, 300), [(0, 100), (101, 256), (256, 300)]);
+        assert_eq!(s.bounds(), Some(IRect { x0: 0, y0: 0, x1: 300, y1: 256 }));
+        // Another layer has something in the hole.
+        let s = Selection::from_alpha(300, 260, &[one, vec![Some(&dot), None, None, None]]);
+        assert!(s.covers_tile(0) && !s.covers_tile(1));
+        assert!(!Selection::from_alpha(300, 260, &[vec![None; 4]]).is_active());
     }
 }

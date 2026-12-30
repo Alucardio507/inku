@@ -694,17 +694,34 @@ fn undo_redo_roundtrip() {
     assert!(!d.redo());
 }
 
+/// Whole tiles lifted or filled share one allocation: writing to one of them later must not show
+/// in the others, and undo gives every pixel back.
 #[test]
-fn alpha_runs_join_across_tile_borders_and_skip_blank_rows() {
-    let mut d = Doc::new(600, 300);
+fn whole_tiles_blanked_and_filled_share_pixels_and_stay_apart() {
+    let mut d = Doc::new(1024, 1024);
     d.begin_stroke();
-    d.fill_rect(IRect { x0: 250, y0: 10, x1: 270, y1: 12 }, INK); // straddles the tile border at 256
+    for y in 0..1024 {
+        let row: Vec<u32> = (0..1024).map(|x| 0xff00_0000 | (x * 7 + y * 13) as u32 & 0xff).collect();
+        d.write_row(y, 0, &row);
+    }
     assert!(d.end_stroke());
-    let runs = d.alpha_runs();
-    assert_eq!(runs.len(), 300);
-    assert_eq!(runs[10], vec![(250, 270)]);
-    assert_eq!(runs[11], vec![(250, 270)]);
-    assert!(runs[9].is_empty() && runs[12].is_empty() && runs[200].is_empty());
+    let drawn = d.flatten_rgb();
+    d.edit_selection(|s| *s = Selection::new(1024, 1024));
+    d.edit_selection(|s| { s.add_polygon(&[(100.0, 100.0), (900.0, 100.0), (900.0, 900.0), (100.0, 900.0)]); });
+    let Ok(lifted) = d.lift() else { panic!("there is something to lift") };
+    assert_eq!((d.pixel_at(300, 300), d.pixel_at(600, 600), d.pixel_at(120, 120)), (0, 0, 0));
+    assert_ne!((d.pixel_at(99, 300), d.pixel_at(900, 300)), (0, 0));
+    let xf = Xf::of_bounds(lifted.bounds);
+    d.commit_lifted(lifted, xf);
+    assert_eq!(d.flatten_rgb(), drawn, "put down where it was");
+    d.edit_selection(|s| { s.clear(); });
+    d.begin_stroke();
+    d.fill_rect(IRect { x0: 0, y0: 0, x1: 1024, y1: 1024 }, INK);
+    d.fill_rect(IRect { x0: 300, y0: 300, x1: 301, y1: 301 }, 0xff00_00ff);
+    assert!(d.end_stroke());
+    assert_eq!((d.pixel_at(300, 300), d.pixel_at(556, 300), d.pixel_at(44, 44)), (0xff00_00ff, INK, INK));
+    while d.undo() && d.flatten_rgb() != drawn {}
+    assert_eq!(d.flatten_rgb(), drawn);
 }
 
 #[test]

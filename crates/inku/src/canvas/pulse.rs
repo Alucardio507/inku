@@ -138,6 +138,76 @@ pub(super) fn edt(f: &[f32], w: usize, h: usize) -> Vec<f32> {
     res
 }
 
+/// The ripple's texels over the canvas: where the first one starts, canvas pixels per texel, and
+/// how many there are across and down.
+struct Grid {
+    at: (i32, i32),
+    c: f32,
+    size: (usize, usize),
+}
+
+impl Grid {
+    /// The texel canvas column `x` (or row, with `at` and `len` of that axis) is in.
+    fn texel(&self, x: i32, at: i32, len: usize) -> usize {
+        (((x - at) as f32 / self.c) as usize).min(len - 1)
+    }
+
+    /// The canvas columns `x0..x1` (or rows) by texel: each texel with those it looks at: all in
+    /// it when it is coarser than pixels, the one under its middle when it is finer.
+    fn looks_at(&self, x0: i32, x1: i32, at: i32, len: usize) -> Vec<(usize, std::ops::Range<i32>)> {
+        let (first, last) = (self.texel(x0, at, len), self.texel(x1 - 1, at, len));
+        if self.c <= 1.0 {
+            // (The last pixel's texels reach past the one it starts in.)
+            let last = ((((x1 - at) as f32 / self.c).ceil()) as usize).min(len);
+            let middle = |g: usize| at + ((g as f32 + 0.5) * self.c) as i32;
+            return (first..last).map(|g| (g, middle(g)..middle(g) + 1)).filter(|(_, r)| r.start >= x0 && r.start < x1).collect();
+        }
+        let mut start = x0;
+        (first..=last)
+            .filter_map(|g| {
+                let from = start;
+                while start < x1 && self.texel(start, at, len) == g {
+                    start += 1;
+                }
+                (start > from).then_some((g, from..start))
+            })
+            .collect()
+    }
+
+    /// The texels `ch` lights within `area` of the canvas: a rectangle of them, row by row.
+    /// (Each is looked at only until it is lit: a step over a whole big canvas changes millions
+    /// of pixels.)
+    fn lit_by(&self, ch: &doc::Change, area: IRect) -> Option<(IRect, Vec<bool>)> {
+        let r = IRect { x0: ch.r.x0.max(area.x0), y0: ch.r.y0.max(area.y0), x1: ch.r.x1.min(area.x1), y1: ch.r.y1.min(area.y1) };
+        if r.x1 <= r.x0 || r.y1 <= r.y0 {
+            return None;
+        }
+        let Some(mask) = ch.mask.as_deref() else {
+            // All of it changed: every texel it covers.
+            let (gx0, gx1) = (self.texel(r.x0, self.at.0, self.size.0), self.texel(r.x1 - 1, self.at.0, self.size.0) + 1);
+            let (gy0, gy1) = (self.texel(r.y0, self.at.1, self.size.1), self.texel(r.y1 - 1, self.at.1, self.size.1) + 1);
+            return Some((IRect { x0: gx0 as i32, y0: gy0 as i32, x1: gx1 as i32, y1: gy1 as i32 }, vec![true; (gx1 - gx0) * (gy1 - gy0)]));
+        };
+        let cols = self.looks_at(r.x0, r.x1, self.at.0, self.size.0);
+        let rows = self.looks_at(r.y0, r.y1, self.at.1, self.size.1);
+        let (first, last) = ((cols.first()?.0, rows.first()?.0), (cols.last()?.0, rows.last()?.0));
+        let w = last.0 + 1 - first.0;
+        let mut lit = vec![false; w * (last.1 + 1 - first.1)];
+        let across = (ch.r.x1 - ch.r.x0) as usize;
+        for (gy, ys) in rows {
+            let lit = &mut lit[(gy - first.1) * w..][..w];
+            for y in ys {
+                let row = &mask[(y - ch.r.y0) as usize * across..][..across];
+                for (gx, xs) in &cols {
+                    let on = &mut lit[gx - first.0];
+                    *on = *on || row[(xs.start - ch.r.x0) as usize..(xs.end - ch.r.x0) as usize].contains(&1);
+                }
+            }
+        }
+        Some((IRect { x0: first.0 as i32, y0: first.1 as i32, x1: last.0 as i32 + 1, y1: last.1 as i32 + 1 }, lit))
+    }
+}
+
 /// Draws the ripple of one step (see `Pulse`). `vis` is the part of the canvas on screen: only that
 /// is drawn, so undoing a stroke much bigger than the window still gets fine detail where you
 /// look. The changed pixels are put on a grid of small cells (finer than a canvas pixel when
@@ -165,59 +235,16 @@ pub(super) fn make_pulse(changes: &[doc::Change], zoom: f64, vis: (f64, f64, f64
     let (tw, th) = (gw + 2 * reach, gh + 2 * reach);
 
     // 1. Which texels hold changed pixels.
+    let grid = Grid { at: (x0, y0), c, size: (gw, gh) };
+    let lit = inku_core::compute::par_map(changes, |ch| grid.lit_by(ch, IRect { x0, y0, x1, y1 }));
     let mut inside = vec![false; tw * th];
-    let mut any = false;
-    for ch in changes {
-        let (cx0, cy0, cx1, cy1) = (ch.r.x0.max(x0), ch.r.y0.max(y0), ch.r.x1.min(x1), ch.r.y1.min(y1));
-        if cx1 <= cx0 || cy1 <= cy0 {
-            continue;
-        }
-        let cw = (ch.r.x1 - ch.r.x0) as usize;
-        let Some(mask) = ch.mask.as_deref() else {
-            // All of it changed: every texel it covers.
-            let gx0 = (((cx0 - x0) as f32 / c) as usize).min(gw - 1) + reach;
-            let gx1 = ((((cx1 - 1 - x0) as f32 / c) as usize).min(gw - 1)) + reach + 1;
-            for gy in (((cy0 - y0) as f32 / c) as usize).min(gh - 1)..=(((cy1 - 1 - y0) as f32 / c) as usize).min(gh - 1) {
-                inside[(gy + reach) * tw + gx0..(gy + reach) * tw + gx1].fill(true);
-            }
-            any = true;
-            continue;
-        };
-        if c <= 1.0 {
-            // Finer than pixels: each texel looks at the pixel under its middle.
-            let gx0 = (((cx0 - x0) as f32 / c).floor() as usize).min(gw);
-            let gx1 = (((cx1 - x0) as f32 / c).ceil() as usize).min(gw);
-            let gy0 = (((cy0 - y0) as f32 / c).floor() as usize).min(gh);
-            let gy1 = (((cy1 - y0) as f32 / c).ceil() as usize).min(gh);
-            for gy in gy0..gy1 {
-                let py = y0 + ((gy as f32 + 0.5) * c) as i32;
-                if py < cy0 || py >= cy1 {
-                    continue;
-                }
-                let row = (py - ch.r.y0) as usize * cw;
-                for gx in gx0..gx1 {
-                    let px = x0 + ((gx as f32 + 0.5) * c) as i32;
-                    if px >= cx0 && px < cx1 && mask[row + (px - ch.r.x0) as usize] != 0 {
-                        inside[(gy + reach) * tw + gx + reach] = true;
-                        any = true;
-                    }
-                }
-            }
-        } else {
-            // Coarser than pixels: a texel is lit if any pixel in it changed.
-            for y in cy0..cy1 {
-                let gy = (((y - y0) as f32 / c) as usize).min(gh - 1) + reach;
-                let row = (y - ch.r.y0) as usize * cw;
-                for x in cx0..cx1 {
-                    if mask[row + (x - ch.r.x0) as usize] != 0 {
-                        inside[gy * tw + (((x - x0) as f32 / c) as usize).min(gw - 1) + reach] = true;
-                        any = true;
-                    }
-                }
-            }
+    for (r, texels) in lit.into_iter().flatten() {
+        for (gy, row) in (r.y0..r.y1).zip(texels.chunks_exact((r.x1 - r.x0) as usize)) {
+            let from = (gy as usize + reach) * tw + reach + r.x0 as usize;
+            inside[from..].iter_mut().zip(row).for_each(|(to, &on)| *to |= on);
         }
     }
-    if !any {
+    if !inside.contains(&true) {
         return None;
     }
 
@@ -260,6 +287,7 @@ impl Pulse {
 impl State {
     /// Ripple over what the last undo / redo changed.
     pub(super) fn pulse_changes(&mut self, redo: bool) {
+        let _part = inku_diag::part("undo: ripple picture");
         let changes = self.doc.changes();
         if changes.is_empty() {
             return;
@@ -361,6 +389,48 @@ impl State {
             near: [near.0, near.1, near.2],
             far: [far.0, far.1, far.2],
             spread: (0.14 * w.min(h)).clamp(80.0, 180.0) as f32,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Coarser and finer than pixels, a step over several tiles, one of them not compared: a texel
+    /// is lit exactly when the pixels it looks at, asked one by one, hold a changed one.
+    #[test]
+    fn a_ripple_lights_the_texels_that_hold_changed_pixels() {
+        let changed = |x: i32, y: i32| (x * 31 + y * 17) % 97 == 0 && x < 380;
+        let tile = |x0: i32, y0: i32, x1: i32, y1: i32| doc::Change {
+            r: IRect { x0, y0, x1, y1 },
+            mask: Some((y0..y1).flat_map(|y| (x0..x1).map(move |x| u8::from(changed(x, y)))).collect()),
+        };
+        let changes = [tile(3, 5, 256, 256), tile(256, 5, 500, 256), tile(3, 256, 256, 301), doc::Change { r: IRect { x0: 400, y0: 256, x1: 500, y1: 301 }, mask: None }];
+        let any = |x: i32, y: i32| changes.iter().any(|c| x >= c.r.x0 && x < c.r.x1 && y >= c.r.y0 && y < c.r.y1 && c.mask.as_ref().is_none_or(|_| changed(x, y)));
+        for (c, area) in [(2.6f32, IRect { x0: 3, y0: 5, x1: 500, y1: 301 }), (1.3, IRect { x0: 200, y0: 100, x1: 420, y1: 290 }), (0.25, IRect { x0: 240, y0: 240, x1: 270, y1: 262 })] {
+            let (w, h) = (area.x1 - area.x0, area.y1 - area.y0);
+            let grid = Grid { at: (area.x0, area.y0), c, size: ((w as f32 / c).ceil() as usize, (h as f32 / c).ceil() as usize) };
+            let mut lit = vec![false; grid.size.0 * grid.size.1];
+            for (r, texels) in changes.iter().filter_map(|ch| grid.lit_by(ch, area)) {
+                for (i, on) in texels.into_iter().enumerate() {
+                    let across = r.x1 - r.x0;
+                    lit[(r.y0 + i as i32 / across) as usize * grid.size.0 + (r.x0 + i as i32 % across) as usize] |= on;
+                }
+            }
+            let mut wanted = vec![false; lit.len()];
+            if c > 1.0 {
+                for (y, x) in (area.y0..area.y1).flat_map(|y| (area.x0..area.x1).map(move |x| (y, x))).filter(|&(y, x)| any(x, y)) {
+                    wanted[grid.texel(y, area.y0, grid.size.1) * grid.size.0 + grid.texel(x, area.x0, grid.size.0)] = true;
+                }
+            } else {
+                for (i, on) in wanted.iter_mut().enumerate() {
+                    let middle = |g: usize, at: i32| at + ((g as f32 + 0.5) * c) as i32;
+                    *on = any(middle(i % grid.size.0, area.x0), middle(i / grid.size.0, area.y0));
+                }
+            }
+            assert!(wanted.contains(&true) && wanted.contains(&false), "at {c} the test sees both");
+            assert_eq!(lit, wanted, "at {c} canvas pixels a texel");
         }
     }
 }

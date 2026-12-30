@@ -130,11 +130,9 @@ pub struct GpuCanvas {
     /// The same for a layer source (see `source_tile_bytes`).
     source_layer_bytes: u64,
     tick: u64,
-    /// Uploads waiting for `flush_uploads`: the slot each goes to and where its bytes are in the
-    /// upload buffer, of which `uploads_used` bytes are taken.
-    uploads: Vec<(Rc<GpuSlot>, u64)>,
+    /// Uploads waiting for `flush_uploads`: the slot each goes to and its pixels.
+    uploads: Vec<(Rc<GpuSlot>, Arc<Vec<u32>>)>,
     uploads_buf: Option<wgpu::Buffer>,
-    uploads_used: u64,
     /// The floating transform picture: its identity and its bind group.
     float: Option<(u64, wgpu::Texture, wgpu::BindGroup)>,
     /// Writes brush results into resident tiles (None: unsupported on this device).
@@ -284,7 +282,6 @@ impl GpuCanvas {
             tick: 0,
             uploads: Vec::new(),
             uploads_buf: None,
-            uploads_used: 0,
             float: None,
             scatter,
             overlay: None,

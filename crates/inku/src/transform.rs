@@ -19,15 +19,17 @@
 //!
 //! Everything in here is plain data and arithmetic (no drawing), so it is unit tested below.
 
-use inku_doc::{as_bytes, Lifted, Source};
+use inku_doc::{as_bytes, select::Selection, Lifted, Source};
+use std::cell::OnceCell;
+use std::sync::Arc;
 use gtk4::{gdk, glib, prelude::*};
 
 pub use inku_core::geometry::{Drag, Handle, Hit, Xf};
 
-/// Owns the reduced preview pixels so the texture can take them without another copy.
-struct OwnedPixels(Vec<u32>);
+/// Pixels a texture shares: no copy of them is made for it.
+struct SharedPixels(Arc<Vec<u32>>);
 
-impl AsRef<[u8]> for OwnedPixels {
+impl AsRef<[u8]> for SharedPixels {
     fn as_ref(&self) -> &[u8] {
         as_bytes(&self.0)
     }
@@ -52,6 +54,8 @@ pub struct Transform {
     /// Saved positions; `steps[at]` is the one on show (when not mid-drag). Index 0 = the start.
     steps: Vec<Xf>,
     at: usize,
+    /// See `outline`.
+    outline: OnceCell<Selection>,
     pub drag: Option<Drag>,
     pub hover: Hit,
 }
@@ -62,29 +66,44 @@ pub struct Transform {
 /// pixels stay in `Lifted` and are what Enter applies.
 const PREVIEW_MAX_SIDE: i32 = 8192;
 
-/// `pix` (w x h, premultiplied RGBA bytes) averaged in `f` x `f` blocks, on all cores.
+/// `pix` (w x h, premultiplied RGBA bytes) averaged in `f` x `f` blocks (at most 16), on all cores.
 fn box_reduce(pix: &[u32], w: usize, h: usize, f: usize) -> (Vec<u32>, usize, usize) {
+    const TWO: u32 = 0x00ff_00ff; // two of a pixel's channels, with room above each to add up
     let (ow, oh) = (w.div_ceil(f), h.div_ceil(f));
+    // The average of `n` pixels whose channels add up to `lo` (first and third) and `hi`.
+    let average = |lo: u32, hi: u32, n: u32| {
+        let of = |two: u32| (((two & 0xffff) + n / 2) / n) | ((((two >> 16) + n / 2) / n) << 16);
+        of(lo) | (of(hi) << 8)
+    };
     let mut out = vec![0u32; ow * oh];
     inku_core::compute::par_chunks(&mut out, ow, |oy, row| {
-        let (y0, y1) = (oy * f, (oy * f + f).min(h));
-        for (ox, o) in row.iter_mut().enumerate() {
-            let (x0, x1) = (ox * f, (ox * f + f).min(w));
-            let mut sum = [0u32; 4];
-            for y in y0..y1 {
-                for &p in &pix[y * w + x0..y * w + x1] {
-                    let b = p.to_ne_bytes();
-                    for k in 0..4 {
-                        sum[k] += b[k] as u32;
-                    }
-                }
+        let lines: Vec<&[u32]> = pix[oy * f * w..((oy * f + f).min(h)) * w].chunks_exact(w).collect();
+        let mut done = 0;
+        // (Halved, the usual case, as whole pixels at once: four times as fast.)
+        if let (2, [a, b]) = (f, &lines[..]) {
+            for ((o, a), b) in row.iter_mut().zip(a.as_chunks::<2>().0).zip(b.as_chunks::<2>().0) {
+                let sum = |shift: u32| ((a[0] >> shift) & TWO) + ((a[1] >> shift) & TWO) + ((b[0] >> shift) & TWO) + ((b[1] >> shift) & TWO) + 0x0002_0002;
+                *o = ((sum(0) >> 2) & TWO) | (((sum(8) >> 2) & TWO) << 8);
             }
-            let n = ((y1 - y0) * (x1 - x0)) as u32;
-            let avg = |v: u32| ((v + n / 2) / n) as u8;
-            *o = u32::from_ne_bytes([avg(sum[0]), avg(sum[1]), avg(sum[2]), avg(sum[3])]);
+            done = w / 2;
+        }
+        for (ox, o) in row.iter_mut().enumerate().skip(done) {
+            let (x0, x1) = (ox * f, (ox * f + f).min(w));
+            let (mut lo, mut hi) = (0, 0);
+            for &p in lines.iter().flat_map(|line| &line[x0..x1]) {
+                lo += p & TWO;
+                hi += (p >> 8) & TWO;
+            }
+            *o = average(lo, hi, (lines.len() * (x1 - x0)) as u32);
         }
     });
     (out, ow, oh)
+}
+
+/// `w` x `h` premultiplied pixels as a texture.
+pub fn pixels_texture(pix: Arc<Vec<u32>>, w: i32, h: i32) -> gdk::Texture {
+    let bytes = glib::Bytes::from_owned(SharedPixels(pix));
+    gdk::MemoryTexture::new(w, h, gdk::MemoryFormat::R8g8b8a8Premultiplied, &bytes, w as usize * 4).upcast()
 }
 
 impl Transform {
@@ -106,24 +125,30 @@ impl Transform {
     /// A transform of several layers' lifts at once, shown as `picture` (their composite; the
     /// lifts are what is applied). See `LayerStack::lift_picked`.
     pub fn with_layers(src: Lifted, others: Vec<(u64, Lifted)>, restore: Option<u64>, picture: Option<Vec<u32>>) -> Self {
+        let _part = inku_diag::part("transform: picture to show");
         let (w, h) = src.size();
-        let shown: &[u32] = picture.as_deref().unwrap_or(&src.pix);
+        let shown = picture.map_or_else(|| src.pix.clone(), Arc::new);
         let tex = if w.max(h) > PREVIEW_MAX_SIDE {
             let f = (w.max(h) as usize).div_ceil(PREVIEW_MAX_SIDE as usize);
-            let (small, ow, oh) = box_reduce(shown, w as usize, h as usize, f);
-            let bytes = glib::Bytes::from_owned(OwnedPixels(small));
-            gdk::MemoryTexture::new(ow as i32, oh as i32, gdk::MemoryFormat::R8g8b8a8Premultiplied, &bytes, ow * 4)
-                .upcast::<gdk::Texture>()
+            let (small, ow, oh) = box_reduce(&shown, w as usize, h as usize, f);
+            pixels_texture(Arc::new(small), ow as i32, oh as i32)
         } else {
-            let bytes = match picture {
-                Some(own) => glib::Bytes::from_owned(OwnedPixels(own)),
-                None => glib::Bytes::from(as_bytes(&src.pix)),
-            };
-            gdk::MemoryTexture::new(w, h, gdk::MemoryFormat::R8g8b8a8Premultiplied, &bytes, (w * 4) as usize)
-                .upcast::<gdk::Texture>()
+            pixels_texture(shown, w, h)
         };
         let xf = Xf::of_bounds(src.bounds);
-        Transform { src, others, restore, made_layer: false, tex, born: glib::monotonic_time(), xf, start: xf, steps: vec![xf], at: 0, drag: None, hover: Hit::Body }
+        Transform { src, others, restore, made_layer: false, tex, born: glib::monotonic_time(), xf, start: xf, steps: vec![xf], at: 0, outline: OnceCell::new(), drag: None, hover: Hit::Body }
+    }
+
+    /// The selection that floats, in the space of the picked-up area (`shapes`: `src`'s).
+    pub fn outline(&self, shapes: &[Vec<(f32, f32)>]) -> &Selection {
+        self.outline.get_or_init(|| {
+            let ((w, h), (ox, oy)) = (self.src.size(), (self.src.bounds.x0 as f32, self.src.bounds.y0 as f32));
+            let mut local = Selection::new(w, h);
+            for poly in shapes {
+                local.add_polygon(&poly.iter().map(|&(x, y)| (x - ox, y - oy)).collect::<Vec<_>>());
+            }
+            local
+        })
     }
 
     /// Where the picture was when the session began.
@@ -202,3 +227,26 @@ impl Transform {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every size of block, odd edges included, against each channel averaged by itself.
+    #[test]
+    fn a_reduced_picture_is_the_average_of_its_blocks() {
+        let (w, h) = (37usize, 23usize);
+        let pix: Vec<u32> = (0..(w * h) as u32).map(|i| i.wrapping_mul(0x9e37_79b9) ^ (i << 7)).collect();
+        for f in [2, 3, 16] {
+            let (small, ow, oh) = box_reduce(&pix, w, h, f);
+            assert_eq!((ow, oh, small.len()), (w.div_ceil(f), h.div_ceil(f), ow * oh));
+            for (i, got) in small.iter().enumerate() {
+                let (ox, oy) = (i % ow, i / ow);
+                let block: Vec<[u8; 4]> = (oy * f..(oy * f + f).min(h)).flat_map(|y| (ox * f..(ox * f + f).min(w)).map(move |x| y * w + x)).map(|i| pix[i].to_ne_bytes()).collect();
+                let n = block.len() as u32;
+                let wanted: [u8; 4] = std::array::from_fn(|k| ((block.iter().map(|p| p[k] as u32).sum::<u32>() + n / 2) / n) as u8);
+                assert_eq!(got.to_ne_bytes(), wanted, "block {ox}, {oy} of {f}");
+            }
+        }
+    }
+}

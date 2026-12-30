@@ -6,6 +6,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+inku-core = { path = "../inku-core" }
 inku-diag = { path = "../inku-diag" }
 wgpu.workspace = true
 ash.workspace = true

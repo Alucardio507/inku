@@ -84,6 +84,7 @@ impl TileTextureCache {
     /// instead of uploading each again. The rest (a source further behind, no GPU pass) is left
     /// to `update_sources`.
     pub(super) fn map_sources(&mut self, stack: &LayerStack) {
+        let _part = inku_diag::part("tiles: map a layer");
         if self.gpu.is_none() {
             return;
         }
@@ -133,6 +134,7 @@ impl TileTextureCache {
     /// most `uploads` of them (counted down). False if one could not be (over the uploads, or no
     /// atlas room).
     pub(super) fn update_sources(&mut self, stack: &LayerStack, at: &[(usize, i32, i32)], uploads: &mut usize) -> bool {
+        let _part = inku_diag::part("tiles: upload");
         let tw = stack.tile_grid().0;
         let mut all = true;
         for &(layer_index, tx, ty) in at {
@@ -159,7 +161,7 @@ impl TileTextureCache {
                         all = false;
                         continue;
                     };
-                    gpu.upload(&slot, doc::as_bytes(&pix));
+                    gpu.upload(&slot, pix);
                     *uploads -= 1;
                     SourceRef::Slot(slot)
                 }
@@ -185,7 +187,7 @@ impl TileTextureCache {
         let revision = self.sources.get(&(layer_id, tile_index)).map_or(0, |source| source.revision);
         let gpu = self.gpu.as_mut()?;
         let slot = gpu.alloc_source()?;
-        gpu.upload(&slot, doc::as_bytes(&vec![colour; (doc::TILE * doc::TILE) as usize]));
+        gpu.upload(&slot, std::sync::Arc::new(vec![colour; (doc::TILE * doc::TILE) as usize]));
         self.sources.insert((layer_id, tile_index), Source { revision, pixels: SourceRef::Slot(slot.clone()), used: self.tick });
         Some(slot)
     }

@@ -809,7 +809,8 @@ fn measured_budget_leaves_room_for_a_stroke_and_the_levels() {
     let reserve = stroke_reserve(4096);
     assert_eq!(reserve, 2304 << 20, "alpha (128 KiB) and pre-stroke copy (256 KiB) of 4096 tiles, half again while growing");
     let budget = measured_budget(16 * gib, gib + gib / 5, 4096);
-    assert_eq!(budget, (16 * gib - (gib + gib / 5) - MEASURED_HEADROOM - reserve) / 4 * 3);
+    let free = 16 * gib - (gib + gib / 5) - budget / 3 * 4 - reserve;
+    assert!((MEASURED_HEADROOM..MEASURED_HEADROOM + 16).contains(&(free - vram_low(16 * gib))), "all of it in use, memory is not yet short: {free} free");
     assert!(budget < 9 * gib && budget > 7 * gib);
     assert_eq!(measured_budget(4 * gib, 3 * gib, 4096), 0, "a busy small card: tiled residency");
 }

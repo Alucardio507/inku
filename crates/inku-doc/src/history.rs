@@ -257,6 +257,7 @@ impl Doc {
     /// `finish_stroke`, with the stroke's patches already worked out (`TileWrites::end_stroke`,
     /// off this thread) when `given` is some.
     pub(super) fn finish_stroke_with(&mut self, sel: Option<Box<Selection>>, given: Option<Vec<Patch>>) -> bool {
+        let _part = inku_diag::part("history: what a step changed");
         if !self.in_stroke {
             return false;
         }
@@ -401,6 +402,7 @@ impl Doc {
     /// step over a huge area reports its remaining tiles as fully changed instead of reading
     /// every pixel. The patches are compared on all cores.
     pub(super) fn record_changed(&mut self, patches: &[Patch]) {
+        let _part = inku_diag::part("undo: find what changed");
         let mut budget: i64 = 16_000_000; // pixels compared
         // Each patch cut to the canvas (tile coordinates), and whether the budget compares it.
         let mut jobs: Vec<(&Patch, IRect, bool)> = Vec::with_capacity(patches.len());
@@ -466,12 +468,15 @@ impl Doc {
     /// Exchange each patch with the tile pixels it covers, and the entry's selection with the
     /// current one (before <-> after). `map`: what that does to every pixel, if it is a map.
     pub(super) fn swap(&mut self, e: &mut Entry, map: Option<PixelMap>) {
+        let _part = inku_diag::part("undo: swap the pixels");
         let marks: Vec<(usize, IRect)> = e.patches.iter().map(|p| (p.tile, p.r)).collect();
+        let unpacking = inku_diag::part("undo: unpack the step");
         if e.patches.len() >= PARALLEL_MIN_ITEMS {
             par_each(&mut e.patches, Patch::unpack);
         } else {
             e.patches.iter_mut().for_each(Patch::unpack);
         }
+        drop(unpacking);
         self.record_changed(&e.patches); // (needs the pixels as they are before the swap)
         {
             // `end_stroke` sorts patches by tile, so one walk over the grid finds every tile.
@@ -519,6 +524,7 @@ impl Doc {
     /// `compute::spawn_background`): the drawing never waits for it, and until the packed bytes
     /// are taken in (`take_packed`, at the next history step) the raw pixels stay in use.
     pub(super) fn pack_patches(&mut self, id: u64) {
+        let _part = inku_diag::part("history: hand over to pack");
         let Some(e) = self.undo.iter().rev().chain(self.redo.iter().rev()).find(|e| e.id == id && !e.patches.is_empty()) else { return };
         let raw: Vec<(usize, Arc<Vec<u32>>)> = e
             .patches
@@ -546,6 +552,7 @@ impl Doc {
     /// Takes in the patches background jobs packed: each replaces its raw pixels if the patch
     /// still holds exactly those (an undo or redo since then swapped others in).
     pub(super) fn take_packed(&mut self) {
+        let _part = inku_diag::part("history: take in packed steps");
         let done = std::mem::take(&mut *self.packed.lock().unwrap_or_else(|e| e.into_inner()));
         // (The raw pixels given up are freed off this thread: see `drop_later`.)
         let mut garbage: Vec<Arc<Vec<u32>>> = Vec::with_capacity(done.len() * 2);

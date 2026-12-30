@@ -17,7 +17,7 @@
 //!   threads.
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     fmt::Write as _,
     path::PathBuf,
     sync::{
@@ -117,6 +117,7 @@ impl GpuContext {
 
     /// `submit`, with a detail for the report (sizes, counts: build it only when cheap).
     pub fn submit_with(&self, label: &'static str, detail: String, commands: impl IntoIterator<Item = wgpu::CommandBuffer>) -> Option<wgpu::SubmissionIndex> {
+        let _part = inku_diag::part("GPU submit");
         let commands: Vec<wgpu::CommandBuffer> = commands.into_iter().collect();
         let thread = std::thread::current().name().unwrap_or("unnamed").to_string();
         let notes = NOTES.with_borrow_mut(std::mem::take);
@@ -321,6 +322,24 @@ pub fn memory_line() -> String {
         parts.push(card);
     }
     if parts.is_empty() { "memory: unknown".into() } else { parts.join(" | ") }
+}
+
+impl GpuContext {
+    /// What holds this device's memory (of both kinds, video and the machine's), by label: the
+    /// biggest few, and what is reserved but empty. Empty where the backend does not say.
+    pub fn memory_holders(&self) -> String {
+        let Some(report) = self.device.generate_allocator_report() else { return String::new() };
+        let mut by_name: HashMap<&str, (u64, u32)> = HashMap::new();
+        for a in &report.allocations {
+            let held = by_name.entry(&a.name).or_default();
+            *held = (held.0 + a.size, held.1 + 1);
+        }
+        let mut held: Vec<_> = by_name.into_iter().collect();
+        held.sort_unstable_by_key(|(_, (bytes, _))| std::cmp::Reverse(*bytes));
+        let mut parts: Vec<String> = held.iter().take(6).map(|(name, (bytes, n))| format!("{name} {} MB in {n}", bytes >> 20)).collect();
+        parts.push(format!("reserved and empty {} MB", report.total_reserved_bytes.saturating_sub(report.total_allocated_bytes) >> 20));
+        parts.join(", ")
+    }
 }
 
 fn kib(value: &str) -> Option<u64> {

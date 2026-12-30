@@ -82,7 +82,9 @@
 //!   * input: CPU time of the scripted pointer event (stroke engine, GPU submit and readback), or
 //!     of showing an effect preview (the effect itself runs on a worker thread, as in the app).
 //!   * release: CPU time of finishing a stroke (final readback and undo step).
-//!   * worst frames: the five longest, when they fell (seconds into the scenario) and their parts.
+//!   * worst frames: the five with the most work, when they fell (seconds into the scenario) and what it went into, by the named
+//!     parts of the engine (`inku_diag::part`); "mean" is the same of all frames. "in no part" is work nothing names yet: large,
+//!     a `part` is missing there.
 //!   * counters over the scenario: tile holes, GPU submits / wait / execution time, uploads,
 //!     mips, textures, composites, memory and VRAM.
 //!
@@ -122,6 +124,7 @@ const BURST: std::time::Duration = std::time::Duration::from_millis(150);
 /// window is on, so their numbers compare across machines and monitors.
 const UNCAPPED_HZ: f64 = 240.0;
 
+use inku_diag::parts::Parts;
 use inku_fx::{EffectKind, Value};
 
 #[derive(Default)]
@@ -153,11 +156,21 @@ struct Samples {
     vram_peak: Option<u64>,
     /// Every measured frame, its parts lined up (for the worst frames and `INKU_BENCH_FRAMES`).
     frames: Vec<FrameRec>,
+    /// The parts counted when `parts` was last asked.
+    counted: Parts,
+}
+
+impl Samples {
+    /// What was worked since this was last asked.
+    fn parts(&mut self) -> Parts {
+        let now = inku_diag::parts::parts();
+        now.since(&std::mem::replace(&mut self.counted, now.clone()))
+    }
 }
 
 /// One measured frame (ms; NaN where that part was not measured). Uncapped: `frame` and `cpu`
 /// are the frame's work, `before` the script step, `canvas` the render.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct FrameRec {
     /// Seconds into the scenario (warm-up included).
     t: f32,
@@ -167,6 +180,8 @@ struct FrameRec {
     canvas: f32,
     after: f32,
     input: f32,
+    /// What the work went into (since the frame before).
+    parts: Parts,
 }
 
 struct Run {
@@ -533,7 +548,7 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
                         // (Not the wait for the next refresh: `inku_ui::pacing` ran first.)
                         let end = std::time::Instant::now();
                         let end = end.checked_sub(inku_ui::pacing::last_wait()).unwrap_or(end);
-                        let mut rec = FrameRec { t: ((now - started) as f64 / 1e6) as f32, frame: ms, cpu: f32::NAN, before: f32::NAN, canvas: snapshot, after: f32::NAN, input: f32::NAN };
+                        let mut rec = FrameRec { t: ((now - started) as f64 / 1e6) as f32, frame: ms, cpu: f32::NAN, before: f32::NAN, canvas: snapshot, after: f32::NAN, input: f32::NAN, parts: r.samples.parts() };
                         if let (Some(begin), Some((draw_start, draw_end))) = (r.frame_begin, frames.last_draw_span()) {
                             let ms = |d: std::time::Duration| d.as_secs_f32() * 1000.0;
                             rec.cpu = ms(end - begin);
@@ -601,6 +616,7 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
                         };
                         EFFECT_WAIT_MS.fetch_add(waited.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
                     }
+                    r.samples.parts();
                     let a = std::time::Instant::now();
                     r.step(canvas, sc, t);
                     let b = std::time::Instant::now();
@@ -613,12 +629,13 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
                         continue;
                     }
                     let s = &mut r.samples;
+                    let parts = s.parts();
                     s.frame_ms.push(ms(c - a));
                     s.cpu_ms.push(ms(c - a));
                     s.before_ms.push(ms(b - a));
                     s.snapshot_ms.push(ms(c - b));
                     s.input_ms.extend(input);
-                    s.frames.push(FrameRec { t: t as f32, frame: ms(c - a), cpu: ms(c - a), before: ms(b - a), canvas: ms(c - b), after: f32::NAN, input: input.unwrap_or(f32::NAN) });
+                    s.frames.push(FrameRec { t: t as f32, frame: ms(c - a), cpu: ms(c - a), before: ms(b - a), canvas: ms(c - b), after: f32::NAN, input: input.unwrap_or(f32::NAN), parts });
                 }
                 if t < sc.seconds * stretch() + WARMUP_S {
                     canvas.queue_draw(); // (a progress frame)

@@ -53,7 +53,7 @@ pub mod scene;
 mod tests;
 
 pub use self::levels::*;
-use self::{build::*, residency::*, segments::*, sources::*, stroke::*, visible::*};
+use self::{build::*, pressure::vram_low, residency::*, segments::*, sources::*, stroke::*, visible::*};
 
 /// The visible pictures may use this much video memory (a coarser level is shown beyond it).
 const GPU_VISIBLE_BYTES: usize = 3 << 30;

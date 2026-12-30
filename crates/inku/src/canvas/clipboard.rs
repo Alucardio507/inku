@@ -18,8 +18,7 @@ const MAX_OUTSIDE_PIXELS: u64 = 16384 * 16384;
 
 /// A clip's pixels as a texture, for the system clipboard.
 pub(super) fn clip_texture(clip: &Clip) -> gdk::Texture {
-    let bytes = glib::Bytes::from(doc::as_bytes(&clip.pix));
-    gdk::MemoryTexture::new(clip.w, clip.h, gdk::MemoryFormat::R8g8b8a8Premultiplied, &bytes, clip.w as usize * 4).upcast()
+    crate::transform::pixels_texture(clip.pix.clone(), clip.w, clip.h)
 }
 
 /// A texture's pixels as a clip (premultiplied RGBA, sRGB). Runs on any thread.
@@ -40,7 +39,7 @@ fn texture_clip(tex: &gdk::Texture) -> Result<Clip, String> {
         let row = &bytes[y * stride..y * stride + w as usize * 4];
         pix.extend(row.as_chunks::<4>().0.iter().map(|&c| u32::from_ne_bytes(c)));
     }
-    Ok(Clip { x: 0, y: 0, w, h, pix, shapes: None })
+    Ok(Clip { x: 0, y: 0, w, h, pix: Arc::new(pix), shapes: None })
 }
 
 /// Where a paste starts.

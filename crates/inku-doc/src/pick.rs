@@ -356,6 +356,7 @@ impl LayerStack {
     /// What a `lift_picked` floats, as one picture: the lifts composited in stack order, each at
     /// its layer's opacity (the selected layer's is `main`).
     pub fn floating_picture(&self, main: &Lifted, others: &[(u64, Lifted)]) -> Vec<u32> {
+        let _part = inku_diag::part("lift: one picture of many layers");
         let mut parts: Vec<(usize, f64, &[u32])> = others
             .iter()
             .filter_map(|(id, l)| self.index_of(*id).map(|i| (i, self.layers[i].opacity, l.pix.as_slice())))
@@ -363,13 +364,16 @@ impl LayerStack {
         parts.push((self.active, self.layer_opacity(self.active), &main.pix));
         parts.sort_by_key(|p| p.0);
         let mut out = vec![0u32; main.pix.len()];
-        for (_, opacity, pix) in parts {
-            for (dst, &src) in out.iter_mut().zip(pix) {
-                if src != 0 {
-                    *dst = over(faded(src, opacity), *dst);
+        const SHARE: usize = 1 << 16;
+        par_chunks(&mut out, SHARE, |n, out| {
+            for (_, opacity, pix) in &parts {
+                for (dst, &src) in out.iter_mut().zip(&pix[n * SHARE..]) {
+                    if src != 0 {
+                        *dst = over(faded(src, *opacity), *dst);
+                    }
                 }
             }
-        }
+        });
         out
     }
 

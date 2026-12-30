@@ -65,8 +65,6 @@ const MAX_RESOLVE_CHUNKS: usize = 32;
 const TILE_SIZE: usize = inku_doc::TILE as usize;
 const TILE_PIXELS: usize = TILE_SIZE * TILE_SIZE;
 pub const SLOT_BYTES: u64 = (TILE_PIXELS * 4) as u64;
-/// Tiles a core copies at a time for the GPU (fewer than four such shares: one core does it).
-const UPLOAD_SHARE: usize = 32;
 const NO_SLOT: u32 = u32::MAX;
 /// Two u64 timestamps travel at the end of each submit's readback.
 const TIMESTAMP_BYTES: u64 = 16;
@@ -613,18 +611,9 @@ impl GpuBrushEngine {
         let base = &self.resident.as_ref().ok_or(())?.base;
         let queue = &self.context.queue;
         let offset = |slot: usize| slot as u64 * SLOT_BYTES;
-        if let Some(size) = wgpu::BufferSize::new(offset(drawn)) {
-            let mut view = queue.write_buffer_with(base, offset(first), size).ok_or(())?;
-            let slots = view.slice(..).into_chunks::<{ SLOT_BYTES as usize }>().0;
-            let mut copies: Vec<_> = slots.into_iter().map(Some).zip(tiles.iter().filter_map(|t| t.1)).collect();
-            // (On several cores only for very many: waking them for a few costs the frame more than it saves.)
-            inku_core::compute::par_chunks(&mut copies, UPLOAD_SHARE, |_, copies| {
-                for (slot, pixels) in copies {
-                    if let Some(slot) = slot.take() {
-                        wgpu::WriteOnly::<[u8]>::from(slot).copy_from_slice(bytemuck::cast_slice(pixels));
-                    }
-                }
-            });
+        let pixels = tiles.iter().filter_map(|t| t.1).map(|pixels| (SLOT_BYTES as usize, pixels));
+        if !util::fill_buffer(&self.context, base, offset(first), pixels, |pixels, mut slot| slot.copy_from_slice(bytemuck::cast_slice(pixels))) {
+            return Err(());
         }
         if drawn < tiles.len() {
             let mut encoder = self.context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku GPU blank stroke tiles") });

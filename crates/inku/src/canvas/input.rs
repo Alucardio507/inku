@@ -89,6 +89,7 @@ impl State {
     /// Hand the GPU brush results of the running stroke to the canvas's resident tiles (stage 2 of
     /// the GPU document: they show this frame; the readback still writes them into the document).
     pub(super) fn apply_gpu_stroke(&mut self) {
+        let _part = inku_diag::part("stroke: show what the GPU painted");
         // (The canvas's filter, not the one of the cache's last pass: a stroke begun right after
         // the filter changed must key its tiles as the next pass will look for them.)
         let smooth = self.scene.filter == FilterMode::Smooth;
@@ -105,6 +106,7 @@ impl State {
     /// device. True if the picture changed and needs a redraw. (Strokes read their pixels back
     /// asynchronously, so the last dabs before a pause arrive here, not in a pointer event.)
     pub(super) fn pump_stroke(&mut self) -> bool {
+        let _part = inku_diag::part("stroke: take in readbacks");
         let State { doc, stroke, .. } = self;
         let polled = match stroke.as_mut() {
             Some(s) if s.has_pending() => s.poll(doc),
@@ -146,8 +148,10 @@ impl State {
     /// `settle`, for `by` (named in the diagnostic log when it had to wait).
     pub(super) fn settle_for(&mut self, by: &std::panic::Location) {
         let Some(f) = self.finishing.take() else { return };
+        let waiting = inku_diag::part("stroke: wait until its end is written");
         let started = std::time::Instant::now();
         let writes = f.rx.recv().ok();
+        drop(waiting);
         let waited = started.elapsed();
         if waited.as_micros() > 2000 && inku_diag::log::enabled() {
             inku_diag::log::note(format!("waited {} ms for a stroke's end (at {}:{})", waited.as_millis(), by.file().rsplit('/').next().unwrap_or(""), by.line()));
@@ -176,6 +180,7 @@ impl State {
     }
 
     pub(super) fn press(&mut self, button: u32, x: f64, y: f64, pressure: Option<f64>, axes: Axes, eraser: bool) {
+        let _part = inku_diag::part("stroke: pen down");
         self.settle();
         self.pointer = (x, y);
         self.inside = true;
@@ -313,6 +318,7 @@ impl State {
 
     /// `samples` are oldest -> newest; the last one is the event's own position.
     pub(super) fn motion(&mut self, samples: &[Sample]) {
+        let _part = inku_diag::part("stroke: pen input");
         let Some(&(x, y, _, _)) = samples.last() else { return };
         if self.mode == Mode::Resize {
             // The brush stays where the gesture began (a pen carries it along); the knob follows. (A
@@ -371,6 +377,7 @@ impl State {
 
     /// Returns true if a stroke was committed to history.
     pub(super) fn release(&mut self, button: u32) -> bool {
+        let _part = inku_diag::part("stroke: pen up");
         if self.mode == Mode::Idle || button != self.button {
             return false;
         }

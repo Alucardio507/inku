@@ -143,6 +143,7 @@ impl TileTextureCache {
     /// around the view, and, if `prefetch_mip` is not 0, that zoom level for the tiles in view.
     /// Ask `pending_required` whether anything is left. False without the GPU canvas.
     pub fn prepare_visible_tiles(&mut self, stack: &mut LayerStack, view: TileRect, mip_factor: u8, smooth: bool, ring: i32, prefetch_mip: u8) -> bool {
+        let _part = inku_diag::part("tiles: choose");
         self.tick = self.tick.wrapping_add(1);
         self.try_start_gpu();
         if self.gpu.is_none() {

@@ -169,6 +169,8 @@ pub(crate) struct State {
     /// when it was last said (drives how long it stays) and when it was last said *again* while
     /// up (it hops, to show it heard; `glib::monotonic_time`).
     notice: Notice,
+    /// What the selection's mask on the GPU shows.
+    mask_part: Option<selection::MaskPart>,
     /// Undo / redo flashes still fading (see `Pulse`).
     pulses: Vec<Pulse>,
     /// The edge light towards what recent undo / redo steps changed out of sight.
@@ -257,6 +259,7 @@ impl State {
             ctrl: false,
             xform_action: None,
             notice: Notice::default(),
+            mask_part: None,
             pulses: Vec::new(),
             edges: Vec::new(),
             mode: Mode::Idle,

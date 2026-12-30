@@ -3,6 +3,13 @@
 use super::*;
 use crate::testing::test_canvas;
 
+impl GpuCanvas {
+    /// `upload` from bytes.
+    fn upload_bytes(&mut self, slot: &Rc<GpuSlot>, pixels: &[u8]) {
+        self.upload(slot, Arc::new(pixels.as_chunks().0.iter().map(|&p| u32::from_ne_bytes(p)).collect()));
+    }
+}
+
 #[test]
 fn upright_view_maps_the_quad_straight_onto_the_texture() {
     let v = FrameView { size: (1.0, 1.0), scale: 1.0, turn: (1.0, 0.0), flip: (1.0, 1.0), linear: false };
@@ -44,6 +51,13 @@ fn test_overlay(coverage: Coverage) -> Overlay {
     }
 }
 
+/// A mask with its middle selected (see `SelectionOverlay::set_mask`).
+fn middle(y: usize, on: &mut dyn FnMut(usize, usize)) {
+    if (16..48).contains(&y) {
+        on(16, 48);
+    }
+}
+
 /// The selection overlay builds, draws a mask and a lasso, and puts the ants on the edge:
 /// opaque-ish right at the selection's border, nothing far outside it.
 #[test]
@@ -51,11 +65,7 @@ fn selection_overlay_draws_ants_on_the_edge() {
     let Some((mut canvas, _gtk)) = test_canvas() else { return };
     let Some(overlay) = canvas.selection_overlay() else { panic!("the selection overlay failed to build") };
     // A 64x64 canvas, its middle 32x32 selected, shown 1:1 in a 64x64 window.
-    let mut mask = vec![0u8; 64 * 64];
-    for y in 16..48 {
-        mask[y * 64 + 16..y * 64 + 48].fill(255);
-    }
-    overlay.set_mask(7, 64, 64, &mask);
+    overlay.set_mask(7, 64, 64, middle);
     let o = Overlay {
         lasso: vec![(2.0, 60.0), (30.0, 60.0), (60.0, 60.0)],
         ..test_overlay(Coverage::Mask(7))
@@ -76,11 +86,7 @@ fn selection_overlay_draws_ants_on_the_edge() {
 fn transform_mask_follows_its_box() {
     let Some((mut canvas, _gtk)) = test_canvas() else { return };
     let Some(overlay) = canvas.selection_overlay() else { panic!("the selection overlay failed to build") };
-    let mut mask = vec![0u8; 64 * 64];
-    for y in 16..48 {
-        mask[y * 64 + 16..y * 64 + 48].fill(255);
-    }
-    overlay.set_mask(9, 64, 64, &mask);
+    overlay.set_mask(9, 64, 64, middle);
     let o = Overlay {
         to_mask: Affine { m: [2.0, 0.0, 0.0, 2.0], t: [0.0, 0.0] },
         ..test_overlay(Coverage::Mask(9))
@@ -152,7 +158,7 @@ fn reduced_pictures_match_the_cpu_reference() {
     let Some((mut canvas, _gtk)) = test_canvas() else { return };
     let picture = busy_picture();
     let full = canvas.alloc(0).unwrap();
-    canvas.upload(&full, inku_doc::as_bytes(&picture));
+    canvas.upload_bytes(&full, inku_doc::as_bytes(&picture));
     for (smooth, tolerance) in [(false, 0), (true, 1)] {
         for factor in [2u32, 4, 8, 16] {
             let want = inku_mip::cpu::downsample_tile(&picture, inku_doc::BUF as usize, factor as usize, smooth);
@@ -188,7 +194,7 @@ fn empty_pages_are_released_and_made_again() {
     let page = canvas.page_layers as usize;
     let mut slots: Vec<_> = (0..page * 3).map(|_| canvas.alloc_source().unwrap()).collect();
     let kept = slots.pop().unwrap();
-    canvas.upload(&kept, &bytes(77));
+    canvas.upload_bytes(&kept, &bytes(77));
     let full = canvas.memory_bytes();
     assert_eq!(canvas.release_empty_pages(), 0, "every page is in use");
     slots.clear();
@@ -199,7 +205,7 @@ fn empty_pages_are_released_and_made_again() {
     let again: Vec<_> = (0..page * 2).map(|_| canvas.alloc_source().unwrap()).collect();
     assert_eq!(canvas.memory_bytes(), full, "the places are used again");
     assert!(again.iter().all(|s| (s.page, s.layer) != (kept.page, kept.layer)));
-    canvas.upload(&again[0], &bytes(5));
+    canvas.upload_bytes(&again[0], &bytes(5));
     assert!(canvas.read_slot(&again[0]).unwrap() == bytes(5));
     assert!(canvas.read_slot(&kept).unwrap() == bytes(77));
     drop((again, kept));
@@ -217,7 +223,7 @@ fn released_pages_leave_the_card() {
     let Some(before) = own() else { return };
     let pages = (2 << 30) / (canvas.page_layers as u64 * source_texel_bytes());
     let slots: Vec<_> = (0..pages * canvas.page_layers as u64).map(|_| canvas.alloc_source().unwrap()).collect();
-    canvas.upload(&slots[0], &vec![9; source_texel_bytes() as usize]);
+    canvas.upload_bytes(&slots[0], &vec![9; source_texel_bytes() as usize]);
     canvas.read_slot(&slots[0]);
     let full = own().unwrap();
     drop(slots);
@@ -239,7 +245,7 @@ fn floating_picture_and_rolled_tiles() {
         .flat_map(|i| if i % side < side / 2 { [255, 0, 0, 255] } else { [0, 0, 255, 255] })
         .collect();
     let slot = canvas.alloc(0).unwrap();
-    canvas.upload(&slot, &tile);
+    canvas.upload_bytes(&slot, &tile);
     let s = side as f32;
     // Canvas space = the tile's own pixels; screen = turned a quarter clockwise, then moved
     // right by the tile's height: canvas (x, y) -> screen (s - y, x).
@@ -304,7 +310,7 @@ fn zoomed_out_tiles_follow_the_footprint_filter() {
     };
     let tile: Vec<u8> = (0..side * side).flat_map(|i| { let v = column(i % side); [v, v, v, 255] }).collect();
     let slot = canvas.alloc(0).unwrap();
-    canvas.upload(&slot, &tile);
+    canvas.upload_bytes(&slot, &tile);
     let catmull_rom = |v: f64| {
         let x = v.abs();
         if x < 1.0 { (1.5 * x - 2.5) * x * x + 1.0 } else if x < 2.0 { ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0 } else { 0.0 }
@@ -348,7 +354,7 @@ fn a_level_switch_after_the_fade_changes_nothing() {
         })
         .collect();
     let full = canvas.alloc(0).unwrap();
-    canvas.upload(&full, inku_doc::as_bytes(&tile));
+    canvas.upload_bytes(&full, inku_doc::as_bytes(&tile));
     let mut level = |factor: u32| {
         let slot = canvas.alloc(factor.trailing_zeros() as u8).unwrap();
         assert!(canvas.reduce_resident(std::slice::from_ref(&slot), std::slice::from_ref(&full), factor, true));
@@ -388,12 +394,12 @@ fn a_pending_upload_keeps_its_slot_from_being_reused() {
     let blue: Vec<u8> = (0..side * side).flat_map(|_| [0u8, 0, 255, 255]).collect();
     let a = canvas.alloc(0).unwrap();
     // Uploaded, then tile A is evicted before anything is flushed.
-    canvas.upload(&a, &red);
+    canvas.upload_bytes(&a, &red);
     let a_place = (a.page, a.layer);
     drop(a);
     let b = canvas.alloc(0).unwrap();
     assert_ne!((b.page, b.layer), a_place, "a slot with an upload waiting was reused");
-    canvas.upload(&b, &blue);
+    canvas.upload_bytes(&b, &blue);
     let s = side as f32;
     let frame = Frame { layers: vec![(1.0, vec![(b.clone(), [0.0, 0.0, s, s], [0.0, 0.0, s, s], None)])], space: None, float: None, finish: None };
     let view = FrameView { size: (s, s), scale: 1.0, turn: (1.0, 0.0), flip: (1.0, 1.0), linear: false };
@@ -412,7 +418,7 @@ fn finish_cuts_the_shape_and_fills_under_the_layers() {
     let Some((mut canvas, _gtk)) = test_canvas() else { return };
     let side = inku_doc::BUF as usize;
     let red = canvas.alloc(0).unwrap();
-    canvas.upload(&red, &(0..side * side).flat_map(|_| [200u8, 0, 0, 255]).collect::<Vec<u8>>());
+    canvas.upload_bytes(&red, &(0..side * side).flat_map(|_| [200u8, 0, 0, 255]).collect::<Vec<u8>>());
     let quad = [0.0, 0.0, side as f32, side as f32];
     let fill = [0.2, 0.2, 0.2];
     let finish = |light: f32| Finish {
@@ -530,8 +536,8 @@ fn composite_matches_the_cpu_over_operator() {
     let solid = |rgba: [u8; 4]| -> Vec<u8> { (0..side * side).flat_map(|_| rgba).collect() };
     let bottom = canvas.alloc(0).unwrap();
     let top = canvas.alloc(0).unwrap();
-    canvas.upload(&bottom, &solid([200, 40, 20, 255]));
-    canvas.upload(&top, &solid([0, 60, 100, 128])); // premultiplied: half-transparent
+    canvas.upload_bytes(&bottom, &solid([200, 40, 20, 255]));
+    canvas.upload_bytes(&top, &solid([0, 60, 100, 128])); // premultiplied: half-transparent
     let quad = [0.0, 0.0, side as f32, side as f32];
     let clip = [10.0, 10.0, 50.0, 40.0];
     let frame = Frame {
@@ -571,7 +577,7 @@ fn frames_are_fenced_on_the_shared_image() {
     }
     let side = inku_doc::BUF as usize;
     let tile = canvas.alloc(0).unwrap();
-    canvas.upload(&tile, &(0..side * side).flat_map(|_| [10u8, 200, 30, 255]).collect::<Vec<u8>>());
+    canvas.upload_bytes(&tile, &(0..side * side).flat_map(|_| [10u8, 200, 30, 255]).collect::<Vec<u8>>());
     let quad = [0.0, 0.0, 2048.0, 2048.0];
     let clip = [0.0, 0.0, 2048.0, 2048.0];
     for round in 0..3 {
@@ -613,7 +619,7 @@ fn a_released_image_waits_only_for_what_came_before() {
     let Some((mut canvas, _gtk)) = test_canvas() else { return };
     let side = inku_doc::BUF as usize;
     let tile = canvas.alloc(0).unwrap();
-    canvas.upload(&tile, &vec![255u8; side * side * 4]);
+    canvas.upload_bytes(&tile, &vec![255u8; side * side * 4]);
     let context = canvas.context.clone();
     let Some((semaphore, fns)) = FrameFence::make_semaphore(&context.device).filter(|_| canvas.fence.on()) else {
         inku_diag::skip_test("no sync_file semaphores here");
@@ -733,7 +739,7 @@ fn layer_merge_matches_the_cpu_flattening() {
                 .map(|held| match held {
                     Held::Pixels(p) => {
                         let slot = canvas.alloc_source().unwrap();
-                        canvas.upload(&slot, inku_doc::as_bytes(p));
+                        canvas.upload_bytes(&slot, inku_doc::as_bytes(p));
                         Some(slot)
                     }
                     _ => None,
@@ -764,7 +770,7 @@ fn layer_merge_matches_the_cpu_flattening() {
         .iter()
         .map(|_| {
             let slot = canvas.alloc(0).unwrap();
-            canvas.upload(&slot, inku_doc::as_bytes(&junk));
+            canvas.upload_bytes(&slot, inku_doc::as_bytes(&junk));
             slot
         })
         .collect();
@@ -840,7 +846,7 @@ fn layer_merge_cost() {
     let sources: Vec<Rc<GpuSlot>> = (0..32)
         .map(|_| {
             let slot = canvas.alloc_source().unwrap();
-            canvas.upload(&slot, inku_doc::as_bytes(&picture));
+            canvas.upload_bytes(&slot, inku_doc::as_bytes(&picture));
             slot
         })
         .collect();
@@ -958,7 +964,7 @@ fn a_layer_goes_flat_and_back() {
         .map(|t| {
             t.as_ref().map(|p| {
                 let slot = canvas.alloc_source().unwrap();
-                canvas.upload(&slot, inku_doc::as_bytes(p));
+                canvas.upload_bytes(&slot, inku_doc::as_bytes(p));
                 slot
             })
         })
@@ -1023,7 +1029,7 @@ fn sources_are_mapped_in_place_like_the_document() {
         .iter()
         .map(|px| {
             let slot = canvas.alloc_source().unwrap();
-            canvas.upload(&slot, inku_doc::as_bytes(px));
+            canvas.upload_bytes(&slot, inku_doc::as_bytes(px));
             slot
         })
         .collect();

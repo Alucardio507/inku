@@ -16,6 +16,7 @@
 //! When the diagnostic log (log.rs) is on, anything slower than the SLOW_* limits below is also
 //! reported to it, merged per kind, so a hitch comes with its context but costs nothing otherwise.
 
+use crate::parts::{Parts, parts};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -45,9 +46,9 @@ pub struct Frame {
 #[derive(Default)]
 struct Stats {
     /// When the last frame began (microseconds, the clock of `glib::monotonic_time`), and the counters then.
-    last: Option<(i64, Totals)>,
+    last: Option<(i64, Totals, Parts)>,
     /// The turn of the clock under way: when it began, the counters then, and whether GTK painted in it.
-    turn: (i64, Totals),
+    turn: (i64, Totals, Parts),
     painted: bool,
     /// The next painting is only for the numbers (`aside`).
     aside: bool,
@@ -79,7 +80,7 @@ impl Frames {
         let done = std::mem::take(&mut s.now);
         s.before.work += done.work;
         s.before.draw += done.draw;
-        s.turn = (now_us, if crate::log::enabled() { totals() } else { Totals::default() });
+        s.turn = if crate::log::enabled() { (now_us, totals(), parts()) } else { (now_us, Default::default(), Default::default()) };
         s.painted = false;
     }
 
@@ -102,7 +103,7 @@ impl Frames {
         }
         // The frame before this one is over since this one began.
         let mut frame = std::mem::take(&mut s.before);
-        if let Some((last, counted)) = s.last.replace(s.turn) {
+        if let Some((last, counted, parts)) = s.last.replace(s.turn.clone()) {
             let gap = s.turn.0 - last;
             if gap >= REST_US {
                 s.history.clear(); // The window rested: the graph starts again instead of drawing a fake spike.
@@ -112,7 +113,7 @@ impl Frames {
                 // sustained crawl. A lone slow repaint after a pause is just the app waking up.
                 let streams = s.history.back().is_some_and(|(_, f)| f.gap < 2e-3 * SLOW_FRAME_US as f32);
                 if gap >= SLOW_FRAME_US && streams {
-                    slow_frame(frame, &counted, &s.turn.1);
+                    slow_frame(frame, &counted, &s.turn.1, &s.turn.2.since(&parts));
                 }
                 s.history.push_back((s.turn.0, frame));
                 if s.history.len() > HISTORY_LEN {
@@ -156,7 +157,7 @@ impl Frames {
     /// The frames of the last second. None while the window rests.
     pub fn lately(&self, now_us: i64) -> Option<Vec<Frame>> {
         let s = self.0.borrow();
-        let last = s.last?.0;
+        let last = s.last.as_ref()?.0;
         (now_us - last <= REST_US && !s.history.is_empty()).then(|| s.history.iter().filter(|(over, _)| last - over < SECOND_US).map(|(_, f)| *f).collect())
     }
 
@@ -187,7 +188,7 @@ pub fn ui_rested(time: std::time::Duration) {
 }
 
 /// Log a slow frame under what took most of it, with all that is known of it.
-fn slow_frame(frame: Frame, before: &Totals, now: &Totals) {
+fn slow_frame(frame: Frame, before: &Totals, now: &Totals, parts: &Parts) {
     if !crate::log::enabled() {
         return;
     }
@@ -205,7 +206,7 @@ fn slow_frame(frame: Frame, before: &Totals, now: &Totals) {
         "slow frame (> 50 ms between paints), mostly pen input (the stroke engine)"
     };
     let why = format!(
-        "UI thread at rest {rest_ms:.0} ms, frame work {:.0} ms, of it canvas drawing {draw_ms:.0} ms (waiting for the GPU {:.0}), pen input {input_ms:.0} ms, brush waits {:.0} ms, {} tiles uploaded, {} zoomed-out tiles built in {:.0} ms, last action: {}",
+        "UI thread at rest {rest_ms:.0} ms, frame work {:.0} ms, of it canvas drawing {draw_ms:.0} ms (waiting for the GPU {:.0}), pen input {input_ms:.0} ms, brush waits {:.0} ms, {} tiles uploaded, {} zoomed-out tiles built in {:.0} ms, last action: {}, the work by parts (ms): {}",
         frame.work,
         ms(now.composite_wait_us, before.composite_wait_us),
         ms(now.gpu_wait_us, before.gpu_wait_us),
@@ -213,6 +214,7 @@ fn slow_frame(frame: Frame, before: &Totals, now: &Totals) {
         now.mip_tiles.saturating_sub(before.mip_tiles),
         ms(now.mip_us, before.mip_us),
         crate::actions::last().unwrap_or_else(|| "none".into()),
+        parts.of(frame.work),
     );
     crate::log::metric_because(label, gap_ms, "ms", &why);
 }

@@ -4,8 +4,8 @@
 
 use super::*;
 
-/// Room in the upload buffer: 16 full-resolution pictures (36 layer sources).
-const UPLOAD_CAPACITY: u64 = 16 * (inku_doc::BUF * inku_doc::BUF * 4) as u64;
+/// Room in the upload buffer (128 layer sources): more are sent in several goes.
+const UPLOAD_CAPACITY: u64 = 32 << 20;
 
 /// Array layers per atlas page: a full-resolution page is then just under 128 MiB (memory of its
 /// own), a source page and two of the next level just under one of the allocator's 64 MiB blocks
@@ -202,6 +202,7 @@ impl GpuCanvas {
         let (page, layer) = match free {
             Some(slot) => slot,
             None => {
+                let _part = inku_diag::part("tiles: new atlas page");
                 // A new page: its first layer is handed out, the rest go to the free list.
                 let side = slot_side(exp);
                 let device = &self.context.device;
@@ -275,39 +276,52 @@ impl GpuCanvas {
         self.alloc(SOURCE)
     }
 
-    /// Write a whole slot (a full-resolution picture or a layer source: rows tightly packed). All
-    /// of a burst's uploads go through one buffer and one submit (`flush_uploads`): a
-    /// `write_texture` call each took a staging allocation.
-    pub fn upload(&mut self, slot: &Rc<GpuSlot>, pixels: &[u8]) {
+    /// Write a whole slot (a full-resolution picture or a layer source: rows tightly packed) with
+    /// `pixels`, as they are now. They are only held here: `flush_uploads` copies all of a burst at
+    /// once.
+    pub fn upload(&mut self, slot: &Rc<GpuSlot>, pixels: Arc<Vec<u32>>) {
         let side = slot_side(slot.exp);
-        let bytes = (side * side * 4) as u64;
-        debug_assert!((side * 4).is_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) && pixels.len() as u64 == bytes);
-        if self.uploads_used + bytes > UPLOAD_CAPACITY {
+        debug_assert!((side * 4).is_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) && pixels.len() == (side * side) as usize);
+        inku_diag::perf::texture_upload(pixels.len() as u64 * 4);
+        let held: u64 = self.uploads.iter().map(|(_, pixels)| pixels.len() as u64 * 4).sum();
+        if held + pixels.len() as u64 * 4 > UPLOAD_CAPACITY {
             self.flush_uploads();
         }
+        self.uploads.push((slot.clone(), pixels));
+        self.lists.borrow_mut().generation += 1;
+    }
+
+    /// Send the uploads waiting to the GPU: one buffer, written on all cores, one copy per slot,
+    /// one submit. (Each written by itself on the UI thread, a view over a new part of a big
+    /// drawing took 10 ms.)
+    pub(super) fn flush_uploads(&mut self) {
+        if self.uploads.is_empty() {
+            return;
+        }
+        let _part = inku_diag::part("tiles: send uploads");
+        let uploads = std::mem::take(&mut self.uploads);
+        let size = |pixels: &Arc<Vec<u32>>| pixels.len() * 4;
         let buffer = self.uploads_buf.get_or_insert_with(|| {
             let usage = wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
             util::buffer(&self.context.device, "inku canvas uploads", UPLOAD_CAPACITY, usage)
         });
-        self.context.queue.write_buffer(buffer, self.uploads_used, pixels);
-        self.uploads.push((slot.clone(), self.uploads_used));
-        self.uploads_used += bytes;
-        inku_diag::perf::texture_upload(bytes);
-        self.lists.borrow_mut().generation += 1;
-    }
-
-    /// Send the uploads waiting to the GPU: one copy per slot, one submit.
-    pub(super) fn flush_uploads(&mut self) {
-        let Some(buffer) = self.uploads_buf.as_ref().filter(|_| !self.uploads.is_empty()) else { return };
+        let parts = uploads.iter().map(|(_, pixels)| (size(pixels), pixels));
+        if !util::fill_buffer(&self.context, buffer, 0, parts, |pixels, mut to| to.copy_from_slice(inku_doc::as_bytes(pixels))) {
+            inku_diag::log::warn(format!("the GPU gave no memory for {} tiles: they show what was there before", uploads.len()));
+            return;
+        }
         let mut encoder = self.context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku canvas uploads") });
+        let mut offset = 0;
         // (In the order they were made: a later upload into the same slot lands on top.)
-        for (slot, offset) in &self.uploads {
+        for (slot, pixels) in &uploads {
+            let at = offset;
+            offset += size(pixels) as u64;
             let Some(page) = self.pages[slot.exp as usize].get(slot.page as usize) else { continue };
             let side = slot_side(slot.exp);
             encoder.copy_buffer_to_texture(
                 wgpu::TexelCopyBufferInfo {
                     buffer,
-                    layout: wgpu::TexelCopyBufferLayout { offset: *offset, bytes_per_row: Some(side * 4), rows_per_image: Some(side) },
+                    layout: wgpu::TexelCopyBufferLayout { offset: at, bytes_per_row: Some(side * 4), rows_per_image: Some(side) },
                 },
                 wgpu::TexelCopyTextureInfo {
                     texture: &page.texture,
@@ -318,9 +332,7 @@ impl GpuCanvas {
                 wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
             );
         }
-        self.submit("canvas uploads", format!("{} tiles", self.uploads.len()), encoder.finish());
-        self.uploads.clear();
-        self.uploads_used = 0;
+        self.submit("canvas uploads", format!("{} tiles", uploads.len()), encoder.finish());
     }
 
     /// Size of the device's video memory (its largest device-local heap), 0 if unknown.

@@ -204,6 +204,7 @@ impl Run {
         let mut t = self.vframe as f64 / hz;
         while t < end && now.elapsed() < BURST {
             wait_until(tick(self.vframe));
+            self.samples.parts();
             let a = Instant::now();
             self.step(canvas, sc, t);
             let b = Instant::now();
@@ -217,12 +218,13 @@ impl Run {
                 self.samples.warmup_worst_ms = self.samples.warmup_worst_ms.max(interval);
             } else {
                 let s = &mut self.samples;
+                let parts = s.parts();
                 s.frame_ms.push(interval);
                 s.cpu_ms.push(ms(c - a));
                 s.before_ms.push(ms(b - a));
                 s.snapshot_ms.push(ms(c - b));
                 s.input_ms.extend(input);
-                s.frames.push(FrameRec { t: t as f32, frame: interval, cpu: ms(c - a), before: ms(b - a), canvas: ms(c - b), after: f32::NAN, input: input.unwrap_or(f32::NAN) });
+                s.frames.push(FrameRec { t: t as f32, frame: interval, cpu: ms(c - a), before: ms(b - a), canvas: ms(c - b), after: f32::NAN, input: input.unwrap_or(f32::NAN), parts });
             }
             self.vframe = next;
             t = next as f64 / hz;
@@ -411,7 +413,7 @@ impl Run {
         match sc.action {
             Action::Static | Action::Shot(..) | Action::FileIo | Action::Ants => canvas.queue_draw(),
             Action::Monkey(_) => {
-                self.monkey.drawn(canvas, self.samples.frames.last().map_or(0.0, |f| f.canvas));
+                self.monkey.drawn(canvas, self.samples.frames.last());
                 self.monkey.step(canvas);
             }
             Action::LayerMenu => {
