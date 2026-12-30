@@ -30,7 +30,8 @@
 #                                    pass, and how far the colours are apart, at three moments (only=Letters: with that effect)
 #   scripts/dev.sh report [n]        the newest problem report the user saved (n: the nth newest)
 #   scripts/dev.sh log [n]           the newest log of the user's own runs (n: the nth newest)
-#   scripts/dev.sh clean [--yes]     show what the build caches take, ask, then delete them
+#   scripts/dev.sh clean [--old] [--yes]   show what the build caches take, ask, then delete them
+#        --old                       only what builds of inku's own crates left more than 3 days ago (the libraries stay built)
 # Exit: 0 all well, 1 something is wrong, 2 bad usage.
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -72,7 +73,8 @@ names=() pids=()
 start() { # name, its folder, the program, its arguments
   local name=$1 dir=$2; shift 2
   # (The tests of saving stay on the disk drawings are saved to.)
-  [ "$name" = inku-file ] || local -x TMPDIR=$PWD/target/tmp
+  local -x TMPDIR=$PWD/target/tmp
+  if [ "$name" = inku-file ]; then TMPDIR=$PWD/target/disk; rm -rf "$TMPDIR"; mkdir -p "$TMPDIR"; fi
   (cd "$dir" && INKU_TEST_STRICT=$strict exec setsid "$@" --nocapture) >"$out/$name.txt" 2>&1 &
   names+=("$name"); pids+=($!)
 }
@@ -256,15 +258,20 @@ report() {
 }
 
 clean() {
-  local base=${XDG_CACHE_HOME:-$HOME/.cache}/inku/bench-base/target dirs=() d answer
+  local base=${XDG_CACHE_HOME:-$HOME/.cache}/inku/bench-base/target dirs=() d answer old='' yes='' then="The next builds start from nothing."
+  for d in "$@"; do case $d in --old) old=1 ;; --yes) yes=1 ;; *) usage ;; esac; done
   for d in target/debug target/release "$base"; do [ -d "$d" ] && dirs+=("$d"); done
+  if [ -n "$old" ] && [ ${#dirs[@]} -gt 0 ]; then
+    then="A crate not built since then is built again."
+    mapfile -d '' -t dirs < <(find "${dirs[@]}" -mindepth 2 -maxdepth 2 \( -path '*/deps/*' -o -path '*/incremental/*' \) \( -name 'inku*' -o -name 'libinku*' \) -mtime +2 -print0)
+  fi
   [ ${#dirs[@]} -gt 0 ] || { echo "nothing to delete"; exit 0; }
-  du -sh "${dirs[@]}"
-  if [ "${1:-}" != --yes ]; then
-    read -rp "Delete these build caches? The next builds start from nothing. [y/N] " answer
+  if [ -n "$old" ]; then echo "${#dirs[@]} old files and folders, $(printf '%s\0' "${dirs[@]}" | du -ch --files0-from=- | tail -1 | cut -f1)"; else du -sh "${dirs[@]}"; fi
+  if [ -z "$yes" ]; then
+    read -rp "Delete these build caches? $then [y/N] " answer
     [ "$answer" = y ] || { echo "nothing deleted"; exit 0; }
   fi
-  rm -rf "${dirs[@]}"
+  printf '%s\0' "${dirs[@]}" | xargs -0 rm -rf
 }
 
 case "${1:-}" in

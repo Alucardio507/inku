@@ -24,7 +24,7 @@ headless_start() {
   [ -x "$sway_bin" ] || { echo "no sway for headless runs (install it, or nix)" >&2; return 1; }
   headless_render=$(ls /dev/dri/renderD* 2>/dev/null | head -1)
   [ -n "$headless_render" ] || { echo "no GPU render node for headless runs" >&2; return 1; }
-  hl=$(mktemp -d); chmod 700 "$hl"
+  hl=$(mktemp -d -p "${TMPDIR:-/dev/shm}"); chmod 700 "$hl"
   printf 'output * mode 2560x1440@%sHz\n' "$1" >"$hl/config"
   # (In a session of its own: nixpkgs' sway is a wrapper, and the whole group must go at the end.)
   setsid env -i HOME="$HOME" PATH="$PATH" XDG_RUNTIME_DIR="$hl" SWAYSOCK="$hl/sway.sock" WLR_BACKENDS=headless WLR_RENDERER=vulkan \
@@ -41,7 +41,7 @@ kwin_start() {
   kwin=$(tool kwin_wayland kdePackages.kwin) doctor=$(tool kscreen-doctor kdePackages.libkscreen) bus=$(tool dbus-run-session dbus)
   [ -x "$kwin" ] && [ -x "$doctor" ] && [ -x "$bus" ] || { echo "no KWin for this (install kwin_wayland, kscreen-doctor and dbus-run-session, or nix)" >&2; return 1; }
   ls /dev/dri/renderD* >/dev/null 2>&1 || { echo "no GPU render node: how fast it is here would say nothing" >&2; return 1; }
-  hl=$(mktemp -d); mkdir -m 700 "$hl/run" "$hl/home"
+  hl=$(mktemp -d -p "${TMPDIR:-/dev/shm}"); mkdir -m 700 "$hl/run" "$hl/home"
   [ -z "${kwin_rules:-}" ] || { mkdir "$hl/home/.config"; echo "$kwin_rules" >"$hl/home/.config/kwinrulesrc"; }
   headless_dir=$hl; trap headless_stop EXIT
   # (With no shader cache yet KWin 6.8 crashes in Mesa's compiler; the next start finds what the first one left.)

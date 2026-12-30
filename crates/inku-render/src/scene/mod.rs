@@ -658,11 +658,11 @@ impl Scene {
                 self.tiles.verify.frame_stale, self.tiles.verify.stale_max, self.tiles.verify.ancient
             );
             if n < 4 {
-                let dir = std::env::var("INKU_BENCH_SHOTS").unwrap_or_else(|_| "/tmp".into());
+                let dir = std::env::var_os("INKU_BENCH_SHOTS").map_or_else(std::env::temp_dir, Into::into);
                 let save = |name: &str, px: &[u8]| {
                     let bytes = glib::Bytes::from(px);
                     let tex = gdk::MemoryTexture::new(w as i32, h as i32, gdk::MemoryFormat::R8g8b8a8Premultiplied, &bytes, w as usize * 4);
-                    let _ = tex.save_to_png(format!("{dir}/verify-{n}-{name}.png"));
+                    let _ = tex.save_to_png(dir.join(format!("verify-{n}-{name}.png")));
                 };
                 save("gpu", &got);
                 save("cpu", &want);

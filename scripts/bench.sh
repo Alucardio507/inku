@@ -65,7 +65,7 @@ cargo_cmd() { if command -v cargo >/dev/null; then cargo "$@"; else nix develop 
 # --- the new binary -----------------------------------------------------------------------
 NEW_BIN=$ROOT/target/release/inku
 if [ $build = 1 ]; then
-  log=$(mktemp)
+  log=$(mktemp -p "${TMPDIR:-/dev/shm}")
   if ! cargo_cmd build --release >"$log" 2>&1; then
     grep -E '^(error|warning: unused)' -A8 "$log" | head -60 >&2
     rm -f "$log"; die "build failed"

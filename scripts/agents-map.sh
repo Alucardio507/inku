@@ -137,7 +137,7 @@ map=$(for c in crates/*/; do
   printf -- '- **%s**%s: %s%s\n' "$name" "$gtk" "${desc:-(NO description: add one)}" "${uses:+. Uses $uses}"
 done)
 
-tmp=$(mktemp); trap 'rm -f "$tmp"' EXIT
+tmp=$(mktemp -p "${TMPDIR:-/dev/shm}"); trap 'rm -f "$tmp"' EXIT
 awk -v map="$map" '
   /<!-- map:start -->/ {print; print map; skip=1; next}
   /<!-- map:end -->/   {skip=0}

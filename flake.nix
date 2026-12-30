@@ -131,6 +131,10 @@
           # wgpu opens the Vulkan / GL loaders at run time: the test binaries of the crates without
           # GTK (which would bring them along) find them here, as the app's wrapper does.
           export LD_LIBRARY_PATH="${lib.makeLibraryPath [ pkgs.vulkan-loader pkgs.libglvnd ]}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          # Temporary files (tests, the linker, mktemp) in memory: /tmp may be on the SSD.
+          if mkdir -p -m 700 "/dev/shm/inku-$UID" 2>/dev/null && [ -O "/dev/shm/inku-$UID" ]; then
+            export TMPDIR="/dev/shm/inku-$UID" TMP="/dev/shm/inku-$UID" TEMP="/dev/shm/inku-$UID" TEMPDIR="/dev/shm/inku-$UID"
+          fi
           [ -d .git ] && [ ! -e .git/hooks/pre-commit ] && ln -s ../../scripts/agents-map.sh .git/hooks/pre-commit || true
         '';
       };

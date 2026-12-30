@@ -7,7 +7,7 @@ use std::process::Command;
 /// Exit code of the shell part: nothing here to show a window on.
 const NO_SCREEN: i32 = 77;
 
-/// The folder of a run, for its config, log and pictures, in the one for temporary files (`scripts/dev.sh check` has it in memory).
+/// The folder of a run, for its config, log and pictures, in the one for temporary files (in memory, by the Nix shell and `scripts/dev.sh check`).
 pub fn home(app: &str, part: &str) -> PathBuf {
     std::env::temp_dir().join(format!("{app}-trial")).join(format!("home-{part}"))
 }
@@ -26,7 +26,7 @@ pub struct Stage<'a> {
 }
 
 impl Stage<'_> {
-    /// Ok(false): there can be no window here. Err: what went wrong.
+    /// Ok(true): all went well, and its folder is gone. Ok(false): there can be no window here. Err: what went wrong; the folder stays.
     pub fn run(&self) -> Result<bool, String> {
         let Stage { test, part, home, size: (w, h), env, fast } = self;
         let script = format!(
@@ -51,6 +51,7 @@ impl Stage<'_> {
         said.retain(|_| keep.next().unwrap());
         println!("{}", said.join("\n"));
         if run.status.success() {
+            _ = std::fs::remove_dir_all(home);
             return Ok(true);
         }
         said.retain(|l| !l.starts_with("trial: ok"));
