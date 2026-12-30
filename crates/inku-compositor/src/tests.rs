@@ -513,7 +513,7 @@ fn half_float_images_reach_gtk() {
         multiview_mask: None,
     });
     let submission = canvas.context.queue.submit(Some(encoder.finish()));
-    device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None }).unwrap();
+    device.poll(wgpu::PollType::Wait { submission_index: submission, timeout: None }).unwrap();
     // (Not downloaded through GDK: a dmabuf download is finished on GTK's main thread, which
     // no test runs, and waits for it forever.)
     let texture = targets[index].hand_to_gtk(&canvas.display, 1).expect("GTK takes the image");

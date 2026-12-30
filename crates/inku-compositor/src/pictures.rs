@@ -236,6 +236,7 @@ impl Pictures {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
         let bind = util::bind(&context.device, "inku wall page", layout, &[wgpu::BindingResource::TextureView(&view), wgpu::BindingResource::Sampler(sampler)]);

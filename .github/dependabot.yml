@@ -1,0 +1,28 @@
+# Every library, build action and the Nix packages, at their newest stable version: a pull request a week
+# each, which the Check workflow tests. A major version comes in one of its own: it may need code changed.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    # Also what our libraries bring along (Cargo.lock).
+    allow:
+      - dependency-type: all
+    groups:
+      libraries:
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+
+  # GTK, libjxl, libheif and the Rust toolchain (flake.lock).
+  - package-ecosystem: nix
+    directory: /
+    schedule:
+      interval: weekly

@@ -214,7 +214,7 @@ impl State {
                     self.view.settle();
                     let (w, h) = (self.doc.width(), self.doc.height());
                     let born = glib::monotonic_time();
-                    self.frame = Some(Frame { hx, hy, grab: self.view.to_canvas(x, y), rect: (0, 0, w, h), snapped: None, born });
+                    self.frame = Some(Frame { hx, hy, free: (hx, hy), grab: self.view.to_canvas(x, y), rect: (0, 0, w, h), snapped: None, born });
                     self.mode = Mode::Frame;
                     self.button = button;
                     self.frame_drag(x, y);

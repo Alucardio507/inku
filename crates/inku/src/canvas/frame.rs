@@ -10,6 +10,8 @@ pub(super) struct Frame {
     /// The edges that move: -1 the left / top one, 1 the right / bottom one, 0 neither.
     pub(super) hx: i32,
     pub(super) hy: i32,
+    /// Those of them that still follow the pointer: 0 for one pulled past the largest canvas.
+    pub(super) free: (i32, i32),
     /// The canvas point grabbed.
     pub(super) grab: (f64, f64),
     /// The canvas as it will be (x0, y0, x1, y1), in the current canvas's coordinates.
@@ -112,6 +114,13 @@ pub(super) fn clamp_frame(rect: (i32, i32, i32, i32), hx: i32, hy: i32) -> (i32,
     (x0, y0, x1, y1)
 }
 
+/// Which of the moving edges can follow the pointer to `rect`: 0 for one that would make the canvas
+/// larger than `MAX_DIM`.
+pub(super) fn free_edges(rect: (i32, i32, i32, i32), hx: i32, hy: i32) -> (i32, i32) {
+    let max = inku_file::MAX_DIM as i32;
+    (if rect.2 - rect.0 > max { 0 } else { hx }, if rect.3 - rect.1 > max { 0 } else { hy })
+}
+
 /// `a` with `b` taken out, as up to four rectangles (x0, y0, x1, y1).
 pub(super) fn rect_minus(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> Vec<(f64, f64, f64, f64)> {
     let mut out = Vec::new();
@@ -181,15 +190,19 @@ impl State {
     }
 
     /// The arrows for dragging edges (hx, hy), the way they move on screen (a rolled or mirrored
-    /// view gets the right ones).
-    pub(super) fn frame_cursor(&self, hx: i32, hy: i32) -> &'static str {
+    /// view gets the right ones); with neither edge free to move, the sign for "not possible".
+    pub(super) fn frame_cursor(&self, (hx, hy): (i32, i32)) -> &'static str {
+        if (hx, hy) == (0, 0) {
+            return "not-allowed";
+        }
         let (w, h) = (self.doc.width() as f64, self.doc.height() as f64);
         let (dx, dy) = self.view.lin(hx as f64 * w.max(1.0), hy as f64 * h.max(1.0));
         arrow_cursor(dx, dy)
     }
 
     /// The pointer moved while an edge is dragged: the new canvas follows it, snapping (unless
-    /// Shift is held) to common ratios, the canvas's own, and the edges where they were.
+    /// Shift is held) to common ratios, the canvas's own, and the edges where they were. An edge
+    /// pulled past the largest canvas stays there.
     pub(super) fn frame_drag(&mut self, x: f64, y: f64) {
         let Some(mut f) = self.frame else { return };
         let (cx, cy) = self.view.to_canvas(x, y);
@@ -206,8 +219,9 @@ impl State {
             1 => r.3 += dy,
             _ => {}
         }
+        f.free = free_edges(r, f.hx, f.hy);
         let r = clamp_frame(r, f.hx, f.hy);
-        let (r, snapped) = if self.shift { (r, None) } else { snap_frame(r, f.hx, f.hy, (w, h), FRAME_SNAP / self.view.zoom.max(1e-6)) };
+        let (r, snapped) = if self.shift { (r, None) } else { snap_frame(r, f.free.0, f.free.1, (w, h), FRAME_SNAP / self.view.zoom.max(1e-6)) };
         f.rect = clamp_frame(r, f.hx, f.hy);
         f.snapped = snapped;
         self.frame = Some(f);
@@ -298,17 +312,18 @@ impl State {
         let outline = [p(x0, y0), p(x1, y0), p(x1, y1), p(x0, y1)];
         line_loop(snap, &outline, 3.0, None, &rgba(black, 0.6));
         line_loop(snap, &outline, 1.0, None, &rgba(white, 0.95));
-        // The edges a press grabs (or is dragging), lit.
+        // The edges a press grabs (or is dragging), lit; one that can go no further, in warning.
         if let Some((hx, hy)) = self.frame.map(|f| (f.hx, f.hy)).or(self.frame_hover) {
-            let lit = rgba(theme.lit, 1.0);
+            let free = self.frame.map_or((hx, hy), |f| f.free);
+            let lit = |h: i32, free: i32| rgba(if h == free { theme.lit } else { theme.caution }, 1.0);
             match hx {
-                -1 => line(snap, outline[0], outline[3], 3.0, &lit),
-                1 => line(snap, outline[1], outline[2], 3.0, &lit),
+                -1 => line(snap, outline[0], outline[3], 3.0, &lit(hx, free.0)),
+                1 => line(snap, outline[1], outline[2], 3.0, &lit(hx, free.0)),
                 _ => {}
             }
             match hy {
-                -1 => line(snap, outline[0], outline[1], 3.0, &lit),
-                1 => line(snap, outline[3], outline[2], 3.0, &lit),
+                -1 => line(snap, outline[0], outline[1], 3.0, &lit(hy, free.1)),
+                1 => line(snap, outline[3], outline[2], 3.0, &lit(hy, free.1)),
                 _ => {}
             }
         }
@@ -333,8 +348,16 @@ impl State {
                 } else {
                     ""
                 };
+                let limit = match (f.hx != f.free.0, f.hy != f.free.1) {
+                    (false, false) => String::new(),
+                    (x, y) => {
+                        let side = if x && y { "width and height" } else if x { "width" } else { "height" };
+                        let caution = crate::theme::hex(theme.caution);
+                        format!("\n<span foreground=\"{caution}\"><b>Largest {side}</b>: a canvas can be {} px at most</span>", inku_file::MAX_DIM)
+                    }
+                };
                 format!(
-                    "<b>{w} × {h}</b>   {ratio}\n<span size=\"small\" foreground=\"{dim}\">was {ow} × {oh} ({}, {}){room} · Shift: no snap · Esc: cancel</span>",
+                    "<b>{w} × {h}</b>   {ratio}{limit}\n<span size=\"small\" foreground=\"{dim}\">was {ow} × {oh} ({}, {}){room} · Shift: no snap · Esc: cancel</span>",
                     delta(w - ow),
                     delta(h - oh),
                 )
@@ -413,7 +436,7 @@ impl InkCanvas {
 
 #[cfg(test)]
 mod frame_tests {
-    use super::{clamp_frame, ratio_words, rect_minus, snap_frame};
+    use super::{clamp_frame, free_edges, ratio_words, rect_minus, snap_frame};
 
     #[test]
     fn a_dragged_edge_snaps_to_common_ratios_and_the_canvas_own() {
@@ -425,6 +448,20 @@ mod frame_tests {
         assert_eq!(snap_frame((0, 5, 1600, 900), 0, -1, (1600, 900), 10.0), ((0, 0, 1600, 900), Some("original")));
         // A corner: whichever side moves less.
         assert_eq!(snap_frame((-3, 0, 1000, 1004), -1, 1, (800, 600), 10.0).1, Some("1:1"));
+    }
+
+    #[test]
+    fn an_edge_pulled_past_the_largest_canvas_is_not_free() {
+        let max = inku_file::MAX_DIM as i32;
+        // At the limit but not past it: nothing is refused.
+        assert_eq!(free_edges((0, 0, max, 100), 1, 0), (1, 0));
+        assert_eq!(free_edges((0, 0, max + 1, 100), 1, 0), (0, 0));
+        // A corner still moves the way there is room, and the edge that stopped does not snap back.
+        let pulled = (-5, 0, max, max - 3);
+        let free = free_edges(pulled, -1, 1);
+        assert_eq!(free, (0, 1));
+        let held = clamp_frame(pulled, -1, 1);
+        assert_eq!(snap_frame(held, free.0, free.1, (max, 100), 10.0), ((0, 0, max, max), Some("1:1")));
     }
 
     #[test]

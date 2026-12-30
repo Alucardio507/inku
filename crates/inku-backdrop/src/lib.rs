@@ -356,7 +356,7 @@ impl Gpu {
             (0..MANY).for_each(|_| self.passes.draw(&mut encoder, &view, u, 0));
             let from = std::time::Instant::now();
             let sent = self.ctx.submit("backdrop cost", Some(encoder.finish()));
-            assert!(self.ctx.wait(Some(sent), None));
+            assert!(self.ctx.wait(sent, None));
             from.elapsed().as_secs_f64() * 1000.0 / MANY as f64
         };
         run(); // (the GPU wakes up)
@@ -381,7 +381,7 @@ impl Gpu {
             encoder.copy_buffer_to_buffer(&to, 0, &read, 0, 1024);
             let sent = self.ctx.submit("backdrop cost", Some(encoder.finish()));
             read.slice(..).map_async(wgpu::MapMode::Read, |_| ());
-            assert!(self.ctx.wait(Some(sent), None));
+            assert!(self.ctx.wait(sent, None));
             let bytes = read.slice(..).get_mapped_range().expect("mapped").to_vec();
             let at: Vec<u64> = bytes.as_chunks::<8>().0.iter().map(|b| u64::from_le_bytes(*b)).collect();
             let tick = self.ctx.queue.get_timestamp_period() as f64 / 1e6;

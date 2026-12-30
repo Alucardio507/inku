@@ -267,6 +267,7 @@ pub fn create_target(device: &wgpu::Device, width: u32, height: u32, format: Sha
             usage: wgpu::TextureUses::COLOR_TARGET | wgpu::TextureUses::COPY_SRC,
             memory_flags: wgpu::hal::MemoryFlags::empty(),
             view_formats: Vec::new(),
+            texture_binding_view_dimension: None,
         };
         let hal_texture =
             hal_device.texture_from_raw(image, &hal_desc, None, wgpu::hal::vulkan::TextureMemory::Dedicated(memory));
@@ -282,8 +283,10 @@ pub fn create_target(device: &wgpu::Device, width: u32, height: u32, format: Sha
                 format: format.wgpu,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             },
             wgpu::TextureUses::UNINITIALIZED,
+            false, // (nothing in it yet)
         );
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         Ok(Target { texture, view, format, fd, stride, offset, width, height, busy: Arc::new(AtomicBool::new(false)), released: Arc::new(AtomicU64::new(0)), unshown: Arc::new(AtomicBool::new(false)), age: 0 })
@@ -489,7 +492,9 @@ impl FrameFence {
         commands.splice(0..0, rider.commands);
         let dmabufs: Vec<BorrowedFd<'_>> = dmabufs.iter().copied().chain(rider.dmabufs.iter().map(|fd| fd.as_fd())).collect();
         let detail = format!("{} commands, {} riders", commands.len(), rider_count);
-        let submission = context.submit_with("canvas frame", detail, commands);
+        let Some(submission) = context.submit_with("canvas frame", detail, commands) else {
+            return Err("was not taken by the GPU");
+        };
         if let Some((semaphore, fns)) = self.semaphore.as_ref() {
             let waited = std::time::Instant::now();
             match Self::fence(&context, *semaphore, fns).filter(|sync| dmabufs.iter().all(|fd| attach_write_fence(*fd, sync))) {
@@ -526,9 +531,10 @@ impl FrameFence {
         unsafe {
             context.queue.as_hal::<Vulkan>()?.add_signal_semaphore(semaphore, None);
         }
-        context.submit("canvas frame fence", std::iter::empty());
-        // (A lost device takes no submit: nothing would ever signal, and the export below waits for that without end.)
-        if inku_gpu::device_lost() {
+        // (A submit not taken, as on a lost device: nothing would ever signal, and the export below waits for that without end.)
+        if context.submit("canvas frame fence", std::iter::empty()).is_none() || inku_gpu::device_lost() {
+            // SAFETY: only takes it off the list again, so that no later submit signals it once it is gone.
+            unsafe { context.queue.as_hal::<Vulkan>()? }.remove_signal_semaphore(semaphore);
             return None;
         }
         let info = vk::SemaphoreGetFdInfoKHR::default().semaphore(semaphore).handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);

@@ -697,8 +697,8 @@ impl InkCanvas {
                 // (A press puts the effect's centre there; without one it moves the picture.)
                 _ if st.effect_active() => if st.effect_centre.is_some() { "crosshair" } else { "grab" },
                 _ if st.transform.is_some() => st.transform_cursor(),
-                (Mode::Frame, _) => st.frame.map_or("default", |f| st.frame_cursor(f.hx, f.hy)),
-                _ if st.frame_view.held => st.frame_hover.map_or("default", |(hx, hy)| st.frame_cursor(hx, hy)),
+                (Mode::Frame, _) => st.frame.map_or("default", |f| st.frame_cursor(f.free)),
+                _ if st.frame_view.held => st.frame_hover.map_or("default", |edges| st.frame_cursor(edges)),
                 _ => "none",
             }
         };

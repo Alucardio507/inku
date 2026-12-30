@@ -17,7 +17,7 @@
 #   scripts/dev.sh live [action..]   does them, then prints what changed in the app's state and its picture
 #   scripts/dev.sh live stop         closes it (it does so itself after 10 min unused)
 #        actions, places in pixels of the picture: key:ctrl+z text:words click:x,y rclick:x,y drag:x,y,x,y..
-#        mdrag:.. move:x,y wheel:3 hold:ctrl+shift (hold: lets go) wait:ms
+#        mdrag:.. move:x,y down:x,y up:x,y (or a key, down:n: held between actions) wheel:3 hold:ctrl+shift (hold: lets go) wait:ms
 #   scripts/dev.sh narrow [what try takes]   does it again with each part of the engine switched off: the
 #                                    part without which the problem is gone is where to look
 #   scripts/dev.sh report [n]        the newest problem report the user saved (n: the nth newest)

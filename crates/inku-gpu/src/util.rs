@@ -21,6 +21,7 @@ pub fn texture(device: &Device, label: &str, size: (u32, u32, u32), format: Text
         format,
         usage,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     })
 }
 

@@ -92,7 +92,7 @@ pub(super) fn yield_to_frames(encoder: &mut wgpu::CommandEncoder) {
         context.wait(Some(oldest), None);
     }
     let index = context.submit("fx pass", [commands]);
-    IN_FLIGHT.with_borrow_mut(|q| q.push_back(index));
+    IN_FLIGHT.with_borrow_mut(|q| q.extend(index));
 }
 
 /// Copy `source` into the mappable `readback`, wait for the GPU, and return `readback` mapped.

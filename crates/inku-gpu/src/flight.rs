@@ -110,13 +110,13 @@ pub(crate) fn stalled_for() -> Duration {
 }
 
 impl GpuContext {
-    /// Submit `commands` to the shared queue, recorded under `label` (see the module notes).
-    pub fn submit(&self, label: &'static str, commands: impl IntoIterator<Item = wgpu::CommandBuffer>) -> wgpu::SubmissionIndex {
+    /// Submit `commands` to the shared queue, recorded under `label` (see the module notes). None: it never reached the driver.
+    pub fn submit(&self, label: &'static str, commands: impl IntoIterator<Item = wgpu::CommandBuffer>) -> Option<wgpu::SubmissionIndex> {
         self.submit_with(label, String::new(), commands)
     }
 
     /// `submit`, with a detail for the report (sizes, counts: build it only when cheap).
-    pub fn submit_with(&self, label: &'static str, detail: String, commands: impl IntoIterator<Item = wgpu::CommandBuffer>) -> wgpu::SubmissionIndex {
+    pub fn submit_with(&self, label: &'static str, detail: String, commands: impl IntoIterator<Item = wgpu::CommandBuffer>) -> Option<wgpu::SubmissionIndex> {
         let commands: Vec<wgpu::CommandBuffer> = commands.into_iter().collect();
         let thread = std::thread::current().name().unwrap_or("unnamed").to_string();
         let notes = NOTES.with_borrow_mut(std::mem::take);
@@ -460,7 +460,7 @@ mod tests {
         let Some(context) = crate::test_context() else { return };
         let encoder = context.device.create_command_encoder(&Default::default());
         let index = context.submit_with("test submit", "detail".into(), [encoder.finish()]);
-        let _ = context.device.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: None });
+        let _ = context.device.poll(wgpu::PollType::Wait { submission_index: index, timeout: None });
         settle();
         assert!(with(|r| r.entries.iter().any(|e| e.label == "test submit" && e.done.is_some())));
     }

@@ -2,6 +2,7 @@
 //! window's own thread. Places are pixels of the screen, as in its picture:
 //!   key:ctrl+z   text:words   hold:ctrl+shift (hold: lets go)   move:x,y   wheel:3 (up: wheel:-3)   wait:ms
 //!   click:x,y   rclick:x,y   drag:x,y,x,y[,x,y..]   mdrag:.. (the middle button)
+//!   down:n   down:x,y   up:n   up:x,y (a key, or the left button there, held between lines: to look during a drag)
 
 use crate::{Hands, LEFT, MIDDLE, RIGHT, keys};
 use std::thread::sleep;
@@ -44,6 +45,17 @@ pub fn act(hands: &Hands, line: &str, held: &mut u32) -> Result<(), String> {
             let (None, mods) = keys::combination(how)? else { return Err("only ctrl, shift and alt can be held".into()) };
             *held = mods;
             hands.hold(mods);
+        }
+        "down" | "up" => {
+            let down = what == "down";
+            if let Ok(at) = places(how, 1) {
+                hands.go(at[0].0, at[0].1);
+                pause(40);
+                hands.button(LEFT, down);
+            } else {
+                hands.key(keys::combination(how)?.0.ok_or("only modifiers: hold them with hold:")?, down);
+            }
+            pause(40);
         }
         "move" => places(how, 1)?.into_iter().for_each(|(x, y)| {
             hands.go(x, y);

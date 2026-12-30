@@ -390,6 +390,7 @@ impl InkCanvas {
             let resize_keys = ev.modifier_state().contains(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK);
             let was_resizing = st.mode == Mode::Resize;
             let before = (st.color, st.picking, st.tool, st.selecting, st.doc.layer_count(), st.hover_eraser);
+            let free_before = st.frame.map(|f| f.free);
 
             // Ctrl or Alt let go while the button is still down (or the release never reached
             // us): the resize is over. Further movement then does nothing until the next press.
@@ -585,6 +586,8 @@ impl InkCanvas {
             {
                 cursor_changed = true;
             }
+            // A dragged canvas edge reached the largest size, or left it.
+            cursor_changed |= st.frame.map(|f| f.free) != free_before;
             tool_changed = before != (st.color, st.picking, st.tool, st.selecting, st.doc.layer_count(), st.hover_eraser);
             if std::mem::take(&mut st.canvas_resized) {
                 tool_changed = true; // (the largest brush follows the canvas size)

@@ -30,7 +30,7 @@ image-webp = "0.2.5"
 # HEIC and AVIF pictures, via libheif (system library, see flake.nix).
 libheif-rs = "3.1"
 # GPU compute (Vulkan / Metal / D3D12 / GLES where available; a software adapter without a GPU).
-wgpu = { version = "30.0.2", features = ["wgsl"] }
+wgpu = { version = "31.0.1", features = ["wgsl"] }
 bytemuck = { version = "1.25", features = ["derive"] }
 # Raw Vulkan, the same version wgpu-hal uses: the GPU canvas allocates its dmabuf-exportable output
 # images on wgpu's own device (see gpu_canvas.rs).

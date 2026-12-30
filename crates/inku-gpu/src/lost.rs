@@ -142,7 +142,7 @@ mod tests {
         let Some(context) = crate::test_context() else { return };
         let encoder = context.device.create_command_encoder(&Default::default());
         let index = context.submit("test wait", [encoder.finish()]);
-        assert!(context.wait(Some(index), None));
+        assert!(context.wait(index, None));
         assert!(context.wait(None, Some(std::time::Duration::from_secs(5))));
         assert!(context.poll());
     }
