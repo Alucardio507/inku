@@ -15,6 +15,38 @@ fn collected(gpu: &mut Gpu) -> (u32, u32, Vec<u8>) {
     }
 }
 
+/// The shader text of a git revision.
+fn shader_of(rev: &str) -> String {
+    let file = |file: &&str| {
+        let git = std::process::Command::new("git").args(["show", &format!("{rev}:./src/{file}")]).current_dir(env!("CARGO_MANIFEST_DIR")).output().expect("git");
+        assert!(git.status.success(), "{}", String::from_utf8_lossy(&git.stderr));
+        String::from_utf8(git.stdout).expect("text")
+    };
+    SHADER_FILES.iter().map(file).collect()
+}
+
+/// Two versions of the shader on the last picture: how far apart its colours are, and what each pass takes the GPU. Timed in
+/// turns, and each time against the one just before: what else the GPU does then slows both.
+fn compared(new: &mut Gpu, old: &mut Gpu, u: &Uniforms) -> String {
+    let [a, b] = [&mut *new, &mut *old].map(|gpu| collected(gpu).2);
+    let value = |b: &[u8; 2]| f16_to_f32(u16::from_le_bytes(*b)) * 255.0;
+    let off: Vec<f32> = a.as_chunks::<2>().0.iter().zip(b.as_chunks::<2>().0).map(|(a, b)| (value(a) - value(b)).abs()).collect();
+    let turns: Vec<_> = (0..120).map(|_| (new.passes_ms(u), old.passes_ms(u))).collect();
+    let mut said = format!("colours differ by {:.2}/255 at most, {:.3} on average", off.iter().fold(0.0f32, |m, d| m.max(*d)), off.iter().sum::<f32>() / off.len() as f32);
+    let row = |name: String, of: &dyn Fn(&[f64]) -> f64| {
+        let now = middle(turns.iter().map(|(n, _)| of(n)).collect());
+        let mut share: Vec<f64> = turns.iter().map(|(n, o)| of(n) / of(o).max(1e-9)).collect();
+        share.sort_by(f64::total_cmp);
+        format!("\n  {name}: {now:.3} ms, {:.2} of the old (half of them {:.2}..{:.2})", share[60], share[30], share[90])
+    };
+    said += &row("all passes".into(), &|p| p.iter().sum());
+    if turns[0].0.len() == turns[0].1.len() {
+        // (A pass that takes next to nothing says nothing.)
+        (0..turns[0].0.len()).filter(|&i| turns[0].0[i] > 0.05).for_each(|i| said += &row(format!("pass {i}"), &|p| p[i]));
+    }
+    said
+}
+
 /// A picture in numbers.
 struct Measured {
     at: f32,
@@ -122,7 +154,8 @@ fn follows(seen: &[&Measured]) -> f32 {
 ///   after it (any moment will do) nothing is drawn: a table (REPORT) says what was heard and what
 ///   the picture did, passage by passage;
 /// * `stir`: a pointer moves about at the left; `0`..: only that scene; `full`: at the window's own
-///   size; `turned=degrees`: the view rolled; `zoom=0.3`: zoomed; `scale=2`: a finer screen; `only=Sort` (any `turns::Extra`, or two: `Life+Letters`): that effect alone; `over=Rays` (any `over::Over`, or `Shock`): that over it all; `dots=1`: that dither (`print::Print::dots`); `rip=2,1.5`: that rip, so many seconds after it began; `press=seconds`: a press at the left, held for a second (with `spam`: many quick ones); `kind=Metal` (any `inku_audio::testing::Kind`, sound `-`): 60 s of that song; `cover=rrggbb,rrggbb`: the colours of the cover of what is playing (`coverfirst`: they lead); `tuned=file`: that tuning (the user's own: `~/.local/share/inku/music-background.conf`); `view=3`: one of `stage::VIEWS`; `filled`: a song that begins on a ground of strong colour; `cost`: what a picture takes the GPU, and listening the CPU.
+///   size; `turned=degrees`: the view rolled; `zoom=0.3`: zoomed; `scale=2`: a finer screen; `only=Sort` (any `turns::Extra`, or two: `Life+Letters`): that effect alone; `over=Rays` (any `over::Over`, or `Shock`): that over it all; `dots=1`: that dither (`print::Print::dots`); `rip=2,1.5`: that rip, so many seconds after it began; `press=seconds`: a press at the left, held for a second (with `spam`: many quick ones); `kind=Metal` (any `inku_audio::testing::Kind`, sound `-`): 60 s of that song; `cover=rrggbb,rrggbb`: the colours of the cover of what is playing (`coverfirst`: they lead); `tuned=file`: that tuning (the user's own: `~/.local/share/inku/music-background.conf`); `view=3`: one of `stage::VIEWS`; `filled`: a song that begins on a ground of strong colour; `cost`: what a picture takes the GPU, and listening the CPU;
+///   `against=HEAD`: only compare the moments with the shaders of that revision, as `scripts/dev.sh shader` does.
 #[test]
 #[ignore = "writes a video"]
 fn sound_show() {
@@ -165,6 +198,7 @@ fn sound_show() {
     let (stir, full) = (how.contains(&"stir"), how.contains(&"full"));
     assert!(inku_gpu::wait_until_ready());
     let mut gpu = Gpu::new(inku_gpu::shared_context().expect("a GPU")).expect("pipeline builds");
+    let mut old = how.iter().find_map(|h| h.strip_prefix("against=")).map(|rev| Gpu::of(inku_gpu::shared_context().expect("a GPU"), &shader_of(rev)).expect("the old shaders fit today's uniforms"));
     let mut anim = Backdrop::new().anim;
     if let Some(scene) = how.iter().find_map(|h| h.parse().ok()) {
         anim.pulse.hold_scene(scene);
@@ -250,14 +284,21 @@ fn sound_show() {
             if !stills.contains(&frame) {
                 // (The seconds before are drawn too: trails are left by them, and the fluid is what they made it.)
                 if stills.iter().any(|&s| (frame..frame + 480).contains(&s)) {
-                    gpu.submit(look.w, look.h, &look.u, false);
-                    collected(&mut gpu);
+                    for gpu in [Some(&mut gpu), old.as_mut()].into_iter().flatten() {
+                        gpu.submit(look.w, look.h, &look.u, false);
+                        collected(gpu);
+                    }
                 }
                 continue;
             }
             println!("{:.1} s: {:?}", frame as f64 / 60.0, heard[now.min(heard.len() - 1)]);
         }
         gpu.submit(look.w, look.h, &look.u, false);
+        if let Some(old) = &mut old {
+            old.submit(look.w, look.h, &look.u, false);
+            println!("AGAINST at {:.1} s, {}x{}, scenes {}: {}", frame as f64 / 60.0, look.w, look.h, anim.pulse.scenes_shown().split(" |").next().unwrap_or_default().trim(), compared(&mut gpu, old, &look.u));
+            continue;
+        }
         if how.contains(&"cost") {
             println!("COST at {}x{}: {:.3} ms of GPU a picture", look.w, look.h, gpu.cost_ms(&look.u));
             println!("COST by pass: {}", gpu.costs_ms(&look.u).iter().map(|ms| format!("{ms:.3}")).collect::<Vec<_>>().join(" "));

@@ -20,6 +20,14 @@
 #        mdrag:.. move:x,y down:x,y up:x,y (or a key, down:n: held between actions) wheel:3 hold:ctrl+shift (hold: lets go) wait:ms
 #   scripts/dev.sh narrow [what try takes]   does it again with each part of the engine switched off: the
 #                                    part without which the problem is gone is where to look
+#   scripts/dev.sh pace [K=V..] [hz:240,75] [at:X] [size:WxH] [bin:PATH..]
+#                                    pictures a second on KDE's KWin, out of sight, with the living background to a made-up
+#                                    song and copies of the user's settings; 20 s for each program. hz: a 2560x1440 screen
+#                                    for each rate, side by side; at: the window's left edge (at:1700 is across two);
+#                                    bin: these instead of a new build (keep target/debug/inku from before a change)
+#   scripts/dev.sh shader [REV] [what sound_show takes..]
+#                                    the living background's shaders against those of a git revision (HEAD): GPU time of each
+#                                    pass, and how far the colours are apart, at three moments (only=Letters: with that effect)
 #   scripts/dev.sh report [n]        the newest problem report the user saved (n: the nth newest)
 #   scripts/dev.sh log [n]           the newest log of the user's own runs (n: the nth newest)
 #   scripts/dev.sh clean [--yes]     show what the build caches take, ask, then delete them
@@ -28,7 +36,7 @@ set -uo pipefail
 cd "$(dirname "$0")/.."
 usage() { sed -n '4,/^# Exit/p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 # (A cargo of the machine's own is not enough: GTK, libjxl and the right Rust are in the Nix shell.)
-if [[ "${1:-}" =~ ^(check|try|live|narrow)$ ]] && command -v nix >/dev/null && { [ -z "${IN_NIX_SHELL:-}" ] || ! command -v cargo >/dev/null; }; then
+if [[ "${1:-}" =~ ^(check|try|live|narrow|pace|shader)$ ]] && command -v nix >/dev/null && { [ -z "${IN_NIX_SHELL:-}" ] || ! command -v cargo >/dev/null; }; then
   exec nix develop -c "$0" "$@"
 fi
 
@@ -70,6 +78,18 @@ start() { # name, its folder, the program, its arguments
 }
 stop_all() { local p; for p in "${pids[@]}"; do kill -- "-$p" 2>/dev/null; done; }
 
+# What a failed window left, kept past the next run (which empties target/tmp): a fault that comes once in many runs has no other witness.
+keep() { # its folder
+  local to; to=target/failed/$(date +%Y%m%d-%H%M%S)-${1##*/}
+  mkdir -p "$to" && cp -r "$1"/cache/inku/. "$1"/*.png "$to" 2>/dev/null
+  echo "   kept: $to"; ls -dt target/failed/*/ | tail -n +21 | xargs -r rm -r
+}
+# What the kernel said of the GPU since $1 (a time as in $EPOCHSECONDS): memory read that is not there, hangs, and whose they were.
+gpu_faults() {
+  local said; said=$(journalctl -k -q --since "@$1" --no-pager -o cat 2>/dev/null | grep -E 'page fault|ring .* timeout|GPU reset|^[^:]*:? .* Process .* pid' | sed -E 's/^amdgpu [0-9a-f:.]+: *//')
+  [ -z "$said" ] || { echo "THE GPU FAULTED meanwhile (kernel log): other failures here may only follow from it"; sort <<<"$said" | uniq -c | sort -rn | cut -c1-200 | head -6; }
+}
+
 # A failed test, by what it said when it failed (the panic and its place).
 explain() { # log
   local tests t
@@ -78,10 +98,15 @@ explain() { # log
     echo "-- $t"; grep -aF -A12 "thread '$t'" "$1" | grep -avE '^test .* ok$|^note: run with' | cut -c1-400 | head -20
   done
   [ ${#tests[@]} -gt 0 ] || tail -15 "$1" | cut -c1-400 # (it died)
+  # (A window's own log knows more than the test: a GPU that stood still, a background that gave up.)
+  grep -aoP 'its log and pictures of it: \K[^)]+' "$1" | sort -u | while read -r t; do
+    grep -ahE '^\+[0-9.]+s +(WARN|ERROR)' "$t"/cache/inku/{inku-*.log,state.txt} 2>/dev/null | grep -v 'accessibility bus' | cut -c1-300 | sort -u | sort -V | head -6 | sed "s|^|   ${t##*/}: |"
+    keep "$t"
+  done
 }
 
 check() {
-  local strict='' deep='' crates=() words=() started=$SECONDS a i
+  local strict='' deep='' crates=() words=() started=$SECONDS since=$EPOCHSECONDS a i
   for a in "$@"; do
     case $a in
       --strict) strict=1 ;;
@@ -99,10 +124,7 @@ check() {
     build $out/clippy.txt clippy --workspace --all-targets -- -D warnings ||
       { fail "clippy ($out/clippy.txt)"; grep -E '^(error|warning)' -A8 $out/clippy.txt | head -60; [ -n "$deep" ] || exit 1; }
   fi
-  # (Always the whole workspace: with -p, cargo picks other features and builds wgpu and all above it again.)
-  if ! build $out/build.txt test --workspace --no-run --message-format=json-render-diagnostics; then
-    fail "build ($out/build.txt)"; grep -v '^{' $out/build.txt | grep -E '^error' -A12 | head -60; exit 1
-  fi
+  build_tests
 
   # What to run: a program that passed is not run again until it changes (it, its references, or the
   # script that shows windows). --deep, --strict and named tests always run.
@@ -127,7 +149,7 @@ check() {
     elif [ "$name" = inku-refs ] && [ -z "$deep" ]; then
       trial=1; start "$name" "$dir" "$exe" --skip window::trial::trial
     else start "$name" "$dir" "$exe"; fi
-  done < <(sed -n 's|^{"reason":"compiler-artifact".*"manifest_path":"\([^"]*\)/Cargo.toml".*"executable":"\([^"]*\)".*|\1 \2|p' $out/build.txt | sort -u)
+  done < <(programs)
 
   # Watch them: at the first failure the rest get 2 s to fail too, then all are stopped (--deep: every
   # failure is wanted, all run to their end). Whatever takes longer than the limit hangs.
@@ -166,6 +188,7 @@ check() {
   done
   [ "$stopped" != failure ] || echo "stopped there: $left test programs had not finished"
 
+  gpu_faults $since
   # Remember what passed whole, and how often the very same program failed.
   for name in "${!failed[@]}"; do
     read -r key n < <(cat "$out/failed/$name" 2>/dev/null; echo)
@@ -194,7 +217,27 @@ check() {
     [ $same = 0 ] || said+=", $same crates unchanged since they passed"
     [ -z "$trial" ] || said+=", the references window's trial not run (--deep runs it)"
     echo "ok: $said, in $((SECONDS - started)) s ($out/)"
-  fi
+  else echo "FAILED, in $((SECONDS - started)) s ($out/)"; fi # (last, for who sees only the end)
+  exit $bad
+}
+
+# The test programs of the last build: "folder program" each.
+programs() { sed -n 's|^{"reason":"compiler-artifact".*"manifest_path":"\([^"]*\)/Cargo.toml".*"executable":"\([^"]*\)".*|\1 \2|p' $out/build.txt | sort -u; }
+build_tests() {
+  mkdir -p $out
+  # (Always the whole workspace: with -p, cargo picks other features and builds wgpu and all above it again.)
+  build $out/build.txt test --workspace --no-run --message-format=json-render-diagnostics && return
+  fail "build ($out/build.txt)"; grep -v '^{' $out/build.txt | grep -E '^error' -A12 | head -60; exit 1
+}
+
+shader() {
+  local rev=HEAD tuned=${XDG_DATA_HOME:-$HOME/.local/share}/inku/music-background.conf
+  if git rev-parse --verify --quiet "${1:-}^{commit}" >/dev/null; then rev=$1; shift; fi
+  build_tests
+  [ ! -e "$tuned" ] || set -- "tuned=$tuned" "$@"
+  INKU_SOUND_SHOW="/dev/null - 2b2d42,ef476f 560x380 4,7,10 scale=2 against=$rev $*" \
+    "$(programs | sed -n 's/.* \(.*inku_backdrop-[^/]*\)$/\1/p')" --ignored --exact show::sound_show --nocapture >$out/shader.txt 2>&1 || { fail "($out/shader.txt)"; tail -5 $out/shader.txt; }
+  grep -E '^(AGAINST|  all|  pass)' $out/shader.txt
   exit $bad
 }
 
@@ -225,7 +268,7 @@ clean() {
 }
 
 case "${1:-}" in
-  try | live | narrow) . scripts/run-app.sh; cmd=$1; shift; "$cmd" "$@" ;;
-  check | log | report | clean) cmd=$1; shift; "$cmd" "$@" ;;
+  try | live | narrow | pace) . scripts/run-app.sh; cmd=$1; shift; "$cmd" "$@" ;;
+  check | shader | log | report | clean) cmd=$1; shift; "$cmd" "$@" ;;
   *) usage ;;
 esac

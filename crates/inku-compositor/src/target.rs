@@ -376,7 +376,9 @@ fn pick_target(targets: &mut Vec<Target>, device: &wgpu::Device, width: u32, hei
     }
     // Every image is still in use: wait (briefly) for the oldest released one.
     if let Some(&index) = candidates.first() {
+        let began = std::time::Instant::now();
         targets[index].settled(20);
+        inku_diag::log::timed("UI thread waiting for a free shared image > 1 ms (none was done with: fewer frames)", began, 1.0);
         return Some(index);
     }
     // GTK holds all of them: a new one, beyond the usual count, rather than a torn frame.

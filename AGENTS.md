@@ -42,12 +42,14 @@ Read by every session, so each line must change what an agent does. No history, 
 - Logs let an AI with little context find a fault: what happened, what it means for the user, the numbers that tell causes apart. `warn`/`error` only for real problems, `note` for detail, `metric_because` for slowness with its cause, `inku_diag::actions::did("..")` in every new thing a user can do. Never per frame, tile or event. No names or paths.
 
 ## Testing
-- `scripts/dev.sh check [crate..] [word..]`: clippy with 0 warnings, this file, and the tests of what changed (words: only tests named so). It enters the Nix shell itself and names the full output (`target/check/<crate>.txt`): grep that. "SKIPPED" tests tested nothing. Not bare `cargo test -p`, which builds wgpu again for each crate.
+- `scripts/dev.sh check [crate..] [word..]`: clippy with 0 warnings, this file, and the tests of what changed (words: only tests named so). It enters the Nix shell itself and names the full output (`target/check/<crate>.txt`): grep that. Its last line is the verdict (a pipe hides its exit code). "SKIPPED" tests tested nothing. Not bare `cargo test -p`, which builds wgpu again for each crate.
 - How much: while working, the one test that would show the fault. Before calling work done, a plain `check` once. `check --deep` (every test and the references window's trial; CI runs it on every push) only for saving, undo, GPU sync or device loss, shared shaders, the references window, or a release. Docs need none.
 - Tests are inline `#[cfg(test)]`, no tests/ dir. One needing the GPU starts with `inku_gpu::wait_until_ready()`.
 - A real window in a test: `inku_hands::stage` (out of sight, real input). The app: `crates/inku/src/app/trial.rs`. References window: a new feature gets a step in `crates/inku-refs/src/trial.rs`, whose header has the commands and flags (`INKU_REFS_TRIAL`, `INKU_REFS_SPEED`).
 - After an intended pixel change, re-record. Brushes: `INKU_GOLDEN_PNG=dir` writes the pictures to review, then `INKU_BLESS=1 cargo test -p inku-brush golden`. Effects: `INKU_BLESS=1 cargo test -p inku-fx golden`.
-- Performance: `scripts/bench.sh -b HEAD [scenarios]` compares with HEAD and prints the verdict (`-l` lists scenarios, `-B 'K=V'` compares a flag, `-h` the rest). It runs out of sight: never pass `-D` or `-w` unless asked. The numbers stay in its session dir: grep, never cat. How to read them: `head -80 crates/inku/src/bench/mod.rs`.
+- Performance of what reaches the screen (living background, pacing, images for GTK; the bench presents no frame): `scripts/dev.sh pace` on KDE's KWin. Keep a copy of `target/debug/inku`, then `pace bin:old bin:target/debug/inku`, full size (a small window hides stalls), for pacing also `hz:240,75 at:1700 size:1600x1000`.
+- Performance of the canvas's own work: `scripts/bench.sh -b HEAD [scenarios]` compares with HEAD and prints the verdict (`-l` lists scenarios, `-B 'K=V'` compares a flag, `-h` the rest). It runs out of sight: never pass `-D` or `-w` unless asked. The numbers stay in its session dir: grep, never cat. How to read them: `head -80 crates/inku/src/bench/mod.rs`.
+- The living background's shaders: `scripts/dev.sh shader [REV] [only=Letters]` compares cost and colours (a clock is up to 30% off).
 - What is heard, or which effects come: run `INKU_SOUND_SHOW="/dev/null tour 2b2d42,ef476f 560x380 0 report"` on the ignored `sound_show` test of `inku-backdrop` before and after, and the ignored `real_songs` tests with `INKU_SONGS=dir` (see `inku_audio::testing::each_real`). Never put songs in the repo.
 
 ## Finding a fault
@@ -55,6 +57,8 @@ Read by every session, so each line must change what an agent does. No history, 
 - Never open the app on the user's screen. See a change yourself: `scripts/dev.sh try [K=V..] [action..]` runs the app out of sight, does the actions, prints what is wrong and its picture (`app:inku-refs open:folder` for the references window; exit 1 is a problem). Actions: `head -40 scripts/dev.sh`.
 - Step by step: `scripts/dev.sh live start`, `live action..`, `live stop`. Each step prints what changed in the app's state, its picture, and where every thread is if it froze. Say what you expect before each one. Neither has pen pressure. A tooltip needs several small moves and ~2 s.
 - `scripts/dev.sh narrow action..` repeats it with each engine part off: look in the part without which the problem is gone.
+- Too few pictures a second: first find who waits (PERF lines of `pace`, `eu-stack -p`). Cheaper shaders only if nobody does.
+- A test that fails in the full run and passes alone: read what is printed under it (its window's log, the kernel's GPU faults; kept in `target/failed`) first.
 - A bug found ends as a test.
 
 ## Release

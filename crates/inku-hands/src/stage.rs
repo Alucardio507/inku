@@ -65,6 +65,7 @@ pub fn inside() -> Option<String> {
     let say = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |why| {
         say(why);
+        inku_diag::log::write_state(); // (what the app knew, for `scripts/dev.sh check` to keep)
         std::process::exit(101);
     }));
     Some(part)

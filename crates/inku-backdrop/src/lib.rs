@@ -86,9 +86,15 @@ const L_CAP: f32 = 0.985;
 /// Shown while the drawing has no colour yet (the lab's "Dark ink").
 const DEFAULT_PALETTE: [u32; 5] = [0x1a1a2e, 0x16213e, 0x0f3460, 0x2b2d42, 0x3d1e6d];
 
-/// (After `tune::wgsl`.)
-const SHADER: &str = concat!(include_str!("backdrop.wgsl"), include_str!("wake.wgsl"), include_str!("sound/print.wgsl"), include_str!("sound/sound.wgsl"), include_str!("sound/ripples.wgsl"),
-    include_str!("sound/scope.wgsl"), include_str!("sound/notes.wgsl"), include_str!("sound/scenes.wgsl"), include_str!("sound/fluid.wgsl"), include_str!("sound/living.wgsl"), include_str!("sound/lens.wgsl"));
+macro_rules! shader_files {
+    ($($file:literal),*) => {
+        /// (After `tune::wgsl`.)
+        const SHADER: &str = concat!($(include_str!($file)),*);
+        #[cfg(test)]
+        const SHADER_FILES: &[&str] = &[$($file),*];
+    };
+}
+shader_files!("backdrop.wgsl", "wake.wgsl", "sound/print.wgsl", "sound/sound.wgsl", "sound/ripples.wgsl", "sound/scope.wgsl", "sound/notes.wgsl", "sound/scenes.wgsl", "sound/fluid.wgsl", "sound/living.wgsl", "sound/lens.wgsl");
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -165,14 +171,20 @@ struct Shared {
 /// The passes, being made on a thread; None in it: they cannot be.
 type Making = std::sync::mpsc::Receiver<Option<(Arc<GpuContext>, (Passes, wgpu::Buffer))>>;
 
-fn shader() -> String {
-    tune::wgsl() + &fluid::wgsl() + SHADER
+fn shader(files: &str) -> String {
+    tune::wgsl() + &fluid::wgsl() + files
 }
 
 impl Gpu {
     #[cfg(test)]
     fn new(ctx: Arc<GpuContext>) -> Option<Gpu> {
-        let made = Gpu::make(&ctx, &shader())?;
+        Gpu::of(ctx, SHADER)
+    }
+
+    /// `new` with other shader text than today's.
+    #[cfg(test)]
+    fn of(ctx: Arc<GpuContext>, files: &str) -> Option<Gpu> {
+        let made = Gpu::make(&ctx, &shader(files))?;
         Some(Gpu::with(ctx, made))
     }
 
@@ -192,7 +204,7 @@ impl Gpu {
     /// `make` on a thread of its own (drawing never waits for it).
     fn start(ctx: Arc<GpuContext>) -> Option<Making> {
         let (done, made) = std::sync::mpsc::channel();
-        let shader = shader();
+        let shader = shader(SHADER);
         let make = move || {
             let passes = Gpu::make(&ctx, &shader);
             let _ = done.send(passes.map(|p| (ctx, p))); // (nobody waits any more: the window is gone)
@@ -365,31 +377,37 @@ impl Gpu {
 
     /// What each pass of the last picture takes the GPU (ms), in the order they are drawn: the middle one of many.
     fn costs_ms(&mut self, u: &Uniforms) -> Vec<f64> {
-        const MANY: usize = 60;
+        let all: Vec<_> = (0..60).map(|_| self.passes_ms(u)).collect();
+        (0..all[0].len()).map(|pass| middle(all.iter().map(|a| a[pass]).collect())).collect()
+    }
+
+    /// The same, drawn once.
+    fn passes_ms(&mut self, u: &Uniforms) -> Vec<f64> {
         let device = self.ctx.device.clone();
         let view = self.target.as_ref().expect("drawn before").0.create_view(&Default::default());
-        let mut all: Vec<Vec<f64>> = Vec::new();
-        for _ in 0..MANY {
-            let set = device.create_query_set(&wgpu::QuerySetDescriptor { label: None, ty: wgpu::QueryType::Timestamp, count: 128 });
-            let buffer = |usage| device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 1024, usage, mapped_at_creation: false });
-            let (to, read) = (buffer(wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC), buffer(wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ));
-            passes::TIMED.set(Some((set.clone(), 0)));
-            let mut encoder = device.create_command_encoder(&Default::default());
-            self.passes.draw(&mut encoder, &view, u, 0);
-            let many = passes::TIMED.take().expect("set above").1;
-            encoder.resolve_query_set(&set, 0..2 * many, &to, 0);
-            encoder.copy_buffer_to_buffer(&to, 0, &read, 0, 1024);
-            let sent = self.ctx.submit("backdrop cost", Some(encoder.finish()));
-            read.slice(..).map_async(wgpu::MapMode::Read, |_| ());
-            assert!(self.ctx.wait(sent, None));
-            let bytes = read.slice(..).get_mapped_range().expect("mapped").to_vec();
-            let at: Vec<u64> = bytes.as_chunks::<8>().0.iter().map(|b| u64::from_le_bytes(*b)).collect();
-            let tick = self.ctx.queue.get_timestamp_period() as f64 / 1e6;
-            all.resize(many as usize, Vec::new());
-            all.iter_mut().enumerate().for_each(|(i, a)| a.push(at[2 * i + 1].wrapping_sub(at[2 * i]) as f64 * tick));
-        }
-        all.iter_mut().map(|a| { a.sort_by(f64::total_cmp); a[MANY / 2] }).collect()
+        let set = device.create_query_set(&wgpu::QuerySetDescriptor { label: None, ty: wgpu::QueryType::Timestamp, count: 128 });
+        let buffer = |usage| device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 1024, usage, mapped_at_creation: false });
+        let (to, read) = (buffer(wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC), buffer(wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ));
+        passes::TIMED.set(Some((set.clone(), 0)));
+        let mut encoder = device.create_command_encoder(&Default::default());
+        self.passes.draw(&mut encoder, &view, u, 0);
+        let many = passes::TIMED.take().expect("set above").1;
+        encoder.resolve_query_set(&set, 0..2 * many, &to, 0);
+        encoder.copy_buffer_to_buffer(&to, 0, &read, 0, 1024);
+        let sent = self.ctx.submit("backdrop cost", Some(encoder.finish()));
+        read.slice(..).map_async(wgpu::MapMode::Read, |_| ());
+        assert!(self.ctx.wait(sent, None));
+        let bytes = read.slice(..).get_mapped_range().expect("mapped").to_vec();
+        let at: Vec<u64> = bytes.as_chunks::<8>().0.iter().map(|b| u64::from_le_bytes(*b)).collect();
+        let tick = self.ctx.queue.get_timestamp_period() as f64 / 1e6;
+        (0..many as usize).map(|i| at[2 * i + 1].wrapping_sub(at[2 * i]) as f64 * tick).collect()
     }
+}
+
+#[cfg(test)]
+fn middle(mut all: Vec<f64>) -> f64 {
+    all.sort_by(f64::total_cmp);
+    all[all.len() / 2]
 }
 
 impl Uniforms {

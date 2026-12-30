@@ -1,6 +1,8 @@
 # Sourced by dev.sh: the app itself, on a screen of its own out of sight (headless.sh), given real input
-# (crates/inku-hands). `try` runs it once, `live` keeps it open between commands, `narrow` compares runs.
+# (crates/inku-hands). `try` runs it once, `live` keeps it open between commands, `narrow` compares runs,
+# `pace` counts pictures on KWin.
 screen=2560x1440 # headless.sh's
+. scripts/headless.sh
 
 # ---- the app and what it says ----
 
@@ -26,8 +28,6 @@ build_app() {
   build target/run-build.txt build --workspace --bin inku --bin inku-refs --bin inku-hands || { echo "FAIL build"; grep -E '^error' -A12 target/run-build.txt | head -40; exit 1; }
 }
 
-tool() { command -v "$1" || echo "$(nix build --no-link --print-out-paths "nixpkgs#$2" 2>/dev/null | head -1)/bin/$1"; }
-
 close_app() {
   [ -z "${app:-}" ] || kill -KILL "$app" 2>/dev/null
   [ -z "${hands:-}" ] || kill "$hands" 2>/dev/null
@@ -40,7 +40,6 @@ open_app() {
   mkdir -p "$home"/{config,cache,data} && mkfifo "$home/say"
   echo "app.diagnostic_log = true" >"$home/config/inku"
   grim=$(tool grim grim)
-  . scripts/headless.sh
   headless_start 60 || exit 1
   trap close_app EXIT; trap 'exit 130' INT TERM
   # (The Wayland library is loaded at run time: GTK brings it for the app, nobody for the hands.)
@@ -193,6 +192,49 @@ live() {
       act "$@" && watch 12 50 '' "$known"
       look "$known"; touch "$home/used" ;;
   esac
+  exit $bad
+}
+
+# ---- how many pictures a second ----
+
+pace() {
+  local a n=0 hz=240 at=0 size=2560x1440 envs=() bins=() bin home app file busy
+  for a in "$@"; do
+    case $a in
+      hz:*) hz=${a#hz:} ;;
+      at:*) at=${a#at:} ;;
+      size:*) size=${a#size:} ;;
+      bin:*) bins+=("$(realpath "${a#bin:}")") ;;
+      [A-Z]*=*) envs+=("$a") ;;
+      *) usage ;;
+    esac
+  done
+  [ ${#bins[@]} -gt 0 ] || { build_app; bins=("$PWD/target/debug/inku"); }
+  in_ram pace
+  kwin_rules=$(printf '[General]\ncount=1\nrules=1\n[1]\nwmclass=.*\nwmclassmatch=3\ntypes=1\nposition=%s,0\npositionrule=2\nsize=%s\nsizerule=2' "$at" "${size/x/,}")
+  kwin_start 2560x1440 "$hz" || exit 1
+  trap 'kill "${app:-}" 2>/dev/null; headless_stop' EXIT; trap 'exit 130' INT TERM
+  for bin in "${bins[@]}"; do
+    home=$PWD/target/pace/$((++n)); mkdir -p "$home"/{config,cache,data/inku}
+    { grep -vE '^app\.(diagnostic_log|react_to_sound|animate_unfocused) ' "${XDG_CONFIG_HOME:-$HOME/.config}/inku" 2>/dev/null
+      printf 'app.%s = true\n' diagnostic_log react_to_sound animate_unfocused; } >"$home/config/inku"
+    cp "${XDG_DATA_HOME:-$HOME/.local/share}/inku/music-background.conf" "$home/data/inku/" 2>/dev/null
+    env "${headless_env[@]}" GDK_BACKEND=wayland GDK_DEBUG=no-portals XDG_CONFIG_HOME="$home/config" XDG_CACHE_HOME="$home/cache" XDG_DATA_HOME="$home/data" \
+      INKU_SOUND=demo "${envs[@]}" "$bin" >"$home/output.txt" 2>&1 &
+    app=$! busy=()
+    for _ in $(seq 60); do
+      sleep 0.5; kill -0 "$app" 2>/dev/null || { echo "FAIL it ended by itself: $(tail -3 "$home/output.txt")"; bad=1; break; }
+      busy+=("$(cat /sys/class/drm/card*/device/gpu_busy_percent 2>/dev/null | sort -n | tail -1)")
+      grep -qsF pictures/s "$home"/cache/inku/inku-*.log && break
+    done
+    kill "$app" 2>/dev/null; wait "$app" 2>/dev/null
+    file=$(ls "$home"/cache/inku/inku-*.log 2>/dev/null | head -1)
+    a=$(grep -oE '[0-9]+ pictures/s' "$file" | tail -1)
+    [ -n "$a" ] || { echo "FAIL the living background said nothing in 30 s"; bad=1; }
+    echo "${a:-?} (GPU busy $(printf '%s\n' "${busy[@]}" | sort -n | sed -n "$((${#busy[@]} / 2 + 1))p") %) $bin"
+    grep -E '^\+[0-9.]+s +(WARN|ERROR|PERF)' "$file" | grep -v 'accessibility bus' | cut -c1-300 | sed 's/^/   /'
+  done
+  echo "(logs: target/pace/*/cache/inku/)"
   exit $bad
 }
 
