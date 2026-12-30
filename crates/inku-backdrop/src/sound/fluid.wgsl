@@ -487,11 +487,14 @@ fn plasma(ground: vec3<f32>, e: vec3<f32>, much: f32, dark: f32) -> vec3<f32> {
     // (What shines hides what is behind it.)
     let base = max(linear(under), vec3<f32>(0.0)) * mix(1.0, exp(-0.9 * total), much);
     // (Light on light grows ever less: nothing is burnt out but the very hottest.)
-    let lit = base + (1.0 - base) * (1.0 - exp(-0.85 * g));
+    let lit = lab_of(base + (1.0 - base) * (1.0 - exp(-0.85 * g)));
+    if light <= 0.0 {
+        return lit;
+    }
     // (Paper cannot be lit: there it is an ink in water.)
     let share = e * e / max(dot(e, e), 1e-6);
     let ink = share.x * u.sound.inks[0].xyz + share.y * u.sound.inks[1].xyz + share.z * u.sound.inks[2].xyz;
-    return mix(lab_of(lit), laid(ground, ink, much * 0.95 * smoothstep(0.1, 2.2, total)), light);
+    return mix(lit, laid(ground, ink, much * 0.95 * smoothstep(0.1, 2.2, total)), light);
 }
 
 // As a poster: layers of cut paper, one on the other, from the drawing's colours at the canvas out to the ground. The fluid moves their

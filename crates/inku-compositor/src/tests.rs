@@ -606,6 +606,42 @@ fn frames_are_fenced_on_the_shared_image() {
     }
 }
 
+/// A shared image GTK let go of is free once what was under way then is done, whatever the GPU is given afterwards: else a busy GPU
+/// would have the UI thread wait in every frame.
+#[test]
+fn a_released_image_waits_only_for_what_came_before() {
+    let Some((mut canvas, _gtk)) = test_canvas() else { return };
+    let side = inku_doc::BUF as usize;
+    let tile = canvas.alloc(0).unwrap();
+    canvas.upload(&tile, &vec![255u8; side * side * 4]);
+    let context = canvas.context.clone();
+    let Some((semaphore, fns)) = FrameFence::make_semaphore(&context.device).filter(|_| canvas.fence.on()) else {
+        inku_diag::skip_test("no sync_file semaphores here");
+        return;
+    };
+    let image = || create_target(&context.device, 8, 4, SharedFormat::RGBA8).expect("a shared image");
+    let (mut before, mut after) = (image(), image());
+    assert!(after.settled(1000), "nothing was ever done with it");
+    // Work that takes a while, noted on both of them.
+    let quad = [0.0, 0.0, 4096.0, 4096.0];
+    let layers = (0..64).map(|_| (0.9, vec![(tile.clone(), quad, quad, None)])).collect();
+    let view = FrameView { size: (4096.0, 4096.0), scale: 1.0, turn: (1.0, 0.0), flip: (1.0, 1.0), linear: false };
+    canvas.render(view, &Frame { layers, space: None, float: None, finish: None }).expect("composite");
+    let work = FrameFence::fence(&context, semaphore, &fns).expect("a fence");
+    assert!([&before, &after].iter().all(|t| attach_write_fence(t.fd.as_fd(), &work)));
+    let (free, waits) = (after.settled(0), !before.settled(0));
+    let running = !fired(&work, 0);
+    assert!(free, "it waits for work that came after GTK was done with it");
+    assert!(waits || !running, "it is taken while what GTK does with it is under way");
+    assert!(before.settled(5000) && fired(&work, 0), "it is free once that is done, not sooner");
+    if !running {
+        inku_diag::skip_test("the GPU was done before it could be asked");
+    }
+    context.wait(None, None);
+    // SAFETY: the device is idle, and the only signal was exported.
+    unsafe { context.device.as_hal::<wgpu::hal::api::Vulkan>().unwrap().raw_device().destroy_semaphore(semaphore, None) };
+}
+
 /// Measurement, not a check (`cargo test error_scope_cost -- --ignored --nocapture`): what
 /// the per-frame validation scope costs the UI thread, alone and around a frame-sized encode.
 #[test]

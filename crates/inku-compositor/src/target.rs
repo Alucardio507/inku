@@ -67,6 +67,8 @@ pub struct Target {
     pub(super) released: Arc<AtomicU64>,
     /// Handed out during `OFFSCREEN_FRAMES` and never put on screen since: GTK never read it.
     pub(super) unshown: Arc<AtomicBool>,
+    /// What was still to be done with it when it was first looked at after GTK's release (see `settled`).
+    pub(super) reads: Option<Option<OwnedFd>>,
     /// Frames since it was last used (the oldest is recycled first).
     pub(super) age: u64,
 }
@@ -77,6 +79,7 @@ impl Target {
         self.busy.store(true, Ordering::Release);
         self.unshown.store(OFFSCREEN_FRAMES.load(Ordering::Relaxed), Ordering::Release);
         self.age = age;
+        self.reads = None;
         let busy = self.busy.clone();
         let released = self.released.clone();
         let builder = gdk::DmabufTextureBuilder::new()
@@ -111,12 +114,18 @@ impl Target {
         let released = self.released.load(Ordering::Acquire) as i64;
         released == 0 || self.unshown.load(Ordering::Acquire) || now - released >= REUSE_AFTER_US
     }
+
+    /// Wait up to `timeout_ms` until GTK's reads of a `reusable` image are done. They were all submitted by then, so the fence is
+    /// asked for once and kept: drivers note every later submit on every shared image, whatever it draws, and asked again
+    /// an image would never be free while the GPU has anything to do.
+    pub(super) fn settled(&mut self, timeout_ms: i32) -> bool {
+        self.reads.get_or_insert_with(|| dmabuf_fence(&self.fd)).as_ref().is_none_or(|fence| fired(fence, timeout_ms))
+    }
 }
 
-/// Wait up to `timeout_ms` until every fence on the dmabuf has signalled (readers and writers:
-/// what a writer must wait for). True when it is idle. Drivers that attach no implicit fences
-/// make this a no-op (then `REUSE_AFTER_US` is what protects the image).
-pub(super) fn wait_dmabuf_idle(fd: &OwnedFd, timeout_ms: i32) -> bool {
+/// All that readers and writers still have to do with the dmabuf now: what a writer must wait for. None: drivers that attach
+/// no implicit fences, or an old kernel (then `REUSE_AFTER_US` is what protects the image).
+pub(super) fn dmabuf_fence(fd: &OwnedFd) -> Option<OwnedFd> {
     #[repr(C)]
     struct ExportSyncFile {
         flags: u32,
@@ -129,14 +138,17 @@ pub(super) fn wait_dmabuf_idle(fd: &OwnedFd, timeout_ms: i32) -> bool {
     // SAFETY: a valid dmabuf fd and a correctly laid out request; the kernel fills `fd`.
     let result = unsafe { libc::ioctl(fd.as_raw_fd(), DMA_BUF_IOCTL_EXPORT_SYNC_FILE as _, &mut request) };
     if result != 0 || request.fd < 0 {
-        return true; // (an old kernel: nothing to wait on here)
+        return None;
     }
     // SAFETY: the kernel handed us this new fd; we own it from here.
-    let sync = unsafe { OwnedFd::from_raw_fd(request.fd) };
+    Some(unsafe { OwnedFd::from_raw_fd(request.fd) })
+}
+
+/// Wait up to `timeout_ms` for a fence: true once it has fired.
+pub(super) fn fired(sync: &OwnedFd, timeout_ms: i32) -> bool {
     let mut poll = libc::pollfd { fd: sync.as_raw_fd(), events: libc::POLLIN, revents: 0 };
     // SAFETY: one valid pollfd.
-    let ready = unsafe { libc::poll(&mut poll, 1, timeout_ms) };
-    ready > 0
+    unsafe { libc::poll(&mut poll, 1, timeout_ms) > 0 }
 }
 
 /// Allocate a linear, dmabuf-exportable RGBA8 image on wgpu's own Vulkan device and wrap it as a
@@ -289,7 +301,7 @@ pub fn create_target(device: &wgpu::Device, width: u32, height: u32, format: Sha
             false, // (nothing in it yet)
         );
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        Ok(Target { texture, view, format, fd, stride, offset, width, height, busy: Arc::new(AtomicBool::new(false)), released: Arc::new(AtomicU64::new(0)), unshown: Arc::new(AtomicBool::new(false)), age: 0 })
+        Ok(Target { texture, view, format, fd, stride, offset, width, height, busy: Arc::new(AtomicBool::new(false)), released: Arc::new(AtomicU64::new(0)), unshown: Arc::new(AtomicBool::new(false)), reads: None, age: 0 })
     }
 }
 
@@ -298,8 +310,8 @@ pub fn create_target(device: &wgpu::Device, width: u32, height: u32, format: Sha
 /// GTK lets go of a texture when it has *submitted* its last frame that uses it, which may
 /// still be running on the GPU. Drawing into the image then would let GTK show a half-drawn
 /// canvas (cleared, upper layers missing): the flicker seen in big windows. So an image is
-/// only reused once (a) GTK released it, (b) it rested `REUSE_AFTER_US`, and (c) every
-/// fence attached to its dmabuf (GTK's reads, where the driver tracks them) has signalled.
+/// only reused once (a) GTK released it, (b) it rested `REUSE_AFTER_US`, and (c) the
+/// fences then attached to its dmabuf (GTK's reads, where the driver tracks them) have signalled.
 pub(crate) fn acquire_target(
 targets: &mut Vec<Target>,
 device: &wgpu::Device,
@@ -352,10 +364,10 @@ fn pick_target(targets: &mut Vec<Target>, device: &wgpu::Device, width: u32, hei
         })
         .collect();
     candidates.sort_by_key(|&i| targets[i].age);
-    for &index in &candidates {
-        if wait_dmabuf_idle(&targets[index].fd, 0) {
-            return Some(index);
-        }
+    // (Every one is looked at, so that those behind the first are settled by the time it is their turn.)
+    let settled: Vec<usize> = candidates.iter().copied().filter(|&index| targets[index].settled(0)).collect();
+    if let Some(&index) = settled.first() {
+        return Some(index);
     }
     if targets.len() < max {
         let target = create_target(device, width, height, format).ok()?;
@@ -364,7 +376,7 @@ fn pick_target(targets: &mut Vec<Target>, device: &wgpu::Device, width: u32, hei
     }
     // Every image is still in use: wait (briefly) for the oldest released one.
     if let Some(&index) = candidates.first() {
-        wait_dmabuf_idle(&targets[index].fd, 20);
+        targets[index].settled(20);
         return Some(index);
     }
     // GTK holds all of them: a new one, beyond the usual count, rather than a torn frame.

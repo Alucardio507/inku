@@ -149,12 +149,15 @@ fn deepen(lab: vec3<f32>, k: f32) -> vec3<f32> {
     let ink = u.sound.inks[0].yz;
     let coloured = smoothstep(0.02, 0.06, length(ink));
     let has = smoothstep(0.015, 0.06, c);
-    let hue = atan2(lab.z, lab.y);
-    let to = -1.25 - hue;
-    let turn = clamp(to - 6.2831853 * floor(to / 6.2831853 + 0.5), -1.0, 1.0) * min(0.5 * k, 0.12) * room * has;
+    var own = lab.yz;
+    if room * has > 0.0 {
+        let hue = atan2(lab.z, lab.y);
+        let to = -1.25 - hue;
+        let turn = clamp(to - 6.2831853 * floor(to / 6.2831853 + 0.5), -1.0, 1.0) * min(0.5 * k, 0.12) * room * has;
+        own = c * vec2<f32>(cos(hue + turn), sin(hue + turn));
+    }
     let l = lab.x * (1.0 - mix(0.85, 0.62, room * has) * k);
     // (Its own colour and a little on top: with no shade nothing may change, or the shade would have an edge.)
-    let own = c * vec2<f32>(cos(hue + turn), sin(hue + turn));
     let more = 0.20 * k * room * mix(coloured * ink / max(length(ink), 1e-4), own / max(c, 1e-4), has);
     let full = own * (1.0 + (0.35 * room - 0.4 * (1.0 - room)) * k) + more;
     // (As rich as a screen can show it, no richer: past that the hue would go.)

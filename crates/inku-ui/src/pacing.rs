@@ -18,7 +18,8 @@
 //! The deadlines are placed on the refresh grid of the presentation feedback (`wp_presentation`:
 //! when each frame reached the screen and the exact refresh period, or that it was replaced
 //! before it did), a measured lead before each refresh (how long before it the frame callbacks
-//! come), else on the monitor's rate. Our requests go on an event queue of our own on GTK's
+//! come), else on the rate of the fastest screen the window is on (KWin reports no
+//! presentations while it is on two). Our requests go on an event queue of our own on GTK's
 //! Wayland connection (GTK's main loop reads the socket; `Feedback::update` takes our events).
 //! A suspended window (minimised or hidden; the compositor says so) is paced at `HIDDEN_HZ`, as
 //! the compositor would have stopped it. The feedback is kept for the benchmark
@@ -309,7 +310,13 @@ pub fn attach(window: &gtk::ApplicationWindow) {
         return;
     }
     window.connect_realize(|w| {
-        let Some(clock) = w.frame_clock() else { return };
+        let (Some(clock), Some(surface)) = (w.frame_clock(), w.surface()) else { return };
+        // The screens it is on. (GTK names one of them, not the fastest.)
+        let screens = Rc::new(RefCell::new(Vec::new()));
+        let on = screens.clone();
+        surface.connect_enter_monitor(move |_, m| on.borrow_mut().push(m.clone()));
+        let on = screens.clone();
+        surface.connect_leave_monitor(move |_, m| on.borrow_mut().retain(|o| o != m));
         let feedback = slot(w);
         // Ask before GSK commits the frame (in the paint phase). (Set up on the first frame: by
         // then the window has its Wayland surface.)
@@ -341,7 +348,8 @@ pub fn attach(window: &gtk::ApplicationWindow) {
             let Some(window) = weak.upgrade() else { return };
             let t = std::time::Instant::now();
             waiting.set(true);
-            pace(&window, &feedback, clock.frame_counter() as u64, began.get());
+            let fastest = screens.borrow().iter().map(|m: &gtk::gdk::Monitor| m.refresh_rate()).max();
+            pace(&window, fastest, &feedback, clock.frame_counter() as u64, began.get());
             waiting.set(false);
             LAST_WAIT.with(|w| w.set(t.elapsed()));
             began.set(glib::monotonic_time());
@@ -350,10 +358,10 @@ pub fn attach(window: &gtk::ApplicationWindow) {
 }
 
 /// Hold frame `frame`, which began at `start` (µs, monotonic) and has just painted, until the
-/// next one should begin (see the header).
-fn pace(window: &gtk::ApplicationWindow, slot: &Slot, frame: u64, start: i64) {
+/// next one should begin (see the header). `fastest`: the refresh rate (mHz) of the fastest screen it is on.
+fn pace(window: &gtk::ApplicationWindow, fastest: Option<i32>, slot: &Slot, frame: u64, start: i64) {
     let now = glib::monotonic_time();
-    let monitor_us = crate::window::refresh_hz(window).filter(|hz| *hz > 1.0).map(|hz| 1e6 / hz);
+    let monitor_us = fastest.filter(|mhz| *mhz > 1000).map(|mhz| 1e9 / mhz as f64);
     if window.is_suspended() {
         wait_for(slot, None, start + (1e6 / HIDDEN_HZ) as i64);
         return;

@@ -583,11 +583,11 @@ fn sounding(place: vec2<f32>) -> Seen {
     let blur = min(1.6 * off_ + hazy, 1.0) * clear_ * (1.0 - bare) * (1.0 - lines_.sharp * (1.0 - 0.6 * pull)) * min(share, 1.0);
     var colour = vec3<f32>(0.0);
     var inked = vec2<f32>(0.0);
-    // (Where the three colours do not come apart by anything to be seen they are worked out as one: this loop is most of the picture's cost.)
-    let shifts = max(length((airy_bend + slope * glassy) * 0.10 - prism + (1.0 - torn) * (out * apart + sideways)), max(2.0 * apart, length(glass.top.leans) * tune(K_GLASS_PRISM) * size));
-    let uneven = max(max(spread(struck.bass), spread(struck.voice)), max(max(spread(written), spread(shape_b)), max(spread(lines_.light), spread(line_))));
-    let whole = uneven < 0.003 && (printed || shifts < u.c.x);
-    for (var i = select(0, 1, whole); i < select(3, 2, whole); i++) {
+    // What red, green and blue each see here: the ground, how much of the two inks, the fluid's energy.
+    var grounds: array<vec3<f32>, 3>;
+    var inks: array<vec2<f32>, 3>;
+    var energies: array<vec3<f32>, 3>;
+    for (var i = 0; i < 3; i++) {
         let c = select(i, 1, printed); // (a dot is whole: its colours do not part)
         let part = f32(1 - c) * apart; // red ahead, blue behind
         var lab = textureSampleLevel(coarse_look, smoothly, small(looks + free * ((airy_bend + slope * glassy) * (1.0 + 0.10 * f32(1 - c)) - prism * f32(1 - c) + (1.0 - torn) * (out * part + sideways * f32(1 - c)))), 0.0).xyz;
@@ -627,13 +627,22 @@ fn sounding(place: vec2<f32>) -> Seen {
         // What gives light lifts what is dark a little, on a flat ground hardly.
         let glow = tune(K_COLOUR_GLOW) * (much.x + much.y) * (1.0 - light) * (1.0 - 0.8 * u.sound.hit.y);
         lab.x += (glow / (1.0 + 2.0 * glow) + 0.10 * hand.z * (1.0 - light)) * (1.0 - lab.x);
-        var seen = vec3<f32>(clamp(lab.x, 0.0, 0.985), lab.yz);
+        grounds[i] = vec3<f32>(clamp(lab.x, 0.0, 0.985), lab.yz);
+        inks[i] = ink;
+        energies[i] = gathered * energy(looks + free * (air_bend + glass.top.leans * (glassy - tune(K_GLASS_PRISM) * size * f32(1 - c))), (1.0 - dotted) * waves_);
+        inked = max(inked, ink);
+    }
+    // (Where they see the same, however far apart they look, the picture is worked out once for all three: what follows is most of its cost.)
+    let uneven = max(max(unlike(grounds), unlike(energies)), unlike(array<vec3<f32>, 3>(vec3<f32>(inks[0], 0.0), vec3<f32>(inks[1], 0.0), vec3<f32>(inks[2], 0.0))));
+    let whole = max(uneven, max(spread(shape_b), max(spread(lines_.light), spread(line_)))) < 0.001;
+    for (var i = select(0, 1, whole); i < select(3, 2, whole); i++) {
+        let ink = inks[i];
+        var seen = grounds[i];
         let plain = shaded(seen, shade);
         // (Plane by plane, from the deepest up.)
-        let held_e = gathered * energy(looks + free * (air_bend + glass.top.leans * (glassy - tune(K_GLASS_PRISM) * size * f32(1 - c))), (1.0 - dotted) * waves_);
         seen = plasma(seen, down, shown_, tune(K_FLUID_DARK));
         seen = glazed(seen, glass.deep, 0.6 * glass.sharp, below_, sky, lamp, outer, 0.75 * shown_);
-        seen = plasma(seen, held_e, shown_, 0.0);
+        seen = plasma(seen, energies[i], shown_, 0.0);
         seen = glazed(seen, glass.top, glass.sharp, below_, sky, lamp, outer, shown_);
         if posted > 0.003 {
             seen = mix(seen, paper, posted);
@@ -659,7 +668,6 @@ fn sounding(place: vec2<f32>) -> Seen {
         } else {
             colour[i] = shown[i];
         }
-        inked = max(inked, ink);
     }
     let view = i32(u.sound.figure.w); // (`stage::VIEWS`)
     if view > 0 {
@@ -678,6 +686,12 @@ fn inked_line(seen: vec3<f32>, ink: vec4<f32>) -> vec3<f32> {
 // How unlike its three colours are.
 fn spread(c: vec3<f32>) -> f32 {
     return max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
+}
+
+// How unlike green what red and blue see is, at most.
+fn unlike(v: array<vec3<f32>, 3>) -> f32 {
+    let off = max(abs(v[0] - v[1]), abs(v[2] - v[1]));
+    return max(off.x, max(off.y, off.z));
 }
 
 fn hits_light(h: Hits) -> f32 {

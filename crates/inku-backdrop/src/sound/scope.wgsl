@@ -91,10 +91,10 @@ fn echoes(at_: vec2<f32>, turn: f32, round: f32) -> Echoes {
     var within = mix(point_of(2, i), point_of(2, i + 1), fract(x));
     for (var k = 1; k < 13; k++) {
         let e = u.sound.echoes[k];
-        let r = mix(point_of(2 + k, i), point_of(2 + k, i + 1), fract(x));
         if e.x < 0.003 {
             continue;
         }
+        let r = mix(point_of(2 + k, i), point_of(2 + k, i + 1), fract(x));
         let far = smoothstep(0.05, 0.60, r);
         if abs(here - r) < 0.07 {
             let d = swung(2 + k, at_.x, x, 6.2831853 * round / 512.0, size) / at_.y;
@@ -139,6 +139,9 @@ fn groove_at(ago: f32) -> vec2<f32> {
 // The spiral: a needle goes round the canvas and writes the bass as a groove, which moves out
 // turn by turn: a kick is a burst of waves in it, a held note an even ripple, silence a still line.
 fn spiral(away: f32, turn: f32, round: f32) -> vec3<f32> {
+    if u.sound.scope.w <= 0.0 {
+        return vec3<f32>(0.0);
+    }
     let size = u.sound.middle.z;
     let a_turn = u.sound.turn.y; // (samples)
     let pitch = u.sound.scope.z * size;
