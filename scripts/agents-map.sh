@@ -151,7 +151,8 @@ fail=0
 [ -z "$nohead" ] || { echo "no //! header (what the file is for): $nohead"; fail=1; }
 hand=$(sed '/<!-- map:start -->/q' AGENTS.md)
 max=12000 # (every session reads it whole: a new rule takes the place of old words)
-[ "${#hand}" -le $max ] || { echo "AGENTS.md: the hand-written part is ${#hand} characters, at most $max: merge, shorten or delete lines"; fail=1; }
+size=$(printf %s "$hand" | wc -c) # (bytes: characters are counted by the locales a machine has)
+[ "$size" -le $max ] || { echo "AGENTS.md: the hand-written part is $size bytes, at most $max: merge, shorten or delete lines"; fail=1; }
 # runtime flags: string literals in crates/, minus the benchmark's own (`scripts/bench.sh -h`)
 for v in $(grep -rhE '"INKU_[A-Z0-9_]+"' crates --include=*.rs --exclude-dir=bench --exclude=build.rs | sed 's/env!("[A-Z_]*")//g' |
   grep -oE '"INKU_[A-Z0-9_]+"' | tr -d '"' | grep -v '^INKU_BENCH' | sort -u); do

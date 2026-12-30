@@ -14,7 +14,7 @@ Read by every session, so each line must change what an agent does. No history, 
 ## Working here
 - Git: work on `main`; branch only if the user asks. Nix builds see only tracked files: `git add` new ones.
 - Find files: the map below names the crates, `scripts/agents-map.sh files <crate..>` their files with size and purpose. Open only what the task needs; over ~800 lines, `grep -n "fn name"` and read a range.
-- Every source file starts with a `//!` header saying what it is for: read it before editing, update it when that changes.
+- Every source file starts with a `//!` header saying what it is for: read it before editing, keep it true.
 - Never loop: do not run what cannot change your next step. Same code, same result. After two fixes that failed the same way, find the cause (log, picture, smaller test) or tell the user. Never sleep or poll: the scripts end by themselves.
 - Spare the SSD: finish the edits, then build (~1 GB written after an edit in a low crate). Throwaway files go to memory (tests: `std::env::temp_dir()`, scripts: `in_ram`).
 - Improve this file: when a line is wrong, or something lasting would have saved you real time, rewrite the line it belongs to rather than add one. `scripts/agents-map.sh` writes the map, and as the pre-commit hook checks it.
@@ -33,7 +33,7 @@ Read by every session, so each line must change what an agent does. No history, 
 - Crates are a one-way graph: a lower one never uses a higher one. New code goes in the lowest crate that has what it needs. Make an item `pub` only when another crate needs it; test helpers for other crates go behind a `testing` feature.
 - Old formats and settings are dropped, not carried along. One worth reading a while longer goes in a crate of its own, `inku-legacy`: it turns the old form into today's before anything else sees it, and is called behind a cargo feature in one place, so that deleting the crate and that call removes it all. Never a branch for old data in other code. Drawings are the exception to dropping: one that opened before must still open.
 - GPU only: new features get no CPU twin. Without a device strokes draw nothing and effects leave the layer as it was. Two exceptions, compared by tests: `inku_mip::cpu` (reference of the mip filters) and `EffectKind::run_cpu` (what the GPU does not do, plus ordered dither and angled pixel sort).
-- GPU submits go through `GpuContext::submit(label, …)` / `submit_with`, never `queue.submit`: the flight recorder names what hung.
+- GPU submits go through `GpuContext::submit(label, ..)` / `submit_with`, never `queue.submit`: the flight recorder names what hung.
 - New GPU path or background work: add an `inku_diag::flags` switch that turns it off (Settings > Debug switches). Three releases later without a fault in it, the switch goes, and what only its off side used.
 - WGSL and CSS live in files beside the module that loads them, via `include_str!`. WGSL fragments are concatenated: end each with a newline.
 - Settings: one `Setting` / `switches!` line each in `crates/inku-settings/src/lib.rs`.
