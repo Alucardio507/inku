@@ -84,6 +84,12 @@ impl InkCanvas {
         did
     }
 
+    /// The steps the drawing can undo and redo, and whether some are still being packed.
+    pub fn bench_steps(&self) -> ((usize, usize), bool) {
+        let st = self.state_ref();
+        (st.doc.history_steps(), st.doc.is_packing())
+    }
+
     /// The zoom that fits the canvas in the window (what `bench_view`'s zoom is relative to).
     pub fn bench_fit(&self) -> f64 {
         let st = self.state_ref();

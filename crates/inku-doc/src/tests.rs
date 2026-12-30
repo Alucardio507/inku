@@ -720,6 +720,14 @@ fn whole_tiles_blanked_and_filled_share_pixels_and_stay_apart() {
     d.fill_rect(IRect { x0: 300, y0: 300, x1: 301, y1: 301 }, 0xff00_00ff);
     assert!(d.end_stroke());
     assert_eq!((d.pixel_at(300, 300), d.pixel_at(556, 300), d.pixel_at(44, 44)), (0xff00_00ff, INK, INK));
+    // A step over them costs the history nothing, and it holds no pixels that it does not count:
+    // only the tile with the dot has any of its own.
+    assert!(d.recolor((255, 0, 0)));
+    let step = d.undo.back().unwrap();
+    let with_pixels = step.patches.iter().filter(|p| !matches!(p.data, None | Some(PatchPixels::One(_)))).count();
+    assert_eq!((step.bytes, with_pixels), ((TILE * TILE * 4) as usize, 1));
+    assert!(d.undo());
+    assert_eq!((d.pixel_at(300, 300), d.pixel_at(556, 300)), (0xff00_00ff, INK));
     while d.undo() && d.flatten_rgb() != drawn {}
     assert_eq!(d.flatten_rgb(), drawn);
 }
@@ -1222,6 +1230,43 @@ fn undo_steps_are_packed_and_unpack_exactly() {
     assert!(doc.read_pixels().2.iter().all(|&p| p == 0));
     assert!(doc.redo() && doc.redo());
     assert_eq!(doc.read_pixels(), after);
+}
+
+/// A step over the whole of a layer that is more than the history may take as it is, but not once
+/// it is packed: the steps before it stay, also when the next one follows before that is done.
+#[test]
+fn a_step_over_a_whole_huge_layer_keeps_the_steps_before_it() {
+    let (w, h) = (32 * TILE, 33 * TILE);
+    const { assert!((32 * 33 * TILE * TILE * 4) as usize > MAX_UNDO_BYTES) };
+    let mut doc = Doc::new(w, h);
+    let dot = |doc: &mut Doc, at: i32| {
+        doc.begin_stroke();
+        doc.fill_rect(IRect { x0: at, y0: at, x1: at + 9, y1: at + 9 }, INK);
+        assert!(doc.end_stroke());
+    };
+    doc.begin_stroke();
+    for y in 0..h {
+        let row: Vec<u32> = (0..w).map(|x| inku_core::pixel::pixel((x / 7) as u8, (y / 5) as u8, 90, 255)).collect();
+        doc.write_row(y, 0, &row);
+    }
+    assert!(doc.end_stroke());
+    dot(&mut doc, 100);
+    dot(&mut doc, 200);
+    let before = doc.pixel_at(205, 205);
+    assert!(doc.recolor((255, 0, 0)));
+    dot(&mut doc, 300); // (at once: the recolouring is not packed yet)
+    assert_eq!(doc.undo.len(), 5);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while doc.packing.load(AtomicOrdering::Relaxed) > 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    dot(&mut doc, 400);
+    assert_eq!(doc.undo.len(), 6);
+    assert!(doc.undo_bytes < MAX_UNDO_BYTES / 4, "packed: {}", doc.undo_bytes);
+    assert!(doc.undo() && doc.undo() && doc.undo());
+    assert_eq!(doc.pixel_at(205, 205), before);
+    assert!(doc.undo() && doc.undo() && doc.undo() && !doc.undo());
+    assert!(!doc.history_trimmed());
 }
 
 /// Which pictures changed since `before` (their revisions, then their tiles' own).

@@ -35,8 +35,7 @@ pub(super) fn diff_patch(d: &Diff) -> Option<Patch> {
             if before.as_slice() == d.pix {
                 return None;
             }
-            let blank = before.iter().all(|&p| p == 0);
-            Some(Patch { tile: d.idx, r, data: (!blank).then(|| PatchPixels::Raw(before.clone())) })
+            Some(Patch { tile: d.idx, r, data: PatchPixels::of_tile(before.clone()) })
         }
         Backup::Copy(before) => {
             let mut data = Vec::with_capacity(w * h);
@@ -68,14 +67,11 @@ pub(super) fn swap_tile(pix: &mut Arc<Vec<u32>>, p: &mut Patch) {
     p.unpack();
     let mut data = match p.data.take() {
         Some(PatchPixels::Raw(data)) => data,
-        Some(PatchPixels::Packed(_)) => unreachable!("unpacked above"),
+        Some(_) => unreachable!("unpacked above"),
         None => Arc::new(vec![0; (TILE * TILE) as usize]),
     };
     std::mem::swap(pix, &mut data);
-    // What was swapped out is blank: store nothing.
-    if data.iter().any(|&v| v != 0) {
-        p.data = Some(PatchPixels::Raw(data));
-    }
+    p.data = PatchPixels::of_tile(data);
 }
 
 /// Exchange a patch with the pixels it covers in one tile buffer (undo <-> redo).
@@ -85,7 +81,7 @@ pub(super) fn swap_patch(pix: &mut [u32], p: &mut Patch) {
     p.unpack();
     let mut data = match p.data.take() {
         Some(PatchPixels::Raw(data)) => Arc::unwrap_or_clone(data),
-        Some(PatchPixels::Packed(_)) => unreachable!("unpacked above"),
+        Some(_) => unreachable!("unpacked above"),
         // The patch is blank: what is there now goes into it, blank pixels into the tile.
         None => vec![0; w * h],
     };
@@ -105,6 +101,20 @@ pub(super) enum PatchPixels {
     /// Shared with the packing job while it runs.
     Raw(Arc<Vec<u32>>),
     Packed(Box<[u8]>),
+    /// A whole tile of one colour.
+    One(u32),
+}
+
+impl PatchPixels {
+    /// A whole tile's pixels as undo data, not copied (None: blank). Of one colour only that is
+    /// kept: the history would be the last to hold `tile::shared_uniform`'s allocation of it.
+    pub(super) fn of_tile(pix: Arc<Vec<u32>>) -> Option<PatchPixels> {
+        let colour = pix[0];
+        if pix.iter().any(|&p| p != colour) {
+            return Some(PatchPixels::Raw(pix));
+        }
+        (colour != 0).then_some(PatchPixels::One(colour))
+    }
 }
 
 /// A packed patch's pixels come back as compressed (level 1: the fastest that still finds
@@ -118,15 +128,17 @@ impl Patch {
     /// The bytes its pixels take now.
     pub(super) fn bytes(&self) -> usize {
         match &self.data {
-            None => 0,
+            None | Some(PatchPixels::One(_)) => 0,
             Some(PatchPixels::Raw(d)) => d.len() * 4,
             Some(PatchPixels::Packed(b)) => b.len(),
         }
     }
 
-    /// Its pixels as they were taken (no-op unless packed).
+    /// Its pixels as they were taken, if it has any: `Raw`.
     pub(super) fn unpack(&mut self) {
-        if let Some(PatchPixels::Packed(bytes)) = &self.data {
+        if let Some(PatchPixels::One(colour)) = self.data {
+            self.data = Some(PatchPixels::Raw(tile::shared_uniform(colour)));
+        } else if let Some(PatchPixels::Packed(bytes)) = &self.data {
             let n = ((self.r.x1 - self.r.x0) * (self.r.y1 - self.r.y0)) as usize;
             let mut px = vec![0u32; n];
             // SAFETY: u32 -> u8 never violates alignment or validity; length is scaled by 4.
@@ -329,8 +341,12 @@ impl Doc {
     }
 
     /// Appends a history entry (a new action invalidates the redo branch) and trims the oldest
-    /// ones if the history got too long or too big.
+    /// ones if the history got too long or too big. What is still being packed does not count yet,
+    /// nor does this entry, which is kept anyway: a whole huge layer recoloured is more than the
+    /// budget for a second, and cost every step before it.
     pub(super) fn push_entry(&mut self, id: u64, patches: Vec<Patch>, sel: Option<Box<Selection>>) {
+        // (Read before what is packed is taken in: too much at worst, never too little.)
+        let packing = self.packing.load(AtomicOrdering::Relaxed);
         self.take_packed();
         self.take_uniform();
         let bytes: usize = patches.iter().map(Patch::bytes).sum::<usize>()
@@ -351,7 +367,7 @@ impl Doc {
         self.undo_bytes += bytes;
         self.pack_patches(id);
         while self.undo.len() > MAX_UNDO_STEPS
-            || (self.undo_bytes > MAX_UNDO_BYTES && self.undo.len() > 1)
+            || (self.undo_bytes > MAX_UNDO_BYTES + bytes + packing && self.undo.len() > 1)
         {
             if let Some(old) = self.undo.pop_front() {
                 self.undo_bytes -= old.bytes;
@@ -537,14 +553,16 @@ impl Doc {
         if raw.is_empty() {
             return;
         }
-        let queue = self.packed.clone();
+        let (queue, packing) = (self.packed.clone(), self.packing.clone());
+        packing.fetch_add(raw.iter().map(|(_, px)| px.len() * 4).sum(), AtomicOrdering::Relaxed);
         inku_core::compute::spawn_background(move || {
             for (tile, px) in raw {
                 let bytes = as_bytes(&px);
-                let Ok(packed) = zstd::bulk::compress(bytes, PACK_LEVEL) else { continue };
-                if packed.len() <= bytes.len() - bytes.len() / PACK_MIN_SAVING {
+                let size = bytes.len();
+                if let Ok(packed) = zstd::bulk::compress(bytes, PACK_LEVEL) && packed.len() <= size - size / PACK_MIN_SAVING {
                     queue.lock().unwrap_or_else(|e| e.into_inner()).push((id, tile, px, packed.into_boxed_slice()));
                 }
+                packing.fetch_sub(size, AtomicOrdering::Relaxed);
             }
         });
     }

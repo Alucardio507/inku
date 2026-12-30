@@ -48,7 +48,7 @@ Read by every session, so each line must change what an agent does. No history, 
 - A real window in a test: `inku_hands::stage` (out of sight, real input). The app: `crates/inku/src/app/trial.rs`. References window: a new feature gets a step in `crates/inku-refs/src/trial.rs`, whose header has the commands and flags (`INKU_REFS_TRIAL`, `INKU_REFS_SPEED`).
 - After an intended pixel change, re-record. Brushes: `INKU_GOLDEN_PNG=dir` writes the pictures to review, then `INKU_BLESS=1 cargo test -p inku-brush golden`. Effects: `INKU_BLESS=1 cargo test -p inku-fx golden`.
 - Performance of what reaches the screen (living background, pacing, images for GTK; the bench presents no frame): `scripts/dev.sh pace` on KDE's KWin. Keep a copy of `target/debug/inku`, then `pace bin:old bin:target/debug/inku`, full size (a small window hides stalls), for pacing also `hz:240,75 at:1700 size:1600x1000`.
-- Performance of the canvas's own work: `scripts/bench.sh -b HEAD [scenarios]` gives a verdict against HEAD (`-l` lists scenarios, `-B 'K=V'` compares a flag, `-h` the rest). Never pass `-D` or `-w` unless asked. Grep its output, never cat; `report.txt` has the slowest frames by part (`inku_diag::part("..")`). More: `head -80 crates/inku/src/bench/mod.rs`.
+- Performance of the canvas's own work: `scripts/bench.sh -b HEAD [scenarios]` gives a verdict (`-l` lists scenarios, `-B 'K=V'` compares a flag, `-h` the rest). Never pass `-D` or `-w` unless asked. Grep it, never cat; `report.txt` has the slowest frames by part (`inku_diag::part("..")`). More: `head -80 crates/inku/src/bench/mod.rs`.
 - The living background's shaders: `scripts/dev.sh shader [REV] [only=Letters]` compares cost and colours (a clock is up to 30% off).
 - What is heard, or which effects come: run `INKU_SOUND_SHOW="/dev/null tour 2b2d42,ef476f 560x380 0 report"` on the ignored `sound_show` test of `inku-backdrop` before and after, and the ignored `real_songs` tests with `INKU_SONGS=dir` (see `inku_audio::testing::each_real`). Never put songs in the repo.
 
@@ -66,13 +66,13 @@ Read by every session, so each line must change what an agent does. No history, 
 
 ## Flags
 Off with `=0`:
-- `INKU_GPU_CANVAS` the GPU compositor; `INKU_GPU_FENCE` the dmabuf fence (both reach fallbacks some machines need); `INKU_PERF` frame timing
-- `INKU_BACKDROP_LENS` the background's trails, glow and depth of field; `INKU_BACKDROP_FLUID` its fluid
+- `INKU_GPU_CANVAS` the GPU compositor; `INKU_GPU_FENCE` the dmabuf fence (fallbacks some machines need); `INKU_PERF` frame timing
+- `INKU_BACKDROP_LENS` the background's trails, glow, depth of field; `INKU_BACKDROP_FLUID` its fluid; `INKU_GIVE_BACK` freed memory returned in a pause
 
 To look or provoke:
 - `INKU_SHOW=pen:tip` opens the brush editor (tool:page), `settings:debug` Settings, `effects` the effect menu
-- `INKU_GPU_LOSE=secs` destroys the GPU device then
-- `INKU_SOUND=demo` moves the background to a made-up beat; `INKU_SOUND_TRACE=file.tsv` writes what is heard and how old it is when drawn
+- `INKU_GPU_LOSE=secs` destroys the device then
+- `INKU_SOUND=demo` moves the background to a made-up beat; `INKU_SOUND_TRACE=file.tsv` writes what is heard and its age when drawn
 
 In tests: `INKU_TEST_STRICT=1` a skipped test fails; on ignored tests, `INKU_FX_GALLERY=dir` draws the effects, `INKU_SHOWCASE=out.png` the wet brushes, `INKU_SOUND_SHOW=out.rgb` a video of the background, `INKU_SOUND_NODE=name` picks the PipeWire output to hear, `INKU_SCORES=out.tsv` writes how well each effect suits a song.
 

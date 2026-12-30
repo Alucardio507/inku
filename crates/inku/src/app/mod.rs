@@ -37,6 +37,9 @@ pub(crate) use inku_ui::window::refresh_hz;
 /// No input for this long and the clock stops: thinking counts, walking away does not.
 const IDLE_AFTER: Duration = Duration::from_secs(60);
 
+/// No input for this long is a pause: time for what would be in the way of drawing.
+const PAUSE_AFTER: Duration = Duration::from_secs(5);
+
 struct App {
     window: gtk::ApplicationWindow,
     canvas: InkCanvas,
@@ -57,6 +60,8 @@ struct App {
     spent_secs: Cell<u64>,
     /// When the user last did anything in the window (the clock only runs while they do).
     last_activity: Cell<Instant>,
+    /// Whether what a pause is good for was done in this one (none before the first input).
+    pause_used: Cell<bool>,
     /// User preference for adding the app version to the title.
     show_version_in_title: Cell<bool>,
     /// The in-window title as last set: it is only set again when it really changes.
@@ -285,6 +290,7 @@ fn build_app(gtk_app: &gtk::Application) -> Rc<App> {
         dock,
         spent_secs: Cell::new(0),
         last_activity: Cell::new(Instant::now()),
+        pause_used: Cell::new(true),
         show_version_in_title: Cell::new(settings::show_version_in_title()),
         last_title: RefCell::new(String::new()),
         title_label,
@@ -394,6 +400,7 @@ fn count_time_spent(app: &Rc<App>) {
                 ),
             ) {
                 app.last_activity.set(Instant::now());
+                app.pause_used.set(false);
             }
             glib::Propagation::Proceed
         });
@@ -407,6 +414,10 @@ fn count_time_spent(app: &Rc<App>) {
                 app.spent_secs.set(app.spent_secs.get() + 1);
             }
             app.canvas.relieve_memory();
+            // (A huge layer recoloured a few times leaves gigabytes freed that the heap keeps.)
+            if app.last_activity.get().elapsed() >= PAUSE_AFTER && !app.pause_used.replace(true) && inku_diag::flags::GIVE_BACK.on() {
+                inku_core::compute::spawn_background(inku_diag::perf::trim_memory);
+            }
             app.update_title(); // only sets the title if something in it changed
             if !log::has_fact("display") {
                 log_display(&app.window);

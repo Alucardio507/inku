@@ -29,6 +29,8 @@ pub(super) struct Short {
     last_low: Option<Instant>,
     /// When `relieve_memory` last looked.
     measured_at: Option<Instant>,
+    /// The last look gave empty pages back: the card's figure the next one gets can be from before.
+    gave_empty: bool,
 }
 
 impl Short {
@@ -39,6 +41,13 @@ impl Short {
     /// What a cache that usually keeps `bytes` may keep now.
     pub(super) fn budget(&self, bytes: usize) -> usize {
         if self.is_short() { bytes / SHORT_SHARE } else { bytes }
+    }
+
+    /// The card's figure, if it can tell that memory gets short: not after empty pages went (see
+    /// `gave_empty`). Once it is short the figure counts all the same: without one that would end.
+    fn judged(&mut self, vram: Option<(u64, u64)>) -> Option<(u64, u64)> {
+        let old = std::mem::take(&mut self.gave_empty);
+        vram.filter(|_| !old || self.is_short())
     }
 
     /// Follow the figures read at `now` (see `is_low`).
@@ -79,6 +88,15 @@ impl TileTextureCache {
         if !(ahead.sources.is_empty() && ahead.tiles.is_empty() && self.previews.is_empty()) {
             return false;
         }
+        let vram = self.short.judged(vram);
+        // Atlas pages nothing is in any more go first, before it is short: that costs nothing shown.
+        // (A drawing that no longer fits leaves gigabytes of them, and all it had was given back.)
+        let empty = if is_low(vram, None, true) { self.gpu.as_mut().map_or(0, |gpu| gpu.release_empty_pages()) } else { 0 };
+        self.short.gave_empty = empty > 0;
+        if empty > 0 {
+            inku_diag::log::info(format!("video memory gets short: gave back {} nothing was in", inku_diag::perf::format_bytes(empty)));
+        }
+        let vram = vram.map(|(free, total)| (free + empty, total));
         let (was_short, was_resident) = (self.short.is_short(), self.residency.on);
         self.short.follow(vram, ram, Instant::now());
         self.update_residency(stack, self.smooth);
@@ -149,5 +167,12 @@ mod tests {
         assert!(short.is_short(), "the machine's memory counts too");
         assert!(!is_low(Some((GIB / 4, 2 * GIB)), None, false), "a small card is measured by its size");
         assert!(!is_low(None, None, true), "unknown: never short");
+        // The look after one that gave empty pages back, long after the last (a transform was held).
+        (short.gave_empty, short.last_low) = (true, Some(at(80)));
+        let figure = short.judged(card(GIB / 2));
+        short.follow(figure, None, at(200));
+        assert!(short.is_short(), "an old figure does not end it");
+        (short.gave_empty, short.last_low) = (true, None);
+        assert!(short.judged(card(GIB / 2)).is_none() && short.judged(card(GIB / 2)).is_some(), "nor start it, that once");
     }
 }

@@ -264,24 +264,18 @@ static FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::ne
 static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The scenario running now, for the watchdog's message.
 static CURRENT: std::sync::Mutex<&'static str> = std::sync::Mutex::new("(starting)");
-/// Milliseconds since `EPOCH` of the last frame tick and of the main loop's last heartbeat: the
-/// watchdog tells "no frames while the app sits idle" (the compositor is not drawing the
-/// window) from "the main thread is busy" (a big setup, a slow save).
-static LAST_TICK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static HEARTBEAT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Milliseconds uncapped runs spent waiting for effect previews: not charged to the timeout
-/// (it is the effects' time, not the frame loop's; a CPU blur of 4096 px takes 0.1 s, and
+/// Beats of the main loop (one every `BEAT`) since the last frame tick. A main thread that is busy
+/// (a 16k drawing prepared, a slow save) gives none, so only an app that waits runs out of them.
+static BEATS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+const BEAT: std::time::Duration = std::time::Duration::from_millis(200);
+/// This many beats without a frame (5 s): none will ever come.
+const NO_FRAMES_BEATS: u32 = 25;
+/// Milliseconds uncapped runs waited for work in the background, mostly effect previews: not
+/// charged to the timeout (it is the effects' time, not the frame loop's; a CPU blur of 4096 px takes 0.1 s, and
 /// an effect scenario waits for one preview per frame). Each wait has its own limit instead.
-static EFFECT_WAIT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WAITED_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// One effect preview not finished after this long: the effect hung.
 const EFFECT_HANG: std::time::Duration = std::time::Duration::from_secs(120);
-static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-/// No frame for this long while the main loop is idle: nothing will ever come.
-const NO_FRAMES_S: f64 = 5.0;
-
-fn now_ms() -> u64 {
-    EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
-}
 
 /// Whether this run paces its own frames (capped or uncapped): the display's pacing stays
 /// GTK's (`inku_ui::pacing`).
@@ -333,32 +327,27 @@ fn watchdog(scenarios: &[&'static Scenario]) {
         Some(s) => s,
         None => scenarios.iter().map(|s| estimate_s(s)).sum::<f64>() * 2.0 + 60.0,
     };
-    LAST_TICK_MS.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
-    HEARTBEAT_MS.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
-    glib::timeout_add_local(std::time::Duration::from_millis(200), || {
-        HEARTBEAT_MS.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
+    glib::timeout_add_local(BEAT, || {
+        if BEATS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= NO_FRAMES_BEATS && !DONE.load(std::sync::atomic::Ordering::Relaxed) {
+            let current = *CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+            eprintln!(
+                "inku bench: NO FRAMES for {:.0} s in scenario {current} while the app was idle: the compositor is not drawing the window. \
+                 The screens are off (DPMS; on KDE wake them with `kscreen-doctor --dpms on`), locked, or the window is minimised / on a hidden desktop. Results so far: {}",
+                (BEAT * NO_FRAMES_BEATS).as_secs_f64(),
+                tsv_path().display()
+            );
+            std::process::exit(4);
+        }
         glib::ControlFlow::Continue
     });
     std::thread::spawn(move || {
         let start = std::time::Instant::now();
-        let charged = || start.elapsed().as_secs_f64() - EFFECT_WAIT_MS.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0;
+        let charged = || start.elapsed().as_secs_f64() - WAITED_MS.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0;
         while charged() < limit {
             if DONE.load(std::sync::atomic::Ordering::Relaxed) {
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(250));
-            let now = now_ms();
-            let idle = now.saturating_sub(HEARTBEAT_MS.load(std::sync::atomic::Ordering::Relaxed)) < 1000;
-            let frameless = now.saturating_sub(LAST_TICK_MS.load(std::sync::atomic::Ordering::Relaxed)) as f64 / 1000.0;
-            if idle && frameless > NO_FRAMES_S {
-                let current = *CURRENT.lock().unwrap_or_else(|e| e.into_inner());
-                eprintln!(
-                    "inku bench: NO FRAMES for {frameless:.0} s in scenario {current} while the app was idle: the compositor is not drawing the window. \
-                     The screens are off (DPMS; on KDE wake them with `kscreen-doctor --dpms on`), locked, or the window is minimised / on a hidden desktop. Results so far: {}",
-                    tsv_path().display()
-                );
-                std::process::exit(4);
-            }
         }
         let current = *CURRENT.lock().unwrap_or_else(|e| e.into_inner());
         eprintln!(
@@ -578,7 +567,7 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
         // Update side: the scripted input, once per frame.
         let (app2, window2) = (app.clone(), window.clone());
         canvas.add_tick_callback(move |canvas, clock| {
-            LAST_TICK_MS.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
+            BEATS.store(0, std::sync::atomic::Ordering::Relaxed);
             let now = inku_ui::pacing::frame_time(clock);
             let mut r = run.borrow_mut();
             let Some(sc) = r.scenario() else { return glib::ControlFlow::Break };
@@ -614,8 +603,16 @@ pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &I
                             }
                             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
                         };
-                        EFFECT_WAIT_MS.fetch_add(waited.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+                        WAITED_MS.fetch_add(waited.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
                     }
+                    // A stroke's end and undo steps being packed too, untimed: how many steps are kept
+                    // depends on it, and with that how far back the monkey gets. (Paced runs show
+                    // drawing while it goes on.)
+                    let waited = std::time::Instant::now();
+                    while matches!(sc.action, Action::Monkey(_)) && canvas.bench_steps().1 {
+                        std::thread::sleep(std::time::Duration::from_micros(200));
+                    }
+                    WAITED_MS.fetch_add(waited.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
                     r.samples.parts();
                     let a = std::time::Instant::now();
                     r.step(canvas, sc, t);

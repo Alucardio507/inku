@@ -173,6 +173,11 @@ pub fn dist(values: &[f32]) -> Option<Dist> {
     })
 }
 
+/// The metric that stands for all a scenario did (a hash). Runs with another one did other work,
+/// and their times compare little: undo that went one step further back in some runs looked like a
+/// quarter fewer frames a second.
+pub const WORK: &str = "work";
+
 /// Which way a metric is good.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Better {
@@ -490,6 +495,12 @@ pub fn report(base: Option<&Side>, new: &Side, lines: &[Line], max_lines: usize)
             if bv != nv {
                 warnings.push(format!("sides differ in {what}: base {bv:?}, new {nv:?}"));
             }
+        }
+    }
+    for scenario in new.scenarios() {
+        let work: Vec<f64> = base.into_iter().chain(Some(new)).flat_map(|side| side.values(&scenario, WORK)).collect();
+        if work.iter().any(|w| *w != work[0]) {
+            warnings.push(format!("{scenario}: its runs did not all do the same work (`{WORK}` in compare.tsv): times that differ say little about speed"));
         }
     }
     for side in base.into_iter().chain(Some(new)) {
@@ -949,6 +960,15 @@ mod tests {
         assert!(short.contains("1 WORSE"), "{short}");
         assert!(short.contains("only in base: old"), "{short}");
         assert_eq!(full.lines().count(), 2);
+    }
+
+    #[test]
+    fn different_work_is_said() {
+        let side = |drawings: &[f64]| Side { path: PathBuf::from("x"), files: drawings.iter().map(|&d| res(&[("monkey", 1, WORK, d)])).collect() };
+        let said = |base: &[f64], new: &[f64]| report(Some(&side(base)), &side(new), &[], 10).0.contains("the same work");
+        assert!(said(&[1.0, 1.0], &[2.0, 2.0]) && said(&[1.0, 1.0], &[1.0, 2.0]));
+        assert!(!said(&[1.0, 1.0], &[1.0, 1.0]));
+        assert!(!said(&[], &[1.0]), "a base from before this was recorded");
     }
 
     #[test]

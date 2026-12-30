@@ -240,7 +240,10 @@ impl Drop for DrawTimer {
 /// buffers, but glibc keeps freed blocks in its arenas (one per worker thread too, and the
 /// parallel code allocates from several threads), so the process size would stay at its peak.
 /// `malloc_trim` returns every free page of every arena. No-op where it does not exist.
+/// (Measured with 6 GB of freed tiles: 0.2 s, others who allocate meanwhile wait 0.1 ms, and
+/// filling as much again takes a twelfth longer; 2 ms with nothing to give.)
 pub fn trim_memory() {
+    let held = rss_bytes();
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         // Edition 2024: foreign blocks are `unsafe extern`.
@@ -251,6 +254,10 @@ pub fn trim_memory() {
         unsafe {
             malloc_trim(0);
         }
+    }
+    let gone = held.zip(rss_bytes()).map_or(0, |(before, now)| before.saturating_sub(now));
+    if gone >= 64 << 20 {
+        crate::log::note(format!("handed {} of freed memory back to the system", format_bytes(gone)));
     }
 }
 
@@ -641,6 +648,20 @@ mod tests {
         // (Counted in 1/100 s; other tests work beside this one: at least that long.)
         assert!(after.all.unwrap() - all >= Duration::from_millis(100), "{before:?} {after:?}");
         assert!(after.at - before.at >= Duration::from_millis(120) && after.ram > Some(1 << 20));
+    }
+
+    /// Freed tiles with small blocks left between them stay with the process until it is trimmed.
+    #[test]
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn freed_memory_goes_back_to_the_system() {
+        tune_heap();
+        let (tiles, between): (Vec<_>, Vec<_>) = (0..1024).map(|_| (vec![1u8; 256 << 10], vec![1u8; 700])).unzip();
+        drop(tiles);
+        let held = rss_bytes().unwrap();
+        trim_memory();
+        let left = rss_bytes().unwrap();
+        assert!(left + (200 << 20) < held, "{held} bytes, then {left}");
+        drop(between);
     }
 
     #[test]

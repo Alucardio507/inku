@@ -243,35 +243,33 @@ impl InkCanvas {
     /// Invert a layer's colours, or every picked layer's if it is picked.
     pub fn invert_layer(&self, index: usize) {
         inku_diag::actions::did("invert a layer");
-        let targets = self.state_ref().doc.targets(index);
-        if targets.iter().any(|&i| self.refuse_hidden(i)) {
-            return;
-        }
-        if self.state().doc.invert_layers(&targets) {
-            self.queue_draw();
-            self.notify_changed();
-            self.notify_tool_changed();
-        }
+        self.change_pixels(index, |doc, targets, _| doc.invert_layers(targets));
     }
 
     /// Paint the whole layer in the current colour, each pixel keeping its own opacity.
     /// (Every picked layer if it is picked.)
     pub fn recolor_layer(&self, index: usize) {
         inku_diag::actions::did("recolour a layer");
+        self.change_pixels(index, |doc, targets, colour| doc.recolor_layers(targets, colour));
+    }
+
+    /// A change of all pixels of a layer, or of every picked layer if it is picked (`change`, given
+    /// these and the current colour: whether anything did). Not under a stroke.
+    fn change_pixels(&self, index: usize, change: impl FnOnce(&mut inku_doc::LayerStack, &[usize], (u8, u8, u8)) -> bool) {
         let targets = self.state_ref().doc.targets(index);
         if targets.iter().any(|&i| self.refuse_hidden(i)) {
             return;
         }
-        let changed = {
+        {
             let mut st = self.state();
-            let rgb = st.color;
-            st.doc.recolor_layers(&targets, rgb)
-        };
-        if changed {
-            self.queue_draw();
-            self.notify_changed();
-            self.notify_tool_changed();
+            let colour = st.color;
+            if st.mode != Mode::Idle || !change(&mut st.doc, &targets, colour) {
+                return;
+            }
         }
+        self.queue_draw();
+        self.notify_changed();
+        self.notify_tool_changed();
     }
 
     /// Name of the selected layer, if there is one (for the title bar).

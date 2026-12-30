@@ -148,6 +148,8 @@ pub struct Doc {
     run_buf: Vec<(i32, i32)>,
     /// Patches packed in the background, waiting to be taken in (see `Doc::pack_patches`).
     packed: PackedQueue,
+    /// Bytes of pixels handed over for that and not worked through yet.
+    packing: Arc<std::sync::atomic::AtomicUsize>,
     /// One-colour tiles found in the background, waiting to be shared (see `take_uniform`).
     uniform: UniformQueue,
 }
@@ -178,6 +180,7 @@ impl Doc {
             logged: 0,
             run_buf: Vec::new(),
             packed: PackedQueue::default(),
+            packing: Arc::default(),
             uniform: UniformQueue::default(),
         }
     }

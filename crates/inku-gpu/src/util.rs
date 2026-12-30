@@ -148,22 +148,26 @@ pub fn read_buffer(context: &crate::GpuContext, buffer: &wgpu::Buffer) -> Option
 /// Bytes a core writes at a time for the GPU. (Fewer than four such shares are written by one core:
 /// waking the others for a few costs the frame more than it saves.)
 const FILL_SHARE: usize = 4 << 20;
+/// Cores that write at once: more of them mostly wait for the memory (measured per tile sent: 8 were
+/// 3 % faster than 4 for an eighth more of the processor's time, 1 took 1.6 times as long).
+const FILL_WRITERS: u64 = 4;
 
 /// Write into `buffer` from `offset` on, before the next submit: `parts` lie one after the other,
 /// each with its length in bytes, and `fill` writes one (all of it: what was there is undefined).
-/// On all cores when it is much. False: no memory for it, or no device. (Through the queue's
+/// On several cores when it is much. False: no memory for it, or no device. (Through the queue's
 /// staging memory: a buffer mapped by hand is zeroed first, on one core, and lies in video memory.)
 pub fn fill_buffer<T: Send>(context: &crate::GpuContext, buffer: &wgpu::Buffer, offset: u64, parts: impl IntoIterator<Item = (usize, T)>, fill: impl Fn(T, wgpu::WriteOnly<[u8]>) + Send + Sync) -> bool {
     let parts: Vec<(usize, T)> = parts.into_iter().collect();
     let Some(size) = wgpu::BufferSize::new(parts.iter().map(|p| p.0 as u64).sum()) else { return true };
     let Some(mut view) = context.queue.write_buffer_with(buffer, offset, size) else { return false };
+    let share = FILL_SHARE.max(size.get().div_ceil(FILL_WRITERS) as usize);
     let mut rest = view.slice(..);
     let mut shares: Vec<Vec<(T, wgpu::WriteOnly<[u8]>)>> = Vec::new();
-    let mut full = FILL_SHARE;
+    let mut full = share;
     for (bytes, part) in parts {
         let (memory, after) = rest.split_at(bytes);
         rest = after;
-        if full >= FILL_SHARE {
+        if full >= share {
             shares.push(Vec::new());
             full = 0;
         }

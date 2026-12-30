@@ -127,6 +127,7 @@ impl Trial {
         println!("trial: ok open");
 
         self.a_held_preview_rests_and_comes_back().await;
+        self.a_layer_keeps_still_under_a_stroke().await;
 
         // Quit
         app.window.close();
@@ -157,6 +158,27 @@ impl Trial {
         assert!(!canvas.is_effect_active(), "what is shown was worked out again");
         canvas.undo(); // (the drawing as it was, for what follows)
         println!("trial: ok effect");
+    }
+
+    /// Inverted or recoloured in the middle of a stroke, a layer took part of it in, and no undo step had the rest.
+    async fn a_layer_keeps_still_under_a_stroke(&self) {
+        let canvas = &self.app.canvas;
+        let drawing = || { let image = canvas.export().image; (0..image.layer_count()).map(|i| image.layer_rgba(i).unwrap()).collect::<Vec<_>>() };
+        let (before, index) = (drawing(), canvas.layers().iter().position(|l| l.selected).unwrap());
+        self.hands.go(500.0, 250.0);
+        self.hands.button(LEFT, true);
+        self.until("the stroke begins", |app| app.canvas.is_drawing()).await;
+        self.hands.go(640.0, 330.0);
+        glib::timeout_future(Duration::from_millis(150)).await; // (what is drawn so far comes back from the GPU)
+        canvas.invert_layer(index);
+        canvas.recolor_layer(index);
+        self.hands.go(760.0, 250.0);
+        self.hands.button(LEFT, false);
+        self.until("the stroke ends", |app| !app.canvas.is_drawing()).await;
+        assert!(drawing() != before, "nothing was drawn");
+        canvas.undo();
+        assert!(drawing() == before, "one undo does not take the stroke back");
+        println!("trial: ok stroke");
     }
 }
 

@@ -3,7 +3,8 @@
 //! what struggles; at the end the drawing must be sound: undone to the oldest step and redone, it is the same to the pixel,
 //! and the GPU's tiles are those of the document.
 //!
-//! The same scenario does the same things in the same order (`INKU_BENCH_SEED` for others), whatever the frame rate.
+//! The same scenario does the same things in the same order (`INKU_BENCH_SEED` for others); uncapped also the same number of
+//! them, with the same result: `inku_bench_stats::WORK` tells.
 
 use super::*;
 use inku_brush::preset::SmudgeKind;
@@ -31,6 +32,8 @@ pub(super) struct Monkey {
     wrong: Option<String>,
     trail: std::collections::VecDeque<&'static str>,
     at: (f64, f64),
+    /// A hash of everything done and of what it left: layers, steps to undo and redo.
+    work: u64,
     /// The brushes as they were.
     brushes: Vec<(Tool, inku_brush::preset::BrushPreset)>,
 }
@@ -57,6 +60,7 @@ impl Monkey {
     /// first that leaves a wrong one is named.)
     pub(super) fn drawn(&mut self, canvas: &InkCanvas, frame: Option<&FrameRec>) {
         self.done += 1;
+        self.count_work(canvas);
         if self.wrong.is_none() && self.left == 0 && crate::canvas::VERIFY_GPU_STROKES.load(std::sync::atomic::Ordering::Relaxed) {
             let (tiles, wrong) = canvas.bench_verify_resident(usize::MAX);
             if wrong > 0 {
@@ -82,8 +86,19 @@ impl Monkey {
         }
     }
 
+    /// Take the last thing done into `work`. (Not at once: it waits for a stroke's end to be in the document,
+    /// and the canvas is to be drawn before that, as it is for a user.)
+    fn count_work(&mut self, canvas: &InkCanvas) {
+        if uncapped() {
+            self.work = hash(&(self.work, self.last.map(|l| l.0), canvas.layers().len(), canvas.bench_steps().0));
+        }
+    }
+
     /// One frame: go on with the stroke (with something else in the middle of it now and then), or do something.
     pub(super) fn step(&mut self, canvas: &InkCanvas) {
+        if uncapped() {
+            canvas.bench_pan_by(0.0, 0.0); // (ends a glide: it goes by the clock, and what is under the pointer with it)
+        }
         let started = Instant::now();
         let name = if self.left > 0 && self.roll() > 0.04 { self.draw(canvas) } else { self.anything(canvas) };
         self.last = Some((name, started.elapsed().as_secs_f32() * 1e3));
@@ -243,8 +258,10 @@ impl Monkey {
         }
     }
 
-    /// What it took, the worst first; and whether the drawing is sound (None: it is).
-    pub(super) fn finish(&mut self, canvas: &InkCanvas) -> (String, Option<String>) {
+    /// What it took, the worst first; what is wrong with the drawing (None: it is sound); and a
+    /// number for all it did and the drawing it ended with (`inku_bench_stats::WORK`).
+    pub(super) fn finish(&mut self, canvas: &InkCanvas) -> (String, Option<String>, f64) {
+        self.count_work(canvas);
         if self.left > 0 {
             canvas.bench_release();
         }
@@ -274,7 +291,15 @@ impl Monkey {
         (0..steps).for_each(|_| _ = canvas.bench_history(true));
         let undone = started.elapsed();
         let after = fingerprint(canvas);
-        let (tiles, wrong) = canvas.bench_verify_resident(2048);
+        let work = f64::from(hash(&(self.work, &before)) as u32);
+        // (Every tile may be another one now: drawn until some are on the GPU again.)
+        let (tiles, wrong) = (0..240)
+            .map(|_| {
+                canvas.bench_frame_offscreen();
+                canvas.bench_verify_resident(2048)
+            })
+            .find(|&(tiles, _)| tiles > 0)
+            .unwrap_or_default();
         let _ = writeln!(out, "  {steps} steps undone and redone in {:.0} ms; {tiles} tiles on the GPU compared, {wrong} pixels wrong", undone.as_secs_f64() * 1e3);
         let fault = match (before, after) {
             (Err(e), _) | (_, Err(e)) => Some(format!("the drawing cannot be read: {e}")),
@@ -288,19 +313,23 @@ impl Monkey {
             _ if wrong > 0 => Some(format!("{wrong} pixels on the GPU are not the document's")),
             _ => None,
         };
-        (out, fault)
+        (out, fault, work)
     }
+}
+
+fn hash(what: &impl std::hash::Hash) -> u64 {
+    use std::hash::{DefaultHasher, Hasher};
+    let mut h = DefaultHasher::new();
+    what.hash(&mut h);
+    h.finish()
 }
 
 /// Each layer: its name, whether it is seen, its opacity, its pixels.
 fn fingerprint(canvas: &InkCanvas) -> Result<Vec<(String, u64)>, String> {
-    use std::hash::{DefaultHasher, Hash, Hasher};
     let image = canvas.export().image;
     image.validate()?;
     (0..image.layer_count()).map(|i| {
         let (name, seen, locked, opacity) = image.layer_props(i);
-        let mut h = DefaultHasher::new();
-        (seen, locked, opacity.to_bits(), image.dimensions(), image.layer_rgba(i)?).hash(&mut h);
-        Ok((name, h.finish()))
+        Ok((name, hash(&(seen, locked, opacity.to_bits(), image.dimensions(), image.layer_rgba(i)?))))
     }).collect()
 }

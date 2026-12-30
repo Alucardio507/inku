@@ -42,7 +42,9 @@ impl Flag {
 pub static BACKDROP_LENS: Flag = Flag::new("INKU_BACKDROP_LENS", "Lens over the music background", "no trails, glow or depth of field there");
 pub static BACKDROP_FLUID: Flag = Flag::new("INKU_BACKDROP_FLUID", "Fluid of the music background", "only a dark ground is left there, with lines and rings");
 
-pub static ALL: [&Flag; 2] = [&BACKDROP_FLUID, &BACKDROP_LENS];
+pub static GIVE_BACK: Flag = Flag::new("INKU_GIVE_BACK", "Freed memory handed back in a pause", "it stays with inku until the machine runs short");
+
+pub static ALL: [&Flag; 3] = [&BACKDROP_FLUID, &BACKDROP_LENS, &GIVE_BACK];
 
 /// `all on`, or those that are off.
 pub fn summary() -> String {

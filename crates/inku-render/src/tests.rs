@@ -337,6 +337,28 @@ fn pictures_stay_exact_when_memory_runs_short() {
     }
 }
 
+/// Atlas pages that nothing is in any more are given back first: if that is enough, memory was
+/// never short, and what is shown and kept stays.
+#[test]
+fn empty_pages_go_before_anything_that_is_kept() {
+    let gib = 1u64 << 30;
+    let Some((mut cache, _gtk)) = gpu_cache() else { return };
+    cache.residency.device_local_override = Some(vram_for(&cache, 1 << 20));
+    let mut stack = busy_stack(1000, 900, 5);
+    settle(&mut cache, &mut stack, 1, true);
+    let pictures = cache.textures.len();
+    cache.sources.clear();
+    let (just_low, plenty) = (Some((gib - 1, 16 * gib)), Some((12 * gib, 16 * gib)));
+    assert!(!cache.relieve(&stack, just_low, plenty), "nothing to draw again");
+    assert!(!cache.relieve(&stack, just_low, plenty), "the same figure once more: from before they went");
+    assert!(!cache.short.is_short() && cache.residency.on);
+    assert_eq!(cache.textures.len(), pictures);
+    settle(&mut cache, &mut stack, 1, true);
+    check(&mut cache, &mut stack, 1, true, "after the empty pages went");
+    assert!(cache.relieve(&stack, just_low, plenty), "no page is empty now: it is short");
+    assert!(cache.short.is_short());
+}
+
 /// Video memory that gives a residency budget of `tiles` tiles on this cache's device.
 fn vram_for(cache: &TileTextureCache, tiles: u64) -> u64 {
     let tile_bytes = cache.gpu.as_ref().map_or(0, |g| g.level0_tile_bytes());

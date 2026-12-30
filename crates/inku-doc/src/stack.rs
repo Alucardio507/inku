@@ -216,10 +216,22 @@ impl LayerStack {
             .sum()
     }
 
+    /// The steps its layers can undo and redo.
+    pub fn history_steps(&self) -> (usize, usize) {
+        self.layers.iter().fold((0, 0), |(undo, redo), l| (undo + l.doc.undo.len(), redo + l.doc.redo.len()))
+    }
+
+    /// Whether steps are still being packed in the background (`Doc::pack_patches`): how many are
+    /// kept depends on what they pack to.
+    pub fn is_packing(&self) -> bool {
+        self.layers.iter().any(|l| l.doc.packing.load(std::sync::atomic::Ordering::Relaxed) > 0)
+    }
+
     /// Where the document's memory is, for the diagnostic log: allocated tiles, how many are
     /// also held by a snapshot or copy-on-write, and the undo history.
     pub fn memory_split(&self) -> String {
-        let (mut tiles, mut shared, mut undo_bytes, mut undo_steps, mut redo_steps) = (0usize, 0usize, 0usize, 0usize, 0usize);
+        let (mut tiles, mut shared, mut undo_bytes) = (0usize, 0usize, 0usize);
+        let (undo_steps, redo_steps) = self.history_steps();
         for layer in &self.layers {
             for tile in layer.doc.tiles.iter().flatten() {
                 tiles += 1;
@@ -228,8 +240,6 @@ impl LayerStack {
                 }
             }
             undo_bytes += layer.doc.undo_bytes;
-            undo_steps += layer.doc.undo.len();
-            redo_steps += layer.doc.redo.len();
         }
         format!(
             "doc tiles {tiles} ({}, {shared} shared), undo {undo_steps} steps / {}, redo {redo_steps}",
