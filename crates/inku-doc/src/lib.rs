@@ -126,6 +126,8 @@ pub struct Doc {
     /// Whole-layer maps made so far (undo and redo of them too): moves when `RenderMeta::from` is set.
     maps: u64,
     touched: Vec<usize>,
+    /// Each tile's `RenderMeta::own` as the open stroke began: its undo gives it back.
+    owns: Vec<u64>,
     in_stroke: bool,
     /// Strokes begun so far: the number that moves a stroke's rounding (`blend::threshold`).
     strokes: u32,
@@ -166,6 +168,7 @@ impl Doc {
             render: vec![RenderMeta::NONE; (tw * th) as usize],
             maps: 0,
             touched: Vec::new(),
+            owns: Vec::new(),
             in_stroke: false,
             strokes: 0,
             undo: VecDeque::new(),

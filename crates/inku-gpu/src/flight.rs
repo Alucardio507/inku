@@ -4,10 +4,12 @@
 //! diagnostic log is on) GPU memory once a second, from the kernel's per-client figures
 //! (`/proc/self/fdinfo`: VRAM, GTT, evicted VRAM, GPU busy time) and the card's totals (sysfs).
 //!
-//! While the log is on, a thread polls the device every few ms while work is in flight, so each
-//! submit's finish time is known within that (another thread, which never touches the device,
-//! takes the results in: a poll can block behind a wait on a hung GPU); its GPU time is estimated as finish minus
-//! the later of its send and the previous submit's finish (one queue: they run in order).
+//! While submits are timed (`timed`: the log is on, or a benchmark runs), a thread polls the
+//! device every few ms while work is in flight, so each submit's finish time is known within that
+//! (another thread, which never touches the device, takes the results in: a poll can block behind
+//! a wait on a hung GPU); its GPU time is estimated as finish minus the later of its send and the
+//! previous submit's finish (one queue: they run in order). A long wait is then named after the
+//! submit that took most of it (`waited_for`).
 //! - A submit over `SLOW_MS` is a log metric per name; over `VERY_SLOW_MS` a warning with its
 //!   detail and the memory.
 //! - Work in flight for over `STUCK_MS` (the kernel kills a job after a few seconds) writes a
@@ -66,13 +68,26 @@ struct Recorder {
 static RECORDER: Mutex<Option<Recorder>> = Mutex::new(None);
 /// Finished submits, by the completion callbacks (apart from `RECORDER`: a callback may fire
 /// inside `queue.submit`, while `RECORDER` is held).
-static DONE: Mutex<Vec<(u64, Instant)>> = Mutex::new(Vec::new());
+static DONE: Mutex<VecDeque<(u64, Instant)>> = Mutex::new(VecDeque::new());
+/// Submits are timed without the log too (`time_submits`).
+static TIMED: AtomicBool = AtomicBool::new(false);
 /// A finished submit over `STUCK_MS` was reported (once per run).
 static SLOW_REPORTED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     /// Work built on this thread since its last submit (`note_next_submit`).
     static NOTES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Time every submit from now on, log or not: for a benchmark, whose waits then say what for.
+pub fn time_submits() {
+    TIMED.store(true, Relaxed);
+}
+
+/// Whether the finish times are real. (Without the poller a submit counts as finished when the
+/// next one is sent: a pause between two looked like seconds of GPU work.)
+fn timed() -> bool {
+    TIMED.load(Relaxed) || inku_diag::log::enabled()
 }
 
 /// Note work that is queued now and sent with a later submit from this thread (commands held
@@ -109,6 +124,32 @@ pub(crate) fn stalled_for() -> Duration {
     })
 }
 
+/// What a wait since `since`, just over, was for, as the name of a part (see `inku_diag::part`):
+/// "wait for the GPU: " and the submits' label that took most of it. None if submits are not
+/// `timed`. (A name is kept for good, there is one per label.)
+pub(crate) fn waited_for(since: Instant) -> Option<&'static str> {
+    static NAMES: Mutex<Vec<(&'static str, &'static str)>> = Mutex::new(Vec::new());
+    if !timed() {
+        return None;
+    }
+    settle();
+    let mut by_label: HashMap<&'static str, f64> = HashMap::new();
+    with(|r| {
+        for (e, done) in r.entries.iter().filter_map(|e| Some((e, e.done.filter(|&done| done >= since)?))) {
+            let within = (done - since).as_secs_f64() * 1000.0;
+            *by_label.entry(e.label).or_default() += e.gpu_ms.unwrap_or(0.0).min(within);
+        }
+    });
+    let label = by_label.into_iter().max_by(|a, b| a.1.total_cmp(&b.1))?.0;
+    let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, name)) = names.iter().find(|(l, _)| *l == label) {
+        return Some(name);
+    }
+    let name: &'static str = Box::leak(format!("wait for the GPU: {label}").into_boxed_str());
+    names.push((label, name));
+    Some(name)
+}
+
 impl GpuContext {
     /// Submit `commands` to the shared queue, recorded under `label` (see the module notes). None: it never reached the driver.
     pub fn submit(&self, label: &'static str, commands: impl IntoIterator<Item = wgpu::CommandBuffer>) -> Option<wgpu::SubmissionIndex> {
@@ -129,7 +170,11 @@ impl GpuContext {
             let count = commands.len();
             let index = self.queue.submit(commands);
             self.queue.on_submitted_work_done(move || {
-                DONE.lock().unwrap_or_else(|e| e.into_inner()).push((seq, Instant::now()));
+                let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
+                if done.len() >= KEEP {
+                    done.pop_front(); // (nobody takes them in while nothing is timed)
+                }
+                done.push_back((seq, Instant::now()));
             });
             if r.entries.len() >= KEEP {
                 r.entries.pop_front();
@@ -159,7 +204,7 @@ fn poll(context: Weak<GpuContext>) {
         if device_lost() {
             return;
         }
-        let in_flight = inku_diag::log::enabled() && with(|r| r.entries.iter().any(|e| e.done.is_none()));
+        let in_flight = timed() && with(|r| r.entries.iter().any(|e| e.done.is_none()));
         if in_flight {
             let Some(context) = context.upgrade() else { return };
             if !context.poll() {
@@ -213,7 +258,7 @@ fn watch() {
 
 /// Take the finished submits in, estimate their GPU time, log the slow ones.
 fn settle() {
-    let done: Vec<(u64, Instant)> = std::mem::take(&mut *DONE.lock().unwrap_or_else(|e| e.into_inner()));
+    let done = std::mem::take(&mut *DONE.lock().unwrap_or_else(|e| e.into_inner()));
     if done.is_empty() {
         return;
     }
@@ -228,7 +273,7 @@ fn settle() {
                 e.done = Some(at);
                 e.gpu_ms = Some(ms);
                 last = Some(at);
-                if ms >= SLOW_MS {
+                if ms >= SLOW_MS && timed() {
                     slow.push((e.label, e.detail.clone(), ms));
                 }
             }
@@ -477,10 +522,16 @@ mod tests {
     #[test]
     fn submits_are_recorded_and_finish() {
         let Some(context) = crate::test_context() else { return };
+        let before = Instant::now();
         let encoder = context.device.create_command_encoder(&Default::default());
         let index = context.submit_with("test submit", "detail".into(), [encoder.finish()]);
         let _ = context.device.poll(wgpu::PollType::Wait { submission_index: index, timeout: None });
         settle();
         assert!(with(|r| r.entries.iter().any(|e| e.label == "test submit" && e.done.is_some())));
+        assert!(timed() || waited_for(before).is_none(), "no guess without real times");
+        time_submits();
+        // (Another test's submit may have taken longer meanwhile: some name there is.)
+        assert!(waited_for(before).is_some_and(|name| name.starts_with("wait for the GPU: ")));
+        assert!(waited_for(Instant::now()).is_none(), "nothing finished since");
     }
 }

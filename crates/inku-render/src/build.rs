@@ -59,12 +59,12 @@ impl TileTextureCache {
         for &(tx, ty) in positions {
             let Some(key) = self.shown_key(stack, layer_index, tx, ty).map(|key| key.at(1)) else { continue };
             // The layers with anything to show here (by the document, a preview, or a GPU stroke).
-            let inputs: Vec<(usize, f64, u64)> = merged
+            let inputs: Vec<(usize, f64)> = merged
                 .iter()
                 .filter_map(|&(i, opacity)| {
                     let id = stack.layer_id(i)?;
                     let shows = self.layer_meta(stack, i, tx, ty).is_some() || (!stack.layer_hidden(i) && self.ahead.tiles.contains(&(id, key.tile_index)));
-                    (opacity > 0.0 && shows).then_some((i, opacity, id))
+                    (opacity > 0.0 && shows).then_some((i, opacity))
                 })
                 .collect();
             let around = |k: usize| {
@@ -86,8 +86,8 @@ impl TileTextureCache {
             }
             let layers = inputs
                 .iter()
-                .map(|&(_, opacity, id)| {
-                    (opacity, std::array::from_fn(|k| around(k).map_or(SourceRef::Blank, |(x, y)| self.source_for_merge(id, (y * tw + x) as usize))))
+                .map(|&(i, opacity)| {
+                    (opacity, std::array::from_fn(|k| around(k).map_or(SourceRef::Blank, |(x, y)| self.source_for_merge(stack, i, x, y))))
                 })
                 .collect();
             let revision = self.render_meta(stack, layer_index, tx, ty).map(|meta| meta.revision);

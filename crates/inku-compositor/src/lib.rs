@@ -123,6 +123,10 @@ pub struct GpuCanvas {
     finish_uniform: wgpu::Buffer,
     content: Option<(wgpu::Texture, wgpu::TextureView, u32, u32)>,
     page_layers: u32,
+    /// While the pages hold less than this, empty ones are kept for later, not given back for a
+    /// new one of another family (`alloc`). (New pages cost the GPU too: the frame after 1 GB of
+    /// them waited 50 ms.)
+    pub keep_pages: u64,
     /// Size of the device's largest device-local memory heap (video memory), 0 if unknown.
     device_local: u64,
     /// What one layer of a level-0 atlas page costs in video memory (see `level0_tile_bytes`).
@@ -276,6 +280,7 @@ impl GpuCanvas {
             finish_uniform,
             content: None,
             page_layers,
+            keep_pages: 0,
             device_local,
             level0_layer_bytes,
             source_layer_bytes,
@@ -302,12 +307,7 @@ impl GpuCanvas {
 
     /// GPU memory held by the atlases and output images, for the diagnostic log.
     pub fn memory_bytes(&self) -> u64 {
-        let pages: u64 = (0..FAMILIES)
-            .map(|exp| {
-                let side = slot_side(exp as u8) as u64;
-                self.pages[exp].held() as u64 * side * side * 4 * self.page_layers as u64
-            })
-            .sum();
+        let pages: u64 = (0..FAMILIES).map(|exp| self.pages[exp].held() as u64 * self.page_bytes(exp as u8)).sum();
         let targets: u64 = self.targets.iter().map(|t| t.stride as u64 * t.height as u64).sum();
         pages + targets
     }

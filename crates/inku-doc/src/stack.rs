@@ -206,14 +206,13 @@ impl LayerStack {
     }
 
     /// The tiles of visible layers the GPU canvas keeps in a slot as sources (see
-    /// `LayerSource`): those with pixels, less shared one-colour ones (kept as their colour).
+    /// `LayerSource`): those with pixels, less shared one-colour ones (kept as their colour). What
+    /// a copied layer still shares with its original is one.
     pub fn source_tile_count(&self) -> usize {
         let shared = shared_addresses();
-        self.layers
-            .iter()
-            .filter(|layer| layer.visible)
-            .map(|layer| layer.doc.tiles.iter().flatten().filter(|t| !shared.contains(&Arc::as_ptr(&t.pix))).count())
-            .sum()
+        let kept = |tile: &Option<Box<Tile>>| tile.as_ref().is_some_and(|t| !shared.contains(&Arc::as_ptr(&t.pix)));
+        let tiles = self.layers.iter().filter(|layer| layer.visible).flat_map(|layer| layer.doc.tiles.iter().zip(&layer.doc.render).enumerate());
+        tiles.filter(|(_, (tile, _))| kept(tile)).map(|(idx, (_, meta))| (idx, meta.own)).collect::<std::collections::HashSet<_>>().len()
     }
 
     /// The steps its layers can undo and redo.

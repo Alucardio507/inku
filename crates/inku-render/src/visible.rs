@@ -160,7 +160,7 @@ impl TileTextureCache {
         }
         (self.mip_factor, self.smooth) = (mip_factor, smooth);
         let view_moved = self.view_signature != Some(view_signature);
-        let prune = view_moved || self.textures.len() > self.trimmed_len + TRIM_EVERY;
+        let prune = view_moved || self.textures.len() > self.trimmed_len + TRIM_EVERY || self.sources.len() > self.trimmed_sources + TRIM_EVERY;
 
         // What is out of date: in view, by how soon it has to be there, and ahead of the view.
         // `refresh`: edited, on screen a moment ago (must follow the pen); `cold`: nothing at all
@@ -210,7 +210,7 @@ impl TileTextureCache {
             }
         }
         if prune {
-            self.trim(stack, &near);
+            self.trim(stack, &near, self.short.budget(GPU_RETAINED_BYTES));
             self.trimmed_len = self.textures.len();
         }
         self.view_signature = Some(view_signature);
@@ -260,20 +260,34 @@ impl TileTextureCache {
         true
     }
 
-    /// Trim what is not in or next to the view (`near`) to the retained budget.
-    fn trim(&mut self, stack: &LayerStack, near: &HashSet<TileKey>) {
+    /// Trim what is not in or next to the view (`near`) to `budget` bytes. Full residency keeps
+    /// the full-resolution pictures besides, but only as they are now: those of layers gone or
+    /// changed since count as the rest does.
+    pub(super) fn trim(&mut self, stack: &LayerStack, near: &HashSet<TileKey>, budget: usize) {
         // (Held segments' pictures are on screen; ahead ones are the only up-to-date ones.)
         let held: Vec<u64> = self.shown.iter().filter(|s| !self.segments.contains(s)).filter_map(|s| Some(self.shown_key(stack, s.index(), 0, 0)?.layer_id)).collect();
         let (resident, smooth, shown) = (self.residency.on, self.smooth, self.mip_factor);
         let ahead = &self.ahead.positions;
+        let full = |key: &TileKey| key.mip_factor == 1 && key.smooth == smooth;
+        let (tw, th) = stack.tile_grid();
+        let most = self.segments.len() * (tw * th) as usize + budget / (doc::BUF * doc::BUF * 4) as usize;
+        // (Worked out only once there are more than can be current: this runs whenever the view moves.)
+        let current: Option<HashSet<TileKey>> = (resident && self.textures.keys().filter(|key| full(key)).count() > most).then(|| {
+            let all = self.segments.iter().flat_map(|s| (0..tw * th).map(move |t| (s.index(), t % tw, t / tw)));
+            all.filter_map(|(i, tx, ty)| {
+                let (key, meta) = (self.shown_key(stack, i, tx, ty)?.at(1), self.render_meta(stack, i, tx, ty)?);
+                self.is_current(&key, meta.revision).then_some(key)
+            })
+            .collect()
+        });
         let keep = |key: &TileKey| {
             near.contains(key)
-                || (resident && key.mip_factor == 1 && key.smooth == smooth)
+                || (resident && full(key) && current.as_ref().is_none_or(|current| current.contains(key)))
                 || held.contains(&key.layer_id)
                 || ((key.mip_factor == 1 || key.mip_factor == shown) && ahead.contains(&(key.layer_id, key.tile_index)))
         };
-        trim_lru(&mut self.textures, self.short.budget(GPU_RETAINED_BYTES), |entry| entry.used, keep);
-        self.trim_sources(stack);
+        trim_lru(&mut self.textures, budget, |entry| entry.used, keep);
+        self.trim_sources(stack, 0);
     }
 
     /// The picture to draw a visible tile with. Its own level is used once built; until then the

@@ -250,7 +250,7 @@ fn gpu_stroke(cache: &mut TileTextureCache, stack: &mut LayerStack, factor: u8, 
     // its resident copy: it must already be what the document now holds.
     settle(cache, stack, factor, smooth);
     check(cache, stack, factor, smooth, &format!("{what}, during the stroke"));
-    cache.gpu_stroke_ended(stack);
+    cache.gpu_stroke_ended(stack, false);
     settle(cache, stack, factor, smooth);
     check(cache, stack, factor, smooth, &format!("{what}, after the stroke"));
 }
@@ -700,7 +700,7 @@ fn strokes_undo_and_redo_while_zooming_stay_exact() {
             stack.begin_stroke();
             stack.fill_rect(rect, colour);
             stack.end_stroke();
-            cache.gpu_stroke_ended(&mut stack);
+            cache.gpu_stroke_ended(&mut stack, false);
             for f in [factor, 1, 16, 2, factor] {
                 settle(&mut cache, &mut stack, f, smooth);
                 check(&mut cache, &mut stack, f, smooth, &format!("smooth {smooth}: stroke {n}, then 1/{f}"));
@@ -750,7 +750,7 @@ fn a_stroke_into_empty_tiles_undone_leaves_nothing_behind() {
         stack.begin_stroke();
         stack.fill_rect(rect, colour);
         stack.end_stroke();
-        cache.gpu_stroke_ended(&mut stack);
+        cache.gpu_stroke_ended(&mut stack, false);
         settle(&mut cache, &mut stack, 1, smooth);
         assert!(stack.undo());
         for f in [1u8, 4, 2, 8, 16, 1] {
@@ -797,7 +797,7 @@ fn a_stroke_over_an_undone_one_out_of_view_shows_no_remains() {
             stack.begin_stroke();
             stack.fill_rect(rect, colour);
             stack.end_stroke();
-            cache.gpu_stroke_ended(stack);
+            cache.gpu_stroke_ended(stack, false);
         };
         // Stroke 1 over tiles (1..=2, 1), ended with no pass between.
         stroke(&mut cache, &mut stack, IRect { x0: 300, y0: 300, x1: 700, y1: 340 }, u32::from_ne_bytes([200, 0, 0, 255]));
@@ -814,7 +814,7 @@ fn a_stroke_over_an_undone_one_out_of_view_shows_no_remains() {
         stack.begin_stroke();
         stack.fill_rect(IRect { x0: 600, y0: 100, x1: 640, y1: 600 }, u32::from_ne_bytes([0, 0, 200, 255]));
         stack.end_stroke();
-        cache.gpu_stroke_ended(&mut stack);
+        cache.gpu_stroke_ended(&mut stack, false);
         for f in [1u8, 4, 2, 1] {
             settle(&mut cache, &mut stack, f, smooth);
             check(&mut cache, &mut stack, f, smooth, &format!("smooth {smooth}: after the second stroke, 1/{f}"));
@@ -913,40 +913,154 @@ fn an_effect_preview_on_the_gpu_shows_like_its_result() {
     }
 }
 
-/// Inverting or recolouring a whole layer, and undoing an invert, is done on the GPU to the
+/// Whether every source of `stack` as it is now can be had on the GPU with nothing uploaded.
+fn all_current(cache: &mut TileTextureCache, stack: &LayerStack) -> bool {
+    cache.map_sources(stack);
+    let (tw, th) = stack.tile_grid();
+    let all: Vec<(usize, i32, i32)> = (0..stack.layer_count()).flat_map(|i| (0..th).flat_map(move |ty| (0..tw).map(move |tx| (i, tx, ty)))).collect();
+    cache.update_sources(stack, &all, &mut 0)
+}
+
+/// The pictures shown at some levels, and every source kept, are the document's.
+fn check_all(cache: &mut TileTextureCache, stack: &mut LayerStack, what: &str) {
+    for factor in [1, 4] {
+        settle(cache, stack, factor, true);
+        check(cache, stack, factor, true, what);
+    }
+    let (tiles, differing) = cache.gpu_verify_resident(stack, usize::MAX);
+    assert!(tiles > 0 && differing == 0, "{what}: {differing} pixels of {tiles} sources differ from the document");
+}
+
+/// Sources belong to pixels, not to layers: a copied layer, a layer deleted and brought back,
+/// and strokes undone and redone show at once what the GPU has already. A stroke on one of two layers
+/// that share their sources leaves the other's alone, and one that never came to the document
+/// leaves nothing.
+#[test]
+fn the_same_pixels_are_not_uploaded_twice() {
+    let Some((mut cache, _gtk)) = gpu_cache() else { return };
+    let mut stack = busy_stack(900, 700, 5);
+    settle(&mut cache, &mut stack, 1, true);
+    let slots = |cache: &TileTextureCache| cache.sources.values().filter(|s| matches!(s.pixels, SourceRef::Slot(_))).count();
+    let held = slots(&cache);
+    assert!(stack.duplicate_layer(1) && all_current(&mut cache, &stack), "a copy of a layer");
+    check_all(&mut cache, &mut stack, "a copy of a layer");
+    assert_eq!(slots(&cache), held, "one slot for both");
+    assert_eq!(stack.source_tile_count(), held, "and counted once");
+    // (On the copy, then on the one copied: no pixel of theirs leaves the document again.)
+    for (layer, y) in [(2, 100), (1, 400)] {
+        stack.select_layer(layer);
+        gpu_stroke(&mut cache, &mut stack, 1, true, IRect { x0: 60, y0: y, x1: 700, y1: y + 90 }, "a stroke on a shared layer");
+        check_all(&mut cache, &mut stack, "a stroke on a shared layer");
+    }
+    for (what, edit) in [("undo", LayerStack::undo as fn(&mut LayerStack) -> bool), ("redo", LayerStack::redo)] {
+        assert!(edit(&mut stack));
+        assert!(what == "undo" || all_current(&mut cache, &stack), "{what} of a stroke");
+        check_all(&mut cache, &mut stack, what);
+    }
+    assert!(stack.delete_layer(0));
+    check_all(&mut cache, &mut stack, "a layer deleted");
+    assert!(stack.undo() && all_current(&mut cache, &stack), "a deleted layer back");
+    check_all(&mut cache, &mut stack, "a deleted layer back");
+    // A stroke whose end was lost.
+    let active = stack.active_index();
+    cache.gpu_apply_brush(&mut stack, active, vec![brush_output(IRect { x0: 10, y0: 10, x1: 600, y1: 80 }, 0xff00_ff00)], true);
+    cache.gpu_stroke_ended(&mut stack, true);
+    check_all(&mut cache, &mut stack, "a stroke that never came to the document");
+    // No room for spare ones: only what a layer shows stays.
+    assert!(slots(&cache) > stack.source_tile_count() - held / 2, "some are spare");
+    cache.residency.spare = 0;
+    cache.trim_sources(&stack, 0);
+    assert!(all_current(&mut cache, &stack));
+    let shown: HashSet<(usize, u64)> = (0..stack.layer_count())
+        .flat_map(|i| (0..stack.tile_grid().1).flat_map(move |ty| (0..4).map(move |tx| (i, tx, ty))))
+        .filter_map(|(i, tx, ty)| Some(((ty * stack.tile_grid().0 + tx) as usize, stack.tile_source_revision(i, tx, ty)?)))
+        .collect();
+    assert!(cache.sources.keys().all(|at| shown.contains(at)), "the spare ones went");
+    check_all(&mut cache, &mut stack, "without the spare ones");
+}
+
+/// Under full residency the full-resolution pictures of layers gone or changed since are given up
+/// like any other, and those shown now stay.
+#[test]
+fn full_residency_keeps_no_picture_of_what_is_gone() {
+    let Some((mut cache, _gtk)) = gpu_cache() else { return };
+    let mut stack = busy_stack(900, 700, 5);
+    // (Each layer once the live one, with pictures of its own; one then goes, one changes.)
+    for live in 0..stack.layer_count() {
+        cache.set_live_layers(&[live]);
+        settle(&mut cache, &mut stack, 1, true);
+    }
+    assert!(stack.delete_layer(0) && stack.invert_layers(&[0]));
+    cache.set_live_layers(&[]);
+    settle(&mut cache, &mut stack, 1, true);
+    assert!(cache.residency.on);
+    let old = |cache: &TileTextureCache| {
+        let (tw, th) = stack.tile_grid();
+        let shown = |i: usize, t: i32| Some((cache.shown_key(&stack, i, t % tw, t / tw)?.at(1), cache.render_meta(&stack, i, t % tw, t / tw)?.revision));
+        let now: HashMap<TileKey, u64> = cache.segments.iter().flat_map(|s| (0..tw * th).filter_map(move |t| shown(s.index(), t))).collect();
+        cache.textures.iter().filter(|(key, entry)| key.mip_factor == 1 && now.get(key) != Some(&entry.revision)).count()
+    };
+    let before = cache.textures.len();
+    assert!(old(&cache) > 0, "some are old");
+    cache.trim(&stack, &HashSet::default(), 0);
+    assert_eq!(old(&cache), 0, "of {before} pictures {} are left", cache.textures.len());
+    check_all(&mut cache, &mut stack, "after the old pictures went");
+}
+
+/// However many layers one edit maps, the spare sources it leaves stay within their room.
+#[test]
+fn mapping_many_layers_keeps_to_the_room_for_spare_ones() {
+    let Some((mut cache, _gtk)) = gpu_cache() else { return };
+    let mut stack = busy_stack(900, 700, 5);
+    settle(&mut cache, &mut stack, 1, true);
+    let shown = stack.source_tile_count();
+    let slots = |cache: &TileTextureCache| cache.sources.values().filter(|s| matches!(s.pixels, SourceRef::Slot(_))).count();
+    cache.residency.spare = 5;
+    for turn in 0..4 {
+        assert!(stack.invert_layers(&[0, 1]) && all_current(&mut cache, &stack), "turn {turn}");
+        assert!(slots(&cache) <= shown + 5, "turn {turn}: {} slots for {shown} shown", slots(&cache));
+        let (tiles, differing) = cache.gpu_verify_resident(&stack, usize::MAX);
+        assert!(tiles > 0 && differing == 0, "turn {turn}: {differing} pixels of {tiles} sources differ");
+    }
+}
+
+/// Inverting or recolouring a whole layer, and undoing or redoing it, is done on the GPU to the
 /// sources kept there: every one is current with nothing uploaded, and what is shown is the
-/// document's. Several edits between two passes, and one that can only be uploaded, end right too.
+/// document's. Without room for spare ones it is done in place, and only the undo of a recolour
+/// is uploaded.
 #[test]
 fn a_whole_layer_map_is_done_on_the_gpu() {
+    for room in [true, false] {
+        whole_layer_maps(room);
+    }
+}
+
+fn whole_layer_maps(room: bool) {
     let Some((mut cache, _gtk)) = gpu_cache() else { return };
     let mut stack = busy_stack(900, 700, 5);
     // A tile kept as its colour, too.
     stack.begin_stroke();
     stack.fill_rect(IRect { x0: 0, y0: 0, x1: 256, y1: 256 }, u32::from_ne_bytes([20, 90, 200, 255]));
     stack.end_stroke();
-    let (tw, th) = stack.tile_grid();
     settle(&mut cache, &mut stack, 1, true);
     type Edit = fn(&mut LayerStack) -> bool;
     let steps: [(&str, Edit, bool); 8] = [
         ("invert", |s| s.invert_layers(&[0, 1]), true),
         ("undo", |s| s.undo(), true),
         ("redo", |s| s.redo(), true),
-        ("invert and undo at once", |s| s.invert_layers(&[0]) && s.undo(), false),
+        ("invert and undo at once", |s| s.invert_layers(&[0]) && s.undo(), true),
         ("recolour", |s| s.recolor_layers(&[0], (9, 180, 60)), true),
         ("undo of the recolour", |s| s.undo(), false),
         ("redo of the recolour", |s| s.redo(), true),
         ("invert of the recolour", |s| s.invert_layers(&[0]), true),
     ];
     for (what, edit, mapped) in steps {
-        assert!(edit(&mut stack), "{what}");
-        cache.map_sources(&stack);
-        let current = (0..stack.layer_count()).all(|i| (0..th).all(|ty| (0..tw).all(|tx| cache.source_current(&stack, i, tx, ty))));
-        assert_eq!(current, mapped, "{what}: the sources followed on the GPU");
-        for factor in [1, 4] {
-            settle(&mut cache, &mut stack, factor, true);
-            check(&mut cache, &mut stack, factor, true, what);
+        if !room {
+            cache.residency.spare = 0;
+            cache.trim_sources(&stack, 0);
         }
-        let (tiles, differing) = cache.gpu_verify_resident(&stack, usize::MAX);
-        assert!(tiles > 0 && differing == 0, "{what}: {differing} pixels of {tiles} sources differ from the document");
+        assert!(edit(&mut stack), "{what}");
+        assert_eq!(all_current(&mut cache, &stack), mapped || room, "{what}, room {room}: the sources followed on the GPU");
+        check_all(&mut cache, &mut stack, what);
     }
 }

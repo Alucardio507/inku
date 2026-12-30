@@ -1424,24 +1424,94 @@ fn whole_tile_steps_undo_and_redo_exactly() {
     d.begin_stroke();
     d.fill_rect(IRect { x0: 3 * TILE, y0: 0, x1: 4 * TILE, y1: TILE }, 0);
     d.end_stroke();
-    let before = d.read_pixels();
-    assert!(d.invert_colors());
-    let inverted = d.read_pixels();
-    assert_ne!(before, inverted);
-    for round in 0..2 {
-        assert!(d.undo());
-        assert_eq!(d.read_pixels(), before, "undo, round {round}");
-        assert!(d.redo());
-        assert_eq!(d.read_pixels(), inverted, "redo, round {round}");
-        // Let the background packing finish and take it in before the next round.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while d.packed.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(5));
+    for recolour in [false, true] {
+        let before = d.read_pixels();
+        assert!(if recolour { d.recolor((9, 80, 200)) } else { d.invert_colors() });
+        let edited = d.read_pixels();
+        assert_ne!(before, edited);
+        // An invert undoes itself: the history keeps no pixels for it.
+        assert_eq!(d.undo.back().unwrap().bytes > 0, recolour);
+        for round in 0..2 {
+            assert!(d.undo());
+            assert_eq!(d.read_pixels(), before, "undo, recolour {recolour}, round {round}");
+            assert_eq!(d.redo.last().unwrap().bytes, 0, "either is done again from the pixels before it");
+            assert!(d.redo());
+            assert_eq!(d.read_pixels(), edited, "redo, recolour {recolour}, round {round}");
+            // Let the background packing finish and take it in before the next round.
+            while d.packing.load(AtomicOrdering::Relaxed) > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            d.take_packed();
         }
-        d.take_packed();
     }
-    assert!(d.undo());
-    assert_eq!(d.read_pixels(), before);
+}
+
+/// A tile's source revision stands for its pixels (`RenderMeta::own`): whatever is done to the
+/// layers, undone, redone, previewed or copied, the same one at the same place of the grid never
+/// means other pixels, and a step undone and redone brings back those it had.
+#[test]
+fn a_source_revision_always_means_the_same_pixels() {
+    type Tiles = Vec<(u64, u64)>;
+    let tiles = |s: &LayerStack| -> Vec<Tiles> {
+        let hash = |t: &Option<Box<Tile>>| {
+            use std::hash::{DefaultHasher, Hash, Hasher};
+            let mut h = DefaultHasher::new();
+            t.as_deref().map(|t| &t.pix).filter(|pix| pix.iter().any(|&p| p != 0)).hash(&mut h);
+            h.finish()
+        };
+        s.layers.iter().map(|l| l.doc.tiles.iter().zip(&l.doc.render).map(|(t, m)| (m.own, hash(t))).collect()).collect()
+    };
+    let mut known = std::collections::HashMap::<(usize, u64), u64>::new();
+    let mut check = |s: &LayerStack, what: &str| {
+        for (idx, (own, pixels)) in tiles(s).iter().flat_map(|layer| layer.iter().copied().enumerate()) {
+            assert_eq!(*known.entry((idx, own)).or_insert(pixels), pixels, "tile {idx} at {own} after {what}");
+        }
+    };
+    let mut s = LayerStack::new(700, 600);
+    let mut seed = 7u64;
+    let mut pick = |n: u64| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) % n
+    };
+    for turn in 0..600 {
+        let layer = pick(s.layer_count().max(1) as u64) as usize;
+        let what = match pick(16) {
+            0..=3 => {
+                let (x, y) = (pick(700) as i32, pick(600) as i32);
+                let colour = [0, INK, 0x8040_2010, 0x20ff_ffff][pick(4) as usize]; // (the last: not premultiplied)
+                s.ensure_layer();
+                s.begin_stroke();
+                s.fill_rect(IRect { x0: x, y0: y, x1: x + 20 + pick(500) as i32, y1: y + 20 + pick(400) as i32 }, colour);
+                if pick(4) == 0 { s.abort_stroke(); "a stroke dropped" } else { s.end_stroke(); "a stroke" }
+            }
+            4 => { s.invert_layers(&[layer]); "an invert" }
+            5 => { s.recolor_layers(&[layer], (200, 10, pick(256) as u8)); "a recolour" }
+            6 if s.layer_count() < 5 => { s.duplicate_layer(layer); "a copy of a layer" }
+            7 => { s.delete_layer(layer); "a layer deleted" }
+            8 => { let _ = s.merge_down(layer); "a merge" }
+            9 => { s.select_layer(layer); "another layer" }
+            10 if s.layer_count() > 0 => {
+                let base = s.preview_base();
+                let (_, _, mut px) = s.read_pixels();
+                px.iter_mut().skip(pick(9000) as usize).step_by(700).for_each(|p| *p = INK);
+                assert!(s.show_prepared(&base, base.prepare(&px).unwrap()));
+                check(&s, "a preview shown");
+                if pick(2) == 0 { s.abort_stroke(); "a preview dropped" } else { s.end_stroke(); "a preview kept" }
+            }
+            11 | 12 => {
+                let (now, undone) = (tiles(&s), s.undo());
+                check(&s, "undo");
+                if undone {
+                    assert!(s.redo());
+                    assert_eq!(tiles(&s), now, "undone and redone, turn {turn}");
+                    s.undo();
+                }
+                "undo"
+            }
+            _ => { s.redo(); "redo" }
+        };
+        check(&s, what);
+    }
 }
 
 /// Writes made elsewhere shown in the document while the stroke goes on (`show_writes`): the

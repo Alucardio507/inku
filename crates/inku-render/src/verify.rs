@@ -59,14 +59,11 @@ impl TileTextureCache {
     /// document's tile. Returns (tiles compared, pixels that differ). Call after the stroke's
     /// readbacks are in the document and before `gpu_stroke_ended`.
     pub fn gpu_verify_ahead(&mut self, stack: &LayerStack) -> (u64, u64) {
-        let ahead: Vec<(u64, usize)> = self.ahead.sources.iter().copied().collect();
         let tw = stack.tile_grid().0;
-        let mut todo: Vec<(usize, i32, i32, Rc<GpuSlot>)> = Vec::new();
-        for (layer_id, tile_index) in ahead {
-            let Some(layer_index) = (0..stack.layer_count()).find(|&i| stack.layer_id(i) == Some(layer_id)) else { continue };
-            let Some(slot) = self.source_slot(layer_id, tile_index) else { continue };
-            todo.push((layer_index, (tile_index as i32) % tw, (tile_index as i32) / tw, slot));
-        }
+        let place = |(&(layer_id, tile_index), slot): (&(u64, usize), &Rc<GpuSlot>)| {
+            Some((index_of_id(stack, layer_id)?, tile_index as i32 % tw, tile_index as i32 / tw, slot.clone()))
+        };
+        let todo: Vec<(usize, i32, i32, Rc<GpuSlot>)> = self.ahead.sources.iter().filter_map(place).collect();
         self.compare_sources(stack, &todo)
     }
 
@@ -81,11 +78,11 @@ impl TileTextureCache {
             for ty in 0..th {
                 for tx in 0..tw {
                     let tile_index = (ty * tw + tx) as usize;
-                    if self.ahead.sources.contains(&(layer_id, tile_index)) || !self.source_current(stack, layer_index, tx, ty) {
-                        continue;
-                    }
-                    if let Some(slot) = self.source_slot(layer_id, tile_index) {
-                        todo.push((layer_index, tx, ty, slot));
+                    let own = stack.tile_source_revision(layer_index, tx, ty).unwrap_or(0);
+                    if !self.ahead.sources.contains_key(&(layer_id, tile_index))
+                        && let Some(SourceRef::Slot(slot)) = self.sources.get(&(tile_index, own)).map(|source| &source.pixels)
+                    {
+                        todo.push((layer_index, tx, ty, slot.clone()));
                     }
                 }
             }

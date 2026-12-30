@@ -2,7 +2,7 @@
 //! sources gathered into a buffer of `w * h` premultiplied pixels in row order, and such a
 //! buffer put back into source slots. The pixels never leave the GPU (an effect's preview went
 //! to the CPU and back twice: most of its time was moving 64 MB a way for a 4096 px layer).
-//! The same two passes change source slots in place (`map_sources`): an invert or recolour of a
+//! The same two passes change source slots (`map_sources`): an invert or recolour of a
 //! whole layer, without its tiles being uploaded again.
 
 use super::*;
@@ -224,15 +224,15 @@ impl GpuCanvas {
         Some(())
     }
 
-    /// Every pixel of the `SOURCE` slots `slots` becomes `map` of it, in place. Queued after
-    /// everything submitted so far (merges waiting read them as they were), so a merge that
-    /// follows sees it. False if it cannot be done (nothing was changed).
-    pub fn map_sources(&mut self, slots: &[&GpuSlot], map: PixelMap) -> bool {
+    /// Each second `SOURCE` slot of `slots` gets the first's pixels (they may be the same one),
+    /// through `map` if there is one. Queued after everything submitted so far (merges waiting read them as they
+    /// were), so a merge that follows sees it. False if it cannot be done (nothing was changed).
+    pub fn map_sources(&mut self, slots: &[(&GpuSlot, &GpuSlot)], map: Option<PixelMap>) -> bool {
         if slots.is_empty() {
             return true;
         }
-        let fits = slots.iter().all(|s| s.exp == SOURCE && self.pages[SOURCE as usize].get(s.page as usize).is_some());
-        if !fits || !self.can_flat() {
+        let fits = |s: &GpuSlot| s.exp == SOURCE && self.pages[SOURCE as usize].get(s.page as usize).is_some();
+        if !slots.iter().all(|(from, to)| fits(from) && fits(to)) || !self.can_flat() {
             return false;
         }
         self.flush_uploads();
@@ -243,11 +243,12 @@ impl GpuCanvas {
         let mut encoder = self.context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku source map") });
         for part in slots.chunks(MAP_TILES) {
             let n = part.len() as u32;
-            let tiles: Vec<MergeSource<'_>> = part.iter().map(|&s| MergeSource::Slot(s)).collect();
+            let tiles: Vec<MergeSource<'_>> = part.iter().map(|&(from, _)| MergeSource::Slot(from)).collect();
+            let targets: Vec<&GpuSlot> = part.iter().map(|&(_, to)| to).collect();
             let (grid, size) = ((1, n), (tile, n * tile));
             let done = self
-                .encode_gather(&mut encoder, &scratch, &tiles, grid, size, Some(map))
-                .and_then(|()| self.encode_put(&mut encoder, &scratch, part, grid, size));
+                .encode_gather(&mut encoder, &scratch, &tiles, grid, size, map)
+                .and_then(|()| self.encode_put(&mut encoder, &scratch, &targets, grid, size));
             if done.is_none() {
                 return false;
             }

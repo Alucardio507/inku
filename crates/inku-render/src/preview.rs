@@ -30,7 +30,7 @@ impl TileTextureCache {
         if !self.update_sources(stack, &at, &mut uploads) {
             return None;
         }
-        let tiles: Vec<SourceRef> = (0..(tw * th) as usize).map(|tile_index| self.source_for_merge(layer_id, tile_index)).collect();
+        let tiles: Vec<SourceRef> = at.iter().map(|&(i, tx, ty)| self.source_for_merge(stack, i, tx, ty)).collect();
         let merge: Vec<inku_compositor::MergeSource<'_>> = tiles.iter().map(SourceRef::merge).collect();
         let (w, h) = (stack.width(), stack.height());
         self.gpu.as_mut()?.gather_flat(&merge, (tw as u32, th as u32), (w as u32, h as u32))

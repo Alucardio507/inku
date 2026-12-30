@@ -89,9 +89,16 @@ impl TileTextureCache {
             return false;
         }
         let vram = self.short.judged(vram);
-        // Atlas pages nothing is in any more go first, before it is short: that costs nothing shown.
-        // (A drawing that no longer fits leaves gigabytes of them, and all it had was given back.)
-        let empty = if is_low(vram, None, true) { self.gpu.as_mut().map_or(0, |gpu| gpu.release_empty_pages()) } else { 0 };
+        // Sources no layer shows and atlas pages nothing is in go first, before it is short: that
+        // costs nothing shown. (A drawing that no longer fits leaves gigabytes of empty pages, and
+        // all it had was given back.)
+        let empty = if is_low(vram, None, true) {
+            self.residency.spare = 0;
+            self.trim_sources(stack, 0);
+            self.gpu.as_mut().map_or(0, |gpu| gpu.release_empty_pages())
+        } else {
+            0
+        };
         self.short.gave_empty = empty > 0;
         if empty > 0 {
             inku_diag::log::info(format!("video memory gets short: gave back {} nothing was in", inku_diag::perf::format_bytes(empty)));
@@ -124,7 +131,7 @@ impl TileTextureCache {
             // (All of them at once, so their pages empty; a merge uploads again what it reads.)
             self.sources.retain(|_, source| !matches!(source.pixels, SourceRef::Slot(_)));
         } else {
-            self.trim_sources(stack);
+            self.trim_sources(stack, 0);
         }
         let freed = self.gpu.as_mut().map_or(0, |gpu| gpu.release_empty_pages());
         let dropped = held != (self.textures.len(), self.sources.len());

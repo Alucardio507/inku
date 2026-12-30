@@ -1,7 +1,7 @@
-//! The rings the canvas lets go of, one for each hit, the moment it is heard: a crisp line on the
+//! The rings the canvas lets go of, one for each kick, the moment it is heard: a crisp line on the
 //! canvas's border that shoots out, slows down, softens and is gone within a second (a hall keeps
-//! it a little longer). Its outline is the wave that was heard as it was let go of. Kicks throw the big ones, snares paler ones, and
-//! no other sound any: few enough to be told apart (`tune`). Where the music has an echo, a fainter ring follows after the echo's own
+//! it a little longer). Its outline is the wave that was heard as it was let go of. No other sound
+//! has any, nor has soft music: few enough to be told apart (`tune`). Where the music has an echo, a fainter ring follows after the echo's own
 //! delay. In a slow song they take their time, dim soon and linger as a faint line.
 
 use super::scope::Scope;
@@ -11,31 +11,13 @@ use inku_audio::Sound;
 
 /// Rings drawn at once.
 pub(super) const RINGS: usize = 12;
-/// A hit is noticed about this long after it began (s): its ring is that far on its way already.
+/// A kick is noticed about this long after it began (s): its ring is that far on its way already.
 const NOTICED: f32 = 0.02;
-/// Echoes of one hit shown.
+/// Echoes of one kick shown.
 const REPEATS: i32 = 1;
-
-#[derive(Clone, Copy, PartialEq)]
-enum Hit {
-    Kick,
-    Snare,
-}
-
-impl Hit {
-    /// How far it gets (of the window's longer side), how soon it slows down and fades (s), how
-    /// strong it is, its colour (0 = the bass's .. 1 = the voice's), how thick its line.
-    fn how(self) -> (f32, f32, f32, f32, f32) {
-        match self {
-            Hit::Kick => (K::RingKickFar.get(), K::RingKickLife.get(), 1.0, 0.0, 1.0),
-            Hit::Snare => (K::RingSnareFar.get(), K::RingSnareLife.get(), 0.75, 1.0, 0.7),
-        }
-    }
-}
 
 #[derive(Clone, Copy)]
 struct Ring {
-    hit: Hit,
     /// (Below 0: an echo yet to come.)
     age: f32,
     strength: f32,
@@ -50,10 +32,8 @@ struct Ring {
 pub(super) struct Rings {
     all: Vec<Ring>,
     beats: u32,
-    snaps: u32,
-    /// Since the last one, and what threw it (s).
+    /// Since the last one (s).
     since: f32,
-    last: Hit,
     /// How fast the song is and how soon its light dims (`Song`).
     speed: f32,
     hush: f32,
@@ -61,11 +41,11 @@ pub(super) struct Rings {
 
 impl Rings {
     pub(super) fn new() -> Rings {
-        Rings { all: Vec::new(), beats: 0, snaps: 0, since: 1e6, last: Hit::Snare, speed: 1.0, hush: 0.0 }
+        Rings { all: Vec::new(), beats: 0, since: 1e6, speed: 1.0, hush: 0.0 }
     }
 
     /// `loud`: how loud it is, 0..1; `speed`, `hush`, `fire`, `pulse`: the song's (`Song`).
-    /// (Calm music has soft slow rings, and none where nothing is really struck.)
+    /// (There are none where nothing is really struck.)
     pub(super) fn advance(&mut self, dt: f32, sound: &Sound, loud: f32, speed: f32, hush: f32, (fire, pulse): (f32, f32)) {
         (self.speed, self.hush) = (speed * (0.7 + 0.3 * fire), hush);
         self.since += dt;
@@ -73,28 +53,21 @@ impl Rings {
             r.age += dt;
         }
         self.all.retain(|r| r.age < 5.0 * r.fades);
-        // (Even a soft hit has its ring.)
-        let force = |f: f32| (0.35 + 0.65 * f) * (0.35 + 0.65 * loud) * (0.4 + 0.65 * fire);
-        if sound.snaps > self.snaps {
-            self.throw(Hit::Snare, force(sound.snap_force), sound);
+        if sound.beats > self.beats && self.since >= K::RingGap.get() {
+            // (Even a soft kick has its ring.)
+            self.throw((0.35 + 0.65 * sound.beat_force) * (0.35 + 0.65 * loud) * (0.4 + 0.65 * fire) * pulse, sound);
         }
-        if sound.beats > self.beats {
-            self.throw(Hit::Kick, force(sound.beat_force) * pulse, sound);
-        }
-        (self.beats, self.snaps) = (sound.beats, sound.snaps);
+        self.beats = sound.beats;
     }
 
-    fn throw(&mut self, hit: Hit, strength: f32, sound: &Sound) {
-        if self.since < K::RingGap.get() && !(hit == Hit::Kick && self.last == Hit::Snare) {
-            return;
-        }
-        (self.since, self.last) = (0.0, hit);
-        let fades = hit.how().1 * (1.0 + 0.8 * sound.tail) * self.speed.powf(-0.8);
+    fn throw(&mut self, strength: f32, sound: &Sound) {
+        self.since = 0.0;
+        let fades = K::RingKickLife.get() * (1.0 + 0.8 * sound.tail) * self.speed.powf(-0.8);
         let shape = Scope::outline(sound);
-        self.add(Ring { hit, age: NOTICED, strength, fades, hush: self.hush, shape });
+        self.add(Ring { age: NOTICED, strength, fades, hush: self.hush, shape });
         if sound.echo > 0.15 {
             for i in 1..=REPEATS {
-                self.add(Ring { hit, age: NOTICED - i as f32 * sound.echo_after, strength: strength * (K::RingEcho.get() * sound.echo).powi(i), fades, hush: self.hush, shape });
+                self.add(Ring { age: NOTICED - i as f32 * sound.echo_after, strength: strength * (K::RingEcho.get() * sound.echo).powi(i), fades, hush: self.hush, shape });
             }
         }
     }
@@ -102,7 +75,7 @@ impl Rings {
     /// (With no room left, the one least seen makes way.)
     fn add(&mut self, ring: Ring) {
         if self.all.len() >= RINGS {
-            let seen = |r: &Ring| r.strength * r.hit.how().2 * (-r.age.max(0.0) / r.fades).exp();
+            let seen = |r: &Ring| r.strength * (-r.age.max(0.0) / r.fades).exp();
             let least = (0..self.all.len()).min_by(|&a, &b| seen(&self.all[a]).total_cmp(&seen(&self.all[b]))).expect("full");
             if seen(&self.all[least]) > seen(&ring) {
                 return;
@@ -116,15 +89,14 @@ impl Rings {
         !self.all.is_empty()
     }
 
-    /// For sound.wgsl: how far out (px), how strong, its colour, how thick its line; and its age (s).
+    /// For sound.wgsl: how far out (px), how strong; and its age (s).
     /// `size`: the window's longer side (px).
     pub(super) fn draw(&self, size: f32, heard: &mut Heard) {
         for (i, r) in self.all.iter().filter(|r| r.age >= 0.0).enumerate() {
-            let (far, _, strong, colour, thick) = r.hit.how();
             let x = r.age / r.fades;
             // (Gone for good at the end of its life, not merely faint.)
             let left = super::dimmed(x, r.hush) * (1.0 - x / 5.0).max(0.0);
-            heard.rings[i] = [far * size * (1.0 - (-0.8 * x).exp()), r.strength * strong * left * K::Rings.get(), colour, thick];
+            heard.rings[i] = [K::RingKickFar.get() * size * (1.0 - (-0.8 * x).exp()), r.strength * left * K::Rings.get(), 0.0, 0.0];
             heard.ages[i / 4][i % 4] = r.age;
             heard.shapes[i] = fours(&r.shape);
         }
@@ -142,7 +114,7 @@ mod tests {
     }
 
     #[test]
-    fn a_hit_is_a_ring_at_once_and_soon_gone() {
+    fn a_kick_is_a_ring_at_once_and_soon_gone() {
         let mut rings = Rings::new();
         let hit = Sound { beats: 1, beat_force: 1.0, ..Sound::default() };
         rings.advance(0.01, &hit, 1.0, 1.0, 0.0, (1.0, 1.0));
@@ -188,12 +160,10 @@ mod tests {
     #[test]
     fn however_quick_the_drums_there_are_few_rings() {
         let mut rings = Rings::new();
-        // (Sixteen kicks a second, and hats and notes, which have none.)
+        // (Sixteen kicks a second, and snares, hats and notes, which have none.)
         for i in 0..100 {
-            rings.advance(0.01, &Sound { ticks: i, notes: i, beats: i / 6, beat_force: 0.8, ..Sound::default() }, 1.0, 1.0, 0.0, (1.0, 1.0));
+            rings.advance(0.01, &Sound { ticks: i, notes: i, snaps: i, beats: i / 6, beat_force: 0.8, ..Sound::default() }, 1.0, 1.0, 0.0, (1.0, 1.0));
         }
         assert!((2..=5).contains(&rings.all.len()), "{}", rings.all.len());
-        rings.advance(0.01, &Sound { snaps: 1, beats: 99, ..Sound::default() }, 1.0, 1.0, 0.0, (1.0, 1.0));
-        assert!(rings.all.iter().any(|r| r.hit == Hit::Kick));
     }
 }

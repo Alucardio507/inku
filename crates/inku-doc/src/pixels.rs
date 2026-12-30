@@ -31,6 +31,32 @@ impl PixelMap {
             }
         }
     }
+
+    /// `apply` to many pixels, in place. (A colour is the same for every pixel of one opacity:
+    /// looked up, not worked out each time.)
+    pub(super) fn over(self) -> impl Fn(&mut [u32]) + Send + Sync {
+        let by_alpha: [u32; 256] = std::array::from_fn(|a| self.apply(u32::from_ne_bytes([0, 0, 0, a as u8])));
+        move |pix: &mut [u32]| match self {
+            PixelMap::Invert => pix.iter_mut().for_each(|v| *v = invert(*v)),
+            PixelMap::Colour(_) => pix.iter_mut().for_each(|v| {
+                if let a @ 1.. = v.to_ne_bytes()[3] {
+                    *v = by_alpha[a as usize];
+                }
+            }),
+        }
+    }
+
+    /// `apply` to a whole tile. (Paper and flat fills: one allocation for all of them, before and after.)
+    pub(super) fn tile(self, pix: &Arc<Vec<u32>>) -> Arc<Vec<u32>> {
+        match tile::shared_colour(pix) {
+            Some(colour) => tile::shared_uniform(self.apply(colour)),
+            None => {
+                let mut new = pix.to_vec();
+                self.over()(&mut new);
+                Arc::new(new)
+            }
+        }
+    }
 }
 
 fn invert(value: u32) -> u32 {
@@ -120,11 +146,11 @@ impl Doc {
     }
 
     /// Every pixel drawn becomes `map` of it, as one undoable edit. Returns whether anything
-    /// changed. `tile_for_write` only does the bookkeeping (revision, history; the undo
-    /// keeps the tile's own pixels), and the pixels are worked out on all cores, a tile each,
-    /// with its undo patch in the same pass (reading a 16k layer once more to find what changed
-    /// took half as long again). The tiles' new revisions say they are a map of the old ones
-    /// (`RenderMeta::from`).
+    /// changed. `tile_for_write` only does the bookkeeping (revision, history), and the pixels
+    /// are worked out on all cores, a tile each, with its undo patch in the same pass (reading a
+    /// 16k layer once more to find what changed took half as long again): the tile's own pixels,
+    /// or none if a map gives them back (`PatchPixels::Mapped`). The tiles' new revisions say
+    /// they are a map of the old ones (`RenderMeta::from`).
     fn map_every_pixel(&mut self, map: PixelMap) -> bool {
         let _part = inku_diag::part("layer: map every pixel");
         self.end_stroke();
@@ -138,32 +164,29 @@ impl Doc {
         }
         self.maps += 1;
         let undoes = std::sync::atomic::AtomicBool::new(map == PixelMap::Invert);
-        // (A colour is the same for every pixel of one opacity: looked up, not worked out each time.)
-        let by_alpha: [u32; 256] = std::array::from_fn(|a| map.apply(u32::from_ne_bytes([0, 0, 0, a as u8])));
+        let over = map.over();
         let mut work: Vec<(usize, &mut Tile, Option<Patch>)> =
             self.tiles.iter_mut().enumerate().filter_map(|(idx, slot)| Some((idx, slot.as_deref_mut()?, None))).collect();
         par_each(&mut work, |(idx, tile, patch)| {
-            let mapped = match (tile::shared_colour(&tile.pix), map) {
-                // Paper and flat fills: one allocation for all of them, before and after.
-                (Some(colour), _) => {
-                    let new = map.apply(colour);
-                    Mapped { pix: tile::shared_uniform(new), changed: new != colour, premultiplied: premultiplied(colour) }
-                }
-                (None, PixelMap::Invert) => map_pixels(&tile.pix, invert, premultiplied),
-                (None, PixelMap::Colour(_)) => map_pixels(&tile.pix, |v| match v.to_ne_bytes()[3] { 0 => v, a => by_alpha[a as usize] }, |_| true),
+            let mapped = match tile::shared_colour(&tile.pix) {
+                Some(colour) => Mapped { pix: map.tile(&tile.pix), changed: map.apply(colour) != colour, premultiplied: premultiplied(colour) },
+                None => map_pixels(&tile.pix, &over, map == PixelMap::Invert),
             };
             if !mapped.premultiplied {
                 undoes.store(false, AtomicOrdering::Relaxed);
             }
             if mapped.changed {
                 let before = std::mem::replace(&mut tile.pix, mapped.pix);
-                *patch = Some(Patch { tile: *idx, r: WHOLE_TILE, data: PatchPixels::of_tile(before) });
+                *patch = Some(Patch { tile: *idx, r: WHOLE_TILE, data: PatchPixels::of_tile(before), own: 0 });
             }
         });
-        let patches = work.into_iter().filter_map(|(_, _, patch)| patch).collect();
+        let back = undoes.into_inner().then_some(PixelMap::Invert);
+        let mut patches: Vec<Patch> = work.into_iter().filter_map(|(_, _, patch)| patch).collect();
+        if let Some(back) = back {
+            patches.iter_mut().for_each(|p| p.data = Some(PatchPixels::Mapped(back)));
+        }
         let changed = self.finish_stroke_with(None, Some(patches));
         if changed && let Some(entry) = self.undo.back_mut() {
-            let back = undoes.into_inner().then_some(PixelMap::Invert);
             entry.map = Some(MapStep { forth: map, back });
         }
         changed
@@ -283,23 +306,24 @@ impl Doc {
 }
 
 /// A tile's pixels put through a map, and what was seen on the way: whether any changed, and
-/// whether they were all `premultiplied` (asked for an inversion only).
+/// whether they were all `premultiplied` (true if not asked).
 struct Mapped {
     pix: Arc<Vec<u32>>,
     changed: bool,
     premultiplied: bool,
 }
 
-/// Every pixel of a tile through `f`, into a new buffer. (A few rows at a time: what is asked of
-/// them is then answered from the cache.)
-fn map_pixels(pix: &[u32], f: impl Fn(u32) -> u32, premultiplied: impl Fn(u32) -> bool) -> Mapped {
+/// The pixels of a tile through `map`, into a new buffer; `ask`: whether they are premultiplied.
+/// (A few rows at a time: what is asked of them is then answered from the cache.)
+fn map_pixels(pix: &[u32], map: impl Fn(&mut [u32]), ask: bool) -> Mapped {
     let mut out = Vec::with_capacity(pix.len());
     let (mut changed, mut ok) = (false, true);
     for old in pix.chunks(1024) {
         let from = out.len();
-        out.extend(old.iter().map(|&v| f(v)));
+        out.extend_from_slice(old);
+        map(&mut out[from..]);
         changed = changed || out[from..] != *old;
-        ok &= old.iter().fold(true, |ok, &v| ok & premultiplied(v));
+        ok &= !ask || old.iter().fold(true, |ok, &v| ok & premultiplied(v));
     }
     Mapped { pix: Arc::new(out), changed, premultiplied: ok }
 }

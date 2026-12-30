@@ -8,7 +8,7 @@
 //! * The main line (`line`) round the canvas swings where a pitch sounds, over the whole range the
 //!   music uses, deep below to high above; and the bass (`scope`) is
 //!   written round it as the groove of a record, moving out turn by turn.
-//! * Rings: every kick, snare and hat lets go of its own the moment it is heard (`rings`).
+//! * Rings: every kick lets go of its own the moment it is heard (`rings`), except in soft music.
 //! * Long notes (`notes`): one that is held grows a petal of light, each of the twelve at a place
 //!   of its own, as high as it is strong now.
 //! * Ripples: every pitch is a wave through the whole picture, so all of it moves with all of the

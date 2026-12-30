@@ -12,8 +12,8 @@ use super::*;
 /// What is ahead of the document, by (layer id, tile index).
 #[derive(Default)]
 pub(super) struct GpuAhead {
-    /// The sources a running stroke paints.
-    pub(super) sources: HashSet<(u64, usize)>,
+    /// The sources a running stroke paints, each in a slot nothing else uses.
+    pub(super) sources: HashMap<(u64, usize), Rc<GpuSlot>>,
     /// The positions whose pictures show what it paints (its sources' and their neighbours', by
     /// the gutter).
     pub(super) tiles: HashSet<(u64, usize)>,
@@ -81,15 +81,26 @@ impl TileTextureCache {
         owners.dedup();
         let mut table = vec![inku_compositor::NO_SLOT; (tw * th).max(0) as usize];
         let mut uploads = usize::MAX;
-        for (tx, ty) in owners {
+        let mut copies: Vec<(Rc<GpuSlot>, Rc<GpuSlot>, (u64, usize))> = Vec::new();
+        for &(tx, ty) in &owners {
             let at = (layer_id, (ty * tw + tx) as usize);
-            // (First touch: the source must hold the document's tile. No atlas room: the
-            // readback brings it.)
-            self.update_sources(stack, &[(layer_index, tx, ty)], &mut uploads);
-            let slot = self.source_current(stack, layer_index, tx, ty).then(|| self.paintable_source(stack, layer_index, tx, ty)).flatten();
-            let Some(slot) = slot else { continue };
-            self.ahead.sources.insert(at);
-            table[at.1] = GpuCanvas::slot_code(&slot).unwrap_or(inku_compositor::NO_SLOT);
+            // (First touch: the source must hold the document's tile. No atlas room, past 65535
+            // pages: the tile's picture goes without the stroke until it changes again.)
+            if !self.ahead.sources.contains_key(&at) {
+                self.update_sources(stack, &[(layer_index, tx, ty)], &mut uploads);
+                let painted = self.source_current(stack, layer_index, tx, ty).then(|| self.paintable_source(stack, layer_index, tx, ty)).flatten();
+                let Some((slot, copy_of)) = painted else { continue };
+                copies.extend(copy_of.map(|from| (from, slot.clone(), at)));
+                self.ahead.sources.insert(at, slot);
+            }
+        }
+        if !copies.is_empty() && !self.copy_sources(copies.iter().map(|(from, to, _)| (from, to)), None) {
+            for (.., at) in &copies {
+                self.ahead.sources.remove(at); // (as without atlas room)
+            }
+        }
+        for tile_index in owners.iter().map(|&(tx, ty)| (ty * tw + tx) as usize) {
+            table[tile_index] = self.ahead.sources.get(&(layer_id, tile_index)).and_then(|slot| GpuCanvas::slot_code(slot)).unwrap_or(inku_compositor::NO_SLOT);
         }
         if let Some(gpu) = self.gpu.as_mut() {
             gpu.scatter_brush(&outputs, &table, (tw as u32, th as u32));
@@ -130,8 +141,9 @@ impl TileTextureCache {
 
     /// The GPU stroke ended and all its readbacks are in the document: what was ahead takes the
     /// document's revision as it is. (Built again from the document instead, every painted tile
-    /// cost about 2 ms of CPU per stroke on a 4K picture.)
-    pub fn gpu_stroke_ended(&mut self, stack: &mut LayerStack) {
+    /// cost about 2 ms of CPU per stroke on a 4K picture.) `lost`: they are not all there, and
+    /// what it painted goes.
+    pub fn gpu_stroke_ended(&mut self, stack: &mut LayerStack, lost: bool) {
         let _part = inku_diag::part("stroke: end on the tiles");
         // The last dabs were applied with no pass since (the canvas ends the stroke at once): merged
         // now, while they still count as the stroke's.
@@ -139,11 +151,12 @@ impl TileTextureCache {
         let ahead = std::mem::take(&mut self.ahead);
         let tw = stack.tile_grid().0;
         let place = |tile_index: usize| (tile_index as i32 % tw, tile_index as i32 / tw);
-        for at in ahead.sources {
-            let (tx, ty) = place(at.1);
-            let own = index_of_id(stack, at.0).and_then(|i| stack.tile_source_revision(i, tx, ty));
-            if let (Some(own), Some(source)) = (own, self.sources.get_mut(&at)) {
-                source.revision = own;
+        for ((layer_id, tile_index), slot) in ahead.sources.into_iter().filter(|_| !lost) {
+            let (tx, ty) = place(tile_index);
+            let own = index_of_id(stack, layer_id).and_then(|i| stack.tile_source_revision(i, tx, ty));
+            // (0 is every layer's tile that never had pixels: nothing is kept for it.)
+            if let Some(own) = own.filter(|&own| own != 0) {
+                self.sources.entry((tile_index, own)).or_insert(Source { pixels: SourceRef::Slot(slot), used: self.tick });
             }
         }
         for at in ahead.positions {
@@ -157,7 +170,7 @@ impl TileTextureCache {
             let reduced = ahead.reduced.get(&at).map(|&(mip_factor, smooth)| TileKey { mip_factor, smooth, ..key });
             for key in [Some(key), reduced].into_iter().flatten() {
                 if let Some(entry) = self.textures.get_mut(&key) {
-                    entry.revision = meta.revision;
+                    entry.revision = if lost { NO_REVISION } else { meta.revision };
                 }
             }
         }

@@ -199,7 +199,7 @@ fn empty_pages_are_released_and_made_again() {
     assert_eq!(canvas.release_empty_pages(), 0, "every page is in use");
     slots.clear();
     let freed = canvas.release_empty_pages();
-    assert_eq!(freed, 2 * page as u64 * source_texel_bytes());
+    assert_eq!(freed, 2 * page as u64 * canvas.source_tile_bytes());
     assert_eq!(canvas.memory_bytes(), full - freed);
     assert!(canvas.read_slot(&kept).unwrap() == bytes(77), "a kept slot lost its pixels");
     let again: Vec<_> = (0..page * 2).map(|_| canvas.alloc_source().unwrap()).collect();
@@ -1016,9 +1016,9 @@ fn a_layer_goes_flat_and_back() {
 }
 
 /// `map_sources` does to slots exactly what the document's `PixelMap` does to its tiles, over
-/// several pages and more tiles than its scratch buffer takes at once.
+/// several pages and more tiles than its scratch buffer takes at once, in place and into others.
 #[test]
-fn sources_are_mapped_in_place_like_the_document() {
+fn sources_are_mapped_like_the_document() {
     use inku_doc::{PixelMap, TILE};
     let Some((mut canvas, _gtk)) = test_canvas() else { return };
     let n = (TILE * TILE) as usize;
@@ -1036,13 +1036,22 @@ fn sources_are_mapped_in_place_like_the_document() {
     // (The last one is left alone.)
     let refs: Vec<&GpuSlot> = slots.iter().map(|s| &**s).collect();
     for map in [PixelMap::Invert, PixelMap::Colour((200, 3, 91)), PixelMap::Invert] {
-        assert!(canvas.map_sources(&refs[..257], map));
+        let pairs: Vec<(&GpuSlot, &GpuSlot)> = refs[..257].iter().map(|&s| (s, s)).collect();
+        assert!(canvas.map_sources(&pairs, Some(map)));
         for px in &mut want[..257] {
             px.iter_mut().for_each(|v| *v = map.apply(*v));
         }
         for t in [0, 1, 100, 255, 256, 257] {
             let got = canvas.read_slot(refs[t]).expect("read back");
             assert!(bytemuck::cast_slice::<u8, u32>(&got) == want[t].as_slice(), "{map:?}: tile {t} differs from the document's");
+        }
+    }
+    let other = canvas.alloc_source().unwrap();
+    for map in [Some(PixelMap::Invert), None] {
+        assert!(canvas.map_sources(&[(refs[3], &*other)], map));
+        let there: Vec<u32> = want[3].iter().map(|&v| map.map_or(v, |map| map.apply(v))).collect();
+        for (slot, px) in [(&*other, &there), (refs[3], &want[3])] {
+            assert!(bytemuck::cast_slice::<u8, u32>(&canvas.read_slot(slot).unwrap()) == px.as_slice(), "{map:?} into another slot");
         }
     }
 }

@@ -28,14 +28,14 @@ pub(super) fn diff_patch(d: &Diff) -> Option<Patch> {
                 let a = (y * TILE + r.x0) as usize;
                 d.pix[a..a + w].iter().any(|&p| p != 0)
             });
-            changed.then_some(Patch { tile: d.idx, r, data: None })
+            changed.then_some(Patch { tile: d.idx, r, data: None, own: 0 })
         }
         // A whole tile: the patch keeps the pixels from before as they are (no copy).
         Backup::Copy(before) if (r.x0, r.y0, r.x1, r.y1) == (0, 0, TILE, TILE) => {
             if before.as_slice() == d.pix {
                 return None;
             }
-            Some(Patch { tile: d.idx, r, data: PatchPixels::of_tile(before.clone()) })
+            Some(Patch { tile: d.idx, r, data: PatchPixels::of_tile(before.clone()), own: 0 })
         }
         Backup::Copy(before) => {
             let mut data = Vec::with_capacity(w * h);
@@ -50,7 +50,7 @@ pub(super) fn diff_patch(d: &Diff) -> Option<Patch> {
             } else {
                 // Painting over paper is the common case: its undo data is all blank.
                 let blank = data.iter().all(|&p| p == 0);
-                Some(Patch { tile: d.idx, r, data: if blank { None } else { Some(PatchPixels::Raw(Arc::new(data))) } })
+                Some(Patch { tile: d.idx, r, data: if blank { None } else { Some(PatchPixels::Raw(Arc::new(data))) }, own: 0 })
             }
         }
         Backup::None => None,
@@ -59,19 +59,45 @@ pub(super) fn diff_patch(d: &Diff) -> Option<Patch> {
 
 /// `swap_patch` on a tile's own pixels: a whole-tile patch trades places with them (no pixel
 /// moves; an undo over a whole huge layer copied a gigabyte here), a smaller one is swapped in.
-pub(super) fn swap_tile(pix: &mut Arc<Vec<u32>>, p: &mut Patch) {
+/// `next`: swapping it back will be this map of the pixels, so none are kept for it.
+fn swap_tile(pix: &mut Arc<Vec<u32>>, p: &mut Patch, next: Option<PixelMap>) {
     if (p.r.x0, p.r.y0, p.r.x1, p.r.y1) != (0, 0, TILE, TILE) {
         swap_patch(Arc::make_mut(pix).as_mut_slice(), p);
         return;
     }
     p.unpack();
-    let mut data = match p.data.take() {
+    let next = next.map(PatchPixels::Mapped);
+    let new = match p.data.take() {
         Some(PatchPixels::Raw(data)) => data,
+        Some(PatchPixels::Mapped(map)) => match Arc::get_mut(pix) {
+            Some(own) if next.is_some() => {
+                map.over()(own);
+                p.data = next;
+                return;
+            }
+            _ => map.tile(pix),
+        },
         Some(_) => unreachable!("unpacked above"),
-        None => Arc::new(vec![0; (TILE * TILE) as usize]),
+        None => tile::shared_uniform(0),
     };
-    std::mem::swap(pix, &mut data);
-    p.data = PatchPixels::of_tile(data);
+    let old = std::mem::replace(pix, new);
+    p.data = next.or_else(|| PatchPixels::of_tile(old));
+}
+
+/// What swapping `p` in changes of a tile's pixels `pix` (canvas coordinates; None: nothing),
+/// looking at the part `r` of it that is on the canvas. `at`: where the tile starts.
+fn change_of(pix: &[u32], p: &Patch, r: IRect, (ox, oy): (i32, i32)) -> Option<Change> {
+    let (w, pw) = ((r.x1 - r.x0) as usize, (p.r.x1 - p.r.x0) as usize);
+    let mut mask = Vec::with_capacity(w * (r.y1 - r.y0) as usize);
+    for y in r.y0..r.y1 {
+        let now = &pix[(y * TILE + r.x0) as usize..][..w];
+        match &p.data {
+            Some(PatchPixels::Raw(then)) => mask.extend(now.iter().zip(&then[(y - p.r.y0) as usize * pw..]).map(|(a, b)| u8::from(a != b))),
+            Some(PatchPixels::Mapped(map)) => mask.extend(now.iter().map(|&v| u8::from(map.apply(v) != v))),
+            _ => mask.extend(now.iter().map(|&v| u8::from(v != 0))), // (blank)
+        }
+    }
+    mask.contains(&1).then_some(Change { r: IRect { x0: r.x0 + ox, y0: r.y0 + oy, x1: r.x1 + ox, y1: r.y1 + oy }, mask: Some(mask) })
 }
 
 /// Exchange a patch with the pixels it covers in one tile buffer (undo <-> redo).
@@ -103,6 +129,8 @@ pub(super) enum PatchPixels {
     Packed(Box<[u8]>),
     /// A whole tile of one colour.
     One(u32),
+    /// A whole tile that is this map of the pixels it is swapped with: none are kept.
+    Mapped(PixelMap),
 }
 
 impl PatchPixels {
@@ -128,14 +156,14 @@ impl Patch {
     /// The bytes its pixels take now.
     pub(super) fn bytes(&self) -> usize {
         match &self.data {
-            None | Some(PatchPixels::One(_)) => 0,
+            None | Some(PatchPixels::One(_) | PatchPixels::Mapped(_)) => 0,
             Some(PatchPixels::Raw(d)) => d.len() * 4,
             Some(PatchPixels::Packed(b)) => b.len(),
         }
     }
 
     /// Its pixels as they were taken, if it has any: `Raw`.
-    pub(super) fn unpack(&mut self) {
+    fn unpack(&mut self) {
         if let Some(PatchPixels::One(colour)) = self.data {
             self.data = Some(PatchPixels::Raw(tile::shared_uniform(colour)));
         } else if let Some(PatchPixels::Packed(bytes)) = &self.data {
@@ -143,7 +171,8 @@ impl Patch {
             let mut px = vec![0u32; n];
             // SAFETY: u32 -> u8 never violates alignment or validity; length is scaled by 4.
             let out = unsafe { std::slice::from_raw_parts_mut(px.as_mut_ptr() as *mut u8, n * 4) };
-            let done = zstd::bulk::decompress_to_buffer(bytes, out).expect("an undo patch packed here unpacks");
+            thread_local!(static UNPACKER: std::cell::RefCell<zstd::bulk::Decompressor<'static>> = std::cell::RefCell::new(zstd::bulk::Decompressor::new().expect("memory to unpack with")));
+            let done = UNPACKER.with_borrow_mut(|unpacker| unpacker.decompress_to_buffer(bytes, out)).expect("an undo patch packed here unpacks");
             assert_eq!(done, n * 4, "an undo patch unpacks to its own size");
             self.data = Some(PatchPixels::Raw(Arc::new(px)));
         }
@@ -176,6 +205,9 @@ pub(super) struct Patch {
     pub(super) r: IRect, // buffer coordinates
     /// The pixels of `r` to swap in; `None` = all blank (costs no memory).
     pub(super) data: Option<PatchPixels>,
+    /// The tile's source revision (`RenderMeta::own`) with them in, which it then has again: who
+    /// still holds that one needs nothing of it. (`finish_stroke_with` fills it in.)
+    pub(super) own: u64,
 }
 
 /// The pixels one tile changed in an undo / redo: the canvas rectangle that holds them and a
@@ -224,6 +256,8 @@ impl Doc {
         self.end_stroke();
         self.in_stroke = true;
         self.strokes = self.strokes.wrapping_add(1);
+        self.owns.clear();
+        self.owns.extend(self.render.iter().map(|m| m.own));
     }
 
     /// The number of the stroke being drawn, which moves where it rounds (see `blend::threshold`).
@@ -311,6 +345,8 @@ impl Doc {
         }
         // Sorted by tile: `swap` can then hand every patch its tile in one walk over the grid.
         patches.sort_unstable_by_key(|p| p.tile);
+        patches.iter_mut().for_each(|p| p.own = self.owns[p.tile]);
+        drop_later(saved);
         let changed: Vec<(usize, IRect)> = patches.iter().map(|p| (p.tile, p.r)).collect();
         let id = self.next_id;
         self.next_id += 1;
@@ -335,9 +371,15 @@ impl Doc {
                 Backup::Blank => self.tiles[idx] = None,
                 Backup::None => continue,
             }
-            // Rollback is a new pixel generation (only what the stroke wrote changes back).
-            mark_render(&mut self.render, self.tw, self.th, idx, touch);
+            self.mark_unwritten(idx, touch);
         }
+    }
+
+    /// The open stroke's writes to tile `idx`, inside `touch`, are taken back: its pictures are
+    /// new again (only what the stroke wrote changes back), the tile itself is what it was.
+    pub(super) fn mark_unwritten(&mut self, idx: usize, touch: IRect) {
+        mark_render(&mut self.render, self.tw, self.th, idx, touch);
+        self.render[idx].own = self.owns[idx];
     }
 
     /// Appends a history entry (a new action invalidates the redo branch) and trims the oldest
@@ -387,8 +429,8 @@ impl Doc {
         self.take_uniform();
         let Some(mut e) = self.undo.pop_back() else { return false };
         self.undo_bytes -= e.bytes;
-        let map = e.map.and_then(|m| m.back);
-        self.swap(&mut e, map);
+        let (map, next) = e.map.map_or((None, None), |m| (m.back, Some(m.forth)));
+        self.swap(&mut e, map, next);
         let id = e.id;
         self.redo.push(e);
         self.pack_patches(id);
@@ -402,63 +444,13 @@ impl Doc {
         self.take_packed();
         self.take_uniform();
         let Some(mut e) = self.redo.pop() else { return false };
-        let map = e.map.map(|m| m.forth);
-        self.swap(&mut e, map);
+        let (map, next) = e.map.map_or((None, None), |m| (Some(m.forth), m.back));
+        self.swap(&mut e, map, next);
         self.undo_bytes += e.bytes;
         let id = e.id;
         self.undo.push_back(e);
         self.pack_patches(id);
         true
-    }
-
-    /// Remember which pixels the step being undone / redone really changes (canvas coordinates),
-    /// by comparing each patch with the tile it is about to be swapped into, so the canvas can
-    /// glow on exactly those pixels and not on the whole bounding box of a stroke. (Only the part
-    /// on the canvas is compared: an edge tile reaches past it.) The comparison has a budget: a
-    /// step over a huge area reports its remaining tiles as fully changed instead of reading
-    /// every pixel. The patches are compared on all cores.
-    pub(super) fn record_changed(&mut self, patches: &[Patch]) {
-        let _part = inku_diag::part("undo: find what changed");
-        let mut budget: i64 = 16_000_000; // pixels compared
-        // Each patch cut to the canvas (tile coordinates), and whether the budget compares it.
-        let mut jobs: Vec<(&Patch, IRect, bool)> = Vec::with_capacity(patches.len());
-        for p in patches {
-            let (ox, oy) = self.tile_origin(p.tile);
-            let r = IRect { x0: p.r.x0, y0: p.r.y0, x1: p.r.x1.min(self.w - ox), y1: p.r.y1.min(self.h - oy) };
-            if r.x1 <= r.x0 || r.y1 <= r.y0 {
-                continue;
-            }
-            jobs.push((p, r, budget > 0));
-            budget -= (r.x1 - r.x0) as i64 * (r.y1 - r.y0) as i64;
-        }
-        let compare = |&(p, r, compared): &(&Patch, IRect, bool)| -> Option<Change> {
-            let (ox, oy) = self.tile_origin(p.tile);
-            let on_canvas = IRect { x0: r.x0 + ox, y0: r.y0 + oy, x1: r.x1 + ox, y1: r.y1 + oy };
-            if !compared {
-                return Some(Change { r: on_canvas, mask: None });
-            }
-            // (A dropped tile is blank; a patch with no pixels too. It was unpacked: `swap`.)
-            let tile = self.tiles[p.tile].as_deref().map(|t| t.pix.as_slice());
-            let other = match &p.data {
-                Some(PatchPixels::Raw(d)) => Some(d.as_slice()),
-                _ => None,
-            };
-            let (w, pw) = ((r.x1 - r.x0) as usize, (p.r.x1 - p.r.x0) as usize);
-            let mut mask = Vec::with_capacity(w * (r.y1 - r.y0) as usize);
-            for y in r.y0..r.y1 {
-                let at = (y * TILE + r.x0) as usize;
-                let base = (y - p.r.y0) as usize * pw;
-                match (tile.map(|t| &t[at..at + w]), other.map(|o| &o[base..base + w])) {
-                    (Some(now), Some(then)) => mask.extend(now.iter().zip(then).map(|(a, b)| u8::from(a != b))),
-                    (Some(one), None) | (None, Some(one)) => mask.extend(one.iter().map(|&v| u8::from(v != 0))),
-                    (None, None) => return None,
-                }
-            }
-            mask.contains(&1).then_some(Change { r: on_canvas, mask: Some(mask) })
-        };
-        let changed: Vec<Option<Change>> =
-            if jobs.len() >= PARALLEL_MIN_ITEMS { par_map(&jobs, compare) } else { jobs.iter().map(compare).collect() };
-        self.changed = changed.into_iter().flatten().collect();
     }
 
     /// Where tile `idx` starts on the canvas.
@@ -482,51 +474,59 @@ impl Doc {
     }
 
     /// Exchange each patch with the tile pixels it covers, and the entry's selection with the
-    /// current one (before <-> after). `map`: what that does to every pixel, if it is a map.
-    pub(super) fn swap(&mut self, e: &mut Entry, map: Option<PixelMap>) {
+    /// current one (before <-> after). `map`: what that does to every pixel, if it is a map;
+    /// `next`: what swapping it back will do.
+    ///
+    /// Which pixels really change is remembered (`changes`), so the canvas can glow on exactly
+    /// those and not on the whole bounding box of a stroke. That comparison has a budget: a step
+    /// over a huge area reports its remaining tiles as fully changed instead of reading every
+    /// pixel. A tile at a time on all cores, from packed to swapped: it stays in the core's cache.
+    pub(super) fn swap(&mut self, e: &mut Entry, map: Option<PixelMap>, next: Option<PixelMap>) {
         let _part = inku_diag::part("undo: swap the pixels");
-        let marks: Vec<(usize, IRect)> = e.patches.iter().map(|p| (p.tile, p.r)).collect();
-        let unpacking = inku_diag::part("undo: unpack the step");
-        if e.patches.len() >= PARALLEL_MIN_ITEMS {
-            par_each(&mut e.patches, Patch::unpack);
-        } else {
-            e.patches.iter_mut().for_each(Patch::unpack);
-        }
-        drop(unpacking);
-        self.record_changed(&e.patches); // (needs the pixels as they are before the swap)
-        {
-            // `end_stroke` sorts patches by tile, so one walk over the grid finds every tile.
-            // The patches are independent, so a big undo (a stroke over thousands of tiles)
-            // swaps them on all cores.
-            // (A shared tile is copied before it is written: in the parallel part too, a step
-            // over the whole of a huge layer copies a gigabyte.)
-            let mut work: Vec<(&mut Arc<Vec<u32>>, &mut Patch)> = Vec::with_capacity(e.patches.len());
-            let mut tiles = self.tiles.iter_mut().enumerate();
-            for p in e.patches.iter_mut() {
+        let mut budget: i64 = 16_000_000; // pixels compared
+        let origins: Vec<(i32, i32)> = e.patches.iter().map(|p| self.tile_origin(p.tile)).collect();
+        // (`end_stroke` sorts patches by tile, so one walk over the grid finds every tile.)
+        let mut tiles = self.tiles.iter_mut().enumerate();
+        let (w, h) = (self.w, self.h);
+        let mut work: Vec<_> = e
+            .patches
+            .iter_mut()
+            .zip(origins)
+            .map(|(p, (ox, oy))| {
                 let slot = tiles.by_ref().find(|(i, _)| *i == p.tile).map(|(_, s)| s);
                 // (A tile left blank by its last step was dropped: it comes back blank.)
-                let tile = slot.expect("patched tile is on the grid").get_or_insert_with(|| Box::new(Tile::blank()));
-                work.push((&mut tile.pix, p));
+                let tile = slot.expect("patched tile is on the grid").get_or_insert_with(|| Box::new(Tile::of(tile::shared_uniform(0))));
+                // (Only the part on the canvas is looked at: an edge tile reaches past it.)
+                let r = IRect { x0: p.r.x0, y0: p.r.y0, x1: p.r.x1.min(w - ox), y1: p.r.y1.min(h - oy) };
+                let compared = budget > 0;
+                budget -= i64::from((r.x1 - r.x0).max(0)) * i64::from((r.y1 - r.y0).max(0));
+                (&mut tile.pix, p, r, (ox, oy), compared, None)
+            })
+            .collect();
+        let step = |(pix, p, r, at, compared, change): &mut (&mut Arc<Vec<u32>>, &mut Patch, IRect, (i32, i32), bool, Option<Change>)| {
+            p.unpack();
+            if r.x1 > r.x0 && r.y1 > r.y0 {
+                *change = if *compared {
+                    change_of(pix, p, *r, *at)
+                } else {
+                    Some(Change { r: IRect { x0: r.x0 + at.0, y0: r.y0 + at.1, x1: r.x1 + at.0, y1: r.y1 + at.1 }, mask: None })
+                };
             }
-            if work.len() >= PARALLEL_MIN_ITEMS {
-                par_each(&mut work, |(pix, p)| swap_tile(pix, p));
-            } else {
-                for (pix, p) in work.iter_mut() {
-                    swap_tile(pix, p);
-                }
-            }
-        }
+            swap_tile(pix, p, next);
+        };
+        if work.len() >= PARALLEL_MIN_ITEMS { par_each(&mut work, step) } else { work.iter_mut().for_each(step) }
+        self.changed = work.into_iter().filter_map(|(.., change)| change).collect();
         let mut bytes = 0;
-        for p in &e.patches {
+        for p in &mut e.patches {
             bytes += p.bytes();
-        }
-        for &(idx, r) in &marks {
-            let was = self.render[idx].own;
-            mark_render(&mut self.render, self.tw, self.th, idx, r);
-            self.render[idx].from = map.map(|map| (was, map));
+            let was = self.render[p.tile].own;
+            mark_render(&mut self.render, self.tw, self.th, p.tile, p.r);
+            let meta = &mut self.render[p.tile];
+            meta.own = std::mem::replace(&mut p.own, was);
+            meta.from = map.map(|map| (was, map));
         }
         self.maps += u64::from(map.is_some());
-        self.share_uniform_later(&marks);
+        self.share_uniform_later(&e.patches.iter().map(|p| (p.tile, p.r)).collect::<Vec<_>>());
         if let Some(s) = e.sel.as_mut() {
             self.sel.swap_content(s);
             bytes += s.approx_bytes();

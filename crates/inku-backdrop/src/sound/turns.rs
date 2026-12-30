@@ -1,4 +1,4 @@
-//! Which effects there are beside what the canvas itself gives off (the main line, the hits' rings,
+//! Which effects there are beside what the canvas itself gives off (the main line, the kicks' rings,
 //! the light in the air): all at once they would only be noise. Each belongs to one kind of sound
 //! (`suits`), each as picky (its rarity in `tune`) as it takes, so that over many real songs none is always there and none hardly ever. The one whose sound is heard most
 //! leads for as long as that goes on, and is the stronger the more there is of it; where nothing stands out there is none.

@@ -203,6 +203,11 @@ impl GpuCanvas {
             Some(slot) => slot,
             None => {
                 let _part = inku_diag::part("tiles: new atlas page");
+                // (The other families' empty pages first: a drawing that changed much left more
+                // of them than it used itself.)
+                if self.memory_bytes() >= self.keep_pages {
+                    self.release_empty_pages();
+                }
                 // A new page: its first layer is handed out, the rest go to the free list.
                 let side = slot_side(exp);
                 let device = &self.context.device;
@@ -242,8 +247,18 @@ impl GpuCanvas {
         Some(Rc::new(GpuSlot { exp, page, layer, lists: self.lists.clone() }))
     }
 
-    /// Give the video memory of every page with no slot in use back to the driver; the bytes of
-    /// texels given back. (Work already sent or recorded keeps its page alive until it is done.)
+    /// What a page of family `exp` takes in video memory.
+    pub(super) fn page_bytes(&self, exp: u8) -> u64 {
+        let layer = match exp {
+            SOURCE => self.source_tile_bytes(),
+            0 => self.level0_tile_bytes(),
+            _ => u64::from(slot_side(exp)).pow(2) * 4,
+        };
+        layer * u64::from(self.page_layers)
+    }
+
+    /// Give the video memory of every page with no slot in use back to the driver; the bytes
+    /// given back. (Work already sent or recorded keeps its page alive until it is done.)
     pub fn release_empty_pages(&mut self) -> u64 {
         let mut freed = 0;
         for exp in 0..FAMILIES {
@@ -261,8 +276,7 @@ impl GpuCanvas {
                 if let Some(merge) = self.merge.as_mut() {
                     merge.forget_page(exp as u8, page);
                 }
-                let side = slot_side(exp as u8) as u64;
-                freed += side * side * 4 * self.page_layers as u64;
+                freed += self.page_bytes(exp as u8);
             }
         }
         if freed > 0 {
@@ -307,7 +321,7 @@ impl GpuCanvas {
         });
         let parts = uploads.iter().map(|(_, pixels)| (size(pixels), pixels));
         if !util::fill_buffer(&self.context, buffer, 0, parts, |pixels, mut to| to.copy_from_slice(inku_doc::as_bytes(pixels))) {
-            inku_diag::log::warn(format!("the GPU gave no memory for {} tiles: they show what was there before", uploads.len()));
+            inku_diag::log::warn(format!("the GPU gave no memory for {} tiles: what they show is wrong until they change", uploads.len()));
             return;
         }
         let mut encoder = self.context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inku canvas uploads") });

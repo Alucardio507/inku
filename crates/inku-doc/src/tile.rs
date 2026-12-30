@@ -14,9 +14,12 @@ pub(super) struct Tile {
 }
 
 impl Tile {
-    pub(super) fn from_pixels(pix: Vec<u32>) -> Self {
+    pub(super) fn of(pix: Arc<Vec<u32>>) -> Self {
         debug_assert_eq!(pix.len(), TILE_PIX);
-        Tile { pix: Arc::new(pix), backup: Backup::None, touch: IRect::EMPTY }
+        Tile { pix, backup: Backup::None, touch: IRect::EMPTY }
+    }
+    pub(super) fn from_pixels(pix: Vec<u32>) -> Self {
+        Self::of(Arc::new(pix))
     }
     pub(super) fn blank() -> Self {
         Self::from_pixels(vec![0; TILE_PIX])
@@ -222,6 +225,8 @@ pub(super) struct RenderMeta {
     pub(super) revision: u64,
     /// Changes whenever a pixel of the tile itself does (not its border: a neighbour's edit
     /// leaves it): the revision of the tile as a layer source. 0 = never had any pixels.
+    /// It stands for the pixels: undone and redone the tile has its old one again, and a copy
+    /// of the layer has the same. (Never the same one for other pixels at this place of the grid.)
     pub(super) own: u64,
     /// The tile at `own` is this map of what it was at that source revision (a whole-layer
     /// invert or recolour, its undo): who holds that one can work this one out (`LayerStack::tile_map`).

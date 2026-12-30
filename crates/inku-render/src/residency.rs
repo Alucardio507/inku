@@ -77,6 +77,8 @@ pub(super) struct Residency {
     /// The document's sources kept in slots (`LayerStack::source_tile_count`), and for which
     /// (document, content, structure) they were counted.
     pub(super) tiles: usize,
+    /// Sources no layer shows that may be kept besides (see `SPARE_SOURCE_BYTES`).
+    pub(super) spare: usize,
     pub(super) counted: Option<ContentStamp>,
     /// Video memory to assume instead of the device's (tests).
     pub(super) device_local_override: Option<u64>,
@@ -94,7 +96,7 @@ impl TileTextureCache {
     /// Decide whether the document is kept fully resident (the whole document within `resident_budget` of the device's video memory).
     pub(super) fn update_residency(&mut self, stack: &LayerStack, smooth: bool) {
         let _part = inku_diag::part("tiles: decide the residency");
-        let Some(gpu) = self.gpu.as_ref() else {
+        let Some(gpu) = self.gpu.as_mut() else {
             self.residency.on = false;
             return;
         };
@@ -110,12 +112,14 @@ impl TileTextureCache {
             budget = budget.min(measured_budget(vram.total, vram.others, (tw.max(0) * th.max(0)) as u64));
         }
         self.residency.budget = budget;
+        gpu.keep_pages = budget;
         // (The full-resolution pictures take their share too, one per position and segment at most:
         // a picture has a border, so it is counted in sources.)
         let (tile_bytes, picture_bytes) = (gpu.source_tile_bytes(), gpu.level0_tile_bytes());
         self.residency.tile_bytes = tile_bytes;
         let pictures = self.segments.len() * ((tw.max(0) * th.max(0)) as usize).min(self.residency.tiles);
         let units = self.residency.tiles + (pictures as u64 * picture_bytes).div_ceil(tile_bytes.max(1)) as usize;
+        self.residency.spare = (self.residency.budget.min(units as u64 * tile_bytes + SPARE_SOURCE_BYTES) / tile_bytes.max(1)).saturating_sub(units as u64) as usize;
         let on = !self.short.is_short() && resident_fits(units, tile_bytes, self.residency.budget, self.residency.on);
         if on != self.residency.on {
             self.residency.on = on;

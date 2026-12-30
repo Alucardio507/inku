@@ -360,6 +360,7 @@ fn watchdog(scenarios: &[&'static Scenario]) {
 
 /// Start the scripted run once the window is mapped; quits the application at the end.
 pub fn start(app: &gtk::Application, window: &gtk::ApplicationWindow, canvas: &InkCanvas, scenarios: Vec<&'static Scenario>, ui: Ui) {
+    inku_gpu::time_submits(); // (the frames that waited for the GPU say for which work)
     let run = Rc::new(RefCell::new(Run {
         scenarios,
         index: 0,

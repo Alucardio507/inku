@@ -126,26 +126,19 @@ knobs! {
         RippleSpeed = knob("ripple.speed", "Ripples: speed", 1.0, 0.0, 5.0, "How fast they run");
         RippleFar = knob("ripple.far", "Ripples: reach", 1.1, 0.1, 6.0, "How far from the canvas they go");
     }
-    "Rings of hits" {
+    "Rings of kicks" {
         Rings = knob("ring.amount", "Amount", 1.0, 0.0, 3.0, "How strong the rings are");
-        RingSoft = knob("ring.soft", "Soft or clean", 0.0, -1.0, 1.0, "-1 = always clean cuts, 0 = as the music is, 1 = always soft and wobbly");
         RingGap = knob("ring.gap", "Least time between (s)", 0.24, 0.02, 2.0, "Fewer rings, or more");
-        RingKickFar = knob("ring.kick_far", "Kick: reach", 0.34, 0.05, 1.2, "How far a kick's ring gets (share of the window)");
-        RingKickLife = knob("ring.kick_life", "Kick: life (s)", 0.25, 0.03, 2.0, "How soon a kick's ring slows down and fades");
-        RingSnareFar = knob("ring.snare_far", "Snare: reach", 0.27, 0.05, 1.2, "How far a snare's ring gets");
-        RingSnareLife = knob("ring.snare_life", "Snare: life (s)", 0.20, 0.03, 2.0, "How soon a snare's ring fades");
-        RingFront = knob("ring.front", "Soft: outline", 1.6, 0.0, 5.0, "Brightness of a soft ring's outline");
-        RingHalo = knob("ring.halo", "Soft: glow", 0.30, 0.0, 2.0, "Brightness of the glow behind it");
-        RingWide = knob("ring.wide", "Soft: width", 1.0, 0.2, 5.0, "How wide its outline is");
-        RingWobble = knob("ring.wobble", "Soft: wobble", 0.024, 0.0, 0.15, "How far the sound's shape swings it");
-        RingClean = knob("ring.clean", "Clean: brightness", 2.0, 0.0, 6.0, "Brightness of a clean ring");
-        RingCleanWobble = knob("ring.clean_wobble", "Clean: shape", 0.020, 0.0, 0.15, "How far the sound's shape swings a clean ring");
+        RingKickFar = knob("ring.kick_far", "Reach", 0.34, 0.05, 1.2, "How far a kick's ring gets (share of the window)");
+        RingKickLife = knob("ring.kick_life", "Life (s)", 0.25, 0.03, 2.0, "How soon a kick's ring slows down and fades");
+        RingClean = knob("ring.clean", "Brightness", 2.0, 0.0, 6.0, "How bright a ring is");
+        RingCleanWobble = knob("ring.clean_wobble", "Shape", 0.020, 0.0, 0.15, "How far the sound's shape swings a ring");
         RingBend = knob("ring.bend", "Bends the picture", 0.010, 0.0, 0.08, "How much a ring bends what it passes");
         RingInk = knob("ring.ink", "Opacity", 1.15, 0.0, 5.0, "How much a ring covers what is behind it");
         RingPart = knob("ring.part", "Colours part", 1.0, 0.0, 8.0, "How far red and blue part in a ring");
         RingEcho = knob("ring.echo", "Echo ring", 0.7, 0.0, 1.5, "How strong the second ring is where the music has an echo");
-        RingStrip = knob("ring.strip", "Clean: strip", 1.0, 0.1, 5.0, "How wide the strip of glass behind a clean ring is");
-        RingLines = knob("ring.lines", "Clean: hair lines", 0.75, 0.0, 3.0, "How strong the fine lines that follow it are");
+        RingStrip = knob("ring.strip", "Strip", 1.0, 0.1, 5.0, "How wide the strip of glass behind a ring is");
+        RingLines = knob("ring.lines", "Hair lines", 0.75, 0.0, 3.0, "How strong the fine lines that follow it are");
     }
     "Main line" {
         Line = knob("line.amount", "Brightness", 1.0, 0.0, 3.0, "How bright the line round the canvas is");
@@ -417,7 +410,7 @@ pub const DEFAULTS: Tuning = {
 pub const PARTS: [(&str, &[K]); 11] = [
     ("Light in the air", &[K::AirRing, K::AirMids, K::AirVoice, K::AirCrest, K::AirDrop]),
     ("Movement", &[K::BendBass, K::BendKick, K::BendHeld, K::BendSnap, K::BendVoice, K::BendNear, K::BendSweep, K::Ripples, K::Figure]),
-    ("Rings of hits", &[K::Rings]),
+    ("Rings of kicks", &[K::Rings]),
     ("Main line", &[K::Line, K::Echo]),
     ("Fluid", &[K::Fluid, K::FluidLiquid, K::FluidWash, K::FluidDark, K::Glass, K::GlassPace, K::GlassPrism, K::GlassRim]),
     ("Lens", &[K::LensBlur, K::LensGlow, K::LensTrails, K::LensChroma]),

@@ -37,7 +37,7 @@ const PAGES: [(&str, &[(&str, &str)]); 2] = [
             ("Colours", "Which colours of the drawing or cover are used, and how opaque they are."),
             ("Light in the air", "The soft waves of light the canvas gives off: bass, low mids, voice."),
             ("Movement", "How the picture is bent, pushed and twisted by hits and pitches."),
-            ("Rings of hits", "The outline each kick and snare lets go of. Hard music has clean cuts, soft music wobbly ones."),
+            ("Rings of kicks", "The outline each kick lets go of. Hard music has them, soft music none."),
             ("Main line", "The line round the canvas that swings with the sound."),
             ("Fluid", "What it is all made of: a fluid that streams out of the canvas and carries energy, which glows where it gathers."),
             ("Lens", "What it is all looked at through: depth of field, glow, trails of light, colours that part."),
@@ -960,6 +960,6 @@ mod tests {
             }
         }
         let card = |key: &str| card_of(KNOBS.iter().find(|k| k.key == key).expect("a knob"));
-        assert_eq!(["effect.spiral.picky", "look.dots", "scene.reeds", "scene.least", "ring.kick_far", "ring.amount", "ripple.high"].map(card), ["Spiral", "Pixels", "Reeds", "Choosing", "Kick", "", "Ripples"]);
+        assert_eq!(["effect.spiral.picky", "look.dots", "scene.reeds", "scene.least", "line.echo_flow", "ring.amount", "ripple.high"].map(card), ["Spiral", "Pixels", "Reeds", "Choosing", "More lines", "", "Ripples"]);
     }
 }

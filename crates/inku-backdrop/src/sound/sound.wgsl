@@ -23,7 +23,7 @@ struct Heard {
     room: vec4<f32>,   // how long sounds ring on, echo, its delay (spectrogram samples), how near it is; 0..1
     sides: vec4<f32>,  // how wide, getting darker -1 .. 1 brighter, vibrato, how the notes rub
     phases: array<vec4<f32>, 6>,   // how far each ripple has run (radians)
-    rings: array<vec4<f32>, 12>,   // a hit's ring: how far out (px), how strong, bass's colour 0 .. 1 voice's, how thick
+    rings: array<vec4<f32>, 12>,   // a kick's ring: how far out (px), how strong
     ages: array<vec4<f32>, 3>,     // how long ago each was let go of (s)
     spec: array<vec4<f32>, 1152>,  // the spectrogram: 96 moments, newest first, of the 48 steps
     past: array<vec4<f32>, 128>, // the same four as `now` over the last two seconds, newest first
@@ -32,7 +32,7 @@ struct Heard {
     turn: vec4<f32>,   // the needle's place (turns), samples a turn, how far behind the newest sample it is (negative); how soon light dims to a faint rest
     wave: array<vec4<f32>, 128>,   // how far out the main line is: 256 points of the left side, as many of the right
     groove: array<vec4<f32>, 512>, // the slow part of the sound, newest first
-    shapes: array<vec4<f32>, 192>, // each ring's outline, 64 points
+    shapes: array<vec4<f32>, 192>, // each kick's ring's outline, 64 points
     long: array<vec4<f32>, 24>, // two for each of the twelve notes: how strong, since when it is held (s), how loose, a beat (s); which of the two inks, how strong now, how rough
     figure: vec4<f32>, // the song's figure: how many lobes it had, how many it has, how far from one to the other
     bent: vec4<f32>,   // how deep they are, how sharp, how far they whirl (signed), how rough
@@ -119,8 +119,7 @@ fn towards(turn: f32) -> f32 {
 }
 
 struct Hits {
-    bass: vec3<f32>,  // light in the bass's colour as red, green and blue see it, in the voice's
-    voice: vec3<f32>,
+    light: vec3<f32>, // in the bass's colour, as red, green and blue see it
     steep: f32,       // how they rise or fall outwards: that bends the picture
 };
 
@@ -130,13 +129,15 @@ fn stroke(d: f32, half_: f32) -> f32 {
     return clamp((half_ - abs(d)) / px + 0.5, 0.0, 1.0) * min(half_ / (0.5 * px), 1.0);
 }
 
-// The rings hits let go of, in the direction `turn`, `at_` as `loosened` has it. A hard hit's is clean; a soft or a sung one's (and in soft music
-// all of them) is a wobbly outline in the liquid: it opens into the song's figure (`swayed`: how far out it is seen there), wider and softer as it
-// goes, and where it lies under a slope of the glass (`parted`, px) its colours come apart.
-// The clean one: a front as sharp as a cut, drawn by
-// the sound it left with: bold where that was loud, a hair or nothing where it was still. Hair lines follow
+// The rings kicks let go of, in the direction `turn`, `at_` as `loosened` has it; soft music has none. Each is a front as sharp as a
+// cut, drawn by the sound it left with: bold where that was loud, a hair or nothing where it was still. Hair lines follow
 // it closer and closer, and the strip between is glass.
-fn hits(at_: vec2<f32>, swayed: f32, turn: f32, parted: f32) -> Hits {
+fn hits(at_: vec2<f32>, turn: f32) -> Hits {
+    var out = Hits(vec3<f32>(0.0), 0.0);
+    let clean = smoothstep(0.75, 0.35, 0.85 * (1.0 - min(u.sound.scenes[1].z, smoothstep(0.30, 0.70, u.sound.fire.x))));
+    if clean < 0.01 {
+        return out;
+    }
     let away = at_.x;
     let pitch = abs(turn) / 3.14159265;
     // (Between two ranges as between their middles: a step would break the line.)
@@ -146,42 +147,21 @@ fn hits(at_: vec2<f32>, swayed: f32, turn: f32, parted: f32) -> Hits {
     let size = u.sound.middle.z;
     let wet = 1.0 + 1.2 * u.sound.room.x;
     let fine_ = clamp(size / 1500.0, 0.75, 1.6);
-    var out = Hits(vec3<f32>(0.0), vec3<f32>(0.0), 0.0);
     for (var i = 0; i < 12; i++) {
         let r = u.sound.rings[i];
         if r.y < 0.004 {
             continue;
         }
-        let soft = smoothstep(0.35, 0.75, tune(K_RING_SOFT) + 0.75 * r.z + 0.85 * (1.0 - min(u.sound.scenes[1].z, smoothstep(0.30, 0.70, u.sound.fire.x))));
-        if soft > 0.01 {
-            let far = smoothstep(0.0, 0.6 * size, r.x);
-            let line = (1.3 + size * 0.0075 * far * wet) * (0.6 + 0.4 * r.w) * tune(K_RING_WIDE);
-            let glow = size * (0.007 + 0.045 * far) * r.w * wet;
-            if swayed < r.x + 6.0 * line + 0.08 * size && swayed > r.x - 5.0 * glow - 0.08 * size {
-                let opened = smoothstep(0.0, 0.16 * size, r.x);
-                let x = swayed - r.x - opened * size * tune(K_RING_WOBBLE) * r.w * there * shape_of(i, turn);
-                let xs = x - vec3<f32>(1.0, 0.0, -1.0) * (tune(K_RING_PART) * size * 0.007 * opened * u.sound.fire.y + parted);
-                let front = exp(-xs * xs / (line * line));
-                let v = soft * r.y * (tune(K_RING_FRONT) * front + tune(K_RING_HALO) * select(exp(xs / glow), front, xs > vec3<f32>(0.0)));
-                out.bass += v * (1.0 - r.z);
-                out.voice += v * r.z;
-                let mid = exp(-x * x / (line * line));
-                out.steep += soft * r.y * r.w * (select(exp(x / glow), mid, x > 0.0) - mid + x / line * mid);
-            }
-        }
-        if soft > 0.99 {
-            continue;
-        }
-        let strip = tune(K_RING_STRIP) * size * (0.012 + 0.030 * smoothstep(0.0, 0.2 * size, r.x)) * (0.6 + 0.4 * r.w) * wet;
+        let strip = tune(K_RING_STRIP) * size * (0.012 + 0.030 * smoothstep(0.0, 0.2 * size, r.x)) * wet;
         if away > r.x + 0.05 * size || away < r.x - 2.2 * strip - 0.05 * size {
             continue;
         }
         let loose = smoothstep(0.0, 0.16 * size, r.x);
         let own = shape_of(i, turn) * there;
-        let x = (away - r.x - loose * size * tune(K_RING_CLEAN_WOBBLE) * r.w * own) / at_.y;
+        let x = (away - r.x - loose * size * tune(K_RING_CLEAN_WOBBLE) * own) / at_.y;
         let bold = mix(0.7, smoothstep(0.02, 0.50, abs(own)), loose);
         let xs = x - vec3<f32>(1.0, 0.0, -1.0) * tune(K_RING_PART) * size * 0.006 * loose * u.sound.fire.y; // (red ahead)
-        let half_ = (0.45 + (0.5 + 1.3 * r.w) * bold) * fine_;
+        let half_ = (0.45 + 1.8 * bold) * fine_;
         var line = vec3<f32>(stroke(xs.x, half_), stroke(xs.y, half_), stroke(xs.z, half_)) * (0.35 + 0.65 * bold);
         var back = 0.0;
         for (var k = 1; k < 4; k++) {
@@ -190,11 +170,9 @@ fn hits(at_: vec2<f32>, swayed: f32, turn: f32, parted: f32) -> Hits {
         let t = -x / strip;
         let within = f32(x < 0.0) * exp(-2.2 * max(t, 0.0));
         line += vec3<f32>(tune(K_RING_LINES) * back * (0.25 + 0.75 * bold) + 0.16 * within * (0.3 + 0.7 * bold));
-        let v = tune(K_RING_CLEAN) * (1.0 - soft) * r.y * line;
-        out.bass += v * (1.0 - r.z);
-        out.voice += v * r.z;
+        out.light += tune(K_RING_CLEAN) * clean * r.y * line;
         let lens = clamp(t, 0.0, 1.0);
-        out.steep += 1.6 * (1.0 - soft) * r.y * r.w * (0.35 + 0.65 * bold) * sin(lens * 6.2831853) * (1.0 - lens);
+        out.steep += 1.6 * clean * r.y * (0.35 + 0.65 * bold) * sin(lens * 6.2831853) * (1.0 - lens);
     }
     return out;
 }
@@ -454,7 +432,7 @@ fn sounding(place: vec2<f32>) -> Seen {
     let still_away = max(canvas_distance(still), 0.0);
     let still_turn = atan2(still_on.x, still_on.y);
     let still_rounder = loosened(still, still_away);
-    let struck = hits(still_rounder, gone, still_turn, under * 0.012 * size);
+    let struck = hits(still_rounder, still_turn);
     // (The other lines are firmer than the rest in a storm: wound up as far as that they would be a tangle.)
     let laid_ = still - 0.75 * u.sound.storm.x * moved;
     let laid_on = laid_ - u.sound.middle.xy;
@@ -482,7 +460,7 @@ fn sounding(place: vec2<f32>) -> Seen {
     let long = petals(in_away, atan2(in_on.x, in_on.y), dot(in_on, in_on) / max(dot(in_on, out), 0.3 * length(in_on)));
     let more = 1.0 + 0.7 * u.sound.grown.x;
     // How far red and blue part here: the kick everywhere, more where a wave passes.
-    let parted = share * (1.0 - 0.6 * light) * u.sound.fire.y * tune(K_COLOUR_APART_WAVES) * size * (0.45 * kick * wildly() + 0.7 * w.x + 1.6 * abs(steep) + 0.5 * (struck.bass.y + struck.voice.y) + 0.5 * abs(waves.w) + 1.3 * lines_.pressed) * (1.0 + 0.8 * u.sound.sides.w);
+    let parted = share * (1.0 - 0.6 * light) * u.sound.fire.y * tune(K_COLOUR_APART_WAVES) * size * (0.45 * kick * wildly() + 0.7 * w.x + 1.6 * abs(steep) + 0.5 * struck.light.y + 0.5 * abs(waves.w) + 1.3 * lines_.pressed) * (1.0 + 0.8 * u.sound.sides.w);
     // (Held well within the way from the canvas to here: past that a colour would find nothing but the canvas's border, and
     // fill all up to some line round it.)
     let apart = parted * held(parted, 0.002 * size + 0.022 * size * away / (away + 0.10 * size));
@@ -565,7 +543,7 @@ fn sounding(place: vec2<f32>) -> Seen {
     // For the lens: what gives light, each in its ink, and how far from the plane in focus this is: that is where the canvas is and moves
     // out a little with every kick. (The main line and what is right beside it stay sharp.)
     let clear_ = smoothstep(0.0, 0.03 * size, away);
-    let a = min(0.5 * hits_light(struck) * tune(K_RING_INK) + 0.4 * lines.x, 1.2);
+    let a = min(0.5 * struck.light.y * tune(K_RING_INK) + 0.4 * lines.x, 1.2);
     let b = min(mote.ink.y + 0.4 * lines.y + 0.35 * lines_.pressed * tilt, 1.5);
     let c = 0.9 * line_.y + 1.1 * lines_.light.y;
     let gives = clear_ * (a * vec4<f32>(max(linear(ink_a), vec3<f32>(0.0)), 1.0) + b * vec4<f32>(max(linear(ink_b), vec3<f32>(0.0)), 1.0) + c * vec4<f32>(max(linear(u.sound.inks[2].xyz), vec3<f32>(0.0)), 1.0));
@@ -591,7 +569,6 @@ fn sounding(place: vec2<f32>) -> Seen {
         let c = select(i, 1, printed); // (a dot is whole: its colours do not part)
         let part = f32(1 - c) * apart; // red ahead, blue behind
         var lab = textureSampleLevel(coarse_look, smoothly, small(looks + free * ((airy_bend + slope * glassy) * (1.0 + 0.10 * f32(1 - c)) - prism * f32(1 - c) + (1.0 - torn) * (out * part + sideways * f32(1 - c)))), 0.0).xyz;
-        let hit = vec2<f32>(struck.bass[c], struck.voice[c]);
         let v = arriving(gone, side, -part * 2.0);
         let ring = (pow(max(v.x, 0.0), sharp) + 0.2 * halo) * (0.65 + 0.7 * tone) * 0.70 + front;
         let reach = max(away - part * 1.6, 0.0) / tall;
@@ -608,7 +585,7 @@ fn sounding(place: vec2<f32>) -> Seen {
         var ink = vec2<f32>(tune(K_COLOUR_INK_BASS), tune(K_COLOUR_INK_VOICE)) * (1.0 - exp(-much));
         // Sorted: brightest where the column begins, as loud as its pitch is.
         ink = mix(ink, clamp(ink * (1.5 - 1.2 * column.x) + vec2<f32>(0.45 * level * (1.0 - column.x) * (1.0 - column.x), 0.0), vec2<f32>(0.0), vec2<f32>(0.85)), column.y);
-        ink = 1.0 - (1.0 - ink) * exp(-tune(K_RING_INK) * share * vec2<f32>(0.75, 0.55) * hit);
+        ink.x = 1.0 - (1.0 - ink.x) * exp(-0.75 * tune(K_RING_INK) * share * struck.light[c]);
         ink *= mix(0.65, 1.0, faint);
         if printed {
             // (A dot is there or it is not; hats fill them in.)
@@ -671,7 +648,7 @@ fn sounding(place: vec2<f32>) -> Seen {
     }
     let view = i32(u.sound.figure.w); // (`stage::VIEWS`)
     if view > 0 {
-        return Seen(viewed(view, vec4<f32>(textureSampleLevel(coarse_deep, smoothly, small(s), 0.0).xy, sheet_.xy), vec4<f32>(w.xyz, airy), waves.xy / (0.02 * size), s + bend - exact, vec3<f32>(inked, max(max(line_.y, 0.6 * hits_light(struck)), max(shape_a, shape_b.y)))), vec4<f32>(0.0), 0.0);
+        return Seen(viewed(view, vec4<f32>(textureSampleLevel(coarse_deep, smoothly, small(s), 0.0).xy, sheet_.xy), vec4<f32>(w.xyz, airy), waves.xy / (0.02 * size), s + bend - exact, vec3<f32>(inked, max(max(line_.y, 0.6 * struck.light.y), max(shape_a, shape_b.y)))), vec4<f32>(0.0), 0.0);
     }
     return Seen(colour, all_, blur);
 }
@@ -692,10 +669,6 @@ fn spread(c: vec3<f32>) -> f32 {
 fn unlike(v: array<vec3<f32>, 3>) -> f32 {
     let off = max(abs(v[0] - v[1]), abs(v[2] - v[1]));
     return max(off.x, max(off.y, off.z));
-}
-
-fn hits_light(h: Hits) -> f32 {
-    return h.bass.y + h.voice.y;
 }
 
 // One of the things the picture is made of, by itself, for who works on it.

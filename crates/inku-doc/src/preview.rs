@@ -276,7 +276,7 @@ impl Doc {
                         Backup::Copy(before) => t.pix = before,
                         Backup::Blank => *tile = None,
                     }
-                    mark_render(&mut self.render, self.tw, self.th, idx, touched);
+                    self.mark_unwritten(idx, touched);
                 }
             }
         }

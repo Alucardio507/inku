@@ -31,6 +31,13 @@ pub fn part(name: &'static str) -> Part {
     Part(name, Instant::now())
 }
 
+impl Part {
+    /// It is only known at the end what the time went into: time it as `name` instead.
+    pub fn turned_out(&mut self, name: &'static str) {
+        self.0 = name;
+    }
+}
+
 impl Drop for Part {
     fn drop(&mut self) {
         let took = self.1.elapsed();

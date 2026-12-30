@@ -142,8 +142,8 @@ pub struct TileTextureCache {
     gpu_tried: bool,
     /// What a GPU stroke painted that the document does not have yet.
     ahead: GpuAhead,
-    /// The layers' sources, by (layer id, tile index).
-    sources: HashMap<(u64, usize), Source>,
+    /// The layers' sources, by (tile index, source revision).
+    sources: HashMap<(usize, u64), Source>,
     /// By layer id, the whole-layer maps its sources have followed (see `map_sources`).
     mapped: HashMap<u64, u64>,
     /// Effect previews, by layer id, and the newest's number (see `preview`).
@@ -161,6 +161,8 @@ pub struct TileTextureCache {
     short: pressure::Short,
     /// How many pictures were cached right after the last trim (see `TRIM_EVERY`).
     trimmed_len: usize,
+    /// And sources.
+    trimmed_sources: usize,
     /// The pass of the last frame that was drawn tile by tile (`tile_texture`), and of the one
     /// before it. A picture whose `used` is at least the last one was on screen a moment ago
     /// (frames redrawn from the finished image in between change nothing).
@@ -277,7 +279,7 @@ impl TileTextureCache {
         self.textures.clear();
         self.sources.clear();
         self.previews.clear();
-        self.trimmed_len = 0;
+        (self.trimmed_len, self.trimmed_sources) = (0, 0);
         (self.waiting, self.busy) = (false, false);
         self.standin_scan = None;
         self.last_stamp = None;
