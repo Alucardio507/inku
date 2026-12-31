@@ -37,10 +37,29 @@ fn fs_scene(@builtin(position) pos: vec4<f32>) -> Scene {
     return Scene(vec4<f32>(v.colour, v.blur), v.light);
 }
 
-// Where a place of the world was on the screen in the last frame, 0..1 (the view may have moved).
+// Where a place of the world was on the screen in the last frame, 0..1 (the view may have moved): what belongs to the canvas, and is as
+// large as the zoom makes it.
 fn was_at(s: vec2<f32>) -> vec2<f32> {
-    let v = (s / u.c.z + u.d.xy - u.was.xy) * u.was.z - 0.5 * window_();
+    return was_on_screen((s / u.c.z + u.d.xy) * u.was.z);
+}
+
+// (`p`: from the corner of the drawing, in px of that frame's world.)
+fn was_on_screen(p: vec2<f32>) -> vec2<f32> {
+    let v = p - u.was.xy * u.was.z - 0.5 * window_();
     return 0.5 + vec2<f32>(u.was_m.x * v.x + u.was_m.y * v.y, u.was_m.z * v.x + u.was_m.w * v.y) / window_();
+}
+
+// Where to look a place up in the last frame's picture, and how much what is there counts (z). Past its edge it goes on mirrored and
+// fades out: ended there, the old window would stand in the new one as a square whenever the view moves far at once.
+fn carried(uv: vec2<f32>) -> vec3<f32> {
+    let past = max(-uv, uv - 1.0);
+    let known = 1.0 - smoothstep(0.0, 0.5, max(past.x, past.y));
+    return vec3<f32>(1.0 - abs(1.0 - abs(uv)), select(0.0, known, u.was.z > 0.0));
+}
+
+fn trail_was(s: vec2<f32>) -> vec4<f32> {
+    let at = carried(was_at(s));
+    return textureSampleLevel(trail_, smoothly, at.xy, 0.0) * at.z;
 }
 
 @fragment
@@ -59,9 +78,9 @@ fn fs_trail(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let aside = dt * (0.5 * size * textureSampleLevel(flow_, fluidly, fluid_uv(s), 0.0).xy + vec2<f32>(-on.y, on.x) * 0.5 * u.sound.storm.x);
     // (Red runs ahead of blue: a trail comes apart into its colours.)
     let part = tune(K_LENS_TRAIL_PARTS) * (1.0 - 0.9 * min(u.sound.over[0].w, 1.0));
-    let r = textureSampleLevel(trail_, smoothly, was_at(s - on * rate * (1.0 + part) - aside), 0.0);
-    let g = textureSampleLevel(trail_, smoothly, was_at(s - on * rate - aside), 0.0);
-    let b = textureSampleLevel(trail_, smoothly, was_at(s - on * rate * (1.0 - part) - aside), 0.0);
+    let r = trail_was(s - on * rate * (1.0 + part) - aside);
+    let g = trail_was(s - on * rate - aside);
+    let b = trail_was(s - on * rate * (1.0 - part) - aside);
     let lasts = max(tune(K_LENS_TRAIL_LASTS), 0.02) * (1.0 + 3.0 * u.sound.over[0].w);
     let left = exp(-dt / lasts);
     // (With the shutter left open all of it adds up.)

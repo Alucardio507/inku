@@ -106,9 +106,9 @@ fn outside(what: &str, folder: usize) -> Result<bool, String> {
     Stage { test: "window::trial::inside", part: what, home: &home, size: SIZE, env, fast: what == "speed" }.run()
 }
 
-/// Pictures of several shapes, each a gradient of its own.
+/// Pictures of several shapes, each a gradient of its own, and large enough to fill the place of the one shown.
 fn make_pictures(folder: &Path, count: usize) {
-    const SHAPES: [(usize, usize); 7] = [(600, 400), (400, 600), (450, 600), (640, 360), (500, 500), (380, 670), (560, 420)];
+    const SHAPES: [(usize, usize); 7] = [(600, 400), (400, 600), (450, 600), (640, 360), (600, 600), (380, 670), (640, 480)];
     let made: Vec<_> = (0..count).map(|i| {
         let path = folder.join(format!("p{i:03}.png"));
         std::thread::spawn(move || {

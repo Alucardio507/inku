@@ -331,7 +331,7 @@ impl State {
         let round = if ROUND * self.scale > 1.2 { ROUND } else { 0.0 }; // (too small to be seen: no clip to work out)
         for (t, area, whole) in self.in_sight(over) {
             let parted = self.around.filter(|_| t.parted).map(|frame| {
-                let (hole, high) = (frame.hole(), frame.above());
+                let (hole, high) = (frame.hole(), frame.thick());
                 let y = if area.y() < hole.y { hole.y - high } else { hole.y + hole.h };
                 graphene::Rect::new(hole.x, y, hole.w, high)
             });
@@ -670,7 +670,7 @@ impl State {
 
     /// Over how much a row on its way past the picture shown fades at that (one at rest does not).
     fn seam(&self) -> f32 {
-        self.around.map_or(0.0, |frame| frame.row() * SEAM * self.veil)
+        self.around.map_or(0.0, |frame| frame.thick() * SEAM * self.veil)
     }
 
     /// That fade comes when the ring begins to move and goes when it comes to rest: it is the same for every row that passes in between.

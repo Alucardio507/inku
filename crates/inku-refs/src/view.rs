@@ -34,7 +34,7 @@ pub const SHARE: f64 = 0.63;
 const APART: f64 = 14.0;
 /// With the wall around the picture: the least its sides must have (pixels), else it is only under it; and how large its
 /// place is at least for a small picture, of what it could be.
-const BESIDE: f32 = 1.4 * crate::bricks::LEAST;
+const BESIDE: f32 = 0.6 * crate::bricks::LEAST;
 const SMALL: f64 = 0.75;
 /// The wall's width, of the window's height (whatever the picture is, so that another one leaves it as it is); how
 /// far below that it may be left as it was, and the steps it changes in, in a window being resized; and the least
@@ -110,7 +110,7 @@ impl State {
     /// The ring the wall is around a picture, if there is room for its sides.
     fn ring(&self) -> Option<Frame> {
         let frame = Frame::new((self.wide() as i32 as f32, self.high() as i32 as f32), EDGE);
-        (self.around && frame.beside() >= BESIDE).then_some(frame)
+        (self.around && frame.thick() >= BESIDE).then_some(frame)
     }
 
     /// The room the picture has in it.

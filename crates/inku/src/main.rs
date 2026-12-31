@@ -36,6 +36,7 @@
 //! New, sized ...... Ctrl+Shift+N  (pick the canvas width and height; unsaved changes are
 //!                   asked about on a second page of the same card, Esc goes back). New canvases
 //!                   get the size and paper colour set in Settings (the same card sets the size)
+//! Tools ........... the dock's tool button: a click shows them all, a right click on it or on one of them its settings
 //! Pen / eraser .... E  (mouse and pen; from Blend, E switches to eraser)
 //! Brush ........... C  (the pen, from the eraser, blend or lasso)
 //! Blend ........... B  (smudge: the brush carries the pixels under it along; opacity = strength)

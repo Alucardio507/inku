@@ -5,6 +5,7 @@ use crate::{bench, settings};
 use inku_ui::perf_hud::{self, PerfHud};
 use inku_ui::icon::{self, Icon};
 use inku_ui::window::FolderButton;
+use inku_brush::tool::Tool;
 use inku_file as io;
 use inku_core::calc;
 use inku_core::compute;
@@ -487,8 +488,8 @@ fn wire_keyboard(app: &Rc<App>) {
                         app.canvas.toggle_lasso();
                     }
                 }
-                gdk::Key::b => app.canvas.select_blend(), // idempotent: key repeat is harmless
-                gdk::Key::c => app.canvas.select_pen(), // pen brush; key repeat is harmless
+                gdk::Key::b => app.canvas.select_tool(Tool::Blend), // idempotent: key repeat is harmless
+                gdk::Key::c => app.canvas.select_tool(Tool::Pen), // pen brush; key repeat is harmless
                 _ => return false,
             }
             true

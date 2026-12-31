@@ -119,6 +119,7 @@ impl Inner {
                     // "outside" either: picking a colour must not close the panel it is for.
                     let on_popup = me.settings_hovered.get()
                         || me.settings_btn_hovered.get()
+                        || me.tool_menu.popover.is_visible() && ev.position().is_some_and(|(x, y)| me.over_tool_button(x, y))
                         || me.colors.contains_event(ev);
                     // Popovers are separate GDK surfaces. Do not interpret events originating
                     // inside the layer navigator or one of its child context menus as outside
@@ -127,7 +128,7 @@ impl Inner {
                         .is_some_and(|surface| me.is_popup_surface(surface));
                     // Dismiss when the press is outside the actual popup surfaces, including
                     // clicks on other dock controls. The trigger is tracked separately so clicking
-                    // Settings itself remains a proper toggle.
+                    // Settings (or the tool button) itself remains a proper toggle.
                     if !on_popup && !on_layer_surface {
                         me.dismiss_popovers();
                     }

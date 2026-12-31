@@ -128,6 +128,7 @@ impl Trial {
 
         self.a_held_preview_rests_and_comes_back().await;
         self.a_layer_keeps_still_under_a_stroke().await;
+        self.tools_are_taken_from_the_menu().await;
 
         // Quit
         app.window.close();
@@ -158,6 +159,34 @@ impl Trial {
         assert!(!canvas.is_effect_active(), "what is shown was worked out again");
         canvas.undo(); // (the drawing as it was, for what follows)
         println!("trial: ok effect");
+    }
+
+    /// The tool button shows every tool; one is taken there, or taken and its settings opened.
+    async fn tools_are_taken_from_the_menu(&self) {
+        use crate::dock::testing::{click, is_out, pick, seen};
+        let dock = &self.app.dock;
+        self.tell("move:1200,400").await;
+        self.tell("move:1250,400").await;
+        self.until("the dock is out", |app| is_out(&app.dock)).await;
+        let is = |name: &str, menu, editor| assert_eq!(seen(dock), (name.into(), [menu, editor]));
+        click(dock);
+        is("Brush", true, false);
+        click(dock);
+        is("Brush", false, false);
+        click(dock);
+        pick(dock, "Lasso", false);
+        is("Lasso", false, false);
+        click(dock);
+        pick(dock, "Lasso", false);
+        is("Lasso", false, false); // (taken again it is not put away)
+        click(dock);
+        pick(dock, "Eraser", true);
+        is("Eraser", false, true);
+        click(dock);
+        is("Eraser", true, false);
+        pick(dock, "Brush", false);
+        is("Brush", false, false);
+        println!("trial: ok tools");
     }
 
     /// Inverted or recoloured in the middle of a stroke, a layer took part of it in, and no undo step had the rest.

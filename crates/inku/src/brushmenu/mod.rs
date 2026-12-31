@@ -1,4 +1,4 @@
-//! The brush editor: right-click the brush button in the dock.
+//! The brush editor: right-click the tool button in the dock, or a tool in its menu.
 //!
 //! A popover for the tool in hand (the pen, the eraser or the Blend tool): a live preview of the
 //! brush on top (a short stroke drawn by the real engines, `brush::preview`), the preset library
@@ -345,11 +345,6 @@ impl BrushMenu {
     /// The popover itself (the dock watches the pointer over it and closes it).
     pub fn popover(&self) -> &gtk::Popover {
         &self.popover
-    }
-
-    /// `f` is called when the menu closes.
-    pub fn connect_closed(&self, f: impl Fn() + 'static) {
-        self.popover.connect_closed(move |_| f());
     }
 
     fn edit(&self, change: &dyn Fn(&mut BrushPreset)) {

@@ -150,39 +150,20 @@ impl InkCanvas {
         self.notify_tool_changed();
     }
 
-    /// C: return to the pen brush, whatever tool was active (eraser, blend and lasso included).
-    pub fn select_pen(&self) {
+    /// Take this drawing tool (C the brush, B Blend, the dock's tool menu), whatever was in hand (the lasso included).
+    pub fn select_tool(&self, tool: Tool) {
         {
             let mut st = self.state();
-            if st.mode != Mode::Idle || st.transform.is_some() || (st.tool == Tool::Pen && !st.selecting && !st.picking) {
+            if st.mode != Mode::Idle || st.transform.is_some() || (st.tool == tool && !st.selecting && !st.picking) {
                 return;
             }
-            st.tool = Tool::Pen;
+            st.tool = tool;
             st.selecting = false;
             st.picking = false;
         }
         self.refresh_cursor();
         self.queue_draw();
         self.notify_changed(); // the title shows which tool is active
-        self.notify_tool_changed();
-    }
-
-    /// B: activate the smudge/blend brush, which carries colour along the active layer.
-    pub fn select_blend(&self) {
-        {
-            let mut st = self.state();
-            if st.mode != Mode::Idle || st.transform.is_some()
-                || (st.tool == Tool::Blend && !st.selecting && !st.picking)
-            {
-                return;
-            }
-            st.tool = Tool::Blend;
-            st.selecting = false;
-            st.picking = false;
-        }
-        self.refresh_cursor();
-        self.queue_draw();
-        self.notify_changed();
         self.notify_tool_changed();
     }
 

@@ -144,6 +144,12 @@ fn follows(seen: &[&Measured]) -> f32 {
     both / (sum(&|m| (m.loud - a).powi(2)) * sum(&|m| (m.change - b).powi(2))).sqrt().max(1e-9)
 }
 
+/// The canvas in the middle of the window.
+fn centred(size: (f32, f32), scale: f64, canvas: (f32, f32), zoom: f32) -> Placement {
+    let to = |side: f32, long: f32| -(side - long * zoom) * 0.5 / zoom;
+    Placement { size, scale, to_canvas: ([1.0 / zoom, 0.0, 0.0, 1.0 / zoom], [to(size.0, canvas.0), to(size.1, canvas.1)]), zoom, canvas, radius: 8.0, pointer: None, pressed: false, presses: 0 }
+}
+
 /// Not a test. `INKU_SOUND_SHOW="out.rgb in.f32 rrggbb,rrggbb 560x380 3.2,17.5 full"`, all but
 /// the first optional:
 /// * where the raw RGB frames go (640 x 400, half the window they stand for, 60 a second);
@@ -154,7 +160,7 @@ fn follows(seen: &[&Measured]) -> f32 {
 ///   after it (any moment will do) nothing is drawn: a table (REPORT) says what was heard and what
 ///   the picture did, passage by passage;
 /// * `stir`: a pointer moves about at the left; `0`..: only that scene; `full`: at the window's own
-///   size; `turned=degrees`: the view rolled; `zoom=0.3`: zoomed; `scale=2`: a finer screen; `only=Sort` (any `turns::Extra`, or two: `Life+Letters`): that effect alone; `over=Rays` (any `over::Over`, or `Shock`): that over it all; `dots=1`: that dither (`print::Print::dots`); `rip=2,1.5`: that rip, so many seconds after it began; `press=seconds`: a press at the left, held for a second (with `spam`: many quick ones); `kind=Metal` (any `inku_audio::testing::Kind`, sound `-`): 60 s of that song; `cover=rrggbb,rrggbb`: the colours of the cover of what is playing (`coverfirst`: they lead); `tuned=file`: that tuning (the user's own: `~/.local/share/inku/music-background.conf`); `view=3`: one of `stage::VIEWS`; `filled`: a song that begins on a ground of strong colour; `cost`: what a picture takes the GPU, and listening the CPU;
+///   size; `turned=degrees`: the view rolled; `zoom=0.3`: zoomed; `jump=0.2,6`: to that zoom at once, so many pictures before each moment; `scale=2`: a finer screen; `only=Sort` (any `turns::Extra`, or two: `Life+Letters`): that effect alone; `over=Rays` (any `over::Over`, or `Shock`): that over it all; `dots=1`: that dither (`print::Print::dots`); `rip=2,1.5`: that rip, so many seconds after it began; `press=seconds`: a press at the left, held for a second (with `spam`: many quick ones); `kind=Metal` (any `inku_audio::testing::Kind`, sound `-`): 60 s of that song; `cover=rrggbb,rrggbb`: the colours of the cover of what is playing (`coverfirst`: they lead); `tuned=file`: that tuning (the user's own: `~/.local/share/inku/music-background.conf`); `view=3`: one of `stage::VIEWS`; `filled`: a song that begins on a ground of strong colour; `cost`: what a picture takes the GPU, and listening the CPU;
 ///   `against=HEAD`: only compare the moments with the shaders of that revision, as `scripts/dev.sh shader` does.
 #[test]
 #[ignore = "writes a video"]
@@ -224,8 +230,8 @@ fn sound_show() {
     let size = (1280.0f32, 800.0f32);
     let scale: f64 = how.iter().find_map(|h| h.strip_prefix("scale=")).map_or(1.0, |s| s.parse().expect("a scale"));
     let zoom: f32 = how.iter().find_map(|h| h.strip_prefix("zoom=")).map_or(1.0, |z| z.parse().expect("a zoom"));
-    let corner = ((size.0 - canvas.0 * zoom) * 0.5, (size.1 - canvas.1 * zoom) * 0.5);
-    let mut place = Placement { size, scale, to_canvas: ([1.0 / zoom, 0.0, 0.0, 1.0 / zoom], [-corner.0 / zoom, -corner.1 / zoom]), zoom, canvas, radius: 8.0, pointer: None, pressed: false, presses: 0 };
+    let mut place = centred(size, scale, canvas, zoom);
+    let jump = how.iter().find_map(|h| h.strip_prefix("jump=")?.split_once(',')).map(|(zoom, n)| (centred(size, scale, canvas, zoom.parse().expect("a zoom")), n.parse::<usize>().expect("frames")));
     if let Some(turned) = how.iter().find_map(|h| h.strip_prefix("turned=")) {
         // (The view rolled about the window's middle.)
         let (sin, cos) = turned.parse::<f32>().expect("degrees").to_radians().sin_cos();
@@ -242,6 +248,10 @@ fn sound_show() {
             let s = &heard[now.min(heard.len() - 1)];
             println!("{:3} s: beats {} snaps {} ticks {} notes {} drops {} part {} chords {} | level {:.2} lift {:.2} volume {:.2} punch {:.2} tension {:.2} mode {:.2} wide {:.2} clear {:.2} swell {:.2} frenzy {:.2} rough {:.2} steady {:.2}",
                 frame / 60, s.beats, s.snaps, s.ticks, s.notes, s.drops, s.part, s.chords, s.level, s.lift, s.volume, s.punch, s.tension, s.mode, s.wide, s.clear, s.swell, s.frenzy, s.rough, s.steady);
+        }
+        if let (Some((after, n)), Some(stills)) = (&jump, &stills) {
+            let near = stills.iter().any(|&s| (frame..frame + n).contains(&s));
+            (place.to_canvas, place.zoom) = if near { (after.to_canvas, after.zoom) } else { let was = centred(size, scale, canvas, zoom); (was.to_canvas, was.zoom) };
         }
         if stir {
             let t = frame as f32 / 60.0;
@@ -332,8 +342,7 @@ fn worst_step(kind: inku_audio::testing::Kind, seconds: f64, zoom: f32, view: us
     let mut anim = Backdrop::new().anim;
     let (w, h, canvas) = (1280.0f32, 800.0f32, (420.0f32, 280.0f32));
     let beside = ((w + canvas.0 * zoom) * 0.5) as usize + 30;
-    let to = |side: f32, long: f32| -(side - long * zoom) * 0.5 / zoom;
-    let place = Placement { size: (w, h), scale: 1.0, to_canvas: ([1.0 / zoom, 0.0, 0.0, 1.0 / zoom], [to(w, canvas.0), to(h, canvas.1)]), zoom, canvas, radius: 8.0, pointer: None, pressed: false, presses: 0 };
+    let place = centred((w, h), 1.0, canvas, zoom);
     stage::look(view);
     let heard = inku_audio::testing::heard(inku_audio::testing::song(kind, seconds as f32));
     let frames = (seconds * 60.0) as usize;
@@ -372,4 +381,53 @@ fn no_seam_runs_round_the_canvas() {
     }
     let (ripples, inks) = (worst_step(Kind::Ambient, 8.0, 1.0, 3), worst_step(Kind::House, 20.7, 0.3, 5));
     assert!(ripples < 0.02 && inks < 0.02, "ripples step by {ripples}, inks by {inks}");
+}
+
+/// How much the picture steps, all along them, where the old window's sides would be after zooming out at once.
+fn old_window_seen() -> f32 {
+    let mut gpu = Gpu::new(inku_gpu::shared_context().expect("a GPU")).expect("pipeline builds");
+    let mut anim = Backdrop::new().anim;
+    let (size, canvas, small) = ((1280.0f32, 800.0f32), (420.0f32, 280.0f32), 0.2f32);
+    let (before, after) = (centred(size, 1.0, canvas, 1.0), centred(size, 1.0, canvas, small));
+    let heard = inku_audio::testing::heard(inku_audio::testing::song(inku_audio::testing::Kind::House, 16.0));
+    let (jump, frames) = (14 * 60, 14 * 60 + 3);
+    let mut seen = 0.0;
+    for frame in 0..frames {
+        let sound = &heard[((frame as f64 / 60.0 / EVERY) as usize).min(heard.len() - 1)];
+        let look = anim.advance((1.0 / 60.0, 1.0 / 60.0), if frame < jump { &before } else { &after }, false, sound, false);
+        if frame + 180 < jump {
+            continue; // (the fluid is what the last seconds made it)
+        }
+        gpu.submit(look.w, look.h, &look.u, false);
+        let (w, h, px) = collected(&mut gpu);
+        if frame + 1 < frames {
+            continue;
+        }
+        let (w, h) = (w as i32, h as i32);
+        let at = |x: i32, y: i32| { let i = ((y * w + x) * 8) as usize; f16_to_f32(u16::from_le_bytes([px[i], px[i + 1]])) };
+        let (wide, high) = ((w as f32 * small * 0.5) as i32, (h as f32 * small * 0.5) as i32);
+        // (What is alive in the picture steps now up, now down along a line; a seam does so in long stretches.)
+        for side in [w / 2 - wide, w / 2 + wide] {
+            let steps: Vec<f32> = (h / 2 - high..h / 2 + high).map(|y| at(side + 3, y) - at(side - 3, y)).collect();
+            let stretches = steps.as_chunks::<16>().0.iter().map(|c| (c.iter().sum::<f32>() / 16.0).abs());
+            seen += stretches.sum::<f32>() / (steps.len() / 16) as f32;
+        }
+    }
+    seen
+}
+
+/// The fluid goes on as it was when the view moves far at once: the old window never stands in the new one as a square.
+#[test]
+fn zooming_out_at_once_leaves_no_square() {
+    use tune::K;
+    if inku_gpu::test_context().is_none() {
+        return;
+    }
+    // (Only the fluid: lines and figures have edges of their own.)
+    (0..tune::KNOBS.len()).filter(|&i| tune::is_auto(i)).for_each(|i| tune::set(i, tune::OFF));
+    for (k, v) in [(K::Tears, tune::OFF), (K::FluidLiquid, 0.0), (K::Line, 0.0), (K::Echo, 0.0), (K::Rings, 0.0), (K::Ripples, 0.0)] {
+        tune::set(k as usize, v);
+    }
+    let seen = old_window_seen();
+    assert!(seen < 0.04, "the picture steps by {seen} there"); // (0.085 with the square, 0.011 to 0.020 without)
 }

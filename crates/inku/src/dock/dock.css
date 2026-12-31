@@ -453,6 +453,8 @@ button.ink-colour-button, .ink-settings button.ink-colour-button {
 .ink-dock button.dock-color:hover {
     background: alpha(@inku_well, 0.24);
 }
+/* The tool menu: rows tall enough for a pen. */
+.ink-brush-body.ink-tools button { min-height: 34px; }
 .ink-dock button.dock-tool:hover {
     background: alpha(@inku_well, 0.24);
 }

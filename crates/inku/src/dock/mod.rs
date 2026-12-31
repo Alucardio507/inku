@@ -1,11 +1,11 @@
 //! The tool dock: a small panel at one edge of the window that stays out of sight until the
 //! pointer or pen goes near it. Top to bottom: brush size, the tool button (shows the tool in
-//! use; click to switch), the colour button (opens the wheel), opacity. Size and opacity belong
+//! use; click for all of them, right-click for its settings), the colour button (opens the wheel), opacity. Size and opacity belong
 //! to the tool shown, so the brush, eraser and blend tool each keep their own.
 //!
 //! How it is built (so it can grow)
 //!   * One way data flows. The canvas owns every setting. The sliders and buttons only call
-//!     `InkCanvas::set_brush_size` / `set_opacity` / `toggle_tool` / `set_color`; the canvas tells
+//!     `InkCanvas::set_brush_size` / `set_opacity` / `select_tool` / `set_color`; the canvas tells
 //!     the dock when anything changed (also when the change came from the keyboard: `[`, `]`, `E`,
 //!     Ctrl+scroll, the right-click wheel / hold picker), and `Inner::sync` repaints the widgets from
 //!     `InkCanvas::tool_panel()`. The dock never keeps a copy of a setting. A new knob = a field in
@@ -38,13 +38,16 @@ use std::time::Duration;
 mod layout;
 mod panel;
 mod layers;
+mod tools;
 mod debug;
 mod sound;
 mod bench;
 mod tuning;
 
-use self::{layers::*, layout::*, panel::*};
+use self::{layers::*, layout::*, panel::*, tools::*};
 pub(crate) use self::layers::DOCK_RESERVE;
+#[cfg(test)]
+pub(crate) use self::tools::testing;
 
 /// The window edge the dock sits on.
 #[allow(dead_code)] // `Left` is laid out and tested, but no setting picks it yet
@@ -124,10 +127,11 @@ struct Inner {
     layer_ticking: Rc<Cell<bool>>,
     /// A number is being typed into one of the two fields: the dock stays out.
     editing: Cell<bool>,
-    /// The brush editor (right-click the brush button), and whether it is open: the dock stays out.
+    /// What the tool button opens: every tool (a click), the brush editor (a right click); and whether either is open: the dock stays out.
+    tool_menu: ToolMenu,
     brush_menu: Rc<BrushMenu>,
     brush_open: Cell<bool>,
-    /// Moves on at every enter or leave of the brush editor or the brush button, so a pending
+    /// Moves on at every enter or leave of those two or the tool button, so a pending
     /// close can tell the pointer came back (`close_brush_later`).
     brush_hover_gen: Cell<u64>,
     /// Counts the times a field was opened, so a timer from an earlier opening can tell it is stale.
@@ -240,7 +244,7 @@ impl Dock {
         panel.set_overflow(gtk::Overflow::Hidden);
         panel.set_visible(false); // away until the pointer comes
 
-        let brush_menu = BrushMenu::new(canvas, &w.tool);
+        let (tool_menu, brush_menu) = (ToolMenu::new(&w.tool), BrushMenu::new(canvas, &w.tool));
         let inner = Rc::new(Inner {
             canvas: canvas.clone(),
             overlay: overlay.clone(),
@@ -260,6 +264,7 @@ impl Dock {
             layer_ticking: Rc::new(Cell::new(false)),
             editing: Cell::new(false),
             edit_gen: Cell::new(0),
+            tool_menu,
             brush_menu,
             brush_open: Cell::new(false),
             brush_hover_gen: Cell::new(0),
@@ -283,7 +288,7 @@ impl Dock {
             let weak = Rc::downgrade(&inner);
             canvas.connect_resized(move || {
                 let Some(me) = weak.upgrade() else { return };
-                for popover in [&me.ui.layers_popover, &me.ui.settings_popover, me.brush_menu.popover()] {
+                for popover in [&me.ui.layers_popover, &me.ui.settings_popover].into_iter().chain(me.tool_panels()) {
                     if popover.is_visible() {
                         popover.present();
                     }

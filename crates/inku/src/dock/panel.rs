@@ -60,12 +60,8 @@ pub(super) fn build_panel(canvas: &InkCanvas) -> Widgets {
     icon::tip(
         &tool,
         &[
-            (icon::BRUSH, "Brush", &["C"]),
-            (icon::ERASER, "Eraser", &["E"]),
-            (icon::BLEND, "Blend", &["B"]),
-            (icon::LASSO, "Lasso", &["G"]),
-            (icon::TRANSFORM, "Transform", &["Ctrl+T"]),
-            (icon::TUNE, "Brush settings", &["Right-click"]),
+            (icon::BRUSH, "All tools", &["Click"]),
+            (icon::TUNE, "Settings of this one", &["Right-click"]),
         ],
     );
 
@@ -398,24 +394,8 @@ impl Inner {
             // Anything typed is clamped to 0..100 % (the canvas keeps a stroke at least barely visible).
             |me, v| me.canvas.set_opacity(v.clamp(0.0, 100.0) / 100.0),
         );
-        let canvas = self.canvas.clone();
-        self.ui.tool.connect_clicked(move |_| canvas.toggle_tool());
-        // Right-click the brush button: the brush editor.
+        self.connect_tools();
         {
-            let weak = Rc::downgrade(self);
-            let right = gtk::GestureClick::new();
-            right.set_button(gdk::BUTTON_SECONDARY);
-            right.connect_pressed(move |g, _, _, _| {
-                let Some(me) = weak.upgrade() else { return };
-                g.set_state(gtk::EventSequenceState::Claimed);
-                me.close_edits();
-                me.dismiss_popovers();
-                me.brush_open.set(true);
-                me.brush_hover_gen.set(me.brush_hover_gen.get().wrapping_add(1));
-                me.brush_menu.popup(me.beside_dock(me.ui.tool.upcast_ref()));
-                me.evaluate();
-            });
-            self.ui.tool.add_controller(right);
             // Development: `INKU_SHOW=settings` (`settings:debug` with the debug switches), `=effects` (the effect menu) or
             // `=<pen|eraser|blend>[:<page>]`, the brush editor on that tool and page, opens it once the window is up (for screenshots).
             if let Ok(spec) = std::env::var("INKU_SHOW") {
@@ -438,24 +418,26 @@ impl Inner {
                         return crate::effects_ui::open_menu(&me.ui.settings_btn, &me.canvas, layer);
                     }
                     me.canvas.bench_tool(tool, tool.style().default_width);
-                    me.brush_open.set(true);
                     me.brush_menu.show_page(&page);
-                    me.brush_menu.popup(me.beside_dock(me.ui.tool.upcast_ref()));
-                    me.evaluate();
+                    me.open_brush_editor();
                 });
             }
-            let weak = Rc::downgrade(self);
-            self.brush_menu.connect_closed(move || {
-                if let Some(me) = weak.upgrade() {
-                    me.brush_open.set(false);
-                    me.brush_hover_gen.set(me.brush_hover_gen.get().wrapping_add(1));
-                    me.canvas.grab_focus(); // the shortcuts work again
-                    me.evaluate();
-                }
-            });
-            // Like the layer list: it stays while the pointer is over it or the brush button,
-            // and goes a moment after the pointer left both.
-            for widget in [self.ui.tool.upcast_ref::<gtk::Widget>(), self.brush_menu.popover().upcast_ref()] {
+            for panel in self.tool_panels() {
+                let weak = Rc::downgrade(self);
+                panel.connect_closed(move |_| {
+                    if let Some(me) = weak.upgrade() {
+                        me.brush_open.set(false);
+                        me.ui.tool.set_has_tooltip(true);
+                        me.brush_hover_gen.set(me.brush_hover_gen.get().wrapping_add(1));
+                        me.canvas.grab_focus(); // the shortcuts work again
+                        me.evaluate();
+                    }
+                });
+            }
+            // Like the layer list: they stay while the pointer is over them or the tool button,
+            // and go a moment after the pointer left both.
+            let [menu, editor] = self.tool_panels();
+            for widget in [self.ui.tool.upcast_ref::<gtk::Widget>(), menu.upcast_ref(), editor.upcast_ref()] {
                 let hover = gtk::EventControllerMotion::new();
                 let weak = Rc::downgrade(self);
                 hover.connect_enter(move |_, _, _| {
@@ -723,9 +705,11 @@ impl Inner {
     /// menu without closing the parent navigator.
     pub(super) fn dismiss_popovers(self: &Rc<Self>) -> bool {
         let mut was_open = self.ui.layers_popover.is_visible() || self.ui.settings_popover.is_visible();
-        if self.brush_menu.popover().is_visible() {
-            was_open = true;
-            self.brush_menu.popover().popdown();
+        for panel in self.tool_panels() {
+            if panel.is_visible() {
+                was_open = true;
+                panel.popdown();
+            }
         }
         for row in self.layer_rows.borrow().iter() {
             if row.menu.is_visible() {
@@ -751,21 +735,21 @@ impl Inner {
         was_open
     }
 
-    /// The brush editor closes `POPUP_CLOSE_MS` after `device` (the mouse or the pen) left it
-    /// and the brush button, unless the pointer came back meanwhile (`generation` moved on).
+    /// The brush editor (or the tool menu) closes `POPUP_CLOSE_MS` after `device` (the mouse or the pen) left it
+    /// and the tool button, unless the pointer came back meanwhile (`generation` moved on).
     /// Postponed while that device still holds a button (a slider dragged out of the panel), is
-    /// over a popup (the editor, or a list it opened) or the brush button, or is a pen lifted out
+    /// over a popup (the editor, or a list it opened) or the tool button, or is a pen lifted out
     /// of range: putting the pen down a moment must not close the editor (it closes once the pen
     /// comes back elsewhere, or on a click outside).
     pub(super) fn close_brush_later(self: &Rc<Self>, generation: u64, device: Option<gdk::Device>) {
         let weak = Rc::downgrade(self);
         glib::timeout_add_local_once(Duration::from_millis(POPUP_CLOSE_MS), move || {
             let Some(me) = weak.upgrade() else { return };
-            if me.brush_hover_gen.get() != generation || !me.brush_menu.popover().is_visible() {
+            if me.brush_hover_gen.get() != generation || !me.tool_panels().iter().any(|p| p.is_visible()) {
                 return;
             }
             let Some(device) = device.or_else(|| me.overlay.display().default_seat().and_then(|seat| seat.pointer())) else {
-                me.brush_menu.popover().popdown();
+                me.tool_panels().iter().for_each(|p| p.popdown());
                 return;
             };
             let held = device.modifier_state().intersects(
@@ -775,18 +759,18 @@ impl Inner {
             let stay = held
                 || match device.surface_at_position() {
                     (None, _, _) => pen, // a pen out of range: wait for it to come back
-                    (Some(surface), x, y) => me.is_popup_surface(&surface) || me.over_brush_button(x, y),
+                    (Some(surface), x, y) => me.is_popup_surface(&surface) || me.over_tool_button(x, y),
                 };
             if stay {
                 me.close_brush_later(generation, Some(device));
                 return;
             }
-            me.brush_menu.popover().popdown();
+            me.tool_panels().iter().for_each(|p| p.popdown());
         });
     }
 
-    /// Whether a point on the window's surface is over the brush button.
-    fn over_brush_button(&self, x: f64, y: f64) -> bool {
+    /// Whether a point on the window's surface is over the tool button.
+    pub(super) fn over_tool_button(&self, x: f64, y: f64) -> bool {
         let tool = &self.ui.tool;
         let Some(native) = tool.native() else { return false };
         let (tx, ty) = native.surface_transform();
@@ -821,15 +805,9 @@ impl Inner {
 
         self.ui.size_label.set_text(&shown_size(p.size).to_string());
         self.ui.opacity_label.set_text(&format!("{}%", (p.opacity * 100.0).round() as i64));
-        let (shape, name) = if p.transform {
-            (icon::TRANSFORM, "Transform")
-        } else if p.picking {
-            (icon::PICKER, "Picker")
-        } else if p.lasso {
-            (icon::LASSO, "Lasso")
-        } else {
-            (crate::brushmenu::tool_icon(p.tool), p.tool.label())
-        };
+        let in_hand = InHand::of(&p);
+        self.tool_menu.show(in_hand);
+        let (shape, name) = in_hand.face();
         self.ui.tool_icon.set_shape(shape);
         self.ui.tool_label.set_text(name);
         // The sliders always edit the selected drawing tool: with the lasso, picker or transform

@@ -23,13 +23,10 @@ fn fluid_place(uv: vec2<f32>) -> vec2<f32> {
     return world((uv * (1.0 + 2.0 * OVER) - OVER) * window_());
 }
 
-fn fluid_was(s: vec2<f32>) -> vec2<f32> {
-    return (was_at(s) + OVER) / (1.0 + 2.0 * OVER);
-}
-
-fn within_(uv: vec2<f32>) -> f32 {
-    let edge = min(min(uv.x, uv.y), min(1.0 - uv.x, 1.0 - uv.y));
-    return select(0.0, smoothstep(0.0, 0.01, edge), u.was.z > 0.0);
+// (As `carried` has it. It moves with the canvas but keeps its size when the zoom changes: shrunk with it, it would leave the rest of the
+// window bare.)
+fn fluid_was(s: vec2<f32>) -> vec3<f32> {
+    return carried((was_on_screen(s - u.sound.middle.xy + u.d.zw * u.was.z) + OVER) / (1.0 + 2.0 * OVER));
 }
 
 fn a_frame() -> f32 {
@@ -169,9 +166,9 @@ fn fs_flow(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let size = u.sound.middle.z;
     let on = (s - u.sound.middle.xy) / size;
     let dt = a_frame();
-    let v = textureSampleLevel(flow_, fluidly, fluid_was(s), 0.0).xy;
+    let v = textureSampleLevel(flow_, fluidly, fluid_was(s).xy, 0.0).xy;
     let back = fluid_was(s - (v + streaming(on)) * dt * size);
-    var w = textureSampleLevel(flow_, fluidly, back, 0.0).xy * within_(back);
+    var w = textureSampleLevel(flow_, fluidly, back.xy, 0.0).xy * back.z;
     let away = max(canvas_distance(s), 0.0);
     w = (w + stirs(s, on, away) * dt) * exp(-dt / max(tune(K_FLUID_THICK), 0.05));
     // (No faster than can be followed from px to px.)
@@ -256,16 +253,16 @@ fn fs_soup(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let dt = a_frame();
     let there = u.sound.fluid.x;
     let v = textureSampleLevel(flow_, fluidly, uv, 0.0).xy + streaming(on);
-    let back = fluid_was(s - v * dt * size);
+    let was_there = fluid_was(s - v * dt * size);
+    let back = was_there.xy;
     let rest = there * resting(on);
-    let known = within_(back);
     // (It cools; what comes into view has been there all along.)
     // (And it spreads a little: no thread is drawn out finer and finer.)
     let px = 1.2 / vec2<f32>(textureDimensions(soup_));
     let round_ = 0.25 * (textureSampleLevel(soup_, fluidly, back + px, 0.0) + textureSampleLevel(soup_, fluidly, back - px, 0.0)
         + textureSampleLevel(soup_, fluidly, back + vec2<f32>(px.x, -px.y), 0.0) + textureSampleLevel(soup_, fluidly, back + vec2<f32>(-px.x, px.y), 0.0));
     let was_ = mix(soup_was(back), round_, 1.0 - exp(-dt * tune(K_FLUID_SMOOTH)));
-    var e = mix(rest, was_.xyz * exp(-dt / max(tune(K_FLUID_LASTS), 0.05)), known);
+    var e = mix(rest, was_.xyz * exp(-dt / max(tune(K_FLUID_LASTS), 0.05)), was_there.z);
     e += rest * (1.0 - exp(-dt / max(tune(K_FLUID_LASTS), 0.05)));
     // Every pitch feeds it at the canvas, where it belongs, the bass's into one colour, the voice's into the other.
     let away = canvas_distance(s);
